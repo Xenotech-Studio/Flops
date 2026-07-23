@@ -31,14 +31,14 @@ class RunLifecycleHooks:
         get_time_offset,                # callable(float) -> str
         pending_task_events_key,        # callable(str, str) -> str
         _drain_pending_task_events_into_messages,  # callable
-        _assistant_with_reasoning,      # callable(str) -> dict
+        _assistant_with_reasoning=None,  # 已废弃（filler 随 zombie bug 修复移除），兼容保留
         schedule_async_compaction_if_idle,
         await_context_compaction_if_past_hard_limit,
-        key: str = "",                  # conversation redis key
+        key: str = "",                  # meta redis key
         primary_cc: int = 0,
         tools_cc: int = 0,
         main_model_for_compress: str = "",
-        conversation: dict | None = None,
+        meta: dict | None = None,
     ):
         self._store = conversation_store
         self._redis = redis_client_user
@@ -58,7 +58,7 @@ class RunLifecycleHooks:
         self._primary_cc = primary_cc
         self._tools_cc = tools_cc
         self._main_model_cc = main_model_for_compress
-        self._conv_ref = conversation  # mutable ref to chat_v2's conversation dict
+        self._conv_ref = meta  # mutable ref to chat_v2's meta dict
 
     # ── pre-loop ──────────────────────────────────────────────
 
@@ -96,7 +96,7 @@ class RunLifecycleHooks:
                 conversation_id=self._cid,
                 redis_client=self._redis,
                 redis_key=self._key,
-                conversation=self._conv_ref,
+                meta=self._conv_ref,
                 main_model_id=self._main_model_cc,
                 primary_system_l1_chars=self._primary_cc,
             )
@@ -106,14 +106,14 @@ class RunLifecycleHooks:
     # ── step-level ───────────────────────────────────────────
 
     def persist_after_interrupt(
-        self, conversation: dict, messages: list
+        self, meta: dict, messages: list
     ) -> None:
-        """持久化中断后的 conversation + messages（cancel / error / tool 结果后）。"""
+        """持久化中断后的 meta + messages（cancel / error / tool 结果后）。"""
         try:
-            self._store.merge_meta(conversation, self._uid, self._cid)
-            conversation["messages"] = messages
-            conversation["updated_at"] = datetime.now().isoformat()
-            self._store.save(self._uid, self._cid, conversation)
+            self._store.merge_meta(meta, self._uid, self._cid)
+            meta["messages"] = messages
+            meta["updated_at"] = datetime.now().isoformat()
+            self._store.save(self._uid, self._cid, meta)
         except Exception as e:
             logger.error(
                 f"[{self._rid}] {self._offset(self._start)} "
@@ -124,14 +124,20 @@ class RunLifecycleHooks:
 
     def try_drain_at_turn_end(
         self,
-        conversation: dict,
+        meta: dict,
         messages: list,
         llm_messages: list,
         *,
         assistant_text: str = "",
         reasoning_text: str = "",
     ) -> list | None:
-        """回合收尾：若 pending_task_events 非空则 drain 进 messages。
+        """收束点：若 pending_task_events 非空则 drain 进 messages。
+
+        只在真正的收束点被调（FlopsRunner.should_continue 的 had_tools 门禁），
+        此刻收尾正文轮已由 run_step 落进历史 —— 直接 append 任务事件即合法，
+        **不补造 assistant 轮**（旧「补上 assistant 回合」逻辑在工具步末会造出
+        空 assistant 落库成永久「损坏消息」，已随 zombie bug 修复移除；
+        assistant_text/reasoning_text 参数仅为兼容旧调用保留）。
 
         返回 drain 的事件列表让调用点 yield task_event SSE + continue；空返回 None。
         """
@@ -142,25 +148,18 @@ class RunLifecycleHooks:
                 return None
         except Exception:
             return None
-        # 补上 assistant 回合（若未 append）
-        _last = messages[-1] if messages else None
-        if not (
-            isinstance(_last, dict)
-            and _last.get("role") == "assistant"
-            and not _last.get("tool_calls")
-        ):
-            _amsg = self._assistant_msg(assistant_text or "")
-            messages.append(_amsg)
-            llm_messages.append(_amsg)
         drained = self._drain_events(
             self._uid, self._cid, messages, llm_messages=llm_messages
         )
         if not drained:
             return None
         try:
-            conversation["messages"] = messages
-            conversation["updated_at"] = datetime.now().isoformat()
-            self._store.save(self._uid, self._cid, conversation)
+            # run 内落库：先 merge_meta 对齐根 key 上手术式直写的字段
+            # （active_chat_v2_run_id 等），避免全量 SET 把它们擦掉。
+            self._store.merge_meta(meta, self._uid, self._cid)
+            meta["messages"] = messages
+            meta["updated_at"] = datetime.now().isoformat()
+            self._store.save(self._uid, self._cid, meta)
         except Exception as _e:
             logger.warning(
                 f"[{self._rid}] drain task_events at turn-end save failed: {_e}"

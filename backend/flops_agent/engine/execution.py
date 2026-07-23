@@ -231,7 +231,10 @@ class Run:
                 if self.interrupted:
                     self._store.mark_interrupted(self.id)
                 else:
-                    self._store.mark_finished(self.id, status="done")
+                    # 终态如实落 store（done/stopped/failed/suspended）——曾硬编码
+                    # "done"，挂起 run 在 store 里被记成正常跑完，按会话判活/查询
+                    # 全被误导。
+                    self._store.mark_finished(self.id, status=str(status.value))
             except Exception:
                 logger.exception("run store mark_finished/interrupted failed run=%s", self.id)
         # 哨兵前投递 seam：宿主可给在线订阅者补终帧（如"最终重连游标"——flush 残段

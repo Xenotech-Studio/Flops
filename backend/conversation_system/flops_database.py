@@ -168,13 +168,17 @@ class FlopsDatabase:
         for f in _META_ENCRYPT_FIELDS:
             if fields.get(f) == encrypted_meta_sentinel(f):
                 fields.pop(f, None)
-        if not fields:
+        # 协议约定：值 None = 删除该字段（内核撤运行态标记用），翻译成 remove_fields。
+        removes = [k for k, v in fields.items() if v is None]
+        fields = {k: v for k, v in fields.items() if v is not None}
+        if not fields and not removes:
             return
         with _key_scope(keys):
             patch_conversation_root_meta(
                 self._redis,
                 self._key(session_id, owner_id),
-                patch=fields,
+                patch=fields or None,
+                remove_fields=removes or None,
                 encrypt_fields=_META_ENCRYPT_FIELDS,
             )
 

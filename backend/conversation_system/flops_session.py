@@ -10,6 +10,16 @@ from tools.message_normalize import _is_standalone_user_turn
 
 
 class FlopsSession(Session):
+    #: 会话活跃 run 标记（内核在 run 生命周期点维护）映射到 Flops 遗留 wire 字段名，
+    #: 前端 hydrate / 侧栏快照 / 跨设备 follow 读的就是这两个根 meta 键，零协议变化。
+    #: 产品侧遗留写者（_chat_v2_write_active_run_meta / teardown cleaner）暂与内核
+    #: 并存（幂等），退役记在 kernel TODO「按会话查活跃 run 便捷面」。
+    active_run_field = "active_chat_v2_run_id"
+    active_run_started_field = "active_chat_v2_run_started_at"
+    #: 挂起标记同族映射：由内核维护（挂起决策点 mark / run 收束守卫清），存会话
+    #: meta；旧独立 Redis key（pending_user_interaction:{uid}:{cid}）过渡期只读回落。
+    suspended_field = "pending_user_interaction"
+
     def __init__(self, *args, **kwargs):
         # 截断防误伤守卫默认开：会丢用户产出的截断必须显式 consent（端点把
         # TruncationNeedsConsent 翻成 409 确认流）。

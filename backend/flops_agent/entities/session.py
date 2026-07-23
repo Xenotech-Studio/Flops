@@ -69,6 +69,27 @@ class Session:
     #: 标题所在的 meta 键。宿主字段名不同可覆写。
     title_field = "title"
 
+    #: 「当前活跃 run」标记（+ 起跑时间伴生键）所在的 meta 键。
+    #:
+    #: 这一对字段由**内核**当单一 owner 在 run 生命周期点维护：``Runtime.start``
+    #: 写入、``Runner`` 终态守卫清除，落盘走 ``Database.patch_meta`` 手术写。
+    #: 存在动机是查询速度 —— 宿主 hydrate / 侧栏快照读到会话即知「在跑吗、是哪个
+    #: run」，零额外查询；进程内的权威判定仍是 ``runtime.runs``。宿主字段名不同
+    #: （遗留 wire 契约）可覆写。宿主代码应把它当只读 —— 多写者维护此字段出过
+    #: 真事故（陈旧快照全量落库擦掉活指针 → run「隐身」）。
+    active_run_field = "active_run_id"
+    active_run_started_field = "active_run_started_at"
+
+    #: 「挂起等用户拍板」标记所在的 meta 键（与活跃标记同族的会话级运行态）。
+    #:
+    #: 挂起的**事件语义**在 Interaction.SUSPEND / RunStatus.SUSPENDED；这里是它的
+    #: **会话级持久化**：宿主 hydrate 读会话即知「在等谁回应什么」。payload 由
+    #: 宿主定义（内核只补 run_id / suspended_at 兜底）。写权在内核：宿主在挂起
+    #: 决策点调 ``Runtime.mark_session_suspended``（或交给 drive 终态自动补写）；
+    #: 任何 run 正常收束时内核守卫清除（僵尸标记自愈 —— 标记挡死后台触发的
+    #: 事故出过两次）。宿主字段名不同可覆写。
+    suspended_field = "pending_interaction"
+
     def __init__(
         self,
         session_id: str,

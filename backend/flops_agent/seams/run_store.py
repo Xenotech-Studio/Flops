@@ -75,6 +75,14 @@ class RunStore(Protocol):
         """run 元信息（owner/session/状态/起止时间…），无则 None。形态由实现定义。"""
         ...
 
+    def get_latest_run_id(self, owner_id: str, session_id: str) -> str:
+        """这场会话最近一个 run 的 id（无则空串）。
+
+        「这场对话现在有没有 run 在跑」的跨进程一半：进程内问 ``runtime.runs``，
+        跨进程靠本索引 + ``get_meta().status`` 判活（``Runtime.active_run`` /
+        ``stop_session`` 便捷面用）。"""
+        ...
+
     def buffer_range(self, run_id: str, start: int) -> List[str]:
         """从 ``start`` 起读日志段（重连回放用）。"""
         ...
@@ -105,11 +113,16 @@ class InMemoryRunStore:
         self._buffers: Dict[str, List[str]] = {}
         self._meta: Dict[str, RunMeta] = {}
         self._stop: set = set()
+        self._latest: Dict[tuple, str] = {}
 
     # 日志段 + 终态
     def create_run(self, run_id: str, owner_id: str, session_id: str) -> None:
         self._meta[run_id] = RunMeta(run_id, owner_id, session_id, "running", time.time())
         self._buffers.setdefault(run_id, [])
+        self._latest[(owner_id, session_id)] = run_id
+
+    def get_latest_run_id(self, owner_id: str, session_id: str) -> str:
+        return self._latest.get((owner_id, session_id), "")
 
     def append_chunks(self, run_id: str, parts: List[str]) -> None:
         self._buffers.setdefault(run_id, []).extend(parts)

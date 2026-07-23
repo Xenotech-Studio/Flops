@@ -41,7 +41,7 @@ async def apply_resume_user_interaction(
     request_id: str,
     get_time_offset: Any,
     request_start_time: Any,
-    conversation: dict,
+    meta: dict,
     client_ip: str,
     _get_pending_user_interaction,
     _get_sensitive_review_key,
@@ -171,7 +171,7 @@ async def apply_resume_user_interaction(
         messages.append(_ui_tool_msg)
         llm_messages[:] = build_llm_messages_fn(
             messages,
-            conversation,
+            meta,
             format_metadata=_format_message_metadata,
             primary_system_l1_chars=_primary_cc,
             tools_schema_l1_chars=_tools_cc,
@@ -186,9 +186,9 @@ async def apply_resume_user_interaction(
         except Exception:
             pass
         try:
-            conversation["messages"] = messages
-            conversation["updated_at"] = datetime.now().isoformat()
-            conversation_store.save(user_id, conversation_id, conversation)
+            meta["messages"] = messages
+            meta["updated_at"] = datetime.now().isoformat()
+            conversation_store.save(user_id, conversation_id, meta)
         except Exception:
             pass
         out.sse_event = json.dumps(
@@ -221,28 +221,26 @@ def pending_user_interaction_key(user_id: str, conversation_id: str) -> str:
     return f"pending_user_interaction:{user_id}:{conversation_id}"
 
 
-def set_pending_user_interaction(user_id: str, conversation_id: str, marker: _Dict[str, _Any]) -> None:
-    """挂起本轮时落'待用户回应'标记。marker 至少含：kind / interaction_id / tool_call_id /
-    tool_index / run_id / created_at；敏感确认还含重跑所需的 tool_name + parsed_tool_args。"""
-    r = _app_state.redis_client_user
-    if not r or not user_id or not conversation_id:
-        return
-    try:
-        r.set(
-            pending_user_interaction_key(user_id, conversation_id),
-            _json.dumps(marker, ensure_ascii=False),
-            ex=_PUI_TTL,
-        )
-    except Exception:
-        _logging.getLogger(__name__).exception(
-            "set pending_user_interaction failed conv=%s", conversation_id
-        )
+# （set_pending_user_interaction 已退役：挂起标记写权收进内核 ——
+#   Runtime.mark_session_suspended 在挂起决策点写会话 meta（FlopsSession.suspended_field
+#   = "pending_user_interaction"）+ Database.patch_meta 手术落盘。）
 
 
 def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optional[_Dict[str, _Any]]:
+    """挂起标记读：会话根 meta 字段优先（内核维护）；过渡期回落旧独立 key
+    （迁移前挂起的会话，旧 key 带 TTL 自然消亡后可删本回落）。"""
     r = _app_state.redis_client_user
     if not r or not user_id or not conversation_id:
         return None
+    try:
+        raw = r.get(f"conversation:{user_id}:{conversation_id}")
+        if raw:
+            meta = _json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+            v = meta.get("pending_user_interaction") if isinstance(meta, dict) else None
+            if isinstance(v, dict) and v:
+                return v
+    except Exception:
+        pass
     try:
         raw = r.get(pending_user_interaction_key(user_id, conversation_id))
         if not raw:
@@ -254,6 +252,8 @@ def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optiona
 
 
 def clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
+    """旧独立 key 的清理器（过渡期）。会话 meta 上的标记由内核清
+    （Runtime.clear_session_suspended / run 收束守卫）—— 调用方两个都要清。"""
     r = _app_state.redis_client_user
     if not r or not user_id or not conversation_id:
         return

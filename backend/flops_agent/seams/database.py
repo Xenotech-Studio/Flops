@@ -107,7 +107,12 @@ class Database(Protocol):
         owner_id: str = "",
         keys: Optional[Mapping] = None,
     ) -> None:
-        """元数据局部更新。不触碰消息 —— 改个标题不该重写整段历史。"""
+        """元数据局部更新。不触碰消息 —— 改个标题不该重写整段历史。
+
+        约定：字段值为 ``None`` 表示**删除该字段**（内核用它撤下自己维护的
+        运行态标记，如 ``Session.active_run_field``）。实现应把 None 翻译成
+        移除而不是存一个 null。
+        """
         ...
 
     def create_session(
@@ -154,7 +159,12 @@ class InMemoryDatabase:
             msgs[index] = dict(message)
 
     def patch_meta(self, session_id, fields, *, owner_id="", keys=None):
-        self._meta.setdefault(session_id, {}).update(fields)
+        meta = self._meta.setdefault(session_id, {})
+        for k, v in fields.items():
+            if v is None:                # 协议约定：None = 删除该字段
+                meta.pop(k, None)
+            else:
+                meta[k] = v
 
     def create_session(self, session_id, *, owner_id="", meta=None):
         self._meta.setdefault(session_id, dict(meta or {}))

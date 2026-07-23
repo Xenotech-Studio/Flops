@@ -65,6 +65,7 @@ class Intent(str, Enum):
     RESUME_RUN = "resume_run"
     BACKGROUND_TRIGGER = "background_trigger"
     RESUME_INTERACTION = "resume_interaction"
+    SEND_QUEUE_TRIGGER = "send_queue_trigger"
 
     @property
     def starts_execution(self) -> bool:
@@ -85,6 +86,7 @@ class Intent(str, Enum):
         """
         return self in (
             Intent.RESUME_RUN, Intent.BACKGROUND_TRIGGER, Intent.RESUME_INTERACTION,
+            Intent.SEND_QUEUE_TRIGGER,
         )
 
 
@@ -93,6 +95,7 @@ _INTERNAL_ORDER = (
     ("internal_resume_run_id", Intent.RESUME_RUN),
     ("background_trigger", Intent.BACKGROUND_TRIGGER),
     ("resume_user_interaction", Intent.RESUME_INTERACTION),
+    ("send_queue_trigger", Intent.SEND_QUEUE_TRIGGER),
 )
 
 
@@ -172,6 +175,7 @@ class ChatRequest:
     internal_resume: bool
     background_trigger: bool
     resume_user_interaction: bool
+    send_queue_trigger: bool
     request_device_id: str
     active_device_id: str
     subscribe_only: bool
@@ -195,7 +199,7 @@ class ChatRequest:
         b = self
         if (not b.regenerate and not b.continue_agent and not b.internal_resume
                 and not b.background_trigger and not b.resume_user_interaction
-                and not b.msg_nonempty):
+                and not b.send_queue_trigger and not b.msg_nonempty):
             raise HTTPException(status_code=400, detail="Message is required")
 
         if b.background_trigger and (
@@ -285,6 +289,7 @@ def parse_chat_request(
     internal_resume = bool(internal_resume_run_id)
     background_trigger = b.get("background_trigger") is True
     resume_user_interaction = b.get("resume_user_interaction") is True
+    send_queue_trigger = b.get("send_queue_trigger") is True
     request_device_id = (b.get("device_id") or "").strip()
     active_device_id = request_device_id or (device_header or "").strip()
     subscribe_only = bool(b.get("subscribe_only"))
@@ -329,6 +334,7 @@ def parse_chat_request(
         internal_resume=internal_resume,
         background_trigger=background_trigger,
         resume_user_interaction=resume_user_interaction,
+        send_queue_trigger=send_queue_trigger,
         request_device_id=request_device_id,
         active_device_id=active_device_id,
         subscribe_only=subscribe_only,

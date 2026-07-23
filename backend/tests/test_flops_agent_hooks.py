@@ -50,7 +50,11 @@ def emitted():
 
 def _ctx(**fields):
     """配置当前裸 runner 的一轮步态（身份 + 干净消息列表 + 传入字段），返回该 runner。
-    钩子已是内核直接覆写（读 self），测试在同一 runner 实例上断言。"""
+    钩子已是内核直接覆写（读 self），测试在同一 runner 实例上断言。
+
+    ``conversation=X`` 测试词汇保留：conversation 别名已消灭（§5 第 4 步），
+    实体是 ``session.meta`` —— 这里翻译成会话桩的 meta。"""
+    from types import SimpleNamespace as _SN
     r = _CUR_RUNNER
     if r is not None:
         r._init_chat_state()
@@ -58,6 +62,12 @@ def _ctx(**fields):
         r.step = 0
         r.chat_messages = []
         r.llm_messages = []
+        if not hasattr(r, "session") or isinstance(getattr(r, "session", None), type(None)):
+            r.session = _SN(meta={}, messages=r.chat_messages, owner_id="u1",
+                            session_id="c1", agent=None)
+        conv = fields.pop("conversation", None)
+        if conv is not None:
+            r.session.meta = conv
         for k, v in fields.items():
             setattr(r, k, v)
     return r
@@ -80,8 +90,7 @@ def _mk_runner():
     r.emit = _types_cap.MethodType(_capture_emit, r)
     _EMITTED.clear()
     # drv_* 驱动层已消亡（钩子直调私有 helper）：触及重活 helper（_finish_run /
-    # _persist_cancel_snapshot / _try_continue_with_send_queue…）的测试在实例上
-    # 按需打桩，见各测试体。
+    # _persist_cancel_snapshot / pending_input…）的测试在实例上按需打桩，见各测试体。
     _CUR_RUNNER = r
     return r
 
@@ -274,19 +283,33 @@ def test_on_turn_end_drain_continues_and_emits():
 
 
 def test_on_turn_end_send_queue_continues():
+    """收束点消费待发队列（内核 pending_input 钩子）：原样 append + 续跑，
+    绝不补造 assistant 轮（zombie bug 回归守卫）。"""
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
-    hooks._try_continue_with_send_queue = lambda a, r: {"trigger": 1}
+
+    async def _fake_pending(self):
+        return [{"role": "user", "content": "queued!", "arrival": "trigger"}]
+
+    hooks.pending_input = _types_cap.MethodType(_fake_pending, hooks)
     _orig_sq = _frmod.send_queue_trigger_sse
-    _frmod.send_queue_trigger_sse = lambda t: f"data: sq:{t}\n\n"
+    _orig_store = _frmod._conversation_store
+    _frmod.send_queue_trigger_sse = lambda t: f"data: sq:{t['content']}\n\n"
+    _frmod._conversation_store = MagicMock()
     try:
-        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
+        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+                   request_start_time=0.0)
         dec = _run(hooks._turn_end())
     finally:
         _frmod.send_queue_trigger_sse = _orig_sq
+        _frmod._conversation_store = _orig_store
     assert dec.action is TurnAction.CONTINUE
-    assert emitted() == ["data: sq:{'trigger': 1}\n\n"]
+    assert hooks.chat_messages[-1]["content"] == "queued!"   # 原样 append
+    assert hooks.llm_messages[-1]["content"] == "queued!"    # 双列表镜像
+    # zombie 回归：投递不得补造任何 assistant 轮（历史上工具步末补空 assistant 落库）
+    assert all(m.get("role") != "assistant" for m in hooks.chat_messages)
+    assert emitted() == ["data: sq:queued!\n\n"]
     print("test_on_turn_end_send_queue_continues OK")
 
 
@@ -294,7 +317,11 @@ def test_on_turn_end_no_work_is_auto():
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = None
-    hooks._try_continue_with_send_queue = lambda a, r: None
+
+    async def _fake_pending(self):
+        return []
+
+    hooks.pending_input = _types_cap.MethodType(_fake_pending, hooks)
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
     dec = _run(hooks._turn_end())
     assert dec.action is TurnAction.AUTO
@@ -302,6 +329,27 @@ def test_on_turn_end_no_work_is_auto():
     assert dec.should_continue(had_tools=False) is False  # no tools → finish
     assert emitted() == []
     print("test_on_turn_end_no_work_is_auto OK")
+
+
+def test_should_continue_tool_step_skips_turn_end():
+    """工具步末不进 _turn_end：turn 级队列（待发/turn-end task drain）只在真收束点
+    消费 —— 该门禁是 zombie bug（工具步末消费待发队列 + 补空 assistant）的根除点。"""
+    hooks = _mk_runner()
+    ctx = _ctx()
+    hooks.had_tools = True
+    called = []
+
+    async def _fake_turn_end(self):
+        called.append(1)
+        return TurnDecision.auto()
+
+    hooks._turn_end = _types_cap.MethodType(_fake_turn_end, hooks)
+    assert _run(hooks.should_continue()) is True
+    assert not called                     # 工具步：直通续步，不触 turn 级投递
+    hooks.had_tools = False
+    assert _run(hooks.should_continue()) is False   # 收束点 + 无投递 → 结束
+    assert called == [1]
+    print("test_should_continue_tool_step_skips_turn_end OK")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
