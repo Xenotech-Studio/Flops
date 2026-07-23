@@ -828,7 +828,7 @@ class FlopsRunner(Runner):
 
     async def _generate_events(self):
         """一轮 chat 的事件流（原 server.generate_response 整体迁入）：
-        pre-loop 帧（标题 / 上下文投影）→ run_events 步循环 → 错误归类 → 收尾。"""
+        pre-loop 帧（标题 / 上下文投影）→ 内核 loop() 步循环（驱动 run_step）→ 错误归类 → 收尾。"""
         # regenerate timing：step 循环跨多轮 LLM call，用本生成器作用域的 guard
         # 保证首个 litellm 调用、首 thinking token、首文字 token 各只埋点 / 推送一次。
         request_id = self.request_id

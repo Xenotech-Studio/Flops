@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 _STREAM_END = object()
 
 
-# （AgentLoop 已退役 —— 2026-07-23 对齐审计 A2：生产是 FlopsRunner.run_events
+# （AgentLoop 已退役 —— 2026-07-23 对齐审计 A2：生产是 FlopsRunner.run_step
 #   （其移植版），steward 走 Runner 基循环，runtime.ask 走 start()。本模块只剩
 #   流累积 / 工具归一 / 可调用执行器等共用件。）
 
