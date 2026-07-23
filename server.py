@@ -3476,37 +3476,13 @@ async def test_tool(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/cocoder/list_dirs")
-async def cocoder_list_dirs(
-    body: dict,
-    user_id: str = Depends(get_current_user_id),
-):
+def _cocoder_require_online_executor(user_id: str, requested_executor_id: str, tool_name: str) -> str:
     """
-    批量列举执行端上的多个目录（Cocoder 文件树嵌套展开专用）。
-    body: { "device_id": str, "paths": [str, ...] }
-    对每个 path 在同一执行端上并发跑 local_list_files(max_depth:0)，一次 HTTP 往返拿回全部结果，
-    避免前端逐目录发 /api/tools/test 造成的并发竞态 / 超时（每个目录一个请求 → 折叠再展开才恢复）。
-    返回: { "ok": True, "results": { <path>: {"ok": True, "base_path", "entries"} | {"ok": False, "error"} } }
-    认证与在线/能力校验与 /api/tools/test 的 local_* 分支一致。
+    /api/cocoder/* 专用 API 的公共前置：解析执行端别名 → 在线校验 → 能力校验。
+    语义与 /api/tools/test 的 local_* 分支一致；通过则返回规范化 device_id，否则 raise 400。
     """
-    requested_executor_id = str(body.get("device_id") or "").strip()
-    raw_paths = body.get("paths")
-    if not isinstance(raw_paths, list):
-        raise HTTPException(status_code=400, detail="paths must be a list")
-    # 去重保序：同一目录只列一次；空串丢弃。
-    paths: List[str] = []
-    _seen_paths: set = set()
-    for p in raw_paths:
-        s = str(p or "")
-        if not s or s in _seen_paths:
-            continue
-        _seen_paths.add(s)
-        paths.append(s)
     if not requested_executor_id:
         raise HTTPException(status_code=400, detail="device_id is required")
-    if not paths:
-        return {"ok": True, "results": {}}
-
     resolved = _resolve_executor_id(user_id, requested_executor_id)
     if not resolved.get("ok"):
         if resolved.get("reason") == "ambiguous":
@@ -3530,10 +3506,9 @@ async def cocoder_list_dirs(
         executor_data = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
-    executor_state = _executor_online_state(executor_data)
-    if not executor_state.get("online"):
+    if not _executor_online_state(executor_data).get("online"):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
-    required_caps = _subagent_required_caps("local_list_files", {})
+    required_caps = _subagent_required_caps(tool_name, {})
     executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
     if not isinstance(executor_caps, list):
         executor_caps = []
@@ -3543,29 +3518,83 @@ async def cocoder_list_dirs(
             status_code=400,
             detail=f"Executor {active_device_id} missing capabilities: {missing}",
         )
+    return active_device_id
+
+
+async def _cocoder_run_local_tool(
+    user_id: str, device_id: str, tool_name: str, arguments: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    在执行端上跑一个 local_* 工具，把结果规范化为 {"ok": True, **result} | {"ok": False, "error"}。
+    工具级失败（含执行端 "Unknown local tool"）不 raise —— 以 200 + ok:false 返回，
+    前端靠 error 文案区分「工具未部署」vs「真实错误」（cocoderProbeStat 依赖这一点）。
+    """
+    task_id = uuid.uuid4().hex
+    try:
+        timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=device_id,
+            task_id=task_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            stream_sink=None,
+            timeout_seconds=timeout_seconds,
+            conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.exception("cocoder %s failed", tool_name)
+        return {"ok": False, "error": str(e)}
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "invalid executor result"}
+    if result.get("success") is False or result.get("ok") is False:
+        return {"ok": False, "error": str(result.get("error") or f"{tool_name} failed")}
+    out = {k: v for k, v in result.items() if k not in ("ok", "success")}
+    out["ok"] = True
+    return out
+
+
+@app.post("/api/cocoder/list_dirs")
+async def cocoder_list_dirs(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    批量列举执行端上的多个目录（Cocoder 文件树嵌套展开专用）。
+    body: { "device_id": str, "paths": [str, ...] }
+    对每个 path 在同一执行端上并发跑 local_list_files(max_depth:0)，一次 HTTP 往返拿回全部结果，
+    避免前端逐目录发请求造成的并发竞态 / 超时（每个目录一个请求 → 折叠再展开才恢复）。
+    返回: { "ok": True, "results": { <path>: {"ok": True, "base_path", "entries"} | {"ok": False, "error"} } }
+    """
+    requested_executor_id = str(body.get("device_id") or "").strip()
+    raw_paths = body.get("paths")
+    if not isinstance(raw_paths, list):
+        raise HTTPException(status_code=400, detail="paths must be a list")
+    # 去重保序：同一目录只列一次；空串丢弃。
+    paths: List[str] = []
+    _seen_paths: set = set()
+    for p in raw_paths:
+        s = str(p or "")
+        if not s or s in _seen_paths:
+            continue
+        _seen_paths.add(s)
+        paths.append(s)
+    if not requested_executor_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if not paths:
+        return {"ok": True, "results": {}}
+
+    active_device_id = _cocoder_require_online_executor(user_id, requested_executor_id, "local_list_files")
 
     async def _list_one(path: str) -> Dict[str, Any]:
-        arguments = {"device_id": active_device_id, "path": path, "max_depth": 0}
-        task_id = uuid.uuid4().hex
-        try:
-            timeout_seconds = _tool_wait_timeout_seconds("local_list_files", arguments)
-            result = await _send_run_tool_and_wait_stream(
-                user_id=user_id,
-                device_id=active_device_id,
-                task_id=task_id,
-                tool_name="local_list_files",
-                arguments=arguments,
-                stream_sink=None,
-                timeout_seconds=timeout_seconds,
-                conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
-            )
-        except Exception as e:  # noqa: BLE001 — 单目录失败不拖垮整批
-            logger.exception("cocoder/list_dirs local_list_files failed for %s", path)
-            return {"ok": False, "error": str(e)}
-        if not isinstance(result, dict):
-            return {"ok": False, "error": "invalid executor result"}
-        if result.get("success") is False or result.get("ok") is False:
-            return {"ok": False, "error": str(result.get("error") or "list failed")}
+        result = await _cocoder_run_local_tool(
+            user_id,
+            active_device_id,
+            "local_list_files",
+            {"device_id": active_device_id, "path": path, "max_depth": 0},
+        )
+        if not result.get("ok"):
+            return result
         return {
             "ok": True,
             "base_path": result.get("base_path"),
@@ -3574,6 +3603,100 @@ async def cocoder_list_dirs(
 
     outcomes = await asyncio.gather(*[_list_one(p) for p in paths])
     return {"ok": True, "results": {p: outcomes[i] for i, p in enumerate(paths)}}
+
+
+@app.post("/api/cocoder/read_file")
+async def cocoder_read_file(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    读执行端上单个文件（Cocoder 编辑器打开/探测文件头专用）。
+    body: { "device_id": str, "path": str, "offset"?: int, "limit"?: int }（offset/limit 为行语义，透传 local_read_file）。
+    返回: { "ok": True, "content", "truncated"?, "total_bytes"?, "total_lines"?, ... } | { "ok": False, "error" }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    path = str(body.get("path") or "")
+    if not path:
+        raise HTTPException(status_code=400, detail="path is required")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_read_file")
+    arguments: Dict[str, Any] = {"device_id": active_device_id, "path": path}
+    for k in ("offset", "limit"):
+        v = body.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            arguments[k] = int(v)
+    return await _cocoder_run_local_tool(user_id, active_device_id, "local_read_file", arguments)
+
+
+@app.post("/api/cocoder/write_file")
+async def cocoder_write_file(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    写执行端上单个文件（整文件覆盖写，Cocoder 编辑器保存专用）。
+    body: { "device_id": str, "path": str, "content": str }
+    返回: { "ok": True, ... } | { "ok": False, "error" }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    path = str(body.get("path") or "")
+    if not path:
+        raise HTTPException(status_code=400, detail="path is required")
+    content = body.get("content")
+    content = "" if content is None else str(content)
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_write_file")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_write_file",
+        {"device_id": active_device_id, "path": path, "content": content},
+    )
+
+
+@app.post("/api/cocoder/stat_file")
+async def cocoder_stat_file(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    stat 执行端上单个文件（size/mtime/head_hash，Cocoder 外部改动探测专用）。
+    body: { "device_id": str, "path": str }
+    返回: { "ok": True, "size_bytes"?, "mtime"?, "head_hash"?, ... } | { "ok": False, "error" }
+    注意：path 允许为空串 —— 前端用 path:"" 探测执行端是否部署了 local_stat_file
+    （靠工具级 "path is required" vs "Unknown local tool" 区分），server 不做 path 校验。
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    path = str(body.get("path") or "")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_stat_file")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_stat_file",
+        {"device_id": active_device_id, "path": path},
+    )
+
+
+@app.post("/api/cocoder/exec_command")
+async def cocoder_exec_command(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    在执行端上跑一条 shell 命令（Cocoder 文件树拖拽移动 mv/Move-Item 专用）。
+    body: { "device_id": str, "command": str }
+    返回: { "ok": True, "stdout"?, "stderr"?, "exit_code"?, ... } | { "ok": False, "error" }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    command = str(body.get("command") or "")
+    if not command.strip():
+        raise HTTPException(status_code=400, detail="command is required")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_exec_command")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_exec_command",
+        {"device_id": active_device_id, "command": command},
+    )
 
 
 @app.post("/api/tools/test/stream")
