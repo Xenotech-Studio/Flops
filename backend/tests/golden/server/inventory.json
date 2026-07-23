@@ -1,7 +1,8 @@
 {
   "plain_text": {
-    "frames": 10,
+    "frames": 11,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 1,
@@ -12,11 +13,12 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "44bfcb60da4b458883aa6ad8d481d79b"
+    "conversation_id": "c9d1194d26a641738b2022e716fdbced"
   },
   "reasoning_then_text": {
-    "frames": 11,
+    "frames": 12,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 1,
@@ -28,11 +30,12 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "da17cf68a1d2409e85829a3950572be3"
+    "conversation_id": "b70a50eee0674736a6522de679c2c545"
   },
   "single_tool": {
-    "frames": 26,
+    "frames": 27,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 3,
@@ -52,11 +55,12 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "1ed81e61e7c84309a915408ec06bfeff"
+    "conversation_id": "2098065a75594734b6594b2c654b0de0"
   },
   "multi_step_tool_with_text": {
-    "frames": 28,
+    "frames": 29,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 3,
@@ -76,22 +80,24 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "9f9bc6f0cc704647a031880fcc16f5df"
+    "conversation_id": "f25222a9581c4164910222aa9eab12ff"
   },
   "llm_error": {
-    "frames": 5,
+    "frames": 6,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 1,
       "step_timings": 1,
       "error_done": 1
     },
-    "conversation_id": "c8ea0319eccc4c41b8e52c5a4382460f"
+    "conversation_id": "094f5ea5a12c45b782bee6ca1815f162"
   },
   "malformed_args": {
-    "frames": 27,
+    "frames": 28,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 3,
@@ -111,11 +117,12 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "9b8a67eb5b604314b999c824acfc4dae"
+    "conversation_id": "b0f22f399f734ae8b2d93c5540ac15ae"
   },
   "ask_suspend": {
-    "frames": 12,
+    "frames": 13,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 1,
@@ -129,11 +136,12 @@
       "ask_user_question_required": 1,
       "suspended_awaiting_user": 1
     },
-    "conversation_id": "313c631b374c4695860481c23712629f"
+    "conversation_id": "0c8301a7a5d34065a79e0e4946d34590"
   },
   "cancel_midstream": {
-    "frames": 8,
+    "frames": 9,
     "types": {
+      "v2_run": 1,
       "conversation_title": 1,
       "context_projection_l1": 1,
       "thinking": 1,
@@ -143,11 +151,12 @@
       "content_delta": 1,
       "cancelled": 1
     },
-    "conversation_id": "1eb7a20063424de7bba5f38e0b003e04"
+    "conversation_id": "e797e1e218e6425da05f2f6ca810a629"
   },
   "regenerate": {
-    "frames": 17,
+    "frames": 19,
     "types": {
+      "v2_run": 2,
       "conversation_title": 1,
       "context_projection_l1": 2,
       "thinking": 2,
@@ -158,11 +167,12 @@
       "usage": 2,
       "done": 2
     },
-    "conversation_id": "9c3f88a193504e57ac0cc8c2a9bb3e71"
+    "conversation_id": "0fe9f4686d63434f891e9de9846a8769"
   },
   "continue_agent": {
-    "frames": 17,
+    "frames": 19,
     "types": {
+      "v2_run": 2,
       "conversation_title": 1,
       "context_projection_l1": 2,
       "thinking": 2,
@@ -173,11 +183,12 @@
       "usage": 2,
       "done": 2
     },
-    "conversation_id": "1d553fe7fd41491ab44876beff482085"
+    "conversation_id": "6bfdac7fa2ac4390b5e48054f495280a"
   },
   "ask_suspend_then_resume": {
-    "frames": 21,
+    "frames": 23,
     "types": {
+      "v2_run": 2,
       "conversation_title": 1,
       "context_projection_l1": 2,
       "thinking": 2,
@@ -197,6 +208,6 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "e44f439de9f7483d8b933e05722a0bff"
+    "conversation_id": "0bda1cb72757473d9200f095d04bd083"
   }
 }

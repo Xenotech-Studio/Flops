@@ -259,6 +259,9 @@ def normalize_frames(frames):
         # 工具结果内容易变（如真实时间）：保留形状、掩掉值
         if payload.get("type") == "tool_result":
             payload["result"] = "<TOOL_RESULT>"
+        # server_version 随发版漂（v2_run prelude 帧带它）：掩值（与 sub 归一化一致）
+        if "server_version" in payload:
+            payload["server_version"] = "<V>"
         lines.append(json.dumps(_mask(payload), ensure_ascii=False, sort_keys=True))
     return "\n".join(lines) + "\n"
 
@@ -345,18 +348,11 @@ async def _amain(args):
     # 2) 鉴权注入测试用户（依赖对象是 server 里工厂造的那个，不是 user_apis 的原函数）
     server.app.dependency_overrides[server.get_current_user_id] = lambda: TEST_USER
 
-    # 3) tee _sse_serialize：录 generate_response 产出的每一帧（序列化后）
+    # 3) 帧录制：序列化搬进 FlopsRunner.emit 后，帧的必经之路是 emit 的 _FRAME_TAP
+    #    钩子（每条落入 run 的 SSE 字符串）。取代旧的 server._sse_serialize tee。
     record: list = []
-    _orig_serialize = server._sse_serialize
-
-    def _tee(gen):
-        async def _wrapped():
-            async for item in _orig_serialize(gen):
-                record.append(item)
-                yield item
-        return _wrapped()
-
-    server._sse_serialize = _tee
+    import conversation_system.flops_runner as _flops_runner_mod
+    _flops_runner_mod._FRAME_TAP = record.append
 
     os.makedirs(GOLDEN_DIR, exist_ok=True)
     inventory: dict = {}
