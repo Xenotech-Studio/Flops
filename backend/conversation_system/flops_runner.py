@@ -1500,14 +1500,20 @@ class FlopsRunner(Runner):
         reasoning_ended_ts = self.reasoning_ended_ts
         _last_call_meta = self.last_call_meta
         _run_finalize.drop_kernel_appended_tail(self.chat_messages, self.chat_run_id)
+        # 收尾 meta 对齐：并入运行期间别的写者（工具/端点手术写）落下的会话级字段，
+        # 避免随后的全量根 meta SET 用本轮陈旧快照覆盖它们。只需要 meta ——
+        # 曾在这里 `_conversation_store.load()` 全量装载+解密整个对话（O(n) 且同步
+        # 钉事件循环），末 token→done 的延迟随对话长度线性涨（2026-07-23 修）。
         try:
-            _merged = _conversation_store.load(self.user_id, self.conversation_id)
-            if _merged:
-                for _k, _v in _merged.items():
-                    if _k not in ("messages", "context_summaries"):
-                        self.session.meta[_k] = _v
+            _db = getattr(self.runtime, "database", None)
+            _meta_now = (
+                _db.load_meta(self.conversation_id, owner_id=self.user_id) if _db is not None else None
+            ) or {}
+            for _k, _v in _meta_now.items():
+                if _k not in ("messages", "context_summaries"):
+                    self.session.meta[_k] = _v
         except Exception as e:
-            logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话失败，使用内存中的 conversation: {e}")
+            logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 收尾 meta 对齐失败，使用内存中的 meta: {e}")
         final_messages = self.chat_messages
         _landed = _run_finalize.land_final_assistant_message(
             final_messages,
@@ -1545,7 +1551,12 @@ class FlopsRunner(Runner):
             )
         except Exception as _ue:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 合并 usage_stats 失败: {_ue}", exc_info=False)
+        _t_finish_save = time.time()
         _conversation_store.save(self.user_id, self.conversation_id, final_conversation)
+        logger.info(
+            f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+            f"收尾落库完成（{(time.time() - _t_finish_save) * 1000:.0f}ms，{len(final_messages)} 条）"
+        )
         # 标题 agent（后台）：触发条件见 run_finalize.should_run_title_agent
         if _run_finalize.should_run_title_agent(final_conversation, final_messages):
             _messages_for_title = _run_finalize.build_title_agent_input(final_messages)
