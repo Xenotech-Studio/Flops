@@ -2,10 +2,13 @@
 
 **位置刻意在产品侧**：内核里出现产品专用 Runner，就等于产品知识又住回内核了。
 
-现状（2026-07-23，循环塌缩完成）：**内核 ``Runner.loop()`` 是唯一生产步循环**，
-驱动本类的 ``run_step()``（一步的产品步体）与钩子（``_h_*`` 帧发射体）。已无
-平行的 ``run_events`` 生成器、无 ``ctx`` 事件队列、无 ``drv_*_sse`` 桥接：钩子
-直接 ``await self.emit(事件对象)``，``FlopsRunner.emit`` 收口 wire 序列化。
+现状（2026-07-23，指向内核塌缩完成）：**内核 ``Runner.loop()`` 是唯一生产步循环**，
+驱动本类的 ``run_step()``（一步的产品步体）；每个覆写点是内核钩子的**直接实现**
+（``plan_step`` / ``build_request`` / ``on_chunk`` / ``on_event`` / ``on_stream_end``
+/ ``build_reply`` / ``prepare_dispatch`` / ``before_tool`` / ``after_execute`` /
+``after_tool`` / ``build_tool_message`` / ``on_step_end`` / ``on_cancelled`` /
+``on_loop_end`` …），无 ``_h_*`` 间接层、无 ``ctx`` 事件队列、无 ``drv_*_sse`` 桥接：
+钩子直接 ``await self.emit(事件对象)``，``FlopsRunner.emit`` 收口 wire 序列化。
 
 覆写点映射（2026-07-22 逐个核实）
 ---------------------------------
@@ -39,7 +42,7 @@ LLM、``on_stream_end``、``prepare_dispatch``、``after_execute`` 交互、产�
 迁移怎么走
 ----------
 
-主要是**改名 + 把 ``ctx.scratch`` 里的状态挪到 ``self``**：per-run Runner 实例本来就是
+主要是**改名 + 把 ``self.scratch`` 里的状态挪到 ``self``**：per-run Runner 实例本来就是
 为了消灭 scratch 字典而设的（状态住在 ``self`` 上，不必按字符串键存取）。
 
 顺序建议：
@@ -118,7 +121,6 @@ from usage_system.metering import (
     set_conversation_usage_tracker,
     stream_extra_kwargs_for_usage,
 )
-from flops_agent.context import AgentContext
 from llm_system import error_reporting as _err_report
 try:
     from common.proxy_config import llm_proxy_env_for_model
@@ -576,7 +578,7 @@ class RunTimeline:
 class FlopsRunner(Runner):
     """Flops 的一轮对话执行。**内核 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
     步循环（max_steps / 取消 / step++ / should_continue / 收束 + 终帧）归内核，
-    产品只提供一步的步体（run_step）与各钩子（``_h_*`` 帧发射体）。emit 经
+    产品只提供一步的步体（run_step）与内核钩子的直接覆写。emit 经
     ``FlopsRunner.emit`` 序列化为 SSE 字节。
     """
 
@@ -618,7 +620,6 @@ class FlopsRunner(Runner):
         self.conv_key = ""
         self.chat_messages: List[Dict[str, Any]] = []      # 基类 messages 是 session 属性视图，故用别名
         self.llm_messages: List[Dict[str, Any]] = []
-        self.agent_ctx: Any = None
         self.client_ip = ""
         self.active_device_id: Any = None
         self.regenerate = False
@@ -1005,25 +1006,13 @@ class FlopsRunner(Runner):
                 f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
             )
 
-            # kernel 循环上下文：per-slot 数据经 scratch 只剩 dispatch 适配器三键，
-            # 其余业务态全在 self（Phase B）。
-            agent_ctx = AgentContext(
-                user_id=self.user_id,
-                conversation_id=self.conversation_id,
-                request_id=request_id,
-                client_ip=self.client_ip,
-                messages=self.chat_messages,
-                llm_messages=self.llm_messages,
-            )
-            self.agent_ctx = agent_ctx
-            self._loop_ctx = agent_ctx   # run_step / 收束钩子从此取 ctx
             if self.run is not None and _executor_inflight_cancel is not None:
                 # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
                 _uid, _cid = self.user_id, self.conversation_id
                 self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
 
             # loop-start seam（产品：context_projection_l1 —— 生产恒 None，投影帧已在上方直接发）
-            await self._h_on_loop_start(agent_ctx)
+            await self.on_loop_start()
 
             try:
                 # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
@@ -1098,8 +1087,7 @@ class FlopsRunner(Runner):
         # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
         # （如挂起轮的 assistant），解决续起后刷新/接流时本轮挂起前消息丢失的问题。
         #
-        # 每步元信息（reasoning / 耗时 / last_call_meta）从 self.agent_ctx.scratch 读：
-        # 写它们的是驱动闭包（已搬到模块级工厂），跨函数作用域，只能经 scratch 传递。
+        # 每步元信息（reasoning / 耗时 / last_call_meta）从 self 实例属性读。
         d: Dict[str, Any] = {"role": "assistant", "content": content or "", "run_id": self.chat_run_id}
         _rc = self.reasoning_message_content or ""
         if _rc.strip():
@@ -1975,21 +1963,17 @@ class FlopsRunner(Runner):
                 pass
 
 
-    # ── 已迁入的钩子体（Run 统一第 8 步：逐条从 _FlopsRunHooks 搬来）────────
-    #
-    # 命名 `_h_<hook>` = 过渡期 pull 形态的产品步骤；体内 `self.hooks.X(...)` 是
-    # 原 `super().X(...)`（该方法已从 _FlopsRunHooks 删除，属性解析恰好落到基类
-    # _FlopsAgentHooks 的同一实现——帧发射层还没搬，搬完后这些调用再逐条内联）。
+    # ── 内核钩子的产品覆写（内核 run_step / loop 直接驱动，无 _h_* 间接层）──────
 
-    async def _h_before_step(self, ctx):
+    async def plan_step(self) -> StepPlan:
         """step top：产品步态刷新 → 挂起重入 → 帧发射层桥接/Phase-5.C resume。"""
         prep = self.drv_prepare_step
         if prep is not None:
-            prep(ctx.step)
+            prep(self.step)
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
         # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
         # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
-        if ctx.step == 0:
+        if self.step == 0:
             resume_ui = self.drv_apply_resume_user_interaction
             if resume_ui is not None:
                 _rio = await resume_ui()
@@ -1998,7 +1982,7 @@ class FlopsRunner(Runner):
                         await self.emit(f"data: {_rio.sse_event}\n\n")
                     if getattr(_rio, "should_return", False):
                         return StepPlan.finish("resume_user_interaction")
-        return await self._plan_step_bridges(ctx)
+        return await self._plan_step_bridges()
 
     @staticmethod
     def _recent_assistant_has_reasoning(messages) -> bool:
@@ -2010,7 +1994,7 @@ class FlopsRunner(Runner):
             for _m in messages[-12:]
         )
 
-    async def _plan_step_bridges(self, ctx) -> StepPlan:
+    async def _plan_step_bridges(self) -> StepPlan:
         """步顶桥接注入 → SKIP_LLM，否则 PROCEED（原基类 before_step 体）。
 
         1. Phase-5.C resume —— step 0 且尾条 assistant.tool_calls 悬空 + Redis
@@ -2018,12 +2002,12 @@ class FlopsRunner(Runner):
         2. ask_user_question 桥接 —— staged 的子 agent 提问 → 注入合成 ask_user_question。
         3. subagent_continue 桥接 —— staged 的用户答案 → 注入合成 subagent_continue。
         """
-        step = ctx.step
-        request_id = ctx.request_id
+        step = self.step
+        request_id = self.request_id
         request_start_time = (self.request_start_time or 0.0)
         chat_run_id = (self.chat_run_id or "")
-        messages = ctx.messages
-        llm_messages = ctx.llm_messages
+        messages = self.chat_messages
+        llm_messages = self.llm_messages
         self.resume_dispatch_only_this_step = False
         redis_client = app_state.redis_client_user
 
@@ -2141,14 +2125,14 @@ class FlopsRunner(Runner):
 
         return StepPlan.call_llm()
 
-    async def _h_build_request(self, ctx):
+    async def build_request(self) -> Dict[str, Any]:
         """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
         if not self.resume_dispatch_only_this_step:
             await self.emit(_ev.ReasoningDelta(phase="start"))
         mark = self.mark_timing
         if mark is not None and not self._timing_step_emitted:
             mark("llm_call_start")
-        req = await self._build_completion_kw(ctx)
+        req = await self._build_completion_kw()
         # 请求即将发出：本步计时基线 + TTFT 起点。
         self._step_started_at = time.time()
         if mark is not None and not self._ts_await_marked:
@@ -2157,7 +2141,7 @@ class FlopsRunner(Runner):
         return req
 
 
-    async def _build_completion_kw(self, ctx):
+    async def _build_completion_kw(self):
         """本步 LLM completion kwargs（原基类 build_request 体）：dashscope 显式
         cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 → 视觉首轮省 tools
         判定 → 请求落盘 → litellm model/kwargs + smart thinking → 组装。
@@ -2165,10 +2149,10 @@ class FlopsRunner(Runner):
         request_params）写回 scratch。"""
         model_for_user = self.model_for_user
         available_tools = self.available_tools or []
-        step = ctx.step
-        request_id = ctx.request_id
-        conversation_id = ctx.conversation_id
-        user_id = ctx.user_id
+        step = self.step
+        request_id = self.request_id
+        conversation_id = self.conversation_id
+        user_id = self.user_id
         request_start_time = (self.request_start_time or 0.0)
 
         msgs_before_context_cache = self.msgs_before_context_cache
@@ -2245,7 +2229,7 @@ class FlopsRunner(Runner):
         if self.step_timings is not None and not self._timing_step_emitted:
             self._timing_step_emitted = True
             await self.emit(_ev.ProductEvent('step_timings', {
-                'type': 'step_timings', 'conversation_id': ctx.conversation_id,
+                'type': 'step_timings', 'conversation_id': self.conversation_id,
                 'run_id': (self.chat_run_id or ""), 'timings': dict(self.step_timings),
             }))
 
@@ -2264,7 +2248,7 @@ class FlopsRunner(Runner):
         self.request_params = _request_params
         return _completion_kw
 
-    async def _h_on_stream_end(self, ctx) -> None:
+    async def on_stream_end(self) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
         if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
             self.reasoning_ended_ts = time.monotonic()
@@ -2286,7 +2270,7 @@ class FlopsRunner(Runner):
             usage=usage,
             cache_stats=extract_context_cache_stats_from_usage(self._last_stream_usage_raw),
             finish_reason=self._stream_finish_reason,
-            step=ctx.step + 1,
+            step=self.step + 1,
             duration_s=time.time() - (self._step_started_at or time.time()),
             request_params=self.request_params,
             time_to_first_token_ms=(self.compute_ttft_ms or (lambda: 0))(),
@@ -2294,7 +2278,7 @@ class FlopsRunner(Runner):
             text_generation_ms=(self.compute_text_generation_ms or (lambda: 0))(),
         )
 
-    async def _h_after_tool(self, call, result, ctx):
+    async def after_tool(self, call, result):
         """结果整形（终端折叠归一 + agent_blocks 兜底 + pending_question staging）
         + subagent duration_seconds + ask 桥接续接。"""
         tool_name = call.function.name
@@ -2373,34 +2357,34 @@ class FlopsRunner(Runner):
             self.bridge_subagent_ctx = None
         return result
 
-    async def _h_on_loop_start(self, ctx) -> None:
+    async def on_loop_start(self) -> None:
         """入场帧：context_projection_l1（循环侧 staged 时）。"""
         _proj_l1 = self.context_projection_l1
         if _proj_l1 is not None:
             await self.emit(_ev.ProductEvent('context_projection_l1', {
-                'type': 'context_projection_l1', 'conversation_id': ctx.conversation_id,
+                'type': 'context_projection_l1', 'conversation_id': self.conversation_id,
                 'context_projection_l1': _proj_l1,
             }, ensure_ascii=False))
 
-    async def _h_on_event(self, event, ctx):
+    async def on_event(self, event):
         """流事件透传，在首个实质 chunk / 首个正文处发流式计时帧。"""
         tname = type(event).__name__
         if tname in ("TextDelta", "ReasoningDelta", "ToolCallStarted", "ToolCallArgsDelta"):
             if not self._timing_stream_emitted and self.timings_stream is not None:
                 self._timing_stream_emitted = True
                 await self.emit(_ev.ProductEvent('step_timings_stream', {
-                    'type': 'step_timings_stream', 'conversation_id': ctx.conversation_id,
+                    'type': 'step_timings_stream', 'conversation_id': self.conversation_id,
                     'run_id': (self.chat_run_id or ""), 'timings': self.timings_stream,
                 }))
         if tname == "TextDelta" and not self._timing_final_emitted and self.timings_final is not None:
             self._timing_final_emitted = True
             await self.emit(_ev.ProductEvent('step_timings_final', {
-                'type': 'step_timings_final', 'conversation_id': ctx.conversation_id,
+                'type': 'step_timings_final', 'conversation_id': self.conversation_id,
                 'run_id': (self.chat_run_id or ""), 'timings': self.timings_final,
             }))
         return event
 
-    async def _h_on_tool_executing(self, call, idx, ctx) -> None:
+    async def on_tool_executing(self, call, idx) -> None:
         """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
         tool_name = call.function.name
         tool_args_text = self.tool_args_text
@@ -2413,7 +2397,7 @@ class FlopsRunner(Runner):
         }))
         await self.emit(_ev.ToolResultDelta(idx, {'set': {}}))
 
-    async def _h_on_chunk(self, chunk, ctx) -> None:
+    async def on_chunk(self, chunk) -> None:
         """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
         mark = self.mark_timing
         timings = self.step_timings or {}
@@ -2465,7 +2449,7 @@ class FlopsRunner(Runner):
         if has_text:
             txt = delta.content
             logger.info(
-                f"[{ctx.request_id}] [TEXT流式] "
+                f"[{self.request_id}] [TEXT流式] "
                 f"{(txt or '').replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
             )
             self.assistant_message = (self.assistant_message or "") + txt
@@ -2520,14 +2504,14 @@ class FlopsRunner(Runner):
                     if getattr(fn, "arguments", None):
                         acc[i]["function"]["arguments"] += fn.arguments
 
-    async def _h_before_tool(self, call, ctx):
+    async def before_tool(self, call):
         """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
         DENY 槽补帧。"""
         stage = self.drv_stage_tool_slot
         i = int((self._dispatch_slot or 0))
         if stage is not None:
             stage(i)
-        gate = await self._gate_tool(call, ctx)
+        gate = await self._gate_tool(call)
         if gate.action is ToolAction.DENY:
             # 内联 15542-15586 帧序：DENY 槽同样走 ready(改写后)/executing/tool_start/
             # 流开启 set{}，内核 DENY 短路不发这些帧 → 在此补齐
@@ -2545,7 +2529,7 @@ class FlopsRunner(Runner):
             await self.emit(_ev.ToolResultDelta(i, {'set': {}}))
         return gate
 
-    async def _gate_tool(self, call, ctx) -> ToolGate:
+    async def _gate_tool(self, call) -> ToolGate:
         """执行前门禁（原基类 before_tool 体）：两类 args-only skip 走既有跳执行通道。
         - FlowDoc 写→读矫正（就地改 tool_calls_dict[i]，代执行出预构造 doc_read 结果）
         - 参数非法/截断 → 罐头错误结果让模型改正（防 partial-stream 卡死）
@@ -2557,8 +2541,8 @@ class FlopsRunner(Runner):
         _coerced, _coerced_res = await _flowdoc_coerce_write_to_read_if_gate_blocked(
             tool_name=tool_name,
             parsed_tool_args=self.parsed_tool_args,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=self.user_id,
+            conversation_id=self.conversation_id,
             flops_authorization=self.flops_authorization,
             tool_calls_dict=tool_calls_dict,
             assistant_msg=self.assistant_msg,
@@ -2603,7 +2587,7 @@ class FlopsRunner(Runner):
         self.skip_kind = None
         return ToolGate.proceed()
 
-    async def _block_wait(self, ctx, kind):
+    async def _block_wait(self, kind):
         """通用阻塞等待异步生成器：轮询已解出的结果，间歇发保活帧。
         产品经 runner 属性提供 ``<kind>_poll``（async () -> result|None）及可选
         ``<kind>_keepalive`` / ``_timeout`` / ``_timeout_result``（None = 用默认）。"""
@@ -2632,7 +2616,7 @@ class FlopsRunner(Runner):
             since_keepalive += interval
         yield None, timeout_result
 
-    async def _h_after_execute(self, call, result, idx, ctx):
+    async def after_execute(self, call, result, idx):
         """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
         敏感命令二次确认同款。staging 闭包与 _stage_ask_user_question/_block_wait
         仍住在帧发射层（self.hooks），随基类搬迁一起迁入。"""
@@ -2657,7 +2641,7 @@ class FlopsRunner(Runner):
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
                 })
-            return Interaction.wait_for(self._block_wait(ctx, "ask"))
+            return Interaction.wait_for(self._block_wait("ask"))
         # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
         # 不走帧发射层默认：那边会把 staged 的 Suspended 先 emit 一次、循环又发一次。
         if isinstance(result, dict) and result.get("requires_double_check"):
@@ -2680,7 +2664,7 @@ class FlopsRunner(Runner):
                 if self.safety_rejected:
                     return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
                 if self.safety_poll is not None:
-                    return Interaction.wait_for(self._block_wait(ctx, "safety"))
+                    return Interaction.wait_for(self._block_wait("safety"))
                 return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
         # ── 原基类 after_execute 兜底尾巴（上面两分支未命中时）────────────────
         # ask/sensitive 的主路径已在本方法上段拦截；下面两个分支只有在 staging 闭包
@@ -2697,7 +2681,7 @@ class FlopsRunner(Runner):
                     'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
                     'index': idx, 'done': True,
                 })
-            return Interaction.wait_for(self._block_wait(ctx, "ask"))
+            return Interaction.wait_for(self._block_wait("ask"))
         if isinstance(result, dict) and result.get("requires_double_check"):
             stage = self.safety_stage   # loop 侧注入的 () -> None（跑 _stage_safety_review）
             if callable(stage):
@@ -2711,18 +2695,18 @@ class FlopsRunner(Runner):
             if self.safety_rejected:
                 return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
             if self.safety_poll is not None:
-                return Interaction.wait_for(self._block_wait(ctx, "safety"))
+                return Interaction.wait_for(self._block_wait("safety"))
             return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
         return Interaction.proceed()
 
-    async def _h_prepare_dispatch(self, tool_calls, ctx):
+    async def prepare_dispatch(self, tool_calls):
         """dispatch 改写：静默开包/invoke_skill 前后插 + pre-dispatch save。"""
         stage = self.drv_stage_dispatch
         if stage is None:
             return None
         return stage(tool_calls)
 
-    async def _h_build_tool_message(self, call, result, ctx):
+    async def build_tool_message(self, call, result):
         """产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）。"""
         tcd = self.tool_calls_dict or []
         i = int((self.slot_index or 0))
@@ -2733,7 +2717,7 @@ class FlopsRunner(Runner):
             "content": json.dumps(result, ensure_ascii=False),
         }
 
-    async def _h_on_tool_result(self, call, result, idx, ctx) -> None:
+    async def on_tool_result(self, call, result, idx) -> None:
         """tool_call_done + CoWriter/CoPlanner 布局帧 → per-slot 副作用 → 槽位推进。"""
         _ok = not (isinstance(result, dict) and result.get("error"))
         await self.emit(_ev.ProductEvent('tool_call_done', {
@@ -2743,12 +2727,12 @@ class FlopsRunner(Runner):
         tool_name = call.function.name
         parsed_tool_args = self.parsed_tool_args
         _cowriter = apply_cowriter_layout_after_flowdoc_tool(
-            conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result
         )
         if _cowriter:
             await self.emit(_ev.ProductEvent('cowriter_layout', _cowriter, ensure_ascii=False))
         _coplanner = apply_coplanner_layout_after_flowtask_tool(
-            conversation, ctx.conversation_id, tool_name, parsed_tool_args, result
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result
         )
         if _coplanner:
             await self.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))
@@ -2757,7 +2741,7 @@ class FlopsRunner(Runner):
             post(call.function.name, result)
         self._dispatch_slot = int((self._dispatch_slot or 0)) + 1
 
-    async def _h_on_step_end(self, ctx) -> None:
+    async def on_step_end(self) -> None:
         """tool 步收尾：skill/vision 注入、边界 drain、逐步保存（闭包）+ 帧发射。"""
         if not self.had_tools:
             return
@@ -2781,7 +2765,7 @@ class FlopsRunner(Runner):
         if note is not None:
             note()
 
-    async def _h_on_cancelled(self, ctx) -> None:
+    async def on_cancelled(self) -> None:
         """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 帧发射层简单尾注。"""
         snap = self.drv_persist_cancel_snapshot
         if snap is not None and (
@@ -2795,10 +2779,10 @@ class FlopsRunner(Runner):
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
         run_hooks = self.run_hooks
         conversation = (self.conversation or {})
-        ctx.messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-        ctx.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
+        self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
+        self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         if run_hooks is not None:
-            run_hooks.persist_after_interrupt(conversation, ctx.messages)
+            run_hooks.persist_after_interrupt(conversation, self.chat_messages)
 
     @staticmethod
     def _tool_calls_to_dict(tool_calls):
@@ -2825,7 +2809,7 @@ class FlopsRunner(Runner):
                 })
         return out
 
-    async def _h_build_assistant_message(self, text, reasoning, tool_calls, ctx):
+    async def build_reply(self, text, reasoning, tool_calls):
         """assistant 轮成型：纯文本轮（与 _assistant_with_reasoning 闭包 1:1）或
         工具调用轮（content=text or None + OpenAI dict tool_calls），键序一致。"""
         r = (reasoning or "").strip()
@@ -2852,7 +2836,7 @@ class FlopsRunner(Runner):
             d.setdefault("metadata", {})["llm"] = last_meta
         return d
 
-    async def _h_on_turn_end(self, ctx) -> TurnDecision:
+    async def _turn_end(self) -> TurnDecision:
         """无工具步末的续跑判定：turn-end drain（任务事件）→ 待发队列 → AUTO。"""
         run_hooks = self.run_hooks
         conversation = (self.conversation or {})
@@ -2861,7 +2845,7 @@ class FlopsRunner(Runner):
 
         if run_hooks is not None:
             drained = run_hooks.try_drain_at_turn_end(
-                conversation, ctx.messages, ctx.llm_messages,
+                conversation, self.chat_messages, self.llm_messages,
                 assistant_text=assistant_text, reasoning_text=reasoning_text,
             )
             if drained:
@@ -2884,7 +2868,7 @@ class FlopsRunner(Runner):
 
         return TurnDecision.auto()
 
-    async def _h_on_loop_end(self, ctx) -> None:
+    async def on_loop_end(self) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（闭包）→ usage 帧（终帧之前）。"""
         fin = self.drv_finish_run
         if fin is not None:
@@ -2905,7 +2889,7 @@ class FlopsRunner(Runner):
                 _ur_last = None
             await self.emit(_ev.ProductEvent('usage', {
                 'type': 'usage', 'usage_stats': _us, 'usage_run': _ur_last,
-                'conversation_id': ctx.conversation_id,
+                'conversation_id': self.conversation_id,
             }))
 
     # ── 一步的产品步体（内核 Runner.loop() 驱动）──────────────────────────────
@@ -2928,19 +2912,17 @@ class FlopsRunner(Runner):
         ``self.stopped_reason``、返回 True（内核 loop 发 LoopFinished + DONE）。
         帧序契约（ready 全前置 / 流式 delta / DENY 补帧 / 取消时机）逐条保留。
         """
-        ctx = self._loop_ctx
-        messages = ctx.messages
-        llm_messages = ctx.llm_messages if ctx.llm_messages is not None else messages
+        messages = self.chat_messages
+        llm_messages = self.llm_messages if self.llm_messages is not None else messages
 
         def _append_turn(msg: dict) -> None:
             messages.append(msg)
             if llm_messages is not messages:
                 llm_messages.append(msg)
 
-        ctx.step = self.step
 
         # 0) step plan：常态 / skip-LLM（恢复 + 桥接）/ 停止
-        plan = await self._h_before_step(ctx)
+        plan = await self.plan_step()
         if plan.stop:
             self.stopped_reason = plan.reason or "stop"
             return True
@@ -2950,7 +2932,7 @@ class FlopsRunner(Runner):
             tool_calls = list(plan.tool_calls)
         else:
             # 1) 构造本步 completion 请求（产品钩子构造；None 时内核兜底）
-            req = await self._h_build_request(ctx)
+            req = await self.build_request()
             if req is None:
                 req = {"messages": messages, "stream": True}
             # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己错误归类、落库并发错误帧。
@@ -2960,23 +2942,23 @@ class FlopsRunner(Runner):
             acc = _StreamAccumulator()
             async for chunk in stream:
                 # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
-                await self._h_on_chunk(chunk, ctx)
+                await self.on_chunk(chunk)
                 # 逐 chunk 取消探测（在 on_chunk 之后，与旧 run_events 同时机）：
                 # 流中途设了取消标记就停，不再排空上游 token。返回 False → 内核 loop 收尾。
                 if self.run is not None and self.run.stop_requested:
                     return False
                 for event in acc.feed(chunk):
-                    event = await self._h_on_event(event, ctx)
+                    event = await self.on_event(event)
                     if event is not None:
                         await self.emit(event)
 
             # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），先于 assistant 轮成型
-            await self._h_on_stream_end(ctx)
+            await self.on_stream_end()
 
             # 3) 落 assistant 轮（产品可重塑）
             tool_calls = acc.tool_calls()
-            assistant_msg = await self._h_build_assistant_message(
-                acc.text, acc.reasoning, tool_calls, ctx
+            assistant_msg = await self.build_reply(
+                acc.text, acc.reasoning, tool_calls
             )
             if assistant_msg is None:
                 assistant_msg = {"role": "assistant", "content": acc.text or ""}
@@ -2987,7 +2969,7 @@ class FlopsRunner(Runner):
             _append_turn(assistant_msg)
 
         # 3.5) 派发预备：产品可改写整个派发列表 + 派发前落库
-        prepared = await self._h_prepare_dispatch(tool_calls, ctx)
+        prepared = await self.prepare_dispatch(tool_calls)
         if prepared is not None:
             tool_calls = list(prepared)
 
@@ -3000,7 +2982,7 @@ class FlopsRunner(Runner):
             if self.run is not None and self.run.stop_requested:
                 return False
 
-            gate = await self._h_before_tool(call, ctx)
+            gate = await self.before_tool(call)
             if gate.action is ToolAction.SUSPEND:
                 self.suspend_marker = dict(gate.marker)
                 await self.emit(_ev.Suspended(gate.marker))
@@ -3012,14 +2994,14 @@ class FlopsRunner(Runner):
                 run_call = gate.effective_call or call
                 await self.emit(_ev.ToolExecuting(idx))
                 # dispatch-start 帧（产品 tool_start / 流打开标记）
-                await self._h_on_tool_executing(run_call, idx, ctx)
+                await self.on_tool_executing(run_call, idx)
                 # 流式派发：执行器经 stream_sink(delta) 增量输出，每个 delta 成一条 ToolResultDelta
-                async for event, result in self._dispatch_streaming(run_call, ctx, idx):
+                async for event, result in self._dispatch_streaming(run_call, idx):
                     if event is not None:
                         await self.emit(event)
 
                 # 执行后交互：ask_user_question / 敏感复核 —— 挂起或原地阻塞等待
-                iplan = await self._h_after_execute(run_call, result, idx, ctx)
+                iplan = await self.after_execute(run_call, result, idx)
                 if iplan.kind is InteractionKind.SUSPEND:
                     self.suspend_marker = dict(iplan.marker)
                     await self.emit(_ev.Suspended(iplan.marker))
@@ -3033,8 +3015,8 @@ class FlopsRunner(Runner):
                 elif iplan.result is not _INTERACT_UNSET:
                     result = iplan.result
 
-            result = await self._h_after_tool(call, result, ctx)
-            tool_msg = await self._h_build_tool_message(call, result, ctx)
+            result = await self.after_tool(call, result)
+            tool_msg = await self.build_tool_message(call, result)
             if tool_msg is None:
                 tool_msg = {
                     "role": "tool",
@@ -3045,27 +3027,21 @@ class FlopsRunner(Runner):
             ok = not (isinstance(result, dict) and result.get("error"))
             await self.emit(_ev.ToolResult(idx, call.function.name, result, ok=ok))
             # dispatch-done 帧（产品 tool_call_done）
-            await self._h_on_tool_result(call, result, idx, ctx)
+            await self.on_tool_result(call, result, idx)
 
         # 5) step end（产品：history_revision / vision-inject / step 帧）
         had_tools = bool(tool_calls)
         self.had_tools = had_tools
-        await self._h_on_step_end(ctx)
+        await self.on_step_end()
         if had_tools:
             await self.emit(_ev.StepCompleted(self.step))
         return True
 
-    # ── 内核 loop() 的收束/取消/续跑钩子（委托到已迁入的 _h_* 体）────────────
-
-    async def on_cancelled(self) -> None:
-        await self._h_on_cancelled(self._loop_ctx)
+    # ── should_continue：无工具步末的续跑判定（_turn_end → TurnDecision）──────
 
     async def should_continue(self) -> bool:
-        decision = await self._h_on_turn_end(self._loop_ctx)
+        decision = await self._turn_end()
         return decision.should_continue(self.had_tools)
-
-    async def on_loop_end(self) -> None:
-        await self._h_on_loop_end(self._loop_ctx)
 
     async def _execute_tool_slot(self, call: Any, stream_sink: Any) -> Any:
         """内核 ToolExecutor seam 的本类实现（原 chat_dispatch._FlopsExecAdapter，
@@ -3094,7 +3070,7 @@ class FlopsRunner(Runner):
             ),
         )
 
-    async def _dispatch_streaming(self, call: Any, ctx: Any, idx: int):
+    async def _dispatch_streaming(self, call: Any, idx: int):
         """一次带流式支持的工具执行（AgentLoop._dispatch 的移植）。
 
         执行经 stream_sink 每推一个 delta 便 yield 一条

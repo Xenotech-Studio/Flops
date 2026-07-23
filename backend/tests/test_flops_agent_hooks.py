@@ -18,7 +18,6 @@ _BACKEND = os.path.join(_HERE, "..")
 sys.path.insert(0, _BACKEND)
 
 from flops_agent import events as _ev  # noqa: E402
-from flops_agent.context import AgentContext  # noqa: E402
 from flops_agent.interaction import (  # noqa: E402
     Interaction, InteractionKind, StepPlan, ToolAction, ToolGate,
     TurnAction, TurnDecision, UNSET as _HOOKS_UNSET,
@@ -49,15 +48,19 @@ def emitted():
     return out
 
 
-def _ctx(**scratch):
-    c = AgentContext(user_id="u1", conversation_id="c1", request_id="r1",
-                     messages=[], llm_messages=[])
-    c.scratch.update(scratch)  # dispatch 适配器共享的三键仍走 scratch
-    if _CUR_RUNNER is not None:
-        _CUR_RUNNER._init_chat_state()   # 每个 ctx = 一份干净步态（与旧 fresh-dict 语义对齐）
-        for k, v in scratch.items():
-            setattr(_CUR_RUNNER, k, v)
-    return c
+def _ctx(**fields):
+    """配置当前裸 runner 的一轮步态（身份 + 干净消息列表 + 传入字段），返回该 runner。
+    钩子已是内核直接覆写（读 self），测试在同一 runner 实例上断言。"""
+    r = _CUR_RUNNER
+    if r is not None:
+        r._init_chat_state()
+        r.user_id, r.conversation_id, r.request_id = "u1", "c1", "r1"
+        r.step = 0
+        r.chat_messages = []
+        r.llm_messages = []
+        for k, v in fields.items():
+            setattr(r, k, v)
+    return r
 
 
 # ── 已迁入 FlopsRunner 的钩子体：直接测真模块（可 import，无需 AST 抽取）────
@@ -66,7 +69,7 @@ from conversation_system.flops_runner import FlopsRunner  # noqa: E402
 
 
 def _mk_runner():
-    """裸 FlopsRunner（绕过 __init__）：被测的 _h_* 帧发射方法只用 ctx，不触
+    """裸 FlopsRunner（绕过 __init__）：被测的内核钩子覆写只读 self，不触
     runtime/session/run。"""
     global _CUR_RUNNER
     r = FlopsRunner.__new__(FlopsRunner)
@@ -170,7 +173,7 @@ def test_build_request_builds_completion_kw():
         mark_timing=marks.append,
     )
     ctx.step = 0
-    kw = _run(hooks._build_completion_kw(ctx))
+    kw = _run(hooks._build_completion_kw())
     assert kw["model"] == "gpt-x"
     assert kw["stream"] is True
     assert kw["messages"] == [{"role": "user", "content": "hi"}]
@@ -190,7 +193,7 @@ def test_build_request_omits_tools_for_vision_step0():
                msgs_before_context_cache=[{"role": "user", "content": "img"}],
                request_start_time=0.0)
     ctx.step = 0
-    kw = _run(hooks._build_completion_kw(ctx))
+    kw = _run(hooks._build_completion_kw())
     assert "tools" not in kw  # vision step-0 omits tools
     assert hooks.omit_tools_for_vision is True
     print("test_build_request_omits_tools_for_vision_step0 OK")
@@ -207,7 +210,7 @@ def test_build_assistant_message_text_only():
     hooks = _mk_runner()
     ctx = _ctx(chat_run_id="run1", reasoning_started_ts=1.0, reasoning_ended_ts=2.5,
                last_call_meta={"model": "x"})
-    d = _run(hooks._h_build_assistant_message("hello", "thinking", [], ctx))
+    d = _run(hooks.build_reply("hello", "thinking", []))
     assert d == {
         "role": "assistant", "content": "hello", "run_id": "run1",
         "reasoning_content": "thinking", "reasoning_seconds": 1.5,
@@ -220,7 +223,8 @@ def test_build_assistant_message_text_only():
 
 def test_build_assistant_message_empty_text_is_empty_string():
     hooks = _mk_runner()
-    d = _run(hooks._h_build_assistant_message("", "", [], _ctx(chat_run_id="r")))
+    _ctx(chat_run_id="r")
+    d = _run(hooks.build_reply("", "", []))
     assert d == {"role": "assistant", "content": "", "run_id": "r"}  # "" not None
     print("test_build_assistant_message_empty_text_is_empty_string OK")
 
@@ -228,7 +232,8 @@ def test_build_assistant_message_empty_text_is_empty_string():
 def test_build_assistant_message_tool_calls():
     hooks = _mk_runner()
     tc = _SN(id="c1", type="function", function=_SN(name="add", arguments='{"a":1}'))
-    d = _run(hooks._h_build_assistant_message("", "", [tc], _ctx(chat_run_id="run1")))
+    _ctx(chat_run_id="run1")
+    d = _run(hooks.build_reply("", "", [tc]))
     assert d == {
         "role": "assistant", "content": None,  # None (not "") on the tool_calls path
         "tool_calls": [{"id": "c1", "type": "function",
@@ -242,7 +247,8 @@ def test_build_assistant_message_tool_calls():
 def test_build_assistant_message_tool_calls_keep_text():
     hooks = _mk_runner()
     tc = _SN(id="c1", type="function", function=_SN(name="t", arguments="{}"))
-    d = _run(hooks._h_build_assistant_message("some text", "", [tc], _ctx(chat_run_id="r")))
+    _ctx(chat_run_id="r")
+    d = _run(hooks.build_reply("some text", "", [tc]))
     assert d["content"] == "some text"
     assert d["tool_calls"][0]["function"]["name"] == "t"
     print("test_build_assistant_message_tool_calls_keep_text OK")
@@ -263,7 +269,7 @@ def test_on_turn_end_drain_continues_and_emits():
     try:
         ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
                    reasoning_message_content="")
-        dec = _run(hooks._h_on_turn_end(ctx))
+        dec = _run(hooks._turn_end())
     finally:
         _frmod.task_event_injection_sse = _orig_te
     assert dec.action is TurnAction.CONTINUE
@@ -280,7 +286,7 @@ def test_on_turn_end_send_queue_continues():
     _frmod.send_queue_trigger_sse = lambda t: f"data: sq:{t}\n\n"
     try:
         ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
-        dec = _run(hooks._h_on_turn_end(ctx))
+        dec = _run(hooks._turn_end())
     finally:
         _frmod.send_queue_trigger_sse = _orig_sq
     assert dec.action is TurnAction.CONTINUE
@@ -294,7 +300,7 @@ def test_on_turn_end_no_work_is_auto():
     run_hooks.try_drain_at_turn_end.return_value = None
     hooks.drv_try_continue_with_send_queue = lambda a, r: None
     ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
-    dec = _run(hooks._h_on_turn_end(ctx))
+    dec = _run(hooks._turn_end())
     assert dec.action is TurnAction.AUTO
     assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
     assert dec.should_continue(had_tools=False) is False  # no tools → finish
@@ -311,18 +317,18 @@ def test_on_cancelled_appends_mark_and_persists():
     run_hooks = MagicMock()
     conv = {"id": "c1"}
     ctx = _ctx(run_hooks=run_hooks, conversation=conv)
-    _run(r._h_on_cancelled(ctx))
-    assert ctx.messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
+    _run(r.on_cancelled())
+    assert ctx.chat_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
     assert ctx.llm_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
-    run_hooks.persist_after_interrupt.assert_called_once_with(conv, ctx.messages)
+    run_hooks.persist_after_interrupt.assert_called_once_with(conv, ctx.chat_messages)
     print("test_on_cancelled_appends_mark_and_persists OK")
 
 
 def test_on_cancelled_noop_persist_without_run_hooks():
     r = _mk_runner()
     ctx = _ctx()  # no run_hooks
-    _run(r._h_on_cancelled(ctx))  # marks appended, no persist, no crash
-    assert len(ctx.messages) == 1 and len(ctx.llm_messages) == 1
+    _run(r.on_cancelled())  # marks appended, no persist, no crash
+    assert len(ctx.chat_messages) == 1 and len(ctx.llm_messages) == 1
     print("test_on_cancelled_noop_persist_without_run_hooks OK")
 
 
@@ -332,8 +338,8 @@ def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():
     called = {"n": 0}
     r.drv_persist_cancel_snapshot = lambda: called.__setitem__("n", called["n"] + 1)
     ctx = _ctx(assistant_message="半截")
-    _run(r._h_on_cancelled(ctx))
-    assert called["n"] == 1 and ctx.messages == []
+    _run(r.on_cancelled())
+    assert called["n"] == 1 and ctx.chat_messages == []
     print("test_on_cancelled_prefers_cancel_snapshot_when_mid_stream OK")
 
 
@@ -349,7 +355,8 @@ _FIXED_UUID = _types.SimpleNamespace(uuid4=lambda: _types.SimpleNamespace(hex="0
 
 def test_before_step_proceeds_when_nothing_staged():
     hooks = _mk_runner()
-    dec = _run(hooks._plan_step_bridges(_ctx()))
+    _ctx()
+    dec = _run(hooks._plan_step_bridges())
     assert not dec.stop and not dec.skip_llm
     print("test_before_step_proceeds_when_nothing_staged OK")
 
@@ -359,7 +366,7 @@ def test_before_step_ask_bridge_skips_llm():
     hooks = _mk_runner()
     qs = [{"question": "pick one", "options": ["a", "b"]}]
     ctx = _ctx(auto_ask_pending_questions=qs, chat_run_id="")
-    dec = _run(hooks._plan_step_bridges(ctx))
+    dec = _run(hooks._plan_step_bridges())
     assert dec.skip_llm
     assert len(dec.tool_calls) == 1
     tc = dec.tool_calls[0]
@@ -367,8 +374,8 @@ def test_before_step_ask_bridge_skips_llm():
     assert tc["function"]["name"] == "ask_user_question"
     assert _json.loads(tc["function"]["arguments"]) == {"questions": qs}
     # synthetic assistant appended to both message lists; scratch consumed
-    assert ctx.messages[-1]["tool_calls"] == [tc]
-    assert ctx.llm_messages[-1] is ctx.messages[-1]
+    assert ctx.chat_messages[-1]["tool_calls"] == [tc]
+    assert ctx.llm_messages[-1] is ctx.chat_messages[-1]
     assert hooks.auto_ask_pending_questions is None
     assert hooks.resume_dispatch_only_this_step is True
     print("test_before_step_ask_bridge_skips_llm OK")
@@ -380,7 +387,7 @@ def test_before_step_subagent_continue_bridge():
     hooks = _mk_runner()
     ctx = _ctx(auto_continue_subagent={"agent_type": "cursor", "session_id": "sess_9",
                                        "answers": ["a"]})
-    dec = _run(hooks._plan_step_bridges(ctx))
+    dec = _run(hooks._plan_step_bridges())
     assert dec.skip_llm
     tc = dec.tool_calls[0]
     assert tc["function"]["name"] == "subagent_continue"
@@ -399,9 +406,9 @@ def test_before_step_phase5c_resume():
             "tool_calls": [{"id": "tc1", "type": "function",
                             "function": {"name": "local_exec_command", "arguments": "{}"}}]}
     ctx = _ctx(chat_run_id="run1")
-    ctx.messages.append(tail)
+    ctx.chat_messages.append(tail)
     ctx.step = 0
-    dec = _run(hooks._plan_step_bridges(ctx))
+    dec = _run(hooks._plan_step_bridges())
     assert dec.skip_llm
     assert dec.tool_calls == tail["tool_calls"]  # dispatch the existing tail tool_calls
     assert hooks.resume_dispatch_only_this_step is True
@@ -417,7 +424,7 @@ def test_on_tool_executing_emits_tool_start_and_stream_open():
     r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="local_exec_command", arguments='{"command":"ls"}'))
     ctx = _ctx(tool_args_text='{"command":"ls"}')
-    _run(r._h_on_tool_executing(call, 2, ctx))
+    _run(r.on_tool_executing(call, 2))
     evs = emitted()
     assert len(evs) == 2
     assert evs[0].kind == "tool_start"
@@ -434,12 +441,12 @@ def test_on_tool_result_emits_tool_call_done():
     r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="t", arguments="{}"))
     ctx = _ctx()
-    _run(r._h_on_tool_result(call, {"ok": True}, 2, ctx))
+    _run(r.on_tool_result(call, {"ok": True}, 2))
     ev = emitted()[0]
     assert ev.kind == "tool_call_done"
     assert ev.payload == {"type": "tool_call_done", "index": 2, "success": True}
     ctx2 = _ctx()
-    _run(r._h_on_tool_result(call, {"error": "boom"}, 3, ctx2))  # error → success False
+    _run(r.on_tool_result(call, {"error": "boom"}, 3))  # error → success False
     assert emitted()[0].payload == {"type": "tool_call_done", "index": 3, "success": False}
     print("test_on_tool_result_emits_tool_call_done OK")
 
@@ -452,13 +459,13 @@ def test_on_tool_result_emits_tool_call_done():
 def test_on_loop_start_emits_context_projection():
     r = _mk_runner()
     ctx = _ctx(context_projection_l1={"a": 1})
-    _run(r._h_on_loop_start(ctx))
+    _run(r.on_loop_start())
     ev = emitted()[0]
     assert ev.kind == "context_projection_l1"
     assert ev.payload == {"type": "context_projection_l1", "conversation_id": "c1",
                           "context_projection_l1": {"a": 1}}
     ctx2 = _ctx()  # nothing staged → no frame
-    _run(r._h_on_loop_start(ctx2))
+    _run(r.on_loop_start())
     assert emitted() == []
     print("test_on_loop_start_emits_context_projection OK")
 
@@ -466,20 +473,20 @@ def test_on_loop_start_emits_context_projection():
 def test_on_loop_end_emits_usage():
     r = _mk_runner()
     ctx = _ctx(final_conversation={"usage_stats": {"tokens": 10}, "usage_runs": [{"r": 1}]})
-    _run(r._h_on_loop_end(ctx))
+    _run(r.on_loop_end())
     ev = emitted()[0]
     assert ev.kind == "usage"
     assert ev.payload == {"type": "usage", "usage_stats": {"tokens": 10},
                           "usage_run": {"r": 1}, "conversation_id": "c1"}
     ctx2 = _ctx(final_conversation={})  # no usage_stats → no frame
-    _run(r._h_on_loop_end(ctx2))
+    _run(r.on_loop_end())
     assert emitted() == []
     print("test_on_loop_end_emits_usage OK")
 
 
 # （test_on_step_end_history_revision_and_vision 已删：基类 on_step_end 是死代码
 #   —— _FlopsRunHooks.on_step_end 从不调 super、vision_inject_message 无生产写入点，
-#   随方法一并移除。生产路径的步收尾语义由 FlopsRunner._h_on_step_end 承担，
+#   随方法一并移除。生产路径的步收尾语义由 FlopsRunner.on_step_end 承担，
 #   经 finish_tool_step 闭包驱动，由 golden 端到端覆盖。）
 
 
@@ -489,7 +496,7 @@ def test_on_tool_result_emits_layout_frames():
     r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="doc_read", arguments="{}"))
     ctx = _ctx(conversation={}, parsed_tool_args={})
-    _run(r._h_on_tool_result(call, {"ok": True}, 0, ctx))
+    _run(r.on_tool_result(call, {"ok": True}, 0))
     evs = emitted()
     assert [e.kind for e in evs] == ["tool_call_done", "cowriter_layout"]  # coplanner None → skipped
     assert evs[1].payload == {"type": "cowriter_layout", "cw": 1}
@@ -503,7 +510,7 @@ def test_build_request_emits_step_timings():
                msgs_before_context_cache=[{"role": "user", "content": "hi"}],
                request_start_time=0.0, step_timings={"t": 1}, chat_run_id="run1")
     ctx.step = 0
-    _run(hooks._build_completion_kw(ctx))
+    _run(hooks._build_completion_kw())
     ev = emitted()[0]
     assert ev.kind == "step_timings"
     assert ev.payload == {"type": "step_timings", "conversation_id": "c1",
@@ -514,10 +521,10 @@ def test_build_request_emits_step_timings():
 def test_on_event_emits_streaming_timing():
     runner = _mk_runner()
     ctx = _ctx(chat_run_id="run1", timings_stream={"s": 1}, timings_final={"f": 2})
-    r = _run(runner._h_on_event(_ev.ReasoningDelta("x"), ctx))
+    r = _run(runner.on_event(_ev.ReasoningDelta("x")))
     assert type(r).__name__ == "ReasoningDelta"  # passthrough
     assert [e.kind for e in emitted()] == ["step_timings_stream"]
-    _run(runner._h_on_event(_ev.TextDelta("hi"), ctx))  # first text → final
+    _run(runner.on_event(_ev.TextDelta("hi")))  # first text → final
     assert [e.kind for e in emitted()] == ["step_timings_final"]
     print("test_on_event_emits_streaming_timing OK")
 
@@ -536,7 +543,8 @@ from flops_agent.interaction import InteractionKind as _IKind, UNSET as _IUNSET 
 def test_after_execute_continue_for_normal_result():
     hooks = _mk_runner()
     call = _SN(id="c1", function=_SN(name="get_weather", arguments="{}"))
-    plan = _run(hooks._h_after_execute(call, {"temp": 21}, 0, _ctx()))
+    _ctx()
+    plan = _run(hooks.after_execute(call, {"temp": 21}, 0))
     assert plan.kind is _IKind.CONTINUE
     print("test_after_execute_continue_for_normal_result OK")
 
@@ -553,7 +561,7 @@ def test_block_wait_keepalive_then_resolve():
                ask_keepalive_every=0.0, ask_timeout=10.0)
 
     async def _drive():
-        return [(ev, res) async for ev, res in hooks._block_wait(ctx, "ask")]
+        return [(ev, res) async for ev, res in hooks._block_wait("ask")]
 
     out = _run(_drive())
     assert out[-1] == (None, {"status": "answered"})          # resolved
@@ -571,7 +579,7 @@ def test_block_wait_timeout():
                ask_timeout=0.0, ask_timeout_result={"status": "timeout"})
 
     async def _drive():
-        return [(ev, res) async for ev, res in hooks._block_wait(ctx, "ask")]
+        return [(ev, res) async for ev, res in hooks._block_wait("ask")]
 
     out = _run(_drive())
     assert out[-1] == (None, {"status": "timeout"})
