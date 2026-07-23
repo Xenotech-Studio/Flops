@@ -9419,6 +9419,10 @@ async def post_conversation_cowriter_layout(
                 af = str(body.get("active_file") or body.get("activeFile") or "").strip()
                 slot["open_files"] = open_files
                 slot["active_file"] = (af if af in open_files else (open_files[0] if open_files else None)) or None
+            # 文件树展开状态：可选字段，显式带则写，未带则沿用旧值不丢（与 safe_mode 同款模式）。
+            ek_raw = body.get("expanded_keys") if isinstance(body.get("expanded_keys"), list) else body.get("expandedKeys")
+            if isinstance(ek_raw, list):
+                slot["expanded_keys"] = list(dict.fromkeys([str(x) for x in ek_raw]))
             # cocoder 保护模式（Safe Mode）：开启后前端停自动保存。显式带则写，未带则沿用旧值不丢。
             if layout_mode == "cocoder":
                 sm = body.get("safe_mode")
