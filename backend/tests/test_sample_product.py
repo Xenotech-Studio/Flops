@@ -32,7 +32,7 @@ def collect(script, text):
     """跑一轮，收回所有事件类型名（解析 server 层的 SSE wire —— 端点吐的是字节，
     不是 Delivery 对象，这正是真实产品的形状）。"""
     async def _run():
-        runtime = sample.build_runtime(script)
+        runtime = sample.build_runtime(sample.ScriptedLLM(script))
         return [_sse_type(line) async for line in sample.handle_chat_request(runtime, "t", text)]
     return asyncio.run(_run())
 
@@ -89,7 +89,7 @@ def test_run_failure_reaches_subscribers_as_an_error_event():
             raise RuntimeError("provider 挂了")
 
     async def _run():
-        runtime = sample.build_runtime([])
+        runtime = sample.build_runtime(sample.ScriptedLLM([]))
         runtime.llm = Exploding()
         session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
@@ -106,7 +106,7 @@ def test_error_event_carries_the_reason():
             raise RuntimeError("provider 挂了")
 
     async def _run():
-        runtime = sample.build_runtime([])
+        runtime = sample.build_runtime(sample.ScriptedLLM([]))
         runtime.llm = Exploding()
         session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
@@ -124,7 +124,7 @@ def test_session_round_trips_through_the_fine_grained_database():
     内核自带的 InMemoryDatabase 也没有，照着协议实现后端的人一跑就 AttributeError。
     """
     async def _run():
-        runtime = sample.build_runtime([{"chunks": ["记住了"]}])
+        runtime = sample.build_runtime(sample.ScriptedLLM([{"chunks": ["记住了"]}]))
         session = runtime.load_session_sync("persist-me")
         run = runtime.start(session, sample.Query(content="你好", by=sample.Contributor.USER))
         async for _ in run.subscribe():
@@ -149,7 +149,7 @@ def test_agent_identity_reaches_the_llm_request():
         mem = sample.NotebookMemory()
         mem.notes.append("用户叫小明")
         agent = sample.Agent(instructions="你话很少", memory=mem, tools=[])
-        runtime = sample.build_runtime([], agent=agent)
+        runtime = sample.build_runtime(sample.ScriptedLLM([]), agent=agent)
         runtime.llm = Recording()
         session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
@@ -174,7 +174,7 @@ def test_memory_update_does_not_block_the_subscriber():
     async def _go():
         mem = SlowMemory()
         agent = sample.Agent(instructions="p", memory=mem)
-        runtime = sample.build_runtime([{"chunks": ["好"]}], agent=agent)
+        runtime = sample.build_runtime(sample.ScriptedLLM([{"chunks": ["好"]}]), agent=agent)
         session = runtime.load_session_sync("t")
         run = runtime.start(session, sample.Query(content="hi", by=sample.Contributor.USER))
         async for _ in run.subscribe():
