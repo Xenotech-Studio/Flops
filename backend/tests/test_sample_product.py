@@ -13,27 +13,27 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-_SAMPLE = os.path.join(_HERE, "..", "flops_agent", "docs", "sample_product.py")
-
-
 def load_sample():
-    spec = importlib.util.spec_from_file_location("sample_product", _SAMPLE)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    # 示例现在是包（server / local_executor / frontend 三层）；按包导入 server 层。
+    import importlib
+    return importlib.import_module("flops_agent.docs.sample_product.server")
 
 
 sample = load_sample()
 
 
+def _sse_type(line: str) -> str:
+    """从 handle_chat_request 吐出的 SSE 行里取事件 type（示例 server 的 wire 约定）。"""
+    import json
+    return json.loads(line[len("data: "):]).get("type", "?")
+
+
 def collect(script, text):
-    """跑一轮，收回所有事件类型名。"""
+    """跑一轮，收回所有事件类型名（解析 server 层的 SSE wire —— 端点吐的是字节，
+    不是 Delivery 对象，这正是真实产品的形状）。"""
     async def _run():
         runtime = sample.build_runtime(script)
-        out = []
-        async for delivery in sample.handle_chat_request(runtime, "t", text):
-            out.append(type(getattr(delivery, "event", delivery)).__name__)
-        return out
+        return [_sse_type(line) async for line in sample.handle_chat_request(runtime, "t", text)]
     return asyncio.run(_run())
 
 
