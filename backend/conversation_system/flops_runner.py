@@ -2902,25 +2902,19 @@ class FlopsRunner(Runner):
     # tools 恒 None（schemas 恒空，请求由钩子 build_request 构造）。
 
     async def run_step(self) -> bool:
-        """一步 chat_v2（原 run_events 步体，emit-native）。**内核 loop() 驱动本方法** —— 
-        步循环（max_steps / 取消 / step++ / should_continue / 收束）归内核，产品只提供
-        步体与钩子。
+        """一步 chat_v2 的编排（内核 run_step 覆写；**内核 loop() 驱动本方法**）——
+        plan_step → stream_llm → build_reply → prepare_dispatch → (ready 全前置) →
+        handle_tool_call* → on_step_end，全是内核钩子的直接调用。步循环
+        （max_steps / 取消 / step++ / should_continue / 收束）归内核。
+
+        与内核 run_step 的唯一结构差异：ToolCallReady 帧**全部先于任何派发**（产品
+        前端契约）——故此处显式全前置后再逐个 handle_tool_call。
 
         返回 ``False`` = 流 / 派发途中被打断（内核 loop 发 on_cancelled + Cancelled）。
-        挂起：置 ``self.suspend_marker`` + 发 Suspended、返回 True（内核 loop 见
-        suspend_marker → SUSPENDED，不发 LoopFinished）。plan.stop：置
+        挂起：handle_tool_call 置 ``self.suspend_marker`` + 发 Suspended、返回 False →
+        本方法返回 True（内核 loop 见 suspend_marker → SUSPENDED）。plan.stop：置
         ``self.stopped_reason``、返回 True（内核 loop 发 LoopFinished + DONE）。
-        帧序契约（ready 全前置 / 流式 delta / DENY 补帧 / 取消时机）逐条保留。
         """
-        messages = self.chat_messages
-        llm_messages = self.llm_messages if self.llm_messages is not None else messages
-
-        def _append_turn(msg: dict) -> None:
-            messages.append(msg)
-            if llm_messages is not messages:
-                llm_messages.append(msg)
-
-
         # 0) step plan：常态 / skip-LLM（恢复 + 桥接）/ 停止
         plan = await self.plan_step()
         if plan.stop:
@@ -2929,105 +2923,41 @@ class FlopsRunner(Runner):
 
         if plan.skip_llm:
             # 产品已把 assistant.tool_calls 轮补进历史；这里只管派发。
-            tool_calls = list(plan.tool_calls)
+            self.tool_calls = list(plan.tool_calls)
         else:
-            # 1) 构造本步 completion 请求（产品钩子构造；None 时内核兜底）
-            req = await self.build_request()
-            if req is None:
-                req = {"messages": messages, "stream": True}
-            # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己错误归类、落库并发错误帧。
-            stream = await self.runtime.llm.acompletion(**req)
-
-            # 2) 流解析为结构化事件（产品可改写）
-            acc = _StreamAccumulator()
-            async for chunk in stream:
-                # raw-chunk seam：usage / finish_reason / 供应商私有字段 + 延迟打点
-                await self.on_chunk(chunk)
-                # 逐 chunk 取消探测（在 on_chunk 之后，与旧 run_events 同时机）：
-                # 流中途设了取消标记就停，不再排空上游 token。返回 False → 内核 loop 收尾。
-                if self.run is not None and self.run.stop_requested:
-                    return False
-                for event in acc.feed(chunk):
-                    event = await self.on_event(event)
-                    if event is not None:
-                        await self.emit(event)
-
-            # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），先于 assistant 轮成型
-            await self.on_stream_end()
-
-            # 3) 落 assistant 轮（产品可重塑）
-            tool_calls = acc.tool_calls()
+            # 1) 调 LLM 消费流（stream_llm 覆写：on_chunk/on_event/on_stream_end +
+            #    逐 chunk 取消）；False = 流中途被打断，交内核 loop 收尾。
+            if not await self.stream_llm():
+                return False
+            # 2) 落 assistant 轮（build_reply 覆写；None → 内核兜底形态）
             assistant_msg = await self.build_reply(
-                acc.text, acc.reasoning, tool_calls
+                self.assistant_text, self.reasoning_text, self.tool_calls
             )
             if assistant_msg is None:
-                assistant_msg = {"role": "assistant", "content": acc.text or ""}
-                if acc.reasoning:
-                    assistant_msg["reasoning_content"] = acc.reasoning
-                if tool_calls:
-                    assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in tool_calls]
-            _append_turn(assistant_msg)
+                assistant_msg = {"role": "assistant", "content": self.assistant_text or ""}
+                if self.reasoning_text:
+                    assistant_msg["reasoning_content"] = self.reasoning_text
+                if self.tool_calls:
+                    assistant_msg["tool_calls"] = [_tc_to_openai(tc) for tc in self.tool_calls]
+            self._append_turn(assistant_msg)
 
-        # 3.5) 派发预备：产品可改写整个派发列表 + 派发前落库
+        # 3) 派发预备：产品可改写整个派发列表 + 派发前落库
+        tool_calls = self.tool_calls
         prepared = await self.prepare_dispatch(tool_calls)
         if prepared is not None:
             tool_calls = list(prepared)
+            self.tool_calls = tool_calls
 
         # 全部调用先行通告（参数完整 → waiting 态）：产品契约是 ready 帧全部先于任何执行
         for idx, call in enumerate(tool_calls):
             await self.emit(_ev.ToolCallReady(idx, call.function.name, call.function.arguments))
 
-        # 4) 逐个派发
+        # 4) 逐个派发（handle_tool_call 覆写：gate / 流式 / 交互 / 写回）
         for idx, call in enumerate(tool_calls):
             if self.run is not None and self.run.stop_requested:
                 return False
-
-            gate = await self.before_tool(call)
-            if gate.action is ToolAction.SUSPEND:
-                self.suspend_marker = dict(gate.marker)
-                await self.emit(_ev.Suspended(gate.marker))
-                return True
-
-            if gate.action is ToolAction.DENY:
-                result = gate.result
-            else:
-                run_call = gate.effective_call or call
-                await self.emit(_ev.ToolExecuting(idx))
-                # dispatch-start 帧（产品 tool_start / 流打开标记）
-                await self.on_tool_executing(run_call, idx)
-                # 流式派发：执行器经 stream_sink(delta) 增量输出，每个 delta 成一条 ToolResultDelta
-                async for event, result in self._dispatch_streaming(run_call, idx):
-                    if event is not None:
-                        await self.emit(event)
-
-                # 执行后交互：ask_user_question / 敏感复核 —— 挂起或原地阻塞等待
-                iplan = await self.after_execute(run_call, result, idx)
-                if iplan.kind is InteractionKind.SUSPEND:
-                    self.suspend_marker = dict(iplan.marker)
-                    await self.emit(_ev.Suspended(iplan.marker))
-                    return True
-                if iplan.kind is InteractionKind.WAIT:
-                    async for wevent, wresult in iplan.waiter:
-                        if wevent is not None:
-                            await self.emit(wevent)
-                        if wresult is not _INTERACT_UNSET:
-                            result = wresult
-                elif iplan.result is not _INTERACT_UNSET:
-                    result = iplan.result
-
-            result = await self.after_tool(call, result)
-            tool_msg = await self.build_tool_message(call, result)
-            if tool_msg is None:
-                tool_msg = {
-                    "role": "tool",
-                    "tool_call_id": getattr(call, "id", None),
-                    "content": _result_to_content(result),
-                }
-            _append_turn(tool_msg)
-            ok = not (isinstance(result, dict) and result.get("error"))
-            await self.emit(_ev.ToolResult(idx, call.function.name, result, ok=ok))
-            # dispatch-done 帧（产品 tool_call_done）
-            await self.on_tool_result(call, result, idx)
+            if not await self.handle_tool_call(idx, call):
+                return True   # 挂起：本步到此，等续起
 
         # 5) step end（产品：history_revision / vision-inject / step 帧）
         had_tools = bool(tool_calls)
@@ -3035,6 +2965,88 @@ class FlopsRunner(Runner):
         await self.on_step_end()
         if had_tools:
             await self.emit(_ev.StepCompleted(self.step))
+        return True
+
+    def _append_turn(self, msg: dict) -> None:
+        """assistant / tool 轮同时进 messages 与 llm_messages（双列表镜像）。"""
+        self.chat_messages.append(msg)
+        if self.llm_messages is not None and self.llm_messages is not self.chat_messages:
+            self.llm_messages.append(msg)
+
+    async def stream_llm(self) -> bool:
+        """调 LLM 消费流（内核 stream_llm 覆写）。False = 流中途被打断。
+
+        产品差异：on_chunk 之后逐 chunk 探测取消（与历史同时机），on_event 可改写
+        流事件。收尾把 acc 的 text/reasoning/tool_calls 落到 self（供 run_step 的
+        build_reply / 派发读取）。"""
+        req = await self.build_request()
+        if req is None:
+            req = {"messages": self.chat_messages, "stream": True}
+        # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己错误归类、落库并发错误帧。
+        stream = await self.runtime.llm.acompletion(**req)
+        acc = _StreamAccumulator()
+        async for chunk in stream:
+            await self.on_chunk(chunk)
+            if self.run is not None and self.run.stop_requested:
+                return False
+            for event in acc.feed(chunk):
+                event = await self.on_event(event)
+                if event is not None:
+                    await self.emit(event)
+        # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），先于 assistant 轮成型
+        await self.on_stream_end()
+        self.assistant_text = acc.text
+        self.reasoning_text = acc.reasoning
+        self.tool_calls = acc.tool_calls()
+        return True
+
+    async def handle_tool_call(self, index: int, call: Any) -> bool:
+        """一次工具调用（内核 handle_tool_call 覆写）：gate → 流式执行 → 执行后交互
+        → 整形 → 写回。False = 本轮挂起（停在等用户拍板处）。
+
+        产品差异：ToolGate 可在门禁处直接 SUSPEND / DENY；执行经 _dispatch_streaming
+        逐 delta 发 ToolResultDelta；ToolCallReady 由 run_step 全前置，此处不再发。"""
+        gate = await self.before_tool(call)
+        if gate.action is ToolAction.SUSPEND:
+            self.suspend_marker = dict(gate.marker)
+            await self.emit(_ev.Suspended(gate.marker))
+            return False
+
+        if gate.action is ToolAction.DENY:
+            result = gate.result
+        else:
+            run_call = gate.effective_call or call
+            await self.emit(_ev.ToolExecuting(index))
+            await self.on_tool_executing(run_call, index)
+            async for event, result in self._dispatch_streaming(run_call, index):
+                if event is not None:
+                    await self.emit(event)
+            iplan = await self.after_execute(run_call, result, index)
+            if iplan.kind is InteractionKind.SUSPEND:
+                self.suspend_marker = dict(iplan.marker)
+                await self.emit(_ev.Suspended(iplan.marker))
+                return False
+            if iplan.kind is InteractionKind.WAIT:
+                async for wevent, wresult in iplan.waiter:
+                    if wevent is not None:
+                        await self.emit(wevent)
+                    if wresult is not _INTERACT_UNSET:
+                        result = wresult
+            elif iplan.result is not _INTERACT_UNSET:
+                result = iplan.result
+
+        result = await self.after_tool(call, result)
+        tool_msg = await self.build_tool_message(call, result)
+        if tool_msg is None:
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": getattr(call, "id", None),
+                "content": _result_to_content(result),
+            }
+        self._append_turn(tool_msg)
+        ok = not (isinstance(result, dict) and result.get("error"))
+        await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
+        await self.on_tool_result(call, result, index)
         return True
 
     # ── should_continue：无工具步末的续跑判定（_turn_end → TurnDecision）──────
@@ -3151,7 +3163,7 @@ def set_session_log_opener(fn: Any) -> None:
 
 # 执行端在途任务喊停（WS 传输是宿主部署事实）：startup 经 setter 注入。
 # run.stop() 生效时经 Run.on_stop 触发 —— 检查点轮询只能停在边界，用户机器上
-# 正在跑的子进程需要有人当场去 terminate（RUN_UNIFICATION §1 修订第 3 条）。
+# 正在跑的子进程需要有人当场去 terminate（ARCHITECTURE.md §5 打断：Run.on_stop）。
 _executor_inflight_cancel: Any = None
 
 
