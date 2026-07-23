@@ -25,11 +25,11 @@ import logging
 import uuid
 from typing import Any, AsyncIterator, List, Mapping, Optional, Type
 
-from .engine.execution import Coalescer, Run, RunPool, RunStatus
-from .entities.query import Query
-from .engine.runner import Runner
-from .seams.database import sync_session
-from .entities.session import Session
+from .execution import Coalescer, Run, RunPool, RunStatus
+from flops_agent.entities.query import Query
+from .runner import Runner
+from flops_agent.seams.database import sync_session
+from flops_agent.entities.session import Session
 
 
 logger = logging.getLogger(__name__)

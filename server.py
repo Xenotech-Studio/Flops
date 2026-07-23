@@ -49,7 +49,7 @@ from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_stor
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
 # 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
 from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
-from flops_agent.runtime import Runtime as _KernelRuntime
+from flops_agent.engine.runtime import Runtime as _KernelRuntime
 from flops_agent.engine.runner import Runner as _KernelRunner
 from flops_agent.engine.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
