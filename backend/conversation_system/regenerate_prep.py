@@ -167,7 +167,7 @@ def apply_client_edit(
     flops_refs_meta: Any,
     *,
     active_device_id: Optional[str],
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
 ) -> Tuple[Optional[int], Optional[str]]:
     """把客户端改写过的 user 消息落到截断后的历史尾部（"编辑后重新生成"）。
 
@@ -182,5 +182,5 @@ def apply_client_edit(
     new_title = None
     if len(standalone_user_indices(messages)) == 1:
         new_title = title_from_user_message(message)
-        conversation["title"] = new_title
+        meta["title"] = new_title
     return edited_idx, new_title
