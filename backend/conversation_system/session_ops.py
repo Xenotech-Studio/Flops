@@ -350,7 +350,7 @@ def append_user_message(
         )
 
     if session.renamed:
-        # conversation 视图与 session.meta 尚未统一（RUN_UNIFICATION §5 第 4 步殿后）：
+        # conversation 视图与 session.meta 尚未统一（ARCHITECTURE.md §6 殿后项）：
         # 落库走 conversation dict，这里镜像一行。改名帧由 Runner 经 take_renamed 发。
         conversation["title"] = session.title
         log.info(f"{log_prefix()}这是第一条消息，设置对话标题: {conversation['title']}")

@@ -1,6 +1,6 @@
 """ChatV2StreamCoalescer × 内核 Coalescer 协议（Run 统一第 4 步）。
 
-RUN_UNIFICATION.md 第 2 条的警告在此钉死：内核游标是**合并后**日志的下标，
+ARCHITECTURE.md §5（执行与投递分离）的警告在此钉死：内核游标是**合并后**日志的下标，
 ChatV2StreamCoalescer 必须直接作为内核 ``Run`` 的合并器使用（一次合并），
 而不是在它之外再合一层 —— 合两次游标就对不上，表现为重连后重复或丢帧。
 

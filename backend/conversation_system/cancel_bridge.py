@@ -1,6 +1,6 @@
 """Redis 取消意愿 → 内核 ``run.stop()`` 的转接（Run 统一第 5 步）。
 
-决策背景（RUN_UNIFICATION.md 第 1 条）：取消两边都是「协作式标志 + 检查点」，
+决策背景（ARCHITECTURE.md §5 打断）：取消两边都是「协作式标志 + 检查点」，
 真正的差异只是标志存哪 —— 内核存进程内存（``Run._stop_requested``），Flops 存
 Redis 键（跨进程、跨设备：手机上点停，Web 那边的 worker 要停）。内核保持中立，
 产品负责把 Redis 的意愿搬进来；本模块就是那个搬运工。**不要**给内核 Run 加
