@@ -5892,12 +5892,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     };
     try {
       const kc = getCachedKConv(id);
-      if (kc) {
+      // 加密 bound agent：空闲时入队会触发服务端自起消费 run，入口要求 k_agent_wire，
+      // 缺则 400 被 spawner 吞、消息搁浅 —— 与安全确认续起同款双 wire 重发。
+      const _convSq = conversationRef.current;
+      const _aidSq = String(_convSq?.bound_agent_id || '').trim();
+      const ka = _aidSq ? _resolveKAgentForSend(_convSq, _aidSq) : null;
+      if (kc || ka) {
         const pub = await getTransportPubkey();
-        body.k_conv_wire = wrapKConvForWire(kc, pub);
+        if (kc) body.k_conv_wire = wrapKConvForWire(kc, pub);
+        if (ka) body.k_agent_wire = wrapKAgentForWire(ka, pub);
       }
     } catch (e) {
-      console.warn('[send_queue] wrap K_conv failed:', e?.message || e);
+      console.warn('[send_queue] wrap K_conv/K_agent failed:', e?.message || e);
     }
     try {
       const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {

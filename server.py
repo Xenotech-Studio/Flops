@@ -10055,8 +10055,9 @@ async def enqueue_send_message(
     try:
         if runtime.active_run(conversation_id, owner_id=user_id) is None:
             _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
+            _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
             asyncio.create_task(
-                _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire)
+                _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
             )
     except Exception:
         logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
@@ -10067,6 +10068,7 @@ async def _spawn_send_queue_drain_run(
     user_id: str,
     conversation_id: str,
     k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
 ) -> None:
     """待发队列非空且会话空闲时自主 self-call 起一个 send_queue_trigger run 消费队首。
 
@@ -10094,8 +10096,13 @@ async def _spawn_send_queue_drain_run(
     body: Dict[str, Any] = {"send_queue_trigger": True}
     if k_conv_wire and k_conv_wire.strip():
         body["k_conv_wire"] = k_conv_wire.strip()
+    # 加密 bound agent：入口 unwrap_request_keys 要求 k_agent_wire，缺则 400（正是
+    # 首夜事故：只带 k_conv_wire 被吞，消息搁浅）。前端入队与发消息同款双 wire 重发。
+    if k_agent_wire and k_agent_wire.strip():
+        body["k_agent_wire"] = k_agent_wire.strip()
     _bg_trigger_log.info(
-        "SPAWN send_queue_trigger run conv=%s (k_conv_wire=%s)", conversation_id, bool(k_conv_wire)
+        "SPAWN send_queue_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s)",
+        conversation_id, bool(k_conv_wire), bool(k_agent_wire),
     )
     try:
         await chat_stream(
@@ -10106,12 +10113,14 @@ async def _spawn_send_queue_drain_run(
             x_flops_device_id=None,
         )
     except HTTPException as he:
-        log.info(
-            "send_queue_trigger self-call HTTP %s conv=%s detail=%s",
+        # 落文件日志（bg_trigger.log）：console 会被滚掉，静默失败排查过一次就够了。
+        _bg_trigger_log.warning(
+            "FAIL send_queue_trigger self-call HTTP %s conv=%s detail=%s",
             he.status_code, conversation_id, he.detail,
         )
     except Exception:
         log.exception("send_queue_trigger self-call failed conv=%s", conversation_id)
+        _bg_trigger_log.warning("FAIL send_queue_trigger self-call EXC conv=%s", conversation_id)
 
 
 @app.get("/api/conversations/{conversation_id}/send_queue")
