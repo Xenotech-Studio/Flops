@@ -3476,6 +3476,106 @@ async def test_tool(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/cocoder/list_dirs")
+async def cocoder_list_dirs(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    批量列举执行端上的多个目录（Cocoder 文件树嵌套展开专用）。
+    body: { "device_id": str, "paths": [str, ...] }
+    对每个 path 在同一执行端上并发跑 local_list_files(max_depth:0)，一次 HTTP 往返拿回全部结果，
+    避免前端逐目录发 /api/tools/test 造成的并发竞态 / 超时（每个目录一个请求 → 折叠再展开才恢复）。
+    返回: { "ok": True, "results": { <path>: {"ok": True, "base_path", "entries"} | {"ok": False, "error"} } }
+    认证与在线/能力校验与 /api/tools/test 的 local_* 分支一致。
+    """
+    requested_executor_id = str(body.get("device_id") or "").strip()
+    raw_paths = body.get("paths")
+    if not isinstance(raw_paths, list):
+        raise HTTPException(status_code=400, detail="paths must be a list")
+    # 去重保序：同一目录只列一次；空串丢弃。
+    paths: List[str] = []
+    _seen_paths: set = set()
+    for p in raw_paths:
+        s = str(p or "")
+        if not s or s in _seen_paths:
+            continue
+        _seen_paths.add(s)
+        paths.append(s)
+    if not requested_executor_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if not paths:
+        return {"ok": True, "results": {}}
+
+    resolved = _resolve_executor_id(user_id, requested_executor_id)
+    if not resolved.get("ok"):
+        if resolved.get("reason") == "ambiguous":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Executor selector '{requested_executor_id}' is ambiguous. Candidates: {resolved.get('candidates') or []}",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Executor '{requested_executor_id}' is not registered. "
+                f"Available ids: {resolved.get('available_device_ids') or []}, "
+                f"names: {resolved.get('available_device_names') or []}"
+            ),
+        )
+    active_device_id = str(resolved.get("device_id") or "").strip()
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user or not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    executor_state = _executor_online_state(executor_data)
+    if not executor_state.get("online"):
+        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+    required_caps = _subagent_required_caps("local_list_files", {})
+    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    if not isinstance(executor_caps, list):
+        executor_caps = []
+    missing = [c for c in required_caps if c not in executor_caps]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Executor {active_device_id} missing capabilities: {missing}",
+        )
+
+    async def _list_one(path: str) -> Dict[str, Any]:
+        arguments = {"device_id": active_device_id, "path": path, "max_depth": 0}
+        task_id = uuid.uuid4().hex
+        try:
+            timeout_seconds = _tool_wait_timeout_seconds("local_list_files", arguments)
+            result = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=active_device_id,
+                task_id=task_id,
+                tool_name="local_list_files",
+                arguments=arguments,
+                stream_sink=None,
+                timeout_seconds=timeout_seconds,
+                conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
+            )
+        except Exception as e:  # noqa: BLE001 — 单目录失败不拖垮整批
+            logger.exception("cocoder/list_dirs local_list_files failed for %s", path)
+            return {"ok": False, "error": str(e)}
+        if not isinstance(result, dict):
+            return {"ok": False, "error": "invalid executor result"}
+        if result.get("success") is False or result.get("ok") is False:
+            return {"ok": False, "error": str(result.get("error") or "list failed")}
+        return {
+            "ok": True,
+            "base_path": result.get("base_path"),
+            "entries": result.get("entries") if isinstance(result.get("entries"), list) else [],
+        }
+
+    outcomes = await asyncio.gather(*[_list_one(p) for p in paths])
+    return {"ok": True, "results": {p: outcomes[i] for i, p in enumerate(paths)}}
+
+
 @app.post("/api/tools/test/stream")
 async def test_tool_stream(
     body: dict,
