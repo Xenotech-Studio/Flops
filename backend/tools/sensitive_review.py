@@ -37,6 +37,7 @@ redis_client_user = None
 import litellm
 
 from llm_system.auxiliary_model import (
+    temperature_kwargs as _temperature_kwargs,
     get_auxiliary_model_id as _get_auxiliary_model_id,
     get_litellm_api_key as _get_litellm_api_key,
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
@@ -508,7 +509,7 @@ def review_sensitive_local_command(
                 messages=_safety_msgs,
                 tools=checker_tools,
                 tool_choice="auto",
-                temperature=0,
+                **_temperature_kwargs(_lm_model, 0),
                 **_lm_kw,
             )
             if not (hasattr(check_response, "choices") and check_response.choices):
