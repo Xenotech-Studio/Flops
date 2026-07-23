@@ -748,6 +748,18 @@ class FlopsRunner(Runner):
         self.session.last_run_id = self.chat_run_id or ""
         agent.schedule_remember(self.session)
 
+    async def emit(self, item: Any) -> None:
+        """序列化边界（GAP-1）：内核事件对象 → SSE 字符串（``_event_to_wire``），已是
+        字符串的帧透传；再落入内核 ``run.emit`` → coalescer → 订阅者。
+
+        产品的 wire 形态收在这一处 —— 循环里 emit 事件对象即可，不必各处自己拼
+        ``data: {...}\\n\\n``。harness 经 ``_FRAME_TAP`` 在此抓帧。"""
+        s = item if isinstance(item, str) else _event_to_wire(item)
+        tap = _FRAME_TAP
+        if tap is not None:
+            tap(s)
+        await super().emit(s)
+
     async def loop(self) -> RunStatus:
         """chat_v2 执行体（原 _ChatV2PipeRunner.loop 逐句等价）：prelude → 事件流
         序列化 emit → finally 先 tts 收尾、再 ``run.finish()``、再 teardown ——
@@ -767,8 +779,10 @@ class FlopsRunner(Runner):
         try:
             for _pc in self._prelude_frames():
                 await self.emit(_pc)
-            async for _chunk in _sse_serializer(self._generate_events()):
-                await self.emit(_chunk)
+            # emit 现在自带序列化（见 FlopsRunner.emit）：_generate_events 产出的
+            # 事件对象 / 字符串直接 emit，不再经旧的 _sse_serializer 生成器包装。
+            async for _item in self._generate_events():
+                await self.emit(_item)
         except Exception as exc:
             fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
             await self.emit(fallback)
@@ -3198,15 +3212,28 @@ inflight_run_keys: Dict[str, Tuple[Optional[bytes], Optional[bytes]]] = {}
 
 # 进程级注入（部署事实，startup 一次）：SSE 序列化器 / 版本号 / active-run 指针清理
 # / 会话日志开启器。
-_sse_serializer: Any = None
+_sse_serializer: Any = None       # 旧的生成器形态序列化器（迁移期遗留，已不用；待清）
+_event_to_wire: Any = None        # 单事件 → SSE 字符串（GAP-1：产品 wire 序列化，emit 边界用）
 _server_version: str = ""
 _active_run_cleaner: Any = None
 _session_log_opener: Any = None
+
+# 帧录制钩子（None=生产零开销）：golden harness 在 emit 边界设它，抓每条落入 run 的
+# 序列化帧。取代旧的 server._sse_serialize tee（序列化搬进 FlopsRunner.emit 后，
+# 那个录制点不再是帧必经之路）。
+_FRAME_TAP: Any = None
 
 
 def set_sse_serializer(fn: Any) -> None:
     global _sse_serializer
     _sse_serializer = fn
+
+
+def set_event_serializer(fn: Any) -> None:
+    """注入单事件 → SSE 字符串的产品序列化器（GAP-1）。emit 在此把内核事件对象翻成
+    wire 字节；已是字符串的帧（迁移期未转换的）直接透传。"""
+    global _event_to_wire
+    _event_to_wire = fn
 
 
 def set_server_version(v: str) -> None:

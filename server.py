@@ -1912,6 +1912,7 @@ from conversation_system.flops_runner import (
     inflight_run_keys as _inflight_run_keys,
     set_active_run_cleaner as _set_flops_runner_active_run_cleaner,
     set_executor_inflight_cancel as _set_flops_runner_executor_cancel,
+    set_event_serializer as _set_flops_runner_event_serializer,
     set_server_version as _set_flops_runner_server_version,
     set_session_log_opener as _set_flops_runner_session_log_opener,
     set_sse_serializer as _set_flops_runner_sse_serializer,
@@ -2247,9 +2248,10 @@ def startup_event():
     # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
     # 无活跃 run 的后台任务场景；双发幂等——执行端对已结束任务的 terminate 是 no-op）
     _set_flops_runner_executor_cancel(_executor_cancel_inflight_for_conversation)
-    # §5 常量上收：进程级部署事实一次注入（lambda 晚绑定 _sse_serialize —— 测试 harness
-    # 会替换 server._sse_serialize 打录制点，调用时才解析模块全局保证 tee 生效）
-    _set_flops_runner_sse_serializer(lambda gen: _sse_serialize(gen))
+    # §5 常量上收：进程级部署事实一次注入。
+    # 单事件 → SSE 字符串的产品序列化器（GAP-1）：FlopsRunner.emit 在边界调它。
+    _set_flops_runner_event_serializer(to_sse)
+    _set_flops_runner_sse_serializer(lambda gen: _sse_serialize(gen))  # 旧生成器形态，已不用（待清）
     _set_flops_runner_server_version(SERVER_VERSION)
     _set_flops_runner_active_run_cleaner(_chat_v2_clear_redis_active_run)
     _set_flops_runner_session_log_opener(_flops_session_log_open)
