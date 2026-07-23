@@ -33,10 +33,10 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import app_state
 
 from flops_agent import Interaction, Runner, StepPlan
-from flops_agent import events as _ev
-from flops_agent.execution import RunStatus
-from flops_agent.executor import ToolContext
-from flops_agent.interaction import (
+from flops_agent.entities import events as _ev
+from flops_agent.engine.execution import RunStatus
+from flops_agent.seams.executor import ToolContext
+from flops_agent.engine.interaction import (
     Interaction,
     InteractionKind,
     ToolAction,
@@ -95,7 +95,7 @@ except Exception:
         def __init__(self, _model_id: str): ...
         def __enter__(self): return self
         def __exit__(self, *_a): return None
-from flops_agent.loop import (
+from flops_agent.engine.loop import (
     _STREAM_END,
     _StreamAccumulator,
     _cancelled,

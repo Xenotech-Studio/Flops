@@ -21,7 +21,7 @@ from flops_agent import (  # noqa: E402
     Runtime,
     Session,
 )
-from flops_agent import events as ev  # noqa: E402
+from flops_agent.entities import events as ev  # noqa: E402
 
 
 def _run(coro):

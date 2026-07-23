@@ -97,7 +97,7 @@ def test_hooks_module_is_gone():
 
 def test_step_plan_is_the_entity_form():
     """契约里的 StepPlan 是白皮书那个实体，不是过渡期的 hooks 形态。"""
-    assert fa.StepPlan.__module__ == "flops_agent.interaction"
+    assert fa.StepPlan.__module__ == "flops_agent.engine.interaction"
     for verb in ("call_llm", "dispatch", "finish"):
         assert callable(getattr(fa.StepPlan, verb)), verb
     print("test_step_plan_is_the_entity_form OK")

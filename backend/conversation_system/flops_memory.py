@@ -1,6 +1,6 @@
 """内核 Memory 协议的 Flops 实现 —— 记忆 seam 正式接上内核。
 
-内核约定（flops_agent.agent）：机制在内核（agent 有记忆、构建请求时被读、回合
+内核约定（flops_agent.entities.agent）：机制在内核（agent 有记忆、构建请求时被读、回合
 结束后经 ``Agent.schedule_remember`` 后台更新、失败不影响本轮）；策略在产品
 （存哪、用什么提示词蒸馏、要不要加密）。本模块就是策略侧：
 
@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any
 
 import app_state
-from flops_agent.agent import Agent
+from flops_agent.entities.agent import Agent
 from helpers.model_config import get_conversation_model
 from tools.memory_steward import _run_memory_steward_background_serialized
 from tools.message_normalize import _extract_text_from_message_content

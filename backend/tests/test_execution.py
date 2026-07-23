@@ -16,7 +16,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent.execution import (  # noqa: E402
+from flops_agent.engine.execution import (  # noqa: E402
     Delivery,
     PassthroughCoalescer,
     Run,

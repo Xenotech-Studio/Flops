@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import HTTPException
 
-from flops_agent.query import Contributor, Query
+from flops_agent.entities.query import Contributor, Query
 
 from tools.message_normalize import (
     _append_conversation_attachment,

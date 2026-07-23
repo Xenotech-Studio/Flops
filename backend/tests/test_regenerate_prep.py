@@ -126,7 +126,7 @@ def test_flops_session_user_turn_excludes_injection():
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from conversation_system.flops_session import FlopsSession
-    from flops_agent.session import TruncationNeedsConsent
+    from flops_agent.entities.session import TruncationNeedsConsent
 
     def M(role, txt, **kw):
         return {"role": role, "content": txt, "_msg_id": txt, **kw}

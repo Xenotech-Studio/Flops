@@ -2,8 +2,8 @@
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from flops_agent.llm import _chunk_from_json, SampleDeepseekClient
-from flops_agent.loop import _StreamAccumulator
+from flops_agent.providers.deepseek import _chunk_from_json, SampleDeepseekClient
+from flops_agent.engine.loop import _StreamAccumulator
 
 
 def test_chunk_shape_matches_kernel_accumulator():

@@ -12,7 +12,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from conversation_system.cancel_bridge import start_cancel_bridge  # noqa: E402
-from flops_agent.execution import Run, RunStatus  # noqa: E402
+from flops_agent.engine.execution import Run, RunStatus  # noqa: E402
 
 
 TICK = 0.02  # 测试用短轮询

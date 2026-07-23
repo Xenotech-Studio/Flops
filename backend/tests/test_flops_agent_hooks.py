@@ -17,8 +17,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _BACKEND = os.path.join(_HERE, "..")
 sys.path.insert(0, _BACKEND)
 
-from flops_agent import events as _ev  # noqa: E402
-from flops_agent.interaction import (  # noqa: E402
+from flops_agent.entities import events as _ev  # noqa: E402
+from flops_agent.engine.interaction import (  # noqa: E402
     Interaction, InteractionKind, StepPlan, ToolAction, ToolGate,
     TurnAction, TurnDecision, UNSET as _HOOKS_UNSET,
 )
@@ -93,7 +93,7 @@ def _mk_runner():
 def test_finalize_remembers_on_done_with_final_state():
     """内核 drive() 调 finalize(status)：正常收束（DONE + on_loop_end 已落 final_*）
     → Agent.schedule_remember(session)；挂起/取消/半截轮不蒸馏。"""
-    from flops_agent.execution import RunStatus as _RS
+    from flops_agent.engine.execution import RunStatus as _RS
 
     hooks = _mk_runner()
     hooks.final_conversation = {"id": "c1"}          # on_loop_end→finish_run 落的最终态
@@ -114,7 +114,7 @@ def test_finalize_remembers_on_done_with_final_state():
 
 
 def test_finalize_noop_without_final_state_or_agent():
-    from flops_agent.execution import RunStatus as _RS
+    from flops_agent.engine.execution import RunStatus as _RS
 
     # 半截轮（final_* 为空，on_loop_end 未跑）→ 即便 DONE 也不蒸馏
     hooks = _mk_runner()   # _init_chat_state 置 final_conversation/final_messages = None
@@ -536,7 +536,7 @@ def test_on_event_emits_streaming_timing():
 #    ask_suspend 场景端到端覆盖。）
 # ─────────────────────────────────────────────────────────────────────────────
 
-from flops_agent.interaction import InteractionKind as _IKind, UNSET as _IUNSET  # noqa: E402
+from flops_agent.engine.interaction import InteractionKind as _IKind, UNSET as _IUNSET  # noqa: E402
 
 
 
