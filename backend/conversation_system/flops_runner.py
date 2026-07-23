@@ -773,10 +773,14 @@ class FlopsRunner(Runner):
         await asyncio.sleep(0)
 
     async def loop(self) -> RunStatus:
-        """chat_v2 执行体（原 _ChatV2PipeRunner.loop 逐句等价）：prelude → 事件流
-        序列化 emit → finally 先 tts 收尾、再 ``run.finish()``、再 teardown ——
+        """chat_v2 一轮的生命周期外壳 —— **不复刻步循环**：prelude 帧 → 交
+        ``_generate_events``（pre-loop 装配 + ``super().loop()`` 即内核步循环驱动
+        ``run_step``）→ finally 先 tts 收尾、再 ``run.finish()``、再 teardown。
         SIGTERM cancel 路径下 finish 内的 await 再抛 CancelledError 时 teardown
-        不执行（密钥登记留给 recovery，设计如此，勿对 BaseException 强行兜底）。"""
+        不执行（密钥登记留给 recovery，设计如此，勿对 BaseException 强行兜底）。
+
+        步循环本身（max_steps / 取消 / step++ / suspend / should_continue /
+        LoopFinished）归内核 ``Runner.loop()``；本类只提供外壳与 ``run_step`` 步体。"""
         self._bind_request_facts()
         # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
         # 自停用，绝不连火山也绝不触碰 LLM 生成）。feed()/finish() 同步非阻塞。
@@ -2904,17 +2908,14 @@ class FlopsRunner(Runner):
                 'conversation_id': ctx.conversation_id,
             }))
 
-    # ── 过渡期主循环（Run 统一第 8 步第一刀）────────────────────────────────
+    # ── 一步的产品步体（内核 Runner.loop() 驱动）──────────────────────────────
     #
-    # AgentLoop.run() 的**忠实移植**：生产 chat_v2 的步循环自此住在产品 Runner 上，
-    # 钩子调用点全部经 `_hook(self.hooks, ...)` —— 第 8 步的逐条搬迁就是把这些调用点
-    # 换成本类方法体（每换一条跑一次 golden）。与 AgentLoop 的差异仅两处，均为
-    # 生产固定配置的内联：raise_llm_errors 恒 True（LLM 异常上抛给宿主归类）、
+    # 内核 loop() 的外层 while（max_steps / 取消 / step++ / should_continue / 收束）
+    # 是唯一生产步循环；run_step 只承载**一步**的产品 wire 协议（ready 全前置、
+    # 流式 delta、DENY 补帧、逐 chunk 取消时机、时间/布局帧…）—— 这些是 Flops
+    # 前端契约，不进通用内核。emit 经 FlopsRunner.emit 序列化为 SSE 字节。
+    # 生产固定配置内联：raise_llm_errors 恒 True（LLM 异常上抛给宿主归类）、
     # tools 恒 None（schemas 恒空，请求由钩子 build_request 构造）。
-    #
-    # 形态仍是 pull（异步生成器）而非内核 Runner 的 emit：golden 采样点在宿主
-    # `_sse_serialize`，保持 pull 才能逐条搬迁逐次对拍。全部搬完后（第 9 步）
-    # 再翻成 emit 形态并删除本方法。
 
     async def run_step(self) -> bool:
         """一步 chat_v2（原 run_events 步体，emit-native）。**内核 loop() 驱动本方法** —— 
