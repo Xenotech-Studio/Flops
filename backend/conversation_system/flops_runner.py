@@ -76,7 +76,6 @@ from .task_events import (
     send_queue_trigger_sse,
     task_event_injection_sse,
 )
-from .interrupt_helpers import set_pending_user_interaction
 from usage_system.metering import (
     ConversationUsageTracker,
     build_llm_call_meta,
@@ -149,7 +148,7 @@ from conversation_system.interrupt_helpers import (
 )
 from conversation_system.run_finalize import prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save
 from conversation_system.store import patch_conversation_root_meta, pop_root_meta_skill_user_injection
-from conversation_system.task_events import _drain_pending_task_events_into_messages, _drain_pending_user_injections_into_messages
+from conversation_system.task_events import _drain_pending_task_events_into_messages, poll_user_injections
 from helpers.model_config import MODEL_PRICE_REFERENCE, get_conversation_model
 from llm_system.auxiliary_model import get_auxiliary_model_id as _get_auxiliary_model_id
 from llm_system.prompts import (
@@ -327,7 +326,7 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
                     _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                 break
 
-        set_pending_user_interaction(runner.user_id, runner.conversation_id, {
+        runner.runtime.mark_session_suspended(runner.session, {
             "kind": "ask_user_question",
             "tool_call_id": suspend_tcid,
             "tool_name": "ask_user_question",
@@ -338,7 +337,7 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
         })
 
         try:
-            conversation = (runner.conversation or {})
+            conversation = (runner.session.meta or {})
             _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
             conversation["messages"] = runner.chat_messages
             conversation["updated_at"] = datetime.now().isoformat()
@@ -463,7 +462,7 @@ def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
                         _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
                     break
 
-            set_pending_user_interaction(runner.user_id, runner.conversation_id, {
+            runner.runtime.mark_session_suspended(runner.session, {
                 "kind": "sensitive_review",
                 "review_id": review_id,
                 "tool_call_id": suspend_tcid,
@@ -475,7 +474,7 @@ def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
                 "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),
             })
             try:
-                conversation = (runner.conversation or {})
+                conversation = (runner.session.meta or {})
                 _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
                 conversation["messages"] = runner.chat_messages
                 conversation["updated_at"] = datetime.now().isoformat()
@@ -563,7 +562,6 @@ class FlopsRunner(Runner):
         测试装载器兼容保留，运行期空置。"""
         # ── 请求级依赖（工厂 attach 时注入）───────────────────────────────
         self.chat_run_id = ""
-        self.conversation: Dict[str, Any] = {}
         self.run_hooks: Any = None
         self.request_start_time = 0.0
         self.mark_timing: Any = None
@@ -590,6 +588,8 @@ class FlopsRunner(Runner):
         self.regenerate = False
         self.continue_agent = False
         self.background_trigger = False
+        self.send_queue_trigger = False
+        self._send_queue_trigger_consumed = False
         self.inject_zwsp_user_for_llm = False
         self.resume_user_interaction: Any = None
         self.request_body: Dict[str, Any] = {}
@@ -749,6 +749,7 @@ class FlopsRunner(Runner):
         finish 内的 await 再抛 CancelledError 时 teardown 不执行（密钥登记留给
         recovery，设计如此，勿对 BaseException 强行兜底）。"""
         self._bind_request_facts()
+        _final_status = RunStatus.DONE
         request_id = self.request_id
         request_start_time = self.request_start_time
         # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
@@ -766,7 +767,7 @@ class FlopsRunner(Runner):
                 await self.emit(_pc)
             # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain、llm_messages ──
             await self._assemble_run_context()
-            conversation = self.conversation
+            conversation = self.session.meta
 
             model_for_user = get_conversation_model(self.user_id, conversation)
             self.model_for_user = model_for_user
@@ -845,7 +846,7 @@ class FlopsRunner(Runner):
                     # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
                     # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
                     # LoopFinished.send_queue_pending 与逐帧让出事件循环在 FlopsRunner.emit 统一处理。
-                    await super().loop()
+                    _final_status = await super().loop()
                 except asyncio.CancelledError:
                     # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
                     # 再原样上抛让 worker 正常收尾。
@@ -919,9 +920,13 @@ class FlopsRunner(Runner):
                     self.tts_synth.finish()
                 except Exception:
                     pass
-            await self.run.finish()
+            # 终态透传（曾恒 DONE：挂起/打断在 store 里被记成正常跑完 —— 词汇对齐
+            # 欠账，2026-07-23 清）。异常兜底路径 _final_status 保持 DONE（错误已
+            # 以帧形态告知，与历史行为一致）；steward 蒸馏不受影响（finalize 另有
+            # final_* 双重门，挂起轮 final_* 本就为空）。
+            await self.run.finish(_final_status)
             await self._teardown_run()
-        return RunStatus.DONE
+        return _final_status
 
     def _derive_wire_tail_placeholder(self) -> bool:
         """续写口径（continue / reload 续跑）且会话**以未完的助手回复收尾**（内核
@@ -942,7 +947,7 @@ class FlopsRunner(Runner):
         drain → LLM 投影消息。结果全部落 ``self.*``，本方法不发帧。"""
         request_id = self.request_id
         request_start_time = self.request_start_time
-        conversation = self.conversation
+        conversation = self.session.meta
 
         # 「贡献」不是 API 概念：改名帧与续写口径的 wire 占位由本轮事实自推导 ——
         # 前者取内核 Session 的 renamed 事实，后者看请求形态 + 历史尾部。
@@ -1007,24 +1012,45 @@ class FlopsRunner(Runner):
             get_time_offset=_time_offset,
             pending_task_events_key=pending_task_events_key,
             _drain_pending_task_events_into_messages=_drain_pending_task_events_into_messages,
-            _assistant_with_reasoning=self._assistant_with_reasoning,
             schedule_async_compaction_if_idle=schedule_async_compaction_if_idle,
             await_context_compaction_if_past_hard_limit=await_context_compaction_if_past_hard_limit,
             key=self.conv_key,
             primary_cc=self.primary_cc,
             tools_cc=self.tools_cc,
             main_model_for_compress=main_model_for_compress,
-            conversation=conversation,
+            meta=conversation,
         )
         self.run_hooks = hooks
         await hooks.await_compaction_pre_loop()
         await hooks.schedule_compaction_pre_loop()
         self.chat_messages = conversation.get("messages", self.chat_messages)
 
+        # send_queue_trigger 自起 run：入场即弹待发队首作为本轮触发消息（无活跃 run
+        # 时入队的搁浅消息由此消费 —— 「等一轮工作结束再发」的"没在工作就立刻发"半边）。
+        if self.send_queue_trigger:
+            _sq_msgs = self._pop_send_queue_head_as_trigger()
+            for _sq in _sq_msgs:
+                self.chat_messages.append(_sq)
+                self._send_queue_trigger_consumed = True
+            if _sq_msgs:
+                try:
+                    _conversation_store.merge_meta(conversation, self.user_id, self.conversation_id)
+                    conversation["messages"] = self.chat_messages
+                    conversation["updated_at"] = datetime.now().isoformat()
+                    _conversation_store.save(self.user_id, self.conversation_id, conversation)
+                except Exception as _sq_e:
+                    logger.warning(f"[{request_id}] send_queue_trigger 入场消费落库失败: {_sq_e}")
+                for _sq in _sq_msgs:
+                    try:
+                        await self.emit(send_queue_trigger_sse(_sq))
+                    except Exception:
+                        pass
+                logger.info(f"[{request_id}] {_time_offset(request_start_time)} send_queue_trigger 入场消费 1 条待发消息")
+
         # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）
         drain_task_events_at_chat_entry(
             user_id=self.user_id, conversation_id=self.conversation_id,
-            messages=self.chat_messages, conversation=conversation, store=_conversation_store,
+            messages=self.chat_messages, meta=conversation, store=_conversation_store,
             resume_user_interaction=self.resume_user_interaction,
             background_trigger=self.background_trigger,
             log_prefix=lambda: f"[{request_id}] {_time_offset(request_start_time)} ",
@@ -1065,26 +1091,45 @@ class FlopsRunner(Runner):
             d.setdefault("metadata", {})["llm"] = _meta
         return d
 
-    def _try_continue_with_send_queue(self, assistant_text, reasoning_text):
-        """P2 回合收尾：用户待发队列非空时，把当前 assistant 回合补进历史（早 break 路径还没
-        append），再弹队首作为新 user 回合（arrival=trigger）续跑——复用当前 run 还活着的
-        K_conv（contextvar），不结束 run、不重新提供密钥。返回消费的 user 消息 dict 让循环
-        continue（调用点据此往 SSE 推 send_queue_trigger）；队列空返回 None（正常结束）。"""
+    async def notify_history_changed(self) -> None:
+        """内核「历史变了」通知的产品 wire 实现：下发 history_revision 帧。
+
+        产品粒度与内核默认不同（策略差异非缺口）：只有「流式中不可见」的持久化
+        修订才广播（prepare 消费 `_history_revision` 标记并递增持久 seq，随会话
+        落库），帧在落库成功后发。无待发修订时 no-op —— 内核基类每步递增的
+        run 内 revision 不适用产品 wire（前端契约要的是跨 run 的持久 seq）。"""
+        hr = getattr(self, "_pending_history_revision", None)
+        self._pending_history_revision = None
+        if hr:
+            await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
+
+    async def pending_input(self) -> list:
+        """内核收束点钩子（deliver="turn"，「等一轮工作结束后再发」）：待发队列头。
+
+        存储与形态是部署事实：Redis 队列（多端可见）+ K_conv 加密落盘，弹队首前
+        先解密；**一次只弹一条**（一条处理完、下一个收束点再发下一条）。复用当前
+        run 还活着的 K_conv（contextvar），不结束 run、不重新提供密钥。
+
+        历史此刻已完整（收尾正文轮由 run_step 落过）——原样返回，由 _turn_end
+        _append_turn 双写进 chat/llm 两列表。**绝不补造 assistant 轮**（历史上
+        这里的前身在工具步末补空 assistant，落库成永久「损坏消息」—— 工具步末
+        根本不该消费本队列，现由 should_continue 的 had_tools 门禁保证）。
+        """
+        return self._pop_send_queue_head_as_trigger()
+
+    def _pop_send_queue_head_as_trigger(self) -> list:
+        """弹待发队首 → arrival=trigger 用户消息（一次一条；K_conv 解密）。
+        pending_input（收束点续跑）与 send_queue_trigger 入场消费共用。"""
         if not app_state.redis_client_user:
-            return None
+            return []
         try:
             if int(app_state.redis_client_user.llen(pending_send_queue_key(self.user_id, self.conversation_id)) or 0) <= 0:
-                return None
+                return []
         except Exception:
-            return None
-        _last = self.chat_messages[-1] if self.chat_messages else None
-        if not (isinstance(_last, dict) and _last.get("role") == "assistant" and not _last.get("tool_calls")):
-            _amsg = self._assistant_with_reasoning(assistant_text or "")
-            self.chat_messages.append(_amsg)
-            self.llm_messages.append(_amsg)
+            return []
         item = pop_send_queue_head(app_state.redis_client_user, self.user_id, self.conversation_id)
         if not item:
-            return None
+            return []
         _msg = item
         try:
             from conversation_system.crypto_context import get_active_kconv as _gk
@@ -1100,22 +1145,23 @@ class FlopsRunner(Runner):
         _umsg = {"role": "user", "content": _msg.get("content"), "arrival": "trigger"}
         if isinstance(_msg.get("metadata"), dict):
             _umsg["metadata"] = _msg["metadata"]
-        self.chat_messages.append(_umsg)
-        self.llm_messages.append(_umsg)
+        return [_umsg]
+
+    async def pending_step_input(self) -> list:
+        """内核间隔点钩子（deliver="step"，「最近的 loop 间隔点插入」）：穿插队列。
+
+        「立刻穿插」端点把待发条移进穿插队列；本步工具跑完、下次调模型之前全量
+        drain（Redis + K_conv 解密），arrival=injection。落历史与 SSE 帧序由
+        on_step_end 负责（产品 wire 契约：帧在落库之后发）。
+        """
         try:
-            self.conversation["messages"] = self.chat_messages
-            self.conversation["updated_at"] = datetime.now().isoformat()
-            _conversation_store.save(self.user_id, self.conversation_id, self.conversation)
-        except Exception as _e:
-            logger.warning(f"[{self.request_id}] consume send_queue save failed: {_e}")
-        logger.info(
-            f"[{self.request_id}] {_time_offset(self.request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
-        )
-        return _umsg
+            return poll_user_injections(self.user_id, self.conversation_id)
+        except Exception:
+            return []
 
     def _prepare_step(self) -> None:
         """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
-        self.model_for_user = get_conversation_model(self.user_id, self.conversation)
+        self.model_for_user = get_conversation_model(self.user_id, self.session.meta)
         # 每步计时复位（inline 14244-14252）
         self._ts_await_marked = False
         self._ts_first_chunk_marked = False
@@ -1142,15 +1188,15 @@ class FlopsRunner(Runner):
         _executor_resume_task_ids.set(frozenset())
         # 会话级字段刷新 + 可用工具（inline 14254-14293）
         try:
-            _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
+            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话状态失败: {e}")
-        _op = self.conversation.get("opened_tool_packages") or []
+        _op = self.session.meta.get("opened_tool_packages") or []
         if not isinstance(_op, list):
             _op = []
         _op = [p.strip() for p in _op
                if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"]
-        _sk = self.conversation.get("skill_tool_package_overlay") or []
+        _sk = self.session.meta.get("skill_tool_package_overlay") or []
         if not isinstance(_sk, list):
             _sk = []
         _eff = _merge_opened_and_skill_overlay(_op, _sk)
@@ -1166,14 +1212,14 @@ class FlopsRunner(Runner):
         # 单条 system + 投影（inline 14493-14556）
         _pkg_catalog = get_available_domains()
         _opened_prompts = get_opened_package_prompts(_eff)
-        _skill_cat = self.conversation.get("skill_catalog") if isinstance(self.conversation.get("skill_catalog"), list) else []
-        _active_meta = (self.conversation.get("active_skill_meta")
-                        if isinstance(self.conversation.get("active_skill_meta"), dict) else {})
-        _active_prompt = str(self.conversation.get("active_skill_prompt") or "")
-        _cc_rt = self.conversation.get("client_context")
+        _skill_cat = self.session.meta.get("skill_catalog") if isinstance(self.session.meta.get("skill_catalog"), list) else []
+        _active_meta = (self.session.meta.get("active_skill_meta")
+                        if isinstance(self.session.meta.get("active_skill_meta"), dict) else {})
+        _active_prompt = str(self.session.meta.get("active_skill_prompt") or "")
+        _cc_rt = self.session.meta.get("client_context")
         if not isinstance(_cc_rt, dict) or not _cc_rt:
             _cc_rt = None
-        _sess_dev = _session_default_device_id_for_prompt(self.conversation, _online)
+        _sess_dev = _session_default_device_id_for_prompt(self.session.meta, _online)
         _runtime = build_runtime_context_dict(
             opened_tool_packages=_op,
             tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
@@ -1199,7 +1245,7 @@ class FlopsRunner(Runner):
             active_skill_prompt=_active_prompt,
             client_context=_cc_rt,
         )
-        _baid = str(self.conversation.get("bound_agent_id") or "").strip() or self.bound_agent
+        _baid = str(self.session.meta.get("bound_agent_id") or "").strip() or self.bound_agent
         ensure_agent_soul_file_exists(app_state.redis_client_user, self.user_id, _baid)
         _soul = get_soul_text_for_agent(app_state.redis_client_user, self.user_id, _baid)
         _mem_ref = build_platform_system_body_for_memory_dedupe(
@@ -1246,10 +1292,10 @@ class FlopsRunner(Runner):
                 })
             if tcd and app_state.redis_client_user:
                 try:
-                    _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
+                    _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
                 except Exception:
                     pass
-                _auto_prefix = _compute_auto_open_tool_packages_prefix_plan(tcd, self.conversation)
+                _auto_prefix = _compute_auto_open_tool_packages_prefix_plan(tcd, self.session.meta)
                 if _auto_prefix:
                     tcd = [{
                         "id": f"call_{uuid.uuid4().hex[:12]}_flops_auto_open",
@@ -1259,7 +1305,7 @@ class FlopsRunner(Runner):
                             "arguments": json.dumps({"package_paths": _auto_prefix}, ensure_ascii=False),
                         },
                     }] + tcd
-                tcd = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(tcd, self.conversation)
+                tcd = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(tcd, self.session.meta)
             self.tool_calls_dict = tcd
             # 注入结果回写 assistant 轮（build_assistant_message 已 append）
             _asst = self.chat_messages[-1] if self.chat_messages else {}
@@ -1269,10 +1315,10 @@ class FlopsRunner(Runner):
             # pre-dispatch save + pending_tool_calls hash（inline 15358-15390）
             if self.chat_run_id and app_state.redis_client_user:
                 try:
-                    _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
-                    self.conversation["messages"] = self.chat_messages
-                    self.conversation["updated_at"] = datetime.now().isoformat()
-                    _conversation_store.save(self.user_id, self.conversation_id, self.conversation)
+                    _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+                    self.session.meta["messages"] = self.chat_messages
+                    self.session.meta["updated_at"] = datetime.now().isoformat()
+                    _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
                     _pending_key = pending_tool_calls_key(self.chat_run_id)
                     _now_iso = datetime.now().isoformat()
                     _pending_map: Dict[str, str] = {}
@@ -1308,15 +1354,15 @@ class FlopsRunner(Runner):
     def _stage_tool_slot(self, i: int) -> None:
         """per-slot staging（inline 15438-15528 等价）。"""
         try:
-            _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
+            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
         except Exception:
             pass
-        _op2 = self.conversation.get("opened_tool_packages") or []
+        _op2 = self.session.meta.get("opened_tool_packages") or []
         if not isinstance(_op2, list):
             _op2 = []
         _op2 = [p.strip() for p in _op2
                 if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"]
-        _sk2 = self.conversation.get("skill_tool_package_overlay") or []
+        _sk2 = self.session.meta.get("skill_tool_package_overlay") or []
         if not isinstance(_sk2, list):
             _sk2 = []
         self.tool_domains_current = ["/tools"] + list(_merge_opened_and_skill_overlay(_op2, _sk2))
@@ -1392,20 +1438,19 @@ class FlopsRunner(Runner):
             ) or []
         except Exception:
             _drained_te = []
-        try:
-            _drained_inj = _drain_pending_user_injections_into_messages(
-                self.user_id, self.conversation_id, self.chat_messages, llm_messages=self.llm_messages
-            ) or []
-        except Exception:
-            _drained_inj = []
+        # 内核间隔点投递（deliver="step"）：穿插队列经 pending_step_input 钩子
+        # poll，原样双写 —— 历史此刻以 tool 结果收尾，append user 即合法，不补轮次。
+        _drained_inj = await self.pending_step_input()
+        for _inj in _drained_inj:
+            self._append_turn(_inj)
         _hr: Optional[Dict[str, Any]] = None
         _save_ok = False
         try:
-            _conversation_store.merge_meta(self.conversation, self.user_id, self.conversation_id)
-            self.conversation["messages"] = self.chat_messages
-            self.conversation["updated_at"] = datetime.now().isoformat()
-            _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.conversation)
-            _conversation_store.save(self.user_id, self.conversation_id, self.conversation)
+            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+            self.session.meta["messages"] = self.chat_messages
+            self.session.meta["updated_at"] = datetime.now().isoformat()
+            _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.session.meta)
+            _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
             _save_ok = True
             if self.chat_run_id and app_state.redis_client_user:
                 try:
@@ -1418,13 +1463,13 @@ class FlopsRunner(Runner):
                 _rec = _conversation_store.load(self.user_id, self.conversation_id) or {}
                 _rec["messages"] = self.chat_messages
                 _rec["updated_at"] = datetime.now().isoformat()
-                if "history_revision_seq" in self.conversation:
-                    _rec["history_revision_seq"] = self.conversation["history_revision_seq"]
+                if "history_revision_seq" in self.session.meta:
+                    _rec["history_revision_seq"] = self.session.meta["history_revision_seq"]
                 for _fk in ("cowriter_layout_seq", "cowriter_layout"):
-                    if _fk in self.conversation:
-                        _rec[_fk] = self.conversation[_fk]
+                    if _fk in self.session.meta:
+                        _rec[_fk] = self.session.meta[_fk]
                 _conversation_store.save(self.user_id, self.conversation_id, _rec)
-                self.conversation.update(_rec)
+                self.session.meta.update(_rec)
                 _save_ok = True
             except Exception:
                 pass
@@ -1436,7 +1481,8 @@ class FlopsRunner(Runner):
                 'arrival': 'injection', 'metadata': _inj.get('metadata'),
             }, ensure_ascii=False))
         if _save_ok and _hr:
-            await self.emit(_ev.ProductEvent('history_revision', _hr, ensure_ascii=False))
+            self._pending_history_revision = _hr
+            await self.notify_history_changed()
         # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
         await self.emit(_ev.ReasoningDelta(phase="start"))
         # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
@@ -1459,7 +1505,7 @@ class FlopsRunner(Runner):
             if _merged:
                 for _k, _v in _merged.items():
                     if _k not in ("messages", "context_summaries"):
-                        self.conversation[_k] = _v
+                        self.session.meta[_k] = _v
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话失败，使用内存中的 conversation: {e}")
         final_messages = self.chat_messages
@@ -1490,9 +1536,9 @@ class FlopsRunner(Runner):
                 )
         except Exception as _ref_exc:
             logger.warning(f"[{self.request_id}] 展开 [[ref:]] 标记失败: {_ref_exc}", exc_info=False)
-        self.conversation["messages"] = final_messages
+        self.session.meta["messages"] = final_messages
         self.chat_messages[:] = final_messages
-        final_conversation = self.conversation
+        final_conversation = self.session.meta
         try:
             final_conversation["usage_stats"] = merge_usage_stats(
                 self.usage_stats_at_request_start, self.usage_session.to_dict(), MODEL_PRICE_REFERENCE,
@@ -1600,7 +1646,7 @@ class FlopsRunner(Runner):
                 self.llm_messages.append(_tm)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self.run_hooks.persist_after_interrupt(self.conversation, self.chat_messages)
+            self.run_hooks.persist_after_interrupt(self.session.meta, self.chat_messages)
             return
         _atc = self._accumulated_tool_calls or []
         _tcd_snap: List[Dict[str, Any]] = []
@@ -1644,14 +1690,14 @@ class FlopsRunner(Runner):
                 self.llm_messages.append(_tm2)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self.run_hooks.persist_after_interrupt(self.conversation, self.chat_messages)
+            self.run_hooks.persist_after_interrupt(self.session.meta, self.chat_messages)
         else:
             _body = ((assistant_message + "\n\n" + CHAT_INTERRUPT_MARK)
                      if assistant_message else CHAT_INTERRUPT_MARK)
             _m_cancel = self._assistant_with_reasoning(_body)
             self.chat_messages.append(_m_cancel)
             self.llm_messages.append(_m_cancel)
-            self.run_hooks.persist_after_interrupt(self.conversation, self.chat_messages)
+            self.run_hooks.persist_after_interrupt(self.session.meta, self.chat_messages)
 
     async def _safety_prepare(self, call, result, idx):
         """敏感命令二次确认 staging（内联 16855-17045 等价）。
@@ -1690,7 +1736,7 @@ class FlopsRunner(Runner):
             ))
 
         # 工作区 tmp/ 预放行：直接带 __double_check_approved 代执行，不走审核
-        _wr = _get_workspace_root_for_local_tool_session(self.user_id, self.conversation, parsed)
+        _wr = _get_workspace_root_for_local_tool_session(self.user_id, self.session.meta, parsed)
         if _should_skip_local_exec_sensitive_scan(cwd_text, command_text, _wr or None):
             return False, await _reexec_with_approval()
 
@@ -1794,13 +1840,24 @@ class FlopsRunner(Runner):
             request_id=self.request_id,
             get_time_offset=_time_offset,
             request_start_time=self.request_start_time,
-            conversation=self.conversation,
+            meta=self.session.meta,
             client_ip=self.client_ip,
             _get_pending_user_interaction=_get_pending_user_interaction,
             _get_sensitive_review_key=_get_sensitive_review_key,
             _get_ask_user_question_key=_get_ask_user_question_key,
-            _clear_pending_user_interaction=_clear_pending_user_interaction,
+            _clear_pending_user_interaction=self._clear_suspended_marker,
         )
+
+    def _clear_suspended_marker(self, user_id: str, conversation_id: str) -> None:
+        """续起重入撤挂起标：内核 meta 字段（run_id 空 = 无条件清，越过「挂起 run
+        在 store 里算活」的守卫）+ 过渡期旧独立 key 双清。"""
+        try:
+            self.runtime.clear_session_suspended(
+                conversation_id, owner_id=user_id, reason="resumed"
+            )
+        except Exception:
+            pass
+        _clear_pending_user_interaction(user_id, conversation_id)
 
     # ── 请求装配 ─────────────────────────────────────────────────────────────
 
@@ -1817,9 +1874,6 @@ class FlopsRunner(Runner):
         self.chat_run_id = self.run.id if self.run is not None else ""
         self.conv_key = f"conversation:{self.user_id}:{self.conversation_id}"
         self.chat_messages = self.session.messages
-        # conversation 视图：端点已把 session.meta 作为唯一 meta（含 messages 键）；
-        # 彻底消灭 conversation 名字是 §5 第 4 步（殿后）。
-        self.conversation = self.session.meta
         self.request_body = req.body
         self.client_ip = req.client_ip
         self.flops_auth = req.authorization
@@ -1828,9 +1882,10 @@ class FlopsRunner(Runner):
         self.continue_agent = req.continue_agent
         self.resume_user_interaction = req.resume_user_interaction
         self.background_trigger = req.background_trigger
+        self.send_queue_trigger = req.send_queue_trigger
         self.thinking_strength_request = req.thinking_strength
         self.max_steps = getattr(self.runtime, "max_steps", -1)
-        self.usage_stats_at_request_start = self.conversation.get("usage_stats")
+        self.usage_stats_at_request_start = self.session.meta.get("usage_stats")
         self.ask_poll = self._ask_poll
         self.ask_timeout_result = {
             "success": False, "status": "timeout", "questions": None,
@@ -1871,8 +1926,8 @@ class FlopsRunner(Runner):
         CancelledError → 本方法不执行 —— 密钥登记留给 recovery，设计如此，勿对
         BaseException 强行兜底。"""
         rid = self.chat_run_id
-        if _active_run_cleaner is not None:
-            await _active_run_cleaner(self.user_id, self.conversation_id, rid)
+        # active 指针撤下已归内核（Runner.drive 终态守卫清除 + on_session_run_cleared
+        # 产品钩子做 unread/inbox 广播）；teardown 不再自清。
         inflight_run_keys.pop(rid, None)
         keys = self.keys or {}
         if keys.get("k_conv") is not None or keys.get("k_agent") is not None:
@@ -1894,6 +1949,10 @@ class FlopsRunner(Runner):
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
         # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
         # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
+        if self.step == 0 and self.send_queue_trigger and not self._send_queue_trigger_consumed:
+            # 队列已被别的路径抢先消费（如同刻起的正常 run 在收束点弹走）：本 run 无事可做，
+            # 直接收束 —— 绝不能空着往下走，否则模型对着旧历史重答一遍。
+            return StepPlan.finish("send_queue_empty")
         if self.step == 0:
             _rio = await self._apply_resume_user_interaction()
             if _rio is not None:
@@ -2600,7 +2659,7 @@ class FlopsRunner(Runner):
         await self.emit(_ev.ProductEvent('tool_call_done', {
             'type': 'tool_call_done', 'index': idx, 'success': _ok,
         }))
-        conversation = self.conversation or {}
+        conversation = self.session.meta or {}
         tool_name = call.function.name
         parsed_tool_args = self.parsed_tool_args
         _cowriter = apply_cowriter_layout_after_flowdoc_tool(
@@ -2618,7 +2677,7 @@ class FlopsRunner(Runner):
         if isinstance(result, dict):
             _tool_dev = str(result.get("device_id") or "").strip()
             if _tool_dev:
-                _touch_conversation_mentioned_device(self.conversation, device_id=_tool_dev)
+                _touch_conversation_mentioned_device(self.session.meta, device_id=_tool_dev)
         if (
             tool_name == "local_file_to_attachment_url"
             and isinstance(result, dict)
@@ -2630,7 +2689,7 @@ class FlopsRunner(Runner):
                 _att_mime = result.get("mime_type") if isinstance(result.get("mime_type"), str) else None
                 _att_name = str(result.get("filename") or "attachment")
                 _append_conversation_attachment(
-                    self.conversation, url=_att_url, filename=_att_name, mime_type=_att_mime,
+                    self.session.meta, url=_att_url, filename=_att_name, mime_type=_att_mime,
                     size_bytes=int(_sz) if isinstance(_sz, int) else None, source="agent",
                 )
                 _maybe_enqueue_video_preview(
@@ -2649,8 +2708,8 @@ class FlopsRunner(Runner):
         ):
             try:
                 _inj = pop_root_meta_skill_user_injection(app_state.redis_client_user, self.conv_key)
-                self.conversation.pop("active_skill_user_injection", None)
-                self.conversation["active_skill_prompt"] = ""
+                self.session.meta.pop("active_skill_user_injection", None)
+                self.session.meta["active_skill_prompt"] = ""
                 if _inj:
                     self.pending_skill_user_injections.append(_inj)
             except Exception as _skill_inj_err:
@@ -2672,7 +2731,7 @@ class FlopsRunner(Runner):
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
         run_hooks = self.run_hooks
-        conversation = (self.conversation or {})
+        conversation = (self.session.meta or {})
         self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         if run_hooks is not None:
@@ -2731,16 +2790,15 @@ class FlopsRunner(Runner):
         return d
 
     async def _turn_end(self) -> TurnDecision:
-        """无工具步末的续跑判定：turn-end drain（任务事件）→ 待发队列 → AUTO。"""
+        """收束点续跑判定（只在无工具步末进入 —— should_continue 的 had_tools 门禁
+        保证；工具步末的投递走 pending_step_input，绝不在此消费）：
+        turn-end drain（任务事件）→ 待发队列（内核 pending_input 钩子）→ AUTO。"""
         run_hooks = self.run_hooks
-        conversation = (self.conversation or {})
-        assistant_text = (self.assistant_message or "")
-        reasoning_text = (self.reasoning_message_content or "")
+        conversation = (self.session.meta or {})
 
         if run_hooks is not None:
             drained = run_hooks.try_drain_at_turn_end(
                 conversation, self.chat_messages, self.llm_messages,
-                assistant_text=assistant_text, reasoning_text=reasoning_text,
             )
             if drained:
                 for _te in drained:
@@ -2750,12 +2808,28 @@ class FlopsRunner(Runner):
                         pass
                 return TurnDecision.keep_going()
 
-        consumed = self._try_continue_with_send_queue(assistant_text, reasoning_text)
-        if consumed:
+        arrived = await self.pending_input()
+        if arrived:
+            # 收束点历史已完整（收尾正文轮由 run_step 落过）：原样双写，不补任何轮次。
+            for _umsg in arrived:
+                self._append_turn(_umsg)
             try:
-                await self.emit(send_queue_trigger_sse(consumed))
-            except Exception:
-                pass
+                # run 内落库：先 merge_meta 对齐根 key 手术式直写字段（active_chat_v2_run_id
+                # 等），避免全量 SET 擦掉 —— 与 on_step_end 的落库同款纪律。
+                _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+                self.session.meta["messages"] = self.chat_messages
+                self.session.meta["updated_at"] = datetime.now().isoformat()
+                _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
+            except Exception as _e:
+                logger.warning(f"[{self.request_id}] consume send_queue save failed: {_e}")
+            logger.info(
+                f"[{self.request_id}] {_time_offset(self.request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
+            )
+            for _umsg in arrived:
+                try:
+                    await self.emit(send_queue_trigger_sse(_umsg))
+                except Exception:
+                    pass
             return TurnDecision.keep_going()
 
         return TurnDecision.auto()
@@ -2764,7 +2838,7 @@ class FlopsRunner(Runner):
         """run 收尾：最终落库/usage_runs/标题 agent（_finish_run）→ usage 帧（终帧之前）。"""
         await self._finish_run()
         final_conversation = (self.final_conversation
-                              or self.conversation or {})
+                              or self.session.meta or {})
         try:
             _us = final_conversation.get("usage_stats")
         except Exception:
@@ -2939,9 +3013,15 @@ class FlopsRunner(Runner):
         await self.on_tool_result(call, result, index)
         return True
 
-    # ── should_continue：无工具步末的续跑判定（_turn_end → TurnDecision）──────
+    # ── should_continue：续跑判定（工具步直通；收束点走 _turn_end → TurnDecision）──
 
     async def should_continue(self) -> bool:
+        # 工具步末：回合未收束，无条件续步。turn 级投递（待发队列 / turn-end task
+        # drain）只属于真正的收束点 —— 曾因每步末都进 _turn_end，把待发消息消费在
+        # 工具步末并补出空 assistant「损坏消息」（zombie bug）。间隔点级的投递
+        # （穿插队列）已由 on_step_end → pending_step_input 处理。
+        if self.had_tools:
+            return True
         decision = await self._turn_end()
         return decision.should_continue(self.had_tools)
 
@@ -3015,7 +3095,6 @@ inflight_run_keys: Dict[str, Tuple[Optional[bytes], Optional[bytes]]] = {}
 _sse_serializer: Any = None       # 旧的生成器形态序列化器（迁移期遗留，已不用；待清）
 _event_to_wire: Any = None        # 单事件 → SSE 字符串（GAP-1：产品 wire 序列化，emit 边界用）
 _server_version: str = ""
-_active_run_cleaner: Any = None
 _session_log_opener: Any = None
 
 # 帧录制钩子（None=生产零开销）：golden harness 在 emit 边界设它，抓每条落入 run 的
@@ -3041,9 +3120,6 @@ def set_server_version(v: str) -> None:
     _server_version = str(v or "")
 
 
-def set_active_run_cleaner(fn: Any) -> None:
-    global _active_run_cleaner
-    _active_run_cleaner = fn
 
 
 def set_session_log_opener(fn: Any) -> None:

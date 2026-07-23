@@ -48,6 +48,11 @@
                         键布局皆为其内部事。InMemoryDatabase 为零配置参考实现
     ConversationStore   旧的胖协议（load/save），待 Database 取代
     ToolExecutor / ToolContext                  工具分发
+    Inbox               回合外输入的投递队列：agent 在跑时到达的消息按两种时机
+                        投递（deliver="turn" 等收束 / "step" 最近的循环间隔点）。
+                        存哪、跨进程怎么可见是宿主事实；何时轮询、怎么落历史、
+                        怎么续跑是内核机制。MemoryInbox 为零配置参考实现
+                        （runtime.deliver(session_id, msg, when=…) 开箱即用）
     AgentHooks / NoOpHooks                      产品中间件
 
 中间件控制信号（钩子返回值；一律是数据而非异常，循环因此保持直线可读）
@@ -98,6 +103,7 @@ from .engine.interaction import (
 from .seams.llm_client import LLMStreamClient
 from .entities.agent import Agent, Memory
 from .seams.database import Database, InMemoryDatabase, sync_session
+from .seams.inbox import Inbox, MemoryInbox
 from .seams.run_store import RunStore, InMemoryRunStore
 from .safety import Inspector, Review, Rule, Verdict, fallback_decision, scan
 from .engine.interaction import Interaction, InteractionKind, StepPlan, UNSET
@@ -139,6 +145,8 @@ __all__ = [
     "InMemoryRunStore",
     "InMemoryDatabase",
     "sync_session",
+    "Inbox",
+    "MemoryInbox",
     "HistoryChanged",
     "Verdict",
     "Rule",

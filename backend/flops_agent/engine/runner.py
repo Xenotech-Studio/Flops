@@ -122,6 +122,33 @@ class Runner:
         except Exception:
             logger.exception("runner finalize failed run=%s", self.run.id)
         await self.run.finish(status, error=error)
+        # 会话活跃标记撤下（内核单一 owner；带守卫，绝不误删并发新 run 的标记）。
+        # 放在 finish 之后：RunStore 已落终态，守卫的判活口径才是准的。
+        clear = getattr(self.runtime, "_clear_session_active_run", None)
+        if clear is not None:
+            clear(self.session, self.run.id)
+        # 会话挂起标记（同族）：挂起收束 → 自动补写（宿主没在决策点自己 mark 时的
+        # 电池；已 mark 则不覆盖 —— 宿主 payload 更丰）；正常收束 → 守卫清除，
+        # 僵尸标记（指向已死 run）由此自愈。
+        # 判据用 suspend_marker 而非 status：宿主覆写的 loop() 外壳可能改写返回状态
+        # （Flops 的薄壳恒 return DONE —— 词汇对齐欠账，见产品 TODO），marker 是
+        # 挂起与否的直接信号，不经外壳之手。
+        try:
+            if self.suspend_marker is not None:
+                if self.suspend_marker and not (self.session.meta or {}).get(
+                    self.session.suspended_field
+                ):
+                    payload = dict(self.suspend_marker)
+                    payload.setdefault("run_id", self.run.id)
+                    mark = getattr(self.runtime, "mark_session_suspended", None)
+                    if mark is not None:
+                        mark(self.session, payload)
+            else:
+                sclear = getattr(self.runtime, "_clear_session_suspended", None)
+                if sclear is not None:
+                    sclear(self.session, self.run.id)
+        except Exception:
+            logger.exception("suspend marker lifecycle failed run=%s", self.run.id)
         return status
 
     async def loop(self) -> RunStatus:
@@ -193,6 +220,11 @@ class Runner:
                 return False
             if not await self.handle_tool_call(index, call):
                 return True                # 挂起：本轮到此为止，等续起
+        # 循环间隔点：本步工具跑完、下次调模型之前 —— deliver="step" 的插话在此投递。
+        # 只在工具步做：纯文本步已是收束点，交给 should_continue 的 pending_input
+        # （在那里投递才会续跑；在这里投递会落进历史却没有下一步去回应它）。
+        if self.tool_calls:
+            self.append_arrivals(await self.pending_step_input())
         # on_step_end 每步都调（纯文本步同样「结束了」，同样要落库与通知）；
         # StepCompleted 这个**事件**才与工具绑定 —— 它的语义是「一批工具跑完了」。
         await self.on_step_end()
@@ -359,12 +391,36 @@ class Runner:
         await self.emit(_ev.HistoryChanged(self.revision, message_count=len(self.session)))
 
     async def pending_input(self) -> List[dict]:
-        """回合边界上有没有新输入到达。
+        """收束点上有没有新输入到达（deliver="turn" 的插话 + 未及投递的 "step"）。
 
         典型来源：用户在 agent 干活时又发了一条、后台任务跑完了、webhook 到了。
-        默认没有；产品提供来源即可获得「不结束、接着跑」的行为，无需自己实现续跑。
+        默认轮询 ``runtime.inbox``（见 :mod:`flops_agent.seams.inbox`）；宿主注入
+        自己的 Inbox 实现（或覆写本方法）即可获得「不结束、接着跑」的行为，
+        无需自己实现续跑。
         """
-        return []
+        inbox = getattr(self.runtime, "inbox", None)
+        if inbox is None:
+            return []
+        return list(await inbox.poll(self.session, "turn") or [])
+
+    async def pending_step_input(self) -> List[dict]:
+        """最近的循环间隔点上有没有插话到达（deliver="step"）。
+
+        由 ``run_step`` 在本步工具全部跑完、下次调模型之前轮询；返回的消息被
+        **原样 append** 进会话（绝不补造 assistant 轮 —— 两种边界上历史本就完整），
+        模型下一步即见。默认轮询 ``runtime.inbox``。
+        """
+        inbox = getattr(self.runtime, "inbox", None)
+        if inbox is None:
+            return []
+        return list(await inbox.poll(self.session, "step") or [])
+
+    def append_arrivals(self, arrived: List[dict]) -> List[dict]:
+        """把到达的插话原样落进历史（补消息 id，不造任何别的轮次）。"""
+        for message in arrived or []:
+            message.setdefault(self.session.id_field, f"msg_{uuid.uuid4().hex[:12]}")
+            self.session.append(message)
+        return arrived or []
 
     async def on_cancelled(self) -> None:
         """被打断后的收尾 —— 补打断标记、落库。在终止事件发出之前调用。"""
@@ -477,8 +533,7 @@ class Runner:
         arrived = await self.pending_input()
         if not arrived:
             return False
-        for message in arrived:
-            self.session.append(message)
+        self.append_arrivals(arrived)
         await self.persist()
         await self.notify_history_changed()
         return True

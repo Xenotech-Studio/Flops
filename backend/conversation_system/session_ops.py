@@ -46,7 +46,7 @@ def maybe_convert_continue_to_regenerate(
     req: Any,
     *,
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store: Any,
     redis_client: Any,
     conv_key: str,
@@ -60,16 +60,16 @@ def maybe_convert_continue_to_regenerate(
     先剥掉/删空；剥出 after_user_index 锚则**就地把 req 改写成 regenerate**。"""
     if not (req.continue_agent and not req.regenerate):
         return
-    messages = conversation.get("messages", [])
+    messages = meta.get("messages", [])
     request = req.body
     nmsgs, mchanged, raui = _continue_agent_strip_trailing_user_interrupt(messages)
     if not mchanged:
         return
-    # 就地覆写：messages 与 session.messages / conversation["messages"] 是同一列表，
+    # 就地覆写：messages 与 session.messages / meta["messages"] 是同一列表，
     # 保持身份让后续 session 实体操作（truncate_after 等）作用在同一份历史上。
     messages[:] = nmsgs
-    conversation["updated_at"] = datetime.now().isoformat()
-    store.save(user_id, conversation_id, conversation)
+    meta["updated_at"] = datetime.now().isoformat()
+    store.save(user_id, conversation_id, meta)
     if raui is not None:
         req.regenerate, req.continue_agent = True, False
         request["regenerate"] = True
@@ -84,7 +84,7 @@ def maybe_convert_continue_to_regenerate(
 
 
 def apply_regenerate_edit(
-    req: Any, *, session: Any, conversation: Dict[str, Any], log: Any, log_prefix: Callable[[], str]
+    req: Any, *, session: Any, meta: Dict[str, Any], log: Any, log_prefix: Callable[[], str]
 ) -> tuple:
     """编辑后重答：把客户端改写的 user 正文就地落到截断后的尾部（附件/引用/设备一并）。
 
@@ -101,7 +101,7 @@ def apply_regenerate_edit(
         return None
     unchanged_prefix_len, new_title = _regen_prep.apply_client_edit(
         messages, req.message, req.attachments, req.refs,
-        active_device_id=req.active_device_id, conversation=conversation,
+        active_device_id=req.active_device_id, meta=meta,
     )
     if new_title:
         session.title = new_title   # 内核 renamed 置位 → Runner 发改名帧
@@ -115,7 +115,7 @@ def apply_regenerate_edit(
 
 def persist_rewound_history(
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     *,
     store: Any,
     user_id: str,
@@ -128,15 +128,15 @@ def persist_rewound_history(
     前缀截断快路径 save（不变前缀跳过 re-encrypt + ratchet + upsert，省掉加密
     大会话 ~3.3s 的全量重写）。"""
     messages = session.messages
-    conversation["messages"] = messages
-    conversation["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
-    conversation["updated_at"] = datetime.now().isoformat()
+    meta["messages"] = messages
+    meta["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
+    meta["updated_at"] = datetime.now().isoformat()
     log.info(
         f"{log_prefix()}重答截断后 {len(messages)} 条；"
-        f"重放 opened_tool_packages: {conversation['opened_tool_packages']}"
+        f"重放 opened_tool_packages: {meta['opened_tool_packages']}"
     )
     store.save(
-        user_id, conversation_id, conversation,
+        user_id, conversation_id, meta,
         unchanged_prefix_len=(unchanged_prefix_len if unchanged_prefix_len is not None else len(messages)),
     )
 
@@ -144,7 +144,7 @@ def prepare_continue(
     req: Any,
     *,
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store: Any,
     redis_client: Any,
     conv_key: str,
@@ -155,12 +155,12 @@ def prepare_continue(
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
     """CONTINUE：不新增消息 —— 校验尾部形态（400 守卫）+ meta-only patch。"""
-    messages = conversation.get("messages", [])
+    messages = meta.get("messages", [])
     active_device_id = req.active_device_id
     if messages and messages[-1].get("role") == "user" and messages[-1].get("isMeta"):
         raise HTTPException(
             status_code=400,
-            detail="Cannot continue: conversation ends with a meta user message; refresh the page and try again",
+            detail="Cannot continue: meta ends with a meta user message; refresh the page and try again",
         )
     i = len(messages) - 1
     while i >= 0 and messages[i].get("role") == "user" and messages[i].get("isMeta"):
@@ -173,21 +173,21 @@ def prepare_continue(
             status_code=400, detail="continue_agent only applies when the last turn is assistant or tool"
         )
     current_timestamp = datetime.now().isoformat()
-    conversation["updated_at"] = current_timestamp
+    meta["updated_at"] = current_timestamp
     # continue_agent 不新增消息（messages 仅是 list() 拷贝、内容与库内一致）——只需更新
     # updated_at + 设备绑定等 meta；原 save_merged_conversation 会全量重写所有消息
     # （加密大会话约 3s+）。改 meta-only patch。
     _ca_patch: Dict[str, Any] = {"updated_at": current_timestamp}
     if active_device_id:
-        if not conversation.get("bound_device_id"):
-            conversation["bound_device_id"] = active_device_id
+        if not meta.get("bound_device_id"):
+            meta["bound_device_id"] = active_device_id
             _ca_patch["bound_device_id"] = active_device_id
-        conversation["active_device_id"] = active_device_id
+        meta["active_device_id"] = active_device_id
         _ca_patch["active_device_id"] = active_device_id
         _touch_conversation_mentioned_device(
-            conversation, device_id=active_device_id, at=current_timestamp,
+            meta, device_id=active_device_id, at=current_timestamp,
         )
-        _ca_patch["mentioned_devices"] = conversation["mentioned_devices"]
+        _ca_patch["mentioned_devices"] = meta["mentioned_devices"]
     patch_conversation_root_meta(redis_client, conv_key, _ca_patch)
     log.info(f"{log_prefix()}continue_agent: last={last_role}")
 
@@ -196,7 +196,7 @@ def prepare_internal_resume(
     req: Any,
     *,
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store: Any,
     redis_client: Any,
     conv_key: str,
@@ -207,7 +207,7 @@ def prepare_internal_resume(
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
     """RESUME_RUN（reload 恢复）：从库内现状续跑 step 循环（可续检查）。"""
-    messages = conversation.get("messages", [])
+    messages = meta.get("messages", [])
     # startup recovery sweep 内部触发：从 Redis 当前 messages 状态接着跑 step 循环。
     # 与 continue_agent 不同：不要求 last_role 是 assistant/tool——LLM 还没产出 assistant 时
     # 被 SIGTERM，messages 末尾可能仍是 user。也不写 Redis：messages 本就是 Redis 状态。
@@ -229,7 +229,7 @@ def prepare_background_trigger(
     req: Any,
     *,
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store: Any,
     redis_client: Any,
     conv_key: str,
@@ -250,7 +250,7 @@ def prepare_resume_interaction(
     req: Any,
     *,
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store: Any,
     redis_client: Any,
     conv_key: str,
@@ -261,7 +261,7 @@ def prepare_resume_interaction(
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> ContributionOutcome:
     """RESUME_INTERACTION（挂起回应续跑）：末尾应是带未应答 tool_calls 的 assistant。"""
-    messages = conversation.get("messages", [])
+    messages = meta.get("messages", [])
     # 用户回应了挂起的敏感确认/提问：从 Redis 当前 messages 续跑。messages 末尾应是挂起本轮时
     # 落库的、带未应答 tool_calls 的 assistant 消息。step-0 的 resume 重入会检测
     # pending_user_interaction 标记、重派那个 tool_call 并应用已存回应，不经 LLM。
@@ -274,7 +274,7 @@ def append_user_message(
     req: Any,
     *,
     session: Any,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store: Any,
     redis_client: Any,
     conv_key: str,
@@ -286,7 +286,7 @@ def append_user_message(
 ) -> ContributionOutcome:
     """新消息落历史：经 session.append（第一条用户发言由内核自动命名标题），
     附件/引用 isMeta 伴随、设备绑定、落库。返回内核 Query。"""
-    messages = conversation.get("messages", [])
+    messages = meta.get("messages", [])
     message = req.message
     flops_attachment_meta = req.attachments
     flops_refs_meta = req.refs
@@ -307,7 +307,7 @@ def append_user_message(
             _att_mime = _att.get("mime_type") if isinstance(_att.get("mime_type"), str) else None
             _att_name = str(_att.get("filename") or "")
             _append_conversation_attachment(
-                conversation,
+                meta,
                 url=_att_url,
                 filename=_att_name,
                 mime_type=_att_mime,
@@ -350,25 +350,25 @@ def append_user_message(
         )
 
     if session.renamed:
-        # conversation 视图与 session.meta 尚未统一（ARCHITECTURE.md §6 殿后项）：
-        # 落库走 conversation dict，这里镜像一行。改名帧由 Runner 经 take_renamed 发。
-        conversation["title"] = session.title
-        log.info(f"{log_prefix()}这是第一条消息，设置对话标题: {conversation['title']}")
+        # meta 视图与 session.meta 尚未统一（ARCHITECTURE.md §6 殿后项）：
+        # 落库走 meta dict，这里镜像一行。改名帧由 Runner 经 take_renamed 发。
+        meta["title"] = session.title
+        log.info(f"{log_prefix()}这是第一条消息，设置对话标题: {meta['title']}")
 
     # 更新对话时间
-    conversation["updated_at"] = current_timestamp
+    meta["updated_at"] = current_timestamp
     if active_device_id:
-        if not conversation.get("bound_device_id"):
-            conversation["bound_device_id"] = active_device_id
-        conversation["active_device_id"] = active_device_id
+        if not meta.get("bound_device_id"):
+            meta["bound_device_id"] = active_device_id
+        meta["active_device_id"] = active_device_id
         _touch_conversation_mentioned_device(
-            conversation, device_id=active_device_id, at=current_timestamp,
+            meta, device_id=active_device_id, at=current_timestamp,
         )
 
     # 先保存用户消息到 Redis
     log.info(f"{log_prefix()}保存用户消息到Redis")
-    conversation["messages"] = messages
-    store.save(user_id, conversation_id, conversation)
+    meta["messages"] = messages
+    store.save(user_id, conversation_id, meta)
 
     return Query(
         content=message,

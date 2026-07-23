@@ -1804,7 +1804,7 @@ async def await_context_compaction_if_past_hard_limit(
     conversation_id: str,
     redis_client: Any,
     redis_key: str,
-    conversation: dict,
+    meta: dict,
     main_model_id: str,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
@@ -1825,7 +1825,7 @@ async def await_context_compaction_if_past_hard_limit(
 
     def _combined() -> int:
         return combined_projection_decision_tokens(
-            conversation, prim, tools, format_metadata=fmt
+            meta, prim, tools, format_metadata=fmt
         )
 
     if _combined() <= hard:
@@ -1865,15 +1865,15 @@ async def await_context_compaction_if_past_hard_limit(
                 "[%s] context_compress hard-drain sync worker: %s", request_id, result
             )
 
-        refresh_compaction_state_from_redis(redis_client, redis_key, conversation)
+        refresh_compaction_state_from_redis(redis_client, redis_key, meta)
         dirty = repair_stale_context_summary(
-            conversation, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
+            meta, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
             model_id=main_model_id,
         )
         if dirty:
             try:
                 update_root_meta_active_summary_id(
-                    redis_client, redis_key, conversation.get("active_context_summary_id")
+                    redis_client, redis_key, meta.get("active_context_summary_id")
                 )
             except Exception as e:
                 logger.warning(
@@ -1885,7 +1885,7 @@ async def await_context_compaction_if_past_hard_limit(
         if _combined() <= hard:
             return
 
-        if _plan_new_compaction(conversation, prim, tools, model_id=main_model_id) is None:
+        if _plan_new_compaction(meta, prim, tools, model_id=main_model_id) is None:
             logger.warning(
                 "[%s] context_compress: combined=%s still > hard=%s; no further compaction plan",
                 request_id,

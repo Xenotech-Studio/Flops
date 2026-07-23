@@ -1909,7 +1909,6 @@ from conversation_system.flops_runner import (
     _estimate_chat_primary_system_prompt_sizes,
     _estimate_chat_tools_schema_l1_sizes,
     inflight_run_keys as _inflight_run_keys,
-    set_active_run_cleaner as _set_flops_runner_active_run_cleaner,
     set_executor_inflight_cancel as _set_flops_runner_executor_cancel,
     set_event_serializer as _set_flops_runner_event_serializer,
     set_server_version as _set_flops_runner_server_version,
@@ -2252,7 +2251,6 @@ def startup_event():
     _set_flops_runner_event_serializer(to_sse)
     _set_flops_runner_sse_serializer(lambda gen: _sse_serialize(gen))  # 旧生成器形态，已不用（待清）
     _set_flops_runner_server_version(SERVER_VERSION)
-    _set_flops_runner_active_run_cleaner(_chat_v2_clear_redis_active_run)
     _set_flops_runner_session_log_opener(_flops_session_log_open)
     # 内核 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
     # 第 6 步切换前 chat_v2 尚不经过这里；先注入是为了让接线路径在生产环境随启动被验证。
@@ -2265,6 +2263,10 @@ def startup_event():
     # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由内核机制承担
     #（构造 create_run、emit 落段、finish/interrupt 落标），产品不再自己 tee。
     runtime.run_store = _chatv2_store
+    # 会话活跃标记的产品语义钩子：标记本体由内核单一 owner 维护（start 写 / 终态守卫清），
+    # unread 语义与 inbox 广播是产品 wire，挂在变更钩子上。
+    runtime.on_session_run_marked = _on_session_run_marked
+    runtime.on_session_run_cleared = _on_session_run_cleared
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -2405,7 +2407,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                     ],
                 )
                 _chatv2_store.mark_finished(rid, status="resume_failed")
-                await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+                runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
                 _inflight_run_keys.pop(rid, None)
                 try:
@@ -2432,7 +2434,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                     ],
                 )
                 _chatv2_store.mark_finished(rid, status="resume_failed")
-                await _chat_v2_clear_redis_active_run(meta.user_id, meta.conversation_id, rid)
+                runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
                 _inflight_run_keys.pop(rid, None)
                 try:
@@ -2537,7 +2539,6 @@ async def _maybe_spawn_background_run_for_task(
 # PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
 from conversation_system.interrupt_helpers import (
     pending_user_interaction_key as _get_pending_user_interaction_key,
-    set_pending_user_interaction as _set_pending_user_interaction,
     get_pending_user_interaction as _get_pending_user_interaction,
     clear_pending_user_interaction as _clear_pending_user_interaction,
 )
@@ -2584,7 +2585,8 @@ def _get_live_pending_user_interaction(
         # 读不动底层记录时别误清——当作仍 live，下次再判。
         return marker
     if not still_pending:
-        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除。
+        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除（内核 meta 字段 + 过渡期旧 key 双清）。
+        runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="stale")
         _clear_pending_user_interaction(user_id, conversation_id)
         return None
     # 底层仍 pending，但**挂起之后对话又产生了新消息**（用户没回应这条确认、直接继续对话/发新指令）
@@ -2604,6 +2606,7 @@ def _get_live_pending_user_interaction(
                     "PUI 挂起后又有新消息(live=%d > baseline=%d)，视同放弃待确认，自愈清标记 conv=%s",
                     live, baseline, conversation_id,
                 )
+                runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="abandoned")
                 _clear_pending_user_interaction(user_id, conversation_id)
                 return None
     except Exception:
@@ -2611,35 +2614,6 @@ def _get_live_pending_user_interaction(
         pass
     return marker
 
-
-def _sweep_stale_pending_user_interactions_sync() -> int:
-    """全局批量自愈：扫所有 pending_user_interaction 标记，清掉底层交互已 resolve/缺失的僵尸标记。
-
-    [_get_live_pending_user_interaction] 的懒自愈是会话级、且只在该会话**下一个后台任务完成**触发闸门
-    时才轮到；一个「已回应但标记泄漏、之后再没有后台任务」的会话会被它漏掉，标记将一直挡死自动推进直到
-    ~7 天 TTL 过期。本扫描是它的全局批量版,覆盖这些再没有触发点的会话——复用完全相同的「status==pending
-    才算 live」判活语义,只清证实为僵尸的(底层已 resolve / 记录缺失),绝不碰真 pending 的。返回清理条数。
-
-    同步 redis(scan + 逐 key get),必须丢线程池跑,别钉死事件循环（见 [[reference_flops_hang_diagnosis]]）。"""
-    if not redis_client_user:
-        return 0
-    cleared = 0
-    try:
-        for raw_key in redis_client_user.scan_iter(match="pending_user_interaction:*", count=200):
-            try:
-                key = raw_key.decode() if isinstance(raw_key, (bytes, bytearray)) else str(raw_key)
-                # 形如 pending_user_interaction:{uid}:{cid}
-                _, uid, cid = key.split(":", 2)
-            except (ValueError, UnicodeDecodeError):
-                continue
-            if not uid or not cid:
-                continue
-            # 命中即判活；stale 的会被内部 _clear_pending_user_interaction 删掉并返回 None。
-            if _get_pending_user_interaction(uid, cid) and _get_live_pending_user_interaction(uid, cid) is None:
-                cleared += 1
-    except Exception:
-        logging.getLogger(__name__).exception("sweep stale pending_user_interaction failed")
-    return cleared
 
 
 async def _spawn_user_interaction_resume_run(
@@ -2797,40 +2771,16 @@ async def _startup_chatv2_recovery_sweep():
         return
     await runtime.recover(
         _chatv2_self_call_resume,
-        on_gave_up=lambda meta: _chat_v2_clear_redis_active_run(
-            meta.user_id, meta.conversation_id, meta.run_id
+        on_gave_up=lambda meta: runtime.clear_session_active_run(
+            meta.conversation_id, owner_id=meta.user_id, run_id=meta.run_id
         ),
     )
 
 
-@app.on_event("startup")
-async def _startup_pending_interaction_janitor():
-    """挂起标记自愈守护：启动即扫一遍 + 之后周期性扫，清掉「已回应但 pending_user_interaction 标记
-    泄漏」的僵尸数据(见 [_sweep_stale_pending_user_interactions_sync])。
-
-    为何既要 startup 又要 periodic：startup 一遍能借 uvicorn --reload 频繁 respawn 顺手覆盖大多数情况,
-    但稳定不改代码的进程不会 respawn → 需要周期兜底,保证「答了却没自动推进」最长只悬 SWEEP_INTERVAL 而非
-    ~7 天 TTL。flag 关时整套挂起/恢复不生效,标记也不会产生,直接不开守护。"""
-    if redis_client_user is None or not SUSPEND_RESUME_USER_INPUT:
-        return
-    log = logging.getLogger(__name__)
-
-    async def _loop():
-        SWEEP_INTERVAL = 900  # 15 分钟兜底；僵尸标记最多悬这么久（懒自愈/重启通常更早清掉）
-        # 启动后先让一拍，避开 startup 拥塞期；之后每 SWEEP_INTERVAL 扫一次。
-        await asyncio.sleep(30)
-        while True:
-            try:
-                n = await asyncio.to_thread(_sweep_stale_pending_user_interactions_sync)
-                if n:
-                    _bg_trigger_log.info("janitor 清理 %d 条僵尸 pending_user_interaction 标记", n)
-                    log.info("pending_user_interaction janitor cleared %d stale marker(s)", n)
-            except Exception:
-                log.exception("pending_user_interaction janitor sweep failed")
-            await asyncio.sleep(SWEEP_INTERVAL)
-
-    asyncio.create_task(_loop())
-
+# （pending_user_interaction 僵尸标记的全局 janitor 已退役：标记收进内核后，
+#   任何 run 正常收束都会守卫清除（Runner.drive），加上读时懒自愈
+#   （_get_live_pending_user_interaction）已覆盖「再无触发点」的会话；旧独立 key
+#   残留由其 TTL 自然消亡。）
 
 @app.on_event("startup")
 async def _startup_executor_death_sweeper():
@@ -5744,7 +5694,7 @@ async def _chat_v2_sanitize_conversation_payload(
     if run is not None and not run.done:
         try:
             await run.finish()
-            await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
+            runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=rid)
         except Exception:
             logging.getLogger(__name__).exception(
                 "reconcile 补刀 finish 半死 chat_v2 run 失败 run_id=%s", rid
@@ -5765,65 +5715,19 @@ async def _chat_v2_sanitize_conversation_payload(
     conversation.pop("active_chat_v2_run_id", None)
     conversation.pop("active_chat_v2_run_started_at", None)
     # 光从返回 payload 里 pop 不改持久层没用：Redis 根 key 里死掉的 rid 会一直留着，侧栏 / inbox
-    # （直接读根 key 的判定）与跨设备 follow 仍会误判 running。这里把 rid 从根 key 落地清掉。
-    # 只在根 key 仍指向同一个（已判定为陈旧的）rid 时清，避免踩掉这期间新起 run 写入的指针；
-    # 不设 chat_v2_unread —— 用户此刻正打开/读会话，与「结束后未读」语义相反。meta-only 写，绝不
-    # save_merged_conversation（否则会用 stale messages snapshot 重写 message_order，同 20925 坑）。
+    # （直接读根 key 的判定）与跨设备 follow 仍会误判 running。落地清走内核撤标入口
+    # （守卫防误删并发新 run 的指针；patch_meta 手术写不碰 message_order）。
+    # reason="stale"：用户此刻正打开/读会话，产品钩子不标 chat_v2_unread。
     try:
-        if redis_client_user is not None:
-            rkey = f"conversation:{user_id}:{conversation_id}"
-            _raw = redis_client_user.get(rkey)
-            if _raw:
-                _m = json.loads(_raw.decode("utf-8") if isinstance(_raw, bytes) else _raw)
-                if isinstance(_m, dict) and str(_m.get("active_chat_v2_run_id") or "").strip() == rid:
-                    _m.pop("active_chat_v2_run_id", None)
-                    _m.pop("active_chat_v2_run_started_at", None)
-                    redis_client_user.set(rkey, json.dumps(_m, ensure_ascii=False))
+        runtime.clear_session_active_run(
+            conversation_id, owner_id=user_id, run_id=rid, reason="stale"
+        )
     except Exception:
         logging.getLogger(__name__).exception(
             "sanitize 落地清陈旧 active_chat_v2_run_id 失败 conv=%s rid=%s", conversation_id, rid
         )
     return True
 
-
-async def _chat_v2_clear_redis_active_run(
-    user_id: str,
-    conversation_id: str,
-    run_id: str,
-) -> None:
-    """worker 结束时清除会话上记录的进行中 v2 run（幂等）。"""
-    if not redis_client_user:
-        return
-    rkey = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(rkey):
-        return
-    try:
-        # 只改根 meta（清 active run id + 标 unread），**不用 save_merged_conversation**——避免用 stale
-        # messages snapshot 重写 message_order、覆盖并发 run 刚 append 的消息（与设置点同款坑）。
-        _raw_meta = redis_client_user.get(rkey)
-        if _raw_meta:
-            _meta = json.loads(_raw_meta.decode("utf-8") if isinstance(_raw_meta, bytes) else _raw_meta)
-            _stored_rid = (
-                str(_meta.get("active_chat_v2_run_id") or "").strip()
-                if isinstance(_meta, dict) else ""
-            )
-            # 原先严格要求 stored == 正在结束的 run_id 才清。但 regenerate 会换新 run_id、save_merged
-            # 也可能把旧指针刷回，两者一旦分叉这道门就永不匹配 → 陈旧指针永久粘住、前端永显 running。
-            # 放宽为：清「就是本 run」或「指针指向的 run 已不再 live（= 陈旧遗留）」。仍在跑的另一个
-            # run 的指针（并发场景）不动，避免迟到的旧 run 结束时误删并发新 run 的活跃指针。
-            if isinstance(_meta, dict) and _stored_rid and (
-                _stored_rid == str(run_id).strip()
-                or not _chat_v2_run_is_live(_stored_rid)
-            ):
-                _meta.pop("active_chat_v2_run_id", None)
-                _meta.pop("active_chat_v2_run_started_at", None)
-                # 本轮 v2 已结束：标记「有未读完成」，打开会话（GET）后清除
-                _meta["chat_v2_unread"] = True
-                redis_client_user.set(rkey, json.dumps(_meta, ensure_ascii=False))
-                await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=run_id)
-                await _inbox_sse_notify_conversation_unread(user_id, conversation_id, True)
-    except Exception:
-        pass
 
 
 async def _chat_v2_abort_active_run(
@@ -5864,7 +5768,7 @@ async def _chat_v2_abort_active_run(
                 conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
                 rid = str(conv.get("active_chat_v2_run_id") or "").strip() if conv else ""
                 if rid:
-                    await _chat_v2_clear_redis_active_run(user_id, conversation_id, rid)
+                    runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=rid)
                     out["stopped"] = True
                     out["run_id"] = rid
                     out["note"] = "cleared_stale_redis_active_run"
@@ -5877,13 +5781,13 @@ async def _chat_v2_abort_active_run(
     out["run_id"] = run_id
 
     if run is None:
-        await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+        runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
         out["stopped"] = True
         out["note"] = "run_handle_missing_cleared_redis"
         return out
 
     if run.done:
-        await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+        runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
         out["stopped"] = True
         out["note"] = "run_already_done"
         return out
@@ -5904,14 +5808,14 @@ async def _chat_v2_abort_active_run(
                 run_id,
             )
             await run.finish()
-            await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+            runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
             out["stopped"] = False
             out["error"] = "worker_did_not_finish_in_time"
             return out
 
     if not run.done:
         await run.finish()
-    await _chat_v2_clear_redis_active_run(user_id, conversation_id, run_id)
+    runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
     out["stopped"] = True
     out["note"] = "aborted"
     return out
@@ -5962,6 +5866,63 @@ async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: s
     payload = {"type": "conversation_unread", "conversation_id": conversation_id, "unread": unread}
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)
+
+
+def _on_session_run_marked(session, run_id: str) -> None:
+    """内核活跃标记写入后的产品语义层（原 _chat_v2_write_active_run_meta 的 wire 部分）：
+    run 起跑视为已读（清 chat_v2_unread，patch_meta 手术写）+ inbox 广播 running=True。
+    标记本体（active_chat_v2_run_id/started_at）已由内核单一 owner 写好，此处不碰。"""
+    uid = str(getattr(session, "owner_id", "") or "")
+    cid = str(getattr(session, "session_id", "") or "")
+    if not uid or not cid:
+        return
+    had_unread = False
+    try:
+        if redis_client_user is not None:
+            raw = redis_client_user.get(f"conversation:{uid}:{cid}")
+            if raw:
+                _m = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                had_unread = bool(isinstance(_m, dict) and _m.get("chat_v2_unread"))
+        if had_unread and _kernel_database is not None:
+            _kernel_database.patch_meta(cid, {"chat_v2_unread": None}, owner_id=uid)
+    except Exception:
+        logger.exception("on_session_run_marked unread handling failed conv=%s", cid)
+
+    async def _notify() -> None:
+        await _inbox_sse_notify_conversation_run(uid, cid, True, run_id=run_id)
+        if had_unread:
+            await _inbox_sse_notify_conversation_unread(uid, cid, False)
+
+    try:
+        asyncio.create_task(_notify())
+    except RuntimeError:
+        pass
+
+
+def _on_session_run_cleared(session, run_id: str, reason: str) -> None:
+    """内核撤标后的产品语义层（原 _chat_v2_clear_redis_active_run 的 wire 部分）：
+    run 结束标未读 + inbox 广播 running=False。reason="stale"（sanitize 清陈旧指针，
+    用户此刻正打开会话）不标未读 —— 与旧 sanitize 落地清的语义一致。"""
+    uid = str(getattr(session, "owner_id", "") or "")
+    cid = str(getattr(session, "session_id", "") or "")
+    if not uid or not cid:
+        return
+    set_unread = reason != "stale"
+    if set_unread and _kernel_database is not None:
+        try:
+            _kernel_database.patch_meta(cid, {"chat_v2_unread": True}, owner_id=uid)
+        except Exception:
+            logger.exception("on_session_run_cleared unread handling failed conv=%s", cid)
+
+    async def _notify() -> None:
+        await _inbox_sse_notify_conversation_run(uid, cid, False, run_id=run_id)
+        if set_unread:
+            await _inbox_sse_notify_conversation_unread(uid, cid, True)
+
+    try:
+        asyncio.create_task(_notify())
+    except RuntimeError:
+        pass
 
 
 async def _inbox_sse_notify_task_status(
@@ -9093,6 +9054,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "chat_v2_unread",
         "active_chat_v2_run_id",
         "active_chat_v2_run_started_at",
+        "pending_user_interaction",
     )
     for mk in (
         "opened_tool_packages",
@@ -9106,6 +9068,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "chat_v2_unread",
         "active_chat_v2_run_id",
         "active_chat_v2_run_started_at",
+        "pending_user_interaction",
         "skill_catalog",
         "skill_tool_package_overlay",
         "active_skill_meta",
@@ -10086,7 +10049,69 @@ async def enqueue_send_message(
     item_id = push_send_queue_item(redis_client_user, user_id, conversation_id, stored)
     if not item_id:
         raise HTTPException(status_code=500, detail="enqueue failed")
+    # 无活跃 run：入队即搁浅（没有任何消费者）——自起一个 send_queue_trigger run 立刻
+    # 消费（「等一轮工作结束再发」的"没在工作就立刻发"半边；2026-07-23 事故补齐）。
+    # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
+    try:
+        if runtime.active_run(conversation_id, owner_id=user_id) is None:
+            _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
+            asyncio.create_task(
+                _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire)
+            )
+    except Exception:
+        logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
     return {"ok": True, "id": item_id, "item": {**stored, "id": item_id}}
+
+
+async def _spawn_send_queue_drain_run(
+    user_id: str,
+    conversation_id: str,
+    k_conv_wire: Optional[str] = None,
+) -> None:
+    """待发队列非空且会话空闲时自主 self-call 起一个 send_queue_trigger run 消费队首。
+
+    与 _spawn_user_interaction_resume_run 同款 in-process self-call；加密对话靠入队
+    请求现场带的 k_conv_wire 提供 K_conv（服务端零知识不持久持钥）。竞态无害：
+    起跑后队列已被别的 run 抢先弹空时，plan_step 直接收束（send_queue_empty）。"""
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id or not conversation_id:
+        return
+    try:
+        if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) <= 0:
+            _bg_trigger_log.info("SKIP(待发队列空) conv=%s", conversation_id)
+            return
+        if runtime.active_run(conversation_id, owner_id=user_id) is not None:
+            _bg_trigger_log.info("SKIP(active run, 交给收束点消费) conv=%s", conversation_id)
+            return
+        conv_raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        _conv_meta = json.loads(conv_raw) if conv_raw else {}
+        if bool(_conv_meta.get("encrypted")) and not (k_conv_wire and k_conv_wire.strip()):
+            _bg_trigger_log.warning("SKIP(加密对话缺 k_conv_wire) conv=%s", conversation_id)
+            return
+    except Exception:
+        log.exception("send_queue drain precheck failed conv=%s", conversation_id)
+        return
+    body: Dict[str, Any] = {"send_queue_trigger": True}
+    if k_conv_wire and k_conv_wire.strip():
+        body["k_conv_wire"] = k_conv_wire.strip()
+    _bg_trigger_log.info(
+        "SPAWN send_queue_trigger run conv=%s (k_conv_wire=%s)", conversation_id, bool(k_conv_wire)
+    )
+    try:
+        await chat_stream(
+            conversation_id=conversation_id,
+            request=body,
+            http_request=None,
+            user_id=user_id,
+            x_flops_device_id=None,
+        )
+    except HTTPException as he:
+        log.info(
+            "send_queue_trigger self-call HTTP %s conv=%s detail=%s",
+            he.status_code, conversation_id, he.detail,
+        )
+    except Exception:
+        log.exception("send_queue_trigger self-call failed conv=%s", conversation_id)
 
 
 @app.get("/api/conversations/{conversation_id}/send_queue")
@@ -10288,43 +10313,6 @@ async def _chat_v2_clear_stale_active_marker(
         pass
 
 
-async def _chat_v2_write_active_run_meta(
-    user_id: str, conversation_id: str, key: str, run_id: str, *, internal_resume: bool
-) -> None:
-    """run 起跑后把 active_chat_v2_run_id 写上根 meta。**只改根 meta 字段，绝不用
-    save_merged_conversation**——后者会用此刻 load 的 messages snapshot 重写整个
-    message_order，可能覆盖并发 run 刚 append 的消息（同一对话多 run 并发时丢消息 /
-    悬空 tool_call 的一个直接来源）。
-
-    普通新 run / regenerate / continue_agent：写 run_id + started_at、清未读并广播。
-    internal_resume（reload 后 recovery 续跑）：正常不重写会话级字段；仅当根 meta 的
-    active_chat_v2_run_id 已被剥离（reload 窗口内前端 GET 撞上 interrupted_by_reload
-    被 sanitize 误清落库）时自愈回写，不动原始 started_at —— 否则前端刷新永远拿不到
-    run_id、挂不上正在续跑的 SSE 流。"""
-    try:
-        raw = redis_client_user.get(key)
-        if not raw:
-            return
-        meta = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-        if not isinstance(meta, dict):
-            return
-        if not internal_resume:
-            had_unread = bool(meta.pop("chat_v2_unread", None))
-            meta["active_chat_v2_run_id"] = run_id
-            meta["active_chat_v2_run_started_at"] = datetime.now().isoformat()
-            redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
-            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
-            if had_unread:
-                await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
-        elif str(meta.get("active_chat_v2_run_id") or "").strip() != run_id:
-            meta["active_chat_v2_run_id"] = run_id
-            meta.setdefault("active_chat_v2_run_started_at", datetime.now().isoformat())
-            meta.pop("chat_v2_unread", None)
-            redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
-            await _inbox_sse_notify_conversation_run(user_id, conversation_id, True, run_id=run_id)
-    except Exception:
-        pass
-
 
 def _chat_v2_prelude_chunks(run_id: str, internal_resume: bool) -> list:
     """订阅流首帧。普通 run：v2_run（给前端可重连的 run_id；旧前端忽略未知事件类型）。
@@ -10435,22 +10423,19 @@ async def chat_stream(
         )
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
-        # conversation ≡ session.meta 的先导别名（§5）：不再复制 —— 端点与 Runner
-        # 对 meta 的读写从此同一份；彻底消灭 conversation 名字留给第 4 步（殿后）。
-        conversation = session.meta
-        conversation["messages"] = session.messages
+        session.meta["messages"] = session.messages
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
-        usage_stats_at_request_start = conversation.get("usage_stats")
+        usage_stats_at_request_start = session.meta.get("usage_stats")
         # Flops↔FlowDoc 用户系统互通：本请求登录凭证落 meta，供后台/自主 run 回退认证
         # （前台工具直接走 live header；见 store.apply_flowdoc_auth_meta 注释）。
         apply_flowdoc_auth_meta(
-            redis_client_user, key, conversation, authorization,
+            redis_client_user, key, session.meta, authorization,
             log=logger, log_prefix=f"[{request_id}] ",
         )
 
         # 可选：宿主上下文（FlowDoc CoWriter / FlopsWeb 手动 CoWriter）→ meta + system 运行时简报
         apply_client_context_meta(
-            redis_client_user, key, conversation, _req.body.get("client_context"),
+            redis_client_user, key, session.meta, _req.body.get("client_context"),
             log=logger, log_prefix=f"[{request_id}] {get_time_offset(request_start_time)} ",
         )
 
@@ -10459,20 +10444,21 @@ async def chat_stream(
         # 触发时通常无 active run 才没暴露）。这俩本就要新起 run（spawner 已基于 active_chat_v2_run_id precheck、
         # 挂起轮的 run 也已 return→finish），故只对「普通外部请求」做 active-run 检查，internal self-call 不进
         # 此分支、自动跳过 latest-run 409。
-        if not _req.background_trigger and not _req.resume_user_interaction:
+        if (not _req.background_trigger and not _req.resume_user_interaction
+                and not _req.send_queue_trigger):
             existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
-                raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this conversation")
+                raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this session.meta")
         # 新一轮请求开始时清理旧取消标记
         redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))
         logger.info(
             f"[{request_id}] {get_time_offset(request_start_time)} "
-            f"当前对话已有 {len(conversation.get('messages', []))} 条消息"
+            f"当前对话已有 {len(session.meta.get('messages', []))} 条消息"
         )
         # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
         _cenv = dict(
             session=session,
-            conversation=conversation, store=_conversation_store,
+            meta=session.meta, store=_conversation_store,
             redis_client=redis_client_user, conv_key=key,
             user_id=user_id, conversation_id=conversation_id, log=logger,
             log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
@@ -10507,11 +10493,11 @@ async def chat_stream(
                 )
                 raise HTTPException(status_code=409, detail=_regenerate_confirm_detail(_req, session, _tc))
             _prefix_len = apply_regenerate_edit(
-                _req, session=session, conversation=conversation,
+                _req, session=session, meta=session.meta,
                 log=logger, log_prefix=_cenv["log_prefix"],
             )
             persist_rewound_history(
-                session, conversation, store=_conversation_store,
+                session, session.meta, store=_conversation_store,
                 user_id=user_id, conversation_id=conversation_id,
                 unchanged_prefix_len=_prefix_len,
                 log=logger, log_prefix=_cenv["log_prefix"],
@@ -10522,6 +10508,8 @@ async def chat_stream(
             prepare_internal_resume(_req, **_cenv)      # reload 恢复：可续检查
         elif _req.background_trigger:
             prepare_background_trigger(_req, **_cenv)   # 自主 run：无新用户消息
+        elif _req.send_queue_trigger:
+            pass   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
         elif _req.resume_user_interaction:
             prepare_resume_interaction(_req, **_cenv)   # 挂起回应续跑：可续检查
         else:
@@ -10554,9 +10542,8 @@ async def chat_stream(
         run.user_id = user_id
         run.conversation_id = conversation_id
 
-        await _chat_v2_write_active_run_meta(
-            user_id, conversation_id, key, run_id, internal_resume=_req.internal_resume
-        )
+        # active_chat_v2_run_id 由内核在 runtime.start() 内单一 owner 写入
+        # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。
 
         return _sse_response(
             _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),

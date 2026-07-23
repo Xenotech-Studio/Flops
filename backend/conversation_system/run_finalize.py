@@ -1,7 +1,7 @@
 """run 收尾时的消息落位与标题判定。
 
 从 chat_stream 的 153 行 ``_k_finish_run`` 里拆出的纯逻辑部分。这里几个函数都
-只操作传入的 messages / conversation，不碰 Redis、不发事件，因此可以直接单测。
+只操作传入的 messages / meta，不碰 Redis、不发事件，因此可以直接单测。
 
 ``land_final_assistant_message`` 是 2026-07-21 那个"继续生成内容拼两遍"bug 的
 案发地：它有三条互斥落位路径（新增 / 追加 / 覆盖），当时靠端到端才发现走错。
@@ -103,7 +103,7 @@ def build_title_agent_input(final_messages: List[Dict[str, Any]]) -> List[Dict[s
 
 
 def should_run_title_agent(
-    conversation: Dict[str, Any], final_messages: List[Dict[str, Any]]
+    meta: Dict[str, Any], final_messages: List[Dict[str, Any]]
 ) -> bool:
     """是否触发自动起名。
 
@@ -113,11 +113,11 @@ def should_run_title_agent(
         这时立刻改名会撕裂"我刚 fork 完它怎么改名了"的体感
       * 没有可用于起名的消息
     """
-    if conversation.get("title_user_set"):
+    if meta.get("title_user_set"):
         return False
     if not build_title_agent_input(final_messages):
         return False
-    fork_meta = conversation.get("forked_from")
+    fork_meta = meta.get("forked_from")
     if isinstance(fork_meta, dict):
         base = int(fork_meta.get("user_msg_count_at_fork") or 0)
         current = sum(1 for m in final_messages if m.get("role") == "user")
@@ -128,19 +128,19 @@ def should_run_title_agent(
 
 def prepare_history_revision_sse_after_tool_step_save(
     conversation_id: str,
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """
     在 chat_v2 每步工具轮次写入 Redis 前调用：若本轮对会话做了「流式中不可见」的持久化修订，
-    则消费 conversation['_history_revision']，递增 history_revision_seq，并返回待下发的 SSE 负载。
+    则消费 meta['_history_revision']，递增 history_revision_seq，并返回待下发的 SSE 负载。
 
     协议：type=history_revision，action=refetch_messages 表示客户端宜重新拉取 GET 会话以与 canonical 对齐。
     """
-    raw_hr = conversation.pop("_history_revision", None)
+    raw_hr = meta.pop("_history_revision", None)
     if not raw_hr:
         return None
-    seq = int(conversation.get("history_revision_seq") or 0) + 1
-    conversation["history_revision_seq"] = seq
+    seq = int(meta.get("history_revision_seq") or 0) + 1
+    meta["history_revision_seq"] = seq
     reason = raw_hr.get("reason") if isinstance(raw_hr, dict) else str(raw_hr or "unspecified")
     return {
         "type": "history_revision",

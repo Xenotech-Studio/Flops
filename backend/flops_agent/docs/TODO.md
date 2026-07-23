@@ -19,35 +19,63 @@
 - **为什么优先**：每个采用者都要重写、且前后端要对齐。示例见
   `sample_product/server.py` `_sse` 与 `frontend.html`。
 
-### 按会话取消便捷面　`[小]`
-只有 `run.stop()`（按 run 打断）；「这场对话当前的 run 是哪个」要产品自己
-`runtime.runs.find(session_id)` 再 stop，跨进程时还要自己 session→run 映射后写
-`store.request_stop`。
-- **药方**：`Runtime.stop_session(session_id)` —— 进程内 find→stop、找不到经 store
-  写意愿，一个入口。示例见 `sample_product/server.py` `handle_cancel`。
+### 按会话取消便捷面　`[✅ 2026-07-23]`
+`Runtime.stop_session(session_id, owner_id=…)` 已落地：进程内 find→stop、跨进程经
+`RunStore.get_latest_run_id`（协议新增）+ `request_stop`。产品 /cancel 的强杀流程
+（cancel 信号 + task.cancel + executor cancel_tool）是产品部署事实，保留。
 
----
+### 按会话查活跃 run 便捷面　`[✅ 2026-07-23]`
+`Runtime.active_run(session_id, owner_id=…)` 已落地（池优先 → RunStore latest+status
+判活）；落盘副本内核化同日完成（`Session.active_run_field`，内核单一 owner：start
+写 / 终态守卫清 / patch_meta 手术写，None=删字段）。产品遗留写者已退役：
+`_chat_v2_write_active_run_meta` / `_chat_v2_clear_redis_active_run` 已删，unread 语义
+与 inbox 广播迁至 `runtime.on_session_run_marked/cleared` 宿主钩子，sanitize / abort /
+recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/finished）。
+见 `tests/test_kernel_active_run.py`。阻断语义（409）仍留产品（排队 vs 拒绝是策略）。
 
-## 二、产品→内核对齐（把产品自铸的收进内核）
 
 ### Agent.compose_request / 多人设 `session.agent`　`[大，先设计]`
 人设与记忆注入仍由产品 `prompts.py` 手拼进 system；`FlopsMemory.recall` 返空占位；
 多人设未挂 `session.agent`（现在只有进程级 `runtime.agent`）。迁到内核
 `compose_request`（人设在前记忆在后、合并单条 system）是一整场战役，动前先设计。
 
+### 会话挂起态的持久化承载　`[✅ 2026-07-23]`
+`Session.suspended_field`（Flops 映射 `pending_user_interaction` 会话 meta 字段）已
+照活跃标记抓药：挂起决策点 `Runtime.mark_session_suspended`（产品两处挂起 staging
+改调）/ 任意 run 正常收束守卫清除（僵尸标记自愈内建，判据用 `suspend_marker` 直接
+信号）/ 续起重入经 `Runtime.clear_session_suspended`。产品独立 Redis key 降级为
+过渡期只读回落 + 双清垫片（`FlopsRunner._clear_suspended_marker`）——**到期条件：旧
+key TTL（7 天）窗口过后删回落与垫片**；全局 janitor 已退役（读时懒自愈保留，含
+msg_count 放弃判定 —— 那是产品策略）。
+
+### 产品 loop 外壳吞掉内核终态　`[小，词汇对齐]`
+`FlopsRunner.loop()` 薄壳恒 `run.finish()`（无参=done）+ `return RunStatus.DONE`，
+内核 `SUSPENDED/STOPPED` 终态被改写 —— run store 里挂起 run 记成 done，靠
+`suspend_marker` 直接信号绕过（见 Runner.drive 注释）。应让外壳透传
+`super().loop()` 的真实终态；动之前先核对 steward 蒸馏（现挂起轮也蒸馏，透传后
+只 DONE 蒸馏 —— 行为变化要拍板）与 `_chat_v2_run_is_live` 的状态词汇。
+
+
 ### Session.truncate_before 语义　`[待裁定]`
 「编辑后重答」现走 `truncate_after` + 就地替换正文（保留原消息 id），而非内核为此
 设计的 `truncate_before`（连原消息一起丢、新内容作新贡献）。语义有差异，**可能是
 有意的**（保 id 让前端引用不断）—— 需拍板是否统一到内核词汇。
 
-### HistoryChanged 通知　`[记录]`
-产品的 history_revision 帧自发，内核的 `notify_history_changed` / `HistoryChanged`
-机制未接。收益不大，记录待评估。
+### HistoryChanged 通知　`[✅ 2026-07-23]`
+产品 history_revision 帧已改经内核 `notify_history_changed` 覆写下发（帧序/字节
+不变）。粒度差异保留为策略：产品只广播「流式中不可见」的持久化修订（持久 seq），
+内核默认的每步 revision 不适用产品 wire。
 
-### conversation ≡ session.meta 统一　`[殿后，风险最大]`
-端点仍有一份 `conversation` 视图别名 `session.meta`（先导别名已做，见
-`__§5 装配消亡__` 第 4 步）。彻底消灭 `conversation` 这个名字、把所有 meta patch
-与会话操作全改 session 词汇，动到上百个读写触点，风险最大，殿后单独打。
+
+### conversation ≡ session.meta 统一　`[核心 ✅ 2026-07-23；余纯词汇尾巴]`
+**别名状态已全灭**：`FlopsRunner.self.conversation` 属性（57 处）与 chat 端点局部
+别名 `conversation = session.meta`（11 处）全部改为直读 `session.meta`，两处绑定
+赋值删除 —— conversation 不再是任何地方的**独立状态**，无从再漂移。golden 字节级
+通过。剩余的 `conversation` 字样只有两类，都不是别名：
+1. helper 参数名（session_ops / run_hooks / task_events / run_finalize / compress 等
+   接收 meta dict 的形参）—— 随手改成 `meta` 即可，纯 cosmetic，任何时候安全做；
+2. 只读 GET 端点的局部名（`hybrid_store.load_merged_conversation` 的返回 payload）
+   —— 那真的是一份 conversation payload，名字甚至是对的。
 
 ---
 

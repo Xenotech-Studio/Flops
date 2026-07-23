@@ -23,7 +23,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from typing import Any, AsyncIterator, List, Mapping, Optional, Type
+from datetime import datetime
+from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Type
 
 from .execution import Coalescer, Run, RunPool, RunStatus
 from flops_agent.entities.query import Query
@@ -47,6 +48,10 @@ class Runtime:
         runner: ``Runner`` 的子类（**类，不是实例**），产品在此挂自己的中间件。
         coalescer: ``Coalescer`` 的类或工厂，每个 Run 一个；默认不合并。
         session_class: ``Session`` 的子类，``load_session`` 用它实例化。
+        inbox: 回合外输入的投递队列（:class:`~flops_agent.seams.inbox.Inbox`）。
+            agent 在跑时到达的消息经它在两种边界投递（``deliver="turn"`` 等收束 /
+            ``"step"`` 最近间隔点）。默认进程内 :class:`MemoryInbox`；多进程部署
+            注入共享存储实现。
         model: 模型 id，合并进每次请求。
         max_steps: 步数上限，-1 = 不限。
         **completion_kwargs: 透传给每次 ``acompletion`` 的额外参数。
@@ -65,6 +70,7 @@ class Runtime:
         session_class: Optional[Type[Session]] = None,
         run_class: Optional[Type[Run]] = None,
         run_store: Any = None,
+        inbox: Any = None,
         model: Optional[str] = None,
         max_steps: int = -1,
         **completion_kwargs: Any,
@@ -79,10 +85,276 @@ class Runtime:
         self.session_class: Type[Session] = session_class or Session
         self.run_class: Type[Run] = run_class or Run
         self.run_store = run_store
+        if inbox is None:
+            from flops_agent.seams.inbox import MemoryInbox
+            inbox = MemoryInbox()
+        self.inbox = inbox
         self.model = model
         self.max_steps = max_steps
         self.completion_kwargs = completion_kwargs
         self.runs = RunPool()
+        #: 会话活跃标记变更的宿主钩子（可选，startup 接线；同 database/run_store 风格）。
+        #: marked(session, run_id)：标记真正写入后（同 run 重入不触发）。
+        #: cleared(session, run_id, reason)：标记真正撤下后。reason："finished"=run 终态、
+        #: "stale"=陈旧指针清理、其余宿主自定义。宿主在此挂自己的语义（未读点、广播）；
+        #: 钩子是同步调用，异步动作自行 create_task。
+        self.on_session_run_marked: Any = None
+        self.on_session_run_cleared: Any = None
+
+    # ── 按会话的运行态便捷面 ─────────────────────────────────────────────────
+
+    def active_run(self, session_id: str, *, owner_id: str = "") -> Optional[str]:
+        """「这场会话现在有没有 run 在跑」→ 活跃 run_id，没有则 None。
+
+        进程内池优先（权威）；跨进程退 ``RunStore.get_latest_run_id`` + status
+        判活（终态词汇 done/stopped/failed 之外算活）。查不到元数据不冒认 ——
+        返回 None（与守卫清除的保守方向相反：查询宁可漏报，清除宁可不清）。"""
+        run = self.runs.find(session_id)
+        if run is not None and not getattr(run, "done", False):
+            return run.id
+        store = self.run_store
+        getter = getattr(store, "get_latest_run_id", None) if store is not None else None
+        if getter is None:
+            return None
+        try:
+            rid = str(getter(owner_id, session_id) or "").strip()
+            if not rid:
+                return None
+            meta = store.get_meta(rid)
+        except Exception:
+            return None
+        if meta is None:
+            return None
+        # suspended 对「查询有没有 run 在跑」算已结束（进程侧已收尾，等另一次请求
+        # 续起）；对守卫清除（_run_seems_live）它算活 —— 两个方向刻意不同。
+        alive = str(getattr(meta, "status", "") or "") not in (
+            "done", "stopped", "failed", "suspended"
+        )
+        return rid if alive else None
+
+    async def stop_session(self, session_id: str, *, owner_id: str = "") -> Optional[str]:
+        """按会话打断：进程内 find→``run.stop()``；跨进程经 latest 索引写 store
+        打断意愿（对方进程的 stop watcher 会把意愿搬成内存标志）。返回被打断的
+        run_id，没有活跃 run 则 None。"""
+        run = self.runs.find(session_id)
+        if run is not None and not getattr(run, "done", False):
+            await run.stop()
+            return run.id
+        rid = self.active_run(session_id, owner_id=owner_id)
+        if not rid or self.run_store is None:
+            return None
+        try:
+            self.run_store.request_stop(rid)
+        except Exception:
+            logger.exception("stop_session request_stop failed run=%s", rid)
+            return None
+        return rid
+
+    # ── 会话活跃 run 标记（内核单一 owner；动机=查询速度，见 Session 字段注释）──
+
+    def _patch_session_meta(self, session: Session, fields: Dict[str, Any]) -> None:
+        """best-effort 手术落盘（``patch_meta``；值 None=删字段）。绝不全量 save ——
+        全量 SET 会用陈旧快照覆盖并发写（真事故：擦掉活指针致 run 隐身）。"""
+        database = self.database
+        if database is None:
+            return
+        patch = getattr(database, "patch_meta", None)
+        if patch is None:
+            return
+        try:
+            patch(session.session_id, dict(fields), owner_id=session.owner_id)
+        except Exception:
+            logger.exception(
+                "patch session meta failed session=%s fields=%s",
+                session.session_id, list(fields),
+            )
+
+    def _mark_session_active_run(self, session: Session, run_id: str) -> None:
+        """run 起跑：标记写上会话 meta + 落盘。
+
+        同 run_id 重入（进程重启后 recovery 续跑复用旧 run_id）不重写 —— 保留原
+        started_at，前端计时不被恢复动作刷新。"""
+        try:
+            f, sf = session.active_run_field, session.active_run_started_field
+            if session.meta is None:
+                session.meta = {}
+            if str(session.meta.get(f) or "").strip() == str(run_id):
+                return
+            now_iso = datetime.now().isoformat()
+            session.meta[f] = run_id
+            session.meta[sf] = now_iso
+            self._patch_session_meta(session, {f: run_id, sf: now_iso})
+            if self.on_session_run_marked is not None:
+                try:
+                    self.on_session_run_marked(session, run_id)
+                except Exception:
+                    logger.exception("on_session_run_marked failed session=%s", session.session_id)
+        except Exception:
+            logger.exception("mark active run failed session=%s", session.session_id)
+
+    def _run_seems_live(self, run_id: str) -> bool:
+        """守卫清除用的保守判活：证明不了已死就当活。
+
+        进程内池命中且未 done → 活；RunStore meta 可读且 status 是终态词汇
+        （done/stopped/failed）→ 死；其余（meta 缺失、未知状态、无 store）→ 活。
+        保守方向宁可留下陈旧指针（宿主的深度清理可再兜），绝不误删并发新 run 的。"""
+        rid = str(run_id or "").strip()
+        if not rid:
+            return False
+        pooled = self.runs.get(rid)
+        if pooled is not None:
+            return not getattr(pooled, "done", False)
+        store = self.run_store
+        if store is None:
+            return True
+        try:
+            meta = store.get_meta(rid)
+        except Exception:
+            return True
+        if meta is None:
+            return True
+        return str(getattr(meta, "status", "") or "") not in ("done", "stopped", "failed")
+
+    def _clear_session_active_run(
+        self, session: Session, run_id: str, *, reason: str = "finished"
+    ) -> None:
+        """run 终态：守卫撤标。以 database 现值（不是本轮内存快照）为准 ——
+        并发新 run 可能已把标记改成自己的：
+
+        * 现值 == 本 run → 清；
+        * 现值指向别的 run：还活着 → 不动；已死 → 一并清（陈旧遗留防粘死）；
+        * 现值已空 → 无事。"""
+        try:
+            f, sf = session.active_run_field, session.active_run_started_field
+            stored = ""
+            if self.database is not None:
+                try:
+                    meta_now = self.database.load_meta(
+                        session.session_id, owner_id=session.owner_id
+                    ) or {}
+                    stored = str(meta_now.get(f) or "").strip()
+                except Exception:
+                    stored = str((session.meta or {}).get(f) or "").strip()
+            else:
+                stored = str((session.meta or {}).get(f) or "").strip()
+            if not stored:
+                return
+            if stored != str(run_id) and self._run_seems_live(stored):
+                return
+            if session.meta is not None:
+                session.meta.pop(f, None)
+                session.meta.pop(sf, None)
+            self._patch_session_meta(session, {f: None, sf: None})
+            if self.on_session_run_cleared is not None:
+                try:
+                    self.on_session_run_cleared(session, stored, reason)
+                except Exception:
+                    logger.exception("on_session_run_cleared failed session=%s", session.session_id)
+        except Exception:
+            logger.exception("clear active run failed session=%s", session.session_id)
+
+    def clear_session_active_run(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        run_id: str = "",
+        reason: str = "cleared",
+    ) -> None:
+        """宿主显式撤标入口 —— run 生命周期之外的清理走这里（陈旧指针 sanitize、
+        恢复放弃、强制中止），守卫与终态清除同款。``run_id`` 可空：空 = 「现值
+        指向的 run 已死就清」（纯陈旧清理）。"""
+        session = self.session_class(session_id, owner_id=owner_id)
+        self._clear_session_active_run(session, run_id, reason=reason)
+
+    # ── 会话挂起标记（与活跃标记同族；见 Session.suspended_field 注释）─────────
+
+    def mark_session_suspended(self, session: Session, marker: Dict[str, Any]) -> None:
+        """把「这场会话挂起等用户拍板」写上会话 meta + 手术落盘。
+
+        宿主在挂起决策点调用（payload 自定，如等哪个 tool_call、问题内容）；
+        没调的话 ``Runner.drive`` 终态会用 ``suspend_marker`` 自动补写。"""
+        try:
+            f = session.suspended_field
+            if session.meta is None:
+                session.meta = {}
+            payload = dict(marker or {})
+            session.meta[f] = payload
+            self._patch_session_meta(session, {f: payload})
+        except Exception:
+            logger.exception("mark session suspended failed session=%s", session.session_id)
+
+    def _clear_session_suspended(
+        self, session: Session, run_id: str = "", *, reason: str = "resolved"
+    ) -> None:
+        """守卫撤挂起标（以 database 现值为准）：
+
+        * 标记属于本 run（或已无从归属）→ 清；
+        * 标记属于别的 run 且那轮还「活着」（running / suspended 都算）→ 不动。
+
+        任何 run 正常收束都会走到这里 —— 僵尸标记（指向已死 run 却没清，挡死
+        后台触发）由此自愈，不再需要宿主自己写清扫器。"""
+        try:
+            f = session.suspended_field
+            stored: Any = None
+            if self.database is not None:
+                try:
+                    meta_now = self.database.load_meta(
+                        session.session_id, owner_id=session.owner_id
+                    ) or {}
+                    stored = meta_now.get(f)
+                except Exception:
+                    stored = (session.meta or {}).get(f)
+            else:
+                stored = (session.meta or {}).get(f)
+            if not stored:
+                return
+            marker_rid = str((stored or {}).get("run_id") or "").strip() if isinstance(stored, dict) else ""
+            if (
+                run_id
+                and marker_rid
+                and marker_rid != str(run_id)
+                and self._run_seems_live(marker_rid)
+            ):
+                return
+            if session.meta is not None:
+                session.meta.pop(f, None)
+            self._patch_session_meta(session, {f: None})
+        except Exception:
+            logger.exception("clear session suspended failed session=%s", session.session_id)
+
+    def clear_session_suspended(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        run_id: str = "",
+        reason: str = "resolved",
+    ) -> None:
+        """宿主显式撤挂起标入口（续起重入、读时自愈）。``run_id`` 空 = 无条件清
+        （调用方已确认该标记该走 —— 挂起 run 本身在 store 里是「活」态，带 run_id
+        的守卫路径会对它缩手，显式清就是为了越过这一点）。"""
+        session = self.session_class(session_id, owner_id=owner_id)
+        self._clear_session_suspended(session, run_id, reason=reason)
+
+    # ── 回合外输入投递 ───────────────────────────────────────────────────────
+
+    def deliver(self, session_id: str, message: dict, *, when: str = "turn") -> None:
+        """给（可能正在跑的）会话投一条消息。
+
+        ``when="turn"`` 等这轮工作收束后作为新用户回合续跑；``when="step"`` 在
+        最近的循环间隔点插进当前工作。会话没有活跃 run 时消息留在 inbox，下一轮
+        开跑的第一个边界投递 —— 投递语义见 :mod:`flops_agent.seams.inbox`。
+
+        便捷面：等价于 ``runtime.inbox.push(session_id, message, deliver=when)``；
+        自实现的 Inbox 若没有 ``push``，请直接用它自己的入队接口。
+        """
+        push = getattr(self.inbox, "push", None)
+        if push is None:
+            raise TypeError(
+                f"{type(self.inbox).__name__} has no push(); enqueue via its own API"
+            )
+        push(session_id, message, deliver=when)
 
     # ── 会话装载 ─────────────────────────────────────────────────────────────
 
@@ -217,6 +489,10 @@ class Runtime:
             runner.keys = keys
         runner.context = context
         self.runs.add(run)
+        # 会话活跃标记（内核单一 owner）：写上 session.meta 并经 patch_meta 手术落盘，
+        # 让跨进程读者（hydrate / 侧栏快照）读会话即知「在跑」。终态由 Runner.drive
+        # 守卫清除。宿主不要自己写这两个字段 —— 多写者维护出过真事故。
+        self._mark_session_active_run(session, run.id)
 
         async def _drive() -> None:
             try:
@@ -297,7 +573,9 @@ class Runtime:
                     logger.warning("recover: gave up run=%s (resume budget exceeded)", rid)
                     if on_gave_up is not None:
                         try:
-                            await on_gave_up(meta)
+                            _res = on_gave_up(meta)
+                            if asyncio.iscoroutine(_res) or asyncio.isfuture(_res):
+                                await _res
                         except Exception:
                             logger.exception("recover: on_gave_up failed run=%s", rid)
                     continue

@@ -99,15 +99,11 @@ def _drain_pending_task_events_into_messages(
             llm_messages.append(meta_msg)
     return events
 
-def _drain_pending_user_injections_into_messages(
-    user_id: str,
-    conversation_id: str,
-    messages: List[Dict[str, Any]],
-    llm_messages: Optional[List[Dict[str, Any]]] = None,
-) -> List[Any]:
-    """P2「立刻穿插」：drain 用户穿插队列 → 用当前活 run 的 K_conv 解密 → 作为 role=user /
-    arrival=injection 的真实消息追加（内联进当前 assistant 工作块渲染），agent 下一轮即见。
-    与 task_event injection 同形态（同在 tool-loop 边界 drain），区别是真实用户消息、需解密。"""
+def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+    """P2「立刻穿插」：drain 用户穿插队列 → 用当前活 run 的 K_conv 解密 → 返回
+    role=user / arrival=injection 的真实消息列表（**不 append**，落历史由调用方 ——
+    FlopsRunner.pending_step_input 的内核间隔点投递 —— 负责）。
+    与 task_event injection 同形态（同在 tool-loop 边界投递），区别是真实用户消息、需解密。"""
     if not app_state.redis_client_user:
         return []
     items = drain_user_injections(app_state.redis_client_user, user_id, conversation_id) or []
@@ -119,7 +115,7 @@ def _drain_pending_user_injections_into_messages(
         kconv = get_active_kconv()
     except Exception:
         kconv = None
-    appended: List[Dict[str, Any]] = []
+    out: List[Dict[str, Any]] = []
     for it in items:
         msg = it
         if kconv is not None and isinstance(it, dict) and "content_ciphertext" in it:
@@ -135,10 +131,22 @@ def _drain_pending_user_injections_into_messages(
         }
         if isinstance(msg.get("metadata"), dict):
             umsg["metadata"] = msg["metadata"]
+        out.append(umsg)
+    return out
+
+
+def _drain_pending_user_injections_into_messages(
+    user_id: str,
+    conversation_id: str,
+    messages: List[Dict[str, Any]],
+    llm_messages: Optional[List[Dict[str, Any]]] = None,
+) -> List[Any]:
+    """兼容旧形态（poll + 就地 append）。新代码用 :func:`poll_user_injections`。"""
+    appended = poll_user_injections(user_id, conversation_id)
+    for umsg in appended:
         messages.append(umsg)
         if llm_messages is not None:
             llm_messages.append(umsg)
-        appended.append(umsg)
     return appended
 
 
@@ -181,7 +189,7 @@ def drain_task_events_at_chat_entry(
     user_id: str,
     conversation_id: str,
     messages: List[Dict[str, Any]],
-    conversation: Dict[str, Any],
+    meta: Dict[str, Any],
     store,
     resume_user_interaction: bool,
     background_trigger: bool,
@@ -202,9 +210,14 @@ def drain_task_events_at_chat_entry(
             arrival="trigger" if background_trigger else "injection",
         )
         if drained:
-            conversation["messages"] = messages
-            conversation["updated_at"] = datetime.now().isoformat()
-            store.save(user_id, conversation_id, conversation)
+            # 本 drain 在 run worker 内、active_chat_v2_run_id 已写上根 key 之后执行；
+            # meta 快照却载于标记写入之前。save_merged 会用快照全量 SET 根
+            # meta —— 不先 merge_meta 就会把刚写的标记擦掉（自主 run 必踩：前端从此
+            # 看不到 run 在跑、点继续 409；2026-07-23 事故根因）。
+            store.merge_meta(meta, user_id, conversation_id)
+            meta["messages"] = messages
+            meta["updated_at"] = datetime.now().isoformat()
+            store.save(user_id, conversation_id, meta)
             logger.info(f"{log_prefix()}drained {len(drained)} task_event(s) at chat entry")
     except Exception as e:
         logger.warning(f"{log_prefix()}drain task_events at chat entry failed: {e}")

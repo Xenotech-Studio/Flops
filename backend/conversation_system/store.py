@@ -541,11 +541,13 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
                 one = decrypt_message_for_use(one, kconv)
                 # ── zombie assistant 修复 ─────────────────────────────────
                 # 解密后如果 assistant msg 既无 content 又无 tool_calls，给
-                # 它注入一段 sentinel content。这种 "两空 assistant" 是 2026-06-22
-                # 服务端 SQLite schema 缺失 ciphertext 列 bug 的产物（不可恢复），
-                # 直接喂给 LLM 会触发 "Invalid assistant message: content or
-                # tool_calls must be set" → 整 chat run 卡死。
-                # 注入 sentinel 后 LLM wire 合法（content 不为空）。
+                # 它注入一段 sentinel content。已知成因：2026-06-22 服务端
+                # SQLite schema 缺失 ciphertext 列 bug 的历史残留（不可恢复）；
+                # 曾有 send-queue 工具步末补空 assistant 的活 bug（2026-07-23
+                # 已修，见 flops_runner.pending_input）。文案保持中性不预设
+                # 成因 —— 误导过一次排查。直接喂给 LLM 会触发 "Invalid
+                # assistant message: content or tool_calls must be set" →
+                # 整 chat run 卡死；注入 sentinel 后 LLM wire 合法（content 不为空）。
                 if isinstance(one, dict) and one.get("role") == "assistant":
                     _c = one.get("content")
                     _tc = one.get("tool_calls")
@@ -553,10 +555,9 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
                     _has_tc = isinstance(_tc, list) and len(_tc) > 0
                     if not _has_content and not _has_tc:
                         one["content"] = (
-                            "[此条助手消息于 2026-06-22 服务端数据库迁移期间因 "
-                            "SQLite schema 缺失加密字段列 bug 损坏，原 content "
-                            "与 tool_calls 均不可恢复。请基于前后文继续，如果"
-                            "缺失上下文影响判断请向用户确认。]"
+                            "[此条助手消息内容缺失（历史数据损坏或运行中断），"
+                            "原 content 与 tool_calls 不可恢复。请基于前后文继续，"
+                            "如果缺失上下文影响判断请向用户确认。]"
                         )
             elif encrypted_conv:
                 # 没有 K_conv 但 conv 是加密的：
