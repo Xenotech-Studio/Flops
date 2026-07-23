@@ -26,6 +26,7 @@ from flops_agent import (  # noqa: E402
     Agent,
     Contributor,
     InMemoryDatabase,
+    InMemoryRunStore,
     Query,
     Runner,
     Runtime,
@@ -173,56 +174,6 @@ class NotebookMemory:
             self.notes.append(f"用户说过：{last}")
 
 
-class InMemoryRunStore:
-    """RunStore 协议实现。真实产品是 Redis。三组成员：日志段落盘 / 终态标记 /
-    可选的打断与恢复语义。"""
-
-    def __init__(self):
-        self._buffers: Dict[str, List[str]] = {}
-        self._meta: Dict[str, Dict[str, Any]] = {}
-        self._stop: set = set()
-
-    def create_run(self, run_id, owner_id, session_id):
-        self._meta[run_id] = {"owner_id": owner_id, "session_id": session_id, "status": "running"}
-        self._buffers.setdefault(run_id, [])
-
-    def append_chunks(self, run_id, parts):
-        self._buffers.setdefault(run_id, []).extend(parts)
-
-    def buffer_range(self, run_id, start):
-        return self._buffers.get(run_id, [])[start:]
-
-    def get_meta(self, run_id):
-        m = self._meta.get(run_id)
-        return type("M", (), m)() if m else None
-
-    def mark_finished(self, run_id, status="done"):
-        if run_id in self._meta:
-            self._meta[run_id]["status"] = status
-
-    def mark_interrupted(self, run_id):
-        if run_id in self._meta:
-            self._meta[run_id]["status"] = "interrupted"
-
-    def request_stop(self, run_id):
-        self._stop.add(run_id)
-
-    def stop_requested(self, run_id):
-        return run_id in self._stop
-
-    def list_active_run_ids(self):
-        return [r for r, m in self._meta.items() if m["status"] in ("running", "interrupted")]
-
-    def mark_resuming(self, run_id):
-        if run_id in self._meta:
-            self._meta[run_id]["status"] = "running"
-        return 1
-
-    def delete_run(self, run_id):
-        self._meta.pop(run_id, None)
-        self._buffers.pop(run_id, None)
-
-
 # ══════════════════════════════════════════════════════════════════════════
 # 5. 端点 —— 聊天 / 取消 / 启动恢复
 # ══════════════════════════════════════════════════════════════════════════
@@ -235,7 +186,7 @@ def build_runtime(llm: Any, agent: Optional[Agent] = None) -> Runtime:
         llm=llm,
         tools=TOOLS,
         database=InMemoryDatabase(),      # 真实产品：Redis cache-aside + SQLite
-        run_store=InMemoryRunStore(),     # 真实产品：Redis
+        run_store=InMemoryRunStore(),     # 内核自带（同 InMemoryDatabase）；真实产品换 Redis
         executor=ExecutorAdapter(),       # 真实产品：WS 转发到 local_executor 进程
         runner=SampleRunner,
         model="sample-model",
