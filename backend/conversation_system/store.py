@@ -758,9 +758,21 @@ def _append_messages_incremental(
     n_stored = len(stored_ids)
     n_in = len(messages)
     if n_in <= n_stored:
-        return False  # 同长/更短 = 可能截断或原地改 → 回退全量（安全）
+        # 同长/更短 = 可能截断或原地改 → 回退全量（安全）。大会话时把原因留痕：
+        # 全量重写是秒级税（8k 条 ≈ 8s 且钉事件循环），谁触发的必须可追。
+        if n_stored > 500:
+            logger.info(
+                "append fast path miss: n_in=%d <= n_stored=%d conv=%s（回退全量重写）",
+                n_in, n_stored, conversation_id,
+            )
+        return False
     for i in range(n_stored):
         if messages[i].get("_msg_id") != stored_ids[i]:
+            if n_stored > 500:
+                logger.info(
+                    "append fast path miss: 前缀 id 分叉 idx=%d in=%r stored=%r conv=%s（回退全量重写）",
+                    i, messages[i].get("_msg_id"), stored_ids[i], conversation_id,
+                )
             return False  # 前缀 id 不一致 = 中段变了 → 回退全量
     kconv = get_active_kconv() if encrypted else None
     prev_id: Optional[str] = stored_ids[-1] if n_stored > 0 else None

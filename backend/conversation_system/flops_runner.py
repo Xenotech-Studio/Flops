@@ -1552,7 +1552,12 @@ class FlopsRunner(Runner):
         except Exception as _ue:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 合并 usage_stats 失败: {_ue}", exc_info=False)
         _t_finish_save = time.time()
-        _conversation_store.save(self.user_id, self.conversation_id, final_conversation)
+        # 落库下线程：快路径失效时的全量重写是秒级（8k 条 ≈ 8s），同步跑会钉死
+        # 事件循环拖住全站 SSE（LOOPLAG 实锤）。redis-py 线程安全，K_conv contextvar
+        # 随 to_thread 复制传播，加密写不受影响。
+        await asyncio.to_thread(
+            _conversation_store.save, self.user_id, self.conversation_id, final_conversation
+        )
         logger.info(
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
             f"收尾落库完成（{(time.time() - _t_finish_save) * 1000:.0f}ms，{len(final_messages)} 条）"
