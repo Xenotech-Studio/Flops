@@ -10439,6 +10439,18 @@ async def chat_stream(
         )
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        # 装载一致性断言（2026-07-24 排查「大会话每轮丢上一轮问答」）：load 出的消息数
+        # 与 message_order 不一致 = 读写分家，随后的等长全量重写会把缺失版写回去抹掉
+        # 上一轮 —— 必须当场现形。
+        try:
+            _order_n = int(redis_client_user.llen(f"conversation:{user_id}:{conversation_id}:message_order") or 0)
+            if _order_n and abs(_order_n - len(session.messages)) > 0:
+                logger.error(
+                    f"[{request_id}] 装载不一致：load={len(session.messages)} 条 vs message_order={_order_n} 条 "
+                    f"conv={conversation_id} —— 读路径缺条，本轮落库可能覆盖缺失段！"
+                )
+        except Exception:
+            pass
         session.meta["messages"] = session.messages
         # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
         usage_stats_at_request_start = session.meta.get("usage_stats")
