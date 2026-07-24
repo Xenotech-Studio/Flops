@@ -259,6 +259,13 @@ def _append_conversation_attachment(
             "updated_at": row["created_at"],
         }
     items.append(row)
+    # 上限护栏：attachments 内嵌在根 meta 里，每次手术写都整读整写根 meta ——
+    # 无上限增长会让所有 meta 操作随附件数线性变慢（实测 559 条 ≈ 233KB）。
+    # 只留最近 _ATTACHMENTS_CAP 条；老条目的视频预览由 URL sidecar 兜底（双写，
+    # sidecar 按 URL 寻址是权威），不受裁剪影响。
+    _ATTACHMENTS_CAP = 500
+    if len(items) > _ATTACHMENTS_CAP:
+        del items[: len(items) - _ATTACHMENTS_CAP]
     conversation["attachments"] = items
 
 
