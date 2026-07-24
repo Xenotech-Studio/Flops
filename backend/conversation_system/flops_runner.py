@@ -22,6 +22,7 @@ step++ / suspend / should_continue / LoopFinished）归内核，驱动本类 ``r
 from __future__ import annotations
 
 import asyncio
+import functools
 import contextvars
 import json
 import logging
@@ -1307,13 +1308,17 @@ class FlopsRunner(Runner):
                     }] + tcd
                 tcd = _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(tcd, self.session.meta)
             self.tool_calls_dict = tcd
-            # 注入结果回写 assistant 轮（build_assistant_message 已 append）
+            # 注入结果回写 assistant 轮（build_assistant_message 已 append）。
+            # 仅工具步：纯文本步（tcd 空）既不该给正文轮挂空 tool_calls，也不该
+            # 预存 —— 预存的 kernel 形态尾条会让收尾 drop+land 后等长、跌落全量
+            # 重写（大会话 8s 税，2026-07-24 修）。派发前落库的本义是工具在途的
+            # 崩溃安全，文本步没有在途工具。
             _asst = self.chat_messages[-1] if self.chat_messages else {}
-            if isinstance(_asst, dict) and _asst.get("role") == "assistant":
+            if tcd and isinstance(_asst, dict) and _asst.get("role") == "assistant":
                 _asst["tool_calls"] = tcd
                 self.assistant_msg = _asst
             # pre-dispatch save + pending_tool_calls hash（inline 15358-15390）
-            if self.chat_run_id and app_state.redis_client_user:
+            if tcd and self.chat_run_id and app_state.redis_client_user:
                 try:
                     _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
                     self.session.meta["messages"] = self.chat_messages
@@ -1556,7 +1561,15 @@ class FlopsRunner(Runner):
         # 事件循环拖住全站 SSE（LOOPLAG 实锤）。redis-py 线程安全，K_conv contextvar
         # 随 to_thread 复制传播，加密写不受影响。
         await asyncio.to_thread(
-            _conversation_store.save, self.user_id, self.conversation_id, final_conversation
+            functools.partial(
+                _conversation_store.save,
+                self.user_id, self.conversation_id, final_conversation,
+                # 收尾对 messages 的改动只有末条（drop kernel 尾 / land 产品尾 /
+                # [[ref]] 展开）：如实声明不变前缀，等长（regenerate 换答案、continue
+                # 续写）与纯追加一律只写尾巴 O(1)，不再全量重写。前缀 id 校验不过
+                # 会自动回退全量（含中段有人未落库就地改动的异常情形）。
+                unchanged_prefix_len=max(0, len(final_messages) - 1),
+            )
         )
         logger.info(
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
