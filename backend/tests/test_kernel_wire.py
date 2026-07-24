@@ -94,6 +94,36 @@ def test_delivery_cursor_injection_and_passthrough():
     print("test_delivery_cursor_injection_and_passthrough OK")
 
 
+def test_codec_slot_and_subclass_override():
+    """注入槽契约：runtime.wire 默认=官方标准版；子类覆写单方法即可换某类帧形态，
+    注入后 sse_stream 走的就是宿主 codec。"""
+    import asyncio
+    from flops_agent import AgentRuntime, WireCodec
+
+    class MyCodec(WireCodec):
+        def event_to_wire(self, event):
+            wire = super().event_to_wire(event)
+            if wire and wire.get("type") == "text_delta":
+                wire["type"] = "delta"            # 宿主自有分支名
+            return wire
+
+    rt = AgentRuntime(wire=MyCodec())
+    assert type(rt.wire).__name__ == "MyCodec"
+    assert type(AgentRuntime().wire).__name__ == "WireCodec"   # 默认=标准版
+
+    class FakeRun:
+        async def subscribe(self, from_cursor=0):
+            yield SimpleNamespace(event=_ev.TextDelta("hi"), cursor=3, replayed=False)
+
+    async def _go():
+        return [line async for line in rt.sse_stream(FakeRun())]
+
+    lines = asyncio.run(_go())
+    got = _parse(lines[0])
+    assert got["type"] == "delta" and got["cursor"] == 3, got
+    print("test_codec_slot_and_subclass_override OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

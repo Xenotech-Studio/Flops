@@ -11,11 +11,12 @@
 ## 一、内核新增能力（内核尚缺）
 
 ### SSE 序列化 + 客户端 wire 契约　`[✅ 2026-07-24]`
-内核默认序列化已落：`flops_agent/wire.py` —— `WIRE_TYPES` 规范表（前后端共用分支
-词汇，契约测试守"新增事件必登表"）+ `to_sse` / `event_to_wire` /
-`delivery_to_sse`（实时段注入重连 cursor、回放段与字符串直通）。sample_product 已
-改用一行 `delivery_to_sse(delivery)`；Flops 生产 wire 保持自有序列化（字节锁），
-两者共存（字符串直通即混用通道）。见 `tests/test_kernel_wire.py`。
+已升级为**注入槽 + 官方标准版**（用户拍板）：`Runtime(wire=…)` 槽，默认
+`WireCodec` —— 定位区别于 InMemoryDatabase 类"最简可跑参考"，标准版直接用于生产；
+子类覆写 `event_to_wire` 换单类帧、注入整套自有 codec 换协议。内核侧调用点
+`runtime.sse_stream(run)`（标准端点体一行接流 + cursor 注入）。`WIRE_TYPES` 词汇表
+前后端共用，契约测试守"新增事件必登表"；字符串直通保证与 Flops 生产 wire 共存
+（字节锁不动）。见 `tests/test_kernel_wire.py`、sample_product。
 
 
 ### 按会话取消便捷面　`[✅ 2026-07-23]`
