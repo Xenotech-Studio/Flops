@@ -528,10 +528,18 @@ def _apply_encryption_view(msg: dict[str, Any], *, encrypted: bool, kconv) -> di
             _has_content = isinstance(_c, str) and _c.strip() != ""
             _has_tc = isinstance(_tc, list) and len(_tc) > 0
             if not _has_content and not _has_tc:
-                decrypted["content"] = (
-                    "[此条助手消息内容缺失（历史数据损坏或运行中断），"
-                    "原内容不可恢复。该消息留作上下文锚点。]"
-                )
+                # 有思考没正文 ≠ 数据损坏（同 conversation_system/store.py 的分流）
+                _r = decrypted.get("reasoning_content")
+                if isinstance(_r, str) and _r.strip():
+                    decrypted["content"] = (
+                        "[此条助手消息只有内部思考、没有输出正文"
+                        "（用户未看到任何回复）。请基于前后文继续。]"
+                    )
+                else:
+                    decrypted["content"] = (
+                        "[此条助手消息内容缺失（历史数据损坏或运行中断），"
+                        "原内容不可恢复。该消息留作上下文锚点。]"
+                    )
         return decrypted
     # No kconv: legacy clients expect a plaintext sentinel for ciphertext-only messages.
     if "content_ciphertext" in msg and "content" not in msg:

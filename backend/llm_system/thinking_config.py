@@ -25,7 +25,7 @@ reasoning_effort + drop_params 兜底。
 """
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 try:
     import config as _config  # type: ignore
@@ -542,6 +542,39 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
         return []
     # effort_default
     return ["low", "medium", "high", "disabled"]
+
+
+def silent_reply_rescue_plan_for_model(
+    model_id: str,
+    *,
+    has_function_calls: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """静默救回（只思考不说话的收束步，内核 Runner.arm_reply_rescue）走哪条通道。
+
+    返回 ``None`` = 尾部 system 提示兜底（任何 OpenAI 兼容供应商都吃）；返回
+    plan dict = prefill 续写通道（成功率更高：模型被强制进入回答阶段）。
+
+    只给**实测验证过**的供应商开 prefill：DeepSeek 直连支持 chat prefix
+    completion（须切 beta 端点，v1 带 prefix 必 400；prefix 步供应商自动跳过
+    思考，thinking 参数共存不报错 —— 2026-07-24 用 v4-flash 直连 + litellm
+    流式实测均通过）。**prefix 与 function call 全方位互斥**：不但请求不能带
+    tools（内核 drop_tools 已保证），wire 历史里出现过 tool_calls/tool 轮同样
+    400（"Function call should not be used with prefix"，实测）—— 调用方据此
+    传 ``has_function_calls``，含工具痕迹的对话回落 system 兜底。BoundlessAI
+    等转发商不透传 beta 端点、dashscope 的 partial 模式未实测，先走 system 兜底。
+    """
+    from llm_system.model_identity import market_id_of
+
+    if has_function_calls:
+        return None
+    mid = market_id_of(str(model_id or "").strip()).lower()
+    if mid.startswith("deepseek/"):
+        return {
+            "mode": "content_prefill",
+            "flag": {"prefix": True},
+            "overrides": {"api_base": "https://api.deepseek.com/beta"},
+        }
+    return None
 
 
 def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:

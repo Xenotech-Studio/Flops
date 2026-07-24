@@ -113,6 +113,7 @@ from llm_system.reasoning_wire import wire_assistant_messages_for_model
 from llm_system.request_log import write_llm_request_log
 from llm_system.thinking_config import (
     default_thinking_strength_for_model,
+    silent_reply_rescue_plan_for_model,
     thinking_kwargs_smart,
 )
 from llm_system.vision_caps import get_model_vision_capabilities
@@ -2021,6 +2022,21 @@ class FlopsRunner(Runner):
                     return StepPlan.finish("resume_user_interaction")
         return await self._plan_step_bridges()
 
+    def reply_rescue_plan(self):
+        """静默救回通道按模型选（内核钩子覆写）：DeepSeek 直连走 chat prefix
+        completion（实测通过），其余供应商尾部 system 提示兜底。
+
+        DeepSeek 的 prefix 与 function call 全方位互斥（wire 历史含 tool_calls/
+        tool 轮即 400），所以先自查本对话 wire 历史——有工具痕迹直接回落 system。"""
+        _msgs = self.llm_messages or self.chat_messages or []
+        _has_fc = any(
+            isinstance(_m, dict) and (_m.get("role") == "tool" or _m.get("tool_calls"))
+            for _m in _msgs
+        )
+        return silent_reply_rescue_plan_for_model(
+            self.model_for_user, has_function_calls=_has_fc
+        )
+
     @staticmethod
     def _recent_assistant_has_reasoning(messages) -> bool:
         """近 12 条里有带 reasoning 的 assistant 轮（合成轮据此补一段思考，与历史一致）。"""
@@ -2200,9 +2216,19 @@ class FlopsRunner(Runner):
         call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
         call_messages = strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
         call_messages = balance_tool_calls_for_wire(call_messages)
+        # 静默救回注入（内核 apply_reply_rescue，wire-only）：放在全部 wire 整形
+        # 之后，注入的 prefill/system 引导不被整形误伤；请求落盘日志因此也包含
+        # 引导原文。除 messages 外的键是请求级覆盖（如 DeepSeek prefix completion
+        # 切 beta 端点的 api_base），组装 completion_kw 后最后并入。
+        _rescue_wire = self.apply_reply_rescue({"messages": call_messages})
+        call_messages = _rescue_wire.pop("messages")
+        _rescue_overrides = _rescue_wire
 
         _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
-        _tools_for_request = [] if _omit_tools_for_vision else available_tools
+        # 静默救回 prefill 步不带 tools（DeepSeek prefix 与 function call 互斥；
+        # 救回步的唯一目的是把正文说出来，也确实不需要工具）。
+        _rescue_drop_tools = bool(self.reply_rescue and self.reply_rescue.get("drop_tools"))
+        _tools_for_request = [] if (_omit_tools_for_vision or _rescue_drop_tools) else available_tools
         if _omit_tools_for_vision:
             logger.info(
                 f"[{request_id}] {_time_offset(request_start_time)} "
@@ -2255,8 +2281,10 @@ class FlopsRunner(Runner):
             **_stream_kw,
             **_thinking_kw,
         }
-        if not _omit_tools_for_vision:
+        if not _omit_tools_for_vision and not _rescue_drop_tools:
             _completion_kw["tools"] = available_tools
+        if _rescue_overrides:
+            _completion_kw.update(_rescue_overrides)
 
         _mark_timing = self.mark_timing
         if _mark_timing is not None and not self.timing_kw_built_marked:
@@ -2952,6 +2980,11 @@ class FlopsRunner(Runner):
             #    逐 chunk 取消）；False = 流中途被打断，交内核 loop 收尾。
             if not await self.stream_llm():
                 return False
+            # 1.5) 静默救回（内核机制）：只思考不说话的步不落空 assistant 轮，
+            #      内核 loop 直接追加一步带引导重发（prefill 续写 / system 提示）。
+            if self.arm_reply_rescue():
+                return True
+            self.absorb_reply_rescue()
             # 2) 落 assistant 轮（build_reply 覆写；None → 内核兜底形态）
             assistant_msg = await self.build_reply(
                 self.assistant_text, self.reasoning_text, self.tool_calls

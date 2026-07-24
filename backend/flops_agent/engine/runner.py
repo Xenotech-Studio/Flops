@@ -58,6 +58,20 @@ from flops_agent.entities.session import Session
 logger = logging.getLogger(__name__)
 
 
+#: 静默救回：system 兜底通道的尾部提示模板（``{reasoning}`` 处代入被救回的思考）。
+SILENT_REPLY_NUDGE_TEMPLATE = (
+    "你上一步只输出了内部思考、没有输出正文 —— 用户看不到思考，表现为你毫无回应。"
+    "你当时的思考是：\n\n{reasoning}\n\n"
+    "现在请把最终回复直接写在正文里发给用户；不要提及这次提醒，也不要再只输出思考。"
+)
+
+#: 静默救回：``reasoning_prefill`` 通道在原思考末尾追加的引导句。
+SILENT_REPLY_REASONING_CUE = "Ok, now let me write the actual reply to the user."
+
+#: 静默救回：``content_prefill`` 通道预填的正文开头。
+SILENT_REPLY_CONTENT_PREFIX = "好的，"
+
+
 class Runner:
     """一轮执行。默认实现就是一个能跑的朴素 agent 循环。"""
 
@@ -85,6 +99,10 @@ class Runner:
         """非空表示这一轮停在了「等用户拍板」处，终态为 ``SUSPENDED``。"""
         self.stopped_reason = ""
         """``plan_step`` 决定就此结束时的原因。"""
+        self.reply_rescue: Optional[Dict[str, Any]] = None
+        """静默救回（只思考不说话）的在途状态；见 :meth:`arm_reply_rescue`。"""
+        self.reply_rescue_attempts = 0
+        """本轮已武装过几次静默救回（上限 ``runtime.silent_reply_max_rescues``）。"""
         self.revision = 0
         """历史修订号，每次落库自增（随 HistoryChanged 发给客户端）。"""
         self.keys: Optional[Mapping] = None
@@ -175,6 +193,13 @@ class Runner:
                 await self.emit(_ev.LoopFinished(reason=self.stopped_reason))
                 return RunStatus.DONE
 
+            if self.reply_rescue is not None and not self.reply_rescue.get("applied"):
+                # 静默救回已武装：不进收束判定，直接追加一步 ——
+                # ``apply_reply_rescue`` 会在下一步的请求上注入引导。
+                # 次数上限在 arm 处把守，这里不会循环。
+                self.step += 1
+                continue
+
             if not await self.should_continue():
                 await self.on_loop_end()
                 await self.emit(_ev.LoopFinished(reason="stop"))
@@ -202,6 +227,9 @@ class Runner:
         else:
             if not await self.stream_llm():
                 return False
+            if self.arm_reply_rescue():
+                return True    # 静默步不落空 assistant 轮，下一步带引导重发
+            self.absorb_reply_rescue()
             reply = await self.build_reply()
             if reply is not None:
                 self.session.append(reply)
@@ -445,7 +473,9 @@ class Runner:
             # 身份最后组装：它要能覆盖 runtime 的默认（模型、工具集），
             # 也要能把人设与记忆放到 system 的最前面。
             request = await agent.compose_request(request, session=self.session, query=self.query)
-        return request
+        # 静默救回的注入放最后一道 —— 它必须落在 compose_request 之后，
+        # 否则身份组装重排 messages 会把引导挤掉。
+        return self.apply_reply_rescue(request)
 
     async def on_chunk(self, chunk: Any) -> None:
         """原始 chunk。usage / finish_reason / 供应商私有字段只在这里可见 ——
@@ -482,6 +512,141 @@ class Runner:
             message["tool_calls"] = [_tc_to_openai(tc) for tc in self.tool_calls]
         message.setdefault(self.session.id_field, f"msg_{uuid.uuid4().hex[:12]}")
         return message
+
+    # ── 静默救回：只思考不说话的收束步 ──────────────────────────────────────
+    #
+    # 开放 reasoning 通道的模型（DeepSeek / Qwen / Kimi 一系）有一种已知失效
+    # 模式：把整段回复写在思考通道里，正文一个 token 都不吐就正常 stop。落库
+    # 就是一条 content 空、无 tool_calls 的 assistant 轮 —— 用户体感为「只思考
+    # 不说话」。业界共识是当作瞬时故障带引导重试一次（prefill 续写 / 尾部
+    # system 提示），把思考直接晾成正文只作最后兜底。内核在这里实现前者；
+    # 三个方法 + 一个能力钩子，宿主覆写了 build_request 的记得在自己的出口
+    # 过一遍 apply_reply_rescue。
+
+    def reply_rescue_plan(self) -> Optional[Dict[str, Any]]:
+        """静默步用哪条通道救回。返回 ``None`` = 尾部 system 提示兜底
+        （任何 OpenAI 兼容供应商都吃）。支持 prefill 的供应商返回 plan dict
+        走续写通道，成功率更高：
+
+        * ``{"mode": "reasoning_prefill", "flag": {...}}`` —— 把原思考原样放回、
+          末尾追加引导句，让模型顺着思考直接写正文（vLLM / 自托管等能预填
+          思考通道的形态）。
+        * ``{"mode": "content_prefill", "flag": {...}}`` —— 正文预填一个开头
+          （默认「好的，」），强制模型进入回答阶段续写（DeepSeek beta 的
+          chat prefix completion、dashscope 的 partial 模式等）。
+
+        ``flag`` 是「这条 assistant 是前缀、请续写」的供应商私有标记，原样并进
+        该消息（DeepSeek 为 ``{"prefix": True}``，dashscope 为 ``{"partial": True}``）。
+        可选 ``prefix_text`` / ``cue`` 覆盖默认文案；可选 ``overrides`` 在救回步
+        整体并进请求 kwargs（如 DeepSeek prefix completion 要切 beta 端点：
+        ``{"overrides": {"api_base": "https://api.deepseek.com/beta"}}``）。
+
+        prefill 通道的救回步默认**不带 tools**（``drop_tools=True`` 可覆盖）：
+        救回步的唯一目的是把正文说出来，且 DeepSeek 的 prefix 与 function call
+        互斥（连历史里出现 tool_calls 都 400 —— 能力声明方要自查 wire 历史，
+        含工具轮的对话返回 None 走 system 兜底）。按模型选通道的产品覆写本
+        方法；默认读 ``runtime.reply_rescue_plan`` 静态配置。
+        """
+        return getattr(self.runtime, "reply_rescue_plan", None)
+
+    def arm_reply_rescue(self) -> bool:
+        """流刚结束：这一步是不是「只思考不说话」，是则武装救回、本步不落轮。
+
+        检测三条件：无 tool_calls、正文空、思考非空。命中则这条空 assistant
+        **不进历史**（杜绝僵尸空轮），loop 直接追加一步重发。**彻底空响应**
+        （连思考都没有）不归本机制管 —— 那是供应商故障，注入引导救不回不存在
+        的内容，交给宿主的错误处理。
+
+        次数上限 ``runtime.silent_reply_max_rescues``（默认 1）挡死循环；
+        ``runtime.rescue_silent_reply=False`` 整体关断。
+        """
+        if not getattr(self.runtime, "rescue_silent_reply", True):
+            return False
+        if self.reply_rescue_attempts >= getattr(self.runtime, "silent_reply_max_rescues", 1):
+            return False
+        if self.tool_calls or (self.assistant_text or "").strip():
+            return False
+        if not (self.reasoning_text or "").strip():
+            return False
+        plan = dict(self.reply_rescue_plan() or {})
+        self.reply_rescue_attempts += 1
+        _mode = plan.get("mode") or "system_nudge"
+        self.reply_rescue = {
+            "reasoning": self.reasoning_text,
+            "mode": _mode,
+            "drop_tools": bool(plan.get(
+                "drop_tools", _mode in ("content_prefill", "reasoning_prefill")
+            )),
+            "flag": dict(plan.get("flag") or {}),
+            "prefix_text": plan.get("prefix_text") or SILENT_REPLY_CONTENT_PREFIX,
+            "cue": plan.get("cue") or SILENT_REPLY_REASONING_CUE,
+            "overrides": dict(plan.get("overrides") or {}),
+            "applied": False,
+        }
+        logger.info(
+            "silent reply: rescue armed run=%s step=%s mode=%s attempt=%d",
+            self.run.id, self.step, self.reply_rescue["mode"], self.reply_rescue_attempts,
+        )
+        return True
+
+    def apply_reply_rescue(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """把在途的救回注入这次 LLM 请求（wire-only，绝不写进历史）。
+
+        内核 ``build_request`` 的最后一道；产品覆写了 build_request 的，也要在
+        自己的出口（wire 整形之后）过一遍本方法。
+        """
+        rescue = self.reply_rescue
+        if rescue is None:
+            return request
+        rescue["applied"] = True
+        messages = list(request.get("messages") or [])
+        mode = rescue["mode"]
+        if mode == "reasoning_prefill":
+            prefix: Dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": rescue["reasoning"].rstrip() + "\n\n" + rescue["cue"],
+            }
+            prefix.update(rescue["flag"])
+            messages.append(prefix)
+        elif mode == "content_prefill":
+            prefix = {"role": "assistant", "content": rescue["prefix_text"]}
+            prefix.update(rescue["flag"])
+            messages.append(prefix)
+        else:
+            messages.append({
+                "role": "system",
+                "content": SILENT_REPLY_NUDGE_TEMPLATE.format(
+                    reasoning=rescue["reasoning"].rstrip()
+                ),
+            })
+        request = dict(request)
+        request["messages"] = messages
+        if rescue["drop_tools"]:
+            request.pop("tools", None)
+        if rescue["overrides"]:
+            request.update(rescue["overrides"])
+        return request
+
+    def absorb_reply_rescue(self) -> None:
+        """救回步的流结束：把被救回的原思考合并回本步产出，随后正常落轮。
+
+        * 原思考放最前 —— 它是这条回复真正的思考过程，不因救回而丢失；
+        * ``content_prefill`` 的预填开头拼回正文（供应商只回续写部分）；
+        * 救回步若又只给了思考（或转头调了工具），合并后照常走 —— 次数上限
+          保证不会武装第二次，最坏结果与不救回相同，绝不更糟。
+        """
+        rescue, self.reply_rescue = self.reply_rescue, None
+        if rescue is None or not rescue.get("applied"):
+            return
+        if rescue["mode"] == "content_prefill" and (self.assistant_text or "").strip():
+            self.assistant_text = rescue["prefix_text"] + self.assistant_text
+        parts = [rescue["reasoning"].rstrip()]
+        if rescue["mode"] == "reasoning_prefill":
+            parts.append(rescue["cue"])
+        if (self.reasoning_text or "").strip():
+            parts.append(self.reasoning_text)
+        self.reasoning_text = "\n\n".join(parts)
 
     async def before_tool(self, call: Any) -> tuple:
         """工具执行前。返回 ``(是否放行, 不放行时的替代结果)``。

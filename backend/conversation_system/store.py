@@ -554,11 +554,21 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
                     _has_content = isinstance(_c, str) and _c.strip() != ""
                     _has_tc = isinstance(_tc, list) and len(_tc) > 0
                     if not _has_content and not _has_tc:
-                        one["content"] = (
-                            "[此条助手消息内容缺失（历史数据损坏或运行中断），"
-                            "原 content 与 tool_calls 不可恢复。请基于前后文继续，"
-                            "如果缺失上下文影响判断请向用户确认。]"
-                        )
+                        # 有思考没正文 ≠ 数据损坏：那是模型把回复写进思考通道就
+                        # 收嘴的静默步（新历史已由内核静默救回拦截，这里兜存量
+                        # 与救回失败的退化轮）。两种成因分开说，别误导模型。
+                        _r = one.get("reasoning_content")
+                        if isinstance(_r, str) and _r.strip():
+                            one["content"] = (
+                                "[此条助手消息只有内部思考、没有输出正文"
+                                "（用户未看到任何回复）。请基于前后文继续。]"
+                            )
+                        else:
+                            one["content"] = (
+                                "[此条助手消息内容缺失（历史数据损坏或运行中断），"
+                                "原 content 与 tool_calls 不可恢复。请基于前后文继续，"
+                                "如果缺失上下文影响判断请向用户确认。]"
+                            )
             elif encrypted_conv:
                 # 没有 K_conv 但 conv 是加密的：
                 # - 保留 content_ciphertext / tool_calls_ciphertext 原文 → Phase 1+ 前端
