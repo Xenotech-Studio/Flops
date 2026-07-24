@@ -48,12 +48,11 @@ recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/f
 key TTL（7 天）窗口过后删回落与垫片**；全局 janitor 已退役（读时懒自愈保留，含
 msg_count 放弃判定 —— 那是产品策略）。
 
-### 产品 loop 外壳吞掉内核终态　`[小，词汇对齐]`
-`FlopsRunner.loop()` 薄壳恒 `run.finish()`（无参=done）+ `return RunStatus.DONE`，
-内核 `SUSPENDED/STOPPED` 终态被改写 —— run store 里挂起 run 记成 done，靠
-`suspend_marker` 直接信号绕过（见 Runner.drive 注释）。应让外壳透传
-`super().loop()` 的真实终态；动之前先核对 steward 蒸馏（现挂起轮也蒸馏，透传后
-只 DONE 蒸馏 —— 行为变化要拍板）与 `_chat_v2_run_is_live` 的状态词汇。
+### 产品 loop 外壳吞掉内核终态　`[✅ 2026-07-23]`
+外壳已透传 `super().loop()` 真实终态，kernel `Run.finish` 按 `status.value` 如实落
+store（挂起 run 记 "suspended"）；steward 蒸馏经核实有 `final_*` 双重门、行为零变化；
+`active_run` 查询把 suspended 计为已结束，守卫清除仍算活（两方向刻意不同，见注释）。
+内核挂起判据保留 `suspend_marker` 直接信号（防御性，不依赖宿主外壳诚实）。
 
 
 ### Session.truncate_before 语义　`[待裁定]`
@@ -77,15 +76,12 @@ sync_session）、meta 改 `patch_meta` 手术写。动前对齐两点：patch �
 会传播 in-memory pop，patch 不会 —— 需盘点收尾期望删除的字段走 None 约定）、单 pipe
 原子性拆两步的窗口可接受性。
 
-### conversation ≡ session.meta 统一　`[核心 ✅ 2026-07-23；余纯词汇尾巴]`
-**别名状态已全灭**：`FlopsRunner.self.conversation` 属性（57 处）与 chat 端点局部
-别名 `conversation = session.meta`（11 处）全部改为直读 `session.meta`，两处绑定
-赋值删除 —— conversation 不再是任何地方的**独立状态**，无从再漂移。golden 字节级
-通过。剩余的 `conversation` 字样只有两类，都不是别名：
-1. helper 参数名（session_ops / run_hooks / task_events / run_finalize / compress 等
-   接收 meta dict 的形参）—— 随手改成 `meta` 即可，纯 cosmetic，任何时候安全做；
-2. 只读 GET 端点的局部名（`hybrid_store.load_merged_conversation` 的返回 payload）
-   —— 那真的是一份 conversation payload，名字甚至是对的。
+### conversation ≡ session.meta 统一　`[✅ 2026-07-23~24]`
+**别名状态全灭**（runner 57 处 + 端点 11 处 → 直读 session.meta，绑定赋值删除）+
+**helper 形参词汇清扫完成**（session_ops / run_hooks / task_events / run_finalize /
+interrupt_helpers / compress / regenerate_prep 共 90 处 conversation→meta，跨模块
+kwarg 调用点同步；漏网的 regenerate_prep 失配已修并加 golden 场景）。仅剩只读 GET
+端点的 payload 局部名 —— 那真是一份 conversation payload，名字是对的，不改。
 
 ---
 
