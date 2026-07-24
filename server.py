@@ -2466,7 +2466,10 @@ async def _maybe_spawn_background_run_for_task(
         return
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # 业务只需会话级 meta（活跃标记/加密位）—— 不装载消息；标记权威在根 key，须并入根镜像
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        if conv:
+            _merge_conv_meta_from_redis_meta_key(conv, redis_client_user, key)
         if not conv:
             return
         # 已有活跃 run → 交给穿插路径，不自主起。
@@ -2634,7 +2637,10 @@ async def _spawn_user_interaction_resume_run(
         return
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        # 业务只需会话级 meta（活跃标记/加密位）—— 不装载消息；标记权威在根 key，须并入根镜像
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        if conv:
+            _merge_conv_meta_from_redis_meta_key(conv, redis_client_user, key)
         if not conv:
             return
         marker = _get_pending_user_interaction(user_id, conversation_id)
@@ -5765,8 +5771,10 @@ async def _chat_v2_abort_active_run(
         try:
             rkey = f"conversation:{user_id}:{conversation_id}"
             if redis_client_user and redis_client_user.exists(rkey):
-                conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
-                rid = str(conv.get("active_chat_v2_run_id") or "").strip() if conv else ""
+                # 只需 active_chat_v2_run_id：直接读根 key（权威源），不装载消息
+                _raw_m = redis_client_user.get(rkey)
+                conv = json.loads(_raw_m) if _raw_m else None
+                rid = str(conv.get("active_chat_v2_run_id") or "").strip() if isinstance(conv, dict) else ""
                 if rid:
                     runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=rid)
                     out["stopped"] = True
@@ -6486,7 +6494,8 @@ def _conversation_skill_catalog_upsert_after_install(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         return
-    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+    # 只增改 skill_catalog 一个 meta 字段 —— 不装载消息
+    conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
     if not isinstance(conv, dict):
         return
     rel = str(extract_to_relative or "").strip().replace("\\", "/").strip("/")
@@ -6511,8 +6520,7 @@ def _conversation_skill_catalog_upsert_after_install(
             "device_id": ex_id,
         }
     )
-    conv["skill_catalog"] = merged
-    save_merged_conversation(redis_client_user, key, conv)
+    patch_conversation_root_meta(redis_client_user, key, patch={"skill_catalog": merged})
 
 
 # ── 云端全局技能工具处理函数 ─────────────────────────────────────────────────
@@ -9545,7 +9553,8 @@ async def post_conversation_cowriter_layout(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+    # 业务只读写 cowriter_layout(_seq) 两个 meta 字段 —— 不装载消息
+    conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     layout_mode = str(body.get("layout_mode") or body.get("layoutMode") or "default").strip().lower()
@@ -9788,7 +9797,8 @@ async def post_conversation_title(
     if len(new_title) > 200:
         new_title = new_title[:200]
 
-    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+    # 业务只需 title/encrypted 两个 meta 字段 —— 不装载消息（收尾乌龙同类：2026-07-24 修）
+    conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -9815,12 +9825,13 @@ async def post_conversation_title(
     try:
         # 新 plain title 覆盖；同时 drop 老 ciphertext 让 save 走"明文→重新加密"分支
         # （否则 _encrypt_conv_meta_string_field 看到 plain+ct 共存会判定为 GET 回环 save，保留老 ct）
-        conv["title"] = new_title
-        conv.pop("title_ciphertext", None)
-        conv["title_user_set"] = True
-        # 故意不更新 updated_at：改名属于元数据整理动作，不算对话本体活动，
-        # 避免侧栏列表（按 updated_at 倒序）把"刚被你改名的老对话"重新拽到顶部。
-        save_merged_conversation(redis_client_user, key, conv)
+        # 只 patch 根 meta：encrypt_fields=["title"] 会丢旧 ciphertext 按新明文重加密；
+        # 故意不更新 updated_at（改名不算对话本体活动，别把老对话拽到侧栏顶部）。
+        patch_conversation_root_meta(
+            redis_client_user, key,
+            patch={"title": new_title, "title_user_set": True},
+            encrypt_fields=["title"],
+        )
     finally:
         if _kconv_token is not None:
             try:
@@ -10158,7 +10169,9 @@ async def inject_send_queue_item_endpoint(
         raise HTTPException(status_code=503, detail="storage unavailable")
     key = f"conversation:{user_id}:{conversation_id}"
     try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id) or {}
+        # 只需 active_chat_v2_run_id：直接读根 key（权威源），不装载消息
+        _raw_m = redis_client_user.get(key)
+        conv = json.loads(_raw_m) if _raw_m else {}
     except Exception:
         conv = {}
     if not str(conv.get("active_chat_v2_run_id") or "").strip():

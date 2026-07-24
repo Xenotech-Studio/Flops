@@ -315,7 +315,9 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
     # 挂起路径：仅独立提问（非子 agent 桥接）
     if SUSPEND_RESUME_USER_INPUT and not runner.bridge_subagent_ctx:
         suspend_tcid = tool_calls_dict[tool_index]['id']
-        for _am in reversed(runner.chat_messages):
+        _susp_prefix = None   # 被裁 assistant 的正向下标：其前的消息本轮未动（落库快路径声明）
+        for _ri in range(len(runner.chat_messages) - 1, -1, -1):
+            _am = runner.chat_messages[_ri]
             if (isinstance(_am, dict) and _am.get('role') == 'assistant'
                     and isinstance(_am.get('tool_calls'), list)):
                 _cut = None
@@ -325,6 +327,7 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
                         break
                 if _cut is not None:
                     _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                    _susp_prefix = _ri
                 break
 
         runner.runtime.mark_session_suspended(runner.session, {
@@ -342,7 +345,12 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
             _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
             conversation["messages"] = runner.chat_messages
             conversation["updated_at"] = datetime.now().isoformat()
-            _conversation_store.save(runner.user_id, runner.conversation_id, conversation)
+            # 裁剪只动 [_susp_prefix:] 段：如实声明不变前缀免大会话全量重写；
+            # 声明不实（id 校验不过）自动回退全量，安全降级。
+            _conversation_store.save(
+                runner.user_id, runner.conversation_id, conversation,
+                unchanged_prefix_len=_susp_prefix,
+            )
         except Exception as _susp_e:
             logger.warning(f"[{runner.request_id}] suspend(ask) save failed: {_susp_e}")
 
@@ -452,7 +460,9 @@ def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
 
         if SUSPEND_RESUME_USER_INPUT:
             suspend_tcid = tool_calls_dict[tool_index]['id']
-            for _am in reversed(runner.chat_messages):
+            _susp_prefix = None
+            for _ri in range(len(runner.chat_messages) - 1, -1, -1):
+                _am = runner.chat_messages[_ri]
                 if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
                     _cut = None
                     for _k, _tc in enumerate(_am['tool_calls']):
@@ -461,6 +471,7 @@ def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
                             break
                     if _cut is not None:
                         _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                        _susp_prefix = _ri
                     break
 
             runner.runtime.mark_session_suspended(runner.session, {
@@ -479,7 +490,10 @@ def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
                 _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
                 conversation["messages"] = runner.chat_messages
                 conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(runner.user_id, runner.conversation_id, conversation)
+                _conversation_store.save(
+                    runner.user_id, runner.conversation_id, conversation,
+                    unchanged_prefix_len=_susp_prefix,
+                )
             except Exception as _susp_e:
                 logger.warning(f"[{runner.request_id}] suspend(sensitive) save failed: {_susp_e}")
 
@@ -1323,7 +1337,9 @@ class FlopsRunner(Runner):
                     _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
                     self.session.meta["messages"] = self.chat_messages
                     self.session.meta["updated_at"] = datetime.now().isoformat()
-                    _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
+                    await asyncio.to_thread(
+                        _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
+                    )
                     _pending_key = pending_tool_calls_key(self.chat_run_id)
                     _now_iso = datetime.now().isoformat()
                     _pending_map: Dict[str, str] = {}
@@ -1455,7 +1471,11 @@ class FlopsRunner(Runner):
             self.session.meta["messages"] = self.chat_messages
             self.session.meta["updated_at"] = datetime.now().isoformat()
             _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.session.meta)
-            _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
+            # 下线程：追加快路径本身 O(新增)，但加密写 + 大根 meta（512KB 级）往返仍是
+            # 几十 ms 的同步块，工具步高频发生，别钉事件循环拖全站 SSE。
+            await asyncio.to_thread(
+                _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
+            )
             _save_ok = True
             if self.chat_run_id and app_state.redis_client_user:
                 try:

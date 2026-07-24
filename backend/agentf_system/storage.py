@@ -1120,9 +1120,10 @@ def resolve_conversation_bound_agent_id(
 
     if changed:
         k = redis_key if redis_key else f"conversation:{uid}:{cid}"
-        from conversation_system.store import save_merged_conversation
+        from conversation_system.store import patch_conversation_root_meta
 
-        save_merged_conversation(r, k, conv_data)
+        # 只改 bound_agent_id 一个 meta 字段：手术 patch，不整存重写消息
+        patch_conversation_root_meta(r, k, patch={"bound_agent_id": conv_data.get("bound_agent_id")})
     return chosen, changed
 
 
