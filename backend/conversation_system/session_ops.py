@@ -69,7 +69,12 @@ def maybe_convert_continue_to_regenerate(
     # 保持身份让后续 session 实体操作（truncate_after 等）作用在同一份历史上。
     messages[:] = nmsgs
     meta["updated_at"] = datetime.now().isoformat()
-    store.save(user_id, conversation_id, meta)
+    # 剥离只动尾段（删打断标记/就地剥末条后缀）：声明不变前缀免大会话全量重写；
+    # 声明不实（id 校验不过）自动回退全量，安全降级。
+    store.save(
+        user_id, conversation_id, meta,
+        unchanged_prefix_len=max(0, len(nmsgs) - 1),
+    )
     if raui is not None:
         req.regenerate, req.continue_agent = True, False
         request["regenerate"] = True

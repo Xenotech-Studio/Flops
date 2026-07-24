@@ -6653,7 +6653,8 @@ def _handle_invoke_skill(
         try:
             conv_key = f"conversation:{user_id}:{conversation_id}"
             if redis_client_user.exists(conv_key):
-                conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+                # 只设 skill meta 字段 —— 不装载消息
+                conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
                 if isinstance(conv, dict):
                     # 云端技能：纯提示词，无 executor tool packages overlay
                     conv["skill_tool_package_overlay"] = []
@@ -6761,7 +6762,8 @@ def _conversation_apply_invoke_skill(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         return
-    conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+    # 只设 skill meta 字段 —— 不装载消息
+    conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
     if not isinstance(conv, dict):
         return
     validated = [p.strip() for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
@@ -8716,7 +8718,12 @@ async def continue_conversation(
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
-    return conversation
+    # fork 返回整段 messages（MB 级）：与 GET /{id} 同款预序列化下线程，别让
+    # jsonable_encoder + dumps 在事件循环上钉全站 SSE
+    _content = await asyncio.to_thread(
+        json.dumps, conversation, ensure_ascii=False, separators=(",", ":")
+    )
+    return Response(content=_content, media_type="application/json")
 
 
 def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, Any]]:
