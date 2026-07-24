@@ -67,6 +67,16 @@ msg_count 放弃判定 —— 那是产品策略）。
 内核默认的每步 revision 不适用产品 wire。
 
 
+### chat 收尾落库切内核细粒度 persist（胖 save 调用面退役首步）　`[中]`
+「只写变更」机制已完备在内核：细粒度 Database 协议（append/truncate/replace_message/
+patch_meta）+ `sync_session` 三形态（追加/截断/**等长换尾**，2026-07-24 补齐——胖 save
+的纯追加自动探测覆盖不了等长换尾，8k 条会话每轮收尾全量重写 ~8s 的根因）。产品收尾
+现走胖 `save(..., unchanged_prefix_len=n-1)` 达到同等 O(1)，但那正是 §3.3 说该从协议
+消失的提示参数 —— 收编步骤：`_finish_run` 的 messages 改 `self.persist()`（内核
+sync_session）、meta 改 `patch_meta` 手术写。动前对齐两点：patch 无删除语义（fat SET
+会传播 in-memory pop，patch 不会 —— 需盘点收尾期望删除的字段走 None 约定）、单 pipe
+原子性拆两步的窗口可接受性。
+
 ### conversation ≡ session.meta 统一　`[核心 ✅ 2026-07-23；余纯词汇尾巴]`
 **别名状态已全灭**：`FlopsRunner.self.conversation` 属性（57 处）与 chat 端点局部
 别名 `conversation = session.meta`（11 处）全部改为直读 `session.meta`，两处绑定
