@@ -215,8 +215,8 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
     query = Query(content=text, by=Contributor.USER)
     run = runtime.start(session, query, context={"owner_id": owner_id})
     # 真实产品在这里先发 prelude 帧（v2_run/run_id），略。
-    async for delivery in run.subscribe():
-        yield _kernel_delivery_to_sse(delivery)      # 默认序列化 + 重连游标注入
+    async for line in runtime.sse_stream(run):
+        yield line          # 标准端点体：注入槽 runtime.wire 序列化 + 重连游标注入
 
 
 async def handle_cancel(runtime: Runtime, session_id: str) -> Dict[str, Any]:

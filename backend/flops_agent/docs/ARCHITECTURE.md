@@ -212,6 +212,7 @@ SSE 序列化目前仍在宿主侧 —— 内核尚无默认实现（**欠账**�
 | `Database` | 会话持久化。冷热分层、加密、键布局皆为其内部事 | `InMemoryDatabase` |
 | `Coalescer` | 实时事件 → 日志段 | `PassthroughCoalescer`（恒等，游标即事件序号） |
 | `Inbox` | 回合外输入的投递队列：存哪、跨进程怎么可见是部署事实；**何时轮询、怎么落历史、怎么续跑是内核机制**（`run_step` 间隔点轮询 `pending_step_input` / `should_continue` 收束点轮询 `pending_input`） | `MemoryInbox`（进程内；`runtime.deliver(session_id, msg, when=…)` 开箱即用） |
+| `WireCodec`（`runtime.wire`） | 事件 → wire 字节。**默认即官方标准版**（与其它默认"最简可跑参考"定位不同——直接用于生产）；注入槽是"改一类帧 / 换整套协议"的正名位置。内核侧调用点：`runtime.sse_stream(run)` 标准端点体 | `WireCodec`（`WIRE_TYPES` 词汇表前后端共用；字符串直通与宿主自有 wire 共存） |
 
 ### 3.0 形态：钩子仍在，但基类里就有能用的实现
 

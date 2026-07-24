@@ -52,6 +52,10 @@ class Runtime:
             agent 在跑时到达的消息经它在两种边界投递（``deliver="turn"`` 等收束 /
             ``"step"`` 最近间隔点）。默认进程内 :class:`MemoryInbox`；多进程部署
             注入共享存储实现。
+        wire: wire 序列化器（:class:`~flops_agent.wire.WireCodec`）。默认即官方
+            标准版 —— 与 database 等"最简可跑参考"不同，标准版直接用于生产；
+            注入是为了"改一类帧 / 换整套协议"有正名的位置。``sse_stream()`` 经它
+            序列化。
         model: 模型 id，合并进每次请求。
         max_steps: 步数上限，-1 = 不限。
         **completion_kwargs: 透传给每次 ``acompletion`` 的额外参数。
@@ -71,6 +75,7 @@ class Runtime:
         run_class: Optional[Type[Run]] = None,
         run_store: Any = None,
         inbox: Any = None,
+        wire: Any = None,
         model: Optional[str] = None,
         max_steps: int = -1,
         **completion_kwargs: Any,
@@ -89,6 +94,13 @@ class Runtime:
             from flops_agent.seams.inbox import MemoryInbox
             inbox = MemoryInbox()
         self.inbox = inbox
+        if wire is None:
+            from flops_agent.wire import WireCodec
+            wire = WireCodec()
+        #: wire 序列化注入槽。默认是**官方标准版** WireCodec（非"最简参考"——直接
+        #: 用于生产）；子类覆写单方法换某类帧形态，或注入整套自有 codec。
+        #: 内核侧调用点：sse_stream()。
+        self.wire = wire
         self.model = model
         self.max_steps = max_steps
         self.completion_kwargs = completion_kwargs
@@ -149,6 +161,16 @@ class Runtime:
             logger.exception("stop_session request_stop failed run=%s", rid)
             return None
         return rid
+
+    async def sse_stream(self, run: Any, *, from_cursor: int = 0):
+        """标准端点体：订阅一个 run，产出 SSE 字节行（序列化经 ``self.wire`` 槽）。
+
+            return StreamingResponse(runtime.sse_stream(run))
+
+        重连：客户端回传最后收到的 ``cursor`` 作 ``from_cursor``。宿主要在帧间做
+        别的事（关停信号、心跳）时自己写循环，本方法只是最常见形态的一行版。"""
+        async for delivery in run.subscribe(from_cursor=from_cursor):
+            yield self.wire.delivery_to_sse(delivery)
 
     # ── 会话活跃 run 标记（内核单一 owner；动机=查询速度，见 Session 字段注释）──
 

@@ -124,7 +124,7 @@ from .engine.runner import Runner
 from .engine.runtime import AgentRuntime, Runtime
 from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import ToolContext
-from .wire import WIRE_TYPES, event_to_wire, to_sse, delivery_to_sse
+from .wire import WIRE_TYPES, WireCodec, DEFAULT_CODEC, event_to_wire, to_sse, delivery_to_sse
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
 # 与 hasattr 检查都会失败（lazy import 在这里不成立）。
@@ -186,6 +186,8 @@ __all__ = [
     "ProductEvent",
     # wire（默认 SSE 序列化：前后端共用 WIRE_TYPES 词汇表，产品只覆写增量）
     "WIRE_TYPES",
+    "WireCodec",
+    "DEFAULT_CODEC",
     "event_to_wire",
     "to_sse",
     "delivery_to_sse",
