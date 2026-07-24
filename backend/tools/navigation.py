@@ -1,7 +1,8 @@
 """
 导航工具实现
 """
-from conversation_system.store import load_merged_conversation, save_merged_conversation
+import json as _json
+from conversation_system.store import patch_conversation_root_meta
 from common.output_truncate import truncate_tool_output
 
 # 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
@@ -70,8 +71,9 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
     if not (redis_client_user and redis_client_user.exists(key)):
         return {"success": False, "error": "Conversation not found"}
 
-    conversation = load_merged_conversation(redis_client_user, key)
-    if not conversation:
+    _raw = redis_client_user.get(key)
+    conversation = _json.loads(_raw) if _raw else None
+    if not isinstance(conversation, dict):
         return {"success": False, "error": "Conversation not found"}
     opened = conversation.get("opened_tool_packages") or []
     if not isinstance(opened, list):
@@ -84,8 +86,7 @@ async def open_tool_packages_handler(package_paths, user_id: str, conversation_i
         opened_set.add(p)
 
     opened_sorted = sorted(opened_set)
-    conversation["opened_tool_packages"] = opened_sorted
-    save_merged_conversation(redis_client_user, key, conversation)
+    patch_conversation_root_meta(redis_client_user, key, patch={"opened_tool_packages": opened_sorted})
 
     return truncate_tool_output(
         {
@@ -121,8 +122,9 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
     if not (redis_client_user and redis_client_user.exists(key)):
         return {"success": False, "error": "Conversation not found"}
 
-    conversation = load_merged_conversation(redis_client_user, key)
-    if not conversation:
+    _raw = redis_client_user.get(key)
+    conversation = _json.loads(_raw) if _raw else None
+    if not isinstance(conversation, dict):
         return {"success": False, "error": "Conversation not found"}
     opened = conversation.get("opened_tool_packages") or []
     if not isinstance(opened, list):
@@ -134,8 +136,7 @@ async def close_tool_packages_handler(package_paths, user_id: str, conversation_
         opened_set.discard(p)
 
     opened_sorted = sorted(opened_set)
-    conversation["opened_tool_packages"] = opened_sorted
-    save_merged_conversation(redis_client_user, key, conversation)
+    patch_conversation_root_meta(redis_client_user, key, patch={"opened_tool_packages": opened_sorted})
 
     return truncate_tool_output(
         {
@@ -184,16 +185,18 @@ async def select_default_executor_for_current_session_handler(
             "registered_device_ids_sample": sorted(reg_ids)[:20],
         }
 
-    conversation = load_merged_conversation(redis_client_user, key)
-    if not conversation:
+    _raw = redis_client_user.get(key)
+    conversation = _json.loads(_raw) if _raw else None
+    if not isinstance(conversation, dict):
         return {"success": False, "error": "Conversation not found"}
 
     # 同时写新 key (session_default_device_id) 与两个旧 key 兼容旧读路径与历史数据：
     # _bound_executor_id_from_conversation / _session_default_device_id_for_prompt 都在 fallback list 里覆盖了三者。
-    conversation["session_default_device_id"] = ex_id
-    conversation["session_default_executor_id"] = ex_id
-    conversation["active_executor_id"] = ex_id
-    save_merged_conversation(redis_client_user, key, conversation)
+    patch_conversation_root_meta(redis_client_user, key, patch={
+        "session_default_device_id": ex_id,
+        "session_default_executor_id": ex_id,
+        "active_executor_id": ex_id,
+    })
 
     return truncate_tool_output(
         {
