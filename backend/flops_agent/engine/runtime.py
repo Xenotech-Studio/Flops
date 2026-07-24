@@ -78,6 +78,9 @@ class Runtime:
         wire: Any = None,
         model: Optional[str] = None,
         max_steps: int = -1,
+        rescue_silent_reply: bool = True,
+        reply_rescue_plan: Optional[dict] = None,
+        silent_reply_max_rescues: int = 1,
         **completion_kwargs: Any,
     ):
         self.llm = llm
@@ -103,6 +106,13 @@ class Runtime:
         self.wire = wire
         self.model = model
         self.max_steps = max_steps
+        #: 静默救回（只思考不说话的收束步带引导重发一次；见 Runner.arm_reply_rescue）。
+        #: rescue_silent_reply=False 整体关断；reply_rescue_plan 为静态 prefill 能力
+        #: 声明（None = 尾部 system 提示兜底；按模型动态选择的覆写
+        #: Runner.reply_rescue_plan）；silent_reply_max_rescues 为每轮上限。
+        self.rescue_silent_reply = rescue_silent_reply
+        self.reply_rescue_plan = reply_rescue_plan
+        self.silent_reply_max_rescues = silent_reply_max_rescues
         self.completion_kwargs = completion_kwargs
         self.runs = RunPool()
         #: 会话活跃标记变更的宿主钩子（可选，startup 接线；同 database/run_store 风格）。
