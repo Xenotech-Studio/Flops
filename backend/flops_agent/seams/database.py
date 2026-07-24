@@ -174,11 +174,15 @@ class InMemoryDatabase:
 def sync_session(database: Any, session: Any, *, keys: Optional[Mapping] = None) -> int:
     """把内存中的会话同步到 database，**只写差异**。
 
-    对照已存条数决定动作：多了就追加、少了就截断（重新生成的形态）。这正是细粒度
-    协议的意义 —— 常态（追加几条）只写那几条，不必整段重写、不必告诉后端「我只动了
-    后面」。
+    对照已存条数决定动作：多了就追加、少了就截断（重新生成的形态）、等长则视为
+    **末条可能被改**（收尾换尾 / 续写就地改 / 重答换答案都是这个形态）——只重写
+    末条。这正是细粒度协议的意义：常态只写那几条，不必整段重写、不必让调用方
+    告诉后端「我只动了后面」。真实教训（2026-07-24）：宿主胖 save 的纯追加自动
+    探测覆盖不了等长换尾，8k 条会话每轮收尾全量重写 ~8s 并钉住事件循环。
 
-    返回本次追加的条数（截断时返回负数）。
+    等长时不做逐字节 diff（读回解密对比比重写还贵）：末条无条件重写一次，幂等且
+    O(1)；中段的就地改动不属于本函数的契约 —— 改动者应当场用 ``replace_message``
+    落库。返回本次追加的条数（截断返回负数；等长换尾返回 0）。
     """
     session_id, owner = session.session_id, session.owner_id
     stored = database.count_messages(session_id, owner_id=owner)
@@ -191,6 +195,13 @@ def sync_session(database: Any, session: Any, *, keys: Optional[Mapping] = None)
     if current < stored:
         database.truncate_messages(session_id, keep=current, owner_id=owner)
         return current - stored
+    if current > 0:
+        replace = getattr(database, "replace_message", None)
+        if replace is not None:
+            replace(
+                session_id, current - 1, session.messages[-1],
+                owner_id=owner, keys=keys,
+            )
     return 0
 
 
