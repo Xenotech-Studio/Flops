@@ -565,9 +565,12 @@ def silent_reply_rescue_plan_for_model(
     """
     from llm_system.model_identity import market_id_of
 
-    if has_function_calls:
-        return None
     mid = market_id_of(str(model_id or "").strip()).lower()
+    if has_function_calls:
+        # 不能 prefix（互斥）→ system 引导；引导仍失败的兜底（思考提升为正文）
+        # 在内核 absorb_reply_rescue，见生产实测记录（2026-07-24 conv 3d6edc01：
+        # v4-flash 无视 system 引导、第二步 314 token 继续全写思考通道）。
+        return None
     if mid.startswith("deepseek/"):
         return {
             "mode": "content_prefill",

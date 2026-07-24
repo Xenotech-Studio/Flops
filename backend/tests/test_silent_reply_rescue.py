@@ -197,8 +197,9 @@ def test_totally_empty_response_is_not_rescued():
     print("test_totally_empty_response_is_not_rescued OK")
 
 
-def test_rescue_fires_once_then_degrades():
-    """重发仍哑：合并思考落一条空正文轮（与不救回同形），绝不第二次武装。"""
+def test_rescue_fires_once_then_promotes_reasoning():
+    """重发仍只思考（v4-flash 实测会无视引导）：最新思考提升为正文 —— 它就是
+    模型想说的话，晾出来远胜沉默；原思考留在思考通道，绝不第二次武装。"""
     async def go():
         db = InMemoryDatabase()
         llm = FakeLLM(SILENT, [chunk(reasoning_content="还是只想不说。")])
@@ -207,11 +208,26 @@ def test_rescue_fires_once_then_degrades():
         assert llm.calls == 2
         stored = db.load_messages("s1")
         assert [m["role"] for m in stored] == ["user", "assistant"]
-        assert stored[1]["content"] == ""
-        assert stored[1]["reasoning_content"].startswith("其实答案是 42")
-        assert "还是只想不说。" in stored[1]["reasoning_content"]
+        assert stored[1]["content"] == "还是只想不说。"
+        assert stored[1]["reasoning_content"] == "其实答案是 42，我直接告诉用户就好。"
     _run(go())
-    print("test_rescue_fires_once_then_degrades OK")
+    print("test_rescue_fires_once_then_promotes_reasoning OK")
+
+
+def test_rescue_step_totally_empty_degrades_quietly():
+    """救回步彻底空（连思考都没有）：无可提升，原思考落轮、正文空（读时
+    sentinel 兜底），不炸不循环。"""
+    async def go():
+        db = InMemoryDatabase()
+        llm = FakeLLM(SILENT, [])
+        runtime = Runtime(llm=llm, database=db)
+        await runtime.start(_session(db), Query.text("答案是什么")).wait()
+        assert llm.calls == 2
+        stored = db.load_messages("s1")
+        assert stored[1]["content"] == ""
+        assert stored[1]["reasoning_content"] == "其实答案是 42，我直接告诉用户就好。"
+    _run(go())
+    print("test_rescue_step_totally_empty_degrades_quietly OK")
 
 
 def test_rescue_step_may_switch_to_tools():
@@ -255,7 +271,8 @@ if __name__ == "__main__":
     test_system_nudge_keeps_tools()
     test_normal_replies_untouched()
     test_totally_empty_response_is_not_rescued()
-    test_rescue_fires_once_then_degrades()
+    test_rescue_fires_once_then_promotes_reasoning()
+    test_rescue_step_totally_empty_degrades_quietly()
     test_rescue_step_may_switch_to_tools()
     test_kill_switch()
     print("all silent-reply-rescue tests OK")

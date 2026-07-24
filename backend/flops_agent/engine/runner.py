@@ -544,8 +544,11 @@ class Runner:
         prefill 通道的救回步默认**不带 tools**（``drop_tools=True`` 可覆盖）：
         救回步的唯一目的是把正文说出来，且 DeepSeek 的 prefix 与 function call
         互斥（连历史里出现 tool_calls 都 400 —— 能力声明方要自查 wire 历史，
-        含工具轮的对话返回 None 走 system 兜底）。按模型选通道的产品覆写本
-        方法；默认读 ``runtime.reply_rescue_plan`` 静态配置。
+        含工具轮的对话返回 None 走 system 兜底）。
+
+        按模型选通道的产品覆写本方法；默认读 ``runtime.reply_rescue_plan``
+        静态配置。引导也救不回的最后兜底（思考提升为正文）在
+        :meth:`absorb_reply_rescue`，不在通道选择里。
         """
         return getattr(self.runtime, "reply_rescue_plan", None)
 
@@ -633,19 +636,33 @@ class Runner:
 
         * 原思考放最前 —— 它是这条回复真正的思考过程，不因救回而丢失；
         * ``content_prefill`` 的预填开头拼回正文（供应商只回续写部分）；
-        * 救回步若又只给了思考（或转头调了工具），合并后照常走 —— 次数上限
-          保证不会武装第二次，最坏结果与不救回相同，绝不更糟。
+        * 救回步转头调了工具也合法，合并思考后照常走；
+        * **救回步仍只思考** —— 引导都拉不回（生产实测 v4-flash 会无视 system
+          引导、第二步继续全写思考通道），把最新那段思考**提升为正文**：这种
+          失效模式下它就是模型想对用户说的话，晾出来远胜沉默。这是最后兜底；
+          模型的思考行为全程未被干预，原思考仍留在思考通道。
         """
         rescue, self.reply_rescue = self.reply_rescue, None
         if rescue is None or not rescue.get("applied"):
             return
         if rescue["mode"] == "content_prefill" and (self.assistant_text or "").strip():
             self.assistant_text = rescue["prefix_text"] + self.assistant_text
+        new_reasoning = self.reasoning_text if (self.reasoning_text or "").strip() else ""
+        if new_reasoning and not self.tool_calls and not (self.assistant_text or "").strip():
+            # 思考提升为正文：正文取救回步的思考（对用户而言就是回复本身），
+            # 思考通道保留武装时救回的原思考，两边不重复。
+            self.assistant_text = new_reasoning.strip()
+            self.reasoning_text = rescue["reasoning"].rstrip()
+            logger.info(
+                "silent reply: rescue nudge ignored, promoted reasoning to content "
+                "run=%s step=%s", self.run.id, self.step,
+            )
+            return
         parts = [rescue["reasoning"].rstrip()]
         if rescue["mode"] == "reasoning_prefill":
             parts.append(rescue["cue"])
-        if (self.reasoning_text or "").strip():
-            parts.append(self.reasoning_text)
+        if new_reasoning:
+            parts.append(new_reasoning)
         self.reasoning_text = "\n\n".join(parts)
 
     async def before_tool(self, call: Any) -> tuple:
