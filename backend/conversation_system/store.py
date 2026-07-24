@@ -1459,6 +1459,20 @@ def save_merged_conversation(
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "title")
     pipe = r.pipeline(transaction=True)
+    # 排查留痕（2026-07-24）：大会话每一次整存都点名调用方 —— 等长全量重写与
+    # "谁在中途把尾巴先存了"的问题靠它闭环；小会话零噪音。
+    if len(merged.get("messages") or []) > 500:
+        try:
+            import traceback as _tb
+            _callers = " <- ".join(
+                f.name for f in _tb.extract_stack(limit=6)[:-1] if f.name != "<module>"
+            )
+            logger.info(
+                "save_merged n_in=%d conv_key=%s callers=[%s]",
+                len(merged.get("messages") or []), conv_key, _callers,
+            )
+        except Exception:
+            pass
     # Phase 2：纯追加走增量快路径（O(新增)），非纯追加回退全量重写（当前正确行为）。
     # 默认关；开关 + leaf_msg_id 维护一起 gate，关时与改前字节一致。
     _incr_on = _incremental_msg_write_enabled(r)
