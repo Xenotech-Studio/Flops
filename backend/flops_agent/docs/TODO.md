@@ -10,14 +10,13 @@
 
 ## 一、内核新增能力（内核尚缺）
 
-### SSE 序列化 + 客户端 wire 契约　`[P0]`
-内核事件是 Python 对象；「怎么变成 wire 字节」没有默认实现，每个采用者自写一遍
-（Flops 的 `_sse_serialize` 上百行）。事件类型名 → wire type 的映射也各自定义，
-于是 frontend 必须私下知道这套约定（同一枚硬币两面）。
-- **药方**：内核给一个默认 JSON 序列化器 + 规范 wire type 表（`AgentEvent` →
-  `{type, …}` + 断线重连字段名），前后端共用，产品只覆写要改的。
-- **为什么优先**：每个采用者都要重写、且前后端要对齐。示例见
-  `sample_product/server.py` `_sse` 与 `frontend.html`。
+### SSE 序列化 + 客户端 wire 契约　`[✅ 2026-07-24]`
+内核默认序列化已落：`flops_agent/wire.py` —— `WIRE_TYPES` 规范表（前后端共用分支
+词汇，契约测试守"新增事件必登表"）+ `to_sse` / `event_to_wire` /
+`delivery_to_sse`（实时段注入重连 cursor、回放段与字符串直通）。sample_product 已
+改用一行 `delivery_to_sse(delivery)`；Flops 生产 wire 保持自有序列化（字节锁），
+两者共存（字符串直通即混用通道）。见 `tests/test_kernel_wire.py`。
+
 
 ### 按会话取消便捷面　`[✅ 2026-07-23]`
 `Runtime.stop_session(session_id, owner_id=…)` 已落地：进程内 find→stop、跨进程经
@@ -34,10 +33,12 @@ recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/f
 见 `tests/test_kernel_active_run.py`。阻断语义（409）仍留产品（排队 vs 拒绝是策略）。
 
 
-### Agent.compose_request / 多人设 `session.agent`　`[大，先设计]`
-人设与记忆注入仍由产品 `prompts.py` 手拼进 system；`FlopsMemory.recall` 返空占位；
-多人设未挂 `session.agent`（现在只有进程级 `runtime.agent`）。迁到内核
-`compose_request`（人设在前记忆在后、合并单条 system）是一整场战役，动前先设计。
+### Agent.compose_request / 多人设 `session.agent`　`[设计 ✅ 2026-07-24；动工待批]`
+台账要求的"动前先设计"已交付：`docs/COMPOSE_REQUEST_DESIGN.md` —— 现状盘点、
+目标形态、P1~P5 分阶段（先立 system prompt 字节基准，再 recall 落地→人设迁位→
+session.agent→运行时事实），与三个待拍板决策点（记忆段位置 / 无 K_agent 语义 /
+运行时简报归属）。动工前需逐点拍板。
+
 
 ### 会话挂起态的持久化承载　`[✅ 2026-07-23]`
 `Session.suspended_field`（Flops 映射 `pending_user_interaction` 会话 meta 字段）已
@@ -55,10 +56,11 @@ store（挂起 run 记 "suspended"）；steward 蒸馏经核实有 `final_*` 双
 内核挂起判据保留 `suspend_marker` 直接信号（防御性，不依赖宿主外壳诚实）。
 
 
-### Session.truncate_before 语义　`[待裁定]`
-「编辑后重答」现走 `truncate_after` + 就地替换正文（保留原消息 id），而非内核为此
-设计的 `truncate_before`（连原消息一起丢、新内容作新贡献）。语义有差异，**可能是
-有意的**（保 id 让前端引用不断）—— 需拍板是否统一到内核词汇。
+### Session.truncate_before 语义　`[✅ 2026-07-24 裁定]`
+现状（`truncate_after` + 就地替换保 id）批准为**有意设计**：前端引用不断链、加密
+存储少写一条。两种做法都是内核词汇，`truncate_before` docstring 已记名两者的取舍
+（"id 稳定性要不要保"），宿主自选。
+
 
 ### HistoryChanged 通知　`[✅ 2026-07-23]`
 产品 history_revision 帧已改经内核 `notify_history_changed` 覆写下发（帧序/字节
@@ -66,15 +68,15 @@ store（挂起 run 记 "suspended"）；steward 蒸馏经核实有 `final_*` 双
 内核默认的每步 revision 不适用产品 wire。
 
 
-### chat 收尾落库切内核细粒度 persist（胖 save 调用面退役首步）　`[中]`
-「只写变更」机制已完备在内核：细粒度 Database 协议（append/truncate/replace_message/
-patch_meta）+ `sync_session` 三形态（追加/截断/**等长换尾**，2026-07-24 补齐——胖 save
-的纯追加自动探测覆盖不了等长换尾，8k 条会话每轮收尾全量重写 ~8s 的根因）。产品收尾
-现走胖 `save(..., unchanged_prefix_len=n-1)` 达到同等 O(1)，但那正是 §3.3 说该从协议
-消失的提示参数 —— 收编步骤：`_finish_run` 的 messages 改 `self.persist()`（内核
-sync_session）、meta 改 `patch_meta` 手术写。动前对齐两点：patch 无删除语义（fat SET
-会传播 in-memory pop，patch 不会 —— 需盘点收尾期望删除的字段走 None 约定）、单 pipe
-原子性拆两步的窗口可接受性。
+### chat 收尾落库切内核细粒度 persist　`[✅ 2026-07-24]`
+`_finish_run` 已切：messages 走内核 `sync_session`（三形态只写差异，
+`unchanged_prefix_len` 提示参数从收尾调用点消失 —— §3.3 验收达成）；meta 走
+`Database.patch_meta` 手术合并写（排除存储自维护的 message_count/leaf_msg_id）。
+两个前置已盘清并注释在调用点：patch 无删除语义（收尾不依赖删除传播）、拆两步
+崩溃窗口与 run 内保存点同级。装载一致性断言 + 收尾耗时日志继续在线守护。
+run 内其余保存点（entry/step/suspend）仍走胖 save 快路径，逐点退役随 Database
+迁移推进。
+
 
 ### conversation ≡ session.meta 统一　`[✅ 2026-07-23~24]`
 **别名状态全灭**（runner 57 处 + 端点 11 处 → 直读 session.meta，绑定赋值删除）+
@@ -97,10 +99,10 @@ kwarg 调用点同步；漏网的 regenerate_prep 失配已修并加 golden 场�
 
 ## 三、文档欠账
 
-### 标准恢复配方
-`Runtime.recover` 把枚举/断路器/调度都做了；「怎么重新起这个 run」（密钥来源、
-session 重建）是部署事实，留在产品钩子里正确。但值得有一份**标准恢复配方**文档，
-否则每个采用者从零推。示例见 `sample_product/server.py` `on_startup`。
+### 标准恢复配方　`[✅ 2026-07-24]`
+`docs/RECOVERY.md` 已交付：内核已做的（枚举/断路器/调度/关停位）、宿主两钩子的
+标准形态（resume 自调用 + internal_resume 语义 + 密钥监护配方 + resume_failed
+终态纪律；on_gave_up 一行内核清标）、启动顺序与"测试进程勿跑真 recover"的坑。
 
 ---
 

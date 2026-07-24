@@ -216,7 +216,7 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
     run = runtime.start(session, query, context={"owner_id": owner_id})
     # 真实产品在这里先发 prelude 帧（v2_run/run_id），略。
     async for delivery in run.subscribe():
-        yield _sse(delivery.event)
+        yield _kernel_delivery_to_sse(delivery)      # 默认序列化 + 重连游标注入
 
 
 async def handle_cancel(runtime: Runtime, session_id: str) -> Dict[str, Any]:

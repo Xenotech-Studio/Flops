@@ -35,6 +35,7 @@ import app_state
 
 from flops_agent import Interaction, Runner, StepPlan
 from flops_agent.entities import events as _ev
+from flops_agent.seams.database import sync_session as _kernel_sync_session
 from flops_agent.engine.execution import RunStatus
 from flops_agent.seams.executor import ToolContext
 from flops_agent.engine.interaction import (
@@ -1577,18 +1578,27 @@ class FlopsRunner(Runner):
         except Exception as _ue:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 合并 usage_stats 失败: {_ue}", exc_info=False)
         _t_finish_save = time.time()
-        # 落库下线程：快路径失效时的全量重写是秒级（8k 条 ≈ 8s），同步跑会钉死
-        # 事件循环拖住全站 SSE（LOOPLAG 实锤）。redis-py 线程安全，K_conv contextvar
-        # 随 to_thread 复制传播，加密写不受影响。
+        # 收尾持久化切内核细粒度 persist（胖 save 调用面退役首步，台账 2026-07-24）：
+        # - messages：内核 sync_session 三形态（追加/截断/等长换尾）只写差异 ——
+        #   「收尾只动末条」不再靠 unchanged_prefix_len 提示参数（§3.3 要它从协议消失）；
+        # - meta：patch_meta 手术合并写。两个前置已盘清：① patch 无删除语义 ——
+        #   收尾流程不依赖 meta 字段删除传播（运行态标记走内核 None 约定、mirror 字段
+        #   root 本就是权威、_history_revision 从不落盘）；② 拆两步的崩溃窗口 ——
+        #   与 run 内各保存点同级，可接受。均下线程（redis-py 线程安全，K_conv
+        #   contextvar 随 to_thread 复制传播）。
+        # 排除存储自维护字段：message_count / leaf_msg_id 由粒度原语随写维护，
+        # 用内存陈旧值 patch 会回退它们。
+        await asyncio.to_thread(
+            functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)
+        )
+        _meta_fields = {
+            k: v for k, v in final_conversation.items()
+            if k not in ("messages", "context_summaries", "message_count", "leaf_msg_id")
+        }
         await asyncio.to_thread(
             functools.partial(
-                _conversation_store.save,
-                self.user_id, self.conversation_id, final_conversation,
-                # 收尾对 messages 的改动只有末条（drop kernel 尾 / land 产品尾 /
-                # [[ref]] 展开）：如实声明不变前缀，等长（regenerate 换答案、continue
-                # 续写）与纯追加一律只写尾巴 O(1)，不再全量重写。前缀 id 校验不过
-                # 会自动回退全量（含中段有人未落库就地改动的异常情形）。
-                unchanged_prefix_len=max(0, len(final_messages) - 1),
+                self.runtime.database.patch_meta,
+                self.conversation_id, _meta_fields, owner_id=self.user_id,
             )
         )
         logger.info(

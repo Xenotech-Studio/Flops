@@ -38,8 +38,12 @@
     StepCompleted / LoopFinished                步与运行的终止
     Suspended / Cancelled / Error               挂起 / 取消 / 错误
     ProductEvent        宿主自定义帧的直通通道（内核不解释其内容）
-                        （注：SSE 序列化目前仍在宿主侧 —— 内核尚未提供默认实现，
-                          待补一个 to_sse 默认序列化后并入本契约）
+
+wire（默认序列化，前后端共用词汇表）
+    WIRE_TYPES          内核事件 → wire type 的规范表（前端 switch 的分支名）
+    to_sse / event_to_wire / delivery_to_sse
+                        默认 JSON/SSE 序列化 + 重连游标注入；字符串直通，
+                        产品序列化器可与之共存（Flops 即混用）
 
 扩展点（宿主实现，注入 AgentRuntime）
     LLMStreamClient     LLM 后端
@@ -120,6 +124,7 @@ from .engine.runner import Runner
 from .engine.runtime import AgentRuntime, Runtime
 from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import ToolContext
+from .wire import WIRE_TYPES, event_to_wire, to_sse, delivery_to_sse
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
 # 与 hasattr 检查都会失败（lazy import 在这里不成立）。
@@ -179,6 +184,11 @@ __all__ = [
     "Cancelled",
     "Error",
     "ProductEvent",
+    # wire（默认 SSE 序列化：前后端共用 WIRE_TYPES 词汇表，产品只覆写增量）
+    "WIRE_TYPES",
+    "event_to_wire",
+    "to_sse",
+    "delivery_to_sse",
     # 扩展点
     "LLMStreamClient",
     "ConversationStore",
