@@ -89,6 +89,16 @@ sync_session）、meta 改 `patch_meta` 手术写。动前对齐两点：patch �
 
 ---
 
+### 存储税清扫余项（2026-07-24 审计后）　`[低中]`
+四类全量读写调用点审计已收口十余处（meta-only 读 / patch 写 / prefix 声明 / 预序列化
+下线程），余三件：
+1. **热加载 boot 停摆 20~30s**（server.py 重量级 import + startup；LOOPLAG 实测）——
+   拆 import / 延迟装配，独立战役；
+2. **根 meta 体积**：attachments 已加 500 条护栏（sidecar 兜底），长期解是
+   attachments/usage_runs 挪侧键（动 GET payload 组装，需前端对齐）；
+3. `FlopsDatabase.load_messages` 窗口读全量物化 —— 生产暂无窗口调用方，出现时做
+   SQLite LIMIT 下推，勿投机实现。
+
 ## 三、文档欠账
 
 ### 标准恢复配方
