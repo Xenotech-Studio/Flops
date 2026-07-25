@@ -8,6 +8,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from fastapi import Depends, HTTPException, Request
+
 CORE_RELEASE_META_PREFIX = "core_release_meta:"
 CORE_RELEASE_META_VERSIONS_SET = "core_release_meta_versions"
 
@@ -91,7 +93,6 @@ def compare_semver(a: str, b: str) -> int:
 
 def register_release_catalog_routes(app) -> None:
     """公开：按 Core 版本查已登记的 changelog（Redis）。"""
-    from fastapi import Depends, HTTPException, Request
 
     def _redis_user(request: Request):
         r = getattr(request.app.state, "redis_user", None)
