@@ -5297,6 +5297,17 @@ _executor_pending_tasks: Dict[str, asyncio.Queue] = {}
 _executor_set_name_pending: Dict[str, "asyncio.Future"] = {}
 _executor_ws_lock = asyncio.Lock()
 
+# -------------------- Interactive Terminal: 浏览器 xterm.js ↔ 云端中继 ↔ 执行端 PTY --------------------
+# term_id -> {"ws": 客户端 WebSocket, "user_id", "device_id", "queue": asyncio.Queue}
+# PTY 与 scrollback 都在执行端（客户端断线不丢 shell）；服务端只做双向转发：
+# - 客户端 term_input/term_resize/term_kill → 执行端 WS（term_id 服务端强制覆写，防伪造）
+# - 执行端 term_output/term_ready/term_exit/term_error → 客户端 WS，经每连接有界队列异步外送：
+#   慢客户端只丢自己的输出帧（重连 reattach 时执行端 scrollback 重放兜底），
+#   绝不阻塞 ws_executor 收包循环——那条循环同时承载 run_tool 的 result 回传。
+_terminal_routes: Dict[str, Dict[str, Any]] = {}
+_terminal_routes_lock = asyncio.Lock()
+_TERMINAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
 
 # 写给 LLM 看的执行端术语表 + 选择策略：放 module 级避免三处 build_runtime_context_dict 调用点重复定义而漂移。
 # 字段命名规范（统一为 device_*）：
@@ -6351,6 +6362,10 @@ async def ws_executor(websocket: WebSocket):
                 except Exception as _e:
                     logger.warning(f"task_snapshot diff failed device={device_id}: {_e}")
                 continue
+            mtype_s = data.get("type")
+            if isinstance(mtype_s, str) and mtype_s.startswith("term_"):
+                await _terminal_forward_to_client(user_id, device_id, data)
+                continue
             task_id = (data.get("task_id") or "").strip()
             if data.get("type") == "stream_chunk" and task_id:
                 q = _executor_pending_tasks.get(task_id)
@@ -6419,6 +6434,156 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception as _e:
                     logger.warning(f"mark_executor_pending_death failed device={device_id}: {_e}")
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
+    async with _executor_ws_lock:
+        ws = _executor_ws_connections.get((user_id, device_id))
+    if ws is None:
+        return False
+    try:
+        await ws.send_json(payload)
+        return True
+    except Exception:
+        return False
+
+
+async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[str, Any]) -> None:
+    """ws_executor 收到 term_* 时调用：查路由表把消息塞进对应客户端的外送队列。"""
+    term_id = str(data.get("term_id") or "").strip()
+    if not term_id:
+        return
+    async with _terminal_routes_lock:
+        route = _terminal_routes.get(term_id)
+    if not route or route["user_id"] != user_id or route["device_id"] != device_id:
+        return  # 无客户端在看：term_output 静默丢弃，执行端 scrollback 兜底
+    try:
+        route["queue"].put_nowait(json.dumps(data, ensure_ascii=False))
+    except asyncio.QueueFull:
+        pass
+
+
+@app.websocket("/api/ws/terminal")
+async def ws_terminal(websocket: WebSocket):
+    """交互式终端客户端通道（Cocoder 真终端）。
+
+    query 认证：access_token / device_id / term_id [/ cols / rows / cwd]。
+    连上即向执行端发 term_open——执行端已有同 term_id 会话则视为 reattach（重放 scrollback），
+    没有则 spawn 新 PTY。之后：客户端发 term_input/term_resize/term_kill（JSON），
+    服务端推 term_ready/term_output/term_exit/term_error。
+    """
+    qp = websocket.query_params
+    token = (qp.get("access_token") or "").strip()
+    device_id = (qp.get("device_id") or "").strip()
+    term_id = (qp.get("term_id") or "").strip()
+    await websocket.accept()
+
+    async def _fail(err: str) -> None:
+        try:
+            await websocket.send_json({"type": "term_error", "term_id": term_id, "error": err})
+        except Exception:
+            pass
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+    if not token or not device_id or not _TERMINAL_ID_RE.match(term_id):
+        await _fail("access_token, device_id and valid term_id required")
+        return
+    user_id = get_user_id_from_token(token, websocket.app.state.redis_user)
+    if not user_id:
+        await _fail("Invalid token")
+        return
+    try:
+        cols = int(qp.get("cols") or 80)
+        rows = int(qp.get("rows") or 24)
+    except (TypeError, ValueError):
+        cols, rows = 80, 24
+    cwd = (qp.get("cwd") or "").strip()
+
+    # 旧版执行端（无 executor.terminal 能力）收到 term_open 会静默忽略，客户端会白等——先拒掉。
+    try:
+        executor_raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}") if redis_client_user else None
+        executor_caps = (json.loads(executor_raw) or {}).get("capabilities") or [] if executor_raw else []
+    except Exception:
+        executor_caps = []
+    if "executor.terminal" not in executor_caps:
+        await _fail(f"执行端 {device_id} 的 Core 版本不支持交互式终端，请升级后重试")
+        return
+
+    queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=512)
+    route: Dict[str, Any] = {"ws": websocket, "user_id": user_id, "device_id": device_id, "queue": queue}
+    async with _terminal_routes_lock:
+        old = _terminal_routes.get(term_id)
+        if old is not None and old["user_id"] != user_id:
+            old = "forbidden"  # term_id 归属他人：拒绝，不接管
+        else:
+            _terminal_routes[term_id] = route
+    if old == "forbidden":
+        await _fail("term_id already in use")
+        return
+    if old is not None:
+        # 同用户旧连接（另一窗口/僵尸路由）：踢掉，终端同一时刻单客户端
+        try:
+            await old["ws"].close()
+        except Exception:
+            pass
+
+    async def _pump_to_client() -> None:
+        while True:
+            line = await queue.get()
+            await websocket.send_text(line)
+
+    pump_task = asyncio.create_task(_pump_to_client())
+    try:
+        opened = await _terminal_send_to_executor(
+            user_id, device_id,
+            {"type": "term_open", "term_id": term_id, "cols": cols, "rows": rows, "cwd": cwd},
+        )
+        if not opened:
+            await _fail(f"Executor {device_id} is offline")
+            return
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            mtype = data.get("type")
+            if mtype not in ("term_input", "term_resize", "term_kill"):
+                continue
+            payload: Dict[str, Any] = {"type": mtype, "term_id": term_id}
+            if mtype == "term_input":
+                payload["data_b64"] = str(data.get("data_b64") or "")
+            elif mtype == "term_resize":
+                payload["cols"] = data.get("cols")
+                payload["rows"] = data.get("rows")
+            if not await _terminal_send_to_executor(user_id, device_id, payload):
+                try:
+                    await websocket.send_json(
+                        {"type": "term_error", "term_id": term_id, "error": f"Executor {device_id} is offline"}
+                    )
+                except Exception:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.exception("terminal ws: %s", e)
+    finally:
+        pump_task.cancel()
+        was_current = False
+        async with _terminal_routes_lock:
+            if _terminal_routes.get(term_id) is route:
+                del _terminal_routes[term_id]
+                was_current = True
+        if was_current:
+            # 客户端走了但 shell 留着（执行端置 detached，输出只进 scrollback，TTL 后回收）
+            await _terminal_send_to_executor(user_id, device_id, {"type": "term_detach", "term_id": term_id})
         try:
             await websocket.close()
         except Exception:
