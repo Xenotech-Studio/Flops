@@ -55,13 +55,15 @@ system prompt 的每个字节都影响模型行为与 dashscope 显式缓存命�
    身份），`Runner.agent` 的会话级优先自动生效；多人设从此是会话属性而非进程属性。
 5. **P5 运行时事实**：拍板后决定去留（见决策点 3）。
 
-## 需要拍板的三个决策点
+## 三个决策点 —— 已拍板（2026-07-24）
 
-1. **记忆段在 system 中的位置**：内核契约"人设在前、记忆在后"与 prompts.py 现在
-   的段落顺序是否一致？不一致时以谁为准（改内核契约 vs 改产品模板 —— 后者动字节）。
-2. **加密 agent 无 K_agent 的语义**：现状 prompts.py 有降级路径；recall 迁移后
-   降级文案与"拒读防误写"（`_refuse_if_encrypted_no_kagent`）要不要一并收进
-   FlopsMemory。
-3. **运行时事实简报的归属**：它每轮都变（设备在线态、技能 overlay），不属于
-   "身份"。留 prompts.py（compose_request 之外）最省；但若要让第三方获得同款
-   能力，可考虑内核加 `compose_request` 的 `runtime_briefing` 扩展点。
+1. **记忆段位置** → **产品现状即内核默认**。迁移零字节变化：内核 compose_request
+   的默认输出必须**逐字节复现** prompts.py 现在拼的人设+记忆段（SOUL 在最前、
+   记忆在后并做去重）。内核那句"人设在前记忆在后"是默认约定、允许宿主覆写；
+   以"保产品字节"为准，P2/P3 字节锁当场逮偏差。
+2. **无 K_agent 语义** → **内核版照产品现状处理**。`FlopsMemory.recall` 完整复现
+   prompts.py 现状：降级文案 + "拒读防误写"守卫（`_refuse_if_encrypted_no_kagent`）
+   一并迁入 —— 只搬 recall 不搬守卫会留能吃数据的漏洞。
+3. **运行时事实归属** → **B：内核开扩展点**。compose_request 增 `runtime_briefing`
+   扩展点（第三方同款可用）；prompts.py 的运行时事实（日期/设备/技能 overlay/
+   CoWriter 简报）改经该扩展点注入，不再手拼进 system 主体。P5 据此实施。

@@ -1274,6 +1274,8 @@ class FlopsRunner(Runner):
         _sys_content = build_chat_system_prompt_content(
             _soul, _mem_sec, _pkg_catalog, _runtime, _opened_prompts,
         )
+        if _SYSTEM_TAP is not None:
+            _SYSTEM_TAP(_sys_content)
         self.msgs_before_context_cache = (
             [{"role": "system", "content": _sys_content}]
             + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
@@ -3193,6 +3195,9 @@ _session_log_opener: Any = None
 # 序列化帧。取代旧的 server._sse_serialize tee（序列化搬进 FlopsRunner.emit 后，
 # 那个录制点不再是帧必经之路）。
 _FRAME_TAP: Any = None
+# 主 system prompt 全文采样钩子（golden 字节基准；compose_request 迁移用，见
+# docs/COMPOSE_REQUEST_DESIGN.md）。非测试环境恒 None，零开销。
+_SYSTEM_TAP: Any = None
 
 
 def set_sse_serializer(fn: Any) -> None:
