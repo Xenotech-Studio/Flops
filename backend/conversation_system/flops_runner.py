@@ -1176,7 +1176,7 @@ class FlopsRunner(Runner):
         except Exception:
             return []
 
-    def _prepare_step(self) -> None:
+    async def _prepare_step(self) -> None:
         """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
         self.model_for_user = get_conversation_model(self.user_id, self.session.meta)
         # 每步计时复位（inline 14244-14252）
@@ -1268,9 +1268,16 @@ class FlopsRunner(Runner):
         _mem_ref = build_platform_system_body_for_memory_dedupe(
             _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
         )
-        _mem_sec = get_agent_memory_system_section_text(
-            app_state.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
-        )
+        # 记忆段经内核 Memory seam（compose_request 迁移 P2）：数据来源换成
+        # FlopsMemory.recall，组装位置不变、字节不变（golden system 基准锁）。
+        # agent_id/reference_text 显式传（读侧不换位；_mem_ref 经 compose_request 流是 P3/P5）。
+        _mem = getattr(self.runtime.agent, "memory", None) if self.runtime.agent is not None else None
+        if _mem is not None:
+            _mem_sec = await _mem.recall(self.session, agent_id=_baid, reference_text=_mem_ref)
+        else:
+            _mem_sec = get_agent_memory_system_section_text(
+                app_state.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
+            )
         _sys_content = build_chat_system_prompt_content(
             _soul, _mem_sec, _pkg_catalog, _runtime, _opened_prompts,
         )
@@ -2007,7 +2014,7 @@ class FlopsRunner(Runner):
 
     async def plan_step(self) -> StepPlan:
         """step top：产品步态刷新 → 挂起重入 → 桥接/Phase-5.C resume。"""
-        self._prepare_step()
+        await self._prepare_step()
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
         # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
         # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
