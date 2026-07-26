@@ -193,16 +193,6 @@ def build_runtime(llm: Any, agent: Optional[Agent] = None) -> Runtime:
     )
 
 
-def _sse(event: Any) -> str:
-    """内核事件 → SSE 行。
-
-    GAP-1（SSE 序列化）：内核事件是 Python 对象，「怎么变成 wire 字节」没有内核
-    默认实现，每个产品自写一遍（Flops 的 _sse_serialize 上百行）。事件类型名 →
-    wire type 的映射也各自定义 → frontend 必须知道这套约定（GAP-5 同一枚硬币）。
-    候选：内核给默认 JSON 序列化器 + 规范 wire type 表，产品只覆写要改的。
-    """
-    return "data: " + json.dumps({"type": type(event).__name__, "repr": str(event)[:120]}) + "\n\n"
-
 
 async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
                               *, owner_id: str = "u1") -> AsyncIterator[str]:
