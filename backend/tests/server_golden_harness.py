@@ -279,6 +279,18 @@ def normalize_frames(frames):
     return "\n".join(lines) + "\n"
 
 
+def normalize_system(records: list) -> str:
+    """主 system prompt 全文 → 归一化文本（compose_request 迁移字节基准）。
+
+    system 逐步确定性构建（build_chat_system_prompt_content），与帧时序无关，故所有
+    场景都做字节对拍。仅掩必然每日漂移的：ISO 日期 / 时刻（运行时上下文含当日日期）。
+    多步 run 会采到多条（每步一条 system），按顺序全拼——顺序也是契约的一部分。
+    """
+    joined = "\n<<<SYSTEM-STEP>>>\n".join(records)
+    joined = re.sub(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?", "<DATE>", joined)
+    return joined + "\n"
+
+
 def split_sse_bytes(raw: bytes):
     """HTTP 响应字节流 → SSE 帧列表（含尾分隔符，与 record 帧同形）。"""
     text = raw.decode("utf-8", errors="replace")
@@ -364,8 +376,10 @@ async def _amain(args):
     # 3) 帧录制：序列化搬进 FlopsRunner.emit 后，帧的必经之路是 emit 的 _FRAME_TAP
     #    钩子（每条落入 run 的 SSE 字符串）。取代旧的 server._sse_serialize tee。
     record: list = []
+    system_records: list = []
     import conversation_system.flops_runner as _flops_runner_mod
     _flops_runner_mod._FRAME_TAP = record.append
+    _flops_runner_mod._SYSTEM_TAP = system_records.append
 
     os.makedirs(GOLDEN_DIR, exist_ok=True)
     inventory: dict = {}
@@ -378,6 +392,7 @@ async def _amain(args):
             if args.scenario and name != args.scenario:
                 continue
             record.clear()
+            system_records.clear()
             sub_raw = bytearray()
             _llm_stub = _ScriptedLLM(spec["scripts"])
             import tools.chat_dispatch as _chat_dispatch
@@ -443,6 +458,8 @@ async def _amain(args):
 
             frames = list(record)
             normalized = normalize_frames(frames)
+            sys_norm = normalize_system(list(system_records))
+            sys_path = os.path.join(GOLDEN_DIR, f"{name}.system.txt")
             types = {}
             for f in frames:
                 t = frame_type(f)
@@ -467,6 +484,13 @@ async def _amain(args):
                     failures.append(
                         f"{name}: 缺少必须出现的帧型 {missing_types}（实得 {sorted(types)}）"
                     )
+                if args.check and os.path.exists(sys_path):
+                    with open(sys_path, encoding="utf-8") as f:
+                        if f.read() != sys_norm:
+                            failures.append(f"{name}: SYSTEM-PROMPT DRIFT (diff {sys_path})")
+                            open(sys_path + ".produced","w",encoding="utf-8").write(sys_norm)
+                elif not args.check:
+                    open(sys_path,"w",encoding="utf-8").write(sys_norm)
                 print(f"  [{name}] {len(frames)} frames — "
                       + ("MISSING" if missing_types else "OK（断言型）"))
             elif args.check:
@@ -486,6 +510,13 @@ async def _amain(args):
                         failures.append(f"{name}: SUB-POINT DRIFT (diff {sub_path} 与重录版)")
                         with open(sub_path + ".produced", "w", encoding="utf-8") as f:
                             f.write(sub_norm)
+                if os.path.exists(sys_path):
+                    with open(sys_path, encoding="utf-8") as f:
+                        sys_golden = f.read()
+                    if sys_golden != sys_norm:
+                        failures.append(f"{name}: SYSTEM-PROMPT DRIFT (diff {sys_path} 与重录版)")
+                        with open(sys_path + ".produced", "w", encoding="utf-8") as f:
+                            f.write(sys_norm)
                 print(f"  [{name}] {len(frames)} frames — "
                       + ("DRIFT" if any(name in x for x in failures) else "OK"))
             else:
@@ -493,7 +524,9 @@ async def _amain(args):
                     f.write(normalized)
                 with open(sub_path, "w", encoding="utf-8") as f:
                     f.write(sub_norm)
-                print(f"  [{name}] {len(frames)} frames + {len(sub_frames)} sub-frames captured → {gold_path}")
+                with open(sys_path, "w", encoding="utf-8") as f:
+                    f.write(sys_norm)
+                print(f"  [{name}] {len(frames)} frames + {len(sub_frames)} sub + system captured")
             for t, n in sorted(types.items(), key=lambda kv: -kv[1]):
                 print(f"      {n:3d} × {t}")
 

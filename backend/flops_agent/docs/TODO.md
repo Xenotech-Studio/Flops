@@ -34,7 +34,7 @@ recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/f
 见 `tests/test_kernel_active_run.py`。阻断语义（409）仍留产品（排队 vs 拒绝是策略）。
 
 
-### Agent.compose_request / 多人设 `session.agent`　`[设计 ✅ 2026-07-24；动工待批]`
+### Agent.compose_request / 多人设 `session.agent`　`[设计 ✅ + 三点已拍板 2026-07-24；动工中]`
 台账要求的"动前先设计"已交付：`docs/COMPOSE_REQUEST_DESIGN.md` —— 现状盘点、
 目标形态、P1~P5 分阶段（先立 system prompt 字节基准，再 recall 落地→人设迁位→
 session.agent→运行时事实），与三个待拍板决策点（记忆段位置 / 无 K_agent 语义 /
