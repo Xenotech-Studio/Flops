@@ -37,8 +37,27 @@ def _steward_enabled() -> bool:
 
 
 class FlopsMemory:
-    async def recall(self, session: Any, *, query: Any = None) -> str:
-        return ""
+    async def recall(
+        self, session: Any, *, query: Any = None,
+        agent_id: str = "", reference_text: str = "",
+    ) -> str:
+        """读 agent 记忆，返回注入 system 的记忆段（compose_request 迁移 P2）。
+
+        字节与迁移前 prompts 侧 `get_agent_memory_system_section_text` 逐字相同 ——
+        产品扩展 kwarg：``agent_id`` 由调用点显式给（= session.meta.bound_agent_id
+        或 runner 的 bound_agent 兜底），``reference_text`` 是与运行时简报去重的参照
+        （每轮变，P3/P5 再理清它怎么经 compose_request/runtime_briefing 流）。加密
+        agent 缺 K_agent 的降级 + 拒读防误写在 get_agent_memory_system_section_text
+        内部已处理（决策②：内核照产品）。
+        """
+        from agentf_system.storage import get_agent_memory_system_section_text
+        r = app_state.redis_client_user
+        baid = (agent_id or "").strip() or str((session.meta or {}).get("bound_agent_id") or "").strip()
+        if r is None or not baid:
+            return ""
+        return get_agent_memory_system_section_text(
+            r, session.owner_id, baid, extra_reference_text=reference_text,
+        )
 
     async def remember(self, session: Any) -> None:
         if not _steward_enabled():
