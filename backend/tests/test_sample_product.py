@@ -45,9 +45,9 @@ def test_sample_imports_against_the_current_kernel():
 
 def test_plain_text_turn_streams_and_ends():
     events = collect([{"chunks": ["你好，", "世界"]}], "hi")
-    assert events.count("TextDelta") == 2
-    assert events[-1] == "LoopFinished"
-    assert "Error" not in events
+    assert events.count("text_delta") == 2
+    assert events[-1] == "loop_finished"
+    assert "error" not in events
     print("test_plain_text_turn_streams_and_ends OK")
 
 
@@ -58,8 +58,8 @@ def test_safe_tool_call_actually_executes():
          {"content": "好了"}],
         "看看目录",
     )
-    assert "ToolExecuting" in events, "不在危险规则表里的命令应当照常执行"
-    assert "ToolResult" in events and "Error" not in events
+    assert "tool_executing" in events, "不在危险规则表里的命令应当照常执行"
+    assert "tool_result" in events and "error" not in events
     print("test_safe_tool_call_actually_executes OK")
 
 
@@ -73,8 +73,8 @@ def test_dangerous_command_is_blocked_before_execution():
                           "arguments": {"command": "rm -rf /tmp/x"}}]}],
         "删掉",
     )
-    assert "ToolExecuting" not in events, "危险命令不该走到执行"
-    assert "ToolResult" in events, "但要把拒绝当作工具结果交回模型，让它能改做法"
+    assert "tool_executing" not in events, "危险命令不该走到执行"
+    assert "tool_result" in events, "但要把拒绝当作工具结果交回模型，让它能改做法"
     print("test_dangerous_command_is_blocked_before_execution OK")
 
 

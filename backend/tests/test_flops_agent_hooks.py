@@ -85,6 +85,8 @@ def _mk_runner():
     r = FlopsRunner.__new__(FlopsRunner)
     r.scratch = {}
     r.request_id = "r1"
+    r.reply_rescue = None            # 内核 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
+    r.reply_rescue_attempts = 0
     r._init_chat_state()
     # emit → 捕获（不触 run/序列化）；每个 runner 一份干净捕获缓冲。
     r.emit = _types_cap.MethodType(_capture_emit, r)
