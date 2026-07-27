@@ -135,6 +135,25 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_search_files",
+            "description": "在本地执行端目录树内全文检索（等价 grep -rn，纯 Python 引擎）。默认按**字面量**匹配且大小写不敏感；is_regex=true 时 query 按 Python re 语法解释（非法正则返回 ok:false + error，不会中断会话）。自动跳过 .git/node_modules/__pycache__/.venv/dist/build/release/target 目录、非文本扩展名文件与超 1.5MB 的大文件。最多返回 200 个匹配行、总耗时上限 10 秒；结果 truncated=true 表示被截断，此时应缩小 path 范围或换更精确的关键词再搜。返回 files:[{path(相对起始目录), matches:[{line,col,text}]}] + total_matches/files_scanned。找「某段代码在哪」优先用本工具，别用 local_exec_command 跑 grep。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
+                    "query": {"type": "string", "description": "搜索内容。默认按字面量子串匹配；is_regex=true 时按 Python 正则解释"},
+                    "path": {"type": "string", "description": "可选。起始目录（相对工作区根目录或绝对路径），默认工作区根目录。已知项目位置时尽量传子目录，更快也更少噪音"},
+                    "is_regex": {"type": "boolean", "description": "可选，默认 false（字面量匹配）。true 时 query 按 Python re 语法解释"},
+                    "case_sensitive": {"type": "boolean", "description": "可选，默认 false（大小写不敏感）"},
+                    "max_results": {"type": "integer", "description": "可选。最多返回的匹配行数，默认与硬上限均为 200"}
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_read_file",
             "description": "读取本地文件内容,**包括图片**——本工具就是 agent 看图的入口。\n\n【文本】.md/.py/.json/.txt/.log/源码/配置文件等:返回 content 字符串;大文件 offset/limit 分页续读。\n\n【图片】.png/.jpg/.jpeg/.gif/.webp:**直接调一次,下一轮你就能看到图像内容**(截图/拍照/示意图/UI mock 都行)。\n严禁以下错误姿势:\n  ✗ 跟用户说\"我无法直接看图\"/\"我是文本模型\"/\"没有视觉工具\"——你**有**,就是本工具;\n  ✗ 让用户\"把图发到聊天里\"或\"上传给你\"——他给你路径就是要你自己读;\n  ✗ fallback 到 sips/file/exiftool/identify/`open` 等元数据命令替代;\n  ✗ 用 local_file_to_attachment_url 给用户返一个下载链接当作\"答复\";\n  ✗ 在 thinking 里凭脑补判断\"这工具大概会返二进制乱码\"——它不会,**你先调再说**。\n服务端会在本轮 tool_result 之后自动把图片以视觉形态喂给下一轮 LLM call,你那时直接描述/分析画面就行。\n\n参数:path 或 file_path(二选一,相对工作区或绝对路径)。",
             "parameters": {
@@ -698,6 +717,7 @@ LOCAL_EXECUTOR_TOOLS = [
 LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_exec_command": ["executor.command.exec"],
     "local_list_files": ["executor.files.list"],
+    "local_search_files": ["executor.files.search"],
     "local_read_file": ["executor.files.read"],
     "local_stat_file": ["executor.files.read"],
     "local_write_file": ["executor.files.write"],
@@ -736,6 +756,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     "/tools/on_executor/basic": [
         "local_exec_command",
         "local_list_files",
+        "local_search_files",
         "local_read_file",
         "local_stat_file",
         "local_write_file",

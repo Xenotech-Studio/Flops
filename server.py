@@ -3563,6 +3563,40 @@ async def cocoder_list_dirs(
     return {"ok": True, "results": {p: outcomes[i] for i, p in enumerate(paths)}}
 
 
+@app.post("/api/cocoder/search_files")
+async def cocoder_search_files(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    在执行端目录树内全文检索（Cocoder 全局搜索专用）。
+    body: { "device_id": str, "query": str, "path"?: str,
+            "is_regex"?: bool, "case_sensitive"?: bool, "max_results"?: int }
+    透传 local_search_files（执行端 tree_grep 引擎，纯 Python：文本扩展名白名单、
+    默认排除 .git/node_modules 等、200 条 / 单文件 1.5MB / 总超时 10s 三重硬上限）。
+    返回: { "ok": True, "files": [{"path", "matches": [{"line","col","text"}]}],
+            "total_matches", "truncated", "truncate_reason", ... } | { "ok": False, "error" }
+    非法正则也是 200 + ok:false（执行端结构化返回），前端直接展示 error 文案。
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    query = body.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise HTTPException(status_code=400, detail="query is required")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_search_files")
+    arguments: Dict[str, Any] = {"device_id": active_device_id, "query": query}
+    path = str(body.get("path") or "").strip()
+    if path:
+        arguments["path"] = path
+    for k in ("is_regex", "case_sensitive"):
+        v = body.get(k)
+        if isinstance(v, bool):
+            arguments[k] = v
+    v = body.get("max_results")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        arguments["max_results"] = int(v)
+    return await _cocoder_run_local_tool(user_id, active_device_id, "local_search_files", arguments)
+
+
 @app.post("/api/cocoder/read_file")
 async def cocoder_read_file(
     body: dict,
