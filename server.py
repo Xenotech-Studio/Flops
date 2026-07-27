@@ -364,6 +364,7 @@ from tools.flowdoc.tools import (
     doc_move_handler,
     doc_patch_as_md_handler,
     doc_read_handler,
+    doc_search_handler,
     doc_update_meta_handler,
     doc_write_as_md_handler,
 )
@@ -4500,7 +4501,23 @@ async def _u_doc_get_tree(arguments, ctx):
     if err:
         return err
     root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
-    return await doc_get_tree_handler(root_id=root_id, base_url=base_url, auth_header=auth_header)
+    depth = arguments.get("depth") if isinstance(arguments, dict) else None
+    return await doc_get_tree_handler(root_id=root_id, depth=depth, base_url=base_url, auth_header=auth_header)
+
+
+async def _u_doc_search(arguments, ctx):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法搜索文档")
+    if err:
+        return err
+    args = arguments if isinstance(arguments, dict) else {}
+    return await doc_search_handler(
+        query=(args.get("query") or "") or "",
+        mode=(args.get("mode") or "title") or "title",
+        root_id=(args.get("root_id") or None) or None,
+        max_results=args.get("max_results") if args.get("max_results") is not None else 20,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
 
 
 async def _u_doc_create_from_md(arguments, ctx):
@@ -4876,6 +4893,7 @@ for _dom, _name, _adapter in [
     ("/tools/flowdoc", "doc_move", _u_doc_move),
     ("/tools/flowdoc", "doc_update_meta", _u_doc_update_meta),
     ("/tools/flowdoc", "doc_read", _u_doc_read),
+    ("/tools/flowdoc", "doc_search", _u_doc_search),
     ("/tools/flowdoc", "doc_write_as_md", _u_doc_write_as_md),
     ("/tools/flowdoc", "doc_edit_as_md", _u_doc_edit_as_md),
     ("/tools/flowdoc", "doc_attach_file_from_url", _u_doc_attach_file_from_url),

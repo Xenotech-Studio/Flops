@@ -10,7 +10,8 @@ PACKAGES = [
         "description": "与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点）、**doc_manage_subdoc**（删除或 promote 转普通节点）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。",
         "system_prompt": """
 ## FlowDoc 文档工具包（已打开）
-**树**：`doc_get_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move / `doc_create_folder` 的 parent_id。
+**树**：`doc_get_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move / `doc_create_folder` 的 parent_id。树过大会自动折叠层级（可传 `depth` / `root_id` 控制）。
+**搜**：`doc_search` 按标题搜节点直接拿 id——用户 @ 提及某文档但你没有其 id 时**首选**（query 用提及的标题片段），不必翻整棵树。
 **先读后改**：对某 `doc_id` 调用 `doc_write_as_md` / `doc_edit_as_md` 前，须**本对话内已成功 `doc_read` 同一篇**（`write` 的少数例外见下）。历史里更早的 read **可能已过时**（他端已改、上一轮已写回等），**禁止凭记忆拼 `old_string`**，须以**最近一次** read 的正文为准（含缩进换行）；锚点尽量短且默认全文唯一。`doc_read` 成功后**少写铺垫**，同一轮 `tool_calls` 里尽快接写/编；要给用户交代放在**写类工具成功之后**，简短即可。任一写类工具成功后，**下一笔编辑前必须再 `doc_read`**。
 **改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `doc_edit_as_md`（一处一次；多处就连发多次，每次之间记得再 `doc_read`）。**不要轻易** `doc_write_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）已用 `doc_create_from_md` 建好空文档后首次灌入、或目标**实质为空**；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复——才用 `doc_write_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
 **新建文档**：用 **`doc_create_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `doc_read` / `doc_edit_as_md`。

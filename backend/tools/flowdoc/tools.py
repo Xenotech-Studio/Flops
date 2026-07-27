@@ -27,7 +27,7 @@ from tools.flowdoc.client import (
     update_tree_item,
 )
 from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
-from common.output_truncate import truncate_tool_output
+from common.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
 from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET, DEFAULT_REGION
 
 logger = logging.getLogger(__name__)
@@ -128,10 +128,22 @@ def _doc_node_label(node: dict) -> str:
     return f"[{t_cn}] {name} ({nid_disp}){extra_s}"
 
 
-def build_doc_tree_lines(nodes: List[dict]) -> Tuple[List[str], Dict[str, object]]:
+def build_doc_tree_lines(
+    nodes: List[dict],
+    *,
+    max_depth: Optional[int] = None,
+    char_budget: Optional[int] = None,
+) -> Tuple[List[str], Dict[str, object]]:
     """
     按 parentId + 父节点 children 顺序生成类似 Unix tree 的文本（与 Planning 包 show_task_tree_in_project 风格一致）。
     节点 id 完整输出（FlowDoc 一般为 12 位 hex，无需再缩写）。
+
+    max_depth：只展开到第 N 层（根=第 0 层；depth=1 即根+直接子节点），更深的子树折叠成
+    「(+N 子节点已折叠, …root_id 展开)」单行标注。
+    char_budget：未显式给 max_depth 时的字符预算——全量超预算就自动从深到浅收层级，
+    找到能放下的最大深度；连第 0 层都放不下时按行截尾。超限绝不再整树丢弃
+    （旧行为：truncate_tool_output 全有全无，271 节点超 7% 预算 → 模型一个节点都看不到）。
+    meta 增补：applied_depth（自动/显式生效的层深，None=全量）、folded_descendants、clipped_lines。
     """
     by_id: Dict[str, dict] = {}
     for n in nodes:
@@ -185,28 +197,95 @@ def build_doc_tree_lines(nodes: List[dict]) -> Tuple[List[str], Dict[str, object
         "root_count": len(roots),
     }
 
-    lines: List[str] = [title]
-    placed: Set[str] = set()
+    # 每节点后代数（折叠标注用）；visited 防 parentId 环
+    subtree_size: Dict[str, int] = {}
 
-    def walk_children(parent_ids: List[str], prefix: str) -> None:
-        visible = [pid for pid in parent_ids if pid in by_id]
-        for i, nid in enumerate(visible):
-            node = by_id[nid]
-            is_last = i == len(visible) - 1
-            branch = "└── " if is_last else "├── "
-            next_prefix = prefix + ("    " if is_last else "│   ")
-            if nid in placed:
-                lines.append(
-                    f"{prefix}{branch}↪ 已在树中: {_doc_node_label(node)}",
-                )
-                continue
-            placed.add(nid)
-            lines.append(f"{prefix}{branch}{_doc_node_label(node)}")
-            subs = children_of.get(nid, [])
-            if subs:
-                walk_children(subs, next_prefix)
+    def _count_desc(nid: str, seen: Set[str]) -> int:
+        if nid in subtree_size:
+            return subtree_size[nid]
+        if nid in seen:
+            return 0
+        seen.add(nid)
+        total = 0
+        for c in children_of.get(nid, []):
+            total += 1 + _count_desc(c, seen)
+        subtree_size[nid] = total
+        return total
 
-    walk_children(roots, "")
+    for r in roots:
+        _count_desc(r, set())
+
+    def render(depth_limit: Optional[int]) -> Tuple[List[str], int, int]:
+        """按层深上限渲染；返回 (lines, folded_descendants, max_seen_depth)。"""
+        lines: List[str] = [title]
+        placed: Set[str] = set()
+        folded = 0
+        max_seen = 0
+
+        def walk_children(parent_ids: List[str], prefix: str, d: int) -> None:
+            nonlocal folded, max_seen
+            max_seen = max(max_seen, d)
+            visible = [pid for pid in parent_ids if pid in by_id]
+            for i, nid in enumerate(visible):
+                node = by_id[nid]
+                is_last = i == len(visible) - 1
+                branch = "└── " if is_last else "├── "
+                next_prefix = prefix + ("    " if is_last else "│   ")
+                if nid in placed:
+                    lines.append(
+                        f"{prefix}{branch}↪ 已在树中: {_doc_node_label(node)}",
+                    )
+                    continue
+                placed.add(nid)
+                subs = children_of.get(nid, [])
+                if subs and depth_limit is not None and d >= depth_limit:
+                    n_desc = subtree_size.get(nid) or len(subs)
+                    folded += n_desc
+                    lines.append(
+                        f"{prefix}{branch}{_doc_node_label(node)}"
+                        f' (+{n_desc} 子节点已折叠, 传 root_id="{nid}" 展开)'
+                    )
+                    continue
+                lines.append(f"{prefix}{branch}{_doc_node_label(node)}")
+                if subs:
+                    walk_children(subs, next_prefix, d + 1)
+
+        walk_children(roots, "", 0)
+        return lines, folded, max_seen
+
+    def _text_len(ls: List[str]) -> int:
+        return sum(len(l) + 1 for l in ls)
+
+    applied_depth: Optional[int] = None
+    if max_depth is not None:
+        lines, folded, _ = render(max(0, int(max_depth)))
+        applied_depth = max(0, int(max_depth))
+    else:
+        lines, folded, max_seen = render(None)
+        if char_budget is not None and _text_len(lines) > char_budget:
+            for d in range(max(max_seen - 1, 0), -1, -1):
+                lines, folded, _ = render(d)
+                applied_depth = d
+                if _text_len(lines) <= char_budget:
+                    break
+
+    clipped = 0
+    if char_budget is not None and _text_len(lines) > char_budget:
+        # 连第 0 层都放不下（根特别多）：按行截尾，永远保住开头层级
+        kept: List[str] = []
+        used = 0
+        for l in lines:
+            if used + len(l) + 1 > char_budget - 120:  # 给尾注留空间
+                break
+            kept.append(l)
+            used += len(l) + 1
+        clipped = len(lines) - len(kept)
+        kept.append(f"… 另有 {clipped} 行未显示（传 root_id 查看特定子树，或用 doc_search 按标题搜索）")
+        lines = kept
+
+    meta["applied_depth"] = applied_depth
+    meta["folded_descendants"] = folded if (max_depth is not None or applied_depth is not None) else 0
+    meta["clipped_lines"] = clipped
     return lines, meta
 
 # 工具定义（litellm 风格）
@@ -222,8 +301,43 @@ TOOL_DOC_GET_TREE = {
                     "type": "string",
                     "description": "可选。若提供，只返回以该节点为根的子树（仍输出树状文本）。",
                 },
+                "depth": {
+                    "type": "integer",
+                    "description": "可选。只展开到第 N 层（根=第 0 层；depth=1 即根+直接子节点）。更深子树折叠为「(+N 子节点已折叠, 传 root_id 展开)」单行。省略时返回全部层级；树过大时服务端会自动收层级并在 message 说明。",
+                },
             },
             "required": [],
+        },
+    },
+}
+
+TOOL_DOC_SEARCH = {
+    "type": "function",
+    "function": {
+        "name": "doc_search",
+        "description": "在 FlowDoc 文档树中按**标题**搜索节点，返回命中节点的类型、标题、完整 id、树内路径与更新时间——用户 @ 提及某文档但你不知道其 id 时**首选本工具**（query 直接用提及的标题片段），不必翻整棵树。多词 query 按空格拆词 AND 匹配（大小写不敏感）。mode=content（搜正文）暂未支持：FlowDoc 服务端无全文索引，请先按标题定位再 doc_read。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "搜索关键词；整串子串命中优先，其次按空格拆词全部命中（AND）。",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["title", "content", "both"],
+                    "description": "搜索范围；默认 title。content/both 中的正文搜索暂未支持（会在结果中说明并回落 title）。",
+                },
+                "root_id": {
+                    "type": "string",
+                    "description": "可选。只在该节点的子树内搜索。",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "最多返回条数，默认 20。",
+                },
+            },
+            "required": ["query"],
         },
     },
 }
@@ -553,50 +667,190 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
 }
 
 
+def _filter_flat_to_subtree(flat: List[dict], root_id: str) -> Optional[List[dict]]:
+    """把扁平节点表过滤为以 root_id 为根的子树；root_id 不存在返回 None。
+    子边取 children 数组与 parentId 反向边的并集（与 build_doc_tree_lines 的 parentId 口径对齐）。"""
+    rid = str(root_id).strip()
+    by_id = {str(n["id"]): n for n in flat if isinstance(n, dict) and n.get("id") is not None}
+    if rid not in by_id:
+        return None
+    children_of: Dict[str, Set[str]] = defaultdict(set)
+    for nid, n in by_id.items():
+        for c in n.get("children") or []:
+            children_of[nid].add(str(c))
+        p = n.get("parentId")
+        if p not in (None, ""):
+            children_of[str(p)].add(nid)
+    ids: Set[str] = {rid}
+    frontier = list(children_of.get(rid, ()))
+    while frontier:
+        ns = str(frontier.pop())
+        if ns in ids:
+            continue
+        ids.add(ns)
+        frontier.extend(children_of.get(ns, ()))
+    return [n for n in flat if isinstance(n, dict) and str(n.get("id")) in ids]
+
+
+# tree 文本预算：给 message/meta/JSON 包装留余量，保证最终结果稳过 truncate_tool_output
+_DOC_TREE_TEXT_BUDGET = MAX_TOOL_OUTPUT_LENGTH - 2500
+
+
 async def doc_get_tree_handler(
     root_id: Optional[str] = None,
+    depth: Optional[int] = None,
     *,
     base_url: str,
     auth_header: str,
 ) -> dict:
-    """获取文档树，返回树状文本（供模型阅读）；若 root_id 提供则只返回子树。"""
+    """获取文档树，返回树状文本（供模型阅读）。root_id 只返回子树；depth 限制展开层级。
+    树过大时自动收层级折叠而不是整树丢弃（历史事故：271 节点超预算 7% → 模型一个节点都看不到）。"""
     flat = await get_tree(base_url, auth_header)
     if root_id:
-        rid = str(root_id).strip()
-        by_id = {str(n["id"]): n for n in flat if isinstance(n, dict) and n.get("id") is not None}
-        if rid not in by_id:
-            return {"success": False, "error": f"root_id {root_id} 不在树中"}
-        root = by_id[rid]
-        ids: Set[str] = {rid}
-        frontier = list(root.get("children") or [])
-        while frontier:
-            nid = frontier.pop()
-            ns = str(nid)
-            if ns in ids:
-                continue
-            ids.add(ns)
-            node = by_id.get(ns)
-            if node and node.get("children"):
-                frontier.extend(node["children"])
-        flat = [n for n in flat if isinstance(n, dict) and str(n.get("id")) in ids]
+        sub = _filter_flat_to_subtree(flat, root_id)
+        if sub is None:
+            return {
+                "success": False,
+                "error": f"root_id {root_id} 不在树中（注意 root_id 须是节点 id 而非标题；按标题找节点请用 doc_search）",
+            }
+        flat = sub
 
     if not isinstance(flat, list):
         flat = []
 
-    tree_lines, meta = build_doc_tree_lines(flat)
+    depth_int: Optional[int] = None
+    if depth is not None:
+        try:
+            depth_int = max(0, int(depth))
+        except (TypeError, ValueError):
+            depth_int = None
+
+    tree_lines, meta = build_doc_tree_lines(
+        flat,
+        max_depth=depth_int,
+        char_budget=None if depth_int is not None else _DOC_TREE_TEXT_BUDGET,
+    )
     tree_text = "\n".join(tree_lines)
+    message = (
+        f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
+        "括号内为完整节点 id（可直接用于 doc_read、doc_create_from_md、doc_create_folder、doc_create_subdoc、doc_manage_subdoc、"
+        "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、doc_write_as_md、doc_edit_as_md、doc_delete、doc_move、parent_id）。"
+        "**重要**：doc_create_from_md / doc_move 的 parent_id 不限于文件夹——文档类节点（document/transcription/webpage/paper）也可以直接作为父节点，新文档将在侧栏树中以缩进子项形式显示；只有 doc_create_folder 的 parent 必须是文件夹。"
+    )
+    _fold = meta.get("folded_descendants") or 0
+    if depth_int is None and meta.get("applied_depth") is not None:
+        message += (
+            f"（树过大，已自动只展开到第 {meta['applied_depth']} 层，+{_fold} 个更深节点折叠；"
+            '折叠行标注了各自的 root_id——传 root_id 展开对应子树，或用 doc_search 按标题搜索）'
+        )
+    elif depth_int is not None and _fold:
+        message += f"（depth={depth_int}，+{_fold} 个更深节点已折叠，折叠行标注了展开用的 root_id）"
+    if meta.get("clipped_lines"):
+        message += f"（根层节点过多，另有 {meta['clipped_lines']} 行被截尾）"
     result = {
         "success": True,
         "tree": tree_text,
         "meta": meta,
-            "message": (
-            f"共 {meta['node_count']} 个节点，{meta['root_count']} 个根；"
-            "括号内为完整节点 id（可直接用于 doc_read、doc_create_from_md、doc_create_folder、doc_create_subdoc、doc_manage_subdoc、"
-            "doc_paper_create_note_subdoc、doc_paper_create_exp_subdoc、doc_write_as_md、doc_edit_as_md、doc_delete、doc_move、parent_id）。"
-            "**重要**：doc_create_from_md / doc_move 的 parent_id 不限于文件夹——文档类节点（document/transcription/webpage/paper）也可以直接作为父节点，新文档将在侧栏树中以缩进子项形式显示；只有 doc_create_folder 的 parent 必须是文件夹。"
-        ),
+        "message": message,
     }
     return truncate_tool_output(result)
+
+
+async def doc_search_handler(
+    query: str,
+    mode: str = "title",
+    root_id: Optional[str] = None,
+    max_results: int = 20,
+    *,
+    base_url: str,
+    auth_header: str,
+) -> dict:
+    """按标题在文档树中搜索节点。整串子串命中优先，其次空格拆词 AND 命中；大小写不敏感。
+    mode=content 暂不支持（FlowDoc 服务端无全文索引），content/both 会说明并回落 title。"""
+    q = str(query or "").strip()
+    if not q:
+        return {"success": False, "error": "query 不能为空"}
+    mode_s = str(mode or "title").strip().lower() or "title"
+    if mode_s not in ("title", "content", "both"):
+        return {"success": False, "error": f"mode 必须是 title/content/both，收到 {mode!r}"}
+    try:
+        limit = max(1, min(int(max_results), 100))
+    except (TypeError, ValueError):
+        limit = 20
+
+    flat = await get_tree(base_url, auth_header)
+    if root_id:
+        sub = _filter_flat_to_subtree(flat, root_id)
+        if sub is None:
+            return {"success": False, "error": f"root_id {root_id} 不在树中"}
+        flat = sub
+    if not isinstance(flat, list):
+        flat = []
+
+    by_id = {str(n["id"]): n for n in flat if isinstance(n, dict) and n.get("id") is not None}
+
+    def _path_of(nid: str) -> str:
+        parts: List[str] = []
+        seen: Set[str] = set()
+        cur = by_id.get(nid)
+        while cur is not None:
+            cid = str(cur.get("id"))
+            if cid in seen:
+                break
+            seen.add(cid)
+            parts.append(_sanitize_one_line(cur.get("name") or "(未命名)", max_len=40))
+            p = cur.get("parentId")
+            cur = by_id.get(str(p)) if p not in (None, "") else None
+        return " / ".join(reversed(parts))
+
+    q_lower = q.lower()
+    terms = [t for t in q_lower.split() if t]
+    exact_hits: List[dict] = []
+    term_hits: List[dict] = []
+    for n in by_id.values():
+        name = str(n.get("name") or "")
+        nl = name.lower()
+        if q_lower in nl:
+            exact_hits.append(n)
+        elif len(terms) > 1 and all(t in nl for t in terms):
+            term_hits.append(n)
+
+    def _upd_key(n: dict):
+        u = n.get("updatedAt")
+        return u if isinstance(u, (int, float)) else 0
+
+    exact_hits.sort(key=_upd_key, reverse=True)
+    term_hits.sort(key=_upd_key, reverse=True)
+    ranked = (exact_hits + term_hits)[:limit]
+    total = len(exact_hits) + len(term_hits)
+
+    results = [
+        {
+            "id": str(n.get("id")),
+            "type": str(n.get("type") or "node"),
+            "label": _doc_node_label(n),
+            "path": _path_of(str(n.get("id"))),
+        }
+        for n in ranked
+    ]
+    message = f"标题命中 {total} 个节点" + (f"（返回前 {limit} 个）" if total > limit else "") + "。"
+    if not results:
+        message = (
+            "标题无命中。可换更短的关键词重试（多词按 AND 匹配），或 doc_get_tree 浏览层级。"
+        )
+    if mode_s in ("content", "both"):
+        message += "（正文搜索暂未支持：FlowDoc 服务端无全文索引；请按标题定位后用 doc_read 查看正文。）"
+        if mode_s == "content":
+            message += "本次已按 title 模式执行。"
+    out = {
+        "success": True,
+        "query": q,
+        "mode": mode_s,
+        "results": results,
+        "total_matched": total,
+        "message": message,
+    }
+    return truncate_tool_output(out)
 
 
 async def doc_create_from_md_handler(
