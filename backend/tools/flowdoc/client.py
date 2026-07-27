@@ -48,6 +48,39 @@ async def get_item(base_url: str, auth_header: str, item_id: str) -> dict:
         return item
 
 
+async def search_docs_api(
+    base_url: str,
+    auth_header: str,
+    *,
+    q: str,
+    mode: str = "both",
+    root_id: Optional[str] = None,
+    max_results: int = 20,
+) -> dict:
+    """调 FlowDoc 服务端 GET /api/search（标题+正文全文，权限口径同 /api/tree/tree）。
+    返回 dict 并附 _status；非 2xx 不抛（由调用方决定回落本地标题搜索）。"""
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    params: dict = {"q": q, "mode": mode, "max_results": max_results}
+    if root_id:
+        params["root_id"] = root_id
+    async with httpx.AsyncClient(trust_env=False) as client:
+        r = await client.get(
+            f"{base_url.rstrip('/')}/api/search",
+            params=params,
+            headers=_headers(auth_header),
+            timeout=60.0,
+        )
+        try:
+            data = r.json()
+        except Exception:
+            data = {"ok": False, "error": f"non-json response: {r.text[:200]}"}
+        if not isinstance(data, dict):
+            data = {"ok": False, "error": "unexpected response shape"}
+        data["_status"] = r.status_code
+        return data
+
+
 async def get_tree(base_url: str, auth_header: str) -> list:
     """获取当前用户的完整文档树（扁平）。"""
     if not base_url:
