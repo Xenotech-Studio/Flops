@@ -159,6 +159,7 @@ from helpers.flowdoc_gate import (  # noqa: E402
     _get_flowdoc_config,
     _flowdoc_mark_read_ok,
     _flowdoc_clear_read_ok,
+    _flowdoc_last_read_hash,
     _flowdoc_require_recent_read,
     _flowdoc_coerce_write_to_read_if_gate_blocked,
     _extract_doc_id_from_partial_json,
@@ -4586,7 +4587,11 @@ async def _u_doc_read(arguments, ctx):
         and result.get("success")
         and isinstance(result.get("markdown"), str)
     ):
-        _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
+        _ch = result.get("content_hash")
+        _flowdoc_mark_read_ok(
+            ctx.user_id, ctx.conversation_id, doc_id,
+            content_hash=_ch if isinstance(_ch, str) else None,
+        )
     return result
 
 
@@ -4633,6 +4638,8 @@ async def _u_doc_edit_as_md(arguments, ctx):
         "replace_all": replace_all_ed,
         "base_url": base_url,
         "auth_header": auth_header,
+        # read→edit 窗口外部改写预警：对比最近一次 doc_read 的正文指纹（无记录则 None 跳过）
+        "expected_content_hash": _flowdoc_last_read_hash(ctx.user_id, ctx.conversation_id, doc_id),
     }
     if spec["mode"] == "exact":
         handler_kwargs["old_string"] = spec["old_string"]

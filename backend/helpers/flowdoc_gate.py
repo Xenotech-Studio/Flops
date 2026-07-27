@@ -71,20 +71,44 @@ def _flowdoc_read_gate_key(user_id: str, conversation_id: str, doc_id: str) -> s
     return f"flowdoc_read_gate:{user_id}:{conversation_id or ''}:{str(doc_id or '').strip()}"
 
 
-def _flowdoc_mark_read_ok(user_id: str, conversation_id: str, doc_id: str) -> None:
+def _flowdoc_mark_read_ok(
+    user_id: str, conversation_id: str, doc_id: str, content_hash: Optional[str] = None
+) -> None:
+    """打「本对话已读过该 doc」标。content_hash 非空时把正文指纹存进 gate 值
+    （doc_read 成功路径），编辑时对比可发现 read→edit 窗口内的外部改写；
+    写类工具成功后仍传 None（值回落 "1"）——写回经 FlowDoc round-trip 可能被
+    归一化，无法预知下次导出的指纹，存了反而每次连续编辑都误报 stale。"""
     if not app_state.redis_client_user:
         return
     did = str(doc_id or "").strip()
     if not did:
         return
+    value = content_hash if isinstance(content_hash, str) and content_hash else "1"
     try:
         app_state.redis_client_user.set(
             _flowdoc_read_gate_key(user_id, conversation_id, did),
-            "1",
+            value,
             ex=_FLOWDOC_READ_GATE_TTL_SEC,
         )
     except Exception:
         pass
+
+
+def _flowdoc_last_read_hash(user_id: str, conversation_id: str, doc_id: str) -> Optional[str]:
+    """取本对话对该 doc 最近一次 doc_read 的正文指纹；无记录或值为旧式 "1"（不含指纹）时返回 None。"""
+    if not app_state.redis_client_user:
+        return None
+    did = str(doc_id or "").strip()
+    if not did:
+        return None
+    try:
+        raw = app_state.redis_client_user.get(_flowdoc_read_gate_key(user_id, conversation_id, did))
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    val = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return val if val and val != "1" else None
 
 
 def _flowdoc_clear_read_ok(user_id: str, conversation_id: str, doc_id: str) -> None:
@@ -161,7 +185,11 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     if not isinstance(read_res, dict):
         read_res = {"success": False, "error": str(read_res)}
     if read_res.get("success"):
-        _flowdoc_mark_read_ok(user_id, conversation_id, doc_id)
+        _ch = read_res.get("content_hash")
+        _flowdoc_mark_read_ok(
+            user_id, conversation_id, doc_id,
+            content_hash=_ch if isinstance(_ch, str) else None,
+        )
     syn_args = json.dumps({"doc_id": doc_id}, ensure_ascii=False)
     if slot_index < 0 or slot_index >= len(tool_calls_dict):
         return False, None
