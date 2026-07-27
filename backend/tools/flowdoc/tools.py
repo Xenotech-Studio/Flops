@@ -9,6 +9,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
+import difflib
+import hashlib
 import os
 import re
 import uuid
@@ -1204,7 +1206,101 @@ async def doc_read_handler(
             ),
         }
     access_token = _extract_access_token(auth_header)
-    return await crawl_export_doc(base_url, doc_id, access_token, timeout_ms=timeout_ms, headless=headless)
+    result = await crawl_export_doc(base_url, doc_id, access_token, timeout_ms=timeout_ms, headless=headless)
+    if isinstance(result, dict) and result.get("success") and isinstance(result.get("markdown"), str):
+        # 独立 JSON 字段、置于 markdown 之后（dict 保序）：让指纹与提醒成为模型
+        # 拼下一个编辑参数前最后读到的内容，不污染正文本身。
+        result["content_hash"] = _markdown_content_hash(result["markdown"])
+        result["reminder"] = _DOC_READ_EDIT_REMINDER
+    return result
+
+
+# doc_read 成功返回里紧跟 markdown 的编辑提醒：静态 description/包 system_prompt 里的同款
+# 告诫已被实测证明压不过上下文里旧正文的多次重复（stale anchor 事故），提示必须出现在
+# 「拼下一个编辑参数前最后读到的位置」= 工具返回本身。独立 JSON 字段，绝不混入 markdown。
+_DOC_READ_EDIT_REMINDER = "请基于本次读取的完整内容来编辑，不要凭借印象或历史记忆"
+
+# 文档被他端改写后（read → 外部修改 → edit）的预警文案；成功路径也要报。
+_DOC_STALE_WARNING = "文档自你最近一次读取后已被外部修改"
+
+
+def _markdown_content_hash(markdown: str) -> str:
+    """文档正文指纹（sha256 前 16 hex）。doc_read 返回给模型，read-gate 里记
+    「最近一次读到的版本」，编辑时对比即可发现 read→edit 窗口内的外部改写。"""
+    return hashlib.sha256((markdown or "").encode("utf-8")).hexdigest()[:16]
+
+
+_CLOSEST_MATCH_MAX_DOC_CHARS = 500_000  # 超大文档跳过相似度扫描，避免把事件循环钉死在失败路径上
+_CLOSEST_MATCH_MAX_NEEDLE_CHARS = 2000  # 比较只取 old_string 前段，够定位锚点即可
+_CLOSEST_MATCH_MAX_WINDOWS = 4000  # 滑窗数量上限：行数多时按步长抽样
+_CLOSEST_MATCH_MIN_RATIO = 0.5
+
+
+def _closest_match_in_document(haystack: str, needle: str) -> Optional[Tuple[str, float]]:
+    """在 haystack 中找与 needle 最相似的连续片段（按行滑窗 + SequenceMatcher）。
+
+    返回 (片段, 相似度) 或 None（文档过大 / 完全不相似）。片段是 haystack 的连续
+    切片，逐字符原文，绝不做任何归一化或转义——供模型直接用作新的 old_string 锚。
+    """
+    if not haystack or not needle:
+        return None
+    if len(haystack) > _CLOSEST_MATCH_MAX_DOC_CHARS:
+        return None
+    needle_cmp = needle[:_CLOSEST_MATCH_MAX_NEEDLE_CHARS]
+    target_len = max(len(needle_cmp), 1)
+    starts = [0]
+    for i, ch in enumerate(haystack):
+        if ch == "\n":
+            starts.append(i + 1)
+    step = max(1, len(starts) // _CLOSEST_MATCH_MAX_WINDOWS)
+    sm = difflib.SequenceMatcher(autojunk=False)
+    sm.set_seq2(needle_cmp)
+    best_ratio = 0.0
+    best_span: Optional[Tuple[int, int]] = None
+    for si in range(0, len(starts), step):
+        start = starts[si]
+        end = min(len(haystack), start + target_len)
+        nl = haystack.find("\n", end)
+        end = len(haystack) if nl < 0 else nl  # 窗口延伸到行末，保持片段行完整
+        window = haystack[start:end]
+        if not window:
+            continue
+        sm.set_seq1(window)
+        if sm.real_quick_ratio() <= best_ratio or sm.quick_ratio() <= best_ratio:
+            continue
+        r = sm.ratio()
+        if r > best_ratio:
+            best_ratio = r
+            best_span = (start, end)
+    if best_span is None or best_ratio < _CLOSEST_MATCH_MIN_RATIO:
+        return None
+    return haystack[best_span[0] : best_span[1]], best_ratio
+
+
+def _augment_exact_not_found_error(out: dict, haystack: str, old_string: str) -> dict:
+    """exact 模式 old_string 定位失败时，把「当前正文里最相似的片段 + 行动指引」并进
+    错误结果——失败此刻 handler 手里就是最新全文，直接喂回省掉一轮 doc_read。"""
+    if haystack.count(old_string) > 1:
+        # 定位失败的真实原因是多处匹配而非内容消失，closest_match 只会误导
+        out["hint"] = (
+            "old_string 在当前正文中出现多于一次。请加长片段使其全文唯一，"
+            "或改用 replace_all=true / 锚点模式（prefix + suffix）。"
+        )
+        return out
+    m = _closest_match_in_document(haystack, old_string)
+    if m is not None:
+        out["closest_match"] = m[0]
+        out["similarity"] = round(m[1], 3)
+        out["hint"] = (
+            "文档可能已被他端修改，closest_match 是当前最新正文中与你的 old_string "
+            "最相似的片段（逐字符原文）。请以它为锚重试；若需更大范围上下文再 doc_read。"
+        )
+    else:
+        out["hint"] = (
+            "old_string 在当前正文中找不到相近内容——对应段落可能已被删除或整段改写。"
+            "请重新 doc_read 获取最新全文后换锚重试。"
+        )
+    return out
 
 
 def _parse_edit_spec_from_payload(
@@ -1324,10 +1420,15 @@ async def doc_edit_as_md_handler(
     replace_all: bool = False,
     export_timeout_ms: int = 30000,
     import_timeout_ms: int = 45000,
+    expected_content_hash: Optional[str] = None,
 ) -> dict:
     """
     导出 Markdown → 按 spec（old_string 精确 / prefix+suffix 锚点）唯一定位 → 整篇写回。
     两种模式互斥；anchor 模式下匹配区间含两端。默认要求唯一匹配。
+
+    expected_content_hash：调用方（adapter）从 read-gate 取的「最近一次 doc_read 的正文指纹」；
+    与本次导出的实际指纹不一致说明 read→edit 窗口内文档被他端改写，结果里附 warnings 预警
+    （成功路径也附——旧锚碰巧还在时编辑会静默写在过时认知上，这正是要暴露的病）。
     """
     spec, spec_err = _parse_edit_spec_from_payload(
         {
@@ -1350,10 +1451,16 @@ async def doc_edit_as_md_handler(
     content = exported.get("markdown")
     if not isinstance(content, str):
         return {"success": False, "error": "导出结果缺少 markdown 字段"}
+    stale = bool(expected_content_hash) and expected_content_hash != _markdown_content_hash(content)
 
     ranges, resolve_err, advisory = _resolve_edit_spec_in_document(content, spec, replace_all=replace_all)
     if ranges is None:
-        return {"success": False, "error": resolve_err}
+        out = {"success": False, "error": resolve_err}
+        if spec["mode"] == "exact":
+            _augment_exact_not_found_error(out, content, spec["old_string"])
+        if stale:
+            out["warnings"] = [_DOC_STALE_WARNING]
+        return out
 
     matched_olds = [content[s:e] for s, e in ranges]
     if all(m == spec["new_string"] for m in matched_olds):
@@ -1403,8 +1510,9 @@ async def doc_edit_as_md_handler(
     if isinstance(sid, str) and sid:
         out["snapshot_id"] = sid
     out["change_digest"] = _markdown_change_digest(content, actual_old, spec["new_string"])
-    if advisory:
-        out["warnings"] = [advisory]
+    _warns = [w for w in ([_DOC_STALE_WARNING] if stale else []) + ([advisory] if advisory else []) if w]
+    if _warns:
+        out["warnings"] = _warns
     return out
 
 
@@ -1416,8 +1524,10 @@ async def doc_patch_as_md_handler(
     auth_header: str,
     export_timeout_ms: int = 30000,
     import_timeout_ms: int = 45000,
+    expected_content_hash: Optional[str] = None,
 ) -> dict:
-    """导出一次，在内存中按顺序应用多处 replace(..., 1)，再整篇写回；任一步失败则不写回。"""
+    """导出一次，在内存中按顺序应用多处 replace(..., 1)，再整篇写回；任一步失败则不写回。
+    expected_content_hash 语义同 doc_edit_as_md_handler（read→edit 窗口外部改写预警）。"""
     if not isinstance(edits, list) or len(edits) == 0:
         return {"success": False, "error": "edits must be a non-empty array"}
     access_token = _extract_access_token(auth_header)
@@ -1429,10 +1539,11 @@ async def doc_patch_as_md_handler(
     content = exported.get("markdown")
     if not isinstance(content, str):
         return {"success": False, "error": "导出结果缺少 markdown 字段"}
+    stale = bool(expected_content_hash) and expected_content_hash != _markdown_content_hash(content)
     current = content
     applied_new_strings: List[str] = []
     change_digests: List[dict] = []
-    warnings: List[str] = []
+    warnings: List[str] = [_DOC_STALE_WARNING] if stale else []
     for i, ed in enumerate(edits):
         if not isinstance(ed, dict):
             return {"success": False, "error": f"edits[{i}] must be an object"}
@@ -1444,7 +1555,12 @@ async def doc_patch_as_md_handler(
         replace_all_i = _parse_replace_all_flag(ed.get("replace_all"))
         ranges, r_err, advisory_i = _resolve_edit_spec_in_document(current, spec, replace_all=replace_all_i)
         if ranges is None:
-            return {"success": False, "error": f"edits[{i}]: {r_err}"}
+            out_err = {"success": False, "error": f"edits[{i}]: {r_err}"}
+            if spec["mode"] == "exact":
+                _augment_exact_not_found_error(out_err, current, spec["old_string"])
+            if stale:
+                out_err["warnings"] = [_DOC_STALE_WARNING]
+            return out_err
         if advisory_i:
             warnings.append(f"edits[{i}]: {advisory_i}")
         matched_olds = [current[s:e] for s, e in ranges]
