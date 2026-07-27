@@ -23,6 +23,7 @@ from tools.flowdoc.client import (
     get_item,
     get_tree,
     move_item,
+    search_docs_api,
     promote_subdoc_to_tree,
     update_tree_item,
 )
@@ -315,7 +316,7 @@ TOOL_DOC_SEARCH = {
     "type": "function",
     "function": {
         "name": "doc_search",
-        "description": "在 FlowDoc 文档树中按**标题**搜索节点，返回命中节点的类型、标题、完整 id、树内路径与更新时间——用户 @ 提及某文档但你不知道其 id 时**首选本工具**（query 直接用提及的标题片段），不必翻整棵树。多词 query 按空格拆词 AND 匹配（大小写不敏感）。mode=content（搜正文）暂未支持：FlowDoc 服务端无全文索引，请先按标题定位再 doc_read。",
+        "description": "在 FlowDoc 中搜索文档：**标题 + 正文全文**（服务端在 Yjs 快照上匹配正文，正文命中带上下文片段 snippet）。返回命中节点的类型、标题、完整 id、树内路径——用户 @ 提及某文档但你不知道其 id、或只记得内容片段时**首选本工具**，不必翻整棵树。多词 query 按空格拆词 AND 匹配（大小写不敏感），整串子串命中排前。正文搜索只覆盖普通文档（paper/转写/网页/多维表格只搜标题）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -326,7 +327,7 @@ TOOL_DOC_SEARCH = {
                 "mode": {
                     "type": "string",
                     "enum": ["title", "content", "both"],
-                    "description": "搜索范围；默认 title。content/both 中的正文搜索暂未支持（会在结果中说明并回落 title）。",
+                    "description": "搜索范围；默认 both（标题+正文）。只想按名字定位时用 title 更快。",
                 },
                 "root_id": {
                     "type": "string",
@@ -758,26 +759,82 @@ async def doc_get_tree_handler(
 
 async def doc_search_handler(
     query: str,
-    mode: str = "title",
+    mode: str = "both",
     root_id: Optional[str] = None,
     max_results: int = 20,
     *,
     base_url: str,
     auth_header: str,
 ) -> dict:
-    """按标题在文档树中搜索节点。整串子串命中优先，其次空格拆词 AND 命中；大小写不敏感。
-    mode=content 暂不支持（FlowDoc 服务端无全文索引），content/both 会说明并回落 title。"""
+    """文档搜索：优先代理 FlowDoc 服务端 /api/search（标题+正文全文，服务端解码 Yjs
+    快照匹配正文并带命中片段）；服务端不可用（旧版/网络故障）时回落本地标题搜索。
+    匹配语义两侧一致：整串子串命中优先，其次空格拆词 AND；大小写不敏感。"""
     q = str(query or "").strip()
     if not q:
         return {"success": False, "error": "query 不能为空"}
-    mode_s = str(mode or "title").strip().lower() or "title"
+    mode_s = str(mode or "both").strip().lower() or "both"
     if mode_s not in ("title", "content", "both"):
         return {"success": False, "error": f"mode 必须是 title/content/both，收到 {mode!r}"}
     try:
-        limit = max(1, min(int(max_results), 100))
+        limit = max(1, min(int(max_results), 50))
     except (TypeError, ValueError):
         limit = 20
 
+    # ---- 首选：FlowDoc 服务端搜索 ----
+    api_err: Optional[str] = None
+    try:
+        api = await search_docs_api(
+            base_url, auth_header, q=q, mode=mode_s, root_id=root_id, max_results=limit
+        )
+    except Exception as e:
+        api = None
+        api_err = repr(e)
+    if isinstance(api, dict) and api.get("ok"):
+        results = []
+        n_title = n_content = 0
+        for e in api.get("results") or []:
+            matched = e.get("matched") or []
+            if "title" in matched:
+                n_title += 1
+            if "content" in matched:
+                n_content += 1
+            entry = {
+                "id": e.get("id"),
+                "type": e.get("type"),
+                "label": _doc_node_label(
+                    {"id": e.get("id"), "type": e.get("type"), "name": e.get("name"),
+                     "updatedAt": e.get("updatedAt")}
+                ),
+                "path": e.get("path"),
+                "matched": matched,
+            }
+            if e.get("snippet"):
+                entry["snippet"] = e["snippet"]
+            results.append(entry)
+        total = api.get("total_matched") or len(results)
+        scanned = api.get("content_docs_scanned")
+        message = f"命中 {total} 个节点（标题命中 {n_title}、正文命中 {n_content}"
+        if isinstance(scanned, int) and mode_s in ("content", "both"):
+            message += f"；正文扫描 {scanned} 篇"
+        message += "）。"
+        if total > limit:
+            message += f"仅返回前 {limit} 个。"
+        if not results:
+            message = "无命中。可换更短的关键词重试（多词按 AND 匹配），或 doc_get_tree 浏览层级。"
+        return truncate_tool_output({
+            "success": True,
+            "query": q,
+            "mode": mode_s,
+            "results": results,
+            "total_matched": total,
+            "message": message,
+        })
+    if isinstance(api, dict) and api.get("_status") == 404 and "root_id" in str(api.get("error") or ""):
+        return {"success": False, "error": f"root_id {root_id} 不在树中"}
+    if api_err is None and isinstance(api, dict):
+        api_err = str(api.get("error") or f"http {api.get('_status')}")
+
+    # ---- 回落：本地标题搜索（旧版 FlowDoc 服务端无 /api/search 时仍可用） ----
     flat = await get_tree(base_url, auth_header)
     if root_id:
         sub = _filter_flat_to_subtree(flat, root_id)
@@ -838,10 +895,10 @@ async def doc_search_handler(
         message = (
             "标题无命中。可换更短的关键词重试（多词按 AND 匹配），或 doc_get_tree 浏览层级。"
         )
+    message += "（FlowDoc 服务端搜索暂不可用，本次已回落为本地标题搜索"
     if mode_s in ("content", "both"):
-        message += "（正文搜索暂未支持：FlowDoc 服务端无全文索引；请按标题定位后用 doc_read 查看正文。）"
-        if mode_s == "content":
-            message += "本次已按 title 模式执行。"
+        message += "，正文未搜索"
+    message += "。）"
     out = {
         "success": True,
         "query": q,
@@ -849,7 +906,10 @@ async def doc_search_handler(
         "results": results,
         "total_matched": total,
         "message": message,
+        "fallback": "local_title",
     }
+    if api_err:
+        out["server_search_error"] = api_err[:200]
     return truncate_tool_output(out)
 
 
