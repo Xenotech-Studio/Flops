@@ -2993,7 +2993,20 @@ class FlopsRunner(Runner):
             #      内核 loop 直接追加一步带引导重发（prefill 续写 / system 提示）。
             if self.arm_reply_rescue():
                 return True
+            _rescued = self.reply_rescue
             self.absorb_reply_rescue()
+            if _rescued is not None and _rescued.get("applied") and not self.tool_calls:
+                # absorb 的产出（提升的正文 / prefill 拼回的开头 / 合并的思考）
+                # 没经过流式通道 —— 每步累积器必须跟上，否则 _finish_run 的
+                # 重落位（drop_kernel_appended_tail + land_final）会用流式累积
+                # 的空正文把提升结果擦掉（2026-07-27 conv c2183859 真踩过）。
+                if not (self.assistant_message or "") and (self.assistant_text or ""):
+                    # 提升出来的正文在线端没收到过任何 token，补一帧完整 content
+                    # delta 让直播中的前端立刻显示（prefill 拼回开头的场景不补 ——
+                    # 缺的字在最前面，尾部补帧会错序，交给收尾 revision 对齐）。
+                    await self.emit(_ev.TextDelta(self.assistant_text))
+                self.assistant_message = self.assistant_text or ""
+                self.reasoning_message_content = self.reasoning_text or ""
             # 2) 落 assistant 轮（build_reply 覆写；None → 内核兜底形态）
             assistant_msg = await self.build_reply(
                 self.assistant_text, self.reasoning_text, self.tool_calls
