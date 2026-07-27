@@ -316,7 +316,7 @@ TOOL_DOC_SEARCH = {
     "type": "function",
     "function": {
         "name": "doc_search",
-        "description": "在 FlowDoc 中搜索文档：**标题 + 正文全文**（服务端在 Yjs 快照上匹配正文，正文命中带上下文片段 snippet）。返回命中节点的类型、标题、完整 id、树内路径——用户 @ 提及某文档但你不知道其 id、或只记得内容片段时**首选本工具**，不必翻整棵树。多词 query 按空格拆词 AND 匹配（大小写不敏感），整串子串命中排前。正文搜索只覆盖普通文档（paper/转写/网页/多维表格只搜标题）。",
+        "description": "搜索文档：标题+正文（正文命中带 snippet），返回 id/标题/类型/树内路径。找不到 doc_id 或只记得内容片段时首选。整串子串命中优先，多词按空格拆词 AND（大小写不敏感）。正文只覆盖普通文档（paper/转写/网页/多维表格只搜标题）。",
         "parameters": {
             "type": "object",
             "properties": {
