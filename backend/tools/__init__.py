@@ -190,6 +190,7 @@ from tools.flowdoc.tools import (
     TOOL_DOC_MOVE,
     TOOL_DOC_PATCH_AS_MD,
     TOOL_DOC_READ,
+    TOOL_DOC_SEARCH,
     TOOL_DOC_UPDATE_META,
     TOOL_DOC_WRITE_AS_MD,
     _parse_edit_spec_from_payload,
@@ -205,6 +206,7 @@ from tools.flowdoc.tools import (
     doc_move_handler,
     doc_patch_as_md_handler,
     doc_read_handler,
+    doc_search_handler,
     doc_update_meta_handler,
     doc_write_as_md_handler,
 )
@@ -456,6 +458,7 @@ def init_tool_registry():
     register_tool("/tools/flowdoc", "doc_move", TOOL_DOC_MOVE, doc_move_handler)
     register_tool("/tools/flowdoc", "doc_update_meta", TOOL_DOC_UPDATE_META, doc_update_meta_handler)
     register_tool("/tools/flowdoc", "doc_read", TOOL_DOC_READ, doc_read_handler)
+    register_tool("/tools/flowdoc", "doc_search", TOOL_DOC_SEARCH, doc_search_handler)
     register_tool("/tools/flowdoc", "doc_write_as_md", TOOL_DOC_WRITE_AS_MD, doc_write_as_md_handler)
     register_tool("/tools/flowdoc", "doc_edit_as_md", TOOL_DOC_EDIT_AS_MD, doc_edit_as_md_handler)
     # doc_patch_as_md 暂时下线给 agent 用：批量替换走的 full-markdown import 路径曾出现「server
