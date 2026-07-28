@@ -3616,9 +3616,12 @@ async def cocoder_search_files(
     """
     在执行端目录树内全文检索（Cocoder 全局搜索专用）。
     body: { "device_id": str, "query": str, "path"?: str,
-            "is_regex"?: bool, "case_sensitive"?: bool, "max_results"?: int }
+            "is_regex"?: bool, "case_sensitive"?: bool, "max_results"?: int,
+            "exclude_dirs"?: [str] }
     透传 local_search_files（执行端 tree_grep 引擎，纯 Python：文本扩展名白名单、
-    默认排除 .git/node_modules 等、200 条 / 单文件 1.5MB / 总超时 10s 三重硬上限）。
+    200 条 / 单文件 1.5MB / 总超时 10s 三重硬上限）。
+    exclude_dirs 不传时执行端用默认排除列表（.git/node_modules 等）；
+    显式传值（含空列表 = 全不排除）完全按传入的算。
     返回: { "ok": True, "files": [{"path", "matches": [{"line","col","text"}]}],
             "total_matches", "truncated", "truncate_reason", ... } | { "ok": False, "error" }
     非法正则也是 200 + ok:false（执行端结构化返回），前端直接展示 error 文案。
@@ -3639,6 +3642,10 @@ async def cocoder_search_files(
     v = body.get("max_results")
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         arguments["max_results"] = int(v)
+    # 显式传了列表（含空列表）才转发；缺省不带字段，执行端用自身默认排除列表。
+    v = body.get("exclude_dirs")
+    if isinstance(v, list):
+        arguments["exclude_dirs"] = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
 
     search_key = (user_id, active_device_id, path)
     task_id = uuid.uuid4().hex
