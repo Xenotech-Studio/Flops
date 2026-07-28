@@ -136,7 +136,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_search_files",
-            "description": "在本地执行端目录树内全文检索（等价 grep -rn，纯 Python 引擎）。默认按**字面量**匹配且大小写不敏感；is_regex=true 时 query 按 Python re 语法解释（非法正则返回 ok:false + error，不会中断会话）。自动跳过 .git/node_modules/__pycache__/.venv/dist/build/release/target 目录、非文本扩展名文件与超 1.5MB 的大文件。最多返回 200 个匹配行、总耗时上限 10 秒；结果 truncated=true 表示被截断，此时应缩小 path 范围或换更精确的关键词再搜。返回 files:[{path(相对起始目录), matches:[{line,col,text}]}] + total_matches/files_scanned。找「某段代码在哪」优先用本工具，别用 local_exec_command 跑 grep。",
+            "description": "在本地执行端目录树内全文检索（等价 grep -rn，纯 Python 引擎）。默认按**字面量**匹配且大小写不敏感；is_regex=true 时 query 按 Python re 语法解释（非法正则返回 ok:false + error，不会中断会话）。默认跳过 .git/node_modules/__pycache__/.venv/dist/build/release/target 等依赖/产物目录（可用 exclude_dirs 覆盖，传 [] 则全不排除）、非文本扩展名文件与超 1.5MB 的大文件。最多返回 200 个匹配行、总耗时上限 10 秒；结果 truncated=true 表示被截断，此时应缩小 path 范围或换更精确的关键词再搜。返回 files:[{path(相对起始目录), matches:[{line,col,text}]}] + total_matches/files_scanned。找「某段代码在哪」优先用本工具，别用 local_exec_command 跑 grep。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -145,7 +145,8 @@ LOCAL_EXECUTOR_TOOLS = [
                     "path": {"type": "string", "description": "可选。起始目录（相对工作区根目录或绝对路径），默认工作区根目录。已知项目位置时尽量传子目录，更快也更少噪音"},
                     "is_regex": {"type": "boolean", "description": "可选，默认 false（字面量匹配）。true 时 query 按 Python re 语法解释"},
                     "case_sensitive": {"type": "boolean", "description": "可选，默认 false（大小写不敏感）"},
-                    "max_results": {"type": "integer", "description": "可选。最多返回的匹配行数，默认与硬上限均为 200"}
+                    "max_results": {"type": "integer", "description": "可选。最多返回的匹配行数，默认与硬上限均为 200"},
+                    "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "可选。要排除的目录名列表（按名字精确剪枝，任意层级生效）。不传用默认排除列表（.git/node_modules 等依赖/产物目录）；显式传值则完全按传入的算，传 [] 表示不排除任何目录"}
                 },
                 "required": ["query"]
             }
