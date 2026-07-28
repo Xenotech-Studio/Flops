@@ -3480,26 +3480,64 @@ def _cocoder_require_online_executor(user_id: str, requested_executor_id: str, t
 
 
 async def _cocoder_run_local_tool(
-    user_id: str, device_id: str, tool_name: str, arguments: Dict[str, Any]
+    user_id: str,
+    device_id: str,
+    tool_name: str,
+    arguments: Dict[str, Any],
+    task_id: Optional[str] = None,
+    cancel_on_disconnect: Optional[Request] = None,
 ) -> Dict[str, Any]:
     """
     在执行端上跑一个 local_* 工具，把结果规范化为 {"ok": True, **result} | {"ok": False, "error"}。
     工具级失败（含执行端 "Unknown local tool"）不 raise —— 以 200 + ok:false 返回，
     前端靠 error 文案区分「工具未部署」vs「真实错误」（cocoderProbeStat 依赖这一点）。
+
+    cancel_on_disconnect：前端 fetch abort → ASGI disconnect，检测到即向执行端下发
+    cancel_tool，让 tree_grep 等支持 stop_event 的工具立即收束——被 abort 的僵尸搜索
+    线程跑满 10s 抢 GIL 会把后续搜索也拖过超时。
     """
-    task_id = uuid.uuid4().hex
+    task_id = task_id or uuid.uuid4().hex
     try:
         timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
-        result = await _send_run_tool_and_wait_stream(
-            user_id=user_id,
-            device_id=device_id,
-            task_id=task_id,
-            tool_name=tool_name,
-            arguments=arguments,
-            stream_sink=None,
-            timeout_seconds=timeout_seconds,
-            conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
+        wait_task = asyncio.ensure_future(
+            _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=device_id,
+                task_id=task_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                stream_sink=None,
+                timeout_seconds=timeout_seconds,
+                conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
+            )
         )
+        if cancel_on_disconnect is None:
+            result = await wait_task
+        else:
+
+            async def _watch_disconnect() -> None:
+                while not await cancel_on_disconnect.is_disconnected():
+                    await asyncio.sleep(0.3)
+
+            watcher = asyncio.ensure_future(_watch_disconnect())
+            try:
+                done, _pending = await asyncio.wait(
+                    {wait_task, watcher}, return_when=asyncio.FIRST_COMPLETED
+                )
+            except asyncio.CancelledError:
+                wait_task.cancel()  # handler 被 cancel 时别把 wait_task 留成孤儿挂到 timeout
+                raise
+            finally:
+                watcher.cancel()
+            if wait_task not in done:
+                wait_task.cancel()
+                await _executor_ws_send_cancel_tool(user_id, device_id, task_id)
+                try:
+                    await wait_task
+                except asyncio.CancelledError:
+                    pass
+                return {"ok": False, "error": "client disconnected"}
+            result = wait_task.result()
     except Exception as e:  # noqa: BLE001
         logger.exception("cocoder %s failed", tool_name)
         return {"ok": False, "error": str(e)}
@@ -3563,9 +3601,16 @@ async def cocoder_list_dirs(
     return {"ok": True, "results": {p: outcomes[i] for i, p in enumerate(paths)}}
 
 
+# Cocoder 搜索单飞：同一 (user, device, path) 根上最多一个在途搜索的 task_id。
+# 新搜索到来先对旧 task 下发 cancel_tool（前端防抖重发时 HTTP abort 与此双保险），
+# 配合 _cocoder_run_local_tool 的 disconnect 检测，根治执行端僵尸搜索抢 GIL。
+_cocoder_search_inflight: Dict[Tuple[str, str, str], str] = {}
+
+
 @app.post("/api/cocoder/search_files")
 async def cocoder_search_files(
     body: dict,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -3594,7 +3639,25 @@ async def cocoder_search_files(
     v = body.get("max_results")
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         arguments["max_results"] = int(v)
-    return await _cocoder_run_local_tool(user_id, active_device_id, "local_search_files", arguments)
+
+    search_key = (user_id, active_device_id, path)
+    task_id = uuid.uuid4().hex
+    old_task_id = _cocoder_search_inflight.get(search_key)
+    if old_task_id:
+        await _executor_ws_send_cancel_tool(user_id, active_device_id, old_task_id)
+    _cocoder_search_inflight[search_key] = task_id
+    try:
+        return await _cocoder_run_local_tool(
+            user_id,
+            active_device_id,
+            "local_search_files",
+            arguments,
+            task_id=task_id,
+            cancel_on_disconnect=request,
+        )
+    finally:
+        if _cocoder_search_inflight.get(search_key) == task_id:
+            _cocoder_search_inflight.pop(search_key, None)
 
 
 @app.post("/api/cocoder/read_file")
