@@ -136,7 +136,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_search_files",
-            "description": "在本地执行端目录树内全文检索（等价 grep -rn，纯 Python 引擎）。默认按**字面量**匹配且大小写不敏感；is_regex=true 时 query 按 Python re 语法解释（非法正则返回 ok:false + error，不会中断会话）。默认跳过 .git/node_modules/__pycache__/.venv/dist/build/release/target 等依赖/产物目录与 package-lock.json/*.min.js 等锁文件/压缩产物（可用 exclude_patterns 覆盖，传 [] 则全不排除）、非文本扩展名文件与超 1.5MB 的大文件。最多返回 200 个匹配行、总耗时上限 10 秒；结果 truncated=true 表示被截断，此时应缩小 path 范围或换更精确的关键词再搜。返回 files:[{path(相对起始目录), matches:[{line,col,text}]}] + total_matches/files_scanned。找「某段代码在哪」优先用本工具，别用 local_exec_command 跑 grep。",
+            "description": "在本地执行端目录树内全文检索（等价 grep -rn，纯 Python 引擎）。默认按**字面量**匹配且大小写不敏感；is_regex=true 时 query 按 Python re 语法解释（非法正则返回 ok:false + error，不会中断会话）。默认跳过 .git/node_modules/__pycache__/.venv/dist/build/release/target 等依赖/产物目录与 package-lock.json/*.min.js 等锁文件/压缩产物（可用 exclude_patterns 覆盖，传 [] 则全不排除）、非文本扩展名文件与超 1.5MB 的大文件；include_patterns 可把范围限定到某些文件/目录（如 [\"src/\", \"*.py\"]）。最多返回 200 个匹配行、总耗时上限 10 秒；结果 truncated=true 表示被截断，此时应缩小 path 范围或换更精确的关键词再搜。返回 files:[{path(相对起始目录), matches:[{line,col,text}]}] + total_matches/files_scanned。找「某段代码在哪」优先用本工具，别用 local_exec_command 跑 grep。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -146,6 +146,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "is_regex": {"type": "boolean", "description": "可选，默认 false（字面量匹配）。true 时 query 按 Python re 语法解释"},
                     "case_sensitive": {"type": "boolean", "description": "可选，默认 false（大小写不敏感）"},
                     "max_results": {"type": "integer", "description": "可选。最多返回的匹配行数，默认与硬上限均为 200"},
+                    "include_patterns": {"type": "array", "items": {"type": "string"}, "description": "可选。只搜命中这些规则的文件（files to include），语法同 exclude_patterns（gitignore 子集）、语义对偶：src/ 表示任意层级 src 目录下的全部文件；*.py 表示所有 .py 文件；/dist、dist/assets/ 表示起始目录下该路径之下的文件。不传或空列表 = 不限制。与 exclude_patterns 同时生效：结果 = 匹配 include 且不匹配 exclude"},
                     "exclude_patterns": {"type": "array", "items": {"type": "string"}, "description": "可选。排除规则列表，gitignore 子集语法：纯目录名精确剪枝任意层级（node_modules）；名称 glob 同时匹配文件和目录（*.lock、test_*）；尾 / 只匹配目录（build/、test_*/）；含 / 锚定起始目录下的路径（/dist、dist/assets）。不支持 ! 取反与 **。不传用默认排除列表（.git/node_modules 等目录 + package-lock.json/*.min.js 等文件）；显式传值则完全按传入的算，传 [] 表示不排除任何东西"},
                     "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "Legacy，新代码用 exclude_patterns。要排除的目录名列表（按名字精确剪枝，任意层级生效）；显式传了优先于 exclude_patterns"}
                 },
