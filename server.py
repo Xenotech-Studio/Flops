@@ -2109,6 +2109,7 @@ from routers import asr as _r_asr
 from routers import tts as _r_tts
 from routers import dev_recorder as _r_dev_recorder
 from routers import dream as _r_dream
+from routers import remote_mic as _r_remote_mic
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
@@ -2118,6 +2119,7 @@ app.include_router(_r_asr.router)
 app.include_router(_r_tts.router)
 app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
+app.include_router(_r_remote_mic.router)  # 跨设备语音输入：电脑长按 mic 邀请手机收音
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3617,9 +3619,12 @@ async def cocoder_search_files(
     在执行端目录树内全文检索（Cocoder 全局搜索专用）。
     body: { "device_id": str, "query": str, "path"?: str,
             "is_regex"?: bool, "case_sensitive"?: bool, "max_results"?: int,
-            "exclude_patterns"?: [str], "exclude_dirs"?: [str] (legacy) }
+            "include_patterns"?: [str], "exclude_patterns"?: [str],
+            "exclude_dirs"?: [str] (legacy) }
     透传 local_search_files（执行端 tree_grep 引擎，纯 Python：文本扩展名白名单、
     200 条 / 单文件 1.5MB / 总超时 10s 三重硬上限）。
+    include_patterns 为 files to include（VS Code 风格）：语法同 exclude_patterns，
+    命中 include 的文件才参与搜索；不传/空列表 = 不限制。
     exclude_patterns 为 gitignore 子集规则（目录名 / 名称 glob / 尾 / 目录限定 /
     含 / 根锚定路径；不支持 ! 与 **），不传时执行端用默认排除列表
     （.git/node_modules 等目录 + package-lock.json/*.min.js 等文件）；
@@ -3647,7 +3652,7 @@ async def cocoder_search_files(
         arguments["max_results"] = int(v)
     # 显式传了列表（含空列表）才转发；缺省不带字段，执行端用自身默认排除列表。
     # 白名单重建 body：新字段必须在这里显式转发，否则静默丢弃（exclude_patterns 曾踩过同类坑）。
-    for k in ("exclude_patterns", "exclude_dirs"):
+    for k in ("include_patterns", "exclude_patterns", "exclude_dirs"):
         v = body.get(k)
         if isinstance(v, list):
             arguments[k] = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
@@ -6174,6 +6179,19 @@ async def _inbox_sse_notify_sidebar_refresh(
 
 # 给 backend/routers/*（按职责拆分的子路由）一个统一入口触发上面这条
 app_state.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
+
+
+async def _inbox_sse_notify_remote_dictation(user_id: str, payload: Dict[str, Any]) -> None:
+    """远程听写帧（跨设备语音输入）：手机 ASR 结果经 routers/asr.py tee 到这里，电脑端从
+    inbox SSE 收 begin/result/done 灰字流。payload 已由发送方拼好（event/session_id/
+    forward_device_id/text 等），这里只补 type 并广播给该用户全部在线端 —— inbox SSE 是
+    用户级广播，接收端按 forward_device_id 判断是否发给自己。"""
+    line = f"data: {json.dumps({'type': 'remote_dictation', **payload}, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+# 给 routers/asr.py（远程听写 tee）与 routers/remote_mic.py 的注入口，同上一条 slot 模式
+app_state.remote_dictation_emitter = _inbox_sse_notify_remote_dictation
 
 
 def _inbox_snapshot_conv_pairs(user_id: str) -> List[tuple]:
