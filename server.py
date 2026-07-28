@@ -3571,7 +3571,7 @@ async def cocoder_list_dirs(
     _seen_paths: set = set()
     for p in raw_paths:
         s = str(p or "")
-        if not s or s in _seen_paths:
+        if s in _seen_paths:
             continue
         _seen_paths.add(s)
         paths.append(s)
