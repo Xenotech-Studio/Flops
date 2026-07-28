@@ -3617,11 +3617,14 @@ async def cocoder_search_files(
     在执行端目录树内全文检索（Cocoder 全局搜索专用）。
     body: { "device_id": str, "query": str, "path"?: str,
             "is_regex"?: bool, "case_sensitive"?: bool, "max_results"?: int,
-            "exclude_dirs"?: [str] }
+            "exclude_patterns"?: [str], "exclude_dirs"?: [str] (legacy) }
     透传 local_search_files（执行端 tree_grep 引擎，纯 Python：文本扩展名白名单、
     200 条 / 单文件 1.5MB / 总超时 10s 三重硬上限）。
-    exclude_dirs 不传时执行端用默认排除列表（.git/node_modules 等）；
+    exclude_patterns 为 gitignore 子集规则（目录名 / 名称 glob / 尾 / 目录限定 /
+    含 / 根锚定路径；不支持 ! 与 **），不传时执行端用默认排除列表
+    （.git/node_modules 等目录 + package-lock.json/*.min.js 等文件）；
     显式传值（含空列表 = 全不排除）完全按传入的算。
+    exclude_dirs 为 legacy 目录名列表，执行端上显式传了优先于 patterns。
     返回: { "ok": True, "files": [{"path", "matches": [{"line","col","text"}]}],
             "total_matches", "truncated", "truncate_reason", ... } | { "ok": False, "error" }
     非法正则也是 200 + ok:false（执行端结构化返回），前端直接展示 error 文案。
@@ -3643,9 +3646,11 @@ async def cocoder_search_files(
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         arguments["max_results"] = int(v)
     # 显式传了列表（含空列表）才转发；缺省不带字段，执行端用自身默认排除列表。
-    v = body.get("exclude_dirs")
-    if isinstance(v, list):
-        arguments["exclude_dirs"] = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+    # 白名单重建 body：新字段必须在这里显式转发，否则静默丢弃（exclude_patterns 曾踩过同类坑）。
+    for k in ("exclude_patterns", "exclude_dirs"):
+        v = body.get(k)
+        if isinstance(v, list):
+            arguments[k] = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
 
     search_key = (user_id, active_device_id, path)
     task_id = uuid.uuid4().hex
