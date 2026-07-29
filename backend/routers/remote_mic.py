@@ -235,7 +235,17 @@ async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
     presence = _read_presence(r, user_id)
     now_ms = int(time.time() * 1000)
     phones = []
+    # 同一台物理 iPhone 上 dev + release 两个 build 各注册一条 token（同名又同机），会在菜单里显示
+    # 成两条重名。identifierForVendor 在同机同 vendor 下稳定共享，据此去重：_list_user_tokens 已按
+    # ts 降序，首次见到某 idfv 的即最新那条，其余同 idfv 跳过。老客户端不带 idfv（空）→ 不参与去重，
+    # 保持旧行为原样列出。
+    seen_vendors = set()
     for tok, meta in _list_user_tokens(r, user_id):
+        idfv = (meta.get("identifier_for_vendor") or "").strip()
+        if idfv:
+            if idfv in seen_vendors:
+                continue
+            seen_vendors.add(idfv)
         ts = int(meta.get("ts") or 0)
         if presence == "foreground":
             availability = "online"

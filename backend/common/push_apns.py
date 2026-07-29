@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
-# Redis hash key 前缀；field=device_token_hex，value=JSON{env, ts, device_name?, ua?}
+# Redis hash key 前缀；field=device_token_hex，value=JSON{env, ts, device_name?, identifier_for_vendor?, ua?}
 _REDIS_TOKENS_HASH_PREFIX = "flops:apns:tokens:"
 # 移动端 AppState 上报：value="foreground"|"background"，TTL 由 state 决定
 _REDIS_PRESENCE_KEY_PREFIX = "flops:apns:presence:"
@@ -285,6 +285,7 @@ def _save_user_token(
     device_name: Optional[str],
     ua: Optional[str],
     topic: Optional[str] = None,
+    identifier_for_vendor: Optional[str] = None,
 ) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "env": env,
@@ -296,6 +297,10 @@ def _save_user_token(
         meta["ua"] = ua
     if topic:
         meta["topic"] = topic
+    # 同机 dev/prod 双 build 共享同一 identifierForVendor；remote_mic /phones 据此把同一台物理机
+    # 折成一条（老客户端不带此字段则保持旧行为不去重）。
+    if identifier_for_vendor:
+        meta["identifier_for_vendor"] = identifier_for_vendor
     r.hset(_redis_hash_key(user_id), device_token, json.dumps(meta, ensure_ascii=False))
     return meta
 
@@ -488,6 +493,7 @@ def register_push_apns_routes(
         device_name = body.get("device_name") or None
         ua = body.get("ua") or None
         topic = (body.get("topic") or "").strip() or None
+        identifier_for_vendor = (body.get("identifier_for_vendor") or "").strip() or None
 
         if not device_token or len(device_token) < 32:
             raise HTTPException(status_code=400, detail="invalid device_token")
@@ -499,6 +505,7 @@ def register_push_apns_routes(
             r, user_id,
             device_token=device_token, env=env,
             device_name=device_name, ua=ua, topic=topic,
+            identifier_for_vendor=identifier_for_vendor,
         )
         logger.info("[apns] registered user=%s env=%s token=%s...", user_id, env, device_token[:8])
         return {"ok": True, "meta": meta}
