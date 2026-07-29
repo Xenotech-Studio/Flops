@@ -50,6 +50,11 @@ _INVITE_FINAL_TTL_SECONDS = 600
 # accept 之后邀请记录即「连接」本体（手机每次按住前轮询它），TTL 撑起整段 PTT 会话
 _CONNECTED_TTL_SECONDS = 2 * 3600
 _SESSION_TTL_SECONDS = 2 * 3600
+# 手机录音页每 ~5s POST /ping 刷 hb_ts；进程被从任务中心强杀 → 心跳停 → death sweeper 判掉线。
+# 4 拍容差：超过这个阈值没心跳即视为手机已走。宁可慢一点也别误杀——强杀的手机已经走了，晚
+# 几秒清没差别，但活手机遇网络抖动（电梯/隧道）误判会中断在用会话。只对上报过心跳（hb 标记）
+# 的新客户端生效；老客户端无 /ping，保持旧行为（仅靠 2h TTL 自然过期），不被本机制误判。
+_HEARTBEAT_STALE_MS = 20 * 1000
 # token 注册时间早于此视为「离线」候选（手机端每次启动会重新 register，长期未刷新说明久未打开）
 _TOKEN_STALE_MS = 30 * 24 * 3600 * 1000
 
@@ -128,6 +133,56 @@ async def _emit_connection_event(user_id: str, rec: Dict[str, Any], event: str) 
         await emitter(user_id, payload)
     except Exception as e:
         logger.warning("[remote_mic] SSE %s emit failed invite=%s: %s", event, rec.get("invite_id"), e)
+
+
+# ── 掉线对账（death sweeper） ────────────────────────────────────────────────
+# 手机从任务中心被强杀时录音页卸载 effect 来不及跑、bye 发不出去，accepted 邀请会挂死，
+# 电脑端 mic chip 一直亮着。手机端 AppState→background 是第一层（绝大多数场景即时 sendBye）；
+# 这里是兜底：server.py 的周期 sweeper 调下面两个函数，把心跳超时的 accepted 邀请判掉线。
+
+def mark_stale_phone_sessions(r, now_ms: int) -> list:
+    """同步部分：扫描所有 accepted 邀请，把带心跳标记（hb）却超过 _HEARTBEAT_STALE_MS 没刷新
+    的判为掉线（手机进程被强杀，/ping 心跳停）——标记 disconnected 落库，返回这些记录供上层
+    发 SSE bye。只清带 hb 的新客户端；老客户端（从不 /ping）不归本机制管，保持旧行为不误杀。"""
+    marked: list = []
+    if r is None:
+        return marked
+    try:
+        for key in r.scan_iter(match=f"{_INVITE_KEY_PREFIX}*", count=200):
+            try:
+                raw = r.get(key)
+            except Exception:
+                continue
+            if not raw:
+                continue
+            try:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                rec = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("status") != "accepted" or not rec.get("hb"):
+                continue
+            hb_ts = int(rec.get("hb_ts") or 0)
+            if hb_ts and now_ms - hb_ts <= _HEARTBEAT_STALE_MS:
+                continue
+            rec["status"] = "disconnected"
+            rec["disconnected_ts"] = now_ms
+            rec["disconnect_reason"] = "phone_heartbeat_lost"
+            try:
+                _save_invite(r, rec, _INVITE_FINAL_TTL_SECONDS)
+            except Exception as e:
+                logger.warning("[remote_mic] sweep mark failed invite=%s: %s", rec.get("invite_id"), e)
+                continue
+            marked.append(rec)
+    except Exception as e:
+        logger.warning("[remote_mic] sweep scan failed: %s", e)
+    return marked
+
+
+async def emit_disconnect_bye(rec: Dict[str, Any]) -> None:
+    """异步部分：对被 sweeper 判掉线的邀请发 SSE bye，电脑端 pill 熄灯 / chip 清除。"""
+    await _emit_connection_event(rec.get("user_id") or "", rec, "bye")
 
 
 # ── ASR WS 会话注册表（进程内） ──────────────────────────────────────────────
@@ -343,6 +398,29 @@ async def remote_mic_invite_accept(
         "desktop_device_id": rec.get("desktop_device_id") or "",
         "conversation_id": rec.get("conversation_id") or "",
     }
+
+
+@router.post("/api/remote_mic/invite/{invite_id}/ping")
+async def remote_mic_invite_ping(
+    invite_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """手机录音页存活心跳（每 ~5s）：accepted 时打上 hb 标记 + 刷 hb_ts + 续 TTL，让 death
+    sweeper 知道手机进程还在。进程被强杀时心跳一停，sweeper ~20s 内判掉线、SSE bye 清电脑
+    chip（唯一能覆盖「从前台直接强杀」的信号）。纯保活，不发任何 SSE。非 accepted 原样返回
+    （手机据 status 也能在空闲期发现电脑已 disconnect，兜底 SSE/按住前轮询）。"""
+    r = _redis()
+    rec = load_invite(r, invite_id)
+    if not rec or rec.get("user_id") != user_id:
+        return {"invite_id": invite_id, "status": "expired"}
+    if rec.get("status") == "accepted":
+        rec["hb"] = True
+        rec["hb_ts"] = int(time.time() * 1000)
+        try:
+            _save_invite(r, rec, _CONNECTED_TTL_SECONDS)
+        except Exception as e:
+            logger.warning("[remote_mic] ping save failed invite=%s: %s", invite_id, e)
+    return {"invite_id": invite_id, "status": rec.get("status")}
 
 
 @router.post("/api/remote_mic/invite/{invite_id}/bye")

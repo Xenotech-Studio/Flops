@@ -2841,6 +2841,41 @@ async def _startup_executor_death_sweeper():
     asyncio.create_task(_loop())
 
 
+@app.on_event("startup")
+async def _startup_remote_mic_death_sweeper():
+    """跨设备语音输入掉线对账守护：手机录音页每 ~5s POST /ping 刷 hb_ts；从任务中心把 app 强杀时
+    进程即死、卸载 effect 来不及跑、bye 发不出去，accepted 邀请会挂死 → 电脑端 mic chip 一直亮着。
+    周期性扫描这些心跳超时（hb 标记 + hb_ts 超 _HEARTBEAT_STALE_MS）的 accepted 邀请，标记
+    disconnected + SSE bye 清电脑 chip。
+
+    手机端 AppState→background 已在绝大多数场景即时 sendBye（第一层）；本 sweeper 兜底
+    「background 的 bye 请求没送达就被杀」「直接从前台强杀」的残余。只清上报过心跳的新客户端，
+    老客户端（无 /ping）不动，保持旧行为不误杀。"""
+    if redis_client_user is None:
+        return
+    log = logging.getLogger(__name__)
+
+    async def _loop():
+        SWEEP_INTERVAL = 10  # 心跳阈值 20s，10s 一扫 → 强杀到电脑熄灯最长约 20~30s
+        await asyncio.sleep(30)  # 让开 startup 拥塞期
+        while True:
+            try:
+                now_ms = int(time.time() * 1000)
+                marked = await asyncio.to_thread(
+                    _r_remote_mic.mark_stale_phone_sessions, redis_client_user, now_ms
+                )
+                for rec in marked:
+                    try:
+                        await _r_remote_mic.emit_disconnect_bye(rec)
+                    except Exception:
+                        log.exception("remote_mic death sweeper emit failed")
+            except Exception:
+                log.exception("remote_mic death sweeper sweep failed")
+            await asyncio.sleep(SWEEP_INTERVAL)
+
+    asyncio.create_task(_loop())
+
+
 @app.on_event("shutdown")
 async def _shutdown_chatv2_mark_interrupted():
     """SIGTERM/lifespan 关闭：
