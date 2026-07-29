@@ -6194,6 +6194,20 @@ async def _inbox_sse_notify_remote_dictation(user_id: str, payload: Dict[str, An
 app_state.remote_dictation_emitter = _inbox_sse_notify_remote_dictation
 
 
+async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, Any]) -> None:
+    """跨设备语音输入邀请（前台通道）：手机在前台时 push_event 按 presence 压掉 APNs，
+    routers/remote_mic.py 把邀请改经这条 SSE 帧下行，FlopsMobile 收到后弹应用内确认卡片
+    （RemoteMicInviteOverlay）。payload 由发送方拼好（invite_id/desktop_name/
+    desktop_device_id/phone_token_hash），这里只补 type 并广播 —— 用户级广播，
+    桌面/Web 端收到后按未知 type 忽略。"""
+    line = f"data: {json.dumps({'type': 'remote_mic_invite', **payload}, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+# 给 routers/remote_mic.py（前台邀请 tee）的注入口，同上一条 slot 模式
+app_state.remote_mic_invite_emitter = _inbox_sse_notify_remote_mic_invite
+
+
 def _inbox_snapshot_conv_pairs(user_id: str) -> List[tuple]:
     """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
 

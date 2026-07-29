@@ -49,9 +49,6 @@ _PREFS_DEFAULTS: Dict[str, bool] = {
     "remote_mic_invite": True,  # 跨设备语音输入：电脑长按 mic 邀请手机收音（routers/remote_mic.py）
 }
 
-# presence=foreground 也照发的 kind：远程 mic 邀请由系统 banner 承接，App 在前台同样要收到
-_PRESENCE_EXEMPT_KINDS = frozenset({"remote_mic_invite"})
-
 # 限速：每 60s 窗口内单用户最多多少条推送
 _RATE_LIMIT_PER_MIN = 6
 
@@ -380,33 +377,38 @@ async def push_event(
     依次判断：
     1. kind 在白名单内
     2. 用户偏好该 kind 未关闭
-    3. 移动端 presence != foreground（前台不打扰；presence=unknown 视为可推；
-       _PRESENCE_EXEMPT_KINDS 里的 kind 豁免本条）
+    3. 移动端 presence != foreground（前台不打扰；presence=unknown 视为可推）
     4. 同一去重域同一 kind 在 dedup_ttl 秒内未推过（去重域默认 conversation_id，
        dedup_scope 非空时用它 —— 邀请类按目标手机去重，不同手机互不影响）
     5. 全局每用户每分钟未超 _RATE_LIMIT_PER_MIN
     然后取该用户全部 device token 逐条 send_apns；only_device_token 非空时只发那一台。
     410/Unregistered 自动清理。
-    返回 {"sent": N, "skipped": "<reason>"|None, "results": [...]}；
+    返回 {"sent": N, "skipped": "<reason>"|None, "results": [...], "foreground": bool}；
     skipped ∈ unknown_kind|no_redis|pref_off|foreground|deduped|rate_limited|no_token。
+    foreground=True 表示手机正在前台（APNs 被本函数压掉）：调用方据此改走应用内通道
+    （remote_mic 邀请 tee 到 inbox SSE 弹确认卡片，见 routers/remote_mic.py）。
     """
     if kind not in _PREFS_DEFAULTS:
-        return {"sent": 0, "skipped": "unknown_kind", "results": []}
+        return {"sent": 0, "skipped": "unknown_kind", "results": [], "foreground": False}
     if redis_client is None:
-        return {"sent": 0, "skipped": "no_redis", "results": []}
+        return {"sent": 0, "skipped": "no_redis", "results": [], "foreground": False}
+
+    # presence 先于 pref 读：pref 管的是「APNs 打扰」，而 foreground 信号还要供调用方
+    # 决定应用内通道，不该被通知偏好一起关掉
+    presence = _read_presence(redis_client, user_id)
+    foreground = presence == "foreground"
 
     prefs = _read_prefs(redis_client, user_id)
     if not prefs.get(kind, False):
-        return {"sent": 0, "skipped": "pref_off", "results": []}
+        return {"sent": 0, "skipped": "pref_off", "results": [], "foreground": foreground}
 
-    presence = _read_presence(redis_client, user_id)
-    if presence == "foreground" and kind not in _PRESENCE_EXEMPT_KINDS:
-        return {"sent": 0, "skipped": "foreground", "results": []}
+    if foreground:
+        return {"sent": 0, "skipped": "foreground", "results": [], "foreground": True}
 
     dkey = _dedup_key(user_id, dedup_scope or conversation_id or "", kind)
     try:
         if not redis_client.set(dkey, "1", nx=True, ex=max(5, int(dedup_ttl))):
-            return {"sent": 0, "skipped": "deduped", "results": []}
+            return {"sent": 0, "skipped": "deduped", "results": [], "foreground": foreground}
     except Exception as e:
         logger.warning("[apns] dedup setnx failed user=%s kind=%s: %s", user_id, kind, e)
 
@@ -416,7 +418,7 @@ async def push_event(
         if cnt == 1:
             redis_client.expire(rkey, 60)
         if cnt > _RATE_LIMIT_PER_MIN:
-            return {"sent": 0, "skipped": "rate_limited", "results": []}
+            return {"sent": 0, "skipped": "rate_limited", "results": [], "foreground": foreground}
     except Exception as e:
         logger.warning("[apns] rate limit incr failed user=%s: %s", user_id, e)
 
@@ -424,7 +426,7 @@ async def push_event(
     if only_device_token is not None:
         items = [(t, m) for t, m in items if t == only_device_token]
     if not items:
-        return {"sent": 0, "skipped": "no_token", "results": []}
+        return {"sent": 0, "skipped": "no_token", "results": [], "foreground": foreground}
 
     payload_extra: Dict[str, Any] = {"kind": kind, "ts": int(time.time() * 1000)}
     if conversation_id:
@@ -465,7 +467,7 @@ async def push_event(
         "[apns] push_event user=%s kind=%s conv=%s sent=%d/%d presence=%s",
         user_id, kind, conversation_id or "-", sent, len(items), presence,
     )
-    return {"sent": sent, "skipped": None, "results": results}
+    return {"sent": sent, "skipped": None, "results": results, "foreground": foreground}
 
 
 # ----------------------------- 路由注册 -----------------------------

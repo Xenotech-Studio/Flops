@@ -30,6 +30,11 @@ inbox_sidebar_refresh_emitter: Optional[Callable[..., Any]] = None
 # forward_device_id 过滤后渲染灰字。signature: async (user_id: str, payload: dict) -> None
 remote_dictation_emitter: Optional[Callable[..., Any]] = None
 
+# server.py 把 _inbox_sse_notify_remote_mic_invite 注入这里；routers/remote_mic.py 在手机
+# 前台（push_event 返回 foreground=True、APNs 被压掉）时把邀请经此 tee 到 inbox SSE，
+# FlopsMobile 弹应用内确认卡片。signature: async (user_id: str, payload: dict) -> None
+remote_mic_invite_emitter: Optional[Callable[..., Any]] = None
+
 
 def get_current_user_id(authorization: str = Header(None)) -> str:
     """FastAPI dependency: extracts user_id from Bearer token via app_state.redis_client_user."""
