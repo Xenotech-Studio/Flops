@@ -9,7 +9,8 @@ REST /api/remote_mic/*：
     POST /invite/{invite_id}/accept  手机进录音页：pending→accepted、TTL 升到会话级，
                                      SSE(event=accepted) 电脑清 60s 邀请定时器、chip 变已连接
     POST /invite/{invite_id}/bye     手机关闭录音页：accepted→closed，SSE(event=bye) 电脑清 chip
-    POST /invite/{invite_id}/disconnect  电脑断开连接：accepted→disconnected（手机按住前轮询发现）
+    POST /invite/{invite_id}/disconnect  电脑断开连接：accepted→disconnected，SSE(event=bye)
+                                     手机录音页就地结束（按住前轮询仍在，兜底 SSE 断线）
     POST /invite/{invite_id}/cancel  电脑取消等待中的邀请（pending 专用）
     POST /session/{session_id}/stop  电脑打断在录的那一次按住：向手机的 ASR WS 下发 remote_stop
 
@@ -108,8 +109,10 @@ def mark_invite_accepted(r, rec: Dict[str, Any], *, session_id: str) -> None:
 
 
 async def _emit_connection_event(user_id: str, rec: Dict[str, Any], event: str) -> None:
-    """连接级 SSE（accepted/bye）：与 asr.py 的识别帧同走 remote_dictation 通道，
-    电脑端 index.js 按 forward_device_id 过滤后派发给发起邀请的 composer pill。"""
+    """连接级 SSE（accepted/bye）：与 asr.py 的识别帧同走 remote_dictation 通道。
+    用户级广播两端各取所需：电脑端 index.js 按 forward_device_id 过滤后派发给发起邀请的
+    composer pill；手机端 ConversationContext 把 bye 按 invite_id 发到 remoteMicInviteBus
+    （电脑主动 disconnect 时录音页就地结束）。"""
     emitter = app_state.remote_dictation_emitter
     if emitter is None:
         return
@@ -366,9 +369,10 @@ async def remote_mic_invite_disconnect(
     invite_id: str,
     user_id: str = Depends(get_current_user_id),
 ):
-    """电脑断开已建连的会话：accepted→disconnected。手机每次按住前 GET 轮询发现即
-    就地结束；在录中的那次按住由电脑另行 POST /session/{id}/stop 即时打断。
-    pending 的邀请走 /cancel。不发 SSE —— 断开是电脑自己发起的，chip 本地即清。"""
+    """电脑断开已建连的会话：accepted→disconnected + SSE bye 手机录音页就地结束
+    （手机每次按住前的 GET 轮询仍在，兜底 SSE 断线；在录中的那次按住由电脑另行
+    POST /session/{id}/stop 即时打断）。pending 的邀请走 /cancel。发起断开的电脑
+    也会收到 bye 回显 —— 彼时 pill 已 stopRemoteDictation 本地清空，no-op。"""
     r = _redis()
     rec = load_invite(r, invite_id)
     if not rec or rec.get("user_id") != user_id:
@@ -377,6 +381,7 @@ async def remote_mic_invite_disconnect(
         rec["status"] = "disconnected"
         rec["disconnected_ts"] = int(time.time() * 1000)
         _save_invite(r, rec, _INVITE_FINAL_TTL_SECONDS)
+        await _emit_connection_event(user_id, rec, "bye")
     return {"invite_id": invite_id, "status": rec.get("status")}
 
 
