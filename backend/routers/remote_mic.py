@@ -4,13 +4,21 @@ REST /api/remote_mic/*：
     GET  /phones                     电脑列出本账号可收音的手机（APNs token 注册表 + presence）
     POST /invite                     电脑发起邀请：写 Redis 邀请 + 双通道下发（手机后台→APNs
                                      kind=remote_mic_invite；前台→inbox SSE type=remote_mic_invite）
-    GET  /invite/{invite_id}         手机点开通知后查邀请状态（pending/accepted/cancelled/expired）
-    POST /invite/{invite_id}/cancel  电脑取消等待中的邀请
-    POST /session/{session_id}/stop  电脑结束远程收音：向手机的 ASR WS 下发 {type:'remote_stop'}
+    GET  /invite/{invite_id}         查邀请/连接状态。手机进页后每次按住前也来查一次 ——
+                                     status=disconnected 即电脑已断开，录音页就地结束
+    POST /invite/{invite_id}/accept  手机进录音页：pending→accepted、TTL 升到会话级，
+                                     SSE(event=accepted) 电脑清 60s 邀请定时器、chip 变已连接
+    POST /invite/{invite_id}/bye     手机关闭录音页：accepted→closed，SSE(event=bye) 电脑清 chip
+    POST /invite/{invite_id}/disconnect  电脑断开连接：accepted→disconnected（手机按住前轮询发现）
+    POST /invite/{invite_id}/cancel  电脑取消等待中的邀请（pending 专用）
+    POST /session/{session_id}/stop  电脑打断在录的那一次按住：向手机的 ASR WS 下发 remote_stop
 
-数据面在 routers/asr.py：手机 ASR WS 建连带 invite_id → 校验并标 accepted → 识别结果
-tee 成 remote_dictation SSE 帧（begin/result/done）经 app_state.remote_dictation_emitter
-流向电脑的 inbox SSE。
+per-press 数据面（routers/asr.py）：手机每次按住新开一条 ASR WS（只带 forward_to，不带
+invite_id 的免邀请直转模式）——一次按住 = 一条 WS = 一个火山会话，识别结果 tee 成
+remote_dictation SSE 帧（begin/result/done 终态）经 app_state.remote_dictation_emitter
+流向电脑的 inbox SSE；done 后电脑 commit 灰字、chip 回已连接态。「连接」的生命周期完全由
+本控制面的 invite 记录承载：pending → accepted（手机进页）→ closed（手机关闭）/
+disconnected（电脑断开）/ 自然过期。
 
 注册表：WS 连接对象只能存进程内（_WS_BY_SESSION），Redis 只存会话元数据
 remote_mic:session:{id}。与 inbox SSE 同为单实例假设 —— 多副本部署时 stop 需接
@@ -36,8 +44,10 @@ get_current_user_id = app_state.get_current_user_id
 _INVITE_KEY_PREFIX = "remote_mic:invite:"
 _SESSION_KEY_PREFIX = "remote_mic:session:"
 INVITE_TTL_SECONDS = 120
-# accepted/cancelled 终态保留一段时间供双方轮询查看，之后自然过期
+# closed/disconnected/cancelled 终态保留一段时间供双方轮询查看，之后自然过期
 _INVITE_FINAL_TTL_SECONDS = 600
+# accept 之后邀请记录即「连接」本体（手机每次按住前轮询它），TTL 撑起整段 PTT 会话
+_CONNECTED_TTL_SECONDS = 2 * 3600
 _SESSION_TTL_SECONDS = 2 * 3600
 # token 注册时间早于此视为「离线」候选（手机端每次启动会重新 register，长期未刷新说明久未打开）
 _TOKEN_STALE_MS = 30 * 24 * 3600 * 1000
@@ -86,8 +96,8 @@ def _save_invite(r, rec: Dict[str, Any], ttl: int) -> None:
 
 
 def mark_invite_accepted(r, rec: Dict[str, Any], *, session_id: str) -> None:
-    """routers/asr.py 在手机 WS 建连校验通过后调用；session_id 一并落进记录，
-    电脑若错过 SSE begin 帧还能靠轮询 GET /invite/{id} 拿到它来 stop。"""
+    """旧数据面路径（asr.py 手机 WS 建连带 invite_id）用；per-press 模型手机改走
+    POST /invite/{id}/accept，这里仅为旧客户端兼容保留。"""
     rec["status"] = "accepted"
     rec["session_id"] = session_id
     rec["accepted_ts"] = int(time.time() * 1000)
@@ -95,6 +105,26 @@ def mark_invite_accepted(r, rec: Dict[str, Any], *, session_id: str) -> None:
         _save_invite(r, rec, _INVITE_FINAL_TTL_SECONDS)
     except Exception as e:
         logger.warning("[remote_mic] mark accepted failed invite=%s: %s", rec.get("invite_id"), e)
+
+
+async def _emit_connection_event(user_id: str, rec: Dict[str, Any], event: str) -> None:
+    """连接级 SSE（accepted/bye）：与 asr.py 的识别帧同走 remote_dictation 通道，
+    电脑端 index.js 按 forward_device_id 过滤后派发给发起邀请的 composer pill。"""
+    emitter = app_state.remote_dictation_emitter
+    if emitter is None:
+        return
+    payload = {
+        "event": event,
+        "invite_id": rec.get("invite_id") or "",
+        "forward_device_id": rec.get("desktop_device_id") or "",
+    }
+    conversation_id = (rec.get("conversation_id") or "").strip()
+    if conversation_id:
+        payload["conversation_id"] = conversation_id
+    try:
+        await emitter(user_id, payload)
+    except Exception as e:
+        logger.warning("[remote_mic] SSE %s emit failed invite=%s: %s", event, rec.get("invite_id"), e)
 
 
 # ── ASR WS 会话注册表（进程内） ──────────────────────────────────────────────
@@ -262,7 +292,8 @@ async def remote_mic_invite_status(
     invite_id: str,
     user_id: str = Depends(get_current_user_id),
 ):
-    """手机点开通知后查邀请详情；过期/不存在/非本人统一回 expired，不区分泄露存在性。"""
+    """手机点开通知后查邀请详情；进页后每次按住前也来查一次（status=disconnected 即
+    电脑已断开，录音页就地结束）。过期/不存在/非本人统一回 expired，不区分泄露存在性。"""
     r = _redis()
     rec = load_invite(r, invite_id)
     if not rec or rec.get("user_id") != user_id:
@@ -279,13 +310,83 @@ async def remote_mic_invite_status(
     return out
 
 
+@router.post("/api/remote_mic/invite/{invite_id}/accept")
+async def remote_mic_invite_accept(
+    invite_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """手机进录音页：pending→accepted（幂等，重复调只刷 TTL），TTL 从邀请级 120s 升到
+    会话级 2h —— per-press 模型里 invite 记录就是「连接」本体。SSE accepted 让电脑清
+    60s 邀请定时器、chip 变「已连接」。非 pending/accepted（cancelled/disconnected/
+    closed/过期）原样返回，手机据此进失效页。"""
+    r = _redis()
+    rec = load_invite(r, invite_id)
+    if not rec or rec.get("user_id") != user_id:
+        return {"invite_id": invite_id, "status": "expired"}
+    status = rec.get("status") or "expired"
+    if status in ("pending", "accepted"):
+        rec["status"] = "accepted"
+        rec.setdefault("accepted_ts", int(time.time() * 1000))
+        try:
+            _save_invite(r, rec, _CONNECTED_TTL_SECONDS)
+        except Exception as e:
+            logger.warning("[remote_mic] accept save failed invite=%s: %s", invite_id, e)
+        await _emit_connection_event(user_id, rec, "accepted")
+        status = "accepted"
+    return {
+        "invite_id": invite_id,
+        "status": status,
+        "desktop_name": rec.get("desktop_name") or "",
+        "desktop_device_id": rec.get("desktop_device_id") or "",
+        "conversation_id": rec.get("conversation_id") or "",
+    }
+
+
+@router.post("/api/remote_mic/invite/{invite_id}/bye")
+async def remote_mic_invite_bye(
+    invite_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """手机关闭录音页：accepted→closed + SSE bye 电脑清 chip。幂等；非 accepted
+    （电脑已 disconnected / 已 closed / 过期）不动也不发 SSE。"""
+    r = _redis()
+    rec = load_invite(r, invite_id)
+    if not rec or rec.get("user_id") != user_id:
+        return {"invite_id": invite_id, "status": "expired"}
+    if rec.get("status") == "accepted":
+        rec["status"] = "closed"
+        rec["closed_ts"] = int(time.time() * 1000)
+        _save_invite(r, rec, _INVITE_FINAL_TTL_SECONDS)
+        await _emit_connection_event(user_id, rec, "bye")
+    return {"invite_id": invite_id, "status": rec.get("status")}
+
+
+@router.post("/api/remote_mic/invite/{invite_id}/disconnect")
+async def remote_mic_invite_disconnect(
+    invite_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """电脑断开已建连的会话：accepted→disconnected。手机每次按住前 GET 轮询发现即
+    就地结束；在录中的那次按住由电脑另行 POST /session/{id}/stop 即时打断。
+    pending 的邀请走 /cancel。不发 SSE —— 断开是电脑自己发起的，chip 本地即清。"""
+    r = _redis()
+    rec = load_invite(r, invite_id)
+    if not rec or rec.get("user_id") != user_id:
+        return {"invite_id": invite_id, "status": "expired"}
+    if rec.get("status") == "accepted":
+        rec["status"] = "disconnected"
+        rec["disconnected_ts"] = int(time.time() * 1000)
+        _save_invite(r, rec, _INVITE_FINAL_TTL_SECONDS)
+    return {"invite_id": invite_id, "status": rec.get("status")}
+
+
 @router.post("/api/remote_mic/invite/{invite_id}/cancel")
 async def remote_mic_invite_cancel(
     invite_id: str,
     user_id: str = Depends(get_current_user_id),
 ):
     """电脑取消等待中的邀请；手机后点进来轮询会看见 cancelled。
-    已 accepted 的不动 —— 那时该走 POST /session/{id}/stop。"""
+    已 accepted 的不动 —— 那时该走 POST /invite/{id}/disconnect。"""
     r = _redis()
     rec = load_invite(r, invite_id)
     if not rec or rec.get("user_id") != user_id:
@@ -302,8 +403,9 @@ async def remote_mic_session_stop(
     session_id: str,
     user_id: str = Depends(get_current_user_id),
 ):
-    """电脑断开远程 mic：向手机的 ASR WS 下发 remote_stop，手机等同用户点停止收尾
-    （发 finish → 火山出最终结果 → SSE done → 电脑 commit）。"""
+    """电脑打断手机在录的那一次按住：向该次 ASR WS 下发 remote_stop，手机等同松手收尾
+    （finish → 最终 result → SSE done → 电脑 commit）。per-press 模型里只对在录的按住有
+    WS 可打断；连接级断开另走 POST /invite/{id}/disconnect（手机按住前轮询发现）。"""
     r = _redis()
     raw = None
     try:
