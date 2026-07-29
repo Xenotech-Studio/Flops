@@ -315,7 +315,9 @@ async def remote_mic_invite(
     sse_teed = False
     if result.get("foreground"):
         # 前台通道：APNs 被 presence 压掉，邀请改走 inbox SSE 应用内弹卡片。
-        # phone_token_hash 一并带上 —— SSE 是用户级广播，多手机场景客户端可按它过滤（当前不滤）。
+        # phone_token_hash 一并带上 —— SSE 是用户级广播，账户下每台设备都会收到这一帧；
+        # 客户端（remoteMicInviteBus）按它与本机 APNs token hash 比对，非目标机静默丢弃，
+        # 只有电脑选中那台弹卡片（不带 hash 的 APNs 通道已由 only_device_token 定向，无需过滤）。
         emitter = app_state.remote_mic_invite_emitter
         if emitter is not None:
             try:
