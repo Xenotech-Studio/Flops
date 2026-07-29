@@ -2,7 +2,8 @@
 
 REST /api/remote_mic/*：
     GET  /phones                     电脑列出本账号可收音的手机（APNs token 注册表 + presence）
-    POST /invite                     电脑发起邀请：写 Redis 邀请 + APNs 推送（kind=remote_mic_invite）
+    POST /invite                     电脑发起邀请：写 Redis 邀请 + 双通道下发（手机后台→APNs
+                                     kind=remote_mic_invite；前台→inbox SSE type=remote_mic_invite）
     GET  /invite/{invite_id}         手机点开通知后查邀请状态（pending/accepted/cancelled/expired）
     POST /invite/{invite_id}/cancel  电脑取消等待中的邀请
     POST /session/{session_id}/stop  电脑结束远程收音：向手机的 ASR WS 下发 {type:'remote_stop'}
@@ -171,7 +172,11 @@ async def remote_mic_invite(
     user_id: str = Depends(get_current_user_id),
 ):
     """电脑发起邀请。同步 await 推送拿送达结果，delivered=false 时电脑直接提示不可达，
-    不用干等 120s 超时。"""
+    不用干等 120s 超时。
+
+    双通道：手机后台/未知 → APNs 系统通知（点开经 DeepLinkRouter 进录音页）；手机前台 →
+    push_event 按 presence 压掉 APNs、返回 foreground=True，邀请改 tee 到 inbox SSE，
+    FlopsMobile 弹应用内确认卡片。两条通道按 presence 分流，不会同时生效。"""
     phone_token_hash = (body.get("phone_token_hash") or "").strip()
     desktop_name = (body.get("desktop_name") or "").strip()
     desktop_device_id = (body.get("desktop_device_id") or "").strip()
@@ -219,7 +224,25 @@ async def remote_mic_invite(
         dedup_scope=phone_token_hash,  # 按目标手机去重，邀请别的手机互不影响
         only_device_token=target_token,
     )
-    delivered = int(result.get("sent") or 0) > 0
+    sse_teed = False
+    if result.get("foreground"):
+        # 前台通道：APNs 被 presence 压掉，邀请改走 inbox SSE 应用内弹卡片。
+        # phone_token_hash 一并带上 —— SSE 是用户级广播，多手机场景客户端可按它过滤（当前不滤）。
+        emitter = app_state.remote_mic_invite_emitter
+        if emitter is not None:
+            try:
+                await emitter(user_id, {
+                    "invite_id": invite_id,
+                    "desktop_name": desktop_name,
+                    "desktop_device_id": desktop_device_id,
+                    "phone_token_hash": phone_token_hash,
+                })
+                sse_teed = True
+            except Exception as e:
+                logger.warning("[remote_mic] SSE invite tee failed invite=%s: %s", invite_id, e)
+
+    apns_sent = int(result.get("sent") or 0) > 0
+    delivered = apns_sent or sse_teed
     reason = result.get("skipped")
     if not delivered and not reason:
         results = result.get("results") or []
@@ -228,6 +251,7 @@ async def remote_mic_invite(
         "invite_id": invite_id,
         "status": "pending",
         "delivered": delivered,
+        "channel": "sse" if sse_teed else ("apns" if apns_sent else None),
         "reason": None if delivered else reason,
         "expires_in": INVITE_TTL_SECONDS,
     }
