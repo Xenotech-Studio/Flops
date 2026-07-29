@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 _REDIS_TOKENS_HASH_PREFIX = "flops:apns:tokens:"
 # 移动端 AppState 上报：value="foreground"|"background"，TTL 由 state 决定
 _REDIS_PRESENCE_KEY_PREFIX = "flops:apns:presence:"
-# 用户偏好 hash：field=kind (need_confirm|turn_done|turn_failed)，value="0"/"1"
+# 用户偏好 hash：field=kind (need_confirm|turn_done|turn_failed|remote_mic_invite)，value="0"/"1"
 _REDIS_PREFS_HASH_PREFIX = "flops:apns:prefs:"
 # 同一对话同一 kind 的去重
 _REDIS_DEDUP_KEY_PREFIX = "flops:apns:dedup:"
@@ -41,12 +41,16 @@ _REDIS_RATE_KEY_PREFIX = "flops:apns:rate:"
 _PRESENCE_FOREGROUND_TTL_SECONDS = 90        # 移动端每 60s 心跳一次，留 30s 容差
 _PRESENCE_BACKGROUND_TTL_SECONDS = 24 * 3600
 
-# 偏好默认值（任意未显式写入 Redis 的 kind 都按下表回退）
+# 偏好默认值（任意未显式写入 Redis 的 kind 都按下表回退）；本表同时是 push_event 的 kind 白名单
 _PREFS_DEFAULTS: Dict[str, bool] = {
     "need_confirm": True,
     "turn_done": True,
     "turn_failed": True,
+    "remote_mic_invite": True,  # 跨设备语音输入：电脑长按 mic 邀请手机收音（routers/remote_mic.py）
 }
+
+# presence=foreground 也照发的 kind：远程 mic 邀请由系统 banner 承接，App 在前台同样要收到
+_PRESENCE_EXEMPT_KINDS = frozenset({"remote_mic_invite"})
 
 # 限速：每 60s 窗口内单用户最多多少条推送
 _RATE_LIMIT_PER_MIN = 6
@@ -367,17 +371,24 @@ async def push_event(
     conversation_id: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
     dedup_ttl: int = 60,
+    dedup_scope: Optional[str] = None,
+    only_device_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """统一推送入口；server.py 主流程用 asyncio.create_task 调它，绝不 await。
+    （remote_mic 邀请例外：POST /invite 需要拿送达结果直接回给电脑端，同步 await。）
 
     依次判断：
     1. kind 在白名单内
     2. 用户偏好该 kind 未关闭
-    3. 移动端 presence != foreground（前台不打扰；presence=unknown 视为可推）
-    4. 同一对话同一 kind 在 dedup_ttl 秒内未推过
+    3. 移动端 presence != foreground（前台不打扰；presence=unknown 视为可推；
+       _PRESENCE_EXEMPT_KINDS 里的 kind 豁免本条）
+    4. 同一去重域同一 kind 在 dedup_ttl 秒内未推过（去重域默认 conversation_id，
+       dedup_scope 非空时用它 —— 邀请类按目标手机去重，不同手机互不影响）
     5. 全局每用户每分钟未超 _RATE_LIMIT_PER_MIN
-    然后取该用户全部 device token 逐条 send_apns；410/Unregistered 自动清理。
-    返回 {"sent": N, "skipped": "<reason>"|None, "results": [...]}
+    然后取该用户全部 device token 逐条 send_apns；only_device_token 非空时只发那一台。
+    410/Unregistered 自动清理。
+    返回 {"sent": N, "skipped": "<reason>"|None, "results": [...]}；
+    skipped ∈ unknown_kind|no_redis|pref_off|foreground|deduped|rate_limited|no_token。
     """
     if kind not in _PREFS_DEFAULTS:
         return {"sent": 0, "skipped": "unknown_kind", "results": []}
@@ -389,10 +400,10 @@ async def push_event(
         return {"sent": 0, "skipped": "pref_off", "results": []}
 
     presence = _read_presence(redis_client, user_id)
-    if presence == "foreground":
+    if presence == "foreground" and kind not in _PRESENCE_EXEMPT_KINDS:
         return {"sent": 0, "skipped": "foreground", "results": []}
 
-    dkey = _dedup_key(user_id, conversation_id or "", kind)
+    dkey = _dedup_key(user_id, dedup_scope or conversation_id or "", kind)
     try:
         if not redis_client.set(dkey, "1", nx=True, ex=max(5, int(dedup_ttl))):
             return {"sent": 0, "skipped": "deduped", "results": []}
@@ -410,6 +421,8 @@ async def push_event(
         logger.warning("[apns] rate limit incr failed user=%s: %s", user_id, e)
 
     items = _list_user_tokens(redis_client, user_id)
+    if only_device_token is not None:
+        items = [(t, m) for t, m in items if t == only_device_token]
     if not items:
         return {"sent": 0, "skipped": "no_token", "results": []}
 

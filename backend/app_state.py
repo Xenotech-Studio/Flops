@@ -25,6 +25,11 @@ redis_client_user: Optional["Redis"] = None
 # 项目 / 文件夹。signature: async (user_id: str, reason: str = "structure") -> None
 inbox_sidebar_refresh_emitter: Optional[Callable[..., Any]] = None
 
+# server.py 把 _inbox_sse_notify_remote_dictation 注入这里；routers/asr.py 把远程听写
+# （跨设备语音输入）的 begin/result/done 帧经此广播到该用户的 inbox SSE，电脑端按
+# forward_device_id 过滤后渲染灰字。signature: async (user_id: str, payload: dict) -> None
+remote_dictation_emitter: Optional[Callable[..., Any]] = None
+
 
 def get_current_user_id(authorization: str = Header(None)) -> str:
     """FastAPI dependency: extracts user_id from Bearer token via app_state.redis_client_user."""
