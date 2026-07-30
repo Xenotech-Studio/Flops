@@ -1,0 +1,406 @@
+/*
+ * Coplanner（任务规划）左栏样式 —— 从 FlopsDesktop/src/cowriter-desktop.css 移植。
+ * 复用 cowriter 分栏外壳(.cowriter-doc-pane* 已在 Chat.css)，此处仅补 coplanner 专属类 +
+ * 左栏模式切换器 + 项目选择器 / 项目树。
+ */
+
+.coplanner-focus-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 30;
+  max-width: calc(100% - 32px);
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgba(20, 20, 24, 0.92);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+  animation: coplanner-focus-toast-in 0.18s ease-out both;
+}
+
+@keyframes coplanner-focus-toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+.cowriter-doc-pane.left-pane-placeholder--coplanner {
+  --cowriter-doc-tab-min-width: 112px;
+}
+
+/* ProjectGraphPanel 承载壳：填满 coplanner 正文区（floating bar 为 absolute 叠层，不占流）。
+   CoplannerPane 用 ResizeObserver 量它的长宽比切 sidebar/bottom 布局——尺寸只随外层分栏变，
+   不随底部详情面板增删，无反馈回路。 */
+.coplanner-graph-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-mode-switcher {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--color-bg-muted, #f3f4f6);
+  box-sizing: border-box;
+  /* 始终 fit-content：只在需要的宽度撑开，1~3 tab 时紧贴内容；封顶到父级可用宽度(max-width:100%) */
+  width: max-content;
+  max-width: 100%;
+  min-width: 0;
+  /* 查询容器改挂到父级 .cowriter-flowdoc-tree-panel-header-slot（见其 container-type）：
+     本元素自身若是容器则 contain:inline-size 会锁死其 inline 尺寸，窄屏无法 width:max-content
+     收缩到刚好包住内容（灰底会溢出留白）；容器上移后本元素可自由 shrink-wrap。 */
+}
+
+html[data-theme="dark"] .sidebar-mode-switcher {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
+}
+
+.sidebar-mode-switcher__seg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin: 0;
+  /* 与 .cowriter-doc-tab-segment 同构：等分填充(flex:1 1 0) + 可收缩(min-width:0) + 单段封顶(max-width) */
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 84px;
+  overflow: hidden;
+  /* 与 .cowriter-doc-tab-segment-main 同垂直节奏(6/5) + .cowriter-doc-tab-segment 的 1px 边框 → 同为 30px 高 */
+  padding: 6px 12px 5px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: normal;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.sidebar-mode-switcher__seg:hover:not(.sidebar-mode-switcher__seg--active) {
+  color: var(--color-text);
+}
+
+.sidebar-mode-switcher__seg--active {
+  color: var(--color-text);
+  background: var(--color-bg, #ffffff);
+  /* 与 .cowriter-doc-tab-segment--active 同款细边框 */
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 72%, transparent);
+  /* 零偏移对称光晕，对齐 .cowriter-doc-tab-segment--active（原 0 1px 2px 的 1px 下偏移造成上轻下重） */
+  box-shadow:
+    0 0 10px color-mix(in srgb, var(--color-text, #111111) 6%, transparent),
+    0 0 32px color-mix(in srgb, var(--color-text, #111111) 5%, transparent);
+  cursor: default;
+}
+
+html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
+  background: color-mix(in srgb, var(--color-bg) 92%, #fff 8%);
+  box-shadow:
+    0 0 20px rgba(0, 0, 0, 0.5),
+    0 0 1px rgba(0, 0, 0, 0.55);
+}
+
+.sidebar-mode-switcher__seg:focus-visible {
+  outline: 2px solid var(--color-accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.sidebar-mode-switcher__icon {
+  flex-shrink: 0;
+}
+
+/* 文案：可收缩 + 溢出省略号（承接原 seg 上的 white-space:nowrap，配合 seg 的 min-width:0 生效） */
+.sidebar-mode-switcher__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 窄屏图标化：由 SidebarModeSwitcher 用 ResizeObserver 按 tab 数量动态判定并加 --icons。
+   触发条件 = 父级(.cowriter-flowdoc-tree-panel-header-slot)宽度 < tabCount × 72px
+   （72px = 单个 tab 文字模式最小宽，含 padding + gap）；1 个 tab 永不折叠。
+   未选中项仅留图标、选中项固定 84px——沿用原窄屏视觉，仅把触发从容器查询改为 JS 控制。 */
+.sidebar-mode-switcher--icons .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) {
+  flex: 0 0 auto;
+  width: 32px;
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.sidebar-mode-switcher--icons .sidebar-mode-switcher__seg:not(.sidebar-mode-switcher__seg--active) .sidebar-mode-switcher__label {
+  display: none;
+}
+/* 选中项：固定 84px（与宽屏三栏等分时每个 seg 同宽）。收缩容器下无余量可分，
+   故用固定宽而非 flex:1（否则会塌到文案自然宽 ~67px）。 */
+.sidebar-mode-switcher--icons .sidebar-mode-switcher__seg--active {
+  flex: 0 0 84px;
+  max-width: 84px;
+}
+
+/* ====================== Coplanner / Cocoder 占位面板 ====================== */
+
+.left-pane-placeholder__body {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.left-pane-placeholder__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  color: var(--color-text-muted);
+}
+
+.left-pane-placeholder__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.left-pane-placeholder__hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+
+.left-pane-placeholder__meta {
+  margin: 4px 0 0;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+/* ── Coplanner 项目选择器（对话未绑定项目时的兜底） ── */
+.coplanner-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+  max-width: 320px;
+  max-height: 100%;
+  min-height: 0;
+}
+.coplanner-picker__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+  text-align: center;
+}
+.coplanner-picker__hint {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--color-text-muted);
+  text-align: center;
+}
+.coplanner-picker__empty {
+  margin: 8px 0;
+  font-size: 13px;
+  color: var(--color-text-muted);
+  text-align: center;
+}
+.coplanner-picker__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  min-height: 0;
+}
+.coplanner-picker__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 70%, transparent);
+  border-radius: 10px;
+  background: var(--color-bg-subtle, transparent);
+  color: var(--color-text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.coplanner-picker__item:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 6%, transparent);
+  border-color: color-mix(in srgb, var(--color-border, #e5e5e5) 100%, transparent);
+}
+.coplanner-picker__item-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+.coplanner-picker__item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.coplanner-picker__badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--color-text-muted);
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+}
+
+/* ============ Coplanner wide-tree 侧栏：项目列表（活跃 + 已归档折叠） ============ */
+.coplanner-tree-list {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.coplanner-tree-group {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.coplanner-tree-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 30px;
+  margin: 0;
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-body, #262626);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.coplanner-tree-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #111111);
+}
+
+.coplanner-tree-item--active,
+.coplanner-tree-item--active:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
+  color: var(--color-text, #111111);
+  font-weight: 600;
+}
+
+html[data-theme="dark"] .coplanner-tree-item:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 8%, transparent);
+}
+
+html[data-theme="dark"] .coplanner-tree-item--active,
+html[data-theme="dark"] .coplanner-tree-item--active:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 14%, transparent);
+}
+
+.coplanner-tree-item-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.coplanner-tree-item--active .coplanner-tree-item-icon {
+  color: var(--color-text, #111111);
+}
+
+.coplanner-tree-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 已归档折叠区 */
+.coplanner-tree-archived {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 60%, transparent);
+}
+
+.coplanner-tree-archived-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.coplanner-tree-archived-toggle:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text, #111111);
+}
+
+html[data-theme="dark"] .coplanner-tree-archived-toggle:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 8%, transparent);
+}
+
+.coplanner-tree-archived-chevron {
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.coplanner-tree-archived-toggle--open .coplanner-tree-archived-chevron {
+  transform: rotate(90deg);
+}
+
+.coplanner-tree-archived-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.coplanner-tree-archived-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
