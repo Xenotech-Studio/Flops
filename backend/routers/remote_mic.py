@@ -251,7 +251,12 @@ async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
     - **在线**（online）= beacon 里有该手机的活记录（前台 / 正握 SSE），能即时经 inbox SSE 送达。
       **Android 由此自动进列表**（不再依赖 APNs token）。
     - **可唤醒**（wakeable）= 不在线但有未过期的 APNs token（后台 iOS，可被推送叫醒）。
-    - **离线**（offline）= token 太旧。
+    - **离线**（offline）= 不在线，且要么 token 太旧（iOS），要么只在 beacon known 持久集里
+      （Android，无 APNs token）。
+
+    **离线 Android 的持久化**：iOS 离线后仍在列表，是因为 APNs token 注册表持久（下面 step 2）；
+    Android 没有 token，beacon 活记录一过期就无处可捞。step 3 从 beacon **known**（持久设备身份，
+    无 TTL）里把离线设备补回来标 offline —— Android 因此离线也不消失，与 iOS 对齐。
 
     选择键改为 **device_id**（{platform}_{uuid}）；对 iOS 同时带上 token_hash 兜旧桌面端（老构建仍按
     token_hash 选设备与寻址）。同一物理 iPhone 的 dev/prod 两 install 按 identifierForVendor 去重
@@ -318,6 +323,29 @@ async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
             "presence": "",
             "last_seen_ts": ts,
             "availability": availability,
+        }
+
+    # 3) beacon known（持久设备身份，无 TTL）：给**离线**设备兜底。iOS 靠 APNs 注册表（step 2）离线
+    #    仍可见，Android 无 token —— beacon 活记录一过期就彻底消失。这里把 known 里既不在线（step1）
+    #    也没被 APNs 覆盖（step2）的设备补进来标 offline（Android 无推送，只有 offline，没有 wakeable）。
+    #    device_id / idfv 去重跳过已收录的；known 已按 _KNOWN_STALE_MS 剔除久未见条目。
+    for rec in beacon.list_known_devices(r, user_id, platforms={"ios", "android"}):
+        did = (rec.get("device_id") or "").strip()
+        if not did or did in by_key:
+            continue
+        idfv = (rec.get("identifier_for_vendor") or "").strip()
+        if idfv and idfv in seen_vendors:
+            continue
+        if idfv:
+            seen_vendors.add(idfv)
+        by_key[did] = {
+            "device_id": did,
+            "token_hash": "",   # Android 无 APNs token；旧桌面对 Android 本就无从寻址（走 device_id 新径）
+            "platform": rec.get("platform") or "",
+            "device_name": rec.get("device_name") or "",
+            "presence": "",
+            "last_seen_ts": int(rec.get("last_seen_ts") or 0),
+            "availability": "offline",
         }
 
     phones = sorted(

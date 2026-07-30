@@ -14,10 +14,21 @@
   flops:beacon:index:{user_id}          SET of device_id —— **归属判据**（无 TTL，和
                                         local_executors:{uid} 同构）
   flops:beacon:device:{user_id}:{did}   JSON 记录，TTL=_ONLINE_TTL_SECONDS —— **在线判据**
+  flops:beacon:known:{user_id}          HASH field=device_id→JSON meta，**无 TTL** ——
+                                        **存在判据**（「这台设备曾经上报过」的持久身份）
 
 在线靠 Redis TTL 自动过期，**无需 sweeper**（executor 那套 grace-ZSET 是为对账僵尸后台任务，
 beacon 没这负担）。index SET 允许与现实漂移 —— :func:`list_live_devices` 跳过记录已过期的
 成员（同 tools/executor_directory.list_owned_devices 的口径）；干净下线（leave）时 SREM。
+
+known HASH 是给**离线设备**的持久兜底：device 记录一过期就没了，Android **又没有 APNs token**
+（iOS 靠 ``flops:apns:tokens`` 注册表在离线后仍能被 remote_mic /phones 捞出来标 offline/wakeable，
+Android 没这层），一旦 beacon TTL 到点，Android 会从 /phones 里**彻底消失**。known 就是 Android
+对齐 iOS APNs 注册表的「持久设备身份」来源：每次 ping upsert（无 TTL），/phones 在 live+APNs 之后
+合并它，把离线设备补进列表标 offline。与 APNs 注册表同为 per-user HASH（形态刻意对齐）。
+增长兜底：Android device_id 是客户端 AsyncStorage 里的 UUID，**重装即重生**且不带
+identifier_for_vendor（无从去重），故 :func:`list_known_devices` 按 _KNOWN_STALE_MS 惰性剔除长期
+未见的条目（prune-on-read，同 list_live_devices 顺手 SREM 的口径），避免重装残留幽灵条目堆积。
 
 本模块所有 Redis 函数**同步**，端点里用 ``asyncio.to_thread`` 包一层，避免同步 redis-py
 钉死事件循环（本项目卡死事故的经典成因）。
@@ -41,10 +52,16 @@ get_current_user_id = app_state.get_current_user_id
 
 _INDEX_KEY_PREFIX = "flops:beacon:index:"
 _DEVICE_KEY_PREFIX = "flops:beacon:device:"
+_KNOWN_KEY_PREFIX = "flops:beacon:known:"
 
 # 客户端每 30s 心跳一次，留 2.5 拍容差：漏一两拍（网络抖动 / 后台 tab 定时器被节流）不掉线，
 # 但真正走掉的设备最迟 75s 后自动从在线集合消失。
 _ONLINE_TTL_SECONDS = 75
+
+# known（持久设备身份）惰性剔除阈值：超过此时长没再心跳的设备，从 known HASH 里清掉（不再进
+# /phones 离线列表）。与 remote_mic._TOKEN_STALE_MS 同值（30 天）—— iOS 那边 token 早于此判 offline，
+# 这里对 Android 取同一「近期用过」窗口，久未打开的手机不再占着菜单。
+_KNOWN_STALE_MS = 30 * 24 * 3600 * 1000
 
 VALID_PLATFORMS = {"ios", "android", "desktop", "web"}
 # state 是信息位（未来焦点态用），不参与在线判定 —— 存什么都行，只做长度与白名单软校验。
@@ -68,6 +85,10 @@ def _index_key(user_id: str) -> str:
 
 def _device_key(user_id: str, device_id: str) -> str:
     return f"{_DEVICE_KEY_PREFIX}{user_id}:{device_id}"
+
+
+def _known_key(user_id: str) -> str:
+    return f"{_KNOWN_KEY_PREFIX}{user_id}"
 
 
 def _normalize_device_id(raw: Any) -> str:
@@ -135,6 +156,10 @@ def ping(
     try:
         r.set(_device_key(user_id, device_id), json.dumps(rec, ensure_ascii=False), ex=_ONLINE_TTL_SECONDS)
         r.sadd(_index_key(user_id), device_id)
+        # 持久身份（无 TTL）：device 记录会随 TTL 过期，这条不会 —— 供离线设备在 /phones 兜底展示。
+        # 去掉 ephemeral 的 state（known 只描述「这台设备是谁」，不描述「此刻什么状态」）。
+        known = {k: v for k, v in rec.items() if k != "state"}
+        r.hset(_known_key(user_id), device_id, json.dumps(known, ensure_ascii=False))
     except Exception as e:
         logger.warning("[beacon] ping save failed user=%s dev=%s: %s", user_id, device_id, e)
     return rec
@@ -190,6 +215,47 @@ def list_live_devices(
     return out
 
 
+def list_known_devices(
+    r, user_id: str, platforms: Optional[set] = None
+) -> List[Dict[str, Any]]:
+    """列出该用户所有**已知**（曾经心跳过、持久登记、无 TTL）设备，可按 platform 过滤，按最近活跃降序。
+
+    与 :func:`list_live_devices` 并列：live = 「此刻在线」（device 记录未过期），known = 「存在过」。
+    remote_mic /phones 在 live + APNs 之后合并本集合，把离线设备（尤其无 APNs token 的 Android）补进
+    列表标 offline —— 对齐 iOS 靠 APNs 注册表保持的离线可见性。
+
+    惰性剔除：last_seen 早于 _KNOWN_STALE_MS 的条目直接 HDEL 并跳过（best-effort，失败不影响返回），
+    收掉 Android 重装残留的幽灵 device_id（重装即换 UUID 且不带 idfv，无从去重）。"""
+    if r is None or not user_id:
+        return []
+    try:
+        raw = r.hgetall(_known_key(user_id)) or {}
+    except Exception:
+        return []
+    now_ms = int(time.time() * 1000)
+    out: List[Dict[str, Any]] = []
+    stale_fields: List[str] = []
+    for field, val in raw.items():
+        device_id = field.decode("utf-8") if isinstance(field, (bytes, bytearray)) else str(field)
+        rec = _decode(val)
+        if not rec:
+            stale_fields.append(device_id)
+            continue
+        if now_ms - int(rec.get("last_seen_ts") or 0) > _KNOWN_STALE_MS:
+            stale_fields.append(device_id)
+            continue
+        if platforms is not None and (rec.get("platform") or "") not in platforms:
+            continue
+        out.append(rec)
+    if stale_fields:
+        try:
+            r.hdel(_known_key(user_id), *stale_fields)
+        except Exception:
+            pass
+    out.sort(key=lambda d: int(d.get("last_seen_ts") or 0), reverse=True)
+    return out
+
+
 def owns_device(r, user_id: str, device_id: str) -> bool:
     """该 device_id 是否属于此用户（在 index 里登记过）。用于 remote_mic invite 的归属校验 ——
     即便设备当前离线（记录已过期）、index 成员仍在，仍算「他的设备」（可能可 APNs 唤醒）。"""
@@ -202,7 +268,11 @@ def owns_device(r, user_id: str, device_id: str) -> bool:
 
 
 def leave(r, user_id: str, device_id: str) -> None:
-    """干净下线：删记录 + 从 index 剔除。失败不抛（下线是尽力而为，TTL 兜底）。"""
+    """干净下线：删在线记录 + 从 index 剔除。失败不抛（下线是尽力而为，TTL 兜底）。
+
+    **不动 known HASH** —— 下线 ≠ 设备消失。移动端转后台 / 登出都走这里（客户端无从区分），保留
+    known 才能让离线设备在 /phones 继续显示（同 iOS 登出/后台不注销 APNs token 的口径）；久未回来
+    的条目由 list_known_devices 按 _KNOWN_STALE_MS 惰性清理。"""
     try:
         r.delete(_device_key(user_id, device_id))
         r.srem(_index_key(user_id), device_id)
