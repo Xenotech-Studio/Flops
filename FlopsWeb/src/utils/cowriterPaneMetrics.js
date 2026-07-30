@@ -30,6 +30,35 @@ export function persistCowriterDocPaneWidthPx(w) {
   }
 }
 
+/**
+ * flowbase / coplanner 文档区分栏宽度独立持久化：与普通文档宽度分开记忆，切换文档类型时各自恢复，
+ * 且走 flowbase 宽版上限（避免多维表格/任务规划被文档窄宽度压局促），同时仍可拖拽调整。
+ * 与 Desktop `cowriterLayoutStorage.js` 中 `COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY` 一致。
+ */
+export const COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY = 'flopsCowriterFlowbasePaneWidthPx';
+
+export function readCowriterFlowbasePaneWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCowriterFlowbasePaneWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COWRITER_FLOWBASE_PANE_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
 /** CoWriter 右侧对话「正文列」max-width（与 Desktop `cowriterLayoutStorage` 同 key） */
 export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = 'flopsCowriterChatContentMaxWidthPx';
 export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 640;
@@ -130,6 +159,17 @@ export function defaultCowriterPaneWidthPx(chromeTextPreset = 'default') {
 
 /** 宽版面（flowbase 多维表格、未来其他宽内容类型）的 pane 宽度上限 */
 export const FLOWBASE_PANE_MAX_WIDTH_CAP_PX = 1400;
+
+/**
+ * flowbase / coplanner 宽区默认宽度：flowbase 上限不限宽，按窗口宽度取一个收敛默认，可再拖宽/拖窄。
+ * @param {string} [chromeTextPreset]
+ */
+export function defaultCowriterFlowbasePaneWidthPx(chromeTextPreset = 'default') {
+  const p = normalizeCowriterChromeTextPreset(chromeTextPreset);
+  const cap = maxCowriterPaneWidthPx(p, 'flowbase');
+  if (typeof window === 'undefined') return cap;
+  return Math.min(cap, window.innerWidth - 500);
+}
 
 /**
  * @param {string} [chromeTextPreset]
