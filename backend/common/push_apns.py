@@ -3,7 +3,10 @@ APNs（Apple Push Notification service）直连推送：
 
 - 使用 .p8 token-based 认证，ES256 JWT；不依赖 firebase / apns2 等三方库。
 - 通过 HTTP/2 直接 POST 到 api(.sandbox).push.apple.com/3/device/{token}。
-- device token 按用户存到 Redis Hash：`flops:apns:tokens:{user_id}`，field=token，value=JSON meta。
+- device token **不再独立存表**：注册时 merge 进统一的 presence 表 `flops:presence:{user_id}`
+  （field=device_id → JSON，含 apns_token/apns_env/apns_topic/apns_token_ts；见 routers/beacon.py），
+  与该设备的 beacon 在线态同居一条记录。本模块的 token 存取（_save/_list/_delete）全部转调 beacon
+  的 presence helper，push_event / remote_mic 的调用形态（[(token, meta)]）保持不变。
 
 设备 token 跨环境不通用：Xcode debug 真机拿到的 token 只能发 sandbox；
 TestFlight / App Store 装的只能发 production。所以登记时必须随附 env，
@@ -12,6 +15,7 @@ TestFlight / App Store 装的只能发 production。所以登记时必须随附 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -24,12 +28,13 @@ import jwt as pyjwt  # PyJWT
 from fastapi import Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
+from routers import beacon
+
 
 logger = logging.getLogger(__name__)
 
-# Redis hash key 前缀；field=device_token_hex，value=JSON{env, ts, device_name?, identifier_for_vendor?, ua?}
-_REDIS_TOKENS_HASH_PREFIX = "flops:apns:tokens:"
-# 移动端 AppState 上报：value="foreground"|"background"，TTL 由 state 决定
+# device token 现存于统一 presence 表（flops:presence:{user}，见 routers/beacon.py），本模块不再自持表。
+# 移动端 AppState 上报：value="foreground"|"background"，TTL 由 state 决定（用户级推送抑制，与 presence 表无关）
 _REDIS_PRESENCE_KEY_PREFIX = "flops:apns:presence:"
 # 用户偏好 hash：field=kind (need_confirm|turn_done|turn_failed|remote_mic_invite)，value="0"/"1"
 _REDIS_PREFS_HASH_PREFIX = "flops:apns:prefs:"
@@ -59,10 +64,6 @@ _APNS_HOSTS = {
 
 # JWT 苹果建议有效期 < 1 小时；这里缓存 50 分钟自动续。
 _JWT_TTL_SECONDS = 50 * 60
-
-
-def _redis_hash_key(user_id: str) -> str:
-    return f"{_REDIS_TOKENS_HASH_PREFIX}{user_id}"
 
 
 def _presence_key(user_id: str) -> str:
@@ -254,24 +255,29 @@ def _redis(app) -> Any:
     return r
 
 
-def _decode_meta(value: Any) -> Dict[str, Any]:
-    if value is None:
-        return {}
-    try:
-        if isinstance(value, bytes):
-            value = value.decode("utf-8")
-        return json.loads(value) if value else {}
-    except Exception:
-        return {}
-
-
 def _list_user_tokens(r, user_id: str) -> List[Tuple[str, Dict[str, Any]]]:
-    """返回 [(token, meta), ...]，按 ts 降序。"""
-    raw = r.hgetall(_redis_hash_key(user_id)) or {}
+    """返回 [(token, meta), ...]，按 apns_token_ts 降序。**数据源为统一 presence 表**：每条带
+    apns_token 的记录产出一条，meta 形态兼容旧字段（env/ts/topic/device_name/identifier_for_vendor/
+    device_id），供 push_event / remote_mic 原样复用。list_known_devices 已顺手惰性剔除 30 天前的
+    僵尸记录（连带其 token）。"""
     items: List[Tuple[str, Dict[str, Any]]] = []
-    for k, v in raw.items():
-        token_hex = k.decode("utf-8") if isinstance(k, bytes) else str(k)
-        items.append((token_hex, _decode_meta(v)))
+    for rec in beacon.list_known_devices(r, user_id, None):
+        token_hex = (rec.get("apns_token") or "").strip()
+        if not token_hex:
+            continue
+        meta: Dict[str, Any] = {
+            "env": rec.get("apns_env") or "",
+            "ts": int(rec.get("apns_token_ts") or 0),
+        }
+        if rec.get("apns_topic"):
+            meta["topic"] = rec["apns_topic"]
+        if rec.get("device_name"):
+            meta["device_name"] = rec["device_name"]
+        if rec.get("identifier_for_vendor"):
+            meta["identifier_for_vendor"] = rec["identifier_for_vendor"]
+        if rec.get("device_id"):
+            meta["device_id"] = rec["device_id"]
+        items.append((token_hex, meta))
     items.sort(key=lambda kv: kv[1].get("ts", 0), reverse=True)
     return items
 
@@ -288,31 +294,38 @@ def _save_user_token(
     identifier_for_vendor: Optional[str] = None,
     device_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    meta: Dict[str, Any] = {
-        "env": env,
-        "ts": int(time.time() * 1000),
-    }
+    """把 APNs token merge 进该设备的 presence 记录（keyed by device_id）。只碰 apns_* 字段，不覆盖
+    beacon 写的 presence 本体（见 beacon.merge_apns_fields）。
+
+    device_id 由客户端随注册上报（beacon 设备身份 {platform}_{uuid}）；理论上现客户端都带，缺失时
+    用 token 派生一个合成 ios_apns_<hash> 兜底，保证仍能落进统一表（去重/唤醒仍可用）。"""
+    did = (device_id or "").strip()
+    if not did:
+        did = f"ios_apns_{hashlib.sha256(device_token.encode('utf-8')).hexdigest()[:16]}"
+    beacon.merge_apns_fields(
+        r, user_id, did,
+        apns_token=device_token,
+        apns_env=env,
+        apns_topic=(topic or ""),
+        device_name=(device_name or ""),
+        identifier_for_vendor=(identifier_for_vendor or ""),
+    )
+    # 兼容旧返回形态（register 端点回给客户端）；ua 不再入库（presence 记录无此字段），仅原样回显。
+    meta: Dict[str, Any] = {"env": env, "ts": int(time.time() * 1000), "device_id": did}
     if device_name:
         meta["device_name"] = device_name
     if ua:
         meta["ua"] = ua
     if topic:
         meta["topic"] = topic
-    # 同机 dev/prod 双 build 共享同一 identifierForVendor；remote_mic /phones 据此把同一台物理机
-    # 折成一条（老客户端不带此字段则保持旧行为不去重）。
     if identifier_for_vendor:
         meta["identifier_for_vendor"] = identifier_for_vendor
-    # beacon device_id（{platform}_{uuid}）：把 APNs token 与新的设备信标身份关联起来。remote_mic
-    # invite 给后台 iOS 发唤醒推送时，用它把「beacon 里选中的 device_id」映射回具体 token
-    # （老客户端不带此字段 → 仅靠 phone_token_hash 旧径寻址，保持兼容）。
-    if device_id:
-        meta["device_id"] = device_id
-    r.hset(_redis_hash_key(user_id), device_token, json.dumps(meta, ensure_ascii=False))
     return meta
 
 
 def _delete_user_token(r, user_id: str, device_token: str) -> int:
-    return int(r.hdel(_redis_hash_key(user_id), device_token) or 0)
+    """清掉某 token（410/Unregistered 时）—— 抹掉对应记录的 apns_* 字段，保留 presence 本体。"""
+    return beacon.clear_apns_token(r, user_id, device_token)
 
 
 # ----------------------------- presence / prefs -----------------------------

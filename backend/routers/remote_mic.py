@@ -1,7 +1,7 @@
 """跨设备语音输入（「电脑主导邀请」模型）—— 控制面。
 
 REST /api/remote_mic/*：
-    GET  /phones                     电脑列出本账号可收音的手机（APNs token 注册表 + presence）
+    GET  /phones                     电脑列出本账号可收音的手机（统一 presence 表一张 HGETALL）
     POST /invite                     电脑发起邀请：写 Redis 邀请 + 双通道下发（手机后台→APNs
                                      kind=remote_mic_invite；前台→inbox SSE type=remote_mic_invite）
     GET  /invite/{invite_id}         查邀请/连接状态。手机进页后每次按住前也来查一次 ——
@@ -35,7 +35,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 import app_state
-from common.push_apns import _list_user_tokens, _read_presence, push_event
+from common.push_apns import _list_user_tokens, push_event
 from routers import beacon
 
 logger = logging.getLogger(__name__)
@@ -56,8 +56,6 @@ _SESSION_TTL_SECONDS = 2 * 3600
 # 几秒清没差别，但活手机遇网络抖动（电梯/隧道）误判会中断在用会话。只对上报过心跳（hb 标记）
 # 的新客户端生效；老客户端无 /ping，保持旧行为（仅靠 2h TTL 自然过期），不被本机制误判。
 _HEARTBEAT_STALE_MS = 20 * 1000
-# token 注册时间早于此视为「离线」候选（手机端每次启动会重新 register，长期未刷新说明久未打开）
-_TOKEN_STALE_MS = 30 * 24 * 3600 * 1000
 
 
 def _redis():
@@ -73,17 +71,14 @@ def token_hash(device_token: str) -> str:
 
 
 def _resolve_token_for_device_id(r, user_id: str, device_id: str) -> Optional[str]:
-    """给一个 beacon device_id，从 APNs token 注册表里找回它的 token（供后台 iOS 唤醒）。
-
-    新客户端注册 token 时把 device_id 写进 meta（见 common/push_apns._save_user_token），据此
-    反查。同一 device_id 可能对应多条 token（dev/prod 双 build 少见地共用一个 install 不会发生，
-    但环境切换会留旧 token）——取 _list_user_tokens 已排好的最新那条。Android / 未注册 → None。"""
+    """给一个 device_id，从统一 presence 表里取它的 apns_token（供后台 iOS 唤醒）。一条记录一台设备，
+    apns_token 就在该记录里，直接 HGET 即得。Android（无 token）/ 未注册 → None。"""
     if not device_id:
         return None
-    for tok, meta in _list_user_tokens(r, user_id):  # 已按 ts 降序
-        if (meta.get("device_id") or "").strip() == device_id:
-            return tok
-    return None
+    rec = beacon.load_record(r, user_id, device_id)
+    if not rec:
+        return None
+    return (rec.get("apns_token") or "").strip() or None
 
 
 def _invite_key(invite_id: str) -> str:
@@ -246,106 +241,49 @@ _AVAILABILITY_RANK = {"online": 2, "wakeable": 1, "offline": 0}
 
 @router.get("/api/remote_mic/phones")
 async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
-    """电脑长按 mic 时列出可用手机。**数据源已切到设备信标（beacon）**：
+    """电脑长按 mic 时列出可用手机。**数据源是统一 presence 表**（一张 HGETALL 搞定）：
 
-    - **在线**（online）= beacon 里有该手机的活记录（前台 / 正握 SSE），能即时经 inbox SSE 送达。
-      **Android 由此自动进列表**（不再依赖 APNs token）。
-    - **可唤醒**（wakeable）= 不在线但有未过期的 APNs token（后台 iOS，可被推送叫醒）。
-    - **离线**（offline）= 不在线，且要么 token 太旧（iOS），要么只在 beacon known 持久集里
-      （Android，无 APNs token）。
+    - **在线**（online）= 记录 state=online 且未超时（前台 / 正握 SSE），能即时经 inbox SSE 送达。
+      Android 与 iOS 一视同仁。
+    - **可唤醒**（wakeable）= 离线但记录带 apns_token（后台 iOS，可被推送叫醒）。
+    - **离线**（offline）= 离线且无 apns_token（Android，或 iOS 未注册推送）。
 
-    **离线 Android 的持久化**：iOS 离线后仍在列表，是因为 APNs token 注册表持久（下面 step 2）；
-    Android 没有 token，beacon 活记录一过期就无处可捞。step 3 从 beacon **known**（持久设备身份，
-    无 TTL）里把离线设备补回来标 offline —— Android 因此离线也不消失，与 iOS 对齐。
-
-    选择键改为 **device_id**（{platform}_{uuid}）；对 iOS 同时带上 token_hash 兜旧桌面端（老构建仍按
-    token_hash 选设备与寻址）。同一物理 iPhone 的 dev/prod 两 install 按 identifierForVendor 去重
-    （beacon 记录与 APNs token 共用一个去重集），只留最新那条。"""
+    离线设备也在列表里 —— presence 记录不随下线删除（leave 只置 state=offline），久未回来的由
+    list_known_devices 按 30 天惰性剔除。选择键 **device_id**（{platform}_{uuid}）；iOS 带 token_hash
+    兜旧桌面端（老构建仍按 token_hash 选设备与寻址）。同机 dev/prod 两 install 按 identifierForVendor
+    去重，只留最近活跃那条（list_known_devices 已按 last_seen 降序，先到者最新）。"""
     r = _redis()
     now_ms = int(time.time() * 1000)
 
-    # by_key: device_id（beacon / 新 token）或 "token:<hash>"（无 device_id 的旧 token）→ 展示条
     by_key: Dict[str, Dict[str, Any]] = {}
     seen_vendors: set = set()
 
-    # 1) beacon 在线手机 —— 权威在线集（含 Android）。idfv 去重：同机 dev/prod 两 install 折成最新一条。
-    live = beacon.list_live_devices(r, user_id, platforms={"ios", "android"})
-    for rec in live:  # list_live_devices 已按 last_seen 降序
+    for rec in beacon.list_known_devices(r, user_id, platforms={"ios", "android"}):  # 已按 last_seen 降序
+        did = (rec.get("device_id") or "").strip()
+        if not did:
+            continue
         idfv = (rec.get("identifier_for_vendor") or "").strip()
         if idfv:
             if idfv in seen_vendors:
                 continue
             seen_vendors.add(idfv)
-        did = (rec.get("device_id") or "").strip()
-        if not did:
-            continue
+
+        tok = (rec.get("apns_token") or "").strip()
+        if beacon.is_online(rec, now_ms):
+            availability = "online"
+        elif tok:
+            availability = "wakeable"  # 后台 iOS：有 token 可 APNs 唤醒
+        else:
+            availability = "offline"   # Android 无 token / iOS 未注册推送
+
         by_key[did] = {
             "device_id": did,
-            "token_hash": "",  # 下面用 APNs token 补上（iOS）
+            "token_hash": token_hash(tok) if tok else "",  # iOS 带；旧桌面靠它选设备/寻址
             "platform": rec.get("platform") or "",
             "device_name": rec.get("device_name") or "",
             "presence": rec.get("state") or "",
             "last_seen_ts": int(rec.get("last_seen_ts") or 0),
-            "availability": "online",
-        }
-
-    # 2) APNs token 注册表：给命中的在线 iOS 设备补 token_hash；后台 iOS（无 beacon 记录）作 wakeable 补进来。
-    for tok, meta in _list_user_tokens(r, user_id):  # 已按 ts 降序
-        did = (meta.get("device_id") or "").strip()
-        idfv = (meta.get("identifier_for_vendor") or "").strip()
-        th = token_hash(tok)
-        ts = int(meta.get("ts") or 0)
-
-        # 该 token 的设备已在线（beacon 命中）→ 只补 token_hash 供旧桌面寻址，记入 idfv 去重集，跳过新增。
-        if did and did in by_key:
-            if not by_key[did]["token_hash"]:
-                by_key[did]["token_hash"] = th
-            if idfv:
-                seen_vendors.add(idfv)
-            continue
-
-        # 该物理机已被在线 beacon 或更新的 token 覆盖（同 idfv）→ 跳过。
-        if idfv and idfv in seen_vendors:
-            continue
-        if idfv:
-            seen_vendors.add(idfv)
-
-        availability = "wakeable" if (now_ms - ts <= _TOKEN_STALE_MS) else "offline"
-        key = did or f"token:{th}"
-        if key in by_key:
-            continue
-        by_key[key] = {
-            "device_id": did,  # 新 token 带；旧 token 为空（旧桌面靠 token_hash 选）
-            "token_hash": th,
-            "platform": "ios",
-            "device_name": meta.get("device_name") or "",
-            "env": meta.get("env") or "",
-            "presence": "",
-            "last_seen_ts": ts,
             "availability": availability,
-        }
-
-    # 3) beacon known（持久设备身份，无 TTL）：给**离线**设备兜底。iOS 靠 APNs 注册表（step 2）离线
-    #    仍可见，Android 无 token —— beacon 活记录一过期就彻底消失。这里把 known 里既不在线（step1）
-    #    也没被 APNs 覆盖（step2）的设备补进来标 offline（Android 无推送，只有 offline，没有 wakeable）。
-    #    device_id / idfv 去重跳过已收录的；known 已按 _KNOWN_STALE_MS 剔除久未见条目。
-    for rec in beacon.list_known_devices(r, user_id, platforms={"ios", "android"}):
-        did = (rec.get("device_id") or "").strip()
-        if not did or did in by_key:
-            continue
-        idfv = (rec.get("identifier_for_vendor") or "").strip()
-        if idfv and idfv in seen_vendors:
-            continue
-        if idfv:
-            seen_vendors.add(idfv)
-        by_key[did] = {
-            "device_id": did,
-            "token_hash": "",   # Android 无 APNs token；旧桌面对 Android 本就无从寻址（走 device_id 新径）
-            "platform": rec.get("platform") or "",
-            "device_name": rec.get("device_name") or "",
-            "presence": "",
-            "last_seen_ts": int(rec.get("last_seen_ts") or 0),
-            "availability": "offline",
         }
 
     phones = sorted(
