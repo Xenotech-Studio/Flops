@@ -1,7 +1,7 @@
 """跨设备语音输入（「电脑主导邀请」模型）—— 控制面。
 
 REST /api/remote_mic/*：
-    GET  /phones                     电脑列出本账号可收音的手机（统一 presence 表一张 HGETALL）
+    GET  /phones                     电脑列出本账号可收音的手机（SCAN presence key 逐个 GET）
     POST /invite                     电脑发起邀请：写 Redis 邀请 + 双通道下发（手机后台→APNs
                                      kind=remote_mic_invite；前台→inbox SSE type=remote_mic_invite）
     GET  /invite/{invite_id}         查邀请/连接状态。手机进页后每次按住前也来查一次 ——
@@ -71,8 +71,8 @@ def token_hash(device_token: str) -> str:
 
 
 def _resolve_token_for_device_id(r, user_id: str, device_id: str) -> Optional[str]:
-    """给一个 device_id，从统一 presence 表里取它的 apns_token（供后台 iOS 唤醒）。一条记录一台设备，
-    apns_token 就在该记录里，直接 HGET 即得。Android（无 token）/ 未注册 → None。"""
+    """给一个 device_id，从该设备的 presence key 里取它的 apns_token（供后台 iOS 唤醒）。一条 key 一台
+    设备，apns_token 就在该记录里，直接 GET 即得。Android（无 token）/ 未注册 → None。"""
     if not device_id:
         return None
     rec = beacon.load_record(r, user_id, device_id)
@@ -241,7 +241,7 @@ _AVAILABILITY_RANK = {"online": 2, "wakeable": 1, "offline": 0}
 
 @router.get("/api/remote_mic/phones")
 async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
-    """电脑长按 mic 时列出可用手机。**数据源是统一 presence 表**（一张 HGETALL 搞定）：
+    """电脑长按 mic 时列出可用手机。**数据源是 presence key**（SCAN 一圈逐 key GET）：
 
     - **在线**（online）= 记录 state=online 且未超时（前台 / 正握 SSE），能即时经 inbox SSE 送达。
       Android 与 iOS 一视同仁。
