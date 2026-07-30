@@ -250,6 +250,36 @@ def _time_offset(start_time: float) -> str:
     return f"+{time.time() - start_time:.3f}s"
 
 
+def _has_broadcasting_phone(redis_client, user_id: str) -> bool:
+    """该用户是否有任一台手机（iOS/Android）开着播报开关（presence 的 broadcast_mode=True）。
+
+    同步 redis-py：SCAN ``flops:presence:{user_id}:*`` 游标遍历逐 key GET，命中一台即短路返回。
+    刻意不复用 beacon.py 的 _scan_device_keys（那是 router 模块，未必同一 import 路径 / 同一 redis 客户端）——
+    照 beacon 一样直接 SCAN 即可。broadcast_mode 是设备级开关 flag（仅 Mobile 上报），不代表正在播报，
+    但足以作为「即便不到 60s 也把用户叫回来」的判据。任何异常（redis 未就绪 / 坏记录）一律视为 False。"""
+    if redis_client is None or not user_id:
+        return False
+    try:
+        pattern = f"flops:presence:{user_id}:*"
+        for key in redis_client.scan_iter(match=pattern, count=500):
+            try:
+                raw = redis_client.get(key)
+                if not raw:
+                    continue
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = raw.decode("utf-8")
+                rec = json.loads(raw)
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("platform") in ("ios", "android") and rec.get("broadcast_mode") is True:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 # 会话存储注入（chatv2_run.set_run_store 同款模式）：staging 的挂起落库要用
 # ConversationStore（merge_meta/save）；startup 一次性注入，None 时挂起落库跳过。
 _conversation_store: Any = None
@@ -879,7 +909,8 @@ class FlopsRunner(Runner):
                         await self.emit(_ev.Cancelled())
                     raise
                 _total_dur = time.time() - request_start_time
-                if _total_dur >= 60.0:
+                # 满 60s 的常规阈值；或任一台手机开着播报开关时不卡阈值，不到 60s 也把用户叫回来
+                if _total_dur >= 60.0 or _has_broadcasting_phone(app_state.redis_client_user, self.user_id):
                     spawn_push(apns_push_event(
                         app_state.redis_client_user, self.user_id, kind="turn_done",
                         title="Flops 已完成本轮",
