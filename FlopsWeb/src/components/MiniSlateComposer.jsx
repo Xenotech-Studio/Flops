@@ -285,8 +285,21 @@ function removeRefByKey(editor, key) {
  * 锚点用 Editor.pointRef 表达，用户在区间外的并发编辑会被 Slate 自动位移吸收。
  */
 function replaceDictationRange(editor, anchor, text, pending) {
-  const start = anchor.startRef.current;
+  let start = anchor.startRef.current;
   const end = anchor.endRef.current;
+  // 自愈：空 composer 起听写时，首帧插入后 Slate 规范化会删掉前导空文本节点，
+  // 使 startRef 失效为 null（endRef 仍指向听写文字末尾，有效）。此时用 end 反推
+  // 重建 startRef——听写文字独占该文本节点，其 offset 0 即听写起点——而不是静默
+  // 丢弃后续所有 dictationUpdate。
+  if (!start && end) {
+    try {
+      anchor.startRef.unref();
+    } catch {
+      /* 已释放 */
+    }
+    start = { path: end.path, offset: 0 };
+    anchor.startRef = Editor.pointRef(editor, start, { affinity: 'backward' });
+  }
   if (!start || !end) return;
   Editor.withoutNormalizing(editor, () => {
     const range = { anchor: start, focus: end };
