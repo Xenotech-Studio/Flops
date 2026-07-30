@@ -36,6 +36,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.streamingContinuesLastAssistant === next.streamingContinuesLastAssistant &&
     prev.setToolCardMode === next.setToolCardMode &&
     prev.onActivateCowriterFromDoc === next.onActivateCowriterFromDoc &&
+    prev.onFocusCoplannerTask === next.onFocusCoplannerTask &&
     prev.onSafetyDecision === next.onSafetyDecision &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
     prev.chatMessagesScrollRef === next.chatMessagesScrollRef &&
@@ -78,6 +79,7 @@ function ChatMessagesThreadInner({
   toolCardViewMode,
   setToolCardMode,
   onActivateCowriterFromDoc,
+  onFocusCoplannerTask,
   onSafetyDecision,
   submittingSafetyReviewId,
   onEditComposerBridgeReady,
@@ -197,6 +199,7 @@ function ChatMessagesThreadInner({
           onSafetyDecision={onSafetyDecision}
           submittingSafetyReviewId={submittingSafetyReviewId}
           onActivateCowriterFromDoc={cowriterFromDoc}
+          onFocusCoplannerTask={onFocusCoplannerTask}
         />
       );
     }

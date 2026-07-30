@@ -77,6 +77,10 @@ import { Paperclip } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
+import CoplannerPane from '../components/CoplannerPane.jsx';
+import CoplannerProjectTreeSidebar from '../components/CoplannerProjectTreeSidebar.jsx';
+import SidebarModeSwitcher from '../components/SidebarModeSwitcher.jsx';
+import './coplanner.css';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
@@ -1041,6 +1045,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cowriterLayoutSeqRef = useRef(0);
   /** 非 hydrate 的 SSE 布局异步应用：用于丢弃过期的 in-flight 解析结果 */
   const cowriterLayoutApplyGenRef = useRef(0);
+
+  /* ───────── Coplanner（任务规划）左栏：与 cowriter 共用同一分栏外壳 + cowriter_layout 端点 ───────── */
+  /** 已打开的 FlowTask 项目 id 列表（多项目 tab）+ 当前 active 项目 */
+  const [coplannerOpenProjectIds, setCoplannerOpenProjectIds] = useState([]);
+  const [coplannerActiveProjectId, setCoplannerActiveProjectId] = useState(null);
+  /** Coplanner 聚焦请求 {requestId,taskId,projectId}：点任务工具卡标题时下发给 CoplannerPane→图面板 */
+  const [coplannerFocusTask, setCoplannerFocusTask] = useState(null);
+  const coplannerFocusTaskSeqRef = useRef(0);
+  /** 聚焦结果 promise 登记表：taskId → { resolve, timer }；FlowChart 经 onFocusResult 回报命中/放弃 */
+  const coplannerFocusResolversRef = useRef(new Map());
+  /** coplanner 区底部聚焦失败 toast（黑底白字，2s 自动消失） */
+  const [coplannerFocusToast, setCoplannerFocusToast] = useState(null);
+  const coplannerFocusToastTimerRef = useRef(null);
+  /** 输入区「任务规划」选项目弹窗 */
+  const [composerCoplannerPickOpen, setComposerCoplannerPickOpen] = useState(false);
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
@@ -1451,26 +1470,71 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
     const layout = payload?.layout;
     if (!layout || typeof layout !== 'object') return hydrateDone();
-    // 服务端 cowriter_layout 已改 per-mode 分桶（无 layout_mode 字段，各 mode 一个子对象）。
-    // Web 仅有 cowriter 一档，故把分桶归一成 cowriter 单槽形态后复用下面既有逻辑；
-    // 旧单槽格式 / 工具驱动 SSE delta 仍带 layout_mode，原样使用（向后兼容）。
+    // 服务端 cowriter_layout 已改 per-mode 分桶（无 layout_mode 字段，各 mode 一个子对象）：
+    //   - 单槽 delta（带 layout_mode，如工具驱动 SSE）：只更新该 mode，不动其它 mode 的本地态。
+    //   - 分桶快照（无 layout_mode，如 hydrate）：全部 mode 权威，据 active_mode + 各桶是否有内容归一可见 mode。
     const rawLayoutMode = typeof layout.layout_mode === 'string' ? layout.layout_mode.trim() : '';
     let mode;
     let cwDocIds;
     let cwActiveDocId;
     let cwFocus;
+    let hasCw = false;
     if (rawLayoutMode) {
       mode = rawLayoutMode;
+      // 单槽 coplanner delta：同步铺 coplanner 态 + 切模式；不碰 cowriter 态。
+      if (mode === 'coplanner') {
+        const provIds = [
+          ...new Set(
+            (Array.isArray(layout.project_ids) ? layout.project_ids : [])
+              .map((x) => String(x || '').trim())
+              .filter(Boolean),
+          ),
+        ];
+        cowriterLayoutApplyGenRef.current += 1;
+        if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+        if (provIds.length === 0) {
+          setChatLayoutMode('default');
+          setCoplannerOpenProjectIds([]);
+          setCoplannerActiveProjectId(null);
+          return hydrateDone();
+        }
+        const activeRaw = String(layout.active_project_id || '').trim();
+        const provActive = activeRaw && provIds.includes(activeRaw) ? activeRaw : provIds[0];
+        setChatLayoutMode('coplanner');
+        setCoplannerOpenProjectIds(provIds);
+        setCoplannerActiveProjectId(provActive);
+        return hydrateDone();
+      }
       cwDocIds = layout.doc_ids;
       cwActiveDocId = layout.active_doc_id;
       cwFocus = layout.focus;
     } else {
       const cw = layout.cowriter && typeof layout.cowriter === 'object' ? layout.cowriter : null;
-      const hasCw = cw && Array.isArray(cw.doc_ids) && cw.doc_ids.length > 0;
-      mode = String(layout.active_mode || '') === 'cowriter' && hasCw ? 'cowriter' : 'default';
+      hasCw = Boolean(cw && Array.isArray(cw.doc_ids) && cw.doc_ids.length > 0);
+      const cp = layout.coplanner && typeof layout.coplanner === 'object' ? layout.coplanner : null;
+      const hasCp = Boolean(cp && Array.isArray(cp.project_ids) && cp.project_ids.length > 0);
+      const activeMode = String(layout.active_mode || '').trim();
+      // 归一可见 mode：active_mode 命中且该桶有内容优先；否则挑有内容的桶（cowriter 优先）；都空 → default。
+      if (activeMode === 'cowriter' && hasCw) mode = 'cowriter';
+      else if (activeMode === 'coplanner' && hasCp) mode = 'coplanner';
+      else if (hasCw) mode = 'cowriter';
+      else if (hasCp) mode = 'coplanner';
+      else mode = 'default';
       cwDocIds = cw?.doc_ids;
       cwActiveDocId = cw?.active_doc_id;
       cwFocus = cw?.focus;
+      // 分桶权威：先同步铺 coplanner 态（open ids + active），使两 mode 可共存 + 模式切换器可用。
+      const cpIds = [
+        ...new Set(
+          (Array.isArray(cp?.project_ids) ? cp.project_ids : [])
+            .map((x) => String(x || '').trim())
+            .filter(Boolean),
+        ),
+      ];
+      const cpActiveRaw = String(cp?.active_project_id || '').trim();
+      const cpActive = cpActiveRaw && cpIds.includes(cpActiveRaw) ? cpActiveRaw : cpIds[0] || null;
+      setCoplannerOpenProjectIds(cpIds);
+      setCoplannerActiveProjectId(cpActive);
     }
     if (mode === 'default') {
       cowriterLayoutApplyGenRef.current += 1;
@@ -1483,6 +1547,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       return hydrateDone();
     }
 
+    // coplanner 为分桶快照的可见 mode：coplanner 态已在上面铺好。若快照不含 cowriter 桶则清 cowriter 态并结束；
+    // 若含 cowriter 桶（hasCw）则继续走下方 resolve 把文档载入态（供切回 cowriter），但可见 mode 保持 coplanner。
+    if (mode === 'coplanner' && !hasCw) {
+      cowriterLayoutApplyGenRef.current += 1;
+      if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      setChatLayoutMode('coplanner');
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
+      setCowriterFocusAnchor(null);
+      setCowriterPendingSubdocTab(null);
+      return hydrateDone();
+    }
+
+    // 可见 mode：'cowriter' 或 'coplanner'(带 cowriter 桶)。resolve 把 cowriter 文档载入态，
+    // chatLayoutMode 落到 targetVisibleMode（coplanner 时文档只入态不显示）。
+    const targetVisibleMode = mode;
     const myGen = ++cowriterLayoutApplyGenRef.current;
     const run = async () => {
       const rawIds = Array.isArray(cwDocIds) ? cwDocIds : [];
@@ -1496,7 +1576,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const provIds = [...new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean))];
         if (provIds.length) {
           const provActive = activeRaw && provIds.includes(activeRaw) ? activeRaw : provIds[0];
-          setChatLayoutMode('cowriter');
+          setChatLayoutMode(targetVisibleMode);
           setCowriterOpenDocIds((prev) =>
             prev.length === provIds.length && prev.every((v, i) => v === provIds[i]) ? prev : provIds,
           );
@@ -1517,7 +1597,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
 
       const { openDocIds, activeDocId, embeddedSubdocId, focusDocId } = resolved;
-      setChatLayoutMode('cowriter');
+      setChatLayoutMode(targetVisibleMode);
       setCowriterOpenDocIds(openDocIds);
       setCowriterActiveDocId(activeDocId);
       if (embeddedSubdocId) {
@@ -1563,6 +1643,284 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [token, getAuthHeaders],
   );
+
+  /* ═══════════════════ Coplanner（任务规划）逻辑 ═══════════════════ */
+  const coplannerOpenProjectIdsRef = useRef([]);
+  const coplannerActiveProjectIdRef = useRef(null);
+  useEffect(() => {
+    coplannerOpenProjectIdsRef.current = coplannerOpenProjectIds;
+  }, [coplannerOpenProjectIds]);
+  useEffect(() => {
+    coplannerActiveProjectIdRef.current = coplannerActiveProjectId;
+  }, [coplannerActiveProjectId]);
+
+  /** Coplanner 多项目落库：复用 cowriter_layout 端点（单槽 delta：layout_mode + project_ids +
+   *  active_project_id）。服务端按 mode 分桶存储，coplanner 桶与 cowriter 桶互不覆盖。
+   *  空列表 = 退回 default（服务端清当前活跃桶 + active_mode 归位到剩余 mode）。落库失败仅告警。 */
+  const persistLeftPaneMultiProject = useCallback(
+    (mode, projectIds, activeProjectId) => {
+      const ids = [
+        ...new Set(
+          (Array.isArray(projectIds) ? projectIds : [])
+            .map((x) => String(x || '').trim())
+            .filter(Boolean),
+        ),
+      ];
+      if (ids.length === 0) {
+        void pushCowriterLayoutToServer({ layout_mode: 'default' });
+        return;
+      }
+      const rawActive = String(activeProjectId || '').trim();
+      const active = rawActive && ids.includes(rawActive) ? rawActive : ids[0];
+      void pushCowriterLayoutToServer({
+        layout_mode: mode,
+        project_ids: ids,
+        active_project_id: active,
+      });
+    },
+    [pushCowriterLayoutToServer],
+  );
+
+  /** Coplanner 落库当前 active 项目：写会话的 flowtask_project_id（服务端反向索引 + 单项回退恢复用）。
+   *  传 null = 解绑。多项目完整列表另由 persistLeftPaneMultiProject 走 cowriter_layout 落库。 */
+  const persistActiveCoplannerProject = useCallback(
+    (pid) => {
+      const next = pid != null && String(pid).trim() ? String(pid).trim() : null;
+      const cid = String(conversationIdRef.current || '').trim();
+      if (!cid || !token) return;
+      fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/flowtask_project`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ flowtask_project_id: next }),
+      }).catch((e) => console.warn('[coplanner] persist flowtask_project_id failed', e));
+    },
+    [token, getAuthHeaders],
+  );
+
+  /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，仅当尚未打开任何项目时
+   *  才回填（避免覆盖用户手动打开/切换的多项目态）。刷新后完整多项目列表由 cowriter_layout hydrate 覆盖。 */
+  const captureConversationBoundProject = useCallback((conv) => {
+    const raw = conv?.flowtask_project_id;
+    const pid = raw != null && String(raw).trim() ? String(raw).trim() : null;
+    if (!pid) return;
+    setCoplannerOpenProjectIds((prev) => (prev.length === 0 ? [pid] : prev));
+    setCoplannerActiveProjectId((prev) => (prev == null ? pid : prev));
+  }, []);
+
+  /** 打开/激活项目：已打开则直接激活，否则加入打开列表并激活；落库多项目列表 + active。
+   *  项目 tab 切换也走这里（onSelectProject），故打开/切换共用同一落库路径。 */
+  const openCoplannerProject = useCallback(
+    (pid) => {
+      const next = pid != null && String(pid).trim() ? String(pid).trim() : null;
+      if (!next) return;
+      setCoplannerOpenProjectIds((prev) => {
+        const list = prev.includes(next) ? prev : [...prev, next];
+        persistLeftPaneMultiProject('coplanner', list, next);
+        return list;
+      });
+      setCoplannerActiveProjectId(next);
+      persistActiveCoplannerProject(next);
+    },
+    [persistActiveCoplannerProject, persistLeftPaneMultiProject],
+  );
+
+  /** 退出 coplanner 模式：回退到有打开项的其它 mode（Web 仅 cowriter），否则 default；清空 coplanner 桶。
+   *  落库 {layout_mode:'default'}：服务端清当前活跃(coplanner)桶，active_mode 归位到剩余 mode（cowriter 或 default）。 */
+  const exitCoplannerMode = useCallback(() => {
+    const fallback = cowriterOpenDocIds.length > 0 ? 'cowriter' : 'default';
+    setChatLayoutMode(fallback);
+    setCoplannerOpenProjectIds([]);
+    setCoplannerActiveProjectId(null);
+    void pushCowriterLayoutToServer({ layout_mode: 'default' });
+  }, [cowriterOpenDocIds.length, pushCowriterLayoutToServer]);
+
+  /** 关某项目：关最后一个 = 退出 coplanner；关 active = 切到下一个；落库多项目列表 + active。 */
+  const closeCoplannerProject = useCallback(
+    (pid) => {
+      const id = String(pid || '').trim();
+      if (!id) return;
+      const prev = coplannerOpenProjectIdsRef.current;
+      const next = prev.filter((x) => x !== id);
+      if (next.length === 0) {
+        exitCoplannerMode();
+        return;
+      }
+      setCoplannerOpenProjectIds(next);
+      const cur = coplannerActiveProjectIdRef.current;
+      const na = cur === id ? next[0] : cur;
+      const active = na && next.includes(na) ? na : next[0];
+      setCoplannerActiveProjectId(active);
+      persistLeftPaneMultiProject('coplanner', next, active);
+      if (active !== cur) persistActiveCoplannerProject(active);
+    },
+    [exitCoplannerMode, persistLeftPaneMultiProject, persistActiveCoplannerProject],
+  );
+
+  /** Coplanner pane 右上角 X：只关当前 active 项目（复用 closeCoplannerProject 的出队 + persist）。 */
+  const closeCoplannerActiveProject = useCallback(() => {
+    const active =
+      String(coplannerActiveProjectIdRef.current || '').trim() ||
+      (coplannerOpenProjectIdsRef.current[0] ? String(coplannerOpenProjectIdsRef.current[0]) : '');
+    if (active) {
+      closeCoplannerProject(active);
+      return;
+    }
+    exitCoplannerMode();
+  }, [closeCoplannerProject, exitCoplannerMode]);
+
+  /** 左栏模式切换（文档 ↔ 项目）：只切 active_mode（mode_only），不动各 mode 桶内容。 */
+  const switchLeftPaneMode = useCallback(
+    (next) => {
+      const m = String(next || '').trim();
+      if (m !== 'cowriter' && m !== 'coplanner') return;
+      setChatLayoutMode(m);
+      void pushCowriterLayoutToServer({ layout_mode: m, mode_only: true });
+    },
+    [pushCowriterLayoutToServer],
+  );
+
+  /** 有打开项的 mode 列表（驱动 SidebarModeSwitcher 只显示可切换目标）。 */
+  const activeLeftPaneModes = useMemo(() => {
+    const modes = [];
+    if (cowriterOpenDocIds.length > 0) modes.push('cowriter');
+    if (coplannerOpenProjectIds.length > 0) modes.push('coplanner');
+    return modes;
+  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length]);
+
+  /** 输入区「任务规划」选中项目：进 coplanner 模式 + 打开该项目（不插消息 pill）。 */
+  const handleOpenCoplannerFromComposer = useCallback(
+    (pid) => {
+      setChatLayoutMode('coplanner');
+      openCoplannerProject(pid);
+    },
+    [openCoplannerProject],
+  );
+
+  /* 聚焦结果 toast 计时器卸载清理 */
+  useEffect(
+    () => () => {
+      if (coplannerFocusToastTimerRef.current) clearTimeout(coplannerFocusToastTimerRef.current);
+    },
+    [],
+  );
+
+  /** FlowChart 回报聚焦结果：失败（任务已删/被过滤）→ coplanner 区底部飘 toast；并 resolve 登记的 promise。 */
+  const handleCoplannerFocusResult = useCallback((taskId, success) => {
+    const key = taskId != null ? String(taskId).trim() : '';
+    if (!success) {
+      const shortId = key.length > 8 ? key.slice(0, 8) : key;
+      setCoplannerFocusToast(`任务 ${shortId} 不存在或已被删除，无法聚焦`);
+      if (coplannerFocusToastTimerRef.current) clearTimeout(coplannerFocusToastTimerRef.current);
+      coplannerFocusToastTimerRef.current = setTimeout(() => setCoplannerFocusToast(null), 2000);
+    }
+    const entry = coplannerFocusResolversRef.current.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    coplannerFocusResolversRef.current.delete(key);
+    entry.resolve(!!success);
+  }, []);
+
+  /** 任务工具卡（create/update/delete）标题点击：进 coplanner + 打开对应项目 + 下发聚焦请求。
+   *  返回 Promise（命中→true / 放弃→false），供卡片 fire-and-forget；失败提示由本组件飘 toast。 */
+  const onFocusCoplannerTask = useCallback(
+    (taskId, projectId) => {
+      const tid = taskId != null ? String(taskId).trim() : '';
+      if (!tid) return Promise.resolve(true);
+      const pid = projectId != null ? String(projectId).trim() : '';
+      setChatLayoutMode('coplanner');
+      if (pid) openCoplannerProject(pid);
+      coplannerFocusTaskSeqRef.current += 1;
+      setCoplannerFocusTask({
+        requestId: coplannerFocusTaskSeqRef.current,
+        taskId: tid,
+        projectId: pid || null,
+      });
+      return new Promise((resolve) => {
+        const map = coplannerFocusResolversRef.current;
+        const prev = map.get(tid);
+        if (prev) {
+          clearTimeout(prev.timer);
+          prev.resolve(true);
+        }
+        const timer = setTimeout(() => {
+          if (map.get(tid)?.resolve === resolve) map.delete(tid);
+          resolve(true);
+        }, 12000);
+        map.set(tid, { resolve, timer });
+      });
+    },
+    [openCoplannerProject],
+  );
+
+  /** Coplanner 任务节点「引用给 AI」：
+   *  mode='task'    → flowtask_task 引用（pointer 模式，content_md 空；后端投影成"用 show_task_tree_in_project
+   *                   定位该任务"提示，agent 按需自取实时状态）。
+   *  mode='subtree' → flowtask_subtree 引用（excerpt 模式；插入时先拉「该任务 + 全部后代」文本子树内嵌 content_md，
+   *                   让 agent 发送时即拿到完整前置依赖链，无需逐个 fetch）。 */
+  const insertFlowtaskTaskRef = useCallback(
+    async ({ taskId, projectId, title, mode = 'task' } = {}) => {
+      const tid = String(taskId || '').trim();
+      const pid = String(projectId || '').trim();
+      if (!tid || !pid) return;
+      const name = String(title || '').trim() || '任务';
+      const insert = (payload) => {
+        const bridge = editComposerBridgeRef.current;
+        if (bridge) {
+          bridge.insertRef(payload);
+          requestAnimationFrame(() => bridge.focus());
+          return;
+        }
+        insertRefIntoComposer(payload);
+        requestAnimationFrame(() => composerRef.current?.focus());
+      };
+      if (mode === 'subtree') {
+        let treeText = '';
+        let count = 0;
+        try {
+          const res = await fetch(
+            `${API_BASE}/flowtask/task_subtree?project_id=${encodeURIComponent(pid)}&task_id=${encodeURIComponent(tid)}`,
+            { headers: getAuthHeaders() },
+          );
+          if (res.ok) {
+            const data = await res.json();
+            treeText = typeof data?.tree === 'string' ? data.tree : '';
+            count = typeof data?.task_count === 'number' ? data.task_count : 0;
+          } else {
+            console.warn('[coplanner] task_subtree fetch failed', res.status);
+          }
+        } catch (e) {
+          console.warn('[coplanner] task_subtree fetch error', e);
+        }
+        insert({
+          key: `flowtask_subtree:${pid}:${tid}`,
+          kind: 'flowtask_subtree',
+          title: `${name} +子树`,
+          mention_text: `@${truncateMentionTitle(name)} +子树`,
+          content_md: treeText,
+          char_count: treeText.length,
+          source: { task_id: tid, project_id: pid, task_count: count },
+        });
+      } else {
+        insert({
+          key: `flowtask_task:${pid}:${tid}`,
+          kind: 'flowtask_task',
+          title: name,
+          mention_text: `@${truncateMentionTitle(name)}`,
+          content_md: '',
+          char_count: 0,
+          source: { task_id: tid, project_id: pid },
+        });
+      }
+    },
+    [insertRefIntoComposer, getAuthHeaders],
+  );
+
+  /** active 项目落在打开列表外（如关掉当前 active）时纠正到首个。 */
+  useEffect(() => {
+    if (chatLayoutMode !== 'coplanner' || coplannerOpenProjectIds.length === 0) return;
+    if (coplannerActiveProjectId && coplannerOpenProjectIds.includes(coplannerActiveProjectId)) return;
+    setCoplannerActiveProjectId(coplannerOpenProjectIds[0]);
+  }, [chatLayoutMode, coplannerOpenProjectIds, coplannerActiveProjectId]);
 
   useEffect(() => {
     const cid = String(conversationId || '').trim();
@@ -1865,16 +2223,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   const cowriterVisible =
     chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0 && Boolean(token);
+  // Coplanner 与 cowriter 互斥可见（chatLayoutMode 二选一），共用同一分栏外壳几何。
+  // coplanner 无需已打开项目即可见（无项目时展示项目选择器兜底，对标 Desktop）。
+  const coplannerVisible = chatLayoutMode === 'coplanner' && Boolean(token);
+  // 左区（cowriter | coplanner）是否可见 + 当前内容类型（coplanner 走 flowbase 宽版桶）。
+  const leftPaneVisible = cowriterVisible || coplannerVisible;
+  const leftPaneDocKind = coplannerVisible ? 'flowbase' : cowriterDocKind;
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
-    if (!cowriterVisible) return cowriterPaneWidth;
+    if (!leftPaneVisible) return cowriterPaneWidth;
     const row = chatBodyRowWidthPx;
-    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset, cowriterDocKind);
-  }, [cowriterVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset, cowriterDocKind]);
+    return effectiveCowriterPaneWidthPx(cowriterPaneWidth, row, cowriterChromeTextPreset, leftPaneDocKind);
+  }, [leftPaneVisible, cowriterPaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset, leftPaneDocKind]);
 
   /** CoWriter 下对话「正文」max-width（px），随 `.chat-body-main` 宽度 clamp */
   const effectiveCowriterChatContentMaxPx = useMemo(() => {
-    if (!cowriterVisible) {
+    if (!leftPaneVisible) {
       return clampCowriterChatContentMaxWidthPx(
         cowriterChatContentUserPx,
         0,
@@ -1886,20 +2250,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       chatBodyMainWidthPx,
       COWRITER_WEB_CHAT_INLINE_PAD_PX,
     );
-  }, [cowriterVisible, cowriterChatContentUserPx, chatBodyMainWidthPx]);
+  }, [leftPaneVisible, cowriterChatContentUserPx, chatBodyMainWidthPx]);
 
   /** 窄窗下正文已占满列宽时隐藏右侧拖拽条，避免 handle 的 left+gap 溢出触发横向滚动；拖拽中仍显示 */
   const cowriterChatColumnResizeHandleEligible = useMemo(() => {
-    if (!cowriterVisible || chatBodyMainWidthPx <= 0) return false;
+    if (!leftPaneVisible || chatBodyMainWidthPx <= 0) return false;
     const cap = maxCowriterChatContentWidthForMainPx(
       chatBodyMainWidthPx,
       COWRITER_WEB_CHAT_INLINE_PAD_PX,
     );
     return effectiveCowriterChatContentMaxPx < cap;
-  }, [cowriterVisible, chatBodyMainWidthPx, effectiveCowriterChatContentMaxPx]);
+  }, [leftPaneVisible, chatBodyMainWidthPx, effectiveCowriterChatContentMaxPx]);
 
   const showCowriterChatColumnResizeHandle =
-    cowriterVisible &&
+    leftPaneVisible &&
     (cowriterChatContentResizing || cowriterChatColumnResizeHandleEligible);
 
   /** 正文列占用的横向外宽（与 wide-tree / group 居中估算一致）：正文 max-width + 左右 inline pad */
@@ -1918,19 +2282,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    *   当 chatBodyRowWidthPx 大于等于 these 总和时，外置树作为 flex item 渲染，三者一起居中。
    */
   const cowriterWideTreeActive = useMemo(() => {
-    if (!cowriterVisible) return false;
+    if (!leftPaneVisible) return false;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterExternalTreeWidth + 12;
     const SAFE_PADDING = 40;
-    
+
     // 注意：这里用的是 cowriterPaneEffectiveWidthPx（文档当前实际宽度）
     const totalNeeded = TREE_OCCUPY_W + cowriterPaneEffectiveWidthPx + DOC_SHELL_MARGIN_H + CHAT_MAIN_MAX_W + SAFE_PADDING;
     return chatBodyRowWidthPx >= totalNeeded;
-  }, [cowriterVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
+  }, [leftPaneVisible, cowriterPaneEffectiveWidthPx, chatBodyRowWidthPx, cowriterExternalTreeWidth, cowriterChatMainLayoutOuterPx]);
 
   const cowriterGroupPaddingLeft = useMemo(() => {
-    if (!cowriterVisible) return 0;
+    if (!leftPaneVisible) return 0;
     const CHAT_MAIN_MAX_W = cowriterChatMainLayoutOuterPx;
     const DOC_SHELL_MARGIN_H = 40;
     const TREE_OCCUPY_W = cowriterWideTreeActive ? cowriterExternalTreeWidth + 12 : 0;
@@ -1951,7 +2315,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       return (freeSpace - maxDiff) / 2;
     }
   }, [
-    cowriterVisible,
+    leftPaneVisible,
     cowriterWideTreeActive,
     cowriterExternalTreeWidth,
     cowriterPaneEffectiveWidthPx,
@@ -2237,15 +2601,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [composerAttachMenuOpen]);
 
   useEffect(() => {
-    if (!composerAttachMenuOpen && !composerFlowdocPickOpen) return;
+    if (!composerAttachMenuOpen && !composerFlowdocPickOpen && !composerCoplannerPickOpen) return;
     const onKey = (e) => {
       if (e.key !== 'Escape') return;
       if (composerFlowdocPickOpen) setComposerFlowdocPickOpen(false);
+      else if (composerCoplannerPickOpen) setComposerCoplannerPickOpen(false);
       else setComposerAttachMenuOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [composerAttachMenuOpen, composerFlowdocPickOpen]);
+  }, [composerAttachMenuOpen, composerFlowdocPickOpen, composerCoplannerPickOpen]);
 
   useEffect(() => {
     if (!cowriterVisible) return;
@@ -2359,6 +2724,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             /* ignore */
           }
         }
+        captureConversationBoundProject(updatedConv);
       } catch {
         /* refetch 失败不阻断流式 */
       }
@@ -2630,6 +2996,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             setCowriterActiveDocId(norm.active);
           }
         }
+        // 会话绑定项目的单项回填：仅在 cowriter_layout 未恢复出 coplanner 打开列表时兜底（capture 自身有空判定）。
+        captureConversationBoundProject(data);
       } catch (error) {
         if (error?.name === 'AbortError') return;
         console.error('加载对话失败:', error);
@@ -6415,7 +6783,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           <div
             ref={chatBodyRef}
             className={`chat-body${
-              cowriterVisible ? ' chat-body--cowriter' : ''
+              leftPaneVisible ? ' chat-body--cowriter' : ''
             }${cowriterWideTreeActive ? ' chat-body--cowriter-wide-tree' : ''}`}
             style={{
               ...(cowriterWideTreeActive
@@ -6433,6 +6801,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   activeDocId={cowriterActiveDocId}
                   openDocIds={cowriterOpenDocIds}
                   onOpenDocument={openDocFromExternalTree}
+                />
+                <div
+                  className="cowriter-external-tree-resize-handle"
+                  onMouseDown={onCowriterExternalTreeResizeStart}
+                  title="拖拽调整目录宽度"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-valuenow={cowriterExternalTreeWidth}
+                />
+              </div>
+            ) : null}
+            {/* Coplanner wide-tree 外置项目侧栏（头部含模式切换器）+ 拖拽条，几何与 cowriter 外置树一致。 */}
+            {coplannerVisible && cowriterWideTreeActive ? (
+              <div className="cowriter-external-tree-wrap" aria-label="外置项目目录">
+                <CoplannerProjectTreeSidebar
+                  selectedProjectId={coplannerActiveProjectId}
+                  onSelectProject={(pid) => openCoplannerProject(pid)}
+                  headerSlot={
+                    <SidebarModeSwitcher
+                      mode={chatLayoutMode}
+                      onSelectMode={switchLeftPaneMode}
+                      activeModes={activeLeftPaneModes}
+                    />
+                  }
                 />
                 <div
                   className="cowriter-external-tree-resize-handle"
@@ -6491,13 +6883,56 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 />
               </div>
             ) : null}
+            {/* Coplanner 左栏：与 cowriter 共用分栏外壳（宽度 + resize handle）；两块条件互斥，
+                跨 mode 切换是整列卸载而非隐藏，切回由各自 state 恢复。 */}
+            {coplannerVisible ? (
+              <div
+                className={`cowriter-doc-pane-shell${
+                  cowriterPaneResizing ? ' cowriter-doc-pane-shell--resizing' : ''
+                }`}
+                data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+                data-left-pane-mode="coplanner"
+                data-cowriter-doc-kind="flowbase"
+                style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+              >
+                <CoplannerPane
+                  isActive
+                  layoutMode={chatLayoutMode}
+                  onSelectLayoutMode={switchLeftPaneMode}
+                  onClosePane={closeCoplannerActiveProject}
+                  openProjectIds={coplannerOpenProjectIds}
+                  activeProjectId={coplannerActiveProjectId}
+                  userId={user?.id ? String(user.id) : ''}
+                  onSelectProject={(pid) => openCoplannerProject(pid)}
+                  onCloseProject={(pid) => closeCoplannerProject(pid)}
+                  hideModeSwitcher={cowriterWideTreeActive}
+                  activeLayoutModes={activeLeftPaneModes}
+                  focusTaskRequest={coplannerFocusTask}
+                  onFocusResult={handleCoplannerFocusResult}
+                  onInsertTaskRef={insertFlowtaskTaskRef}
+                />
+                {coplannerFocusToast ? (
+                  <div className="coplanner-focus-toast" role="status">
+                    {coplannerFocusToast}
+                  </div>
+                ) : null}
+                <div
+                  className="cowriter-doc-pane-resize-handle"
+                  onMouseDown={onCowriterPaneResizeStart}
+                  title="拖拽调整项目区宽度"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-valuenow={cowriterPaneEffectiveWidthPx}
+                />
+              </div>
+            ) : null}
             <div
               className={`chat-body-main${
                 showCowriterChatColumnResizeHandle ? ' chat-body-main--cowriter-chat-handle' : ''
               }`}
               ref={chatBodyMainRef}
               style={
-                cowriterVisible
+                leftPaneVisible
                   ? { '--chat-content-max-width': `${effectiveCowriterChatContentMaxPx}px` }
                   : undefined
               }
@@ -6555,6 +6990,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     toolCardViewMode={toolCardViewMode}
                     setToolCardMode={setToolCardMode}
                     onActivateCowriterFromDoc={onActivateCowriterFromDoc}
+                    onFocusCoplannerTask={onFocusCoplannerTask}
                     onSafetyDecision={handleSafetyDecision}
                     submittingSafetyReviewId={submittingSafetyReviewId}
                     onEditComposerBridgeReady={onEditComposerBridgeReady}
@@ -6781,6 +7217,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               >
                                 FlowDoc 文档…
                               </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="composer-attach-menu__item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setComposerAttachMenuOpen(false);
+                                  setComposerCoplannerPickOpen(true);
+                                }}
+                              >
+                                任务规划…
+                              </button>
                             </div>
                           ) : null}
                         </div>
@@ -6995,6 +7443,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 setComposerFlowdocPickOpen(false);
                 insertFlowDocReferenceInComposer(id, detail?.label);
                 onActivateCowriterFromDoc(id);
+              }}
+            />
+          ) : null}
+          {composerCoplannerPickOpen ? (
+            <CoplannerProjectTreeSidebar
+              open
+              presentation="dialog"
+              panelId="composer-coplanner-pick-panel"
+              onClose={() => setComposerCoplannerPickOpen(false)}
+              selectedProjectId={null}
+              onSelectProject={(pid) => {
+                setComposerCoplannerPickOpen(false);
+                handleOpenCoplannerFromComposer(pid);
               }}
             />
           ) : null}
