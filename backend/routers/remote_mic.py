@@ -36,6 +36,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 
 import app_state
 from common.push_apns import _list_user_tokens, _read_presence, push_event
+from routers import beacon
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,20 @@ def _redis():
 def token_hash(device_token: str) -> str:
     """APNs 原始 token 不下发给电脑端，选设备用 sha256 前 16 位指代。"""
     return hashlib.sha256(device_token.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_token_for_device_id(r, user_id: str, device_id: str) -> Optional[str]:
+    """给一个 beacon device_id，从 APNs token 注册表里找回它的 token（供后台 iOS 唤醒）。
+
+    新客户端注册 token 时把 device_id 写进 meta（见 common/push_apns._save_user_token），据此
+    反查。同一 device_id 可能对应多条 token（dev/prod 双 build 少见地共用一个 install 不会发生，
+    但环境切换会留旧 token）——取 _list_user_tokens 已排好的最新那条。Android / 未注册 → None。"""
+    if not device_id:
+        return None
+    for tok, meta in _list_user_tokens(r, user_id):  # 已按 ts 降序
+        if (meta.get("device_id") or "").strip() == device_id:
+            return tok
+    return None
 
 
 def _invite_key(invite_id: str) -> str:
@@ -226,41 +241,90 @@ def delete_session_record(r, session_id: str) -> None:
 
 # ── 路由 ─────────────────────────────────────────────────────────────────────
 
+_AVAILABILITY_RANK = {"online": 2, "wakeable": 1, "offline": 0}
+
+
 @router.get("/api/remote_mic/phones")
 async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
-    """电脑长按 mic 时列出可用手机。presence 是用户级（flops:apns:presence:{user_id}
-    只有一份），每台设备返回同一值；availability 按 presence + token 新旧粗分：
-    foreground→online（在线）/ 其余且 token 未过期→wakeable（推送可唤醒）/ 旧 token→offline。"""
+    """电脑长按 mic 时列出可用手机。**数据源已切到设备信标（beacon）**：
+
+    - **在线**（online）= beacon 里有该手机的活记录（前台 / 正握 SSE），能即时经 inbox SSE 送达。
+      **Android 由此自动进列表**（不再依赖 APNs token）。
+    - **可唤醒**（wakeable）= 不在线但有未过期的 APNs token（后台 iOS，可被推送叫醒）。
+    - **离线**（offline）= token 太旧。
+
+    选择键改为 **device_id**（{platform}_{uuid}）；对 iOS 同时带上 token_hash 兜旧桌面端（老构建仍按
+    token_hash 选设备与寻址）。同一物理 iPhone 的 dev/prod 两 install 按 identifierForVendor 去重
+    （beacon 记录与 APNs token 共用一个去重集），只留最新那条。"""
     r = _redis()
-    presence = _read_presence(r, user_id)
     now_ms = int(time.time() * 1000)
-    phones = []
-    # 同一台物理 iPhone 上 dev + release 两个 build 各注册一条 token（同名又同机），会在菜单里显示
-    # 成两条重名。identifierForVendor 在同机同 vendor 下稳定共享，据此去重：_list_user_tokens 已按
-    # ts 降序，首次见到某 idfv 的即最新那条，其余同 idfv 跳过。老客户端不带 idfv（空）→ 不参与去重，
-    # 保持旧行为原样列出。
-    seen_vendors = set()
-    for tok, meta in _list_user_tokens(r, user_id):
-        idfv = (meta.get("identifier_for_vendor") or "").strip()
+
+    # by_key: device_id（beacon / 新 token）或 "token:<hash>"（无 device_id 的旧 token）→ 展示条
+    by_key: Dict[str, Dict[str, Any]] = {}
+    seen_vendors: set = set()
+
+    # 1) beacon 在线手机 —— 权威在线集（含 Android）。idfv 去重：同机 dev/prod 两 install 折成最新一条。
+    live = beacon.list_live_devices(r, user_id, platforms={"ios", "android"})
+    for rec in live:  # list_live_devices 已按 last_seen 降序
+        idfv = (rec.get("identifier_for_vendor") or "").strip()
         if idfv:
             if idfv in seen_vendors:
                 continue
             seen_vendors.add(idfv)
+        did = (rec.get("device_id") or "").strip()
+        if not did:
+            continue
+        by_key[did] = {
+            "device_id": did,
+            "token_hash": "",  # 下面用 APNs token 补上（iOS）
+            "platform": rec.get("platform") or "",
+            "device_name": rec.get("device_name") or "",
+            "presence": rec.get("state") or "",
+            "last_seen_ts": int(rec.get("last_seen_ts") or 0),
+            "availability": "online",
+        }
+
+    # 2) APNs token 注册表：给命中的在线 iOS 设备补 token_hash；后台 iOS（无 beacon 记录）作 wakeable 补进来。
+    for tok, meta in _list_user_tokens(r, user_id):  # 已按 ts 降序
+        did = (meta.get("device_id") or "").strip()
+        idfv = (meta.get("identifier_for_vendor") or "").strip()
+        th = token_hash(tok)
         ts = int(meta.get("ts") or 0)
-        if presence == "foreground":
-            availability = "online"
-        elif now_ms - ts <= _TOKEN_STALE_MS:
-            availability = "wakeable"
-        else:
-            availability = "offline"
-        phones.append({
-            "token_hash": token_hash(tok),
+
+        # 该 token 的设备已在线（beacon 命中）→ 只补 token_hash 供旧桌面寻址，记入 idfv 去重集，跳过新增。
+        if did and did in by_key:
+            if not by_key[did]["token_hash"]:
+                by_key[did]["token_hash"] = th
+            if idfv:
+                seen_vendors.add(idfv)
+            continue
+
+        # 该物理机已被在线 beacon 或更新的 token 覆盖（同 idfv）→ 跳过。
+        if idfv and idfv in seen_vendors:
+            continue
+        if idfv:
+            seen_vendors.add(idfv)
+
+        availability = "wakeable" if (now_ms - ts <= _TOKEN_STALE_MS) else "offline"
+        key = did or f"token:{th}"
+        if key in by_key:
+            continue
+        by_key[key] = {
+            "device_id": did,  # 新 token 带；旧 token 为空（旧桌面靠 token_hash 选）
+            "token_hash": th,
+            "platform": "ios",
             "device_name": meta.get("device_name") or "",
             "env": meta.get("env") or "",
-            "presence": presence,
+            "presence": "",
             "last_seen_ts": ts,
             "availability": availability,
-        })
+        }
+
+    phones = sorted(
+        by_key.values(),
+        key=lambda p: (_AVAILABILITY_RANK.get(p["availability"], 0), p["last_seen_ts"]),
+        reverse=True,
+    )
     return {"phones": phones}
 
 
@@ -269,23 +333,111 @@ async def remote_mic_invite(
     body: dict = Body(...),
     user_id: str = Depends(get_current_user_id),
 ):
-    """电脑发起邀请。同步 await 推送拿送达结果，delivered=false 时电脑直接提示不可达，
-    不用干等 120s 超时。
+    """电脑发起邀请。同步 await 送达结果，delivered=false 时电脑直接提示不可达，不用干等 120s。
 
-    双通道：手机后台/未知 → APNs 系统通知（点开经 DeepLinkRouter 进录音页）；手机前台 →
-    push_event 按 presence 压掉 APNs、返回 foreground=True，邀请改 tee 到 inbox SSE，
-    FlopsMobile 弹应用内确认卡片。两条通道按 presence 分流，不会同时生效。"""
+    **选择键 device_id（新）**：由**目标设备**的 beacon 在线态选通道 ——
+      · 在线（beacon 有活记录，正握 inbox SSE）→ inbox SSE 定向下发（帧带 target_device_id，
+        四端按各自 beacon device_id 过滤，**Android 通吃**；iOS 同时带 phone_token_hash 兜旧 App）；
+      · 不在线但 iOS 有 APNs token → APNs 唤醒（bypass_presence_gate=True，绕开**用户级** foreground
+        门，别的设备在前台不再压掉这台后台机的唤醒 —— 修掉多设备互压的老 bug）；
+      · 都没有 → 不可达。
+
+    **phone_token_hash（旧）**：老桌面构建的兼容路径，保持原「push_event 按用户级 presence 分流
+    APNs / SSE tee」的行为不变。"""
+    device_id = (body.get("device_id") or "").strip()
     phone_token_hash = (body.get("phone_token_hash") or "").strip()
     desktop_name = (body.get("desktop_name") or "").strip()
     desktop_device_id = (body.get("desktop_device_id") or "").strip()
     conversation_id = (body.get("conversation_id") or "").strip()
-    if not phone_token_hash:
-        raise HTTPException(status_code=400, detail="phone_token_hash is required")
+    if not device_id and not phone_token_hash:
+        raise HTTPException(status_code=400, detail="device_id or phone_token_hash is required")
     if not desktop_device_id:
         # begin/result 帧靠它路由回电脑（inbox SSE 是用户级广播，接收端按此过滤）
         raise HTTPException(status_code=400, detail="desktop_device_id is required")
 
     r = _redis()
+
+    # ── 新路径：device_id（beacon 驱动的通道选择）──────────────────────────────
+    if device_id:
+        if not beacon.owns_device(r, user_id, device_id):
+            raise HTTPException(status_code=404, detail="device_id 不属于当前用户")
+        live_rec = beacon.load_device(r, user_id, device_id)     # 在线？
+        target_token = _resolve_token_for_device_id(r, user_id, device_id)  # iOS 可唤醒？
+        tok_hash = token_hash(target_token) if target_token else ""
+
+        invite_id = uuid.uuid4().hex
+        rec = {
+            "invite_id": invite_id,
+            "user_id": user_id,
+            "status": "pending",
+            "target_device_id": device_id,
+            "phone_token_hash": tok_hash,  # iOS 才有；供旧 App 构建 SSE 过滤兜底
+            "desktop_name": desktop_name,
+            "desktop_device_id": desktop_device_id,
+            "conversation_id": conversation_id,
+            "created_ts": int(time.time() * 1000),
+        }
+        _save_invite(r, rec, INVITE_TTL_SECONDS)
+
+        delivered = False
+        channel: Optional[str] = None
+        reason: Optional[str] = None
+        if live_rec is not None:
+            # 在线 → inbox SSE 定向。帧带 target_device_id（四端过滤），iOS 附 phone_token_hash 兜旧 App。
+            emitter = app_state.remote_mic_invite_emitter
+            if emitter is not None:
+                payload = {
+                    "invite_id": invite_id,
+                    "desktop_name": desktop_name,
+                    "desktop_device_id": desktop_device_id,
+                    "target_device_id": device_id,
+                }
+                if tok_hash:
+                    payload["phone_token_hash"] = tok_hash
+                try:
+                    await emitter(user_id, payload)
+                    delivered, channel = True, "sse"
+                except Exception as e:
+                    logger.warning("[remote_mic] SSE invite emit failed invite=%s: %s", invite_id, e)
+                    reason = "sse_emit_failed"
+            else:
+                reason = "sse_unavailable"
+        elif target_token is not None:
+            # 后台 iOS → APNs 唤醒。bypass_presence_gate：按目标设备选的通道，不受用户级 foreground 干扰。
+            result = await push_event(
+                r, user_id,
+                kind="remote_mic_invite",
+                title=f"{desktop_name or '电脑'} 想用这台手机收音",
+                body="点开进入录音页，说的话会实时出现在电脑上",
+                conversation_id=conversation_id or None,
+                extra={
+                    "invite_id": invite_id,
+                    "desktop_name": desktop_name,
+                    "desktop_device_id": desktop_device_id,
+                },
+                dedup_ttl=10,          # 短去重护双击抖动；取消后马上重邀 10s 即放行
+                dedup_scope=device_id,  # 按目标设备去重，邀请别的设备互不影响
+                only_device_token=target_token,
+                bypass_presence_gate=True,
+            )
+            if int(result.get("sent") or 0) > 0:
+                delivered, channel = True, "apns"
+            else:
+                results = result.get("results") or []
+                reason = result.get("skipped") or (results[0].get("reason") if results else None) or "send_failed"
+        else:
+            reason = "offline"  # 不在线且无可唤醒 token（后台 Android / 未注册）
+
+        return {
+            "invite_id": invite_id,
+            "status": "pending",
+            "delivered": delivered,
+            "channel": channel,
+            "reason": None if delivered else reason,
+            "expires_in": INVITE_TTL_SECONDS,
+        }
+
+    # ── 旧路径：phone_token_hash（老桌面构建兼容，行为不变）────────────────────
     target_token = None
     for tok, _meta in _list_user_tokens(r, user_id):
         if token_hash(tok) == phone_token_hash:

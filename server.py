@@ -2110,6 +2110,7 @@ from routers import tts as _r_tts
 from routers import dev_recorder as _r_dev_recorder
 from routers import dream as _r_dream
 from routers import remote_mic as _r_remote_mic
+from routers import beacon as _r_beacon
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
@@ -2120,6 +2121,7 @@ app.include_router(_r_tts.router)
 app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
 app.include_router(_r_remote_mic.router)  # 跨设备语音输入：电脑长按 mic 邀请手机收音
+app.include_router(_r_beacon.router)  # 设备信标：四端实时在线目录（喂养 remote_mic /phones）
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -6230,11 +6232,11 @@ app_state.remote_dictation_emitter = _inbox_sse_notify_remote_dictation
 
 
 async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, Any]) -> None:
-    """跨设备语音输入邀请（前台通道）：手机在前台时 push_event 按 presence 压掉 APNs，
-    routers/remote_mic.py 把邀请改经这条 SSE 帧下行，FlopsMobile 收到后弹应用内确认卡片
-    （RemoteMicInviteOverlay）。payload 由发送方拼好（invite_id/desktop_name/
-    desktop_device_id/phone_token_hash），这里只补 type 并广播 —— 用户级广播，
-    桌面/Web 端收到后按未知 type 忽略。"""
+    """跨设备语音输入邀请（inbox SSE 定向通道）：目标手机在线（beacon 有活记录，正握 SSE）时，
+    routers/remote_mic.py 把邀请经这条 SSE 帧下行，FlopsMobile 收到后弹应用内确认卡片
+    （RemoteMicInviteOverlay）。payload 由发送方拼好（invite_id/desktop_name/desktop_device_id/
+    target_device_id[新，四端按各自 beacon device_id 过滤]/phone_token_hash[iOS 兜旧 App 构建]），
+    这里只补 type 并广播 —— 用户级广播，非目标端按 device_id 不匹配或未知 type 静默忽略。"""
     line = f"data: {json.dumps({'type': 'remote_mic_invite', **payload}, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)
 
