@@ -286,6 +286,7 @@ def _save_user_token(
     ua: Optional[str],
     topic: Optional[str] = None,
     identifier_for_vendor: Optional[str] = None,
+    device_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "env": env,
@@ -301,6 +302,11 @@ def _save_user_token(
     # 折成一条（老客户端不带此字段则保持旧行为不去重）。
     if identifier_for_vendor:
         meta["identifier_for_vendor"] = identifier_for_vendor
+    # beacon device_id（{platform}_{uuid}）：把 APNs token 与新的设备信标身份关联起来。remote_mic
+    # invite 给后台 iOS 发唤醒推送时，用它把「beacon 里选中的 device_id」映射回具体 token
+    # （老客户端不带此字段 → 仅靠 phone_token_hash 旧径寻址，保持兼容）。
+    if device_id:
+        meta["device_id"] = device_id
     r.hset(_redis_hash_key(user_id), device_token, json.dumps(meta, ensure_ascii=False))
     return meta
 
@@ -375,6 +381,7 @@ async def push_event(
     dedup_ttl: int = 60,
     dedup_scope: Optional[str] = None,
     only_device_token: Optional[str] = None,
+    bypass_presence_gate: bool = False,
 ) -> Dict[str, Any]:
     """统一推送入口；server.py 主流程用 asyncio.create_task 调它，绝不 await。
     （remote_mic 邀请例外：POST /invite 需要拿送达结果直接回给电脑端，同步 await。）
@@ -383,6 +390,8 @@ async def push_event(
     1. kind 在白名单内
     2. 用户偏好该 kind 未关闭
     3. 移动端 presence != foreground（前台不打扰；presence=unknown 视为可推）
+       —— bypass_presence_gate=True 时跳过本条：beacon 定向唤醒已按**目标设备**在线态选好通道
+       （见 routers/remote_mic.py），不该再被**用户级** foreground（可能是另一台设备在前台）压掉。
     4. 同一去重域同一 kind 在 dedup_ttl 秒内未推过（去重域默认 conversation_id，
        dedup_scope 非空时用它 —— 邀请类按目标手机去重，不同手机互不影响）
     5. 全局每用户每分钟未超 _RATE_LIMIT_PER_MIN
@@ -407,7 +416,7 @@ async def push_event(
     if not prefs.get(kind, False):
         return {"sent": 0, "skipped": "pref_off", "results": [], "foreground": foreground}
 
-    if foreground:
+    if foreground and not bypass_presence_gate:
         return {"sent": 0, "skipped": "foreground", "results": [], "foreground": True}
 
     dkey = _dedup_key(user_id, dedup_scope or conversation_id or "", kind)
@@ -494,6 +503,7 @@ def register_push_apns_routes(
         ua = body.get("ua") or None
         topic = (body.get("topic") or "").strip() or None
         identifier_for_vendor = (body.get("identifier_for_vendor") or "").strip() or None
+        device_id = (body.get("device_id") or "").strip() or None
 
         if not device_token or len(device_token) < 32:
             raise HTTPException(status_code=400, detail="invalid device_token")
@@ -506,6 +516,7 @@ def register_push_apns_routes(
             device_token=device_token, env=env,
             device_name=device_name, ua=ua, topic=topic,
             identifier_for_vendor=identifier_for_vendor,
+            device_id=device_id,
         )
         logger.info("[apns] registered user=%s env=%s token=%s...", user_id, env, device_token[:8])
         return {"ok": True, "meta": meta}
