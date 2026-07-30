@@ -3,8 +3,8 @@ APNs（Apple Push Notification service）直连推送：
 
 - 使用 .p8 token-based 认证，ES256 JWT；不依赖 firebase / apns2 等三方库。
 - 通过 HTTP/2 直接 POST 到 api(.sandbox).push.apple.com/3/device/{token}。
-- device token **不再独立存表**：注册时 merge 进统一的 presence 表 `flops:presence:{user_id}`
-  （field=device_id → JSON，含 apns_token/apns_env/apns_topic/apns_token_ts；见 routers/beacon.py），
+- device token **不再独立存表**：注册时 merge 进该设备的独立 presence key `flops:presence:{user_id}:{device_id}`
+  （JSON，含 apns_token/apns_env/apns_topic/apns_token_ts；见 routers/beacon.py），
   与该设备的 beacon 在线态同居一条记录。本模块的 token 存取（_save/_list/_delete）全部转调 beacon
   的 presence helper，push_event / remote_mic 的调用形态（[(token, meta)]）保持不变。
 
@@ -33,7 +33,7 @@ from routers import beacon
 
 logger = logging.getLogger(__name__)
 
-# device token 现存于统一 presence 表（flops:presence:{user}，见 routers/beacon.py），本模块不再自持表。
+# device token 现存于每设备独立 presence key（flops:presence:{user}:{device}，见 routers/beacon.py），本模块不再自持表。
 # 移动端 AppState 上报：value="foreground"|"background"，TTL 由 state 决定（用户级推送抑制，与 presence 表无关）
 _REDIS_PRESENCE_KEY_PREFIX = "flops:apns:presence:"
 # 用户偏好 hash：field=kind (need_confirm|turn_done|turn_failed|remote_mic_invite)，value="0"/"1"
