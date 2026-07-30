@@ -34,17 +34,14 @@ from routers import beacon
 logger = logging.getLogger(__name__)
 
 # device token 现存于每设备独立 presence key（flops:presence:{user}:{device}，见 routers/beacon.py），本模块不再自持表。
-# 移动端 AppState 上报：value="foreground"|"background"，TTL 由 state 决定（用户级推送抑制，与 presence 表无关）
-_REDIS_PRESENCE_KEY_PREFIX = "flops:apns:presence:"
+# APNs 推送抑制门也读同一张设备级 presence 表（有在线 iOS 设备即视作前台可达，见 _has_online_ios_device）；
+# 旧的用户级 flops:apns:presence（foreground/background 字符串）已废弃。
 # 用户偏好 hash：field=kind (need_confirm|turn_done|turn_failed|remote_mic_invite)，value="0"/"1"
 _REDIS_PREFS_HASH_PREFIX = "flops:apns:prefs:"
 # 同一对话同一 kind 的去重
 _REDIS_DEDUP_KEY_PREFIX = "flops:apns:dedup:"
 # 全局每用户限速
 _REDIS_RATE_KEY_PREFIX = "flops:apns:rate:"
-
-_PRESENCE_FOREGROUND_TTL_SECONDS = 90        # 移动端每 60s 心跳一次，留 30s 容差
-_PRESENCE_BACKGROUND_TTL_SECONDS = 24 * 3600
 
 # 偏好默认值（任意未显式写入 Redis 的 kind 都按下表回退）；本表同时是 push_event 的 kind 白名单
 _PREFS_DEFAULTS: Dict[str, bool] = {
@@ -64,10 +61,6 @@ _APNS_HOSTS = {
 
 # JWT 苹果建议有效期 < 1 小时；这里缓存 50 分钟自动续。
 _JWT_TTL_SECONDS = 50 * 60
-
-
-def _presence_key(user_id: str) -> str:
-    return f"{_REDIS_PRESENCE_KEY_PREFIX}{user_id}"
 
 
 def _prefs_key(user_id: str) -> str:
@@ -328,28 +321,19 @@ def _delete_user_token(r, user_id: str, device_token: str) -> int:
     return beacon.clear_apns_token(r, user_id, device_token)
 
 
-# ----------------------------- presence / prefs -----------------------------
+# ----------------------------- presence gate / prefs -----------------------------
 
-def _read_presence(r, user_id: str) -> str:
-    """返回 'foreground' / 'background' / 'unknown'。foreground 表示移动端正在前台。"""
+def _has_online_ios_device(r, user_id: str) -> bool:
+    """是否存在任意在线 iOS 设备（platform=ios 且 state=online）—— APNs 推送抑制门的判据。
+
+    在线 iOS 设备 = app 正在前台可达（移动端只在可达时才 beacon 心跳，见 routers/beacon.py），
+    此时走应用内通道即可，不必再拿 APNs 打扰。数据源是设备级 presence 表
+    （flops:presence:{user}:*），取代旧的用户级 flops:apns:presence 前台/后台字符串。
+    SCAN 出错时返回 False（宁可漏抑制多推一条，也不因 Redis 抖动漏推）。"""
     try:
-        v = r.get(_presence_key(user_id))
+        return bool(beacon.list_live_devices(r, user_id, {"ios"}))
     except Exception:
-        return "unknown"
-    if v is None:
-        return "unknown"
-    if isinstance(v, bytes):
-        v = v.decode("utf-8", errors="replace")
-    s = (v or "").strip().lower()
-    return s if s in ("foreground", "background") else "unknown"
-
-
-def _write_presence(r, user_id: str, state: str) -> None:
-    state = (state or "").strip().lower()
-    if state not in ("foreground", "background"):
-        return
-    ttl = _PRESENCE_FOREGROUND_TTL_SECONDS if state == "foreground" else _PRESENCE_BACKGROUND_TTL_SECONDS
-    r.set(_presence_key(user_id), state, ex=ttl)
+        return False
 
 
 def _read_prefs(r, user_id: str) -> Dict[str, bool]:
@@ -402,9 +386,10 @@ async def push_event(
     依次判断：
     1. kind 在白名单内
     2. 用户偏好该 kind 未关闭
-    3. 移动端 presence != foreground（前台不打扰；presence=unknown 视为可推）
+    3. 该用户没有在线 iOS 设备（有在线 iOS 设备=前台可达，不打扰；数据源为设备级 presence 表
+       flops:presence:{user}:*，见 _has_online_ios_device）
        —— bypass_presence_gate=True 时跳过本条：beacon 定向唤醒已按**目标设备**在线态选好通道
-       （见 routers/remote_mic.py），不该再被**用户级** foreground（可能是另一台设备在前台）压掉。
+       （见 routers/remote_mic.py），不该再被「本账户某台 iOS 在线」（可能是另一台设备）压掉。
     4. 同一去重域同一 kind 在 dedup_ttl 秒内未推过（去重域默认 conversation_id，
        dedup_scope 非空时用它 —— 邀请类按目标手机去重，不同手机互不影响）
     5. 全局每用户每分钟未超 _RATE_LIMIT_PER_MIN
@@ -412,8 +397,8 @@ async def push_event(
     410/Unregistered 自动清理。
     返回 {"sent": N, "skipped": "<reason>"|None, "results": [...], "foreground": bool}；
     skipped ∈ unknown_kind|no_redis|pref_off|foreground|deduped|rate_limited|no_token。
-    foreground=True 表示手机正在前台（APNs 被本函数压掉）：调用方据此改走应用内通道
-    （remote_mic 邀请 tee 到 inbox SSE 弹确认卡片，见 routers/remote_mic.py）。
+    foreground=True 表示该用户有在线 iOS 设备（前台可达，APNs 被本函数压掉）：调用方据此改走
+    应用内通道（remote_mic 邀请 tee 到 inbox SSE 弹确认卡片，见 routers/remote_mic.py）。
     """
     if kind not in _PREFS_DEFAULTS:
         return {"sent": 0, "skipped": "unknown_kind", "results": [], "foreground": False}
@@ -421,9 +406,8 @@ async def push_event(
         return {"sent": 0, "skipped": "no_redis", "results": [], "foreground": False}
 
     # presence 先于 pref 读：pref 管的是「APNs 打扰」，而 foreground 信号还要供调用方
-    # 决定应用内通道，不该被通知偏好一起关掉
-    presence = _read_presence(redis_client, user_id)
-    foreground = presence == "foreground"
+    # 决定应用内通道，不该被通知偏好一起关掉。foreground 语义 = 该用户有在线 iOS 设备。
+    foreground = _has_online_ios_device(redis_client, user_id)
 
     prefs = _read_prefs(redis_client, user_id)
     if not prefs.get(kind, False):
@@ -491,8 +475,8 @@ async def push_event(
         })
 
     logger.info(
-        "[apns] push_event user=%s kind=%s conv=%s sent=%d/%d presence=%s",
-        user_id, kind, conversation_id or "-", sent, len(items), presence,
+        "[apns] push_event user=%s kind=%s conv=%s sent=%d/%d foreground=%s",
+        user_id, kind, conversation_id or "-", sent, len(items), foreground,
     )
     return {"sent": sent, "skipped": None, "results": results, "foreground": foreground}
 
@@ -548,18 +532,6 @@ def register_push_apns_routes(
                 for t, m in items
             ]
         }
-
-    @app.post("/api/push/apns/presence")
-    async def api_apns_presence(
-        body: dict = Body(...),
-        user_id: str = Depends(get_current_user_id),
-    ):
-        state = (body.get("state") or "").strip().lower()
-        if state not in ("foreground", "background"):
-            raise HTTPException(status_code=400, detail="state must be 'foreground' or 'background'")
-        r = _redis(app)
-        _write_presence(r, user_id, state)
-        return {"ok": True, "state": state}
 
     @app.get("/api/push/apns/prefs")
     async def api_apns_prefs_get(user_id: str = Depends(get_current_user_id)):

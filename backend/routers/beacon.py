@@ -31,8 +31,8 @@ APNs 字段由 common/push_apns.py 的注册流程 merge 进同一条记录（ke
 的「半僵尸」按超时判 offline（见 :func:`is_online`）。remote_mic /phones 因此 SCAN 一圈逐 key GET
 就能按 state + apns_token 算出 online / wakeable / offline（见 routers/remote_mic.py）。
 
-与用户级 ``flops:apns:presence``（foreground/background、用来压 APNs 推送）**并列共存**，后者一行
-不动 —— 那是「用户级推送抑制」，本表是「设备级在线目录」，两回事。
+APNs 推送抑制也读本表：``common/push_apns.py`` 的 push_event 用 :func:`list_live_devices` 查「有没有
+在线 iOS 设备」，有则视作前台可达、压掉 APNs（旧的用户级 ``flops:apns:presence`` 字符串已废弃删除）。
 
 本模块所有 Redis 函数**同步**，端点里用 ``asyncio.to_thread`` 包一层，避免同步 redis-py 钉死
 事件循环（本项目卡死事故的经典成因）。
