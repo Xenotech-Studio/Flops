@@ -11,6 +11,7 @@
 一条记录聚合了 beacon presence 本体与 APNs 字段：
 
   device_id, platform, device_name, state,            # presence 本体
+  broadcast_mode,                                      # 播报开关 flag（仅 Mobile 上报；见 ping()）
   last_seen_ts, first_seen_ts, app_version,           # 时间戳 / 版本
   identifier_for_vendor,                               # iOS 同机 dev/prod 去重
   apns_token, apns_env, apns_topic, apns_token_ts      # APNs 字段（nullable，仅 iOS）
@@ -176,12 +177,17 @@ def ping(
     state: str = "",
     identifier_for_vendor: str = "",
     app_version: str = "",
+    broadcast_mode: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """upsert 一台设备的 presence 本体并置 state=online。返回落库后的完整记录。
 
     ping == 「此刻可达」（前台 / app 开着 / tab 可见；四端只在可达时才心跳），故一律 state=online。
     读-改-写：先读既有记录，**保留 apns_* 与 first_seen_ts**，只更新 presence 本体字段。客户端上报的
-    细粒度焦点态（foreground/focused/visible/hidden…）存进 focus 字段（信息位，不参与在线判定）。"""
+    细粒度焦点态（foreground/focused/visible/hidden…）存进 focus 字段（信息位，不参与在线判定）。
+
+    device_name / identifier_for_vendor / app_version / broadcast_mode 只在本次带值时才写入 ——
+    真·merge 语义，允许「只更 broadcast_mode」的轻量 ping（Mobile 切播报开关时顺带打一发）不误清设备名。
+    broadcast_mode 是设备级「播报开关是否打开」flag（仅 Mobile 上报），**不代表播报正在进行**（那是实时 WS 态）。"""
     now_ms = int(time.time() * 1000)
     prev = load_record(r, user_id, device_id) or {}
     first_seen = int(prev.get("first_seen_ts") or 0) or now_ms
@@ -190,11 +196,13 @@ def ping(
     rec.update({
         "device_id": device_id,
         "platform": platform,
-        "device_name": (device_name or "").strip()[:_DEVICE_NAME_MAX_LEN],
         "state": "online",
         "last_seen_ts": now_ms,
         "first_seen_ts": first_seen,
     })
+    dn = (device_name or "").strip()[:_DEVICE_NAME_MAX_LEN]
+    if dn:  # 空名不覆盖：只更 broadcast_mode 的轻量 ping 不带名，保留既有 device_name
+        rec["device_name"] = dn
     focus = (state or "").strip().lower()[:32]
     if focus:
         rec["focus"] = focus
@@ -204,6 +212,8 @@ def ping(
     av = (app_version or "").strip()
     if av:
         rec["app_version"] = av[:64]
+    if broadcast_mode is not None:  # 仅在本次带值时写；bool(False) 也要落库，故判 is not None 而非 truthy
+        rec["broadcast_mode"] = bool(broadcast_mode)
 
     try:
         _save_record(r, user_id, device_id, rec)
@@ -378,6 +388,7 @@ async def beacon_ping(
     if platform not in VALID_PLATFORMS:
         raise HTTPException(status_code=400, detail=f"platform must be one of {sorted(VALID_PLATFORMS)}")
 
+    bm = body.get("broadcast_mode")
     r = _redis()
     rec = await asyncio.to_thread(
         ping,
@@ -389,6 +400,7 @@ async def beacon_ping(
         state=str(body.get("state") or ""),
         identifier_for_vendor=str(body.get("identifier_for_vendor") or ""),
         app_version=str(body.get("app_version") or ""),
+        broadcast_mode=bm if isinstance(bm, bool) else None,  # 可选 flag：非 bool（含缺省）→ None 不触碰该字段
     )
     return {"ok": True, "device": rec}
 
