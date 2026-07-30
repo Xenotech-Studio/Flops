@@ -27,9 +27,16 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
 # FlowTask 任务读写工具 → 驱动 CoPlanner 打开对应项目（对标 FLOWDOC_COWRITER_TOOLS 之于 cowriter）。
 FLOWTASK_COPLANNER_TOOLS = frozenset(
     {
+        # 写类：改动任务本身 → 开 CoPlanner 展示所在项目
         "create_task",
         "update_task",
         "delete_task",
+        # 跨项目移动：改动树结构 → 聚焦目标项目
+        "move_task_to_project",
+        # 读类：查看任务树/列表本就是规划动作 → 顺势打开 CoPlanner
+        "show_task_tree_in_project",
+        "get_tasks",
+        # 注：list_flowtask_projects 只是导航取 project_id，不开 CoPlanner。
     }
 )
 
@@ -253,6 +260,50 @@ def apply_cowriter_layout_after_flowdoc_tool(
     }
 
 
+def _coplanner_projects_from_tool(
+    tool_name: str,
+    parsed_args: Dict[str, Any],
+    result: Dict[str, Any],
+) -> tuple:
+    """
+    从一次 flowtask 工具调用推断 CoPlanner 应涉及的项目。
+    返回 ``(add_ids, active_project_id)``：
+      - ``add_ids``：本次要并入 project_ids 的项目 id 列表（去重由上层负责）。
+      - ``active_project_id``：明确要聚焦的项目；``""`` 表示不强扭焦点（由上层沿用旧值）。
+
+    各工具口径：
+      - get_tasks：跨项目平铺列表，无单一 project_id；从 result.tasks 收集去重项目，
+        active 留空（读操作不抢占用户当前焦点，除非此前从未聚焦过）。
+      - move_task_to_project：聚焦目标项目（result/args 的 target_project_id）。
+      - create/update/delete_task、show_task_tree_in_project：单项目；成功 result 均回带
+        project_id，create_task 的 args 也带 → 优先 result 回退 args。
+    """
+    if tool_name == "get_tasks":
+        ids: List[str] = []
+        seen: Set[str] = set()
+        tasks = result.get("tasks")
+        if isinstance(tasks, list):
+            for t in tasks:
+                if not isinstance(t, dict):
+                    continue
+                pid = str(t.get("project_id") or "").strip()
+                if pid and pid not in seen:
+                    seen.add(pid)
+                    ids.append(pid)
+        return ids, ""
+
+    if tool_name == "move_task_to_project":
+        pid = str(
+            result.get("target_project_id")
+            or parsed_args.get("target_project_id")
+            or ""
+        ).strip()
+        return ([pid] if pid else []), pid
+
+    pid = str(result.get("project_id") or parsed_args.get("project_id") or "").strip()
+    return ([pid] if pid else []), pid
+
+
 def apply_coplanner_layout_after_flowtask_tool(
     conversation: Dict[str, Any],
     conversation_id: str,
@@ -274,29 +325,47 @@ def apply_coplanner_layout_after_flowtask_tool(
         parsed_args = {}
     if not isinstance(result, dict):
         result = {}
-    # project_id：create_task 的 args 带 project_id；update/delete 的 args 只带 task_id，
-    # 但三种工具的成功 result 都回带了 project_id → 统一优先取 result，回退 args。
-    project_id = str(result.get("project_id") or parsed_args.get("project_id") or "").strip()
-    if not project_id:
-        return None
+
+    # 每个工具口径不同地给出「涉及哪些项目」+「聚焦哪个」：
+    add_ids, active_project_id = _coplanner_projects_from_tool(
+        tool_name, parsed_args, result
+    )
 
     # 分桶结构：工具驱动只写 coplanner 子桶。coplanner 是多项目布局（project_ids 数组 +
     # active_project_id），对标 cowriter 的 doc_ids / active_doc_id。
     bucket = bucketize_cowriter_layout(conversation.get("cowriter_layout"))
     prev_ids: List[str] = []
+    prev_active = ""
     prev_cp = bucket.get("coplanner")
     if isinstance(prev_cp, dict):
         raw = prev_cp.get("project_ids")
         if isinstance(raw, list):
             prev_ids = [str(x).strip() for x in raw if str(x).strip()]
+        prev_active = str(prev_cp.get("active_project_id") or "").strip()
 
-    new_ids = _merge_doc_ids(prev_ids, project_id)  # 通用「去重列表 + 追加 id」，对 project_id 同样适用
+    # 「去重列表 + 追加 id」，对 project_id 同样适用；逐个并入本次涉及的项目。
+    new_ids = list(prev_ids)
+    for pid in add_ids:
+        new_ids = _merge_doc_ids(new_ids, pid)
+
+    # active 解析：读类 get_tasks 不强扭焦点——沿用旧 active（若仍在列表内），否则取首个；
+    # 写/移动/看树类给了明确 active，则并入列表并聚焦它。
+    if not active_project_id:
+        active_project_id = prev_active if prev_active in new_ids else ""
+        if not active_project_id and new_ids:
+            active_project_id = new_ids[0]
+    elif active_project_id not in new_ids:
+        new_ids = _merge_doc_ids(new_ids, active_project_id)
+
+    # 无任何可展示项目（如 get_tasks 空结果且此前也没开过）→ 不开。
+    if not new_ids and not active_project_id:
+        return None
 
     seq = int(conversation.get("cowriter_layout_seq") or 0) + 1
     conversation["cowriter_layout_seq"] = seq
     slot: Dict[str, Any] = {
         "project_ids": new_ids,
-        "active_project_id": project_id,
+        "active_project_id": active_project_id,
     }
     bucket["coplanner"] = slot
     bucket["active_mode"] = "coplanner"
