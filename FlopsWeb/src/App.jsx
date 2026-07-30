@@ -13,6 +13,7 @@ import SettingsModalOverlay from './components/SettingsModalOverlay.jsx';
 import DownloadFrn from './pages/DownloadFrn';
 import { DisplaySettingsProvider } from './context/DisplaySettingsContext.jsx';
 import DocumentThemeSync from './components/DocumentThemeSync.jsx';
+import BeaconReporter from './lib/BeaconReporter.jsx';
 import './App.css';
 
 // 保护路由组件
@@ -225,6 +226,7 @@ function AppRoutes() {
 function App() {
   return (
     <AuthProvider>
+      <BeaconReporter />
       <DisplaySettingsProvider>
         <BrowserRouter>
           <DocumentThemeSync />
