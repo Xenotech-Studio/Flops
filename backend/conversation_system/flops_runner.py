@@ -67,6 +67,7 @@ from tools.tool_defs import (
 from common.push_apns import push_event as apns_push_event, spawn_push
 from .chatv2_run import get_run_store
 from .store import (
+    LAYOUT_META_FIELDS,
     pending_send_queue_key,
     pending_task_events_key,
     pop_send_queue_head,
@@ -1636,6 +1637,12 @@ class FlopsRunner(Runner):
             k: v for k, v in final_conversation.items()
             if k not in ("messages", "context_summaries", "message_count", "leaf_msg_id")
         }
+        # 布局字段（cowriter_layout/_seq）整对剔除：两个写者（HTTP 端点 / run 内 agent 工具）
+        # 现在都在改动发生的当下直接 patch 根 key，根 key 恒为最新。session.meta 上的那份只是
+        # 内存投影（且可能是 run 入场快照），拿它 patch 回去只会把用户 run 期间的改动按 run
+        # 起点的值盖掉 ——「布局跑完一轮就回退」的直接根因。收尾一律不写布局。
+        for _lk in LAYOUT_META_FIELDS:
+            _meta_fields.pop(_lk, None)
         await asyncio.to_thread(
             functools.partial(
                 self.runtime.database.patch_meta,
@@ -2789,13 +2796,19 @@ class FlopsRunner(Runner):
         conversation = self.session.meta or {}
         tool_name = call.function.name
         parsed_tool_args = self.parsed_tool_args
-        _cowriter = apply_cowriter_layout_after_flowdoc_tool(
-            conversation, self.conversation_id, tool_name, parsed_tool_args, result
+        # 布局 apply 现在自带"读根 key 基线 + 立刻 patch 回根 key"（与 HTTP 端点同一条路径），
+        # 带同步 Redis I/O → 下线程，别拿 512KB 级根 meta 的往返钉住事件循环拖全站 SSE。
+        _cowriter = await asyncio.to_thread(
+            apply_cowriter_layout_after_flowdoc_tool,
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result,
+            user_id=self.user_id,
         )
         if _cowriter:
             await self.emit(_ev.ProductEvent('cowriter_layout', _cowriter, ensure_ascii=False))
-        _coplanner = apply_coplanner_layout_after_flowtask_tool(
-            conversation, self.conversation_id, tool_name, parsed_tool_args, result
+        _coplanner = await asyncio.to_thread(
+            apply_coplanner_layout_after_flowtask_tool,
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result,
+            user_id=self.user_id,
         )
         if _coplanner:
             await self.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))

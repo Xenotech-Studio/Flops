@@ -1,10 +1,29 @@
 """
 会话 CoWriter 布局：FlowDoc 读/写类工具成功后写入会话 meta（Redis），
 并通过 chat SSE 推送 cowriter_layout 事件（事件本身不入库）。
+
+布局字段（``cowriter_layout`` / ``cowriter_layout_seq``）有两个写者，二者**都**以根 key 为
+唯一真相、都走 ``patch_conversation_root_meta`` 立刻落库：
+
+- **HTTP 端点** ``POST /api/conversations/{cid}/cowriter_layout``：用户开关文档/项目/文件
+  tab、拖树、切 mode；
+- **本模块**（run 内 agent 工具驱动）：读根 key 当基线 → 改 → 立刻 patch 回根 key。
+
+于是"谁后写谁赢"天然成立，run 的 ``session.meta`` 只是内存投影（供 SSE 帧与后续步使用），
+不再是布局的第二份真相 —— run 收尾也就不必再把布局写回去（见 flops_runner 收尾 patch_meta
+对 LAYOUT_META_FIELDS 的剔除），历史上"run 拿入场快照整块盖回根 key"导致的
+"用户 run 期间改的布局跑完一轮就回退"随之消失。
 """
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any, Dict, List, Optional, Set
+
+import app_state
+from conversation_system.store import conversation_meta_key, patch_conversation_root_meta
+
+logger = logging.getLogger(__name__)
 
 FLOWDOC_COWRITER_TOOLS = frozenset(
     {
@@ -191,12 +210,74 @@ def bucketize_cowriter_layout(prev: Any) -> Dict[str, Any]:
     return out
 
 
+def _layout_redis(redis_client: Any = None) -> Any:
+    """布局读写用的 redis client：显式传入优先，否则取进程级用户池 client。"""
+    if redis_client is not None:
+        return redis_client
+    return getattr(app_state, "redis_client_user", None)
+
+
+def _root_layout_base(
+    conversation: Dict[str, Any],
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any = None,
+) -> Dict[str, Any]:
+    """布局改写的基线：优先取根 key 的当前值（与 HTTP 端点同款 read-modify-write）。
+
+    只有读根 key 才能拿到"用户此刻真正打开着哪些 tab"——run 的 ``session.meta`` 是入场快照，
+    拿它当基线会把用户 run 期间关掉的 tab 重新加回来（``_merge_doc_ids`` 是并入语义）。
+    读不到（无 redis / 无 user_id / 会话不存在 / 解析失败）→ 退回内存值，行为与改前一致。
+    """
+    r = _layout_redis(redis_client)
+    if r is None or not user_id or not conversation_id:
+        return conversation
+    try:
+        raw = r.get(conversation_meta_key(user_id, conversation_id))
+        if not raw:
+            return conversation
+        meta = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return conversation
+    return meta if isinstance(meta, dict) else conversation
+
+
+def _persist_layout_pair(
+    conversation: Dict[str, Any],
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any = None,
+) -> bool:
+    """把刚算好的布局对立刻落根 key —— 与 HTTP 端点同一条 meta-only patch 路径。
+
+    值与 seq 整对写（只写一个会让下次比较/hydrate 错位）。失败只告警：布局是体验层状态，
+    落不下去不该让工具结果本身失败。
+    """
+    r = _layout_redis(redis_client)
+    if r is None or not user_id or not conversation_id:
+        return False
+    try:
+        return patch_conversation_root_meta(
+            r,
+            conversation_meta_key(user_id, conversation_id),
+            {
+                "cowriter_layout": conversation.get("cowriter_layout"),
+                "cowriter_layout_seq": conversation.get("cowriter_layout_seq"),
+            },
+        )
+    except Exception as e:  # noqa: BLE001 — 布局落库失败不该冒泡打断工具结果
+        logger.warning("工具驱动布局写根 key 失败 conv=%s: %s", conversation_id, e)
+        return False
+
+
 def apply_cowriter_layout_after_flowdoc_tool(
     conversation: Dict[str, Any],
     conversation_id: str,
     tool_name: str,
     parsed_args: Dict[str, Any],
     result: Any,
+    user_id: str = "",
+    redis_client: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """
     若本次工具应驱动 CoWriter，则更新 conversation 的 cowriter_layout / cowriter_layout_seq，
@@ -224,7 +305,9 @@ def apply_cowriter_layout_after_flowdoc_tool(
         return None
 
     # 分桶结构：工具驱动只写 cowriter 子桶，保留 coplanner/cocoder 等其它 mode 的数据。
-    bucket = bucketize_cowriter_layout(conversation.get("cowriter_layout"))
+    # 基线取根 key 当前值（读不到才退回内存），与 HTTP 端点同款 read-modify-write。
+    _base = _root_layout_base(conversation, user_id, conversation_id, redis_client)
+    bucket = bucketize_cowriter_layout(_base.get("cowriter_layout"))
     prev_ids: List[str] = []
     prev_cw = bucket.get("cowriter")
     if isinstance(prev_cw, dict):
@@ -239,7 +322,7 @@ def apply_cowriter_layout_after_flowdoc_tool(
     elif tool_name == "doc_patch_as_md":
         focus = _focus_from_patch(parsed_args, result)
 
-    seq = int(conversation.get("cowriter_layout_seq") or 0) + 1
+    seq = int(_base.get("cowriter_layout_seq") or 0) + 1
     conversation["cowriter_layout_seq"] = seq
     slot: Dict[str, Any] = {
         "doc_ids": new_ids,
@@ -250,6 +333,9 @@ def apply_cowriter_layout_after_flowdoc_tool(
     bucket["cowriter"] = slot
     bucket["active_mode"] = "cowriter"
     conversation["cowriter_layout"] = bucket
+    # 立刻落根 key：本模块与 HTTP 端点是同一条 patch 路径上的两个写者，谁后写谁赢。
+    # session.meta 的赋值保留 —— 它是 SSE 帧与后续步要用的内存投影，但不再是落库来源。
+    _persist_layout_pair(conversation, user_id, conversation_id, redis_client)
 
     # SSE 事件仍走单模式 delta 形态（带 layout_mode）：前端 SSE 分支不变，只处理 cowriter 一档。
     return {
@@ -310,6 +396,8 @@ def apply_coplanner_layout_after_flowtask_tool(
     tool_name: str,
     parsed_args: Dict[str, Any],
     result: Any,
+    user_id: str = "",
+    redis_client: Any = None,
 ) -> Optional[Dict[str, Any]]:
     """
     若本次工具应驱动 CoPlanner，则更新 conversation 的 cowriter_layout / cowriter_layout_seq
@@ -333,7 +421,9 @@ def apply_coplanner_layout_after_flowtask_tool(
 
     # 分桶结构：工具驱动只写 coplanner 子桶。coplanner 是多项目布局（project_ids 数组 +
     # active_project_id），对标 cowriter 的 doc_ids / active_doc_id。
-    bucket = bucketize_cowriter_layout(conversation.get("cowriter_layout"))
+    # 基线同 cowriter：优先根 key 当前值，与 HTTP 端点同款 read-modify-write。
+    _base = _root_layout_base(conversation, user_id, conversation_id, redis_client)
+    bucket = bucketize_cowriter_layout(_base.get("cowriter_layout"))
     prev_ids: List[str] = []
     prev_active = ""
     prev_cp = bucket.get("coplanner")
@@ -361,7 +451,7 @@ def apply_coplanner_layout_after_flowtask_tool(
     if not new_ids and not active_project_id:
         return None
 
-    seq = int(conversation.get("cowriter_layout_seq") or 0) + 1
+    seq = int(_base.get("cowriter_layout_seq") or 0) + 1
     conversation["cowriter_layout_seq"] = seq
     slot: Dict[str, Any] = {
         "project_ids": new_ids,
@@ -370,6 +460,8 @@ def apply_coplanner_layout_after_flowtask_tool(
     bucket["coplanner"] = slot
     bucket["active_mode"] = "coplanner"
     conversation["cowriter_layout"] = bucket
+    # 同 cowriter：立刻落根 key，session.meta 只留内存投影。
+    _persist_layout_pair(conversation, user_id, conversation_id, redis_client)
 
     # SSE 单模式 delta（带 layout_mode=coplanner）：前端 applyCowriterLayoutFromServerPayload
     # 的 coplanner 分支读 project_ids / active_project_id，无需改前端。
