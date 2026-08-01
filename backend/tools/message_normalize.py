@@ -344,6 +344,30 @@ def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _flops_ref_attr_escape(value: Any) -> str:
+    """把任意值转成可安全嵌进 `<flops_ref name="...">` 的属性文本。
+
+    此前属性一律裸拼 f-string：commit subject 里一个双引号（`fix: don't break "foo"`）就能把标签
+    截断成非法 XML——模型侧读到半截属性，assistant 侧的 pill 解析（前端 `([^"]*)`）更是直接错位。
+    这里做最小实体转义（& < > " 四个）并把换行压成空格（属性值不允许裸换行）。
+    前端 `parseAttrs` 已配套反转义，模型侧则本来就按 XML 常识读。"""
+    s = "" if value is None else str(value)
+    s = (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+    return s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _flops_ref_attr(name: str, value: Any) -> str:
+    """渲染单个已转义的属性对。bool 统一成小写 true/false（`staged="False"` 对模型是噪声）。"""
+    if isinstance(value, bool):
+        value = "true" if value else "false"
+    return f'{name}="{_flops_ref_attr_escape(value)}"'
+
+
 def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
     """根据 kind 给模型一行可读的"如何获取/重新获取"提示。未知 kind 返回空串。"""
     if not isinstance(source, dict):
@@ -386,7 +410,63 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         if url:
             return f'fetch_url(url="{url}")'
         return ""
+    if kind in _FLOPS_REF_GIT_KINDS:
+        return _flops_ref_git_hint(kind, source)
+    if kind in _FLOPS_REF_SHELL_KINDS:
+        return _flops_ref_shell_hint(kind, source)
     return ""
+
+
+_FLOPS_REF_GIT_KINDS = {"git_commit", "git_commit_file", "git_working_file"}
+_FLOPS_REF_SHELL_KINDS = {"shell_selection", "shell_session"}
+
+
+def _flops_ref_git_hint(kind: str, source: Dict[str, Any]) -> str:
+    """git refs 统一走 local_exec_command — 幂等、安全，agent 自己跑 git 命令。"""
+    device_id = str(source.get("device_id") or "").strip()
+    repo_path = str(source.get("repo_path") or "").strip()
+    dev = f', device_id="{device_id}"' if device_id else ""
+    repo = f', cwd="{repo_path}"' if repo_path else ""
+    if kind == "git_commit":
+        sha = str(source.get("sha") or source.get("short_sha") or "").strip()
+        cmd = f"git --no-pager show -p {sha}" if sha else "git --no-pager log -1"
+        return f'local_exec_command(command="{cmd}"{repo}{dev})'
+    if kind == "git_commit_file":
+        sha = str(source.get("sha") or source.get("short_sha") or "").strip()
+        rel = str(source.get("rel_path") or "").strip()
+        cmd = f"git --no-pager show {sha} -- {rel}" if sha and rel else "git --no-pager log -1"
+        return f'local_exec_command(command="{cmd}"{repo}{dev})'
+    if kind == "git_working_file":
+        staged = source.get("staged", False)
+        rel = str(source.get("rel_path") or "").strip()
+        flag = "--cached " if staged else ""
+        cmd = f"git --no-pager diff {flag}-- {rel}" if rel else "git --no-pager diff"
+        return f'local_exec_command(command="{cmd}"{repo}{dev})'
+    return ""
+
+
+def _flops_ref_shell_hint(kind: str, source: Dict[str, Any]) -> str:
+    """shell refs 提示：只读型只有快照；可追溯型可调 local_terminal_read 展开。"""
+    term_name = str(source.get("term_name") or "").strip()
+    device_id = str(source.get("device_id") or "").strip()
+    dev = f', device_id="{device_id}"' if device_id else ""
+    term_id = str(source.get("term_id") or "").strip()
+    if kind == "shell_session":
+        name = term_name or "终端"
+        extra = ""
+        if term_id:
+            extra = f"（term_id=\"{term_id}\"）"
+        return f"{name}{extra}：可调 local_terminal_list 列终端，local_terminal_read 读输出{dev}"
+    if kind == "shell_selection":
+        if term_id:
+            anchor = str(source.get("anchor_sha256") or "").strip()
+            if anchor:
+                return (
+                    f'local_terminal_read(term_id="{term_id}", mode="around", '
+                    f'anchor_sha256="{anchor}"{dev}) 展开所选扫描线周围的上下文'
+                )
+            return f'local_terminal_read(term_id="{term_id}", mode="tail"{dev}) {term_name or ""} 尾端'
+        return f"终端选中文字（只读快照，无法回溯上下文）{dev}"
 
 
 def _flops_ref_kind_label(kind: str) -> str:
@@ -403,6 +483,12 @@ def _flops_ref_kind_label(kind: str) -> str:
         return "FlowTask 任务子树"
     if kind == "url_full":
         return "网页"
+    if kind in ("git_commit", "git_commit_file"):
+        return "Git 提交"
+    if kind == "git_working_file":
+        return "Git 工作区文件"
+    if kind in ("shell_selection", "shell_session"):
+        return "终端窗口"
     return "资源"
 
 
@@ -426,26 +512,35 @@ def _flops_ref_host_note(kind: str, source: Dict[str, Any]) -> str:
 
 
 def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
-    """渲染摘录段 <flops_ref ...> 标签的属性串。"""
+    """渲染摘录段 <flops_ref ...> 标签的属性串。所有值经 _flops_ref_attr 转义。"""
     kind = str(r.get("kind") or "")
     key = str(r.get("key") or "")
     title = str(r.get("title") or "")
     char_count = r.get("char_count", 0)
     source = r.get("source") if isinstance(r.get("source"), dict) else {}
     attrs: List[str] = [
-        f'kind="{kind}"',
-        f'key="{key}"',
-        f'title="{title}"',
-        f'char_count="{char_count}"',
+        _flops_ref_attr("kind", kind),
+        _flops_ref_attr("key", key),
+        _flops_ref_attr("title", title),
+        _flops_ref_attr("char_count", char_count),
     ]
     mention = str(r.get("mention_text") or "").strip()
     if mention:
-        attrs.append(f'mention="{mention}"')
-    for sk in ("doc_id", "host_doc_id", "host_title", "path", "line_start", "line_end", "device_id", "url", "task_id", "project_id", "task_count"):
+        attrs.append(_flops_ref_attr("mention", mention))
+    # 旧版 + git/shell source 字段全部走 _flops_ref_attr 转义
+    for sk in (
+        "doc_id", "host_doc_id", "host_title",
+        "path", "line_start", "line_end", "device_id",
+        "url", "task_id", "project_id", "task_count",
+        # git
+        "sha", "short_sha", "repo_path", "repo_name", "rel_path", "staged", "git_status",
+        # shell
+        "term_id", "term_name", "anchor_sha256", "anchor_nth_from_end", "cwd",
+    ):
         sv = source.get(sk) if isinstance(source, dict) else None
         if sv is None or sv == "":
             continue
-        attrs.append(f'{sk}="{sv}"')
+        attrs.append(_flops_ref_attr(sk, sv))
     return " ".join(attrs)
 
 
@@ -460,12 +555,12 @@ def _flops_ref_assistant_attrs(r: Dict[str, Any]) -> str:
     kind = str(r.get("kind") or "")
     title = str(r.get("title") or "")
     source = r.get("source") if isinstance(r.get("source"), dict) else {}
-    attrs: List[str] = [f'kind="{kind}"', f'title="{title}"']
+    attrs: List[str] = [_flops_ref_attr("kind", kind), _flops_ref_attr("title", title)]
     for sk in ("path", "line_start", "line_end", "device_id"):
         sv = source.get(sk) if isinstance(source, dict) else None
         if sv is None or sv == "":
             continue
-        attrs.append(f'{sk}="{sv}"')
+        attrs.append(_flops_ref_attr(sk, sv))
     return " ".join(attrs)
 
 

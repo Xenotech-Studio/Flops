@@ -714,6 +714,42 @@ LOCAL_EXECUTOR_TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_terminal_read",
+            "description": "**只读**回看执行端上某个交互式终端（Cocoder 终端面板里用户自己开的那种）的 scrollback。**本工具永远不会向用户的 shell 写入任何输入**，只是把已经滚过去的输出解码成纯文本给你看。典型场景：用户在聊天里引用了一段终端输出（你会在 isMeta 的资源引用里看到 term_id 与 anchor_sha256），你想看那段前后的上下文；或用户说「看看我那个终端里跑成什么样了」。两种模式：`mode=\"tail\"` 取最后 lines 行（默认 200，上限 2000）；`mode=\"around\"` 用 anchor_sha256（对**规范化后**文本求的 sha256）在缓冲区里做内容寻址，命中后回它前 before 行、后 after 行——终端一直在滚，行号会漂，内容寻址才稳。anchor 不命中时返回 anchor_found:false 并**降级给出尾部内容**，不报错。终端已被杀/TTL 过期 → 返回 alive:false（结构化，不是错误）。输出里 TUI 全屏区段（vim/htop 等，进过 alternate screen）无法还原成文本，会被折叠成一行占位说明。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "term_id": {"type": "string", "description": "终端会话 ID。来自用户引用的资源里的 term_id；不知道有哪些终端时先用 local_terminal_list。"},
+                    "mode": {"type": "string", "enum": ["tail", "around"], "description": "tail=取末尾若干行；around=按 anchor_sha256 内容寻址取上下文。默认 tail。"},
+                    "lines": {"type": "integer", "description": "可选，仅 mode=tail。取末尾多少行，默认 200，上限 2000。"},
+                    "anchor_sha256": {"type": "string", "description": "可选，仅 mode=around。锚点文本规范化后的 sha256 十六进制串（用户引用终端片段时由客户端算好一并带上）。"},
+                    "anchor_text": {"type": "string", "description": "可选，仅 mode=around。直接给锚点原文（服务端自己规范化后求 sha256 再找）。与 anchor_sha256 二选一，都给时以 anchor_sha256 为准。"},
+                    "nth_from_end": {"type": "integer", "description": "可选，仅 mode=around。同一段文本在缓冲区里重复出现时取倒数第几个匹配，默认 1（最靠后的那次）。"},
+                    "before": {"type": "integer", "description": "可选，仅 mode=around。锚点之前取多少行，默认 40，上限 500。"},
+                    "after": {"type": "integer", "description": "可选，仅 mode=around。锚点之后取多少行，默认 40，上限 500。"}
+                },
+                "required": ["term_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_terminal_list",
+            "description": "列出执行端上当前存在的交互式终端会话：term_id / 是否存活 / 初始 cwd / 已缓冲行数 / 是否 attach 着客户端。用于「用户提到某个终端但没给 term_id」时先找到它，再用 local_terminal_read 回看。只读，不影响任何会话。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"}
+                },
+                "required": []
+            }
+        }
+    },
 ]
 
 
@@ -742,6 +778,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_task_list": ["executor.task.list"],
     "local_task_stop": ["executor.task.stop"],
     "local_task_wait": ["executor.task.wait"],
+    "local_terminal_read": ["executor.terminal"],
+    "local_terminal_list": ["executor.terminal"],
     # 仅供 bg_tasks 详情 HTTP 端点内部使用，不进 agent 工具包
     "local_task_detail": ["executor.task.detail"],
     "local_typer_test": [],
@@ -772,6 +810,12 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_task_wait",
         "local_typer_test",
         "local_progress_test",
+    ],
+    # 终端回看：需要显式打开。read 只要有 term_id 就能用（无害），但 list 会枚举用户所有终端会话，
+    # 属于「主动窥视」——两个一起放进独立包，由用户/模型显式 open 后才可见。
+    "/tools/on_executor/terminal": [
+        "local_terminal_read",
+        "local_terminal_list",
     ],
     # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
     "/tools/subagent": [
