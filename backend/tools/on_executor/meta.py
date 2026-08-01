@@ -35,4 +35,27 @@ PACKAGES = [
 凡是你的回复要把用户的注意力指向某处具体代码位置（文件 + 行号），只要已能确定绝对路径、行号与 device_id，就必须在回复中内嵌如下标记，而不是贴 markdown 代码块或写纯文字路径：`[[ref:/absolute/path.js:40-52:dev_abc123]]`。格式为：文件在目标设备上的绝对路径、行号区间（**1 基、含端点**，单行可写 `40-40`）、该文件所在的 **device_id**。**即使你刚 grep 到或读过该段内容，也不要改用代码块去"展示"它**——用引用标记。仅当无法确定路径/行号/device_id 时才退回文字描述。
 可选第 5 段指定显示模式：`[[ref:/absolute/path.js:40-52:dev_abc123:card]]` 会渲染成**代码片段卡片**（server 自动回读该行段当前内容作卡片正文，用户直接看到代码，无需你另贴代码块）；不带该段（或写 `:inline`）则是默认的**行内 pill**（只显示"文件名:行号"，点开才看内容）。要让用户一眼看到那几行代码就用 `:card`，只是顺带指路就用行内。""",
     },
+    {
+        "path": "/tools/on_executor/terminal",
+        "name": "终端回看工具包",
+        "description": "**只读**回看执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）的 scrollback，包含 local_terminal_read（按 tail/around 内容寻址读输出）和 local_terminal_list（列终端会话）。**永远不会向用户的 shell 写入任何输入**。需有在线执行端且打开本包后可用。",
+        "system_prompt": """## 终端回看工具包（已打开）
+
+**何时用**
+- 用户在聊天中引用了一段终端输出（你会看到 shell_selection 资源引用，带 term_id + anchor_sha256），你想看那段前后的上下文 → local_terminal_read(mode="around", anchor_sha256=...)
+- 用户说「看看我那个终端里跑成什么样了」「终端里输出了什么」→ 先用 local_terminal_list 找终端，再 local_terminal_read(mode="tail")
+- 用户提到某个终端但没有给 term_id → local_terminal_list 列所有终端，记住 term_id 后用
+
+**工具**
+- **local_terminal_read**：只读取 scrollback。两种模式：
+  - `mode="tail"`：取最后 lines 行（默认 200，上限 2000）
+  - `mode="around"`：按 anchor_sha256（内容寻址）找锚点行，回它前 before 行、后 after 行。终端一直滚，行号会漂，内容寻址才稳
+  - anchor 不命中时降级返回尾部，不报错。终端已死返回 alive:false
+  - TUI 全屏区段（vim/htop 等）无法还原成文本，折叠为一行占位
+- **local_terminal_list**：列出执行端上当前存在的终端会话（term_id / 存活 / cwd / 缓冲行数 / 是否 attach）
+
+**约束**
+- 只读：绝不向用户 shell 写输入。需要跑命令用 local_exec_command
+- 需要显式打开本包后才可用（list 会枚举用户所有终端，属于显式 opt-in）""",
+    },
 ]
