@@ -10019,6 +10019,11 @@ async def post_conversation_cowriter_layout(
                 # 预览 tab（VS Code 风格临时 tab，标签斜体）：随 open_files 一起写；不在列表内（含 None）则清空。
                 pf = str(body.get("preview_file") or body.get("previewFile") or "").strip()
                 slot["preview_file"] = pf if pf in open_files else None
+                # 终端面板激活项：客户端传裸 key（term:{device}:{id}），open_files 里同一终端可能带
+                # ||name 后缀，故去后缀后比对；不在列表里则清空。
+                at = str(body.get("active_term") or body.get("activeTerm") or "").strip()
+                _terms = {k.split("||", 1)[0] for k in open_files if k.startswith("term:")}
+                slot["active_term"] = at if at in _terms else None
             # 文件树展开状态：可选字段，显式带则写，未带则沿用旧值不丢（与 safe_mode 同款模式）。
             ek_raw = body.get("expanded_keys") if isinstance(body.get("expanded_keys"), list) else body.get("expandedKeys")
             if isinstance(ek_raw, list):
