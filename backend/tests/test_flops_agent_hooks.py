@@ -482,8 +482,8 @@ def test_on_tool_executing_emits_tool_start_and_stream_open():
 
 
 def test_on_tool_result_emits_tool_call_done():
-    _frmod.apply_cowriter_layout_after_flowdoc_tool = lambda *a: None
-    _frmod.apply_coplanner_layout_after_flowtask_tool = lambda *a: None
+    _frmod.apply_cowriter_layout_after_flowdoc_tool = lambda *a, **k: None
+    _frmod.apply_coplanner_layout_after_flowtask_tool = lambda *a, **k: None
     r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="t", arguments="{}"))
     ctx = _ctx()
@@ -542,8 +542,8 @@ def test_on_loop_end_emits_usage():
 
 
 def test_on_tool_result_emits_layout_frames():
-    _frmod.apply_cowriter_layout_after_flowdoc_tool = lambda *a: {"type": "cowriter_layout", "cw": 1}
-    _frmod.apply_coplanner_layout_after_flowtask_tool = lambda *a: None
+    _frmod.apply_cowriter_layout_after_flowdoc_tool = lambda *a, **k: {"type": "cowriter_layout", "cw": 1}
+    _frmod.apply_coplanner_layout_after_flowtask_tool = lambda *a, **k: None
     r = _mk_runner()
     call = _SN(id="c1", function=_SN(name="doc_read", arguments="{}"))
     ctx = _ctx(conversation={}, parsed_tool_args={})

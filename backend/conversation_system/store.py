@@ -1822,6 +1822,15 @@ def patch_conversation_root_meta(
     return True
 
 
+#: 布局字段对（值与 seq 同生共死，任何合并/剔除都必须整对处理）。
+#:
+#: 这两个字段的唯一真相是会话根 key：HTTP 端点 ``POST /api/conversations/{cid}/cowriter_layout``
+#: 与 run 内 agent 工具（``llm_system.cowriter_layout.apply_*``）都在改动发生的当下经
+#: ``patch_conversation_root_meta`` 直接落根 key，谁后写谁赢。故 run 收尾的整体 meta 回写必须
+#: 把这一对整对剔除（见 flops_runner），别拿 ``session.meta`` 里的内存投影去盖根 key。
+LAYOUT_META_FIELDS = ("cowriter_layout", "cowriter_layout_seq")
+
+
 def append_compaction_record_and_set_active(
     r: Any,
     conv_key: str,

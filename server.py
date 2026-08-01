@@ -9458,6 +9458,13 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         "active_skill_prompt",
         "flowtask_project_id",
         "model",
+        # CoWriter/CoPlanner/Cocoder 布局：两个写者（HTTP 端点 POST /cowriter_layout、run 内
+        # agent 工具 apply_cowriter_layout_after_*）都在改动当下直接 patch 根 key，根 key 恒为
+        # 最新 —— 无条件并回来即可。不并的话，run 里带着入场快照的 session.meta 一做全量 SET，
+        # 就把用户本轮改的 tab/分栏整块擦回入场态（run 结束的后台 hydrate 再把它强推回 UI =
+        # 「布局白改了」的直接根因）。
+        "cowriter_layout",
+        "cowriter_layout_seq",
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
