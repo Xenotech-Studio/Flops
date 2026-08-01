@@ -352,6 +352,54 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     await run_proxy()
 
 
+# ── Feishu sync (/api/feishu/*) ────────────────────────────────────────────────
+# FlowDoc standalone's feishu_routes.py (678 lines) handles OAuth, credential
+# management, document listing, and push/pull. CowriterDocPane on Desktop calls
+# these through Flops proxy → flowdoc-server:9993.
+
+@router.api_route("/api/feishu/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def flowdoc_feishu_api_proxy(
+    subpath: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """将 flowdoc-server 的飞书同步 API（/api/feishu/...）经 Flops 转发。"""
+    sub = str(subpath or "").strip().lstrip("/")
+    if not sub or ".." in sub.split("/"):
+        raise HTTPException(status_code=400, detail="invalid feishu path")
+    cid = (conversation_id or "").strip()
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    qp = [(k, v) for k, v in request.query_params.multi_items() if k != "conversation_id"]
+    qs = urlencode(qp) if qp else ""
+    upstream = f"{base_url.rstrip('/')}/api/feishu/{sub}" + (f"?{qs}" if qs else "")
+    headers: Dict[str, str] = {"Authorization": auth_header}
+    body: Optional[bytes] = None
+    if request.method in ("POST", "PUT"):
+        body = await request.body()
+        ct = (request.headers.get("content-type") or "").strip()
+        if ct:
+            headers["Content-Type"] = ct
+    # push/push-all 含视频压缩上传，最长 10 分钟
+    is_push = sub.endswith("/push") or sub.endswith("/push-all")
+    timeout = 600.0 if is_push else 90.0
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            r = await client.request(request.method, upstream, headers=headers, content=body)
+        media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
+        return Response(content=r.content, status_code=r.status_code, media_type=media)
+    except Exception as e:
+        logging.getLogger(__name__).exception("flowdoc feishu proxy error: %s", e)
+        raise HTTPException(status_code=502, detail=str(e))
+
+
 # ── FlowBase (/api/base/*) ────────────────────────────────────────────────────
 # FlowBase is a FlowDoc document type; its backend lives in flowdoc-server (like
 # paper). Flops only proxies — the REST catch-all mirrors flowdoc_paper_api_proxy,
