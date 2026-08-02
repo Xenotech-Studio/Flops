@@ -3737,6 +3737,60 @@ async def cocoder_read_file(
     return await _cocoder_run_local_tool(user_id, active_device_id, "local_read_file", arguments)
 
 
+@app.post("/api/cocoder/read_files")
+async def cocoder_read_files(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    批量读执行端上的多个文件（Cocoder Git 面板批量读回命令输出专用）。
+    body: { "device_id": str, "paths": [str, ...], "max_bytes"?: 200000 }
+    对每个 path 在同一执行端上并发跑 local_read_file（整文件模式，同 200KB 上限），一次 HTTP 往返拿回全部结果，
+    避免 gitBatch 批量执行后逐文件发 read_file 请求的 N 次往返（与 list_dirs 批量端点同构）。
+    返回: { "ok": True, "results": [{"path", "content", "truncated", "error"?}, ...] }（顺序与入参 paths 一致）。
+    单个文件失败不影响其它：该项返回 {"path", "content": "", "truncated": False, "error"}。
+    """
+    requested_executor_id = str(body.get("device_id") or "").strip()
+    raw_paths = body.get("paths")
+    if not isinstance(raw_paths, list):
+        raise HTTPException(status_code=400, detail="paths must be a list")
+    paths: List[str] = [str(p or "") for p in raw_paths]
+    if not requested_executor_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if not paths:
+        return {"ok": True, "results": []}
+
+    max_bytes = body.get("max_bytes")
+    max_bytes = int(max_bytes) if isinstance(max_bytes, (int, float)) and not isinstance(max_bytes, bool) else 200000
+
+    active_device_id = _cocoder_require_online_executor(user_id, requested_executor_id, "local_read_file")
+
+    async def _read_one(path: str) -> Dict[str, Any]:
+        if not path:
+            return {"path": path, "content": "", "truncated": False, "error": "path is required"}
+        result = await _cocoder_run_local_tool(
+            user_id,
+            active_device_id,
+            "local_read_file",
+            {"device_id": active_device_id, "path": path, "max_bytes": max_bytes},
+        )
+        if not result.get("ok"):
+            return {
+                "path": path,
+                "content": "",
+                "truncated": False,
+                "error": str(result.get("error") or "read failed"),
+            }
+        return {
+            "path": path,
+            "content": result.get("content") if isinstance(result.get("content"), str) else "",
+            "truncated": bool(result.get("truncated")),
+        }
+
+    results = await asyncio.gather(*[_read_one(p) for p in paths])
+    return {"ok": True, "results": list(results)}
+
+
 @app.post("/api/cocoder/write_file")
 async def cocoder_write_file(
     body: dict,
