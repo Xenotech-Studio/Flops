@@ -39,6 +39,20 @@ export function getReadyAttachmentsForSend(pendingAttachments) {
 }
 
 /**
+ * 待发队列（agent 在跑时入队）只吃得下图片：服务端 enqueue 的 message 归一化只保留 text /
+ * image_url 两种段，flops_attachment 段会被丢弃，且不像正常发送那样被抽进 metadata。
+ * 所以非图片附件不入队（入了就静默消失），留在 composer 待发行里随下一条真实发送走。
+ *
+ * @param {Array<{ id?: string, status?: string, cosUrl?: string | null, kind?: ChatAttachmentKind }>} pendingAttachments
+ * @returns {Array<Record<string, unknown>>} 原始 pending 条目（含 id，供入队后定点移除）
+ */
+export function getQueueableImageAttachments(pendingAttachments) {
+  return (pendingAttachments || []).filter(
+    (a) => a && a.kind === "image" && a.status === "ready" && a.cosUrl,
+  );
+}
+
+/**
  * @param {string} textTrim
  * @param {Array<{ url: string, filename: string, mimeType: string, kind: ChatAttachmentKind }>} readyItems
  * @returns {string | Array<Record<string, unknown>>}
@@ -212,6 +226,18 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     });
   }, []);
 
+  /** 按 id 定点移除（入队只带走图片段 → 只清掉被带走的那几张，非图片附件仍留在行里）。 */
+  const removePendingAttachmentsByIds = useCallback((ids) => {
+    const kill = new Set((ids || []).filter(Boolean));
+    if (kill.size === 0) return;
+    setPendingAttachments((prev) => {
+      for (const x of prev) {
+        if (kill.has(x?.id) && x?.previewUrl) URL.revokeObjectURL(x.previewUrl);
+      }
+      return prev.filter((x) => !kill.has(x?.id));
+    });
+  }, []);
+
   return {
     pendingAttachments,
     attachmentInputRef,
@@ -220,5 +246,6 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
     handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
+    removePendingAttachmentsByIds,
   };
 }
