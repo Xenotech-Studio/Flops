@@ -65,6 +65,7 @@ import {
   useChatImageAttachments,
   buildChatOutboundMessage,
   getReadyAttachmentsForSend,
+  getQueueableImageAttachments,
 } from '../utils/chatImageAttachments.js';
 import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
@@ -231,6 +232,28 @@ function formatMentionLineRange(lineStart, lineEnd) {
   if (a == null && b == null) return '';
   if (a != null && b != null && a !== b) return `(${a}-${b})`;
   return `(${a ?? b})`;
+}
+
+/* ---- P2 待发队列：条目 content 既可能是纯文本，也可能是多模态数组（text + image_url）。
+ *      下面两个纯函数是「数组 content」在展示/去重/重发各路径上的唯一口径（与 Desktop 同款）。---- */
+
+/** content（string | OpenAI 式数组）→ 纯文本。数组只取 text 段拼接，用于列表展示与按文本去重。 */
+function extractQueueText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('');
+  }
+  return '';
+}
+
+/** content 原样透传给消息/穿插块（string 与数组下游渲染器都识别），其余类型收敛成 ''。 */
+function normalizeQueueContent(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content;
+  return '';
 }
 
 function buildConversationGetUrl(conversationIdStr) {
@@ -819,6 +842,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     handleAttachmentFiles,
     handleRemoveAttachment,
     clearPendingAttachments,
+    removePendingAttachmentsByIds,
   } = useChatImageAttachments({
     getServerBaseUrl: useCallback(() => '', []),
     getUploadHeaders: useCallback(() => {
@@ -4118,7 +4142,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 });
                 syncBlocks();
                 {
-                  const _t = typeof data.content === 'string' ? data.content : '';
+                  const _t = extractQueueText(data.content);
                   setLiveInjections((p) => p.filter((it) => it.text !== _t));
                 }
               } else if (data.type === 'task_event') {
@@ -4141,12 +4165,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   ]);
                 }
                 {
-                  const _tc = typeof data.content === 'string' ? data.content : '';
+                  // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+                  const _tc = normalizeQueueContent(data.content);
+                  const _tcText = extractQueueText(_tc);
                   setMessages((prev) => [
                     ...prev,
                     { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' },
                   ]);
-                  setSendQueue((q) => q.filter((it) => it.text !== _tc));
+                  setSendQueue((q) => q.filter((it) => it.text !== _tcText));
                 }
                 localAssistantBlocks = [];
                 assistantMessageContent = '';
@@ -4483,12 +4509,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
      * 不再有「先组合 input + activeSkillToken + pendingRefs」这一路径。
      * continue_agent 走服务端静默续写，不增可见 user。
      */
-    // overrideText：程序化发一条纯文本消息（如 ask_user_question 选项点选的答案），不读 composer、不带附件/引用，也不清空用户草稿。
-    const isOverride = !isContinueAgent && Boolean(opts) && typeof opts.overrideText === 'string';
+    // overrideText：程序化发一条消息（如 ask_user_question 选项点选的答案、兜底续发认领的待发队首），
+    // 不读 composer、不带 composer 附件/引用，也不清空用户草稿。
+    // overrideContent 是待发队列里存的原始 content（可能是含 image_url 段的多模态数组）——有它就原样
+    // 重发，否则退回 overrideText 纯文本。
+    const isOverride =
+      !isContinueAgent &&
+      Boolean(opts) &&
+      (typeof opts.overrideText === 'string' || Array.isArray(opts.overrideContent));
+    const overrideContent = isOverride ? normalizeQueueContent(opts.overrideContent) : '';
+    const hasOverrideContentArray = Array.isArray(overrideContent) && overrideContent.length > 0;
     const editorText = isContinueAgent
       ? ''
       : isOverride
-        ? opts.overrideText
+        ? (hasOverrideContentArray ? extractQueueText(overrideContent) : opts.overrideText || '')
         : (composerRef.current?.getText() || '');
     const editorRefKeys = (isContinueAgent || isOverride) ? [] : (composerRef.current?.getRefKeys() || []);
     const textPart = editorText.trim();
@@ -4529,7 +4563,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
 
-    const userMessage = isContinueAgent ? null : buildChatOutboundMessage(textPart, readyItems);
+    // 认领续发：队列里存的 content 原样重发（含图片段），不经 buildChatOutboundMessage 重拼
+    const userMessage = isContinueAgent
+      ? null
+      : hasOverrideContentArray
+        ? overrideContent
+        : buildChatOutboundMessage(textPart, readyItems);
 
     let currentConversationId = conversationId;
     // 首条消息走 POST /api/conversations 创建会话后，setConversation(newConv) 的 React state
@@ -4986,7 +5025,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 });
                 syncBlocks();
                 {
-                  const _t = typeof data.content === 'string' ? data.content : '';
+                  const _t = extractQueueText(data.content);
                   setLiveInjections((p) => p.filter((it) => it.text !== _t));
                 }
               } else if (data.type === 'task_event') {
@@ -5009,12 +5048,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   ]);
                 }
                 {
-                  const _tc = typeof data.content === 'string' ? data.content : '';
+                  // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+                  const _tc = normalizeQueueContent(data.content);
+                  const _tcText = extractQueueText(_tc);
                   setMessages((prev) => [
                     ...prev,
                     { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' },
                   ]);
-                  setSendQueue((q) => q.filter((it) => it.text !== _tc));
+                  setSendQueue((q) => q.filter((it) => it.text !== _tcText));
                 }
                 localAssistantBlocks = [];
                 assistantMessageContent = '';
@@ -5446,7 +5487,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     // P2：agent 在跑时（loading 或 streaming 都算运行中）按 Enter —— 有字则入待发队列
     // （默认攒队），空则不动（停止走按钮）。仅在已有对话上排队。
     if ((streaming || loading) && conversationIdRef.current) {
-      if (!composerSnapshot.isEmpty) void enqueueMessage();
+      // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
+      // 否则这张图会被留在待发行里、和它本该同行的文字分家。
+      const imageAtts = pendingAttachments.filter((a) => a.kind === 'image');
+      if (imageAtts.some((a) => a.status === 'uploading')) {
+        alert('附件仍在上传，请稍候再发送');
+        return;
+      }
+      if (imageAtts.some((a) => a.status === 'error')) {
+        alert('有附件上传失败，请移除后再发送');
+        return;
+      }
+      const hasQueueableImages = getQueueableImageAttachments(pendingAttachments).length > 0;
+      if (!composerSnapshot.isEmpty || hasQueueableImages) void enqueueMessage();
       return;
     }
     if (loading || streaming) return;
@@ -5877,7 +5930,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     });
                     syncBlocks();
                     {
-                      const _t = typeof data.content === 'string' ? data.content : '';
+                      const _t = extractQueueText(data.content);
                       setLiveInjections((p) => p.filter((it) => it.text !== _t));
                     }
                   } else if (data.type === 'task_event') {
@@ -5900,12 +5953,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       ]);
                     }
                     {
-                      const _tc = typeof data.content === 'string' ? data.content : '';
+                      // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
+                      const _tc = normalizeQueueContent(data.content);
+                      const _tcText = extractQueueText(_tc);
                       setMessages((prev) => [
                         ...prev,
                         { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' },
                       ]);
-                      setSendQueue((q) => q.filter((it) => it.text !== _tc));
+                      setSendQueue((q) => q.filter((it) => it.text !== _tcText));
                     }
                     localAssistantBlocks = [];
                     assistantMessageContent = '';
@@ -6189,16 +6244,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, []);
 
   // ── P2 待发队列 ───────────────────────────────────────────────────────
-  const _extractQueueText = (content) => {
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
-        .map((p) => p.text)
-        .join('');
-    }
-    return '';
-  };
   /** 拉服务端待发队列并解密 content 显示（多端/刷新场景）。 */
   const fetchSendQueue = useCallback(
     async (cid) => {
@@ -6225,7 +6270,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           /* 解密失败则原样（密文）显示兜底 */
         }
         setSendQueue(
-          decItems.map((m, idx) => ({ id: items[idx]?.id, text: _extractQueueText(m.content) })),
+          decItems.map((m, idx) => ({
+            id: items[idx]?.id,
+            // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
+            content: normalizeQueueContent(m.content),
+            text: extractQueueText(m.content),
+          })),
         );
       } catch {
         /* ignore */
@@ -6259,7 +6309,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const dj = await del.json().catch(() => ({}));
         if (!dj.removed) return null; // 被别端 / 别路径抢先认领
         setSendQueue((q) => q.filter((it) => it.id !== headId)); // 乐观移除待发条
-        let text = '';
+        let content = '';
         try {
           const fake = {
             id,
@@ -6268,19 +6318,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             messages: [{ ...raw }],
           };
           decryptIncomingMessagesIfNeeded(fake);
-          text = _extractQueueText((fake.messages?.[0] || raw).content);
+          content = normalizeQueueContent((fake.messages?.[0] || raw).content);
         } catch {
-          text = _extractQueueText(raw.content);
+          content = normalizeQueueContent(raw.content);
         }
+        const text = extractQueueText(content);
         const refs = Array.isArray(raw?.metadata?.flops_refs) ? raw.metadata.flops_refs : undefined;
-        return { id: headId, text, refs };
+        return { id: headId, content, text, refs };
       } catch {
         return null;
       }
     },
     [token, getAuthHeaders],
   );
-  /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。 */
+  /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。
+   *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。 */
   const enqueueMessage = useCallback(async () => {
     const id = conversationIdRef.current;
     if (!id) return;
@@ -6289,13 +6341,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === 'object');
-    if (!editorText && refsSnapshot.length === 0) return;
+    const queueableRaw = getQueueableImageAttachments(pendingAttachments);
+    const queueableImages = getReadyAttachmentsForSend(queueableRaw);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
+    // 保持「条目上看到的」与「真正发出去的」一致。
+    const outbound = buildChatOutboundMessage(editorText, queueableImages);
+    const queuedText = extractQueueText(outbound);
     const tempId = `tmp-${Date.now()}`;
-    setSendQueue((q) => [...q, { id: tempId, text: editorText, pending: true }]);
+    setSendQueue((q) => [...q, { id: tempId, content: outbound, text: queuedText, pending: true }]);
     composerRef.current?.clear?.();
     refDataByKeyRef.current = new Map();
+    // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
+    removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
     const body = {
-      message: editorText,
+      message: outbound,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
     };
     try {
@@ -6321,12 +6381,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       });
       if (!res.ok) throw new Error(`enqueue ${res.status}`);
       const data = await res.json();
-      setSendQueue((q) => q.map((it) => (it.id === tempId ? { id: data.id, text: editorText } : it)));
+      setSendQueue((q) =>
+        q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText } : it)),
+      );
     } catch (e) {
       setSendQueue((q) => q.filter((it) => it.id !== tempId));
       console.warn('[send_queue] enqueue failed:', e?.message || e);
     }
-  }, [getAuthHeaders, getTransportPubkey]);
+  }, [
+    getAuthHeaders,
+    getTransportPubkey,
+    pendingAttachments,
+    removePendingAttachmentsByIds,
+  ]);
   const deleteQueueItem = useCallback(
     async (itemId) => {
       const id = conversationIdRef.current;
@@ -6348,12 +6415,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     async (itemId) => {
       const id = conversationIdRef.current;
       if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
-      // 同步从 ref 取文本（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到文本）
+      // 同步从 ref 取内容（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到内容）
       const found = sendQueueRef.current.find((it) => it.id === itemId);
-      const injText = found ? found.text || '' : '';
+      const injContent = normalizeQueueContent(found?.content ?? found?.text ?? '');
+      const injText = extractQueueText(injContent);
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
       // 乐观钉在当前流式消息末尾（持久化版到达 messages 后由 effect 移除，避免重复）
-      if (injText) setLiveInjections((p) => [...p, { id: itemId, text: injText }]);
+      // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
+      if (injText) setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText }]);
       try {
         await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}/inject`, {
           method: 'POST',
@@ -6390,9 +6459,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           alive &&
           conversationIdRef.current === cid &&
           head &&
-          (head.text || (Array.isArray(head.refs) && head.refs.length > 0))
+          (head.text ||
+            (Array.isArray(head.content) && head.content.length > 0) ||
+            (Array.isArray(head.refs) && head.refs.length > 0))
         ) {
-          await sendMessageRef.current?.({ overrideText: head.text || '', overrideRefs: head.refs });
+          await sendMessageRef.current?.({
+            overrideContent: head.content,
+            overrideText: head.text || '',
+            overrideRefs: head.refs,
+          });
         }
       } finally {
         autoFiringQueueRef.current = false;
@@ -6411,7 +6486,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (m && m.role === 'assistant' && Array.isArray(m.blocks)) {
           for (const b of m.blocks) {
             if (b && b.type === 'user_injection') {
-              persisted.add(typeof b.content === 'string' ? b.content : '');
+              // 持久化块的 content 也可能是多模态数组 → 同样按抽出的文本比对
+              persisted.add(extractQueueText(b.content));
             }
           }
         }
