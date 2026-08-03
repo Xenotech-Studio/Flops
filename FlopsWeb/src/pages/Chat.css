@@ -1849,6 +1849,33 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   background: linear-gradient(to top, var(--color-bg), transparent);
 }
 
+/* 富文本骨架屏：编辑器常驻挂载，骨架绝对定位盖在它上面，就绪后淡出再卸载。
+   内距/顶距与 .cowriter-rich-editor-wrap 一致，所以「骨架 → 正文」不跳位。
+   选择器写成子代 (0,2,0)：.cowriter-doc-pane-body--rich > * 那条 (0,1,0) 会把
+   position 兜成 relative，同特异性时靠后者胜——这里直接用更高特异性抢回 absolute。 */
+.cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+  /* wrap 的内容顶距 = margin-top(top-gap) + padding-top(inset-top - top-gap) = inset-top */
+  padding: var(--cowriter-rich-editor-content-inset-top, 64px) 38px 48px 54px;
+  background: var(--color-bg);
+  opacity: 1;
+  transition: opacity 0.2s ease;
+}
+
+.cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton--done {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cowriter-doc-pane-body--rich > .cowriter-doc-pane-skeleton {
+    transition: none;
+  }
+}
+
 .cowriter-rich-editor-wrap {
   flex: 1;
   min-height: 0;
