@@ -14,7 +14,7 @@
     "@slate-yjs/core": "^1.0.2",
     "@tanstack/react-virtual": "^3.10.0",
     "@tanstack/virtual-core": "^3.14.0",
-    "@xyflow/react": "12.4.3",
+    "@xyflow/react": "^12.4.3",
     "echarts": "^6.1.0",
     "hash-wasm": "^4.12.0",
     "katex": "^0.17.0",
