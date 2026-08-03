@@ -3,6 +3,12 @@ import { createPortal } from 'react-dom';
 import { Link2, ListTree, Quote, X } from 'lucide-react';
 import * as Y from 'yjs';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
+import EditorSkeleton from '../flowdoc-editor-core/Editor/components/EditorSkeleton.jsx';
+import {
+  acquireDocSession,
+  makeDocSessionKey,
+  retainDocSession,
+} from '../flowdoc/cowriterDocSession.js';
 import TranscriptionEditor from '../flowdoc-editor-core/TranscriptionEditor.jsx';
 import PaperEditor from '../flowdoc-editor-core/PaperEditor.jsx';
 import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
@@ -160,6 +166,45 @@ function CowriterLocalDraftSession({ docId, hidden, localDraftMarkdown, chromeTe
 /**
  * 单个文档：富文本为 Yjs + WS + RichEditor；Paper 为 PaperEditor（无 Yjs）。隐藏时富文本仍挂载以保持协同连接。
  */
+/**
+ * 不走 Yjs 的 docKind：落到这些类型时会话池会断掉投机建立的连接。
+ * 'loading' 刻意**不在**列表里 —— 类型未知时先连，与 getItem 并行，省一个串行往返。
+ */
+const NON_YJS_DOC_KINDS = ['paper', 'webpage', 'flowbase', 'unsupported', 'error'];
+
+/** 骨架屏兜底超时（ms）：core 的 onReady 万一没接上，宿主也不能被永久卡在骨架态（core 侧兜底 3s） */
+const SKELETON_FALLBACK_MS = 5000;
+/** 淡出过渡时长兜底卸载（须 > Chat.css 里的 transition 时长） */
+const SKELETON_FADE_MS = 260;
+
+/**
+ * 编辑器骨架屏状态机：编辑器**始终挂载**，骨架绝对定位盖在它上面，
+ * onReady（或兜底超时）后淡出，过渡结束再卸载 —— 全程不换 DOM，所以不会跳位。
+ *
+ * 不做 docId 变化时的复位：session 组件在池里按 key={docId} 挂载，一个实例只服务一个文档；
+ * 而且复位 effect 会晚于子组件的 onReady effect 执行，反而会把已就绪的状态又推回未就绪。
+ */
+function useEditorSkeleton() {
+  const [ready, setReady] = useState(false);
+  const [mounted, setMounted] = useState(true);
+
+  useEffect(() => {
+    if (ready) return undefined;
+    const t = window.setTimeout(() => setReady(true), SKELETON_FALLBACK_MS);
+    return () => window.clearTimeout(t);
+  }, [ready]);
+
+  useEffect(() => {
+    if (!ready || !mounted) return undefined;
+    // 用定时器而不是 transitionend：标签页隐藏（display:none）时过渡事件根本不会触发
+    const t = window.setTimeout(() => setMounted(false), SKELETON_FADE_MS);
+    return () => window.clearTimeout(t);
+  }, [ready, mounted]);
+
+  const onEditorReady = useCallback(() => setReady(true), []);
+  return { ready, mounted, onEditorReady };
+}
+
 function CowriterConnectedDocSession({
   docId,
   conversationId,
@@ -249,7 +294,6 @@ function CowriterConnectedDocSession({
   const [nestedPaperMeta, setNestedPaperMeta] = useState(null);
   const [subdocWebPageUrl, setSubdocWebPageUrl] = useState('');
   const [subdocWebPageMode, setSubdocWebPageMode] = useState('iframe');
-  const [paperSubdocProvider, setPaperSubdocProvider] = useState(null);
   const [subdocTabMenuOpenId, setSubdocTabMenuOpenId] = useState(null);
   const [subdocTabMenuPlacement, setSubdocTabMenuPlacement] = useState(null);
   const subdocTabMenuDropdownRef = useRef(null);
@@ -260,6 +304,16 @@ function CowriterConnectedDocSession({
 
   const httpRoot = flowdocHttpApiRoot(serverBaseUrl);
   const wsServerUrl = flowdocWsServerUrl(serverBaseUrl);
+
+  /** 富文本 / 听写正文的骨架屏（编辑器常驻挂载，骨架盖在上面淡出） */
+  const editorSkeleton = useEditorSkeleton();
+
+  /* provider 工厂在渲染期读这两个 ref：它们的身份变化不该重建 WS 连接
+     （鉴权头每次调用现取，协同身份由下方 setUser effect 增量更新）。 */
+  const getAuthHeadersRef = useRef(getAuthHeaders);
+  getAuthHeadersRef.current = getAuthHeaders;
+  const collabUserRef = useRef(collabUser);
+  collabUserRef.current = collabUser;
 
   useEffect(() => {
     if (!id || !authReady || !tokenOk) {
@@ -594,14 +648,54 @@ function CowriterConnectedDocSession({
     onConsumedPendingSubdocTab();
   }, [pendingSubdocTabId, docKind, anchorSubdocs, onConsumedPendingSubdocTab]);
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- 按 docId 换新文档
-  const ydoc = useMemo(() => new Y.Doc(), [id]);
+  /*
+   * ydoc / provider 都从跨挂载的会话池里取（见 cowriterDocSession.js）：
+   *  - 面板卸载再挂回来时正文还在，编辑器首帧就是内容，不再等一整个 snapshot 往返；
+   *  - provider 渲染期同步可得（对齐 FlowDoc standalone 的 getDocProvider），
+   *    不再走 effect + setTimeout(0) + setState 那一帧「正在连接协同编辑…」。
+   *
+   * 连接**不等 docKind**：只要 id / 鉴权 / wsServerUrl 齐了就先连（docKind==='loading' 也连），
+   * 与 getItem 并行跑，省掉「先问类型、再连」的串行往返。等 docKind 落成 paper / webpage /
+   * flowbase 等不走 Yjs 的类型时 providerKey 变空串，池会就地断开这条投机连接（不留孤儿 WS）。
+   * 短命连接不会写脏数据：provider 只在 30s 定时检查且更新量超阈值时才 POST snapshot。
+   */
+  const yjsEligible =
+    Boolean(id && authReady && tokenOk) && !NON_YJS_DOC_KINDS.includes(docKind);
+  const docSessionKey = makeDocSessionKey(id, conversationId);
+  const providerKey =
+    yjsEligible && wsServerUrl
+      ? [id, String(conversationId || '').trim(), wsServerUrl, token.trim()].join(' ')
+      : '';
+  const docSession = acquireDocSession(docSessionKey, providerKey, (poolYdoc) => {
+    const cid = String(conversationId || '').trim();
+    return new FastapiWSProvider({
+      serverUrl: wsServerUrl,
+      docId: id,
+      ydoc: poolYdoc,
+      debug: false,
+      accessToken: token.trim(),
+      snapshotSearch: cid ? `?conversation_id=${encodeURIComponent(cid)}` : '',
+      getSnapshotHeaders: () => getAuthHeadersRef.current(),
+      collabUser:
+        collabUserRef.current && collabUserRef.current.id
+          ? {
+              id: String(collabUserRef.current.id),
+              nickname:
+                typeof collabUserRef.current.nickname === 'string'
+                  ? collabUserRef.current.nickname
+                  : '',
+            }
+          : null,
+    });
+  });
+  const ydoc = docSession.ydoc;
+  const provider = docSession.provider;
 
-  const [provider, setProvider] = useState(null);
+  /** 引用计数：挂载期间保住会话，卸载后延迟销毁（见池里的 DISPOSE_DELAY_MS） */
+  useEffect(() => retainDocSession(docSessionKey), [docSessionKey]);
 
   useEffect(() => {
-    if ((docKind !== 'rich' && docKind !== 'transcription') || !id || !authReady || !tokenOk || !httpRoot)
-      return undefined;
+    if (!yjsEligible || !httpRoot) return undefined;
     const ac = new AbortController();
     const cid = String(conversationId || '').trim();
     const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
@@ -621,49 +715,8 @@ function CowriterConnectedDocSession({
       }
     })();
     return () => ac.abort();
-  }, [docKind, id, conversationId, ydoc, getAuthHeaders, authReady, tokenOk, httpRoot]);
+  }, [yjsEligible, id, conversationId, ydoc, getAuthHeaders, httpRoot]);
 
-  useEffect(() => {
-    if ((docKind !== 'rich' && docKind !== 'transcription') || !id || !authReady || !tokenOk || !wsServerUrl) {
-      return undefined;
-    }
-
-    const cid = String(conversationId || '').trim();
-    const snapshotSearch = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
-
-    const p = new FastapiWSProvider({
-      serverUrl: wsServerUrl,
-      docId: id,
-      ydoc,
-      debug: false,
-      accessToken: token.trim(),
-      snapshotSearch,
-      getSnapshotHeaders: () => getAuthHeaders(),
-      collabUser:
-        collabUser && collabUser.id
-          ? {
-              id: String(collabUser.id),
-              nickname: typeof collabUser.nickname === 'string' ? collabUser.nickname : '',
-            }
-          : null,
-    });
-
-    let cancelled = false;
-    const t0 = window.setTimeout(() => {
-      if (!cancelled) setProvider(p);
-    }, 0);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(t0);
-      try {
-        p.destroy?.();
-      } catch {
-        /* ignore */
-      }
-      window.setTimeout(() => setProvider(null), 0);
-    };
-  }, [docKind, id, conversationId, ydoc, getAuthHeaders, token, authReady, tokenOk, wsServerUrl]);
 
   useEffect(() => {
     if (!provider || !collabUser?.id) return;
@@ -778,47 +831,62 @@ function CowriterConnectedDocSession({
     return () => ac.abort();
   }, [paperSubdocYjsId, paperSubdocYdoc, conversationId, getAuthHeaders, authReady, tokenOk, httpRoot]);
 
-  useEffect(() => {
-    if (!paperSubdocYjsId || !authReady || !tokenOk || !wsServerUrl) {
-      return undefined;
+  /** 内嵌 doc 的 provider：与主文档同一套渲染期同步取/建，避免切进内嵌文档时先闪一帧「加载中…」 */
+  const paperSubdocProviderCacheRef = useRef(null);
+  const paperSubdocProviderKey =
+    paperSubdocYjsId && authReady && tokenOk && wsServerUrl
+      ? [paperSubdocYjsId, String(conversationId || '').trim(), wsServerUrl, token.trim()].join(' ')
+      : '';
+  const paperSubdocProvider = useMemo(() => {
+    const cached = paperSubdocProviderCacheRef.current;
+    if (cached && cached.key === paperSubdocProviderKey) return cached.provider;
+    if (cached) {
+      paperSubdocProviderCacheRef.current = null;
+      try {
+        cached.provider.destroy?.();
+      } catch {
+        /* ignore */
+      }
     }
-
+    if (!paperSubdocProviderKey) return null;
     const cid = String(conversationId || '').trim();
-    const snapshotSearch = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
-
     const p = new FastapiWSProvider({
       serverUrl: wsServerUrl,
       docId: paperSubdocYjsId,
       ydoc: paperSubdocYdoc,
       debug: false,
       accessToken: token.trim(),
-      snapshotSearch,
-      getSnapshotHeaders: () => getAuthHeaders(),
+      snapshotSearch: cid ? `?conversation_id=${encodeURIComponent(cid)}` : '',
+      getSnapshotHeaders: () => getAuthHeadersRef.current(),
       collabUser:
-        collabUser && collabUser.id
+        collabUserRef.current && collabUserRef.current.id
           ? {
-              id: String(collabUser.id),
-              nickname: typeof collabUser.nickname === 'string' ? collabUser.nickname : '',
+              id: String(collabUserRef.current.id),
+              nickname:
+                typeof collabUserRef.current.nickname === 'string'
+                  ? collabUserRef.current.nickname
+                  : '',
             }
           : null,
     });
+    paperSubdocProviderCacheRef.current = { key: paperSubdocProviderKey, provider: p };
+    return p;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 同主文档：key 已涵盖全部创建入参
+  }, [paperSubdocProviderKey, paperSubdocYdoc]);
 
-    let cancelled = false;
-    const t0 = window.setTimeout(() => {
-      if (!cancelled) setPaperSubdocProvider(p);
-    }, 0);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(t0);
+  useEffect(
+    () => () => {
+      const c = paperSubdocProviderCacheRef.current;
+      if (!c) return;
+      paperSubdocProviderCacheRef.current = null;
       try {
-        p.destroy?.();
+        c.provider.destroy?.();
       } catch {
         /* ignore */
       }
-      window.setTimeout(() => setPaperSubdocProvider(null), 0);
-    };
-  }, [paperSubdocYjsId, paperSubdocYdoc, conversationId, getAuthHeaders, token, authReady, tokenOk, wsServerUrl, collabUser?.id, collabUser?.nickname]);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!paperSubdocProvider || !collabUser?.id) return;
@@ -1024,41 +1092,57 @@ function CowriterConnectedDocSession({
       // 与富文本共用 ydoc / WS provider。内嵌 transcription 子文档仍走上方占位（分栏内无法编辑）。
       body = (
         <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
-          {!provider ? (
-            <div className="cowriter-doc-pane-placeholder" aria-busy="true">
-              <p>正在连接协同编辑…</p>
+          <div className="cowriter-rich-editor-wrap">
+            <TranscriptionEditor
+              ydoc={ydoc}
+              provider={provider}
+              docId={id}
+              treeManager={treeManager}
+              chromeTextPreset={chromeTextPreset}
+              onReady={editorSkeleton.onEditorReady}
+            />
+          </div>
+          {editorSkeleton.mounted ? (
+            <div
+              className={`cowriter-doc-pane-skeleton${
+                editorSkeleton.ready ? ' cowriter-doc-pane-skeleton--done' : ''
+              }`}
+              aria-busy={editorSkeleton.ready ? undefined : 'true'}
+            >
+              <EditorSkeleton chromeTextPreset={chromeTextPreset} />
             </div>
-          ) : (
-            <div className="cowriter-rich-editor-wrap">
-              <TranscriptionEditor ydoc={ydoc} provider={provider} docId={id} treeManager={treeManager} chromeTextPreset={chromeTextPreset} />
-            </div>
-          )}
+          ) : null}
         </div>
       );
     } else if (docKind === 'rich') {
       body = (
         <div className="cowriter-doc-pane-body cowriter-doc-pane-body--rich cowriter-doc-session-body">
-          {!provider ? (
-            <div className="cowriter-doc-pane-placeholder" aria-busy="true">
-              <p>正在连接协同编辑…</p>
+          <div className="cowriter-rich-editor-wrap">
+            <RichEditor
+              ydoc={ydoc}
+              provider={provider}
+              docId={id}
+              treeManager={treeManager}
+              initialDocTitle={richDocTreeTitle != null ? richDocTreeTitle : undefined}
+              focusAnchorRequest={richFocusAnchorRequest}
+              onFocusAnchorHandled={onFocusAnchorHandled}
+              editorPaneHidden={hidden}
+              chromeTextPreset={chromeTextPreset}
+              viewerUserId={collabUser?.id ? String(collabUser.id) : null}
+              onPickSelectionAsChatRef={onPickSelectionAsChatRef}
+              onReady={editorSkeleton.onEditorReady}
+            />
+          </div>
+          {editorSkeleton.mounted ? (
+            <div
+              className={`cowriter-doc-pane-skeleton${
+                editorSkeleton.ready ? ' cowriter-doc-pane-skeleton--done' : ''
+              }`}
+              aria-busy={editorSkeleton.ready ? undefined : 'true'}
+            >
+              <EditorSkeleton chromeTextPreset={chromeTextPreset} />
             </div>
-          ) : (
-            <div className="cowriter-rich-editor-wrap">
-              <RichEditor
-                ydoc={ydoc}
-                provider={provider}
-                docId={id}
-                treeManager={treeManager}
-                initialDocTitle={richDocTreeTitle != null ? richDocTreeTitle : undefined}
-                focusAnchorRequest={richFocusAnchorRequest}
-                onFocusAnchorHandled={onFocusAnchorHandled}
-                editorPaneHidden={hidden}
-                chromeTextPreset={chromeTextPreset}
-                viewerUserId={collabUser?.id ? String(collabUser.id) : null}
-                onPickSelectionAsChatRef={onPickSelectionAsChatRef}
-              />
-            </div>
-          )}
+          ) : null}
         </div>
       );
     }
