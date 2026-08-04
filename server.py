@@ -4571,6 +4571,8 @@ async def _u_update_task(arguments, ctx):
             kw[_k] = args[_k]
     if "files" in args:
         kw["files"] = args.get("files")
+    if "users" in args:
+        kw["users"] = args.get("users")
     return await update_task_handler(**kw)
 
 

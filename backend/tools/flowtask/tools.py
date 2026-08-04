@@ -1065,10 +1065,12 @@ async def update_task_handler(
     relpos_x=_UNSET,
     relpos_y=_UNSET,
     files=_UNSET,
+    users=_UNSET,
 ):
-    """修改一条任务的标题/备注/状态/时间/优先级/画布位置/附件等（只改传入的字段）。
-    不暴露 project_id（跨项目用 move_task_to_project）、不暴露 users。
-    传 files 会**整体替换**附件列表（COS 直链自动转存为持久链接）。"""
+    """修改一条任务的标题/备注/状态/时间/优先级/画布位置/附件/负责人等（只改传入的字段）。
+    不暴露 project_id（跨项目用 move_task_to_project）；creator（创建者）锁死不可改。
+    传 users 会**整体替换**负责人列表（user id 数组）；传 files 会**整体替换**附件列表
+    （COS 直链自动转存为持久链接）。"""
     try:
         original = await _load_owned_task(user_id, access_token, task_id)
         resolved_id = str(original.get("id") or task_id).strip()
@@ -1126,11 +1128,21 @@ async def update_task_handler(
             # 单独或与 done=true 一起指定具体完成时间（可补记/修正）。
             patch["completed_time"] = str(completed_time) if completed_time else None
             updated_fields.append("completed_time")
+        if users is not _UNSET:
+            # 负责人列表整体替换（user id 数组；上游按整覆盖）。None/空 → 清空负责人。
+            if users is None:
+                new_users: List[str] = []
+            elif isinstance(users, (list, tuple, set)):
+                new_users = [str(u).strip() for u in users if str(u or "").strip()]
+            else:
+                new_users = [str(users).strip()] if str(users or "").strip() else []
+            patch["users"] = new_users
+            updated_fields.append("users")
 
         if not updated_fields:
             return {"success": False, "error": "未提供任何可修改的字段"}
 
-        # 闸门：creator 锁回原值；不开放 users。
+        # 闸门：creator（创建者）锁回原值不可改；users（负责人）已开放，见上方分支。
         # project_id 必须回填原值——上游 update_tasks 对缺失 project_id 会重置为 'default'
         # （与 routers.flowtask 同处理）；这里只保留不改，跨项目仍须走 move_task_to_project。
         patch["creator"] = original.get("creator") or user_id
@@ -1633,7 +1645,7 @@ TOOL_UPDATE_TASK = {
     "type": "function",
     "function": {
         "name": "update_task",
-        "description": "更新一条已有任务的多字段。只改传入的，未传不变。done=true 时自动补 completed_time，done=false 清空；也可用 completed_time 指定/补记具体完成时间（可单独传，不必同时传 done）。不可改 project_id/users（跨项目用 move_task_to_project）。",
+        "description": "更新一条已有任务的多字段。只改传入的，未传不变。done=true 时自动补 completed_time，done=false 清空；也可用 completed_time 指定/补记具体完成时间（可单独传，不必同时传 done）。可改 users（负责人，整体替换）；不可改 project_id（跨项目用 move_task_to_project）、不可改 creator（创建者锁死）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1682,6 +1694,11 @@ TOOL_UPDATE_TASK = {
                         "required": ["url", "name"],
                     },
                     "description": "附件列表（可选）。传 files 整体替换附件列表。",
+                },
+                "users": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "负责人列表（可选）。user id 数组，传入即**整体替换**当前负责人（传空数组则清空）。用于改派任务给他人；不影响创建者（creator 锁死）。",
                 },
             },
             "required": ["task_id"],
