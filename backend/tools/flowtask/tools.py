@@ -871,7 +871,11 @@ async def create_task_handler(
     relpos_y: Optional[float] = None,
     unorganized: bool = False,
 ):
-    """在指定项目内新建任务（自动分配 ID）；可选挂到父下，或在父子之间中插（子=父的「前置」）。"""
+    """在指定项目内新建任务（自动分配 ID）；可选挂到父下，或在父子之间中插（子=父的「前置」）。
+
+    中插（existing_child_id）方向：新节点成为 existing_child 的**父**（插其上方）。建全新顺链别用它，
+    直接逐级 parent_task_id 追加（先建最靠根的、再拿返回 id 建下一级）；中插只留给往已有边里塞节点的改造场景。
+    """
     try:
         title = str(title or "").strip()
         if not title:
@@ -1583,7 +1587,7 @@ TOOL_CREATE_TASK = {
                 },
                 "existing_child_id": {
                     "type": "string",
-                    "description": "已有的子任务 ID（可选）。若传了新任务将插在 parent_task_id 和 existing_child_id 之间（父→新→原子），实现父子间中插。须与 parent_task_id 同项目。",
+                    "description": "已有的子任务 ID（可选）。传了则把新任务插在 parent_task_id 和 existing_child_id 之间（父→新→原子）：新节点成为 existing_child 的父（插其上方），existing_child 改挂到新节点下。仅用于往已有边里塞节点的改造场景；建全新顺链请勿用它，直接逐级 parent_task_id 追加即可，否则创建顺序需从叶到根倒着来、极易建反。须与 parent_task_id 同项目。",
                 },
                 "note": {
                     "type": "string",
