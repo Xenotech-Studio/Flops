@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronRight, Folder, X } from 'lucide-react';
 import { fetchUserProjects } from '../flowtaskCoreInit.js';
 
@@ -110,7 +111,7 @@ export default function CoplannerProjectTreeSidebar({
   const panelOpen = overlay ? open : true;
   const headerTitle = onSelectProject ? '选择项目' : '项目目录';
 
-  return (
+  const tree = (
     <>
       {overlay ? (
         <div
@@ -195,4 +196,13 @@ export default function CoplannerProjectTreeSidebar({
       </div>
     </>
   );
+
+  // dialog（居中模态）用 position:fixed 铺满视口。若 DOM 上游存在 transform / filter /
+  // contain 等会新建"containing block"的祖先，fixed 会退化为相对该祖先定位 + 被其
+  // overflow 裁掉 → 弹窗整块跑到屏外/被切没（看似空白）。挂到 document.body 让 fixed
+  // 恒相对视口，免疫任何祖先 CSS。drawer（侧滑）需相对分栏定位，保持原地不 portal。
+  if (isDialog && typeof document !== 'undefined') {
+    return createPortal(tree, document.body);
+  }
+  return tree;
 }
