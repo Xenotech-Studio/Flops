@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronRight, Clock, Folder, ListTodo, X } from 'lucide-react';
 import { fetchUserProjects, taskApi } from '../flowtaskCoreInit.js';
+import { ContextMenu } from '../flowtask-core';
 
 /** lastediteddatetime（ISO 字符串或时间戳）→ 中文相对时间（如"3 天前"）。无法解析返回空串。 */
 function formatRelativeTime(raw) {
@@ -131,6 +132,12 @@ export default function CoplannerProjectTreeSidebar({
   onClose = null,
   panelId = null,
   presentation = 'drawer',
+  onCreateProject = null,
+  onOpenProject = null,
+  onEditProject = null,
+  onDeleteProject = null,
+  onArchiveProject = null,
+  onUnarchiveProject = null,
 }) {
   const overlay = typeof onClose === 'function';
   const isDialog = overlay && presentation === 'dialog';
@@ -140,6 +147,48 @@ export default function CoplannerProjectTreeSidebar({
   const [error, setError] = useState(null);
   const [showArchived, setShowArchived] = useState(false);
   const listRef = useRef(null);
+
+  // 项目右键菜单（对标 FlowTask 独立站 LeftSidebar）：项目项上 → 打开/编辑/归档/删除；
+  // 空白处 → 新建项目。仅在非 dialog（选项目弹窗）且宿主提供了任一回调时启用。
+  const [ctxMenu, setCtxMenu] = useState({ visible: false, x: 0, y: 0, project: null });
+  const menuEnabled =
+    !isDialog &&
+    !!(onCreateProject || onOpenProject || onEditProject || onDeleteProject || onArchiveProject || onUnarchiveProject);
+
+  const openItemMenu = useCallback(
+    (e, proj) => {
+      if (!menuEnabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setCtxMenu({ visible: true, x: e.clientX, y: e.clientY, project: proj || null });
+    },
+    [menuEnabled],
+  );
+
+  const openPaneMenu = useCallback(
+    (e) => {
+      if (!menuEnabled || !onCreateProject) return;
+      e.preventDefault();
+      setCtxMenu({ visible: true, x: e.clientX, y: e.clientY, project: null });
+    },
+    [menuEnabled, onCreateProject],
+  );
+
+  const closeMenu = useCallback(() => setCtxMenu((s) => ({ ...s, visible: false })), []);
+
+  const handleMenuAction = useCallback(
+    (action) => {
+      const proj = ctxMenu.project;
+      closeMenu();
+      if (action === 'create') onCreateProject?.();
+      else if (action === 'open' && proj) onOpenProject?.(proj);
+      else if (action === 'edit' && proj) onEditProject?.(proj);
+      else if (action === 'delete' && proj) onDeleteProject?.(proj);
+      else if (action === 'archive' && proj) onArchiveProject?.(proj);
+      else if (action === 'unarchive' && proj) onUnarchiveProject?.(proj);
+    },
+    [ctxMenu.project, closeMenu, onCreateProject, onOpenProject, onEditProject, onDeleteProject, onArchiveProject, onUnarchiveProject],
+  );
 
   useEffect(() => {
     if (controlled) {
@@ -201,6 +250,7 @@ export default function CoplannerProjectTreeSidebar({
           type="button"
           className={`coplanner-tree-item${active ? ' coplanner-tree-item--active' : ''}`}
           onClick={() => handlePick(p)}
+          onContextMenu={menuEnabled ? (e) => openItemMenu(e, p) : undefined}
           title={name}
           aria-current={active ? 'true' : undefined}
         >
@@ -262,7 +312,11 @@ export default function CoplannerProjectTreeSidebar({
           ) : !activeProjects.length && !archivedProjects.length ? (
             <p className="cowriter-flowdoc-tree-hint">暂无项目</p>
           ) : (
-            <div className="coplanner-tree-list" ref={listRef}>
+            <div
+              className="coplanner-tree-list"
+              ref={listRef}
+              onContextMenu={menuEnabled && onCreateProject ? openPaneMenu : undefined}
+            >
               {activeProjects.length ? (
                 <ul className="coplanner-tree-group">{activeProjects.map(renderItem)}</ul>
               ) : (
@@ -298,6 +352,17 @@ export default function CoplannerProjectTreeSidebar({
           )}
         </div>
       </div>
+      {ctxMenu.visible ? (
+        <div className="ftc-root">
+          <ContextMenu
+            pos={{ x: ctxMenu.x, y: ctxMenu.y }}
+            visible={ctxMenu.visible}
+            project={ctxMenu.project}
+            onAction={handleMenuAction}
+            onClose={closeMenu}
+          />
+        </div>
+      ) : null}
     </>
   );
 
