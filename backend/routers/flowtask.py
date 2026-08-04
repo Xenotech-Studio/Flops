@@ -4,6 +4,8 @@ FlowTask integration routes.
 GET    /api/flowtask/projects
 GET    /api/flowtask/projects/{project_id}
 POST   /api/flowtask/projects
+POST   /api/flowtask/projects/{project_id}
+DELETE /api/flowtask/projects/{project_id}
 POST   /api/conversations/{conversation_id}/flowtask_project
 GET    /api/flowtask/projects/{project_id}/folders
 POST   /api/flowtask/projects/{project_id}/folders
@@ -46,8 +48,10 @@ from tools.flowtask.client import (
     add_task_in_flowtask,
     allocate_task_ids_from_flowtask,
     create_project_in_flowtask,
+    delete_project_in_flowtask,
     delete_task_in_flowtask,
     get_project_from_flowtask,
+    update_project_in_flowtask,
     get_projects_from_flowtask,
     get_tasks_from_flowtask,
     move_task_to_project_in_flowtask,
@@ -168,6 +172,89 @@ async def get_flowtask_project_detail(
         if isinstance(u, list):
             merged["users"] = [str(x) for x in u if x is not None]
     return {"project": merged}
+
+
+@router.post("/api/flowtask/projects/{project_id}")
+async def update_flowtask_project_from_flops(
+    project_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
+):
+    """
+    更新 FlowTask 项目（Web/Desktop 的 EditProjectModal 保存 / 归档走这里）。
+
+    Body: 完整 project 对象（id 以路径为准，忽略 body 里的 id）。
+    仅允许对当前用户可见（属于其项目集合）的项目改动，避免越权。
+    """
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="project_id 不能为空")
+
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+
+    body: dict = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+
+    # 归属校验：先取上游项目，确认对当前用户可见（在其项目集合内）才允许改。
+    try:
+        existing = await get_project_from_flowtask(pid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    if not _filter_visible_flowtask_projects(user_id, [existing]):
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    # id 以路径为准；其余字段整对象透传给上游 /api/project upsert。
+    out = dict(body)
+    out["id"] = pid
+    try:
+        updated = await update_project_in_flowtask(out)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 更新项目失败: {e}")
+
+    await _notify_sidebar_refresh(user_id, "project_update", x_client_instance_id)
+    visible = _filter_visible_flowtask_projects(user_id, [updated])
+    if visible:
+        return {"project": visible[0]}
+    return {"project": updated}
+
+
+@router.delete("/api/flowtask/projects/{project_id}")
+async def delete_flowtask_project_from_flops(
+    project_id: str,
+    user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
+):
+    """删除 FlowTask 项目（及其关联任务）。仅允许删除对当前用户可见的项目。"""
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="project_id 不能为空")
+
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+
+    try:
+        existing = await get_project_from_flowtask(pid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    if not _filter_visible_flowtask_projects(user_id, [existing]):
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    try:
+        await delete_project_in_flowtask(pid)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"FlowTask 删除项目失败: {e}")
+
+    await _notify_sidebar_refresh(user_id, "project_delete", x_client_instance_id)
+    return {"ok": True}
 
 
 @router.post("/api/flowtask/projects")

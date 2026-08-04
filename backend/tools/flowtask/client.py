@@ -455,3 +455,81 @@ async def create_project_in_flowtask(
             logger.error(f"调用 FlowTaskServer API 失败: {e}")
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
+
+async def update_project_in_flowtask(project_body: dict) -> dict:
+    """
+    更新项目（POST /api/project upsert，整对象透传）。
+
+    与 create 同一上游端点；调用方（网关）负责先校验用户对该项目的可见性/归属，
+    并把 id 钉死为目标项目，避免越权改动他人项目。
+
+    Returns:
+        dict: FlowTaskServer 返回的 project（"project" 字段下的对象），无则返回原 body
+    """
+    if not isinstance(project_body, dict):
+        raise ValueError("project_body 必须为对象")
+    pid = str(project_body.get("id") or "").strip()
+    if not pid:
+        raise ValueError("id 不能为空")
+
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{FLOWTASK_SERVER_URL}/api/project",
+                json=project_body,
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            project = data.get("project") if isinstance(data, dict) else None
+            if isinstance(project, dict):
+                return project
+            return dict(project_body)
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"调用 FlowTaskServer 更新项目失败: status={e.response.status_code} detail={detail}"
+            )
+            raise Exception(
+                f"FlowTaskServer 更新项目失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
+
+async def delete_project_in_flowtask(project_id: str) -> dict:
+    """删除项目及其关联任务（POST /api/delete_project）。"""
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise ValueError("project_id 不能为空")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        try:
+            response = await client.post(
+                f"{FLOWTASK_SERVER_URL}/api/delete_project",
+                json={"id": pid},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json() or {}
+            return data if isinstance(data, dict) else {"ok": True}
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.text
+            except Exception:
+                detail = ""
+            logger.error(
+                f"调用 FlowTaskServer 删除项目失败: status={e.response.status_code} detail={detail}"
+            )
+            raise Exception(
+                f"FlowTaskServer 删除项目失败 (HTTP {e.response.status_code}): {detail}"
+            )
+        except httpx.HTTPError as e:
+            logger.error(f"调用 FlowTaskServer API 失败: {e}")
+            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+
