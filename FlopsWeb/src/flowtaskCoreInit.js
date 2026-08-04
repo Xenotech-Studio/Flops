@@ -200,12 +200,13 @@ const fetchUserCandidates = async ({ fallbackUserOptions = [], signal } = {}) =>
             userId,
             count: 1,
         }));
-    const { userId, accessToken } = authStorage.get();
+    const { userId } = authStorage.get();
     if (!userId) return fallback();
-    const qs = new URLSearchParams({ user_id: userId });
-    if (accessToken) qs.set('access_token', accessToken);
     try {
-        const res = await fetch(url(`/projects?${qs.toString()}`), { signal });
+        // 走 Flops 网关（/api/flowtask/projects）：网关用 Authorization: Bearer 认证调用者
+        // 并从 token 反解 user_id，query 里的 access_token/user_id 一律忽略。必须带鉴权头，
+        // 否则 get_current_user_id 直接 401（fetchTasks 一直是这么做的，这两个 /projects 漏了）。
+        const res = await fetch(url('/projects'), { signal, headers: buildAuthHeaders() });
         if (!res.ok) return fallback();
         const data = await res.json();
         // 网关返回 { projects: [...] }；兼容裸数组
@@ -229,12 +230,12 @@ const fetchUserCandidates = async ({ fallbackUserOptions = [], signal } = {}) =>
 };
 
 const fetchUserProjects = async () => {
-    const { userId, accessToken } = authStorage.get();
+    const { userId } = authStorage.get();
     if (!userId) return [];
-    const qs = new URLSearchParams({ user_id: userId });
-    if (accessToken) qs.set('access_token', accessToken);
     try {
-        const res = await fetch(url(`/projects?${qs.toString()}`));
+        // 同 fetchUserCandidates：Flops 网关按 Authorization: Bearer 认证，缺鉴权头即 401。
+        // 原来只把 access_token 塞进 query（网关无视）→ 输入区弹窗拉项目恒 401、列表空白。
+        const res = await fetch(url('/projects'), { headers: buildAuthHeaders() });
         if (!res.ok) return [];
         const data = await res.json();
         return Array.isArray(data) ? data : (Array.isArray(data?.projects) ? data.projects : []);
