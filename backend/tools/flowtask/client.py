@@ -390,6 +390,7 @@ async def create_project_in_flowtask(
     project_id: str,
     name: str,
     description: str = "",
+    fields: Optional[dict] = None,
 ):
     """
     在 FlowTaskServer 创建项目（POST /api/project upsert）。
@@ -403,6 +404,9 @@ async def create_project_in_flowtask(
         project_id: 客户端生成的项目 ID，需在 FlowTask 全局唯一
         name: 项目名（必填）
         description: 项目描述（可选）
+        fields: 调用方传入的完整 project 对象；作为请求 body 基底原样透传给上游
+                （default_handler / *acceptance* / 归档标记等初始设置得以保留），
+                仅 id / name / users 由本函数强制钉死，避免越权/漂移。
 
     Returns:
         dict: FlowTaskServer 返回的 project（"project" 字段下的对象）
@@ -415,13 +419,16 @@ async def create_project_in_flowtask(
     if not name or not str(name).strip():
         raise ValueError("项目名不能为空")
 
-    body = {
-        "id": str(project_id).strip(),
-        "name": str(name).strip(),
-        "description": str(description or "").strip(),
-        # FlowTask 收到 users 时会同步维护 user_projects:{uid} 集合
-        "users": [user_id],
-    }
+    # 以调用方的完整 body 为基底透传，再钉死 id/name/users（description 显式给了就以它为准）。
+    body = dict(fields) if isinstance(fields, dict) else {}
+    body["id"] = str(project_id).strip()
+    body["name"] = str(name).strip()
+    if description is not None and str(description).strip():
+        body["description"] = str(description).strip()
+    else:
+        body.setdefault("description", "")
+    # FlowTask 收到 users 时会同步维护 user_projects:{uid} 集合
+    body["users"] = [user_id]
 
     async with httpx.AsyncClient(trust_env=False) as client:
         try:

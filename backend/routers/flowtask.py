@@ -226,12 +226,12 @@ async def delete_flowtask_project_from_flops(
         raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
 
     try:
-        await delete_project_in_flowtask(pid)
+        result = await delete_project_in_flowtask(pid)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 删除项目失败: {e}")
 
     await _notify_sidebar_refresh(user_id, "project_delete", x_client_instance_id)
-    return {"ok": True}
+    return result
 
 
 @router.post("/api/flowtask/projects")
@@ -243,7 +243,9 @@ async def create_flowtask_project_from_flops(
     """
     在 FlowTask 创建项目（由 Flops 后端代为生成 id 并调 FlowTaskServer）。
 
-    Body: {"name": str, "description"?: str}
+    Body: 完整 project 对象（至少含 name）。整对象透传给上游，
+    仅 id / users 由 Flops 钉死（id 服务端生成、owner 强制写入 users），
+    default_handler / 验收设置等初始字段一律保留。
     Response: {"project": {...}}
     """
     body: dict = {}
@@ -272,6 +274,7 @@ async def create_flowtask_project_from_flops(
             project_id=new_pid,
             name=name,
             description=description or "",
+            fields=body,
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 创建项目失败: {e}")
