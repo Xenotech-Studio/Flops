@@ -4214,6 +4214,7 @@ from tools.executor_target import (
 )
 from tools.executor_directory import (
     device_display_name,
+    device_key,
     list_owned_devices,
     load_owned_device,
     save_device,
@@ -5259,6 +5260,82 @@ def _executor_display_name(user_id: str, device_id: str) -> str:
         return str(payload.get("device_name") or "").strip() if isinstance(payload, dict) else ""
     except Exception:
         return ""
+
+
+def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, str]:
+    """批量版 _executor_display_name：一次 MGET 拿多台机器的 device_name。
+
+    没注册 / 注册信息过期 / 没设过名的 device_id 不进 map（调用方据此决定是否退回显示 id），
+    所以返回的 map 可能比传入的 id 少。逐台 GET 会在一次会话加载里打出 N 次往返，故走 MGET。
+    """
+    ids: List[str] = []
+    for d in device_ids:
+        s = str(d or "").strip()
+        if s and s not in ids:
+            ids.append(s)
+    if not redis_client_user or not user_id or not ids:
+        return {}
+    try:
+        raws = redis_client_user.mget([device_key(user_id, d) for d in ids])
+    except Exception:
+        return {}
+    out: Dict[str, str] = {}
+    for did, raw in zip(ids, raws or []):
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        nm = str(payload.get("device_name") or "").strip()
+        if nm:
+            out[did] = nm
+    return out
+
+
+def _augment_conversation_executor_names(payload: Any, user_id: str) -> None:
+    """给会话 payload 补执行端友好名：``mentioned_devices`` 每条注入 ``device_name``，
+    并附一份 ``executor_device_names``（device_id → 名）额外覆盖会话默认/活跃/绑定执行端。
+
+    为什么读路径现算而不落库：device_name 是用户在「设置 → 可用设备」随时能改的备注，
+    存进会话里就地过期（稳定引用一律用 device_id，见 WS 建连处的字段约定）。
+
+    为什么需要：工具卡的执行端徽章在**工具返回前**拿不到 result.device_id/device_name
+    （那是 _augment_local_result_with_executor 在结果上注入的），只能退回会话级兜底
+    （chat-ui ConversationDefaultExecutorContext = 会话默认执行端 / mentioned_devices 里
+    最近用过的那台）。兜底链上此前只有裸 device_id，徽章 tooltip 就只能显示 dev_xxx 原文。
+
+    就地改写传入 dict，但 mentioned_devices 的条目一律新建（不改原 list 里的对象），
+    避免把这份派生字段顺着调用方持有的引用写回库里。
+    """
+    if not isinstance(payload, dict):
+        return
+    items = payload.get("mentioned_devices")
+    items = items if isinstance(items, list) else []
+    wanted: List[str] = [
+        str(it.get("device_id") or "") for it in items if isinstance(it, dict)
+    ]
+    # 兜底链上另外三个来源（见 chat-ui readConvDefaultDeviceId）：这些 id 未必出现在
+    # mentioned_devices 里（会话刚绑定还没调过任何工具），单靠上面那份 map 会漏。
+    wanted += [
+        str(payload.get("session_default_device_id") or ""),
+        str(payload.get("active_device_id") or ""),
+        str(payload.get("bound_device_id") or ""),
+    ]
+    names = _executor_display_names(user_id, wanted)
+    if not names:
+        return
+    if items:
+        merged: List[Any] = []
+        for it in items:
+            nm = ""
+            if isinstance(it, dict) and not str(it.get("device_name") or "").strip():
+                nm = names.get(str(it.get("device_id") or "").strip(), "")
+            merged.append({**it, "device_name": nm} if nm else it)
+        payload["mentioned_devices"] = merged
+    payload["executor_device_names"] = names
 
 
 def _augment_local_result_with_executor(
@@ -9619,6 +9696,9 @@ async def get_conversation(
         out["has_running_tasks"] = has_running_bg_tasks(redis_client_user, user_id, conversation_id)
     except Exception:
         out["has_running_tasks"] = False
+    # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，
+    # 上面的 dirty 回写已经做完，派生字段不会跟着落库。一次 MGET，走线程池不钉事件循环。
+    await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
     if _conversation_messages_are_ciphertext_only(conversation.get("messages")):
         # E2E 会话只读快照无 K_conv：content 全是定长占位符，server 解不开密文 → 绝不在占位符
         # 上算 verbatim tail 冒充正文 token 数。优先回 chat_stream 上次在真明文上算完、落库的纯数字
@@ -9764,6 +9844,8 @@ async def get_conversation_meta(
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
     out = dict(conversation)
+    # 与全量 GET 对称：执行端友好名（Desktop resume 走本端点拿 meta，徽章兜底同样要名字）
+    await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
     # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点卡片。
     # 这些是 Redis 轻量读，不依赖 messages。
     try:
