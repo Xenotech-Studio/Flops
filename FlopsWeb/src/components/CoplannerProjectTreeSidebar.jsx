@@ -1,7 +1,107 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronRight, Folder, X } from 'lucide-react';
-import { fetchUserProjects } from '../flowtaskCoreInit.js';
+import { ChevronRight, Clock, Folder, ListTodo, X } from 'lucide-react';
+import { fetchUserProjects, taskApi } from '../flowtaskCoreInit.js';
+
+/** lastediteddatetime（ISO 字符串或时间戳）→ 中文相对时间（如"3 天前"）。无法解析返回空串。 */
+function formatRelativeTime(raw) {
+  if (raw == null || raw === '') return '';
+  let ms;
+  if (typeof raw === 'number') {
+    ms = raw < 1e12 ? raw * 1000 : raw; // 秒 vs 毫秒启发式
+  } else {
+    const parsed = Date.parse(String(raw));
+    if (Number.isNaN(parsed)) return '';
+    ms = parsed;
+  }
+  let diff = Date.now() - ms;
+  if (diff < 0) diff = 0;
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return '刚刚';
+  if (min < 60) return `${min} 分钟前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} 小时前`;
+  const day = Math.floor(hr / 24);
+  if (day < 30) return `${day} 天前`;
+  const mon = Math.floor(day / 30);
+  if (mon < 12) return `${mon} 个月前`;
+  return `${Math.floor(day / 365)} 年前`;
+}
+
+/**
+ * 项目任务数缓存（模块级，跨对话/重开选择器复用）：pid → count。
+ * /api/flowtask/projects 不含任务数（仅 conversation_count），需单独拉 /tasks 数图节点。
+ * 缓存不失效——选择器里任务数只作近似摘要，可容忍轻微过时。
+ */
+const projectTaskCountCache = new Map();
+
+/** 卡片挂载时懒取任务数（缓存命中即同步返回）；返回 null 表示尚在加载/无数据。 */
+function useProjectTaskCount(projectId) {
+  const pid = String(projectId || '');
+  const [count, setCount] = useState(() =>
+    projectTaskCountCache.has(pid) ? projectTaskCountCache.get(pid) : null,
+  );
+  useEffect(() => {
+    if (!pid) return undefined;
+    if (projectTaskCountCache.has(pid)) {
+      setCount(projectTaskCountCache.get(pid));
+      return undefined;
+    }
+    let cancelled = false;
+    // 图节点含区域/里程碑等结构节点，list.length 作近似任务数（选择器摘要够用）
+    taskApi.fetchTasks({ projectId: pid }, (list) => {
+      if (cancelled) return;
+      const n = Array.isArray(list) ? list.length : 0;
+      projectTaskCountCache.set(pid, n);
+      setCount(n);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pid]);
+  return count;
+}
+
+/** dialog 选择器里的项目卡片：名称 + 描述（截断）+ 任务数 / 最近编辑时间。 */
+function ProjectCard({ project, active, onPick }) {
+  const name = project.name || '(未命名)';
+  const desc = String(project.description || '').trim();
+  const updatedLabel = formatRelativeTime(project.lastediteddatetime);
+  const taskCount = useProjectTaskCount(project.id);
+  const hasMeta = taskCount != null || !!updatedLabel;
+  return (
+    <li>
+      <button
+        type="button"
+        className={`coplanner-project-card${active ? ' coplanner-project-card--active' : ''}`}
+        onClick={() => onPick(project)}
+        title={name}
+        aria-current={active ? 'true' : undefined}
+      >
+        <div className="coplanner-project-card-top">
+          <span className="coplanner-project-card-name">{name}</span>
+          {desc ? <span className="coplanner-project-card-desc">{desc}</span> : null}
+        </div>
+        {hasMeta ? (
+          <div className="coplanner-project-card-meta">
+            {taskCount != null ? (
+              <span className="coplanner-project-card-meta-item">
+                <ListTodo size={12} strokeWidth={2} aria-hidden />
+                {taskCount} 个任务
+              </span>
+            ) : null}
+            {updatedLabel ? (
+              <span className="coplanner-project-card-meta-item">
+                <Clock size={12} strokeWidth={2} aria-hidden />
+                {updatedLabel}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </button>
+    </li>
+  );
+}
 
 /**
  * Coplanner 项目列表侧栏（对标 FlowTask 独立站 LeftSidebar 的活跃/归档两段）。
@@ -90,6 +190,10 @@ export default function CoplannerProjectTreeSidebar({
   const renderItem = (p) => {
     const pid = String(p.id);
     const active = selectedProjectId != null && String(selectedProjectId) === pid;
+    // dialog 选择器：富卡片（名称/描述/任务数/最近编辑）；抽屉 / wide-tree：保留紧凑行。
+    if (isDialog) {
+      return <ProjectCard key={pid} project={p} active={active} onPick={handlePick} />;
+    }
     const name = p.name || '(未命名)';
     return (
       <li key={pid}>

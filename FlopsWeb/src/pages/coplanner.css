@@ -404,3 +404,113 @@ html[data-theme="dark"] .coplanner-tree-archived-toggle:hover {
   font-size: 11px;
   color: var(--color-text-muted);
 }
+
+/* ============ Coplanner dialog 选择器（输入区加号选项目）：富项目卡片 ============ */
+/* 对齐 FlopsDesktop cowriter-desktop.css：dialog 下列表改卡片流，行距加大。 */
+.cowriter-flowdoc-tree-panel--dialog .coplanner-tree-item,
+.cowriter-flowdoc-tree-panel--dialog .coplanner-tree-archived-toggle {
+  padding: 7px 10px;
+}
+
+.cowriter-flowdoc-tree-panel--dialog .coplanner-tree-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.coplanner-project-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  margin: 0;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  /* 仅靠底色微区分（略深于对话背景），无边框无阴影 */
+  background: color-mix(in srgb, var(--color-text, #111111) 3%, var(--color-bg, #ffffff));
+  color: var(--color-text-body, #262626);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 0.12s ease;
+}
+
+/* hover 强反馈（底色明显加深） */
+.coplanner-project-card:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 9%, var(--color-bg, #ffffff));
+}
+
+.coplanner-project-card--active,
+.coplanner-project-card--active:hover {
+  background: color-mix(in srgb, var(--color-text, #111111) 13%, var(--color-bg, #ffffff));
+}
+
+html[data-theme='dark'] .coplanner-project-card {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 5%, var(--color-bg));
+}
+
+html[data-theme='dark'] .coplanner-project-card:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 12%, var(--color-bg));
+}
+
+html[data-theme='dark'] .coplanner-project-card--active,
+html[data-theme='dark'] .coplanner-project-card--active:hover {
+  background: color-mix(in srgb, var(--color-text, #ffffff) 17%, var(--color-bg));
+}
+
+/* 第一行：名称 + 描述同行；名称优先占位，描述吃余下空间并省略号截断 */
+.coplanner-project-card-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.coplanner-project-card-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-text, #111111);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.coplanner-project-card-desc {
+  /* basis 0：只吃名称之外的余量，不与名称抢内容宽（否则长描述会把名称也压缩截断） */
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--color-text-muted, #525252);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 第二行：任务数 / 最近编辑 */
+.coplanner-project-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  font-size: 11px;
+  color: var(--color-text-muted, #525252);
+}
+
+.coplanner-project-card-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.coplanner-project-card-meta-item svg {
+  flex-shrink: 0;
+  opacity: 0.8;
+}
