@@ -407,6 +407,20 @@ html[data-theme="dark"] .coplanner-tree-archived-toggle:hover {
 
 /* ============ Coplanner dialog 选择器（输入区加号选项目）：富项目卡片 ============ */
 /* 对齐 FlopsDesktop cowriter-desktop.css：dialog 下列表改卡片流，行距加大。 */
+
+/* 弹窗正文左右内缩：基类 body 无横向 padding，卡片自身只有 10px，贴边太近。
+   dialog 下给 body 补 14px 横向留白（+卡片 10px = 内容左缘 24px），对齐桌面端。 */
+.cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-tree-panel-body {
+  padding: 12px 14px 14px;
+  scrollbar-gutter: auto;
+}
+
+/* 空态/错误文字（加载中…/暂无项目）：横向随 body 内缩对齐卡片，仅留竖向间距 */
+.cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-tree-hint,
+.cowriter-flowdoc-tree-panel--dialog .cowriter-flowdoc-tree-error {
+  margin: 6px 0;
+}
+
 .cowriter-flowdoc-tree-panel--dialog .coplanner-tree-item,
 .cowriter-flowdoc-tree-panel--dialog .coplanner-tree-archived-toggle {
   padding: 7px 10px;
