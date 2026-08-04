@@ -41,7 +41,6 @@ from fastapi import (
 
 import app_state
 from helpers.user_helpers import get_user_access_token
-from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set
 from tools.flowtask.client import (
     FLOWTASK_SERVER_URL,
     add_task_in_flowtask,
@@ -263,18 +262,8 @@ async def assign_conversation_flowtask_project(
     if not app_state.redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # 校验 target_pid 属于该用户（去 FlowTask 拉一次）
-    if target_pid is not None:
-        owned = await _fetch_user_flowtask_project_id_set(user_id)
-        if owned is None:
-            raise HTTPException(
-                status_code=503, detail="FlowTask 服务暂不可用，无法校验项目归属"
-            )
-        if target_pid not in owned:
-            raise HTTPException(
-                status_code=403,
-                detail="该 FlowTask 项目不属于当前用户或不存在",
-            )
+    # 不做项目归属校验：project 的可见性/鉴权由上游 FlowTaskServer(9999) 负责。
+    # 这里只写 Flops 自己的 conversation meta（按 user_id 命名空间隔离）。
 
     # 读 meta、改字段、回写。仅改根 meta，不动 messages/compaction 子键。
     raw_meta = app_state.redis_client_user.get(key)
@@ -335,19 +324,9 @@ async def assign_conversation_flowtask_project(
 
 
 # ---- FlowTask Project ↔ 子文件夹（Flops 自有，仅本端 Redis） -----------------
-
-async def _assert_user_owns_flowtask_project_async(user_id: str, project_id: str) -> None:
-    pid = str(project_id or "").strip()
-    if not pid:
-        raise HTTPException(status_code=400, detail="project_id 不能为空")
-    owned = await _fetch_user_flowtask_project_id_set(user_id)
-    if owned is None:
-        raise HTTPException(
-            status_code=503,
-            detail="FlowTask 服务暂不可用，无法校验项目归属",
-        )
-    if pid not in owned:
-        raise HTTPException(status_code=404, detail="Project not found or access denied")
+# 说明：文件夹是 Flops 本端 Redis 概念，按 user_id 命名空间隔离。这里不再对
+# project_id 做任何归属/存在性校验——project 的鉴权与可见性完全交给上游
+# FlowTaskServer(9999)，Flops 只做纯本地存储。
 
 
 def _serialize_folder_for_api(f: dict) -> dict:
@@ -369,7 +348,6 @@ async def list_flowtask_folders_in_project(
     user_id: str = Depends(get_current_user_id),
 ):
     """列出某 FlowTask 项目下的（Flops）子文件夹。"""
-    await _assert_user_owns_flowtask_project_async(user_id, project_id)
     folders = list_flowtask_folders_for_project(app_state.redis_client_user, user_id, project_id)
     return {"folders": [_serialize_folder_for_api(f) for f in folders]}
 
@@ -385,7 +363,6 @@ async def create_flowtask_folder_in_project(
     在 FlowTask 项目下新建文件夹。
     Body: {"name": str, "parent_id"?: null}  v1：parent_id 必须为 null
     """
-    await _assert_user_owns_flowtask_project_async(user_id, project_id)
     body: dict = {}
     try:
         body = await request.json()
@@ -439,7 +416,6 @@ async def reorder_flowtask_folders(
     重写每个 folder 的 sort_key = i * 1000.0（步长留给将来不重写直接插入用）。
     入参须为该项目下所有现存 folder 的完整集合（前端发本地最新顺序前先 reload）。
     """
-    await _assert_user_owns_flowtask_project_async(user_id, project_id)
     body: dict = {}
     try:
         body = await request.json()
@@ -698,18 +674,8 @@ async def place_conversation_in_project_and_folder(
     if new_pid != prev_pid and not has_folder_field:
         new_fid = None
 
-    # 校验 project 归属
-    if new_pid is not None:
-        owned = await _fetch_user_flowtask_project_id_set(user_id)
-        if owned is None:
-            raise HTTPException(
-                status_code=503, detail="FlowTask 服务暂不可用，无法校验项目归属"
-            )
-        if new_pid not in owned:
-            raise HTTPException(
-                status_code=403,
-                detail="该 FlowTask 项目不属于当前用户或不存在",
-            )
+    # 不做 project 归属校验：project 鉴权/可见性交给上游 FlowTaskServer(9999)。
+    # folder 是 Flops 本端概念，下面仍校验其存在性与 project_id 一致性（本地不变量）。
 
     # 校验 folder：必须存在且 project_id 与最终 new_pid 一致
     if new_fid is not None:
