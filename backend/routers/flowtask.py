@@ -99,28 +99,22 @@ async def _notify_sidebar_refresh(
         )
 
 
-def _filter_visible_flowtask_projects(user_id: str, projects: list) -> list:
-    """规范字段顺序。仅保留侧栏需要的少量字段（含个人项目）。"""
-    out: list = []
-    if not isinstance(projects, list):
-        return out
-    for p in projects:
-        if not isinstance(p, dict):
-            continue
-        pid = str(p.get("id") or "").strip()
-        if not pid:
-            continue
-        out.append({
-            "id": pid,
-            "name": p.get("name") or p.get("title") or "(未命名)",
-            "description": p.get("description") or "",
-            "archived": bool(p.get("archived")),
-            "lastediteddatetime": p.get("lastediteddatetime"),
-            # 侧栏需要的会话计数（按反向索引算，未归档/已归档全部计数；后续 UI 决定怎么用）
-            "conversation_count": count_conversations_in_flowtask_project(
-                app_state.redis_client_user, user_id, pid
-            ),
-        })
+def _augment_project_with_conversation_count(user_id: str, project: dict) -> dict:
+    """原样透传上游 project 的全部字段，仅附加 Flops 本端概念 conversation_count。
+    绝不裁剪/白名单化字段——项目的字段形态完全由上游 FlowTaskServer(9999) 定义，
+    EditProjectModal 等共享组件需要的 users/default_handler/*acceptance* 等一律直通。"""
+    if not isinstance(project, dict):
+        return project
+    pid = str(project.get("id") or "").strip()
+    out = dict(project)
+    # 侧栏需要的会话计数（按反向索引算，未归档/已归档全部计数）
+    out["conversation_count"] = (
+        count_conversations_in_flowtask_project(
+            app_state.redis_client_user, user_id, pid
+        )
+        if pid
+        else 0
+    )
     return out
 
 
@@ -129,7 +123,7 @@ async def list_flowtask_projects_for_sidebar(
     user_id: str = Depends(get_current_user_id),
     include_archived: Optional[str] = Query(default=None, description="为 1/true 时包含已归档"),
 ):
-    """侧栏拉项目列表：透传 FlowTask，附带 conversation_count（含个人项目）。"""
+    """侧栏拉项目列表：原样透传 FlowTask 项目（全字段），仅附加 conversation_count。"""
     token = get_user_access_token(user_id)
     if not token:
         raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
@@ -138,7 +132,13 @@ async def list_flowtask_projects_for_sidebar(
         projects = await get_projects_from_flowtask(user_id, token, include_archived=inc)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
-    return {"projects": _filter_visible_flowtask_projects(user_id, projects)}
+    return {
+        "projects": [
+            _augment_project_with_conversation_count(user_id, p)
+            for p in (projects if isinstance(projects, list) else [])
+            if isinstance(p, dict)
+        ]
+    }
 
 
 @router.get("/api/flowtask/projects/{project_id}")
@@ -163,15 +163,9 @@ async def get_flowtask_project_detail(
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
-    visible = _filter_visible_flowtask_projects(user_id, [raw])
-    if not visible:
+    if not isinstance(raw, dict) or not str(raw.get("id") or "").strip():
         raise HTTPException(status_code=404, detail="Project not found")
-    merged = dict(visible[0])
-    if isinstance(raw, dict):
-        u = raw.get("users")
-        if isinstance(u, list):
-            merged["users"] = [str(x) for x in u if x is not None]
-    return {"project": merged}
+    return {"project": _augment_project_with_conversation_count(user_id, raw)}
 
 
 @router.post("/api/flowtask/projects/{project_id}")
@@ -185,7 +179,8 @@ async def update_flowtask_project_from_flops(
     更新 FlowTask 项目（Web/Desktop 的 EditProjectModal 保存 / 归档走这里）。
 
     Body: 完整 project 对象（id 以路径为准，忽略 body 里的 id）。
-    仅允许对当前用户可见（属于其项目集合）的项目改动，避免越权。
+    纯代理：不做归属校验、不裁剪字段，整对象透传给上游 /api/project upsert，
+    可见性/鉴权完全由上游 FlowTaskServer(9999) 负责。
     """
     pid = str(project_id or "").strip()
     if not pid:
@@ -203,14 +198,6 @@ async def update_flowtask_project_from_flops(
     if not isinstance(body, dict):
         body = {}
 
-    # 归属校验：先取上游项目，确认对当前用户可见（在其项目集合内）才允许改。
-    try:
-        existing = await get_project_from_flowtask(pid)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
-    if not _filter_visible_flowtask_projects(user_id, [existing]):
-        raise HTTPException(status_code=404, detail="Project not found")
-
     # id 以路径为准；其余字段整对象透传给上游 /api/project upsert。
     out = dict(body)
     out["id"] = pid
@@ -220,10 +207,7 @@ async def update_flowtask_project_from_flops(
         raise HTTPException(status_code=502, detail=f"FlowTask 更新项目失败: {e}")
 
     await _notify_sidebar_refresh(user_id, "project_update", x_client_instance_id)
-    visible = _filter_visible_flowtask_projects(user_id, [updated])
-    if visible:
-        return {"project": visible[0]}
-    return {"project": updated}
+    return {"project": _augment_project_with_conversation_count(user_id, updated)}
 
 
 @router.delete("/api/flowtask/projects/{project_id}")
@@ -232,7 +216,7 @@ async def delete_flowtask_project_from_flops(
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
-    """删除 FlowTask 项目（及其关联任务）。仅允许删除对当前用户可见的项目。"""
+    """删除 FlowTask 项目（及其关联任务）。纯代理转发给上游 9999，可见性/鉴权由上游负责。"""
     pid = str(project_id or "").strip()
     if not pid:
         raise HTTPException(status_code=400, detail="project_id 不能为空")
@@ -240,13 +224,6 @@ async def delete_flowtask_project_from_flops(
     token = get_user_access_token(user_id)
     if not token:
         raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
-
-    try:
-        existing = await get_project_from_flowtask(pid)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
-    if not _filter_visible_flowtask_projects(user_id, [existing]):
-        raise HTTPException(status_code=404, detail="Project not found")
 
     try:
         await delete_project_in_flowtask(pid)
@@ -299,13 +276,8 @@ async def create_flowtask_project_from_flops(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 创建项目失败: {e}")
 
-    # 兜底也走一遍可见性过滤的字段映射（保持响应字段与 GET 接口一致）
-    visible = _filter_visible_flowtask_projects(user_id, [project])
     await _notify_sidebar_refresh(user_id, "project_create", x_client_instance_id)
-    if visible:
-        return {"project": visible[0]}
-    # 极端情况：返回原 project（例如 FlowTask 返回结构异常导致过滤为空）
-    return {"project": project}
+    return {"project": _augment_project_with_conversation_count(user_id, project)}
 
 
 @router.post("/api/conversations/{conversation_id}/flowtask_project")
