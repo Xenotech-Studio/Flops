@@ -115,10 +115,13 @@ const updateTask = async (taskBody) => {
         // 后端 update_tasks 硬拒收 project_id（跨项目移动须走 move_task_to_project），
         // 而 diff-sync 会把整条 task 对象回传——服务端加载的 task 自带 project_id，
         // 若不剥掉则任何已存在任务的编辑/拖动都会 400。后端按 id 反查回填 project_id，故此处剥掉无副作用。
+        // 同理剥掉 users：diff-sync 回传的 users 会触发后端"不能移除自己"的负责人改写校验，
+        // 只要负责人非当前用户（改过负责人的任务）就整体 400。位置/relPos 更新与 users 无关，故一并剥离。
         let body = taskBody;
-        if (body && typeof body === 'object' && 'project_id' in body) {
+        if (body && typeof body === 'object' && ('project_id' in body || 'users' in body)) {
             body = { ...body };
             delete body.project_id;
+            delete body.users;
         }
         const res = await fetch(url('/update_tasks'), {
             method: 'POST',
