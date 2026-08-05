@@ -1955,6 +1955,29 @@ class FlopsRunner(Runner):
             _clear_pending_user_interaction=self._clear_suspended_marker,
         )
 
+    def _rebuild_wire_snapshot_after_resume(self) -> None:
+        """resume 注入后重建本步 wire 快照。
+
+        msgs_before_context_cache 在 _prepare_step 里已按**注入前**的 self.llm_messages
+        快照过（含系统/记忆重活）；apply_resume 随后才把 answered/审核结果注入
+        self.llm_messages。若不重算，本步 build_request → _build_completion_kw 仍用旧快照
+        发请求 → 挂起的 ask_user_question/敏感确认 tool_call 在 wire 里悬空 →
+        balance_tool_calls_for_wire 补占位，模型误读为「已取消」（conv 2ab78437 事故：
+        resume run 首步 wire 带 filler，下一步才对）。
+        复用已算好的 system 段（不重跑记忆/系统提示），只用更新后的 llm_messages 换 tool 历史尾部——
+        与 _prepare_step 的 msgs_before_context_cache 构造逐字一致。"""
+        prev = self.msgs_before_context_cache
+        sys_head = (
+            [prev[0]]
+            if isinstance(prev, list) and prev
+            and isinstance(prev[0], dict) and prev[0].get("role") == "system"
+            else []
+        )
+        self.msgs_before_context_cache = (
+            sys_head
+            + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
+        )
+
     def _clear_suspended_marker(self, user_id: str, conversation_id: str) -> None:
         """续起重入撤挂起标：内核 meta 字段（run_id 空 = 无条件清，越过「挂起 run
         在 store 里算活」的守卫）+ 过渡期旧独立 key 双清。"""
@@ -2067,6 +2090,12 @@ class FlopsRunner(Runner):
                     await self.emit(f"data: {_rio.sse_event}\n\n")
                 if getattr(_rio, "should_return", False):
                     return StepPlan.finish("resume_user_interaction")
+                # 注入成功且本 run 继续：apply_resume 已把 answered/审核结果 append 进
+                # self.llm_messages，但 msgs_before_context_cache 是 _prepare_step 注入前的旧快照。
+                # 必须重算，否则本步 build_request 用旧快照 → 挂起 tool_call 悬空 → 补占位被误读为
+                # 「已取消」（conv 2ab78437 事故：resume run 首步 wire 带 filler）。
+                if getattr(_rio, "ui_result", None) is not None:
+                    self._rebuild_wire_snapshot_after_resume()
         return await self._plan_step_bridges()
 
     def reply_rescue_plan(self):

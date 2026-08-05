@@ -201,6 +201,20 @@ async def apply_resume_user_interaction(
             ensure_ascii=False,
         )
         out.ui_result = _ui_result
+    else:
+        # 挂起标记与 tool_call 都在，但没算出可应用的结果 —— 说明用户尚未真正应答
+        # （aq/审核 redis 记录仍是 pending，或本 resume run 由重连/pollResume 等非应答
+        # 触发抢跑在用户点击之前）。此时绝不能让本 run 继续往下发 LLM 请求：挂起轮尾部
+        # 那条 assistant.tool_calls(ask_user_question/敏感确认) 仍悬空，会被 wire 兜底
+        # balance_tool_calls_for_wire 补成「已取消/历史打断残留」占位，模型据此误判「问询被
+        # 取消」（正是 conv df1d151f 事故）。改为收束本 run、保留挂起标记与 redis 记录，
+        # 待用户真正应答后由新的 resume run 幂等应用。
+        logger.info(
+            f"[{request_id}] {get_time_offset(request_start_time)} "
+            f"resume_user_interaction: pending answer not yet available "
+            f"(kind={_pui_kind or '?'}, no result to apply), ending resume run without LLM call"
+        )
+        out.should_return = True
 
     return out
 
