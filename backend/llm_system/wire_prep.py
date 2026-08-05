@@ -83,29 +83,56 @@ def strip_image_url_parts_for_nonvision_model(
 
 
 # 发往 LLM 前的兜底：OpenAI/DeepSeek 强校验「assistant.tool_calls 必须紧跟每个 tool_call_id 的 tool 响应」。
-# 历史里可能因打断竞态留下悬空 tool_calls（assistant 已落、tool 响应未落，如 LLM 刚生成完 tool_calls 即被
-# task.cancel）。这里就地为缺失的 tool_call_id 补一条合成 tool 行，避免 400 invalid_request_error。
-# 只作用于发往模型的副本，不改 canonical 存储（前端 coalesce 仍按原样显示）。
+# 历史里可能因打断竞态或挂起未答留下悬空 tool_calls（assistant 已落、tool 响应未落，如 LLM 刚生成完
+# tool_calls 即被 task.cancel，或 ask_user_question 尚在等待用户作答）。这里就地为缺失的 tool_call_id
+# 补一条合成 tool 行，避免 400 invalid_request_error。
+# 文案必须中性：**不得**用 "cancelled"/「已取消」/「历史打断残留」等形态——那会被模型读成「用户取消/问询
+# 作废」而误判收敛（conv df1d151f / 2ab78437 事故：占位被当成 ask_user_question 的「已取消」结果）。
+# 占位只表达「结果尚未就绪」，并显式要求模型别据此假设取消。只作用于发往模型的副本，不改 canonical 存储。
 _DANGLING_TOOL_CALL_FILLER = json.dumps(
-    {"cancelled": True, "error": "[工具调用未完成：历史打断残留，已补占位]"}, ensure_ascii=False
+    {
+        "status": "pending",
+        "note": "[占位：此工具调用的结果尚未就绪（可能仍在等待用户作答，或本步尚未并入结果）。"
+                "请继续等待或重新发起，也可直接询问用户；在拿到真实结果前，不要据此收敛或替用户下结论。]",
+    },
+    ensure_ascii=False,
 )
 
 
 def balance_tool_calls_for_wire(messages: Any) -> Any:
     """为每个 assistant.tool_calls 补齐/归位后继 tool 响应。
 
-    两类历史损伤都在这里就地修复（只改发往模型的副本，不改 canonical 存储）：
-    1. 悬空 tool_calls：响应缺失的 id 补合成 tool 行；
+    三类历史损伤都在这里就地修复（只改发往模型的副本，不改 canonical 存储）：
+    1. 悬空 tool_calls：**全表**都找不到真实 tool 响应的 id 才补合成 tool 行；
     2. tool 响应被非 tool 消息切断（如旧版 skill 注入在并行 tool_calls 循环内插了
        isMeta user）：把本段（到下一条 assistant 为止）内 id 匹配的 tool 消息提前到
-       紧跟 assistant 之后，被夹的其他消息按原相对顺序后移。
+       紧跟 assistant 之后，被夹的其他消息按原相对顺序后移；
+    3. tool 响应被**中间的 assistant 消息**切到段外（如挂起提问的 answered 结果落在
+       一条无 tool_calls 的 assistant 回复之后）：把段外那条真实响应提前归位到 assistant
+       之后，并在原位跳过——避免既补「已取消」占位又留真实响应，两者并存（conv df1d151f
+       14:47 现象）。真实 answered 永远优先于合成占位。
     """
     if not isinstance(messages, list) or not messages:
         return messages
-    out: List[Dict[str, Any]] = []
     n = len(messages)
+
+    # 全表预扫：每个 tool_call_id 的首个真实 tool 响应下标（跨段）。
+    first_resp_idx: Dict[str, int] = {}
+    for idx in range(n):
+        mj = messages[idx]
+        if isinstance(mj, dict) and mj.get("role") == "tool":
+            _tid = str(mj.get("tool_call_id") or "").strip()
+            if _tid and _tid not in first_resp_idx:
+                first_resp_idx[_tid] = idx
+
+    out: List[Dict[str, Any]] = []
+    relocated: Set[int] = set()  # 已被提前归位的段外响应下标，遍历到原位时跳过
     i = 0
     while i < n:
+        # 该下标的响应已被前面的 assistant 提前归位，原位跳过避免重复。
+        if i in relocated:
+            i += 1
+            continue
         m = messages[i]
         out.append(m)
         if (
@@ -129,7 +156,10 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
             matched: List[Dict[str, Any]] = []
             rest: List[Any] = []
             responded: Set[str] = set()
+            # (a) 段内匹配：id 匹配的 tool 响应提前到 assistant 之后
             for j in range(i + 1, seg_end):
+                if j in relocated:
+                    continue
                 mj = messages[j]
                 _tid = (
                     str(mj.get("tool_call_id") or "").strip()
@@ -142,11 +172,23 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
                 else:
                     rest.append(mj)
             out.extend(matched)
+            # (b) 段外真实响应归位：段内没匹配上、但全表别处有真实响应的 id，
+            #     把那条真实响应提前到这里，并标记原位跳过（真实优先于占位）。
+            for _tid in want_ids:
+                if _tid in responded:
+                    continue
+                gi = first_resp_idx.get(_tid)
+                if gi is not None and gi >= seg_end and gi not in relocated:
+                    out.append(messages[gi])
+                    relocated.add(gi)
+                    responded.add(_tid)
+            # (c) 全表都没有真实响应的 id 才补合成占位（真正的悬空）
             for _tid in want_ids:
                 if _tid not in responded:
                     out.append(
                         {"role": "tool", "tool_call_id": _tid, "content": _DANGLING_TOOL_CALL_FILLER}
                     )
+            # 段内被夹的其他消息按原相对顺序后移
             out.extend(rest)
             i = seg_end
             continue
