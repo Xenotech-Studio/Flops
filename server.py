@@ -1315,7 +1315,7 @@ async def _execute_via_executor(
     if not redis_client_user.exists(executor_key):
         return {
             "success": False,
-            "error": f"Local executor is offline for device {active_device_id}",
+            "error": f"Local executor is offline for device {_executor_offline_display(user_id, active_device_id)}",
             "error_code": "executor_offline",
             "device_id": active_device_id,
         }
@@ -1331,7 +1331,7 @@ async def _execute_via_executor(
     if not executor_state.get("online"):
         return {
             "success": False,
-            "error": f"Local executor is offline for device {active_device_id}",
+            "error": f"Local executor is offline for device {_executor_offline_display(user_id, active_device_id)}",
             "executor_state": executor_state,
         }
     executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
@@ -3244,14 +3244,14 @@ async def test_tool(
         active_device_id = str(resolved.get("device_id") or "").strip()
         executor_key = f"local_executor:{user_id}:{active_device_id}"
         if not redis_client_user or not redis_client_user.exists(executor_key):
-            raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+            raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
         try:
             executor_data = json.loads(redis_client_user.get(executor_key))
         except Exception:
             executor_data = {}
         executor_state = _executor_online_state(executor_data)
         if not executor_state.get("online"):
-            raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+            raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
         required_caps = _subagent_required_caps(tool_name, arguments)
         executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
         if not isinstance(executor_caps, list):
@@ -3498,13 +3498,13 @@ def _cocoder_require_online_executor(user_id: str, requested_executor_id: str, t
     active_device_id = str(resolved.get("device_id") or "").strip()
     executor_key = f"local_executor:{user_id}:{active_device_id}"
     if not redis_client_user or not redis_client_user.exists(executor_key):
-        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+        raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
     try:
         executor_data = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
     if not _executor_online_state(executor_data).get("online"):
-        raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
+        raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
     required_caps = _subagent_required_caps(tool_name, {})
     executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
     if not isinstance(executor_caps, list):
@@ -3965,7 +3965,7 @@ async def test_tool_stream(
                 active_device_id = str(resolved.get("device_id") or "").strip()
                 executor_key = f"local_executor:{user_id}:{active_device_id}"
                 if not redis_client_user.exists(executor_key):
-                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {active_device_id} is offline'}}, ensure_ascii=False)}\n\n"
+                    yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {_executor_offline_display(user_id, active_device_id)} is offline'}}, ensure_ascii=False)}\n\n"
                     return
                 try:
                     executor_data = json.loads(redis_client_user.get(executor_key))
@@ -5260,6 +5260,12 @@ def _executor_display_name(user_id: str, device_id: str) -> str:
         return str(payload.get("device_name") or "").strip() if isinstance(payload, dict) else ""
     except Exception:
         return ""
+
+
+def _executor_offline_display(user_id: str, device_id: str) -> str:
+    """离线/报错场景下拿执行端友好名；缓存命中就用 name，否则退回 device_id。"""
+    name = _executor_display_name(user_id, device_id)
+    return name if name else str(device_id or "")
 
 
 def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, str]:
