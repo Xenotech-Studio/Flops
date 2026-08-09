@@ -49,6 +49,12 @@ import {
   base64ToBytes,
   bytesToBase64,
   aesGcmEncrypt,
+  // show_visual 图卡回注：事件名/上限/溯源前缀都取共享契约，别在宿主里各写一份
+  WIDGET_ECHO_EVENT,
+  WIDGET_ECHO_ACK_EVENT,
+  WIDGET_ECHO_MAX_TEXT,
+  WIDGET_ECHO_QUEUE_SOFT_MAX,
+  formatWidgetEcho,
 } from '../flops-chat-ui';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
@@ -5389,6 +5395,54 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     window.addEventListener('flopsAskUserAnswer', onAnswer);
     return () => window.removeEventListener('flopsAskUserAnswer', onAnswer);
   }, [getAuthHeaders, conversation]);
+
+  /* show_visual 图卡回注：卡片(iframe 里的 sendPrompt)派发 flopsWidgetSend，宿主拼上
+   * 【图卡·title】溯源前缀后当作一条新的**用户消息**发出——agent 据前缀认出是自己画的哪张卡。
+   * 空闲直发（sendMessage override），忙态入待发队列（P2 send_queue）。
+   * 去重(nonce)/软上限/回执都在这层：卡片只表达意图，不关心传输，与 ask_user_question 同一分工。 */
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const widgetEchoSeenNoncesRef = useRef(new Set());
+  const widgetEchoQueuedRef = useRef(0);
+  // 回合结束（不流不 loading）→ 队列会被服务端依序续发，忙态计数归零
+  useEffect(() => {
+    if (!streaming && !loading) widgetEchoQueuedRef.current = 0;
+  }, [streaming, loading]);
+  useEffect(() => {
+    const ack = (nonce, status) => {
+      try {
+        window.dispatchEvent(new CustomEvent(WIDGET_ECHO_ACK_EVENT, { detail: { nonce, status } }));
+      } catch { /* ignore */ }
+    };
+    const onWidgetSend = (e) => {
+      const d = e?.detail || {};
+      // 多 tab：所有打开的会话面板都挂着这个全局监听器，非本会话的事件放行
+      if (String(d.conversationId || '') !== String(conversationIdRef.current || '')) return;
+      const nonce = String(d.nonce || '');
+      if (!nonce || widgetEchoSeenNoncesRef.current.has(nonce)) return;
+      widgetEchoSeenNoncesRef.current.add(nonce);
+      if (widgetEchoSeenNoncesRef.current.size > 64) widgetEchoSeenNoncesRef.current.clear();
+      const text = String(d.text || '').trim().slice(0, WIDGET_ECHO_MAX_TEXT);
+      if (!text) return;
+      const outbound = formatWidgetEcho(d.title, text);
+      if (streamingRef.current || loadingRef.current) {
+        // 忙态：入待发队列。软上限挡住「图卡狂点把队列灌满」，超出直接丢并回执给卡片提示。
+        if (widgetEchoQueuedRef.current >= WIDGET_ECHO_QUEUE_SOFT_MAX) {
+          ack(nonce, 'dropped');
+          return;
+        }
+        widgetEchoQueuedRef.current += 1;
+        ack(nonce, 'queued');
+        void enqueueMessageRef.current?.({ overrideText: outbound });
+      } else {
+        ack(nonce, 'sent');
+        void sendMessageRef.current?.({ overrideText: outbound });
+      }
+    };
+    window.addEventListener(WIDGET_ECHO_EVENT, onWidgetSend);
+    return () => window.removeEventListener(WIDGET_ECHO_EVENT, onWidgetSend);
+  }, []);
+
   const requestContinueAgent = useCallback(() => {
     void sendMessageRef.current({ continueAgent: true });
   }, []);
@@ -6332,16 +6386,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [token, getAuthHeaders],
   );
   /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。
-   *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。 */
-  const enqueueMessage = useCallback(async () => {
+   *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
+   *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
+   *  不带附件与引用。注意本函数也被直接当 onClick 用（收到的是 MouseEvent，无该字段）→ 行为不变。 */
+  const enqueueMessage = useCallback(async (opts) => {
     const id = conversationIdRef.current;
     if (!id) return;
-    const editorText = (composerRef.current?.getText() || '').trim();
-    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+    const overrideText =
+      opts && typeof opts.overrideText === 'string' ? opts.overrideText.trim() : '';
+    const isOverride = Boolean(overrideText);
+    const editorText = isOverride ? overrideText : (composerRef.current?.getText() || '').trim();
+    const editorRefKeys = isOverride ? [] : composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === 'object');
-    const queueableRaw = getQueueableImageAttachments(pendingAttachments);
+    const queueableRaw = isOverride ? [] : getQueueableImageAttachments(pendingAttachments);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
     if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
@@ -6350,10 +6409,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const queuedText = extractQueueText(outbound);
     const tempId = `tmp-${Date.now()}`;
     setSendQueue((q) => [...q, { id: tempId, content: outbound, text: queuedText, pending: true }]);
-    composerRef.current?.clear?.();
-    refDataByKeyRef.current = new Map();
-    // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
-    removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
+    if (!isOverride) {
+      composerRef.current?.clear?.();
+      refDataByKeyRef.current = new Map();
+      // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
+      removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
+    }
     const body = {
       message: outbound,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
@@ -6394,6 +6455,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     pendingAttachments,
     removePendingAttachmentsByIds,
   ]);
+  /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
+  const enqueueMessageRef = useRef(enqueueMessage);
+  enqueueMessageRef.current = enqueueMessage;
   const deleteQueueItem = useCallback(
     async (itemId) => {
       const id = conversationIdRef.current;

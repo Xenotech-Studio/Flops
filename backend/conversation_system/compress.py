@@ -41,6 +41,10 @@ from llm_system.auxiliary_model import (
     get_litellm_model_and_kwargs,
 )
 from common.proxy_config import llm_proxy_env_for_model
+from common.visual_widget_wire import (
+    strip_show_visual_widget_code,
+    strip_show_visual_widget_code_in_text,
+)
 from conversation_system.store import (
     append_compaction_record_and_set_active,
     load_merged_conversation,
@@ -721,13 +725,19 @@ def soft_trim_tool_text(
 
 
 def _tool_content_to_raw_str(content: Any) -> str:
-    """把 tool 消息 content 规范成字符串（不裁剪）。分级渲染与 stub 计数共用。"""
+    """把 tool 消息 content 规范成字符串（不裁剪）。分级渲染与 stub 计数共用。
+
+    这里顺手剥掉 show_visual 的 widget_code（图卡代码只给前端 iframe 渲染，回喂模型没用
+    又极占上下文）。**必须在软裁剪之前**——一旦被 soft_trim 截成半截字符串，JSON 就解析
+    不出来、也就剥不掉了。放在这个口子上，读时分级渲染（_tool_text_for_tier，含 stub 的
+    len 判定）、字符计数（_projection_char_weight）与压缩摘要 transcript 三处口径天然一致。
+    widget_title 保留：图卡回注的用户消息带【图卡·title】前缀，模型靠它做溯源。"""
     if content is None:
         return ""
     if isinstance(content, str):
-        return content
+        return strip_show_visual_widget_code_in_text(content)
     try:
-        return json.dumps(content, ensure_ascii=False)
+        return json.dumps(strip_show_visual_widget_code(content), ensure_ascii=False)
     except (TypeError, ValueError):
         return str(content)
 
