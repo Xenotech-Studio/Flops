@@ -305,6 +305,7 @@ from conversation_system.store import (
     pop_send_queue_head,
     push_user_injection,
     drain_user_injections,
+    sweep_user_injections_into_send_queue,
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
@@ -6258,6 +6259,43 @@ def _on_session_run_cleared(session, run_id: str, reason: str) -> None:
     except RuntimeError:
         pass
 
+    # ── 撤标后复查（消费者侧的另一半，配 enqueue/inject 端点的「先 RPUSH 再读标记」）──
+    #
+    # 「收束前查队列」单独并不够：查（收束点）与落幕（此处撤标）之间不是原子的，
+    # 落在这个窗口里的入队/穿插会两头落空 —— 生产者看见标记还在，判定「交给收束点
+    # 消费」而不自起 run；收束点却已经过去了。撤标之后再查一遍就把窗口封死：
+    #
+    #   RPUSH 在收束点之前   → 收束点自己消费（穿插续跑 / 待发起新 run）
+    #   RPUSH 落在窗口里     → 本处复查看见 → spawn drain run
+    #   RPUSH 在撤标之后     → 生产者读到标记已空 → 自己 spawn
+    #
+    # 两侧都 spawn 也无害：drain run 起跑后队列已空则 plan_step 直接 send_queue_empty 收束。
+    #
+    # 残留穿插条目先扫回待发队列（取消/挂起/报错落幕同理）—— 穿插队列没有「无活跃 run
+    # 时的消费者」，留在那儿就是下一轮莫名冒出来；扫回待发队列则在 UI 里可见、
+    # 并复用待发队列那套既有机械。挂起时**只扫不发**（挂起本就不该自动续跑），
+    # 由 _spawn_send_queue_drain_run 的 pending_user_interaction 门禁把住。
+    if not redis_client_user:
+        return
+    try:
+        moved = sweep_user_injections_into_send_queue(redis_client_user, uid, cid)
+        if moved:
+            _bg_trigger_log.info(
+                "SWEEP 穿插残留 %d 条 → 待发队列队首 conv=%s reason=%s", moved, cid, reason
+            )
+        if int(redis_client_user.llen(pending_send_queue_key(uid, cid)) or 0) <= 0:
+            return
+    except Exception:
+        logger.exception("撤标后队列复查失败 conv=%s", cid)
+        return
+    # 加密对话：本回调仍跑在 run 的 worker task 上下文里，K_conv/K_agent contextvar
+    # 还活着；create_task 复制当前 context，spawn 出去的 drain run 直接复用，不必
+    # 让客户端重新提供 wire（那正是 d56d909「wire 缺失 → 400 被吞 → 消息搁浅」的土壤）。
+    try:
+        asyncio.create_task(_spawn_send_queue_drain_run(uid, cid, reuse_ambient_keys=True))
+    except RuntimeError:
+        pass
+
 
 async def _inbox_sse_notify_task_status(
     user_id: str,
@@ -10621,13 +10659,20 @@ async def _spawn_send_queue_drain_run(
     conversation_id: str,
     k_conv_wire: Optional[str] = None,
     k_agent_wire: Optional[str] = None,
+    *,
+    reuse_ambient_keys: bool = False,
 ) -> None:
     """待发队列非空且会话空闲时自主 self-call 起一个 send_queue_trigger run 消费队首。
 
     与 _spawn_user_interaction_resume_run 同款 in-process self-call；加密对话靠入队
     请求现场带的 k_conv_wire 提供 K_conv（服务端零知识不持久持钥）。竞态无害：
-    起跑后队列已被别的 run 抢先弹空时，plan_step 直接收束（send_queue_empty）。"""
+    起跑后队列已被别的 run 抢先弹空时，plan_step 直接收束（send_queue_empty）。
+
+    ``reuse_ambient_keys``：调用方仍在**上一个 run 的 worker task 上下文**里（撤标后
+    复查那条路），K_conv/K_agent contextvar 还活着且被 create_task 复制进来 —— 直接
+    复用，不要求 wire。此时不持久化任何密钥，零知识不破。"""
     log = logging.getLogger(__name__)
+    _can_reuse = False
     if not redis_client_user or not user_id or not conversation_id:
         return
     try:
@@ -10637,15 +10682,40 @@ async def _spawn_send_queue_drain_run(
         if runtime.active_run(conversation_id, owner_id=user_id) is not None:
             _bg_trigger_log.info("SKIP(active run, 交给收束点消费) conv=%s", conversation_id)
             return
+        # 挂起中的会话不自动续：用户还没拍板那个确认/提问，待发条目留在队列里等
+        # 续起后按序发（「挂起本就不该自动续」）。撤标后复查会把穿插残留扫进待发
+        # 队列，所以这道门禁必须在这里、而不是只在收束点。
+        if _get_pending_user_interaction(user_id, conversation_id):
+            _bg_trigger_log.info(
+                "SKIP(会话挂起中, 待发条目留队列等续起) conv=%s", conversation_id
+            )
+            return
+        # 「打算复用」不等于「真有得复用」：本函数也会从 sanitize 清陈旧指针那条路
+        # 被叫到，那里没有 run 上下文、contextvar 是空的。当场验一下，空就退回原来
+        # 的「缺 wire 就不起」判断，别 spawn 一个注定 400 的 run。
+        if reuse_ambient_keys:
+            try:
+                from conversation_system.crypto_context import get_active_kconv
+                _can_reuse = get_active_kconv() is not None
+            except Exception:
+                _can_reuse = False
         conv_raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
         _conv_meta = json.loads(conv_raw) if conv_raw else {}
-        if bool(_conv_meta.get("encrypted")) and not (k_conv_wire and k_conv_wire.strip()):
+        if (
+            bool(_conv_meta.get("encrypted"))
+            and not (k_conv_wire and k_conv_wire.strip())
+            and not _can_reuse
+        ):
             _bg_trigger_log.warning("SKIP(加密对话缺 k_conv_wire) conv=%s", conversation_id)
             return
     except Exception:
         log.exception("send_queue drain precheck failed conv=%s", conversation_id)
         return
     body: Dict[str, Any] = {"send_queue_trigger": True}
+    if _can_reuse:
+        # 入口 unwrap_request_keys 据此复用 contextvar 里已在的 K_conv/K_agent
+        # （外部请求带上这个标记也无害：它们的 context 是干净的，取到 None 后照旧要 wire）
+        body["internal_key_reuse"] = True
     if k_conv_wire and k_conv_wire.strip():
         body["k_conv_wire"] = k_conv_wire.strip()
     # 加密 bound agent：入口 unwrap_request_keys 要求 k_agent_wire，缺则 400（正是
@@ -10653,8 +10723,8 @@ async def _spawn_send_queue_drain_run(
     if k_agent_wire and k_agent_wire.strip():
         body["k_agent_wire"] = k_agent_wire.strip()
     _bg_trigger_log.info(
-        "SPAWN send_queue_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s)",
-        conversation_id, bool(k_conv_wire), bool(k_agent_wire),
+        "SPAWN send_queue_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s ambient=%s)",
+        conversation_id, bool(k_conv_wire), bool(k_agent_wire), _can_reuse,
     )
     try:
         await chat_stream(
@@ -10714,6 +10784,29 @@ async def inject_send_queue_item_endpoint(
     if not item:
         raise HTTPException(status_code=404, detail="queue item not found")
     push_user_injection(redis_client_user, user_id, conversation_id, item)
+    # 生产者侧的定序另一半：先 push、**再**回看活跃标记。上面那次读标记只是前置条件
+    # （没跑就没得穿插），挡不住「读到还在 → run 恰好落幕 → 本条落进穿插队列时消费者
+    # 的撤标复查已经过去」这个交错。回看一眼：标记已空说明本条没人接了，就地扫回待发
+    # 队列并起 drain run，别让它躺到下一轮才冒出来。
+    try:
+        _still = str(
+            (json.loads(redis_client_user.get(key) or "{}") or {}).get("active_chat_v2_run_id") or ""
+        ).strip()
+    except Exception:
+        _still = ""
+    if not _still:
+        moved = sweep_user_injections_into_send_queue(redis_client_user, user_id, conversation_id)
+        _bg_trigger_log.info(
+            "INJECT 落空(run 已落幕) → 扫回待发队列 %d 条 conv=%s item=%s",
+            moved, conversation_id, item_id,
+        )
+        try:
+            asyncio.create_task(_spawn_send_queue_drain_run(user_id, conversation_id))
+        except RuntimeError:
+            pass
+        # 与「一开始就没有活跃 run」同码同文案：条目已安全回到待发队列，现有客户端的
+        # catch 分支（撤乐观钉 → 落回待发行）拿到 409 就是对的处理，无需改前端。
+        raise HTTPException(status_code=409, detail="no active run to inject into")
     return {"ok": True, "injected": item_id}
 
 
@@ -10943,10 +11036,18 @@ async def chat_stream(
         # K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开放进 contextvar，
         # 本请求生命周期内使用，finally 还原。判断不出加密状态一律 503 拒绝。
         from agentf_system.storage import _agent_record_key
+        # internal_key_reuse：撤标后复查 spawn 的 drain run —— 它由 create_task 从上一个
+        # run 的 worker context 里复制而来，K_conv/K_agent contextvar 还在，直接复用而不
+        # 要求 wire（wire 缺失被吞成 400 正是 d56d909 那类「消息搁浅」的来源）。
+        # 双门：既要 body 标记，又要意图本身是服务端自调用。外部请求即便两个都伪造也拿不到
+        # 好处 —— 它们的 context 是干净的，get_active_kconv() 取到 None 后照旧要求 wire。
+        _internal_key_reuse = bool(
+            _req.body.get("internal_key_reuse") and _req.intent.is_internal
+        )
         _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
             conv_raw_meta=redis_client_user.get(key),
             body=_req.body,
-            internal_resume=_req.internal_resume,
+            internal_resume=_req.internal_resume or _internal_key_reuse,
             load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),
             log=logger,
             log_prefix=f"[{request_id}] ",

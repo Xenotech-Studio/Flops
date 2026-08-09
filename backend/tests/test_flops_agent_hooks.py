@@ -284,35 +284,67 @@ def test_on_turn_end_drain_continues_and_emits():
     print("test_on_turn_end_drain_continues_and_emits OK")
 
 
-def test_on_turn_end_send_queue_continues():
-    """收束点消费待发队列（内核 pending_input 钩子）：原样 append + 续跑，
-    绝不补造 assistant 轮（zombie bug 回归守卫）。"""
+def test_on_turn_end_injection_continues():
+    """收束点消费**穿插队列**（内核 pending_input 钩子）：原样 append + 续跑，
+    绝不补造 assistant 轮（zombie bug 回归守卫）。
+
+    这是「穿插消息在 agent 结束后丢失、下一轮才冒出来」的回归守卫：穿插原本只有
+    工具步的间隔点会 drain，纯文本收尾步无人消费。待发队列**不**在此消费 ——
+    它起新一轮（撤标后复查 spawn），故本处不再发 send_queue_trigger 帧。"""
     hooks = _mk_runner()
     run_hooks = MagicMock()
     run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
 
     async def _fake_pending(self):
-        return [{"role": "user", "content": "queued!", "arrival": "trigger"}]
+        return [{"role": "user", "content": "inject!", "arrival": "injection"}]
 
     hooks.pending_input = _types_cap.MethodType(_fake_pending, hooks)
-    _orig_sq = _frmod.send_queue_trigger_sse
     _orig_store = _frmod._conversation_store
-    _frmod.send_queue_trigger_sse = lambda t: f"data: sq:{t['content']}\n\n"
     _frmod._conversation_store = MagicMock()
     try:
         ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
                    request_start_time=0.0)
         dec = _run(hooks._turn_end())
     finally:
-        _frmod.send_queue_trigger_sse = _orig_sq
         _frmod._conversation_store = _orig_store
     assert dec.action is TurnAction.CONTINUE
-    assert hooks.chat_messages[-1]["content"] == "queued!"   # 原样 append
-    assert hooks.llm_messages[-1]["content"] == "queued!"    # 双列表镜像
+    assert hooks.chat_messages[-1]["content"] == "inject!"   # 原样 append
+    assert hooks.llm_messages[-1]["content"] == "inject!"    # 双列表镜像
     # zombie 回归：投递不得补造任何 assistant 轮（历史上工具步末补空 assistant 落库）
     assert all(m.get("role") != "assistant" for m in hooks.chat_messages)
-    assert emitted() == ["data: sq:queued!\n\n"]
-    print("test_on_turn_end_send_queue_continues OK")
+    # 帧形态与工具步间隔点投递一致：user_injection（内联进工作块），不是 send_queue_trigger
+    frames = emitted()
+    assert len(frames) == 1, frames
+    assert isinstance(frames[0], _ev.ProductEvent)
+    assert frames[0].payload["type"] == "user_injection"
+    assert frames[0].payload["content"] == "inject!"
+    assert frames[0].payload["arrival"] == "injection"
+    print("test_on_turn_end_injection_continues OK")
+
+
+def test_on_turn_end_injection_precedes_task_events():
+    """优先级：穿插（用户显式「现在就要」）排在后台任务事件之前。"""
+    hooks = _mk_runner()
+    run_hooks = MagicMock()
+    run_hooks.try_drain_at_turn_end.return_value = [{"id": "e1"}]   # 有任务事件待发
+
+    async def _fake_pending(self):
+        return [{"role": "user", "content": "inject!", "arrival": "injection"}]
+
+    hooks.pending_input = _types_cap.MethodType(_fake_pending, hooks)
+    _orig_store = _frmod._conversation_store
+    _frmod._conversation_store = MagicMock()
+    try:
+        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+                   request_start_time=0.0)
+        dec = _run(hooks._turn_end())
+    finally:
+        _frmod._conversation_store = _orig_store
+    assert dec.action is TurnAction.CONTINUE
+    # 穿插先落 —— 本轮不碰任务事件（它们留给下一个收束点）
+    assert hooks.chat_messages[-1]["content"] == "inject!"
+    run_hooks.try_drain_at_turn_end.assert_not_called()
+    print("test_on_turn_end_injection_precedes_task_events OK")
 
 
 def test_on_turn_end_no_work_is_auto():

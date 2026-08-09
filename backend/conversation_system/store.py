@@ -1275,15 +1275,20 @@ def pending_send_queue_key(user_id: str, conversation_id: str) -> str:
 
 
 def push_send_queue_item(
-    r: Any, user_id: str, conversation_id: str, item: Dict[str, Any]
+    r: Any, user_id: str, conversation_id: str, item: Dict[str, Any],
+    *, front: bool = False,
 ) -> Optional[str]:
-    """把一条待发消息排进队尾。item 缺 id 则补一个。返回 item id。"""
+    """把一条待发消息排进队尾。item 缺 id 则补一个。返回 item id。
+
+    ``front=True`` 改排队首 —— 只给「穿插条目错过本 run、扫回待发队列」用：它本该
+    立刻发出，退回时排在后来入队的消息之后会颠倒用户看到的先后。"""
     if r is None or not user_id or not conversation_id or not isinstance(item, dict):
         return None
     if not item.get("id"):
         item = {**item, "id": _generate_msg_id()}
     try:
-        r.rpush(
+        _push = r.lpush if front else r.rpush
+        _push(
             pending_send_queue_key(user_id, conversation_id),
             json.dumps(item, ensure_ascii=False),
         )
@@ -1407,6 +1412,29 @@ def drain_user_injections(r: Any, user_id: str, conversation_id: str) -> List[Di
         if isinstance(d, dict):
             out.append(d)
     return out
+
+
+def sweep_user_injections_into_send_queue(
+    r: Any, user_id: str, conversation_id: str
+) -> int:
+    """把残留的穿插条目扫回待发队列队首，返回搬运条数。
+
+    穿插条目只有活跃 run 的间隔点/收束点会消费。run 落幕（正常收束的竞态窗口、
+    取消、挂起、报错）后残留在穿插队列里的条目就再没有消费者了 —— 旧行为是它们
+    静默躺到**下一轮** run 的第一个工具步才被 drain 出来，用户看到的是「消息丢了，
+    然后莫名其妙在下一轮冒出来」。扫回待发队列后：条目在 UI 里可见（待发行），
+    并由待发队列那套既有机械（撤标复查 → drain run）按序发出。
+
+    队首而非队尾：见 :func:`push_send_queue_item` 的 ``front``。倒序 lpush 让这批
+    条目在队首保持原有先后。"""
+    items = drain_user_injections(r, user_id, conversation_id)
+    if not items:
+        return 0
+    moved = 0
+    for it in reversed(items):
+        if push_send_queue_item(r, user_id, conversation_id, it, front=True):
+            moved += 1
+    return moved
 
 
 def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
