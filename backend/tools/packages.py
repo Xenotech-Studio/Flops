@@ -52,6 +52,7 @@ _ORDER: List[str] = [
     "/tools/skills",
     "/tools/on_executor/basic",
     "/tools/on_executor/terminal",
+    "/tools/on_executor/browser",
     "/tools/subagent",
     "/tools/flowdrive",
     "/tools/dev",
