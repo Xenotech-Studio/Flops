@@ -7,6 +7,7 @@ import json
 from typing import Any, Dict, List, Set
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
+from common.visual_widget_wire import strip_show_visual_widget_code
 from llm_system.reasoning_wire import extract_canonical_reasoning_text
 from llm_system.vision_caps import get_model_vision_capabilities
 
@@ -230,8 +231,8 @@ def _strip_to_llm_wire_message(m: dict) -> dict:
 def build_llm_messages_with_read_pages_display_stripped(messages):
     """
     仅用于发给 LLM 的 messages 版本：
-    - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query）
-    - LLM 上下文里移除：read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）
+    - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query、widget_code）
+    - LLM 上下文里移除：read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）；show_visual 的 widget_code（图卡代码只给前端渲染）
     """
     # tool_call_id -> tool_name
     id_to_tool_name = {}
@@ -285,6 +286,21 @@ def build_llm_messages_with_read_pages_display_stripped(messages):
                     parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
                 mm = _strip_to_llm_wire_message(dict(m))
                 mm["content"] = json.dumps(parsed, ensure_ascii=False)
+                out.append(mm)
+            except Exception:
+                out.append(_strip_to_llm_wire_message(m))
+            continue
+        # show_visual：widget_code 只供前端 iframe 渲染，回喂模型毫无价值又极占上下文
+        # （几十~200KB，且此后每轮都带）。换成 code_omitted 一行；widget_title 必须留——
+        # 图卡回注的用户消息带【图卡·title】前缀，模型靠它对上是自己画的哪张卡。
+        # 注：历史投影里的同类结果在 compress 读时软裁剪前就已剥过（那里 JSON 还完整），
+        # 本分支覆盖的是**本 run 内新追加**、尚未经投影的那条原始结果。
+        if tool_name == "show_visual":
+            try:
+                parsed = json.loads(raw_content)
+                sanitized = strip_show_visual_widget_code(parsed)
+                mm = _strip_to_llm_wire_message(dict(m))
+                mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                 out.append(mm)
             except Exception:
                 out.append(_strip_to_llm_wire_message(m))

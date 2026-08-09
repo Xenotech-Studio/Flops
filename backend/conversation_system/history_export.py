@@ -8,6 +8,7 @@ import json
 from typing import Any, Dict, List, Optional, Union
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
+from common.visual_widget_wire import strip_show_visual_widget_code
 
 from llm_system.reasoning_wire import extract_canonical_reasoning_text
 
@@ -102,6 +103,17 @@ def build_llm_messages_with_read_pages_stripped(
                     parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
                 mm = _strip_to_llm_wire_message(dict(m))
                 mm["content"] = json.dumps(parsed, ensure_ascii=False)
+                out.append(mm)
+            except Exception:
+                out.append(_strip_to_llm_wire_message(m))
+            continue
+        # show_visual：与线上 wire_prep 同款——图卡代码不进模型上下文，只留标题与体量
+        if tool_name == "show_visual":
+            try:
+                parsed = json.loads(raw_content)
+                sanitized = strip_show_visual_widget_code(parsed)
+                mm = _strip_to_llm_wire_message(dict(m))
+                mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                 out.append(mm)
             except Exception:
                 out.append(_strip_to_llm_wire_message(m))

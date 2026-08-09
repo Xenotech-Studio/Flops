@@ -39,6 +39,7 @@ from tools.navigation import (
 from tools.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_EXECUTOR_TOOLS, TITLE_AGENT_TOOLS
 
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
+from tools.general.visualize import show_visual_handler
 from tools.memory_recall import memory_recall_handler
 from tools.flowtask.client import (
     create_project_in_flowtask,
@@ -366,6 +367,7 @@ from tools.navigation import (
     TOOL_ASK_USER_QUESTION,
 )
 from tools.memory_recall import TOOL_MEMORY_RECALL
+from tools.general.visualize import SHOW_VISUAL_TOOL
 from tools.general.tools import (
     TOOL_GET_CURRENT_TIME,
     TOOL_GET_MOON_PHASE,
@@ -419,6 +421,10 @@ def init_tool_registry():
     # 让非视觉模型也能通过视觉模型「代看」图片。url 从消息中图片占位文案里原样复制。
     register_tool("/tools", "read_image", TOOL_READ_IMAGE, read_image_handler)
     register_tool("/tools", "ask_user_question", TOOL_ASK_USER_QUESTION, ask_user_question_handler)
+
+    # show_visual：根级常驻的纯展示工具——把 SVG/HTML 渲染成对话里的可视化卡片（不执行外部任务、
+    # 不改状态、不进敏感确认）。交互回注由前端卡片 + 宿主监听完成，后端只做参数校验与透传。
+    register_tool("/tools", "show_visual", SHOW_VISUAL_TOOL, show_visual_handler)
 
     # 注册通用工具（/tools/general 路径）
     register_tool("/tools/general", "get_current_time", TOOL_GET_CURRENT_TIME, get_current_time_handler)
