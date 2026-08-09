@@ -1153,18 +1153,24 @@ class FlopsRunner(Runner):
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
     async def pending_input(self) -> list:
-        """内核收束点钩子（deliver="turn"，「等一轮工作结束后再发」）：待发队列头。
+        """内核收束点钩子（deliver="turn"）：**穿插队列**。
 
-        存储与形态是部署事实：Redis 队列（多端可见）+ K_conv 加密落盘，弹队首前
-        先解密；**一次只弹一条**（一条处理完、下一个收束点再发下一条）。复用当前
-        run 还活着的 K_conv（contextvar），不结束 run、不重新提供密钥。
+        穿插条目原本只在工具步的间隔点投递（``pending_step_input``），而那条路被
+        ``run_step`` 的 ``if self.tool_calls:`` 与 ``on_step_end`` 的 ``had_tools``
+        双重门禁挡着。于是「agent 正在吐最后一段纯文本时点立刻穿插」的条目本 run
+        无人消费，静默留到下一轮才冒出来。收束点补上同一次 poll —— 内核注释早就
+        指明了这个位置：「在那里投递才会续跑」。
 
+        复用当前 run 还活着的 K_conv（contextvar）解密，不结束 run、不重新提供密钥。
         历史此刻已完整（收尾正文轮由 run_step 落过）——原样返回，由 _turn_end
         _append_turn 双写进 chat/llm 两列表。**绝不补造 assistant 轮**（历史上
-        这里的前身在工具步末补空 assistant，落库成永久「损坏消息」—— 工具步末
-        根本不该消费本队列，现由 should_continue 的 had_tools 门禁保证）。
+        这里的前身在工具步末补空 assistant，落库成永久「损坏消息」）。
+
+        待发队列**不在此消费**：它的语义是「等这一轮工作结束再发」，起的是新一轮
+        （新 run、arrival=trigger、独立轮次），由撤标后的复查 spawn —— 见
+        ``server._on_session_run_cleared``。
         """
-        return self._pop_send_queue_head_as_trigger()
+        return await self.pending_step_input()
 
     def _pop_send_queue_head_as_trigger(self) -> list:
         """弹待发队首 → arrival=trigger 用户消息（一次一条；K_conv 解密）。
@@ -2960,23 +2966,14 @@ class FlopsRunner(Runner):
 
     async def _turn_end(self) -> TurnDecision:
         """收束点续跑判定（只在无工具步末进入 —— should_continue 的 had_tools 门禁
-        保证；工具步末的投递走 pending_step_input，绝不在此消费）：
-        turn-end drain（任务事件）→ 待发队列（内核 pending_input 钩子）→ AUTO。"""
+        保证）：穿插队列（内核 pending_input 钩子）→ turn-end drain（任务事件）→ AUTO。
+
+        穿插优先于任务事件：它是用户显式的「现在就要」，排在自动化事件之前。
+        待发队列不在此消费 —— 它起新一轮（见 pending_input 文档）。"""
         run_hooks = self.run_hooks
         conversation = (self.session.meta or {})
 
-        if run_hooks is not None:
-            drained = run_hooks.try_drain_at_turn_end(
-                conversation, self.chat_messages, self.llm_messages,
-            )
-            if drained:
-                for _te in drained:
-                    try:
-                        await self.emit(task_event_injection_sse(_te))
-                    except Exception:
-                        pass
-                return TurnDecision.keep_going()
-
+        # 1) 穿插队列：本 run 就地消费、续跑回应（arrival=injection，内联进工作块）
         arrived = await self.pending_input()
         if arrived:
             # 收束点历史已完整（收尾正文轮由 run_step 落过）：原样双写，不补任何轮次。
@@ -2990,16 +2987,35 @@ class FlopsRunner(Runner):
                 self.session.meta["updated_at"] = datetime.now().isoformat()
                 _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
             except Exception as _e:
-                logger.warning(f"[{self.request_id}] consume send_queue save failed: {_e}")
+                logger.warning(f"[{self.request_id}] consume user_injection save failed: {_e}")
             logger.info(
-                f"[{self.request_id}] {_time_offset(self.request_start_time)} 待发队列消费一条 → 续跑同 run（复用 K_conv）"
+                f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+                f"收束点消费穿插 {len(arrived)} 条 → 续跑同 run（复用 K_conv）"
             )
+            # 帧形态与工具步间隔点投递一致（user_injection，内联进工作块），
+            # 不是 send_queue_trigger —— 那是新一轮的起手帧。
             for _umsg in arrived:
                 try:
-                    await self.emit(send_queue_trigger_sse(_umsg))
+                    await self.emit(_ev.ProductEvent('user_injection', {
+                        'type': 'user_injection', 'content': _umsg.get('content'),
+                        'arrival': 'injection', 'metadata': _umsg.get('metadata'),
+                    }, ensure_ascii=False))
                 except Exception:
                     pass
             return TurnDecision.keep_going()
+
+        # 2) 后台任务事件
+        if run_hooks is not None:
+            drained = run_hooks.try_drain_at_turn_end(
+                conversation, self.chat_messages, self.llm_messages,
+            )
+            if drained:
+                for _te in drained:
+                    try:
+                        await self.emit(task_event_injection_sse(_te))
+                    except Exception:
+                        pass
+                return TurnDecision.keep_going()
 
         return TurnDecision.auto()
 
