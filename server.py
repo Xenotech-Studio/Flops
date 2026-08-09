@@ -3641,6 +3641,55 @@ async def cocoder_list_dirs(
     return {"ok": True, "results": {p: outcomes[i] for i, p in enumerate(paths)}}
 
 
+@app.post("/api/cobrowser/exec")
+async def cobrowser_exec(
+    body: dict,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """跨机中继：远端 UI（非同机看浏览器的用户）经 server 直连 executor 上的浏览器（非 LLM 路径）。
+
+    body: { device_id, conversation_id, command, args }
+      command ∈ frame.grab / input.click / input.move / input.scroll / input.key / input.type /
+               get_state / tab.list / tab.activate / navigate / control.takeover / control.resume / control.get
+    在目标执行端上跑内部工具 local_browser_relay（能力门 executor.browser），带真实 conversation_id
+    命中该对话的窗口组。帧以 base64 JPEG 原样回传（不经视觉上传）。
+    """
+    requested_executor_id = str(body.get("device_id") or "").strip()
+    conversation_id = str(body.get("conversation_id") or "").strip()
+    command = str(body.get("command") or "").strip()
+    args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    if not requested_executor_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    if not command:
+        raise HTTPException(status_code=400, detail="command is required")
+
+    active_device_id = _cocoder_require_online_executor(user_id, requested_executor_id, "local_browser_relay")
+    task_id = uuid.uuid4().hex
+    try:
+        result = await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=active_device_id,
+            task_id=task_id,
+            tool_name="local_browser_relay",
+            arguments={"command": command, "args": args},
+            stream_sink=None,
+            timeout_seconds=25.0,
+            conversation_id=conversation_id or None,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.exception("cobrowser relay %s failed", command)
+        return {"ok": False, "error": str(e)}
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "invalid executor result"}
+    if result.get("success") is False:
+        return {"ok": False, "error": str(result.get("error") or "relay failed")}
+    # 执行端 relay 工具直接返回主进程 execCommand 结果（含 ok 及各字段）。
+    if "ok" in result:
+        return result
+    return {"ok": True, **{k: v for k, v in result.items() if k != "success"}}
+
+
 # Cocoder 搜索单飞：同一 (user, device, path) 根上最多一个在途搜索的 task_id。
 # 新搜索到来先对旧 task 下发 cancel_tool（前端防抖重发时 HTTP abort 与此双保险），
 # 配合 _cocoder_run_local_tool 的 disconnect 检测，根治执行端僵尸搜索抢 GIL。

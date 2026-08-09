@@ -881,6 +881,67 @@ LOCAL_EXECUTOR_TOOLS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_windows",
+            "description": "列出**当前对话**拥有/引用的浏览器窗口（资源注册表）。返回每个窗口的 window_id、owner（第一归属对话）、shared_with（共同引用的其它对话）、url、title、passive（是否站点自己弹出的被动窗口）、active。用于了解本对话手上有哪些浏览器窗口，以及哪些是网站自己新开的。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_window_conversations",
+            "description": "反查一个浏览器窗口现在被哪些对话交互着。传 window_id（来自 local_browser_windows），返回 owner（第一归属对话）、shared_with（引用它的其它对话）、interacting（此刻正把它设为活动且在前台看的对话）、executor_id（它所在执行设备）、url/title。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_id": {"type": "string", "description": "目标窗口 id（来自 local_browser_windows）。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["window_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_share_window",
+            "description": "把一个已存在的浏览器窗口共享给另一个对话（FlowDoc 式多对话共享）：该窗口随后同时属于原对话与目标对话，两边都能查到、都能操作同一个页面。传 window_id 与 target_conversation_id。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_id": {"type": "string", "description": "要共享的窗口 id（来自 local_browser_windows）。"},
+                    "target_conversation_id": {"type": "string", "description": "共享到的目标对话 id。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["window_id", "target_conversation_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_unshare_window",
+            "description": "取消某对话对一个共享窗口的引用（与 local_browser_share_window 相反）。窗口从目标对话解引用；若无任何对话再引用它，其浏览器窗口会被关闭释放。传 window_id 与 target_conversation_id。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_id": {"type": "string", "description": "要解引用的窗口 id。"},
+                    "target_conversation_id": {"type": "string", "description": "从哪个对话解引用。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["window_id", "target_conversation_id"]
+            }
+        }
+    },
 ]
 
 
@@ -920,6 +981,12 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_screenshot": ["executor.browser"],
     "local_browser_press_key": ["executor.browser"],
     "local_browser_tabs": ["executor.browser"],
+    "local_browser_windows": ["executor.browser"],
+    "local_browser_window_conversations": ["executor.browser"],
+    "local_browser_share_window": ["executor.browser"],
+    "local_browser_unshare_window": ["executor.browser"],
+    # 跨机中继（非 LLM 工具，无 schema）：远端 UI 经 /api/cobrowser/exec 直连本机浏览器，能力门同 browser。
+    "local_browser_relay": ["executor.browser"],
     # 仅供 bg_tasks 详情 HTTP 端点内部使用，不进 agent 工具包
     "local_task_detail": ["executor.task.detail"],
     "local_typer_test": [],
@@ -967,6 +1034,10 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_screenshot",
         "local_browser_press_key",
         "local_browser_tabs",
+        "local_browser_windows",
+        "local_browser_window_conversations",
+        "local_browser_share_window",
+        "local_browser_unshare_window",
     ],
     # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
     "/tools/subagent": [
