@@ -2871,7 +2871,9 @@ class FlopsRunner(Runner):
                     user_id=self.user_id, conversation_id=self.conversation_id,
                     url=_att_url, filename=_att_name, mime_type=_att_mime,
                 )
-        if tool_name == "local_read_file":
+        if tool_name in ("local_read_file", "local_browser_screenshot"):
+            # local_browser_screenshot 复用 local_read_file 的图片形态结果（kind=="image" + COS url），
+            # 走同一条 agent 视觉注入路径，让下一轮 LLM 直接看到浏览器截图。
             _va = _extract_agent_vision_attachment_from_local_read_file_result(result)
             if _va is not None:
                 self.pending_agent_vision_attachments.append(_va)

@@ -58,4 +58,27 @@ PACKAGES = [
 - 只读：绝不向用户 shell 写输入。需要跑命令用 local_exec_command
 - 需要显式打开本包后才可用（list 会枚举用户所有终端，属于显式 opt-in）""",
     },
+    {
+        "path": "/tools/on_executor/browser",
+        "name": "内建浏览器工具包（browser use）",
+        "description": "操作 FlopsDesktop 内建浏览器（原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、复用其登录态。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。",
+        "system_prompt": """## 内建浏览器工具包（browser use，已打开）
+
+你可以操作用户 FlopsDesktop 里的内建浏览器（原生 Chromium 内核）。这就是用户自己在「浏览器」标签页里浏览、登录网站用的那个浏览器——**你和用户共用同一个浏览器实例与登录态**。
+
+**核心闭环：先看后动**
+1. `local_browser_navigate(url=...)` 打开目标页（url 会自动补 https://，非网址当搜索词）。
+2. `local_browser_read()` 读快照：拿到 url/title、正文文本、以及**带 ref 编号的可交互元素清单**。
+3. 按 ref 用 `local_browser_click(ref=...)` / `local_browser_type(ref=..., text=...)` 操作。
+4. 操作后**再次 read** 确认结果——**ref 每次 read 都会重排，不要复用上一轮的旧 ref**。
+5. 需要确认页面真实长相/看图形验证码/核对结果时用 `local_browser_screenshot()`（下一轮你能直接看到截图）。
+
+**要点**
+- **登录**：优先让用户自己在浏览器里登录（更安全）；若要你代填，分别 type 用户名、密码，再 click 登录按钮（比 submit 更稳）。不要把用户凭据写进普通回复或日志。
+- **元素找不到 / ref 失效**：click/type 报「element not found for ref」说明页面已变，重新 `local_browser_read` 再操作。
+- **等待**：navigate/click 默认会等页面加载；动态内容没出来时可 `local_browser_scroll` 触发懒加载后再 read。
+- **多标签**：`local_browser_tabs(op="list")` 看有哪些页；op=new/select/close 管理。绝大多数操作都在当前活动标签上进行，无需先切换。
+- **越权与安全**：只操作与当前任务相关的页面；不要在与用户意图无关的站点上执行破坏性动作（下单、删除、转账等）前应向用户确认。
+- 该浏览器有独立持久化分区，用户登录过的站点重启后仍在登录态；你无需、也无法拿到明文 cookie。""",
+    },
 ]

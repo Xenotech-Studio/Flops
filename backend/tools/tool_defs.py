@@ -750,6 +750,137 @@ LOCAL_EXECUTOR_TOOLS = [
             }
         }
     },
+    # ── 内建浏览器（browser use）：仅桌面执行端（executor.browser 能力）可用 ──
+    # 网页由 FlopsDesktop 内建 Chromium(WebContentsView) 渲染，用户可自己在浏览器 tab 里
+    # 打开/登录网站；这些工具让 agent 操作用户当前看到的同一个浏览器。
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_navigate",
+            "description": "在内建浏览器里导航。传 url 打开某网址（会智能补 https://，非网址则当搜索词）；或传 action 做 back/forward/reload/stop。new_tab=true 则在新标签页打开 url。导航后默认等页面加载完再返回当前 url/title。**典型起手式**：先 navigate 到目标页，再 local_browser_read 看内容与可交互元素。需要登录的站点若用户已在浏览器里登录，会话自动复用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要打开的网址或搜索词。与 action 二选一。"},
+                    "action": {"type": "string", "enum": ["back", "forward", "reload", "stop"], "description": "导航动作，与 url 二选一。"},
+                    "new_tab": {"type": "boolean", "description": "可选。true 时在新标签页打开 url。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID（须为带内建浏览器的桌面端）。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_read",
+            "description": "读取内建浏览器当前活动标签页的快照：返回 url、title、可见正文文本（截断到 max_chars），以及**带 ref 编号的可交互元素清单**（链接/按钮/输入框等，每项含 ref/tag/label/value）。**click 与 type 都靠这里返回的 ref 定位元素**——所以操作前、或页面变化后，应先 read 拿到最新 ref（ref 会随每次 read 重排，别用旧的）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_chars": {"type": "integer", "description": "可选。正文最多返回多少字符，默认 6000。"},
+                    "max_elements": {"type": "integer", "description": "可选。可交互元素最多返回多少个，默认 120。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_click",
+            "description": "点击当前页面上某个可交互元素。ref 来自最近一次 local_browser_read 返回的元素编号。优先走进程内 CDP 派发可信鼠标事件（兼容多数站点），失败降级到 JS click。点击后默认等一小会儿加载。若 ref 已失效（页面变过）会报错，此时先重新 read。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "integer", "description": "要点击的元素 ref 编号（来自 local_browser_read）。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["ref"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_type",
+            "description": "向输入框/文本域/可编辑区输入文本。ref 指定目标元素（来自 local_browser_read）；不传 ref 则输入到当前焦点元素。默认 clear=true 先清空再输入。submit=true 时输入后回车提交（适合搜索框、登录框）。走进程内 CDP insertText，能正确触发 React 受控组件。**登录场景**：分别 type 用户名、密码，再点登录按钮（更稳）或对密码框 submit=true。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "integer", "description": "目标输入元素 ref（来自 local_browser_read）；不传则用当前焦点。"},
+                    "text": {"type": "string", "description": "要输入的文本。"},
+                    "submit": {"type": "boolean", "description": "可选。true 时输入后按回车提交。"},
+                    "clear": {"type": "boolean", "description": "可选，默认 true。先清空原有内容再输入。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_scroll",
+            "description": "滚动当前页面。direction: up/down 按 amount 像素滚动（默认 600），top/bottom 直达顶/底，left/right 横向滚动。返回滚动后的 y 与最大可滚动高度，据此判断是否到底。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "enum": ["up", "down", "top", "bottom", "left", "right"], "description": "滚动方向。"},
+                    "amount": {"type": "integer", "description": "可选。up/down/left/right 时滚动的像素量，默认 600。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["direction"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_screenshot",
+            "description": "截取内建浏览器当前活动标签页的可视区域截图。**下一轮你就能直接看到这张图**（服务端会把它以视觉形态喂给下一次 LLM 调用）——用于确认页面实际长相、看验证码/图形、核对操作结果。想看某处细节可先 local_browser_scroll 定位再截。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_press_key",
+            "description": "在当前焦点元素上按一个特殊键（进程内 CDP 派发）。支持 Enter/Tab/Escape/Backspace/ArrowUp/ArrowDown/ArrowLeft/ArrowRight。用于关闭弹层(Escape)、切换焦点(Tab)、下拉选择等。普通文本输入请用 local_browser_type。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "键名，如 Enter、Tab、Escape、ArrowDown。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["key"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_tabs",
+            "description": "管理内建浏览器标签页。op=list 列出所有标签(id/title/url/active)；op=new 新建标签(可带 url)并激活；op=select 激活指定 id 的标签；op=close 关闭指定 id 的标签。多数操作只需在活动标签上进行，一般 list 用于了解当前有哪些页面。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["list", "new", "select", "close"], "description": "操作类型。"},
+                    "id": {"type": "string", "description": "op=select/close 时的标签页 id（来自 op=list）。"},
+                    "url": {"type": "string", "description": "op=new 时可选的初始网址。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["op"]
+            }
+        }
+    },
 ]
 
 
@@ -780,6 +911,15 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_task_wait": ["executor.task.wait"],
     "local_terminal_read": ["executor.terminal"],
     "local_terminal_list": ["executor.terminal"],
+    # 内建浏览器（browser use）——桌面执行端专属
+    "local_browser_navigate": ["executor.browser"],
+    "local_browser_read": ["executor.browser"],
+    "local_browser_click": ["executor.browser"],
+    "local_browser_type": ["executor.browser"],
+    "local_browser_scroll": ["executor.browser"],
+    "local_browser_screenshot": ["executor.browser"],
+    "local_browser_press_key": ["executor.browser"],
+    "local_browser_tabs": ["executor.browser"],
     # 仅供 bg_tasks 详情 HTTP 端点内部使用，不进 agent 工具包
     "local_task_detail": ["executor.task.detail"],
     "local_typer_test": [],
@@ -816,6 +956,17 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     "/tools/on_executor/terminal": [
         "local_terminal_read",
         "local_terminal_list",
+    ],
+    # 内建浏览器工具包（虚拟包：工具由桌面执行端提供，服务端无 handler）。
+    "/tools/on_executor/browser": [
+        "local_browser_navigate",
+        "local_browser_read",
+        "local_browser_click",
+        "local_browser_type",
+        "local_browser_scroll",
+        "local_browser_screenshot",
+        "local_browser_press_key",
+        "local_browser_tabs",
     ],
     # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
     "/tools/subagent": [
