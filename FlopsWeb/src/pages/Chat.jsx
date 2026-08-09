@@ -55,6 +55,10 @@ import {
   WIDGET_ECHO_MAX_TEXT,
   WIDGET_ECHO_QUEUE_SOFT_MAX,
   formatWidgetEcho,
+  // Coplanner 任务卡自动聚焦：对话级读/未读消费模型
+  latestTaskJump,
+  readCoplannerFocusWatermark,
+  writeCoplannerFocusWatermark,
 } from '../flops-chat-ui';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
@@ -1914,6 +1918,36 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [openCoplannerProject],
   );
+
+  // ── Coplanner 任务卡「完成即自动聚焦」——对话级读/未读消费模型 ──
+  // 取对话里「顺序最新」的一条跳转需求：对话正文(messages 各 assistant 消息的 blocks) + 实时流式尾块
+  // (currentAssistantBlocks，恒在最新末尾)。committed 段只随 messages 变化重算、live 段只随流式块变化重算，
+  // 避免每个流式 token 全量扫历史。按 conversation 持久化已消费水位(tool_call_id)：仅当最新需求的
+  // tool_call_id 与水位不同才聚焦并推进水位——即实时新完成一条、或打开含未消费历史时触发；重开已消费完的
+  // 对话不跳。effect 由数据驱动，手动点标题不会让它重跑，故不会在手动聚焦后又被自动跳转打扰。
+  const committedLatestTaskJump = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m && Array.isArray(m.blocks)) {
+        const req = latestTaskJump(m.blocks);
+        if (req) return req;
+      }
+    }
+    return null;
+  }, [messages]);
+  const liveLatestTaskJump = useMemo(
+    () => latestTaskJump(currentAssistantBlocks),
+    [currentAssistantBlocks],
+  );
+  useEffect(() => {
+    if (!conversationId) return;
+    // 流式尾块恒新于正文，故优先取实时段的最新需求。
+    const latest = liveLatestTaskJump || committedLatestTaskJump;
+    if (!latest || !latest.toolCallId) return;
+    if (latest.toolCallId === readCoplannerFocusWatermark(conversationId)) return;
+    writeCoplannerFocusWatermark(conversationId, latest.toolCallId);
+    onFocusCoplannerTask(latest.taskId, latest.projectId);
+  }, [conversationId, liveLatestTaskJump, committedLatestTaskJump, onFocusCoplannerTask]);
 
   /** Coplanner 任务节点「引用给 AI」：
    *  mode='task'    → flowtask_task 引用（pointer 模式，content_md 空；后端投影成"用 show_task_tree_in_project
