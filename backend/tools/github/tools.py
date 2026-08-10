@@ -1,0 +1,396 @@
+"""GitHub 工具实现（少而精）：
+
+- ``github_repo``：只读（列仓库 / 读仓库信息 / 读文件 / 列目录 / 列分支 / 搜代码）
+- ``github_issue``：issue 读 + 写（list/get + create/comment/close/reopen）
+- ``github_pr``：PR 读 + 写（list/get + create/comment/merge）
+
+写动作（create/comment/close/reopen/merge）**硬门禁**：须显式 ``confirm=true`` 才执行；
+否则回 needs_confirmation，引导 agent 先经 ask_user_question 取得用户同意（见 meta 系统说明）。
+
+token 由服务端 ``_u_github_*`` 适配器按 ``ToolContext.user_id`` 取，逐 handler 传入；
+handler 不接触 user_id，严格 per-user 由适配器保证。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, Optional, Tuple
+
+from common.output_truncate import truncate_tool_output
+
+from .client import github_request
+from .redact import RedactedToken, install_redaction_filter
+
+logger = logging.getLogger("tools.github")
+install_redaction_filter()
+
+_WRITE_ACTIONS = {"create", "comment", "close", "reopen", "merge"}
+
+
+# ── 小工具 ──────────────────────────────────────────────────────────────
+def _split_repo(repo: object) -> Optional[Tuple[str, str]]:
+    s = str(repo or "").strip().strip("/")
+    if "/" not in s:
+        return None
+    owner, _, name = s.partition("/")
+    owner, name = owner.strip(), name.strip()
+    if not owner or not name or "/" in name:
+        return None
+    return owner, name
+
+
+def _err(msg: str) -> Dict[str, Any]:
+    return {"success": False, "error": msg}
+
+
+def _ok(data: Dict[str, Any]) -> Dict[str, Any]:
+    out = {"success": True}
+    out.update(data)
+    return truncate_tool_output(out)
+
+
+def _needs_confirmation(tool: str, action: str, target: str) -> Dict[str, Any]:
+    return {
+        "success": False,
+        "review_status": "needs_confirmation",
+        "requires_user_confirmation": True,
+        "error": f"写操作 {tool}.{action} 需用户确认后才能执行。",
+        "agent_hint": (
+            f"这是对 GitHub 的写操作（{action} → {target}）。请先用 ask_user_question 向用户"
+            "清楚说明将执行的动作（仓库、动作、目标），取得用户明确同意后，再以相同参数"
+            "加上 confirm=true 重新调用本工具；用户未同意则不要执行。"
+        ),
+    }
+
+
+def _from_resp(resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """github_request 失败 → 转成工具错误结果；成功返回 None。"""
+    if not resp.get("ok"):
+        return _err(resp.get("error") or "GitHub 请求失败")
+    return None
+
+
+# ── github_repo（只读）──────────────────────────────────────────────────
+async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(args.get("action") or "").strip()
+    if action == "list_repos":
+        resp = await github_request(
+            token, "GET", "/user/repos",
+            params={"per_page": min(int(args.get("per_page") or 30), 100),
+                    "sort": "updated", "affiliation": "owner,collaborator,organization_member"},
+        )
+        if (e := _from_resp(resp)):
+            return e
+        repos = [
+            {"full_name": r.get("full_name"), "private": r.get("private"),
+             "default_branch": r.get("default_branch"), "description": r.get("description")}
+            for r in (resp.get("data") or []) if isinstance(r, dict)
+        ]
+        return _ok({"repos": repos, "count": len(repos)})
+
+    if action in ("get_repo", "get_file", "list_dir", "list_branches"):
+        rp = _split_repo(args.get("repo"))
+        if not rp:
+            return _err("repo 需为 'owner/name' 形式")
+        owner, name = rp
+        if action == "get_repo":
+            resp = await github_request(token, "GET", f"/repos/{owner}/{name}")
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"repo": {k: d.get(k) for k in
+                        ("full_name", "description", "default_branch", "private",
+                         "open_issues_count", "stargazers_count", "language", "html_url")}})
+        if action == "list_branches":
+            resp = await github_request(token, "GET", f"/repos/{owner}/{name}/branches",
+                                        params={"per_page": 100})
+            if (e := _from_resp(resp)):
+                return e
+            branches = [b.get("name") for b in (resp.get("data") or []) if isinstance(b, dict)]
+            return _ok({"branches": branches, "count": len(branches)})
+        # get_file / list_dir 共用 contents API
+        path = str(args.get("path") or "").strip().lstrip("/")
+        params = {}
+        if args.get("ref"):
+            params["ref"] = str(args.get("ref")).strip()
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/contents/{path}", params=params)
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data")
+        if action == "list_dir":
+            if not isinstance(d, list):
+                return _err("该路径不是目录（改用 get_file）")
+            entries = [{"name": x.get("name"), "type": x.get("type"), "path": x.get("path")}
+                       for x in d if isinstance(x, dict)]
+            return _ok({"path": path or "/", "entries": entries, "count": len(entries)})
+        # get_file
+        if isinstance(d, list):
+            return _err("该路径是目录（改用 list_dir）")
+        if not isinstance(d, dict):
+            return _err("读取文件失败")
+        import base64 as _b64
+        content = ""
+        if d.get("encoding") == "base64" and d.get("content"):
+            try:
+                content = _b64.b64decode(d.get("content")).decode("utf-8", errors="replace")
+            except Exception:
+                content = "(二进制文件，无法以文本展示)"
+        return _ok({"path": d.get("path"), "size": d.get("size"), "sha": d.get("sha"),
+                    "content": content})
+
+    if action == "search_code":
+        q = str(args.get("query") or "").strip()
+        if not q:
+            return _err("search_code 需要 query")
+        resp = await github_request(token, "GET", "/search/code",
+                                    params={"q": q, "per_page": min(int(args.get("per_page") or 20), 50)})
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data") or {}
+        hits = [{"repo": (it.get("repository") or {}).get("full_name"),
+                 "path": it.get("path"), "html_url": it.get("html_url")}
+                for it in (d.get("items") or []) if isinstance(it, dict)]
+        return _ok({"total_count": d.get("total_count"), "results": hits})
+
+    return _err(f"github_repo 未知 action: {action}")
+
+
+# ── github_issue（读 + 写）──────────────────────────────────────────────
+async def github_issue_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(args.get("action") or "").strip()
+    rp = _split_repo(args.get("repo"))
+    if not rp:
+        return _err("repo 需为 'owner/name' 形式")
+    owner, name = rp
+
+    if action == "list":
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/issues",
+                                    params={"state": str(args.get("state") or "open"),
+                                            "per_page": min(int(args.get("per_page") or 30), 100)})
+        if (e := _from_resp(resp)):
+            return e
+        issues = [{"number": i.get("number"), "title": i.get("title"), "state": i.get("state"),
+                   "is_pull_request": bool(i.get("pull_request"))}
+                  for i in (resp.get("data") or []) if isinstance(i, dict)]
+        return _ok({"issues": issues, "count": len(issues)})
+
+    if action == "get":
+        num = args.get("number")
+        if num is None:
+            return _err("get 需要 number")
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/issues/{int(num)}")
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data") or {}
+        return _ok({"issue": {k: d.get(k) for k in ("number", "title", "state", "body", "html_url")}})
+
+    # ── 写动作：confirm 硬门禁 ──
+    if action in _WRITE_ACTIONS:
+        if args.get("confirm") is not True:
+            tgt = f"{owner}/{name}#{args.get('number') or '(new)'}"
+            return _needs_confirmation("github_issue", action, tgt)
+        if action == "create":
+            title = str(args.get("title") or "").strip()
+            if not title:
+                return _err("create 需要 title")
+            resp = await github_request(token, "POST", f"/repos/{owner}/{name}/issues",
+                                        json_body={"title": title, "body": str(args.get("body") or "")})
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"created": True, "number": d.get("number"), "html_url": d.get("html_url")})
+        num = args.get("number")
+        if num is None:
+            return _err(f"{action} 需要 number")
+        num = int(num)
+        if action == "comment":
+            body = str(args.get("comment") or args.get("body") or "").strip()
+            if not body:
+                return _err("comment 需要 comment 内容")
+            resp = await github_request(token, "POST", f"/repos/{owner}/{name}/issues/{num}/comments",
+                                        json_body={"body": body})
+            if (e := _from_resp(resp)):
+                return e
+            return _ok({"commented": True, "html_url": (resp.get("data") or {}).get("html_url")})
+        if action in ("close", "reopen"):
+            state = "closed" if action == "close" else "open"
+            resp = await github_request(token, "PATCH", f"/repos/{owner}/{name}/issues/{num}",
+                                        json_body={"state": state})
+            if (e := _from_resp(resp)):
+                return e
+            return _ok({"number": num, "state": state})
+
+    return _err(f"github_issue 未知 action: {action}")
+
+
+# ── github_pr（读 + 写）─────────────────────────────────────────────────
+async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(args.get("action") or "").strip()
+    rp = _split_repo(args.get("repo"))
+    if not rp:
+        return _err("repo 需为 'owner/name' 形式")
+    owner, name = rp
+
+    if action == "list":
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/pulls",
+                                    params={"state": str(args.get("state") or "open"),
+                                            "per_page": min(int(args.get("per_page") or 30), 100)})
+        if (e := _from_resp(resp)):
+            return e
+        prs = [{"number": p.get("number"), "title": p.get("title"), "state": p.get("state"),
+                "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref")}
+               for p in (resp.get("data") or []) if isinstance(p, dict)]
+        return _ok({"pulls": prs, "count": len(prs)})
+
+    if action == "get":
+        num = args.get("number")
+        if num is None:
+            return _err("get 需要 number")
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/pulls/{int(num)}")
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data") or {}
+        return _ok({"pull": {"number": d.get("number"), "title": d.get("title"), "state": d.get("state"),
+                             "body": d.get("body"), "head": (d.get("head") or {}).get("ref"),
+                             "base": (d.get("base") or {}).get("ref"), "merged": d.get("merged"),
+                             "mergeable": d.get("mergeable"), "html_url": d.get("html_url")}})
+
+    if action in _WRITE_ACTIONS:
+        if args.get("confirm") is not True:
+            tgt = f"{owner}/{name}#{args.get('number') or '(new)'}"
+            return _needs_confirmation("github_pr", action, tgt)
+        if action == "create":
+            title = str(args.get("title") or "").strip()
+            head = str(args.get("head") or "").strip()
+            base = str(args.get("base") or "").strip()
+            if not (title and head and base):
+                return _err("create 需要 title / head / base")
+            resp = await github_request(token, "POST", f"/repos/{owner}/{name}/pulls",
+                                        json_body={"title": title, "head": head, "base": base,
+                                                   "body": str(args.get("body") or "")})
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"created": True, "number": d.get("number"), "html_url": d.get("html_url")})
+        num = args.get("number")
+        if num is None:
+            return _err(f"{action} 需要 number")
+        num = int(num)
+        if action == "comment":
+            body = str(args.get("comment") or args.get("body") or "").strip()
+            if not body:
+                return _err("comment 需要 comment 内容")
+            # PR 评论走 issues comments 端点（PR 即 issue）
+            resp = await github_request(token, "POST", f"/repos/{owner}/{name}/issues/{num}/comments",
+                                        json_body={"body": body})
+            if (e := _from_resp(resp)):
+                return e
+            return _ok({"commented": True, "html_url": (resp.get("data") or {}).get("html_url")})
+        if action == "merge":
+            method = str(args.get("merge_method") or "merge").strip()
+            if method not in ("merge", "squash", "rebase"):
+                method = "merge"
+            resp = await github_request(token, "PUT", f"/repos/{owner}/{name}/pulls/{num}/merge",
+                                        json_body={"merge_method": method})
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"merged": bool(d.get("merged")), "message": d.get("message"), "sha": d.get("sha")})
+
+    return _err(f"github_pr 未知 action: {action}")
+
+
+# ── LiteLLM 工具 schema ─────────────────────────────────────────────────
+TOOL_GITHUB_REPO = {
+    "type": "function",
+    "function": {
+        "name": "github_repo",
+        "description": (
+            "GitHub 仓库只读工具：列出你有权访问的仓库、读仓库信息、读文件内容、列目录、"
+            "列分支、按关键字搜代码。所有仓库参数用 'owner/name' 形式。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["list_repos", "get_repo", "get_file", "list_dir",
+                                    "list_branches", "search_code"]},
+                "repo": {"type": "string", "description": "'owner/name'（除 list_repos/search_code 外必填）"},
+                "path": {"type": "string", "description": "文件或目录路径（get_file/list_dir 用）"},
+                "ref": {"type": "string", "description": "分支名或 commit SHA（可选，默认默认分支）"},
+                "query": {"type": "string", "description": "search_code 的查询串（可含 repo: 限定符）"},
+                "per_page": {"type": "integer", "description": "分页大小（可选）"},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+TOOL_GITHUB_ISSUE = {
+    "type": "function",
+    "function": {
+        "name": "github_issue",
+        "description": (
+            "GitHub issue 工具：list/get 为只读；create/comment/close/reopen 为写操作，"
+            "**必须先经用户确认**（先用 ask_user_question 说明动作取得同意，再带 confirm=true 调用）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["list", "get", "create", "comment", "close", "reopen"]},
+                "repo": {"type": "string", "description": "'owner/name'（必填）"},
+                "number": {"type": "integer", "description": "issue 编号（get/comment/close/reopen 用）"},
+                "title": {"type": "string", "description": "create 用"},
+                "body": {"type": "string", "description": "issue 正文（create 用）"},
+                "comment": {"type": "string", "description": "评论内容（comment 用）"},
+                "state": {"type": "string", "enum": ["open", "closed", "all"], "description": "list 过滤（可选）"},
+                "per_page": {"type": "integer"},
+                "confirm": {"type": "boolean",
+                            "description": "写操作确认位。用户明确同意后才传 true；缺省视为未确认。"},
+            },
+            "required": ["action", "repo"],
+        },
+    },
+}
+
+TOOL_GITHUB_PR = {
+    "type": "function",
+    "function": {
+        "name": "github_pr",
+        "description": (
+            "GitHub Pull Request 工具：list/get 为只读；create/comment/merge 为写操作，"
+            "**必须先经用户确认**（先用 ask_user_question 说明动作取得同意，再带 confirm=true 调用）。"
+            "merge 尤其危险，务必确认。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "get", "create", "comment", "merge"]},
+                "repo": {"type": "string", "description": "'owner/name'（必填）"},
+                "number": {"type": "integer", "description": "PR 编号（get/comment/merge 用）"},
+                "title": {"type": "string", "description": "create 用"},
+                "body": {"type": "string", "description": "PR 正文（create 用）"},
+                "head": {"type": "string", "description": "create：来源分支"},
+                "base": {"type": "string", "description": "create：目标分支"},
+                "comment": {"type": "string", "description": "评论内容（comment 用）"},
+                "merge_method": {"type": "string", "enum": ["merge", "squash", "rebase"],
+                                 "description": "merge 方式（可选，默认 merge）"},
+                "state": {"type": "string", "enum": ["open", "closed", "all"]},
+                "per_page": {"type": "integer"},
+                "confirm": {"type": "boolean",
+                            "description": "写操作确认位。用户明确同意后才传 true；缺省视为未确认。"},
+            },
+            "required": ["action", "repo"],
+        },
+    },
+}
+
+
+__all__ = [
+    "github_repo_handler",
+    "github_issue_handler",
+    "github_pr_handler",
+    "TOOL_GITHUB_REPO",
+    "TOOL_GITHUB_ISSUE",
+    "TOOL_GITHUB_PR",
+]

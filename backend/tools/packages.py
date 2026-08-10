@@ -30,6 +30,7 @@ PACKAGE_META_MODULES: List[str] = [
     "tools.flowbase.meta",       # /tools/flowdoc/base
     "tools.feishu_sync.meta",    # /tools/flowdoc/sync
     "tools.flowdrive.meta",      # /tools/flowdrive
+    "tools.github.meta",         # /tools/github（直连 GitHub REST）
     "tools.stream_test",         # /tools/dev（内联）
     "tools.skills.meta",         # /tools/skills（执行端虚拟包）
     "tools.subagent.meta",       # /tools/subagent（执行端虚拟包）
@@ -55,6 +56,7 @@ _ORDER: List[str] = [
     "/tools/on_executor/browser",
     "/tools/subagent",
     "/tools/flowdrive",
+    "/tools/github",
     "/tools/dev",
 ]
 

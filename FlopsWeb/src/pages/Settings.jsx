@@ -11,6 +11,7 @@ import {
   ChevronRight,
   CircleHelp,
   Cpu,
+  Github,
   GripVertical,
   Info,
   Monitor,
@@ -49,6 +50,7 @@ import {
   COLOR_THEME_SYSTEM,
 } from '../utils/colorTheme.js';
 import SettingsSkillsSection from './SettingsSkillsSection.jsx';
+import GithubIntegrationPanel from './GithubIntegrationPanel.jsx';
 import { getTransportPubkey } from '../userSystem/index.js';
 // 客户端消息加密原语已从 userSystem 搬到 chat-ui(K_agent / AES primitive)。
 import {
@@ -255,6 +257,7 @@ const SETTINGS_SECTIONS = [
   { id: 'agents', label: '身份与记忆', Icon: BrainCog },
   { id: 'devices', label: '可用设备', Icon: Monitor },
   { id: 'skills', label: '技能管理', Icon: Zap },
+  { id: 'integrations', label: '集成', Icon: Github },
   { id: 'about', label: '关于 Flops', Icon: Info },
 ];
 
@@ -3028,6 +3031,8 @@ export default function Settings({ onClose }) {
           ) : null}
 
           {activeSection === 'skills' ? <SettingsSkillsSection getAuthHeaders={getAuthHeaders} /> : null}
+
+          {activeSection === 'integrations' ? <GithubIntegrationPanel getAuthHeaders={getAuthHeaders} /> : null}
 
           {activeSection === 'devices' ? <DevicesSettingsPanel /> : null}
 

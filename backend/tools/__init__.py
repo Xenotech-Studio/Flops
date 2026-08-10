@@ -56,6 +56,14 @@ from tools.flowtask.tools import (
     show_task_tree_in_project_handler,
     update_task_handler,
 )
+from tools.github.tools import (
+    TOOL_GITHUB_ISSUE,
+    TOOL_GITHUB_PR,
+    TOOL_GITHUB_REPO,
+    github_issue_handler,
+    github_pr_handler,
+    github_repo_handler,
+)
 from tools.search_engine import (
     read_page_raw_handler,
     read_page_subagent_handler,
@@ -510,6 +518,12 @@ def init_tool_registry():
     register_tool("/tools/flowdoc/sync", "sync_list_targets", TOOL_FEISHU_SYNC_LIST_TARGETS, sync_list_targets_handler)
     register_tool("/tools/flowdoc/sync", "sync_push", TOOL_FEISHU_SYNC_PUSH, sync_push_handler)
     register_tool("/tools/flowdoc/sync", "sync_overview", TOOL_FEISHU_SYNC_OVERVIEW, sync_overview_handler)
+
+    # GitHub 直连工具包（/tools/github）。schema + 原始 handler 在此注册；
+    # 注入 per-user token 的统一 _u_github_* 适配器在根 server.py（register_unified_handler）。
+    register_tool("/tools/github", "github_repo", TOOL_GITHUB_REPO, github_repo_handler)
+    register_tool("/tools/github", "github_issue", TOOL_GITHUB_ISSUE, github_issue_handler)
+    register_tool("/tools/github", "github_pr", TOOL_GITHUB_PR, github_pr_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool("/tools/dev", "typer_test", TOOL_TYPER_TEST, typer_test_handler)
