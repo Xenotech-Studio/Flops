@@ -868,7 +868,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_tabs",
-            "description": "管理内建浏览器标签页。op=list 列出所有标签(id/title/url/active)；op=new 新建标签(可带 url)并激活；op=select 激活指定 id 的标签；op=close 关闭指定 id 的标签。多数操作只需在活动标签上进行，一般 list 用于了解当前有哪些页面。",
+            "description": "管理内建浏览器标签页。op=list 列出所有标签(id/title/url/active)；op=new 新建标签(可带 url)并激活；op=select 激活指定 id 的标签；op=close 关闭指定 id 的标签。多数操作只需在活动标签上进行，一般 list 用于了解当前有哪些页面。**用完请收拾**：某个页面确定不再需要时用 op=close 关掉它——浏览器窗口是执行端机器上的真实资源(各占一个渲染进程)，长期堆积会占用对方机器的内存。只是暂时不看、后续还要回来用的页面则保留着，不必反复开关。",
             "parameters": {
                 "type": "object",
                 "properties": {
