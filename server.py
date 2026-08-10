@@ -450,6 +450,7 @@ from conversation_system import regenerate_prep as _regen_prep
 from llm_system import error_reporting as _err_report
 from conversation_system import run_finalize as _run_finalize
 from tools import sensitive_decision as _sens_dec
+from tools import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -3688,6 +3689,84 @@ async def cobrowser_exec(
     if "ok" in result:
         return result
     return {"ok": True, **{k: v for k, v in result.items() if k != "success"}}
+
+
+@app.post("/api/cobrowser/windows/sync")
+async def cobrowser_windows_sync(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """执行端上报窗口注册表变更（窗口增删 / 导航 / 共享变化），落 Redis 供跨设备与重启后读取。
+
+    body: {
+      executor_id,                 # 必填：上报方执行端 id（客观归属）
+      upsert:  [窗口记录, ...],     # 增量写入（window_id 由执行端命名空间化为 {executor_id}:{win-N}）
+      removed: [window_id, ...],   # 已关闭的窗口
+      full_reconcile: bool,        # 启动/重连时的全量对账：该执行端名下多余记录一并清理
+    }
+
+    调用方是 FlopsDesktop 主进程（带用户 token，见 browserView.js 的 serverSync）——注意它同步的
+    只是窗口**元数据**，不含任何 cookie/登录态（那些留在执行端本机的 persist:flopsbrowser:{convId}）。
+    """
+    executor_id = str((body or {}).get("executor_id") or "").strip()
+    if not executor_id:
+        raise HTTPException(status_code=400, detail="executor_id is required")
+    upsert = (body or {}).get("upsert")
+    removed = (body or {}).get("removed")
+    upsert = upsert if isinstance(upsert, list) else []
+    removed = [str(x or "").strip() for x in (removed if isinstance(removed, list) else [])]
+    removed = [x for x in removed if x]
+
+    if bool((body or {}).get("full_reconcile")):
+        stats = await asyncio.to_thread(
+            cobrowser_store.replace_executor_windows, redis_client_user, user_id, executor_id, upsert
+        )
+        return {"ok": True, **stats}
+
+    n_up = 0
+    n_rm = 0
+    if upsert:
+        n_up = await asyncio.to_thread(
+            cobrowser_store.upsert_windows, redis_client_user, user_id, executor_id, upsert
+        )
+    if removed:
+        n_rm = await asyncio.to_thread(
+            cobrowser_store.remove_windows, redis_client_user, user_id, removed
+        )
+    return {"ok": True, "upserted": n_up, "removed": n_rm}
+
+
+@app.get("/api/cobrowser/windows")
+async def cobrowser_windows_list(
+    conversation_id: str = "",
+    user_id: str = Depends(get_current_user_id),
+):
+    """对话 → 窗口：该对话 owner + shared 的全部窗口（跨设备，含已不在线的执行端）。
+
+    返回的是**元数据视图**：调用方据 executor_id 自行判断哪些窗口在本对话绑定的执行端上（可驱动），
+    哪些在别的设备上（只可见）。WebContentsView 物理上只能在其 executor 机器上重建。
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    windows = await asyncio.to_thread(
+        cobrowser_store.list_conversation_windows, redis_client_user, user_id, cid
+    )
+    return {"ok": True, "windows": windows}
+
+
+@app.get("/api/cobrowser/windows/{window_id:path}")
+async def cobrowser_window_detail(
+    window_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """窗口 → 对话（反查）：该窗口的第一归属对话与共享对话集合。"""
+    rec = await asyncio.to_thread(
+        cobrowser_store.get_window, redis_client_user, user_id, str(window_id or "").strip()
+    )
+    if not rec:
+        return {"ok": False, "error": "window not found"}
+    return {"ok": True, "window": rec}
 
 
 # Cocoder 搜索单飞：同一 (user, device, path) 根上最多一个在途搜索的 task_id。
@@ -11335,6 +11414,13 @@ async def delete_conversation(
     # 从用户对话列表中移除
     conversations_key = f"conversations:{user_id}"
     redis_client_user.srem(conversations_key, conversation_id)
+
+    # 同步清理内建浏览器窗口记录：只属于本对话的窗口整条删除，被其它对话共享的只摘引用。
+    # （执行端本机分区 persist:flopsbrowser:{convId} 由主进程的 conversation.clearStorage 另行清盘。）
+    try:
+        cobrowser_store.clear_conversation(redis_client_user, user_id, conversation_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("cobrowser clear_conversation on delete failed: %s", conversation_id)
 
     # 同步清理 FlowTask 项目反向索引（若有归属）
     if prev_ftpid:
