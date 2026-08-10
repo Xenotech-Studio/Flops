@@ -212,6 +212,12 @@ from tools.flowtask.tools import (
     show_task_tree_in_project_handler,
     update_task_handler,
 )
+from tools.github import credentials as github_credentials
+from tools.github.tools import (
+    github_issue_handler,
+    github_pr_handler,
+    github_repo_handler,
+)
 from tools.search_engine import (
     read_page_raw_handler,
     read_page_subagent_handler,
@@ -2113,6 +2119,7 @@ from routers import dev_recorder as _r_dev_recorder
 from routers import dream as _r_dream
 from routers import remote_mic as _r_remote_mic
 from routers import beacon as _r_beacon
+from routers import github as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
@@ -2124,6 +2131,7 @@ app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
 app.include_router(_r_remote_mic.router)  # 跨设备语音输入：电脑长按 mic 邀请手机收音
 app.include_router(_r_beacon.router)  # 设备信标：四端实时在线目录（喂养 remote_mic /phones）
+app.include_router(_r_github.router)  # GitHub 集成：/api/integrations/github/*（独立凭证仓库）
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4739,6 +4747,48 @@ for _dom, _name, _adapter in [
     ("/tools/planning", "update_task", _u_update_task),
     ("/tools/planning", "move_task_to_project", _u_move_task_to_project),
     ("/tools/planning", "delete_task", _u_delete_task),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
+# ── github tools（按 ctx.user_id 取该用户的加密 token；严格 per-user）───────────
+_GITHUB_NO_TOKEN = {
+    "success": False,
+    "error": "未配置 GitHub token。请到设置页的「GitHub 集成」区配置你自己的 GitHub token 后再试。",
+    "agent_hint": "用户尚未配置 GitHub 凭证。请告知用户去设置里配置，不要反复重试本工具。",
+}
+
+
+def _github_token_for(ctx):
+    """按已鉴权的 ctx.user_id 取该用户的 token（RedactedToken）；未配置返回 None。"""
+    return github_credentials.get_token(ctx.user_id)
+
+
+async def _u_github_repo(arguments, ctx):
+    token = _github_token_for(ctx)
+    if not token:
+        return dict(_GITHUB_NO_TOKEN)
+    return await github_repo_handler(token, arguments if isinstance(arguments, dict) else {})
+
+
+async def _u_github_issue(arguments, ctx):
+    token = _github_token_for(ctx)
+    if not token:
+        return dict(_GITHUB_NO_TOKEN)
+    return await github_issue_handler(token, arguments if isinstance(arguments, dict) else {})
+
+
+async def _u_github_pr(arguments, ctx):
+    token = _github_token_for(ctx)
+    if not token:
+        return dict(_GITHUB_NO_TOKEN)
+    return await github_pr_handler(token, arguments if isinstance(arguments, dict) else {})
+
+
+for _dom, _name, _adapter in [
+    ("/tools/github", "github_repo", _u_github_repo),
+    ("/tools/github", "github_issue", _u_github_issue),
+    ("/tools/github", "github_pr", _u_github_pr),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 
