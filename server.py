@@ -208,6 +208,7 @@ from tools.flowtask.tools import (
     delete_task_handler,
     get_tasks_handler,
     list_flowtask_projects_handler,
+    move_task_handler,
     move_task_to_project_handler,
     show_task_tree_in_project_handler,
     update_task_handler,
@@ -4727,6 +4728,20 @@ async def _u_move_task_to_project(arguments, ctx):
     )
 
 
+async def _u_move_task(arguments, ctx):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    args = arguments if isinstance(arguments, dict) else {}
+    # parent_task_id 留空/未传 → None（脱父进未整理区，与 handler 语义一致）
+    return await move_task_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        task_id=str(args.get("task_id", "")).strip(),
+        parent_task_id=str(args.get("parent_task_id") or "").strip() or None,
+    )
+
+
 async def _u_delete_task(arguments, ctx):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
@@ -4745,6 +4760,7 @@ for _dom, _name, _adapter in [
     ("/tools/planning", "show_task_tree_in_project", _u_show_task_tree_in_project),
     ("/tools/planning", "create_task", _u_create_task),
     ("/tools/planning", "update_task", _u_update_task),
+    ("/tools/planning", "move_task", _u_move_task),
     ("/tools/planning", "move_task_to_project", _u_move_task_to_project),
     ("/tools/planning", "delete_task", _u_delete_task),
 ]:
