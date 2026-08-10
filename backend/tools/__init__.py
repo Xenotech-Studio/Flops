@@ -52,6 +52,7 @@ from tools.flowtask.tools import (
     delete_task_handler,
     get_tasks_handler,
     list_flowtask_projects_handler,
+    move_task_handler,
     move_task_to_project_handler,
     show_task_tree_in_project_handler,
     update_task_handler,
@@ -388,6 +389,7 @@ from tools.flowtask.tools import (
     TOOL_SHOW_TASK_TREE_IN_PROJECT,
     TOOL_CREATE_TASK,
     TOOL_UPDATE_TASK,
+    TOOL_MOVE_TASK,
     TOOL_MOVE_TASK_TO_PROJECT,
     TOOL_DELETE_TASK,
 )
@@ -448,6 +450,7 @@ def init_tool_registry():
     # FlowTask 写工具 — 创建任务
     register_tool("/tools/planning", "create_task", TOOL_CREATE_TASK, create_task_handler)
     register_tool("/tools/planning", "update_task", TOOL_UPDATE_TASK, update_task_handler)
+    register_tool("/tools/planning", "move_task", TOOL_MOVE_TASK, move_task_handler)
     register_tool("/tools/planning", "move_task_to_project", TOOL_MOVE_TASK_TO_PROJECT, move_task_to_project_handler)
     register_tool("/tools/planning", "delete_task", TOOL_DELETE_TASK, delete_task_handler)
 

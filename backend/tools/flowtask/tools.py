@@ -1022,7 +1022,7 @@ async def create_task_handler(
             if not body.get("unorganized"):
                 warnings.append(
                     "此任务当前无父任务（属无根任务）。建议随后用 show_task_tree_in_project 找到合适的里程碑或下游任务，"
-                    "再用 update_task 或 create_task(existing_child_id=...) 将其挂到正确的父任务下。"
+                    "再用 move_task 将其改挂到正确的父任务下。"
                 )
         result = {
             "success": True,
@@ -1201,6 +1201,181 @@ async def move_task_to_project_handler(
             "target_project_id": tpid,
             "message": f"已将任务「{title_disp}」移动到项目「{tpid}」",
         }
+        return truncate_tool_output(result)
+    except _FlowTaskWriteError as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        logger.error(f"移动任务失败: {e}")
+        return {"success": False, "error": f"移动任务失败: {str(e)}"}
+
+
+async def move_task_handler(
+    user_id: str,
+    access_token: str,
+    *,
+    task_id: str,
+    parent_task_id: Optional[str] = None,
+):
+    """在**同项目内**改挂任务的父节点，或脱父进未整理区。整棵子树随父迁移——FlowTask 的父子关系
+    即 primaryParentId/childrenId，子挂在父的 childrenId 下，只改本任务的 primaryParentId 与新旧父的
+    childrenId，子孙天然跟随，无需特殊处理。parent_task_id 传空/None = 脱父（清 primaryParentId +
+    从旧父摘除 + 进未整理区）。跨项目移动请用 move_task_to_project（目标父在别的项目会报错）。
+
+    实现照抄 create_task 已验证的三步管道 + 护栏：
+      ① 本任务发 {id, primaryParentId: 新父/None, project_id: 原}（大写 UUID 寻址 + project_id 防重置）
+      ② 旧父发 {id, childrenId: 去掉本任务}（childrenEdgeState 由上游按 childrenId 自动裁剪）
+      ③ 新父发 {id, childrenId: 加上本任务}；chore/periodic 区父补 childrenEdgeState
+    前置校验：任务存在、（reparent 时）新父存在且同项目、新父 ≠ 自己/自己的子孙（防环）。"""
+    try:
+        original = await _load_owned_task(user_id, access_token, task_id)
+        resolved_id = str(original.get("id") or task_id).strip()
+        src_pid = str(original.get("project_id") or "").strip()
+        if not src_pid:
+            raise _FlowTaskWriteError("任务缺少 project_id，无法移动")
+
+        detach = not str(parent_task_id or "").strip()
+
+        # 拉本项目全量任务建 id 映射（同 show_task_tree：上游 project+user 可能并集，再筛一层保证同项目）
+        proj_tasks = await get_tasks_from_flowtask(user_id, access_token, project_id=src_pid)
+        if not isinstance(proj_tasks, list):
+            proj_tasks = []
+        by_id: Dict[str, dict] = {
+            str(t.get("id")): t
+            for t in proj_tasks
+            if isinstance(t, dict)
+            and t.get("id") is not None
+            and str(t.get("project_id") or "").strip() == src_pid
+        }
+        # 规整定位待移动任务在 by_id 中的规范 id（直查/列表大小写差异兜底）
+        root_key = (
+            resolved_id
+            if resolved_id in by_id
+            else next(
+                (k for k in by_id if _norm_task_id(k) == _norm_task_id(resolved_id)),
+                resolved_id,
+            )
+        )
+
+        # 解析新父（reparent 时）+ 前置校验
+        new_parent: Optional[dict] = None
+        new_parent_full_id: Optional[str] = None
+        if not detach:
+            new_parent = await _resolve_task(user_id, access_token, str(parent_task_id).strip())
+            if not isinstance(new_parent, dict):
+                return {"success": False, "error": "parent_task_id 指向的父任务不存在"}
+            new_parent_full_id = str(new_parent.get("id"))
+            if str(new_parent.get("project_id") or "").strip() != src_pid:
+                return {
+                    "success": False,
+                    "error": "目标父任务在其它项目内；跨项目移动请用 move_task_to_project",
+                }
+            if _norm_task_id(new_parent_full_id) == _norm_task_id(root_key):
+                return {"success": False, "error": "不能把任务挂到它自己下面"}
+            desc_norm = {
+                _norm_task_id(d) for d in _descendants_set_via_children_id(root_key, by_id)
+            }
+            if _norm_task_id(new_parent_full_id) in desc_norm:
+                return {"success": False, "error": "不能把任务挂到它自己的子孙下面（会成环）"}
+            # 已在目标父下：no-op
+            np_children_norm = {
+                _norm_task_id(c) for c in (new_parent.get("childrenId") or []) if c is not None
+            }
+            if (
+                _norm_task_id(original.get("primaryParentId")) == _norm_task_id(new_parent_full_id)
+                and _norm_task_id(root_key) in np_children_norm
+            ):
+                return {
+                    "success": True,
+                    "task_id": resolved_id,
+                    "parent_task_id": new_parent_full_id,
+                    "project_id": src_pid,
+                    "message": "任务已挂在目标父节点下，无需移动",
+                }
+
+        warnings: List[str] = []
+
+        # ① 本任务 primaryParentId 改写（reparent → 新父；detach → 清空 + 进未整理区）
+        child_patch: dict = {"id": resolved_id, "project_id": src_pid}
+        if detach:
+            child_patch["primaryParentId"] = None
+            child_patch["unorganized"] = True
+        else:
+            child_patch["primaryParentId"] = new_parent_full_id
+            child_patch["unorganized"] = False
+            child_patch["relPos"] = _default_new_task_relpos(new_parent, None, None, None)
+        await update_task_in_flowtask(child_patch)
+
+        # ② 从所有旧父的 childrenId 摘除本任务（含仅单端维护的父边；上游按 childrenId 自动裁剪 edgeState）
+        for t in by_id.values():
+            tid = str(t.get("id"))
+            if _norm_task_id(tid) == _norm_task_id(root_key):
+                continue
+            if new_parent_full_id is not None and _norm_task_id(tid) == _norm_task_id(new_parent_full_id):
+                continue  # 新父不算旧父，稍后单独回写
+            if not any(
+                _norm_task_id(c) == _norm_task_id(root_key)
+                for c in (t.get("childrenId") or [])
+                if c is not None
+            ):
+                continue
+            new_children = [
+                c
+                for c in (t.get("childrenId") or [])
+                if c is not None and _norm_task_id(c) != _norm_task_id(root_key)
+            ]
+            try:
+                await update_task_in_flowtask(
+                    {"id": tid, "childrenId": new_children, "project_id": src_pid}
+                )
+            except Exception as e:
+                logger.warning(f"move_task 旧父 childrenId 摘除失败 (parent={tid}): {e}")
+                warnings.append("从原父任务子列表摘除失败，画布层级可能需手动确认")
+
+        # ③ 加入新父 childrenId（reparent）
+        if not detach:
+            children = [str(c) for c in (new_parent.get("childrenId") or []) if c is not None]
+            if not any(_norm_task_id(c) == _norm_task_id(root_key) for c in children):
+                children.append(resolved_id)
+            np_patch: dict = {"id": new_parent_full_id, "childrenId": children, "project_id": src_pid}
+            # chore 区 / 周期性任务组父：子边必须带 chore 标记，否则前端 sanitize 会断开该边并清空子的
+            # primaryParentId。须与 childrenId 同次提交（上游按 childrenId 裁剪 childrenEdgeState）。
+            if _task_type_is_chore_like_region(new_parent):
+                np_patch["childrenEdgeState"] = _chore_children_edge_state_with(new_parent, resolved_id)
+            try:
+                await update_task_in_flowtask(np_patch)
+            except Exception as e:
+                em = str(e)
+                logger.warning(f"move_task 新父 childrenId 回写失败 (parent={new_parent_full_id}): {e}")
+                if "404" in em or "not found" in em.lower():
+                    warnings.append(
+                        "新父任务 id 为非标准格式（疑似大写 UUID），写接口无法寻址，未能把任务登记进父的子列表；"
+                        "任务已记录 primaryParentId，工具树能正确显示其归属，但网页画布可能暂显示为游离节点"
+                    )
+                else:
+                    warnings.append("回写新父任务子列表失败，画布层级可能需手动确认")
+
+        title_disp = _sanitize_one_line(str(original.get("title") or resolved_id), max_len=60)
+        if detach:
+            msg = f"已将任务「{title_disp}」脱离父节点，移入未整理区（含其子树）"
+        else:
+            np_title = _sanitize_one_line(
+                str((new_parent or {}).get("title") or new_parent_full_id), max_len=40
+            )
+            msg = f"已将任务「{title_disp}」改挂到「{np_title}」下（含其子树）"
+
+        result = {
+            "success": True,
+            "task_id": resolved_id,
+            "project_id": src_pid,
+            "project_name": await _resolve_project_name(user_id, access_token, src_pid),
+            "message": msg,
+        }
+        if detach:
+            result["unorganized"] = True
+        else:
+            result["parent_task_id"] = new_parent_full_id
+        if warnings:
+            result["warning"] = "；".join(warnings)
         return truncate_tool_output(result)
     except _FlowTaskWriteError as e:
         return {"success": False, "error": str(e)}
@@ -1724,6 +1899,28 @@ TOOL_MOVE_TASK_TO_PROJECT = {
                 },
             },
             "required": ["task_id", "target_project_id"],
+        },
+    },
+}
+
+TOOL_MOVE_TASK = {
+    "type": "function",
+    "function": {
+        "name": "move_task",
+        "description": "在**同一项目内**改挂任务的父节点，或让任务脱离父节点进入未整理区。整棵子树随之迁移——子任务挂在父的 childrenId 下，本工具只改本任务的 primaryParentId 与新旧父的 childrenId，子孙天然跟随，无需逐个搬。用法：parent_task_id 传新父任务 id → 把任务改挂到该父下（成为其新的直接子/前置）；留空或不传 → 脱父（解除父子关系，任务进入未整理区）。**跨项目移动请用 move_task_to_project**——本工具只在同项目内改父，目标父在别的项目会报错。防环：新父不能是任务自己或其子孙。移动前建议先 show_task_tree_in_project 看清结构。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "要移动的任务 ID（必填）。完整 UUID 或 8 位十六进制前缀均可（全库唯一时）。",
+                },
+                "parent_task_id": {
+                    "type": "string",
+                    "description": "新父任务 ID（可选）。传了则把任务改挂到该父下（须与任务同项目，且不能是任务自己或其子孙）；留空或不传表示脱父——解除父子关系、任务进入未整理区。",
+                },
+            },
+            "required": ["task_id"],
         },
     },
 }
