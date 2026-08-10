@@ -19,6 +19,7 @@ import {
     TaskInspectorBottomPanel,
     useTaskGraph,
     useTaskViewMode,
+    getCoreDeps,
 } from '../flowtask-core';
 import { taskApi } from '../flowtaskCoreInit.js';
 import {
@@ -155,7 +156,28 @@ export default function FlowtaskProjectGraphPanel({
         selectedTaskId: selectedTask?.id ?? null,
     });
 
-    const userOptions = useMemo(() => [], []);
+    // 负责人指派候选：走 shell 注入的 fetchUserCandidates（聚合网关 /api/flowtask/projects
+    // 里各项目的成员），与 FlowTask 独立站同源。嵌入宿主原来恒传空数组 → coplanner 指派
+    // 下拉零选项；这里拉真实候选并映射成 userId 字符串数组喂给 FlowChart/详情栏。
+    const [userOptions, setUserOptions] = useState([]);
+    useEffect(() => {
+        if (!userId) { setUserOptions([]); return; }
+        const controller = new AbortController();
+        let alive = true;
+        Promise.resolve(getCoreDeps().fetchUserCandidates?.({ signal: controller.signal }))
+            .then((list) => {
+                if (!alive || !Array.isArray(list)) return;
+                setUserOptions(
+                    Array.from(new Set(list.map((o) => String(o?.userId || '')).filter(Boolean))),
+                );
+            })
+            .catch((err) => {
+                if (err?.name !== 'AbortError') {
+                    console.warn('[FlowtaskProjectGraphPanel] fetchUserCandidates failed:', err);
+                }
+            });
+        return () => { alive = false; controller.abort(); };
+    }, [userId, projectId]);
     const projects = useMemo(() => [], []);
 
     const handleNodeSelect = useCallback(
