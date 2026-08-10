@@ -323,7 +323,13 @@ from conversation_system.store import (
     save_merged_conversation,
     update_root_meta_active_summary_id,
 )
-from llm_system.cowriter_layout import apply_cowriter_layout_after_flowdoc_tool, apply_coplanner_layout_after_flowtask_tool, bucketize_cowriter_layout
+from llm_system.cowriter_layout import (
+    BUCKETLESS_MODES,
+    LAYOUT_MODES,
+    apply_cowriter_layout_after_flowdoc_tool,
+    apply_coplanner_layout_after_flowtask_tool,
+    bucketize_cowriter_layout,
+)
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
     TOOL_DOC_PAPER_BAKE_HTML,
@@ -10441,16 +10447,35 @@ async def post_conversation_cowriter_layout(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     layout_mode = str(body.get("layout_mode") or body.get("layoutMode") or "default").strip().lower()
-    if layout_mode not in ("default", "cowriter", "coplanner", "cocoder"):
-        layout_mode = "default"
+    # **未知 mode 显式拒绝，不再静默降级成 default。**
+    #
+    # 旧实现把不认识的值一律当成 "default"，而 default 分支是破坏性的（弹掉当前活跃 mode 的整个
+    # 子桶）。于是"客户端加了新 mode 但服务端白名单忘了同步"这种纯疏忽，表现为**无声删用户数据**：
+    # cobrowser 上线后每点一次浏览器，就把用户正开着的 cowriter/coplanner/cocoder 保存态删掉，
+    # 刷新即退成纯净对话。宁可 400 让调用方立刻炸出来，也不要安静地毁数据。
+    #
+    # 兼容性：合法集合 = LAYOUT_MODES + "default"，已覆盖现网所有客户端会发的值
+    # （Desktop 发 cowriter/coplanner/cocoder/cobrowser/default，FlopsWeb 无 cobrowser），
+    # 因此这个 400 只会在真正的新增/笔误上触发 —— 那正是我们要它响的时候。
+    if layout_mode not in ("default",) + LAYOUT_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown layout_mode: {layout_mode!r}（合法值：default / {' / '.join(LAYOUT_MODES)}）",
+        )
     seq = int(conv.get("cowriter_layout_seq") or 0) + 1
     conv["cowriter_layout_seq"] = seq
     # per-mode 分桶：各 mode 的布局互不覆盖。旧单槽格式经 bucketize 迁移后再改。
     bucket = bucketize_cowriter_layout(conv.get("cowriter_layout"))
-    if body.get("mode_only") and layout_mode in ("cowriter", "coplanner", "cocoder"):
-        # 只切 active_mode（胶囊切换），不带 doc_ids/project_ids，不能当成「清空该 mode 桶」。
-        # 目标桶已有内容才切过去；否则保持原样（不误删、不误建空桶）。
-        if isinstance(bucket.get(layout_mode), dict) and bucket.get(layout_mode):
+    if body.get("mode_only") and layout_mode in LAYOUT_MODES:
+        if layout_mode in BUCKETLESS_MODES:
+            # cobrowser 这类无「打开项」的 mode：标签由主进程按 conversationId 分组，前端不维护
+            # 打开项列表，因此 mode_only 就是它的**打开动作**，要现建最小占位桶。
+            # 若沿用下面「目标桶已有内容才切」的规则，空桶会被拒 → 永远打不开。
+            bucket[layout_mode] = {"open": True}
+            bucket["active_mode"] = layout_mode
+        elif isinstance(bucket.get(layout_mode), dict) and bucket.get(layout_mode):
+            # 只切 active_mode（胶囊切换），不带 doc_ids/project_ids，不能当成「清空该 mode 桶」。
+            # 目标桶已有内容才切过去；否则保持原样（不误删、不误建空桶）。
             bucket["active_mode"] = layout_mode
         conv["cowriter_layout"] = bucket
         conv["updated_at"] = datetime.now().isoformat()
@@ -10466,9 +10491,15 @@ async def post_conversation_cowriter_layout(
     if layout_mode == "default":
         # 退出布局：只清「当前活跃 mode」的子桶（不动其它 mode 的保存态），active 归 default。
         prev_active = str(bucket.get("active_mode") or "").strip().lower()
-        if prev_active in ("cowriter", "coplanner", "cocoder"):
+        if prev_active in LAYOUT_MODES:
             bucket.pop(prev_active, None)
-        _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
+        _remaining = [k for k in LAYOUT_MODES if isinstance(bucket.get(k), dict) and bucket.get(k)]
+        bucket["active_mode"] = _remaining[0] if _remaining else "default"
+    elif layout_mode in BUCKETLESS_MODES:
+        # 非 mode_only 的 cobrowser 请求 = 退出该 mode（客户端 closeCobrowserMode 就这么发）。
+        # 与 cowriter「doc_ids 空 = 关掉最后一个文档」同构，只是它没有列表可空。
+        bucket.pop(layout_mode, None)
+        _remaining = [k for k in LAYOUT_MODES if isinstance(bucket.get(k), dict) and bucket.get(k)]
         bucket["active_mode"] = _remaining[0] if _remaining else "default"
     elif layout_mode == "cowriter":
         ids_raw = body.get("doc_ids") if isinstance(body.get("doc_ids"), list) else body.get("cowriterDocIds")
@@ -10483,7 +10514,7 @@ async def post_conversation_cowriter_layout(
         if not doc_ids:
             # 空列表 = 关掉了最后一个文档：清 cowriter 子桶并退回 default。
             bucket.pop("cowriter", None)
-            _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
+            _remaining = [k for k in LAYOUT_MODES if isinstance(bucket.get(k), dict) and bucket.get(k)]
             bucket["active_mode"] = _remaining[0] if _remaining else "default"
         else:
             slot: Dict[str, Any] = {"doc_ids": doc_ids, "active_doc_id": active or None}
@@ -10505,7 +10536,7 @@ async def post_conversation_cowriter_layout(
             active = proj_ids[0]
         if not proj_ids:
             bucket.pop(layout_mode, None)
-            _remaining = [k for k in ("cowriter", "coplanner", "cocoder") if isinstance(bucket.get(k), dict) and bucket.get(k)]
+            _remaining = [k for k in LAYOUT_MODES if isinstance(bucket.get(k), dict) and bucket.get(k)]
             bucket["active_mode"] = _remaining[0] if _remaining else "default"
         else:
             slot = {"project_ids": proj_ids, "active_project_id": active or None}
