@@ -6412,6 +6412,56 @@ def _on_session_run_marked(session, run_id: str) -> None:
         pass
 
 
+def _cobrowser_reap_after_run(user_id: str, conversation_id: str) -> None:
+    """run 落幕后，给**持有该对话浏览器窗口的执行端**发一个「复查是否可回收」的信号。
+
+    这是架构文档里挂了很久的遗留项。注意它**不是**「run 结束就关窗口」——浏览器窗口归属对话
+    而非某一次 run，下一轮 agent 很可能接着用同一个页面（登录态、滚动位置都在里面）。执行端侧
+    ``conversation.reapIfOrphan`` 的判据与 idle GC 完全一致（无消费者 **且** 已闲置超 TTL），
+    所以这个信号的作用只是**提前触发一次判定**，让早就闲置的窗口不用等下一次 5 分钟扫描。
+
+    工程约束：全程 best-effort，绝不影响 run 的落幕流程——
+    - 后台任务 fire-and-forget，不 await，不抛错到调用方（与相邻的 _notify 同款）；
+    - 先查该对话有没有窗口记录，没有就直接返回，不去打扰任何执行端（绝大多数 run 走这条）；
+    - 只发给记录里实际持有窗口的那些 executor，不需要路由推断；
+    - 执行端离线/不支持/超时都静默忽略，idle GC 本来就会兜底。
+    """
+    if not redis_client_user or not user_id or not conversation_id:
+        return
+
+    async def _go() -> None:
+        try:
+            windows = await asyncio.to_thread(
+                cobrowser_store.list_conversation_windows, redis_client_user, user_id, conversation_id
+            )
+            if not windows:
+                return
+            device_ids = {str(w.get("executor_id") or "").strip() for w in windows}
+            device_ids.discard("")
+            for device_id in device_ids:
+                try:
+                    await _send_run_tool_and_wait_stream(
+                        user_id=user_id,
+                        device_id=device_id,
+                        task_id=uuid.uuid4().hex,
+                        tool_name="local_browser_relay",
+                        arguments={"command": "conversation.reapIfOrphan", "args": {}},
+                        stream_sink=None,
+                        timeout_seconds=8.0,
+                        conversation_id=conversation_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    # 离线/无浏览器能力/超时：不是错误，idle GC 会兜底。
+                    pass
+        except Exception:  # noqa: BLE001
+            logger.debug("cobrowser reap-after-run skipped conv=%s", conversation_id, exc_info=True)
+
+    try:
+        asyncio.create_task(_go())
+    except RuntimeError:
+        pass
+
+
 def _on_session_run_cleared(session, run_id: str, reason: str) -> None:
     """内核撤标后的产品语义层（原 _chat_v2_clear_redis_active_run 的 wire 部分）：
     run 结束标未读 + inbox 广播 running=False。reason="stale"（sanitize 清陈旧指针，
@@ -6436,6 +6486,9 @@ def _on_session_run_cleared(session, run_id: str, reason: str) -> None:
         asyncio.create_task(_notify())
     except RuntimeError:
         pass
+
+    # 浏览器窗口：run 落幕后提前触发一次「是否可回收」判定（best-effort，不影响落幕流程）。
+    _cobrowser_reap_after_run(uid, cid)
 
     # ── 撤标后复查（消费者侧的另一半，配 enqueue/inject 端点的「先 RPUSH 再读标记」）──
     #
