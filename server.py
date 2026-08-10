@@ -5792,12 +5792,23 @@ _executor_set_name_pending: Dict[str, "asyncio.Future"] = {}
 _executor_ws_lock = asyncio.Lock()
 
 # -------------------- Interactive Terminal: 浏览器 xterm.js ↔ 云端中继 ↔ 执行端 PTY --------------------
-# term_id -> {"ws": 客户端 WebSocket, "user_id", "device_id", "queue": asyncio.Queue}
-# PTY 与 scrollback 都在执行端（客户端断线不丢 shell）；服务端只做双向转发：
-# - 客户端 term_input/term_resize/term_kill → 执行端 WS（term_id 服务端强制覆写，防伪造）
-# - 执行端 term_output/term_ready/term_exit/term_error → 客户端 WS，经每连接有界队列异步外送：
+# term_id -> {
+#   "user_id", "device_id",                        # 该 term 归属（执行端定位 + 鉴权隔离）
+#   "clients": List[{"ws", "queue"}],              # 同一 term 的所有在线客户端（同一用户多窗口可并存）
+#   "pending": deque[client],                       # 已发 term_open、等自己那份 term_ready 回包的客户端（FIFO）
+#   "await_output": client | None,                 # 刚收到 reattach 的 term_ready(replay=True)，紧随的 scrollback 大包归它
+# }
+# PTY 与 scrollback 都在执行端（客户端断线不丢 shell）；服务端做多路复用转发：
+# - 客户端 term_input/term_resize/term_kill → 执行端 WS（term_id 服务端强制覆写，防伪造）；多客户端各自的输入都送达
+# - 执行端实时 term_output/term_exit/term_error → 广播给该 term 所有在线客户端，各经每连接有界队列异步外送：
 #   慢客户端只丢自己的输出帧（重连 reattach 时执行端 scrollback 重放兜底），
 #   绝不阻塞 ws_executor 收包循环——那条循环同时承载 run_tool 的 result 回传。
+# - reattach 回包 term_ready(replay=True) + 随后的 scrollback 大包：只发给刚 attach 的那个客户端（pending 队首），
+#   绝不广播——否则已在线客户端收到 replay=True 会 term.reset() 清屏重画，一开新窗口老窗口就黑屏闪一下。
+#   执行端消息只带 term_id、不带客户端身份，故靠「本连接刚发过 term_open」的 pending FIFO 做关联：
+#   执行端串行处理 term_open、回包顺序即收包顺序，且 _attach 在 sess.lock 下把 ready+scrollback 原子相邻发出，
+#   所以 replay 的 term_ready 之后紧邻的那一帧 term_output 必是它的 scrollback。
+# - 最后一个客户端断开才向执行端发 term_detach（中间某个走掉不影响其它，shell 不 detach）。
 _terminal_routes: Dict[str, Dict[str, Any]] = {}
 _terminal_routes_lock = asyncio.Lock()
 _TERMINAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -7063,19 +7074,57 @@ async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict
         return False
 
 
+def _terminal_enqueue(client: Dict[str, Any], line: str) -> None:
+    """把已序列化的一帧塞进某客户端的外送队列；满了就丢它自己这一帧（不阻塞、不影响其它客户端）。"""
+    try:
+        client["queue"].put_nowait(line)
+    except asyncio.QueueFull:
+        pass
+
+
 async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[str, Any]) -> None:
-    """ws_executor 收到 term_* 时调用：查路由表把消息塞进对应客户端的外送队列。"""
+    """ws_executor 收到 term_* 时调用：查路由表把消息分发给对应客户端。
+
+    实时输出/退出/错误广播给该 term 所有在线客户端；reattach 的 replay 回包（term_ready(replay=True)
+    + 紧随的 scrollback 大包）只发给刚 attach 的那个客户端，避免广播 replay 把已在线客户端刷成黑屏。
+    """
     term_id = str(data.get("term_id") or "").strip()
     if not term_id:
         return
+    line = json.dumps(data, ensure_ascii=False)
     async with _terminal_routes_lock:
-        route = _terminal_routes.get(term_id)
-    if not route or route["user_id"] != user_id or route["device_id"] != device_id:
-        return  # 无客户端在看：term_output 静默丢弃，执行端 scrollback 兜底
-    try:
-        route["queue"].put_nowait(json.dumps(data, ensure_ascii=False))
-    except asyncio.QueueFull:
-        pass
+        group = _terminal_routes.get(term_id)
+        if not group or group["user_id"] != user_id or group["device_id"] != device_id:
+            return  # 无客户端在看 / 归属不符：term_output 静默丢弃，执行端 scrollback 兜底
+        mtype = data.get("type")
+        is_ready = mtype == "term_ready"
+
+        if is_ready:
+            # term_ready 归属触发它的那个客户端（pending 队首）——replay=True/False 同理，都是
+            # 某个客户端刚发 term_open 的回包，不该广播（尤其 replay=True 会让别人清屏重画）。
+            target = group["pending"][0] if group["pending"] else None
+            if target is not None:
+                group["pending"].popleft()
+                # replay=True 后紧邻的 scrollback term_output 也只归这个客户端；预约它。
+                group["await_output"] = target if data.get("replay") else None
+                _terminal_enqueue(target, line)
+            else:
+                # 没有登记的等待者（异常/竞态路径）：退回广播，宁可多刷一次也别把回包吞掉。
+                group["await_output"] = None
+                for c in group["clients"]:
+                    _terminal_enqueue(c, line)
+            return
+
+        if mtype == "term_output" and group.get("await_output") is not None:
+            # reattach 的 scrollback 重放大包：只给刚 attach 的那个客户端，别广播（否则其它客户端历史被重复灌）。
+            target = group["await_output"]
+            group["await_output"] = None
+            _terminal_enqueue(target, line)
+            return
+
+        # 其余（实时 term_output / term_exit / term_error）：广播给该 term 所有在线客户端。
+        for c in group["clients"]:
+            _terminal_enqueue(c, line)
 
 
 @app.websocket("/api/ws/terminal")
@@ -7128,22 +7177,34 @@ async def ws_terminal(websocket: WebSocket):
         return
 
     queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=512)
-    route: Dict[str, Any] = {"ws": websocket, "user_id": user_id, "device_id": device_id, "queue": queue}
+    client: Dict[str, Any] = {"ws": websocket, "queue": queue}
     async with _terminal_routes_lock:
-        old = _terminal_routes.get(term_id)
-        if old is not None and old["user_id"] != user_id:
-            old = "forbidden"  # term_id 归属他人：拒绝，不接管
+        group = _terminal_routes.get(term_id)
+        if group is not None and group["user_id"] != user_id:
+            decision = "forbidden"  # term_id 归属他人：拒绝，不接管
+        elif group is not None and group["device_id"] != device_id:
+            decision = "device_conflict"  # 同用户但绑到了另一台执行端：拒绝，免得输入串到别的设备
         else:
-            _terminal_routes[term_id] = route
-    if old == "forbidden":
+            if group is None:
+                group = {
+                    "user_id": user_id,
+                    "device_id": device_id,
+                    "clients": [],
+                    "pending": deque(),
+                    "await_output": None,
+                }
+                _terminal_routes[term_id] = group
+            # 同一 term 多客户端并存：本连接加入 clients，并登记进 pending 等自己的 term_ready 回包。
+            group["clients"].append(client)
+            group["pending"].append(client)
+            decision = "ok"
+    my_group = group  # finally 里按身份对账用（防 term_id 复用把别人的组误删）
+    if decision == "forbidden":
         await _fail("term_id already in use")
         return
-    if old is not None:
-        # 同用户旧连接（另一窗口/僵尸路由）：踢掉，终端同一时刻单客户端
-        try:
-            await old["ws"].close()
-        except Exception:
-            pass
+    if decision == "device_conflict":
+        await _fail("term_id already attached on another device")
+        return
 
     async def _pump_to_client() -> None:
         while True:
@@ -7187,13 +7248,24 @@ async def ws_terminal(websocket: WebSocket):
         logger.exception("terminal ws: %s", e)
     finally:
         pump_task.cancel()
-        was_current = False
+        was_last = False
         async with _terminal_routes_lock:
-            if _terminal_routes.get(term_id) is route:
-                del _terminal_routes[term_id]
-                was_current = True
-        if was_current:
-            # 客户端走了但 shell 留着（执行端置 detached，输出只进 scrollback，TTL 后回收）
+            group = _terminal_routes.get(term_id)
+            if group is my_group and group is not None:
+                # 按身份摘除本连接（同一 ws 只在 clients 里出现一次，故只摘一次）。
+                group["clients"] = [c for c in group["clients"] if c is not client]
+                try:
+                    group["pending"].remove(client)
+                except ValueError:
+                    pass
+                if group.get("await_output") is client:
+                    group["await_output"] = None  # 它没等到 scrollback 就走了，别把大包发给死连接
+                if not group["clients"]:
+                    del _terminal_routes[term_id]
+                    was_last = True
+        if was_last:
+            # 最后一个客户端走了才 detach：shell 留着（执行端置 detached，输出只进 scrollback，TTL 后回收）。
+            # 中间某个客户端断开时 group 还有别人，不发 term_detach，其它客户端不受影响。
             await _terminal_send_to_executor(user_id, device_id, {"type": "term_detach", "term_id": term_id})
         try:
             await websocket.close()
