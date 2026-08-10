@@ -31,13 +31,14 @@ PACKAGES = [
 
 **易混约定**：DDL 只看 **`enddatetime`**（`startdatetime` 只是时段开始，不可互换）。`show_task_tree_in_project` 里 id 是 8 位十六进制缩写，多数"指向已有任务"的接口接受全库唯一前缀。
 
-**工具（读 3 + 写 4）**
+**工具（读 3 + 写 5）**
 - `list_flowtask_projects`：列项目，拿 `project_id`。
 - `get_tasks`：拉平铺任务列表（含完整 UUID，可按日期/完成态过滤、可搜关键字）。
 - `show_task_tree_in_project`：看某项目的层级树（任何整理动作的第一步）。
 - `create_task`：新建任务（自动分配 id），见下「两种建任务姿势」。
-- `update_task`：改一条任务多字段（只改传入的，未传不变；`done=true` 自动记完成时间）。
-- `move_task_to_project`：把任务连子树整体移到另一个项目。
+- `update_task`：改一条任务多字段（只改传入的，未传不变；`done=true` 自动记完成时间）。**改不了父节点**——改挂父用 `move_task`。
+- `move_task`：**同项目内**把已有任务改挂到另一父节点下，或脱父（`parent_task_id` 留空）进未整理区；整棵子树跟随、非破坏（不换 id、不丢历史）。整理已有结构的首选，别再走删了重建。
+- `move_task_to_project`：把任务连子树整体移到**另一个项目**。
 - `delete_task`：删任务，**级联整棵子树**——破坏性，先看树确认范围 + 向用户确认。
 
 **建任务两种姿势**
