@@ -122,6 +122,7 @@ from llm_system.wire_prep import (
     balance_tool_calls_for_wire,
     build_llm_messages_with_read_pages_display_stripped,
     strip_image_url_parts_for_nonvision_model,
+    materialize_image_urls_as_base64_for_model,
 )
 
 # ── driver 工厂依赖（原 server 绑定原样解析）──
@@ -2297,6 +2298,7 @@ class FlopsRunner(Runner):
         dashscope_explicit_cache_attempted = _cm_after_dash is not msgs_before_context_cache
         call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
         call_messages = strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
+        call_messages = materialize_image_urls_as_base64_for_model(call_messages, model_for_user)
         call_messages = balance_tool_calls_for_wire(call_messages)
         # 静默救回注入（内核 apply_reply_rescue，wire-only）：放在全部 wire 整形
         # 之后，注入的 prefill/system 引导不被整形误伤；请求落盘日志因此也包含

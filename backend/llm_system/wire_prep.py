@@ -10,6 +10,7 @@ from common.terminal_normalize import normalize_tool_result_terminal_fields
 from common.visual_widget_wire import strip_show_visual_widget_code
 from llm_system.reasoning_wire import extract_canonical_reasoning_text
 from llm_system.vision_caps import get_model_vision_capabilities
+from llm_system.image_prep import image_url_to_base64_data_uri
 
 _NONVISION_IMAGE_PLACEHOLDER_TEXT = (
     "[图片已隐藏 — 当前模型不支持视觉。可用 read_image(url=\"<该图直链>\", question=...) "
@@ -197,7 +198,82 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
     return out
 
 
-__all__ = ["balance_tool_calls_for_wire", "strip_image_url_parts_for_nonvision_model"]
+def materialize_image_urls_as_base64_for_model(messages, model_id):
+    """Kimi 等仅接受 base64 data URI 的视觉模型：把 HTTPS image_url 下载转为 data URI。
+
+    门控：model_id 以 kimicode/ 开头才转，否则零拷贝返回原 messages。
+    与 strip_image_url_parts_for_nonvision_model 风格一致：快扫→决定拷→只改有图的 message。
+    """
+    market_id = (model_id or "").strip()
+    if not market_id.startswith("kimicode/"):
+        return messages
+    if not isinstance(messages, list):
+        return messages
+    # 快扫：看有没有需要转的
+    need = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "image_url"
+                and isinstance(part.get("image_url"), dict)
+                and isinstance(part["image_url"].get("url"), str)
+                and part["image_url"]["url"].startswith("https://")
+            ):
+                need = True
+                break
+        if need:
+            break
+    if not need:
+        return messages
+    # 拷贝并替换
+    out: List[Dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            out.append(msg)
+            continue
+        has_img = any(
+            isinstance(p, dict) and p.get("type") == "image_url"
+            and isinstance(p.get("image_url"), dict)
+            and isinstance(p["image_url"].get("url"), str)
+            and p["image_url"]["url"].startswith("https://")
+            for p in content
+        )
+        if not has_img:
+            out.append(msg)
+            continue
+        # 深拷贝这条 message
+        import copy
+        new_msg = copy.deepcopy(msg)
+        new_parts = []
+        for part in new_msg["content"]:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "image_url"
+                and isinstance(part.get("image_url"), dict)
+                and isinstance(part["image_url"].get("url"), str)
+                and part["image_url"]["url"].startswith("https://")
+            ):
+                try:
+                    part["image_url"]["url"] = image_url_to_base64_data_uri(part["image_url"]["url"])
+                except Exception:
+                    pass  # 转换失败保留原 URL
+            new_parts.append(part)
+        new_msg["content"] = new_parts
+        out.append(new_msg)
+    return out
+
+
+__all__ = ["balance_tool_calls_for_wire", "strip_image_url_parts_for_nonvision_model", "materialize_image_urls_as_base64_for_model"]
 
 
 # read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
