@@ -1879,6 +1879,12 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
 .cowriter-rich-editor-wrap {
   flex: 1;
   min-height: 0;
+  /* 覆盖 `.cowriter-doc-pane-body--rich > * { z-index:0 }`：那条把 wrap 变成层叠上下文，
+     会把内部浮动大纲（.flowdoc-outline-sticky z-index:12）与块级手柄（10/15）整体困在 wrap 的
+     z-index:0 里 —— 于是 body 级顶渐变遮罩（::before z-index:2）盖住整块 wrap，包括本应浮在其上的大纲。
+     大纲模块的层级阶梯（遮罩 < 手柄10 < 大纲12 < 手柄hover15）要求遮罩/手柄/大纲同处一个层叠上下文
+     直接比较，故此处把 wrap 还原为 z-index:auto（overflow:auto 不建层叠上下文），让大纲 12 > 遮罩 2 生效。 */
+  z-index: auto;
   overflow: auto;
   margin-top: var(--cowriter-rich-editor-top-gap, 12px);
   /* 顶距 = top-gap + padding-top = --cowriter-rich-editor-content-inset-top（单文档 64px；有 tab 见上） */
@@ -1886,6 +1892,43 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
       var(--cowriter-rich-editor-content-inset-top, 64px) - var(--cowriter-rich-editor-top-gap, 12px)
     )
     38px 48px 54px;
+  /* 浮动标题大纲的钉住线 / 静息位。与 Desktop 同值：两端 top-gap(22/30)、inset-top(64/92)、
+     wrap padding、悬浮顶栏 z-index:18 全部一致，故 Desktop 实测出来的这组几何直接适用。
+     不可取负太多 —— 卡片（.flowdoc-outline）absolute 于滚动容器内的 .flowdoc-outline-sticky，
+     会被本 wrap 的 overflow:auto 按 padding-box 裁切；详见 cowriter-desktop.css 同名注释。
+     gutter 宽度不在此处写死：core 按「内容左缘 − 容器左缘」实测（此处 padding-left 54px）。 */
+  --flowdoc-outline-top: -10px;
+  --flowdoc-outline-rest-offset: 60px;
+}
+
+/* 多文档模式：tab 悬浮条更高（top-gap 30 / inset-top 92），pin 线下移让开 tab 条 */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment) .cowriter-rich-editor-wrap {
+  --flowdoc-outline-top: 13px;
+}
+
+/* 右停靠：pin 线下移让开顶栏右端的 kebab/关闭按钮（.cowriter-doc-floating-bar z-index:18 > 大纲 12）。
+   默认位置：右停靠停在内容起点上方 7px（左停靠是下方 60px，见上方主规则）。 */
+.cowriter-rich-editor-wrap:has(.flowdoc-outline-sticky.is-right) {
+  --flowdoc-outline-top: 20px;
+  --flowdoc-outline-rest-offset: -7px;
+}
+/* 右停靠 + 多文档：tab 悬浮条把内容区整体下移（inset-top 64→92 / top-gap 22→30，sticky 公式净 −20px），
+   若不补偿，驻留位会比单文档低 20px。calc 抵消 20px + 留 3px 避让 tab 条。 */
+.cowriter-doc-pane:has(.cowriter-doc-tab-segment)
+  .cowriter-rich-editor-wrap:has(.flowdoc-outline-sticky.is-right) {
+  --flowdoc-outline-top: calc(20px - 7px);
+}
+
+/* 浮动大纲字号固定 12px，与文档区其余 chrome 一致（core 不设字号、默认继承正文） */
+.cowriter-rich-editor-wrap .flowdoc-outline {
+  font-size: 12px;
+}
+
+/* 大纲表头按钮的 tooltip（core floatingOutline.css 自绘）：默认气泡 #18181b 与暗色 --color-bg(#121212)
+   只差几阶灰、整个糊进卡片；抬到 --color-bg-subtle 与卡片拉开层次。 */
+html[data-theme="dark"] .cowriter-rich-editor-wrap .flowdoc-outline {
+  --flowdoc-tooltip-bg: var(--color-bg-subtle);
+  --flowdoc-tooltip-fg: var(--color-text);
 }
 
 .cowriter-doc-pane-body {
