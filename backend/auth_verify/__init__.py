@@ -24,6 +24,7 @@ from .notifier import (
     TencentSMSNotifier,
     build_default_sms_notifier,
     sms_error_hint,
+    sms_error_status,
 )
 
 __all__ = [
@@ -37,4 +38,5 @@ __all__ = [
     "TencentSMSNotifier",
     "build_default_sms_notifier",
     "sms_error_hint",
+    "sms_error_status",
 ]

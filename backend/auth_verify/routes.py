@@ -8,7 +8,7 @@ import re
 from fastapi import Depends, HTTPException, Request
 
 from . import code_store
-from .notifier import SmsSendError, sms_error_hint
+from .notifier import SmsSendError, sms_error_hint, sms_error_status
 
 log = logging.getLogger(__name__)
 
@@ -289,13 +289,19 @@ def register_auth_verify_routes(
 
     # ============== 手机号绑定（短信验证码）==============
     #
-    # 与邮箱三段式同构，但有三处**刻意的收紧**，因为每条短信都是真金白银：
+    # 与邮箱三段式同构，两处**刻意的收紧**，因为每条短信都是真金白银：
     #   1. 三个端点全部要求登录（Depends(get_current_user_id)）——绑定场景用户必然已登录，
     #      匿名烧钱面直接归零。邮箱侧 send_email_code 匿名是因为注册要用，这里没这需求。
     #   2. captcha 缺失时**拒绝发送**，而不是像邮箱侧那样静默放行（routes.py 的
     #      send_email_code 注释"captcha 未配置时直接放行"）。
-    #   3. 号码日限（5）之外再加账号日限（10），挡住"一个账号换着号码刷"这条 per-号码
-    #      限流拦不住的路径。
+    #
+    # 频控：**本地不做任何频率自检**，一律由下游发送通道的硬限流兜底
+    # （按号码 30s≤1 条 / 1h≤5 条 / 1d≤10 条，且不可调）。
+    # 曾经这里叠了一层自己的 cooldown + 号码日限 + 账号日限 + 发送锁，问题有二：
+    #   - 双重限制口径不一致，用户被我们这层挡住时下游其实还有额度
+    #   - 计数一旦被失败请求吃掉就把号码锁死（已修过一轮，但根子在"多此一举"）
+    # 现在删干净：被限流时下游会返回 LimitExceeded.PhoneNumber* 业务码，
+    # 由 sms_error_hint 翻成**我们自己口径**的中文（不出现下游服务方字样）+ 429 回给前端。
     #
     # 手机号只是账号的绑定属性：登录仍然只认 user_id，此处不引入任何登录路径。
 
@@ -329,65 +335,46 @@ def register_auth_verify_routes(
                     status_code=400, detail="手机号格式不正确（目前仅支持中国大陆 11 位手机号）"
                 )
 
-            # 顺序与 send_email_code 一致：先做廉价的 Redis 检查（别让用户解了 captcha
-            # 才发现号码被占或冷却中），captcha 放最后，且 daily 计数在 captcha 通过后才加
-            # —— 否则脚本能靠重复打 API 把某号码的日上限刷爆来锁人。
+            # 仅剩两道闸：号码归属（廉价 Redis 读，别让用户解了 captcha 才发现号被占）
+            # 与 captcha。频率一概不查 —— 交给下游通道的硬限流。
             r = _redis()
             owner = code_store.get_phone_owner(r, phone)
             if owner is not None and owner != user_id:
                 raise HTTPException(status_code=400, detail="该手机号已被其他账号绑定")
-            if code_store.cooldown_active(r, phone, ch=code_store.CHANNEL_PHONE):
-                raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
 
             _require_sms_captcha(payload, request)
 
-            # 配额**只读检查**，不在这里计数。
-            # 原先是 incr-then-check：一条发失败的短信照样吃掉一格额度，几次 provider
-            # 报错就把用户 5/5 烧光、之后全是 429，且错误信息还看不出真因。
-            # 现在改成「检查在发送前、计数在发送成功后」。
-            if code_store.get_sms_user_daily(r, user_id) >= code_store.SMS_USER_DAILY_LIMIT:
-                raise HTTPException(status_code=429, detail="今日短信发送次数已达上限")
-            if (
-                code_store.get_daily(r, phone, ch=code_store.CHANNEL_PHONE)
-                >= code_store.SMS_DAILY_SEND_LIMIT
-            ):
-                raise HTTPException(status_code=429, detail="该手机号今日发送次数已达上限")
-
             code = code_store.gen_code()
-            # 「正在发送」互斥锁：挡住双击 / 并发重复下单（每条短信都要钱）。
-            # cooldown 挡不了这一段，因为它只在发送成功后才设；锁 30s 自动过期，
-            # 成功失败都会释放，所以失败路径依然**不留下任何 Redis 状态**。
-            if not code_store.acquire_send_lock(r, phone, ch=code_store.CHANNEL_PHONE):
-                raise HTTPException(status_code=429, detail="验证码正在发送中，请稍候")
             try:
                 sms_notifier.send_sms_code(phone, code)
             except SmsSendError as e:
-                code_store.release_send_lock(r, phone, ch=code_store.CHANNEL_PHONE)
                 # provider 原文只进日志（可能含 requestId / 账号线索），不外传
                 log.warning(
-                    "send_sms_code: provider rejected phone=%s code=%s message=%s",
+                    "send_sms_code: send rejected phone=%s code=%s message=%s",
                     phone, e.code, e.provider_message,
                 )
                 hint = sms_error_hint(e.code)
-                detail = f"短信发送失败：{hint}（{e.code}）" if hint else f"短信发送失败：{e.code}"
-                raise HTTPException(status_code=502, detail=detail)
+                status = sms_error_status(e.code)
+                if status == 429:
+                    # 限流类：对外就是"我们系统的限制"，不提"发送失败"（听起来像故障）
+                    detail = f"{hint}（{e.code}）" if hint else f"发送过于频繁，请稍后再试（{e.code}）"
+                else:
+                    detail = f"短信发送失败：{hint}（{e.code}）" if hint else f"短信发送失败：{e.code}"
+                raise HTTPException(status_code=status, detail=detail)
             except Exception:
-                code_store.release_send_lock(r, phone, ch=code_store.CHANNEL_PHONE)
                 log.exception("send_sms_code: unexpected failure for %s", phone)
                 raise HTTPException(
                     status_code=502, detail="短信发送失败：服务暂时不可用，请稍后重试"
                 )
 
-            # 到这里才算真的发出去了：落验证码 + 冷却 + 计数，最后放锁
+            # 发出去了才落验证码（供 verify_sms_code 校验）。失败路径不写任何 Redis 状态。
             code_store.store_code(r, phone, code, ch=code_store.CHANNEL_PHONE)
-            code_store.set_cooldown(r, phone, ch=code_store.CHANNEL_PHONE)
-            code_store.incr_daily(r, phone, ch=code_store.CHANNEL_PHONE)
-            code_store.incr_sms_user_daily(r, user_id)
-            code_store.release_send_lock(r, phone, ch=code_store.CHANNEL_PHONE)
 
             return {
                 "ok": True,
-                "cooldown": code_store.SMS_RESEND_COOLDOWN,
+                # 纯前端按钮倒计时用的提示值，**服务端不再据此拦截**；
+                # 取 30s 是为了和下游"同号码 30s 内 1 条"对齐，按钮解禁时确实能重发。
+                "cooldown": code_store.SMS_RESEND_HINT_SEC,
                 "code_ttl": code_store.SMS_CODE_TTL,
             }
 
@@ -516,7 +503,7 @@ def register_auth_verify_routes(
         """忘密码恢复第一步：用户输 email → 发验证码（同 send_email_code 的限流+captcha）。
 
         与 send_email_code 主要区别：不检查邮箱"被占"（这里要求邮箱已绑用户），
-        其余 captcha / cooldown / daily_limit 沿用同一套。
+        其余 captcha / 冷却 / 日发送上限沿用同一套。
         """
         email = (payload.get("email") or "").strip().lower()
         if not _is_valid_email(email):
