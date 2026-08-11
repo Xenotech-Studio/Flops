@@ -11,6 +11,7 @@ import {
   Monitor,
   Shield,
   Settings,
+  Smartphone,
   UserPen,
 } from 'lucide-react';
 import {
@@ -20,6 +21,8 @@ import {
   AccountSecurityModal,
 } from '../userSystem/app/index.js';
 import BindEmailModal from './BindEmailModal.jsx';
+import BindPhoneModal from './BindPhoneModal.jsx';
+import { fetchAuthConfig } from '../utils/captcha.js';
 import { settingsSectionHref } from '../constants/settingsNavigation.js';
 import './AccountMenu.css';
 
@@ -54,7 +57,19 @@ export default function AccountMenu({
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
   const [bindEmailOpen, setBindEmailOpen] = useState(false);
+  const [bindPhoneOpen, setBindPhoneOpen] = useState(false);
+  // 后端未配 FLOPS_SMS_* 或未配 captcha 时 sms_enabled=false → 整个入口不出现。
+  // fetchAuthConfig 内部有 promise 缓存，多个 AccountMenu 实例只会打一次 /api/auth/config。
+  const [smsEnabled, setSmsEnabled] = useState(false);
   const menuRef = useRef(null);
+
+  useEffect(() => {
+    let alive = true;
+    fetchAuthConfig()
+      .then((conf) => { if (alive) setSmsEnabled(!!conf?.sms_enabled); })
+      .catch(() => { /* 拉不到就当没开，入口隐藏 */ });
+    return () => { alive = false; };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -252,6 +267,24 @@ export default function AccountMenu({
               </span>
             </button>
 
+            {smsEnabled && (
+              <button
+                type="button"
+                className="account-menu-profile-button"
+                onClick={() => {
+                  setOpen(false);
+                  setBindPhoneOpen(true);
+                }}
+              >
+                <span className="account-menu-dropdown-icon" aria-hidden>
+                  <Smartphone size={18} strokeWidth={2} />
+                </span>
+                <span className="account-menu-dropdown-label">
+                  {user?.phone ? '改绑手机号' : '绑定手机号'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               className="account-menu-profile-button"
@@ -320,6 +353,13 @@ export default function AccountMenu({
       <BindEmailModal
         open={bindEmailOpen}
         onClose={() => setBindEmailOpen(false)}
+        user={user}
+        onSaved={async () => { await checkAuth(); }}
+      />
+
+      <BindPhoneModal
+        open={bindPhoneOpen}
+        onClose={() => setBindPhoneOpen(false)}
         user={user}
         onSaved={async () => { await checkAuth(); }}
       />
