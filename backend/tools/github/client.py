@@ -144,4 +144,50 @@ async def verify_token(token: RedactedToken) -> Dict[str, Any]:
     return {"ok": True, "login": (data or {}).get("login"), "scopes": scopes}
 
 
-__all__ = ["github_request", "verify_token", "GITHUB_API_BASE"]
+_REFRESH_SKEW = 60  # 提前 60s 视为过期，留刷新余量
+
+
+async def ensure_valid_token(user_id: str) -> Dict[str, Any]:
+    """取该用户当前**有效**的 access token；OAuth 近过期则自动用 refresh_token 刷新并回写。
+
+    返回 ``{"ok": bool, "token": RedactedToken|None, "error": str|None}``：
+    - 未配置：``{ok:False, token:None, error:None}``（调用方给"未配置"文案）。
+    - PAT / 非过期 OAuth：直接返回现有 token。
+    - OAuth 过期且刷新成功：返回刷新后的新 token（已回写密文）。
+    - OAuth 过期但无 refresh / 刷新失败：``{ok:False, error:"...请重新授权"}``。
+    """
+    from . import credentials, oauth  # 延迟导入，避免模块级环依赖
+
+    cred = credentials.get_credential(user_id)
+    if not cred:
+        return {"ok": False, "token": None, "error": None}
+
+    expires_at = cred.get("expires_at")
+    access = cred.get("access")
+    if cred.get("kind") != "oauth" or not expires_at:
+        # PAT，或非过期型 OAuth token（GitHub 未开启 expiring tokens）
+        return {"ok": True, "token": access, "error": None}
+
+    import time as _t
+
+    if _t.time() < (int(expires_at) - _REFRESH_SKEW):
+        return {"ok": True, "token": access, "error": None}
+
+    refresh = cred.get("refresh")
+    if not refresh:
+        return {"ok": False, "token": None, "error": "GitHub 授权已过期且无法自动刷新，请重新授权。"}
+
+    res = await oauth.refresh_access_token(refresh.reveal())
+    if not res.get("ok"):
+        return {"ok": False, "token": None, "error": f"GitHub 授权刷新失败（{res.get('error')}），请重新授权。"}
+
+    credentials.update_access_token(
+        user_id,
+        access_token=res["access_token"],
+        expires_in=res.get("expires_in"),
+        refresh_token=res.get("refresh_token"),
+    )
+    return {"ok": True, "token": RedactedToken(res["access_token"]), "error": None}
+
+
+__all__ = ["github_request", "verify_token", "ensure_valid_token", "GITHUB_API_BASE"]

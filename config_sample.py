@@ -260,3 +260,15 @@ FLOPS_TOK_GLOBAL_CALIBRATION = 1.0   # 手调纠偏；按对话真实 usage 自�
 # 仅作显示参考；实际下发按每条 device token 自带的 env 路由（sandbox / production）
 # APNS_USE_SANDBOX = True
 
+
+# --------------------
+# GitHub OAuth（授权流，可选；与手动 PAT 输入并存）
+# 在 GitHub → Settings → Developer settings → OAuth Apps（或 GitHub App）注册后获取。
+# Authorization callback URL 必须与 GITHUB_OAUTH_REDIRECT_URI 完全一致。
+# 留空 = 未配置：OAuth start 端点返回 503，前端自动回退到手动 PAT。
+# --------------------
+# GITHUB_OAUTH_CLIENT_ID = "Iv1.xxxxxxxxxxxxxxxx"
+# GITHUB_OAUTH_CLIENT_SECRET = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# GITHUB_OAUTH_REDIRECT_URI = "https://flops.xenotech.studio/api/integrations/github/oauth/callback"
+# GITHUB_OAUTH_SCOPE = "repo read:user"
+# GITHUB_OAUTH_FRONTEND_URL = "https://flops.xenotech.studio"

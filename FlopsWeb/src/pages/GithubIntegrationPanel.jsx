@@ -1,20 +1,32 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Github, Loader2, Check, X, Trash2, Eye, EyeOff } from 'lucide-react';
+import { Github, Loader2, Check, X, Trash2, RefreshCw } from 'lucide-react';
 import './GithubIntegrationPanel.css';
 
 const API_STATUS = '/api/integrations/github/status';
-const API_TOKEN = '/api/integrations/github/token';
-const API_TOKEN_TEST = '/api/integrations/github/token/test';
+const API_TOKEN = '/api/integrations/github/token'; // DELETE = 断开连接
+const API_OAUTH_START = '/api/integrations/github/oauth/start';
 
-// GitHub 集成设置：配置 / 测试 / 清除自己的 GitHub token。
-// 凭证在服务端 AES-GCM 加密存储，与 LLM BYOK 完全独立；此处只处理明文录入 + 掩码状态展示。
+// OAuth 回跳 reason → 用户可读文案
+const OAUTH_ERROR_REASONS = {
+  access_denied: '你在 GitHub 上取消了授权。',
+  bad_state: '授权会话已过期或无效，请重试。',
+  missing_code_or_state: '授权回调参数缺失，请重试。',
+  exchange_failed: '与 GitHub 交换令牌失败，请重试。',
+};
+
+// 授权后 AI 能做什么（读 / 写分组，写操作会先经你确认）
+const GH_CAPABILITIES = [
+  { rw: 'read', text: '读仓库信息、读文件内容、搜代码、列分支' },
+  { rw: 'read', text: '读 issue 与 Pull Request' },
+  { rw: 'write', text: '建 issue、评论、开/合并 PR（写操作会先弹确认，你同意才执行）' },
+];
+
+// GitHub 集成设置（纯 OAuth）：一键授权连接 / 重新授权 / 断开。
+// 凭证在服务端 AES-GCM 加密存储、按用户隔离，明文永不回传前端。
 export default function GithubIntegrationPanel({ getAuthHeaders }) {
-  const [status, setStatus] = useState(null); // {configured, hint, login, scopes, kind}
+  const [status, setStatus] = useState(null); // {configured, login, scopes, kind, oauth_available}
   const [loading, setLoading] = useState(true);
-  const [draft, setDraft] = useState('');
-  const [showToken, setShowToken] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [busy, setBusy] = useState(false); // 断开连接进行中
   const [msg, setMsg] = useState(null); // {kind:'ok'|'err', text}
 
   const loadStatus = useCallback(async () => {
@@ -34,77 +46,63 @@ export default function GithubIntegrationPanel({ getAuthHeaders }) {
     loadStatus();
   }, [loadStatus]);
 
-  const save = useCallback(async () => {
-    const token = draft.trim();
-    if (!token) return;
-    setSaving(true);
-    setMsg(null);
+  // OAuth 回跳：读 ?github_oauth=success|error 显示提示，清掉 URL 参数，刷新状态
+  useEffect(() => {
+    let params;
     try {
-      const r = await fetch(API_TOKEN, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token }),
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setMsg({ kind: 'err', text: data?.detail || '保存失败' });
-      } else {
-        setDraft('');
-        setShowToken(false);
-        setMsg({ kind: 'ok', text: `已保存${data?.login ? '（' + data.login + '）' : ''}` });
-        await loadStatus();
-      }
+      params = new URLSearchParams(window.location.search);
     } catch {
-      setMsg({ kind: 'err', text: '网络错误' });
-    } finally {
-      setSaving(false);
+      return;
     }
-  }, [draft, getAuthHeaders, loadStatus]);
-
-  const test = useCallback(async () => {
-    setTesting(true);
-    setMsg(null);
+    const outcome = params.get('github_oauth');
+    if (!outcome) return;
+    if (outcome === 'success') {
+      setMsg({ kind: 'ok', text: 'GitHub 已授权连接成功。' });
+      loadStatus();
+    } else {
+      const reason = params.get('reason') || '';
+      setMsg({ kind: 'err', text: `GitHub 授权失败：${OAUTH_ERROR_REASONS[reason] || reason || '未知错误'}` });
+    }
     try {
-      const token = draft.trim();
-      const r = await fetch(API_TOKEN_TEST, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(token ? { token } : {}),
-      });
-      const data = await r.json();
-      if (data?.ok) {
-        const scopes = Array.isArray(data.scopes) && data.scopes.length ? data.scopes.join(', ') : '（fine-grained / 无 classic scope）';
-        setMsg({ kind: 'ok', text: `有效：${data.login || '?'} · scopes: ${scopes}` });
-        if (!token) await loadStatus();
-      } else {
-        setMsg({ kind: 'err', text: data?.message || data?.detail || 'token 无效' });
-      }
+      params.delete('github_oauth');
+      params.delete('reason');
+      const qs = params.toString();
+      window.history.replaceState({}, '', window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash);
     } catch {
-      setMsg({ kind: 'err', text: '网络错误' });
-    } finally {
-      setTesting(false);
+      /* noop */
     }
-  }, [draft, getAuthHeaders, loadStatus]);
+  }, [loadStatus]);
 
-  const clear = useCallback(async () => {
-    setSaving(true);
+  // 顶层跳转发起 OAuth：无法带 Bearer 头，故把 access_token 放 query（后端据此解析用户）
+  const connectOAuth = useCallback(() => {
+    const bearer = (getAuthHeaders()?.Authorization || '').replace(/^Bearer\s+/i, '');
+    if (!bearer) {
+      setMsg({ kind: 'err', text: '未获取到登录凭证，请重新登录后再试。' });
+      return;
+    }
+    window.location.href = `${API_OAUTH_START}?access_token=${encodeURIComponent(bearer)}`;
+  }, [getAuthHeaders]);
+
+  const disconnect = useCallback(async () => {
+    setBusy(true);
     setMsg(null);
     try {
       const r = await fetch(API_TOKEN, { method: 'DELETE', headers: getAuthHeaders() });
       if (r.ok) {
-        setMsg({ kind: 'ok', text: '已清除' });
+        setMsg({ kind: 'ok', text: '已断开 GitHub 连接。' });
         await loadStatus();
       } else {
-        setMsg({ kind: 'err', text: '清除失败' });
+        setMsg({ kind: 'err', text: '断开失败，请重试。' });
       }
     } catch {
       setMsg({ kind: 'err', text: '网络错误' });
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
   }, [getAuthHeaders, loadStatus]);
 
   const configured = !!status?.configured;
+  const oauthAvailable = !!status?.oauth_available;
 
   return (
     <div className="gh-integration">
@@ -114,8 +112,8 @@ export default function GithubIntegrationPanel({ getAuthHeaders }) {
           <div>
             <div className="gh-card-title">GitHub 集成</div>
             <div className="gh-card-desc">
-              配置你自己的 GitHub token，让 AI 直接读写你的仓库、issue 与 PR。凭证仅归你所有、
-              服务端加密存储，与模型供应商 API Key 完全分开管理。建议使用 fine-grained PAT 并按需最小授权。
+              用 GitHub 账号一键授权，让 AI 直接读写你的仓库、issue 与 PR。授权仅归你所有、
+              服务端加密存储，可随时断开；无需手动创建或粘贴任何 token。
             </div>
           </div>
         </div>
@@ -130,16 +128,16 @@ export default function GithubIntegrationPanel({ getAuthHeaders }) {
               {configured ? (
                 <>
                   <span className="gh-badge gh-badge--ok">
-                    <Check size={13} /> 已配置
+                    <Check size={13} /> 已连接
                   </span>
                   <span className="gh-status-detail">
-                    {status.hint || '••••'}
+                    以 GitHub OAuth 连接
                     {status.login ? ` · ${status.login}` : ''}
                   </span>
                 </>
               ) : (
                 <span className="gh-badge gh-badge--off">
-                  <X size={13} /> 未配置
+                  <X size={13} /> 未连接
                 </span>
               )}
             </div>
@@ -154,49 +152,65 @@ export default function GithubIntegrationPanel({ getAuthHeaders }) {
               </div>
             )}
 
-            <div className="gh-input-row">
-              <div className="gh-input-wrap">
-                <input
-                  className="gh-input"
-                  type={showToken ? 'text' : 'password'}
-                  placeholder={configured ? '输入新 token 以替换（留空则保留现有）' : 'ghp_… 或 github_pat_…'}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <button
-                  type="button"
-                  className="gh-eye"
-                  onClick={() => setShowToken((v) => !v)}
-                  title={showToken ? '隐藏' : '显示'}
-                >
-                  {showToken ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
+            {/* 授权后 AI 能做什么 */}
+            <div className="gh-caps">
+              <div className="gh-caps-title">授权后 AI 可以帮你：</div>
+              <ul className="gh-caps-list">
+                {GH_CAPABILITIES.map((c) => (
+                  <li className="gh-cap-item" key={c.text}>
+                    <span className={`gh-cap-tag gh-cap-tag--${c.rw}`}>
+                      {c.rw === 'read' ? '读' : '写'}
+                    </span>
+                    <span className="gh-cap-text">{c.text}</span>
+                  </li>
+                ))}
+              </ul>
             </div>
 
-            <div className="gh-actions">
-              <button className="gh-btn gh-btn--primary" onClick={save} disabled={saving || !draft.trim()}>
-                {saving ? <Loader2 size={14} className="gh-spin" /> : null}
-                保存
-              </button>
-              <button className="gh-btn" onClick={test} disabled={testing || (!draft.trim() && !configured)}>
-                {testing ? <Loader2 size={14} className="gh-spin" /> : null}
-                测试连通
-              </button>
-              {configured && (
-                <button className="gh-btn gh-btn--danger" onClick={clear} disabled={saving}>
-                  <Trash2 size={14} /> 清除
+            {/* 未连接 + 本站启用了 OAuth：唯一入口 = 一键授权 */}
+            {!configured && oauthAvailable && (
+              <div className="gh-oauth">
+                <button className="gh-connect-btn" onClick={connectOAuth}>
+                  <Github size={16} /> 使用 GitHub 授权连接
                 </button>
-              )}
-            </div>
+                <div className="gh-oauth-sub">
+                  点上方按钮 → 跳转 GitHub 授权页 → 点 <b>Approve</b> → 自动回跳完成，全程无需输入。
+                </div>
+              </div>
+            )}
+
+            {/* 未连接 + 本站未配置 OAuth：提示管理员配置 */}
+            {!configured && !oauthAvailable && (
+              <div className="gh-manage-hint gh-manage-hint--warn">
+                本站尚未启用 GitHub 授权：请管理员在服务器 <code>config.py</code> 配置
+                <code>GITHUB_OAUTH_CLIENT_ID</code> / <code>GITHUB_OAUTH_CLIENT_SECRET</code> 后即可使用。
+              </div>
+            )}
+
+            {/* 已连接：重新授权 / 断开 */}
+            {configured && (
+              <>
+                <div className="gh-manage-hint">
+                  已通过 GitHub OAuth 连接。想调整授权范围或更换账号，点“重新授权”；不再需要时点“断开连接”。
+                </div>
+                <div className="gh-actions">
+                  {oauthAvailable && (
+                    <button className="gh-btn" onClick={connectOAuth} disabled={busy}>
+                      <RefreshCw size={14} /> 重新授权
+                    </button>
+                  )}
+                  <button className="gh-btn gh-btn--danger" onClick={disconnect} disabled={busy}>
+                    {busy ? <Loader2 size={14} className="gh-spin" /> : <Trash2 size={14} />}
+                    断开连接
+                  </button>
+                </div>
+              </>
+            )}
 
             {msg && <div className={`gh-msg gh-msg--${msg.kind}`}>{msg.text}</div>}
 
             <div className="gh-hint">
-              需要 fine-grained PAT？前往 GitHub → Settings → Developer settings → Personal access tokens →
-              Fine-grained tokens，仅授予目标仓库与所需权限（Contents / Issues / Pull requests）。
+              授权仅归你所有、服务端加密存储、按用户隔离；access / refresh 令牌明文不会回传给任何前端。
             </div>
           </>
         )}
