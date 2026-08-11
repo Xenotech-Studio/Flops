@@ -6,8 +6,10 @@ import logging
 import re
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse
 
 from . import code_store
+from .captcha_page import render_captcha_page
 from .notifier import SmsSendError, sms_error_hint, sms_error_status
 
 log = logging.getLogger(__name__)
@@ -68,6 +70,30 @@ def register_auth_verify_routes(
             # 短信通道强制 captcha（见 send_sms_code），所以两者都齐才算真正可用
             "sms_enabled": sms_notifier is not None and captcha_verifier is not None,
         }
+
+    @app.get("/api/auth/captcha.html", response_class=HTMLResponse)
+    async def captcha_page():
+        """移动端 WebView 用的验证码承载页。
+
+        必须由服务端以真实 https 源提供 —— RN 侧内联 HTML 的话页面源是
+        about:blank，腾讯云风控会判为异常设备导致验证码不可用。
+        页面只含公开的 CaptchaAppId，无机密；未配置 captcha 时 404。
+        """
+        if captcha_app_id is None:
+            raise HTTPException(status_code=404, detail="captcha 未配置")
+        try:
+            html = render_captcha_page(captcha_app_id)
+        except ValueError as e:
+            log.error("captcha_page: %s", e)
+            raise HTTPException(status_code=500, detail="captcha 配置有误")
+        return HTMLResponse(
+            content=html,
+            headers={
+                # WebView 是顶层文档加载，不受影响；顺手挡掉第三方 iframe 套用
+                "X-Frame-Options": "DENY",
+                "Cache-Control": "public, max-age=300",
+            },
+        )
 
     @app.post("/api/auth/send_email_code")
     async def send_email_code(payload: dict, request: Request):
