@@ -6594,6 +6594,29 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_git_write(
+    user_id: str,
+    device_id: str,
+    repo_path: str,
+    verb: str = "",
+    conversation_id: str = "",
+) -> None:
+    """Agent 在某执行端上跑了 git 写操作 → 推给该用户全部在线端，驱动对应 Git Graph 面板自刷新。
+
+    走 inbox SSE（与 task_status 同一条常驻流），因为接收端要的正是「不管当前在哪个会话都能收到」：
+    git tab 挂在 Cocoder 里、与会话无关，用会话级流反而收不到。接收端按 (device_id, repo_path)
+    精确匹配自己开着的面板，没开就丢——服务端不维护任何订阅关系。"""
+    payload: Dict[str, Any] = {
+        "type": "git_write",
+        "device_id": device_id or "",
+        "repo_path": repo_path or "",
+        "verb": verb or "",
+        "conversation_id": conversation_id or "",
+    }
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
 def _reap_dead_bg_tasks_for_device_sync(
     user_id: str, device_id: str, task_pairs: List[Tuple[str, str]]
 ) -> None:
@@ -6863,6 +6886,27 @@ async def ws_executor(websocket: WebSocket):
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
                             pass
+                continue
+            if data.get("type") == "git_write":
+                # 执行端识别到「Agent 跑了一条改变仓库状态的 git 命令」后的实时通知。
+                # 唯一用途：让用户正开着的对应 Git Graph 面板（Cocoder git tab）自刷新。
+                # 不落库、不去重、不重发——过期即无意义，纯 fire-and-forget 广播给本用户所有在线端；
+                # 接收端按 (device_id, repo_path) 匹配自己开着的面板，匹配不上就丢。
+                repo_path_evt = str(data.get("repo_path") or "").strip()
+                if not user_id or not repo_path_evt:
+                    continue
+                try:
+                    asyncio.create_task(
+                        _inbox_sse_notify_git_write(
+                            user_id,
+                            device_id=device_id,
+                            repo_path=repo_path_evt,
+                            verb=str(data.get("verb") or ""),
+                            conversation_id=str(data.get("conversation_id") or ""),
+                        )
+                    )
+                except Exception as _e:
+                    logger.warning(f"notify git_write failed repo={repo_path_evt}: {_e}")
                 continue
             if data.get("type") == "task_started":
                 # 执行端后台任务*启动*的异步推送：维护会话级「运行中后台任务」集合 + 实时广播 task_status。
