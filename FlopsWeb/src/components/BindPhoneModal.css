@@ -1,0 +1,211 @@
+/* 与 BindEmailModal.css 逐条对齐（同尺寸、同圆角、同 CSS 变量），
+   仅类名前缀不同 + 多一条 .bind-phone-hint（号码格式提示）。
+   改其中一个弹窗的视觉时，记得同步另一个。 */
+
+.bind-phone-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: 16px;
+}
+
+.bind-phone-dialog {
+  width: 100%;
+  max-width: 440px;
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+html[data-theme="dark"] .bind-phone-dialog {
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+}
+
+.bind-phone-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 22px 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.bind-phone-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+.bind-phone-close {
+  background: transparent;
+  border: 0;
+  color: var(--color-text-muted);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.bind-phone-close:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.bind-phone-body {
+  padding: 18px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bind-phone-current {
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+
+.bind-phone-current code {
+  font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+  background: var(--color-bg-muted);
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.bind-phone-field label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+}
+
+.bind-phone-field input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 10px;
+  font-size: 14px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  outline: none;
+  box-sizing: border-box;
+}
+
+.bind-phone-field input:focus {
+  border-color: var(--color-text-muted);
+  box-shadow: 0 0 0 2px rgba(128, 128, 128, 0.2);
+}
+
+html[data-theme="dark"] .bind-phone-field input:focus {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+/* 号码格式提示：走 muted 灰，不用红色——用户还在输入中，不是错误态 */
+.bind-phone-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.bind-phone-code-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.bind-phone-code-row input {
+  flex: 1;
+}
+
+.bind-phone-send-code {
+  flex: 0 0 auto;
+  padding: 0 14px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.bind-phone-send-code:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+}
+
+.bind-phone-send-code:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.bind-phone-error {
+  padding: 10px 12px;
+  background: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: var(--color-danger);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.bind-phone-info {
+  padding: 10px 12px;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.bind-phone-footer {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  padding-top: 6px;
+}
+
+.bind-phone-btn {
+  padding: 9px 18px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.bind-phone-btn-cancel {
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border-strong);
+}
+
+.bind-phone-btn-cancel:hover:not(:disabled) {
+  background: var(--color-bg-muted);
+}
+
+.bind-phone-btn-save {
+  background: var(--color-primary);
+  color: var(--color-bg);
+  border: 1px solid var(--color-primary);
+}
+
+.bind-phone-btn-save:hover:not(:disabled) {
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+}
+
+.bind-phone-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
