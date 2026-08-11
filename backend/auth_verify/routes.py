@@ -36,6 +36,7 @@ def register_auth_verify_routes(
     get_current_user_id,
     captcha_verifier=None,
     captcha_app_id=None,
+    sms_notifier=None,
 ):
     """
     注册自助注册相关 API 路由。
@@ -47,6 +48,8 @@ def register_auth_verify_routes(
       get_current_user_id: FastAPI 依赖项，bind_email 用它解析 Bearer token。
       captcha_verifier: 实现 verify(ticket, randstr, user_ip)->bool 的对象；None = 跳过 captcha。
       captcha_app_id: 公开给前端的 captcha 业务 ID（纯数字）；None 表示前端跳过 captcha。
+      sms_notifier: 实现 send_sms_code(to_e164, code) 的对象；None = 不注册手机号绑定端点
+                    （与 captcha_verifier=None 同一惯例）。
     """
 
     def _redis():
@@ -57,10 +60,12 @@ def register_auth_verify_routes(
 
     @app.get("/api/auth/config")
     async def auth_config():
-        """前端启动时拉一次：知不知道要弹 captcha + 用哪个 AppId。"""
+        """前端启动时拉一次：知不知道要弹 captcha + 用哪个 AppId + 显不显示手机号绑定入口。"""
         return {
             "captcha_enabled": captcha_verifier is not None and captcha_app_id is not None,
             "captcha_app_id": captcha_app_id,
+            # 短信通道强制 captcha（见 send_sms_code），所以两者都齐才算真正可用
+            "sms_enabled": sms_notifier is not None and captcha_verifier is not None,
         }
 
     @app.post("/api/auth/send_email_code")
@@ -280,6 +285,162 @@ def register_auth_verify_routes(
             "email": email_in,
             "previous_email": old_email or None,
         }
+
+    # ============== 手机号绑定（短信验证码）==============
+    #
+    # 与邮箱三段式同构，但有三处**刻意的收紧**，因为每条短信都是真金白银：
+    #   1. 三个端点全部要求登录（Depends(get_current_user_id)）——绑定场景用户必然已登录，
+    #      匿名烧钱面直接归零。邮箱侧 send_email_code 匿名是因为注册要用，这里没这需求。
+    #   2. captcha 缺失时**拒绝发送**，而不是像邮箱侧那样静默放行（routes.py 的
+    #      send_email_code 注释"captcha 未配置时直接放行"）。
+    #   3. 号码日限（5）之外再加账号日限（10），挡住"一个账号换着号码刷"这条 per-号码
+    #      限流拦不住的路径。
+    #
+    # 手机号只是账号的绑定属性：登录仍然只认 user_id，此处不引入任何登录路径。
+
+    if sms_notifier is not None:
+
+        def _require_sms_captcha(payload: dict, request: Request) -> None:
+            """短信通道的人机验证：未配置 captcha 就拒绝发送（不静默放行）。"""
+            if captcha_verifier is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="短信通道要求人机验证，但服务端未配置 captcha",
+                )
+            ticket = (payload.get("captcha_ticket") or "").strip()
+            randstr = (payload.get("captcha_randstr") or "").strip()
+            if not ticket or not randstr:
+                raise HTTPException(status_code=400, detail="缺少人机验证凭据")
+            if not captcha_verifier.verify(
+                ticket=ticket, randstr=randstr, user_ip=_client_ip(request)
+            ):
+                raise HTTPException(status_code=400, detail="人机验证未通过，请重试")
+
+        @app.post("/api/auth/send_sms_code")
+        async def send_sms_code(
+            payload: dict,
+            request: Request,
+            user_id: str = Depends(get_current_user_id),
+        ):
+            phone = code_store.normalize_phone(payload.get("phone"))
+            if not phone:
+                raise HTTPException(
+                    status_code=400, detail="手机号格式不正确（目前仅支持中国大陆 11 位手机号）"
+                )
+
+            # 顺序与 send_email_code 一致：先做廉价的 Redis 检查（别让用户解了 captcha
+            # 才发现号码被占或冷却中），captcha 放最后，且 daily 计数在 captcha 通过后才加
+            # —— 否则脚本能靠重复打 API 把某号码的日上限刷爆来锁人。
+            r = _redis()
+            owner = code_store.get_phone_owner(r, phone)
+            if owner is not None and owner != user_id:
+                raise HTTPException(status_code=400, detail="该手机号已被其他账号绑定")
+            if code_store.cooldown_active(r, phone, ch=code_store.CHANNEL_PHONE):
+                raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
+
+            _require_sms_captcha(payload, request)
+
+            if code_store.incr_sms_user_daily(r, user_id) > code_store.SMS_USER_DAILY_LIMIT:
+                raise HTTPException(status_code=429, detail="今日短信发送次数已达上限")
+            if (
+                code_store.incr_daily(r, phone, ch=code_store.CHANNEL_PHONE)
+                > code_store.SMS_DAILY_SEND_LIMIT
+            ):
+                raise HTTPException(status_code=429, detail="该手机号今日发送次数已达上限")
+
+            code = code_store.gen_code()
+            code_store.store_code(r, phone, code, ch=code_store.CHANNEL_PHONE)
+            code_store.set_cooldown(r, phone, ch=code_store.CHANNEL_PHONE)
+            try:
+                sms_notifier.send_sms_code(phone, code)
+            except Exception as e:
+                log.exception("send_sms_code: notifier failed for %s", phone)
+                raise HTTPException(status_code=502, detail=f"短信发送失败: {type(e).__name__}")
+
+            return {
+                "ok": True,
+                "cooldown": code_store.SMS_RESEND_COOLDOWN,
+                "code_ttl": code_store.SMS_CODE_TTL,
+            }
+
+        @app.post("/api/auth/verify_sms_code")
+        async def verify_sms_code(payload: dict, user_id: str = Depends(get_current_user_id)):
+            phone = code_store.normalize_phone(payload.get("phone"))
+            code = (payload.get("code") or "").strip()
+            if not phone:
+                raise HTTPException(status_code=400, detail="手机号格式不正确")
+            if not code:
+                raise HTTPException(status_code=400, detail="验证码不能为空")
+
+            r = _redis()
+            data = code_store.get_code(r, phone, ch=code_store.CHANNEL_PHONE)
+            if not data:
+                raise HTTPException(status_code=400, detail="验证码已过期或未发送")
+            if int(data.get("attempts", 0)) >= code_store.MAX_ATTEMPTS:
+                code_store.consume_code(r, phone, ch=code_store.CHANNEL_PHONE)
+                raise HTTPException(status_code=429, detail="尝试次数过多，请重新获取")
+            if str(data.get("code")) != code:
+                code_store.bump_attempts(r, phone, ch=code_store.CHANNEL_PHONE)
+                raise HTTPException(status_code=400, detail="验证码不正确")
+
+            code_store.consume_code(r, phone, ch=code_store.CHANNEL_PHONE)
+            # token 存在 phone 专属命名空间，bind_email 消费不到（跨通道隔离）
+            token = code_store.store_token(r, phone, ch=code_store.CHANNEL_PHONE)
+            return {"ok": True, "verify_token": token, "token_ttl": code_store.SMS_TOKEN_TTL}
+
+        @app.post("/api/auth/bind_phone")
+        async def bind_phone(payload: dict, user_id: str = Depends(get_current_user_id)):
+            """补绑（user 无 phone）/ 改绑手机号。与 bind_email 逐行同构。
+
+            前置：前端先走 send_sms_code → verify_sms_code 拿到 verify_token。
+            本端只负责消费 token，把 user.phone 写新值并切换 phone_index。
+            """
+            phone_in = code_store.normalize_phone(payload.get("phone"))
+            token = payload.get("verify_token") or ""
+            if not phone_in:
+                raise HTTPException(status_code=400, detail="手机号格式不正确")
+            if not token:
+                raise HTTPException(status_code=400, detail="缺少手机验证 token")
+
+            r = _redis()
+            key = f"user:{user_id}"
+            raw = r.get(key)
+            if not raw:
+                raise HTTPException(status_code=404, detail="用户不存在")
+            user = json.loads(raw)
+            old_phone = code_store.normalize_phone(user.get("phone") or "") or ""
+
+            # 消费 token —— 一次性
+            bound_phone = code_store.consume_token(r, token, ch=code_store.CHANNEL_PHONE)
+            if not bound_phone or bound_phone != phone_in:
+                raise HTTPException(status_code=400, detail="手机号未通过验证或验证已过期")
+
+            # 抢 race：再核一次新号码是否被别人拿走（自己持有则继续）
+            owner = code_store.get_phone_owner(r, phone_in)
+            if owner is not None and owner != user_id:
+                raise HTTPException(status_code=400, detail="该手机号已被其他账号绑定")
+
+            # 落库 + 切索引
+            user["phone"] = phone_in
+            r.set(key, json.dumps(user).encode("utf-8"))
+            if old_phone and old_phone != phone_in:
+                r.delete(code_store.PHONE_INDEX_PREFIX + old_phone)
+            code_store.set_phone_index(r, phone_in, user_id)
+            # SQLite dual-write（phone 非 promoted 列，跟 email 一样落 meta_json）
+            try:
+                from user_system.user_apis import _hs_dual_save_user
+                _hs_dual_save_user(user)
+            except Exception as _e:  # noqa: BLE001
+                import logging as _logging
+                _logging.getLogger("flops.user.dualwrite").warning(
+                    "auth_verify bind_phone dual-write failed uid=%s: %s", user_id, _e,
+                )
+
+            return {
+                "ok": True,
+                "phone": phone_in,
+                "previous_phone": old_phone or None,
+            }
 
     # ============== Tier 2 recovery key ==============
     #
