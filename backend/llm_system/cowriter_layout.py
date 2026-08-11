@@ -177,7 +177,19 @@ def _focus_from_patch(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Op
     return foc if foc else None
 
 
-_LAYOUT_MODES = ("cowriter", "coplanner", "cocoder")
+# 左栏协作 mode 的**唯一事实源**。新增 mode 只改这一处。
+#
+# 之所以要收口：这份名单曾在 server.py 里被硬编码复制 6 份，任何一处漏同步都不是"新 mode 不生效"
+# 这么温和 —— 未知值会被静默归一成 default，而 default 分支是**破坏性**的（弹掉当前活跃 mode 的
+# 整个子桶）。cobrowser 上线时正是漏了这些名单，于是"打开浏览器"变成了"删掉用户正开着的
+# cowriter/coplanner/cocoder 保存态"，刷新后整个协作布局退成纯净对话。
+LAYOUT_MODES = ("cowriter", "coplanner", "cocoder", "cobrowser")
+
+# 无「打开项」列表的 mode：它们没有 doc_ids/project_ids，mode 命中本身即为打开状态，
+# 用一个最小占位桶表示（见 server.py 的 mode_only 分支）。
+BUCKETLESS_MODES = ("cobrowser",)
+
+_LAYOUT_MODES = LAYOUT_MODES  # 兼容内部旧名
 
 
 def bucketize_cowriter_layout(prev: Any) -> Dict[str, Any]:
@@ -187,8 +199,9 @@ def bucketize_cowriter_layout(prev: Any) -> Dict[str, Any]:
       layout_mode=default/未知则整槽视作已退出（空分桶）。
     - 已是分桶（或缺省）：仅保留已知 mode 子桶 + active_mode，浅拷贝。
 
-    结构：``{"active_mode": "cowriter"|"coplanner"|"cocoder"|"default",
-             "cowriter": {...}, "coplanner": {...}, "cocoder": {...}}``（各 mode 子桶可缺省）。
+    结构：``{"active_mode": "cowriter"|"coplanner"|"cocoder"|"cobrowser"|"default",
+             "cowriter": {...}, "coplanner": {...}, "cocoder": {...}, "cobrowser": {...}}``
+    （各 mode 子桶可缺省）。
     """
     if not isinstance(prev, dict):
         return {"active_mode": "default"}
