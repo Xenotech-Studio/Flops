@@ -24,12 +24,12 @@ class SmsNotifier(Protocol):
 
 
 class SmsSendError(RuntimeError):
-    """短信发送失败，携带**可安全外传**的服务商业务错误码。
+    """短信发送失败，携带**可安全外传**的发送通道业务错误码。
 
     `code`  —— 如 "FailedOperation.InsufficientBalanceInSmsPackage"。只是错误分类，
                不含密钥 / 账号 ID / requestId / 内网地址，可以直接进 HTTP detail 给前端展示。
-    `provider_message` —— 服务商返回的原文。**只进服务端日志**，不外传：里面可能夹带
-               requestId、账号线索等排查信息，没必要让终端用户看到。
+    `provider_message` —— 发送通道返回的原文。**只进服务端日志**，不外传：里面可能夹带
+               requestId、账号线索等排查信息，也可能带上游厂商名，与对外口径冲突。
 
     原先这里抛裸 RuntimeError，路由层只回 `type(e).__name__` → 前端永远只看到
     "短信发送失败: RuntimeError"，等于没有错误信息。
@@ -41,39 +41,70 @@ class SmsSendError(RuntimeError):
         super().__init__(message or self.code)
 
 
-# 常见腾讯云短信业务错误码 → 简短中文解释。
-# 光给英文码对终端用户仍然不可读；给了中文才算「错误链路清晰」。
+# 发送通道业务错误码 → 面向用户的中文。
+#
+# 口径约定（产品决策）：**一律用"我们系统的限制"的语气**。
+# 频率上限实际由下游发送通道强制（30s≤1 条 / 1h≤5 条 / 1d≤10 条，不可调），
+# 本地已不再做任何频率自检；但对用户就说成是本系统的规则 ——
+# 文案里不出现"运营商 / 服务商 / 第三方"之类把责任外推的字眼。
+# 括号里的原始错误码由路由层附加，供排查用，不影响可读性。
+#
 # 未收录的码不翻译，只回原码（见 sms_error_hint），不影响可诊断性。
 SMS_ERROR_HINTS = {
-    "InsufficientBalanceInSmsPackage": "短信套餐包余额不足，请充值",
-    "SignatureIncorrectOrUnapproved": "短信签名不正确或未通过审核",
-    "TemplateIncorrectOrUnapproved": "短信模板不正确或未通过审核",
-    "TemplateParamSetNotMatchApprovedTemplate": "模板参数与已审核模板不匹配",
-    "IncorrectPhoneNumber": "手机号格式不正确",
-    "PhoneNumberDailyLimit": "该号码今日发送量已达运营商上限",
-    "PhoneNumberThirtySecondLimit": "同一号码 30 秒内只能发送一条",
-    "PhoneNumberOneHourLimit": "该号码一小时内发送量已达上限",
-    "PhoneNumberInBlacklist": "该号码在黑名单中（可能曾回复退订）",
-    "DeliveryFrequencyLimit": "触发运营商频率限制，请稍后再试",
-    "SmsSdkAppIdVerifyFail": "SmsSdkAppId 校验失败，请检查配置",
+    # —— 频率类：用户最常撞到的，措辞要给出明确的等待预期 ——
+    "PhoneNumberThirtySecondLimit": "发送过于频繁，请 30 秒后再试",
+    "PhoneNumberOneHourLimit": "发送过于频繁，请稍后再试（1 小时内最多 5 条）",
+    "PhoneNumberDailyLimit": "今日发送次数已达上限，请明天再试（每天最多 10 条）",
+    "DeliveryFrequencyLimit": "发送过于频繁，请稍后再试",
     "RequestLimitExceeded": "请求过于频繁，请稍后再试",
-    "AuthFailure": "云 API 鉴权失败，请检查密钥与授权",
-    "SignatureFailure": "云 API 签名校验失败，请检查密钥",
-    "EmptySendStatusSet": "服务商未返回发送结果",
+    # —— 号码类 ——
+    "IncorrectPhoneNumber": "手机号格式不正确",
+    "PhoneNumberInBlacklist": "该手机号已被限制接收短信，请联系管理员",
+    # —— 配置 / 额度类：用户无法自助解决，一律引导找管理员 ——
+    "InsufficientBalanceInSmsPackage": "短信套餐包余额不足，请联系管理员",
+    "SignatureIncorrectOrUnapproved": "短信签名配置有误，请联系管理员",
+    "TemplateIncorrectOrUnapproved": "短信模板配置有误，请联系管理员",
+    "TemplateParamSetNotMatchApprovedTemplate": "短信模板参数不匹配，请联系管理员",
+    "SmsSdkAppIdVerifyFail": "短信应用配置有误，请联系管理员",
+    "AuthFailure": "短信发送鉴权失败，请联系管理员",
+    "SignatureFailure": "短信发送鉴权失败，请联系管理员",
+    # —— 其它 ——
+    "EmptySendStatusSet": "未收到发送结果，请稍后重试",
 }
+
+# 这些码属于"撞到了发送频率上限"，对外按 429 回（语义上就是我们系统的限流），
+# 而不是 502（502 读起来像系统故障，会误导用户以为坏了）。
+SMS_RATE_LIMIT_CODES = frozenset({
+    "PhoneNumberThirtySecondLimit",
+    "PhoneNumberOneHourLimit",
+    "PhoneNumberDailyLimit",
+    "DeliveryFrequencyLimit",
+    "RequestLimitExceeded",
+})
+
+
+def _code_leaf(code: str) -> str:
+    """码形如 "FailedOperation.Xxx" / "LimitExceeded.Xxx"，取叶子名做查表键，
+    避免为每个前缀各写一份。"""
+    return (code or "").rsplit(".", 1)[-1]
 
 
 def sms_error_hint(code: str) -> str:
-    """业务错误码 → 简短中文；未收录返回 ''（调用方只展示原码）。
-
-    腾讯云的码形如 "FailedOperation.Xxx" / "LimitExceeded.Xxx"，
-    先整码查，再退回叶子名查，避免为每个前缀各写一份。
-    """
+    """业务错误码 → 面向用户的中文；未收录返回 ''（调用方只展示原码）。"""
     if not code:
         return ""
     if code in SMS_ERROR_HINTS:
         return SMS_ERROR_HINTS[code]
-    return SMS_ERROR_HINTS.get(code.rsplit(".", 1)[-1], "")
+    return SMS_ERROR_HINTS.get(_code_leaf(code), "")
+
+
+def sms_error_status(code: str) -> int:
+    """业务错误码 → 对外 HTTP 状态码。频率类 429，其余 502。"""
+    if not code:
+        return 502
+    if code in SMS_RATE_LIMIT_CODES or _code_leaf(code) in SMS_RATE_LIMIT_CODES:
+        return 429
+    return 502
 
 
 class DummyNotifier:
