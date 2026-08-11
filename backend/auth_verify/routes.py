@@ -8,6 +8,7 @@ import re
 from fastapi import Depends, HTTPException, Request
 
 from . import code_store
+from .notifier import SmsSendError, sms_error_hint
 
 log = logging.getLogger(__name__)
 
@@ -340,22 +341,49 @@ def register_auth_verify_routes(
 
             _require_sms_captcha(payload, request)
 
-            if code_store.incr_sms_user_daily(r, user_id) > code_store.SMS_USER_DAILY_LIMIT:
+            # 配额**只读检查**，不在这里计数。
+            # 原先是 incr-then-check：一条发失败的短信照样吃掉一格额度，几次 provider
+            # 报错就把用户 5/5 烧光、之后全是 429，且错误信息还看不出真因。
+            # 现在改成「检查在发送前、计数在发送成功后」。
+            if code_store.get_sms_user_daily(r, user_id) >= code_store.SMS_USER_DAILY_LIMIT:
                 raise HTTPException(status_code=429, detail="今日短信发送次数已达上限")
             if (
-                code_store.incr_daily(r, phone, ch=code_store.CHANNEL_PHONE)
-                > code_store.SMS_DAILY_SEND_LIMIT
+                code_store.get_daily(r, phone, ch=code_store.CHANNEL_PHONE)
+                >= code_store.SMS_DAILY_SEND_LIMIT
             ):
                 raise HTTPException(status_code=429, detail="该手机号今日发送次数已达上限")
 
             code = code_store.gen_code()
-            code_store.store_code(r, phone, code, ch=code_store.CHANNEL_PHONE)
-            code_store.set_cooldown(r, phone, ch=code_store.CHANNEL_PHONE)
+            # 「正在发送」互斥锁：挡住双击 / 并发重复下单（每条短信都要钱）。
+            # cooldown 挡不了这一段，因为它只在发送成功后才设；锁 30s 自动过期，
+            # 成功失败都会释放，所以失败路径依然**不留下任何 Redis 状态**。
+            if not code_store.acquire_send_lock(r, phone, ch=code_store.CHANNEL_PHONE):
+                raise HTTPException(status_code=429, detail="验证码正在发送中，请稍候")
             try:
                 sms_notifier.send_sms_code(phone, code)
-            except Exception as e:
-                log.exception("send_sms_code: notifier failed for %s", phone)
-                raise HTTPException(status_code=502, detail=f"短信发送失败: {type(e).__name__}")
+            except SmsSendError as e:
+                code_store.release_send_lock(r, phone, ch=code_store.CHANNEL_PHONE)
+                # provider 原文只进日志（可能含 requestId / 账号线索），不外传
+                log.warning(
+                    "send_sms_code: provider rejected phone=%s code=%s message=%s",
+                    phone, e.code, e.provider_message,
+                )
+                hint = sms_error_hint(e.code)
+                detail = f"短信发送失败：{hint}（{e.code}）" if hint else f"短信发送失败：{e.code}"
+                raise HTTPException(status_code=502, detail=detail)
+            except Exception:
+                code_store.release_send_lock(r, phone, ch=code_store.CHANNEL_PHONE)
+                log.exception("send_sms_code: unexpected failure for %s", phone)
+                raise HTTPException(
+                    status_code=502, detail="短信发送失败：服务暂时不可用，请稍后重试"
+                )
+
+            # 到这里才算真的发出去了：落验证码 + 冷却 + 计数，最后放锁
+            code_store.store_code(r, phone, code, ch=code_store.CHANNEL_PHONE)
+            code_store.set_cooldown(r, phone, ch=code_store.CHANNEL_PHONE)
+            code_store.incr_daily(r, phone, ch=code_store.CHANNEL_PHONE)
+            code_store.incr_sms_user_daily(r, user_id)
+            code_store.release_send_lock(r, phone, ch=code_store.CHANNEL_PHONE)
 
             return {
                 "ok": True,

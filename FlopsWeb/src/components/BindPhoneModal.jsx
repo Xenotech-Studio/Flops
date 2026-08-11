@@ -27,6 +27,11 @@ function displayPhone(e164) {
   return m ? `+86 ${m[1]} ${m[2]} ${m[3]}` : e164;
 }
 
+/**
+ * 抛出的 Error 额外带 `status`（HTTP 状态码，网络层失败为 0）与 `detail`
+ * （后端 detail 原文），让调用方能按场景给出可读提示，而不是只有一句
+ * "发送失败"。后端已保证 detail 是可直接展示的中文 + 业务错误码。
+ */
 async function postJSON(path, body, withAuth = false) {
   const cfg = getConfig();
   const headers = { 'Content-Type': 'application/json' };
@@ -34,18 +39,53 @@ async function postJSON(path, body, withAuth = false) {
     const a = getAuthHeaders();
     if (a && a.Authorization) headers.Authorization = a.Authorization;
   }
-  const res = await fetch(`${cfg.apiBase}${path}`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+
+  let res;
+  try {
+    res = await fetch(`${cfg.apiBase}${path}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  } catch {
+    const netErr = new Error('网络连接失败，请检查网络后重试');
+    netErr.status = 0;
+    netErr.detail = '';
+    throw netErr;
+  }
+
   let data = null;
-  try { data = await res.json(); } catch { /* ignore */ }
+  try { data = await res.json(); } catch { /* 后端可能返回空体 */ }
   if (!res.ok) {
-    const msg = data?.detail || data?.message || `HTTP ${res.status}`;
-    throw new Error(msg);
+    const detail = String(data?.detail || data?.message || '').trim();
+    const err = new Error(detail || `请求失败（HTTP ${res.status}）`);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
   }
   return data;
+}
+
+/**
+ * HTTP 错误 → 用户能看懂的一句话。
+ * 后端各状态码的 detail 都已是可读中文（429 频控文案、502 "短信发送失败：套餐包余额
+ * 不足（FailedOperation.InsufficientBalanceInSmsPackage）"），所以有 detail 就直接展示，
+ * 这里只负责在 detail 缺失时兜底，以及把鉴权/网络这类无 detail 的场景说清楚。
+ */
+function describeError(err, fallback) {
+  const status = err?.status;
+  const detail = (err?.detail || '').trim();
+  if (detail) return detail;
+  switch (status) {
+    case 0:   return err?.message || '网络连接失败，请检查网络后重试';
+    case 400: return '请求参数有误，请检查后重试';
+    case 401:
+    case 403: return '登录状态已失效，请重新登录后再试';
+    case 429: return '操作过于频繁，请稍后再试';
+    case 502: return '短信发送失败，请稍后重试';
+    case 503: return '短信服务暂未开启，请联系管理员';
+    default:  return err?.message || fallback;
+  }
 }
 
 /**
@@ -169,7 +209,7 @@ export default function BindPhoneModal({ open, onClose, user, onSaved }) {
       startCooldown(secs);
       setInfo('验证码短信已发送，请注意查收');
     } catch (err) {
-      setError(err?.message || '验证码发送失败');
+      setError(describeError(err, '验证码发送失败'));
     } finally {
       setSending(false);
     }
@@ -200,7 +240,7 @@ export default function BindPhoneModal({ open, onClose, user, onSaved }) {
       if (onSaved) await onSaved();
       onClose?.();
     } catch (err) {
-      setError(err?.message || (isRebind ? '改绑失败' : '绑定失败'));
+      setError(describeError(err, isRebind ? '改绑失败' : '绑定失败'));
     } finally {
       setSubmitting(false);
     }
