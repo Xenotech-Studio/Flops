@@ -23,6 +23,59 @@ class SmsNotifier(Protocol):
     def send_sms_code(self, to_e164: str, code: str) -> None: ...
 
 
+class SmsSendError(RuntimeError):
+    """短信发送失败，携带**可安全外传**的服务商业务错误码。
+
+    `code`  —— 如 "FailedOperation.InsufficientBalanceInSmsPackage"。只是错误分类，
+               不含密钥 / 账号 ID / requestId / 内网地址，可以直接进 HTTP detail 给前端展示。
+    `provider_message` —— 服务商返回的原文。**只进服务端日志**，不外传：里面可能夹带
+               requestId、账号线索等排查信息，没必要让终端用户看到。
+
+    原先这里抛裸 RuntimeError，路由层只回 `type(e).__name__` → 前端永远只看到
+    "短信发送失败: RuntimeError"，等于没有错误信息。
+    """
+
+    def __init__(self, code: str, message: str = "", *, provider_message: str = ""):
+        self.code = (code or "UnknownError").strip()
+        self.provider_message = provider_message or ""
+        super().__init__(message or self.code)
+
+
+# 常见腾讯云短信业务错误码 → 简短中文解释。
+# 光给英文码对终端用户仍然不可读；给了中文才算「错误链路清晰」。
+# 未收录的码不翻译，只回原码（见 sms_error_hint），不影响可诊断性。
+SMS_ERROR_HINTS = {
+    "InsufficientBalanceInSmsPackage": "短信套餐包余额不足，请充值",
+    "SignatureIncorrectOrUnapproved": "短信签名不正确或未通过审核",
+    "TemplateIncorrectOrUnapproved": "短信模板不正确或未通过审核",
+    "TemplateParamSetNotMatchApprovedTemplate": "模板参数与已审核模板不匹配",
+    "IncorrectPhoneNumber": "手机号格式不正确",
+    "PhoneNumberDailyLimit": "该号码今日发送量已达运营商上限",
+    "PhoneNumberThirtySecondLimit": "同一号码 30 秒内只能发送一条",
+    "PhoneNumberOneHourLimit": "该号码一小时内发送量已达上限",
+    "PhoneNumberInBlacklist": "该号码在黑名单中（可能曾回复退订）",
+    "DeliveryFrequencyLimit": "触发运营商频率限制，请稍后再试",
+    "SmsSdkAppIdVerifyFail": "SmsSdkAppId 校验失败，请检查配置",
+    "RequestLimitExceeded": "请求过于频繁，请稍后再试",
+    "AuthFailure": "云 API 鉴权失败，请检查密钥与授权",
+    "SignatureFailure": "云 API 签名校验失败，请检查密钥",
+    "EmptySendStatusSet": "服务商未返回发送结果",
+}
+
+
+def sms_error_hint(code: str) -> str:
+    """业务错误码 → 简短中文；未收录返回 ''（调用方只展示原码）。
+
+    腾讯云的码形如 "FailedOperation.Xxx" / "LimitExceeded.Xxx"，
+    先整码查，再退回叶子名查，避免为每个前缀各写一份。
+    """
+    if not code:
+        return ""
+    if code in SMS_ERROR_HINTS:
+        return SMS_ERROR_HINTS[code]
+    return SMS_ERROR_HINTS.get(code.rsplit(".", 1)[-1], "")
+
+
 class DummyNotifier:
     """开发态用：不发邮件，只把验证码打到 server stdout/日志，让本地肉眼读。"""
 
@@ -144,8 +197,10 @@ class TencentSMSNotifier:
         """发一条验证码短信。to_e164 必须是 E.164（+8613800138000）。
 
         ⚠️ SendSms 返回 HTTP 200 **不代表发送成功**：业务结果在 SendStatusSet[].Code 里，
-        SDK 不会为业务失败抛异常。签名未审过 / 模板变量个数对不上 / 号码格式错，
-        全都是 200 + 非 Ok 的 Code。这里显式判 Ok，失败抛异常交给路由层转 502。
+        SDK 不会为业务失败抛异常。签名未审过 / 模板变量个数对不上 / 号码格式错 / 套餐包
+        余额不足，全都是 200 + 非 Ok 的 Code。
+
+        失败一律抛 SmsSendError（带业务码），由路由层转成 502 + 可读 detail。
         """
         from tencentcloud.sms.v20210111 import models
 
@@ -157,15 +212,24 @@ class TencentSMSNotifier:
         req.TemplateParamSet = [code]
         req.PhoneNumberSet = [to_e164]
 
-        resp = self._client.SendSms(req)
+        try:
+            resp = self._client.SendSms(req)
+        except Exception as e:
+            # SDK 层异常（网络超时 / 凭据无效 / 签名算法失败）。
+            # TencentCloudSDKException 带 .code（如 AuthFailure.SignatureFailure）；
+            # 其它异常退回类名，至少让前端知道是哪一类问题。
+            provider_code = getattr(e, "code", None) or type(e).__name__
+            raise SmsSendError(str(provider_code), provider_message=str(e)) from e
+
         statuses = getattr(resp, "SendStatusSet", None) or []
         if not statuses:
-            raise RuntimeError("SendSms 返回空 SendStatusSet")
+            raise SmsSendError("EmptySendStatusSet")
         st = statuses[0]
-        if getattr(st, "Code", None) != "Ok":
-            raise RuntimeError(
-                f"SendSms failed: code={getattr(st, 'Code', '?')} "
-                f"message={getattr(st, 'Message', '?')}"
+        st_code = getattr(st, "Code", None)
+        if st_code != "Ok":
+            raise SmsSendError(
+                str(st_code or "UnknownError"),
+                provider_message=str(getattr(st, "Message", "") or ""),
             )
 
 

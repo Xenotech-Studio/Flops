@@ -19,9 +19,11 @@ from .notifier import (
     DummyNotifier,
     DummySmsNotifier,
     SmsNotifier,
+    SmsSendError,
     TencentSESNotifier,
     TencentSMSNotifier,
     build_default_sms_notifier,
+    sms_error_hint,
 )
 
 __all__ = [
@@ -30,7 +32,9 @@ __all__ = [
     "DummyNotifier",
     "TencentSESNotifier",
     "SmsNotifier",
+    "SmsSendError",
     "DummySmsNotifier",
     "TencentSMSNotifier",
     "build_default_sms_notifier",
+    "sms_error_hint",
 ]

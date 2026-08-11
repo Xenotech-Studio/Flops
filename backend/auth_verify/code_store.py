@@ -32,6 +32,7 @@ CHANNEL_PHONE = "phone"
 _CODE_PREFIX_TMPL = "auth:{ch}_code:"
 _COOL_PREFIX_TMPL = "auth:{ch}_cool:"
 _DAILY_PREFIX_TMPL = "auth:{ch}_day:"
+_SEND_LOCK_TMPL = "auth:{ch}_sending:"
 
 CODE_PREFIX = "auth:email_code:"
 TOKEN_PREFIX = "auth:verify_token:"
@@ -56,6 +57,10 @@ SMS_TOKEN_TTL = 600
 SMS_RESEND_COOLDOWN = 60
 SMS_DAILY_SEND_LIMIT = 5      # 同手机号每日上限
 SMS_USER_DAILY_LIMIT = 10     # 同账号每日上限（挡"换着号码刷"的烧钱路径）
+
+# 「正在发送」互斥锁的 TTL。取值只需覆盖一次 provider 调用的最坏耗时
+# （SDK reqTimeout=10s），留足余量即可；它不是频控，频控是 cooldown。
+SEND_LOCK_TTL = 30
 
 # 中国大陆手机号：1 开头、第二位 3-9、共 11 位
 _PHONE_CN_RE = re.compile(r"^1[3-9]\d{9}$")
@@ -176,6 +181,23 @@ def set_cooldown(r, target: str, ch: str = CHANNEL_EMAIL) -> None:
     r.setex(_COOL_PREFIX_TMPL.format(ch=ch) + _norm(target, ch), resend_cooldown(ch), "1")
 
 
+def acquire_send_lock(r, target: str, ch: str = CHANNEL_EMAIL, ttl_sec: int = SEND_LOCK_TTL) -> bool:
+    """发送期间的短暂互斥锁（SET NX EX）。拿到返回 True，已被占用返回 False。
+
+    为什么不直接用 cooldown 兼任：cooldown 只在**发送成功后**才设（失败不留状态，
+    用户可立即重试），而并发重复下单的窗口恰恰在「正在发送」这几秒里。两者职责不同：
+      - send_lock：秒级，防双击 / 并发，成功失败都释放
+      - cooldown ：60s，防频繁重发，只有成功才设
+    锁自带 TTL，进程崩在中间也会自动过期，不会把号码锁死。
+    """
+    key = _SEND_LOCK_TMPL.format(ch=ch) + _norm(target, ch)
+    return bool(r.set(key, "1", nx=True, ex=ttl_sec))
+
+
+def release_send_lock(r, target: str, ch: str = CHANNEL_EMAIL) -> None:
+    r.delete(_SEND_LOCK_TMPL.format(ch=ch) + _norm(target, ch))
+
+
 def incr_daily(r, target: str, ch: str = CHANNEL_EMAIL) -> int:
     today = time.strftime("%Y%m%d")
     key = _DAILY_PREFIX_TMPL.format(ch=ch) + today + ":" + _norm(target, ch)
@@ -183,6 +205,17 @@ def incr_daily(r, target: str, ch: str = CHANNEL_EMAIL) -> int:
     if n == 1:
         r.expire(key, 86400)
     return int(n)
+
+
+def get_daily(r, target: str, ch: str = CHANNEL_EMAIL) -> int:
+    """只读日发送量。配额检查与计数分离：**检查在发送前，计数在发送成功后**，
+    这样失败的请求不会烧掉用户的额度（原先 incr-then-check 会）。"""
+    today = time.strftime("%Y%m%d")
+    raw = r.get(_DAILY_PREFIX_TMPL.format(ch=ch) + today + ":" + _norm(target, ch))
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def incr_sms_user_daily(r, user_id: str) -> int:
@@ -193,6 +226,16 @@ def incr_sms_user_daily(r, user_id: str) -> int:
     if n == 1:
         r.expire(key, 86400)
     return int(n)
+
+
+def get_sms_user_daily(r, user_id: str) -> int:
+    """只读同账号日发送量（配合 incr_sms_user_daily，检查/计数分离）。"""
+    today = time.strftime("%Y%m%d")
+    raw = r.get(SMS_USER_DAILY_PREFIX + today + ":" + (user_id or ""))
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 # ── 一次性 verify_token ─────────────────────────────────────────────────────
