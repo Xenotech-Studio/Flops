@@ -32,6 +32,7 @@ from fastapi import (
 from llm_system import official_subscription as _official_subscription
 from conversation_system.compress import context_compress_enabled
 from llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
+from llm_system.wire_prep import materialize_image_urls_as_base64_for_model
 from user_system.user_apis import get_user_id_from_token
 from user_system import self_userinfo_keys_mask
 
@@ -1343,6 +1344,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     _cm_after_dash = _maybe_apply_dashscope_context_cache(messages, model_logical)
     dashscope_explicit_attempted = _cm_after_dash is not messages
     call_messages = wire_assistant_messages_for_model(model_logical, _cm_after_dash)
+    call_messages = materialize_image_urls_as_base64_for_model(call_messages, model_logical)
     _tools_req = tools if tools else []
     _omit_tools_for_vision = not bool(_tools_req)
 
