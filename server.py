@@ -1302,6 +1302,20 @@ async def _execute_via_executor(
         if not resolved.get("ok"):
             return unresolved_selector_refusal(requested_executor_id, resolved)
 
+    # 浏览器工具：**不吃会话默认执行端**，必须显式 device_id。
+    #
+    # 浏览器窗口是物理上长在某台机器上的资源，"在哪台开/操作"必须是本次调用的明确选择。
+    # 会话默认值（select_default_executor_for_current_session 写的 session_default_device_id）
+    # 对用户完全不可见、也无法清除，却能让 agent 在一个月后、在用户意想不到的机器上开窗口——
+    # 实际发生过：一次旧绑定让本机操作全部落到了另一台机器上。
+    # 「默认用哪台」只留在前端视图层（本机优先 + 用户手选），不下沉到工具协议。
+    if function_name in BROWSER_TOOL_NAMES and not requested_executor_id:
+        logger.info("[executor] 浏览器工具 %s 缺少显式 device_id，拒绝（不回落会话默认）", function_name)
+        return browser_device_required_refusal(
+            function_name=function_name,
+            online_executors=online_executors,
+        )
+
     bound_id = _bound_executor_id_from_conversation(conv_data)
     # 绑定的机器离线 → 拒绝，不改投。绑定是用户的显式动作，而 device_id 的 schema 说明
     # 承诺的就是「当前会话绑定的设备」——那台不在时换一台属于代码比文档多做一步。
@@ -4268,6 +4282,7 @@ from tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
     ASK_USER_QUESTION_WAIT_SECONDS,
     LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
+    BROWSER_TOOL_NAMES,
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
     SENSITIVE_REVIEW_TTL_SECONDS,
     SENSITIVE_REVIEW_WAIT_SECONDS,
@@ -4352,6 +4367,7 @@ from tools.executor_target import (
     ambiguous_target_refusal,
     bound_device_is_offline,
     bound_device_offline_refusal,
+    browser_device_required_refusal,
     no_target_refusal,
     pick_active_device,
     session_owner_routing,

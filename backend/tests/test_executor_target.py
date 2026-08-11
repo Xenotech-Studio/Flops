@@ -10,6 +10,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from tools.executor_target import (  # noqa: E402
+    browser_device_required_refusal as browser_refuse,
     ambiguous_target_refusal as ambiguous,
     bound_device_is_offline as bound_offline,
     bound_device_offline_refusal as bound_offline_refusal,
@@ -186,6 +187,43 @@ def test_refusals_all_carry_success_false():
                          online_ids=[], session_device=lambda s: "gone")[1]]:
         assert r["success"] is False and r.get("error")
     print("test_refusals_all_carry_success_false OK")
+
+
+# ── 浏览器工具：必须显式 device_id，不吃会话默认 ─────────────────────────────
+# 浏览器窗口是物理上长在某台机器上的资源。会话默认执行端（select_default_executor 写的）
+# 对用户不可见也无法清除，却曾让 agent 在一个月后于用户意想不到的机器上开窗口。
+# 所以浏览器工具在数据层要求显式指定；"默认用哪台"只留在前端视图层。
+
+
+def test_browser_refusal_demands_device_id_and_lists_only_browser_capable():
+    r = browser_refuse(
+        function_name="local_browser_navigate",
+        online_executors=[
+            {"device_id": "d1", "device_name": "Mac", "online": True,
+             "capabilities": ["executor.browser", "executor.command.exec"]},
+            {"device_id": "d2", "device_name": "PC", "online": True, "capabilities": ["executor.browser"]},
+            {"device_id": "d3", "device_name": "无浏览器", "online": True, "capabilities": ["executor.command.exec"]},
+        ],
+    )
+    assert r["success"] is False
+    assert r["error_code"] == "browser_device_id_required"
+    # agent 靠这个标志知道「补个 device_id 重试」而不是放弃
+    assert r["requires_device_id"] is True
+    # 候选只列具备 executor.browser 的，别把开不了浏览器的机器塞给 agent 选
+    assert [c["device_id"] for c in r["browser_executors"]] == ["d1", "d2"]
+    assert "Mac" in r["hint"] and "PC" in r["hint"]
+    print("test_browser_refusal_demands_device_id_and_lists_only_browser_capable OK")
+
+
+def test_browser_refusal_when_no_browser_capable_executor_says_what_to_do():
+    r = browser_refuse(
+        function_name="local_browser_click",
+        online_executors=[{"device_id": "d", "device_name": "n", "online": True, "capabilities": []}],
+    )
+    assert r["browser_executors"] == []
+    # 没有候选时不能只说「缺 device_id」——要说清缺的是能力
+    assert "FlopsDesktop" in r["hint"]
+    print("test_browser_refusal_when_no_browser_capable_executor_says_what_to_do OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
