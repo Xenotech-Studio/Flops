@@ -16,7 +16,12 @@
 对外 get/set/delete/status 接口不变。
 
 对外**绝不回传明文 token**：``get_status`` 只给 configured + 末4位 hint + login/scopes。
-明文只经 ``get_token`` 返回给服务端调用方（构造 Authorization 头），且包成 ``RedactedToken``。
+明文只经 ``get_credential`` 返回给服务端调用方（access/refresh 包成 ``RedactedToken``，
+刷新逻辑见 tools.github.client.ensure_valid_token）。
+
+纯 OAuth 存储：写入只走 ``set_oauth_credentials`` / ``update_access_token``。
+**兼容读旧 PAT 信封**：历史手动 PAT 存的 ``kind='pat'`` 信封仍能被 ``get_credential`` /
+``get_status`` 正常读出（``ensure_valid_token`` 对非 OAuth 直接放行、不刷新）。
 """
 from __future__ import annotations
 
@@ -108,61 +113,97 @@ def _mask(token: str) -> str:
     return ("••••" + s[-4:]) if len(s) > 4 else "••••"
 
 
-# ── 对外 API ────────────────────────────────────────────────────────────
-def set_token(
+# ── 对外 API（纯 OAuth 写入）──────────────────────────────────────────────
+def set_oauth_credentials(
     user_id: str,
-    token: str,
     *,
-    kind: str = "pat",
+    access_token: str,
+    refresh_token: Optional[str] = None,
+    expires_in: Optional[int] = None,
     login: Optional[str] = None,
     scopes: Optional[List[str]] = None,
 ) -> None:
-    """写入 / 覆盖某用户的 GitHub token（密文落库）。token 为空串 = 删除。
+    """OAuth 授权成功后写入凭证（access + 可选 refresh 均加密；expires_at 明文）。
 
-    login / scopes 为**非敏感**元数据（配置校验时从 GitHub 探得），供 status 展示；
-    可为空（延迟到下次 test 时补齐）。
+    与 PAT 共用同一 Redis key / 信封结构：``kind='oauth'``、access 存 ``ct``、
+    refresh 存 ``ct_refresh``、``expires_at`` = now + expires_in（无 expires_in → None，
+    表示非过期 token）。覆盖既有 PAT/OAuth 凭证。
     """
     uid = (user_id or "").strip()
-    if not uid:
+    if not uid or not (access_token or "").strip():
         return
     r = _redis()
     if r is None:
-        return
-    val = (token or "").strip()
-    if not val:
-        r.delete(_key(uid))
         return
     now = int(time.time())
     prev = _load_envelope(uid) or {}
     envelope = {
         "v": _ENVELOPE_VERSION,
-        "ct": _encrypt_token(uid, val),
-        "kind": (kind or "pat").strip() or "pat",
+        "kind": "oauth",
+        "ct": _encrypt_token(uid, access_token.strip()),
+        "ct_refresh": _encrypt_token(uid, refresh_token.strip()) if (refresh_token or "").strip() else None,
+        "expires_at": (now + int(expires_in)) if expires_in else None,
         "login": (login or prev.get("login") or None),
         "scopes": scopes if isinstance(scopes, list) else prev.get("scopes"),
-        "hint": _mask(val),
+        "hint": _mask(access_token),
         "created_at": prev.get("created_at") or now,
         "updated_at": now,
     }
     r.set(_key(uid), json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
 
 
-def get_token(user_id: str) -> Optional[RedactedToken]:
-    """返回该用户的 GitHub token（包成 RedactedToken，仅供服务端构造请求头）。
+def get_credential(user_id: str) -> Optional[Dict[str, Any]]:
+    """返回完整凭证（含解密后的 access / refresh，包成 RedactedToken）供刷新逻辑用。
 
-    严格 per-user：调用方须传**已鉴权**的 user_id（来自 ToolContext / Depends）。
-    未配置 / 解密失败 → None。
+    ``{"kind", "access": RedactedToken, "refresh": RedactedToken|None,
+       "expires_at": int|None, "login", "scopes"}``；未配置 / 解密失败 → None。
     """
     env = _load_envelope(user_id)
+    if not env or not env.get("ct"):
+        return None
+    uid = (user_id or "").strip()
+    access = _decrypt_token(uid, env["ct"])
+    if not access:
+        return None
+    refresh = None
+    if env.get("ct_refresh"):
+        refresh = _decrypt_token(uid, env["ct_refresh"])
+    return {
+        "kind": env.get("kind") or "pat",
+        "access": RedactedToken(access),
+        "refresh": RedactedToken(refresh) if refresh else None,
+        "expires_at": env.get("expires_at"),
+        "login": env.get("login"),
+        "scopes": env.get("scopes"),
+    }
+
+
+def update_access_token(
+    user_id: str,
+    *,
+    access_token: str,
+    expires_in: Optional[int] = None,
+    refresh_token: Optional[str] = None,
+) -> None:
+    """刷新后回写新的 access token（+ 可选轮换的 refresh + 新 expires_at），不动 login/scopes/created_at。"""
+    uid = (user_id or "").strip()
+    if not uid or not (access_token or "").strip():
+        return
+    env = _load_envelope(uid)
     if not env:
-        return None
-    ct = env.get("ct")
-    if not isinstance(ct, str) or not ct:
-        return None
-    plain = _decrypt_token((user_id or "").strip(), ct)
-    if not plain:
-        return None
-    return RedactedToken(plain)
+        return
+    r = _redis()
+    if r is None:
+        return
+    now = int(time.time())
+    env["ct"] = _encrypt_token(uid, access_token.strip())
+    env["hint"] = _mask(access_token)
+    if expires_in is not None:
+        env["expires_at"] = now + int(expires_in)
+    if (refresh_token or "").strip():
+        env["ct_refresh"] = _encrypt_token(uid, refresh_token.strip())
+    env["updated_at"] = now
+    r.set(_key(uid), json.dumps(env, ensure_ascii=False).encode("utf-8"))
 
 
 def delete_token(user_id: str) -> None:
@@ -172,29 +213,6 @@ def delete_token(user_id: str) -> None:
     r = _redis()
     if r is not None:
         r.delete(_key(uid))
-
-
-def has_token(user_id: str) -> bool:
-    env = _load_envelope(user_id)
-    return bool(env and env.get("ct"))
-
-
-def update_verification_meta(
-    user_id: str, *, login: Optional[str], scopes: Optional[List[str]]
-) -> None:
-    """test 通过后回填 login / scopes（不动密文，不改 created_at）。"""
-    env = _load_envelope(user_id)
-    if not env:
-        return
-    r = _redis()
-    if r is None:
-        return
-    if login is not None:
-        env["login"] = login
-    if scopes is not None:
-        env["scopes"] = scopes
-    env["updated_at"] = int(time.time())
-    r.set(_key((user_id or "").strip()), json.dumps(env, ensure_ascii=False).encode("utf-8"))
 
 
 def get_status(user_id: str) -> Dict[str, Any]:
@@ -217,10 +235,9 @@ def get_status(user_id: str) -> Dict[str, Any]:
 
 
 __all__ = [
-    "set_token",
-    "get_token",
+    "set_oauth_credentials",
+    "get_credential",
+    "update_access_token",
     "delete_token",
-    "has_token",
-    "update_verification_meta",
     "get_status",
 ]

@@ -1,18 +1,23 @@
-"""GitHub 集成路由（独立于 models.py 的 BYOK 端点）。
+"""GitHub 集成路由 —— 纯 OAuth（无手动 PAT 录入）。
 
-端点（均按已鉴权 user_id 严格 per-user）：
-- POST   /api/integrations/github/token       配置 / 更新自己的 GitHub token（校验通过才落库）
-- DELETE /api/integrations/github/token       清除自己的 GitHub token
-- GET    /api/integrations/github/status      查看已配置状态（掩码 hint + login + scopes，无明文）
-- POST   /api/integrations/github/token/test  校验 token（提供的或已存的），回显 login/scopes
+端点（除 OAuth callback 外均按已鉴权 user_id 严格 per-user）：
+- GET    /api/integrations/github/status         查看连接状态（login + scopes + oauth_available，无明文 token）
+- GET    /api/integrations/github/oauth/start     发起 OAuth 授权（Query access_token，因是顶层跳转无 Bearer 头）
+- GET    /api/integrations/github/oauth/callback  GitHub 回调：校验 state → 换 token → 加密落库 → 回跳前端
+- DELETE /api/integrations/github/token           断开连接（清除该用户凭证）
 
-安全：明文 token **绝不回传**（只回掩码 hint / login / scopes）；token 落库前经 AES-GCM 加密
-（见 tools.github.credentials）。凭证仓库与 llm_system.user_provider_keys 完全隔离。
+安全：明文 token **绝不回传**（只回 login / scopes / 掩码 hint）；access/refresh token 经 AES-GCM
+加密落库（见 tools.github.credentials）。凭证仓库与 llm_system.user_provider_keys 完全隔离。
+OAuth：state 一次性防 CSRF；client_secret / code / token 绝不进日志。
 """
-from fastapi import APIRouter, Depends, HTTPException
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import RedirectResponse
 
 import app_state
 from tools.github import credentials as github_credentials
+from tools.github import oauth as github_oauth
 from tools.github.client import verify_token
 from tools.github.redact import RedactedToken
 
@@ -20,68 +25,90 @@ router = APIRouter()
 get_current_user_id = app_state.get_current_user_id
 
 
+def _frontend_redirect(github_oauth_status: str, reason: str = "") -> RedirectResponse:
+    """回跳前端 SPA，带 ?github_oauth=success|error[&reason=...]（供前端提示）。"""
+    params = {"github_oauth": github_oauth_status}
+    if reason:
+        params["reason"] = reason
+    base = github_oauth.frontend_url().rstrip("/")
+    return RedirectResponse(url=f"{base}/?{urlencode(params)}", status_code=302)
+
+
 @router.get("/api/integrations/github/status")
 async def github_status(user_id: str = Depends(get_current_user_id)):
-    """当前用户的 GitHub 集成状态（不含明文 token）。"""
-    return github_credentials.get_status(user_id)
-
-
-@router.post("/api/integrations/github/token")
-async def set_github_token(request: dict, user_id: str = Depends(get_current_user_id)):
-    """配置 / 更新 GitHub token。body: {"token": "ghp_...", "kind": "pat"}。
-
-    token 为空串视为清除。非空时先向 GitHub 校验，校验失败则不落库（400）。
-    """
-    raw = request.get("token")
-    if not isinstance(raw, str):
-        raise HTTPException(status_code=400, detail="token 必须是字符串")
-    token = raw.strip()
-    if not token:
-        github_credentials.delete_token(user_id)
-        return {"message": "已清除 GitHub token", **github_credentials.get_status(user_id)}
-
-    kind = str(request.get("kind") or "pat").strip() or "pat"
-    verdict = await verify_token(RedactedToken(token))
-    if not verdict.get("ok"):
-        raise HTTPException(status_code=400, detail=f"token 校验失败：{verdict.get('error') or '未知错误'}")
-
-    github_credentials.set_token(
-        user_id, token, kind=kind, login=verdict.get("login"), scopes=verdict.get("scopes")
-    )
-    return {
-        "message": "已保存 GitHub token",
-        "login": verdict.get("login"),
-        "scopes": verdict.get("scopes"),
-        **github_credentials.get_status(user_id),
-    }
+    """当前用户的 GitHub 连接状态（不含明文 token）+ 本站是否已配置 OAuth。"""
+    return {**github_credentials.get_status(user_id), "oauth_available": github_oauth.is_configured()}
 
 
 @router.delete("/api/integrations/github/token")
-async def delete_github_token(user_id: str = Depends(get_current_user_id)):
+async def disconnect_github(user_id: str = Depends(get_current_user_id)):
+    """断开连接：清除该用户的 GitHub 凭证（OAuth 或历史 PAT 信封均清）。"""
     github_credentials.delete_token(user_id)
-    return {"message": "已清除 GitHub token", "configured": False}
+    return {"message": "已断开 GitHub 连接", "configured": False}
 
 
-@router.post("/api/integrations/github/token/test")
-async def test_github_token(request: dict, user_id: str = Depends(get_current_user_id)):
-    """校验 token：body 带 token 则测该 token（不落库）；否则测已存 token。回 {ok, login, scopes}。"""
-    raw = request.get("token")
-    token = raw.strip() if isinstance(raw, str) else ""
-    if not token:
-        stored = github_credentials.get_token(user_id)
-        if not stored:
-            raise HTTPException(status_code=400, detail="没有可测试的 token（请先填入）")
-        verdict = await verify_token(stored)
-        # 测已存 token 通过 → 回填最新 login/scopes
-        if verdict.get("ok"):
-            github_credentials.update_verification_meta(
-                user_id, login=verdict.get("login"), scopes=verdict.get("scopes")
-            )
-    else:
-        verdict = await verify_token(RedactedToken(token))
-    return {
-        "ok": bool(verdict.get("ok")),
-        "login": verdict.get("login"),
-        "scopes": verdict.get("scopes"),
-        "message": verdict.get("error") if not verdict.get("ok") else "token 有效",
-    }
+@router.get("/api/integrations/github/oauth/start")
+async def github_oauth_start(access_token: str = Query(..., description="用户 access_token（顶层跳转无法带 Bearer 头，故走 query）")):
+    """发起 GitHub OAuth 授权：校验用户 → 建一次性 state → 302 跳 GitHub 授权页。
+
+    因为是浏览器顶层导航（window.location），无法携带 Authorization 头，
+    故用 access_token query 参数解析用户身份（与 WS 路由同惯例）。
+    """
+    if not github_oauth.is_configured():
+        raise HTTPException(status_code=503, detail="本站未配置 GitHub OAuth，请联系管理员在 config.py 配置")
+    r = app_state.redis_client_user
+    if r is None:
+        raise HTTPException(status_code=503, detail="Redis 未就绪")
+    from user_system import get_user_id_from_token
+
+    user_id = get_user_id_from_token(access_token, r)
+    if not user_id:
+        raise HTTPException(status_code=403, detail="无效的 access token")
+    state = github_oauth.store_state(user_id)
+    if not state:
+        raise HTTPException(status_code=503, detail="无法创建授权会话")
+    return RedirectResponse(url=github_oauth.build_authorize_url(state), status_code=302)
+
+
+@router.get("/api/integrations/github/oauth/callback")
+async def github_oauth_callback(
+    code: str = Query(None),
+    state: str = Query(None),
+    error: str = Query(None),
+):
+    """GitHub 回调：校验 state → code 换 token → 加密落库 → 回跳前端（带 success/error）。
+
+    本端点由 GitHub 以浏览器 302 调达，无 Bearer 头；用户身份来自 state→user_id 映射。
+    所有失败路径均回跳前端带 error 参数，不抛裸 500。
+    """
+    if error:
+        return _frontend_redirect("error", error)
+    if not code or not state:
+        return _frontend_redirect("error", "missing_code_or_state")
+
+    user_id = github_oauth.consume_state(state)
+    if not user_id:
+        return _frontend_redirect("error", "bad_state")
+
+    res = await github_oauth.exchange_code(code)
+    if not res.get("ok"):
+        return _frontend_redirect("error", "exchange_failed")
+
+    access = res["access_token"]
+    # 用 access token 探 login / scopes（GET /user 的 X-OAuth-Scopes）
+    verdict = await verify_token(RedactedToken(access))
+    login = verdict.get("login") if verdict.get("ok") else None
+    scopes = verdict.get("scopes") if verdict.get("ok") else None
+    # 回退：若 /user 未给 scopes，用 token 响应里的 scope 串
+    if not scopes and res.get("scope"):
+        scopes = [s for s in str(res["scope"]).replace(",", " ").split() if s]
+
+    github_credentials.set_oauth_credentials(
+        user_id,
+        access_token=access,
+        refresh_token=res.get("refresh_token"),
+        expires_in=res.get("expires_in"),
+        login=login,
+        scopes=scopes,
+    )
+    return _frontend_redirect("success")

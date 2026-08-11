@@ -214,6 +214,7 @@ from tools.flowtask.tools import (
     update_task_handler,
 )
 from tools.github import credentials as github_credentials
+from tools.github.client import ensure_valid_token as _github_ensure_valid_token
 from tools.github.tools import (
     github_issue_handler,
     github_pr_handler,
@@ -4781,30 +4782,33 @@ _GITHUB_NO_TOKEN = {
 }
 
 
-def _github_token_for(ctx):
-    """按已鉴权的 ctx.user_id 取该用户的 token（RedactedToken）；未配置返回 None。"""
-    return github_credentials.get_token(ctx.user_id)
+async def _github_dispatch(handler, arguments, ctx):
+    """按已鉴权的 ctx.user_id 取有效 token（OAuth 近过期自动刷新），再调具体 handler。
+
+    未配置 → 统一"未配置"文案；OAuth 过期且刷新失败 → 明确"请重新授权"错误。
+    """
+    tv = await _github_ensure_valid_token(ctx.user_id)
+    if not tv.get("ok"):
+        if tv.get("error"):
+            return {
+                "success": False,
+                "error": tv["error"],
+                "agent_hint": "让用户去设置页的「GitHub 集成」区重新连接 / 授权 GitHub，不要反复重试本工具。",
+            }
+        return dict(_GITHUB_NO_TOKEN)
+    return await handler(tv["token"], arguments if isinstance(arguments, dict) else {})
 
 
 async def _u_github_repo(arguments, ctx):
-    token = _github_token_for(ctx)
-    if not token:
-        return dict(_GITHUB_NO_TOKEN)
-    return await github_repo_handler(token, arguments if isinstance(arguments, dict) else {})
+    return await _github_dispatch(github_repo_handler, arguments, ctx)
 
 
 async def _u_github_issue(arguments, ctx):
-    token = _github_token_for(ctx)
-    if not token:
-        return dict(_GITHUB_NO_TOKEN)
-    return await github_issue_handler(token, arguments if isinstance(arguments, dict) else {})
+    return await _github_dispatch(github_issue_handler, arguments, ctx)
 
 
 async def _u_github_pr(arguments, ctx):
-    token = _github_token_for(ctx)
-    if not token:
-        return dict(_GITHUB_NO_TOKEN)
-    return await github_pr_handler(token, arguments if isinstance(arguments, dict) else {})
+    return await _github_dispatch(github_pr_handler, arguments, ctx)
 
 
 for _dom, _name, _adapter in [

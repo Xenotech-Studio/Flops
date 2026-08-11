@@ -100,56 +100,6 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.gh-input-row {
-  margin: 12px 0 10px;
-}
-
-.gh-input-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.gh-input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 9px 38px 9px 12px;
-  font-size: 13px;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  color: #1a1a1a;
-  background: #ffffff;
-  outline: none;
-  transition: border-color 0.15s;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.gh-input:focus {
-  border-color: #2563eb;
-}
-
-.gh-input::placeholder {
-  color: #9ca3af;
-  font-family: system-ui, sans-serif;
-}
-
-.gh-eye {
-  position: absolute;
-  right: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  background: transparent;
-  color: #9ca3af;
-  cursor: pointer;
-  padding: 4px;
-}
-
-.gh-eye:hover {
-  color: #6b7280;
-}
-
 .gh-actions {
   display: flex;
   gap: 8px;
@@ -178,16 +128,6 @@
 .gh-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.gh-btn--primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
-}
-
-.gh-btn--primary:hover:not(:disabled) {
-  background: #1d4ed8;
 }
 
 .gh-btn--danger {
@@ -224,6 +164,131 @@
   font-size: 11.5px;
   line-height: 1.6;
   color: #9ca3af;
+}
+
+/* 能力说明块 */
+.gh-caps {
+  margin: 4px 0 14px;
+  padding: 12px 14px;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.gh-caps-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1a1a1a;
+  margin-bottom: 8px;
+}
+
+.gh-caps-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gh-cap-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #6b7280;
+}
+
+.gh-cap-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  padding: 0 6px;
+  border-radius: 5px;
+  margin-top: 1px;
+}
+
+.gh-cap-tag--read {
+  color: #6b7280;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+}
+
+.gh-cap-tag--write {
+  color: #2563eb;
+  background: #eff3fe;
+  border: 1px solid #dbe4fb;
+}
+
+.gh-cap-text {
+  flex: 1;
+}
+
+/* 已连接管理提示 */
+.gh-manage-hint {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #6b7280;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.gh-manage-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  border-radius: 4px;
+  padding: 0 4px;
+  margin: 0 2px;
+  color: #1a1a1a;
+}
+
+/* 未配置 OAuth 的管理员提示（仍走灰阶，不引入警示色） */
+.gh-manage-hint--warn {
+  color: #1a1a1a;
+  background: #f3f4f6;
+}
+
+/* OAuth 一键连接区 */
+.gh-oauth {
+  margin: 4px 0 16px;
+}
+
+.gh-connect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  padding: 10px 18px;
+  border-radius: 9px;
+  border: 1px solid #1a1a1a;
+  background: #1a1a1a;
+  color: #ffffff;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.gh-connect-btn:hover {
+  background: #000000;
+}
+
+.gh-oauth-sub {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #6b7280;
+}
+
+.gh-oauth-sub b {
+  color: #1a1a1a;
+  font-weight: 600;
 }
 
 .gh-spin {
