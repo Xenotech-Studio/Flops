@@ -11879,9 +11879,10 @@ from data_crypto.transport_apis import register_transport_apis
 register_transport_apis(app)
 
 # 自助注册（邮箱验证码）：/api/auth/send_email_code、verify_email_code、register、bind_email。
+# 手机号绑定（短信验证码）：/api/auth/send_sms_code、verify_sms_code、bind_phone。
 # 必须在 register_user_apis 之后，借用其 app.state.redis_user。
 from auth_verify import register_auth_verify_routes
-from auth_verify.notifier import build_default_notifier
+from auth_verify.notifier import build_default_notifier, build_default_sms_notifier
 from auth_verify.captcha import build_default_verifier as _build_captcha_verifier
 try:
     from config import FLOPS_CAPTCHA_APP_ID as _CAPTCHA_APP_ID  # type: ignore
@@ -11893,6 +11894,8 @@ register_auth_verify_routes(
     get_current_user_id=get_current_user_id,
     captcha_verifier=_build_captcha_verifier(),
     captcha_app_id=_CAPTCHA_APP_ID,
+    # FLOPS_SMS_* 未配置 → DummySmsNotifier（验证码打日志不真发）；SDK 缺失 → None（端点不注册）
+    sms_notifier=build_default_sms_notifier(),
 )
 
 

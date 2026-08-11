@@ -98,12 +98,34 @@ ADMIN_USER_IDS = ("steven",)
 # FLOPS_SES_SUBJECT = "Flops 验证码"
 
 # --------------------
+# 腾讯云 SMS（短信）— 手机号绑定的验证码通道
+# --------------------
+# 密钥复用上方 TENCENT_SECRET_*（与 COS / 联网搜索 / SES / Captcha 同一对）：
+#   · 主账号密钥 → 无需额外授权，开箱可用
+#   · 子账号密钥 → 需在「访问管理 CAM → 用户 → 该用户 → 权限」挂 QcloudSMSFullAccess
+# 服务端需装 SDK：pip install tencentcloud-sdk-python-sms
+#
+# 取值位置（腾讯云短信控制台）：
+#   SDK_APP_ID   ← 应用管理 → 应用列表 → SDKAppID 列（纯数字；旁边的 App Key 用不到）
+#   SIGN_NAME    ← 国内短信 → 签名管理 → **签名内容**列（不是签名 ID！不含【】）
+#   TEMPLATE_ID  ← 国内短信 → 正文模板管理 → ID 列（纯数字，状态须为「已生效」）
+#   REGION       ← 无需查，短信不按地域隔离，固定 ap-guangzhou 即可
+#
+# ⚠️ 模板变量个数必须与代码一致：我们只传验证码，所以模板正文里只能有一个 {1}。
+# 任一项缺失 → 自动回退 DummySmsNotifier，验证码只打到 server 日志、不真发（本地联调用）。
+# FLOPS_SMS_REGION = "ap-guangzhou"        # ap-guangzhou / ap-beijing / ap-nanjing
+# FLOPS_SMS_SDK_APP_ID = "1401174472"
+# FLOPS_SMS_SIGN_NAME = "深圳异度次元科技"   # 填签名内容原文
+# FLOPS_SMS_TEMPLATE_ID = "2699102"
+
+# --------------------
 # 腾讯云 CAPTCHA — 注册/补绑邮箱前的人机验证
 # --------------------
 # 控制台「我的验证」开通后拿 CaptchaAppId（纯数字）+ AppSecretKey。
 # 前端用 turing.captcha.qcloud.com/TJCaptcha.js 弹窗拿 ticket/randstr，
 # 后端用 DescribeCaptchaResult 验证票据。共用上方 TENCENT_SECRET_* 做 HTTP 签名。
-# 任一缺失 → 后端自动跳过 captcha 校验，仅靠 send_email_code 的频次限速兜底。
+# 任一缺失 → 邮箱通道自动跳过 captcha 校验，仅靠 send_email_code 的频次限速兜底；
+# 但**短信通道会直接拒发**（每条短信要钱，不做静默放行），即 sms_enabled=false。
 # FLOPS_CAPTCHA_APP_ID = 0                   # 控制台拿到的纯数字 ID
 # FLOPS_CAPTCHA_APP_SECRET = "your-app-secret"
 
