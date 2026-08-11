@@ -1000,6 +1000,16 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
 }
 
 
+# 浏览器工具集合：从能力表派生，新增浏览器工具自动纳入，不会漏同步。
+#
+# 这些工具**必须显式带 device_id**，不吃「会话默认执行端」的回落
+# （见 tools/executor_target.py::browser_device_required_refusal）。浏览器窗口是物理上
+# 长在某台机器上的资源，开在哪台必须是本次调用的明确选择；"默认用哪台"只留在前端视图层。
+BROWSER_TOOL_NAMES = frozenset(
+    name for name, caps in LOCAL_TOOL_CAPABILITY_REQUIREMENTS.items() if "executor.browser" in caps
+)
+
+
 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     "/tools/on_executor/basic": [
         "local_exec_command",

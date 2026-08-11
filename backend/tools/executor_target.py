@@ -15,6 +15,10 @@
 4. **全场唯一在线的那台**。
 5. 以上都不成立 → **拒绝并说明**，不挑。
 
+**例外：浏览器工具（``executor.browser``）跳过第 3、4 步**，必须由调用方显式指定 device_id
+（见 :func:`browser_device_required_refusal`）。浏览器窗口是物理上长在某台机器上的资源，
+"开在哪台"不该由一个用户看不见、也清不掉的会话默认值来决定。"默认用哪台"只存在于前端视图层。
+
 每一步的产物要么是一个 device_id，要么是一个**能让 agent 自己纠正**的拒绝结构 ——
 所以拒绝里带候选列表、带能力清单、带下一步该调什么，而不只是一句 "failed"。
 """
@@ -200,6 +204,48 @@ def no_target_refusal() -> Dict[str, Any]:
     return {"success": False, "error": "No online local executor available for this user"}
 
 
+def browser_device_required_refusal(
+    *,
+    function_name: str,
+    online_executors: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """浏览器工具缺 ``device_id`` 时的拒绝（**不回落到会话默认执行端**）。
+
+    设计决策：浏览器窗口是**物理上长在某一台机器上**的资源，"在哪台机器上开浏览器"必须是调用方
+    的明确选择，不能由一个可能是一个月前、被某次 ``select_default_executor_for_current_session``
+    悄悄写下的会话默认值来决定 —— 那个绑定对用户不可见、无法清除，却会让 agent 在用户意想不到的
+    机器上开窗口/操作页面。
+
+    所以浏览器工具在**数据层要求显式指定**；"默认用哪台"只存在于前端视图层（本机优先 + 用户手选），
+    不下沉到工具协议。其它 local_* 工具不受影响，仍可走既有的会话默认回落。
+    """
+    candidates = [
+        {
+            "device_id": ex.get("device_id"),
+            "device_name": ex.get("device_name"),
+            "online": bool(ex.get("online")),
+        }
+        for ex in (online_executors or [])
+        if "executor.browser" in (ex.get("capabilities") or [])
+    ]
+    if candidates:
+        hint = (
+            "浏览器窗口是某台机器上的本地资源，必须显式指定在哪台上操作。"
+            f"请在本次调用带上 device_id（可选：{', '.join(str(c['device_name'] or c['device_id']) for c in candidates)}）。"
+        )
+    else:
+        hint = "当前没有具备内建浏览器能力（executor.browser）的在线执行端 —— 需要在目标机器上运行 FlopsDesktop。"
+    return {
+        "success": False,
+        "error": f"{function_name} requires an explicit device_id (browser tools never fall back to the session default executor).",
+        "error_code": "browser_device_id_required",
+        "requires_device_id": True,
+        "tool_name": function_name,
+        "browser_executors": candidates,
+        "hint": hint,
+    }
+
+
 __all__ = [
     "SESSION_SCOPED_TOOLS",
     "session_owner_routing",
@@ -209,4 +255,5 @@ __all__ = [
     "bound_device_is_offline",
     "bound_device_offline_refusal",
     "no_target_refusal",
+    "browser_device_required_refusal",
 ]
