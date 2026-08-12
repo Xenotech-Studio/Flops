@@ -3766,6 +3766,32 @@ async def cobrowser_windows_sync(
     return {"ok": True, "upserted": n_up, "removed": n_rm}
 
 
+@app.post("/api/cobrowser/windows/reorder")
+async def cobrowser_windows_reorder(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """UI 拖拽调整标签顺序：给该对话的窗口记录打 sort_key。
+
+    body: { conversation_id, order: [window_id, ...] }
+
+    **这是唯一一处 UI 直接写窗口记录的地方**，其余写入都由执行端经 /windows/sync 上报。
+    理由是顺序不属于任何一台执行端：标签条里混着多台机器上的窗口，顺序是对话级的人为编排，
+    单台机器既看不到全貌也无权决定别人家窗口的位次。写的字段（sort_key）恰好是执行端从不上报的，
+    因此与例行 sync 不会互相覆盖（upsert_windows 里对它做了保留）。
+    """
+    cid = str(body.get("conversation_id") or "").strip()
+    order = body.get("order")
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    if not isinstance(order, list):
+        raise HTTPException(status_code=400, detail="order must be a list of window_id")
+    n = await asyncio.to_thread(
+        cobrowser_store.reorder_windows, redis_client_user, user_id, cid, [str(x or "") for x in order]
+    )
+    return {"ok": True, "updated": n}
+
+
 @app.get("/api/cobrowser/windows")
 async def cobrowser_windows_list(
     conversation_id: str = "",

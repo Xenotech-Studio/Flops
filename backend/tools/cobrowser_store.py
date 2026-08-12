@@ -60,6 +60,7 @@ _ALLOWED_FIELDS = (
     "passive",
     "created_at",
     "updated_at",
+    "sort_key",
 )
 
 
@@ -133,7 +134,20 @@ def normalize_record(raw: Dict[str, Any], *, executor_id: str) -> Optional[Dict[
         "passive": bool(raw.get("passive")),
         "created_at": int(raw.get("created_at") or 0),
         "updated_at": int(raw.get("updated_at") or 0),
+        # 用户排定的标签顺序。**执行端从不上报它**（顺序是对话级的人为编排，跨执行端，
+        # 单台机器无从知晓全貌），只由 UI 经 reorder_windows 写入。None = 尚未排过序。
+        "sort_key": _opt_int(raw.get("sort_key")),
     }
+
+
+def _opt_int(v: Any) -> Optional[int]:
+    """可空整数：区分「没排过序」(None) 与「排在第 0 位」(0)——用 `int(v or 0)` 会把两者混为一谈。"""
+    if v is None or v == "":
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _load_record(redis_client, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
@@ -173,8 +187,15 @@ def upsert_windows(
         old = _load_record(redis_client, user_id, wid)
         old_convs = set(_conv_ids_of(old)) if old else set()
         new_convs = set(_conv_ids_of(rec))
-        if old and not rec.get("created_at"):
-            rec["created_at"] = int(old.get("created_at") or 0)
+        if old:
+            # **created_at 一经写入即不可变**。执行端上报的是「这个 WebContentsView 什么时候建的」，
+            # 而恢复一个休眠标签会重新 createWindow、拿到 nowMs()——于是每恢复一次，这条记录的
+            # created_at 就往后跳一次，标签条按它排序就会整排重洗。用户看到的「排序很不固定」正是
+            # 这么来的。创建时间是 tab-object 的属性，不是 session 的属性，服务端这份才是权威。
+            rec["created_at"] = int(old.get("created_at") or 0) or int(rec.get("created_at") or 0)
+            # sort_key 同理：执行端不上报（normalize 出来恒为 None），不能让例行 sync 把它抹掉。
+            if rec.get("sort_key") is None:
+                rec["sort_key"] = _opt_int(old.get("sort_key"))
         try:
             pipe = redis_client.pipeline()
             pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
@@ -222,7 +243,12 @@ def remove_windows(redis_client, user_id: str, window_ids: Iterable[str]) -> int
 
 
 def list_conversation_windows(redis_client, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
-    """对话 → 窗口。返回按 created_at 升序的记录列表；悬挂索引顺手清理。"""
+    """对话 → 窗口。返回按「用户排序 → 创建时间 → id」升序的记录列表；悬挂索引顺手清理。
+
+    排序口径与前端标签条一致（见 CobrowserPane 的 allTabs）：排过序的按 sort_key 走，
+    没排过的排在其后按创建时间，最后用 window_id 兜底保证**全序**——少了这一层，
+    created_at 相同的几条记录顺序就取决于 Redis Set 的返回次序，每次刷新都可能不同。
+    """
     if not redis_client or not _s(user_id) or not _s(conversation_id):
         return []
     ckey = _conv_key(user_id, conversation_id)
@@ -245,8 +271,69 @@ def list_conversation_windows(redis_client, user_id: str, conversation_id: str) 
             redis_client.srem(ckey, *stale)
         except Exception:  # noqa: BLE001
             pass
-    out.sort(key=lambda r: (int(r.get("created_at") or 0), _s(r.get("window_id"))))
+    out.sort(key=_order_key)
     return out
+
+
+def _order_key(rec: Dict[str, Any]):
+    """(是否排过序, 序内次序, window_id) —— 全序，且不因 Redis Set 返回次序而抖动。"""
+    sk = _opt_int(rec.get("sort_key"))
+    # 未排序的一律排在已排序的之后：新开的标签落到队尾，不会插进用户精心排好的序列中间。
+    bucket = 0 if sk is not None else 1
+    within = sk if sk is not None else int(rec.get("created_at") or 0)
+    return (bucket, within, _s(rec.get("window_id")))
+
+
+def reorder_windows(
+    redis_client,
+    user_id: str,
+    conversation_id: str,
+    order: Iterable[str],
+) -> int:
+    """按 UI 给出的顺序给该对话的窗口打 sort_key。**整表重排**，不是只动列出的那几条。
+
+    为什么这条路不走执行端：顺序是**对话级**的人为编排，标签条里混着多台执行端上的窗口，
+    单台机器既看不到全貌、也无权决定别人家窗口的位次。所以由 UI 直接对服务端记录下笔——
+    这也是唯一一处 UI 绕过执行端写窗口记录的地方，写的又恰好是执行端从不上报的字段，
+    与例行 sync 不会互相覆盖（见 upsert_windows 里对 sort_key 的保留）。
+
+    **必须整表重排**：若只给列出的那几条编号、其余保持旧 sort_key，就会出现两条记录同为 0
+    的局面，顺序退化成由 window_id 兜底决定——用户拖了一下，没被列出的那条却窜到了前面。
+    因此列出的取 0..n-1，其余按它们当前的排序口径顺延到后面，保证全表键值唯一且连续。
+
+    只认属于该对话的 window_id；不在索引里的（别的对话 / 已过期）静默忽略。
+    """
+    if not redis_client or not _s(user_id) or not _s(conversation_id):
+        return 0
+    try:
+        member = {_s(w) for w in (redis_client.smembers(_conv_key(user_id, conversation_id)) or [])}
+    except Exception:  # noqa: BLE001
+        return 0
+    member.discard("")
+
+    seq: List[str] = []
+    for raw_wid in list(order or [])[:MAX_WINDOWS_PER_CONV]:
+        wid = _s(raw_wid)
+        if wid in member and wid not in seq:
+            seq.append(wid)
+    # 未被列出的记录（UI 没看到 / 刚由别处新建）按现行口径接在后面，不打乱它们彼此的相对次序。
+    rest = [r for r in list_conversation_windows(redis_client, user_id, conversation_id) if r.get("window_id") not in seq]
+    seq.extend(_s(r.get("window_id")) for r in rest)
+
+    n = 0
+    for idx, wid in enumerate(seq):
+        rec = _load_record(redis_client, user_id, wid)
+        if not rec:
+            continue
+        if _opt_int(rec.get("sort_key")) == idx:
+            continue  # 已经就位，省一次写
+        rec["sort_key"] = idx
+        try:
+            redis_client.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
+            n += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("cobrowser reorder window %s failed", wid)
+    return n
 
 
 def get_window(redis_client, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
