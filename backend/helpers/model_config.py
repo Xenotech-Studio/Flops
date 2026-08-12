@@ -69,13 +69,6 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "Claude Sonnet 4.6": "openrouter/anthropic/claude-sonnet-4.6",
     "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
     "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
-    # --- AI Prime Tech 文本模型（查表与维护见上方「AI Prime Tech」说明）---
-    # 4.7 / 4.8 的模型 id 按 4.6 同款连字符规律盲猜（claude-opus-4-7 / -4-8），首次调用若 404 需照 AIPrimeTech 实际清单订正
-    "AIPrime Claude Opus 4.8": "aiprimetech/claude-opus-4-8",
-    "AIPrime Claude Opus 4.7": "aiprimetech/claude-opus-4-7",
-    "AIPrime Claude Opus 4.6": "aiprimetech/claude-opus-4-6",
-    "AIPrime Claude Sonnet 4.6": "aiprimetech/claude-sonnet-4-6",
-    "AIPrime Claude Haiku 4.5": "aiprimetech/claude-haiku-4-5-20251001",
     "GPT-5.3 Chat": "openrouter/openai/gpt-5.3-chat",
     "GPT-5.3 Codex": "openrouter/openai/gpt-5.3-codex",
     "GPT-5.4": "openrouter/openai/gpt-5.4",
@@ -282,11 +275,6 @@ MODEL_PRICE_REFERENCE = {
     "bailianplan/glm-5.1": {"input": 1.05, "output": 3.50},
     "bailianplan/glm-5": {"input": 0.60, "output": 2.20},
     "bailianplan/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
-    # AIPrimeTech 直连 Anthropic（$/M；input/output 由账单实测反推，约为 Anthropic 标牌价 ~14.67%，以账单为准）
-    # 4.7 / 4.8 同属 Opus 档，沿用 4.6 实测单价占位，待各自账单实测后订正
-    "aiprimetech/claude-opus-4-8": {"input": 2.20, "output": 11.00},
-    "aiprimetech/claude-opus-4-7": {"input": 2.20, "output": 11.00},
-    "aiprimetech/claude-opus-4-6": {"input": 2.20, "output": 11.00},
     # BoundlessAI 政府公益项目，所有模型免费
     "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
     "boundlessai/Pro/zai-org/GLM-5": 0,
@@ -363,6 +351,122 @@ MODEL_PRICE_REFERENCE = {
     "boundlessai/LoRA/Qwen/Qwen2.5-7B-Instruct": 0,
     "boundlessai/Pro/THUDM/glm-4-9b-chat": 0,
 }
+
+# 各模型真实输入上下文窗口（max_input_tokens）——人工维护的权威表。
+# 为什么存在：litellm.get_model_info 是社区维护的静态表，对本站在售的这批 market id 要么查不到
+# （回退 200K 默认），要么查到但值是错的（实测 minimax/MiniMax-M2.1 被 litellm 标 1,000,000、
+# 真实仅 204,800 → 直连会 token 超限）。压缩触发线 / 硬闸以此表为准，防止超限报错，
+# 见 conversation_system.compress.model_max_input_tokens_for（优先查此表，再回退 litellm→默认）。
+#
+# 数据来源（2026-08 实测各家 /models API + 官方文档）：
+#   DashScope  GET /api/v1/models → model_info.max_input_tokens（权威）
+#   DeepSeek   官方文档（/models 只返回 id 无窗口）：V4=1M；V3 系 chat/reasoner=128K
+#   MiniMax    官方文档（/models 只返回 id 无窗口）：M3=1M；M2 / M2.1 / M2.5 / M2.7=204,800
+#   Kimi       GET /coding/v1/models → context_length（权威）：k3=1,048,576；kimi-for-coding=262,144
+#   Anthropic  官方文档：4.6 / 4.7 / 4.8 / Sonnet-4.6 标称 1M，但 1M 需 context-1m beta 头；
+#              本站代码未发送该头 → 直连 Anthropic 网关按保守 200K；
+#              openrouter 路由的 1M 由 OpenRouter 协商，按 OR /models 报告值采信。
+#   OpenRouter GET /api/v1/models → top_provider.context_length（按路由权威）
+#
+# 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
+# 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
+MODEL_CONTEXT_WINDOW = {
+    # --- DeepSeek 官方直连（docs：V4=1M，V3 系=128K）---
+    "deepseek/deepseek-v4-pro": 1_000_000,
+    "deepseek/deepseek-v4-flash": 1_000_000,
+    "deepseek/deepseek-chat": 131_072,
+    "deepseek/deepseek-reasoner": 131_072,
+    # --- DashScope 直连（model_info.max_input_tokens，权威）---
+    "dashscope/qwen-plus": 997_952,
+    "dashscope/qwen3.6-plus": 991_808,
+    "dashscope/qwen3.7-max": 991_808,
+    "dashscope/qwen-turbo": 98_304,
+    "dashscope/qwen-max": 30_720,          # 小窗！litellm 值正确但会被旧 100K 地板丢弃换更大兜底 → 超限，见 compress
+    "dashscope/qwen3.5-27b": 260_096,
+    # --- MiniMax 直连（docs context window；litellm 对 M2.1 错标 1M）---
+    "minimax/MiniMax-M3": 1_000_000,
+    "minimax/MiniMax-M2.7": 204_800,
+    "minimax/MiniMax-M2.7-highspeed": 204_800,
+    "minimax/MiniMax-M2.5": 204_800,
+    "minimax/MiniMax-M2.5-highspeed": 204_800,
+    "minimax/MiniMax-M2.1": 204_800,
+    "minimax/MiniMax-M2.1-highspeed": 204_800,
+    "minimax/MiniMax-M2": 204_800,
+    # --- Kimi Code 直连（GET /coding/v1/models → context_length，权威）---
+    "kimicode/k3": 1_048_576,
+    "kimicode/kimi-for-coding": 262_144,
+    "kimicode/kimi-for-coding-highspeed": 262_144,
+    # --- OpenRouter（GET /api/v1/models → top_provider.context_length）---
+    # Anthropic 经 OR：4.6/4.7/4.8/Sonnet-4.6 由 OR 协商 1M；Haiku 4.5 与 Opus 4.5 为 200K
+    "openrouter/anthropic/claude-opus-4.8": 1_000_000,
+    "openrouter/anthropic/claude-opus-4.7": 1_000_000,
+    "openrouter/anthropic/claude-opus-4.6": 1_000_000,
+    "openrouter/anthropic/claude-opus-4.6-fast": 1_000_000,
+    "openrouter/anthropic/claude-sonnet-4.6": 1_000_000,
+    "openrouter/anthropic/claude-haiku-4.5": 200_000,
+    "openrouter/anthropic/claude-opus-4.5": 200_000,
+    "openrouter/qwen/qwen-plus": 1_000_000,
+    "openrouter/qwen/qwen3-max": 262_144,
+    "openrouter/qwen/qwen3-max-thinking": 262_144,
+    "openrouter/qwen/qwen3-coder-flash": 1_000_000,
+    "openrouter/openai/gpt-5.4": 1_050_000,
+    "openrouter/openai/gpt-5.4-mini": 400_000,
+    "openrouter/openai/gpt-5.3-chat": 400_000,
+    "openrouter/openai/gpt-5.3-codex": 400_000,
+    "openrouter/openai/gpt-4o-mini": 128_000,
+    "openrouter/moonshotai/kimi-k2.6": 262_144,
+    "openrouter/z-ai/glm-5.1": 202_752,
+    "openrouter/z-ai/glm-4.7": 202_752,
+    "openrouter/deepseek/deepseek-v3.2": 163_840,
+    "openrouter/deepseek/deepseek-r1-0528": 163_840,
+    "openrouter/google/gemini-2.5-flash": 1_048_576,
+    "openrouter/google/gemini-2.5-pro": 1_048_576,
+    "openrouter/google/gemini-3.1-pro-preview": 1_048_576,
+    "openrouter/mistralai/mistral-large-2512": 262_144,
+    "openrouter/mistralai/mistral-small-3.2-24b-instruct": 256_000,
+    # --- BoundlessAI（UI 隐藏、历史遗留；映射到已知开源模型窗口，长尾未逐一列）---
+    "boundlessai/Pro/zai-org/GLM-5": 202_752,
+    "boundlessai/Pro/zai-org/GLM-4.7": 202_752,
+    "boundlessai/zai-org/GLM-4.6": 202_752,
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 204_800,
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.1": 204_800,
+    "boundlessai/Pro/moonshotai/Kimi-K2.5": 262_144,
+    "boundlessai/deepseek-ai/DeepSeek-V3.2": 163_840,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2": 163_840,
+    # --- 家族前缀兜底（新版本号未单列时命中；只低估不高估，安全）---
+    "deepseek/deepseek-v4": 1_000_000,
+    "dashscope/qwen3.7": 991_808,
+    "dashscope/qwen3.8": 991_808,
+    "minimax/MiniMax-M3": 1_000_000,
+    # 说明：以下项 /models 未返回窗口或非当前重点，暂缺 → 回退 litellm→默认（保守 200K）：
+    #   openrouter/x-ai/grok-4.1-fast、openrouter/free、*:free（gemma-3-27b / llama-3.3-70b / glm-4.5-air）、
+    #   flops/<ollama> 资源节点（窗口随节点，宜由节点上报，暂走默认）、
+    #   boundlessai 小模型长尾（多为 32K~128K，回退默认 200K 可能高估，后续按需补 TODO）。
+}
+
+
+def manual_context_window(model_id) -> Optional[int]:
+    """人工权威表命中的输入窗口（tokens）；未命中返回 None。
+
+    先剥 owner 取 market_id：先精确匹配 MODEL_CONTEXT_WINDOW，再取最长「家族前缀」匹配
+    （如 ``deepseek/deepseek-v4`` 命中 ``deepseek/deepseek-v4-pro/-flash`` 的新变体）。
+    前缀匹配只会低估不会高估，故不会引入超限风险。"""
+    market = market_id_of(str(model_id or "").strip())
+    if not market:
+        return None
+    v = MODEL_CONTEXT_WINDOW.get(market)
+    if isinstance(v, int) and v > 0:
+        return v
+    best_key = ""
+    for k in MODEL_CONTEXT_WINDOW:
+        if market.startswith(k) and len(k) > len(best_key):
+            best_key = k
+    if best_key:
+        val = MODEL_CONTEXT_WINDOW[best_key]
+        if isinstance(val, int) and val > 0:
+            return val
+    return None
+
 
 DEFAULT_MODEL_ALLOWLIST_IDS = [
     "openrouter/qwen/qwen-plus",
@@ -540,7 +644,6 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("dashscope", "DashScope（Qwen 直连）"),
     ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
-    ("aiprimetech", "aiprime"),
     ("kimicode", "Kimi Code"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
@@ -588,8 +691,6 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "deepseek"
     if mid.startswith("boundlessai/"):
         return "boundlessai"
-    if mid.startswith("aiprimetech/"):
-        return "aiprimetech"
     if mid.startswith("bailianplan/"):
         return "bailianplan"
     if mid.startswith("kimicode/"):

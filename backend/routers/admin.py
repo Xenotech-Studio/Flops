@@ -1451,10 +1451,10 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         (last_thinking_ts - call_start_ts) if last_thinking_ts is not None else 0.0
     )
 
-    # 兜底：部分代理（如 aiprimetech 的 Claude 转发）会把 Anthropic 原生 thinking 块拍平成
+    # 兜底：部分代理的 Claude 转发会把 Anthropic 原生 thinking 块拍平成
     # 内联 <thinking>...</thinking> 文本塞回 content 流，reasoning 通道收不到东西，思考内容
     # 直接污染 subject_reply。这里检测并把它捞回 thinking 通道。
-    # 命名空间分隔符兼容 ":"（标准）和 " "（aiprimetech 实测变体）。
+    # 命名空间分隔符兼容 ":"（标准）和 " "（部分代理实测变体）。
     _think_open_re = re.compile(r"<(?:antml[: ])?thinking>", flags=re.DOTALL)
     _think_pair_re = re.compile(
         r"<(?:antml[: ])?thinking>(.*?)</(?:antml[: ])?thinking>", flags=re.DOTALL

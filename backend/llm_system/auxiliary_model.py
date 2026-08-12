@@ -27,7 +27,6 @@ try:
     _MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
     _DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
     _BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
-    _AIPRIMETECH_API_KEY = getattr(_config, "AIPRIMETECH_API_KEY", os.getenv("AIPRIMETECH_API_KEY", ""))
     _DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
     _BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
     _KIMICODE_API_KEY = getattr(_config, "KIMICODE_API_KEY", os.getenv("KIMICODE_API_KEY", ""))
@@ -36,13 +35,11 @@ except ImportError:
     _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
     _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
     _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
-    _AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
     _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
     _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
     _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
-AIPRIMETECH_API_BASE = "https://aiprimetech.io"
 # 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
 # key 为 sk-sp-* 席位密钥，按 Credits 计费。可用 BAILIANPLAN_API_BASE 环境变量覆盖。
 BAILIANPLAN_API_BASE = (os.getenv("BAILIANPLAN_API_BASE") or "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
@@ -129,8 +126,6 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _DASHSCOPE_API_KEY or ""
     if mid.startswith("boundlessai/"):
         return _BOUNDLESSAI_API_KEY or ""
-    if mid.startswith("aiprimetech/"):
-        return _AIPRIMETECH_API_KEY or ""
     if mid.startswith("deepseek/"):
         return _DEEPSEEK_API_KEY or ""
     if mid.startswith("bailianplan/"):
@@ -168,8 +163,6 @@ def get_provider_from_model(model_id: str) -> str:
         return "qwen"
     if mid.startswith("boundlessai/"):
         return "boundlessai"
-    if mid.startswith("aiprimetech/"):
-        return "aiprimetech"
     if mid.startswith("deepseek/"):
         return "deepseek"
     if mid.startswith("bailianplan/"):
@@ -191,9 +184,6 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
     if mid.startswith("boundlessai/"):
         litellm_model = "openai/" + mid[len("boundlessai/") :]
         return (litellm_model, {"api_key": api_key, "api_base": BOUNDLESSAI_API_BASE})
-    if mid.startswith("aiprimetech/"):
-        litellm_model = "anthropic/" + mid[len("aiprimetech/") :]
-        return (litellm_model, {"api_key": api_key, "api_base": AIPRIMETECH_API_BASE})
     if mid.startswith("bailianplan/"):
         litellm_model = "openai/" + mid[len("bailianplan/") :]
         return (litellm_model, {"api_key": api_key, "api_base": BAILIANPLAN_API_BASE})
@@ -294,7 +284,6 @@ _PROVIDER_TEST_MODEL = {
     "minimax": "minimax/MiniMax-M2.1-highspeed",
     "dashscope": "dashscope/qwen-turbo",
     "deepseek": "deepseek/deepseek-v4-flash",
-    "aiprimetech": "aiprimetech/claude-haiku-4-5-20251001",
     "bailianplan": "bailianplan/qwen3.6-flash",
     "kimicode": "kimicode/kimi-for-coding",
 }

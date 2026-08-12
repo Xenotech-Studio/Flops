@@ -18,7 +18,7 @@
 注意：``extra_body`` 在 litellm 的 OpenAI-compat 链路（openrouter/openai/dashscope/deepseek/glm 等）
 会被原样展开到请求体顶层；但 **Anthropic provider 不会展开 extra_body**——它把 extra_body 整个当
 一个字面字段塞进请求体，上游收到不认的 key 就丢，等价于参数没生效。所以 Anthropic-native 路径
-（claude_adaptive / aiprimetech / 直连 anthropic/）必须把 ``thinking`` / ``output_config`` 作为
+（claude_adaptive / 直连 anthropic/）必须把 ``thinking`` / ``output_config`` 作为
 **顶层 litellm kwarg** 下发，让 litellm Anthropic 把它们放到 Messages API 请求体顶层。
 模型不支持时 Anthropic API 返回 4xx，因此 adaptive 仅在确定支持的模型 id 上开启，其他走
 reasoning_effort + drop_params 兜底。
@@ -106,10 +106,9 @@ def _detect_thinking_profile(model_id: str) -> str:
         # 其他 Boundless 走默认
         return "effort_default"
 
-    # Claude（含 aiprimetech anthropic 网关 / openrouter 路由）
+    # Claude（含直连 anthropic 网关 / openrouter 路由）
     is_claude = (
         "anthropic/" in mid
-        or mid.startswith("aiprimetech/")
         or "claude-" in mid
     )
     if is_claude:
@@ -221,7 +220,7 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     映射规则：
       - ``openrouter/*``：用 OR 的 ``reasoning`` schema（{enabled, effort}），OR 会把上游 thinking 分
         流到 ``reasoning_content`` ——不能用 Anthropic-native 的 ``thinking`` 块（会被吞）。
-      - ``aiprimetech/*`` 等直连 Anthropic：用 Anthropic-native ``thinking`` 块。
+      - 直连 Anthropic 网关：用 Anthropic-native ``thinking`` 块。
       - DashScope / DeepSeek / GLM / Gemini-direct：用各家原生 schema。
       - ``effort_default``（OpenAI o-/GPT-5、Mistral Small、Grok 4.3、Ollama 等）：``reasoning_effort``。
     """
@@ -305,7 +304,7 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
             return {"extra_body": {"reasoning": {"effort": level}}}
         return {}
 
-    # ---- aiprimetech 等直连 Anthropic：用原生 thinking 块 ----
+    # ---- 直连 Anthropic：用原生 thinking 块 ----
     # 注意：litellm 的 Anthropic provider 不会把 extra_body 展开到请求体顶层——而是把 extra_body
     # 整个当成一个字面字段塞进去（实测请求体里出现 {"extra_body": {"thinking": ...}}），上游收
     # 到不认的 key 直接丢，模型按默认行为继续 think。所以 thinking / output_config 必须作为
@@ -362,7 +361,7 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
 
     # ---- effort_default：OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等 ----
     if intent == "off":
-        # Claude 路由（含 anthropic/* / aiprimetech/* / claude-*）走 effort_default 的 4.5 / 3.7：
+        # Claude 路由（含 anthropic/* / claude-*）走 effort_default 的 4.5 / 3.7：
         # 给 litellm 发 reasoning_effort="none" 会触发 AttributeError —— AnthropicConfig
         # 在 map_openai_params 里把 optional_params["thinking"] 置 None，再被 is_thinking_enabled
         # 用 .get("type") 调用导致崩。改发 Anthropic 原生 thinking.disabled 绕开。
@@ -370,7 +369,6 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
         mid_lower = str(model_id or "").strip().lower()
         if (
             "anthropic/" in mid_lower
-            or mid_lower.startswith("aiprimetech/")
             or "claude-" in mid_lower
         ):
             return {"thinking": {"type": "disabled"}}
