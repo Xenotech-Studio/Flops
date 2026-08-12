@@ -714,12 +714,18 @@ function CowriterConnectedDocSession({
         if (buf.byteLength > 0) {
           Y.applyUpdate(ydoc, buf);
         }
+        /*
+         * 200 即服务端已就本文档给出答复：有内容是答复，**明确为空也是答复**。
+         * 编辑器拿这个信号区分「文档确实是空的」与「还没同步」，据此才敢往空文档写占位块。
+         * 非 200 / 抛错（离线、5xx）不算答复，故意不标，留给 WS 首帧或编辑器侧长兜底。
+         */
+        provider?.markSynced?.('snapshot');
       } catch {
         /* 忽略 */
       }
     })();
     return () => ac.abort();
-  }, [yjsEligible, id, conversationId, ydoc, getAuthHeaders, httpRoot]);
+  }, [yjsEligible, id, conversationId, ydoc, provider, getAuthHeaders, httpRoot]);
 
 
   useEffect(() => {
@@ -828,6 +834,10 @@ function CowriterConnectedDocSession({
         if (buf.byteLength > 0) {
           Y.applyUpdate(paperSubdocYdoc, buf);
         }
+        // 同主文档：200 即服务端已答复，编辑器据此才敢往空文档写占位块。
+        // paperSubdocYdoc 是 per-mount 新建的（非池化），这条路径比主文档更容易撞上"未同步即判空"。
+        // 读 ref 而非 paperSubdocProvider 变量：后者声明在本 effect 之后，进不了依赖数组。
+        paperSubdocProviderCacheRef.current?.provider?.markSynced?.('snapshot');
       } catch {
         /* ignore */
       }
