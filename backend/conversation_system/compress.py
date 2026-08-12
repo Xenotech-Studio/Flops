@@ -367,11 +367,13 @@ def ring_model_max_input_tokens_default() -> int:
 
 
 def model_max_input_tokens_for(model_id: Optional[str]) -> int:
-    """当前对话所用模型的输入窗口（token）——查 litellm model_info，查不到回退默认。
+    """当前对话所用模型的输入窗口（token）。
 
-    环形进度的分母用它：环的语义是『离 LLM 承载力还有多远』，分母应对齐模型上下文
-    窗口而非压缩硬上限（80K 那是另一套压缩预算，与模型承载力无关）。market id 先按
-    原样查，再用 get_litellm_model_and_kwargs 解析出 litellm 真实 id 兜一次。"""
+    优先级：人工权威表 MODEL_CONTEXT_WINDOW → litellm model_info → 默认 200K。
+    人工表在前，是因为 litellm 的社区静态表对本站 market id 常缺失/错值（如 minimax-m2.1
+    被错标 1M、真实仅 204,800 → 直连超限）；表里查不到才回退 litellm，再无则默认。
+    环形进度的分母也用它：环语义是『离 LLM 承载力还有多远』，对齐模型上下文窗口而非压缩硬上限。
+    market id 先按原样查 litellm，再用 get_litellm_model_and_kwargs 解析出真实 id 兜一次。"""
     default = ring_model_max_input_tokens_default()
     mid = (model_id or "").strip()
     if not mid:
@@ -379,6 +381,16 @@ def model_max_input_tokens_for(model_id: Optional[str]) -> int:
     cached = _MODEL_MAX_INPUT_CACHE.get(mid)
     if cached is not None:
         return cached
+    # 1) 人工权威表优先——覆盖 litellm 的缺失/错值。惰性 import 避免潜在环。
+    try:
+        from helpers.model_config import manual_context_window
+        manual = manual_context_window(mid)
+    except Exception:
+        manual = None
+    if isinstance(manual, int) and manual > 0:
+        _MODEL_MAX_INPUT_CACHE[mid] = manual
+        return manual
+    # 2) litellm model_info（原样 id + 解析出的 litellm 真实 id 各兜一次）→ 3) 默认
     candidates = [mid]
     try:
         lm, _kw = get_litellm_model_and_kwargs(mid)
@@ -1100,12 +1112,19 @@ def min_window_fraction() -> float:
 
 
 def small_window_floor() -> int:
-    """模型窗口低于此值（token）时百分比方案退回绝对兜底，避免小窗口可行带塌缩死锁。"""
-    return max(1, _cfg_int("FLOPS_CONTEXT_SMALL_WINDOW_FLOOR_TOKENS", 100_000))
+    """模型窗口低于此值（token）时百分比方案才退回绝对兜底。
+
+    从 100K 降到 20K：旧 100K 地板会把『已知的中小窗口』（如 qwen-max 真实 30,720）误判为
+    不可用 → 换成更大的绝对兜底 soft 64K / hard 80K，反而**超过真实窗口 → 必超限**。
+    降到 20K 后，[20K, 100K) 的已知窗口改走百分比方案（窗口×0.66 触发 / ×0.95 硬闸），
+    始终落在真实窗口内。仅当窗口 < 20K（极小或不可查）才用绝对兜底——此时百分比带会与
+    绝对 min-tail(20K) 塌缩，绝对兜底确实更稳。"""
+    return max(1, _cfg_int("FLOPS_CONTEXT_SMALL_WINDOW_FLOOR_TOKENS", 20_000))
 
 
 def _model_window_usable(model_id: Optional[str]) -> int:
-    """可用于百分比方案的模型窗口；0 表示不可用（无 model_id 或窗口 < floor）→ 走绝对兜底。"""
+    """可用于百分比方案的模型窗口；0 表示不可用（无 model_id 或窗口 < floor）→ 走绝对兜底。
+    已知的中小窗口（≥ floor，如 qwen-max 30K）直接返回真窗走百分比，不再丢弃换更大的绝对兜底。"""
     if not model_id:
         return 0
     window = model_max_input_tokens_for(model_id)

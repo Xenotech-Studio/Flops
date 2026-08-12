@@ -824,7 +824,7 @@ class FlopsRunner(Runner):
             self.usage_session = usage_session
             _usage_ctx_token = set_conversation_usage_tracker(usage_session)
             # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
-            # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI / AIPrime Tech 直连。
+            # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI 直连。
             _llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
             _llm_proxy_ctx.__enter__()
             try:
