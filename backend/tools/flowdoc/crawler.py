@@ -20,6 +20,32 @@ except Exception:
     _get_browser_client = None
 
 
+def _materialize_visuals(texts: dict, *, owner_id: str) -> tuple[dict, list]:
+    """把待写入文本里的 ```flowdoc-visual id=… 简写展开成完整形态。
+
+    resolver 查的是 Flops 的 visual store（database/visual_data.py）；查到即 touch_visual，
+    刷新 last_used_at —— **"正要进一篇文档"是最强的"这张图在用"信号**，GC 靠它避免回收
+    刚被引用的 visual（见 scripts/gc_visuals.py）。
+
+    store 不可用（模块缺失等）时不阻断写入：没有简写要物化的文档本来就不受影响，
+    真有简写的话会在下面走 resolver 异常 → errors → 整篇不写。
+    """
+    from tools.flowdoc.visual_materialize import find_shorthand_ids, materialize_all
+
+    # 先探一眼有没有简写，没有就完全不碰 store（绝大多数写入都是这条路）
+    if not any(find_shorthand_ids(t) for t in texts.values() if isinstance(t, str)):
+        return dict(texts), []
+
+    from database import visual_data
+
+    def resolver(visual_id: str) -> dict:
+        rec = visual_data.get_visual(visual_id, str(owner_id or "") or None)
+        visual_data.touch_visual(visual_id)
+        return rec
+
+    return materialize_all(texts, resolver)
+
+
 def _first_error(results: list[dict], fallback: str) -> str:
     """步骤因 stop_on_error 中断时，最后一条即失败步骤；取其 error。"""
     for r in reversed(results):
@@ -91,15 +117,37 @@ async def crawl_import_to_doc(
     *,
     edit_old_string: Optional[str] = None,
     edit_new_string: Optional[str] = None,
+    owner_id: str = "",
 ) -> dict:
     """
     爬取 /tools_for_backend/import_to_doc 页面，将 Markdown 写入文档。
     注入 __IMPORT_MARKDOWN__（全量）或 __IMPORT_EDIT__（old/new，与协作态 md 单次替换）后触发 import-markdown-ready。
     返回 {"success": True, "affected_block_ids": [...]} 或 {"success": False, "error": "..."}
+
+    ``owner_id``：当前用户，用于把 ```flowdoc-visual id=vis_x 简写引用物化成完整节点
+    （查 visual store 拿 code/mode/png/rev）。物化放在这一层是因为它是**所有** md 写入路径
+    的唯一收口——write / edit / patch / create_from_md 全经过这里，挂在这儿就不可能被绕过。
     """
     client = _get_browser_client() if _get_browser_client else None
     if client is None:
         return {"success": False, "error": "browser service 不可用"}
+
+    # ── visual 简写物化 ──────────────────────────────────────────────────
+    # 只物化**要写进文档**的文本。edit_old_string 是用来匹配文档现有内容的检索串，
+    # 物化它会让它匹配不上任何东西、edit 直接失效，故绝不能进去。
+    materialized, mat_errors = _materialize_visuals(
+        {"markdown": markdown, "edit_new_string": edit_new_string},
+        owner_id=owner_id,
+    )
+    if mat_errors:
+        # 有引用解析不了就整篇不写：半物化的文档会在正文里留下空的 visual 块，
+        # agent 未必察觉，比"什么都没写 + 一条清楚的错误"糟糕得多。
+        # 文档保持原样 ⇒ agent 手里的简写形态也就自然还在，改对 id 重发即可。
+        from tools.flowdoc.visual_materialize import format_errors
+
+        return {"success": False, "error": format_errors(mat_errors)}
+    markdown = materialized.get("markdown") or ""
+    edit_new_string = materialized.get("edit_new_string")
 
     url = f"{base_url.rstrip('/')}/tools_for_backend/import_to_doc?doc_id={doc_id}"
     if access_token:
