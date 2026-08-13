@@ -69,11 +69,16 @@ PACKAGES = [
 **核心闭环：先看后动**
 1. `local_browser_navigate(url=...)` 打开目标页（url 会自动补 https://，非网址当搜索词）。
 2. `local_browser_read()` 读快照：拿到 url/title、正文文本、以及**带 ref 编号的可交互元素清单**。
-3. 按 ref 用 `local_browser_click(ref=...)` / `local_browser_type(ref=..., text=...)` 操作。
+3. 按 ref 用 `local_browser_click(ref=...)` / `local_browser_type(ref=..., text=...)` 操作；
+   目标按钮只在悬停时出现（行内操作图标、下拉菜单）就先 `local_browser_hover(ref=...)`，它会回带刷新后的清单。
 4. 操作后**再次 read** 确认结果——**ref 每次 read 都会重排，不要复用上一轮的旧 ref**。
 5. 需要确认页面真实长相/看图形验证码/核对结果时用 `local_browser_screenshot()`（下一轮你能直接看到截图）。
 
 **要点**
+- **按钮不在清单里？多半要先 hover**：列表行末的编辑/删除图标、卡片上的操作按钮、导航栏的下拉项，
+  大量站点只在鼠标悬停时才渲染出来 —— read 的元素清单里**根本不会有它**。别去猜坐标，也别以为做不到：
+  `local_browser_hover(ref=<那一行/那张卡片的 ref>)`，它会带回悬停后刷新的元素清单，新冒出来的按钮就在里面，
+  再对它的新 ref `local_browser_click`。这是「元素明明看得见却点不到」最常见的一种情形。
 - **登录**：优先让用户自己在浏览器里登录（更安全）；若要你代填，分别 type 用户名、密码，再 click 登录按钮（比 submit 更稳）。不要把用户凭据写进普通回复或日志。
 - **元素找不到 / ref 失效**：click/type 报「element not found for ref」说明页面已变，重新 `local_browser_read` 再操作。
 - **等待**：navigate/click 默认会等页面加载；动态内容没出来时可 `local_browser_scroll` 触发懒加载后再 read。
