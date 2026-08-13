@@ -75,6 +75,15 @@ PACKAGES = [
 5. 需要确认页面真实长相/看图形验证码/核对结果时用 `local_browser_screenshot()`（下一轮你能直接看到截图）。
 
 **要点**
+- **元素压根不在 read 清单里？用 `local_browser_query`**：read 返回的是「可交互元素」精简清单，
+  判定规则必然有漏网之鱼——最典型的是 `div + 框架 onClick` 的列表项/卡片/表格行（侧栏对话条目、
+  文件行、看板卡都是）。别放弃也别猜坐标：`local_browser_query(selector=".conversation-item")`
+  或按可见文本查，拿到 ref 后 hover/click/type 照常用。返回里 `visible:false` 是有用信息，
+  说明元素存在但当前不可见（多半要先 hover 它的父行）。
+- **ref 的有效期**：每次 read / query / hover 都会**重排 ref**，只有最近一次返回的那批有效。
+- **read 结果里的 `via`**：`semantic` 表示元素自己声明了交互语义（标签/role/tabindex）；
+  `pointer` 表示是按 cursor:pointer 推断出来的，把握略低，拿不准可先 hover 或截图确认。
+  `elements_truncated: true` 说明还有更多元素没列出，缩小范围或改用 query。
 - **按钮不在清单里？多半要先 hover**：列表行末的编辑/删除图标、卡片上的操作按钮、导航栏的下拉项，
   大量站点只在鼠标悬停时才渲染出来 —— read 的元素清单里**根本不会有它**。别去猜坐标，也别以为做不到：
   `local_browser_hover(ref=<那一行/那张卡片的 ref>)`，它会带回悬停后刷新的元素清单，新冒出来的按钮就在里面，
