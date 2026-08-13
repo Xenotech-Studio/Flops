@@ -804,6 +804,31 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_browser_hover",
+            "description": (
+                "把鼠标移到某个元素上并停住（只悬停、不点击），用于触发**只有 hover 才出现**的界面："
+                "列表行末尾的操作按钮、卡片上的编辑/删除图标、导航栏的下拉菜单、tooltip。"
+                "\n\n**典型范式（很常见，请记住）**：你 read 到一个列表，想删除其中某一行，但元素清单里"
+                "根本没有「删除」按钮——因为它只在鼠标悬停该行时才渲染出来。此时不要瞎猜坐标，"
+                "而是：① local_browser_hover(ref=<那一行的 ref>) → ② 本工具返回悬停后**刷新过的元素清单**，"
+                "新冒出来的按钮就在里面 → ③ 对新按钮的 ref 调 local_browser_click。"
+                "\n\n实现上派发真实鼠标移动事件（CDP），站点自己的 mouseenter 处理器会正常执行，"
+                "因此后续 click 有效；不是靠改样式硬把元素显出来。ref 来自最近一次 local_browser_read；"
+                "ref 失效（页面变过）会报错，此时先重新 read。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "integer", "description": "要悬停的元素 ref 编号（来自 local_browser_read）。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["ref"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_browser_type",
             "description": "向输入框/文本域/可编辑区输入文本。ref 指定目标元素（来自 local_browser_read）；不传 ref 则输入到当前焦点元素。默认 clear=true 先清空再输入。submit=true 时输入后回车提交（适合搜索框、登录框）。走进程内 CDP insertText，能正确触发 React 受控组件。**登录场景**：分别 type 用户名、密码，再点登录按钮（更稳）或对密码框 submit=true。",
             "parameters": {
@@ -976,6 +1001,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_navigate": ["executor.browser"],
     "local_browser_read": ["executor.browser"],
     "local_browser_click": ["executor.browser"],
+    "local_browser_hover": ["executor.browser"],
     "local_browser_type": ["executor.browser"],
     "local_browser_scroll": ["executor.browser"],
     "local_browser_screenshot": ["executor.browser"],
@@ -1039,6 +1065,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_navigate",
         "local_browser_read",
         "local_browser_click",
+        "local_browser_hover",
         "local_browser_type",
         "local_browser_scroll",
         "local_browser_screenshot",
