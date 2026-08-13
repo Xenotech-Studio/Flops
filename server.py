@@ -4861,6 +4861,32 @@ for _dom, _name, _adapter in [
     register_unified_handler(_dom, _name, _adapter)
 
 
+# ── show_visual / get_visual：注入 owner，让图卡的 visual_id 归属到当前用户 ──
+# 通用的 kwargs_adapter 只从 ctx 注入 stream_sink，拿不到 user_id；而图卡落库需要
+# owner_id 才能做归属与越权拦截（见 database/visual_data.py）。故走 unified handler，
+# 与 github 工具取 per-user token 是同一条路子。
+# owner_id / requester_id 一律从 ctx 取并**先剔除模型侧同名入参**——身份不能由模型自称。
+async def _u_show_visual(arguments, ctx):
+    handler = get_tool_handler("/tools", "show_visual")
+    args = dict(arguments) if isinstance(arguments, dict) else {}
+    args.pop("owner_id", None)
+    return await handler(owner_id=str(ctx.user_id or ""), **args)
+
+
+async def _u_get_visual(arguments, ctx):
+    handler = get_tool_handler("/tools", "get_visual")
+    args = dict(arguments) if isinstance(arguments, dict) else {}
+    args.pop("requester_id", None)
+    return await handler(requester_id=str(ctx.user_id or ""), **args)
+
+
+for _dom, _name, _adapter in [
+    ("/tools", "show_visual", _u_show_visual),
+    ("/tools", "get_visual", _u_get_visual),
+]:
+    register_unified_handler(_dom, _name, _adapter)
+
+
 # ── web_search tools（search_engine / read_page_subagent 共用一段；handler 按 name 解析）──
 async def _u_search_or_read_subagent(arguments, ctx):
     function_name = ctx.function_name
@@ -4993,6 +5019,8 @@ async def _u_doc_create_from_md(arguments, ctx):
         initial_content_from_md=init_md,
         base_url=base_url,
         auth_header=auth_header,
+        # ```flowdoc-visual id=… 简写物化时用来校验 visual 归属（见 crawler._materialize_visuals）
+        owner_id=str(ctx.user_id or ""),
     )
 
 
@@ -5081,6 +5109,7 @@ async def _u_doc_write_as_md(arguments, ctx):
         markdown=markdown,
         base_url=base_url,
         auth_header=auth_header,
+        owner_id=str(ctx.user_id or ""),
     )
     if isinstance(result, dict) and result.get("success"):
         _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
@@ -5110,6 +5139,7 @@ async def _u_doc_edit_as_md(arguments, ctx):
         "replace_all": replace_all_ed,
         "base_url": base_url,
         "auth_header": auth_header,
+        "owner_id": str(ctx.user_id or ""),
         # read→edit 窗口外部改写预警：对比最近一次 doc_read 的正文指纹（无记录则 None 跳过）
         "expected_content_hash": _flowdoc_last_read_hash(ctx.user_id, ctx.conversation_id, doc_id),
     }

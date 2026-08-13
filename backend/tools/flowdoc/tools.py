@@ -920,6 +920,7 @@ async def doc_create_from_md_handler(
     *,
     base_url: str,
     auth_header: str,
+    owner_id: str = "",
 ) -> dict:
     """创建文档；若提供 Markdown 则立即整篇导入（与 doc_write_as_md 同源）。"""
     md = initial_content_from_md if isinstance(initial_content_from_md, str) else ""
@@ -936,7 +937,7 @@ async def doc_create_from_md_handler(
             }
         )
     access_token = _extract_access_token(auth_header)
-    imp = await crawl_import_to_doc(base_url, doc_id, md, access_token)
+    imp = await crawl_import_to_doc(base_url, doc_id, md, access_token, owner_id=owner_id)
     if not imp.get("success"):
         return {
             "success": False,
@@ -1716,10 +1717,11 @@ async def doc_write_as_md_handler(
     *,
     base_url: str,
     auth_header: str,
+    owner_id: str = "",
 ) -> dict:
     """通过爬取前端 import 页面将 Markdown 整篇写入文档。"""
     access_token = _extract_access_token(auth_header)
-    return await crawl_import_to_doc(base_url, doc_id, markdown, access_token)
+    return await crawl_import_to_doc(base_url, doc_id, markdown, access_token, owner_id=owner_id)
 
 
 async def doc_edit_as_md_handler(
@@ -1728,6 +1730,7 @@ async def doc_edit_as_md_handler(
     *,
     base_url: str,
     auth_header: str,
+    owner_id: str = "",
     old_string: Optional[str] = None,
     prefix: Optional[str] = None,
     suffix: Optional[str] = None,
@@ -1795,10 +1798,12 @@ async def doc_edit_as_md_handler(
             timeout_ms=import_timeout_ms,
             edit_old_string=actual_old,
             edit_new_string=spec["new_string"],
+            owner_id=owner_id,
         )
     else:
         imp = await crawl_import_to_doc(
-            base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms
+            base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms,
+            owner_id=owner_id,
         )
     if not imp.get("success"):
         return imp
@@ -1836,6 +1841,7 @@ async def doc_patch_as_md_handler(
     *,
     base_url: str,
     auth_header: str,
+    owner_id: str = "",
     export_timeout_ms: int = 30000,
     import_timeout_ms: int = 45000,
     expected_content_hash: Optional[str] = None,
@@ -1894,7 +1900,8 @@ async def doc_patch_as_md_handler(
         current = _splice_replacements(current, ranges, new_s)
         applied_new_strings.append(new_s)
     imp = await crawl_import_to_doc(
-        base_url, doc_id, current, access_token, timeout_ms=import_timeout_ms
+        base_url, doc_id, current, access_token, timeout_ms=import_timeout_ms,
+        owner_id=owner_id,
     )
     if not imp.get("success"):
         return imp

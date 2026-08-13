@@ -4,8 +4,13 @@
 一直持有全文（SSE 帧与落库都不经本模块）。原样回喂的代价是：同一份代码在上下文里出现
 两遍（assistant.tool_calls 的 arguments + tool 结果），且此后**每一轮**都带着走。
 
-故在所有发往模型的投影上，把 widget_code 换成一行体量说明。``widget_title`` 必须留下：
-图卡交互回注的用户消息带 ``【图卡·<title>】`` 前缀，模型靠它认出这是自己画的哪张卡。
+故在所有发往模型的投影上，把 widget_code 换成一行体量说明。**只删这一个键**，其余原样
+留下——其中两个是模型后续操作这张图的唯一凭据，删了等于让图卡变成一次性的：
+- ``visual_id``：图卡的稳定身份。带同一个 ID 再调 show_visual = 更新这张图；
+  ``get_visual(visual_id)`` = 把源码读回来改；FlowDoc 里 ```flowdoc-visual id=<id> = 引用它。
+- ``widget_title``：图卡交互回注的用户消息带 ``【图卡·<title>】`` 前缀，模型靠它认出是哪张卡。
+
+剥离后的 ``note`` 就是模型在这个情境下唯一能读到的操作说明，务必与上述能力保持同步。
 
 挂载点（都只作用于发模型的副本，canonical 存储与前端渲染一字不动）：
 - ``llm_system/wire_prep.py``：本 run 内新追加的 tool 结果（still 原始 JSON，能解析）
@@ -24,7 +29,12 @@ WIDGET_CODE_KEY = "widget_code"
 
 _OMITTED_KEY = "code_omitted"
 _NOTE_KEY = "note"
-_NOTE_TEXT = "[图卡已渲染给用户；代码不回喂模型以省上下文。要改就用 show_visual 重画一张]"
+_NOTE_TEXT = (
+    "[图卡已渲染给用户；代码不回喂模型以省上下文。"
+    "要改这张图：带上同一个 visual_id 调 show_visual（不要重画一张新的）；"
+    "要先看回源码：get_visual(visual_id)；"
+    "要插进 FlowDoc：用 ```flowdoc-visual id=<visual_id> 引用，不必复述源码]"
+)
 
 
 def strip_show_visual_widget_code(obj: Any) -> Any:
