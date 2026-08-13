@@ -6,7 +6,7 @@ import re
 import unicodedata
 import uuid
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Set, Tuple
 from urllib.parse import urlparse, unquote
 import logging
@@ -92,13 +92,27 @@ def normalize_include_task_fields(raw: object) -> List[str]:
 
 
 def _compact_datetime_display(raw: object) -> str:
-    """ISO 时间缩成一行可读形式；空则 —。"""
+    """ISO 时间缩成一行可读形式；空则 —。
+
+    全系统统一按北京时间(UTC+8)展示：带时区标记（Z / ±hh:mm）的值先换算到北京再去标记，
+    naive 值原样展示（本就视为北京时间）。这样存量的 UTC 值（如历史 completed_time 带 Z）
+    也能正确落到北京墙钟，无需数据迁移。
+    """
     if raw is None:
         return "—"
     s = str(raw).strip()
     if not s:
         return "—"
-    s = s.replace("Z", "").replace("z", "")
+    # 带时区的先换算到北京(+08:00)再去掉标记；naive / 无法解析的原样处理。
+    try:
+        norm = s[:-1] + "+00:00" if s and s[-1] in ("Z", "z") else s
+        parsed = datetime.fromisoformat(norm)
+        if parsed.tzinfo is not None:
+            s = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None).isoformat()
+        else:
+            s = s.replace("Z", "").replace("z", "")
+    except (ValueError, IndexError):
+        s = s.replace("Z", "").replace("z", "")
     s = s.replace("T", " ", 1)
     if "." in s:
         s = s.split(".", 1)[0]
@@ -651,9 +665,13 @@ class _FlowTaskWriteError(Exception):
     """工具层可直接回显给 AI 的业务错误（owner 校验失败、任务不存在、参数非法等）。"""
 
 
-def _now_iso_z() -> str:
-    """UTC ISO 8601（毫秒 + Z），与前端 new Date().toISOString() 一致。"""
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+def _now_iso_local() -> str:
+    """北京时间（UTC+8）ISO 8601（毫秒，naive、无时区后缀）。
+
+    全系统统一按北京时间：服务器本地时区即 Asia/Shanghai，故 datetime.now()
+    的 naive 值本就是北京墙钟。不带 Z / 不带 +08:00，让 agent 无需关心时区。
+    """
+    return datetime.now().isoformat(timespec="milliseconds")
 
 
 async def _assert_user_owns_project(user_id: str, project_id: str) -> str:
@@ -929,7 +947,7 @@ async def create_task_handler(
             return {"success": False, "error": "分配任务 ID 失败"}
         new_id = ids[0]
 
-        now_iso = _now_iso_z()
+        now_iso = _now_iso_local()
         note_text = str(note or "")
         parent_full_id = str(parent.get("id")) if parent else None
         child_full_id = str(insert_child.get("id")) if insert_child else None
@@ -968,7 +986,15 @@ async def create_task_handler(
             body["collapsible"] = False
             body["collapsed"] = False
 
-        await add_task_in_flowtask(body)
+        add_resp = await add_task_in_flowtask(body)
+        # create 响应的 created_datetime 取后端落库真值（北京 naive），与 update 同源，
+        # 避免回显网关本地时钟导致口径/毫秒漂移。后端若未回传则回落到 now_iso。
+        stored_created = None
+        if isinstance(add_resp, dict):
+            stored_task = add_resp.get("task")
+            if isinstance(stored_task, dict):
+                stored_created = stored_task.get("createddatetime")
+        created_datetime_out = stored_created or now_iso
 
         warnings: List[str] = list(file_warnings)
         # 父 childrenId 回写（双向）：中插用 new 替换 child 的位置（保序），普通挂子则追加
@@ -1031,7 +1057,7 @@ async def create_task_handler(
             "project_id": pid,
             "project_name": await _resolve_project_name(user_id, access_token, pid),
             "type": ttype,
-            "created_datetime": now_iso,
+            "created_datetime": created_datetime_out,
             "message": msg,
         }
         if parent_full_id:
@@ -1120,7 +1146,7 @@ async def update_task_handler(
             # done=true 且未显式指定 completed_time → 用当前时间；done=false → 清空。
             # done=true + completed_time 时，交由下方 completed_time 分支覆盖。
             if d and completed_time is _UNSET:
-                patch["completed_time"] = _now_iso_z()
+                patch["completed_time"] = _now_iso_local()
             elif not d:
                 patch["completed_time"] = None
             updated_fields.append("done")
@@ -1792,7 +1818,7 @@ TOOL_CREATE_TASK = {
                 },
                 "end_datetime": {
                     "type": "string",
-                    "description": "截止/DDL（可选）。ISO 格式如 2026-07-01T18:00:00Z。对应 FlowTask 的 enddatetime（勿与 startdatetime 混淆）。",
+                    "description": "截止/DDL（可选）。一律按北京时间(UTC+8)，ISO 格式且不要带 Z 或时区后缀，如 2026-07-01T18:00:00。对应 FlowTask 的 enddatetime（勿与 startdatetime 混淆）。",
                 },
                 "files": {
                     "type": "array",
@@ -1842,7 +1868,7 @@ TOOL_UPDATE_TASK = {
                 },
                 "completed_time": {
                     "type": "string",
-                    "description": "完成时间（可选）。ISO 格式。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
+                    "description": "完成时间（可选）。一律按北京时间(UTC+8)，ISO 格式且不要带 Z 或时区后缀，如 2026-08-12T23:30:00。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
                 },
                 "acceptance_status": {
                     "type": "string",
@@ -1856,7 +1882,7 @@ TOOL_UPDATE_TASK = {
                 },
                 "end_datetime": {
                     "type": "string",
-                    "description": "截止/DDL（可选）。ISO 格式。",
+                    "description": "截止/DDL（可选）。一律按北京时间(UTC+8)，ISO 格式且不要带 Z 或时区后缀，如 2026-07-01T18:00:00。",
                 },
                 "files": {
                     "type": "array",
