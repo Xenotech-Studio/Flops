@@ -804,6 +804,35 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_browser_query",
+            "description": (
+                "按 CSS selector 或可见文本查找页面上的**任意**元素，并当场给它们分配 ref。"
+                "\n\n**什么时候必须用它**：local_browser_read 返回的是「可交互元素」精简清单，"
+                "判定规则必然有漏网之鱼——最典型的是 `div + 框架 onClick` 的列表项/卡片/表格行"
+                "（侧栏对话条目、文件行、看板卡都是这种），它们在 read 的清单里根本不出现。"
+                "此时**不要放弃、也不要猜坐标**：用本工具按 selector（如 `.conversation-item`）或"
+                "按可见文本拿到 ref，之后 hover / click / type 照常使用。"
+                "\n\nselector 与 text 二选一。text 匹配**包含**该文本的最内层元素（不会把外层容器一并返回）。"
+                "返回每个元素的 ref / tag / class / label / rect / visible。"
+                "\n\n**visible=false 是有用信息**，不是错误：说明元素存在但当前不可见（常见于 opacity:0 的"
+                "悬停按钮），通常意味着要先 local_browser_hover 它的父行。"
+                "\n\n注意：每次 read / query / hover 都会**重排 ref**，只有最近一次返回的 ref 有效。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string", "description": "CSS 选择器，如 .conversation-item 或 [data-testid=row]。与 text 二选一。"},
+                    "text": {"type": "string", "description": "可见文本（子串匹配，取最内层命中元素）。与 selector 二选一。"},
+                    "limit": {"type": "integer", "description": "最多返回几个（默认 50，上限 200）。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_browser_hover",
             "description": (
                 "把鼠标移到某个元素上并停住（只悬停、不点击），用于触发**只有 hover 才出现**的界面："
@@ -1002,6 +1031,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_read": ["executor.browser"],
     "local_browser_click": ["executor.browser"],
     "local_browser_hover": ["executor.browser"],
+    "local_browser_query": ["executor.browser"],
     "local_browser_type": ["executor.browser"],
     "local_browser_scroll": ["executor.browser"],
     "local_browser_screenshot": ["executor.browser"],
@@ -1066,6 +1096,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_read",
         "local_browser_click",
         "local_browser_hover",
+        "local_browser_query",
         "local_browser_type",
         "local_browser_scroll",
         "local_browser_screenshot",
