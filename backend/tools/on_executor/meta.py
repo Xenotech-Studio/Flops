@@ -80,6 +80,19 @@ PACKAGES = [
   文件行、看板卡都是）。别放弃也别猜坐标：`local_browser_query(selector=".conversation-item")`
   或按可见文本查，拿到 ref 后 hover/click/type 照常用。返回里 `visible:false` 是有用信息，
   说明元素存在但当前不可见（多半要先 hover 它的父行）。
+- **页面弹了确认框（confirm/alert）——看到 `pendingDialog` 必须先处理它**：
+  点「删除」「提交」「清空」这类按钮后极常见。它不是 DOM，read/query 看不到、click 点不到，
+  而且**页面 JS 已经暂停，你后续的浏览器操作都做不成**。
+  · **判据**：`local_browser_click` / `type` / `press_key` **自己的返回值**里就带
+    `pendingDialog: {type, message, url}`（触发它的正是你这一次点击，当拍就能看到，不用另外去 read）；
+    `local_browser_read` / `hover` 的返回值同样带。
+  · **怎么办**：读 message 判断这个确认该答应还是拒绝 —— 它问的往往正是你刚才那步动作的后果
+    （「确定要删除这个对话吗？」）—— 然后调 `local_browser_handle_dialog(accept=true)` 或
+    `(accept=false)`。**不要无视它继续点别的**，那些操作全都不会生效。
+  · **别拖**：约 30 秒无人应答会兜底自动按「取消」。真被兜底了，之后一小段时间内各命令的返回值里
+    会出现 `lastAutoDismissedDialog` —— 看到它说明**你上一步很可能并没有真正生效**（比如那次删除
+    其实被取消了），需要重新确认页面状态再决定要不要重做。
+  · alert 只有「确定」一个选择，`accept` 传什么都是关掉它。
 - **ref 的有效期**：每次 read / query / hover 都会**重排 ref**，只有最近一次返回的那批有效。
 - **read 结果里的 `via`**：`semantic` 表示元素自己声明了交互语义（标签/role/tabindex）；
   `pointer` 表示是按 cursor:pointer 推断出来的，把握略低，拿不准可先 hover 或截图确认。
