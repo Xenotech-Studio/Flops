@@ -804,6 +804,32 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_browser_handle_dialog",
+            "description": (
+                "应答页面弹出的 JS 对话框（alert / confirm）。accept=true 点「确定」，false 点「取消」。"
+                "\n\n**什么时候需要它**：点了「删除」「提交」这类按钮后，很多站点会 confirm() 二次确认。"
+                "这种对话框**不是 DOM**，read/query 看不到、click 也点不到。服务端已接管它，"
+                "并把内容放进 local_browser_read / get_state / hover 返回值里的 `pendingDialog` 字段"
+                "（形如 {type, message, url}）——看到它就说明有个框在等你应答，页面 JS 此刻是**暂停**的，"
+                "**其余浏览器命令都会卡住直到你应答**。读一下 message 判断该点确定还是取消，然后调本工具。"
+                "\n\n没人应答的话约 30 秒后会自动按「取消」处理，以免整个窗口卡死。"
+                "\n\n注意：Electron 的内建浏览器**不支持 window.prompt**（页面调用它会直接报错），"
+                "prompt_text 参数仅为协议完整性保留，不要指望靠它填写输入框。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "accept": {"type": "boolean", "description": "true=确定，false=取消。默认 true。"},
+                    "prompt_text": {"type": "string", "description": "（保留，当前环境无效）prompt 的输入内容。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": ["accept"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_browser_query",
             "description": (
                 "按 CSS selector 或可见文本查找页面上的**任意**元素，并当场给它们分配 ref。"
@@ -1032,6 +1058,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_click": ["executor.browser"],
     "local_browser_hover": ["executor.browser"],
     "local_browser_query": ["executor.browser"],
+    "local_browser_handle_dialog": ["executor.browser"],
     "local_browser_type": ["executor.browser"],
     "local_browser_scroll": ["executor.browser"],
     "local_browser_screenshot": ["executor.browser"],
@@ -1097,6 +1124,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_click",
         "local_browser_hover",
         "local_browser_query",
+        "local_browser_handle_dialog",
         "local_browser_type",
         "local_browser_scroll",
         "local_browser_screenshot",
