@@ -709,6 +709,19 @@ function CowriterConnectedDocSession({
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
+        /*
+         * 404 = 服务端明确「这个文档还没有任何内容」—— 与 200 一样是关于内容有无的**确定性答复**，
+         * 必须上报。新建文档正是这条路径：快照 404、空文档 WS 也不推帧，
+         * 若不上报就要干等编辑器侧的长兜底超时，这期间 editor.children 是 []，编辑器只能保持只读空白。
+         * 上报后 seed 立刻执行 —— 语义是「服务端确认没内容，可以放心 seed」，
+         * 而不是「还没同步就抢着写」，与 hydration 闸门的初衷一致。
+         */
+        if (res.status === 404) {
+          provider?.markSynced?.('snapshot-404');
+          return;
+        }
+        // 其余非 2xx（401/403/5xx…）不是关于「文档有没有内容」的答复，可能只是鉴权或后端故障，
+        // 不上报，留给 WS 首帧或编辑器侧长兜底；网络失败/abort 走下面的 catch，同样不上报。
         if (!res.ok) return;
         const buf = new Uint8Array(await res.arrayBuffer());
         if (buf.byteLength > 0) {
@@ -717,7 +730,6 @@ function CowriterConnectedDocSession({
         /*
          * 200 即服务端已就本文档给出答复：有内容是答复，**明确为空也是答复**。
          * 编辑器拿这个信号区分「文档确实是空的」与「还没同步」，据此才敢往空文档写占位块。
-         * 非 200 / 抛错（离线、5xx）不算答复，故意不标，留给 WS 首帧或编辑器侧长兜底。
          */
         provider?.markSynced?.('snapshot');
       } catch {
@@ -829,14 +841,19 @@ function CowriterConnectedDocSession({
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
+        // 同主文档：404 是「确认没内容」的确定性答复，要上报；其余非 2xx 不是，不上报。
+        // 读 ref 而非 paperSubdocProvider 变量：后者声明在本 effect 之后，进不了依赖数组。
+        if (res.status === 404) {
+          paperSubdocProviderCacheRef.current?.provider?.markSynced?.('snapshot-404');
+          return;
+        }
         if (!res.ok) return;
         const buf = new Uint8Array(await res.arrayBuffer());
         if (buf.byteLength > 0) {
           Y.applyUpdate(paperSubdocYdoc, buf);
         }
-        // 同主文档：200 即服务端已答复，编辑器据此才敢往空文档写占位块。
+        // 200 即服务端已答复，编辑器据此才敢往空文档写占位块。
         // paperSubdocYdoc 是 per-mount 新建的（非池化），这条路径比主文档更容易撞上"未同步即判空"。
-        // 读 ref 而非 paperSubdocProvider 变量：后者声明在本 effect 之后，进不了依赖数组。
         paperSubdocProviderCacheRef.current?.provider?.markSynced?.('snapshot');
       } catch {
         /* ignore */
