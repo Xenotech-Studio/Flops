@@ -80,19 +80,20 @@ PACKAGES = [
   文件行、看板卡都是）。别放弃也别猜坐标：`local_browser_query(selector=".conversation-item")`
   或按可见文本查，拿到 ref 后 hover/click/type 照常用。返回里 `visible:false` 是有用信息，
   说明元素存在但当前不可见（多半要先 hover 它的父行）。
-- **页面弹了确认框（confirm/alert）——看到 `pendingDialog` 必须先处理它**：
-  点「删除」「提交」「清空」这类按钮后极常见。它不是 DOM，read/query 看不到、click 点不到，
-  而且**页面 JS 已经暂停，你后续的浏览器操作都做不成**。
-  · **判据**：`local_browser_click` / `type` / `press_key` **自己的返回值**里就带
-    `pendingDialog: {type, message, url}`（触发它的正是你这一次点击，当拍就能看到，不用另外去 read）；
-    `local_browser_read` / `hover` 的返回值同样带。
-  · **怎么办**：读 message 判断这个确认该答应还是拒绝 —— 它问的往往正是你刚才那步动作的后果
-    （「确定要删除这个对话吗？」）—— 然后调 `local_browser_handle_dialog(accept=true)` 或
-    `(accept=false)`。**不要无视它继续点别的**，那些操作全都不会生效。
-  · **别拖**：约 30 秒无人应答会兜底自动按「取消」。真被兜底了，之后一小段时间内各命令的返回值里
-    会出现 `lastAutoDismissedDialog` —— 看到它说明**你上一步很可能并没有真正生效**（比如那次删除
-    其实被取消了），需要重新确认页面状态再决定要不要重做。
-  · alert 只有「确定」一个选择，`accept` 传什么都是关掉它。
+- **页面确认框（confirm/alert）——用 `on_dialog` 参数一步到位**：
+  点「删除」「提交」「清空」这类按钮后，很多站点会 confirm() 二次确认。它不是 DOM，read/query
+  看不到、click 也点不到。服务端已在页面层接管这三个函数，**不会再弹出系统原生框**。
+  · **主路**：`local_browser_click` / `type` / `press_key` 都接受 `on_dialog`（默认 `ask`）。
+    - `ask`：按「取消」并把问题原文带回来 —— 返回值里 `overriddenDialog: {type, message}`。
+      确认框拦住的动作根本没发生，所以**重试无副作用**：看清它问什么之后，带 `on_dialog="accept"`
+      把这一步重跑一遍即可。
+    - `accept` / `dismiss`：直接按确定 / 取消，一次到位。**已经确定要删就直接传 accept**，省一次往返。
+  · **兜底**：极少数情况覆盖不到（跨源 iframe 里的弹窗、离开页面的 beforeunload 确认、页面把
+    confirm 改回去了）。这时返回值里出现的是 `pendingDialog` 而不是 `overriddenDialog`，
+    页面会真的冻住，用 `local_browser_handle_dialog(accept=...)` 应答。
+    **注意这条兜底路有个已知缺陷**：应答后页面逻辑会继续，但屏幕上那个系统原生框**不会消失**，
+    需要用户手动点掉（Electron 限制，无法在代码里拆除）。所以能走主路就别走兜底。
+  · alert 只有「确定」一个选择；prompt 在覆盖后也能用了（`accept` 返回默认值，否则返回 null）。
 - **ref 的有效期**：每次 read / query / hover 都会**重排 ref**，只有最近一次返回的那批有效。
 - **read 结果里的 `via`**：`semantic` 表示元素自己声明了交互语义（标签/role/tabindex）；
   `pointer` 表示是按 cursor:pointer 推断出来的，把握略低，拿不准可先 hover 或截图确认。

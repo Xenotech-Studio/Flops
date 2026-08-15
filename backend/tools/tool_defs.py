@@ -795,6 +795,16 @@ LOCAL_EXECUTOR_TOOLS = [
                 "type": "object",
                 "properties": {
                     "ref": {"type": "integer", "description": "要点击的元素 ref 编号（来自 local_browser_read）。"},
+                    "on_dialog": {
+                        "type": "string",
+                        "enum": ["ask", "accept", "dismiss"],
+                        "description": (
+                            "这一步若触发页面确认框（confirm/alert）时怎么答，**默认 ask**。"
+                            "ask=按取消并把问题原文带回来给你看（安全，确认框拦住的动作没发生，可重试）；"
+                            "accept=按确定；dismiss=按取消且不打算重试。"
+                            "点「删除/清空/提交」这类按钮时，若已确定要执行就直接传 accept，省一次往返。"
+                        ),
+                    },
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["ref"]
@@ -893,6 +903,16 @@ LOCAL_EXECUTOR_TOOLS = [
                     "text": {"type": "string", "description": "要输入的文本。"},
                     "submit": {"type": "boolean", "description": "可选。true 时输入后按回车提交。"},
                     "clear": {"type": "boolean", "description": "可选，默认 true。先清空原有内容再输入。"},
+                    "on_dialog": {
+                        "type": "string",
+                        "enum": ["ask", "accept", "dismiss"],
+                        "description": (
+                            "这一步若触发页面确认框（confirm/alert）时怎么答，**默认 ask**。"
+                            "ask=按取消并把问题原文带回来给你看（安全，确认框拦住的动作没发生，可重试）；"
+                            "accept=按确定；dismiss=按取消且不打算重试。"
+                            "点「删除/清空/提交」这类按钮时，若已确定要执行就直接传 accept，省一次往返。"
+                        ),
+                    },
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["text"]
@@ -938,6 +958,16 @@ LOCAL_EXECUTOR_TOOLS = [
                 "type": "object",
                 "properties": {
                     "key": {"type": "string", "description": "键名，如 Enter、Tab、Escape、ArrowDown。"},
+                    "on_dialog": {
+                        "type": "string",
+                        "enum": ["ask", "accept", "dismiss"],
+                        "description": (
+                            "这一步若触发页面确认框（confirm/alert）时怎么答，**默认 ask**。"
+                            "ask=按取消并把问题原文带回来给你看（安全，确认框拦住的动作没发生，可重试）；"
+                            "accept=按确定；dismiss=按取消且不打算重试。"
+                            "点「删除/清空/提交」这类按钮时，若已确定要执行就直接传 accept，省一次往返。"
+                        ),
+                    },
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["key"]
