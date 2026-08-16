@@ -410,6 +410,19 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         if url:
             return f'fetch_url(url="{url}")'
         return ""
+    if kind in ("browser_tab_full", "browser_tab_selection"):
+        # **身份是 window_id，不是 url**。用户引用的是「我这个标签页此刻的状态」（含登录态、
+        # 滚动位置、页面自身的 DOM），不是「这个地址可能的任何情况」—— 同一个 URL 换个 session
+        # 打开，看到的东西可以完全不同。所以必须经用户的浏览器读，不能拿 url 去服务端抓。
+        wid = str(source.get("window_id") or "").strip()
+        if not wid:
+            return ""
+        # window_id 形如 {executor_id}:win-xxx，前缀即执行端；显式带上 device_id 省一次推断。
+        dev = str(source.get("executor_id") or "").strip()
+        if not dev and ":" in wid:
+            dev = wid[: wid.rindex(":")]
+        dev_part = f', device_id="{dev}"' if dev else ""
+        return f'local_browser_read(window_id="{wid}"{dev_part})'
     if kind in _FLOPS_REF_GIT_KINDS:
         return _flops_ref_git_hint(kind, source)
     if kind in _FLOPS_REF_SHELL_KINDS:
@@ -483,6 +496,10 @@ def _flops_ref_kind_label(kind: str) -> str:
         return "FlowTask 任务子树"
     if kind == "url_full":
         return "网页"
+    if kind == "browser_tab_full":
+        return "浏览器标签页"
+    if kind == "browser_tab_selection":
+        return "浏览器标签页选区"
     if kind in ("git_commit", "git_commit_file"):
         return "Git 提交"
     if kind == "git_working_file":
@@ -536,6 +553,8 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
         "sha", "short_sha", "repo_path", "repo_name", "rel_path", "staged", "git_status",
         # shell
         "term_id", "term_name", "anchor_sha256", "anchor_nth_from_end", "cwd",
+        # cobrowser：window_id 是身份，其余是引用那一刻的观测属性（用于漂移检测/降级）
+        "window_id", "executor_id", "scroll_ratio",
     ):
         sv = source.get(sk) if isinstance(source, dict) else None
         if sv is None or sv == "":
