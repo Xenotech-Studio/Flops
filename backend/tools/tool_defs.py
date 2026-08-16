@@ -780,6 +780,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "properties": {
                     "max_chars": {"type": "integer", "description": "可选。正文最多返回多少字符，默认 6000。"},
                     "max_elements": {"type": "integer", "description": "可选。可交互元素最多返回多少个，默认 120。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要读某个特定窗口时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只读操作不会切走用户正在看的标签页。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": []
@@ -860,6 +861,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "selector": {"type": "string", "description": "CSS 选择器，如 .conversation-item 或 [data-testid=row]。与 text 二选一。"},
                     "text": {"type": "string", "description": "可见文本（子串匹配，取最内层命中元素）。与 selector 二选一。"},
                     "limit": {"type": "integer", "description": "最多返回几个（默认 50，上限 200）。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要读某个特定窗口时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只读操作不会切走用户正在看的标签页。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": []
@@ -943,6 +945,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要读某个特定窗口时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只读操作不会切走用户正在看的标签页。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": []
@@ -995,7 +998,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_windows",
-            "description": "列出**当前对话**拥有/引用的浏览器窗口（资源注册表）。返回每个窗口的 window_id、owner（第一归属对话）、shared_with（共同引用的其它对话）、url、title、passive（是否站点自己弹出的被动窗口）、active。用于了解本对话手上有哪些浏览器窗口，以及哪些是网站自己新开的。",
+            "description": "列出**当前对话**拥有/引用的浏览器窗口（资源注册表）。返回每个窗口的 window_id、owner（第一归属对话）、shared_with（共同引用的其它对话）、url、title、passive（是否站点自己弹出的被动窗口）、active。用于了解本对话手上有哪些浏览器窗口，以及哪些是网站自己新开的。\n\n**传窗口身份时用 window_id 这个字段**：形如 `dev-x:win-abc`，前缀标明它长在哪台执行端，所以你拿到就能直接用、不必再查一次是哪台机器；可原样传给任何接受 window_id 参数的工具。返回里的 local_id 是同一个窗口在执行端内部的短写法（`win-abc`），工具同样接受，但它不带机器信息，跨设备转述时优先用 window_id。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1013,7 +1016,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "window_id": {"type": "string", "description": "目标窗口 id（来自 local_browser_windows）。"},
+                    "window_id": {"type": "string", "description": "目标窗口 id。用 local_browser_windows 返回的 window_id 字段（完整形式 `dev-x:win-abc`）；短形式 `win-abc` 同样接受。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["window_id"]
@@ -1028,7 +1031,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "window_id": {"type": "string", "description": "要共享的窗口 id（来自 local_browser_windows）。"},
+                    "window_id": {"type": "string", "description": "要共享的窗口 id。用 local_browser_windows 返回的 window_id 字段（完整形式 `dev-x:win-abc`）；短形式 `win-abc` 同样接受。"},
                     "target_conversation_id": {"type": "string", "description": "共享到的目标对话 id。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
@@ -1044,7 +1047,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "window_id": {"type": "string", "description": "要解引用的窗口 id。"},
+                    "window_id": {"type": "string", "description": "要解引用的窗口 id。用 local_browser_windows 返回的 window_id 字段（完整形式 `dev-x:win-abc`）；短形式 `win-abc` 同样接受。"},
                     "target_conversation_id": {"type": "string", "description": "从哪个对话解引用。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
