@@ -223,6 +223,19 @@ def list_user_conversations(
     return conversation_data.list_user_conversations(user_id, page, page_size)
 
 
+def list_user_conversations_slice(
+    user_id: str, limit: int, offset: int = 0
+) -> list[dict[str, Any]]:
+    """Same as :func:`list_user_conversations` but windowed by explicit
+    limit/offset (the HTTP list endpoint's pagination shape)."""
+    return conversation_data.list_user_conversations_slice(user_id, limit, offset)
+
+
+def count_user_conversations(user_id: str) -> int:
+    """一次索引 COUNT —— 分页响应的 total 用，别为了算总数把行都拉回来。"""
+    return conversation_data.count_user_conversations(user_id)
+
+
 def list_all_conversations(page: int = 1, page_size: int = 50) -> list[dict[str, Any]]:
     return conversation_data.list_all_conversations(page, page_size)
 
