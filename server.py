@@ -11,6 +11,23 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
 import json
+
+# 会话列表热点用的快解析器：全量 GET /api/conversations 要解该用户全部对话的 Redis 根 blob
+# （实测 12.7MB），stdlib json 191ms、orjson 93ms（2.1×）。orjson 非硬依赖，缺了退回 stdlib。
+# 现网全量 3498 条根 blob 两个解析器逐条同解、orjson 零失败，但 orjson 比 stdlib 严格
+# （拒收 stdlib json.dumps 会写出的裸 NaN/Infinity），故解析失败时再退回 stdlib 兜一次：
+# 只快、不改变任何一条能被 stdlib 解开的数据的行为。
+try:  # pragma: no cover - 取决于部署环境是否装了 orjson
+    import orjson as _orjson
+
+    def _json_loads(raw):
+        try:
+            return _orjson.loads(raw)
+        except ValueError:
+            return json.loads(raw)
+
+except ImportError:  # pragma: no cover
+    _json_loads = json.loads
 from datetime import datetime, timedelta, timezone
 import uuid
 import time
@@ -6762,8 +6779,16 @@ async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, A
 app_state.remote_mic_invite_emitter = _inbox_sse_notify_remote_mic_invite
 
 
+#: inbox（侧栏 running/unread）真正会从根 blob 里读的顶层字段。两个调用方都只读这两个，
+#: 作为 _inbox_snapshot_conv_pairs(only_fields=...) 的实参跳过绝大多数 json.loads。
+#: 往覆盖循环里加字段时**必须**同步加到这里，否则新字段会恒为 None。
+_INBOX_FLAG_FIELDS: Tuple[str, ...] = ("active_chat_v2_run_id", "chat_v2_unread")
+
+
 def _inbox_snapshot_conv_pairs(
-    user_id: str, only_conv_ids: Optional[List[str]] = None
+    user_id: str,
+    only_conv_ids: Optional[List[str]] = None,
+    only_fields: Optional[Tuple[str, ...]] = None,
 ) -> List[tuple]:
     """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
 
@@ -6774,7 +6799,16 @@ def _inbox_snapshot_conv_pairs(
 
     ``only_conv_ids``：限定读这几条（跳过 SMEMBERS 整表）。会话列表分页时只需要当页
     那 20 条的 running/unread，没必要把该用户全部对话的根 blob（每条 1~12KB，攒到
-    900 条就是几 MB + 同样规模的 json.loads）都拉一遍。inbox SSE 快照仍传 None 走全量。"""
+    900 条就是几 MB + 同样规模的 json.loads）都拉一遍。inbox SSE 快照仍传 None 走全量。
+
+    ``only_fields``：**声明调用方只会读这几个顶层标量字段**，换取跳过绝大多数 json.loads。
+    根 blob 的体积几乎全是 messages，而 inbox 只要 active_chat_v2_run_id / chat_v2_unread
+    两个顶层布尔量。JSON 里的 key 必然以 ``"字段名"`` 的字面量出现，所以原始字节里
+    连这个子串都搜不到时，该字段在对象里必然不存在——此时回一个空 dict 即可，
+    调用方 ``.get(field)`` 得 None，与真解出来再取一个不存在的 key 完全等价。
+    实测 steven 的 927 条里 917 条（99%）两个 key 都不出现：整段 191ms → 15ms。
+    命中任一 key 的那几条仍走完整解析，语义不打折。
+    传 None 则一律完整解析（需要读其它字段的调用方必须走这条路）。"""
     pairs: List[tuple] = []
     if not redis_client_user:
         return pairs
@@ -6797,11 +6831,27 @@ def _inbox_snapshot_conv_pairs(
         values = redis_client_user.mget(keys)
     except Exception:
         return pairs
+    # only_fields 的字节探针：JSON 里的 key 一定是 `"字段名"` 这个字面量（字段名全 ASCII，
+    # 不受 ensure_ascii / 转义影响）。bytes / str 两种 redis 解码模式各备一份。
+    probes_b: Optional[Tuple[bytes, ...]] = None
+    probes_s: Optional[Tuple[str, ...]] = None
+    if only_fields:
+        probes_s = tuple(f'"{f}"' for f in only_fields)
+        probes_b = tuple(p.encode("utf-8") for p in probes_s)
     for cid, val in zip(conv_ids, values):
         if not val:  # key 不存在 -> None，等价于旧逻辑的 exists() 为假，跳过
             continue
+        if probes_b is not None:
+            probes = probes_b if isinstance(val, (bytes, bytearray)) else probes_s
+            if not any(p in val for p in probes):
+                # 这几个字段一个都不在原始字节里 → 解出来也全是缺席。给个空 dict：
+                # 调用方 .get() 得 None，与完整解析等价，但省掉整条 blob 的 parse。
+                # 注意仍要 append —— 空 dict 表示"根 key 存在但字段缺席"（覆盖成 False），
+                # 与"根 key 不存在"（跳过、保留 SQLite 兜底）是两种不同语义。
+                pairs.append((cid, {}))
+                continue
         try:
-            pairs.append((cid, json.loads(val)))
+            pairs.append((cid, _json_loads(val)))
         except Exception:
             continue
     return pairs
@@ -9898,7 +9948,10 @@ async def get_conversations(
         # 分页时只读当页那几条（否则一页 20 条也要把该用户全部对话的根 blob 拉一遍）。
         try:
             _root_pairs = _inbox_snapshot_conv_pairs(
-                user_id, only_conv_ids=_page_ids if limit is not None else None
+                user_id,
+                only_conv_ids=_page_ids if limit is not None else None,
+                # 下面的覆盖循环只读这两个字段，声明出来让 99% 的 blob 免于 json.loads
+                only_fields=_INBOX_FLAG_FIELDS,
             )
         except Exception:
             _root_pairs = []
@@ -9949,7 +10002,8 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         def _both_snapshots() -> tuple:
             run_out: Dict[str, bool] = {}
             unread_out: Dict[str, bool] = {}
-            pairs = _inbox_snapshot_conv_pairs(user_id)
+            # 同样只读这两个字段：SSE 每次连接/重连都要跑这段，全量 parse 是纯浪费
+            pairs = _inbox_snapshot_conv_pairs(user_id, only_fields=_INBOX_FLAG_FIELDS)
             for conv_id, conv_data in pairs:
                 # 活性判定（非「指针非空」）：陈旧 run_id 不再让侧栏永久转圈。
                 if _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")):
