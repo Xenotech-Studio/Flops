@@ -18,6 +18,23 @@ from typing import Any
 
 from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
 
+# meta_json 解析是会话列表的热点：GET /api/conversations 全量一次要解 900+ 条 / 11.6MB，
+# stdlib json 实测 139ms、orjson 70ms（2.0×）。orjson 不在硬依赖里，缺了就退回 stdlib。
+# 现网全表 3482 条 meta_json 两个解析器逐条同解、orjson 零失败，但 orjson 比 stdlib 严格
+# （拒收 stdlib json.dumps 会写出的裸 NaN/Infinity），所以解析失败时再退回 stdlib 兜一次：
+# 只快、不改变任何一条能被 stdlib 解开的数据的行为。
+try:  # pragma: no cover - 取决于部署环境是否装了 orjson
+    import orjson as _orjson
+
+    def _loads(raw: Any) -> Any:
+        try:
+            return _orjson.loads(raw)
+        except ValueError:
+            return json.loads(raw)
+
+except ImportError:  # pragma: no cover
+    _loads = json.loads
+
 TABLE_NAME = "conversations"
 
 _SCHEMA: tuple[str, ...] = (
@@ -79,8 +96,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     raw = row["meta_json"]
     if raw:
         try:
-            loaded = json.loads(raw)
-        except json.JSONDecodeError:
+            loaded = _loads(raw)
+        except ValueError:  # json / orjson 的 JSONDecodeError 都是 ValueError 子类
             loaded = None
         if isinstance(loaded, dict):
             meta = loaded
