@@ -3708,7 +3708,7 @@ async def cobrowser_exec(
 
     body: { device_id, conversation_id, command, args }
       command ∈ frame.grab / input.click / input.move / input.scroll / input.key / input.type /
-               get_state / tab.list / tab.activate / navigate / control.takeover / control.resume / control.get
+               get_state / tab.list / tab.activate / navigate / control.setFollow / control.get
     在目标执行端上跑内部工具 local_browser_relay（能力门 executor.browser），带真实 conversation_id
     命中该对话的窗口组。帧以 base64 JPEG 原样回传（不经视觉上传）。
     """
