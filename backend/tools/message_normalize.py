@@ -422,7 +422,19 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         if not dev and ":" in wid:
             dev = wid[: wid.rindex(":")]
         dev_part = f', device_id="{dev}"' if dev else ""
-        return f'local_browser_read(window_id="{wid}"{dev_part})'
+        read_call = f'local_browser_read(window_id="{wid}"{dev_part})'
+        if kind == "browser_tab_full":
+            return read_call
+        # 内容级选区：光给 read 调用不够——选区会漂移，agent 需要知道**怎么消费锚点**，否则拿着
+        # 一堆锚点只能自己悟。这里把「回到现场」的技巧连同兜底策略一并写清（对齐采集端的多重锚点）。
+        return (
+            f"{read_call} 读回该标签页。定位这段选区时："
+            "①标签身份是 window_id 不是 URL——读回来 URL 可能已翻到别的文章/页面，别默认还在原文；"
+            "②读回的正文已能穿透 shadow DOM，用**上面 <flops_ref> 附带的摘录原文**在其中搜索定位最可靠"
+            "（也可 local_browser_query 按原文直接搜，但它可能漏 shadow DOM/动态内容）；"
+            "③scroll_ratio 只是粗略位置提示、可能不准，别当精确锚点；"
+            "④页面若已改版/搜不到，附带的摘录正文就是引用当时的原文，直接据此作答，不要反复翻找"
+        )
     if kind in _FLOPS_REF_GIT_KINDS:
         return _flops_ref_git_hint(kind, source)
     if kind in _FLOPS_REF_SHELL_KINDS:
