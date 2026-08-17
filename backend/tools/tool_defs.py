@@ -757,7 +757,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_navigate",
-            "description": "在内建浏览器里导航。传 url 打开某网址（会智能补 https://，非网址则当搜索词）；或传 action 做 back/forward/reload/stop。new_tab=true 则在新标签页打开 url。导航后默认等页面加载完再返回当前 url/title。**典型起手式**：先 navigate 到目标页，再 local_browser_read 看内容与可交互元素。需要登录的站点若用户已在浏览器里登录，会话自动复用。",
+            "description": "在内建浏览器里导航。传 url 打开某网址（会智能补 https://，非网址则当搜索词）；或传 action 做 back/forward/reload/stop。new_tab=true 则在新标签页打开 url。导航后默认等页面加载完再返回当前 url/title。**典型起手式**：先 navigate 到目标页，再 local_browser_read 看内容与可交互元素。需要登录的站点若用户已在浏览器里登录，会话自动复用。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -792,7 +792,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_click",
-            "description": "点击当前页面上某个可交互元素。ref 来自最近一次 local_browser_read 返回的元素编号。优先走进程内 CDP 派发可信鼠标事件（兼容多数站点），失败降级到 JS click。点击后默认等一小会儿加载。若 ref 已失效（页面变过）会报错，此时先重新 read。",
+            "description": "点击当前页面上某个可交互元素。ref 来自最近一次 local_browser_read 返回的元素编号。优先走进程内 CDP 派发可信鼠标事件（兼容多数站点），失败降级到 JS click。点击后默认等一小会儿加载。若 ref 已失效（页面变过）会报错，此时先重新 read。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -900,7 +900,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_type",
-            "description": "向输入框/文本域/可编辑区输入文本。ref 指定目标元素（来自 local_browser_read）；不传 ref 则输入到当前焦点元素。默认 clear=true 先清空再输入。submit=true 时输入后回车提交（适合搜索框、登录框）。走进程内 CDP insertText，能正确触发 React 受控组件。**登录场景**：分别 type 用户名、密码，再点登录按钮（更稳）或对密码框 submit=true。",
+            "description": "向输入框/文本域/可编辑区输入文本。ref 指定目标元素（来自 local_browser_read）；不传 ref 则输入到当前焦点元素。默认 clear=true 先清空再输入。submit=true 时输入后回车提交（适合搜索框、登录框）。走进程内 CDP insertText，能正确触发 React 受控组件。**登录场景**：分别 type 用户名、密码，再点登录按钮（更稳）或对密码框 submit=true。**若返回 `active_window_changed:true`**（submit 后常见）：这一步打开/切到了新标签页（target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -961,7 +961,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_press_key",
-            "description": "在当前焦点元素上按一个特殊键（进程内 CDP 派发）。支持 Enter/Tab/Escape/Backspace/ArrowUp/ArrowDown/ArrowLeft/ArrowRight。用于关闭弹层(Escape)、切换焦点(Tab)、下拉选择等。普通文本输入请用 local_browser_type。",
+            "description": "在当前焦点元素上按一个特殊键（进程内 CDP 派发）。支持 Enter/Tab/Escape/Backspace/ArrowUp/ArrowDown/ArrowLeft/ArrowRight。用于关闭弹层(Escape)、切换焦点(Tab)、下拉选择等。普通文本输入请用 local_browser_type。**若返回 `active_window_changed:true`**（Enter 提交后常见）：这一步打开/切到了新标签页（target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
                 "properties": {
