@@ -300,6 +300,18 @@ export default function ConversationList({
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
   const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
   /**
+   * 各会话「运行中的后台任务」集合：`{ [cid]: { [taskId]: true } }`。
+   *
+   * 与 chatV2RunningByConv 是**两条独立的数据源**：那个是「agent 在跑」（GET /conversations 的
+   * chat_v2_running + conversation_run 事件），这份是「agent 没跑但后台任务还在跑」——只有 inbox
+   * SSE 有（inbox_snapshot.tasks 种子 + task_status 增量），会话列表接口的行投影里根本没有对应字段，
+   * 所以刷新列表既补不出它、也绝不能清它。行渲染时两者取或（与 FlopsDesktop 的 tab ⏳ 判定一致）。
+   *
+   * 存 task_id 集合而不是布尔：一个会话可能同时跑多个后台任务，粗粒度布尔会在其中一个结束时
+   * 把整条会话的转圈误灭。
+   */
+  const [bgTaskIdsByConv, setBgTaskIdsByConv] = useState({});
+  /**
    * 有 cache seed 时立刻渲染，不进 spinner；后台 fetch 仍走，回填同前。
    * 没 seed 时走老路径（loading=true 直到第一份 fetch 回来）。
    */
@@ -599,6 +611,24 @@ export default function ConversationList({
                   Object.fromEntries(Object.entries(msg.unread).filter(([, v]) => v === true)),
                 );
               }
+              if (msg.type === 'inbox_snapshot') {
+                /* 后台任务运行集种子：msg.tasks = { cid: [taskId, ...] } → { cid: { taskId: true } }。
+                   快照即权威（服务端对该用户**全部**对话做全量扫描后给出），所以整表替换、
+                   缺省即清空 —— 断线期间跑完的任务靠重连这一帧收尾，不会残留转圈。 */
+                const seeded = {};
+                if (msg.tasks && typeof msg.tasks === 'object') {
+                  for (const [cid, tids] of Object.entries(msg.tasks)) {
+                    if (!Array.isArray(tids)) continue;
+                    const ids = {};
+                    tids.forEach((t) => {
+                      const s = String(t ?? '').trim();
+                      if (s) ids[s] = true;
+                    });
+                    if (Object.keys(ids).length > 0) seeded[String(cid)] = ids;
+                  }
+                }
+                setBgTaskIdsByConv(seeded);
+              }
               if (msg.type === 'conversation_run' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);
                 setChatV2RunningByConv((prev) => {
@@ -612,6 +642,23 @@ export default function ConversationList({
                   onConversationRunRef.current?.(id, !!msg.running);
                 } catch {
                   /* ignore */
+                }
+              } else if (msg.type === 'task_status' && msg.conversation_id != null) {
+                /* 后台任务级实时状态（与 conversation_run 互补：那个是「agent 在跑」，
+                   这个是「agent 未跑但后台任务还在跑」）。按 task_id 精确增删。 */
+                const id = String(msg.conversation_id).trim();
+                const taskId = String(msg.task_id ?? '').trim();
+                const status = String(msg.status ?? '').toLowerCase();
+                if (id && taskId) {
+                  setBgTaskIdsByConv((prev) => {
+                    const cur = { ...(prev[id] || {}) };
+                    if (status === 'running') cur[taskId] = true;
+                    else delete cur[taskId];
+                    const next = { ...prev };
+                    if (Object.keys(cur).length > 0) next[id] = cur;
+                    else delete next[id];
+                    return next;
+                  });
                 }
               } else if (msg.type === 'conversation_unread' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);
@@ -1621,7 +1668,9 @@ export default function ConversationList({
         >
           {conv.title || '新对话'}
         </div>
-        {chatV2RunningByConv[conv.id] ? (
+        {/* 「在跑」有两条独立来源：agent 在跑 / 后台任务在跑（bgTaskIdsByConv 里剪过空项，
+            有 key 即有任务在跑）。任一为真都转圈，与 Desktop 的 tab ⏳ 判定一致。 */}
+        {chatV2RunningByConv[conv.id] || bgTaskIdsByConv[conv.id] ? (
           <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
         ) : chatV2UnreadByConv[conv.id] ? (
           <span className="inbox-unread-check" title="新回复" aria-label="新回复">
