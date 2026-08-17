@@ -764,7 +764,7 @@ LOCAL_EXECUTOR_TOOLS = [
                     "url": {"type": "string", "description": "要打开的网址或搜索词。与 action 二选一。"},
                     "action": {"type": "string", "enum": ["back", "forward", "reload", "stop"], "description": "导航动作，与 url 二选一。"},
                     "new_tab": {"type": "boolean", "description": "可选。true 时在新标签页打开 url。**与 window_id 互斥**——要在已有的某个窗口里导航就别传 new_tab，同时传会报错。"},
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**非活动**标签上操作时用户看不到过程（那个标签不在屏幕上，返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（须为带内建浏览器的桌面端）。不填用当前会话绑定设备。"}
                 },
                 "required": []
@@ -807,7 +807,7 @@ LOCAL_EXECUTOR_TOOLS = [
                             "点「删除/清空/提交」这类按钮时，若已确定要执行就直接传 accept，省一次往返。"
                         ),
                     },
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**非活动**标签上操作时用户看不到过程（那个标签不在屏幕上，返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["ref"]
@@ -889,7 +889,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "type": "object",
                 "properties": {
                     "ref": {"type": "integer", "description": "要悬停的元素 ref 编号（来自 local_browser_read）。"},
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**非活动**标签上操作时用户看不到过程（那个标签不在屏幕上，返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["ref"]
@@ -918,7 +918,7 @@ LOCAL_EXECUTOR_TOOLS = [
                             "点「删除/清空/提交」这类按钮时，若已确定要执行就直接传 accept，省一次往返。"
                         ),
                     },
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**非活动**标签上操作时用户看不到过程（那个标签不在屏幕上，返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["text"]
@@ -935,7 +935,7 @@ LOCAL_EXECUTOR_TOOLS = [
                 "properties": {
                     "direction": {"type": "string", "enum": ["up", "down", "top", "bottom", "left", "right"], "description": "滚动方向。"},
                     "amount": {"type": "integer", "description": "可选。up/down/left/right 时滚动的像素量，默认 600。"},
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**非活动**标签上操作时用户看不到过程（那个标签不在屏幕上，返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["direction"]
@@ -976,7 +976,7 @@ LOCAL_EXECUTOR_TOOLS = [
                             "点「删除/清空/提交」这类按钮时，若已确定要执行就直接传 accept，省一次往返。"
                         ),
                     },
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**当前活动标签页**（常态）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**非活动**标签上操作时用户看不到过程（那个标签不在屏幕上，返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
+                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": ["key"]
@@ -987,7 +987,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_tabs",
-            "description": "管理内建浏览器标签页。op=list 列出所有标签(id/title/url/active)；op=new 新建标签(可带 url)并激活；op=select 激活指定 id 的标签；op=close 关闭指定 id 的标签。多数操作只需在活动标签上进行，一般 list 用于了解当前有哪些页面。**用完请收拾**：某个页面确定不再需要时用 op=close 关掉它——浏览器窗口是执行端机器上的真实资源(各占一个渲染进程)，长期堆积会占用对方机器的内存。只是暂时不看、后续还要回来用的页面则保留着，不必反复开关。",
+            "description": "管理内建浏览器标签页。op=list 列出所有标签(id/title/url/active)；op=new 新建标签(可带 url)并切为你的当前标签；op=select 把你的当前标签切到指定 id；op=close 关闭指定 id 的标签。多数操作只需在当前标签上进行，一般 list 用于了解当前有哪些页面。**用完请收拾**：某个页面确定不再需要时用 op=close 关掉它——浏览器窗口是执行端机器上的真实资源(各占一个渲染进程)，长期堆积会占用对方机器的内存。只是暂时不看、后续还要回来用的页面则保留着，不必反复开关。\n\n**注意 op=new / op=select 切的是「你的」当前标签**（后续不带 window_id 的命令都落在它上面），不一定同时切换用户屏幕上显示的那一页：用户可以关掉「跟随 Agent」，自己浏览别的标签页，那时你新开的标签在后台打开、不打断他。返回里 activeId = 用户正在看的那个，agentActiveId = 你的当前标签。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1004,7 +1004,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_browser_windows",
-            "description": "列出**当前对话**拥有/引用的浏览器窗口（资源注册表）。返回每个窗口的 window_id、owner（第一归属对话）、shared_with（共同引用的其它对话）、url、title、passive（是否站点自己弹出的被动窗口）、active。用于了解本对话手上有哪些浏览器窗口，以及哪些是网站自己新开的。\n\n**传窗口身份时用 window_id 这个字段**：形如 `dev-x:win-abc`，前缀标明它长在哪台执行端，所以你拿到就能直接用、不必再查一次是哪台机器；可原样传给任何接受 window_id 参数的工具。返回里的 local_id 是同一个窗口在执行端内部的短写法（`win-abc`），工具同样接受，但它不带机器信息，跨设备转述时优先用 window_id。",
+            "description": "列出**当前对话**拥有/引用的浏览器窗口（资源注册表）。返回每个窗口的 window_id、owner（第一归属对话）、shared_with（共同引用的其它对话）、url、title、passive（是否站点自己弹出的被动窗口）、active、agent_active。用于了解本对话手上有哪些浏览器窗口，以及哪些是网站自己新开的。\n\n**active 与 agent_active 不是一回事**：active = **用户屏幕上**正在显示的那个窗口；agent_active = **你自己**的当前工作窗口（不带 window_id 的命令落在它上面）。用户可以关掉「跟随 Agent」自己浏览别的页面，这时两者就是不同的窗口——你在后台标签里干活不会打断他，也不必为此把他的视图切回来。\n\n**传窗口身份时用 window_id 这个字段**：形如 `dev-x:win-abc`，前缀标明它长在哪台执行端，所以你拿到就能直接用、不必再查一次是哪台机器；可原样传给任何接受 window_id 参数的工具。返回里的 local_id 是同一个窗口在执行端内部的短写法（`win-abc`），工具同样接受，但它不带机器信息，跨设备转述时优先用 window_id。",
             "parameters": {
                 "type": "object",
                 "properties": {
