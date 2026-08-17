@@ -26,8 +26,16 @@ try:  # pragma: no cover - 取决于部署环境是否装了 orjson
         except ValueError:
             return json.loads(raw)
 
+    def _json_dumps_bytes(obj) -> bytes:
+        return _orjson.dumps(obj)
+
 except ImportError:  # pragma: no cover
     _json_loads = json.loads
+
+    def _json_dumps_bytes(obj) -> bytes:
+        # separators 与 FastAPI JSONResponse 对齐；orjson 的输出本就是这个形状的 UTF-8，
+        # 两条分支字节等价（ensure_ascii=False == orjson 一贯的非 ASCII 直出）。
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 from datetime import datetime, timedelta, timezone
 import uuid
 import time
@@ -9911,22 +9919,43 @@ async def get_conversations(
             except Exception:
                 total = None
         else:
-            # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
-            # 远低于单页上限，但为防御写一个 loop。
-            page_cursor = 1
-            while True:
-                batch = hybrid_store.list_user_conversations(
-                    user_id, page=page_cursor, page_size=500
+            # 全量路径：走窄投影（meta 只带 _project 会读的那几个字段，交给 SQLite 的
+            # json_extract 在 C 层挑）。SELECT * 会把整条 meta_json 搬进来全量 parse，
+            # 而 memory_impressions / usage_runs / attachments 这些大头列表一个都不读。
+            batch = None
+            try:
+                batch = hybrid_store.list_user_conversation_cards(user_id)
+            except Exception:
+                # json_extract 撞上非法 meta_json 会整条查询报错（_row_to_dict 则静默
+                # 降级成空 meta）→ 退回全量路径，宁可慢也不能少返回会话。
+                logger.warning(
+                    "conversation card projection failed for %s; falling back to full rows",
+                    user_id,
+                    exc_info=True,
                 )
-                if not batch:
-                    break
+                batch = None
+            if batch is not None:
                 for raw_conv in batch:
                     item = _project(raw_conv)
                     if item is not None:
                         conversations.append(item)
-                if len(batch) < 500:
-                    break
-                page_cursor += 1
+            else:
+                # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
+                # 远低于单页上限，但为防御写一个 loop。
+                page_cursor = 1
+                while True:
+                    batch = hybrid_store.list_user_conversations(
+                        user_id, page=page_cursor, page_size=500
+                    )
+                    if not batch:
+                        break
+                    for raw_conv in batch:
+                        item = _project(raw_conv)
+                        if item is not None:
+                            conversations.append(item)
+                    if len(batch) < 500:
+                        break
+                    page_cursor += 1
 
         # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）。sql_window 路径 SQLite 已按
         # updated_at DESC 给序（同序，float epoch 与 ISO 字典序单调一致），这里再排一次
@@ -9946,6 +9975,17 @@ async def get_conversations(
         # SQLite 里的旧 True 会永久残留 → 手机端下拉刷新永远看到未读/转圈。用一次批量 MGET 的根 key
         # 值覆盖 SQLite 值（与 inbox SSE 快照 _both_snapshots 同源同判定）。根 key 缺失则保留 SQLite 兜底。
         # 分页时只读当页那几条（否则一页 20 条也要把该用户全部对话的根 blob 拉一遍）。
+        #
+        # 全量时**必须**挨条读，不能拿 SQLite 的值当筛子只回查「SQLite 说真」的那几条：
+        # 两个存储在这两个字段上是**双向**发散的，谁都不是谁的超集。实测（2026-08-17）：
+        #   - SQLite 残留 True、根 key 已清：mark_read 的手术式清除只写根 key
+        #     （GET /api/conversations/{id} 里 root.pop + raw set，刻意不走 save_merged
+        #     以免为一个 flag 全量重写大会话）→ steven 927 条里 63 条；
+        #   - 根 key 说 True、SQLite 压根没这个 key：hyf 5 条 / golden_harness_test 1434 条，
+        #     那些行的 meta_json 连 title/model/message_count 都不全，是 dual-write 之前
+        #     留下的老行。
+        # 按 SQLite 选候选会把第二类的未读徽章直接吃掉，所以这里老老实实全量 MGET；
+        # 省钱靠 only_fields 的字节探针（99% 的 blob 免于 json.loads），不靠少读。
         try:
             _root_pairs = _inbox_snapshot_conv_pairs(
                 user_id,
@@ -9975,17 +10015,25 @@ async def get_conversations(
             _c["has_running_tasks"] = _c["id"] in _run_task_map
 
         if limit is None:
-            return conversations  # 旧契约：裸数组、全量
-        return {
-            "conversations": conversations,
-            "limit": int(limit),
-            "offset": offset,
-            "has_more": has_more,
-            "total": total if total is not None else (offset + len(conversations)),
-        }
+            payload: Any = conversations  # 旧契约：裸数组、全量
+        else:
+            payload = {
+                "conversations": conversations,
+                "limit": int(limit),
+                "offset": offset,
+                "has_more": has_more,
+                "total": total if total is not None else (offset + len(conversations)),
+            }
+        # 不走 FastAPI 默认序列化：jsonable_encoder 递归遍历 + 再 json.dumps 一遍，全量
+        # 900 条实测 60~120ms + 40ms，且都发生在事件循环上（同 GET /conversations/{cid}
+        # 的处理，见那边注释）。payload 本就是纯 JSON 标量/dict/list，直接在**本线程池**
+        # 里 dumps 完带走，连回 loop 再序列化那一跳都省了。
+        return _json_dumps_bytes(payload)
 
-    # SQLite scan + ISO 转换 + 字段拼装 跑线程池
-    return await asyncio.to_thread(_sync_load)
+    # SQLite scan + ISO 转换 + 字段拼装 + 序列化 跑线程池
+    return Response(
+        content=await asyncio.to_thread(_sync_load), media_type="application/json"
+    )
 
 
 @app.get("/api/conversations/inbox/stream")

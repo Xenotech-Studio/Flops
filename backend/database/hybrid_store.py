@@ -223,6 +223,14 @@ def list_user_conversations(
     return conversation_data.list_user_conversations(user_id, page, page_size)
 
 
+def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
+    """Same rows as :func:`list_user_conversations` (newest-first, all pages)
+    but with ``meta`` narrowed to the conversation-list card fields — see
+    ``conversation_data.list_user_conversation_cards``. Raises
+    :class:`sqlite3.Error` on malformed ``meta_json``; callers fall back."""
+    return conversation_data.list_user_conversation_cards(user_id)
+
+
 def list_user_conversations_slice(
     user_id: str, limit: int, offset: int = 0
 ) -> list[dict[str, Any]]:
