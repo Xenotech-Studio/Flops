@@ -258,6 +258,103 @@ def list_user_conversations(
     return [_row_to_dict(r) for r in rows]
 
 
+#: 会话列表卡片真正会读的 meta_json 字段（标量）。列表接口只用得到这几个，
+#: meta_json 里其余的（memory_impressions / usage_runs / attachments /
+#: context_projection_snapshot …）没有任何列表消费方，却占了它 99% 的体积。
+_CARD_META_SCALAR_FIELDS: tuple[str, ...] = (
+    "bound_agent_id",
+    "bound_device_id",
+    "active_device_id",
+    "active_chat_v2_run_id",
+    "chat_v2_unread",
+    "flowtask_project_id",
+    "flowtask_folder_id",
+)
+
+#: 同上，但值是 JSON 对象 —— json_extract 取出来是 JSON **文本**，还得在 Python 里解一次。
+#: 只有这两个字段值得付这笔钱（实测 920 条里合计 ~150KB，且 cowriter_layout 只有 ~190 条有）。
+_CARD_META_OBJECT_FIELDS: tuple[str, ...] = ("cowriter_layout", "client_context")
+
+#: 卡片查询里 json_extract 之前的固定列个数（下面按位取值时的偏移量）。
+_CARD_BASE_COLUMNS = 14
+
+
+def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
+    """:func:`list_user_conversations` 的窄投影版：newest-first 全量，但 ``meta``
+    只带会话列表卡片会读的那几个字段。
+
+    为什么值得单开一个查询：``SELECT *`` 会把整条 ``meta_json`` 搬进 Python 再全量
+    parse，而列表只用得到 ``_CARD_META_*_FIELDS`` 那 9 个。实测某用户 920 条的
+    meta_json 合计 12.1MB（memory_impressions / usage_runs / attachments 占绝大
+    部分），即使用 orjson 也要 ~170ms；交给 SQLite 的 ``json_extract`` 在 C 层挑完
+    只剩 ~60ms，且不再产生 12MB 的 Python 对象 churn（列表接口与流式 run 共享
+    事件循环，这笔 churn 是实打实的 GIL 压力）。
+
+    返回结构与 :func:`_row_to_dict` 一致（``meta`` 子 dict + float 时间戳），
+    下游 ``hybrid_store._flatten_conv_meta`` 可以原样吃。
+
+    注意：``json_extract`` 撞上非法 JSON 会让**整条查询**报错（``_row_to_dict``
+    则是静默降级成空 meta）。调用方应捕获 :class:`sqlite3.Error` 退回全量路径。
+    """
+    _require_nonempty_str(user_id, "user_id")
+    meta_fields = _CARD_META_SCALAR_FIELDS + _CARD_META_OBJECT_FIELDS
+    # 字段名全是本模块里写死的常量，不含外部输入 —— 可以安全拼进 SQL。
+    extracts = ", ".join(f"json_extract(meta_json, '$.{f}')" for f in meta_fields)
+    rows = get_conn().execute(
+        f"""
+        SELECT id, user_id, title, title_ciphertext, encrypted, k_conv_blob,
+               model, message_count, active_context_summary_id,
+               forked_from_conv_id, forked_from_msg_id, lineage_root_id,
+               created_at, updated_at, {extracts}
+        FROM conversations
+        WHERE user_id = ?
+        ORDER BY updated_at DESC
+        """,
+        (user_id,),
+    ).fetchall()
+
+    n_scalar = len(_CARD_META_SCALAR_FIELDS)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        meta: dict[str, Any] = {}
+        for i, f in enumerate(_CARD_META_SCALAR_FIELDS):
+            v = r[_CARD_BASE_COLUMNS + i]
+            # NULL == 字段缺席（json_extract 对不存在的路径也回 NULL），与 legacy blob
+            # "没设过就没有这个 key" 同义。布尔在这里是 0/1，下游一律 bool() 兜。
+            if v is not None:
+                meta[f] = v
+        for j, f in enumerate(_CARD_META_OBJECT_FIELDS):
+            v = r[_CARD_BASE_COLUMNS + n_scalar + j]
+            if v is None:
+                continue
+            try:
+                meta[f] = _loads(v)
+            except ValueError:
+                # 该字段存的不是 JSON 对象（不该发生）→ 当缺席。下游对这两个字段
+                # 都有 isinstance(dict) 守卫，给不出脏值。
+                pass
+        out.append(
+            {
+                "id": r[0],
+                "user_id": r[1],
+                "title": r[2],
+                "title_ciphertext": r[3],
+                "encrypted": bool(r[4]),
+                "k_conv_blob": r[5],
+                "model": r[6],
+                "message_count": int(r[7]),
+                "active_context_summary_id": r[8],
+                "forked_from_conv_id": r[9],
+                "forked_from_msg_id": r[10],
+                "lineage_root_id": r[11],
+                "meta": meta,
+                "created_at": float(r[12]),
+                "updated_at": float(r[13]),
+            }
+        )
+    return out
+
+
 def list_user_conversations_slice(
     user_id: str, limit: int, offset: int = 0
 ) -> list[dict[str, Any]]:
