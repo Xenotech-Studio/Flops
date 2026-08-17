@@ -921,6 +921,19 @@
   }
 }
 
+/* 「后台任务在跑」：静止的蓝色时钟，刻意区别于 .inbox-run-spinner 的转圈。
+   转圈 = agent 正在生成回复；时钟 = agent 没在跑、只是会话名下还挂着后台任务。
+   配色与 FlopsDesktop 的 .conversation-tab-task-icon 一致（亮 #2563eb / 暗 #93c5fd）。 */
+.inbox-bg-task {
+  flex-shrink: 0;
+  display: block;
+  color: #2563eb;
+}
+
+html[data-theme='dark'] .inbox-bg-task {
+  color: #93c5fd;
+}
+
 .inbox-unread-check {
   flex-shrink: 0;
   display: inline-flex;

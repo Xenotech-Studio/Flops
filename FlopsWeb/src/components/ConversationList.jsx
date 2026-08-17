@@ -1668,10 +1668,31 @@ export default function ConversationList({
         >
           {conv.title || '新对话'}
         </div>
-        {/* 「在跑」有两条独立来源：agent 在跑 / 后台任务在跑（bgTaskIdsByConv 里剪过空项，
-            有 key 即有任务在跑）。任一为真都转圈，与 Desktop 的 tab ⏳ 判定一致。 */}
-        {chatV2RunningByConv[conv.id] || bgTaskIdsByConv[conv.id] ? (
+        {/* 优先级 agent 在跑 > 后台任务在跑 > 未读，与 Desktop 的 tab 一致（ChatTab.jsx）。
+            三种状态三个图标：转圈（agent 正在答）/ 时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
+            后台任务不能也用转圈——那会让人以为 agent 在答。
+            bgTaskIdsByConv 里剪过空项，有 key 即有任务在跑。 */}
+        {chatV2RunningByConv[conv.id] ? (
           <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
+        ) : bgTaskIdsByConv[conv.id] ? (
+          /* 与 Desktop .conversation-tab-task-icon 同一个时钟：circle r=9 + 时针分针 */
+          <svg
+            className="inbox-bg-task"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            role="img"
+            aria-label="后台任务运行中"
+          >
+            <title>后台任务运行中</title>
+            <circle cx="12" cy="12" r="9" />
+            <polyline points="12 7 12 12 15 14" />
+          </svg>
         ) : chatV2UnreadByConv[conv.id] ? (
           <span className="inbox-unread-check" title="新回复" aria-label="新回复">
             ✓
