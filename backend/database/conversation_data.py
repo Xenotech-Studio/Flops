@@ -241,6 +241,33 @@ def list_user_conversations(
     return [_row_to_dict(r) for r in rows]
 
 
+def list_user_conversations_slice(
+    user_id: str, limit: int, offset: int = 0
+) -> list[dict[str, Any]]:
+    """Newest-first window of one user's conversations, by explicit limit/offset.
+
+    Same rows and same ordering as ``list_user_conversations``; exists because
+    ``GET /api/conversations`` pages by (limit, offset) rather than page number,
+    and an offset that isn't a multiple of the page size can't be expressed as
+    a page. ``limit`` is clamped to ``_LIST_MAX``.
+    """
+    _require_nonempty_str(user_id, "user_id")
+    if not isinstance(limit, int) or limit <= 0:
+        return []
+    if not isinstance(offset, int) or offset < 0:
+        offset = 0
+    rows = get_conn().execute(
+        """
+        SELECT * FROM conversations
+        WHERE user_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (user_id, min(limit, _LIST_MAX), offset),
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
 def list_all_conversations(page: int = 1, page_size: int = 50) -> list[dict[str, Any]]:
     """Newest-first page across all users — admin / debug surface."""
     limit, offset = _clamp_page(page, page_size)

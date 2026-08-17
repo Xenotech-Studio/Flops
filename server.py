@@ -6762,25 +6762,34 @@ async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, A
 app_state.remote_mic_invite_emitter = _inbox_sse_notify_remote_mic_invite
 
 
-def _inbox_snapshot_conv_pairs(user_id: str) -> List[tuple]:
+def _inbox_snapshot_conv_pairs(
+    user_id: str, only_conv_ids: Optional[List[str]] = None
+) -> List[tuple]:
     """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
 
     取代过去"对每个对话顺序 exists()+get() 两次同步 RTT"的写法——用户对话攒多了
     会在调用线程上打出几百次串行 Redis 往返；这里收敛成一次 MGET。
     注意：本函数仍是同步 Redis，调用方必须在线程池里跑（asyncio.to_thread），
-    不能直接在事件循环上调，否则照样阻塞 loop。"""
+    不能直接在事件循环上调，否则照样阻塞 loop。
+
+    ``only_conv_ids``：限定读这几条（跳过 SMEMBERS 整表）。会话列表分页时只需要当页
+    那 20 条的 running/unread，没必要把该用户全部对话的根 blob（每条 1~12KB，攒到
+    900 条就是几 MB + 同样规模的 json.loads）都拉一遍。inbox SSE 快照仍传 None 走全量。"""
     pairs: List[tuple] = []
     if not redis_client_user:
         return pairs
-    conversations_key = f"conversations:{user_id}"
-    try:
-        conversation_ids = redis_client_user.smembers(conversations_key)
-    except Exception:
-        return pairs
-    conv_ids = [
-        (raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
-        for raw in (conversation_ids or [])
-    ]
+    if only_conv_ids is not None:
+        conv_ids = [str(c) for c in only_conv_ids if c]
+    else:
+        conversations_key = f"conversations:{user_id}"
+        try:
+            conversation_ids = redis_client_user.smembers(conversations_key)
+        except Exception:
+            return pairs
+        conv_ids = [
+            (raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+            for raw in (conversation_ids or [])
+        ]
     if not conv_ids:
         return pairs
     keys = [f"conversation:{user_id}:{cid}" for cid in conv_ids]
@@ -9722,8 +9731,36 @@ async def get_conversations(
             "传具体 id=仅返回该文件夹下的会话。"
         ),
     ),
+    limit: Optional[int] = Query(
+        default=None,
+        ge=1,
+        # 上限 200 而非 DAO 的 _LIST_MAX(500)：sql_window 路径要多取 1 条判 has_more，
+        # 贴着 DAO 上限传会被 clamp 掉那一条、has_more 恒 False。
+        le=200,
+        description=(
+            "分页页大小（上限 200）。省略=返回全量（旧行为，Web/Desktop 侧栏靠它做"
+            "「服务端列表即权威」的删除对账）；传值=只返回 updated_at DESC 排序后的一页。"
+        ),
+    ),
+    offset: int = Query(
+        default=0,
+        ge=0,
+        description="分页起点（跳过多少条）。仅在传了 limit 时有意义。",
+    ),
 ):
-    """获取用户的所有对话列表（HybridStore：SQLite 为源，Redis 缓存兜底）。"""
+    """获取用户的对话列表（HybridStore：SQLite 为源，Redis 缓存兜底）。
+
+    两种返回形态，按是否传 ``limit`` 分流——这样老客户端（不传 limit）拿到的东西一个字节
+    都没变：
+
+    - 不传 ``limit``：裸数组 ``[conv, ...]``，全量。
+    - 传 ``limit``：``{"conversations": [...], "limit", "offset", "has_more", "total"}``。
+
+    分页永远切在 ``updated_at DESC`` 排序之后（无过滤时直接下推 SQLite 的
+    ``ORDER BY updated_at DESC LIMIT ? OFFSET ?``，与这里 Python 侧的 ISO 字典序同序），
+    所以翻页稳定不重不漏。注意 offset 分页的固有语义：翻页途中若有会话被更新而上浮，
+    可能跨页重复/漏掉一条——客户端按 id 去重即可（FlopsMobile ConversationContext 已做）。
+    """
     # 解析过滤参数：None = 不过滤；"" / "null" = 未归项目；其它 = 指定项目 id
     filter_mode: Optional[str] = None  # None / "unassigned" / "project"
     filter_project_id: Optional[str] = None
@@ -9745,80 +9782,124 @@ async def get_conversations(
             folder_filter_mode = "folder"
             folder_filter_id = s
 
-    def _sync_load() -> List[Dict[str, Any]]:
-        # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
-        # 远低于单页上限，但为防御写一个 loop。
+    has_filter = filter_mode is not None or folder_filter_mode is not None
+    # flowtask_project_id / flowtask_folder_id 都住在 meta_json 里（不是 promoted 列），
+    # 过滤只能在 Python 侧做 → 带过滤时仍得全扫再切片；无过滤时把 LIMIT/OFFSET 下推 SQLite。
+    sql_window = limit is not None and not has_filter
+
+    def _project(raw_conv: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """SQLite 行 → 列表项。被过滤掉返回 None。"""
+        # 把 SQLite shape (meta 子 dict) 摊平回 legacy flat shape + ISO 时间戳
+        conv_data = _flatten_conv_meta_for_api(raw_conv)
+        ftpid = conv_data.get("flowtask_project_id")
+        ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
+        ftfid = conv_data.get("flowtask_folder_id")
+        ftfid_norm = str(ftfid).strip() if isinstance(ftfid, str) and ftfid.strip() else None
+        if filter_mode == "unassigned" and ftpid_norm is not None:
+            return None
+        if filter_mode == "project" and ftpid_norm != filter_project_id:
+            return None
+        if folder_filter_mode == "unassigned" and ftfid_norm is not None:
+            return None
+        if folder_filter_mode == "folder" and ftfid_norm != folder_filter_id:
+            return None
+        # 只返回对话基本信息，不包括完整消息列表
+        _cl = conv_data.get("cowriter_layout")
+        _cc_slim = _slim_client_context_for_conversation_list(conv_data.get("client_context"))
+        return {
+            "id": conv_data["id"],
+            "user_id": conv_data["user_id"],
+            "title": conv_data.get("title") or "新对话",
+            # 客户端列表本地解密 title 用：encrypted flag + title_ciphertext + k_conv_blob
+            # 三件套缺一不可，否则 ConversationList.jsx _decryptConvListTitles 直接跳过、
+            # title 留 sentinel [encrypted title]
+            "encrypted": bool(conv_data.get("encrypted")),
+            "title_ciphertext": conv_data.get("title_ciphertext"),
+            "k_conv_blob": conv_data.get("k_conv_blob"),
+            "created_at": conv_data.get("created_at"),
+            "updated_at": conv_data.get("updated_at"),
+            # message_count 直接来自 SQLite 列（dual-write 维护中），
+            # 避免每条 conv 多一次 Redis LLEN 往返
+            "message_count": int(conv_data.get("message_count") or 0),
+            "bound_agent_id": conv_data.get("bound_agent_id"),
+            "bound_device_id": conv_data.get("bound_device_id"),
+            "active_device_id": conv_data.get("active_device_id"),
+            # 注：memory_impressions 曾在这里透传（截尾 12 段），占整个列表响应 ~56% 体积，
+            # 而 Web/Desktop 的「会话信息」弹窗读的是 GET /api/conversations/{id} 那份、
+            # 手机端根本不读 —— 列表里没有任何消费方，已下线。需要就走单会话接口。
+            # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）。
+            # 用活性判定而非「指针非空」：陈旧/已结束的 run_id 不再误报 running。
+            "chat_v2_running": _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")),
+            # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
+            "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
+            # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
+            "cowriter_layout": _cl if isinstance(_cl, dict) else None,
+            "client_context": _cc_slim,
+            # FlowTask 项目归属（侧栏分组用）；未归属为 null
+            "flowtask_project_id": ftpid_norm,
+            # 项目内文件夹归属（Flops 自有，不与 FlowTask 同步）；未归属为 null
+            "flowtask_folder_id": ftfid_norm,
+        }
+
+    def _sync_load() -> Any:
         conversations: List[Dict[str, Any]] = []
-        page_cursor = 1
-        while True:
-            batch = hybrid_store.list_user_conversations(
-                user_id, page=page_cursor, page_size=500
+        has_more = False
+        total: Optional[int] = None
+
+        if sql_window:
+            # 多取 1 条只为判 has_more，不进响应
+            batch = hybrid_store.list_user_conversations_slice(
+                user_id, int(limit) + 1, offset
             )
-            if not batch:
-                break
-            for raw_conv in batch:
-                # 把 SQLite shape (meta 子 dict) 摊平回 legacy flat shape + ISO 时间戳
-                conv_data = _flatten_conv_meta_for_api(raw_conv)
-                ftpid = conv_data.get("flowtask_project_id")
-                ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
-                ftfid = conv_data.get("flowtask_folder_id")
-                ftfid_norm = str(ftfid).strip() if isinstance(ftfid, str) and ftfid.strip() else None
-                if filter_mode == "unassigned" and ftpid_norm is not None:
-                    continue
-                if filter_mode == "project" and ftpid_norm != filter_project_id:
-                    continue
-                if folder_filter_mode == "unassigned" and ftfid_norm is not None:
-                    continue
-                if folder_filter_mode == "folder" and ftfid_norm != folder_filter_id:
-                    continue
-                # 只返回对话基本信息，不包括完整消息列表
-                _mi = conv_data.get("memory_impressions")
-                if isinstance(_mi, list) and len(_mi) > 12:
-                    _mi = _mi[-12:]
-                _cl = conv_data.get("cowriter_layout")
-                _cc_slim = _slim_client_context_for_conversation_list(conv_data.get("client_context"))
-                conversations.append({
-                    "id": conv_data["id"],
-                    "user_id": conv_data["user_id"],
-                    "title": conv_data.get("title") or "新对话",
-                    # 客户端列表本地解密 title 用：encrypted flag + title_ciphertext + k_conv_blob
-                    # 三件套缺一不可，否则 ConversationList.jsx _decryptConvListTitles 直接跳过、
-                    # title 留 sentinel [encrypted title]
-                    "encrypted": bool(conv_data.get("encrypted")),
-                    "title_ciphertext": conv_data.get("title_ciphertext"),
-                    "k_conv_blob": conv_data.get("k_conv_blob"),
-                    "created_at": conv_data.get("created_at"),
-                    "updated_at": conv_data.get("updated_at"),
-                    # message_count 直接来自 SQLite 列（dual-write 维护中），
-                    # 避免每条 conv 多一次 Redis LLEN 往返
-                    "message_count": int(conv_data.get("message_count") or 0),
-                    "bound_agent_id": conv_data.get("bound_agent_id"),
-                    "bound_device_id": conv_data.get("bound_device_id"),
-                    "active_device_id": conv_data.get("active_device_id"),
-                    "memory_impressions": _mi if isinstance(_mi, list) else conv_data.get("memory_impressions"),
-                    # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）。
-                    # 用活性判定而非「指针非空」：陈旧/已结束的 run_id 不再误报 running。
-                    "chat_v2_running": _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")),
-                    # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
-                    "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
-                    # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
-                    "cowriter_layout": _cl if isinstance(_cl, dict) else None,
-                    "client_context": _cc_slim,
-                    # FlowTask 项目归属（侧栏分组用）；未归属为 null
-                    "flowtask_project_id": ftpid_norm,
-                    # 项目内文件夹归属（Flops 自有，不与 FlowTask 同步）；未归属为 null
-                    "flowtask_folder_id": ftfid_norm,
-                })
-            if len(batch) < 500:
-                break
-            page_cursor += 1
+            has_more = len(batch) > int(limit)
+            for raw_conv in batch[: int(limit)]:
+                item = _project(raw_conv)
+                if item is not None:
+                    conversations.append(item)
+            try:
+                total = hybrid_store.count_user_conversations(user_id)
+            except Exception:
+                total = None
+        else:
+            # HybridStore: SQLite-indexed via user_id；内部分页累积。845/18 个用户的 conv 数
+            # 远低于单页上限，但为防御写一个 loop。
+            page_cursor = 1
+            while True:
+                batch = hybrid_store.list_user_conversations(
+                    user_id, page=page_cursor, page_size=500
+                )
+                if not batch:
+                    break
+                for raw_conv in batch:
+                    item = _project(raw_conv)
+                    if item is not None:
+                        conversations.append(item)
+                if len(batch) < 500:
+                    break
+                page_cursor += 1
+
+        # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）。sql_window 路径 SQLite 已按
+        # updated_at DESC 给序（同序，float epoch 与 ISO 字典序单调一致），这里再排一次
+        # 只为两条路径出同一份契约。
+        conversations.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+
+        if limit is not None and not sql_window:
+            # 带过滤：只能排完序再切窗（切在排序之后，翻页才稳定）
+            total = len(conversations)
+            has_more = offset + int(limit) < total
+            conversations = conversations[offset : offset + int(limit)]
+
+        _page_ids = [c["id"] for c in conversations]
 
         # chat_v2_unread / chat_v2_running（active_chat_v2_run_id）的权威源是 Redis legacy 根 key：
         # Desktop mark_read 清的是根 key，而上面这批字段是从 SQLite meta_json 读的，两处不同源，
         # SQLite 里的旧 True 会永久残留 → 手机端下拉刷新永远看到未读/转圈。用一次批量 MGET 的根 key
         # 值覆盖 SQLite 值（与 inbox SSE 快照 _both_snapshots 同源同判定）。根 key 缺失则保留 SQLite 兜底。
+        # 分页时只读当页那几条（否则一页 20 条也要把该用户全部对话的根 blob 拉一遍）。
         try:
-            _root_pairs = _inbox_snapshot_conv_pairs(user_id)
+            _root_pairs = _inbox_snapshot_conv_pairs(
+                user_id, only_conv_ids=_page_ids if limit is not None else None
+            )
         except Exception:
             _root_pairs = []
         _root_by_cid = {cid: cd for cid, cd in _root_pairs if isinstance(cd, dict)}
@@ -9829,19 +9910,26 @@ async def get_conversations(
             _c["chat_v2_running"] = _chat_v2_run_is_live(_rd.get("active_chat_v2_run_id"))
             _c["chat_v2_unread"] = bool(_rd.get("chat_v2_unread"))
 
-        # 按更新时间倒序排序（ISO 字符串字典序 == 时间序）
-        conversations.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
         # has_running_tasks：会话是否有运行中的后台任务（单次 SMEMBERS pipeline，避免每会话一次 RTT）。
         # 与 chat_v2_running 正交——后者是 agent 在跑，本字段是「agent 未跑但后台任务在跑」。
         try:
             _run_task_map = running_bg_task_ids_by_conversation(
-                redis_client_user, user_id, [c["id"] for c in conversations]
+                redis_client_user, user_id, _page_ids
             )
         except Exception:
             _run_task_map = {}
         for _c in conversations:
             _c["has_running_tasks"] = _c["id"] in _run_task_map
-        return conversations
+
+        if limit is None:
+            return conversations  # 旧契约：裸数组、全量
+        return {
+            "conversations": conversations,
+            "limit": int(limit),
+            "offset": offset,
+            "has_more": has_more,
+            "total": total if total is not None else (offset + len(conversations)),
+        }
 
     # SQLite scan + ISO 转换 + 字段拼装 跑线程池
     return await asyncio.to_thread(_sync_load)
