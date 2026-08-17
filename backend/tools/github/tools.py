@@ -1,11 +1,13 @@
 """GitHub 工具实现（少而精）：
 
-- ``github_repo``：只读（列仓库 / 读仓库信息 / 读文件 / 列目录 / 列分支 / 搜代码）
+- ``github_repo``：仓库读 + 建仓（列仓库 / 读仓库信息 / 读文件 / 列目录 / 列分支 / 搜代码 + create_repo）
 - ``github_issue``：issue 读 + 写（list/get + create/comment/close/reopen）
 - ``github_pr``：PR 读 + 写（list/get + create/comment/merge）
+- ``github_ssh_key``：账号级 SSH 公钥管理（list + add/delete）——账号级资产，比仓库操作更敏感
 
-写动作（create/comment/close/reopen/merge）**硬门禁**：须显式 ``confirm=true`` 才执行；
-否则回 needs_confirmation，引导 agent 先经 ask_user_question 取得用户同意（见 meta 系统说明）。
+写动作（create/comment/close/reopen/merge/create_repo/add/delete）**硬门禁**：须显式
+``confirm=true`` 才执行；否则回 needs_confirmation，引导 agent 先经 ask_user_question 取得
+用户同意（见 meta 系统说明）。
 
 token 由服务端 ``_u_github_*`` 适配器按 ``ToolContext.user_id`` 取，逐 handler 传入；
 handler 不接触 user_id，严格 per-user 由适配器保证。
@@ -150,6 +152,32 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
                  "path": it.get("path"), "html_url": it.get("html_url")}
                 for it in (d.get("items") or []) if isinstance(it, dict)]
         return _ok({"total_count": d.get("total_count"), "results": hits})
+
+    # ── 写动作：建仓（confirm 硬门禁）──
+    if action == "create_repo":
+        repo_name = str(args.get("name") or "").strip()
+        org = str(args.get("org") or "").strip()
+        private = bool(args.get("private", True))  # 默认私有，避免误建公开仓
+        if args.get("confirm") is not True:
+            tgt = f"{org + '/' if org else '个人账号 / '}{repo_name or '(未命名)'}（{'私有' if private else '公开'}）"
+            return _needs_confirmation("github_repo", "create_repo", tgt)
+        if not repo_name:
+            return _err("create_repo 需要 name")
+        body = {"name": repo_name, "private": private, "description": str(args.get("description") or "")}
+        path = f"/orgs/{org}/repos" if org else "/user/repos"
+        resp = await github_request(token, "POST", path, json_body=body)
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data") or {}
+        return _ok({
+            "created": True,
+            "full_name": d.get("full_name"),
+            "private": d.get("private"),
+            "html_url": d.get("html_url"),
+            "ssh_url": d.get("ssh_url"),
+            "clone_url": d.get("clone_url"),
+            "default_branch": d.get("default_branch"),
+        })
 
     return _err(f"github_repo 未知 action: {action}")
 
@@ -299,26 +327,102 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
     return _err(f"github_pr 未知 action: {action}")
 
 
+# ── github_ssh_key（账号级 SSH 公钥；list 读 + add/delete 写）──────────────
+async def github_ssh_key_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(args.get("action") or "").strip()
+
+    if action == "list":
+        resp = await github_request(token, "GET", "/user/keys", params={"per_page": 100})
+        if (e := _from_resp(resp)):
+            return e
+        keys = [
+            {"id": k.get("id"), "title": k.get("title"), "key": k.get("key")}
+            for k in (resp.get("data") or []) if isinstance(k, dict)
+        ]
+        return _ok({"keys": keys, "count": len(keys)})
+
+    # ── 写动作：confirm 硬门禁（delete 尤其不可逆）──
+    if action in ("add", "delete"):
+        if args.get("confirm") is not True:
+            tgt = (
+                f"添加公钥「{args.get('title') or '(无标题)'}」"
+                if action == "add"
+                else f"删除公钥 id={args.get('id')}（不可逆）"
+            )
+            return _needs_confirmation("github_ssh_key", action, tgt)
+        if action == "add":
+            title = str(args.get("title") or "").strip()
+            key = str(args.get("key") or "").strip()
+            if not (title and key):
+                return _err("add 需要 title 和 key（SSH 公钥内容，形如 'ssh-ed25519 AAAA...'）")
+            resp = await github_request(token, "POST", "/user/keys", json_body={"title": title, "key": key})
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"added": True, "id": d.get("id"), "title": d.get("title")})
+        # delete
+        kid = args.get("id")
+        if kid is None:
+            return _err("delete 需要 id（可先用 action=list 查 id）")
+        resp = await github_request(token, "DELETE", f"/user/keys/{int(kid)}")
+        if (e := _from_resp(resp)):
+            return e
+        return _ok({"deleted": True, "id": int(kid)})
+
+    return _err(f"github_ssh_key 未知 action: {action}")
+
+
 # ── LiteLLM 工具 schema ─────────────────────────────────────────────────
 TOOL_GITHUB_REPO = {
     "type": "function",
     "function": {
         "name": "github_repo",
         "description": (
-            "GitHub 仓库只读工具：列出你有权访问的仓库、读仓库信息、读文件内容、列目录、"
-            "列分支、按关键字搜代码。所有仓库参数用 'owner/name' 形式。"
+            "GitHub 仓库工具：list_repos/get_repo/get_file/list_dir/list_branches/search_code 为只读；"
+            "create_repo 为写操作（新建仓库），**必须先经用户确认**（先用 ask_user_question 说明动作"
+            "取得同意，再带 confirm=true 调用）。除建仓外的仓库参数用 'owner/name' 形式。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string",
                            "enum": ["list_repos", "get_repo", "get_file", "list_dir",
-                                    "list_branches", "search_code"]},
-                "repo": {"type": "string", "description": "'owner/name'（除 list_repos/search_code 外必填）"},
+                                    "list_branches", "search_code", "create_repo"]},
+                "repo": {"type": "string", "description": "'owner/name'（get_repo/get_file/list_dir/list_branches 必填）"},
                 "path": {"type": "string", "description": "文件或目录路径（get_file/list_dir 用）"},
                 "ref": {"type": "string", "description": "分支名或 commit SHA（可选，默认默认分支）"},
                 "query": {"type": "string", "description": "search_code 的查询串（可含 repo: 限定符）"},
                 "per_page": {"type": "integer", "description": "分页大小（可选）"},
+                "name": {"type": "string", "description": "create_repo：新仓库名（不含 owner）"},
+                "org": {"type": "string", "description": "create_repo：建到该组织下（如 Kiri-Innovation）；不传则建到个人账号"},
+                "private": {"type": "boolean", "description": "create_repo：是否私有，默认 true（私有）"},
+                "description": {"type": "string", "description": "create_repo：仓库描述（可选）"},
+                "confirm": {"type": "boolean",
+                            "description": "写操作（create_repo）确认位。用户明确同意后才传 true；缺省视为未确认。"},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+TOOL_GITHUB_SSH_KEY = {
+    "type": "function",
+    "function": {
+        "name": "github_ssh_key",
+        "description": (
+            "管理你 GitHub 账号级 SSH 公钥：list 为只读；add/delete 为写操作，**必须先经用户确认**"
+            "（先用 ask_user_question 说明动作取得同意，再带 confirm=true 调用）。"
+            "这是账号级资产（影响该账号所有仓库的 SSH 访问）；delete 不可逆，尤其要确认。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "delete"]},
+                "title": {"type": "string", "description": "add：公钥标题（便于识别，如设备名）"},
+                "key": {"type": "string", "description": "add：SSH 公钥内容（形如 'ssh-ed25519 AAAA...'，公钥非私钥）"},
+                "id": {"type": "integer", "description": "delete：公钥 id（可先 action=list 查）"},
+                "confirm": {"type": "boolean",
+                            "description": "写操作（add/delete）确认位。用户明确同意后才传 true；缺省视为未确认。"},
             },
             "required": ["action"],
         },
@@ -390,7 +494,9 @@ __all__ = [
     "github_repo_handler",
     "github_issue_handler",
     "github_pr_handler",
+    "github_ssh_key_handler",
     "TOOL_GITHUB_REPO",
     "TOOL_GITHUB_ISSUE",
     "TOOL_GITHUB_PR",
+    "TOOL_GITHUB_SSH_KEY",
 ]
