@@ -1705,19 +1705,51 @@ async def _execute_via_executor(
                     "cwd": str(args.get("cwd") or "").strip(),
                     "matched_rules": _srv_matched,
                 }
-        # agent 自建终端的写入审核：local_terminal_send 对**用户自己开的**终端一贯不审
-        #（他在场、屏幕上实时可见），但 local_terminal_open 让 agent 能自己造通道、且无头环境
-        # 里没人在看 —— 那一类必须补回一次敏感扫描，否则等于多一条绕过 local_exec_command
-        # 审核的任意命令执行路径。判据只看「这个 term 是不是 agent 开的」（Redis 标记）。
-        if function_name == "local_terminal_send" and not bool(args.get("__double_check_approved")):
+        if function_name == "local_terminal_send":
+            # keys（具名控制键）在服务端就地拼进 data —— 执行端只认一个字符串，零改动。
+            # 这条通道存在的理由见 tools.agent_terminal 模块头：JSON 没有 \x 转义，让模型
+            # 在 data 里写 \x03 是个假指引，keys 让它根本不必转义。
             _term_id = str(args.get("term_id") or "").strip()
-            _term_data = str(args.get("data") or "")
-            if _term_data and _agent_terminal.is_agent_terminal(
-                redis_client_user, user_id, active_device_id, _term_id
+            _unknown_keys = _agent_terminal.unknown_terminal_keys(args.get("keys"))
+            if _unknown_keys:
+                return {
+                    "ok": False,
+                    "success": False,
+                    "term_id": _term_id,
+                    "error": f"未知的按键名：{_unknown_keys}",
+                    "blocked_reason": "unknown_terminal_key",
+                    "supported_keys": sorted(_agent_terminal.TERMINAL_KEYS),
+                }
+            _term_data = _agent_terminal.combine_terminal_send_args(args.get("data"), args.get("keys"))
+            if not _term_data:
+                return {
+                    "ok": False,
+                    "success": False,
+                    "term_id": _term_id,
+                    "error": "data 与 keys 至少要给一个（要按 Ctrl+C 用 keys=[\"ctrl_c\"]）",
+                    "blocked_reason": "empty_terminal_input",
+                }
+            # 字面量护栏：整条输入全是 \x03 / \u0003 这类转义样式的字面文本 → 拒写并指路 keys。
+            # 不受 __double_check_approved 影响：这是编码错误，不是「危不危险」的问题。
+            if _agent_terminal.is_escape_literal_only(_term_data) and (
+                "\\x" in _term_data or "\\u" in _term_data
             ):
-                _term_matched = _agent_terminal.scan_terminal_input(_term_data)
-                if _term_matched:
-                    return _agent_terminal.build_terminal_send_review(_term_data, _term_matched)
+                return _agent_terminal.escape_literal_refusal(_term_data)
+            # agent 自建终端的写入审核：local_terminal_send 对**用户自己开的**终端一贯不审
+            #（他在场、屏幕上实时可见），但 local_terminal_open 让 agent 能自己造通道、且无头环境
+            # 里没人在看 —— 那一类必须补回一次敏感扫描，否则等于多一条绕过 local_exec_command
+            # 审核的任意命令执行路径。判据只看「这个 term 是不是 agent 开的」（Redis 标记）。
+            # 扫的是**拼接后**的串：keys 拼进来的控制字符不是单词字符，不影响规则里的 \b 边界。
+            if not bool(args.get("__double_check_approved")):
+                if _agent_terminal.is_agent_terminal(
+                    redis_client_user, user_id, active_device_id, _term_id
+                ):
+                    _term_matched = _agent_terminal.scan_terminal_input(_term_data)
+                    if _term_matched:
+                        return _agent_terminal.build_terminal_send_review(_term_data, _term_matched)
+            # 下发给执行端的永远是拼好的字符串；keys 不透传（执行端不认这个字段）。
+            args = {k: v for k, v in args.items() if k != "keys"}
+            args["data"] = _term_data
         if stream_sink and function_name == "local_exec_command":
             try:
                 stream_sink(

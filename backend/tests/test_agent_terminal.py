@@ -1,6 +1,7 @@
-"""agent 自建终端的两件服务端事：Cocoder 投影，与写入前的敏感扫描门。
+"""agent 终端的三件服务端事：keys 按键编码 + 字面量护栏、Cocoder 投影、写入前的敏感扫描门。
 
-两条都属于「不出错时看不见、出错时很难看」的链路：
+都属于「不出错时看不见、出错时很难看」的链路：
+- keys 拼错顺序/漏拼 → 往用户正在用的 shell 里敲错东西。这里连**拼接顺序**一起钉死。
 - 投影发错形态（单模式 delta 而非整桶）→ 客户端会把用户的目录树收起、预览 tab 清掉，
   而且随后被客户端自己的整桶 persist 固化。所以这里死盯**帧的形态**。
 - 扫描门错判成「用户终端」→ agent 自己造的通道上可以敲任意命令而不过审核；错判成
@@ -22,12 +23,17 @@ os.environ.setdefault("FLOPS_SQLITE_PATH", os.path.join(tempfile.gettempdir(), "
 
 from llm_system.cocoder_layout import apply_cocoder_layout_after_terminal_open as apply_open  # noqa: E402
 from tools.agent_terminal import (  # noqa: E402
+    TERMINAL_KEYS,
     agent_terminal_key,
     build_terminal_send_review,
+    combine_terminal_send_args,
+    escape_literal_refusal,
     forget_agent_terminal,
     is_agent_terminal,
+    is_escape_literal_only,
     mark_agent_terminal,
     scan_terminal_input,
+    unknown_terminal_keys,
 )
 
 DEV = "dev_abc"
@@ -72,6 +78,126 @@ def apply(conv, *, args=None, result=None):
     return apply_open(
         conv, "conv1", "local_terminal_open", args or {}, result or OPEN_OK, user_id="", redis_client=None
     )
+
+
+CTRL_C = chr(3)
+BACKSLASH = chr(92)
+
+
+# ── keys 按键编码 ─────────────────────────────────────────────────────────────
+
+def test_ctrl_c_becomes_one_real_byte():
+    """这是整个改动的起点：keys 出来的必须是 1 字节 0x03，而不是任何字面文本。"""
+    out = combine_terminal_send_args(None, ["ctrl_c"])
+    assert out == CTRL_C
+    assert len(out) == 1 and out.encode("utf-8") == b"\x03"
+    print("test_ctrl_c_becomes_one_real_byte OK")
+
+
+def test_key_bytes_match_what_xterm_sends():
+    """与用户自己按键时走的字节保持一致（两条路进同一个 PTY，不该有两套编码）。"""
+    assert TERMINAL_KEYS["ctrl_d"] == chr(4)
+    assert TERMINAL_KEYS["ctrl_z"] == chr(26)
+    assert TERMINAL_KEYS["esc"] == chr(27)
+    assert TERMINAL_KEYS["tab"] == "\t"
+    assert TERMINAL_KEYS["enter"] == "\r", "终端里回车是 CR 不是 LF"
+    assert TERMINAL_KEYS["backspace"] == chr(127), "xterm 送 DEL(0x7f) 而不是 BS(0x08)"
+    assert TERMINAL_KEYS["up"] == chr(27) + "[A"
+    assert TERMINAL_KEYS["f1"] == chr(27) + "OP", "F1~F4 是 SS3"
+    assert TERMINAL_KEYS["f5"] == chr(27) + "[15~", "F5 起是 CSI"
+    print("test_key_bytes_match_what_xterm_sends OK")
+
+
+def test_data_comes_before_keys():
+    """拼接顺序：`输入文本 → 按键` 才是真实用法（敲完再回车 / 敲一半再 Tab 补全）。"""
+    assert combine_terminal_send_args("git status", ["enter"]) == "git status\r"
+    assert combine_terminal_send_args("cd /usr/lo", ["tab"]) == "cd /usr/lo\t"
+    print("test_data_comes_before_keys OK")
+
+
+def test_multiple_keys_are_sent_in_order():
+    assert combine_terminal_send_args("", ["esc", "enter"]) == chr(27) + "\r"
+    print("test_multiple_keys_are_sent_in_order OK")
+
+
+def test_data_only_and_empty_cases():
+    assert combine_terminal_send_args("ls\n", None) == "ls\n"
+    assert combine_terminal_send_args(None, None) == ""
+    assert combine_terminal_send_args("", []) == ""
+    print("test_data_only_and_empty_cases OK")
+
+
+def test_keys_accepts_a_bare_string_and_odd_casing():
+    """模型偶尔会传字符串而不是数组、或大写 —— 认了比报错更有用。"""
+    assert combine_terminal_send_args(None, "ctrl_c") == CTRL_C
+    assert combine_terminal_send_args(None, [" Ctrl_C "]) == CTRL_C
+    print("test_keys_accepts_a_bare_string_and_odd_casing OK")
+
+
+def test_unknown_keys_are_reported_not_silently_dropped():
+    """静默忽略等于静默漏按 —— 模型以为打断了，其实什么都没发生。"""
+    assert unknown_terminal_keys(["ctrl_c", "ctrl_q", "meta_x"]) == ["ctrl_q", "meta_x"]
+    assert unknown_terminal_keys(["ctrl_c"]) == []
+    assert unknown_terminal_keys(None) == []
+    print("test_unknown_keys_are_reported_not_silently_dropped OK")
+
+
+def test_schema_enum_and_key_table_stay_in_sync():
+    """两边任意一侧单独加键都会出事：schema 多了 → 模型按了个服务端不认的键当场报错；
+    表里多了 → 模型压根不知道有这个键。"""
+    from tools.tool_defs import LOCAL_EXECUTOR_TOOLS
+
+    fn = [t for t in LOCAL_EXECUTOR_TOOLS if t["function"]["name"] == "local_terminal_send"][0]["function"]
+    enum = fn["parameters"]["properties"]["keys"]["items"]["enum"]
+    assert sorted(enum) == sorted(TERMINAL_KEYS), "keys 枚举与 TERMINAL_KEYS 必须一一对应"
+    assert fn["parameters"]["required"] == ["term_id"], "data 不再必填（可以只发 keys）"
+    print("test_schema_enum_and_key_table_stay_in_sync OK")
+
+
+def test_control_chars_do_not_break_the_sensitive_scan():
+    """keys 拼进来的控制字符不是单词字符，规则里的 \\b 边界照常成立。"""
+    combined = combine_terminal_send_args("rm -rf build\n", ["ctrl_c"])
+    assert [r["id"] for r in scan_terminal_input(combined)] == ["rm_delete"]
+    assert scan_terminal_input(combine_terminal_send_args(None, ["ctrl_c"])) == []
+    print("test_control_chars_do_not_break_the_sensitive_scan OK")
+
+
+# ── 字面量护栏 ────────────────────────────────────────────────────────────────
+
+def test_escape_literal_is_detected():
+    """用户实测到的两种坏形态：字面 \\x03（上游修成 03）与字面 \\u0003（6 个字符）。"""
+    assert is_escape_literal_only(BACKSLASH + "x03") is True
+    assert is_escape_literal_only(BACKSLASH + "u0003") is True
+    assert is_escape_literal_only("  " + BACKSLASH + "x03  ") is True, "去空白后再判"
+    assert is_escape_literal_only(BACKSLASH + "x03" + BACKSLASH + "x04") is True
+    print("test_escape_literal_is_detected OK")
+
+
+def test_legit_commands_containing_escapes_are_not_blocked():
+    """只认整体匹配：误伤 printf/sed 这类合法命令等于随机拒绝服务。"""
+    assert is_escape_literal_only("printf '" + BACKSLASH + "x41'") is False
+    assert is_escape_literal_only("sed 's/" + BACKSLASH + "r//' f.txt") is False
+    assert is_escape_literal_only("echo hi") is False
+    assert is_escape_literal_only("") is False
+    assert is_escape_literal_only(CTRL_C) is False, "真控制字符当然放行"
+    print("test_legit_commands_containing_escapes_are_not_blocked OK")
+
+
+def test_refusal_points_at_the_keys_parameter():
+    """报错要能让模型当场改对，而不是只说「你错了」。"""
+    r = escape_literal_refusal(BACKSLASH + "x03")
+    assert r["ok"] is False
+    assert r["blocked_reason"] == "escape_literal_not_control_char"
+    assert "keys" in r["policy_hint"] and "ctrl_c" in r["policy_hint"]
+    assert "ctrl_c" in r["supported_keys"]
+    print("test_refusal_points_at_the_keys_parameter OK")
+
+
+def test_keys_path_never_trips_the_guard():
+    """走 keys 拼出来的是真控制字符，护栏不该拦它。"""
+    combined = combine_terminal_send_args(None, ["ctrl_c"])
+    assert is_escape_literal_only(combined) is False
+    print("test_keys_path_never_trips_the_guard OK")
 
 
 # ── 投影：帧的形态 ─────────────────────────────────────────────────────────────
