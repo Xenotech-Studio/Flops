@@ -36,9 +36,11 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from tools.sensitive_review import _scan_sensitive_local_exec_command
 
@@ -91,47 +93,232 @@ _ESCAPE_LITERAL_ONLY_RE = re.compile(r"^(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\
 AGENT_TERMINAL_TTL_SECONDS = 7 * 24 * 3600
 
 _KEY_PREFIX = "agent_terminal:"
+_CONV_INDEX_PREFIX = "agent_terminals:"
 
 
 def agent_terminal_key(user_id: str, device_id: str, term_id: str) -> str:
     return f"{_KEY_PREFIX}{user_id}:{device_id}:{term_id}"
 
 
+def agent_terminal_conv_index_key(user_id: str, conversation_id: str) -> str:
+    """按对话的倒排索引：``agent_terminals:{uid}:{cid}`` → set of ``{device_id}:{term_id}``。
+
+    存在的理由是**归属**：执行端的 session 表不知道自己属于哪个对话（``term_open`` / 工具调用
+    都没往里存），布局桶里那份归属信息又会随「关闭工作区」被整桶 pop 掉。于是「这个对话现在
+    还有哪些 agent 终端活着」在服务端本来无从回答 —— 补同步（打开工作区时把还活着的终端接回
+    UI）就无从谈起。这条索引就是那份缺失的归属。
+    """
+    return f"{_CONV_INDEX_PREFIX}{user_id}:{conversation_id}"
+
+
+def agent_terminal_member(device_id: str, term_id: str) -> str:
+    """索引成员编码。device_id 不含冒号（与 root id / term key 同款约定），按首个冒号切回。"""
+    return f"{device_id}:{term_id}"
+
+
+def parse_agent_terminal_member(raw: Any) -> Optional[Tuple[str, str]]:
+    s = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    i = s.find(":")
+    if i <= 0 or i == len(s) - 1:
+        return None
+    return s[:i], s[i + 1:]
+
+
 def _usable(redis_client: Any, user_id: str, device_id: str, term_id: str) -> bool:
     return bool(redis_client is not None and user_id and device_id and term_id)
 
 
-def mark_agent_terminal(redis_client: Any, user_id: str, device_id: str, term_id: str) -> bool:
-    """登记「这个终端是 agent 自己开的」。``local_terminal_open`` 成功后调用。"""
+def mark_agent_terminal(
+    redis_client: Any,
+    user_id: str,
+    device_id: str,
+    term_id: str,
+    conversation_id: str = "",
+) -> bool:
+    """登记「这个终端是 agent 自己开的」+ 记它属于哪个对话。``local_terminal_open`` 成功后调用。
+
+    两处写入：标记本身（写入审核要用）与按对话的索引（补同步要用）。索引 key 也带 TTL 并在
+    每次新增时续期 —— 它是缓存性质的派生数据，过期了顶多少接回一个终端，不该永久堆在 Redis 里。
+    """
     if not _usable(redis_client, user_id, device_id, term_id):
         return False
+    cid = str(conversation_id or "").strip()
+    payload = json.dumps(
+        {"conversation_id": cid, "device_id": device_id, "opened_at": int(time.time())},
+        ensure_ascii=False,
+    )
     try:
-        redis_client.set(agent_terminal_key(user_id, device_id, term_id), "1", ex=AGENT_TERMINAL_TTL_SECONDS)
-        return True
+        redis_client.set(agent_terminal_key(user_id, device_id, term_id), payload, ex=AGENT_TERMINAL_TTL_SECONDS)
     except Exception as e:  # noqa: BLE001 — 登记失败不该让开终端本身失败
         logger.warning("mark agent terminal failed dev=%s term=%s: %s", device_id, term_id, e)
         return False
+    if cid:
+        try:
+            idx = agent_terminal_conv_index_key(user_id, cid)
+            redis_client.sadd(idx, agent_terminal_member(device_id, term_id))
+            redis_client.expire(idx, AGENT_TERMINAL_TTL_SECONDS)
+        except Exception as e:  # noqa: BLE001 — 索引写失败只丢补同步能力，不影响开终端
+            logger.warning("index agent terminal failed conv=%s term=%s: %s", cid, term_id, e)
+    return True
 
 
-def forget_agent_terminal(redis_client: Any, user_id: str, device_id: str, term_id: str) -> None:
-    """终端关掉后清标记（不清也无妨，TTL 会过期；清掉只是省一条键）。"""
+def read_agent_terminal(redis_client: Any, user_id: str, device_id: str, term_id: str) -> Optional[Dict[str, Any]]:
+    """读标记内容。不存在 → None；**旧格式（值为 "1"）→ 空 dict**。
+
+    旧格式必须当「存在但归属未知」处理，不能当不存在：本次改动之前开的终端标记里没有
+    conversation_id，若据此判成「不是 agent 终端」，那些终端的写入审核会当场失效。
+    """
+    if not _usable(redis_client, user_id, device_id, term_id):
+        return None
+    try:
+        raw = redis_client.get(agent_terminal_key(user_id, device_id, term_id))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("read agent terminal mark failed dev=%s term=%s: %s", device_id, term_id, e)
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        obj = json.loads(raw)
+    except Exception:  # noqa: BLE001 — 旧格式 "1"
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def forget_agent_terminal(
+    redis_client: Any,
+    user_id: str,
+    device_id: str,
+    term_id: str,
+    conversation_id: str = "",
+) -> None:
+    """终端关掉后清标记 + 从对话索引里摘掉（不清也无妨，TTL 会过期；清掉只是不留垃圾）。
+
+    conversation_id 缺省时先读标记里的 —— 关终端的那次工具调用不一定发生在开它的那个对话里
+    （agent 可以在别处按 term_id 关），拿当下对话去摘会摘错索引。
+    """
     if not _usable(redis_client, user_id, device_id, term_id):
         return
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        rec = read_agent_terminal(redis_client, user_id, device_id, term_id) or {}
+        cid = str(rec.get("conversation_id") or "").strip()
     try:
         redis_client.delete(agent_terminal_key(user_id, device_id, term_id))
     except Exception:  # noqa: BLE001
         pass
+    if cid:
+        try:
+            redis_client.srem(agent_terminal_conv_index_key(user_id, cid), agent_terminal_member(device_id, term_id))
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def is_agent_terminal(redis_client: Any, user_id: str, device_id: str, term_id: str) -> bool:
     """这个 term_id 是不是 agent 自建的。读不到一律 False（fail-open，见模块头）。"""
-    if not _usable(redis_client, user_id, device_id, term_id):
-        return False
+    return read_agent_terminal(redis_client, user_id, device_id, term_id) is not None
+
+
+def list_conversation_agent_terminals(
+    redis_client: Any, user_id: str, conversation_id: str
+) -> List[Dict[str, str]]:
+    """本对话登记过的 agent 终端（``[{device_id, term_id}, ...]``，按 device 稳定排序）。
+
+    **只是登记过，不代表还活着** —— 是否存活得问执行端（``local_terminal_list``）。畸形成员
+    直接跳过，不让一条脏数据毁掉整次查询。
+    """
+    if redis_client is None or not user_id or not str(conversation_id or "").strip():
+        return []
     try:
-        return bool(redis_client.exists(agent_terminal_key(user_id, device_id, term_id)))
+        members = redis_client.smembers(agent_terminal_conv_index_key(user_id, conversation_id))
     except Exception as e:  # noqa: BLE001
-        logger.warning("read agent terminal mark failed dev=%s term=%s: %s", device_id, term_id, e)
-        return False
+        logger.warning("read agent terminal index failed conv=%s: %s", conversation_id, e)
+        return []
+    out: List[Dict[str, str]] = []
+    for m in members or []:
+        parsed = parse_agent_terminal_member(m)
+        if parsed is None:
+            continue
+        out.append({"device_id": parsed[0], "term_id": parsed[1]})
+    out.sort(key=lambda x: (x["device_id"], x["term_id"]))
+    return out
+
+
+def reconcile_agent_terminals(
+    registered: List[Dict[str, str]],
+    listings: Dict[str, Optional[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """「登记过的」× 「执行端此刻的会话列表」→ 活着的 / 状态未知的 / 已死的。
+
+    纯函数（无 IO），HTTP 端点只负责取数据和落 prune —— 这里是**策略**，值得单独测：
+    - ``listings[device]`` 为 None / 非 ok：该机器状态**不可判定**，它名下的成员一个都不判死
+      （一次网络抖动就把用户的终端从索引里抹掉，是这条链路上最贵的错误）；
+    - 执行端明说 ``origin == "user"``：不接回（term_id 被复用的极端情况），但也不判死 ——
+      索引里那条确实该留着还是该摘，这时说不准，宁可留；
+    - 老执行端不上报 origin：按索引认（索引本来就是归属的事实源）。
+    """
+    by_device: Dict[str, List[str]] = {}
+    for item in registered or []:
+        d, t = str(item.get("device_id") or ""), str(item.get("term_id") or "")
+        if d and t:
+            by_device.setdefault(d, []).append(t)
+
+    terminals: List[Dict[str, Any]] = []
+    offline_devices: List[str] = []
+    dead: List[Dict[str, str]] = []
+    for device_id in sorted(by_device):
+        res = listings.get(device_id)
+        if not isinstance(res, dict) or not res.get("ok"):
+            offline_devices.append(device_id)
+            continue
+        live = {
+            str(t.get("term_id") or ""): t
+            for t in (res.get("terminals") or [])
+            if isinstance(t, dict) and t.get("alive")
+        }
+        for term_id in by_device[device_id]:
+            sess = live.get(term_id)
+            if sess is None:
+                dead.append({"device_id": device_id, "term_id": term_id})
+                continue
+            if str(sess.get("origin") or "") == "user":
+                continue
+            terminals.append(
+                {
+                    "device_id": device_id,
+                    "term_id": term_id,
+                    "cwd": sess.get("cwd") or "",
+                    "buffered_bytes": sess.get("buffered_bytes") or 0,
+                    "total_lines": sess.get("total_lines") or 0,
+                    "attached": bool(sess.get("attached")),
+                    "alive": True,
+                }
+            )
+    return {"terminals": terminals, "offline_devices": offline_devices, "dead": dead}
+
+
+def prune_conversation_agent_terminals(
+    redis_client: Any, user_id: str, conversation_id: str, members: List[Dict[str, str]]
+) -> int:
+    """把「已确认死了」的成员从索引里摘掉，返回摘掉的个数。
+
+    调用方只在**真的从执行端拿到了会话列表**时才把成员判死 —— 执行端离线时一个都不能摘，
+    否则一次网络抖动就把用户的终端从索引里永久抹掉。
+    """
+    if redis_client is None or not members:
+        return 0
+    try:
+        return int(
+            redis_client.srem(
+                agent_terminal_conv_index_key(user_id, conversation_id),
+                *[agent_terminal_member(m["device_id"], m["term_id"]) for m in members],
+            )
+            or 0
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("prune agent terminal index failed conv=%s: %s", conversation_id, e)
+        return 0
 
 
 def _normalized_keys(keys: Any) -> List[str]:
@@ -240,14 +427,21 @@ def build_terminal_send_review(data: str, matched_rules: List[Dict[str, str]]) -
 __all__ = [
     "AGENT_TERMINAL_TTL_SECONDS",
     "TERMINAL_KEYS",
+    "agent_terminal_conv_index_key",
     "agent_terminal_key",
+    "agent_terminal_member",
     "build_terminal_send_review",
     "combine_terminal_send_args",
     "escape_literal_refusal",
     "forget_agent_terminal",
     "is_agent_terminal",
     "is_escape_literal_only",
+    "list_conversation_agent_terminals",
     "mark_agent_terminal",
+    "parse_agent_terminal_member",
+    "prune_conversation_agent_terminals",
+    "reconcile_agent_terminals",
+    "read_agent_terminal",
     "scan_terminal_input",
     "unknown_terminal_keys",
 ]
