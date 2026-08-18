@@ -64,7 +64,7 @@
 
     - /tools/on_executor/basic（执行端基础工具包）：在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。
 
-    - /tools/on_executor/terminal（终端回看工具包）：**只读**回看执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）的 scrollback，包含 local_terminal_read（按 tail/around 内容寻址读输出）和 local_terminal_list（列终端会话）。**永远不会向用户的 shell 写入任何输入**。需有在线执行端且打开本包后可用。
+    - /tools/on_executor/terminal（终端工具包）：看/用执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）：local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列终端会话），以及 local_terminal_send（**向用户已打开的终端写入输入，等价于替用户按键**，可回答交互提问、发 Ctrl+C 打断、在其已有环境里接着敲）。需有在线执行端且打开本包后可用；写入还需执行端具备 executor.terminal.input 能力。
 
     - /tools/on_executor/browser（内建浏览器工具包（browser use））：操作 FlopsDesktop 内建浏览器（原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、复用其登录态。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。
 
