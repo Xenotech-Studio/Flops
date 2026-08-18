@@ -105,6 +105,7 @@ from flops_agent.engine.loop import (
     _tc_to_openai,
 )
 from llm_system.auxiliary_model import get_litellm_api_key, get_litellm_model_and_kwargs
+from llm_system.cocoder_layout import apply_cocoder_layout_after_terminal_open
 from llm_system.cowriter_layout import (
     apply_coplanner_layout_after_flowtask_tool,
     apply_cowriter_layout_after_flowdoc_tool,
@@ -2849,6 +2850,15 @@ class FlopsRunner(Runner):
         )
         if _coplanner:
             await self.emit(_ev.ProductEvent('coplanner_layout', _coplanner, ensure_ascii=False))
+        # local_terminal_open 的 UI 投影：把 agent 自建的终端挂进 cocoder 桶（同步 Redis I/O，
+        # 同样下线程）。发的是**整桶**帧 —— 不改 active_mode、不抢用户当前左栏，见 cocoder_layout 模块头。
+        _cocoder = await asyncio.to_thread(
+            apply_cocoder_layout_after_terminal_open,
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result,
+            user_id=self.user_id,
+        )
+        if _cocoder:
+            await self.emit(_ev.ProductEvent('cowriter_layout', _cocoder, ensure_ascii=False))
         # ── per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
         # vision 收集 / skill 正文注入收集 ──
         if isinstance(result, dict):

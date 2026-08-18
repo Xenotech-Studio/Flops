@@ -1081,6 +1081,8 @@ def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
     return payload
 
 
+from tools import agent_terminal as _agent_terminal
+
 # ── driver 收尾战役（Run 统一第 9 步）：三簇已迁出，保留旧名引用 ─────────────
 from tools.chat_toolset import (
     _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,
@@ -1703,6 +1705,19 @@ async def _execute_via_executor(
                     "cwd": str(args.get("cwd") or "").strip(),
                     "matched_rules": _srv_matched,
                 }
+        # agent 自建终端的写入审核：local_terminal_send 对**用户自己开的**终端一贯不审
+        #（他在场、屏幕上实时可见），但 local_terminal_open 让 agent 能自己造通道、且无头环境
+        # 里没人在看 —— 那一类必须补回一次敏感扫描，否则等于多一条绕过 local_exec_command
+        # 审核的任意命令执行路径。判据只看「这个 term 是不是 agent 开的」（Redis 标记）。
+        if function_name == "local_terminal_send" and not bool(args.get("__double_check_approved")):
+            _term_id = str(args.get("term_id") or "").strip()
+            _term_data = str(args.get("data") or "")
+            if _term_data and _agent_terminal.is_agent_terminal(
+                redis_client_user, user_id, active_device_id, _term_id
+            ):
+                _term_matched = _agent_terminal.scan_terminal_input(_term_data)
+                if _term_matched:
+                    return _agent_terminal.build_terminal_send_review(_term_data, _term_matched)
         if stream_sink and function_name == "local_exec_command":
             try:
                 stream_sink(
@@ -1741,6 +1756,15 @@ async def _execute_via_executor(
     except Exception:
         pass
     _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+    # agent 自建终端的登记/注销：写入审核（见上面 local_terminal_send 分支）与 Cocoder 投影
+    # （见 llm_system.cocoder_layout）都要靠这条「这个 term 是 agent 开的」标记。
+    if function_name in ("local_terminal_open", "local_terminal_close") and isinstance(result, dict):
+        _t_id = str(result.get("term_id") or args.get("term_id") or "").strip()
+        if _t_id and result.get("ok") is True:
+            if function_name == "local_terminal_open":
+                _agent_terminal.mark_agent_terminal(redis_client_user, user_id, active_device_id, _t_id)
+            else:
+                _agent_terminal.forget_agent_terminal(redis_client_user, user_id, active_device_id, _t_id)
     return result
 
 class _ExecutorToolRouter:

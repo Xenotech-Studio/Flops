@@ -38,32 +38,39 @@ PACKAGES = [
     {
         "path": "/tools/on_executor/terminal",
         "name": "终端工具包",
-        "description": "看/用执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）：local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列终端会话），以及 local_terminal_send（**向用户已打开的终端写入输入，等价于替用户按键**，可回答交互提问、发 Ctrl+C 打断、在其已有环境里接着敲）。需有在线执行端且打开本包后可用；写入还需执行端具备 executor.terminal.input 能力。",
+        "description": "在执行端上用**真交互式终端**（PTY）：local_terminal_open（**自己开一个长驻终端**，跑 REPL/ssh/需要 stdin 的程序）、local_terminal_send（写输入，等价于替人按键，可回答交互提问、发 Ctrl+C、带 read_after_ms 回带新增输出）、local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列会话）、local_terminal_close（关掉自己开的）。既能接管用户在 Cocoder 终端面板里开着的会话，也能自建。需有在线执行端且打开本包后可用；写入需 executor.terminal.input、自建需 executor.terminal.open 能力。",
         "system_prompt": """## 终端工具包（已打开）
 
+真交互式终端（PTY，长驻会话）。与 `local_exec_command` 是**互补**而非重复的两种执行模型，别混用（见下方分工）。
+
 **何时用**
-- 用户在聊天中引用了一段终端输出（你会看到 shell_selection 资源引用，带 term_id + anchor_sha256），你想看那段前后的上下文 → local_terminal_read(mode="around", anchor_sha256=...)
-- 用户说「看看我那个终端里跑成什么样了」「终端里输出了什么」→ 先用 local_terminal_list 找终端，再 local_terminal_read(mode="tail")
-- 用户提到某个终端但没有给 term_id → local_terminal_list 列所有终端，记住 term_id 后用
-- 那个终端**卡在交互提问上**（y/N、选版本、要密码之外的输入）、或**跑飞了要打断**、或用户说「在我那个终端里接着敲…」→ local_terminal_send
+- 需要**跨命令保持状态**：REPL（python / node / psql / redis-cli）反复求值并保留变量与加载好的数据；ssh 连一次跑多条；`conda activate` / `source` / `cd` 之后接着敲 → local_terminal_open
+- 程序**要读 stdin**：交互提问（y/N、选版本、密码）、`git rebase -i`、需要真 TTY 才肯跑或才有彩色/进度条的程序 → local_terminal_open
+- 用户那个终端**卡在交互提问上**、或**跑飞了要打断**、或用户说「在我那个终端里接着敲…」→ local_terminal_send（写进他已经开着的那个）
+- 用户在聊天里引用了一段终端输出（shell_selection 资源引用，带 term_id + anchor_sha256），要看上下文 → local_terminal_read(mode="around", anchor_sha256=...)
+- 用户说「看看我那个终端里跑成什么样了」/ 提到某个终端但没给 term_id → local_terminal_list 找到它，再 local_terminal_read(mode="tail")
 
 **工具**
-- **local_terminal_read**：只读取 scrollback。两种模式：
-  - `mode="tail"`：取最后 lines 行（默认 200，上限 2000）
-  - `mode="around"`：按 anchor_sha256（内容寻址）找锚点行，回它前 before 行、后 after 行。终端一直滚，行号会漂，内容寻址才稳
-  - anchor 不命中时降级返回尾部，不报错。终端已死返回 alive:false
-  - TUI 全屏区段（vim/htop 等）无法还原成文本，折叠为一行占位
-- **local_terminal_list**：列出执行端上当前存在的终端会话（term_id / 存活 / cwd / 缓冲行数 / 是否 attach）
-- **local_terminal_send**：把 data 原样写进那个终端的 PTY —— **等于用户自己按下这些键**，用户在自己屏幕上会实时看到。
-  - **要执行必须自带结尾换行**：`data="git status\\n"`。没有 `\\n` 就只是把字符搁在那一行等用户按回车
+- **local_terminal_open**：新开一个长驻终端，返回 term_id。可传 cwd（解析口径同 local_exec_command 的 cwd；目录不存在直接报错）。默认同时挂进用户当前对话的代码工作区，用户看得见、也能直接接手在里面敲；`show_in_workspace=false` 则只有你自己用。**无头/CLI 环境下没有界面，但终端本身照常可用**——这是一个执行端能力，不是界面功能。
+- **local_terminal_send**：把 data 原样写进 PTY —— **等于按下这些键**，attach 着的用户会实时看到。
+  - **要执行必须自带结尾换行**：`data="git status\\n"`。没有 `\\n` 就只是把字符搁在那一行
   - 控制字符照常生效：`\\x03`=Ctrl+C（打断当前前台进程）、`\\x04`=Ctrl+D（EOF）、`\\x1a`=Ctrl+Z、`\\t`=Tab 补全、`\\x1b`=Esc
-  - **写完立即返回，不回带输出**（也不等命令跑完）。要看结果：随后 local_terminal_read(mode="tail")，必要时隔一会儿再读一次
+  - **`read_after_ms`**：写完等若干毫秒，把这段时间的新增输出一并回带（上限 15000）。一问一答就靠它，别每次都另起一轮 read。但它**只是定时到点返回，不是等命令结束**——终端没有「执行完毕」信号，也没有 exit_code
   - 终端不存在/已退出 → ok:false；它**不会**替你新开终端
+- **local_terminal_read**：只读 scrollback。`mode="tail"` 取最后 lines 行（默认 200，上限 2000）；`mode="around"` 按 anchor_sha256 内容寻址取上下文（终端一直滚、行号会漂，内容寻址才稳）。anchor 不命中降级返回尾部，不报错；终端已死返回 alive:false。TUI 全屏区段（vim/htop 等）折叠为一行占位
+- **local_terminal_list**：列出当前会话（term_id / 存活 / cwd / 缓冲行数 / 是否 attach / **origin**）。`origin="agent"` 是你开的，`origin="user"` 是用户开的
+- **local_terminal_close**：关掉**你自己开的**终端。关不了用户开的（ok:false）。已退出的返回 ok:true（幂等）
+
+**和 local_exec_command 的分工（判据是「要不要会话状态/stdin」，不是「快还是慢」）**
+- 要 **exit_code / 完整输出** → `local_exec_command`
+- 要**跑很久但不交互**（构建、训练、dev server、watcher）→ `local_exec_command(background=true)`：有任务托管、完成通知、`local_task_stop`
+- 要 **stdin**，或要让下一条命令**继承上一条的状态**，或要**接管一个已存在的会话** → 本包
+- 反过来说：`local_exec_command` 的 stdin 是关着的、且每条命令都是新进程（`cd`/`activate` 不留痕）——这两点做不到的事才归终端
 
 **约束**
-- **先看清再写**：这是往用户正在用的 shell 里注入按键，写错了他当场就会看到。不确定终端此刻停在哪一步（是不是真在等输入、前台跑着什么）就先 local_terminal_read 看尾部
-- **只是想跑条命令拿结果 → 用 local_exec_command**：那条路有独立环境与输出回传；local_terminal_send 是为「必须在用户那个会话里」的事准备的（交互提问、已 cd/已激活环境的上下文、打断正在跑的东西）
-- 需要显式打开本包后才可用（list 会枚举用户所有终端、send 会替他按键，都属于显式 opt-in）""",
+- **先看清再写**：往一个正在用的 shell 里注入按键，写错了用户当场就会看到。不确定终端此刻停在哪一步（是不是真在等输入、前台跑着什么）就先 local_terminal_read 看尾部
+- **用完就 close**：会话槽位和用户自己开的终端**共用**（执行端总共 8 个），你最多同时持有 3 个。开着不关会白占槽位直到超时回收，届时用户自己点「＋」都开不出终端
+- 需要显式打开本包后才可用（list 会枚举用户所有终端、send 会替他按键、open 会造一个长驻 shell，都属于显式 opt-in）""",
     },
     {
         "path": "/tools/on_executor/browser",
