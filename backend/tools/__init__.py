@@ -378,6 +378,7 @@ from tools.navigation import (
     TOOL_ASK_USER_QUESTION,
 )
 from tools.memory_recall import TOOL_MEMORY_RECALL
+from tools.cocoder_workspace import register_cocoder_workspace_tools
 from tools.general.visualize import GET_VISUAL_TOOL, SHOW_VISUAL_TOOL
 from tools.general.tools import (
     TOOL_GET_CURRENT_TIME,
@@ -428,6 +429,12 @@ def init_tool_registry():
     register_tool("/tools", "close_tool_packages", TOOL_CLOSE_TOOL_PACKAGES, close_tool_packages_handler)
     register_tool("/tools", "select_default_executor_for_current_session", TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION, select_default_executor_for_current_session_handler)
     register_tool("/tools", "memory_recall", TOOL_MEMORY_RECALL, memory_recall_handler)
+
+    # cocoder_workspace_state：纯服务端只读——读会话根 meta 的 cowriter_layout.cocoder 桶，
+    # 告诉 agent 用户此刻在 Cocoder 里开着哪些根目录/文件/终端/Git tab。根级常驻（同 memory_recall）：
+    # 它回答的是「当前对话此刻的状态」，不该先要求 open_tool_packages。
+    # 无参数 → 走自带的 _uhandler（从 ctx 取 user_id/conversation_id），不经 kwargs_adapter。
+    register_cocoder_workspace_tools(register_tool, register_unified_handler)
 
     # read_image：仅当主模型不支持视觉时才会出现在工具列表（见 build_available_tools_for_chat 反向过滤）。
     # 让非视觉模型也能通过视觉模型「代看」图片。url 从消息中图片占位文案里原样复制。
