@@ -61,7 +61,9 @@ PACKAGES = [
   - 终端不存在/已退出 → ok:false；它**不会**替你新开终端
 - **local_terminal_read**：只读 scrollback。`mode="tail"` 取最后 lines 行（默认 200，上限 2000）；`mode="around"` 按 anchor_sha256 内容寻址取上下文（终端一直滚、行号会漂，内容寻址才稳）。anchor 不命中降级返回尾部，不报错；终端已死返回 alive:false。TUI 全屏区段（vim/htop 等）折叠为一行占位
 - **local_terminal_list**：列出当前会话（term_id / 存活 / cwd / 缓冲行数 / 是否 attach / **origin**）。`origin="agent"` 是你开的，`origin="user"` 是用户开的
-- **local_terminal_close**：关掉**你自己开的**终端。关不了用户开的（ok:false）。已退出的返回 ok:true（幂等）
+- **local_terminal_close**：关掉一个终端（销毁 PTY 与其中的 shell，等价于用户点掉那个 tab）。**自己开的和用户开的都能关**，返回里的 origin 告诉你关的是哪种；已退出的返回 ok:true（幂等）
+  - 自己开的干完活就关
+  - **关用户的终端前先看清楚**：那是他屏幕上正用着的 shell，里面可能跑着东西、存着整个会话的上下文（已 cd 的目录、已激活的环境、REPL 里的变量），关了不可恢复。先 local_terminal_list 看 origin、local_terminal_read 看它在干什么；除非用户明确要求或你有充分把握它已经没用了，否则别动
 
 **和 local_exec_command 的分工（判据是「要不要会话状态/stdin」，不是「快还是慢」）**
 - 要 **exit_code / 完整输出** → `local_exec_command`
