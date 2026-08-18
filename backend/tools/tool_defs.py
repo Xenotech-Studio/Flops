@@ -97,7 +97,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，别把 `conda run` / `conda activate` 写进 command**——服务端会包装（三者如何取舍、`LD_LIBRARY_PATH` 注入等详见基础工具包说明）。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**WSL2 透明执行**：当执行端具备 `executor.command.wsl` 能力（仅 Windows + 已装 WSL 发行版）时，可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk/curl 等 Linux 工具更顺手的场景；Unix 执行端忽略此字段。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。",
+            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，别把 `conda run` / `conda activate` 写进 command**——服务端会包装（三者如何取舍、`LD_LIBRARY_PATH` 注入等详见基础工具包说明）。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**WSL2 透明执行**：当执行端具备 `executor.command.wsl` 能力（仅 Windows + 已装 WSL 发行版）时，可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk/curl 等 Linux 工具更顺手的场景；Unix 执行端忽略此字段。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。**本工具的 stdin 是关闭的**：跑不了任何需要输入的程序（交互提问、密码、REPL、ssh 会话都不行——它们会直接失败或干等到超时），**也不保留任何跨命令状态**（每次都是新进程，上一条的 `cd` / `export` / `conda activate` 到下一条就没了，所以环境要靠 conda_env/venv 参数而不是自己敲 activate）。这两类需求请改用 `local_terminal_open` 开一个真交互式终端。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -740,12 +740,13 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_terminal_send",
-            "description": "向用户**已经打开着的交互式终端**（Cocoder 终端面板里那种）写入输入——**等价于用户自己在那个终端里敲了这些键**，因此**可能触发正在运行的命令**（回答 y/N 提问、给 REPL 喂一行代码、按回车让排队的命令跑起来），也可能打断它。data 原样送进 PTY，由 shell / 前台程序自行解释：**末尾没有 `\\n` 就只是把字符放进那一行、不会执行**；控制字符照常生效（`\\x03`=Ctrl+C 打断当前前台进程、`\\x04`=Ctrl+D 送 EOF、`\\x1b`=Esc、`\\t`=Tab 补全）。**本工具写完立即返回，不等命令跑完、也不回带输出**——终端输出是实时广播给用户屏幕的，你要看结果请随后用 local_terminal_read 回看。何时用它、何时不用：交互式提示卡住了、要中断跑飞的进程、要在用户那个已有环境/已 cd 好的会话里接着敲，用它；只是想跑一条独立命令拿结果，用 local_exec_command（那才有输出回传）。term_id 不知道就先 local_terminal_list。终端不存在或已退出会返回 ok:false，不会凭空开一个新终端。",
+            "description": "向一个**已经开着的交互式终端**写入输入——可以是用户自己开的（Cocoder 终端面板里那种），也可以是你用 local_terminal_open 开的。**等价于在那个终端里敲了这些键**，因此**可能触发正在运行的命令**（回答 y/N 提问、给 REPL 喂一行代码、按回车让排队的命令跑起来），也可能打断它。data 原样送进 PTY，由 shell / 前台程序自行解释：**末尾没有 `\\n` 就只是把字符放进那一行、不会执行**；控制字符照常生效（`\\x03`=Ctrl+C 打断当前前台进程、`\\x04`=Ctrl+D 送 EOF、`\\x1b`=Esc、`\\t`=Tab 补全）。**默认写完立即返回、不回带输出**；想看这一下敲进去之后出了什么，传 `read_after_ms`（等若干毫秒把新增输出一并带回来）——REPL 里一问一答就靠它，别每次都另起一轮 local_terminal_read。注意终端**没有「命令执行完毕」的信号**：read_after_ms 到点就返回，命令可能还在跑，要接着看就再 local_terminal_read(mode=\"tail\")。何时用它、何时不用：交互式提示卡住了、要中断跑飞的进程、要在某个已有环境/已 cd 好的会话里接着敲，用它；只是想跑一条独立命令拿结果，用 local_exec_command（那才有 exit_code 与输出回传）。term_id 不知道就先 local_terminal_list。终端不存在或已退出会返回 ok:false，**它不会凭空开一个新终端**——要新终端用 local_terminal_open。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
-                    "term_id": {"type": "string", "description": "目标终端会话 ID（来自 local_terminal_list，或用户引用终端片段时带的 term_id）。必须是该执行端上当前活着的终端。"},
+                    "term_id": {"type": "string", "description": "目标终端会话 ID（来自 local_terminal_open / local_terminal_list，或用户引用终端片段时带的 term_id）。必须是该执行端上当前活着的终端。"},
+                    "read_after_ms": {"type": "integer", "description": "可选。写完后等这么多毫秒，把**这段时间内新产出的输出**一并回带（read_after.lines）。上限 15000，超了按上限截断。适合「敲一行、看结果」的交互：给 REPL 喂表达式、回答提问后确认它继续了、执行短命令后核对输出。**别拿它等长任务**——它只是定时到点就返回，不是等命令结束；长任务该用 local_exec_command(background=true)。不传则写完立即返回。"},
                     "data": {"type": "string", "description": "要写入的原始文本。**要执行一条命令必须自带结尾换行**（如 \"git status\\n\"）。控制字符直接用转义写：\\x03=Ctrl+C、\\x04=Ctrl+D、\\x1a=Ctrl+Z、\\r=回车、\\t=Tab。单次上限 16KB，但终端自己的行编辑缓冲只有 ~1KB：**别塞超长的单行**（会被终端丢字节），长内容改用 local_write_file 落文件再在终端里执行它。"}
                 },
                 "required": ["term_id", "data"]
@@ -755,8 +756,60 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_terminal_open",
+            "description": (
+                "在执行端上**新开一个长驻的真交互式终端**（PTY），返回 term_id；之后用 local_terminal_send 写输入、"
+                "local_terminal_read 看输出、local_terminal_close 关掉。**只在需要「跨命令保持状态」或「程序要读 stdin」时用**："
+                "① REPL（python / node / psql / redis-cli…）要反复求值并保留变量、保留加载了几十秒的数据；"
+                "② ssh 会话连一次跑多条；③ `conda activate` / `source` / `cd` 之后的命令要继承环境；"
+                "④ 程序会弹交互提问（密码、y/N、选项、`git rebase -i`）；⑤ 要 Ctrl+C 打断某个正跑着的东西；"
+                "⑥ 程序需要真 TTY（彩色/进度条/全屏 UI 在管道下行为不同甚至拒跑）。"
+                "**只是想跑一条命令拿结果，一律用 local_exec_command**——那条路才有 exit_code 和完整输出回传；"
+                "**跑很久但不需要交互**（构建、训练、dev server）用 local_exec_command(background=true)，它有任务托管、"
+                "完成通知和 local_task_stop。**终端没有退出码、也没有「命令跑完了」的信号**：要判断进度只能读输出尾部，"
+                "写入时带上 read_after_ms 是最省回合的做法。**用完请 local_terminal_close**——会话是有限资源"
+                "（和用户自己开的终端共用槽位），你最多同时持有 3 个；忘了关会白占着直到超时回收。"
+                "开出来的终端默认也会出现在用户客户端的代码工作区里（show_in_workspace），用户点开就能看到你从头到尾干了什么、"
+                "也能直接接手在里面敲——无头/CLI 环境下没有界面，但终端本身照常可用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "cwd": {"type": "string", "description": "可选。终端的初始工作目录（相对工作区根目录或绝对路径），解析口径与 local_exec_command 的 cwd 一致。不填用工作区根目录。目录不存在会直接报错，不会静默换目录。"},
+                    "cols": {"type": "integer", "description": "可选。终端宽度（列），默认 80，范围 2~500。除非程序对宽度敏感（表格/进度条），否则不用传。"},
+                    "rows": {"type": "integer", "description": "可选。终端高度（行），默认 24，范围 2~300。"},
+                    "show_in_workspace": {"type": "boolean", "description": "可选，默认 true。true 时把这个终端同时挂进用户当前对话的代码工作区（Cocoder）终端面板，用户能看见并可直接接手；false 则只有你自己用（用户界面上不出现）。无头环境下本参数无副作用。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_terminal_close",
+            "description": (
+                "关掉一个**你自己用 local_terminal_open 开的**终端（销毁 PTY 与其中的 shell）。"
+                "干完活就关：会话槽位和用户自己开的终端共用，你最多同时持有 3 个。"
+                "**关不了用户自己开的终端**（那是他屏幕上正用着的 shell，里面可能跑着东西）——那种会返回 ok:false。"
+                "已经退出/不存在的 term_id 返回 ok:true（幂等，可安全重试）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "term_id": {"type": "string", "description": "要关闭的终端会话 ID（local_terminal_open 返回的那个）。"}
+                },
+                "required": ["term_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_terminal_list",
-            "description": "列出执行端上当前存在的交互式终端会话：term_id / 是否存活 / 初始 cwd / 已缓冲行数 / 是否 attach 着客户端。用于「用户提到某个终端但没给 term_id」时先找到它，再用 local_terminal_read 回看。只读，不影响任何会话。",
+            "description": "列出执行端上当前存在的交互式终端会话：term_id / 是否存活 / 初始 cwd / 已缓冲行数 / 是否 attach 着客户端 / **origin**（user=用户自己开的，agent=你用 local_terminal_open 开的；只有后者能被 local_terminal_close 关掉）。用于「用户提到某个终端但没给 term_id」时先找到它，或核对自己还持有哪些终端没关。只读，不影响任何会话。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1110,6 +1163,9 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     # 写输入单列一位：老执行端只有读实现，沿用 executor.terminal 会把写工具也暴露给它们
     # （模型调了才在执行端撞 unknown tool）。执行端升级后自然带上这位。
     "local_terminal_send": ["executor.terminal.input"],
+    # agent 自建/关闭终端再单列一位：同上，只有带 open_session 的执行端才该看得见这两个。
+    "local_terminal_open": ["executor.terminal.open"],
+    "local_terminal_close": ["executor.terminal.open"],
     # 内建浏览器（browser use）——桌面执行端专属
     "local_browser_navigate": ["executor.browser"],
     "local_browser_read": ["executor.browser"],
@@ -1170,12 +1226,15 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_progress_test",
     ],
     # 终端：需要显式打开。read 只要有 term_id 就能用（无害），但 list 会枚举用户所有终端会话，
-    # 属于「主动窥视」；send 更进一步——它替用户按键。三个一起放进独立包，由用户/模型显式 open
-    # 后才可见（send 还另有能力位 executor.terminal.input 把老执行端挡在外面）。
+    # 属于「主动窥视」；send 更进一步——它替用户按键；open 则是自己造一个长驻 shell。全部放进
+    # 独立包，由用户/模型显式 open 后才可见（send/open 另有能力位 executor.terminal.input /
+    # executor.terminal.open 把老执行端挡在外面）。
     "/tools/on_executor/terminal": [
         "local_terminal_read",
         "local_terminal_list",
         "local_terminal_send",
+        "local_terminal_open",
+        "local_terminal_close",
     ],
     # 内建浏览器工具包（虚拟包：工具由桌面执行端提供，服务端无 handler）。
     "/tools/on_executor/browser": [
