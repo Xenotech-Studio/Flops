@@ -740,16 +740,29 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "local_terminal_send",
-            "description": "向一个**已经开着的交互式终端**写入输入——可以是用户自己开的（Cocoder 终端面板里那种），也可以是你用 local_terminal_open 开的。**等价于在那个终端里敲了这些键**，因此**可能触发正在运行的命令**（回答 y/N 提问、给 REPL 喂一行代码、按回车让排队的命令跑起来），也可能打断它。data 原样送进 PTY，由 shell / 前台程序自行解释：**末尾没有 `\\n` 就只是把字符放进那一行、不会执行**；控制字符照常生效（`\\x03`=Ctrl+C 打断当前前台进程、`\\x04`=Ctrl+D 送 EOF、`\\x1b`=Esc、`\\t`=Tab 补全）。**默认写完立即返回、不回带输出**；想看这一下敲进去之后出了什么，传 `read_after_ms`（等若干毫秒把新增输出一并带回来）——REPL 里一问一答就靠它，别每次都另起一轮 local_terminal_read。注意终端**没有「命令执行完毕」的信号**：read_after_ms 到点就返回，命令可能还在跑，要接着看就再 local_terminal_read(mode=\"tail\")。何时用它、何时不用：交互式提示卡住了、要中断跑飞的进程、要在某个已有环境/已 cd 好的会话里接着敲，用它；只是想跑一条独立命令拿结果，用 local_exec_command（那才有 exit_code 与输出回传）。term_id 不知道就先 local_terminal_list。终端不存在或已退出会返回 ok:false，**它不会凭空开一个新终端**——要新终端用 local_terminal_open。",
+            "description": "向一个**已经开着的交互式终端**写入输入——可以是用户自己开的（Cocoder 终端面板里那种），也可以是你用 local_terminal_open 开的。**等价于在那个终端里敲了这些键**，因此**可能触发正在运行的命令**（回答 y/N 提问、给 REPL 喂一行代码、按回车让排队的命令跑起来），也可能打断它。两个输入通道：**文本用 `data`**（原样送进 PTY，末尾没有 `\\n` 就只是把字符放进那一行、不会执行），**控制键用 `keys`**（`keys=[\"ctrl_c\"]` 打断当前前台进程、`[\"ctrl_d\"]` 送 EOF、`[\"esc\"]`、`[\"tab\"]` 补全、`[\"enter\"]` 回车、方向键翻历史）。两者可同时给，**先写 data 再按 keys**（如 data=\"git status\" + keys=[\"enter\"]）；要**先打断再输入**请分两次调用，中间读一眼确认打断真的生效了。**默认写完立即返回、不回带输出**；想看这一下敲进去之后出了什么，传 `read_after_ms`（等若干毫秒把新增输出一并带回来）——REPL 里一问一答就靠它，别每次都另起一轮 local_terminal_read。注意终端**没有「命令执行完毕」的信号**：read_after_ms 到点就返回，命令可能还在跑，要接着看就再 local_terminal_read(mode=\"tail\")。何时用它、何时不用：交互式提示卡住了、要中断跑飞的进程、要在某个已有环境/已 cd 好的会话里接着敲，用它；只是想跑一条独立命令拿结果，用 local_exec_command（那才有 exit_code 与输出回传）。term_id 不知道就先 local_terminal_list。终端不存在或已退出会返回 ok:false，**它不会凭空开一个新终端**——要新终端用 local_terminal_open。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
                     "term_id": {"type": "string", "description": "目标终端会话 ID（来自 local_terminal_open / local_terminal_list，或用户引用终端片段时带的 term_id）。必须是该执行端上当前活着的终端。"},
                     "read_after_ms": {"type": "integer", "description": "可选。写完后等这么多毫秒，把**这段时间内新产出的输出**一并回带（read_after.lines）。上限 15000，超了按上限截断。适合「敲一行、看结果」的交互：给 REPL 喂表达式、回答提问后确认它继续了、执行短命令后核对输出。**别拿它等长任务**——它只是定时到点就返回，不是等命令结束；长任务该用 local_exec_command(background=true)。不传则写完立即返回。"},
-                    "data": {"type": "string", "description": "要写入的原始文本。**要执行一条命令必须自带结尾换行**（如 \"git status\\n\"）。控制字符直接用转义写：\\x03=Ctrl+C、\\x04=Ctrl+D、\\x1a=Ctrl+Z、\\r=回车、\\t=Tab。单次上限 16KB，但终端自己的行编辑缓冲只有 ~1KB：**别塞超长的单行**（会被终端丢字节），长内容改用 local_write_file 落文件再在终端里执行它。"}
+                    "data": {"type": "string", "description": "要写入的原始文本（与 keys 至少给一个）。**要执行一条命令必须自带结尾换行**（如 \"git status\\n\"，或用 keys=[\"enter\"]）。本参数是普通 JSON 字符串：`\\n` `\\t` `\\r` 这些**是**合法 JSON 转义，可以直接写；但 **JSON 没有 `\\x` 转义**——写 `\\x03` 要么让整个调用变成非法 JSON、要么被上游修成字面 `03` 敲进用户的 shell。**控制键一律用 keys 参数**（`keys=[\"ctrl_c\"]`），实在要在 data 里内嵌控制字符只能用 JSON 标准转义 `\\u0003`。单次上限 16KB，但终端自己的行编辑缓冲只有 ~1KB：**别塞超长的单行**（会被终端丢字节），长内容改用 local_write_file 落文件再在终端里执行它。"},
+                    "keys": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "ctrl_c", "ctrl_d", "ctrl_z", "esc", "tab", "enter", "backspace",
+                                "up", "down", "left", "right", "home", "end", "delete",
+                                "page_up", "page_down",
+                                "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+                            ],
+                        },
+                        "description": "要按的控制键，按顺序依次送出（与 data 至少给一个）。**这是发控制字符的正确姿势——完全不需要任何转义**：打断当前前台进程用 `[\"ctrl_c\"]`（等价 Ctrl+C），退出 REPL / 送 EOF 用 `[\"ctrl_d\"]`，挂起用 `[\"ctrl_z\"]`，退出 vim 插入模式用 `[\"esc\"]`，补全用 `[\"tab\"]`，回车用 `[\"enter\"]`，翻命令历史用 `[\"up\"]`。与 data 同时给时**先写 data 再按 keys**（data=\"git status\" + keys=[\"enter\"] = 敲完再回车）。",
+                    }
                 },
-                "required": ["term_id", "data"]
+                "required": ["term_id"]
             }
         }
     },

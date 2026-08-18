@@ -52,9 +52,11 @@ PACKAGES = [
 
 **工具**
 - **local_terminal_open**：新开一个长驻终端，返回 term_id。可传 cwd（解析口径同 local_exec_command 的 cwd；目录不存在直接报错）。默认同时挂进用户当前对话的代码工作区，用户看得见、也能直接接手在里面敲；`show_in_workspace=false` 则只有你自己用。**无头/CLI 环境下没有界面，但终端本身照常可用**——这是一个执行端能力，不是界面功能。
-- **local_terminal_send**：把 data 原样写进 PTY —— **等于按下这些键**，attach 着的用户会实时看到。
-  - **要执行必须自带结尾换行**：`data="git status\\n"`。没有 `\\n` 就只是把字符搁在那一行
-  - 控制字符照常生效：`\\x03`=Ctrl+C（打断当前前台进程）、`\\x04`=Ctrl+D（EOF）、`\\x1a`=Ctrl+Z、`\\t`=Tab 补全、`\\x1b`=Esc
+- **local_terminal_send**：把输入写进 PTY —— **等于按下这些键**，attach 着的用户会实时看到。两个通道：
+  - **文本走 `data`**，**要执行必须自带结尾换行**：`data="git status\\n"`。没有 `\\n` 就只是把字符搁在那一行
+  - **控制键走 `keys`**（不需要任何转义）：打断进程 `keys=["ctrl_c"]`、EOF `["ctrl_d"]`、挂起 `["ctrl_z"]`、`["esc"]`、Tab 补全 `["tab"]`、回车 `["enter"]`、翻历史 `["up"]`
+  - 两者同时给时**先写 data 再按 keys**（`data="git status"` + `keys=["enter"]`）。要**先打断再输入**请分两次调用，中间读一眼确认打断生效了 —— 前台程序可能自己吃掉 SIGINT，盲拼一串会把命令喂给还在跑的进程
+  - ⚠️ **别在 data 里写 `\\x03` 这种转义**：JSON 没有 `\\x` 转义，那会变成字面文本敲进用户的 shell（服务端会拦下来报错）。非要内嵌控制字符只能用 JSON 标准转义 `\\u0003`，但用 `keys` 更稳
   - **`read_after_ms`**：写完等若干毫秒，把这段时间的新增输出一并回带（上限 15000）。一问一答就靠它，别每次都另起一轮 read。但它**只是定时到点返回，不是等命令结束**——终端没有「执行完毕」信号，也没有 exit_code
   - 终端不存在/已退出 → ok:false；它**不会**替你新开终端
 - **local_terminal_read**：只读 scrollback。`mode="tail"` 取最后 lines 行（默认 200，上限 2000）；`mode="around"` 按 anchor_sha256 内容寻址取上下文（终端一直滚、行号会漂，内容寻址才稳）。anchor 不命中降级返回尾部，不报错；终端已死返回 alive:false。TUI 全屏区段（vim/htop 等）折叠为一行占位
