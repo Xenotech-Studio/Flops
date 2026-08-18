@@ -803,16 +803,20 @@ LOCAL_EXECUTOR_TOOLS = [
         "function": {
             "name": "local_terminal_close",
             "description": (
-                "关掉一个**你自己用 local_terminal_open 开的**终端（销毁 PTY 与其中的 shell）。"
-                "干完活就关：会话槽位和用户自己开的终端共用，你最多同时持有 3 个。"
-                "**关不了用户自己开的终端**（那是他屏幕上正用着的 shell，里面可能跑着东西）——那种会返回 ok:false。"
+                "关掉一个终端会话（销毁 PTY 与其中的 shell，等价于用户点掉那个终端 tab）。"
+                "**自己用 local_terminal_open 开的、以及用户自己开的，都能关**；返回里的 origin 告诉你刚关的是哪种。"
+                "自己开的干完活就关：会话槽位和用户的终端共用，你最多同时持有 3 个。"
+                "**关用户的终端要先看清楚**——那是他屏幕上正用着的 shell，里面可能跑着东西、"
+                "存着一整个会话的上下文（已 cd 的目录、已激活的环境、REPL 里的变量），关了就没了、无法恢复。"
+                "先用 local_terminal_list 看 origin、用 local_terminal_read 看它在干什么；"
+                "除非用户明确要求（「把那个终端关了」）或你有充分把握它已经没用了，否则别动用户的终端。"
                 "已经退出/不存在的 term_id 返回 ok:true（幂等，可安全重试）。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
-                    "term_id": {"type": "string", "description": "要关闭的终端会话 ID（local_terminal_open 返回的那个）。"}
+                    "term_id": {"type": "string", "description": "要关闭的终端会话 ID（local_terminal_open 返回的那个，或 local_terminal_list 里的任意一个）。"}
                 },
                 "required": ["term_id"]
             }
