@@ -1788,14 +1788,19 @@ async def _execute_via_executor(
     except Exception:
         pass
     _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-    # agent 自建终端的登记/注销：写入审核（见上面 local_terminal_send 分支）与 Cocoder 投影
-    # （见 llm_system.cocoder_layout）都要靠这条「这个 term 是 agent 开的」标记。
+    # agent 自建终端的登记/注销。三个下游都靠它：写入审核（上面 local_terminal_send 分支）、
+    # Cocoder 投影（llm_system.cocoder_layout）、以及打开工作区时的补同步
+    # （/api/cocoder/terminals —— 它要回答「本对话现在有哪些 agent 终端还活着」，
+    # 而执行端的 session 表并不知道自己属于哪个对话，所以归属只能记在这里）。
     if function_name in ("local_terminal_open", "local_terminal_close") and isinstance(result, dict):
         _t_id = str(result.get("term_id") or args.get("term_id") or "").strip()
         if _t_id and result.get("ok") is True:
             if function_name == "local_terminal_open":
-                _agent_terminal.mark_agent_terminal(redis_client_user, user_id, active_device_id, _t_id)
+                _agent_terminal.mark_agent_terminal(
+                    redis_client_user, user_id, active_device_id, _t_id, conversation_id=conversation_id
+                )
             else:
+                # 不传 conversation_id：关终端未必发生在开它的那个对话里，让它按标记里记的归属去摘索引。
                 _agent_terminal.forget_agent_terminal(redis_client_user, user_id, active_device_id, _t_id)
     return result
 
@@ -4127,6 +4132,68 @@ async def cocoder_exec_command(
         "local_exec_command",
         {"device_id": active_device_id, "command": command},
     )
+
+
+@app.post("/api/cocoder/terminals")
+async def cocoder_terminals(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """本对话里 **agent 自己开的、此刻还活着的**交互式终端。
+
+    给「打开 Cocoder 工作区时补同步」用：终端 tab 的可见性今天来自布局桶，而布局桶是**创建
+    时刻的快照** —— 关掉工作区会把整个 cocoder 子桶 pop 掉，agent 终端的 PTY 却还在执行端上
+    活着（用户看不见、agent 还在用），再打开工作区也回不来。这个端点回答的正是「有哪些该被
+    接回 UI」，让可见性由「活着」派生而不是由那一次快照决定。
+
+    body: { "conversation_id": str }
+    返回: { "ok": True,
+            "terminals": [{device_id, term_id, cwd, buffered_bytes, total_lines, attached, alive}],
+            "offline_devices": [device_id, ...],   # 拿不到会话列表的机器（离线/超时），状态未知
+            "pruned": int }                        # 顺手从索引里摘掉的已死条目数
+
+    归属来自 Redis 索引（``agent_terminals:{uid}:{cid}``，见 tools.agent_terminal）：执行端的
+    session 表不知道自己属于哪个对话，而布局桶里那份归属会随关工作区被清掉。鉴权靠索引 key
+    自带 user_id —— 别的用户的终端根本不在这个集合里。
+    """
+    conversation_id = str(body.get("conversation_id") or "").strip()
+    if not conversation_id:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    registered = _agent_terminal.list_conversation_agent_terminals(
+        redis_client_user, user_id, conversation_id
+    )
+    if not registered:
+        return {"ok": True, "terminals": [], "offline_devices": [], "pruned": 0}
+
+    by_device: Dict[str, List[str]] = {}
+    for item in registered:
+        by_device.setdefault(item["device_id"], []).append(item["term_id"])
+
+    async def _list_one(device_id: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        # 软在线判定：离线机器直接跳过，不像 _cocoder_require_online_executor 那样 400 掉整个请求
+        #（多台执行端时，一台离线不该让另一台的终端也查不出来）。
+        try:
+            raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}") if redis_client_user else None
+            if not raw or not _executor_online_state(json.loads(raw)).get("online"):
+                return device_id, None
+        except Exception:  # noqa: BLE001
+            return device_id, None
+        return device_id, await _cocoder_run_local_tool(
+            user_id, device_id, "local_terminal_list", {"device_id": device_id}
+        )
+
+    pairs = await asyncio.gather(*[_list_one(d) for d in by_device])
+    # 「谁还活着 / 谁状态未知 / 谁已经死了」是策略，放在 tools.agent_terminal 里当纯函数测。
+    verdict = _agent_terminal.reconcile_agent_terminals(registered, dict(pairs))
+    pruned = _agent_terminal.prune_conversation_agent_terminals(
+        redis_client_user, user_id, conversation_id, verdict["dead"]
+    )
+    return {
+        "ok": True,
+        "terminals": verdict["terminals"],
+        "offline_devices": verdict["offline_devices"],
+        "pruned": pruned,
+    }
 
 
 @app.post("/api/tools/test/stream")

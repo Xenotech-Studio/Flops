@@ -24,6 +24,7 @@ os.environ.setdefault("FLOPS_SQLITE_PATH", os.path.join(tempfile.gettempdir(), "
 from llm_system.cocoder_layout import apply_cocoder_layout_after_terminal_open as apply_open  # noqa: E402
 from tools.agent_terminal import (  # noqa: E402
     TERMINAL_KEYS,
+    agent_terminal_conv_index_key,
     agent_terminal_key,
     build_terminal_send_review,
     combine_terminal_send_args,
@@ -31,7 +32,12 @@ from tools.agent_terminal import (  # noqa: E402
     forget_agent_terminal,
     is_agent_terminal,
     is_escape_literal_only,
+    list_conversation_agent_terminals,
     mark_agent_terminal,
+    parse_agent_terminal_member,
+    prune_conversation_agent_terminals,
+    reconcile_agent_terminals,
+    read_agent_terminal,
     scan_terminal_input,
     unknown_terminal_keys,
 )
@@ -43,27 +49,59 @@ OPEN_OK = {"ok": True, "term_id": TERM, "device_id": DEV, "cwd": "/ws"}
 
 
 class FakeRedis:
-    """够用的假 Redis：本模块只用 set/exists/delete，且要能模拟「读写都炸」。"""
+    """够用的假 Redis：string 的 set/get/delete + set 的 sadd/srem/smembers/expire，
+    且要能模拟「读写都炸」。"""
 
     def __init__(self, *, broken=False):
         self.store = {}
+        self.sets = {}
+        self.expires = {}
         self.broken = broken
 
-    def set(self, key, value, ex=None):
+    def _guard(self):
         if self.broken:
             raise RuntimeError("redis down")
+
+    def set(self, key, value, ex=None):
+        self._guard()
         self.store[key] = value
         return True
 
+    def get(self, key):
+        self._guard()
+        return self.store.get(key)
+
     def exists(self, key):
-        if self.broken:
-            raise RuntimeError("redis down")
+        self._guard()
         return 1 if key in self.store else 0
 
     def delete(self, key):
-        if self.broken:
-            raise RuntimeError("redis down")
+        self._guard()
         self.store.pop(key, None)
+
+    def sadd(self, key, *members):
+        self._guard()
+        s = self.sets.setdefault(key, set())
+        before = len(s)
+        s.update(members)
+        return len(s) - before
+
+    def srem(self, key, *members):
+        self._guard()
+        s = self.sets.get(key) or set()
+        before = len(s)
+        for m in members:
+            s.discard(m)
+        return before - len(s)
+
+    def smembers(self, key):
+        self._guard()
+        return set(self.sets.get(key) or set())
+
+    def expire(self, key, seconds):
+        self._guard()
+        self.expires[key] = seconds
+        return True
 
 
 def conv_with_cocoder(**cocoder):
@@ -301,6 +339,157 @@ def test_mark_and_read_back_is_scoped_by_device():
     assert is_agent_terminal(r, "u2", DEV, TERM) is False
     assert agent_terminal_key("u1", DEV, TERM) == f"agent_terminal:u1:{DEV}:{TERM}"
     print("test_mark_and_read_back_is_scoped_by_device OK")
+
+
+def test_marker_records_the_owning_conversation():
+    """归属只能记在这里：执行端 session 不知道自己属于哪个对话，布局桶那份会被关工作区清掉。"""
+    r = FakeRedis()
+    mark_agent_terminal(r, "u1", DEV, TERM, conversation_id="conv1")
+    rec = read_agent_terminal(r, "u1", DEV, TERM)
+    assert rec["conversation_id"] == "conv1"
+    assert rec["device_id"] == DEV
+    assert isinstance(rec["opened_at"], int)
+    print("test_marker_records_the_owning_conversation OK")
+
+
+def test_legacy_marker_still_counts_as_an_agent_terminal():
+    """本次改动之前开的终端标记里是 "1"，不能被判成「不是 agent 终端」——
+    那会让那些终端的写入审核当场失效。"""
+    r = FakeRedis()
+    r.set(agent_terminal_key("u1", DEV, TERM), "1")
+    assert read_agent_terminal(r, "u1", DEV, TERM) == {}, "旧格式 = 存在但归属未知"
+    assert is_agent_terminal(r, "u1", DEV, TERM) is True
+    print("test_legacy_marker_still_counts_as_an_agent_terminal OK")
+
+
+def test_conversation_index_lists_only_its_own_terminals():
+    r = FakeRedis()
+    mark_agent_terminal(r, "u1", DEV, "t1", conversation_id="conv1")
+    mark_agent_terminal(r, "u1", "dev_other", "t2", conversation_id="conv1")
+    mark_agent_terminal(r, "u1", DEV, "t3", conversation_id="conv2")
+    got = list_conversation_agent_terminals(r, "u1", "conv1")
+    assert got == [{"device_id": DEV, "term_id": "t1"}, {"device_id": "dev_other", "term_id": "t2"}]
+    assert list_conversation_agent_terminals(r, "u1", "conv2") == [{"device_id": DEV, "term_id": "t3"}]
+    assert list_conversation_agent_terminals(r, "u2", "conv1") == [], "索引 key 带 user_id，跨用户查不到"
+    print("test_conversation_index_lists_only_its_own_terminals OK")
+
+
+def test_index_key_gets_a_ttl():
+    """索引是派生缓存，过期顶多少接回一个终端，不该永久堆在 Redis 里。"""
+    r = FakeRedis()
+    mark_agent_terminal(r, "u1", DEV, TERM, conversation_id="conv1")
+    assert r.expires.get(agent_terminal_conv_index_key("u1", "conv1")) > 0
+    print("test_index_key_gets_a_ttl OK")
+
+
+def test_close_removes_from_both_marker_and_index():
+    r = FakeRedis()
+    mark_agent_terminal(r, "u1", DEV, TERM, conversation_id="conv1")
+    forget_agent_terminal(r, "u1", DEV, TERM)   # 不传 cid：应从标记里读出归属再摘
+    assert is_agent_terminal(r, "u1", DEV, TERM) is False
+    assert list_conversation_agent_terminals(r, "u1", "conv1") == []
+    print("test_close_removes_from_both_marker_and_index OK")
+
+
+def test_close_from_another_conversation_still_removes_the_right_index_entry():
+    """agent 可以在别的对话里按 term_id 关终端 —— 拿当下对话去摘会摘错索引。"""
+    r = FakeRedis()
+    mark_agent_terminal(r, "u1", DEV, TERM, conversation_id="conv1")
+    forget_agent_terminal(r, "u1", DEV, TERM, conversation_id="")   # 调用方在 conv2 里，没传
+    assert list_conversation_agent_terminals(r, "u1", "conv1") == []
+    print("test_close_from_another_conversation_still_removes_the_right_index_entry OK")
+
+
+def test_prune_drops_only_what_it_is_told_to():
+    r = FakeRedis()
+    mark_agent_terminal(r, "u1", DEV, "t1", conversation_id="conv1")
+    mark_agent_terminal(r, "u1", DEV, "t2", conversation_id="conv1")
+    n = prune_conversation_agent_terminals(r, "u1", "conv1", [{"device_id": DEV, "term_id": "t1"}])
+    assert n == 1
+    assert list_conversation_agent_terminals(r, "u1", "conv1") == [{"device_id": DEV, "term_id": "t2"}]
+    assert prune_conversation_agent_terminals(r, "u1", "conv1", []) == 0, "空列表不该发 srem"
+    print("test_prune_drops_only_what_it_is_told_to OK")
+
+
+def test_member_encoding_round_trips():
+    assert parse_agent_terminal_member(f"{DEV}:{TERM}") == (DEV, TERM)
+    assert parse_agent_terminal_member(b"dev_x:abc") == ("dev_x", "abc")
+    for bad in ("", ":abc", "dev_x:", "noseparator"):
+        assert parse_agent_terminal_member(bad) is None, bad
+    print("test_member_encoding_round_trips OK")
+
+
+def test_index_writes_fail_open_when_redis_is_down():
+    r = FakeRedis(broken=True)
+    assert mark_agent_terminal(r, "u1", DEV, TERM, conversation_id="conv1") is False
+    assert list_conversation_agent_terminals(r, "u1", "conv1") == []
+    assert prune_conversation_agent_terminals(r, "u1", "conv1", [{"device_id": DEV, "term_id": TERM}]) == 0
+    forget_agent_terminal(r, "u1", DEV, TERM)  # 不抛
+    print("test_index_writes_fail_open_when_redis_is_down OK")
+
+
+def test_reconcile_splits_live_dead_and_unknown():
+    registered = [
+        {"device_id": "d1", "term_id": "alive1"},
+        {"device_id": "d1", "term_id": "gone1"},
+        {"device_id": "d2", "term_id": "whatever"},   # d2 离线 → 状态未知
+    ]
+    listings = {
+        "d1": {
+            "ok": True,
+            "terminals": [
+                {"term_id": "alive1", "alive": True, "origin": "agent", "cwd": "/ws",
+                 "buffered_bytes": 521, "total_lines": 12, "attached": False},
+            ],
+        },
+        "d2": None,
+    }
+    v = reconcile_agent_terminals(registered, listings)
+    assert [t["term_id"] for t in v["terminals"]] == ["alive1"]
+    assert v["terminals"][0]["cwd"] == "/ws" and v["terminals"][0]["buffered_bytes"] == 521
+    assert v["dead"] == [{"device_id": "d1", "term_id": "gone1"}]
+    assert v["offline_devices"] == ["d2"]
+    print("test_reconcile_splits_live_dead_and_unknown OK")
+
+
+def test_reconcile_never_declares_dead_on_an_unreachable_device():
+    """一次网络抖动就把用户的终端从索引里抹掉，是这条链路上最贵的错误。"""
+    registered = [{"device_id": "d1", "term_id": "t1"}]
+    for bad in (None, {}, {"ok": False, "error": "offline"}, "nonsense"):
+        v = reconcile_agent_terminals(registered, {"d1": bad})
+        assert v["dead"] == [], bad
+        assert v["offline_devices"] == ["d1"], bad
+        assert v["terminals"] == [], bad
+    print("test_reconcile_never_declares_dead_on_an_unreachable_device OK")
+
+
+def test_reconcile_skips_sessions_the_executor_says_are_the_users():
+    """term_id 被用户终端复用的极端情况：不接回，但也不判死（说不准就别删）。"""
+    v = reconcile_agent_terminals(
+        [{"device_id": "d1", "term_id": "t1"}],
+        {"d1": {"ok": True, "terminals": [{"term_id": "t1", "alive": True, "origin": "user"}]}},
+    )
+    assert v["terminals"] == [] and v["dead"] == []
+    print("test_reconcile_skips_sessions_the_executor_says_are_the_users OK")
+
+
+def test_reconcile_trusts_the_index_when_origin_is_absent():
+    """老执行端不上报 origin —— 索引本来就是归属的事实源，缺省按它认。"""
+    v = reconcile_agent_terminals(
+        [{"device_id": "d1", "term_id": "t1"}],
+        {"d1": {"ok": True, "terminals": [{"term_id": "t1", "alive": True}]}},
+    )
+    assert [t["term_id"] for t in v["terminals"]] == ["t1"]
+    print("test_reconcile_trusts_the_index_when_origin_is_absent OK")
+
+
+def test_reconcile_treats_exited_sessions_as_dead():
+    v = reconcile_agent_terminals(
+        [{"device_id": "d1", "term_id": "t1"}],
+        {"d1": {"ok": True, "terminals": [{"term_id": "t1", "alive": False, "origin": "agent"}]}},
+    )
+    assert v["dead"] == [{"device_id": "d1", "term_id": "t1"}]
+    print("test_reconcile_treats_exited_sessions_as_dead OK")
 
 
 def test_unmarked_terminal_is_treated_as_the_users_own():
