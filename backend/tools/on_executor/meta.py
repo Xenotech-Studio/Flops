@@ -37,14 +37,15 @@ PACKAGES = [
     },
     {
         "path": "/tools/on_executor/terminal",
-        "name": "终端回看工具包",
-        "description": "**只读**回看执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）的 scrollback，包含 local_terminal_read（按 tail/around 内容寻址读输出）和 local_terminal_list（列终端会话）。**永远不会向用户的 shell 写入任何输入**。需有在线执行端且打开本包后可用。",
-        "system_prompt": """## 终端回看工具包（已打开）
+        "name": "终端工具包",
+        "description": "看/用执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）：local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列终端会话），以及 local_terminal_send（**向用户已打开的终端写入输入，等价于替用户按键**，可回答交互提问、发 Ctrl+C 打断、在其已有环境里接着敲）。需有在线执行端且打开本包后可用；写入还需执行端具备 executor.terminal.input 能力。",
+        "system_prompt": """## 终端工具包（已打开）
 
 **何时用**
 - 用户在聊天中引用了一段终端输出（你会看到 shell_selection 资源引用，带 term_id + anchor_sha256），你想看那段前后的上下文 → local_terminal_read(mode="around", anchor_sha256=...)
 - 用户说「看看我那个终端里跑成什么样了」「终端里输出了什么」→ 先用 local_terminal_list 找终端，再 local_terminal_read(mode="tail")
 - 用户提到某个终端但没有给 term_id → local_terminal_list 列所有终端，记住 term_id 后用
+- 那个终端**卡在交互提问上**（y/N、选版本、要密码之外的输入）、或**跑飞了要打断**、或用户说「在我那个终端里接着敲…」→ local_terminal_send
 
 **工具**
 - **local_terminal_read**：只读取 scrollback。两种模式：
@@ -53,10 +54,16 @@ PACKAGES = [
   - anchor 不命中时降级返回尾部，不报错。终端已死返回 alive:false
   - TUI 全屏区段（vim/htop 等）无法还原成文本，折叠为一行占位
 - **local_terminal_list**：列出执行端上当前存在的终端会话（term_id / 存活 / cwd / 缓冲行数 / 是否 attach）
+- **local_terminal_send**：把 data 原样写进那个终端的 PTY —— **等于用户自己按下这些键**，用户在自己屏幕上会实时看到。
+  - **要执行必须自带结尾换行**：`data="git status\\n"`。没有 `\\n` 就只是把字符搁在那一行等用户按回车
+  - 控制字符照常生效：`\\x03`=Ctrl+C（打断当前前台进程）、`\\x04`=Ctrl+D（EOF）、`\\x1a`=Ctrl+Z、`\\t`=Tab 补全、`\\x1b`=Esc
+  - **写完立即返回，不回带输出**（也不等命令跑完）。要看结果：随后 local_terminal_read(mode="tail")，必要时隔一会儿再读一次
+  - 终端不存在/已退出 → ok:false；它**不会**替你新开终端
 
 **约束**
-- 只读：绝不向用户 shell 写输入。需要跑命令用 local_exec_command
-- 需要显式打开本包后才可用（list 会枚举用户所有终端，属于显式 opt-in）""",
+- **先看清再写**：这是往用户正在用的 shell 里注入按键，写错了他当场就会看到。不确定终端此刻停在哪一步（是不是真在等输入、前台跑着什么）就先 local_terminal_read 看尾部
+- **只是想跑条命令拿结果 → 用 local_exec_command**：那条路有独立环境与输出回传；local_terminal_send 是为「必须在用户那个会话里」的事准备的（交互提问、已 cd/已激活环境的上下文、打断正在跑的东西）
+- 需要显式打开本包后才可用（list 会枚举用户所有终端、send 会替他按键，都属于显式 opt-in）""",
     },
     {
         "path": "/tools/on_executor/browser",
