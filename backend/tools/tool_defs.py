@@ -739,6 +739,22 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_terminal_send",
+            "description": "向用户**已经打开着的交互式终端**（Cocoder 终端面板里那种）写入输入——**等价于用户自己在那个终端里敲了这些键**，因此**可能触发正在运行的命令**（回答 y/N 提问、给 REPL 喂一行代码、按回车让排队的命令跑起来），也可能打断它。data 原样送进 PTY，由 shell / 前台程序自行解释：**末尾没有 `\\n` 就只是把字符放进那一行、不会执行**；控制字符照常生效（`\\x03`=Ctrl+C 打断当前前台进程、`\\x04`=Ctrl+D 送 EOF、`\\x1b`=Esc、`\\t`=Tab 补全）。**本工具写完立即返回，不等命令跑完、也不回带输出**——终端输出是实时广播给用户屏幕的，你要看结果请随后用 local_terminal_read 回看。何时用它、何时不用：交互式提示卡住了、要中断跑飞的进程、要在用户那个已有环境/已 cd 好的会话里接着敲，用它；只是想跑一条独立命令拿结果，用 local_exec_command（那才有输出回传）。term_id 不知道就先 local_terminal_list。终端不存在或已退出会返回 ok:false，不会凭空开一个新终端。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
+                    "term_id": {"type": "string", "description": "目标终端会话 ID（来自 local_terminal_list，或用户引用终端片段时带的 term_id）。必须是该执行端上当前活着的终端。"},
+                    "data": {"type": "string", "description": "要写入的原始文本。**要执行一条命令必须自带结尾换行**（如 \"git status\\n\"）。控制字符直接用转义写：\\x03=Ctrl+C、\\x04=Ctrl+D、\\x1a=Ctrl+Z、\\r=回车、\\t=Tab。单次上限 16KB，但终端自己的行编辑缓冲只有 ~1KB：**别塞超长的单行**（会被终端丢字节），长内容改用 local_write_file 落文件再在终端里执行它。"}
+                },
+                "required": ["term_id", "data"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_terminal_list",
             "description": "列出执行端上当前存在的交互式终端会话：term_id / 是否存活 / 初始 cwd / 已缓冲行数 / 是否 attach 着客户端。用于「用户提到某个终端但没给 term_id」时先找到它，再用 local_terminal_read 回看。只读，不影响任何会话。",
             "parameters": {
@@ -1091,6 +1107,9 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_task_wait": ["executor.task.wait"],
     "local_terminal_read": ["executor.terminal"],
     "local_terminal_list": ["executor.terminal"],
+    # 写输入单列一位：老执行端只有读实现，沿用 executor.terminal 会把写工具也暴露给它们
+    # （模型调了才在执行端撞 unknown tool）。执行端升级后自然带上这位。
+    "local_terminal_send": ["executor.terminal.input"],
     # 内建浏览器（browser use）——桌面执行端专属
     "local_browser_navigate": ["executor.browser"],
     "local_browser_read": ["executor.browser"],
@@ -1150,11 +1169,13 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_typer_test",
         "local_progress_test",
     ],
-    # 终端回看：需要显式打开。read 只要有 term_id 就能用（无害），但 list 会枚举用户所有终端会话，
-    # 属于「主动窥视」——两个一起放进独立包，由用户/模型显式 open 后才可见。
+    # 终端：需要显式打开。read 只要有 term_id 就能用（无害），但 list 会枚举用户所有终端会话，
+    # 属于「主动窥视」；send 更进一步——它替用户按键。三个一起放进独立包，由用户/模型显式 open
+    # 后才可见（send 还另有能力位 executor.terminal.input 把老执行端挡在外面）。
     "/tools/on_executor/terminal": [
         "local_terminal_read",
         "local_terminal_list",
+        "local_terminal_send",
     ],
     # 内建浏览器工具包（虚拟包：工具由桌面执行端提供，服务端无 handler）。
     "/tools/on_executor/browser": [
