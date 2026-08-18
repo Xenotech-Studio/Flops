@@ -21,7 +21,10 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 # 那边的默认库路径是服务器上的 /home/ubuntu/database（本机不可写）。重定向到临时目录。
 os.environ.setdefault("FLOPS_SQLITE_PATH", os.path.join(tempfile.gettempdir(), "flops-test-agent-terminal.sqlite"))
 
-from llm_system.cocoder_layout import apply_cocoder_layout_after_terminal_open as apply_open  # noqa: E402
+from llm_system.cocoder_layout import (  # noqa: E402
+    apply_cocoder_layout_after_terminal_close as apply_close,
+    apply_cocoder_layout_after_terminal_open as apply_open,
+)
 from tools.agent_terminal import (  # noqa: E402
     TERMINAL_KEYS,
     agent_terminal_conv_index_key,
@@ -326,6 +329,68 @@ def test_replay_does_not_duplicate_the_tab():
     conv = conv_with_cocoder(open_files=[f"{TERM_KEY}||Agent 终端"])
     assert apply(conv) is None
     print("test_replay_does_not_duplicate_the_tab OK")
+
+
+# ── close 反向同步：把终端 tab 从桶里摘掉 ──────────────────────────────────────
+
+def close_apply(conv, *, args=None, result=None):
+    return apply_close(
+        conv, "conv1", "local_terminal_close", args or {},
+        result if result is not None else {"ok": True, "term_id": TERM, "device_id": DEV},
+        user_id="", redis_client=None,
+    )
+
+
+def test_close_removes_the_terminal_tab():
+    conv = conv_with_cocoder(
+        open_files=[f"{DEV}:/ws/a.py", f"{TERM_KEY}||Agent 终端"],
+        active_file=f"{DEV}:/ws/a.py",
+        active_term=TERM_KEY,
+    )
+    ev = close_apply(conv)
+    cc = ev["layout"]["cocoder"]
+    assert cc["open_files"] == [f"{DEV}:/ws/a.py"], "终端条目被摘掉，文件 tab 原样保留"
+    assert cc["active_term"] is None, "激活项跟着清掉"
+    assert "layout_mode" not in ev["layout"], "同投影：发整桶，不发单模式 delta"
+    assert ev["layout"]["active_mode"] == "cowriter", "关个终端不该把用户的左栏切走"
+    print("test_close_removes_the_terminal_tab OK")
+
+
+def test_close_repoints_active_term_to_a_survivor():
+    other = f"term:{DEV}:ffff0000ffff0000ffff0000"
+    conv = conv_with_cocoder(
+        open_files=[f"{TERM_KEY}||Agent 终端", f"{other}||Agent 终端 2"],
+        active_term=TERM_KEY,
+    )
+    cc = close_apply(conv)["layout"]["cocoder"]
+    assert cc["active_term"] == other, "激活项退到剩下的第一个终端"
+    print("test_close_repoints_active_term_to_a_survivor OK")
+
+
+def test_close_only_touches_the_exact_terminal():
+    """摘 tab 是减法，判据要严：同设备的别的终端、同 id 的别的设备都不能误伤。"""
+    same_dev_other = f"term:{DEV}:0000111122223333aaaabbbb"
+    other_dev_same_id = f"term:dev_other:{TERM}"
+    conv = conv_with_cocoder(open_files=[f"{same_dev_other}||x", f"{other_dev_same_id}||y", f"{TERM_KEY}||z"])
+    cc = close_apply(conv)["layout"]["cocoder"]
+    assert cc["open_files"] == [f"{same_dev_other}||x", f"{other_dev_same_id}||y"]
+    print("test_close_only_touches_the_exact_terminal OK")
+
+
+def test_close_of_an_unprojected_terminal_is_a_noop():
+    """agent 自己开的没投影过的终端（或用户已手动关掉的）→ 不白发一帧 SSE。"""
+    assert close_apply(conv_with_cocoder(open_files=[f"{DEV}:/ws/a.py"])) is None
+    assert close_apply({"cowriter_layout": {"active_mode": "default"}}) is None
+    print("test_close_of_an_unprojected_terminal_is_a_noop OK")
+
+
+def test_close_ignores_failures_and_foreign_tools():
+    assert close_apply(conv_with_cocoder(open_files=[f"{TERM_KEY}||x"]), result={"ok": False}) is None
+    assert apply_close(
+        conv_with_cocoder(open_files=[f"{TERM_KEY}||x"]), "conv1", "local_terminal_open", {},
+        {"ok": True, "term_id": TERM, "device_id": DEV},
+    ) is None
+    print("test_close_ignores_failures_and_foreign_tools OK")
 
 
 # ── 敏感扫描门 ────────────────────────────────────────────────────────────────

@@ -36,6 +36,7 @@ from llm_system.cowriter_layout import (
 logger = logging.getLogger(__name__)
 
 TERMINAL_OPEN_TOOL = "local_terminal_open"
+TERMINAL_CLOSE_TOOL = "local_terminal_close"
 
 _TERM_PREFIX = "term:"
 _TERM_NAME_SEP = "||"
@@ -134,4 +135,75 @@ def apply_cocoder_layout_after_terminal_open(
     }
 
 
-__all__ = ["TERMINAL_OPEN_TOOL", "apply_cocoder_layout_after_terminal_open"]
+def apply_cocoder_layout_after_terminal_close(
+    conversation: Dict[str, Any],
+    conversation_id: str,
+    tool_name: str,
+    parsed_args: Dict[str, Any],
+    result: Any,
+    user_id: str = "",
+    redis_client: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """``local_terminal_close`` 成功后把对应终端 tab 从 cocoder 桶里摘掉；返回整桶 SSE 帧或 None。
+
+    关掉的是 PTY，而 tab 是布局桶里的一条记录 —— 不同步的话用户会留着一个点开就"复活"成空壳
+    shell 的死 tab（执行端的 term_open 是 create-or-attach）。attach_only 已经从另一头堵住了
+    复活，这里再把记录本身清掉，让「agent 关了终端」在界面上就是"tab 消失"，与用户自己点 X 一致。
+
+    只覆盖**经工具关闭**这一条路：shell 自己 exit、detached TTL 回收都不经过这里，那些由客户端
+    的 term_exit / session_gone 分支标成「已结束」。
+
+    摘 tab 是**减法**，与投影那边的"只增"不同，所以判据要严：只摘 device_id + term_id 都对上的
+    那一条，绝不碰同名/同设备的其它终端。
+    """
+    if tool_name != TERMINAL_CLOSE_TOOL:
+        return None
+    if not _tool_result_ok(result):
+        return None
+    if not isinstance(parsed_args, dict):
+        parsed_args = {}
+    if not isinstance(result, dict):
+        return None
+    device_id = str(result.get("device_id") or parsed_args.get("device_id") or "").strip()
+    term_id = str(result.get("term_id") or parsed_args.get("term_id") or "").strip()
+    if not device_id or not term_id:
+        return None
+
+    base = _root_layout_base(conversation, user_id, conversation_id, redis_client)
+    bucket = bucketize_cowriter_layout(base.get("cowriter_layout"))
+    cocoder = bucket.get("cocoder")
+    if not isinstance(cocoder, dict) or not cocoder:
+        return None
+    key = f"{_TERM_PREFIX}{device_id}:{term_id}"
+    open_files = _strs(cocoder.get("open_files"))
+    kept = [x for x in open_files if _bare_term_key(x) != key]
+    if len(kept) == len(open_files):
+        return None  # 这个终端本来就不在布局里（没投影过 / 用户已关掉）——不白发一帧
+
+    slot = dict(cocoder)
+    slot["open_files"] = kept
+    if str(cocoder.get("active_term") or "").strip() == key:
+        # 激活项被摘了：退到剩下的第一个终端，一个都不剩就清空（与客户端 hydrate 的取法一致）。
+        remaining = [_bare_term_key(x) for x in kept if x.startswith(_TERM_PREFIX)]
+        slot["active_term"] = remaining[0] if remaining else None
+    bucket["cocoder"] = slot
+    # active_mode 不动：关个终端不该把用户的左栏切走（同投影那边的理由）。
+
+    seq = int(base.get("cowriter_layout_seq") or 0) + 1
+    conversation["cowriter_layout"] = bucket
+    conversation["cowriter_layout_seq"] = seq
+    _persist_layout_pair(conversation, user_id, conversation_id, redis_client)
+    return {
+        "type": "cowriter_layout",
+        "conversation_id": conversation_id,
+        "seq": seq,
+        "layout": bucket,
+    }
+
+
+__all__ = [
+    "TERMINAL_CLOSE_TOOL",
+    "TERMINAL_OPEN_TOOL",
+    "apply_cocoder_layout_after_terminal_close",
+    "apply_cocoder_layout_after_terminal_open",
+]

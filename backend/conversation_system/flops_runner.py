@@ -105,7 +105,10 @@ from flops_agent.engine.loop import (
     _tc_to_openai,
 )
 from llm_system.auxiliary_model import get_litellm_api_key, get_litellm_model_and_kwargs
-from llm_system.cocoder_layout import apply_cocoder_layout_after_terminal_open
+from llm_system.cocoder_layout import (
+    apply_cocoder_layout_after_terminal_close,
+    apply_cocoder_layout_after_terminal_open,
+)
 from llm_system.cowriter_layout import (
     apply_coplanner_layout_after_flowtask_tool,
     apply_cowriter_layout_after_flowdoc_tool,
@@ -2859,6 +2862,15 @@ class FlopsRunner(Runner):
         )
         if _cocoder:
             await self.emit(_ev.ProductEvent('cowriter_layout', _cocoder, ensure_ascii=False))
+        # local_terminal_close 的反向同步：把关掉的终端 tab 从 cocoder 桶里摘掉，
+        # 别给用户留一个点开就"复活"成空壳 shell 的死 tab。
+        _cocoder_closed = await asyncio.to_thread(
+            apply_cocoder_layout_after_terminal_close,
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result,
+            user_id=self.user_id,
+        )
+        if _cocoder_closed:
+            await self.emit(_ev.ProductEvent('cowriter_layout', _cocoder_closed, ensure_ascii=False))
         # ── per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
         # vision 收集 / skill 正文注入收集 ──
         if isinstance(result, dict):

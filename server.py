@@ -7391,7 +7391,10 @@ async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[s
         if not group or group["user_id"] != user_id or group["device_id"] != device_id:
             return  # 无客户端在看 / 归属不符：term_output 静默丢弃，执行端 scrollback 兜底
         mtype = data.get("type")
-        is_ready = mtype == "term_ready"
+        # session_gone 是 attach_only 的 term_open 的**回包**，与 term_ready 同属"谁问谁收"：
+        # 它必须消费掉 pending 队首（否则那条登记一直挂着，下一个客户端的 term_ready 会被投错人），
+        # 也不该广播（别的客户端没发 term_open，凭空收到"终端已结束"会把自己的 tab 也标死）。
+        is_ready = mtype == "term_ready" or (mtype == "term_error" and data.get("code") == "session_gone")
 
         if is_ready:
             # term_ready 归属触发它的那个客户端（pending 队首）——replay=True/False 同理，都是
@@ -7425,10 +7428,15 @@ async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[s
 async def ws_terminal(websocket: WebSocket):
     """交互式终端客户端通道（Cocoder 真终端）。
 
-    query 认证：access_token / device_id / term_id [/ cols / rows / cwd]。
+    query 认证：access_token / device_id / term_id [/ cols / rows / cwd / attach_only]。
     连上即向执行端发 term_open——执行端已有同 term_id 会话则视为 reattach（重放 scrollback），
     没有则 spawn 新 PTY。之后：客户端发 term_input/term_resize/term_kill（JSON），
     服务端推 term_ready/term_output/term_exit/term_error。
+
+    ``attach_only=1``：只接回旧会话，没有就回 ``term_error(code="session_gone")`` 而**不新建**。
+    客户端从布局里恢复出来的 tab 用它——那个 term_id 只是一条 UI 记录，session 可能早没了
+    （被关掉 / shell 自己 exit / TTL 回收），照旧 create 会给用户一个同 id 的空壳 shell：
+    画面干净、历史没了、cwd 退回默认目录。老执行端不认这个字段，行为与改动前一致（照旧 create）。
     """
     qp = websocket.query_params
     token = (qp.get("access_token") or "").strip()
@@ -7459,6 +7467,7 @@ async def ws_terminal(websocket: WebSocket):
     except (TypeError, ValueError):
         cols, rows = 80, 24
     cwd = (qp.get("cwd") or "").strip()
+    attach_only = str(qp.get("attach_only") or "").strip().lower() in ("1", "true", "yes")
 
     # 旧版执行端（无 executor.terminal 能力）收到 term_open 会静默忽略，客户端会白等——先拒掉。
     try:
@@ -7509,7 +7518,10 @@ async def ws_terminal(websocket: WebSocket):
     try:
         opened = await _terminal_send_to_executor(
             user_id, device_id,
-            {"type": "term_open", "term_id": term_id, "cols": cols, "rows": rows, "cwd": cwd},
+            {
+                "type": "term_open", "term_id": term_id, "cols": cols, "rows": rows, "cwd": cwd,
+                "attach_only": attach_only,
+            },
         )
         if not opened:
             await _fail(f"Executor {device_id} is offline")
