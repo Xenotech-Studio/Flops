@@ -3180,6 +3180,62 @@ register_upload_routes(
     extra_form_fields=["conversation_id"],
 )
 
+
+# ── Cocoder 非文本文件预览上传（独立桶，与聊天附件分家）──────────────────────────
+# 为什么不复用 /api/file_to_url：那条路落 CHAT_FILES/（聊天附件层级，且全线没有任何清理逻辑，
+# 对象永久保留）。人类在 Cocoder 里点开一张图只是「浏览」，产物不该混进附件体系、更不该永久堆积。
+# 这里换桶 + 换顶层前缀 + 换 Redis 进度命名空间，上传管线（流式 multipart / SSE 双通道进度 /
+# 并发闸 / 断连取消）完全复用 flow_upload。桶侧配了 7 天生命周期规则，过期对象自动清理。
+COCODER_PREVIEW_COS_BUCKET = "flops-cocoder-preview-1302933783"
+COCODER_PREVIEW_COS_PREFIX = "COCODER_PREVIEW"
+
+
+def _cocoder_preview_object_key_strategy(view) -> Tuple[str, str]:
+    """Cocoder 预览 COS key 策略：COCODER_PREVIEW/<user>/[<folder>/]<8hex>_<YYMMDDHHmm>_<原文件名>。
+
+    形状刻意与聊天附件同构（同一套防同名覆盖的 8hex + 分钟戳），只换顶层前缀——
+    排查问题时两边 key 长得一样，只看第一段就知道是哪条通道。
+    未登录不落本前缀：这条路由的 auth_resolver 是 strict 的，理论上到不了这个分支，兜底保持通用行为。
+    """
+    uid = str(getattr(view, "user_id", "") or "").strip()
+    safe = (view.safe_name or "file.bin").rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or "file.bin"
+    if not uid:
+        return str(view.form_fields.get("folder", "") or "").strip(), safe
+
+    parts = [COCODER_PREVIEW_COS_PREFIX, _f2u_sanitize_cos_path_segment(uid, 96)]
+    cf = str(view.form_fields.get("folder", "") or "").strip().replace("\\", "/").strip("/")
+    if cf:
+        uf = _f2u_sanitize_cos_path_segment(cf.split("/")[-1].strip(), 80)
+        if uf and uf != "f":
+            parts.append(uf)
+    folder = "/".join(parts) + "/"
+
+    pid = getattr(view, "progress_id", None)
+    if pid:
+        pid_tail = re.sub(r"[^a-fA-F0-9]", "", str(pid))[:8]
+        if len(pid_tail) < 4:
+            pid_tail = (pid_tail + secrets.token_hex(8))[:8]
+    else:
+        pid_tail = secrets.token_hex(4)
+    return folder, f"{pid_tail}_{_f2u_cos_minute_stamp_for_filename(view.started_ms)}_{safe}"
+
+
+register_upload_routes(
+    app,
+    redis_for_progress=lambda: redis_client_user,
+    auth_resolver=_flow_upload_resolve_bearer_user_id_strict,
+    auth_resolver_optional=_flow_upload_resolve_bearer_user_id_optional,
+    object_key_strategy=_cocoder_preview_object_key_strategy,
+    bucket=COCODER_PREVIEW_COS_BUCKET,
+    max_bytes=_FILE_TO_URL_MAX_BYTES,
+    max_concurrent=_FILE_TO_URL_MAX_CONCURRENT,
+    route_prefix="/api/cocoder_preview_upload",
+    # 独立 Redis 命名空间：与聊天上传的进度状态互不串台（progress_id 是各自生成的 uuid）。
+    redis_state_prefix="flops:cocoder_prev_prog:",
+    redis_owner_prefix="flops:cocoder_prev_prog_owner:",
+    extra_form_fields=["conversation_id"],
+)
+
 # 用户系统 API 已由 user_system 模块提供
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
@@ -4001,7 +4057,15 @@ async def cocoder_read_file(
     if not path:
         raise HTTPException(status_code=400, detail="path is required")
     active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_read_file")
-    arguments: Dict[str, Any] = {"device_id": active_device_id, "path": path}
+    # for_agent_vision=False：/api/cocoder/* 按定义是 UI 读路径，绝不是模型的视觉通道。
+    # 不带这个字段时执行端会对 png/jpg/gif/webp 走「上传 COS + 注入 isMeta image_url」，
+    # 于是用户在 Cocoder 里点一张图 = 静默往聊天附件桶里塞一个永久对象（且拿不到 content）。
+    # 由服务端强制关掉而不是让前端传：老版本 Desktop 也立刻受益，不用等客户端升级。
+    arguments: Dict[str, Any] = {
+        "device_id": active_device_id,
+        "path": path,
+        "for_agent_vision": False,
+    }
     for k in ("offset", "limit"):
         v = body.get(k)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -4044,7 +4108,12 @@ async def cocoder_read_files(
             user_id,
             active_device_id,
             "local_read_file",
-            {"device_id": active_device_id, "path": path, "max_bytes": max_bytes},
+            {
+                "device_id": active_device_id,
+                "path": path,
+                "max_bytes": max_bytes,
+                "for_agent_vision": False,  # 同 read_file：UI 读路径不走模型视觉上传
+            },
         )
         if not result.get("ok"):
             return {
@@ -4107,6 +4176,36 @@ async def cocoder_stat_file(
         user_id,
         active_device_id,
         "local_stat_file",
+        {"device_id": active_device_id, "path": path},
+    )
+
+
+@app.post("/api/cocoder/preview_url")
+async def cocoder_preview_url(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """把执行端上的一个非文本文件推到预览 COS 桶，返回可直接 <img>/<video> 用的 HTTPS URL。
+
+    body: { "device_id": str, "path": str }
+    返回: { "ok": True, "url", "filename", "mime_type", "size_bytes", "path" } | { "ok": False, "error" }
+
+    产物落 COCODER_PREVIEW/ 独立桶（7 天生命周期），不进聊天附件体系。
+    扩展名白名单由执行端 local_file_to_preview_url 强制（.env/.pem 等永远不可能走到这条路）。
+    老执行端没有 executor.files.preview_url 能力位 → 这里 400 "missing capabilities"，
+    前端据此提示「升级执行端以启用预览」，而不是让用户撞一个 Unknown local tool。
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    path = str(body.get("path") or "")
+    if not path:
+        raise HTTPException(status_code=400, detail="path is required")
+    active_device_id = _cocoder_require_online_executor(
+        user_id, device_id, "local_file_to_preview_url"
+    )
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_file_to_preview_url",
         {"device_id": active_device_id, "path": path},
     )
 
