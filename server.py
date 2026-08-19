@@ -4286,8 +4286,12 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
             return None
         return round(na / nb, 3)
 
-    # 帧率只有「真的是动态视频」才给：ffprobe 对单帧图片（png/jpg/webp）也会报
-    # r_frame_rate=25/1 这种凭空的默认值，照抄会让一张 PNG 显示「25 fps」。
+    # 「是不是真的动态视频」——这条判据下游要用两次，所以随结果一起回传（is_motion）。
+    #
+    # 关键前提：ffprobe 对**静态图片也返回 codec_type=video 的流**（一张 JPG 会报
+    # codec=mjpeg、pix_fmt=yuvj420p，甚至 r_frame_rate=25/1 这种凭空默认值）。
+    # 所以「有 video 流」根本不能当作「这是视频」——前端若照着 video 流有没有来决定
+    # 显不显示编码/像素格式/码率，一张 JPG 就会摆出一副视频的样子。
     # 判据用 nb_frames>1 或有 duration —— 静态图两者都没有。
     nb_frames = None
     if video:
@@ -4300,6 +4304,9 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
 
     return {
         "ok": True,
+        # 前端据此决定「视频专属字段」显不显示（编码 / 像素格式 / 码率 / 音频轨）。
+        # 不能让前端自己按 video 是否为 None 判断——静态图也有 video 流，见上方注释。
+        "is_motion": is_motion,
         "container": fmt.get("format_long_name") or fmt.get("format_name") or None,
         "container_short": fmt.get("format_name") or None,
         "duration": duration,
