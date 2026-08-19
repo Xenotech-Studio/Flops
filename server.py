@@ -4300,7 +4300,25 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
         except (TypeError, ValueError):
             nb_frames = None
     duration = _num(fmt.get("duration"))
-    is_motion = bool(video) and ((nb_frames or 0) > 1 or (duration or 0) > 0)
+
+    # 判据必须先看**容器**，不能只看 duration/帧数：
+    #   · ffmpeg 的 image2 demuxer 会给单帧 JPG 编一个 duration=0.04（= 1 帧 × 假的 25fps），
+    #     光看 duration>0 会把每一张 JPG 都判成视频（连帧率都会显示成 25fps）。
+    #   · png/webp/bmp 走 *_pipe demuxer，没有 duration —— 躲过一劫纯属侥幸，不能依赖。
+    # 静态图容器：image2 / image2pipe / 各种 *_pipe（png_pipe、jpeg_pipe、webp_pipe…）。
+    # 再补一条 nb_frames == 1：AVIF/HEIF 这类装在 mp4 系容器里的静态图不会命中上面的名字。
+    # GIF 例外地留给帧数/时长判断——它本来就既能静态也能动画，容器名区分不了。
+    fmt_name = str(fmt.get("format_name") or "").lower()
+    is_still_container = (
+        fmt_name in ("image2", "image2pipe")
+        or fmt_name.endswith("_pipe")
+        or nb_frames == 1
+    )
+    is_motion = (
+        bool(video)
+        and not is_still_container
+        and ((nb_frames or 0) > 1 or (duration or 0) > 0)
+    )
 
     return {
         "ok": True,
