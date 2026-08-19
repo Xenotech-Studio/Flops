@@ -1159,6 +1159,9 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_write_file": ["executor.files.write"],
     "local_edit_file": ["executor.files.write"],
     "local_file_to_attachment_url": ["executor.files.read"],
+    # Cocoder 非文本预览：单列能力位（不复用 files.read），让老执行端在 UI 上被识别为
+    # 「不支持预览」而不是调过去才撞 Unknown local tool。非模型工具，只经 /api/cocoder/preview_url 调用。
+    "local_file_to_preview_url": ["executor.files.preview_url"],
     "local_url_to_workspace_file": ["executor.files.write"],
     "local_flowdrive_download": ["executor.files.write"],
     "local_detect_run_summary": ["executor.project.run_summary"],
