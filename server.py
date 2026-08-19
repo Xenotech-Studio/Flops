@@ -4243,7 +4243,8 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
         "-show_entries",
         "format=format_name,format_long_name,duration,bit_rate:"
         "stream=codec_name,codec_long_name,codec_type,profile,width,height,"
-        "pix_fmt,avg_frame_rate,r_frame_rate,bit_rate,nb_frames,sample_rate,channels",
+        "pix_fmt,color_space,color_range,bits_per_raw_sample,"
+        "avg_frame_rate,r_frame_rate,bit_rate,nb_frames,sample_rate,channels",
         "-of", "json",
         url,
     ]
@@ -4336,7 +4337,14 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
                 "profile": video.get("profile") or None,
                 "width": video.get("width"),
                 "height": video.get("height"),
+                # 以下四个是「编码/像素层面」的属性，**静态图片同样有意义**（JPEG 的
+                # yuvj444p/bt470bg/8bit 是这张图的真实信息），所以不跟 is_motion 绑定，
+                # 由前端无条件显示。各格式给的字段不全（PNG 没有 color_space、
+                # MP4 没有 color_range…），缺的就是 None，前端空值行整条不渲染。
                 "pix_fmt": video.get("pix_fmt") or None,
+                "color_space": video.get("color_space") or None,
+                "color_range": video.get("color_range") or None,
+                "bits_per_raw_sample": video.get("bits_per_raw_sample") or None,
                 "fps": _fps(video.get("avg_frame_rate")) or _fps(video.get("r_frame_rate")) if is_motion else None,
                 "nb_frames": nb_frames,
                 "bit_rate": _num(video.get("bit_rate")),
