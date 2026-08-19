@@ -43,6 +43,7 @@ import secrets
 import os
 import asyncio
 import queue
+import subprocess
 import threading
 import contextvars
 import copy
@@ -61,7 +62,7 @@ from conversation_system.flops_runner import (
     _executor_resume_tool_call_ids,
 )
 from flops_agent.engine.context import AgentContext
-from urllib.parse import unquote, urlencode
+from urllib.parse import unquote, urlencode, urlparse
 
 from common.terminal_normalize import (
     finalize_exec_terminal_result,
@@ -4208,6 +4209,154 @@ async def cocoder_preview_url(
         "local_file_to_preview_url",
         {"device_id": active_device_id, "path": path},
     )
+
+
+# ffprobe 是子进程，且要访问网络 URL：并发闸 + 超时都不能少，否则一串大文件探测能把
+# 事件循环的线程池占满。探测本身只读文件头（实测 PNG 0.17s / H.264 mp4 0.39s）。
+_COCODER_MEDIA_INFO_SEM = asyncio.Semaphore(4)
+_COCODER_MEDIA_INFO_TIMEOUT_S = 12.0
+
+
+def _cocoder_media_info_url_allowed(url: str) -> bool:
+    """URL 必须落在 Cocoder 预览桶的 COCODER_PREVIEW/ 前缀下。
+
+    这不是形式主义：ffprobe 会真的去访问传进来的 URL，不限制就是一个任意 URL 的
+    SSRF 出口（内网地址、file:// 之类）。与 /api/preview/trigger 拒绝非 CHAT_FILES /
+    DOC_ATTACHMENTS 的 URL 同一套思路。
+    """
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False
+    if (u.scheme or "").lower() != "https":
+        return False
+    expected_host = f"{COCODER_PREVIEW_COS_BUCKET}.cos.ap-guangzhou.myqcloud.com"
+    if (u.netloc or "").lower() != expected_host:
+        return False
+    return (u.path or "").lstrip("/").startswith(f"{COCODER_PREVIEW_COS_PREFIX}/")
+
+
+def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
+    """对 URL 跑一次 ffprobe，返回归一化的媒体信息 dict（失败返回 {"ok": False, ...}）。"""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries",
+        "format=format_name,format_long_name,duration,bit_rate:"
+        "stream=codec_name,codec_long_name,codec_type,profile,width,height,"
+        "pix_fmt,avg_frame_rate,r_frame_rate,bit_rate,nb_frames,sample_rate,channels",
+        "-of", "json",
+        url,
+    ]
+    try:
+        out = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=_COCODER_MEDIA_INFO_TIMEOUT_S, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "ffprobe 超时"}
+    except FileNotFoundError:
+        return {"ok": False, "error": "服务端未安装 ffprobe"}
+    except OSError as exc:
+        return {"ok": False, "error": f"ffprobe 启动失败: {exc}"}
+    if out.returncode != 0:
+        return {"ok": False, "error": (out.stderr or "ffprobe 失败").strip()[:300]}
+    try:
+        data = json.loads(out.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "ffprobe 输出不是合法 JSON"}
+
+    streams = [s for s in (data.get("streams") or []) if isinstance(s, dict)]
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    def _fps(raw):
+        """'30/1' → 30.0；'0/0'（静态图/未知）→ None。"""
+        if not raw or not isinstance(raw, str) or "/" not in raw:
+            return None
+        a, _, b = raw.partition("/")
+        na, nb = _num(a), _num(b)
+        if not na or not nb:
+            return None
+        return round(na / nb, 3)
+
+    # 帧率只有「真的是动态视频」才给：ffprobe 对单帧图片（png/jpg/webp）也会报
+    # r_frame_rate=25/1 这种凭空的默认值，照抄会让一张 PNG 显示「25 fps」。
+    # 判据用 nb_frames>1 或有 duration —— 静态图两者都没有。
+    nb_frames = None
+    if video:
+        try:
+            nb_frames = int(video.get("nb_frames"))
+        except (TypeError, ValueError):
+            nb_frames = None
+    duration = _num(fmt.get("duration"))
+    is_motion = bool(video) and ((nb_frames or 0) > 1 or (duration or 0) > 0)
+
+    return {
+        "ok": True,
+        "container": fmt.get("format_long_name") or fmt.get("format_name") or None,
+        "container_short": fmt.get("format_name") or None,
+        "duration": duration,
+        "bit_rate": _num(fmt.get("bit_rate")),
+        "video": (
+            {
+                "codec": video.get("codec_name") or None,
+                "codec_long": video.get("codec_long_name") or None,
+                "profile": video.get("profile") or None,
+                "width": video.get("width"),
+                "height": video.get("height"),
+                "pix_fmt": video.get("pix_fmt") or None,
+                "fps": _fps(video.get("avg_frame_rate")) or _fps(video.get("r_frame_rate")) if is_motion else None,
+                "nb_frames": nb_frames,
+                "bit_rate": _num(video.get("bit_rate")),
+            }
+            if video
+            else None
+        ),
+        "audio": (
+            {
+                "codec": audio.get("codec_name") or None,
+                "sample_rate": audio.get("sample_rate"),
+                "channels": audio.get("channels"),
+            }
+            if audio
+            else None
+        ),
+    }
+
+
+@app.post("/api/cocoder/media_info")
+async def cocoder_media_info(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """对已上传到预览桶的媒体文件跑 ffprobe，返回编码 / 帧率 / 像素格式等深层元数据。
+
+    body: { "url": str }（必须是 /api/cocoder/preview_url 返回的预览桶 URL）
+    返回: { "ok": True, container, duration, bit_rate, video:{...}, audio:{...} }
+        | { "ok": False, "error" }
+
+    为什么在服务端而不是执行端：执行端没有 ffprobe，也不能假设用户机器装了（不是
+    Python 依赖）；而服务端本来就用 ffprobe 跑视频转码流水线，且文件此刻已经在 COS
+    上有公网 URL —— ffprobe 直接读 URL 只取文件头，不必下载整个文件。
+    前端能自己拿到的（宽高、时长、大小、扩展名）不走这条路，那些是零成本的 DOM 属性。
+    """
+    url = str(body.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    if not _cocoder_media_info_url_allowed(url):
+        raise HTTPException(
+            status_code=400,
+            detail="url 不在 Cocoder 预览桶内；拒绝探测",
+        )
+    async with _COCODER_MEDIA_INFO_SEM:
+        return await asyncio.to_thread(_cocoder_run_ffprobe, url)
 
 
 @app.post("/api/cocoder/exec_command")
