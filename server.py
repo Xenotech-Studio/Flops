@@ -1766,7 +1766,15 @@ async def _execute_via_executor(
         # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
         _bg_kcb = None
         _bg_kab = None
-        if function_name == "local_exec_command" and bool(args.get("background")) and conversation_id:
+        _needs_key_blobs = conversation_id and (
+            (function_name == "local_exec_command" and bool(args.get("background")))
+            # 内建浏览器：任何一次交互都可能**异步**触发下载（下载型链接 target=_blank +
+            # Content-Disposition），而下载完成事件是脱离这次 run_tool 单独回报的，同样要
+            # 在加密对话空闲时唤起 run —— 所以和后台命令一样需要这份 blob。执行端会把它
+            # 按对话缓存起来，供随后到达的下载事件算 wire（见 report_browser_download_event）。
+            or function_name.startswith("local_browser_")
+        )
+        if _needs_key_blobs:
             _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
         result = await dispatch(
             function_name, args, k_conv_blob=_bg_kcb, k_agent_blob=_bg_kab
@@ -7482,6 +7490,17 @@ async def ws_executor(websocket: WebSocket):
                             "cwd": data.get("cwd"),
                             "device_id": device_id,
                             "ended_at": data.get("ended_at"),
+                            # kind：事件种类。缺省（旧执行端 / 后台命令）= 子进程任务完成，
+                            # 渲染成【后台任务完成】那套。目前另有 "browser_download"
+                            # （内建浏览器下载，分 started/done 两阶段），下面几个 download_*
+                            # 字段只在那种 kind 下有值。渲染分支见 task_events.py。
+                            "kind": data.get("kind") or "",
+                            "phase": data.get("phase") or "",
+                            "download_url": data.get("download_url") or "",
+                            "download_filename": data.get("download_filename") or "",
+                            "download_save_path": data.get("download_save_path") or "",
+                            "download_total_bytes": data.get("download_total_bytes") or 0,
+                            "download_received_bytes": data.get("download_received_bytes") or 0,
                         },
                     )
                 except Exception as _e:

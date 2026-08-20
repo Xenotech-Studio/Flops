@@ -16,10 +16,83 @@ from conversation_system.message_crypto import decrypt_message_for_use
 logger = logging.getLogger(__name__)
 
 
+def _human_bytes(n: Any) -> str:
+    try:
+        b = int(n or 0)
+    except (TypeError, ValueError):
+        return ""
+    if b <= 0:
+        return ""
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024 or unit == "GB":
+            return f"{b:.0f} {unit}" if unit == "B" else f"{b:.1f} {unit}"
+        b /= 1024.0
+    return ""
+
+
+def _format_browser_download_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """内建浏览器下载事件 → isMeta 正文。分**两个阶段**，各发一条。
+
+    分两条而不是等下载完再发一条，是因为触发那一刻 agent 多半正卡在「我点了一下、
+    什么都没发生」的困惑里（下载型链接会开一个 about:blank 窗口就没了下文）——先告诉它
+    "下载已经开始、会落到哪"，它才能安心往下走，而不是反复重试点击。
+    中途进度不推：那是秒级到分钟级的事，每变一次塞一条 isMeta 会把对话冲垮。
+    """
+    phase = str(event.get("phase") or "").strip()
+    filename = (event.get("download_filename") or "").strip()
+    save_path = (event.get("download_save_path") or "").strip()
+    url = (event.get("download_url") or "").strip()
+    total = _human_bytes(event.get("download_total_bytes"))
+    received = _human_bytes(event.get("download_received_bytes"))
+    status = str(event.get("status") or "").strip()
+
+    if phase == "started":
+        lines: List[str] = ["【浏览器下载已开始】"]
+        if filename:
+            lines.append(f"- 文件: {filename}")
+        if total:
+            lines.append(f"- 大小: {total}")
+        if save_path:
+            lines.append(f"- 将保存到: {save_path}")
+        if url:
+            lines.append(f"- 来源: {url if len(url) <= 300 else url[:297] + '...'}")
+        lines.append("")
+        lines.append(
+            "这是页面上的链接触发的自动下载（已接管，不会弹系统保存框）。"
+            "**不必反复点那个链接**；下载完成后你会收到另一条通知。"
+            "想提前确认进度，可以用 local_list_files 看上面那个目录。"
+        )
+        return "\n".join(lines)
+
+    ok = status in ("completed", "") or status == "completed"
+    lines = ["【浏览器下载完成】" if ok else "【浏览器下载未完成】"]
+    if filename:
+        lines.append(f"- 文件: {filename}")
+    if save_path:
+        lines.append(f"- 结果在: {save_path}")
+    if received:
+        lines.append(f"- 已接收: {received}" + (f" / {total}" if total else ""))
+    if not ok and status:
+        lines.append(f"- 状态: {status}（interrupted=网络中断，cancelled=被取消）")
+    if url:
+        lines.append(f"- 来源: {url if len(url) <= 300 else url[:297] + '...'}")
+    lines.append("")
+    if ok:
+        lines.append("文件已经在本机执行端上，可直接用 local_read_file / local_exec_command 处理它。")
+    else:
+        lines.append("下载没有正常结束。可以重新触发一次，或改用 local_exec_command 走命令行下载。")
+    return "\n".join(lines)
+
+
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
     用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
-    带 log_tail 的就直接把尾部输出片段附进来，省一次 local_read_file。"""
+    带 log_tail 的就直接把尾部输出片段附进来，省一次 local_read_file。
+
+    kind 分流：这条通道原本只走「子进程任务完成」，现在也承载执行端侧其它异步事件
+    （首个是内建浏览器下载）。缺省 kind（旧执行端）仍按后台任务渲染，不影响既有行为。"""
+    if str(event.get("kind") or "") == "browser_download":
+        return _format_browser_download_as_meta_user_content(event)
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")
