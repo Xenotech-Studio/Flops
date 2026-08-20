@@ -35,6 +35,21 @@ function ReplayIcon() {
   );
 }
 
+/** 字节数 → 紧凑文案。后端那份 isMeta 正文里也有同款换算，这里是给卡片用的独立实现
+ *  （前端拿到的是原始字节数，不该反过来去解析正文文本）。 */
+export function formatTaskBytes(n) {
+  const b = typeof n === 'number' ? n : Number(n);
+  if (!Number.isFinite(b) || b <= 0) return null;
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = b;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${units[i]}`;
+}
+
 function TaskEventField({ label, value, mono }) {
   if (value == null || value === '') return null;
   return (
@@ -48,7 +63,11 @@ function TaskEventField({ label, value, mono }) {
 }
 
 /**
- * 后台任务完成事件卡片。
+ * 执行端异步事件卡片（后台命令完成 / 浏览器下载 …）。
+ *
+ * **标题、失败判定、展开字段三者都按 ev.kind 走**，不再假定"事件 = 后台命令退出"：
+ * 那套假定在下载事件上会闹两个笑话——中间态 running 被判成失败染红，以及不论什么事件
+ * 都叫「后台任务完成」、展开还全是 command/cwd/log 这些用不上的字段。
  * - variant='trigger'（agent 空闲被它唤醒、自成一轮）：排版对齐用户消息——右对齐、黑底气泡、
  *   同 max-width、顶部时间、底部小操作按钮（复制 / 重新处理）。
  * - variant='injection'（agent 工作期间穿插）：保持灰色全宽 inline 条。
@@ -65,15 +84,54 @@ export default function TaskEventCard({
   const ev = taskEvent || {};
   const status = String(ev.status || 'exited').trim();
   const exitCode = ev.exit_code;
+  /** 事件种类。空 = 后台命令（历史唯一种类，旧执行端也不带这个字段）。 */
+  const kind = String(ev.kind || '').trim();
+  const isDownload = kind === 'browser_download';
+  const phase = String(ev.phase || '').trim();
+
+  /** **只有明确的失败信号才算失败**，其余（含进行中、未知）一律中性。
+   *
+   *  从前是「不是 completed / exited 就算失败」——那是照"进程已退出"写的判据，它的世界里
+   *  只有终态。浏览器下载带进来一个 running 中间态，于是「下载已开始」被整条染成红色，
+   *  用户看到"一个失败一个成功"。反过来写之后，将来再加事件种类也不会被误伤。 */
   const failed =
-    (status !== 'completed' && status !== 'exited') ||
+    ['interrupted', 'cancelled', 'canceled', 'failed', 'error'].includes(status.toLowerCase()) ||
     (typeof exitCode === 'number' && exitCode !== 0);
-  const desc = typeof ev.description === 'string' ? ev.description.trim() : '';
+
+  const dlFilename = typeof ev.download_filename === 'string' ? ev.download_filename.trim() : '';
+  const dlSavePath = typeof ev.download_save_path === 'string' ? ev.download_save_path.trim() : '';
+  const dlUrl = typeof ev.download_url === 'string' ? ev.download_url.trim() : '';
+  const dlTotal = formatTaskBytes(ev.download_total_bytes);
+  const dlReceived = formatTaskBytes(ev.download_received_bytes);
+
+  // 标题不再写死。下载事件分三态，其余保持原文案。
+  const title = isDownload
+    ? phase === 'started'
+      ? '浏览器下载已开始'
+      : failed
+        ? '浏览器下载未完成'
+        : '浏览器下载完成'
+    : '后台任务完成';
+
+  // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名——
+  // 那是这类事件里最该一眼看到的东西。
+  const desc = isDownload
+    ? dlFilename
+    : typeof ev.description === 'string'
+      ? ev.description.trim()
+      : '';
   const runtime = formatTaskRuntime(ev.runtime_seconds);
   const tail = typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
-  const summary = [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
-    .filter(Boolean)
-    .join(' · ');
+  // 右侧摘要：下载看字节数（exit_code / runtime 对它没有意义），其余保持原样。
+  const summary = isDownload
+    ? phase === 'started'
+      ? dlTotal || '正在下载'
+      : dlReceived && dlTotal
+        ? `${dlReceived} / ${dlTotal}`
+        : dlReceived || dlTotal || status
+    : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
+        .filter(Boolean)
+        .join(' · ');
   const logVal = ev.log_path
     ? `${ev.log_path}${typeof ev.log_size_bytes === 'number' ? ` (${ev.log_size_bytes} bytes)` : ''}`
     : '';
@@ -81,7 +139,7 @@ export default function TaskEventCard({
   const copyText =
     typeof content === 'string' && content.trim()
       ? content
-      : `后台任务完成 ${desc} ${summary}`.trim();
+      : `${title} ${desc} ${summary}`.trim();
   const handleCopy = useCallback(async () => {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -109,10 +167,10 @@ export default function TaskEventCard({
       className={variant === 'trigger' ? 'task-event-head task-event-head--trigger' : 'task-event-head'}
       onClick={() => setOpen((v) => !v)}
       aria-expanded={open}
-      title={desc || '后台任务完成'}
+      title={desc || title}
     >
       <span className="task-event-dot" aria-hidden="true" />
-      <span className="task-event-title">后台任务完成</span>
+      <span className="task-event-title">{title}</span>
       <span className="task-event-desc">{desc}</span>
       <span className="task-event-status">{summary}</span>
       <span
@@ -124,23 +182,66 @@ export default function TaskEventCard({
     </button>
   );
 
-  const body = open ? (
-    <div className={variant === 'trigger' ? 'task-event-body task-event-body--trigger' : 'task-event-body'}>
+  // 展开区按事件种类换字段组：exec 的 command/cwd/log 对下载毫无意义，而下载真正要给人看的
+  // 是「文件叫什么、多大、存到哪、从哪来」——尤其**保存路径**，那是用户点开这张卡的首要目的。
+  const bodyFields = isDownload ? (
+    <>
+      <TaskEventField label="文件" value={dlFilename} mono />
+      <TaskEventField
+        label={phase === 'started' ? '大小' : '已接收'}
+        value={
+          phase === 'started'
+            ? dlTotal
+            : dlReceived && dlTotal
+              ? `${dlReceived} / ${dlTotal}`
+              : dlReceived || dlTotal
+        }
+      />
+      <TaskEventField label={phase === 'started' ? '将保存到' : '保存在'} value={dlSavePath} mono />
+      <TaskEventField label="来源" value={dlUrl} mono />
+      <TaskEventField label="device_id" value={ev.device_id} mono />
+      <TaskEventField label="ended_at" value={ev.ended_at} />
+    </>
+  ) : (
+    <>
       <TaskEventField label="task_id" value={ev.task_id} mono />
       <TaskEventField label="command" value={ev.command} mono />
       <TaskEventField label="cwd" value={ev.cwd} mono />
       <TaskEventField label="log" value={logVal} mono />
       <TaskEventField label="device_id" value={ev.device_id} mono />
       <TaskEventField label="ended_at" value={ev.ended_at} />
-      {tail ? (
-        <div className="task-event-tailwrap">
-          <span className="task-event-key">
-            输出片段（log 尾部）{ev.log_tail_truncated ? ' · 已截断' : ''}
-          </span>
-          <pre className="task-event-tail">{tail}</pre>
-        </div>
-      ) : null}
-      <div className="task-event-hint">完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。</div>
+    </>
+  );
+
+  const hint = isDownload
+    ? failed
+      ? '下载没有正常结束。可以重新触发一次，或改用命令行下载。'
+      : '文件已经在执行端本机，可直接用 local_read_file 处理它。'
+    : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
+
+  /** 兜底：将来出现我们还没写字段组的新 kind 时，直接把正文原样显示出来，
+   *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的两类不走这条。 */
+  const unknownKind = !!kind && !isDownload;
+  const rawContent = typeof content === 'string' ? content.trim() : '';
+
+  const body = open ? (
+    <div className={variant === 'trigger' ? 'task-event-body task-event-body--trigger' : 'task-event-body'}>
+      {unknownKind && rawContent ? (
+        <pre className="task-event-tail">{rawContent}</pre>
+      ) : (
+        <>
+          {bodyFields}
+          {tail ? (
+            <div className="task-event-tailwrap">
+              <span className="task-event-key">
+                输出片段（log 尾部）{ev.log_tail_truncated ? ' · 已截断' : ''}
+              </span>
+              <pre className="task-event-tail">{tail}</pre>
+            </div>
+          ) : null}
+          <div className="task-event-hint">{hint}</div>
+        </>
+      )}
     </div>
   ) : null;
 
