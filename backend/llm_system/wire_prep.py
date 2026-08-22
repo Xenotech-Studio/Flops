@@ -8,9 +8,24 @@ from typing import Any, Dict, List, Set
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from common.visual_widget_wire import strip_show_visual_widget_code
+from llm_system.model_identity import market_id_of
 from llm_system.reasoning_wire import extract_canonical_reasoning_text
 from llm_system.vision_caps import get_model_vision_capabilities
 from llm_system.image_prep import image_url_to_base64_data_uri
+
+# 「只吃 base64 data URI、拒绝远程 HTTPS 直链」的视觉供应商前缀（按 market_id 匹配）：
+# - kimicode/：Kimi K3 视觉 API 实测拒 HTTPS 直链（unsupported image url）；
+# - flops/ | flopslocal/：Flops 资源节点即本地 Ollama，其 OpenAI 兼容层
+#   (/v1/chat/completions) 只解析 image_url.url 里的 ``data:...;base64,`` 段，
+#   远程 URL 直接 "invalid image input"（ollama/ollama#6753）。
+# 门控恒以 market_id_of 剥 owner 后判定：运行时传进来的多是 owner 命名空间全 id
+# （flops_official:flops/qwen2.5-vl、steven:kimicode/k3），裸 startswith 会漏判。
+_BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/")
+
+
+def _model_requires_base64_image(model_id) -> bool:
+    market = market_id_of((model_id or "").strip())
+    return market.startswith(_BASE64_ONLY_IMAGE_MARKET_PREFIXES)
 
 _NONVISION_IMAGE_PLACEHOLDER_TEXT = (
     "[图片已隐藏 — 当前模型不支持视觉。可用 read_image(url=\"<该图直链>\", question=...) "
@@ -199,13 +214,14 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
 
 
 def materialize_image_urls_as_base64_for_model(messages, model_id):
-    """Kimi 等仅接受 base64 data URI 的视觉模型：把 HTTPS image_url 下载转为 data URI。
+    """Kimi / Ollama 资源节点等仅接受 base64 data URI 的视觉模型：把 HTTPS image_url 下载转为 data URI。
 
-    门控：model_id 以 kimicode/ 开头才转，否则零拷贝返回原 messages。
+    门控：market_id（剥 owner 后）落在 _BASE64_ONLY_IMAGE_MARKET_PREFIXES 才转，否则零拷贝返回原
+    messages。此函数排在 strip_image_url_parts_for_nonvision_model 之后：非视觉模型的 image_url 早已
+    被替换成文字占位，能走到这里的 image_url part 必属视觉模型，无需再判视觉能力。
     与 strip_image_url_parts_for_nonvision_model 风格一致：快扫→决定拷→只改有图的 message。
     """
-    market_id = (model_id or "").strip()
-    if not market_id.startswith("kimicode/"):
+    if not _model_requires_base64_image(model_id):
         return messages
     if not isinstance(messages, list):
         return messages
