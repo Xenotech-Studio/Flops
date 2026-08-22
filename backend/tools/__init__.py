@@ -36,7 +36,13 @@ from tools.navigation import (
     close_tool_packages_handler,
     select_default_executor_for_current_session_handler,
 )
-from tools.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_EXECUTOR_TOOLS, TITLE_AGENT_TOOLS
+from tools.tool_defs import (
+    LOCAL_EXECUTOR_TOOLS_BY_DOMAIN,
+    LOCAL_EXECUTOR_TOOLS,
+    TITLE_AGENT_TOOLS,
+    RESOURCE_NODE_TOOLS,
+    RESOURCE_NODE_TOOLS_BY_DOMAIN,
+)
 
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.general.visualize import get_visual_handler, show_visual_handler
@@ -552,6 +558,14 @@ def init_tool_registry():
     for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         for _tname in _tool_names:
             _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
+            if _tdef:
+                register_tool(_domain_path, _tname, _tdef, None)
+
+    # 资源节点工具包（Phase 1：微信）：虚拟包，工具由资源节点经 INVOKE 执行，服务端无 handler。
+    # 打开包 + 用户有在线且具备 resource.wechat 能力的节点时才加入 available_tools（见 chat_toolset）。
+    for _domain_path, _tool_names in RESOURCE_NODE_TOOLS_BY_DOMAIN.items():
+        for _tname in _tool_names:
+            _tdef = next((t for t in RESOURCE_NODE_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
             if _tdef:
                 register_tool(_domain_path, _tname, _tdef, None)
 

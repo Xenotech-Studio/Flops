@@ -13,6 +13,7 @@ import json
 import logging
 import threading
 import uuid
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import WebSocket
@@ -36,6 +37,15 @@ class ResourceNodeConnection:
         self.models: List[str] = []
         self.added_to_hub: bool = False
         self._send_lock = asyncio.Lock()
+        # Phase 0（路线乙）：鉴权/归属。auth 帧成功后填充 user_id；legacy 匿名节点保持空串。
+        # 契约见 FlopsResourceNode/docs/ws-auth-protocol.md @ v1。
+        self.user_id: str = ""
+        self.node_name: str = ""
+        self.capabilities: List[str] = []
+
+    @property
+    def is_authed(self) -> bool:
+        return bool(self.user_id)
 
     async def send_json(self, data: Dict[str, Any]) -> None:
         async with self._send_lock:
@@ -117,6 +127,75 @@ class ResourceNodeHub:
             if _conn_has_model(c):
                 return c
         return None
+
+    def list_online_nodes_for_user(self, user_id: str) -> List[Dict[str, Any]]:
+        """当前用户在线（活连接）的资源节点摘要，供工具可见性/能力并集用。
+        以内存活连接为准（真正能发帧的），只取已鉴权连接。"""
+        if not user_id:
+            return []
+        with self._conn_lock:
+            conns = list(self._connections)
+        rows: List[Dict[str, Any]] = []
+        for c in conns:
+            if not c.user_id or c.user_id != user_id:
+                continue
+            rows.append(
+                {
+                    "node_id": (c.node_id or "").strip() or "unknown",
+                    "node_name": c.node_name or "",
+                    "capabilities": list(c.capabilities or []),
+                }
+            )
+        return rows
+
+    def pick_connection_for_user_capability(
+        self, user_id: str, capability: str, node_id: Optional[str] = None
+    ) -> tuple[Optional["ResourceNodeConnection"], Optional[Dict[str, Any]]]:
+        """选出「属于 user_id、且 capabilities 含 capability」的活连接。
+        - node_id 指定：必须命中该节点且具备该能力，否则错误。
+        - 未指定：唯一匹配→用之；多个→歧义拒绝（要求显式 node_id）；无→错误。
+        返回 (conn, err)；err 为 None 表示成功。契约 §8。"""
+        want_node = (node_id or "").strip()
+        with self._conn_lock:
+            conns = list(self._connections)
+        matched = [
+            c
+            for c in conns
+            if c.user_id == user_id and capability in (c.capabilities or [])
+        ]
+        if want_node:
+            for c in matched:
+                if (c.node_id or "").strip() == want_node:
+                    return c, None
+            return None, {
+                "error": "resource_node_not_found_for_capability_and_node",
+                "message": f"未找到 node_id={want_node} 且具备能力 {capability} 的在线资源节点",
+                "capability": capability,
+                "node_id": want_node,
+            }
+        if not matched:
+            return None, {
+                "error": "no_resource_node_with_capability",
+                "message": f"当前用户没有在线且具备能力 {capability} 的资源节点",
+                "capability": capability,
+            }
+        if len(matched) > 1:
+            return None, {
+                "error": "ambiguous_resource_node",
+                "message": f"多个资源节点具备能力 {capability}，请用 node_id 指定其一",
+                "capability": capability,
+                "node_ids": [(c.node_id or "").strip() or "unknown" for c in matched],
+            }
+        return matched[0], None
+
+    def resolve_invoke_result(self, req_id: str, payload: Dict[str, Any]) -> None:
+        """节点回 INVOKE_RESULT 时兑现 pending future（契约 §8）。"""
+        fut = self._pending.pop(req_id, None)
+        if fut is None:
+            logger.warning("[resource-node] INVOKE_RESULT for unknown id=%s", req_id)
+            return
+        if not fut.done():
+            fut.set_result(payload if isinstance(payload, dict) else {"ok": False, "error": {"code": "exec_failed", "message": "malformed INVOKE_RESULT"}})
 
     def snapshot_connected_nodes(self) -> List[Dict[str, Any]]:
         """
@@ -209,6 +288,126 @@ class ResourceNodeHub:
 resource_node_hub = ResourceNodeHub()
 
 
+# =====================================================================
+# Phase 0（路线乙）：资源节点归属注册（user 命名空间，Redis）
+# 键结构（对齐 executor 的 local_executor:{user_id}:{device_id}）：
+#   resource_node:{user_id}:{node_id}  → JSON（node_id/node_name/user_id/capabilities/
+#                                              models/status/ws_connected/last_seen/...）
+#   resource_nodes:{user_id}           → SADD node_id（按用户列节点）
+# 契约见 FlopsResourceNode/docs/ws-auth-protocol.md @ v1。
+# redis_user 以鸭子类型传入（与 app.state.redis_user 同一个 db=7 句柄），本模块不硬依赖 redis。
+# =====================================================================
+
+
+def _rn_key(user_id: str, node_id: str) -> str:
+    return f"resource_node:{user_id}:{node_id}"
+
+
+def _rn_set_key(user_id: str) -> str:
+    return f"resource_nodes:{user_id}"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def register_resource_node_redis(redis_user: Any, conn: "ResourceNodeConnection") -> None:
+    """auth 成功且收到 REGISTER 后，把节点写入 user 命名空间。刷新（每 60s REGISTER）也走这里，
+    保留首次 registered_at。仅对已鉴权连接调用。"""
+    if redis_user is None or not conn.user_id or not conn.node_id:
+        return
+    key = _rn_key(conn.user_id, conn.node_id)
+    now = _now_iso()
+    registered_at = now
+    try:
+        prev_raw = redis_user.get(key)
+        if prev_raw:
+            prev = json.loads(prev_raw)
+            if isinstance(prev, dict) and prev.get("registered_at"):
+                registered_at = str(prev.get("registered_at"))
+    except Exception:
+        pass
+    data = {
+        "node_id": conn.node_id,
+        "node_name": conn.node_name or "",
+        "user_id": conn.user_id,
+        "capabilities": list(conn.capabilities or []),
+        "models": list(conn.models or []),
+        "status": "online",
+        "ws_connected": True,
+        "last_seen": now,
+        "updated_at": now,
+        "registered_at": registered_at,
+    }
+    try:
+        redis_user.set(key, json.dumps(data, ensure_ascii=False))
+        redis_user.sadd(_rn_set_key(conn.user_id), conn.node_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[resource-node] register_resource_node_redis failed node_id=%s: %s", conn.node_id, e)
+
+
+def mark_resource_node_offline(redis_user: Any, user_id: str, node_id: str) -> None:
+    """断线时把 ws_connected 置 false（不删键，保留离线记录）。"""
+    if redis_user is None or not user_id or not node_id:
+        return
+    key = _rn_key(user_id, node_id)
+    now = _now_iso()
+    try:
+        raw = redis_user.get(key)
+        data = json.loads(raw) if raw else {}
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    data.update(
+        {
+            "node_id": node_id,
+            "user_id": user_id,
+            "status": "offline",
+            "ws_connected": False,
+            "updated_at": now,
+        }
+    )
+    try:
+        redis_user.set(key, json.dumps(data, ensure_ascii=False))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[resource-node] mark_resource_node_offline failed node_id=%s: %s", node_id, e)
+
+
+def list_user_resource_nodes(redis_user: Any, user_id: str) -> List[Dict[str, Any]]:
+    """按 user_id 列出该用户注册过的资源节点（含离线）。供 GET /api/resource-node/mine。"""
+    if redis_user is None or not user_id:
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        members = redis_user.smembers(_rn_set_key(user_id)) or []
+    except Exception:
+        members = []
+    for m in members:
+        node_id = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+        try:
+            raw = redis_user.get(_rn_key(user_id, node_id))
+            if not raw:
+                # 集合里有但主键丢了（TTL/清理）：给一个最小占位，方便前端察觉
+                rows.append({"node_id": node_id, "user_id": user_id, "status": "unknown", "ws_connected": False})
+                continue
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                rows.append(data)
+        except Exception:
+            continue
+    rows.sort(key=lambda r: str(r.get("node_id") or ""))
+    return rows
+
+
+def list_online_resource_nodes(user_id: str) -> List[Dict[str, Any]]:
+    """当前用户在线（活连接、已鉴权）资源节点摘要（含 capabilities）。供工具可见性/路由。"""
+    try:
+        return resource_node_hub.list_online_nodes_for_user(user_id)
+    except Exception:
+        return []
+
+
 async def proxy_http_via_connection(
     conn: ResourceNodeConnection,
     *,
@@ -242,6 +441,40 @@ async def proxy_http_via_connection(
     except asyncio.TimeoutError:
         resource_node_hub.abandon_pending(req_id)
         return {"error": "timeout", "message": "Resource Node 响应超时"}
+    finally:
+        resource_node_hub.abandon_pending(req_id)
+
+
+async def invoke_via_resource_node(
+    conn: "ResourceNodeConnection",
+    *,
+    capability: str,
+    action: str,
+    args: Optional[Dict[str, Any]] = None,
+    timeout_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """向指定资源节点发 INVOKE（非流式），等 INVOKE_RESULT。契约 §8。
+    返回节点回传的 payload（{ok,data} 或 {ok:false,error}）；超时返回本地生成的 timeout error。"""
+    req_id = str(uuid.uuid4())
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    resource_node_hub.register_pending(req_id, fut)
+    try:
+        await conn.send_json(
+            {
+                "type": "INVOKE",
+                "id": req_id,
+                "payload": {
+                    "capability": capability,
+                    "action": action,
+                    "args": args or {},
+                },
+            }
+        )
+        return await asyncio.wait_for(fut, timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        resource_node_hub.abandon_pending(req_id)
+        return {"ok": False, "error": {"code": "timeout", "message": "资源节点 INVOKE 响应超时"}}
     finally:
         resource_node_hub.abandon_pending(req_id)
 

@@ -32,6 +32,9 @@ __all__ = [
     'LOCAL_EXECUTOR_TOOLS',
     'LOCAL_TOOL_CAPABILITY_REQUIREMENTS',
     'LOCAL_EXECUTOR_TOOLS_BY_DOMAIN',
+    'RESOURCE_NODE_TOOLS',
+    'RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS',
+    'RESOURCE_NODE_TOOLS_BY_DOMAIN',
 ]
 
 
@@ -1283,4 +1286,74 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "subagent_stop",
     ],
     "/tools/flowdrive": ["local_flowdrive_download"],
+}
+
+
+# =====================================================================
+# 资源节点能力工具（Phase 1：微信）。与 executor（local_*）平行的一条路由：
+# 经 resource_node WS 的 INVOKE 帧下发到「当前用户绑定、且 capabilities 含 resource.wechat」
+# 的资源节点执行。能力命名空间 resource.*（与 executor.* 分离）。
+# 契约见 FlopsResourceNode/docs/ws-auth-protocol.md §8。
+# =====================================================================
+RESOURCE_NODE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_list_sessions",
+            "description": (
+                "列出资源节点上微信的会话列表（左侧聊天列表里的好友/群）。返回每个会话的 name（会话名）、"
+                "summary（列表里显示的摘要文本）、unread（是否有未读）。\n\n"
+                "**发消息前必须先调用本工具**确认目标会话真实存在——resource_node_wechat_send 会在节点侧再次"
+                "按 session_list 校验，猜测的名字会被 target_not_found 拒绝。\n\n"
+                "微信能力仅在「用户已在该资源节点登录 + 节点在 Windows 上、微信已登录且无障碍可用」时才可用；"
+                "不可用时本工具不会出现在工具列表里。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。仅当当前用户有多台具备微信能力的节点时必填。",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_send",
+            "description": (
+                "通过资源节点上的微信，向指定会话发送一条文本消息。\n\n"
+                "**必须先用 resource_node_wechat_list_sessions 确认 target_name 存在**，不要凭空猜名字："
+                "节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。\n\n"
+                "target_name 用会话在列表中显示的名字（好友备注名/群名）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_name": {"type": "string", "description": "目标会话名（须在 list_sessions 结果中存在）"},
+                    "text": {"type": "string", "description": "要发送的文本内容"},
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。多台具备微信能力的节点时必填。",
+                    },
+                },
+                "required": ["target_name", "text"],
+            },
+        },
+    },
+]
+
+RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS = {
+    "resource_node_wechat_list_sessions": ["resource.wechat"],
+    "resource_node_wechat_send": ["resource.wechat"],
+}
+
+RESOURCE_NODE_TOOLS_BY_DOMAIN = {
+    "/tools/on_resource_node/wechat": [
+        "resource_node_wechat_list_sessions",
+        "resource_node_wechat_send",
+    ],
 }

@@ -35,6 +35,7 @@ PACKAGE_META_MODULES: List[str] = [
     "tools.skills.meta",         # /tools/skills（执行端虚拟包）
     "tools.subagent.meta",       # /tools/subagent（执行端虚拟包）
     "tools.on_executor.meta",    # /tools/on_executor/basic（执行端虚拟包）
+    "tools.on_resource_node.meta",  # /tools/on_resource_node/wechat（资源节点虚拟包）
 ]
 
 # 「全部可用工具包」列表的呈现顺序（历史 DOMAIN_INFO 顺序，与前端/LLM 观感保持一致）。
@@ -54,6 +55,7 @@ _ORDER: List[str] = [
     "/tools/on_executor/basic",
     "/tools/on_executor/terminal",
     "/tools/on_executor/browser",
+    "/tools/on_resource_node/wechat",
     "/tools/subagent",
     "/tools/flowdrive",
     "/tools/github",

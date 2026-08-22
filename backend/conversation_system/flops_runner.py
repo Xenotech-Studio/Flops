@@ -183,6 +183,7 @@ from tools.chat_toolset import (
 )
 from tools.executor_memory import _load_executor_memory
 from tools.executor_routing import _list_online_local_executors
+from resource_node_system.manager import list_online_resource_nodes as _list_online_resource_nodes
 from tools.executor_workspace import _get_workspace_root_for_local_tool_session
 from tools.message_normalize import (
     _append_conversation_attachment,
@@ -1261,9 +1262,11 @@ class FlopsRunner(Runner):
             _sk = []
         _eff = _merge_opened_and_skill_overlay(_op, _sk)
         _online = _list_online_local_executors(self.user_id)
+        _online_rn = _list_online_resource_nodes(self.user_id)
         self.available_tools = build_available_tools_for_chat(
             _op, _online, skill_overlay_packages=_sk,
             user_id=self.user_id, model_id=self.model_for_user,
+            online_resource_nodes=_online_rn,
         )
         self._opened_packages = _op
         self._skill_overlay = _sk

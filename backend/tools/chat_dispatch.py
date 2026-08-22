@@ -12,6 +12,7 @@ import app_state
 from tools.navigation import set_redis_client
 from tools.registry import ToolContext, dispatch_tool
 from tools.chat_toolset import _required_package_path_for_tool_name, _try_persist_auto_open_tool_package
+from tools.tool_routing import _is_resource_node_routed_tool
 
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,8 @@ logger = logging.getLogger(__name__)
 # 执行端路由与 litellm 流客户端：server 构造后经 setter 注入（部署事实不进模块）。
 _executor_tool_router: Any = None
 _llm_stream_client: Any = None
+# 资源节点工具执行器（Phase 1）：server 注入 async fn(function_name, arguments, ctx) -> dict。
+_resource_node_tool_executor: Any = None
 
 
 def set_executor_router(router: Any) -> None:
@@ -30,6 +33,11 @@ def set_executor_router(router: Any) -> None:
 def set_llm_stream_client(client: Any) -> None:
     global _llm_stream_client
     _llm_stream_client = client
+
+
+def set_resource_node_executor(fn: Any) -> None:
+    global _resource_node_tool_executor
+    _resource_node_tool_executor = fn
 
 
 _EXEC_STREAM_RAW_ACCUM_CAP = 262144
@@ -137,6 +145,10 @@ async def execute_tool(
         flops_authorization=flops_authorization,
         request_id=str(getattr(tool_call, "id", "") or "") or None,
     )
+
+    # 资源节点工具（Phase 1：微信）：经 INVOKE 下发到用户绑定的资源节点，走独立执行器（非 executor 路径）。
+    if _is_resource_node_routed_tool(function_name) and _resource_node_tool_executor is not None:
+        return await _resource_node_tool_executor(function_name, arguments, ctx)
 
     # 内核薄壳分发：package gate → route(server-side|executor) → invoke。
     # 执行端路由经注入的 _executor_tool_router（ToolRouter），其余走注册表统一分发。
