@@ -7559,6 +7559,14 @@ async def ws_executor(websocket: WebSocket):
                             "download_save_path": data.get("download_save_path") or "",
                             "download_total_bytes": data.get("download_total_bytes") or 0,
                             "download_received_bytes": data.get("download_received_bytes") or 0,
+                            # kind="browser_wait"（等待画面变化的后台模式）专属。
+                            "wait_changed": bool(data.get("wait_changed")),
+                            "wait_reason": data.get("wait_reason") or "",
+                            "wait_url": data.get("wait_url") or "",
+                            "wait_title": data.get("wait_title") or "",
+                            "wait_window_id": data.get("wait_window_id") or "",
+                            "wait_elapsed_seconds": data.get("wait_elapsed_seconds") or 0,
+                            "wait_timeout_seconds": data.get("wait_timeout_seconds") or 0,
                         },
                     )
                 except Exception as _e:
