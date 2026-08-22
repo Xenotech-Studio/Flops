@@ -63,7 +63,7 @@ function TaskEventField({ label, value, mono }) {
 }
 
 /**
- * 执行端异步事件卡片（后台命令完成 / 浏览器下载 …）。
+ * 执行端异步事件卡片（后台命令完成 / 浏览器下载 / 浏览器等待画面变化 …）。
  *
  * **标题、失败判定、展开字段三者都按 ev.kind 走**，不再假定"事件 = 后台命令退出"：
  * 那套假定在下载事件上会闹两个笑话——中间态 running 被判成失败染红，以及不论什么事件
@@ -87,6 +87,7 @@ export default function TaskEventCard({
   /** 事件种类。空 = 后台命令（历史唯一种类，旧执行端也不带这个字段）。 */
   const kind = String(ev.kind || '').trim();
   const isDownload = kind === 'browser_download';
+  const isWait = kind === 'browser_wait';
   const phase = String(ev.phase || '').trim();
 
   /** **只有明确的失败信号才算失败**，其余（含进行中、未知）一律中性。
@@ -104,34 +105,58 @@ export default function TaskEventCard({
   const dlTotal = formatTaskBytes(ev.download_total_bytes);
   const dlReceived = formatTaskBytes(ev.download_received_bytes);
 
-  // 标题不再写死。下载事件分三态，其余保持原文案。
+  const waitChanged = !!ev.wait_changed;
+  const waitReason = typeof ev.wait_reason === 'string' ? ev.wait_reason.trim() : '';
+  const waitUrl = typeof ev.wait_url === 'string' ? ev.wait_url.trim() : '';
+  const waitTitle = typeof ev.wait_title === 'string' ? ev.wait_title.trim() : '';
+  const waitWindowId = typeof ev.wait_window_id === 'string' ? ev.wait_window_id.trim() : '';
+  const waitElapsed = formatTaskRuntime(ev.wait_elapsed_seconds);
+  const waitTimeout = formatTaskRuntime(ev.wait_timeout_seconds);
+
+  // 标题不再写死。下载事件分三态，等待事件分三态，其余保持原文案。
+  //
+  // 等待的三态直接对应执行端写的 status：completed（页面真变了）/ timed_out（这段时间内没动静）
+  // / error（watcher 自己抛了）。**超时刻意不算失败**——工具本身就把"没等到"定义成一个正常
+  // 结果（换个条件继续等即可），所以它既不进上面的 failed 判据，标题也不用"未完成"的说法。
   const title = isDownload
     ? phase === 'started'
       ? '浏览器下载已开始'
       : failed
         ? '浏览器下载未完成'
         : '浏览器下载完成'
-    : '后台任务完成';
+    : isWait
+      ? waitChanged
+        ? '浏览器页面已变化'
+        : failed
+          ? '浏览器等待出错'
+          : '浏览器等待超时'
+      : '后台任务完成';
 
-  // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名——
-  // 那是这类事件里最该一眼看到的东西。
+  // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，等待事件显示
+  // 页面标题（拿不到就退回 URL）——那是这类事件里最该一眼看到的东西。
   const desc = isDownload
     ? dlFilename
-    : typeof ev.description === 'string'
-      ? ev.description.trim()
-      : '';
+    : isWait
+      ? waitTitle || waitUrl
+      : typeof ev.description === 'string'
+        ? ev.description.trim()
+        : '';
   const runtime = formatTaskRuntime(ev.runtime_seconds);
   const tail = typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
-  // 右侧摘要：下载看字节数（exit_code / runtime 对它没有意义），其余保持原样。
+  // 右侧摘要：下载看字节数、等待看耗时（exit_code / runtime 对它们都没有意义），其余保持原样。
   const summary = isDownload
     ? phase === 'started'
       ? dlTotal || '正在下载'
       : dlReceived && dlTotal
         ? `${dlReceived} / ${dlTotal}`
         : dlReceived || dlTotal || status
-    : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
-        .filter(Boolean)
-        .join(' · ');
+    : isWait
+      ? [waitElapsed ? `等了 ${waitElapsed}` : null, waitTimeout ? `上限 ${waitTimeout}` : null]
+          .filter(Boolean)
+          .join(' · ') || status
+      : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
+          .filter(Boolean)
+          .join(' · ');
   const logVal = ev.log_path
     ? `${ev.log_path}${typeof ev.log_size_bytes === 'number' ? ` (${ev.log_size_bytes} bytes)` : ''}`
     : '';
@@ -202,6 +227,26 @@ export default function TaskEventCard({
       <TaskEventField label="device_id" value={ev.device_id} mono />
       <TaskEventField label="ended_at" value={ev.ended_at} />
     </>
+  ) : isWait ? (
+    // 等待事件真正要给人看的是「等的哪个页面、等到了没、凭什么算等到了」。
+    // 触发条件只在真的变了时才有值（超时那一路没有 reason），空的自然被 TaskEventField 吃掉。
+    <>
+      <TaskEventField label="页面" value={waitTitle} />
+      <TaskEventField label="URL" value={waitUrl} mono />
+      <TaskEventField label="触发条件" value={waitReason} mono />
+      <TaskEventField label="window_id" value={waitWindowId} mono />
+      <TaskEventField
+        label="等待"
+        value={
+          waitElapsed && waitTimeout
+            ? `${waitElapsed} / 上限 ${waitTimeout}`
+            : waitElapsed || waitTimeout
+        }
+      />
+      <TaskEventField label="wait_id" value={ev.task_id} mono />
+      <TaskEventField label="device_id" value={ev.device_id} mono />
+      <TaskEventField label="ended_at" value={ev.ended_at} />
+    </>
   ) : (
     <>
       <TaskEventField label="task_id" value={ev.task_id} mono />
@@ -217,11 +262,15 @@ export default function TaskEventCard({
     ? failed
       ? '下载没有正常结束。可以重新触发一次，或改用命令行下载。'
       : '文件已经在执行端本机，可直接用 local_read_file 处理它。'
-    : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
+    : isWait
+      ? waitChanged
+        ? '页面已经变化（多半是扫码/确认之类的操作做完了），agent 会接着往下做，不用再答一遍。'
+        : '这段时间内页面没有变化——可能还没来得及操作，也可能变化不满足给定条件（不少站点扫码成功并不换 URL）。'
+      : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
 
   /** 兜底：将来出现我们还没写字段组的新 kind 时，直接把正文原样显示出来，
-   *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的两类不走这条。 */
-  const unknownKind = !!kind && !isDownload;
+   *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的几类不走这条。 */
+  const unknownKind = !!kind && !isDownload && !isWait;
   const rawContent = typeof content === 'string' ? content.trim() : '';
 
   const body = open ? (
