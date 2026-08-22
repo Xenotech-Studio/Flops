@@ -1106,6 +1106,7 @@ from tools.chat_dispatch import (
     execute_tool,
     set_executor_router as _set_chat_dispatch_router,
     set_llm_stream_client as _set_chat_dispatch_llm,
+    set_resource_node_executor as _set_chat_dispatch_resource_node_executor,
 )
 from conversation_system.task_events import (
     _drain_pending_task_events_into_messages,
@@ -1839,6 +1840,63 @@ class _ExecutorToolRouter:
 
 _executor_tool_router: ToolRouter = _ExecutorToolRouter()
 _set_chat_dispatch_router(_executor_tool_router)
+
+
+# ---- 资源节点工具执行器（Phase 1：微信）。经 resource_node WS 的 INVOKE 下发，非 executor 路径。----
+# 工具名 → (capability, action)。契约见 FlopsResourceNode/docs/ws-auth-protocol.md §8。
+_RESOURCE_NODE_TOOL_ACTION = {
+    "resource_node_wechat_list_sessions": ("resource.wechat", "list_sessions"),
+    "resource_node_wechat_send": ("resource.wechat", "send_message"),
+}
+
+
+async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolContext):
+    """把资源节点工具调用路由到「当前用户绑定、且具备该能力」的在线资源节点执行并回传。
+
+    归属隔离：pick_connection_for_user_capability 只在 user_id 命名空间内挑连接；
+    多节点具备同能力时要求显式 node_id，否则歧义拒绝。
+    """
+    from resource_node_system.manager import invoke_via_resource_node
+
+    user_id = ctx.user_id
+    args = arguments if isinstance(arguments, dict) else {}
+    spec = _RESOURCE_NODE_TOOL_ACTION.get(function_name)
+    if not spec:
+        return {"success": False, "error": f"未知资源节点工具: {function_name}"}
+    capability, action = spec
+    node_id = str(args.get("node_id") or "").strip() or None
+
+    conn, err = resource_node_hub.pick_connection_for_user_capability(user_id, capability, node_id)
+    if err is not None:
+        out = {
+            "success": False,
+            "error": err.get("message") or "资源节点不可用",
+            "error_code": err.get("error"),
+        }
+        if err.get("node_ids") is not None:
+            out["node_ids"] = err.get("node_ids")
+        return out
+
+    call_args = {k: v for k, v in args.items() if k != "node_id"}
+    payload = await invoke_via_resource_node(
+        conn, capability=capability, action=action, args=call_args, timeout_sec=30.0
+    )
+    if not isinstance(payload, dict):
+        return {"success": False, "error": "资源节点返回异常"}
+    if payload.get("ok"):
+        return {"success": True, "data": payload.get("data")}
+    error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    out = {
+        "success": False,
+        "error": error.get("message") or "资源节点执行失败",
+        "error_code": error.get("code"),
+    }
+    if error.get("available_sessions") is not None:
+        out["available_sessions"] = error.get("available_sessions")
+    return out
+
+
+_set_chat_dispatch_resource_node_executor(_execute_via_resource_node)
 
 
 class _RedisConversationStore:

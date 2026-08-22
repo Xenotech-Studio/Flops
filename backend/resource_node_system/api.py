@@ -9,23 +9,38 @@ import asyncio
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import app_state
 from resource_node_system.manager import (
     ResourceNodeConnection,
     decode_stream_delta_b64,
     iter_chat_completion_sse_via_resource_node,
+    list_user_resource_nodes,
+    mark_resource_node_offline,
     proxy_http_via_connection,
     proxy_http_via_resource_node,
+    register_resource_node_redis,
     resource_node_hub,
 )
 
 router = APIRouter(tags=["resource-node-llm"])
 
 logger = logging.getLogger(__name__)
+
+# Phase 0（路线乙）：资源节点 WS 鉴权。复用主仓依赖，语义见
+# FlopsResourceNode/docs/ws-auth-protocol.md @ v1。
+get_current_user_id = app_state.get_current_user_id
+
+
+def _require_auth_enabled() -> bool:
+    """FLOPS_RESOURCE_NODE_REQUIRE_AUTH：1/true/yes/on（大小写不敏感）= 严格模式（拒绝匿名 REGISTER）。
+    其它值或未设 = 宽松模式（Phase 0 默认，legacy REGISTER 走匿名全局 Ollama 路径）。"""
+    return (os.getenv("FLOPS_RESOURCE_NODE_REQUIRE_AUTH") or "").strip().lower() in ("1", "true", "yes", "on")
 
 # 与 server._setup_resource_node_llm_access_file_logging 中使用同一名字
 RESOURCE_NODE_LLM_ACCESS_LOGGER = "flops.resource_node_llm_access"
@@ -155,11 +170,115 @@ def _payload_to_http_result(payload: Dict[str, Any]) -> tuple[int, Any]:
     return status, data
 
 
+async def _send_auth_fail(websocket: WebSocket, code: str, error: str) -> None:
+    """先发结构化 auth_fail 帧，再 close(4401)。契约 §2.3 / §5。"""
+    try:
+        await websocket.send_json({"type": "auth_fail", "code": code, "error": error})
+    except Exception:
+        pass
+    try:
+        await websocket.close(code=4401)
+    except Exception:
+        pass
+
+
+async def _handle_register_frame(
+    websocket: WebSocket, conn: ResourceNodeConnection, msg: Dict[str, Any], redis_user: Any
+) -> None:
+    """处理 REGISTER 帧（鉴权与匿名 legacy 共用）：刷新 models/capabilities、加入 hub、
+    已鉴权则写 user 命名空间 Redis，回 ACK。契约 §2.4 / §2.5。"""
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    if conn.is_authed:
+        # 已鉴权：node_id 以 auth 帧为准；REGISTER 里若带不一致的 node_id 只告警不覆盖。
+        reg_node_id = str(payload.get("node_id") or "").strip()
+        if reg_node_id and reg_node_id != conn.node_id:
+            logger.warning(
+                "[WS/resource-node] REGISTER node_id=%s 与 auth node_id=%s 不一致，以 auth 为准",
+                reg_node_id,
+                conn.node_id,
+            )
+    else:
+        # 匿名 legacy：node_id 取自 payload（沿用旧行为）。
+        conn.node_id = str(payload.get("node_id") or "").strip() or "unknown"
+
+    models = payload.get("models")
+    conn.models = list(models) if isinstance(models, list) else []
+    caps = payload.get("capabilities")
+    if isinstance(caps, list):
+        # 匿名节点的 capabilities 一律忽略（视为 ollama-only），仅鉴权节点消费。
+        conn.capabilities = list(caps) if conn.is_authed else []
+
+    if not conn.added_to_hub:
+        await resource_node_hub.add(conn)
+        conn.added_to_hub = True
+
+    if conn.is_authed and redis_user is not None:
+        register_resource_node_redis(redis_user, conn)
+
+    await websocket.send_json({"type": "ACK", "status": "registered"})
+    logger.info(
+        "[WS/resource-node] REGISTER node_id=%s user_id=%s models=%s",
+        conn.node_id,
+        conn.user_id or "-",
+        conn.models,
+    )
+
+
 @router.websocket("/api/ws/resource-node")
 async def resource_node_websocket(websocket: WebSocket) -> None:
     await websocket.accept()
     conn = ResourceNodeConnection(websocket)
+    redis_user = getattr(websocket.app.state, "redis_user", None)
     try:
+        # ---- 首帧：必须是 auth（严格模式），或 REGISTER（宽松模式下的匿名 legacy）。契约 §1 / §4 ----
+        raw = await websocket.receive_text()
+        try:
+            first = json.loads(raw)
+        except json.JSONDecodeError:
+            await websocket.send_json({"type": "ERROR", "message": "Invalid JSON"})
+            await websocket.close(code=4400)
+            return
+        ftype = first.get("type")
+
+        if ftype == "auth":
+            token = str(first.get("access_token") or "").strip()
+            node_id = str(first.get("node_id") or "").strip()
+            if not token or not node_id:
+                await _send_auth_fail(websocket, "missing_fields", "access_token 与 node_id 必填")
+                return
+            # token → user_id（复用主仓鉴权，client 无法自报 user_id）
+            from user_system import get_user_id_from_token
+
+            user_id = get_user_id_from_token(token, redis_user) if redis_user is not None else None
+            if not user_id:
+                await _send_auth_fail(websocket, "invalid_token", "access_token 无效或已过期，请在节点上重新登录")
+                return
+            conn.user_id = user_id
+            conn.node_id = node_id
+            conn.node_name = str(first.get("node_name") or "").strip()
+            caps = first.get("capabilities")
+            conn.capabilities = list(caps) if isinstance(caps, list) else []
+            await websocket.send_json(
+                {
+                    "type": "auth_ok",
+                    "user_id": user_id,
+                    "node_id": node_id,
+                    "server_time": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            logger.info("[WS/resource-node] auth_ok user_id=%s node_id=%s", user_id, node_id)
+        elif ftype == "REGISTER":
+            if _require_auth_enabled():
+                await _send_auth_fail(websocket, "auth_required", "严格模式：首帧必须是 auth")
+                return
+            # 宽松模式：匿名 legacy 节点，仅供全局 Ollama 路由，不写 user 命名空间。
+            await _handle_register_frame(websocket, conn, first, redis_user=None)
+        else:
+            await websocket.send_json({"type": "ERROR", "message": f"First frame must be auth or REGISTER, got: {ftype}"})
+            await websocket.close(code=4400)
+            return
+
+        # ---- 主循环：REGISTER 刷新 + 数据面 PROXY_* ----
         while True:
             raw = await websocket.receive_text()
             try:
@@ -169,15 +288,7 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
                 continue
             mtype = msg.get("type")
             if mtype == "REGISTER":
-                payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
-                conn.node_id = str(payload.get("node_id") or "").strip() or "unknown"
-                models = payload.get("models")
-                conn.models = list(models) if isinstance(models, list) else []
-                if not conn.added_to_hub:
-                    await resource_node_hub.add(conn)
-                    conn.added_to_hub = True
-                await websocket.send_json({"type": "ACK", "status": "registered"})
-                logger.info("[WS/resource-node] REGISTER node_id=%s models=%s", conn.node_id, conn.models)
+                await _handle_register_frame(websocket, conn, msg, redis_user if conn.is_authed else None)
             elif mtype == "PROXY_STREAM_DELTA":
                 rid = msg.get("id")
                 pl = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
@@ -196,13 +307,29 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
                 if rid is None:
                     continue
                 resource_node_hub.resolve_proxy_response(str(rid), msg.get("payload") if isinstance(msg.get("payload"), dict) else {})
+            elif mtype == "INVOKE_RESULT":
+                rid = msg.get("id")
+                if rid is None:
+                    continue
+                resource_node_hub.resolve_invoke_result(str(rid), msg.get("payload") if isinstance(msg.get("payload"), dict) else {})
             else:
                 await websocket.send_json({"type": "ERROR", "message": f"Unknown type: {mtype}"})
     except WebSocketDisconnect:
-        logger.info("[WS/resource-node] disconnected node_id=%s", conn.node_id)
+        logger.info("[WS/resource-node] disconnected node_id=%s user_id=%s", conn.node_id, conn.user_id or "-")
     finally:
         await resource_node_hub.remove(conn)
         conn.added_to_hub = False
+        if conn.is_authed and conn.node_id:
+            mark_resource_node_offline(redis_user, conn.user_id, conn.node_id)
+
+
+@router.get("/api/resource-node/mine")
+async def list_my_resource_nodes(user_id: str = Depends(get_current_user_id)) -> Any:
+    """当前用户绑定的资源节点列表（含离线）。归属隔离：只读 resource_nodes:{user_id}，
+    别的用户看不到本用户的节点。契约 §4。"""
+    redis_user = app_state.redis_client_user
+    nodes = list_user_resource_nodes(redis_user, user_id)
+    return JSONResponse(status_code=200, content={"user_id": user_id, "nodes": nodes})
 
 
 @router.post("/api/llm/v1/chat/completions")

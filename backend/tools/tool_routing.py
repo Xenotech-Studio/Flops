@@ -10,7 +10,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from tools.tool_defs import LOCAL_EXECUTOR_TOOLS_BY_DOMAIN, LOCAL_TOOL_CAPABILITY_REQUIREMENTS
+from tools.tool_defs import (
+    LOCAL_EXECUTOR_TOOLS_BY_DOMAIN,
+    LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
+    RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS,
+    RESOURCE_NODE_TOOLS_BY_DOMAIN,
+)
 
 
 SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
@@ -107,4 +112,24 @@ def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str
             return dom
     if function_name in ("install_skill_on_executor", "invoke_skill_on_executor", "transfer_skill_to_global"):
         return "/tools/skills"
+    return None
+
+
+# ---- 资源节点路由（Phase 1）：与 executor(local_*) 平行的一条 INVOKE 通道 ----
+RESOURCE_NODE_TOOL_NAMES = frozenset(RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.keys())
+
+
+def _is_resource_node_routed_tool(function_name: str) -> bool:
+    """是否为「经资源节点 INVOKE 执行」的工具（如微信）。与 _is_local_executor_routed_tool 互斥。"""
+    return bool(function_name) and function_name in RESOURCE_NODE_TOOL_NAMES
+
+
+def _resource_node_required_caps(function_name: str) -> List[str]:
+    return RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
+
+
+def _required_domain_for_resource_node_tool(function_name: str) -> Optional[str]:
+    for dom, tools in RESOURCE_NODE_TOOLS_BY_DOMAIN.items():
+        if function_name in tools:
+            return dom
     return None

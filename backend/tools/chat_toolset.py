@@ -14,8 +14,13 @@ from database import hybrid_store
 from llm_system.vision_caps import get_model_vision_capabilities as _get_model_vision_capabilities
 from tools.local_exec_command import _project_local_exec_command_tool_for_caps
 from tools.registry import TOOL_REGISTRY, get_tools_for_domain
-from tools.tool_defs import LOCAL_TOOL_CAPABILITY_REQUIREMENTS
-from tools.tool_routing import _is_local_executor_routed_tool, _required_domain_for_local_executor_tool
+from tools.tool_defs import LOCAL_TOOL_CAPABILITY_REQUIREMENTS, RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS
+from tools.tool_routing import (
+    _is_local_executor_routed_tool,
+    _is_resource_node_routed_tool,
+    _required_domain_for_local_executor_tool,
+    _required_domain_for_resource_node_tool,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -105,6 +110,8 @@ def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
         return "/tools/skills"
     if _is_local_executor_routed_tool(function_name):
         return _required_domain_for_local_executor_tool(function_name)
+    if _is_resource_node_routed_tool(function_name):
+        return _required_domain_for_resource_node_tool(function_name)
     reg_dom = _tool_registry_domain_for_function(function_name)
     if reg_dom:
         return reg_dom
@@ -237,6 +244,7 @@ def build_available_tools_for_chat(
     *,
     user_id: Optional[str] = None,
     model_id: Optional[str] = None,
+    online_resource_nodes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
@@ -264,6 +272,14 @@ def build_available_tools_for_chat(
             for c in caps:
                 if isinstance(c, str) and c not in union_caps:
                     union_caps.append(c)
+    # 资源节点能力并集（resource.*，与 executor.* 分离）。Phase 1：微信。
+    rn_union_caps: List[str] = []
+    for rn in online_resource_nodes or []:
+        caps = rn.get("capabilities")
+        if isinstance(caps, list):
+            for c in caps:
+                if isinstance(c, str) and c not in rn_union_caps:
+                    rn_union_caps.append(c)
     merged_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)
     tool_domains = ["/tools"] + list(merged_opened)
     available_tools: List[Dict[str, Any]] = []
@@ -278,6 +294,9 @@ def build_available_tools_for_chat(
     for domain in tool_domains:
         if domain.startswith("/tools/on_executor"):
             if not online_executors:
+                continue
+        elif domain.startswith("/tools/on_resource_node"):
+            if not online_resource_nodes:
                 continue
         elif domain == "/tools/skills":
             if not online_executors and not reg_has_executors:
@@ -295,6 +314,10 @@ def build_available_tools_for_chat(
             if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
                 req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
                 if req and any(r not in union_caps for r in req):
+                    continue
+            if domain.startswith("/tools/on_resource_node"):
+                req = RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
+                if req and any(r not in rn_union_caps for r in req):
                     continue
             if tool_name == "local_exec_command":
                 tool = _project_local_exec_command_tool_for_caps(tool, union_caps)
