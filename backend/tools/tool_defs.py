@@ -1092,6 +1092,49 @@ LOCAL_EXECUTOR_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "local_browser_wait_change",
+            "description": "等内建浏览器里的页面**发生变化**，而不是自己反复调 read 轮询。\n\n典型场景：页面弹出扫码框/验证码/需要用户在别处点确认——你无法推进，只能等真人做完那件事。做法是**先把画面给用户看**（local_browser_screenshot），说明要他做什么，然后调本工具等。\n\n**两种模式，用 background 控制**：\n· 默认 `background=false`（阻塞）：等到条件满足或超时才返回。适合「预期几秒到几十秒内一定会变」的等待，例如点了提交等跳转。**上限 180 秒**，且期间整轮对话被占住、用户插不进话，所以别拿它等人。\n· `background=true`（后台）：立即返回 `wait_id`，你可以继续做别的事；页面一变（或超时）你会收到一条通知消息。**等真人操作（扫码、手机确认、去别的设备处理）一律用这个**，超时可以给到几百秒。\n\n**超时不等于失败**：返回 `timed_out:true` 只是说这段时间内没动静。阻塞式超时了应当改用 `background=true` 再等，或者问用户一句，而不是原地重试。\n变化判定默认看「URL 变了」+「页面可见文字变了」（文字变化要连续两次采样一致才认，避免被页面上的时钟/轮播骗到）。知道具体元素时用 `selector_appears` / `selector_gone` 更准，例如等二维码节点消失。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_id": {"type": "string", "description": "可选。等哪个窗口 —— 不填则等**你的当前标签页**（常态）。"},
+                    "until": {
+                        "type": "object",
+                        "description": "变化条件，多个条件是**或**的关系（任一命中即返回）。不传则默认 {url_changed:true, text_changed:true}。",
+                        "properties": {
+                            "url_changed": {"type": "boolean", "description": "URL 变了就算（默认 true）。注意很多站点扫码成功并不换 URL，只是弹层消失，所以别只依赖它。"},
+                            "text_changed": {"type": "boolean", "description": "页面可见文字变了就算（默认 true）。最通用；已做防抖（连续两次一致才认）。"},
+                            "selector_appears": {"type": "string", "description": "可选。等这个 CSS 选择器**出现**（例如登录成功后才有的元素）。"},
+                            "selector_gone": {"type": "string", "description": "可选。等这个 CSS 选择器**消失**（例如二维码/加载遮罩）。知道选择器时这条最准。"}
+                        }
+                    },
+                    "timeout_seconds": {"type": "integer", "description": "等多久。阻塞式默认 90、上限 180；后台式默认 600、上限 1800。"},
+                    "background": {"type": "boolean", "description": "true = 后台等待，立即返回 wait_id，结果稍后以通知消息送达。等真人操作请用 true。"},
+                    "poll_interval_ms": {"type": "integer", "description": "可选。轮询间隔起始值，默认 1000ms，内部会自动退避到 3s。一般不用传。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_wait_cancel",
+            "description": "取消一个用 `local_browser_wait_change(background=true)` 起的后台等待。传它返回的 wait_id。取消后不会再收到该等待的通知。等待已经结束或 id 不存在时返回 cancelled:false，不算错误。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "wait_id": {"type": "string", "description": "要取消的等待 id（来自 local_browser_wait_change 的返回值）。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。"}
+                },
+                "required": ["wait_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_browser_windows",
             "description": "列出**当前对话**拥有/引用的浏览器窗口（资源注册表）。返回每个窗口的 window_id、owner（第一归属对话）、shared_with（共同引用的其它对话）、url、title、passive（是否站点自己弹出的被动窗口）、active、agent_active。用于了解本对话手上有哪些浏览器窗口，以及哪些是网站自己新开的。\n\n**active 与 agent_active 不是一回事**：active = **用户屏幕上**正在显示的那个窗口；agent_active = **你自己**的当前工作窗口（不带 window_id 的命令落在它上面）。用户可以关掉「跟随 Agent」自己浏览别的页面，这时两者就是不同的窗口——你在后台标签里干活不会打断他，也不必为此把他的视图切回来。\n\n**传窗口身份时用 window_id 这个字段**：形如 `dev-x:win-abc`，前缀标明它长在哪台执行端，所以你拿到就能直接用、不必再查一次是哪台机器；可原样传给任何接受 window_id 参数的工具。返回里的 local_id 是同一个窗口在执行端内部的短写法（`win-abc`），工具同样接受，但它不带机器信息，跨设备转述时优先用 window_id。",
             "parameters": {
@@ -1205,6 +1248,13 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_window_conversations": ["executor.browser"],
     "local_browser_share_window": ["executor.browser"],
     "local_browser_unshare_window": ["executor.browser"],
+    # 等待画面变化：**要求两位**。executor.browser 一位不能省——BROWSER_TOOL_NAMES 是从这张
+    # 表里筛 "executor.browser" 派生的，少了它这两个工具就不吃「浏览器工具必须显式带
+    # device_id」那道闸。executor.browser.wait 则把老执行端挡在外面：它们照报
+    # executor.browser，却没有 wait.change 分支、也没有 /core/browser/wait_event 路由，
+    # 后台式等待会静默失联（详见执行端 _capabilities 里的同名注释）。
+    "local_browser_wait_change": ["executor.browser", "executor.browser.wait"],
+    "local_browser_wait_cancel": ["executor.browser", "executor.browser.wait"],
     # 跨机中继（非 LLM 工具，无 schema）：远端 UI 经 /api/cobrowser/exec 直连本机浏览器，能力门同 browser。
     "local_browser_relay": ["executor.browser"],
     # 仅供 bg_tasks 详情 HTTP 端点内部使用，不进 agent 工具包
@@ -1276,6 +1326,8 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_window_conversations",
         "local_browser_share_window",
         "local_browser_unshare_window",
+        "local_browser_wait_change",
+        "local_browser_wait_cancel",
     ],
     # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
     "/tools/subagent": [

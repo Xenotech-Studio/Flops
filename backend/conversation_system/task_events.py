@@ -84,6 +84,49 @@ def _format_browser_download_as_meta_user_content(event: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_browser_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """内建浏览器「等待画面变化」后台模式的结果 → isMeta 正文。
+
+    只在**后台模式**下走这里（阻塞模式的结果直接就是工具返回值，不经这条通道）。
+    典型触发是"等用户扫码"——所以文案要让 agent 立刻知道该回去看页面、接着往下做，
+    而不是又去问用户一句"你扫好了吗"。
+    """
+    changed = bool(event.get("wait_changed"))
+    reason = str(event.get("wait_reason") or "").strip()
+    url = str(event.get("wait_url") or "").strip()
+    title = str(event.get("wait_title") or "").strip()
+    wid = str(event.get("wait_window_id") or "").strip()
+    elapsed = event.get("wait_elapsed_seconds")
+    total = event.get("wait_timeout_seconds")
+
+    lines: List[str] = ["【浏览器页面已变化】" if changed else "【浏览器等待超时】"]
+    if title:
+        lines.append(f"- 页面: {title}")
+    if url:
+        lines.append(f"- URL: {url if len(url) <= 300 else url[:297] + '...'}")
+    if wid:
+        lines.append(f"- window_id: {wid}")
+    if changed and reason:
+        # reason 形如 selector_gone:#qrcode / url_changed:https://… / text_changed
+        lines.append(f"- 触发条件: {reason}")
+    if isinstance(elapsed, int) and elapsed > 0:
+        lines.append(f"- 等了: {elapsed}s" + (f" / 上限 {total}s" if isinstance(total, int) and total > 0 else ""))
+    lines.append("")
+    if changed:
+        lines.append(
+            "你之前等的那个页面动了（多半是用户完成了扫码/确认之类的操作）。"
+            "用 local_browser_read 带上面的 window_id 看看现在是什么状态，然后接着做原来的事——"
+            "**不用再问用户「你好了吗」**。"
+        )
+    else:
+        lines.append(
+            "这段时间内页面没有变化。可能用户还没来得及操作，也可能变化不满足你给的条件"
+            "（比如站点扫码成功并不换 URL）。可以先 local_browser_read 看一眼当前状态，"
+            "再决定是换个条件继续等（例如 selector_gone 指向二维码节点），还是问用户一句。"
+        )
+    return "\n".join(lines)
+
+
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
     用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
@@ -91,8 +134,11 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
 
     kind 分流：这条通道原本只走「子进程任务完成」，现在也承载执行端侧其它异步事件
     （首个是内建浏览器下载）。缺省 kind（旧执行端）仍按后台任务渲染，不影响既有行为。"""
-    if str(event.get("kind") or "") == "browser_download":
+    _kind = str(event.get("kind") or "")
+    if _kind == "browser_download":
         return _format_browser_download_as_meta_user_content(event)
+    if _kind == "browser_wait":
+        return _format_browser_wait_as_meta_user_content(event)
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")
