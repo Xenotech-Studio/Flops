@@ -1847,6 +1847,7 @@ _set_chat_dispatch_router(_executor_tool_router)
 _RESOURCE_NODE_TOOL_ACTION = {
     "resource_node_wechat_list_sessions": ("resource.wechat", "list_sessions"),
     "resource_node_wechat_send": ("resource.wechat", "send_message"),
+    "resource_node_wechat_read": ("resource.wechat", "read_last_message"),
 }
 
 

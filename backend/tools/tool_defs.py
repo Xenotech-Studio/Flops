@@ -1396,16 +1396,41 @@ RESOURCE_NODE_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_read",
+            "description": (
+                "读取资源节点上微信某个会话的最后一条消息文本。\n\n"
+                "**必须先用 resource_node_wechat_list_sessions 确认 target_name 存在**，不要凭空猜名字："
+                "节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。\n\n"
+                "返回 target_name 与 text（最后一条消息的文本）。target_name 用会话在列表中显示的名字（好友备注名/群名）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_name": {"type": "string", "description": "目标会话名（须在 list_sessions 结果中存在）"},
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。多台具备微信能力的节点时必填。",
+                    },
+                },
+                "required": ["target_name"],
+            },
+        },
+    },
 ]
 
 RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS = {
     "resource_node_wechat_list_sessions": ["resource.wechat"],
     "resource_node_wechat_send": ["resource.wechat"],
+    "resource_node_wechat_read": ["resource.wechat"],
 }
 
 RESOURCE_NODE_TOOLS_BY_DOMAIN = {
     "/tools/on_resource_node/wechat": [
         "resource_node_wechat_list_sessions",
         "resource_node_wechat_send",
+        "resource_node_wechat_read",
     ],
 }
