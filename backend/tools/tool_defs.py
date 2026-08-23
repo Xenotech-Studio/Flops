@@ -360,19 +360,20 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "subagent_start",
-            "description": "新开一个 subagent 会话去完成任务/答疑。subagent 是一类「子 agent」：由 agent_type 指定用哪种（目前 claude=Claude Code CLI、cursor=Cursor CLI，均在执行端本地运行，适合代码级/项目级任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。需先 open_tool_packages 打开 /tools/subagent；executor 类型还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent）。cwd 必须为相对 workspace_root 的路径（如 FlowSeries/Flops）；不确定先用 local_list_files 确认。",
+            "description": "新开一个 subagent 会话去完成任务/答疑。subagent 是一类「子 agent」：由 agent_type 指定用哪种——claude=Claude Code CLI、cursor=Cursor CLI（均在执行端本地运行，适合代码级/项目级任务）；flops=一个新的 Flops 云端对话（作为可编排的子 agent，适合让另一个 Flops agent 独立跑一段委托任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。\n\n**track 必填，每次显式选择**：sync=阻塞等它跑完、结果直接在本工具返回里（仅 claude/cursor 支持）；notify=异步开启、立刻返回 session_id 不阻塞、它完成后会主动通知你（把完成事件送回本对话唤醒你）；none=异步开启、开了就不追踪、之后你要主动用 subagent_get_session 查它状态/结果才看得到。你自己判断：要马上拿结果继续用 sync；开了让它后台跑、完成时想被叫醒用 notify；纯派发出去不关心回执用 none。\n\n约束：flops 型只支持 track=notify/none（不支持 sync）。需先 open_tool_packages 打开 /tools/subagent；claude/cursor 还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent）。cwd/device_id/model 等仅 claude/cursor 适用。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "子 agent 类型：claude=Claude Code CLI，cursor=Cursor CLI。用户点名哪个就用哪个；没点名默认 claude。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "子 agent 类型：claude=Claude Code CLI，cursor=Cursor CLI，flops=新开一个 Flops 云端对话作为子 agent。用户点名哪个就用哪个；代码/项目类默认 claude。"},
+                    "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "必填，结果关注度/执行模式：sync=阻塞等结果（仅 claude/cursor）；notify=异步、完成主动通知本对话；none=异步、不追踪、需主动查。无默认，每次必须显式给出。"},
                     "prompt": {"type": "string", "description": "发给子 agent 的任务描述。"},
-                    "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID；多机在线时必填或先 select_default_executor_for_current_session。"},
-                    "cwd": {"type": "string", "description": "可选。工作目录，**建议绝对路径**（如 /home/ubuntu/e-store-servers），避免相对路径被拼到 workspace_root 后出错；也可相对 workspace_root。"},
-                    "model": {"type": "string", "description": "可选。子 agent 使用的模型（claude：sonnet/opus/haiku 或完整名；cursor：auto/claude-4/gpt-5 等）。不填用其默认。"},
-                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。流式连续无新输出超过该秒数则结束，上限86400；不填默认3600。"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。总运行时长上限（秒），0=不按总时长截断，上限86400。"}
+                    "device_id": {"type": "string", "description": "可选。claude/cursor 的目标执行端 ID；多机在线时必填或先 select_default_executor_for_current_session。flops 型忽略。"},
+                    "cwd": {"type": "string", "description": "可选。claude/cursor 的工作目录，**建议绝对路径**（如 /home/ubuntu/e-store-servers），避免相对路径被拼到 workspace_root 后出错；也可相对 workspace_root。flops 型忽略。"},
+                    "model": {"type": "string", "description": "可选。子 agent 使用的模型（claude：sonnet/opus/haiku 或完整名；cursor：auto/claude-4/gpt-5 等；flops：Flops 模型 id）。不填用其默认。"},
+                    "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。claude/cursor：流式连续无新输出超过该秒数则结束，上限86400；不填默认3600。flops 型忽略。"},
+                    "timeout_seconds": {"type": "integer", "description": "可选。claude/cursor：总运行时长上限（秒），0=不按总时长截断，上限86400。flops 型忽略。"}
                 },
-                "required": ["agent_type", "prompt"]
+                "required": ["agent_type", "track", "prompt"]
             }
         }
     },
@@ -384,7 +385,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "与被续接会话相同的子 agent 类型。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "与被续接会话相同的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id）。"},
                     "prompt": {"type": "string", "description": "本轮追问/追加任务内容。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;应与该会话所在执行端一致。"},
@@ -405,7 +406,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "要查的子 agent 类型。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "要查的子 agent 类型。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;不填则用当前会话默认执行端。"},
                     "cwd": {"type": "string", "description": "可选。限定在该项目下查，建议绝对路径；不填则跨所有项目。"},
                     "keyword": {"type": "string", "description": "可选。关键词;在会话内容里全文匹配（不分大小写）。"},
@@ -426,7 +427,7 @@ LOCAL_EXECUTOR_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor"], "description": "会话所属的子 agent 类型。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
                     "cwd": {"type": "string", "description": "可选。该会话所在工作目录，建议绝对路径；给定可加速定位。"},

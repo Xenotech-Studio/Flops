@@ -26,6 +26,8 @@ SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
         "executor_run_tool": "local_claude_agent",
         "executor_list_tool": "local_claude_agent_list_sessions",
         "executor_get_tool": "local_claude_agent_get_session",
+        # track（结果关注度/执行模式）允许集：本地 CLI 型三档全支持
+        "tracks": ("sync", "notify", "none"),
     },
     "cursor": {
         "label": "Cursor",
@@ -34,8 +36,55 @@ SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
         "executor_run_tool": "local_cursor_agent",
         "executor_list_tool": "local_cursor_agent_list_sessions",
         "executor_get_tool": "local_cursor_agent_get_session",
+        "tracks": ("sync", "notify", "none"),
+    },
+    "flops": {
+        # 云端对话型 sub agent：一个新的 Flops conversation 作为可编排子 agent。
+        # 不经执行端（server_side），在服务器进程内 self-call chat_stream 驱动。
+        "label": "Flops 对话",
+        "requires_executor": False,
+        "server_side": True,
+        "capability": None,
+        # flops 型暂不支持 sync（阻塞等云端 run 风险高）；只允许异步两档。
+        "tracks": ("notify", "none"),
     },
 }
+
+
+# track（结果关注度/执行模式）的全集与语义见 docs/subagent_orchestration_plan.md
+SUBAGENT_TRACKS = frozenset({"sync", "notify", "none"})
+
+
+def _subagent_track(arguments: Any) -> str:
+    if isinstance(arguments, dict):
+        return str(arguments.get("track") or "").strip().lower()
+    return ""
+
+
+def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]:
+    """校验 subagent_start 的 track（必填、按 kind 约束取值）。
+
+    返回 None = 通过；返回字符串 = 拒绝原因（供上层包成 refusal）。
+    仅 subagent_start 需要 track；continue/find/get/stop 不涉及。
+    """
+    if function_name != "subagent_start":
+        return None
+    kind = _subagent_agent_type(arguments)
+    spec = SUBAGENT_TYPES.get(kind)
+    if not spec:
+        return None  # 未知类型交由 translate/分流层处理，不在此报 track 错
+    track = _subagent_track(arguments)
+    if not track:
+        return "参数 track 必填（无默认）：sync=阻塞等结果、notify=异步完成后通知、none=异步不追踪。请显式选一个。"
+    if track not in SUBAGENT_TRACKS:
+        return f"track 取值非法：{track!r}。只能是 sync / notify / none。"
+    allowed = spec.get("tracks") or SUBAGENT_TRACKS
+    if track not in allowed:
+        return (
+            f"{spec.get('label') or kind} 型不支持 track={track}；"
+            f"可用：{'/'.join(allowed)}。（flops 型只支持 notify/none）"
+        )
+    return None
 
 
 SUBAGENT_TOOL_NAMES = frozenset(

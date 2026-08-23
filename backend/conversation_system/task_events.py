@@ -190,6 +190,35 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
     return chr(10).join(lines)
 
 
+def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """flops 子 agent 一轮完成（track=notify）→ isMeta 正文（S7）。
+
+    spawner 的 agent 看到后可决定：接续处理、把结果转述给用户、或再派下一步。
+    要看子 agent 完整过程/结果用 subagent_get_session(agent_type=flops, session_id=该 id)。"""
+    sid = str(event.get("session_id") or event.get("child_conversation_id") or "").strip()
+    title = (event.get("title") or "").strip()
+    summary = (event.get("summary") or "").strip()
+    observed_at = (event.get("observed_at") or "").strip()
+
+    lines: List[str] = ["【子 agent 完成 · Flops 对话】"]
+    if title:
+        lines.append(f"- 标题: {title}")
+    if sid:
+        lines.append(f"- session_id: {sid}  (agent_type=flops)")
+    if observed_at:
+        lines.append(f"- 完成时间: {observed_at}")
+    if summary:
+        lines.append("")
+        lines.append("【它的结论（末条回复摘要）】")
+        lines.append(summary)
+    lines.append("")
+    lines.append(
+        "要看完整过程/结果：subagent_get_session(agent_type=\"flops\", session_id=\""
+        + (sid or "…") + "\")；要它继续做：subagent_continue(agent_type=\"flops\", session_id=…, prompt=…)。"
+    )
+    return "\n".join(lines)
+
+
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
     用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
@@ -204,6 +233,8 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
         return _format_browser_wait_as_meta_user_content(event)
     if _kind == "wechat_message":
         return _format_wechat_message_as_meta_user_content(event)
+    if _kind == "subagent_done":
+        return _format_subagent_done_as_meta_user_content(event)
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")
