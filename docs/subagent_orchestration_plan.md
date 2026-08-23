@@ -117,4 +117,13 @@ S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 
 - **B 线验证**:py_compile 全绿;3 个 `server:app --reload` 实例(9994/9993/9002)热加载后 /api/health·/docs 均 200(import 干净);存储层数据流单测全 PASS(spawn/dedup/未完成守卫/finalize-notify 推 spawner/finalize-none 不推/find_sessions 过滤);S7 formatter 单测 PASS。**未做**:真实 LLM 端到端 live run(需鉴权测试对话)。
 - **加密 spawner 唤醒适配 完成(2026-08-24)**:方案=spawn/continue 时(spawner 活跃)抓 ambient K_conv 寄存 kernel keystash(`kconv:sa:{child}`,内核 keyring 不落盘 TTL 1h)→ finalize(notify、spawner 加密)`keystash.take` 回来 set 进 contextvar → `_maybe_spawn_background_run_for_task(reuse_ambient_keys=True)` 经 internal_key_reuse 免 wire 唤醒。改动:`_maybe_spawn_background_run_for_task` 加 `reuse_ambient_keys` 参数(镜像 `_spawn_send_queue_drain_run`);新增 `_stash_/_evict_spawner_keys_for_subagent` helper;spawn/continue 寄存、finalize take 唤醒(clear token 还原)、stop evict。**现状澄清**:加密 spawner 本就收到 subagent_done 事件(明文 LIST 与加密无关),缺的只是自动唤醒。**安全权衡**:spawner K_conv 在内核 keyring 多驻留 child 生命期(≤1h),仍在既有威胁模型内(内核内存/同UID/不落盘/TTL),take 消费即删压到最小;超 TTL/keystash 不可用→降级回"事件入队下次可见"不丢。验证:keystash put/peek/take/evict + crypto_context set/get/clear + 寄存逻辑单测全 PASS;3 服务器热加载 import 干净;**未做**:加密对话真实端到端 live。
 - **flops child 加密 TODO 结论**:**不做**。服务器造不出加密 child(需 K_user 包 K_conv,服务器零知识没 K_user)。child 保持非加密;代价=child 内容服务端明文存储+出现在会话列表(隐私面),记为独立产品决策。
+- **S3B 完成(2026-08-24)**:task_finished 按 track 回收(服务器侧)。
+  - `store.py` 加 `subagent_task:{u}:{task_id}` 关联(set/get/del,7d TTL,与 task_finished_dedup 对齐)。
+  - `tool_routing.py` translate:`track∈{notify,none}`→exec_args 带 `background=true`;sync 不带(原阻塞路径)。旧执行端不识别 background 会同步返回(无 task_id),服务端据「结果有无 task_id」判定实际是否异步,不盲信 track。
+  - `_execute_via_executor` CLI 分派后:结果有 task_id 且 track 异步→记 `subagent_task` 关联 + 寄存 spawner K_conv(键=task_id) + 注册表 status=running+task_id;否则 status=done。
+  - `ws_executor` task_finished:查 `subagent_task` 关联→是 subagent 则 `_subagent_cli_task_finished_push`(更注册表 done/failed + notify 推 subagent_done)、不走通用【后台任务完成】注入;唤醒 gate:notify→`_wake_spawner_for_subagent`(加密走事件 wire 优先、否则 keystash by task_id)、none→不唤醒+evict 寄存键;关联消费即 del。非 subagent 走原通用路径不变。
+  - 抽共享 `_wake_spawner_for_subagent(stash_handle, k_conv_wire?)`,flops finalize 与 CLI 复用;flops finalize 重构为调它。
+  - S7 formatter 改多态:按 `subagent_kind`(flops/claude/cursor)渲染标题标签与 get_session/continue 的 agent_type,加 failed 状态行。
+  - **待对齐 S3A**:①执行端异步 spawn 需在结果里回 `task_id`(服务端据此判异步);②task_finished 需带 `conversation_id`(=spawner)+可选 `k_conv_wire`(带了则优先,免 keystash);③session_id 时序(S3A 定)。均已按「task_id 为主键」设计,S3A 定稿后核对字段名即可。
+  - 验证:py_compile 全绿;3 服务器热加载 200;translate background 透传/store 关联 set-get-del/task_finished 分流决策(notify 推+唤醒·none 只更状态·非subagent 通用)/S7 多态渲染(claude·flops·cursor·failed) 单测全 PASS。**未做**:真实异步 CLI 端到端(依赖 S3A 落地执行端)。
 - (S3A 待做:执行端 CLI 异步化,先验 session_id 时序)

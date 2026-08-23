@@ -353,6 +353,9 @@ from conversation_system.store import (
     upsert_subagent_session,
     get_subagent_session,
     list_subagent_sessions,
+    set_subagent_task_assoc,
+    get_subagent_task_assoc,
+    del_subagent_task_assoc,
 )
 from llm_system.cowriter_layout import (
     BUCKETLESS_MODES,
@@ -1751,22 +1754,47 @@ async def _execute_via_executor(
             and not is_failed_result(result)
         ):
             _sa_sid = str(result.get("session_id") or "").strip()
+            _sa_track = _subagent_track(args)
+            # 执行端异步 spawn 会回一个 task_id（bg_task_registry 托管中）；同步档 / 旧执行端不异步 →
+            # 无 task_id → 到这里已跑完（视作 done）。据此判定实际是否异步（不盲信 track）。
+            _sa_tid = str(result.get("task_id") or "").strip()
+            _sa_async = bool(_sa_tid) and _sa_track in ("notify", "none")
             if _sa_sid:
                 try:
                     upsert_subagent_session(
                         redis_client_user, user_id, _sa_sid,
                         {
                             "kind": _subagent_agent_type(args),
-                            "track": _subagent_track(args),
+                            "track": _sa_track,
                             "spawner_conversation_id": conversation_id,
                             "device_id": active_device_id,
-                            # 同步档跑到这里已结束；异步档 S3B 会在 task_started/finished 再更新状态
-                            "status": "done" if _subagent_track(args) == "sync" else "running",
+                            # 异步在飞=running；否则（同步/旧执行端同步返回）到这里已结束=done
+                            "status": "running" if _sa_async else "done",
                             "prompt_preview": str(args.get("prompt") or "")[:120],
+                            "task_id": _sa_tid or None,
                         },
                     )
                 except Exception:
                     pass
+            # S3B：异步 CLI subagent —— 记 task_id → 关联（供 task_finished 按 track 回收），
+            # 并寄存 spawner K_conv（加密 spawner 唤醒；此刻仍在 spawner 活跃 run 上下文里）。
+            if _sa_async and _sa_sid:
+                try:
+                    set_subagent_task_assoc(
+                        redis_client_user, user_id, _sa_tid,
+                        {
+                            "session_id": _sa_sid,
+                            "kind": _subagent_agent_type(args),
+                            "track": _sa_track,
+                            "spawner_conversation_id": conversation_id,
+                            "device_id": active_device_id,
+                        },
+                    )
+                except Exception:
+                    pass
+                # 寄存键按 task_id（CLI 无 child 对话，用 task_id 作 handle）
+                if _stash_spawner_keys_for_subagent(_sa_tid):
+                    logger.info("[subagent-cli] spawner 加密，已寄存 K_conv 供完成唤醒 task=%s", _sa_tid)
         return result
     else:
         if function_name == "local_exec_command":
@@ -3585,16 +3613,31 @@ async def _flops_subagent_finalize(
         log.exception("[flops-subagent] push 完成事件失败 spawner=%s child=%s", spawner, child_conversation_id)
         return
     log.info("[flops-subagent] finalize child=%s → notify spawner=%s", child_conversation_id, spawner)
+    await _wake_spawner_for_subagent(user_id, spawner, stash_handle=child_conversation_id)
 
-    # 唤醒 spawner。分两种：
-    #  - spawner 非加密：直接唤醒（无需 key）。
-    #  - spawner 加密：从 keystash take 回 spawn 时寄存的 spawner K_conv/K_agent，set 进当前 task
-    #    contextvar，以 reuse_ambient_keys 唤醒（create_task 继承 contextvar → 免 wire）。
-    #    take 即消费；取不到（child 跑超 keystash TTL / keystash 不可用）→ 优雅降级：不唤醒，
-    #    事件仍在队列，用户下次打开 spawner（或其带 key 的下一次触发）drain 时可见，不丢。
+
+async def _wake_spawner_for_subagent(
+    user_id: str,
+    spawner_conversation_id: str,
+    *,
+    stash_handle: str,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
+    """把一条已入队的 subagent_done 事件对应的 spawner 对话唤醒（notify 档共用；flops 与 CLI 同）。
+
+    - spawner 非加密：直接唤醒（无需 key）。
+    - spawner 加密：优先用事件自带的 k_conv_wire（若执行端带来）；否则从 keystash take 回 spawn 时
+      寄存的 spawner K_conv/K_agent（键名 stash_handle：flops=child conv id，CLI=task_id），set 进当前
+      task contextvar，以 reuse_ambient_keys 唤醒（create_task 继承 contextvar → 免 wire）。take 即消费。
+      两者都拿不到 → 优雅降级：不唤醒，事件仍在队列，用户下次打开 spawner（或带 key 的下次触发）drain 可见。
+    """
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id or not spawner_conversation_id:
+        return
     spawner_encrypted = False
     try:
-        _sp_raw = redis_client_user.get(f"conversation:{user_id}:{spawner}")
+        _sp_raw = redis_client_user.get(f"conversation:{user_id}:{spawner_conversation_id}")
         _sp_meta = json.loads(_sp_raw) if _sp_raw else {}
         spawner_encrypted = bool(_sp_meta.get("encrypted"))
     except Exception:
@@ -3602,24 +3645,34 @@ async def _flops_subagent_finalize(
 
     if not spawner_encrypted:
         try:
-            await _maybe_spawn_background_run_for_task(user_id, spawner)
+            await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id)
         except Exception:
-            log.exception("[flops-subagent] 唤醒 spawner 失败 spawner=%s", spawner)
+            log.exception("[subagent] 唤醒 spawner 失败 spawner=%s", spawner_conversation_id)
         return
 
-    # 加密 spawner：取回寄存的密钥
+    # 加密 spawner：优先事件自带 wire（执行端算的），否则取回寄存密钥
+    if k_conv_wire and k_conv_wire.strip():
+        try:
+            await _maybe_spawn_background_run_for_task(
+                user_id, spawner_conversation_id, k_conv_wire, k_agent_wire
+            )
+            log.info("[subagent] 用事件 wire 唤醒加密 spawner=%s", spawner_conversation_id)
+        except Exception:
+            log.exception("[subagent] 加密 spawner(wire) 唤醒失败 spawner=%s", spawner_conversation_id)
+        return
+
     _kc = _ka = None
     try:
         from data_crypto import keystash as _keystash
-        _nk, _na = _subagent_spawner_keystash_names(child_conversation_id)
+        _nk, _na = _subagent_spawner_keystash_names(stash_handle)
         _kc = _keystash.take(_nk)
         _ka = _keystash.take(_na)
     except Exception:
         _kc = _ka = None
     if not _kc:
         _bg_trigger_log.warning(
-            "SKIP(加密 spawner 无寄存 K_conv，可能超 TTL/keystash 不可用) spawner=%s child=%s",
-            spawner, child_conversation_id,
+            "SKIP(加密 spawner 无 wire 且无寄存 K_conv，可能超 TTL/keystash 不可用) spawner=%s handle=%s",
+            spawner_conversation_id, stash_handle,
         )
         return
     _kct = _kat = None
@@ -3628,12 +3681,11 @@ async def _flops_subagent_finalize(
         _kct = set_active_kconv(_kc)
         if _ka:
             _kat = set_active_kagent(_ka)
-        await _maybe_spawn_background_run_for_task(user_id, spawner, reuse_ambient_keys=True)
-        log.info("[flops-subagent] 已用寄存密钥唤醒加密 spawner=%s", spawner)
+        await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id, reuse_ambient_keys=True)
+        log.info("[subagent] 用寄存密钥唤醒加密 spawner=%s", spawner_conversation_id)
     except Exception:
-        log.exception("[flops-subagent] 加密 spawner 唤醒失败 spawner=%s", spawner)
+        log.exception("[subagent] 加密 spawner(keystash) 唤醒失败 spawner=%s", spawner_conversation_id)
     finally:
-        # 还原 contextvar：worker 已由 create_task 复制到自己的 context 快照，这里 clear 不影响它
         try:
             if _kct is not None:
                 from conversation_system.crypto_context import clear_active_kconv
@@ -3646,6 +3698,58 @@ async def _flops_subagent_finalize(
                 clear_active_kagent(_kat)
         except Exception:
             pass
+
+
+def _subagent_cli_task_finished_push(
+    user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any]
+) -> None:
+    """S3B：异步 CLI subagent 完成 → 更新注册表 + （track=notify）把 subagent_done 推给 spawner。
+
+    与 flops 型同一回收语义、复用 S7 的 subagent_done 渲染。track=none 只更新状态、不推。
+    """
+    log = logging.getLogger(__name__)
+    session_id = str(assoc.get("session_id") or "").strip()
+    track = str(assoc.get("track") or "").strip()
+    spawner = str(assoc.get("spawner_conversation_id") or "").strip()
+    status = str(data.get("status") or "exited")
+    exit_code = data.get("exit_code")
+    log_tail = str(data.get("log_tail") or "").strip()
+    ok = status in ("exited", "success", "done") and exit_code in (0, None)
+    new_status = "done" if ok else "failed"
+    summary = log_tail[:400] if log_tail else (
+        f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
+    )
+    title = ""
+    if session_id:
+        try:
+            rec = get_subagent_session(redis_client_user, user_id, session_id)
+            if isinstance(rec, dict):
+                title = str(rec.get("prompt_preview") or rec.get("title") or "")[:60]
+            upsert_subagent_session(
+                redis_client_user, user_id, session_id,
+                {"status": new_status, "result_summary": summary},
+            )
+        except Exception:
+            pass
+    if track != "notify" or not spawner:
+        log.info("[subagent-cli] task=%s track=%s（不通知 spawner）", task_id, track)
+        return
+    payload = {
+        "kind": "subagent_done",
+        "subagent_kind": str(assoc.get("kind") or "claude"),
+        "session_id": session_id,
+        "task_id": task_id,
+        "title": title,
+        "summary": summary,
+        "status": new_status,
+        "exit_code": exit_code,
+        "observed_at": datetime.now().isoformat(),
+    }
+    try:
+        push_pending_task_event(redis_client_user, user_id, spawner, payload)
+        log.info("[subagent-cli] task=%s → notify spawner=%s status=%s", task_id, spawner, new_status)
+    except Exception:
+        log.exception("[subagent-cli] push subagent_done 失败 task=%s spawner=%s", task_id, spawner)
 
 
 # ============================================================================
@@ -8504,48 +8608,61 @@ async def ws_executor(websocket: WebSocket):
                         continue
                 except Exception as _e:
                     logger.warning(f"task_finished dedup setnx failed task={bg_tid}: {_e}")
+                # S3B：这条 task 是不是一个异步 CLI subagent？是则按 track 语义回收（更新注册表 +
+                # notify 推 subagent_done 到 spawner），不走通用【后台任务完成】注入；none 只更状态不推。
+                _sa_assoc = None
                 try:
-                    push_pending_task_event(
-                        redis_client_user,
-                        user_id,
-                        conv_id_from_event,
-                        {
-                            "task_id": bg_tid,
-                            "status": data.get("status"),
-                            "exit_code": data.get("exit_code"),
-                            "runtime_seconds": data.get("runtime_seconds"),
-                            "log_path": data.get("log_path"),
-                            "log_size_bytes": data.get("log_size_bytes"),
-                            "log_tail": data.get("log_tail") or "",
-                            "log_tail_truncated": bool(data.get("log_tail_truncated")),
-                            "command": data.get("command"),
-                            "description": data.get("description") or "",
-                            "cwd": data.get("cwd"),
-                            "device_id": device_id,
-                            "ended_at": data.get("ended_at"),
-                            # kind：事件种类。缺省（旧执行端 / 后台命令）= 子进程任务完成，
-                            # 渲染成【后台任务完成】那套。目前另有 "browser_download"
-                            # （内建浏览器下载，分 started/done 两阶段），下面几个 download_*
-                            # 字段只在那种 kind 下有值。渲染分支见 task_events.py。
-                            "kind": data.get("kind") or "",
-                            "phase": data.get("phase") or "",
-                            "download_url": data.get("download_url") or "",
-                            "download_filename": data.get("download_filename") or "",
-                            "download_save_path": data.get("download_save_path") or "",
-                            "download_total_bytes": data.get("download_total_bytes") or 0,
-                            "download_received_bytes": data.get("download_received_bytes") or 0,
-                            # kind="browser_wait"（等待画面变化的后台模式）专属。
-                            "wait_changed": bool(data.get("wait_changed")),
-                            "wait_reason": data.get("wait_reason") or "",
-                            "wait_url": data.get("wait_url") or "",
-                            "wait_title": data.get("wait_title") or "",
-                            "wait_window_id": data.get("wait_window_id") or "",
-                            "wait_elapsed_seconds": data.get("wait_elapsed_seconds") or 0,
-                            "wait_timeout_seconds": data.get("wait_timeout_seconds") or 0,
-                        },
-                    )
-                except Exception as _e:
-                    logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
+                    _sa_assoc = get_subagent_task_assoc(redis_client_user, user_id, bg_tid)
+                except Exception:
+                    _sa_assoc = None
+                if _sa_assoc:
+                    try:
+                        _subagent_cli_task_finished_push(user_id, bg_tid, _sa_assoc, data)
+                    except Exception as _e:
+                        logger.warning(f"subagent task_finished handle failed task={bg_tid}: {_e}")
+                else:
+                    try:
+                        push_pending_task_event(
+                            redis_client_user,
+                            user_id,
+                            conv_id_from_event,
+                            {
+                                "task_id": bg_tid,
+                                "status": data.get("status"),
+                                "exit_code": data.get("exit_code"),
+                                "runtime_seconds": data.get("runtime_seconds"),
+                                "log_path": data.get("log_path"),
+                                "log_size_bytes": data.get("log_size_bytes"),
+                                "log_tail": data.get("log_tail") or "",
+                                "log_tail_truncated": bool(data.get("log_tail_truncated")),
+                                "command": data.get("command"),
+                                "description": data.get("description") or "",
+                                "cwd": data.get("cwd"),
+                                "device_id": device_id,
+                                "ended_at": data.get("ended_at"),
+                                # kind：事件种类。缺省（旧执行端 / 后台命令）= 子进程任务完成，
+                                # 渲染成【后台任务完成】那套。目前另有 "browser_download"
+                                # （内建浏览器下载，分 started/done 两阶段），下面几个 download_*
+                                # 字段只在那种 kind 下有值。渲染分支见 task_events.py。
+                                "kind": data.get("kind") or "",
+                                "phase": data.get("phase") or "",
+                                "download_url": data.get("download_url") or "",
+                                "download_filename": data.get("download_filename") or "",
+                                "download_save_path": data.get("download_save_path") or "",
+                                "download_total_bytes": data.get("download_total_bytes") or 0,
+                                "download_received_bytes": data.get("download_received_bytes") or 0,
+                                # kind="browser_wait"（等待画面变化的后台模式）专属。
+                                "wait_changed": bool(data.get("wait_changed")),
+                                "wait_reason": data.get("wait_reason") or "",
+                                "wait_url": data.get("wait_url") or "",
+                                "wait_title": data.get("wait_title") or "",
+                                "wait_window_id": data.get("wait_window_id") or "",
+                                "wait_elapsed_seconds": data.get("wait_elapsed_seconds") or 0,
+                                "wait_timeout_seconds": data.get("wait_timeout_seconds") or 0,
+                            },
+                        )
+                    except Exception as _e:
+                        logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
                 # 任务结束：从会话运行集移除 + 广播 task_status（final）——让 tab ⏳ / pill 实时熄灯。
                 # 幂等：SETNX dedup 保证重连重发不会重复走到这里，SREM 本身也幂等。
                 try:
@@ -8580,15 +8697,35 @@ async def ws_executor(websocket: WebSocket):
                     _kcw = data.get("k_conv_wire") if isinstance(data.get("k_conv_wire"), str) else None
                     _kaw = data.get("k_agent_wire") if isinstance(data.get("k_agent_wire"), str) else None
                     _bg_trigger_log.info(
-                        "RECV task_finished conv=%s task=%s status=%s exit=%s k_conv_wire=%s k_agent_wire=%s",
+                        "RECV task_finished conv=%s task=%s status=%s exit=%s k_conv_wire=%s k_agent_wire=%s subagent=%s",
                         conv_id_from_event, bg_tid, data.get("status"), data.get("exit_code"),
-                        bool(_kcw), bool(_kaw),
+                        bool(_kcw), bool(_kaw), bool(_sa_assoc),
                     )
-                    asyncio.create_task(
-                        _maybe_spawn_background_run_for_task(
-                            user_id, conv_id_from_event, _kcw, _kaw
+                    if _sa_assoc:
+                        # 异步 CLI subagent：track=notify → 唤醒 spawner（加密走 wire/keystash，stash_handle=task_id）；
+                        # track=none → 不唤醒（fire-and-forget，用户主动 subagent_get_session 查）。关联消费掉。
+                        _sa_track = str(_sa_assoc.get("track") or "")
+                        _sa_spawner = str(_sa_assoc.get("spawner_conversation_id") or conv_id_from_event)
+                        if _sa_track == "notify" and _sa_spawner:
+                            asyncio.create_task(
+                                _wake_spawner_for_subagent(
+                                    user_id, _sa_spawner,
+                                    stash_handle=bg_tid, k_conv_wire=_kcw, k_agent_wire=_kaw,
+                                )
+                            )
+                        else:
+                            # none：不唤醒，但把加密寄存键清掉（不会再用）
+                            _evict_spawner_keys_for_subagent(bg_tid)
+                        try:
+                            del_subagent_task_assoc(redis_client_user, user_id, bg_tid)
+                        except Exception:
+                            pass
+                    else:
+                        asyncio.create_task(
+                            _maybe_spawn_background_run_for_task(
+                                user_id, conv_id_from_event, _kcw, _kaw
+                            )
                         )
-                    )
                 except Exception as _e:
                     logger.warning(f"schedule background run failed task={bg_tid}: {_e}")
                 continue
