@@ -1134,6 +1134,130 @@ def running_bg_task_ids_by_conversation(
     return out
 
 
+# ── 统一 subagent 会话注册表（S2）────────────────────────────────────────────────
+# CLI 型（claude/cursor）与云端对话型（flops）共用一张记录，表达 kind/track/spawner 与状态。
+# 用途：① 异步 subagent 完成信号定向（track=notify 时 push 到 spawner_conversation_id）；
+#      ② none 档主动查询（subagent_get_session/find_sessions 读状态与结果摘要）。
+# key: subagent_session:{user}:{session_id} = JSON；索引 subagent_sessions:{user}=SET(session_id)。
+# 30 天 TTL，与旧 subagent_session_device 对齐（旁写，不替换旧表）。
+SUBAGENT_SESSION_TTL_SECONDS = 30 * 24 * 3600
+
+
+def subagent_session_key(user_id: str, session_id: str) -> str:
+    return f"subagent_session:{user_id}:{session_id}"
+
+
+def subagent_sessions_index_key(user_id: str) -> str:
+    return f"subagent_sessions:{user_id}"
+
+
+def upsert_subagent_session(
+    r: Any, user_id: str, session_id: str, rec: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """新建/合并更新一条 subagent 会话记录（浅合并，只覆盖 rec 里给的字段）。
+
+    首次写入自动补 created_at；每次刷新 updated_at 与 TTL、并把 session_id 记进用户索引。
+    返回合并后的完整记录（失败返回 None）。
+    """
+    if r is None or not user_id or not session_id or not isinstance(rec, dict):
+        return None
+    key = subagent_session_key(user_id, session_id)
+    now = datetime.now().isoformat()
+    try:
+        existing_raw = r.get(key)
+    except Exception:
+        existing_raw = None
+    merged: Dict[str, Any] = {}
+    if existing_raw is not None:
+        try:
+            prev = json.loads(_decode_redis(existing_raw) or "{}")
+            if isinstance(prev, dict):
+                merged = prev
+        except json.JSONDecodeError:
+            merged = {}
+    merged.update({k: v for k, v in rec.items() if v is not None})
+    merged["session_id"] = session_id
+    merged.setdefault("created_at", now)
+    merged["updated_at"] = now
+    try:
+        r.set(key, json.dumps(merged, ensure_ascii=False), ex=SUBAGENT_SESSION_TTL_SECONDS)
+        r.sadd(subagent_sessions_index_key(user_id), session_id)
+        r.expire(subagent_sessions_index_key(user_id), SUBAGENT_SESSION_TTL_SECONDS)
+    except Exception:
+        return None
+    return merged
+
+
+def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict[str, Any]]:
+    """读一条 subagent 会话记录；查无返回 None。"""
+    if r is None or not user_id or not session_id:
+        return None
+    try:
+        raw = r.get(subagent_session_key(user_id, session_id))
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        d = json.loads(_decode_redis(raw) or "{}")
+    except json.JSONDecodeError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def list_subagent_sessions(
+    r: Any,
+    user_id: str,
+    *,
+    kind: Optional[str] = None,
+    status: Optional[str] = None,
+    spawner_conversation_id: Optional[str] = None,
+    running: Optional[bool] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """列出用户的 subagent 会话记录，支持按 kind/status/spawner/是否运行中过滤。
+
+    running=True 视作 status ∈ {spawned, running, awaiting_input}。按 updated_at 倒序返回。
+    仅覆盖注册表内记录（flops 全量；CLI 型自 S3B 起旁写，早期 CLI 会话可能不在表内）。
+    """
+    if r is None or not user_id:
+        return []
+    try:
+        sids = r.smembers(subagent_sessions_index_key(user_id)) or []
+    except Exception:
+        return []
+    running_states = {"spawned", "running", "awaiting_input"}
+    out: List[Dict[str, Any]] = []
+    stale: List[str] = []
+    for m in sids:
+        sid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+        if not sid:
+            continue
+        rec = get_subagent_session(r, user_id, sid)
+        if rec is None:
+            stale.append(sid)  # 记录已过期/被删，顺手清索引
+            continue
+        if kind is not None and rec.get("kind") != kind:
+            continue
+        st = rec.get("status")
+        if status is not None and st != status:
+            continue
+        if spawner_conversation_id is not None and rec.get("spawner_conversation_id") != spawner_conversation_id:
+            continue
+        if running is not None:
+            is_running = st in running_states
+            if bool(running) != is_running:
+                continue
+        out.append(rec)
+    if stale:
+        try:
+            r.srem(subagent_sessions_index_key(user_id), *stale)
+        except Exception:
+            pass
+    out.sort(key=lambda d: str(d.get("updated_at") or ""), reverse=True)
+    return out[: max(1, int(limit or 50))]
+
+
 # ── 设备级「运行中后台任务」反向索引 + 执行端掉线对账 ────────────────────────────
 # 会话 SET（上面）只知道 task_id，不知道任务归属哪台执行端 → 执行端 WS 掉线时无法反查
 # 该设备名下有哪些运行任务去熄灯。这里加一个「设备 → {conv|task}」反向索引，与会话 SET

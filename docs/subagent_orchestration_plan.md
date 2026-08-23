@@ -1,0 +1,120 @@
+# Sub Agent 编排统一方案:CLI 异步化 + Flops 对话型
+
+> 状态:实施中。本文件是实现清单与跟踪表,非分析文档。
+> 最后更新:2026-08-24
+
+## 目标
+
+把「Flops 对话本身」也做成一种可被编排的 sub agent,并给现有本地 CLI sub agent(claude/cursor)加上**异步开启**与**结果关注度**能力。核心是把两类执行体统一到一条「异步回收总线」上,由 `track` 参数控制。
+
+## track 语义(必填,无默认)
+
+`subagent_start` 的 `track` 为 **required**,由 agent 每次显式指定。按 `kind` 校验取值:
+
+| kind | 允许的 track | 说明 |
+|---|---|---|
+| `claude` / `cursor`(本地 CLI 型) | `sync` / `notify` / `none` | sync=阻塞等结果(现有行为,零回归) |
+| `flops`(云端对话型) | `notify` / `none` | 暂不支持 sync(阻塞等云端 run 风险高,后续按实测再定) |
+
+| track | 执行 | 返回时机 | 完成信号 | 结果获取 |
+|---|---|---|---|---|
+| `sync` | 阻塞 | 执行体跑完才返回 | 无需(结果即工具返回) | 工具返回值内联 |
+| `notify` | 异步 spawn | 立即返回 session 句柄 | 完成→push 事件到 spawner 对话,唤醒它 | isMeta 通知 + 主动查 |
+| `none` | 异步 spawn | 立即返回 session 句柄 | 不推送(fire-and-forget) | 仅 `subagent_get_session`/`find_sessions` 主动查 |
+
+## 对等引用模型
+
+sub agent 对话 = 普通对话,只带记录 `spawner_conversation_id + track + session 视图`,**仅用于 notify 定向回收信号**,不做父子树、不限递归、不做权限控制。两个对话可互为 spawner。递归不限深度,但加**幂等去重安全垫**(同 spawner+prompt 短窗口不重复 spawn)防自激死循环。
+
+## 异步回收总线(复用现有 executor 链路)
+
+```
+[执行体跑完] → push_pending_task_event(spawner_conv, payload)   [store.py]
+            → _maybe_spawn_background_run_for_task(spawner_conv) [server.py]
+            → spawner 对话被唤醒 → drain 成 isMeta → 主 agent 看到"子任务完成"
+```
+
+## 实现清单 S1–S8
+
+依赖图:
+```
+S1 契约+数据模型 ─┬─▶ S3A CLI异步(执行端) ─▶ S3B task_finished按track回收 ─┐
+S2 会话注册表    ─┤                                                        ├─▶ S7 isMeta渲染 ─▶ S8 前端
+                └─▶ S4B spawn_flops helper ─▶ S5B 完成hook ─▶ S6 四工具分派 ─┘
+```
+S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 S3B+S5B;S8 依赖 S7。
+
+### S1 契约与数据模型【服务器】
+- 1.1 `backend/tools/tool_defs.py` `subagent_start`:加 `track`(required,enum);`agent_type` 加 `flops`;按 kind 校验 track。
+- 1.2 同文件 `subagent_continue/find_sessions/get_session` 的 `agent_type` 加 `flops`。
+- 1.3 `backend/tools/tool_routing.py` `SUBAGENT_TYPES` 加 `flops`(requires_executor=False, server_side=True)。
+- 1.4 `backend/tools/subagent/meta.py` 文案更新 track 三档 + flops 型说明。
+- 验收:import 通过;缺 track 被拒;kind=flops+track=sync 被拒;agent_type=flops 能进分派。
+
+### S2 统一会话注册表【服务器】
+- 2.1 `backend/conversation_system/store.py`:`upsert_subagent_session/get_subagent_session/list_subagent_sessions`;key `subagent_session:{user}:{sid}` JSON。
+- 2.2 `server.py` 旧 `subagent_session_device` 旁写新表,读优先新表回退旧表。
+- 验收:往返一致;按 status 过滤。
+
+### S3A CLI 后台 spawn【执行端 FlopsDesktop】
+- 3A.0 **先做 session_id 时序小验证**(最高风险)。
+- 3A.1 `runtime_service.py` `run_claude_agent/run_cursor_agent` 支持 `background=true`,走 `bg_task_registry.register`,立即返回。
+- 3A.2 `bg_task_registry.py` `task_started` 带 `session_id`+`kind:"subagent"`。
+- 3A.3 `task_finished` 带 `pending_question/interrupted_for_question/session_id`。
+- 3A.4 工具分派透传 `background`。
+- 验收:本地后台跑、log 持续写、task_finished 带 session_id。
+
+### S3B task_finished 按 track 回收【服务器】
+- 3B.1 `executor_tool_prep.py` `_subagent_translate_to_executor` 透传 `background = track!="sync"`。
+- 3B.2 subagent_start 返回处理:异步档立即返回句柄 + upsert 注册表。
+- 3B.3 `server.py` task_finished:按 track 决定推不推 spawner。
+- 验收:notify 唤醒 spawner;none 不唤醒但可查。
+
+### S4B spawn_flops_subagent helper【服务器】
+- 4B.1 `server.py` 新增 helper:create_empty_conversation + push + self-call chat_stream + upsert。
+- 4B.2 child 对话默认非加密(TODO 标记加密开关)。
+- 验收:新对话自主起 run 跑完、尾部 assistant 有结果。
+
+### S5B 完成 hook 回收【服务器】
+- 5B.1 `server.py` run 收尾钩子:notify→push spawner;更新注册表状态。
+- 5B.2 none:只更状态不推。
+- 验收:notify 唤醒 spawner;对等 spawn 无死循环。
+
+### S6 四工具跨 kind 分派【服务器】
+- 6.1 subagent 工具入口按 agent_type 分流(flops vs CLI)。
+- 6.2 continue 桥接:flops 走 push 消息+drain run。
+- 6.3 get_session:flops 返回子对话尾消息+run status。
+- 验收:flops 走完 start→get→continue;CLI 不回归。
+
+### S7 isMeta 完成渲染【服务器】
+- 7.1 `task_events.py` 识别 `kind:"subagent_done"` 渲染专用文案。
+- 验收:spawner 历史里完成消息可读带 session_id。
+
+### S8 前端展示【前端 flops-chat-ui,须 yarn build】
+- 8.1 subagent 结果卡 + registry.js 接线。
+- 8.2 inbox running 指示覆盖 flops 子对话。
+- 验收:build 后异步卡显示 session+track。
+
+## 归属速查
+- 服务器:S1 S2 S3B S4B S5B S6 S7
+- 执行端(FlopsDesktop,需发 core 版):S3A
+- 前端(flops-chat-ui,yarn build):S8
+
+## 风险与回滚
+1. **CLI session_id 时序(最高)**:异步返回时会话 ID 可能未写盘。缓解=task_started 带 session_id;回退=先返回 task_id,get_session 时反查。S3A 先验证。
+2. **track=sync 零回归**:sync 路径不碰现有同步链,显式分流。
+3. **对等递归自激**:notify×notify 理论可自激;门禁(空闲+队列非空)自然收敛 + 幂等去重安全垫。
+4. **flops+sync 阻塞**:已决定 flops 暂不支持 sync,规避。
+5. **回滚**:每步独立提交;S1 schema 是总开关;执行端单独发版。
+
+## 进展记录
+- **S1 完成(2026-08-24)**:`tool_defs.py` subagent_start 加 `track`(required)+ agent_type 加 `flops`,其余三工具 enum 同步;`tool_routing.py` 加 `SUBAGENT_TYPES["flops"]`(requires_executor=False/server_side/tracks=(notify,none))+ `validate_subagent_track`(按 kind 校验)+ `SUBAGENT_TRACKS`;`server.py` `_execute_via_executor` 顶部接入 track 校验 + flops 分流到 `_execute_flops_subagent`(当前为桩);`subagent/meta.py` 文案更新。验收:8 例 track 校验全 PASS(缺 track/flops+sync/非法值均被拒)。
+- **S2 完成(2026-08-24)**:`store.py` 加统一会话注册表 `upsert_/get_/list_subagent_sessions` + key `subagent_session:{u}:{sid}` + 索引 `subagent_sessions:{u}`(30d TTL);`server.py` CLI 型 start/continue 成功后旁写新表,`_subagent_session_device` 读优先新表回退旧键。验收:内存 redis 桩 CRUD/浅合并/按 kind·status·running·spawner 过滤全 PASS。
+- **S4B 完成(2026-08-24)**:`server.py` 新增 `_spawn_flops_subagent`(create_empty_conversation 建 child + sadd 会话索引 + push_send_queue_item 注入委托首条 + upsert 注册表 + create_task 起 `_spawn_send_queue_drain_run` 不阻塞);child 默认非加密(TODO 加密);60s 幂等去重(flops_subagent_spawn_dedup:{u}:{sha1(spawner+prompt)})。
+- **S6 完成(2026-08-24)**:`_execute_flops_subagent` 桩替换为真实分派——start→spawn helper;continue→push_send_queue_item+起 drain run;find_sessions→list_subagent_sessions(kind=flops);get_session→读 child 尾条 assistant+run 活跃态;stop→标 archived。
+- **S5B 完成(2026-08-24)**:`_on_session_run_cleared` 加 create_task(`_flops_subagent_finalize`);finalize 读 child meta 判 subagent_kind==flops+spawner,守卫(待发非空/仍有活跃 run→跳过),更新注册表 status=done+result_summary(末条 assistant),track=notify→push_pending_task_event(subagent_done)到 spawner+`_maybe_spawn_background_run_for_task` 唤醒;none→只更状态。spawner 加密态 wire 传递标 TODO。
+- **S7 完成(2026-08-24)**:`task_events.py` `_format_task_event_as_meta_user_content` 加 kind==subagent_done 分支 → `_format_subagent_done_as_meta_user_content`(【子 agent 完成·Flops 对话】+ 标题/session_id/结论摘要 + 指引 get_session/continue)。
+- **B 线验证**:py_compile 全绿;3 个 `server:app --reload` 实例(9994/9993/9002)热加载后 /api/health·/docs 均 200(import 干净);存储层数据流单测全 PASS(spawn/dedup/未完成守卫/finalize-notify 推 spawner/finalize-none 不推/find_sessions 过滤);S7 formatter 单测 PASS。**未做**:真实 LLM 端到端 live run(需鉴权测试对话)。
+- **加密 spawner 唤醒适配 完成(2026-08-24)**:方案=spawn/continue 时(spawner 活跃)抓 ambient K_conv 寄存 kernel keystash(`kconv:sa:{child}`,内核 keyring 不落盘 TTL 1h)→ finalize(notify、spawner 加密)`keystash.take` 回来 set 进 contextvar → `_maybe_spawn_background_run_for_task(reuse_ambient_keys=True)` 经 internal_key_reuse 免 wire 唤醒。改动:`_maybe_spawn_background_run_for_task` 加 `reuse_ambient_keys` 参数(镜像 `_spawn_send_queue_drain_run`);新增 `_stash_/_evict_spawner_keys_for_subagent` helper;spawn/continue 寄存、finalize take 唤醒(clear token 还原)、stop evict。**现状澄清**:加密 spawner 本就收到 subagent_done 事件(明文 LIST 与加密无关),缺的只是自动唤醒。**安全权衡**:spawner K_conv 在内核 keyring 多驻留 child 生命期(≤1h),仍在既有威胁模型内(内核内存/同UID/不落盘/TTL),take 消费即删压到最小;超 TTL/keystash 不可用→降级回"事件入队下次可见"不丢。验证:keystash put/peek/take/evict + crypto_context set/get/clear + 寄存逻辑单测全 PASS;3 服务器热加载 import 干净;**未做**:加密对话真实端到端 live。
+- **flops child 加密 TODO 结论**:**不做**。服务器造不出加密 child(需 K_user 包 K_conv,服务器零知识没 K_user)。child 保持非加密;代价=child 内容服务端明文存储+出现在会话列表(隐私面),记为独立产品决策。
+- (S3A 待做:执行端 CLI 异步化,先验 session_id 时序)

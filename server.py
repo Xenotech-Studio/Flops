@@ -350,6 +350,9 @@ from conversation_system.store import (
     save_flowtask_folder,
     save_merged_conversation,
     update_root_meta_active_summary_id,
+    upsert_subagent_session,
+    get_subagent_session,
+    list_subagent_sessions,
 )
 from llm_system.cowriter_layout import (
     BUCKETLESS_MODES,
@@ -1216,6 +1219,132 @@ INVOKE_SKILL_FOLLOWUP_HINT = (
 )
 
 
+async def _execute_flops_subagent(
+    *,
+    function_name: str,
+    arguments: Dict[str, Any],
+    user_id: str,
+    conversation_id: str,
+    stream_sink=None,
+):
+    """flops 型 subagent（云端对话子 agent）的服务端处理入口（S6 分派）。
+
+    与 claude/cursor（执行端 CLI）不同，flops 型在服务器进程内经 self-call chat_stream
+    驱动一个新 Flops 对话。start/continue/get_session/find_sessions/stop 各自分流。
+    """
+    log = logging.getLogger(__name__)
+    a = arguments if isinstance(arguments, dict) else {}
+
+    if function_name == "subagent_start":
+        return await _spawn_flops_subagent(
+            user_id=user_id,
+            prompt=str(a.get("prompt") or ""),
+            track=_subagent_track(a),
+            spawner_conversation_id=conversation_id,
+            bound_agent_id=a.get("bound_agent_id"),
+            model=a.get("model"),
+        )
+
+    if function_name == "subagent_continue":
+        child_cid = str(a.get("session_id") or "").strip()
+        prompt = str(a.get("prompt") or "").strip()
+        if not child_cid or not prompt:
+            return {"success": False, "error": "subagent_continue 需要 session_id 与 prompt", "tool_name": function_name}
+        rec = get_subagent_session(redis_client_user, user_id, child_cid)
+        if rec is None or rec.get("kind") != "flops":
+            return {"success": False, "error": f"未找到 flops 子 agent 会话 {child_cid}", "tool_name": function_name}
+        now = datetime.now().isoformat()
+        push_send_queue_item(
+            redis_client_user, user_id, child_cid,
+            {"role": "user", "content": prompt, "metadata": {"timestamp": now, "subagent_delegation": True}},
+        )
+        try:
+            upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "spawned"})
+        except Exception:
+            pass
+        # 续接时 spawner 又活跃 → 刷新寄存的 K_conv（延长 TTL / 覆盖，供本轮完成再次唤醒加密 spawner）
+        _stash_spawner_keys_for_subagent(child_cid)
+
+        async def _kickoff_continue():
+            try:
+                await _spawn_send_queue_drain_run(user_id, child_cid)
+            except Exception:
+                log.exception("[flops-subagent] continue kickoff 失败 child=%s", child_cid)
+        asyncio.create_task(_kickoff_continue())
+        return {
+            "success": True, "agent_type": "flops", "session_id": child_cid,
+            "track": rec.get("track"), "status": "spawned",
+            "note": "已把追加消息投给 Flops 子 agent 并唤醒它继续跑。",
+        }
+
+    if function_name == "subagent_find_sessions":
+        recs = list_subagent_sessions(
+            redis_client_user, user_id, kind="flops",
+            running=(True if a.get("running") is True else None),
+            limit=int(a.get("limit") or 20),
+        )
+        sessions = []
+        for r in recs:
+            sessions.append({
+                "session_id": r.get("session_id"),
+                "title": r.get("title"),
+                "prompt_preview": r.get("prompt_preview"),
+                "status": r.get("status"),
+                "track": r.get("track"),
+                "updated_at": r.get("updated_at"),
+                "is_running": r.get("status") in ("spawned", "running", "awaiting_input"),
+            })
+        return {"success": True, "agent_type": "flops", "sessions": sessions, "total": len(sessions)}
+
+    if function_name == "subagent_get_session":
+        child_cid = str(a.get("session_id") or "").strip()
+        if not child_cid:
+            return {"success": False, "error": "subagent_get_session 需要 session_id", "tool_name": function_name}
+        rec = get_subagent_session(redis_client_user, user_id, child_cid)
+        if rec is None or rec.get("kind") != "flops":
+            return {"success": False, "error": f"未找到 flops 子 agent 会话 {child_cid}", "tool_name": function_name}
+        conv = None
+        try:
+            conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, child_cid)
+        except Exception:
+            conv = None
+        msgs = (conv or {}).get("messages") or []
+        last_assistant = ""
+        for m in reversed(msgs):
+            if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
+                last_assistant = _extract_text_from_message_content(m.get("content") or "")
+                if last_assistant:
+                    break
+        try:
+            _raw = redis_client_user.get(f"conversation:{user_id}:{child_cid}")
+            _cm = json.loads(_raw) if _raw else {}
+        except Exception:
+            _cm = {}
+        is_running = bool(str(_cm.get("active_chat_v2_run_id") or "").strip()) or rec.get("status") in ("spawned", "running", "awaiting_input")
+        return {
+            "success": True, "agent_type": "flops", "session_id": child_cid,
+            "status": rec.get("status"), "track": rec.get("track"),
+            "title": rec.get("title"), "prompt_preview": rec.get("prompt_preview"),
+            "is_running": is_running,
+            "message_count": len(msgs),
+            "last_assistant_message": last_assistant,
+            "result_summary": rec.get("result_summary"),
+        }
+
+    if function_name == "subagent_stop":
+        child_cid = str(a.get("session_id") or "").strip()
+        if child_cid:
+            try:
+                upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "archived"})
+            except Exception:
+                pass
+            _evict_spawner_keys_for_subagent(child_cid)
+        return {"success": True, "agent_type": "flops", "session_id": child_cid, "status": "archived",
+                "note": "已标记归档（flops 子 agent 的活跃 run 若在跑会自然收束）。"}
+
+    return {"success": False, "error": f"flops 型不支持 {function_name}", "tool_name": function_name, "agent_type": "flops"}
+
+
 async def _execute_via_executor(
     tool_call,
     *,
@@ -1232,6 +1361,22 @@ async def _execute_via_executor(
     device 选择/在线/能力校验、skill 与 subagent 特殊 prep、run_tool 下发与流式结果中继。
     必然 return（执行端路由工具不会落入注册表路径）。
     """
+    # === subagent 统一入口：track 校验 + flops 型分流（在任何执行端逻辑之前）===
+    # flops 型是云端对话子 agent，不需要执行端/设备在线，必须在 resume bypass、设备选择、
+    # online/capability 校验之前就分流掉；track 是 subagent_start 的必填参数，就近校验。
+    if function_name in SUBAGENT_TOOL_NAMES:
+        _track_err = validate_subagent_track(function_name, arguments)
+        if _track_err is not None:
+            return {"success": False, "error": _track_err, "tool_name": function_name}
+        if _subagent_agent_type(arguments) == "flops":
+            return await _execute_flops_subagent(
+                function_name=function_name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+                user_id=user_id,
+                conversation_id=conversation_id,
+                stream_sink=stream_sink,
+            )
+
     # === Phase 5.C resume bypass ===
     # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
     # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
@@ -1597,6 +1742,31 @@ async def _execute_via_executor(
             except Exception:
                 pass
         _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+        # S2 旁写统一会话注册表（CLI 型）：start/continue 成功且拿到 session_id 时登记，
+        # 供 subagent_find_sessions/get_session 与后续异步完成信号定向复用。旧 subagent_session_device
+        # 仍由 _augment_local_result_with_executor 写，读侧优先新表回退旧表。
+        if (
+            function_name in ("subagent_start", "subagent_continue")
+            and isinstance(result, dict)
+            and not is_failed_result(result)
+        ):
+            _sa_sid = str(result.get("session_id") or "").strip()
+            if _sa_sid:
+                try:
+                    upsert_subagent_session(
+                        redis_client_user, user_id, _sa_sid,
+                        {
+                            "kind": _subagent_agent_type(args),
+                            "track": _subagent_track(args),
+                            "spawner_conversation_id": conversation_id,
+                            "device_id": active_device_id,
+                            # 同步档跑到这里已结束；异步档 S3B 会在 task_started/finished 再更新状态
+                            "status": "done" if _subagent_track(args) == "sync" else "running",
+                            "prompt_preview": str(args.get("prompt") or "")[:120],
+                        },
+                    )
+                except Exception:
+                    pass
         return result
     else:
         if function_name == "local_exec_command":
@@ -3044,6 +3214,8 @@ async def _maybe_spawn_background_run_for_task(
     conversation_id: str,
     k_conv_wire: Optional[str] = None,
     k_agent_wire: Optional[str] = None,
+    *,
+    reuse_ambient_keys: bool = False,
 ) -> None:
     """executor 的 task_finished 到达且会话**空闲**时，自主 self-call chat_v2 起一个 run
     （background_trigger 模式），让 agent 立刻处理这条后台事件——即"触发"。
@@ -3052,10 +3224,23 @@ async def _maybe_spawn_background_run_for_task(
     复用 _chatv2_self_call_resume 同款 in-process self-call。加密对话靠 executor 随
     task_finished 带上来的 k_conv_wire（/ k_agent_wire）现场提供 K_conv——直接塞进
     self-call body，由 chat_stream 既有解密路径处理，服务端不持久持有 K_conv。
+
+    ``reuse_ambient_keys``：调用方已把目标对话的 K_conv/K_agent set 进**当前 task 的
+    contextvar**（flops 子 agent 完成回收时，从 keystash 取回 spawner 的密钥后如此），
+    此时不要求 wire —— create_task 会把 contextvar 复制进 spawn 出去的 worker，chat_stream
+    入口 unwrap_request_keys(internal_resume) 复用 ambient K_conv。与 _spawn_send_queue_drain_run
+    同款机制。当场验一下 contextvar 真有 K_conv，避免起一个注定 400 的 run。
     """
     log = logging.getLogger(__name__)
     if not redis_client_user or not user_id or not conversation_id:
         return
+    _can_reuse = False
+    if reuse_ambient_keys:
+        try:
+            from conversation_system.crypto_context import get_active_kconv as _gk
+            _can_reuse = _gk() is not None
+        except Exception:
+            _can_reuse = False
     key = f"conversation:{user_id}:{conversation_id}"
     try:
         # 业务只需会话级 meta（活跃标记/加密位）—— 不装载消息；标记权威在根 key，须并入根镜像
@@ -3091,10 +3276,14 @@ async def _maybe_spawn_background_run_for_task(
                 return
         except Exception:
             pass
-        # 加密对话但没带 k_conv_wire → 服务端拿不到 K_conv，起不来，记一笔等下次。
-        if bool(conv.get("encrypted")) and not (k_conv_wire and k_conv_wire.strip()):
+        # 加密对话但既没带 k_conv_wire、也没有 ambient 复用 → 服务端拿不到 K_conv，起不来，记一笔等下次。
+        if (
+            bool(conv.get("encrypted"))
+            and not (k_conv_wire and k_conv_wire.strip())
+            and not _can_reuse
+        ):
             _bg_trigger_log.warning(
-                "SKIP(加密对话缺 k_conv_wire；executor 可能是旧版) conv=%s", conversation_id
+                "SKIP(加密对话缺 k_conv_wire 且无 ambient 复用) conv=%s", conversation_id
             )
             return
     except Exception:
@@ -3103,13 +3292,16 @@ async def _maybe_spawn_background_run_for_task(
         return
 
     body: Dict[str, Any] = {"background_trigger": True}
+    if _can_reuse:
+        # 入口 unwrap_request_keys(internal_resume) 据此复用 contextvar 里已在的 K_conv/K_agent
+        body["internal_key_reuse"] = True
     if k_conv_wire and k_conv_wire.strip():
         body["k_conv_wire"] = k_conv_wire.strip()
     if k_agent_wire and k_agent_wire.strip():
         body["k_agent_wire"] = k_agent_wire.strip()
     _bg_trigger_log.info(
-        "SPAWN background_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s)",
-        conversation_id, bool(k_conv_wire), bool(k_agent_wire),
+        "SPAWN background_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s ambient=%s)",
+        conversation_id, bool(k_conv_wire), bool(k_agent_wire), _can_reuse,
     )
     try:
         # runtime.start 在函数内 spawn 驱动任务；返回的 StreamingResponse 不消费。
@@ -3128,6 +3320,332 @@ async def _maybe_spawn_background_run_for_task(
         )
     except Exception:
         log.exception("background trigger self-call failed conv=%s", conversation_id)
+
+
+# ── flops 子 agent：加密 spawner 唤醒的密钥寄存（复用 kernel keystash）──────────────
+# spawner 是加密对话时，它的 K_conv 只在其活跃 run 期间在 contextvar 里。subagent_start/continue
+# 恰好在 spawner 活跃 run 内被当工具调 → 此刻抓 ambient K_conv 寄存进 keystash（内核 keyring，
+# 不落盘，TTL 兜底），供 child 完成回收（_flops_subagent_finalize）时 take 回来、set 进 contextvar、
+# 以 internal_key_reuse 唤醒 spawner。take 即消费，把 K_conv 额外驻留窗口压到最小。
+def _subagent_spawner_keystash_names(child_conversation_id: str) -> tuple:
+    return (f"kconv:sa:{child_conversation_id}", f"kagent:sa:{child_conversation_id}")
+
+
+def _stash_spawner_keys_for_subagent(child_conversation_id: str) -> bool:
+    """把当前 contextvar 里的 spawner K_conv/K_agent 寄存到 keystash（仅加密 spawner 有）。返回是否寄存了 K_conv。"""
+    try:
+        from conversation_system.crypto_context import get_active_kconv, get_active_kagent
+        from data_crypto import keystash as _keystash
+    except Exception:
+        return False
+    kc = None
+    try:
+        kc = get_active_kconv()
+    except Exception:
+        kc = None
+    if not kc:
+        return False
+    nk, na = _subagent_spawner_keystash_names(child_conversation_id)
+    ok = False
+    try:
+        ok = bool(_keystash.put(nk, kc))
+    except Exception:
+        ok = False
+    try:
+        ka = get_active_kagent()
+        if ka:
+            _keystash.put(na, ka)
+    except Exception:
+        pass
+    return ok
+
+
+def _evict_spawner_keys_for_subagent(child_conversation_id: str) -> None:
+    try:
+        from data_crypto import keystash as _keystash
+        nk, na = _subagent_spawner_keystash_names(child_conversation_id)
+        _keystash.evict(nk)
+        _keystash.evict(na)
+    except Exception:
+        pass
+
+
+async def _spawn_flops_subagent(
+    user_id: str,
+    prompt: str,
+    track: str,
+    spawner_conversation_id: str,
+    *,
+    bound_agent_id: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """S4B：新建一个 Flops 云端对话作为子 agent，注入委托 prompt 作为首条用户消息，
+    自主起一个 run 让它开跑。异步（track∈{notify,none}）——本函数不阻塞等子 agent 跑完，
+    起 run 后即返回 session_id（= child conversation_id）。
+
+    对等引用：child 是普通对话，只在 meta 里记 subagent_spawner_conversation_id / subagent_track /
+    subagent_kind，仅供完成信号定向（S5B），不做父子树/权限/递归控制。
+    默认非加密（简化；加密 child 的密钥 wire 另作 TODO）。
+    幂等去重安全垫：同 (spawner, prompt) 短窗口内不重复 spawn。
+    """
+    import hashlib
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id:
+        return {"success": False, "error": "storage unavailable", "tool_name": "subagent_start"}
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return {"success": False, "error": "prompt 不能为空", "tool_name": "subagent_start"}
+
+    # ── 幂等去重安全垫（60s 窗口）：同 spawner+prompt 命中未过期 → 复用已 spawn 的 child，不再新建。
+    _sig = hashlib.sha1(f"{spawner_conversation_id}\x00{prompt}".encode("utf-8")).hexdigest()[:16]
+    _dedup_key = f"flops_subagent_spawn_dedup:{user_id}:{_sig}"
+    try:
+        _existing = redis_client_user.get(_dedup_key)
+    except Exception:
+        _existing = None
+    if _existing is not None:
+        _dup_cid = _existing.decode("utf-8") if isinstance(_existing, (bytes, bytearray)) else str(_existing)
+        log.info("[flops-subagent] dedup 命中，复用 child=%s spawner=%s", _dup_cid, spawner_conversation_id)
+        return {
+            "success": True,
+            "agent_type": "flops",
+            "session_id": _dup_cid,
+            "track": track,
+            "status": "spawned",
+            "deduped": True,
+            "note": "近 60s 内已用相同委托开过一个 Flops 子 agent，复用它（未重复新建）。",
+        }
+
+    child_cid = uuid.uuid4().hex
+    now = datetime.now().isoformat()
+    _title = f"子任务: {prompt[:24]}" + ("…" if len(prompt) > 24 else "")
+    meta: Dict[str, Any] = {
+        "id": child_cid,
+        "user_id": user_id,
+        "title": _title,
+        "created_at": now,
+        "updated_at": now,
+        "opened_tool_packages": [],
+        "model": (model or "").strip() or get_user_selected_model(user_id),
+        # 对等引用标记（仅用于回收信号定向）
+        "subagent_kind": "flops",
+        "subagent_track": track,
+        "subagent_spawner_conversation_id": spawner_conversation_id,
+    }
+    if bound_agent_id:
+        aid = str(bound_agent_id).strip()
+        if aid and is_valid_bound_agent_id(aid):
+            try:
+                ensure_user_has_at_least_one_agentf_soul(redis_client_user, user_id)
+                ensure_agent_soul_file_exists(redis_client_user, user_id, aid)
+                meta["bound_agent_id"] = aid
+            except Exception:
+                log.warning("[flops-subagent] bound_agent_id 绑定失败，忽略 aid=%s", aid)
+
+    try:
+        create_empty_conversation(redis_client_user, user_id, child_cid, meta)
+        redis_client_user.sadd(f"conversations:{user_id}", child_cid)
+    except Exception:
+        log.exception("[flops-subagent] 建子对话失败 spawner=%s", spawner_conversation_id)
+        return {"success": False, "error": "创建子对话失败", "tool_name": "subagent_start"}
+
+    # 首条委托作为真实用户消息进待发队列（child 非加密 → 明文 content，起 run 时 arrival=trigger 消费）
+    push_send_queue_item(
+        redis_client_user, user_id, child_cid,
+        {"role": "user", "content": prompt, "metadata": {"timestamp": now, "subagent_delegation": True}},
+    )
+    # 登记会话注册表（session_id = child conversation_id）
+    try:
+        upsert_subagent_session(
+            redis_client_user, user_id, child_cid,
+            {
+                "kind": "flops",
+                "track": track,
+                "spawner_conversation_id": spawner_conversation_id,
+                "child_conversation_id": child_cid,
+                "status": "spawned",
+                "prompt_preview": prompt[:120],
+                "title": _title,
+            },
+        )
+    except Exception:
+        pass
+    # 去重标记落定（child 建成后再写，避免建失败也占坑）
+    try:
+        redis_client_user.set(_dedup_key, child_cid, ex=60)
+    except Exception:
+        pass
+
+    # 加密 spawner 唤醒适配：此刻仍在 spawner 活跃 run 上下文里，抓 ambient K_conv 寄存 keystash，
+    # 供 child 完成时唤醒加密 spawner（非加密 spawner 无 ambient key，返回 False，什么都不做）。
+    if _stash_spawner_keys_for_subagent(child_cid):
+        log.info("[flops-subagent] spawner 加密，已寄存 K_conv 供完成唤醒 child=%s", child_cid)
+
+    # 起 run：不阻塞（create_task）。child 非加密 → 无需 key wire。
+    async def _kickoff():
+        try:
+            await _spawn_send_queue_drain_run(user_id, child_cid)
+        except Exception:
+            log.exception("[flops-subagent] kickoff run 失败 child=%s", child_cid)
+    asyncio.create_task(_kickoff())
+
+    log.info(
+        "[flops-subagent] spawned child=%s spawner=%s track=%s title=%r",
+        child_cid, spawner_conversation_id, track, _title,
+    )
+    return {
+        "success": True,
+        "agent_type": "flops",
+        "session_id": child_cid,
+        "child_conversation_id": child_cid,
+        "track": track,
+        "status": "spawned",
+        "note": (
+            "已异步开启 Flops 子 agent 对话；它会在后台自己跑。"
+            + ("完成后会主动通知你。" if track == "notify" else "你可用 subagent_get_session 主动查它的状态/结果。")
+        ),
+    }
+
+
+async def _flops_subagent_finalize(
+    user_id: str, child_conversation_id: str, run_id: str, reason: str
+) -> None:
+    """S5B：flops 子 agent 对话一轮 run 落幕后的回收。
+
+    - 只对「本对话确实是 flops 子 agent」生效（meta 带 subagent_spawner_conversation_id）。
+    - 若子对话还有待发/穿插未消费（更多轮要跑）→ 本轮不算完成，跳过（下轮落幕再判）。
+    - 更新会话注册表 status=done + result_summary（末条 assistant）。
+    - track=notify：push_pending_task_event 到 spawner + 唤醒 spawner（复用异步回收总线）。
+      track=none：只更状态，不推 spawner。
+    """
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id or not child_conversation_id:
+        return
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{child_conversation_id}")
+        cmeta = json.loads(raw) if raw else {}
+    except Exception:
+        cmeta = {}
+    if not isinstance(cmeta, dict):
+        return
+    spawner = str(cmeta.get("subagent_spawner_conversation_id") or "").strip()
+    kind = str(cmeta.get("subagent_kind") or "").strip()
+    track = str(cmeta.get("subagent_track") or "").strip()
+    if kind != "flops" or not spawner:
+        return  # 不是 flops 子 agent，无回收动作
+
+    # 还有更多轮要跑（待发队列非空 / 仍有活跃 run）→ 本轮不算完成，等下轮落幕再回收
+    try:
+        if int(redis_client_user.llen(pending_send_queue_key(user_id, child_conversation_id)) or 0) > 0:
+            return
+        if str(cmeta.get("active_chat_v2_run_id") or "").strip():
+            return
+    except Exception:
+        pass
+
+    # 末条 assistant 作为结果摘要
+    summary = ""
+    try:
+        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, child_conversation_id)
+        for m in reversed((conv or {}).get("messages") or []):
+            if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
+                summary = _extract_text_from_message_content(m.get("content") or "")
+                if summary:
+                    break
+    except Exception:
+        pass
+    summary_short = summary[:400]
+
+    try:
+        upsert_subagent_session(
+            redis_client_user, user_id, child_conversation_id,
+            {"status": "done", "result_summary": summary_short},
+        )
+    except Exception:
+        pass
+
+    if track != "notify":
+        log.info("[flops-subagent] finalize child=%s track=%s（不通知 spawner）", child_conversation_id, track)
+        return
+
+    # notify：把完成信号送回 spawner 对话并唤醒它
+    child_title = str(cmeta.get("title") or "").strip()
+    payload = {
+        "kind": "subagent_done",
+        "subagent_kind": "flops",
+        "session_id": child_conversation_id,
+        "child_conversation_id": child_conversation_id,
+        "title": child_title,
+        "summary": summary_short,
+        "observed_at": datetime.now().isoformat(),
+    }
+    try:
+        push_pending_task_event(redis_client_user, user_id, spawner, payload)
+    except Exception:
+        log.exception("[flops-subagent] push 完成事件失败 spawner=%s child=%s", spawner, child_conversation_id)
+        return
+    log.info("[flops-subagent] finalize child=%s → notify spawner=%s", child_conversation_id, spawner)
+
+    # 唤醒 spawner。分两种：
+    #  - spawner 非加密：直接唤醒（无需 key）。
+    #  - spawner 加密：从 keystash take 回 spawn 时寄存的 spawner K_conv/K_agent，set 进当前 task
+    #    contextvar，以 reuse_ambient_keys 唤醒（create_task 继承 contextvar → 免 wire）。
+    #    take 即消费；取不到（child 跑超 keystash TTL / keystash 不可用）→ 优雅降级：不唤醒，
+    #    事件仍在队列，用户下次打开 spawner（或其带 key 的下一次触发）drain 时可见，不丢。
+    spawner_encrypted = False
+    try:
+        _sp_raw = redis_client_user.get(f"conversation:{user_id}:{spawner}")
+        _sp_meta = json.loads(_sp_raw) if _sp_raw else {}
+        spawner_encrypted = bool(_sp_meta.get("encrypted"))
+    except Exception:
+        spawner_encrypted = False
+
+    if not spawner_encrypted:
+        try:
+            await _maybe_spawn_background_run_for_task(user_id, spawner)
+        except Exception:
+            log.exception("[flops-subagent] 唤醒 spawner 失败 spawner=%s", spawner)
+        return
+
+    # 加密 spawner：取回寄存的密钥
+    _kc = _ka = None
+    try:
+        from data_crypto import keystash as _keystash
+        _nk, _na = _subagent_spawner_keystash_names(child_conversation_id)
+        _kc = _keystash.take(_nk)
+        _ka = _keystash.take(_na)
+    except Exception:
+        _kc = _ka = None
+    if not _kc:
+        _bg_trigger_log.warning(
+            "SKIP(加密 spawner 无寄存 K_conv，可能超 TTL/keystash 不可用) spawner=%s child=%s",
+            spawner, child_conversation_id,
+        )
+        return
+    _kct = _kat = None
+    try:
+        from conversation_system.crypto_context import set_active_kconv, set_active_kagent
+        _kct = set_active_kconv(_kc)
+        if _ka:
+            _kat = set_active_kagent(_ka)
+        await _maybe_spawn_background_run_for_task(user_id, spawner, reuse_ambient_keys=True)
+        log.info("[flops-subagent] 已用寄存密钥唤醒加密 spawner=%s", spawner)
+    except Exception:
+        log.exception("[flops-subagent] 加密 spawner 唤醒失败 spawner=%s", spawner)
+    finally:
+        # 还原 contextvar：worker 已由 create_task 复制到自己的 context 快照，这里 clear 不影响它
+        try:
+            if _kct is not None:
+                from conversation_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_kct)
+        except Exception:
+            pass
+        try:
+            if _kat is not None:
+                from conversation_system.crypto_context import clear_active_kagent
+                clear_active_kagent(_kat)
+        except Exception:
+            pass
 
 
 # ============================================================================
@@ -5393,7 +5911,9 @@ from tools.tool_routing import (
     _required_domain_for_local_executor_tool,
     _subagent_agent_type,
     _subagent_required_caps,
+    _subagent_track,
     _subagent_translate_to_executor,
+    validate_subagent_track,
 )
 
 import tools
@@ -6590,9 +7110,22 @@ def _augment_local_result_with_executor(
 
 
 def _subagent_session_device(user_id: str, session_id: str) -> str:
-    """按 session_id 反查它所属的执行端 device_id（subagent_start/continue 成功时记录）；查无返回空串。"""
+    """按 session_id 反查它所属的执行端 device_id（subagent_start/continue 成功时记录）；查无返回空串。
+
+    读优先统一会话注册表（S2），回退旧 subagent_session_device 键（向后兼容早期会话）。
+    """
     if not (redis_client_user and user_id and session_id):
         return ""
+    # 新表优先
+    try:
+        rec = get_subagent_session(redis_client_user, user_id, session_id)
+        if isinstance(rec, dict):
+            dev = str(rec.get("device_id") or "").strip()
+            if dev:
+                return dev
+    except Exception:
+        pass
+    # 回退旧键
     try:
         v = redis_client_user.get(f"subagent_session_device:{user_id}:{session_id}")
     except Exception:
@@ -7533,6 +8066,14 @@ def _on_session_run_cleared(session, run_id: str, reason: str) -> None:
 
     # 浏览器窗口：run 落幕后提前触发一次「是否可回收」判定（best-effort，不影响落幕流程）。
     _cobrowser_reap_after_run(uid, cid)
+
+    # S5B：若本对话是一个 flops 子 agent（meta 带 subagent_spawner_conversation_id），它这一轮
+    # 跑完 → 更新注册表状态；track=notify 时把完成信号 push 回 spawner 对话并唤醒它。best-effort。
+    if reason != "stale":
+        try:
+            asyncio.create_task(_flops_subagent_finalize(uid, cid, run_id, reason))
+        except RuntimeError:
+            pass
 
     # ── 撤标后复查（消费者侧的另一半，配 enqueue/inject 端点的「先 RPUSH 再读标记」）──
     #
