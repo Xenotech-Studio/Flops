@@ -117,14 +117,22 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     a = args if isinstance(args, dict) else {}
     spec = SUBAGENT_TYPES.get(_subagent_agent_type(a)) or {}
     passthrough = ("prompt", "cwd", "model", "timeout_seconds", "stream_idle_timeout_seconds", "device_id")
+    # track 是服务端概念，执行端只认 background：notify/none → 异步 spawn（bg_task_registry 托管，
+    # 完成发 task_finished）；sync → 阻塞（原路径，不带 background）。旧执行端不识别 background 时会
+    # 忽略并同步返回（服务端据「结果有无 task_id」判定实际是否异步，见 _execute_via_executor）。
+    _is_async = _subagent_track(a) in ("notify", "none")
     if function_name == "subagent_start":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
+        if _is_async:
+            ea["background"] = True
         return spec.get("executor_run_tool"), ea
     if function_name == "subagent_continue":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
         sid = str(a.get("session_id") or "").strip()
         if sid:
             ea["resume_session_id"] = sid
+        if _is_async:
+            ea["background"] = True
         return spec.get("executor_run_tool"), ea
     if function_name == "subagent_find_sessions":
         ea = {

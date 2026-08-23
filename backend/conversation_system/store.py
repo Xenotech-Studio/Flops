@@ -1258,6 +1258,56 @@ def list_subagent_sessions(
     return out[: max(1, int(limit or 50))]
 
 
+# ── 异步 CLI subagent 的 task_id → 关联记录（S3B）─────────────────────────────────
+# CLI 型（claude/cursor）异步 spawn 时，执行端把 CLI 进程交给 bg_task_registry 托管，完成时
+# 发 task_finished(task_id)。track（notify/none）是服务端概念，执行端不知道；故服务端在 spawn
+# 拿到 task_id 时记一条 task→{session_id, track, spawner, kind}，供 task_finished 到达时查表分流。
+# key: subagent_task:{user}:{task_id} = JSON。7 天 TTL（与 task_finished_dedup 对齐，容忍迟到）。
+SUBAGENT_TASK_ASSOC_TTL_SECONDS = 7 * 24 * 3600
+
+
+def subagent_task_assoc_key(user_id: str, task_id: str) -> str:
+    return f"subagent_task:{user_id}:{task_id}"
+
+
+def set_subagent_task_assoc(r: Any, user_id: str, task_id: str, assoc: Dict[str, Any]) -> None:
+    if r is None or not user_id or not task_id or not isinstance(assoc, dict):
+        return
+    try:
+        r.set(
+            subagent_task_assoc_key(user_id, task_id),
+            json.dumps(assoc, ensure_ascii=False),
+            ex=SUBAGENT_TASK_ASSOC_TTL_SECONDS,
+        )
+    except Exception:
+        pass
+
+
+def get_subagent_task_assoc(r: Any, user_id: str, task_id: str) -> Optional[Dict[str, Any]]:
+    if r is None or not user_id or not task_id:
+        return None
+    try:
+        raw = r.get(subagent_task_assoc_key(user_id, task_id))
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        d = json.loads(_decode_redis(raw) or "{}")
+    except json.JSONDecodeError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def del_subagent_task_assoc(r: Any, user_id: str, task_id: str) -> None:
+    if r is None or not user_id or not task_id:
+        return
+    try:
+        r.delete(subagent_task_assoc_key(user_id, task_id))
+    except Exception:
+        pass
+
+
 # ── 设备级「运行中后台任务」反向索引 + 执行端掉线对账 ────────────────────────────
 # 会话 SET（上面）只知道 task_id，不知道任务归属哪台执行端 → 执行端 WS 掉线时无法反查
 # 该设备名下有哪些运行任务去熄灯。这里加一个「设备 → {conv|task}」反向索引，与会话 SET

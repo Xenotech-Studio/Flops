@@ -191,30 +191,36 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
 
 
 def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
-    """flops 子 agent 一轮完成（track=notify）→ isMeta 正文（S7）。
+    """subagent 一轮完成（track=notify）→ isMeta 正文（S7）。flops（云端对话）与 CLI（claude/cursor）通用。
 
     spawner 的 agent 看到后可决定：接续处理、把结果转述给用户、或再派下一步。
-    要看子 agent 完整过程/结果用 subagent_get_session(agent_type=flops, session_id=该 id)。"""
+    要看子 agent 完整过程/结果用 subagent_get_session(agent_type=同类型, session_id=该 id)。"""
     sid = str(event.get("session_id") or event.get("child_conversation_id") or "").strip()
+    kind = str(event.get("subagent_kind") or "flops").strip() or "flops"
     title = (event.get("title") or "").strip()
     summary = (event.get("summary") or "").strip()
     observed_at = (event.get("observed_at") or "").strip()
+    status = str(event.get("status") or "").strip()
+    exit_code = event.get("exit_code")
+    _kind_label = {"flops": "Flops 对话", "claude": "Claude Code", "cursor": "Cursor"}.get(kind, kind)
 
-    lines: List[str] = ["【子 agent 完成 · Flops 对话】"]
+    lines: List[str] = [f"【子 agent 完成 · {_kind_label}】"]
     if title:
         lines.append(f"- 标题: {title}")
     if sid:
-        lines.append(f"- session_id: {sid}  (agent_type=flops)")
+        lines.append(f"- session_id: {sid}  (agent_type={kind})")
+    if status and status != "done":
+        lines.append(f"- 状态: {status}" + ("" if exit_code is None else f" (exit_code={exit_code})"))
     if observed_at:
         lines.append(f"- 完成时间: {observed_at}")
     if summary:
         lines.append("")
-        lines.append("【它的结论（末条回复摘要）】")
+        lines.append("【它的结论（末条回复摘要 / 输出尾部）】")
         lines.append(summary)
     lines.append("")
     lines.append(
-        "要看完整过程/结果：subagent_get_session(agent_type=\"flops\", session_id=\""
-        + (sid or "…") + "\")；要它继续做：subagent_continue(agent_type=\"flops\", session_id=…, prompt=…)。"
+        f"要看完整过程/结果：subagent_get_session(agent_type=\"{kind}\", session_id=\""
+        + (sid or "…") + f"\")；要它继续做：subagent_continue(agent_type=\"{kind}\", session_id=…, prompt=…)。"
     )
     return "\n".join(lines)
 
