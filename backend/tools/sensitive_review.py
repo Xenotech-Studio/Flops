@@ -393,6 +393,17 @@ def review_sensitive_local_command(
 ):
     if not isinstance(matched_rules, list):
         matched_rules = []
+    # 策略强制确认（risk=policy）：由工具自己判定的「这个动作必须让用户点头」，例如资源节点发微信
+    # （不可撤回、影响第三方）。这类不问安全检察员——它是策略而不是风险判断，交给 LLM 只会引入
+    # 不确定性和一次额外的模型调用。reason/advice 用工具给的文案。
+    if any(str((r or {}).get("risk") or "") == "policy" for r in matched_rules if isinstance(r, dict)):
+        return {
+            "decision": "need_confirm_after_warning",
+            "reason": local_reason or "该动作需要你确认后才执行。",
+            "advice": local_advice or "",
+            "matched_rules": matched_rules,
+            "command": command,
+        }
     if not matched_rules and local_suggested_decision == "allow":
         return {
             "decision": "allow",

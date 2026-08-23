@@ -1351,86 +1351,122 @@ RESOURCE_NODE_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "resource_node_wechat_list_sessions",
-            "description": (
-                "列出资源节点上微信的会话列表（左侧聊天列表里的好友/群）。返回每个会话的 name（会话名）、"
-                "summary（列表里显示的摘要文本）、unread（是否有未读）。\n\n"
-                "**发消息前必须先调用本工具**确认目标会话真实存在——resource_node_wechat_send 会在节点侧再次"
-                "按 session_list 校验，猜测的名字会被 target_not_found 拒绝。\n\n"
-                "微信能力仅在「用户已在该资源节点登录 + 节点在 Windows 上、微信已登录且无障碍可用」时才可用；"
-                "不可用时本工具不会出现在工具列表里。"
-            ),
+            "name": "resource_node_wechat_list_accounts",
+            "description": "列出用户资源节点上可用的微信账号资源。每个已登录的微信窗口 = 一个账号资源，返回 resource_id（后续所有微信工具用它指定目标）、account_key、key_source（wxid_dir=跨微信重启稳定；window=仅本次窗口有效）、status、session_count。多台节点、或要确保不发错账号时，先调本工具拿 resource_id；只有一台节点一个账号时可以省略，其它工具不带 resource_id 也能工作。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "node_id": {
                         "type": "string",
-                        "description": "可选。目标资源节点 node_id。仅当当前用户有多台具备微信能力的节点时必填。",
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
                     }
                 },
-                "required": [],
-            },
-        },
+                "required": []
+            }
+        }
     },
     {
         "type": "function",
         "function": {
-            "name": "resource_node_wechat_send",
-            "description": (
-                "通过资源节点上的微信，向指定会话发送一条文本消息。\n\n"
-                "**必须先用 resource_node_wechat_list_sessions 确认 target_name 存在**，不要凭空猜名字："
-                "节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。\n\n"
-                "target_name 用会话在列表中显示的名字（好友备注名/群名）。"
-            ),
+            "name": "resource_node_wechat_list_sessions",
+            "description": "列出资源节点上微信的会话列表（左侧聊天列表里的好友/群）。返回每个会话的 name（会话名）、summary（列表里显示的摘要文本）、unread（是否有未读）。发消息前必须先调用本工具确认目标会话真实存在——resource_node_wechat_send 会在节点侧再次按 session_list 校验，猜测的名字会被 target_not_found 拒绝。本工具不占用微信窗口焦点，可以放心用来判断哪些会话有新消息。微信能力仅在「用户已在该资源节点登录 + 节点在 Windows 上、微信已登录且无障碍可用」时才可用；不可用时本工具不会出现在工具列表里。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target_name": {"type": "string", "description": "目标会话名（须在 list_sessions 结果中存在）"},
-                    "text": {"type": "string", "description": "要发送的文本内容"},
+                    "resource_id": {
+                        "type": "string",
+                        "description": "可选但推荐。目标微信账号资源 id，形如 wechat:{node_id}:{account_key}，由 resource_node_wechat_list_accounts 返回。带上它时节点会校验当前登录的还是不是同一个微信号，换号了直接报 account_mismatch，而不是把消息发错账号。"
+                    },
                     "node_id": {
                         "type": "string",
-                        "description": "可选。目标资源节点 node_id。多台具备微信能力的节点时必填。",
-                    },
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
+                    }
                 },
-                "required": ["target_name", "text"],
-            },
-        },
+                "required": []
+            }
+        }
     },
     {
         "type": "function",
         "function": {
             "name": "resource_node_wechat_read",
-            "description": (
-                "读取资源节点上微信某个会话的最后一条消息文本。\n\n"
-                "**必须先用 resource_node_wechat_list_sessions 确认 target_name 存在**，不要凭空猜名字："
-                "节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。\n\n"
-                "返回 target_name 与 text（最后一条消息的文本）。target_name 用会话在列表中显示的名字（好友备注名/群名）。"
-            ),
+            "description": "读取指定微信会话里最后一条消息的文本。target_name 必须是 resource_node_wechat_list_sessions 返回过的会话名，否则 target_not_found。注意：节点侧读正文要切到该会话，会短暂占用微信窗口焦点（打断用户），所以别拿它对一堆会话连续轮询；想知道哪些会话有新消息，用 list_sessions 的 unread/summary。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target_name": {"type": "string", "description": "目标会话名（须在 list_sessions 结果中存在）"},
+                    "target_name": {
+                        "type": "string",
+                        "description": "会话名（须在 list_sessions 结果中存在）"
+                    },
+                    "resource_id": {
+                        "type": "string",
+                        "description": "可选但推荐。目标微信账号资源 id，形如 wechat:{node_id}:{account_key}，由 resource_node_wechat_list_accounts 返回。带上它时节点会校验当前登录的还是不是同一个微信号，换号了直接报 account_mismatch，而不是把消息发错账号。"
+                    },
                     "node_id": {
                         "type": "string",
-                        "description": "可选。目标资源节点 node_id。多台具备微信能力的节点时必填。",
-                    },
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
+                    }
                 },
-                "required": ["target_name"],
-            },
-        },
+                "required": [
+                    "target_name"
+                ]
+            }
+        }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_send",
+            "description": "通过资源节点上的微信，向指定会话发送一条文本消息。必须先用 resource_node_wechat_list_sessions 确认 target_name 存在，不要凭空猜名字：节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。target_name 用会话在列表中显示的名字（好友备注名/群名）。这是不可撤回的对外动作：默认会先弹确认卡给用户过目（用户可在节点侧关掉该门禁）。被用户拒绝时不要换个说法重试，先问清楚要发什么。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_name": {
+                        "type": "string",
+                        "description": "目标会话名（须在 list_sessions 结果中存在）"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "要发送的文本内容"
+                    },
+                    "resource_id": {
+                        "type": "string",
+                        "description": "可选但推荐。目标微信账号资源 id，形如 wechat:{node_id}:{account_key}，由 resource_node_wechat_list_accounts 返回。带上它时节点会校验当前登录的还是不是同一个微信号，换号了直接报 account_mismatch，而不是把消息发错账号。"
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
+                    }
+                },
+                "required": [
+                    "target_name",
+                    "text"
+                ]
+            }
+        }
+    }
 ]
 
 RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS = {
-    "resource_node_wechat_list_sessions": ["resource.wechat"],
-    "resource_node_wechat_send": ["resource.wechat"],
-    "resource_node_wechat_read": ["resource.wechat"],
+    "resource_node_wechat_list_accounts": [
+        "resource.wechat"
+    ],
+    "resource_node_wechat_list_sessions": [
+        "resource.wechat"
+    ],
+    "resource_node_wechat_read": [
+        "resource.wechat"
+    ],
+    "resource_node_wechat_send": [
+        "resource.wechat"
+    ]
 }
 
 RESOURCE_NODE_TOOLS_BY_DOMAIN = {
     "/tools/on_resource_node/wechat": [
+        "resource_node_wechat_list_accounts",
         "resource_node_wechat_list_sessions",
-        "resource_node_wechat_send",
         "resource_node_wechat_read",
-    ],
+        "resource_node_wechat_send"
+    ]
 }
