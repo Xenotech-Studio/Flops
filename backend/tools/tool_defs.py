@@ -1417,7 +1417,7 @@ RESOURCE_NODE_TOOLS = [
         "type": "function",
         "function": {
             "name": "resource_node_wechat_send",
-            "description": "通过资源节点上的微信，向指定会话发送一条文本消息。必须先用 resource_node_wechat_list_sessions 确认 target_name 存在，不要凭空猜名字：节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。target_name 用会话在列表中显示的名字（好友备注名/群名）。这是不可撤回的对外动作：默认会先弹确认卡给用户过目（用户可在节点侧关掉该门禁）。被用户拒绝时不要换个说法重试，先问清楚要发什么。",
+            "description": "通过资源节点上的微信，向指定会话发送一条文本消息。必须先用 resource_node_wechat_list_sessions 确认 target_name 存在，不要凭空猜名字：节点侧会枚举 session_list 校验，target 不在列表会返回 target_not_found（附 available_sessions）。target_name 用会话在列表中显示的名字（好友备注名/群名）。这是不可撤回的对外动作：默认直接发出，不会二次确认——所以发之前自己想清楚发给谁、发什么，拿不准就先问用户。若用户在节点侧开启了确认门禁，则会先弹确认卡给他过目；被拒绝时不要换个说法重试，先问清楚要发什么。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1444,6 +1444,77 @@ RESOURCE_NODE_TOOLS = [
                 ]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_watch",
+            "description": "给某个微信会话挂一个新消息监听器，然后**立刻返回** watch_id——不要在这里等消息。之后那个会话一有新消息，系统会主动以 isMeta 消息通知你（对话正在跑就直接插进来；对话已经停了会把它唤醒），通知里带会话名、发信人和正文。体验和 local_exec_command(background=true) 一样：委托出去、该干嘛干嘛、有结果自然会找你。监听是持续的，直到你 resource_node_wechat_unwatch，或节点/微信下线。read_body=true（默认）时会读消息正文——节点为此要短暂切到该会话，只在用户空闲时才动手；用户一直在用电脑就先只推元信息（正文标记为 deferred），别当成消息是空的。同一会话重复挂多个监听没有意义，挂之前先用 resource_node_wechat_list_watches 看看。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_name": {
+                        "type": "string",
+                        "description": "要监听的会话名（须在 list_sessions 结果中存在）"
+                    },
+                    "read_body": {
+                        "type": "boolean",
+                        "description": "可选，默认 true。是否读消息正文（要短暂占用微信窗口焦点）。只想知道「有人发消息了」就设 false，更不打扰用户。"
+                    },
+                    "wake": {
+                        "type": "boolean",
+                        "description": "可选，默认 true。对话已经停了时，新消息是否唤醒这个对话让你立刻处理。设 false 则消息排队，等用户下次说话时你才看到。"
+                    },
+                    "resource_id": {
+                        "type": "string",
+                        "description": "可选但推荐。目标微信账号资源 id，形如 wechat:{node_id}:{account_key}，由 resource_node_wechat_list_accounts 返回。带上它时节点会校验当前登录的还是不是同一个微信号，换号了直接报 account_mismatch，而不是把消息发错账号。"
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
+                    }
+                },
+                "required": [
+                    "target_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_unwatch",
+            "description": "撤掉一个微信新消息监听器。撤掉后该会话的新消息不再通知你。watch_id 来自 resource_node_wechat_watch 的返回或 resource_node_wechat_list_watches。用户说「不用再盯着了」「别再提醒我」时就调它——别放着不管，监听会一直占着节点资源。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "watch_id": {
+                        "type": "string",
+                        "description": "要撤掉的监听 id"
+                    }
+                },
+                "required": [
+                    "watch_id"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resource_node_wechat_list_watches",
+            "description": "列出当前挂着的微信监听器。默认只列**本对话**挂的；all_conversations=true 可以看这个账号下所有对话挂的。返回 watch_id、会话名、所在节点、read_body/wake 设置、创建时间。挂新监听前先看一眼，避免同一个会话重复挂。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "all_conversations": {
+                        "type": "boolean",
+                        "description": "可选，默认 false。true 则列出你（当前用户）所有对话挂的监听，不只本对话。"
+                    }
+                },
+                "required": []
+            }
+        }
     }
 ]
 
@@ -1459,6 +1530,15 @@ RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS = {
     ],
     "resource_node_wechat_send": [
         "resource.wechat"
+    ],
+"resource_node_wechat_watch": [
+        "resource.wechat"
+    ],
+    "resource_node_wechat_unwatch": [
+        "resource.wechat"
+    ],
+    "resource_node_wechat_list_watches": [
+        "resource.wechat"
     ]
 }
 
@@ -1467,6 +1547,9 @@ RESOURCE_NODE_TOOLS_BY_DOMAIN = {
         "resource_node_wechat_list_accounts",
         "resource_node_wechat_list_sessions",
         "resource_node_wechat_read",
-        "resource_node_wechat_send"
+        "resource_node_wechat_send",
+        "resource_node_wechat_watch",
+        "resource_node_wechat_unwatch",
+        "resource_node_wechat_list_watches"
     ]
 }

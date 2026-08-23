@@ -1767,6 +1767,8 @@ async def _execute_via_executor(
         # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
         _bg_kcb = None
         _bg_kab = None
+        # 另一处 blob 下发在资源节点监听注册里（_handle_wechat_watch_tool 直接调
+        # _bg_task_key_blobs）——那条不走 run_tool，故不在本判断内，但语义与这里完全一致。
         _needs_key_blobs = conversation_id and (
             (function_name == "local_exec_command" and bool(args.get("background")))
             # 内建浏览器：任何一次交互都可能**异步**触发下载（下载型链接 target=_blank +
@@ -1850,11 +1852,17 @@ _RESOURCE_NODE_TOOL_ACTION = {
     "resource_node_wechat_list_sessions": ("resource.wechat", "list_sessions"),
     "resource_node_wechat_read": ("resource.wechat", "read_last_message"),
     "resource_node_wechat_send": ("resource.wechat", "send_message"),
+    # Phase 2.3 监听：watch/unwatch 要在服务端登记委托（watch_id ↔ 对话绑定），
+    # list_watches 直接读服务端登记表（服务端才是权威副本），都在下面单独处理。
+    "resource_node_wechat_watch": ("resource.wechat", "watch"),
+    "resource_node_wechat_unwatch": ("resource.wechat", "unwatch"),
+    "resource_node_wechat_list_watches": ("resource.wechat", "list_watches"),
 }
 
 # 微信账号资源 id：wechat:{node_id}:{account_key}（node_id 里不含冒号，account_key 形如 wx-xxxx / win-123）
 _WECHAT_RESOURCE_PREFIX = "wechat"
-# 节点上报这个能力 = 用户在节点侧关掉了发送确认门禁（frn config set wechat_send_confirm false）。
+# 节点上报这个能力 = 节点侧的发送确认门禁是关着的（**默认就是关的**；要确认卡就在节点侧打开：
+# frn config set wechat_send_confirm true）。没有这个能力时 send 必须先经用户确认。
 _WECHAT_SEND_UNCONFIRMED_CAP = "resource.wechat.send_unconfirmed"
 # 只在服务端内部流转、不该转发给节点的参数
 _RESOURCE_NODE_INTERNAL_ARGS = ("node_id", "resource_id", "__double_check_approved")
@@ -1906,6 +1914,166 @@ def _build_wechat_send_review(target_name: str, text: str, node_id: str, account
     }
 
 
+def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext):
+    """列监听委托。默认只列本对话的——agent 关心的是"我挂了什么"，不是"这台机器上有什么"。"""
+    from resource_node_system.events import list_watches as _list_watches
+
+    all_convs = bool(args.get("all_conversations"))
+    rows = _list_watches(
+        app_state.redis_client_user,
+        ctx.user_id,
+        conversation_id=None if all_convs else (ctx.conversation_id or None),
+    )
+    out = [
+        {
+            "watch_id": r.get("watch_id"),
+            "target_name": r.get("target_name"),
+            "resource_id": r.get("resource_id"),
+            "node_id": r.get("node_id"),
+            "read_body": bool(r.get("read_body", True)),
+            "wake": bool(r.get("wake", True)),
+            "created_at": r.get("created_at"),
+            "this_conversation": str(r.get("conversation_id") or "") == (ctx.conversation_id or ""),
+        }
+        for r in rows
+    ]
+    return {"success": True, "data": {"watches": out, "scope": "all" if all_convs else "this_conversation"}}
+
+
+async def _handle_wechat_watch_tool(
+    function_name: str,
+    args: Dict[str, Any],
+    ctx: ToolContext,
+    conn: Any,
+    conn_node_id: str,
+    account_key: Optional[str],
+    capability: str,
+):
+    """watch / unwatch：节点侧注册的同时，在服务端登记 watch_id ↔ 对话的绑定。
+
+    绑定必须在服务端：事件上行时只带 watch_id，服务端据此才知道该把 isMeta 注入哪个对话。
+    """
+    from resource_node_system.events import (
+        new_watch_id,
+        register_watch,
+        unregister_watch,
+        get_watch,
+    )
+    from resource_node_system.manager import invoke_via_resource_node
+
+    redis_user = app_state.redis_client_user
+
+    if function_name == "resource_node_wechat_unwatch":
+        watch_id = str(args.get("watch_id") or "").strip()
+        if not watch_id:
+            return {"success": False, "error": "watch_id 必填", "error_code": "invalid_args"}
+        rec = get_watch(redis_user, ctx.user_id, watch_id)
+        if rec is None:
+            return {
+                "success": False,
+                "error": f"没有这个监听：{watch_id}（可能已经撤掉了）",
+                "error_code": "unknown_watch",
+            }
+        payload = await invoke_via_resource_node(
+            conn, capability=capability, action="unwatch", args={"watch_id": watch_id}, timeout_sec=30.0
+        )
+        # 节点没摘掉也要删服务端记录：节点侧注册表是缓存、重启即清空，
+        # 且服务端记录一删，重连对账就不会再把它加回去。
+        unregister_watch(redis_user, ctx.user_id, watch_id)
+        node_ok = bool(isinstance(payload, dict) and payload.get("ok"))
+        return {
+            "success": True,
+            "data": {
+                "watch_id": watch_id,
+                "target_name": rec.get("target_name"),
+                "removed_on_node": node_ok,
+                "note": "" if node_ok else "节点侧未确认（可能已离线），服务端登记已删除，不会再通知你",
+            },
+        }
+
+    # ---- watch ----
+    target_name = str(args.get("target_name") or "").strip()
+    if not target_name:
+        return {"success": False, "error": "target_name 必填", "error_code": "invalid_args"}
+    if not ctx.conversation_id:
+        return {
+            "success": False,
+            "error": "当前上下文没有 conversation_id，无法把监听结果送回对话",
+            "error_code": "no_conversation",
+        }
+    read_body = bool(args.get("read_body", True))
+    wake = bool(args.get("wake", True))
+    watch_id = new_watch_id()
+    node_args: Dict[str, Any] = {
+        "watch_id": watch_id,
+        "target_name": target_name,
+        "read_body": read_body,
+    }
+    if account_key:
+        node_args["account_key"] = account_key
+    # 加密对话：把 K_user-包裹的密钥随注册下发给节点，事件上行时它现场算 k_conv_wire，
+    # 服务端才能为这个加密对话自主起 run（自己零持有）。与 executor 后台任务用的是**同一个**
+    # _bg_task_key_blobs——executor 侧的下发点见 _needs_key_blobs（那条是 run_tool 路径）。
+    _kcb, _kab = _bg_task_key_blobs(ctx.user_id, ctx.conversation_id)
+    if _kcb:
+        node_args["k_conv_blob"] = _kcb
+    if _kab:
+        node_args["k_agent_blob"] = _kab
+    payload = await invoke_via_resource_node(
+        conn, capability=capability, action="watch", args=node_args, timeout_sec=30.0
+    )
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+        out = {
+            "success": False,
+            "error": error.get("message") or "节点侧注册监听失败",
+            "error_code": error.get("code"),
+        }
+        if error.get("available_sessions") is not None:
+            out["available_sessions"] = error.get("available_sessions")
+        return out
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    resolved_target = str(data.get("target_name") or target_name)
+    # 节点回报它能不能算出 wire（有 blob + 本机有 K_user）。加密对话且算不出时，
+    # 事件仍会入队，只是不能在对话空闲时自主唤醒——如实告诉 agent，别让它以为一定会被叫醒。
+    wire_ready = bool(data.get("wire_ready"))
+    encrypted_conv = bool(_kcb)
+    resource_id = _wechat_resource_id(conn_node_id, account_key or "") if account_key else ""
+    register_watch(
+        redis_user,
+        user_id=ctx.user_id,
+        conversation_id=ctx.conversation_id,
+        node_id=conn_node_id,
+        resource_id=resource_id,
+        target_name=resolved_target,
+        read_body=read_body,
+        wake=wake,
+        watch_id=watch_id,
+    )
+    return {
+        "success": True,
+        "data": {
+            "watch_id": watch_id,
+            "target_name": resolved_target,
+            "node_id": conn_node_id,
+            "resource_id": resource_id,
+            "read_body": read_body,
+            "wake": wake,
+            "note": (
+                "已挂上监听。该会话有新消息时会以 isMeta 消息主动通知你（对话停了会被唤醒），"
+                "不用轮询、也不要在这里等。不需要了用 resource_node_wechat_unwatch 撤掉。"
+            )
+            + (
+                ""
+                if (not encrypted_conv or wire_ready or not wake)
+                else "（注意：这是加密对话，但节点当前拿不到本机主密钥，所以对话停了不会被自动唤醒——"
+                "消息会排队，等用户下次说话时你才看到。让用户在资源节点上重新登录一次即可恢复。）"
+            ),
+        },
+    }
+
+
 async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolContext):
     """把资源节点工具调用路由到「当前用户绑定、且具备该能力」的在线资源节点执行并回传。
 
@@ -1922,6 +2090,10 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
     if not spec:
         return {"success": False, "error": f"未知资源节点工具: {function_name}"}
     capability, action = spec
+
+    # list_watches 是纯服务端查询：委托的权威副本在 Redis，不必打扰节点（节点离线也答得出来）
+    if function_name == "resource_node_wechat_list_watches":
+        return _list_wechat_watches_for_tool(args, ctx)
 
     node_id = str(args.get("node_id") or "").strip() or None
     account_key = None
@@ -1954,6 +2126,12 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
         return out
 
     conn_node_id = (conn.node_id or "").strip() or "unknown"
+
+    # ---- Phase 2.3 监听委托：watch_id 由服务端生成并绑定到当前对话 ----
+    if function_name in ("resource_node_wechat_watch", "resource_node_wechat_unwatch"):
+        return await _handle_wechat_watch_tool(
+            function_name, args, ctx, conn, conn_node_id, account_key, capability
+        )
 
     # 发送门禁（Phase 2.1）：默认必须用户确认；节点上报 send_unconfirmed 才免确认。
     # __double_check_approved 由 runner 在用户放行后重跑时带上（见 flops_runner._safety_prepare）。
@@ -2916,6 +3094,18 @@ def _get_live_pending_user_interaction(
         pass
     return marker
 
+
+
+# 资源节点事件上行（Phase 2.2）接线：events 模块不反向依赖 server，靠这两个注入拿到
+# 「入队」与「唤醒对话」的能力——和 executor 的 task_finished 走的是同一条链路。
+try:
+    from resource_node_system import events as _rn_events
+
+    _rn_events.set_task_event_pusher(push_pending_task_event)
+    _rn_events.set_background_run_spawner(_maybe_spawn_background_run_for_task)
+    _rn_events.set_key_blob_provider(_bg_task_key_blobs)
+except Exception as _e:  # noqa: BLE001
+    logging.getLogger(__name__).warning("resource-node events 接线失败: %s", _e)
 
 
 async def _spawn_user_interaction_resume_run(
