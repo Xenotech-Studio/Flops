@@ -1915,14 +1915,35 @@ def _build_wechat_send_review(target_name: str, text: str, node_id: str, account
 
 
 def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext):
-    """列监听委托。默认只列本对话的——agent 关心的是"我挂了什么"，不是"这台机器上有什么"。"""
+    """列监听委托。默认只列**本对话**挂的。
+
+    委托的归属单位是对话，不是用户：A 对话挂的监听不该出现在 B 对话里，更不该被 B 撤掉
+    （2026-08 实测事故：从 A 分叉出的 B 撤掉了 A 的三个监听，A 从此收不到微信消息）。
+
+    **ctx 没有 conversation_id 时不降级成「列全部」**：老写法 `ctx.conversation_id or None`
+    会把 None 传下去，而 list_watches 对 None 是「不过滤」，于是悄悄列出该用户的全部委托，
+    却仍然标称 scope=this_conversation。宁可返回空并说明，也不要给出名不副实的结果。
+    """
     from resource_node_system.events import list_watches as _list_watches
 
     all_convs = bool(args.get("all_conversations"))
+    conv_id = (ctx.conversation_id or "").strip()
+    if not all_convs and not conv_id:
+        return {
+            "success": True,
+            "data": {
+                "watches": [],
+                "scope": "this_conversation",
+                "note": (
+                    "当前上下文没有 conversation_id，无法判断哪些监听属于本对话，故返回空。"
+                    "要查看该账号下所有对话挂的监听，传 all_conversations=true。"
+                ),
+            },
+        }
     rows = _list_watches(
         app_state.redis_client_user,
         ctx.user_id,
-        conversation_id=None if all_convs else (ctx.conversation_id or None),
+        conversation_id=None if all_convs else conv_id,
     )
     out = [
         {
@@ -1933,7 +1954,11 @@ def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext):
             "read_body": bool(r.get("read_body", True)),
             "wake": bool(r.get("wake", True)),
             "created_at": r.get("created_at"),
-            "this_conversation": str(r.get("conversation_id") or "") == (ctx.conversation_id or ""),
+            # 归属对话（旧记录可能没存 conversation_id，标成 orphan 供 agent 识别）
+            "this_conversation": bool(
+                str(r.get("conversation_id") or "") and str(r.get("conversation_id")) == conv_id
+            ),
+            "orphan": not str(r.get("conversation_id") or ""),
         }
         for r in rows
     ]
@@ -1974,6 +1999,21 @@ async def _handle_wechat_watch_tool(
                 "error": f"没有这个监听：{watch_id}（可能已经撤掉了）",
                 "error_code": "unknown_watch",
             }
+        # **只有创建它的那个对话能撤**。委托归对话，不归用户——否则从 A 分叉出来的 B
+        # （同一个用户、不同 conversation_id）能把 A 的监听全撤掉，A 就此静默失聪。
+        # 2026-08 实测踩过：B 撤掉了 A 的三个监听，A 再也收不到微信消息。
+        owner_conv = str(rec.get("conversation_id") or "").strip()
+        cur_conv = (ctx.conversation_id or "").strip()
+        if owner_conv and owner_conv != cur_conv:
+            return {
+                "success": False,
+                "error": (
+                    f"这个监听（{watch_id}，会话「{rec.get('target_name')}」）是**另一个对话**挂的，"
+                    "不能在这里撤。要撤请回到创建它的那个对话，或让用户自己去撤。"
+                ),
+                "error_code": "forbidden_other_conversation",
+                "target_name": rec.get("target_name"),
+            }
         payload = await invoke_via_resource_node(
             conn, capability=capability, action="unwatch", args={"watch_id": watch_id}, timeout_sec=30.0
         )
@@ -1987,7 +2027,12 @@ async def _handle_wechat_watch_tool(
                 "watch_id": watch_id,
                 "target_name": rec.get("target_name"),
                 "removed_on_node": node_ok,
-                "note": "" if node_ok else "节点侧未确认（可能已离线），服务端登记已删除，不会再通知你",
+                "note": (
+                    ("" if node_ok else "节点侧未确认（可能已离线），服务端登记已删除，不会再通知你。")
+                    # 早于「委托归对话」之前建的旧记录没存 conversation_id，属于无主委托：
+                    # 允许任意对话撤除，否则它永远撤不掉、变成谁也管不了的僵尸。
+                    + ("这是一条没有归属对话的旧监听（早期版本创建），已直接撤除。" if not owner_conv else "")
+                ),
             },
         }
 
