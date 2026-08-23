@@ -127,6 +127,63 @@ def _format_browser_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """资源节点微信监听事件 → isMeta 正文（Phase 2.3，契约 §9.3）。
+
+    正文可能缺席：读正文要切会话抢焦点，节点只在用户空闲时才动手，等不到就先把元信息推上来
+    （body_state=deferred）。这种情况**必须如实说明**——让 agent 知道「有消息但正文还没读到」，
+    而不是以为那条消息是空的。
+    """
+    session = str(event.get("session_name") or "").strip()
+    sender = str(event.get("sender") or "").strip()
+    text = str(event.get("text") or "").strip()
+    preview = str(event.get("preview") or "").strip()
+    body_state = str(event.get("body_state") or "").strip()
+    watch_id = str(event.get("watch_id") or "").strip()
+    resource_id = str(event.get("resource_id") or "").strip()
+    observed_at = str(event.get("observed_at") or "").strip()
+    change_count = event.get("change_count")
+
+    lines: List[str] = ["【微信新消息】"]
+    if session:
+        lines.append(f"- 会话: {session}")
+    if sender and sender != session:
+        lines.append(f"- 发信人: {sender}")
+    if observed_at:
+        lines.append(f"- 时间: {observed_at}")
+    if isinstance(change_count, int) and change_count > 1:
+        lines.append(f"- 本次合并了 {change_count} 次会话变化（可能不止一条消息）")
+    if watch_id:
+        lines.append(f"- watch_id: {watch_id}")
+    if resource_id:
+        lines.append(f"- resource_id: {resource_id}")
+
+    lines.append("")
+    if body_state == "ready" and text:
+        lines.append("【正文】")
+        lines.append(text)
+    elif body_state == "deferred":
+        lines.append("【正文暂缺】用户一直在用电脑，节点没抢到窗口焦点，先把元信息推上来了。")
+        if preview:
+            lines.append(f"会话列表摘要：{preview}")
+        lines.append("需要正文就调 resource_node_wechat_read(target_name=会话名)（会短暂占用用户的微信窗口）。")
+    elif body_state == "skipped":
+        lines.append("【未读正文】这个监听登记时设了 read_body=false。")
+        if preview:
+            lines.append(f"会话列表摘要：{preview}")
+    else:
+        lines.append("【正文读取失败】")
+        if preview:
+            lines.append(f"会话列表摘要：{preview}")
+
+    lines.append("")
+    lines.append(
+        "这条来自你挂的微信监听器。要回复用 resource_node_wechat_send；"
+        "不再需要监听用 resource_node_wechat_unwatch(watch_id=...)。"
+    )
+    return chr(10).join(lines)
+
+
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
     用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
@@ -139,6 +196,8 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
         return _format_browser_download_as_meta_user_content(event)
     if _kind == "browser_wait":
         return _format_browser_wait_as_meta_user_content(event)
+    if _kind == "wechat_message":
+        return _format_wechat_message_as_meta_user_content(event)
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")

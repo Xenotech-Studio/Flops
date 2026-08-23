@@ -30,6 +30,8 @@ from resource_node_system.manager import (
 
 router = APIRouter(tags=["resource-node-llm"])
 
+from resource_node_system.events import handle_event_frame, resync_node_watches
+
 logger = logging.getLogger(__name__)
 
 # Phase 0（路线乙）：资源节点 WS 鉴权。复用主仓依赖，语义见
@@ -216,6 +218,13 @@ async def _handle_register_frame(
         register_resource_node_redis(redis_user, conn)
 
     await websocket.send_json({"type": "ACK", "status": "registered"})
+    # 重连对账：把该节点的全量监听委托下发回去（契约 §9.4）。**异步**跑——
+    # sync_watches 是 INVOKE，要等 INVOKE_RESULT，而它由同一个收帧循环读取，同步 await 必死锁。
+    if conn.is_authed and redis_user is not None:
+        try:
+            asyncio.create_task(resync_node_watches(conn, redis_user))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[WS/resource-node] resync watches spawn failed node_id=%s: %s", conn.node_id, e)
     logger.info(
         "[WS/resource-node] REGISTER node_id=%s user_id=%s models=%s",
         conn.node_id,
@@ -312,6 +321,18 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
                 if rid is None:
                     continue
                 resource_node_hub.resolve_invoke_result(str(rid), msg.get("payload") if isinstance(msg.get("payload"), dict) else {})
+            elif mtype == "EVENT":
+                # 节点主动上行的事件（Phase 2.2，契约 §9）。仅已鉴权连接受理；
+                # 归属校验 + 幂等去重 + 入 pending_task_events 队列都在 events.handle_event_frame 里。
+                if not conn.is_authed:
+                    await websocket.send_json({
+                        "type": "EVENT_ACK",
+                        "id": msg.get("id"),
+                        "payload": {"ok": False, "status": "dropped", "reason": "owner_mismatch"},
+                    })
+                    continue
+                ack = await handle_event_frame(conn, msg, redis_user)
+                await websocket.send_json({"type": "EVENT_ACK", "id": msg.get("id"), "payload": ack})
             else:
                 await websocket.send_json({"type": "ERROR", "message": f"Unknown type: {mtype}"})
     except WebSocketDisconnect:
