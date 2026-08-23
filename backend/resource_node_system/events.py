@@ -39,6 +39,13 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# 自主触发的决策日志（logs/bg_trigger.log）。executor 的 task_finished 在这里留 RECV 行，
+# 微信事件也必须留——否则 bg_trigger.log 里只有孤零零的 SKIP，看不出是谁触发的、带没带 wire。
+try:
+    from common.bg_trigger_log import bg_trigger_log as _bg_trigger_log
+except Exception:  # noqa: BLE001
+    _bg_trigger_log = logger
+
 # server.py 注入：async fn(user_id, conversation_id, k_conv_wire=None, k_agent_wire=None) -> None
 # （即 _maybe_spawn_background_run_for_task；模块不反向依赖 server）
 _background_run_spawner: Any = None
@@ -246,6 +253,16 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
     if not conversation_id:
         return _ack("dropped", ok=False, reason="invalid_payload", watch_id=watch_id)
 
+    # 自己发的消息绝不注入对话：否则 agent 会把自己刚发出的回复当成新消息再回一轮，无限循环。
+    # 节点侧已经拦了一道（wechat_watch.classify_sender），这里是纵深防御——老版本节点、
+    # 或将来节点侧判定改成「只标记不过滤」时，服务端这道闸门仍然把它挡住。
+    if str(data.get("sender_kind") or "").strip() == "self":
+        logger.info(
+            "[wechat-watch] EVENT 丢弃（自己发的）watch=%s session=%s",
+            watch_id, data.get("session_name"),
+        )
+        return _ack("dropped", ok=False, reason="self_message", watch_id=watch_id)
+
     te = {
         "kind": "wechat_message",
         "event_id": event_id,
@@ -255,6 +272,7 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
         "seq": payload.get("seq"),
         "session_name": data.get("session_name") or rec.get("target_name"),
         "sender": data.get("sender") or "",
+        "sender_kind": data.get("sender_kind") or "unknown",
         "preview": data.get("preview") or "",
         "text": data.get("text") or "",
         "body_state": data.get("body_state") or "",
@@ -272,6 +290,18 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
     logger.info(
         "[wechat-watch] EVENT accepted watch=%s conv=%s session=%s body=%s",
         watch_id, conversation_id, te["session_name"], te["body_state"],
+    )
+    # 与 executor 的 "RECV task_finished ..." 对齐：进 bg_trigger.log，
+    # 让「收到了什么 / 带没带 wire / 要不要唤醒」和随后的 SKIP/SPAWN 判定在同一个文件里连得上。
+    _bg_trigger_log.info(
+        "RECV wechat_message conv=%s watch=%s session=%s body=%s wake=%s k_conv_wire=%s k_agent_wire=%s",
+        conversation_id,
+        watch_id,
+        te["session_name"],
+        te["body_state"],
+        bool(rec.get("wake", True)),
+        bool(isinstance(payload.get("k_conv_wire"), str) and payload.get("k_conv_wire", "").strip()),
+        bool(isinstance(payload.get("k_agent_wire"), str) and payload.get("k_agent_wire", "").strip()),
     )
 
     # 唤醒：对话空闲就起一个 background_trigger run 立刻处理；有活跃 run 则什么都不做

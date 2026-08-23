@@ -136,6 +136,7 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
     """
     session = str(event.get("session_name") or "").strip()
     sender = str(event.get("sender") or "").strip()
+    sender_kind = str(event.get("sender_kind") or "").strip()
     text = str(event.get("text") or "").strip()
     preview = str(event.get("preview") or "").strip()
     body_state = str(event.get("body_state") or "").strip()
@@ -177,6 +178,11 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
             lines.append(f"会话列表摘要：{preview}")
 
     lines.append("")
+    if sender_kind == "unknown":
+        # 单聊里微信 UI 不给方向信号，节点只能靠「这是不是我刚发出去的那条」来判定。
+        # 判不出来时如实说明，免得 agent 对着自己（或用户手动发的）那条消息回复。
+        lines.append("（发信人归属未能确认：单聊里微信不提供方向信息。若这看起来是你自己或用户刚发出去的，别回复。）")
+        lines.append("")
     lines.append(
         "这条来自你挂的微信监听器。要回复用 resource_node_wechat_send；"
         "不再需要监听用 resource_node_wechat_unwatch(watch_id=...)。"
