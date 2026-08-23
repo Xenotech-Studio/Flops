@@ -1842,20 +1842,77 @@ _executor_tool_router: ToolRouter = _ExecutorToolRouter()
 _set_chat_dispatch_router(_executor_tool_router)
 
 
-# ---- 资源节点工具执行器（Phase 1：微信）。经 resource_node WS 的 INVOKE 下发，非 executor 路径。----
-# 工具名 → (capability, action)。契约见 FlopsResourceNode/docs/ws-auth-protocol.md §8。
+# ---- 资源节点工具执行器（Phase 1：微信；Phase 2.0 资源对象化 + 2.1 发送门禁）----
+# 工具名 → (capability, action)。契约见 FlopsResourceNode/docs/ws-auth-protocol.md §8，
+# 资源模型见 FlopsResourceNode/docs/wechat-resource-design.md。
 _RESOURCE_NODE_TOOL_ACTION = {
+    "resource_node_wechat_list_accounts": ("resource.wechat", "list_accounts"),
     "resource_node_wechat_list_sessions": ("resource.wechat", "list_sessions"),
-    "resource_node_wechat_send": ("resource.wechat", "send_message"),
     "resource_node_wechat_read": ("resource.wechat", "read_last_message"),
+    "resource_node_wechat_send": ("resource.wechat", "send_message"),
 }
+
+# 微信账号资源 id：wechat:{node_id}:{account_key}（node_id 里不含冒号，account_key 形如 wx-xxxx / win-123）
+_WECHAT_RESOURCE_PREFIX = "wechat"
+# 节点上报这个能力 = 用户在节点侧关掉了发送确认门禁（frn config set wechat_send_confirm false）。
+_WECHAT_SEND_UNCONFIRMED_CAP = "resource.wechat.send_unconfirmed"
+# 只在服务端内部流转、不该转发给节点的参数
+_RESOURCE_NODE_INTERNAL_ARGS = ("node_id", "resource_id", "__double_check_approved")
+
+
+def _parse_wechat_resource_id(resource_id: str):
+    """wechat:{node_id}:{account_key} → (node_id, account_key)。非法返回 (None, None)。"""
+    parts = str(resource_id or "").split(":", 2)
+    if len(parts) != 3 or parts[0] != _WECHAT_RESOURCE_PREFIX:
+        return None, None
+    node_id = parts[1].strip()
+    account_key = parts[2].strip()
+    if not node_id or not account_key:
+        return None, None
+    return node_id, account_key
+
+
+def _wechat_resource_id(node_id: str, account_key: str) -> str:
+    return f"{_WECHAT_RESOURCE_PREFIX}:{(node_id or '').strip()}:{(account_key or '').strip()}"
+
+
+def _build_wechat_send_review(target_name: str, text: str, node_id: str, account_key: str):
+    """发微信的确认卡结果（与 local_exec_command / agent_terminal 同形）。
+
+    runner 的安全链路认 ``requires_double_check`` + ``matched_rules``，确认卡展示 ``command`` / ``cwd``
+    （见 tools.sensitive_decision.extract_command_and_cwd）。这里额外带 ``policy_force_confirm``：
+    发消息是策略性强制确认（不可撤回、影响第三方），不该被工作区 tmp 预放行吞掉，也不必再问安全检察员
+    ——见 tools/sensitive_review.py 的 policy 短路与 flops_runner._safety_prepare 的 force 分支。
+    """
+    where = f"{node_id}" + (f" / {account_key}" if account_key else "")
+    return {
+        "ok": False,
+        "requires_double_check": True,
+        "policy_force_confirm": True,
+        "decision": "need_confirm_after_warning",
+        "reason": "发送微信消息是不可撤回的对外动作，需要你确认后才执行。",
+        "advice": "确认收件人与内容无误再放行；不对就拒绝并告诉 agent 该发什么。",
+        # 确认卡正文：第一行是动作与目标，空行后是消息全文（用户要看的就是这个）
+        "command": ("微信发送 → " + target_name + "（" + where + "）"
+                    + chr(10) * 2 + text),
+        "cwd": "",
+        "matched_rules": [
+            {
+                "rule": "resource_node_wechat_send",
+                "risk": "policy",
+                "description": "向微信会话发送消息（对外、不可撤回）",
+            }
+        ],
+    }
 
 
 async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolContext):
     """把资源节点工具调用路由到「当前用户绑定、且具备该能力」的在线资源节点执行并回传。
 
     归属隔离：pick_connection_for_user_capability 只在 user_id 命名空间内挑连接；
-    多节点具备同能力时要求显式 node_id，否则歧义拒绝。
+    多节点具备同能力时要求显式 node_id（或 resource_id），否则歧义拒绝。
+    资源寻址：resource_id = wechat:{node_id}:{account_key}，account_key 下发给节点做换号校验。
+    发送门禁：send 未获批准且节点没上报 send_unconfirmed 能力时，返回确认卡结果，等用户放行后重跑。
     """
     from resource_node_system.manager import invoke_via_resource_node
 
@@ -1865,7 +1922,25 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
     if not spec:
         return {"success": False, "error": f"未知资源节点工具: {function_name}"}
     capability, action = spec
+
     node_id = str(args.get("node_id") or "").strip() or None
+    account_key = None
+    resource_id = str(args.get("resource_id") or "").strip()
+    if resource_id:
+        rid_node, rid_account = _parse_wechat_resource_id(resource_id)
+        if not rid_node:
+            return {
+                "success": False,
+                "error": f"resource_id 格式不对：{resource_id}（应形如 wechat:节点id:账号key，用 resource_node_wechat_list_accounts 获取）",
+                "error_code": "invalid_resource_id",
+            }
+        if node_id and node_id != rid_node:
+            return {
+                "success": False,
+                "error": f"resource_id 里的节点（{rid_node}）与 node_id（{node_id}）冲突，二选一即可",
+                "error_code": "resource_id_node_id_conflict",
+            }
+        node_id, account_key = rid_node, rid_account
 
     conn, err = resource_node_hub.pick_connection_for_user_capability(user_id, capability, node_id)
     if err is not None:
@@ -1878,14 +1953,40 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
             out["node_ids"] = err.get("node_ids")
         return out
 
-    call_args = {k: v for k, v in args.items() if k != "node_id"}
+    conn_node_id = (conn.node_id or "").strip() or "unknown"
+
+    # 发送门禁（Phase 2.1）：默认必须用户确认；节点上报 send_unconfirmed 才免确认。
+    # __double_check_approved 由 runner 在用户放行后重跑时带上（见 flops_runner._safety_prepare）。
+    if (
+        function_name == "resource_node_wechat_send"
+        and not bool(args.get("__double_check_approved"))
+        and _WECHAT_SEND_UNCONFIRMED_CAP not in (conn.capabilities or [])
+    ):
+        return _build_wechat_send_review(
+            str(args.get("target_name") or ""), str(args.get("text") or ""), conn_node_id, account_key or ""
+        )
+
+    call_args = {k: v for k, v in args.items() if k not in _RESOURCE_NODE_INTERNAL_ARGS}
+    if account_key:
+        call_args["account_key"] = account_key
     payload = await invoke_via_resource_node(
         conn, capability=capability, action=action, args=call_args, timeout_sec=30.0
     )
     if not isinstance(payload, dict):
         return {"success": False, "error": "资源节点返回异常"}
     if payload.get("ok"):
-        return {"success": True, "data": payload.get("data")}
+        data = payload.get("data")
+        # 账号资源补 resource_id：模型后续用它精确寻址（并让节点侧能做换号校验）
+        if isinstance(data, dict):
+            if isinstance(data.get("accounts"), list):
+                for acc in data["accounts"]:
+                    if isinstance(acc, dict) and acc.get("account_key"):
+                        acc["resource_id"] = _wechat_resource_id(conn_node_id, str(acc["account_key"]))
+                        acc.setdefault("node_id", conn_node_id)
+            elif data.get("account_key"):
+                data["resource_id"] = _wechat_resource_id(conn_node_id, str(data["account_key"]))
+                data.setdefault("node_id", conn_node_id)
+        return {"success": True, "data": data}
     error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
     out = {
         "success": False,
@@ -1894,6 +1995,11 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
     }
     if error.get("available_sessions") is not None:
         out["available_sessions"] = error.get("available_sessions")
+    if error.get("code") == "account_mismatch":
+        # 换号了：把新旧 key 都给模型，让它重新 list_accounts 而不是盲目重试
+        out["expected_account_key"] = error.get("expected_account_key")
+        out["actual_account_key"] = error.get("actual_account_key")
+        out["actual_resource_id"] = _wechat_resource_id(conn_node_id, str(error.get("actual_account_key") or ""))
     return out
 
 

@@ -1856,9 +1856,13 @@ class FlopsRunner(Runner):
                 client_ip=self.client_ip,
             ))
 
+        # 策略强制确认（policy_force_confirm）：工具自己声明「这个动作必须让用户点头」，
+        # 例如资源节点发微信。tmp/ 预放行是给工作区内命令用的，不能把这类对外动作也一起放行。
+        _force_confirm = bool(result.get("policy_force_confirm"))
+
         # 工作区 tmp/ 预放行：直接带 __double_check_approved 代执行，不走审核
         _wr = _get_workspace_root_for_local_tool_session(self.user_id, self.session.meta, parsed)
-        if _should_skip_local_exec_sensitive_scan(cwd_text, command_text, _wr or None):
+        if not _force_confirm and _should_skip_local_exec_sensitive_scan(cwd_text, command_text, _wr or None):
             return False, await _reexec_with_approval()
 
         _matched = result.get("matched_rules") if isinstance(result.get("matched_rules"), list) else []
