@@ -50,6 +50,13 @@ export function formatTaskBytes(n) {
   return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${units[i]}`;
 }
 
+/** subagent_kind → 人读标签。与服务端 subagent_start 的 agent_type 取值一一对应。 */
+const SUBAGENT_KIND_LABEL = {
+  flops: 'Flops 对话',
+  claude: 'Claude Code',
+  cursor: 'Cursor',
+};
+
 function TaskEventField({ label, value, mono }) {
   if (value == null || value === '') return null;
   return (
@@ -88,6 +95,8 @@ export default function TaskEventCard({
   const kind = String(ev.kind || '').trim();
   const isDownload = kind === 'browser_download';
   const isWait = kind === 'browser_wait';
+  /** 子 agent 一轮跑完（异步档 track=notify）。三种执行体共用一张卡，靠 subagent_kind 分标签。 */
+  const isSubagentDone = kind === 'subagent_done';
   const phase = String(ev.phase || '').trim();
 
   /** **只有明确的失败信号才算失败**，其余（含进行中、未知）一律中性。
@@ -97,7 +106,9 @@ export default function TaskEventCard({
    *  用户看到"一个失败一个成功"。反过来写之后，将来再加事件种类也不会被误伤。 */
   const failed =
     ['interrupted', 'cancelled', 'canceled', 'failed', 'error'].includes(status.toLowerCase()) ||
-    (typeof exitCode === 'number' && exitCode !== 0);
+    (typeof exitCode === 'number' && exitCode !== 0) ||
+    // CLI 型子 agent 完成事件带 agent_ok（false = 没跑成，含被超时/打断掐掉）
+    (isSubagentDone && ev.agent_ok === false);
 
   const dlFilename = typeof ev.download_filename === 'string' ? ev.download_filename.trim() : '';
   const dlSavePath = typeof ev.download_save_path === 'string' ? ev.download_save_path.trim() : '';
@@ -112,6 +123,14 @@ export default function TaskEventCard({
   const waitWindowId = typeof ev.wait_window_id === 'string' ? ev.wait_window_id.trim() : '';
   const waitElapsed = formatTaskRuntime(ev.wait_elapsed_seconds);
   const waitTimeout = formatTaskRuntime(ev.wait_timeout_seconds);
+
+  // 子 agent 完成事件字段（三种执行体同构：flops=云端对话，claude/cursor=执行端 CLI）
+  const saKind = String(ev.subagent_kind || '').trim().toLowerCase();
+  const saLabel = SUBAGENT_KIND_LABEL[saKind] || '子 agent';
+  const saSession = String(ev.session_id || ev.child_conversation_id || '').trim();
+  // 结论摘要：flops 走 summary（末条 assistant），CLI 走 result_text（stream-json 文本块拼接）
+  const saConclusion = String(ev.summary || ev.result_text || '').trim();
+  const saSubject = String(ev.title || ev.prompt_preview || ev.description || '').trim();
 
   // 标题不再写死。下载事件分三态，等待事件分三态，其余保持原文案。
   //
@@ -130,7 +149,9 @@ export default function TaskEventCard({
         : failed
           ? '浏览器等待出错'
           : '浏览器等待超时'
-      : '后台任务完成';
+      : isSubagentDone
+        ? `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
+        : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，等待事件显示
   // 页面标题（拿不到就退回 URL）——那是这类事件里最该一眼看到的东西。
@@ -138,9 +159,11 @@ export default function TaskEventCard({
     ? dlFilename
     : isWait
       ? waitTitle || waitUrl
-      : typeof ev.description === 'string'
-        ? ev.description.trim()
-        : '';
+      : isSubagentDone
+        ? saSubject
+        : typeof ev.description === 'string'
+          ? ev.description.trim()
+          : '';
   const runtime = formatTaskRuntime(ev.runtime_seconds);
   const tail = typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
   // 右侧摘要：下载看字节数、等待看耗时（exit_code / runtime 对它们都没有意义），其余保持原样。
@@ -154,9 +177,11 @@ export default function TaskEventCard({
       ? [waitElapsed ? `等了 ${waitElapsed}` : null, waitTimeout ? `上限 ${waitTimeout}` : null]
           .filter(Boolean)
           .join(' · ') || status
-      : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
-          .filter(Boolean)
-          .join(' · ');
+      : isSubagentDone
+        ? [saSession ? `会话 ${saSession.slice(0, 8)}` : '', runtime].filter(Boolean).join(' · ')
+        : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
+            .filter(Boolean)
+            .join(' · ');
   const logVal = ev.log_path
     ? `${ev.log_path}${typeof ev.log_size_bytes === 'number' ? ` (${ev.log_size_bytes} bytes)` : ''}`
     : '';
@@ -247,6 +272,17 @@ export default function TaskEventCard({
       <TaskEventField label="device_id" value={ev.device_id} mono />
       <TaskEventField label="ended_at" value={ev.ended_at} />
     </>
+  ) : isSubagentDone ? (
+    <>
+      <TaskEventField label="子 agent" value={saLabel} />
+      <TaskEventField label="session_id" value={saSession} mono />
+      <TaskEventField label="task_id" value={ev.task_id} mono />
+      <TaskEventField label="模型" value={ev.model} mono />
+      <TaskEventField label="cwd" value={ev.agent_cwd || ev.cwd} mono />
+      <TaskEventField label="log" value={logVal} mono />
+      <TaskEventField label="device_id" value={ev.device_id} mono />
+      <TaskEventField label="完成时间" value={ev.observed_at || ev.ended_at} />
+    </>
   ) : (
     <>
       <TaskEventField label="task_id" value={ev.task_id} mono />
@@ -266,11 +302,13 @@ export default function TaskEventCard({
       ? waitChanged
         ? '页面已经变化（多半是扫码/确认之类的操作做完了），agent 会接着往下做，不用再答一遍。'
         : '这段时间内页面没有变化——可能还没来得及操作，也可能变化不满足给定条件（不少站点扫码成功并不换 URL）。'
-      : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
+      : isSubagentDone
+        ? `看完整过程用 subagent_get_session(agent_type="${saKind || '…'}", session_id="${saSession || '…'}")；要它接着做用 subagent_continue。`
+        : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
 
   /** 兜底：将来出现我们还没写字段组的新 kind 时，直接把正文原样显示出来，
    *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的几类不走这条。 */
-  const unknownKind = !!kind && !isDownload && !isWait;
+  const unknownKind = !!kind && !isDownload && !isWait && !isSubagentDone;
   const rawContent = typeof content === 'string' ? content.trim() : '';
 
   const body = open ? (
@@ -280,7 +318,15 @@ export default function TaskEventCard({
       ) : (
         <>
           {bodyFields}
-          {tail ? (
+          {isSubagentDone && saConclusion ? (
+            <div className="task-event-tailwrap">
+              <span className="task-event-key">它的结论</span>
+              <div className="task-event-conclusion">{saConclusion}</div>
+            </div>
+          ) : null}
+          {/* 子 agent 的 log 尾部是原始 stream-json，有结论时没必要再摆一遍；没结论
+              （多半是没跑成）才放出来当诊断线索。 */}
+          {tail && !(isSubagentDone && saConclusion) ? (
             <div className="task-event-tailwrap">
               <span className="task-event-key">
                 输出片段（log 尾部）{ev.log_tail_truncated ? ' · 已截断' : ''}
