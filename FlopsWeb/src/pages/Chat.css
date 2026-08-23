@@ -4356,6 +4356,19 @@ html[data-theme="dark"] .slash-skill-menu {
   max-height: 240px;
   overflow: auto;
 }
+/* 子 agent 完成卡的「它的结论」：正文是人话（不是日志），所以用正文字体、左侧一道细边
+   代替整块底色——与 log 尾部那块等宽块面拉开层次，视觉上更像"引用它说的话"。 */
+.task-event-conclusion {
+  padding: 6px 0 6px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--color-border, #d4d4d4) 90%, transparent);
+  color: var(--color-text, #171717);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+}
 .task-event-hint {
   opacity: 0.7;
   font-size: 12px;
