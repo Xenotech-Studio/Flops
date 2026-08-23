@@ -1448,6 +1448,33 @@ RESOURCE_NODE_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "resource_node_wechat_resolve_link",
+            "description": "把微信里的**链接卡片**（消息显示成 [Link] 标题+来源的那种卡片）解析成真实 URL。解析的是该会话当前可见消息里**最近的一条**链接卡片。卡片的 URL 在微信界面上根本不显示、也读不出来，所以节点是靠「右键卡片 → 用默认浏览器打开 → 从地址栏读回地址」拿到的——这意味着三个真实代价，调用前想清楚值不值：① 会在用户电脑上弹出/切到浏览器并打开一个标签页（读完自动关掉，用户自己的其它标签页不动）；② 会抢走窗口焦点约 1 秒；③ 会把这个会话标记成已读。所以别拿它扫一堆会话，只在用户确实想知道某个链接是什么、或你需要打开它的内容时才用。常态约 1 秒返回；浏览器没在运行时要等冷启动，约 7 秒，返回里 cold_start=true。拿到的是卡片的原始链接（可能是 b23.tv 这类短链），要看内容再自行抓取。错误：no_link_card（这个会话里没有链接卡片）、resolve_timeout（浏览器没在时限内显示出地址）、unsupported_browser（用户的默认浏览器不是 Chrome/Edge 这类 Chromium 浏览器，读不了地址栏）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_name": {
+                        "type": "string",
+                        "description": "会话名（须在 list_sessions 结果中存在）"
+                    },
+                    "resource_id": {
+                        "type": "string",
+                        "description": "可选但推荐。目标微信账号资源 id，形如 wechat:{node_id}:{account_key}，由 resource_node_wechat_list_accounts 返回。带上它时节点会校验当前登录的还是不是同一个微信号。"
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
+                    }
+                },
+                "required": [
+                    "target_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "resource_node_wechat_watch",
             "description": "给某个微信会话挂一个新消息监听器，然后**立刻返回** watch_id——不要在这里等消息。之后那个会话一有新消息，系统会主动以 isMeta 消息通知你（对话正在跑就直接插进来；对话已经停了会把它唤醒），通知里带会话名、发信人和正文。体验和 local_exec_command(background=true) 一样：委托出去、该干嘛干嘛、有结果自然会找你。监听是持续的，直到你 resource_node_wechat_unwatch，或节点/微信下线。read_body=true（默认）时会读消息正文——节点为此要短暂切到该会话，只在用户空闲时才动手；用户一直在用电脑就先只推元信息（正文标记为 deferred），别当成消息是空的。同一会话重复挂多个监听没有意义，挂之前先用 resource_node_wechat_list_watches 看看。",
             "parameters": {
@@ -1531,6 +1558,9 @@ RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS = {
     "resource_node_wechat_send": [
         "resource.wechat"
     ],
+    "resource_node_wechat_resolve_link": [
+        "resource.wechat"
+    ],
 "resource_node_wechat_watch": [
         "resource.wechat"
     ],
@@ -1548,6 +1578,7 @@ RESOURCE_NODE_TOOLS_BY_DOMAIN = {
         "resource_node_wechat_list_sessions",
         "resource_node_wechat_read",
         "resource_node_wechat_send",
+        "resource_node_wechat_resolve_link",
         "resource_node_wechat_watch",
         "resource_node_wechat_unwatch",
         "resource_node_wechat_list_watches"

@@ -1852,6 +1852,7 @@ _RESOURCE_NODE_TOOL_ACTION = {
     "resource_node_wechat_list_sessions": ("resource.wechat", "list_sessions"),
     "resource_node_wechat_read": ("resource.wechat", "read_last_message"),
     "resource_node_wechat_send": ("resource.wechat", "send_message"),
+    "resource_node_wechat_resolve_link": ("resource.wechat", "resolve_link"),
     # Phase 2.3 监听：watch/unwatch 要在服务端登记委托（watch_id ↔ 对话绑定），
     # list_watches 直接读服务端登记表（服务端才是权威副本），都在下面单独处理。
     "resource_node_wechat_watch": ("resource.wechat", "watch"),
@@ -2192,8 +2193,11 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
     call_args = {k: v for k, v in args.items() if k not in _RESOURCE_NODE_INTERNAL_ARGS}
     if account_key:
         call_args["account_key"] = account_key
+    # 解链要在节点上开浏览器读地址栏：热态约 1s，浏览器没在跑时要等冷启动（实测约 7s），
+    # 节点内部自己有 20s 的等待上限，这里留够余量别让服务端先超时把结果丢了。
+    timeout_sec = 45.0 if function_name == "resource_node_wechat_resolve_link" else 30.0
     payload = await invoke_via_resource_node(
-        conn, capability=capability, action=action, args=call_args, timeout_sec=30.0
+        conn, capability=capability, action=action, args=call_args, timeout_sec=timeout_sec
     )
     if not isinstance(payload, dict):
         return {"success": False, "error": "资源节点返回异常"}
