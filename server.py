@@ -2924,6 +2924,72 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                 log.exception("chatv2 self-call resume cleanup failed run_id=%s", rid)
 
 
+# ── 僵尸 active run 回收（bg_trigger 第一道锁的自愈）──────────────────────────
+# 背景（2026-08-23 实测事故）：logs/bg_trigger.log 里同一个 run_id 连续 10 分钟
+# SKIP(active run)，微信监听事件全被挡在门外，只能等用户主动发消息才被顺带 drain。
+#
+# 成因在 KernelChatV2Run.is_active()：`done=False` 且 `worker_task is None` 时它返回 True
+# （注释写的是「任务尚未挂上（构造窗口）按活跃处理」）。这个窗口本意是几毫秒，但只要有
+# 一条路径让 run 进了 RunPool 却没挂上驱动任务，它就**永久**是「活跃」的，把这道锁焊死。
+#
+# 判定僵尸要两个条件同时成立，缺一不可——**绝不能误杀正在干活的长任务**：
+#   A. worker_task is None —— 本进程没有驱动它。真正在跑的 run 一定有驱动任务；
+#      任务已结束的情况 is_active() 自己就返回 False 了，走不到这里。
+#   B. 输出停滞 —— run 的 SSE buffer 长度在 _BG_RUN_STALL_SEC 内一个字节都没涨。
+#      正常长任务会持续吐 token / 工具事件，buffer 一直在长，永远不会被判僵尸。
+# 首次见到只记基线、不下结论，必须观察到「隔了这么久还是没动」才动手。
+_BG_RUN_STALL_SEC = 180.0
+_BG_RUN_PROGRESS: Dict[str, tuple] = {}  # run_id → (buffer_len, 该长度首次出现的时刻)
+_BG_RUN_PROGRESS_CAP = 256
+
+
+def _bg_run_output_stalled(run_id: str) -> bool:
+    """run 的输出是不是已经停滞够久了（读不到长度时一律返回 False，不瞎判）。"""
+    if _chatv2_store is None or not run_id:
+        return False
+    try:
+        cur = int(_chatv2_store.buffer_len(run_id))
+    except Exception:
+        return False
+    now = time.time()
+    prev = _BG_RUN_PROGRESS.get(run_id)
+    if prev is None or prev[0] != cur:
+        # 第一次见到，或长度变了（说明还在产出）→ 重置基线，本次不判僵尸
+        if len(_BG_RUN_PROGRESS) >= _BG_RUN_PROGRESS_CAP:
+            _BG_RUN_PROGRESS.clear()  # 简单封顶：这张表只是启发式采样，清空无副作用
+        _BG_RUN_PROGRESS[run_id] = (cur, now)
+        return False
+    return (now - prev[1]) >= _BG_RUN_STALL_SEC
+
+
+async def _bg_reap_zombie_active_run(
+    user_id: str, conversation_id: str, run_id: str, run: Any
+) -> bool:
+    """active 标记指向的 run 是僵尸吗？是就地回收并返回 True（调用方可继续唤醒）。
+
+    回收动作与 _chat_v2_sanitize_conversation_payload 里那套「补刀 finish + 清 active 锁」
+    完全一致——同一个自愈手法，只是那边由前端 GET 会话触发，这边由后台事件触发。
+    """
+    if getattr(run, 'worker_task', None) is not None:
+        return False  # 有驱动任务 = 真在跑（任务已死的情况 is_active 已经返回 False）
+    if not _bg_run_output_stalled(run_id):
+        return False  # 还在产出，或刚记下基线——再等等
+    _bg_trigger_log.warning(
+        "REAP(僵尸 active run：无驱动任务且输出停滞 %.0fs) conv=%s run=%s",
+        _BG_RUN_STALL_SEC, conversation_id, run_id,
+    )
+    try:
+        if not run.done:
+            await run.finish()
+        runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "回收僵尸 active run 失败 conv=%s run_id=%s", conversation_id, run_id
+        )
+        return False
+    _BG_RUN_PROGRESS.pop(run_id, None)
+    return True
+
 async def _maybe_spawn_background_run_for_task(
     user_id: str,
     conversation_id: str,
@@ -2954,10 +3020,15 @@ async def _maybe_spawn_background_run_for_task(
         if active_rid:
             run = await _chat_v2_get_run(user_id, conversation_id, active_rid)
             if run is not None and await run.is_active():
-                _bg_trigger_log.info(
-                    "SKIP(active run, 交给穿插) conv=%s run=%s", conversation_id, active_rid
-                )
-                return
+                # 先辨一下这个「活跃」是不是僵尸（无驱动任务 + 输出长期停滞）。
+                # 是僵尸就地回收后继续唤醒；不是就照旧让路给穿插。
+                if not await _bg_reap_zombie_active_run(
+                    user_id, conversation_id, active_rid, run
+                ):
+                    _bg_trigger_log.info(
+                        "SKIP(active run, 交给穿插) conv=%s run=%s", conversation_id, active_rid
+                    )
+                    return
         # B 挂起态：对话有待用户确认的挂起交互时，**别自主起 background_trigger run**——会和挂起/
         # 续起 run 并发抢 messages 落库（导致悬空 tool_call / 丢消息，正是重并发场景下的根因）。
         # 后台任务事件留在队列，等用户确认后由续起 run 续跑时的 drain 处理，不丢。
@@ -3096,16 +3167,33 @@ def _get_live_pending_user_interaction(
 
 
 
-# 资源节点事件上行（Phase 2.2）接线：events 模块不反向依赖 server，靠这两个注入拿到
-# 「入队」与「唤醒对话」的能力——和 executor 的 task_finished 走的是同一条链路。
+# 资源节点事件上行（Phase 2.2）接线：events 模块不反向依赖 server，靠这三个注入拿到
+# 「入队」「唤醒对话」「取加密对话密钥 blob」的能力——和 executor 的 task_finished 同一条链路。
+#
+# **三个 setter 各自独立 try**：曾经写成一个 try 包三行，结果第三行的 NameError 让前两个
+# 看似成功、第三个静默为 None，微信事件从此只入队不唤醒（加密对话撞 k_conv_wire 那道锁），
+# 排查了很久。一个失败不该连累另外两个，更不该只留一条笼统的 warning。
+_rn_events = None
 try:
     from resource_node_system import events as _rn_events
-
-    _rn_events.set_task_event_pusher(push_pending_task_event)
-    _rn_events.set_background_run_spawner(_maybe_spawn_background_run_for_task)
-    _rn_events.set_key_blob_provider(_bg_task_key_blobs)
 except Exception as _e:  # noqa: BLE001
-    logging.getLogger(__name__).warning("resource-node events 接线失败: %s", _e)
+    logging.getLogger(__name__).warning("resource-node events 模块导入失败（微信监听将完全不可用）: %s", _e)
+
+if _rn_events is not None:
+    try:
+        _rn_events.set_task_event_pusher(push_pending_task_event)
+    except Exception as _e:  # noqa: BLE001
+        logging.getLogger(__name__).warning("resource-node 接线失败[task_event_pusher]（事件无法入队）: %s", _e)
+    try:
+        _rn_events.set_background_run_spawner(_maybe_spawn_background_run_for_task)
+    except Exception as _e:  # noqa: BLE001
+        logging.getLogger(__name__).warning("resource-node 接线失败[background_run_spawner]（事件不会唤醒对话）: %s", _e)
+    try:
+        # **惰性求值**：_bg_task_key_blobs 定义在本文件更靠后的位置（模块自上而下执行，
+        # 此刻它还不存在）。lambda 体在真正调用时才查名字，那时模块已加载完毕。
+        _rn_events.set_key_blob_provider(lambda u, c: _bg_task_key_blobs(u, c))
+    except Exception as _e:  # noqa: BLE001
+        logging.getLogger(__name__).warning("resource-node 接线失败[key_blob_provider]（加密对话重连后不会被唤醒）: %s", _e)
 
 
 async def _spawn_user_interaction_resume_run(
