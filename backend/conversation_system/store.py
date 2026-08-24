@@ -1258,6 +1258,75 @@ def list_subagent_sessions(
     return out[: max(1, int(limit or 50))]
 
 
+# ── 加密 flops 子对话的「未升级」反向索引（S9 删父自愈）──────────────────────────
+# 加密 child 的 K_conv 存在父对话 meta 的加密 map 里；父删 → 那把 key 永久丢失。
+# 客户端首次访问 child 时会「升级 direct」（用 K_user 重包 child 自己的 k_conv_blob，独立于父）。
+# 这里维护一个**明文** SET：父 → 尚未升级的加密 child id（只是 id，不敏感）。删父时据此拦截/级联，
+# 堵住「从没被打开过、来不及升级」的 child 变孤儿。升级成功 / child 删除时 SREM。
+def subagent_children_index_key(user_id: str, parent_conversation_id: str) -> str:
+    return f"subagent_enc_children:{user_id}:{parent_conversation_id}"
+
+
+def add_encrypted_child_of_parent(r: Any, user_id: str, parent_id: str, child_id: str) -> None:
+    if r is None or not user_id or not parent_id or not child_id:
+        return
+    try:
+        r.sadd(subagent_children_index_key(user_id, parent_id), child_id)
+    except Exception:
+        pass
+
+
+def remove_encrypted_child_of_parent(r: Any, user_id: str, parent_id: str, child_id: str) -> None:
+    if r is None or not user_id or not parent_id or not child_id:
+        return
+    try:
+        r.srem(subagent_children_index_key(user_id, parent_id), child_id)
+    except Exception:
+        pass
+
+
+def list_unupgraded_encrypted_children(r: Any, user_id: str, parent_id: str) -> List[str]:
+    """列出父对话名下**尚未升级 direct** 的加密 child id（删父护栏用）。
+
+    以索引为候选，再逐个校验 child 仍存在且仍是「parent_meta 且无 k_conv_blob」——升级后 child 会
+    带上 k_conv_blob（此时视为已独立，索引本应 SREM，这里再核一遍防漏），已删的 child 顺手清索引。
+    """
+    if r is None or not user_id or not parent_id:
+        return []
+    try:
+        members = r.smembers(subagent_children_index_key(user_id, parent_id)) or []
+    except Exception:
+        return []
+    out: List[str] = []
+    stale: List[str] = []
+    for m in members:
+        cid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+        if not cid:
+            continue
+        try:
+            raw = r.get(conversation_meta_key(user_id, cid))
+        except Exception:
+            raw = None
+        if not raw:
+            stale.append(cid)  # child 已删
+            continue
+        try:
+            cm = json.loads(_decode_redis(raw) or "{}")
+        except json.JSONDecodeError:
+            cm = {}
+        # 已升级（有 k_conv_blob）或不再是 parent_meta → 不再依赖父，从索引剔除
+        if not isinstance(cm, dict) or cm.get("k_conv_blob") or cm.get("k_conv_source") != "parent_meta":
+            stale.append(cid)
+            continue
+        out.append(cid)
+    if stale:
+        try:
+            r.srem(subagent_children_index_key(user_id, parent_id), *stale)
+        except Exception:
+            pass
+    return out
+
+
 # ── 异步 CLI subagent 的 task_id → 关联记录（S3B）─────────────────────────────────
 # CLI 型（claude/cursor）异步 spawn 时，执行端把 CLI 进程交给 bg_task_registry 托管，完成时
 # 发 task_finished(task_id)。track（notify/none）是服务端概念，执行端不知道；故服务端在 spawn

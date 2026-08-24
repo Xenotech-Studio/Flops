@@ -180,3 +180,45 @@ S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 
   - 零知识:child_K_conv 只在**父对话加密字段**(父 K_conv 保护)→ 服务器 at-rest 解不开;透明窗口=spawn 时刻 + child run 期间,与普通加密对话同档。
   - 验证:py_compile 全绿、3 服务器热加载 200;服务端 crypto 全链路单测 PASS(transport wrap/unwrap 往返、加密 map 存父/取回、客户端链路模拟 spawner_K_conv→map→child_K_conv→解 title/首条、隔离性、patch 存 sentinel);客户端 3 端语法校验通过(Web/Desktop node --check ESM、Mobile esbuild TS)。**未做**:真加密对话端到端 live(需 build 三端 + host 接 getParentConvData)、安全评审、删父自愈(升级 direct)。
 - **S10 授权解密桥**:仅设计(见上 S10 节),未实现。
+- **S9 删父自愈 完成(2026-08-24)**:两层。①主自愈=客户端「升级 direct」:child 首次被解出后,客户端用 K_user 重包 `k_conv_blob=AES-GCM(child_K_conv,K_user)` POST `/api/conversations/{id}/upgrade_encrypted_kconv` → 服务端存 blob + 翻 `k_conv_source=direct` + 清 `k_conv_parent` + 从父索引 SREM;此后 child 独立、父删不影响。②兜底=删父护栏:`store.py` 加明文反向索引 `subagent_enc_children:{u}:{parent}`(spawn SADD、升级/删 SREM),`list_unupgraded_encrypted_children` 惰性核验(已升级/已删自清);`delete_conversation` 加 `request` 参 + 护栏:有未升级加密 child 且非 `?cascade=true` → 409 列表拦截,cascade → 级联删;删父/删子都清索引。改动:`store.py`(索引 3 helper)、`server.py`(upgrade 端点 + 删护栏 + spawn SADD)、三端(`conv.js`/`srp.ts` 加 `wrapKConvBlobForUser`、`incoming.js` 加 `onUpgradeChildKConv` 回调触发升级、Mobile `api.ts` 直接 POST 升级)。**host 待接**:Web/Desktop 需把 `onUpgradeChildKConv(convId,blobB64)` 接到「POST upgrade 端点」(Mobile 已内建)。验证:服务端索引/护栏 4 例单测 PASS、py_compile+3 服务器 200;三端语法校验通过。
+- **S9 安全评审 完成(2026-08-24)**:见下「## S9 安全评审报告」小节。
+
+## S9 安全评审报告
+
+对象:加密 flops 子对话全链路(spawn 服务端 + child_K_conv 存父 meta 加密字段 + 三端客户端解密 + keystash 唤醒 + 删父自愈)。
+
+### 1. 威胁模型对齐(docs/ENCRYPTION.md 分级)
+- T1 拖库 Redis：child 消息/标题=密文(child_K_conv),child_K_conv 只在**父 meta 加密字段**(父 K_conv 加密),父 K_conv 又是 `AES-GCM(·,K_user)`——**纯拖库解不开**(缺 K_user)。✅ 与普通加密对话同级。
+- T2 攻破运行进程：spawn 时刻 + child run 期间进程内存短暂持 child_K_conv(与任何加密对话跑时同档);keystash 里父 K_conv 驻留至 child 完成(≤1h)。属既有威胁模型 #6，未扩大边界。
+- T3/T4(steven.key / transport.priv)：child_K_conv **从不**用 transport.pub 落库(只有 wire 传输态用一次即弃),故 transport.priv 泄露只危及「截获的 wire 历史里的 child_K_conv」,与普通对话同。steven.key 全恢复不受影响。
+
+### 2. 密钥生命周期(child_K_conv)
+- 生成：`secrets.token_bytes(32)`(spawn,服务端进程内)。
+- 存储(at-rest)：**唯一持久副本** = 父 meta `subagent_children_ciphertext = AES-GCM(map, 父K_conv)`(升级后新增一份 `AES-GCM(child_K_conv, K_user)` 独立 blob)。绝不明文落库。
+- 使用：驱动 child run 经 transport wire → contextvar → run 结束 `clear_active_kconv`;get_session/continue 经父 map 现解现用。
+- 销毁：run 结束清 contextvar;keystash `take` 消费即删;升级后父副本失去意义(可留 stale,不泄漏);child 删除 → 副本随父 map 项失效。
+
+### 3. at-rest / 传输保护
+- at-rest：child 消息 content_ciphertext、标题 title_ciphertext、首条 content_ciphertext、child_K_conv(父 map)全密文;明文只有路由字段 `encrypted/k_conv_source/k_conv_parent`(不敏感)。
+- 传输：driving wire=RSA-OAEP(transport.pub),HTTPS 之上再一层;SSE chunk 走既有 sse_crypto。
+- **关键防泄漏**:加密 child 的 `subagent_done` 事件**不带明文 summary/title**(否则会落进 spawner 的明文 `pending_task_events` 队列);注册表 prompt_preview/title 加密时留空。
+
+### 4. 零知识评估(逐环节)
+- 服务端**永不持有 K_user**;child_K_conv 的持久态需父 K_conv←K_user 才能解 → 服务端 at-rest 无法自解 child。✅ ZK 保持。
+- 唯一「服务端短暂明文持钥」窗口=spawn+run 期间(生成/驱动),与所有加密对话跑时一致,非新增暴露面。
+- 升级 direct 由**客户端**用 K_user 重包,服务端只收 opaque blob(同 create/fork 信任模型)。
+
+### 5. 边界场景
+- **删父**:未升级 child → 护栏 409 拦截(或 cascade);已升级 child(direct)→ 不受影响。✅ 无静默孤儿。
+- **换设备**:K_user 跨设备一致(KDK 确定派生)→ 新设备照样 K_user→父K_conv→map→child_K_conv。✅
+- **多端并发**:child key 写父 map 是「读改写」,发生在**单个 spawner run 内**(工具调用串行,单会话单活跃 run)→ 无并发写竞争。升级端点幂等(已 direct 直接 ok)。
+- **非加密 spawner**:降级为非加密 child(不产生"以为加密其实明文"的错觉;明文 child 内容本就无 ZK 承诺)。
+- **递归**:child 若再 spawn 加密孙对话 → 2 层父链;客户端预缓存是单层解(每层各自 map),孙依赖 child、child 依赖父;删中间层同样受护栏保护。
+
+### 6. 风险项 + 建议
+- R1(低)：`subagent_children` map 读改写非原子——单会话单 run 已规避,但若未来放开并发 spawn 需加锁/用 per-child 独立字段。
+- R2(低）：升级 blob 客户端可发垃圾 → 只砸自己该 child(自 DoS),与现有 create/fork 同风险,可接受;可选加"服务端存前 nonce 长度校验"。
+- R3(中）：未升级 child 在被打开前始终依赖父;若父删走 cascade,child 数据一并丢——UX 上删父对话框应显式列出「N 个子对话将一并删除」。**建议前端接护栏 409 时给二次确认**。
+- R4(低）：keystash 父 K_conv 驻留 ≤1h,child 跑超 1h → 唤醒降级为"入队待下次"(不丢)。可接受。
+- R5(信息）：加密 child 会出现在会话列表(标题密文,客户端解);若用户不希望子对话可见,属产品决策,非安全问题。
+- **总评**:S9 未削弱既有零知识模型,新增暴露面均落在既有威胁边界内;主要待办是**前端接线**(getParentConvData / onUpgradeChildKConv / 护栏确认)与**真机端到端 + 一次人工 crypto 复核**后再对外启用。

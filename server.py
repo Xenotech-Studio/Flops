@@ -357,6 +357,10 @@ from conversation_system.store import (
     set_subagent_task_assoc,
     get_subagent_task_assoc,
     del_subagent_task_assoc,
+    add_encrypted_child_of_parent,
+    remove_encrypted_child_of_parent,
+    list_unupgraded_encrypted_children,
+    subagent_children_index_key,
 )
 from llm_system.cowriter_layout import (
     BUCKETLESS_MODES,
@@ -3659,6 +3663,8 @@ async def _spawn_flops_subagent(
             user_id, spawner_conversation_id, _spawner_kconv, child_cid, _child_kconv
         ):
             log.warning("[flops-subagent] 存 child_K_conv 到父 meta 失败，child 将无法被客户端解密 child=%s", child_cid)
+        # 删父自愈：登记「父 → 未升级加密 child」反向索引（明文 id）。客户端升级 direct 后 SREM。
+        add_encrypted_child_of_parent(redis_client_user, user_id, spawner_conversation_id, child_cid)
 
     # 首条委托作为真实用户消息进待发队列。加密 child → content_ciphertext（child_K_conv 加密）；
     # 非加密 child → 明文 content。起 run 时 arrival=trigger 消费（加密时 _pop_send_queue_head_as_trigger
@@ -13684,9 +13690,60 @@ async def chat_stream(
                 pass
         raise
 
+@app.post("/api/conversations/{conversation_id}/upgrade_encrypted_kconv")
+async def upgrade_encrypted_child_kconv(
+    conversation_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """S9 删父自愈：把一个「加密 flops 子对话」从「密钥存父 meta（parent_meta）」升级为
+    独立 direct 加密对话。客户端首次成功解出 child_K_conv 后，用**自己的 K_user** 重包
+    k_conv_blob = AES-GCM(child_K_conv, K_user) 上送；服务端只存 opaque blob（零知识不破），
+    并翻 k_conv_source=direct、从父的「未升级」反向索引 SREM。此后删父不再影响该 child。
+
+    仅对 encrypted + k_conv_source=parent_meta 的自有对话生效；幂等（已 direct 直接 ok）。
+    """
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user or not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    blob = (body.get("k_conv_blob") or "").strip() if isinstance(body, dict) else ""
+    if not blob:
+        raise HTTPException(status_code=400, detail="k_conv_blob required")
+    try:
+        meta = json.loads(redis_client_user.get(key))
+        if not isinstance(meta, dict):
+            meta = {}
+    except Exception:
+        meta = {}
+    if not bool(meta.get("encrypted")):
+        raise HTTPException(status_code=400, detail="not an encrypted conversation")
+    parent_id = str(meta.get("k_conv_parent") or "").strip()
+    if meta.get("k_conv_source") != "parent_meta":
+        # 已是 direct / 非本方案 → 幂等成功
+        return {"ok": True, "already_direct": True}
+    # 落 k_conv_blob + 翻 direct（清 parent_meta 路由字段，child 从此自包含）
+    patch_conversation_root_meta(
+        redis_client_user, key,
+        patch={"k_conv_blob": blob, "k_conv_source": "direct"},
+        remove_fields=["k_conv_parent"],
+    )
+    # 从父的「未升级加密 child」索引里剔除（父删护栏不再拦它）
+    if parent_id:
+        remove_encrypted_child_of_parent(redis_client_user, user_id, parent_id, conversation_id)
+    logging.getLogger(__name__).info(
+        "[flops-subagent] child=%s 已升级 direct（脱离父 %s 依赖）", conversation_id, parent_id
+    )
+    return {"ok": True, "upgraded": True}
+
+
 @app.delete("/api/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ):
@@ -13694,6 +13751,46 @@ async def delete_conversation(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # S9 删父护栏：若本对话是某些加密 flops 子对话的「密钥托管父」且这些 child 尚未升级 direct，
+    # 直接删父会让它们的 child_K_conv 永久丢失（存在父 meta 加密 map 里）。默认拦截（409 + 列表），
+    # 除非 ?cascade=true（连同这些 child 一起删）。已升级 direct 的 child 不受影响、不在此列。
+    _unupgraded = list_unupgraded_encrypted_children(redis_client_user, user_id, conversation_id)
+    _cascade = str(request.query_params.get("cascade") or "").strip().lower() in ("1", "true", "yes")
+    if _unupgraded and not _cascade:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "encrypted_children_depend_on_this",
+                "message": (
+                    f"此对话托管着 {len(_unupgraded)} 个加密子对话的密钥；直接删除会让它们永久无法解密。"
+                    "请先在客户端打开这些子对话（会自动升级为独立加密），或用 cascade=true 连同它们一起删除。"
+                ),
+                "children": _unupgraded,
+            },
+        )
+    if _unupgraded and _cascade:
+        from conversation_system.store import delete_conversation_completely as _delc
+        for _cid in _unupgraded:
+            try:
+                _ck = f"conversation:{user_id}:{_cid}"
+                _delc(redis_client_user, _ck)
+                redis_client_user.srem(f"conversations:{user_id}", _cid)
+            except Exception:
+                logging.getLogger(__name__).warning("cascade delete child failed cid=%s", _cid)
+    # 清掉本对话作为父的「未升级 child」索引 key（无论是否级联）
+    try:
+        redis_client_user.delete(subagent_children_index_key(user_id, conversation_id))
+    except Exception:
+        pass
+    # 若本对话本身是某父的加密 child，从父索引里摘掉自己
+    try:
+        _selfmeta = json.loads(redis_client_user.get(key) or "{}")
+        _pp = str(_selfmeta.get("k_conv_parent") or "").strip() if isinstance(_selfmeta, dict) else ""
+        if _pp:
+            remove_encrypted_child_of_parent(redis_client_user, user_id, _pp, conversation_id)
+    except Exception:
+        pass
 
     # 在删除前读出 flowtask_project_id / folder_id，便于同步清理反向索引
     prev_ftpid: Optional[str] = None
