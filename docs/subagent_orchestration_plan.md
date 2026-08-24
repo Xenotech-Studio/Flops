@@ -107,6 +107,48 @@ S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 
 4. **flops+sync 阻塞**:已决定 flops 暂不支持 sync,规避。
 5. **回滚**:每步独立提交;S1 schema 是总开关;执行端单独发版。
 
+## S9:加密 flops 子对话(child_K_conv 存父 meta 加密字段)
+
+### 设计(用户拍板方向)
+- **不用嵌套 blob**。spawn 加密 child 时服务器生成随机 `child_K_conv`,把它**存进 spawner 对话 meta 的加密白名单字段**(受 spawner K_conv 保护 → 服务器 at-rest 解不开 → 零知识保住;客户端解父对话时顺带解出)。
+- 多子:spawner meta 存一个加密字段 `subagent_children`(JSON map `{child_id: b64(child_K_conv)}`),用 spawner K_conv 加密(手动 aes_gcm,读改写)。
+- child meta 明文路由字段:`encrypted=true` + `k_conv_source="parent_meta"` + `k_conv_parent=<spawner_id>`;**无 k_conv_blob**。标题存 `title_ciphertext`(child_K_conv 加密),首条委托存 `content_ciphertext`,均服务端用 child_K_conv 直接 aes_gcm 造。
+- child run 驱动:服务端自持 child_K_conv → `encrypt_with_transport_pub` 包成 wire 传给 `_spawn_send_queue_drain_run`(既有 wire 解包路径)。
+- **降级策略**:spawner **非加密** → child 也**非加密**(非加密父 meta 存 key = 无保护,无意义)。加密只在加密 spawner 下生效;非加密路径零回归。
+- get_session / continue:在 spawner 活跃 run 内被调 → 有 ambient spawner K_conv → 解 spawner meta 的 map 取 child_K_conv → 解 child 消息 / 驱动续跑。
+- **加密 child 的 subagent_done 不带 summary**(避免把 child 明文摘要塞进 spawner 的明文 pending_task_events 队列泄漏);notify 文案改「已完成,用 subagent_get_session 查看」。
+
+### 服务端实现清单
+| # | 文件·函数 | 改什么 |
+|---|---|---|
+| S9.1 | `flops_agent/crypto/transport.py` | 加 `encrypt_with_transport_pub(bytes)->bytes`(RSA-OAEP-SHA256 公钥包,与 decrypt 对称) |
+| S9.2 | `server.py` 新增 helper | `_wrap_kconv_wire(kconv)->b64`;`_read_spawner_child_kconv(uid,spawner,child)`;`_store_child_kconv_in_spawner(uid,spawner,child,kconv)`(读改写加密 map) |
+| S9.3 | `server.py` `_spawn_flops_subagent` | 检测 ambient spawner K_conv → 加密 child 路径:生成 child_K_conv、child meta 密文化、存父 map、首条 content_ciphertext、wire 驱动;否则原非加密路径 |
+| S9.4 | `server.py` `_execute_flops_subagent` continue/get_session | 加密 child:取 child_K_conv(父 map)→ 续跑 wire / 解 child 尾条 |
+| S9.5 | `server.py` `_flops_subagent_finalize` | 加密 child:summary 留空、notify 文案改;非加密不变 |
+
+### 客户端实现清单(Web/Desktop 同款文件、Mobile 待定位)
+| # | 文件·函数 | 改什么 |
+|---|---|---|
+| S9.6 | `flops-chat-ui/crypto/incoming.js` `decryptIncomingConvIfNeeded` | `k_conv_source==='parent_meta'` 分支:取父对话 K_conv(经 options.getParentKConv(parentId) 或递归)→ 从父 meta 解出的 `subagent_children[convId]` → base64 → child_K_conv → 缓存 |
+| S9.7 | `flops-chat-ui/crypto/conv.js` | 加密 meta 字段解密白名单加 `subagent_children`(父对话打开时解出 map);导出按需 helper |
+| S9.8 | host(Chat.jsx 等) | 提供 `getParentKConv` lookup(拿父 conv 的 k_conv_blob 用 K_user 解);build |
+
+与嵌套 blob 方案的改动量差异:**基本相同**(客户端都要「按父对话取 key」);差别是 key 存放处(父 meta 字段 vs child blob),父 meta 方案复用 title 加密先例、child 无新 blob 格式。
+
+### 零知识/安全评审要点
+- child_K_conv 在 spawner meta 的**加密字段**(spawner K_conv 保护)→ Redis 脱库 / 进程非活跃时服务器解不开;透明窗口(spawn 时刻 + child run 期间服务器短暂持 child_K_conv)与普通加密对话跑时同档。✅ ZK 保住。
+- **删父对话依赖**:父删 → child_K_conv 丢 → child 永久解不开。策略候选:①禁删有加密子的父;②客户端首次访问 child 时用 K_user 直接重包一份独立 `k_conv_blob`「升级 direct」切断依赖(自愈,推荐但排后)。当前先禁删/警告。
+- 加密 child 的 subagent_done 不带 summary(见上),避免明文泄漏。
+- 门禁:仅加密 spawner 触发;非加密全路径不变(零回归)。
+
+## S10:授权解密桥(agent 访问非本对话 sub agent 数据)——设计概要(先设计不实现)
+- **场景**:某对话 A 的 agent 想读一个不归属它的 sub agent 对话 D 的内容(D 的 key 不在 A 可达的密钥链上)。
+- **形态**:新工具 `request_conversation_access(target_conversation_id, reason)` → 服务端发一条**授权请求事件**(inbox SSE `conversation_access_request`)给用户在线客户端 → 客户端弹窗「Agent 想读对话 D 用于 X,是否授权」→ 用户点同意 → 客户端用 K_user 解出 D 的 K_conv、把 D 的所需数据(或 D 的 K_conv 经 transport.pub 包成 wire)回传服务端 → 服务端把数据交给 A 的 agent,agent「酌情存入」自己对话 meta(如 A 的加密字段)供后续复用。
+- **加密上下文**:回传走 transport wire(D 的 K_conv 一次性)或直接回传解好的明文片段(HTTPS+短 TTL);A 存入自己 meta 时用 A 的 K_conv 加密。
+- **安全边界**:①每次授权针对具体 target + reason,默认**一次性**;②可选「持续授权」写一条 grant 记录(A→D,可撤销);③撤销 = 删 grant + A 已存入的副本由 A 自行 GC。④审计:授权请求/同意入 log。
+- **依赖**:客户端弹窗 UI + 一个回传端点;排在 S9 之后(S10)。
+
 ## 进展记录
 - **S1 完成(2026-08-24)**:`tool_defs.py` subagent_start 加 `track`(required)+ agent_type 加 `flops`,其余三工具 enum 同步;`tool_routing.py` 加 `SUBAGENT_TYPES["flops"]`(requires_executor=False/server_side/tracks=(notify,none))+ `validate_subagent_track`(按 kind 校验)+ `SUBAGENT_TRACKS`;`server.py` `_execute_via_executor` 顶部接入 track 校验 + flops 分流到 `_execute_flops_subagent`(当前为桩);`subagent/meta.py` 文案更新。验收:8 例 track 校验全 PASS(缺 track/flops+sync/非法值均被拒)。
 - **S2 完成(2026-08-24)**:`store.py` 加统一会话注册表 `upsert_/get_/list_subagent_sessions` + key `subagent_session:{u}:{sid}` + 索引 `subagent_sessions:{u}`(30d TTL);`server.py` CLI 型 start/continue 成功后旁写新表,`_subagent_session_device` 读优先新表回退旧键。验收:内存 redis 桩 CRUD/浅合并/按 kind·status·running·spawner 过滤全 PASS。
@@ -132,3 +174,9 @@ S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 
 - **S3B 三个对齐点执行端已就绪**:①异步返回必带 `task_id`(+ 尽量带 `session_id`,拿不到时回 `session_id_pending:true`);②`task_finished` 带 `conversation_id`(=spawner,经 `_conversation_id` 私字段从 task 上下文透传)+ 既有 `k_conv_wire`(registry 的 wire_provider 原样复用,加密对话免 keystash);③`session_id` 随 `task_started` 带回(拿到即重发)。**服务端仍待做**:`_subagent_translate_to_executor` 的 passthrough 加 `background = track!="sync"`(需先查 `executor.subagent.background` 能力)、subagent_start 异步返回处理、task_finished 按 track 决定推不推 spawner。
 - **S8 完成(2026-08-24)**:前端两处。①**track 标注**——`flops-chat-ui/ToolBlock/registry.js` 抽 `subagentArgs()`,把 `arguments.track` 作为 prop 传给卡片(并给 SUBAGENT_LABELS/SubagentMetaCard 补 `flops` 标签);`cards/CursorAgentCard.jsx` 新增 `TRACK_BADGE` 三档头部徽章(同步 / 异步·通知 / 异步·不追踪,悬停给全解释),异步档返回无正文时不再显示"暂无输出"而是渲染 `result.note`(`.cursor-agent-reply-async`),session_id 未到时会话徽章退化成「后台任务:<tid8>」。②**子 agent 完成 isMeta 卡**——`src/components/TaskEventCard.jsx` 加 `kind==="subagent_done"` 分支:标题「子 agent 完成 · <Flops 对话|Claude Code|Cursor>」(按 `subagent_kind`),desc=它接的活(`title`/`prompt_preview`),右侧摘要=会话短号+耗时,展开区字段组(子 agent/session_id/task_id/模型/cwd/log/device_id/完成时间)+「它的结论」块(`summary` 或 CLI 的 `result_text`)+ 指引(`subagent_get_session`/`subagent_continue`);`agent_ok===false` 计入 failed;有结论时不再摆原始 stream-json 的 log 尾部。CSS 加 `.cursor-agent-track-badge`(chat-ui.css)与 `.task-event-conclusion`(app.css / Chat.css)——扁平、灰蓝白黑、无渐变发光,深色态同步。**FlopsWeb 同构部分同改**:`FlopsWeb/src/components/TaskEventCard.jsx`(该文件与 Desktop 版并非逐字相同,Web 侧多一套 browser_wait 分支,已按其结构分别插入)+ `FlopsWeb/src/pages/Chat.css`;`flops-chat-ui` 是同一个子模块(两处 checkout 同为 6e819b9),**只在 FlopsDesktop/src/flops-chat-ui 改了一份**,一次子模块提交 + 两个上层指针 bump 即覆盖两端。
 - **S8 验收**:FlopsDesktop `yarn install` 后 `webpack --mode development` **compiled successfully**(66s,零 error/warning);5 个改动的 JSX/JS 文件经 @babel/preset-react 单独解析全 OK。真实视觉效果留给用户 dev 看。
+- **S9 服务端完成 + 三端客户端已改(2026-08-24)**:加密 flops 子对话(child_K_conv 存父 meta 加密字段,不用嵌套 blob)。
+  - 服务端:`flops_agent/crypto/transport.py` 加 `encrypt_with_transport_pub`(+ data_crypto shim / __all__);`server.py` 加 helper `_wrap_kconv_wire` / `_enc_field_ct` / `_dec_field_ct` / `_read_spawner_children_map` / `_store_child_kconv_in_spawner` / `_read_spawner_child_kconv` / `_get_encrypted_child_kconv`;`_spawn_flops_subagent` 加密 child 路径(随机 child_K_conv、meta 明文路由字段 encrypted+k_conv_source=parent_meta+k_conv_parent、title_ciphertext、存父加密 map `subagent_children`、首条 content_ciphertext、`_wrap_kconv_wire` 驱动;**降级**:非加密 spawner→非加密 child);continue/get_session 从父 map 取 child_K_conv(ambient 父 K_conv)密文化续跑/解末条;finalize 加密 child 略去明文 summary/title;注册表 prompt_preview/title 加密时留空(防 Redis at-rest 泄漏);S7 formatter 加 encrypted 提示分支。
+  - 客户端(3 端):Web/Desktop `flops-chat-ui/crypto/conv.js` 加 `decryptSubagentChildrenIntoCache`、`crypto/incoming.js` 加 `getParentConvData` 选项 + `k_conv_source==='parent_meta'` 分支 + 解父时预缓存子 key(Web↔Desktop 两文件同步 identical);Mobile `lib/srp.ts` 加同名函数、`api.ts` 解密条件放宽为「有 k_conv_blob 或缓存命中」+ 解父预缓存。**host 待接**:提供 `getParentConvData(parentId)` lookup(Chat.jsx 等)+ 处理新 lockedReason `need_parent`。
+  - 零知识:child_K_conv 只在**父对话加密字段**(父 K_conv 保护)→ 服务器 at-rest 解不开;透明窗口=spawn 时刻 + child run 期间,与普通加密对话同档。
+  - 验证:py_compile 全绿、3 服务器热加载 200;服务端 crypto 全链路单测 PASS(transport wrap/unwrap 往返、加密 map 存父/取回、客户端链路模拟 spawner_K_conv→map→child_K_conv→解 title/首条、隔离性、patch 存 sentinel);客户端 3 端语法校验通过(Web/Desktop node --check ESM、Mobile esbuild TS)。**未做**:真加密对话端到端 live(需 build 三端 + host 接 getParentConvData)、安全评审、删父自愈(升级 direct)。
+- **S10 授权解密桥**:仅设计(见上 S10 节),未实现。
