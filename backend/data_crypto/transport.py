@@ -10,6 +10,7 @@ from flops_agent.crypto.transport import (  # noqa: F401
     ENV_VAR,
     TransportError,
     decrypt_with_transport_priv,
+    encrypt_with_transport_pub,
     public_key_pem,
     reset_transport_cache,
 )

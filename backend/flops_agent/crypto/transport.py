@@ -89,6 +89,31 @@ def decrypt_with_transport_priv(ciphertext: bytes) -> bytes:
     return plaintext
 
 
+def encrypt_with_transport_pub(plaintext: bytes) -> bytes:
+    """RSA-OAEP-SHA256 用 transport 公钥包一个 key（与 decrypt_with_transport_priv 对称）。
+
+    用途：服务端自主起 run（如 spawn 加密 flops 子对话时驱动 child run）需要把一把
+    服务端已持有的 K_conv 以 wire 形态喂进 self-call chat_stream —— 客户端不在场无法算 wire，
+    服务端用自己的 transport.pub 现算。解包仍走既有 decrypt_with_transport_priv。
+    注意：这不削弱零知识——服务端本就短暂持有该 K_conv（正要用它驱动 run），wire 只是传输形态。
+    """
+    if not isinstance(plaintext, (bytes, bytearray)):
+        raise TransportError("plaintext must be bytes")
+    priv = _load_private_key()
+    pub = priv.public_key()
+    try:
+        return pub.encrypt(
+            bytes(plaintext),
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None,
+            ),
+        )
+    except Exception as e:
+        raise TransportError(f"transport encrypt failed: {e}") from e
+
+
 def reset_transport_cache() -> None:
     """key 轮换时调用（生成新 keypair 后重启进程或显式 reset）。"""
     _load_private_key.cache_clear()
@@ -98,6 +123,7 @@ def reset_transport_cache() -> None:
 __all__ = [
     "TransportError",
     "decrypt_with_transport_priv",
+    "encrypt_with_transport_pub",
     "public_key_pem",
     "reset_transport_cache",
 ]

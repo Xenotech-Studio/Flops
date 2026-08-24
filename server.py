@@ -345,6 +345,7 @@ from conversation_system.store import (
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
     patch_conversation_root_meta,
+    encrypted_meta_sentinel,
     apply_client_context_meta,
     apply_flowdoc_auth_meta,
     save_flowtask_folder,
@@ -1257,10 +1258,28 @@ async def _execute_flops_subagent(
         if rec is None or rec.get("kind") != "flops":
             return {"success": False, "error": f"未找到 flops 子 agent 会话 {child_cid}", "tool_name": function_name}
         now = datetime.now().isoformat()
-        push_send_queue_item(
-            redis_client_user, user_id, child_cid,
-            {"role": "user", "content": prompt, "metadata": {"timestamp": now, "subagent_delegation": True}},
-        )
+        # 加密 child：取 child_K_conv（父 meta map）→ 续接消息密文化 + wire 驱动
+        try:
+            _craw = redis_client_user.get(f"conversation:{user_id}:{child_cid}")
+            _child_meta = json.loads(_craw) if _craw else {}
+        except Exception:
+            _child_meta = {}
+        _child_enc = bool(_child_meta.get("encrypted"))
+        _child_wire = None
+        _item: Dict[str, Any] = {"role": "user", "metadata": {"timestamp": now, "subagent_delegation": True}}
+        if _child_enc:
+            _ck = _get_encrypted_child_kconv(user_id, child_cid, _child_meta)
+            if not _ck:
+                return {"success": False, "tool_name": function_name,
+                        "error": "该加密 flops 子对话的密钥只在其父对话内可解；请在父对话里对它 continue（跨对话读取属授权桥能力，尚未开放）。"}
+            try:
+                _item["content_ciphertext"] = _enc_field_ct(prompt, _ck)
+            except Exception:
+                _item["content"] = prompt
+            _child_wire = _wrap_kconv_wire(_ck)
+        else:
+            _item["content"] = prompt
+        push_send_queue_item(redis_client_user, user_id, child_cid, _item)
         try:
             upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "spawned"})
         except Exception:
@@ -1270,7 +1289,7 @@ async def _execute_flops_subagent(
 
         async def _kickoff_continue():
             try:
-                await _spawn_send_queue_drain_run(user_id, child_cid)
+                await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire)
             except Exception:
                 log.exception("[flops-subagent] continue kickoff 失败 child=%s", child_cid)
         asyncio.create_task(_kickoff_continue())
@@ -1312,17 +1331,30 @@ async def _execute_flops_subagent(
         except Exception:
             conv = None
         msgs = (conv or {}).get("messages") or []
-        last_assistant = ""
-        for m in reversed(msgs):
-            if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
-                last_assistant = _extract_text_from_message_content(m.get("content") or "")
-                if last_assistant:
-                    break
         try:
             _raw = redis_client_user.get(f"conversation:{user_id}:{child_cid}")
             _cm = json.loads(_raw) if _raw else {}
         except Exception:
             _cm = {}
+        # 加密 child：取 child_K_conv（父 meta map）就地解末条 assistant；取不到 → 提示走父对话/授权桥
+        _child_kconv_read = None
+        if bool(_cm.get("encrypted")):
+            _child_kconv_read = _get_encrypted_child_kconv(user_id, child_cid, _cm)
+        last_assistant = ""
+        for m in reversed(msgs):
+            if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
+                _mm = m
+                if _child_kconv_read is not None:
+                    try:
+                        from conversation_system.message_crypto import decrypt_message_for_use
+                        _mm = decrypt_message_for_use(m, _child_kconv_read)
+                    except Exception:
+                        _mm = m
+                last_assistant = _extract_text_from_message_content(_mm.get("content") or "")
+                if last_assistant:
+                    break
+        if not last_assistant and bool(_cm.get("encrypted")) and _child_kconv_read is None:
+            last_assistant = "（该加密 flops 子对话内容只在其父对话内可解；请在父对话里查看，或走授权桥。）"
         is_running = bool(str(_cm.get("active_chat_v2_run_id") or "").strip()) or rec.get("status") in ("spawned", "running", "awaiting_input")
         return {
             "success": True, "agent_type": "flops", "session_id": child_cid,
@@ -3398,6 +3430,114 @@ def _evict_spawner_keys_for_subagent(child_conversation_id: str) -> None:
         pass
 
 
+# ── S9：加密 flops 子对话 —— child_K_conv 存进 spawner meta 的加密字段 ──────────────
+# spawner 加密时 spawn 出的 child 也加密：child 自己没有 K_user 包的 blob（服务器无 K_user），
+# 改把随机 child_K_conv 存进 spawner 对话 meta 的加密白名单字段 subagent_children（map，受
+# spawner K_conv 保护）。服务器 at-rest 解不开（要 spawner K_conv←K_user），零知识保住；
+# 客户端解 spawner 对话时顺带解出 map，再据此解 child。child meta 只留明文路由字段。
+def _wrap_kconv_wire(kconv_bytes: bytes) -> Optional[str]:
+    """服务端把一把自持的 K_conv 包成 transport wire（b64），用于驱动加密 child run。"""
+    try:
+        import base64
+        from data_crypto.transport import encrypt_with_transport_pub
+        return base64.b64encode(encrypt_with_transport_pub(bytes(kconv_bytes))).decode("ascii")
+    except Exception:
+        logging.getLogger(__name__).exception("[flops-subagent] wrap k_conv_wire 失败")
+        return None
+
+
+def _enc_field_ct(value: Any, kconv: bytes) -> str:
+    """与 message/meta 加密同形态：value → json → AES-GCM(K_conv) → b64。"""
+    import base64
+    from data_crypto.aes import aes_gcm_encrypt
+    blob = aes_gcm_encrypt(json.dumps(value, ensure_ascii=False).encode("utf-8"), bytes(kconv))
+    return base64.b64encode(blob).decode("ascii")
+
+
+def _dec_field_ct(ct_b64: str, kconv: bytes) -> Any:
+    import base64
+    from data_crypto.aes import aes_gcm_decrypt
+    plain = aes_gcm_decrypt(base64.b64decode(ct_b64), bytes(kconv))
+    return json.loads(plain.decode("utf-8"))
+
+
+def _read_spawner_children_map(user_id: str, spawner_id: str, spawner_kconv: bytes) -> Dict[str, str]:
+    """解出 spawner meta 里加密的 subagent_children map（{child_id: b64(child_K_conv)}）；无则空。"""
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{spawner_id}")
+        meta = json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+    ct = meta.get("subagent_children_ciphertext") if isinstance(meta, dict) else None
+    if not ct:
+        return {}
+    try:
+        m = _dec_field_ct(ct, spawner_kconv)
+        return m if isinstance(m, dict) else {}
+    except Exception:
+        logging.getLogger(__name__).exception("[flops-subagent] 解 subagent_children map 失败 spawner=%s", spawner_id)
+        return {}
+
+
+def _store_child_kconv_in_spawner(
+    user_id: str, spawner_id: str, spawner_kconv: bytes, child_id: str, child_kconv: bytes
+) -> bool:
+    """把 child_K_conv 加进 spawner meta 的加密 subagent_children map（读改写，用 spawner K_conv 加密）。"""
+    import base64
+    m = _read_spawner_children_map(user_id, spawner_id, spawner_kconv)
+    m[child_id] = base64.b64encode(bytes(child_kconv)).decode("ascii")
+    try:
+        new_ct = _enc_field_ct(m, spawner_kconv)
+        # 直接 patch 密文字段 + 明文 sentinel（不走 encrypt_fields，因为我们手动加密了 map）
+        patch_conversation_root_meta(
+            redis_client_user,
+            f"conversation:{user_id}:{spawner_id}",
+            patch={
+                "subagent_children_ciphertext": new_ct,
+                "subagent_children": encrypted_meta_sentinel("subagent_children"),
+            },
+        )
+        return True
+    except Exception:
+        logging.getLogger(__name__).exception("[flops-subagent] 写 subagent_children 失败 spawner=%s", spawner_id)
+        return False
+
+
+def _read_spawner_child_kconv(user_id: str, spawner_id: str, spawner_kconv: bytes, child_id: str) -> Optional[bytes]:
+    """从 spawner meta 的加密 map 取出某 child 的 K_conv（bytes）；无则 None。"""
+    import base64
+    m = _read_spawner_children_map(user_id, spawner_id, spawner_kconv)
+    b64 = m.get(child_id)
+    if not b64:
+        return None
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        return None
+
+
+def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str, Any]) -> Optional[bytes]:
+    """取一个加密 flops child 的 K_conv：从其父对话 meta 的加密 map 里解出。
+
+    依赖 ambient K_conv（当前对话的 K_conv）== 父对话 K_conv —— 即本工具在**父对话的 run 内**被调。
+    若在别的对话里调（ambient 是别的 K_conv）→ 解不开父 map → None（那属于 S10 授权桥场景）。
+    child 非本方案加密（无 k_conv_source=parent_meta）→ None。
+    """
+    if not isinstance(child_meta, dict) or child_meta.get("k_conv_source") != "parent_meta":
+        return None
+    parent = str(child_meta.get("k_conv_parent") or "").strip()
+    if not parent:
+        return None
+    try:
+        from conversation_system.crypto_context import get_active_kconv as _gk
+        ambient = _gk()
+    except Exception:
+        ambient = None
+    if not ambient:
+        return None
+    return _read_spawner_child_kconv(user_id, parent, ambient, child_id)
+
+
 async def _spawn_flops_subagent(
     user_id: str,
     prompt: str,
@@ -3447,6 +3587,24 @@ async def _spawn_flops_subagent(
     child_cid = uuid.uuid4().hex
     now = datetime.now().isoformat()
     _title = f"子任务: {prompt[:24]}" + ("…" if len(prompt) > 24 else "")
+
+    # S9：spawner 加密 → child 也加密（降级：spawner 非加密时 child 非加密，见下）。
+    # 此刻在 spawner 活跃 run 上下文里，get_active_kconv() = spawner K_conv（加密才有）。
+    _spawner_kconv = None
+    try:
+        from conversation_system.crypto_context import get_active_kconv as _gk
+        _spawner_kconv = _gk()
+    except Exception:
+        _spawner_kconv = None
+    _spawner_encrypted = False
+    try:
+        _sp_raw0 = redis_client_user.get(f"conversation:{user_id}:{spawner_conversation_id}")
+        _spawner_encrypted = bool(json.loads(_sp_raw0).get("encrypted")) if _sp_raw0 else False
+    except Exception:
+        _spawner_encrypted = False
+    _child_encrypted = bool(_spawner_encrypted and _spawner_kconv)
+    _child_kconv = None
+
     meta: Dict[str, Any] = {
         "id": child_cid,
         "user_id": user_id,
@@ -3460,6 +3618,24 @@ async def _spawn_flops_subagent(
         "subagent_track": track,
         "subagent_spawner_conversation_id": spawner_conversation_id,
     }
+    if _child_encrypted:
+        import secrets as _secrets
+        _child_kconv = _secrets.token_bytes(32)
+        # 明文路由字段（不敏感）：客户端据此知道去父对话 meta 取 key
+        meta["encrypted"] = True
+        meta["k_conv_source"] = "parent_meta"
+        meta["k_conv_parent"] = spawner_conversation_id
+        # 标题密文化（child_K_conv 加密，与 title 加密同形态）
+        try:
+            meta["title_ciphertext"] = _enc_field_ct(_title, _child_kconv)
+            meta["title"] = encrypted_meta_sentinel("title")
+        except Exception:
+            log.exception("[flops-subagent] child 标题加密失败，降级非加密 child=%s", child_cid)
+            _child_encrypted = False
+            _child_kconv = None
+            meta.pop("encrypted", None); meta.pop("k_conv_source", None)
+            meta.pop("k_conv_parent", None); meta.pop("title_ciphertext", None)
+            meta["title"] = _title
     if bound_agent_id:
         aid = str(bound_agent_id).strip()
         if aid and is_valid_bound_agent_id(aid):
@@ -3477,11 +3653,26 @@ async def _spawn_flops_subagent(
         log.exception("[flops-subagent] 建子对话失败 spawner=%s", spawner_conversation_id)
         return {"success": False, "error": "创建子对话失败", "tool_name": "subagent_start"}
 
-    # 首条委托作为真实用户消息进待发队列（child 非加密 → 明文 content，起 run 时 arrival=trigger 消费）
-    push_send_queue_item(
-        redis_client_user, user_id, child_cid,
-        {"role": "user", "content": prompt, "metadata": {"timestamp": now, "subagent_delegation": True}},
-    )
+    # S9：加密 child → 把 child_K_conv 存进 spawner meta 的加密 map（受 spawner K_conv 保护）
+    if _child_encrypted:
+        if not _store_child_kconv_in_spawner(
+            user_id, spawner_conversation_id, _spawner_kconv, child_cid, _child_kconv
+        ):
+            log.warning("[flops-subagent] 存 child_K_conv 到父 meta 失败，child 将无法被客户端解密 child=%s", child_cid)
+
+    # 首条委托作为真实用户消息进待发队列。加密 child → content_ciphertext（child_K_conv 加密）；
+    # 非加密 child → 明文 content。起 run 时 arrival=trigger 消费（加密时 _pop_send_queue_head_as_trigger
+    # 用 ambient child_K_conv 解开）。
+    _sq_item: Dict[str, Any] = {"role": "user", "metadata": {"timestamp": now, "subagent_delegation": True}}
+    if _child_encrypted:
+        try:
+            _sq_item["content_ciphertext"] = _enc_field_ct(prompt, _child_kconv)
+        except Exception:
+            log.exception("[flops-subagent] 首条委托加密失败 child=%s", child_cid)
+            _sq_item["content"] = prompt
+    else:
+        _sq_item["content"] = prompt
+    push_send_queue_item(redis_client_user, user_id, child_cid, _sq_item)
     # 登记会话注册表（session_id = child conversation_id）
     try:
         upsert_subagent_session(
@@ -3492,8 +3683,11 @@ async def _spawn_flops_subagent(
                 "spawner_conversation_id": spawner_conversation_id,
                 "child_conversation_id": child_cid,
                 "status": "spawned",
-                "prompt_preview": prompt[:120],
-                "title": _title,
+                "encrypted": _child_encrypted,
+                # 加密 child：prompt/title 是隐私，别以明文进注册表(Redis at-rest)；留空，
+                # 要看内容走 subagent_get_session(父对话内解密)。
+                "prompt_preview": "" if _child_encrypted else prompt[:120],
+                "title": "" if _child_encrypted else _title,
             },
         )
     except Exception:
@@ -3509,10 +3703,11 @@ async def _spawn_flops_subagent(
     if _stash_spawner_keys_for_subagent(child_cid):
         log.info("[flops-subagent] spawner 加密，已寄存 K_conv 供完成唤醒 child=%s", child_cid)
 
-    # 起 run：不阻塞（create_task）。child 非加密 → 无需 key wire。
+    # 起 run：不阻塞（create_task）。加密 child → 服务端自持 child_K_conv 包成 wire 驱动。
+    _child_wire = _wrap_kconv_wire(_child_kconv) if _child_encrypted else None
     async def _kickoff():
         try:
-            await _spawn_send_queue_drain_run(user_id, child_cid)
+            await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire)
         except Exception:
             log.exception("[flops-subagent] kickoff run 失败 child=%s", child_cid)
     asyncio.create_task(_kickoff())
@@ -3571,18 +3766,23 @@ async def _flops_subagent_finalize(
     except Exception:
         pass
 
-    # 末条 assistant 作为结果摘要
-    summary = ""
-    try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, child_conversation_id)
-        for m in reversed((conv or {}).get("messages") or []):
-            if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
-                summary = _extract_text_from_message_content(m.get("content") or "")
-                if summary:
-                    break
-    except Exception:
-        pass
-    summary_short = summary[:400]
+    # S9：加密 child 的内容/标题都是密文，绝不把明文摘要塞进 spawner 的明文 pending 队列 / 注册表
+    # （那会在 Redis at-rest 泄漏 child 内容）。加密 child → summary/title 留空，让 spawner 用
+    # subagent_get_session（在父对话内、有 key）去读真正内容。
+    _child_is_encrypted = bool(cmeta.get("encrypted"))
+    summary_short = ""
+    if not _child_is_encrypted:
+        summary = ""
+        try:
+            conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, child_conversation_id)
+            for m in reversed((conv or {}).get("messages") or []):
+                if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
+                    summary = _extract_text_from_message_content(m.get("content") or "")
+                    if summary:
+                        break
+        except Exception:
+            pass
+        summary_short = summary[:400]
 
     try:
         upsert_subagent_session(
@@ -3596,8 +3796,8 @@ async def _flops_subagent_finalize(
         log.info("[flops-subagent] finalize child=%s track=%s（不通知 spawner）", child_conversation_id, track)
         return
 
-    # notify：把完成信号送回 spawner 对话并唤醒它
-    child_title = str(cmeta.get("title") or "").strip()
+    # notify：把完成信号送回 spawner 对话并唤醒它。加密 child 不带明文标题/摘要。
+    child_title = "" if _child_is_encrypted else str(cmeta.get("title") or "").strip()
     payload = {
         "kind": "subagent_done",
         "subagent_kind": "flops",
@@ -3605,6 +3805,7 @@ async def _flops_subagent_finalize(
         "child_conversation_id": child_conversation_id,
         "title": child_title,
         "summary": summary_short,
+        "encrypted": _child_is_encrypted,
         "observed_at": datetime.now().isoformat(),
     }
     try:

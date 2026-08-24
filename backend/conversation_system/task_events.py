@@ -217,6 +217,9 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
         lines.append("")
         lines.append("【它的结论（末条回复摘要 / 输出尾部）】")
         lines.append(summary)
+    elif event.get("encrypted"):
+        lines.append("")
+        lines.append("（该子对话为加密对话，结论未随事件明文带出；用 subagent_get_session 在本对话内解密查看。）")
     lines.append("")
     lines.append(
         f"要看完整过程/结果：subagent_get_session(agent_type=\"{kind}\", session_id=\""
