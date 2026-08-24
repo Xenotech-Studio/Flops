@@ -31,6 +31,9 @@ import {
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
   //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
   decryptIncomingConvIfNeeded,
+  // S9 加密子对话：K_conv 不在自己身上，存在父对话 meta 的加密 map 里
+  getParentConvMeta,
+  primeChildKeysFromParent,
   wrapKConvForWire,
   decryptSseChunkLocal,
   setCachedKConv,
@@ -60,6 +63,7 @@ import {
   readCoplannerFocusWatermark,
   writeCoplannerFocusWatermark,
 } from '../flops-chat-ui';
+import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
 import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
@@ -654,7 +658,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /**
    * 加密对话本机无法解密时的状态机：null=正常；'no_kuser'=本机没 K_user 需重登；
    * 'derive_failed'=K_user 存在但派 K_conv 失败（密文坏 / K_user 不匹配）；
-   * 'no_kconv_blob'=server 没回 k_conv_blob（数据异常）。
+   * 'no_kconv_blob'=server 没回 k_conv_blob（数据异常）；
+   * 'need_parent'=S9 加密子对话，K_conv 存在父对话 meta 里而父对话本次会话还没打开过
+   * （下面 recoverChildKeyFromParent 会自动去捞一次，捞不到才真弹这个态）。
    */
   const [encryptedConvLockedReason, setEncryptedConvLockedReason] = useState(null);
   /** 上滚分页：全量条数、当前视窗首条在全量 messages 中的下标、是否还有更早 */
@@ -2722,6 +2728,54 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
   }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
 
+  /** 本机 K_user 字节（localStorage）；没有/坏了返回 null。加密相关回调统一走它。 */
+  const getKUserBytesLocal = useCallback(() => {
+    const kUserStr = window.localStorage?.getItem('flops_kUser');
+    if (!kUserStr) return null;
+    try { return base64ToBytes(kUserStr); } catch { return null; }
+  }, []);
+
+  /** 正在捞的父对话 id，防同一父对话被并发拉多次（多处解密路径会同时撞上同一个 child）。 */
+  const parentKeyFetchInFlightRef = useRef(new Set());
+
+  /**
+   * S9 加密子对话解锁：K_conv 存在**父对话 meta 的加密字段** subagent_children 里，
+   * 只有解开父对话才拿得到。用户可能从通知/链接直接点进子对话，此时父对话在本次会话里
+   * 压根没打开过 → 缓存 miss → helper 回 lockedReason='need_parent'。
+   *
+   * 这里不把「先去打开父对话」这件事甩给用户，而是自动去捞一次：
+   * 走 /conversations/{parentId}/meta 轻量端点（不带 messages —— 为一把 key 拉父对话
+   * 上百条消息再逐条解密纯属浪费），拿到 k_conv_blob + subagent_children_ciphertext 后
+   * 本地解出全部子 key 入缓存，再重拉当前子对话。真捞不到（父对话被删/越权）才让锁定态留着。
+   */
+  const recoverChildKeyFromParent = useCallback(async (childId, parentId) => {
+    const pid = String(parentId || '').trim();
+    const cid = String(childId || '').trim();
+    if (!pid || !cid || !token) return false;
+    if (parentKeyFetchInFlightRef.current.has(pid)) return false;
+    parentKeyFetchInFlightRef.current.add(pid);
+    try {
+      const res = await fetch(buildConversationMetaUrl(pid), { headers: getAuthHeaders() });
+      if (!res.ok) return false;  // 父对话没了 / 越权 → 保持锁定，让用户看到解释
+      const parentMeta = await res.json();
+      const n = primeChildKeysFromParent(parentMeta, getKUserBytesLocal());
+      if (!getCachedKConv(cid)) return false;
+      // 拿到钥匙了：清锁定态 + 重拉本对话（这次能解开）+ 让侧栏把同父的兄弟标题一起解开
+      setEncryptedConvLockedReason((prev) => (prev === 'need_parent' ? null : prev));
+      notifyKConvCacheUpdated(n);
+      if (conversationIdRef.current === cid) {
+        const refetch = refetchConversationCanonicalRef.current;
+        if (typeof refetch === 'function') await refetch(cid);
+      }
+      return true;
+    } catch (e) {
+      console.warn('[encrypted child] 捞父对话密钥失败:', e?.message || e);
+      return false;
+    } finally {
+      parentKeyFetchInFlightRef.current.delete(pid);
+    }
+  }, [token, getAuthHeaders, getKUserBytesLocal]);
+
   /**
    * 加密对话:server 给的 messages 带 *_ciphertext 形态,本地用 K_conv 解明文回填。
    * 派 K_conv / 解 messages / 解 title 这套 orchestration 已下沉到 chat-ui;
@@ -2760,16 +2814,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     } catch (e) { console.warn('[encrypted agent] plaintext upgrade probe:', e); }
 
-    const { lockedReason } = decryptIncomingConvIfNeeded(convData, {
-      getKUserBytes: () => {
-        const kUserStr = window.localStorage?.getItem('flops_kUser');
-        if (!kUserStr) return null;
-        try { return base64ToBytes(kUserStr); } catch { return null; }
-      },
+    const { lockedReason, childKeysCached, parentIdNeeded } = decryptIncomingConvIfNeeded(convData, {
+      getKUserBytes: getKUserBytesLocal,
+      // S9：解子对话要拿父对话的 k_conv_blob + subagent_children_ciphertext。helper 是同步的，
+      // 所以这里只能查表（chat-ui 模块级父 meta 缓存，打开过任一父对话就有）；
+      // 查不到 → lockedReason='need_parent' → 下面异步去捞。
+      getParentConvData: getParentConvMeta,
     });
-    if (lockedReason) setEncryptedConvLockedReason(lockedReason);
+    // 打开的是父对话：顺带解出来的子 key 让侧栏那些 [encrypted title] 的子会话当场解锁
+    if (childKeysCached > 0) notifyKConvCacheUpdated(childKeysCached);
+    if (lockedReason === 'need_parent') {
+      // 先亮锁定态（网络往返期间不让用户对着空白猜），捞成功了 recover 里会把它清掉
+      setEncryptedConvLockedReason('need_parent');
+      recoverChildKeyFromParent(convData?.id, parentIdNeeded);
+    } else if (lockedReason) {
+      setEncryptedConvLockedReason(lockedReason);
+    }
     return convData;
-  }, []);
+  }, [getKUserBytesLocal, recoverChildKeyFromParent]);
+
+  /** refetchConversationCanonical 定义在下面，recoverChildKeyFromParent 又要用它 —— 用 ref 绕开 TDZ。 */
+  const refetchConversationCanonicalRef = useRef(null);
 
   /** SSE history_revision：服务端修订了持久化消息（流式中未单独推送），与 GET /conversations/:id 对齐 */
   const refetchConversationCanonical = useCallback(
@@ -2835,6 +2900,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [token, getAuthHeaders, applyCowriterLayoutFromServerPayload],
   );
+  refetchConversationCanonicalRef.current = refetchConversationCanonical;
 
   /**
    * 侧栏 inbox SSE 报告某会话 run 状态变化时回调（ConversationList 透传）。
@@ -7712,6 +7778,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               {encryptedConvLockedReason === 'no_kconv_blob' && (
                 <>服务端未返回对话密钥包（k_conv_blob）。该对话数据可能异常，请联系管理员。</>
               )}
+              {encryptedConvLockedReason === 'need_parent' && (
+                <>
+                  这是一个子 agent 的对话，它的密钥由<strong>发起它的那个对话</strong>保管（服务端也解不开）。
+                  正在自动去取；若一直停在这里，多半是父对话已被删除或不在当前账号下 ——
+                  先打开发起它的那个对话，再回来即可解锁。
+                </>
+              )}
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button
@@ -7724,7 +7797,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               >
                 先关闭
               </button>
-              {encryptedConvLockedReason !== 'no_kconv_blob' && (
+              {encryptedConvLockedReason !== 'no_kconv_blob' && encryptedConvLockedReason !== 'need_parent' && (
                 <button
                   type="button"
                   onClick={() => {
