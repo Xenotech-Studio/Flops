@@ -905,6 +905,16 @@
   color: var(--color-text-body);
 }
 
+/* S9 加密子对话未解锁：钥匙在发起它的那个对话手里。用弱化色 + 锁图标，
+   和普通标题区分开 —— 它不是"一条标题很怪的会话"，是"暂时看不到标题的会话"。 */
+.conversation-title-locked {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-text-muted);
+  font-style: italic;
+}
+
 .inbox-run-spinner {
   flex-shrink: 0;
   width: 14px;

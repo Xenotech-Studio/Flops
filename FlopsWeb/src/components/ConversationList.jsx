@@ -3,7 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, GitBranch, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
-import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
+import {
+  decryptConvListTitles,
+  KCONV_CACHE_UPDATED_EVENT,
+} from '../utils/convTitleDecrypt.js';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
   readSidebarSnapshot,
@@ -288,6 +291,12 @@ export default function ConversationList({
   const conversationsFingerprintRef = useRef(
     conversationListFingerprint(initialSidebarSnapshot?.conversations || []),
   );
+  /**
+   * 服务端原始列表（密文形态）。加密子对话的钥匙是在别处（打开父对话时）才拿到的，
+   * 到时候要拿这份原始数据重跑一遍解密 —— state 里那份 title 已经被换成明文/哨兵了，
+   * 不能拿它当输入。
+   */
+  const conversationsRawRef = useRef(initialSidebarSnapshot?.conversations || []);
   /** 仅 Web 端 localStorage：会话级归档状态 */
   const [archivedIds, setArchivedIds] = useState(() => getArchivedConversationIds());
   /**
@@ -764,6 +773,21 @@ export default function ConversationList({
     };
   }, []);
 
+  /**
+   * S9：打开父对话时会顺带解出它名下所有加密子对话的 K_conv。那一刻侧栏这些子会话
+   * 还锁着（显示「需先打开发起它的对话」），而列表数据本身一个字节都没变 ——
+   * 指纹比对不会触发重渲染。所以监听这个广播，拿原始密文列表重解一遍标题。
+   */
+  useEffect(() => {
+    const onKConvCacheUpdated = () => {
+      const raw = conversationsRawRef.current;
+      if (!Array.isArray(raw) || raw.length === 0) return;
+      setConversations(decryptConvListTitles(raw));
+    };
+    window.addEventListener(KCONV_CACHE_UPDATED_EVENT, onKConvCacheUpdated);
+    return () => window.removeEventListener(KCONV_CACHE_UPDATED_EVENT, onKConvCacheUpdated);
+  }, []);
+
   const loadConversations = async (opts = {}) => {
     const silent = Boolean(opts.silent);
     try {
@@ -774,6 +798,7 @@ export default function ConversationList({
       if (response.ok) {
         const dataRaw = await response.json();
         const data = decryptConvListTitles(dataRaw);
+        if (Array.isArray(dataRaw)) conversationsRawRef.current = dataRaw;
         // SWR：缓存写服务端 raw（仍是 ciphertext，与 zero-plaintext 约定一致）
         if (userIdForCache && Array.isArray(dataRaw)) {
           writeSidebarConversations(userIdForCache, dataRaw);
@@ -1666,7 +1691,32 @@ export default function ConversationList({
               : undefined
           }
         >
-          {conv.title || '新对话'}
+          {conv.locked_reason === 'need_parent' ? (
+            /* S9 加密子对话：钥匙在发起它的那个对话手里，本次会话还没打开过它。
+               服务端落库的哨兵是 [encrypted title]，直接显示只会让人以为坏了。 */
+            <span
+              className="conversation-title-locked"
+              title="这是子 agent 的对话，密钥由发起它的对话保管。先打开那个对话即可解锁。"
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="4" y="11" width="16" height="10" rx="2" />
+                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </svg>
+              子对话 · 待解锁
+            </span>
+          ) : (
+            conv.title || '新对话'
+          )}
         </div>
         {/* 优先级 agent 在跑 > 后台任务在跑 > 未读，与 Desktop 的 tab 一致（ChatTab.jsx）。
             三种状态三个图标：转圈（agent 正在答）/ 时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
