@@ -14,3 +14,6 @@
 
 export const CONVERSATION_ACCESS_REQUEST_EVENT = 'flops-conversation-access-request';
 export const SUBAGENT_CHILD_SPAWNED_EVENT = 'flops-subagent-child-spawned';
+// list_conversations 触发的「批量标题解密授权」：agent 想看 N 个加密对话的标题以便定位，
+// 服务端来问用户。Chat 弹批量授权卡，用户点允许后用 K_user 逐个解出标题打包上送。
+export const CONVERSATION_TITLES_REQUEST_EVENT = 'flops-conversation-titles-request';
