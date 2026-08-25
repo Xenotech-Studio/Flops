@@ -12273,6 +12273,12 @@ def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str)
         # 「布局白改了」的直接根因）。
         "cowriter_layout",
         "cowriter_layout_seq",
+        # S9：加密 flops 子对话的密钥镜像存父对话 meta 的加密字段（subagent_children_ciphertext），
+        # 由 spawn 时 _store_child_kconv_in_spawner 手术式直写父根 key。父对话自己的 run 在 save 前
+        # 若不把它并回内存 meta，随后的全量 SET 会把它擦掉 → 父 agent / 客户端都读不到子对话密钥
+        # （档 A 免授权读失效、客户端解父时预缓存子 key 失效）。与 title/cowriter_layout 同款并回。
+        "subagent_children_ciphertext",
+        "subagent_children",
     ):
         if mk in meta:
             conversation[mk] = meta[mk]
