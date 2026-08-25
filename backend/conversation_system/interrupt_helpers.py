@@ -210,20 +210,22 @@ async def apply_resume_user_interaction(
                     if _ui_result.get("status") == "authorization_expired":
                         _ui_result["agent_hint"] = (
                             "用户已授权，但一次性授权凭据已失效（可能服务在授权后短暂重启）。"
-                            "请重新调用 request_conversation_access 发起授权后再读；不要静默放弃。"
+                            "请重新调用该读取工具（subagent_get_session / request_conversation_access）"
+                            "发起授权后再读；不要静默放弃。"
                         )
                     else:
                         _ui_result.setdefault("agent_hint",
-                            "用户已主动授权访问该对话，以下为其内容——授权流程已正常完成。"
-                            "请直接据此继续，不要重复发起授权或重复读取。")
+                            "用户已主动授权本次操作，授权流程已正常完成。请直接据此继续"
+                            "（读取→已拿到对话内容；发送→消息已投递并唤醒目标对话），"
+                            "不要重复发起授权或重复操作。")
             elif _astatus == "rejected":
                 _ui_result = {
                     "success": False,
                     "status": "rejected",
-                    "error": "用户拒绝了访问该对话的请求",
+                    "error": "用户拒绝了对该对话的授权请求（读取/发送）",
                     "target_conversation_id": (_ar or {}).get("target_conversation_id"),
                     "agent_hint": (
-                        "用户已主动点击拒绝访问该加密对话。**禁止重试**；请改用其它线索或直接询问用户。"
+                        "用户已主动点击拒绝对该加密对话的授权（读取或发送）。**禁止重试**；请改用其它线索或直接询问用户。"
                     ),
                 }
     except Exception as _ui_e:

@@ -328,6 +328,9 @@ function mergeToolBlockResultForSafetyEvent(prevResult, eventPayload) {
 function attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByIndex) {
   const authReq = {
     kind: data.authorization_kind === 'access' ? 'access' : 'titles',
+    // action=send（subagent_continue 向无钥加密对话发消息）vs read（读取）——仅切卡片文案，
+    // 加解密/决策路径与 access 完全一致（走 buildAccessDecisionBody + /access/decision）。
+    action: data.authorization_action === 'send' ? 'send' : 'read',
     request_id: String(data.request_id || ''),
     requester_conversation_id: String(data.requester_conversation_id || ''),
     count: Number(data.count || 0),
@@ -3214,6 +3217,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!tcid) return;
     const authReq = {
       kind: src.kind,
+      // 重载后从 pending_conversation_access.action 还原 send/read 文案（决策路径不变）。
+      action: p.action === 'send' ? 'send' : 'read',
       request_id: String(p.request_id),
       requester_conversation_id: String(p.requester_conversation_id || conversationIdRef.current || ''),
       count: Number(p.count || (Array.isArray(p.target_ids) ? p.target_ids.length : 0)),
