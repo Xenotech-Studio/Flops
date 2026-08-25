@@ -39,6 +39,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.onFocusCoplannerTask === next.onFocusCoplannerTask &&
     prev.onSafetyDecision === next.onSafetyDecision &&
     prev.submittingSafetyReviewId === next.submittingSafetyReviewId &&
+    prev.onAuthorizationDecision === next.onAuthorizationDecision &&
+    prev.submittingAuthorizationId === next.submittingAuthorizationId &&
     prev.chatMessagesScrollRef === next.chatMessagesScrollRef &&
     prev.virtualMessageListRef === next.virtualMessageListRef &&
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
@@ -82,6 +84,8 @@ function ChatMessagesThreadInner({
   onFocusCoplannerTask,
   onSafetyDecision,
   submittingSafetyReviewId,
+  onAuthorizationDecision,
+  submittingAuthorizationId,
   onEditComposerBridgeReady,
   onEditComposerBridgeClear,
   onShowMessageDetails,
@@ -198,6 +202,8 @@ function ChatMessagesThreadInner({
           fileCardScrollRefs={{}}
           onSafetyDecision={onSafetyDecision}
           submittingSafetyReviewId={submittingSafetyReviewId}
+          onAuthorizationDecision={onAuthorizationDecision}
+          submittingAuthorizationId={submittingAuthorizationId}
           onActivateCowriterFromDoc={cowriterFromDoc}
           onFocusCoplannerTask={onFocusCoplannerTask}
         />
