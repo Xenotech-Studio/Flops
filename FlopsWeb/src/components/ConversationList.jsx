@@ -7,6 +7,10 @@ import {
   decryptConvListTitles,
   KCONV_CACHE_UPDATED_EVENT,
 } from '../utils/convTitleDecrypt.js';
+import {
+  CONVERSATION_ACCESS_REQUEST_EVENT,
+  SUBAGENT_CHILD_SPAWNED_EVENT,
+} from '../utils/subagentAccessEvents.js';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
   readSidebarSnapshot,
@@ -677,6 +681,31 @@ export default function ConversationList({
                   else delete next[id];
                   return next;
                 });
+              } else if (msg.type === 'conversation_access_request' && msg.request_id) {
+                /* 档 B 授权解密桥：agent 想读一条它无权解的加密对话，服务端来问用户。
+                   inbox 流是用户级的（发起方对话未必开着），这里只负责把事件转出去，
+                   弹窗与密钥编排在 Chat 里做（那边才有 K_user / transport.pub / 对话上下文）。 */
+                try {
+                  window.dispatchEvent(new CustomEvent(CONVERSATION_ACCESS_REQUEST_EVENT, {
+                    detail: {
+                      requestId: String(msg.request_id),
+                      requesterConversationId: String(msg.requester_conversation_id || ''),
+                      targetConversationId: String(msg.target_conversation_id || ''),
+                      reason: String(msg.reason || ''),
+                    },
+                  }));
+                } catch { /* ignore */ }
+              } else if (msg.type === 'subagent_child_spawned' && msg.child_conversation_id) {
+                /* eager-mint：服务端刚 spawn 了一条加密子对话，趁客户端此刻手里有父对话的
+                   K_conv，赶紧把子对话 mint 成 direct。纯后台，不打扰用户。 */
+                try {
+                  window.dispatchEvent(new CustomEvent(SUBAGENT_CHILD_SPAWNED_EVENT, {
+                    detail: {
+                      childConversationId: String(msg.child_conversation_id),
+                      parentConversationId: String(msg.parent_conversation_id || ''),
+                    },
+                  }));
+                } catch { /* ignore */ }
               } else if (msg.type === 'sidebar_refresh') {
                 // 自己刚写的回声：服务端把发起方 X-Client-Instance-Id 当 origin_client_instance_id
                 // 回带，本标签匹配就 skip，免去无用的 silent fetch（同思路：FlowTask App.jsx 用
