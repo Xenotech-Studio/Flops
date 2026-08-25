@@ -6423,18 +6423,25 @@ for _dom, _name, _adapter in [
 def _read_conversation_with_kconv(
     user_id: str, conversation_id: str, kconv: Optional[bytes], *, limit: int = 20
 ) -> Optional[Dict[str, Any]]:
-    """读一个对话的尾部内容。kconv 非空 → 用它**瞬态**解密消息/标题（不入全局 contextvar，
-    不动 agent 自己的 active_kconv）；kconv 为空 → 明文对话直接读。这是「读外部对话」核心 helper，
-    档 A 与档 B（工作包 3）共用。"""
+    """读一个对话的尾部内容。kconv 非空 → 用它**显式**解密消息/标题；kconv 为空 → 明文对话直接读。
+    这是「读外部对话」核心 helper，档 A 与档 B 共用。
+
+    关键：**不走** hybrid_store.load_merged_conversation —— 它按 `get_active_kconv()` 的 ambient
+    K_conv（= 调用方本对话 A 的 key）解目标消息，对外部对话 D 必然用错 key → 失败产 sentinel 且
+    剥掉 content_ciphertext，后续再用正确 key 也无从解。改走底层 raw 载入（get_conv_messages 返回
+    原始密文、不过加密视图）+ 本函数显式用传入的目标 kconv 解密。全程不碰全局 contextvar。"""
     try:
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
+        conv = hybrid_store.get_conversation(conversation_id)
     except Exception:
         conv = None
-    if not conv:
+    if not conv or (user_id and conv.get("user_id") != user_id):
         return None
-    msgs = conv.get("messages") or []
+    try:
+        raw_messages = hybrid_store.get_conv_messages(conversation_id)
+    except Exception:
+        raw_messages = []
     lim = max(1, min(int(limit or 20), 100))
-    tail = msgs[-lim:]
+    tail = raw_messages[-lim:]
     out_msgs: List[Dict[str, Any]] = []
     for m in tail:
         if not isinstance(m, dict):
@@ -6443,7 +6450,7 @@ def _read_conversation_with_kconv(
         if kconv is not None:
             try:
                 from conversation_system.message_crypto import decrypt_message_for_use
-                mm = decrypt_message_for_use(m, kconv)
+                mm = decrypt_message_for_use(m, kconv)  # 用**目标**对话的 key 显式解
             except Exception:
                 mm = m
         if mm.get("isMeta"):
@@ -6461,7 +6468,7 @@ def _read_conversation_with_kconv(
     return {
         "conversation_id": conversation_id,
         "title": title,
-        "message_count": len(msgs),
+        "message_count": len(raw_messages),
         "returned": len(out_msgs),
         "messages": out_msgs,
     }
