@@ -14155,6 +14155,8 @@ async def submit_conversation_access_decision(
     decision = str(request.get("decision") or "").strip().lower()
     target_wire = str(request.get("target_k_conv_wire") or "").strip() or None
     requester_wire = str(request.get("requester_k_conv_wire") or "").strip() or None
+    # 加密 bound agent：续起 run 入口还要 k_agent_wire，缺则 400 被吞、续起不执行（同 titles 决策）。
+    requester_agent_wire = str(request.get("requester_k_agent_wire") or "").strip() or None
     if not request_id or decision not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="request_id 与 decision(approve|reject) 必填")
     if not redis_client_user:
@@ -14208,7 +14210,7 @@ async def submit_conversation_access_decision(
     # 缺则 SKIP，用户下次打开发起方对话时读时投影重现挂起卡（重启不丢，approve 凭据是内存态仅本进程内有效）。
     if SUSPEND_RESUME_USER_INPUT and requester:
         asyncio.create_task(
-            _spawn_user_interaction_resume_run(user_id, requester, requester_wire, None)
+            _spawn_user_interaction_resume_run(user_id, requester, requester_wire, requester_agent_wire)
         )
     return {"ok": True, "status": areq["status"], "request_id": request_id}
 
@@ -14233,7 +14235,10 @@ async def submit_conversation_titles_decision(
     decision = str(request.get("decision") or "").strip().lower()
     titles = request.get("titles") if isinstance(request.get("titles"), list) else []
     # 挂起/续起：加密发起方对话续跑需客户端重发 k_conv_wire（零知识，服务端不持久持钥）。
+    # 加密 bound agent：续起 run 的 server 入口 unwrap_request_keys 还要求 k_agent_wire，缺则 400
+    # 被 spawner 吞、续起 run 永不执行（安全审核/ask 决策端点都带双 wire，titles/access 也必须带）。
     requester_wire = str(request.get("requester_k_conv_wire") or "").strip() or None
+    requester_agent_wire = str(request.get("requester_k_agent_wire") or "").strip() or None
     if not request_id or decision not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="request_id 与 decision(approve|reject) 必填")
     if not redis_client_user:
@@ -14284,7 +14289,7 @@ async def submit_conversation_titles_decision(
     # 续起被挂起那轮：写完决策后自主起一个 resume run，apply_resume 把重建结果注入挂起的工具调用续跑。
     if SUSPEND_RESUME_USER_INPUT and requester:
         asyncio.create_task(
-            _spawn_user_interaction_resume_run(user_id, requester, requester_wire, None)
+            _spawn_user_interaction_resume_run(user_id, requester, requester_wire, requester_agent_wire)
         )
     return {"ok": True, "status": areq["status"], "request_id": request_id, "cached": _cached_n}
 
