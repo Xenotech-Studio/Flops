@@ -2254,7 +2254,16 @@ async def _handle_wechat_watch_tool(
         )
         # 节点没摘掉也要删服务端记录：节点侧注册表是缓存、重启即清空，
         # 且服务端记录一删，重连对账就不会再把它加回去。
-        unregister_watch(redis_user, ctx.user_id, watch_id)
+        _removed = unregister_watch(redis_user, ctx.user_id, watch_id)
+        # keystash 兜底键 evict：仅当该对话**再无任何 watch** 时才清（一个对话可挂多个 watch，
+        # 共享同一个 kconv:watch:{conv} 键；提前清会让共存 watch 唤醒不了）。
+        try:
+            _uc = str((_removed or {}).get("conversation_id") or "").strip()
+            if _uc and int(redis_user.scard(f"active_watches:{ctx.user_id}:{_uc}") or 0) <= 0:
+                from data_crypto import keystash as _keystash
+                _keystash.evict(_watch_conv_keystash_name(_uc))
+        except Exception:
+            pass
         node_ok = bool(isinstance(payload, dict) and payload.get("ok"))
         return {
             "success": True,
@@ -2299,6 +2308,32 @@ async def _handle_wechat_watch_tool(
         node_args["k_conv_blob"] = _kcb
     if _kab:
         node_args["k_agent_blob"] = _kab
+    # pre-mint 加密子对话：meta 无 k_conv_blob（K_conv 镜像在父 map、服务端无 K_user 包不出 blob），
+    # 节点算不出 wire。此刻本工具在**子对话自身 run 内**被调 → ambient=child_K_conv，直接寄存进 keystash，
+    # 事件唤醒时 _maybe_spawn_background_run_for_task 走 keystash 兜底自持路径起 run。
+    _watch_encrypted = False
+    _watch_keystash_ready = False
+    try:
+        _wm_raw = redis_client_user.get(f"conversation:{ctx.user_id}:{ctx.conversation_id}")
+        _watch_encrypted = bool(json.loads(_wm_raw).get("encrypted")) if _wm_raw else False
+    except Exception:
+        _watch_encrypted = False
+    if _watch_encrypted and not _kcb:
+        try:
+            from conversation_system.crypto_context import get_active_kconv as _gk
+            from data_crypto import keystash as _keystash
+            _amb = _gk()
+            if _amb:
+                _watch_keystash_ready = bool(
+                    _keystash.put(_watch_conv_keystash_name(ctx.conversation_id), _amb, _WATCH_CONV_KEYSTASH_TTL)
+                )
+                if _watch_keystash_ready:
+                    logger.info(
+                        "[wechat-watch] pre-mint 加密子对话已寄存自持 K_conv 供事件唤醒 conv=%s",
+                        ctx.conversation_id,
+                    )
+        except Exception:
+            logger.warning("[wechat-watch] 寄存子对话 K_conv 失败 conv=%s", ctx.conversation_id)
     payload = await invoke_via_resource_node(
         conn, capability=capability, action="watch", args=node_args, timeout_sec=30.0
     )
@@ -2317,8 +2352,9 @@ async def _handle_wechat_watch_tool(
     resolved_target = str(data.get("target_name") or target_name)
     # 节点回报它能不能算出 wire（有 blob + 本机有 K_user）。加密对话且算不出时，
     # 事件仍会入队，只是不能在对话空闲时自主唤醒——如实告诉 agent，别让它以为一定会被叫醒。
-    wire_ready = bool(data.get("wire_ready"))
-    encrypted_conv = bool(_kcb)
+    # wire_ready：节点能算 wire（有 blob+K_user）或服务端已寄存 keystash 兜底 → 都能自主唤醒。
+    wire_ready = bool(data.get("wire_ready")) or _watch_keystash_ready
+    encrypted_conv = bool(_kcb) or _watch_encrypted
     resource_id = _wechat_resource_id(conn_node_id, account_key or "") if account_key else ""
     register_watch(
         redis_user,
@@ -3299,6 +3335,7 @@ async def _maybe_spawn_background_run_for_task(
     if not redis_client_user or not user_id or not conversation_id:
         return
     _can_reuse = False
+    _watch_kconv_token = None  # keystash 兜底 set 的 contextvar token（finally 还原）
     if reuse_ambient_keys:
         try:
             from conversation_system.crypto_context import get_active_kconv as _gk
@@ -3340,16 +3377,35 @@ async def _maybe_spawn_background_run_for_task(
                 return
         except Exception:
             pass
-        # 加密对话但既没带 k_conv_wire、也没有 ambient 复用 → 服务端拿不到 K_conv，起不来，记一笔等下次。
+        # 加密对话但既没带 k_conv_wire、也没有 ambient 复用 → 试 keystash 兜底：
+        # pre-mint 加密子对话挂 watch 时（其自身 run 内，ambient=child_K_conv）已把自身 K_conv
+        # 寄存进 keystash（键 kconv:watch:{conv}）。这里 peek 回来 set 进 contextvar、以
+        # internal_key_reuse 驱动 —— 因为子对话没有 K_user-包裹的 k_conv_blob，节点算不出 wire，
+        # 唯有这条自持路径能唤醒它。peek（不 take）：一个 watch 会反复触发，key 要留着，unwatch 时才 evict。
         if (
             bool(conv.get("encrypted"))
             and not (k_conv_wire and k_conv_wire.strip())
             and not _can_reuse
         ):
-            _bg_trigger_log.warning(
-                "SKIP(加密对话缺 k_conv_wire 且无 ambient 复用) conv=%s", conversation_id
-            )
-            return
+            _wk = None
+            try:
+                from data_crypto import keystash as _keystash
+                _wk = _keystash.peek(_watch_conv_keystash_name(conversation_id))
+            except Exception:
+                _wk = None
+            if _wk:
+                try:
+                    from conversation_system.crypto_context import set_active_kconv
+                    _watch_kconv_token = set_active_kconv(_wk)
+                    _can_reuse = True
+                    _bg_trigger_log.info("keystash 兜底命中（watch 子对话自持 K_conv）conv=%s", conversation_id)
+                except Exception:
+                    _watch_kconv_token = None
+            if not _can_reuse:
+                _bg_trigger_log.warning(
+                    "SKIP(加密对话缺 k_conv_wire 且无 ambient 复用/keystash) conv=%s", conversation_id
+                )
+                return
     except Exception:
         log.exception("background trigger precheck failed conv=%s", conversation_id)
         _bg_trigger_log.exception("ERROR precheck conv=%s", conversation_id)
@@ -3384,6 +3440,26 @@ async def _maybe_spawn_background_run_for_task(
         )
     except Exception:
         log.exception("background trigger self-call failed conv=%s", conversation_id)
+    finally:
+        # 还原 keystash 兜底 set 的 contextvar（worker 已由 create_task 复制到自己的快照，clear 不影响它）
+        if _watch_kconv_token is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_watch_kconv_token)
+            except Exception:
+                pass
+
+
+# ── watch 子对话的 keystash 兜底键 ──────────────────────────────────────────────
+# pre-mint 加密子对话没有 K_user-包裹的 k_conv_blob（其 K_conv 镜像在父 map、K_user 包不了），
+# 节点算不出 wire。挂 watch 时（子对话自身 run 内）把 ambient child_K_conv 寄存于此，事件唤醒兜底。
+def _watch_conv_keystash_name(conversation_id: str) -> str:
+    return f"kconv:watch:{conversation_id}"
+
+
+# watch 子对话密钥的 keystash TTL：watch 可长期存在，给 7 天（内核 keyring、不落盘、同 UID）；
+# 子对话一旦被客户端 mint 成 direct（有了自己的 k_conv_blob），节点就能正常算 wire，此键变冗余、自然过期。
+_WATCH_CONV_KEYSTASH_TTL = 7 * 24 * 3600
 
 
 # ── flops 子 agent：加密 spawner 唤醒的密钥寄存（复用 kernel keystash）──────────────
