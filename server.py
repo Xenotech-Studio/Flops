@@ -11921,6 +11921,11 @@ async def get_conversations(
             "encrypted": bool(conv_data.get("encrypted")),
             "title_ciphertext": conv_data.get("title_ciphertext"),
             "k_conv_blob": conv_data.get("k_conv_blob"),
+            # S9：加密 flops 子对话的密钥路由字段（明文，不敏感）。客户端据此：
+            # ① 精确判定 pre-mint child = encrypted 且无 k_conv_blob 且有 k_conv_parent；
+            # ② 按 k_conv_parent 分组批量自动 mint（同父共享一次父 meta 请求）。
+            "k_conv_source": conv_data.get("k_conv_source"),
+            "k_conv_parent": conv_data.get("k_conv_parent"),
             "created_at": conv_data.get("created_at"),
             "updated_at": conv_data.get("updated_at"),
             # message_count 直接来自 SQLite 列（dual-write 维护中），
