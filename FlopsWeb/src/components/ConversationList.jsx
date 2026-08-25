@@ -5,12 +5,14 @@ import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, GitBranch, P
 import { useAuthContext } from '../userSystem/app/index.js';
 import {
   decryptConvListTitles,
+  notifyKConvCacheUpdated,
   KCONV_CACHE_UPDATED_EVENT,
 } from '../utils/convTitleDecrypt.js';
 import {
   CONVERSATION_ACCESS_REQUEST_EVENT,
   SUBAGENT_CHILD_SPAWNED_EVENT,
 } from '../utils/subagentAccessEvents.js';
+import { autoMintPreMintChildren, base64ToBytes } from '../flops-chat-ui';
 import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
   readSidebarSnapshot,
@@ -817,6 +819,58 @@ export default function ConversationList({
     return () => window.removeEventListener(KCONV_CACHE_UPDATED_EVENT, onKConvCacheUpdated);
   }, []);
 
+  /**
+   * 列表驱动自动 mint：把列表里所有 pre-mint 的加密子对话就地升级成 direct。
+   *
+   * eager-mint 靠 SSE subagent_child_spawned 触发，客户端不在线（或那条事件丢了）时
+   * spawn 出来的子对话就一直停在 pre-mint —— 侧栏显示「子对话 · 待解锁」，得等用户点进去
+   * 才自愈。这里在每次拉完列表后顺手扫一遍，用户既不用打开侧栏、也不用打开子对话。
+   *
+   * 父对话是普通加密对话、自带 K_user 包的 k_conv_blob，所以本端有 K_user 就能现场派出
+   * 父 K_conv —— 不需要用户「打开过」父对话。真拿不到（父被删）就跳过，保持锁定态。
+   */
+  const autoMintFromList = useCallback(async (rawList) => {
+    if (!token || !Array.isArray(rawList) || rawList.length === 0) return;
+    try {
+      const minted = await autoMintPreMintChildren(rawList, {
+        fetchConvMeta: async (cid) => {
+          const res = await fetch(
+            `${API_BASE}/conversations/${encodeURIComponent(cid)}/meta`,
+            { headers: getAuthHeaders() },
+          );
+          return res.ok ? res.json() : null;
+        },
+        getKUserBytes: () => {
+          const kUserStr = window.localStorage?.getItem('flops_kUser');
+          if (!kUserStr) return null;
+          try { return base64ToBytes(kUserStr); } catch { return null; }
+        },
+        upgradeChildKConv: async (cid, blobB64) => {
+          const res = await fetch(
+            `${API_BASE}/conversations/${encodeURIComponent(cid)}/upgrade_encrypted_kconv`,
+            {
+              method: 'POST',
+              headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ k_conv_blob: blobB64 }),
+            },
+          );
+          return res.ok;
+        },
+      });
+      if (minted > 0) {
+        // mint 过程中子对话的 K_conv 已经进了缓存 → 先就地把标题解出来（不必等下一轮网络），
+        // 再静默重拉一次列表让服务端那份 meta（k_conv_blob / k_conv_source）也对齐。
+        notifyKConvCacheUpdated(minted);
+        void loadConversationsRef.current?.({ silent: true });
+      }
+    } catch (e) {
+      console.warn('[auto-mint] 列表扫描失败（不影响列表显示）:', e?.message || e);
+    }
+  }, [token, getAuthHeaders]);
+
+  /** loadConversations 定义在下面、autoMintFromList 又要回调它 —— 用 ref 绕开 TDZ。 */
+  const loadConversationsRef = useRef(null);
+
   const loadConversations = async (opts = {}) => {
     const silent = Boolean(opts.silent);
     try {
@@ -858,6 +912,8 @@ export default function ConversationList({
           });
           return next;
         });
+        // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
+        void autoMintFromList(dataRaw);
       }
     } catch (error) {
       console.error('加载对话列表失败:', error);
@@ -865,6 +921,7 @@ export default function ConversationList({
       if (!silent) setLoading(false);
     }
   };
+  loadConversationsRef.current = loadConversations;
 
   const handleConversationClick = (e, id) => {
     if (e.metaKey || e.ctrlKey) {
