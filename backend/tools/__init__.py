@@ -42,6 +42,8 @@ from tools.tool_defs import (
     TITLE_AGENT_TOOLS,
     RESOURCE_NODE_TOOLS,
     RESOURCE_NODE_TOOLS_BY_DOMAIN,
+    TOOL_LIST_CONVERSATIONS,
+    TOOL_REQUEST_CONVERSATION_ACCESS,
 )
 
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
@@ -560,6 +562,11 @@ def init_tool_registry():
             _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if (t.get("function") or {}).get("name") == _tname), None)
             if _tdef:
                 register_tool(_domain_path, _tname, _tdef, None)
+
+    # 跨对话访问工具（挂 /tools/subagent 域，纯服务端 → 走统一 _uhandler，非 executor 路由）。
+    # handler 在 server.py 的 _u_list_conversations / _u_request_conversation_access（register_unified_handler）。
+    register_tool("/tools/subagent", "list_conversations", TOOL_LIST_CONVERSATIONS, None)
+    register_tool("/tools/subagent", "request_conversation_access", TOOL_REQUEST_CONVERSATION_ACCESS, None)
 
     # 资源节点工具包（Phase 1：微信）：虚拟包，工具由资源节点经 INVOKE 执行，服务端无 handler。
     # 打开包 + 用户有在线且具备 resource.wechat 能力的节点时才加入 available_tools（见 chat_toolset）。

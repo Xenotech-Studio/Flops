@@ -35,6 +35,8 @@ __all__ = [
     'RESOURCE_NODE_TOOLS',
     'RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS',
     'RESOURCE_NODE_TOOLS_BY_DOMAIN',
+    'TOOL_LIST_CONVERSATIONS',
+    'TOOL_REQUEST_CONVERSATION_ACCESS',
 ]
 
 
@@ -1584,4 +1586,43 @@ RESOURCE_NODE_TOOLS_BY_DOMAIN = {
         "resource_node_wechat_unwatch",
         "resource_node_wechat_list_watches"
     ]
+}
+
+
+# ── 跨对话访问工具（把其他 Flops 对话当作 sub agent 候选）——挂 /tools/subagent 域，纯服务端 ──
+# 与 subagent_* 执行体系并列：list_conversations 列全部对话当候选；request_conversation_access
+# 拿某对话内容——自己 spawn 的加密子对话（父 meta 有镜像 key）或自己的明文对话=免授权直读（档 A）；
+# 他人/无凭据的加密对话=需用户在客户端授权、客户端帮忙解密回传（档 B，见 access/decision 端点）。
+TOOL_LIST_CONVERSATIONS = {
+    "type": "function",
+    "function": {
+        "name": "list_conversations",
+        "description": "列出当前用户的**全部 Flops 对话**（不只是 subagent 会话），把它们当作可访问/可委托的候选。返回每个对话的 id、更新时间、标题（**加密对话的标题是密文，这里看不到明文**，只给 id + 元信息定位）、是否加密、是否本对话自己 spawn 的子对话。要看某个对话的**内容**用 request_conversation_access：自己 spawn 的加密子对话 / 自己的明文对话可免授权直读；他人或无凭据的加密对话需用户授权。与 subagent_find_sessions 区分——那只列 subagent 会话，本工具列全部对话。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "可选。按标题/预览关键词过滤（仅对明文可见部分生效；加密标题匹配不到）。"},
+                "encrypted_only": {"type": "boolean", "description": "可选。true 只列加密对话。"},
+                "limit": {"type": "integer", "description": "可选。最多返回条数，默认 50，最大 200。"}
+            },
+            "required": []
+        }
+    }
+}
+
+TOOL_REQUEST_CONVERSATION_ACCESS = {
+    "type": "function",
+    "function": {
+        "name": "request_conversation_access",
+        "description": "请求读取另一个 Flops 对话的内容（把它当作 sub agent 的产出/上下文来用）。两档：\n- **档 A（免授权，直接返回内容）**：目标是**本对话自己 spawn 的加密子对话**（其密钥镜像在本对话 meta 里），或目标是**本用户的明文对话**——直接返回其消息/摘要。\n- **档 B（需用户授权）**：目标是不归本对话所有的加密对话（没有可达密钥）——本工具会**挂起本轮**并请求用户在客户端弹窗授权；用户同意时客户端会帮忙解密该对话的密钥回传，随后本轮自动续起并拿到内容。此时工具先返回 pending 状态。\n先用 list_conversations 定位目标 id。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_conversation_id": {"type": "string", "description": "要访问的目标对话 id（来自 list_conversations）。"},
+                "reason": {"type": "string", "description": "访问理由（会展示给用户看，档 B 授权弹窗里说明『agent 想访问 XX 用于 …』）。"},
+                "limit": {"type": "integer", "description": "可选。返回消息条数上限（取尾部），默认 20，最大 100。"}
+            },
+            "required": ["target_conversation_id", "reason"]
+        }
+    }
 }

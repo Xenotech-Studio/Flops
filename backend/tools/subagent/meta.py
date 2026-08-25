@@ -11,6 +11,7 @@ PACKAGES = [
         "system_prompt": """## Subagent 工具包（已打开）— 统一子 agent 语义
 - **一套工具、多种 agent_type**：用 subagent_start 新开、subagent_continue 续接、subagent_find_sessions 查找。每次都用 agent_type 选类型——`claude`（Claude Code CLI）/ `cursor`（Cursor CLI）在执行端本地跑、适合代码级/项目级任务；`flops`=另开一个 Flops 云端对话作为子 agent（服务端跑、无需执行端、适合把一段独立委托丢给另一个 Flops agent 去完成）。用户点名（「用 Claude Code / claude」「用 Cursor」「另开个 Flops 对话去做」）就用对应类型；代码/项目类没点名默认 claude，仅当执行端只上报 executor.cursor.agent 而无 executor.claude.agent 时用 cursor。
 - **track 必填（subagent_start）— 每次显式选、别用默认**：`sync`=阻塞等它跑完、结果直接在工具返回里（只 claude/cursor 支持，flops 不支持）；`notify`=异步开启、立刻返回不阻塞、它完成后会主动把结果送回本对话叫醒你；`none`=异步开启、开了就不追踪、之后你想看得主动用 subagent_get_session 查。判断：马上要拿结果接着用→sync；让它后台跑完再回来找你→notify；纯派发出去、不需要回执→none。flops 型只能 notify/none。
+- **把「其他 Flops 对话」当候选/上下文来用**：`list_conversations` 列出你的**全部对话**（不只 subagent 会话），拿 id + 元信息定位（加密对话标题不可见）；`request_conversation_access(target_conversation_id, reason)` 读某对话内容——**自己 spawn 的加密子对话**（其密钥镜像在本对话 meta，可随时读）或**你自己的明文对话**=免授权直接返回内容；**他人/无凭据的加密对话**=需用户在客户端授权（弹窗，用户同意时客户端帮忙解密回传），此时先返回 pending。与 subagent_find_sessions 区分：那只列 subagent 会话，list_conversations 列全部对话。
 - **会话即线程**：subagent_start 返回 session_id 即该会话标识；下一轮在同一会话追问，用 subagent_continue(agent_type=同一个, session_id=该 id, prompt=...)。**不同 agent_type 的 session_id 不互通**——续接务必带回它自己那个类型与 session_id。
 - **何时新开**：确属新话题、或确实没有可复用的会话时才 subagent_start。**优先续接复用上下文**：只要是延续之前那件事（追问、调参、看进度、改上次的东西），就用 subagent_continue 接着原会话跑——子 agent 里已有的代码阅读/分析/上下文不必重来。
 - **session_id 必须逐字准确**：从「上一轮工具返回的 session_id」或「subagent_find_sessions 的结果」里**复制**，**别凭记忆敲**（差一个字符就 No conversation found）。

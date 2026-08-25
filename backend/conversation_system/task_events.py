@@ -190,6 +190,33 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
     return chr(10).join(lines)
 
 
+def _format_conversation_access_result_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """档 B 授权解密桥结果（approved/rejected）→ isMeta 正文（工作包 3）。"""
+    decision = str(event.get("decision") or "").strip()
+    target = str(event.get("target_conversation_id") or "").strip()
+    reason = str(event.get("reason") or "").strip()
+    if decision == "approved":
+        lines = [
+            "【对话访问授权 · 已通过】",
+            f"- 目标对话: {target}",
+        ]
+        if reason:
+            lines.append(f"- 理由: {reason}")
+        lines.append("")
+        lines.append(
+            "用户已授权你读取该对话。现在再次调用 "
+            f"request_conversation_access(target_conversation_id=\"{target}\", reason=…) 即可读到它的内容"
+            "（一次性授权，读完即失效；若要长期复用，可把结果存进你自己对话的加密 meta 字段）。"
+        )
+        return "\n".join(lines)
+    lines = ["【对话访问授权 · 被拒绝】", f"- 目标对话: {target}"]
+    if reason:
+        lines.append(f"- 理由: {reason}")
+    lines.append("")
+    lines.append("用户拒绝了本次访问请求。请不要再尝试读取该对话，改用其它信息来源或询问用户。")
+    return "\n".join(lines)
+
+
 def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     """subagent 一轮完成（track=notify）→ isMeta 正文（S7）。flops（云端对话）与 CLI（claude/cursor）通用。
 
@@ -244,6 +271,8 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
         return _format_wechat_message_as_meta_user_content(event)
     if _kind == "subagent_done":
         return _format_subagent_done_as_meta_user_content(event)
+    if _kind == "conversation_access_result":
+        return _format_conversation_access_result_as_meta_user_content(event)
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")
