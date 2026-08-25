@@ -195,10 +195,22 @@ def get_available_domains():
     """
     domains = []
 
+    # 「分组包」：自身不带工具，价值在于一条总述简介 + 打开后放出的子包索引
+    # （如 /tools/on_executor 之于 basic / terminal / browser）。没有这一条的话，
+    # 无工具的包会被下面的 TOOL_REGISTRY 判据整个滤掉 —— 父包不进目录，
+    # 子包的 parent_of() 就找不到父，折叠层级也就无从谈起（见 llm_system/prompts.py
+    # 的 format_available_packages_block：父子关系按路径前缀判，且父必须在目录里）。
+    group_paths = {
+        p.rsplit("/", 1)[0]
+        for p in DOMAIN_INFO
+        if p.count("/") > 1 and p.rsplit("/", 1)[0] in DOMAIN_INFO
+    }
+
     for path, info in DOMAIN_INFO.items():
         if path == "/tools":
             continue
-        if path in TOOL_REGISTRY and TOOL_REGISTRY[path]:
+        has_tools = bool(TOOL_REGISTRY.get(path))
+        if has_tools or path in group_paths:
             domains.append({
                 "path": path,
                 "name": info["name"],

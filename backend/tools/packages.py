@@ -34,7 +34,7 @@ PACKAGE_META_MODULES: List[str] = [
     "tools.stream_test",         # /tools/dev（内联）
     "tools.skills.meta",         # /tools/skills（执行端虚拟包）
     "tools.subagent.meta",       # /tools/subagent（执行端虚拟包）
-    "tools.on_executor.meta",    # /tools/on_executor/basic（执行端虚拟包）
+    "tools.on_executor.meta",    # /tools/on_executor（分组包）+ basic/cocoder/cobrowser（执行端虚拟包）
     "tools.on_resource_node.meta",  # /tools/on_resource_node/wechat（资源节点虚拟包）
 ]
 
@@ -52,9 +52,10 @@ _ORDER: List[str] = [
     "/tools/flowdoc/paper",
     "/tools/flowdoc/transcription",
     "/tools/skills",
+    "/tools/on_executor",
     "/tools/on_executor/basic",
-    "/tools/on_executor/terminal",
-    "/tools/on_executor/browser",
+    "/tools/on_executor/cocoder",
+    "/tools/on_executor/cobrowser",
     "/tools/on_resource_node/wechat",
     "/tools/subagent",
     "/tools/flowdrive",

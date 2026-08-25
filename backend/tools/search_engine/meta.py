@@ -7,7 +7,7 @@ PACKAGES = [
     {
         "path": '/tools/web_search',
         "name": "Web search 工具包",
-        "description": "网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。",
+        "description": "网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。",
         "system_prompt": """## Web search 工具包（已打开）
 - search_engine：支持并行多查询——queries 为数组，可一次传多条搜索句（如 [\"角度1\", \"角度2\"]），并行执行后合并去重。**默认返回全部去重结果、不做 AI 精选**；top_n、search_goal 均为可选、一般不传，由你自己在后续读页时挑选链接。仅当去重结果过多、且确需 AI 按目标压缩为少数几条时，才传 top_n（正整数）并附 search_goal。仅产出链接列表，不获取页面正文；要确定实情须对选中链接再调 **read_page_subagent**（概括）与/或 **read_page_raw**（原文）。
 - 搜索引擎：参数名必须为 **search_mode**（不要用 search_engine）；选 Google 时值必须为 **google_serp_api**（不要写 google）。(1) tencent-api 默认；(2) google_serp_api 为 Google，质量最佳，需 SERPAPI_API_KEY；(3) bing_serp_api / ddg_serp_api 为备选。
