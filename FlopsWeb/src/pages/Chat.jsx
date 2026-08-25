@@ -1178,9 +1178,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const requester = String(payload?.requester_conversation_id || conversationIdRef.current || '').trim();
       if (!requestId || (decision !== 'approve' && decision !== 'reject') || !requester) return;
       if (submittingAuthorizationId) return;
+      // 乐观态**在 await 之前**就置好（与 safety 同款）：右上角 badge 立刻从「待授权」变「提交中」/「已拒绝」，
+      // 按钮离开 awaiting_authorization 分支消失，不再出现「按钮提交中 + badge 待授权」并存。
+      const optimisticStatus = decision === 'approve' ? 'confirming' : 'rejected_by_user';
       try {
         setSubmittingAuthorizationId(requestId);
-        patchToolBlocksByAuthRequestId(requestId, { authorization_error: '' });
+        patchToolBlocksByAuthRequestId(requestId, { status: optimisticStatus, authorization_error: '' });
         let body;
         let url;
         if (kind === 'access') {
@@ -1217,14 +1220,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             j && j.detail ? (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)) : `HTTP ${res.status}`,
           );
         }
-        // 成功：本卡离开 awaiting_authorization（按钮消失）；续起是新 run，主动接回续跑结果。
-        patchToolBlocksByAuthRequestId(requestId, {
-          status: decision === 'approve' ? 'confirming' : 'rejected_by_user',
-        });
+        // 成功：乐观态已置（confirming/rejected），本卡离开 awaiting_authorization；续起是新 run，主动接回。
         pollResumeRunRef.current?.(requester);
       } catch (e) {
         console.error('[authorization/decision]', e);
-        patchToolBlocksByAuthRequestId(requestId, { authorization_error: e?.message || String(e) });
+        // 失败回滚：让授权卡重新出现供重试（与 safety 回滚到 awaiting_confirmation 同款）。
+        patchToolBlocksByAuthRequestId(requestId, { status: 'awaiting_authorization', authorization_error: e?.message || String(e) });
       } finally {
         setSubmittingAuthorizationId('');
       }
