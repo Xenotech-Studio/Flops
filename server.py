@@ -1259,28 +1259,75 @@ async def _execute_flops_subagent(
         prompt = str(a.get("prompt") or "").strip()
         if not child_cid or not prompt:
             return {"success": False, "error": "subagent_continue 需要 session_id 与 prompt", "tool_name": function_name}
-        rec = get_subagent_session(redis_client_user, user_id, child_cid)
-        if rec is None or rec.get("kind") != "flops":
-            return {"success": False, "error": f"未找到 flops 子 agent 会话 {child_cid}", "tool_name": function_name}
-        now = datetime.now().isoformat()
-        # 加密 child：取 child_K_conv（父 meta map）→ 续接消息密文化 + wire 驱动
+        # [S-align 期三] 目标可以是**任意**本用户对话（不必是注册 subagent 子会话）：明文对话 / 本对话自
+        # spawn 的加密子对话（父有钥）直接发；无钥加密对话 → 档B**发消息授权**（复用 access 授权凭据=目标
+        # K_conv、复用 /access/decision 决策端点，authorization_action=send 仅改前端文案）。
+        tkey = f"conversation:{user_id}:{child_cid}"
+        if not redis_client_user or not redis_client_user.exists(tkey):
+            return {"success": False, "error": f"目标对话不存在或不属于你: {child_cid}", "tool_name": function_name}
         try:
-            _craw = redis_client_user.get(f"conversation:{user_id}:{child_cid}")
-            _child_meta = json.loads(_craw) if _craw else {}
+            _child_meta = json.loads(redis_client_user.get(tkey))
+            if not isinstance(_child_meta, dict):
+                _child_meta = {}
         except Exception:
             _child_meta = {}
+        rec = get_subagent_session(redis_client_user, user_id, child_cid)  # 非注册对话时为 None
+        now = datetime.now().isoformat()
         _child_enc = bool(_child_meta.get("encrypted"))
-        _child_wire = None
         _content = _build_subagent_user_content(prompt, a.get("image_urls"))
         _item: Dict[str, Any] = {
             "role": "user", "content": _content,
             "metadata": {"timestamp": now, "subagent_delegation": True},
         }
+        _ck = None
         if _child_enc:
+            # 先试父镜像 key（本对话自 spawn 的加密子对话，ambient=本对话 K_conv）
             _ck = _get_encrypted_child_kconv(user_id, child_cid, _child_meta)
             if not _ck:
-                return {"success": False, "tool_name": function_name,
-                        "error": "该加密 flops 子对话的密钥只在其父对话内可解；请在父对话里对它 continue（跨对话读取属授权桥能力，尚未开放）。"}
+                # 档B：发消息授权。命中一次性凭据（/access/decision 批准时存的目标 K_conv）→ 用它加密外发。
+                try:
+                    from data_crypto import keystash as _keystash
+                    _ck = _keystash.take(f"kconv:access:{conversation_id}:{child_cid}")
+                except Exception:
+                    _ck = None
+                if not _ck:
+                    if bool(a.get("__resume_no_new_request")):
+                        return {"success": False, "status": "authorization_expired", "tool_name": function_name,
+                                "target_conversation_id": child_cid,
+                                "error": "一次性发送授权凭据已失效（可能服务在授权后短暂重启）"}
+                    _reason = str(a.get("reason") or "").strip()
+                    _req_id = uuid.uuid4().hex
+                    _areq = {
+                        "request_id": _req_id, "requester_conversation_id": conversation_id,
+                        "target_conversation_id": child_cid, "reason": _reason, "mode": "send",
+                        "created_at": now, "status": "pending",
+                    }
+                    try:
+                        redis_client_user.set(_conv_access_req_key(user_id, _req_id),
+                                              json.dumps(_areq, ensure_ascii=False), ex=7 * 24 * 3600)
+                    except Exception:
+                        pass
+                    logging.getLogger(__name__).info(
+                        "[conv-send] 发送授权请求 req=%s requester=%s target=%s reason=%r",
+                        _req_id, conversation_id, child_cid, _reason[:80])
+                    try:
+                        _line = "data: " + json.dumps({
+                            "type": "conversation_access_request", "request_id": _req_id,
+                            "requester_conversation_id": conversation_id, "target_conversation_id": child_cid,
+                            "reason": _reason, "mode": "send",
+                        }, ensure_ascii=False) + "\n\n"
+                        asyncio.create_task(_inbox_sse_broadcast_line(user_id, _line))
+                    except Exception:
+                        pass
+                    return {
+                        "success": True, "grade": "B", "status": "needs_authorization",
+                        "authorization_kind": "access", "authorization_action": "send",
+                        "request_id": _req_id, "target_conversation_id": child_cid, "reason": _reason,
+                        "tool_name": function_name,
+                        "note": "已请求用户授权向该加密对话发消息。本次调用将挂起等待用户拍板：批准后自动续跑把消息真正发到目标对话，拒绝则返回拒绝——你无需重试或重新调用，等待即可。",
+                    }
+        _child_wire = None
+        if _ck is not None:
             try:
                 from conversation_system.message_crypto import encrypt_message_for_storage
                 _item = encrypt_message_for_storage(_item, _ck)  # content(str/数组) → content_ciphertext
@@ -1288,12 +1335,13 @@ async def _execute_flops_subagent(
                 pass
             _child_wire = _wrap_kconv_wire(_ck)
         push_send_queue_item(redis_client_user, user_id, child_cid, _item)
-        try:
-            upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "spawned"})
-        except Exception:
-            pass
-        # 续接时 spawner 又活跃 → 刷新寄存的 K_conv（延长 TTL / 覆盖，供本轮完成再次唤醒加密 spawner）
-        _stash_spawner_keys_for_subagent(child_cid)
+        # 注册 subagent 子会话才刷登记表 + 寄存 spawner key（唤醒加密 spawner）；任意对话不适用。
+        if rec is not None and rec.get("kind") == "flops":
+            try:
+                upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "spawned"})
+            except Exception:
+                pass
+            _stash_spawner_keys_for_subagent(child_cid)
 
         async def _kickoff_continue():
             try:
@@ -1303,11 +1351,22 @@ async def _execute_flops_subagent(
         asyncio.create_task(_kickoff_continue())
         return {
             "success": True, "agent_type": "flops", "session_id": child_cid,
-            "track": rec.get("track"), "status": "spawned",
-            "note": "已把追加消息投给 Flops 子 agent 并唤醒它继续跑。",
+            "track": (rec.get("track") if rec else None), "status": "spawned",
+            "tool_name": function_name,
+            "note": "已把消息投给目标 Flops 对话并唤醒它继续跑。",
         }
 
     if function_name == "subagent_find_sessions":
+        # [S-align 期二] scope=all → 列全部 Flops 对话（含加密标题挂起授权），与 list_conversations 同源；
+        # scope=spawned（默认）→ 只列注册的 subagent 子会话。
+        if str(a.get("scope") or "spawned").strip().lower() == "all":
+            return await _flops_list_conversations_or_authorize_titles(
+                user_id=user_id, requester_conversation_id=conversation_id,
+                keyword=str(a.get("keyword") or ""),
+                encrypted_only=bool(a.get("encrypted_only")),
+                want_titles=(a.get("request_title_decrypt", True) is not False),
+                limit=int(a.get("limit") or 50),
+            )
         recs = list_subagent_sessions(
             redis_client_user, user_id, kind="flops",
             running=(True if a.get("running") is True else None),
@@ -1330,49 +1389,33 @@ async def _execute_flops_subagent(
         child_cid = str(a.get("session_id") or "").strip()
         if not child_cid:
             return {"success": False, "error": "subagent_get_session 需要 session_id", "tool_name": function_name}
+        # [S-align 期一] 读取走统一「读任意对话或授权」helper：不再要求 session_id 必须是注册 subagent
+        # 会话——明文自有对话 / 本对话自 spawn 的加密子对话（父有钥）直接读；无钥加密对话内部走挂起
+        # 授权（复用档B机制，flops_runner.after_execute 据 needs_authorization 真挂起）。
         rec = get_subagent_session(redis_client_user, user_id, child_cid)
-        if rec is None or rec.get("kind") != "flops":
-            return {"success": False, "error": f"未找到 flops 子 agent 会话 {child_cid}", "tool_name": function_name}
-        conv = None
-        try:
-            conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, child_cid)
-        except Exception:
-            conv = None
-        msgs = (conv or {}).get("messages") or []
-        try:
-            _raw = redis_client_user.get(f"conversation:{user_id}:{child_cid}")
-            _cm = json.loads(_raw) if _raw else {}
-        except Exception:
-            _cm = {}
-        # 加密 child：取 child_K_conv（父 meta map）就地解末条 assistant；取不到 → 提示走父对话/授权桥
-        _child_kconv_read = None
-        if bool(_cm.get("encrypted")):
-            _child_kconv_read = _get_encrypted_child_kconv(user_id, child_cid, _cm)
-        last_assistant = ""
-        for m in reversed(msgs):
-            if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
-                _mm = m
-                if _child_kconv_read is not None:
-                    try:
-                        from conversation_system.message_crypto import decrypt_message_for_use
-                        _mm = decrypt_message_for_use(m, _child_kconv_read)
-                    except Exception:
-                        _mm = m
-                last_assistant = _extract_text_from_message_content(_mm.get("content") or "")
-                if last_assistant:
-                    break
-        if not last_assistant and bool(_cm.get("encrypted")) and _child_kconv_read is None:
-            last_assistant = "（该加密 flops 子对话内容只在其父对话内可解；请在父对话里查看，或走授权桥。）"
-        is_running = bool(str(_cm.get("active_chat_v2_run_id") or "").strip()) or rec.get("status") in ("spawned", "running", "awaiting_input")
-        return {
-            "success": True, "agent_type": "flops", "session_id": child_cid,
-            "status": rec.get("status"), "track": rec.get("track"),
-            "title": rec.get("title"), "prompt_preview": rec.get("prompt_preview"),
-            "is_running": is_running,
-            "message_count": len(msgs),
-            "last_assistant_message": last_assistant,
-            "result_summary": rec.get("result_summary"),
-        }
+        res = await _flops_read_conversation_or_authorize(
+            user_id=user_id, requester_conversation_id=conversation_id,
+            target=child_cid, limit=int(a.get("limit") or 20),
+            reason=str(a.get("reason") or "作为子 agent 上下文读取该对话内容"),
+            resume_no_new_request=bool(a.get("__resume_no_new_request")),
+        )
+        if not isinstance(res, dict):
+            return {"success": False, "tool_name": function_name, "agent_type": "flops", "error": "读取失败"}
+        res["agent_type"] = "flops"
+        res["tool_name"] = function_name
+        res.setdefault("session_id", child_cid)
+        # 若是注册 subagent 会话且已成功读到内容（非挂起授权）→ 叠加登记表富元数据，供编排侧判运行态。
+        if (
+            rec is not None and rec.get("kind") == "flops"
+            and res.get("success") and res.get("status") != "needs_authorization"
+        ):
+            res["track"] = rec.get("track")
+            res["subagent_status"] = rec.get("status")
+            res["title"] = res.get("title") or rec.get("title")
+            res["prompt_preview"] = rec.get("prompt_preview")
+            res["result_summary"] = rec.get("result_summary")
+            res["is_running"] = rec.get("status") in ("spawned", "running", "awaiting_input")
+        return res
 
     if function_name == "subagent_stop":
         child_cid = str(a.get("session_id") or "").strip()
@@ -6309,6 +6352,9 @@ def _project_pending_interaction(out: dict, user_id: str, conversation_id: str) 
                     "requester_conversation_id": str(_ar.get("requester_conversation_id") or conversation_id),
                     "target_conversation_id": str(_ar.get("target_conversation_id") or ""),
                     "reason": _ar.get("reason") or "",
+                    # send 写授权（subagent_continue）vs read 读授权（subagent_get_session /
+                    # request_conversation_access）：仅供前端切文案，重载后仍显示对的那套。
+                    "action": ("send" if _ar.get("mode") == "send" else "read"),
                 }
     except Exception:
         pass
@@ -6673,17 +6719,22 @@ _TITLES_REQ_DEDUP_TTL = 120           # 同一发起方 120s 内不重复弹窗
 _TITLES_MAX_BATCH = 50                # 一次最多请求解密 50 个加密标题
 
 
-async def _u_list_conversations(arguments, ctx):
-    a = arguments if isinstance(arguments, dict) else {}
-    limit = max(1, min(int(a.get("limit") or 50), 200))
-    keyword = str(a.get("keyword") or "").strip().lower()
-    enc_only = bool(a.get("encrypted_only"))
-    # 默认列表就会触发"请客户端授权批量解密加密标题"；agent 只想要 id 时可传 request_title_decrypt=false 关掉
-    want_titles = a.get("request_title_decrypt", True) is not False
+async def _flops_list_conversations_or_authorize_titles(
+    *, user_id: str, requester_conversation_id: str,
+    keyword: str = "", encrypted_only: bool = False,
+    want_titles: bool = True, limit: int = 50,
+) -> Dict[str, Any]:
+    """列全量 Flops 对话（把任意对话当可编排候选）；加密标题不可见时走挂起式批量解密授权。
+    list_conversations 与 subagent_find_sessions(agent_type=flops, scope=all) 共用这条路径
+    （S-align 期二收敛）。有隐藏标题时返回 status=titles_presented，由 flops_runner.after_execute
+    据此真挂起本轮，等用户在客户端点 允许/拒绝 → 续起 run 据决策重建列表。"""
+    limit = max(1, min(int(limit or 50), 200))
+    keyword = str(keyword or "").strip().lower()
+    enc_only = bool(encrypted_only)
     if not redis_client_user:
         return {"success": False, "error": "storage unavailable"}
     try:
-        ids = redis_client_user.smembers(f"conversations:{ctx.user_id}") or []
+        ids = redis_client_user.smembers(f"conversations:{user_id}") or []
     except Exception:
         ids = []
     rows: List[Dict[str, Any]] = []
@@ -6693,7 +6744,7 @@ async def _u_list_conversations(arguments, ctx):
         if not cid:
             continue
         try:
-            raw = redis_client_user.get(f"conversation:{ctx.user_id}:{cid}")
+            raw = redis_client_user.get(f"conversation:{user_id}:{cid}")
             meta = json.loads(raw) if raw else {}
         except Exception:
             meta = {}
@@ -6708,7 +6759,7 @@ async def _u_list_conversations(arguments, ctx):
         # 近 5min 已授权解密过 → 缓存里有明文标题，直接用，不再算进 hidden
         if title_hidden:
             try:
-                _cached = redis_client_user.get(_conv_title_plain_cache_key(ctx.user_id, cid))
+                _cached = redis_client_user.get(_conv_title_plain_cache_key(user_id, cid))
             except Exception:
                 _cached = None
             if _cached:
@@ -6724,8 +6775,8 @@ async def _u_list_conversations(arguments, ctx):
             "encrypted": encrypted,
             "title": (title_plain if title_plain else ("[加密标题·需授权解密]" if title_hidden else "")),
             "title_source": title_source,
-            "is_own_subagent_child": (str(meta.get("subagent_spawner_conversation_id") or "") == ctx.conversation_id),
-            "is_current": (cid == ctx.conversation_id),
+            "is_own_subagent_child": (str(meta.get("subagent_spawner_conversation_id") or "") == requester_conversation_id),
+            "is_current": (cid == requester_conversation_id),
         })
         if title_hidden:
             hidden_ids.append(cid)
@@ -6736,65 +6787,89 @@ async def _u_list_conversations(arguments, ctx):
         "success": True,
         "conversations": rows,
         "total": len(rows),
-        "note": "标题为明文的可直接定位；要读某对话内容用 request_conversation_access（自己 spawn 的加密子对话或自己的明文对话免授权，他人加密对话需用户授权）。",
+        "note": "标题为明文的可直接定位；要读某对话内容用 subagent_get_session(agent_type=flops, session_id=对话id)（自己 spawn 的加密子对话或自己的明文对话免授权，他人加密对话需用户授权）。",
     }
 
     # 有加密标题仍不可见 → **挂起式**（像敏感操作确认的阻塞等待模式）：登记请求 + 发 SSE 授权窗，
-    # 返回 status=titles_presented 作为触发信号；flops_runner.after_execute 据此挂 _block_wait("titles")
-    # 阻塞本工具调用，直到用户在客户端点 允许/拒绝（或超时）。approve → 直接返回明文标题列表，
-    # reject/超时 → 返回密文标题列表。服务端没有 K_user，用户不点就无法帮 agent 解密标题。
+    # 返回 status=titles_presented 作为触发信号；flops_runner.after_execute 据此真挂起本轮，
+    # 直到用户在客户端点 允许/拒绝（或超时）。approve → 直接返回明文标题列表，reject/超时 → 返回
+    # 密文标题列表。服务端没有 K_user，用户不点就无法帮 agent 解密标题。
     if hidden_ids and want_titles:
         hidden_ids = hidden_ids[:_TITLES_MAX_BATCH]
         _req_id = uuid.uuid4().hex
         _rec = {
             "request_id": _req_id,
             "kind": "titles",
-            "requester_conversation_id": ctx.conversation_id,
+            "requester_conversation_id": requester_conversation_id,
             "target_ids": hidden_ids,
             # base 密文行随请求记录一起持久化（7d，重启不丢）：续起重入时据此 + 明文缓存
-            # 重建 list_conversations 结果，无需重跑工具、也不依赖已结束那轮 run 的内存态。
+            # 重建列表结果，无需重跑工具、也不依赖已结束那轮 run 的内存态。
             "base_conversations": rows,
             "created_at": datetime.now().isoformat(),
             "status": "pending",
         }
         try:
-            redis_client_user.set(_conv_titles_req_key(ctx.user_id, _req_id), json.dumps(_rec, ensure_ascii=False), ex=_TITLES_REQ_TTL)
+            redis_client_user.set(_conv_titles_req_key(user_id, _req_id), json.dumps(_rec, ensure_ascii=False), ex=_TITLES_REQ_TTL)
         except Exception:
             pass
         logging.getLogger(__name__).info(
             "[conv-titles] 批量标题解密请求(挂起式) req=%s requester=%s count=%d",
-            _req_id, ctx.conversation_id, len(hidden_ids),
+            _req_id, requester_conversation_id, len(hidden_ids),
         )
         try:
             _line = "data: " + json.dumps({
                 "type": "conversation_titles_request",
                 "request_id": _req_id,
-                "requester_conversation_id": ctx.conversation_id,
+                "requester_conversation_id": requester_conversation_id,
                 "count": len(hidden_ids),
                 "target_ids": hidden_ids,
             }, ensure_ascii=False) + "\n\n"
-            asyncio.create_task(_inbox_sse_broadcast_line(ctx.user_id, _line))
+            asyncio.create_task(_inbox_sse_broadcast_line(user_id, _line))
         except Exception:
             pass
-        # 触发 block-wait：把重建最终结果所需的信息带回（conversations 密文行 + hidden_ids + req_id）。
+        # 触发挂起：把重建最终结果所需的信息带回（conversations 密文行 + hidden_ids + req_id）。
         resp["status"] = "titles_presented"
         resp["titles_request_id"] = _req_id
-        resp["requester_conversation_id"] = ctx.conversation_id
+        resp["requester_conversation_id"] = requester_conversation_id
         resp["hidden_ids"] = hidden_ids
-        resp["note"] = f"有 {len(hidden_ids)} 个加密对话的标题不可见；正在等待用户在客户端授权解密（本次调用会阻塞直到用户决策）。"
+        resp["note"] = f"有 {len(hidden_ids)} 个加密对话的标题不可见；正在等待用户在客户端授权解密（本次调用会挂起直到用户决策）。"
     return resp
 
 
-async def _u_request_conversation_access(arguments, ctx):
+async def _u_list_conversations(arguments, ctx):
+    # [S-align 期二] 已并入 subagent_find_sessions(agent_type=flops, scope=all)；保留注册作迁移期兼容。
     a = arguments if isinstance(arguments, dict) else {}
-    target = str(a.get("target_conversation_id") or "").strip()
-    reason = str(a.get("reason") or "").strip()
-    limit = max(1, min(int(a.get("limit") or 20), 100))
+    return await _flops_list_conversations_or_authorize_titles(
+        user_id=ctx.user_id, requester_conversation_id=ctx.conversation_id,
+        keyword=str(a.get("keyword") or ""), encrypted_only=bool(a.get("encrypted_only")),
+        want_titles=(a.get("request_title_decrypt", True) is not False),
+        limit=int(a.get("limit") or 50),
+    )
+
+
+async def _flops_read_conversation_or_authorize(
+    *, user_id: str, requester_conversation_id: str, target: str,
+    limit: int = 20, reason: str = "", resume_no_new_request: bool = False,
+) -> Dict[str, Any]:
+    """读一个 Flops 对话内容，缺钥时走挂起授权桥。request_conversation_access 与
+    subagent_get_session(flops) 共用这条读取/授权路径（S-align 期一收敛）：
+
+    - 档 A-1：明文自有对话 → 服务器直接可读，免授权；
+    - 档 A-2：本对话自 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权；
+    - 档 B：加密且非本对话可解 → keystash 命中一次性授权凭据即读取（读完即弃）；否则登记
+      conv_access_req + 发 SSE 授权窗 + 返回 needs_authorization，由 flops_runner.after_execute
+      截断落库挂起标记、真挂起本轮，等用户在客户端点 允许/拒绝 → 续起 run 重跑发起它的工具。
+
+    requester_conversation_id = 发起读取的对话：授权凭据 keystash 键 kconv:access:{requester}:{D}
+    与决策端点归属校验都用它。resume_no_new_request=True 时（续起重入）凭据失效不再新建请求，
+    直接回 authorization_expired 让 agent 重新发起。
+    """
+    limit = max(1, min(int(limit or 20), 100))
     if not target:
         return {"success": False, "error": "target_conversation_id 必填"}
     if not redis_client_user:
         return {"success": False, "error": "storage unavailable"}
-    tkey = f"conversation:{ctx.user_id}:{target}"
+    tkey = f"conversation:{user_id}:{target}"
     if not redis_client_user.exists(tkey):
         return {"success": False, "error": f"目标对话不存在或不属于你: {target}"}
     try:
@@ -6806,21 +6881,21 @@ async def _u_request_conversation_access(arguments, ctx):
     encrypted = bool(tmeta.get("encrypted"))
     # 档 A-1：明文自有对话 → 服务器直接可读，免授权
     if not encrypted:
-        content = _read_conversation_with_kconv(ctx.user_id, target, None, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, None, limit=limit)
         if content is None:
             return {"success": False, "error": "读取目标对话失败"}
         return {"success": True, "grade": "A", "access": "plaintext_own", **content}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
-    _ck = _get_encrypted_child_kconv(ctx.user_id, target, tmeta)
+    _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:
-        content = _read_conversation_with_kconv(ctx.user_id, target, _ck, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, _ck, limit=limit)
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
         return {"success": True, "grade": "A", "access": "own_subagent_child", **content}
-    # 档 B：加密且非本对话可解 → 授权解密桥（工作包 3）。
+    # 档 B：加密且非本对话可解 → 授权解密桥。
     # 先看「是否已被授权」：用户批准时 /access/decision 已把 D 的 K_conv 暂存进 keystash（内核内存，
     # 不落盘），键 kconv:access:{A}:{D}。take 命中 → 本次读取（一次性，读完即弃，符合默认一次性授权）。
-    _grant_name = f"kconv:access:{ctx.conversation_id}:{target}"
+    _grant_name = f"kconv:access:{requester_conversation_id}:{target}"
     _granted = None
     try:
         from data_crypto import keystash as _keystash
@@ -6828,7 +6903,7 @@ async def _u_request_conversation_access(arguments, ctx):
     except Exception:
         _granted = None
     if _granted:
-        content = _read_conversation_with_kconv(ctx.user_id, target, _granted, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, _granted, limit=limit)
         if content is None:
             return {"success": False, "error": "读取目标对话失败（授权已到但读取失败）"}
         return {"success": True, "grade": "B", "access": "authorized_once", **content,
@@ -6836,16 +6911,16 @@ async def _u_request_conversation_access(arguments, ctx):
     # 续起重入专用：授权已批准、但一次性凭据（keystash）已失效（如决策后进程重启，keystash 是
     # 内核内存态、不落盘）。此时不再新建一次授权请求 + 弹窗（会产生孤儿请求），直接回失效信号，
     # 由 apply_resume 转成明确的 authorization_expired 提示让 agent 重新发起。
-    if isinstance(a, dict) and a.get("__resume_no_new_request"):
+    if resume_no_new_request:
         return {"success": False, "status": "authorization_expired",
                 "target_conversation_id": target,
                 "error": "一次性授权凭据已失效（可能服务在授权后短暂重启）"}
     # 未授权 → 登记授权请求 + 发 SSE 授权窗 + 挂起（真挂起：after_execute 据 needs_authorization
-    # 截断落库挂起标记、run 收尾结束，等用户点 允许/拒绝 → 续起 run 重跑本工具读到内容/回拒绝）。
+    # 截断落库挂起标记、run 收尾结束，等用户点 允许/拒绝 → 续起 run 重跑发起工具读到内容/回拒绝）。
     _req_id = uuid.uuid4().hex
     _areq = {
         "request_id": _req_id,
-        "requester_conversation_id": ctx.conversation_id,
+        "requester_conversation_id": requester_conversation_id,
         "target_conversation_id": target,
         "reason": reason,
         "limit": limit,
@@ -6854,7 +6929,7 @@ async def _u_request_conversation_access(arguments, ctx):
     }
     try:
         redis_client_user.set(
-            _conv_access_req_key(ctx.user_id, _req_id),
+            _conv_access_req_key(user_id, _req_id),
             json.dumps(_areq, ensure_ascii=False), ex=7 * 24 * 3600,
         )
     except Exception:
@@ -6862,18 +6937,18 @@ async def _u_request_conversation_access(arguments, ctx):
     # 审计日志
     logging.getLogger(__name__).info(
         "[conv-access] 授权请求 req=%s requester=%s target=%s reason=%r",
-        _req_id, ctx.conversation_id, target, reason[:80],
+        _req_id, requester_conversation_id, target, reason[:80],
     )
     # SSE 授权窗（镜像 task_status 卡形态）：客户端据此弹「agent 想访问 XX，是否允许」
     try:
         _line = "data: " + json.dumps({
             "type": "conversation_access_request",
             "request_id": _req_id,
-            "requester_conversation_id": ctx.conversation_id,
+            "requester_conversation_id": requester_conversation_id,
             "target_conversation_id": target,
             "reason": reason,
         }, ensure_ascii=False) + "\n\n"
-        asyncio.create_task(_inbox_sse_broadcast_line(ctx.user_id, _line))
+        asyncio.create_task(_inbox_sse_broadcast_line(user_id, _line))
     except Exception:
         pass
     return {
@@ -6885,6 +6960,21 @@ async def _u_request_conversation_access(arguments, ctx):
         "reason": reason,
         "note": "已请求用户在客户端授权访问该加密对话。本次工具调用将挂起等待用户拍板：批准后会自动续跑并把对话内容作为本工具的返回值给你，拒绝则返回拒绝结果——你无需自己重试或重新调用，等待即可。",
     }
+
+
+async def _u_request_conversation_access(arguments, ctx):
+    # [S-align 期一] 已并入 subagent_get_session(agent_type=flops)；保留注册作迁移期兼容，
+    # 读任意对话/档B授权统一走 _flops_read_conversation_or_authorize。新调用推荐改用 subagent_get_session。
+    a = arguments if isinstance(arguments, dict) else {}
+    target = str(a.get("target_conversation_id") or "").strip()
+    reason = str(a.get("reason") or "").strip()
+    if not target:
+        return {"success": False, "error": "target_conversation_id 必填"}
+    return await _flops_read_conversation_or_authorize(
+        user_id=ctx.user_id, requester_conversation_id=ctx.conversation_id,
+        target=target, limit=int(a.get("limit") or 20), reason=reason,
+        resume_no_new_request=bool(a.get("__resume_no_new_request")),
+    )
 
 
 for _dom2, _name2, _adapter2 in [

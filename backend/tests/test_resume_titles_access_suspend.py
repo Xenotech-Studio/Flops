@@ -213,6 +213,26 @@ def test_suspend_truncated_tool_calls_survive_encrypt_roundtrip():
         "修复后：截断的挂起 tool_call 落库存活,续起能找到"
 
 
+def _titles_marker_findsessions():
+    return {"kind": "titles_authorization", "tool_call_id": TID,
+            "tool_name": "subagent_find_sessions", "titles_request_id": "REQ1"}
+
+
+def test_titles_via_find_sessions_scope_all_approve_rebuilds():
+    """S-align 期二：list_conversations 的标题授权收敛进 subagent_find_sessions(scope=all)。挂起
+    marker.tool_name 现在可能是 subagent_find_sessions；titles 续起不重跑工具、据 Redis 请求记录 +
+    明文缓存重建列表，approve 仍产出明文标题，且 resumed SSE 事件带对应 tool_name。"""
+    import json as _json
+    outcome, messages = _run_apply(_titles_store("approved"), marker=_titles_marker_findsessions(),
+                                   tool_name="subagent_find_sessions")
+    assert outcome.should_return is False
+    rowA = next(r for r in outcome.ui_result["conversations"] if r["id"] == "encA")
+    assert rowA["title"] == "我的加密项目日记" and rowA["title_source"] == "authorized"
+    evt = _json.loads(outcome.sse_event)
+    assert evt.get("resumed") is True and evt.get("tool_call_id") == TID
+    assert evt.get("tool_name") == "subagent_find_sessions", "resumed 事件须带发起工具名"
+
+
 def test_titles_reject_keeps_ciphertext():
     outcome, messages = _run_apply(_titles_store("rejected", with_plain=False),
                                    marker=_titles_marker(), tool_name="list_conversations")
@@ -307,6 +327,102 @@ def test_access_reject_injects_rejection():
     res = outcome.ui_result
     assert res.get("status") == "rejected" and res.get("success") is False
     assert "禁止重试" in res.get("agent_hint", "")
+
+
+# ───────────── L2b: access via subagent_get_session（S-align 期一读对齐回归） ─────────────
+# 读任意对话/档B授权收敛进 subagent_get_session(flops)：授权挂起的 marker.tool_name 现在可能是
+# "subagent_get_session"，apply_resume 必须据 marker.tool_name **重跑发起它的那个工具**（而非写死
+# request_conversation_access），否则续起会调错工具、拿不到内容。
+
+def _access_marker_getsession():
+    return {"kind": "conversation_access", "tool_call_id": TID,
+            "tool_name": "subagent_get_session", "access_request_id": "AREQ1",
+            "target_conversation_id": "targetD",
+            "parsed_tool_args": {"agent_type": "flops", "session_id": "targetD"}}
+
+
+def test_access_via_get_session_reinvokes_get_session():
+    """approve + 凭据在：apply_resume 必须以 marker.tool_name=subagent_get_session 重跑（带
+    __resume_no_new_request），把读到的内容注入续跑——证明读对齐后续起走对了工具。"""
+    seen = {}
+
+    async def _exec(call, **kw):
+        seen["name"] = call.function.name
+        args = json.loads(call.function.arguments)
+        assert args.get("__resume_no_new_request") is True, "续起重跑须带禁新建请求标记"
+        assert args.get("session_id") == "targetD", "须带回原 session_id"
+        return {"success": True, "grade": "B", "access": "authorized_once", "agent_type": "flops",
+                "tool_name": "subagent_get_session",
+                "messages": [{"role": "assistant", "content": "被读对话的尾部内容"}]}
+
+    outcome, messages = _run_apply(_access_store("approved"), marker=_access_marker_getsession(),
+                                   execute_tool_fn=_exec, tool_name="subagent_get_session")
+    assert outcome.should_return is False
+    assert seen.get("name") == "subagent_get_session", "续起须重跑 subagent_get_session，而非 request_conversation_access"
+    res = outcome.ui_result
+    assert res.get("access") == "authorized_once" and "agent_hint" in res
+    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
+    assert len(tool_msgs) == 1 and "authorized_once" in tool_msgs[0]["content"]
+
+
+def test_access_via_get_session_reject_injects_rejection():
+    outcome, messages = _run_apply(_access_store("rejected"), marker=_access_marker_getsession(),
+                                   tool_name="subagent_get_session")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res.get("status") == "rejected" and res.get("success") is False
+    assert "禁止重试" in res.get("agent_hint", "")
+
+
+def _send_marker_continue():
+    return {"kind": "conversation_access", "tool_call_id": TID,
+            "tool_name": "subagent_continue", "access_request_id": "AREQ1",
+            "target_conversation_id": "targetD",
+            "parsed_tool_args": {"agent_type": "flops", "session_id": "targetD", "prompt": "帮我对账"}}
+
+
+def test_send_via_continue_reinvokes_continue():
+    """S-align 期三写对齐：向无钥加密对话发消息的授权与读授权共用 conversation_access 挂起/续起机制。
+    approve + 凭据在 → apply_resume 据 marker.tool_name=subagent_continue **重跑 continue**（带
+    __resume_no_new_request + 原 prompt），把发送结果注入续跑（证明写授权续起走对了工具）。"""
+    seen = {}
+
+    async def _exec(call, **kw):
+        seen["name"] = call.function.name
+        args = json.loads(call.function.arguments)
+        assert args.get("__resume_no_new_request") is True, "续起重跑须带禁新建请求标记"
+        assert args.get("session_id") == "targetD" and args.get("prompt") == "帮我对账", "须带回目标会话+消息内容"
+        return {"success": True, "grade": "B", "status": "spawned", "agent_type": "flops",
+                "tool_name": "subagent_continue", "session_id": "targetD",
+                "note": "已把消息投给目标 Flops 对话并唤醒它继续跑。"}
+
+    outcome, messages = _run_apply(_access_store("approved"), marker=_send_marker_continue(),
+                                   execute_tool_fn=_exec, tool_name="subagent_continue")
+    assert outcome.should_return is False
+    assert seen.get("name") == "subagent_continue", "写授权续起须重跑 subagent_continue"
+    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
+    assert len(tool_msgs) == 1 and "spawned" in tool_msgs[0]["content"]
+
+
+def test_send_via_continue_reject_injects_rejection():
+    outcome, messages = _run_apply(_access_store("rejected"), marker=_send_marker_continue(),
+                                   tool_name="subagent_continue")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res.get("status") == "rejected" and res.get("success") is False
+    assert "禁止重试" in res.get("agent_hint", "")
+
+
+def test_access_via_get_session_expired_hint_is_tool_neutral():
+    """凭据失效提示不再写死某个工具名——应能覆盖 subagent_get_session / request_conversation_access 两者。"""
+    async def _exec(call, **kw):
+        return {"success": False, "status": "authorization_expired", "target_conversation_id": "targetD",
+                "error": "一次性授权凭据已失效"}
+
+    outcome, _ = _run_apply(_access_store("approved"), marker=_access_marker_getsession(),
+                            execute_tool_fn=_exec, tool_name="subagent_get_session")
+    hint = outcome.ui_result.get("agent_hint", "")
+    assert "重新调用" in hint and "subagent_get_session" in hint, "过期提示应中性且点名 subagent_get_session"
 
 
 # ───────────── L0: stage_authorization_suspend（截断 + 标记 + 落库） ─────────────

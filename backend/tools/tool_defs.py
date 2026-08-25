@@ -384,13 +384,14 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "subagent_continue",
-            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。",
+            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**无钥的加密对话** → 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "与被续接会话相同的子 agent 类型。"},
-                    "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id）。"},
+                    "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id；flops 型可为任意 Flops 对话 id）。"},
                     "prompt": {"type": "string", "description": "本轮追问/追加任务内容。"},
+                    "reason": {"type": "string", "description": "可选，仅 flops 型向无钥加密对话发消息时用：会展示在授权弹窗里说明『agent 想向 XX 对话发消息用于 …』。"},
                     "image_urls": {"type": "array", "items": {"type": "string"}, "description": "可选，仅 flops 型有效。本轮追加给子 agent 看的图片 COS HTTPS 直链数组（最多 4 张），用法同 subagent_start。claude/cursor 型忽略。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;应与该会话所在执行端一致。"},
                     "cwd": {"type": "string", "description": "可选。工作目录，建议绝对路径；续接通常可不传，执行端会按 session 自动定位原始 cwd。"},
@@ -406,14 +407,17 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "subagent_find_sessions",
-            "description": "查找已有的 subagent 会话（用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」「还在跑的有哪些」时定位）。按 agent_type 去对应后端实时查（claude→读执行端 ~/.claude 原生会话），返回 session_id、标题、首条 prompt 摘要、更新时间、消息数、是否运行中；据此对选中的 session_id 调 subagent_get_session 看内容或 subagent_continue 续接。支持多字段组合筛选。需已打开 /tools/subagent。",
+            "description": "查找已有的 subagent 会话（用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」「还在跑的有哪些」时定位）。按 agent_type 去对应后端实时查（claude→读执行端 ~/.claude 原生会话），返回 session_id、标题、首条 prompt 摘要、更新时间、消息数、是否运行中；据此对选中的 session_id 调 subagent_get_session 看内容或 subagent_continue 续接。支持多字段组合筛选。需已打开 /tools/subagent。\n\n**flops 型的 scope（范围）**：scope=spawned（默认）只列注册的 subagent 会话（本用户经 subagent_start 起的 Flops 子对话）；scope=all 列**全部** Flops 对话（不限 subagent，把任意对话当可编排候选，返回 conversations 列表含 id/标题/是否加密），其中**加密对话的标题需用户授权才能看到明文**——有不可见标题时本次调用会挂起并请用户在客户端授权批量解密（可传 request_title_decrypt=false 只取 id 不触发弹窗）。scope=all 取代了旧的 list_conversations。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "要查的子 agent 类型。"},
+                    "scope": {"type": "string", "enum": ["spawned", "all"], "description": "可选，仅 flops 型。spawned（默认）=只列注册的 subagent 子会话；all=列全部 Flops 对话（含加密标题授权流）。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;不填则用当前会话默认执行端。"},
                     "cwd": {"type": "string", "description": "可选。限定在该项目下查，建议绝对路径；不填则跨所有项目。"},
-                    "keyword": {"type": "string", "description": "可选。关键词;在会话内容里全文匹配（不分大小写）。"},
+                    "keyword": {"type": "string", "description": "可选。关键词;在会话内容里全文匹配（不分大小写）。flops scope=all 时按标题/预览过滤（仅对明文/已授权标题生效）。"},
+                    "encrypted_only": {"type": "boolean", "description": "可选，仅 flops scope=all。true 只列加密对话。"},
+                    "request_title_decrypt": {"type": "boolean", "description": "可选，仅 flops scope=all，默认 true。有加密标题不可见时是否触发『请用户授权批量解密标题』的挂起授权。"},
                     "running": {"type": "boolean", "description": "可选。为 true 时只返回当前正在运行中的会话。"},
                     "updated_after": {"type": "string", "description": "可选。只返回该时间之后更新的会话;ISO8601 或 YYYY-MM-DD。"},
                     "updated_before": {"type": "string", "description": "可选。只返回该时间之前更新的会话;ISO8601 或 YYYY-MM-DD。"},
@@ -427,7 +431,7 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "subagent_get_session",
-            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。",
+            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。\n\n**flops 型（读任意 Flops 对话）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 或 list_conversations 找到 id）。返回其尾部消息内容。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接返回内容；**无钥的加密对话** → 本次调用会**挂起本轮**并请求用户在客户端授权，批准后自动续跑并把内容作为返回值给你、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。这条路径取代了旧的 request_conversation_access。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1599,7 +1603,7 @@ TOOL_LIST_CONVERSATIONS = {
     "type": "function",
     "function": {
         "name": "list_conversations",
-        "description": "列出当前用户的**全部 Flops 对话**（不只是 subagent 会话），把它们当作可访问/可委托的候选。返回每个对话的 id、更新时间、标题、是否加密、title_source（plain=明文/authorized=已授权解密）、是否本对话自己 spawn 的子对话。\n\n**加密对话的标题需用户授权才能看到明文**：调用本工具时，若有加密对话标题不可见，会**自动请求用户在客户端弹窗授权**——因为服务器没有 K_user，只有用户点『允许』，客户端才会用 K_user 批量解密这些标题回传。此时返回里带 titles_pending=true + titles_hidden_count，标题先显示为占位。用户批准后你会被**唤醒**（收到『标题授权通过』提示），**再次调用 list_conversations** 即可看到明文标题（5 分钟内缓存，不再重复弹窗）；用户拒绝则保持密文。只想要 id 不需要标题时可传 request_title_decrypt=false 关掉弹窗。\n\n要看某个对话的**内容**用 request_conversation_access：自己 spawn 的加密子对话 / 自己的明文对话可免授权直读；他人或无凭据的加密对话需用户授权。与 subagent_find_sessions 区分——那只列 subagent 会话，本工具列全部对话。",
+        "description": "【已废弃·请改用 subagent_find_sessions(agent_type=flops, scope=all)】列出全部 Flops 对话已收敛进 subagent_find_sessions 的 scope=all（同样的加密标题挂起授权流）。本工具保留仅作迁移期兼容。列出当前用户的全部 Flops 对话作为可访问/可委托候选，返回 id/更新时间/标题/是否加密/title_source/是否本对话自 spawn 子对话；有加密标题不可见时挂起请用户授权批量解密（request_title_decrypt=false 关掉）。要看某对话内容改用 subagent_get_session(agent_type=flops, session_id=对话id)。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1617,7 +1621,7 @@ TOOL_REQUEST_CONVERSATION_ACCESS = {
     "type": "function",
     "function": {
         "name": "request_conversation_access",
-        "description": "请求读取另一个 Flops 对话的内容（把它当作 sub agent 的产出/上下文来用）。两档：\n- **档 A（免授权，直接返回内容）**：目标是**本对话自己 spawn 的加密子对话**（其密钥镜像在本对话 meta 里），或目标是**本用户的明文对话**——直接返回其消息/摘要。\n- **档 B（需用户授权）**：目标是不归本对话所有的加密对话（没有可达密钥）——本工具会**挂起本轮**并请求用户在客户端弹窗授权；用户同意时客户端会帮忙解密该对话的密钥回传，随后本轮自动续起并拿到内容。此时工具先返回 pending 状态。\n先用 list_conversations 定位目标 id。",
+        "description": "【已废弃·请改用 subagent_get_session(agent_type=flops, session_id=目标对话id)】读取另一个 Flops 对话的内容已收敛进 subagent_get_session 的 flops 分支（同样的免授权直读/无钥挂起授权两档）。本工具保留仅作迁移期兼容，行为与 subagent_get_session 一致。请求读取另一个 Flops 对话的内容：档 A（本对话自 spawn 的加密子对话或本用户明文对话）直接返回内容；档 B（无可达密钥的加密对话）挂起本轮请用户授权后续起拿到内容。",
         "parameters": {
             "type": "object",
             "properties": {

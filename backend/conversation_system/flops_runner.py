@@ -2878,7 +2878,8 @@ class FlopsRunner(Runner):
         # active run 撤下、重启不丢），等用户点 允许/拒绝 → submit_conversation_titles_decision
         # 续起 run，apply_resume 据决策重建列表作为本工具返回注入续跑（approve 明文 / reject 密文）。
         if (
-            tool_name == "list_conversations" and isinstance(result, dict)
+            tool_name in ("list_conversations", "subagent_find_sessions")
+            and isinstance(result, dict)
             and result.get("status") == "titles_presented"
         ):
             if not SUSPEND_RESUME_USER_INPUT:
@@ -2890,18 +2891,18 @@ class FlopsRunner(Runner):
             marker = {
                 "kind": "titles_authorization",
                 "tool_call_id": _tcid,
-                "tool_name": "list_conversations",
+                "tool_name": tool_name,
                 "titles_request_id": _req_id,
                 "run_id": (self.chat_run_id or ""),
                 "created_at": datetime.now().isoformat(),
                 "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),
             }
-            # 授权按钮内嵌进本 list_conversations 工具卡：发 run-SSE 事件，客户端据 index/tool_call_id
-            # 把该 tool block 标成 awaiting_authorization + auth_request（与 safety_confirmation_required 同款）。
+            # 授权按钮内嵌进发起工具的卡（list_conversations 或 subagent_find_sessions(scope=all)）：发
+            # run-SSE 事件，客户端据 index/tool_call_id 把该 tool block 标成 awaiting_authorization + auth_request。
             await self.emit(_ev.ProductEvent('tool_authorization_required', {
                 'type': 'tool_authorization_required',
                 'authorization_kind': 'titles',
-                'tool_name': 'list_conversations',
+                'tool_name': tool_name,
                 'index': idx,
                 'tool_call_id': _tcid,
                 'request_id': _req_id,
@@ -2911,12 +2912,13 @@ class FlopsRunner(Runner):
             }, ensure_ascii=False))
             stage_authorization_suspend(self, idx, _tcd, marker)
             return Interaction.suspend(marker)
-        # 档 B 对话访问授权（request_conversation_access 未授权）：**真挂起**（与上同构）。
-        # 工具已登记 conv_access_req 记录 + 发 SSE 授权窗，返回 status=needs_authorization；这里
-        # 截断落库挂起标记、run 收尾结束，等用户点 允许/拒绝 → submit_conversation_access_decision
-        # 续起 run，apply_resume 带凭据重跑本工具读到目标对话内容（approve）或回拒绝（reject）。
+        # 档 B 对话访问授权（未授权）：**真挂起**（与上同构）。request_conversation_access 与
+        # subagent_get_session(flops 读任意对话) 共用这条路径（S-align 期一收敛）——两者返回
+        # status=needs_authorization 即在此挂起，marker/emit 的 tool_name 用**实际工具名**，续起 run
+        # 据 marker.tool_name 重跑发起它的工具（interrupt_helpers.apply_resume 已按 marker.tool_name 分派）。
         if (
-            tool_name == "request_conversation_access" and isinstance(result, dict)
+            tool_name in ("request_conversation_access", "subagent_get_session", "subagent_continue")
+            and isinstance(result, dict)
             and result.get("status") == "needs_authorization"
         ):
             if not SUSPEND_RESUME_USER_INPUT:
@@ -2925,10 +2927,13 @@ class FlopsRunner(Runner):
             _tcid = _tcd[idx].get("id") if idx < len(_tcd) else None
             _areq_id = str(result.get("request_id") or "").strip()
             _target = str(result.get("target_conversation_id") or "")
+            # 读授权(access) 与 写授权(send，subagent_continue) 共用挂起/续起机制（凭据=目标 K_conv、
+            # 决策端点 /access/decision、resume 据 marker.tool_name 重跑发起工具）；action 仅供前端切文案。
+            _auth_action = str(result.get("authorization_action") or "read")
             marker = {
                 "kind": "conversation_access",
                 "tool_call_id": _tcid,
-                "tool_name": "request_conversation_access",
+                "tool_name": tool_name,
                 "access_request_id": _areq_id,
                 "target_conversation_id": _target,
                 "parsed_tool_args": (self.parsed_tool_args if isinstance(self.parsed_tool_args, dict) else {}),
@@ -2936,11 +2941,12 @@ class FlopsRunner(Runner):
                 "created_at": datetime.now().isoformat(),
                 "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),
             }
-            # 授权按钮内嵌进本 request_conversation_access 工具卡（与 titles / safety 同款 run-SSE 标记）。
+            # 授权按钮内嵌进发起工具的卡（与 titles / safety 同款 run-SSE 标记）。
             await self.emit(_ev.ProductEvent('tool_authorization_required', {
                 'type': 'tool_authorization_required',
-                'authorization_kind': 'access',
-                'tool_name': 'request_conversation_access',
+                'authorization_kind': str(result.get("authorization_kind") or "access"),
+                'authorization_action': _auth_action,
+                'tool_name': tool_name,
                 'index': idx,
                 'tool_call_id': _tcid,
                 'request_id': _areq_id,
