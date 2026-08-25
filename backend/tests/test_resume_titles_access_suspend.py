@@ -188,6 +188,31 @@ def test_missing_tool_call_but_undecided_still_ends():
     assert not any(m.get("role") == "tool" and m.get("tool_call_id") == TID for m in messages)
 
 
+def test_suspend_truncated_tool_calls_survive_encrypt_roundtrip():
+    """终极根因回归：挂起截断 tool_calls 后,若那条 assistant 仍带旧 tool_calls_ciphertext,
+    encrypt_message_for_storage 会「密文 canonical、丢明文」把截断后的 tool_calls 丢掉 → 续起时挂起
+    tool_call 不在 messages 里 → agent 卡死不续。修复=挂起处 pop 掉旧密文让落库重新加密。这里用真实
+    加解密验证:带旧密文时截断值被丢(复现 bug);pop 掉旧密文后截断值存活(修复)。"""
+    import os
+    from flops_agent.crypto.message_crypto import encrypt_message_for_storage, decrypt_message_for_use
+    kconv = os.urandom(32)
+    suspended_tc = [{"id": TID, "type": "function",
+                     "function": {"name": "list_conversations", "arguments": "{}"}}]
+    stale_ct = encrypt_message_for_storage({"tool_calls": []}, kconv)["tool_calls_ciphertext"]  # encrypt([])
+    # (bug) 明文=截断后的挂起 tool_calls + 残留旧密文 → 落库丢明文、保留 encrypt([])
+    buggy = encrypt_message_for_storage(
+        {"role": "assistant", "tool_calls": suspended_tc, "tool_calls_ciphertext": stale_ct}, kconv)
+    d_buggy = decrypt_message_for_use(buggy, kconv)
+    assert d_buggy.get("tool_calls") in ([], None), "复现 bug：带旧密文时截断的 tool_calls 被丢弃"
+    # (fix) 挂起处 pop 掉旧密文 → 落库重新加密截断明文 → 存活
+    fixed_msg = {"role": "assistant", "tool_calls": suspended_tc, "tool_calls_ciphertext": stale_ct}
+    fixed_msg.pop("tool_calls_ciphertext", None)  # 正是修复动作
+    fixed = encrypt_message_for_storage(fixed_msg, kconv)
+    d_fixed = decrypt_message_for_use(fixed, kconv)
+    assert isinstance(d_fixed.get("tool_calls"), list) and any(tc.get("id") == TID for tc in d_fixed["tool_calls"]), \
+        "修复后：截断的挂起 tool_call 落库存活,续起能找到"
+
+
 def test_titles_reject_keeps_ciphertext():
     outcome, messages = _run_apply(_titles_store("rejected", with_plain=False),
                                    marker=_titles_marker(), tool_name="list_conversations")

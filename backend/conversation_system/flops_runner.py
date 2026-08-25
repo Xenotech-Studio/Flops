@@ -330,6 +330,11 @@ def stage_authorization_suspend(runner, tool_index, tool_calls_dict, marker) -> 
                     break
             if _cut is not None:
                 _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                # 关键：清掉这条 assistant 上可能残留的旧 tool_calls 密文——否则落库时
+                # encrypt_message_for_storage 判「密文 canonical、丢弃明文」，会把我们刚截断的明文
+                # tool_calls 丢掉、保留旧密文，导致挂起的 tool_call 落库丢失；续起时该 tool_call 不在
+                # messages 里 → apply_resume 认定无可续 → agent 卡死不继续（点允许后一直「提交中」根因）。
+                _am.pop('tool_calls_ciphertext', None)
                 _susp_prefix = _ri
             break
     runner.runtime.mark_session_suspended(runner.session, marker)
@@ -407,6 +412,8 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
                         break
                 if _cut is not None:
                     _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                    # 见 stage_authorization_suspend 同处注释：清旧 tool_calls 密文,让落库重新加密截断后的明文。
+                    _am.pop('tool_calls_ciphertext', None)
                     _susp_prefix = _ri
                 break
 
@@ -551,6 +558,8 @@ def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
                             break
                     if _cut is not None:
                         _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                        # 见 stage_authorization_suspend 同处注释：清旧 tool_calls 密文,让落库重新加密截断后的明文。
+                        _am.pop('tool_calls_ciphertext', None)
                         _susp_prefix = _ri
                     break
 
