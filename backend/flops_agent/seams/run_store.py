@@ -36,6 +36,22 @@ class RunStore(Protocol):
         """追加若干段**合并后**日志（下标即重连游标）。"""
         ...
 
+    def replace_chunk(self, run_id: str, index: int, part: str) -> bool:
+        """（可选）**原地覆写**已存在的第 ``index`` 段，长度不变、其余位置不移动。
+
+        给「滚动快照」用（见 ``execution.LogWrite``）：长跑工具期间合并器周期性落一份
+        全量累计态供中途重连者补历史，后一份完全覆盖前一份 —— 逐份追加就是 O(n²)。
+
+        **返回 False 或抛异常 = 拒绝**，调用方会退回追加并对该 run 永久关闭原地覆写。
+        实现必须自行确保下标越界时不写坏别的位置（宁可拒绝）。
+        未实现此方法的 store 完全合法：Run 检测不到就一直走追加。
+
+        另：``buffer_len`` / ``buffer_range`` 若实现，Run 会在构造时用它们预热续跑
+        run 的日志 —— 既修「续跑后新订阅者看不到 reload 之前内容」，也是本方法下标
+        对齐的前提。
+        """
+        ...
+
     def mark_finished(self, run_id: str, status: str = "done") -> None:
         """正常终态。"""
         ...
@@ -129,6 +145,18 @@ class InMemoryRunStore:
 
     def buffer_range(self, run_id: str, start: int) -> List[str]:
         return self._buffers.get(run_id, [])[max(0, start):]
+
+    def buffer_len(self, run_id: str) -> int:
+        return len(self._buffers.get(run_id, []))
+
+    def replace_chunk(self, run_id: str, index: int, part: str) -> bool:
+        """原地覆写第 index 段。越界一律拒绝（返回 False）而不是静默扩展 —— 调用方
+        会据此退回追加，比写坏位置安全。"""
+        buf = self._buffers.get(run_id)
+        if buf is None or index < 0 or index >= len(buf):
+            return False
+        buf[index] = part
+        return True
 
     def get_meta(self, run_id: str) -> Optional[RunMeta]:
         return self._meta.get(run_id)

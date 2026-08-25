@@ -114,6 +114,7 @@ from .engine.interaction import Interaction, InteractionKind, StepPlan, UNSET
 from .engine.execution import (
     Coalescer,
     Delivery,
+    LogWrite,
     PassthroughCoalescer,
     Run,
     RunPool,
@@ -145,6 +146,7 @@ __all__ = [
     "Delivery",
     "Coalescer",
     "PassthroughCoalescer",
+    "LogWrite",
     "Database",
     "RunStore",
     "InMemoryRunStore",
