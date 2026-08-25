@@ -56,19 +56,17 @@
 
     - /tools/astro（天文工具包）：月相等天文相关能力。
 
-    - /tools/web_search（Web search 工具包）：网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。
+    - /tools/web_search（Web search 工具包）：网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。
 
     - /tools/flowdoc（FlowDoc 文档工具包）：与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点）、**doc_manage_subdoc**（删除或 promote 转普通节点）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。
 
     - /tools/skills（Skills 工具包）：技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。
 
-    - /tools/on_executor/basic（执行端基础工具包）：在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。
+    - /tools/on_executor（执行端本机能力（命令行 / 终端 / 内建浏览器））：用户那台已连接设备上的本机能力总入口。**用户说到「浏览器」「CoBrowser」「browser use」「打开某个网站」「终端」「命令行」「跑一下这个命令」「我电脑上的文件」时，要找的都在这里。**打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、**cocoder**（Cocoder 的真交互式终端，能跑需要输入的程序）、**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，能打开网页、点击、输入、截图）。只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。
 
-    - /tools/on_executor/terminal（终端工具包）：看/用执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）：local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列终端会话），以及 local_terminal_send（**向用户已打开的终端写入输入，等价于替用户按键**，可回答交互提问、发 Ctrl+C 打断、在其已有环境里接着敲）。需有在线执行端且打开本包后可用；写入还需执行端具备 executor.terminal.input 能力。
+    - /tools/on_resource_node/wechat（资源节点·微信工具包）：在你自己的资源节点（安装在你 Windows 电脑上、已用你的账号登录、微信已登录且开了无障碍）上操作微信：列账号、列会话、读最后一条消息、发消息、把链接卡片解析成真实 URL，以及给某个会话挂新消息监听器（有新消息时主动通知你、必要时唤醒对话）。仅当该资源节点在线且上报了 resource.wechat 能力时本包内工具才可见；能力绑定你本人，别的用户看不到也用不了你的微信。
 
-    - /tools/on_executor/browser（内建浏览器工具包（browser use））：操作 FlopsDesktop 内建浏览器（原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、复用其登录态。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。
-
-    - /tools/subagent（Subagent 工具包）：子 agent（claude / cursor / claude code / cursor agent 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/claude code 去看看/分析/改 X」「用 claude code 跑个任务」；② 查会话——「是不是有个 claude/cursor 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI（执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）。
+    - /tools/subagent（Subagent 工具包）：子 agent（claude / cursor / claude code / cursor agent / flops 云端对话 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/claude code 去看看/分析/改 X」「用 claude code 跑个任务」「另开个 Flops 对话去做 X」；② 查会话——「是不是有个 claude/cursor 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI（执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）、flops=另开一个 Flops 云端对话作为子 agent（服务端跑，无需执行端）。track（subagent_start 必填）：sync 阻塞等结果 / notify 异步完成后通知 / none 异步不追踪。
 
     - /tools/flowdrive（FlowDrive 网盘工具包）：把 FlowDrive 网盘上的文件（自己的私有内容、别人公开分享给你的内容、或腾讯云 COS 直链）固定下载到这台执行端本机；引用形态统一支持自身相对路径、`drive://<userid|~>/<path>`、`id=<UUID>`、网页 URL 与 COS HTTPS 直链。需执行端在线并具备 executor.files.write。
 
@@ -162,19 +160,17 @@ Flops 当前运行时上下文（只读，供查表使用）：
 
     - /tools/astro（天文工具包）：月相等天文相关能力。
 
-    - /tools/web_search（Web search 工具包）：网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。
+    - /tools/web_search（Web search 工具包）：网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。
 
     - /tools/flowdoc（FlowDoc 文档工具包）：与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点）、**doc_manage_subdoc**（删除或 promote 转普通节点）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。
 
     - /tools/skills（Skills 工具包）：技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。
 
-    - /tools/on_executor/basic（执行端基础工具包）：在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。
+    - /tools/on_executor（执行端本机能力（命令行 / 终端 / 内建浏览器））：用户那台已连接设备上的本机能力总入口。**用户说到「浏览器」「CoBrowser」「browser use」「打开某个网站」「终端」「命令行」「跑一下这个命令」「我电脑上的文件」时，要找的都在这里。**打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、**cocoder**（Cocoder 的真交互式终端，能跑需要输入的程序）、**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，能打开网页、点击、输入、截图）。只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。
 
-    - /tools/on_executor/terminal（终端工具包）：看/用执行端上交互式终端（Cocoder 终端面板里用户自己开的那种）：local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列终端会话），以及 local_terminal_send（**向用户已打开的终端写入输入，等价于替用户按键**，可回答交互提问、发 Ctrl+C 打断、在其已有环境里接着敲）。需有在线执行端且打开本包后可用；写入还需执行端具备 executor.terminal.input 能力。
+    - /tools/on_resource_node/wechat（资源节点·微信工具包）：在你自己的资源节点（安装在你 Windows 电脑上、已用你的账号登录、微信已登录且开了无障碍）上操作微信：列账号、列会话、读最后一条消息、发消息、把链接卡片解析成真实 URL，以及给某个会话挂新消息监听器（有新消息时主动通知你、必要时唤醒对话）。仅当该资源节点在线且上报了 resource.wechat 能力时本包内工具才可见；能力绑定你本人，别的用户看不到也用不了你的微信。
 
-    - /tools/on_executor/browser（内建浏览器工具包（browser use））：操作 FlopsDesktop 内建浏览器（原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、复用其登录态。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。
-
-    - /tools/subagent（Subagent 工具包）：子 agent（claude / cursor / claude code / cursor agent 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/claude code 去看看/分析/改 X」「用 claude code 跑个任务」；② 查会话——「是不是有个 claude/cursor 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI（执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）。
+    - /tools/subagent（Subagent 工具包）：子 agent（claude / cursor / claude code / cursor agent / flops 云端对话 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/claude code 去看看/分析/改 X」「用 claude code 跑个任务」「另开个 Flops 对话去做 X」；② 查会话——「是不是有个 claude/cursor 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI（执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）、flops=另开一个 Flops 云端对话作为子 agent（服务端跑，无需执行端）。track（subagent_start 必填）：sync 阻塞等结果 / notify 异步完成后通知 / none 异步不追踪。
 
     - /tools/flowdrive（FlowDrive 网盘工具包）：把 FlowDrive 网盘上的文件（自己的私有内容、别人公开分享给你的内容、或腾讯云 COS 直链）固定下载到这台执行端本机；引用形态统一支持自身相对路径、`drive://<userid|~>/<path>`、`id=<UUID>`、网页 URL 与 COS HTTPS 直链。需执行端在线并具备 executor.files.write。
 
