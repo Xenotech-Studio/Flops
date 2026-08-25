@@ -309,6 +309,43 @@ def _short_tool_label(tool_name: str) -> str:
     }.get(tool_name, tool_name)
 
 
+def stage_authorization_suspend(runner, tool_index, tool_calls_dict, marker) -> None:
+    """通用授权挂起落库（批量标题授权 / 档 B 对话访问授权共用；与 ask/safety 的挂起段同构）。
+
+    截断挂起 tool_call 之后未执行的尾部 tool_calls（避免 wire 悬空被误读为「已取消」）、
+    写内核挂起标记（``marker`` 自带 kind + 定位信息，run_id 空则由 Runner.drive 终态补写）、
+    按 unchanged_prefix_len 快路径落库。调用方随后 ``return Interaction.suspend(marker)`` —— run
+    真正收尾结束、active run 撤下（不占槽），决策到达后由续起 run 重入。"""
+    suspend_tcid = tool_calls_dict[tool_index]['id'] if tool_index < len(tool_calls_dict) else None
+    if not suspend_tcid:
+        return
+    _susp_prefix = None   # 被裁 assistant 的正向下标：其前消息本轮未动（落库快路径声明）
+    for _ri in range(len(runner.chat_messages) - 1, -1, -1):
+        _am = runner.chat_messages[_ri]
+        if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):
+            _cut = None
+            for _k, _tc in enumerate(_am['tool_calls']):
+                if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
+                    _cut = _k
+                    break
+            if _cut is not None:
+                _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
+                _susp_prefix = _ri
+            break
+    runner.runtime.mark_session_suspended(runner.session, marker)
+    try:
+        conversation = (runner.session.meta or {})
+        _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
+        conversation["messages"] = runner.chat_messages
+        conversation["updated_at"] = datetime.now().isoformat()
+        _conversation_store.save(
+            runner.user_id, runner.conversation_id, conversation,
+            unchanged_prefix_len=_susp_prefix,
+        )
+    except Exception as _susp_e:
+        logger.warning(f"[{runner.request_id}] suspend(authorization) save failed: {_susp_e}")
+
+
 def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
     """ask_user_question 挂起预备（原 _FlopsAgentHooks._stage_ask_user_question）。
 
@@ -2826,60 +2863,55 @@ class FlopsRunner(Runner):
             if self.safety_poll is not None:
                 return Interaction.wait_for(self._block_wait("safety"))
             return Interaction.proceed((self.safety_result if self.safety_result is not None else result))
-        # 批量标题解密授权（list_conversations）：挂起式阻塞等待——像敏感确认的 block-wait 模式。
-        # list_conversations handler 已登记请求 + 发 SSE，返回 status=titles_presented；这里挂
-        # _block_wait("titles") 阻塞本工具调用，轮询决策键：approve→用缓存明文标题重建列表返回，
-        # reject/超时→返回密文标题列表。整个过程 agent 被阻塞，直到用户在客户端点选。
+        # 批量标题解密授权（list_conversations）：**真挂起**（与 ask/敏感确认统一）。
+        # list_conversations handler 已登记 conv_titles_req 记录（含 base 密文行）+ 发 SSE 授权窗，
+        # 返回 status=titles_presented；这里截断落库挂起标记、本 run 收尾结束（不占 run 槽、
+        # active run 撤下、重启不丢），等用户点 允许/拒绝 → submit_conversation_titles_decision
+        # 续起 run，apply_resume 据决策重建列表作为本工具返回注入续跑（approve 明文 / reject 密文）。
         if (
             tool_name == "list_conversations" and isinstance(result, dict)
             and result.get("status") == "titles_presented"
         ):
-            _uid = self.user_id
-            _req_id = str(result.get("titles_request_id") or "").strip()
-            _base_convs = result.get("conversations") if isinstance(result.get("conversations"), list) else []
-
-            def _titles_final(decision):
-                _r = app_state.redis_client_user
-                out_convs = []
-                for row in _base_convs:
-                    if not isinstance(row, dict):
-                        continue
-                    row2 = dict(row)
-                    if decision == "approve" and row2.get("encrypted") and row2.get("title_source") != "authorized":
-                        try:
-                            _t = _r.get(f"conv_title_plain:{_uid}:{row2.get('id')}")
-                        except Exception:
-                            _t = None
-                        if _t:
-                            row2["title"] = _t if isinstance(_t, str) else _t.decode("utf-8", "replace")
-                            row2["title_source"] = "authorized"
-                    out_convs.append(row2)
-                if decision == "approve":
-                    _note = "用户已授权，加密对话的标题已解密（title_source=authorized 的即明文）；据此定位你要的对话。"
-                elif decision == "reject":
-                    _note = "用户拒绝了标题解密。加密对话的标题保持不可见（[加密标题·需授权解密]）；请改用其它线索或直接询问用户。"
-                else:
-                    _note = "用户未在时限内响应标题解密授权；加密标题保持不可见。可稍后重试或直接询问用户。"
-                return {"success": True, "conversations": out_convs, "total": len(out_convs),
-                        "titles_decision": decision, "note": _note}
-
-            async def _titles_poll():
-                if not app_state.redis_client_user or not _req_id:
-                    return None
-                try:
-                    _d = app_state.redis_client_user.get(f"conv_titles_decision:{_uid}:{_req_id}")
-                except Exception:
-                    _d = None
-                if not _d:
-                    return None  # pending，继续等
-                _dec = _d if isinstance(_d, str) else _d.decode("utf-8", "replace")
-                return _titles_final(_dec if _dec in ("approve", "reject") else "reject")
-
-            self.titles_poll = _titles_poll
-            self.titles_keepalive = ": titles-keepalive\n\n"
-            self.titles_timeout = float(_TITLES_WAIT_SECONDS)
-            self.titles_timeout_result = _titles_final("timeout")
-            return Interaction.wait_for(self._block_wait("titles"))
+            if not SUSPEND_RESUME_USER_INPUT:
+                return Interaction.proceed(result)   # 关挂起兜底：直接把密文列表回给 agent
+            _tcd = self.tool_calls_dict or []
+            _tcid = _tcd[idx].get("id") if idx < len(_tcd) else None
+            marker = {
+                "kind": "titles_authorization",
+                "tool_call_id": _tcid,
+                "tool_name": "list_conversations",
+                "titles_request_id": str(result.get("titles_request_id") or "").strip(),
+                "run_id": (self.chat_run_id or ""),
+                "created_at": datetime.now().isoformat(),
+                "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),
+            }
+            stage_authorization_suspend(self, idx, _tcd, marker)
+            return Interaction.suspend(marker)
+        # 档 B 对话访问授权（request_conversation_access 未授权）：**真挂起**（与上同构）。
+        # 工具已登记 conv_access_req 记录 + 发 SSE 授权窗，返回 status=needs_authorization；这里
+        # 截断落库挂起标记、run 收尾结束，等用户点 允许/拒绝 → submit_conversation_access_decision
+        # 续起 run，apply_resume 带凭据重跑本工具读到目标对话内容（approve）或回拒绝（reject）。
+        if (
+            tool_name == "request_conversation_access" and isinstance(result, dict)
+            and result.get("status") == "needs_authorization"
+        ):
+            if not SUSPEND_RESUME_USER_INPUT:
+                return Interaction.proceed(result)
+            _tcd = self.tool_calls_dict or []
+            _tcid = _tcd[idx].get("id") if idx < len(_tcd) else None
+            marker = {
+                "kind": "conversation_access",
+                "tool_call_id": _tcid,
+                "tool_name": "request_conversation_access",
+                "access_request_id": str(result.get("request_id") or "").strip(),
+                "target_conversation_id": str(result.get("target_conversation_id") or ""),
+                "parsed_tool_args": (self.parsed_tool_args if isinstance(self.parsed_tool_args, dict) else {}),
+                "run_id": (self.chat_run_id or ""),
+                "created_at": datetime.now().isoformat(),
+                "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),
+            }
+            stage_authorization_suspend(self, idx, _tcd, marker)
+            return Interaction.suspend(marker)
         return Interaction.proceed()
 
     async def build_tool_message(self, call, result):

@@ -154,6 +154,74 @@ async def apply_resume_user_interaction(
                     "answers": (_av or {}).get("answers"),
                     "message": "用户已做出选择（见 answers）。请据此在本轮继续，不要重复提问。",
                 }
+        elif _pui_kind == "titles_authorization":
+            # 批量标题授权续起：req 记录里存了发起时的 base 密文行 + 决策状态（挂起落库、
+            # 重启不丢）。approve → 用 conv_title_plain 缓存里的明文覆盖重建列表；reject →
+            # 原样返回密文行。决策仍 pending（用户还没点）→ 不出结果，收束本 run 等下次续起。
+            _trid = str(_pui.get("titles_request_id") or "").strip()
+            _tr = None
+            try:
+                _raw = redis_client.get(conv_titles_req_key(user_id, _trid))
+                _tr = json.loads(_raw) if _raw else None
+            except Exception:
+                _tr = None
+            _tstatus = (_tr or {}).get("status")
+            if _tstatus in ("approved", "rejected"):
+                _decision = "approve" if _tstatus == "approved" else "reject"
+                _ui_result = _build_titles_authorization_result(
+                    redis_client, user_id, _decision, (_tr or {}).get("base_conversations") or []
+                )
+        elif _pui_kind == "conversation_access":
+            # 档 B 对话访问授权续起：req 记录存决策状态。approve → 决策端点已把目标 K_conv
+            # 暂存 keystash（内核内存·零知识不落盘），这里带 __resume_no_new_request 重跑
+            # request_conversation_access：命中授权凭据即读到目标对话内容（读完即弃）；凭据
+            # 若已失效（如决策后进程重启，keystash 是内存的）则返回 authorization_expired，
+            # 不再新建一次授权请求（避免孤儿请求）。reject → 直接回拒绝结果。
+            _arid = str(_pui.get("access_request_id") or "").strip()
+            _ar = None
+            try:
+                _raw = redis_client.get(conv_access_req_key(user_id, _arid))
+                _ar = json.loads(_raw) if _raw else None
+            except Exception:
+                _ar = None
+            _astatus = (_ar or {}).get("status")
+            if _astatus == "approved":
+                _acc_args = dict(_pui.get("parsed_tool_args") or {})
+                _acc_args["__resume_no_new_request"] = True
+                _acc_call = type('ToolCall', (), {
+                    'id': _pui_tcid, 'type': 'function',
+                    'function': type('Function', (), {
+                        'name': str(_pui.get("tool_name") or "request_conversation_access"),
+                        'arguments': json.dumps(_acc_args, ensure_ascii=False),
+                    })(),
+                })()
+                _ui_result = await execute_tool_fn(
+                    _acc_call,
+                    tool_domains=tool_domains,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    client_ip=client_ip,
+                )
+                if isinstance(_ui_result, dict):
+                    if _ui_result.get("status") == "authorization_expired":
+                        _ui_result["agent_hint"] = (
+                            "用户已授权，但一次性授权凭据已失效（可能服务在授权后短暂重启）。"
+                            "请重新调用 request_conversation_access 发起授权后再读；不要静默放弃。"
+                        )
+                    else:
+                        _ui_result.setdefault("agent_hint",
+                            "用户已主动授权访问该对话，以下为其内容——授权流程已正常完成。"
+                            "请直接据此继续，不要重复发起授权或重复读取。")
+            elif _astatus == "rejected":
+                _ui_result = {
+                    "success": False,
+                    "status": "rejected",
+                    "error": "用户拒绝了访问该对话的请求",
+                    "target_conversation_id": (_ar or {}).get("target_conversation_id"),
+                    "agent_hint": (
+                        "用户已主动点击拒绝访问该加密对话。**禁止重试**；请改用其它线索或直接询问用户。"
+                    ),
+                }
     except Exception as _ui_e:
         logger.warning(f"[{request_id}] resume_user_interaction apply failed: {_ui_e}")
         _ui_result = {
@@ -233,6 +301,48 @@ from tools.tool_defs import SUSPENDED_USER_INPUT_TTL_SECONDS as _PUI_TTL
 
 def pending_user_interaction_key(user_id: str, conversation_id: str) -> str:
     return f"pending_user_interaction:{user_id}:{conversation_id}"
+
+
+# ── 批量标题授权 / 档B 对话访问授权：请求记录 + 明文标题缓存键（挂起式续起共用）──
+# 定义在此处作单一权威，server.py（写侧：登记请求 / 决策端点）与本模块（读侧：
+# apply_resume_user_interaction 续起重建工具结果）都从这里取，避免 key 串在两处漂移。
+def conv_titles_req_key(user_id: str, request_id: str) -> str:
+    return f"conv_titles_req:{user_id}:{request_id}"
+
+
+def conv_access_req_key(user_id: str, request_id: str) -> str:
+    return f"conv_access_req:{user_id}:{request_id}"
+
+
+def conv_title_plain_cache_key(user_id: str, conv_id: str) -> str:
+    return f"conv_title_plain:{user_id}:{conv_id}"
+
+
+def _build_titles_authorization_result(redis_client, user_id: str, decision: str, base_rows: list) -> dict:
+    """批量标题授权续起：按 base 密文行 + 决策重建 list_conversations 工具结果。
+    approve → 逐行用 conv_title_plain 缓存里的明文覆盖加密标题（title_source=authorized）；
+    reject → 原样返回密文行。与旧 block-wait 版 _titles_final 同口径（迁到续起时刻）。"""
+    out_convs = []
+    for row in (base_rows or []):
+        if not isinstance(row, dict):
+            continue
+        row2 = dict(row)
+        if decision == "approve" and row2.get("encrypted") and row2.get("title_source") != "authorized":
+            _t = None
+            try:
+                _t = redis_client.get(conv_title_plain_cache_key(user_id, row2.get("id")))
+            except Exception:
+                _t = None
+            if _t:
+                row2["title"] = _t if isinstance(_t, str) else _t.decode("utf-8", "replace")
+                row2["title_source"] = "authorized"
+        out_convs.append(row2)
+    if decision == "approve":
+        _note = "用户已授权，加密对话的标题已解密（title_source=authorized 的即明文）；据此定位你要的对话。"
+    else:
+        _note = "用户拒绝了标题解密。加密对话的标题保持不可见（[加密标题·需授权解密]）；请改用其它线索或直接询问用户。"
+    return {"success": True, "conversations": out_convs, "total": len(out_convs),
+            "titles_decision": decision, "note": _note}
 
 
 # （set_pending_user_interaction 已退役：挂起标记写权收进内核 ——

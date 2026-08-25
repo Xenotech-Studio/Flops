@@ -1,0 +1,285 @@
+"""批量标题授权 / 档 B 对话访问授权 —— 真挂起（SUSPEND）+ 续起重建 的回归。
+
+两个决策从旧形态（标题=block-wait 阻塞轮询；访问=异步 needs_authorization 让 agent 自己重调）
+统一改成与 ask/敏感确认同款的**真挂起**：工具调用挂起、run 收尾结束、pending 落 Redis（重启不丢），
+用户拍板后续起一个 run，apply_resume_user_interaction 把决策结果作为挂起工具调用的返回值注入续跑。
+
+覆盖：
+  L0  stage_authorization_suspend：截断挂起 tool_call 之后的尾部、写挂起标记、落库（active run
+      由 Interaction.suspend 收尾，本层只验截断+标记+存）。
+  L1  apply_resume（titles）：pending→收束不注入；approve→明文重建；reject→密文原样。
+  L2  apply_resume（access）：pending→收束；approve+凭据在→读到内容；approve+凭据失效（模拟重启）
+      →authorization_expired 提示；reject→拒绝结果。
+  L3  “模拟服务器重启”：apply_resume 只读 Redis（请求记录 + 明文缓存都在 store 里），进程态清零后
+      decision 仍能续 —— 用全新 redis dict（只含落盘态）跑一遍验证。
+
+Run: ``python3 backend/tests/test_resume_titles_access_suspend.py``（无需 pytest）。
+"""
+import asyncio
+import json
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, ".."))
+
+from conversation_system.interrupt_helpers import (  # noqa: E402
+    apply_resume_user_interaction,
+    conv_titles_req_key,
+    conv_access_req_key,
+    conv_title_plain_cache_key,
+)
+
+U, C = "steven", "reqconv01"          # 发起方（requester）对话
+TID = "call_titles_0001"              # 挂起的 list_conversations / request_conversation_access id
+
+
+class _FakeRedis:
+    def __init__(self, store):
+        self.store = store
+
+    def get(self, k):
+        return self.store.get(k)
+
+    def set(self, k, v, ex=None):
+        self.store[k] = v
+
+    def delete(self, k):
+        self.store.pop(k, None)
+
+
+class _FakeStore:
+    def merge_meta(self, *a, **k):
+        pass
+
+    def save(self, *a, **k):
+        pass
+
+
+def _asst(tool_name):
+    return {"role": "assistant", "content": None,
+            "tool_calls": [{"id": TID, "type": "function",
+                            "function": {"name": tool_name, "arguments": "{}"}}]}
+
+
+def _run_apply(store, *, marker, execute_tool_fn=None, already_answered=False, tool_name):
+    messages = [{"role": "user", "content": "找一下我那个加密对话"}, _asst(tool_name)]
+    if already_answered:
+        messages.append({"role": "tool", "tool_call_id": TID, "content": "{}"})
+    llm_messages = list(messages)
+
+    async def _default_exec(*a, **k):
+        raise AssertionError("execute_tool 不应被调用")
+
+    return asyncio.run(apply_resume_user_interaction(
+        user_id=U, conversation_id=C,
+        messages=messages, llm_messages=llm_messages,
+        redis_client=_FakeRedis(store), conversation_store=_FakeStore(),
+        tool_domains=["/tools"], execute_tool_fn=execute_tool_fn or _default_exec,
+        build_llm_messages_fn=lambda messages, meta, **kw: list(messages),
+        _format_message_metadata=lambda *a, **k: {},
+        _primary_cc=0, _tools_cc=0, main_model_for_compress="m",
+        request_id="req", get_time_offset=lambda *_: "", request_start_time=0,
+        meta={}, client_ip="0.0.0.0",
+        _get_pending_user_interaction=lambda u, c: marker,
+        _get_sensitive_review_key=lambda u, c, r: f"sr:{u}:{c}:{r}",
+        _get_ask_user_question_key=lambda u, c: f"aq:{u}:{c}",
+        _clear_pending_user_interaction=lambda u, c: None,
+    )), messages
+
+
+# ───────────── 公共装置 ─────────────
+
+def _base_rows():
+    """list_conversations 挂起时存进请求记录的 base 密文行（一个加密标题不可见 + 一个明文）。"""
+    return [
+        {"id": "encA", "encrypted": True, "title": "[加密标题·需授权解密]", "title_source": "plain"},
+        {"id": "plainB", "encrypted": False, "title": "读书笔记", "title_source": "plain"},
+    ]
+
+
+def _titles_marker():
+    return {"kind": "titles_authorization", "tool_call_id": TID,
+            "tool_name": "list_conversations", "titles_request_id": "REQ1"}
+
+
+def _titles_store(status, *, with_plain=True):
+    store = {
+        conv_titles_req_key(U, "REQ1"): json.dumps({
+            "request_id": "REQ1", "status": status,
+            "requester_conversation_id": C,
+            "target_ids": ["encA"], "base_conversations": _base_rows(),
+        }, ensure_ascii=False),
+    }
+    if with_plain:
+        store[conv_title_plain_cache_key(U, "encA")] = "我的加密项目日记"
+    return store
+
+
+# ───────────── L1: titles ─────────────
+
+def test_titles_pending_ends_run():
+    outcome, messages = _run_apply(_titles_store("pending"), marker=_titles_marker(),
+                                   tool_name="list_conversations")
+    assert outcome.should_return is True, "决策未定应收束本 run"
+    assert outcome.ui_result is None
+    assert not any(m.get("role") == "tool" for m in messages)
+
+
+def test_titles_approve_injects_plaintext():
+    outcome, messages = _run_apply(_titles_store("approved"), marker=_titles_marker(),
+                                   tool_name="list_conversations")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res and res.get("titles_decision") == "approve"
+    rowA = next(r for r in res["conversations"] if r["id"] == "encA")
+    assert rowA["title"] == "我的加密项目日记" and rowA["title_source"] == "authorized"
+    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
+    assert len(tool_msgs) == 1 and "authorized" in tool_msgs[0]["content"]
+
+
+def test_titles_reject_keeps_ciphertext():
+    outcome, messages = _run_apply(_titles_store("rejected", with_plain=False),
+                                   marker=_titles_marker(), tool_name="list_conversations")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res.get("titles_decision") == "reject"
+    rowA = next(r for r in res["conversations"] if r["id"] == "encA")
+    assert rowA["title"] == "[加密标题·需授权解密]" and rowA["title_source"] != "authorized"
+
+
+def test_titles_already_answered_idempotent():
+    outcome, messages = _run_apply(_titles_store("approved"), marker=_titles_marker(),
+                                   already_answered=True, tool_name="list_conversations")
+    assert outcome.should_return is True
+    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
+    assert len(tool_msgs) == 1, "已注入过不得重复"
+
+
+def test_titles_approve_survives_simulated_restart():
+    """模拟服务器重启：进程态全丢，只剩 Redis 落盘态（请求记录含 base 行 + 明文缓存）。
+    用一份全新的 store dict（等价重启后重新连 Redis）跑 apply_resume，approve 仍能重建明文列表。"""
+    persisted = _titles_store("approved")           # 决策端点落盘的态
+    fresh_store = dict(persisted)                    # “重启后”重新读到的同一份 Redis
+    outcome, messages = _run_apply(fresh_store, marker=_titles_marker(),
+                                   tool_name="list_conversations")
+    assert outcome.should_return is False
+    rowA = next(r for r in outcome.ui_result["conversations"] if r["id"] == "encA")
+    assert rowA["title"] == "我的加密项目日记", "重启后凭 Redis 落盘态仍能续并重建明文"
+
+
+# ───────────── L2: access ─────────────
+
+def _access_marker():
+    return {"kind": "conversation_access", "tool_call_id": TID,
+            "tool_name": "request_conversation_access", "access_request_id": "AREQ1",
+            "target_conversation_id": "targetD",
+            "parsed_tool_args": {"target_conversation_id": "targetD", "reason": "对账"}}
+
+
+def _access_store(status):
+    return {conv_access_req_key(U, "AREQ1"): json.dumps({
+        "request_id": "AREQ1", "status": status,
+        "requester_conversation_id": C, "target_conversation_id": "targetD",
+        "reason": "对账",
+    }, ensure_ascii=False)}
+
+
+def test_access_pending_ends_run():
+    outcome, messages = _run_apply(_access_store("pending"), marker=_access_marker(),
+                                   tool_name="request_conversation_access")
+    assert outcome.should_return is True
+    assert not any(m.get("role") == "tool" for m in messages)
+
+
+def test_access_approve_reads_content_when_grant_present():
+    """approve + keystash 凭据在（fake execute 返回 grade B 内容）→ 注入内容 + agent_hint。"""
+    async def _exec(call, **kw):
+        args = json.loads(call.function.arguments)
+        assert args.get("__resume_no_new_request") is True, "续起重跑须带禁新建请求标记"
+        return {"success": True, "grade": "B", "access": "authorized_once",
+                "messages": [{"role": "user", "content": "对方对话内容"}]}
+
+    outcome, messages = _run_apply(_access_store("approved"), marker=_access_marker(),
+                                   execute_tool_fn=_exec, tool_name="request_conversation_access")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res.get("access") == "authorized_once" and "agent_hint" in res
+    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
+    assert len(tool_msgs) == 1 and "authorized_once" in tool_msgs[0]["content"]
+
+
+def test_access_approve_grant_expired_after_restart():
+    """approve 但一次性凭据失效（模拟决策后进程重启，keystash 是内存态）→ fake execute 返回
+    authorization_expired（因带 __resume_no_new_request 不新建请求）→ 注入明确的过期提示。"""
+    async def _exec(call, **kw):
+        return {"success": False, "status": "authorization_expired",
+                "target_conversation_id": "targetD",
+                "error": "一次性授权凭据已失效"}
+
+    outcome, messages = _run_apply(_access_store("approved"), marker=_access_marker(),
+                                   execute_tool_fn=_exec, tool_name="request_conversation_access")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res.get("status") == "authorization_expired"
+    assert "重新调用" in res.get("agent_hint", ""), "应提示 agent 重新发起授权"
+
+
+def test_access_reject_injects_rejection():
+    outcome, messages = _run_apply(_access_store("rejected"), marker=_access_marker(),
+                                   tool_name="request_conversation_access")
+    assert outcome.should_return is False
+    res = outcome.ui_result
+    assert res.get("status") == "rejected" and res.get("success") is False
+    assert "禁止重试" in res.get("agent_hint", "")
+
+
+# ───────────── L0: stage_authorization_suspend（截断 + 标记 + 落库） ─────────────
+
+def test_stage_authorization_suspend_truncates_and_marks():
+    from conversation_system.flops_runner import (
+        stage_authorization_suspend, set_conversation_store,
+    )
+    set_conversation_store(_FakeStore())
+
+    marks = {}
+
+    class _RT:
+        def mark_session_suspended(self, session, marker):
+            marks["marker"] = marker
+
+    class _Runner:
+        pass
+
+    r = _Runner()
+    r.runtime = _RT()
+    r.session = type("S", (), {"meta": {}})()
+    r.user_id, r.conversation_id, r.request_id = U, C, "req"
+    # 挂起轮尾部：一条 assistant 带 3 个 tool_calls，挂起的是中间那个（TID）→ 之后的应被截断
+    tcd = [{"id": "call_pre"}, {"id": TID}, {"id": "call_after"}]
+    r.chat_messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": list(tcd)},
+    ]
+    marker = {"kind": "titles_authorization", "tool_call_id": TID, "run_id": ""}
+    stage_authorization_suspend(r, 1, tcd, marker)
+
+    kept = r.chat_messages[-1]["tool_calls"]
+    assert [t["id"] for t in kept] == ["call_pre", TID], "挂起 tool_call 之后的尾部须截断"
+    assert marks.get("marker") is marker, "须写内核挂起标记"
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"PASS {t.__name__}")
+        except Exception as e:
+            failed += 1
+            import traceback
+            print(f"FAIL {t.__name__}: {e}")
+            traceback.print_exc()
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)

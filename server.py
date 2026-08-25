@@ -4098,6 +4098,9 @@ from conversation_system.interrupt_helpers import (
     pending_user_interaction_key as _get_pending_user_interaction_key,
     get_pending_user_interaction as _get_pending_user_interaction,
     clear_pending_user_interaction as _clear_pending_user_interaction,
+    conv_titles_req_key as _conv_titles_req_key,
+    conv_access_req_key as _conv_access_req_key,
+    conv_title_plain_cache_key as _conv_title_plain_cache_key,
 )
 
 
@@ -6234,6 +6237,81 @@ from tools.sensitive_review import (
     review_sensitive_local_command,
     wait_sensitive_review_decision,
 )
+
+
+def _project_pending_interaction(out: dict, user_id: str, conversation_id: str) -> None:
+    """把当前挂起态投影进会话读响应（GET 全量 + /meta 共用），供客户端刷新/服务重启后重建可点的
+    内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出这些卡。
+    四类统一：敏感审核 / ask_user_question / 批量标题授权 / 档 B 对话访问授权。全轻量 redis 读。"""
+    if not SUSPEND_RESUME_USER_INPUT:
+        return
+    try:
+        _mk = _get_pending_user_interaction(user_id, conversation_id)
+    except Exception:
+        _mk = None
+    if not _mk:
+        return
+    kind = str(_mk.get("kind") or "")
+    try:
+        if kind == "sensitive_review":
+            _rid = str(_mk.get("review_id") or "").strip()
+            _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
+            _rv = json.loads(_rraw) if _rraw else None
+            if isinstance(_rv, dict) and _rv.get("status") == "pending":
+                out["pending_safety_review"] = {
+                    "review_id": _rid,
+                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                    "tool_name": str(_mk.get("tool_name") or ""),
+                    "command": _rv.get("command"),
+                    "cwd": _rv.get("cwd"),
+                    "review": {
+                        "decision": _rv.get("decision"),
+                        "reason": _rv.get("reason"),
+                        "advice": _rv.get("advice"),
+                        "matched_rules": _rv.get("matched_rules"),
+                    },
+                }
+        elif kind == "ask_user_question":
+            _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
+            _av = json.loads(_araw) if _araw else None
+            if isinstance(_av, dict) and _av.get("status") == "pending":
+                _aq = _av.get("questions")
+                if not (isinstance(_aq, list) and _aq):
+                    _aq = _mk.get("questions")
+                out["pending_ask_user_question"] = {
+                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                    "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
+                    "questions": _aq,
+                }
+        elif kind == "titles_authorization":
+            _trid = str(_mk.get("titles_request_id") or "").strip()
+            _traw = redis_client_user.get(_conv_titles_req_key(user_id, _trid))
+            _tr = json.loads(_traw) if _traw else None
+            if isinstance(_tr, dict) and _tr.get("status") == "pending":
+                _tids = _tr.get("target_ids") or []
+                out["pending_titles_authorization"] = {
+                    "request_id": _trid,
+                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                    "tool_name": str(_mk.get("tool_name") or "list_conversations"),
+                    "requester_conversation_id": str(_tr.get("requester_conversation_id") or conversation_id),
+                    "target_ids": _tids,
+                    "count": len(_tids) if isinstance(_tids, list) else 0,
+                }
+        elif kind == "conversation_access":
+            _arid = str(_mk.get("access_request_id") or "").strip()
+            _araw2 = redis_client_user.get(_conv_access_req_key(user_id, _arid))
+            _ar = json.loads(_araw2) if _araw2 else None
+            if isinstance(_ar, dict) and _ar.get("status") == "pending":
+                out["pending_conversation_access"] = {
+                    "request_id": _arid,
+                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                    "tool_name": str(_mk.get("tool_name") or "request_conversation_access"),
+                    "requester_conversation_id": str(_ar.get("requester_conversation_id") or conversation_id),
+                    "target_conversation_id": str(_ar.get("target_conversation_id") or ""),
+                    "reason": _ar.get("reason") or "",
+                }
+    except Exception:
+        pass
 from tools.executor_memory import (
     _load_executor_memory,
     _record_executor_memory_success,
@@ -6595,10 +6673,6 @@ _TITLES_REQ_DEDUP_TTL = 120           # 同一发起方 120s 内不重复弹窗
 _TITLES_MAX_BATCH = 50                # 一次最多请求解密 50 个加密标题
 
 
-def _conv_title_plain_cache_key(user_id: str, conv_id: str) -> str:
-    return f"conv_title_plain:{user_id}:{conv_id}"
-
-
 async def _u_list_conversations(arguments, ctx):
     a = arguments if isinstance(arguments, dict) else {}
     limit = max(1, min(int(a.get("limit") or 50), 200))
@@ -6677,13 +6751,14 @@ async def _u_list_conversations(arguments, ctx):
             "kind": "titles",
             "requester_conversation_id": ctx.conversation_id,
             "target_ids": hidden_ids,
+            # base 密文行随请求记录一起持久化（7d，重启不丢）：续起重入时据此 + 明文缓存
+            # 重建 list_conversations 结果，无需重跑工具、也不依赖已结束那轮 run 的内存态。
+            "base_conversations": rows,
             "created_at": datetime.now().isoformat(),
             "status": "pending",
         }
         try:
-            redis_client_user.set(f"conv_titles_req:{ctx.user_id}:{_req_id}", json.dumps(_rec, ensure_ascii=False), ex=_TITLES_REQ_TTL)
-            # 清可能残留的旧决策键（同一发起方上一次的），避免本次 block-wait 一进来就命中旧决策
-            redis_client_user.delete(f"conv_titles_decision:{ctx.user_id}:{_req_id}")
+            redis_client_user.set(_conv_titles_req_key(ctx.user_id, _req_id), json.dumps(_rec, ensure_ascii=False), ex=_TITLES_REQ_TTL)
         except Exception:
             pass
         logging.getLogger(__name__).info(
@@ -6758,7 +6833,15 @@ async def _u_request_conversation_access(arguments, ctx):
             return {"success": False, "error": "读取目标对话失败（授权已到但读取失败）"}
         return {"success": True, "grade": "B", "access": "authorized_once", **content,
                 "note": "本次为一次性授权读取；如需再读需用户再次授权（或把结果存进你自己对话 meta 复用）。"}
-    # 未授权 → 登记授权请求 + 发 SSE 授权窗 + 返回 pending（本轮不阻塞；批准后经异步总线唤醒你再读）。
+    # 续起重入专用：授权已批准、但一次性凭据（keystash）已失效（如决策后进程重启，keystash 是
+    # 内核内存态、不落盘）。此时不再新建一次授权请求 + 弹窗（会产生孤儿请求），直接回失效信号，
+    # 由 apply_resume 转成明确的 authorization_expired 提示让 agent 重新发起。
+    if isinstance(a, dict) and a.get("__resume_no_new_request"):
+        return {"success": False, "status": "authorization_expired",
+                "target_conversation_id": target,
+                "error": "一次性授权凭据已失效（可能服务在授权后短暂重启）"}
+    # 未授权 → 登记授权请求 + 发 SSE 授权窗 + 挂起（真挂起：after_execute 据 needs_authorization
+    # 截断落库挂起标记、run 收尾结束，等用户点 允许/拒绝 → 续起 run 重跑本工具读到内容/回拒绝）。
     _req_id = uuid.uuid4().hex
     _areq = {
         "request_id": _req_id,
@@ -6771,7 +6854,7 @@ async def _u_request_conversation_access(arguments, ctx):
     }
     try:
         redis_client_user.set(
-            f"conv_access_req:{ctx.user_id}:{_req_id}",
+            _conv_access_req_key(ctx.user_id, _req_id),
             json.dumps(_areq, ensure_ascii=False), ex=7 * 24 * 3600,
         )
     except Exception:
@@ -6800,7 +6883,7 @@ async def _u_request_conversation_access(arguments, ctx):
         "request_id": _req_id,
         "target_conversation_id": target,
         "reason": reason,
-        "note": "已请求用户在客户端授权访问该加密对话。用户批准后你会被自动唤醒（收到一条『授权通过』提示），届时再次调用 request_conversation_access 读取即可；用户拒绝则不会唤醒。请先结束本轮或做别的事。",
+        "note": "已请求用户在客户端授权访问该加密对话。本次工具调用将挂起等待用户拍板：批准后会自动续跑并把对话内容作为本工具的返回值给你，拒绝则返回拒绝结果——你无需自己重试或重新调用，等待即可。",
     }
 
 
@@ -12624,31 +12707,9 @@ async def get_conversation(
         )
     _g_proj_done = time.monotonic()
     _flops_apply_messages_window(out, messages_limit)
-    # 挂起/恢复：附带当前"待确认"的敏感审核，供客户端刷新后重建可点的确认卡——awaiting 态只活在
-    # SSE 内存里、没落库；刷新从历史 messages 渲染会丢失 review_id，那个 tool_call 就变成普通"成功"卡。
-    try:
-        if SUSPEND_RESUME_USER_INPUT:
-            _mk = _get_pending_user_interaction(user_id, conversation_id)
-            if _mk and str(_mk.get("kind") or "") == "sensitive_review":
-                _rid = str(_mk.get("review_id") or "").strip()
-                _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
-                _rv = json.loads(_rraw) if _rraw else None
-                if isinstance(_rv, dict) and _rv.get("status") == "pending":
-                    out["pending_safety_review"] = {
-                        "review_id": _rid,
-                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                        "tool_name": str(_mk.get("tool_name") or ""),
-                        "command": _rv.get("command"),
-                        "cwd": _rv.get("cwd"),
-                        "review": {
-                            "decision": _rv.get("decision"),
-                            "reason": _rv.get("reason"),
-                            "advice": _rv.get("advice"),
-                            "matched_rules": _rv.get("matched_rules"),
-                        },
-                    }
-    except Exception:
-        pass
+    # 挂起/恢复：附带当前"待确认"交互（敏感审核 / ask / 批量标题授权 / 档B访问授权），供客户端刷新后
+    # 重建可点的内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出。
+    _project_pending_interaction(out, user_id, conversation_id)
     _g_end = time.monotonic()
     _gettime_probe_logger.info(
         "[GETTIME] cid=%s n_msg=%d | load=%.3f sanitize=%.3f agentprof=%.3f proj=%.3f tail=%.3f | TOTAL=%.3f",
@@ -12726,44 +12787,8 @@ async def get_conversation_meta(
     out = dict(conversation)
     # 与全量 GET 对称：执行端友好名（Desktop resume 走本端点拿 meta，徽章兜底同样要名字）
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
-    # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点卡片。
-    # 这些是 Redis 轻量读，不依赖 messages。
-    try:
-        if SUSPEND_RESUME_USER_INPUT:
-            _mk = _get_pending_user_interaction(user_id, conversation_id)
-            _mk_kind = str((_mk or {}).get("kind") or "") if _mk else ""
-            if _mk_kind == "sensitive_review":
-                _rid = str(_mk.get("review_id") or "").strip()
-                _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
-                _rv = json.loads(_rraw) if _rraw else None
-                if isinstance(_rv, dict) and _rv.get("status") == "pending":
-                    out["pending_safety_review"] = {
-                        "review_id": _rid,
-                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                        "tool_name": str(_mk.get("tool_name") or ""),
-                        "command": _rv.get("command"),
-                        "cwd": _rv.get("cwd"),
-                        "review": {
-                            "decision": _rv.get("decision"),
-                            "reason": _rv.get("reason"),
-                            "advice": _rv.get("advice"),
-                            "matched_rules": _rv.get("matched_rules"),
-                        },
-                    }
-            elif _mk_kind == "ask_user_question":
-                _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
-                _av = json.loads(_araw) if _araw else None
-                if isinstance(_av, dict) and _av.get("status") == "pending":
-                    _aq = _av.get("questions")
-                    if not (isinstance(_aq, list) and _aq):
-                        _aq = _mk.get("questions")
-                    out["pending_ask_user_question"] = {
-                        "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                        "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
-                        "questions": _aq,
-                    }
-    except Exception:
-        pass
+    # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点内嵌卡片（四类统一）。
+    _project_pending_interaction(out, user_id, conversation_id)
     return out
 
 
@@ -14134,7 +14159,7 @@ async def submit_conversation_access_decision(
         raise HTTPException(status_code=400, detail="request_id 与 decision(approve|reject) 必填")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
-    req_key = f"conv_access_req:{user_id}:{request_id}"
+    req_key = _conv_access_req_key(user_id, request_id)
     raw = redis_client_user.get(req_key)
     if not raw:
         raise HTTPException(status_code=404, detail="授权请求不存在或已过期")
@@ -14163,7 +14188,8 @@ async def submit_conversation_access_decision(
     if decision == "approve":
         if not target_wire:
             raise HTTPException(status_code=400, detail="approve 需带 target_k_conv_wire（D 的 K_conv 经 transport.pub 包）")
-        # unwrap D 的 K_conv → keystash 暂存（一次性授权凭据）
+        # unwrap D 的 K_conv → keystash 暂存（一次性授权凭据，内核内存不落盘·零知识不破）。
+        # 续起 run 重跑 request_conversation_access 时 take() 命中即读到 D 内容（读完即弃）。
         try:
             import base64 as _b64
             from data_crypto.transport import decrypt_with_transport_priv
@@ -14175,32 +14201,15 @@ async def submit_conversation_access_decision(
             _keystash.put(f"kconv:access:{requester}:{target}", bytes(d_kconv), 600)
         except Exception:
             raise HTTPException(status_code=500, detail="授权凭据暂存失败")
-        _payload = {
-            "kind": "conversation_access_result",
-            "decision": "approved",
-            "target_conversation_id": target,
-            "reason": areq.get("reason") or "",
-            "observed_at": datetime.now().isoformat(),
-        }
-    else:
-        _payload = {
-            "kind": "conversation_access_result",
-            "decision": "rejected",
-            "target_conversation_id": target,
-            "reason": areq.get("reason") or "",
-            "observed_at": datetime.now().isoformat(),
-        }
 
-    # 注入发起方 + 唤醒（复用异步回收总线）。发起方加密 → 用 requester_wire 唤醒；缺则入队待下次。
-    try:
-        push_pending_task_event(redis_client_user, user_id, requester, _payload)
-    except Exception:
-        logging.getLogger(__name__).exception("[conv-access] 注入发起方失败 requester=%s", requester)
-    try:
-        _kcw = requester_wire
-        asyncio.create_task(_maybe_spawn_background_run_for_task(user_id, requester, _kcw, None))
-    except Exception:
-        pass
+    # 续起被挂起那轮（真挂起，与 titles / ask / 敏感确认统一）：写完决策后自主起一个 resume run，
+    # apply_resume 带凭据重跑 request_conversation_access 读到内容（approve）或回拒绝（reject）作为
+    # 挂起工具调用的返回值注入续跑。加密发起方续跑需 requester_wire（客户端此刻在看它、手里有 K_conv）；
+    # 缺则 SKIP，用户下次打开发起方对话时读时投影重现挂起卡（重启不丢，approve 凭据是内存态仅本进程内有效）。
+    if SUSPEND_RESUME_USER_INPUT and requester:
+        asyncio.create_task(
+            _spawn_user_interaction_resume_run(user_id, requester, requester_wire, None)
+        )
     return {"ok": True, "status": areq["status"], "request_id": request_id}
 
 
@@ -14210,23 +14219,26 @@ async def submit_conversation_titles_decision(
     request: dict,
     user_id: str = Depends(get_current_user_id),
 ):
-    """批量标题解密授权（list_conversations 触发，**挂起式**）：用户在客户端对「agent 想看你 N 个加密
-    对话的标题」弹窗点 允许/拒绝。允许时客户端已用 K_user 批量解出各对话标题明文并打包上送
-    （titles=[{conversation_id, title}]）；服务端把明文标题缓存 5min + 写决策键
-    conv_titles_decision:{user}:{req_id} → 正阻塞在 list_conversations 上的 block-wait 轮询到该键，
-    approve 就用缓存明文重建列表直接返回给 agent（reject 返回密文）。
+    """批量标题解密授权（list_conversations 触发，**真挂起**）：用户在客户端对「agent 想看你 N 个加密
+    对话的标题」内嵌卡点 允许/拒绝。允许时客户端已用 K_user 批量解出各对话标题明文并打包上送
+    （titles=[{conversation_id, title}]）；服务端把明文标题缓存 + 把决策写进 conv_titles_req 记录
+    （status=approved/rejected）→ 续起一个 run，apply_resume 据 base 密文行 + 明文缓存重建
+    list_conversations 结果作为挂起那次工具调用的返回值注入续跑（approve 明文 / reject 密文）。
 
     conversation_id 路径参数 = 发起方对话（requester）。零知识：服务端无 K_user、不解标题，只收客户端
-    解好的明文短驻留缓存（仅标题、5min TTL）。不再走 isMeta 注入/唤醒——block-wait 直接拿结果返回。
+    解好的明文短驻留缓存（仅标题）。加密发起方续起需 requester_k_conv_wire（客户端此刻在看它、手里有
+    其 K_conv）；缺则续起 run 会 SKIP，用户下次打开该对话时读时投影会重现挂起卡（重启不丢）。
     """
     request_id = str(request.get("request_id") or "").strip()
     decision = str(request.get("decision") or "").strip().lower()
     titles = request.get("titles") if isinstance(request.get("titles"), list) else []
+    # 挂起/续起：加密发起方对话续跑需客户端重发 k_conv_wire（零知识，服务端不持久持钥）。
+    requester_wire = str(request.get("requester_k_conv_wire") or "").strip() or None
     if not request_id or decision not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="request_id 与 decision(approve|reject) 必填")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
-    req_key = f"conv_titles_req:{user_id}:{request_id}"
+    req_key = _conv_titles_req_key(user_id, request_id)
     raw = redis_client_user.get(req_key)
     if not raw:
         raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
@@ -14243,10 +14255,6 @@ async def submit_conversation_titles_decision(
         raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
     _allowed_ids = set(areq.get("target_ids") or [])
 
-    areq["status"] = "approved" if decision == "approve" else "rejected"
-    areq["resolved_at"] = datetime.now().isoformat()
-    redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=_TITLES_REQ_TTL)
-
     _cached_n = 0
     if decision == "approve":
         for it in titles:
@@ -14257,23 +14265,27 @@ async def submit_conversation_titles_decision(
             # 只接受本请求 target 内的 id（防注入任意对话标题）；title 必须是字符串
             if cid and cid in _allowed_ids and isinstance(title, str):
                 try:
-                    redis_client_user.set(_conv_title_plain_cache_key(user_id, cid), title, ex=_TITLE_PLAIN_CACHE_TTL)
+                    # 续起窗口内明文须活到重建时刻：TTL 用 _TITLE_PLAIN_CACHE_TTL 与
+                    # 续起 TTL 的较大者（决策后进程若短暂重启，续起仍能拿到明文重建）。
+                    redis_client_user.set(_conv_title_plain_cache_key(user_id, cid), title,
+                                          ex=max(_TITLE_PLAIN_CACHE_TTL, 3600))
                     _cached_n += 1
                 except Exception:
                     pass
-    # 写决策键 → block-wait 轮询到即拿结果返回（TTL 稍大于 block-wait 超时，够它读到）
-    try:
-        redis_client_user.set(
-            f"conv_titles_decision:{user_id}:{request_id}",
-            "approve" if decision == "approve" else "reject",
-            ex=600,
-        )
-    except Exception:
-        pass
+    # 决策写进请求记录（status=approved/rejected）——续起重入的权威来源，随记录 7d TTL 落盘、重启不丢。
+    areq["status"] = "approved" if decision == "approve" else "rejected"
+    areq["resolved_at"] = datetime.now().isoformat()
+    redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=_TITLES_REQ_TTL)
+
     logging.getLogger(__name__).info(
-        "[conv-titles] 决策(挂起式) req=%s decision=%s requester=%s cached=%d",
+        "[conv-titles] 决策(真挂起) req=%s decision=%s requester=%s cached=%d",
         request_id, decision, requester, _cached_n,
     )
+    # 续起被挂起那轮：写完决策后自主起一个 resume run，apply_resume 把重建结果注入挂起的工具调用续跑。
+    if SUSPEND_RESUME_USER_INPUT and requester:
+        asyncio.create_task(
+            _spawn_user_interaction_resume_run(user_id, requester, requester_wire, None)
+        )
     return {"ok": True, "status": areq["status"], "request_id": request_id, "cached": _cached_n}
 
 
