@@ -359,6 +359,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         // 工具授权（批量标题解密 / 档B对话访问）挂起：tool 被标成 awaiting_authorization，同样本轮未完成，
         // 不该露回复结束操作栏（与 safety 挂起一致）。
         if (b?.status === 'awaiting_authorization') return true;
+        // 点「允许/拒绝」后乐观置态（confirming=提交中 / rejected_by_user=已拒绝）：仍在「提交中→续跑完成」
+        // 途中，本轮尚未真正结束，操作栏须继续隐藏，否则提交瞬间会闪出复制/重新生成行。续跑完成后 block
+        // 会被置 completed，自然离开这两个态、操作栏挂到续段。
+        if (b?.status === 'confirming' || b?.status === 'rejected_by_user') return true;
         // ask_user_question：只要这条 assistant 含提问卡就一律抑制回复结束才有的操作栏（复制/重新/继续/
         // 用量）——不因终态放行。已答的 ask 卡（server 落库 result.status='answered'）若放行，工具栏会错位
         // 落到提问卡上/下方（resume 后尤其明显）。提问卡本就是「本轮被这张卡分段」的标志，整条压住才对齐。
