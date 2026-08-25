@@ -1599,12 +1599,13 @@ TOOL_LIST_CONVERSATIONS = {
     "type": "function",
     "function": {
         "name": "list_conversations",
-        "description": "列出当前用户的**全部 Flops 对话**（不只是 subagent 会话），把它们当作可访问/可委托的候选。返回每个对话的 id、更新时间、标题（**加密对话的标题是密文，这里看不到明文**，只给 id + 元信息定位）、是否加密、是否本对话自己 spawn 的子对话。要看某个对话的**内容**用 request_conversation_access：自己 spawn 的加密子对话 / 自己的明文对话可免授权直读；他人或无凭据的加密对话需用户授权。与 subagent_find_sessions 区分——那只列 subagent 会话，本工具列全部对话。",
+        "description": "列出当前用户的**全部 Flops 对话**（不只是 subagent 会话），把它们当作可访问/可委托的候选。返回每个对话的 id、更新时间、标题、是否加密、title_source（plain=明文/authorized=已授权解密）、是否本对话自己 spawn 的子对话。\n\n**加密对话的标题需用户授权才能看到明文**：调用本工具时，若有加密对话标题不可见，会**自动请求用户在客户端弹窗授权**——因为服务器没有 K_user，只有用户点『允许』，客户端才会用 K_user 批量解密这些标题回传。此时返回里带 titles_pending=true + titles_hidden_count，标题先显示为占位。用户批准后你会被**唤醒**（收到『标题授权通过』提示），**再次调用 list_conversations** 即可看到明文标题（5 分钟内缓存，不再重复弹窗）；用户拒绝则保持密文。只想要 id 不需要标题时可传 request_title_decrypt=false 关掉弹窗。\n\n要看某个对话的**内容**用 request_conversation_access：自己 spawn 的加密子对话 / 自己的明文对话可免授权直读；他人或无凭据的加密对话需用户授权。与 subagent_find_sessions 区分——那只列 subagent 会话，本工具列全部对话。",
         "parameters": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "可选。按标题/预览关键词过滤（仅对明文可见部分生效；加密标题匹配不到）。"},
+                "keyword": {"type": "string", "description": "可选。按标题/预览关键词过滤（对明文标题 + 已授权解密缓存的标题生效；仍是密文的加密标题匹配不到）。"},
                 "encrypted_only": {"type": "boolean", "description": "可选。true 只列加密对话。"},
+                "request_title_decrypt": {"type": "boolean", "description": "可选，默认 true。有加密标题不可见时是否触发『请用户授权批量解密标题』的客户端弹窗。只想要 id、不想打扰用户时传 false。"},
                 "limit": {"type": "integer", "description": "可选。最多返回条数，默认 50，最大 200。"}
             },
             "required": []
