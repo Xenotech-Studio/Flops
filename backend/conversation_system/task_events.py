@@ -190,6 +190,26 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
     return chr(10).join(lines)
 
 
+def _format_conversation_titles_result_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """list_conversations 批量标题解密授权结果（approved/rejected）→ isMeta 正文。"""
+    decision = str(event.get("decision") or "").strip()
+    try:
+        count = int(event.get("count") or 0)
+    except Exception:
+        count = 0
+    if decision == "approved":
+        return (
+            "【对话标题解密授权 · 已通过】\n"
+            f"- 用户已授权解密 {count} 个加密对话的标题（明文已就绪，5 分钟内有效）。\n"
+            "\n再次调用 list_conversations 即可看到这些对话的明文标题、据此定位你要的对话。"
+        )
+    return (
+        "【对话标题解密授权 · 被拒绝】\n"
+        "用户拒绝了本次批量标题解密。这些加密对话的标题保持不可见；"
+        "请改用其它线索定位，或直接询问用户是哪条对话。"
+    )
+
+
 def _format_conversation_access_result_as_meta_user_content(event: Dict[str, Any]) -> str:
     """档 B 授权解密桥结果（approved/rejected）→ isMeta 正文（工作包 3）。"""
     decision = str(event.get("decision") or "").strip()
@@ -273,6 +293,8 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
         return _format_subagent_done_as_meta_user_content(event)
     if _kind == "conversation_access_result":
         return _format_conversation_access_result_as_meta_user_content(event)
+    if _kind == "conversation_titles_result":
+        return _format_conversation_titles_result_as_meta_user_content(event)
     status = str(event.get("status") or "exited")
     exit_code = event.get("exit_code")
     runtime = event.get("runtime_seconds")

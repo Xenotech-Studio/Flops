@@ -6588,11 +6588,24 @@ def _read_conversation_with_kconv(
     }
 
 
+# 批量标题解密授权（list_conversations 触发）相关常量
+_TITLE_PLAIN_CACHE_TTL = 300          # 解密后标题明文缓存 5min（也兼作"近 5min 已授权免重弹"）
+_TITLES_REQ_TTL = 7 * 24 * 3600       # 授权请求记录 7d
+_TITLES_REQ_DEDUP_TTL = 120           # 同一发起方 120s 内不重复弹窗
+_TITLES_MAX_BATCH = 50                # 一次最多请求解密 50 个加密标题
+
+
+def _conv_title_plain_cache_key(user_id: str, conv_id: str) -> str:
+    return f"conv_title_plain:{user_id}:{conv_id}"
+
+
 async def _u_list_conversations(arguments, ctx):
     a = arguments if isinstance(arguments, dict) else {}
     limit = max(1, min(int(a.get("limit") or 50), 200))
     keyword = str(a.get("keyword") or "").strip().lower()
     enc_only = bool(a.get("encrypted_only"))
+    # 默认列表就会触发"请客户端授权批量解密加密标题"；agent 只想要 id 时可传 request_title_decrypt=false 关掉
+    want_titles = a.get("request_title_decrypt", True) is not False
     if not redis_client_user:
         return {"success": False, "error": "storage unavailable"}
     try:
@@ -6600,6 +6613,7 @@ async def _u_list_conversations(arguments, ctx):
     except Exception:
         ids = []
     rows: List[Dict[str, Any]] = []
+    hidden_ids: List[str] = []  # 加密且标题仍密文（缓存未命中）的对话 id → 需授权解密
     for m in ids:
         cid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
         if not cid:
@@ -6616,25 +6630,84 @@ async def _u_list_conversations(arguments, ctx):
             continue
         title_hidden = encrypted and bool(meta.get("title_ciphertext"))
         title_plain = None if title_hidden else meta.get("title")
+        title_source = "plain"
+        # 近 5min 已授权解密过 → 缓存里有明文标题，直接用，不再算进 hidden
+        if title_hidden:
+            try:
+                _cached = redis_client_user.get(_conv_title_plain_cache_key(ctx.user_id, cid))
+            except Exception:
+                _cached = None
+            if _cached:
+                title_plain = _cached if isinstance(_cached, str) else _cached.decode("utf-8", "replace")
+                title_hidden = False
+                title_source = "authorized"
         if keyword:
             if not title_plain or keyword not in str(title_plain).lower():
-                continue  # 加密标题看不到明文 → 关键词匹配不到，跳过
+                continue  # 仍是密文标题 → 匹配不到，跳过
         rows.append({
             "id": cid,
             "updated_at": meta.get("updated_at"),
             "encrypted": encrypted,
-            "title": (title_plain if title_plain else ("[加密标题·不可见]" if title_hidden else "")),
+            "title": (title_plain if title_plain else ("[加密标题·需授权解密]" if title_hidden else "")),
+            "title_source": title_source,
             "is_own_subagent_child": (str(meta.get("subagent_spawner_conversation_id") or "") == ctx.conversation_id),
             "is_current": (cid == ctx.conversation_id),
         })
+        if title_hidden:
+            hidden_ids.append(cid)
     rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
     rows = rows[:limit]
-    return {
+
+    resp: Dict[str, Any] = {
         "success": True,
         "conversations": rows,
         "total": len(rows),
-        "note": "加密对话标题/内容此处不可见；要读某对话内容用 request_conversation_access（自己 spawn 的加密子对话或自己的明文对话免授权，他人加密对话需用户授权）。",
+        "note": "标题为明文的可直接定位；要读某对话内容用 request_conversation_access（自己 spawn 的加密子对话或自己的明文对话免授权，他人加密对话需用户授权）。",
     }
+
+    # 有加密标题仍不可见 → **挂起式**（像敏感操作确认的阻塞等待模式）：登记请求 + 发 SSE 授权窗，
+    # 返回 status=titles_presented 作为触发信号；flops_runner.after_execute 据此挂 _block_wait("titles")
+    # 阻塞本工具调用，直到用户在客户端点 允许/拒绝（或超时）。approve → 直接返回明文标题列表，
+    # reject/超时 → 返回密文标题列表。服务端没有 K_user，用户不点就无法帮 agent 解密标题。
+    if hidden_ids and want_titles:
+        hidden_ids = hidden_ids[:_TITLES_MAX_BATCH]
+        _req_id = uuid.uuid4().hex
+        _rec = {
+            "request_id": _req_id,
+            "kind": "titles",
+            "requester_conversation_id": ctx.conversation_id,
+            "target_ids": hidden_ids,
+            "created_at": datetime.now().isoformat(),
+            "status": "pending",
+        }
+        try:
+            redis_client_user.set(f"conv_titles_req:{ctx.user_id}:{_req_id}", json.dumps(_rec, ensure_ascii=False), ex=_TITLES_REQ_TTL)
+            # 清可能残留的旧决策键（同一发起方上一次的），避免本次 block-wait 一进来就命中旧决策
+            redis_client_user.delete(f"conv_titles_decision:{ctx.user_id}:{_req_id}")
+        except Exception:
+            pass
+        logging.getLogger(__name__).info(
+            "[conv-titles] 批量标题解密请求(挂起式) req=%s requester=%s count=%d",
+            _req_id, ctx.conversation_id, len(hidden_ids),
+        )
+        try:
+            _line = "data: " + json.dumps({
+                "type": "conversation_titles_request",
+                "request_id": _req_id,
+                "requester_conversation_id": ctx.conversation_id,
+                "count": len(hidden_ids),
+                "target_ids": hidden_ids,
+            }, ensure_ascii=False) + "\n\n"
+            asyncio.create_task(_inbox_sse_broadcast_line(ctx.user_id, _line))
+        except Exception:
+            pass
+        # 触发 block-wait：把重建最终结果所需的信息带回（conversations 密文行 + hidden_ids + req_id）。
+        resp["status"] = "titles_presented"
+        resp["titles_request_id"] = _req_id
+        resp["requester_conversation_id"] = ctx.conversation_id
+        resp["hidden_ids"] = hidden_ids
+        resp["note"] = f"有 {len(hidden_ids)} 个加密对话的标题不可见；正在等待用户在客户端授权解密（本次调用会阻塞直到用户决策）。"
+    return resp
 
 
 async def _u_request_conversation_access(arguments, ctx):
@@ -14129,6 +14202,79 @@ async def submit_conversation_access_decision(
     except Exception:
         pass
     return {"ok": True, "status": areq["status"], "request_id": request_id}
+
+
+@app.post("/api/conversations/{conversation_id}/access/titles_decision")
+async def submit_conversation_titles_decision(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """批量标题解密授权（list_conversations 触发，**挂起式**）：用户在客户端对「agent 想看你 N 个加密
+    对话的标题」弹窗点 允许/拒绝。允许时客户端已用 K_user 批量解出各对话标题明文并打包上送
+    （titles=[{conversation_id, title}]）；服务端把明文标题缓存 5min + 写决策键
+    conv_titles_decision:{user}:{req_id} → 正阻塞在 list_conversations 上的 block-wait 轮询到该键，
+    approve 就用缓存明文重建列表直接返回给 agent（reject 返回密文）。
+
+    conversation_id 路径参数 = 发起方对话（requester）。零知识：服务端无 K_user、不解标题，只收客户端
+    解好的明文短驻留缓存（仅标题、5min TTL）。不再走 isMeta 注入/唤醒——block-wait 直接拿结果返回。
+    """
+    request_id = str(request.get("request_id") or "").strip()
+    decision = str(request.get("decision") or "").strip().lower()
+    titles = request.get("titles") if isinstance(request.get("titles"), list) else []
+    if not request_id or decision not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="request_id 与 decision(approve|reject) 必填")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    req_key = f"conv_titles_req:{user_id}:{request_id}"
+    raw = redis_client_user.get(req_key)
+    if not raw:
+        raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
+    try:
+        areq = json.loads(raw)
+    except Exception:
+        areq = {}
+    if not isinstance(areq, dict):
+        raise HTTPException(status_code=404, detail="标题授权请求损坏")
+    if areq.get("status") != "pending":
+        return {"ok": True, "status": areq.get("status"), "message": "该标题授权请求已处理"}
+    requester = str(areq.get("requester_conversation_id") or "").strip()
+    if requester and conversation_id and requester != conversation_id:
+        raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
+    _allowed_ids = set(areq.get("target_ids") or [])
+
+    areq["status"] = "approved" if decision == "approve" else "rejected"
+    areq["resolved_at"] = datetime.now().isoformat()
+    redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=_TITLES_REQ_TTL)
+
+    _cached_n = 0
+    if decision == "approve":
+        for it in titles:
+            if not isinstance(it, dict):
+                continue
+            cid = str(it.get("conversation_id") or "").strip()
+            title = it.get("title")
+            # 只接受本请求 target 内的 id（防注入任意对话标题）；title 必须是字符串
+            if cid and cid in _allowed_ids and isinstance(title, str):
+                try:
+                    redis_client_user.set(_conv_title_plain_cache_key(user_id, cid), title, ex=_TITLE_PLAIN_CACHE_TTL)
+                    _cached_n += 1
+                except Exception:
+                    pass
+    # 写决策键 → block-wait 轮询到即拿结果返回（TTL 稍大于 block-wait 超时，够它读到）
+    try:
+        redis_client_user.set(
+            f"conv_titles_decision:{user_id}:{request_id}",
+            "approve" if decision == "approve" else "reject",
+            ex=600,
+        )
+    except Exception:
+        pass
+    logging.getLogger(__name__).info(
+        "[conv-titles] 决策(挂起式) req=%s decision=%s requester=%s cached=%d",
+        request_id, decision, requester, _cached_n,
+    )
+    return {"ok": True, "status": areq["status"], "request_id": request_id, "cached": _cached_n}
 
 
 @app.post("/api/conversations/{conversation_id}/upgrade_encrypted_kconv")
