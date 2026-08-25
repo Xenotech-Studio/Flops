@@ -72,6 +72,36 @@ class Delivery:
     """True = 补历史（来自 log，已合并）；False = 实时（原始粒度）。"""
 
 
+@dataclass(frozen=True)
+class LogWrite:
+    """合并器吐出的一段，外加「怎么写进 log」的意图。
+
+    合并器可以直接吐裸事件（等价于 ``LogWrite(event)``，即追加），也可以吐本类型
+    来表达**原地覆写**：
+
+    ``replaces_open_slot=True`` —— 这一段是「同一个滚动快照的新版本」。第一次吐时
+    照常追加并把该位置记成**开着的槽位**；之后每次吐都覆写那个位置，log 长度不增。
+
+    为什么需要它：长跑工具（装环境命令、subagent）期间，合并器会周期性地把「到此刻
+    为止的累计态」落进 log 供中途重连者补历史。这些快照是 ``set`` 整键覆盖语义，
+    **后一份完全包含前一份** —— 逐份追加的话，一个 40 分钟的命令能攒出上千份、每份
+    都携带全量输出，存储与回放都是 O(n²)（实测 9 分钟的 run 已有 30 倍冗余）。原地
+    覆写把它压回 O(1)/窗口。
+
+    **下标算术全部由** :class:`Run` **承担**，合并器只负责说「这是同一个滚动快照」。
+    这样 resume（log 从 store 预热、起点非零）不需要合并器知道任何绝对位置。
+    """
+
+    event: Any
+    replaces_open_slot: bool = False
+
+
+def _as_log_write(part: Any) -> LogWrite:
+    """裸事件 → 追加语义的 LogWrite。让不认识本类型的合并器（如 PassthroughCoalescer
+    与第三方实现）无需改动即可继续工作。"""
+    return part if isinstance(part, LogWrite) else LogWrite(part)
+
+
 @runtime_checkable
 class Coalescer(Protocol):
     """实时事件 → 日志段。**机制在内核，策略由宿主定。**
@@ -79,6 +109,9 @@ class Coalescer(Protocol):
     哪些事件能合、怎么合，是与前端渲染逻辑对死的契约，属于产品知识；
     内核只负责「边写边合、结束时收尾」这套机制。默认实现是恒等
     （log 与实时同粒度，游标就等于事件序号），第三方无需了解此概念。
+
+    ``feed`` / ``flush`` 吐出的元素既可以是裸事件（追加），也可以是
+    :class:`LogWrite`（可表达原地覆写）。只吐裸事件的实现完全不受影响。
     """
 
     def feed(self, event: Any) -> List[Any]:
@@ -133,6 +166,13 @@ class Run:
         #: 被关停/重载打断（非用户取消）。``Runtime.shutdown`` 置位；``finish`` 据此
         #: 在 store 落 interrupted 而非 done，宿主的恢复流程据此找回续跑。
         self.interrupted = False
+        #: 开着的「滚动快照」槽位在 log 中的绝对下标；None = 没有开着的槽。
+        #: 见 :class:`LogWrite`。
+        self._open_slot: Optional[int] = None
+        #: 原地覆写是否可用。log 与 store 的下标必须严格同步才能 LSET —— 一旦发现
+        #: 对不齐就永久降级为追加（行为回到未引入槽位机制之前，最坏 = 现状）。
+        #: 写坏别人的位置是不可逆的，这里宁可退化也不冒险。
+        self._inplace_ok = True
         # RunStore（可选）：日志段与终态跨进程存活。构造即登记；store 实现自行兜底
         # 异常 —— 持久化是尽力而为的副轨，绝不炸断 run（这里再兜一层是防实现漏兜）。
         self._store = store
@@ -141,6 +181,51 @@ class Run:
                 store.create_run(run_id, owner_id, session_id)
             except Exception:
                 logger.exception("run store create_run failed run=%s", run_id)
+            # 能力探测放在**动 log 之前**：store 不支持覆写就一次性关掉，让 _apply_to_log
+            # 从头到尾只走追加。否则会出现「log 覆写了、store 只能追加」的长度分叉 ——
+            # 而长度就是游标，分叉即错位。
+            if getattr(store, "replace_chunk", None) is None:
+                self._inplace_ok = False
+            self._seed_log_from_store()
+
+    def _seed_log_from_store(self) -> None:
+        """续跑（复用旧 run_id）时，把 store 里已有的日志段预热进 ``_log``。
+
+        两个理由，缺一不可：
+
+        1. **正确性（修既有 bug）**：``_log`` 恒从空开始，而 store 里还留着上一进程写
+           的 N 段。于是续跑后新来的订阅者按 ``_log`` 回放，只看得到 reload 之后的部分
+           —— reload 之前那半轮内容凭空消失。
+        2. **原地覆写的前提**：槽位下标同时用于 ``_log`` 和 store 的 LIST，两边起点不同
+           就会写错位置。
+
+        新 run（buffer 为空）是 no-op。store 没实现读接口 / 读失败则保守跳过并关掉原地
+        覆写 —— 对不齐就别 LSET。
+        """
+        store = self._store
+        reader = getattr(store, "buffer_range", None)
+        sizer = getattr(store, "buffer_len", None)
+        if reader is None or sizer is None:
+            return
+        try:
+            n = int(sizer(self.id) or 0)
+            if n <= 0:
+                return
+            seeded = list(reader(self.id, 0) or [])
+        except Exception:
+            logger.exception("run store seed log failed run=%s", self.id)
+            self._inplace_ok = False
+            return
+        if len(seeded) != n:
+            # 读到一半 store 被并发改了：不敢用，退回空 log + 关原地覆写。
+            logger.warning(
+                "run %s seed log size mismatch (llen=%d read=%d), in-place disabled",
+                self.id, n, len(seeded),
+            )
+            self._inplace_ok = False
+            return
+        self._log = seeded
+        logger.info("run %s resumed with %d preloaded log parts", self.id, len(seeded))
 
     # ── 状态 ─────────────────────────────────────────────────────────────────
 
@@ -177,10 +262,10 @@ class Run:
         """产出一个事件：进合并器攒 log（接了 store 则同步落盘），原样发给在线订阅者。"""
         parts = self._coalescer.feed(event)
         async with self._lock:
-            self._log.extend(parts)
-            cursor = len(self._log)
+            appended, replaced = self._apply_to_log(parts)
+            cursor = self._live_cursor()
             targets = list(self._subscribers)
-        self._persist_parts(parts)
+        self._persist_parts(appended, replaced)
         delivery = Delivery(event=event, cursor=cursor, replayed=False)
         for q in targets:
             try:
@@ -189,11 +274,67 @@ class Run:
                 # 订阅者队列满 / 已弃：丢这一份即可，它重连时能从 log 补回
                 pass
 
-    def _persist_parts(self, parts: List[Any]) -> None:
-        if not parts or self._store is None:
+    # ── log 写入：追加 vs 原地覆写槽位 ───────────────────────────────────────
+
+    def _apply_to_log(self, parts: List[Any]) -> tuple:
+        """把合并器吐出的段写进 ``_log``，返回 ``(appended, replaced)``。
+
+        ``appended`` 是要 RPUSH 的段列表；``replaced`` 是 ``[(绝对下标, 段)]`` 要 LSET。
+        **必须在 ``self._lock`` 内调用** —— 槽位下标与 log 长度是一对必须同时成立的事实。
+        """
+        appended: List[Any] = []
+        replaced: List[tuple] = []
+        for raw in parts or []:
+            w = _as_log_write(raw)
+            if w.replaces_open_slot and self._inplace_ok and self._open_slot is not None:
+                self._log[self._open_slot] = w.event
+                replaced.append((self._open_slot, w.event))
+                continue
+            self._log.append(w.event)
+            appended.append(w.event)
+            # 一段滚动快照的第一份：占位并记成开着的槽，后续版本覆写它。
+            # 非快照段（普通事件）落地即意味着上一个窗口结束 —— 关槽。
+            self._open_slot = (len(self._log) - 1) if (w.replaces_open_slot and self._inplace_ok) else None
+        return appended, replaced
+
+    def _live_cursor(self) -> int:
+        """实时投递该带的重连游标。
+
+        平时是 ``len(_log)``（订阅者已实时看完全部，重连只要更新的）。但**槽位开着时
+        要指向槽位本身** —— 槽里那份是 ``set`` 整键覆盖语义的累计态，重连者从它开始
+        回放就能一帧补齐断线期间的全部增量。若报 ``len(_log)`` 就会跳过槽位，断线那段
+        增量永久丢失（表现为工具输出中间缺一块）。多收一帧冗余，换的是自愈。
+        """
+        if self._open_slot is not None:
+            return self._open_slot
+        return len(self._log)
+
+    def _persist_parts(self, appended: List[Any], replaced: Optional[List[tuple]] = None) -> None:
+        if self._store is None:
+            return
+        if replaced:
+            replacer = getattr(self._store, "replace_chunk", None)
+            for idx, ev in replaced:
+                try:
+                    if replacer is None:
+                        raise RuntimeError("store has no replace_chunk")
+                    if not replacer(self.id, idx, ev):
+                        raise RuntimeError("replace_chunk rejected")
+                except Exception as exc:
+                    # **不补追加**：log 已经覆写了那个位置，再往 store 追加一条会让两边
+                    # 长度分叉 —— 而长度就是游标。这里只关掉原地覆写，store 那格暂时留着
+                    # 上一版快照；本窗口收尾的终态会以追加形式落在它后面，而快照是 set
+                    # 整键覆盖语义，回放到后面那条即自愈。宁可短暂陈旧，不可错位。
+                    self._inplace_ok = False
+                    logger.warning(
+                        "run store replace_chunk failed run=%s idx=%d (%s); "
+                        "in-place disabled for this run, slot keeps previous snapshot",
+                        self.id, idx, exc,
+                    )
+        if not appended:
             return
         try:
-            self._store.append_chunks(self.id, parts)
+            self._store.append_chunks(self.id, appended)
         except Exception:
             logger.exception("run store append_chunks failed run=%s", self.id)
 
@@ -218,14 +359,14 @@ class Run:
         async with self._lock:
             if self.done:
                 return
-            self._log.extend(flush_parts)
+            appended, replaced = self._apply_to_log(flush_parts)
             buf_len = len(self._log)
             self._status = status
             self._error = error
             targets = list(self._subscribers)
             self._subscribers.clear()
         self.finished_at = time.time()
-        self._persist_parts(flush_parts)
+        self._persist_parts(appended, replaced)
         if self._store is not None:
             try:
                 if self.interrupted:
@@ -412,4 +553,5 @@ __all__ = [
     "Delivery",
     "Coalescer",
     "PassthroughCoalescer",
+    "LogWrite",
 ]

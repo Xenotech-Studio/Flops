@@ -184,10 +184,47 @@ class ChatV2RunStore:
 
     # -------------------- buffer --------------------
     def append_chunks(self, run_id: str, chunks: List[str]) -> int:
-        """RPUSH 多个 chunk，返回 push 后 list 长度。空列表时返回当前长度。"""
+        """RPUSH 多个 chunk，返回 push 后 list 长度。空列表时返回当前长度。
+
+        护栏：``mark_finished`` 给 buffer 设过 30min TTL，若之后还有迟到的 RPUSH 打进
+        已过期的 key，Redis 会**重建一个不带 TTL 的新 key** —— meta 那边照常过期，于是
+        buffer 单独活成永不回收的孤儿（线上实测捡到 8 个、4.73MB，最大那个 4.28MB 就是
+        这么来的）。故 push 后若发现 key 无 TTL 而 meta 已不在，补一个回放窗口的 TTL。
+        正常运行中的 run（meta 在）不受影响 —— 它本来就该无 TTL。
+        """
         if not chunks:
             return self.buffer_len(run_id)
-        return int(self.r.rpush(_buffer_key(run_id), *chunks))
+        key = _buffer_key(run_id)
+        n = int(self.r.rpush(key, *chunks))
+        try:
+            if self.r.ttl(key) == -1 and not self.r.exists(_meta_key(run_id)):
+                self.r.expire(key, _DONE_TTL_SECONDS)
+        except Exception:
+            pass
+        return n
+
+    def replace_chunk(self, run_id: str, index: int, chunk: str) -> bool:
+        """原地覆写第 ``index`` 段（LSET）。成功 True，拒绝/失败 False。
+
+        给长跑工具的「滚动累计快照」用：同一份快照每 2 秒更新一次，追加就是 O(n²)
+        （实测 9 分钟的 run 已 30 倍冗余，40 分钟外推到 GB 级），覆写则是 O(1)。
+
+        **LSET 不改变 LIST 长度、不移动任何元素** —— 这正是它能用的原因：
+        ``replay_from`` 就是这个 LIST 的绝对下标，压缩/删元素会让在线客户端的游标错位，
+        覆写不会。
+
+        越界先查后写（LLEN 校验）：Redis 对越界 LSET 会报错，但先查一次能把「日志与
+        store 不同步」这类真问题挡在写之前，并让调用方及早降级为追加。
+        """
+        try:
+            key = _buffer_key(run_id)
+            if index < 0 or index >= int(self.r.llen(key) or 0):
+                return False
+            self.r.lset(key, index, chunk)
+            return True
+        except Exception:
+            # 竞态（刚好被 trim/过期）或连接抖动：拒绝即可，调用方会退回追加。
+            return False
 
     def buffer_len(self, run_id: str) -> int:
         return int(self.r.llen(_buffer_key(run_id)) or 0)
