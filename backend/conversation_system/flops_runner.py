@@ -2876,15 +2876,30 @@ class FlopsRunner(Runner):
                 return Interaction.proceed(result)   # 关挂起兜底：直接把密文列表回给 agent
             _tcd = self.tool_calls_dict or []
             _tcid = _tcd[idx].get("id") if idx < len(_tcd) else None
+            _hidden = result.get("hidden_ids") if isinstance(result.get("hidden_ids"), list) else []
+            _req_id = str(result.get("titles_request_id") or "").strip()
             marker = {
                 "kind": "titles_authorization",
                 "tool_call_id": _tcid,
                 "tool_name": "list_conversations",
-                "titles_request_id": str(result.get("titles_request_id") or "").strip(),
+                "titles_request_id": _req_id,
                 "run_id": (self.chat_run_id or ""),
                 "created_at": datetime.now().isoformat(),
                 "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),
             }
+            # 授权按钮内嵌进本 list_conversations 工具卡：发 run-SSE 事件，客户端据 index/tool_call_id
+            # 把该 tool block 标成 awaiting_authorization + auth_request（与 safety_confirmation_required 同款）。
+            await self.emit(_ev.ProductEvent('tool_authorization_required', {
+                'type': 'tool_authorization_required',
+                'authorization_kind': 'titles',
+                'tool_name': 'list_conversations',
+                'index': idx,
+                'tool_call_id': _tcid,
+                'request_id': _req_id,
+                'requester_conversation_id': self.conversation_id,
+                'count': len(_hidden),
+                'target_ids': _hidden,
+            }, ensure_ascii=False))
             stage_authorization_suspend(self, idx, _tcd, marker)
             return Interaction.suspend(marker)
         # 档 B 对话访问授权（request_conversation_access 未授权）：**真挂起**（与上同构）。
@@ -2899,17 +2914,31 @@ class FlopsRunner(Runner):
                 return Interaction.proceed(result)
             _tcd = self.tool_calls_dict or []
             _tcid = _tcd[idx].get("id") if idx < len(_tcd) else None
+            _areq_id = str(result.get("request_id") or "").strip()
+            _target = str(result.get("target_conversation_id") or "")
             marker = {
                 "kind": "conversation_access",
                 "tool_call_id": _tcid,
                 "tool_name": "request_conversation_access",
-                "access_request_id": str(result.get("request_id") or "").strip(),
-                "target_conversation_id": str(result.get("target_conversation_id") or ""),
+                "access_request_id": _areq_id,
+                "target_conversation_id": _target,
                 "parsed_tool_args": (self.parsed_tool_args if isinstance(self.parsed_tool_args, dict) else {}),
                 "run_id": (self.chat_run_id or ""),
                 "created_at": datetime.now().isoformat(),
                 "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),
             }
+            # 授权按钮内嵌进本 request_conversation_access 工具卡（与 titles / safety 同款 run-SSE 标记）。
+            await self.emit(_ev.ProductEvent('tool_authorization_required', {
+                'type': 'tool_authorization_required',
+                'authorization_kind': 'access',
+                'tool_name': 'request_conversation_access',
+                'index': idx,
+                'tool_call_id': _tcid,
+                'request_id': _areq_id,
+                'requester_conversation_id': self.conversation_id,
+                'target_conversation_id': _target,
+                'reason': str(result.get("reason") or ""),
+            }, ensure_ascii=False))
             stage_authorization_suspend(self, idx, _tcd, marker)
             return Interaction.suspend(marker)
         return Interaction.proceed()

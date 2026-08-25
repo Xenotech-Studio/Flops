@@ -69,8 +69,6 @@ import {
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
-  CONVERSATION_ACCESS_REQUEST_EVENT,
-  CONVERSATION_TITLES_REQUEST_EVENT,
   SUBAGENT_CHILD_SPAWNED_EVENT,
 } from '../utils/subagentAccessEvents.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
@@ -322,6 +320,48 @@ function mergeToolBlockResultForSafetyEvent(prevResult, eventPayload) {
   const cwd = String(eventPayload?.cwd || '').trim();
   if (cwd) next.cwd = cwd;
   return next;
+}
+
+/** tool_authorization_required（批量标题解密 / 档B对话访问）：把授权请求挂到触发它的那条工具 block 上，
+ *  按 data.index 命中（回退按 tool_name），置 status=awaiting_authorization + auth_request。就地改
+ *  localAssistantBlocks，调用方随后 syncBlocks()。与 safety_confirmation_required 同款锚定。 */
+function attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByIndex) {
+  const authReq = {
+    kind: data.authorization_kind === 'access' ? 'access' : 'titles',
+    request_id: String(data.request_id || ''),
+    requester_conversation_id: String(data.requester_conversation_id || ''),
+    count: Number(data.count || 0),
+    target_ids: Array.isArray(data.target_ids) ? data.target_ids.map(String) : [],
+    target_conversation_id: String(data.target_conversation_id || ''),
+    reason: String(data.reason || ''),
+  };
+  if (!authReq.request_id) return;
+  let attachedIdx = -1;
+  if (typeof data.index === 'number') {
+    const ix = findLastToolByIndex(data.index);
+    if (ix >= 0 && localAssistantBlocks[ix].type === 'tool') attachedIdx = ix;
+  }
+  if (attachedIdx < 0) {
+    for (let i = localAssistantBlocks.length - 1; i >= 0; i--) {
+      const b = localAssistantBlocks[i];
+      if (
+        b.type === 'tool' &&
+        b.tool_name === data.tool_name &&
+        (b.status === 'running' || b.status === 'waiting' || b.status === 'pending')
+      ) {
+        attachedIdx = i;
+        break;
+      }
+    }
+  }
+  if (attachedIdx >= 0) {
+    localAssistantBlocks[attachedIdx] = {
+      ...localAssistantBlocks[attachedIdx],
+      status: 'awaiting_authorization',
+      auth_request: authReq,
+      authorization_error: '',
+    };
+  }
 }
 
 function modelConfigSnapshotFromApiData(data) {
@@ -673,22 +713,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    */
   const [encryptedConvLockedReason, setEncryptedConvLockedReason] = useState(null);
   /**
-   * 档 B 授权解密桥：agent 想读一条它无权解的加密对话，服务端经 inbox SSE 来问用户。
-   * null=没有待决请求；否则 { requestId, requesterConversationId, targetConversationId, reason }。
-   * 服务端只在内核内存暂存 600s 一次性凭据，所以这是每次都要问的，不做「记住选择」。
+   * 档 B 对话访问 / 批量标题解密授权：授权按钮已内嵌进触发它的工具卡（见 handleAuthorizationDecision +
+   * ToolCardFrame awaiting_authorization），不再用独立卡 / 单独 pending 状态。
    */
-  const [pendingAccessRequest, setPendingAccessRequest] = useState(null);
-  /** 授权卡按钮的提交中态（与安全审核卡同款交互）。 */
-  const [accessDecisionSubmitting, setAccessDecisionSubmitting] = useState(false);
-  /** 授权失败时显示在卡里的原因（比如目标对话已被删、拿不到钥匙）。 */
-  const [accessDecisionError, setAccessDecisionError] = useState('');
-  /**
-   * 批量标题解密授权（list_conversations 触发）。null=无；否则 { requestId,
-   * requesterConversationId, count, targetIds }。approve 时用 K_user 逐个解出这些对话标题打包上送。
-   */
-  const [pendingTitlesRequest, setPendingTitlesRequest] = useState(null);
-  const [titlesDecisionSubmitting, setTitlesDecisionSubmitting] = useState(false);
-  const [titlesDecisionError, setTitlesDecisionError] = useState('');
   /** 上滚分页：全量条数、当前视窗首条在全量 messages 中的下标、是否还有更早 */
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
@@ -1096,6 +1123,89 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     },
     [getAuthHeaders, patchToolBlocksByReviewId, conversation],
+  );
+
+  // ── 工具授权（批量标题解密 / 档B对话访问）：按钮内嵌进 list_conversations / request_conversation_access
+  //    工具卡（ToolCardFrame 的 awaiting_authorization 分支）。点后按 request_id 同步打补丁 + POST 决策 + 续起。
+  const [submittingAuthorizationId, setSubmittingAuthorizationId] = useState('');
+  const patchToolBlocksByAuthRequestId = useCallback((requestId, patch) => {
+    if (!requestId) return;
+    setCurrentAssistantBlocks((prev) =>
+      prev.map((b) => (b?.type === 'tool' && b.auth_request?.request_id === requestId ? { ...b, ...patch } : b)),
+    );
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (!msg?.blocks || !Array.isArray(msg.blocks)) return msg;
+        return {
+          ...msg,
+          blocks: msg.blocks.map((b) =>
+            b?.type === 'tool' && b.auth_request?.request_id === requestId ? { ...b, ...patch } : b,
+          ),
+        };
+      }),
+    );
+  }, []);
+
+  const handleAuthorizationDecision = useCallback(
+    async (payload) => {
+      const kind = payload?.kind === 'access' ? 'access' : 'titles';
+      const requestId = String(payload?.request_id || '').trim();
+      const decision = String(payload?.decision || '').trim().toLowerCase();
+      const requester = String(payload?.requester_conversation_id || conversationIdRef.current || '').trim();
+      if (!requestId || (decision !== 'approve' && decision !== 'reject') || !requester) return;
+      if (submittingAuthorizationId) return;
+      try {
+        setSubmittingAuthorizationId(requestId);
+        patchToolBlocksByAuthRequestId(requestId, { authorization_error: '' });
+        let body;
+        let url;
+        if (kind === 'access') {
+          body = await buildAccessDecisionBody({
+            requestId,
+            decision,
+            requesterConversationId: requester,
+            targetConversationId: String(payload?.target_conversation_id || ''),
+            fetchConvMeta: fetchConvMetaForCrypto,
+            getKUserBytes: getKUserBytesLocal,
+            getTransportPubkey,
+          });
+          url = `${API_BASE}/conversations/${encodeURIComponent(requester)}/access/decision`;
+        } else {
+          body = await buildTitlesDecisionBody({
+            requestId,
+            decision,
+            targetIds: Array.isArray(payload?.target_ids) ? payload.target_ids : [],
+            fetchConvMeta: fetchConvMetaForCrypto,
+            getKUserBytes: getKUserBytesLocal,
+            requesterConversationId: requester,
+            getTransportPubkey,
+          });
+          url = `${API_BASE}/conversations/${encodeURIComponent(requester)}/access/titles_decision`;
+        }
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(
+            j && j.detail ? (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)) : `HTTP ${res.status}`,
+          );
+        }
+        // 成功：本卡离开 awaiting_authorization（按钮消失）；续起是新 run，主动接回续跑结果。
+        patchToolBlocksByAuthRequestId(requestId, {
+          status: decision === 'approve' ? 'confirming' : 'rejected_by_user',
+        });
+        pollResumeRunRef.current?.(requester);
+      } catch (e) {
+        console.error('[authorization/decision]', e);
+        patchToolBlocksByAuthRequestId(requestId, { authorization_error: e?.message || String(e) });
+      } finally {
+        setSubmittingAuthorizationId('');
+      }
+    },
+    [submittingAuthorizationId, patchToolBlocksByAuthRequestId, getAuthHeaders, fetchConvMetaForCrypto, getKUserBytesLocal],
   );
 
   /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */
@@ -2811,120 +2921,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return res.json();
   }, [token, getAuthHeaders]);
 
-  /**
-   * WP3 档 B：inbox SSE 送来「agent 想读对话 D」→ 弹授权卡。
-   * 事件是用户级的（发起方对话未必开着），所以不管当前在看哪条对话都要接。
-   */
-  useEffect(() => {
-    const onAccessRequest = (ev) => {
-      const d = ev?.detail;
-      if (!d?.requestId) return;
-      setAccessDecisionError('');
-      setAccessDecisionSubmitting(false);
-      // 同一时刻只显示一条：授权是低频动作，排队反而让用户搞不清在批什么
-      setPendingAccessRequest((prev) => (prev && prev.requestId === d.requestId ? prev : d));
-    };
-    window.addEventListener(CONVERSATION_ACCESS_REQUEST_EVENT, onAccessRequest);
-    return () => window.removeEventListener(CONVERSATION_ACCESS_REQUEST_EVENT, onAccessRequest);
-  }, []);
-
-  /**
-   * 用户对授权卡的决策 → POST /conversations/{发起方}/access/decision。
-   *
-   * 允许时要现场解出目标对话 D 的 K_conv 并用 transport.pub 包成 wire —— 服务端没有 K_user，
-   * 不给 wire 它永远读不到 D（这正是零知识要的效果）。解不出来就把原因显示在卡里，
-   * 而不是发一个没 wire 的 approve 让服务端 400。
-   */
-  const submitAccessDecision = useCallback(async (decision) => {
-    const req = pendingAccessRequest;
-    if (!req?.requestId || accessDecisionSubmitting) return;
-    setAccessDecisionSubmitting(true);
-    setAccessDecisionError('');
-    try {
-      const body = await buildAccessDecisionBody({
-        requestId: req.requestId,
-        decision,
-        requesterConversationId: req.requesterConversationId,
-        targetConversationId: req.targetConversationId,
-        fetchConvMeta: fetchConvMetaForCrypto,
-        getKUserBytes: getKUserBytesLocal,
-        getTransportPubkey,
-      });
-      const res = await fetch(
-        `${API_BASE}/conversations/${encodeURIComponent(req.requesterConversationId)}/access/decision`,
-        {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-      );
-      if (!res.ok) {
-        const detail = await res.json().catch(() => ({}));
-        throw new Error(detail?.detail || `提交失败（HTTP ${res.status}）`);
-      }
-      setPendingAccessRequest(null);
-    } catch (e) {
-      setAccessDecisionError(e?.message || String(e));
-    } finally {
-      setAccessDecisionSubmitting(false);
-    }
-  }, [pendingAccessRequest, accessDecisionSubmitting, fetchConvMetaForCrypto, getKUserBytesLocal, getAuthHeaders]);
-
-  /**
-   * 批量标题解密授权：list_conversations 里有加密对话标题不可见 → 服务端经 inbox SSE 来问用户。
-   * 用户级事件（发起方对话未必开着），不管在看哪条都要接。
-   */
-  useEffect(() => {
-    const onTitlesRequest = (ev) => {
-      const d = ev?.detail;
-      if (!d?.requestId) return;
-      setTitlesDecisionError('');
-      setTitlesDecisionSubmitting(false);
-      setPendingTitlesRequest((prev) => (prev && prev.requestId === d.requestId ? prev : d));
-    };
-    window.addEventListener(CONVERSATION_TITLES_REQUEST_EVENT, onTitlesRequest);
-    return () => window.removeEventListener(CONVERSATION_TITLES_REQUEST_EVENT, onTitlesRequest);
-  }, []);
-
-  /**
-   * 用户对批量标题授权卡的决策 → POST /conversations/{发起方}/access/titles_decision。
-   * 允许时用 K_user 逐个解出各加密对话标题打包上送（buildTitlesDecisionBody）；服务端缓存 5min +
-   * 唤醒发起方 agent 再次 list_conversations 即见明文。
-   */
-  const submitTitlesDecision = useCallback(async (decision) => {
-    const req = pendingTitlesRequest;
-    if (!req?.requestId || titlesDecisionSubmitting) return;
-    setTitlesDecisionSubmitting(true);
-    setTitlesDecisionError('');
-    try {
-      const body = await buildTitlesDecisionBody({
-        requestId: req.requestId,
-        decision,
-        targetIds: req.targetIds,
-        fetchConvMeta: fetchConvMetaForCrypto,
-        getKUserBytes: getKUserBytesLocal,
-        requesterConversationId: req.requesterConversationId,
-        getTransportPubkey,
-      });
-      const res = await fetch(
-        `${API_BASE}/conversations/${encodeURIComponent(req.requesterConversationId)}/access/titles_decision`,
-        {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-      );
-      if (!res.ok) {
-        const detail = await res.json().catch(() => ({}));
-        throw new Error(detail?.detail || `提交失败（HTTP ${res.status}）`);
-      }
-      setPendingTitlesRequest(null);
-    } catch (e) {
-      setTitlesDecisionError(e?.message || String(e));
-    } finally {
-      setTitlesDecisionSubmitting(false);
-    }
-  }, [pendingTitlesRequest, titlesDecisionSubmitting, fetchConvMetaForCrypto, getKUserBytesLocal, getAuthHeaders]);
+  // 档 B 对话访问 / 批量标题授权：授权按钮已内嵌进触发它的工具卡（见 handleAuthorizationDecision +
+  // ToolCardFrame awaiting_authorization 分支）。live 走 run-SSE tool_authorization_required 标记该工具
+  // block、刷新/重启走 GET 投影按 tool_call_id 标记；不再走 inbox window 事件 + 独立卡 + 各自 submit。
 
   /**
    * WP3 eager-mint：服务端刚 spawn 一条加密子对话 → 趁本端此刻手里有父对话的 K_conv，
@@ -3177,31 +3176,41 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     );
   }, [conversation?.pending_safety_review?.review_id, conversation?.pending_safety_review?.tool_call_id]);
 
-  // B 挂起恢复（批量标题授权 / 档B 对话访问授权）：与 pending_safety_review 同理——刷新/重启后
-  // GET 附带 pending_titles_authorization / pending_conversation_access（据挂起标记 + redis 请求记录
-  // 投影），据它把内嵌授权卡的 pending 态重建出来（在对话流尾部渲染，点 允许/拒绝 → 续起 run）。
+  // B 挂起恢复（批量标题授权 / 档B 对话访问授权）：与 pending_safety_review 同理——刷新/重启后 GET 附带
+  // pending_titles_authorization / pending_conversation_access（含 tool_call_id），据它把**触发它的那条
+  // 工具 block** 按 tool_call_id 重建成 awaiting_authorization + auth_request（授权按钮内嵌进该工具卡）。
   useEffect(() => {
     const pca = conversation?.pending_conversation_access;
-    if (pca?.request_id) {
-      setPendingAccessRequest({
-        requestId: String(pca.request_id),
-        requesterConversationId: String(pca.requester_conversation_id || conversationIdRef.current || ''),
-        targetConversationId: String(pca.target_conversation_id || ''),
-        reason: String(pca.reason || ''),
-      });
-    }
-  }, [conversation?.pending_conversation_access?.request_id]);
-  useEffect(() => {
     const pta = conversation?.pending_titles_authorization;
-    if (pta?.request_id) {
-      setPendingTitlesRequest({
-        requestId: String(pta.request_id),
-        requesterConversationId: String(pta.requester_conversation_id || conversationIdRef.current || ''),
-        targetIds: Array.isArray(pta.target_ids) ? pta.target_ids : [],
-        count: Number(pta.count || (Array.isArray(pta.target_ids) ? pta.target_ids.length : 0)),
-      });
-    }
-  }, [conversation?.pending_titles_authorization?.request_id]);
+    const src = pca?.request_id ? { kind: 'access', p: pca } : pta?.request_id ? { kind: 'titles', p: pta } : null;
+    if (!src) return;
+    const p = src.p;
+    const tcid = String(p.tool_call_id || '');
+    if (!tcid) return;
+    const authReq = {
+      kind: src.kind,
+      request_id: String(p.request_id),
+      requester_conversation_id: String(p.requester_conversation_id || conversationIdRef.current || ''),
+      count: Number(p.count || (Array.isArray(p.target_ids) ? p.target_ids.length : 0)),
+      target_ids: Array.isArray(p.target_ids) ? p.target_ids.map(String) : [],
+      target_conversation_id: String(p.target_conversation_id || ''),
+      reason: String(p.reason || ''),
+    };
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (!Array.isArray(msg?.blocks)) return msg;
+        let changed = false;
+        const blocks = msg.blocks.map((b) => {
+          if (b?.type === 'tool' && String(b.tool_call_id || '') === tcid && b.status !== 'awaiting_authorization') {
+            changed = true;
+            return { ...b, status: 'awaiting_authorization', auth_request: authReq, authorization_error: '' };
+          }
+          return b;
+        });
+        return changed ? { ...msg, blocks } : msg;
+      }),
+    );
+  }, [conversation?.pending_conversation_access?.request_id, conversation?.pending_titles_authorization?.request_id]);
 
   // Bug2（resume 提问卡显示未选择态）：续起本轮完成后会 hydrate 重建 messages（server 落库 ask result 只有
   // {status:'answered'}、无 answers）→ 抹掉刚回答时的选中态。每次 messages 变化都按归档的答案重补：helper 在
@@ -4410,6 +4419,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   };
                 }
                 syncBlocks();
+              } else if (data.type === 'tool_authorization_required') {
+                attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByIndex);
+                syncBlocks();
               } else if (data.type === 'tool_result_chunk') {
                 const idx = data.index ?? 0;
                 const i = findLastToolByIndex(idx);
@@ -5292,6 +5304,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     ...(mergedResult != null ? { result: mergedResult } : {}),
                   };
                 }
+                syncBlocks();
+              } else if (data.type === 'tool_authorization_required') {
+                attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByIndex);
                 syncBlocks();
               } else if (data.type === 'tool_result_chunk') {
                 const idx = data.index ?? 0;
@@ -6246,6 +6261,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         ...(mergedResult != null ? { result: mergedResult } : {}),
                       };
                     }
+                    syncBlocks();
+                  } else if (data.type === 'tool_authorization_required') {
+                    attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByIndex);
                     syncBlocks();
                   } else if (data.type === 'tool_result_chunk') {
                     const idx = data.index ?? 0;
@@ -7487,6 +7505,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     onFocusCoplannerTask={onFocusCoplannerTask}
                     onSafetyDecision={handleSafetyDecision}
                     submittingSafetyReviewId={submittingSafetyReviewId}
+                    onAuthorizationDecision={handleAuthorizationDecision}
+                    submittingAuthorizationId={submittingAuthorizationId}
                     onEditComposerBridgeReady={onEditComposerBridgeReady}
                     onEditComposerBridgeClear={onEditComposerBridgeClear}
                     onShowMessageDetails={handleShowMessageDetails}
@@ -7501,107 +7521,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       </span>
                     </div>
                   ) : null}
-                  {/* 档 B 对话访问授权：真挂起 → 对话流内嵌确认卡（非全屏遮罩），只在发起方对话流里出现 */}
-                  {pendingAccessRequest && pendingAccessRequest.requesterConversationId === conversationId ? (
-                    <div
-                      className="chat-inline-auth-card"
-                      role="group"
-                      aria-label="对话访问授权"
-                      style={{
-                        margin: '10px 0 6px', padding: '12px 14px',
-                        border: '1px solid var(--color-border, #e5e5e5)', borderRadius: 10,
-                        background: 'var(--color-surface, #fff)',
-                      }}
-                    >
-                      <div style={{ fontSize: '0.98rem', fontWeight: 600, margin: '0 0 8px' }}>Agent 请求读取另一个对话</div>
-                      <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
-                        <p className="tool-card-safety-intro">
-                          这个对话里的 agent 想读取另一条<strong>加密</strong>对话的内容。那条对话的密钥只有你手里有，
-                          服务端解不开 —— 你同意后，客户端才会把它的密钥交出去（一次性，10 分钟内有效）。
-                        </p>
-                        <div className="tool-card-safety-suggestion-box">
-                          <p className="tool-card-safety-suggestion-text">
-                            {pendingAccessRequest.reason?.trim()
-                              ? `理由：${pendingAccessRequest.reason.trim()}`
-                              : '（agent 没有说明理由）'}
-                          </p>
-                          <p
-                            className="tool-card-safety-suggestion-text"
-                            style={{ marginTop: 6, opacity: 0.72, fontSize: '0.82em', wordBreak: 'break-all' }}
-                          >
-                            {`目标对话 id：${pendingAccessRequest.targetConversationId}`}
-                          </p>
-                        </div>
-                        {accessDecisionError ? (
-                          <p className="tool-card-safety-suggestion-text" style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}>
-                            {accessDecisionError}
-                          </p>
-                        ) : null}
-                        <div className="tool-card-safety-actions">
-                          <button
-                            type="button"
-                            className="btn btn-secondary tool-card-safety-btn"
-                            onClick={() => submitAccessDecision('reject')}
-                            disabled={accessDecisionSubmitting}
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-primary tool-card-safety-btn"
-                            onClick={() => submitAccessDecision('approve')}
-                            disabled={accessDecisionSubmitting}
-                          >
-                            {accessDecisionSubmitting ? '提交中...' : '允许本次读取'}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
-                  {/* 批量标题解密授权：真挂起 → 对话流内嵌确认卡 */}
-                  {pendingTitlesRequest && pendingTitlesRequest.requesterConversationId === conversationId ? (
-                    <div
-                      className="chat-inline-auth-card"
-                      role="group"
-                      aria-label="批量标题解密授权"
-                      style={{
-                        margin: '10px 0 6px', padding: '12px 14px',
-                        border: '1px solid var(--color-border, #e5e5e5)', borderRadius: 10,
-                        background: 'var(--color-surface, #fff)',
-                      }}
-                    >
-                      <div style={{ fontSize: '0.98rem', fontWeight: 600, margin: '0 0 8px' }}>Agent 请求查看加密对话的标题</div>
-                      <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
-                        <p className="tool-card-safety-intro">
-                          这个对话里的 agent 想列出你的对话来定位，其中有 <strong>{pendingTitlesRequest.count || (pendingTitlesRequest.targetIds || []).length}</strong> 个是<strong>加密</strong>对话、标题服务端看不到。
-                          你同意后，客户端才会用你的密钥把这些标题解出来交给它（只给标题、不含内容）。
-                        </p>
-                        {titlesDecisionError ? (
-                          <p className="tool-card-safety-suggestion-text" style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}>
-                            {titlesDecisionError}
-                          </p>
-                        ) : null}
-                        <div className="tool-card-safety-actions">
-                          <button
-                            type="button"
-                            className="btn btn-secondary tool-card-safety-btn"
-                            onClick={() => submitTitlesDecision('reject')}
-                            disabled={titlesDecisionSubmitting}
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-primary tool-card-safety-btn"
-                            onClick={() => submitTitlesDecision('approve')}
-                            disabled={titlesDecisionSubmitting}
-                          >
-                            {titlesDecisionSubmitting ? '提交中...' : '允许解密标题'}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
+                  {/* 档 B 对话访问授权 / 批量标题解密授权：已改「按钮内嵌进触发它的工具卡」——见
+                      ToolCardFrame 的 awaiting_authorization 分支（由 tool_authorization_required SSE /
+                      GET 投影按 tool_call_id 标记对应 list_conversations / request_conversation_access 工具 block）。 */}
                 </div>
               </div>
               </ToolCardDiagContext.Provider>
@@ -8059,9 +7981,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         </>
         )}
       </div>
-      {/* 档 B 对话访问授权 / 批量标题解密授权：已改真挂起 + 对话流内嵌确认卡（见上方
-          .chat-messages-inner 内的 pendingAccessRequest / pendingTitlesRequest 卡片），
-          不再用全屏遮罩弹窗。 */}
+      {/* 档 B 对话访问授权 / 批量标题解密授权：已改「按钮内嵌进触发它的工具卡」（ToolCardFrame 的
+          awaiting_authorization 分支），不再用全屏遮罩弹窗，也不再用对话流独立卡。 */}
       {encryptedConvLockedReason ? (        <div
           role="presentation"
           onClick={() => setEncryptedConvLockedReason(null)}
