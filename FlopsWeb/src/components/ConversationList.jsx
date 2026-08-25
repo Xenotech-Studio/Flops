@@ -10,6 +10,7 @@ import {
 } from '../utils/convTitleDecrypt.js';
 import {
   CONVERSATION_ACCESS_REQUEST_EVENT,
+  CONVERSATION_TITLES_REQUEST_EVENT,
   SUBAGENT_CHILD_SPAWNED_EVENT,
 } from '../utils/subagentAccessEvents.js';
 import { autoMintPreMintChildren, base64ToBytes } from '../flops-chat-ui';
@@ -694,6 +695,19 @@ export default function ConversationList({
                       requesterConversationId: String(msg.requester_conversation_id || ''),
                       targetConversationId: String(msg.target_conversation_id || ''),
                       reason: String(msg.reason || ''),
+                    },
+                  }));
+                } catch { /* ignore */ }
+              } else if (msg.type === 'conversation_titles_request' && msg.request_id) {
+                /* 批量标题解密授权：agent 调 list_conversations 想看 N 个加密对话的标题，
+                   服务端来问用户。弹窗与批量解密在 Chat 里做（那边有 K_user）。 */
+                try {
+                  window.dispatchEvent(new CustomEvent(CONVERSATION_TITLES_REQUEST_EVENT, {
+                    detail: {
+                      requestId: String(msg.request_id),
+                      requesterConversationId: String(msg.requester_conversation_id || ''),
+                      count: Number(msg.count || 0),
+                      targetIds: Array.isArray(msg.target_ids) ? msg.target_ids.map(String) : [],
                     },
                   }));
                 } catch { /* ignore */ }

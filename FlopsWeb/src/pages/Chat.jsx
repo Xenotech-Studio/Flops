@@ -36,6 +36,7 @@ import {
   primeChildKeysFromParent,
   // WP3 subagent 编排：档 B 授权解密桥 + eager-mint 的密钥编排
   buildAccessDecisionBody,
+  buildTitlesDecisionBody,
   mintChildDirectBlob,
   wrapKConvForWire,
   decryptSseChunkLocal,
@@ -69,6 +70,7 @@ import {
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
   CONVERSATION_ACCESS_REQUEST_EVENT,
+  CONVERSATION_TITLES_REQUEST_EVENT,
   SUBAGENT_CHILD_SPAWNED_EVENT,
 } from '../utils/subagentAccessEvents.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
@@ -680,6 +682,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [accessDecisionSubmitting, setAccessDecisionSubmitting] = useState(false);
   /** 授权失败时显示在卡里的原因（比如目标对话已被删、拿不到钥匙）。 */
   const [accessDecisionError, setAccessDecisionError] = useState('');
+  /**
+   * 批量标题解密授权（list_conversations 触发）。null=无；否则 { requestId,
+   * requesterConversationId, count, targetIds }。approve 时用 K_user 逐个解出这些对话标题打包上送。
+   */
+  const [pendingTitlesRequest, setPendingTitlesRequest] = useState(null);
+  const [titlesDecisionSubmitting, setTitlesDecisionSubmitting] = useState(false);
+  const [titlesDecisionError, setTitlesDecisionError] = useState('');
   /** 上滚分页：全量条数、当前视窗首条在全量 messages 中的下标、是否还有更早 */
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
@@ -2860,6 +2869,62 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       setAccessDecisionSubmitting(false);
     }
   }, [pendingAccessRequest, accessDecisionSubmitting, fetchConvMetaForCrypto, getKUserBytesLocal, getAuthHeaders]);
+
+  /**
+   * 批量标题解密授权：list_conversations 里有加密对话标题不可见 → 服务端经 inbox SSE 来问用户。
+   * 用户级事件（发起方对话未必开着），不管在看哪条都要接。
+   */
+  useEffect(() => {
+    const onTitlesRequest = (ev) => {
+      const d = ev?.detail;
+      if (!d?.requestId) return;
+      setTitlesDecisionError('');
+      setTitlesDecisionSubmitting(false);
+      setPendingTitlesRequest((prev) => (prev && prev.requestId === d.requestId ? prev : d));
+    };
+    window.addEventListener(CONVERSATION_TITLES_REQUEST_EVENT, onTitlesRequest);
+    return () => window.removeEventListener(CONVERSATION_TITLES_REQUEST_EVENT, onTitlesRequest);
+  }, []);
+
+  /**
+   * 用户对批量标题授权卡的决策 → POST /conversations/{发起方}/access/titles_decision。
+   * 允许时用 K_user 逐个解出各加密对话标题打包上送（buildTitlesDecisionBody）；服务端缓存 5min +
+   * 唤醒发起方 agent 再次 list_conversations 即见明文。
+   */
+  const submitTitlesDecision = useCallback(async (decision) => {
+    const req = pendingTitlesRequest;
+    if (!req?.requestId || titlesDecisionSubmitting) return;
+    setTitlesDecisionSubmitting(true);
+    setTitlesDecisionError('');
+    try {
+      const body = await buildTitlesDecisionBody({
+        requestId: req.requestId,
+        decision,
+        targetIds: req.targetIds,
+        fetchConvMeta: fetchConvMetaForCrypto,
+        getKUserBytes: getKUserBytesLocal,
+        requesterConversationId: req.requesterConversationId,
+        getTransportPubkey,
+      });
+      const res = await fetch(
+        `${API_BASE}/conversations/${encodeURIComponent(req.requesterConversationId)}/access/titles_decision`,
+        {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!res.ok) {
+        const detail = await res.json().catch(() => ({}));
+        throw new Error(detail?.detail || `提交失败（HTTP ${res.status}）`);
+      }
+      setPendingTitlesRequest(null);
+    } catch (e) {
+      setTitlesDecisionError(e?.message || String(e));
+    } finally {
+      setTitlesDecisionSubmitting(false);
+    }
+  }, [pendingTitlesRequest, titlesDecisionSubmitting, fetchConvMetaForCrypto, getKUserBytesLocal, getAuthHeaders]);
 
   /**
    * WP3 eager-mint：服务端刚 spawn 一条加密子对话 → 趁本端此刻手里有父对话的 K_conv，
@@ -7936,6 +8001,64 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   disabled={accessDecisionSubmitting}
                 >
                   {accessDecisionSubmitting ? '提交中...' : '允许本次读取'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {pendingTitlesRequest ? (
+        <div
+          role="presentation"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 9999,
+            background: 'rgba(0,0,0,0.45)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(460px, 92vw)',
+              background: 'var(--color-surface, #fff)',
+              color: 'var(--color-text-primary, #222)',
+              borderRadius: 12,
+              padding: '20px 24px',
+              boxShadow: '0 12px 36px rgba(0,0,0,0.25)',
+            }}
+          >
+            <h2 style={{ margin: '0 0 4px', fontSize: '1.05rem' }}>Agent 请求查看加密对话的标题</h2>
+            <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
+              <p className="tool-card-safety-intro">
+                这个对话里的 agent 想列出你的对话来定位，其中有 <strong>{pendingTitlesRequest.count || (pendingTitlesRequest.targetIds || []).length}</strong> 个是<strong>加密</strong>对话、标题服务端看不到。
+                你同意后，客户端才会用你的密钥把这些标题解出来交给它（明文标题 5 分钟内有效，只给标题、不含内容）。
+              </p>
+              {titlesDecisionError ? (
+                <p
+                  className="tool-card-safety-suggestion-text"
+                  style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}
+                >
+                  {titlesDecisionError}
+                </p>
+              ) : null}
+              <div className="tool-card-safety-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary tool-card-safety-btn"
+                  onClick={() => submitTitlesDecision('reject')}
+                  disabled={titlesDecisionSubmitting}
+                >
+                  拒绝
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary tool-card-safety-btn"
+                  onClick={() => submitTitlesDecision('approve')}
+                  disabled={titlesDecisionSubmitting}
+                >
+                  {titlesDecisionSubmitting ? '提交中...' : '允许解密标题'}
                 </button>
               </div>
             </div>
