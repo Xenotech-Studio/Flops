@@ -5,6 +5,54 @@
 
 PACKAGES = [
     {
+        # 分组包：自身**不带任何工具**，价值全在这条简介与下面的 system_prompt——它是三个执行端
+        # 子包的入口与索引。目录里父包始终可见，子包则要等本包打开后才缩进露出（折叠规则见
+        # llm_system/prompts.py 的 format_available_packages_block），所以这条简介必须把
+        # "里面有什么"说全，否则子包等于被埋起来。
+        "path": "/tools/on_executor",
+        "name": "执行端本机能力（命令行 / 终端 / 内建浏览器）",
+        "description": (
+            "用户那台已连接设备上的本机能力总入口。**用户说到「浏览器」「CoBrowser」「browser use」"
+            "「打开某个网站」「终端」「命令行」「跑一下这个命令」「我电脑上的文件」时，要找的都在这里。**"
+            "打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、"
+            "**cocoder**（Cocoder 的真交互式终端，能跑需要输入的程序）、"
+            "**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，"
+            "能打开网页、点击、输入、截图）。"
+            "只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。"
+        ),
+        "system_prompt": """## 执行端本机能力（已打开）
+
+这里是用户**那台设备本机**的能力。三个子包各管一摊，**它们的工具不随本包一起可用**——
+先 `open_tool_packages(["<子包路径>"])` 打开对应子包，再调用其中的工具。
+
+### 怎么选
+
+- **`/tools/on_executor/basic`** — 读写本机文件、列目录、跑一次性命令（含 background 长跑模式）、
+  把本机文件变成可分享链接 / 把托管直链存回本机某目录。
+  用户说「我电脑上的文件」「桌面那个 PDF」「跑一下这个命令」「装个依赖」时用它。
+
+- **`/tools/on_executor/cocoder`** — **真正的交互式终端**（PTY，和用户在 Cocoder 里自己开的那种是同一批）。
+  basic 的执行命令**关掉了 stdin、也不保留跨命令状态**，凡是要交互提问、要输密码、要进 REPL 或 ssh
+  会话的，只能用这个包。用户说「开个终端」「在终端里…」时用它。
+
+- **`/tools/on_executor/cobrowser`** — **FlopsDesktop 内建浏览器（CoBrowser）**。
+  **用户说「浏览器」「CoBrowser」「browser use」「打开/看看某个网站」，指的就是它。**
+  要点是：**你和用户共用同一个浏览器实例与同一份登录态**——用户自己登录过的站点，你直接就能操作，
+  不需要凭据；页面能点击、输入、滚动、截图、处理弹窗。
+
+### 浏览器 vs 网页搜索，别选错
+
+| 情形 | 用什么 |
+|---|---|
+| 需要登录态才看得到的页面（后台、控制台、个人账号页） | **on_executor/cobrowser** |
+| 要在页面上操作（点按钮、填表单、上传、走流程） | **on_executor/cobrowser** |
+| 用户明确说了「浏览器」「打开这个网站」 | **on_executor/cobrowser** |
+| 只是查资料、找链接、读公开静态页面 | `/tools/web_search` |
+
+**不要**用命令行 curl / wget 去抓需要登录或需要交互的页面：那条路没有用户的登录态，
+拿回来的多半是登录页或反爬页，而内建浏览器天然带着登录态。""",
+    },
+    {
         "path": '/tools/on_executor/basic',
         "name": "执行端基础工具包",
         "description": "在已连接执行端上读/写/改文件、列目录、跑命令、安全删除、查运行方式等；跑命令含**长时/后台模式**（dev server、watcher、可视化等不会自然结束的进程，用执行命令工具的 background 参数开，进程结束会回一条【后台任务完成】消息——**没有独立的 background 工具**）；并支持**把本机上的文件变成与聊天里文件附件同类的可分享链接**，以及**把可下载的托管直链存到本机指定目录**（如桌面）。需有在线执行端且打开本包后可用。",
@@ -36,8 +84,8 @@ PACKAGES = [
 可选第 5 段指定显示模式：`[[ref:/absolute/path.js:40-52:dev_abc123:card]]` 会渲染成**代码片段卡片**（server 自动回读该行段当前内容作卡片正文，用户直接看到代码，无需你另贴代码块）；不带该段（或写 `:inline`）则是默认的**行内 pill**（只显示"文件名:行号"，点开才看内容）。要让用户一眼看到那几行代码就用 `:card`，只是顺带指路就用行内。""",
     },
     {
-        "path": "/tools/on_executor/terminal",
-        "name": "终端工具包",
+        "path": "/tools/on_executor/cocoder",
+        "name": "Cocoder 终端工具包（交互式终端）",
         "description": "在执行端上用**真交互式终端**（PTY）：local_terminal_open（**自己开一个长驻终端**，跑 REPL/ssh/需要 stdin 的程序）、local_terminal_send（写输入，等价于替人按键，可回答交互提问、发 Ctrl+C、带 read_after_ms 回带新增输出）、local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列会话）、local_terminal_close（关掉自己开的）。既能接管用户在 Cocoder 终端面板里开着的会话，也能自建。需有在线执行端且打开本包后可用；写入需 executor.terminal.input、自建需 executor.terminal.open 能力。",
         "system_prompt": """## 终端工具包（已打开）
 
@@ -77,9 +125,9 @@ PACKAGES = [
 - 需要显式打开本包后才可用（list 会枚举用户所有终端、send 会替他按键、open 会造一个长驻 shell，都属于显式 opt-in）""",
     },
     {
-        "path": "/tools/on_executor/browser",
-        "name": "内建浏览器工具包（browser use）",
-        "description": "操作 FlopsDesktop 内建浏览器（原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、复用其登录态。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。",
+        "path": "/tools/on_executor/cobrowser",
+        "name": "内建浏览器工具包（CoBrowser / browser use）",
+        "description": "**用户说「浏览器」「CoBrowser」「browser use」「打开/看看某个网站」时，指的就是这个包。** 操作 FlopsDesktop 内建浏览器（CoBrowser，原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、**复用其登录态**。需要登录态、要在页面上点点填填、或用户提到「浏览器」时用它；只是搜资料/读公开静态页面用 /tools/web_search。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。",
         "system_prompt": """## 内建浏览器工具包（browser use，已打开）
 
 你可以操作用户 FlopsDesktop 里的内建浏览器（原生 Chromium 内核）。这就是用户自己在「浏览器」标签页里浏览、登录网站用的那个浏览器——**你和用户共用同一个浏览器实例与登录态**。

@@ -1305,7 +1305,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     # 属于「主动窥视」；send 更进一步——它替用户按键；open 则是自己造一个长驻 shell。全部放进
     # 独立包，由用户/模型显式 open 后才可见（send/open 另有能力位 executor.terminal.input /
     # executor.terminal.open 把老执行端挡在外面）。
-    "/tools/on_executor/terminal": [
+    "/tools/on_executor/cocoder": [
         "local_terminal_read",
         "local_terminal_list",
         "local_terminal_send",
@@ -1313,7 +1313,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_terminal_close",
     ],
     # 内建浏览器工具包（虚拟包：工具由桌面执行端提供，服务端无 handler）。
-    "/tools/on_executor/browser": [
+    "/tools/on_executor/cobrowser": [
         "local_browser_navigate",
         "local_browser_read",
         "local_browser_click",
