@@ -3177,6 +3177,32 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     );
   }, [conversation?.pending_safety_review?.review_id, conversation?.pending_safety_review?.tool_call_id]);
 
+  // B 挂起恢复（批量标题授权 / 档B 对话访问授权）：与 pending_safety_review 同理——刷新/重启后
+  // GET 附带 pending_titles_authorization / pending_conversation_access（据挂起标记 + redis 请求记录
+  // 投影），据它把内嵌授权卡的 pending 态重建出来（在对话流尾部渲染，点 允许/拒绝 → 续起 run）。
+  useEffect(() => {
+    const pca = conversation?.pending_conversation_access;
+    if (pca?.request_id) {
+      setPendingAccessRequest({
+        requestId: String(pca.request_id),
+        requesterConversationId: String(pca.requester_conversation_id || conversationIdRef.current || ''),
+        targetConversationId: String(pca.target_conversation_id || ''),
+        reason: String(pca.reason || ''),
+      });
+    }
+  }, [conversation?.pending_conversation_access?.request_id]);
+  useEffect(() => {
+    const pta = conversation?.pending_titles_authorization;
+    if (pta?.request_id) {
+      setPendingTitlesRequest({
+        requestId: String(pta.request_id),
+        requesterConversationId: String(pta.requester_conversation_id || conversationIdRef.current || ''),
+        targetIds: Array.isArray(pta.target_ids) ? pta.target_ids : [],
+        count: Number(pta.count || (Array.isArray(pta.target_ids) ? pta.target_ids.length : 0)),
+      });
+    }
+  }, [conversation?.pending_titles_authorization?.request_id]);
+
   // Bug2（resume 提问卡显示未选择态）：续起本轮完成后会 hydrate 重建 messages（server 落库 ask result 只有
   // {status:'answered'}、无 answers）→ 抹掉刚回答时的选中态。每次 messages 变化都按归档的答案重补：helper 在
   // 无匹配时原样返回同一引用，setMessages 收到相同引用即 bail-out 不 re-render，故不会自激成环。
@@ -7475,6 +7501,107 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       </span>
                     </div>
                   ) : null}
+                  {/* 档 B 对话访问授权：真挂起 → 对话流内嵌确认卡（非全屏遮罩），只在发起方对话流里出现 */}
+                  {pendingAccessRequest && pendingAccessRequest.requesterConversationId === conversationId ? (
+                    <div
+                      className="chat-inline-auth-card"
+                      role="group"
+                      aria-label="对话访问授权"
+                      style={{
+                        margin: '10px 0 6px', padding: '12px 14px',
+                        border: '1px solid var(--color-border, #e5e5e5)', borderRadius: 10,
+                        background: 'var(--color-surface, #fff)',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.98rem', fontWeight: 600, margin: '0 0 8px' }}>Agent 请求读取另一个对话</div>
+                      <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
+                        <p className="tool-card-safety-intro">
+                          这个对话里的 agent 想读取另一条<strong>加密</strong>对话的内容。那条对话的密钥只有你手里有，
+                          服务端解不开 —— 你同意后，客户端才会把它的密钥交出去（一次性，10 分钟内有效）。
+                        </p>
+                        <div className="tool-card-safety-suggestion-box">
+                          <p className="tool-card-safety-suggestion-text">
+                            {pendingAccessRequest.reason?.trim()
+                              ? `理由：${pendingAccessRequest.reason.trim()}`
+                              : '（agent 没有说明理由）'}
+                          </p>
+                          <p
+                            className="tool-card-safety-suggestion-text"
+                            style={{ marginTop: 6, opacity: 0.72, fontSize: '0.82em', wordBreak: 'break-all' }}
+                          >
+                            {`目标对话 id：${pendingAccessRequest.targetConversationId}`}
+                          </p>
+                        </div>
+                        {accessDecisionError ? (
+                          <p className="tool-card-safety-suggestion-text" style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}>
+                            {accessDecisionError}
+                          </p>
+                        ) : null}
+                        <div className="tool-card-safety-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary tool-card-safety-btn"
+                            onClick={() => submitAccessDecision('reject')}
+                            disabled={accessDecisionSubmitting}
+                          >
+                            拒绝
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary tool-card-safety-btn"
+                            onClick={() => submitAccessDecision('approve')}
+                            disabled={accessDecisionSubmitting}
+                          >
+                            {accessDecisionSubmitting ? '提交中...' : '允许本次读取'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                  {/* 批量标题解密授权：真挂起 → 对话流内嵌确认卡 */}
+                  {pendingTitlesRequest && pendingTitlesRequest.requesterConversationId === conversationId ? (
+                    <div
+                      className="chat-inline-auth-card"
+                      role="group"
+                      aria-label="批量标题解密授权"
+                      style={{
+                        margin: '10px 0 6px', padding: '12px 14px',
+                        border: '1px solid var(--color-border, #e5e5e5)', borderRadius: 10,
+                        background: 'var(--color-surface, #fff)',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.98rem', fontWeight: 600, margin: '0 0 8px' }}>Agent 请求查看加密对话的标题</div>
+                      <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
+                        <p className="tool-card-safety-intro">
+                          这个对话里的 agent 想列出你的对话来定位，其中有 <strong>{pendingTitlesRequest.count || (pendingTitlesRequest.targetIds || []).length}</strong> 个是<strong>加密</strong>对话、标题服务端看不到。
+                          你同意后，客户端才会用你的密钥把这些标题解出来交给它（只给标题、不含内容）。
+                        </p>
+                        {titlesDecisionError ? (
+                          <p className="tool-card-safety-suggestion-text" style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}>
+                            {titlesDecisionError}
+                          </p>
+                        ) : null}
+                        <div className="tool-card-safety-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary tool-card-safety-btn"
+                            onClick={() => submitTitlesDecision('reject')}
+                            disabled={titlesDecisionSubmitting}
+                          >
+                            拒绝
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary tool-card-safety-btn"
+                            onClick={() => submitTitlesDecision('approve')}
+                            disabled={titlesDecisionSubmitting}
+                          >
+                            {titlesDecisionSubmitting ? '提交中...' : '允许解密标题'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </div>
               </ToolCardDiagContext.Provider>
@@ -7932,139 +8059,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         </>
         )}
       </div>
-      {/* 档 B 授权解密桥：agent 想读一条它无权解的加密对话。
-          内容区刻意复用安全审核确认卡的那套 class（tool-card-safety-*），保持「说明 + 理由框 +
-          拒绝/允许」的同一形态与同一视觉；外面套遮罩是因为这条事件走用户级 inbox 流，
-          未必有对应的工具卡可以挂（发起方对话可能都没开着）。 */}
-      {pendingAccessRequest ? (
-        <div
-          role="presentation"
-          style={{
-            position: 'fixed', inset: 0, zIndex: 9999,
-            background: 'rgba(0,0,0,0.45)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 'min(460px, 92vw)',
-              background: 'var(--color-surface, #fff)',
-              color: 'var(--color-text-primary, #222)',
-              borderRadius: 12,
-              padding: '20px 24px',
-              boxShadow: '0 12px 36px rgba(0,0,0,0.25)',
-            }}
-          >
-            <h2 style={{ margin: '0 0 4px', fontSize: '1.05rem' }}>Agent 请求读取另一个对话</h2>
-            <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
-              <p className="tool-card-safety-intro">
-                这个对话里的 agent 想读取另一条<strong>加密</strong>对话的内容。那条对话的密钥只有你手里有，
-                服务端解不开 —— 你同意后，客户端才会把它的密钥交出去（一次性，10 分钟内有效）。
-              </p>
-              <div className="tool-card-safety-suggestion-box">
-                <p className="tool-card-safety-suggestion-text">
-                  {pendingAccessRequest.reason?.trim()
-                    ? `理由：${pendingAccessRequest.reason.trim()}`
-                    : '（agent 没有说明理由）'}
-                </p>
-                <p
-                  className="tool-card-safety-suggestion-text"
-                  style={{ marginTop: 6, opacity: 0.72, fontSize: '0.82em', wordBreak: 'break-all' }}
-                >
-                  {`目标对话 id：${pendingAccessRequest.targetConversationId}`}
-                </p>
-              </div>
-              {accessDecisionError ? (
-                <p
-                  className="tool-card-safety-suggestion-text"
-                  style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}
-                >
-                  {accessDecisionError}
-                </p>
-              ) : null}
-              <div className="tool-card-safety-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary tool-card-safety-btn"
-                  onClick={() => submitAccessDecision('reject')}
-                  disabled={accessDecisionSubmitting}
-                >
-                  拒绝
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary tool-card-safety-btn"
-                  onClick={() => submitAccessDecision('approve')}
-                  disabled={accessDecisionSubmitting}
-                >
-                  {accessDecisionSubmitting ? '提交中...' : '允许本次读取'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-      {pendingTitlesRequest ? (
-        <div
-          role="presentation"
-          style={{
-            position: 'fixed', inset: 0, zIndex: 9999,
-            background: 'rgba(0,0,0,0.45)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 'min(460px, 92vw)',
-              background: 'var(--color-surface, #fff)',
-              color: 'var(--color-text-primary, #222)',
-              borderRadius: 12,
-              padding: '20px 24px',
-              boxShadow: '0 12px 36px rgba(0,0,0,0.25)',
-            }}
-          >
-            <h2 style={{ margin: '0 0 4px', fontSize: '1.05rem' }}>Agent 请求查看加密对话的标题</h2>
-            <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
-              <p className="tool-card-safety-intro">
-                这个对话里的 agent 想列出你的对话来定位，其中有 <strong>{pendingTitlesRequest.count || (pendingTitlesRequest.targetIds || []).length}</strong> 个是<strong>加密</strong>对话、标题服务端看不到。
-                你同意后，客户端才会用你的密钥把这些标题解出来交给它（明文标题 5 分钟内有效，只给标题、不含内容）。
-              </p>
-              {titlesDecisionError ? (
-                <p
-                  className="tool-card-safety-suggestion-text"
-                  style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}
-                >
-                  {titlesDecisionError}
-                </p>
-              ) : null}
-              <div className="tool-card-safety-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary tool-card-safety-btn"
-                  onClick={() => submitTitlesDecision('reject')}
-                  disabled={titlesDecisionSubmitting}
-                >
-                  拒绝
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary tool-card-safety-btn"
-                  onClick={() => submitTitlesDecision('approve')}
-                  disabled={titlesDecisionSubmitting}
-                >
-                  {titlesDecisionSubmitting ? '提交中...' : '允许解密标题'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {/* 档 B 对话访问授权 / 批量标题解密授权：已改真挂起 + 对话流内嵌确认卡（见上方
+          .chat-messages-inner 内的 pendingAccessRequest / pendingTitlesRequest 卡片），
+          不再用全屏遮罩弹窗。 */}
       {encryptedConvLockedReason ? (        <div
           role="presentation"
           onClick={() => setEncryptedConvLockedReason(null)}
