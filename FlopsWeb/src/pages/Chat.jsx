@@ -34,6 +34,9 @@ import {
   // S9 加密子对话：K_conv 不在自己身上，存在父对话 meta 的加密 map 里
   getParentConvMeta,
   primeChildKeysFromParent,
+  // WP3 subagent 编排：档 B 授权解密桥 + eager-mint 的密钥编排
+  buildAccessDecisionBody,
+  mintChildDirectBlob,
   wrapKConvForWire,
   decryptSseChunkLocal,
   setCachedKConv,
@@ -64,6 +67,10 @@ import {
   writeCoplannerFocusWatermark,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
+import {
+  CONVERSATION_ACCESS_REQUEST_EVENT,
+  SUBAGENT_CHILD_SPAWNED_EVENT,
+} from '../utils/subagentAccessEvents.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
 import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
@@ -663,6 +670,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * （下面 recoverChildKeyFromParent 会自动去捞一次，捞不到才真弹这个态）。
    */
   const [encryptedConvLockedReason, setEncryptedConvLockedReason] = useState(null);
+  /**
+   * 档 B 授权解密桥：agent 想读一条它无权解的加密对话，服务端经 inbox SSE 来问用户。
+   * null=没有待决请求；否则 { requestId, requesterConversationId, targetConversationId, reason }。
+   * 服务端只在内核内存暂存 600s 一次性凭据，所以这是每次都要问的，不做「记住选择」。
+   */
+  const [pendingAccessRequest, setPendingAccessRequest] = useState(null);
+  /** 授权卡按钮的提交中态（与安全审核卡同款交互）。 */
+  const [accessDecisionSubmitting, setAccessDecisionSubmitting] = useState(false);
+  /** 授权失败时显示在卡里的原因（比如目标对话已被删、拿不到钥匙）。 */
+  const [accessDecisionError, setAccessDecisionError] = useState('');
   /** 上滚分页：全量条数、当前视窗首条在全量 messages 中的下标、是否还有更早 */
   const [messageWindowMeta, setMessageWindowMeta] = useState(null);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
@@ -2776,6 +2793,112 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
   }, [token, getAuthHeaders, getKUserBytesLocal]);
 
+  /** 拉一条对话的顶层 meta（/meta 轻量端点，不带 messages）。授权与 mint 都只要 meta 里那几个字段。 */
+  const fetchConvMetaForCrypto = useCallback(async (cid) => {
+    const id = String(cid || '').trim();
+    if (!id || !token) return null;
+    const res = await fetch(buildConversationMetaUrl(id), { headers: getAuthHeaders() });
+    if (!res.ok) return null;
+    return res.json();
+  }, [token, getAuthHeaders]);
+
+  /**
+   * WP3 档 B：inbox SSE 送来「agent 想读对话 D」→ 弹授权卡。
+   * 事件是用户级的（发起方对话未必开着），所以不管当前在看哪条对话都要接。
+   */
+  useEffect(() => {
+    const onAccessRequest = (ev) => {
+      const d = ev?.detail;
+      if (!d?.requestId) return;
+      setAccessDecisionError('');
+      setAccessDecisionSubmitting(false);
+      // 同一时刻只显示一条：授权是低频动作，排队反而让用户搞不清在批什么
+      setPendingAccessRequest((prev) => (prev && prev.requestId === d.requestId ? prev : d));
+    };
+    window.addEventListener(CONVERSATION_ACCESS_REQUEST_EVENT, onAccessRequest);
+    return () => window.removeEventListener(CONVERSATION_ACCESS_REQUEST_EVENT, onAccessRequest);
+  }, []);
+
+  /**
+   * 用户对授权卡的决策 → POST /conversations/{发起方}/access/decision。
+   *
+   * 允许时要现场解出目标对话 D 的 K_conv 并用 transport.pub 包成 wire —— 服务端没有 K_user，
+   * 不给 wire 它永远读不到 D（这正是零知识要的效果）。解不出来就把原因显示在卡里，
+   * 而不是发一个没 wire 的 approve 让服务端 400。
+   */
+  const submitAccessDecision = useCallback(async (decision) => {
+    const req = pendingAccessRequest;
+    if (!req?.requestId || accessDecisionSubmitting) return;
+    setAccessDecisionSubmitting(true);
+    setAccessDecisionError('');
+    try {
+      const body = await buildAccessDecisionBody({
+        requestId: req.requestId,
+        decision,
+        requesterConversationId: req.requesterConversationId,
+        targetConversationId: req.targetConversationId,
+        fetchConvMeta: fetchConvMetaForCrypto,
+        getKUserBytes: getKUserBytesLocal,
+        getTransportPubkey,
+      });
+      const res = await fetch(
+        `${API_BASE}/conversations/${encodeURIComponent(req.requesterConversationId)}/access/decision`,
+        {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!res.ok) {
+        const detail = await res.json().catch(() => ({}));
+        throw new Error(detail?.detail || `提交失败（HTTP ${res.status}）`);
+      }
+      setPendingAccessRequest(null);
+    } catch (e) {
+      setAccessDecisionError(e?.message || String(e));
+    } finally {
+      setAccessDecisionSubmitting(false);
+    }
+  }, [pendingAccessRequest, accessDecisionSubmitting, fetchConvMetaForCrypto, getKUserBytesLocal, getAuthHeaders]);
+
+  /**
+   * WP3 eager-mint：服务端刚 spawn 一条加密子对话 → 趁本端此刻手里有父对话的 K_conv，
+   * 立刻把子对话 mint 成 direct（k_conv_blob = AES-GCM(child_K_conv, K_user)）。
+   *
+   * 全程静默：这只是把「用户真正打开该子对话时才会做的自愈」提前到 spawn 瞬间，
+   * 失败了也不影响任何功能（打开时还会再做一次），所以不弹任何东西、不报错给用户。
+   */
+  useEffect(() => {
+    const minted = new Set();
+    const onChildSpawned = (ev) => {
+      const childId = String(ev?.detail?.childConversationId || '').trim();
+      if (!childId || minted.has(childId) || !token) return;
+      minted.add(childId);
+      (async () => {
+        try {
+          const blobB64 = await mintChildDirectBlob(childId, {
+            fetchConvMeta: fetchConvMetaForCrypto,
+            getKUserBytes: getKUserBytesLocal,
+          });
+          if (!blobB64) return;  // 拿不到父钥匙等场景：不是错误，交给打开时的自愈路径
+          const res = await fetch(
+            `${API_BASE}/conversations/${encodeURIComponent(childId)}/upgrade_encrypted_kconv`,
+            {
+              method: 'POST',
+              headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ k_conv_blob: blobB64 }),
+            },
+          );
+          if (!res.ok) minted.delete(childId);  // 失败允许下次事件重试
+        } catch (e) {
+          minted.delete(childId);
+          console.warn('[eager-mint] 升级 direct 失败（不影响功能）:', e?.message || e);
+        }
+      })();
+    };
+    window.addEventListener(SUBAGENT_CHILD_SPAWNED_EVENT, onChildSpawned);
+    return () => window.removeEventListener(SUBAGENT_CHILD_SPAWNED_EVENT, onChildSpawned);
+  }, [token, getAuthHeaders, fetchConvMetaForCrypto, getKUserBytesLocal]);
   /**
    * 加密对话:server 给的 messages 带 *_ciphertext 形态,本地用 K_conv 解明文回填。
    * 派 K_conv / 解 messages / 解 title 这套 orchestration 已下沉到 chat-ui;
@@ -7744,8 +7867,82 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         </>
         )}
       </div>
-      {encryptedConvLockedReason ? (
+      {/* 档 B 授权解密桥：agent 想读一条它无权解的加密对话。
+          内容区刻意复用安全审核确认卡的那套 class（tool-card-safety-*），保持「说明 + 理由框 +
+          拒绝/允许」的同一形态与同一视觉；外面套遮罩是因为这条事件走用户级 inbox 流，
+          未必有对应的工具卡可以挂（发起方对话可能都没开着）。 */}
+      {pendingAccessRequest ? (
         <div
+          role="presentation"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 9999,
+            background: 'rgba(0,0,0,0.45)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(460px, 92vw)',
+              background: 'var(--color-surface, #fff)',
+              color: 'var(--color-text-primary, #222)',
+              borderRadius: 12,
+              padding: '20px 24px',
+              boxShadow: '0 12px 36px rgba(0,0,0,0.25)',
+            }}
+          >
+            <h2 style={{ margin: '0 0 4px', fontSize: '1.05rem' }}>Agent 请求读取另一个对话</h2>
+            <div className="tool-card-safety tool-card-safety-compact" style={{ padding: 0 }}>
+              <p className="tool-card-safety-intro">
+                这个对话里的 agent 想读取另一条<strong>加密</strong>对话的内容。那条对话的密钥只有你手里有，
+                服务端解不开 —— 你同意后，客户端才会把它的密钥交出去（一次性，10 分钟内有效）。
+              </p>
+              <div className="tool-card-safety-suggestion-box">
+                <p className="tool-card-safety-suggestion-text">
+                  {pendingAccessRequest.reason?.trim()
+                    ? `理由：${pendingAccessRequest.reason.trim()}`
+                    : '（agent 没有说明理由）'}
+                </p>
+                <p
+                  className="tool-card-safety-suggestion-text"
+                  style={{ marginTop: 6, opacity: 0.72, fontSize: '0.82em', wordBreak: 'break-all' }}
+                >
+                  {`目标对话 id：${pendingAccessRequest.targetConversationId}`}
+                </p>
+              </div>
+              {accessDecisionError ? (
+                <p
+                  className="tool-card-safety-suggestion-text"
+                  style={{ color: 'var(--color-danger, #d33)', marginTop: 8 }}
+                >
+                  {accessDecisionError}
+                </p>
+              ) : null}
+              <div className="tool-card-safety-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary tool-card-safety-btn"
+                  onClick={() => submitAccessDecision('reject')}
+                  disabled={accessDecisionSubmitting}
+                >
+                  拒绝
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary tool-card-safety-btn"
+                  onClick={() => submitAccessDecision('approve')}
+                  disabled={accessDecisionSubmitting}
+                >
+                  {accessDecisionSubmitting ? '提交中...' : '允许本次读取'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {encryptedConvLockedReason ? (        <div
           role="presentation"
           onClick={() => setEncryptedConvLockedReason(null)}
           style={{
