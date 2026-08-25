@@ -62,8 +62,12 @@ def _asst(tool_name):
                             "function": {"name": tool_name, "arguments": "{}"}}]}
 
 
-def _run_apply(store, *, marker, execute_tool_fn=None, already_answered=False, tool_name):
-    messages = [{"role": "user", "content": "找一下我那个加密对话"}, _asst(tool_name)]
+def _run_apply(store, *, marker, execute_tool_fn=None, already_answered=False, tool_name, with_pending_tc=True):
+    # with_pending_tc=False 模拟「挂起 tool_call 已从 messages 里丢失」（被后续 run 规整/改写、解密丢失）——
+    # 决策已定时 apply_resume 应重建合成 assistant tool_call 续跑，而非放弃。
+    messages = [{"role": "user", "content": "找一下我那个加密对话"}]
+    if with_pending_tc:
+        messages.append(_asst(tool_name))
     if already_answered:
         messages.append({"role": "tool", "tool_call_id": TID, "content": "{}"})
     llm_messages = list(messages)
@@ -153,6 +157,35 @@ def test_resumed_tool_result_event_carries_tool_call_id():
         assert evt.get("type") == "tool_result"
         assert evt.get("resumed") is True
         assert evt.get("tool_call_id") == TID, f"resumed tool_result 必须带挂起工具调用 id（{tool}）"
+
+
+def test_reconstructs_missing_tool_call_and_continues():
+    """核心回归（点允许后一直「提交中」、agent 不继续的根因）：决策已定但挂起 tool_call 已不在当前
+    messages 里（被后续 run 规整/改写、或解密丢失）时，apply_resume 不再放弃，而是补一条合成 assistant
+    tool_call + 挂结果续跑（should_return=False），并把 tool_call_id 带进 resumed 事件让前端置 completed。"""
+    import json as _json
+    # titles approve，但 messages 里没有挂起的 assistant tool_call
+    outcome, messages = _run_apply(_titles_store("approved"), marker=_titles_marker(),
+                                   tool_name="list_conversations", with_pending_tc=False)
+    assert outcome.should_return is False, "决策已定 + 缺 tool_call 应重建续跑，而非收束"
+    assert outcome.ui_result and outcome.ui_result.get("titles_decision") == "approve"
+    # 重建了一条合成 assistant，其 tool_calls 含挂起 id，且紧随一条该 id 的 tool 结果（成对有效）
+    asst_with_tc = [m for m in messages if m.get("role") == "assistant"
+                    and any(tc.get("id") == TID for tc in (m.get("tool_calls") or []))]
+    assert len(asst_with_tc) == 1, "应补一条含挂起 tool_call 的合成 assistant"
+    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
+    assert len(tool_msgs) == 1 and "authorized" in tool_msgs[0]["content"]
+    evt = _json.loads(outcome.sse_event)
+    assert evt.get("resumed") is True and evt.get("tool_call_id") == TID
+
+
+def test_missing_tool_call_but_undecided_still_ends():
+    """反向守卫：缺 tool_call 且决策**未定**（pending）→ 仍收束等真应答，绝不凭空重建注入。"""
+    outcome, messages = _run_apply(_titles_store("pending"), marker=_titles_marker(),
+                                   tool_name="list_conversations", with_pending_tc=False)
+    assert outcome.should_return is True
+    assert outcome.ui_result is None
+    assert not any(m.get("role") == "tool" and m.get("tool_call_id") == TID for m in messages)
 
 
 def test_titles_reject_keeps_ciphertext():

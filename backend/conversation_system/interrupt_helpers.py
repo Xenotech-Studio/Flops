@@ -73,7 +73,11 @@ async def apply_resume_user_interaction(
         for _m in messages
     )
     out = ResumeInteractionOutcome()
-    if not (_pui and _has_pending_tc and not _already_answered):
+    # 早退只看两条硬条件：无挂起标记 / 该 tool_call 已被应答（幂等）。**不再**因 _has_pending_tc=False
+    # 直接放弃 —— 挂起 tool_call 可能被挂起后的其它 run 规整/改写掉、或解密丢失，导致它虽在标记里、却不在
+    # 当前 messages 中；此时只要决策已定（下面按 kind 能算出结果），就补一条合成 assistant tool_call 续跑，
+    # 而不是让 agent 循环卡死（正是「点允许后一直提交中、agent 不继续」的根因）。决策未定则仍收束等真应答。
+    if not (_pui and not _already_answered):
         logger.info(
             f"[{request_id}] {get_time_offset(request_start_time)} "
             f"resume_user_interaction: no actionable pending (marker={bool(_pui)} "
@@ -231,6 +235,24 @@ async def apply_resume_user_interaction(
         }
 
     if _ui_result is not None:
+        if not _has_pending_tc:
+            # 决策已定，但挂起 tool_call 不在当前 messages 里（被后续 run 规整/改写、或解密丢失）——补一条
+            # 合成 assistant 挂起 tool_call，让紧随其后的 tool 结果成对有效（否则 dangling tool 结果会被
+            # wire 兜底丢弃 / 报错，agent 拿不到结果继续）。tool_call_id 与前端挂起卡一致，resumed 事件仍据
+            # 它把那张卡置 completed。诊断：记一条 warning 以便追根本原因（挂起 tool_call 为何丢失）。
+            logger.warning(
+                f"[{request_id}] resume_user_interaction: pending tool_call {_pui_tcid} 不在当前 messages，"
+                f"重建合成 assistant tool_call 续跑（kind={_pui_kind}, tool={_pui.get('tool_name')}）"
+            )
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": _pui_tcid,
+                    "type": "function",
+                    "function": {"name": str(_pui.get("tool_name") or ""), "arguments": "{}"},
+                }],
+            })
         _ui_tool_msg = {
             "role": "tool",
             "tool_call_id": _pui_tcid,
