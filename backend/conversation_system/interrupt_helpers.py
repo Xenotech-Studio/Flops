@@ -265,6 +265,10 @@ async def apply_resume_user_interaction(
                 'tool_name': str(_pui.get('tool_name') or ''),
                 'result': _ui_result,
                 'resumed': True,
+                # 挂起工具调用的 id：续起注入结果后带回，客户端据此把「那条挂起/提交中的工具卡」
+                # 精确置为 completed（安全审核 / ask / 批量标题 / 档B访问 共用；无它则客户端只能等
+                # history_revision 全量重取，慢且易卡在「提交中」）。
+                'tool_call_id': _pui_tcid,
             },
             ensure_ascii=False,
         )

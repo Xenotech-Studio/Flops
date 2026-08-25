@@ -138,6 +138,23 @@ def test_titles_approve_injects_plaintext():
     assert len(tool_msgs) == 1 and "authorized" in tool_msgs[0]["content"]
 
 
+def test_resumed_tool_result_event_carries_tool_call_id():
+    """回归（点允许后卡在「提交中」的根因）：apply_resume 注入结果后发的 tool_result SSE 事件必须带
+    resumed=True + tool_call_id=挂起工具调用 id —— 客户端据此把那条挂起/提交中的工具卡精确置 completed，
+    不再只能等 history_revision 全量重取。titles / access 两路都验。"""
+    import json as _json
+    for store, marker, tool in [
+        (_titles_store("approved"), _titles_marker(), "list_conversations"),
+        (_access_store("approved"), _access_marker(), "request_conversation_access"),
+    ]:
+        outcome, _ = _run_apply(store, marker=marker, tool_name=tool)
+        assert outcome.sse_event, "成功续起必须发 tool_result SSE 事件"
+        evt = _json.loads(outcome.sse_event)
+        assert evt.get("type") == "tool_result"
+        assert evt.get("resumed") is True
+        assert evt.get("tool_call_id") == TID, f"resumed tool_result 必须带挂起工具调用 id（{tool}）"
+
+
 def test_titles_reject_keeps_ciphertext():
     outcome, messages = _run_apply(_titles_store("rejected", with_plain=False),
                                    marker=_titles_marker(), tool_name="list_conversations")

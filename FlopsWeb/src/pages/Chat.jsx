@@ -1146,6 +1146,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     );
   }, []);
 
+  /** 续起完成信号：apply_resume 注入挂起工具结果后发的 tool_result 带 resumed+tool_call_id。据此把「那条
+   *  挂起/提交中的工具卡」（安全审核 / ask / 批量标题 / 档B访问 通用）精确置 completed —— 不再只能等
+   *  history_revision 全量重取（慢且会卡在「提交中」）。只动仍处挂起/乐观态的那条，避免误改已完成卡。 */
+  const completeSuspendedBlockByToolCallId = useCallback((toolCallId, result) => {
+    const id = String(toolCallId || '');
+    if (!id) return;
+    const patchBlock = (b) => {
+      if (
+        b?.type === 'tool' &&
+        String(b.tool_call_id || '') === id &&
+        (b.status === 'awaiting_authorization' ||
+          b.status === 'awaiting_confirmation' ||
+          b.status === 'confirming')
+      ) {
+        return { ...b, status: 'completed', result: result !== undefined ? result : b.result, auth_request: undefined };
+      }
+      return b;
+    };
+    setCurrentAssistantBlocks((prev) => prev.map(patchBlock));
+    setMessages((prev) =>
+      prev.map((msg) => (Array.isArray(msg?.blocks) ? { ...msg, blocks: msg.blocks.map(patchBlock) } : msg)),
+    );
+  }, []);
+
   const handleAuthorizationDecision = useCallback(
     async (payload) => {
       const kind = payload?.kind === 'access' ? 'access' : 'titles';
@@ -4432,6 +4456,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   syncBlocks();
                 }
               } else if (data.type === 'tool_result') {
+                if (data.resumed && data.tool_call_id) {
+                  completeSuspendedBlockByToolCallId(data.tool_call_id, data.result);
+                }
                 const idx = data.index;
                 const toolStatusOk = (s) =>
                   s === 'running' || s === 'awaiting_confirmation' || s === 'confirming';
@@ -5318,6 +5345,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   syncBlocks();
                 }
               } else if (data.type === 'tool_result') {
+                if (data.resumed && data.tool_call_id) {
+                  completeSuspendedBlockByToolCallId(data.tool_call_id, data.result);
+                }
                 const idx = data.index;
                 const toolStatusOk = (s) =>
                   s === 'running' || s === 'awaiting_confirmation' || s === 'confirming';
@@ -6275,6 +6305,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       syncBlocks();
                     }
                   } else if (data.type === 'tool_result') {
+                    if (data.resumed && data.tool_call_id) {
+                      completeSuspendedBlockByToolCallId(data.tool_call_id, data.result);
+                    }
                     const idx = data.index;
                     const toolStatusOk = (s) =>
                       s === 'running' || s === 'awaiting_confirmation' || s === 'confirming';
