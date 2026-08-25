@@ -1251,6 +1251,7 @@ async def _execute_flops_subagent(
             spawner_conversation_id=conversation_id,
             bound_agent_id=a.get("bound_agent_id"),
             model=a.get("model"),
+            image_urls=a.get("image_urls"),
         )
 
     if function_name == "subagent_continue":
@@ -1270,19 +1271,22 @@ async def _execute_flops_subagent(
             _child_meta = {}
         _child_enc = bool(_child_meta.get("encrypted"))
         _child_wire = None
-        _item: Dict[str, Any] = {"role": "user", "metadata": {"timestamp": now, "subagent_delegation": True}}
+        _content = _build_subagent_user_content(prompt, a.get("image_urls"))
+        _item: Dict[str, Any] = {
+            "role": "user", "content": _content,
+            "metadata": {"timestamp": now, "subagent_delegation": True},
+        }
         if _child_enc:
             _ck = _get_encrypted_child_kconv(user_id, child_cid, _child_meta)
             if not _ck:
                 return {"success": False, "tool_name": function_name,
                         "error": "该加密 flops 子对话的密钥只在其父对话内可解；请在父对话里对它 continue（跨对话读取属授权桥能力，尚未开放）。"}
             try:
-                _item["content_ciphertext"] = _enc_field_ct(prompt, _ck)
+                from conversation_system.message_crypto import encrypt_message_for_storage
+                _item = encrypt_message_for_storage(_item, _ck)  # content(str/数组) → content_ciphertext
             except Exception:
-                _item["content"] = prompt
+                pass
             _child_wire = _wrap_kconv_wire(_ck)
-        else:
-            _item["content"] = prompt
         push_send_queue_item(redis_client_user, user_id, child_cid, _item)
         try:
             upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "spawned"})
@@ -3620,6 +3624,36 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     return _read_spawner_child_kconv(user_id, parent, ambient, child_id)
 
 
+_SUBAGENT_MAX_IMAGES = 4
+
+
+def _build_subagent_user_content(prompt: str, image_urls: Any) -> Any:
+    """把 prompt + image_urls 组装成 flops 子 agent 首条/续接消息的 content。
+
+    无有效图片 → 返回纯文本字符串（与原行为一致，零回归）；
+    有图片 → 返回 OpenAI 风格多模态数组 [{type:text}, {type:image_url,image_url:{url}}...]，
+    与普通用户发图同款，子 agent 的视觉模型直接看、非视觉模型 read_image 旁路。
+    只收 https 直链，上限 _SUBAGENT_MAX_IMAGES 张。"""
+    prompt = prompt or ""
+    urls: List[str] = []
+    if isinstance(image_urls, list):
+        for u in image_urls:
+            if isinstance(u, str):
+                s = u.strip()
+                if s.lower().startswith("https://"):
+                    urls.append(s)
+            if len(urls) >= _SUBAGENT_MAX_IMAGES:
+                break
+    if not urls:
+        return prompt
+    parts: List[Dict[str, Any]] = []
+    if prompt:
+        parts.append({"type": "text", "text": prompt})
+    for u in urls:
+        parts.append({"type": "image_url", "image_url": {"url": u}})
+    return parts
+
+
 async def _spawn_flops_subagent(
     user_id: str,
     prompt: str,
@@ -3628,6 +3662,7 @@ async def _spawn_flops_subagent(
     *,
     bound_agent_id: Optional[str] = None,
     model: Optional[str] = None,
+    image_urls: Any = None,
 ) -> Dict[str, Any]:
     """S4B：新建一个 Flops 云端对话作为子 agent，注入委托 prompt 作为首条用户消息，
     自主起一个 run 让它开跑。异步（track∈{notify,none}）——本函数不阻塞等子 agent 跑完，
@@ -3756,18 +3791,21 @@ async def _spawn_flops_subagent(
         except Exception:
             pass
 
-    # 首条委托作为真实用户消息进待发队列。加密 child → content_ciphertext（child_K_conv 加密）；
-    # 非加密 child → 明文 content。起 run 时 arrival=trigger 消费（加密时 _pop_send_queue_head_as_trigger
-    # 用 ambient child_K_conv 解开）。
-    _sq_item: Dict[str, Any] = {"role": "user", "metadata": {"timestamp": now, "subagent_delegation": True}}
+    # 首条委托作为真实用户消息进待发队列。content 可为纯文本(str)或多模态数组(带 image_urls)。
+    # 加密 child → 用 encrypt_message_for_storage 把整个 content(str/数组皆可，内部 json 化)加密成
+    # content_ciphertext；非加密 → 明文 content。起 run 时 arrival=trigger 消费
+    # (_pop_send_queue_head_as_trigger 保留 content 原样、加密时用 ambient child_K_conv 解开)。
+    _content = _build_subagent_user_content(prompt, image_urls)
+    _sq_item: Dict[str, Any] = {
+        "role": "user", "content": _content,
+        "metadata": {"timestamp": now, "subagent_delegation": True},
+    }
     if _child_encrypted:
         try:
-            _sq_item["content_ciphertext"] = _enc_field_ct(prompt, _child_kconv)
+            from conversation_system.message_crypto import encrypt_message_for_storage
+            _sq_item = encrypt_message_for_storage(_sq_item, _child_kconv)  # content → content_ciphertext
         except Exception:
             log.exception("[flops-subagent] 首条委托加密失败 child=%s", child_cid)
-            _sq_item["content"] = prompt
-    else:
-        _sq_item["content"] = prompt
     push_send_queue_item(redis_client_user, user_id, child_cid, _sq_item)
     # 登记会话注册表（session_id = child conversation_id）
     try:
