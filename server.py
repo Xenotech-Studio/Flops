@@ -1283,6 +1283,9 @@ async def _execute_flops_subagent(
         if _child_enc:
             # 先试父镜像 key（本对话自 spawn 的加密子对话，ambient=本对话 K_conv）
             _ck = _get_encrypted_child_kconv(user_id, child_cid, _child_meta)
+            # 档 A-3：本对话之前已授权过该目标、凭证被「记住」→ 免授权直通发消息（等同自 spawn 的 child）。
+            if not _ck:
+                _ck = _read_authorized_conversation_kconv(user_id, conversation_id, child_cid)
             if not _ck:
                 # 档B：发消息授权。命中一次性凭据（/access/decision 批准时存的目标 K_conv）→ 用它加密外发。
                 try:
@@ -3644,6 +3647,75 @@ def _read_spawner_child_kconv(user_id: str, spawner_id: str, spawner_kconv: byte
     import base64
     m = _read_spawner_children_map(user_id, spawner_id, spawner_kconv)
     b64 = m.get(child_id)
+    if not b64:
+        return None
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        return None
+
+
+# ── 已持久化的对话访问授权（"记住凭证"，与 subagent_children 完全同构，只是语义/字段名不同）──────
+# 用户批准 agent 访问/发消息给某加密对话 D 后，把 D 的 K_conv 用**发起方对话 A 自己的 K_conv 加密**
+# 写进 A 的 meta 加密字段 authorized_conversations（map {D_id: b64(D_K_conv)}）。此后 A 的 agent 读 D /
+# 给 D 发消息就像读自己 spawn 的 child 一样免授权直通（档 A-3）。零知识：凭据只在 A 的 meta、A K_conv
+# 加密，服务端 at-rest 解不开。目标删/K_conv 变 → 解出的 key 读不动目标 → 优雅回落到重新授权。
+def _read_authorized_conversations_map(user_id: str, requester_id: str, requester_kconv: bytes) -> Dict[str, str]:
+    """解出发起方 meta 里加密的 authorized_conversations map（{target_id: b64(target_K_conv)}）；无则空。"""
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{requester_id}")
+        meta = json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+    ct = meta.get("authorized_conversations_ciphertext") if isinstance(meta, dict) else None
+    if not ct:
+        return {}
+    try:
+        m = _dec_field_ct(ct, requester_kconv)
+        return m if isinstance(m, dict) else {}
+    except Exception:
+        logging.getLogger(__name__).exception("[conv-access] 解 authorized_conversations map 失败 requester=%s", requester_id)
+        return {}
+
+
+def _store_authorized_conversation_kconv(
+    user_id: str, requester_id: str, requester_kconv: bytes, target_id: str, target_kconv: bytes
+) -> bool:
+    """把 target_K_conv 加进发起方 meta 的加密 authorized_conversations map（读改写，用发起方 K_conv 加密）。"""
+    import base64
+    m = _read_authorized_conversations_map(user_id, requester_id, requester_kconv)
+    m[target_id] = base64.b64encode(bytes(target_kconv)).decode("ascii")
+    try:
+        new_ct = _enc_field_ct(m, requester_kconv)
+        patch_conversation_root_meta(
+            redis_client_user,
+            f"conversation:{user_id}:{requester_id}",
+            patch={
+                "authorized_conversations_ciphertext": new_ct,
+                "authorized_conversations": encrypted_meta_sentinel("authorized_conversations"),
+            },
+        )
+        return True
+    except Exception:
+        logging.getLogger(__name__).exception("[conv-access] 写 authorized_conversations 失败 requester=%s", requester_id)
+        return False
+
+
+def _read_authorized_conversation_kconv(user_id: str, requester_id: str, target_id: str) -> Optional[bytes]:
+    """取发起方已持久化授权过的 target 的 K_conv（bytes）；无则 None。
+
+    依赖 ambient K_conv == 发起方 A 的 K_conv（本工具在 A 的 run 内被调）。明文发起方 ambient 为 None →
+    返回 None（明文发起方无持久化凭据，走一次性授权即可）。"""
+    import base64
+    try:
+        from conversation_system.crypto_context import get_active_kconv as _gk
+        kc = _gk()
+    except Exception:
+        kc = None
+    if not kc:
+        return None
+    m = _read_authorized_conversations_map(user_id, requester_id, kc)
+    b64 = m.get(target_id)
     if not b64:
         return None
     try:
@@ -6920,6 +6992,13 @@ async def _flops_read_conversation_or_authorize(
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
         return {"success": True, "grade": "A", "access": "own_subagent_child", **content}
+    # 档 A-3：本对话之前已授权过该目标、凭证被「记住」（authorized_conversations map，本对话 K_conv 加密）
+    # → 像自己 spawn 的 child 一样免授权直通。凭证读不动目标（已删/失效）→ 回落档 B 重新授权。
+    _ak = _read_authorized_conversation_kconv(user_id, requester_conversation_id, target)
+    if _ak:
+        content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit)
+        if content is not None:
+            return {"success": True, "grade": "A", "access": "authorized_persisted", **content}
     # 档 B：加密且非本对话可解 → 授权解密桥。
     # 先看「是否已被授权」：用户批准时 /access/decision 已把 D 的 K_conv 暂存进 keystash（内核内存，
     # 不落盘），键 kconv:access:{A}:{D}。take 命中 → 本次读取（一次性，读完即弃，符合默认一次性授权）。
@@ -14193,6 +14272,25 @@ async def chat_stream(
         elif _req.resume_user_interaction:
             prepare_resume_interaction(_req, **_cenv)   # 挂起回应续跑：可续检查
         else:
+            # 用户发了新消息（新用户输入）→ **及时**作废任何未答的挂起确认（ask_user_question 选择题 /
+            # 敏感确认 / 授权确认）。与「挂起后有新消息即放弃」策略一致，但不等 gate 惰性自愈——当场清挂起
+            # 标记（内核 suspended 态 + meta 字段 + 旧 key），让本轮及之后的未读标记 / agent 循环 / 状态流转
+            # 都不被一条被遗忘的待答问题卡住（用户真回答问题走 resume_user_interaction 分支、不经这里；
+            # Mobile 点不动回答卡时改发新消息，也能靠这条恢复正常）。
+            if _get_pending_user_interaction(user_id, conversation_id):
+                try:
+                    runtime.clear_session_suspended(
+                        conversation_id, owner_id=user_id, reason="superseded_by_new_message"
+                    )
+                except Exception:
+                    pass
+                try:
+                    _clear_pending_user_interaction(user_id, conversation_id)
+                except Exception:
+                    pass
+                logging.getLogger(__name__).info(
+                    "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
+                )
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（内核自动命名标题）
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / RunLifecycleHooks /
@@ -14321,6 +14419,21 @@ async def submit_conversation_access_decision(
             _keystash.put(f"kconv:access:{requester}:{target}", bytes(d_kconv), 600)
         except Exception:
             raise HTTPException(status_code=500, detail="授权凭据暂存失败")
+        # 「记住凭证」（用户拍板）：把 D 的 K_conv 用**发起方 A 自己的 K_conv 加密**持久化进 A 的 meta，
+        # 此后 A 读 D / 给 D 发消息就像自己 spawn 的 child 一样免授权直通（档 A-3）。需 requester_wire 才
+        # 拿得到 A 的 K_conv 来加密；缺则跳过持久化（仍有 keystash 一次性凭据兜底本次续跑，不回归）。
+        if requester_wire:
+            try:
+                import base64 as _b64p
+                from data_crypto.transport import decrypt_with_transport_priv as _dtp
+                _req_kconv = _dtp(_b64p.b64decode(requester_wire))
+                if _store_authorized_conversation_kconv(user_id, requester, bytes(_req_kconv), target, bytes(d_kconv)):
+                    logging.getLogger(__name__).info(
+                        "[conv-access] 已持久化授权凭证 requester=%s target=%s（此后免授权直通）", requester, target)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "[conv-access] 持久化授权凭证失败（不影响本次续跑，一次性凭据仍在） requester=%s target=%s",
+                    requester, target)
 
     # 续起被挂起那轮（真挂起，与 titles / ask / 敏感确认统一）：写完决策后自主起一个 resume run，
     # apply_resume 带凭据重跑 request_conversation_access 读到内容（approve）或回拒绝（reject）作为
