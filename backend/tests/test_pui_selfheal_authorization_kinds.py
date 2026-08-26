@@ -45,7 +45,12 @@ def _decide(marker, store, *, live_msg_count):
     r = _FakeRedis(store)
     kind = str(marker.get("kind") or "")
     still_pending = False
-    if kind == "conversation_access":
+    if kind == "ask_user_question":
+        # 选择题：底层 aq 记录 status=="pending"（未答）才算 live；answered → 僵尸自愈。
+        raw = r.get(f"aq:{U}:{C}")
+        rec = json.loads(raw) if raw else None
+        still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
+    elif kind == "conversation_access":
         arid = str(marker.get("access_request_id") or "").strip()
         raw = r.get(conv_access_req_key(U, arid)) if arid else None
         rec = json.loads(raw) if raw else None
@@ -64,6 +69,29 @@ def _decide(marker, store, *, live_msg_count):
         if isinstance(live_msg_count, int) and live_msg_count > baseline:
             return None  # 挂起后有新消息 → 放弃自愈
     return marker
+
+
+def test_ask_user_question_unanswered_abandoned_by_new_message():
+    """Task C 用户诉求：选择题没答（底层仍 pending），但用户发了新消息（live>baseline）→ 视同放弃、
+    挂起标记自愈清除，对话状态恢复正常（不残留未读/不卡 agent 循环）。惰性自愈这层就覆盖 ask。
+    （另有端点侧「新消息当场清挂起」的及时兜底，见 server.py 新消息分支——两层都作废未答问题。）"""
+    marker = {"kind": "ask_user_question", "msg_count_at_suspend": 42}
+    store = {f"aq:{U}:{C}": json.dumps({"status": "pending"})}   # 用户没答
+    assert _decide(marker, store, live_msg_count=43) is None, "选择题没答+发新消息 → 自动放弃"
+
+
+def test_ask_user_question_pending_no_new_message_stays_live():
+    """没答且没发新消息 → 仍 live（真在等用户点选择题，别误清）。"""
+    marker = {"kind": "ask_user_question", "msg_count_at_suspend": 42}
+    store = {f"aq:{U}:{C}": json.dumps({"status": "pending"})}
+    assert _decide(marker, store, live_msg_count=42) is marker
+
+
+def test_ask_user_question_answered_is_healed():
+    """已答（answered）→ 僵尸标记，自愈清除。"""
+    marker = {"kind": "ask_user_question", "msg_count_at_suspend": 42}
+    store = {f"aq:{U}:{C}": json.dumps({"status": "answered"})}
+    assert _decide(marker, store, live_msg_count=42) is None
 
 
 def test_conversation_access_approved_is_zombie_healed():
