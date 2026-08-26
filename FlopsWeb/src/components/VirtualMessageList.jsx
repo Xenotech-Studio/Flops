@@ -576,6 +576,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               isLastAssistantInThread &&
               segmentTiny &&
               lastTextBlockIdx < 0 &&
+              !msgHasAwaitingTool &&
               !pinContinueStream ? (
                 <div className="assistant-text-block assistant-usage-toolbar-only">
                   <MarkdownContent
