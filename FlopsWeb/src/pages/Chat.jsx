@@ -1173,6 +1173,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     );
   }, []);
 
+  /** 本机 K_user 字节（localStorage）；没有/坏了返回 null。加密相关回调统一走它。
+   *  **定义必须在 handleAuthorizationDecision 之前**：否则其 useCallback 依赖数组在渲染时读到
+   *  尚未初始化的它 → TDZ「Cannot access 'X' before initialization」渲染期崩溃。 */
+  const getKUserBytesLocal = useCallback(() => {
+    const kUserStr = window.localStorage?.getItem('flops_kUser');
+    if (!kUserStr) return null;
+    try { return base64ToBytes(kUserStr); } catch { return null; }
+  }, []);
+
+  /** 取对话顶层 meta（加密解密辅助用）。同上，须在授权回调之前定义避免 TDZ。 */
+  const fetchConvMetaForCrypto = useCallback(async (cid) => {
+    const id = String(cid || '').trim();
+    if (!id || !token) return null;
+    const res = await fetch(buildConversationMetaUrl(id), { headers: getAuthHeaders() });
+    if (!res.ok) return null;
+    return res.json();
+  }, [token, getAuthHeaders]);
+
   const handleAuthorizationDecision = useCallback(
     async (payload) => {
       const kind = payload?.kind === 'access' ? 'access' : 'titles';
@@ -2892,12 +2910,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setCowriterPaneWidth((w) => clampCowriterPaneWidthPx(w, chatBodyRowWidthPx, cowriterChromeTextPreset));
   }, [cowriterChromeTextPreset, cowriterVisible, chatBodyRowWidthPx]);
 
-  /** 本机 K_user 字节（localStorage）；没有/坏了返回 null。加密相关回调统一走它。 */
-  const getKUserBytesLocal = useCallback(() => {
-    const kUserStr = window.localStorage?.getItem('flops_kUser');
-    if (!kUserStr) return null;
-    try { return base64ToBytes(kUserStr); } catch { return null; }
-  }, []);
+  // getKUserBytesLocal 已上移到 handleAuthorizationDecision 之前定义（避免 useCallback 依赖数组 TDZ）。
 
   /** 正在捞的父对话 id，防同一父对话被并发拉多次（多处解密路径会同时撞上同一个 child）。 */
   const parentKeyFetchInFlightRef = useRef(new Set());
@@ -2941,13 +2954,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [token, getAuthHeaders, getKUserBytesLocal]);
 
   /** 拉一条对话的顶层 meta（/meta 轻量端点，不带 messages）。授权与 mint 都只要 meta 里那几个字段。 */
-  const fetchConvMetaForCrypto = useCallback(async (cid) => {
-    const id = String(cid || '').trim();
-    if (!id || !token) return null;
-    const res = await fetch(buildConversationMetaUrl(id), { headers: getAuthHeaders() });
-    if (!res.ok) return null;
-    return res.json();
-  }, [token, getAuthHeaders]);
+  // fetchConvMetaForCrypto 已上移到 handleAuthorizationDecision 之前定义（避免 useCallback 依赖数组 TDZ）。
 
   // 档 B 对话访问 / 批量标题授权：授权按钮已内嵌进触发它的工具卡（见 handleAuthorizationDecision +
   // ToolCardFrame awaiting_authorization 分支）。live 走 run-SSE tool_authorization_required 标记该工具
