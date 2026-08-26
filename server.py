@@ -3509,11 +3509,20 @@ def _watch_conv_keystash_name(conversation_id: str) -> str:
 _WATCH_CONV_KEYSTASH_TTL = 7 * 24 * 3600
 
 
+# flops 子 agent 的 spawner 密钥寄存 TTL：与 watch 子对话同款 7 天（内核 keyring、不落盘、同 UID）。
+# 关键：子 agent 是**异步长跑**的——spawn 后 child 可能跑很久（多轮 LLM/工具），其完成回收
+# (_flops_subagent_finalize) 唤醒 spawner 的时刻可能离 spawn 很远。若沿用 keystash.put 默认 1h TTL，
+# child 完成超 1h 时寄存的 spawner K_conv 已过期 → 唤醒 SKIP(无寄存 K_conv) → 完成信号只入队攒着、
+# 等用户手动发消息才 drain（正是本 bug）。给足 7 天，覆盖长跑 child + spawner 长期空闲。
+_SUBAGENT_SPAWNER_KEYSTASH_TTL = 7 * 24 * 3600
+
+
 # ── flops 子 agent：加密 spawner 唤醒的密钥寄存（复用 kernel keystash）──────────────
 # spawner 是加密对话时，它的 K_conv 只在其活跃 run 期间在 contextvar 里。subagent_start/continue
-# 恰好在 spawner 活跃 run 内被当工具调 → 此刻抓 ambient K_conv 寄存进 keystash（内核 keyring，
-# 不落盘，TTL 兜底），供 child 完成回收（_flops_subagent_finalize）时 take 回来、set 进 contextvar、
-# 以 internal_key_reuse 唤醒 spawner。take 即消费，把 K_conv 额外驻留窗口压到最小。
+# 恰好在 spawner 活跃 run 内被当工具调 → 此刻抓 ambient K_conv 寄存进 keystash（内核 keyring，不落盘），
+# 供 child 完成回收（_flops_subagent_finalize）时 **peek** 回来、set 进 contextvar、以 internal_key_reuse
+# 唤醒 spawner。**peek 不消费**（与 watch 桥同款）：一个 child 可能多轮完成、且唤醒可能因 spawner 正忙
+# 而 SKIP 后择机重试——key 要留着，subagent_stop / 7 天 TTL 兜底清理。
 def _subagent_spawner_keystash_names(child_conversation_id: str) -> tuple:
     return (f"kconv:sa:{child_conversation_id}", f"kagent:sa:{child_conversation_id}")
 
@@ -3535,13 +3544,13 @@ def _stash_spawner_keys_for_subagent(child_conversation_id: str) -> bool:
     nk, na = _subagent_spawner_keystash_names(child_conversation_id)
     ok = False
     try:
-        ok = bool(_keystash.put(nk, kc))
+        ok = bool(_keystash.put(nk, kc, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL))
     except Exception:
         ok = False
     try:
         ka = get_active_kagent()
         if ka:
-            _keystash.put(na, ka)
+            _keystash.put(na, ka, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL)
     except Exception:
         pass
     return ok
@@ -4005,9 +4014,10 @@ async def _wake_spawner_for_subagent(
     """把一条已入队的 subagent_done 事件对应的 spawner 对话唤醒（notify 档共用；flops 与 CLI 同）。
 
     - spawner 非加密：直接唤醒（无需 key）。
-    - spawner 加密：优先用事件自带的 k_conv_wire（若执行端带来）；否则从 keystash take 回 spawn 时
+    - spawner 加密：优先用事件自带的 k_conv_wire（若执行端带来）；否则从 keystash **peek** 回 spawn 时
       寄存的 spawner K_conv/K_agent（键名 stash_handle：flops=child conv id，CLI=task_id），set 进当前
-      task contextvar，以 reuse_ambient_keys 唤醒（create_task 继承 contextvar → 免 wire）。take 即消费。
+      task contextvar，以 reuse_ambient_keys 唤醒（create_task 继承 contextvar → 免 wire）。peek 不消费：
+      唤醒可能因 spawner 正忙 SKIP 后择机重试、child 也可能多轮完成，key 要留着（subagent_stop / 7 天 TTL 清理）。
       两者都拿不到 → 优雅降级：不唤醒，事件仍在队列，用户下次打开 spawner（或带 key 的下次触发）drain 可见。
     """
     log = logging.getLogger(__name__)
@@ -4043,8 +4053,10 @@ async def _wake_spawner_for_subagent(
     try:
         from data_crypto import keystash as _keystash
         _nk, _na = _subagent_spawner_keystash_names(stash_handle)
-        _kc = _keystash.take(_nk)
-        _ka = _keystash.take(_na)
+        # peek 不消费（与 watch 桥同款）：child 可能多轮完成、且本次唤醒可能因 spawner 正忙而 SKIP、
+        # 择机重试——take 会在 SKIP 时也把 key 吞掉，导致重试无 key。留给 subagent_stop / 7 天 TTL 清理。
+        _kc = _keystash.peek(_nk)
+        _ka = _keystash.peek(_na)
     except Exception:
         _kc = _ka = None
     if not _kc:
@@ -4181,9 +4193,25 @@ def _get_live_pending_user_interaction(
             )
             rec = json.loads(raw) if raw else None
             still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
+        elif kind == "conversation_access":
+            # 档B对话访问 / 写授权（request_conversation_access / subagent_get_session / subagent_continue）：
+            # 底层 conv_access_req 记录 status=="pending" 才算 live。已 approved/rejected → 决策已定，
+            # 挂起标记本应被续起 run 清掉；若泄漏留存即僵尸，自愈清除（正是 subagent_done 唤醒被挡死的根因）。
+            _arid = str(marker.get("access_request_id") or "").strip()
+            raw = redis_client_user.get(_conv_access_req_key(user_id, _arid)) if _arid else None
+            rec = json.loads(raw) if raw else None
+            still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
+        elif kind == "titles_authorization":
+            # 批量标题解密（list_conversations / subagent_find_sessions scope=all）：同上，看 conv_titles_req。
+            _trid = str(marker.get("titles_request_id") or "").strip()
+            raw = redis_client_user.get(_conv_titles_req_key(user_id, _trid)) if _trid else None
+            rec = json.loads(raw) if raw else None
+            still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
         else:
-            # 未知 kind：保守起见仍当作 live（不擅自清），交给原有路径处理。
-            return marker
+            # 真·未知 kind：保守当 live，但**不再 early-return**——继续走下面的 msg_count「挂起后有新消息即放弃」
+            # 自愈。否则任何新增挂起 kind 只要没在这里登记，就会像本次 conversation_access 一样把整条对话的
+            # 后台任务自动触发（含 subagent_done 唤醒）永久焊死到 7 天 TTL。
+            still_pending = True
     except Exception:
         # 读不动底层记录时别误清——当作仍 live，下次再判。
         return marker
