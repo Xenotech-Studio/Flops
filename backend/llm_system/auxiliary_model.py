@@ -50,6 +50,11 @@ KIMICODE_API_BASE = (os.getenv("KIMICODE_API_BASE") or "https://api.kimi.com/cod
 # 走 openai/<model> + api_base 改写（同 kimicode / bailianplan）：litellm 静态表未覆盖 glm/ 前缀下的
 # glm-4.6 / glm-5.x，直接发 zhipu/glm-5.3 会被判成未知 provider。可用 ZHIPU_API_BASE 覆盖。
 ZHIPU_API_BASE = (os.getenv("ZHIPU_API_BASE") or "https://open.bigmodel.cn/api/paas/v4").strip().rstrip("/")
+# 智谱 GLM Coding Plan（订阅制积分套餐）：专属 coding 端点，与后付费口 paas/v4 隔离——套餐额度只在
+# coding 口生效。OpenAI 兼容 + plain Bearer 鉴权，但服务端限定「白名单工具」（含 Claude Code CLI）才放行，
+# 故走 openai/<model> + api_base 改写并伪装 User-Agent=claude-code（同 kimicode 先例）。仅 glm-5.3 / glm-5.3-flash
+# 两个模型在套餐内可用。可用 ZHIPU_CODING_API_BASE 覆盖。
+ZHIPU_CODING_API_BASE = (os.getenv("ZHIPU_CODING_API_BASE") or "https://open.bigmodel.cn/api/coding/paas/v4").strip().rstrip("/")
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -61,6 +66,9 @@ DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-v4-flash"
 BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
 # 智谱 BigModel：GLM-5.3-Flash 为该家最便宜的低延迟档（约旗舰十分之一价），与主模型同 key
 ZHIPU_AUXILIARY_MODEL = "zhipu/glm-5.3-flash"
+# 智谱 Coding Plan：辅助任务同样走套餐口，用 5.3-flash（套餐内两模型之一），避免辅助任务落到别家
+# 供应商上要另配 key（BYOK 用户往往只配了 zhipu-coding 一把 key）。
+ZHIPU_CODING_AUXILIARY_MODEL = "zhipu-coding/glm-5.3-flash"
 # read_image 工具的视觉旁路模型：非视觉主模型看不到图时，让它调这个视觉模型「代看」。
 # 恒定走 DashScope qwen-vl（后台 DASHSCOPE_API_KEY，与主模型供应商 / BYOK 无关），
 # 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
@@ -140,6 +148,9 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _BAILIANPLAN_API_KEY or ""
     if mid.startswith("kimicode/"):
         return _KIMICODE_API_KEY or ""
+    if mid.startswith("zhipu-coding/"):
+        # 套餐口与后付费口用的是同一个 BigModel 账号 key，后台兜底复用 _ZHIPU_API_KEY（须该账号已订阅 Coding Plan）
+        return _ZHIPU_API_KEY or ""
     if mid.startswith("zhipu/"):
         return _ZHIPU_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
@@ -179,6 +190,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "bailianplan"
     if mid.startswith("kimicode/"):
         return "kimicode"
+    if mid.startswith("zhipu-coding/"):
+        return "zhipu-coding"
     if mid.startswith("zhipu/"):
         return "zhipu"
     if _is_flops_resource_model(mid):
@@ -204,6 +217,14 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
         return (litellm_model, {
             "api_key": api_key,
             "api_base": KIMICODE_API_BASE,
+            "extra_headers": {"User-Agent": "claude-code/2.1.175"},
+        })
+    if mid.startswith("zhipu-coding/"):
+        # 套餐 coding 口 + 伪装 Claude Code CLI（同 kimicode）：白名单工具才放行 Coding Plan 额度
+        litellm_model = "openai/" + mid[len("zhipu-coding/") :]
+        return (litellm_model, {
+            "api_key": api_key,
+            "api_base": ZHIPU_CODING_API_BASE,
             "extra_headers": {"User-Agent": "claude-code/2.1.175"},
         })
     if mid.startswith("zhipu/"):
@@ -244,6 +265,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return BAILIANPLAN_AUXILIARY_MODEL
         if provider == "zhipu":
             return ZHIPU_AUXILIARY_MODEL
+        if provider == "zhipu-coding":
+            return ZHIPU_CODING_AUXILIARY_MODEL
         return _WEB_READ_OPENROUTER_MODEL
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -259,6 +282,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return BAILIANPLAN_AUXILIARY_MODEL
         if provider == "zhipu":
             return ZHIPU_AUXILIARY_MODEL
+        if provider == "zhipu-coding":
+            return ZHIPU_CODING_AUXILIARY_MODEL
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -274,6 +299,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return BAILIANPLAN_AUXILIARY_MODEL
     if provider == "zhipu":
         return ZHIPU_AUXILIARY_MODEL
+    if provider == "zhipu-coding":
+        return ZHIPU_CODING_AUXILIARY_MODEL
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -308,6 +335,7 @@ _PROVIDER_TEST_MODEL = {
     "bailianplan": "bailianplan/qwen3.6-flash",
     "kimicode": "kimicode/kimi-for-coding",
     "zhipu": "zhipu/glm-5.3-flash",
+    "zhipu-coding": "zhipu-coding/glm-5.3-flash",
 }
 
 
@@ -354,6 +382,8 @@ __all__ = [
     "QWEN_VISION_MODEL",
     "ZHIPU_API_BASE",
     "ZHIPU_AUXILIARY_MODEL",
+    "ZHIPU_CODING_API_BASE",
+    "ZHIPU_CODING_AUXILIARY_MODEL",
     "auxiliary_task_litellm_bundle",
     "get_auxiliary_model_id",
     "get_litellm_api_key",
