@@ -159,9 +159,9 @@ async def apply_resume_user_interaction(
                     "message": "用户已做出选择（见 answers）。请据此在本轮继续，不要重复提问。",
                 }
         elif _pui_kind == "titles_authorization":
-            # 批量标题授权续起：req 记录里存了发起时的 base 密文行 + 决策状态（挂起落库、
-            # 重启不丢）。approve → 用 conv_title_plain 缓存里的明文覆盖重建列表；reject →
-            # 原样返回密文行。决策仍 pending（用户还没点）→ 不出结果，收束本 run 等下次续起。
+            # 批量标题授权续起：req 记录里存了发起时的 base **密文**行 + 决策状态（挂起落库、重启不丢）。
+            # approve → 用**进程内中转**（take_titles_plain）的明文覆盖重建列表（明文不落 Redis，零知识）；
+            # reject → 原样返回密文行。决策仍 pending（用户还没点）→ 不出结果，收束本 run 等下次续起。
             _trid = str(_pui.get("titles_request_id") or "").strip()
             _tr = None
             try:
@@ -172,8 +172,9 @@ async def apply_resume_user_interaction(
             _tstatus = (_tr or {}).get("status")
             if _tstatus in ("approved", "rejected"):
                 _decision = "approve" if _tstatus == "approved" else "reject"
+                _titles_plain = take_titles_plain(_trid) if _decision == "approve" else {}
                 _ui_result = _build_titles_authorization_result(
-                    redis_client, user_id, _decision, (_tr or {}).get("base_conversations") or []
+                    _decision, (_tr or {}).get("base_conversations") or [], _titles_plain
                 )
         elif _pui_kind == "conversation_access":
             # 档 B 对话访问授权续起：req 记录存决策状态。approve → 决策端点已把目标 K_conv
@@ -346,23 +347,47 @@ def conv_title_plain_cache_key(user_id: str, conv_id: str) -> str:
     return f"conv_title_plain:{user_id}:{conv_id}"
 
 
-def _build_titles_authorization_result(redis_client, user_id: str, decision: str, base_rows: list) -> dict:
+# ── 批量标题授权：解密后明文标题的**进程内**中转（零知识：明文绝不落 Redis/磁盘）───────────────
+# 安全：解密后的标题明文以前写进 conv_title_plain:{uid}:{cid}（Redis，1h TTL）—— 服务端 at-rest 直接
+# 可读，违背零知识。改为只在**进程内存**里短暂中转：决策端点收到客户端解好的明文后 stash，紧接着的
+# 续起 run 在 _build_titles_authorization_result 里 take 走重建列表即弃。决策→续起是同进程即时衔接；
+# 中途重启导致丢失则续起拿不到 → 优雅降级（标题保持密文、用户重授权），安全优先于便利。
+import time as _time_relay
+_titles_plain_relay: _Dict[str, _Dict[str, _Any]] = {}   # request_id -> {"ts": float, "titles": {cid: title}}
+_TITLES_RELAY_TTL = 600   # 未被消费的中转项（如续起 SKIP）最长驻留 10min，兜底清理
+
+
+def stash_titles_plain(request_id: str, titles_map: _Dict[str, str]) -> None:
+    """决策端点：把客户端解好的明文标题暂存进程内存（不落 Redis）。"""
+    rid = str(request_id or "").strip()
+    if not rid or not isinstance(titles_map, dict):
+        return
+    now = _time_relay.time()
+    for _k in [k for k, v in _titles_plain_relay.items() if now - float(v.get("ts") or 0) > _TITLES_RELAY_TTL]:
+        _titles_plain_relay.pop(_k, None)
+    _titles_plain_relay[rid] = {"ts": now, "titles": {str(k): v for k, v in titles_map.items() if isinstance(v, str)}}
+
+
+def take_titles_plain(request_id: str) -> _Dict[str, str]:
+    """续起：取走本请求的明文标题（取走即从内存删除）。"""
+    entry = _titles_plain_relay.pop(str(request_id or "").strip(), None)
+    return (entry or {}).get("titles") or {}
+
+
+def _build_titles_authorization_result(decision: str, base_rows: list, titles_plain: dict) -> dict:
     """批量标题授权续起：按 base 密文行 + 决策重建 list_conversations 工具结果。
-    approve → 逐行用 conv_title_plain 缓存里的明文覆盖加密标题（title_source=authorized）；
-    reject → 原样返回密文行。与旧 block-wait 版 _titles_final 同口径（迁到续起时刻）。"""
+    approve → 逐行用**进程内中转**的明文（titles_plain，非 Redis 缓存）覆盖加密标题（title_source=authorized）；
+    reject → 原样返回密文行。零知识：明文只在内存流转，不落 Redis/磁盘。"""
+    titles_plain = titles_plain if isinstance(titles_plain, dict) else {}
     out_convs = []
     for row in (base_rows or []):
         if not isinstance(row, dict):
             continue
         row2 = dict(row)
         if decision == "approve" and row2.get("encrypted") and row2.get("title_source") != "authorized":
-            _t = None
-            try:
-                _t = redis_client.get(conv_title_plain_cache_key(user_id, row2.get("id")))
-            except Exception:
-                _t = None
-            if _t:
-                row2["title"] = _t if isinstance(_t, str) else _t.decode("utf-8", "replace")
+            _t = titles_plain.get(str(row2.get("id") or ""))
+            if isinstance(_t, str) and _t:
+                row2["title"] = _t
                 row2["title_source"] = "authorized"
         out_convs.append(row2)
     if decision == "approve":
