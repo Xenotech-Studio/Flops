@@ -42,6 +42,7 @@ from tools.agent_terminal import (  # noqa: E402
     reconcile_agent_terminals,
     read_agent_terminal,
     scan_terminal_input,
+    terminal_continuation_hint,
     unknown_terminal_keys,
 )
 
@@ -239,6 +240,41 @@ def test_keys_path_never_trips_the_guard():
     combined = combine_terminal_send_args(None, ["ctrl_c"])
     assert is_escape_literal_only(combined) is False
     print("test_keys_path_never_trips_the_guard OK")
+
+
+# ── P2：send 后「命令没提交」的续行提示符防呆 hint ─────────────────────────────
+
+def test_continuation_hint_fires_on_psreadline_prompt():
+    """末行是 PSReadLine 续行 `>> yarn dev` → 出 hint（这就是 Kiri 事故的现场特征）。"""
+    ra = {"lines": ["", ">> yarn dev"]}
+    hint = terminal_continuation_hint(ra)
+    assert hint and "keys=[\"enter\"]" in hint and "0.2.27" in hint
+    print("test_continuation_hint_fires_on_psreadline_prompt OK")
+
+
+def test_continuation_hint_fires_on_bare_and_python_prompts():
+    """裸 `>>`、Python 的 `>>> ` 也算「未提交/等输入」——一并命中。"""
+    assert terminal_continuation_hint({"lines": [">>"]})
+    assert terminal_continuation_hint({"lines": ["some output", ">>> "]})
+    print("test_continuation_hint_fires_on_bare_and_python_prompts OK")
+
+
+def test_continuation_hint_silent_on_normal_output():
+    """正常输出（含恰好以 `>>` 开头但不是提示符、或普通提示符/命令回显）不误报。"""
+    assert terminal_continuation_hint({"lines": ["PS C:\\Users\\shao>"]}) is None
+    assert terminal_continuation_hint({"lines": [">>= 是某段代码输出"]}) is None  # `>>` 后非空白
+    assert terminal_continuation_hint({"lines": ["done", ""]}) is None            # 末非空行是 done
+    assert terminal_continuation_hint({"lines": []}) is None
+    print("test_continuation_hint_silent_on_normal_output OK")
+
+
+def test_continuation_hint_failsafe_on_bad_shapes():
+    """read_after 结构不符一律返回 None，绝不抛。"""
+    assert terminal_continuation_hint(None) is None
+    assert terminal_continuation_hint({}) is None
+    assert terminal_continuation_hint({"lines": "not-a-list"}) is None
+    assert terminal_continuation_hint({"lines": [123, None]}) is None
+    print("test_continuation_hint_failsafe_on_bad_shapes OK")
 
 
 # ── 投影：帧的形态 ─────────────────────────────────────────────────────────────

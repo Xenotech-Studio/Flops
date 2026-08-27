@@ -354,6 +354,37 @@ def combine_terminal_send_args(data: Any, keys: Any = None) -> str:
     return text + "".join(TERMINAL_KEYS[k] for k in _normalized_keys(keys) if k in TERMINAL_KEYS)
 
 
+# send 后终端仍停在「续行/等待输入」提示符（命令没提交）的特征行：
+# PowerShell PSReadLine 的续行是 ``>> ``、Python REPL 的是 ``>>> ``——语义都是「这一行还没提交」。
+# 只认行首这种形状 + 紧跟空白或行尾，避免把普通输出里恰好含 ``>>`` 的行误判。
+_CONTINUATION_PROMPT_RE = re.compile(r"^>>>?(?:\s|$)")
+
+
+def terminal_continuation_hint(read_after: Any) -> Optional[str]:
+    """``read_after.lines`` 的**最后一条非空行**若是续行/等待输入提示符，返回一句可操作的 hint，否则 None。
+
+    典型成因：Windows 下 send 的 data 用了裸 ``\\n``（PowerShell 回车是 CR/``\\r``），命令没提交、
+    卡在 PSReadLine 续行 ``>>``。失败安全：``read_after`` 结构不符 / 没有可判定的末行 → 返回 None（不加 hint）。
+    """
+    if not isinstance(read_after, dict):
+        return None
+    lines = read_after.get("lines")
+    if not isinstance(lines, list):
+        return None
+    last = None
+    for ln in reversed(lines):
+        if isinstance(ln, str) and ln.strip():
+            last = ln.strip()
+            break
+    if last is None or not _CONTINUATION_PROMPT_RE.match(last):
+        return None
+    return (
+        "命令似乎未提交：终端停在续行/等待输入提示符（如 PowerShell PSReadLine 的 >> ）。"
+        "Windows 下回车是 CR、不是 \\n —— 改用 keys=[\"enter\"] 提交（或先按 keys=[\"esc\"] 清掉这行残留），"
+        "或把执行端升级到 core>=0.2.27（届时 data 结尾的 \\n 会自动归一为回车）。"
+    )
+
+
 def is_escape_literal_only(data: Any) -> bool:
     """整条 data 是不是「只有转义样式的字面量」（模型把 ``\\x03`` 当普通文本发了）。
 
@@ -439,6 +470,7 @@ __all__ = [
     "list_conversation_agent_terminals",
     "mark_agent_terminal",
     "parse_agent_terminal_member",
+    "terminal_continuation_hint",
     "prune_conversation_agent_terminals",
     "reconcile_agent_terminals",
     "read_agent_terminal",

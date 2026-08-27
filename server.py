@@ -2110,6 +2110,13 @@ async def _execute_via_executor(
     # Cocoder 投影（llm_system.cocoder_layout）、以及打开工作区时的补同步
     # （/api/cocoder/terminals —— 它要回答「本对话现在有哪些 agent 终端还活着」，
     # 而执行端的 session 表并不知道自己属于哪个对话，所以归属只能记在这里）。
+    # local_terminal_send 防呆：read_after 末行若停在续行提示符（>> ），说明命令没提交
+    #（多半是 Windows 下用了裸 \n，回车应是 \r）——附一句可操作的 hint，让模型改用 keys=["enter"]。
+    # 纯附加、失败安全：检测不到就不加。core>=0.2.27 的执行端已在写入前把 \n 归一为回车，从根上消除。
+    if function_name == "local_terminal_send" and isinstance(result, dict) and result.get("ok") is True:
+        _cont_hint = _agent_terminal.terminal_continuation_hint(result.get("read_after"))
+        if _cont_hint and not result.get("hint"):
+            result["hint"] = _cont_hint
     if function_name in ("local_terminal_open", "local_terminal_close") and isinstance(result, dict):
         _t_id = str(result.get("term_id") or args.get("term_id") or "").strip()
         if _t_id and result.get("ok") is True:
