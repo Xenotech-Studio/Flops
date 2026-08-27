@@ -209,7 +209,8 @@ TOOL_COCODER_WORKSPACE_STATE = {
             "文件 tab（哪个激活、哪个是预览 tab）、终端（含用户起的名字）与 Git 面板。"
             "纯服务端只读（读会话布局状态），无参数，不访问用户设备、不改动任何状态。"
             "用户提到「我打开的这个文件」「刚才那个终端」「这个仓库」却没给路径时，先用它对齐，"
-            "不要凭猜测选路径。返回里的 device_id 即执行端 ID，可直接用于 local_* 工具的 device_id 参数。"
+            "不要凭猜测选路径。返回里的 device_id 即执行端 ID，可直接用于 local_* 工具的 device_id 参数；"
+            "返回的 terminals[].term_id 可直接喂 local_terminal_send（往该面板终端打字）/ local_terminal_read（回看输出）。"
             "safe_mode=true 表示用户开了保护模式（前端停自动保存），编辑器里的内容可能与磁盘不一致。"
             "未开工作区时返回 open=false。属根级工具，无需先打开工具包。"
         ),
