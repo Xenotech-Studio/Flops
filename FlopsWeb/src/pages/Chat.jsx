@@ -1227,6 +1227,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             getKUserBytes: getKUserBytesLocal,
             requesterConversationId: requester,
             getTransportPubkey,
+            // 批量下发：一次取回全部隐藏对话密文，本地批量解密（避免逐条 fetch meta 的 50 次往返）。
+            fetchTitlesTargets: async (rid) => {
+              const r = await fetch(
+                `${API_BASE}/conversations/${encodeURIComponent(requester)}/access/titles_request_targets?request_id=${encodeURIComponent(rid)}`,
+                { headers: getAuthHeaders() },
+              );
+              if (!r.ok) return null;
+              return r.json();
+            },
           });
           url = `${API_BASE}/conversations/${encodeURIComponent(requester)}/access/titles_decision`;
         }

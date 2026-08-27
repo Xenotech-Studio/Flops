@@ -6839,6 +6839,10 @@ async def _flops_list_conversations_or_authorize_titles(
         ids = []
     rows: List[Dict[str, Any]] = []
     hidden_ids: List[str] = []  # 加密且标题仍密文（缓存未命中）的对话 id → 需授权解密
+    # 批量解密性能：把每条隐藏对话的 title_ciphertext + k_conv_blob(+父指针) 一并收好，随请求记录下发，
+    # 客户端一次性用 K_user 本地批量解全部（毫秒级），不再逐条 fetch meta（50 条 = 50~100 次往返）。
+    # 这些密文/blob 本就 at-rest 在各对话 meta 里、只有 K_user 能解，随请求下发不破坏零知识。
+    hidden_crypto: Dict[str, Dict[str, str]] = {}
     for m in ids:
         cid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
         if not cid:
@@ -6880,6 +6884,11 @@ async def _flops_list_conversations_or_authorize_titles(
         })
         if title_hidden:
             hidden_ids.append(cid)
+            hidden_crypto[cid] = {
+                "title_ciphertext": str(meta.get("title_ciphertext") or ""),
+                "k_conv_blob": str(meta.get("k_conv_blob") or ""),
+                "k_conv_parent": str(meta.get("k_conv_parent") or ""),
+            }
     rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
     rows = rows[:limit]
 
@@ -6902,6 +6911,8 @@ async def _flops_list_conversations_or_authorize_titles(
             "kind": "titles",
             "requester_conversation_id": requester_conversation_id,
             "target_ids": hidden_ids,
+            # 批量解密下发：每条隐藏对话的 title_ciphertext + k_conv_blob(+父指针)，客户端一次取回本地批量解。
+            "targets": [{"id": h, **hidden_crypto.get(h, {})} for h in hidden_ids],
             # base 密文行随请求记录一起持久化（7d，重启不丢）：续起重入时据此 + 明文缓存
             # 重建列表结果，无需重跑工具、也不依赖已结束那轮 run 的内存态。
             "base_conversations": rows,
@@ -14444,6 +14455,36 @@ async def submit_conversation_access_decision(
             _spawn_user_interaction_resume_run(user_id, requester, requester_wire, requester_agent_wire)
         )
     return {"ok": True, "status": areq["status"], "request_id": request_id}
+
+
+@app.get("/api/conversations/{conversation_id}/access/titles_request_targets")
+async def get_conversation_titles_request_targets(
+    conversation_id: str,
+    request_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """批量标题授权的一次性下发：取回本请求里全部隐藏对话的 {id, title_ciphertext, k_conv_blob, k_conv_parent}，
+    客户端据此用 K_user **本地批量解密**全部标题（毫秒级），替代逐条 fetch meta（50 条 = 50~100 次往返）。
+    conversation_id = 发起方（requester），归属校验防越权。零知识：只回本就 at-rest 在各对话 meta 里的
+    密文/blob（仅 K_user 可解），服务端不解不持钥。"""
+    rid = str(request_id or "").strip()
+    if not rid:
+        raise HTTPException(status_code=400, detail="request_id 必填")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    raw = redis_client_user.get(_conv_titles_req_key(user_id, rid))
+    if not raw:
+        raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
+    try:
+        rec = json.loads(raw)
+    except Exception:
+        rec = {}
+    if not isinstance(rec, dict):
+        raise HTTPException(status_code=404, detail="标题授权请求损坏")
+    requester = str(rec.get("requester_conversation_id") or "").strip()
+    if requester and conversation_id and requester != conversation_id:
+        raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
+    return {"request_id": rid, "targets": rec.get("targets") or []}
 
 
 @app.post("/api/conversations/{conversation_id}/access/titles_decision")
