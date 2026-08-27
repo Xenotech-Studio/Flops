@@ -8,7 +8,8 @@
 - Google Gemini 2.5+：``extra_body={"thinkingConfig": {"thinkingBudget": -1}}``（dynamic thinking）
 - DashScope Qwen3：``extra_body={"enable_thinking": True}``（开 thinking、不指定 budget = 模型自决）
 - DeepSeek thinking 系列：``extra_body={"thinking": {"type": "enabled"}}``
-- Z.AI GLM 4.5+：``extra_body={"thinking": {"type": "enabled"}}``
+- Z.AI GLM 4.5+ / 智谱 BigModel 直连 GLM（``zhipu/``）：``extra_body={"thinking": {"type": "enabled"}}``
+  （例外：``zhipu/glm-5.3-flash`` 只接受 enabled，关不掉 → 按「永远思考」处理）
 - MiniMax M2 / Kimi K2.6 / Qwen3-Thinking / Magistral：模型永远思考，不传任何参数
 - OpenAI GPT-5 / o-series / Mistral Small/Medium / Grok 4.3+ / 老 Claude 4.5：无真 adaptive，
   发 ``reasoning_effort`` 让 litellm 翻译，配 ``drop_params=True`` 兜底
@@ -152,6 +153,14 @@ def _detect_thinking_profile(model_id: str) -> str:
         return "always_on_no_knob"
     if "moonshotai/" in mid:
         return "no_thinking_support"
+
+    # 智谱 BigModel 直连 GLM：thinking.type = enabled / disabled，无 budget 粒度（同 DeepSeek）。
+    # 例外 glm-5.3-flash：官方文档写明「thinking.type 仅支持 enabled，不支持关闭思考」，
+    # 按「永远思考」处理，免得用户在 picker 里选 disabled 被上游 4xx。
+    if mid.startswith("zhipu/"):
+        if "flash" in mid:
+            return "always_on_no_knob"
+        return "thinking_enabled_block"
 
     # Z.AI GLM 4.5+：开 thinking、模型自决
     if "z-ai/glm" in mid:

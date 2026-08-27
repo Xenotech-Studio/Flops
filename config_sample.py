@@ -39,6 +39,12 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # 注意：套餐条款限定 AI 编程/Agent 工具交互式使用，后端程序化调用属违规、可能被封 key（自担风险）。
 # BAILIANPLAN_API_KEY = "sk-sp-xxx"
 
+# 智谱 BigModel（open.bigmodel.cn）API Key（可选）
+# GLM 系列走 BYOK：用户在「模型与供应商」里自配自己的 key 即可，本项仅作官方套餐 / 旧 bare id 的
+# 后台兜底。OpenAI 兼容口 https://open.bigmodel.cn/api/paas/v4（plain Bearer，无需 JWT 交换），
+# 可用 ZHIPU_API_BASE 环境变量覆盖 base url。
+# ZHIPU_API_KEY = "xxx.yyy"
+
 # FlowTaskServer 的 base URL（可选，默认 https://task.xenotech.studio）
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 

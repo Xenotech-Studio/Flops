@@ -32,6 +32,7 @@ from fastapi import (
 from llm_system import official_subscription as _official_subscription
 from conversation_system.compress import context_compress_enabled
 from llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
+from llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
 from llm_system.wire_prep import materialize_image_urls_as_base64_for_model
 from user_system.user_apis import get_user_id_from_token
 from user_system import self_userinfo_keys_mask
@@ -516,8 +517,9 @@ async def _admin_litellm_stream_collect_reply_and_thinking(
     _kw = dict(lm_kw)
     if tools:
         _kw["tools"] = tools
+    # 温度经统一出口下发：gpt-5*/k3 锁 1（不传），GLM 系（智谱区间开，0 不可取）抬到 0.01
     stream = await litellm.acompletion(
-        model=model, messages=messages, stream=True, temperature=0, **_kw
+        model=model, messages=messages, stream=True, **_temperature_kwargs(model, 0), **_kw
     )
     parts: List[str] = []
     thinking_parts: List[str] = []
@@ -1386,9 +1388,10 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         **_stream_kw,
         **_thinking_kw,
     }
-    # Kimi Code API 只接受 temperature=1，传其他值会报错
+    # Kimi Code API 只接受 temperature=1，传其他值会报错；其余经统一出口
+    # （GLM 系 temperature 区间为开区间 (0,1)，0 不可取 → 抬到 0.01）
     if not model_logical.startswith("kimicode/"):
-        _completion_kw["temperature"] = 0
+        _completion_kw.update(_temperature_kwargs(lm_model, 0))
     if _tools_req:
         _completion_kw["tools"] = _tools_req
 

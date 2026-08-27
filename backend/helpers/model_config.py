@@ -53,6 +53,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "boundlessai": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "deepseek": "deepseek/deepseek-v4-flash",
     "bailianplan": "bailianplan/qwen3.6-flash",
+    "zhipu": "zhipu/glm-5.3-flash",
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
@@ -103,6 +104,13 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
+    # --- 智谱 GLM 直连 BigModel（BYOK：用户自配 open.bigmodel.cn API Key，也可配 ZHIPU_API_KEY 做后台兜底）---
+    # OpenAI 兼容口 https://open.bigmodel.cn/api/paas/v4，plain Bearer 鉴权（无需 JWT 交换）；
+    # 模型 id 见 https://docs.bigmodel.cn/cn/guide/develop/openai/introduction
+    "GLM-5.3 直连": "zhipu/glm-5.3",
+    "GLM-5.3 Flash 直连": "zhipu/glm-5.3-flash",
+    "GLM-5.2 直连": "zhipu/glm-5.2",
+    "GLM-4.6 直连": "zhipu/glm-4.6",
     # --- Kimi Code API（需配置 KIMICODE_API_KEY；https://www.kimi.com/code/docs/models）---
     "Kimi K3 (Code)": "kimicode/k3",
     "Kimi K2.7 Code": "kimicode/kimi-for-coding",
@@ -262,6 +270,12 @@ MODEL_PRICE_REFERENCE = {
     "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
     "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
     "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
+    # 智谱 BigModel 官方直连（$/M；官方美元口径，人民币挂牌另算，促销期更低，以账单为准）
+    # glm-5.3 / 5.2：$1.40 in / $4.40 out（缓存命中 $0.26）；flash 为 5.3 的十分之一档
+    "zhipu/glm-5.3": {"input": 1.40, "output": 4.40},
+    "zhipu/glm-5.2": {"input": 1.40, "output": 4.40},
+    "zhipu/glm-5.3-flash": {"input": 0.15, "output": 0.50},
+    "zhipu/glm-4.6": {"input": 0.60, "output": 2.20},
     # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
     # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
     "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
@@ -392,6 +406,11 @@ MODEL_CONTEXT_WINDOW = {
     "minimax/MiniMax-M2.1": 204_800,
     "minimax/MiniMax-M2.1-highspeed": 204_800,
     "minimax/MiniMax-M2": 204_800,
+    # --- 智谱 BigModel 直连（官方模型文档标称上下文；5.x 系 1M、4.6 为 200K）---
+    "zhipu/glm-5.3": 1_000_000,
+    "zhipu/glm-5.3-flash": 1_000_000,
+    "zhipu/glm-5.2": 1_000_000,
+    "zhipu/glm-4.6": 200_000,
     # --- Kimi Code 直连（GET /coding/v1/models → context_length，权威）---
     "kimicode/k3": 1_048_576,
     "kimicode/kimi-for-coding": 262_144,
@@ -645,6 +664,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("deepseek", "DeepSeek 官方 API"),
     ("boundlessai", "BoundlessAI"),
     ("kimicode", "Kimi Code"),
+    ("zhipu", "智谱 GLM（BigModel 直连）"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -695,6 +715,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "bailianplan"
     if mid.startswith("kimicode/"):
         return "kimicode"
+    if mid.startswith("zhipu/"):
+        return "zhipu"
     return "other"
 
 
