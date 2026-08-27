@@ -12,10 +12,12 @@ PACKAGES = [
         "path": "/tools/on_executor",
         "name": "执行端本机能力（命令行 / 终端 / 内建浏览器）",
         "description": (
-            "用户那台已连接设备上的本机能力总入口。**用户说到「浏览器」「CoBrowser」「browser use」"
-            "「打开某个网站」「终端」「命令行」「跑一下这个命令」「我电脑上的文件」时，要找的都在这里。**"
+            "用户那台已连接设备上的本机能力总入口。**用户说「浏览器/CoBrowser/browser use/打开某个网站」→ cobrowser；"
+            "「打开终端/命令行」「在终端里接着敲」「跑要交互的程序」→ cocoder；"
+            "「跑一下这条命令拿结果」「我电脑上的文件」→ basic。要找的都在这里。**"
             "打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、"
-            "**cocoder**（Cocoder 的真交互式终端，能跑需要输入的程序）、"
+            "**cocoder**（Cocoder 工作区的**终端面板**——真交互式终端：开命令行、在终端里连着敲、接管用户那个终端、"
+            "跑要输入/要 TTY 的程序；跟 basic 那种跑完就退、不留状态的一次性命令**不是一回事**）、"
             "**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，"
             "能打开网页、点击、输入、截图）。"
             "只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。"
@@ -31,9 +33,10 @@ PACKAGES = [
   把本机文件变成可分享链接 / 把托管直链存回本机某目录。
   用户说「我电脑上的文件」「桌面那个 PDF」「跑一下这个命令」「装个依赖」时用它。
 
-- **`/tools/on_executor/cocoder`** — **真正的交互式终端**（PTY，和用户在 Cocoder 里自己开的那种是同一批）。
-  basic 的执行命令**关掉了 stdin、也不保留跨命令状态**，凡是要交互提问、要输密码、要进 REPL 或 ssh
-  会话的，只能用这个包。用户说「开个终端」「在终端里…」时用它。
+- **`/tools/on_executor/cocoder`** — **操作用户 Cocoder 工作区里的终端区域**。Cocoder 界面由若干区域组成
+  （文件树、编辑区、**终端面板**、Git 面板…），本包管其中的**终端**：真交互式终端（PTY），和用户在 Cocoder
+  里自己开的那种是同一批。basic 的执行命令**关掉了 stdin、也不保留跨命令状态**，凡是要交互提问、要输密码、
+  要进 REPL 或 ssh 会话的，只能用这个包。用户说「开个终端」「在终端里…」「接管我那个终端」时用它。
 
 - **`/tools/on_executor/cobrowser`** — **FlopsDesktop 内建浏览器（CoBrowser）**。
   **用户说「浏览器」「CoBrowser」「browser use」「打开/看看某个网站」，指的就是它。**
@@ -86,7 +89,7 @@ PACKAGES = [
     {
         "path": "/tools/on_executor/cocoder",
         "name": "Cocoder 终端工具包（交互式终端）",
-        "description": "在执行端上用**真交互式终端**（PTY）：local_terminal_open（**自己开一个长驻终端**，跑 REPL/ssh/需要 stdin 的程序）、local_terminal_send（写输入，等价于替人按键，可回答交互提问、发 Ctrl+C、带 read_after_ms 回带新增输出）、local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列会话）、local_terminal_close（关掉自己开的）。既能接管用户在 Cocoder 终端面板里开着的会话，也能自建。需有在线执行端且打开本包后可用；写入需 executor.terminal.input、自建需 executor.terminal.open 能力。",
+        "description": "**Cocoder 工作区的终端面板**：操作用户 Cocoder 界面里的**终端区域**（界面另有文件树/编辑区/Git 面板）。真交互式终端（PTY）：local_terminal_open（自建长驻终端，**返回值即带 term_id**，跑 REPL/ssh/需要 stdin 的程序）、local_terminal_send（替用户按键，答交互提问、发 Ctrl+C、带 read_after_ms 回带新增输出）、local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列会话）、local_terminal_close（关会话）。**既能接管用户在终端面板手开的会话**（其 term_id 用根级 cocoder_workspace_state 查），也能自建。需有在线执行端且打开本包后可用；写入需 executor.terminal.input、自建需 executor.terminal.open 能力。",
         "system_prompt": """## 终端工具包（已打开）
 
 真交互式终端（PTY，长驻会话）。与 `local_exec_command` 是**互补**而非重复的两种执行模型，别混用（见下方分工）。
@@ -96,7 +99,7 @@ PACKAGES = [
 - 程序**要读 stdin**：交互提问（y/N、选版本、密码）、`git rebase -i`、需要真 TTY 才肯跑或才有彩色/进度条的程序 → local_terminal_open
 - 用户那个终端**卡在交互提问上**、或**跑飞了要打断**、或用户说「在我那个终端里接着敲…」→ local_terminal_send（写进他已经开着的那个）
 - 用户在聊天里引用了一段终端输出（shell_selection 资源引用，带 term_id + anchor_sha256），要看上下文 → local_terminal_read(mode="around", anchor_sha256=...)
-- 用户说「看看我那个终端里跑成什么样了」/ 提到某个终端但没给 term_id → local_terminal_list 找到它，再 local_terminal_read(mode="tail")
+- 用户说「看看我那个终端里跑成什么样了」/ 提到某个终端但没给 term_id → 先 cocoder_workspace_state（根级，直接给面板终端 term_id/名字/哪个激活），再不济 local_terminal_list，然后 local_terminal_read(mode="tail")
 
 **工具**
 - **local_terminal_open**：新开一个长驻终端，返回 term_id。可传 cwd（解析口径同 local_exec_command 的 cwd；目录不存在直接报错）。默认同时挂进用户当前对话的代码工作区，用户看得见、也能直接接手在里面敲；`show_in_workspace=false` 则只有你自己用。**无头/CLI 环境下没有界面，但终端本身照常可用**——这是一个执行端能力，不是界面功能。
