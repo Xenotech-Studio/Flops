@@ -27,7 +27,8 @@ from conversation_system.interrupt_helpers import (  # noqa: E402
     apply_resume_user_interaction,
     conv_titles_req_key,
     conv_access_req_key,
-    conv_title_plain_cache_key,
+    stash_titles_plain,   # 解密后明文标题的进程内中转（替代已移除的 conv_title_plain Redis 缓存）
+    take_titles_plain,
 )
 
 U, C = "steven", "reqconv01"          # 发起方（requester）对话
@@ -115,8 +116,12 @@ def _titles_store(status, *, with_plain=True):
             "target_ids": ["encA"], "base_conversations": _base_rows(),
         }, ensure_ascii=False),
     }
+    # 明文标题不再落 Redis（零知识）：改为进程内中转 stash。with_plain=False 模拟「中转已丢」（如重启）——
+    # 显式 take 清掉，保证与测试执行顺序无关（不被前一个用例的残留 stash 影响）。
     if with_plain:
-        store[conv_title_plain_cache_key(U, "encA")] = "我的加密项目日记"
+        stash_titles_plain("REQ1", {"encA": "我的加密项目日记"})
+    else:
+        take_titles_plain("REQ1")
     return store
 
 
@@ -251,16 +256,15 @@ def test_titles_already_answered_idempotent():
     assert len(tool_msgs) == 1, "已注入过不得重复"
 
 
-def test_titles_approve_survives_simulated_restart():
-    """模拟服务器重启：进程态全丢，只剩 Redis 落盘态（请求记录含 base 行 + 明文缓存）。
-    用一份全新的 store dict（等价重启后重新连 Redis）跑 apply_resume，approve 仍能重建明文列表。"""
-    persisted = _titles_store("approved")           # 决策端点落盘的态
-    fresh_store = dict(persisted)                    # “重启后”重新读到的同一份 Redis
-    outcome, messages = _run_apply(fresh_store, marker=_titles_marker(),
+def test_titles_approve_relay_lost_on_restart_degrades_to_ciphertext():
+    """安全设计（零知识）：解密后的明文标题只在**进程内内存**中转，绝不落 Redis。若决策→续起之间进程
+    重启导致中转丢失，续起重建为**密文**（优雅降级，用户重授权），而非从 Redis 明文缓存复活——那正是
+    被移除的 at-rest 泄漏。with_plain=False 模拟「中转已丢」。安全优先于便利，是有意取舍。"""
+    outcome, messages = _run_apply(_titles_store("approved", with_plain=False), marker=_titles_marker(),
                                    tool_name="list_conversations")
-    assert outcome.should_return is False
+    assert outcome.should_return is False   # 决策已定，续起照常注入（只是标题保持密文）
     rowA = next(r for r in outcome.ui_result["conversations"] if r["id"] == "encA")
-    assert rowA["title"] == "我的加密项目日记", "重启后凭 Redis 落盘态仍能续并重建明文"
+    assert rowA["title"] == "[加密标题·需授权解密]", "重启丢进程内中转 → 标题保持密文（优雅降级，不从 Redis 复活）"
 
 
 # ───────────── L2: access ─────────────

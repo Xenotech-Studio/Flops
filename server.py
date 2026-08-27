@@ -6863,16 +6863,9 @@ async def _flops_list_conversations_or_authorize_titles(
         title_hidden = encrypted and bool(meta.get("title_ciphertext"))
         title_plain = None if title_hidden else meta.get("title")
         title_source = "plain"
-        # 近 5min 已授权解密过 → 缓存里有明文标题，直接用，不再算进 hidden
-        if title_hidden:
-            try:
-                _cached = redis_client_user.get(_conv_title_plain_cache_key(user_id, cid))
-            except Exception:
-                _cached = None
-            if _cached:
-                title_plain = _cached if isinstance(_cached, str) else _cached.decode("utf-8", "replace")
-                title_hidden = False
-                title_source = "authorized"
+        # 零知识：不再有服务端明文标题缓存（conv_title_plain 已移除——那是明文 at-rest 泄漏）。因此
+        # 每次列表里有加密对话就照常算进 hidden → 每次触发授权弹卡（用户接受：安全优先于便利，且批量
+        # 本地解密已很快）。解密后的明文只在客户端 + 决策端点→续起 run 的进程内内存流转，不落 Redis。
         if keyword:
             if not title_plain or keyword not in str(title_plain).lower():
                 continue  # 仍是密文标题 → 匹配不到，跳过
@@ -14546,6 +14539,7 @@ async def submit_conversation_titles_decision(
 
     _cached_n = 0
     if decision == "approve":
+        _titles_plain_map = {}
         for it in titles:
             if not isinstance(it, dict):
                 continue
@@ -14553,14 +14547,15 @@ async def submit_conversation_titles_decision(
             title = it.get("title")
             # 只接受本请求 target 内的 id（防注入任意对话标题）；title 必须是字符串
             if cid and cid in _allowed_ids and isinstance(title, str):
-                try:
-                    # 续起窗口内明文须活到重建时刻：TTL 用 _TITLE_PLAIN_CACHE_TTL 与
-                    # 续起 TTL 的较大者（决策后进程若短暂重启，续起仍能拿到明文重建）。
-                    redis_client_user.set(_conv_title_plain_cache_key(user_id, cid), title,
-                                          ex=max(_TITLE_PLAIN_CACHE_TTL, 3600))
-                    _cached_n += 1
-                except Exception:
-                    pass
+                _titles_plain_map[cid] = title
+        # 零知识：解密后的明文标题**只进程内内存中转**（不落 Redis/磁盘），紧接着的续起 run 取走重建
+        # 列表即弃。以前写 conv_title_plain:{uid}:{cid}(Redis,1h) 是明文 at-rest 泄漏，已移除。
+        try:
+            from conversation_system.interrupt_helpers import stash_titles_plain as _stash_titles_plain
+            _stash_titles_plain(request_id, _titles_plain_map)
+        except Exception:
+            pass
+        _cached_n = len(_titles_plain_map)
     # 决策写进请求记录（status=approved/rejected）——续起重入的权威来源，随记录 7d TTL 落盘、重启不丢。
     areq["status"] = "approved" if decision == "approve" else "rejected"
     areq["resolved_at"] = datetime.now().isoformat()
