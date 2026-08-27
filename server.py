@@ -6816,7 +6816,10 @@ def _read_conversation_with_kconv(
 _TITLE_PLAIN_CACHE_TTL = 300          # 解密后标题明文缓存 5min（也兼作"近 5min 已授权免重弹"）
 _TITLES_REQ_TTL = 7 * 24 * 3600       # 授权请求记录 7d
 _TITLES_REQ_DEDUP_TTL = 120           # 同一发起方 120s 内不重复弹窗
-_TITLES_MAX_BATCH = 50                # 一次最多请求解密 50 个加密标题
+# 一次最多解密多少个加密标题。原为 50（防旧「逐条 fetch meta」路径的 50 次网络往返）；改批量本地解密
+# 后（K_user 一次解全部、毫秒级），提到 200 = 与 list 的 limit 上限对齐，让一次授权把**当前显示列表里
+# 全部隐藏标题**都解出来，而不是只解任意 50 个（用户 216 个隐藏对话时，50 上限=大部分留密文的根因）。
+_TITLES_MAX_BATCH = 200               # 一次最多请求解密的加密标题数（与 list limit 上限对齐）
 
 
 async def _flops_list_conversations_or_authorize_titles(
@@ -6883,7 +6886,7 @@ async def _flops_list_conversations_or_authorize_titles(
             "is_current": (cid == requester_conversation_id),
         })
         if title_hidden:
-            hidden_ids.append(cid)
+            # 收好每条隐藏对话的密文/blob（keyed by cid），下面从「最终显示的 rows」里挑 hidden_ids 时取用。
             hidden_crypto[cid] = {
                 "title_ciphertext": str(meta.get("title_ciphertext") or ""),
                 "k_conv_blob": str(meta.get("k_conv_blob") or ""),
@@ -6891,6 +6894,15 @@ async def _flops_list_conversations_or_authorize_titles(
             }
     rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
     rows = rows[:limit]
+    # hidden_ids 从**最终显示的 rows**（已按 updated_at 排序 + 截到 limit）里挑隐藏标题的 id —— 保证
+    # 「要解密的集合」== 「用户看到的隐藏集合」。原实现是遍历全量 963 对话的 smembers **任意顺序**里取前 50，
+    # 与显示列表错位：显示列表里的隐藏标题大多不在这任意 50 里（→ 留密文），当前对话反被漏掉；而这 50 里
+    # 又有一堆离屏对话被白解密。这是「大部分密文 + 当前对话没解出」的根因（与 _TITLES_MAX_BATCH 上限叠加）。
+    hidden_ids = [
+        str(r.get("id") or "")
+        for r in rows
+        if str(r.get("title") or "") == "[加密标题·需授权解密]"
+    ][:_TITLES_MAX_BATCH]
 
     resp: Dict[str, Any] = {
         "success": True,
@@ -6904,7 +6916,7 @@ async def _flops_list_conversations_or_authorize_titles(
     # 直到用户在客户端点 允许/拒绝（或超时）。approve → 直接返回明文标题列表，reject/超时 → 返回
     # 密文标题列表。服务端没有 K_user，用户不点就无法帮 agent 解密标题。
     if hidden_ids and want_titles:
-        hidden_ids = hidden_ids[:_TITLES_MAX_BATCH]
+        # hidden_ids 已在上面从最终显示 rows 里挑好并截到 _TITLES_MAX_BATCH，这里不再重复截断。
         _req_id = uuid.uuid4().hex
         _rec = {
             "request_id": _req_id,
