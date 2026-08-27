@@ -1330,6 +1330,7 @@ async def _execute_flops_subagent(
                         "note": "已请求用户授权向该加密对话发消息。本次调用将挂起等待用户拍板：批准后自动续跑把消息真正发到目标对话，拒绝则返回拒绝——你无需重试或重新调用，等待即可。",
                     }
         _child_wire = None
+        _child_agent_wire = None
         if _ck is not None:
             try:
                 from conversation_system.message_crypto import encrypt_message_for_storage
@@ -1337,6 +1338,27 @@ async def _execute_flops_subagent(
             except Exception:
                 pass
             _child_wire = _wrap_kconv_wire(_ck)
+            # 目标是**绑定加密 agent** 的对话：驱动它的 run 入口 unwrap_request_keys 还要 k_agent_wire，
+            # 缺则 send_queue_trigger self-call 400「encrypted target requires k_agent_wire」→ run 不执行 →
+            # 消息永远躺在待发区（目标空闲、无轮末复查来救——实测 conv=360815/a17136… 反复 400 搁浅的根因）。
+            # 目标 K_agent：当目标与本对话(发起方)**绑定同一 agent** 时，本 run 的 ambient K_agent 即目标
+            # K_agent，就地包 wire（_wrap_kconv_wire 是泛型 transport wrap，对 K_agent 同样适用）。
+            _child_bound = str(_child_meta.get("bound_agent_id") or "").strip()
+            if _child_bound:
+                _req_bound = ""
+                try:
+                    _rm = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
+                    _req_bound = str((_rm or {}).get("bound_agent_id") or "").strip()
+                except Exception:
+                    _req_bound = ""
+                if _child_bound == _req_bound:
+                    try:
+                        from conversation_system.crypto_context import get_active_kagent as _gka
+                        _ka_amb = _gka()
+                    except Exception:
+                        _ka_amb = None
+                    if _ka_amb:
+                        _child_agent_wire = _wrap_kconv_wire(bytes(_ka_amb))
         push_send_queue_item(redis_client_user, user_id, child_cid, _item)
         # 注册 subagent 子会话才刷登记表 + 寄存 spawner key（唤醒加密 spawner）；任意对话不适用。
         if rec is not None and rec.get("kind") == "flops":
@@ -1348,7 +1370,7 @@ async def _execute_flops_subagent(
 
         async def _kickoff_continue():
             try:
-                await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire)
+                await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire, _child_agent_wire)
             except Exception:
                 log.exception("[flops-subagent] continue kickoff 失败 child=%s", child_cid)
         asyncio.create_task(_kickoff_continue())
@@ -3963,9 +3985,28 @@ async def _spawn_flops_subagent(
 
     # 起 run：不阻塞（create_task）。加密 child → 服务端自持 child_K_conv 包成 wire 驱动。
     _child_wire = _wrap_kconv_wire(_child_kconv) if _child_encrypted else None
+    # 绑定加密 agent 的 child：驱动其 run 入口还要 k_agent_wire，否则 self-call 400 → 首条消息搁浅
+    # （同 subagent_continue 的躺尸根因）。child 与 spawner 绑同一 agent 时，spawner run 的 ambient
+    # K_agent 即 child K_agent，就地包 wire（_wrap_kconv_wire 泛型 transport wrap，K_agent 同样适用）。
+    _child_agent_wire = None
+    if _child_encrypted and bound_agent_id:
+        _cba = str(bound_agent_id).strip()
+        _sba = ""
+        try:
+            _sba = str((json.loads(_sp_raw0) if _sp_raw0 else {}).get("bound_agent_id") or "").strip()
+        except Exception:
+            _sba = ""
+        if _cba and _cba == _sba:
+            try:
+                from conversation_system.crypto_context import get_active_kagent as _gka
+                _ka_amb = _gka()
+            except Exception:
+                _ka_amb = None
+            if _ka_amb:
+                _child_agent_wire = _wrap_kconv_wire(bytes(_ka_amb))
     async def _kickoff():
         try:
-            await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire)
+            await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire, _child_agent_wire)
         except Exception:
             log.exception("[flops-subagent] kickoff run 失败 child=%s", child_cid)
     asyncio.create_task(_kickoff())
