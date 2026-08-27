@@ -54,6 +54,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     "deepseek": "deepseek/deepseek-v4-flash",
     "bailianplan": "bailianplan/qwen3.6-flash",
     "zhipu": "zhipu/glm-5.3-flash",
+    "zhipu-coding": "zhipu-coding/glm-5.3-flash",
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
@@ -111,6 +112,10 @@ AVAILABLE_LITELLM_MODEL_MAP = {
     "GLM-5.3 Flash 直连": "zhipu/glm-5.3-flash",
     "GLM-5.2 直连": "zhipu/glm-5.2",
     "GLM-4.6 直连": "zhipu/glm-4.6",
+    # --- 智谱 GLM Coding Plan（订阅套餐，积分制；BYOK 用户自配 open.bigmodel.cn key，须已订阅 Coding Plan）---
+    # 专属 coding 口 https://open.bigmodel.cn/api/coding/paas/v4，伪装 Claude Code CLI 调用；套餐内仅这两个模型。
+    "GLM-5.3 套餐": "zhipu-coding/glm-5.3",
+    "GLM-5.3 Flash 套餐": "zhipu-coding/glm-5.3-flash",
     # --- Kimi Code API（需配置 KIMICODE_API_KEY；https://www.kimi.com/code/docs/models）---
     "Kimi K3 (Code)": "kimicode/k3",
     "Kimi K2.7 Code": "kimicode/kimi-for-coding",
@@ -276,6 +281,9 @@ MODEL_PRICE_REFERENCE = {
     "zhipu/glm-5.2": {"input": 1.40, "output": 4.40},
     "zhipu/glm-5.3-flash": {"input": 0.15, "output": 0.50},
     "zhipu/glm-4.6": {"input": 0.60, "output": 2.20},
+    # 智谱 Coding Plan：积分制套餐，按 token $ 计价无意义（会算出假成本）→ 置 0，成本统计不计入
+    "zhipu-coding/glm-5.3": 0,
+    "zhipu-coding/glm-5.3-flash": 0,
     # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
     # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
     "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
@@ -411,6 +419,9 @@ MODEL_CONTEXT_WINDOW = {
     "zhipu/glm-5.3-flash": 1_000_000,
     "zhipu/glm-5.2": 1_000_000,
     "zhipu/glm-4.6": 200_000,
+    # 智谱 Coding Plan：同底模，窗口沿用后付费口
+    "zhipu-coding/glm-5.3": 1_000_000,
+    "zhipu-coding/glm-5.3-flash": 1_000_000,
     # --- Kimi Code 直连（GET /coding/v1/models → context_length，权威）---
     "kimicode/k3": 1_048_576,
     "kimicode/kimi-for-coding": 262_144,
@@ -665,6 +676,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("boundlessai", "BoundlessAI"),
     ("kimicode", "Kimi Code"),
     ("zhipu", "智谱 GLM（BigModel 直连）"),
+    ("zhipu-coding", "智谱 GLM Coding Plan（套餐）"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -715,6 +727,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "bailianplan"
     if mid.startswith("kimicode/"):
         return "kimicode"
+    if mid.startswith("zhipu-coding/"):
+        return "zhipu-coding"
     if mid.startswith("zhipu/"):
         return "zhipu"
     return "other"
