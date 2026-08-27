@@ -30,6 +30,7 @@ try:
     _DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
     _BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
     _KIMICODE_API_KEY = getattr(_config, "KIMICODE_API_KEY", os.getenv("KIMICODE_API_KEY", ""))
+    _ZHIPU_API_KEY = getattr(_config, "ZHIPU_API_KEY", os.getenv("ZHIPU_API_KEY", ""))
 except ImportError:
     _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
     _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
@@ -38,12 +39,17 @@ except ImportError:
     _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
     _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
     _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")
+    _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 # 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
 # key 为 sk-sp-* 席位密钥，按 Credits 计费。可用 BAILIANPLAN_API_BASE 环境变量覆盖。
 BAILIANPLAN_API_BASE = (os.getenv("BAILIANPLAN_API_BASE") or "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
 KIMICODE_API_BASE = (os.getenv("KIMICODE_API_BASE") or "https://api.kimi.com/coding/v1").strip().rstrip("/")
+# 智谱 BigModel 开放平台：OpenAI 兼容口，plain ``Authorization: Bearer <API_KEY>``（无需 JWT 交换）。
+# 走 openai/<model> + api_base 改写（同 kimicode / bailianplan）：litellm 静态表未覆盖 glm/ 前缀下的
+# glm-4.6 / glm-5.x，直接发 zhipu/glm-5.3 会被判成未知 provider。可用 ZHIPU_API_BASE 覆盖。
+ZHIPU_API_BASE = (os.getenv("ZHIPU_API_BASE") or "https://open.bigmodel.cn/api/paas/v4").strip().rstrip("/")
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -53,6 +59,8 @@ BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
 DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-v4-flash"
 # 百炼订阅：用白名单里的 flash 档做小快辅助
 BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
+# 智谱 BigModel：GLM-5.3-Flash 为该家最便宜的低延迟档（约旗舰十分之一价），与主模型同 key
+ZHIPU_AUXILIARY_MODEL = "zhipu/glm-5.3-flash"
 # read_image 工具的视觉旁路模型：非视觉主模型看不到图时，让它调这个视觉模型「代看」。
 # 恒定走 DashScope qwen-vl（后台 DASHSCOPE_API_KEY，与主模型供应商 / BYOK 无关），
 # 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
@@ -132,6 +140,8 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _BAILIANPLAN_API_KEY or ""
     if mid.startswith("kimicode/"):
         return _KIMICODE_API_KEY or ""
+    if mid.startswith("zhipu/"):
+        return _ZHIPU_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
@@ -169,6 +179,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "bailianplan"
     if mid.startswith("kimicode/"):
         return "kimicode"
+    if mid.startswith("zhipu/"):
+        return "zhipu"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -194,6 +206,9 @@ def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
             "api_base": KIMICODE_API_BASE,
             "extra_headers": {"User-Agent": "claude-code/2.1.175"},
         })
+    if mid.startswith("zhipu/"):
+        litellm_model = "openai/" + mid[len("zhipu/") :]
+        return (litellm_model, {"api_key": api_key, "api_base": ZHIPU_API_BASE})
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
         return (
@@ -227,6 +242,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return DEEPSEEK_AUXILIARY_MODEL
         if provider == "bailianplan":
             return BAILIANPLAN_AUXILIARY_MODEL
+        if provider == "zhipu":
+            return ZHIPU_AUXILIARY_MODEL
         return _WEB_READ_OPENROUTER_MODEL
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -240,6 +257,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return DEEPSEEK_AUXILIARY_MODEL
         if provider == "bailianplan":
             return BAILIANPLAN_AUXILIARY_MODEL
+        if provider == "zhipu":
+            return ZHIPU_AUXILIARY_MODEL
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -253,6 +272,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return DEEPSEEK_AUXILIARY_MODEL
     if provider == "bailianplan":
         return BAILIANPLAN_AUXILIARY_MODEL
+    if provider == "zhipu":
+        return ZHIPU_AUXILIARY_MODEL
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -286,6 +307,7 @@ _PROVIDER_TEST_MODEL = {
     "deepseek": "deepseek/deepseek-v4-flash",
     "bailianplan": "bailianplan/qwen3.6-flash",
     "kimicode": "kimicode/kimi-for-coding",
+    "zhipu": "zhipu/glm-5.3-flash",
 }
 
 
@@ -330,6 +352,8 @@ __all__ = [
     "MINIMAX_AUXILIARY_MODEL",
     "QWEN_AUXILIARY_MODEL",
     "QWEN_VISION_MODEL",
+    "ZHIPU_API_BASE",
+    "ZHIPU_AUXILIARY_MODEL",
     "auxiliary_task_litellm_bundle",
     "get_auxiliary_model_id",
     "get_litellm_api_key",
@@ -341,6 +365,13 @@ __all__ = [
 
 # gpt-5*/o 系 + kimi k3 系（coding API 同样 "only 1 is allowed"）温度锁死
 _TEMPERATURE_LOCKED = re.compile(r"^(gpt-5|o\d($|[-.])|k3($|[-.]))")
+# GLM 系：智谱 BigModel 的 temperature 取值区间是**开区间** (0, 1)，0 不可取
+# （官方 OpenAI 兼容文档："do_sample = False（temperature = 0）在 OpenAI 调用中不适用"）。
+# 辅助任务大多裸传 0 求确定性，落到 zhipu/glm-* 上会踩边界，统一抬到 _MIN_POSITIVE_TEMPERATURE。
+# 注意此处只拿得到改写后的 litellm model（``openai/glm-5.3-flash``），前缀已被剥掉，
+# 所以按模型名匹配；顺带命中 openrouter/boundless 上的 GLM——它们接受 0，抬到 0.01 行为等价。
+_TEMPERATURE_ZERO_REJECTED = re.compile(r"^glm[-.]")
+_MIN_POSITIVE_TEMPERATURE = 0.01
 
 
 def temperature_kwargs(litellm_model: str, temperature: float) -> dict:
@@ -348,9 +379,16 @@ def temperature_kwargs(litellm_model: str, temperature: float) -> dict:
 
     OpenAI reasoning 系（gpt-5* / o1 / o3 / o4…）温度锁 1，显式传 temperature 会
     400（"only 1 is allowed"）——这类模型返回空 dict，其余返回 {"temperature": t}。
+    GLM 系不接受 temperature=0（区间开），抬到 0.01。
     主对话路径从不传温度所以无此雷；所有裸传 temperature 的辅助 completion 一律
     经此出口（2026-07-23 生产 400 后全量清扫）。"""
     name = str(litellm_model or "").split("/")[-1].lower()
     if _TEMPERATURE_LOCKED.match(name):
         return {}
-    return {"temperature": temperature}
+    t = temperature
+    try:
+        if float(t) <= 0 and _TEMPERATURE_ZERO_REJECTED.match(name):
+            t = _MIN_POSITIVE_TEMPERATURE
+    except (TypeError, ValueError):
+        pass  # 非数值：保持原样透传，交由 litellm / 上游报错，行为与改动前一致
+    return {"temperature": t}

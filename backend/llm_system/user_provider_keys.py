@@ -2,7 +2,7 @@
 每用户自配的第三方供应商 API key 仓库（BYOK）。
 
 存储：Redis（db=7，user 库）key ``user_provider_keys:{user_id}`` → JSON ``{provider: api_key}``。
-provider 为路由首段（``openrouter`` / ``minimax`` / ``dashscope`` / ``deepseek`` / ``kimicode`` …），
+provider 为路由首段（``openrouter`` / ``minimax`` / ``dashscope`` / ``deepseek`` / ``kimicode`` / ``zhipu`` …），
 与 model_id 的 market 前缀一致。
 
 安全说明：当前**明文**存储（与历史 allowlist 一致）。后续可平滑迁移为「服务器主密钥 AES-GCM 加密落库、

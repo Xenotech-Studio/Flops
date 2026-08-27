@@ -356,6 +356,7 @@ def stream_extra_kwargs_for_usage(logical_model_id: str) -> dict:
         or mid.startswith("minimax/")
         or mid.startswith("deepseek/")  # DeepSeek 官方 OpenAI 兼容：须 include_usage 末包才带 usage（含 prompt_cache_hit/miss_tokens）
         or mid.startswith("kimicode/")  # Kimi Code（api.kimi.com/coding，走 openai/ + 自定义 base）：同 OpenAI 兼容，不传则流式无 usage
+        or mid.startswith("zhipu/")  # 智谱 BigModel（open.bigmodel.cn/api/paas/v4，走 openai/ + 自定义 base）：同上
     ):
         # OpenAI 兼容流式：末包（或独立 usage chunk）带上 usage。
         # 若不传，主对话步常为 None，仅工具内 report_llm_usage 的「小模型」有计数，by_model 会偏成 turbo 等辅模型。
