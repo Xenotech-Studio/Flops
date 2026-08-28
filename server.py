@@ -14531,6 +14531,80 @@ async def submit_conversation_access_decision(
     return {"ok": True, "status": areq["status"], "request_id": request_id}
 
 
+@app.post("/api/conversations/{conversation_id}/subagent_view")
+async def get_subagent_conversation_view(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """客户端「点开 subagent 卡片查看子对话」的数据接口：复用 _flops_read_conversation_or_authorize
+    的读取/授权语义（与 subagent_get_session 工具同一条路径），供弹窗展示子对话标题/状态/最近消息。
+
+    conversation_id 路径 = 发起方(父/当前查看)对话；body.target = 要看的子对话(flops child)id。
+    加密自有 child 的 K_conv 从父 meta 的加密镜像 map 解出——依赖 ambient K_conv == 父 K_conv，
+    故客户端把**父对话 K_conv** 经 transport.pub 包成 k_conv_wire 上送（同 /access/decision 的做法），
+    服务端 unwrap 后临时 set 进 contextvar，读完即清（零知识：不持久持钥）。
+
+    resume_no_new_request=True：被动查看不挂起任何 run、不新建授权请求/弹窗；无可用钥时只回
+    needs_authorization 让弹窗展示「需在对话中授权」——真正的授权仍走对话内工具挂起流程。
+    """
+    target = str(request.get("target") or request.get("target_conversation_id") or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="target 必填")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    if not redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"):
+        raise HTTPException(status_code=404, detail="发起方对话不存在或不属于你")
+    limit = max(1, min(int(request.get("limit") or 20), 100))
+    kconv_wire = str(request.get("k_conv_wire") or "").strip() or None
+
+    _tok = None
+    if kconv_wire:
+        try:
+            import base64 as _b64v
+            from data_crypto.transport import decrypt_with_transport_priv as _dtpv
+            from conversation_system.crypto_context import set_active_kconv as _sak
+            _parent_kconv = _dtpv(_b64v.b64decode(kconv_wire))
+            _tok = _sak(bytes(_parent_kconv))
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"k_conv_wire 解包失败: {e}")
+    try:
+        rec = get_subagent_session(redis_client_user, user_id, target)
+        res = await _flops_read_conversation_or_authorize(
+            user_id=user_id, requester_conversation_id=conversation_id,
+            target=target, limit=limit,
+            reason="客户端查看子对话内容",
+            resume_no_new_request=True,
+        )
+    finally:
+        if _tok is not None:
+            try:
+                from conversation_system.crypto_context import clear_active_kconv as _cak
+                _cak(_tok)
+            except Exception:
+                pass
+    if not isinstance(res, dict):
+        raise HTTPException(status_code=500, detail="读取子对话失败")
+    res.setdefault("session_id", target)
+    # 无可用钥：resume_no_new_request 下回 authorization_expired（专为续起设计的信号）——对被动查看
+    # 统一归一为 needs_authorization，弹窗据此显示锁定态，不暴露 expired 语义。
+    if not res.get("success") and res.get("status") == "authorization_expired":
+        res = {
+            "success": True, "status": "needs_authorization",
+            "session_id": target, "target_conversation_id": target,
+            "note": "该加密子对话当前无可用密钥；需在对话中向其发起访问、由你授权后才能查看。",
+        }
+    # 叠加登记表富元数据（运行态 / track / 标题兜底），供弹窗即使锁定也能显示状态。
+    if rec is not None and rec.get("kind") == "flops":
+        res.setdefault("subagent_status", rec.get("status"))
+        res.setdefault("track", rec.get("track"))
+        if not res.get("title"):
+            res["title"] = rec.get("title") or ""
+        res.setdefault("prompt_preview", rec.get("prompt_preview"))
+        res.setdefault("is_running", rec.get("status") in ("spawned", "running", "awaiting_input"))
+    return res
+
+
 @app.get("/api/conversations/{conversation_id}/access/titles_request_targets")
 async def get_conversation_titles_request_targets(
     conversation_id: str,

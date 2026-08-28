@@ -45,7 +45,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.virtualMessageListRef === next.virtualMessageListRef &&
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
     prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
-    prev.onShowMessageDetails === next.onShowMessageDetails
+    prev.onShowMessageDetails === next.onShowMessageDetails &&
+    prev.onOpenSubagentView === next.onOpenSubagentView
   );
 }
 
@@ -89,6 +90,7 @@ function ChatMessagesThreadInner({
   onEditComposerBridgeReady,
   onEditComposerBridgeClear,
   onShowMessageDetails,
+  onOpenSubagentView,
 }) {
   const canContinueAgentTail =
     messages.length > 0 && messages[messages.length - 1]?.role === 'assistant';
@@ -206,6 +208,7 @@ function ChatMessagesThreadInner({
           submittingAuthorizationId={submittingAuthorizationId}
           onActivateCowriterFromDoc={cowriterFromDoc}
           onFocusCoplannerTask={onFocusCoplannerTask}
+          onOpenSubagentView={onOpenSubagentView}
         />
       );
     }
