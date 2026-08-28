@@ -108,6 +108,7 @@ import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import { modelSupportsVision } from '../utils/models.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
+import SubagentViewModal from '../components/SubagentViewModal.jsx';
 import MessageDetailsModal from '../components/MessageDetailsModal.jsx';
 import ConversationDiagModal from '../components/ConversationDiagModal';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
@@ -821,6 +822,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
   /** 消息详情弹窗：null 关闭；右键「显示消息详情」时置为该本地消息对象（含 llmCalls） */
   const [messageDetailsTarget, setMessageDetailsTarget] = useState(null);
+  /** 查看子 agent 子对话弹窗：由工具卡的「点开查看子对话内容」触发 */
+  const [subagentViewOpen, setSubagentViewOpen] = useState(false);
+  const [subagentViewTarget, setSubagentViewTarget] = useState(null);
+  const [subagentViewTitle, setSubagentViewTitle] = useState('');
+  const handleOpenSubagentView = useCallback(({ sessionId, title } = {}) => {
+    if (!sessionId) return;
+    setSubagentViewTarget(sessionId);
+    setSubagentViewTitle(title || '');
+    setSubagentViewOpen(true);
+  }, []);
+  /**
+   * 为指定对话（此处传父/当前对话 id）生成 k_conv_wire：取本机缓存的该对话 K_conv，
+   * 用 transport.pub 包成 wire（与改名 / 续聊 / access decision 完全同一套原语）。
+   * 明文对话无 K_conv → 返回 null（子对话若加密会回 needs_authorization）。
+   */
+  const makeKConvWire = useCallback(async (convId) => {
+    const id = String(convId || '').trim();
+    if (!id) return null;
+    const kc = getCachedKConv(id);
+    if (!kc) return null;
+    const pub = await getTransportPubkey();
+    return wrapKConvForWire(kc, pub);
+  }, []);
   const handleShowMessageDetails = useCallback((msg) => {
     if (msg) setMessageDetailsTarget(msg);
   }, []);
@@ -7153,6 +7177,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         onClose={() => setMessageDetailsTarget(null)}
         message={messageDetailsTarget}
       />
+      <SubagentViewModal
+        open={subagentViewOpen}
+        onClose={() => setSubagentViewOpen(false)}
+        parentConversationId={conversationId}
+        targetSessionId={subagentViewTarget}
+        title={subagentViewTitle}
+        getAuthHeaders={getAuthHeaders}
+        makeKConvWire={makeKConvWire}
+      />
       <ConversationDiagModal
         open={diagModalOpen}
         onClose={() => setDiagModalOpen(false)}
@@ -7565,6 +7598,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     onEditComposerBridgeReady={onEditComposerBridgeReady}
                     onEditComposerBridgeClear={onEditComposerBridgeClear}
                     onShowMessageDetails={handleShowMessageDetails}
+                    onOpenSubagentView={handleOpenSubagentView}
                   />
                   {reloadPending ? (
                     <div className="chat-reload-pending-banner" aria-live="polite">
