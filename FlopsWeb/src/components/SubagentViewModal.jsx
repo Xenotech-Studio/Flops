@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MarkdownContent } from '../flops-chat-ui';
+import { AgentToolBlocks } from '../flops-chat-ui';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import './SubagentViewModal.css';
 
@@ -22,10 +22,6 @@ function deriveStatusBadge(data) {
   // 未知/未运行：给一个中性完成态
   if (s) return { label: '已完成', cls: 'subagent-view-status-badge--done', dot: false };
   return null;
-}
-
-function roleLabel(role) {
-  return role === 'user' ? '用户' : '子 agent';
 }
 
 /**
@@ -194,18 +190,26 @@ export default function SubagentViewModal({
               {messages.length === 0 ? (
                 <div className="subagent-view-state">暂无消息。</div>
               ) : (
-                <div className="subagent-view-msg-list">
+                // 复用工具卡展开态的呈现：每条消息装进 .cursor-agent-reply 容器 + 回答/提问 label，
+                // 内容走与卡片同一个 AgentToolBlocks（.agent-subblock-text + MarkdownContent），视觉一致。
+                <div className="subagent-view-thread cursor-agent-card-body">
                   {messages.map((m, idx) => {
                     const role = m && m.role === 'user' ? 'user' : 'assistant';
                     const content = m && typeof m.content === 'string' ? m.content : '';
                     return (
                       <div
                         key={`sav-msg-${idx}`}
-                        className={`subagent-view-msg subagent-view-msg--${role}`}
+                        className={`subagent-view-turn subagent-view-turn--${role} cursor-agent-reply`}
                       >
-                        <div className="subagent-view-msg-role">{roleLabel(role)}</div>
-                        <div className="subagent-view-msg-content">
-                          <MarkdownContent text={content} deferredMarkdown={false} />
+                        <span className="cursor-agent-reply-label">
+                          {role === 'user' ? '提问' : '回答'}
+                        </span>
+                        <div className="cursor-agent-reply-body">
+                          <AgentToolBlocks
+                            blocks={[{ type: 'text', content }]}
+                            conversationId={parentConversationId}
+                            cardKeyPrefix={`sav-${idx}`}
+                          />
                         </div>
                       </div>
                     );
