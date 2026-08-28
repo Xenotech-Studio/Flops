@@ -1476,6 +1476,25 @@ async def _execute_via_executor(
     # flops 型是云端对话子 agent，不需要执行端/设备在线，必须在 resume bypass、设备选择、
     # online/capability 校验之前就分流掉；track 是 subagent_start 的必填参数，就近校验。
     if function_name in SUBAGENT_TOOL_NAMES:
+        # subagent_continue 缺省 track 时，沿用该会话开始时选的 track：异步启动(notify/none)的子 agent
+        # 续接也异步、不阻塞本轮。否则续接一律同步（translate 不带 background → 执行端阻塞返回），
+        # 一轮多分钟的 Claude Code 会把整条对话卡住——正是本次现象。显式传 track 以显式为准；
+        # 只在缺省时回填，且只回填注册表里存过的合法值。
+        if (
+            function_name == "subagent_continue"
+            and isinstance(arguments, dict)
+            and not str(arguments.get("track") or "").strip()
+            and redis_client_user is not None
+        ):
+            try:
+                _cont_sid = str(arguments.get("session_id") or "").strip()
+                if _cont_sid:
+                    _prev_rec = get_subagent_session(redis_client_user, user_id, _cont_sid)
+                    _prev_track = str((_prev_rec or {}).get("track") or "").strip()
+                    if _prev_track in ("sync", "notify", "none"):
+                        arguments["track"] = _prev_track
+            except Exception:
+                pass
         _track_err = validate_subagent_track(function_name, arguments)
         if _track_err is not None:
             return {"success": False, "error": _track_err, "tool_name": function_name}
@@ -1873,7 +1892,9 @@ async def _execute_via_executor(
                         redis_client_user, user_id, _sa_sid,
                         {
                             "kind": _subagent_agent_type(args),
-                            "track": _sa_track,
+                            # 空 track 不回写（None 被 upsert 过滤）：避免同步续接把 start 存的 notify 清成 ""，
+                            # 否则后续续接的 track 继承会读到空、退回同步——历史躺尸对话正是这样被连锁清空的。
+                            "track": (_sa_track or None),
                             "spawner_conversation_id": conversation_id,
                             "device_id": active_device_id,
                             # 异步在飞=running；否则（同步/旧执行端同步返回）到这里已结束=done

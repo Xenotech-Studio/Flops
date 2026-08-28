@@ -384,12 +384,13 @@ LOCAL_EXECUTOR_TOOLS = [
         "type": "function",
         "function": {
             "name": "subagent_continue",
-            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**无钥的加密对话** → 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。",
+            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track（执行模式，同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。**不传则沿用该会话开始时选的 track**——即异步(notify)启动的子 agent 续接默认也异步、不会把本轮对话卡住。想让某次续接改成阻塞等结果就显式传 sync。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**无钥的加密对话** → 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "flops"], "description": "与被续接会话相同的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id；flops 型可为任意 Flops 对话 id）。"},
+                    "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "可选。本次续接的执行模式：sync=阻塞等结果（仅 claude/cursor）；notify=异步、完成通知本对话；none=异步、不追踪。不传则沿用该会话开始时选的 track（异步启动的续接默认也异步、不阻塞本轮）。"},
                     "prompt": {"type": "string", "description": "本轮追问/追加任务内容。"},
                     "reason": {"type": "string", "description": "可选，仅 flops 型向无钥加密对话发消息时用：会展示在授权弹窗里说明『agent 想向 XX 对话发消息用于 …』。"},
                     "image_urls": {"type": "array", "items": {"type": "string"}, "description": "可选，仅 flops 型有效。本轮追加给子 agent 看的图片 COS HTTPS 直链数组（最多 4 张），用法同 subagent_start。claude/cursor 型忽略。"},
