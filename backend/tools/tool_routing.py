@@ -65,9 +65,10 @@ def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]
     """校验 subagent_start 的 track（必填、按 kind 约束取值）。
 
     返回 None = 通过；返回字符串 = 拒绝原因（供上层包成 refusal）。
-    仅 subagent_start 需要 track；continue/find/get/stop 不涉及。
+    subagent_start 的 track 必填；subagent_continue 的 track 选填（缺省沿用会话原 track，
+    见 server 侧回填），传了则同样按 kind 约束校验取值；find/get/stop 不涉及。
     """
-    if function_name != "subagent_start":
+    if function_name not in ("subagent_start", "subagent_continue"):
         return None
     kind = _subagent_agent_type(arguments)
     spec = SUBAGENT_TYPES.get(kind)
@@ -75,6 +76,8 @@ def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]
         return None  # 未知类型交由 translate/分流层处理，不在此报 track 错
     track = _subagent_track(arguments)
     if not track:
+        if function_name == "subagent_continue":
+            return None  # 续接缺省合法：server 侧按会话原 track 回填
         return "参数 track 必填（无默认）：sync=阻塞等结果、notify=异步完成后通知、none=异步不追踪。请显式选一个。"
     if track not in SUBAGENT_TRACKS:
         return f"track 取值非法：{track!r}。只能是 sync / notify / none。"
