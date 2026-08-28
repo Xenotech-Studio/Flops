@@ -14605,6 +14605,80 @@ async def get_subagent_conversation_view(
     return res
 
 
+@app.post("/api/conversations/{conversation_id}/executor_subagent_view")
+async def get_executor_subagent_view(
+    conversation_id: str,
+    request: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """查看 claude/cursor 型 CLI subagent 会话内容：把 subagent_get_session 转发到执行端，返回其
+    agent_blocks（与主对话流里子 agent 卡同构，可直接喂 CursorAgentCard）。
+
+    claude/cursor 会话存在**执行端本地**(~/.claude/projects/.../<session_id>.jsonl)、非服务端 flops
+    对话，故走执行端 get_session（不经 subagent_view，无加密/parent wire 需求）。也让**后台**(track=
+    notify/none)跑完的 CLI subagent 事后可查看：执行端按需读 transcript 重建完整 agent_blocks。
+    """
+    session_id = str(request.get("session_id") or "").strip()
+    agent_type = str(request.get("agent_type") or "").strip().lower()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id 必填")
+    if agent_type not in ("claude", "cursor"):
+        raise HTTPException(status_code=400, detail="agent_type 须为 claude 或 cursor")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    # device_id：优先 body；否则从 subagent 会话注册表取该会话所在执行端。
+    device_id = str(request.get("device_id") or "").strip()
+    if not device_id:
+        try:
+            _rec = get_subagent_session(redis_client_user, user_id, session_id) or {}
+            device_id = str(_rec.get("device_id") or "").strip()
+        except Exception:
+            device_id = ""
+    if not device_id:
+        raise HTTPException(status_code=400, detail="无法确定会话所在执行端(device_id)，请指定 device_id")
+    resolved = _resolve_executor_id(user_id, device_id)
+    if not resolved.get("ok"):
+        raise HTTPException(status_code=400, detail=f"执行端 '{device_id}' 未注册或选择器不明确")
+    active_device_id = str(resolved.get("device_id") or "").strip()
+    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    if not redis_client_user.exists(executor_key):
+        raise HTTPException(status_code=400, detail=f"执行端 {active_device_id} 离线")
+    try:
+        executor_data = json.loads(redis_client_user.get(executor_key))
+    except Exception:
+        executor_data = {}
+    if not _executor_online_state(executor_data).get("online"):
+        raise HTTPException(status_code=400, detail=f"执行端 {active_device_id} 离线")
+    _caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    _need_cap = (SUBAGENT_TYPES.get(agent_type) or {}).get("capability")
+    if _need_cap and _need_cap not in (_caps or []):
+        raise HTTPException(status_code=400, detail=f"执行端缺能力 {_need_cap}")
+    # 组 get_session 参数：mode=full 取完整 agent_blocks（弹窗要看整段对话）。
+    _get_args = {"agent_type": agent_type, "session_id": session_id, "mode": "full"}
+    _cwd = str(request.get("cwd") or "").strip()
+    if _cwd:
+        _get_args["cwd"] = _cwd
+    exec_tool, exec_args = _subagent_translate_to_executor("subagent_get_session", _get_args)
+    if not exec_tool:
+        raise HTTPException(status_code=400, detail="无法把 get_session 翻译成执行端工具")
+    result = await _send_run_tool_and_wait_stream(
+        user_id=user_id,
+        device_id=active_device_id,
+        task_id=uuid.uuid4().hex,
+        tool_name=exec_tool,
+        arguments=exec_args,
+        stream_sink=None,
+        timeout_seconds=60.0,
+        conversation_id=conversation_id,
+    )
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=502, detail="执行端返回异常")
+    result.setdefault("agent_type", agent_type)
+    result.setdefault("session_id", session_id)
+    result.setdefault("device_id", active_device_id)
+    return result
+
+
 @app.get("/api/conversations/{conversation_id}/access/titles_request_targets")
 async def get_conversation_titles_request_targets(
     conversation_id: str,
