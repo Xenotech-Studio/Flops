@@ -44,6 +44,31 @@ function buildSubagentBlock(data, sessionId) {
 }
 
 /**
+ * claude / cursor 执行端子对话：executor get_session 结果已经带 agent_blocks，
+ * 直接塞进 result 交给工具卡，无需 message→block 转换。
+ * arguments.agent_type 必须是真实类型（claude/cursor），卡片才会显示 Claude Code / Cursor 标签。
+ */
+function buildExecutorSubagentBlock(data, sessionId, agentType) {
+  const result = {
+    session_id: sessionId,
+    agent_blocks: Array.isArray(data?.agent_blocks) ? data.agent_blocks : [],
+  };
+  if (data && typeof data.model === 'string' && data.model) result.model = data.model;
+  return {
+    type: 'tool',
+    tool_name: 'subagent_start',
+    index: 0,
+    status: data && data.running ? 'running' : 'completed',
+    arguments: JSON.stringify({
+      agent_type: agentType,
+      prompt: String((data && data.prompt_preview) || ''),
+      session_id: sessionId,
+    }),
+    result,
+  };
+}
+
+/**
  * 查看子 agent 子对话弹窗。弹窗本身退化为纯容器（遮罩 + 关闭按钮），内容本体是复用的工具卡。
  * @param {object} props
  * @param {boolean} props.open
@@ -58,6 +83,9 @@ export default function SubagentViewModal({
   onClose,
   parentConversationId,
   targetSessionId,
+  agentType = 'flops',
+  deviceId,
+  cwd,
   getAuthHeaders,
   makeKConvWire,
 }) {
@@ -65,11 +93,52 @@ export default function SubagentViewModal({
   const [error, setError] = useState('');
   const [data, setData] = useState(null);
 
+  const isExecutor = agentType === 'claude' || agentType === 'cursor';
+
   const fetchView = useCallback(async () => {
     if (!parentConversationId || !targetSessionId) return;
     setLoading(true);
     setError('');
     try {
+      const baseHeaders = withClientInstanceHeader({
+        ...(typeof getAuthHeaders === 'function' ? getAuthHeaders() : {}),
+        'Content-Type': 'application/json',
+      });
+      if (isExecutor) {
+        // claude / cursor：走执行端 get_session 端点，无需 k_conv_wire。
+        const res = await fetch(
+          `${API_BASE}/conversations/${encodeURIComponent(
+            parentConversationId,
+          )}/executor_subagent_view`,
+          {
+            method: 'POST',
+            headers: baseHeaders,
+            body: JSON.stringify({
+              session_id: targetSessionId,
+              agent_type: agentType,
+              device_id: deviceId || undefined,
+              cwd: cwd || undefined,
+            }),
+          },
+        );
+        let json = null;
+        try {
+          json = await res.json();
+        } catch {
+          json = null;
+        }
+        if (!res.ok) {
+          const detail = (json && (json.error || json.detail)) || '';
+          throw new Error(detail || `加载子对话失败 (${res.status})`);
+        }
+        if (!json || (json.ok === false && json.success !== true)) {
+          throw new Error((json && (json.error || json.detail)) || '加载子对话失败');
+        }
+        setData(json);
+        return;
+      }
+
+      // flops：原有行为（subagent_view + k_conv_wire）。
       const body = { target: targetSessionId, limit: 30 };
       if (typeof makeKConvWire === 'function') {
         try {
@@ -85,10 +154,7 @@ export default function SubagentViewModal({
         `${API_BASE}/conversations/${encodeURIComponent(parentConversationId)}/subagent_view`,
         {
           method: 'POST',
-          headers: withClientInstanceHeader({
-            ...(typeof getAuthHeaders === 'function' ? getAuthHeaders() : {}),
-            'Content-Type': 'application/json',
-          }),
+          headers: baseHeaders,
           body: JSON.stringify(body),
         },
       );
@@ -112,7 +178,16 @@ export default function SubagentViewModal({
     } finally {
       setLoading(false);
     }
-  }, [parentConversationId, targetSessionId, getAuthHeaders, makeKConvWire]);
+  }, [
+    parentConversationId,
+    targetSessionId,
+    agentType,
+    deviceId,
+    cwd,
+    isExecutor,
+    getAuthHeaders,
+    makeKConvWire,
+  ]);
 
   useEffect(() => {
     if (!open) {
@@ -134,10 +209,12 @@ export default function SubagentViewModal({
   }, [open, onClose]);
 
   const locked = data && data.status === 'needs_authorization';
-  const fakeBlock = useMemo(
-    () => (data && !locked ? buildSubagentBlock(data, targetSessionId) : null),
-    [data, locked, targetSessionId],
-  );
+  const fakeBlock = useMemo(() => {
+    if (!data || locked) return null;
+    return isExecutor
+      ? buildExecutorSubagentBlock(data, targetSessionId, agentType)
+      : buildSubagentBlock(data, targetSessionId);
+  }, [data, locked, isExecutor, agentType, targetSessionId]);
 
   if (!open) return null;
 

@@ -826,12 +826,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [subagentViewOpen, setSubagentViewOpen] = useState(false);
   const [subagentViewTarget, setSubagentViewTarget] = useState(null);
   const [subagentViewTitle, setSubagentViewTitle] = useState('');
-  const handleOpenSubagentView = useCallback(({ sessionId, title } = {}) => {
-    if (!sessionId) return;
-    setSubagentViewTarget(sessionId);
-    setSubagentViewTitle(title || '');
-    setSubagentViewOpen(true);
-  }, []);
+  const [subagentViewAgentType, setSubagentViewAgentType] = useState('flops');
+  const [subagentViewDeviceId, setSubagentViewDeviceId] = useState('');
+  const [subagentViewCwd, setSubagentViewCwd] = useState('');
+  const handleOpenSubagentView = useCallback(
+    ({ sessionId, title, agentType, deviceId, cwd } = {}) => {
+      if (!sessionId) return;
+      setSubagentViewTarget(sessionId);
+      setSubagentViewTitle(title || '');
+      setSubagentViewAgentType(agentType || 'flops');
+      setSubagentViewDeviceId(deviceId || '');
+      setSubagentViewCwd(cwd || '');
+      setSubagentViewOpen(true);
+    },
+    [],
+  );
   /**
    * 为指定对话（此处传父/当前对话 id）生成 k_conv_wire：取本机缓存的该对话 K_conv，
    * 用 transport.pub 包成 wire（与改名 / 续聊 / access decision 完全同一套原语）。
@@ -7183,6 +7192,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         parentConversationId={conversationId}
         targetSessionId={subagentViewTarget}
         title={subagentViewTitle}
+        agentType={subagentViewAgentType}
+        deviceId={subagentViewDeviceId}
+        cwd={subagentViewCwd}
         getAuthHeaders={getAuthHeaders}
         makeKConvWire={makeKConvWire}
       />
