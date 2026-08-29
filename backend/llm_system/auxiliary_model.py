@@ -131,6 +131,27 @@ def _route_segment(market_id: str) -> str:
     return m.split("/", 1)[0]
 
 
+# 同族 BYOK key 回落：仅智谱 BigModel 特有——同一账号的一把 key 在后付费口(``zhipu`` → /api/paas/v4)
+# 与 Coding Plan 套餐口(``zhipu-coding`` → /api/coding/paas/v4)两端点通用。用户只需配一把，兜底查询时
+# 在同族路由段内互相回落。这是「同一账号 key 双端点通用」的供应商特例，勿泛化成通用机制。
+_BYOK_SAME_FAMILY_FALLBACK: dict[str, tuple[str, ...]] = {
+    "zhipu": ("zhipu-coding",),
+    "zhipu-coding": ("zhipu",),
+}
+
+
+def _get_byok_key_with_family_fallback(user_id: str, route_seg: str) -> str:
+    """取用户在 ``route_seg`` 下自配的 BYOK key；未命中则按同族映射回落到别名路由段再查。"""
+    key = user_provider_keys.get_user_provider_key(user_id, route_seg) or ""
+    if key:
+        return key
+    for alt in _BYOK_SAME_FAMILY_FALLBACK.get(route_seg, ()):
+        alt_key = user_provider_keys.get_user_provider_key(user_id, alt) or ""
+        if alt_key:
+            return alt_key
+    return ""
+
+
 def _server_config_key_for_market(market_id: str) -> str:
     """后台服务器配置的供应商 key（官方套餐 / 旧 bare id / flops 资源节点走这里）。"""
     mid = (market_id or "").strip()
@@ -182,7 +203,8 @@ def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> st
     # 后台无此供应商 key：仅当是 bare id（owner is None）且调用方给了 BYOK 兜底身份时，
     # 用该用户自配 key（纯 BYOK 供应商的 admin 测试路径）。显式 flops_official 不在此兜底。
     if owner is None and (byok_fallback_user_id or "").strip():
-        byok = user_provider_keys.get_user_provider_key(byok_fallback_user_id.strip(), _route_segment(market))
+        # 同族回落：智谱后付费口(zhipu)未配 key 时复用同账号的 zhipu-coding key（反之亦然）
+        byok = _get_byok_key_with_family_fallback(byok_fallback_user_id.strip(), _route_segment(market))
         if byok:
             return byok
     return server_key
