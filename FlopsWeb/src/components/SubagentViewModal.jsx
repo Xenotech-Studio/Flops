@@ -8,6 +8,7 @@ import {
 } from '../flops-chat-ui';
 import { rawMessagesToLocal } from '../utils/messageTransform.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
+import ThinkingBlock from './ThinkingBlock.jsx';
 import './SubagentViewModal.css';
 
 const API_BASE = '/api';
@@ -296,6 +297,7 @@ export default function SubagentViewModal({
                 <ChatMessageList
                   messages={flopsMessages}
                   assistantLabel="Flops"
+                  renderThinkingBlock={(block) => <ThinkingBlock block={block} />}
                   conversationId={targetSessionId}
                   toolCardViewMode={{}}
                   setToolCardMode={() => {}}
