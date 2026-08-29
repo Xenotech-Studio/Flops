@@ -156,8 +156,16 @@ def _server_config_key_for_market(market_id: str) -> str:
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
-def get_litellm_api_key(model_id: str) -> str:
-    """按 owner 解析 API Key：``flops_official`` / 旧 bare id → 后台配置 key；``<user_id>`` → 该用户自配 BYOK key。"""
+def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> str:
+    """按 owner 解析 API Key：``flops_official`` / 旧 bare id → 后台配置 key；``<user_id>`` → 该用户自配 BYOK key。
+
+    ``byok_fallback_user_id``（仅 admin 能力测试等「带调用者身份」的场景传，主对话/辅助任务不传）：
+    当一个 **bare id**（无 owner）落到后台配置 key 却拿不到时——典型是纯 BYOK 供应商（如 zhipu-coding），
+    后台本就不配、也不该配它的 key——改用「该用户自配的 BYOK key」。
+    这样把「官方订阅目录 / 后台服务器 key」与「系统能否路由此供应商」两个概念解耦：纯 BYOK 供应商既不必
+    混进官方订阅列表，也不必在后台 config 兜底一把 key，就能被 admin 用自己的 key 在能力测试页测。
+    注意仅对 bare id 生效——显式 ``flops_official:`` 前缀照旧走后台 key（拿不到即拿不到，不 BYOK 兜底），
+    保持官方套餐测试路径不变。"""
     if not model_id or not str(model_id).strip():
         return _LITELLM_OPENROUTER_API_KEY or ""
     owner, market = split_owner(str(model_id).strip())
@@ -168,7 +176,16 @@ def get_litellm_api_key(model_id: str) -> str:
         # BYOK：用户自配 key（按路由首段取）
         return user_provider_keys.get_user_provider_key(owner, _route_segment(market)) or ""
     # flops_official 或旧 bare id → 后台配置 key
-    return _server_config_key_for_market(market)
+    server_key = _server_config_key_for_market(market)
+    if server_key:
+        return server_key
+    # 后台无此供应商 key：仅当是 bare id（owner is None）且调用方给了 BYOK 兜底身份时，
+    # 用该用户自配 key（纯 BYOK 供应商的 admin 测试路径）。显式 flops_official 不在此兜底。
+    if owner is None and (byok_fallback_user_id or "").strip():
+        byok = user_provider_keys.get_user_provider_key(byok_fallback_user_id.strip(), _route_segment(market))
+        if byok:
+            return byok
+    return server_key
 
 
 def get_provider_from_model(model_id: str) -> str:
@@ -199,13 +216,15 @@ def get_provider_from_model(model_id: str) -> str:
     return "other"
 
 
-def get_litellm_model_and_kwargs(model_id: str) -> tuple[str, dict]:
+def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = "") -> tuple[str, dict]:
     """(model_string, kwargs) 供 litellm.completion。先剥 owner 取 market 做 provider 改写，
-    api_key 由 owner 决定（官方/旧 → 后台 key；用户 → BYOK）。部分供应商需 api_base。"""
+    api_key 由 owner 决定（官方/旧 → 后台 key；用户 → BYOK）。部分供应商需 api_base。
+    ``byok_fallback_user_id`` 透传给 :func:`get_litellm_api_key`（bare id 无后台 key 时的 BYOK 兜底身份，
+    仅 admin 能力测试传）。"""
     if not model_id or not str(model_id).strip():
         return (model_id or "", {"api_key": _LITELLM_OPENROUTER_API_KEY or ""})
     owner, mid = split_owner(str(model_id).strip())
-    api_key = get_litellm_api_key(str(model_id).strip())
+    api_key = get_litellm_api_key(str(model_id).strip(), byok_fallback_user_id=byok_fallback_user_id)
     if mid.startswith("boundlessai/"):
         litellm_model = "openai/" + mid[len("boundlessai/") :]
         return (litellm_model, {"api_key": api_key, "api_base": BOUNDLESSAI_API_BASE})
