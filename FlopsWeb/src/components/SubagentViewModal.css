@@ -1,3 +1,5 @@
+/* 对齐软件既有弹窗设计语言（参照 ConversationInfoModal / MessageDetailsModal）：
+   遮罩 rgba(15,23,42,0.45)、实底卡片(bg/border/radius/shadow)、标题栏(标题+副标题+关闭×)、滚动内容区。 */
 .subagent-view-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -10,60 +12,69 @@
   overflow-y: auto;
 }
 
-/* 弹窗退化为纯容器：无边框/无背景，工具卡自身的边框即弹窗边框。 */
-.subagent-view-shell {
-  position: relative;
-  width: min(760px, 100%);
-  max-height: min(86vh, 860px);
+.subagent-view-modal {
+  width: min(720px, 100%);
+  max-height: min(85vh, 860px);
   display: flex;
   flex-direction: column;
-}
-
-/* 悬浮控件（刷新 / 关闭）：叠在卡片右上角外沿，不占卡片内的标题空间。 */
-.subagent-view-shell-controls {
-  position: absolute;
-  top: -34px;
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  z-index: 2;
-}
-
-.subagent-view-shell-body {
-  overflow-y: auto;
-  min-height: 0;
-  flex: 1;
-}
-
-/* 卡片宿主：沿用主对话流的 .tool-cards-wrap；这里只保证撑满宽度 */
-.subagent-view-card-host {
-  width: 100%;
-}
-
-/* flops 普通对话面板：给消息流一层实底背景（assistant 气泡本身无底色），与主对话区一致、避免铺在遮罩上 */
-.subagent-view-conv-panel {
-  width: 100%;
   background: var(--color-bg);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg, 12px);
-  padding: 12px 14px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18);
+  overflow: hidden;
+}
+
+.subagent-view-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.subagent-view-modal-header-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.subagent-view-modal-header h2 {
+  margin: 0;
+  font-size: var(--text-lg, 1.05rem);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--color-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-view-modal-subtitle {
+  margin-top: 4px;
+  font-size: var(--text-xs, 0.8rem);
+  color: var(--color-text-muted);
+}
+
+.subagent-view-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .subagent-view-refresh {
-  flex-shrink: 0;
   border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  padding: 4px 12px;
-  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm, 0.85rem);
+  padding: 4px 10px;
+  border-radius: var(--radius-md, 8px);
   cursor: pointer;
 }
 
 .subagent-view-refresh:hover:not(:disabled) {
   background: var(--color-bg-muted);
-  border-color: var(--color-text-subtle);
+  color: var(--color-text);
 }
 
 .subagent-view-refresh:disabled {
@@ -72,15 +83,14 @@
 }
 
 .subagent-view-modal-close {
-  flex-shrink: 0;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  font-size: 1.25rem;
+  border: none;
+  background: transparent;
+  font-size: 1.5rem;
   line-height: 1;
   color: var(--color-text-muted);
   cursor: pointer;
-  padding: 3px 10px;
-  border-radius: var(--radius-md);
+  padding: 4px 8px;
+  border-radius: var(--radius-md, 8px);
 }
 
 .subagent-view-modal-close:hover {
@@ -88,15 +98,20 @@
   color: var(--color-text);
 }
 
+.subagent-view-modal-body {
+  padding: 14px 16px 18px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 状态态：加载 / 错误 / 空 / 锁定 */
 .subagent-view-state {
   padding: 32px 16px;
   text-align: center;
-  font-size: var(--text-sm);
+  font-size: var(--text-sm, 0.85rem);
   color: var(--color-text-muted);
   line-height: 1.5;
-  background: var(--color-bg);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg, 12px);
 }
 
 .subagent-view-state--error {
@@ -104,13 +119,13 @@
 }
 
 .subagent-view-locked {
-  padding: 28px 20px;
+  padding: 24px 16px;
   text-align: center;
   border: 1px dashed var(--color-border);
-  border-radius: var(--radius-lg, 12px);
-  background: var(--color-bg);
+  border-radius: var(--radius-md, 8px);
+  background: var(--color-bg-muted);
   color: var(--color-text-muted);
-  font-size: var(--text-sm);
+  font-size: var(--text-sm, 0.85rem);
   line-height: 1.55;
 }
 
