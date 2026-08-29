@@ -2,7 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import { useAuthContext } from '../userSystem/app/index.js';
 import { normalizeUsageCurrencyMode } from '../constants/pricingDisplay.js';
 import {
+  COLOR_THEME_DARK,
+  COLOR_THEME_LIGHT,
+  COLOR_THEME_SYSTEM,
   applyColorThemeToDocument,
+  getSystemPrefersDark,
   normalizeColorThemeMode,
   readStoredColorThemeMode,
   resolveEffectiveTheme,
@@ -159,6 +163,27 @@ export function DisplaySettingsProvider({ children }) {
     },
     [token, getAuthHeaders],
   );
+
+  // Ctrl/Cmd+F1 快捷切换亮/暗（对齐 Desktop）。system 态按系统实际主题取反，不会切回 system。
+  // F1 浏览器默认是打开帮助，preventDefault 掉；只认带 Ctrl/Cmd 的组合，不与输入框冲突。
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'F1') {
+        e.preventDefault();
+        const next =
+          colorThemeMode === COLOR_THEME_SYSTEM
+            ? getSystemPrefersDark()
+              ? COLOR_THEME_LIGHT
+              : COLOR_THEME_DARK
+            : colorThemeMode === COLOR_THEME_LIGHT
+              ? COLOR_THEME_DARK
+              : COLOR_THEME_LIGHT;
+        setColorThemeMode(next);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [colorThemeMode, setColorThemeMode]);
 
   const setTtsAutoplay = useCallback(
     async (value) => {

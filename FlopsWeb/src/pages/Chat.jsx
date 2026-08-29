@@ -3982,6 +3982,154 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return () => el.removeEventListener('scroll', onScroll);
   }, [conversationId, loadingOlderMessages, messageWindowMeta, loadOlderMessages]);
 
+  /**
+   * 消息区键盘滚动（Web 行为——与 Desktop 需 Cmd/Ctrl 不同，按用户预期改为裸箭头）：
+   *   · 裸 ↑/↓        → 跳一段（100px）；Shift+↑/↓ 跳更远（400px）＝快速滚动
+   *   · 按住(repeat)  → 自适应心跳驱动的匀速连滚（Shift 更快），松箭头/失焦自动停
+   *   · 双击 ↓(350ms) → 直接到底（不要求修饰键）
+   * 焦点守卫：焦点在 input/textarea/contenteditable 时放行原生（光标移动/选区/slash 菜单方向键），不劫持。
+   * Cmd/Ctrl+箭头作为别名一并接管（macOS 上 Cmd+↑↓ 原生跳顶/底会被 preventDefault 接过来；
+   *   Ctrl+↑↓ 被系统 Mission Control 拦截、接不到属正常）。
+   * 暂停/恢复流式跟随不靠布尔：Web 是「近底才跟」的黏底模型（scrollThreadIfNearBottom，100px 阈值）——
+   * 往上滚离开底部→黏底判定失效→自动暂停；双击 ↓ 用 snapChatThreadToEnd 贴到虚拟列表真正末尾，
+   * 下一拍流式 near-bottom 成立→自然恢复跟随（用 scrollToEnd 而非裸 scrollTop，避免停在末行中间）。
+   */
+  useEffect(() => {
+    const DBL_TAP_MS = 350; // 两次单击 ↓ 触发「到底」的窗口
+    const JUMP_PX = 100; // 单击跳距
+    const JUMP_PX_FAST = 400; // Shift 单击跳距
+    const HOLD_V = 1080; // 连滚速度 px/秒
+    const HOLD_V_FAST = 3240; // Shift 连滚速度 px/秒
+    const FIRST_GRACE_MS = 250; // 收到首个 repeat 后撑到第二个 repeat 的宽限
+    const DEADLINE_MIN = 120; // 心跳超时下限
+    const DEADLINE_MAX = 500; // 心跳超时上限
+
+    let activeKey = null; // 当前方向键，null = 未滚
+    let raf = 0;
+    let lastRepeatTime = 0;
+    let stopDeadline = 0;
+    let lastFrameT = 0;
+    let acc = 0; // 亚像素累加，避免取整丢速
+    let lastDownTapTime = 0;
+    let shiftHeld = false;
+
+    const getEl = () => chatMessagesScrollRef.current;
+
+    const stop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      activeKey = null;
+      lastRepeatTime = 0;
+      lastFrameT = 0;
+      acc = 0;
+    };
+
+    const frame = (t) => {
+      if (!activeKey) {
+        raf = 0;
+        return;
+      }
+      if (Date.now() > stopDeadline) {
+        stop();
+        return;
+      }
+      const el = getEl();
+      if (!el) {
+        raf = 0;
+        return;
+      }
+      const dt = lastFrameT ? Math.min(50, t - lastFrameT) : 16;
+      lastFrameT = t;
+      const v = shiftHeld ? HOLD_V_FAST : HOLD_V;
+      acc += (activeKey === 'ArrowUp' ? -1 : 1) * v * (dt / 1000);
+      const whole = Math.trunc(acc);
+      if (whole !== 0) {
+        el.scrollBy({ top: whole, behavior: 'auto' });
+        acc -= whole;
+      }
+      raf = requestAnimationFrame(frame);
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Shift') {
+        shiftHeld = true;
+        return;
+      }
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      // 输入框焦点守卫：焦点在输入框/文本域/可编辑区 → 放行原生（光标/选区/slash 菜单方向键），不劫持
+      const t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      const el = getEl();
+      if (!el) return;
+      e.preventDefault();
+      shiftHeld = e.shiftKey;
+      const now = Date.now();
+
+      // 按住中的 repeat：驱动/维持连滚
+      if (e.repeat) {
+        const interval = lastRepeatTime ? now - lastRepeatTime : 0;
+        lastRepeatTime = now;
+        stopDeadline =
+          now +
+          (interval > 0
+            ? Math.min(DEADLINE_MAX, Math.max(DEADLINE_MIN, interval * 2.2))
+            : FIRST_GRACE_MS);
+        activeKey = e.key;
+        if (!raf) {
+          lastDownTapTime = 0; // 进入连滚 → 取消双击配对
+          lastFrameT = 0;
+          raf = requestAnimationFrame(frame);
+        }
+        return;
+      }
+
+      // 双击 ↓ → 到底
+      if (e.key === 'ArrowDown' && lastDownTapTime && now - lastDownTapTime < DBL_TAP_MS) {
+        lastDownTapTime = 0;
+        stop();
+        snapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
+        return;
+      }
+
+      activeKey = e.key;
+      if (e.key === 'ArrowDown') lastDownTapTime = now;
+
+      // 单击平滑跳；若此后键仍按住，repeat 自然接管为连滚
+      const dist = (e.shiftKey ? JUMP_PX_FAST : JUMP_PX) * (e.key === 'ArrowUp' ? -1 : 1);
+      el.scrollBy({ top: dist, behavior: 'smooth' });
+    };
+
+    const onKeyUp = (e) => {
+      if (e.key === 'Shift') {
+        shiftHeld = false;
+        return;
+      }
+      if (e.key === 'Meta' || e.key === 'Control') {
+        stop();
+        return;
+      }
+      // 非 macOS+Cmd 场景箭头 keyup 会正常触发 → 立即停
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        stop();
+        return;
+      }
+      if (!e.metaKey && !e.ctrlKey) stop();
+    };
+    const onBlur = () => stop();
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+      stop();
+    };
+  }, []);
+
   /** 首页新会话草稿：拉取可选逻辑 agent 列表 */
   useEffect(() => {
     if (!token || conversationId) return;
