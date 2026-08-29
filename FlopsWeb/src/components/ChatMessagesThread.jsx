@@ -113,6 +113,7 @@ function ChatMessagesThreadInner({
     compressAriaLabel = null,
     cowriterFromDoc = undefined,
     deferredMarkdownOverride,
+    onBlockContextMenu,
   ) => {
     if (block.type === 'text') {
       const deferredMd =
@@ -122,7 +123,12 @@ function ChatMessagesThreadInner({
             ? false
             : undefined;
       return (
-        <div key={`${keyPrefix}-text-${blockIdx}`} className="assistant-text-block">
+        <div
+          key={`${keyPrefix}-text-${blockIdx}`}
+          className="assistant-text-block"
+          onContextMenu={onBlockContextMenu}
+          data-llm-index={block.llm_index != null ? block.llm_index : undefined}
+        >
           <MarkdownContent
             text={block.content}
             showCopyButton={regenOpts?.showCopyButton ?? false}
@@ -149,7 +155,13 @@ function ChatMessagesThreadInner({
       );
     }
     if (block.type === 'thinking') {
-      return <ThinkingBlock key={`${keyPrefix}-thinking-${blockIdx}`} block={block} />;
+      return (
+        <ThinkingBlock
+          key={`${keyPrefix}-thinking-${blockIdx}`}
+          block={block}
+          onContextMenu={onBlockContextMenu}
+        />
+      );
     }
     if (block.type === 'task_event') {
       // 穿插进当前 turn 的后台任务事件：inline 灰条，与独立触发卡同款外观
