@@ -3903,7 +3903,11 @@ async def _spawn_flops_subagent(
         "created_at": now,
         "updated_at": now,
         "opened_tool_packages": [],
-        "model": (model or "").strip() or get_user_selected_model(user_id),
+        # 未显式传 model 时，继承**父对话正在用的模型**（get_conversation_model 读父 meta.model 并校验仍在
+        # 可切换列表内）而非用户级默认——默认模型可能欠费/失效，而父能正常工作就保证了子必然能用。
+        # get_conversation_model 内部在父模型缺失/失效时才回退 get_user_selected_model，边界安全。
+        "model": (model or "").strip()
+        or get_conversation_model(user_id, conversation_id=spawner_conversation_id),
         # 对等引用标记（仅用于回收信号定向）
         "subagent_kind": "flops",
         "subagent_track": track,
@@ -6828,7 +6832,8 @@ for _dom, _name, _adapter in [
 # 把其他 Flops 对话当作可访问/可委托候选。档 A（免授权）：自己 spawn 的加密子对话（父镜像 key）
 # 或自己的明文对话，直接读；档 B（需授权）：他人/无凭据加密对话 → 授权桥（工作包 3）。
 def _read_conversation_with_kconv(
-    user_id: str, conversation_id: str, kconv: Optional[bytes], *, limit: int = 20
+    user_id: str, conversation_id: str, kconv: Optional[bytes], *, limit: int = 20,
+    include_full_messages: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """读一个对话的尾部内容。kconv 非空 → 用它**显式**解密消息/标题；kconv 为空 → 明文对话直接读。
     这是「读外部对话」核心 helper，档 A 与档 B 共用。
@@ -6850,6 +6855,7 @@ def _read_conversation_with_kconv(
     lim = max(1, min(int(limit or 20), 100))
     tail = raw_messages[-lim:]
     out_msgs: List[Dict[str, Any]] = []
+    full_msgs: List[Dict[str, Any]] = []
     for m in tail:
         if not isinstance(m, dict):
             continue
@@ -6866,19 +6872,36 @@ def _read_conversation_with_kconv(
             "role": mm.get("role"),
             "content": _extract_text_from_message_content(mm.get("content") or "")[:4000],
         })
+        # 富消息投影（客户端「查看对话」弹窗用普通对话渲染器展示：需 tool_calls/tool_call_id 才能拼工具卡）：
+        # 保留原始 OpenAI 结构（content 原样，可能是 str 或多模态 list），tool_calls / tool_call_id 原样带出。
+        if include_full_messages:
+            _content = mm.get("content")
+            if isinstance(_content, str) and len(_content) > 20000:
+                _content = _content[:20000]
+            _fm: Dict[str, Any] = {"role": mm.get("role"), "content": _content}
+            if mm.get("tool_calls") is not None:
+                _fm["tool_calls"] = mm.get("tool_calls")
+            if mm.get("tool_call_id") is not None:
+                _fm["tool_call_id"] = mm.get("tool_call_id")
+            if isinstance(mm.get("metadata"), dict):
+                _fm["metadata"] = mm.get("metadata")
+            full_msgs.append(_fm)
     title = conv.get("title")
     if kconv is not None and conv.get("title_ciphertext"):
         try:
             title = _dec_field_ct(conv["title_ciphertext"], kconv)
         except Exception:
             pass
-    return {
+    result: Dict[str, Any] = {
         "conversation_id": conversation_id,
         "title": title,
         "message_count": len(raw_messages),
         "returned": len(out_msgs),
         "messages": out_msgs,
     }
+    if include_full_messages:
+        result["messages_full"] = full_msgs
+    return result
 
 
 # 批量标题解密授权（list_conversations 触发）相关常量
@@ -7035,6 +7058,7 @@ async def _u_list_conversations(arguments, ctx):
 async def _flops_read_conversation_or_authorize(
     *, user_id: str, requester_conversation_id: str, target: str,
     limit: int = 20, reason: str = "", resume_no_new_request: bool = False,
+    include_full_messages: bool = False,
 ) -> Dict[str, Any]:
     """读一个 Flops 对话内容，缺钥时走挂起授权桥。request_conversation_access 与
     subagent_get_session(flops) 共用这条读取/授权路径（S-align 期一收敛）：
@@ -7066,14 +7090,14 @@ async def _flops_read_conversation_or_authorize(
     encrypted = bool(tmeta.get("encrypted"))
     # 档 A-1：明文自有对话 → 服务器直接可读，免授权
     if not encrypted:
-        content = _read_conversation_with_kconv(user_id, target, None, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, None, limit=limit, include_full_messages=include_full_messages)
         if content is None:
             return {"success": False, "error": "读取目标对话失败"}
         return {"success": True, "grade": "A", "access": "plaintext_own", **content}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
     _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:
-        content = _read_conversation_with_kconv(user_id, target, _ck, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, _ck, limit=limit, include_full_messages=include_full_messages)
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
         return {"success": True, "grade": "A", "access": "own_subagent_child", **content}
@@ -7081,7 +7105,7 @@ async def _flops_read_conversation_or_authorize(
     # → 像自己 spawn 的 child 一样免授权直通。凭证读不动目标（已删/失效）→ 回落档 B 重新授权。
     _ak = _read_authorized_conversation_kconv(user_id, requester_conversation_id, target)
     if _ak:
-        content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit, include_full_messages=include_full_messages)
         if content is not None:
             return {"success": True, "grade": "A", "access": "authorized_persisted", **content}
     # 档 B：加密且非本对话可解 → 授权解密桥。
@@ -7095,7 +7119,7 @@ async def _flops_read_conversation_or_authorize(
     except Exception:
         _granted = None
     if _granted:
-        content = _read_conversation_with_kconv(user_id, target, _granted, limit=limit)
+        content = _read_conversation_with_kconv(user_id, target, _granted, limit=limit, include_full_messages=include_full_messages)
         if content is None:
             return {"success": False, "error": "读取目标对话失败（授权已到但读取失败）"}
         return {"success": True, "grade": "B", "access": "authorized_once", **content,
@@ -14575,6 +14599,7 @@ async def get_subagent_conversation_view(
             target=target, limit=limit,
             reason="客户端查看子对话内容",
             resume_no_new_request=True,
+            include_full_messages=True,  # 弹窗用普通对话渲染器展示，需 tool_calls/tool_call_id 拼工具卡
         )
     finally:
         if _tok is not None:
@@ -14673,6 +14698,12 @@ async def get_executor_subagent_view(
     )
     if not isinstance(result, dict):
         raise HTTPException(status_code=502, detail="执行端返回异常")
+    # 字段名归一：执行端 get_session(mode=full/range/grep) 把选中的块放在 "blocks"（原始 agent_blocks
+    # 已被 pop），而客户端卡片读 "agent_blocks"——不归一会导致卡片"暂无输出"。补一份别名。
+    if not isinstance(result.get("agent_blocks"), list):
+        _blocks = result.get("blocks")
+        if isinstance(_blocks, list):
+            result["agent_blocks"] = _blocks
     result.setdefault("agent_type", agent_type)
     result.setdefault("session_id", session_id)
     result.setdefault("device_id", active_device_id)
