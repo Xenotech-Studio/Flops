@@ -66,6 +66,9 @@ import {
   latestTaskJump,
   readCoplannerFocusWatermark,
   writeCoplannerFocusWatermark,
+  // Cocoder 代码引用 pill（Web W1）：点 [[ref:...]] pill → 只读片段预览
+  CocoderRefContext,
+  CocoderWorkspaceContext,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -92,6 +95,8 @@ import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import { askCardSignature } from '../components/VirtualMessageList.jsx';
+import LocalFilePreviewModal from '../flops-chat-ui/ToolBlock/LocalFilePreviewModal.jsx';
+import { getAccessToken } from '../userSystem/app/utils.js';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
@@ -7143,7 +7148,56 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     doFine();
   }, [contextCompressPlacement]);
 
+  // ── Cocoder 代码引用 pill（Web W1）──────────────────────────────────────────
+  // Web 暂无 Cocoder 工作区面板，点 agent 回复里的 [[ref:/abs/path:40-52:dev]] pill 降级为
+  // 「拉取该文件对应行片段 → 只读预览 modal」。openRef 经 CocoderRefContext 下发给 flops-chat-ui
+  // 的 CodeRefPill/CodeClipCard；CocoderWorkspaceContext 恒 false（无 pane 可跳），让工具卡
+  // （ReadFileCard 等）用自带内容走只读预览而非跳转。W2 挂 cocoder-ui-core 后可换成 cocoderReadFile。
+  const [cocoderRefPreview, setCocoderRefPreview] = useState(null); // { open, filename, text, startLine, rangeLabel } | null
+  const cocoderRefPreviewNonceRef = useRef(0);
+  const openCocoderRefPreview = useCallback(async ({ deviceId, path, lineStart, lineEnd } = {}) => {
+    const dev = String(deviceId || '').trim();
+    const p = String(path || '').trim();
+    if (!dev || !p) return;
+    const ls = Number.isFinite(lineStart) && lineStart > 0 ? Math.floor(lineStart) : 1;
+    const le = Number.isFinite(lineEnd) && lineEnd >= ls ? Math.floor(lineEnd) : ls;
+    const filename = p.split(/[/\\]/).pop() || p;
+    const rangeLabel = le > ls ? `${ls}-${le}` : `${ls}`;
+    const myNonce = ++cocoderRefPreviewNonceRef.current;
+    setCocoderRefPreview({ open: true, filename, text: '加载中…', startLine: ls, rangeLabel });
+    let snippet = '';
+    try {
+      const res = await fetch('/api/cocoder/read_file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAccessToken()}` },
+        body: JSON.stringify({ device_id: dev, path: p }),
+      });
+      const data = await res.json().catch(() => null);
+      const content = data && typeof data.content === 'string'
+        ? data.content
+        : data && typeof data.text === 'string'
+          ? data.text
+          : null;
+      if (!res.ok || (data && data.ok === false) || content == null) {
+        snippet = `无法读取该文件：${(data && data.error) || `HTTP ${res.status}`}`;
+      } else {
+        const lines = String(content).split('\n');
+        snippet = lines.slice(ls - 1, le).join('\n') || '（该行范围超出文件内容）';
+      }
+    } catch (e) {
+      snippet = `读取失败：${e && e.message ? e.message : '网络错误'}`;
+    }
+    // 期间用户又点了别的 pill / 关了窗：nonce 变了就不覆盖，避免旧结果串台。
+    setCocoderRefPreview((cur) =>
+      cur && cur.open && myNonce === cocoderRefPreviewNonceRef.current ? { ...cur, text: snippet } : cur,
+    );
+  }, []);
+  // Web 无 Cocoder pane：任何路径都「不在可跳转工作区内」，工具卡据此走只读预览。
+  const cocoderPathInWorkspace = useCallback(() => false, []);
+
   return (
+    <CocoderRefContext.Provider value={openCocoderRefPreview}>
+    <CocoderWorkspaceContext.Provider value={cocoderPathInWorkspace}>
     <div className="chat-container">
       <div
         className={`conversation-list-shell${
@@ -8161,5 +8215,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         </div>
       ) : null}
     </div>
+    <LocalFilePreviewModal
+      open={!!(cocoderRefPreview && cocoderRefPreview.open)}
+      onClose={() => setCocoderRefPreview(null)}
+      filename={cocoderRefPreview?.filename || ''}
+      kind="text"
+      text={cocoderRefPreview?.text || ''}
+      imageUrl=""
+      startLine={cocoderRefPreview?.startLine || 1}
+      rangeLabel={cocoderRefPreview?.rangeLabel || ''}
+    />
+    </CocoderWorkspaceContext.Provider>
+    </CocoderRefContext.Provider>
   );
 }
