@@ -13,7 +13,7 @@ const SHORT_THINKING_HIDE_SEC = 3;
 // 才算真正可藏的「短思考」；文本达到该长度的思考无论快慢都保留展示。
 const SHORT_THINKING_MIN_CHARS = 200;
 
-export default function ThinkingBlock({ block }) {
+export default function ThinkingBlock({ block, onContextMenu }) {
   const content = typeof block?.content === 'string' ? block.content : '';
   const closed = !!block?.closed;
   const { hideShortThinking } = useDisplaySettings();
@@ -86,7 +86,11 @@ export default function ThinkingBlock({ block }) {
       : 'Thinking';
 
   return (
-    <div className={`thinking-block ${open ? 'open' : 'closed'} ${closed ? 'done' : 'live'}`}>
+    <div
+      className={`thinking-block ${open ? 'open' : 'closed'} ${closed ? 'done' : 'live'}`}
+      onContextMenu={onContextMenu}
+      data-llm-index={block?.llm_index != null ? block.llm_index : undefined}
+    >
       <button
         type="button"
         className="thinking-block-toggle"

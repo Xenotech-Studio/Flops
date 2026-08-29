@@ -2565,7 +2565,7 @@ html[data-theme="dark"] .chat-messages .markdown-content pre code {
 
 /* 工具包开/关一行：与 FlopsDesktop 一致用 flops-chat-ui 结构，并保证在 .assistant-bubble 正文字色下仍为灰色阶 */
 .chat-messages .tool-package-nav-line {
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.3;
   color: #9ca3af;
 }
