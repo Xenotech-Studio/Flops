@@ -41,6 +41,15 @@
   width: 100%;
 }
 
+/* flops 普通对话面板：给消息流一层实底背景（assistant 气泡本身无底色），与主对话区一致、避免铺在遮罩上 */
+.subagent-view-conv-panel {
+  width: 100%;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg, 12px);
+  padding: 12px 14px;
+}
+
 .subagent-view-refresh {
   flex-shrink: 0;
   border: 1px solid var(--color-border);

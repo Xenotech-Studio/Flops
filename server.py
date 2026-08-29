@@ -6872,17 +6872,21 @@ def _read_conversation_with_kconv(
             "role": mm.get("role"),
             "content": _extract_text_from_message_content(mm.get("content") or "")[:4000],
         })
-        # 富消息投影（客户端「查看对话」弹窗用普通对话渲染器展示：需 tool_calls/tool_call_id 才能拼工具卡）：
-        # 保留原始 OpenAI 结构（content 原样，可能是 str 或多模态 list），tool_calls / tool_call_id 原样带出。
+        # 富消息投影（客户端「查看对话」弹窗用普通对话渲染器展示，普通对话转换器 rawMessagesToLocal
+        # 需要这些原始字段才能重建工具卡/思考块/run 分组）：保留原始 OpenAI 结构。
+        #  - content 原样（str 或多模态 list）；tool_calls/tool_call_id → 工具卡
+        #  - reasoning_content/thinking/reasoning(+reasoning_seconds) → assistant 思考块（缺则弹窗看不到思考）
+        #  - run_id → 按 run 分组气泡；kind/arrival → task_event / 用户穿插的内联块
         if include_full_messages:
-            _content = mm.get("content")
-            if isinstance(_content, str) and len(_content) > 20000:
-                _content = _content[:20000]
-            _fm: Dict[str, Any] = {"role": mm.get("role"), "content": _content}
-            if mm.get("tool_calls") is not None:
-                _fm["tool_calls"] = mm.get("tool_calls")
-            if mm.get("tool_call_id") is not None:
-                _fm["tool_call_id"] = mm.get("tool_call_id")
+            def _cap20k(v):
+                return v[:20000] if isinstance(v, str) and len(v) > 20000 else v
+            _fm: Dict[str, Any] = {"role": mm.get("role"), "content": _cap20k(mm.get("content"))}
+            for _pk in ("tool_calls", "tool_call_id", "run_id", "reasoning_seconds", "kind", "arrival"):
+                if mm.get(_pk) is not None:
+                    _fm[_pk] = mm.get(_pk)
+            for _rk in ("reasoning_content", "thinking", "reasoning"):
+                if mm.get(_rk) is not None:
+                    _fm[_rk] = _cap20k(mm.get(_rk))
             if isinstance(mm.get("metadata"), dict):
                 _fm["metadata"] = mm.get("metadata")
             full_msgs.append(_fm)

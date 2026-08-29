@@ -245,29 +245,40 @@ export default function SubagentViewModal({
                 block={fakeBlock}
                 cardKey={`subagent-view-${targetSessionId}`}
                 conversationId={targetSessionId}
+                toolCardViewMode={{}}
+                setToolCardMode={() => {}}
+                stickyExpandVisibleByKey={{}}
+                fileCardScrollRefs={{}}
+                onSafetyDecision={() => {}}
+                submittingSafetyReviewId={null}
+                onAuthorizationDecision={() => {}}
+                submittingAuthorizationId={null}
                 defaultExpanded
               />
             </div>
           ) : flopsMessages && flopsMessages.length ? (
-            // flops：用普通对话消息渲染器渲染子对话（与主对话消息流一致）。
-            <ConversationIdContext.Provider value={targetSessionId || ''}>
-              <ToolCardDiagContext.Provider value={() => undefined}>
-                <ChatMessageList
-                  messages={flopsMessages}
-                  assistantLabel="Flops"
-                  conversationId={targetSessionId}
-                  toolCardViewMode={{}}
-                  setToolCardMode={() => {}}
-                  stickyExpandVisibleByKey={{}}
-                  fileCardScrollRefs={{}}
-                  onSafetyDecision={() => {}}
-                  submittingSafetyReviewId={null}
-                  onAuthorizationDecision={() => {}}
-                  submittingAuthorizationId={null}
-                  hideEmptyPlaceholder
-                />
-              </ToolCardDiagContext.Provider>
-            </ConversationIdContext.Provider>
+            // flops：用普通对话消息渲染器渲染子对话（与主对话消息流一致）；套一层带背景的对话面板，
+            // 否则消息（assistant 气泡无底色）直接铺在半透明遮罩上、可读性差。
+            <div className="subagent-view-conv-panel">
+              <ConversationIdContext.Provider value={targetSessionId || ''}>
+                <ToolCardDiagContext.Provider value={() => undefined}>
+                  <ChatMessageList
+                    messages={flopsMessages}
+                    assistantLabel="Flops"
+                    conversationId={targetSessionId}
+                    toolCardViewMode={{}}
+                    setToolCardMode={() => {}}
+                    stickyExpandVisibleByKey={{}}
+                    fileCardScrollRefs={{}}
+                    onSafetyDecision={() => {}}
+                    submittingSafetyReviewId={null}
+                    onAuthorizationDecision={() => {}}
+                    submittingAuthorizationId={null}
+                    hideEmptyPlaceholder
+                  />
+                </ToolCardDiagContext.Provider>
+              </ConversationIdContext.Provider>
+            </div>
           ) : (
             <div className="subagent-view-state">暂无消息。</div>
           )}
