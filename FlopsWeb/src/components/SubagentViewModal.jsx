@@ -192,7 +192,25 @@ export default function SubagentViewModal({
       : Array.isArray(data.messages)
         ? data.messages
         : [];
-    return rawMessagesToLocal(raw);
+    const local = rawMessagesToLocal(raw);
+    // 临时诊断（dev 控制台）：定位「工具卡不显示」断点——看 messages_full 是否到手、含几条 tool_calls、
+    // 转换后拼出几个 tool 块。三值可判：无 messages_full→服务端/响应问题；有但 toolBlocks=0→数据问题；
+    // toolBlocks>0 却不显示→ChatMessageList 陈旧。诊断完删。
+    try {
+      const toolCallMsgs = raw.filter((m) => Array.isArray(m && m.tool_calls) && m.tool_calls.length).length;
+      const toolBlocks = local.reduce(
+        (n, m) => n + ((m && m.blocks ? m.blocks : []).filter((b) => b && b.type === 'tool').length),
+        0,
+      );
+      // eslint-disable-next-line no-console
+      console.debug('[subagent_view diag]', {
+        hasMessagesFull: Array.isArray(data.messages_full),
+        rawCount: raw.length,
+        toolCallMsgs,
+        toolBlocks,
+      });
+    } catch { /* noop */ }
+    return local;
   }, [data, locked, isExecutor]);
 
   if (!open) return null;
