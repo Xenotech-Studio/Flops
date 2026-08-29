@@ -1,47 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ToolBlockRenderer } from '../flops-chat-ui';
+import {
+  ToolBlockRenderer,
+  ChatMessageList,
+  ConversationIdContext,
+  ToolCardDiagContext,
+} from '../flops-chat-ui';
+import { rawMessagesToLocal } from '../utils/messageTransform.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import './SubagentViewModal.css';
 
 const API_BASE = '/api';
-
-/**
- * 把 subagent_view 读到的子对话数据适配成一个「subagent_start 工具调用 block」，
- * 交给真正的工具卡（ToolBlockRenderer → SubagentCard/CursorAgentCard）以完全展开态渲染，
- * 与主对话流里展开的子 agent 卡完全一致（标题/状态徽章/提问/回答/AgentToolBlocks 全套）。
- *
- * 映射：提问 = 首条 user 消息（子对话初始任务）；回答 = 其余消息转成 agent_blocks 文本块，
- * 后续 user 追问用 markdown 小标题标注。
- */
-function buildSubagentBlock(data, sessionId) {
-  const messages = Array.isArray(data?.messages) ? data.messages : [];
-  let prompt = '';
-  let rest = messages;
-  if (messages.length && messages[0] && messages[0].role === 'user') {
-    prompt = String(messages[0].content || '');
-    rest = messages.slice(1);
-  } else {
-    prompt = String((data && data.prompt_preview) || '');
-  }
-  const agentBlocks = rest.map((m) => ({
-    type: 'text',
-    content:
-      m && m.role === 'user'
-        ? `\n\n**· 追问 ·**\n\n${String(m.content || '')}`
-        : String((m && m.content) || ''),
-  }));
-  const result = { session_id: sessionId, agent_blocks: agentBlocks };
-  if (data && typeof data.model === 'string' && data.model) result.model = data.model;
-  return {
-    type: 'tool',
-    tool_name: 'subagent_start',
-    index: 0,
-    status: data && data.is_running ? 'running' : 'completed',
-    arguments: JSON.stringify({ agent_type: 'flops', prompt, session_id: sessionId }),
-    result,
-  };
-}
 
 /**
  * claude / cursor 执行端子对话：executor get_session 结果已经带 agent_blocks，
@@ -209,12 +178,22 @@ export default function SubagentViewModal({
   }, [open, onClose]);
 
   const locked = data && data.status === 'needs_authorization';
+  // claude / cursor：仍走真正的工具卡（executor get_session → agent_blocks）。
   const fakeBlock = useMemo(() => {
-    if (!data || locked) return null;
-    return isExecutor
-      ? buildExecutorSubagentBlock(data, targetSessionId, agentType)
-      : buildSubagentBlock(data, targetSessionId);
+    if (!data || locked || !isExecutor) return null;
+    return buildExecutorSubagentBlock(data, targetSessionId, agentType);
   }, [data, locked, isExecutor, agentType, targetSessionId]);
+
+  // flops：用普通对话消息渲染器渲染子对话（raw OpenAI messages → 本地气泡）。
+  const flopsMessages = useMemo(() => {
+    if (!data || locked || isExecutor) return null;
+    const raw = Array.isArray(data.messages_full)
+      ? data.messages_full
+      : Array.isArray(data.messages)
+        ? data.messages
+        : [];
+    return rawMessagesToLocal(raw);
+  }, [data, locked, isExecutor]);
 
   if (!open) return null;
 
@@ -260,7 +239,7 @@ export default function SubagentViewModal({
               该加密子对话需在对话中授权后才能查看。
             </div>
           ) : fakeBlock ? (
-            // 复用真正的工具卡组件：以完全展开态渲染，视觉与主对话里展开的子 agent 卡一致。
+            // claude / cursor：复用真正的工具卡组件，以完全展开态渲染，视觉与主对话里展开的子 agent 卡一致。
             <div className="tool-cards-wrap subagent-view-card-host">
               <ToolBlockRenderer
                 block={fakeBlock}
@@ -269,6 +248,26 @@ export default function SubagentViewModal({
                 defaultExpanded
               />
             </div>
+          ) : flopsMessages && flopsMessages.length ? (
+            // flops：用普通对话消息渲染器渲染子对话（与主对话消息流一致）。
+            <ConversationIdContext.Provider value={targetSessionId || ''}>
+              <ToolCardDiagContext.Provider value={() => undefined}>
+                <ChatMessageList
+                  messages={flopsMessages}
+                  assistantLabel="Flops"
+                  conversationId={targetSessionId}
+                  toolCardViewMode={{}}
+                  setToolCardMode={() => {}}
+                  stickyExpandVisibleByKey={{}}
+                  fileCardScrollRefs={{}}
+                  onSafetyDecision={() => {}}
+                  submittingSafetyReviewId={null}
+                  onAuthorizationDecision={() => {}}
+                  submittingAuthorizationId={null}
+                  hideEmptyPlaceholder
+                />
+              </ToolCardDiagContext.Provider>
+            </ConversationIdContext.Provider>
           ) : (
             <div className="subagent-view-state">暂无消息。</div>
           )}
