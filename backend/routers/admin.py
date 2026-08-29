@@ -1288,7 +1288,10 @@ async def admin_llm_gateway_test_litellm(
             user_text = t
 
     try:
-        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(logical)
+        # bare id（无 owner）且后台无此供应商 key 时，用发起测试的 admin 自配 BYOK key 兜底
+        # （纯 BYOK 供应商如 zhipu-coding：不进官方订阅、后台不配 key，仍可被 admin 用自己的 key 测）
+        _admin_uid = str(user.get("id") or user_id or "").strip()
+        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(logical, byok_fallback_user_id=_admin_uid)
     except Exception as exc:
         return {"ok": False, "error": f"解析模型参数失败: {exc}", "logical_model_id": logical}
 
@@ -1699,7 +1702,12 @@ async def _admin_vision_test_run_impl(
         judge_goal = "请判断被测模型是否合格（是否真的利用了图像信息）。"
 
     try:
-        lm_model, lm_kw = _get_litellm_model_and_kwargs(model_logical)
+        # bare id 且后台无此供应商 key 时，用发起测试的 admin 自配 BYOK key 兜底（同 test-litellm；
+        # 纯 BYOK 供应商 zhipu-coding 等：不进官方订阅、后台不配 key，仍可被 admin 用自己的 key 测）
+        lm_model, lm_kw = _get_litellm_model_and_kwargs(
+            model_logical,
+            byok_fallback_user_id=str(user.get("id") or user_id or "").strip(),
+        )
     except Exception as exc:
         return {
             "ok": False,
