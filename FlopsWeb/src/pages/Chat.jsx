@@ -97,6 +97,12 @@ import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import { askCardSignature } from '../components/VirtualMessageList.jsx';
 import LocalFilePreviewModal from '../flops-chat-ui/ToolBlock/LocalFilePreviewModal.jsx';
 import { getAccessToken } from '../userSystem/app/utils.js';
+// Cocoder 代码工作区（Web W2）：组件/工具都来自 cocoder-ui-core submodule（传输走 session HTTP）。
+import CocoderPane from '../cocoder-ui-core/components/CocoderPane.jsx';
+import CocoderAddRootModal from '../cocoder-ui-core/components/CocoderAddRootModal.jsx';
+import { rootIdFor, parseRootId, rootFromId, pathBasename } from '../cocoder-ui-core/lib/cocoderFs.js';
+import { isGitTabKey, parseGitTabKey } from '../cocoder-ui-core/lib/cocoderGitTab.js';
+import { useCocoderDeviceList } from '../cocoder-ui-core/lib/useCocoderDeviceList.js';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
@@ -1332,6 +1338,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const coplannerFocusToastTimerRef = useRef(null);
   /** 输入区「任务规划」选项目弹窗 */
   const [composerCoplannerPickOpen, setComposerCoplannerPickOpen] = useState(false);
+
+  /* ═══════════════════ Cocoder（代码工作区，Web W2）state ═══════════════════ */
+  // 只读浏览最小态：打开的根 + 文件 tab + 预览 + 树展开 + 加根弹窗。终端/git/引用/safe-mode 留后续。
+  const [cocoderOpenProjectIds, setCocoderOpenProjectIds] = useState([]);
+  const [cocoderActiveProjectId, setCocoderActiveProjectId] = useState(null);
+  const [cocoderOpenFileKeys, setCocoderOpenFileKeys] = useState([]);
+  const [cocoderActiveFileKey, setCocoderActiveFileKey] = useState(null);
+  const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
+  const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
+  const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
+  // 实时快照 ref（handler 里 setState 后立刻读当前值；直接在渲染期赋值，同 Desktop cocoder 口径）。
+  const cocoderOpenProjectIdsRef = useRef([]);
+  const cocoderActiveProjectIdRef = useRef(null);
+  const cocoderOpenFileKeysRef = useRef([]);
+  const cocoderActiveFileKeyRef = useRef(null);
+  const cocoderPreviewFileKeyRef = useRef(null);
+  const cocoderExpandedKeysRef = useRef([]);
+  cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
+  cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
+  cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
+  cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
+  cocoderPreviewFileKeyRef.current = cocoderPreviewFileKey;
+  cocoderExpandedKeysRef.current = cocoderExpandedKeys;
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
@@ -1807,6 +1837,57 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setCoplannerActiveProjectId(provActive);
         return hydrateDone();
       }
+      // 单槽 cocoder delta：铺 cocoder 态（roots + files + preview + expanded）+ 切模式；不碰别的 mode。
+      if (mode === 'cocoder') {
+        cowriterLayoutApplyGenRef.current += 1;
+        if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+        const provIds = [
+          ...new Set(
+            (Array.isArray(layout.project_ids) ? layout.project_ids : [])
+              .map((x) => String(x || '').trim())
+              .filter(Boolean),
+          ),
+        ];
+        if (provIds.length === 0) {
+          setChatLayoutMode('default');
+          setCocoderOpenProjectIds([]);
+          setCocoderActiveProjectId(null);
+          setCocoderOpenFileKeys([]);
+          setCocoderActiveFileKey(null);
+          setCocoderPreviewFileKey(null);
+          cocoderPreviewFileKeyRef.current = null;
+          setCocoderExpandedKeys([]);
+          cocoderExpandedKeysRef.current = [];
+          return hydrateDone();
+        }
+        const activeRaw = String(layout.active_project_id || '').trim();
+        const provActive = activeRaw && provIds.includes(activeRaw) ? activeRaw : provIds[0];
+        setChatLayoutMode('cocoder');
+        setCocoderOpenProjectIds(provIds);
+        setCocoderActiveProjectId(provActive);
+        const files = [
+          ...new Set(
+            (Array.isArray(layout.open_files) ? layout.open_files : [])
+              .map((x) => String(x || '').trim())
+              .filter(Boolean),
+          ),
+        ];
+        const afRaw = String(layout.active_file || '').trim();
+        setCocoderOpenFileKeys(files);
+        setCocoderActiveFileKey(files.length ? (afRaw && files.includes(afRaw) ? afRaw : files[0]) : null);
+        const pvRaw = String(layout.preview_file || '').trim();
+        const pv = pvRaw && files.includes(pvRaw) ? pvRaw : null;
+        setCocoderPreviewFileKey(pv);
+        cocoderPreviewFileKeyRef.current = pv;
+        const eKeys = [
+          ...new Set(
+            (Array.isArray(layout.expanded_keys) ? layout.expanded_keys : []).map((x) => String(x || '')).filter(Boolean),
+          ),
+        ];
+        setCocoderExpandedKeys(eKeys);
+        cocoderExpandedKeysRef.current = eKeys;
+        return hydrateDone();
+      }
       cwDocIds = layout.doc_ids;
       cwActiveDocId = layout.active_doc_id;
       cwFocus = layout.focus;
@@ -1815,12 +1896,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       hasCw = Boolean(cw && Array.isArray(cw.doc_ids) && cw.doc_ids.length > 0);
       const cp = layout.coplanner && typeof layout.coplanner === 'object' ? layout.coplanner : null;
       const hasCp = Boolean(cp && Array.isArray(cp.project_ids) && cp.project_ids.length > 0);
+      const cc = layout.cocoder && typeof layout.cocoder === 'object' ? layout.cocoder : null;
+      const hasCc = Boolean(cc && Array.isArray(cc.project_ids) && cc.project_ids.length > 0);
       const activeMode = String(layout.active_mode || '').trim();
       // 归一可见 mode：active_mode 命中且该桶有内容优先；否则挑有内容的桶（cowriter 优先）；都空 → default。
       if (activeMode === 'cowriter' && hasCw) mode = 'cowriter';
       else if (activeMode === 'coplanner' && hasCp) mode = 'coplanner';
+      else if (activeMode === 'cocoder' && hasCc) mode = 'cocoder';
       else if (hasCw) mode = 'cowriter';
       else if (hasCp) mode = 'coplanner';
+      else if (hasCc) mode = 'cocoder';
       else mode = 'default';
       cwDocIds = cw?.doc_ids;
       cwActiveDocId = cw?.active_doc_id;
@@ -1837,6 +1922,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const cpActive = cpActiveRaw && cpIds.includes(cpActiveRaw) ? cpActiveRaw : cpIds[0] || null;
       setCoplannerOpenProjectIds(cpIds);
       setCoplannerActiveProjectId(cpActive);
+      // 分桶铺 cocoder 态（roots + files + preview + expanded）：模式切换器可用 + 切回即恢复。
+      const ccIds = [
+        ...new Set(
+          (Array.isArray(cc?.project_ids) ? cc.project_ids : []).map((x) => String(x || '').trim()).filter(Boolean),
+        ),
+      ];
+      setCocoderOpenProjectIds(ccIds);
+      const ccActiveRaw = String(cc?.active_project_id || '').trim();
+      setCocoderActiveProjectId(ccActiveRaw && ccIds.includes(ccActiveRaw) ? ccActiveRaw : ccIds[0] || null);
+      const ccFiles = ccIds.length
+        ? [...new Set((Array.isArray(cc?.open_files) ? cc.open_files : []).map((x) => String(x || '').trim()).filter(Boolean))]
+        : [];
+      setCocoderOpenFileKeys(ccFiles);
+      const ccAf = String(cc?.active_file || '').trim();
+      setCocoderActiveFileKey(ccFiles.length ? (ccAf && ccFiles.includes(ccAf) ? ccAf : ccFiles[0]) : null);
+      const ccPvRaw = String(cc?.preview_file || '').trim();
+      const ccPv = ccPvRaw && ccFiles.includes(ccPvRaw) ? ccPvRaw : null;
+      setCocoderPreviewFileKey(ccPv);
+      cocoderPreviewFileKeyRef.current = ccPv;
+      const ccExpanded = ccIds.length
+        ? [...new Set((Array.isArray(cc?.expanded_keys) ? cc.expanded_keys : []).map((x) => String(x || '')).filter(Boolean))]
+        : [];
+      setCocoderExpandedKeys(ccExpanded);
+      cocoderExpandedKeysRef.current = ccExpanded;
     }
     if (mode === 'default') {
       cowriterLayoutApplyGenRef.current += 1;
@@ -1855,6 +1964,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       cowriterLayoutApplyGenRef.current += 1;
       if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
       setChatLayoutMode('coplanner');
+      setCowriterOpenDocIds([]);
+      setCowriterActiveDocId(null);
+      setCowriterFocusAnchor(null);
+      setCowriterPendingSubdocTab(null);
+      return hydrateDone();
+    }
+
+    // cocoder 为分桶快照可见 mode：cocoder 态已在上面铺好；无 cowriter 桶则清 cowriter 态并结束。
+    if (mode === 'cocoder' && !hasCw) {
+      cowriterLayoutApplyGenRef.current += 1;
+      if (Number.isFinite(seq)) cowriterLayoutSeqRef.current = seq;
+      setChatLayoutMode('cocoder');
       setCowriterOpenDocIds([]);
       setCowriterActiveDocId(null);
       setCowriterFocusAnchor(null);
@@ -2074,7 +2195,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const switchLeftPaneMode = useCallback(
     (next) => {
       const m = String(next || '').trim();
-      if (m !== 'cowriter' && m !== 'coplanner') return;
+      if (m !== 'cowriter' && m !== 'coplanner' && m !== 'cocoder') return;
       setChatLayoutMode(m);
       void pushCowriterLayoutToServer({ layout_mode: m, mode_only: true });
     },
@@ -2086,8 +2207,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const modes = [];
     if (cowriterOpenDocIds.length > 0) modes.push('cowriter');
     if (coplannerOpenProjectIds.length > 0) modes.push('coplanner');
+    if (cocoderOpenProjectIds.length > 0) modes.push('cocoder');
     return modes;
-  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length]);
+  }, [cowriterOpenDocIds.length, coplannerOpenProjectIds.length, cocoderOpenProjectIds.length]);
 
   /** 输入区「任务规划」选中项目：进 coplanner 模式 + 打开该项目（不插消息 pill）。 */
   const handleOpenCoplannerFromComposer = useCallback(
@@ -2097,6 +2219,266 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [openCoplannerProject],
   );
+
+  /* ═══════════════════ Cocoder（代码工作区，Web W2）逻辑 ═══════════════════ */
+  // session：同源 + Bearer（W1 已确认 Web 惯例）。传给 CocoderPane / 文件树 / 查看器 / 设备轮询。
+  const cocoderSession = useMemo(() => ({ server_base_url: '', access_token: getAccessToken() }), [token]);
+  const {
+    devices: cocoderDevices,
+    devicesLoaded: cocoderDevicesLoaded,
+    refresh: refreshCocoderDevices,
+  } = useCocoderDeviceList({ session: cocoderSession, active: chatLayoutMode === 'cocoder' });
+
+  // 派生（喂 CocoderPane props）：根 / 打开文件 / 激活文件 / 设备标签 / 离线集合（同 Desktop 口径）。
+  const cocoderRoots = useMemo(
+    () => cocoderOpenProjectIds.filter((id) => id !== 'cocoder' && String(id).includes(':')).map(rootFromId),
+    [cocoderOpenProjectIds],
+  );
+  const cocoderRootsRef = useRef(cocoderRoots);
+  cocoderRootsRef.current = cocoderRoots;
+  const cocoderActiveFile = useMemo(
+    () => (cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
+  const cocoderOpenFiles = useMemo(
+    () =>
+      cocoderOpenFileKeys
+        .filter((k) => String(k).includes(':'))
+        .map((k) => {
+          if (isGitTabKey(k)) {
+            const g = parseGitTabKey(k) || { deviceId: '', path: '' };
+            return { key: k, kind: 'git', deviceId: g.deviceId, path: g.path, name: pathBasename(g.path) || g.path || 'Git' };
+          }
+          const { deviceId, path } = parseRootId(k);
+          return { key: k, kind: 'file', deviceId, path, name: pathBasename(path) || path };
+        }),
+    [cocoderOpenFileKeys],
+  );
+  const cocoderDeviceLabels = useMemo(() => {
+    const m = {};
+    for (const d of cocoderDevices) m[d.deviceId] = d.name;
+    return m;
+  }, [cocoderDevices]);
+  const cocoderOfflineDeviceIds = useMemo(() => {
+    const set = new Set();
+    if (!cocoderDevicesLoaded) return set;
+    const online = new Map();
+    for (const d of cocoderDevices) online.set(d.deviceId, d.online !== false);
+    const consider = (deviceId) => {
+      if (!deviceId) return;
+      if (online.has(deviceId)) { if (!online.get(deviceId)) set.add(deviceId); }
+      else set.add(deviceId);
+    };
+    for (const r of cocoderRoots) consider(r.deviceId);
+    for (const f of cocoderOpenFiles) consider(f.deviceId);
+    return set;
+  }, [cocoderDevicesLoaded, cocoderDevices, cocoderRoots, cocoderOpenFiles]);
+
+  // 落库：复用 cowriter_layout 端点写 cocoder 桶（W2 无终端，open_files 只含文件；safe_mode/active_term 略）。
+  const persistCocoderLayout = useCallback(
+    (projectIds, activeProjectId, fileKeys, activeFileKey) => {
+      const ids = [...new Set((Array.isArray(projectIds) ? projectIds : []).map((x) => String(x || '').trim()).filter(Boolean))];
+      if (ids.length === 0) { void pushCowriterLayoutToServer({ layout_mode: 'default' }); return; }
+      const rawActive = String(activeProjectId || '').trim();
+      const active = rawActive && ids.includes(rawActive) ? rawActive : ids[0];
+      const files = [...new Set((Array.isArray(fileKeys) ? fileKeys : []).map((x) => String(x || '').trim()).filter(Boolean))];
+      const af = String(activeFileKey || '').trim();
+      const activeFile = af && files.includes(af) ? af : files[0] || null;
+      const pv = String(cocoderPreviewFileKeyRef.current || '').trim();
+      void pushCowriterLayoutToServer({
+        layout_mode: 'cocoder',
+        project_ids: ids,
+        active_project_id: active,
+        open_files: files,
+        active_file: activeFile,
+        preview_file: pv && files.includes(pv) ? pv : null,
+        expanded_keys: [...cocoderExpandedKeysRef.current],
+      });
+    },
+    [pushCowriterLayoutToServer],
+  );
+
+  const openCocoderFile = useCallback(
+    ({ deviceId, path } = {}, { preview = false } = {}) => {
+      const dev = String(deviceId || '').trim();
+      const p = String(path || '').trim();
+      if (!dev || !p) return;
+      const key = rootIdFor(dev, p);
+      if (!key.includes(':')) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      const prevPreview = cocoderPreviewFileKeyRef.current;
+      let list = prev;
+      let nextPreview = prevPreview;
+      if (prev.includes(key)) {
+        if (!preview && key === prevPreview) nextPreview = null;
+      } else if (preview && prevPreview && prev.includes(prevPreview)) {
+        list = prev.map((x) => (x === prevPreview ? key : x));
+        nextPreview = key;
+      } else {
+        list = [...prev, key];
+        if (preview) nextPreview = key;
+      }
+      cocoderPreviewFileKeyRef.current = nextPreview;
+      setCocoderPreviewFileKey(nextPreview);
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(key);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  const promoteCocoderPreview = useCallback(
+    (key) => {
+      const k = String(key || '').trim();
+      if (!k || cocoderPreviewFileKeyRef.current !== k) return;
+      cocoderPreviewFileKeyRef.current = null;
+      setCocoderPreviewFileKey(null);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, cocoderOpenFileKeysRef.current, cocoderActiveFileKeyRef.current);
+    },
+    [persistCocoderLayout],
+  );
+  const selectCocoderFile = useCallback(
+    (key) => {
+      const k = String(key || '').trim();
+      if (!k || !cocoderOpenFileKeysRef.current.includes(k)) return;
+      setCocoderActiveFileKey(k);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, cocoderOpenFileKeysRef.current, k);
+    },
+    [persistCocoderLayout],
+  );
+  const closeCocoderFile = useCallback(
+    (key) => {
+      const k = String(key || '').trim();
+      if (!k) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      const idx = prev.indexOf(k);
+      if (idx < 0) return;
+      const list = prev.filter((x) => x !== k);
+      let nextActive = cocoderActiveFileKeyRef.current;
+      if (nextActive === k) nextActive = list[idx] || list[idx - 1] || list[0] || null;
+      if (cocoderPreviewFileKeyRef.current === k) {
+        cocoderPreviewFileKeyRef.current = null;
+        setCocoderPreviewFileKey(null);
+      }
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(nextActive);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, nextActive);
+    },
+    [persistCocoderLayout],
+  );
+  const closeCocoderFiles = useCallback(
+    (keys) => {
+      const drop = new Set((Array.isArray(keys) ? keys : []).map((k) => String(k || '').trim()).filter(Boolean));
+      if (drop.size === 0) return;
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.filter((x) => !drop.has(x));
+      if (list.length === prev.length) return;
+      let nextActive = cocoderActiveFileKeyRef.current;
+      if (nextActive && !list.includes(nextActive)) {
+        const idx = prev.indexOf(nextActive);
+        nextActive = prev.slice(idx + 1).find((x) => !drop.has(x)) || prev.slice(0, Math.max(idx, 0)).reverse().find((x) => !drop.has(x)) || null;
+      }
+      if (drop.has(cocoderPreviewFileKeyRef.current)) {
+        cocoderPreviewFileKeyRef.current = null;
+        setCocoderPreviewFileKey(null);
+      }
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(nextActive);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, nextActive);
+    },
+    [persistCocoderLayout],
+  );
+  const handleCocoderExpandedChange = useCallback(
+    (keys) => {
+      const list = Array.from(new Set((Array.isArray(keys) ? keys : []).filter((k) => typeof k === 'string' && k)));
+      const prevSet = new Set(cocoderExpandedKeysRef.current);
+      if (prevSet.size === list.length && list.every((k) => prevSet.has(k))) return;
+      cocoderExpandedKeysRef.current = list;
+      setCocoderExpandedKeys(list);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, cocoderOpenFileKeysRef.current, cocoderActiveFileKeyRef.current);
+    },
+    [persistCocoderLayout],
+  );
+  const registerCocoderWorkspaceRoot = useCallback((deviceId, wsRoot) => {
+    const d = String(deviceId || '').trim();
+    const w = String(wsRoot || '').trim();
+    if (!d || !w) return;
+    setCocoderDeviceWorkspaceRoots((m) => (m[d] === w ? m : { ...m, [d]: w }));
+  }, []);
+  const closeCocoderMode = useCallback(() => {
+    const fallback = cowriterOpenDocIds.length > 0
+      ? 'cowriter'
+      : coplannerOpenProjectIdsRef.current.length > 0
+        ? 'coplanner'
+        : 'default';
+    setChatLayoutMode(fallback);
+    setCocoderOpenProjectIds([]);
+    setCocoderActiveProjectId(null);
+    setCocoderOpenFileKeys([]);
+    setCocoderActiveFileKey(null);
+    setCocoderPreviewFileKey(null);
+    cocoderPreviewFileKeyRef.current = null;
+    setCocoderExpandedKeys([]);
+    cocoderExpandedKeysRef.current = [];
+    setCocoderAddOpen(false);
+    // layout_mode=cocoder 不带 project_ids → 服务端 pop cocoder 桶（不用 default，避免误清别的 mode）。
+    void pushCowriterLayoutToServer({ layout_mode: 'cocoder' });
+  }, [cowriterOpenDocIds.length, pushCowriterLayoutToServer]);
+  const addCocoderRoot = useCallback(
+    (deviceId, path, workspaceRoot) => {
+      const id = rootIdFor(deviceId, path);
+      if (!deviceId || !path || !id.includes(':')) return;
+      const wr = String(workspaceRoot || '').trim();
+      if (wr) setCocoderDeviceWorkspaceRoots((m) => (m[deviceId] === wr ? m : { ...m, [deviceId]: wr }));
+      setCocoderOpenProjectIds((prev) => {
+        const list = prev.includes(id) ? prev : [...prev, id];
+        persistCocoderLayout(list, id, cocoderOpenFileKeysRef.current, cocoderActiveFileKeyRef.current);
+        return list;
+      });
+      setCocoderActiveProjectId(id);
+      setCocoderAddOpen(false);
+    },
+    [persistCocoderLayout],
+  );
+  const removeCocoderRoot = useCallback(
+    (id) => {
+      const remaining = cocoderOpenProjectIdsRef.current.filter((x) => x !== id && x !== 'cocoder' && String(x).includes(':'));
+      if (remaining.length === 0) { closeCocoderMode(); return; }
+      const { deviceId: rmDev, path: rmPath } = parseRootId(id);
+      const underRemoved = (fileKey) => {
+        const parsed = isGitTabKey(fileKey) ? parseGitTabKey(fileKey) : parseRootId(fileKey);
+        if (!parsed) return false;
+        return parsed.deviceId === rmDev && String(parsed.path).startsWith(rmPath);
+      };
+      const prunedFiles = cocoderOpenFileKeysRef.current.filter((k) => !underRemoved(k));
+      const prevActive = cocoderActiveFileKeyRef.current;
+      const nextActiveFile = prevActive && prunedFiles.includes(prevActive) ? prevActive : prunedFiles[0] || null;
+      const prevPreview = cocoderPreviewFileKeyRef.current;
+      if (prevPreview && !prunedFiles.includes(prevPreview)) {
+        cocoderPreviewFileKeyRef.current = null;
+        setCocoderPreviewFileKey(null);
+      }
+      const prunedExpanded = cocoderExpandedKeysRef.current.filter((k) => {
+        const nb = k.indexOf('\u0000');
+        if (nb < 0) return true;
+        return !(k.slice(0, nb) === rmDev && String(k.slice(nb + 1)).startsWith(rmPath));
+      });
+      cocoderExpandedKeysRef.current = prunedExpanded;
+      setCocoderExpandedKeys(prunedExpanded);
+      setCocoderOpenProjectIds((prev) => {
+        const list = prev.filter((x) => x !== id);
+        persistCocoderLayout(list, list[list.length - 1] || null, prunedFiles, nextActiveFile);
+        return list;
+      });
+      setCocoderOpenFileKeys(prunedFiles);
+      setCocoderActiveFileKey(nextActiveFile);
+    },
+    [closeCocoderMode, persistCocoderLayout],
+  );
+  // Composer 加号 → 代码：进 cocoder 模式 + 立即弹「添加根目录」（唯一入口，同 Desktop handleOpenCocoderFromComposer）。
+  const handleOpenCocoderFromComposer = useCallback(() => {
+    setChatLayoutMode('cocoder');
+    setCocoderAddOpen(true);
+  }, []);
 
   /* 聚焦结果 toast 计时器卸载清理 */
   useEffect(
@@ -2558,9 +2940,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // Coplanner 与 cowriter 互斥可见（chatLayoutMode 二选一），共用同一分栏外壳几何。
   // coplanner 无需已打开项目即可见（无项目时展示项目选择器兜底，对标 Desktop）。
   const coplannerVisible = chatLayoutMode === 'coplanner' && Boolean(token);
-  // 左区（cowriter | coplanner）是否可见 + 当前内容类型（coplanner 走 flowbase 宽版桶）。
-  const leftPaneVisible = cowriterVisible || coplannerVisible;
-  const leftPaneDocKind = coplannerVisible ? 'flowbase' : cowriterDocKind;
+  // Cocoder（代码工作区）可见（Web W2）：无根时展示添加根弹窗兜底，对标 Desktop。共用分栏外壳几何。
+  const cocoderVisible = chatLayoutMode === 'cocoder' && Boolean(token);
+  // 左区（cowriter | coplanner | cocoder）是否可见 + 当前内容类型（coplanner/cocoder 走 flowbase 宽版桶）。
+  const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
+  const leftPaneDocKind = coplannerVisible || cocoderVisible ? 'flowbase' : cowriterDocKind;
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneVisible) return cowriterPaneWidth;
@@ -7592,6 +7976,68 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 />
               </div>
             ) : null}
+            {/* Cocoder 代码工作区（Web W2 只读浏览）：与 cowriter/coplanner 共用分栏外壳几何。
+                最小必需 props；终端/git/引用/reorder/safe-mode/reveal 走 CocoderPane 默认（W2 缺口，见 W3+）。 */}
+            {cocoderVisible ? (
+              <div
+                className={`cowriter-doc-pane-shell${
+                  cowriterPaneResizing ? ' cowriter-doc-pane-shell--resizing' : ''
+                }`}
+                data-cowriter-chrome-text-preset={cowriterChromeTextPreset}
+                data-left-pane-mode="cocoder"
+                data-cowriter-doc-kind="flowbase"
+                style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
+              >
+                <CocoderPane
+                  layoutMode={chatLayoutMode}
+                  onSelectLayoutMode={switchLeftPaneMode}
+                  onClosePane={closeCocoderMode}
+                  hideModeSwitcher={cowriterWideTreeActive}
+                  activeLayoutModes={activeLeftPaneModes}
+                  session={cocoderSession}
+                  sessionId={conversationId}
+                  roots={cocoderRoots}
+                  deviceLabels={cocoderDeviceLabels}
+                  offlineDeviceIds={cocoderOfflineDeviceIds}
+                  onRetryDevice={refreshCocoderDevices}
+                  deviceWorkspaceRoots={cocoderDeviceWorkspaceRoots}
+                  onResolveWorkspaceRoot={registerCocoderWorkspaceRoot}
+                  activeFile={cocoderActiveFile}
+                  openFiles={cocoderOpenFiles}
+                  activeFileKey={cocoderActiveFileKey}
+                  previewFileKey={cocoderPreviewFileKey}
+                  onPromoteFile={promoteCocoderPreview}
+                  onOpenFile={openCocoderFile}
+                  onSelectFile={selectCocoderFile}
+                  onCloseFile={closeCocoderFile}
+                  onCloseFiles={closeCocoderFiles}
+                  onRemoveRoot={removeCocoderRoot}
+                  expandedKeys={cocoderExpandedKeys}
+                  onExpandedChange={handleCocoderExpandedChange}
+                  paneActive
+                />
+                <div
+                  className="cowriter-doc-pane-resize-handle"
+                  onMouseDown={onCowriterPaneResizeStart}
+                  title="拖拽调整代码区宽度"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-valuenow={cowriterPaneEffectiveWidthPx}
+                />
+                {cocoderAddOpen ? (
+                  <CocoderAddRootModal
+                    session={cocoderSession}
+                    devices={cocoderDevices}
+                    onAdd={addCocoderRoot}
+                    onClose={() => {
+                      setCocoderAddOpen(false);
+                      // 取消且当前没有真根 → 退出 cocoder（不留空工作区）。
+                      if (cocoderRoots.length === 0) closeCocoderMode();
+                    }}
+                  />
+                ) : null}
+              </div>
+            ) : null}
             <div
               className={`chat-body-main${
                 showCowriterChatColumnResizeHandle ? ' chat-body-main--cowriter-chat-handle' : ''
@@ -7900,6 +8346,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 }}
                               >
                                 任务规划…
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="composer-attach-menu__item"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setComposerAttachMenuOpen(false);
+                                  handleOpenCocoderFromComposer();
+                                }}
+                              >
+                                代码…
                               </button>
                             </div>
                           ) : null}
