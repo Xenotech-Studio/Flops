@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X, Folder, ListTree } from 'lucide-react';
 import CoplannerProjectTreeSidebar from './CoplannerProjectTreeSidebar.jsx';
-import SidebarModeSwitcher from './SidebarModeSwitcher.jsx';
+import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
 import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import { fetchUserProjects } from '../flowtaskCoreInit.js';
 
@@ -223,7 +223,13 @@ export default function CoplannerPane({
             <div className="cowriter-doc-tabs-track">
               {/* wide-tree 下侧栏 header 已有切换器，这里隐藏目录图标 + 内联切换器，避免并存 */}
               {showInlineTree ? (
-                <div className="cowriter-doc-catalog-in-track">
+                <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
+                  <LeftPaneModeMenu
+                    mode={layoutMode}
+                    onSelectMode={onSelectLayoutMode}
+                    activeModes={activeLayoutModes}
+                  />
+                  <span className="cowriter-doc-lead-divider" aria-hidden />
                   <button
                     type="button"
                     className="cowriter-doc-catalog-inline-btn"
@@ -235,11 +241,6 @@ export default function CoplannerPane({
                   >
                     <ListTree size={14} strokeWidth={2} aria-hidden />
                   </button>
-                  <SidebarModeSwitcher
-                    mode={layoutMode}
-                    onSelectMode={onSelectLayoutMode}
-                    activeModes={activeLayoutModes}
-                  />
                 </div>
               ) : null}
               {ids.length >= 1

@@ -1124,6 +1124,9 @@ html[data-theme='dark'] .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-cat
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  /* 组合胶囊里两个按钮并排：锁死正方（不缩不伸 + aspect-ratio），否则会被压成窄椭圆（照 Desktop） */
+  flex: 0 0 auto;
+  aspect-ratio: 1;
   width: var(--cowriter-doc-tab-capsule-height);
   height: var(--cowriter-doc-tab-capsule-height);
   min-width: var(--cowriter-doc-tab-capsule-height);
@@ -4630,4 +4633,15 @@ html[data-theme="dark"] .cowriter-doc-mode-menu-item:hover {
 }
 html[data-theme="dark"] .cowriter-doc-mode-menu-item--active {
   background: color-mix(in srgb, var(--color-bg) 78%, var(--color-border));
+}
+
+/* 组合胶囊（模式下拉 + 分隔 + 树开关）：覆盖 .cowriter-doc-catalog-in-track 的单图标定宽，
+   由内容决定宽度、按钮横向正常排布（照 Desktop cowriter-desktop.css 的 --combo 规则）。 */
+.cowriter-doc-catalog-in-track--combo {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  gap: 0;
+  overflow: visible;
 }
