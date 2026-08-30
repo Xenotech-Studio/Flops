@@ -4645,3 +4645,13 @@ html[data-theme="dark"] .cowriter-doc-mode-menu-item--active {
   gap: 0;
   overflow: visible;
 }
+
+/* wide-tree 外置目录列 header 的模式切换器槽（照 Desktop cowriter-desktop.css）：
+   flex:1 撑满可用侧栏宽，SidebarModeSwitcher 据本槽宽判定是否图标化折叠；不撑满会塌 0 宽不可见。 */
+.cowriter-flowdoc-tree-panel-header-slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1;
+  container-type: inline-size;
+}

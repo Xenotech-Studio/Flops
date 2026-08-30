@@ -256,6 +256,8 @@ export default function CowriterFlowDocTreeSidebar({
   presentation = "drawer",
   panelId,
   pickPanelTitle,
+  // wide-tree 外置目录列的 header 用它渲染模式切换器（替代标题文本，对齐 Desktop）；drawer 态不传=显标题。
+  headerSlot = null,
 }) {
   const [flat, setFlat] = useState([]);
   const [rootId, setRootId] = useState(null);
@@ -479,7 +481,11 @@ export default function CowriterFlowDocTreeSidebar({
         aria-hidden={!open}
       >
         <div className="cowriter-flowdoc-tree-panel-header">
-          <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
+          {headerSlot ? (
+            <div className="cowriter-flowdoc-tree-panel-header-slot">{headerSlot}</div>
+          ) : (
+            <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
+          )}
           <button
             type="button"
             className="cowriter-flowdoc-tree-panel-close"

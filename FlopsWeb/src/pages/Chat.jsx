@@ -8066,6 +8066,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   activeDocId={cowriterActiveDocId}
                   openDocIds={cowriterOpenDocIds}
                   onOpenDocument={openDocFromExternalTree}
+                  headerSlot={
+                    <SidebarModeSwitcher
+                      mode={chatLayoutMode}
+                      onSelectMode={switchLeftPaneMode}
+                      activeModes={activeLeftPaneModes}
+                    />
+                  }
                 />
                 <div
                   className="cowriter-external-tree-resize-handle"
