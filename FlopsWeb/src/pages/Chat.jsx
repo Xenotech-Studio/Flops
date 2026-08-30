@@ -106,7 +106,7 @@ import { useCocoderDeviceList } from '../cocoder-ui-core/lib/useCocoderDeviceLis
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
-import { Paperclip } from 'lucide-react';
+import { Paperclip, ListTree } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
@@ -630,6 +630,29 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
   const target = anchorTopInContent - container.clientHeight / 2 + er.height / 2;
   const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
   container.scrollTo({ top: Math.min(maxScroll, Math.max(0, target)), behavior: "smooth" });
+}
+
+/**
+ * Cocoder 左区顶栏「树开关」（Web W2）：CocoderPane 的内联文件树抽屉靠 LeadControls 的
+ * 这个按钮开合（onToggleTree），不传 LeadControls 则抽屉无开关、树永远打不开。
+ * Web 的模式切换走顶部 SidebarModeSwitcher，故这里只保留树图标（不含 Desktop 的模式下拉）。
+ */
+function CocoderTreeLeadControls({ onToggleTree, treeOpen = false, treeAriaControls }) {
+  return (
+    <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
+      <button
+        type="button"
+        className="cowriter-doc-catalog-inline-btn"
+        onClick={onToggleTree}
+        title="文件树"
+        aria-label="打开或关闭文件树"
+        aria-expanded={treeOpen}
+        aria-controls={treeAriaControls}
+      >
+        <ListTree size={14} strokeWidth={2} aria-hidden />
+      </button>
+    </div>
+  );
 }
 
 export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
@@ -8136,11 +8159,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 data-cowriter-doc-kind="flowbase"
                 style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
               >
+                {/* Web 无外置 wide-tree（宿主未渲染），强制 inline 抽屉模式并注入树开关按钮，
+                    否则文件树困在无开关的关闭抽屉里、永远打不开（W2 实测点确认无反应根因）。 */}
                 <CocoderPane
                   layoutMode={chatLayoutMode}
                   onSelectLayoutMode={switchLeftPaneMode}
                   onClosePane={closeCocoderMode}
-                  hideModeSwitcher={cowriterWideTreeActive}
+                  hideModeSwitcher={false}
+                  LeadControls={CocoderTreeLeadControls}
                   activeLayoutModes={activeLeftPaneModes}
                   session={cocoderSession}
                   sessionId={conversationId}
