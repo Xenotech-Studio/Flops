@@ -214,28 +214,8 @@ export default function TaskEventCard({
     }
   }, [copyText]);
 
-  const head = (
-    <button
-      type="button"
-      className={variant === 'trigger' ? 'task-event-head task-event-head--trigger' : 'task-event-head'}
-      onClick={() => setOpen((v) => !v)}
-      aria-expanded={open}
-      title={desc || title}
-    >
-      <span className="task-event-dot" aria-hidden="true" />
-      <span className="task-event-title">{title}</span>
-      <span className="task-event-desc">{desc}</span>
-      <span className="task-event-status">{summary}</span>
-      <span
-        className={open ? 'task-event-caret task-event-caret--open' : 'task-event-caret'}
-        aria-hidden="true"
-      >
-        ⌄
-      </span>
-    </button>
-  );
-
-  // 子 agent 完成通知也能「查看对话」：完成事件带 session_id + agent_type，够打开同一个弹窗
+  // 子 agent 完成通知的两个入口按钮先算好，供 head 决定箭头位置。
+  // 「查看对话」：完成事件带 session_id + agent_type，够打开同一个弹窗
   // （flops 加密 child 的结论不随事件明文带出，点开弹窗由父对话解密补足查看体验）。
   const canOpenView =
     isSubagentDone && saSession && SUBAGENT_KIND_LABEL[saKind] && typeof onOpenSubagentView === 'function';
@@ -276,17 +256,46 @@ export default function TaskEventCard({
       <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
     </button>
   ) : null;
-  // 有入口按钮时，头部与图标按钮并排（查看在前、打开在后，靠右）；否则头部原样。
-  const headBlock =
-    viewBtn || openBtn ? (
-      <div className="task-event-headrow">
-        {head}
-        {viewBtn}
-        {openBtn}
-      </div>
-    ) : (
-      head
-    );
+  const hasHeadButtons = Boolean(viewBtn || openBtn);
+  // 箭头元素：无按钮时留在 head 内（原样）；有按钮时移到按钮**右边**当独立可点开关，
+  // 保证「箭头永远在最右、按钮组在箭头左边」。
+  const caretEl = (
+    <span
+      className={open ? 'task-event-caret task-event-caret--open' : 'task-event-caret'}
+      aria-hidden="true"
+      {...(hasHeadButtons ? { onClick: () => setOpen((v) => !v), style: { cursor: 'pointer' } } : {})}
+    >
+      ⌄
+    </span>
+  );
+
+  const head = (
+    <button
+      type="button"
+      className={variant === 'trigger' ? 'task-event-head task-event-head--trigger' : 'task-event-head'}
+      onClick={() => setOpen((v) => !v)}
+      aria-expanded={open}
+      title={desc || title}
+    >
+      <span className="task-event-dot" aria-hidden="true" />
+      <span className="task-event-title">{title}</span>
+      <span className="task-event-desc">{desc}</span>
+      <span className="task-event-status">{summary}</span>
+      {hasHeadButtons ? null : caretEl}
+    </button>
+  );
+
+  // 有入口按钮时：head(标题…摘要, flex:1) + 打开原对话 + 查看对话 + 箭头（箭头最右）；否则头部原样。
+  const headBlock = hasHeadButtons ? (
+    <div className="task-event-headrow">
+      {head}
+      {openBtn}
+      {viewBtn}
+      {caretEl}
+    </div>
+  ) : (
+    head
+  );
 
   // 展开区按事件种类换字段组：exec 的 command/cwd/log 对下载毫无意义，而下载真正要给人看的
   // 是「文件叫什么、多大、存到哪、从哪来」——尤其**保存路径**，那是用户点开这张卡的首要目的。
