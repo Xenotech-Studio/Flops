@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { Link2, ListTree, Quote, X } from 'lucide-react';
 import * as Y from 'yjs';
+import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import EditorSkeleton from '../flowdoc-editor-core/Editor/components/EditorSkeleton.jsx';
 import FloatingOutline from '../flowdoc-editor-core/Editor/components/FloatingOutline.jsx';
@@ -1323,6 +1324,10 @@ export default function CowriterDocPane({
   localDraftMarkdownByDocId = {},
   collabUser = null,
   hideInlineTreeUI = false,
+  // 左区顶栏模式切换下拉（对齐 Desktop / cocoder / coplanner）：三态互切，与顶部全局切换器等价。
+  layoutMode,
+  onSelectLayoutMode,
+  activeLayoutModes,
   /** 选区→聊天引用：可选回调；签名 ({ docId, title, selectionMd }) => void */
   onPickSelectionAsChatRef = null,
   /** 全文→聊天引用：可选回调；签名 (docId, { label }) => void。tab 右键菜单"引用全文到对话"启用条件 */
@@ -1715,7 +1720,13 @@ export default function CowriterDocPane({
   const docTabsTrack = (
     <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
       {!hideInlineTreeUI ? (
-        <div className="cowriter-doc-catalog-in-track">
+        <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
+          <LeftPaneModeMenu
+            mode={layoutMode}
+            onSelectMode={onSelectLayoutMode}
+            activeModes={activeLayoutModes}
+          />
+          <span className="cowriter-doc-lead-divider" aria-hidden />
           <button
             type="button"
             className="cowriter-doc-catalog-inline-btn"

@@ -8117,6 +8117,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   serverBaseUrl=""
                   getAuthHeaders={getAuthHeaders}
                   token={token}
+                  layoutMode={chatLayoutMode}
+                  onSelectLayoutMode={switchLeftPaneMode}
+                  activeLayoutModes={activeLeftPaneModes}
                   collabUser={
                     user?.id
                       ? { id: String(user.id), nickname: user.nickname || '' }
