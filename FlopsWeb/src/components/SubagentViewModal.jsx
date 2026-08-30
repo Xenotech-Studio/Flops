@@ -62,8 +62,54 @@ export default function SubagentViewModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [data, setData] = useState(null);
+  // 轮次分页（flops）：累积已加载的原始消息（最旧在前），配 oldestRound/hasMore 向前翻。
+  const [rawAccum, setRawAccum] = useState([]);
+  const [oldestRound, setOldestRound] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const isExecutor = agentType === 'claude' || agentType === 'cursor';
+
+  // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
+  const fetchFlopsRound = useCallback(
+    async (beforeRoundIndex) => {
+      const baseHeaders = withClientInstanceHeader({
+        ...(typeof getAuthHeaders === 'function' ? getAuthHeaders() : {}),
+        'Content-Type': 'application/json',
+      });
+      const body = { target: targetSessionId, limit_rounds: 1 };
+      if (beforeRoundIndex != null) body.before_round_index = beforeRoundIndex;
+      if (typeof makeKConvWire === 'function') {
+        try {
+          const wire = await makeKConvWire(parentConversationId);
+          if (wire) body.k_conv_wire = wire;
+        } catch (e) {
+          // 明文子对话不带 wire 也能读；加密的会回 needs_authorization。
+          // eslint-disable-next-line no-console
+          console.warn('[subagent_view] make k_conv_wire failed:', e?.message || e);
+        }
+      }
+      const res = await fetch(
+        `${API_BASE}/conversations/${encodeURIComponent(parentConversationId)}/subagent_view`,
+        { method: 'POST', headers: baseHeaders, body: JSON.stringify(body) },
+      );
+      let json = null;
+      try {
+        json = await res.json();
+      } catch {
+        json = null;
+      }
+      if (!res.ok) {
+        const detail = (json && (json.error || json.detail)) || '';
+        throw new Error(detail || `加载子对话失败 (${res.status})`);
+      }
+      if (!json || json.success === false) {
+        throw new Error((json && json.error) || '加载子对话失败');
+      }
+      return json;
+    },
+    [parentConversationId, targetSessionId, getAuthHeaders, makeKConvWire],
+  );
 
   const fetchView = useCallback(async () => {
     if (!parentConversationId || !targetSessionId) return;
@@ -108,62 +154,59 @@ export default function SubagentViewModal({
         return;
       }
 
-      // flops：原有行为（subagent_view + k_conv_wire）。
-      const body = { target: targetSessionId, limit: 30 };
-      if (typeof makeKConvWire === 'function') {
-        try {
-          const wire = await makeKConvWire(parentConversationId);
-          if (wire) body.k_conv_wire = wire;
-        } catch (e) {
-          // 明文子对话不带 wire 也能读；加密的会回 needs_authorization。
-          // eslint-disable-next-line no-console
-          console.warn('[subagent_view] make k_conv_wire failed:', e?.message || e);
-        }
-      }
-      const res = await fetch(
-        `${API_BASE}/conversations/${encodeURIComponent(parentConversationId)}/subagent_view`,
-        {
-          method: 'POST',
-          headers: baseHeaders,
-          body: JSON.stringify(body),
-        },
-      );
-      let json = null;
-      try {
-        json = await res.json();
-      } catch {
-        json = null;
-      }
-      if (!res.ok) {
-        const detail = (json && (json.error || json.detail)) || '';
-        throw new Error(detail || `加载子对话失败 (${res.status})`);
-      }
-      if (!json || json.success === false) {
-        throw new Error((json && json.error) || '加载子对话失败');
-      }
+      // flops：轮次分页——初始/刷新拉最近一轮，重置累积。
+      const json = await fetchFlopsRound(null);
       setData(json);
+      setRawAccum(
+        Array.isArray(json.messages_full)
+          ? json.messages_full
+          : Array.isArray(json.messages)
+            ? json.messages
+            : [],
+      );
+      setOldestRound(typeof json.round_start_index === 'number' ? json.round_start_index : null);
+      setHasMore(Boolean(json.has_more));
     } catch (e) {
       setError(e?.message || String(e));
       setData(null);
+      setRawAccum([]);
+      setHasMore(false);
     } finally {
       setLoading(false);
     }
-  }, [
-    parentConversationId,
-    targetSessionId,
-    agentType,
-    deviceId,
-    cwd,
-    isExecutor,
-    getAuthHeaders,
-    makeKConvWire,
-  ]);
+  }, [parentConversationId, targetSessionId, isExecutor, agentType, deviceId, cwd, getAuthHeaders, fetchFlopsRound]);
+
+  // 加载更早一轮：取 oldestRound 之前一轮，PREPEND 到累积消息头部（保持最旧在前）。
+  const loadMore = useCallback(async () => {
+    if (loadingMore || oldestRound == null || oldestRound <= 0) return;
+    setLoadingMore(true);
+    try {
+      const json = await fetchFlopsRound(oldestRound);
+      const older = Array.isArray(json.messages_full)
+        ? json.messages_full
+        : Array.isArray(json.messages)
+          ? json.messages
+          : [];
+      if (older.length) setRawAccum((prev) => [...older, ...prev]);
+      setOldestRound(typeof json.round_start_index === 'number' ? json.round_start_index : 0);
+      setHasMore(Boolean(json.has_more));
+    } catch (e) {
+      // 加载更早失败不清空已显示内容，仅提示。
+      setError(e?.message || String(e));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingMore, oldestRound, fetchFlopsRound]);
 
   useEffect(() => {
     if (!open) {
       setData(null);
       setError('');
       setLoading(false);
+      setRawAccum([]);
+      setOldestRound(null);
+      setHasMore(false);
+      setLoadingMore(false);
       return;
     }
     fetchView();
@@ -185,34 +228,11 @@ export default function SubagentViewModal({
     return buildExecutorSubagentBlock(data, targetSessionId, agentType);
   }, [data, locked, isExecutor, agentType, targetSessionId]);
 
-  // flops：用普通对话消息渲染器渲染子对话（raw OpenAI messages → 本地气泡）。
+  // flops：用普通对话消息渲染器渲染子对话（累积的 raw OpenAI messages → 本地气泡；最旧在前）。
   const flopsMessages = useMemo(() => {
     if (!data || locked || isExecutor) return null;
-    const raw = Array.isArray(data.messages_full)
-      ? data.messages_full
-      : Array.isArray(data.messages)
-        ? data.messages
-        : [];
-    const local = rawMessagesToLocal(raw);
-    // 临时诊断（dev 控制台）：定位「工具卡不显示」断点——看 messages_full 是否到手、含几条 tool_calls、
-    // 转换后拼出几个 tool 块。三值可判：无 messages_full→服务端/响应问题；有但 toolBlocks=0→数据问题；
-    // toolBlocks>0 却不显示→ChatMessageList 陈旧。诊断完删。
-    try {
-      const toolCallMsgs = raw.filter((m) => Array.isArray(m && m.tool_calls) && m.tool_calls.length).length;
-      const toolBlocks = local.reduce(
-        (n, m) => n + ((m && m.blocks ? m.blocks : []).filter((b) => b && b.type === 'tool').length),
-        0,
-      );
-      // eslint-disable-next-line no-console
-      console.debug('[subagent_view diag]', {
-        hasMessagesFull: Array.isArray(data.messages_full),
-        rawCount: raw.length,
-        toolCallMsgs,
-        toolBlocks,
-      });
-    } catch { /* noop */ }
-    return local;
-  }, [data, locked, isExecutor]);
+    return rawMessagesToLocal(rawAccum);
+  }, [data, locked, isExecutor, rawAccum]);
 
   if (!open) return null;
 
@@ -294,6 +314,19 @@ export default function SubagentViewModal({
             // flops：普通对话消息渲染器渲染子对话（与主对话消息流一致）；弹窗 body 已有实底背景，直接渲染。
             <ConversationIdContext.Provider value={targetSessionId || ''}>
               <ToolCardDiagContext.Provider value={() => undefined}>
+                {hasMore ? (
+                  // 更早的轮次在上方：顶部「加载更早」按钮向前翻一轮。
+                  <div className="subagent-view-loadmore">
+                    <button
+                      type="button"
+                      className="subagent-view-loadmore-btn"
+                      onClick={loadMore}
+                      disabled={loadingMore}
+                    >
+                      {loadingMore ? '加载中…' : '加载更早对话'}
+                    </button>
+                  </div>
+                ) : null}
                 <ChatMessageList
                   messages={flopsMessages}
                   assistantLabel="Flops"

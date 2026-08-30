@@ -6834,6 +6834,8 @@ for _dom, _name, _adapter in [
 def _read_conversation_with_kconv(
     user_id: str, conversation_id: str, kconv: Optional[bytes], *, limit: int = 20,
     include_full_messages: bool = False,
+    rounds_mode: bool = False, limit_rounds: int = 1,
+    before_round_index: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """读一个对话的尾部内容。kconv 非空 → 用它**显式**解密消息/标题；kconv 为空 → 明文对话直接读。
     这是「读外部对话」核心 helper，档 A 与档 B 共用。
@@ -6853,7 +6855,41 @@ def _read_conversation_with_kconv(
     except Exception:
         raw_messages = []
     lim = max(1, min(int(limit or 20), 100))
-    tail = raw_messages[-lim:]
+    round_meta: Optional[Dict[str, Any]] = None
+    if rounds_mode:
+        # 轮次语义（弹窗默认只看最近一轮 + 向前翻）：一轮 = 一条 role=user(非 meta) 消息 +
+        # 其后到下一条 user 之前的所有消息（assistant 回复链，含 tool_calls/tool 结果/思考）。
+        # role/isMeta 是明文字段（不进密文），故切分可在解密前完成，避免解密整段历史。
+        disp = [
+            m for m in raw_messages
+            if isinstance(m, dict) and not (m.get("isMeta") or m.get("is_meta"))
+        ]
+        starts = [j for j, m in enumerate(disp) if str(m.get("role") or "") == "user"]
+        # 首条非 user（罕见：spawn 前的前导消息）→ 归入 round 0；去重防 starts 已含 0。
+        if not starts or starts[0] != 0:
+            starts = [0] + [s for s in starts if s != 0]
+        total_rounds = len(starts)
+        lr = max(1, min(int(limit_rounds or 1), 50))
+        if before_round_index is not None:
+            try:
+                bri = int(before_round_index)
+            except (TypeError, ValueError):
+                bri = total_rounds
+            end_round = max(0, min(bri, total_rounds))
+        else:
+            end_round = total_rounds
+        start_round = max(0, end_round - lr)
+        msg_start = starts[start_round] if start_round < total_rounds else len(disp)
+        msg_end = starts[end_round] if end_round < total_rounds else len(disp)
+        tail = disp[msg_start:msg_end]
+        round_meta = {
+            "total_rounds": total_rounds,
+            "round_start_index": start_round,          # 本次返回的最旧一轮下标（0=最早）
+            "round_end_index": max(start_round, end_round - 1),
+            "has_more": start_round > 0,               # 还有更早的轮次可翻
+        }
+    else:
+        tail = raw_messages[-lim:]
     out_msgs: List[Dict[str, Any]] = []
     full_msgs: List[Dict[str, Any]] = []
     for m in tail:
@@ -6905,6 +6941,8 @@ def _read_conversation_with_kconv(
     }
     if include_full_messages:
         result["messages_full"] = full_msgs
+    if round_meta is not None:
+        result.update(round_meta)
     return result
 
 
@@ -7063,6 +7101,8 @@ async def _flops_read_conversation_or_authorize(
     *, user_id: str, requester_conversation_id: str, target: str,
     limit: int = 20, reason: str = "", resume_no_new_request: bool = False,
     include_full_messages: bool = False,
+    rounds_mode: bool = False, limit_rounds: int = 1,
+    before_round_index: Optional[int] = None,
 ) -> Dict[str, Any]:
     """读一个 Flops 对话内容，缺钥时走挂起授权桥。request_conversation_access 与
     subagent_get_session(flops) 共用这条读取/授权路径（S-align 期一收敛）：
@@ -7094,14 +7134,16 @@ async def _flops_read_conversation_or_authorize(
     encrypted = bool(tmeta.get("encrypted"))
     # 档 A-1：明文自有对话 → 服务器直接可读，免授权
     if not encrypted:
-        content = _read_conversation_with_kconv(user_id, target, None, limit=limit, include_full_messages=include_full_messages)
+        content = _read_conversation_with_kconv(user_id, target, None, limit=limit, include_full_messages=include_full_messages,
+            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is None:
             return {"success": False, "error": "读取目标对话失败"}
         return {"success": True, "grade": "A", "access": "plaintext_own", **content}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
     _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:
-        content = _read_conversation_with_kconv(user_id, target, _ck, limit=limit, include_full_messages=include_full_messages)
+        content = _read_conversation_with_kconv(user_id, target, _ck, limit=limit, include_full_messages=include_full_messages,
+            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
         return {"success": True, "grade": "A", "access": "own_subagent_child", **content}
@@ -7109,7 +7151,8 @@ async def _flops_read_conversation_or_authorize(
     # → 像自己 spawn 的 child 一样免授权直通。凭证读不动目标（已删/失效）→ 回落档 B 重新授权。
     _ak = _read_authorized_conversation_kconv(user_id, requester_conversation_id, target)
     if _ak:
-        content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit, include_full_messages=include_full_messages)
+        content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit, include_full_messages=include_full_messages,
+            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is not None:
             return {"success": True, "grade": "A", "access": "authorized_persisted", **content}
     # 档 B：加密且非本对话可解 → 授权解密桥。
@@ -7123,7 +7166,8 @@ async def _flops_read_conversation_or_authorize(
     except Exception:
         _granted = None
     if _granted:
-        content = _read_conversation_with_kconv(user_id, target, _granted, limit=limit, include_full_messages=include_full_messages)
+        content = _read_conversation_with_kconv(user_id, target, _granted, limit=limit, include_full_messages=include_full_messages,
+            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is None:
             return {"success": False, "error": "读取目标对话失败（授权已到但读取失败）"}
         return {"success": True, "grade": "B", "access": "authorized_once", **content,
@@ -14585,6 +14629,16 @@ async def get_subagent_conversation_view(
         raise HTTPException(status_code=404, detail="发起方对话不存在或不属于你")
     limit = max(1, min(int(request.get("limit") or 20), 100))
     kconv_wire = str(request.get("k_conv_wire") or "").strip() or None
+    # 轮次分页（对齐 claude：默认只看最近一轮 + 「加载更早」向前翻）。limit_rounds=N 取最近 N 轮；
+    # before_round_index=K 取 K 之前的 N 轮（客户端把当前最旧轮下标回传实现向前翻）。
+    limit_rounds = max(1, min(int(request.get("limit_rounds") or 1), 50))
+    _bri = request.get("before_round_index")
+    before_round_index = None
+    if _bri is not None:
+        try:
+            before_round_index = int(_bri)
+        except (TypeError, ValueError):
+            before_round_index = None
 
     _tok = None
     if kconv_wire:
@@ -14604,6 +14658,7 @@ async def get_subagent_conversation_view(
             reason="客户端查看子对话内容",
             resume_no_new_request=True,
             include_full_messages=True,  # 弹窗用普通对话渲染器展示，需 tool_calls/tool_call_id 拼工具卡
+            rounds_mode=True, limit_rounds=limit_rounds, before_round_index=before_round_index,
         )
     finally:
         if _tok is not None:
