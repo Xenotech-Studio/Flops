@@ -1416,6 +1416,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
   const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
+  // 保护模式（Safe Mode，W3）：默认关。开启后 CocoderFileView 停自动保存（手动 Cmd+S 仍可存），
+  // 防误覆盖执行端文件。随工作区持久化到 cocoder 桶（对齐 Desktop）。
+  const [cocoderSafeMode, setCocoderSafeMode] = useState(false);
   // 实时快照 ref（handler 里 setState 后立刻读当前值；直接在渲染期赋值，同 Desktop cocoder 口径）。
   const cocoderOpenProjectIdsRef = useRef([]);
   const cocoderActiveProjectIdRef = useRef(null);
@@ -1423,12 +1426,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cocoderActiveFileKeyRef = useRef(null);
   const cocoderPreviewFileKeyRef = useRef(null);
   const cocoderExpandedKeysRef = useRef([]);
+  const cocoderSafeModeRef = useRef(false);
   cocoderOpenProjectIdsRef.current = cocoderOpenProjectIds;
   cocoderActiveProjectIdRef.current = cocoderActiveProjectId;
   cocoderOpenFileKeysRef.current = cocoderOpenFileKeys;
   cocoderActiveFileKeyRef.current = cocoderActiveFileKey;
   cocoderPreviewFileKeyRef.current = cocoderPreviewFileKey;
   cocoderExpandedKeysRef.current = cocoderExpandedKeys;
+  cocoderSafeModeRef.current = cocoderSafeMode;
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
@@ -1953,6 +1958,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         ];
         setCocoderExpandedKeys(eKeys);
         cocoderExpandedKeysRef.current = eKeys;
+        const sm = layout.safe_mode === true;
+        setCocoderSafeMode(sm);
+        cocoderSafeModeRef.current = sm;
         return hydrateDone();
       }
       cwDocIds = layout.doc_ids;
@@ -2013,6 +2021,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         : [];
       setCocoderExpandedKeys(ccExpanded);
       cocoderExpandedKeysRef.current = ccExpanded;
+      const ccSm = cc?.safe_mode === true;
+      setCocoderSafeMode(ccSm);
+      cocoderSafeModeRef.current = ccSm;
     }
     if (mode === 'default') {
       cowriterLayoutApplyGenRef.current += 1;
@@ -2359,11 +2370,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         open_files: files,
         active_file: activeFile,
         preview_file: pv && files.includes(pv) ? pv : null,
+        safe_mode: cocoderSafeModeRef.current,
         expanded_keys: [...cocoderExpandedKeysRef.current],
       });
     },
     [pushCowriterLayoutToServer],
   );
+
+  // 切换保护模式（W3）：翻转 + 同步 ref（供 CocoderFileView 保存闭包读新值）+ 落库 cocoder 桶。
+  const toggleCocoderSafeMode = useCallback(() => {
+    const next = !cocoderSafeModeRef.current;
+    cocoderSafeModeRef.current = next;
+    setCocoderSafeMode(next);
+    persistCocoderLayout(
+      cocoderOpenProjectIdsRef.current,
+      cocoderActiveProjectIdRef.current,
+      cocoderOpenFileKeysRef.current,
+      cocoderActiveFileKeyRef.current,
+    );
+  }, [persistCocoderLayout]);
 
   const openCocoderFile = useCallback(
     ({ deviceId, path } = {}, { preview = false } = {}) => {
@@ -8242,6 +8267,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onRemoveRoot={removeCocoderRoot}
                   expandedKeys={cocoderExpandedKeys}
                   onExpandedChange={handleCocoderExpandedChange}
+                  safeMode={cocoderSafeMode}
+                  onToggleSafeMode={toggleCocoderSafeMode}
                   paneActive
                 />
                 <div
