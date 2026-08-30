@@ -113,6 +113,7 @@ import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar
 import CoplannerPane from '../components/CoplannerPane.jsx';
 import CoplannerProjectTreeSidebar from '../components/CoplannerProjectTreeSidebar.jsx';
 import SidebarModeSwitcher from '../components/SidebarModeSwitcher.jsx';
+import LeftPaneModeMenu from '../components/LeftPaneModeMenu.jsx';
 import './coplanner.css';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
@@ -633,13 +634,25 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
 }
 
 /**
- * Cocoder 左区顶栏「树开关」（Web W2）：CocoderPane 的内联文件树抽屉靠 LeadControls 的
- * 这个按钮开合（onToggleTree），不传 LeadControls 则抽屉无开关、树永远打不开。
- * Web 的模式切换走顶部 SidebarModeSwitcher，故这里只保留树图标（不含 Desktop 的模式下拉）。
+ * Cocoder 左区顶栏 LeadControls（Web W2，照 Desktop LeftPaneLeadControls 同款）：
+ * 「模式切换下拉 + 分隔 + 文件树开关」的组合胶囊。CocoderPane 注入此组件到内联树头部。
+ *   · 左：LeftPaneModeMenu —— 四模态互切下拉（当前态高亮），与顶部 SidebarModeSwitcher 两处都能切
+ *   · 右：树图标按钮 —— 开合内联文件树抽屉（onToggleTree）；不传 LeadControls 则抽屉无开关打不开
+ * mode/onSelectMode/activeModes 由 CocoderPane 透传（= Web 的 chatLayoutMode / switchLeftPaneMode /
+ * activeLeftPaneModes）。
  */
-function CocoderTreeLeadControls({ onToggleTree, treeOpen = false, treeAriaControls }) {
+function CocoderTreeLeadControls({
+  mode,
+  onSelectMode,
+  activeModes,
+  onToggleTree,
+  treeOpen = false,
+  treeAriaControls,
+}) {
   return (
     <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
+      <LeftPaneModeMenu mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} />
+      <span className="cowriter-doc-lead-divider" aria-hidden />
       <button
         type="button"
         className="cowriter-doc-catalog-inline-btn"
