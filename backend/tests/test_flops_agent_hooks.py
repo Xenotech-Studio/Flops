@@ -159,7 +159,6 @@ def _br_stub_module(**over):
         get_model_vision_capabilities=lambda m: {},
         thinking_kwargs_smart=lambda m, **k: {},
         default_thinking_strength_for_model=lambda m, measured=None: "off",
-        _vision_multimodal_step0_should_omit_tools=lambda step, msgs: False,
         get_litellm_model_and_kwargs=lambda m: (m, {}),
     )
     stubs.update(over)
@@ -186,24 +185,10 @@ def test_build_request_builds_completion_kw():
     assert kw["messages"] == [{"role": "user", "content": "hi"}]
     assert kw["temperature"] == 0.5
     assert kw["tools"] is tools
-    assert hooks.omit_tools_for_vision is False
     assert hooks.call_messages == [{"role": "user", "content": "hi"}]
     assert hooks.request_params["model"] == "gpt-x"
     assert marks == ["completion_kw_built"]  # timing marker fired once
     print("test_build_request_builds_completion_kw OK")
-
-
-def test_build_request_omits_tools_for_vision_step0():
-    _br_stub_module(_vision_multimodal_step0_should_omit_tools=lambda step, msgs: True)
-    hooks = _mk_runner()
-    ctx = _ctx(model_for_user="gpt-v", available_tools=[{"x": 1}],
-               msgs_before_context_cache=[{"role": "user", "content": "img"}],
-               request_start_time=0.0)
-    ctx.step = 0
-    kw = _run(hooks._build_completion_kw())
-    assert "tools" not in kw  # vision step-0 omits tools
-    assert hooks.omit_tools_for_vision is True
-    print("test_build_request_omits_tools_for_vision_step0 OK")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
