@@ -928,6 +928,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [],
   );
+  /** 「打开原对话」（flops 子对话）：Web 在新浏览器标签页打开该对话路由 /c/{id}。 */
+  const handleOpenConversation = useCallback((cid) => {
+    const id = String(cid || '').trim();
+    if (!id) return;
+    try {
+      window.open(`/c/${encodeURIComponent(id)}`, '_blank', 'noopener,noreferrer');
+    } catch {
+      /* ignore */
+    }
+  }, []);
   /**
    * 为指定对话（此处传父/当前对话 id）生成 k_conv_wire：取本机缓存的该对话 K_conv，
    * 用 transport.pub 包成 wire（与改名 / 续聊 / access decision 完全同一套原语）。
@@ -8117,6 +8127,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         cwd={subagentViewCwd}
         getAuthHeaders={getAuthHeaders}
         makeKConvWire={makeKConvWire}
+        onOpenConversation={handleOpenConversation}
       />
       <ConversationDiagModal
         open={diagModalOpen}
@@ -8619,6 +8630,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     onEditComposerBridgeClear={onEditComposerBridgeClear}
                     onShowMessageDetails={handleShowMessageDetails}
                     onOpenSubagentView={handleOpenSubagentView}
+                    onOpenConversation={handleOpenConversation}
                   />
                   {reloadPending ? (
                     <div className="chat-reload-pending-banner" aria-live="polite">

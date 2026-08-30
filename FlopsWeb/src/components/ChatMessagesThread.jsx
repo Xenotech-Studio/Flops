@@ -46,7 +46,8 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.onEditComposerBridgeReady === next.onEditComposerBridgeReady &&
     prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
     prev.onShowMessageDetails === next.onShowMessageDetails &&
-    prev.onOpenSubagentView === next.onOpenSubagentView
+    prev.onOpenSubagentView === next.onOpenSubagentView &&
+    prev.onOpenConversation === next.onOpenConversation
   );
 }
 
@@ -91,6 +92,7 @@ function ChatMessagesThreadInner({
   onEditComposerBridgeClear,
   onShowMessageDetails,
   onOpenSubagentView,
+  onOpenConversation,
 }) {
   const canContinueAgentTail =
     messages.length > 0 && messages[messages.length - 1]?.role === 'assistant';
@@ -172,6 +174,7 @@ function ChatMessagesThreadInner({
             content={block.content}
             variant="injection"
             onOpenSubagentView={onOpenSubagentView}
+          onOpenConversation={onOpenConversation}
           />
         </div>
       );
@@ -226,6 +229,7 @@ function ChatMessagesThreadInner({
           onActivateCowriterFromDoc={cowriterFromDoc}
           onFocusCoplannerTask={onFocusCoplannerTask}
           onOpenSubagentView={onOpenSubagentView}
+          onOpenConversation={onOpenConversation}
         />
       );
     }
@@ -281,6 +285,7 @@ function ChatMessagesThreadInner({
           renderBlock={renderBlock}
           onShowMessageDetails={onShowMessageDetails}
           onOpenSubagentView={onOpenSubagentView}
+          onOpenConversation={onOpenConversation}
         />
       )}
       <div ref={messagesEndRef} />

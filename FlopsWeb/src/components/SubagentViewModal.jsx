@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ExternalLink } from 'lucide-react';
 import {
   ToolBlockRenderer,
   ChatMessageList,
@@ -58,6 +59,7 @@ export default function SubagentViewModal({
   cwd,
   getAuthHeaders,
   makeKConvWire,
+  onOpenConversation,
 }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -277,6 +279,18 @@ export default function SubagentViewModal({
             ) : null}
           </div>
           <div className="subagent-view-modal-actions">
+            {!isExecutor && targetSessionId && typeof onOpenConversation === 'function' ? (
+              // 「打开原对话」（仅 flops）：新标签页打开该子对话。
+              <button
+                type="button"
+                className="subagent-view-refresh"
+                onClick={() => onOpenConversation(targetSessionId)}
+                title="打开原对话"
+                aria-label="打开原对话"
+              >
+                <ExternalLink size={14} aria-hidden="true" />
+              </button>
+            ) : null}
             <button
               type="button"
               className="subagent-view-refresh"
