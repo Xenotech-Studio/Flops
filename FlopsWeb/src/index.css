@@ -190,11 +190,5 @@ html[data-theme="dark"] *::-webkit-scrollbar-thumb:hover {
   background-color: rgba(255, 255, 255, 0.42);
 }
 
-/* ---------- 主题切换：全局统一淡入淡出 ---------- */
-/* 切换瞬间临时挂在 <html> 上，让 sidebar/topbar/tool-card 等所有元素同时渐变 */
-html.theme-switching *,
-html.theme-switching *::before,
-html.theme-switching *::after {
-  transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease,
-    box-shadow 0.2s ease !important;
-}
+/* 主题切换为瞬时（对齐 Desktop）：不再用全局 theme-switching 过渡——
+   渐变遮罩(background-image)无法参与 background-color 过渡、会先 snap 造成不同步，故全部瞬时以保证同步。 */
