@@ -8,6 +8,8 @@ REST /api/remote_mic/*：
                                      status=disconnected 即电脑已断开，录音页就地结束
     POST /invite/{invite_id}/accept  手机进录音页：pending→accepted、TTL 升到会话级，
                                      SSE(event=accepted) 电脑清 60s 邀请定时器、chip 变已连接
+    POST /invite/{invite_id}/send    手机点「发送」：SSE(event=send) 电脑把 composer 内容发出去。
+                                     不改状态、连接继续；非 accepted 回 ok=False，兼一次探活
     POST /invite/{invite_id}/bye     手机关闭录音页：accepted→closed，SSE(event=bye) 电脑清 chip
     POST /invite/{invite_id}/disconnect  电脑断开连接：accepted→disconnected，SSE(event=bye)
                                      手机录音页就地结束（按住前轮询仍在，兜底 SSE 断线）
@@ -124,7 +126,7 @@ def mark_invite_accepted(r, rec: Dict[str, Any], *, session_id: str) -> None:
 
 
 async def _emit_connection_event(user_id: str, rec: Dict[str, Any], event: str) -> None:
-    """连接级 SSE（accepted/bye）：与 asr.py 的识别帧同走 remote_dictation 通道。
+    """连接级 SSE（accepted/send/bye）：与 asr.py 的识别帧同走 remote_dictation 通道。
     用户级广播两端各取所需：电脑端 index.js 按 forward_device_id 过滤后派发给发起邀请的
     composer pill；手机端 ConversationContext 把 bye 按 invite_id 发到 remoteMicInviteBus
     （电脑主动 disconnect 时录音页就地结束）。"""
@@ -551,6 +553,31 @@ async def remote_mic_invite_ping(
         except Exception as e:
             logger.warning("[remote_mic] ping save failed invite=%s: %s", invite_id, e)
     return {"invite_id": invite_id, "status": rec.get("status")}
+
+
+@router.post("/api/remote_mic/invite/{invite_id}/send")
+async def remote_mic_invite_send(
+    invite_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """手机端点「发送」：让电脑把 composer 里已经落下的听写文字真正发出去（等同用户在电脑上
+    点发送按钮）。**纯转发一条 SSE，不改邀请状态** —— 连接继续，用户可以接着说下一条。
+
+    只对 accepted 有效；其余状态（电脑已断开 / 邀请过期）原样返回 ok=False + status，手机据此
+    走既有失效路径就地结束录音页 —— 于是这个按钮顺带兼了一次「电脑还在吗」的探活。
+
+    电脑侧真正的发送门槛（composer 是否为空、附件是否传完、agent 在跑时入待发队列）全在
+    ChatConversationPanel.handleSendMessage 里，本端不做也做不了判断：手机不知道电脑
+    composer 的内容。所以 ok=True 只代表「指令已送达电脑」，不代表「消息已发出」。"""
+    r = _redis()
+    rec = load_invite(r, invite_id)
+    if not rec or rec.get("user_id") != user_id:
+        return {"invite_id": invite_id, "status": "expired", "ok": False}
+    status = rec.get("status") or "expired"
+    if status != "accepted":
+        return {"invite_id": invite_id, "status": status, "ok": False}
+    await _emit_connection_event(user_id, rec, "send")
+    return {"invite_id": invite_id, "status": status, "ok": True}
 
 
 @router.post("/api/remote_mic/invite/{invite_id}/bye")
