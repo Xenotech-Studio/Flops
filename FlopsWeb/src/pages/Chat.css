@@ -4535,3 +4535,99 @@ html[data-theme="dark"] .slash-skill-menu {
   color: rgba(255, 255, 255, 0.6);
 }
 
+
+/* ── Cocoder 左区顶栏「模式切换下拉」（Web W2，照 Desktop cowriter-desktop.css 搬） ──
+   触发按钮 = ModeSwitchIcon（当前模式图标 + 循环箭头角标缺口）；点击弹 portal 下拉切模式。
+   与顶部 SidebarModeSwitcher 两处都能切。 */
+.mode-switch-icon {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.mode-switch-icon__main {
+  -webkit-mask: radial-gradient(
+    circle at 100% 100%,
+    transparent var(--msi-notch),
+    #000 calc(var(--msi-notch) + 0.4px)
+  );
+  mask: radial-gradient(
+    circle at 100% 100%,
+    transparent var(--msi-notch),
+    #000 calc(var(--msi-notch) + 0.4px)
+  );
+}
+.mode-switch-icon__badge {
+  position: absolute;
+  right: calc(-1 * var(--msi-shift, 0px));
+  bottom: calc(-1 * var(--msi-shift, 0px));
+  color: currentColor;
+}
+.cowriter-doc-lead-divider {
+  flex: 0 0 1px;
+  width: 1px;
+  align-self: center;
+  height: calc(var(--cowriter-doc-tab-capsule-height, 32px) - 12px);
+  background: color-mix(in srgb, var(--color-text, #111111) 12%, transparent);
+}
+html[data-theme="dark"] .cowriter-doc-lead-divider {
+  background: color-mix(in srgb, #ffffff 16%, transparent);
+}
+.cowriter-doc-mode-menu {
+  position: fixed;
+  z-index: 25;
+  padding: 6px 0;
+  margin: 0;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 80%, transparent);
+  background: var(--color-bg, #ffffff);
+  color: var(--color-text, #111827);
+  box-shadow:
+    rgba(15, 15, 15, 0.08) 0px 0px 0px 1px,
+    rgba(15, 15, 15, 0.12) 0px 4px 16px;
+}
+.cowriter-doc-mode-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+.cowriter-doc-mode-menu-item-icon {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+.cowriter-doc-mode-menu-item:hover {
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.cowriter-doc-mode-menu-item--active {
+  font-weight: 600;
+  background: color-mix(in srgb, var(--color-bg-muted, #f3f4f6) 70%, var(--color-border, #e5e5e5));
+}
+.cowriter-doc-mode-menu-item--active .cowriter-doc-mode-menu-item-icon {
+  color: var(--color-text);
+}
+html[data-theme="dark"] .cowriter-doc-mode-menu {
+  background: color-mix(in srgb, var(--color-bg) 96%, var(--color-border));
+  border-color: color-mix(in srgb, var(--color-border) 72%, transparent);
+  box-shadow:
+    rgba(0, 0, 0, 0.35) 0px 0px 0px 1px,
+    rgba(0, 0, 0, 0.45) 0px 8px 24px;
+}
+html[data-theme="dark"] .cowriter-doc-mode-menu-item:hover {
+  background: color-mix(in srgb, var(--color-bg) 88%, var(--color-border));
+}
+html[data-theme="dark"] .cowriter-doc-mode-menu-item--active {
+  background: color-mix(in srgb, var(--color-bg) 78%, var(--color-border));
+}
