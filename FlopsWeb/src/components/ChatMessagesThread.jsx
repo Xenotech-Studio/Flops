@@ -167,7 +167,12 @@ function ChatMessagesThreadInner({
       // 穿插进当前 turn 的后台任务事件：inline 灰条，与独立触发卡同款外观
       return (
         <div key={`${keyPrefix}-taskevent-${blockIdx}`} className="task-event-inline">
-          <TaskEventCard taskEvent={block.task_event} content={block.content} variant="injection" />
+          <TaskEventCard
+            taskEvent={block.task_event}
+            content={block.content}
+            variant="injection"
+            onOpenSubagentView={onOpenSubagentView}
+          />
         </div>
       );
     }
@@ -275,6 +280,7 @@ function ChatMessagesThreadInner({
           canContinueAgentTail={canContinueAgentTail}
           renderBlock={renderBlock}
           onShowMessageDetails={onShowMessageDetails}
+          onOpenSubagentView={onOpenSubagentView}
         />
       )}
       <div ref={messagesEndRef} />
