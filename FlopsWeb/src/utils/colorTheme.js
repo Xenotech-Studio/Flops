@@ -54,44 +54,15 @@ export function pathUsesFixedLightChrome(pathname) {
   );
 }
 
-let __themeSwitchTimer = null;
-
-/** 同步到 <html data-theme>，供 CSS 与首屏内联脚本一致 */
+/**
+ * 同步到 <html data-theme>，供 CSS 与首屏内联脚本一致。
+ * 瞬时切换（对齐 Desktop）：全页同帧一起变，不做 0.2s 淡入淡出——渐变遮罩(background-image)
+ * 不可 animate，只会瞬时 snap，与纯色元素的 0.2s 过渡不同步，故索性全部瞬时以保证同步。
+ */
 export function applyColorThemeToDocument(effective) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   const next = effective === 'dark' ? 'dark' : 'light';
-  const current = root.getAttribute('data-theme');
-
-  const commit = () => {
-    root.setAttribute('data-theme', next);
-    root.style.colorScheme = next;
-  };
-
-  // 首屏 / 无变化：直接落值，不做过渡
-  const canAnimate =
-    typeof window !== 'undefined' &&
-    typeof window.requestAnimationFrame === 'function' &&
-    current &&
-    current !== next;
-
-  if (!canAnimate) {
-    commit();
-    return;
-  }
-
-  // 给全局加统一的淡入淡出，让所有元素同时渐变到暗/亮色
-  root.classList.add('theme-switching');
-  if (__themeSwitchTimer) clearTimeout(__themeSwitchTimer);
-
-  // 先触发 transition 注册（下一帧）再变 data-theme
-  window.requestAnimationFrame(() => {
-    commit();
-  });
-
-  // 略长于 transition 时长，留余量后移除类
-  __themeSwitchTimer = setTimeout(() => {
-    root.classList.remove('theme-switching');
-    __themeSwitchTimer = null;
-  }, 300);
+  root.setAttribute('data-theme', next);
+  root.style.colorScheme = next;
 }
