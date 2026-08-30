@@ -6,14 +6,16 @@
   z-index: 1200;
   background: rgba(15, 23, 42, 0.45);
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: center;
-  padding: 48px 16px 24px;
+  padding: 24px 16px;
   overflow-y: auto;
 }
 
 .subagent-view-modal {
   width: min(720px, 100%);
+  /* 高度贴合内容：少内容矮、多内容到 max-height 后 body 内部滚动 */
+  height: auto;
   max-height: min(85vh, 860px);
   display: flex;
   flex-direction: column;
@@ -101,7 +103,8 @@
 .subagent-view-modal-body {
   padding: 14px 16px 18px;
   overflow-y: auto;
-  flex: 1;
+  /* basis=auto：随内容自适应；容器到 max-height 时收缩并内部滚动 */
+  flex: 1 1 auto;
   min-height: 0;
 }
 
