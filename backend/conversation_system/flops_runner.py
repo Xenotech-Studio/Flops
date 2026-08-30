@@ -51,7 +51,6 @@ from helpers.flowdoc_gate import _flowdoc_coerce_write_to_read_if_gate_blocked
 from tools.message_normalize import (
     _extract_text_from_message_content,
     format_message_metadata,
-    _vision_multimodal_step0_should_omit_tools,
 )
 from tools.sensitive_review import (
     _get_ask_user_question_key,
@@ -719,7 +718,6 @@ class FlopsRunner(Runner):
         self.last_call_meta: Any = None
         self.call_messages: Any = None
         self.request_params: Any = None
-        self.omit_tools_for_vision = False
         self.had_tools = False
         self._step_started_at: Any = None
         # ── 每步计时打点标志 ─────────────────────────────────────────────
@@ -2340,10 +2338,9 @@ class FlopsRunner(Runner):
 
     async def _build_completion_kw(self):
         """本步 LLM completion kwargs（原基类 build_request 体）：dashscope 显式
-        cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 → 视觉首轮省 tools
-        判定 → 请求落盘 → litellm model/kwargs + smart thinking → 组装。
-        输入取 scratch；旁路输出（call_messages / omit_tools_for_vision /
-        request_params）写回 scratch。"""
+        cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 →
+        请求落盘 → litellm model/kwargs + smart thinking → 组装。
+        输入取 scratch；旁路输出（call_messages / request_params）写回 scratch。"""
         model_for_user = self.model_for_user
         available_tools = self.available_tools or []
         step = self.step
@@ -2369,17 +2366,10 @@ class FlopsRunner(Runner):
         call_messages = _rescue_wire.pop("messages")
         _rescue_overrides = _rescue_wire
 
-        _omit_tools_for_vision = _vision_multimodal_step0_should_omit_tools(step, call_messages)
         # 静默救回 prefill 步不带 tools（DeepSeek prefix 与 function call 互斥；
         # 救回步的唯一目的是把正文说出来，也确实不需要工具）。
         _rescue_drop_tools = bool(self.reply_rescue and self.reply_rescue.get("drop_tools"))
-        _tools_for_request = [] if (_omit_tools_for_vision or _rescue_drop_tools) else available_tools
-        if _omit_tools_for_vision:
-            logger.info(
-                f"[{request_id}] {_time_offset(request_start_time)} "
-                "多模态首轮本步不传 tools（避免部分供应商丢图）；"
-                "若需强制带工具请设 FLOPS_CHAT_VISION_WITH_TOOLS=1"
-            )
+        _tools_for_request = [] if _rescue_drop_tools else available_tools
 
         write_llm_request_log(
             tag=f"chat_{request_id}_step{step + 1}_stream",
@@ -2392,7 +2382,6 @@ class FlopsRunner(Runner):
                 "model": model_for_user,
                 "messages": call_messages,
                 "tools": _tools_for_request,
-                "vision_step_omits_tools": _omit_tools_for_vision,
                 "stream": True,
                 "context_cache": {
                     "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
@@ -2416,7 +2405,7 @@ class FlopsRunner(Runner):
         )
         logger.info(
             f"[{request_id}] {_time_offset(request_start_time)} "
-            f"请求 LLM acompletion stream=True（tools={'omit' if _omit_tools_for_vision else len(available_tools)}，"
+            f"请求 LLM acompletion stream=True（tools={len(_tools_for_request)}，"
             f"thinking={_thk_label}）"
         )
         _completion_kw: Dict[str, Any] = {
@@ -2426,7 +2415,7 @@ class FlopsRunner(Runner):
             **_stream_kw,
             **_thinking_kw,
         }
-        if not _omit_tools_for_vision and not _rescue_drop_tools:
+        if not _rescue_drop_tools:
             _completion_kw["tools"] = available_tools
         if _rescue_overrides:
             _completion_kw.update(_rescue_overrides)
@@ -2454,7 +2443,6 @@ class FlopsRunner(Runner):
             "tools_count": len(available_tools) if available_tools else 0,
         }
         self.call_messages = call_messages
-        self.omit_tools_for_vision = _omit_tools_for_vision
         self.request_params = _request_params
         return _completion_kw
 

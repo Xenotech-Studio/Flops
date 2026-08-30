@@ -962,35 +962,6 @@ def _client_chat_message_nonempty(message: Any) -> bool:
     return bool(message)
 
 
-def _messages_include_user_image_url(messages: List[Any]) -> bool:
-    """是否含 OpenAI 多模态 user content（image_url）。用于 vision+tools 兼容性判断。"""
-    for m in messages or []:
-        if not isinstance(m, dict):
-            continue
-        if (m.get("role") or "") != "user":
-            continue
-        c = m.get("content")
-        if not isinstance(c, list):
-            continue
-        for part in c:
-            if isinstance(part, dict) and part.get("type") == "image_url":
-                return True
-    return False
-
-
-def _vision_multimodal_step0_should_omit_tools(step: int, call_messages: List[Any]) -> bool:
-    """
-    首轮且存在用户图片时默认不传 tools：部分路由在「vision + 长 tools列表」同请求下会丢图，模型只见文字。
-    需要保留旧行为时设环境变量 FLOPS_CHAT_VISION_WITH_TOOLS=1。
-    """
-    if step != 0:
-        return False
-    if not _messages_include_user_image_url(call_messages):
-        return False
-    env = (os.getenv("FLOPS_CHAT_VISION_WITH_TOOLS") or "").strip().lower()
-    return env not in ("1", "true", "yes", "on")
-
-
 def _collect_recent_dialog_context(messages, max_items: int = 10):
     context = []
     for msg in messages:
