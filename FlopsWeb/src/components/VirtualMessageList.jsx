@@ -116,6 +116,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   canContinueAgentTail,
   renderBlock,
   onShowMessageDetails,
+  onOpenSubagentView,
   },
   ref,
 ) {
@@ -340,6 +341,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         variant="trigger"
         onReprocess={onReprocess}
         reprocessDisabled={!conversationId || loading || streaming || conversationFetchLoading}
+        onOpenSubagentView={onOpenSubagentView}
       />
     );
   }

@@ -1,4 +1,5 @@
 import { useState, useCallback } from 'react';
+import { Maximize2 } from 'lucide-react';
 import { formatMessageTime } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -85,6 +86,7 @@ export default function TaskEventCard({
   onReprocess,
   reprocessDisabled,
   variant = 'injection',
+  onOpenSubagentView,
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -232,6 +234,40 @@ export default function TaskEventCard({
     </button>
   );
 
+  // 子 agent 完成通知也能「查看对话」：完成事件带 session_id + agent_type，够打开同一个弹窗
+  // （flops 加密 child 的结论不随事件明文带出，点开弹窗由父对话解密补足查看体验）。
+  const canOpenView =
+    isSubagentDone && saSession && SUBAGENT_KIND_LABEL[saKind] && typeof onOpenSubagentView === 'function';
+  const viewBtn = canOpenView ? (
+    <button
+      type="button"
+      className="task-event-viewbtn"
+      title="查看对话"
+      aria-label="查看对话"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenSubagentView({
+          agentType: saKind,
+          sessionId: saSession,
+          title: saLabel,
+          deviceId: ev.device_id,
+          cwd: ev.agent_cwd || ev.cwd,
+        });
+      }}
+    >
+      <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
+    </button>
+  ) : null;
+  // 有查看入口时，头部与图标按钮并排（按钮靠右）；否则头部原样。
+  const headBlock = viewBtn ? (
+    <div className="task-event-headrow">
+      {head}
+      {viewBtn}
+    </div>
+  ) : (
+    head
+  );
+
   // 展开区按事件种类换字段组：exec 的 command/cwd/log 对下载毫无意义，而下载真正要给人看的
   // 是「文件叫什么、多大、存到哪、从哪来」——尤其**保存路径**，那是用户点开这张卡的首要目的。
   const bodyFields = isDownload ? (
@@ -353,7 +389,7 @@ export default function TaskEventCard({
               : 'bubble user-bubble task-event-trigger-bubble'
           }
         >
-          {head}
+          {headBlock}
           {body}
         </div>
         <div className="user-bubble-toolbar" aria-label="后台任务操作">
@@ -386,7 +422,7 @@ export default function TaskEventCard({
   // 穿插：保持灰色全宽 inline
   return (
     <div className={failed ? 'task-event-row task-event-row--failed' : 'task-event-row'}>
-      {head}
+      {headBlock}
       {body}
     </div>
   );
