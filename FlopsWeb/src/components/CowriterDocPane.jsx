@@ -1802,7 +1802,9 @@ export default function CowriterDocPane({
                 ref={tabsScrollRef}
                 style={{
                   '--tab-count': ids.length > 1 ? ids.length : 0,
-                  ...(hideInlineTreeUI ? { '--tab-catalog-w': '0px' } : {}),
+                  '--tab-catalog-w': hideInlineTreeUI
+                    ? '0px'
+                    : 'calc(2 * var(--cowriter-doc-tab-capsule-height) + 1px)',
                 }}
               >
                 {docTabsTrack}
@@ -1814,7 +1816,9 @@ export default function CowriterDocPane({
               ref={tabsScrollRef}
               style={{
                 '--tab-count': ids.length > 1 ? ids.length : 0,
-                ...(hideInlineTreeUI ? { '--tab-catalog-w': '0px' } : {}),
+                '--tab-catalog-w': hideInlineTreeUI
+                    ? '0px'
+                    : 'calc(2 * var(--cowriter-doc-tab-capsule-height) + 1px)',
               }}
             >
               {docTabsTrack}
