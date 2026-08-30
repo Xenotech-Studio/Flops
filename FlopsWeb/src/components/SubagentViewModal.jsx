@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ToolBlockRenderer,
@@ -67,6 +67,9 @@ export default function SubagentViewModal({
   const [oldestRound, setOldestRound] = useState(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  // 滚动锚定：加载更早时先记录「距底距离」，prepend 后按新高度还原 scrollTop，视口不跳。
+  const bodyRef = useRef(null);
+  const pendingAnchorRef = useRef(null);
 
   const isExecutor = agentType === 'claude' || agentType === 'cursor';
 
@@ -187,7 +190,12 @@ export default function SubagentViewModal({
         : Array.isArray(json.messages)
           ? json.messages
           : [];
-      if (older.length) setRawAccum((prev) => [...older, ...prev]);
+      if (older.length) {
+        // prepend 前记录距底距离；useLayoutEffect 在新内容布局后据此还原 scrollTop。
+        const el = bodyRef.current;
+        pendingAnchorRef.current = el ? el.scrollHeight - el.scrollTop : null;
+        setRawAccum((prev) => [...older, ...prev]);
+      }
       setOldestRound(typeof json.round_start_index === 'number' ? json.round_start_index : 0);
       setHasMore(Boolean(json.has_more));
     } catch (e) {
@@ -220,6 +228,15 @@ export default function SubagentViewModal({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  // 加载更早内容布局完成后还原滚动位置：新 scrollTop = 新 scrollHeight − 记录的距底距离，视口不跳。
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (el && pendingAnchorRef.current != null) {
+      el.scrollTop = el.scrollHeight - pendingAnchorRef.current;
+      pendingAnchorRef.current = null;
+    }
+  }, [rawAccum]);
 
   const locked = data && data.status === 'needs_authorization';
   // claude / cursor：仍走真正的工具卡（executor get_session → agent_blocks）。
@@ -280,7 +297,7 @@ export default function SubagentViewModal({
           </div>
         </header>
 
-        <div className="subagent-view-modal-body">
+        <div className="subagent-view-modal-body" ref={bodyRef}>
           {loading && !data ? (
             <div className="subagent-view-state">
               <span className="subagent-view-spinner" />
