@@ -619,6 +619,37 @@ function snapChatThreadToEnd(messagesEndRef, virtualMessageListRef) {
   });
 }
 
+/**
+ * 平滑滚到对话区最底（双击 ↓ 回底专用，对齐 Desktop 的 smooth 动画）：
+ * 1) native smooth 滚到底——虚拟列表在滚动过程中随 scroll 事件按需渲染行、overscan 兜白屏，长对话也不白；
+ * 2) 动画结束（scrollend / 超时兜底）后用 scrollToEnd 瞬时校正到虚拟列表真正末行——
+ *    因容器 scrollHeight = 虚拟列表估算总高，估高≠实高时 native smooth 会停在末行中间（差 <100px 也会
+ *    让黏底判定不成立→不恢复跟随）。校正后落真底 → near-bottom 成立 → 下一拍流式自然恢复跟随（黏底模型不变）。
+ * 加载中无滚动容器时退回瞬时 snapChatThreadToEnd。
+ */
+function smoothSnapChatThreadToEnd(messagesEndRef, virtualMessageListRef) {
+  const list = getChatMessagesScrollEl(messagesEndRef);
+  if (!list) {
+    snapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
+    return;
+  }
+  list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+  let settled = false;
+  const correct = () => {
+    if (settled) return;
+    settled = true;
+    list.removeEventListener('scrollend', correct);
+    if (virtualMessageListRef?.current?.scrollToEnd) {
+      virtualMessageListRef.current.scrollToEnd();
+    } else {
+      list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
+    }
+  };
+  // scrollend（现代浏览器）优先，老浏览器 / 已在底部无滚动不触发时用超时兜底；先到者为准（settled 去重）
+  list.addEventListener('scrollend', correct);
+  setTimeout(correct, 700);
+}
+
 /** 将 `[data-flops-context-compress-anchor]` 滚到对话区垂直方向大致居中 */
 function scrollChatToContextCompressCentered(messagesEndRef) {
   const container = getChatMessagesScrollEl(messagesEndRef);
@@ -4027,8 +4058,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * Cmd/Ctrl+箭头作为别名一并接管（macOS 上 Cmd+↑↓ 原生跳顶/底会被 preventDefault 接过来；
    *   Ctrl+↑↓ 被系统 Mission Control 拦截、接不到属正常）。
    * 暂停/恢复流式跟随不靠布尔：Web 是「近底才跟」的黏底模型（scrollThreadIfNearBottom，100px 阈值）——
-   * 往上滚离开底部→黏底判定失效→自动暂停；双击 ↓ 用 snapChatThreadToEnd 贴到虚拟列表真正末尾，
-   * 下一拍流式 near-bottom 成立→自然恢复跟随（用 scrollToEnd 而非裸 scrollTop，避免停在末行中间）。
+   * 往上滚离开底部→黏底判定失效→自动暂停；双击 ↓ 用 smoothSnapChatThreadToEnd 平滑滚到末尾（动画后瞬时校正落真底），
+   * 下一拍流式 near-bottom 成立→自然恢复跟随。
    */
   useEffect(() => {
     const DBL_TAP_MS = 350; // 两次单击 ↓ 触发「到底」的窗口
@@ -4121,11 +4152,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         return;
       }
 
-      // 双击 ↓ → 到底
+      // 双击 ↓ → 到底（平滑动画，对齐 Desktop）
       if (e.key === 'ArrowDown' && lastDownTapTime && now - lastDownTapTime < DBL_TAP_MS) {
         lastDownTapTime = 0;
         stop();
-        snapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
+        smoothSnapChatThreadToEnd(messagesEndRef, virtualMessageListRef);
         return;
       }
 
