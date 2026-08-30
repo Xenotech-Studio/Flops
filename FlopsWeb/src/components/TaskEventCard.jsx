@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import { Maximize2 } from 'lucide-react';
+import { ExternalLink, Maximize2 } from 'lucide-react';
 import { formatMessageTime } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -87,6 +87,7 @@ export default function TaskEventCard({
   reprocessDisabled,
   variant = 'injection',
   onOpenSubagentView,
+  onOpenConversation,
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -258,15 +259,34 @@ export default function TaskEventCard({
       <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
     </button>
   ) : null;
-  // 有查看入口时，头部与图标按钮并排（按钮靠右）；否则头部原样。
-  const headBlock = viewBtn ? (
-    <div className="task-event-headrow">
-      {head}
-      {viewBtn}
-    </div>
-  ) : (
-    head
-  );
+  // 「打开原对话」：仅 flops（claude/cursor 会话不是 Flops 对话，无处可跳）+ 有 session_id。
+  const canOpenConv =
+    isSubagentDone && saSession && saKind === 'flops' && typeof onOpenConversation === 'function';
+  const openBtn = canOpenConv ? (
+    <button
+      type="button"
+      className="task-event-viewbtn"
+      title="打开原对话"
+      aria-label="打开原对话"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenConversation(saSession);
+      }}
+    >
+      <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
+    </button>
+  ) : null;
+  // 有入口按钮时，头部与图标按钮并排（查看在前、打开在后，靠右）；否则头部原样。
+  const headBlock =
+    viewBtn || openBtn ? (
+      <div className="task-event-headrow">
+        {head}
+        {viewBtn}
+        {openBtn}
+      </div>
+    ) : (
+      head
+    );
 
   // 展开区按事件种类换字段组：exec 的 command/cwd/log 对下载毫无意义，而下载真正要给人看的
   // 是「文件叫什么、多大、存到哪、从哪来」——尤其**保存路径**，那是用户点开这张卡的首要目的。
