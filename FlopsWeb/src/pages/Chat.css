@@ -4260,11 +4260,20 @@ html[data-theme="dark"] .slash-skill-menu {
   flex: 1 1 auto;
   min-width: 0;
 }
-/* 有按钮时箭头移出 head 当 headrow 直接子（在按钮右边）：trigger 黑底气泡里补回白色箭头
-   （原 .task-event-head--trigger .task-event-caret 后代选择器此时匹配不到）。 */
-.task-event-trigger-bubble .task-event-headrow > .task-event-caret {
-  color: rgba(255, 255, 255, 0.7);
-  opacity: 1;
+/* trigger 黑底气泡：查看/打开/箭头三个图标按钮统一浅色 + hover 浅底（灰色在黑底上对比不足）。 */
+.task-event-trigger-bubble .task-event-viewbtn {
+  color: rgba(255, 255, 255, 0.72);
+}
+.task-event-trigger-bubble .task-event-viewbtn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+/* 箭头按钮（复用 .task-event-viewbtn）：ChevronDown 展开旋转 180°，带过渡动画。 */
+.task-event-caretbtn svg {
+  transition: transform 0.18s ease;
+}
+.task-event-caretbtn.is-open svg {
+  transform: rotate(180deg);
 }
 /* 「查看对话」icon 按钮：无边框/无底、灰色，hover 才出浅底（与 spawn 卡 icon button 一致） */
 .task-event-viewbtn {
@@ -4272,6 +4281,9 @@ html[data-theme="dark"] .slash-skill-menu {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  /* 至少 24px 命中区（图标 13~14px + 内边距），查看/打开/箭头三者同尺寸 */
+  min-width: 24px;
+  min-height: 24px;
   color: #6b7280;
   background: transparent;
   border: none;

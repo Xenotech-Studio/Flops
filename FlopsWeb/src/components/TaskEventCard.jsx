@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import { ExternalLink, Maximize2 } from 'lucide-react';
+import { ChevronDown, ExternalLink, Maximize2 } from 'lucide-react';
 import { formatMessageTime } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -257,16 +257,31 @@ export default function TaskEventCard({
     </button>
   ) : null;
   const hasHeadButtons = Boolean(viewBtn || openBtn);
-  // 箭头元素：无按钮时留在 head 内（原样）；有按钮时移到按钮**右边**当独立可点开关，
-  // 保证「箭头永远在最右、按钮组在箭头左边」。
-  const caretEl = (
+  // 无按钮：箭头留在 head 内（原字符样式，不动）。
+  const headCaret = (
     <span
       className={open ? 'task-event-caret task-event-caret--open' : 'task-event-caret'}
       aria-hidden="true"
-      {...(hasHeadButtons ? { onClick: () => setOpen((v) => !v), style: { cursor: 'pointer' } } : {})}
     >
       ⌄
     </span>
+  );
+  // 有按钮：箭头做成独立图标按钮，与查看/打开同款（.task-event-viewbtn：灰色/白色、hover 浅底、
+  // 24px 命中区），ChevronDown 展开旋转 180°（.is-open + CSS transition）。
+  const caretBtn = (
+    <button
+      type="button"
+      className={`task-event-viewbtn task-event-caretbtn${open ? ' is-open' : ''}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        setOpen((v) => !v);
+      }}
+      title={open ? '收起' : '展开'}
+      aria-label={open ? '收起' : '展开'}
+      aria-expanded={open}
+    >
+      <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+    </button>
   );
 
   const head = (
@@ -281,17 +296,17 @@ export default function TaskEventCard({
       <span className="task-event-title">{title}</span>
       <span className="task-event-desc">{desc}</span>
       <span className="task-event-status">{summary}</span>
-      {hasHeadButtons ? null : caretEl}
+      {hasHeadButtons ? null : headCaret}
     </button>
   );
 
-  // 有入口按钮时：head(标题…摘要, flex:1) + 打开原对话 + 查看对话 + 箭头（箭头最右）；否则头部原样。
+  // 有入口按钮时：head(标题…摘要, flex:1) + 打开原对话 + 查看对话 + 箭头按钮（箭头最右）；否则头部原样。
   const headBlock = hasHeadButtons ? (
     <div className="task-event-headrow">
       {head}
       {openBtn}
       {viewBtn}
-      {caretEl}
+      {caretBtn}
     </div>
   ) : (
     head
