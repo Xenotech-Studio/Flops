@@ -177,7 +177,7 @@ export default function TaskEventCard({
           ? '浏览器等待出错'
           : '浏览器等待超时'
       : isWechat
-        ? wxSession || '微信消息'
+        ? wxSender || wxSession || '微信消息'
         : isSubagentDone
           ? `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
           : '后台任务完成';
@@ -209,9 +209,9 @@ export default function TaskEventCard({
           .filter(Boolean)
           .join(' · ') || status
       : isWechat
-        ? wxSender && wxSender !== wxSession
-          ? wxSender
-          : '微信'
+        ? wxSession && wxSession !== wxSender
+          ? wxSession
+          : ''
         : isSubagentDone
           ? [saSession ? `会话 ${saSession.slice(0, 8)}` : '', runtime].filter(Boolean).join(' · ')
           : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]

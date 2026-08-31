@@ -4601,6 +4601,11 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 .task-event-body--trigger .task-event-hint {
   color: rgba(255, 255, 255, 0.6);
 }
+/* 结论/微信正文块：黑底气泡里正文用浅色（否则 var(--color-text) 深字落在黑底上看不见） */
+.task-event-body--trigger .task-event-conclusion {
+  color: rgba(255, 255, 255, 0.92);
+  border-left-color: rgba(255, 255, 255, 0.28);
+}
 
 
 /* ── Cocoder 左区顶栏「模式切换下拉」（Web W2，照 Desktop cowriter-desktop.css 搬） ──
