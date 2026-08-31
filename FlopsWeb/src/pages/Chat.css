@@ -4343,16 +4343,6 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   flex-shrink: 0;
   line-height: 0;
 }
-/* 被 @ 标记小徽章（微信绿描边，黑底/浅底都清晰） */
-.task-event-wxmention {
-  flex-shrink: 0;
-  font-size: 10px;
-  line-height: 1.4;
-  color: #07c160;
-  border: 1px solid #07c160;
-  border-radius: 4px;
-  padding: 0 4px;
-}
 .task-event-title {
   flex-shrink: 0;
   font-weight: 600;
