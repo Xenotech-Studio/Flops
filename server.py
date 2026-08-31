@@ -1474,27 +1474,10 @@ async def _execute_via_executor(
     """
     # === subagent 统一入口：track 校验 + flops 型分流（在任何执行端逻辑之前）===
     # flops 型是云端对话子 agent，不需要执行端/设备在线，必须在 resume bypass、设备选择、
-    # online/capability 校验之前就分流掉；track 是 subagent_start 的必填参数，就近校验。
+    # online/capability 校验之前就分流掉；track 是 subagent_start / subagent_continue 的必填参数，
+    # 就近校验。continue 不再隐式继承会话原 track（隐式继承有状态、易断链——实测"按后台跑却无后台
+    # 标识/按钮"就是继承读到空 track 退回同步所致）：改为显式必填，缺省直接报错、由 agent 显式给出。
     if function_name in SUBAGENT_TOOL_NAMES:
-        # subagent_continue 缺省 track 时，沿用该会话开始时选的 track：异步启动(notify/none)的子 agent
-        # 续接也异步、不阻塞本轮。否则续接一律同步（translate 不带 background → 执行端阻塞返回），
-        # 一轮多分钟的 Claude Code 会把整条对话卡住——正是本次现象。显式传 track 以显式为准；
-        # 只在缺省时回填，且只回填注册表里存过的合法值。
-        if (
-            function_name == "subagent_continue"
-            and isinstance(arguments, dict)
-            and not str(arguments.get("track") or "").strip()
-            and redis_client_user is not None
-        ):
-            try:
-                _cont_sid = str(arguments.get("session_id") or "").strip()
-                if _cont_sid:
-                    _prev_rec = get_subagent_session(redis_client_user, user_id, _cont_sid)
-                    _prev_track = str((_prev_rec or {}).get("track") or "").strip()
-                    if _prev_track in ("sync", "notify", "none"):
-                        arguments["track"] = _prev_track
-            except Exception:
-                pass
         _track_err = validate_subagent_track(function_name, arguments)
         if _track_err is not None:
             return {"success": False, "error": _track_err, "tool_name": function_name}
@@ -6442,7 +6425,6 @@ from tools.message_normalize import (
     _maybe_enqueue_video_preview,
     _normalize_client_chat_message,
     _touch_conversation_mentioned_device,
-    _vision_multimodal_step0_should_omit_tools,
     replay_opened_tool_packages_from_messages,
 )
 from tools.sensitive_review import (

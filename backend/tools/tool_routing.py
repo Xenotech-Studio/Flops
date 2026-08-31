@@ -62,11 +62,12 @@ def _subagent_track(arguments: Any) -> str:
 
 
 def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]:
-    """校验 subagent_start 的 track（必填、按 kind 约束取值）。
+    """校验 subagent_start / subagent_continue 的 track（均必填、按 kind 约束取值）。
 
     返回 None = 通过；返回字符串 = 拒绝原因（供上层包成 refusal）。
-    subagent_start 的 track 必填；subagent_continue 的 track 选填（缺省沿用会话原 track，
-    见 server 侧回填），传了则同样按 kind 约束校验取值；find/get/stop 不涉及。
+    start 与 continue 的 track 都必填、每次显式给出——continue 不再隐式继承会话原 track
+    （隐式继承有状态：依赖注册表未被清空 + 时序正确，实测会断链导致"按后台跑却无后台标识"）。
+    显式传参无状态、与 start 对称、报错胜过静默跑错。find/get/stop 不涉及。
     """
     if function_name not in ("subagent_start", "subagent_continue"):
         return None
@@ -76,8 +77,7 @@ def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]
         return None  # 未知类型交由 translate/分流层处理，不在此报 track 错
     track = _subagent_track(arguments)
     if not track:
-        if function_name == "subagent_continue":
-            return None  # 续接缺省合法：server 侧按会话原 track 回填
+        # start 与 continue 均必填（continue 不再隐式继承）：
         return "参数 track 必填（无默认）：sync=阻塞等结果、notify=异步完成后通知、none=异步不追踪。请显式选一个。"
     if track not in SUBAGENT_TRACKS:
         return f"track 取值非法：{track!r}。只能是 sync / notify / none。"
