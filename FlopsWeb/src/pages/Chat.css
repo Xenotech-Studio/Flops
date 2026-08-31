@@ -4336,6 +4336,13 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 .task-event-row--failed .task-event-dot {
   background: color-mix(in srgb, #dc2626 85%, transparent);
 }
+/* 微信来源事件：用微信 logo 代替圆点 */
+.task-event-wxicon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
 .task-event-title {
   flex-shrink: 0;
   font-weight: 600;
