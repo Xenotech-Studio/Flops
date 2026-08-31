@@ -6,7 +6,6 @@ API Key 与模型由 server 按 llm_system.auxiliary_model（web_read）注入�
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
 """
 import asyncio
-import ipaddress
 import os
 import re
 import sys
@@ -42,6 +41,24 @@ def _get_proxy_url(engine: str | None = None) -> str | None:
         return get_proxy_url(engine=engine)
     except Exception:
         return None
+
+
+def _resolve_proxy_for_url(url: str, *, use_proxy: bool | None = None) -> str | None:
+    """按目标 URL 解析 proxy：默认自动（内网与常见国内站直连），use_proxy 显式时强制覆盖。"""
+    try:
+        from common.proxy_config import resolve_proxy_url_for_url
+        return resolve_proxy_url_for_url(url, use_proxy=use_proxy)
+    except Exception:
+        return None
+
+
+def _coerce_use_proxy(value: Any) -> bool | None:
+    """把模型传来的 use_proxy 归一成 True / False / None（不填即自动）。"""
+    try:
+        from common.proxy_config import coerce_use_proxy
+        return coerce_use_proxy(value)
+    except Exception:
+        return value if isinstance(value, bool) else None
 
 
 async def _resolve_redirect(url: str, timeout: float = _RESOLVE_TIMEOUT, engine: str | None = None) -> str:
@@ -246,6 +263,7 @@ async def _fetch_url_rendered_summarized(
     headless: bool | None = None,
     litellm_api_base: str | None = None,
     summarizer_model_id: str | None = None,
+    use_proxy: bool | None = None,
     stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -270,6 +288,7 @@ async def _fetch_url_rendered_summarized(
             model=model,
             litellm_api_base=litellm_api_base,
             summarizer_model_id=summarizer_model_id,
+            use_proxy=use_proxy,
             stream_sink=stream_sink,
         )
         return {"success": True, "summarize": True, "goal": goal, "readings": readings}
@@ -336,6 +355,7 @@ async def _fetch_url_rendered_plain(
     tail_keep_chars: int | None = None,
     max_full_chars: int | None = None,
     flowdoc_parent_id: str | None = None,
+    use_proxy: bool | None = None,
     _flowdoc_base_url: str | None = None,
     _flowdoc_auth_header: str | None = None,
     stream_sink: Callable[[dict], None] | None = None,
@@ -391,6 +411,7 @@ async def _fetch_url_rendered_plain(
             head_keep_chars=hk,
             tail_keep_chars=tk,
             max_full_chars=fam,
+            use_proxy=use_proxy,
             stream_sink=stream_sink,
         )
     except Exception as e:
@@ -457,6 +478,7 @@ async def fetch_url_rendered_handler(
     tail_keep_chars: int | None = None,
     max_full_chars: int | None = None,
     flowdoc_parent_id: str | None = None,
+    use_proxy: bool | None = None,
     api_key: str | None = None,
     model: str | None = None,
     litellm_api_base: str | None = None,
@@ -473,7 +495,11 @@ async def fetch_url_rendered_handler(
     summarize=true：抓取后交概括模型消化，返回结构化摘要与要点（readings）；此时 goal 生效。
 
     只要原始字节 / JSON / HTTP 状态码 / 看网上的图，用 fetch_url（裸 HTTP，不过浏览器）。
+
+    use_proxy 三态：不填=自动（内网与常见国内站直连，其余走代理）、true=强制代理、false=强制直连；
+    浏览器路径按 URL 逐条注入 Playwright proxy，HTTP 降级路径同口径。
     """
+    up = _coerce_use_proxy(use_proxy)
     if bool(summarize):
         return await _fetch_url_rendered_summarized(
             goal=goal,
@@ -484,6 +510,7 @@ async def fetch_url_rendered_handler(
             headless=headless,
             litellm_api_base=litellm_api_base,
             summarizer_model_id=summarizer_model_id,
+            use_proxy=up,
             stream_sink=stream_sink,
         )
     return await _fetch_url_rendered_plain(
@@ -496,6 +523,7 @@ async def fetch_url_rendered_handler(
         tail_keep_chars=tail_keep_chars,
         max_full_chars=max_full_chars,
         flowdoc_parent_id=flowdoc_parent_id,
+        use_proxy=up,
         _flowdoc_base_url=_flowdoc_base_url,
         _flowdoc_auth_header=_flowdoc_auth_header,
         stream_sink=stream_sink,
@@ -613,26 +641,15 @@ async def _fetch_url_upload_image(data: bytes, *, url: str, user_id: str) -> dic
     }
 
 
-def _fetch_url_bypass_proxy(url: str) -> bool:
-    """本机 / 内网目标不走代理：转发代理够不着 LAN，硬走只会拿到一堆 502。"""
-    host = (urlsplit(url).hostname or "").strip().lower()
-    if not host:
-        return True
-    if host == "localhost" or host.endswith((".local", ".localhost")):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local
-
-
-async def _fetch_url_one(url: str, *, timeout: float, user_id: str) -> dict[str, Any]:
+async def _fetch_url_one(
+    url: str, *, timeout: float, user_id: str, use_proxy: bool | None = None
+) -> dict[str, Any]:
     """取回单条 URL，返回结果行。网络层失败才写 error；4xx/5xx 与二进制都是「成功取到」的终态。"""
     import httpx
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
-    proxy = None if _fetch_url_bypass_proxy(url) else _get_proxy_url()
+    # 逐 URL 解析：默认自动（内网与常见国内站直连），use_proxy 显式 True/False 时强制覆盖
+    proxy = _resolve_proxy_for_url(url, use_proxy=use_proxy)
     try:
         async with httpx.AsyncClient(follow_redirects=True, proxy=proxy, trust_env=False) as client:
             async with client.stream("GET", url, timeout=timeout, headers=headers) as r:
@@ -725,6 +742,7 @@ async def fetch_url_handler(
     urls: list[str] | None = None,
     *,
     timeout: float | None = None,
+    use_proxy: bool | None = None,
     _user_id: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -737,6 +755,8 @@ async def fetch_url_handler(
     - 4xx/5xx：状态码透传（附 http_error=true），不当成工具故障。
 
     单条（只传 url）时结果字段平铺在顶层；传 urls 批量时结果在 results（键为 URL，重复 URL 加 ::__下标）。
+
+    use_proxy 三态：不填=自动（内网与常见国内站直连，其余走代理）、true=强制代理、false=强制直连。
     """
     targets: list[str] = []
     if isinstance(urls, str):
@@ -755,6 +775,7 @@ async def fetch_url_handler(
         t_out = _FETCH_URL_TIMEOUT
     t_out = max(1.0, min(t_out, 120.0))
     uid = str(_user_id or "").strip()
+    up = _coerce_use_proxy(use_proxy)
 
     try:
         import httpx
@@ -762,7 +783,7 @@ async def fetch_url_handler(
         return {"success": False, "error": "未安装 httpx，请 pip install httpx"}
 
     rows = await asyncio.gather(
-        *[_fetch_url_one(u, timeout=t_out, user_id=uid) for u in targets],
+        *[_fetch_url_one(u, timeout=t_out, user_id=uid, use_proxy=up) for u in targets],
         return_exceptions=True,
     )
     out_rows: list[dict[str, Any]] = [
@@ -825,6 +846,15 @@ async def web_search_handler(
         return {"success": False, "error": str(e)}
 
 # ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
+# use_proxy 两个抓取工具共用同一份描述，避免两处文案漂移
+_USE_PROXY_PARAM_DESC = (
+    "可选，代理策略。**不填 = 自动**（本机/内网，以及腾讯云 COS、阿里云、百度、B 站、知乎、CSDN、"
+    "小红书、抖音、今日头条、微博、QQ/163 邮箱系、自家 xenotech.studio / kiri-engine.com 等常见国内站直连，"
+    "其余走代理）。true = 强制走代理，即使命中直连清单；false = 强制直连。"
+    "一般不要传——自动策略已覆盖绝大多数情况；只有在自动策略下取回失败、且你判断是「代理走反了」时，"
+    "才显式指定一个方向重试一次。"
+)
+
 TOOL_SEARCH_ENGINE = {
     "type": "function",
     "function": {
@@ -906,6 +936,10 @@ TOOL_FETCH_URL_RENDERED = {
                     "type": "string",
                     "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id（空字符串表示根下，与 doc_create_from_md 一致）。",
                 },
+                "use_proxy": {
+                    "type": "boolean",
+                    "description": _USE_PROXY_PARAM_DESC,
+                },
             },
             "required": ["items"],
         },
@@ -927,6 +961,10 @@ TOOL_FETCH_URL = {
                     "description": "可选，批量并行取回多条 URL。传了 urls 时结果在 results（键为 URL），不再平铺。",
                 },
                 "timeout": {"type": "number", "description": "可选，单条请求超时秒数（默认 25，上限 120）。"},
+                "use_proxy": {
+                    "type": "boolean",
+                    "description": _USE_PROXY_PARAM_DESC,
+                },
             },
         },
     },
