@@ -101,7 +101,7 @@ import { getAccessToken } from '../userSystem/app/utils.js';
 import CocoderPane from '../cocoder-ui-core/components/CocoderPane.jsx';
 import CocoderAddRootModal from '../cocoder-ui-core/components/CocoderAddRootModal.jsx';
 import { rootIdFor, parseRootId, rootFromId, pathBasename } from '../cocoder-ui-core/lib/cocoderFs.js';
-import { isGitTabKey, parseGitTabKey } from '../cocoder-ui-core/lib/cocoderGitTab.js';
+import { isGitTabKey, parseGitTabKey, gitTabKeyFor } from '../cocoder-ui-core/lib/cocoderGitTab.js';
 import { useCocoderDeviceList } from '../cocoder-ui-core/lib/useCocoderDeviceList.js';
 import {
   terminalKeyFor,
@@ -2384,6 +2384,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     () => (cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null),
     [cocoderActiveFileKey],
   );
+  // 当前激活的 git tab { deviceId, path } | null（W6）：active tab 是 git key 时派生，驱动 CocoderPane 的 git 视图。
+  const cocoderActiveGitTab = useMemo(
+    () => (cocoderActiveFileKey && isGitTabKey(cocoderActiveFileKey) ? parseGitTabKey(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
   const cocoderOpenFiles = useMemo(
     () =>
       cocoderOpenFileKeys
@@ -2567,6 +2572,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [persistCocoderLayout],
   );
+
+  /* ───────── Git 面板 handlers（W6，照 Desktop）───────── */
+  // 文件树根菜单「Git Graph」→ 以一条普通 tab 打开 git-util-ui-core 面板（key=git:{deviceId}:{absPath}）。
+  // 同仓库已开则复用切换；否则追加激活。git tab 与文件 tab 同住 cocoderOpenFileKeys、随 open_files 落库。
+  const openCocoderGitGraph = useCallback(
+    (deviceId, path) => {
+      const dev = String(deviceId || '').trim();
+      const p = String(path || '').trim();
+      if (!dev || !p) return;
+      const key = gitTabKeyFor(dev, p);
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.includes(key) ? prev : [...prev, key];
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(key);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  // git 视图头部关闭按钮：关的就是当前激活的 git tab（走文件 tab 同款关闭）。
+  const closeCocoderGitGraph = useCallback(() => {
+    const k = String(cocoderActiveFileKeyRef.current || '').trim();
+    if (k && isGitTabKey(k)) closeCocoderFile(k);
+  }, [closeCocoderFile]);
 
   /* ───────── 终端面板 handlers（W5，照 Desktop）───────── */
   const forgetCocoderTerminalCreatable = useCallback((termId) => {
@@ -8533,6 +8561,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onTerminalEstablished={forgetCocoderTerminalCreatable}
                   terminalCwds={cocoderTermCwdRef.current}
                   terminalCreatableIds={cocoderTermCreatableRef.current}
+                  onOpenGitGraph={openCocoderGitGraph}
+                  gitView={cocoderActiveGitTab}
+                  onCloseGitView={closeCocoderGitGraph}
                   paneActive
                 />
                 <div
