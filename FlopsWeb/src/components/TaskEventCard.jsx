@@ -300,13 +300,16 @@ export default function TaskEventCard({
     </button>
   );
 
-  // 有入口按钮时：head(标题…摘要, flex:1) + 打开原对话 + 查看对话 + 箭头按钮（箭头最右）；否则头部原样。
+  // 有入口按钮时：head(标题…摘要, flex:1) + 紧凑按钮组（打开原对话 / 查看对话 / 箭头，箭头最右）；
+  // 否则头部原样。按钮组用 .task-event-actions 收拢（小间距），与 head 之间由 headrow 的 gap 拉开。
   const headBlock = hasHeadButtons ? (
     <div className="task-event-headrow">
       {head}
-      {openBtn}
-      {viewBtn}
-      {caretBtn}
+      <span className="task-event-actions">
+        {openBtn}
+        {viewBtn}
+        {caretBtn}
+      </span>
     </div>
   ) : (
     head

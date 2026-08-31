@@ -4276,13 +4276,19 @@ html[data-theme="dark"] .slash-skill-menu {
   transform: rotate(180deg);
 }
 /* 「查看对话」icon 按钮：无边框/无底、灰色，hover 才出浅底（与 spawn 卡 icon button 一致） */
+/* 三个图标按钮的紧凑组：小间距挨在一起；与 head(标题/摘要) 之间由 headrow 的 gap 拉开 */
+.task-event-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
 .task-event-viewbtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  /* 至少 24px 命中区（图标 13~14px + 内边距），查看/打开/箭头三者同尺寸 */
-  min-width: 24px;
+  /* 竖向保 24px 命中区；不设 min-width，让盒子贴合图标 → 三按钮更紧凑（横向命中靠彼此相邻 + 行高） */
   min-height: 24px;
   color: #6b7280;
   background: transparent;
