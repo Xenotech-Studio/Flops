@@ -66,7 +66,7 @@ sys.path.insert(0, _FLOPS_ROOT)
 MOCK_OPENED_PACKAGES = [
     # "/tools/general",
     "/tools/flowdoc",  # FlowDoc：编辑前须再 doc_read（历史 read 可能过时）、doc_write/edit/patch_as_md 等
-    # "/tools/web_search",  # Web search：search_engine、read_page_subagent、read_page_raw
+    # "/tools/web_search",  # Web search：search_engine、fetch_url_rendered、fetch_url
     "/tools/skills",  # Skills：install_skill_on_executor、invoke_skill_on_executor、list_workspace_skills_on_executor
 ]
 
