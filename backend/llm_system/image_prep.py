@@ -38,8 +38,8 @@ def _has_alpha(img: "Image.Image") -> bool:
     return False
 
 
-def _encode_data_uri(img: "Image.Image", jpeg_quality: int) -> "tuple[str, int]":
-    """把 PIL Image 编码成 (data_uri, 原始字节数)。有 alpha 走 PNG，否则 JPEG q=jpeg_quality。"""
+def _encode_image(img: "Image.Image", jpeg_quality: int) -> "tuple[bytes, str]":
+    """把 PIL Image 编码成 (bytes, mime)。有 alpha 走 PNG，否则 JPEG q=jpeg_quality。"""
     buf = io.BytesIO()
     if _has_alpha(img):
         rgba = img if img.mode == "RGBA" else img.convert("RGBA")
@@ -49,9 +49,22 @@ def _encode_data_uri(img: "Image.Image", jpeg_quality: int) -> "tuple[str, int]"
         rgb = img if img.mode == "RGB" else img.convert("RGB")
         rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
         mime = "image/jpeg"
-    raw = buf.getvalue()
+    return buf.getvalue(), mime
+
+
+def _encode_data_uri(img: "Image.Image", jpeg_quality: int) -> "tuple[str, int]":
+    """把 PIL Image 编码成 (data_uri, 原始字节数)。有 alpha 走 PNG，否则 JPEG q=jpeg_quality。"""
+    raw, mime = _encode_image(img, jpeg_quality)
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}", len(raw)
+
+
+def _flatten_to_white(img: "Image.Image") -> "Image.Image":
+    """有 alpha 的图铺白底 flatten 成 RGB，供「PNG 无 quality 概念」时降质兜底用。"""
+    flat = Image.new("RGB", img.size, (255, 255, 255))
+    src = img if img.mode == "RGBA" else img.convert("RGBA")
+    flat.paste(src, mask=src.split()[-1])
+    return flat
 
 
 @lru_cache(maxsize=256)
@@ -89,14 +102,44 @@ def image_url_to_base64_data_uri(
     if nbytes > _MAX_ENCODED_BYTES:
         # 体积兜底：降质 q50 重编码。有 alpha 的 PNG 无 quality 概念，flatten 到白底走 JPEG。
         if _has_alpha(img):
-            flat = Image.new("RGB", img.size, (255, 255, 255))
-            src = img if img.mode == "RGBA" else img.convert("RGBA")
-            flat.paste(src, mask=src.split()[-1])
-            uri, nbytes = _encode_data_uri(flat, 50)
+            uri, nbytes = _encode_data_uri(_flatten_to_white(img), 50)
         else:
             uri, nbytes = _encode_data_uri(img, 50)
         logger.info("[image_prep] 体积兜底降质 q50: %s → %d bytes", u[:120], nbytes)
     return uri
 
 
-__all__ = ["image_url_to_base64_data_uri"]
+def downscale_image_bytes(
+    data: bytes, *, max_long_edge: int = 1568, jpeg_quality: int = 85
+) -> dict:
+    """原始图片字节 → 适合送视觉通道的字节。与 image_url_to_base64_data_uri 同口径。
+
+    - EXIF 方向归一（手机竖拍图不被横过来喂模型）；
+    - 最长边 > max_long_edge 时 LANCZOS 等比缩小（thumbnail 天然 only-shrink，小图不动）；
+    - 有 alpha 保 PNG，否则 JPEG q=jpeg_quality；编码后 > 5MB 降 q50 重编码（PNG flatten 白底）。
+
+    返回 {"body", "mime_type", "width", "height", "original_width", "original_height", "resized"}。
+    失败抛 PIL 原生异常，由上层 catch。
+    """
+    img = Image.open(io.BytesIO(data))
+    img = ImageOps.exif_transpose(img)
+    ow, oh = img.width, img.height
+    if max_long_edge and (ow > max_long_edge or oh > max_long_edge):
+        img.thumbnail((max_long_edge, max_long_edge), Image.LANCZOS)
+
+    raw, mime = _encode_image(img, jpeg_quality)
+    if len(raw) > _MAX_ENCODED_BYTES:
+        raw, mime = _encode_image(_flatten_to_white(img) if _has_alpha(img) else img, 50)
+        logger.info("[image_prep] 体积兜底降质 q50: %d bytes", len(raw))
+    return {
+        "body": raw,
+        "mime_type": mime,
+        "width": img.width,
+        "height": img.height,
+        "original_width": ow,
+        "original_height": oh,
+        "resized": bool(img.width != ow or img.height != oh),
+    }
+
+
+__all__ = ["image_url_to_base64_data_uri", "downscale_image_bytes"]

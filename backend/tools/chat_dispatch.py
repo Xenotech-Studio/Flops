@@ -107,11 +107,14 @@ async def execute_tool(
     function_name = tool_call.function.name
     arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
 
-    # 向后兼容旧工具名（历史会话 / 旧 prompt）
-    if function_name == "read_pages":
-        function_name = "read_page_subagent"
-    elif function_name == "fetch_pages_plain_text":
-        function_name = "read_page_raw"
+    # 向后兼容旧工具名（历史会话 / 旧 prompt）。读页三代旧名都并进 fetch_url_rendered：
+    # read_pages / read_page_subagent 是概括路径，补 summarize=True 保持原语义。
+    if function_name in ("read_pages", "read_page_subagent"):
+        function_name = "fetch_url_rendered"
+        if isinstance(arguments, dict) and "summarize" not in arguments:
+            arguments["summarize"] = True
+    elif function_name in ("fetch_pages_plain_text", "read_page_raw"):
+        function_name = "fetch_url_rendered"
 
     logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
 

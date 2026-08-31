@@ -76,8 +76,8 @@ from tools.github.tools import (
     github_ssh_key_handler,
 )
 from tools.search_engine import (
-    read_page_raw_handler,
-    read_page_subagent_handler,
+    fetch_url_handler,
+    fetch_url_rendered_handler,
     multi_web_search_handler,
 )
 from llm_system.auxiliary_model import (
@@ -406,8 +406,8 @@ from tools.flowtask.tools import (
 )
 from tools.search_engine import (
     TOOL_SEARCH_ENGINE,
-    TOOL_READ_PAGE_SUBAGENT,
-    TOOL_READ_PAGE_RAW,
+    TOOL_FETCH_URL,
+    TOOL_FETCH_URL_RENDERED,
 )
 from tools.stream_test import (
     TOOL_TYPER_TEST,
@@ -485,9 +485,10 @@ def init_tool_registry():
     # 搜索引擎：可传一条或多条搜索句，并行搜索后合并去重；数量由「每条 query 要的结果数」控制，默认 10
     register_tool("/tools/web_search", "search_engine", TOOL_SEARCH_ENGINE, multi_web_search_handler)
 
-    # 有目标概括读页：对指定 URL 抓取后经概括模型消化（非返回全文），与 search_engine 同包；goal 可选
-    register_tool("/tools/web_search", "read_page_subagent", TOOL_READ_PAGE_SUBAGENT, read_page_subagent_handler)
-    register_tool("/tools/web_search", "read_page_raw", TOOL_READ_PAGE_RAW, read_page_raw_handler)
+    # 渲染读页：永远经无头浏览器取正文；summarize=false 出原文、true 出概括模型的摘要要点
+    register_tool("/tools/web_search", "fetch_url_rendered", TOOL_FETCH_URL_RENDERED, fetch_url_rendered_handler)
+    # 裸 HTTP 原语：原始文本 / JSON / 状态码；image/* 降采样转存后直接进视觉通道
+    register_tool("/tools/web_search", "fetch_url", TOOL_FETCH_URL, fetch_url_handler)
 
     # FlowDoc 文档工具包
     register_tool("/tools/flowdoc", "doc_get_tree", TOOL_DOC_GET_TREE, doc_get_tree_handler)

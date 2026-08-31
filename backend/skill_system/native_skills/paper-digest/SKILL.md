@@ -9,7 +9,7 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 
 > **只写完 NOTE 就结束属于失败**：发完 NOTE 后**必须**进入第三步：`search_engine` 找仓 → `doc_paper_create_exp_subdoc` → **立刻**给 EXP 写一版**带 TODO 的初稿** → 再分阶段（找仓+clone → 读 README → 真配环境试跑）推进，**每完成一小步就整篇回写 EXP**。若执行端不在线，初稿与后续回写里用 TODO/说明标清缺执行端。未把至少「找开源 + 建 EXP + 初稿」做完**禁止**单独收束。
 >
-> **严禁** 通过 `read_page_subagent` / `read_page_raw` 直接读取网页内容来代替 FlowDoc 导入和阅读流程。
+> **严禁** 通过 `fetch_url_rendered` / `fetch_url` 直接读取网页内容来代替 FlowDoc 导入和阅读流程。
 > **严禁** 调用 `invoke_skill_on_executor`（那是本地技能，不是这里的流程）。
 
 ---
@@ -173,7 +173,7 @@ flops_open_tool_packages: ["/tools/flowdoc", "/tools/web_search"]
 
 ### 阶段二：读 README/安装说明 + 回读 EXP
 
-`read_page_subagent` 读 `raw.githubusercontent.com/.../README.md` 或仓库内 `README`、`INSTALL` 等（可配合 `local_list_files` / `local_read_file` 看已 clone 树）。**简略**把环境要求、Quick start 写入「阶段二」，再 **整篇回写 EXP**（合并阶段一 + 新内容）。
+`fetch_url_rendered` 读 `raw.githubusercontent.com/.../README.md` 或仓库内 `README`、`INSTALL` 等（可配合 `local_list_files` / `local_read_file` 看已 clone 树）。**简略**把环境要求、Quick start 写入「阶段二」，再 **整篇回写 EXP**（合并阶段一 + 新内容）。
 
 ### 阶段三前置：涉及 CUDA / PyTorch 本地扩展时（3DGS、NeRF 系常见）
 
@@ -219,7 +219,7 @@ ls /usr/local/ 2>/dev/null | grep -i cuda
 | 想知道的 | 怎么查 |
 |---|---|
 | 某 compute_X.Y 何时被引入 / 最低需要哪个 CUDA | `search_engine: "compute capability X.Y minimum CUDA"`、读 NVIDIA CUDA Release Notes |
-| 某 PyTorch 版本对应的 CUDA / Python 矩阵 | `read_page_subagent` 抓 `https://pytorch.org/get-started/previous-versions/`（这页就是 PyTorch 版本矩阵的 single source of truth） |
+| 某 PyTorch 版本对应的 CUDA / Python 矩阵 | `fetch_url_rendered` 抓 `https://pytorch.org/get-started/previous-versions/`（这页就是 PyTorch 版本矩阵的 single source of truth） |
 | 某 `torch==X.Y.Z+cuAA` wheel 是否真的存在 | `pip index versions torch --extra-index-url https://download.pytorch.org/whl/cuAA`；或 `curl -s https://download.pytorch.org/whl/cuAA/torch/ \| grep -oE 'torch-X\.Y\.Z[^"]*' \| head` |
 | `nvidia/label/cuda-X.Y.Z` 渠道是否齐 | `conda search -c nvidia/label/cuda-X.Y.Z 'cuda-toolkit\|cuda-nvcc'`（不齐就退到最近一个齐的 minor，本次 11.6 不齐被迫退 11.7 即此情形） |
 

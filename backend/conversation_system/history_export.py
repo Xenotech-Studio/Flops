@@ -86,7 +86,7 @@ def build_llm_messages_with_read_pages_stripped(
             out.append(_strip_to_llm_wire_message(m))
             continue
 
-        if tool_name in ("read_page_subagent", "read_pages"):
+        if tool_name in ("fetch_url_rendered", "read_page_subagent", "read_pages"):
             try:
                 parsed = json.loads(raw_content)
                 sanitized = strip_read_pages_display_only_for_llm(parsed)

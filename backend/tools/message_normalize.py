@@ -141,8 +141,11 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
 
 
 def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """把 agent 本轮通过 local_read_file 读到的图片打包成一条 isMeta user,携带 image_url part。"""
-    header = "[系统元信息 · 非用户原话] agent 上一步通过 local_read_file 读取了以下图片,以下是图像内容(下条 image_url 由系统直传 LLM 视觉通道,非用户上传):"
+    """把 agent 本轮工具取到的图片打包成一条 isMeta user,携带 image_url part。
+
+    来源不止 local_read_file(还有 local_browser_screenshot 截图、fetch_url 抓网上的图),
+    故文案不写死具体工具名。"""
+    header = "[系统元信息 · 非用户原话] agent 上一步通过工具取到了以下图片,以下是图像内容(下条 image_url 由系统直传 LLM 视觉通道,非用户上传):"
     summary_lines = [header]
     for i, it in enumerate(items, 1):
         fn = it.get("filename") or it.get("path") or "image"
@@ -173,7 +176,7 @@ def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict
 def _extract_agent_vision_attachment_from_local_read_file_result(
     result: Any,
 ) -> Optional[Dict[str, Any]]:
-    """识别 local_read_file 的图片形态结果。仅当 kind=='image' 且 url 非空时返回归一化字段,否则 None。"""
+    """识别单个图片形态结果。仅当 kind=='image' 且 url 非空时返回归一化字段,否则 None。"""
     if not isinstance(result, dict):
         return None
     if result.get("kind") != "image":
@@ -183,7 +186,7 @@ def _extract_agent_vision_attachment_from_local_read_file_result(
         return None
     return {
         "url": url,
-        "path": result.get("path") or "",
+        "path": result.get("path") or result.get("source_url") or "",
         "filename": result.get("filename") or "",
         "mime_type": result.get("mime_type") or "",
         "width": result.get("width"),
@@ -193,6 +196,27 @@ def _extract_agent_vision_attachment_from_local_read_file_result(
         "original_width": result.get("original_width"),
         "original_height": result.get("original_height"),
     }
+
+
+def _extract_agent_vision_attachments_from_tool_result(result: Any) -> List[Dict[str, Any]]:
+    """从工具结果里收集所有图片形态条目,供 agent 视觉注入。
+
+    两种形态:结果本身就是图片(local_read_file / local_browser_screenshot / 单条 fetch_url),
+    或结果带 results 映射、其中若干条是图片(fetch_url 批量取多个 URL)。"""
+    one = _extract_agent_vision_attachment_from_local_read_file_result(result)
+    if one is not None:
+        return [one]
+    if not isinstance(result, dict):
+        return []
+    rows = result.get("results")
+    if not isinstance(rows, dict):
+        return []
+    out: List[Dict[str, Any]] = []
+    for row in rows.values():
+        item = _extract_agent_vision_attachment_from_local_read_file_result(row)
+        if item is not None:
+            out.append(item)
+    return out
 
 
 def _touch_conversation_mentioned_device(

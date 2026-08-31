@@ -799,7 +799,7 @@ def slim_page_for_reading(html: str, url: str = "") -> dict[str, Any]:
 def strip_residual_html_to_plain_text(text: str) -> str:
     """
     在 slim_page_for_reading 已抽取正文之后，用纯代码去掉可能残留的 HTML 标签，得到可读纯文本。
-    与 read_page_subagent 中交给概括模型的正文同源；此处供 Agent 直接阅读原文场景使用。
+    与 fetch_url_rendered(summarize=true) 中交给概括模型的正文同源；此处供 Agent 直接阅读原文场景使用。
     """
     if not (text or "").strip():
         return ""
@@ -1090,12 +1090,12 @@ async def fetch_pages_plain_text_parallel(
     stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
-    并行抓取多 URL：与 read_page_subagent 相同的抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
+    并行抓取多 URL：与 summarize 路径相同的抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
     对瘦身后正文再 strip_residual_html_to_plain_text，供 Agent 直接阅读。
 
     oversize_policy 默认 flowdoc：超长时首尾进上下文、全文待写入 FlowDoc（由 handler 完成）；可选 head_tail（超长仅首尾）| full（尽量全文）。
 
-    返回 { success, pages }，pages 的键与 read_page_subagent 的 readings 一致（URL / __no_url__:i / 重复 URL 的 url::__i）。
+    返回 { success, pages }，pages 的键与 readings 一致（URL / __no_url__:i / 重复 URL 的 url::__i）。
     """
     if not isinstance(items, list):
         return {"success": False, "error": "items 不能为空，且需为列表"}
