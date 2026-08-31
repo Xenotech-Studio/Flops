@@ -35,6 +35,14 @@ function ReplayIcon() {
     </svg>
   );
 }
+/** 微信 logo（双气泡），品牌绿 #07C160——黑底气泡与浅底行都清晰。 */
+function WechatIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="#07C160" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <path d="M8.691 2.188C3.891 2.188 0 5.476 0 9.53c0 2.212 1.17 4.203 3.002 5.55a.59.59 0 0 1 .213.665l-.39 1.48c-.019.07-.048.141-.048.213 0 .163.13.295.29.295a.326.326 0 0 0 .167-.054l1.903-1.114a.864.864 0 0 1 .717-.098 10.16 10.16 0 0 0 2.837.403c.276 0 .543-.027.811-.05-.857-2.578.157-4.972 1.932-6.446 1.703-1.415 4.882-1.932 7.621-.403-.267-3.755-4.28-6.694-8.61-6.694zM5.785 5.991c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 0 1-1.162 1.178A1.17 1.17 0 0 1 4.623 7.17c0-.651.52-1.18 1.162-1.18zm5.813 0c.642 0 1.162.529 1.162 1.18a1.17 1.17 0 0 1-1.162 1.178 1.17 1.17 0 0 1-1.162-1.178c0-.651.52-1.18 1.162-1.18zm5.34 2.867c-1.797-.052-3.746.512-5.28 1.786-1.72 1.428-2.687 3.72-1.78 6.22.942 2.453 3.666 4.229 6.884 4.229.826 0 1.622-.12 2.361-.336a.722.722 0 0 1 .598.082l1.584.926a.272.272 0 0 0 .14.047c.134 0 .24-.111.24-.247 0-.06-.023-.12-.038-.177l-.327-1.233a.582.582 0 0 1-.023-.156.49.49 0 0 1 .201-.398C23.024 18.48 24 16.82 24 14.98c0-3.21-2.931-5.837-6.656-6.088zM14.415 12.57c.535 0 .968.44.968.982a.976.976 0 0 1-.968.983.976.976 0 0 1-.969-.983c0-.542.434-.982.969-.982zm4.844 0c.535 0 .969.44.969.982a.976.976 0 0 1-.969.983.976.976 0 0 1-.968-.983c0-.542.433-.982.968-.982z" />
+    </svg>
+  );
+}
 
 /** 字节数 → 紧凑文案。后端那份 isMeta 正文里也有同款换算，这里是给卡片用的独立实现
  *  （前端拿到的是原始字节数，不该反过来去解析正文文本）。 */
@@ -100,7 +108,22 @@ export default function TaskEventCard({
   const isWait = kind === 'browser_wait';
   /** 子 agent 一轮跑完（异步档 track=notify）。三种执行体共用一张卡，靠 subagent_kind 分标签。 */
   const isSubagentDone = kind === 'subagent_done';
+  /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
+  const isWechat = kind === 'wechat_message';
   const phase = String(ev.phase || '').trim();
+
+  // 微信消息字段（events.py te 载荷）：会话名 / 发信人 / 正文 / 摘要 / 正文状态 / 时间。
+  const wxSession = String(ev.session_name || '').trim();
+  const wxSender = String(ev.sender || '').trim();
+  const wxText = String(ev.text || '').trim();
+  const wxPreview = String(ev.preview || '').trim();
+  const wxBodyState = String(ev.body_state || '').trim();
+  const wxObservedAt = String(ev.observed_at || '').trim();
+  // 正文优先，读不到就退回会话列表摘要；正文暂缺时明确提示。
+  const wxBody =
+    wxBodyState === 'ready' && wxText
+      ? wxText
+      : wxPreview || (wxBodyState === 'deferred' ? '(正文暂缺，节点没抢到微信窗口)' : '');
 
   /** **只有明确的失败信号才算失败**，其余（含进行中、未知）一律中性。
    *
@@ -108,10 +131,11 @@ export default function TaskEventCard({
    *  只有终态。浏览器下载带进来一个 running 中间态，于是「下载已开始」被整条染成红色，
    *  用户看到"一个失败一个成功"。反过来写之后，将来再加事件种类也不会被误伤。 */
   const failed =
-    ['interrupted', 'cancelled', 'canceled', 'failed', 'error'].includes(status.toLowerCase()) ||
-    (typeof exitCode === 'number' && exitCode !== 0) ||
-    // CLI 型子 agent 完成事件带 agent_ok（false = 没跑成，含被超时/打断掐掉）
-    (isSubagentDone && ev.agent_ok === false);
+    !isWechat && // 微信消息不是"任务"，永远中性（否则默认 status='exited' 会误判/染色）
+    (['interrupted', 'cancelled', 'canceled', 'failed', 'error'].includes(status.toLowerCase()) ||
+      (typeof exitCode === 'number' && exitCode !== 0) ||
+      // CLI 型子 agent 完成事件带 agent_ok（false = 没跑成，含被超时/打断掐掉）
+      (isSubagentDone && ev.agent_ok === false));
 
   const dlFilename = typeof ev.download_filename === 'string' ? ev.download_filename.trim() : '';
   const dlSavePath = typeof ev.download_save_path === 'string' ? ev.download_save_path.trim() : '';
@@ -152,9 +176,11 @@ export default function TaskEventCard({
         : failed
           ? '浏览器等待出错'
           : '浏览器等待超时'
-      : isSubagentDone
-        ? `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
-        : '后台任务完成';
+      : isWechat
+        ? wxSession || '微信消息'
+        : isSubagentDone
+          ? `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
+          : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，等待事件显示
   // 页面标题（拿不到就退回 URL）——那是这类事件里最该一眼看到的东西。
@@ -162,11 +188,13 @@ export default function TaskEventCard({
     ? dlFilename
     : isWait
       ? waitTitle || waitUrl
-      : isSubagentDone
-        ? saSubject
-        : typeof ev.description === 'string'
-          ? ev.description.trim()
-          : '';
+      : isWechat
+        ? wxBody.replace(/\s+/g, ' ')
+        : isSubagentDone
+          ? saSubject
+          : typeof ev.description === 'string'
+            ? ev.description.trim()
+            : '';
   const runtime = formatTaskRuntime(ev.runtime_seconds);
   const tail = typeof ev.log_tail === 'string' ? ev.log_tail.trim() : '';
   // 右侧摘要：下载看字节数、等待看耗时（exit_code / runtime 对它们都没有意义），其余保持原样。
@@ -180,11 +208,15 @@ export default function TaskEventCard({
       ? [waitElapsed ? `等了 ${waitElapsed}` : null, waitTimeout ? `上限 ${waitTimeout}` : null]
           .filter(Boolean)
           .join(' · ') || status
-      : isSubagentDone
-        ? [saSession ? `会话 ${saSession.slice(0, 8)}` : '', runtime].filter(Boolean).join(' · ')
-        : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
-            .filter(Boolean)
-            .join(' · ');
+      : isWechat
+        ? wxSender && wxSender !== wxSession
+          ? wxSender
+          : '微信'
+        : isSubagentDone
+          ? [saSession ? `会话 ${saSession.slice(0, 8)}` : '', runtime].filter(Boolean).join(' · ')
+          : [exitCode != null ? `${status} (exit_code=${exitCode})` : status, runtime]
+              .filter(Boolean)
+              .join(' · ');
   const logVal = ev.log_path
     ? `${ev.log_path}${typeof ev.log_size_bytes === 'number' ? ` (${ev.log_size_bytes} bytes)` : ''}`
     : '';
@@ -292,7 +324,13 @@ export default function TaskEventCard({
       aria-expanded={open}
       title={desc || title}
     >
-      <span className="task-event-dot" aria-hidden="true" />
+      {isWechat ? (
+        <span className="task-event-wxicon" aria-hidden="true">
+          <WechatIcon />
+        </span>
+      ) : (
+        <span className="task-event-dot" aria-hidden="true" />
+      )}
       <span className="task-event-title">{title}</span>
       <span className="task-event-desc">{desc}</span>
       <span className="task-event-status">{summary}</span>
@@ -355,6 +393,12 @@ export default function TaskEventCard({
       <TaskEventField label="device_id" value={ev.device_id} mono />
       <TaskEventField label="ended_at" value={ev.ended_at} />
     </>
+  ) : isWechat ? (
+    <>
+      <TaskEventField label="会话" value={wxSession} />
+      <TaskEventField label="发信人" value={wxSender} />
+      <TaskEventField label="时间" value={wxObservedAt} />
+    </>
   ) : isSubagentDone ? (
     <>
       <TaskEventField label="子 agent" value={saLabel} />
@@ -385,13 +429,15 @@ export default function TaskEventCard({
       ? waitChanged
         ? '页面已经变化（多半是扫码/确认之类的操作做完了），agent 会接着往下做，不用再答一遍。'
         : '这段时间内页面没有变化——可能还没来得及操作，也可能变化不满足给定条件（不少站点扫码成功并不换 URL）。'
-      : isSubagentDone
-        ? `看完整过程用 subagent_get_session(agent_type="${saKind || '…'}", session_id="${saSession || '…'}")；要它接着做用 subagent_continue。`
-        : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
+      : isWechat
+        ? '这条来自你挂的微信监听器。要回复用 resource_node_wechat_send；不再监听用 resource_node_wechat_unwatch。'
+        : isSubagentDone
+          ? `看完整过程用 subagent_get_session(agent_type="${saKind || '…'}", session_id="${saSession || '…'}")；要它接着做用 subagent_continue。`
+          : '完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。';
 
   /** 兜底：将来出现我们还没写字段组的新 kind 时，直接把正文原样显示出来，
    *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的几类不走这条。 */
-  const unknownKind = !!kind && !isDownload && !isWait && !isSubagentDone;
+  const unknownKind = !!kind && !isDownload && !isWait && !isSubagentDone && !isWechat;
   const rawContent = typeof content === 'string' ? content.trim() : '';
 
   const body = open ? (
@@ -401,6 +447,12 @@ export default function TaskEventCard({
       ) : (
         <>
           {bodyFields}
+          {isWechat && (wxText || wxPreview) ? (
+            <div className="task-event-tailwrap">
+              <span className="task-event-key">{wxBodyState === 'ready' && wxText ? '正文' : '会话摘要'}</span>
+              <div className="task-event-conclusion">{wxText || wxPreview}</div>
+            </div>
+          ) : null}
           {isSubagentDone && saConclusion ? (
             <div className="task-event-tailwrap">
               <span className="task-event-key">它的结论</span>
