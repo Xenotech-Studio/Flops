@@ -82,7 +82,10 @@ export default function SubagentViewModal({
         ...(typeof getAuthHeaders === 'function' ? getAuthHeaders() : {}),
         'Content-Type': 'application/json',
       });
-      const body = { target: targetSessionId, limit_rounds: 1 };
+      // 子 agent 弹窗要看完整工作过程：一个 subagent 常有多轮 trigger 提问（父反复喂消息），
+      // 每轮都带工具调用；默认只取 1 轮会把绝大多数工具步骤切掉。取满 50 轮（后端上限）≈ 全部工作，
+      // 超长的极端情况仍可「加载更早」再往前翻。
+      const body = { target: targetSessionId, limit_rounds: 50 };
       if (beforeRoundIndex != null) body.before_round_index = beforeRoundIndex;
       if (typeof makeKConvWire === 'function') {
         try {
