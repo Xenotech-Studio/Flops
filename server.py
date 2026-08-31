@@ -3392,6 +3392,38 @@ async def _bg_reap_zombie_active_run(
     _BG_RUN_PROGRESS.pop(run_id, None)
     return True
 
+def _persist_pending_task_events_now(user_id: str, conversation_id: str) -> int:
+    """入队即写（治本）：把 pending 队列里的后台任务事件**立刻**落成 isMeta user 消息并存库，
+    完全不依赖任何 run 是否落地。
+
+    去重靠原子出队：``_drain_pending_task_events_into_messages`` 内部是
+    ``LRANGE + DELETE``（drain_pending_task_events 原子 drain 整条队列），所以写入的同时
+    事件已从队列消失 —— 随后 SPAWN 出去的 run 的 ``drain_task_events_at_chat_entry`` 会看到
+    空队列、append 不出新消息，物理上不可能二次渲染。无需额外「已写」标记。
+
+    仅**非加密**对话可用：加密对话落库要用 K_conv 现场加密 isMeta 内容，而本函数运行在
+    finalize 的后台上下文里未必持有 K_conv；且加密对话的 keystash-SPAWN 唤醒路径本就可靠，
+    这里不介入（调用点已按 conv.encrypted 门禁）。返回落库的事件数。同步函数，调用方用
+    ``asyncio.to_thread`` 包一层避免阻塞事件循环（大会话存库可能慢）。"""
+    store = _conversation_store
+    if store is None:
+        return 0
+    conv = store.load(user_id, conversation_id)
+    if not conv:
+        return 0
+    messages = conv.get("messages", [])
+    drained = _drain_pending_task_events_into_messages(
+        user_id, conversation_id, messages, arrival="trigger",
+    )
+    if drained:
+        from datetime import datetime as _dt
+        store.merge_meta(conv, user_id, conversation_id)
+        conv["messages"] = messages
+        conv["updated_at"] = _dt.now().isoformat()
+        store.save(user_id, conversation_id, conv)
+    return len(drained)
+
+
 async def _maybe_spawn_background_run_for_task(
     user_id: str,
     conversation_id: str,
@@ -3494,6 +3526,25 @@ async def _maybe_spawn_background_run_for_task(
         _bg_trigger_log.exception("ERROR precheck conv=%s", conversation_id)
         return
 
+    # ── A · 入队即写（治本）───────────────────────────────────────────────
+    # idle 唤醒点（已过 active-run / 挂起 / 队列空 三道 SKIP）：非加密对话先把 pending 事件
+    # **立刻**落成消息 + 存库，无论随后的 SPAWN 是否落地成 run。drain 原子出队 → SPAWN 的 run
+    # entry-drain 找不到、不会二次渲染（去重靠出队，见 _persist_pending_task_events_now）。
+    # 用户刷新即可见完成卡，不再「发消息才蹦出来」；SPAWN 仍照旧发，负责让 agent 去 act。
+    if not bool(conv.get("encrypted")):
+        try:
+            _pre_n = await asyncio.to_thread(
+                _persist_pending_task_events_now, user_id, conversation_id
+            )
+            if _pre_n:
+                _bg_trigger_log.info(
+                    "WRITE(入队即写) conv=%s events=%s（idle 非加密：消息已落库、不依赖 run 落地）",
+                    conversation_id, _pre_n,
+                )
+        except Exception:
+            log.exception("入队即写失败 conv=%s", conversation_id)
+            _bg_trigger_log.exception("WRITE-FAIL(入队即写) conv=%s", conversation_id)
+
     body: Dict[str, Any] = {"background_trigger": True}
     if _can_reuse:
         # 入口 unwrap_request_keys(internal_resume) 据此复用 contextvar 里已在的 K_conv/K_agent
@@ -3516,13 +3567,19 @@ async def _maybe_spawn_background_run_for_task(
             x_flops_device_id=None,
         )
     except HTTPException as he:
-        # 409 = 期间已有 run 起来了（穿插会处理）；400 = 缺 key 等。都只记日志。
+        # 409 = 期间已有 run 起来了（穿插会处理）；400 = 缺 key 等。
+        # C · 落文件日志：这条 INFO 原来只进 stdout（screen，不落盘），历史抓不到失败原因。
+        # 现在同步写 bg_trigger.log，下次自调用 raise 能抓到 status + detail 真实异常。
         log.info(
             "background trigger self-call HTTP %s conv=%s detail=%s",
             he.status_code, conversation_id, he.detail,
         )
-    except Exception:
+        _bg_trigger_log.warning(
+            "SELF-CALL HTTP %s conv=%s detail=%s", he.status_code, conversation_id, he.detail,
+        )
+    except Exception as _sc_e:
         log.exception("background trigger self-call failed conv=%s", conversation_id)
+        _bg_trigger_log.exception("SELF-CALL EXC conv=%s: %s", conversation_id, _sc_e)
     finally:
         # 还原 keystash 兜底 set 的 contextvar（worker 已由 create_task 复制到自己的快照，clear 不影响它）
         if _watch_kconv_token is not None:
@@ -3531,6 +3588,33 @@ async def _maybe_spawn_background_run_for_task(
                 clear_active_kconv(_watch_kconv_token)
             except Exception:
                 pass
+
+    # ── B · idle 自调用落地自检（补强）───────────────────────────────────
+    # 自调用返回后复查：run 落地会 drain 掉队列 → pending 应为空。若 pending 仍非空，说明 SPAWN
+    # 空转了（未落地成执行 run）。非加密对话此前已被 A 入队即写、队列已空、这里不会触发；触发的
+    # 主要是加密对话失败——落文件日志钉证据（可见性仍待其 run，无 K_conv 不能在此加密落库）。
+    # 非加密若因竞态又被重新入队，则再走一次入队即写兜底（幂等：drain 出队）。
+    try:
+        _pending_left = int(
+            redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0
+        )
+        if _pending_left > 0:
+            _bg_trigger_log.warning(
+                "SELF-CHECK 自调用未落地 conv=%s pending_left=%s", conversation_id, _pending_left,
+            )
+            if not bool(conv.get("encrypted")):
+                try:
+                    _fb_n = await asyncio.to_thread(
+                        _persist_pending_task_events_now, user_id, conversation_id
+                    )
+                    if _fb_n:
+                        _bg_trigger_log.info(
+                            "SELF-CHECK 兜底入队即写 conv=%s events=%s", conversation_id, _fb_n,
+                        )
+                except Exception:
+                    _bg_trigger_log.exception("SELF-CHECK 兜底入队即写失败 conv=%s", conversation_id)
+    except Exception:
+        pass
 
 
 # ── watch 子对话的 keystash 兜底键 ──────────────────────────────────────────────
