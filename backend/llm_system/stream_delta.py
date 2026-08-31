@@ -9,7 +9,7 @@ delta 可含：
 - stdout_append: str
 - set: dict（与当前 result 根级浅合并）
 - patches: [{ op: append|set, path, value }]；path 点分
-- readings_by_url: read_page_subagent 流式合并进 result.readings；含 phase（opening/reading/llm/done）、loading、llm_raw（流式 JSON 文本）、完成后 summary/takeaway/links
+- readings_by_url: fetch_url_rendered(summarize=true) 流式合并进 result.readings；含 phase（opening/reading/llm/done）、loading、llm_raw（流式 JSON 文本）、完成后 summary/takeaway/links
 """
 from __future__ import annotations
 

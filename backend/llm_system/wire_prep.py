@@ -324,7 +324,7 @@ def build_llm_messages_with_read_pages_display_stripped(messages):
     """
     仅用于发给 LLM 的 messages 版本：
     - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query、widget_code）
-    - LLM 上下文里移除：read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）；show_visual 的 widget_code（图卡代码只给前端渲染）
+    - LLM 上下文里移除：fetch_url_rendered / read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）；show_visual 的 widget_code（图卡代码只给前端渲染）
     """
     # tool_call_id -> tool_name
     id_to_tool_name = {}
@@ -361,7 +361,7 @@ def build_llm_messages_with_read_pages_display_stripped(messages):
             out.append(_strip_to_llm_wire_message(m))
             continue
 
-        if tool_name in ("read_page_subagent", "read_pages"):
+        if tool_name in ("fetch_url_rendered", "read_page_subagent", "read_pages"):
             try:
                 parsed = json.loads(raw_content)
                 sanitized = strip_read_pages_display_only_for_llm(parsed)

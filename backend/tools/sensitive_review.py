@@ -79,7 +79,8 @@ _SAFETY_REVIEW_TOOL_PROJECTION_SKIPPED = frozenset({
     "generate_article_test", "progress_test", "local_progress_test",
     "typer_test", "local_typer_test",
     "local_cursor_agent_list_sessions", "local_claude_agent_list_sessions", "subagent_find_sessions", "subagent_get_session",
-    # 注：local_read_file / read_page_raw / read_page_subagent 故意保留——
+    # 注：local_read_file / fetch_url_rendered / fetch_url（及旧名 read_page_raw /
+    # read_page_subagent）故意保留——
     # 用户在消息里 "按 X 文档执行" 时，审核员需要能在 transcript 里看到 agent 真的读了 X，
     # 才能把后续动作识别为「用户清单」内项目（用户意图规则 #8）。
 })
@@ -144,7 +145,8 @@ def _safety_review_tool_projection(name, raw_args):
         }
     if name == "local_read_file":
         return {"op": "read_file", "path": _short(args.get("path") or args.get("file_path"), 200)}
-    if name in ("read_page_raw", "read_page_subagent"):
+    if name in ("fetch_url_rendered", "fetch_url", "read_page_raw", "read_page_subagent"):
+        # 旧名保留：历史 transcript 里仍是 read_page_* / read_pages
         return {"op": "read_page", "url": _short(args.get("url"), 200)}
     # 未知 tool：保留 tool 名 + 头几个键名，避免 prompt-injection 时盲目把大段参数 dump 给审核员
     keys_preview = ",".join(list(args.keys())[:4]) if args else ""

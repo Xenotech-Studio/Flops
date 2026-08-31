@@ -73,7 +73,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 工具系统
 
-- **按路径组织的工具包**：`/tools` 导航与包管理；`/tools/planning` **Planning 工具包**（计划、规划、定时任务、执行与进度追踪等；任务列表与树等）；`/tools/general` 时间、天气、农历；`/tools/astro` 月相等；`/tools/web_search` Web search（网页搜索 + read_page_subagent + read_page_raw）；`/tools/web_reading` 有目标阅读。
+- **按路径组织的工具包**：`/tools` 导航与包管理；`/tools/planning` **Planning 工具包**（计划、规划、定时任务、执行与进度追踪等；任务列表与树等）；`/tools/general` 时间、天气、农历；`/tools/astro` 月相等；`/tools/web_search` Web search（网页搜索 + fetch_url_rendered 渲染读页 + fetch_url 裸 HTTP）；`/tools/web_reading` 有目标阅读。
 - **会话级「打开哪些包」**：通过导航工具在对话中打开/关闭工具包；模型只在当前已打开的包里选工具调用，避免无关工具干扰。
 - **定义与执行**：每个工具有名称、描述、参数（给模型用）和对应 handler；后端根据模型返回的 tool_call 调用 handler，把返回值写回对话。
 

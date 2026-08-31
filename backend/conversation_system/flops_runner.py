@@ -188,7 +188,7 @@ from tools.message_normalize import (
     _append_conversation_attachment,
     _build_agent_vision_inject_user_message,
     _expand_ref_markers_in_assistant,
-    _extract_agent_vision_attachment_from_local_read_file_result,
+    _extract_agent_vision_attachments_from_tool_result,
     _maybe_enqueue_video_preview,
     _session_default_device_id_for_prompt,
     _touch_conversation_mentioned_device,
@@ -3024,12 +3024,13 @@ class FlopsRunner(Runner):
                     user_id=self.user_id, conversation_id=self.conversation_id,
                     url=_att_url, filename=_att_name, mime_type=_att_mime,
                 )
-        if tool_name in ("local_read_file", "local_browser_screenshot"):
-            # local_browser_screenshot 复用 local_read_file 的图片形态结果（kind=="image" + COS url），
-            # 走同一条 agent 视觉注入路径，让下一轮 LLM 直接看到浏览器截图。
-            _va = _extract_agent_vision_attachment_from_local_read_file_result(result)
-            if _va is not None:
-                self.pending_agent_vision_attachments.append(_va)
+        if tool_name in ("local_read_file", "local_browser_screenshot", "fetch_url"):
+            # local_browser_screenshot / fetch_url 都复用 local_read_file 的图片形态结果
+            # （kind=="image" + COS url），走同一条 agent 视觉注入路径，让下一轮 LLM 直接看到图。
+            # fetch_url 批量时图片在 results 映射里，故用复数版收集。
+            self.pending_agent_vision_attachments.extend(
+                _extract_agent_vision_attachments_from_tool_result(result)
+            )
         if (
             tool_name in ("invoke_skill", "invoke_skill_on_executor")
             and isinstance(result, dict)
@@ -3517,7 +3518,7 @@ def _estimate_chat_primary_system_prompt_sizes(
     (字符数, CJK-aware token 估值)。token 走 estimate_tokens 在真原文上算（中英文分别
     1.7 / 4.0 字符/tok ×1.15）——比 latin 粗折准得多，环形 system 段不再低估。
     不含 tools schema（见 _estimate_chat_tools_schema_l1_sizes）；tool 消息软裁剪与
-    read_page_subagent/search_engine 等剥离仅在最终 llm_messages 上发生，本估算与构造
+    fetch_url_rendered/search_engine 等剥离仅在最终 llm_messages 上发生，本估算与构造
     system_msg 时一致。失败 → None。
     """
     if not r or not user_id or not isinstance(conversation, dict):

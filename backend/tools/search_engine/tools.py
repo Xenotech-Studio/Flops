@@ -1,15 +1,20 @@
 """
-搜索引擎与有目标阅读的 handler，均属 /tools/web_search 工具包（注册路径；实现代码仍在 tools/search_engine/）。
+搜索引擎、裸 HTTP 取回与渲染读页的 handler，均属 /tools/web_search 工具包（注册路径；实现代码仍在 tools/search_engine/）。
+三个工具的分工：search_engine 出链接；fetch_url_rendered 读信息（浏览器渲染，可选概括）；fetch_url 取原始字节/JSON/状态码/网上的图。
 API Key 与模型由 server 按 llm_system.auxiliary_model（web_read）注入，与主对话同供应商的小模型。
 无显示器/显卡的 Linux 服务器上请传 headless=True（或依赖自动检测：无 DISPLAY 时默认 headless）。
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
 """
 import asyncio
+import ipaddress
 import os
+import re
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
@@ -21,6 +26,7 @@ from tools.web_reading.goal_reading import (
     _PLAIN_HEAD_TAIL_DEFAULT_TAIL,
     _READER_MAX_TEXT_CHARS,
     _emit_plain_page,
+    _head_tail_text,
     fetch_pages_plain_text_parallel,
     read_pages_with_goal_parallel,
 )
@@ -230,7 +236,7 @@ async def multi_web_search_handler(
     }
 
 
-async def read_page_subagent_handler(
+async def _fetch_url_rendered_summarized(
     goal: str = "",
     items: list[dict[str, Any]] | None = None,
     api_key: str | None = None,
@@ -243,8 +249,8 @@ async def read_page_subagent_handler(
     stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
-    并行有目标阅读：默认无头浏览器（Playwright）抓取，走代理；不传 use_browser 时即用浏览器。
-    参数顺序与 schema 一致：goal 在前，items 在后（调用时均为关键字传参即可）。
+    fetch_url_rendered(summarize=true) 的实现：并行有目标阅读，抓取后交概括模型产出摘要/要点。
+    默认无头浏览器（Playwright）抓取、走代理；不传 use_browser 时即用浏览器。
     """
     if items is None or not isinstance(items, list):
         return {"success": False, "error": "items 不能为空，且需为列表"}
@@ -266,7 +272,7 @@ async def read_page_subagent_handler(
             summarizer_model_id=summarizer_model_id,
             stream_sink=stream_sink,
         )
-        return {"success": True, "readings": readings}
+        return {"success": True, "summarize": True, "goal": goal, "readings": readings}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -319,7 +325,7 @@ async def _fetch_pages_write_flowdoc_for_page(
     _emit_plain_page(stream_sink, result_key, page)
 
 
-async def read_page_raw_handler(
+async def _fetch_url_rendered_plain(
     items: list[dict[str, Any]] | None = None,
     *,
     use_browser: bool | None = None,
@@ -335,8 +341,9 @@ async def read_page_raw_handler(
     stream_sink: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """
-    批量并行抓取页面「原文」：与 read_page_subagent 相同的 Playwright/HTTP 抓取与 slim_page_for_reading 瘦身，
-    但不调用概括 LLM；瘦身后用纯代码去残留 HTML 标签得到 text_plain。
+    fetch_url_rendered(summarize=false，默认) 的实现：批量并行抓取页面「原文」。
+    与 summarize 分支相同的 Playwright 抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
+    瘦身后用纯代码去残留 HTML 标签得到 text_plain。
     oversize_policy：默认 **flowdoc**（超长时首尾进上下文、全文写入 FlowDoc 供慢慢读）；可选 head_tail 仅首尾、full 尽量全文（有硬上限）。
     """
     if items is None or not isinstance(items, list):
@@ -433,7 +440,345 @@ async def read_page_raw_handler(
             if isinstance(p, dict):
                 p.pop("pending_flowdoc", None)
 
+    result["summarize"] = False
     return result
+
+
+async def fetch_url_rendered_handler(
+    items: list[dict[str, Any]] | None = None,
+    *,
+    summarize: bool | None = None,
+    goal: str = "",
+    use_browser: bool | None = None,
+    headless: bool | None = None,
+    max_text_chars: int | None = None,
+    oversize_policy: str | None = None,
+    head_keep_chars: int | None = None,
+    tail_keep_chars: int | None = None,
+    max_full_chars: int | None = None,
+    flowdoc_parent_id: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    litellm_api_base: str | None = None,
+    summarizer_model_id: str | None = None,
+    _flowdoc_base_url: str | None = None,
+    _flowdoc_auth_header: str | None = None,
+    stream_sink: Callable[[dict], None] | None = None,
+) -> dict[str, Any]:
+    """
+    读网页的主力工具：**永远经无头浏览器渲染**后取正文（不做「先 HTTP 再升级浏览器」的判断，
+    静态页也照渲染——判断失误的代价远大于浏览器那点开销）。
+
+    summarize=false（默认）：返回瘦身后的原文纯文本（pages），超长按 oversize_policy 处理。
+    summarize=true：抓取后交概括模型消化，返回结构化摘要与要点（readings）；此时 goal 生效。
+
+    只要原始字节 / JSON / HTTP 状态码 / 看网上的图，用 fetch_url（裸 HTTP，不过浏览器）。
+    """
+    if bool(summarize):
+        return await _fetch_url_rendered_summarized(
+            goal=goal,
+            items=items,
+            api_key=api_key,
+            model=model,
+            use_browser=use_browser,
+            headless=headless,
+            litellm_api_base=litellm_api_base,
+            summarizer_model_id=summarizer_model_id,
+            stream_sink=stream_sink,
+        )
+    return await _fetch_url_rendered_plain(
+        items,
+        use_browser=use_browser,
+        headless=headless,
+        max_text_chars=max_text_chars,
+        oversize_policy=oversize_policy,
+        head_keep_chars=head_keep_chars,
+        tail_keep_chars=tail_keep_chars,
+        max_full_chars=max_full_chars,
+        flowdoc_parent_id=flowdoc_parent_id,
+        _flowdoc_base_url=_flowdoc_base_url,
+        _flowdoc_auth_header=_flowdoc_auth_header,
+        stream_sink=stream_sink,
+    )
+
+
+# ── fetch_url：裸 HTTP 原语（无浏览器、无 LLM）────────────────────────────────
+# 刻意不开放 method / headers / body：保持原子与可预期（只读 GET），也避免变成任意 HTTP 客户端。
+_FETCH_URL_TIMEOUT = 25.0
+_FETCH_URL_MAX_BYTES = 32 * 1024 * 1024  # 单条响应最多收这么多字节，超出即停止读取
+# body_text 超长时的首尾折叠（复用 read_page_raw 的 head_tail 口径，只是阈值固定、不开参数）
+_FETCH_URL_MAX_BODY_CHARS = 100_000
+_FETCH_URL_HEAD_KEEP_CHARS = 70_000
+_FETCH_URL_TAIL_KEEP_CHARS = 20_000
+_FETCH_URL_IMAGE_MAX_LONG_EDGE = 1568
+_FETCH_URL_IMAGE_JPEG_QUALITY = 85
+_FETCH_URL_COS_FOLDER = "CHAT_FILES"
+
+# 文本形态的 content-type：text/*、常见 application/* 结构化格式、以及 +json / +xml / +yaml 后缀族。
+# image/svg+xml 是 XML 文本而非位图（PIL 打不开），故归文本。
+_FETCH_URL_TEXTY_EXACT = {
+    "application/json",
+    "application/ld+json",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/x-ndjson",
+    "application/graphql",
+    "image/svg+xml",
+}
+_FETCH_URL_TEXTY_SUFFIXES = ("+json", "+xml", "+yaml")
+
+
+def _fetch_url_mime(content_type: str) -> str:
+    """从 Content-Type 头取出裸 MIME（去掉 charset 等参数），小写。"""
+    return (content_type or "").split(";", 1)[0].strip().lower()
+
+
+def _fetch_url_looks_texty(data: bytes) -> bool:
+    """无 / 含糊 content-type 时的兜底判定：能按 UTF-8 解出且不含 NUL 即视为文本。"""
+    if b"\x00" in data[:4096]:
+        return False
+    try:
+        data[:8192].decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _fetch_url_kind(mime: str, data: bytes) -> str:
+    """返回 "text" / "image" / "binary"。"""
+    if mime in _FETCH_URL_TEXTY_EXACT:
+        return "text"
+    if mime.startswith("text/"):
+        return "text"
+    if mime.endswith(_FETCH_URL_TEXTY_SUFFIXES):
+        return "text"
+    if mime.startswith("image/"):
+        return "image"
+    if not mime or mime == "application/octet-stream":
+        return "text" if _fetch_url_looks_texty(data) else "binary"
+    return "binary"
+
+
+def _fetch_url_filename(url: str, *, default_ext: str = "") -> str:
+    """从 URL 路径末段猜个可读文件名（去查询串、URL 解码、过滤危险字符）。"""
+    path = urlsplit(url).path
+    base = unquote(path.rsplit("/", 1)[-1]).strip()
+    base = re.sub(r"[^\w.\-]+", "_", base).strip("._") or "download"
+    if default_ext and not base.lower().endswith(default_ext):
+        base = f"{base.rsplit('.', 1)[0] or 'image'}{default_ext}"
+    return base[:80]
+
+
+async def _fetch_url_upload_image(data: bytes, *, url: str, user_id: str) -> dict[str, Any]:
+    """图片字节 → 降采样 → 上传 COS，返回 kind=image 的结果行字段（不含 status_code 等 HTTP 元信息）。"""
+    from llm_system.image_prep import downscale_image_bytes
+    # 与 paper 导入 / tts / 视频预览同一条上传路径（flow_upload 是新的规范入口）
+    from flow_upload import bytes_to_cos_url
+
+    prepared = await asyncio.to_thread(
+        downscale_image_bytes,
+        data,
+        max_long_edge=_FETCH_URL_IMAGE_MAX_LONG_EDGE,
+        jpeg_quality=_FETCH_URL_IMAGE_JPEG_QUALITY,
+    )
+    body = prepared["body"]
+    ext = ".png" if prepared["mime_type"] == "image/png" else ".jpg"
+    filename = _fetch_url_filename(url, default_ext=ext)
+    folder = f"{_FETCH_URL_COS_FOLDER}/{user_id}/fetched-images" if user_id else f"{_FETCH_URL_COS_FOLDER}/fetched-images"
+    cos_url = await asyncio.to_thread(
+        bytes_to_cos_url,
+        body,
+        folder_name=folder,
+        object_name=f"{uuid.uuid4().hex[:12]}-{filename}",
+        content_type=prepared["mime_type"],
+    )
+    return {
+        "kind": "image",
+        "url": cos_url,
+        "filename": filename,
+        "mime_type": prepared["mime_type"],
+        "width": prepared["width"],
+        "height": prepared["height"],
+        "displayed_bytes": len(body),
+        "resized": prepared["resized"],
+        "original_width": prepared["original_width"],
+        "original_height": prepared["original_height"],
+    }
+
+
+def _fetch_url_bypass_proxy(url: str) -> bool:
+    """本机 / 内网目标不走代理：转发代理够不着 LAN，硬走只会拿到一堆 502。"""
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if not host:
+        return True
+    if host == "localhost" or host.endswith((".local", ".localhost")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+async def _fetch_url_one(url: str, *, timeout: float, user_id: str) -> dict[str, Any]:
+    """取回单条 URL，返回结果行。网络层失败才写 error；4xx/5xx 与二进制都是「成功取到」的终态。"""
+    import httpx
+
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
+    proxy = None if _fetch_url_bypass_proxy(url) else _get_proxy_url()
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, proxy=proxy, trust_env=False) as client:
+            async with client.stream("GET", url, timeout=timeout, headers=headers) as r:
+                chunks: list[bytes] = []
+                total = 0
+                byte_capped = False
+                async for chunk in r.aiter_bytes():
+                    if total + len(chunk) > _FETCH_URL_MAX_BYTES:
+                        chunks.append(chunk[: _FETCH_URL_MAX_BYTES - total])
+                        total = _FETCH_URL_MAX_BYTES
+                        byte_capped = True
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = b"".join(chunks)
+                content_type = r.headers.get("content-type") or ""
+                charset = r.charset_encoding
+                row: dict[str, Any] = {
+                    "url": url,
+                    "final_url": str(r.url),
+                    "status_code": r.status_code,
+                    "content_type": content_type,
+                    "byte_len": total,
+                }
+                if r.status_code >= 400:
+                    # 状态码原样透传，不伪装成成功也不伪装成工具故障：404 就是 404。
+                    row["http_error"] = True
+    except httpx.TimeoutException:
+        return {"url": url, "error": f"请求超时（{timeout:.0f}s）"}
+    except Exception as e:
+        return {"url": url, "error": str(e)}
+
+    mime = _fetch_url_mime(content_type)
+    kind = _fetch_url_kind(mime, data)
+
+    if kind == "image":
+        if byte_capped:
+            return {
+                **row,
+                "kind": "binary",
+                "unsupported_for_inline": True,
+                "note": f"图片超过 {_FETCH_URL_MAX_BYTES // (1024 * 1024)}MB 上限，未下载完整内容（终态，重试无用）。",
+            }
+        try:
+            # url 被 COS 直链覆盖（视觉注入按 result["url"] 取图），原地址留在 source_url
+            img = await _fetch_url_upload_image(data, url=url, user_id=user_id)
+            return {**row, "source_url": url, **img}
+        except Exception as e:
+            return {
+                **row,
+                "kind": "binary",
+                "unsupported_for_inline": True,
+                "note": f"图片已取回但转存失败，无法送入视觉通道（终态，重试无用）：{e}",
+            }
+
+    if kind == "binary":
+        return {
+            **row,
+            "kind": "binary",
+            "unsupported_for_inline": True,
+            "note": (
+                "二进制内容，既非文本也非图片，无法内联展示（终态，重试无用）。"
+                "需要落盘请用 local_url_to_workspace_file 等下载类工具。"
+            ),
+        }
+
+    enc = charset or "utf-8"
+    try:
+        text = data.decode(enc, errors="replace")
+    except LookupError:
+        text = data.decode("utf-8", errors="replace")
+    row["kind"] = "text"
+    if len(text) > _FETCH_URL_MAX_BODY_CHARS:
+        body_text, omitted = _head_tail_text(text, _FETCH_URL_HEAD_KEEP_CHARS, _FETCH_URL_TAIL_KEEP_CHARS)
+        row["body_text"] = body_text
+        row["truncated"] = True
+        row["omitted_middle_chars"] = omitted
+        row["original_char_count"] = len(text)
+    else:
+        row["body_text"] = text
+        row["truncated"] = bool(byte_capped)
+        row["original_char_count"] = len(text)
+    if byte_capped:
+        row["byte_capped"] = True
+    return row
+
+
+async def fetch_url_handler(
+    url: str | None = None,
+    urls: list[str] | None = None,
+    *,
+    timeout: float | None = None,
+    _user_id: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """
+    裸 HTTP GET 原语：不过浏览器、不过 LLM，把 URL 的真实响应原样带回来。
+
+    - 文本 / JSON / HTML / XML：返回 status_code、final_url、content_type、body_text（超长首尾折叠）、byte_len；
+    - image/*：服务端降采样后转存 COS，返回 kind="image" + url，下一轮由视觉通道直接看图；
+    - 其他二进制：返回 unsupported_for_inline=true 的终态，不伪装成失败也不诱导重试；
+    - 4xx/5xx：状态码透传（附 http_error=true），不当成工具故障。
+
+    单条（只传 url）时结果字段平铺在顶层；传 urls 批量时结果在 results（键为 URL，重复 URL 加 ::__下标）。
+    """
+    targets: list[str] = []
+    if isinstance(urls, str):
+        urls = [urls]
+    if isinstance(urls, list):
+        targets.extend([str(u).strip() for u in urls if str(u or "").strip()])
+    batch = bool(targets)
+    if url is not None and str(url).strip():
+        targets.append(str(url).strip())
+    if not targets:
+        return {"success": False, "error": "url 不能为空（单条传 url，批量传 urls 数组）"}
+
+    try:
+        t_out = float(timeout) if timeout is not None else _FETCH_URL_TIMEOUT
+    except (TypeError, ValueError):
+        t_out = _FETCH_URL_TIMEOUT
+    t_out = max(1.0, min(t_out, 120.0))
+    uid = str(_user_id or "").strip()
+
+    try:
+        import httpx
+    except ImportError:
+        return {"success": False, "error": "未安装 httpx，请 pip install httpx"}
+
+    rows = await asyncio.gather(
+        *[_fetch_url_one(u, timeout=t_out, user_id=uid) for u in targets],
+        return_exceptions=True,
+    )
+    out_rows: list[dict[str, Any]] = [
+        r if isinstance(r, dict) else {"url": targets[i], "error": str(r)}
+        for i, r in enumerate(rows)
+    ]
+
+    if not batch and len(out_rows) == 1:
+        row = out_rows[0]
+        return {"success": not row.get("error"), **row}
+
+    results: dict[str, Any] = {}
+    for i, (u, row) in enumerate(zip(targets, out_rows)):
+        key = u if u not in results else f"{u}::__{i}"
+        results[key] = row
+    return {"success": True, "results": results}
 
 
 async def web_search_handler(
@@ -484,7 +829,7 @@ TOOL_SEARCH_ENGINE = {
     "type": "function",
     "function": {
         "name": "search_engine",
-        "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。top_n 和 search_goal 均为可选、默认不传；**默认不做 AI 精选、直接返回全部去重结果（推荐）**，由你自己在后续读页时挑选链接。仅当去重结果过多、且确需 AI 按目标压缩为少数几条时，才传 top_n（正整数）并附带 search_goal。仅产出链接列表，不获取页面正文；须再调用读页工具：read_page_subagent（有目标概括、产出摘要要点）与 read_page_raw（瘦身后原文）为不同工具，按任务选择或混用；结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
+        "description": "使用搜索引擎获取与查询相关的一系列链接。支持并行多查询：queries 为数组，可传多条搜索句（如 [\"A\", \"B\", \"C\"]），一次调用并行执行后合并去重。top_n 和 search_goal 均为可选、默认不传；**默认不做 AI 精选、直接返回全部去重结果（推荐）**，由你自己在后续读页时挑选链接。仅当去重结果过多、且确需 AI 按目标压缩为少数几条时，才传 top_n（正整数）并附带 search_goal。**本工具只出链接、不出正文**，拿到链接后必须再读：**读信息首选 fetch_url_rendered**（浏览器渲染取正文；要摘要传 summarize=true）；只要原始字节 / JSON / HTTP 状态码 / 看网上的图片时用 fetch_url。结果中的 title、desc 不能作为事实依据。选择搜索引擎时：参数名必须为 search_mode（不要用 search_engine）；选 Google 时值必须为 google_serp_api（不要写 google）。不传 search_mode 时默认 tencent-api。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -507,17 +852,22 @@ TOOL_SEARCH_ENGINE = {
     },
 }
 
-TOOL_READ_PAGE_SUBAGENT = {
+TOOL_FETCH_URL_RENDERED = {
     "type": "function",
     "function": {
-        "name": "read_page_subagent",
-        "description": "有目标阅读（概括 / 侧路子 Agent）：对每个 URL 抓取后由**概括模型**生成结构化摘要、与 goal 相关的要点等；**不是**返回页面全文原文。需要瘦身后**原文**、长段引用或措辞核对请用 **read_page_raw**。**输出参数 JSON 时请按字段顺序：先 goal（阅读目标），再 items（URL 列表）**，便于流式展示。与 search_engine 区别：本工具会抓取并**消化**正文后产出二手摘要。goal 说明要重点查找什么；不传则概括该页要点。返回 readings 为对象：键为 URL（同一批重复 URL 时为 url::__下标），值为该页结果；无 URL 的项键为 __no_url__:下标。每页含 .links（与目标相关的 [{title, url, desc}]），可继续作为 items 调用 read_page_subagent。若某条含 error 或无法得到有效正文，常见原因为反爬、验证墙、超时等工具侧限制，**不代表该 URL 虚假**；搜索引擎已返回的链接通常仍表示页面存在，勿将抓取失败当作「假新闻」依据。",
+        "name": "fetch_url_rendered",
+        "description": "**读网页信息的首选工具**：经无头浏览器完整渲染后取正文（静态页也照渲染，不做「先 HTTP 试试」的取巧），因此能拿到 JS 渲染出来的内容。两种产出由 summarize 决定：summarize=false（默认）返回瘦身后的**原文纯文本** pages（每页含 original_char_count、text_plain、truncated、policy_applied 等），适合引用原话、核对措辞、通读；summarize=true 交**概括模型**消化后返回 readings（结构化摘要、与 goal 相关的要点、可延伸阅读的 .links），是二手信息、**不含全文**。超长策略 oversize_policy 默认 flowdoc（上下文内仅首尾摘要，完整原文写入 FlowDoc，返回 flowdoc_doc_id 可用 doc_read 慢慢读；用后请 doc_delete 或整理）；head_tail=仅首尾不写 FlowDoc；full=不截断直至硬上限。若只要原始字节 / JSON / HTTP 状态码，或要**看网上的一张图**，改用 fetch_url（裸 HTTP，不过浏览器）。若某条含 error 或读不到有效正文，常见原因是反爬、人机验证、登录墙、超时等**工具侧限制**，**不代表该 URL 虚假**；搜索引擎能返回的链接通常表示页面真实存在，勿把抓取失败当作「假新闻」依据。",
         "parameters": {
             "type": "object",
             "properties": {
+                "summarize": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "false（默认）= 返回瘦身后原文纯文本；true = 交概括模型产出摘要与要点（此时 goal 生效，返回 readings 而非 pages，且**没有全文**）。需要引用原话、核对细节时别开。",
+                },
                 "goal": {
                     "type": "string",
-                    "description": "阅读目标：需要阅读工具重点查找什么（如用户问题的要点）；建议放在 JSON 第一位。不传则概括该页主要内容。",
+                    "description": "仅在 summarize=true 时生效：要概括模型重点查找什么（如用户问题的要点）。不传则概括该页主要内容。**开 summarize 时请把 summarize、goal 写在 items 之前**，便于流式展示。",
                 },
                 "items": {
                     "type": "array",
@@ -528,38 +878,13 @@ TOOL_READ_PAGE_SUBAGENT = {
                             "title": {"type": "string", "description": "可选，标题"},
                         },
                     },
-                    "description": "待读 URL 列表（建议放在 goal 之后）。每项含 url（必填）、可选 title；单页时 items: [{\"url\": \"https://...\"}]。延伸阅读：从上一轮 readings[某URL].links 取项作为本轮 items。",
-                },
-            },
-            "required": ["items"],
-        },
-    },
-}
-
-TOOL_READ_PAGE_RAW = {
-    "type": "function",
-    "function": {
-        "name": "read_page_raw",
-        "description": "批量并行抓取网页「原文」纯文本：与 read_page_subagent 使用相同的无头浏览器/HTTP 抓取与阅读向瘦身（slim），但不调用概括模型；瘦身后再用纯代码去掉残留 HTML 标签。返回 pages：每页含 original_char_count（瘦身后正文字符数）、text_plain（按 oversize_policy 处理后的可见正文）、truncated、policy_applied 等。超长策略 oversize_policy 默认 flowdoc：超长时上下文内仅首尾摘要，完整原文写入 FlowDoc（返回 flowdoc_doc_id，可用 doc_read 慢慢读；用后请 doc_delete 或整理）；head_tail=仅保留开头+结尾、不写 FlowDoc；full=不截断直至单次硬上限。若只需快速了解大意请用 read_page_subagent。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "items": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "url": {"type": "string", "description": "网页 URL"},
-                            "title": {"type": "string", "description": "可选，标题"},
-                        },
-                    },
-                    "description": "待抓取 URL 列表（多 URL 同一调用内并行）；每项含 url（必填）、可选 title。",
+                    "description": "待读 URL 列表（多 URL 同一调用内并行）；每项含 url（必填）、可选 title；单页时 items: [{\"url\": \"https://...\"}]。延伸阅读：从上一轮 readings[某URL].links 取项作为本轮 items。",
                 },
                 "oversize_policy": {
                     "type": "string",
                     "enum": ["head_tail", "flowdoc", "full"],
                     "default": "flowdoc",
-                    "description": "瘦身后正文超过 max_text_chars 阈值时的处理方式；默认 flowdoc（上下文内首尾摘要 + 全文写入 FlowDoc 供 doc_read 慢读）。head_tail：仅保留开头 head_keep_chars + 结尾 tail_keep_chars（中间省略），不写 FlowDoc；flowdoc：同上展示首尾，全文写入 FlowDoc（需已配置文档服务；返回 doc_id）；full：尽量不截断，直至 max_full_chars 硬上限。未超阈值时一般直接返回全文于 text_plain。",
+                    "description": "summarize=false 时生效：瘦身后正文超过 max_text_chars 阈值的处理方式；默认 flowdoc（上下文内首尾摘要 + 全文写入 FlowDoc 供 doc_read 慢读）。head_tail：仅保留开头 head_keep_chars + 结尾 tail_keep_chars（中间省略），不写 FlowDoc；full：尽量不截断，直至 max_full_chars 硬上限。未超阈值时直接返回全文于 text_plain。",
                 },
                 "max_text_chars": {
                     "type": "integer",
@@ -583,6 +908,26 @@ TOOL_READ_PAGE_RAW = {
                 },
             },
             "required": ["items"],
+        },
+    },
+}
+
+TOOL_FETCH_URL = {
+    "type": "function",
+    "function": {
+        "name": "fetch_url",
+        "description": "裸 HTTP GET 原语：**不过浏览器、不过概括模型**，把 URL 的真实响应原样带回来。适用场景：读 JSON / API / RSS / robots.txt / raw.githubusercontent 之类的原始文本；只想确认 HTTP 状态码或最终重定向地址；**看网上的一张图片**——image/* 会由服务端降采样后转存，图像内容直接进入你下一轮的视觉输入，你就能真的「看见」它。返回：文本类给 status_code / final_url / content_type / body_text（超长自动首尾折叠并置 truncated）/ byte_len；图片给 kind=\"image\" 与图片元信息；其他二进制给 unsupported_for_inline=true 的**终态**（不是失败、重试无用，需落盘请用 local_url_to_workspace_file 等下载类工具）；4xx/5xx 原样透传（附 http_error=true），404 就是 404，不必反复重试。**要读网页里的信息、想看渲染后的正文，请用 fetch_url_rendered**——本工具拿到的是未经 JS 渲染的原始响应，现代网页常常只有一个空壳。本工具只做 GET，不支持自定义 method / 请求头 / 请求体。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "要取回的 URL（单条）。结果字段平铺在返回值顶层。"},
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选，批量并行取回多条 URL。传了 urls 时结果在 results（键为 URL），不再平铺。",
+                },
+                "timeout": {"type": "number", "description": "可选，单条请求超时秒数（默认 25，上限 120）。"},
+            },
         },
     },
 }

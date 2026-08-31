@@ -248,8 +248,8 @@ from tools.github.tools import (
     github_ssh_key_handler,
 )
 from tools.search_engine import (
-    read_page_raw_handler,
-    read_page_subagent_handler,
+    fetch_url_handler,
+    fetch_url_rendered_handler,
     multi_web_search_handler,
 )
 from llm_system.auxiliary_model import (
@@ -4960,7 +4960,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 
 # 支持在「工具测试」页直接调用的工具（其余显示「暂不支持测试」）
 TOOLS_TESTABLE = frozenset({
-    "search_engine", "read_page_subagent", "read_page_raw",
+    "search_engine", "fetch_url_rendered", "fetch_url",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_stat_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions", "local_claude_agent", "local_claude_agent_list_sessions",
@@ -5035,10 +5035,12 @@ async def test_tool(
     """
     domain_path = (body.get("domain_path") or "").strip()
     tool_name = (body.get("tool_name") or "").strip()
-    if tool_name == "read_pages":
-        tool_name = "read_page_subagent"
-    elif tool_name == "fetch_pages_plain_text":
-        tool_name = "read_page_raw"
+    if tool_name in ("read_pages", "read_page_subagent"):
+        tool_name = "fetch_url_rendered"
+        if isinstance(body.get("arguments"), dict) and "summarize" not in body["arguments"]:
+            body["arguments"]["summarize"] = True
+    elif tool_name in ("fetch_pages_plain_text", "read_page_raw"):
+        tool_name = "fetch_url_rendered"
     arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
@@ -5249,24 +5251,8 @@ async def test_tool(
                     "summarizer_model_id": _b.logical_model_id,
                 },
             )
-        elif tool_name == "read_page_subagent":
+        elif tool_name == "fetch_url_rendered":
             _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
-            args = dict(arguments)
-            if "items" not in args and "url" in args:
-                u = args.pop("url", None)
-                t = args.pop("title", None)
-                if u is not None:
-                    args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-            result = await handler(
-                **{
-                    **args,
-                    "api_key": _b.api_key or None,
-                    "model": _b.litellm_model or None,
-                    "litellm_api_base": _b.api_base,
-                    "summarizer_model_id": _b.logical_model_id,
-                },
-            )
-        elif tool_name == "read_page_raw":
             args = dict(arguments)
             if "items" not in args and "url" in args:
                 u = args.pop("url", None)
@@ -5292,7 +5278,19 @@ async def test_tool(
             )
             args["_flowdoc_base_url"] = _fb
             args["_flowdoc_auth_header"] = _auth
-            result = await handler(**args)
+            result = await handler(
+                **{
+                    **args,
+                    "api_key": _b.api_key or None,
+                    "model": _b.litellm_model or None,
+                    "litellm_api_base": _b.api_base,
+                    "summarizer_model_id": _b.logical_model_id,
+                },
+            )
+        elif tool_name == "fetch_url":
+            args = dict(arguments)
+            args.pop("_user_id", None)
+            result = await handler(_user_id=user_id, **args)
         elif tool_name == "generate_article_test":
             topic = (arguments.get("topic") or arguments.get("prompt") or "").strip()
             model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
@@ -6148,10 +6146,12 @@ async def test_tool_stream(
     """
     domain_path = (body.get("domain_path") or "").strip()
     tool_name = (body.get("tool_name") or "").strip()
-    if tool_name == "read_pages":
-        tool_name = "read_page_subagent"
-    elif tool_name == "fetch_pages_plain_text":
-        tool_name = "read_page_raw"
+    if tool_name in ("read_pages", "read_page_subagent"):
+        tool_name = "fetch_url_rendered"
+        if isinstance(body.get("arguments"), dict) and "summarize" not in body["arguments"]:
+            body["arguments"]["summarize"] = True
+    elif tool_name in ("fetch_pages_plain_text", "read_page_raw"):
+        tool_name = "fetch_url_rendered"
     arguments = body.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
@@ -7480,39 +7480,32 @@ for _dom, _name, _adapter in [
     register_unified_handler(_dom, _name, _adapter)
 
 
-# ── web_search tools（search_engine / read_page_subagent 共用一段；handler 按 name 解析）──
-async def _u_search_or_read_subagent(arguments, ctx):
-    function_name = ctx.function_name
-    handler = get_tool_handler("/tools/web_search", function_name)
-    # 读页/搜索筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
+# ── web_search tools ──
+async def _u_search_engine(arguments, ctx):
+    handler = get_tool_handler("/tools/web_search", "search_engine")
+    # 搜索 top_n 筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
     _b = auxiliary_task_litellm_bundle(get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read")
     if isinstance(arguments, dict):
         args = dict(arguments)
-        if function_name == "search_engine" and "queries" not in args and "query" in args:
+        if "queries" not in args and "query" in args:
             q = args.pop("query", None)
             if q is not None:
                 args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-        if function_name == "read_page_subagent" and "items" not in args and "url" in args:
-            u = args.pop("url", None)
-            t = args.pop("title", None)
-            if u is not None:
-                args["items"] = [{"url": str(u), **({"title": t} if t is not None else {})}]
-        _read_kw: dict = {
-            **args,
-            "api_key": _b.api_key or None,
-            "model": _b.litellm_model or None,
-            "litellm_api_base": _b.api_base,
-            "summarizer_model_id": _b.logical_model_id,
-        }
-        if function_name == "read_page_subagent" and ctx.stream_sink is not None:
-            _read_kw["stream_sink"] = ctx.stream_sink
-        return await handler(**_read_kw)
+        return await handler(
+            **{
+                **args,
+                "api_key": _b.api_key or None,
+                "model": _b.litellm_model or None,
+                "litellm_api_base": _b.api_base,
+                "summarizer_model_id": _b.logical_model_id,
+            }
+        )
     else:
         return await handler(arguments)
 
 
-async def _u_read_page_raw(arguments, ctx):
-    handler = get_tool_handler("/tools/web_search", "read_page_raw")
+async def _u_fetch_url_rendered(arguments, ctx):
+    handler = get_tool_handler("/tools/web_search", "fetch_url_rendered")
     if isinstance(arguments, dict):
         args = dict(arguments)
         if "items" not in args and "url" in args:
@@ -7533,6 +7526,14 @@ async def _u_read_page_raw(arguments, ctx):
                     args[_k] = int(_v)
                 except (TypeError, ValueError):
                     args.pop(_k, None)
+        # summarize=true 分支要跑概括模型，与 search_engine 同一条 web_read 辅助模型配置
+        _b = auxiliary_task_litellm_bundle(
+            get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read"
+        )
+        args["api_key"] = _b.api_key or None
+        args["model"] = _b.litellm_model or None
+        args["litellm_api_base"] = _b.api_base
+        args["summarizer_model_id"] = _b.logical_model_id
         _fb, _auth = _get_flowdoc_config(
             ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
         )
@@ -7545,10 +7546,18 @@ async def _u_read_page_raw(arguments, ctx):
         return await handler(arguments)
 
 
+async def _u_fetch_url(arguments, ctx):
+    """user_id 从 ctx 注入（图片转存 COS 的目录按用户分），不接受模型自称。"""
+    handler = get_tool_handler("/tools/web_search", "fetch_url")
+    args = dict(arguments) if isinstance(arguments, dict) else {}
+    args.pop("_user_id", None)
+    return await handler(_user_id=str(ctx.user_id or ""), **args)
+
+
 for _dom, _name, _adapter in [
-    ("/tools/web_search", "search_engine", _u_search_or_read_subagent),
-    ("/tools/web_search", "read_page_subagent", _u_search_or_read_subagent),
-    ("/tools/web_search", "read_page_raw", _u_read_page_raw),
+    ("/tools/web_search", "search_engine", _u_search_engine),
+    ("/tools/web_search", "fetch_url_rendered", _u_fetch_url_rendered),
+    ("/tools/web_search", "fetch_url", _u_fetch_url),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 
