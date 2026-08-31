@@ -149,9 +149,23 @@ function setStoredCollapsed(collapsed) {
   } catch (_) {}
 }
 
+/** fetch_url 结果归一：单条平铺在顶层、批量在 results 映射里，统一成 [{key,row}] */
+function fetchUrlTestRows(result) {
+  if (!result || typeof result !== 'object') return [];
+  const r = result.result ?? result;
+  const rows = r && typeof r === 'object' ? r.results : null;
+  if (rows && typeof rows === 'object' && !Array.isArray(rows)) {
+    return Object.entries(rows).map(([key, row]) => ({ key, row: row || {} }));
+  }
+  if (r && typeof r === 'object' && (r.status_code != null || r.kind || r.error)) {
+    return [{ key: String(r.source_url || r.url || 'url'), row: r }];
+  }
+  return [];
+}
+
 /** 当前支持在页面上测试的工具名（须与 server.py TOOLS_TESTABLE 对齐） */
 const TESTABLE_TOOLS = new Set([
-  'search_engine', 'read_page_subagent', 'read_page_raw',
+  'search_engine', 'fetch_url_rendered', 'fetch_url',
   'get_current_time', 'get_weather', 'get_lunar_calendar', 'get_moon_phase',
   'local_list_files', 'local_read_file', 'local_write_file', 'local_edit_file', 'local_exec_command', 'local_delete', 'local_powershell_help', 'local_detect_run_summary', 'local_cursor_agent',
   'local_file_to_attachment_url', 'local_url_to_workspace_file',
@@ -720,15 +734,58 @@ function ToolResultNiceView({ toolName, result }) {
     );
   }
 
-  if (toolName === 'read_page_subagent') {
-    return (
-      <div className="tool-result-nice">
-        <ReadPagesNiceResult result={result} />
-      </div>
-    );
+  if (toolName === 'read_page_subagent' || toolName === 'fetch_url_rendered') {
+    // fetch_url_rendered 一个工具两种产出：有 readings 走概括 UI，否则落到下面的原文 pages 分支
+    const readings = res?.readings ?? result?.readings;
+    if (toolName === 'read_page_subagent' || (readings && typeof readings === 'object')) {
+      return (
+        <div className="tool-result-nice">
+          <ReadPagesNiceResult result={result} />
+        </div>
+      );
+    }
   }
 
-  if (toolName === 'read_page_raw') {
+  if (toolName === 'fetch_url') {
+    const rows = fetchUrlTestRows(result);
+    if (rows.length) {
+      return (
+        <div className="tool-result-nice tool-result-fetch-url">
+          {rows.map(({ key, row }) => (
+            <div key={key} className="tool-result-fetch-plain-block">
+              <div className="tool-result-fetch-plain-title">{row.source_url || key}</div>
+              <div className={row.error || row.http_error ? 'tool-result-status error' : 'tool-result-muted'}>
+                {row.error
+                  ? row.error
+                  : [row.status_code, (row.content_type || '').split(';')[0], row.kind]
+                      .filter(Boolean)
+                      .join(' · ')}
+              </div>
+              {row.kind === 'image' && row.url ? (
+                <a href={row.url} target="_blank" rel="noopener noreferrer">
+                  <img
+                    src={row.url}
+                    alt={row.filename || 'fetched'}
+                    style={{ maxWidth: '320px', maxHeight: '220px', borderRadius: 4 }}
+                  />
+                </a>
+              ) : null}
+              {row.unsupported_for_inline ? (
+                <div className="tool-result-muted">{row.note}</div>
+              ) : null}
+              {typeof row.body_text === 'string' && row.body_text ? (
+                <pre className="tool-result-fetch-plain-pre">
+                  {row.body_text.length > 4000 ? `${row.body_text.slice(0, 4000)}…` : row.body_text}
+                </pre>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      );
+    }
+  }
+
+  if (toolName === 'read_page_raw' || toolName === 'fetch_url_rendered') {
     const pages = res?.pages ?? result?.pages;
     if (pages && typeof pages === 'object' && !Array.isArray(pages)) {
       const keys = Object.keys(pages);
@@ -1209,16 +1266,16 @@ export default function ToolTest() {
                 paramsSidebarWidth={paramsSidebarWidth}
                 onParamsResize={handleParamsWidthChange}
               />
-            ) : selected.tool_name === 'read_page_subagent' ? (
-              <ReadPagesTestPanel
+            ) : selected.tool_name === 'fetch_url_rendered' ? (
+              <FetchUrlRenderedTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
                 getAuthHeaders={getAuthHeaders}
                 paramsSidebarWidth={paramsSidebarWidth}
                 onParamsResize={handleParamsWidthChange}
               />
-            ) : selected.tool_name === 'read_page_raw' ? (
-              <FetchPagesPlainTestPanel
+            ) : selected.tool_name === 'fetch_url' ? (
+              <FetchUrlTestPanel
                 domainPath={selected.domain_path}
                 toolName={selected.tool_name}
                 getAuthHeaders={getAuthHeaders}
@@ -1669,121 +1726,11 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   );
 }
 
-function ReadPagesTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
-  const stored = getStoredParams('read_page_subagent');
+function FetchUrlRenderedTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams('fetch_url_rendered');
   const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
+  const [summarize, setSummarize] = useState(stored.summarize === true);
   const [goal, setGoal] = useState(stored.goal ?? '');
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState(null);
-  const [lastRequest, setLastRequest] = useState(null);
-  const [liveBlock, setLiveBlock] = useState(null);
-  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
-  const saveTimeoutRef = useRef(null);
-  const streamAcRef = useRef(null);
-
-  useEffect(() => {
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    saveTimeoutRef.current = setTimeout(() => {
-      setStoredParams('read_page_subagent', { urlsText, goal });
-    }, 400);
-    return () => {
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    };
-  }, [urlsText, goal]);
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    const urls = urlsText
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!urls.length) {
-      setError('请至少输入一个 URL');
-      return;
-    }
-    const items = urls.map((url) => ({ url }));
-    const g = goal.trim();
-    const args = g ? { goal: g, items } : { items };
-    setError(null);
-    setResult(null);
-    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
-    setLiveBlock(null);
-    setLoading(true);
-    streamAcRef.current = new AbortController();
-    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
-    await runToolTestStream({
-      domainPath,
-      toolName,
-      arguments: args,
-      getAuthHeaders,
-      signal: streamAcRef.current.signal,
-      onAborted,
-      onChunk: setLiveBlock,
-      onResult: (res, payload) => {
-        setResult(res);
-        setLastRequest(payload);
-        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
-        setLoading(false);
-      },
-      onError: (msg) => {
-        setError(msg);
-        setLoading(false);
-      },
-    });
-  };
-
-  return (
-    <div className="tool-test-panel">
-      <div className="tool-test-panel-layout">
-        <aside className="tool-test-panel-params">
-          <div className="tool-test-params-title">read_page_subagent</div>
-          <form onSubmit={handleSubmit} className="tool-test-form">
-            <label>
-              <span>阅读目标（可选，与工具调用顺序一致：先目标再 URL）</span>
-              <input
-                type="text"
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-                placeholder="例如：提取产品价格与规格"
-              />
-            </label>
-            <label>
-              <span>URL 列表（每行一个）</span>
-              <textarea
-                value={urlsText}
-                onChange={(e) => setUrlsText(e.target.value)}
-                rows={5}
-                placeholder="https://example.com/page1\nhttps://example.com/page2"
-              />
-            </label>
-            <ToolTestSubmitRow
-              loading={loading}
-              loadingLabel="执行中…"
-              idleLabel="执行阅读"
-              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
-            />
-          </form>
-        </aside>
-        <div className="tool-test-panel-result">
-          <ToolTestResultPanel
-            domainPath={domainPath}
-            toolName="read_page_subagent"
-            result={result}
-            error={error}
-            requestPayload={lastRequest}
-            liveBlock={liveBlock}
-            streamedRequestJson={streamedRequestJson}
-          />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
-  const stored = getStoredParams('read_page_raw');
-  const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
   const [maxTextChars, setMaxTextChars] = useState(
     stored.maxTextChars != null && String(stored.maxTextChars) !== '' ? String(stored.maxTextChars) : '',
   );
@@ -1799,29 +1746,38 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
   useEffect(() => {
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(() => {
-      setStoredParams('read_page_raw', { urlsText, maxTextChars });
+      setStoredParams('fetch_url_rendered', { urlsText, summarize, goal, maxTextChars });
     }, 400);
     return () => {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
-  }, [urlsText, maxTextChars]);
+  }, [urlsText, summarize, goal, maxTextChars]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     const urls = urlsText
       .split('\n')
-      .map((s) => s.trim())
+      .map((s2) => s2.trim())
       .filter(Boolean);
     if (!urls.length) {
       setError('请至少输入一个 URL');
       return;
     }
     const items = urls.map((url) => ({ url }));
-    const args = { items };
-    const m = maxTextChars.trim();
-    if (m) {
-      const n = parseInt(m, 10);
-      if (!Number.isNaN(n) && n > 0) args.max_text_chars = n;
+    // 字段顺序与 schema 一致：summarize / goal 在 items 之前
+    const args = {};
+    if (summarize) {
+      args.summarize = true;
+      const g = goal.trim();
+      if (g) args.goal = g;
+    }
+    args.items = items;
+    if (!summarize) {
+      const m = maxTextChars.trim();
+      if (m) {
+        const n = parseInt(m, 10);
+        if (!Number.isNaN(n) && n > 0) args.max_text_chars = n;
+      }
     }
     setError(null);
     setResult(null);
@@ -1855,18 +1811,38 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
     <div className="tool-test-panel">
       <div className="tool-test-panel-layout">
         <aside className="tool-test-panel-params">
-          <div className="tool-test-params-title">read_page_raw</div>
+          <div className="tool-test-params-title">fetch_url_rendered</div>
           <form onSubmit={handleSubmit} className="tool-test-form">
-            <label>
-              <span>max_text_chars（可选，默认约 32000）</span>
+            <label className="tool-test-form-checkbox">
               <input
-                type="text"
-                inputMode="numeric"
-                value={maxTextChars}
-                onChange={(e) => setMaxTextChars(e.target.value)}
-                placeholder="留空使用默认"
+                type="checkbox"
+                checked={summarize}
+                onChange={(e) => setSummarize(e.target.checked)}
               />
+              <span>summarize（过概括模型出摘要要点；不勾选则返回瘦身原文）</span>
             </label>
+            {summarize ? (
+              <label>
+                <span>阅读目标 goal（可选）</span>
+                <input
+                  type="text"
+                  value={goal}
+                  onChange={(e) => setGoal(e.target.value)}
+                  placeholder="例如：提取产品价格与规格"
+                />
+              </label>
+            ) : (
+              <label>
+                <span>max_text_chars（可选，默认约 32000）</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={maxTextChars}
+                  onChange={(e) => setMaxTextChars(e.target.value)}
+                  placeholder="留空使用默认"
+                />
+              </label>
+            )}
             <label>
               <span>URL 列表（每行一个）</span>
               <textarea
@@ -1879,7 +1855,7 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
             <ToolTestSubmitRow
               loading={loading}
               loadingLabel="执行中…"
-              idleLabel="抓取原文"
+              idleLabel={summarize ? '执行阅读' : '抓取原文'}
               onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
             />
           </form>
@@ -1887,7 +1863,126 @@ function FetchPagesPlainTestPanel({ domainPath, toolName, getAuthHeaders, params
         <div className="tool-test-panel-result">
           <ToolTestResultPanel
             domainPath={domainPath}
-            toolName="read_page_raw"
+            toolName="fetch_url_rendered"
+            result={result}
+            error={error}
+            requestPayload={lastRequest}
+            liveBlock={liveBlock}
+            streamedRequestJson={streamedRequestJson}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FetchUrlTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
+  const stored = getStoredParams('fetch_url');
+  const [urlsText, setUrlsText] = useState(stored.urlsText ?? '');
+  const [timeoutSec, setTimeoutSec] = useState(
+    stored.timeoutSec != null && String(stored.timeoutSec) !== '' ? String(stored.timeoutSec) : '',
+  );
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [lastRequest, setLastRequest] = useState(null);
+  const [liveBlock, setLiveBlock] = useState(null);
+  const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
+  const saveTimeoutRef = useRef(null);
+  const streamAcRef = useRef(null);
+
+  useEffect(() => {
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    saveTimeoutRef.current = setTimeout(() => {
+      setStoredParams('fetch_url', { urlsText, timeoutSec });
+    }, 400);
+    return () => {
+      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    };
+  }, [urlsText, timeoutSec]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const urls = urlsText
+      .split('\n')
+      .map((s2) => s2.trim())
+      .filter(Boolean);
+    if (!urls.length) {
+      setError('请至少输入一个 URL');
+      return;
+    }
+    // 单条走 url（结果平铺在顶层），多条走 urls（结果在 results 映射里）——与工具语义一致
+    const args = urls.length === 1 ? { url: urls[0] } : { urls };
+    const t = timeoutSec.trim();
+    if (t) {
+      const n = Number(t);
+      if (Number.isFinite(n) && n > 0) args.timeout = n;
+    }
+    setError(null);
+    setResult(null);
+    setLastRequest({ domain_path: domainPath, tool_name: toolName, arguments: args });
+    setLiveBlock(null);
+    setLoading(true);
+    streamAcRef.current = new AbortController();
+    const onAborted = createToolTestOnAborted(toolName, setLoading, setLiveBlock, setResult, setError);
+    await runToolTestStream({
+      domainPath,
+      toolName,
+      arguments: args,
+      getAuthHeaders,
+      signal: streamAcRef.current.signal,
+      onAborted,
+      onChunk: setLiveBlock,
+      onResult: (res, payload) => {
+        setResult(res);
+        setLastRequest(payload);
+        setLiveBlock((prev) => mergeToolTestStreamFinalBlock(prev, toolName, payload, res));
+        setLoading(false);
+      },
+      onError: (msg) => {
+        setError(msg);
+        setLoading(false);
+      },
+    });
+  };
+
+  return (
+    <div className="tool-test-panel">
+      <div className="tool-test-panel-layout">
+        <aside className="tool-test-panel-params">
+          <div className="tool-test-params-title">fetch_url</div>
+          <form onSubmit={handleSubmit} className="tool-test-form">
+            <label>
+              <span>timeout（可选，秒，默认 25）</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={timeoutSec}
+                onChange={(e) => setTimeoutSec(e.target.value)}
+                placeholder="留空使用默认"
+              />
+            </label>
+            <label>
+              <span>URL 列表（每行一个；单条走 url，多条走 urls）</span>
+              <textarea
+                value={urlsText}
+                onChange={(e) => setUrlsText(e.target.value)}
+                rows={5}
+                placeholder="https://example.com/data.json\nhttps://example.com/pic.png"
+              />
+            </label>
+            <ToolTestSubmitRow
+              loading={loading}
+              loadingLabel="取回中…"
+              idleLabel="取回 URL"
+              onStop={() => interruptToolTestStream(getAuthHeaders, streamAcRef)}
+            />
+          </form>
+        </aside>
+        <div className="tool-test-panel-result">
+          <ToolTestResultPanel
+            domainPath={domainPath}
+            toolName="fetch_url"
             result={result}
             error={error}
             requestPayload={lastRequest}
