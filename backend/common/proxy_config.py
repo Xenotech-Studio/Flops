@@ -33,6 +33,106 @@ def get_playwright_proxy(engine: str | None = None) -> dict | None:
     return {"server": url} if url else None
 
 
+# ── 按目标 URL 的直连/代理自动策略（fetch_url / fetch_url_rendered 共用）────────────
+# 国内站走境外代理只会更慢，还常被网关按地域拒；自家域名同理（对齐下方 LLM_DIRECT_PREFIXES
+# 里 flops/ 直连的先例）。转发代理更够不着 LAN / 本机，硬走一路 502。
+# 按**域名后缀**匹配（host == s 或 host 以 "." + s 结尾），故 myqcloud.com 天然覆盖
+# flowtask-1302933783.cos.ap-guangzhou.myqcloud.com 这种多级子域。
+DIRECT_HOST_SUFFIXES = frozenset({
+    # 云厂商 / 对象存储
+    "myqcloud.com",
+    "aliyuncs.com",
+    "aliyun.com",
+    "tencent.com",
+    "qq.com",
+    # 内容站
+    "baidu.com",
+    "bilibili.com",
+    "zhihu.com",
+    "csdn.net",
+    "xiaohongshu.com",
+    "douyin.com",
+    "toutiao.com",
+    "weibo.com",
+    "163.com",
+    "126.com",
+    # 自家域名
+    "xenotech.studio",
+    "kiri-engine.com",
+})
+
+
+def is_direct_host(url_or_host: str) -> bool:
+    """该 URL / 主机名在自动策略下是否直连：本机、内网、或命中 DIRECT_HOST_SUFFIXES。
+
+    取不到主机名（相对路径、畸形 URL）时返回 True——没有主机就没有「境外目标」可言，
+    让下游直接报错比先绕一圈代理更清楚。
+    """
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    s = (url_or_host or "").strip()
+    if not s:
+        return True
+    host = (urlsplit(s).hostname or "").strip().lower()
+    if not host:
+        # 没有 scheme 时 urlsplit 取不到 hostname，退化按裸主机名解析
+        host = s.split("/")[0].split(":")[0].strip().lower()
+    if not host:
+        return True
+    if host == "localhost" or host.endswith((".local", ".localhost")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    return any(host == suffix or host.endswith("." + suffix) for suffix in DIRECT_HOST_SUFFIXES)
+
+
+def resolve_proxy_url_for_url(
+    url: str, *, use_proxy: bool | None = None, engine: str | None = None
+) -> str | None:
+    """按 use_proxy 三态解析某个目标 URL 该用的 httpx proxy。
+
+    - None（默认）：自动——is_direct_host 命中则直连，否则走代理；
+    - True：强制走代理，即使命中直连清单（未配置 PROXY_URL 时仍是直连，没得可走）；
+    - False：强制直连。
+    """
+    if use_proxy is False:
+        return None
+    if use_proxy is True:
+        return get_proxy_url(engine=engine)
+    return None if is_direct_host(url) else get_proxy_url(engine=engine)
+
+
+def resolve_playwright_proxy_for_url(
+    url: str, *, use_proxy: bool | None = None, engine: str | None = None
+) -> dict | None:
+    """同 resolve_proxy_url_for_url，返回 Playwright 形态的 {"server": url} / None。"""
+    u = resolve_proxy_url_for_url(url, use_proxy=use_proxy, engine=engine)
+    return {"server": u} if u else None
+
+
+def coerce_use_proxy(value) -> bool | None:
+    """把模型 / 客户端传来的 use_proxy 归一成 True / False / None（不填即自动）。
+
+    LLM 常把布尔写成字符串（"true" / "false"），此处一并认掉；其它值一律当没填。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes"):
+            return True
+        if v in ("false", "0", "no"):
+            return False
+    return None
+
+
 # 以下供应商走直连，不注入 HTTP(S)_PROXY 给 litellm —— 直连这些国内/亚太厂商更快且不会被
 # 国际网关误判。OpenRouter / 等公共网关需要走代理才能不被区域锁。
 LLM_DIRECT_PREFIXES = (

@@ -31,12 +31,15 @@ from usage_system.metering import parse_usage_from_chunk_or_response, report_llm
 
 logger = logging.getLogger(__name__)
 
-# 网络代理（与搜索工具一致，读页也默认走代理）
+# 网络代理：按目标 URL 决定直连/代理（内网与常见国内站直连），可由调用方 use_proxy 强制覆盖
 try:
-    from common.proxy_config import get_playwright_proxy, get_proxy_url as _get_proxy_url
+    from common.proxy_config import (
+        resolve_playwright_proxy_for_url as _resolve_pw_proxy,
+        resolve_proxy_url_for_url as _resolve_proxy,
+    )
 except Exception:
-    _get_proxy_url = lambda: None
-    get_playwright_proxy = lambda: None
+    _resolve_pw_proxy = lambda url, **kw: None
+    _resolve_proxy = lambda url, **kw: None
 
 # 进程外浏览器服务：Playwright 不再在本（多线程）进程内启动，改由独立 worker 子进程渲染，
 # 避免 fork 多线程进程导致的死锁（见 backend/tools/browser_service）。
@@ -74,13 +77,15 @@ def _read_err_prefix(summarizer_model_id: str | None, model: str | None) -> str:
     return f"[页面总结模型: {_summarizer_label(summarizer_model_id, model)}] "
 
 
-def _fetch_page(url: str) -> tuple[str, str | None]:
-    """HTTP 抓取 URL，返回 (html, error)。失败时 html 为空、error 为原因。"""
+def _fetch_page(url: str, use_proxy: bool | None = None) -> tuple[str, str | None]:
+    """HTTP 抓取 URL，返回 (html, error)。失败时 html 为空、error 为原因。
+
+    proxy 按目标 URL 解析（内网与常见国内站直连）；use_proxy 显式 True/False 时强制覆盖。"""
     try:
         import httpx
     except ImportError:
         return "", "未安装 httpx，请 pip install httpx"
-    proxy = _get_proxy_url()
+    proxy = _resolve_proxy(url, use_proxy=use_proxy)
     try:
         r = httpx.get(
             url,
@@ -100,7 +105,9 @@ def _fetch_page(url: str) -> tuple[str, str | None]:
         return "", str(e)
 
 
-def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str | None]:
+def _fetch_page_via_browser(
+    url: str, headless: bool = True, use_proxy: bool | None = None
+) -> tuple[str, str | None]:
     """经进程外浏览器服务渲染单页，返回 (html, error)。服务不可用时降级 HTTP。
 
     同步接口（仅被同步的 read_page_with_goal 使用）：通过 client.render_sync 把渲染调度到
@@ -110,7 +117,8 @@ def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str |
         try:
             pages = client.render_sync(
                 [{"url": url}],
-                opts={"headless": headless, "proxy": get_playwright_proxy(),
+                opts={"headless": headless,
+                      "proxy": _resolve_pw_proxy(url, use_proxy=use_proxy),
                       "want_preview": False, "timeout_ms": _FETCH_TIMEOUT_SEC * 1000},
             )
             page = pages[0] if pages else {}
@@ -119,7 +127,7 @@ def _fetch_page_via_browser(url: str, headless: bool = True) -> tuple[str, str |
             return page.get("html") or "", None
         except Exception as e:
             logger.warning("browser service 渲染失败（sync），降级 HTTP: %s", e)
-    return _fetch_page(url)
+    return _fetch_page(url, use_proxy)
 
 
 
@@ -640,6 +648,7 @@ async def _read_pages_browser_per_tab(
     litellm_api_base: str | None,
     summarizer_model_id: str | None,
     stream_sink: Callable[[dict], None] | None = None,
+    use_proxy: bool | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """
     每 URL 一条协程：经进程外浏览器服务渲染，拿到 HTML 后立刻跑该页 LLM，不等待其它 URL。
@@ -649,7 +658,6 @@ async def _read_pages_browser_per_tab(
     if not valid:
         return []
     client = _get_browser_client() if _get_browser_client else None
-    proxy = get_playwright_proxy()
     want_preview = stream_sink is not None
 
     async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
@@ -680,7 +688,9 @@ async def _read_pages_browser_per_tab(
             try:
                 pages = await client.render(
                     [{"url": url}],
-                    opts={"headless": headless, "proxy": proxy,
+                    # proxy 逐 URL 解析：同一批里国内站直连、境外站走代理互不影响
+                    opts={"headless": headless,
+                          "proxy": _resolve_pw_proxy(url, use_proxy=use_proxy),
                           "want_preview": want_preview,
                           "timeout_ms": _FETCH_TIMEOUT_SEC * 1000},
                     on_event=_on_event,
@@ -694,7 +704,7 @@ async def _read_pages_browser_per_tab(
                 logger.warning("browser service 渲染失败，降级 HTTP: %s", e)
                 html, err = None, None  # 触发下方 HTTP 兜底
         if html is None and not err:
-            raw = await asyncio.to_thread(_fetch_page, url)
+            raw = await asyncio.to_thread(_fetch_page, url, use_proxy)
             html, err = raw if isinstance(raw, tuple) else ("", str(raw))
 
         preview_data_url = preview_holder["preview"]
@@ -1009,13 +1019,13 @@ async def _plain_pages_browser_per_tab(
     tail_keep: int,
     full_abs_max: int,
     stream_sink: Callable[[dict], None] | None = None,
+    use_proxy: bool | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """与 _read_pages_browser_per_tab 同模型，仅产出纯文本页结果；经进程外浏览器服务渲染，
     服务不可用时降级 HTTP。"""
     if not valid:
         return []
     client = _get_browser_client() if _get_browser_client else None
-    proxy = get_playwright_proxy()
 
     async def tab_pipeline(slot: int) -> tuple[str, dict[str, Any]]:
         result_key, url, title = valid[slot][0], valid[slot][1], valid[slot][2]
@@ -1030,7 +1040,9 @@ async def _plain_pages_browser_per_tab(
             try:
                 pages = await client.render(
                     [{"url": url}],
-                    opts={"headless": headless, "proxy": proxy,
+                    # proxy 逐 URL 解析（同 _read_pages_browser_per_tab）
+                    opts={"headless": headless,
+                          "proxy": _resolve_pw_proxy(url, use_proxy=use_proxy),
                           "want_preview": False,
                           "timeout_ms": _FETCH_TIMEOUT_SEC * 1000},
                 )
@@ -1041,7 +1053,7 @@ async def _plain_pages_browser_per_tab(
                 logger.warning("browser service 渲染失败（plain），降级 HTTP: %s", e)
                 html, err = None, None
         if html is None and not err:
-            raw = await asyncio.to_thread(_fetch_page, url)
+            raw = await asyncio.to_thread(_fetch_page, url, use_proxy)
             html, err = raw if isinstance(raw, tuple) else ("", str(raw))
         if err or not html:
             failed = _plain_row_failed(url, title, err or "抓取失败")
@@ -1088,6 +1100,7 @@ async def fetch_pages_plain_text_parallel(
     tail_keep_chars: int = _PLAIN_HEAD_TAIL_DEFAULT_TAIL,
     max_full_chars: int = _PLAIN_FULL_ABSOLUTE_MAX_CHARS,
     stream_sink: Callable[[dict], None] | None = None,
+    use_proxy: bool | None = None,
 ) -> dict[str, Any]:
     """
     并行抓取多 URL：与 summarize 路径相同的抓取与 slim_page_for_reading 瘦身，但不调用概括 LLM；
@@ -1147,6 +1160,7 @@ async def fetch_pages_plain_text_parallel(
             tail_keep=tk,
             full_abs_max=fam,
             stream_sink=stream_sink,
+            use_proxy=use_proxy,
         )
         for result_key, merged in pairs:
             out[result_key] = merged
@@ -1160,7 +1174,7 @@ async def fetch_pages_plain_text_parallel(
                 result_key,
                 _plain_row_streaming_placeholder(url, title, phase="opening"),
             )
-        raw = await asyncio.to_thread(_fetch_page, url)
+        raw = await asyncio.to_thread(_fetch_page, url, use_proxy)
         html, err = raw if isinstance(raw, tuple) else ("", str(raw))
         if err:
             failed = _plain_row_failed(url, title, err)
@@ -1542,6 +1556,7 @@ async def read_pages_with_goal_parallel(
     litellm_api_base: str | None = None,
     summarizer_model_id: str | None = None,
     stream_sink: Callable[[dict], None] | None = None,
+    use_proxy: bool | None = None,
 ) -> dict[str, Any]:
     """
     返回 readings：以 URL（或 __no_url__:i、重复 URL 时的 url::__i）为键的对象。
@@ -1600,6 +1615,7 @@ async def read_pages_with_goal_parallel(
             litellm_api_base=litellm_api_base,
             summarizer_model_id=summarizer_model_id,
             stream_sink=stream_sink,
+            use_proxy=use_proxy,
         )
         for result_key, merged in pairs:
             out[result_key] = merged
@@ -1613,7 +1629,7 @@ async def read_pages_with_goal_parallel(
                 result_key,
                 _reading_placeholder(url, title, phase="opening"),
             )
-        raw = await asyncio.to_thread(_fetch_page, url)
+        raw = await asyncio.to_thread(_fetch_page, url, use_proxy)
         html, err = raw if isinstance(raw, tuple) else ("", str(raw))
         if err:
             failed = _fetch_failed_reading(url, title, err)
