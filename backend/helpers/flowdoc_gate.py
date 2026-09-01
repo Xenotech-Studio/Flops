@@ -32,6 +32,37 @@ except Exception:
     doc_read_handler = None  # type: ignore
 
 
+def _flowdoc_token_for_user(user_id: str) -> Optional[str]:
+    """按 user_id 从 user_system 实时取一个当前有效的 access_token（供拼 Bearer）。
+
+    与对话完全解耦：只要有 user_id 就能认证——子对话 / 后台 run / 任意上下文都可用。
+    一个用户可能有多个 token（多设备 / 手动签发，见 user_apis.issue_or_reuse_access_token
+    的 `access_token:{user_id}:{token}` 结构）；取**剩余 TTL 最长**的那个（最近登录 / 续期的，
+    最不易过期），永不过期(-1)排最前。用 SCAN 而非 KEYS 避免大库阻塞；竞态(-2 键刚过期)跳过。"""
+    r = getattr(app_state, "redis_client_user", None)
+    uid = (user_id or "").strip()
+    if not r or not uid:
+        return None
+    prefix = f"access_token:{uid}:"
+    best_token: Optional[str] = None
+    best_score: float = -1.0  # 比任何有效 TTL 都小
+    try:
+        for raw_key in r.scan_iter(match=f"{prefix}*", count=200):
+            key = raw_key.decode("utf-8") if isinstance(raw_key, (bytes, bytearray)) else str(raw_key)
+            token = key[len(prefix):]
+            if not token:
+                continue
+            ttl = r.ttl(key)  # -2 键不存在(竞态) / -1 永不过期 / >0 剩余秒
+            if ttl == -2:
+                continue
+            score = float("inf") if ttl == -1 else float(ttl)
+            if score > best_score:
+                best_score, best_token = score, token
+    except Exception:
+        return None
+    return best_token
+
+
 def _get_flowdoc_config(
     user_id: str,
     conversation_id: str,
@@ -39,11 +70,12 @@ def _get_flowdoc_config(
     flops_authorization: Optional[str] = None,
 ) -> tuple:
     """
-    获取 FlowDoc API 的 base_url 与 auth_header。
-    Flops 与 FlowDoc 用户系统互通：
-    1) 若调用方传入 flops_authorization（通常为当前 HTTP 请求的 Authorization），优先使用；
-    2) 否则用会话 Redis 中的 flowdoc_auth_header（聊天流在每条用户消息开头写入）；
-    3) 否则用环境变量 FLOWDOC_AUTH_HEADER。
+    获取 FlowDoc API 的 base_url 与 auth_header。凭证按 **user_id 实时查库**、与对话解耦
+    （原「登录凭证快照进会话 meta」的机制已废弃，见 store.apply_flowdoc_auth_meta 空实现）：
+    1) 调用方传入 flops_authorization（当前 HTTP 请求 Authorization）→ 直接用，零查库（主对话前台路径）；
+    2) 否则按 user_id 取有效 access_token 拼 `Bearer <token>`（子对话 / 后台 run 走这条）；
+    3) 否则回退环境变量 FLOWDOC_AUTH_HEADER（部署兜底，一般不设）。
+    conversation_id 已不参与认证解析（保留形参仅为兼容既有调用方，无需改签名）。
     """
     try:
         from config import FLOWDOC_API_BASE_URL as base_url
@@ -51,13 +83,9 @@ def _get_flowdoc_config(
         base_url = os.getenv("FLOWDOC_API_BASE_URL", "")
     auth_header = (flops_authorization or "").strip()
     if not auth_header:
-        conv_key = f"conversation:{user_id}:{conversation_id}"
-        if app_state.redis_client_user and app_state.redis_client_user.exists(conv_key):
-            try:
-                conv_data = json.loads(app_state.redis_client_user.get(conv_key))
-                auth_header = (conv_data.get("flowdoc_auth_header") or "").strip()
-            except Exception:
-                pass
+        tok = _flowdoc_token_for_user(user_id)
+        if tok:
+            auth_header = f"Bearer {tok}"
     if not auth_header:
         auth_header = (os.getenv("FLOWDOC_AUTH_HEADER") or "").strip()
     return base_url, auth_header
