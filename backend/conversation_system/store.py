@@ -2178,25 +2178,13 @@ def apply_flowdoc_auth_meta(
     redis_client, conv_key: str, conversation: Dict[str, Any], auth_header: str,
     *, log=None, log_prefix: str = "",
 ) -> None:
-    """Flops 登录凭证落进会话 meta（flowdoc_auth_header），供后台/自主 run 无 live header
-    时回退作 FlowDoc 认证（flowdoc_gate.py）。前台工具直接走 live header，不读这里。
+    """[已废弃 · 空实现] FlowDoc 认证不再走「登录凭证快照进会话 meta」这套复杂机制——
+    改为工具调用时按 user_id 实时查库（见 helpers/flowdoc_gate._get_flowdoc_config /
+    _flowdoc_token_for_user），凭证与对话彻底解耦，子对话/后台 run 只要有 user_id 即可认证。
 
-    仅 meta 字段，**绝不 save_merged_conversation**——那会把全部消息全量重写（meta-only
-    改动落进 n_in==n_stored 慢路径，加密大会话≈3.3s）。值未变整次跳过写（token 每轮相同，
-    普通对话近乎零成本）。"""
-    if not auth_header:
-        return
-    conversation["flowdoc_auth_header"] = auth_header  # in-memory：本请求工具直接用
-    try:
-        raw = redis_client.get(conv_key)
-        if raw:
-            meta = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-            if isinstance(meta, dict) and (meta.get("flowdoc_auth_header") or "") != auth_header:
-                meta["flowdoc_auth_header"] = auth_header
-                redis_client.set(conv_key, json.dumps(meta, ensure_ascii=False))
-    except Exception as e:
-        if log is not None:
-            log.warning(f"{log_prefix}flowdoc_auth_header meta-only write failed: {e}")
+    保留空实现仅为兼容 server.py 现存 import/调用点（避免 ImportError 崩热重载）；调用点与
+    老对话里已写入的 flowdoc_auth_header 字段是无害残留，可在后续清理。**本函数不再写任何 meta。**"""
+    return
 
 
 def apply_client_context_meta(
