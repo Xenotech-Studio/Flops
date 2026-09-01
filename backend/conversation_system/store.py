@@ -1454,6 +1454,72 @@ def get_running_bg_tasks_for_device(
     return out
 
 
+# ── subagent 会话 → 历史 task_id 集合（假 ⏳ 僵尸清理）───────────────────────────
+# 会话 SET + 设备反向索引只按 task_id 记「在跑」；一个 subagent 会话被 subagent_continue
+# 多轮时会产生多个 task_id，每个 task_started 各 SADD 一次。若某个 task 的 task_finished
+# 丢失（执行端 hiccup / 被 continue 顶替），它就永久卡在运行集里 → 假 ⏳。而重连快照差集 /
+# 掉线 sweeper 只清「设备掉线」孤立的任务，覆盖不到「在线期间孤立」这种。故这里按 session
+# 维护它名下所有 task_id，在 continue（顶替）与 finish（终态）时把历史 task 一并 SREM。
+def subagent_session_tasks_key(user_id: str, session_id: str) -> str:
+    return f"subagent_session_tasks:{user_id}:{session_id}"
+
+
+def track_subagent_session_task(r: Any, user_id: str, session_id: str, task_id: str) -> None:
+    """subagent_start/continue 起一个异步 task 时登记：session → task_id（供终态/顶替时全清）。"""
+    if r is None or not user_id or not session_id or not task_id:
+        return
+    try:
+        key = subagent_session_tasks_key(user_id, session_id)
+        r.sadd(key, task_id)
+        r.expire(key, SUBAGENT_SESSION_TTL_SECONDS)
+    except Exception:
+        pass
+
+
+def reap_subagent_session_running_tasks(
+    r: Any, user_id: str, session_id: str, *, keep_task_id: Optional[str] = None
+) -> List[str]:
+    """把某 subagent 会话名下的历史 task 从运行集清掉（会话 SET + 设备反向索引 + assoc + 本集合）。
+
+    keep_task_id：保留不清（continue 顶替时保留新起的当前 task；finish 终态传 None 全清）。
+    每个 task 的 conv/device 优先取其 assoc；assoc 已过期则回退用会话记录的
+    spawner_conversation_id / device_id（同一会话所有 task 同源）。返回实际清掉的 task_id 列表。
+    """
+    if r is None or not user_id or not session_id:
+        return []
+    sess = get_subagent_session(r, user_id, session_id) or {}
+    sess_conv = str(sess.get("spawner_conversation_id") or "").strip()
+    sess_dev = str(sess.get("device_id") or "").strip()
+    key = subagent_session_tasks_key(user_id, session_id)
+    try:
+        tids = {_decode_redis(m) for m in (r.smembers(key) or ())}
+    except Exception:
+        tids = set()
+    cur = str(sess.get("task_id") or "").strip()
+    if cur:
+        tids.add(cur)  # 防御：会话记录里的当前 task 也纳入（历史集合可能漏登记）
+    keep = str(keep_task_id or "").strip()
+    reaped: List[str] = []
+    for tid in tids:
+        tid = str(tid or "").strip()
+        if not tid or tid == keep:
+            continue
+        assoc = get_subagent_task_assoc(r, user_id, tid) or {}
+        conv = str(assoc.get("spawner_conversation_id") or "").strip() or sess_conv
+        dev = str(assoc.get("device_id") or "").strip() or sess_dev
+        if conv:
+            remove_running_bg_task(r, user_id, conv, tid)
+            if dev:
+                remove_running_bg_task_device_index(r, user_id, dev, conv, tid)
+        del_subagent_task_assoc(r, user_id, tid)
+        try:
+            r.srem(key, tid)
+        except Exception:
+            pass
+        reaped.append(tid)
+    return reaped
+
+
 # 执行端掉线待对账 ZSET：member=f"{user_id}|{device_id}"，score=宽限到期的 epoch 秒。
 # 全局单键（服务端内部控制结构，非用户数据），sweeper 用 ZRANGEBYSCORE 0..now 拉到期项，无需 SCAN。
 EXECUTOR_PENDING_DEATH_ZSET = "executor_pending_death_zset"
