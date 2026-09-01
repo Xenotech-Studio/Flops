@@ -353,26 +353,83 @@ def _drain_pending_task_events_into_messages(
     可选同时追加进 llm_messages（tool-loop 边界用得到，避免再 rebuild）。
     arrival：这些事件落进对话时是被卷进一个活跃 run（'injection'，默认）还是它们自己
     起了一个新 run（'trigger'，自主 run 路径传入）。纯 UI/路由字段，不进 LLM 内容。
-    返回追加的事件列表，便于调用方记日志。"""
+    返回追加的事件列表，便于调用方记日志。
+
+    次序修正（方案 a）：这些事件是本 run 开始**之前**入队的（观察时刻 observed_at 早于本 run 刚追加的
+    新用户消息）。若一律 append，完成通知会落在"更晚"的用户消息之后 —— 挂起态尤其明显：挂起期间后台
+    任务完成攒队列，用户发新消息（或答确认）时才 drain，结果完成卡排在新消息后面、次序颠倒。这里改为：
+    若 messages 末尾是**本轮新加的真实用户消息**（role=user、非 isMeta/task_event）、且事件 observed_at
+    早于（或缺失，保守视为更早——它先入队）该用户消息时间戳，则把事件插到该用户消息**之前**；否则 append。
+    事件间相对顺序（队列顺序=时间顺序）保持不变。对续起无碍：resume 按 tool_call_id 全量扫描定位挂起
+    工具（interrupt_helpers.apply_resume_user_interaction），不依赖尾部位置。"""
     if not app_state.redis_client_user:
         return []
     events = drain_pending_task_events(app_state.redis_client_user, user_id, conversation_id) or []
     if not events:
         return []
+    meta_msgs: List[Dict[str, Any]] = []
     for ev in events:
-        content = _format_task_event_as_meta_user_content(ev)
-        meta_msg = {
+        meta_msgs.append({
             "role": "user",
-            "content": content,
+            "content": _format_task_event_as_meta_user_content(ev),
             "isMeta": True,
             "kind": "task_event",
             "task_event": ev,  # 完整 payload，UI 可以拿来做轻量样式
             "arrival": arrival,
-        }
-        messages.append(meta_msg)
-        if llm_messages is not None:
-            llm_messages.append(meta_msg)
+        })
+    insert_idx = _task_event_insert_index(messages, events)
+    messages[insert_idx:insert_idx] = meta_msgs
+    if llm_messages is not None:
+        # LLM 视角次序不敏感（且入口 drain 不传 llm_messages；工具循环边界 drain 的末尾非新用户消息）：
+        # 直接 extend，避免两个列表下标错位。
+        llm_messages.extend(meta_msgs)
     return events
+
+
+def _te_msg_timestamp(msg: Dict[str, Any]) -> str:
+    """真实用户消息的 ISO 时间戳（metadata.timestamp）；无则空串。"""
+    md = msg.get("metadata") if isinstance(msg, dict) else None
+    if isinstance(md, dict):
+        ts = md.get("timestamp")
+        if isinstance(ts, str):
+            return ts
+    return ""
+
+
+def _te_event_max_observed_at(events: List[Dict[str, Any]]) -> str:
+    """一批事件里最大的 observed_at（ISO 字符串可直接字典序比较）；全缺失则空串。"""
+    best = ""
+    for ev in events:
+        oa = ev.get("observed_at") if isinstance(ev, dict) else None
+        if isinstance(oa, str) and oa > best:
+            best = oa
+    return best
+
+
+def _task_event_insert_index(messages: List[Dict[str, Any]], events: List[Dict[str, Any]]) -> int:
+    """把 task_event isMeta 消息插入 messages 的下标。默认末尾(append)。
+    仅当末尾是"本轮新加的真实用户消息"（role=user、非 isMeta、非 task_event）时，才考虑插到它之前——
+    这类消息是本 run 刚 append 的，而事件先入队、时间更早。判据：事件 observed_at 早于该用户消息时间戳
+    （或任一侧缺时间戳 → 保守视为事件更早，因它确定先入队）。事件确实更晚（理论上不该发生）→ append。"""
+    n = len(messages)
+    if n == 0:
+        return 0
+    last = messages[-1]
+    if not isinstance(last, dict):
+        return n
+    _is_meta = last.get("isMeta") in (True, 1, "true", "True")
+    is_real_user = (
+        last.get("role") == "user"
+        and not _is_meta
+        and last.get("kind") != "task_event"
+    )
+    if not is_real_user:
+        return n  # 背景 trigger / 工具循环边界注入：末尾非新用户消息 → append
+    user_ts = _te_msg_timestamp(last)
+    ev_max = _te_event_max_observed_at(events)
+    if user_ts and ev_max and ev_max >= user_ts:
+        return n  # 事件晚于用户消息 → append（理论上不该走到）
+    return n - 1  # 事件更早（或时间戳缺失）→ 插到该真实用户消息之前
 
 def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
     """P2「立刻穿插」：drain 用户穿插队列 → 用当前活 run 的 K_conv 解密 → 返回
