@@ -3453,8 +3453,13 @@ async def _maybe_spawn_background_run_for_task(
     _watch_kconv_token = None  # keystash 兜底 set 的 contextvar token（finally 还原）
     if reuse_ambient_keys:
         try:
-            from conversation_system.crypto_context import get_active_kconv as _gk
-            _can_reuse = _gk() is not None
+            from conversation_system.crypto_context import (
+                get_active_kconv as _gk,
+                get_active_kagent as _ga,
+            )
+            # K_conv 或 K_agent 任一在 contextvar 即可复用（body 带 internal_key_reuse）：
+            # 非加密 conv + 加密绑定 agent 的场景只有 K_agent，也须走复用、否则自调用缺 k_agent_wire 被 400。
+            _can_reuse = (_gk() is not None) or (_ga() is not None)
         except Exception:
             _can_reuse = False
     key = f"conversation:{user_id}:{conversation_id}"
@@ -3674,26 +3679,35 @@ def _stash_spawner_keys_for_subagent(child_conversation_id: str) -> bool:
         from data_crypto import keystash as _keystash
     except Exception:
         return False
-    kc = None
+    kc = ka = None
     try:
         kc = get_active_kconv()
     except Exception:
         kc = None
-    if not kc:
-        return False
-    nk, na = _subagent_spawner_keystash_names(child_conversation_id)
-    ok = False
-    try:
-        ok = bool(_keystash.put(nk, kc, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL))
-    except Exception:
-        ok = False
     try:
         ka = get_active_kagent()
-        if ka:
-            _keystash.put(na, ka, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL)
     except Exception:
-        pass
-    return ok
+        ka = None
+    # 非加密 conv + 加密绑定 agent：K_conv 为空但 K_agent 有值——也要寄存（唤醒自调用需 k_agent_wire，
+    # 否则 chat_stream unwrap 400「encrypted target requires k_agent_wire」→ run 不起）。故不再以 K_conv
+    # 缺失为由早退，两把钥各自独立寄存；任一寄存成功即返回 True。
+    if not kc and not ka:
+        return False
+    nk, na = _subagent_spawner_keystash_names(child_conversation_id)
+    stashed = False
+    if kc:
+        try:
+            if _keystash.put(nk, kc, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL):
+                stashed = True
+        except Exception:
+            pass
+    if ka:
+        try:
+            if _keystash.put(na, ka, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL):
+                stashed = True
+        except Exception:
+            pass
+    return stashed
 
 
 def _evict_spawner_keys_for_subagent(child_conversation_id: str) -> None:
@@ -4256,29 +4270,45 @@ async def _wake_spawner_for_subagent(
     if not redis_client_user or not user_id or not spawner_conversation_id:
         return
     spawner_encrypted = False
+    agent_encrypted = False
     try:
         _sp_raw = redis_client_user.get(f"conversation:{user_id}:{spawner_conversation_id}")
         _sp_meta = json.loads(_sp_raw) if _sp_raw else {}
         spawner_encrypted = bool(_sp_meta.get("encrypted"))
+        # 非加密 conv 也可能绑定**加密 agent**：那样自调用 unwrap 仍要 k_agent_wire，缺则 400
+        # 「encrypted target requires k_agent_wire」→ run 不起（正是采集中控 94c595 反复栽的根因）。
+        _bound_aid = str(_sp_meta.get("bound_agent_id") or "").strip()
+        if _bound_aid:
+            try:
+                from agentf_system.storage import _agent_record_key
+                _araw = redis_client_user.get(_agent_record_key(user_id, _bound_aid))
+                if _araw:
+                    agent_encrypted = bool(json.loads(_araw).get("encrypted"))
+            except Exception:
+                agent_encrypted = False
     except Exception:
         spawner_encrypted = False
 
-    if not spawner_encrypted:
+    # 既非加密 conv、也非加密绑定 agent → 无需任何钥，直接唤醒。
+    if not spawner_encrypted and not agent_encrypted:
         try:
             await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id)
         except Exception:
             log.exception("[subagent] 唤醒 spawner 失败 spawner=%s", spawner_conversation_id)
         return
 
-    # 加密 spawner：优先事件自带 wire（执行端算的），否则取回寄存密钥
-    if k_conv_wire and k_conv_wire.strip():
+    # 需要钥（加密 conv 需 K_conv / 加密 agent 需 K_agent）：优先事件自带 wire（执行端算的），否则取回寄存密钥。
+    if (k_conv_wire and k_conv_wire.strip()) or (k_agent_wire and k_agent_wire.strip()):
         try:
             await _maybe_spawn_background_run_for_task(
                 user_id, spawner_conversation_id, k_conv_wire, k_agent_wire
             )
-            log.info("[subagent] 用事件 wire 唤醒加密 spawner=%s", spawner_conversation_id)
+            log.info(
+                "[subagent] 用事件 wire 唤醒 spawner=%s (conv_enc=%s agent_enc=%s)",
+                spawner_conversation_id, spawner_encrypted, agent_encrypted,
+            )
         except Exception:
-            log.exception("[subagent] 加密 spawner(wire) 唤醒失败 spawner=%s", spawner_conversation_id)
+            log.exception("[subagent] wire 唤醒失败 spawner=%s", spawner_conversation_id)
         return
 
     _kc = _ka = None
@@ -4291,20 +4321,27 @@ async def _wake_spawner_for_subagent(
         _ka = _keystash.peek(_na)
     except Exception:
         _kc = _ka = None
-    if not _kc:
+    # 只校验**需要**的钥：加密 conv 缺 K_conv 或 加密 agent 缺 K_agent → 降级不唤醒（入队即写已保可见性）。
+    # 非加密 conv 不要求 K_conv（本就没寄存）；非加密 agent 不要求 K_agent。
+    if (spawner_encrypted and not _kc) or (agent_encrypted and not _ka):
         _bg_trigger_log.warning(
-            "SKIP(加密 spawner 无 wire 且无寄存 K_conv，可能超 TTL/keystash 不可用) spawner=%s handle=%s",
+            "SKIP(唤醒缺钥 conv_enc=%s kc=%s agent_enc=%s ka=%s，可能超 TTL/keystash 不可用) spawner=%s handle=%s",
+            spawner_encrypted, bool(_kc), agent_encrypted, bool(_ka),
             spawner_conversation_id, stash_handle,
         )
         return
     _kct = _kat = None
     try:
         from conversation_system.crypto_context import set_active_kconv, set_active_kagent
-        _kct = set_active_kconv(_kc)
+        if _kc:
+            _kct = set_active_kconv(_kc)
         if _ka:
             _kat = set_active_kagent(_ka)
         await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id, reuse_ambient_keys=True)
-        log.info("[subagent] 用寄存密钥唤醒加密 spawner=%s", spawner_conversation_id)
+        log.info(
+            "[subagent] 用寄存密钥唤醒 spawner=%s (conv_enc=%s agent_enc=%s)",
+            spawner_conversation_id, spawner_encrypted, agent_encrypted,
+        )
     except Exception:
         log.exception("[subagent] 加密 spawner(keystash) 唤醒失败 spawner=%s", spawner_conversation_id)
     finally:
