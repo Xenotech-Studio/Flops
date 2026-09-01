@@ -357,6 +357,8 @@ from conversation_system.store import (
     set_subagent_task_assoc,
     get_subagent_task_assoc,
     del_subagent_task_assoc,
+    track_subagent_session_task,
+    reap_subagent_session_running_tasks,
     add_encrypted_child_of_parent,
     remove_encrypted_child_of_parent,
     list_unupgraded_encrypted_children,
@@ -1904,6 +1906,25 @@ async def _execute_via_executor(
                     )
                 except Exception:
                     pass
+                # 登记 session → 本 task_id（供 finish 终态 / continue 顶替时把历史 task 全清）。
+                try:
+                    track_subagent_session_task(redis_client_user, user_id, _sa_sid, _sa_tid)
+                except Exception:
+                    pass
+                # continue 顶替：同一 session 起了新 task，把该 session 之前的旧 task_id 从运行集清掉
+                # （保留刚起的当前 task）——否则旧 task 在新 task 结束前一直残留成假 ⏳。
+                if function_name == "subagent_continue":
+                    try:
+                        _reaped = reap_subagent_session_running_tasks(
+                            redis_client_user, user_id, _sa_sid, keep_task_id=_sa_tid
+                        )
+                        if _reaped:
+                            logger.info(
+                                "[subagent-cli] continue 顶替，清理旧 task %s session=%s",
+                                _reaped, _sa_sid,
+                            )
+                    except Exception:
+                        pass
                 # 寄存键按 task_id（CLI 无 child 对话，用 task_id 作 handle）
                 if _stash_spawner_keys_for_subagent(_sa_tid):
                     logger.info("[subagent-cli] spawner 加密，已寄存 K_conv 供完成唤醒 task=%s", _sa_tid)
@@ -4216,16 +4237,27 @@ async def _flops_subagent_finalize(
             pass
         summary_short = summary[:400]
 
+    # 失败终态判定（保守）：run 落幕 reason 明确属"没跑成"的一类才判失败，其余（含 stop/正常/未知）
+    # 一律视为成功——只**新增**红色失败态、绝不把正常子 agent 误染红（无回归）。此前 flops 路径恒发
+    # "done"、三端卡永远绿色，flops 子 agent 失败完全隐身；补 agent_ok/status 让卡按既有失败态渲染红、
+    # 且完成通知正文的「状态:」行让被唤醒的 spawner agent 知道失败、能向用户汇报。
+    _FLOPS_FAIL_REASONS = {
+        "error", "failed", "cancelled", "canceled", "interrupted", "killed",
+        "circuit_break", "circuit_breaker", "llm_error", "exhausted", "timeout", "max_steps",
+    }
+    _flops_ok = str(reason or "").strip().lower() not in _FLOPS_FAIL_REASONS
+    _flops_status = "done" if _flops_ok else "failed"
+
     try:
         upsert_subagent_session(
             redis_client_user, user_id, child_conversation_id,
-            {"status": "done", "result_summary": summary_short},
+            {"status": _flops_status, "result_summary": summary_short},
         )
     except Exception:
         pass
 
     if track != "notify":
-        log.info("[flops-subagent] finalize child=%s track=%s（不通知 spawner）", child_conversation_id, track)
+        log.info("[flops-subagent] finalize child=%s track=%s ok=%s（不通知 spawner）", child_conversation_id, track, _flops_ok)
         return
 
     # notify：把完成信号送回 spawner 对话并唤醒它。加密 child 不带明文标题/摘要。
@@ -4238,6 +4270,10 @@ async def _flops_subagent_finalize(
         "title": child_title,
         "summary": summary_short,
         "encrypted": _child_is_encrypted,
+        # 失败终态：agent_ok(三端卡规范字段) + status(完成通知正文「状态:」行据此显示)。成功时 agent_ok=True
+        # 但不发 status="done"（正文不显示状态行，保持原简洁）；失败时都带上。
+        "agent_ok": _flops_ok,
+        **({} if _flops_ok else {"status": "failed", "reason": str(reason or "").strip()}),
         "observed_at": datetime.now().isoformat(),
     }
     try:
@@ -4388,6 +4424,10 @@ def _subagent_cli_task_finished_push(
                 redis_client_user, user_id, session_id,
                 {"status": new_status, "result_summary": summary},
             )
+            # 会话已到终态（done/failed）→ 一个 session 不该再有任何在跑的 task：把它名下**所有**历史
+            # task_id 从运行集清掉（keep=None）。兜住「某 task 的 task_finished 丢失」这类残留（本条
+            # 完成的 bg_tid 随后 9815 也会 SREM，这里幂等重清 + 顺带清掉更早被顶替/丢失的兄弟 task）。
+            reap_subagent_session_running_tasks(redis_client_user, user_id, session_id)
         except Exception:
             pass
     if track != "notify" or not spawner:
@@ -4402,6 +4442,9 @@ def _subagent_cli_task_finished_push(
         "summary": summary,
         "status": new_status,
         "exit_code": exit_code,
+        # agent_ok：三端卡失败态的规范字段（false=没跑成）。此前只发 status/exit_code，
+        # 卡虽也据此判红，但 agent_ok 是注释里写明的 CLI 失败字段，补齐三信号一致。
+        "agent_ok": bool(ok),
         "observed_at": datetime.now().isoformat(),
     }
     try:
