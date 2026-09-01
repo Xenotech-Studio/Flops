@@ -3483,6 +3483,26 @@ async def _maybe_spawn_background_run_for_task(
         # 续起 run 并发抢 messages 落库（导致悬空 tool_call / 丢消息，正是重并发场景下的根因）。
         # 后台任务事件留在队列，等用户确认后由续起 run 续跑时的 drain 处理，不丢。
         if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
+            # 挂起中不自主起 run（避免与续起 run 抢 messages 落库），但**仍即时把完成事件写成消息**：
+            # 否则事件攒到队列、等用户确认/发新消息时才随那个 run 的 drain 补写 —— 会落在新消息之后、
+            # 次序反（完成明明早于新消息）。即时写后事件已出队，续起/新消息 run 的 entry-drain 找不到、
+            # 不二次渲染。写入位置无碍续起：resume 按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
+            # （interrupt_helpers.apply_resume_user_interaction）。
+            # 仅非加密：加密对话此刻通常无 K_conv（背景命令未在 keystash 登记 spawner 钥），无法现场加密落库，
+            # 只能仍延后到持钥的续起 run；见报告的加密缺口说明。
+            if not bool(conv.get("encrypted")):
+                try:
+                    _sp_n = await asyncio.to_thread(
+                        _persist_pending_task_events_now, user_id, conversation_id
+                    )
+                    if _sp_n:
+                        _bg_trigger_log.info(
+                            "WRITE(挂起中即时写) conv=%s events=%s（非加密：消息按序落库，不攒到续起）",
+                            conversation_id, _sp_n,
+                        )
+                except Exception:
+                    log.exception("挂起中即时写失败 conv=%s", conversation_id)
+                    _bg_trigger_log.exception("WRITE-FAIL(挂起中即时写) conv=%s", conversation_id)
             _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
             return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
@@ -9767,6 +9787,10 @@ async def ws_executor(websocket: WebSocket):
                                 "cwd": data.get("cwd"),
                                 "device_id": device_id,
                                 "ended_at": data.get("ended_at"),
+                                # observed_at：服务端收到本完成事件的时刻（ISO，与 subagent_done /
+                                # 微信事件同口径）。drain 按序插位（drain_task_events_at_chat_entry）据此
+                                # 把"早于新用户消息"的完成事件插到该消息之前，修正挂起/穿插场景的次序颠倒。
+                                "observed_at": datetime.now().isoformat(),
                                 # kind：事件种类。缺省（旧执行端 / 后台命令）= 子进程任务完成，
                                 # 渲染成【后台任务完成】那套。目前另有 "browser_download"
                                 # （内建浏览器下载，分 started/done 两阶段），下面几个 download_*
