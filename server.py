@@ -15055,7 +15055,12 @@ async def get_executor_subagent_view(
     if _need_cap and _need_cap not in (_caps or []):
         raise HTTPException(status_code=400, detail=f"执行端缺能力 {_need_cap}")
     # 组 get_session 参数：mode=full 取完整 agent_blocks（弹窗要看整段对话）。
-    _get_args = {"agent_type": agent_type, "session_id": session_id, "mode": "full"}
+    # rounds_mode：弹窗默认 'current' —— 只回当前轮（修"运行中显示的不是当前轮"+ 避免长会话过线）；
+    # "加载更早"由前端传 rounds_mode='all' 拉整段历史。仅 claude 型有效（cursor 原生读取尚未实现）。
+    _rounds_mode = str(request.get("rounds_mode") or "").strip().lower()
+    if _rounds_mode not in ("current", "all"):
+        _rounds_mode = "current"
+    _get_args = {"agent_type": agent_type, "session_id": session_id, "mode": "full", "rounds_mode": _rounds_mode}
     _cwd = str(request.get("cwd") or "").strip()
     if _cwd:
         _get_args["cwd"] = _cwd
