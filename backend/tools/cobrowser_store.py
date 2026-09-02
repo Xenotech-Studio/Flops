@@ -29,6 +29,17 @@
 :func:`replace_executor_windows` 全量对账，把该执行端上已不存在的窗口一次性清掉
 （避免主进程被 kill 时来不及上报造成的悬挂记录）。
 
+## meta 先行（标签的开/关由 UI 直接写这里）
+
+标签条是**这份 meta 的即时投影**，不是某台执行端内存的投影：用户点「＋」/点「×」由 UI 直连
+:func:`open_window` / :func:`close_window` 落笔，**与执行端在不在线无关**，立刻生效、立刻反映在
+所有设备的标签条上。实体（执行端的 WebContentsView）反过来向 meta 看齐——多退（meta 里没有的
+实体静默销毁）、少补（开标签时在线就立刻建，错过推送就降级成影子标签点一下恢复）。
+
+由此确立的权威边界：**标签成员关系（这个对话有哪些标签）以本模块为准**；视图态
+（哪个标签在前台、是否跟随 agent）仍是执行端本机权威；实体存活是执行端权威，但由 meta 驱动对账
+（见 browserView.js 的 reconcileEntities，用 :func:`list_executor_window_ids` 拉取）。
+
 ## 与 per-conversation 分区的关系（重要，别误解）
 
 窗口按 owner 对话落在 ``persist:flopsbrowser:{convId}`` 分区，那是**执行端本机磁盘**上的
@@ -40,6 +51,8 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
+import time
 from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -217,6 +230,132 @@ def upsert_windows(
     return n
 
 
+def open_window(
+    redis_client,
+    user_id: str,
+    executor_id: str,
+    conversation_id: str,
+    url: str = "",
+) -> Optional[Dict[str, Any]]:
+    """UI 直接开标签（meta 先行）：分配 window_id、写下记录，返回这条记录本身。
+
+    **为什么由服务端分配 id 而不是执行端**：这条路径的前提就是「执行端可能不在线」——标签是
+    对话的属性，开一个新标签不该被某台机器的在线状态拦住。id 用 ``win-<16hex>``（64 位随机），
+    与执行端 ``newWindowObjectId`` 同一形制，因此执行端拿到推送后可以用 ``ensureSession`` 直接
+    按这个 id 绑一个 session 出来，不需要任何 id 转译或事后认领。
+
+    ``url`` 空则落 ``about:blank``：**不能留空串**。执行端的 ``fetchConvRecords`` 会把 url 为空的
+    记录过滤掉（那是「没导航过的记录」的旧语义），于是一条空 url 的记录既恢复不了、也点不开，
+    变成一个只能看不能用的死标签。
+
+    返回 None = 拒绝（参数缺失 / 该对话标签数已达 MAX_WINDOWS_PER_CONV / 写入失败）。
+    """
+    eid = _s(executor_id)
+    cid = _s(conversation_id)
+    if not redis_client or not _s(user_id) or not eid or not cid:
+        return None
+    try:
+        if int(redis_client.scard(_conv_key(user_id, cid)) or 0) >= MAX_WINDOWS_PER_CONV:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    now = int(time.time() * 1000)
+    rec = {
+        "window_id": f"{eid}:win-{secrets.token_hex(8)}",
+        "executor_id": eid,
+        "owner_conversation_id": cid,
+        "shared_with": [],
+        "url": _s(url)[:2048] or "about:blank",
+        "title": "",
+        "passive": False,
+        "created_at": now,
+        "updated_at": now,
+        # sort_key=None：新标签落到队尾（见 _order_key），不插进用户排好的序列中间。
+        "sort_key": None,
+    }
+    if not upsert_windows(redis_client, user_id, eid, [rec]):
+        return None
+    return rec
+
+
+def close_window(
+    redis_client,
+    user_id: str,
+    conversation_id: str,
+    window_id: str,
+) -> Dict[str, Any]:
+    """UI 直接关标签（meta 先行）：把该窗口从这个对话摘除，**并在此判定实体的生死**。
+
+    「关闭」还是「取消共享」这个判断从执行端（原 ``detachWindowFromConv``）搬到了这里，理由是
+    判据本身在服务端：一个窗口被哪些对话引用，只有 meta 知道全貌——执行端内存里的 ``sharedWith``
+    是它自己那份缓存，跨设备时根本不完整。判完把结论回给 UI，UI 再据此决定要不要给执行端补一条
+    best-effort 的实体回收（``window.reap``）；执行端不在线也没关系，它的 60s 对账会兜底。
+
+    返回 ``{"ok", "action", "window_id", "executor_id"}``：
+      - ``removed``  最后一个引用没了 → 记录已删，实体该销毁；
+      - ``unshared`` 还有别的对话引用它 → 只摘了本对话这条引用，实体必须**留着**；
+      - ``missing``  记录本就不在（重复点 × / 已被别处关掉）→ 幂等成功，无事可做。
+    """
+    cid = _s(conversation_id)
+    wid = _s(window_id)
+    out = {"ok": False, "action": "missing", "window_id": wid, "executor_id": ""}
+    if not redis_client or not _s(user_id) or not cid or not wid:
+        return out
+    rec = _load_record(redis_client, user_id, wid)
+    if not rec:
+        # 记录已经没了：索引里可能还挂着一条悬挂引用，顺手摘掉，然后当成功返回（幂等）。
+        try:
+            redis_client.srem(_conv_key(user_id, cid), wid)
+        except Exception:  # noqa: BLE001
+            pass
+        out["ok"] = True
+        return out
+    out["executor_id"] = _s(rec.get("executor_id"))
+    if cid not in _conv_ids_of(rec):
+        # 这个对话根本没引用它：不是本对话的标签，不给关（避免 UI 传错 id 误伤别人的窗口）。
+        out["action"] = "not_in_conversation"
+        return out
+    try:
+        out["action"] = _detach_window_from_conv(redis_client, user_id, cid, wid, rec)
+        out["ok"] = True
+    except Exception:  # noqa: BLE001
+        logger.exception("cobrowser close window %s from conv %s failed", wid, cid)
+    return out
+
+
+def _detach_window_from_conv(
+    redis_client,
+    user_id: str,
+    conversation_id: str,
+    window_id: str,
+    rec: Dict[str, Any],
+) -> str:
+    """把一条窗口记录从某对话摘除，并按「还有没有别的对话引用它」分岔。**归属判定的单一实现。**
+
+    没有别的引用 → 整条删除（``"removed"``）；还有 → owner 顺位移交给其余对话里的第一个、
+    或只从 shared_with 里摘掉本对话（``"unshared"``）。owner 必须移交而不是留着指向一个已经
+    不再引用它的对话：那会让记录的 owner 指向空，重启恢复时按 owner 找分区就找错了地方。
+
+    调用方：:func:`close_window`（UI 关单个标签）与 :func:`clear_conversation`（删整个对话）。
+    """
+    cid = _s(conversation_id)
+    wid = _s(window_id)
+    others = [c for c in _conv_ids_of(rec) if c != cid]
+    if not others:
+        remove_windows(redis_client, user_id, [wid])
+        return "removed"
+    if _s(rec.get("owner_conversation_id")) == cid:
+        rec["owner_conversation_id"] = others[0]
+        rec["shared_with"] = list(others[1:])
+    else:
+        rec["shared_with"] = [c for c in (rec.get("shared_with") or []) if _s(c) != cid]
+    pipe = redis_client.pipeline()
+    pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
+    pipe.srem(_conv_key(user_id, cid), wid)
+    pipe.execute()
+    return "unshared"
+
+
 def remove_windows(redis_client, user_id: str, window_ids: Iterable[str]) -> int:
     """删除窗口记录并从所有索引里摘除（窗口关闭 / 执行端对账）。"""
     if not redis_client or not _s(user_id):
@@ -272,6 +411,42 @@ def list_conversation_windows(redis_client, user_id: str, conversation_id: str) 
         except Exception:  # noqa: BLE001
             pass
     out.sort(key=_order_key)
+    return out
+
+
+def list_executor_window_ids(redis_client, user_id: str, executor_id: str) -> List[str]:
+    """执行端 → 它名下窗口 id 的全集（**跨对话**）。执行端 60s 实体对账拉的就是这一份。
+
+    与 :func:`list_conversation_windows` 的区别不只是索引不同：那个按对话查、要返回完整记录供
+    标签条渲染；这个是执行端「我该留着哪些实体」的判据，只需要 id，而且必须**跨对话**——一台
+    机器上的实体分散在多个对话里，按单个对话查只能得到局部集合，拿它去对账会把别的对话的窗口
+    全判成多余、当场全杀。
+
+    win 键已 TTL 过期而索引还挂着的顺手摘掉：那种记录 UI 已经查不到了，实体也该跟着回收，
+    留在返回集合里只会让它永远活着。
+    """
+    eid = _s(executor_id)
+    if not redis_client or not _s(user_id) or not eid:
+        return []
+    ekey = _exec_key(user_id, eid)
+    try:
+        wids = [_s(w) for w in (redis_client.smembers(ekey) or [])]
+    except Exception:  # noqa: BLE001
+        return []
+    out: List[str] = []
+    stale: List[str] = []
+    for wid in wids:
+        if not wid:
+            continue
+        if _load_record(redis_client, user_id, wid):
+            out.append(wid)
+        else:
+            stale.append(wid)
+    if stale:
+        try:
+            redis_client.srem(ekey, *stale)
+        except Exception:  # noqa: BLE001
+            pass
     return out
 
 
@@ -358,22 +533,9 @@ def clear_conversation(redis_client, user_id: str, conversation_id: str) -> int:
         rec = _load_record(redis_client, user_id, wid)
         if not rec:
             continue
-        others = [c for c in _conv_ids_of(rec) if c != cid]
-        if not others:
-            remove_windows(redis_client, user_id, [wid])
-            n += 1
-            continue
-        # 还被别的对话引用：只把本对话从记录里摘掉，窗口本身留着。
-        if _s(rec.get("owner_conversation_id")) == cid:
-            rec["owner_conversation_id"] = others[0]
-            rec["shared_with"] = [c for c in others[1:]]
-        else:
-            rec["shared_with"] = [c for c in (rec.get("shared_with") or []) if _s(c) != cid]
+        # 判据与 UI 关单个标签完全一致（删 vs 只摘引用），共用 _detach_window_from_conv。
         try:
-            pipe = redis_client.pipeline()
-            pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
-            pipe.srem(ckey, wid)
-            pipe.execute()
+            _detach_window_from_conv(redis_client, user_id, cid, wid, rec)
             n += 1
         except Exception:  # noqa: BLE001
             logger.exception("cobrowser clear conv %s window %s failed", cid, wid)
@@ -414,8 +576,11 @@ __all__ = [
     "MAX_WINDOWS_PER_CONV",
     "normalize_record",
     "upsert_windows",
+    "open_window",
+    "close_window",
     "remove_windows",
     "list_conversation_windows",
+    "list_executor_window_ids",
     "get_window",
     "clear_conversation",
     "replace_executor_windows",

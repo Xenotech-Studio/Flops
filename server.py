@@ -5777,6 +5777,121 @@ async def cobrowser_windows_reorder(
     return {"ok": True, "updated": n}
 
 
+def _cobrowser_push_tab_new(
+    user_id: str,
+    device_id: str,
+    conversation_id: str,
+    window_id: str,
+    url: str,
+) -> None:
+    """meta 写好之后，给执行端推一条 ``tab.new``，让实体就地跟上（fire-and-forget）。
+
+    范式与 :func:`_cobrowser_reap_after_run` 同款：后台任务、不 await、任何失败都咽掉。
+    **这条推送不是成功的前提** —— 标签的存在性已经由 meta 定了，推送只是「在线就顺手把实体建出来」
+    这一层优化。执行端离线 / 超时 / 版本旧不认这条命令，结果都只是：这个标签暂时以影子标签的形态
+    待在标签条上，用户点一下（或执行端 60s 对账后）就活过来。**因此绝不能把它做成阻塞或报错。**
+
+    带上服务端分配好的 ``windowId``：执行端 ``tab.new`` 走 ensureSession，会按这个 object id
+    绑 session，于是实体与 meta 天然是同一条记录，不会各自长出一个。
+    """
+    if not user_id or not device_id or not window_id:
+        return
+
+    async def _go() -> None:
+        try:
+            await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=device_id,
+                task_id=uuid.uuid4().hex,
+                tool_name="local_browser_relay",
+                arguments={
+                    "command": "tab.new",
+                    "args": {
+                        "windowId": window_id,
+                        "url": url,
+                        "ownerConversationId": conversation_id,
+                    },
+                },
+                stream_sink=None,
+                timeout_seconds=10.0,
+                conversation_id=conversation_id or None,
+            )
+        except Exception:  # noqa: BLE001
+            # 离线/无浏览器能力/超时：不是错误，影子标签 + 60s 对账会兜底。
+            logger.debug("cobrowser push tab.new skipped win=%s", window_id, exc_info=True)
+
+    try:
+        asyncio.create_task(_go())
+    except RuntimeError:
+        pass
+
+
+@app.post("/api/cobrowser/windows/open")
+async def cobrowser_windows_open(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """UI 开一个新标签（meta 先行）。
+
+    body: { conversation_id, device_id, url? }
+
+    与 /windows/sync 那条「执行端上报」的路子相反：**这里是 UI 直接对 meta 落笔**，服务端分配
+    window_id、写下记录就算成功，标签立刻出现在所有设备的标签条上。实体（执行端那个
+    WebContentsView）随后由 fire-and-forget 的 tab.new 推送补上——推不到也不影响本次成功，
+    那个标签只是暂时以影子标签形态存在。
+
+    **所以这里不校验执行端是否在线**：在线与否是 UI 侧的交互决策（离线时 UI 自己拦住不让点），
+    不是这条写入的前提；何况 UI 检查完到请求到达之间，执行端本来就可能掉线。
+    """
+    cid = str((body or {}).get("conversation_id") or "").strip()
+    device_id = str((body or {}).get("device_id") or "").strip()
+    url = str((body or {}).get("url") or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+    rec = await asyncio.to_thread(
+        cobrowser_store.open_window, redis_client_user, user_id, device_id, cid, url
+    )
+    if not rec:
+        raise HTTPException(status_code=409, detail="无法新建标签页（该对话标签数已达上限，或状态存储不可用）")
+    _cobrowser_push_tab_new(user_id, device_id, cid, str(rec.get("window_id") or ""), str(rec.get("url") or ""))
+    return {"ok": True, "window_id": rec.get("window_id"), "window": rec}
+
+
+@app.post("/api/cobrowser/windows/close")
+async def cobrowser_windows_close(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """UI 关一个标签（meta 先行）。
+
+    body: { conversation_id, window_id }
+    返回: { ok, action: "removed"|"unshared"|"missing", window_id, executor_id }
+
+    「关闭」还是「取消共享」由服务端判定（见 cobrowser_store.close_window）——判据是「还有哪些
+    对话引用它」，只有 meta 有全貌。UI 拿到 action 再决定要不要给执行端补一条 best-effort 的
+    实体回收：``removed`` 才回收，``unshared`` 必须留着（那个窗口在别的对话里还开着）。
+
+    执行端在不在线同样不影响这次成功：meta 一删，标签立刻从所有设备的标签条上消失；漏收回收
+    命令的实体由执行端的 60s 对账兜底销毁。**这正是「执行端离线就关不掉标签」那个老毛病的根治点。**
+    """
+    cid = str((body or {}).get("conversation_id") or "").strip()
+    window_id = str((body or {}).get("window_id") or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    if not window_id:
+        raise HTTPException(status_code=400, detail="window_id is required")
+    res = await asyncio.to_thread(
+        cobrowser_store.close_window, redis_client_user, user_id, cid, window_id
+    )
+    if res.get("action") == "not_in_conversation":
+        raise HTTPException(status_code=403, detail="window not in this conversation")
+    if not res.get("ok"):
+        return {"ok": False, "error": "close window failed", **res}
+    return res
+
+
 @app.get("/api/cobrowser/windows")
 async def cobrowser_windows_list(
     conversation_id: str = "",
