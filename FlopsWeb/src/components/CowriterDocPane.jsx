@@ -555,6 +555,12 @@ function CowriterConnectedDocSession({
       if (!id || !subdocId) return;
       if (!window.confirm('确定删除该内嵌文档？内容将不可恢复。')) return;
       try {
+        /*
+         * 强制绕开 8s 读缓存：下面要把整个 meta.subdocs 数组覆盖下发（服务端对 meta 是 merge，
+         * 但 subdocs 这个 key 一出现就是整数组替换），基准列表只要旧一拍，期间新增的内嵌文档
+         * （多为 agent 在服务端直接建的 NOTE/EXP）就会被这次写入抹掉指针而永久脱链。
+         */
+        treeManager.invalidateItemCache(id);
         const parent = await treeManager.getItem(id);
         const meta = { ...(parent.meta || {}) };
         const subs = normalizeSubdocRefs(meta).filter((x) => x.id !== subdocId);
@@ -589,6 +595,8 @@ function CowriterConnectedDocSession({
       if (!promotedId || !id) return;
       try {
         await treeManager.promoteSubdocToTree(promotedId);
+        // promote 改的是宿主的 meta.subdocs，客户端只作废了 subdoc 自己的缓存；不点名宿主会读到旧列表（胶囊残留）
+        treeManager.invalidateItemCache(id);
         const parent = await treeManager.getItem(id);
         setAnchorSubdocs(normalizeSubdocRefs(parent.meta || {}));
         setSubdocNamesById((prev) => {

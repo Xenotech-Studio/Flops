@@ -3,6 +3,7 @@
  */
 import { getAuthHeaders } from '../userSystem/app/index.js'
 import { createDocTreeClient } from '../flowdoc/docTreeClient.js'
+import { purgeFlowdocTxItem } from '../flowdoc/txItemSharedFetch.js'
 
 export class DocTreeManager {
   /**
@@ -23,6 +24,15 @@ export class DocTreeManager {
 
   async getItem(itemId) {
     return this._client.getItem(itemId)
+  }
+
+  /**
+   * 作废某 item 的 GET 结果缓存（getItem 有 8s 复用窗口）。
+   * 写操作走本类时已自动作废；旁路改动（如 promote 改的是**宿主**的 meta.subdocs、
+   * 或 agent 工具在服务端直接改了 meta.subdocs）须调用方点名。
+   */
+  invalidateItemCache(itemId) {
+    purgeFlowdocTxItem(itemId)
   }
 
   async getTree() {
