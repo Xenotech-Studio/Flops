@@ -147,7 +147,7 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     if function_name == "subagent_get_session":
         ea = {
             k: a[k]
-            for k in ("session_id", "cwd", "device_id", "mode", "offset", "limit", "tail", "keyword", "context")
+            for k in ("session_id", "cwd", "device_id", "mode", "offset", "limit", "tail", "keyword", "context", "rounds_mode")
             if a.get(k) is not None
         }
         return spec.get("executor_get_tool"), ea
