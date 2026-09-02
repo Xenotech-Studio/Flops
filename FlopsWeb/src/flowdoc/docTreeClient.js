@@ -2,7 +2,7 @@
  * 文档树客户端（与后端 /api/tree 契约一致）
  * Flops Cowriter 经 /api/flowdoc/tx 代理到 FlowDoc；可选 conversation_id 查询供服务端解析会话级 FlowDoc 鉴权。
  */
-import { fetchFlowdocTxItemGetJson } from './txItemSharedFetch.js'
+import { fetchFlowdocTxItemGetJson, purgeFlowdocTxItem } from './txItemSharedFetch.js'
 
 export function getSubtreeFromFlatTree(flatTree, rootId) {
   const byId = new Map(flatTree.map((item) => [item.id, item]))
@@ -108,14 +108,22 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
       body: JSON.stringify(updates),
     }))
     const data = await res.json()
-    if (data.ok) return data.item
+    if (data.ok) {
+      // getItem 有 8s 复用窗口：写完不作废，接下来的读改写会拿旧 JSON 把刚写的值覆盖回去。
+      // meta.subdocs 尤其致命——它是锚点指向内嵌文档的唯一指针，覆盖即脱链。
+      purgeFlowdocTxItem(itemId)
+      return data.item
+    }
     throw new Error(data.error || 'Failed to update item')
   }
 
   async function deleteItem(itemId) {
     const res = await fetch(`${baseUrl}/item/${itemId}${qs()}`, getFetchOptions({ method: 'DELETE' }))
     const data = await res.json()
-    if (data.ok) return true
+    if (data.ok) {
+      purgeFlowdocTxItem(itemId)
+      return true
+    }
     throw new Error(data.error || 'Failed to delete item')
   }
 
@@ -126,7 +134,11 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
       getFetchOptions({ method: 'POST', body: '{}' }),
     )
     const data = await res.json()
-    if (data.ok) return data.item
+    if (data.ok) {
+      // 自身 meta.subdocOf 与原宿主 meta.subdocs 都变了；宿主 id 由调用方另行点名作废
+      purgeFlowdocTxItem(itemId)
+      return data.item
+    }
     throw new Error(data.error || 'Failed to promote subdoc')
   }
 
