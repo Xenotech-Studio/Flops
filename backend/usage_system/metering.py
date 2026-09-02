@@ -343,25 +343,24 @@ def merge_usage_stats(
 def stream_extra_kwargs_for_usage(logical_model_id: str) -> dict:
     """
     传给 litellm.completion(stream=True) 的额外参数，尽量让流式响应带上 usage。
-    OpenAI 兼容栈（OpenRouter、Boundless 走 openai/ + 自定义 base）通常支持 stream_options。
-    其它供应商若忽略未知字段，由 LiteLLM 处理；若报错可再收窄。
+
+    默认对所有模型传 stream_options.include_usage=True（OpenAI 标准参数，主流供应商全部支持；
+    litellm 对 native Anthropic 等自行处理该参数）。历史上这里曾是"已确认兼容白名单"，但每接
+    新供应商就要手动加一行，漏加 = 流式静默丢 usage（token/cache 统计全空），故翻转为默认全开。
+    已知不兼容的供应商加进 _STREAM_USAGE_EXCLUDED_MARKET_PREFIXES（当前为空；若某网关对未知
+    参数报 400，把它的 market 前缀加进去即可）。
     """
     from llm_system.model_identity import market_id_of
 
     mid = market_id_of((logical_model_id or "").strip())
-    if (
-        mid.startswith("openrouter/")
-        or mid.startswith("boundlessai/")
-        or mid.startswith("dashscope/")
-        or mid.startswith("minimax/")
-        or mid.startswith("deepseek/")  # DeepSeek 官方 OpenAI 兼容：须 include_usage 末包才带 usage（含 prompt_cache_hit/miss_tokens）
-        or mid.startswith("kimicode/")  # Kimi Code（api.kimi.com/coding，走 openai/ + 自定义 base）：同 OpenAI 兼容，不传则流式无 usage
-        or mid.startswith("zhipu/")  # 智谱 BigModel（open.bigmodel.cn/api/paas/v4，走 openai/ + 自定义 base）：同上
-    ):
-        # OpenAI 兼容流式：末包（或独立 usage chunk）带上 usage。
-        # 若不传，主对话步常为 None，仅工具内 report_llm_usage 的「小模型」有计数，by_model 会偏成 turbo 等辅模型。
-        return {"stream_options": {"include_usage": True}}
-    return {}
+    if any(mid.startswith(p) for p in _STREAM_USAGE_EXCLUDED_MARKET_PREFIXES):
+        return {}
+    return {"stream_options": {"include_usage": True}}
+
+
+# 已知不支持 stream_options.include_usage 的供应商前缀（market_id，剥 owner 后）。
+# 原则：默认全开；仅当某供应商对未知参数显式报错（非忽略）时才加进来。
+_STREAM_USAGE_EXCLUDED_MARKET_PREFIXES: tuple = ()
 
 
 class ConversationUsageTracker:
