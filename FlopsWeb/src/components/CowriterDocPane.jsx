@@ -34,6 +34,23 @@ const FLOWDOC_ORIGIN =
     ? String(import.meta.env.VITE_FLOWDOC_WEB_ORIGIN).replace(/\/$/, '')
     : 'https://doc.xenotech.studio';
 
+/**
+ * 从内容元素向上找最近的滚动容器（computed overflow-y 为 auto/scroll）。
+ *
+ * 内嵌文档的滚动容器是 core PaperEditor 内部的 .paper-subdoc-embed，宿主拿不到它的 ref，
+ * 故在挂载时上溯认领。该容器本就是 overflow-y:auto，不再另套滚动层（会变成双层滚动）。
+ * 判定用 computed style 而非 scrollHeight——后者在内容未超长时为假。
+ */
+function findScrollParent(el) {
+  let n = el && el.parentElement;
+  while (n) {
+    const oy = getComputedStyle(n).overflowY;
+    if (oy === 'auto' || oy === 'scroll') return n;
+    n = n.parentElement;
+  }
+  return null;
+}
+
 const PROMOTE_SUBDOC_CONFIRM_MSG =
   '将把此内嵌文档移入侧栏文档树，与当前宿主文档同级，并紧挨在宿主之后。该操作目前不可恢复（无法自动变回内嵌关系）。确定继续吗？';
 
@@ -302,6 +319,24 @@ function CowriterConnectedDocSession({
   /** 浮动标题大纲：滚动容器（.cowriter-rich-editor-wrap）+ 编辑内容（.editor-wrapper）的 ref，用于动态测 gutter */
   const richScrollWrapRef = useRef(null);
   const richContentRef = useRef(null);
+
+  /*
+   * 内嵌富文本文档（Paper 内嵌 NOTE/EXP）的浮动大纲接线。与主文档同构，但滚动容器
+   * .paper-subdoc-embed 在 core 里、宿主没有它的 ref，故用 findScrollParent 在挂载时上溯认领：
+   *   contentCb 拿到 .editor-wrapper → 存进 contentRef（喂 editorContentRef）→ 上溯出滚动容器。
+   * scrollRef 必须随认领结果换新对象：FloatingOutline 的一众 effect 把 scrollContainerRef 放在
+   * 依赖里读 .current，若沿用同一个 ref 对象，认领完成不会触发重跑，大纲会停在「没有滚动容器」态。
+   */
+  const paperSubdocContentRef = useRef(null);
+  const [paperSubdocScrollEl, setPaperSubdocScrollEl] = useState(null);
+  const paperSubdocContentCb = useCallback((el) => {
+    paperSubdocContentRef.current = el;
+    setPaperSubdocScrollEl(el ? findScrollParent(el) : null);
+  }, []);
+  const paperSubdocScrollRef = useMemo(
+    () => ({ current: paperSubdocScrollEl }),
+    [paperSubdocScrollEl],
+  );
 
   const authReady = typeof getAuthHeaders === 'function';
   const tokenOk = typeof token === 'string' && token.trim().length > 0;
@@ -992,18 +1027,32 @@ function CowriterConnectedDocSession({
                 hostTitle: paperHostTitle || '',
               })
           : null;
+      /*
+       * 大纲与编辑器平级放进 core 的 .paper-subdoc-embed（它已是 overflow-y:auto）：
+       * 不另插一层 div —— 既不产生双层滚动，也保住 core 那条 `.paper-subdoc-embed > .editor-wrapper`
+       * 版心规则（中间插 div 会让子代选择器失配，960px 居中与内距全丢）。
+       * 钉住线所需的变量契约见 Chat.css 的 .paper-subdoc-embed 块。
+       */
       return (
-        <RichEditor
-          ydoc={paperSubdocYjsData.ydoc}
-          provider={paperSubdocYjsData.provider}
-          docId={paperSubdocEffectiveId}
-          initialDocTitle={subdocTitleHint || undefined}
-          focusAnchorRequest={paperEmbedRichFocusRequest}
-          onFocusAnchorHandled={onFocusAnchorHandled}
-          chromeTextPreset={chromeTextPreset}
-          viewerUserId={collabUser?.id ? String(collabUser.id) : null}
-          onPickSelectionAsChatRef={wrappedPickSelectionForEmbed}
-        />
+        <>
+          <FloatingOutline
+            scrollContainerRef={paperSubdocScrollRef}
+            editorContentRef={paperSubdocContentRef}
+          />
+          <RichEditor
+            ydoc={paperSubdocYjsData.ydoc}
+            provider={paperSubdocYjsData.provider}
+            docId={paperSubdocEffectiveId}
+            contentRef={paperSubdocContentCb}
+            initialDocTitle={subdocTitleHint || undefined}
+            focusAnchorRequest={paperEmbedRichFocusRequest}
+            onFocusAnchorHandled={onFocusAnchorHandled}
+            editorPaneHidden={hidden}
+            chromeTextPreset={chromeTextPreset}
+            viewerUserId={collabUser?.id ? String(collabUser.id) : null}
+            onPickSelectionAsChatRef={wrappedPickSelectionForEmbed}
+          />
+        </>
       );
     }
     if (paperSubdocEffectiveType === 'webpage') {
@@ -1044,6 +1093,9 @@ function CowriterConnectedDocSession({
     paperSubdocEffectiveType,
     paperSubdocEffectiveId,
     paperSubdocYjsData,
+    paperSubdocScrollRef,
+    paperSubdocContentCb,
+    hidden,
     chromeTextPreset,
     collabUser?.id,
     subdocWebPageUrl,

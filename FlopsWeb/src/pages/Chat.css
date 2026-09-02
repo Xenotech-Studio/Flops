@@ -1922,8 +1922,30 @@ html[data-theme="dark"] .cowriter-doc-pane-close:hover {
   --flowdoc-outline-top: calc(20px - 7px);
 }
 
+/*
+ * Paper 内嵌 document subdoc（NOTE/EXP）的浮动大纲：把「滚动容器」这份变量契约补给 core 的容器。
+ *
+ * 大纲的 sticky 钉住线（core floatingOutline.css）算式是
+ *     top = -inset-top + top-gap + outline-top - rest-offset
+ * 其中 `-inset-top + top-gap` 恒等于**所在滚动容器 padding-top 的相反数**（.cowriter-rich-editor-wrap
+ * 的 padding-top 正是 inset-top - top-gap），所以这两个变量在这里不是「正文留白」，而是
+ * 「告诉大纲：我这个滚动容器的 padding-top 是多少」。内嵌文档的滚动容器是 core 的
+ * .paper-subdoc-embed（padding:96px 96px，见 PaperEditor.css），不是 .cowriter-rich-editor-wrap，
+ * 拿不到上面那份变量；不补的话会按 wrap 的 42px 假设去算，钉住线偏 54px。
+ *
+ * gutter（内容左缘 − 容器左缘）由 core 的 96px 内距 + 960px 版心居中共同给出，远超 MIN_GUTTER(16)，
+ * 故此处无需像 Desktop 那样再调横向内距。与 Desktop 94968d0 同款做法。
+ */
+.paper-subdoc-embed {
+  --cowriter-rich-editor-content-inset-top: 96px;
+  --cowriter-rich-editor-top-gap: 0px;
+  --flowdoc-outline-top: -10px;
+  --flowdoc-outline-rest-offset: 60px;
+}
+
 /* 浮动大纲字号固定 12px，与文档区其余 chrome 一致（core 不设字号、默认继承正文） */
-.cowriter-rich-editor-wrap .flowdoc-outline {
+.cowriter-rich-editor-wrap .flowdoc-outline,
+.paper-subdoc-embed .flowdoc-outline {
   font-size: 12px;
 }
 
