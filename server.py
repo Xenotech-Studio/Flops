@@ -298,8 +298,12 @@ from conversation_system.compress import (
     estimate_tokens,
     expand_canonical_to_llm_messages,
     maybe_compress_and_update_conversation,
+    model_max_input_tokens_for,
     repair_stale_context_summary,
     schedule_async_compaction_if_idle,
+    verbatim_hard_max_tokens,
+    verbatim_max_tokens_limit,
+    verbatim_min_tail_tokens,
 )
 from conversation_system.history_export import (
     build_admin_llm_export_how,
@@ -1368,7 +1372,8 @@ async def _execute_flops_subagent(
                 upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "spawned"})
             except Exception:
                 pass
-            _stash_spawner_keys_for_subagent(child_cid)
+            # per-handle=child_cid（flops）；conv 级=spawner 对话 id（回退，兜 handle 不匹配）
+            _stash_spawner_keys_for_subagent(child_cid, spawner_conversation_id=conversation_id)
 
         async def _kickoff_continue():
             try:
@@ -1925,9 +1930,10 @@ async def _execute_via_executor(
                             )
                     except Exception:
                         pass
-                # 寄存键按 task_id（CLI 无 child 对话，用 task_id 作 handle）
-                if _stash_spawner_keys_for_subagent(_sa_tid):
-                    logger.info("[subagent-cli] spawner 加密，已寄存 K_conv 供完成唤醒 task=%s", _sa_tid)
+                # per-handle=task_id（CLI 无 child 对话）；conv 级=spawner 对话 id（回退——根治 finish
+                # 上报 task_id 与注册 handle 不匹配导致 per-handle peek MISS、完成卡搁浅）
+                if _stash_spawner_keys_for_subagent(_sa_tid, spawner_conversation_id=conversation_id):
+                    logger.info("[subagent-cli] spawner 加密，已寄存 K_conv/K_agent（conv级，免 handle 不匹配/免键配额累积）供完成唤醒 conv=%s", conversation_id)
         return result
     else:
         if function_name == "local_exec_command":
@@ -3422,10 +3428,13 @@ def _persist_pending_task_events_now(user_id: str, conversation_id: str) -> int:
     事件已从队列消失 —— 随后 SPAWN 出去的 run 的 ``drain_task_events_at_chat_entry`` 会看到
     空队列、append 不出新消息，物理上不可能二次渲染。无需额外「已写」标记。
 
-    仅**非加密**对话可用：加密对话落库要用 K_conv 现场加密 isMeta 内容，而本函数运行在
-    finalize 的后台上下文里未必持有 K_conv；且加密对话的 keystash-SPAWN 唤醒路径本就可靠，
-    这里不介入（调用点已按 conv.encrypted 门禁）。返回落库的事件数。同步函数，调用方用
-    ``asyncio.to_thread`` 包一层避免阻塞事件循环（大会话存库可能慢）。"""
+    落库用 store.save —— 加密对话现场用 **contextvar 里的 K_conv** 加密 isMeta 内容。两类调用点：
+    ①非加密 idle 唤醒点（无 K_conv 也能写，见调用点 conv.encrypted 门禁）；②加密对话的 subagent
+    唤醒路径（_wake_spawner_for_subagent 里已从 keystash peek 回 K_conv 并 set 进 contextvar 后调本函数），
+    补上加密对话此前缺失的即时写 —— 否则完成卡只在下一个带 K_conv 的 run drain 时才出现（"发消息才蹦"）。
+    契约：调用方保证加密对话时 contextvar 已有 K_conv；无 K_conv 的加密写会失败（store.save 抛错），
+    由调用方 try 兜住、降级为仍在队列。返回落库的事件数。同步函数，调用方用 ``asyncio.to_thread``
+    包一层避免阻塞事件循环（``to_thread`` 会拷贝当前 context → contextvar K_conv 随之带入工作线程）。"""
     store = _conversation_store
     if store is None:
         return 0
@@ -3689,12 +3698,28 @@ _SUBAGENT_SPAWNER_KEYSTASH_TTL = 7 * 24 * 3600
 # 供 child 完成回收（_flops_subagent_finalize）时 **peek** 回来、set 进 contextvar、以 internal_key_reuse
 # 唤醒 spawner。**peek 不消费**（与 watch 桥同款）：一个 child 可能多轮完成、且唤醒可能因 spawner 正忙
 # 而 SKIP 后择机重试——key 要留着，subagent_stop / 7 天 TTL 兜底清理。
-def _subagent_spawner_keystash_names(child_conversation_id: str) -> tuple:
-    return (f"kconv:sa:{child_conversation_id}", f"kagent:sa:{child_conversation_id}")
+def _subagent_spawner_keystash_names(handle: str) -> tuple:
+    """**per-handle** 键名（精确）：flops=child conv id，CLI=task_id。finish 按同一 handle peek。"""
+    return (f"kconv:sa:{handle}", f"kagent:sa:{handle}")
 
 
-def _stash_spawner_keys_for_subagent(child_conversation_id: str) -> bool:
-    """把当前 contextvar 里的 spawner K_conv/K_agent 寄存到 keystash（仅加密 spawner 有）。返回是否寄存了 K_conv。"""
+def _subagent_spawner_keystash_names_conv(spawner_conversation_id: str) -> tuple:
+    """**conv 级** 键名（回退）：按 spawner 对话 id。根治「finish 上报的 task_id ≠ 注册时 handle →
+    per-handle peek MISS → 完成卡搁浅」——只要该加密 conv 近期有过带钥 run（spawn 子 agent 那次
+    必然带钥），conv 级钥就在，与具体 task_id 无关。一个 conv 的所有子 agent 共用这一把（不随
+    单个 subagent_stop evict，留到 7 天 TTL）。"""
+    return (f"kconv:sa:conv:{spawner_conversation_id}", f"kagent:sa:conv:{spawner_conversation_id}")
+
+
+def _stash_spawner_keys_for_subagent(
+    handle: str, spawner_conversation_id: Optional[str] = None
+) -> bool:
+    """把当前 contextvar 里的 spawner K_conv/K_agent 寄存到 keystash。同时写 **per-handle**（精确）与
+    **conv 级**（回退，需传 spawner_conversation_id）两套键——后者兜住 handle 不匹配。返回是否寄存了任一钥。
+
+    非加密 conv + 加密绑定 agent：K_conv 空但 K_agent 有——也要寄存（唤醒自调用需 k_agent_wire，否则
+    chat_stream unwrap 400）。两把钥各自独立寄存；任一成功即 True。**无钥上下文（两把都空）直接返回 False，
+    绝不用空钥覆盖 keystash 里已有的好钥**（keystash.put 无钥时本就不会调）。"""
     try:
         from conversation_system.crypto_context import get_active_kconv, get_active_kagent
         from data_crypto import keystash as _keystash
@@ -3709,25 +3734,30 @@ def _stash_spawner_keys_for_subagent(child_conversation_id: str) -> bool:
         ka = get_active_kagent()
     except Exception:
         ka = None
-    # 非加密 conv + 加密绑定 agent：K_conv 为空但 K_agent 有值——也要寄存（唤醒自调用需 k_agent_wire，
-    # 否则 chat_stream unwrap 400「encrypted target requires k_agent_wire」→ run 不起）。故不再以 K_conv
-    # 缺失为由早退，两把钥各自独立寄存；任一寄存成功即返回 True。
     if not kc and not ka:
         return False
-    nk, na = _subagent_spawner_keystash_names(child_conversation_id)
+    # 键配额治本：**优先只写 conv 级**（一个 conv 一对键、同名 put 覆盖刷新、永不随 task_id/continue 增长）——
+    # 否则 per-handle 每个 task_id 一对、7 天 TTL 累积会撑爆 @u 内核 keyring 的 200 键硬配额（errno=122 EDQUOT
+    # → 之后所有 stash 失败 → 加密子 agent 完成卡搁浅，正是本类 bug 的系统性成因）。仅在拿不到 conv id
+    # （理论不至，两个调用点都传）时才回落 per-handle。conv 级键与 task_id 无关 → 天然免疫 handle 不匹配。
+    if spawner_conversation_id:
+        name_sets = [_subagent_spawner_keystash_names_conv(spawner_conversation_id)]
+    else:
+        name_sets = [_subagent_spawner_keystash_names(handle)]
     stashed = False
-    if kc:
-        try:
-            if _keystash.put(nk, kc, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL):
-                stashed = True
-        except Exception:
-            pass
-    if ka:
-        try:
-            if _keystash.put(na, ka, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL):
-                stashed = True
-        except Exception:
-            pass
+    for nk, na in name_sets:
+        if kc:
+            try:
+                if _keystash.put(nk, kc, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL):
+                    stashed = True
+            except Exception:
+                pass
+        if ka:
+            try:
+                if _keystash.put(na, ka, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL):
+                    stashed = True
+            except Exception:
+                pass
     return stashed
 
 
@@ -4357,7 +4387,20 @@ async def _wake_spawner_for_subagent(
         _ka = _keystash.peek(_na)
     except Exception:
         _kc = _ka = None
-    # 只校验**需要**的钥：加密 conv 缺 K_conv 或 加密 agent 缺 K_agent → 降级不唤醒（入队即写已保可见性）。
+    # 回退链（根治 key-absent）：per-handle MISS —— finish 上报的 task_id 与注册时 handle 不匹配是本类
+    # bug 最常见成因 —— 则按 **spawner 对话 id** peek conv 级钥（spawn 那次必然带钥寄存过，与 task_id 无关）。
+    # 拿到的钥语义等价，同样 set contextvar → 触发加密即时写 + 唤醒。仅在**需要**且 per-handle 缺时才回退。
+    if (spawner_encrypted and not _kc) or (agent_encrypted and not _ka):
+        try:
+            from data_crypto import keystash as _keystash
+            _ckn, _cka = _subagent_spawner_keystash_names_conv(spawner_conversation_id)
+            if spawner_encrypted and not _kc:
+                _kc = _keystash.peek(_ckn)
+            if agent_encrypted and not _ka:
+                _ka = _keystash.peek(_cka)
+        except Exception:
+            pass
+    # 只校验**需要**的钥：加密 conv 缺 K_conv 或 加密 agent 缺 K_agent → 降级不唤醒（有钥时下方即时写保可见）。
     # 非加密 conv 不要求 K_conv（本就没寄存）；非加密 agent 不要求 K_agent。
     if (spawner_encrypted and not _kc) or (agent_encrypted and not _ka):
         _bg_trigger_log.warning(
@@ -4373,6 +4416,24 @@ async def _wake_spawner_for_subagent(
             _kct = set_active_kconv(_kc)
         if _ka:
             _kat = set_active_kagent(_ka)
+        # 加密对话即时写（治本 ba1b842 的加密版）：既然此刻 keystash 里有 K_conv 且已 set 进 contextvar，
+        # 就**立刻**把 pending 的 subagent_done 落成消息（_persist 走 store.save，用 contextvar 的 K_conv 现场
+        # 加密）。不再只依赖随后 spawn 的 run 落地——"SELF-CHECK 自调用未落地 pending_left=1" 是常态，那时
+        # 事件会一直攒在队列里等用户发消息（正是本 bug）。即时写后事件已原子出队，spawn 的 run entry-drain
+        # 找不到、不二次渲染。K_conv 缺失（上面已 SKIP 返回）时自然走不到这里 → 优雅降级不写。
+        if spawner_encrypted and _kc:
+            try:
+                _wrote = await asyncio.to_thread(
+                    _persist_pending_task_events_now, user_id, spawner_conversation_id
+                )
+                if _wrote:
+                    _bg_trigger_log.info(
+                        "WRITE(加密即时写 keystash-K_conv) spawner=%s events=%s（完成卡即时可见，不等 run 落地）",
+                        spawner_conversation_id, _wrote,
+                    )
+            except Exception:
+                log.exception("[subagent] 加密即时写失败 spawner=%s", spawner_conversation_id)
+                _bg_trigger_log.exception("WRITE-FAIL(加密即时写) spawner=%s", spawner_conversation_id)
         await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id, reuse_ambient_keys=True)
         log.info(
             "[subagent] 用寄存密钥唤醒 spawner=%s (conv_enc=%s agent_enc=%s)",
@@ -13348,6 +13409,24 @@ async def get_conversation(
             _proj_out["plaintext_available"] = False
             _proj_out["source"] = "snapshot"
             _proj_out["as_of"] = _proj_snap.get("as_of")
+            # 修复 B：快照的**窗口派生**字段（model_max_input_tokens / verbatim_*_tokens）可能因
+            # 节点重报 OLLAMA_CONTEXT_LENGTH、换模型、改人工表而过期——快照每轮 run 才落一次，密文
+            # 对话 GET 又无法在密文上重算正文 token 数，只能返回上轮快照（曾出现节点把窗口从 1M 改
+            # 成 20480 后、环仍显示 ~100 万 tok，因为无新 run 覆盖快照）。而这些量**只依赖模型窗口、
+            # 与正文无关**，故按**当前**窗口就地覆盖，让节点纠正/换模型/改配置即时反映到环，无需等新
+            # run。正文派生量（total/tail/summary/primary/tools_*）无法在密文上重算，保留快照原值
+            # （即使因此出现 total > 新硬上限，也是真实的「已超小窗口」态，前端按 100% 呈现，反而正确）。
+            try:
+                _cur_model = get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
+                _cur_window = model_max_input_tokens_for(_cur_model) if _cur_model else 0
+                if _cur_window and _proj_snap.get("model_max_input_tokens") != _cur_window:
+                    _proj_out["model_max_input_tokens"] = _cur_window
+                    _proj_out["verbatim_max_tokens"] = verbatim_max_tokens_limit(_cur_model)
+                    _proj_out["verbatim_hard_max_tokens"] = verbatim_hard_max_tokens(_cur_model)
+                    _proj_out["verbatim_min_tail_tokens"] = verbatim_min_tail_tokens(_cur_model)
+                    _proj_out["window_refreshed"] = True  # 窗口派生值已按当前窗口重算（正文量仍为快照）
+            except Exception:
+                pass  # 重算失败：回退为快照原值，不影响其余字段返回
             out["context_projection_l1"] = _proj_out
         else:
             out["context_projection_l1"] = {"plaintext_available": False}
