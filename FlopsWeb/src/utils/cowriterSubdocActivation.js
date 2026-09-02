@@ -48,6 +48,10 @@ export function dispatchCowriterAnchorSubdocsRefreshForToolResult(toolName, rawR
   }
   for (const aid of anchors) {
     if (!aid) continue;
+    // 工具是在服务端直接改的锚点 meta.subdocs，没经过本端任何写路径，8s 读缓存不会自动作废；
+    // 不先 purge，下面派发的刷新事件里那次 getItem 就可能又拿回旧列表（新建的 subdoc 不显示）。
+    // 与下方 dispatchDocTitleUpdatedForToolResult 同款处理。
+    purgeFlowdocTxItem(aid);
     window.dispatchEvent(new CustomEvent('flowdocAnchorSubdocsRefresh', { detail: { anchorDocId: aid } }));
   }
 }

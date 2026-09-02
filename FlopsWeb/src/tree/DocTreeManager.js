@@ -83,6 +83,11 @@ export class DocTreeManager {
     return this._client.promoteSubdocToTree(itemId)
   }
 
+  /** 删除内嵌文档：摘指针 + 删本体由服务端一次做完，回传最新 subdocs */
+  async deleteSubdoc(itemId, anchorId) {
+    return this._client.deleteSubdoc(itemId, anchorId)
+  }
+
   async moveItem(itemId, newParentId) {
     return this._client.moveItem(itemId, newParentId)
   }
