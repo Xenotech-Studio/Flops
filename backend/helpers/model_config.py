@@ -463,24 +463,61 @@ MODEL_CONTEXT_WINDOW = {
     "boundlessai/Pro/moonshotai/Kimi-K2.5": 262_144,
     "boundlessai/deepseek-ai/DeepSeek-V3.2": 163_840,
     "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2": 163_840,
+    # --- Flops 资源节点本地 Ollama（flops/<tag>）---
+    # 本地模型的真实窗口由**节点上报**（REGISTER 的 models[].context_length）为准，见
+    # node_reported_context_window；本表只是**上报缺失时的兜底**（老版本节点 / 没探到 /api/show）。
+    # 20480 = FlopsResourceNode 默认注入的 OLLAMA_CONTEXT_LENGTH（frn_kernel/storage.py
+    # FEATURE_DEFAULTS.ollama_context_length），两处必须同步改；Ollama 自身默认仅 4096，
+    # 不注入环境变量时模型实际窗口远小于此表——所以「补表」只是止血，真开窗靠节点侧环境变量。
+    # 为什么是 20480 而不是 16384/20000：compress.small_window_floor() = 20_000，低于它会退回
+    # **绝对兜底**（soft 64K / hard 80K），远超真实窗口 → 必超限。20480 ≥ 20_000 才走百分比方案：
+    # 软触发 20480×0.66 ≈ 13,516、硬闸 20480×0.95 = 19,456，都落在真实窗口内。
+    "flops/qwen3.5:27b": 20_480,
+    "flops/qwen3.8:27b": 20_480,
     # --- 家族前缀兜底（新版本号未单列时命中；只低估不高估，安全）---
     "deepseek/deepseek-v4": 1_000_000,
     "dashscope/qwen3.7": 991_808,
     "dashscope/qwen3.8": 991_808,
     "minimax/MiniMax-M3": 1_000_000,
+    # flops/ 全族兜底：任何未单列的本地 tag（含量化后缀变体 qwen3.5:27b-instruct-q4_K_M 等）
+    # 都按节点默认窗口算，而不是回退 litellm→200K（本地模型绝无 200K，那是**高估 → 必超限**）。
+    # 优先级在节点上报之后，节点报了真值就用真值。
+    "flops/": 20_480,
     # 说明：以下项 /models 未返回窗口或非当前重点，暂缺 → 回退 litellm→默认（保守 200K）：
     #   openrouter/x-ai/grok-4.1-fast、openrouter/free、*:free（gemma-3-27b / llama-3.3-70b / glm-4.5-air）、
-    #   flops/<ollama> 资源节点（窗口随节点，宜由节点上报，暂走默认）、
     #   boundlessai 小模型长尾（多为 32K~128K，回退默认 200K 可能高估，后续按需补 TODO）。
 }
 
 
-def manual_context_window(model_id) -> Optional[int]:
-    """人工权威表命中的输入窗口（tokens）；未命中返回 None。
+def node_reported_context_window(model_id) -> Optional[int]:
+    """Flops 资源节点 REGISTER 上报的实际服务窗口（tokens）；非 flops 模型 / 无上报返回 None。
 
-    先剥 owner 取 market_id：先精确匹配 MODEL_CONTEXT_WINDOW，再取最长「家族前缀」匹配
-    （如 ``deepseek/deepseek-v4`` 命中 ``deepseek/deepseek-v4-pro/-flash`` 的新变体）。
+    只有本地 Ollama 模型有这个来源：窗口取决于**那台机器**怎么起的 `ollama serve`
+    （OLLAMA_CONTEXT_LENGTH），服务端无从静态知道，只能由节点自报。多节点同名 tag 取最小值，
+    见 ResourceNodeHub.get_flops_model_context_length。"""
+    market = market_id_of(str(model_id or "").strip())
+    if not market.startswith("flops/") or _resource_node_hub is None:
+        return None
+    try:
+        v = _resource_node_hub.get_flops_model_context_length(market)
+    except Exception:
+        return None
+    return v if isinstance(v, int) and v > 0 else None
+
+
+def manual_context_window(model_id) -> Optional[int]:
+    """该模型的输入窗口（tokens）；查不到返回 None（调用方再回退 litellm→默认）。
+
+    优先级：**节点上报 > 人工表精确 > 人工表家族前缀**。
+    节点上报最优先，因为本地模型的真实窗口只有节点自己知道（见 node_reported_context_window），
+    人工表里的 flops/ 条目只是节点没上报时的兜底。
+
+    人工表内部：先剥 owner 取 market_id，精确匹配 MODEL_CONTEXT_WINDOW，再取最长「家族前缀」
+    匹配（如 ``deepseek/deepseek-v4`` 命中 ``deepseek/deepseek-v4-pro/-flash`` 的新变体）。
     前缀匹配只会低估不会高估，故不会引入超限风险。"""
+    reported = node_reported_context_window(model_id)
+    if reported:
+        return reported
     market = market_id_of(str(model_id or "").strip())
     if not market:
         return None

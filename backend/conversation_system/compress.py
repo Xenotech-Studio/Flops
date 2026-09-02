@@ -41,6 +41,7 @@ from llm_system.auxiliary_model import (
     get_litellm_model_and_kwargs,
 )
 from common.proxy_config import llm_proxy_env_for_model
+from llm_system.model_identity import market_id_of as _market_id_of
 from common.visual_widget_wire import (
     strip_show_visual_widget_code,
     strip_show_visual_widget_code_in_text,
@@ -366,31 +367,54 @@ def ring_model_max_input_tokens_default() -> int:
     return max(1, _cfg_int("FLOPS_RING_MODEL_MAX_INPUT_TOKENS_DEFAULT", 200_000))
 
 
+def _admin_num_ctx_for(model_id: str) -> Optional[int]:
+    """Admin 运行时参数表里为该模型配的 num_ctx（token）；没配 / Redis 不可用则 None。
+    惰性 import 避免启动期环依赖；与 vision_caps 同样每次实时读 Redis（改完立刻生效）。"""
+    try:
+        from llm_system.model_runtime_params import get_model_num_ctx
+
+        return get_model_num_ctx(model_id)
+    except Exception:
+        return None
+
+
 def model_max_input_tokens_for(model_id: Optional[str]) -> int:
     """当前对话所用模型的输入窗口（token）。
 
-    优先级：人工权威表 MODEL_CONTEXT_WINDOW → litellm model_info → 默认 200K。
-    人工表在前，是因为 litellm 的社区静态表对本站 market id 常缺失/错值（如 minimax-m2.1
-    被错标 1M、真实仅 204,800 → 直连超限）；表里查不到才回退 litellm，再无则默认。
+    优先级：**Admin 参数表 num_ctx → 资源节点上报 → 人工权威表 MODEL_CONTEXT_WINDOW →
+    litellm model_info → 默认 200K**（后三级见 helpers.model_config.manual_context_window）。
+    Admin 最优先是因为它是运维当场为某个模型拍的板；节点上报次之，本地模型的真实窗口只有那台
+    机器知道；人工表再次之，因为 litellm 的社区静态表对本站 market id 常缺失/错值（如
+    minimax-m2.1 被错标 1M、真实仅 204,800 → 直连超限）。
     环形进度的分母也用它：环语义是『离 LLM 承载力还有多远』，对齐模型上下文窗口而非压缩硬上限。
     market id 先按原样查 litellm，再用 get_litellm_model_and_kwargs 解析出真实 id 兜一次。"""
     default = ring_model_max_input_tokens_default()
     mid = (model_id or "").strip()
     if not mid:
         return default
-    cached = _MODEL_MAX_INPUT_CACHE.get(mid)
-    if cached is not None:
-        return cached
-    # 1) 人工权威表优先——覆盖 litellm 的缺失/错值。惰性 import 避免潜在环。
+    # Admin 参数表**每次实时读、不进缓存**：运维改完要立刻反映到压缩阈值，缓存住等于要重启进程。
+    # 也因此它必须在缓存查询之前——否则先前缓存的静态值会盖掉后来配的 Admin 值。
+    admin = _admin_num_ctx_for(mid)
+    if admin:
+        return admin
+    # 资源节点上报同样是动态的（节点换了 OLLAMA_CONTEXT_LENGTH 重连即变），flops/ 一律不缓存。
+    # 注意剥 owner：运行时传进来的多是 flops_official:flops/<tag> 这种 owner 限定全 id。
+    cacheable = not _market_id_of(mid).startswith("flops/")
+    if cacheable:
+        cached = _MODEL_MAX_INPUT_CACHE.get(mid)
+        if cached is not None:
+            return cached
+    # 2) 节点上报 → 人工权威表——覆盖 litellm 的缺失/错值。惰性 import 避免潜在环。
     try:
         from helpers.model_config import manual_context_window
         manual = manual_context_window(mid)
     except Exception:
         manual = None
     if isinstance(manual, int) and manual > 0:
-        _MODEL_MAX_INPUT_CACHE[mid] = manual
+        if cacheable:
+            _MODEL_MAX_INPUT_CACHE[mid] = manual
         return manual
-    # 2) litellm model_info（原样 id + 解析出的 litellm 真实 id 各兜一次）→ 3) 默认
+    # 3) litellm model_info（原样 id + 解析出的 litellm 真实 id 各兜一次）→ 4) 默认
     candidates = [mid]
     try:
         lm, _kw = get_litellm_model_and_kwargs(mid)
@@ -410,7 +434,8 @@ def model_max_input_tokens_for(model_id: Optional[str]) -> int:
         if isinstance(v, (int, float)) and v > 0:
             resolved = int(v)
             break
-    _MODEL_MAX_INPUT_CACHE[mid] = resolved
+    if cacheable:
+        _MODEL_MAX_INPUT_CACHE[mid] = resolved
     return resolved
 
 
@@ -649,7 +674,7 @@ def build_context_projection_l1_for_api(
         "verbatim_tail_tokens": tail_tokens,
         "verbatim_max_tokens": verbatim_max_tokens_limit(model_id),
         "verbatim_hard_max_tokens": verbatim_hard_max_tokens(model_id),
-        "verbatim_min_tail_tokens": verbatim_min_tail_tokens(),
+        "verbatim_min_tail_tokens": verbatim_min_tail_tokens(model_id),
         "summary_injection_tokens": summary_injection_tok,
         "primary_system_tokens": prim_tokens,
         "tools_schema_tokens": tools_tokens,
@@ -1158,8 +1183,25 @@ def verbatim_hard_max_tokens(model_id: Optional[str] = None) -> int:
     return max(soft + 1, v)
 
 
-def verbatim_min_tail_tokens() -> int:
-    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_TOKENS", 20_000))
+#: min-tail 相对模型窗口的上限占比。小窗口下把绝对 min-tail 压到窗口内，防可行带塌缩（见下）。
+_MIN_TAIL_WINDOW_FRACTION = 0.25
+
+
+def verbatim_min_tail_tokens(model_id: Optional[str] = None) -> int:
+    """逐字尾部下限（token）。绝对配置值 20K，但**受模型窗口封顶**（窗口 × 0.25）。
+
+    为什么要封顶：min-tail 是绝对值地板，而触发线/目标是窗口百分比。窗口一小，两者就打架——
+    以本地 flops 模型 20,480 为例，未封顶时 min_tail(20,000) 已经超过软触发线(13,516)，
+    切分点判定 `_tail_verbatim_constraints_met` 永远要求「尾部 ≥ 20K token」，等价于**只能全量
+    verbatim**：压不动 → 一路涨到硬闸 19,456 → 每次都排空同步压缩、每次又切不出合法点 = 卡死。
+    同样的账在 dashscope/qwen-max（30,720）上也成立（floor_hi 30,000 > trigger 20,275）。
+    封顶后 20,480 → min_tail 5,120，与 target_hi 9,120 / trigger 13,516 / hard 19,456 层层递增。
+    大窗口（≥80K）下 窗口×0.25 ≥ 20K，取配置值本身，**行为不变**。"""
+    base = max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_VERBATIM_MIN_TAIL_TOKENS", 20_000))
+    window = _model_window_usable(model_id)
+    if window <= 0:
+        return base
+    return max(0, min(base, int(window * _MIN_TAIL_WINDOW_FRACTION)))
 
 
 def verbatim_bounds_tok(model_id: Optional[str] = None) -> Tuple[int, int]:
@@ -1188,7 +1230,7 @@ def _compaction_plan_thresholds(model_id: Optional[str]) -> Tuple[int, int, int]
         return trigger, verbatim_min_tokens(), trigger
     target_hi = max(1, int(window * min_window_fraction()))
     # 小窗口护栏：min-tail 是绝对值地板，target_hi 必须留出余量容纳它，否则切不出合法点
-    min_tail = verbatim_min_tail_tokens()
+    min_tail = verbatim_min_tail_tokens(model_id)
     margin = max(4_000, min_tail // 2)
     floor_hi = min_tail + margin
     if target_hi < floor_hi:
@@ -1305,15 +1347,19 @@ def _tail_verbatim_constraints_met(
     suffix: Optional[List[int]] = None,
     tool_tiers: Optional[Dict[int, str]] = None,
     unit: str = "char",
+    model_id: Optional[str] = None,
 ) -> bool:
     """
     tool 对齐后的尾起点 tail_start：检查是否满足 MIN_TAIL（字符或 token，按 unit）/ MIN_TAIL_MESSAGES。
     会话不足时按「能保留的全文」放宽（条数取 min(配置, L)；量取 min(配置, 全文尾累计)）。
+
+    model_id 只影响 token 口径的 MIN_TAIL：小窗口模型下 min-tail 受窗口封顶，
+    见 verbatim_min_tail_tokens（不传 = 沿用绝对配置值）。
     """
     L = len(messages)
     if tail_start < 0 or tail_start > L:
         return False
-    cfg_c = verbatim_min_tail_tokens() if unit == "token" else verbatim_min_tail_chars()
+    cfg_c = verbatim_min_tail_tokens(model_id) if unit == "token" else verbatim_min_tail_chars()
     cfg_m = verbatim_min_tail_messages()
     if cfg_c <= 0 and cfg_m <= 0:
         return True
@@ -1548,7 +1594,7 @@ def _try_rehome_context_summary_from_archive(
             continue
         inj = _summary_injection_tokens(st)
         ts = _adjust_tail_start_for_tool_protocol(msgs, e)
-        if not _tail_verbatim_constraints_met(msgs, ts, fmt, suffix=suffix, unit="token"):
+        if not _tail_verbatim_constraints_met(msgs, ts, fmt, suffix=suffix, unit="token", model_id=model_id):
             continue
         tail_chars = _verbatim_slice_char_count(msgs, ts, msg_len, fmt, unit="token")
         combined = overhead + inj + tail_chars
@@ -1634,7 +1680,7 @@ def repair_stale_context_summary(
         tail_start = _adjust_tail_start_for_tool_protocol(msgs, end_exc)
         tail_c = _verbatim_slice_char_count(msgs, tail_start, L, fmt, unit="token")
         combined = overhead + inj + tail_c
-        tail_ok = _tail_verbatim_constraints_met(msgs, tail_start, fmt, unit="token")
+        tail_ok = _tail_verbatim_constraints_met(msgs, tail_start, fmt, unit="token", model_id=model_id)
         if lo_c <= combined <= hi_c and tail_ok:
             return False
         logger.info(
@@ -1786,7 +1832,7 @@ def _plan_new_compaction(
         return None
 
     new_until = _compute_ideal_covers_exclusive_end(
-        msgs, target_lo, target_hi, fmt, overhead=overhead
+        msgs, target_lo, target_hi, fmt, overhead=overhead, model_id=model_id
     )
     if new_until <= 0 or new_until >= len(msgs):
         return None
@@ -2345,6 +2391,7 @@ def _compute_ideal_covers_exclusive_end(
     format_metadata: Callable[[dict], str],
     *,
     overhead: int = 0,
+    model_id: Optional[str] = None,
 ) -> int:
     """
     选切分点下标 n（摘要覆盖 messages[0:n)，经 tool 对齐后尾部逐字进模型），使合计 ≈ overhead + suffix[tail_start]。
@@ -2380,7 +2427,9 @@ def _compute_ideal_covers_exclusive_end(
     raw = -1
     for n in range(upper_n_inclusive, -1, -1):
         tot, ts = _tot_and_tail(n)
-        if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix, unit="token"):
+        if not _tail_verbatim_constraints_met(
+                messages, ts, format_metadata, suffix=suffix, unit="token", model_id=model_id
+            ):
             continue
         if mc <= tot <= xc:
             raw = n
@@ -2389,7 +2438,9 @@ def _compute_ideal_covers_exclusive_end(
     if raw < 0:
         for n in range(upper_n_inclusive, -1, -1):
             tot, ts = _tot_and_tail(n)
-            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix, unit="token"):
+            if not _tail_verbatim_constraints_met(
+                messages, ts, format_metadata, suffix=suffix, unit="token", model_id=model_id
+            ):
                 continue
             if tot <= xc:
                 raw = n
@@ -2397,7 +2448,9 @@ def _compute_ideal_covers_exclusive_end(
     if raw < 0:
         for n in range(upper_n_inclusive, -1, -1):
             tot, ts = _tot_and_tail(n)
-            if not _tail_verbatim_constraints_met(messages, ts, format_metadata, suffix=suffix, unit="token"):
+            if not _tail_verbatim_constraints_met(
+                messages, ts, format_metadata, suffix=suffix, unit="token", model_id=model_id
+            ):
                 continue
             if tot >= mc:
                 raw = n

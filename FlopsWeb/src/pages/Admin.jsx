@@ -1161,6 +1161,14 @@ function Admin() {
   /** 资源节点页内子视图：列表 / 管线诊断 */
   const [resourceNodesSubTab, setResourceNodesSubTab] = useState('list');
   const [resourceNodesRefreshing, setResourceNodesRefreshing] = useState(false);
+  // 模型运行时参数表（Redis flops:model_runtime_params）：num_ctx / temperature / think_default
+  const [modelParamsRows, setModelParamsRows] = useState([]);
+  const [modelParamsDrafts, setModelParamsDrafts] = useState({});
+  const [modelParamsLimits, setModelParamsLimits] = useState(null);
+  const [modelParamsNote, setModelParamsNote] = useState('');
+  const [modelParamsLoading, setModelParamsLoading] = useState(false);
+  const [modelParamsSavingId, setModelParamsSavingId] = useState('');
+  const [modelParamsError, setModelParamsError] = useState('');
   /** 管理端：模型视觉能力测试（catalog + 每行结果） */
   const [visionCatalog, setVisionCatalog] = useState(null);
   const [visionCatalogLoading, setVisionCatalogLoading] = useState(false);
@@ -1937,6 +1945,72 @@ function Admin() {
       }
     },
     [getAuthHeaders],
+  );
+
+  /** 模型运行时参数表（GET /admin/model-runtime-params）：在线 flops 模型 + 各自已配参数 */
+  const loadModelRuntimeParams = useCallback(async () => {
+    setModelParamsLoading(true);
+    setModelParamsError('');
+    try {
+      const res = await fetch(`${API_BASE}/admin/model-runtime-params`, { headers: getAuthHeaders() });
+      if (!res.ok) {
+        setModelParamsRows([]);
+        setModelParamsError(await parseApiErrorDetail(res));
+        return;
+      }
+      const data = await res.json();
+      const rows = Array.isArray(data.models) ? data.models : [];
+      setModelParamsRows(rows);
+      setModelParamsLimits(data.limits || null);
+      setModelParamsNote(String(data.note || ''));
+      // 表单草稿以服务端值为准重置（空值 = 未配，走下游默认）
+      const drafts = {};
+      for (const r of rows) {
+        const p = r.params || {};
+        drafts[r.market_id] = {
+          num_ctx: p.num_ctx == null ? '' : String(p.num_ctx),
+          temperature: p.temperature == null ? '' : String(p.temperature),
+          think_default: p.think_default == null ? '' : String(p.think_default),
+        };
+      }
+      setModelParamsDrafts(drafts);
+    } catch (e) {
+      setModelParamsRows([]);
+      setModelParamsError(e?.message || String(e));
+    } finally {
+      setModelParamsLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  /** 保存单个模型的参数（整条覆盖：空输入 = 清除该项） */
+  const saveModelRuntimeParams = useCallback(
+    async (marketId) => {
+      const d = modelParamsDrafts[marketId] || {};
+      setModelParamsSavingId(marketId);
+      setModelParamsError('');
+      try {
+        const res = await fetch(`${API_BASE}/admin/model-runtime-params`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model_id: marketId,
+            num_ctx: String(d.num_ctx || '').trim() === '' ? null : Number(d.num_ctx),
+            temperature: String(d.temperature || '').trim() === '' ? null : Number(d.temperature),
+            think_default: String(d.think_default || '').trim() === '' ? null : d.think_default === 'true',
+          }),
+        });
+        if (!res.ok) {
+          setModelParamsError(await parseApiErrorDetail(res));
+          return;
+        }
+        await loadModelRuntimeParams();
+      } catch (e) {
+        setModelParamsError(e?.message || String(e));
+      } finally {
+        setModelParamsSavingId('');
+      }
+    },
+    [getAuthHeaders, modelParamsDrafts, loadModelRuntimeParams],
   );
 
   const loadClawhubHotCache = useCallback(async (opts) => {
@@ -2748,6 +2822,7 @@ function Admin() {
       loadRnCliReleases();
     } else if (activeTab === 'resourceNodes') {
       loadResourceNodes();
+      loadModelRuntimeParams();
     } else if (activeTab === 'clawhubHot') {
       loadClawhubHotCache();
       loadClawhubDetailCache();
@@ -2772,6 +2847,7 @@ function Admin() {
     loadRnDesktopReleases,
     loadRnCliReleases,
     loadResourceNodes,
+    loadModelRuntimeParams,
     loadClawhubHotCache,
     loadClawhubDetailCache,
     loadContextCompress,
@@ -3402,7 +3478,9 @@ function Admin() {
               <p className="admin-rn-filter-hint">
                 {resourceNodesSubTab === 'list'
                   ? '下方为在线节点与模型列表；连通性诊断请切换到「管线诊断」。'
-                  : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。'}
+                  : resourceNodesSubTab === 'params'
+                    ? 'num_ctx 只调服务端压缩/硬闸阈值；本地模型真开窗靠节点侧 OLLAMA_CONTEXT_LENGTH（frn config set ollama_context_length，改后需重启 ollama serve）。'
+                    : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。'}
               </p>
             ) : activeTab === 'clawhubHot' ? (
               <p className="admin-chc-filter-hint">
@@ -3601,6 +3679,15 @@ function Admin() {
                   >
                     管线诊断
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    className={`admin-rn-subtab ${resourceNodesSubTab === 'params' ? 'admin-rn-subtab--active' : ''}`}
+                    aria-selected={resourceNodesSubTab === 'params'}
+                    onClick={() => setResourceNodesSubTab('params')}
+                  >
+                    模型参数
+                  </button>
                 </nav>
 
                 {resourceNodesSubTab === 'list' ? (
@@ -3666,6 +3753,124 @@ function Admin() {
                         </ul>
                       )}
                     </section>
+                  </>
+                ) : resourceNodesSubTab === 'params' ? (
+                  <>
+                    <header className="admin-rn-hero admin-rn-hero--compact">
+                      <h2 className="admin-rn-title">模型运行时参数</h2>
+                      <p className="admin-rn-lead">
+                        每个在线 flops 模型一行。留空 = 不配（走默认优先级链）。
+                        {modelParamsNote ? <> {modelParamsNote}</> : null}
+                      </p>
+                    </header>
+                    <div className="admin-rn-toolbar admin-rn-toolbar--list-only">
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--secondary"
+                        onClick={() => loadModelRuntimeParams()}
+                        disabled={modelParamsLoading}
+                      >
+                        {modelParamsLoading ? '加载中…' : '刷新参数表'}
+                      </button>
+                    </div>
+                    {modelParamsError ? (
+                      <div className="admin-rn-banner admin-rn-banner--error">{modelParamsError}</div>
+                    ) : null}
+                    {modelParamsRows.length === 0 ? (
+                      <p className="admin-rn-empty-nodes">
+                        暂无在线 flops 模型。参数按 market_id（flops/&lt;tag&gt;）存储，需要节点在线并完成 REGISTER 才会列出。
+                      </p>
+                    ) : (
+                      <div className="admin-table-wrapper">
+                        <table className="admin-table">
+                          <thead>
+                            <tr>
+                              <th>模型（market_id）</th>
+                              <th>节点上报窗口</th>
+                              <th>生效窗口</th>
+                              <th>
+                                num_ctx
+                                {modelParamsLimits
+                                  ? `（${modelParamsLimits.num_ctx_min}~${modelParamsLimits.num_ctx_max}）`
+                                  : ''}
+                              </th>
+                              <th>temperature</th>
+                              <th>think 默认</th>
+                              <th>操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {modelParamsRows.map((row) => {
+                              const d = modelParamsDrafts[row.market_id] || {
+                                num_ctx: '',
+                                temperature: '',
+                                think_default: '',
+                              };
+                              const patch = (k, v) =>
+                                setModelParamsDrafts((prev) => ({
+                                  ...prev,
+                                  [row.market_id]: { ...d, [k]: v },
+                                }));
+                              return (
+                                <tr key={row.market_id}>
+                                  <td>{row.market_id}</td>
+                                  <td>
+                                    {row.node_reported_context_length == null
+                                      ? '未上报'
+                                      : row.node_reported_context_length.toLocaleString()}
+                                  </td>
+                                  <td>
+                                    {row.effective_max_input_tokens == null
+                                      ? '-'
+                                      : row.effective_max_input_tokens.toLocaleString()}
+                                  </td>
+                                  <td>
+                                    <input
+                                      type="number"
+                                      className="filter-input"
+                                      value={d.num_ctx}
+                                      placeholder="默认"
+                                      onChange={(e) => patch('num_ctx', e.target.value)}
+                                    />
+                                  </td>
+                                  <td>
+                                    <input
+                                      type="number"
+                                      step="0.05"
+                                      className="filter-input"
+                                      value={d.temperature}
+                                      placeholder="默认"
+                                      onChange={(e) => patch('temperature', e.target.value)}
+                                    />
+                                  </td>
+                                  <td>
+                                    <select
+                                      className="filter-select"
+                                      value={d.think_default}
+                                      onChange={(e) => patch('think_default', e.target.value)}
+                                    >
+                                      <option value="">不干预</option>
+                                      <option value="true">开启</option>
+                                      <option value="false">关闭</option>
+                                    </select>
+                                  </td>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      className="admin-rn-btn admin-rn-btn--ghost"
+                                      onClick={() => saveModelRuntimeParams(row.market_id)}
+                                      disabled={modelParamsSavingId === row.market_id}
+                                    >
+                                      {modelParamsSavingId === row.market_id ? '保存中…' : '保存'}
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </>
                 ) : (
                   <>

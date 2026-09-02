@@ -77,6 +77,24 @@ def _normalize_ollama_chat_body(body: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _admin_runtime_params_for_body(body: Dict[str, Any]) -> Dict[str, Any]:
+    """取该请求所用模型在 Admin 参数表里的配置（无配置 / Redis 未就绪 → 各项 None）。
+
+    body 里的 model 到这一步已被 _normalize_ollama_chat_body 剥成裸 Ollama tag（``qwen3:8b``），
+    而参数表按 market_id 存（``flops/qwen3:8b``），故裸名要补回 flops/ 前缀再查。
+    """
+    from llm_system.model_runtime_params import get_model_runtime_params, normalize_runtime_params
+
+    tag = str(body.get("model") or "").strip()
+    if not tag:
+        return normalize_runtime_params({})
+    market = tag if tag.startswith("flops/") else f"flops/{tag}"
+    try:
+        return get_model_runtime_params(market)
+    except Exception:
+        return normalize_runtime_params({})
+
+
 def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     """
     Flops 主对话 chat_v2 经 LiteLLM 流式调用时通常带 tools/tool_choice；
@@ -89,12 +107,32 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     Thinking 模型（Qwen3 等）：把 OpenAI 风格的 ``reasoning_effort`` 翻译为 Ollama 的 ``think: bool``。
     - ``reasoning_effort`` 为 low/medium/high 时 → ``think: true``
     - ``reasoning_effort == "none"`` 时 → ``think: false``
-    - 未传 ``reasoning_effort`` 时不改写，交给 Ollama 默认
+    - 未传 ``reasoning_effort`` 时看 Admin 参数表的 ``think_default``，再无则交给 Ollama 默认
     可设 ``FLOPS_RESOURCE_LLM_DISABLE_THINKING=1`` 强制关闭（不论上游传什么）。
+
+    Admin 参数表（``flops:model_runtime_params``，见 llm_system/model_runtime_params.py）：
+    - ``temperature`` **覆盖**上游值——它就是运维为这个模型定的采样温度，不覆盖等于没配；
+    - ``think_default`` 只在上游**没**表态（没传 reasoning_effort）时兜底，不抢显式意图；
+    - ``num_ctx`` **不注入**——Ollama 的 OpenAI 兼容口不认它（那是原生 /api/chat 的 options 字段），
+      混进去轻则被忽略、重则触发严格校验报错。真开窗只有资源节点的 OLLAMA_CONTEXT_LENGTH 一条路。
     """
     if not isinstance(body, dict):
         return body
     out = dict(body)
+
+    # --- Admin 参数表注入（放在最前，所有 early return 之后的分支都能看到）---
+    admin_params = _admin_runtime_params_for_body(out)
+    _admin_temp = admin_params.get("temperature")
+    if _admin_temp is not None:
+        # 覆盖上游：这就是运维为该模型定的温度，不覆盖等于没配
+        out["temperature"] = float(_admin_temp)
+        logger.info("[resource-node-llm] Admin 参数表覆盖 temperature=%s model=%s", _admin_temp, out.get("model"))
+    _admin_think = admin_params.get("think_default")
+    if _admin_think is not None and not str(out.get("reasoning_effort") or "").strip() and "think" not in out:
+        # 仅在上游**没**表态时兜底；下面 reasoning_effort → think 的翻译会照常覆盖它
+        out["think"] = bool(_admin_think)
+        logger.info("[resource-node-llm] Admin 参数表默认 think=%s model=%s", _admin_think, out.get("model"))
+    # num_ctx 有意**不注入**：Ollama 的 OpenAI 兼容口不认（见 docstring）
 
     # Ollama OpenAI 兼容：多支持 max_tokens；max_completion_tokens 在部分版本会报错或需映射
     mct = out.get("max_completion_tokens")
@@ -203,8 +241,8 @@ async def _handle_register_frame(
         # 匿名 legacy：node_id 取自 payload（沿用旧行为）。
         conn.node_id = str(payload.get("node_id") or "").strip() or "unknown"
 
-    models = payload.get("models")
-    conn.models = list(models) if isinstance(models, list) else []
+    # models 两种形态兼容：老 string[]、新 object[]（{name, context_length, size}）。协议 §2.4。
+    conn.apply_registered_models(payload.get("models"))
     caps = payload.get("capabilities")
     if isinstance(caps, list):
         # 匿名节点的 capabilities 一律忽略（视为 ollama-only），仅鉴权节点消费。

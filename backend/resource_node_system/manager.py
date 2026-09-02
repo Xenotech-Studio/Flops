@@ -30,11 +30,39 @@ def canonical_ollama_model_name(model: Optional[str]) -> str:
     return x
 
 
+def registered_model_name(raw: Any) -> str:
+    """从 REGISTER 的 models 单项取模型名，**两种形态都认**（协议 §2.4）：
+
+    - 老形态 v1：``"qwen3:8b"``（裸字符串）
+    - 新形态 v1.1：``{"name": "qwen3:8b", "context_length": 20480, "size": 1234}``
+
+    取不到名字返回空串。所有消费 conn.models 的地方都必须过这个函数——直接 str(raw) 会把
+    dict 变成 ``"{'name': ...}"``，模型路由静默失配（= 本地模型整体不可用）。
+    """
+    if isinstance(raw, dict):
+        return str(raw.get("name") or raw.get("model") or "").strip()
+    return str(raw or "").strip()
+
+
+def registered_model_context_length(raw: Any) -> Optional[int]:
+    """从 REGISTER 的 models 单项取上报窗口（token）；老形态 / 缺字段 / 非正数一律 None。"""
+    if not isinstance(raw, dict):
+        return None
+    v = raw.get("context_length")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return int(v) if v > 0 else None
+
+
 class ResourceNodeConnection:
     def __init__(self, websocket: WebSocket) -> None:
         self.ws = websocket
         self.node_id: str = ""
+        #: 上报的模型名（**已归一为 str**，无论节点发的是老 string[] 还是新 object[]）。
+        #: 下游路由/并集全部按名字工作，元数据另存 model_context_lengths。
         self.models: List[str] = []
+        #: 模型名 → 该节点上报的实际服务窗口（token）。老节点 / 探测失败的模型不在表内。
+        self.model_context_lengths: Dict[str, int] = {}
         self.added_to_hub: bool = False
         self._send_lock = asyncio.Lock()
         # Phase 0（路线乙）：鉴权/归属。auth 帧成功后填充 user_id；legacy 匿名节点保持空串。
@@ -46,6 +74,26 @@ class ResourceNodeConnection:
     @property
     def is_authed(self) -> bool:
         return bool(self.user_id)
+
+    def apply_registered_models(self, raw_models: Any) -> None:
+        """吃下 REGISTER 的 models 字段，拆成「名字列表 + 窗口表」。协议 §2.4，两种形态兼容。
+
+        整表替换而非合并：models 是节点的**当前**全量快照（用户关掉某模型后它就该消失），
+        窗口表跟着一起换，免得留下已下线模型的陈旧窗口。
+        """
+        items = raw_models if isinstance(raw_models, list) else []
+        names: List[str] = []
+        ctx: Dict[str, int] = {}
+        for raw in items:
+            name = registered_model_name(raw)
+            if not name:
+                continue
+            names.append(name)
+            cl = registered_model_context_length(raw)
+            if cl:
+                ctx[name] = cl
+        self.models = names
+        self.model_context_lengths = ctx
 
     async def send_json(self, data: Dict[str, Any]) -> None:
         async with self._send_lock:
@@ -108,7 +156,7 @@ class ResourceNodeHub:
             if not target:
                 return True
             for raw in c.models or []:
-                if canonical_ollama_model_name(raw) == target:
+                if canonical_ollama_model_name(registered_model_name(raw)) == target:
                     return True
             return False
 
@@ -207,12 +255,15 @@ class ResourceNodeHub:
         rows: List[Dict[str, Any]] = []
         for idx, c in enumerate(conns):
             models_raw = c.models or []
-            models = [str(m).strip() for m in models_raw if str(m).strip()]
+            models = [registered_model_name(m) for m in models_raw]
+            models = [m for m in models if m]
             rows.append(
                 {
                     "index": idx,
                     "node_id": (c.node_id or "").strip() or "unknown",
                     "models": models,
+                    # 该节点上报的实际服务窗口（模型名 → token）；老节点为空 dict
+                    "model_context_lengths": dict(c.model_context_lengths or {}),
                 }
             )
         return rows
@@ -221,6 +272,7 @@ class ResourceNodeHub:
         """
         所有已连接节点上报的 Ollama 模型并集，规范为 flops/<name>，去重后排序。
         供同步上下文（如 /api/models/config）读取；与 WS 协程用同一把锁保证可见性。
+        models 单项两种形态都认（string / {name,...}），见 registered_model_name。
         """
         with self._conn_lock:
             conns = list(self._connections)
@@ -228,7 +280,7 @@ class ResourceNodeHub:
         ordered: List[str] = []
         for c in conns:
             for raw in c.models or []:
-                name = str(raw).strip()
+                name = registered_model_name(raw)
                 if not name:
                     continue
                 mid = name if name.startswith("flops/") else f"flops/{name}"
@@ -237,6 +289,27 @@ class ResourceNodeHub:
                     ordered.append(mid)
         ordered.sort()
         return ordered
+
+    def get_flops_model_context_length(self, model: Optional[str]) -> Optional[int]:
+        """某个 flops 模型的**节点上报**实际服务窗口（token）；无节点上报则 None。
+
+        多节点持有同名 tag 且窗口不一致时取**最小值**：请求可能被路由到任一节点，按最小的
+        算才不会在窗口小的那台上超限（低估只是早点压缩，高估直接截断/报错）。
+        供 helpers.model_config.node_reported_context_window 走优先级链时读取。
+        """
+        target = canonical_ollama_model_name(model)
+        if not target:
+            return None
+        with self._conn_lock:
+            conns = list(self._connections)
+        best: Optional[int] = None
+        for c in conns:
+            for name, cl in (c.model_context_lengths or {}).items():
+                if canonical_ollama_model_name(name) != target:
+                    continue
+                if isinstance(cl, int) and cl > 0 and (best is None or cl < best):
+                    best = cl
+        return best
 
     def register_pending(self, req_id: str, fut: asyncio.Future) -> None:
         self._pending[req_id] = fut
@@ -333,6 +406,8 @@ def register_resource_node_redis(redis_user: Any, conn: "ResourceNodeConnection"
         "user_id": conn.user_id,
         "capabilities": list(conn.capabilities or []),
         "models": list(conn.models or []),
+        # 节点上报的实际服务窗口（模型名 → token）。老节点上报 string[] 时为空 dict。
+        "model_context_lengths": dict(conn.model_context_lengths or {}),
         "status": "online",
         "ws_connected": True,
         "last_seen": now,
