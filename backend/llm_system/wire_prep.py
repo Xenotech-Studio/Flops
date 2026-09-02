@@ -317,12 +317,24 @@ def _system_content_to_user_text(content: Any) -> str:
 
 def convert_nonfirst_system_to_user_for_local_models(messages, model_id):
     """本地严格模板模型（flops/ 资源节点 Ollama）：**保留开头单条 system**（角色设定 prompt），
-    把其余所有 system 消息**转成 user 消息**（内容原样——Flops 的 metadata system 本就是
+    把其余所有 system 消息**转成 isMeta user 消息**（内容原样——Flops 的 metadata system 本就是
     "Message metadata (not user speech): ..." 这种 user 可读形态）。
+
+    形态与 invoke_skill 的技能正文注入（flops_runner.on_step_end 的
+    ``{"role": "user", "content": ..., "isMeta": True}``）**同构**：role=user 让严格
+    chat_template 收得下，``isMeta: True`` 标明「这不是用户说的话、不给人看」——前端
+    (messageTransform.rawUserMessageIsMetaOnly) 判到 isMeta 就不入 UI。这些 metadata
+    本就不是给用户看的，转普通 user 会让它们变成「用户说的话」。
 
     与 gateway 的 `_collapse_system_messages_for_ollama`（归并进后续消息）互补：转换更彻底——
     转换后除首条外**没有任何 system**，任何严格度的 chat_template 都不会命中 system-position
     的硬 raise。转换产生的连续 user 消息 Ollama/Qwen 模板照收（实测 200）。
+
+    注：本函数排在 build_llm_messages_with_read_pages_display_stripped 之后，只作用于**发往
+    模型的 wire 副本**（canonical 的 chat_messages / llm_messages 不经此处），故 isMeta 在这里
+    是「随手带上的正确形态」而非 UI 开关——真落到 UI 的那条 isMeta 由注入侧自己带。wire 上多带
+    一个非 OpenAI 键是安全的：消息此刻是纯 dict，网关 `_sanitize_body_for_ollama_proxy` 只剥
+    body 顶层字段、消息键原样转发，Ollama 兼容层对未知消息字段直接忽略。
 
     门控：market_id（剥 owner）落在 flops/ | flopslocal/ 才转，其它模型（云端，容忍多/中段 system）
     零拷贝原样返回。与 strip_image/materialize 同款：快扫→决定拷→只改需要改的。
@@ -343,6 +355,7 @@ def convert_nonfirst_system_to_user_for_local_models(messages, model_id):
             nm = dict(m)
             nm["role"] = "user"
             nm["content"] = _system_content_to_user_text(m.get("content"))
+            nm["isMeta"] = True  # 与 invoke_skill 注入同字段名/同形态：非用户口吻、前端不渲染
             out.append(nm)
         else:
             out.append(m)
