@@ -926,6 +926,94 @@ async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id))
     return {"nodes": nodes, "count": len(nodes)}
 
 
+@router.get("/api/admin/model-runtime-params")
+async def admin_list_model_runtime_params(user_id: str = Depends(get_current_user_id)):
+    """管理员：模型运行时参数表（Redis flops:model_runtime_params，键 market_id）。
+
+    返回 params（已配的全表）+ models（当前在线资源节点上报的 flops 模型，含节点上报窗口），
+    前端据此为每个模型渲染一行表单。语义见 llm_system/model_runtime_params.py。
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    from llm_system import model_runtime_params as mrp
+
+    params = mrp.list_model_runtime_params()
+    # 在线 flops 模型 + 各自的「节点上报窗口」与「生效窗口」，让运维看得见改之前/之后的差别
+    from conversation_system.compress import model_max_input_tokens_for
+    from helpers.model_config import node_reported_context_window
+
+    rows = []
+    for mid in resource_node_hub.get_flops_model_union():
+        rows.append(
+            {
+                "market_id": mid,
+                "node_reported_context_length": node_reported_context_window(mid),
+                "effective_max_input_tokens": model_max_input_tokens_for(mid),
+                "params": params.get(mid) or mrp.normalize_runtime_params({}),
+            }
+        )
+    return {
+        "models": rows,
+        "params": params,
+        "limits": {
+            "num_ctx_min": mrp.NUM_CTX_MIN,
+            "num_ctx_max": mrp.NUM_CTX_MAX,
+            "temperature_min": mrp.TEMPERATURE_MIN,
+            "temperature_max": mrp.TEMPERATURE_MAX,
+        },
+        "note": (
+            "num_ctx 只调服务端压缩/硬闸阈值，**不会**真的把本地模型窗口开大——真开窗靠资源节点的 "
+            "OLLAMA_CONTEXT_LENGTH（frn config set ollama_context_length，改后需重启 ollama serve）。"
+            "配得比节点实际窗口大只会让服务端放心地发到超限。"
+        ),
+    }
+
+
+@router.post("/api/admin/model-runtime-params")
+async def admin_set_model_runtime_params(
+    body: Optional[Dict[str, Any]] = Body(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """管理员：设置单个模型的运行时参数。
+
+    JSON：``{"model_id": "flops/qwen3.5:27b", "num_ctx": 20480, "temperature": 0.7,
+    "think_default": true}``。**整条覆盖**——没传的字段落成 null = 清除该项；三项全空则删除记录。
+    """
+    key = f"user:{user_id}"
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="User not found")
+    user = json.loads(redis_client_user.get(key))
+    if user.get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    b = body if isinstance(body, dict) else {}
+    model_id = str(b.get("model_id") or b.get("market_id") or "").strip()
+    if not model_id:
+        raise HTTPException(status_code=400, detail="model_id is required")
+    from llm_system import model_runtime_params as mrp
+    from llm_system.model_identity import market_id_of
+
+    saved = mrp.set_model_runtime_params(
+        model_id,
+        num_ctx=b.get("num_ctx"),
+        temperature=b.get("temperature"),
+        think_default=b.get("think_default"),
+    )
+    from conversation_system.compress import model_max_input_tokens_for
+
+    return {
+        "ok": True,
+        "market_id": market_id_of(model_id),
+        "params": saved,
+        "effective_max_input_tokens": model_max_input_tokens_for(model_id),
+    }
+
+
 @router.get("/api/admin/clawhub-hot-cache")
 async def admin_clawhub_hot_cache_status(
     user_id: str = Depends(get_current_user_id),
