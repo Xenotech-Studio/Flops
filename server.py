@@ -5911,6 +5911,29 @@ async def cobrowser_windows_list(
     return {"ok": True, "windows": windows}
 
 
+@app.get("/api/cobrowser/executor_windows")
+async def cobrowser_executor_windows(
+    executor_id: str = "",
+    user_id: str = Depends(get_current_user_id),
+):
+    """执行端 → 它名下现存的 window_id 全集（**跨对话**）。执行端 60s 实体对账拉的就是这一份。
+
+    调用方是 FlopsDesktop 主进程（browserView.js 的 fetchExecutorWindowIds），语义是「我手上
+    这些 WebContentsView，meta 还认哪些」——不在返回集合里的实体会被它销毁。因此这条**必须
+    跨对话**：按单个对话查得到的是局部集合，拿去对账会把别的对话的窗口全判成多余。
+
+    路径刻意不挂在 /windows/ 下：那里已经有 ``/windows/{window_id:path}`` 这个 catch-all，
+    再加一段会撞上去（谁先注册谁生效，是个一改顺序就静默失效的坑）。
+    """
+    eid = str(executor_id or "").strip()
+    if not eid:
+        raise HTTPException(status_code=400, detail="executor_id is required")
+    wids = await asyncio.to_thread(
+        cobrowser_store.list_executor_window_ids, redis_client_user, user_id, eid
+    )
+    return {"ok": True, "executor_id": eid, "window_ids": wids}
+
+
 @app.get("/api/cobrowser/windows/{window_id:path}")
 async def cobrowser_window_detail(
     window_id: str,
