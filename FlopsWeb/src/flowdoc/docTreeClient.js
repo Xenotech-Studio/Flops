@@ -142,6 +142,35 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
     throw new Error(data.error || 'Failed to promote subdoc')
   }
 
+  /**
+   * 删除内嵌文档：摘除锚点 meta.subdocs 里的指针 + 删除本体，由服务端一次完成。
+   *
+   * 客户端**不再**自己读锚点、算数组、整份写回——那条老路是 subdoc 丢失的根因：
+   * PUT 对 meta 是 merge，但 subdocs 这个 key 一出现就是整数组替换，本地基准只要旧一拍
+   * （别端、别标签页，或 agent 在服务端直接建了 subdoc），期间新增的就被连带抹掉指针。
+   *
+   * @param {string} itemId 内嵌文档 id
+   * @param {string} [anchorId] 已知锚点 id，交叉校验用；不匹配服务端回 409 且不做任何改动
+   * @returns {Promise<{ anchorId: string, subdocs: unknown[] }>} 服务端回传的最新 subdocs，可直接落 state
+   */
+  async function deleteSubdoc(itemId, anchorId) {
+    const body = anchorId ? JSON.stringify({ anchor_id: String(anchorId) }) : '{}'
+    const res = await fetch(
+      `${baseUrl}/item/${encodeURIComponent(itemId)}/delete-subdoc${qs()}`,
+      getFetchOptions({ method: 'POST', body }),
+    )
+    const data = await res.json()
+    if (data.ok) {
+      purgeFlowdocTxItem(itemId)
+      if (data.anchor_id) purgeFlowdocTxItem(String(data.anchor_id))
+      return {
+        anchorId: String(data.anchor_id || anchorId || ''),
+        subdocs: Array.isArray(data.subdocs) ? data.subdocs : [],
+      }
+    }
+    throw new Error(data.error || 'Failed to delete subdoc')
+  }
+
   async function updateChildrenOrder(itemId, childrenIds) {
     const res = await fetch(`${baseUrl}/item/${itemId}/children-order${qs()}`, getFetchOptions({
       method: 'PUT',
@@ -169,6 +198,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
     updateDocTitle: (docId, title) => updateItem(docId, { name: title }),
     deleteItem,
     promoteSubdocToTree,
+    deleteSubdoc,
     moveItem: (itemId, newParentId) => updateItem(itemId, { parentId: newParentId }),
     updateChildrenOrder,
   }

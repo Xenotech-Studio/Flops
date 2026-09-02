@@ -556,17 +556,13 @@ function CowriterConnectedDocSession({
       if (!window.confirm('确定删除该内嵌文档？内容将不可恢复。')) return;
       try {
         /*
-         * 强制绕开 8s 读缓存：下面要把整个 meta.subdocs 数组覆盖下发（服务端对 meta 是 merge，
-         * 但 subdocs 这个 key 一出现就是整数组替换），基准列表只要旧一拍，期间新增的内嵌文档
-         * （多为 agent 在服务端直接建的 NOTE/EXP）就会被这次写入抹掉指针而永久脱链。
+         * 摘指针 + 删本体都在服务端一次完成：客户端不再读锚点、算数组、整份写回。
+         * 那条老路是 subdoc 丢失的根因——本地基准只要旧一拍（别端、别标签页，或 agent
+         * 在服务端直接建了 NOTE/EXP），期间新增的就会被整数组覆盖抹掉指针而永久脱链。
+         * 顺带也不再经 normalizeSubdocRefs 往返，历史 string 形态 ref 不会被吞掉。
          */
-        treeManager.invalidateItemCache(id);
-        const parent = await treeManager.getItem(id);
-        const meta = { ...(parent.meta || {}) };
-        const subs = normalizeSubdocRefs(meta).filter((x) => x.id !== subdocId);
-        meta.subdocs = subs;
-        await treeManager.updateItem(id, { meta });
-        await treeManager.deleteItem(subdocId);
+        const { subdocs } = await treeManager.deleteSubdoc(subdocId, id);
+        const subs = normalizeSubdocRefs({ subdocs });
         setAnchorSubdocs(subs);
         setSubdocActiveTab((active) => (active === subdocId ? 'main' : active));
         setSubdocNamesById((prev) => {
