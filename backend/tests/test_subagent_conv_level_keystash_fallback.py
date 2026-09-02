@@ -63,10 +63,10 @@ def _cleanup(cid, *handles):
 
 
 def _run_wake(cid, handle):
-    """monkeypatch _maybe_spawn + _persist，捕获唤醒调用与加密即时写调用。"""
+    """monkeypatch _maybe_spawn，捕获唤醒是否被调用 + contextvar 里是否已 set K_conv/K_agent。
+    （即时写已移入 _maybe_spawn 的 path A —— 由下面 test_maybe_spawn_* 专测；此处只验唤醒交接。）"""
     cap = {}
     orig_spawn = server._maybe_spawn_background_run_for_task
-    orig_persist = server._persist_pending_task_events_now
 
     async def fake_spawn(user_id, conversation_id, k_conv_wire=None, k_agent_wire=None, *, reuse_ambient_keys=False):
         cap["called"] = True
@@ -74,18 +74,11 @@ def _run_wake(cid, handle):
         cap["kconv_in_ctx"] = get_active_kconv() is not None
         cap["kagent_in_ctx"] = get_active_kagent() is not None
 
-    def fake_persist(user_id, conversation_id):
-        cap["persist_called"] = True
-        cap["persist_kconv_in_ctx"] = get_active_kconv() is not None  # 即时写必须能看到 K_conv
-        return 1
-
     server._maybe_spawn_background_run_for_task = fake_spawn
-    server._persist_pending_task_events_now = fake_persist
     try:
         asyncio.run(server._wake_spawner_for_subagent(UID, cid, stash_handle=handle))
     finally:
         server._maybe_spawn_background_run_for_task = orig_spawn
-        server._persist_pending_task_events_now = orig_persist
     return cap
 
 
@@ -117,10 +110,8 @@ def test_per_handle_miss_falls_back_to_conv_level():
     try:
         cap = _run_wake(cid, mismatch_handle)
         assert cap.get("called"), "应经 conv 级回退唤醒（不该 SKIP）"
-        assert cap.get("reuse") is True and cap.get("kconv_in_ctx") is True
-        assert cap.get("persist_called"), "命中钥应触发加密即时写"
-        assert cap.get("persist_kconv_in_ctx") is True, "即时写时 K_conv 必须在 contextvar"
-        print("  per-handle MISS → conv 级 HIT → 唤醒+即时写 ✓")
+        assert cap.get("reuse") is True and cap.get("kconv_in_ctx") is True, "应把 conv 级 K_conv set 进 contextvar 后唤醒"
+        print("  per-handle MISS → conv 级 HIT → 唤醒(钥已在场，即时写由 _maybe_spawn 做) ✓")
     finally:
         _cleanup(cid, mismatch_handle)
 
@@ -130,8 +121,7 @@ def test_both_miss_skips():
     cid = _mk_conv(); handle = "none_" + uuid.uuid4().hex
     try:
         cap = _run_wake(cid, handle)
-        assert not cap.get("called"), "无任何钥应 SKIP"
-        assert not cap.get("persist_called")
+        assert not cap.get("called"), "无任何钥应 SKIP（不误发无钥 run）"
         print("  两级 MISS → SKIP 降级 ✓")
     finally:
         _cleanup(cid, handle)
@@ -144,9 +134,8 @@ def test_per_handle_hit_still_works_and_immediate_writes():
     _keystash.put(nk, KCONV, ttl_seconds=300)
     try:
         cap = _run_wake(cid, handle)
-        assert cap.get("called") and cap.get("reuse") is True
-        assert cap.get("persist_called") and cap.get("persist_kconv_in_ctx") is True
-        print("  per-handle HIT → 唤醒 + 加密即时写 ✓")
+        assert cap.get("called") and cap.get("reuse") is True and cap.get("kconv_in_ctx") is True
+        print("  per-handle HIT → 唤醒(遗留键无回归) ✓")
     finally:
         _cleanup(cid, handle)
 
@@ -156,11 +145,70 @@ def test_non_encrypted_direct_wake_no_immediate_write():
     cid = _mk_conv(encrypted=False); handle = "plain_" + uuid.uuid4().hex
     try:
         cap = _run_wake(cid, handle)
-        assert cap.get("called") and cap.get("reuse") is not True
-        assert not cap.get("persist_called"), "非加密走直连唤醒、不即时写"
-        print("  非加密 → 直连唤醒、不即时写 ✓")
+        assert cap.get("called") and cap.get("reuse") is not True, "非加密走直连唤醒（无需钥）"
+        print("  非加密 → 直连唤醒 ✓")
     finally:
         _cleanup(cid, handle)
+
+
+def test_maybe_spawn_writes_then_spawns_not_skip():
+    """回归（XENO-PC 第三层断点）：加密 conv + contextvar 有 K_conv + 队列有 pending →
+    path A 即时写(drain 出队) **之后仍 SPAWN**（chat_stream 被调），而不是被"pending 队列空"门禁 SKIP。
+    此前把即时写放在 _wake 里、提前 drain → _maybe_spawn 门禁误判空 → 完成卡出现但 agent 不被驱动。"""
+    from conversation_system.store import push_pending_task_event, pending_task_events_key
+    cid = _mk_conv(encrypted=True)
+    push_pending_task_event(r, UID, cid, {"kind": "subagent_done", "title": "x", "observed_at": "2026-09-02T22:43:54"})
+    order = []
+    orig_persist = server._persist_pending_task_events_now
+    orig_chat = server.chat_stream
+    orig_meta = server.hybrid_store.load_conversation_meta
+
+    def fake_persist(user_id, conversation_id):
+        order.append("persist")
+        r.delete(pending_task_events_key(user_id, conversation_id))   # 模拟真 drain：原子出队
+        return 1
+
+    async def fake_chat(*a, **k):
+        order.append("spawn")
+
+    server._persist_pending_task_events_now = fake_persist
+    server.chat_stream = fake_chat
+    server.hybrid_store.load_conversation_meta = lambda *a, **k: {"id": cid, "encrypted": True}  # 无 SQLite 源，桩
+    tok = set_active_kconv(KCONV)
+    try:
+        asyncio.run(server._maybe_spawn_background_run_for_task(UID, cid, reuse_ambient_keys=True))
+        assert "persist" in order, "加密+有钥应走 path A 即时写"
+        assert "spawn" in order, "即时写清空队列后仍应 SPAWN 驱动 agent（不被队列空门禁 SKIP）——正是本次回归修复"
+        assert order.index("persist") < order.index("spawn"), "顺序应为 先即时写 后 SPAWN"
+        print("  _maybe_spawn: 过门禁→即时写→仍 SPAWN（第三层断点修复）order=", order)
+    finally:
+        clear_active_kconv(tok)
+        server._persist_pending_task_events_now = orig_persist
+        server.chat_stream = orig_chat
+        server.hybrid_store.load_conversation_meta = orig_meta
+        r.delete(pending_task_events_key(UID, cid)); _cleanup(cid)
+
+
+def test_maybe_spawn_genuinely_empty_still_skips():
+    """控制组：队列真空 → 门禁 SKIP、不 SPAWN（保留原语义，不空跑）。"""
+    cid = _mk_conv(encrypted=True)
+    order = []
+    orig_chat = server.chat_stream
+    orig_meta = server.hybrid_store.load_conversation_meta
+
+    async def fake_chat(*a, **k):
+        order.append("spawn")
+
+    server.chat_stream = fake_chat
+    server.hybrid_store.load_conversation_meta = lambda *a, **k: {"id": cid, "encrypted": True}
+    tok = set_active_kconv(KCONV)
+    try:
+        asyncio.run(server._maybe_spawn_background_run_for_task(UID, cid, reuse_ambient_keys=True))
+        assert "spawn" not in order, "队列真空应 SKIP、不空跑 SPAWN"
+        print("  _maybe_spawn: 队列真空 → SKIP 不空跑 ✓")
+    finally:
+        clear_active_kconv(tok); server.chat_stream = orig_chat
+        server.hybrid_store.load_conversation_meta = orig_meta; _cleanup(cid)
 
 
 if __name__ == "__main__":
@@ -170,6 +218,8 @@ if __name__ == "__main__":
         test_both_miss_skips,
         test_per_handle_hit_still_works_and_immediate_writes,
         test_non_encrypted_direct_wake_no_immediate_write,
+        test_maybe_spawn_writes_then_spawns_not_skip,
+        test_maybe_spawn_genuinely_empty_still_skips,
     ]:
         fn(); print("PASS", fn.__name__)
     print("ALL PASS")

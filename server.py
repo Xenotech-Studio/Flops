@@ -3428,10 +3428,12 @@ def _persist_pending_task_events_now(user_id: str, conversation_id: str) -> int:
     事件已从队列消失 —— 随后 SPAWN 出去的 run 的 ``drain_task_events_at_chat_entry`` 会看到
     空队列、append 不出新消息，物理上不可能二次渲染。无需额外「已写」标记。
 
-    落库用 store.save —— 加密对话现场用 **contextvar 里的 K_conv** 加密 isMeta 内容。两类调用点：
-    ①非加密 idle 唤醒点（无 K_conv 也能写，见调用点 conv.encrypted 门禁）；②加密对话的 subagent
-    唤醒路径（_wake_spawner_for_subagent 里已从 keystash peek 回 K_conv 并 set 进 contextvar 后调本函数），
-    补上加密对话此前缺失的即时写 —— 否则完成卡只在下一个带 K_conv 的 run drain 时才出现（"发消息才蹦"）。
+    落库用 store.save —— 加密对话现场用 **contextvar 里的 K_conv** 加密 isMeta 内容。统一在
+    ``_maybe_spawn_background_run_for_task`` 的 **path A**（在"pending 队列空"门禁**之后**、SPAWN **之前**）
+    调用：非加密恒写；加密对话仅当 contextvar 有 K_conv（keystash 唤醒 peek 回并 set、reuse_ambient）才写，
+    否则跳过留给随后 run 的 drain。**关键次序**：即时写必须在门禁之后——若提前（如曾放在 _wake 里）会先清空
+    队列、门禁误判空而 SKIP、run 不起 → 完成卡出现但 agent 循环没被驱动（XENO-PC 第三层断点）。写完 path A
+    不 return，紧接着照旧 SPAWN 让 agent 去 act。挂起分支另有一处同款即时写（只写不 SPAWN）。
     契约：调用方保证加密对话时 contextvar 已有 K_conv；无 K_conv 的加密写会失败（store.save 抛错），
     由调用方 try 兜住、降级为仍在队列。返回落库的事件数。同步函数，调用方用 ``asyncio.to_thread``
     包一层避免阻塞事件循环（``to_thread`` 会拷贝当前 context → contextvar K_conv 随之带入工作线程）。"""
@@ -3523,17 +3525,25 @@ async def _maybe_spawn_background_run_for_task(
             # 次序反（完成明明早于新消息）。即时写后事件已出队，续起/新消息 run 的 entry-drain 找不到、
             # 不二次渲染。写入位置无碍续起：resume 按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
             # （interrupt_helpers.apply_resume_user_interaction）。
-            # 仅非加密：加密对话此刻通常无 K_conv（背景命令未在 keystash 登记 spawner 钥），无法现场加密落库，
-            # 只能仍延后到持钥的续起 run；见报告的加密缺口说明。
-            if not bool(conv.get("encrypted")):
+            # 非加密恒可写；加密对话仅当 contextvar 有 K_conv（keystash 唤醒已 set）才能现场加密落库，
+            # 否则延后到持钥的续起 run。挂起态只写卡、不 SPAWN（续起由用户确认驱动，不自主起 run）。
+            _sp_enc = bool(conv.get("encrypted"))
+            _sp_kconv = False
+            if _sp_enc:
+                try:
+                    from conversation_system.crypto_context import get_active_kconv
+                    _sp_kconv = get_active_kconv() is not None
+                except Exception:
+                    _sp_kconv = False
+            if (not _sp_enc) or _sp_kconv:
                 try:
                     _sp_n = await asyncio.to_thread(
                         _persist_pending_task_events_now, user_id, conversation_id
                     )
                     if _sp_n:
                         _bg_trigger_log.info(
-                            "WRITE(挂起中即时写) conv=%s events=%s（非加密：消息按序落库，不攒到续起）",
-                            conversation_id, _sp_n,
+                            "WRITE(挂起中即时写%s) conv=%s events=%s（消息按序落库，不攒到续起）",
+                            "·加密" if _sp_enc else "·非加密", conversation_id, _sp_n,
                         )
                 except Exception:
                     log.exception("挂起中即时写失败 conv=%s", conversation_id)
@@ -3582,19 +3592,30 @@ async def _maybe_spawn_background_run_for_task(
         return
 
     # ── A · 入队即写（治本）───────────────────────────────────────────────
-    # idle 唤醒点（已过 active-run / 挂起 / 队列空 三道 SKIP）：非加密对话先把 pending 事件
+    # idle 唤醒点（已过 active-run / 挂起 / 队列空 三道 SKIP，此刻队列**非空**）：先把 pending 事件
     # **立刻**落成消息 + 存库，无论随后的 SPAWN 是否落地成 run。drain 原子出队 → SPAWN 的 run
     # entry-drain 找不到、不会二次渲染（去重靠出队，见 _persist_pending_task_events_now）。
-    # 用户刷新即可见完成卡，不再「发消息才蹦出来」；SPAWN 仍照旧发，负责让 agent 去 act。
-    if not bool(conv.get("encrypted")):
+    # 用户刷新即可见完成卡，不再「发消息才蹦出来」；**SPAWN 仍照旧发（在队列空门禁之后），负责让
+    # agent 去 act** —— 即时写不能提前到门禁之前，否则门禁误判队列空而 SKIP、run 不起、agent 不被驱动。
+    # 加密对话：仅当此刻 contextvar 里有 K_conv（keystash 唤醒已 set、reuse_ambient）才能现场加密落库；
+    # 无钥则跳过即时写、留给随后 run 的 drain（同非加密效果，只是可见性稍晚）。
+    _enc = bool(conv.get("encrypted"))
+    _kconv_in_ctx = False
+    if _enc:
+        try:
+            from conversation_system.crypto_context import get_active_kconv
+            _kconv_in_ctx = get_active_kconv() is not None
+        except Exception:
+            _kconv_in_ctx = False
+    if (not _enc) or _kconv_in_ctx:
         try:
             _pre_n = await asyncio.to_thread(
                 _persist_pending_task_events_now, user_id, conversation_id
             )
             if _pre_n:
                 _bg_trigger_log.info(
-                    "WRITE(入队即写) conv=%s events=%s（idle 非加密：消息已落库、不依赖 run 落地）",
-                    conversation_id, _pre_n,
+                    "WRITE(入队即写%s) conv=%s events=%s（消息已落库；随后仍 SPAWN 驱动 agent）",
+                    "·加密 keystash-K_conv" if _enc else "·非加密", conversation_id, _pre_n,
                 )
         except Exception:
             log.exception("入队即写失败 conv=%s", conversation_id)
@@ -4416,24 +4437,10 @@ async def _wake_spawner_for_subagent(
             _kct = set_active_kconv(_kc)
         if _ka:
             _kat = set_active_kagent(_ka)
-        # 加密对话即时写（治本 ba1b842 的加密版）：既然此刻 keystash 里有 K_conv 且已 set 进 contextvar，
-        # 就**立刻**把 pending 的 subagent_done 落成消息（_persist 走 store.save，用 contextvar 的 K_conv 现场
-        # 加密）。不再只依赖随后 spawn 的 run 落地——"SELF-CHECK 自调用未落地 pending_left=1" 是常态，那时
-        # 事件会一直攒在队列里等用户发消息（正是本 bug）。即时写后事件已原子出队，spawn 的 run entry-drain
-        # 找不到、不二次渲染。K_conv 缺失（上面已 SKIP 返回）时自然走不到这里 → 优雅降级不写。
-        if spawner_encrypted and _kc:
-            try:
-                _wrote = await asyncio.to_thread(
-                    _persist_pending_task_events_now, user_id, spawner_conversation_id
-                )
-                if _wrote:
-                    _bg_trigger_log.info(
-                        "WRITE(加密即时写 keystash-K_conv) spawner=%s events=%s（完成卡即时可见，不等 run 落地）",
-                        spawner_conversation_id, _wrote,
-                    )
-            except Exception:
-                log.exception("[subagent] 加密即时写失败 spawner=%s", spawner_conversation_id)
-                _bg_trigger_log.exception("WRITE-FAIL(加密即时写) spawner=%s", spawner_conversation_id)
+        # 加密即时写 + 唤醒都交给 _maybe_spawn_background_run_for_task：此刻 K_conv/K_agent 已 set 进
+        # contextvar，reuse_ambient_keys=True 让它复用。**即时写在其内部的 path A 做**（在"队列空"门禁
+        # 之后、SPAWN 之前）——不能在这里提前 drain，否则 _maybe_spawn 的队列空门禁会误判空而 SKIP、
+        # 不再 SPAWN run → 完成卡出现了但 agent 循环没被驱动（正是 XENO-PC 实测的第三层断点）。
         await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id, reuse_ambient_keys=True)
         log.info(
             "[subagent] 用寄存密钥唤醒 spawner=%s (conv_enc=%s agent_enc=%s)",
