@@ -289,7 +289,72 @@ def materialize_image_urls_as_base64_for_model(messages, model_id):
     return out
 
 
-__all__ = ["balance_tool_calls_for_wire", "strip_image_url_parts_for_nonvision_model", "materialize_image_urls_as_base64_for_model"]
+# 「只允许开头单条 system」的本地 Ollama 模型（qwen3.8 等，GGUF 内嵌 Jinja chat_template 里有硬
+# `raise_exception('System message must be at the beginning.')`；老 qwen3.5 走 Ollama 内置 Go 渲染器
+# 故不报）。按 market_id 剥 owner 后判定，与 _model_requires_base64_image 同口径。
+_FLOPS_LOCAL_MARKET_PREFIXES = ("flops/", "flopslocal/")
+
+
+def _model_is_flops_local(model_id) -> bool:
+    market = market_id_of((model_id or "").strip())
+    return market.startswith(_FLOPS_LOCAL_MARKET_PREFIXES)
+
+
+def _system_content_to_user_text(content: Any) -> str:
+    """system.content → 纯文本（str 原样；list 取 text block 拼接；其余 str()）。转 user 消息用。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+        return "\n".join(parts)
+    return str(content)
+
+
+def convert_nonfirst_system_to_user_for_local_models(messages, model_id):
+    """本地严格模板模型（flops/ 资源节点 Ollama）：**保留开头单条 system**（角色设定 prompt），
+    把其余所有 system 消息**转成 user 消息**（内容原样——Flops 的 metadata system 本就是
+    "Message metadata (not user speech): ..." 这种 user 可读形态）。
+
+    与 gateway 的 `_collapse_system_messages_for_ollama`（归并进后续消息）互补：转换更彻底——
+    转换后除首条外**没有任何 system**，任何严格度的 chat_template 都不会命中 system-position
+    的硬 raise。转换产生的连续 user 消息 Ollama/Qwen 模板照收（实测 200）。
+
+    门控：market_id（剥 owner）落在 flops/ | flopslocal/ 才转，其它模型（云端，容忍多/中段 system）
+    零拷贝原样返回。与 strip_image/materialize 同款：快扫→决定拷→只改需要改的。
+    keep_idx=0 仅当首条就是 system 时成立（Flops 规范首条恒为 system prompt）；无 leading system
+    时 keep_idx=-1 → 全部 system 转 user（0 条 system，对严格模板同样安全）。"""
+    if not _model_is_flops_local(model_id) or not isinstance(messages, list) or not messages:
+        return messages
+    keep_idx = 0 if (isinstance(messages[0], dict) and messages[0].get("role") == "system") else -1
+    need = any(
+        i != keep_idx and isinstance(m, dict) and m.get("role") == "system"
+        for i, m in enumerate(messages)
+    )
+    if not need:
+        return messages
+    out: List[Any] = []
+    for i, m in enumerate(messages):
+        if i != keep_idx and isinstance(m, dict) and m.get("role") == "system":
+            nm = dict(m)
+            nm["role"] = "user"
+            nm["content"] = _system_content_to_user_text(m.get("content"))
+            out.append(nm)
+        else:
+            out.append(m)
+    return out
+
+
+__all__ = [
+    "balance_tool_calls_for_wire",
+    "strip_image_url_parts_for_nonvision_model",
+    "materialize_image_urls_as_base64_for_model",
+    "convert_nonfirst_system_to_user_for_local_models",
+]
 
 
 # read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，

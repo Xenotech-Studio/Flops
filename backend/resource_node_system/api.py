@@ -95,6 +95,78 @@ def _admin_runtime_params_for_body(body: Dict[str, Any]) -> Dict[str, Any]:
         return normalize_runtime_params({})
 
 
+def _content_to_text_for_merge(content: Any) -> str:
+    """把消息 content 抽成纯文本（str 原样；list 取其中 text block 拼接；其余 str()）。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+        return "\n".join(parts)
+    return str(content)
+
+
+def _prepend_text_to_message(msg: Dict[str, Any], text: str) -> Dict[str, Any]:
+    """把 text 前置进 msg.content：list content 插一段 text block（保留图片等其它块），
+    str content 拼在前面。返回浅拷贝，不改原对象。"""
+    if not text:
+        return msg
+    out = dict(msg)
+    c = out.get("content")
+    if isinstance(c, list):
+        out["content"] = [{"type": "text", "text": text}] + list(c)
+    elif isinstance(c, str):
+        out["content"] = text + "\n\n" + c
+    elif c is None:
+        out["content"] = text
+    else:
+        out["content"] = text + "\n\n" + str(c)
+    return out
+
+
+def _collapse_system_messages_for_ollama(messages: Any) -> Any:
+    """Ollama/qwen 新模板（qwen3.8 等）要求 system 只能有一条且在开头，出现第二条 system
+    （无论紧跟在前还是夹在对话中间）都会直接报 "system message must be at the beginning"。
+    而 Flops 规范会给每条 user 前置一条 metadata system（见 compress.expand_canonical_to_llm_messages），
+    多轮对话后必然出现非首 system → 被这类模板拒收（历史 qwen3.5 模板宽松故没暴露）。
+
+    这里把**首条之外**的所有 system 合并进其后紧邻的非 system 消息（文本前置；多模态 list
+    content 则插一段 text block，保留图片），保证最终至多一条 system 且在 index 0。信息不丢，
+    仅位置归并。只作用于 Ollama 代理路径；云模型（OpenAI/Anthropic 等，容忍多/中段 system）不经此处。"""
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages
+    sys_idx = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "system"]
+    if not sys_idx or sys_idx == [0]:
+        return messages  # 已满足：0 条或仅首条 system
+    out: List[Any] = []
+    pending: List[str] = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "system":
+            if not out:
+                out.append(m)  # 首条 system 保留为唯一 leading system
+            else:
+                t = _content_to_text_for_merge(m.get("content"))
+                if t:
+                    pending.append(t)
+            continue
+        if pending and isinstance(m, dict):
+            m = _prepend_text_to_message(m, "\n\n".join(pending))
+            pending = []
+        out.append(m)
+    if pending:
+        # 尾部还剩未并入的 system（其后没有非 system 消息）：并回首条 system；无首 system 则新起一条
+        if out and isinstance(out[0], dict) and out[0].get("role") == "system":
+            base = _content_to_text_for_merge(out[0].get("content"))
+            out[0] = {**out[0], "content": (base + "\n\n" + "\n\n".join(pending)).strip()}
+        else:
+            out.insert(0, {"role": "system", "content": "\n\n".join(pending)})
+    return out
+
+
 def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     """
     Flops 主对话 chat_v2 经 LiteLLM 流式调用时通常带 tools/tool_choice；
@@ -119,6 +191,20 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     if not isinstance(body, dict):
         return body
     out = dict(body)
+
+    # --- system 消息归一（放在最前：所有 early return 分支都已生效）---
+    # qwen3.8 等新模板只认「单条、开头」的 system；Flops 多轮会产生多条/中段 system → 归并。
+    _msgs = out.get("messages")
+    if isinstance(_msgs, list):
+        _collapsed = _collapse_system_messages_for_ollama(_msgs)
+        if _collapsed is not _msgs:
+            out["messages"] = _collapsed
+            logger.info(
+                "[resource-node-llm] 归并非首 system 消息以适配 Ollama 模板（%d→%d 条 system）model=%s",
+                sum(1 for m in _msgs if isinstance(m, dict) and m.get("role") == "system"),
+                sum(1 for m in _collapsed if isinstance(m, dict) and m.get("role") == "system"),
+                out.get("model"),
+            )
 
     # --- Admin 参数表注入（放在最前，所有 early return 之后的分支都能看到）---
     admin_params = _admin_runtime_params_for_body(out)
@@ -416,18 +502,59 @@ async def llm_v1_chat_completions(request: Request) -> Any:
     timeout_sec = float(os.getenv("FLOPS_RESOURCE_NODE_PROXY_TIMEOUT_SEC", "300"))
 
     if want_stream:
+        # 错误必须一路传到用户 UI，绝不能"裸断连吞掉根因"（Ollama 报错藏在节点面板、上层看不到，
+        # 曾害我们几天定位不到 system-position 这类错）。做法分两种时机：
+        #   ① 首包之前的错误（no node / 节点即时错误如 system 位置、上下文超限）——peek 到 generator
+        #      抛的 HTTPException 后，返回**正规非-200 JSON**（OpenAI error 形态）。litellm/openai SDK
+        #      对 stream=True 的非-200 会抛带原始 message 的状态异常（干净、不触发 mid-stream fallback）。
+        #   ② 已发首包后的中途错误——HTTP 状态已定，改发 **OpenAI 兼容 error chunk**（data: {"error":{...}}），
+        #      litellm 迭代到它会抛带原始 message 的异常。二者都保证 message 抵达 flops_runner → UI。
+        def _openai_error_body(status_code: int, detail: Any) -> Dict[str, Any]:
+            if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
+                return {"error": detail["error"]}
+            if isinstance(detail, dict) and ("message" in detail):
+                return {"error": {"message": detail.get("message"), "type": detail.get("type") or "api_error", "code": detail.get("code")}}
+            return {"error": {"message": str(detail), "type": "api_error", "code": status_code}}
+
+        _agen = iter_chat_completion_sse_via_resource_node(
+            method="POST",
+            url_path="/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            body=forward_body,
+            timeout_sec=timeout_sec,
+            route_by_ollama_model=route_by,
+            route_node_id=route_node,
+        )
+        # ① peek 首个事件
+        _first_chunk: Optional[bytes] = None
+        try:
+            _first_chunk = await _agen.__anext__()
+        except StopAsyncIteration:
+            _first_chunk = None
+        except HTTPException as _he:
+            await _agen.aclose()
+            _body = _openai_error_body(_he.status_code, _he.detail)
+            logger.warning(
+                "[resource-node-llm] 首包前上游错误 → 返回 %s + OpenAI error body: %s",
+                _he.status_code, str(_body.get("error", {}).get("message"))[:160],
+            )
+            return JSONResponse(status_code=_he.status_code, content=_body)
 
         async def _sse_gen():
-            async for chunk in iter_chat_completion_sse_via_resource_node(
-                method="POST",
-                url_path="/v1/chat/completions",
-                headers={"Content-Type": "application/json"},
-                body=forward_body,
-                timeout_sec=timeout_sec,
-                route_by_ollama_model=route_by,
-                route_node_id=route_node,
-            ):
-                yield chunk
+            if _first_chunk is not None:
+                yield _first_chunk
+            try:
+                async for chunk in _agen:
+                    yield chunk
+            except HTTPException as _he2:
+                # ② 首包后中途错误：状态已定，转 SSE error chunk（litellm 会据此抛出带 message 的异常）
+                _body = _openai_error_body(_he2.status_code, _he2.detail)
+                logger.warning(
+                    "[resource-node-llm] 流中途上游错误 → 转 SSE error chunk: %s",
+                    str(_body.get("error", {}).get("message"))[:160],
+                )
+                yield b"data: " + json.dumps(_body, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                yield b"data: [DONE]\n\n"
 
         return StreamingResponse(
             _sse_gen(),
