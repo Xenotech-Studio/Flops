@@ -53,9 +53,16 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
     """
     深拷贝 messages，将助理消息中的推理字段整理为**单一** wire 键，避免多别名并发导致下游歧义。
 
-    同时清理 assistant 消息里非法的 ``tool_calls`` 值（``None`` 或空数组）——
-    DeepSeek 等供应商强校验 ``messages[i].tool_calls`` 必须非空，历史打断残留 /
-    旧格式消息里的 ``tool_calls: null`` / ``tool_calls: []`` 会被 400 拒绝。
+    同时清理 assistant 消息里**任何非法**的 ``tool_calls`` 值——DeepSeek 等供应商
+    强校验 ``messages[i].tool_calls`` 必须是「非空的 tool_call 对象数组」。以下几类历史
+    损伤都会被 400 拒绝，一律移除该键（等价于「本轮无工具调用」）：
+      - ``tool_calls: null`` / ``tool_calls: []``（历史打断残留 / 旧格式消息）；
+      - ``tool_calls`` 是**非列表**值——典型来源：某条消息的 ``tool_calls_ciphertext``
+        用当前 K_conv 解不开（跨密钥/外来消息，AesGcmError），
+        ``decrypt_message_for_use`` 会把 tool_calls 替换成 sentinel **字符串**
+        ``"[encrypted tool_calls — decrypt failed: ...]"``。该字符串非列表，下游
+        litellm/供应商按空数组处理 → ``tool_calls: empty array`` 400（曾整条对话卡死）；
+      - 列表里混入非 dict 元素（不是合法 tool_call 对象）。
     只作用于发往模型的 wire 副本，不动 canonical 存储。
 
     使用场景：在构造最终 ``litellm.acompletion(..., messages=...)`` 之前调用一次。
@@ -70,9 +77,16 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
             m.pop(k, None)
         if text:
             m[wire_key] = text
-        # 清理非法 tool_calls：None 或空 list 直接移除该键（等价于「本轮无工具调用」）。
-        # 真实工具调用的 tool_calls 必然是非空 list，不受影响。
-        _tc = m.get("tool_calls")
-        if "tool_calls" in m and (_tc is None or (isinstance(_tc, list) and not _tc)):
-            m.pop("tool_calls", None)
+        # 清理非法 tool_calls：只有「非空、且每个元素都是 dict 的 list」才是合法工具调用，
+        # 其余一切形态（None / [] / 字符串 sentinel / 混入非 dict 元素）一律移除该键
+        # （等价于「本轮无工具调用」）。真实工具调用的 tool_calls 必是非空 dict list，不受影响。
+        if "tool_calls" in m:
+            _tc = m.get("tool_calls")
+            _tc_valid = (
+                isinstance(_tc, list)
+                and len(_tc) > 0
+                and all(isinstance(_t, dict) for _t in _tc)
+            )
+            if not _tc_valid:
+                m.pop("tool_calls", None)
     return out
