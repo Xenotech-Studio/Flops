@@ -242,6 +242,7 @@ from tools.flowtask.tools import (
 from tools.github import credentials as github_credentials
 from tools.github.client import ensure_valid_token as _github_ensure_valid_token
 from tools.github.tools import (
+    github_api_handler,
     github_issue_handler,
     github_pr_handler,
     github_release_handler,
@@ -7840,12 +7841,17 @@ async def _u_github_release(arguments, ctx):
     return await _github_dispatch(github_release_handler, arguments, ctx)
 
 
+async def _u_github_api(arguments, ctx):
+    return await _github_dispatch(github_api_handler, arguments, ctx)
+
+
 for _dom, _name, _adapter in [
     ("/tools/github", "github_repo", _u_github_repo),
     ("/tools/github", "github_issue", _u_github_issue),
     ("/tools/github", "github_pr", _u_github_pr),
     ("/tools/github", "github_ssh_key", _u_github_ssh_key),
     ("/tools/github", "github_release", _u_github_release),
+    ("/tools/github", "github_api", _u_github_api),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 

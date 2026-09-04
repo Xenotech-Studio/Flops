@@ -23,6 +23,7 @@ PACKAGES = [
 - `github_pr`：`list` / `get` / `files` / `checks`（读）+ `create` / `comment` / `merge` / `close` / `reopen` / `approve_workflow_run`（写）。`files` 看每个文件的改动 diff（patch 按文件截断，适合初步 review 外部 PR）；`get` 含 `mergeable` / `mergeable_state` / `draft`（区分 blocked/unstable/dirty/草稿）；`checks` 解析 PR head SHA 看 CI check-runs 的 status/conclusion 与失败 `details_url`，并附该 SHA 的 `workflow_runs`（含 `run_id` 与 waiting/action_required 状态）；`approve_workflow_run` 放行首贡献者待批的 workflow（`POST /actions/runs/{run_id}/approve`，run_id 从 `checks` 的 workflow_runs 取）。
 - `github_ssh_key`：`list`（读）+ `add` / `delete`（写）。管理**账号级** SSH 公钥（影响该账号所有仓库的 SSH 访问）；`add` 传 `title`+`key`（公钥内容），`delete` 传 `id`。
 - `github_release`：`list` / `get`（读）+ `create` / `edit` / `delete` / `upload_asset`（写）。`create` 传 `tag_name`（必填，可选 target_commitish/name/body/draft/prerelease）；`upload_asset` 从**公网 https 直链**（如 COS `*.myqcloud.com`）拉文件挂到 release，传 `id`+`source_url`+`filename`（可选 content_type）。
+- `github_api`（**通用透传，补充非替代**）：直打 api.github.com 的任意 REST 端点，用于上面精选工具**未覆盖**的长尾端点（如 labels / milestones / requested_reviewers / actions rerun 等）。`method`+`path`（以 `/` 开头的相对路径）+ 可选 `query`/`body`。GET/HEAD 只读直接执行；POST/PUT/PATCH/DELETE 为写操作，需 `confirm=true`。少数破坏面过大的操作（删整仓 / 删组织成员 / /user 破坏性）即使确认也会被拒。**能用精选工具就别用它**——精选工具有 typed 参数、定制输出与工作流提示。
 
 **发 Release 的典型流程**：`github_release create`（给 tag_name/name/body）→ 需要挂产物（如 conformance zip）时先把文件传到公网直链，再 `github_release upload_asset`（传该 release 的 id + source_url + filename）。
 
@@ -38,7 +39,7 @@ PACKAGES = [
 **权限**：仓库/release 的读写已由现有 OAuth 授权（含 repo scope，即 contents write）覆盖，**无需用户重新授权**；只有个别账号级操作（如加公钥）走 `github_ssh_key`。
 
 **写操作红线（务必遵守）**
-- 任何**写操作**（create / comment / close / reopen / merge / approve_workflow_run / create_repo / delete_branch / add / delete / edit / upload_asset）都需**用户明确确认**：
+- 任何**写操作**（create / comment / close / reopen / merge / approve_workflow_run / create_repo / delete_branch / add / delete / edit / upload_asset，以及 `github_api` 的 POST/PUT/PATCH/DELETE）都需**用户明确确认**：
   1. 先用 `ask_user_question` 把将执行的动作讲清楚（哪个仓库/组织、什么动作、目标是谁）；
   2. 用户明确同意后，再以相同参数**加上 `confirm=true`** 重新调用该写工具。
 - 未带 `confirm=true` 时工具会拒绝并返回 needs_confirmation——这是设计如此，别绕过、别自作主张补 confirm=true。
