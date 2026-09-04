@@ -5,6 +5,7 @@
 - ``github_pr``：PR 读 + 写（list/get + create/comment/merge）
 - ``github_ssh_key``：账号级 SSH 公钥管理（list + add/delete）——账号级资产，比仓库操作更敏感
 - ``github_release``：Release 读 + 写（list/get + create/edit/delete/upload_asset）
+- ``github_api``：通用 REST 透传（补充非替代；GET/HEAD 直放，写方法 confirm 门禁，锁 api.github.com）
 
 写动作（create/comment/close/reopen/merge/create_repo/add/delete/edit/upload_asset）**硬门禁**：须显式
 ``confirm=true`` 才执行；否则回 needs_confirmation，引导 agent 先经 ask_user_question 取得
@@ -15,7 +16,9 @@ handler 不接触 user_id，严格 per-user 由适配器保证。
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any, Dict, Optional, Tuple
 
 from common.output_truncate import truncate_tool_output
@@ -754,15 +757,106 @@ TOOL_GITHUB_RELEASE = {
 }
 
 
+# ── github_api（通用透传：补充精选工具，兜底长尾端点）─────────────────────
+_API_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
+_API_READ_METHODS = {"GET", "HEAD"}
+
+# 极小硬黑名单（即便 confirm 也拒）：删整仓 / 删组织成员 / /user 破坏性操作。
+# 这些破坏面过大或属账号级，不该走一行通用透传；要做请用对应精选工具或另行评估。
+_API_BLOCKLIST = [
+    (r"^/repos/[^/]+/[^/]+/?$", {"DELETE"}, "删除整个仓库"),
+    (r"^/orgs/[^/]+/(members|memberships)/[^/]+/?$", {"DELETE"}, "移除组织成员"),
+    (r"^/user(/|$)", {"DELETE"}, "/user 账号级破坏性操作"),
+]
+
+
+def _api_blocked(method: str, path: str) -> Optional[str]:
+    for pat, methods, reason in _API_BLOCKLIST:
+        if method in methods and re.match(pat, path):
+            return reason
+    return None
+
+
+async def github_api_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[str, Any]:
+    """通用 GitHub REST 透传。GET/HEAD 直放；写方法走 confirm 门禁；锁 api.github.com。"""
+    method = str(args.get("method") or "GET").strip().upper()
+    if method not in _API_METHODS:
+        return _err(f"method 必须是 {sorted(_API_METHODS)} 之一")
+
+    path = str(args.get("path") or "").strip()
+    # 锁定 host：只接受以 / 开头的 api.github.com 相对路径，拒绝 scheme/host 与路径穿越
+    if not path.startswith("/") or path.startswith("//"):
+        return _err("path 必须是以 / 开头的 api.github.com 相对路径（不接受完整 URL / //）")
+    if "://" in path or ".." in path:
+        return _err("path 不得包含 scheme（http(s)://）或 .. 路径穿越")
+    if any(ord(c) < 0x20 for c in path):
+        return _err("path 含非法控制字符")
+
+    query = args.get("query") if isinstance(args.get("query"), dict) else None
+    body = args.get("body") if isinstance(args.get("body"), dict) else None
+
+    # 硬黑名单（早于 confirm、早于任何网络调用）
+    blocked = _api_blocked(method, path.split("?", 1)[0])
+    if blocked:
+        return _err(f"拒绝该操作（{blocked}）：破坏面过大，请用对应精选工具或另行评估，不走通用透传。")
+
+    # 写方法：confirm 门禁（早于任何网络调用），确认文案回显 method + path + body 摘要
+    if method not in _API_READ_METHODS:
+        if args.get("confirm") is not True:
+            body_summary = ""
+            if body is not None:
+                try:
+                    body_summary = " body=" + json.dumps(body, ensure_ascii=False)[:200]
+                except (TypeError, ValueError):
+                    body_summary = " body=(不可序列化)"
+            return _needs_confirmation("github_api", method, f"{method} {path}{body_summary}")
+
+    resp = await github_request(token, method, path, params=query, json_body=body)
+    if (e := _from_resp(resp)):
+        return e
+    return _ok({"status": resp.get("status"), "data": resp.get("data")})
+
+
+TOOL_GITHUB_API = {
+    "type": "function",
+    "function": {
+        "name": "github_api",
+        "description": (
+            "GitHub REST 通用透传（**补充、非替代**：能用 github_repo/issue/pr/release/ssh_key "
+            "等精选工具就优先用它们——有 typed 参数、定制输出与工作流提示；本工具仅用于精选工具"
+            "未覆盖的长尾端点）。锁定 api.github.com。GET/HEAD 只读直接执行；POST/PUT/PATCH/DELETE "
+            "为写操作，**必须先经用户确认**（先 ask_user_question 说明，再带 confirm=true）。"
+            "少数破坏面过大的操作（删整仓 / 删组织成员 / /user 破坏性）即使确认也会被拒。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "method": {"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                           "description": "HTTP 方法，默认 GET"},
+                "path": {"type": "string",
+                         "description": "api.github.com 相对路径，以 / 开头（如 /repos/OWNER/REPO/labels）；不要传完整 URL"},
+                "query": {"type": "object", "description": "查询参数对象（可选，映射为 querystring）"},
+                "body": {"type": "object", "description": "请求体 JSON 对象（写方法用，可选）"},
+                "confirm": {"type": "boolean",
+                            "description": "写方法（POST/PUT/PATCH/DELETE）确认位。用户明确同意后才传 true；缺省视为未确认。"},
+            },
+            "required": ["method", "path"],
+        },
+    },
+}
+
+
 __all__ = [
     "github_repo_handler",
     "github_issue_handler",
     "github_pr_handler",
     "github_ssh_key_handler",
     "github_release_handler",
+    "github_api_handler",
     "TOOL_GITHUB_REPO",
     "TOOL_GITHUB_ISSUE",
     "TOOL_GITHUB_PR",
     "TOOL_GITHUB_SSH_KEY",
     "TOOL_GITHUB_RELEASE",
+    "TOOL_GITHUB_API",
 ]
