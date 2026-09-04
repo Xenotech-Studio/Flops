@@ -68,10 +68,12 @@ from tools.flowtask.tools import (
 from tools.github.tools import (
     TOOL_GITHUB_ISSUE,
     TOOL_GITHUB_PR,
+    TOOL_GITHUB_RELEASE,
     TOOL_GITHUB_REPO,
     TOOL_GITHUB_SSH_KEY,
     github_issue_handler,
     github_pr_handler,
+    github_release_handler,
     github_repo_handler,
     github_ssh_key_handler,
 )
@@ -551,6 +553,7 @@ def init_tool_registry():
     register_tool("/tools/github", "github_issue", TOOL_GITHUB_ISSUE, github_issue_handler)
     register_tool("/tools/github", "github_pr", TOOL_GITHUB_PR, github_pr_handler)
     register_tool("/tools/github", "github_ssh_key", TOOL_GITHUB_SSH_KEY, github_ssh_key_handler)
+    register_tool("/tools/github", "github_release", TOOL_GITHUB_RELEASE, github_release_handler)
 
     # 临时流式测试工具（需打开「开发/测试工具包」/tools/dev）
     register_tool("/tools/dev", "typer_test", TOOL_TYPER_TEST, typer_test_handler)

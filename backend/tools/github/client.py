@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Dict, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -23,6 +24,8 @@ install_redaction_filter()
 GITHUB_API_BASE = "https://api.github.com"
 _API_VERSION = "2022-11-28"
 _TIMEOUT = 20.0
+_UPLOAD_TIMEOUT = 180.0  # 拉取 + 上传大附件留足时间
+_ASSET_MAX_BYTES = 300 * 1024 * 1024  # release 资产上限 300MB，防 OOM（超限明确报错）
 
 
 def _proxy() -> Optional[str]:
@@ -190,4 +193,69 @@ async def ensure_valid_token(user_id: str) -> Dict[str, Any]:
     return {"ok": True, "token": RedactedToken(res["access_token"]), "error": None}
 
 
-__all__ = ["github_request", "verify_token", "ensure_valid_token", "GITHUB_API_BASE"]
+async def download_and_upload_release_asset(
+    token: RedactedToken,
+    upload_url: str,
+    *,
+    source_url: str,
+    filename: str,
+    content_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """从公网 https 直链拉文件，再上传到 release 的 upload_url。统一返回结构。
+
+    - source_url 必须是 https（如 COS ``*.myqcloud.com`` 直链）；下载走**直连**（trust_env=False,
+      proxy=None）——COS/腾讯云本机直连（见 sibling-integrations 铁律）。
+    - 上传到 ``uploads.github.com`` 走与 API 同一代理决策（默认直连）。
+    - 有大小上限（_ASSET_MAX_BYTES），超限明确报错，避免把超大文件读进内存。
+    - token 只进 Authorization 头，绝不日志。
+    """
+    if not isinstance(token, RedactedToken) or not token:
+        return {"ok": False, "error": "未配置 GitHub token"}
+    if not str(source_url).lower().startswith("https://"):
+        return {"ok": False, "error": "source_url 必须是 https 直链"}
+    fname = (filename or "").strip()
+    if not fname:
+        return {"ok": False, "error": "filename 不能为空"}
+
+    # 1) 拉取源文件（公网直链，直连）
+    try:
+        async with httpx.AsyncClient(trust_env=False, proxy=None) as dl:
+            r = await dl.get(source_url, timeout=_UPLOAD_TIMEOUT, follow_redirects=True)
+    except httpx.HTTPError as e:
+        return {"ok": False, "error": f"下载源文件失败：{redact_secrets(e)}"}
+    if r.status_code >= 400:
+        return {"ok": False, "error": f"下载源文件失败（HTTP {r.status_code}）"}
+    content = r.content
+    if len(content) > _ASSET_MAX_BYTES:
+        return {"ok": False, "error": f"资源过大（>{_ASSET_MAX_BYTES // 1024 // 1024}MB），暂不支持上传"}
+    ct = (content_type or "").strip() or r.headers.get("Content-Type") or "application/octet-stream"
+
+    # 2) 组 upload URL：去掉模板 ``{?name,label}`` 后缀，附 name=filename
+    base = str(upload_url).split("{", 1)[0]
+    up_url = f"{base}?name={quote(fname)}"
+    headers = {**_headers(token), "Content-Type": ct}
+
+    # 3) 上传二进制
+    try:
+        async with httpx.AsyncClient(trust_env=False, proxy=_proxy()) as client:
+            resp = await client.post(up_url, content=content, headers=headers, timeout=_UPLOAD_TIMEOUT)
+    except httpx.HTTPError as e:
+        return {"ok": False, "error": f"上传失败：{redact_secrets(e)}"}
+
+    try:
+        data = resp.json() if resp.content else None
+    except ValueError:
+        data = None
+    if resp.status_code >= 400:
+        msg = data.get("message") if isinstance(data, dict) else ""
+        return {"ok": False, "status": resp.status_code, "error": redact_secrets(msg or f"上传返回 {resp.status_code}")}
+    return {"ok": True, "status": resp.status_code, "data": data}
+
+
+__all__ = [
+    "github_request",
+    "verify_token",
+    "ensure_valid_token",
+    "download_and_upload_release_asset",
+    "GITHUB_API_BASE",
+]
