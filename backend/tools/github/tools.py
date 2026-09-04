@@ -28,6 +28,9 @@ install_redaction_filter()
 
 _WRITE_ACTIONS = {"create", "comment", "close", "reopen", "merge"}
 
+# PR files diff：每个文件的 patch 最多保留前 N 行（初步 review 够用，防上下文爆炸）
+_PR_FILE_PATCH_MAX_LINES = 60
+
 
 # ── 小工具 ──────────────────────────────────────────────────────────────
 def _split_repo(repo: object) -> Optional[Tuple[str, str]]:
@@ -180,6 +183,29 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
             "default_branch": d.get("default_branch"),
         })
 
+    # ── 写动作：删分支（confirm 硬门禁；拒删默认分支）──
+    if action == "delete_branch":
+        rp = _split_repo(args.get("repo"))
+        if not rp:
+            return _err("repo 需为 'owner/name' 形式")
+        owner, name = rp
+        branch = str(args.get("branch") or "").strip().lstrip("/")
+        if not branch:
+            return _err("delete_branch 需要 branch")
+        if args.get("confirm") is not True:
+            return _needs_confirmation("github_repo", "delete_branch", f"{owner}/{name} 分支 {branch}")
+        # 先查默认分支，拒绝删除（不可逆的破坏面更大）
+        info = await github_request(token, "GET", f"/repos/{owner}/{name}")
+        if (e := _from_resp(info)):
+            return e
+        default_branch = (info.get("data") or {}).get("default_branch")
+        if branch == default_branch:
+            return _err(f"拒绝删除默认分支 {branch}（这是仓库默认分支，删除会破坏仓库）")
+        resp = await github_request(token, "DELETE", f"/repos/{owner}/{name}/git/refs/heads/{branch}")
+        if (e := _from_resp(resp)):
+            return e
+        return _ok({"deleted_branch": branch, "repo": f"{owner}/{name}"})
+
     return _err(f"github_repo 未知 action: {action}")
 
 
@@ -281,7 +307,50 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
         return _ok({"pull": {"number": d.get("number"), "title": d.get("title"), "state": d.get("state"),
                              "body": d.get("body"), "head": (d.get("head") or {}).get("ref"),
                              "base": (d.get("base") or {}).get("ref"), "merged": d.get("merged"),
-                             "mergeable": d.get("mergeable"), "html_url": d.get("html_url")}})
+                             "mergeable": d.get("mergeable"), "mergeable_state": d.get("mergeable_state"),
+                             "draft": d.get("draft"), "html_url": d.get("html_url")}})
+
+    if action == "files":
+        num = args.get("number")
+        if num is None:
+            return _err("files 需要 number")
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/pulls/{int(num)}/files",
+                                    params={"per_page": min(int(args.get("per_page") or 100), 100)})
+        if (e := _from_resp(resp)):
+            return e
+        files = []
+        for f in (resp.get("data") or []):
+            if not isinstance(f, dict):
+                continue
+            patch = f.get("patch") or ""
+            if patch:
+                lines = patch.split("\n")
+                if len(lines) > _PR_FILE_PATCH_MAX_LINES:
+                    patch = "\n".join(lines[:_PR_FILE_PATCH_MAX_LINES]) + f"\n… (patch 截断，共 {len(lines)} 行)"
+            files.append({"filename": f.get("filename"), "status": f.get("status"),
+                          "additions": f.get("additions"), "deletions": f.get("deletions"),
+                          "patch": patch})
+        return _ok({"files": files, "count": len(files)})
+
+    if action == "checks":
+        num = args.get("number")
+        if num is None:
+            return _err("checks 需要 number")
+        pr = await github_request(token, "GET", f"/repos/{owner}/{name}/pulls/{int(num)}")
+        if (e := _from_resp(pr)):
+            return e
+        sha = ((pr.get("data") or {}).get("head") or {}).get("sha")
+        if not sha:
+            return _err("无法解析 PR head SHA")
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/commits/{sha}/check-runs",
+                                    params={"per_page": 100})
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data") or {}
+        runs = [{"name": r.get("name"), "status": r.get("status"), "conclusion": r.get("conclusion"),
+                 "details_url": r.get("details_url")}
+                for r in (d.get("check_runs") or []) if isinstance(r, dict)]
+        return _ok({"sha": sha, "total_count": d.get("total_count"), "check_runs": runs})
 
     if action in _WRITE_ACTIONS:
         if args.get("confirm") is not True:
@@ -324,6 +393,14 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                 return e
             d = resp.get("data") or {}
             return _ok({"merged": bool(d.get("merged")), "message": d.get("message"), "sha": d.get("sha")})
+        if action in ("close", "reopen"):
+            state = "closed" if action == "close" else "open"
+            resp = await github_request(token, "PATCH", f"/repos/{owner}/{name}/pulls/{num}",
+                                        json_body={"state": state})
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"number": num, "state": d.get("state") or state, "html_url": d.get("html_url")})
 
     return _err(f"github_pr 未知 action: {action}")
 
@@ -499,16 +576,16 @@ TOOL_GITHUB_REPO = {
         "name": "github_repo",
         "description": (
             "GitHub 仓库工具：list_repos/get_repo/get_file/list_dir/list_branches/search_code 为只读；"
-            "create_repo 为写操作（新建仓库），**必须先经用户确认**（先用 ask_user_question 说明动作"
-            "取得同意，再带 confirm=true 调用）。除建仓外的仓库参数用 'owner/name' 形式。"
+            "create_repo（新建仓库）/delete_branch（删分支）为写操作，**必须先经用户确认**（先用 "
+            "ask_user_question 说明动作取得同意，再带 confirm=true 调用）。除建仓外的仓库参数用 'owner/name' 形式。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string",
                            "enum": ["list_repos", "get_repo", "get_file", "list_dir",
-                                    "list_branches", "search_code", "create_repo"]},
-                "repo": {"type": "string", "description": "'owner/name'（get_repo/get_file/list_dir/list_branches 必填）"},
+                                    "list_branches", "search_code", "create_repo", "delete_branch"]},
+                "repo": {"type": "string", "description": "'owner/name'（get_repo/get_file/list_dir/list_branches/delete_branch 必填）"},
                 "path": {"type": "string", "description": "文件或目录路径（get_file/list_dir 用）"},
                 "ref": {"type": "string", "description": "分支名或 commit SHA（可选，默认默认分支）"},
                 "query": {"type": "string", "description": "search_code 的查询串（可含 repo: 限定符）"},
@@ -517,8 +594,9 @@ TOOL_GITHUB_REPO = {
                 "org": {"type": "string", "description": "create_repo：建到该组织下（如 Kiri-Innovation）；不传则建到个人账号"},
                 "private": {"type": "boolean", "description": "create_repo：是否私有，默认 true（私有）"},
                 "description": {"type": "string", "description": "create_repo：仓库描述（可选）"},
+                "branch": {"type": "string", "description": "delete_branch：要删的分支名（拒绝删除默认分支）；合并后清理用"},
                 "confirm": {"type": "boolean",
-                            "description": "写操作（create_repo）确认位。用户明确同意后才传 true；缺省视为未确认。"},
+                            "description": "写操作（create_repo / delete_branch）确认位。用户明确同意后才传 true；缺省视为未确认。"},
             },
             "required": ["action"],
         },
@@ -582,27 +660,29 @@ TOOL_GITHUB_PR = {
     "function": {
         "name": "github_pr",
         "description": (
-            "GitHub Pull Request 工具：list/get 为只读；create/comment/merge 为写操作，"
+            "GitHub Pull Request 工具：list/get/files/checks 为只读；create/comment/merge/close/reopen 为写操作，"
             "**必须先经用户确认**（先用 ask_user_question 说明动作取得同意，再带 confirm=true 调用）。"
-            "merge 尤其危险，务必确认。"
+            "files 看改动 diff（初步 review 外部 PR）；checks 看 CI 状态与失败链接；merge 尤其危险，务必确认。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "get", "create", "comment", "merge"]},
+                "action": {"type": "string",
+                           "enum": ["list", "get", "files", "checks",
+                                    "create", "comment", "merge", "close", "reopen"]},
                 "repo": {"type": "string", "description": "'owner/name'（必填）"},
-                "number": {"type": "integer", "description": "PR 编号（get/comment/merge 用）"},
+                "number": {"type": "integer", "description": "PR 编号（get/files/checks/comment/merge/close/reopen 用）"},
                 "title": {"type": "string", "description": "create 用"},
                 "body": {"type": "string", "description": "PR 正文（create 用）"},
                 "head": {"type": "string", "description": "create：来源分支"},
                 "base": {"type": "string", "description": "create：目标分支"},
-                "comment": {"type": "string", "description": "评论内容（comment 用）"},
+                "comment": {"type": "string", "description": "评论内容（comment 用；如礼貌关闭外部 PR 的说明）"},
                 "merge_method": {"type": "string", "enum": ["merge", "squash", "rebase"],
                                  "description": "merge 方式（可选，默认 merge）"},
                 "state": {"type": "string", "enum": ["open", "closed", "all"]},
                 "per_page": {"type": "integer"},
                 "confirm": {"type": "boolean",
-                            "description": "写操作确认位。用户明确同意后才传 true；缺省视为未确认。"},
+                            "description": "写操作（create/comment/merge/close/reopen）确认位。用户明确同意后才传 true；缺省视为未确认。"},
             },
             "required": ["action", "repo"],
         },
