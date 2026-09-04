@@ -4,8 +4,9 @@
 - ``github_issue``：issue 读 + 写（list/get + create/comment/close/reopen）
 - ``github_pr``：PR 读 + 写（list/get + create/comment/merge）
 - ``github_ssh_key``：账号级 SSH 公钥管理（list + add/delete）——账号级资产，比仓库操作更敏感
+- ``github_release``：Release 读 + 写（list/get + create/edit/delete/upload_asset）
 
-写动作（create/comment/close/reopen/merge/create_repo/add/delete）**硬门禁**：须显式
+写动作（create/comment/close/reopen/merge/create_repo/add/delete/edit/upload_asset）**硬门禁**：须显式
 ``confirm=true`` 才执行；否则回 needs_confirmation，引导 agent 先经 ask_user_question 取得
 用户同意（见 meta 系统说明）。
 
@@ -19,7 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from common.output_truncate import truncate_tool_output
 
-from .client import github_request
+from .client import download_and_upload_release_asset, github_request
 from .redact import RedactedToken, install_redaction_filter
 
 logger = logging.getLogger("tools.github")
@@ -372,6 +373,125 @@ async def github_ssh_key_handler(token: RedactedToken, args: Dict[str, Any]) -> 
     return _err(f"github_ssh_key 未知 action: {action}")
 
 
+# ── github_release（Release 读 + 写）────────────────────────────────────
+_RELEASE_WRITE = {"create", "edit", "delete", "upload_asset"}
+
+
+async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = str(args.get("action") or "").strip()
+    rp = _split_repo(args.get("repo"))
+    if not rp:
+        return _err("repo 需为 'owner/name' 形式")
+    owner, name = rp
+
+    if action == "list":
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/releases",
+                                    params={"per_page": min(int(args.get("per_page") or 30), 100)})
+        if (e := _from_resp(resp)):
+            return e
+        rels = [{"id": x.get("id"), "tag_name": x.get("tag_name"), "name": x.get("name"),
+                 "draft": x.get("draft"), "prerelease": x.get("prerelease"), "html_url": x.get("html_url")}
+                for x in (resp.get("data") or []) if isinstance(x, dict)]
+        return _ok({"releases": rels, "count": len(rels)})
+
+    if action == "get":
+        rid = args.get("id")
+        if rid is None:
+            return _err("get 需要 id")
+        resp = await github_request(token, "GET", f"/repos/{owner}/{name}/releases/{int(rid)}")
+        if (e := _from_resp(resp)):
+            return e
+        d = resp.get("data") or {}
+        assets = [{"id": a.get("id"), "name": a.get("name"), "size": a.get("size"),
+                   "download_count": a.get("download_count"),
+                   "browser_download_url": a.get("browser_download_url")}
+                  for a in (d.get("assets") or []) if isinstance(a, dict)]
+        return _ok({
+            "release": {k: d.get(k) for k in
+                        ("id", "tag_name", "name", "body", "draft", "prerelease",
+                         "target_commitish", "html_url")},
+            "assets": assets,
+        })
+
+    # ── 写动作：confirm 硬门禁 ──
+    if action in _RELEASE_WRITE:
+        if args.get("confirm") is not True:
+            ref = args.get("tag_name") or (f"id {args.get('id')}" if args.get("id") is not None else "(new)")
+            extra = f" 上传附件 {args.get('filename')}" if action == "upload_asset" else ""
+            return _needs_confirmation("github_release", action, f"{owner}/{name} release {ref}{extra}")
+
+        if action == "create":
+            tag = str(args.get("tag_name") or "").strip()
+            if not tag:
+                return _err("create 需要 tag_name")
+            body_json: Dict[str, Any] = {"tag_name": tag}
+            for k in ("target_commitish", "name", "body"):
+                v = args.get(k)
+                if v is not None and str(v).strip() != "":
+                    body_json[k] = v
+            for k in ("draft", "prerelease"):
+                if k in args and args[k] is not None:
+                    body_json[k] = bool(args[k])
+            resp = await github_request(token, "POST", f"/repos/{owner}/{name}/releases", json_body=body_json)
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"created": True, "id": d.get("id"), "tag_name": d.get("tag_name"),
+                        "draft": d.get("draft"), "prerelease": d.get("prerelease"),
+                        "html_url": d.get("html_url"), "upload_url": d.get("upload_url")})
+
+        # edit / delete / upload_asset 均需 release id
+        rid = args.get("id")
+        if rid is None:
+            return _err(f"{action} 需要 id（可先用 action=list 查 id）")
+        rid = int(rid)
+
+        if action == "edit":
+            patch: Dict[str, Any] = {}
+            for k in ("name", "body"):
+                if k in args and args[k] is not None:
+                    patch[k] = args[k]
+            for k in ("draft", "prerelease"):
+                if k in args and args[k] is not None:
+                    patch[k] = bool(args[k])
+            if not patch:
+                return _err("edit 需要至少一个可改字段（name / body / draft / prerelease）")
+            resp = await github_request(token, "PATCH", f"/repos/{owner}/{name}/releases/{rid}", json_body=patch)
+            if (e := _from_resp(resp)):
+                return e
+            d = resp.get("data") or {}
+            return _ok({"edited": True, "id": d.get("id"), "tag_name": d.get("tag_name"),
+                        "html_url": d.get("html_url")})
+
+        if action == "delete":
+            resp = await github_request(token, "DELETE", f"/repos/{owner}/{name}/releases/{rid}")
+            if (e := _from_resp(resp)):
+                return e
+            return _ok({"deleted": True, "id": rid})
+
+        if action == "upload_asset":
+            src = str(args.get("source_url") or "").strip()
+            fname = str(args.get("filename") or "").strip()
+            if not (src and fname):
+                return _err("upload_asset 需要 source_url（公网 https 直链）和 filename")
+            rel = await github_request(token, "GET", f"/repos/{owner}/{name}/releases/{rid}")
+            if (e := _from_resp(rel)):
+                return e
+            upload_url = (rel.get("data") or {}).get("upload_url")
+            if not upload_url:
+                return _err("无法获取该 release 的 upload_url")
+            up = await download_and_upload_release_asset(
+                token, upload_url, source_url=src, filename=fname, content_type=args.get("content_type")
+            )
+            if not up.get("ok"):
+                return _err(up.get("error") or "上传失败")
+            d = up.get("data") or {}
+            return _ok({"uploaded": True, "asset_id": d.get("id"), "name": d.get("name"),
+                        "size": d.get("size"), "browser_download_url": d.get("browser_download_url")})
+
+    return _err(f"github_release 未知 action: {action}")
+
+
 # ── LiteLLM 工具 schema ─────────────────────────────────────────────────
 TOOL_GITHUB_REPO = {
     "type": "function",
@@ -490,13 +610,50 @@ TOOL_GITHUB_PR = {
 }
 
 
+TOOL_GITHUB_RELEASE = {
+    "type": "function",
+    "function": {
+        "name": "github_release",
+        "description": (
+            "GitHub Release 工具：list/get 为只读；create/edit/delete/upload_asset 为写操作，"
+            "**必须先经用户确认**（先用 ask_user_question 说明动作取得同意，再带 confirm=true 调用）。"
+            "delete 不可逆；upload_asset 从公网 https 直链（如 COS *.myqcloud.com）拉文件挂到 release。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "enum": ["list", "get", "create", "edit", "delete", "upload_asset"]},
+                "repo": {"type": "string", "description": "'owner/name'（必填）"},
+                "id": {"type": "integer", "description": "release id（get/edit/delete/upload_asset 用；list 可查）"},
+                "tag_name": {"type": "string", "description": "create：发布的 tag（必填）"},
+                "target_commitish": {"type": "string", "description": "create：tag 指向的分支或 commit（可选，默认默认分支）"},
+                "name": {"type": "string", "description": "release 标题（create/edit）"},
+                "body": {"type": "string", "description": "release 说明正文（create/edit）"},
+                "draft": {"type": "boolean", "description": "是否草稿（create/edit）"},
+                "prerelease": {"type": "boolean", "description": "是否预发布（create/edit）"},
+                "source_url": {"type": "string", "description": "upload_asset：公网可访问的 https 直链（如 COS）"},
+                "filename": {"type": "string", "description": "upload_asset：挂到 release 上的文件名"},
+                "content_type": {"type": "string", "description": "upload_asset：MIME 类型（可选，默认按源响应或 octet-stream）"},
+                "per_page": {"type": "integer"},
+                "confirm": {"type": "boolean",
+                            "description": "写操作确认位。用户明确同意后才传 true；缺省视为未确认。"},
+            },
+            "required": ["action", "repo"],
+        },
+    },
+}
+
+
 __all__ = [
     "github_repo_handler",
     "github_issue_handler",
     "github_pr_handler",
     "github_ssh_key_handler",
+    "github_release_handler",
     "TOOL_GITHUB_REPO",
     "TOOL_GITHUB_ISSUE",
     "TOOL_GITHUB_PR",
     "TOOL_GITHUB_SSH_KEY",
+    "TOOL_GITHUB_RELEASE",
 ]
