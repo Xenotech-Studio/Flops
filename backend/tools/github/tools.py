@@ -350,7 +350,32 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
         runs = [{"name": r.get("name"), "status": r.get("status"), "conclusion": r.get("conclusion"),
                  "details_url": r.get("details_url")}
                 for r in (d.get("check_runs") or []) if isinstance(r, dict)]
-        return _ok({"sha": sha, "total_count": d.get("total_count"), "check_runs": runs})
+        # 另查该 SHA 的 workflow runs：拿 run_id + waiting/action_required 状态，
+        # 供「checks 看到 waiting → approve_workflow_run 用该 run_id」一跳完成（best-effort）。
+        wf = await github_request(token, "GET", f"/repos/{owner}/{name}/actions/runs",
+                                  params={"head_sha": sha, "per_page": 50})
+        workflow_runs = []
+        if wf.get("ok"):
+            for r in ((wf.get("data") or {}).get("workflow_runs") or []):
+                if not isinstance(r, dict):
+                    continue
+                workflow_runs.append({"run_id": r.get("id"), "name": r.get("name"),
+                                      "status": r.get("status"), "conclusion": r.get("conclusion"),
+                                      "event": r.get("event"), "html_url": r.get("html_url")})
+        return _ok({"sha": sha, "total_count": d.get("total_count"),
+                    "check_runs": runs, "workflow_runs": workflow_runs})
+
+    # ── 写动作：放行首贡献者的待批 workflow（confirm 硬门禁）──
+    if action == "approve_workflow_run":
+        run_id = args.get("run_id")
+        if run_id is None:
+            return _err("approve_workflow_run 需要 run_id（可先用 action=checks 拿到 waiting 的 workflow run id）")
+        if args.get("confirm") is not True:
+            return _needs_confirmation("github_pr", "approve_workflow_run", f"{owner}/{name} workflow run {run_id}")
+        resp = await github_request(token, "POST", f"/repos/{owner}/{name}/actions/runs/{int(run_id)}/approve")
+        if (e := _from_resp(resp)):
+            return e
+        return _ok({"approved": True, "run_id": int(run_id)})
 
     if action in _WRITE_ACTIONS:
         if args.get("confirm") is not True:
@@ -660,18 +685,22 @@ TOOL_GITHUB_PR = {
     "function": {
         "name": "github_pr",
         "description": (
-            "GitHub Pull Request 工具：list/get/files/checks 为只读；create/comment/merge/close/reopen 为写操作，"
+            "GitHub Pull Request 工具：list/get/files/checks 为只读；"
+            "create/comment/merge/close/reopen/approve_workflow_run 为写操作，"
             "**必须先经用户确认**（先用 ask_user_question 说明动作取得同意，再带 confirm=true 调用）。"
-            "files 看改动 diff（初步 review 外部 PR）；checks 看 CI 状态与失败链接；merge 尤其危险，务必确认。"
+            "files 看改动 diff（初步 review 外部 PR）；checks 看 CI 状态、失败链接与 workflow run id；"
+            "approve_workflow_run 放行首贡献者待批的 workflow；merge 尤其危险，务必确认。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string",
                            "enum": ["list", "get", "files", "checks",
-                                    "create", "comment", "merge", "close", "reopen"]},
+                                    "create", "comment", "merge", "close", "reopen",
+                                    "approve_workflow_run"]},
                 "repo": {"type": "string", "description": "'owner/name'（必填）"},
                 "number": {"type": "integer", "description": "PR 编号（get/files/checks/comment/merge/close/reopen 用）"},
+                "run_id": {"type": "integer", "description": "approve_workflow_run：workflow run id（用 action=checks 的 workflow_runs 取）"},
                 "title": {"type": "string", "description": "create 用"},
                 "body": {"type": "string", "description": "PR 正文（create 用）"},
                 "head": {"type": "string", "description": "create：来源分支"},
