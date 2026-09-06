@@ -310,6 +310,45 @@ function buildConversationMetaUrl(conversationIdStr) {
   return `${API_BASE}/conversations/${id}/meta`;
 }
 
+/**
+ * 构建期把挂起的敏感确认（GET 附带的 pending_safety_review）折进本地消息：按 tool_call_id 命中的 tool
+ * block 直接生成为 awaiting_confirmation（带 review_id/review/command/cwd），让块「出生即待确认」。这样
+ * 每一次消息重建（初始 loadConversation / 加密子对话取父钥后的 refetch / canonical 重拉）都自带确认态，
+ * 消除「先建 completed 块、再靠 useEffect 事后翻转」的时序竞态——冷开挂起（子）对话时确认按钮不会时有时无。
+ * 字段与 useEffect(psr) 兜底一致；无命中则原样返回。
+ */
+function applyPendingSafetyReviewToLocal(localMsgs, psr, conversationId) {
+  if (!Array.isArray(localMsgs)) return localMsgs;
+  if (!psr?.review_id || !psr?.tool_call_id) return localMsgs;
+  const tcid = String(psr.tool_call_id);
+  let anyChanged = false;
+  const next = localMsgs.map((msg) => {
+    if (!Array.isArray(msg?.blocks)) return msg;
+    let changed = false;
+    const blocks = msg.blocks.map((b) => {
+      if (b?.type === 'tool' && String(b.tool_call_id || '') === tcid && b.status !== 'awaiting_confirmation') {
+        changed = true;
+        return {
+          ...b,
+          status: 'awaiting_confirmation',
+          review_id: psr.review_id,
+          conversation_id: conversationId,
+          review: psr.review,
+          command: psr.command ?? b.command,
+          cwd: psr.cwd ?? b.cwd,
+        };
+      }
+      return b;
+    });
+    if (changed) {
+      anyChanged = true;
+      return { ...msg, blocks };
+    }
+    return msg;
+  });
+  return anyChanged ? next : localMsgs;
+}
+
 function applyMessageWindowFromApiPayload(setter, data) {
   const mw = data && data.messages_window;
   if (mw && typeof mw.total === 'number') {
@@ -3902,6 +3941,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (updatedConv.active_chat_v2_run_id && !skipActiveRunTruncate) {
           lm = truncateMessagesAfterLastUser(lm, updatedConv.active_chat_v2_run_id);
         }
+        // 构建期落 psr：这次 canonical/子对话取钥重拉会用全新 completed 块覆盖本地，若不在此就地重建成
+        // 待确认，就会清掉初始已翻转的确认卡（正是「Web 刷新才偶现按钮」的竞态根因）。
+        lm = applyPendingSafetyReviewToLocal(lm, updatedConv.pending_safety_review, conversationIdRef.current);
         // 防御：续起/后台 run 正在 save_merged_conversation（message_order = delete+rpush 非原子）的瞬间，
         // GET 可能读到空 message_order → 空 messages 覆盖本地 → "全部消息瞬间消失再 resume"。
         // 本地已有内容、这次却拉到空时，判定为撞上写空窗，保留本地，等下次 refetch / SSE 续播补齐。
@@ -4203,6 +4245,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (data.active_chat_v2_run_id) {
           localMsgs = truncateMessagesAfterLastUser(localMsgs, data.active_chat_v2_run_id);
         }
+        // 构建期落 psr：命中 tool_call_id 的块直接生成为待确认，块「出生即待确认」，不依赖事后 effect 翻转。
+        localMsgs = applyPendingSafetyReviewToLocal(localMsgs, data.pending_safety_review, conversationIdRef.current);
         setMessages(localMsgs);
         // 消息已就绪即可显示，不再等 CoWriter 布局水合（那是又一次远程往返）。提前清 loading：
         // 聊天先出来；下方 hydrate 会同步铺出文档区骨架，文档内容随后加载，布局一步到位不跳动。
