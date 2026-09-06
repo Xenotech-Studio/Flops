@@ -2601,6 +2601,27 @@ class FlopsRunner(Runner):
         }))
         await self.emit(_ev.ToolResultDelta(idx, {'set': {}}))
 
+    async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:
+        """流中途断开即将整步重发（kernel Issue #6）：复位半截下游状态。
+
+        重发的流会从零重新产出本步内容，这里把 attempt-1 已经弄脏的东西归零：
+        正文累积（assistant_message）、usage / finish_reason 捕获、TTS。TTS 没有
+        「清缓冲续用」接口，只能 abort 整个合成器 —— 本 run 后续不再续播
+        （半截音频作废）；「abort 后重建合成器续播」留作后续改进。
+        计时打点不复位：step_timings 记的是本步整体，重试耗时不污染首次 TTFT。
+        """
+        self.assistant_message = ""
+        self._stream_finish_reason = None
+        self._last_step_usage = None
+        self._last_stream_usage_raw = None
+        tts = self.tts_synth
+        if tts is not None:
+            try:
+                tts.abort()
+            except Exception:
+                logger.exception(f"[{self.request_id}] llm stream retry: tts abort failed")
+            self.tts_synth = None
+
     async def on_chunk(self, chunk) -> None:
         """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
         mark = self.mark_timing

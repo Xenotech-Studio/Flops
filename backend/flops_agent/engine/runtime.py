@@ -23,8 +23,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Type
+from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Type
 
 from .execution import Coalescer, Run, RunPool, RunStatus
 from flops_agent.entities.query import Query
@@ -34,6 +35,48 @@ from flops_agent.entities.session import Session
 
 
 logger = logging.getLogger(__name__)
+
+
+#: 内置保守分类器按名识别的瞬时异常（与具体 provider SDK 解耦 —— 按异常类名匹配；
+#: 宿主要完全接管时经 :attr:`LLMStreamRetryPolicy.is_retriable` 注入自己的分类器）。
+_RETRYABLE_STREAM_EXC_NAMES = frozenset({
+    "MidStreamFallbackError",   # litellm：流开始后断开的可重试错误（status 503 类）
+    "APIConnectionError",
+    "APIConnectionTimeoutError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "RemoteProtocolError",
+})
+
+
+@dataclass
+class LLMStreamRetryPolicy:
+    """LLM 流式步的中途失败重试策略（Issue #6）。
+
+    只管「流已开始产出之后」的失败 —— 首字节前的瞬时错误由宿主 LLM seam 自己
+    退避重试（那是 seam 的契约），两层各有上限、互不替代。
+
+    语义是**整步丢弃重发**，不是断点续写：半截 tool_call JSON 不可续，续写
+    不可靠。重发前 kernel 会 emit ``LLMStreamRetrying`` 并调 ``Runner.
+    on_llm_stream_retry``，宿主与客户端据此复位半截下游状态。
+
+    ``is_retriable(exc)`` 判定异常是否值得重发；None 用内置保守版：
+    ``status_code >= 500`` 或 408/425/429，或异常名命中瞬时名单。
+    """
+
+    max_attempts: int = 3          # 含首次；即最多重试 max_attempts - 1 次
+    backoffs: tuple = (0.8, 2.0)   # 第 i 次重试前睡 backoffs[min(i-1, len-1)] 秒
+    is_retriable: Optional[Callable[[BaseException], bool]] = None
+
+    def retriable(self, exc: BaseException) -> bool:
+        if isinstance(exc, asyncio.CancelledError):
+            return False
+        if self.is_retriable is not None:
+            return bool(self.is_retriable(exc))
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int) and (status >= 500 or status in (408, 425, 429)):
+            return True
+        return type(exc).__name__ in _RETRYABLE_STREAM_EXC_NAMES
 
 
 class Runtime:
@@ -58,6 +101,8 @@ class Runtime:
             序列化。
         model: 模型 id，合并进每次请求。
         max_steps: 步数上限，-1 = 不限。
+        llm_stream_retry: LLM 流式步中途失败的重试策略（:class:`LLMStreamRetryPolicy`）。
+            None = 关（维持旧行为：失败即上抛）。见 Issue #6。
         **completion_kwargs: 透传给每次 ``acompletion`` 的额外参数。
     """
 
@@ -81,6 +126,7 @@ class Runtime:
         rescue_silent_reply: bool = True,
         reply_rescue_plan: Optional[dict] = None,
         silent_reply_max_rescues: int = 1,
+        llm_stream_retry: Optional[LLMStreamRetryPolicy] = None,
         **completion_kwargs: Any,
     ):
         self.llm = llm
@@ -113,6 +159,8 @@ class Runtime:
         self.rescue_silent_reply = rescue_silent_reply
         self.reply_rescue_plan = reply_rescue_plan
         self.silent_reply_max_rescues = silent_reply_max_rescues
+        #: LLM 流式步中途失败重试策略（None = 关，失败即上抛；见 Runner.stream_llm）。
+        self.llm_stream_retry = llm_stream_retry
         self.completion_kwargs = completion_kwargs
         self.runs = RunPool()
         #: 会话活跃标记变更的宿主钩子（可选，startup 接线；同 database/run_store 风格）。
