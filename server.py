@@ -9501,6 +9501,37 @@ async def _inbox_sse_notify_conversation_run(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_cowriter_layout(
+    user_id: str,
+    conversation_id: str,
+    layout: Optional[Dict[str, Any]],
+    seq: int,
+) -> None:
+    """协同布局改动 → 广播给该用户所有在线端（Desktop / 移动端），实现跨端实时跟随。
+
+    为什么走 inbox 通道而不是 chat SSE：工具驱动的那条帧是 `runner.emit()` 发的，活在**一次
+    run 的流**里 —— 没有 run 在跑时根本没有那条流，而"用户在手机上划走马灯"恰恰是 run 之外的
+    动作。inbox SSE 是 per-user 的常驻订阅（客户端一直挂着），是唯一能触达空闲端的通道。
+
+    帧格式**用整桶**（layout 就是 cowriter_layout 本身，不带 layout_mode）：Desktop 的
+    applyCowriterLayoutFromServerPayload 对"无 layout_mode"正是走分桶分支（与 hydrate 同一条
+    路径），移动端 collabLayoutFromConversationMeta 同理。工具驱动那条 delta 帧带 layout_mode、
+    走单模式分支，两者并存互不影响。
+
+    不带来源标识：两端都有 `seq <= 已应用 → 丢弃` 的守卫，发起方收到自己的回声要么被 seq 挡掉、
+    要么幂等地再套一遍同样的状态；而两端的写入都发生在用户操作回调里、不在"跟随后自动回写"的
+    effect 里，所以不存在回声→再写→再广播的环。
+    """
+    payload: Dict[str, Any] = {
+        "type": "cowriter_layout",
+        "conversation_id": conversation_id,
+        "seq": int(seq),
+        "layout": layout if isinstance(layout, dict) else None,
+    }
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
 async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: str, unread: bool) -> None:
     payload = {"type": "conversation_unread", "conversation_id": conversation_id, "unread": unread}
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -13792,6 +13823,7 @@ async def post_conversation_cowriter_layout(
                 "updated_at": conv["updated_at"],
             },
         )
+        await _inbox_sse_notify_cowriter_layout(user_id, conversation_id, conv.get("cowriter_layout"), seq)
         return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
     if layout_mode == "default":
         # 退出布局：只清「当前活跃 mode」的子桶（不动其它 mode 的保存态），active 归 default。
@@ -13890,6 +13922,7 @@ async def post_conversation_cowriter_layout(
             "updated_at": conv["updated_at"],
         },
     )
+    await _inbox_sse_notify_cowriter_layout(user_id, conversation_id, conv.get("cowriter_layout"), seq)
     return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
 
 
