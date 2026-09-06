@@ -13926,6 +13926,72 @@ async def post_conversation_cowriter_layout(
     return {"ok": True, "cowriter_layout_seq": seq, "cowriter_layout": conv.get("cowriter_layout")}
 
 
+# ── 临时调试通道（移动端 JS 日志中转）──────────────────────────────────────────
+# RN 0.84 起 console.log 不再进 Metro 终端（"JavaScript logs have moved" → DevTools），
+# 真机排查时开发者拿不到日志。这条通道让移动端把日志 POST 上来、落到本机文件，
+# 再由 GET 读回，于是任何能访问本服务的人都能看到那次复现的完整链路。
+#
+# **诊断完请连同移动端的 flowLog 一起删掉**：它无鉴权（调试期图快），虽然只收纯文本、
+# 有大小上限，长期留着仍是不必要的写入面。
+_MOBILE_DEBUG_LOG_PATH = "/tmp/mobile_js_debug.log"
+_MOBILE_DEBUG_MAX_BYTES = 512 * 1024
+_MOBILE_DEBUG_MAX_LINES_PER_REQ = 50
+_MOBILE_DEBUG_MAX_LINE_LEN = 2000
+
+
+@app.post("/api/debug/mobile_log")
+async def post_mobile_debug_log(body: Dict[str, Any] = Body(...)):
+    """移动端调试日志中转：body {"lines": [...]}，逐行加时间戳 append 到本机文件。"""
+    raw = body.get("lines")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return {"ok": False, "detail": "lines must be a list of strings"}
+    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    out = []
+    for item in raw[:_MOBILE_DEBUG_MAX_LINES_PER_REQ]:
+        line = str(item)[:_MOBILE_DEBUG_MAX_LINE_LEN].replace("\n", " ")
+        out.append(f"{ts} {line}\n")
+    if not out:
+        return {"ok": True, "written": 0}
+    try:
+        # 超过上限就从头重开，避免调试文件无限长大
+        try:
+            if os.path.getsize(_MOBILE_DEBUG_LOG_PATH) > _MOBILE_DEBUG_MAX_BYTES:
+                os.remove(_MOBILE_DEBUG_LOG_PATH)
+        except FileNotFoundError:
+            pass
+        with open(_MOBILE_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.writelines(out)
+    except Exception as e:
+        return {"ok": False, "detail": str(e)}
+    return {"ok": True, "written": len(out)}
+
+
+@app.get("/api/debug/mobile_log")
+async def get_mobile_debug_log(tail: int = 300):
+    """读回调试日志；tail = 最后多少行。清空用 ?tail=0&clear=1。"""
+    try:
+        with open(_MOBILE_DEBUG_LOG_PATH, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return {"ok": True, "lines": [], "detail": "no log yet"}
+    n = max(0, int(tail or 0))
+    return {"ok": True, "count": len(lines), "lines": [l.rstrip("\n") for l in lines[-n:]]}
+
+
+@app.delete("/api/debug/mobile_log")
+async def delete_mobile_debug_log():
+    """清空调试日志（每次复现前调一下，日志才好读）。"""
+    try:
+        os.remove(_MOBILE_DEBUG_LOG_PATH)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        return {"ok": False, "detail": str(e)}
+    return {"ok": True}
+
+
 @app.post("/api/conversations/{conversation_id}/flowtask_project")
 async def post_conversation_flowtask_project(
     conversation_id: str,
