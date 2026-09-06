@@ -17,12 +17,12 @@ Flops 是一个**会动手的对话助手**：用自然语言聊天，它会按�
 
 - **正式环境**：已部署在 `https://flops.xenotech.studio/api/...`，各端可配置该基地址连接。
 ```bash
-pip install fastapi uvicorn redis litellm httpx
+pip install fastapi uvicorn redis litellm httpx cryptography
 # 若需在 Flops 内嵌 FlowDoc 编辑器并经 Flops 代理文档同步/快照/WS，再装：pip install websockets
 uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 ```
 
-- **API Key**：`cp config_sample.py config.py`，在 `config.py` 里填 OpenRouter API Key；或环境变量 `LITELLM_OPENROUTER_API_KEY`、`LITELLM_MODEL`。
+- **API Key**：`cp config_sample.py config.py`，在 `config.py` 里填 OpenRouter API Key；或环境变量 `LITELLM_OPENROUTER_API_KEY`。
 - **Redis**：`localhost:6379`。db=7 用户与对话，db=21 业务数据。`config.py` 已加入 `.gitignore`。
 ### 客户端
 
@@ -41,7 +41,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 微信助手
 
-与各端（Web/手机/桌面）的聊天界面并列的**对话入口**：单例、直连 Server，不代表任何具体用户。任何用户都可加该微信账号为好友，通过微信与 Flops 对话；消息按发信人对应到已注册用户。计划中，运行方式见 [backend/flops_wechat_terminal/README.md](./backend/flops_wechat_terminal/README.md)。
+与各端（Web/手机/桌面）的聊天界面并列的**对话入口**：单例、直连 Server，不代表任何具体用户。任何用户都可加该微信账号为好友，通过微信与 Flops 对话；消息按发信人对应到已注册用户。运行方式见 [backend/flops_wechat_terminal/README.md](./backend/flops_wechat_terminal/README.md)。
 
 ---
 
@@ -55,12 +55,12 @@ cd FlopsWeb && npm install && npm run dev
   聊天界面              聊天界面              ┌───────────┼───────────┐
                                              ▼           ▼           ▼
   [ 电脑端 ]  ←──────  [ 用户/会话 ]    [ 大模型 ]   [ 工具执行 ]
-  执行器                (Redis db7)   (OpenRouter)  (FlowTask/天气/农历/…)
+  执行器                (Redis db7)   (多供应商)  (FlowTask/天气/农历/…)
 ```
 
 - **后端**：FastAPI，负责认证、对话与消息存储、调用大模型、按模型决策执行工具，通过 SSE 流式返回回复。
 - **存储**：Redis。db=7 用户与对话，db=21 业务数据（如云盘）。
-- **模型**：LiteLLM 对接 OpenRouter，支持流式输出与 function calling（工具调用）。
+- **模型**：LiteLLM 多供应商接入（OpenRouter 为主，MiniMax / Qwen 直连 / DeepSeek / 智谱 等），支持流式输出与 function calling（工具调用）。
 - **执行器**：电脑端（如 FlopsDesktop）可兼作执行器，完成需在本机执行的操作；云端只做调度与对话。
 
 ### Agent 循环
@@ -68,7 +68,7 @@ cd FlopsWeb && npm install && npm run dev
 1. 用户发一条消息 → 后端拼好「系统提示 + 历史消息 + 当前消息」，以及当前会话**已开启的工具列表**。
 2. 调用大模型（stream=True）。模型有两种可能：
    - **直接回复文字** → 流式推给前端，本轮结束；
-   - **返回 tool_calls** → 后端按顺序执行每个工具，把结果以「工具返回」身份追加进对话，再调一次模型；如此循环，直到模型不再调工具、只输出最终回答（有最大步数上限，如 10 步）。
+   - **返回 tool_calls** → 后端按顺序执行每个工具，把结果以「工具返回」身份追加进对话，再调一次模型；如此循环，直到模型不再调工具、只输出最终回答（默认不限步数）。
 3. 即：多轮「模型 → 可能调工具 → 把结果喂回模型」直到得到最终回复。
 
 ### 工具系统
