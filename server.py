@@ -75,6 +75,7 @@ from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_stor
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
 # 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
 from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
+from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
 from flops_agent.engine.runner import Runner as _KernelRunner
 from flops_agent.engine.execution import RunStatus as _KernelRunStatus
@@ -9275,6 +9276,11 @@ runtime = _KernelRuntime(
     runner=FlopsRunner,
     coalescer=ChatV2StreamCoalescer,
     llm=_flops_llm_client,        # LLM seam 归位内核（B1）：稳定包装对象，桩点 set_llm_stream_client 仍生效
+    llm_stream_retry=_LLMStreamRetryPolicy(
+        # Issue #6：流中途断开整步重发。分类器复用首字节前那套 —— 口径一致，
+        # MidStreamFallbackError（status 503）天然命中。
+        is_retriable=_is_transient_llm_error,
+    ),
     max_steps=MAX_STEPS,
 )
 # 记忆 seam：进程级 Agent 身份（现阶段只承载 Memory；人设组装仍在 prompts 侧）
@@ -14541,6 +14547,10 @@ def to_sse(event) -> str:
         return f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
     if isinstance(e, _ev.Error):
         return f"data: {json.dumps({'content': '', 'error': e.message, 'done': True})}\n\n"
+    if isinstance(e, _ev.LLMStreamRetrying):
+        # Issue #6：流中途断开自动重发。旧前端不识别该 type 会忽略 —— 复位半截
+        # 气泡的渲染由 FlopsDesktop 侧 companion 改动消费。
+        return f"data: {json.dumps({'type': 'llm_retrying', 'attempt': e.attempt, 'max_attempts': e.max_attempts, 'backoff_s': e.backoff_s, 'partial_len': e.partial_len, 'exc_type': e.exc_type})}\n\n"
     if isinstance(e, _ev.ProductEvent):
         return f"data: {json.dumps(e.payload, ensure_ascii=e.ensure_ascii)}\n\n"
     raise TypeError(f"to_sse: unknown event type {type(e).__name__}")

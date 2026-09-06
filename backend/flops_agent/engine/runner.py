@@ -30,6 +30,7 @@
 ``after_tool()``         结果整形
 ``should_continue()``    还要再来一步吗
 ``finalize()``           收尾（落库等）
+``on_llm_stream_retry()`` 流中途失败即将整步重发（复位半截下游状态）
 ======================  ==========================================================
 """
 from __future__ import annotations
@@ -261,24 +262,74 @@ class Runner:
         return True
 
     async def stream_llm(self) -> bool:
-        """调 LLM 并消费流。返回 ``False`` 表示中途被打断。"""
-        request = await self.build_request()
-        stream = await self.runtime.llm.acompletion(**request)
+        """调 LLM 并消费流。返回 ``False`` 表示中途被打断。
 
-        acc = _StreamAccumulator()
-        async for chunk in stream:
-            if self.run.stop_requested:
-                return False               # 不再消费上游，尽早松开连接
-            await self.on_chunk(chunk)
-            for event in acc.feed(chunk):
-                event = await self.on_event(event)
-                if event is not None:
-                    await self.emit(event)
-        self.assistant_text = acc.text
-        self.reasoning_text = acc.reasoning
-        self.tool_calls = acc.tool_calls()
-        await self.on_stream_end()
-        return True
+        流已开始产出之后的失败（如 litellm ``MidStreamFallbackError``）：按
+        ``runtime.llm_stream_retry`` 策略退避后**整步重发**同一 request —— 此刻
+        step 尚未写回 session，重发状态安全；已投递下游的半截内容由
+        ``LLMStreamRetrying`` 事件 + :meth:`on_llm_stream_retry` 负责复位。
+        未配置策略（``None``）= 维持旧行为，失败即上抛。``CancelledError``
+        原样上抛，绝不重试。
+        """
+        request = await self.build_request()
+        policy = getattr(self.runtime, "llm_stream_retry", None)
+        attempt = 0
+        while True:
+            attempt += 1
+            acc = _StreamAccumulator()
+            try:
+                stream = await self.runtime.llm.acompletion(**request)
+                async for chunk in stream:
+                    if self.run.stop_requested:
+                        return False               # 不再消费上游，尽早松开连接
+                    await self.on_chunk(chunk)
+                    for event in acc.feed(chunk):
+                        event = await self.on_event(event)
+                        if event is not None:
+                            await self.emit(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                  # noqa: BLE001 —— 可重试者退避后整步重发
+                if (
+                    policy is None
+                    or attempt >= policy.max_attempts
+                    or not policy.retriable(e)
+                ):
+                    raise
+                backoff = policy.backoffs[min(attempt - 1, len(policy.backoffs) - 1)]
+                logger.warning(
+                    "llm stream failed mid-way, retrying attempt=%d/%d backoff=%.1fs "
+                    "partial_len=%d exc=%s: %s",
+                    attempt, policy.max_attempts, backoff, len(acc.text),
+                    type(e).__name__, str(e)[:200],
+                )
+                await self.emit(_ev.LLMStreamRetrying(
+                    attempt=attempt,
+                    max_attempts=policy.max_attempts,
+                    backoff_s=backoff,
+                    partial_len=len(acc.text),
+                    exc_type=type(e).__name__,
+                ))
+                await self.on_llm_stream_retry(attempt, e, acc.text)
+                await asyncio.sleep(backoff)
+                if self.run.stop_requested:
+                    return False
+                continue
+            self.assistant_text = acc.text
+            self.reasoning_text = acc.reasoning
+            self.tool_calls = acc.tool_calls()
+            await self.on_stream_end()
+            return True
+
+    async def on_llm_stream_retry(
+        self, attempt: int, exc: BaseException, partial_text: str,
+    ) -> None:
+        """流中途失败即将整步重发（默认无操作）。
+
+        宿主在此复位半截下游状态：已累积的正文、TTS 喂流、本步 usage /
+        finish_reason —— 重发的流会从零重新产出本步内容。客户端侧的复位由
+        ``LLMStreamRetrying`` 事件经 wire 层送达（宿主在 to_sse 映射该事件）。
+        """
 
     async def handle_tool_call(self, index: int, call: Any) -> bool:
         """一次工具调用：门禁 → 执行 → 交互 → 整形 → 写回。

@@ -154,6 +154,22 @@ class Error:
     exc: Optional[BaseException] = None
 
 
+@dataclass
+class LLMStreamRetrying:
+    """LLM 流式响应中途失败，按策略退避后整步重发（Issue #6）。
+
+    ``attempt`` 是刚失败的尝试序号（1 起）；``partial_len`` 是失败前已产出并
+    投递下游（SSE / TTS）的正文长度。语义是**丢弃重发**而非断点续写 —— 客户端
+    与宿主收到本事件后应把半截状态复位，重发的流从零重新产出本步内容。
+    """
+
+    attempt: int
+    max_attempts: int
+    backoff_s: float
+    partial_len: int = 0
+    exc_type: str = ""
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 #  Escape hatch
 # ──────────────────────────────────────────────────────────────────────────────
@@ -201,6 +217,7 @@ AgentEvent = (
     | Suspended
     | Cancelled
     | Error
+    | LLMStreamRetrying
     | HistoryChanged
     | ProductEvent
 )
@@ -220,6 +237,7 @@ __all__ = [
     "Suspended",
     "Cancelled",
     "Error",
+    "LLMStreamRetrying",
     "HistoryChanged",
     "ProductEvent",
     "AgentEvent",
