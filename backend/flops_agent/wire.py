@@ -45,6 +45,7 @@ WIRE_TYPES: Dict[type, str] = {
     _ev.Suspended: "suspended",
     _ev.Cancelled: "cancelled",
     _ev.Error: "error",
+    _ev.LLMStreamRetrying: "llm_retrying",
     _ev.HistoryChanged: "history_changed",
 }
 
@@ -145,6 +146,13 @@ class WireCodec:
             out["done"] = True
         elif isinstance(event, _ev.Error):
             out["message"] = event.message   # exc 不上 wire：栈是服务端的事
+        elif isinstance(event, _ev.LLMStreamRetrying):
+            # Issue #6：流中途断开即将整步重发；partial_len 提示客户端半截内容长度
+            out["attempt"] = event.attempt
+            out["max_attempts"] = event.max_attempts
+            out["backoff_s"] = event.backoff_s
+            out["partial_len"] = event.partial_len
+            out["exc_type"] = event.exc_type
         elif isinstance(event, _ev.HistoryChanged):
             out["revision"] = event.revision
             out["message_count"] = event.message_count
