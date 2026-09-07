@@ -214,7 +214,7 @@ class StewardRunner(Runner):
 def run_steward_on_kernel(*, call_llm: Callable[[List[dict], Any], Any],
                           msg_list: List[dict], policy: StewardPolicy) -> None:
     """同步入口（steward 本就跑在 to_thread 工作线程里）：内核 drive 一轮到底。"""
-    runtime = Runtime(llm=CompletionAsKernelLLM(call_llm), max_steps=-1)
+    runtime = Runtime(llm=CompletionAsKernelLLM(call_llm))
     session = Session("memstew", messages=msg_list)
     run = Run("memstew")
     runner = StewardRunner(runtime=runtime, session=session, run=run, policy=policy)

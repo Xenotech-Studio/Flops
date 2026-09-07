@@ -230,18 +230,14 @@ class Runner:
     async def loop(self) -> RunStatus:
         """步循环。每一圈三段：步前守卫 → 跑一步（:meth:`run_step`）→ 步后判定这轮是否到头。
 
-        返回的是这一轮的终态：DONE（收束 / 步数用尽）、STOPPED（被停止）、SUSPENDED（等用户拍板）。
+        返回的是这一轮的终态：DONE（收束）、STOPPED（被停止）、SUSPENDED（等用户拍板）。
         """
-        max_steps = self.runtime.max_steps          # -1 = 不限
         while True:
             # ── 步前守卫：还该不该跑下一步 ──────────────────────────────────
             if self.run.stop_requested:
                 await self.on_cancelled()
                 await self.emit(_ev.Cancelled())
                 return RunStatus.STOPPED
-            if max_steps >= 0 and self.step >= max_steps:
-                await self.emit(_ev.LoopFinished(reason="max_steps"))
-                return RunStatus.DONE
 
             # ── 跑一步：调 LLM → 落 assistant → 派发工具 ───────────────────
             step_completed = await self.run_step()
@@ -510,7 +506,7 @@ class Runner:
 
     async def on_loop_end(self) -> None:
         """这一轮正常收束、终帧 ``LoopFinished`` 之前 —— 产品在此发收尾帧（如用量
-        汇总）。仅在 ``should_continue`` 判定收束时调用；挂起 / 打断 / max_steps
+        汇总）。仅在 ``should_continue`` 判定收束时调用；挂起 / 打断
         提前退出不经此。"""
         return None
 

@@ -106,7 +106,6 @@ class Runtime:
             注入是为了"改一类帧 / 换整套协议"有正名的位置。``sse_stream()`` 经它
             序列化。
         model: 模型 id，合并进每次请求。
-        max_steps: 步数上限，-1 = 不限。
         llm_stream_retry: LLM 流式步中途失败的重试策略（:class:`LLMStreamRetryPolicy`）。
             None = 关（维持旧行为：失败即上抛）。见 Issue #6。
         **completion_kwargs: 透传给每次 ``acompletion`` 的额外参数。
@@ -128,7 +127,6 @@ class Runtime:
         inbox: Optional[Inbox] = None,
         wire: Optional[WireCodec] = None,
         model: Optional[str] = None,
-        max_steps: int = -1,
         rescue_silent_reply: bool = True,
         reply_rescue_plan: Optional[Dict[str, Any]] = None,
         silent_reply_max_rescues: int = 1,
@@ -157,7 +155,6 @@ class Runtime:
         #: 内核侧调用点：sse_stream()。
         self.wire = wire
         self.model = model
-        self.max_steps = max_steps
         #: 静默救回（只思考不说话的收束步带引导重发一次；见 Runner.arm_reply_rescue）。
         #: rescue_silent_reply=False 整体关断；reply_rescue_plan 为静态 prefill 能力
         #: 声明（None = 尾部 system 提示兜底；按模型动态选择的覆写
@@ -742,7 +739,7 @@ class Runtime:
             "executor": self.executor, "runner": self.runner,
             "coalescer": self.coalescer, "session_class": self.session_class,
             "run_class": self.run_class, "run_store": self.run_store,
-            "model": self.model, "max_steps": self.max_steps,
+            "model": self.model,
             **self.completion_kwargs,
         }
         base.update(kwargs)

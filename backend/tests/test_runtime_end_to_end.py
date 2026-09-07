@@ -337,21 +337,6 @@ def test_tool_exception_becomes_error_result():
     print("test_tool_exception_becomes_error_result OK")
 
 
-def test_max_steps_stops_the_loop():
-    async def go():
-        runtime = Runtime(
-            llm=FakeLLM(*[[tool_chunk(name="get_weather", args='{"city":"X"}')]] * 5),
-            tools=[get_weather], max_steps=2,
-        )
-        run = runtime.start(Session("s1"), Query.text("q"))
-        events = [d.event async for d in run]
-        finished = [e for e in events if isinstance(e, ev.LoopFinished)]
-        assert finished and finished[0].reason == "max_steps"
-        assert runtime.llm.calls == 2
-    _run(go())
-    print("test_max_steps_stops_the_loop OK")
-
-
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

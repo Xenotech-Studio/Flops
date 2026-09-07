@@ -135,11 +135,6 @@ except Exception:
     _ADMIN_USER_IDS = ("steven",)
 
 try:
-    from config import FLOPS_AGENT_MAX_STEPS as _FLOPS_AGENT_MAX_STEPS  # type: ignore
-except Exception:
-    _FLOPS_AGENT_MAX_STEPS = None
-
-try:
     from config import CLAWHUB_TOKEN as _CONFIG_CLAWHUB_TOKEN  # type: ignore
 except Exception:
     _CONFIG_CLAWHUB_TOKEN = None
@@ -684,9 +679,6 @@ def get_time_offset(start_time):
 
 
 # -------------------- Tool System --------------------
-# 每轮用户消息内 LLM↔工具循环最大步数。负数（通常为 -1）表示不限制。
-# 可在 config.py 中设置 FLOPS_AGENT_MAX_STEPS 覆盖（例如 10）。
-MAX_STEPS = -1 if _FLOPS_AGENT_MAX_STEPS is None else int(_FLOPS_AGENT_MAX_STEPS)
 
 # ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
 from llm_system.request_log import write_llm_request_log as _write_llm_request_log
@@ -4295,7 +4287,7 @@ async def _flops_subagent_finalize(
     # 且完成通知正文的「状态:」行让被唤醒的 spawner agent 知道失败、能向用户汇报。
     _FLOPS_FAIL_REASONS = {
         "error", "failed", "cancelled", "canceled", "interrupted", "killed",
-        "circuit_break", "circuit_breaker", "llm_error", "exhausted", "timeout", "max_steps",
+        "circuit_break", "circuit_breaker", "llm_error", "exhausted", "timeout",
     }
     _flops_ok = str(reason or "").strip().lower() not in _FLOPS_FAIL_REASONS
     _flops_status = "done" if _flops_ok else "failed"
@@ -9356,7 +9348,6 @@ runtime = _KernelRuntime(
         # MidStreamFallbackError（status 503）天然命中。
         is_retriable=_is_transient_llm_error,
     ),
-    max_steps=MAX_STEPS,
 )
 # 进程级 Agent 身份：人设经 FlopsAgent.persona（SOUL 动态读）、记忆经 FlopsMemory，
 # 由 FlopsRunner.build_system_prompt 组织进 system（内核 Runner 从 Agent 读的形状）。
@@ -14965,7 +14956,7 @@ async def chat_stream(
             _inflight_registered_rid = chat_run_id
 
         run_id = chat_run_id
-        # ══ 起 run（§5 装配消亡）：构建期 runtime 已配齐 runner/coalescer/max_steps，
+        # ══ 起 run（§5 装配消亡）：构建期 runtime 已配齐 runner/coalescer，
         # 请求级事实只剩两样 —— keys 走内核槽位，context 就是 ChatRequest 本身。
         # start() 内无 await：Run 构造（create_run 落盘 + latest 索引 + 池注册）在同一
         # 同步段完成，驱动任务在下一个 await 点才起跑。TTS / prelude 帧 / teardown /

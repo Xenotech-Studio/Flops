@@ -4,7 +4,7 @@
 
 现状（2026-07-23，内核塌缩完成）：**内核 ``Runner.drive()`` → ``loop()`` 是唯一生产
 路径**。``FlopsRunner.loop()`` 只是生命周期外壳（prelude 帧 → pre-loop 装配 →
-``super().loop()`` 内核步循环 → 错误归类 → 收尾），步循环本身（max_steps / 取消 /
+``super().loop()`` 内核步循环 → 错误归类 → 收尾），步循环本身（取消 /
 step++ / suspend / should_continue / LoopFinished）归内核，驱动本类 ``run_step()``
 （一步的产品步体）。每个覆写点是内核钩子的**直接实现**（``plan_step`` /
 ``build_request`` / ``on_chunk`` / ``on_event`` / ``on_stream_end`` / ``build_reply``
@@ -651,7 +651,7 @@ class PreflightError(RuntimeError):
 
 class FlopsRunner(Runner):
     """Flops 的一轮对话执行。**内核 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
-    步循环（max_steps / 取消 / step++ / should_continue / 收束 + 终帧）归内核，
+    步循环（取消 / step++ / should_continue / 收束 + 终帧）归内核，
     产品只提供一步的步体（run_step）与内核钩子的直接覆写。emit 经
     ``FlopsRunner.emit`` 序列化为 SSE 字节。
     """
@@ -815,11 +815,11 @@ class FlopsRunner(Runner):
         ``Agent.schedule_remember``（后台、失败不影响本轮）。
 
         只在整轮**正常收束**（status=DONE 且 on_loop_end 已落 final_*）时蒸馏 ——
-        挂起 / 取消 / max_steps / plan.stop 的半截轮 final_* 为空或状态非 DONE，不进
+        挂起 / 取消 / plan.stop 的半截轮 final_* 为空或状态非 DONE，不进
         长期记忆。落库不走内核默认 persist：产品各保存点已细粒度落库。
         本轮收场也在此（loop 外壳消融第 3 步，原外壳 finally 前半段）：会话日志关闭、用量/代理
         上下文撤销、TTS 收尾（放在内核 run.finish 之前，确保即便 finish 抛也已通知合成器）、
-        完成推送（只在 super().loop() 正常返回时推，含挂起 / max_steps 收束 —— 与历史一致）。
+        完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
         self._reset_step_contexts()
         if getattr(self, "_session_log", None) is not None:
@@ -2579,10 +2579,7 @@ class FlopsRunner(Runner):
             )
 
         # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
-        _max_steps_label = "无限制" if self.runtime.max_steps < 0 else str(self.runtime.max_steps)
-        logger.info(
-            f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
-        )
+        logger.info(f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环")
         if self.run is not None and _executor_inflight_cancel is not None:
             # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
             _uid, _cid = self.user_id, self.conversation_id
@@ -3298,7 +3295,7 @@ class FlopsRunner(Runner):
 
     # ── 一步的产品步体（内核 Runner.loop() 驱动）──────────────────────────────
     #
-    # 内核 loop() 的外层 while（max_steps / 取消 / step++ / should_continue / 收束）
+    # 内核 loop() 的外层 while（取消 / step++ / should_continue / 收束）
     # 是唯一生产步循环；run_step 只承载**一步**的产品 wire 协议（ready 全前置、
     # 流式 delta、DENY 补帧、逐 chunk 取消时机、时间/布局帧…）—— 这些是 Flops
     # 前端契约，不进通用内核。emit 经 FlopsRunner.emit 序列化为 SSE 字节。
@@ -3309,7 +3306,7 @@ class FlopsRunner(Runner):
         """一步 chat_v2 的编排（内核 run_step 覆写；**内核 loop() 驱动本方法**）——
         plan_step → stream_llm → build_reply → prepare_dispatch → (ready 全前置) →
         handle_tool_call* → on_step_end，全是内核钩子的直接调用。步循环
-        （max_steps / 取消 / step++ / should_continue / 收束）归内核。
+        （取消 / step++ / should_continue / 收束）归内核。
 
         与内核 run_step 的唯一结构差异：ToolCallReady 帧**全部先于任何派发**（产品
         前端契约）——故此处显式全前置后再逐个 handle_tool_call。
