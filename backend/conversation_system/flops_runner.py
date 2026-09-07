@@ -98,7 +98,6 @@ except Exception:
         def __exit__(self, *_a): return None
 from flops_agent.engine.loop import (
     _STREAM_END,
-    _StreamAccumulator,
     _cancelled,
     _result_to_content,
     _tc_to_openai,
@@ -1283,15 +1282,8 @@ class FlopsRunner(Runner):
         self.timings_stream = None
         self._timing_stream_emitted = False
         # 每步文本/思考累积复位（inline 14644-14648）
-        self.assistant_message = ""
-        self.reasoning_message_content = ""
-        self.reasoning_started_ts = None
-        self.reasoning_ended_ts = None
-        self._stream_finish_reason = None
-        self._last_step_usage = None
-        self._last_stream_usage_raw = None
+        self._reset_stream_state()
         self._dispatch_slot = 0
-        self._accumulated_tool_calls = []
         self._in_dispatch = False
         # resume ContextVar 每步复位（inline 14341-14342）
         _executor_resume_tool_call_ids.set(frozenset())
@@ -2329,6 +2321,8 @@ class FlopsRunner(Runner):
         if mark is not None and not self._timing_step_emitted:
             mark("llm_call_start")
         req = await self._build_completion_kw()
+        if req is None:                       # 兜底（生产不会为 None）：最小可发请求
+            req = {"messages": self.chat_messages, "stream": True}
         # 请求即将发出：本步计时基线 + TTFT 起点。
         self._step_started_at = time.time()
         if mark is not None and not self._ts_await_marked:
@@ -2601,19 +2595,35 @@ class FlopsRunner(Runner):
         }))
         await self.emit(_ev.ToolResultDelta(idx, {'set': {}}))
 
+    def _reset_stream_state(self) -> None:
+        """本步 LLM 流累积态归零 —— 步顶（``_prepare_step``）与中途重发
+        （``on_llm_stream_retry``）**共用这一份清单**，两处各自维护必然漂移：
+        漏掉 reasoning_message_content 则重发的思考文本与半截拼成重复正文，漏掉
+        _accumulated_tool_calls 则半截 tool_call 参数与重发内容 ``+=`` 成非法
+        JSON，被用户按停止时原样写进打断快照。
+
+        计时打点不在此列（步顶另行复位；重试时刻意保留，见 on_llm_stream_retry）。
+        """
+        self.assistant_message = ""
+        self.reasoning_message_content = ""
+        self.reasoning_started_ts = None
+        self.reasoning_ended_ts = None
+        self._stream_finish_reason = None
+        self._last_step_usage = None
+        self._last_stream_usage_raw = None
+        self._accumulated_tool_calls = []
+
     async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:
         """流中途断开即将整步重发（kernel Issue #6）：复位半截下游状态。
 
         重发的流会从零重新产出本步内容，这里把 attempt-1 已经弄脏的东西归零：
-        正文累积（assistant_message）、usage / finish_reason 捕获、TTS。TTS 没有
-        「清缓冲续用」接口，只能 abort 整个合成器 —— 本 run 后续不再续播
-        （半截音频作废）；「abort 后重建合成器续播」留作后续改进。
+        流累积态（``_reset_stream_state``：正文 / 思考 / 半截 tool_call 分片 /
+        usage / finish_reason）+ TTS。TTS 没有「清缓冲续用」接口，只能 abort 整个
+        合成器 —— 本 run 后续不再续播（半截音频作废）；「abort 后重建合成器续播」
+        留作后续改进。
         计时打点不复位：step_timings 记的是本步整体，重试耗时不污染首次 TTFT。
         """
-        self.assistant_message = ""
-        self._stream_finish_reason = None
-        self._last_step_usage = None
-        self._last_stream_usage_raw = None
+        self._reset_stream_state()
         tts = self.tts_synth
         if tts is not None:
             try:
@@ -3255,8 +3265,8 @@ class FlopsRunner(Runner):
             # 产品已把 assistant.tool_calls 轮补进历史；这里只管派发。
             self.tool_calls = list(plan.tool_calls)
         else:
-            # 1) 调 LLM 消费流（stream_llm 覆写：on_chunk/on_event/on_stream_end +
-            #    逐 chunk 取消）；False = 流中途被打断，交内核 loop 收尾。
+            # 1) 调 LLM 消费流（内核 stream_llm：退避重发编排 + consume_stream 覆写
+            #    的 on_chunk/on_event/逐 chunk 取消）；False = 中途被打断，交内核 loop 收尾。
             if not await self.stream_llm():
                 return False
             # 1.5) 静默救回（内核机制）：只思考不说话的步不落空 assistant 轮，
@@ -3321,18 +3331,16 @@ class FlopsRunner(Runner):
         if self.llm_messages is not None and self.llm_messages is not self.chat_messages:
             self.llm_messages.append(msg)
 
-    async def stream_llm(self) -> bool:
-        """调 LLM 消费流（内核 stream_llm 覆写）。False = 流中途被打断。
+    async def consume_stream(self, request, acc) -> bool:
+        """一次尝试的流消费（内核 consume_stream 覆写）。False = 流中途被打断。
 
-        产品差异：on_chunk 之后逐 chunk 探测取消（与历史同时机），on_event 可改写
-        流事件。收尾把 acc 的 text/reasoning/tool_calls 落到 self（供 run_step 的
-        build_reply / 派发读取）。"""
-        req = await self.build_request()
-        if req is None:
-            req = {"messages": self.chat_messages, "stream": True}
-        # LLM 异常上抛（生产恒 raise_llm_errors=True）：宿主自己错误归类、落库并发错误帧。
-        stream = await self.runtime.llm.acompletion(**req)
-        acc = _StreamAccumulator()
+        产品差异只有一条：on_chunk 之后才逐 chunk 探测取消（与历史同时机）。整步
+        重发的编排（退避 / LLMStreamRetrying / on_llm_stream_retry 复位）留在内核
+        stream_llm —— 这里曾经覆写整个 stream_llm，把重试整个吃掉了（Issue #6）。
+
+        LLM 异常照常上抛（生产恒 raise_llm_errors=True）：可重试者由内核退避重发，
+        其余交宿主自己错误归类、落库并发错误帧。"""
+        stream = await self.runtime.llm.acompletion(**request)
         async for chunk in stream:
             await self.on_chunk(chunk)
             if self.run is not None and self.run.stop_requested:
@@ -3341,11 +3349,6 @@ class FlopsRunner(Runner):
                 event = await self.on_event(event)
                 if event is not None:
                     await self.emit(event)
-        # 流结束：per-step 记账 seam（usage / 耗时 / 调用元信息），先于 assistant 轮成型
-        await self.on_stream_end()
-        self.assistant_text = acc.text
-        self.reasoning_text = acc.reasoning
-        self.tool_calls = acc.tool_calls()
         return True
 
     async def handle_tool_call(self, index: int, call: Any) -> bool:
