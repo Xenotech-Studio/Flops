@@ -1,6 +1,7 @@
 """Agent —— 这个助手**是谁**。
 
-人设指令、记忆、可见工具集、模型偏好。
+人设指令、记忆、模型偏好。工具不在这里：工具是部署能做什么（Runtime 的注册表），
+这场对话开了什么是会话状态（Session.opened_packages）。
 
 为什么它是独立名词，而不是 Runtime 的几个配置项
 -----------------------------------------------
@@ -10,7 +11,7 @@
 完全相同，那是错误的切分。
 
     Runtime   基础设施       运维关心：连哪个 provider、写哪个库
-    Agent     这个助手是谁    产品关心：叫什么、记得什么、能用哪些工具
+    Agent     这个助手是谁    产品关心：叫什么、记得什么
     Session   某个 Agent 的一场对话
 
 记忆为什么属于 Agent
@@ -44,7 +45,7 @@ from typing_extensions import override
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, Optional, Protocol, runtime_checkable
 
 from flops_agent.entities.query import Query
 from flops_agent.entities.session import Session
@@ -78,7 +79,7 @@ class Agent:
     """一个助手的身份。
 
     除 :attr:`memory` 外全是数据。它对外只提供**关于自己的文本**（:meth:`persona` /
-    :meth:`recall`）和回合后的记忆更新（:meth:`schedule_remember`）。怎么把这些文本
+    :meth:`recall`）和回合后的记忆更新（:meth:`schedule_remember`）。工具不归它管。怎么把这些文本
     放进 LLM 请求是 Runner 的事（``Runner.build_request`` 读、``Runner.build_system_prompt``
     组织）—— Agent 不知道请求长什么样，也不该知道：请求是 wire 层的形状，身份不是。
     """
@@ -91,13 +92,6 @@ class Agent:
 
     model: Optional[str] = None
     """模型偏好。为空则用 ``Runtime.model`` —— agent 不必关心基础设施选了谁。"""
-
-    tools: Optional[List[Dict[str, Any]]] = None
-    """**可见**工具集。``None`` 表示「用 runtime 的全集」，空列表表示「一个都不给」。
-
-    这个区分是实的：一个只聊天的人设要能明确表达「我不用工具」，而不是被当成
-    「没配置，那就全给上」。
-    """
 
     memory: Optional[Memory] = None
 
@@ -159,8 +153,6 @@ class Agent:
         bits = [self.name or self.id or "unnamed"]
         if self.model:
             bits.append(self.model)
-        if self.tools is not None:
-            bits.append(f"{len(self.tools)} tools")
         if self.memory is not None:
             bits.append("memory")
         return f"<Agent {' '.join(bits)}>"

@@ -139,33 +139,6 @@ def test_build_system_prompt_is_an_override_point_on_runner():
     print("test_build_system_prompt_is_an_override_point_on_runner OK")
 
 
-# ── 工具集：None 与空列表是两件事 ───────────────────────────────────────────
-
-def test_none_tools_keeps_the_runtime_default():
-    r = compose(Agent(), tools=[T("runtime-tool")])
-    assert r["tools"] == [T("runtime-tool")], "没配置 = 用全集"
-    print("test_none_tools_keeps_the_runtime_default OK")
-
-
-def test_empty_tool_list_means_no_tools_at_all():
-    """一个只聊天的人设要能明确表达「我不用工具」，而不是被当成「没配置，那就全给上」。"""
-    r = compose(Agent(tools=[]), tools=[T("runtime-tool")])
-    assert r["tools"] == []
-    print("test_empty_tool_list_means_no_tools_at_all OK")
-
-
-def test_agent_tools_narrow_the_visible_set():
-    r = compose(Agent(tools=[T("only-this")]), tools=[T("a"), T("b")])
-    assert r["tools"] == [T("only-this")]
-    print("test_agent_tools_narrow_the_visible_set OK")
-
-
-def test_agent_model_overrides_runtime_model():
-    assert compose(Agent(model="m-2"), model="m-1")["model"] == "m-2"
-    assert compose(Agent(), model="m-1")["model"] == "m-1"
-    print("test_agent_model_overrides_runtime_model OK")
-
-
 # ── 记忆读取 ─────────────────────────────────────────────────────────────────
 
 def test_recall_sees_the_current_query():

@@ -30,7 +30,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Set
 
 import app_state
 
@@ -177,6 +177,8 @@ from tools.chat_dispatch import (
     execute_tool,
 )
 from tools.chat_toolset import (
+    flops_capabilities,
+    project_tools_for_caps,
     _compute_auto_open_tool_packages_prefix_plan,
     _merge_opened_and_skill_overlay,
     _merge_silent_on_executor_basic_for_invoke_skill_tool_calls,
@@ -752,6 +754,8 @@ class FlopsRunner(Runner):
         # ── 工具目录（每步刷新）─────────────────────────────────────────
         self.available_tools: Any = None
         self._opened_packages: List[str] = []
+        self._online_executors: List[Dict[str, Any]] = []      # _step_tool_facts 刷新，available_capabilities 用
+        self._online_resource_nodes: List[Dict[str, Any]] = []
         self._skill_overlay: List[str] = []
         # ── dispatch 槽位态 ──────────────────────────────────────────────
         self.tool_calls_dict: List[Dict[str, Any]] = []
@@ -1163,11 +1167,7 @@ class FlopsRunner(Runner):
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话状态失败: {e}")
         _op, _sk, _eff, _online, _online_rn = self._step_tool_facts()
-        self.available_tools = build_available_tools_for_chat(
-            _op, _online, skill_overlay_packages=_sk,
-            user_id=self.user_id, model_id=self.model_for_user,
-            online_resource_nodes=_online_rn,
-        )
+        self.available_tools = self.visible_tools()   # 内核可见推导 + 产品能力标签（见 available_capabilities）
         self._opened_packages = _op
         self._skill_overlay = _sk
         # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
@@ -1191,12 +1191,11 @@ class FlopsRunner(Runner):
         """本步工具事实：(已开包, 技能 overlay, 有效工具域, 在线执行端, 在线资源节点)。
         _prepare_step 与 run 开始的预建共用，保证两处看的是同一组事实。"""
         _op = list(self.session.opened_packages)      # 内核维护的会话状态（开关包工具改它并落盘）
-        _sk = self.session.meta.get("skill_tool_package_overlay") or []
-        if not isinstance(_sk, list):
-            _sk = []
-        _eff = _merge_opened_and_skill_overlay(_op, _sk)
+        _sk = list(self.session.overlay_packages)     # 技能激活叠加的包（FlopsSession 映射到 skill_tool_package_overlay）
+        _eff = list(self.session.effective_packages)
         _online = _list_online_local_executors(self.user_id)
         _online_rn = _list_online_resource_nodes(self.user_id)
+        self._online_executors, self._online_resource_nodes = _online, _online_rn   # 供 available_capabilities
         return _op, _sk, _eff, _online, _online_rn
 
     async def _build_system_prompt_content(
@@ -1269,6 +1268,21 @@ class FlopsRunner(Runner):
         self.primary_cc = len(_sys_content)
         self.primary_tok = estimate_tokens(_sys_content)
         return _sys_content
+
+    @override
+    def available_capabilities(self) -> Set[str]:
+        """Flops 此刻的能力标签：执行端 / 资源节点能力位 + executor:online / executor:known /
+        resource_node:online / model:vision（见 tools.chat_toolset.flops_capabilities）。
+        在线列表由 _step_tool_facts 每步刷新。"""
+        return flops_capabilities(
+            getattr(self, "_online_executors", []) or [], getattr(self, "_online_resource_nodes", []) or [],
+            user_id=self.user_id, model_id=self.model_for_user,
+        )
+
+    @override
+    def visible_tools(self) -> List[Dict[str, Any]]:
+        """内核可见推导之上只做一件产品事：按执行端能力裁 local_exec_command 的 conda / WSL 字段。"""
+        return project_tools_for_caps(super().visible_tools(), getattr(self, "_online_executors", []) or [])
 
     @override
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
@@ -1415,15 +1429,7 @@ class FlopsRunner(Runner):
             _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
         except Exception:
             pass
-        _op2 = self.session.meta.get("opened_tool_packages") or []
-        if not isinstance(_op2, list):
-            _op2 = []
-        _op2 = [p.strip() for p in _op2
-                if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"]
-        _sk2 = self.session.meta.get("skill_tool_package_overlay") or []
-        if not isinstance(_sk2, list):
-            _sk2 = []
-        self.tool_domains_current = ["/tools"] + list(_merge_opened_and_skill_overlay(_op2, _sk2))
+        self.tool_domains_current = ["/tools"] + list(self.session.effective_packages)
         tcd = self.tool_calls_dict or []
         _td = tcd[i] if i < len(tcd) else {"function": {}}
         tool_name = (_td.get("function") or {}).get("name") or ""

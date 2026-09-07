@@ -237,6 +237,67 @@ def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
     out[last_inv + 1 : last_inv + 1] = [syn]
     return out
 
+def flops_capabilities(
+    online_executors: List[Dict[str, Any]],
+    online_resource_nodes: Optional[List[Dict[str, Any]]],
+    *,
+    user_id: Optional[str] = None,
+    model_id: Optional[str] = None,
+) -> Set[str]:
+    """Flops 此刻的能力标签集合（给内核 Runner.available_capabilities / registry.visible_tools）：
+    执行端与资源节点的能力位原样并入，外加四个产品定义的标签——
+    executor:online（有执行端在线）、executor:known（在线或曾注册过设备）、resource_node:online、
+    model:vision（当前模型自己能看图，read_image 对它多余）。model_id 为 None 时不判视觉。"""
+    caps: Set[str] = set()
+    for ex in online_executors or []:
+        for c in (ex.get("capabilities") if isinstance(ex.get("capabilities"), list) else []):
+            if isinstance(c, str):
+                caps.add(c)
+    for rn in online_resource_nodes or []:
+        for c in (rn.get("capabilities") if isinstance(rn.get("capabilities"), list) else []):
+            if isinstance(c, str):
+                caps.add(c)
+    if online_executors:
+        caps.add("executor:online")
+        caps.add("executor:known")
+    else:
+        uid = str(user_id or "").strip()
+        if uid and app_state.redis_client_user:
+            try:
+                if (app_state.redis_client_user.scard(f"local_executors:{uid}") or 0) > 0:
+                    caps.add("executor:known")
+            except Exception:
+                pass
+    if online_resource_nodes:
+        caps.add("resource_node:online")
+    if model_id and str(model_id).strip():
+        try:
+            _c = _get_model_vision_capabilities(str(model_id).strip())
+            if _c.get("image_understanding", {}).get("supports") or _c.get("text_reading", {}).get("supports"):
+                caps.add("model:vision")
+        except Exception:
+            pass
+    return caps
+
+
+def executor_union_caps(online_executors: List[Dict[str, Any]]) -> List[str]:
+    out: List[str] = []
+    for ex in online_executors or []:
+        for c in (ex.get("capabilities") if isinstance(ex.get("capabilities"), list) else []):
+            if isinstance(c, str) and c not in out:
+                out.append(c)
+    return out
+
+
+def project_tools_for_caps(tools: List[Dict[str, Any]], online_executors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按执行端能力并集裁剪个别工具的 schema（目前只有 local_exec_command 的 conda / WSL 字段）。"""
+    caps = executor_union_caps(online_executors)
+    return [
+        _project_local_exec_command_tool_for_caps(t, caps) if (t.get("function") or {}).get("name") == "local_exec_command" else t
+        for t in tools
+    ]
+
+
 def build_available_tools_for_chat(
     opened_packages: List[str],
     online_executors: List[Dict[str, Any]],
@@ -246,84 +307,13 @@ def build_available_tools_for_chat(
     model_id: Optional[str] = None,
     online_resource_nodes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    构建发给 LLM 的可用工具列表：/tools 导航 + 已打开包内工具（含执行端包按能力过滤）。
-    与 chat 请求中实际使用的逻辑一致，可供测试脚本等复用。
-    skill_overlay_packages：invoke_skill_on_executor 激活的额外包路径，与 opened_packages 合并去重保序。
-    user_id：用于 /tools/skills 中仅读 Redis 的工具（如 list_workspace_skills_on_executor）在「无在线执行端但曾注册设备」时仍可出现。
-    model_id：当前对话模型；用于 read_image 的反向过滤——模型自身支持视觉时把 read_image 摘掉（它自己能看图）。
-      为 None 时不做该过滤（read_image 保留可见），供无模型上下文的诊断/导出路径使用。
-    """
-    # read_image 是根级常驻工具，但仅对「不支持视觉」的模型有意义：视觉模型自己能看图，应摘掉它。
-    _model_is_vision = False
-    if model_id and str(model_id).strip():
-        try:
-            _caps = _get_model_vision_capabilities(str(model_id).strip())
-            _model_is_vision = bool(
-                _caps.get("image_understanding", {}).get("supports")
-                or _caps.get("text_reading", {}).get("supports")
-            )
-        except Exception:
-            _model_is_vision = False
-    union_caps: List[str] = []
-    for ex in online_executors or []:
-        caps = ex.get("capabilities")
-        if isinstance(caps, list):
-            for c in caps:
-                if isinstance(c, str) and c not in union_caps:
-                    union_caps.append(c)
-    # 资源节点能力并集（resource.*，与 executor.* 分离）。Phase 1：微信。
-    rn_union_caps: List[str] = []
-    for rn in online_resource_nodes or []:
-        caps = rn.get("capabilities")
-        if isinstance(caps, list):
-            for c in caps:
-                if isinstance(c, str) and c not in rn_union_caps:
-                    rn_union_caps.append(c)
-    merged_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)
-    tool_domains = ["/tools"] + list(merged_opened)
-    available_tools: List[Dict[str, Any]] = []
-    seen_tool_names = set()
-    reg_has_executors = False
-    uid = str(user_id or "").strip()
-    if uid and app_state.redis_client_user:
-        try:
-            reg_has_executors = (app_state.redis_client_user.scard(f"local_executors:{uid}") or 0) > 0
-        except Exception:
-            reg_has_executors = False
-    for domain in tool_domains:
-        if domain.startswith("/tools/on_executor"):
-            if not online_executors:
-                continue
-        elif domain.startswith("/tools/on_resource_node"):
-            if not online_resource_nodes:
-                continue
-        elif domain == "/tools/skills":
-            if not online_executors and not reg_has_executors:
-                continue
-        for tool in get_tools_for_domain(domain):
-            try:
-                tool_name = tool.get("function", {}).get("name")
-            except Exception:
-                tool_name = None
-            if not tool_name or tool_name in seen_tool_names:
-                continue
-            # read_image 仅对非视觉模型出现：视觉模型能直接看图，无需旁路工具。
-            if tool_name == "read_image" and _model_is_vision:
-                continue
-            if domain.startswith("/tools/on_executor") or domain == "/tools/skills":
-                req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
-                if req and any(r not in union_caps for r in req):
-                    continue
-            if domain.startswith("/tools/on_resource_node"):
-                req = RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.get(tool_name) or []
-                if req and any(r not in rn_union_caps for r in req):
-                    continue
-            if tool_name == "local_exec_command":
-                tool = _project_local_exec_command_tool_for_caps(tool, union_caps)
-            seen_tool_names.add(tool_name)
-            available_tools.append(tool)
-    return available_tools
+    """run 外（估算 / 管理端诊断）的可见工具：与 FlopsRunner.visible_tools 同一算法——内核
+    registry.visible_tools(域, 能力标签) + local_exec_command 投影。run 内别调这个，用 Runner 的覆写点。"""
+    from flops_agent.tools.registry import DEFAULT_REGISTRY
+    domains = ["/tools"] + _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)
+    caps = flops_capabilities(online_executors, online_resource_nodes, user_id=user_id, model_id=model_id)
+    return project_tools_for_caps(DEFAULT_REGISTRY.visible_tools(domains, caps), online_executors)
+
 
 def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
     """

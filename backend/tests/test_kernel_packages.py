@@ -119,6 +119,70 @@ def test_replay_opened_packages_from_history():
     print("test_replay_opened_packages_from_history OK")
 
 
+def test_visible_tools_follow_opened_packages_and_capability_tags():
+    """可见 = 根 + 已开包（含叠加包）− 包/工具缺能力 − 对宿主多余；同名去重、顺序稳定。"""
+    reg = ToolRegistry()
+    register_navigation_tools(reg)
+    reg.register_tool("/tools", "read_image", _tool("read_image"), hidden_when=["model:vision"])
+    reg.register_package("/tools/a", name="A", description="")
+    reg.register_tool("/tools/a", "a1", _tool("a1"))
+    reg.register_tool("/tools/a", "a2", _tool("a2"), requires=["cap.x"])
+    reg.register_package("/tools/remote", name="R", description="", requires=["executor:online"])
+    reg.register_tool("/tools/remote", "r1", _tool("r1"))
+    reg.register_package("/tools/ov", name="O", description="")
+    reg.register_tool("/tools/ov", "o1", _tool("o1"))
+    reg.register_tool("/tools/ov", "a1", _tool("a1"))          # 与 /tools/a 同名 → 去重
+
+    names = lambda tools: [t["function"]["name"] for t in tools]
+    root = ["open_tool_packages", "close_tool_packages", "read_image"]
+    assert names(reg.visible_tools(["/tools"], set())) == root
+    assert names(reg.visible_tools(["/tools", "/tools/a"], set())) == root + ["a1"], "a2 缺 cap.x"
+    assert names(reg.visible_tools(["/tools", "/tools/a"], {"cap.x"})) == root + ["a1", "a2"]
+    assert names(reg.visible_tools(["/tools", "/tools/remote"], set())) == root, "整包需要执行端在线"
+    assert names(reg.visible_tools(["/tools", "/tools/remote"], {"executor:online"})) == root + ["r1"]
+    assert names(reg.visible_tools(["/tools"], {"model:vision"})) == root[:2], "视觉模型不给读图工具"
+    assert names(reg.visible_tools(["/tools", "/tools/a", "/tools/ov"], set())) == root + ["a1", "o1"], "同名去重按先到"
+
+    s = Session("s1", meta={"opened_tool_packages": ["/tools/a"], "overlay_tool_packages": ["/tools/ov", "/tools/a"]})
+    assert s.effective_packages == ["/tools/a", "/tools/ov"]
+    print("test_visible_tools_follow_opened_packages_and_capability_tags OK")
+
+
+def test_runner_hooks_drive_visibility_into_the_request():
+    """build_request 里的 tools 来自 Runner.visible_tools；available_capabilities 是产品给标签的地方。"""
+    async def go():
+        from flops_agent import Runner
+        reg = ToolRegistry()
+        reg.register_package("/tools/remote", name="R", description="", requires=["executor:online"])
+        reg.register_tool("/tools/remote", "r1", _tool("r1"))
+
+        class Offline(Runner):
+            pass
+
+        class Online(Runner):
+            def available_capabilities(self):
+                return {"executor:online"}
+
+        seen = {}
+        class Capture:
+            async def acompletion(self, **req):
+                seen["tools"] = [t["function"]["name"] for t in req.get("tools") or []]
+                async def gen():
+                    yield _chunk(content="ok")
+                return gen()
+        for cls in (Offline, Online):
+            rt = Runtime(llm=Capture(), registry=reg, database=InMemoryDatabase(), runner=cls)
+            s = await rt.load_session("s", owner_id="u")
+            rt.open_packages(s, ["/tools/remote"])
+            run = rt.start(s, Query(content="hi", by=Contributor.USER))
+            async for _ in run.subscribe():
+                pass
+            seen[cls.__name__] = seen.pop("tools")
+        assert seen["Offline"] == [] and seen["Online"] == ["r1"], seen
+    asyncio.run(go())
+    print("test_runner_hooks_drive_visibility_into_the_request OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

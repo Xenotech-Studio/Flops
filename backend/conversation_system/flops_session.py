@@ -20,6 +20,8 @@ class FlopsSession(Session):
     #: 挂起标记同族映射：由内核维护（挂起决策点 mark / run 收束守卫清），存会话
     #: meta。旧独立 Redis key 的过渡期回落与双清垫片已于 2026-09-07 退役。
     suspended_field = "pending_user_interaction"
+    #: 技能激活临时叠加的包（invoke_skill 写、技能退出清）→ 内核"叠加包"字段。
+    overlay_packages_field = "skill_tool_package_overlay"
 
     @override
     def __init__(self, *args, **kwargs):

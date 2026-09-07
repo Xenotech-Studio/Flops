@@ -150,8 +150,6 @@ class Runtime:
             name = str(cast(Dict[str, Any], schema.get("function") or {}).get("name") or "")
             if name:
                 self.registry.register_tool("/tools", name, schema, fn_map.get(name))
-        #: 扁平列表的请求视图（LLM 看到的工具）。分包可见性归 Runner.visible_tools（下一步）。
-        self.tool_schemas: List[Dict[str, Any]] = schemas
         self.database = database
         #: 工具执行 seam。默认走注册表分发（DefaultToolExecutor）；产品换成自己的（如经 WS 下发到执行端）。
         self.executor: ToolExecutor = executor if executor is not None else DefaultToolExecutor()

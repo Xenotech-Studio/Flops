@@ -74,7 +74,7 @@ run = runtime.start(session, query, keys=request_keys, context=req)
 | `Query` | 这次调用的「输入」（一次贡献） |
 | `Run` | 一轮执行的把手：订阅、按游标重连、打断、查状态 |
 | `Runner` | 一轮执行的机器。**每轮一个实例**，产品继承它覆写步骤 |
-| `Agent` | 这个助手**是谁**：人设、记忆、工具集 |
+| `Agent` | 这个助手**是谁**：人设、记忆 |
 | `Event` | 类型化的产出（TextDelta / ToolResult / LoopFinished …） |
 
 seam 协议（产品实现、内核注入）：`LLMStreamClient` / `Database` / `RunStore` /

@@ -98,6 +98,9 @@ class Session:
     #: 工具 = 根导航 + 已开各包。写权在内核：``Runtime.open_packages`` / ``close_packages``
     #: 改这里并手术落盘；截断历史后用 :meth:`opened_packages_from_history` 重放。
     opened_packages_field = "opened_tool_packages"
+    #: 「由别的机制临时叠加打开的包」所在的 meta 键（如宿主的技能激活）。与用户开的包合并为
+    #: 本步有效已开包（:attr:`effective_packages`）；开关包工具不碰它，由叠加它的机制自己收。
+    overlay_packages_field = "overlay_tool_packages"
 
     def __init__(
         self,
@@ -259,6 +262,28 @@ class Session:
             ps = str(p or "").strip() if isinstance(p, str) else ""
             if ps and ps.startswith("/tools/") and ps != "/tools":
                 out.append(ps)
+        return out
+
+    @property
+    def overlay_packages(self) -> List[str]:
+        """由别的机制临时叠加的包路径（同样只含合法 ``/tools/...`` 子路径）。"""
+        raw: Any = (self.meta or {}).get(self.overlay_packages_field)
+        if not isinstance(raw, list):
+            return []
+        out: List[str] = []
+        for p in cast(List[Any], raw):
+            ps = str(p or "").strip() if isinstance(p, str) else ""
+            if ps and ps.startswith("/tools/") and ps != "/tools":
+                out.append(ps)
+        return out
+
+    @property
+    def effective_packages(self) -> List[str]:
+        """本步有效已开包 = 用户开的 + 叠加的，去重保序。"""
+        out: List[str] = []
+        for p in self.opened_packages + self.overlay_packages:
+            if p not in out:
+                out.append(p)
         return out
 
     def set_opened_packages(self, paths: List[str]) -> None:

@@ -35,6 +35,8 @@ from tools.navigation import (
     select_default_executor_for_current_session_handler,
 )
 from tools.tool_defs import (
+    RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS,
+    LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
     LOCAL_EXECUTOR_TOOLS_BY_DOMAIN,
     LOCAL_EXECUTOR_TOOLS,
     TITLE_AGENT_TOOLS,
@@ -601,4 +603,28 @@ def init_tool_registry():
 
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
-
+    # ── 能力标签：给内核的可见推导（Runner.visible_tools）用。包级按路径前缀，工具级按能力表。──
+    # 标签语义由产品定（见 FlopsRunner.available_capabilities）：
+    #   executor:online / executor:known（在线或曾注册过设备）/ resource_node:online / model:vision
+    #   + 执行端与资源节点的能力位原样并入（executor.files.read …、resource.wechat …）。
+    from flops_agent.tools.registry import DEFAULT_REGISTRY as _reg
+    for _path in list(_reg.packages):
+        if _path.startswith("/tools/on_executor"):
+            _reg.package_requires[_path] = ["executor:online"]
+        elif _path.startswith("/tools/on_resource_node"):
+            _reg.package_requires[_path] = ["resource_node:online"]
+        elif _path == "/tools/skills":
+            _reg.package_requires[_path] = ["executor:known"]
+    for _path, _defs in _reg.tools.items():
+        for _name in list(_defs):
+            if _path.startswith("/tools/on_executor") or _path == "/tools/skills":
+                _req = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(_name) or []
+                if _req:
+                    _reg.annotate_tool(_path, _name, requires=list(_req))
+            elif _path.startswith("/tools/on_resource_node"):
+                _req = RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.get(_name) or []
+                if _req:
+                    _reg.annotate_tool(_path, _name, requires=list(_req))
+    # read_image 是根级常驻工具，但视觉模型自己能看图 —— 对它多余。
+    if "read_image" in _reg.tools.get("/tools", {}):
+        _reg.annotate_tool("/tools", "read_image", hidden_when=["model:vision"])

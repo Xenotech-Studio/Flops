@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol, cast, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, cast, runtime_checkable
 
 
 # ---------------------------------------------------------------------------
@@ -116,29 +116,58 @@ class ToolRegistry:
         self.packages: Dict[str, Dict[str, Any]] = {}
         #: 各包的系统提示片段：打开该包时注入 system。键为 path。
         self.package_prompts: Dict[str, str] = {}
-        #: 工具：path → tool_name → litellm 工具定义（内含 ``_handler`` / ``_uhandler``）。
+        #: 工具：path → tool_name → litellm 工具定义（内含 ``_handler`` / ``_uhandler`` /
+        #: ``_requires`` / ``_hidden_when``；下划线键不上 wire）。
         self.tools: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        #: 包级能力要求：path → 标签列表。宿主当前能力（``Runner.available_capabilities``）
+        #: 缺任一标签，整个包不可见（如"执行端包只在有执行端在线时出现"）。
+        self.package_requires: Dict[str, List[str]] = {}
 
     # ── 登记 ─────────────────────────────────────────────────────────────
     def register_package(
         self, path: str, *, name: str, description: str, system_prompt: Optional[str] = None,
+        requires: Optional[List[str]] = None,
     ) -> None:
-        """登记一个包（路径、名字、说明、可选提示词）。重复登记覆盖。"""
+        """登记一个包（路径、名字、说明、可选提示词、可选能力要求）。重复登记覆盖。"""
         self.packages[path] = {"name": name, "description": description}
         if system_prompt is not None:
             self.package_prompts[path] = system_prompt
+        if requires is not None:
+            self.package_requires[path] = list(requires)
 
     def register_tool(
         self, domain_path: str, tool_name: str, tool_def: Dict[str, Any],
-        handler: Optional[Callable[..., Any]] = None,
+        handler: Optional[Callable[..., Any]] = None, *,
+        requires: Optional[List[str]] = None, hidden_when: Optional[List[str]] = None,
     ) -> None:
-        """把一个 litellm 工具定义挂到 ``domain_path`` 下；``handler`` 是执行函数（可选）。"""
+        """把一个 litellm 工具定义挂到 ``domain_path`` 下；``handler`` 是执行函数（可选）。
+
+        ``requires``：宿主能力缺任一标签则本工具不可见（如需要某个执行端能力）；
+        ``hidden_when``：宿主能力含任一标签则本工具多余、不可见（如模型自己能看图就不给读图工具）。
+        """
         if domain_path not in self.tools:
             self.tools[domain_path] = {}
         tool_def_with_handler = tool_def.copy()
         if handler:
             tool_def_with_handler["_handler"] = handler
+        if requires is not None:
+            tool_def_with_handler["_requires"] = list(requires)
+        if hidden_when is not None:
+            tool_def_with_handler["_hidden_when"] = list(hidden_when)
         self.tools[domain_path][tool_name] = tool_def_with_handler
+
+    def annotate_tool(
+        self, domain_path: str, tool_name: str, *,
+        requires: Optional[List[str]] = None, hidden_when: Optional[List[str]] = None,
+    ) -> None:
+        """给已注册工具补能力标签（宿主按表统一打标时用）。"""
+        entry = self.tools.get(domain_path, {}).get(tool_name)
+        if entry is None:
+            raise KeyError(f"annotate_tool: tool not registered: {domain_path}/{tool_name}")
+        if requires is not None:
+            entry["_requires"] = list(requires)
+        if hidden_when is not None:
+            entry["_hidden_when"] = list(hidden_when)
 
     def register_unified_handler(
         self, domain_path: str, tool_name: str, adapter: Callable[[Dict[str, Any], "ToolContext"], Any],
@@ -218,6 +247,31 @@ class ToolRegistry:
                 "tools": sorted(tools, key=lambda x: x.get("name", "")),
             })
         return {"root": "/tools", "packages": packages}
+
+    def visible_tools(self, domains: List[str], capabilities: Set[str]) -> List[Dict[str, Any]]:
+        """本步模型能看到的工具（litellm 格式，按域顺序、注册顺序，同名去重）。
+
+        规则：按 ``domains``（根 + 已开包）逐域取工具；包级 ``requires`` 缺任一 → 整包跳过；
+        工具级 ``requires`` 缺任一 → 跳过；``hidden_when`` 含任一 → 跳过（对当前宿主多余）。
+        ``capabilities`` 是宿主此刻的能力标签集合（``Runner.available_capabilities``）。
+        """
+        out: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for domain in domains:
+            if any(tag not in capabilities for tag in self.package_requires.get(domain, [])):
+                continue
+            for tool_name, tool_def in self.tools.get(domain, {}).items():
+                fn = cast(Dict[str, Any], tool_def.get("function") or {})
+                name = str(fn.get("name") or tool_name)
+                if name in seen:
+                    continue
+                if any(tag not in capabilities for tag in cast(List[str], tool_def.get("_requires") or [])):
+                    continue
+                if any(tag in capabilities for tag in cast(List[str], tool_def.get("_hidden_when") or [])):
+                    continue
+                seen.add(name)
+                out.append({k: v for k, v in tool_def.items() if not k.startswith("_")})
+        return out
 
     def opened_package_prompts(self, opened_packages: List[str]) -> str:
         """已开各包的系统提示片段拼接（只取有非空提示的包）。"""

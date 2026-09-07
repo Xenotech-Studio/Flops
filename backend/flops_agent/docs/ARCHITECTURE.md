@@ -60,7 +60,7 @@ prompt 蒸馏、界面联动帧长什么样、我们的工具包 / 子 agent 协
 | `Query` | 用户这次想说什么、想怎么推进 | 一上来 |
 | `Session` | 一场对话（产品里的 conversation / chat） | 要多轮时 |
 | `Run` | 一轮执行的把手：迭代 / 订阅 / 游标 / 打断 | 要打断或重连时 |
-| `Agent` | 这个助手是谁：人设、记忆、工具集、模型 | 要多人设时 |
+| `Agent` | 这个助手是谁：人设、记忆、模型 | 要多人设时 |
 | `Event` | 输出的词汇表 | 处理输出时 |
 
 最小路径：
@@ -176,7 +176,7 @@ run.done / run.status             # 终态
 
 ### 2.5 Agent
 
-**这个助手是谁**：人设指令、记忆、可见工具集、模型偏好。
+**这个助手是谁**：人设指令、记忆、模型偏好。工具不归它：工具是部署能做什么（注册表），开了什么是会话状态。
 
 它是**纯提供者**：对外只有两个文本方法 `persona(session, query)`（默认返回静态
 `instructions`）与 `recall(session, query)`（经 Memory seam，失败降级为空串），外加
@@ -381,9 +381,11 @@ patch_meta(session_id, fields)           元数据局部更新
 - **工具包**：`ToolRegistry`（`Runtime.registry`）按路径分包登记工具与包元信息；一场会话开了哪些包是
   `Session` 的正式字段（`opened_packages`，写权在内核：`Runtime.open_packages / close_packages`，
   落盘走 `patch_meta`；截断历史后 `Session.opened_packages_from_history` 重放）；开关包两个导航工具
-  内核自带（`register_navigation_tools`），宿主只传文案。`Runtime(tools=[fn])` 是登记进根包的语法糖，
-  默认执行器 `DefaultToolExecutor` 按注册表分发（同步 / 异步函数都行）。
-- **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）作为纯提供者，`Agent.persona` /
+  内核自带（`register_navigation_tools`），宿主只传文案。本步模型看到什么 = `Runner.visible_tools()`：
+  根 + 有效已开包（含叠加包）的工具，按包 / 工具的 `requires` 与 `hidden_when` 标签对
+  `Runner.available_capabilities()` 过滤（标签语义宿主自定）。`Runtime(tools=[fn])` 是登记进根包的
+  语法糖，默认执行器 `DefaultToolExecutor` 按注册表分发（同步 / 异步函数都行）。工具不归 `Agent`。
+- **身份与记忆**：`Agent`（人设 + 记忆）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
 - **会话操作**：`Session` 按消息 id 或用户回合序号寻址（`truncate_after` /

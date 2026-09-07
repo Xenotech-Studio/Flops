@@ -148,7 +148,7 @@ def test_agent_identity_reaches_the_llm_request():
     async def _go():
         mem = sample.NotebookMemory()
         mem.notes.append("用户叫小明")
-        agent = sample.Agent(instructions="你话很少", memory=mem, tools=[])
+        agent = sample.Agent(instructions="你话很少", memory=mem)
         runtime = sample.build_runtime(sample.ScriptedLLM([]), agent=agent)
         runtime.llm = Recording()
         session = runtime.load_session_sync("t")
@@ -160,7 +160,8 @@ def test_agent_identity_reaches_the_llm_request():
     system = [m for m in seen["messages"] if m.get("role") == "system"]
     assert len(system) == 1, "只该有一条 system"
     assert "你话很少" in system[0]["content"] and "用户叫小明" in system[0]["content"]
-    assert seen["tools"] == [], "空工具集要被尊重，不能退回 runtime 全集"
+    # 工具不归 Agent：可见集合来自 runtime 注册表（根包永远可见）+ 会话已开包。
+    assert [t["function"]["name"] for t in seen["tools"]] == ["run_command"]
     print("test_agent_identity_reaches_the_llm_request OK")
 
 

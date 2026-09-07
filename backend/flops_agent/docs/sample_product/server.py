@@ -259,7 +259,7 @@ async def main() -> None:
         {"content": "列好了。"},
     ]), "看看目录")
     mem = NotebookMemory()
-    agent = Agent(id="a1", name="小助手", instructions="话很少。", memory=mem, tools=[])
+    agent = Agent(id="a1", name="小助手", instructions="话很少。", memory=mem)
     await _demo("带人设与记忆（脚本）", ScriptedLLM([{"chunks": ["好的。"]}]), "我叫小明", agent=agent)
     await asyncio.sleep(0.05)
     print(f"    记忆：{mem.notes}")

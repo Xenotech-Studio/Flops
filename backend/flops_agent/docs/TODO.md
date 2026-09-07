@@ -44,12 +44,13 @@ md5 同干净 HEAD）。原 P5（运行时事实）收进 P3：它只是 `build_
 **余 P4**：bound_agent 解析结果挂 `session.agent`（现从 session.meta 自取，功能等价）。
 
 
-### 工具包机制归内核　`[第 1~3 步 ✅ 2026-09-08；余第 4 步]`
-注册表成为 `Runtime` 持有的 `ToolRegistry`（包声明 `register_package` 正式 API，默认实例保旧写法）；
-已开包成为 `Session.opened_packages`（内核写权 + patch_meta 落盘 + 从历史重放）；开关包导航工具
-内核自带；扁平 `Runtime(tools=…)` 变成注册进根包的语法糖，默认执行器走注册表。**余第 4 步**：
-`Runner.visible_tools()`（根 + 已开包 − 提供者不在线 − 对模型多余）替代产品 `build_available_tools_for_chat`，
-删 `Agent.tools`；产品只剩包声明（含 `requires`）与两个能力 seam。
+### 工具包机制归内核　`[✅ 2026-09-08]`
+注册表成为 `Runtime` 持有的 `ToolRegistry`（包声明 `register_package` 正式 API、`requires` /
+`hidden_when` 能力标签，默认实例保旧写法）；已开包与叠加包成为 `Session` 字段（内核写权 +
+patch_meta 落盘 + 从历史重放）；开关包导航工具内核自带；`Runner.available_capabilities()` +
+`Runner.visible_tools()` 取代产品的可见工具推导（180 组合逐字节同旧实现）；`Agent.tools` 删除；
+扁平 `Runtime(tools=…)` 是登记进根包的语法糖，默认执行器走注册表。产品只剩：包声明与能力标签、
+`flops_capabilities`（执行端 / 资源节点 / 模型视觉 → 标签）、`local_exec_command` 一处投影。
 
 ### 会话挂起态的持久化承载　`[✅ 2026-07-23]`
 `Session.suspended_field`（Flops 映射 `pending_user_interaction` 会话 meta 字段）已

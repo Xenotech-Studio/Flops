@@ -40,7 +40,7 @@ from typing_extensions import override
 import asyncio
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, cast, Set
 
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session
@@ -126,7 +126,6 @@ class Runner:
         """本轮的解密密钥（零知识加密下由请求带入，内核只透传）。"""
         self.context: Any = None
         """宿主的本轮上下文（``Runtime.start(context=…)`` 透传，内核不解释）。"""
-        self._schemas: List[Dict[str, Any]] = runtime.tool_schemas
 
     # ── 便捷访问 ─────────────────────────────────────────────────────────────
 
@@ -613,26 +612,38 @@ class Runner:
         不知道请求长什么样。
         """
         request: Dict[str, Any] = {"messages": self.messages, "stream": True}
-        if self._schemas:
-            request["tools"] = self._schemas
+        tools = self.visible_tools()
+        if tools:
+            request["tools"] = tools
         if getattr(self.runtime, "model", None):
             request["model"] = self.runtime.model
         request.update(getattr(self.runtime, "completion_kwargs", None) or {})
         agent = self.agent
         if agent is not None:
-            # 身份最后写：要能覆盖 runtime 的默认（模型、工具集），system 放最前。
+            # 身份最后写：要能覆盖 runtime 的默认模型，system 放最前。
             agent_soul = await agent.persona(self.session, query=self.query)
             agent_memory = await agent.recall(self.session, query=self.query)
             system = self.build_system_prompt(agent_soul, agent_memory)
             if system.strip():
                 request["messages"] = _with_system(self.messages, system)
-            if agent.tools is not None:
-                request["tools"] = list(agent.tools)      # 空列表 = 明确不给工具
             if agent.model:
                 request["model"] = agent.model
         # 静默救回的注入放最后一道 —— 它必须落在身份之后，
         # 否则重排 messages 会把引导挤掉。
         return self.apply_reply_rescue(request)
+
+    def available_capabilities(self) -> Set[str]:
+        """宿主此刻具备的能力标签（覆写点，默认空集）。与注册表里包 / 工具的 ``requires`` 与
+        ``hidden_when`` 对表，决定本步哪些工具可见：如执行端在线时给 ``"executor:online"``
+        及其能力位；模型自己能看图时给 ``"model:vision"``。标签语义由宿主自定，内核只做集合运算。"""
+        return set()
+
+    def visible_tools(self) -> List[Dict[str, Any]]:
+        """本步模型能看到的工具（litellm 格式）。覆写点，默认 = 根导航 + 会话有效已开包里的工具，
+        经注册表按能力标签过滤（:meth:`ToolRegistry.visible_tools`）。宿主要对某个工具做投影
+        （按能力裁字段）可覆写：先 ``super()`` 再改。"""
+        domains = ["/tools"] + self.session.effective_packages
+        return self.runtime.registry.visible_tools(domains, self.available_capabilities())
 
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
         """把身份文本组织成 system 的**内容**。覆写点。
@@ -653,7 +664,7 @@ class Runner:
             system_prompt.append(agent_memory.strip())
 
         # 产品常加的段（覆写本方法，在合适位置 append 即可）：平台规则（静态常量）、
-        # 工具简报（由 self._schemas 派生）、运行时事实（日期/设备/开着的包，每步变，
+        # 工具简报（由 visible_tools 派生）、运行时事实（日期/设备/开着的包，每步变，
         # 一般放最后）。连接符也在这里改；改完同步 golden 之类的字节锁测试。
         return "\n\n".join(system_prompt)
 
@@ -866,7 +877,7 @@ class Runner:
             user_id=self.session.owner_id,
             conversation_id=self.session.session_id,
             function_name=call.function.name,
-            tool_domains=["/tools"] + self.session.opened_packages,
+            tool_domains=["/tools"] + self.session.effective_packages,
             registry=self.runtime.registry,
             session=self.session,
             runtime=self.runtime,
