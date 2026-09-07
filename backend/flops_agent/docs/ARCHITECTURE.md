@@ -180,10 +180,9 @@ run.done / run.status             # 终态
 
 它是**纯提供者**：对外只有两个文本方法 `persona(session, query)`（默认返回静态
 `instructions`）与 `recall(session, query)`（经 Memory seam，失败降级为空串），外加
-tools / model 两项数据。怎么把这些放进 LLM 请求是 Runner 的事：`Runner.build_request`
+model 一项数据。怎么把这些放进 LLM 请求是 Runner 的事：`Runner.build_request`
 从 Agent 读、`Runner.build_system_prompt(agent_soul, agent_memory)` 组织 system 的内容（覆写点，默认
-人设在前记忆在后）。Agent 不知道请求长什么样 —— 请求是 wire 层的形状，身份不是
-（设计记录见 `IDENTITY_ASSEMBLY_DESIGN.md`）。
+人设在前记忆在后）。Agent 不知道请求长什么样 —— 请求是 wire 层的形状，身份不是。
 
 之所以是独立名词而非 `Runtime` 的配置：**一个进程里可以有多个人设**，
 它们共享同一个 LLM 客户端与数据库。若把人设塞进 Runtime，两个 agent 就得两个 Runtime，

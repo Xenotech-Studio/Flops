@@ -35,7 +35,7 @@ recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/f
 
 
 ### 身份组装（`Agent.persona` / `Runner.build_system_prompt`）/ 多人设 `session.agent`　`[P1~P3 ✅ 2026-09-07；余 P4]`
-设计与迁移记录：`docs/IDENTITY_ASSEMBLY_DESIGN.md`。形状已定型：Agent 是纯提供者
+形状见 ARCHITECTURE §2.5 Agent 与 §3.1 Runner。形状已定型：Agent 是纯提供者
 （`persona()` / `recall()` 两个覆写点 + tools/model 数据），Runner 从 Agent 读并经
 可覆写的 `build_system_prompt()` 组织 system、`build_request` 装配请求 —— Agent 不吃
 request。Flops 已走通：`FlopsAgent.persona` 动态读 SOUL（SOUL 属记忆命名空间，无静态

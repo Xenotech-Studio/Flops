@@ -102,4 +102,4 @@
 
 ## 8. 延伸阅读
 
-- 流式事件中的 **`type: usage`** 与对话字段更新，与 **chat_v2** 行为一并见 [chat-v2-streaming.md](./chat-v2-streaming.md)、[STREAMING-FORMAT.md](./STREAMING-FORMAT.md)。
+- 流式事件中的 **`type: usage`** 与对话字段更新，与 **chat_v2** 行为一并见 [STREAMING-FORMAT.md](./STREAMING-FORMAT.md)、[chat_request_walkthrough.md](./chat_request_walkthrough.md)。

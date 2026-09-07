@@ -175,7 +175,7 @@ drive
 - system 的每个字节都影响模型行为与 dashscope 缓存命中，golden 的 `tests/golden/server/*.system.txt` 逐字节锁着。
 
 内核与产品的分工：内核定"Runner 从 Agent **读**文本（`persona()` / `recall()`）再组织成 system"，Agent 不知道请求长什么样；
-产品只多加了六段平台内容。设计记录见 [IDENTITY_ASSEMBLY_DESIGN.md](../backend/flops_agent/docs/IDENTITY_ASSEMBLY_DESIGN.md)。
+产品只多加了六段平台内容。
 
 ## 第九站：发出去、落盘、快照
 
