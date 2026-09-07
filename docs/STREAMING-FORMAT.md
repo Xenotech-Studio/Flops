@@ -8,7 +8,7 @@
 - **Content-Type**：`text/event-stream`
 - **每条推送**：一行 `data: <JSON>`，以 `\n\n` 结尾。JSON 为 UTF-8 编码。
 
-各端统一使用 **`/api/conversations/{id}/chat_v2`**：agent 循环跑在与 HTTP 连接解耦的 run 里，支持多订阅与刷新后恢复；服务端机制见 [chat_request_walkthrough.md](./chat_request_walkthrough.md)。
+各端统一使用 **`/api/conversations/{id}/chat_v2`**：agent 循环跑在与 HTTP 连接解耦的 run 里，支持多订阅与刷新后恢复；服务端机制见 [CHAT-REQUEST-WALKTHROUGH.md](./CHAT-REQUEST-WALKTHROUGH.md)。
 
 ## 通用字段约定
 

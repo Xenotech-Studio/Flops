@@ -1,7 +1,7 @@
 # Flops 网站并发与事件循环
 
 本文说明 Flops **Web API 进程**在多用户、多请求下的并发模型：哪些并行、哪些串行、事件循环怎么被保护，以及扩展时的注意点。
-一次 chat 请求从入口到收尾的完整路径见 [chat_request_walkthrough.md](./chat_request_walkthrough.md)。
+一次 chat 请求从入口到收尾的完整路径见 [CHAT-REQUEST-WALKTHROUGH.md](./CHAT-REQUEST-WALKTHROUGH.md)。
 
 ---
 
@@ -85,6 +85,6 @@
 
 ## 相关文档
 
-- [chat_request_walkthrough.md](./chat_request_walkthrough.md) —— 一次请求的完整路径
+- [CHAT-REQUEST-WALKTHROUGH.md](./CHAT-REQUEST-WALKTHROUGH.md) —— 一次请求的完整路径
 - [HOT-RELOAD-RESILIENCE.md](./HOT-RELOAD-RESILIENCE.md) —— 进程重启不打断对话
 - [STREAMING-FORMAT.md](./STREAMING-FORMAT.md) —— SSE 事件协议

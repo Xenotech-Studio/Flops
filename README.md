@@ -72,7 +72,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ## How the system works
 
-> **想知道一次对话请求在服务端到底经过了什么**：读 [docs/chat_request_walkthrough.md](docs/chat_request_walkthrough.md)。
+> **想知道一次对话请求在服务端到底经过了什么**：读 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md)。
 > 它按十站把一条 `chat_v2` 请求从 HTTP 入口跟到把结果读回来，每一步都链到对应代码行；引用受 CI 校验，代码改了行号会跟着走，
 > 不会读到过期的说明。下面这一节只是概览。
 
@@ -101,7 +101,7 @@ cd FlopsWeb && npm install && npm run dev
 3. 即：多轮「模型 → 可能调工具 → 把结果喂回模型」直到得到最终回复。
 
 循环本体在内核 `backend/flops_agent`（`Runner.drive` / `loop` / `run_step`），Flops 只覆写钩子；每一步在生产代码里
-落在哪见 [docs/chat_request_walkthrough.md](docs/chat_request_walkthrough.md) 第四站起，内核设计见
+落在哪见 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md) 第四站起，内核设计见
 [backend/flops_agent/docs/ARCHITECTURE.md](backend/flops_agent/docs/ARCHITECTURE.md)。
 
 ### 工具系统

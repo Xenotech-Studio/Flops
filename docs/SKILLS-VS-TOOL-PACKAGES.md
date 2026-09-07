@@ -97,4 +97,4 @@ Flops 现状：`tools/navigation.py` 读写 Redis 中 `opened_tool_packages`；`
 | 每步可用工具组装与执行闸 | `server.py`（聊天流式主循环内） |
 | 截断后 open 状态重放 | `server.py`（`_replay_opened_tool_packages_from_messages`） |
 
-与流式对话一并阅读：[一次 chat 请求的走读](./chat_request_walkthrough.md)。
+与流式对话一并阅读：[一次 chat 请求的走读](./CHAT-REQUEST-WALKTHROUGH.md)。
