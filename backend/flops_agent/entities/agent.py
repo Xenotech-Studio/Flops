@@ -45,6 +45,9 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
+from flops_agent.entities.query import Query
+from flops_agent.entities.session import Session
+
 logger = logging.getLogger(__name__)
 
 
@@ -97,7 +100,8 @@ class Agent:
     # ── 组装进请求 ───────────────────────────────────────────────────────────
 
     async def compose_request(
-        self, request: Dict[str, Any], *, session: Any = None, query: Any = None
+        self, request: Dict[str, Any], *,
+        session: Optional[Session] = None, query: Optional[Query] = None,
     ) -> Dict[str, Any]:
         """把身份组装进一次 LLM 请求。就地改并返回同一个 dict。
 
@@ -133,7 +137,7 @@ class Agent:
             logger.exception("agent %s recall failed", self.id or self.name)
             return ""
 
-    def schedule_remember(self, session: Any) -> Optional[asyncio.Task]:
+    def schedule_remember(self, session: Session) -> Optional[asyncio.Task]:
         """安排回合结束后的记忆更新。**立即返回**，不等它跑完。
 
         为什么不 await：``remember`` 往往是几次 LLM 调用，await 它意味着订阅者的流
