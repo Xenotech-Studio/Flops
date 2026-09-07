@@ -103,6 +103,7 @@ import CocoderFileTree from '../cocoder-ui-core/components/CocoderFileTree.jsx';
 import CocoderAddRootModal from '../cocoder-ui-core/components/CocoderAddRootModal.jsx';
 import { rootIdFor, parseRootId, rootFromId, pathBasename } from '../cocoder-ui-core/lib/cocoderFs.js';
 import { isGitTabKey, parseGitTabKey, gitTabKeyFor } from '../cocoder-ui-core/lib/cocoderGitTab.js';
+import { isLensTabKey, parseLensTabKey, lensTabKeyFor } from '../cocoder-ui-core/lib/cocoderLensTab.js';
 import { useCocoderDeviceList } from '../cocoder-ui-core/lib/useCocoderDeviceList.js';
 import {
   terminalKeyFor,
@@ -730,14 +731,14 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
  * **必须共用本函数**——否则改的桶和显示的桶不一致，分隔条怎么拖都不动。
  *   · coplanner → 宽
  *   · cowriter → 仅 flowbase 文档宽
- *   · cocoder → **仅 git 窗口宽**（git graph 需横向空间，走 flowbase 宽桶）；普通文件树/文件
- *     走窄桶，但用 cocoder **专用** 窄桶 cocoderPaneWidth（独立 storage + 固定默认），不与 cowriter
- *     散文共享，避免继承散文的窄持久化值导致首开特别窄。
+ *   · cocoder → **仅 git 窗口 / 磁盘透镜宽**（git graph、treemap 都需横向空间，走 flowbase 宽桶）；
+ *     普通文件树/文件走窄桶，但用 cocoder **专用** 窄桶 cocoderPaneWidth（独立 storage + 固定默认），
+ *     不与 cowriter 散文共享，避免继承散文的窄持久化值导致首开特别窄。
  */
-function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab }) {
+function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab, cocoderActiveLensTab }) {
   if (chatLayoutMode === 'coplanner') return true;
   if (chatLayoutMode === 'cowriter') return cowriterDocKind === 'flowbase';
-  if (chatLayoutMode === 'cocoder') return !!cocoderActiveGitTab;
+  if (chatLayoutMode === 'cocoder') return !!cocoderActiveGitTab || !!cocoderActiveLensTab;
   return false;
 }
 
@@ -1532,6 +1533,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     () => (cocoderActiveFileKey && isGitTabKey(cocoderActiveFileKey) ? parseGitTabKey(cocoderActiveFileKey) : null),
     [cocoderActiveFileKey],
   );
+  // 当前激活的磁盘透镜 tab { deviceId, path } | null：同 cocoderActiveGitTab 套路，驱动 CocoderPane
+  // 的磁盘透镜视图 + pane 宽度桶判定（治理走同一个 isFlowbaseWidthKind）。
+  const cocoderActiveLensTab = useMemo(
+    () => (cocoderActiveFileKey && isLensTabKey(cocoderActiveFileKey) ? parseLensTabKey(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
@@ -1887,7 +1894,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     e.stopPropagation();
     // 拖拽目标定桶与渲染侧(leftPaneDocKind)共用 isFlowbaseWidthKind，避免改的桶≠显示的桶导致拖不动。
     // cocoder：git tab 走 flowbase 宽桶、普通文件走 cocoder 专用窄桶（独立持久化，对齐 Desktop）。
-    const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab });
+    const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab, cocoderActiveLensTab });
     const cc = !fb && chatLayoutMode === 'cocoder';
     cowriterResizeTargetIsFlowbaseRef.current = fb;
     cowriterResizeTargetIsCocoderRef.current = cc;
@@ -1898,7 +1905,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         ? cocoderPaneWidthRef.current
         : cowriterPaneWidthRef.current;
     setCowriterPaneResizing(true);
-  }, [chatLayoutMode, cowriterDocKind, cocoderActiveGitTab]);
+  }, [chatLayoutMode, cowriterDocKind, cocoderActiveGitTab, cocoderActiveLensTab]);
 
   const onCowriterChatContentResizeStart = useCallback((e) => {
     e.preventDefault();
@@ -2471,7 +2478,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cocoderRootsRef = useRef(cocoderRoots);
   cocoderRootsRef.current = cocoderRoots;
   const cocoderActiveFile = useMemo(
-    () => (cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null),
+    () =>
+      cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) && !isLensTabKey(cocoderActiveFileKey)
+        ? parseRootId(cocoderActiveFileKey)
+        : null,
     [cocoderActiveFileKey],
   );
   const cocoderOpenFiles = useMemo(
@@ -2482,6 +2492,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           if (isGitTabKey(k)) {
             const g = parseGitTabKey(k) || { deviceId: '', path: '' };
             return { key: k, kind: 'git', deviceId: g.deviceId, path: g.path, name: pathBasename(g.path) || g.path || 'Git' };
+          }
+          if (isLensTabKey(k)) {
+            const l = parseLensTabKey(k) || { deviceId: '', path: '' };
+            return { key: k, kind: 'lens', deviceId: l.deviceId, path: l.path, name: pathBasename(l.path) || l.path || '磁盘透镜' };
           }
           const { deviceId, path } = parseRootId(k);
           return { key: k, kind: 'file', deviceId, path, name: pathBasename(path) || path };
@@ -2681,6 +2695,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (k && isGitTabKey(k)) closeCocoderFile(k);
   }, [closeCocoderFile]);
 
+  /* ───────── 磁盘透镜 handlers（M1，照 openCocoderGitGraph 同一套）───────── */
+  // 文件树目录菜单「磁盘透镜」→ 以一条普通 tab 打开 treemap 面板（key=lens:{deviceId}:{absPath}）。
+  const openCocoderDiskLens = useCallback(
+    (deviceId, path) => {
+      const dev = String(deviceId || '').trim();
+      const p = String(path || '').trim();
+      if (!dev || !p) return;
+      const key = lensTabKeyFor(dev, p);
+      const prev = cocoderOpenFileKeysRef.current;
+      const list = prev.includes(key) ? prev : [...prev, key];
+      setCocoderOpenFileKeys(list);
+      setCocoderActiveFileKey(key);
+      persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, list, key);
+    },
+    [persistCocoderLayout],
+  );
+  const closeCocoderDiskLens = useCallback(() => {
+    const k = String(cocoderActiveFileKeyRef.current || '').trim();
+    if (k && isLensTabKey(k)) closeCocoderFile(k);
+  }, [closeCocoderFile]);
+
   /* ───────── 终端面板 handlers（W5，照 Desktop）───────── */
   const forgetCocoderTerminalCreatable = useCallback((termId) => {
     const t = String(termId || '').trim();
@@ -2702,7 +2737,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (!dev) {
         const activeKey = String(cocoderActiveFileKeyRef.current || '').trim();
         if (activeKey)
-          dev = (isGitTabKey(activeKey) ? parseGitTabKey(activeKey)?.deviceId : parseRootId(activeKey).deviceId) || '';
+          dev =
+            (isGitTabKey(activeKey)
+              ? parseGitTabKey(activeKey)?.deviceId
+              : isLensTabKey(activeKey)
+                ? parseLensTabKey(activeKey)?.deviceId
+                : parseRootId(activeKey).deviceId) || '';
       }
       if (!dev) {
         const firstRoot = (cocoderOpenProjectIdsRef.current || []).find(
@@ -2902,7 +2942,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (remaining.length === 0) { closeCocoderMode(); return; }
       const { deviceId: rmDev, path: rmPath } = parseRootId(id);
       const underRemoved = (fileKey) => {
-        const parsed = isGitTabKey(fileKey) ? parseGitTabKey(fileKey) : parseRootId(fileKey);
+        const parsed = isGitTabKey(fileKey)
+          ? parseGitTabKey(fileKey)
+          : isLensTabKey(fileKey)
+            ? parseLensTabKey(fileKey)
+            : parseRootId(fileKey);
         if (!parsed) return false;
         return parsed.deviceId === rmDev && String(parsed.path).startsWith(rmPath);
       };
@@ -3402,7 +3446,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // 左区（cowriter | coplanner | cocoder）是否可见 + 当前内容类型（coplanner/cocoder 走 flowbase 宽版桶）。
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
   // 宽度桶 kind：与拖拽侧共用 isFlowbaseWidthKind。cocoder git tab→flowbase 宽、普通文件→document 窄（自适应）。
-  const leftPaneDocKind = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab })
+  const leftPaneDocKind = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab, cocoderActiveLensTab })
     ? 'flowbase'
     : chatLayoutMode === 'cocoder'
       ? 'document'
@@ -8535,6 +8579,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onToggleSafeMode={toggleCocoderSafeMode}
                   onOpenTerminal={openCocoderTerminal}
                   onOpenGitGraph={openCocoderGitGraph}
+                  onOpenDiskLens={openCocoderDiskLens}
                   headerSlot={
                     <SidebarModeSwitcher
                       mode={chatLayoutMode}
@@ -8704,6 +8749,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onOpenGitGraph={openCocoderGitGraph}
                   gitView={cocoderActiveGitTab}
                   onCloseGitView={closeCocoderGitGraph}
+                  onOpenDiskLens={openCocoderDiskLens}
+                  lensView={cocoderActiveLensTab}
+                  onCloseDiskLens={closeCocoderDiskLens}
                   paneActive
                 />
                 <div
