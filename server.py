@@ -14970,6 +14970,9 @@ async def chat_stream(
         # start() 内无 await：Run 构造（create_run 落盘 + latest 索引 + 池注册）在同一
         # 同步段完成，驱动任务在下一个 await 点才起跑。TTS / prelude 帧 / teardown /
         # 会话日志 / 计时器全部由 Runner 自绑自算。
+        # keys：明文对话与加密对话走同一条路——加密与否只在上面 unwrap_request_keys 里判断
+        # 一次，未加密的位就是 None（两位独立：对话加密而 agent 未加密时 k_agent 为 None）。
+        # 内核原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
         run = runtime.start(
             session, _query, run_id=run_id,
             keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},

@@ -3,7 +3,7 @@
 > 按执行顺序走一遍：用户发一条消息，到 system prompt 拼好发给模型，再到上下文环的数字被读回来。
 > 截至 2026-09-07（commit 85de253 之后）。代码引用的写法：链接文字是反引号包住的一段**唯一片段**，链接目标是文件路径；片段须在目标文件里恰好出现一次，
 > `scripts/check_doc_refs.py` 在 pre-commit / CI 里校验，文档过期会被当场逮住。不用行号——行号会漂。
-> 每站只说"在哪、做什么、为什么这样"。
+> 每站只说"在哪、做什么、为什么这样"。第四站是主循环的骨架，之后五站是循环里的关键环节。
 
 ## 全景
 
@@ -47,13 +47,16 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
 
 1. **装载**：`unwrap_request_keys` 把请求带来的 K_conv / K_agent 放进 contextvar（零知识：服务器不持钥匙，
    只在这次请求的上下文里有）；`runtime.load_session` 经 FlopsDatabase 装会话。
+   **明文对话走的是同一条路**：加密与否只在 `unwrap_request_keys` 里判断一次，未加密的位返回 `None`，
+   后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
+   两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，内核不管。
-3. **起 run**：[`run = runtime.start(`](../server.py#L14973) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`run = runtime.start(`](../server.py#L14976) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
-## 第三站：起 run
+## 第三站：起 run 和订阅
 
-`Runtime.start` 末尾，[`async def _drive() -> None:`](../backend/flops_agent/engine/runtime.py#L585)
+**起 run**。`Runtime.start` 末尾，[`async def _drive() -> None:`](../backend/flops_agent/engine/runtime.py#L585)
 
 ```python
 async def _drive() -> None:
@@ -70,15 +73,43 @@ run.task = asyncio.create_task(_drive())
 - `create_task`：**同进程、同事件循环里的一个后台协程**，不是线程也不是进程。`start` 不等它，立刻返回 `run` 把手。
 - `start()` 内部没有 await：Run 构造、落盘、池注册在同一同步段完成，后台任务到下一个 await 点才开跑。
 
-"执行与订阅分离"就落在这里：执行已在后台推进，订阅者来去不影响它。
-
-## 第四站：订阅
-
-[`async def _chat_v2_subscribe_stream(`](../server.py#L9280)：对 `run.subscribe(from_cursor)` 的薄包装，三条约定：
+**订阅**。端点拿到 `run` 把手后返回 SSE，内容是 [`async def _chat_v2_subscribe_stream(`](../server.py#L9280)：对 `run.subscribe(from_cursor)` 的薄包装，三条约定：
 
 - 回放段（来自合并后的日志）原样吐，不注入游标；
 - 实时段注入 `_replay_from` 游标，断线重连从游标续；
 - SIGTERM 时抢在 ASGI cancel 之前吐 `reload_pending`，让客户端知道要重连。
+
+"执行与订阅分离"就落在这两段之间：执行已在后台推进，订阅者来去不影响它；断线重连只是再订阅一次、从游标续。
+
+## 第四站：主循环 `drive`
+
+后台协程里跑的就是 [`async def drive(self) -> RunStatus:`](../backend/flops_agent/engine/runner.py#L145)。它是一轮执行的总控，
+**产品没有覆写它**；后面五站都是它里面的环节。骨架（内核）：
+
+```
+drive
+  accept_query            贡献落位：Query 进会话（新消息 append / 重答截断 …）
+  on_loop_start
+  loop                    ← 产品覆写了外壳，步循环仍是内核的（见下）
+    while True:
+      取消？→ STOPPED      max_steps 到？→ DONE
+      run_step            一步：plan_step → 调模型 → 落 assistant → 派发工具
+      挂起？→ SUSPENDED    should_continue？否 → DONE
+      step += 1
+  finalize                落库 + 安排记忆更新（后台）
+  run.finish(status)      RunStore 落终态；订阅者收到结束
+  撤会话活跃标记 / 处理挂起标记
+```
+
+产品的 [`async def loop(self) -> RunStatus:`](../backend/conversation_system/flops_runner.py#L849) 是"外壳包内核"：
+prelude 帧 → `_assemble_run_context`（第五站）→ 模型 / Key 门槛 + 入场帧 → **`await super().loop()`**（步循环
+归内核，内核逐步调产品覆写的 `run_step`）→ 错误归类成用户可读文案 → finally：TTS 收尾、`run.finish()`、teardown。
+
+一步之内（内核 `run_step`，产品覆写但顺序同）：`plan_step`（含第六站 `_prepare_step`）→ `stream_llm`（第九站发请求、
+消费流）→ `build_reply` 落 assistant 轮 → 有工具调用则 `prepare_dispatch` + 逐个 `handle_tool_call`（挂起就在这里返回）
+→ 吸收本步到达的插队输入 → 返回是否继续。
+
+下面五站按这个顺序展开循环里的关键环节。
 
 ## 第五站：run 开始的一次性装配
 
