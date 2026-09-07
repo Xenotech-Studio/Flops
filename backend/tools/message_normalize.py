@@ -1003,47 +1003,10 @@ def _collect_recent_dialog_context(messages, max_items: int = 10):
 
 
 def replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str]:
-    """
-    根据消息历史重放 open_tool_packages / close_tool_packages 调用，
-    返回截断后应有的 opened_tool_packages 列表（与 navigation 的语义一致）。
-    """
-    opened_set = set()
-    for msg in messages:
-        if msg.get("role") != "assistant":
-            continue
-        tool_calls = msg.get("tool_calls") or []
-        for tc in tool_calls:
-            if not isinstance(tc, dict):
-                continue
-            func = tc.get("function") or {}
-            name = func.get("name")
-            args_raw = func.get("arguments")
-            if not name or name not in ("open_tool_packages", "close_tool_packages"):
-                continue
-            if isinstance(args_raw, dict):
-                args = args_raw
-            else:
-                try:
-                    args = json.loads(args_raw) if args_raw else {}
-                except Exception:
-                    args = {}
-            if not isinstance(args, dict):
-                continue
-            package_paths = args.get("package_paths")
-            if isinstance(package_paths, str):
-                package_paths = [package_paths]
-            if not isinstance(package_paths, list):
-                continue
-            for p in package_paths:
-                p = (p or "").strip()
-                if not p or p == "/tools":
-                    continue
-                if name == "open_tool_packages":
-                    if p.startswith("/tools/"):
-                        opened_set.add(p)
-                elif name == "close_tool_packages":
-                    opened_set.discard(p)
-    return sorted(opened_set)
+    """按历史重放 open/close_tool_packages，得到截断后应有的已开包列表。实现在内核
+    ``Session.opened_packages_from_history``（开关包语义归内核）。"""
+    from flops_agent.entities.session import Session
+    return Session.opened_packages_from_history(messages)
 
 
 from tools.executor_routing import _online_executor_device_ids  # noqa: E402

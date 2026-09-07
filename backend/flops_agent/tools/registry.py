@@ -50,6 +50,9 @@ class ToolContext:
     agent_ctx: Optional[Any] = None
     #: 本次分发用的注册表（``Runtime.registry``）。None = 模块默认实例。
     registry: Optional["ToolRegistry"] = None
+    #: 本次 run 的会话与运行时（内核工具如开关包要改会话状态并落盘）。run 外调用可为 None。
+    session: Optional[Any] = None
+    runtime: Optional[Any] = None
 
 
 def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolContext"], Any]:
@@ -71,8 +74,12 @@ def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolCon
                         kwargs["stream_sink"] = ctx.stream_sink
                 except (ValueError, TypeError):
                     pass
-            return await fn(**kwargs)
-        return await fn(arguments)
+            result: Any = fn(**kwargs)
+        else:
+            result = fn(arguments)
+        if inspect.isawaitable(result):          # 同步函数也能当工具（扁平 tools=[fn] 的写法）
+            result = await result
+        return result
 
     return _adapter
 

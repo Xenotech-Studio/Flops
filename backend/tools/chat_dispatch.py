@@ -98,6 +98,9 @@ async def execute_tool(
     client_ip: Optional[str] = None,
     stream_sink: Optional[Callable[[dict], None]] = None,
     flops_authorization: Optional[str] = None,
+    session: Any = None,
+    runtime: Any = None,
+    registry: Any = None,
 ):
     """
     执行工具。流式「写什么、何时写」由可选的 stream_sink 决定（见本文件「工具流式：封装边界」注释块）。
@@ -147,6 +150,9 @@ async def execute_tool(
         stream_sink=stream_sink,
         flops_authorization=flops_authorization,
         request_id=str(getattr(tool_call, "id", "") or "") or None,
+        registry=registry,
+        session=session,
+        runtime=runtime,
     )
 
     # 资源节点工具（Phase 1：微信）：经 INVOKE 下发到用户绑定的资源节点，走独立执行器（非 executor 路径）。
@@ -177,6 +183,9 @@ class _FlopsToolExecutor:
             client_ip=ctx.client_ip,
             stream_sink=ctx.stream_sink,
             flops_authorization=ctx.flops_authorization,
+            session=ctx.session,
+            runtime=ctx.runtime,
+            registry=ctx.registry,
         )
 
 class _FlopsLLMClient:

@@ -47,8 +47,6 @@ from flops_agent.seams.database import sync_session
 from .execution import Run, RunStatus
 from .interaction import UNSET, Interaction, InteractionKind, StepPlan
 from .loop import (
-    _CallableToolExecutor,  # pyright: ignore[reportPrivateUsage] —— loop.py 明确标注这些是内核共用件
-    _normalize_tools,  # pyright: ignore[reportPrivateUsage]
     _result_to_content,  # pyright: ignore[reportPrivateUsage]
     _StreamAccumulator,  # pyright: ignore[reportPrivateUsage]
     _tc_to_openai,  # pyright: ignore[reportPrivateUsage]
@@ -128,7 +126,7 @@ class Runner:
         """本轮的解密密钥（零知识加密下由请求带入，内核只透传）。"""
         self.context: Any = None
         """宿主的本轮上下文（``Runtime.start(context=…)`` 透传，内核不解释）。"""
-        self._schemas, self._fn_map = _normalize_tools(runtime.tools or [])
+        self._schemas: List[Dict[str, Any]] = runtime.tool_schemas
 
     # ── 便捷访问 ─────────────────────────────────────────────────────────────
 
@@ -858,10 +856,7 @@ class Runner:
 
     async def execute_tool(self, call: Any) -> Any:
         """实际执行一次工具调用。"""
-        executor = getattr(self.runtime, "executor", None)
-        if executor is None:
-            executor = _CallableToolExecutor(self._fn_map)
-        return await executor.execute(call, self.tool_context(call))
+        return await self.runtime.executor.execute(call, self.tool_context(call))
 
     def tool_context(self, call: Any) -> Any:
         """构造交给执行器的上下文。产品可在此补自己的维度。"""
@@ -871,8 +866,10 @@ class Runner:
             user_id=self.session.owner_id,
             conversation_id=self.session.session_id,
             function_name=call.function.name,
-            tool_domains=[],
+            tool_domains=["/tools"] + self.session.opened_packages,
             registry=self.runtime.registry,
+            session=self.session,
+            runtime=self.runtime,
         )
 
     async def after_tool(self, call: Any, result: Any) -> Any:

@@ -213,8 +213,6 @@ from tools.registry import (
 )
 from tools.navigation import (
     set_redis_client,
-    open_tool_packages_handler,
-    close_tool_packages_handler,
     select_default_executor_for_current_session_handler,
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
@@ -7112,16 +7110,6 @@ init_tool_registry()
 # helper 仍在本产品仓库内直接引用。dispatcher 命中 _uhandler 即走这里，行为不变。
 # 分组迁移：general → flowtask → flowdoc → 4 个 helper-dependent；迁完删空 elif 链。
 # ── general tools ──────────────────────────────────────────────────────────
-async def _u_open_tool_packages(arguments, ctx):
-    package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
-    return await open_tool_packages_handler(package_paths, ctx.user_id, ctx.conversation_id)
-
-
-async def _u_close_tool_packages(arguments, ctx):
-    package_paths = arguments.get("package_paths") if isinstance(arguments, dict) else arguments
-    return await close_tool_packages_handler(package_paths, ctx.user_id, ctx.conversation_id)
-
-
 async def _u_select_default_executor_for_current_session(arguments, ctx):
     raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
     return await select_default_executor_for_current_session_handler(raw_ex, ctx.user_id, ctx.conversation_id)
@@ -7256,8 +7244,6 @@ async def _u_read_image(arguments, ctx):
 
 
 for _dom, _name, _adapter in [
-    ("/tools", "open_tool_packages", _u_open_tool_packages),
-    ("/tools", "close_tool_packages", _u_close_tool_packages),
     ("/tools", "select_default_executor_for_current_session", _u_select_default_executor_for_current_session),
     ("/tools/general", "get_current_time", _u_get_current_time),
     ("/tools/astro", "get_moon_phase", _u_get_moon_phase),

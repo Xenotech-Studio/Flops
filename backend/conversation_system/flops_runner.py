@@ -1190,11 +1190,7 @@ class FlopsRunner(Runner):
     def _step_tool_facts(self) -> Tuple[List[str], List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
         """本步工具事实：(已开包, 技能 overlay, 有效工具域, 在线执行端, 在线资源节点)。
         _prepare_step 与 run 开始的预建共用，保证两处看的是同一组事实。"""
-        _op = self.session.meta.get("opened_tool_packages") or []
-        if not isinstance(_op, list):
-            _op = []
-        _op = [p.strip() for p in _op
-               if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"]
+        _op = list(self.session.opened_packages)      # 内核维护的会话状态（开关包工具改它并落盘）
         _sk = self.session.meta.get("skill_tool_package_overlay") or []
         if not isinstance(_sk, list):
             _sk = []
@@ -1839,6 +1835,7 @@ class FlopsRunner(Runner):
                 function_name=tool_name,
                 tool_domains=self.tool_domains_current or ["/tools"],
                 client_ip=self.client_ip,
+                registry=self.runtime.registry, session=self.session, runtime=self.runtime,
             ))
 
         # 策略强制确认（policy_force_confirm）：工具自己声明「这个动作必须让用户点头」，
@@ -3531,6 +3528,7 @@ class FlopsRunner(Runner):
                 tool_domains=self.tool_domains_current or ["/tools"],
                 client_ip=self.client_ip,
                 stream_sink=_sink,
+                registry=self.runtime.registry, session=self.session, runtime=self.runtime,
             ),
         )
 

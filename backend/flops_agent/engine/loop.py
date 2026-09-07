@@ -107,27 +107,6 @@ class _StreamAccumulator:  # pyright: ignore[reportUnusedClass] —— 供 runne
         ]
 
 
-class _CallableToolExecutor:  # pyright: ignore[reportUnusedClass] —— 供 runner.py 跨文件 import
-    """Default zero-injection executor: call the Python function by name."""
-
-    def __init__(self, fn_map: Dict[str, Callable[..., Any]]):
-        self._fn = fn_map
-
-    async def execute(self, call: Any, ctx: Any) -> Any:
-        fn = self._fn.get(call.function.name)
-        if fn is None:
-            return {"error": f"unknown tool: {call.function.name}"}
-        raw = getattr(call.function, "arguments", None)
-        try:
-            args: Any = json.loads(raw) if isinstance(raw, str) else (raw or {})
-        except Exception:
-            args = {}
-        result = fn(**args) if isinstance(args, dict) else fn(args)
-        if inspect.isawaitable(result):
-            result = await result
-        return result
-
-
 def _normalize_tools(  # pyright: ignore[reportUnusedFunction] —— 供 runner.py 跨文件 import，同文件内确实未调用
     tools: List[Any],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Callable[..., Any]]]:

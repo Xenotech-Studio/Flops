@@ -378,6 +378,11 @@ patch_meta(session_id, fields)           元数据局部更新
   收到哨兵、终态落 store）再原样上抛，且不清会话标记（关停中断的 run 由 recovery 续跑）；显式
   `stop()` 后的硬取消经 `on_cancelled` + `Cancelled` 事件收尾。`on_run_end(status)` 在 `finish`
   之后调（取消路径也调，在上抛之前），只做本轮资源释放 —— 与 `finalize`（finish 之前，还能落库发帧）分工。
+- **工具包**：`ToolRegistry`（`Runtime.registry`）按路径分包登记工具与包元信息；一场会话开了哪些包是
+  `Session` 的正式字段（`opened_packages`，写权在内核：`Runtime.open_packages / close_packages`，
+  落盘走 `patch_meta`；截断历史后 `Session.opened_packages_from_history` 重放）；开关包两个导航工具
+  内核自带（`register_navigation_tools`），宿主只传文案。`Runtime(tools=[fn])` 是登记进根包的语法糖，
+  默认执行器 `DefaultToolExecutor` 按注册表分发（同步 / 异步函数都行）。
 - **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。

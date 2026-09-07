@@ -32,8 +32,6 @@ from tools.registry import (
 )
 from tools.navigation import (
     set_redis_client,
-    open_tool_packages_handler,
-    close_tool_packages_handler,
     select_default_executor_for_current_session_handler,
 )
 from tools.tool_defs import (
@@ -437,8 +435,9 @@ def init_tool_registry():
 
     # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
-    register_tool("/tools", "open_tool_packages", TOOL_OPEN_TOOL_PACKAGES, open_tool_packages_handler)
-    register_tool("/tools", "close_tool_packages", TOOL_CLOSE_TOOL_PACKAGES, close_tool_packages_handler)
+    # 开关包是内核自带的导航工具（会话状态 + 落盘都在内核）；这里只传产品文案。
+    from flops_agent.tools.navigation import register_navigation_tools
+    register_navigation_tools(open_def=TOOL_OPEN_TOOL_PACKAGES, close_def=TOOL_CLOSE_TOOL_PACKAGES)
     register_tool("/tools", "select_default_executor_for_current_session", TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION, select_default_executor_for_current_session_handler)
     register_tool("/tools", "memory_recall", TOOL_MEMORY_RECALL, memory_recall_handler)
 

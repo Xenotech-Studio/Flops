@@ -33,7 +33,8 @@ from flops_agent.entities.query import Query
 from .runner import Runner
 from flops_agent.seams.database import Database, sync_session
 from flops_agent.tools.registry import DEFAULT_REGISTRY, ToolRegistry
-from flops_agent.seams.executor import ToolExecutor
+from .loop import _normalize_tools  # pyright: ignore[reportPrivateUsage] —— 内核共用件
+from flops_agent.seams.executor import DefaultToolExecutor, ToolExecutor
 from flops_agent.seams.inbox import Inbox
 from flops_agent.seams.llm_client import LLMStreamClient
 from flops_agent.seams.run_store import RunStore
@@ -138,10 +139,22 @@ class Runtime:
     ):
         self.llm = llm
         self.tools = tools
+        # 扁平 ``tools=[fn | schema | {"schema", "fn"}]`` 是注册表的语法糖：登记进根包 ``/tools``
+        # （根包永远可见、无需打开）。没给 registry 时用一份**私有**注册表，别污染模块默认表。
+        schemas, fn_map = _normalize_tools(tools or [])
+        if registry is None and schemas:
+            registry = ToolRegistry()
         #: 工具注册表（包 + 工具）。None = 模块默认实例；同进程多个 Runtime 可各持一份。
         self.registry: ToolRegistry = registry if registry is not None else DEFAULT_REGISTRY
+        for schema in schemas:
+            name = str(cast(Dict[str, Any], schema.get("function") or {}).get("name") or "")
+            if name:
+                self.registry.register_tool("/tools", name, schema, fn_map.get(name))
+        #: 扁平列表的请求视图（LLM 看到的工具）。分包可见性归 Runner.visible_tools（下一步）。
+        self.tool_schemas: List[Dict[str, Any]] = schemas
         self.database = database
-        self.executor = executor
+        #: 工具执行 seam。默认走注册表分发（DefaultToolExecutor）；产品换成自己的（如经 WS 下发到执行端）。
+        self.executor: ToolExecutor = executor if executor is not None else DefaultToolExecutor()
         self.agent = agent
         self.runner: Type[Runner] = runner or Runner
         self.coalescer = coalescer
@@ -358,6 +371,67 @@ class Runtime:
         self._clear_session_active_run(session, run_id, reason=reason)
 
     # ── 会话挂起标记（与活跃标记同族；见 Session.suspended_field 注释）─────────
+
+    # ── 工具包：会话级开关（写权在内核，落盘走 patch_meta）────────────────────
+
+    def open_packages(self, session: Session, package_paths: Any) -> Dict[str, Any]:
+        """打开一个或多个工具包（累加，不关闭已有）。路径须在本 Runtime 的注册表里且有工具；
+        ``/tools`` 是根导航域，不算包。精确添加请求的包、不级联子包（子包要单独打开）。
+        返回给模型看的结果 dict。"""
+        paths, err = self._normalize_package_paths(package_paths, must_exist=True)
+        if err is not None:
+            return err
+        if not paths:
+            return {"success": False, "error": "未提供可打开的有效工具包路径"}
+        opened = set(session.opened_packages)
+        opened.update(paths)
+        result = sorted(opened)
+        self._set_opened_packages(session, result)
+        return {
+            "success": True,
+            session.opened_packages_field: result,
+            "message": f"已打开 {len(paths)} 个工具包（当前共打开 {len(result)} 个）",
+        }
+
+    def close_packages(self, session: Session, package_paths: Any) -> Dict[str, Any]:
+        """关闭一个或多个工具包（从已开集合移除）。精确移除、不级联子包。"""
+        paths, err = self._normalize_package_paths(package_paths, must_exist=False)
+        if err is not None:
+            return err
+        opened = set(session.opened_packages)
+        for p in paths:
+            opened.discard(p)
+        result = sorted(opened)
+        self._set_opened_packages(session, result)
+        return {
+            "success": True,
+            session.opened_packages_field: result,
+            "message": f"已关闭 {len(paths)} 个工具包（当前共打开 {len(result)} 个）",
+        }
+
+    def _normalize_package_paths(
+        self, package_paths: Any, *, must_exist: bool,
+    ) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+        if isinstance(package_paths, str):
+            package_paths = [package_paths]
+        if not isinstance(package_paths, list) or not all(isinstance(p, str) for p in cast(List[Any], package_paths)):
+            return [], {"success": False, "error": "package_paths 必须是字符串列表"}
+        out: List[str] = []
+        for raw in cast(List[str], package_paths):
+            p = (raw or "").strip()
+            if not p or p == "/tools":
+                continue
+            if must_exist:
+                if not p.startswith("/tools/"):
+                    return [], {"success": False, "error": f"无效的工具包路径: {p}（必须以 /tools/ 开头）"}
+                if not self.registry.has_package(p):
+                    return [], {"success": False, "error": f"工具包不存在或为空: {p}"}
+            out.append(p)
+        return out, None
+
+    def _set_opened_packages(self, session: Session, paths: List[str]) -> None:
+        session.set_opened_packages(paths)
+        self._patch_session_meta(session, {session.opened_packages_field: list(paths)})
 
     def mark_session_suspended(self, session: Session, marker: Dict[str, Any]) -> None:
         """把「这场会话挂起等用户拍板」写上会话 meta + 手术落盘。

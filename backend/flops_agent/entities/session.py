@@ -17,8 +17,10 @@ database。
 """
 from __future__ import annotations
 
+import json
+
 from typing_extensions import override
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 
 class MessageNotFound(LookupError):
@@ -90,6 +92,12 @@ class Session:
     #: 任何 run 正常收束时内核守卫清除（僵尸标记自愈 —— 标记挡死后台触发的
     #: 事故出过两次）。宿主字段名不同可覆写。
     suspended_field = "pending_interaction"
+    #: 「这场会话打开了哪些工具包」所在的 meta 键（会话级状态，与工具注册表配对）。
+    #:
+    #: 工具按路径分包（``ToolRegistry``）；一场对话里模型经导航工具开关包，本步可见的
+    #: 工具 = 根导航 + 已开各包。写权在内核：``Runtime.open_packages`` / ``close_packages``
+    #: 改这里并手术落盘；截断历史后用 :meth:`opened_packages_from_history` 重放。
+    opened_packages_field = "opened_tool_packages"
 
     def __init__(
         self,
@@ -239,6 +247,66 @@ class Session:
             self.meta = {}
         self.meta[self.title_field] = value
         self._renamed = True
+
+    @property
+    def opened_packages(self) -> List[str]:
+        """已打开的工具包路径（只含合法的 ``/tools/...`` 子路径，保持存储顺序）。"""
+        raw: Any = (self.meta or {}).get(self.opened_packages_field)
+        if not isinstance(raw, list):
+            return []
+        out: List[str] = []
+        for p in cast(List[Any], raw):
+            ps = str(p or "").strip() if isinstance(p, str) else ""
+            if ps and ps.startswith("/tools/") and ps != "/tools":
+                out.append(ps)
+        return out
+
+    def set_opened_packages(self, paths: List[str]) -> None:
+        if self.meta is None:  # pyright: ignore[reportUnnecessaryComparison] —— 防子类未经 __init__ 赋值
+            self.meta = {}
+        self.meta[self.opened_packages_field] = list(paths)
+
+    @staticmethod
+    def opened_packages_from_history(messages: List[Dict[str, Any]]) -> List[str]:
+        """按历史里的 ``open_tool_packages`` / ``close_tool_packages`` 调用重放出"截到这里
+        应该开着哪些包"。截断 / 编辑历史后用它把会话状态对回去。"""
+        opened: set[str] = set()
+        for msg in messages:
+            if msg.get("role") != "assistant":
+                continue
+            for tc_raw in cast(List[Any], msg.get("tool_calls") or []):
+                if not isinstance(tc_raw, dict):
+                    continue
+                tc = cast(Dict[str, Any], tc_raw)
+                func = cast(Dict[str, Any], tc.get("function") or {})
+                name = str(func.get("name") or "")
+                if name not in ("open_tool_packages", "close_tool_packages"):
+                    continue
+                args_raw: Any = func.get("arguments")
+                args: Dict[str, Any]
+                if isinstance(args_raw, dict):
+                    args = cast(Dict[str, Any], args_raw)
+                else:
+                    try:
+                        parsed: Any = json.loads(args_raw) if args_raw else {}
+                    except Exception:
+                        parsed = {}
+                    args = cast(Dict[str, Any], parsed) if isinstance(parsed, dict) else {}
+                paths_raw: Any = args.get("package_paths")
+                if isinstance(paths_raw, str):
+                    paths_raw = [paths_raw]
+                if not isinstance(paths_raw, list):
+                    continue
+                for p in cast(List[Any], paths_raw):
+                    ps = p.strip() if isinstance(p, str) else ""
+                    if not ps or ps == "/tools":
+                        continue
+                    if name == "open_tool_packages":
+                        if ps.startswith("/tools/"):
+                            opened.add(ps)
+                    else:
+                        opened.discard(ps)
+        return sorted(opened)
 
     @property
     def renamed(self) -> bool:
