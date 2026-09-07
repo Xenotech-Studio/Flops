@@ -872,6 +872,7 @@ class Runner:
             conversation_id=self.session.session_id,
             function_name=call.function.name,
             tool_domains=[],
+            registry=self.runtime.registry,
         )
 
     async def after_tool(self, call: Any, result: Any) -> Any:

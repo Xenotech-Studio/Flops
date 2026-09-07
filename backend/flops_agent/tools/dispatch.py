@@ -14,12 +14,9 @@ import traceback
 from typing import Any, Dict, Optional
 
 from .registry import (
-    TOOL_REGISTRY,
-    DOMAIN_INFO,
+    DEFAULT_REGISTRY,
     ToolContext,
     ToolRouter,
-    get_tool_handler,
-    get_unified_handler,
     kwargs_adapter,
 )
 
@@ -38,6 +35,7 @@ async def dispatch_tool(
     """
     function_name = ctx.function_name
     tool_domains = ctx.tool_domains
+    reg = ctx.registry or DEFAULT_REGISTRY
 
     # 执行端路由工具：经 ToolRouter 委托给产品实现（必然 return，不落注册表）
     if router is not None and router.is_executor_routed(function_name):
@@ -53,8 +51,8 @@ async def dispatch_tool(
 
     # 「可分发」= 有原始 _handler 或统一 _uhandler（后者支持仅注册 adapter 的 unified-only 工具）。
     for d in domain_candidates:
-        h = get_tool_handler(d, function_name)
-        uh = get_unified_handler(d, function_name)
+        h = reg.tool_handler(d, function_name)
+        uh = reg.unified_handler(d, function_name)
         if h is not None or uh is not None:
             handler = h
             domain_hint = d
@@ -63,7 +61,7 @@ async def dispatch_tool(
     if domain_hint is None:
         # 工具不在已打开包中：若注册表里有（_handler 或 _uhandler），提示先打开对应包；否则报未知工具
         required_domain = None
-        for d, defs in TOOL_REGISTRY.items():
+        for d, defs in reg.tools.items():
             if not isinstance(d, str) or not d.strip():  # pyright: ignore[reportUnnecessaryIsInstance] —— 防注册表被非常规写入
                 continue
             if function_name in defs and (
@@ -73,7 +71,7 @@ async def dispatch_tool(
                 required_domain = d
                 break
         if required_domain and required_domain != "/tools":
-            pkg_info = DOMAIN_INFO.get(required_domain, {})
+            pkg_info = reg.packages.get(required_domain, {})
             pkg_name = pkg_info.get("name") or required_domain
             return {
                 "success": False,
@@ -93,7 +91,7 @@ async def dispatch_tool(
     try:
         # 统一调用协议：迁移过的工具挂了专用 _uhandler；其余用通用 kwargs_adapter 现场包装
         # 成 (arguments, ctx) 同一签名（含 stream_sink 按需注入）。
-        _uhandler = get_unified_handler(domain_hint, function_name)
+        _uhandler = reg.unified_handler(domain_hint, function_name)
         if _uhandler is None:
             if handler is None:
                 # 理论不可达：domain_hint 命中的前提就是 handler 或 _uhandler 至少一个非空

@@ -1,19 +1,17 @@
-"""工具注册表 - 基于路径的工具导航系统（协议层 / kernel）。
+"""工具注册表 —— 按路径分包的工具目录（协议层 / kernel）。
 
-本模块为纯协议：ToolContext、kwargs_adapter、register/get API、TOOL_REGISTRY、
-catalog/prompt 读取机制。**不含任何产品文案**——DOMAIN_INFO 与
-PACKAGE_SYSTEM_PROMPTS 由产品侧 ``tools.domain_info`` 持有，在
-``tools.registry``（产品壳）中组装注入；kernel 包内两者均为空表。
+一个 :class:`ToolRegistry` 里有三样东西：
 
-工具路径结构（产品侧当前实例）：
-/tools - 根路径，显示导航工具与记忆检索
-/tools/planning - Planning 工具包（计划与任务）
-/tools/general - 通用工具包（时间等）
-/tools/astro - 天文工具包（月相等）
-/tools/web_search - Web search 工具包
-/tools/on_executor/basic - 执行端基础工具包
-/tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
-/tools/skills - Skills 工具包
+* **包**（``register_package``）：路径、名字、说明、可选的包提示词（打开该包时注入 system）。
+  不带工具的"分组包"也可以登记，它的价值是一条总述 + 打开后露出子包索引。
+* **工具**（``register_tool``）：挂在某个包路径下的 litellm 工具定义 + handler；
+  ``register_unified_handler`` 给它挂统一签名 ``(arguments, ctx)`` 的 adapter。
+* **视图**：目录 JSON、可开的包列表、已开包的提示词 —— 都是对上面两样的只读投影。
+
+注册表是 ``Runtime`` 持有的对象（``Runtime(registry=…)``），同进程两个 Runtime 可以各用各的。
+``DEFAULT_REGISTRY`` 是模块级默认实例；``register_tool`` 等模块级函数和 ``TOOL_REGISTRY`` /
+``DOMAIN_INFO`` / ``PACKAGE_SYSTEM_PROMPTS`` 三个名字都指向它，给"只用一份"的宿主省事。
+**不含任何产品文案**：包的名字、说明、提示词全由宿主登记。
 """
 from __future__ import annotations
 
@@ -50,6 +48,8 @@ class ToolContext:
     # （如当前已打开的工具包），从而不必闭包捕获请求变量 —— executor 因此
     # 能是长生命周期对象。kernel 自身不读它。
     agent_ctx: Optional[Any] = None
+    #: 本次分发用的注册表（``Runtime.registry``）。None = 模块默认实例。
+    registry: Optional["ToolRegistry"] = None
 
 
 def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolContext"], Any]:
@@ -101,186 +101,176 @@ class ToolRouter(Protocol):
         ...
 
 
-# 工具包元信息（用于给 Agent 展示目录结构）。
-# **kernel 内为空表**：产品侧在 init 时从 ``tools.domain_info`` 注入。
-DOMAIN_INFO: Dict[str, Dict[str, Any]] = {}
+class ToolRegistry:
+    """一份工具目录：包（路径 → 名字/说明/提示词）+ 工具（路径 → 名字 → 定义与 handler）。"""
 
-# 各工具包的系统提示片段：打开该包时注入到 system。键为 path，与 DOMAIN_INFO 一致。
-# **kernel 内为空表**：产品侧在 init 时注入。
-PACKAGE_SYSTEM_PROMPTS: Dict[str, str] = {}
+    def __init__(self) -> None:
+        #: 包元信息：path → {"name", "description"}。目录展示与"可开的包"列表都从这里来。
+        self.packages: Dict[str, Dict[str, Any]] = {}
+        #: 各包的系统提示片段：打开该包时注入 system。键为 path。
+        self.package_prompts: Dict[str, str] = {}
+        #: 工具：path → tool_name → litellm 工具定义（内含 ``_handler`` / ``_uhandler``）。
+        self.tools: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    # ── 登记 ─────────────────────────────────────────────────────────────
+    def register_package(
+        self, path: str, *, name: str, description: str, system_prompt: Optional[str] = None,
+    ) -> None:
+        """登记一个包（路径、名字、说明、可选提示词）。重复登记覆盖。"""
+        self.packages[path] = {"name": name, "description": description}
+        if system_prompt is not None:
+            self.package_prompts[path] = system_prompt
+
+    def register_tool(
+        self, domain_path: str, tool_name: str, tool_def: Dict[str, Any],
+        handler: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        """把一个 litellm 工具定义挂到 ``domain_path`` 下；``handler`` 是执行函数（可选）。"""
+        if domain_path not in self.tools:
+            self.tools[domain_path] = {}
+        tool_def_with_handler = tool_def.copy()
+        if handler:
+            tool_def_with_handler["_handler"] = handler
+        self.tools[domain_path][tool_name] = tool_def_with_handler
+
+    def register_unified_handler(
+        self, domain_path: str, tool_name: str, adapter: Callable[[Dict[str, Any], "ToolContext"], Any],
+    ) -> None:
+        """给已注册工具挂上统一签名 ``(arguments, ctx)`` 的 adapter（``_uhandler``）。
+        dispatcher 优先走 ``_uhandler``；未挂的用 ``kwargs_adapter`` 现场包装。"""
+        entry = self.tools.get(domain_path, {}).get(tool_name)
+        if entry is None:
+            raise KeyError(f"register_unified_handler: tool not registered: {domain_path}/{tool_name}")
+        entry["_uhandler"] = adapter
+
+    # ── 查询 ─────────────────────────────────────────────────────────────
+    def tools_for_domain(self, domain_path: str) -> List[Dict[str, Any]]:
+        """``domain_path`` 下的工具（litellm 格式）——**精确匹配该 path，不收集子包**。
+        子包的工具只有在该子包路径被显式打开后才可用；打开父包只露出子包简介。"""
+        tools: List[Dict[str, Any]] = []
+        defs = self.tools.get(domain_path)
+        if defs is not None:
+            for _tool_name, tool_def in defs.items():
+                tools.append({k: v for k, v in tool_def.items() if not k.startswith("_")})
+        return tools
+
+    def tool_handler(self, domain_path: str, tool_name: str) -> Optional[Callable[..., Any]]:
+        entry = self.tools.get(domain_path, {}).get(tool_name)
+        return None if entry is None else entry.get("_handler")
+
+    def unified_handler(self, domain_path: str, tool_name: str) -> Optional[Callable[..., Any]]:
+        entry = self.tools.get(domain_path, {}).get(tool_name)
+        return None if entry is None else entry.get("_uhandler")
+
+    def has_package(self, path: str) -> bool:
+        """路径下有工具（可开的包）。"""
+        return bool(self.tools.get(path))
+
+    def available_domains(self) -> List[Dict[str, Any]]:
+        """可开的包列表（不含根 ``/tools``）：有工具的包，以及作为父包的"分组包"。
+
+        分组包自身不带工具，价值在于一条总述 + 打开后放出的子包索引。没有这一条的话，
+        无工具的包会被"有工具"判据整个滤掉——父包不进目录，子包就找不到父，折叠层级
+        无从谈起（目录渲染按路径前缀判父子，且父必须在目录里）。"""
+        group_paths = {
+            p.rsplit("/", 1)[0]
+            for p in self.packages
+            if p.count("/") > 1 and p.rsplit("/", 1)[0] in self.packages
+        }
+        domains: List[Dict[str, Any]] = []
+        for path, info in self.packages.items():
+            if path == "/tools":
+                continue
+            if bool(self.tools.get(path)) or path in group_paths:
+                domains.append({"path": path, "name": info["name"], "description": info["description"]})
+        return domains
+
+    def catalog_json(self, *, include_root: bool = True, include_parameters: bool = False) -> Dict[str, Any]:
+        """「工具包目录」JSON：每个有工具的包及其工具名/说明（可选参数）。"""
+        packages: List[Dict[str, Any]] = []
+        for path in sorted(self.tools.keys()):
+            if not include_root and path == "/tools":
+                continue
+            info = self.packages.get(path, {"name": path, "description": ""})
+            tools: List[Dict[str, Any]] = []
+            for _tool_name, tool_def in self.tools.get(path, {}).items():
+                fn = cast(Dict[str, Any], tool_def.get("function") or {})
+                tool_item: Dict[str, Any] = {
+                    "name": fn.get("name") or _tool_name,
+                    "description": fn.get("description") or "",
+                }
+                if include_parameters:
+                    tool_item["parameters"] = fn.get("parameters") or {}
+                tools.append(tool_item)
+            if not tools:
+                continue     # 空包不暴露
+            packages.append({
+                "path": path,
+                "name": info.get("name") or path,
+                "description": info.get("description") or "",
+                "tools": sorted(tools, key=lambda x: x.get("name", "")),
+            })
+        return {"root": "/tools", "packages": packages}
+
+    def opened_package_prompts(self, opened_packages: List[str]) -> str:
+        """已开各包的系统提示片段拼接（只取有非空提示的包）。"""
+        parts: List[str] = []
+        for path in opened_packages or []:
+            if not path or path == "/tools":
+                continue
+            prompt = self.package_prompts.get(path, "").strip()
+            if prompt:
+                parts.append(prompt)
+        return "\n\n".join(parts) if parts else ""
 
 
-# 工具注册表结构
-# 每个工具包含：
-# - domain_path: 工具所在的路径（如 "/tools/planning"）
-# - tool_def: litellm 工具定义
-# - handler: 工具执行函数
+#: 模块级默认注册表。``Runtime(registry=None)`` 与下面的模块级函数都用它。
+DEFAULT_REGISTRY = ToolRegistry()
 
-TOOL_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {}
+# 兼容名：三张表就是默认注册表里的那三个 dict（同一对象，宿主 ``.update()`` 直接生效）。
+TOOL_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = DEFAULT_REGISTRY.tools
+DOMAIN_INFO: Dict[str, Dict[str, Any]] = DEFAULT_REGISTRY.packages
+PACKAGE_SYSTEM_PROMPTS: Dict[str, str] = DEFAULT_REGISTRY.package_prompts
+
+
+# ── 模块级函数：全部委托默认注册表（给"只用一份"的宿主省事）──────────────
+
+def register_package(path: str, *, name: str, description: str, system_prompt: Optional[str] = None) -> None:
+    DEFAULT_REGISTRY.register_package(path, name=name, description=description, system_prompt=system_prompt)
+
 
 def register_tool(
     domain_path: str, tool_name: str, tool_def: Dict[str, Any],
     handler: Optional[Callable[..., Any]] = None,
 ) -> None:
-    """
-    注册工具到注册表
+    DEFAULT_REGISTRY.register_tool(domain_path, tool_name, tool_def, handler)
 
-    Args:
-        domain_path: 工具所在的路径，如 "/tools/planning"
-        tool_name: 工具名称
-        tool_def: litellm 工具定义（包含 type, function 等）
-        handler: 工具执行函数（可选）
-    """
-    if domain_path not in TOOL_REGISTRY:
-        TOOL_REGISTRY[domain_path] = {}
-
-    tool_def_with_handler = tool_def.copy()
-    if handler:
-        tool_def_with_handler["_handler"] = handler
-
-    TOOL_REGISTRY[domain_path][tool_name] = tool_def_with_handler
 
 def get_tools_for_domain(domain_path: str) -> List[Dict[str, Any]]:
-    """
-    获取指定路径下的所有工具（litellm 格式）——**精确匹配该 path，不收集子包**。
+    return DEFAULT_REGISTRY.tools_for_domain(domain_path)
 
-    嵌套约定：子包（如 ``/tools/flowdoc/sync``）的工具只有在该子包路径**被显式打开**后才可用；
-    打开父包 ``/tools/flowdoc`` 只会在「全部可用工具包」列表里露出子包简介，不放出子包工具。
-    """
-    tools: List[Dict[str, Any]] = []
-    defs = TOOL_REGISTRY.get(domain_path)
-    if defs is not None:
-        for _tool_name, tool_def in defs.items():
-            tool_litellm = {k: v for k, v in tool_def.items() if not k.startswith("_")}
-            tools.append(tool_litellm)
-    return tools
 
 def get_tool_handler(domain_path: str, tool_name: str) -> Optional[Callable[..., Any]]:
-    """
-    获取工具的执行函数
-
-    Args:
-        domain_path: 工具路径
-        tool_name: 工具名称
-
-    Returns:
-        function: 工具执行函数，如果不存在返回 None
-    """
-    if domain_path in TOOL_REGISTRY:
-        if tool_name in TOOL_REGISTRY[domain_path]:
-            return TOOL_REGISTRY[domain_path][tool_name].get("_handler")
-    return None
+    return DEFAULT_REGISTRY.tool_handler(domain_path, tool_name)
 
 
 def register_unified_handler(
     domain_path: str, tool_name: str, adapter: Callable[[Dict[str, Any], "ToolContext"], Any],
 ) -> None:
-    """给已注册工具挂上统一签名 ``(arguments, ctx)`` 的 adapter（``_uhandler``）。
-
-    dispatcher 优先走 ``_uhandler``；产品侧迁移时逐个工具挂上，未挂的仍走历史分支。
-    需在该工具已 register_tool 之后调用（同一 domain/tool 条目）。
-    """
-    entry = TOOL_REGISTRY.get(domain_path, {}).get(tool_name)
-    if entry is None:
-        raise KeyError(f"register_unified_handler: tool not registered: {domain_path}/{tool_name}")
-    entry["_uhandler"] = adapter
+    DEFAULT_REGISTRY.register_unified_handler(domain_path, tool_name, adapter)
 
 
 def get_unified_handler(domain_path: str, tool_name: str) -> Optional[Callable[..., Any]]:
-    """取工具的统一签名 adapter（``_uhandler``），不存在返回 None。"""
-    if domain_path in TOOL_REGISTRY:
-        if tool_name in TOOL_REGISTRY[domain_path]:
-            return TOOL_REGISTRY[domain_path][tool_name].get("_uhandler")
-    return None
+    return DEFAULT_REGISTRY.unified_handler(domain_path, tool_name)
+
 
 def get_available_domains() -> List[Dict[str, Any]]:
-    """
-    获取所有可用的工具包（子路径）
-
-    Returns:
-        list: 可用工具包列表，每个元素包含 name, path, description
-    """
-    domains: List[Dict[str, Any]] = []
-
-    # 「分组包」：自身不带工具，价值在于一条总述简介 + 打开后放出的子包索引
-    # （如 /tools/on_executor 之于 basic / terminal / browser）。没有这一条的话，
-    # 无工具的包会被下面的 TOOL_REGISTRY 判据整个滤掉 —— 父包不进目录，
-    # 子包的 parent_of() 就找不到父，折叠层级也就无从谈起（见 llm_system/prompts.py
-    # 的 format_tool_packages：父子关系按路径前缀判，且父必须在目录里）。
-    group_paths = {
-        p.rsplit("/", 1)[0]
-        for p in DOMAIN_INFO
-        if p.count("/") > 1 and p.rsplit("/", 1)[0] in DOMAIN_INFO
-    }
-
-    for path, info in DOMAIN_INFO.items():
-        if path == "/tools":
-            continue
-        has_tools = bool(TOOL_REGISTRY.get(path))
-        if has_tools or path in group_paths:
-            domains.append({
-                "path": path,
-                "name": info["name"],
-                "description": info["description"]
-            })
-
-    return domains
+    return DEFAULT_REGISTRY.available_domains()
 
 
 def get_tool_catalog_json(*, include_root: bool = True, include_parameters: bool = False) -> Dict[str, Any]:
-    """
-    导出「工具包目录结构」JSON，用于直接注入给 Agent。
-
-    注意：这是对现有 TOOL_REGISTRY 的序列化视图，不要求工具包一定由 JSON 文件维护。
-
-    Returns:
-        dict: JSON 可序列化目录结构
-    """
-    packages: List[Dict[str, Any]] = []
-    domain_paths = sorted(TOOL_REGISTRY.keys())
-    for path in domain_paths:
-        if not include_root and path == "/tools":
-            continue
-        info = DOMAIN_INFO.get(path, {"name": path, "description": ""})
-        tools: List[Dict[str, Any]] = []
-        for _tool_name, tool_def in TOOL_REGISTRY.get(path, {}).items():
-            fn = cast(Dict[str, Any], tool_def.get("function") or {})
-            tool_item: Dict[str, Any] = {
-                "name": fn.get("name") or _tool_name,
-                "description": fn.get("description") or "",
-            }
-            if include_parameters:
-                tool_item["parameters"] = fn.get("parameters") or {}
-            tools.append(tool_item)
-
-        # 如果路径下没有工具则跳过（避免向 Agent 暴露空包）
-        if not tools:
-            continue
-
-        packages.append(
-            {
-                "path": path,
-                "name": info.get("name") or path,
-                "description": info.get("description") or "",
-                "tools": sorted(tools, key=lambda x: x.get("name", "")),
-            }
-        )
-
-    return {"root": "/tools", "packages": packages}
+    return DEFAULT_REGISTRY.catalog_json(include_root=include_root, include_parameters=include_parameters)
 
 
 def get_opened_package_prompts(opened_packages: List[str]) -> str:
-    """
-    根据当前已打开的工具包路径，拼接各包的系统提示片段（用于按需注入 system）。
-    仅当某包在 PACKAGE_SYSTEM_PROMPTS 中有非空内容时才追加。
-    """
-    parts: List[str] = []
-    for path in opened_packages or []:
-        if not path or path == "/tools":
-            continue
-        prompt = PACKAGE_SYSTEM_PROMPTS.get(path, "").strip()
-        if prompt:
-            parts.append(prompt)
-    if not parts:
-        return ""
-    return "\n\n".join(parts)
+    return DEFAULT_REGISTRY.opened_package_prompts(opened_packages)

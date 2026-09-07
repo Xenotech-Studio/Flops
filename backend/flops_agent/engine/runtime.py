@@ -32,6 +32,7 @@ from .execution import Coalescer, Run, RunPool
 from flops_agent.entities.query import Query
 from .runner import Runner
 from flops_agent.seams.database import Database, sync_session
+from flops_agent.tools.registry import DEFAULT_REGISTRY, ToolRegistry
 from flops_agent.seams.executor import ToolExecutor
 from flops_agent.seams.inbox import Inbox
 from flops_agent.seams.llm_client import LLMStreamClient
@@ -132,10 +133,13 @@ class Runtime:
         reply_rescue_plan: Optional[Dict[str, Any]] = None,
         silent_reply_max_rescues: int = 1,
         llm_stream_retry: Optional[LLMStreamRetryPolicy] = None,
+        registry: Optional[ToolRegistry] = None,
         **completion_kwargs: Any,
     ):
         self.llm = llm
         self.tools = tools
+        #: 工具注册表（包 + 工具）。None = 模块默认实例；同进程多个 Runtime 可各持一份。
+        self.registry: ToolRegistry = registry if registry is not None else DEFAULT_REGISTRY
         self.database = database
         self.executor = executor
         self.agent = agent
@@ -740,7 +744,7 @@ class Runtime:
             "executor": self.executor, "runner": self.runner,
             "coalescer": self.coalescer, "session_class": self.session_class,
             "run_class": self.run_class, "run_store": self.run_store,
-            "model": self.model,
+            "model": self.model, "registry": self.registry,
             **self.completion_kwargs,
         }
         base.update(kwargs)
