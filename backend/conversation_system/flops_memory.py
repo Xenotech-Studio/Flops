@@ -8,7 +8,7 @@
   一切输入从 session 自足推导（owner / meta.bound_agent_id / messages / 模型 /
   last_run_id），与旧 RunLifecycleHooks 旁路同参等价；
 - ``recall(session)`` = 记忆段（MEMORY / MEMORY_RECENT，与运行时简报去重），供
-  ``FlopsRunner.compose_system`` 组织进 system；
+  ``FlopsRunner.build_system_prompt`` 组织进 system；
 - :class:`FlopsAgent` 覆写内核 ``Agent.persona``：人设（SOUL）按会话绑定 agent 从
   **同一个记忆命名空间**动态读 —— Flops 没有静态 instructions。
 
@@ -121,7 +121,7 @@ class FlopsAgent(Agent):
 def flops_identity() -> FlopsAgent:
     """进程级 Agent 实例（server.py 装配时挂 ``runtime.agent``）。人设经
     :meth:`FlopsAgent.persona`、记忆经 :class:`FlopsMemory`，组织进 system 由
-    ``FlopsRunner.compose_system`` 负责。per-conversation 的绑定 agent 身份两者都从
+    ``FlopsRunner.build_system_prompt`` 负责。per-conversation 的绑定 agent 身份两者都从
     session.meta 自取（挂 ``session.agent`` 是下一步）。"""
     return FlopsAgent(memory=FlopsMemory())
 

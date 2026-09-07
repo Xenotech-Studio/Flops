@@ -681,7 +681,7 @@ class FlopsRunner(Runner):
         self.model_for_user = ""
         self.msgs_before_context_cache: Any = None
         self._platform_tail: str = ""
-        """本步 system 的平台尾（工具简报/运行时事实/平台规则），_prepare_step 算好、compose_system 拼入。"""
+        """本步 system 的平台尾（工具简报/运行时事实/平台规则），_prepare_step 算好、build_system_prompt 拼入。"""
         self.context_projection_l1: Any = None
         self.user_id = ""
         self.conversation_id = ""
@@ -1355,10 +1355,10 @@ class FlopsRunner(Runner):
         _mem_ref = build_platform_system_body_for_memory_dedupe(
             _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
         )
-        # 身份组装走内核形状：Runner 从 Agent **读**文本，再由可覆写的 compose_system
+        # 身份组装走内核形状：Runner 从 Agent **读**文本，再由可覆写的 build_system_prompt
         # 组织成 system。人设 = FlopsAgent.persona（SOUL 按绑定 agent 动态读）；记忆 =
         # Memory seam（reference_text 是产品去重参照，内核签名无此槽，故直调 seam）；
-        # 平台尾（工具简报/运行时事实/平台规则）每步变，先算好交给 compose_system。
+        # 平台尾（工具简报/运行时事实/平台规则）每步变，先算好交给 build_system_prompt。
         # 字节与 prompts.build_chat_system_prompt_content 逐字相同（golden system 锁）。
         from .flops_memory import FlopsAgent, FlopsMemory   # 延迟：flops_memory 反向 import 本模块
         _agent = self.agent
@@ -1377,7 +1377,7 @@ class FlopsRunner(Runner):
         self._platform_tail = build_chat_system_platform_tail(
             _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
         )
-        _sys_content = self.compose_system(_persona, _mem_sec)
+        _sys_content = self.build_system_prompt(_persona, _mem_sec)
         if _SYSTEM_TAP is not None:
             _SYSTEM_TAP(_sys_content)
         self.msgs_before_context_cache = (
@@ -1385,8 +1385,8 @@ class FlopsRunner(Runner):
             + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
         )
 
-    def compose_system(self, persona: str, memory: str) -> str:
-        """system 组织（内核 Runner.compose_system 覆写）：人设(SOUL+衔接) + 记忆段 +
+    def build_system_prompt(self, persona: str, memory: str) -> str:
+        """system 组织（内核 Runner.build_system_prompt 覆写）：人设(SOUL+衔接) + 记忆段 +
         平台尾。段间**无**分隔、不 strip —— 逐字节复现迁移前
         prompts.build_chat_system_prompt_content（golden system 锁）。内核默认的
         "空一行分隔"是给第三方的约定，Flops 以自己的字节为准（决策①）。"""

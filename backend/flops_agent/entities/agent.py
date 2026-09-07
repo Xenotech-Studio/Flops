@@ -78,7 +78,7 @@ class Agent:
 
     除 :attr:`memory` 外全是数据。它对外只提供**关于自己的文本**（:meth:`persona` /
     :meth:`recall`）和回合后的记忆更新（:meth:`schedule_remember`）。怎么把这些文本
-    放进 LLM 请求是 Runner 的事（``Runner.build_request`` 读、``Runner.compose_system``
+    放进 LLM 请求是 Runner 的事（``Runner.build_request`` 读、``Runner.build_system_prompt``
     组织）—— Agent 不知道请求长什么样，也不该知道：请求是 wire 层的形状，身份不是。
     """
 
@@ -110,7 +110,7 @@ class Agent:
 
         默认返回 :attr:`instructions`（静态人设）。人设按会话绑定、或要从存储读的
         产品覆写本方法。签名与 :meth:`recall` 对称：两者都是「交给 Runner 的一段
-        文本」，Runner 负责把它们组织进 system（``Runner.compose_system``）。
+        文本」，Runner 负责把它们组织进 system（``Runner.build_system_prompt``）。
         """
         return self.instructions
 
