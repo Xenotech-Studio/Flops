@@ -8,6 +8,19 @@ from typing import Any, Dict, List
 # 最大输出长度（字符数）。任务树（show_task_tree_in_project）等单项目即可达 1.3 万+ 字符，5000 会截断正文。
 MAX_TOOL_OUTPUT_LENGTH = 20000
 
+# 超限时保留的开头预览长度（字符）。保证 LLM 与工具卡片总能拿到真实数据，而不是空壳。
+PREVIEW_HEAD_LENGTH = 12000
+
+# 通用截断提示（跨 flowdoc/flowtask/cocoder/navigation/general/github 各域，不含任何域专有措辞）。
+_TRUNCATE_HINT = "输出过长已截断（保留开头预览）；可通过分页参数 per_page/page、缩小查询范围等减少返回量。"
+
+
+def _head_preview(result_str: str) -> str:
+    """取原始 JSON 串的开头做预览，并附清晰的截断标记（原样文本，不重新解析）。"""
+    head = result_str[:PREVIEW_HEAD_LENGTH]
+    return f"{head}\n...[TRUNCATED: showing first {PREVIEW_HEAD_LENGTH} of {len(result_str)} chars]"
+
+
 def truncate_tool_output(result: Any) -> Dict[str, Any]:
     """
     截断工具输出，如果超过限制则只返回统计信息
@@ -32,15 +45,16 @@ def truncate_tool_output(result: Any) -> Dict[str, Any]:
             if len(result_str) <= MAX_TOOL_OUTPUT_LENGTH:
                 return result
             
-            # 超过限制，需要截断
+            # 超过限制，需要截断：保留开头预览（真实数据），而不是丢掉整个 payload
             truncated_result = {
                 "success": result.get("success", True),
                 "truncated": True,
                 "message": result.get("message", ""),
                 "summary": _generate_summary(result),
+                "preview": _head_preview(result_str),
                 "original_length": len(result_str),
                 "max_length": MAX_TOOL_OUTPUT_LENGTH,
-                "hint": "输出内容过长，已自动截断。如需查看完整数据，请调整查询参数（如缩小日期范围、添加更多过滤条件等）以减少返回的数据量。"
+                "hint": _TRUNCATE_HINT,
             }
             
             # 保留一些关键字段
@@ -64,9 +78,10 @@ def truncate_tool_output(result: Any) -> Dict[str, Any]:
                     "success": True,
                     "truncated": True,
                     "summary": f"返回了字典类型的数据，内容过长（{len(result_str)} 字符）",
+                    "preview": _head_preview(result_str),
                     "original_length": len(result_str),
                     "max_length": MAX_TOOL_OUTPUT_LENGTH,
-                    "hint": "输出内容过长，已自动截断。请调整查询参数以减少返回的数据量。"
+                    "hint": _TRUNCATE_HINT,
                 }
     else:
         # 不是字典，转换为字典格式
@@ -81,9 +96,10 @@ def truncate_tool_output(result: Any) -> Dict[str, Any]:
                 "success": True,
                 "truncated": True,
                 "summary": f"返回了 {type(result).__name__} 类型的数据，内容过长（{len(result_str)} 字符）",
+                "preview": _head_preview(result_str),
                 "original_length": len(result_str),
                 "max_length": MAX_TOOL_OUTPUT_LENGTH,
-                "hint": "输出内容过长，已自动截断。请调整查询参数以减少返回的数据量。"
+                "hint": _TRUNCATE_HINT,
             }
 
 def _generate_summary(result: Dict[str, Any]) -> str:
