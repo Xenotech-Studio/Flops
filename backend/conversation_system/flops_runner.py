@@ -682,6 +682,7 @@ class FlopsRunner(Runner):
         self.bound_agent = ""
         self.model_for_user = ""
         self._usage_ctx_token: Any = None        # on_loop_start 装、_reset_step_contexts 撤
+        self._loop_completed = False              # super().loop() 正常返回后置 True（finalize 据此推 turn_done）
         self._llm_proxy_ctx: Any = None
         self.msgs_before_context_cache: Any = None
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
@@ -812,8 +813,33 @@ class FlopsRunner(Runner):
         只在整轮**正常收束**（status=DONE 且 on_loop_end 已落 final_*）时蒸馏 ——
         挂起 / 取消 / max_steps / plan.stop 的半截轮 final_* 为空或状态非 DONE，不进
         长期记忆。落库不走内核默认 persist：产品各保存点已细粒度落库。
-        另兜住开场（on_loop_start）抛异常时 loop 外壳没机会撤的用量/代理上下文（幂等）。"""
+        本轮收场也在此（loop 外壳消融第 3 步，原外壳 finally 前半段）：会话日志关闭、用量/代理
+        上下文撤销、TTS 收尾（放在内核 run.finish 之前，确保即便 finish 抛也已通知合成器）、
+        完成推送（只在 super().loop() 正常返回时推，含挂起 / max_steps 收束 —— 与历史一致）。
+        finish 之后的释放（密钥登记）在 on_run_end。"""
         self._reset_step_contexts()
+        if getattr(self, "_session_log", None) is not None:
+            try:
+                self._session_log.close()
+            except Exception:
+                pass
+        if getattr(self, "tts_synth", None) is not None:
+            try:
+                self.tts_synth.finish()
+            except Exception:
+                pass
+        if getattr(self, "_loop_completed", False):
+            _total_dur = time.time() - (self.request_start_time or time.time())
+            # 满 60s 的常规阈值；或任一台手机开着播报开关时不卡阈值，不到 60s 也把用户叫回来
+            if _total_dur >= 60.0 or _has_broadcasting_phone(app_state.redis_client_user, self.user_id):
+                spawn_push(apns_push_event(
+                    app_state.redis_client_user, self.user_id, kind="turn_done",
+                    title="Flops 已完成本轮",
+                    body=f"耗时 {int(_total_dur)} 秒，可回到对话查看结果",
+                    conversation_id=self.conversation_id,
+                    extra={"duration_ms": int(_total_dur * 1000)},
+                    dedup_ttl=120,
+                ))
         if status is not RunStatus.DONE:
             return
         if self.final_conversation is None or self.final_messages is None:
@@ -859,9 +885,9 @@ class FlopsRunner(Runner):
         错误分两层：内层（门槛起）走 ``error_reporting`` 归类出用户可读文案；外层只能发裸
         ``{'error': str(exc), 'done': True}`` 兜底帧。开场（``on_loop_start``）里的异常不经此壳：
         内核 ``drive`` 记 FAILED、经 ``describe_error`` 发 Error。
-        finally 先 tts 收尾、再 ``run.finish()``、再 teardown。SIGTERM cancel 路径下
-        finish 内的 await 再抛 CancelledError 时 teardown 不执行（密钥登记留给
-        recovery，设计如此，勿对 BaseException 强行兜底）。"""
+        收场不在此：finalize（TTS / 会话日志 / 上下文 / 完成推送）→ 内核 run.finish →
+        on_run_end（teardown）。SIGTERM cancel 路径下 finish 内的 await 再抛 CancelledError
+        时 on_run_end 不执行（密钥登记留给 recovery，设计如此）。"""
         _final_status = RunStatus.DONE
         request_id = self.request_id
         request_start_time = self.request_start_time
@@ -929,36 +955,11 @@ class FlopsRunner(Runner):
                     _uid, _cid = self.user_id, self.conversation_id
                     self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
 
-                try:
-                    # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
-                    # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
-                    # LoopFinished.send_queue_pending 与逐帧让出事件循环在 FlopsRunner.emit 统一处理。
-                    _final_status = await super().loop()
-                except asyncio.CancelledError:
-                    # chat_v2 worker task.cancel()：按阶段落打断快照 + cancelled SSE，
-                    # 再原样上抛让 worker 正常收尾。
-                    if self.run is not None and self.run.stop_requested:
-                        logger.info(
-                            f"[{request_id}] {_time_offset(request_start_time)} "
-                            "kernel loop 被取消（chat_v2 worker cancel），落打断快照"
-                        )
-                        try:
-                            self._persist_cancel_snapshot()
-                        except Exception:
-                            logger.exception(f"[{request_id}] kernel 取消快照失败")
-                        await self.emit(_ev.Cancelled())
-                    raise
-                _total_dur = time.time() - request_start_time
-                # 满 60s 的常规阈值；或任一台手机开着播报开关时不卡阈值，不到 60s 也把用户叫回来
-                if _total_dur >= 60.0 or _has_broadcasting_phone(app_state.redis_client_user, self.user_id):
-                    spawn_push(apns_push_event(
-                        app_state.redis_client_user, self.user_id, kind="turn_done",
-                        title="Flops 已完成本轮",
-                        body=f"耗时 {int(_total_dur)} 秒，可回到对话查看结果",
-                        conversation_id=self.conversation_id,
-                        extra={"duration_ms": int(_total_dur * 1000)},
-                        dedup_ttl=120,
-                    ))
+                # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
+                # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
+                # 硬取消（task.cancel）的打断快照 + Cancelled 帧由内核 drive 经 on_cancelled 统一做。
+                _final_status = await super().loop()
+                self._loop_completed = True          # 完成推送在 finalize 里据此判定（异常路径不推 turn_done）
             except Exception as e:
                 import traceback
                 # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
@@ -989,30 +990,12 @@ class FlopsRunner(Runner):
                     extra={"duration_ms": int(total_duration * 1000)},
                     dedup_ttl=60,
                 ))
-            finally:
-                if getattr(self, "_session_log", None) is not None:
-                    try:
-                        self._session_log.close()
-                    except Exception:
-                        pass
-                self._reset_step_contexts()
         except Exception as exc:
             fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
             await self.emit(fallback)
-        finally:
-            # 文本流收尾：通知合成器把残余半句合成完并结束会话（同步非阻塞、幂等）。
-            # 放在 run.finish() 之前，确保即便 run.finish() 抛（reload cancel）也已通知。
-            if self.tts_synth is not None:
-                try:
-                    self.tts_synth.finish()
-                except Exception:
-                    pass
-            # 终态透传（曾恒 DONE：挂起/打断在 store 里被记成正常跑完 —— 词汇对齐
-            # 欠账，2026-07-23 清）。异常兜底路径 _final_status 保持 DONE（错误已
-            # 以帧形态告知，与历史行为一致）；steward 蒸馏不受影响（finalize 另有
-            # final_* 双重门，挂起轮 final_* 本就为空）。
-            await self.run.finish(_final_status)
-            await self._teardown_run()
+        # 收场（TTS 收尾 / 会话日志 / 上下文撤销 / 完成推送）在 finalize；run.finish 由内核 drive 做；
+        # finish 之后的 teardown 在 on_run_end。异常兜底路径 _final_status 保持 DONE（错误已以帧
+        # 形态告知，与历史行为一致；改为 FAILED 是第 4 步）。
         return _final_status
 
     def _derive_wire_tail_placeholder(self) -> bool:
@@ -2162,6 +2145,12 @@ class FlopsRunner(Runner):
         return [
             f"data: {json.dumps({'type': 'v2_run', 'run_id': rid, 'done': False, 'server_version': _server_version})}\n\n"
         ]
+
+    async def on_run_end(self, status: RunStatus) -> None:
+        """内核 drive() 在 run.finish() 之后调：finish 之后的释放 = _teardown_run（密钥登记 /
+        keystash 暂存）。硬取消也会到这里（内核在上抛 CancelledError 前调）；finish 自身再被取消
+        （SIGTERM）则不调 —— 密钥登记留给 recovery。"""
+        await self._teardown_run()
 
     async def _teardown_run(self) -> None:
         """历史 _v2_worker finally 的后半段（run.finish() 之后）：清 active run 指针

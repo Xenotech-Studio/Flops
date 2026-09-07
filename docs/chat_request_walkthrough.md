@@ -96,16 +96,18 @@ drive
       run_step            一步：plan_step → 调模型 → 落 assistant → 派发工具
       挂起？→ SUSPENDED    should_continue？否 → DONE
       step += 1
-  finalize                落库 + 安排记忆更新（后台）
+  finalize                finish 之前：落库、收场（产品：TTS / 会话日志 / 上下文撤销 / 完成推送）、安排记忆更新
   run.finish(status)      RunStore 落终态；订阅者收到结束
   撤会话活跃标记 / 处理挂起标记
+  on_run_end(status)      finish 之后：只做本轮资源释放（产品：密钥登记 / keystash）
+  （任务被取消：on_cancelled + Cancelled → finalize → finish → on_run_end → 原样上抛）
 ```
 
 产品把开场放在内核钩子 `on_loop_start` 里（请求事实、TTS 合成器、prelude 帧、`_assemble_run_context`（第五站）、
-模型 / 用量 / 代理上下文）；[`async def loop(self) -> RunStatus:`](../backend/conversation_system/flops_runner.py#L852)
+模型 / 用量 / 代理上下文）；[`async def loop(self) -> RunStatus:`](../backend/conversation_system/flops_runner.py#L878)
 仍是一层薄壳：模型 / Key 门槛 + 入场帧 → **`await super().loop()`**（步循环归内核，内核逐步调产品覆写的
-`run_step`）→ 错误归类成用户可读文案 → finally：TTS 收尾、`run.finish()`、teardown。这层壳正在逐步消融进
-`on_loop_end` / `finalize` / `describe_error`。
+`run_step`）→ 错误归类成用户可读文案。收场已迁 `finalize` / `on_run_end`；剩下的门槛与错误归类正在消融进
+`describe_error`。
 
 一步之内（内核 `run_step`，产品覆写但顺序同）：`plan_step`（含第六站 `_prepare_step`）→ `stream_llm`（第九站发请求、
 消费流）→ `build_reply` 落 assistant 轮 → 有工具调用则 `prepare_dispatch` + 逐个 `handle_tool_call`（挂起就在这里返回）
@@ -115,27 +117,27 @@ drive
 
 ## 第五站：run 开始的一次性装配
 
-[`async def _assemble_run_context(`](../backend/conversation_system/flops_runner.py#L1031)，`loop` 里只跑一次：
+[`async def _assemble_run_context(`](../backend/conversation_system/flops_runner.py#L1014)，`loop` 里只跑一次：
 
 1. 解析这场对话绑定的是哪个 agent（`self.bound_agent`）。
-2. [`_sys_text = await self._build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1065)：按本步事实**预建一份 system**，量出字符数 / token 数
+2. [`_sys_text = await self._build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1048)：按本步事实**预建一份 system**，量出字符数 / token 数
    （`primary_cc` / `primary_tok`）交给紧随其后的压缩规划；文本连同当时的事实存进 `_prebuilt_system_prompt` 给首步复用。
    以前这里为量尺寸另拼一整套（含 Redis 读），现在建一次。
 3. tools schema 估长、上下文压缩规划、入口 drain、LLM 投影消息。
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../backend/conversation_system/flops_runner.py#L1254)（由 `plan_step` 调）：
+[`async def _prepare_step(`](../backend/conversation_system/flops_runner.py#L1237)（由 `plan_step` 调）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
-3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/conversation_system/flops_runner.py#L1291)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
+3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/conversation_system/flops_runner.py#L1274)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
    否则 `_build_system_prompt_content` 重建。按事实比对而不是按步数，是防"run 开始到首步之间用户在别的设备开了包"。
 4. 得到 `_sys_content` 后放进 `msgs_before_context_cache` 的首条 system。
 
 ## 第七站：建造 system（核心）
 
-[`async def _build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1320)，run 内 system 的**唯一**建造入口。按顺序读：
+[`async def _build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1303)，run 内 system 的**唯一**建造入口。按顺序读：
 
 | 步 | 代码 | 说明 |
 |---|---|---|
@@ -151,8 +153,8 @@ drive
 
 ## 第八站：system 怎么组织
 
-产品版 [`def build_system_prompt(`](../backend/conversation_system/flops_runner.py#L1391)，
-内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L601) 的覆写。
+产品版 [`def build_system_prompt(`](../backend/conversation_system/flops_runner.py#L1374)，
+内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L626) 的覆写。
 
 - 内核默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
 - 产品版：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格 ——
@@ -165,11 +167,11 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../backend/conversation_system/flops_runner.py#L2370) 不调内核的：system 要在
+- 产品的 [`async def build_request(`](../backend/conversation_system/flops_runner.py#L2359) 不调内核的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
-- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/conversation_system/flops_runner.py#L2429)）：会话 meta 的 `llm_request_log` 为 True 才写
+- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/conversation_system/flops_runner.py#L2418)）：会话 meta 的 `llm_request_log` 为 True 才写
   （逐对话开关，默认关；此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘，2026-09-07 清理过 33GB）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/conversation_system/flops_runner.py#L912)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/conversation_system/flops_runner.py#L938)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。这一步 2026-06-27 就有了。
 
 ## 第十站：读回来

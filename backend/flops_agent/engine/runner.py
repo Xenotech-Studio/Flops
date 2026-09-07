@@ -160,6 +160,15 @@ class Runner:
         except asyncio.CancelledError:
             cancelled = True
             status = RunStatus.STOPPED
+            if self.run.stop_requested:
+                # 显式停止 + 硬取消（宿主 stop() 后 task.cancel()，不等这一步跑完）：
+                # 与 loop 内的 stop_requested 路径同样收尾 —— 打断快照 + Cancelled 事件。
+                # 关停引起的取消（未 stop_requested）不发：那不是"用户停了"，是"进程要走了"。
+                try:
+                    await self.on_cancelled()
+                    await self.emit(_ev.Cancelled())
+                except Exception:
+                    logger.exception("on_cancelled failed run=%s", self.run.id)
         except Exception as e:                      # noqa: BLE001 —— 终态要落到 Run 上
             logger.exception("runner failed run=%s", self.run.id)
             status, error = RunStatus.FAILED, e
@@ -172,6 +181,7 @@ class Runner:
             error_message=self.describe_error(error) if error is not None else None,
         )
         if cancelled:
+            await self._safe_on_run_end(status)
             raise asyncio.CancelledError()
         # 会话活跃标记撤下（内核单一 owner；带守卫，绝不误删并发新 run 的标记）。
         # 放在 finish 之后：RunStore 已落终态，守卫的判活口径才是准的。
@@ -200,7 +210,14 @@ class Runner:
                     sclear(self.session, self.run.id)
         except Exception:
             logger.exception("suspend marker lifecycle failed run=%s", self.run.id)
+        await self._safe_on_run_end(status)
         return status
+
+    async def _safe_on_run_end(self, status: RunStatus) -> None:
+        try:
+            await self.on_run_end(status)
+        except Exception:
+            logger.exception("on_run_end failed run=%s", self.run.id)
 
     async def loop(self) -> RunStatus:
         """步循环：调 LLM → 落 assistant → 分发工具 → 判断是否继续。"""
@@ -552,6 +569,14 @@ class Runner:
 
     async def on_cancelled(self) -> None:
         """被打断后的收尾 —— 补打断标记、落库。在终止事件发出之前调用。"""
+        return None
+
+    async def on_run_end(self, status: RunStatus) -> None:
+        """这一轮**彻底结束之后**（``run.finish`` 已落终态、订阅者已唤醒、会话标记已清）——
+        释放只属于本轮的资源：进程内密钥登记、每轮的客户端句柄……
+        任务被取消时也会调（在把 CancelledError 上抛之前）；``finish`` 自己再被取消则不调。
+        与 :meth:`finalize` 的分工：finalize 在 finish **之前**（还能落库、发帧），
+        本钩子在 finish **之后**（什么都发不出去了，只做释放）。"""
         return None
 
     def describe_error(self, exc: BaseException) -> str:

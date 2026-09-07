@@ -97,3 +97,62 @@ if __name__ == "__main__":
     for t in _TESTS:
         t()
     print(f"\nALL {len(_TESTS)} CANCEL/ERROR TESTS PASSED")
+
+
+def test_hard_cancel_after_stop_emits_cancelled_and_runs_on_run_end():
+    """宿主 stop() 后 task.cancel()：内核要经 on_cancelled 收尾、发 Cancelled，
+    再在上抛前调 on_run_end；关停式取消（未 stop）则不发 Cancelled。"""
+    async def go():
+        calls = []
+
+        class R(Runner):
+            async def on_cancelled(self):
+                calls.append("on_cancelled")
+
+            async def on_run_end(self, status):
+                calls.append(("on_run_end", status))
+
+        runtime = Runtime(llm=SlowLLM(), runner=R)
+        run = runtime.start(Session("s1"), Query.text("q"))
+        got = []
+
+        async def sub():
+            async for d in run.subscribe():
+                got.append(d.event)
+
+        s = asyncio.create_task(sub())
+        await asyncio.sleep(0.12)
+        await run.stop()                 # 显式停止 …
+        run.task.cancel()                # … 再硬取消，不等这一步跑完
+        await asyncio.gather(run.task, return_exceptions=True)
+        await asyncio.wait_for(s, 1.0)
+        assert "on_cancelled" in calls
+        assert ("on_run_end", RunStatus.STOPPED) in calls
+        assert any(isinstance(e, ev.Cancelled) for e in got)
+    _run(go())
+    print("test_hard_cancel_after_stop_emits_cancelled_and_runs_on_run_end OK")
+
+
+def test_on_run_end_runs_after_finish_on_normal_completion():
+    async def go():
+        seen = []
+
+        class R(Runner):
+            async def on_run_end(self, status):
+                seen.append((status, self.run.done))
+
+        run = Runtime(llm=ExplodingLLM(), runner=R).start(Session("s1"), Query.text("q"))
+        async for _ in run:
+            pass
+        await asyncio.gather(run.task, return_exceptions=True)
+        assert seen == [(RunStatus.FAILED, True)], seen   # finish 已落终态才调
+    _run(go())
+    print("test_on_run_end_runs_after_finish_on_normal_completion OK")
+
+
+_TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+
+if __name__ == "__main__":
+    for t in _TESTS:
+        t()
+    print(f"\nALL {len(_TESTS)} CANCEL/ERROR TESTS PASSED")

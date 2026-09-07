@@ -375,7 +375,9 @@ patch_meta(session_id, fields)           元数据局部更新
   断路器熔断毒丸 run / 后台调度宿主 resume 钩子）。
 - **失败与取消的收尾**：`Runner.describe_error(exc) -> str` 把失败翻成给用户看的文案
   （`Error` 事件 message，默认异常原文）；`drive` 在任务被取消时仍 `finalize` + `finish`（订阅者
-  收到哨兵、终态落 store）再原样上抛，且不清会话标记（关停中断的 run 由 recovery 续跑）。
+  收到哨兵、终态落 store）再原样上抛，且不清会话标记（关停中断的 run 由 recovery 续跑）；显式
+  `stop()` 后的硬取消经 `on_cancelled` + `Cancelled` 事件收尾。`on_run_end(status)` 在 `finish`
+  之后调（取消路径也调，在上抛之前），只做本轮资源释放 —— 与 `finalize`（finish 之前，还能落库发帧）分工。
 - **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
