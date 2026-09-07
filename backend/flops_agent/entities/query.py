@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+from typing_extensions import override
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
@@ -97,6 +98,7 @@ class Query:
         """系统事件触发的自主推进。"""
         return cls(content=content, by=Contributor.SYSTEM_EVENT, **kw)
 
+    @override
     def __repr__(self) -> str:
         if isinstance(self.content, str):
             preview = self.content[:40].replace("\n", " ")

@@ -13,6 +13,7 @@ ScriptedLLM 换 litellm 包装、进程内执行器换成 WS 转发到 local_exe
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 import json
 import os
@@ -99,6 +100,7 @@ class ExecutorAdapter:
 # ══════════════════════════════════════════════════════════════════════════
 
 class SampleRunner(Runner):
+    @override
     async def before_tool(self, call: Any) -> tuple:
         """执行前门禁：危险命令审核不通过则拒绝（当作工具结果交回模型改做法）。"""
         args = json.loads(call.function.arguments or "{}")

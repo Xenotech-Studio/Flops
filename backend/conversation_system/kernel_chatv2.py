@@ -18,6 +18,7 @@ chat_v2 的执行/投递/持久化/关停清扫均由内核承担：``runtime.st
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import json
 import logging
 from typing import Any, List, Optional, Tuple
@@ -73,6 +74,7 @@ class KernelChatV2Run(Run):
 
     # ── 产品 SSE 协议：finish 时给在线订阅者补投最终重连游标 ─────────────────
 
+    @override
     def _pre_sentinel_deliveries(self, flush_parts: List[Any], buf_len: int) -> List[Delivery]:
         """flush 有残段时补一帧 ``v2_buffer_cursor``：订阅者已实时看过残段内容，
         只差新的重连游标；不进 log（进了会让重连者收到陈旧游标帧）。"""

@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+from typing_extensions import override
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -120,6 +121,7 @@ class StepPlan:
         """本步什么都不做，直接结束这一轮。"""
         return cls(stop=True, reason=reason)
 
+    @override
     def __repr__(self) -> str:
         if self.stop:
             return f"<StepPlan finish {self.reason!r}>"

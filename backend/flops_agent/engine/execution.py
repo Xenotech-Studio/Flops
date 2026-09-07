@@ -34,6 +34,7 @@ ChatV2 专用包占着 —— 那是产品代码住在内核里，待搬回产�
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 import logging
 import time
@@ -511,6 +512,7 @@ class Run:
         for fn in self._stop_listeners:
             self._fire_stop_listener(fn)
 
+    @override
     def __repr__(self) -> str:
         return (f"<Run {self.id} session={self.session_id} {self._status.value} "
                 f"log={len(self._log)} subs={len(self._subscribers)}>")

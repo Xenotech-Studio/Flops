@@ -36,6 +36,7 @@
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 import logging
 import uuid
@@ -921,6 +922,7 @@ class Runner:
             # 拿它去蒸馏会把半截事实写进长期记忆。
             agent.schedule_remember(self.session)
 
+    @override
     def __repr__(self) -> str:
         return f"<{type(self).__name__} run={self.run.id} step={self.step}>"
 

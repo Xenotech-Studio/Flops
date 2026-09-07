@@ -17,6 +17,7 @@ database。
 """
 from __future__ import annotations
 
+from typing_extensions import override
 from typing import Any, Dict, List, Optional
 
 
@@ -288,6 +289,7 @@ class Session:
     def __len__(self) -> int:
         return len(self.messages)
 
+    @override
     def __repr__(self) -> str:
         tail = " open_reply" if self.ends_with_open_reply else ""
         return (f"<Session {self.session_id} owner={self.owner_id!r} "

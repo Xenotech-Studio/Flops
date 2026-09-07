@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 import logging
 import uuid
@@ -750,6 +751,7 @@ class Runtime:
         derived.runs = self.runs
         return derived
 
+    @override
     def __repr__(self) -> str:
         return (f"<Runtime runner={self.runner.__name__} "
                 f"tools={len(self.tools or [])} active_runs={len(self.runs)}>")

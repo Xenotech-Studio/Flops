@@ -21,6 +21,7 @@ step++ / suspend / should_continue / LoopFinished）归内核，驱动本类 ``r
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 import functools
 import contextvars
@@ -657,6 +658,7 @@ class FlopsRunner(Runner):
     """
 
 
+    @override
     def __init__(self, *, runtime: Any, session: Any, query: Any, run: Any):
         super().__init__(runtime=runtime, session=session, query=query, run=run)
         self.scratch: Dict[str, Any] = getattr(runtime, "product_scratch", None) or {}
@@ -804,12 +806,14 @@ class FlopsRunner(Runner):
     # drive() = accept_query（no-op）→ on_loop_start（默认）→ loop（外壳，内含
     # 内核 Runner.loop() 步循环驱动 run_step）→ finalize → run.finish。
 
+    @override
     async def accept_query(self) -> None:
         """no-op：贡献已由 conversation_system.contribution 在端点侧落位并持久化
         （含附件 isMeta / 首条标题 / 设备绑定的产品语义）。基类会把 query.content
         再追加一遍，绝不能走；贡献落位迁入 Runner 后恢复基类语义。"""
         return None
 
+    @override
     async def finalize(self, status: RunStatus) -> None:
         """内核 drive() 在 loop() 之后调本方法：记忆经内核 seam
         ``Agent.schedule_remember``（后台、失败不影响本轮）。
@@ -868,6 +872,7 @@ class FlopsRunner(Runner):
         self.session.last_run_id = self.chat_run_id or ""
         agent.schedule_remember(self.session)
 
+    @override
     async def emit(self, item: Any) -> None:
         """序列化边界（GAP-1）：内核事件对象 → SSE 字符串（``_event_to_wire``），已是
         字符串的帧透传；再落入内核 ``run.emit`` → coalescer → 订阅者。
@@ -1055,6 +1060,7 @@ class FlopsRunner(Runner):
             d.setdefault("metadata", {})["llm"] = _meta
         return d
 
+    @override
     async def notify_history_changed(self) -> None:
         """内核「历史变了」通知的产品 wire 实现：下发 history_revision 帧。
 
@@ -1067,6 +1073,7 @@ class FlopsRunner(Runner):
         if hr:
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
+    @override
     async def pending_input(self) -> list:
         """内核收束点钩子（deliver="turn"）：**穿插队列**。
 
@@ -1117,6 +1124,7 @@ class FlopsRunner(Runner):
             _umsg["metadata"] = _msg["metadata"]
         return [_umsg]
 
+    @override
     async def pending_step_input(self) -> list:
         """内核间隔点钩子（deliver="step"，「最近的 loop 间隔点插入」）：穿插队列。
 
@@ -1266,6 +1274,7 @@ class FlopsRunner(Runner):
         self.primary_tok = estimate_tokens(_sys_content)
         return _sys_content
 
+    @override
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
         """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）—— 各段平铺。
 
@@ -1308,6 +1317,7 @@ class FlopsRunner(Runner):
 
         return "\n\n".join(part.strip() for part in system_prompt if part.strip())
 
+    @override
     async def prepare_dispatch(self, tool_calls):
         """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline
         15266-15390 等价）：静默开包 / invoke_skill 前后插，写回 assistant 轮 +
@@ -1461,6 +1471,7 @@ class FlopsRunner(Runner):
         self.tool_args_parse_err = _parse_err
         self.tool_args_text = tool_args_text
 
+    @override
     async def on_step_end(self) -> None:
         """tool 步收尾（内核 on_step_end 覆写；inline 16136-16263 等价）：注入
         isMeta user、边界 drain、逐步保存 + history_revision 帧、pending_tool_calls
@@ -2040,6 +2051,7 @@ class FlopsRunner(Runner):
             f"data: {json.dumps({'type': 'v2_run', 'run_id': rid, 'done': False, 'server_version': _server_version})}\n\n"
         ]
 
+    @override
     async def on_run_end(self, status: RunStatus) -> None:
         """内核 drive() 在 run.finish() 之后调：finish 之后的释放 = _teardown_run（密钥登记 /
         keystash 暂存）。硬取消也会到这里（内核在上抛 CancelledError 前调）；finish 自身再被取消
@@ -2069,6 +2081,7 @@ class FlopsRunner(Runner):
 
     # ── 内核钩子的产品覆写（内核 run_step / loop 直接驱动，无 _h_* 间接层）──────
 
+    @override
     async def plan_step(self) -> StepPlan:
         """step top：产品步态刷新 → 挂起重入 → 桥接/Phase-5.C resume。"""
         await self._prepare_step()
@@ -2094,6 +2107,7 @@ class FlopsRunner(Runner):
                     self._rebuild_wire_snapshot_after_resume()
         return await self._plan_step_bridges()
 
+    @override
     def reply_rescue_plan(self):
         """静默救回通道按模型选（内核钩子覆写）：DeepSeek 直连走 chat prefix
         completion（实测通过），其余供应商尾部 system 提示兜底。
@@ -2250,6 +2264,7 @@ class FlopsRunner(Runner):
 
         return StepPlan.call_llm()
 
+    @override
     async def build_request(self) -> Dict[str, Any]:
         """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
         if not self.resume_dispatch_only_this_step:
@@ -2385,6 +2400,7 @@ class FlopsRunner(Runner):
         self.request_params = _request_params
         return _completion_kw
 
+    @override
     async def on_stream_end(self) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
         if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
@@ -2415,6 +2431,7 @@ class FlopsRunner(Runner):
             text_generation_ms=(self.compute_text_generation_ms or (lambda: 0))(),
         )
 
+    @override
     async def after_tool(self, call, result):
         """结果整形（终端折叠归一 + agent_blocks 兜底 + pending_question staging）
         + subagent duration_seconds + ask 桥接续接。"""
@@ -2494,6 +2511,7 @@ class FlopsRunner(Runner):
             self.bridge_subagent_ctx = None
         return result
 
+    @override
     async def on_loop_start(self) -> None:
         """内核 drive() 在 loop() 之前调：**本轮开场**（loop 外壳消融第 2 步，原外壳开场段
         原样迁此）—— 请求事实绑定 → TTS 合成器 → prelude 帧 → pre-loop 装配
@@ -2585,6 +2603,7 @@ class FlopsRunner(Runner):
             _uid, _cid = self.user_id, self.conversation_id
             self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
 
+    @override
     def describe_error(self, exc: BaseException) -> str:
         """内核 drive() 在 finalize 之前调：把本轮失败翻成用户可读文案（Error 帧的 message）。
         门槛失败（PreflightError）原文即文案；其余经 llm_system.error_reporting 归类（额度 /
@@ -2625,6 +2644,7 @@ class FlopsRunner(Runner):
             except Exception:
                 pass
 
+    @override
     async def on_event(self, event):
         """流事件透传，在首个实质 chunk / 首个正文处发流式计时帧。"""
         tname = type(event).__name__
@@ -2643,6 +2663,7 @@ class FlopsRunner(Runner):
             }))
         return event
 
+    @override
     async def on_tool_executing(self, call, idx) -> None:
         """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
         tool_name = call.function.name
@@ -2674,6 +2695,7 @@ class FlopsRunner(Runner):
         self._last_stream_usage_raw = None
         self._accumulated_tool_calls = []
 
+    @override
     async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:
         """流中途断开即将整步重发（kernel Issue #6）：复位半截下游状态。
 
@@ -2693,6 +2715,7 @@ class FlopsRunner(Runner):
                 logger.exception(f"[{self.request_id}] llm stream retry: tts abort failed")
             self.tts_synth = None
 
+    @override
     async def on_chunk(self, chunk) -> None:
         """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
         mark = self.mark_timing
@@ -2800,6 +2823,7 @@ class FlopsRunner(Runner):
                     if getattr(fn, "arguments", None):
                         acc[i]["function"]["arguments"] += fn.arguments
 
+    @override
     async def before_tool(self, call):
         """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
         DENY 槽补帧。"""
@@ -2910,6 +2934,7 @@ class FlopsRunner(Runner):
             since_keepalive += interval
         yield None, timeout_result
 
+    @override
     async def after_execute(self, call, result, idx):
         """ask_user_question 完整 staging（PUI/redis/截断/落库）→ 挂起或 block-wait；
         敏感命令二次确认（_safety_prepare）同款。"""
@@ -3042,6 +3067,7 @@ class FlopsRunner(Runner):
             return Interaction.suspend(marker)
         return Interaction.proceed()
 
+    @override
     async def build_tool_message(self, call, result):
         """产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）。"""
         tcd = self.tool_calls_dict or []
@@ -3053,6 +3079,7 @@ class FlopsRunner(Runner):
             "content": json.dumps(result, ensure_ascii=False),
         }
 
+    @override
     async def on_tool_result(self, call, result, idx) -> None:
         """tool_call_done + CoWriter/CoPlanner 布局帧 → per-slot 副作用 → 槽位推进。"""
         _ok = not (isinstance(result, dict) and result.get("error"))
@@ -3146,6 +3173,7 @@ class FlopsRunner(Runner):
                 )
         self._dispatch_slot = int((self._dispatch_slot or 0)) + 1
 
+    @override
     async def on_cancelled(self) -> None:
         """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 简单尾注 + 落库。"""
         if (
@@ -3189,6 +3217,7 @@ class FlopsRunner(Runner):
                 })
         return out
 
+    @override
     async def build_reply(self, text, reasoning, tool_calls):
         """assistant 轮成型：纯文本轮（与 _assistant_with_reasoning 闭包 1:1）或
         工具调用轮（content=text or None + OpenAI dict tool_calls），键序一致。"""
@@ -3271,6 +3300,7 @@ class FlopsRunner(Runner):
 
         return TurnDecision.auto()
 
+    @override
     async def on_loop_end(self) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（_finish_run）→ usage 帧（终帧之前）。"""
         await self._finish_run()
@@ -3302,6 +3332,7 @@ class FlopsRunner(Runner):
     # 生产固定配置内联：raise_llm_errors 恒 True（LLM 异常上抛给宿主归类）、
     # tools 恒 None（schemas 恒空，请求由钩子 build_request 构造）。
 
+    @override
     async def run_step(self) -> bool:
         """一步 chat_v2 的编排（内核 run_step 覆写；**内核 loop() 驱动本方法**）——
         plan_step → stream_llm → build_reply → prepare_dispatch → (ready 全前置) →
@@ -3392,6 +3423,7 @@ class FlopsRunner(Runner):
         if self.llm_messages is not None and self.llm_messages is not self.chat_messages:
             self.llm_messages.append(msg)
 
+    @override
     async def consume_stream(self, request, acc) -> bool:
         """一次尝试的流消费（内核 consume_stream 覆写）。False = 流中途被打断。
 
@@ -3412,6 +3444,7 @@ class FlopsRunner(Runner):
                     await self.emit(event)
         return True
 
+    @override
     async def handle_tool_call(self, index: int, call: Any) -> bool:
         """一次工具调用（内核 handle_tool_call 覆写）：gate → 流式执行 → 执行后交互
         → 整形 → 写回。False = 本轮挂起（停在等用户拍板处）。
@@ -3463,6 +3496,7 @@ class FlopsRunner(Runner):
 
     # ── should_continue：续跑判定（工具步直通；收束点走 _turn_end → TurnDecision）──
 
+    @override
     async def should_continue(self) -> bool:
         # 工具步末：回合未收束，无条件续步。turn 级投递（待发队列 / turn-end task
         # drain）只属于真正的收束点 —— 曾因每步末都进 _turn_end，把待发消息消费在

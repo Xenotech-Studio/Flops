@@ -17,6 +17,7 @@ copy_context，steward 里照常可用（与旧路径一致）。
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import os
 import time
 import uuid
@@ -104,6 +105,7 @@ class FlopsAgent(Agent):
     由 ``FlopsRunner.build_system_prompt`` 负责。绑定 agent 的身份两者都从 session.meta
     自取（挂 ``session.agent`` 是下一步）。"""
 
+    @override
     async def persona(
         self, session: Optional[Session], *, query: Optional[Query] = None,
         agent_id: str = "",

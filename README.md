@@ -124,4 +124,15 @@ python3 scripts/check_doc_refs.py         # 校验：目标存在、片段唯一
 python3 scripts/check_doc_refs.py --fix   # 代码改了行号漂了：按片段重算并回写
 ```
 
-pre-commit 钩子每次提交都跑校验，GitHub Actions（`.github/workflows/doc-refs.yml`）每次 push 也跑，两边共用这一份脚本。
+pre-commit 钩子每次提交都跑校验，GitHub Actions（`.github/workflows/repo-checks.yml`）每次 push 也跑，两边共用这一份脚本。
+
+### 覆写标注
+
+继承内核类（`Runner` / `Session` / `Run` / `Agent` …）的产品类，覆写基类方法必须标 `@override`（`typing_extensions.override`，PEP 698）；标了的方法基类里必须真有。内核改名或删方法时，子类当场报错，不会悄悄变成没人调的死代码。Protocol 实现（`FlopsMemory` 这类）不是覆写，不标。
+
+```bash
+python3 scripts/check_overrides.py         # 校验
+python3 scripts/check_overrides.py --fix   # 给缺标的方法补 @override 并补 import
+```
+
+同样进 pre-commit 与 `repo-checks.yml`。内核自身的 pyright 门槛也开了 `reportImplicitOverride`。

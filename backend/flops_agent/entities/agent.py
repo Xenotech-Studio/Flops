@@ -40,6 +40,7 @@
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 import logging
 from dataclasses import dataclass, field
@@ -153,6 +154,7 @@ class Agent:
             return None                      # 没有事件循环（同步上下文）—— 跳过
     # ── ─────────────────────────────────────────────────────────────────────
 
+    @override
     def __repr__(self) -> str:
         bits = [self.name or self.id or "unnamed"]
         if self.model:

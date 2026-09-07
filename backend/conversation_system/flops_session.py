@@ -1,6 +1,7 @@
 """Flops 的内核 Session 子类：标题推导文案、截断守卫、产品 schema 锚定位。"""
 from __future__ import annotations
 
+from typing_extensions import override
 from typing import Optional
 
 from flops_agent.entities.session import Session
@@ -20,6 +21,7 @@ class FlopsSession(Session):
     #: meta。旧独立 Redis key 的过渡期回落与双清垫片已于 2026-09-07 退役。
     suspended_field = "pending_user_interaction"
 
+    @override
     def __init__(self, *args, **kwargs):
         # 截断防误伤守卫默认开：会丢用户产出的截断必须显式 consent（端点把
         # TruncationNeedsConsent 翻成 409 确认流）。
@@ -28,6 +30,7 @@ class FlopsSession(Session):
         #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
         self.last_run_id: str = ""
 
+    @override
     def is_user_turn(self, message: dict) -> bool:
         """「独立用户回合」的产品口径——必须与前端 after_user_index 计数一致，
         否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。
@@ -38,6 +41,7 @@ class FlopsSession(Session):
         tools.message_normalize._is_standalone_user_turn（同一口径的唯一来源）。"""
         return _is_standalone_user_turn(message)
 
+    @override
     def derive_title(self, message: dict) -> str:
         return title_from_user_message(message.get("content"))
 

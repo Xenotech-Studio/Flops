@@ -22,6 +22,7 @@ description = "FLOPS agent framework — extractable crypto/session kernel"
 requires-python = ">=3.10"
 dependencies = [
     "cryptography>=42",
+    "typing_extensions>=4.4",   # @override（PEP 698）；3.12+ 在 typing 里
 ]
 
 [project.optional-dependencies]

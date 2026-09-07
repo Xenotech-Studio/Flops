@@ -15,6 +15,7 @@ steward 原有一个手搓的双层循环（阶段 × 轮次、litellm 调用、
 """
 from __future__ import annotations
 
+from typing_extensions import override
 import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace as SN
@@ -98,6 +99,7 @@ class StewardPolicy:
 
 
 class StewardRunner(Runner):
+    @override
     def __init__(self, *, runtime: Runtime, session: Session, run: Run, policy: StewardPolicy):
         super().__init__(runtime=runtime, session=session, query=None, run=run)
         self.p = policy
@@ -135,6 +137,7 @@ class StewardRunner(Runner):
 
     # ── 内核覆写点 ───────────────────────────────────────────────────────────
 
+    @override
     async def plan_step(self) -> StepPlan:
         if (
             self._advance_pending
@@ -148,9 +151,11 @@ class StewardRunner(Runner):
         self.p.log(f"--- turn {self._turns}/{self.p.max_turns} [{self._phase()}]")
         return StepPlan.call_llm()
 
+    @override
     async def build_request(self) -> Dict[str, Any]:
         return {"messages": self.session.messages, "tools": self.p.tools_for(self._phase())}
 
+    @override
     async def on_stream_end(self) -> None:
         llm = self.runtime.llm
         self.p.on_usage(getattr(llm, "last_response", None))
@@ -158,6 +163,7 @@ class StewardRunner(Runner):
             self.p.log("(no choices in response, stop phase)")
             self._advance_pending = True
 
+    @override
     async def build_reply(self) -> Optional[dict]:
         if self.assistant_text:
             self.p.log("assistant_text: " + self.p.trunc(str(self.assistant_text), 1500))
@@ -170,6 +176,7 @@ class StewardRunner(Runner):
             "tool_calls": [_tc_to_openai(tc) for tc in self.tool_calls],
         }
 
+    @override
     async def execute_tool(self, call: Any) -> Any:
         name = getattr(call.function, "name", "") or ""
         args = self.p.parse_args(getattr(call.function, "arguments", None))
@@ -181,6 +188,7 @@ class StewardRunner(Runner):
             self._saw_done_in_batch = True
         return result
 
+    @override
     async def build_tool_message(self, call: Any, result: Any) -> Optional[dict]:
         return {
             "role": "tool",
@@ -188,6 +196,7 @@ class StewardRunner(Runner):
             "content": result,
         }
 
+    @override
     async def on_step_end(self) -> None:
         # 不走基类（无 database / 无订阅者，revision 通知多余）
         if self._saw_done_in_batch:
@@ -195,6 +204,7 @@ class StewardRunner(Runner):
             self._phase_done = True
             self.p.log("(memory_steward_done, next phase)")
 
+    @override
     async def should_continue(self) -> bool:
         if self.tool_calls or self._advance_pending or self._phase_done:
             return True
@@ -207,6 +217,7 @@ class StewardRunner(Runner):
         self._advance_pending = True
         return True
 
+    @override
     async def finalize(self, status: Any) -> None:
         return None
 

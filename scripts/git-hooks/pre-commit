@@ -30,4 +30,11 @@ if ! python3 scripts/check_doc_refs.py; then
     exit 1
 fi
 
+# 覆写标注（继承内核类的产品类：覆写必标 @override、标了的基类必须有）。纯 ast 扫描，很快，每次都跑。
+if ! python3 scripts/check_overrides.py; then
+    echo ""
+    echo "✗ 覆写标注校验未通过。缺标的跑: python3 scripts/check_overrides.py --fix"
+    exit 1
+fi
+
 exit 0
