@@ -373,6 +373,9 @@ patch_meta(session_id, fields)           元数据局部更新
 - **关停与恢复**：`Runtime.shutdown()`（interrupt 打断不终结、唤醒所有订阅者）；
   `Runtime.recover(resume, on_gave_up)`（枚举待恢复 run / 孤儿清理 / mark_resuming
   断路器熔断毒丸 run / 后台调度宿主 resume 钩子）。
+- **失败与取消的收尾**：`Runner.describe_error(exc) -> str` 把失败翻成给用户看的文案
+  （`Error` 事件 message，默认异常原文）；`drive` 在任务被取消时仍 `finalize` + `finish`（订阅者
+  收到哨兵、终态落 store）再原样上抛，且不清会话标记（关停中断的 run 由 recovery 续跑）。
 - **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。

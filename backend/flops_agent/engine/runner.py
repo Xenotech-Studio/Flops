@@ -143,13 +143,23 @@ class Runner:
     # ── 主循环：通常不覆写 ───────────────────────────────────────────────────
 
     async def drive(self) -> RunStatus:
-        """跑完这一轮。由 ``Runtime`` 在后台任务里调用，异常不外泄。"""
+        """跑完这一轮。由 ``Runtime`` 在后台任务里调用，异常不外泄。
+
+        任务被**取消**（宿主 ``run.task.cancel()`` / 关停）时不吞：收尾后原样上抛，否则
+        关停会挂住。但终态与订阅者唤醒不能因此丢掉 —— 不 ``finish`` 的话订阅者永远等不到
+        哨兵。会话标记（活跃 / 挂起）在取消路径**不清**：关停中断的 run 由 recovery 续跑，
+        重载窗口内标记必须还在；用户主动停止走的是 ``stop_requested``（loop 内），照常清。
+        """
         status = RunStatus.DONE
         error: Optional[BaseException] = None
+        cancelled = False
         try:
             await self.accept_query()
             await self.on_loop_start()
             status = await self.loop()
+        except asyncio.CancelledError:
+            cancelled = True
+            status = RunStatus.STOPPED
         except Exception as e:                      # noqa: BLE001 —— 终态要落到 Run 上
             logger.exception("runner failed run=%s", self.run.id)
             status, error = RunStatus.FAILED, e
@@ -157,7 +167,12 @@ class Runner:
             await self.finalize(status)
         except Exception:
             logger.exception("runner finalize failed run=%s", self.run.id)
-        await self.run.finish(status, error=error)
+        await self.run.finish(
+            status, error=error,
+            error_message=self.describe_error(error) if error is not None else None,
+        )
+        if cancelled:
+            raise asyncio.CancelledError()
         # 会话活跃标记撤下（内核单一 owner；带守卫，绝不误删并发新 run 的标记）。
         # 放在 finish 之后：RunStore 已落终态，守卫的判活口径才是准的。
         clear = getattr(self.runtime, "_clear_session_active_run", None)
@@ -538,6 +553,14 @@ class Runner:
     async def on_cancelled(self) -> None:
         """被打断后的收尾 —— 补打断标记、落库。在终止事件发出之前调用。"""
         return None
+
+    def describe_error(self, exc: BaseException) -> str:
+        """把这一轮的失败翻成**给用户看的文案**（``Error`` 事件的 message）。覆写点。
+
+        默认是异常原文。产品通常按供应商 / 模型归类成可读提示（额度用尽、模型不存在、
+        上下文超长……），别把堆栈或内部标识直接给用户。只翻文案，不改终态。
+        """
+        return str(exc) or type(exc).__name__
 
     async def accept_query(self) -> None:
         """把这次的贡献落进历史。空 Query（或没有 Query）= 从现状接着跑。"""

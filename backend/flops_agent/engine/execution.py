@@ -142,6 +142,9 @@ class Run:
     **驱动它前进的是 Runner，不是迭代它的人。**
     """
 
+    #: 驱动这一轮的后台任务（``Runtime.start`` 挂上）；取消 / 关停 / 等它结束都靠这个句柄。
+    task: Optional["asyncio.Task[None]"] = None
+
     def __init__(
         self,
         run_id: str,
@@ -347,8 +350,10 @@ class Run:
         status: RunStatus = RunStatus.DONE,
         *,
         error: Optional[BaseException] = None,
+        error_message: Optional[str] = None,
     ) -> None:
         """收尾：冲出合并器残留、置终态、唤醒所有订阅者。幂等。
+        ``error_message`` 是给用户看的文案（``Runner.describe_error`` 产出）；没给就用异常原文。
 
         失败时**先发一个 Error 事件再发哨兵**。不发的话订阅者只看到流正常结束 ——
         它无从区分「跑完了」和「炸了」，用户看到的是一段没有下文的回复，没有任何
@@ -358,7 +363,7 @@ class Run:
         if status is RunStatus.FAILED and error is not None and not self.done:
             from flops_agent.entities.events import Error as _ErrorEvent
 
-            await self.emit(_ErrorEvent(message=str(error) or type(error).__name__, exc=error))
+            await self.emit(_ErrorEvent(message=error_message or str(error) or type(error).__name__, exc=error))
         flush_parts = self._coalescer.flush()
         async with self._lock:
             if self.done:

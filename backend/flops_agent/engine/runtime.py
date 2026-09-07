@@ -588,7 +588,7 @@ class Runtime:
             finally:
                 self.runs.discard(run)
 
-        run.task = asyncio.create_task(_drive())    # type: ignore[attr-defined]
+        run.task = asyncio.create_task(_drive())
         self._spawn_stop_watcher(run)
         return run
 

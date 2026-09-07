@@ -150,7 +150,7 @@ prelude 帧 → `_assemble_run_context`（第五站）→ 模型 / Key 门槛 + 
 ## 第八站：system 怎么组织
 
 产品版 [`def build_system_prompt(`](../backend/conversation_system/flops_runner.py#L1415)，
-内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L578) 的覆写。
+内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L601) 的覆写。
 
 - 内核默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
 - 产品版：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格 ——
