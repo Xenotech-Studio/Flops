@@ -1212,6 +1212,10 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_search_files": ["executor.files.search"],
     "local_read_file": ["executor.files.read"],
     "local_stat_file": ["executor.files.read"],
+    # 磁盘透镜：单列能力位（不复用 files.list），非模型工具，只经 /api/cocoder/disk_scan_* 调用。
+    "local_disk_scan_start": ["executor.files.disk_scan"],
+    "local_disk_scan_snapshot": ["executor.files.disk_scan"],
+    "local_disk_scan_stop": ["executor.files.disk_scan"],
     "local_write_file": ["executor.files.write"],
     "local_edit_file": ["executor.files.write"],
     "local_file_to_attachment_url": ["executor.files.read"],

@@ -6227,6 +6227,87 @@ async def cocoder_stat_file(
     )
 
 
+@app.post("/api/cocoder/disk_scan_start")
+async def cocoder_disk_scan_start(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    磁盘透镜：在执行端上对一个目录起一次后台扫描（BFS 摸骨架 + 优先级 DFS 聚合），
+    立即返回 scan_id，真正的遍历在执行端独立线程里跑，客户端靠 disk_scan_snapshot 轮询进度。
+    body: { "device_id": str, "path": str, "options"?: { "topN"?, "maxDepth"?, "stayOnDevice"? } }
+    返回: { "ok": True, "scan_id": str, "status": "scanning" } | { "ok": False, "error" }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    path = str(body.get("path") or "").strip()
+    if not path:
+        raise HTTPException(status_code=400, detail="path is required")
+    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_disk_scan_start")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_disk_scan_start",
+        {"device_id": active_device_id, "path": path, "options": options},
+    )
+
+
+@app.post("/api/cocoder/disk_scan_snapshot")
+async def cocoder_disk_scan_snapshot(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    磁盘透镜：轮询取一个已开的 scan_id 当前（可能仍在扫描中的）树状态，size-capped（top_n/max_depth）。
+    body: { "device_id", "scan_id", "focus_path"?, "top_n"?, "max_depth"?, "view_path"? }
+    focus_path 会让执行端把该子树的聚合优先级提到最前——等价于 SpaceSniffer 的「子扫描」，
+    合并进了轮询请求本身，不需要单独的强制扫描接口。
+    view_path：下钻时把返回树的根换成扫描树里已存在的某个内部节点（导航，不重扫）；
+    缺省仍是扫描根。
+    返回: { "ok": True, "status": "scanning"|"done"|"error", "generation": int, "root": TreeNode }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    scan_id = str(body.get("scan_id") or "").strip()
+    if not scan_id:
+        raise HTTPException(status_code=400, detail="scan_id is required")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_disk_scan_snapshot")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_disk_scan_snapshot",
+        {
+            "device_id": active_device_id,
+            "scan_id": scan_id,
+            "focus_path": body.get("focus_path"),
+            "top_n": body.get("top_n"),
+            "max_depth": body.get("max_depth"),
+            "view_path": body.get("view_path"),
+        },
+    )
+
+
+@app.post("/api/cocoder/disk_scan_stop")
+async def cocoder_disk_scan_stop(
+    body: dict,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    磁盘透镜：主动释放一个 scan_id（lens tab 关闭时调用），执行端立即停止对应的扫描线程。
+    body: { "device_id": str, "scan_id": str }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    scan_id = str(body.get("scan_id") or "").strip()
+    if not scan_id:
+        raise HTTPException(status_code=400, detail="scan_id is required")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_disk_scan_stop")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_disk_scan_stop",
+        {"device_id": active_device_id, "scan_id": scan_id},
+    )
+
+
 @app.post("/api/cocoder/preview_url")
 async def cocoder_preview_url(
     body: dict,
