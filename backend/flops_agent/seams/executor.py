@@ -28,7 +28,7 @@ import json
 import logging
 from typing import Any, Optional, Protocol, runtime_checkable
 
-from flops_agent.tools.registry import ToolContext
+from flops_agent.tools.registry import ToolContext, ToolRouter
 from flops_agent.tools.dispatch import dispatch_tool
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ class DefaultToolExecutor:
     executor-routed tools (``None`` → everything runs against the registry).
     """
 
-    def __init__(self, *, router: Optional[Any] = None):
+    def __init__(self, *, router: Optional[ToolRouter] = None):
         self._router = router
 
     async def execute(self, call: Any, ctx: ToolContext) -> Any:
