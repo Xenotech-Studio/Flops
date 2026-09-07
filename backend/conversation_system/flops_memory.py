@@ -7,8 +7,10 @@
 - ``remember(session)`` = 记忆管理员（memory_system.steward，分阶段蒸馏四层记忆），
   一切输入从 session 自足推导（owner / meta.bound_agent_id / messages / 模型 /
   last_run_id），与旧 RunLifecycleHooks 旁路同参等价；
-- ``recall`` 暂返空串：主对话的记忆注入仍在 prompts.build_chat_system_prompt
-  （MEMORY / MEMORY_RECENT 直拼 system）——迁到内核 compose_request 是另一刀。
+- ``recall(session)`` = 记忆段（MEMORY / MEMORY_RECENT，与运行时简报去重），供
+  ``FlopsRunner.compose_system`` 组织进 system；
+- :class:`FlopsAgent` 覆写内核 ``Agent.persona``：人设（SOUL）按会话绑定 agent 从
+  **同一个记忆命名空间**动态读 —— Flops 没有静态 instructions。
 
 加密 agent：K_agent 在 contextvar 上，``schedule_remember`` 的 create_task 自动
 copy_context，steward 里照常可用（与旧路径一致）。
@@ -19,10 +21,12 @@ import os
 import time
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
 
 import app_state
 from flops_agent.entities.agent import Agent
+from flops_agent.entities.query import Query
+from flops_agent.entities.session import Session
 from helpers.model_config import get_conversation_model
 from tools.memory_steward import _run_memory_steward_background_serialized
 from tools.message_normalize import _extract_text_from_message_content
@@ -38,20 +42,22 @@ def _steward_enabled() -> bool:
 
 class FlopsMemory:
     async def recall(
-        self, session: Any, *, query: Any = None,
+        self, session: Optional[Session], *, query: Optional[Query] = None,
         agent_id: str = "", reference_text: str = "",
     ) -> str:
-        """读 agent 记忆，返回注入 system 的记忆段（compose_request 迁移 P2）。
+        """读 agent 记忆，返回注入 system 的记忆段。
 
         字节与迁移前 prompts 侧 `get_agent_memory_system_section_text` 逐字相同 ——
         产品扩展 kwarg：``agent_id`` 由调用点显式给（= session.meta.bound_agent_id
         或 runner 的 bound_agent 兜底），``reference_text`` 是与运行时简报去重的参照
-        （每轮变，P3/P5 再理清它怎么经 compose_request/runtime_briefing 流）。加密
-        agent 缺 K_agent 的降级 + 拒读防误写在 get_agent_memory_system_section_text
+        （每步变；内核 Memory 签名没有这个槽，所以 FlopsRunner 直调本 seam 传入）。
+        加密 agent 缺 K_agent 的降级 + 拒读防误写在 get_agent_memory_system_section_text
         内部已处理（决策②：内核照产品）。
         """
         from agentf_system.storage import get_agent_memory_system_section_text
         r = app_state.redis_client_user
+        if session is None:
+            return ""
         baid = (agent_id or "").strip() or str((session.meta or {}).get("bound_agent_id") or "").strip()
         if r is None or not baid:
             return ""
@@ -59,7 +65,7 @@ class FlopsMemory:
             r, session.owner_id, baid, extra_reference_text=reference_text,
         )
 
-    async def remember(self, session: Any) -> None:
+    async def remember(self, session: Session) -> None:
         if not _steward_enabled():
             return
         r = app_state.redis_client_user
@@ -90,11 +96,34 @@ class FlopsMemory:
         )
 
 
-def flops_identity() -> Agent:
-    """进程级 Agent 实例：现阶段只承载记忆 seam（人设/工具组装仍在 prompts 侧，
-    compose_request 未接——per-conversation 的 bound agent 身份由 memory 实现
-    从 session.meta 自取）。"""
-    return Agent(memory=FlopsMemory())
+class FlopsAgent(Agent):
+    """Flops 的身份。人设不是静态 instructions：SOUL 与 MEMORY 同存
+    `agent:{uid}:{aid}` 命名空间，按会话绑定 agent 每步动态读。"""
+
+    async def persona(
+        self, session: Optional[Session], *, query: Optional[Query] = None,
+        agent_id: str = "",
+    ) -> str:
+        """人设段 = 【用户 SOUL】+ 身份衔接。字节与迁移前
+        `build_chat_system_prompt_content` 的前两段逐字相同（golden system 锁）。
+        ``agent_id`` 产品扩展 kwarg，语义同 :meth:`FlopsMemory.recall`。"""
+        from agentf_system.storage import ensure_agent_soul_file_exists, get_soul_text_for_agent
+        from llm_system.prompts import _SOUL_DEFER_IDENTITY_LEAD, format_user_soul_system_section
+        if session is None:
+            return ""
+        r = app_state.redis_client_user
+        baid = (agent_id or "").strip() or str((session.meta or {}).get("bound_agent_id") or "").strip()
+        ensure_agent_soul_file_exists(r, session.owner_id, baid)
+        soul = get_soul_text_for_agent(r, session.owner_id, baid)
+        return format_user_soul_system_section(soul) + _SOUL_DEFER_IDENTITY_LEAD
 
 
-__all__ = ["FlopsMemory", "flops_identity"]
+def flops_identity() -> FlopsAgent:
+    """进程级 Agent 实例（server.py 装配时挂 ``runtime.agent``）。人设经
+    :meth:`FlopsAgent.persona`、记忆经 :class:`FlopsMemory`，组织进 system 由
+    ``FlopsRunner.compose_system`` 负责。per-conversation 的绑定 agent 身份两者都从
+    session.meta 自取（挂 ``session.agent`` 是下一步）。"""
+    return FlopsAgent(memory=FlopsMemory())
+
+
+__all__ = ["FlopsAgent", "FlopsMemory", "flops_identity"]

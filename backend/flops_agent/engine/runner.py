@@ -76,6 +76,20 @@ SILENT_REPLY_REASONING_CUE = "Ok, now let me write the actual reply to the user.
 SILENT_REPLY_CONTENT_PREFIX = "好的，"
 
 
+def _with_system(messages: List[Dict[str, Any]], text: str) -> List[Dict[str, Any]]:
+    """返回带 system 的**新列表**，不改原历史 —— 身份是 wire 层的事，不该写进落库的历史。
+
+    已有 system 时合并到它前面而不是再插一条：多条 system 消息在各家 provider 上
+    处理不一致（有的合并、有的只认第一条、有的报错），不该让人设是否生效取决于
+    换了哪个模型。
+    """
+    if messages and messages[0].get("role") == "system":
+        existing = str(messages[0].get("content") or "")
+        merged = f"{text}\n\n{existing}" if existing else text
+        return [{**messages[0], "content": merged}] + list(messages[1:])
+    return [{"role": "system", "content": text}] + list(messages)
+
+
 class Runner:
     """一轮执行。默认实现就是一个能跑的朴素 agent 循环。"""
 
@@ -532,7 +546,13 @@ class Runner:
         self.session.append({"role": "user", "content": self.query.content})
 
     async def build_request(self) -> Dict[str, Any]:
-        """历史 + 工具 → LLM 请求参数。"""
+        """历史 + 工具 + 身份 → LLM 请求参数。
+
+        本方法只管**装配请求**：有哪些字段、谁的优先级高、system 放在哪。system
+        的**内容**怎么组织是另一层话题，在 :meth:`compose_system`。
+        Runner 从 Agent **读**（persona / recall / tools / model）再写进请求；Agent
+        不知道请求长什么样。
+        """
         request: Dict[str, Any] = {"messages": self.messages, "stream": True}
         if self._schemas:
             request["tools"] = self._schemas
@@ -541,12 +561,31 @@ class Runner:
         request.update(getattr(self.runtime, "completion_kwargs", None) or {})
         agent = self.agent
         if agent is not None:
-            # 身份最后组装：它要能覆盖 runtime 的默认（模型、工具集），
-            # 也要能把人设与记忆放到 system 的最前面。
-            request = await agent.compose_request(request, session=self.session, query=self.query)
-        # 静默救回的注入放最后一道 —— 它必须落在 compose_request 之后，
-        # 否则身份组装重排 messages 会把引导挤掉。
+            # 身份最后写：要能覆盖 runtime 的默认（模型、工具集），system 放最前。
+            persona = await agent.persona(self.session, query=self.query)
+            memory = await agent.recall(self.session, query=self.query)
+            system = self.compose_system(persona, memory)
+            if system.strip():
+                request["messages"] = _with_system(self.messages, system)
+            if agent.tools is not None:
+                request["tools"] = list(agent.tools)      # 空列表 = 明确不给工具
+            if agent.model:
+                request["model"] = agent.model
+        # 静默救回的注入放最后一道 —— 它必须落在身份之后，
+        # 否则重排 messages 会把引导挤掉。
         return self.apply_reply_rescue(request)
+
+    def compose_system(self, persona: str, memory: str) -> str:
+        """把身份文本组织成 system 的**内容**。覆写点。
+
+        默认：人设在前、记忆在后，空段跳过，段间空一行。人设是稳定的自我描述，
+        记忆是随时间变的事实；倒过来的话，后写的人设会显得像是在纠正刚读到的记忆。
+
+        产品要加自己的段（平台规则、工具简报、每步变的运行时事实）或改分隔方式，
+        覆写本方法。这是「system 怎么组织」的话题，与 :meth:`build_request` 的
+        「请求怎么装配」不是一层，所以单独成方法。
+        """
+        return "\n\n".join(b.strip() for b in (persona, memory) if b.strip())
 
     async def on_chunk(self, chunk: Any) -> None:
         """原始 chunk。usage / finish_reason / 供应商私有字段只在这里可见 ——

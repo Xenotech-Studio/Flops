@@ -43,7 +43,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, cast, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from flops_agent.entities.query import Query
 from flops_agent.entities.session import Session
@@ -76,8 +76,10 @@ class Memory(Protocol):
 class Agent:
     """一个助手的身份。
 
-    除 :attr:`memory` 外全是数据 —— 身份本身不该有行为。它唯一会做的事就是把自己
-    组装进请求（:meth:`compose_request`），而那是**机制**：产品换的是内容，不是时机。
+    除 :attr:`memory` 外全是数据。它对外只提供**关于自己的文本**（:meth:`persona` /
+    :meth:`recall`）和回合后的记忆更新（:meth:`schedule_remember`）。怎么把这些文本
+    放进 LLM 请求是 Runner 的事（``Runner.build_request`` 读、``Runner.compose_system``
+    组织）—— Agent 不知道请求长什么样，也不该知道：请求是 wire 层的形状，身份不是。
     """
 
     id: str = ""
@@ -101,31 +103,16 @@ class Agent:
     metadata: Dict[str, Any] = field(default_factory=_empty_dict)
     """产品自己要挂的东西，内核不解释。"""
 
-    # ── 组装进请求 ───────────────────────────────────────────────────────────
+    # ── 给 Runner 的文本 ─────────────────────────────────────────────────────
 
-    async def compose_request(
-        self, request: Dict[str, Any], *,
-        session: Optional[Session] = None, query: Optional[Query] = None,
-    ) -> Dict[str, Any]:
-        """把身份组装进一次 LLM 请求。就地改并返回同一个 dict。
+    async def persona(self, session: Optional[Session], *, query: Optional[Query] = None) -> str:
+        """这个助手的人设文本；空串表示没有。覆写点。
 
-        顺序是**人设在前、记忆在后**：人设是稳定的自我描述，记忆是随时间变的事实。
-        倒过来的话，后写的人设会显得像是在纠正刚读到的记忆。
+        默认返回 :attr:`instructions`（静态人设）。人设按会话绑定、或要从存储读的
+        产品覆写本方法。签名与 :meth:`recall` 对称：两者都是「交给 Runner 的一段
+        文本」，Runner 负责把它们组织进 system（``Runner.compose_system``）。
         """
-        blocks: List[str] = []
-        if self.instructions.strip():
-            blocks.append(self.instructions.strip())
-        recalled = await self.recall(session, query=query)
-        if recalled.strip():
-            blocks.append(recalled.strip())
-        if blocks:
-            _prepend_system(request, "\n\n".join(blocks))
-
-        if self.tools is not None:
-            request["tools"] = list(self.tools)      # 空列表 = 明确不给工具
-        if self.model:
-            request["model"] = self.model
-        return request
+        return self.instructions
 
     async def recall(self, session: Optional[Session], *, query: Optional[Query] = None) -> str:
         """读记忆。**没有记忆、或读失败，都返回空串继续这一轮。**
@@ -175,26 +162,6 @@ class Agent:
         if self.memory is not None:
             bits.append("memory")
         return f"<Agent {' '.join(bits)}>"
-
-
-def _prepend_system(request: Dict[str, Any], text: str) -> None:
-    """把身份放进 system 消息。
-
-    已有 system 时**合并到它前面**而不是再插一条：多条 system 消息在各家 provider
-    上的处理不一致（有的合并、有的只认第一条、有的报错），不该让 agent 的人设
-    是否生效取决于换了哪个模型。
-    """
-    messages_raw = request.get("messages")
-    if not isinstance(messages_raw, list):
-        request["messages"] = [{"role": "system", "content": text}]
-        return
-    messages = cast(List[Dict[str, Any]], messages_raw)
-    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":  # pyright: ignore[reportUnnecessaryIsInstance] —— cast 只是断言，防host传非法元素
-        existing = str(messages[0].get("content") or "")
-        merged = f"{text}\n\n{existing}" if existing else text
-        messages[0] = {**messages[0], "content": merged}
-        return
-    request["messages"] = [{"role": "system", "content": text}] + list(messages)
 
 
 __all__ = ["Agent", "Memory"]

@@ -56,13 +56,13 @@
 
     - /tools/astro（天文工具包）：月相等天文相关能力。
 
-    - /tools/web_search（Web search 工具包）：网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。
+    - /tools/web_search（Web search 工具包）：网页搜索与网页读取：多查询并行搜索得链接列表，对选中链接经浏览器渲染读正文（可选概括），另有裸 HTTP 原语取原始字节 / JSON / 状态码 / 网上的图片。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。
 
     - /tools/flowdoc（FlowDoc 文档工具包）：与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点）、**doc_manage_subdoc**（删除或 promote 转普通节点）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。
 
     - /tools/skills（Skills 工具包）：技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。
 
-    - /tools/on_executor（执行端本机能力（命令行 / 终端 / 内建浏览器））：用户那台已连接设备上的本机能力总入口。**用户说到「浏览器」「CoBrowser」「browser use」「打开某个网站」「终端」「命令行」「跑一下这个命令」「我电脑上的文件」时，要找的都在这里。**打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、**cocoder**（Cocoder 的真交互式终端，能跑需要输入的程序）、**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，能打开网页、点击、输入、截图）。只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。
+    - /tools/on_executor（执行端本机能力（命令行 / 终端 / 内建浏览器））：用户那台已连接设备上的本机能力总入口。**用户说「浏览器/CoBrowser/browser use/打开某个网站」→ cobrowser；「打开终端/命令行」「在终端里接着敲」「跑要交互的程序」→ cocoder；「跑一下这条命令拿结果」「我电脑上的文件」→ basic。要找的都在这里。**打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、**cocoder**（Cocoder 工作区的**终端面板**——真交互式终端：开命令行、在终端里连着敲、接管用户那个终端、跑要输入/要 TTY 的程序；跟 basic 那种跑完就退、不留状态的一次性命令**不是一回事**）、**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，能打开网页、点击、输入、截图）。只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。
 
     - /tools/on_resource_node/wechat（资源节点·微信工具包）：在你自己的资源节点（安装在你 Windows 电脑上、已用你的账号登录、微信已登录且开了无障碍）上操作微信：列账号、列会话、读最后一条消息、发消息、把链接卡片解析成真实 URL，以及给某个会话挂新消息监听器（有新消息时主动通知你、必要时唤醒对话）。仅当该资源节点在线且上报了 resource.wechat 能力时本包内工具才可见；能力绑定你本人，别的用户看不到也用不了你的微信。
 
@@ -160,13 +160,13 @@ Flops 当前运行时上下文（只读，供查表使用）：
 
     - /tools/astro（天文工具包）：月相等天文相关能力。
 
-    - /tools/web_search（Web search 工具包）：网页搜索与有目标阅读：多查询并行搜索得链接列表，并对选中链接抓取、理解页面正文。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。
+    - /tools/web_search（Web search 工具包）：网页搜索与网页读取：多查询并行搜索得链接列表，对选中链接经浏览器渲染读正文（可选概括），另有裸 HTTP 原语取原始字节 / JSON / 状态码 / 网上的图片。先搜后读、按需带阅读重点。抓取可能因站点防护等失败，不等于链接或内容虚假；能搜到通常说明来源可被索引。**适合公开、静态、无需登录的资料检索**；若需要登录态、要在页面上操作，或用户提到「浏览器」「CoBrowser」，改用 /tools/on_executor/cobrowser（内建浏览器，与用户共用登录态）。
 
     - /tools/flowdoc（FlowDoc 文档工具包）：与 FlowDoc 协作：文档树、录音式写文、读全文；**内嵌文档**用 **doc_create_subdoc**（webpage 等锚点）、**doc_manage_subdoc**（删除或 promote 转普通节点）。改已有正文以 edit/patch 为主，write 整篇覆盖仅少数例外。写/编前须先 doc_read 同一篇；写成功后下一笔编辑须再读。读完后少铺垫、尽快调工具。需 FlowDoc 与 Redis。
 
     - /tools/skills（Skills 工具包）：技能（Skill）管理：云端全局技能（invoke_skill / list_global_skills / install_global_skill / transfer_skill_to_global，不需要执行端）；本地执行端技能（install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor，需要执行端在线）；服务端直连 registry（search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry，支持 clawhub / flopshub / skillhub）。
 
-    - /tools/on_executor（执行端本机能力（命令行 / 终端 / 内建浏览器））：用户那台已连接设备上的本机能力总入口。**用户说到「浏览器」「CoBrowser」「browser use」「打开某个网站」「终端」「命令行」「跑一下这个命令」「我电脑上的文件」时，要找的都在这里。**打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、**cocoder**（Cocoder 的真交互式终端，能跑需要输入的程序）、**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，能打开网页、点击、输入、截图）。只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。
+    - /tools/on_executor（执行端本机能力（命令行 / 终端 / 内建浏览器））：用户那台已连接设备上的本机能力总入口。**用户说「浏览器/CoBrowser/browser use/打开某个网站」→ cobrowser；「打开终端/命令行」「在终端里接着敲」「跑要交互的程序」→ cocoder；「跑一下这条命令拿结果」「我电脑上的文件」→ basic。要找的都在这里。**打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、**cocoder**（Cocoder 工作区的**终端面板**——真交互式终端：开命令行、在终端里连着敲、接管用户那个终端、跑要输入/要 TTY 的程序；跟 basic 那种跑完就退、不留状态的一次性命令**不是一回事**）、**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，能打开网页、点击、输入、截图）。只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。
 
     - /tools/on_resource_node/wechat（资源节点·微信工具包）：在你自己的资源节点（安装在你 Windows 电脑上、已用你的账号登录、微信已登录且开了无障碍）上操作微信：列账号、列会话、读最后一条消息、发消息、把链接卡片解析成真实 URL，以及给某个会话挂新消息监听器（有新消息时主动通知你、必要时唤醒对话）。仅当该资源节点在线且上报了 resource.wechat 能力时本包内工具才可见；能力绑定你本人，别的用户看不到也用不了你的微信。
 

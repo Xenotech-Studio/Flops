@@ -1,17 +1,20 @@
 """Agent 实体单测 —— 「这个助手是谁」怎么进 prompt、记忆什么时候更新。
 
 两条主线：
-1. **身份组装的时机与顺序**（人设在前、记忆在后、system 只有一条）；
+1. **身份进请求的方向与顺序**：Runner 从 Agent *读*（persona / recall / tools / model），
+   经可覆写的 ``Runner.compose_system`` 组织成 system（人设在前、记忆在后、只有一条）；
+   Agent 不知道请求长什么样。
 2. **记忆的失败方向**（读不到就少记得一点，绝不把一次正常回复变成报错）。
 """
 import asyncio
 import os
 import sys
+from types import SimpleNamespace as SN
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent import Agent  # noqa: E402
+from flops_agent import Agent, Query, Runner, Runtime, Session  # noqa: E402
 
 
 class FakeMemory:
@@ -34,8 +37,21 @@ class FakeMemory:
         self.remembered.append(session)
 
 
-def compose(agent, request=None, **kw):
-    return asyncio.run(agent.compose_request(request or {"messages": []}, **kw))
+def T(name):
+    return {"type": "function", "function": {"name": name}}
+
+
+def build(agent=None, *, messages=None, tools=None, model=None, query=None, runner_cls=Runner):
+    """经真实的 Runner.build_request 装配一次请求（build_request 只读 runtime/session/query）。"""
+    runtime = Runtime(agent=agent, tools=tools, model=model, runner=runner_cls)
+    session = Session("s1", messages=list(messages or []))
+    runner = runner_cls(runtime=runtime, session=session,
+                        query=Query.text(query) if query else None, run=SN())
+    return asyncio.run(runner.build_request()), session
+
+
+def compose(agent=None, **kw):
+    return build(agent, **kw)[0]
 
 
 def system_of(request):
@@ -65,8 +81,8 @@ def test_existing_system_message_is_merged_not_duplicated():
     """多条 system 在各家 provider 上处理不一致（合并/只认第一条/报错）——
     不该让人设是否生效取决于换了哪个模型。"""
     r = compose(Agent(instructions="你是助手"),
-                {"messages": [{"role": "system", "content": "原有指令"},
-                              {"role": "user", "content": "hi"}]})
+                messages=[{"role": "system", "content": "原有指令"},
+                          {"role": "user", "content": "hi"}])
     roles = [m["role"] for m in r["messages"]]
     assert roles.count("system") == 1
     assert "你是助手" in system_of(r) and "原有指令" in system_of(r)
@@ -75,43 +91,78 @@ def test_existing_system_message_is_merged_not_duplicated():
 
 def test_no_system_message_added_when_there_is_nothing_to_say():
     """没人设也没记忆时不该插一条空 system —— 那是一条平白的噪声。"""
-    r = compose(Agent(), {"messages": [{"role": "user", "content": "hi"}]})
+    r = compose(Agent(), messages=[{"role": "user", "content": "hi"}])
     assert [m["role"] for m in r["messages"]] == ["user"]
     print("test_no_system_message_added_when_there_is_nothing_to_say OK")
 
 
 def test_history_order_is_preserved():
     r = compose(Agent(instructions="P"),
-                {"messages": [{"role": "user", "content": "1"},
-                              {"role": "assistant", "content": "2"}]})
+                messages=[{"role": "user", "content": "1"},
+                          {"role": "assistant", "content": "2"}])
     assert [m["role"] for m in r["messages"]] == ["system", "user", "assistant"]
     print("test_history_order_is_preserved OK")
+
+
+def test_identity_never_touches_the_stored_history():
+    """身份是 wire 层的事：注进请求，**不写进**会话历史 —— 否则每步落库都多一条
+    越滚越长的 system。"""
+    history = [{"role": "system", "content": "原有指令"}, {"role": "user", "content": "hi"}]
+    r, session = build(Agent(instructions="你是助手"), messages=history)
+    assert "你是助手" in system_of(r)
+    assert session.messages == history, "会话历史应原样"
+    print("test_identity_never_touches_the_stored_history OK")
+
+
+# ── 两个覆写点：Agent 给文本，Runner 定组织 ────────────────────────────────
+
+def test_persona_is_an_override_point_on_agent():
+    """人设按会话变、或要从存储读的产品，覆写 persona() 而不是改 Runner。"""
+    class DynamicAgent(Agent):
+        async def persona(self, session, *, query=None):
+            return f"你是 {session.session_id} 的专属助手"
+
+    r = compose(DynamicAgent(instructions="（静态人设应被忽略）"))
+    assert system_of(r) == "你是 s1 的专属助手"
+    print("test_persona_is_an_override_point_on_agent OK")
+
+
+def test_compose_system_is_an_override_point_on_runner():
+    """「system 怎么组织」与「请求怎么装配」不是一层：产品加自己的段 / 改分隔，
+    覆写 compose_system，build_request 不用碰。"""
+    class BracketRunner(Runner):
+        def compose_system(self, persona, memory):
+            return f"[{persona}|{memory}|平台规则]"
+
+    r = compose(Agent(instructions="P", memory=FakeMemory("M")), runner_cls=BracketRunner)
+    assert system_of(r) == "[P|M|平台规则]"
+    print("test_compose_system_is_an_override_point_on_runner OK")
 
 
 # ── 工具集：None 与空列表是两件事 ───────────────────────────────────────────
 
 def test_none_tools_keeps_the_runtime_default():
-    r = compose(Agent(), {"messages": [], "tools": ["runtime-tool"]})
-    assert r["tools"] == ["runtime-tool"], "没配置 = 用全集"
+    r = compose(Agent(), tools=[T("runtime-tool")])
+    assert r["tools"] == [T("runtime-tool")], "没配置 = 用全集"
     print("test_none_tools_keeps_the_runtime_default OK")
 
 
 def test_empty_tool_list_means_no_tools_at_all():
     """一个只聊天的人设要能明确表达「我不用工具」，而不是被当成「没配置，那就全给上」。"""
-    r = compose(Agent(tools=[]), {"messages": [], "tools": ["runtime-tool"]})
+    r = compose(Agent(tools=[]), tools=[T("runtime-tool")])
     assert r["tools"] == []
     print("test_empty_tool_list_means_no_tools_at_all OK")
 
 
 def test_agent_tools_narrow_the_visible_set():
-    r = compose(Agent(tools=["only-this"]), {"messages": [], "tools": ["a", "b"]})
-    assert r["tools"] == ["only-this"]
+    r = compose(Agent(tools=[T("only-this")]), tools=[T("a"), T("b")])
+    assert r["tools"] == [T("only-this")]
     print("test_agent_tools_narrow_the_visible_set OK")
 
 
 def test_agent_model_overrides_runtime_model():
-    assert compose(Agent(model="m-2"), {"messages": [], "model": "m-1"})["model"] == "m-2"
-    assert compose(Agent(), {"messages": [], "model": "m-1"})["model"] == "m-1"
+    assert compose(Agent(model="m-2"), model="m-1")["model"] == "m-2"
+    assert compose(Agent(), model="m-1")["model"] == "m-1"
     print("test_agent_model_overrides_runtime_model OK")
 
 
@@ -121,7 +172,7 @@ def test_recall_sees_the_current_query():
     """看得到本轮 query，产品才能只取相关的部分而不是每次塞进全部记忆。"""
     mem = FakeMemory()
     compose(Agent(memory=mem), query="今天天气")
-    assert mem.recalled_queries == ["今天天气"]
+    assert [q.content for q in mem.recalled_queries] == ["今天天气"]
     print("test_recall_sees_the_current_query OK")
 
 
