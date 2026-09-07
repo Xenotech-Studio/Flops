@@ -41,7 +41,7 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
 
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session
@@ -56,6 +56,10 @@ from .loop import (
 )
 from flops_agent.entities.query import Query
 from flops_agent.entities.session import Session
+
+if TYPE_CHECKING:  # 只给静态分析看：runtime.py 反向 import 本模块，运行期不能真 import
+    from flops_agent.entities.agent import Agent
+    from .runtime import Runtime
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +84,7 @@ class Runner:
     def __init__(
         self,
         *,
-        runtime: Any,
+        runtime: "Runtime",
         session: Session,
         query: Optional[Query],
         run: Run,
@@ -788,7 +792,7 @@ class Runner:
         return True
 
     @property
-    def agent(self):
+    def agent(self) -> Optional["Agent"]:
         """本轮的身份。会话级优先于 runtime 级 —— 一个进程可以有多个人设。"""
         return getattr(self.session, "agent", None) or getattr(self.runtime, "agent", None)
 

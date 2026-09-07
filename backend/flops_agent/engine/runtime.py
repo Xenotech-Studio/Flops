@@ -25,13 +25,19 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Type
+from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Type, Union
 
 from .execution import Coalescer, Run, RunPool, RunStatus
 from flops_agent.entities.query import Query
 from .runner import Runner
-from flops_agent.seams.database import sync_session
+from flops_agent.seams.database import Database, sync_session
+from flops_agent.seams.executor import ToolExecutor
+from flops_agent.seams.inbox import Inbox
+from flops_agent.seams.llm_client import LLMStreamClient
+from flops_agent.seams.run_store import RunStore
 from flops_agent.entities.session import Session
+from flops_agent.entities.agent import Agent
+from flops_agent.wire import WireCodec
 
 
 logger = logging.getLogger(__name__)
@@ -109,18 +115,18 @@ class Runtime:
     def __init__(
         self,
         *,
-        llm: Any = None,
+        llm: Optional[LLMStreamClient] = None,
         tools: Optional[list] = None,
-        database: Any = None,
-        executor: Any = None,
-        agent: Any = None,
+        database: Optional[Database] = None,
+        executor: Optional[ToolExecutor] = None,
+        agent: Optional[Agent] = None,
         runner: Optional[Type[Runner]] = None,
-        coalescer: Optional[Any] = None,
+        coalescer: Optional[Union[Coalescer, Callable[[], Coalescer]]] = None,
         session_class: Optional[Type[Session]] = None,
         run_class: Optional[Type[Run]] = None,
-        run_store: Any = None,
-        inbox: Any = None,
-        wire: Any = None,
+        run_store: Optional[RunStore] = None,
+        inbox: Optional[Inbox] = None,
+        wire: Optional[WireCodec] = None,
         model: Optional[str] = None,
         max_steps: int = -1,
         rescue_silent_reply: bool = True,
@@ -183,7 +189,9 @@ class Runtime:
         if run is not None and not getattr(run, "done", False):
             return run.id
         store = self.run_store
-        getter = getattr(store, "get_latest_run_id", None) if store is not None else None
+        if store is None:
+            return None
+        getter = getattr(store, "get_latest_run_id", None)
         if getter is None:
             return None
         try:
@@ -628,8 +636,11 @@ class Runtime:
         store 未实现恢复语义（list_active_run_ids / mark_resuming）则 no-op。
         返回已调度续跑的 run 数。
         """
-        lister = getattr(self.run_store, "list_active_run_ids", None)
-        resumer = getattr(self.run_store, "mark_resuming", None)
+        store = self.run_store
+        if store is None:
+            return 0
+        lister = getattr(store, "list_active_run_ids", None)
+        resumer = getattr(store, "mark_resuming", None)
         if lister is None or resumer is None:
             return 0
         try:
@@ -643,9 +654,9 @@ class Runtime:
         scheduled = 0
         for rid in run_ids:
             try:
-                meta = self.run_store.get_meta(rid)
+                meta = store.get_meta(rid)
                 if not meta:
-                    deleter = getattr(self.run_store, "delete_run", None)
+                    deleter = getattr(store, "delete_run", None)
                     if deleter is not None:
                         deleter(rid)
                     continue
@@ -726,7 +737,7 @@ class Runtime:
 
     def with_overrides(self, **kwargs: Any) -> "Runtime":
         """派生一个改了少数配置的新 runtime（换模型、改步数上限等）。原实例不变。"""
-        base = {
+        base: Dict[str, Any] = {
             "llm": self.llm, "tools": self.tools, "database": self.database,
             "executor": self.executor, "runner": self.runner,
             "coalescer": self.coalescer, "session_class": self.session_class,
