@@ -60,7 +60,8 @@ wire 知识只剩一处，Agent 变成纯数据 + 两个文本提供方法，可
 - `FlopsMemory.recall()` 仍只返回记忆段；`reference_text`（与运行时简报去重的参照，
   每步变）是产品扩展 kwarg，内核 Memory 签名没有这个槽，Runner 直调 seam 传入。
 - `FlopsRunner.build_system_prompt()`：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、
-  执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格；分隔符写在段前、不 strip，逐字节
-  复现迁移前 prompts 侧的拼法。各段输入（包目录 / 运行时字典 / 已开包提示）由 `_prepare_step`
+  执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格；连接约定与内核默认一致（每段
+  strip、空段跳过、段间空一行）。2026-09-07 规范化：此前各段接缝 2~5 个换行不等，规范化
+  只动空行不动内容，golden system 基准有意重录。各段输入（包目录 / 运行时字典 / 已开包提示）由 `_prepare_step`
   每步挂到 self；记忆去重参照 = `build_system_prompt("", "")`。prompts.py 只剩各段的
   format 函数；遗留总组装函数仅供 run 外预览/估算路径，待其改走 Runner 后删除。

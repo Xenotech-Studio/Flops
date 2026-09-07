@@ -1393,10 +1393,10 @@ class FlopsRunner(Runner):
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
         """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）—— 各段平铺。
 
-        各段直接相连，分隔符写在段前、不 strip：逐字节复现迁移前 prompts 侧的拼法，
-        golden 的 *.system.txt 锁着。与内核默认版相反（内核拿 strip 过的干净文本、
-        由连接符补空行），这里人设与记忆两段自带首尾换行，平台各段的空行在本函数里写明。
-        run 外的预览/估算路径暂用 prompts.build_chat_system_platform_tail 复刻，须与本函数同序。
+        连接约定与内核默认一致：每段 strip、空段跳过、段间空一行。2026-09-07 规范化前
+        各段接缝是 2~5 个换行不等（历史攒出来的），规范化只动空行、不动内容；golden
+        的 *.system.txt 随之重录。run 外的预览/估算路径（prompts.build_chat_system_platform_tail /
+        build_chat_system_prompt_content）须与本函数同序同拼法。
 
         **纯函数，不做 I/O**：慢的都在取材料那层（persona/recall 的 Redis 读、_prepare_step
         取目录与在线执行端，实测每步合计约 3.5 ms），本函数只拼字符串（约 0.1 ms），
@@ -1404,8 +1404,8 @@ class FlopsRunner(Runner):
         """
         system_prompt: List[str] = []
 
-        # 人设：FlopsAgent.persona 给的【用户 SOUL】段 + 身份衔接句，尾部自带空行。
-        # SOUL 按会话绑定 agent 从 agent:{uid}:{aid} 动态读（与记忆同库）；用户没写时是默认人设。
+        # 人设：FlopsAgent.persona 给的【用户 SOUL】段 + 身份衔接句。SOUL 按会话绑定 agent
+        # 从 agent:{uid}:{aid} 动态读（与记忆同库）；用户没写时是默认人设。
         system_prompt.append(agent_soul)
 
         # 记忆：FlopsMemory.recall 给的记忆段 = 长期 MEMORY + 近期 MEMORY_RECENT，已与下面
@@ -1415,12 +1415,11 @@ class FlopsRunner(Runner):
         # 平台身份与规则（含术语表）：Flops 是什么、行事原则。静态，与会话无关。
         system_prompt.append(format_platform_rules(self._pkg_catalog, glossary=self._runtime_ctx.get("glossary")))
 
-        # 工具包目录：有哪些包、哪些已打开。前空一行。
-        system_prompt.append("\n\n" + format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages")))
+        # 工具包目录：有哪些包、哪些已打开。
+        system_prompt.append(format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages")))
 
-        # 执行端技能：各在线执行端的 workspace_skills。没有在线执行端时整段不出现。
-        skills = format_executor_skills(self._runtime_ctx.get("online_executors"))
-        system_prompt.append("\n\n" + skills if skills else "")
+        # 执行端技能：各在线执行端的 workspace_skills。没有在线执行端时为空串、整段不出现。
+        system_prompt.append(format_executor_skills(self._runtime_ctx.get("online_executors")))
 
         # 运行时上下文：日期、设备、开着的包、技能 overlay 等只读事实，固定标题起头。
         system_prompt.append(RUNTIME_CONTEXT_HEADING + format_runtime_context(self._runtime_ctx, opened_package_prompts=self._opened_prompts))
@@ -1431,7 +1430,7 @@ class FlopsRunner(Runner):
         # 回复风格：谈吐要求，固定收尾。
         system_prompt.append(REPLY_STYLE_SECTION)
 
-        return "".join(system_prompt)
+        return "\n\n".join(part.strip() for part in system_prompt if part.strip())
 
     async def prepare_dispatch(self, tool_calls):
         """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline

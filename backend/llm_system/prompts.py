@@ -594,7 +594,7 @@ def format_active_skill(active_skill_prompt: Any) -> str:
     return "\n\n【当前激活的技能（须遵循；旧版经 system 注入，新版见对话中的元用户消息）】\n\n" + text + "\n"
 
 
-RUNTIME_CONTEXT_HEADING = "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
+RUNTIME_CONTEXT_HEADING = "Flops 当前运行时上下文（只读，供查表使用）：\n\n"
 
 
 def build_chat_system_platform_tail(
@@ -606,20 +606,19 @@ def build_chat_system_platform_tail(
     skill_catalog_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """**遗留**：仅供 run 外的预览/估算路径（尺寸估算、Admin 导出与视觉测试）。
-    主对话的 system 唯一定义在 FlopsRunner.build_system_prompt（各段平铺）；本函数
-    必须与之逐段同序同分隔，待那些路径改走 Runner 干跑入口后删除。
-    skill_catalog_entries 已废弃保留签名。"""
+    主对话的 system 唯一定义在 FlopsRunner.build_system_prompt（各段平铺、strip 后空一行相连）；
+    本函数必须与之同序同拼法，待那些路径改走 Runner 后删除。skill_catalog_entries 已废弃保留签名。"""
     _ = skill_catalog_entries
     gl = glossary if glossary is not None else runtime_dict.get("glossary")
-    skills = format_executor_skills(runtime_dict.get("online_executors"))
-    return (
-        format_platform_rules(package_catalog, glossary=gl)
-        + "\n\n" + format_tool_packages(package_catalog, runtime_dict.get("opened_tool_packages"))
-        + ("\n\n" + skills if skills else "")
-        + RUNTIME_CONTEXT_HEADING + format_runtime_context(runtime_dict, opened_package_prompts=opened_package_prompts or "")
-        + format_active_skill(runtime_dict.get("active_skill_prompt"))
-        + REPLY_STYLE_SECTION
-    )
+    parts = [
+        format_platform_rules(package_catalog, glossary=gl),
+        format_tool_packages(package_catalog, runtime_dict.get("opened_tool_packages")),
+        format_executor_skills(runtime_dict.get("online_executors")),
+        RUNTIME_CONTEXT_HEADING + format_runtime_context(runtime_dict, opened_package_prompts=opened_package_prompts or ""),
+        format_active_skill(runtime_dict.get("active_skill_prompt")),
+        REPLY_STYLE_SECTION,
+    ]
+    return "\n\n".join(p.strip() for p in parts if p.strip())
 
 
 def build_chat_system_prompt_content(
@@ -631,22 +630,18 @@ def build_chat_system_prompt_content(
     *,
     skill_catalog_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """
-    组装主对话单条 system 的全文：【用户 SOUL】+ 记忆段 + 平台尾部。
-    agent_memory_section 由 get_agent_memory_system_section_text 等预先算好（可无 Redis 时传空串）。
-    """
-    return (
-        format_user_soul_system_section(soul_raw)
-        + _SOUL_DEFER_IDENTITY_LEAD
-        + (agent_memory_section or "")
-        + build_chat_system_platform_tail(
-            package_catalog,
-            runtime_dict,
-            opened_package_prompts,
+    """**遗留**：run 外预览/估算用的整条 system（人设 + 记忆 + 平台各段），拼法与
+    FlopsRunner.build_system_prompt 相同：每段 strip、空段跳过、段间空一行。"""
+    parts = [
+        format_user_soul_system_section(soul_raw) + _SOUL_DEFER_IDENTITY_LEAD,
+        agent_memory_section or "",
+        build_chat_system_platform_tail(
+            package_catalog, runtime_dict, opened_package_prompts,
             glossary=runtime_dict.get("glossary") if runtime_dict else None,
             skill_catalog_entries=skill_catalog_entries,
-        )
-    )
+        ),
+    ]
+    return "\n\n".join(p.strip() for p in parts if p.strip())
 
 
 def build_platform_system_body_for_memory_dedupe(
