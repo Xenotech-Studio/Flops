@@ -23,4 +23,11 @@ if git diff --cached --name-only --diff-filter=ACM | grep -q '^backend/flops_age
     echo "✓ flops_agent 类型检查通过"
 fi
 
+# 文档代码引用（[`唯一片段`](路径#L行号)）：目标存在、片段唯一、行号未漂。纯文本扫描，很快，每次都跑。
+if ! python3 scripts/check_doc_refs.py; then
+    echo ""
+    echo "✗ 文档引用校验未通过。行号漂了的跑: python3 scripts/check_doc_refs.py --fix"
+    exit 1
+fi
+
 exit 0

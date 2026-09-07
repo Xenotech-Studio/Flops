@@ -138,7 +138,7 @@ Redis 键空间：
 
 | 文件 | 职责 |
 |---|---|
-| [PresenceReporter.tsx](../FlopsMobile/src/notifications/PresenceReporter.tsx) | AppState → `/presence`；前台 60s 心跳，后台立即上报 |
+| [BeaconReporter.tsx](../FlopsMobile/src/notifications/BeaconReporter.tsx) | AppState → `/presence`；前台 60s 心跳，后台立即上报 |
 | [DeepLinkRouter.tsx](../FlopsMobile/src/notifications/DeepLinkRouter.tsx) | 冷启动 + 热启动两条 deep link 路径 |
 | [NotificationSettingsScreen.tsx](../FlopsMobile/src/screens/NotificationSettingsScreen.tsx) | 「提醒类型」3 个开关（乐观更新 + 失败回滚） |
 | [AppDelegate.swift](../FlopsMobile/ios/FlopsMobile/AppDelegate.swift) | `userNotificationCenter:didReceive:` 提取 userInfo → `cacheDeepLink` |

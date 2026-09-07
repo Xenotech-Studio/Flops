@@ -114,3 +114,14 @@ cd FlopsWeb && npm install && npm run dev
 ### 前端与 SSE 事件
 
 前端通过 SSE 收到多种事件（如 `thinking`、`tool_start`、`tool_result`、`step_complete` 及文本块、结束/错误/取消等），用于展示「思考中」「正在查某某工具」及逐字回复。**各端开发请统一参考 [docs/STREAMING-FORMAT.md](docs/STREAMING-FORMAT.md)**，其中约定每条 `data` 的 JSON 字段与事件顺序，便于多端表现一致。
+
+### 文档里的代码引用
+
+`docs/` 与 `backend/flops_agent/docs/` 里的 Markdown 引用代码统一写成 [`唯一片段`](路径#L行号)：链接文字是目标文件里**恰好出现一次**的一段代码（`def xxx(` / `class Xxx(` / 一行唯一注释），`#L行号` 由片段推算，点开就落到那行。
+
+```bash
+python3 scripts/check_doc_refs.py         # 校验：目标存在、片段唯一、行号未漂
+python3 scripts/check_doc_refs.py --fix   # 代码改了行号漂了：按片段重算并回写
+```
+
+pre-commit 钩子每次提交都跑校验，GitHub Actions（`.github/workflows/doc-refs.yml`）每次 push 也跑，两边共用这一份脚本。

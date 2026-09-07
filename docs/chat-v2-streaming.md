@@ -111,7 +111,7 @@
 1. **Buffer 在 API 进程内存中**：单机、单进程（或单 worker）内可完整恢复；**API 进程重启** 后 buffer 丢失，sanitize 会清掉「进行中」标记；用户只能看到 **已持久化到 Redis 的 messages**，**无法**再接上同一 run 的流。
 2. 若要 **跨重启、多副本** 一致恢复，需将 buffer 或事件日志外置（如 Redis Stream / List）——当前未实现。
 3. **事件顺序**：客户端应按收到顺序处理；`replay_from` 必须与服务端 buffer 下标一致，否则可能重复或跳过 chunk。
-4. **事件循环与全站并发**：v2 的 worker 仍是 **同一进程内的 asyncio Task**，与其它请求 **共享一个事件循环**。主对话路径已优先使用 **`litellm.acompletion` + `async for`** 等进行异步 I/O；若在业务代码中引入 **长时间同步阻塞**（同步 LLM、同步 Redis、重 CPU），仍可能导致同 worker 上其它请求迟滞。总览见 [WEB-CONCURRENCY.md](./WEB-CONCURRENCY.md)。
+4. **事件循环与全站并发**：v2 的 worker 仍是 **同一进程内的 asyncio Task**，与其它请求 **共享一个事件循环**。主对话路径已优先使用 **`litellm.acompletion` + `async for`** 等进行异步 I/O；若在业务代码中引入 **长时间同步阻塞**（同步 LLM、同步 Redis、重 CPU），仍可能导致同 worker 上其它请求迟滞。（原计划的 WEB-CONCURRENCY.md 总览未写。）
 
 ---
 

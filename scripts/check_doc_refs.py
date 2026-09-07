@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""文档代码引用校验 / 修正。
+
+引用写法：[`唯一片段`](相对路径#L行号)
+- 链接文字是反引号包住的**唯一片段**（`def xxx(` / `class Xxx(` / 一行唯一代码或注释），
+  它是真相：必须在目标文件里恰好出现一次；
+- `#L行号` 是从片段推算出来的，让 VS Code / GitHub 点开就落到那行。行号漂了不用手改：
+  `python3 scripts/check_doc_refs.py --fix` 按片段重算并回写。
+
+其它规则：
+- 链接文字本身像路径（`docs/x.md`、`x.py`、`dir/`）的是普通文件链接，只查文件存在；
+- http(s) / mailto / 页内锚点跳过；
+- 指向未检出的 git 子模块内的路径跳过（本机没法验）。
+
+扫描范围：docs/**/*.md、backend/flops_agent/docs/**/*.md。pre-commit 与 CI 共用本脚本。
+退出码：0 通过；1 有失败（逐条打印 md:行号 → 原因）。
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCAN_DIRS = [ROOT / "docs", ROOT / "backend" / "flops_agent" / "docs"]
+LINK_RE = re.compile(r"\[(`[^`]+`|[^\]]+)\]\(([^)\s]+)\)")
+PATHLIKE_RE = re.compile(r"[\w./-]+")
+
+
+def _submodule_paths() -> list[Path]:
+    gm = ROOT / ".gitmodules"
+    if not gm.exists():
+        return []
+    return [ROOT / m.group(1).strip() for m in re.finditer(r"^\s*path\s*=\s*(.+)$", gm.read_text(), re.M)]
+
+
+def _in_unchecked_submodule(path: Path, subs: list[Path]) -> bool:
+    for s in subs:
+        try:
+            path.relative_to(s)
+        except ValueError:
+            continue
+        return not any(s.iterdir()) if s.is_dir() else True
+    return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fix", action="store_true", help="按片段重算 #L 行号并回写 md")
+    args = ap.parse_args()
+    subs = _submodule_paths()
+    failures: list[str] = []
+    checked = fixed = 0
+    for d in SCAN_DIRS:
+        for md in sorted(d.rglob("*.md")):
+            lines = md.read_text(encoding="utf-8").splitlines(keepends=True)
+            changed = False
+            for i, line in enumerate(lines):
+                def repl(m: "re.Match[str]") -> str:
+                    nonlocal checked, fixed
+                    text, target = m.group(1), m.group(2)
+                    if target.startswith(("http://", "https://", "#", "mailto:")):
+                        return m.group(0)
+                    rel, _, frag = target.partition("#")
+                    path = (md.parent / rel).resolve()
+                    where = f"{md.relative_to(ROOT)}:{i + 1}"
+                    if _in_unchecked_submodule(path, subs):
+                        return m.group(0)
+                    if not path.exists():
+                        failures.append(f"{where} → 文件不存在: {rel}")
+                        return m.group(0)
+                    if not (text.startswith("`") and text.endswith("`")):
+                        return m.group(0)
+                    anchor = text[1:-1]
+                    if PATHLIKE_RE.fullmatch(anchor) and Path(anchor.rstrip("/")).name == Path(rel.rstrip("/")).name:
+                        return m.group(0)  # 链接文字就是路径：文件链接
+                    if path.is_dir():
+                        failures.append(f"{where} → 片段引用指向目录: {rel}")
+                        return m.group(0)
+                    src = path.read_text(encoding="utf-8", errors="replace")
+                    n = src.count(anchor)
+                    checked += 1
+                    if n != 1:
+                        failures.append(f"{where} → 片段在 {rel} 中出现 {n} 次（须恰好 1 次）: {anchor!r}")
+                        return m.group(0)
+                    real = src[: src.index(anchor)].count("\n") + 1
+                    lm = re.fullmatch(r"L(\d+)", frag)
+                    if lm and int(lm.group(1)) == real:
+                        return m.group(0)
+                    if args.fix:
+                        fixed += 1
+                        return f"[{text}]({rel}#L{real})"
+                    failures.append(f"{where} → 行号漂了：{rel}#{frag or '(无)'} 应为 #L{real}（跑 --fix 自动改）")
+                    return m.group(0)
+                new = LINK_RE.sub(repl, line)
+                if new != line:
+                    lines[i] = new
+                    changed = True
+            if changed:
+                md.write_text("".join(lines), encoding="utf-8")
+    for f in failures:
+        print("✗", f)
+    tail = f"，--fix 回写 {fixed} 处行号" if args.fix else ""
+    print(f"{'✗' if failures else '✓'} 文档引用校验：{checked} 处片段引用，{len(failures)} 处失败{tail}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
