@@ -228,42 +228,44 @@ class Runner:
             logger.exception("on_run_end failed run=%s", self.run.id)
 
     async def loop(self) -> RunStatus:
-        """步循环。每一圈三段：步前守卫 → 跑一步（:meth:`run_step`）→ 步后判定这轮是否到头。
-
-        返回的是这一轮的终态：DONE（收束）、STOPPED（被停止）、SUSPENDED（等用户拍板）。
-        """
+        """步循环：每一圈 = 步前守卫 → 跑一步（:meth:`run_step`）→ 问这轮到头了没（:meth:`ending_after_step`）。
+        返回这一轮的终态：DONE（收束）、STOPPED（被停止）、SUSPENDED（等用户拍板）。"""
         while True:
-            # ── 步前守卫：还该不该跑下一步 ──────────────────────────────────
-            if self.run.stop_requested:
-                await self.on_cancelled()
-                await self.emit(_ev.Cancelled())
-                return RunStatus.STOPPED
-
-            # ── 跑一步：调 LLM → 落 assistant → 派发工具 ───────────────────
+            if self.run.stop_requested:            # 步前：已被要求停，不再起新的一步
+                return await self._end_stopped()
             step_completed = await self.run_step()
-            if not step_completed:
-                # 流式或工具分发途中被打断 —— 不等这一步跑完
-                await self.on_cancelled()
-                await self.emit(_ev.Cancelled())
-                return RunStatus.STOPPED
-
-            # ── 步后判定：这轮到头了吗 ─────────────────────────────────────
-            if self.suspend_marker is not None:
-                return RunStatus.SUSPENDED     # 停在等用户拍板处，等另一次请求续起
-            if self.stopped_reason:
-                await self.emit(_ev.LoopFinished(reason=self.stopped_reason))
-                return RunStatus.DONE
-            if self.reply_rescue is not None and not self.reply_rescue.get("applied"):
-                # 静默救回已武装：不进收束判定，直接追加一步 ——
-                # ``apply_reply_rescue`` 会在下一步的请求上注入引导。
-                # 次数上限在 arm 处把守，这里不会循环。
-                self.step += 1
-                continue
-            if not await self.should_continue():
-                await self.on_loop_end()
-                await self.emit(_ev.LoopFinished(reason="stop"))
-                return RunStatus.DONE
+            ending = await self.ending_after_step(step_completed)
+            if ending is not None:
+                return ending
             self.step += 1
+
+    async def ending_after_step(self, step_completed: bool) -> Optional[RunStatus]:
+        """一步跑完后判定这一轮是否到头。返回终态即结束，``None`` = 再来一步。
+        按优先级：中途被打断 → 挂起等用户 → 步体显式收束 → 静默救回加步 → ``should_continue``。通常不覆写。"""
+        if not step_completed:
+            # 流式或工具分发途中被打断 —— 不等这一步跑完
+            return await self._end_stopped()
+        if self.suspend_marker is not None:
+            return RunStatus.SUSPENDED             # 停在等用户拍板处，等另一次请求续起
+        if self.stopped_reason:
+            await self.emit(_ev.LoopFinished(reason=self.stopped_reason))
+            return RunStatus.DONE
+        if self.reply_rescue is not None and not self.reply_rescue.get("applied"):
+            # 静默救回已武装：不进收束判定，直接追加一步 ——
+            # ``apply_reply_rescue`` 会在下一步的请求上注入引导。
+            # 次数上限在 arm 处把守，这里不会循环。
+            return None
+        if not await self.should_continue():
+            await self.on_loop_end()
+            await self.emit(_ev.LoopFinished(reason="stop"))
+            return RunStatus.DONE
+        return None
+
+    async def _end_stopped(self) -> RunStatus:
+        """被停止的统一收尾：打断收尾钩子 + Cancelled 事件 → STOPPED。"""
+        await self.on_cancelled()
+        await self.emit(_ev.Cancelled())
+        return RunStatus.STOPPED
 
     async def run_step(self) -> bool:
         """一步：请求 LLM、消费流、落 assistant 轮、分发工具。
