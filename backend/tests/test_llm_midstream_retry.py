@@ -6,7 +6,9 @@
    正文完整、assistant 消息只落库一份；
 2. 不可重试异常（如 400）→ 立即 FAILED，LLM 只调一次；
 3. 连续失败耗尽 ``max_attempts`` → FAILED，LLM 恰好调 max_attempts 次；
-4. 未配置策略（默认）→ 维持旧行为：失败即终止。
+4. 未配置策略（默认）→ 维持旧行为：失败即终止；
+5. 生产 runner（FlopsRunner）真的走内核重试 —— 它曾整个覆写 stream_llm 把重试吃掉，
+   而 1-4 全驱动裸 Runner 故一路全绿。
 
 不碰网络与数据库。
 """
@@ -155,3 +157,112 @@ def test_cancelled_error_never_retried():
     """
     policy = _policy(max_attempts=3)
     assert policy.retriable(asyncio.CancelledError()) is False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  生产路径（FlopsRunner）：重试编排必须真的跑到
+#
+#  上面的用例全驱动裸 Runner —— 而生产挂的是 FlopsRunner。它曾整个覆写
+#  stream_llm（无重试的老实现），于是内核的重试循环一次都没执行过：契约测试全绿，
+#  线上照样一断就失败。这一节直接驱动 FlopsRunner。
+# ─────────────────────────────────────────────────────────────────────────────
+import json  # noqa: E402
+
+from flops_agent.engine.runner import Runner  # noqa: E402
+from flops_agent.wire import to_sse  # noqa: E402
+
+
+def tool_chunk(index=0, tid=None, name=None, args=None):
+    return chunk(tool_calls=[SN(index=index, id=tid, function=SN(name=name, arguments=args))])
+
+
+def _mk_flops_runner(llm, policy=None):
+    """裸 FlopsRunner（绕过 __init__，同 test_flops_agent_hooks 的手法）+ 捕获式
+    emit：只驱动 stream_llm 这一段，不触 DB / 网络。返回 (runner, emitted)。"""
+    from conversation_system.flops_runner import FlopsRunner
+
+    r = FlopsRunner.__new__(FlopsRunner)
+    r.scratch = {}
+    r.reply_rescue = None
+    r.reply_rescue_attempts = 0
+    r._init_chat_state()
+    r.request_id = "r1"
+    r.step = 0
+    r.runtime = SN(llm=llm, llm_stream_retry=policy)
+    r.run = SN(stop_requested=False)
+    emitted = []
+
+    async def _emit(item):
+        emitted.append(item)
+
+    async def _build_request():
+        return {"messages": [{"role": "user", "content": "hi"}], "stream": True}
+
+    r.emit = _emit
+    r.build_request = _build_request
+    return r, emitted
+
+
+def test_flops_runner_uses_kernel_stream_llm():
+    """产品 runner 不得再覆写 stream_llm —— 覆写即把内核重试整个吃掉（回归护栏）。"""
+    from conversation_system.flops_runner import FlopsRunner
+
+    assert FlopsRunner.stream_llm is Runner.stream_llm
+    assert FlopsRunner.consume_stream is not Runner.consume_stream   # 产品只覆写单次消费
+
+
+def test_flops_runner_retries_midstream_drop():
+    """生产 runner 走内核重试：整步重发 + llm_retrying 帧 + 正文取重发后的完整版。"""
+    llm = ScriptedLLM(
+        ([chunk(content="你")], _StreamBroken(503)),
+        ([chunk(content="你好"), chunk(content="世界")], None),
+    )
+    r, emitted = _mk_flops_runner(llm, _policy(max_attempts=3))
+
+    assert _run(r.stream_llm()) is True
+    assert llm.calls == 2
+    retries = [e for e in emitted if isinstance(e, ev.LLMStreamRetrying)]
+    assert len(retries) == 1
+    assert retries[0].attempt == 1 and retries[0].partial_len == 1
+    # 客户端拿到的就是 llm_retrying 帧
+    assert '"llm_retrying"' in to_sse(retries[0])
+    # 内核落位 + 产品累积器都只剩重发后的完整正文（半截「你」已被复位丢弃）
+    assert r.assistant_text == "你好世界"
+    assert r.assistant_message == "你好世界"
+
+
+def test_flops_runner_retry_resets_dirty_state():
+    """重发前复位思考文本与半截 tool_call 分片：否则思考重复拼接、参数拼成非法 JSON。"""
+    llm = ScriptedLLM(
+        (
+            [
+                chunk(reasoning_content="先想"),
+                tool_chunk(tid="call_1", name="read_file", args='{"path":"/a'),
+            ],
+            _StreamBroken(503),
+        ),
+        (
+            [
+                chunk(reasoning_content="先想一下"),
+                tool_chunk(tid="call_1", name="read_file", args='{"path":"/a.txt"}'),
+                chunk(content="好了"),
+            ],
+            None,
+        ),
+    )
+    r, _emitted = _mk_flops_runner(llm, _policy(max_attempts=3))
+    tts = SN(aborted=False, fed=[])
+    tts.abort = lambda: setattr(tts, "aborted", True)
+    tts.feed = lambda t: tts.fed.append(t)
+    r.tts_synth = tts
+
+    assert _run(r.stream_llm()) is True
+    assert llm.calls == 2
+    assert r.reasoning_message_content == "先想一下"          # 不是「先想先想一下」
+    assert r.assistant_message == "好了"
+    acc = r._accumulated_tool_calls
+    assert len(acc) == 1
+    assert acc[0]["function"]["name"] == "read_file"          # 不是「read_fileread_file」
+    assert json.loads(acc[0]["function"]["arguments"]) == {"path": "/a.txt"}
+    # TTS：半截音频作废（abort + 卸下合成器），重发的正文不再喂给它
+    assert tts.aborted is True and r.tts_synth is None and tts.fed == []

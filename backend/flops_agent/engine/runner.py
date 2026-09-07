@@ -24,6 +24,7 @@
 ``build_request()``      历史 + 工具 → LLM 请求参数
 ``on_chunk()``           原始 chunk 到达（usage / finish_reason 等只在这里可见）
 ``on_event()``           解析出的事件即将投递（可改写或吞掉）
+``consume_stream()``     一次尝试的整条流消费（重试编排仍归 stream_llm）
 ``build_reply()``        流结束 → 组装 assistant 消息
 ``before_tool()``        工具执行前（放行 / 改写 / 拒绝）
 ``execute_tool()``       实际执行
@@ -270,6 +271,10 @@ class Runner:
         ``LLMStreamRetrying`` 事件 + :meth:`on_llm_stream_retry` 负责复位。
         未配置策略（``None``）= 维持旧行为，失败即上抛。``CancelledError``
         原样上抛，绝不重试。
+
+        **单次尝试的流消费另开 :meth:`consume_stream` 一层**：宿主要改的历来只是
+        「一个 chunk 怎么消费」（取消探测时机、事件改写），退避重发的编排则该只有
+        一份 —— 覆写整个 stream_llm 会把重试悄悄整个吃掉。
         """
         request = await self.build_request()
         policy = getattr(self.runtime, "llm_stream_retry", None)
@@ -278,15 +283,8 @@ class Runner:
             attempt += 1
             acc = _StreamAccumulator()
             try:
-                stream = await self.runtime.llm.acompletion(**request)
-                async for chunk in stream:
-                    if self.run.stop_requested:
-                        return False               # 不再消费上游，尽早松开连接
-                    await self.on_chunk(chunk)
-                    for event in acc.feed(chunk):
-                        event = await self.on_event(event)
-                        if event is not None:
-                            await self.emit(event)
+                if not await self.consume_stream(request, acc):
+                    return False               # 不再消费上游，尽早松开连接
             except asyncio.CancelledError:
                 raise
             except Exception as e:                  # noqa: BLE001 —— 可重试者退避后整步重发
@@ -312,7 +310,7 @@ class Runner:
                 ))
                 await self.on_llm_stream_retry(attempt, e, acc.text)
                 await asyncio.sleep(backoff)
-                if self.run.stop_requested:
+                if self.run is not None and self.run.stop_requested:
                     return False
                 continue
             self.assistant_text = acc.text
@@ -320,6 +318,24 @@ class Runner:
             self.tool_calls = acc.tool_calls()
             await self.on_stream_end()
             return True
+
+    async def consume_stream(self, request: Dict[str, Any], acc: Any) -> bool:
+        """一次尝试：发出 request、消费整条流、chunk 喂给 ``acc``。
+
+        返回 ``False`` = 中途被打断（stream_llm 据此直接收工，不重试）。异常照常
+        上抛给 stream_llm 的重试编排判定。宿主覆写此处调整消费细节（取消探测时机、
+        事件改写），重试循环仍归内核。
+        """
+        stream = await self.runtime.llm.acompletion(**request)
+        async for chunk in stream:
+            if self.run.stop_requested:
+                return False
+            await self.on_chunk(chunk)
+            for event in acc.feed(chunk):
+                event = await self.on_event(event)
+                if event is not None:
+                    await self.emit(event)
+        return True
 
     async def on_llm_stream_retry(
         self, attempt: int, exc: BaseException, partial_text: str,
