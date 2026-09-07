@@ -134,9 +134,7 @@ from agentf_system.storage import (
     is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
     resolve_conversation_bound_agent_id,
-    ensure_agent_soul_file_exists,
     get_agent_memory_system_section_text,
-    get_soul_text_for_agent,
 )
 from common.json_repair import _json_brackets_balanced, _try_repair_unquoted_json_values
 from conversation_system import run_finalize as _run_finalize
@@ -164,8 +162,6 @@ from llm_system.prompts import (
     REPLY_STYLE_SECTION,
     RUNTIME_CONTEXT_HEADING,
     format_active_skill,
-    build_chat_system_prompt_content,
-    build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
     format_executor_skills,
     format_platform_rules,
@@ -708,6 +704,8 @@ class FlopsRunner(Runner):
         self.request_body: Dict[str, Any] = {}
         self.flops_auth = ""
         self.primary_cc = 0
+        #: run 开始时预建的 system（(已开包, 技能 overlay, 文本)）：量完尺寸给压缩规划，首步复用；事实变了就重建。
+        self._prebuilt_system_prompt: Optional[Tuple[Tuple[str, ...], Tuple[str, ...], str]] = None
         self.tools_cc = 0
         self.main_model_for_compress = ""
         self.usage_stats_at_request_start: Any = None
@@ -1085,13 +1083,12 @@ class FlopsRunner(Runner):
         # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
         main_model_for_compress = get_conversation_model(self.user_id, conversation)
         self.main_model_for_compress = main_model_for_compress
-        # to_thread：估算构建整套 system prompt + tools schema（含若干 Redis 读）只为量
-        # 尺寸，是 CPU+IO 阻塞段；repair 纯 CPU。均不卡事件循环，顺序不变（先估算后 repair）。
-        _primary_sizes = await asyncio.to_thread(
-            _estimate_chat_primary_system_prompt_sizes, _r, self.user_id, conversation
-        )
-        self.primary_cc = _primary_sizes[0] if _primary_sizes else 0
-        self.primary_tok = _primary_sizes[1] if _primary_sizes else None
+        # system 只建一次：run 开始按本步事实预建，量出尺寸给下面的压缩规划用，首步
+        # _prepare_step 直接复用（以前这里为量尺寸另拼一整套、含若干 Redis 读）。
+        _op, _sk, _eff, _online, _ = self._step_tool_facts()
+        _sys_text = await self._build_system_prompt_content(_op, _sk, _eff, _online)
+        self._prebuilt_system_prompt = (tuple(_op), tuple(_sk), _sys_text)
+        # to_thread：tools schema 估长含若干 Redis 读；repair 纯 CPU。均不卡事件循环。
         _tools_sizes = await asyncio.to_thread(
             _estimate_chat_tools_schema_l1_sizes, _r, self.user_id, conversation
         )
@@ -1303,6 +1300,34 @@ class FlopsRunner(Runner):
             _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话状态失败: {e}")
+        _op, _sk, _eff, _online, _online_rn = self._step_tool_facts()
+        self.available_tools = build_available_tools_for_chat(
+            _op, _online, skill_overlay_packages=_sk,
+            user_id=self.user_id, model_id=self.model_for_user,
+            online_resource_nodes=_online_rn,
+        )
+        self._opened_packages = _op
+        self._skill_overlay = _sk
+        # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
+        self.tool_domains_current = ["/tools"] + list(_eff)
+        # system：run 开始已按同样事实预建过一份（_assemble_run_context 量尺寸用），首步直接复用；
+        # 事实（已开包 / 技能 overlay）变了或已用过则重建。
+        _pre = self._prebuilt_system_prompt
+        self._prebuilt_system_prompt = None
+        if _pre is not None and _pre[0] == tuple(_op) and _pre[1] == tuple(_sk):
+            _sys_content = _pre[2]
+        else:
+            _sys_content = await self._build_system_prompt_content(_op, _sk, _eff, _online)
+        if _SYSTEM_TAP is not None:
+            _SYSTEM_TAP(_sys_content)
+        self.msgs_before_context_cache = (
+            [{"role": "system", "content": _sys_content}]
+            + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
+        )
+
+    def _step_tool_facts(self) -> Tuple[List[str], List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """本步工具事实：(已开包, 技能 overlay, 有效工具域, 在线执行端, 在线资源节点)。
+        _prepare_step 与 run 开始的预建共用，保证两处看的是同一组事实。"""
         _op = self.session.meta.get("opened_tool_packages") or []
         if not isinstance(_op, list):
             _op = []
@@ -1314,15 +1339,15 @@ class FlopsRunner(Runner):
         _eff = _merge_opened_and_skill_overlay(_op, _sk)
         _online = _list_online_local_executors(self.user_id)
         _online_rn = _list_online_resource_nodes(self.user_id)
-        self.available_tools = build_available_tools_for_chat(
-            _op, _online, skill_overlay_packages=_sk,
-            user_id=self.user_id, model_id=self.model_for_user,
-            online_resource_nodes=_online_rn,
-        )
-        self._opened_packages = _op
-        self._skill_overlay = _sk
-        # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
-        self.tool_domains_current = ["/tools"] + list(_eff)
+        return _op, _sk, _eff, _online, _online_rn
+
+    async def _build_system_prompt_content(
+        self, _op: List[str], _sk: List[str], _eff: List[str], _online: List[Dict[str, Any]],
+    ) -> str:
+        """取材料 → 读人设与记忆 → build_system_prompt，并量尺寸（primary_cc / primary_tok）。
+        run 内 system 的唯一建造入口：_assemble_run_context 开始建一次（量尺寸给压缩规划、
+        首步复用），之后每步 _prepare_step 重建。慢的都在这里（Redis 读，实测约 3.5 ms），
+        build_system_prompt 本身是纯拼装。"""
         # 单条 system + 投影（inline 14493-14556）
         _pkg_catalog = get_available_domains()
         _opened_prompts = get_opened_package_prompts(_eff)
@@ -1383,12 +1408,9 @@ class FlopsRunner(Runner):
                 app_state.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
             )
         _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
-        if _SYSTEM_TAP is not None:
-            _SYSTEM_TAP(_sys_content)
-        self.msgs_before_context_cache = (
-            [{"role": "system", "content": _sys_content}]
-            + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
-        )
+        self.primary_cc = len(_sys_content)
+        self.primary_tok = estimate_tokens(_sys_content)
+        return _sys_content
 
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
         """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）—— 各段平铺。
@@ -3595,104 +3617,6 @@ _sidebar_refresh_notifier: Any = None
 def set_sidebar_refresh_notifier(fn: Any) -> None:
     global _sidebar_refresh_notifier
     _sidebar_refresh_notifier = fn
-
-def _estimate_chat_primary_system_prompt_sizes(
-    r: Any,
-    user_id: str,
-    conversation: dict,
-) -> Optional[Tuple[int, int]]:
-    """
-    与 chat_stream 每步首条 system（build_chat_system_prompt_content）同口径，返回
-    (字符数, CJK-aware token 估值)。token 走 estimate_tokens 在真原文上算（中英文分别
-    1.7 / 4.0 字符/tok ×1.15）——比 latin 粗折准得多，环形 system 段不再低估。
-    不含 tools schema（见 _estimate_chat_tools_schema_l1_sizes）；tool 消息软裁剪与
-    fetch_url_rendered/search_engine 等剥离仅在最终 llm_messages 上发生，本估算与构造
-    system_msg 时一致。失败 → None。
-    """
-    if not r or not user_id or not isinstance(conversation, dict):
-        return None
-    try:
-        opened_packages = conversation.get("opened_tool_packages") or []
-        if not isinstance(opened_packages, list):
-            opened_packages = []
-        opened_packages = [
-            p.strip()
-            for p in opened_packages
-            if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
-        ]
-        skill_overlay = conversation.get("skill_tool_package_overlay") or []
-        if not isinstance(skill_overlay, list):
-            skill_overlay = []
-        effective_opened = _merge_opened_and_skill_overlay(opened_packages, skill_overlay)
-        online_executors = _list_online_local_executors(user_id)
-        session_default_device_id = _session_default_device_id_for_prompt(conversation, online_executors)
-        package_catalog = get_available_domains()
-        opened_package_prompts = get_opened_package_prompts(effective_opened)
-        skill_cat = conversation.get("skill_catalog") if isinstance(conversation.get("skill_catalog"), list) else []
-        active_meta = (
-            conversation.get("active_skill_meta")
-            if isinstance(conversation.get("active_skill_meta"), dict)
-            else {}
-        )
-        active_prompt = str(conversation.get("active_skill_prompt") or "")
-        _cc_for_runtime = conversation.get("client_context")
-        if not isinstance(_cc_for_runtime, dict) or not _cc_for_runtime:
-            _cc_for_runtime = None
-        runtime_dict = build_runtime_context_dict(
-            opened_tool_packages=opened_packages,
-            tool_catalog=get_tool_catalog_json(include_root=True, include_parameters=False),
-            online_executors=[
-                {
-                    "device_id": ex.get("device_id"),
-                    "device_name": ex.get("device_name"),
-                    "capabilities": ex.get("capabilities", []),
-                    "workspace_skills": _normalize_workspace_skills_list(ex.get("workspace_skills")),
-                    "workspace_root": ex.get("workspace_root", ""),
-                    "updated_at": ex.get("updated_at", ""),
-                    "last_heartbeat_at": ex.get("last_heartbeat_at", ""),
-                }
-                for ex in online_executors
-            ],
-            session_default_device_id=session_default_device_id or None,
-            executor_memory=_load_executor_memory(user_id),
-            executor_selection_policy=_LLM_EXECUTOR_SELECTION_POLICY,
-            glossary=_LLM_RUNTIME_GLOSSARY,
-            skill_catalog=skill_cat,
-            skill_tool_package_overlay=skill_overlay,
-            active_skill_meta=active_meta,
-            active_skill_prompt=active_prompt,
-            client_context=_cc_for_runtime,
-        )
-        bound_agent_id = str(conversation.get("bound_agent_id") or "").strip()
-        if not bound_agent_id or not is_valid_bound_agent_id(bound_agent_id):
-            ensure_user_has_at_least_one_agentf_soul(r, user_id)
-            aids = list_agentf_soul_agent_ids(r, user_id)
-            bound_agent_id = aids[0] if aids else "default"
-        ensure_agent_soul_file_exists(r, user_id, bound_agent_id)
-        soul_raw = get_soul_text_for_agent(r, user_id, bound_agent_id)
-        _mem_ref_platform = build_platform_system_body_for_memory_dedupe(
-            package_catalog,
-            runtime_dict,
-            opened_package_prompts,
-            glossary=runtime_dict.get("glossary"),
-        )
-        _mem_sec = get_agent_memory_system_section_text(
-            r,
-            user_id,
-            bound_agent_id,
-            extra_reference_text=_mem_ref_platform,
-        )
-        system_content = build_chat_system_prompt_content(
-            soul_raw,
-            _mem_sec,
-            package_catalog,
-            runtime_dict,
-            opened_package_prompts,
-        )
-        return len(system_content), estimate_tokens(system_content)
-    except Exception as exc:
-        logger.debug("context_projection_l1 primary system size estimate failed: %s", exc)
-        return None
 
 def _estimate_chat_tools_schema_l1_sizes(
     r: Any,

@@ -196,8 +196,8 @@ def build_admin_llm_export_how(export_mode: str) -> str:
         "当前 export_mode=expanded：先经 tools/conversation_context_compress.py 的 expand_canonical_to_llm_messages 全量展开（user metadata 的格式化与 server._format_message_metadata_for_llm_export 及 chat 一致），不含上下文压缩摘要；"
         if em == "expanded"
         else (
-            "当前 export_mode=llm_projection：与在线 chat 同路径，经 server 里 _estimate_chat_primary_system_prompt_sizes / "
-            "_estimate_chat_tools_schema_l1_sizes 估长后，由 tools/conversation_context_compress.py 的 "
+            "当前 export_mode=llm_projection：与在线 chat 同路径，system / tools schema 尺寸取 run 落库的 "
+            "context_projection_snapshot，由 tools/conversation_context_compress.py 的 "
             "build_llm_messages_with_context_projection 做摘要+尾部；"
         )
     )

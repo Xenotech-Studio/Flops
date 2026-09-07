@@ -2809,8 +2809,6 @@ from llm_system.prompts import (
     _LLM_RUNTIME_GLOSSARY,
 )
 from conversation_system.flops_runner import (
-    _estimate_chat_primary_system_prompt_sizes,
-    _estimate_chat_tools_schema_l1_sizes,
     inflight_run_keys as _inflight_run_keys,
     set_executor_inflight_cancel as _set_flops_runner_executor_cancel,
     set_event_serializer as _set_flops_runner_event_serializer,
@@ -13528,67 +13526,38 @@ async def get_conversation(
     # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，
     # 上面的 dirty 回写已经做完，派生字段不会跟着落库。一次 MGET，走线程池不钉事件循环。
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
-    if _conversation_messages_are_ciphertext_only(conversation.get("messages")):
-        # E2E 会话只读快照无 K_conv：content 全是定长占位符，server 解不开密文 → 绝不在占位符
-        # 上算 verbatim tail 冒充正文 token 数。优先回 chat_stream 上次在真明文上算完、落库的纯数字
-        # 投影快照（context_projection_snapshot，只含 token/char 数字、无任何正文），标 source=snapshot
-        # + as_of 时间戳供客户端展示「截至…」。对话从未发过消息 / 快照还没落地 → 退回 plaintext_available
-        # False，客户端再用 SSE 缓存（lastGoodProjectionRef）兜底。
-        _proj_snap = conversation.get("context_projection_snapshot")
-        if isinstance(_proj_snap, dict) and (
-            _proj_snap.get("total_projection_tokens") is not None
-            or _proj_snap.get("verbatim_tail_l1_chars") is not None
-        ):
-            _proj_out = {k: v for k, v in _proj_snap.items() if k != "as_of"}
-            _proj_out["plaintext_available"] = False
-            _proj_out["source"] = "snapshot"
-            _proj_out["as_of"] = _proj_snap.get("as_of")
-            # 修复 B：快照的**窗口派生**字段（model_max_input_tokens / verbatim_*_tokens）可能因
-            # 节点重报 OLLAMA_CONTEXT_LENGTH、换模型、改人工表而过期——快照每轮 run 才落一次，密文
-            # 对话 GET 又无法在密文上重算正文 token 数，只能返回上轮快照（曾出现节点把窗口从 1M 改
-            # 成 20480 后、环仍显示 ~100 万 tok，因为无新 run 覆盖快照）。而这些量**只依赖模型窗口、
-            # 与正文无关**，故按**当前**窗口就地覆盖，让节点纠正/换模型/改配置即时反映到环，无需等新
-            # run。正文派生量（total/tail/summary/primary/tools_*）无法在密文上重算，保留快照原值
-            # （即使因此出现 total > 新硬上限，也是真实的「已超小窗口」态，前端按 100% 呈现，反而正确）。
-            try:
-                _cur_model = get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
-                _cur_window = model_max_input_tokens_for(_cur_model) if _cur_model else 0
-                if _cur_window and _proj_snap.get("model_max_input_tokens") != _cur_window:
-                    _proj_out["model_max_input_tokens"] = _cur_window
-                    _proj_out["verbatim_max_tokens"] = verbatim_max_tokens_limit(_cur_model)
-                    _proj_out["verbatim_hard_max_tokens"] = verbatim_hard_max_tokens(_cur_model)
-                    _proj_out["verbatim_min_tail_tokens"] = verbatim_min_tail_tokens(_cur_model)
-                    _proj_out["window_refreshed"] = True  # 窗口派生值已按当前窗口重算（正文量仍为快照）
-            except Exception:
-                pass  # 重算失败：回退为快照原值，不影响其余字段返回
-            out["context_projection_l1"] = _proj_out
-        else:
-            out["context_projection_l1"] = {"plaintext_available": False}
+    # 上下文环一律回 run 落库的**纯数字投影快照**（context_projection_snapshot：run 内在真明文上
+    # 算完、随 run 末尾保存落库，只含 token/char 数字、无正文），不分加密与否——GET 没有钥匙，
+    # 加密对话本就只能这样；明文对话以前在这里重算一遍（含另拼整套 system 估长），2026-09-07 统一
+    # 为读快照：system 的唯一定义在 Runner，GET 不再有第二份拼法。标 source=snapshot + as_of
+    # 供客户端展示「截至…」；从未跑过 run / 快照未落地 → plaintext_available False，客户端用
+    # SSE 缓存（lastGoodProjectionRef）兜底。
+    _proj_snap = conversation.get("context_projection_snapshot")
+    if isinstance(_proj_snap, dict) and (
+        _proj_snap.get("total_projection_tokens") is not None
+        or _proj_snap.get("verbatim_tail_l1_chars") is not None
+    ):
+        _proj_out = {k: v for k, v in _proj_snap.items() if k != "as_of"}
+        _proj_out["plaintext_available"] = False
+        _proj_out["source"] = "snapshot"
+        _proj_out["as_of"] = _proj_snap.get("as_of")
+        # 快照的**窗口派生**字段（model_max_input_tokens / verbatim_*_tokens）可能因节点重报
+        # OLLAMA_CONTEXT_LENGTH、换模型、改人工表而过期——这些量只依赖模型窗口、与正文无关，
+        # 按**当前**窗口就地覆盖，让配置变更即时反映到环，无需等新 run。正文派生量保留快照原值。
+        try:
+            _cur_model = get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
+            _cur_window = model_max_input_tokens_for(_cur_model) if _cur_model else 0
+            if _cur_window and _proj_snap.get("model_max_input_tokens") != _cur_window:
+                _proj_out["model_max_input_tokens"] = _cur_window
+                _proj_out["verbatim_max_tokens"] = verbatim_max_tokens_limit(_cur_model)
+                _proj_out["verbatim_hard_max_tokens"] = verbatim_hard_max_tokens(_cur_model)
+                _proj_out["verbatim_min_tail_tokens"] = verbatim_min_tail_tokens(_cur_model)
+                _proj_out["window_refreshed"] = True  # 窗口派生值已按当前窗口重算（正文量仍为快照）
+        except Exception:
+            pass  # 重算失败：回退为快照原值，不影响其余字段返回
+        out["context_projection_l1"] = _proj_out
     else:
-        _g_proj_start = time.monotonic()
-        _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, user_id, conversation)
-        _g_proj_primary = time.monotonic()
-        _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, user_id, conversation)
-        _g_proj_tools = time.monotonic()
-        proj = build_context_projection_l1_for_api(
-            conversation,
-            primary_system_l1_chars=_primary_sizes[0] if _primary_sizes else None,
-            tools_schema_l1_chars=_tools_sizes[0] if _tools_sizes else 0,
-            primary_system_l1_tokens=_primary_sizes[1] if _primary_sizes else None,
-            tools_schema_l1_tokens=_tools_sizes[1] if _tools_sizes else None,
-            # 环分母对齐模型窗口：优先 canonical 解析（实际要跑的模型），解析不出时退回会话
-            # meta 里存的 model 字段，再不行由 compress 兜底默认。
-            model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
-        )
-        proj["plaintext_available"] = True
-        out["context_projection_l1"] = proj
-        _gettime_probe_logger.info(
-            "[GETTIME-proj] cid=%s | est_primary=%.3f est_tools=%.3f build_proj=%.3f",
-            conversation_id,
-            _g_proj_primary - _g_proj_start,
-            _g_proj_tools - _g_proj_primary,
-            time.monotonic() - _g_proj_tools,
-        )
+        out["context_projection_l1"] = {"plaintext_available": False}
     _g_proj_done = time.monotonic()
     _flops_apply_messages_window(out, messages_limit)
     # 挂起/恢复：附带当前"待确认"交互（敏感审核 / ask / 批量标题授权 / 档B访问授权），供客户端刷新后
@@ -15728,8 +15697,6 @@ register_admin_routes(
     _LLM_EXECUTOR_SELECTION_POLICY=_LLM_EXECUTOR_SELECTION_POLICY,
     _LLM_RUNTIME_GLOSSARY=_LLM_RUNTIME_GLOSSARY,
     _VISION_TEST_KINDS=_VISION_TEST_KINDS,
-    _estimate_chat_primary_system_prompt_sizes=_estimate_chat_primary_system_prompt_sizes,
-    _estimate_chat_tools_schema_l1_sizes=_estimate_chat_tools_schema_l1_sizes,
     _get_model_vision_capabilities=_get_model_vision_capabilities,
     _list_online_local_executors=_list_online_local_executors,
     _load_all_admin_vision_row_states=_load_all_admin_vision_row_states,

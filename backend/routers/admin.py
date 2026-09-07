@@ -2479,10 +2479,12 @@ async def admin_conversation_llm_history_export(
         else:
             conv_work = copy.deepcopy(conversation)
             messages = list(conv_work.get("messages") or [])
-            _primary_sizes = _estimate_chat_primary_system_prompt_sizes(redis_client_user, owner_uid, conv_work)
-            _primary_cc = _primary_sizes[0] if _primary_sizes else 0
-            _tools_sizes = _estimate_chat_tools_schema_l1_sizes(redis_client_user, owner_uid, conv_work)
-            _tools_cc = _tools_sizes[0] if _tools_sizes else 0
+            # system / tools schema 的尺寸读 run 落库的纯数字投影快照（system 唯一定义在 Runner，
+            # 这里不再另拼一套估长）；从未跑过 run 的对话取 0。
+            _snap = conv_work.get("context_projection_snapshot")
+            _snap = _snap if isinstance(_snap, dict) else {}
+            _primary_cc = int(_snap.get("primary_system_l1_chars") or 0)
+            _tools_cc = int(_snap.get("tools_schema_l1_chars") or 0)
             llm_messages = build_llm_messages_with_context_projection(
                 messages,
                 conv_work,
