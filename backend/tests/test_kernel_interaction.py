@@ -147,6 +147,39 @@ def test_host_resolves_other_interaction_kinds():
     print("test_host_resolves_other_interaction_kinds OK")
 
 
+def test_suspend_persists_truncation_and_answer_rebuilds_missing_call():
+    """挂起截尾要落库（中段改动 persist 差异同步看不见，suspend_for 单条重写）；续起时挂起调用
+    若已不在历史里（被后续改写 / 解密丢失），补一条合成 assistant 调用让工具结果成对有效。"""
+    async def go():
+        db = InMemoryDatabase()
+        llm = ScriptedLLM(
+            [_chunk(calls=[("c1", "ask_user_question", QUESTION), ("c2", "ping", {})])],
+            [_chunk(content="继续。")],
+        )
+        rt = Runtime(llm=llm, registry=_registry(), database=db)
+        s = await rt.load_session("s1", owner_id="u1")
+        run = rt.start(s, Query(content="问我", by=Contributor.USER))
+        async for _ in run.subscribe():
+            pass
+        stored = db.load_messages("s1", owner_id="u1")
+        stored_assistant = [m for m in stored if m.get("role") == "assistant"][-1]
+        assert [tc["id"] for tc in stored_assistant["tool_calls"]] == ["c1"], "截尾后的 assistant 已落库"
+        # 挂起调用从历史里消失（模拟被改写）
+        s.messages[:] = [m for m in s.messages if m.get("role") != "assistant"]
+        run2 = rt.start(s, Query(content=[{"answer": "是"}], by=Contributor.ANSWER))
+        events = [d.event async for d in run2.subscribe()]
+        assert run2.status is RunStatus.DONE
+        roles = [m.get("role") for m in s.messages]
+        i = roles.index("tool")
+        assert s.messages[i - 1]["role"] == "assistant" and s.messages[i - 1]["tool_calls"][0]["id"] == "c1", "补了合成调用"
+        resolved = next(e for e in events if isinstance(e, ev.InteractionResolved))
+        assert resolved.tool_call_id == "c1" and resolved.result["answers"] == [{"answer": "是"}]
+        wire = llm.seen[-1]
+        assert any(m.get("role") == "tool" and m.get("tool_call_id") == "c1" for m in wire), "模型看到了答案"
+    asyncio.run(go())
+    print("test_suspend_persists_truncation_and_answer_rebuilds_missing_call OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

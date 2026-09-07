@@ -310,7 +310,6 @@ from memory_system.steward import (
     run_memory_steward_after_turn_sync,
 )
 from conversation_system.run_hooks import RunLifecycleHooks
-from conversation_system.interrupt_helpers import apply_resume_user_interaction
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -375,7 +374,6 @@ except Exception as _fh_err:  # 任何环境不支持都不影响主流程
 # ── Late-bound (set by server.py) ──
 redis_client_user = None
 read_image_handler = None
-ask_user_question_handler = None
 generate_article_test_handler = None
 get_lunar_calendar_handler = None
 memory_recall_handler = None
@@ -389,6 +387,7 @@ from tools.navigation import (
     TOOL_READ_IMAGE,
     TOOL_ASK_USER_QUESTION,
 )
+from flops_agent.tools.ask_user import register_ask_user_question
 from tools.memory_recall import TOOL_MEMORY_RECALL
 from tools.cocoder_workspace import register_cocoder_workspace_tools
 from tools.general.visualize import GET_VISUAL_TOOL, SHOW_VISUAL_TOOL
@@ -452,7 +451,9 @@ def init_tool_registry():
     # read_image：仅当主模型不支持视觉时才会出现在工具列表（见 build_available_tools_for_chat 反向过滤）。
     # 让非视觉模型也能通过视觉模型「代看」图片。url 从消息中图片占位文案里原样复制。
     register_tool("/tools", "read_image", TOOL_READ_IMAGE, read_image_handler)
-    register_tool("/tools", "ask_user_question", TOOL_ASK_USER_QUESTION, ask_user_question_handler)
+    # ask_user_question 是内核自带的「问用户」工具（返回 InteractionRequest → 内核挂起本轮）；
+    # 产品只换文案（更详尽的调用指引）。
+    register_ask_user_question(tool_def=TOOL_ASK_USER_QUESTION)
 
     # show_visual：根级常驻的纯展示工具——把 SVG/HTML 渲染成对话里的可视化卡片（不执行外部任务、
     # 不改状态、不进敏感确认）。交互回注由前端卡片 + 宿主监听完成，后端只做参数校验与透传。

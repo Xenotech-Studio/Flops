@@ -263,10 +263,12 @@ class Session:
         if self.meta:
             self.meta.pop(self.suspended_field, None)
 
-    def truncate_tool_calls_after(self, tool_call_id: str) -> bool:
+    def truncate_tool_calls_after(self, tool_call_id: str) -> Optional[int]:
         """挂起时把挂起调用**之后**的同批 tool_calls 裁掉：它们没执行也不会执行，留着会在续起时
-        成为悬空调用。返回是否改动。宿主消息形态另有密文副本等伴生字段的，覆写时一并清。"""
-        for msg in reversed(self.messages):
+        成为悬空调用。返回被改动的那条 assistant 消息的下标（没改动则 None），调用方据此只重写
+        这一条。宿主消息形态另有密文副本等伴生字段的，覆写时一并清。"""
+        for i in range(len(self.messages) - 1, -1, -1):
+            msg = self.messages[i]
             if msg.get("role") != "assistant" or not isinstance(msg.get("tool_calls"), list):
                 continue
             calls = cast(List[Any], msg["tool_calls"])
@@ -274,9 +276,9 @@ class Session:
                 if isinstance(tc, dict) and str(cast(Dict[str, Any], tc).get("id") or "") == tool_call_id:
                     if k + 1 < len(calls):
                         msg["tool_calls"] = calls[: k + 1]
-                        return True
-                    return False
-        return False
+                        return i
+                    return None
+        return None
 
     def has_tool_call(self, tool_call_id: str) -> bool:
         for msg in self.messages:

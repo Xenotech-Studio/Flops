@@ -34,7 +34,8 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Set
 
 import app_state
 
-from flops_agent import Interaction, Runner, StepPlan
+from flops_agent import Interaction, InteractionRequest, Runner, StepPlan
+from flops_agent.entities.query import Contributor, Query
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session as _kernel_sync_session
 from flops_agent.engine.execution import RunStatus
@@ -149,8 +150,8 @@ from conversation_system.compress import (
 )
 from conversation_system.run_hooks import RunLifecycleHooks
 from conversation_system.interrupt_helpers import (
-    apply_resume_user_interaction,
     get_pending_user_interaction as _get_pending_user_interaction,
+    resolve_pending_interaction,
 )
 from conversation_system.run_finalize import prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save
 from conversation_system.store import patch_conversation_root_meta, pop_root_meta_skill_user_injection
@@ -355,42 +356,20 @@ def stage_authorization_suspend(runner, tool_index, tool_calls_dict, marker) -> 
         logger.warning(f"[{runner.request_id}] suspend(authorization) save failed: {_susp_e}")
 
 
-def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
-    """ask_user_question 挂起预备（原 _FlopsAgentHooks._stage_ask_user_question）。
-
-    写 runner 态：aq_questions / aq_suspend_tcid / aq_suspend / aq_events；
-    写 redis pending 记录 + APNs 提醒；SUSPEND 模式下截断尾部 tool_calls、落 PUI
-    标记并保存会话。"""
-    result = runner.current_tool_result
-    if not (isinstance(result, dict) and result.get("status") == "presented"
-            and isinstance(result.get("questions"), list) and result.get("questions")):
-        return
-
-    aq_questions = result.get("questions")
-    aq_key = _get_ask_user_question_key(runner.user_id, runner.conversation_id)
+def record_ask_user_question(runner, questions, tool_index, ttl_seconds) -> None:
+    """提问登记：aq Redis 记录（客户端 GET 待答 / 自愈判活 / ``/ask/answer`` 幂等与桥接轮询的
+    落点）+ APNs 提醒。挂起提问（内核路径）与桥接提问（原地等待）共用。"""
     redis_client_user = app_state.redis_client_user
-
-    runner.aq_questions = aq_questions
-    runner.aq_suspend_tcid = tool_calls_dict[tool_index]['id']
-    runner.aq_suspend = False
-    runner.aq_events = []
-
-    redis_client_user.set(aq_key, json.dumps({
-        "status": "pending",
-        "questions": aq_questions,
-        "tool_index": tool_index,
-        "created_at": datetime.now().isoformat(),
-    }), ex=(SUSPENDED_USER_INPUT_TTL_SECONDS
-            if (SUSPEND_RESUME_USER_INPUT and not runner.bridge_subagent_ctx)
-            else ASK_USER_QUESTION_TTL_SECONDS))
-
-    runner.aq_events.append(
-        _ev.ProductEvent('ask_user_question_required',
-            {'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
-             'index': tool_index, 'questions': aq_questions},
-            ensure_ascii=False)
+    redis_client_user.set(
+        _get_ask_user_question_key(runner.user_id, runner.conversation_id),
+        json.dumps({
+            "status": "pending",
+            "questions": questions,
+            "tool_index": tool_index,
+            "created_at": datetime.now().isoformat(),
+        }),
+        ex=ttl_seconds,
     )
-
     spawn_push(apns_push_event(
         redis_client_user, runner.user_id,
         kind="need_confirm",
@@ -401,55 +380,19 @@ def stage_ask_user_question(runner, tool_index, tool_calls_dict) -> None:
         dedup_ttl=30,
     ))
 
-    # 挂起路径：仅独立提问（非子 agent 桥接）
-    if SUSPEND_RESUME_USER_INPUT and not runner.bridge_subagent_ctx:
-        suspend_tcid = tool_calls_dict[tool_index]['id']
-        _susp_prefix = None   # 被裁 assistant 的正向下标：其前的消息本轮未动（落库快路径声明）
-        for _ri in range(len(runner.chat_messages) - 1, -1, -1):
-            _am = runner.chat_messages[_ri]
-            if (isinstance(_am, dict) and _am.get('role') == 'assistant'
-                    and isinstance(_am.get('tool_calls'), list)):
-                _cut = None
-                for _k, _tc in enumerate(_am['tool_calls']):
-                    if isinstance(_tc, dict) and str(_tc.get('id') or '') == suspend_tcid:
-                        _cut = _k
-                        break
-                if _cut is not None:
-                    _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
-                    # 见 stage_authorization_suspend 同处注释：清旧 tool_calls 密文,让落库重新加密截断后的明文。
-                    _am.pop('tool_calls_ciphertext', None)
-                    _susp_prefix = _ri
-                break
 
-        runner.runtime.mark_session_suspended(runner.session, {
-            "kind": "ask_user_question",
-            "tool_call_id": suspend_tcid,
-            "tool_name": "ask_user_question",
-            "questions": aq_questions,
-            "run_id": (runner.chat_run_id or ""),
-            "created_at": datetime.now().isoformat(),
-            "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),
-        })
-
-        try:
-            conversation = (runner.session.meta or {})
-            _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
-            conversation["messages"] = runner.chat_messages
-            conversation["updated_at"] = datetime.now().isoformat()
-            # 裁剪只动 [_susp_prefix:] 段：如实声明不变前缀免大会话全量重写；
-            # 声明不实（id 校验不过）自动回退全量，安全降级。
-            _conversation_store.save(
-                runner.user_id, runner.conversation_id, conversation,
-                unchanged_prefix_len=_susp_prefix,
-            )
-        except Exception as _susp_e:
-            logger.warning(f"[{runner.request_id}] suspend(ask) save failed: {_susp_e}")
-
-        runner.aq_suspend = True
-        runner.aq_events.append(
-            _ev.Suspended({'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
-                          'index': tool_index, 'done': True})
-        )
+def stage_ask_user_question(runner, tool_index, questions) -> None:
+    """桥接提问（子 agent 转呈，或关挂起时的独立提问）的原地等待预备：登记 + 「请回应」帧
+    staged 进 aq_events。本轮不挂起 —— after_execute 随后原地轮询答案（子 agent 会话正在
+    执行端等这个答案，挂起没意义）。"""
+    runner.aq_questions = questions
+    runner.aq_events = [
+        _ev.ProductEvent('ask_user_question_required',
+            {'type': 'ask_user_question_required', 'tool_name': 'ask_user_question',
+             'index': tool_index, 'questions': questions},
+            ensure_ascii=False)
+    ]
+    record_ask_user_question(runner, questions, tool_index, ASK_USER_QUESTION_TTL_SECONDS)
 
 
 def stage_safety_review(runner, tool_index, tool_calls_dict, tool_name,
@@ -781,8 +724,6 @@ class FlopsRunner(Runner):
         self.resume_dispatch_only_this_step = False
         # ── ask_user_question / 敏感审核 staging ─────────────────────────
         self.aq_questions: Any = None
-        self.aq_suspend_tcid: Any = None
-        self.aq_suspend = False
         self.aq_events: List[Any] = []
         self.ask_poll: Any = None
         self.ask_timeout_result: Any = None
@@ -1931,36 +1872,6 @@ class FlopsRunner(Runner):
                 "error": "提问已取消或失效",
                 "agent_hint": "提问未得到回应（取消/失效）。不要替用户猜答案；可重新发起或改用文本询问。"}
 
-    async def _apply_resume_user_interaction(self):
-        """挂起/恢复重入（内联 15411 等价）：把用户对挂起提问 / 敏感确认的
-        回应应用回 self.chat_messages，让本 run 从"已答"状态续跑。非 resume 请求 no-op。"""
-        if not (self.resume_user_interaction and app_state.redis_client_user and self.chat_messages):
-            return None
-        return await apply_resume_user_interaction(
-            user_id=self.user_id,
-            conversation_id=self.conversation_id,
-            messages=self.chat_messages,
-            llm_messages=self.llm_messages,
-            redis_client=app_state.redis_client_user,
-            conversation_store=_conversation_store,
-            tool_domains=self.tool_domains_current or ["/tools"],
-            execute_tool_fn=execute_tool,
-            build_llm_messages_fn=build_llm_messages_with_context_projection,
-            _format_message_metadata=format_message_metadata,
-            _primary_cc=self.primary_cc,
-            _tools_cc=self.tools_cc,
-            main_model_for_compress=self.main_model_for_compress,
-            request_id=self.request_id,
-            get_time_offset=_time_offset,
-            request_start_time=self.request_start_time,
-            meta=self.session.meta,
-            client_ip=self.client_ip,
-            _get_pending_user_interaction=_get_pending_user_interaction,
-            _get_sensitive_review_key=_get_sensitive_review_key,
-            _get_ask_user_question_key=_get_ask_user_question_key,
-            _clear_pending_user_interaction=self._clear_suspended_marker,
-        )
-
     def _rebuild_wire_snapshot_after_resume(self) -> None:
         """resume 注入后重建本步 wire 快照。
 
@@ -1983,16 +1894,6 @@ class FlopsRunner(Runner):
             sys_head
             + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
         )
-
-    def _clear_suspended_marker(self, user_id: str, conversation_id: str) -> None:
-        """续起重入撤挂起标：内核 meta 字段（run_id 空 = 无条件清，越过「挂起 run
-        在 store 里算活」的守卫）。"""
-        try:
-            self.runtime.clear_session_suspended(
-                conversation_id, owner_id=user_id, reason="resumed"
-            )
-        except Exception:
-            pass
 
     # ── 请求装配 ─────────────────────────────────────────────────────────────
 
@@ -2095,20 +1996,62 @@ class FlopsRunner(Runner):
             # 队列已被别的路径抢先消费（如同刻起的正常 run 在收束点弹走）：本 run 无事可做，
             # 直接收束 —— 绝不能空着往下走，否则模型对着旧历史重答一遍。
             return StepPlan.finish("send_queue_empty")
-        if self.step == 0:
-            _rio = await self._apply_resume_user_interaction()
-            if _rio is not None:
-                if getattr(_rio, "sse_event", None):
-                    await self.emit(f"data: {_rio.sse_event}\n\n")
-                if getattr(_rio, "should_return", False):
-                    return StepPlan.finish("resume_user_interaction")
-                # 注入成功且本 run 继续：apply_resume 已把 answered/审核结果 append 进
-                # self.llm_messages，但 msgs_before_context_cache 是 _prepare_step 注入前的旧快照。
-                # 必须重算，否则本步 build_request 用旧快照 → 挂起 tool_call 悬空 → 补占位被误读为
-                # 「已取消」（conv 2ab78437 事故：resume run 首步 wire 带 filler）。
-                if getattr(_rio, "ui_result", None) is not None:
-                    self._rebuild_wire_snapshot_after_resume()
+        if self.step == 0 and self.query is not None and self.query.by is Contributor.ANSWER:
+            # 续起：内核把回应（经 resolve_interaction）注入成挂起工具的结果、清标记、落库、发
+            # InteractionResolved；没有可应用的待答交互（决策未定 / 标记已清 / 已应答）则收束本 run，
+            # 不调模型 —— 否则挂起轮尾部悬空的 tool_call 会被 wire 兜底补成占位、模型误判「已取消」。
+            if not await self.apply_answer():
+                return StepPlan.finish("resume_user_interaction")
+            # 注入进的是 chat_messages；llm_messages 投影与 _prepare_step 拍的 wire 快照都还是注入前的，
+            # 必须重算（conv 2ab78437 事故：续起 run 首步 wire 带占位）。
+            self.llm_messages[:] = build_llm_messages_with_context_projection(
+                self.chat_messages,
+                self.session.meta,
+                format_metadata=format_message_metadata,
+                primary_system_l1_chars=self.primary_cc,
+                tools_schema_l1_chars=self.tools_cc,
+                model_id=self.main_model_for_compress,
+            )
+            self._rebuild_wire_snapshot_after_resume()
         return await self._plan_step_bridges()
+
+    # ── 人在回路（内核交互协议的产品侧）────────────────────────────────────
+
+    @override
+    def interaction_marker(self, call: Any, index: int, req: InteractionRequest) -> Dict[str, Any]:
+        """挂起标记多记两样：``questions`` 顶层复制（客户端 GET 待答问题的回落读它）、
+        ``msg_count_at_suspend``（挂起后有新消息即视同放弃的自愈基线）。"""
+        marker = super().interaction_marker(call, index, req)
+        if req.kind == "ask_user_question":
+            marker["questions"] = list(req.payload.get("questions") or [])
+        marker["msg_count_at_suspend"] = len([m for m in self.chat_messages if isinstance(m, dict)])
+        return marker
+
+    @override
+    async def on_interaction_requested(self, req: InteractionRequest, call: Any, index: int) -> None:
+        """挂起前的产品旁路：选择题登记 aq Redis 记录（长 TTL，允许事后很久才回应）+ APNs 提醒。"""
+        if req.kind == "ask_user_question":
+            record_ask_user_question(
+                self, list(req.payload.get("questions") or []), index, SUSPENDED_USER_INPUT_TTL_SECONDS,
+            )
+
+    @override
+    async def resolve_interaction(self, pending: Dict[str, Any], query: Query) -> Any:
+        """回应 → 挂起那次调用的工具结果，按 kind 分派（选择题 / 敏感确认 / 批量标题授权 /
+        对话访问授权），决策未定返回 None。逻辑在 interrupt_helpers.resolve_pending_interaction。"""
+        answers = query.content if isinstance(query.content, list) else None
+        return await resolve_pending_interaction(
+            pending, answers,
+            user_id=self.user_id,
+            conversation_id=self.conversation_id,
+            redis_client=app_state.redis_client_user,
+            execute_tool_fn=execute_tool,
+            tool_domains=list(self.tool_domains_current or ["/tools"]),
+            client_ip=self.client_ip,
+            request_id=self.request_id,
+            get_sensitive_review_key=_get_sensitive_review_key,
+            get_ask_user_question_key=_get_ask_user_question_key,
+        )
 
     @override
     def reply_rescue_plan(self):
@@ -2947,21 +2890,11 @@ class FlopsRunner(Runner):
             and result.get("status") == "presented"
             and isinstance(result.get("questions"), list)
         ):
-            # 与内联 16723 同源：写 aq redis 记录 + PUI 标记 + 尾截断 + 落库 + APNs，
-            # 事件（ask_user_question_required / Suspended）staged 进 aq_events。
-            self.current_tool_result = result
-            stage_ask_user_question(self, idx, self.tool_calls_dict or [])
-            _suspend_marker = None
+            # 原地等待的提问（handle_tool_call 已把桥接 / 关挂起的 InteractionRequest 换成 presented）：
+            # 登记 + 「请回应」帧，然后阻塞轮询答案。
+            stage_ask_user_question(self, idx, result["questions"])
             for _e in self.aq_events or []:
-                if isinstance(_e, _ev.Suspended):
-                    _suspend_marker = _e.marker
-                    continue
                 await self.emit(_e)
-            if self.aq_suspend:
-                return Interaction.suspend(_suspend_marker or {
-                    'kind': 'ask_user_question', 'tool_name': 'ask_user_question',
-                    'index': idx, 'done': True,
-                })
             return Interaction.wait_for(self._block_wait("ask"))
         # 敏感命令二次确认：产品 staging（tmp 预放行 / 审核 / 挂起 / 退回重想 / 阻塞等待）。
         if isinstance(result, dict) and result.get("requires_double_check"):
@@ -3469,6 +3402,13 @@ class FlopsRunner(Runner):
             async for event, result in self._dispatch_streaming(run_call, index):
                 if event is not None:
                     await self.emit(event)
+            if isinstance(result, InteractionRequest):
+                # 工具要问人（内核交互协议）。产品例外：子 agent 转呈的提问不挂起 —— 子 agent 会话
+                # 正在执行端等这个答案，改为原地阻塞等（关挂起开关时独立提问同样原地等）。
+                if result.kind == "ask_user_question" and (self.bridge_subagent_ctx or not SUSPEND_RESUME_USER_INPUT):
+                    result = {"status": "presented", "questions": list(result.payload.get("questions") or [])}
+                else:
+                    return await self.suspend_for(run_call, index, result)
             iplan = await self.after_execute(run_call, result, index)
             if iplan.kind is InteractionKind.SUSPEND:
                 self.suspend_marker = dict(iplan.marker)

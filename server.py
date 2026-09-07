@@ -82,6 +82,7 @@ from flops_agent.engine.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
 from conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
 from flops_agent.entities.session import MessageNotFound, TruncationNeedsConsent
+from flops_agent.entities.query import Contributor as _Contributor, Query as _KernelQuery
 from conversation_system.session_ops import (
     append_user_message,
     apply_regenerate_edit,
@@ -499,7 +500,6 @@ from memory_system.steward import (
     run_memory_steward_after_turn_sync,
 )
 from conversation_system.run_hooks import RunLifecycleHooks
-from conversation_system.interrupt_helpers import apply_resume_user_interaction
 from conversation_system import regenerate_prep as _regen_prep
 from llm_system import error_reporting as _err_report
 from conversation_system import run_finalize as _run_finalize
@@ -692,48 +692,6 @@ from llm_system.wire_prep import (
     balance_tool_calls_for_wire as _balance_tool_calls_for_wire,
     strip_image_url_parts_for_nonvision_model as _strip_image_url_parts_for_nonvision_model,
 )
-
-
-def ask_user_question_handler(arguments):
-    """主 agent 向用户提结构化问题（单选/多选）。本 handler 只规整并返回 presented；
-    真正的等待在工具循环里：发 presented 后**阻塞等用户点选**（SSE 心跳保活、不结束本轮），
-    用户的选择经 /ask/answer 写回 → 该工具的 result 被替换为 answered → 作为 tool_result
-    回灌给 LLM，在**同一轮**继续。即对 LLM 而言这就是一个返回用户答案的普通工具。"""
-    qs = []
-    raw = arguments.get("questions") if isinstance(arguments, dict) else None
-    if isinstance(raw, list):
-        for q in raw[:4]:
-            if not isinstance(q, dict):
-                continue
-            qtext = str(q.get("question") or "").strip()
-            if not qtext:
-                continue
-            opts = []
-            for o in (q.get("options") or [])[:6]:
-                if isinstance(o, dict) and str(o.get("label") or "").strip():
-                    opts.append({
-                        "label": str(o["label"]).strip(),
-                        "description": str(o.get("description") or "").strip(),
-                    })
-                elif isinstance(o, str) and o.strip():
-                    opts.append({"label": o.strip(), "description": ""})
-            qs.append({
-                "question": qtext,
-                "header": str(q.get("header") or "").strip()[:16],
-                "multiSelect": bool(q.get("multiSelect")),
-                "options": opts,
-            })
-    if not qs:
-        return {
-            "success": False,
-            "error": "ask_user_question 需要 questions:[{question, options:[{label, description}], multiSelect}]（1~4 个问题，每题 2~4 个选项）",
-        }
-    return {
-        "success": True,
-        "status": "presented",
-        "questions": qs,
-        "message": "已向用户展示选项；本轮会暂停等待其选择，选择结果将作为本工具的返回值（answers）回来。",
-    }
 
 
 # read_image：非视觉主模型看不到图时，把某张图 + 提问旁路发给视觉模型「代看」，回文字答案。
@@ -3514,8 +3472,8 @@ async def _maybe_spawn_background_run_for_task(
             # 挂起中不自主起 run（避免与续起 run 抢 messages 落库），但**仍即时把完成事件写成消息**：
             # 否则事件攒到队列、等用户确认/发新消息时才随那个 run 的 drain 补写 —— 会落在新消息之后、
             # 次序反（完成明明早于新消息）。即时写后事件已出队，续起/新消息 run 的 entry-drain 找不到、
-            # 不二次渲染。写入位置无碍续起：resume 按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
-            # （interrupt_helpers.apply_resume_user_interaction）。
+            # 不二次渲染。写入位置无碍续起：续起按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
+            # （内核 Runner.apply_answer）。
             # 非加密恒可写；加密对话仅当 contextvar 有 K_conv（keystash 唤醒已 set）才能现场加密落库，
             # 否则延后到持钥的续起 run。挂起态只写卡、不 SPAWN（续起由用户确认驱动，不自主起 run）。
             _sp_enc = bool(conv.get("encrypted"))
@@ -4648,6 +4606,7 @@ async def _spawn_user_interaction_resume_run(
     conversation_id: str,
     k_conv_wire: Optional[str] = None,
     k_agent_wire: Optional[str] = None,
+    answers: Optional[List[Any]] = None,
 ) -> None:
     """用户回应了挂起的敏感确认/提问后，会话**空闲**则自主 self-call chat_v2 起一个 resume run
     续跑被挂起的那一轮——与 _maybe_spawn_background_run_for_task 同款 in-process self-call，
@@ -4689,6 +4648,8 @@ async def _spawn_user_interaction_resume_run(
         return
 
     body: Dict[str, Any] = {"resume_user_interaction": True}
+    if answers:
+        body["answers"] = list(answers)      # 选择题的回应随请求走（内核 Contributor.ANSWER 贡献）
     if k_conv_wire and k_conv_wire.strip():
         body["k_conv_wire"] = k_conv_wire.strip()
     if k_agent_wire and k_agent_wire.strip():
@@ -7096,7 +7057,6 @@ import tools
 # ── Late-bound wiring ──
 tools.redis_client_user = redis_client_user
 tools.read_image_handler = read_image_handler
-tools.ask_user_question_handler = ask_user_question_handler
 tools.generate_article_test_handler = generate_article_test_handler
 tools.get_lunar_calendar_handler = get_lunar_calendar_handler
 tools.memory_recall_handler = memory_recall_handler
@@ -7223,10 +7183,6 @@ async def _u_memory_recall(arguments, ctx):
     )
 
 
-async def _u_ask_user_question(arguments, ctx):
-    return ask_user_question_handler(arguments)
-
-
 async def _u_read_image(arguments, ctx):
     _ri_url = ""
     _ri_q = ""
@@ -7250,7 +7206,6 @@ for _dom, _name, _adapter in [
     ("/tools/general", "get_weather", _u_get_weather),
     ("/tools/general", "get_lunar_calendar", _u_get_lunar_calendar),
     ("/tools", "memory_recall", _u_memory_recall),
-    ("/tools", "ask_user_question", _u_ask_user_question),
     ("/tools", "read_image", _u_read_image),
 ]:
     register_unified_handler(_dom, _name, _adapter)
@@ -14280,7 +14235,9 @@ async def submit_ask_user_question_answer(
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
     if SUSPEND_RESUME_USER_INPUT:
         asyncio.create_task(
-            _spawn_user_interaction_resume_run(user_id, conversation_id, k_conv_wire, k_agent_wire)
+            _spawn_user_interaction_resume_run(
+                user_id, conversation_id, k_conv_wire, k_agent_wire, answers=answers,
+            )
         )
 
     return {"ok": True, "status": "answered"}
@@ -14565,8 +14522,19 @@ def to_sse(event) -> str:
         return f"data: {json.dumps({'type': 'step_complete'})}\n\n"
     if isinstance(e, _ev.LoopFinished):
         return f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': e.send_queue_pending})}\n\n"
+    if isinstance(e, _ev.InteractionRequested):
+        # 工具要问人（内核挂起前发）。选择题沿用客户端已消费的 ask_user_question_required 帧；
+        # 其它种类走通用帧（目前没有：敏感确认 / 授权仍由产品 after_execute 自发各自的帧）。
+        if e.kind == "ask_user_question":
+            return f"data: {json.dumps({'type': 'ask_user_question_required', 'tool_name': e.tool_name, 'index': e.index, 'questions': e.payload.get('questions')}, ensure_ascii=False)}\n\n"
+        return f"data: {json.dumps({'type': 'interaction_requested', 'kind': e.kind, 'tool_name': e.tool_name, 'index': e.index, 'tool_call_id': e.tool_call_id, 'payload': e.payload}, ensure_ascii=False)}\n\n"
+    if isinstance(e, _ev.InteractionResolved):
+        # 续起：用户回应已注入成挂起工具的结果。带 resumed + tool_call_id，客户端据此把「那张挂起/
+        # 提交中的工具卡」精确置为 completed（安全审核 / ask / 批量标题 / 档B访问 共用）。
+        return f"data: {json.dumps({'type': 'tool_result', 'tool_name': e.tool_name, 'result': e.result, 'resumed': True, 'tool_call_id': e.tool_call_id}, ensure_ascii=False)}\n\n"
     if isinstance(e, _ev.Suspended):
-        return f"data: {json.dumps({'type': 'suspended_awaiting_user', **e.marker}, ensure_ascii=False)}\n\n"
+        # 挂起 = 本轮正常结束（客户端与 done 同样收尾），帧体就是挂起标记。
+        return f"data: {json.dumps({'type': 'suspended_awaiting_user', **e.marker, 'done': True}, ensure_ascii=False)}\n\n"
     if isinstance(e, _ev.Cancelled):
         return f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
     if isinstance(e, _ev.Error):
@@ -14910,6 +14878,14 @@ async def chat_stream(
             pass   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
         elif _req.resume_user_interaction:
             prepare_resume_interaction(_req, **_cenv)   # 挂起回应续跑：可续检查
+            # 回应是内核的 ANSWER 贡献：不落成 user 消息，首步由 Runner.apply_answer 经产品
+            # resolve_interaction 翻成挂起工具的结果。选择题的 answers 随请求带来；确认 / 授权类
+            # 的决策在各自 Redis 记录里，content 为空。
+            _answers = _req.body.get("answers")
+            _query = _KernelQuery(
+                by=_Contributor.ANSWER,
+                content=list(_answers) if isinstance(_answers, list) and _answers else None,
+            )
         else:
             # 用户发了新消息（新用户输入）→ **及时**作废任何未答的挂起确认（ask_user_question 选择题 /
             # 敏感确认 / 授权确认）。与「挂起后有新消息即放弃」策略一致，但不等 gate 惰性自愈——当场清挂起

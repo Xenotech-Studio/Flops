@@ -52,6 +52,18 @@ patch_meta 落盘 + 从历史重放）；开关包导航工具内核自带；`Ru
 扁平 `Runtime(tools=…)` 是登记进根包的语法糖，默认执行器走注册表。产品只剩：包声明与能力标签、
 `flops_capabilities`（执行端 / 资源节点 / 模型视觉 → 标签）、`local_exec_command` 一处投影。
 
+### 人在回路归内核（`InteractionRequest` / `ANSWER` 续起）　`[✅ 2026-09-08]`
+挂起与续起从产品 staging 收进内核（ARCHITECTURE §2.7）：工具 handler 返回
+`InteractionRequest(kind, payload)` → 内核记标记、截尾（改动条单独重写）、发
+`InteractionRequested` + `Suspended`；回应以 `Query(by=Contributor.ANSWER)` 起 run，首步
+`Runner.apply_answer` 经 `resolve_interaction` 覆写点翻成工具结果注入（缺挂起调用补合成调用、
+幂等、清标记、发 `InteractionResolved`）。`ask_user_question` 内核自带。Flops：选择题走内核路径
+（`FlopsRunner.interaction_marker / on_interaction_requested / resolve_interaction`，四种 kind 的
+翻译在 `interrupt_helpers.resolve_pending_interaction`）；子 agent 桥接的提问按产品策略原地阻塞
+等答案。**余**：敏感确认 / 批量标题授权 / 对话访问授权三种挂起仍由产品 `after_execute` 返回
+`Interaction.suspend`（各自发产品帧、自做截尾落库）—— 可改为 handler 返回 `InteractionRequest`
+走同一条路，届时 `stage_authorization_suspend` / `stage_safety_review` 的挂起段退役。
+
 ### 会话挂起态的持久化承载　`[✅ 2026-07-23]`
 `Session.suspended_field`（Flops 映射 `pending_user_interaction` 会话 meta 字段）已
 照活跃标记抓药：挂起决策点 `Runtime.mark_session_suspended`（产品两处挂起 staging

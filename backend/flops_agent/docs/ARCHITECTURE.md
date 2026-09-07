@@ -209,6 +209,26 @@ tools / model 两项数据。怎么把这些放进 LLM 请求是 Runner 的事�
 
 SSE 序列化：注入槽 `runtime.wire`，默认**官方标准版** `WireCodec`（§3 表）；`runtime.sse_stream(run)` 一行接流。
 
+### 2.7 人在回路：工具要问人
+
+有些工具跑到一半需要一个人来定夺（选择题、危险操作确认、授权）。内核的表达只有一个对象：
+工具 handler 返回 `InteractionRequest(kind, payload)` 而不是结果。内核据此：
+
+1. 记挂起标记（`Runner.interaction_marker`，写进 `Session.suspended_field` 并手术落盘），
+   裁掉同批未执行的 tool_calls（`Session.truncate_tool_calls_after`，改动的那条单独重写）；
+2. 发 `InteractionRequested`（要问什么）与 `Suspended`（本轮停在这）；本轮终态 `SUSPENDED`，
+   run 收尾、不占槽。
+
+回应是一次新的 run：`Query(by=Contributor.ANSWER, content=…)`。它不落成 user 消息 —— 首步
+`Runner.apply_answer` 经 `resolve_interaction(pending, query)` 把回应翻成挂起那次调用的**工具
+结果**，追加 tool 消息（挂起调用若已不在历史里则补一条合成 assistant 调用）、清标记、落库、发
+`InteractionResolved`，然后模型看着结果接着跑；翻不出结果（回应缺失）则收束，不调模型。
+
+宿主的三个覆写点：`interaction_marker`（标记多记什么）、`on_interaction_requested`（推送、旁路
+登记）、`resolve_interaction`（按 `kind` 把回应变成结果 —— 确认通过时可能要真的把那次调用执行掉）。
+内核自带 `tools/ask_user.register_ask_user_question`（kind=`ask_user_question`）作为第一种；
+宿主可传自己的工具文案。
+
 ---
 
 ## 3. 扩展点

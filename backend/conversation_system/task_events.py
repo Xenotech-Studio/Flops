@@ -361,7 +361,7 @@ def _drain_pending_task_events_into_messages(
     若 messages 末尾是**本轮新加的真实用户消息**（role=user、非 isMeta/task_event）、且事件 observed_at
     早于（或缺失，保守视为更早——它先入队）该用户消息时间戳，则把事件插到该用户消息**之前**；否则 append。
     事件间相对顺序（队列顺序=时间顺序）保持不变。对续起无碍：resume 按 tool_call_id 全量扫描定位挂起
-    工具（interrupt_helpers.apply_resume_user_interaction），不依赖尾部位置。"""
+    工具（内核 Runner.apply_answer），不依赖尾部位置。"""
     if not app_state.redis_client_user:
         return []
     events = drain_pending_task_events(app_state.redis_client_user, user_id, conversation_id) or []

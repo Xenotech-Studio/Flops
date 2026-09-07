@@ -9,8 +9,8 @@
 - 模型据此误判「问询被取消」，权重下载没有执行。
 
 两层修复各钉一组用例：
-  L1  apply_resume_user_interaction：无可应用结果 → should_return=True（收束本 run，
-      不发 LLM 请求，保留挂起标记，待真正应答后再幂等应用）。
+  L1  resolve_pending_interaction：aq 仍 pending → None（续起 run 收束，不发 LLM 请求，
+      保留挂起标记，待真正应答后再应用）；answered → answered 结果（本轮带的 answers 优先）。
   L2  balance_tool_calls_for_wire：真实响应（含段外的 answered）永远优先于合成占位；
       占位只在全表都无真实响应时才补；answered 与占位不得并存。
 
@@ -29,7 +29,7 @@ from llm_system.wire_prep import (  # noqa: E402
     _DANGLING_TOOL_CALL_FILLER,
 )
 from conversation_system.interrupt_helpers import (  # noqa: E402
-    apply_resume_user_interaction,
+    resolve_pending_interaction,
 )
 
 TID = "call_00_fGldX9KsWP7cTObzlGQ34940"  # 事故里那条 ask_user_question 的 id
@@ -110,7 +110,7 @@ def test_balance_in_segment_separated_response_still_reordered():
     assert any(m.get("isMeta") for m in out)  # 夹的消息不丢
 
 
-# ───────────────────────── L1: apply_resume_user_interaction ─────────────────────────
+# ───────────────────────── L1: resolve_pending_interaction（ask 种类） ─────────────────────────
 
 class _FakeRedis:
     def __init__(self, store):
@@ -126,84 +126,51 @@ class _FakeRedis:
         self.store.pop(k, None)
 
 
-class _FakeStore:
-    def save(self, *a, **k):
-        pass
-
-
-def _run_resume(aq_status, *, answers=None, marker=True, already_answered=False):
-    """跑一次 apply_resume_user_interaction（ask_user_question kind），返回
-    (outcome, messages)。aq_status 决定 redis 里那条提问记录的 status。"""
+def _run_resolve(aq_status, *, answers=None, request_answers=None):
+    """跑一次 resolve_pending_interaction（ask_user_question kind），返回 (result, redis_store)。
+    aq_status 决定 redis 里那条提问记录的 status；request_answers 是本轮请求带来的回应。"""
     U, C = "steven", "df1d151f"
     aq_key = f"aq:{U}:{C}"
-    payload = {"status": aq_status}
+    payload = {"status": aq_status, "questions": [{"question": "下不下载？"}]}
     if answers is not None:
         payload["answers"] = answers
-    redis = _FakeRedis({aq_key: json.dumps(payload, ensure_ascii=False)})
-
-    messages = [{"role": "user", "content": "/paper-digest"}, _asst_ask()]
-    if already_answered:
-        messages.append(_tool(TID, {"status": "answered"}))
-    llm_messages = list(messages)
-
+    store = {aq_key: json.dumps(payload, ensure_ascii=False)}
     pui = {"kind": "ask_user_question", "tool_call_id": TID,
-           "tool_name": "ask_user_question", "questions": [{"question": "下不下载？"}]} if marker else None
+           "tool_name": "ask_user_question", "questions": [{"question": "下不下载？"}]}
 
     async def _exec(*a, **k):  # ask 路径用不到
         raise AssertionError("execute_tool should not be called for ask_user_question")
 
-    outcome = asyncio.run(apply_resume_user_interaction(
-        user_id=U, conversation_id=C,
-        messages=messages, llm_messages=llm_messages,
-        redis_client=redis, conversation_store=_FakeStore(),
-        tool_domains=["/tools"], execute_tool_fn=_exec,
-        build_llm_messages_fn=lambda messages, meta, **kw: list(messages),
-        _format_message_metadata=lambda *a, **k: {},
-        _primary_cc=0, _tools_cc=0, main_model_for_compress="m",
-        request_id="req", get_time_offset=lambda *_: "", request_start_time=0,
-        meta={}, client_ip="0.0.0.0",
-        _get_pending_user_interaction=lambda u, c: pui,
-        _get_sensitive_review_key=lambda u, c, r: f"sr:{u}:{c}:{r}",
-        _get_ask_user_question_key=lambda u, c: aq_key,
-        _clear_pending_user_interaction=lambda u, c: None,
+    result = asyncio.run(resolve_pending_interaction(
+        pui, request_answers,
+        user_id=U, conversation_id=C, redis_client=_FakeRedis(store),
+        execute_tool_fn=_exec, tool_domains=["/tools"], client_ip="0.0.0.0", request_id="req",
+        get_sensitive_review_key=lambda u, c, r: f"sr:{u}:{c}:{r}",
+        get_ask_user_question_key=lambda u, c: aq_key,
     ))
-    return outcome, messages
+    return result, store
 
 
-def test_resume_pending_ends_run_without_injecting():
-    """L1 核心回归：aq 仍 pending（用户尚未应答，resume 被抢跑）→ 不注入任何工具结果，
-    且 should_return=True 收束本 run（绝不继续发 LLM 请求把悬空 tool_call 暴露给 wire 兜底）。"""
-    outcome, messages = _run_resume("pending")
-    assert outcome.should_return is True, "无可应用结果时必须收束本 run"
-    assert outcome.ui_result is None
-    # 没有任何 tool 响应被追加 —— tool_call 保持挂起，待真正应答后由新 run 幂等应用
-    assert not any(m.get("role") == "tool" for m in messages)
+def test_resume_pending_returns_none():
+    """L1 核心回归：aq 仍 pending（用户尚未应答，续起被抢跑）→ None：续起 run 收束、不调模型
+    （绝不把悬空 tool_call 暴露给 wire 兜底），挂起标记与 aq 记录保留待真正应答。"""
+    result, store = _run_resolve("pending")
+    assert result is None
+    assert store, "未应答：aq 记录保留"
 
 
-def test_resume_answered_injects_and_continues():
-    """happy path：aq 已 answered → 注入 answered 工具结果、should_return=False（继续收尾）。"""
-    outcome, messages = _run_resume("answered", answers=[{"header": "权重下载与试跑",
-                                                          "answer": "下载并试跑"}])
-    assert outcome.should_return is False, "有 answered 结果时应继续本轮收尾"
-    assert outcome.ui_result and outcome.ui_result.get("status") == "answered"
-    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
-    assert len(tool_msgs) == 1
-    assert "下载并试跑" in tool_msgs[0]["content"]
+def test_resume_answered_from_redis_record():
+    """happy path：aq 已 answered → answered 工具结果，并清掉已消费的 aq 记录。"""
+    result, store = _run_resolve("answered", answers=[{"header": "权重下载与试跑", "answer": "下载并试跑"}])
+    assert result and result.get("status") == "answered"
+    assert result["answers"][0]["answer"] == "下载并试跑"
+    assert not store, "已消费：aq 记录删除"
 
 
-def test_resume_no_marker_ends_run():
-    """无挂起标记（已被前一个 resume 清掉）→ 收束，不注入。"""
-    outcome, messages = _run_resume("answered", answers=[{"answer": "x"}], marker=False)
-    assert outcome.should_return is True
-    assert not any(m.get("role") == "tool" for m in messages)
-
-
-def test_resume_already_answered_ends_run():
-    """幂等：answered 已在历史里 → 不重复注入，收束。"""
-    outcome, messages = _run_resume("answered", answers=[{"answer": "x"}], already_answered=True)
-    assert outcome.should_return is True
-    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == TID]
-    assert len(tool_msgs) == 1, "不应重复注入 answered"
+def test_resume_request_answers_take_precedence():
+    """本轮请求带来的 answers（/ask/answer → 续起 run body）优先于 Redis 记录。"""
+    result, _ = _run_resolve("pending", request_answers=[{"answer": "是"}])
+    assert result and result["answers"] == [{"answer": "是"}]
 
 
 # ─────────────── 快照重建：resume run 首步 wire 必须含 answered（主因回归） ───────────────

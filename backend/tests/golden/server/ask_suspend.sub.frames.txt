@@ -10,4 +10,4 @@
 {"arguments": "{\"questions\": [{\"question\": \"继续吗？\", \"options\": [\"是\", \"否\"]}]}", "index": 0, "tool_name": "ask_user_question", "type": "tool_start"}
 {"index": 0, "set": {}, "type": "tool_result_chunk"}
 {"index": 0, "questions": [{"header": "", "multiSelect": false, "options": [{"description": "", "label": "是"}, {"description": "", "label": "否"}], "question": "继续吗？"}], "tool_name": "ask_user_question", "type": "ask_user_question_required"}
-{"done": true, "index": 0, "kind": "ask_user_question", "tool_name": "ask_user_question", "type": "suspended_awaiting_user"}
+{"created_at": "<TS>", "done": true, "index": 0, "kind": "ask_user_question", "msg_count_at_suspend": 2, "payload": {"questions": [{"header": "", "multiSelect": false, "options": [{"description": "", "label": "是"}, {"description": "", "label": "否"}], "question": "继续吗？"}]}, "questions": [{"header": "", "multiSelect": false, "options": [{"description": "", "label": "是"}, {"description": "", "label": "否"}], "question": "继续吗？"}], "run_id": "<ID>", "tool_call_id": "call_1", "tool_name": "ask_user_question", "type": "suspended_awaiting_user"}

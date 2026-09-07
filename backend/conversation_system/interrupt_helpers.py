@@ -1,140 +1,119 @@
-"""chat_v2 中断处理辅助：安全审核挂起-恢复、ask_user_question 挂起-恢复。
+"""chat_v2 中断处理辅助：挂起交互的回应 → 挂起那次工具调用的结果。
 
-本模块是从 server.py 闭包内抽出的产品侧逻辑——不是内核 flops_agent 的一部分。
+产品侧逻辑（不是内核 flops_agent 的一部分）。挂起 / 续起的机制在内核：工具返回
+``InteractionRequest`` 或 ``after_execute`` 给 SUSPEND → 本轮挂起；用户回应以
+``Contributor.ANSWER`` 起下一轮 → 内核 ``Runner.apply_answer`` 经 ``resolve_interaction``
+覆写点把回应翻成工具结果注入续跑。这里就是那个翻译：按挂起标记的 kind 读各自的决策
+记录（Redis），算出工具结果；决策未定返回 None（续起 run 不调模型直接收束）。
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from typing import Any, Optional, Dict
+    from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 
-class ResumeInteractionOutcome:
-    """resume_user_interaction 应用结果，由 chat_v2 按字段分发控制流。"""
-    should_return: bool = False
-    sse_event: Optional[str] = None
-    ui_result: Optional[Dict[str, Any]] = None
+def _synthetic_call(tool_call_id: str, tool_name: str, arguments: Dict[str, Any]) -> Any:
+    """续起时重跑挂起调用用的 ToolCall 形态（与内核派发的 OpenAI 风格对象同构）。"""
+    return type('ToolCall', (), {
+        'id': tool_call_id, 'type': 'function',
+        'function': type('Function', (), {
+            'name': tool_name,
+            'arguments': json.dumps(arguments, ensure_ascii=False),
+        })(),
+    })()
 
 
-async def apply_resume_user_interaction(
+async def resolve_pending_interaction(
+    pending: Dict[str, Any],
+    answers: Any,
     *,
     user_id: str,
     conversation_id: str,
-    messages: list,
-    llm_messages: list,
     redis_client: Any,
-    conversation_store: Any,
-    tool_domains: list,
-    execute_tool_fn: Any,
-    build_llm_messages_fn: Any,
-    _format_message_metadata: Any,
-    _primary_cc: int,
-    _tools_cc: int,
-    main_model_for_compress: str,
-    request_id: str,
-    get_time_offset: Any,
-    request_start_time: Any,
-    meta: dict,
+    execute_tool_fn: Callable[..., Awaitable[Any]],
+    tool_domains: List[str],
     client_ip: str,
-    _get_pending_user_interaction,
-    _get_sensitive_review_key,
-    _get_ask_user_question_key,
-    _clear_pending_user_interaction,
-) -> ResumeInteractionOutcome:
-    """应用待处理的用户交互（安全审核确认/拒绝 或 ask_user_question 回答）。
+    request_id: str,
+    get_sensitive_review_key: Callable[[str, str, str], str],
+    get_ask_user_question_key: Callable[[str, str], str],
+) -> Optional[Dict[str, Any]]:
+    """挂起标记 ``pending``（kind / tool_call_id / tool_name / …）+ 本轮带来的回应 ``answers``
+    → 挂起那次调用的工具结果；决策未定（用户还没点）→ None。
 
-    chat_v2 在 step==0 且 resume_user_interaction==True 时调用本函数。
-    返回 ResumeInteractionOutcome：should_return=True 表示无可应用交互、chat_v2 应结束；
-    否则 sse_event + ui_result 已填好，chat_v2 yield 后继续循环。
+    四种 kind：
+    * ask_user_question —— answers 优先取本轮请求带的，缺则读 aq Redis 记录（answered 才算）；
+    * sensitive_review —— 审核记录 approved → 带 ``__double_check_approved`` 真的把那次调用执行掉；
+      rejected → 拒绝结果；
+    * titles_authorization —— 请求记录 approved → 用进程内中转的明文重建列表；rejected → 密文原样；
+    * conversation_access —— approved → 带 ``__resume_no_new_request`` 重跑发起工具；rejected → 拒绝结果。
+    出结果后顺手删掉已消费的 aq / 审核记录。
     """
-    _pui = _get_pending_user_interaction(user_id, conversation_id)
-    _pui_tcid = str((_pui or {}).get("tool_call_id") or "").strip()
-    _has_pending_tc = bool(_pui_tcid) and any(
-        isinstance(_m, dict)
-        and _m.get("role") == "assistant"
-        and isinstance(_m.get("tool_calls"), list)
-        and any(
-            isinstance(_tc, dict) and str(_tc.get("id") or "") == _pui_tcid
-            for _tc in _m["tool_calls"]
-        )
-        for _m in messages
-    )
-    _already_answered = bool(_pui_tcid) and any(
-        isinstance(_m, dict)
-        and _m.get("role") == "tool"
-        and str(_m.get("tool_call_id") or "") == _pui_tcid
-        for _m in messages
-    )
-    out = ResumeInteractionOutcome()
-    # 早退只看两条硬条件：无挂起标记 / 该 tool_call 已被应答（幂等）。**不再**因 _has_pending_tc=False
-    # 直接放弃 —— 挂起 tool_call 可能被挂起后的其它 run 规整/改写掉、或解密丢失，导致它虽在标记里、却不在
-    # 当前 messages 中；此时只要决策已定（下面按 kind 能算出结果），就补一条合成 assistant tool_call 续跑，
-    # 而不是让 agent 循环卡死（正是「点允许后一直提交中、agent 不继续」的根因）。决策未定则仍收束等真应答。
-    if not (_pui and not _already_answered):
-        logger.info(
-            f"[{request_id}] {get_time_offset(request_start_time)} "
-            f"resume_user_interaction: no actionable pending (marker={bool(_pui)} "
-            f"has_pending={_has_pending_tc} answered={_already_answered}), ending resume run"
-        )
-        out.should_return = True
-        return out
+    kind = str(pending.get("kind") or "").strip()
+    tcid = str(pending.get("tool_call_id") or "").strip()
+    result: Optional[Dict[str, Any]] = None
 
-    _pui_kind = str(_pui.get("kind") or "").strip()
-    _ui_result = None
+    def _read_json(key: str) -> Optional[Dict[str, Any]]:
+        try:
+            raw = redis_client.get(key)
+            obj = json.loads(raw) if raw else None
+        except Exception:
+            return None
+        return obj if isinstance(obj, dict) else None
+
     try:
-        if _pui_kind == "sensitive_review":
-            _rid = str(_pui.get("review_id") or "").strip()
-            _rk = _get_sensitive_review_key(user_id, conversation_id, _rid)
-            _rv = None
-            try:
-                _raw = redis_client.get(_rk)
-                _rv = json.loads(_raw) if _raw else None
-            except Exception:
-                _rv = None
-            _rstatus = (_rv or {}).get("status")
-            _safety_review = _pui.get("safety_review") or (_rv or {})
-            if _rstatus == "approved":
-                _appr_args = dict(_pui.get("parsed_tool_args") or {})
-                _appr_args["__double_check_approved"] = True
-                _appr_call = type('ToolCall', (), {
-                    'id': _pui_tcid, 'type': 'function',
-                    'function': type('Function', (), {
-                        'name': str(_pui.get("tool_name") or ""),
-                        'arguments': json.dumps(_appr_args, ensure_ascii=False),
-                    })(),
-                })()
-                _ui_result = await execute_tool_fn(
-                    _appr_call,
-                    tool_domains=tool_domains,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    client_ip=client_ip,
+        if kind == "ask_user_question":
+            record = _read_json(get_ask_user_question_key(user_id, conversation_id)) or {}
+            if not (isinstance(answers, list) and answers):
+                answers = record.get("answers") if record.get("status") == "answered" else None
+            if isinstance(answers, list) and answers:
+                result = {
+                    "success": True,
+                    "status": "answered",
+                    "questions": pending.get("questions") or record.get("questions"),
+                    "answers": answers,
+                    "message": "用户已做出选择（见 answers）。请据此在本轮继续，不要重复提问。",
+                }
+        elif kind == "sensitive_review":
+            review_id = str(pending.get("review_id") or "").strip()
+            review = _read_json(get_sensitive_review_key(user_id, conversation_id, review_id)) or {}
+            status = review.get("status")
+            safety_review = pending.get("safety_review") or review
+            if status == "approved":
+                args = dict(pending.get("parsed_tool_args") or {})
+                args["__double_check_approved"] = True
+                executed = await execute_tool_fn(
+                    _synthetic_call(tcid, str(pending.get("tool_name") or ""), args),
+                    tool_domains=tool_domains, user_id=user_id,
+                    conversation_id=conversation_id, client_ip=client_ip,
                 )
-                if isinstance(_ui_result, dict) and _ui_result.get("requires_double_check"):
-                    _ui_result = {
+                if isinstance(executed, dict) and executed.get("requires_double_check"):
+                    result = {
                         "success": False,
                         "error": "Double-check approved but executor still requires review; blocked.",
-                        "safety_review": _safety_review,
+                        "safety_review": safety_review,
                     }
-                elif isinstance(_ui_result, dict):
-                    _ui_result.setdefault("review_status", "approved")
-                    _ui_result["agent_hint"] = (
+                elif isinstance(executed, dict):
+                    executed.setdefault("review_status", "approved")
+                    executed["agent_hint"] = (
                         "此操作已触发安全审核，并由用户主动点击「确认执行」批准后才执行——"
                         "审核流程已正常完成（不是未经审核直接通过）。请直接基于该结果继续，"
                         "不要再用其它方式重新触发审核或重复此操作。"
                     )
-            elif _rstatus == "rejected":
-                _ui_result = {
+                    result = executed
+                else:
+                    result = {"success": True, "result": executed, "review_status": "approved"}
+            elif status == "rejected":
+                result = {
                     "success": False,
                     "error": "用户拒绝执行敏感命令",
-                    "safety_review": _safety_review,
+                    "safety_review": safety_review,
                     "review_status": "rejected",
                     "agent_hint": (
                         "用户已主动点击「禁止」，这是明确的拒绝指令。**禁止重试此操作**，"
@@ -142,178 +121,84 @@ async def apply_resume_user_interaction(
                         "若操作目标位于工作区 tmp/ 子目录下，可将 cwd 改为 tmp/... 以绕过安全审核。"
                     ),
                 }
-        elif _pui_kind == "ask_user_question":
-            _ak = _get_ask_user_question_key(user_id, conversation_id)
-            _av = None
-            try:
-                _raw = redis_client.get(_ak)
-                _av = json.loads(_raw) if _raw else None
-            except Exception:
-                _av = None
-            if (_av or {}).get("status") == "answered":
-                _ui_result = {
-                    "success": True,
-                    "status": "answered",
-                    "questions": _pui.get("questions") or (_av or {}).get("questions"),
-                    "answers": (_av or {}).get("answers"),
-                    "message": "用户已做出选择（见 answers）。请据此在本轮继续，不要重复提问。",
-                }
-        elif _pui_kind == "titles_authorization":
-            # 批量标题授权续起：req 记录里存了发起时的 base **密文**行 + 决策状态（挂起落库、重启不丢）。
+        elif kind == "titles_authorization":
+            # 请求记录里存了发起时的 base **密文**行 + 决策状态（挂起落库、重启不丢）。
             # approve → 用**进程内中转**（take_titles_plain）的明文覆盖重建列表（明文不落 Redis，零知识）；
-            # reject → 原样返回密文行。决策仍 pending（用户还没点）→ 不出结果，收束本 run 等下次续起。
-            _trid = str(_pui.get("titles_request_id") or "").strip()
-            _tr = None
-            try:
-                _raw = redis_client.get(conv_titles_req_key(user_id, _trid))
-                _tr = json.loads(_raw) if _raw else None
-            except Exception:
-                _tr = None
-            _tstatus = (_tr or {}).get("status")
-            if _tstatus in ("approved", "rejected"):
-                _decision = "approve" if _tstatus == "approved" else "reject"
-                _titles_plain = take_titles_plain(_trid) if _decision == "approve" else {}
-                _ui_result = _build_titles_authorization_result(
-                    _decision, (_tr or {}).get("base_conversations") or [], _titles_plain
+            # reject → 原样返回密文行。
+            trid = str(pending.get("titles_request_id") or "").strip()
+            req = _read_json(conv_titles_req_key(user_id, trid)) or {}
+            status = req.get("status")
+            if status in ("approved", "rejected"):
+                decision = "approve" if status == "approved" else "reject"
+                titles_plain = take_titles_plain(trid) if decision == "approve" else {}
+                result = _build_titles_authorization_result(
+                    decision, req.get("base_conversations") or [], titles_plain
                 )
-        elif _pui_kind == "conversation_access":
-            # 档 B 对话访问授权续起：req 记录存决策状态。approve → 决策端点已把目标 K_conv
-            # 暂存 keystash（内核内存·零知识不落盘），这里带 __resume_no_new_request 重跑
-            # request_conversation_access：命中授权凭据即读到目标对话内容（读完即弃）；凭据
-            # 若已失效（如决策后进程重启，keystash 是内存的）则返回 authorization_expired，
+        elif kind == "conversation_access":
+            # approve → 决策端点已把目标 K_conv 暂存 keystash（内核内存·零知识不落盘），这里带
+            # __resume_no_new_request 重跑发起工具：命中授权凭据即读到目标对话内容（读完即弃）；
+            # 凭据若已失效（决策后进程重启，keystash 是内存的）则返回 authorization_expired，
             # 不再新建一次授权请求（避免孤儿请求）。reject → 直接回拒绝结果。
-            _arid = str(_pui.get("access_request_id") or "").strip()
-            _ar = None
-            try:
-                _raw = redis_client.get(conv_access_req_key(user_id, _arid))
-                _ar = json.loads(_raw) if _raw else None
-            except Exception:
-                _ar = None
-            _astatus = (_ar or {}).get("status")
-            if _astatus == "approved":
-                _acc_args = dict(_pui.get("parsed_tool_args") or {})
-                _acc_args["__resume_no_new_request"] = True
-                _acc_call = type('ToolCall', (), {
-                    'id': _pui_tcid, 'type': 'function',
-                    'function': type('Function', (), {
-                        'name': str(_pui.get("tool_name") or "request_conversation_access"),
-                        'arguments': json.dumps(_acc_args, ensure_ascii=False),
-                    })(),
-                })()
-                _ui_result = await execute_tool_fn(
-                    _acc_call,
-                    tool_domains=tool_domains,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    client_ip=client_ip,
+            arid = str(pending.get("access_request_id") or "").strip()
+            req = _read_json(conv_access_req_key(user_id, arid)) or {}
+            status = req.get("status")
+            if status == "approved":
+                args = dict(pending.get("parsed_tool_args") or {})
+                args["__resume_no_new_request"] = True
+                executed = await execute_tool_fn(
+                    _synthetic_call(tcid, str(pending.get("tool_name") or "request_conversation_access"), args),
+                    tool_domains=tool_domains, user_id=user_id,
+                    conversation_id=conversation_id, client_ip=client_ip,
                 )
-                if isinstance(_ui_result, dict):
-                    if _ui_result.get("status") == "authorization_expired":
-                        _ui_result["agent_hint"] = (
+                if isinstance(executed, dict):
+                    if executed.get("status") == "authorization_expired":
+                        executed["agent_hint"] = (
                             "用户已授权，但一次性授权凭据已失效（可能服务在授权后短暂重启）。"
                             "请重新调用该读取工具（subagent_get_session / request_conversation_access）"
                             "发起授权后再读；不要静默放弃。"
                         )
                     else:
-                        _ui_result.setdefault("agent_hint",
+                        executed.setdefault("agent_hint",
                             "用户已主动授权本次操作，授权流程已正常完成。请直接据此继续"
                             "（读取→已拿到对话内容；发送→消息已投递并唤醒目标对话），"
                             "不要重复发起授权或重复操作。")
-            elif _astatus == "rejected":
-                _ui_result = {
+                    result = executed
+                else:
+                    result = {"success": True, "result": executed}
+            elif status == "rejected":
+                result = {
                     "success": False,
                     "status": "rejected",
                     "error": "用户拒绝了对该对话的授权请求（读取/发送）",
-                    "target_conversation_id": (_ar or {}).get("target_conversation_id"),
+                    "target_conversation_id": req.get("target_conversation_id"),
                     "agent_hint": (
                         "用户已主动点击拒绝对该加密对话的授权（读取或发送）。**禁止重试**；请改用其它线索或直接询问用户。"
                     ),
                 }
-    except Exception as _ui_e:
-        logger.warning(f"[{request_id}] resume_user_interaction apply failed: {_ui_e}")
-        _ui_result = {
+    except Exception as e:
+        logger.warning(f"[{request_id}] resolve pending interaction failed: {e}")
+        result = {
             "success": False,
-            "error": f"续起执行时出错：{_ui_e}",
+            "error": f"续起执行时出错：{e}",
             "agent_hint": "确认后续起执行出错，请向用户说明，不要静默重试。",
         }
 
-    if _ui_result is not None:
-        if not _has_pending_tc:
-            # 决策已定，但挂起 tool_call 不在当前 messages 里（被后续 run 规整/改写、或解密丢失）——补一条
-            # 合成 assistant 挂起 tool_call，让紧随其后的 tool 结果成对有效（否则 dangling tool 结果会被
-            # wire 兜底丢弃 / 报错，agent 拿不到结果继续）。tool_call_id 与前端挂起卡一致，resumed 事件仍据
-            # 它把那张卡置 completed。诊断：记一条 warning 以便追根本原因（挂起 tool_call 为何丢失）。
-            logger.warning(
-                f"[{request_id}] resume_user_interaction: pending tool_call {_pui_tcid} 不在当前 messages，"
-                f"重建合成 assistant tool_call 续跑（kind={_pui_kind}, tool={_pui.get('tool_name')}）"
-            )
-            messages.append({
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{
-                    "id": _pui_tcid,
-                    "type": "function",
-                    "function": {"name": str(_pui.get("tool_name") or ""), "arguments": "{}"},
-                }],
-            })
-        _ui_tool_msg = {
-            "role": "tool",
-            "tool_call_id": _pui_tcid,
-            "content": json.dumps(_ui_result, ensure_ascii=False),
-        }
-        messages.append(_ui_tool_msg)
-        llm_messages[:] = build_llm_messages_fn(
-            messages,
-            meta,
-            format_metadata=_format_message_metadata,
-            primary_system_l1_chars=_primary_cc,
-            tools_schema_l1_chars=_tools_cc,
-            model_id=main_model_for_compress,
-        )
-        _clear_pending_user_interaction(user_id, conversation_id)
-        try:
-            if _pui_kind == "sensitive_review":
-                redis_client.delete(_get_sensitive_review_key(user_id, conversation_id, str(_pui.get("review_id") or "")))
-            elif _pui_kind == "ask_user_question":
-                redis_client.delete(_get_ask_user_question_key(user_id, conversation_id))
-        except Exception:
-            pass
-        try:
-            meta["messages"] = messages
-            meta["updated_at"] = datetime.now().isoformat()
-            conversation_store.save(user_id, conversation_id, meta)
-        except Exception:
-            pass
-        out.sse_event = json.dumps(
-            {
-                'type': 'tool_result',
-                'tool_name': str(_pui.get('tool_name') or ''),
-                'result': _ui_result,
-                'resumed': True,
-                # 挂起工具调用的 id：续起注入结果后带回，客户端据此把「那条挂起/提交中的工具卡」
-                # 精确置为 completed（安全审核 / ask / 批量标题 / 档B访问 共用；无它则客户端只能等
-                # history_revision 全量重取，慢且易卡在「提交中」）。
-                'tool_call_id': _pui_tcid,
-            },
-            ensure_ascii=False,
-        )
-        out.ui_result = _ui_result
-    else:
-        # 挂起标记与 tool_call 都在，但没算出可应用的结果 —— 说明用户尚未真正应答
-        # （aq/审核 redis 记录仍是 pending，或本 resume run 由重连/pollResume 等非应答
-        # 触发抢跑在用户点击之前）。此时绝不能让本 run 继续往下发 LLM 请求：挂起轮尾部
-        # 那条 assistant.tool_calls(ask_user_question/敏感确认) 仍悬空，会被 wire 兜底
-        # balance_tool_calls_for_wire 补成「已取消/历史打断残留」占位，模型据此误判「问询被
-        # 取消」（正是 conv df1d151f 事故）。改为收束本 run、保留挂起标记与 redis 记录，
-        # 待用户真正应答后由新的 resume run 幂等应用。
+    if result is None:
+        # 标记在、决策未定：用户还没真正应答（aq / 审核记录仍 pending，或本续起由重连等非应答
+        # 触发抢跑在用户点击之前）。调用方据 None 收束本 run、不调模型 —— 否则挂起轮尾部那条悬空
+        # tool_call 会被 wire 兜底补成占位，模型误判「问询被取消」（conv df1d151f 事故）。
         logger.info(
-            f"[{request_id}] {get_time_offset(request_start_time)} "
-            f"resume_user_interaction: pending answer not yet available "
-            f"(kind={_pui_kind or '?'}, no result to apply), ending resume run without LLM call"
+            f"[{request_id}] pending interaction not yet decided (kind={kind or '?'}), ending resume run without LLM call"
         )
-        out.should_return = True
-
-    return out
+        return None
+    try:
+        if kind == "sensitive_review":
+            redis_client.delete(get_sensitive_review_key(user_id, conversation_id, str(pending.get("review_id") or "")))
+        elif kind == "ask_user_question":
+            redis_client.delete(get_ask_user_question_key(user_id, conversation_id))
+    except Exception:
+        pass
+    return result
 
 
 # ── 挂起/恢复用户输入标记（PUI）────────────────────────────────────────────
@@ -330,7 +215,7 @@ from tools.tool_defs import SUSPENDED_USER_INPUT_TTL_SECONDS as _PUI_TTL
 
 # ── 批量标题授权 / 档B 对话访问授权：请求记录 + 明文标题缓存键（挂起式续起共用）──
 # 定义在此处作单一权威，server.py（写侧：登记请求 / 决策端点）与本模块（读侧：
-# apply_resume_user_interaction 续起重建工具结果）都从这里取，避免 key 串在两处漂移。
+# resolve_pending_interaction 续起重建工具结果）都从这里取，避免 key 串在两处漂移。
 def conv_titles_req_key(user_id: str, request_id: str) -> str:
     return f"conv_titles_req:{user_id}:{request_id}"
 

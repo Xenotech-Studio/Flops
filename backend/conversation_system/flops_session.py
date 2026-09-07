@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing_extensions import override
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from flops_agent.entities.session import Session
 
@@ -31,6 +31,17 @@ class FlopsSession(Session):
         super().__init__(*args, **kwargs)
         #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
         self.last_run_id: str = ""
+
+    @override
+    def truncate_tool_calls_after(self, tool_call_id: str) -> Optional[int]:
+        """挂起截尾（内核）之外，清掉那条 assistant 上残留的旧 tool_calls 密文：否则落库时
+        encrypt_message_for_storage 判「密文 canonical、丢弃明文」，把刚截断的明文 tool_calls 丢掉、
+        保留旧密文 → 挂起的 tool_call 落库丢失 → 续起认定无可续、agent 卡死。"""
+        cut_at = super().truncate_tool_calls_after(tool_call_id)
+        if cut_at is not None:
+            msg: Dict[str, Any] = self.messages[cut_at]
+            msg.pop("tool_calls_ciphertext", None)
+        return cut_at
 
     @override
     def is_user_turn(self, message: dict) -> bool:

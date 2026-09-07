@@ -425,7 +425,7 @@ class Runner:
 
             # 工具可能并未给出终态，而是「要一个人来定夺」
             if isinstance(result, InteractionRequest):
-                return await self._suspend_for(call, index, result)
+                return await self.suspend_for(call, index, result)
             interaction = await self.after_execute(call, result, index)
             if interaction.kind is InteractionKind.SUSPEND:
                 self.suspend_marker = dict(interaction.marker)
@@ -499,13 +499,16 @@ class Runner:
         """
         return None
 
-    async def _suspend_for(self, call: Any, index: int, req: InteractionRequest) -> bool:
-        """工具要问人：记标记、截尾、发「请回应」与 Suspended，本轮挂起。"""
+    async def suspend_for(self, call: Any, index: int, req: InteractionRequest) -> bool:
+        """工具要问人：记标记、截尾、发「请回应」与 Suspended，本轮挂起（返回 False 供
+        :meth:`handle_tool_call` 直接 return；覆写了 handle_tool_call 的宿主在同一位置调它）。"""
         tcid = str(getattr(call, "id", "") or "")
         marker = self.interaction_marker(call, index, req)
         self.suspend_marker = marker
         if tcid:
-            self.session.truncate_tool_calls_after(tcid)
+            cut_at = self.session.truncate_tool_calls_after(tcid)
+            if cut_at is not None:
+                await self.persist_message(cut_at)
         self.runtime.mark_session_suspended(self.session, marker)
         await self.on_interaction_requested(req, call, index)
         await self.emit(_ev.InteractionRequested(
@@ -612,6 +615,21 @@ class Runner:
         """
         await self.persist()
         await self.notify_history_changed()
+
+    async def persist_message(self, index: int) -> None:
+        """就地改了历史中段的某一条（如挂起截尾）→ 只重写那一条。``persist`` 的差异同步
+        只看条数与末条，中段改动必须由改动者当场落库。"""
+        database = getattr(self.runtime, "database", None)
+        replace = getattr(database, "replace_message", None)
+        if database is None or replace is None or not (0 <= index < len(self.session.messages)):
+            return
+        try:
+            await asyncio.to_thread(
+                replace, self.session.session_id, index, self.session.messages[index],
+                owner_id=self.session.owner_id, keys=self.keys,
+            )
+        except Exception:
+            logger.exception("persist_message failed session=%s index=%s", self.session.session_id, index)
 
     async def persist(self) -> None:
         """把会话同步到 database。**只写差异**（追加几条就写那几条）。
