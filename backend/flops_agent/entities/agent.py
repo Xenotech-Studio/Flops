@@ -59,7 +59,7 @@ def _empty_dict() -> Dict[str, Any]:
 class Memory(Protocol):
     """agent 的记忆。**存取方式完全由产品决定**，内核只规定何时调用。"""
 
-    async def recall(self, session: Any, *, query: Any = None) -> str:
+    async def recall(self, session: Optional[Session], *, query: Optional[Query] = None) -> str:
         """取出要放进本次请求的记忆文本；没有可回空串。
 
         在**构建请求时**调用，所以它看得到本轮的 query —— 产品可以据此只取相关的
@@ -67,7 +67,7 @@ class Memory(Protocol):
         """
         ...
 
-    async def remember(self, session: Any) -> None:
+    async def remember(self, session: Session) -> None:
         """回合结束后更新记忆。在后台跑，不阻塞本轮的收尾。"""
         ...
 
@@ -127,7 +127,7 @@ class Agent:
             request["model"] = self.model
         return request
 
-    async def recall(self, session: Any, *, query: Any = None) -> str:
+    async def recall(self, session: Optional[Session], *, query: Optional[Query] = None) -> str:
         """读记忆。**没有记忆、或读失败，都返回空串继续这一轮。**
 
         读不到记忆的回复是「今天有点健忘」，读不到就报错的回复是「这个功能坏了」。
