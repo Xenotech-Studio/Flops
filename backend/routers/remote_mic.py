@@ -10,6 +10,9 @@ REST /api/remote_mic/*：
                                      SSE(event=accepted) 电脑清 60s 邀请定时器、chip 变已连接
     POST /invite/{invite_id}/send    手机点「发送」：SSE(event=send) 电脑把 composer 内容发出去。
                                      不改状态、连接继续；非 accepted 回 ok=False，兼一次探活
+    POST /invite/{invite_id}/navigate 手机录音页左侧手柄的一步：SSE(event=navigate, axis, delta)
+                                     x=切换上/下一个已打开对话（等同 Cmd+←/→）、y=滚动消息区。
+                                     不改状态、连接继续；手柄每走一格发一条
     POST /invite/{invite_id}/bye     手机关闭录音页：accepted→closed，SSE(event=bye) 电脑清 chip
     POST /invite/{invite_id}/disconnect  电脑断开连接：accepted→disconnected，SSE(event=bye)
                                      手机录音页就地结束（按住前轮询仍在，兜底 SSE 断线）
@@ -125,11 +128,14 @@ def mark_invite_accepted(r, rec: Dict[str, Any], *, session_id: str) -> None:
         logger.warning("[remote_mic] mark accepted failed invite=%s: %s", rec.get("invite_id"), e)
 
 
-async def _emit_connection_event(user_id: str, rec: Dict[str, Any], event: str) -> None:
-    """连接级 SSE（accepted/send/bye）：与 asr.py 的识别帧同走 remote_dictation 通道。
+async def _emit_connection_event(
+    user_id: str, rec: Dict[str, Any], event: str, **extra: Any
+) -> None:
+    """连接级 SSE（accepted/send/navigate/bye）：与 asr.py 的识别帧同走 remote_dictation 通道。
     用户级广播两端各取所需：电脑端 index.js 按 forward_device_id 过滤后派发给发起邀请的
     composer pill；手机端 ConversationContext 把 bye 按 invite_id 发到 remoteMicInviteBus
-    （电脑主动 disconnect 时录音页就地结束）。"""
+    （电脑主动 disconnect 时录音页就地结束）。
+    extra 供带参事件补字段（navigate 的 axis/delta），电脑端按需读取。"""
     emitter = app_state.remote_dictation_emitter
     if emitter is None:
         return
@@ -141,6 +147,7 @@ async def _emit_connection_event(user_id: str, rec: Dict[str, Any], event: str) 
     conversation_id = (rec.get("conversation_id") or "").strip()
     if conversation_id:
         payload["conversation_id"] = conversation_id
+    payload.update(extra)
     try:
         await emitter(user_id, payload)
     except Exception as e:
@@ -577,6 +584,46 @@ async def remote_mic_invite_send(
     if status != "accepted":
         return {"invite_id": invite_id, "status": status, "ok": False}
     await _emit_connection_event(user_id, rec, "send")
+    return {"invite_id": invite_id, "status": status, "ok": True}
+
+
+@router.post("/api/remote_mic/invite/{invite_id}/navigate")
+async def remote_mic_invite_navigate(
+    invite_id: str,
+    body: dict = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """手机把录音页左侧手柄的一步操作转成电脑上的导航动作。**纯转发，不改邀请状态**。
+
+    body: {axis: "x"|"y", delta: -1|+1}
+      axis=x  切换上一个/下一个已打开对话（等同电脑 Cmd+←/→，一次一格）
+      axis=y  滚动当前对话的消息区，上/下一屏区间（电脑侧一步 = 视口 35%）
+
+    **delta 只表方向，不表幅度**：两个轴的「一步走多远」都由电脑端定义（x 是一格对话、
+    y 是视口百分比），手机只说往哪边推。所以这里统一钳到 ±1 —— 幅度信息传过去电脑也不看。
+
+    手柄是「时间驱动匀速步进」：手机侧每走一格发一条，服务端不累积也不节流 ——
+    节奏完全由手机端定时器决定（推得越远间隔越短），服务端只当管道。
+    与 /send 同构：只对 accepted 有效，非 accepted 回 ok=False 兼一次探活。"""
+    axis = str(body.get("axis") or "x").strip().lower()
+    if axis not in ("x", "y"):
+        axis = "x"
+    try:
+        delta = int(body.get("delta") or 0)
+    except (TypeError, ValueError):
+        delta = 0
+    delta = max(-1, min(1, delta))
+    if delta == 0:
+        return {"invite_id": invite_id, "status": "accepted", "ok": False, "reason": "zero_delta"}
+
+    r = _redis()
+    rec = load_invite(r, invite_id)
+    if not rec or rec.get("user_id") != user_id:
+        return {"invite_id": invite_id, "status": "expired", "ok": False}
+    status = rec.get("status") or "expired"
+    if status != "accepted":
+        return {"invite_id": invite_id, "status": status, "ok": False}
+    await _emit_connection_event(user_id, rec, "navigate", axis=axis, delta=delta)
     return {"invite_id": invite_id, "status": status, "ok": True}
 
 
