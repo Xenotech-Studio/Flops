@@ -549,7 +549,7 @@ class Runner:
         """历史 + 工具 + 身份 → LLM 请求参数。
 
         本方法只管**装配请求**：有哪些字段、谁的优先级高、system 放在哪。system
-        的**内容**怎么组织是另一层话题，在 :meth:`compose_system`。
+        的**内容**怎么组织是另一层话题，在 :meth:`build_system_prompt`。
         Runner 从 Agent **读**（persona / recall / tools / model）再写进请求；Agent
         不知道请求长什么样。
         """
@@ -564,7 +564,7 @@ class Runner:
             # 身份最后写：要能覆盖 runtime 的默认（模型、工具集），system 放最前。
             persona = await agent.persona(self.session, query=self.query)
             memory = await agent.recall(self.session, query=self.query)
-            system = self.compose_system(persona, memory)
+            system = self.build_system_prompt(persona, memory)
             if system.strip():
                 request["messages"] = _with_system(self.messages, system)
             if agent.tools is not None:
@@ -575,7 +575,7 @@ class Runner:
         # 否则重排 messages 会把引导挤掉。
         return self.apply_reply_rescue(request)
 
-    def compose_system(self, persona: str, memory: str) -> str:
+    def build_system_prompt(self, persona: str, memory: str) -> str:
         """把身份文本组织成 system 的**内容**。覆写点。
 
         默认：人设在前、记忆在后，空段跳过，段间空一行。人设是稳定的自我描述，

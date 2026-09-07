@@ -34,13 +34,13 @@ recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/f
 见 `tests/test_kernel_active_run.py`。阻断语义（409）仍留产品（排队 vs 拒绝是策略）。
 
 
-### 身份组装（`Agent.persona` / `Runner.compose_system`）/ 多人设 `session.agent`　`[P1~P3 ✅ 2026-09-07；余 P4]`
+### 身份组装（`Agent.persona` / `Runner.build_system_prompt`）/ 多人设 `session.agent`　`[P1~P3 ✅ 2026-09-07；余 P4]`
 设计与迁移记录：`docs/IDENTITY_ASSEMBLY_DESIGN.md`。形状已定型：Agent 是纯提供者
 （`persona()` / `recall()` 两个覆写点 + tools/model 数据），Runner 从 Agent 读并经
-可覆写的 `compose_system()` 组织 system、`build_request` 装配请求 —— Agent 不吃
+可覆写的 `build_system_prompt()` 组织 system、`build_request` 装配请求 —— Agent 不吃
 request。Flops 已走通：`FlopsAgent.persona` 动态读 SOUL（SOUL 属记忆命名空间，无静态
-instructions）、`FlopsRunner.compose_system` 逐字节复现旧 prompts 拼法（golden 12/12
-md5 同干净 HEAD）。原 P5（运行时事实）收进 P3：它只是 `compose_system` 的输入。
+instructions）、`FlopsRunner.build_system_prompt` 逐字节复现旧 prompts 拼法（golden 12/12
+md5 同干净 HEAD）。原 P5（运行时事实）收进 P3：它只是 `build_system_prompt` 的输入。
 **余 P4**：bound_agent 解析结果挂 `session.agent`（现从 session.meta 自取，功能等价）。
 
 

@@ -181,7 +181,7 @@ run.done / run.status             # 终态
 它是**纯提供者**：对外只有两个文本方法 `persona(session, query)`（默认返回静态
 `instructions`）与 `recall(session, query)`（经 Memory seam，失败降级为空串），外加
 tools / model 两项数据。怎么把这些放进 LLM 请求是 Runner 的事：`Runner.build_request`
-从 Agent 读、`Runner.compose_system(persona, memory)` 组织 system 的内容（覆写点，默认
+从 Agent 读、`Runner.build_system_prompt(persona, memory)` 组织 system 的内容（覆写点，默认
 人设在前记忆在后）。Agent 不知道请求长什么样 —— 请求是 wire 层的形状，身份不是
 （设计记录见 `IDENTITY_ASSEMBLY_DESIGN.md`）。
 
@@ -374,7 +374,7 @@ patch_meta(session_id, fields)           元数据局部更新
   `Runtime.recover(resume, on_gave_up)`（枚举待恢复 run / 孤儿清理 / mark_resuming
   断路器熔断毒丸 run / 后台调度宿主 resume 钩子）。
 - **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）作为纯提供者，`Agent.persona` /
-  `Agent.recall` 给文本，`Runner.compose_system` 组织进 system；记忆经
+  `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
 - **会话操作**：`Session` 按消息 id 或用户回合序号寻址（`truncate_after` /
   `rewind_to_user_turn`），越界明确报错、丢用户产出须 `consent`；第一条用户发言

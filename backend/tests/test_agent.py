@@ -2,7 +2,7 @@
 
 两条主线：
 1. **身份进请求的方向与顺序**：Runner 从 Agent *读*（persona / recall / tools / model），
-   经可覆写的 ``Runner.compose_system`` 组织成 system（人设在前、记忆在后、只有一条）；
+   经可覆写的 ``Runner.build_system_prompt`` 组织成 system（人设在前、记忆在后、只有一条）；
    Agent 不知道请求长什么样。
 2. **记忆的失败方向**（读不到就少记得一点，绝不把一次正常回复变成报错）。
 """
@@ -127,16 +127,16 @@ def test_persona_is_an_override_point_on_agent():
     print("test_persona_is_an_override_point_on_agent OK")
 
 
-def test_compose_system_is_an_override_point_on_runner():
+def test_build_system_prompt_is_an_override_point_on_runner():
     """「system 怎么组织」与「请求怎么装配」不是一层：产品加自己的段 / 改分隔，
-    覆写 compose_system，build_request 不用碰。"""
+    覆写 build_system_prompt，build_request 不用碰。"""
     class BracketRunner(Runner):
-        def compose_system(self, persona, memory):
+        def build_system_prompt(self, persona, memory):
             return f"[{persona}|{memory}|平台规则]"
 
     r = compose(Agent(instructions="P", memory=FakeMemory("M")), runner_cls=BracketRunner)
     assert system_of(r) == "[P|M|平台规则]"
-    print("test_compose_system_is_an_override_point_on_runner OK")
+    print("test_build_system_prompt_is_an_override_point_on_runner OK")
 
 
 # ── 工具集：None 与空列表是两件事 ───────────────────────────────────────────
