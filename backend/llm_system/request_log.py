@@ -1,5 +1,9 @@
 """LLM 请求落盘日志（debug）。原 server.py debug-log 簇，Run 统一第 8 步随
-build_request 迁移搬家。开关只读 config.py（与历史行为一致，不读环境变量）。
+build_request 迁移搬家。
+
+站点级开关 FLOPS_DEBUG_LLM_LOGS 只读 config.py，且只对非聊天的遗留调用点生效；
+主对话（chat_stream）的落盘由**逐对话**开关决定（会话 meta.llm_request_log，调用方传
+force=True），因为那里的 messages 对加密对话已是明文，站点级全量落盘 = 明文上盘。
 """
 from __future__ import annotations
 

@@ -2425,25 +2425,29 @@ class FlopsRunner(Runner):
         _rescue_drop_tools = bool(self.reply_rescue and self.reply_rescue.get("drop_tools"))
         _tools_for_request = [] if _rescue_drop_tools else available_tools
 
-        write_llm_request_log(
-            tag=f"chat_{request_id}_step{step + 1}_stream",
-            payload={
-                "kind": "chat_stream",
-                "request_id": request_id,
-                "conversation_id": conversation_id,
-                "user_id": user_id,
-                "step": step + 1,
-                "model": model_for_user,
-                "messages": call_messages,
-                "tools": _tools_for_request,
-                "stream": True,
-                "context_cache": {
-                    "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
-                    "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
-                    "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
+        # LLM 请求原文落盘：**逐对话开关**（会话 meta.llm_request_log 为 True 才写），不受站点级
+        # 开关控制。此处的 messages 对加密对话已是明文，站点级全量落盘等于把明文写上磁盘
+        # （2026-09-07 发现并清理 33GB）。开关暂存会话 meta，后续移入加密内容内以防改写 Redis 绕过。
+        if self.session.meta.get("llm_request_log") is True:
+            write_llm_request_log(
+                tag=f"chat_{request_id}_step{step + 1}_stream",
+                payload={
+                    "kind": "chat_stream",
+                    "request_id": request_id,
+                    "conversation_id": conversation_id,
+                    "user_id": user_id,
+                    "step": step + 1,
+                    "model": model_for_user,
+                    "messages": call_messages,
+                    "tools": _tools_for_request,
+                    "stream": True,
+                    "context_cache": {
+                        "dashscope_explicit_attempted": dashscope_explicit_cache_attempted,
+                        "note": "若为 true，表示已在 messages 中注入百炼显式 cache_control；"
+                        "是否命中见同一步的 *_stream_usage 日志中的 cached_tokens。",
+                    },
                 },
-            },
-        )
+            )
         _lm_model, _lm_kw = get_litellm_model_and_kwargs(model_for_user)
         _stream_kw = dict(_lm_kw)
         _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
