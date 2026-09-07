@@ -856,6 +856,14 @@ html[data-theme='dark'] .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll-
   scrollbar-width: none;
 }
 
+/* cocoder：tab 容器按内容自适应宽（照 Desktop 的 width:fit-content），不走 cowriter 的公式宽。
+   公式宽 = catalog + N×preferred(150)，但 cocoder 单个文件 tab 会按真实内容收窄（如截断的
+   config_samp… 只约 136px），比预留的 150 窄，多出的十几像素会露出容器灰底。fit-content 让
+   容器精确吸附实际内容宽，配合已有 max-width:100% + overflow-x:auto，溢出时照常横向滚动。 */
+.left-pane-cocoder .cowriter-doc-tabs-scroll {
+  width: fit-content;
+}
+
 /* 未横向溢出：双轴 visible，否则 overflow-y:hidden 会把选中 tab 的 box-shadow 上下裁光 */
 .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing) {
   overflow: visible;
