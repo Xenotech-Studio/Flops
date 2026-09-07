@@ -99,6 +99,7 @@ import LocalFilePreviewModal from '../flops-chat-ui/ToolBlock/LocalFilePreviewMo
 import { getAccessToken } from '../userSystem/app/utils.js';
 // Cocoder 代码工作区（Web W2）：组件/工具都来自 cocoder-ui-core submodule（传输走 session HTTP）。
 import CocoderPane from '../cocoder-ui-core/components/CocoderPane.jsx';
+import CocoderFileTree from '../cocoder-ui-core/components/CocoderFileTree.jsx';
 import CocoderAddRootModal from '../cocoder-ui-core/components/CocoderAddRootModal.jsx';
 import { rootIdFor, parseRootId, rootFromId, pathBasename } from '../cocoder-ui-core/lib/cocoderFs.js';
 import { isGitTabKey, parseGitTabKey, gitTabKeyFor } from '../cocoder-ui-core/lib/cocoderGitTab.js';
@@ -8514,6 +8515,44 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 />
               </div>
             ) : null}
+            {/* Cocoder wide-tree 外置文件目录列（头部含模式切换器）+ 拖拽条，几何与 cowriter/coplanner 外置树一致。
+                空间足够（cowriterWideTreeActive）时常驻在外，CocoderPane 内联抽屉由 hideModeSwitcher 关闭。 */}
+            {cocoderVisible && cowriterWideTreeActive ? (
+              <div className="cowriter-external-tree-wrap" aria-label="外置代码目录">
+                <CocoderFileTree
+                  roots={cocoderRoots}
+                  session={cocoderSession}
+                  sessionId={conversationId}
+                  deviceLabels={cocoderDeviceLabels}
+                  offlineDeviceIds={cocoderOfflineDeviceIds}
+                  onRetryDevice={refreshCocoderDevices}
+                  activeFile={cocoderActiveFile}
+                  expandedKeys={cocoderExpandedKeys}
+                  onExpandedChange={handleCocoderExpandedChange}
+                  onOpenFile={openCocoderFile}
+                  onRemoveRoot={removeCocoderRoot}
+                  safeMode={cocoderSafeMode}
+                  onToggleSafeMode={toggleCocoderSafeMode}
+                  onOpenTerminal={openCocoderTerminal}
+                  onOpenGitGraph={openCocoderGitGraph}
+                  headerSlot={
+                    <SidebarModeSwitcher
+                      mode={chatLayoutMode}
+                      onSelectMode={switchLeftPaneMode}
+                      activeModes={activeLeftPaneModes}
+                    />
+                  }
+                />
+                <div
+                  className="cowriter-external-tree-resize-handle"
+                  onMouseDown={onCowriterExternalTreeResizeStart}
+                  title="拖拽调整目录宽度"
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-valuenow={cowriterExternalTreeWidth}
+                />
+              </div>
+            ) : null}
             {cowriterVisible ? (
               <div
                 className={`cowriter-doc-pane-shell${
@@ -8619,13 +8658,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 data-cowriter-doc-kind="flowbase"
                 style={{ width: `${cowriterPaneEffectiveWidthPx}px` }}
               >
-                {/* Web 无外置 wide-tree（宿主未渲染），强制 inline 抽屉模式并注入树开关按钮，
-                    否则文件树困在无开关的关闭抽屉里、永远打不开（W2 实测点确认无反应根因）。 */}
+                {/* 空间足够（cowriterWideTreeActive）时树移到外置目录列（上方宿主渲染），此处隐藏内联 combo；
+                    空间不足时 hideModeSwitcher=false 回落内联抽屉模式并注入树开关按钮（否则文件树困在无开关的
+                    关闭抽屉里永远打不开，W2 实测点确认无反应根因）。 */}
                 <CocoderPane
                   layoutMode={chatLayoutMode}
                   onSelectLayoutMode={switchLeftPaneMode}
                   onClosePane={closeCocoderMode}
-                  hideModeSwitcher={false}
+                  hideModeSwitcher={cowriterWideTreeActive}
                   LeadControls={CocoderTreeLeadControls}
                   activeLayoutModes={activeLeftPaneModes}
                   session={cocoderSession}
