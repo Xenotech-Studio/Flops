@@ -97,8 +97,12 @@ class FlopsMemory:
 
 
 class FlopsAgent(Agent):
-    """Flops 的身份。人设不是静态 instructions：SOUL 与 MEMORY 同存
-    `agent:{uid}:{aid}` 命名空间，按会话绑定 agent 每步动态读。"""
+    """Flops 的身份。进程级一个实例（server.py 装配时挂 ``runtime.agent``）。
+
+    人设不是静态 instructions：SOUL 与 MEMORY 同存 `agent:{uid}:{aid}` 命名空间，按会话
+    绑定的 agent 每步动态读（:meth:`persona`）；记忆经 :class:`FlopsMemory`；组织进 system
+    由 ``FlopsRunner.build_system_prompt`` 负责。绑定 agent 的身份两者都从 session.meta
+    自取（挂 ``session.agent`` 是下一步）。"""
 
     async def persona(
         self, session: Optional[Session], *, query: Optional[Query] = None,
@@ -118,12 +122,4 @@ class FlopsAgent(Agent):
         return format_user_soul_system_section(soul) + _SOUL_DEFER_IDENTITY_LEAD
 
 
-def flops_identity() -> FlopsAgent:
-    """进程级 Agent 实例（server.py 装配时挂 ``runtime.agent``）。人设经
-    :meth:`FlopsAgent.persona`、记忆经 :class:`FlopsMemory`，组织进 system 由
-    ``FlopsRunner.build_system_prompt`` 负责。per-conversation 的绑定 agent 身份两者都从
-    session.meta 自取（挂 ``session.agent`` 是下一步）。"""
-    return FlopsAgent(memory=FlopsMemory())
-
-
-__all__ = ["FlopsAgent", "FlopsMemory", "flops_identity"]
+__all__ = ["FlopsAgent", "FlopsMemory"]

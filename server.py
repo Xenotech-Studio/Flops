@@ -80,7 +80,7 @@ from flops_agent.engine.runtime import Runtime as _KernelRuntime
 from flops_agent.engine.runner import Runner as _KernelRunner
 from flops_agent.engine.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
-from conversation_system.flops_memory import flops_identity as _flops_identity
+from conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
 from flops_agent.entities.session import MessageNotFound, TruncationNeedsConsent
 from conversation_system.session_ops import (
     append_user_message,
@@ -9360,7 +9360,7 @@ runtime = _KernelRuntime(
 )
 # 进程级 Agent 身份：人设经 FlopsAgent.persona（SOUL 动态读）、记忆经 FlopsMemory，
 # 由 FlopsRunner.build_system_prompt 组织进 system（内核 Runner 从 Agent 读的形状）。
-runtime.agent = _flops_identity()
+runtime.agent = _FlopsAgent(memory=_FlopsMemory())
 
 
 def _chat_v2_run_is_live(run_id: Any) -> bool:
