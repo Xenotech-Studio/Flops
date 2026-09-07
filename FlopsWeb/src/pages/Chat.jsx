@@ -720,6 +720,21 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
  * mode/onSelectMode/activeModes 由 CocoderPane 透传（= Web 的 chatLayoutMode / switchLeftPaneMode /
  * activeLeftPaneModes）。
  */
+/**
+ * 左区 pane 宽度桶判定（照 Desktop isFlowbaseWidthKind）：flowbase(宽版桶 cowriterFlowbasePaneWidth)
+ * vs 普通(窄桶 cowriterPaneWidth)。render 侧(leftPaneDocKind)与拖拽侧(onCowriterPaneResizeStart 的 fb)
+ * **必须共用本函数**——否则改的桶和显示的桶不一致，分隔条怎么拖都不动。
+ *   · coplanner → 宽
+ *   · cowriter → 仅 flowbase 文档宽
+ *   · cocoder → **git tab 宽、普通文件树/文件窄**（内容自适应）
+ */
+function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab }) {
+  if (chatLayoutMode === 'coplanner') return true;
+  if (chatLayoutMode === 'cowriter') return cowriterDocKind === 'flowbase';
+  if (chatLayoutMode === 'cocoder') return !!cocoderActiveGitTab;
+  return false;
+}
+
 function CocoderTreeLeadControls({
   mode,
   onSelectMode,
@@ -1505,6 +1520,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   cocoderTermKeysRef.current = cocoderTermKeys;
   cocoderActiveTermKeyRef.current = cocoderActiveTermKey;
   cocoderTermNamesRef.current = cocoderTermNames;
+  // 当前激活的 git tab { deviceId, path } | null（W6）：active tab 是 git key 时派生，驱动 CocoderPane git 视图
+  // + pane 宽度桶判定（git→宽/file→窄）。声明须在 onCowriterPaneResizeStart(其 deps 引用它)之前，避免渲染期 TDZ。
+  const cocoderActiveGitTab = useMemo(
+    () => (cocoderActiveFileKey && isGitTabKey(cocoderActiveFileKey) ? parseGitTabKey(cocoderActiveFileKey) : null),
+    [cocoderActiveFileKey],
+  );
   const [cowriterChromeTextPreset, setCowriterChromeTextPreset] = useState(() => readCowriterChromeTextPreset());
   const [cowriterPaneWidth, setCowriterPaneWidth] = useState(() => {
     const preset = readCowriterChromeTextPreset();
@@ -1837,17 +1858,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const onCowriterPaneResizeStart = useCallback((e) => {
     e.preventDefault();
     e.stopPropagation();
-    // 拖拽目标定格：coplanner / cowriter-flowbase 文档走 flowbase 宽版桶，其余走普通文档窄桶。
-    const fb =
-      chatLayoutMode === 'coplanner' ||
-      (chatLayoutMode === 'cowriter' && cowriterDocKind === 'flowbase');
+    // 拖拽目标定桶与渲染侧(leftPaneDocKind)共用 isFlowbaseWidthKind，避免改的桶≠显示的桶导致拖不动。
+    // cocoder：git tab 走 flowbase 宽桶、普通文件走窄桶（内容自适应，对齐 Desktop）。
+    const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab });
     cowriterResizeTargetIsFlowbaseRef.current = fb;
     cowriterPaneResizeStartX.current = e.clientX;
     cowriterPaneResizeStartWidth.current = fb
       ? cowriterFlowbasePaneWidthRef.current
       : cowriterPaneWidthRef.current;
     setCowriterPaneResizing(true);
-  }, [chatLayoutMode, cowriterDocKind]);
+  }, [chatLayoutMode, cowriterDocKind, cocoderActiveGitTab]);
 
   const onCowriterChatContentResizeStart = useCallback((e) => {
     e.preventDefault();
@@ -2421,11 +2441,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   cocoderRootsRef.current = cocoderRoots;
   const cocoderActiveFile = useMemo(
     () => (cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) ? parseRootId(cocoderActiveFileKey) : null),
-    [cocoderActiveFileKey],
-  );
-  // 当前激活的 git tab { deviceId, path } | null（W6）：active tab 是 git key 时派生，驱动 CocoderPane 的 git 视图。
-  const cocoderActiveGitTab = useMemo(
-    () => (cocoderActiveFileKey && isGitTabKey(cocoderActiveFileKey) ? parseGitTabKey(cocoderActiveFileKey) : null),
     [cocoderActiveFileKey],
   );
   const cocoderOpenFiles = useMemo(
@@ -3355,7 +3370,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cocoderVisible = chatLayoutMode === 'cocoder' && Boolean(token);
   // 左区（cowriter | coplanner | cocoder）是否可见 + 当前内容类型（coplanner/cocoder 走 flowbase 宽版桶）。
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
-  const leftPaneDocKind = coplannerVisible || cocoderVisible ? 'flowbase' : cowriterDocKind;
+  // 宽度桶 kind：与拖拽侧共用 isFlowbaseWidthKind。cocoder git tab→flowbase 宽、普通文件→document 窄（自适应）。
+  const leftPaneDocKind = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab })
+    ? 'flowbase'
+    : chatLayoutMode === 'cocoder'
+      ? 'document'
+      : cowriterDocKind;
 
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneVisible) return cowriterPaneWidth;
