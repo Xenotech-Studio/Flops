@@ -13,13 +13,13 @@ Agent                                  纯提供者：只给「关于自己的�
   tools / model                        数据；Runner 读
 
 Runner.build_request                   唯一造请求的地方（装配：字段、优先级、system 放哪）
-  persona = await agent.persona(...)
-  memory  = await agent.recall(...)
-  system  = self.build_system_prompt(persona, memory)
+  agent_soul   = await agent.persona(...)
+  agent_memory = await agent.recall(...)
+  system  = self.build_system_prompt(agent_soul, agent_memory)
   messages = _with_system(history, system)      # 新列表；已有 system 合并到它前面，绝不改历史
   tools / model：agent 非 None 时覆盖 runtime 默认；reply_rescue 最后一道
 
-Runner.build_system_prompt(persona, memory) -> str   覆写点：system 的**内容怎么组织**
+Runner.build_system_prompt(agent_soul, agent_memory) -> str   覆写点：system 的**内容怎么组织**
   默认：人设在前、记忆在后、空段跳过、段间空一行
 ```
 

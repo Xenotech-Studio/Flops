@@ -131,8 +131,8 @@ def test_build_system_prompt_is_an_override_point_on_runner():
     """「system 怎么组织」与「请求怎么装配」不是一层：产品加自己的段 / 改分隔，
     覆写 build_system_prompt，build_request 不用碰。"""
     class BracketRunner(Runner):
-        def build_system_prompt(self, persona, memory):
-            return f"[{persona}|{memory}|平台规则]"
+        def build_system_prompt(self, agent_soul, agent_memory):
+            return f"[{agent_soul}|{agent_memory}|平台规则]"
 
     r = compose(Agent(instructions="P", memory=FakeMemory("M")), runner_cls=BracketRunner)
     assert system_of(r) == "[P|M|平台规则]"

@@ -562,9 +562,9 @@ class Runner:
         agent = self.agent
         if agent is not None:
             # 身份最后写：要能覆盖 runtime 的默认（模型、工具集），system 放最前。
-            persona = await agent.persona(self.session, query=self.query)
-            memory = await agent.recall(self.session, query=self.query)
-            system = self.build_system_prompt(persona, memory)
+            agent_soul = await agent.persona(self.session, query=self.query)
+            agent_memory = await agent.recall(self.session, query=self.query)
+            system = self.build_system_prompt(agent_soul, agent_memory)
             if system.strip():
                 request["messages"] = _with_system(self.messages, system)
             if agent.tools is not None:
@@ -575,17 +575,28 @@ class Runner:
         # 否则重排 messages 会把引导挤掉。
         return self.apply_reply_rescue(request)
 
-    def build_system_prompt(self, persona: str, memory: str) -> str:
+    def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
         """把身份文本组织成 system 的**内容**。覆写点。
 
-        默认：人设在前、记忆在后，空段跳过，段间空一行。人设是稳定的自我描述，
-        记忆是随时间变的事实；倒过来的话，后写的人设会显得像是在纠正刚读到的记忆。
-
-        产品要加自己的段（平台规则、工具简报、每步变的运行时事实）或改分隔方式，
-        覆写本方法。这是「system 怎么组织」的话题，与 :meth:`build_request` 的
-        「请求怎么装配」不是一层，所以单独成方法。
+        「system 怎么组织」与 :meth:`build_request` 的「请求怎么装配」不是一层，
+        所以单独成方法。各段先进列表，结尾统一连接；子类可增段、删段、换连接符。
         """
-        return "\n\n".join(b.strip() for b in (persona, memory) if b.strip())
+        sections: List[str] = []
+
+        # 人设：来自 Agent.persona（默认 = instructions），如「你是一个严谨的助手…」。
+        # 人设随会话变的产品覆写 Agent.persona()，不是改这里。空串跳过。
+        if agent_soul.strip():
+            sections.append(agent_soul.strip())
+
+        # 记忆：来自 Agent.recall（Memory seam），如「用户叫小明，偏好 Python…」。
+        # 放人设之后 —— 倒过来的话，后写的人设像在纠正刚读到的记忆。读失败已降级为空串。
+        if agent_memory.strip():
+            sections.append(agent_memory.strip())
+
+        # 产品常加的段（覆写本方法，在合适位置 append 即可）：平台规则（静态常量）、
+        # 工具简报（由 self._schemas 派生）、运行时事实（日期/设备/开着的包，每步变，
+        # 一般放最后）。连接符也在这里改；改完同步 golden 之类的字节锁测试。
+        return "\n\n".join(sections)
 
     async def on_chunk(self, chunk: Any) -> None:
         """原始 chunk。usage / finish_reason / 供应商私有字段只在这里可见 ——

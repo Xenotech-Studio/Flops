@@ -1364,7 +1364,7 @@ class FlopsRunner(Runner):
         _agent = self.agent
         if not isinstance(_agent, FlopsAgent):             # 兜底（生产装配恒挂 FlopsAgent）
             _agent = FlopsAgent(memory=FlopsMemory())
-        _persona = await _agent.persona(self.session, query=self.query, agent_id=_baid)
+        _agent_soul = await _agent.persona(self.session, query=self.query, agent_id=_baid)
         _mem = _agent.memory
         if isinstance(_mem, FlopsMemory):
             _mem_sec = await _mem.recall(
@@ -1377,7 +1377,7 @@ class FlopsRunner(Runner):
         self._platform_tail = build_chat_system_platform_tail(
             _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
         )
-        _sys_content = self.build_system_prompt(_persona, _mem_sec)
+        _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
         if _SYSTEM_TAP is not None:
             _SYSTEM_TAP(_sys_content)
         self.msgs_before_context_cache = (
@@ -1385,12 +1385,31 @@ class FlopsRunner(Runner):
             + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
         )
 
-    def build_system_prompt(self, persona: str, memory: str) -> str:
-        """system 组织（内核 Runner.build_system_prompt 覆写）：人设(SOUL+衔接) + 记忆段 +
-        平台尾。段间**无**分隔、不 strip —— 逐字节复现迁移前
-        prompts.build_chat_system_prompt_content（golden system 锁）。内核默认的
-        "空一行分隔"是给第三方的约定，Flops 以自己的字节为准（决策①）。"""
-        return persona + memory + self._platform_tail
+    def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
+        """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）。
+
+        三段直接相连：连接符为空、不 strip —— 逐字节复现迁移前
+        prompts.build_chat_system_prompt_content，golden 的 *.system.txt 锁着。
+        与内核默认版约定相反：内核拿的是 strip 过的干净文本、由连接符补 "\n\n"；
+        这里每段**自带**首尾换行（SOUL 段与衔接句均以 \n\n 结尾、平台尾以标题行开头），
+        连接符必须为空 —— 再加分隔就是四个换行，golden 立刻漂移（决策①：产品字节为准）。
+        """
+        sections: List[str] = []
+
+        # 人设：FlopsAgent.persona 给的【用户 SOUL】段 + 身份衔接句。SOUL 按会话绑定
+        # agent 从 agent:{uid}:{aid} 动态读（与记忆同库）；用户没写 SOUL 时是默认人设。
+        sections.append(agent_soul)
+
+        # 记忆：FlopsMemory.recall 给的记忆段 = 长期 MEMORY + 近期 MEMORY_RECENT，已与
+        # 平台尾去重（reference_text）。没记忆时为空串；加密 agent 缺 K_agent 时是降级文案。
+        sections.append(agent_memory)
+
+        # 平台尾：_prepare_step 每步算好放 self._platform_tail（prompts.build_chat_system_platform_tail）
+        # = 平台身份与规则（含术语）+ 工具包目录 + 执行端技能块 + 运行时上下文（日期/设备/
+        # 开着的包）+ 激活技能 + 回复风格。改这些去 prompts.py，别在这里拼。
+        sections.append(self._platform_tail)
+
+        return "".join(sections)
 
     async def prepare_dispatch(self, tool_calls):
         """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline
