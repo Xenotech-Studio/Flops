@@ -24,11 +24,11 @@
 
 - 每次用户发起一轮生成（发送消息或 regenerate），服务端创建一个 **`run_id`**（UUID hex）。
 - **`buffer`**、**worker**、订阅队列均 **按 `(user_id, conversation_id, run_id)` 绑定**，不同对话、不同轮次互不干扰。
-- 内存中维护 `_ChatV2Run`：`buffer`（`List[str]`，每条为一段完整 SSE 帧，通常为 `data: {...}\n\n`）、`subscribers`（`asyncio.Queue` 集合）、`done` 标志等。
+- run 把手为 `KernelChatV2Run`（`backend/conversation_system/kernel_chatv2.py`，`server.py` 内别名 `_ChatV2Run`）：`subscribers`（`asyncio.Queue` 集合）、`done` 标志等在进程内；**buffer 持久化在 Redis**——`chatv2:run:{run_id}:buffer`（List，每条为一段完整 SSE 帧，通常为 `data: {...}\n\n`）与 `chatv2:run:{run_id}:meta`（Hash），由 `ChatV2RunStore`（`backend/conversation_system/chatv2_state_impl.py`）负责落盘。
 
 ### Worker
 
-- **`POST .../chat_v2`** 且带有效 `message` 或 `regenerate` 时：复用与 v1 相同的 `generate_response()` 异步生成器逻辑，但 **不向当前 Response 直接 `yield`**，而是把每个 chunk **`append` 到对应 run 的 buffer**，并 **推送到所有已挂上的 subscriber 队列**。
+- **`POST .../chat_v2`** 且带有效 `message` 或 `regenerate` 时：复用与 v1 相同的 `generate_response()` 异步生成器逻辑，但 **不向当前 Response 直接 `yield`**，而是把每个 chunk 经合并后 **append 到 run 的 Redis buffer**（进程内 log 同步保留，供本机订阅者低延迟读取），并 **推送到所有已挂上的 subscriber 队列**。
 - Worker 在 **finally** 中：`done=True`、通知订阅者结束，并 **清除 Redis** 中该会话的「进行中」字段（见下文）。
 
 ### 订阅与回放
@@ -80,7 +80,7 @@
 
 **写入**：worker 启动前写入。  
 **清除**：worker **正常/异常结束**时在 finally 里按 `run_id` 匹配后删除。  
-**GET `/api/conversations/{id}` 时**：若 `run_id` 在进程内不存在或 run 已结束，会 **整理（sanitize）** 并写回 Redis，避免进程重启后前端永远认为「仍在生成」。
+**GET `/api/conversations/{id}` 时**：若 `run_id` 指向的 run 已结束、或在进程内与 Redis store 中均不存在，会 **整理（sanitize）** 并写回 Redis，避免进程重启后前端永远认为「仍在生成」。
 
 **subscribe_only** 若返回 404 且 Redis 里仍是该 `run_id`，服务端可顺带清除上述字段（与 sanitize 目的一致）。
 
@@ -102,14 +102,14 @@
 - **`GET /api/conversations`**：列表项可选字段 **`chat_v2_running`**、**`chat_v2_unread`**（bool）。前者表示是否仍有进行中的 v2 run；后者表示 **本轮 v2 已结束** 但 **任意客户端尚未通过 `GET /api/conversations/{id}` 打开过该会话**（侧栏用对勾代替原 loading 位）。旧客户端可忽略。
 - **Redis**：会话对象上的 **`chat_v2_unread`** 在 v2 worker **`finally`** 与清除 `active_chat_v2_run_id` 时一并写入 `true`；**`GET /api/conversations/{id}`** 进入时若存在则 **移除并写回**，并 SSE 通知 **`conversation_unread`: false**。新开一轮 v2（写入新 `active_chat_v2_run_id`）时会 **去掉** 该标记并在曾有过 unread 时推送 **`unread`: false**。
 - **`GET /api/conversations/inbox/stream`**：首帧 **`type: "inbox_snapshot"`** 含 **`running`** 与 **`unread`**（各为 `conversation_id -> true` 的映射，通常仅有进行中的会话出现在 `running`、仅有未打开过的会话出现在 `unread`）；之后有 **`conversation_run`**、**`conversation_unread`** 事件（均含 **`conversation_id`**；后者另有 **`unread`** bool）。认证与传输方式同前。
-- **进程内广播**：与 v2 run buffer 相同；多 API 副本时各副本只推送连到本机的侧栏客户端，**权威状态仍以 Redis + 列表字段为准**。
+- **进程内广播**：inbox 事件的订阅者登记表（`_inbox_sse_subscribers`）在 API 进程内存中；多 API 副本时各副本只推送连到本机的侧栏客户端，跨副本转发（如 Redis pub/sub）**未实现**。**权威状态仍以 Redis + 列表字段为准**，客户端刷新列表即收敛。
 
 ---
 
 ## 限制与注意
 
-1. **Buffer 在 API 进程内存中**：单机、单进程（或单 worker）内可完整恢复；**API 进程重启** 后 buffer 丢失，sanitize 会清掉「进行中」标记；用户只能看到 **已持久化到 Redis 的 messages**，**无法**再接上同一 run 的流。
-2. 若要 **跨重启、多副本** 一致恢复，需将 buffer 或事件日志外置（如 Redis Stream / List）——当前未实现。
+1. **Worker 在 API 进程内**：buffer/meta 已持久化到 Redis（见上），进程重启后旧 `run_id` 可经 `KernelChatV2Run.from_redis` **只读重建**，完整回放已落盘 chunk（近完成 run 有约 30 分钟回放窗口）；但生成中的 worker 是进程内 asyncio Task，**重启不续跑**（meta 标记 `interrupted_by_reload`），客户端只能拿到重启前已持久化的部分。进行中 run 的 **实时订阅** 同样只在持有该 run 的副本上可用。
+2. **多副本实时推送未打通**：inbox 侧栏广播是进程内的（见上节），跨副本转发需引入 Redis pub/sub 等机制——当前未实现。权威状态以 Redis + 列表字段为准，客户端刷新列表即收敛。
 3. **事件顺序**：客户端应按收到顺序处理；`replay_from` 必须与服务端 buffer 下标一致，否则可能重复或跳过 chunk。
 4. **事件循环与全站并发**：v2 的 worker 仍是 **同一进程内的 asyncio Task**，与其它请求 **共享一个事件循环**。主对话路径已优先使用 **`litellm.acompletion` + `async for`** 等进行异步 I/O；若在业务代码中引入 **长时间同步阻塞**（同步 LLM、同步 Redis、重 CPU），仍可能导致同 worker 上其它请求迟滞。总览见 [WEB-CONCURRENCY.md](./WEB-CONCURRENCY.md)。
 
@@ -117,5 +117,5 @@
 
 ## 相关文件（实现参考）
 
-- 服务端：`server.py`（`_ChatV2Run`、`chat_v2` 分支、`generate_response`、Redis 字段、sanitize）
+- 服务端：`server.py`（`chat_v2` 分支、`generate_response`、Redis 字段、sanitize；`_ChatV2Run` 为 `backend/conversation_system/kernel_chatv2.KernelChatV2Run` 的别名）、`backend/conversation_system/chatv2_state_impl.py`（Redis run 状态：meta / buffer / active-set）
 - Web 前端：`FlopsWeb/src/pages/Chat.jsx`（`chat_v2`、重连、`subscribe_only`、刷新恢复与消息截断）
