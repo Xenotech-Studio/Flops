@@ -4533,9 +4533,7 @@ def _subagent_cli_task_finished_push(
 # ============================================================================
 # PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
 from conversation_system.interrupt_helpers import (
-    pending_user_interaction_key as _get_pending_user_interaction_key,
     get_pending_user_interaction as _get_pending_user_interaction,
-    clear_pending_user_interaction as _clear_pending_user_interaction,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
     conv_title_plain_cache_key as _conv_title_plain_cache_key,
@@ -4599,9 +4597,8 @@ def _get_live_pending_user_interaction(
         # 读不动底层记录时别误清——当作仍 live，下次再判。
         return marker
     if not still_pending:
-        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除（内核 meta 字段 + 过渡期旧 key 双清）。
+        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除（内核 meta 字段）。
         runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="stale")
-        _clear_pending_user_interaction(user_id, conversation_id)
         return None
     # 底层仍 pending，但**挂起之后对话又产生了新消息**（用户没回应这条确认、直接继续对话/发新指令）
     # → 视同用户已放弃这条待确认，不该再永久挡住后台任务自动触发([_maybe_spawn_background_run_for_task])。
@@ -4621,7 +4618,6 @@ def _get_live_pending_user_interaction(
                     live, baseline, conversation_id,
                 )
                 runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="abandoned")
-                _clear_pending_user_interaction(user_id, conversation_id)
                 return None
     except Exception:
         # 判定失败别误清——保持原挂起语义，下次再判。
@@ -14898,10 +14894,6 @@ async def chat_stream(
                     runtime.clear_session_suspended(
                         conversation_id, owner_id=user_id, reason="superseded_by_new_message"
                     )
-                except Exception:
-                    pass
-                try:
-                    _clear_pending_user_interaction(user_id, conversation_id)
                 except Exception:
                     pass
                 logging.getLogger(__name__).info(

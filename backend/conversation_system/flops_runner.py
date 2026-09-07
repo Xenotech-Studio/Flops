@@ -151,7 +151,6 @@ from conversation_system.compress import (
 from conversation_system.run_hooks import RunLifecycleHooks
 from conversation_system.interrupt_helpers import (
     apply_resume_user_interaction,
-    clear_pending_user_interaction as _clear_pending_user_interaction,
     get_pending_user_interaction as _get_pending_user_interaction,
 )
 from conversation_system.run_finalize import prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save
@@ -2057,14 +2056,13 @@ class FlopsRunner(Runner):
 
     def _clear_suspended_marker(self, user_id: str, conversation_id: str) -> None:
         """续起重入撤挂起标：内核 meta 字段（run_id 空 = 无条件清，越过「挂起 run
-        在 store 里算活」的守卫）+ 过渡期旧独立 key 双清。"""
+        在 store 里算活」的守卫）。"""
         try:
             self.runtime.clear_session_suspended(
                 conversation_id, owner_id=user_id, reason="resumed"
             )
         except Exception:
             pass
-        _clear_pending_user_interaction(user_id, conversation_id)
 
     # ── 请求装配 ─────────────────────────────────────────────────────────────
 
