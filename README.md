@@ -24,6 +24,28 @@ uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
 - **API Key**：`cp config_sample.py config.py`，在 `config.py` 里填 OpenRouter API Key；或环境变量 `LITELLM_OPENROUTER_API_KEY`。
 - **Redis**：`localhost:6379`。db=7 用户与对话，db=21 业务数据。`config.py` 已加入 `.gitignore`。
+
+### 类型检查（flops_agent 内核）
+
+`backend/flops_agent/` 内核在 pyright strict 模式下是 0 错误，靠一道 pre-commit 钩子守着，防止以后的改动悄悄带回没标类型的参数、裸泛型这些问题。范围只锁定 `flops_agent/`，仓库其余目录不受影响、也不会被这道检查拖慢。
+
+**首次 clone 后启用（每个 clone 各装一次，不会自动跟着 clone/pull 传播）：**
+
+```bash
+npm install                              # 把 pyright 固定版本拉进 node_modules（只需一次）
+git config core.hooksPath scripts/git-hooks   # 让这份 clone 使用仓库里的钩子脚本
+```
+
+装好之后，凡是本次提交碰了 `backend/flops_agent/` 下的文件，`git commit` 会自动跑一遍 `scripts/check_flops_agent_types.sh`，不通过就拦截提交。改别处的提交不受影响。手动跑同一个检查：
+
+```bash
+./scripts/check_flops_agent_types.sh
+```
+
+GitHub Actions（`.github/workflows/flops-agent-types.yml`）跑的是同一份脚本，本地钩子和 PR 检查逻辑永远同步——改检查规则只改 `scripts/check_flops_agent_types.sh` 一处。
+
+紧急情况可以 `git commit --no-verify` 跳过本地钩子，但那样等于把类型债务悄悄带回内核，不推荐。
+
 ### 客户端
 
 #### WebApp

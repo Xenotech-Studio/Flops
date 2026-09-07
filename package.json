@@ -1,0 +1,8 @@
+{
+  "name": "flops-backend-tooling",
+  "private": true,
+  "description": "Node 侧工具依赖（目前只有 pyright，供 flops_agent 类型门槛用）。不是一个可运行的 JS 项目。",
+  "devDependencies": {
+    "pyright": "1.1.411"
+  }
+}

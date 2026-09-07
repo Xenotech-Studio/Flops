@@ -1,0 +1,9 @@
+{
+  "include": ["backend/flops_agent"],
+  "exclude": ["backend/flops_agent/docs"],
+  "extraPaths": ["backend"],
+  "pythonVersion": "3.10",
+  "pythonPlatform": "Linux",
+  "typeCheckingMode": "strict",
+  "reportMissingModuleSource": false
+}
