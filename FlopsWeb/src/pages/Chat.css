@@ -4578,7 +4578,12 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   padding: 8px 12px;
 }
 .task-event-head--trigger {
-  width: 100%;
+  /* 黑底触发气泡是 shrink-to-fit（.bubble max-width:78% + .user-bubble-wrap align-items:flex-end，无定宽）。
+     若这里沿用 .task-event-head 的 width:100%，head 会占满整行，flex-shrink:0 的 .task-event-actions 图标组
+     无处安放 → 被挤出气泡右上角外侧。改用 width:auto，让 headrow 的 flex:1 1 auto(min-width:0) 主导：head
+     grow 填满、把三个按钮推到最右且留在气泡内，空间不足时 head 先收（desc 省略号）——与灰卡(.task-event-row
+     定宽 100%)一致。 */
+  width: auto;
   background: transparent;
   border: none;
   padding: 0;
