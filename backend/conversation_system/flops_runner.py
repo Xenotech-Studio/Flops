@@ -1402,36 +1402,36 @@ class FlopsRunner(Runner):
         取目录与在线执行端，实测每步合计约 3.5 ms），本函数只拼字符串（约 0.1 ms），
         所以可以被调两次（去重参照 + 真拼）。往段里加东西别顺手塞数据库查询。
         """
-        sections: List[str] = []
+        system_prompt: List[str] = []
 
         # 人设：FlopsAgent.persona 给的【用户 SOUL】段 + 身份衔接句，尾部自带空行。
         # SOUL 按会话绑定 agent 从 agent:{uid}:{aid} 动态读（与记忆同库）；用户没写时是默认人设。
-        sections.append(agent_soul)
+        system_prompt.append(agent_soul)
 
         # 记忆：FlopsMemory.recall 给的记忆段 = 长期 MEMORY + 近期 MEMORY_RECENT，已与下面
         # 平台各段去重。没记忆时为空串；加密 agent 缺 K_agent 时是降级文案。
-        sections.append(agent_memory)
+        system_prompt.append(agent_memory)
 
         # 平台身份与规则（含术语表）：Flops 是什么、行事原则。静态，与会话无关。
-        sections.append(format_platform_rules(self._pkg_catalog, glossary=self._runtime_ctx.get("glossary")))
+        system_prompt.append(format_platform_rules(self._pkg_catalog, glossary=self._runtime_ctx.get("glossary")))
 
         # 工具包目录：有哪些包、哪些已打开。前空一行。
-        sections.append("\n\n" + format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages")))
+        system_prompt.append("\n\n" + format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages")))
 
         # 执行端技能：各在线执行端的 workspace_skills。没有在线执行端时整段不出现。
         skills = format_executor_skills(self._runtime_ctx.get("online_executors"))
-        sections.append("\n\n" + skills if skills else "")
+        system_prompt.append("\n\n" + skills if skills else "")
 
         # 运行时上下文：日期、设备、开着的包、技能 overlay 等只读事实，固定标题起头。
-        sections.append(RUNTIME_CONTEXT_HEADING + format_runtime_context(self._runtime_ctx, opened_package_prompts=self._opened_prompts))
+        system_prompt.append(RUNTIME_CONTEXT_HEADING + format_runtime_context(self._runtime_ctx, opened_package_prompts=self._opened_prompts))
 
         # 激活技能（旧版兼容）：老会话 Redis 里残留的 active_skill_prompt；新逻辑走对话内元用户消息。
-        sections.append(format_active_skill(self._runtime_ctx.get("active_skill_prompt")))
+        system_prompt.append(format_active_skill(self._runtime_ctx.get("active_skill_prompt")))
 
         # 回复风格：谈吐要求，固定收尾。
-        sections.append(REPLY_STYLE_SECTION)
+        system_prompt.append(REPLY_STYLE_SECTION)
 
-        return "".join(sections)
+        return "".join(system_prompt)
 
     async def prepare_dispatch(self, tool_calls):
         """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline

@@ -581,22 +581,22 @@ class Runner:
         「system 怎么组织」与 :meth:`build_request` 的「请求怎么装配」不是一层，
         所以单独成方法。各段先进列表，结尾统一连接；子类可增段、删段、换连接符。
         """
-        sections: List[str] = []
+        system_prompt: List[str] = []
 
         # 人设：来自 Agent.persona（默认 = instructions），如「你是一个严谨的助手…」。
         # 人设随会话变的产品覆写 Agent.persona()，不是改这里。空串跳过。
         if agent_soul.strip():
-            sections.append(agent_soul.strip())
+            system_prompt.append(agent_soul.strip())
 
         # 记忆：来自 Agent.recall（Memory seam），如「用户叫小明，偏好 Python…」。
         # 放人设之后 —— 倒过来的话，后写的人设像在纠正刚读到的记忆。读失败已降级为空串。
         if agent_memory.strip():
-            sections.append(agent_memory.strip())
+            system_prompt.append(agent_memory.strip())
 
         # 产品常加的段（覆写本方法，在合适位置 append 即可）：平台规则（静态常量）、
         # 工具简报（由 self._schemas 派生）、运行时事实（日期/设备/开着的包，每步变，
         # 一般放最后）。连接符也在这里改；改完同步 golden 之类的字节锁测试。
-        return "\n\n".join(sections)
+        return "\n\n".join(system_prompt)
 
     async def on_chunk(self, chunk: Any) -> None:
         """原始 chunk。usage / finish_reason / 供应商私有字段只在这里可见 ——
