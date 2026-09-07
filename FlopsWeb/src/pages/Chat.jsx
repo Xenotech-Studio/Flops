@@ -150,6 +150,9 @@ import {
   readCowriterFlowbasePaneWidthFromStorage,
   persistCowriterFlowbasePaneWidthPx,
   defaultCowriterFlowbasePaneWidthPx,
+  readCocoderPaneWidthFromStorage,
+  persistCocoderPaneWidthPx,
+  defaultCocoderPaneWidthPx,
   readCowriterChatContentMaxWidthFromStorage,
   persistCowriterChatContentMaxWidthPx,
   clampCowriterChatContentMaxWidthPx,
@@ -726,15 +729,14 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
  * **必须共用本函数**——否则改的桶和显示的桶不一致，分隔条怎么拖都不动。
  *   · coplanner → 宽
  *   · cowriter → 仅 flowbase 文档宽
- *   · cocoder → **恒宽**：代码 + 文件树需要横向空间，走独立的 flowbase 宽版桶
- *     （cowriterFlowbasePaneWidth，与 coplanner/git graph 同桶，默认 innerWidth-500）。
- *     否则文件视图会退回与 cowriter 散文共享的窄桶（默认按窗口 0.58 比例，小窗时比 Desktop
- *     固定默认还窄），且继承散文留下的窄持久化值 —— 首次打开显得特别窄。
+ *   · cocoder → **仅 git 窗口宽**（git graph 需横向空间，走 flowbase 宽桶）；普通文件树/文件
+ *     走窄桶，但用 cocoder **专用** 窄桶 cocoderPaneWidth（独立 storage + 固定默认），不与 cowriter
+ *     散文共享，避免继承散文的窄持久化值导致首开特别窄。
  */
 function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab }) {
   if (chatLayoutMode === 'coplanner') return true;
   if (chatLayoutMode === 'cowriter') return cowriterDocKind === 'flowbase';
-  if (chatLayoutMode === 'cocoder') return true;
+  if (chatLayoutMode === 'cocoder') return !!cocoderActiveGitTab;
   return false;
 }
 
@@ -1548,12 +1550,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return clampCowriterPaneWidthPx(defaultCowriterFlowbasePaneWidthPx(preset), undefined, preset, 'flowbase');
   });
   const cowriterFlowbasePaneWidthRef = useRef(cowriterFlowbasePaneWidth);
+  /** cocoder 普通文件视图宽度：cocoder 专用窄桶，独立持久化（不与 cowriter 散文共享），
+   *  默认固定 defaultCocoderPaneWidthPx（对齐 Desktop、不随窗口比例缩水）。git 视图仍走 flowbase 宽桶。 */
+  const [cocoderPaneWidth, setCocoderPaneWidth] = useState(() => {
+    const preset = readCowriterChromeTextPreset();
+    const stored = readCocoderPaneWidthFromStorage();
+    if (stored != null) {
+      return clampCowriterPaneWidthPx(stored, undefined, preset);
+    }
+    return clampCowriterPaneWidthPx(defaultCocoderPaneWidthPx(preset), undefined, preset);
+  });
+  const cocoderPaneWidthRef = useRef(cocoderPaneWidth);
   const [cowriterPaneResizing, setCowriterPaneResizing] = useState(false);
   const cowriterPaneResizingRef = useRef(false);
   const cowriterPaneResizeStartX = useRef(0);
   const cowriterPaneResizeStartWidth = useRef(0);
   /** 本次拖拽的目标是否为 flowbase 宽度（拖拽开始时定格，避免拖拽中 docKind 变化影响） */
   const cowriterResizeTargetIsFlowbaseRef = useRef(false);
+  /** 本次拖拽的目标是否为 cocoder 专用窄桶（非 flowbase 且当前是 cocoder 文件视图，拖拽开始定格） */
+  const cowriterResizeTargetIsCocoderRef = useRef(false);
   const cowriterPaneWidthRef = useRef(cowriterPaneWidth);
   const chatBodyRef = useRef(null);
   const [chatBodyRowWidthPx, setChatBodyRowWidthPx] = useState(0);
@@ -1649,6 +1664,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   useEffect(() => {
     cowriterFlowbasePaneWidthRef.current = cowriterFlowbasePaneWidth;
   }, [cowriterFlowbasePaneWidth]);
+
+  useEffect(() => {
+    cocoderPaneWidthRef.current = cocoderPaneWidth;
+  }, [cocoderPaneWidth]);
 
   useEffect(() => {
     chatBodyRowWidthRef.current = chatBodyRowWidthPx;
@@ -1789,6 +1808,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const deltaX = e.clientX - cowriterPaneResizeStartX.current;
       const row = chatBodyRowWidthRef.current > 0 ? chatBodyRowWidthRef.current : undefined;
       const fb = cowriterResizeTargetIsFlowbaseRef.current;
+      const cc = cowriterResizeTargetIsCocoderRef.current;
       const next = clampCowriterPaneWidthPx(
         cowriterPaneResizeStartWidth.current + deltaX,
         row,
@@ -1796,6 +1816,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         fb ? 'flowbase' : '',
       );
       if (fb) setCowriterFlowbasePaneWidth(next);
+      else if (cc) setCocoderPaneWidth(next);
       else setCowriterPaneWidth(next);
     };
 
@@ -1804,6 +1825,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       cowriterPanePinnedRef.current = true;
       if (cowriterResizeTargetIsFlowbaseRef.current) {
         persistCowriterFlowbasePaneWidthPx(cowriterFlowbasePaneWidthRef.current);
+      } else if (cowriterResizeTargetIsCocoderRef.current) {
+        persistCocoderPaneWidthPx(cocoderPaneWidthRef.current);
       } else {
         persistCowriterDocPaneWidthPx(cowriterPaneWidthRef.current);
       }
@@ -1862,13 +1885,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     e.preventDefault();
     e.stopPropagation();
     // 拖拽目标定桶与渲染侧(leftPaneDocKind)共用 isFlowbaseWidthKind，避免改的桶≠显示的桶导致拖不动。
-    // cocoder：git tab 走 flowbase 宽桶、普通文件走窄桶（内容自适应，对齐 Desktop）。
+    // cocoder：git tab 走 flowbase 宽桶、普通文件走 cocoder 专用窄桶（独立持久化，对齐 Desktop）。
     const fb = isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab });
+    const cc = !fb && chatLayoutMode === 'cocoder';
     cowriterResizeTargetIsFlowbaseRef.current = fb;
+    cowriterResizeTargetIsCocoderRef.current = cc;
     cowriterPaneResizeStartX.current = e.clientX;
     cowriterPaneResizeStartWidth.current = fb
       ? cowriterFlowbasePaneWidthRef.current
-      : cowriterPaneWidthRef.current;
+      : cc
+        ? cocoderPaneWidthRef.current
+        : cowriterPaneWidthRef.current;
     setCowriterPaneResizing(true);
   }, [chatLayoutMode, cowriterDocKind, cocoderActiveGitTab]);
 
@@ -3383,15 +3410,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cowriterPaneEffectiveWidthPx = useMemo(() => {
     if (!leftPaneVisible) return cowriterPaneWidth;
     const row = chatBodyRowWidthPx;
-    // flowbase / coplanner 走宽版桶（独立持久化 + 宽 cap），普通文档走窄桶。
+    // flowbase / coplanner 走宽版桶（独立持久化 + 宽 cap）；cocoder 普通文件走 cocoder 专用窄桶；
+    // 其余（cowriter 散文）走文档窄桶。三桶各自独立持久化，互不污染。
     const isFlowbase = leftPaneDocKind === 'flowbase';
+    const userW = isFlowbase
+      ? cowriterFlowbasePaneWidth
+      : chatLayoutMode === 'cocoder'
+        ? cocoderPaneWidth
+        : cowriterPaneWidth;
     return effectiveCowriterPaneWidthPx(
-      isFlowbase ? cowriterFlowbasePaneWidth : cowriterPaneWidth,
+      userW,
       row,
       cowriterChromeTextPreset,
       leftPaneDocKind,
     );
-  }, [leftPaneVisible, cowriterPaneWidth, cowriterFlowbasePaneWidth, chatBodyRowWidthPx, cowriterChromeTextPreset, leftPaneDocKind]);
+  }, [leftPaneVisible, cowriterPaneWidth, cowriterFlowbasePaneWidth, cocoderPaneWidth, chatLayoutMode, chatBodyRowWidthPx, cowriterChromeTextPreset, leftPaneDocKind]);
 
   /** CoWriter 下对话「正文」max-width（px），随 `.chat-body-main` 宽度 clamp */
   const effectiveCowriterChatContentMaxPx = useMemo(() => {

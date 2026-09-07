@@ -59,6 +59,44 @@ export function persistCowriterFlowbasePaneWidthPx(w) {
   }
 }
 
+/**
+ * cocoder（代码工作区）普通文件视图的窄桶宽度：**独立持久化**，不与 cowriter 散文文档共享。
+ * 散文常被拖窄以便阅读，而代码需要更多横向空间；共享一个 key 会让 cocoder 首次打开就继承散文的
+ * 窄值、显得特别窄。故给 cocoder 自己的 key + 固定默认（对齐 Desktop 的固定 530、略宽给代码留余量）。
+ * git 视图仍走 flowbase 宽桶，与本窄桶互不污染。
+ */
+export const COCODER_PANE_WIDTH_STORAGE_KEY = 'flopsCocoderPaneWidthPx';
+/** cocoder 文件视图默认宽（固定值，不随窗口比例缩水；对齐 Desktop 固定默认、略宽给代码） */
+export const COCODER_PANE_DEFAULT_PX = 560;
+
+export function readCocoderPaneWidthFromStorage() {
+  try {
+    const raw = localStorage.getItem(COCODER_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const n = parseInt(String(raw).trim(), 10);
+    if (!Number.isFinite(n) || n < 280 || n > 4000) return null;
+    return n;
+  } catch {
+    return null;
+  }
+}
+
+export function persistCocoderPaneWidthPx(w) {
+  try {
+    const x = Math.round(Number(w));
+    if (!Number.isFinite(x)) return;
+    localStorage.setItem(COCODER_PANE_WIDTH_STORAGE_KEY, String(x));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** cocoder 文件视图默认宽度：固定 COCODER_PANE_DEFAULT_PX，按窄桶上限收敛（不走窗口 0.58 比例） */
+export function defaultCocoderPaneWidthPx(chromeTextPreset = 'default') {
+  const cap = maxCowriterPaneWidthPx(chromeTextPreset);
+  return Math.min(COCODER_PANE_DEFAULT_PX, cap);
+}
+
 /** CoWriter 右侧对话「正文列」max-width（与 Desktop `cowriterLayoutStorage` 同 key） */
 export const COWRITER_CHAT_CONTENT_MAX_WIDTH_STORAGE_KEY = 'flopsCowriterChatContentMaxWidthPx';
 export const COWRITER_CHAT_CONTENT_MAX_DEFAULT_PX = 640;
