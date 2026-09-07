@@ -57,7 +57,7 @@ class DefaultToolExecutor:
     async def execute(self, call: Any, ctx: ToolContext) -> Any:
         raw = getattr(call.function, "arguments", None)
         try:
-            arguments = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            arguments: Any = json.loads(raw) if isinstance(raw, str) else (raw or {})
         except Exception:
             arguments = {}
         return await dispatch_tool(call, arguments, ctx, router=self._router)

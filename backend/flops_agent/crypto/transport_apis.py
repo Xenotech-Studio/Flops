@@ -5,16 +5,16 @@
 
 from __future__ import annotations
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from .transport import TransportError, public_key_pem
 
 
-def register_transport_apis(app) -> None:
+def register_transport_apis(app: FastAPI) -> None:
     """在传入的 FastAPI app 上注册 transport 相关端点。"""
 
     @app.get("/api/transport/pubkey")
-    def get_transport_pubkey():
+    def get_transport_pubkey():  # pyright: ignore[reportUnusedFunction] —— FastAPI 路由，经装饰器注册而非直接调用
         try:
             pem = public_key_pem()
         except TransportError as e:

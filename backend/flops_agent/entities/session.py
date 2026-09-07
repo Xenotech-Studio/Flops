@@ -95,7 +95,7 @@ class Session:
         session_id: str,
         *,
         owner_id: str = "",
-        messages: Optional[List[dict]] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
         meta: Optional[Dict[str, Any]] = None,
         guard_user_message_loss: bool = False,
     ):
@@ -112,14 +112,14 @@ class Session:
         """
         self.session_id = session_id
         self.owner_id = owner_id
-        self.messages: List[dict] = messages if messages is not None else []
+        self.messages: List[Dict[str, Any]] = messages if messages is not None else []
         self.meta: Dict[str, Any] = meta or {}
         self.guard_user_message_loss = guard_user_message_loss
         self._renamed = False
 
     # ── 查询 ─────────────────────────────────────────────────────────────────
 
-    def message_id(self, message: dict) -> Optional[str]:
+    def message_id(self, message: Dict[str, Any]) -> Optional[str]:
         """取一条消息的 id。"""
         value = message.get(self.id_field)
         return str(value) if value else None
@@ -132,7 +132,7 @@ class Session:
         raise MessageNotFound(f"message {message_id!r} not in session {self.session_id!r}")
 
     @property
-    def last(self) -> Optional[dict]:
+    def last(self) -> Optional[Dict[str, Any]]:
         return self.messages[-1] if self.messages else None
 
     @property
@@ -159,7 +159,7 @@ class Session:
 
     # ── 历史操作（按 id 寻址）───────────────────────────────────────────────
 
-    def is_companion(self, message: dict) -> bool:
+    def is_companion(self, message: Dict[str, Any]) -> bool:
         """是不是「附着在前一条真实发言上的伴随元消息」（附件/引用说明等）。
 
         截断保留某条消息时，紧随其后的伴随消息与它同生死。宿主消息形态不同可覆写。
@@ -170,7 +170,7 @@ class Session:
         """全部「用户回合」（用户自己写的独立发言）的消息下标，按序。"""
         return [i for i, m in enumerate(self.messages) if self.is_user_turn(m)]
 
-    def is_user_turn(self, message: dict) -> bool:
+    def is_user_turn(self, message: Dict[str, Any]) -> bool:
         """是不是「用户自己写的一条」。
 
         元消息（系统注入的任务事件、skill 正文、图片注入…）虽然 role 也是 user，
@@ -234,7 +234,7 @@ class Session:
 
     @title.setter
     def title(self, value: str) -> None:
-        if self.meta is None:
+        if self.meta is None:  # pyright: ignore[reportUnnecessaryComparison] —— 防子类未经 __init__ 赋值
             self.meta = {}
         self.meta[self.title_field] = value
         self._renamed = True
@@ -251,7 +251,7 @@ class Session:
         self._renamed = False
         return self.title
 
-    def derive_title(self, message: dict) -> str:
+    def derive_title(self, message: Dict[str, Any]) -> str:
         """从一条用户消息推导标题。默认取字符串正文前 50 字；多模态由宿主覆写。
         返回空串 = 不命名。"""
         content = message.get("content")
@@ -274,7 +274,7 @@ class Session:
         anchor_id = self.message_id(self.messages[turns[index]]) or f"user_turn[{index}]"
         return self._truncate(keep + 1, anchor_id, consent)
 
-    def append(self, message: dict) -> dict:
+    def append(self, message: Dict[str, Any]) -> Dict[str, Any]:
         """追加一条消息。**第一条用户发言命名会话**（内核默认；推导可覆写）。"""
         self.messages.append(message)
         if self.is_user_turn(message) and sum(

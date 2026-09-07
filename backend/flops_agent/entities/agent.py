@@ -43,12 +43,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, cast, runtime_checkable
 
 from flops_agent.entities.query import Query
 from flops_agent.entities.session import Session
 
 logger = logging.getLogger(__name__)
+
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
 
 
 @runtime_checkable
@@ -94,7 +98,7 @@ class Agent:
 
     memory: Optional[Memory] = None
 
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = field(default_factory=_empty_dict)
     """产品自己要挂的东西，内核不解释。"""
 
     # ── 组装进请求 ───────────────────────────────────────────────────────────
@@ -108,7 +112,7 @@ class Agent:
         顺序是**人设在前、记忆在后**：人设是稳定的自我描述，记忆是随时间变的事实。
         倒过来的话，后写的人设会显得像是在纠正刚读到的记忆。
         """
-        blocks = []
+        blocks: List[str] = []
         if self.instructions.strip():
             blocks.append(self.instructions.strip())
         recalled = await self.recall(session, query=query)
@@ -137,7 +141,7 @@ class Agent:
             logger.exception("agent %s recall failed", self.id or self.name)
             return ""
 
-    def schedule_remember(self, session: Session) -> Optional[asyncio.Task]:
+    def schedule_remember(self, session: Session) -> "Optional[asyncio.Task[None]]":
         """安排回合结束后的记忆更新。**立即返回**，不等它跑完。
 
         为什么不 await：``remember`` 往往是几次 LLM 调用，await 它意味着订阅者的流
@@ -145,12 +149,13 @@ class Agent:
 
         返回 Task 便于测试与优雅关停；调用方通常不用管它。
         """
-        if self.memory is None:
+        memory = self.memory
+        if memory is None:
             return None
 
         async def _run() -> None:
             try:
-                await self.memory.remember(session)
+                await memory.remember(session)
             except Exception:
                 # 记忆没更新 = 下次少记得一点；让它把一次正常回复变成报错则是本末倒置。
                 logger.exception("agent %s remember failed", self.id or self.name)
@@ -179,11 +184,12 @@ def _prepend_system(request: Dict[str, Any], text: str) -> None:
     上的处理不一致（有的合并、有的只认第一条、有的报错），不该让 agent 的人设
     是否生效取决于换了哪个模型。
     """
-    messages = request.get("messages")
-    if not isinstance(messages, list):
+    messages_raw = request.get("messages")
+    if not isinstance(messages_raw, list):
         request["messages"] = [{"role": "system", "content": text}]
         return
-    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+    messages = cast(List[Dict[str, Any]], messages_raw)
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":  # pyright: ignore[reportUnnecessaryIsInstance] —— cast 只是断言，防host传非法元素
         existing = str(messages[0].get("content") or "")
         merged = f"{text}\n\n{existing}" if existing else text
         messages[0] = {**messages[0], "content": merged}

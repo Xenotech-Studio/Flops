@@ -128,8 +128,8 @@ class InMemoryRunStore:
     def __init__(self) -> None:
         self._buffers: Dict[str, List[str]] = {}
         self._meta: Dict[str, RunMeta] = {}
-        self._stop: set = set()
-        self._latest: Dict[tuple, str] = {}
+        self._stop: set[str] = set()
+        self._latest: Dict[tuple[str, str], str] = {}
 
     # 日志段 + 终态
     def create_run(self, run_id: str, owner_id: str, session_id: str) -> None:

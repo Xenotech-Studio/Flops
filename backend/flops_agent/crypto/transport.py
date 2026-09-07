@@ -72,7 +72,7 @@ def decrypt_with_transport_priv(ciphertext: bytes) -> bytes:
     ciphertext 是 client 用 transport.pub OAEP(SHA-256) 加密 K_conv (32 bytes) 的结果。
     返回原始 K_conv bytes。tag / padding 失败抛 TransportError。
     """
-    if not isinstance(ciphertext, (bytes, bytearray)):
+    if not isinstance(ciphertext, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TransportError("ciphertext must be bytes")
     priv = _load_private_key()
     try:
@@ -97,7 +97,7 @@ def encrypt_with_transport_pub(plaintext: bytes) -> bytes:
     服务端用自己的 transport.pub 现算。解包仍走既有 decrypt_with_transport_priv。
     注意：这不削弱零知识——服务端本就短暂持有该 K_conv（正要用它驱动 run），wire 只是传输形态。
     """
-    if not isinstance(plaintext, (bytes, bytearray)):
+    if not isinstance(plaintext, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TransportError("plaintext must be bytes")
     priv = _load_private_key()
     pub = priv.public_key()

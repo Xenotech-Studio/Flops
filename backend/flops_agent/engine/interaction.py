@@ -18,7 +18,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
+
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
 
 
 class InteractionKind(str, Enum):
@@ -44,10 +48,10 @@ class Interaction:
     result: Any = UNSET
     """``CONTINUE``：用它替换工具结果（不给则保持原样）。"""
 
-    marker: Dict[str, Any] = field(default_factory=dict)
+    marker: Dict[str, Any] = field(default_factory=_empty_dict)
     """``SUSPEND``：记下「在等谁回应什么」，续起时据此重入。"""
 
-    waiter: Optional[AsyncIterator] = None
+    waiter: Optional[AsyncIterator[Any]] = None
     """``WAIT``：异步生成器，产出 ``(事件 或 None, 结果 或 UNSET)``。
 
     产出事件用于发心跳帧（长时间等待时保活连接）；产出非 ``UNSET`` 的结果表示
@@ -59,7 +63,7 @@ class Interaction:
         return cls(InteractionKind.CONTINUE, result=result)
 
     @classmethod
-    def wait_for(cls, waiter: AsyncIterator) -> "Interaction":
+    def wait_for(cls, waiter: AsyncIterator[Any]) -> "Interaction":
         return cls(InteractionKind.WAIT, waiter=waiter)
 
     @classmethod
@@ -88,7 +92,7 @@ class StepPlan:
         self,
         *,
         skip_llm: bool = False,
-        tool_calls: Optional[list] = None,
+        tool_calls: Optional[List[Any]] = None,
         stop: bool = False,
         reason: str = "",
     ):
@@ -103,7 +107,7 @@ class StepPlan:
         return cls()
 
     @classmethod
-    def dispatch(cls, tool_calls: list) -> "StepPlan":
+    def dispatch(cls, tool_calls: List[Any]) -> "StepPlan":
         """本步不调 LLM，直接派发这组已有的工具调用。
 
         「凭空注入调用」用这个，不要用 ``prepare_dispatch`` —— 后者的语义是
@@ -141,7 +145,7 @@ class ToolGate:
     action: ToolAction = ToolAction.PROCEED
     call: Any = None                              # REWRITE：替换调用
     result: Any = None                            # DENY：短路结果
-    marker: Dict[str, Any] = field(default_factory=dict)  # SUSPEND：续起负载
+    marker: Dict[str, Any] = field(default_factory=_empty_dict)  # SUSPEND：续起负载
 
     @classmethod
     def proceed(cls) -> "ToolGate":
@@ -156,7 +160,7 @@ class ToolGate:
         return cls(ToolAction.DENY, result=result)
 
     @classmethod
-    def suspend(cls, marker: dict) -> "ToolGate":
+    def suspend(cls, marker: Dict[str, Any]) -> "ToolGate":
         return cls(ToolAction.SUSPEND, marker=marker)
 
     @property

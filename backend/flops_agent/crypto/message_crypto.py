@@ -52,7 +52,7 @@ def encrypt_message_for_storage(msg: Dict[str, Any], k_conv: Optional[bytes]) ->
     k_conv 可以是 None —— 此时只能处理 "已加密 / 双在 / 缺失" 三种情形，
     "明文待加密" 会抛 RuntimeError。
     """
-    if not isinstance(msg, dict):
+    if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return msg
     out = dict(msg)
     for plain_key, ct_key in _ENCRYPTED_FIELDS:
@@ -114,7 +114,7 @@ def merge_preexisting_ciphertext(
 
     "caller 主动赋了非空 plain" 仍然是 ratchet 放行的信号——那是真的内容更新。
     """
-    if not isinstance(stored, dict) or not isinstance(existing, dict):
+    if not isinstance(stored, dict) or not isinstance(existing, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return stored
     out = dict(stored)
     for plain_key, ct_key in _ENCRYPTED_FIELDS:
@@ -149,7 +149,7 @@ def merge_preexisting_ciphertext(
 
 def decrypt_message_for_use(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
     """ciphertext 字段解出明文写回原字段名。单字段失败 sentinel，不牵连其他。"""
-    if not isinstance(msg, dict):
+    if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return msg
     out = dict(msg)
     for plain_key, ct_key in _ENCRYPTED_FIELDS:

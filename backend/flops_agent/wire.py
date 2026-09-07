@@ -26,12 +26,12 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Type, Union, cast
 
 from flops_agent.entities import events as _ev
 
 #: 内核事件 → wire type 的规范表。前端据此分支；新增事件必须登表（契约测试把守）。
-WIRE_TYPES: Dict[type, str] = {
+WIRE_TYPES: Dict[Type[Any], str] = {
     _ev.TextDelta: "text_delta",
     _ev.ReasoningDelta: "reasoning_delta",
     _ev.ToolCallStarted: "tool_call_started",
@@ -55,9 +55,9 @@ def _jsonable(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): _jsonable(v) for k, v in cast(Dict[Any, Any], value).items()}
     if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
+        return [_jsonable(v) for v in cast(Union[List[Any], Tuple[Any, ...]], value)]
     return str(value)
 
 
@@ -83,10 +83,10 @@ class WireCodec:
         self,
         *,
         ensure_ascii: bool = False,
-        types: Optional[Mapping[type, str]] = None,
+        types: Optional[Mapping[Type[Any], str]] = None,
     ) -> None:
         self.ensure_ascii = ensure_ascii
-        self.types: Mapping[type, str] = types if types is not None else WIRE_TYPES
+        self.types: Mapping[Type[Any], str] = types if types is not None else WIRE_TYPES
 
     # ── 事件 → wire dict ─────────────────────────────────────────────────────
 
@@ -103,7 +103,7 @@ class WireCodec:
             out = {"type": event.kind}
             out.update(_jsonable(event.payload) or {})
             return out
-        wire_type = self.types.get(type(event))
+        wire_type = self.types.get(cast(Type[Any], type(event)))
         if wire_type is None:
             return None
         out: Dict[str, Any] = {"type": wire_type}

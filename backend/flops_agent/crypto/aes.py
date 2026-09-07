@@ -24,7 +24,7 @@ class AesGcmError(RuntimeError):
 
 
 def _check_key(key: bytes) -> None:
-    if not isinstance(key, (bytes, bytearray)):
+    if not isinstance(key, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise AesGcmError("key must be bytes")
     if len(key) != KEY_LEN:
         raise AesGcmError(f"key must be {KEY_LEN} bytes (got {len(key)})")
@@ -35,7 +35,7 @@ def aes_gcm_encrypt(plaintext: bytes, key: bytes, *, aad: bytes | None = None) -
 
     每次调用 nonce 都是新的，所以同明文同 key 也会出不同密文。
     """
-    if not isinstance(plaintext, (bytes, bytearray)):
+    if not isinstance(plaintext, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise AesGcmError("plaintext must be bytes")
     _check_key(key)
     nonce = secrets.token_bytes(NONCE_LEN)
@@ -46,7 +46,7 @@ def aes_gcm_encrypt(plaintext: bytes, key: bytes, *, aad: bytes | None = None) -
 
 def aes_gcm_decrypt(blob: bytes, key: bytes, *, aad: bytes | None = None) -> bytes:
     """blob 必须是 aes_gcm_encrypt 的输出格式。tag 校验失败 → AesGcmError。"""
-    if not isinstance(blob, (bytes, bytearray)):
+    if not isinstance(blob, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise AesGcmError("blob must be bytes")
     if len(blob) < NONCE_LEN + 16:
         raise AesGcmError("blob too short")

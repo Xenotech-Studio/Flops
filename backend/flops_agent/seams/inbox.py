@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Protocol, runtime_checkable
 class Inbox(Protocol):
     """投递队列协议。实现方决定存储与可见性（内存 / Redis / 数据库）。"""
 
-    async def poll(self, session: Any, boundary: str) -> List[dict]:
+    async def poll(self, session: Any, boundary: str) -> List[Dict[str, Any]]:
         """取出（并移除）该边界可投递的消息，按入队序。
 
         Args:
@@ -61,21 +61,21 @@ class MemoryInbox:
     """
 
     def __init__(self) -> None:
-        self._queues: Dict[str, Dict[str, List[dict]]] = defaultdict(
+        self._queues: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(
             lambda: {"step": [], "turn": []}
         )
 
-    def push(self, session_id: str, message: dict, *, deliver: str = "turn") -> None:
+    def push(self, session_id: str, message: Dict[str, Any], *, deliver: str = "turn") -> None:
         """入队一条。``deliver``: ``"turn"``（等收束）| ``"step"``（最近间隔点）。"""
         if deliver not in ("turn", "step"):
             raise ValueError(f'deliver must be "turn" or "step", got {deliver!r}')
         self._queues[str(session_id)][deliver].append(dict(message))
 
-    async def poll(self, session: Any, boundary: str) -> List[dict]:
+    async def poll(self, session: Any, boundary: str) -> List[Dict[str, Any]]:
         q = self._queues.get(str(getattr(session, "session_id", session)))
         if not q:
             return []
-        out: List[dict] = []
+        out: List[Dict[str, Any]] = []
         # step 消息任何边界都可投；turn 消息只在收束点投。
         out.extend(q["step"])
         q["step"] = []

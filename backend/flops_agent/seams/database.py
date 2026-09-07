@@ -33,6 +33,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional, Protocol, runtime_checkable
 
+from flops_agent.entities.session import Session
+
 
 @runtime_checkable
 class Database(Protocol):
@@ -41,7 +43,7 @@ class Database(Protocol):
     # ── 读 ───────────────────────────────────────────────────────────────────
 
     def load_meta(
-        self, session_id: str, *, owner_id: str = "", keys: Optional[Mapping] = None
+        self, session_id: str, *, owner_id: str = "", keys: Optional[Mapping[str, Any]] = None
     ) -> Optional[Dict[str, Any]]:
         """会话元数据（标题、创建时间、产品自定义字段…）。不存在返 ``None``。
 
@@ -54,10 +56,10 @@ class Database(Protocol):
         session_id: str,
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
         start: int = 0,
         limit: Optional[int] = None,
-    ) -> List[dict]:
+    ) -> List[Dict[str, Any]]:
         """按范围取消息（``start`` 为 0-based 下标，``limit`` 为 ``None`` 即到末尾）。
 
         分范围是冷热分层的前提：实现可以只把尾部留在热存储，更早的按需从冷存储捞。
@@ -73,10 +75,10 @@ class Database(Protocol):
     def append_messages(
         self,
         session_id: str,
-        messages: List[dict],
+        messages: List[Dict[str, Any]],
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """追加若干条。**最常见的写**，天然只碰尾部，无需任何「只动了哪段」的提示。"""
         ...
@@ -91,10 +93,10 @@ class Database(Protocol):
         self,
         session_id: str,
         index: int,
-        message: dict,
+        message: Dict[str, Any],
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """就地改写第 ``index`` 条（续写落位、编辑后重新生成用）。"""
         ...
@@ -105,7 +107,7 @@ class Database(Protocol):
         fields: Dict[str, Any],
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """元数据局部更新。不触碰消息 —— 改个标题不该重写整段历史。
 
@@ -116,7 +118,7 @@ class Database(Protocol):
         ...
 
     def create_session(
-        self, session_id: str, *, owner_id: str = "", meta: Optional[Dict] = None
+        self, session_id: str, *, owner_id: str = "", meta: Optional[Dict[str, Any]] = None
     ) -> None:
         """建一个空会话。"""
         ...
@@ -131,34 +133,66 @@ class InMemoryDatabase:
 
     def __init__(self) -> None:
         self._meta: Dict[str, Dict[str, Any]] = {}
-        self._messages: Dict[str, List[dict]] = {}
+        self._messages: Dict[str, List[Dict[str, Any]]] = {}
 
-    def load_meta(self, session_id, *, owner_id="", keys=None):
+    def load_meta(
+        self, session_id: str, *, owner_id: str = "", keys: Optional[Mapping[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
         meta = self._meta.get(session_id)
         return dict(meta) if meta is not None else None
 
-    def load_messages(self, session_id, *, owner_id="", keys=None, start=0, limit=None):
+    def load_messages(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+        start: int = 0,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         msgs = self._messages.get(session_id, [])
         end = len(msgs) if limit is None else start + limit
         return [dict(m) for m in msgs[start:end]]
 
-    def count_messages(self, session_id, *, owner_id=""):
+    def count_messages(self, session_id: str, *, owner_id: str = "") -> int:
         return len(self._messages.get(session_id, []))
 
-    def append_messages(self, session_id, messages, *, owner_id="", keys=None):
+    def append_messages(
+        self,
+        session_id: str,
+        messages: List[Dict[str, Any]],
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         self._messages.setdefault(session_id, []).extend(dict(m) for m in messages)
 
-    def truncate_messages(self, session_id, *, keep, owner_id=""):
+    def truncate_messages(self, session_id: str, *, keep: int, owner_id: str = "") -> None:
         msgs = self._messages.get(session_id)
         if msgs is not None:
             del msgs[keep:]
 
-    def replace_message(self, session_id, index, message, *, owner_id="", keys=None):
+    def replace_message(
+        self,
+        session_id: str,
+        index: int,
+        message: Dict[str, Any],
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         msgs = self._messages.get(session_id)
         if msgs is not None and 0 <= index < len(msgs):
             msgs[index] = dict(message)
 
-    def patch_meta(self, session_id, fields, *, owner_id="", keys=None):
+    def patch_meta(
+        self,
+        session_id: str,
+        fields: Dict[str, Any],
+        *,
+        owner_id: str = "",
+        keys: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         meta = self._meta.setdefault(session_id, {})
         for k, v in fields.items():
             if v is None:                # 协议约定：None = 删除该字段
@@ -166,12 +200,14 @@ class InMemoryDatabase:
             else:
                 meta[k] = v
 
-    def create_session(self, session_id, *, owner_id="", meta=None):
+    def create_session(
+        self, session_id: str, *, owner_id: str = "", meta: Optional[Dict[str, Any]] = None
+    ) -> None:
         self._meta.setdefault(session_id, dict(meta or {}))
         self._messages.setdefault(session_id, [])
 
 
-def sync_session(database: Any, session: Any, *, keys: Optional[Mapping] = None) -> int:
+def sync_session(database: Database, session: Session, *, keys: Optional[Mapping[str, Any]] = None) -> int:
     """把内存中的会话同步到 database，**只写差异**。
 
     对照已存条数决定动作：多了就追加、少了就截断（重新生成的形态）、等长则视为

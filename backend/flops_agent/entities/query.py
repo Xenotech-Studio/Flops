@@ -25,6 +25,14 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
 
+def _empty_dict_list() -> List[Dict[str, Any]]:
+    return []
+
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
+
+
 class Contributor(str, Enum):
     """这次贡献来自谁。决定它在历史里如何被标记，以及是否算「用户回合」。"""
 
@@ -54,9 +62,9 @@ class Query:
 
     content: Optional[Union[str, List[Dict[str, Any]]]] = None
     by: Contributor = Contributor.USER
-    attachments: List[Dict[str, Any]] = field(default_factory=list)
-    refs: List[Dict[str, Any]] = field(default_factory=list)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    attachments: List[Dict[str, Any]] = field(default_factory=_empty_dict_list)
+    refs: List[Dict[str, Any]] = field(default_factory=_empty_dict_list)
+    metadata: Dict[str, Any] = field(default_factory=_empty_dict)
 
     @property
     def is_empty(self) -> bool:
