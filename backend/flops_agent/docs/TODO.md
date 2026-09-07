@@ -48,10 +48,9 @@ md5 同干净 HEAD）。原 P5（运行时事实）收进 P3：它只是 `compos
 `Session.suspended_field`（Flops 映射 `pending_user_interaction` 会话 meta 字段）已
 照活跃标记抓药：挂起决策点 `Runtime.mark_session_suspended`（产品两处挂起 staging
 改调）/ 任意 run 正常收束守卫清除（僵尸标记自愈内建，判据用 `suspend_marker` 直接
-信号）/ 续起重入经 `Runtime.clear_session_suspended`。产品独立 Redis key 降级为
-过渡期只读回落 + 双清垫片（`FlopsRunner._clear_suspended_marker`）——**到期条件：旧
-key TTL（7 天）窗口过后删回落与垫片**；全局 janitor 已退役（读时懒自愈保留，含
-msg_count 放弃判定 —— 那是产品策略）。
+信号）/ 续起重入经 `Runtime.clear_session_suspended`。产品独立 Redis key 的过渡期只读回落
+与双清垫片已于 2026-09-07 删除（TTL 窗口 07-30 过后）；全局 janitor 已退役（读时懒
+自愈保留，含 msg_count 放弃判定 —— 那是产品策略）。
 
 ### 产品 loop 外壳吞掉内核终态　`[✅ 2026-07-23]`
 外壳已透传 `super().loop()` 真实终态，kernel `Run.finish` 按 `status.value` 如实落

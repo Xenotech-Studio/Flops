@@ -328,10 +328,6 @@ import app_state as _app_state
 from tools.tool_defs import SUSPENDED_USER_INPUT_TTL_SECONDS as _PUI_TTL
 
 
-def pending_user_interaction_key(user_id: str, conversation_id: str) -> str:
-    return f"pending_user_interaction:{user_id}:{conversation_id}"
-
-
 # ── 批量标题授权 / 档B 对话访问授权：请求记录 + 明文标题缓存键（挂起式续起共用）──
 # 定义在此处作单一权威，server.py（写侧：登记请求 / 决策端点）与本模块（读侧：
 # apply_resume_user_interaction 续起重建工具结果）都从这里取，避免 key 串在两处漂移。
@@ -404,8 +400,8 @@ def _build_titles_authorization_result(decision: str, base_rows: list, titles_pl
 
 
 def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optional[_Dict[str, _Any]]:
-    """挂起标记读：会话根 meta 字段优先（内核维护）；过渡期回落旧独立 key
-    （迁移前挂起的会话，旧 key 带 TTL 自然消亡后可删本回落）。"""
+    """挂起标记读：会话根 meta 字段（内核维护，FlopsSession.suspended_field）。
+    旧独立 Redis key 的过渡期回落已于 2026-09-07 删除（TTL 窗口 07-30 过后）。"""
     r = _app_state.redis_client_user
     if not r or not user_id or not conversation_id:
         return None
@@ -418,23 +414,4 @@ def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optiona
                 return v
     except Exception:
         pass
-    try:
-        raw = r.get(pending_user_interaction_key(user_id, conversation_id))
-        if not raw:
-            return None
-        obj = _json.loads(raw)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
-
-
-def clear_pending_user_interaction(user_id: str, conversation_id: str) -> None:
-    """旧独立 key 的清理器（过渡期）。会话 meta 上的标记由内核清
-    （Runtime.clear_session_suspended / run 收束守卫）—— 调用方两个都要清。"""
-    r = _app_state.redis_client_user
-    if not r or not user_id or not conversation_id:
-        return
-    try:
-        r.delete(pending_user_interaction_key(user_id, conversation_id))
-    except Exception:
-        pass
+    return None

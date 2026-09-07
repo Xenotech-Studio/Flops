@@ -17,7 +17,7 @@ class FlopsSession(Session):
     active_run_field = "active_chat_v2_run_id"
     active_run_started_field = "active_chat_v2_run_started_at"
     #: 挂起标记同族映射：由内核维护（挂起决策点 mark / run 收束守卫清），存会话
-    #: meta；旧独立 Redis key（pending_user_interaction:{uid}:{cid}）过渡期只读回落。
+    #: meta。旧独立 Redis key 的过渡期回落与双清垫片已于 2026-09-07 退役。
     suspended_field = "pending_user_interaction"
 
     def __init__(self, *args, **kwargs):
