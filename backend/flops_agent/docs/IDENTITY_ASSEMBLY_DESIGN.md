@@ -59,37 +59,8 @@ wire 知识只剩一处，Agent 变成纯数据 + 两个文本提供方法，可
   （steward 也读它）——它是记忆系统的一部分，所以人设不是静态 instructions。
 - `FlopsMemory.recall()` 仍只返回记忆段；`reference_text`（与运行时简报去重的参照，
   每步变）是产品扩展 kwarg，内核 Memory 签名没有这个槽，Runner 直调 seam 传入。
-- `FlopsRunner.build_system_prompt()`：`persona + memory + 平台尾`，段间**无**分隔、不 strip，
-  逐字节复现 `prompts.build_chat_system_prompt_content`。平台尾由 `_prepare_step`
-  先算好放 `self._platform_tail`。
-- 调用点在 `FlopsRunner._prepare_step` 而非基类 `build_request`：产品 `build_request`
-  覆写不调 super（system 必须在 dashscope 显式缓存整形**之前**就位于
-  `msgs_before_context_cache`）。走的是同一组内核覆写点，只是从产品自己的管线里调。
-- `server.py` 装配：`runtime.agent = FlopsAgent(memory=FlopsMemory())`。
-
-## 字节锁
-
-system prompt 每个字节都影响模型行为与 dashscope 缓存命中，所以 P1 先在 golden
-harness 加了 system 全文采样（`_SYSTEM_TAP`，12 场景逐字节对拍）。P3 验收：
-与干净 HEAD 逐场景 md5 **12/12 相同**。同次发现基准本身陈旧（08-25 录，08-27 起
-工具目录文案改过、没重录），随本次重录 —— 与身份组装无关，diff 全是 `/tools/` 行。
-
-## 三个决策点（2026-07-24 拍板）及落法
-
-1. **记忆段位置 → 产品现状即内核默认。** 内核默认"人设、空行、记忆"是给第三方的约定；
-   Flops 以自己的字节为准，`FlopsRunner.build_system_prompt` 覆写。
-2. **无 K_agent 语义 → 内核照产品。** 降级文案与"拒读防误写"守卫都在
-   `agentf_system.storage` 的读取 helper 里，`persona()` / `recall()` 原样调用。
-3. **运行时事实 → 内核开扩展点（B）。** 落法比原设想简单：不在 Agent 上开
-   `runtime_briefing`，运行时事实就是 `build_system_prompt` 的一个输入（Runner 每步状态）。
-
-## 余项
-
-- **P4 `session.agent`**：bound_agent 解析结果挂 session（per-conversation 身份），
-  `Runner.agent` 的会话级优先自动生效。现在 `FlopsAgent` / `FlopsMemory` 从
-  `session.meta.bound_agent_id` 自取，功能等价、只是挂载位置未到位。
-- `flops_runner.py` 估算预跑（`_estimate…`，约 3480 行）仍直调
-  `build_chat_system_prompt_content` 做尺寸预估，与主路径字节同口径；顺手时改走
-  `build_system_prompt` 即可退役 prompts 侧那个总组装函数。
-- `reference_text` 没有内核槽位：若第三方也需要"记忆与其它段去重"，再考虑给
-  `Memory.recall` 加 `context` 参数；现在不投机。
+- `FlopsRunner.build_system_prompt()`：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、
+  执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格；分隔符写在段前、不 strip，逐字节
+  复现迁移前 prompts 侧的拼法。各段输入（包目录 / 运行时字典 / 已开包提示）由 `_prepare_step`
+  每步挂到 self；记忆去重参照 = `build_system_prompt("", "")`。prompts.py 只剩各段的
+  format 函数；遗留总组装函数仅供 run 外预览/估算路径，待其改走 Runner 后删除。

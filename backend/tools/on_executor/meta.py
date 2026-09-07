@@ -7,7 +7,7 @@ PACKAGES = [
     {
         # 分组包：自身**不带任何工具**，价值全在这条简介与下面的 system_prompt——它是三个执行端
         # 子包的入口与索引。目录里父包始终可见，子包则要等本包打开后才缩进露出（折叠规则见
-        # llm_system/prompts.py 的 format_available_packages_block），所以这条简介必须把
+        # llm_system/prompts.py 的 format_tool_packages），所以这条简介必须把
         # "里面有什么"说全，否则子包等于被埋起来。
         "path": "/tools/on_executor",
         "name": "执行端本机能力（命令行 / 终端 / 内建浏览器）",

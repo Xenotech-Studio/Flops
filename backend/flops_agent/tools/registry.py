@@ -206,7 +206,7 @@ def get_available_domains() -> List[Dict[str, Any]]:
     # （如 /tools/on_executor 之于 basic / terminal / browser）。没有这一条的话，
     # 无工具的包会被下面的 TOOL_REGISTRY 判据整个滤掉 —— 父包不进目录，
     # 子包的 parent_of() 就找不到父，折叠层级也就无从谈起（见 llm_system/prompts.py
-    # 的 format_available_packages_block：父子关系按路径前缀判，且父必须在目录里）。
+    # 的 format_tool_packages：父子关系按路径前缀判，且父必须在目录里）。
     group_paths = {
         p.rsplit("/", 1)[0]
         for p in DOMAIN_INFO

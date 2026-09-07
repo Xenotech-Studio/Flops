@@ -2,7 +2,7 @@
 """
 Flops 系统提示词：普通文本（人设与规则）+ 运行时上下文（格式化为可读简报，非原始 JSON）。
 - 中央 system 只做人设、回复谈吐要求、工具包机制与目录、执行端原则（简短）；具体工具规范按「已打开工具包」按需注入。
-- 运行时上下文由 format_runtime_context_for_llm 梳理成缩进/树形等可读形式，便于 LLM 注意工具说明等解释性文本。
+- 运行时上下文由 format_runtime_context 梳理成缩进/树形等可读形式，便于 LLM 注意工具说明等解释性文本。
 - 注入 MEMORY 等时与【用户 SOUL】、系统术语表等做段落级去重，减少重复占用 token。
 """
 
@@ -14,7 +14,7 @@ _MEMORY_DEDUPE_MIN_UNIT_CHARS = 28
 _MEMORY_DEDUPE_MIN_SUBSTRING_CHARS = 36
 
 
-def format_available_packages_block(catalog: List[Dict[str, str]], opened_packages=None) -> str:
+def format_tool_packages(catalog: List[Dict[str, str]], opened_packages=None) -> str:
     """
     格式化「全部可用工具包」列表块（动态 + 层级）。
 
@@ -160,7 +160,7 @@ def format_skill_catalog_block(
     return "\n".join(lines).rstrip()
 
 
-def format_workspace_skills_block_from_executors(
+def format_executor_skills(
     online_executors: Optional[List[Dict[str, Any]]],
 ) -> str:
     """
@@ -343,7 +343,7 @@ _SOUL_DEFER_IDENTITY_LEAD = (
 )
 
 
-def build_system_prompt_core(
+def format_platform_rules(
     package_catalog: List[Dict[str, str]],
     glossary: Optional[Dict[str, str]] = None,
 ) -> str:
@@ -396,7 +396,7 @@ def build_system_prompt_core(
 """
 
 # 末尾块：先「如何回复」指引（开包/技能），再谈吐要求（由 server 在运行时简报之后拼接），便于模型在生成回复前最后看到
-REPLY_STYLE_AT_END = """
+REPLY_STYLE_SECTION = """
 
 
 
@@ -585,14 +585,16 @@ def format_agent_memory_system_section(
     ) + "\n\n"
 
 
-def build_system_prompt_plain_text(
-    package_catalog: List[Dict[str, str]],
-    glossary: Optional[Dict[str, str]] = None,
-) -> str:
-    """
-    构建 system 消息中的「人设与规则」部分（含术语，术语放在入职培训段）；简报由 format_runtime_context_for_llm 产出并拼接在同一条 system 内。
-    """
-    return build_system_prompt_core(package_catalog, glossary=glossary)
+def format_active_skill(active_skill_prompt: Any) -> str:
+    """旧版兼容段：老会话若在 Redis 中仍留有 active_skill_prompt，继续经 system 注入；
+    新逻辑以对话内 isMeta user 消息为准。没有时返回空串（不占段）。"""
+    text = str(active_skill_prompt or "").strip()
+    if not text:
+        return ""
+    return "\n\n【当前激活的技能（须遵循；旧版经 system 注入，新版见对话中的元用户消息）】\n\n" + text + "\n"
+
+
+RUNTIME_CONTEXT_HEADING = "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
 
 
 def build_chat_system_platform_tail(
@@ -603,35 +605,20 @@ def build_chat_system_platform_tail(
     glossary: Optional[Dict[str, str]] = None,
     skill_catalog_entries: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    """
-    主对话单条 system 中，紧接 SOUL + 记忆段之后的平台固定尾部（core、工具包列表、运行时简报、「如何回复用户的请求或提问」与谈吐要求）。
-    server、print_system_prompt、记忆去重参考文均须通过此函数生成，避免复制粘贴漂移。
-    skill_catalog_entries 已废弃保留签名；技能列表仅来自 runtime_dict.online_executors[].workspace_skills（Redis）。
-    """
-    gl = glossary if glossary is not None else (runtime_dict.get("glossary") if runtime_dict else None)
-    _ = skill_catalog_entries  # 兼容旧调用方；展示以执行端 Redis 为准
-    ox = runtime_dict.get("online_executors") if isinstance(runtime_dict, dict) else None
-    skill_block = format_workspace_skills_block_from_executors(ox if isinstance(ox, list) else None)
-    active_skill = ""
-    if isinstance(runtime_dict, dict):
-        # 历史兼容：旧会话若在 Redis 中仍留有 active_skill_prompt，继续注入；新逻辑以 messages 内 isMeta user 为准
-        ap = str(runtime_dict.get("active_skill_prompt") or "").strip()
-        if ap:
-            active_skill = "\n\n【当前激活的技能（须遵循；旧版经 system 注入，新版见对话中的元用户消息）】\n\n" + ap + "\n"
+    """**遗留**：仅供 run 外的预览/估算路径（尺寸估算、Admin 导出与视觉测试）。
+    主对话的 system 唯一定义在 FlopsRunner.build_system_prompt（各段平铺）；本函数
+    必须与之逐段同序同分隔，待那些路径改走 Runner 干跑入口后删除。
+    skill_catalog_entries 已废弃保留签名。"""
+    _ = skill_catalog_entries
+    gl = glossary if glossary is not None else runtime_dict.get("glossary")
+    skills = format_executor_skills(runtime_dict.get("online_executors"))
     return (
-        build_system_prompt_plain_text(package_catalog=package_catalog, glossary=gl)
-        + "\n\n"
-        + format_available_packages_block(
-            package_catalog,
-            runtime_dict.get("opened_tool_packages") if isinstance(runtime_dict, dict) else None,
-        )
-        + ("\n\n" + skill_block if skill_block else "")
-        + "\n\n\n\nFlops 当前运行时上下文（只读，供查表使用）：\n\n"
-        + format_runtime_context_for_llm(
-            runtime_dict, opened_package_prompts=opened_package_prompts or ""
-        )
-        + active_skill
-        + REPLY_STYLE_AT_END
+        format_platform_rules(package_catalog, glossary=gl)
+        + "\n\n" + format_tool_packages(package_catalog, runtime_dict.get("opened_tool_packages"))
+        + ("\n\n" + skills if skills else "")
+        + RUNTIME_CONTEXT_HEADING + format_runtime_context(runtime_dict, opened_package_prompts=opened_package_prompts or "")
+        + format_active_skill(runtime_dict.get("active_skill_prompt"))
+        + REPLY_STYLE_SECTION
     )
 
 
@@ -700,7 +687,7 @@ def build_runtime_context_dict(
     client_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    仅包含运行时事实的上下文字典。供 format_runtime_context_for_llm 格式化为可读简报后注入第二条 system 消息。
+    仅包含运行时事实的上下文字典。供 format_runtime_context 格式化为可读简报后注入第二条 system 消息。
     client_context 为已规范化的宿主上下文（如 FlowDoc CoWriter），由 chat_v2 写入会话并传入。
     """
     d: Dict[str, Any] = {
@@ -723,7 +710,7 @@ def build_runtime_context_dict(
     return d
 
 
-def format_runtime_context_for_llm(
+def format_runtime_context(
     runtime_dict: Dict[str, Any],
     opened_package_prompts: str = "",
 ) -> str:

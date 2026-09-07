@@ -161,10 +161,16 @@ from llm_system.auxiliary_model import get_auxiliary_model_id as _get_auxiliary_
 from llm_system.prompts import (
     _LLM_EXECUTOR_SELECTION_POLICY,
     _LLM_RUNTIME_GLOSSARY,
-    build_chat_system_platform_tail,
+    REPLY_STYLE_SECTION,
+    RUNTIME_CONTEXT_HEADING,
+    format_active_skill,
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
+    format_executor_skills,
+    format_platform_rules,
+    format_runtime_context,
+    format_tool_packages,
 )
 from tools import sensitive_decision as _sens_dec
 from tools.chat_dispatch import (
@@ -1354,13 +1360,13 @@ class FlopsRunner(Runner):
             client_context=_cc_rt,
         )
         _baid = str(self.session.meta.get("bound_agent_id") or "").strip() or self.bound_agent
-        _mem_ref = build_platform_system_body_for_memory_dedupe(
-            _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
-        )
+        self._pkg_catalog, self._opened_prompts, self._runtime_ctx = _pkg_catalog, _opened_prompts, _runtime
+        # 记忆去重参照 = 去掉人设与记忆的 system —— 与实际注入的平台各段是同一份，不另拼。
+        _mem_ref = self.build_system_prompt("", "").strip()
         # 身份组装走内核形状：Runner 从 Agent **读**文本，再由可覆写的 build_system_prompt
         # 组织成 system。人设 = FlopsAgent.persona（SOUL 按绑定 agent 动态读）；记忆 =
         # Memory seam（reference_text 是产品去重参照，内核签名无此槽，故直调 seam）；
-        # 平台尾（工具简报/运行时事实/平台规则）每步变，其输入挂到 self 供 build_system_prompt 现场拼。
+        # 平台各段（规则/工具包/技能/运行时上下文…）的输入每步变，挂到 self 供 build_system_prompt 取用。
         # 字节与 prompts.build_chat_system_prompt_content 逐字相同（golden system 锁）。
         from .flops_memory import FlopsAgent, FlopsMemory   # 延迟：flops_memory 反向 import 本模块
         _agent = self.agent
@@ -1376,7 +1382,6 @@ class FlopsRunner(Runner):
             _mem_sec = get_agent_memory_system_section_text(
                 app_state.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
             )
-        self._pkg_catalog, self._opened_prompts, self._runtime_ctx = _pkg_catalog, _opened_prompts, _runtime
         _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
         if _SYSTEM_TAP is not None:
             _SYSTEM_TAP(_sys_content)
@@ -1386,31 +1391,45 @@ class FlopsRunner(Runner):
         )
 
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
-        """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）。
+        """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）—— 各段平铺。
 
-        三段直接相连：连接符为空、不 strip —— 逐字节复现迁移前
-        prompts.build_chat_system_prompt_content，golden 的 *.system.txt 锁着。
-        与内核默认版约定相反：内核拿的是 strip 过的干净文本、由连接符补 "\n\n"；
-        这里每段**自带**首尾换行（SOUL 段与衔接句均以 \n\n 结尾、平台尾以标题行开头），
-        连接符必须为空 —— 再加分隔就是四个换行，golden 立刻漂移（决策①：产品字节为准）。
+        各段直接相连，分隔符写在段前、不 strip：逐字节复现迁移前 prompts 侧的拼法，
+        golden 的 *.system.txt 锁着。与内核默认版相反（内核拿 strip 过的干净文本、
+        由连接符补空行），这里人设与记忆两段自带首尾换行，平台各段的空行在本函数里写明。
+        run 外的预览/估算路径暂用 prompts.build_chat_system_platform_tail 复刻，须与本函数同序。
+
+        **纯函数，不做 I/O**：慢的都在取材料那层（persona/recall 的 Redis 读、_prepare_step
+        取目录与在线执行端，实测每步合计约 3.5 ms），本函数只拼字符串（约 0.1 ms），
+        所以可以被调两次（去重参照 + 真拼）。往段里加东西别顺手塞数据库查询。
         """
         sections: List[str] = []
 
-        # 人设：FlopsAgent.persona 给的【用户 SOUL】段 + 身份衔接句。SOUL 按会话绑定
-        # agent 从 agent:{uid}:{aid} 动态读（与记忆同库）；用户没写 SOUL 时是默认人设。
+        # 人设：FlopsAgent.persona 给的【用户 SOUL】段 + 身份衔接句，尾部自带空行。
+        # SOUL 按会话绑定 agent 从 agent:{uid}:{aid} 动态读（与记忆同库）；用户没写时是默认人设。
         sections.append(agent_soul)
 
-        # 记忆：FlopsMemory.recall 给的记忆段 = 长期 MEMORY + 近期 MEMORY_RECENT，已与
-        # 平台尾去重（reference_text）。没记忆时为空串；加密 agent 缺 K_agent 时是降级文案。
+        # 记忆：FlopsMemory.recall 给的记忆段 = 长期 MEMORY + 近期 MEMORY_RECENT，已与下面
+        # 平台各段去重。没记忆时为空串；加密 agent 缺 K_agent 时是降级文案。
         sections.append(agent_memory)
 
-        # 平台尾 = 平台身份与规则（含术语）+ 工具包目录 + 执行端技能块 + 运行时上下文
-        # （日期/设备/开着的包）+ 激活技能 + 回复风格。三个输入是本步事实，_prepare_step
-        # 每步刷新到 self 上。改这些段的内容去 prompts.py，别在这里拼。
-        sections.append(build_chat_system_platform_tail(
-            self._pkg_catalog, self._runtime_ctx, self._opened_prompts,
-            glossary=self._runtime_ctx.get("glossary"),
-        ))
+        # 平台身份与规则（含术语表）：Flops 是什么、行事原则。静态，与会话无关。
+        sections.append(format_platform_rules(self._pkg_catalog, glossary=self._runtime_ctx.get("glossary")))
+
+        # 工具包目录：有哪些包、哪些已打开。前空一行。
+        sections.append("\n\n" + format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages")))
+
+        # 执行端技能：各在线执行端的 workspace_skills。没有在线执行端时整段不出现。
+        skills = format_executor_skills(self._runtime_ctx.get("online_executors"))
+        sections.append("\n\n" + skills if skills else "")
+
+        # 运行时上下文：日期、设备、开着的包、技能 overlay 等只读事实，固定标题起头。
+        sections.append(RUNTIME_CONTEXT_HEADING + format_runtime_context(self._runtime_ctx, opened_package_prompts=self._opened_prompts))
+
+        # 激活技能（旧版兼容）：老会话 Redis 里残留的 active_skill_prompt；新逻辑走对话内元用户消息。
+        sections.append(format_active_skill(self._runtime_ctx.get("active_skill_prompt")))
+
+        # 回复风格：谈吐要求，固定收尾。
+        sections.append(REPLY_STYLE_SECTION)
 
         return "".join(sections)
 
