@@ -228,9 +228,13 @@ class Runner:
             logger.exception("on_run_end failed run=%s", self.run.id)
 
     async def loop(self) -> RunStatus:
-        """步循环：调 LLM → 落 assistant → 分发工具 → 判断是否继续。"""
-        max_steps = getattr(self.runtime, "max_steps", -1)
+        """步循环。每一圈三段：步前守卫 → 跑一步（:meth:`run_step`）→ 步后判定这轮是否到头。
+
+        返回的是这一轮的终态：DONE（收束 / 步数用尽）、STOPPED（被停止）、SUSPENDED（等用户拍板）。
+        """
+        max_steps = self.runtime.max_steps          # -1 = 不限
         while True:
+            # ── 步前守卫：还该不该跑下一步 ──────────────────────────────────
             if self.run.stop_requested:
                 await self.on_cancelled()
                 await self.emit(_ev.Cancelled())
@@ -239,25 +243,26 @@ class Runner:
                 await self.emit(_ev.LoopFinished(reason="max_steps"))
                 return RunStatus.DONE
 
-            if not await self.run_step():
+            # ── 跑一步：调 LLM → 落 assistant → 派发工具 ───────────────────
+            step_completed = await self.run_step()
+            if not step_completed:
                 # 流式或工具分发途中被打断 —— 不等这一步跑完
                 await self.on_cancelled()
                 await self.emit(_ev.Cancelled())
                 return RunStatus.STOPPED
 
+            # ── 步后判定：这轮到头了吗 ─────────────────────────────────────
             if self.suspend_marker is not None:
                 return RunStatus.SUSPENDED     # 停在等用户拍板处，等另一次请求续起
             if self.stopped_reason:
                 await self.emit(_ev.LoopFinished(reason=self.stopped_reason))
                 return RunStatus.DONE
-
             if self.reply_rescue is not None and not self.reply_rescue.get("applied"):
                 # 静默救回已武装：不进收束判定，直接追加一步 ——
                 # ``apply_reply_rescue`` 会在下一步的请求上注入引导。
                 # 次数上限在 arm 处把守，这里不会循环。
                 self.step += 1
                 continue
-
             if not await self.should_continue():
                 await self.on_loop_end()
                 await self.emit(_ev.LoopFinished(reason="stop"))

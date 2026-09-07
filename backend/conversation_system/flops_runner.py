@@ -720,7 +720,6 @@ class FlopsRunner(Runner):
         self.tools_tok: Any = None
         self.stream_initial_title: Any = None
         self._session_log: Any = None
-        self.max_steps = -1
         # ── 每步 LLM 流累积态（_k_prepare_step 每步复位）─────────────────
         self.assistant_message = ""
         self.reasoning_message_content = ""
@@ -2006,7 +2005,6 @@ class FlopsRunner(Runner):
         self.background_trigger = req.background_trigger
         self.send_queue_trigger = req.send_queue_trigger
         self.thinking_strength_request = req.thinking_strength
-        self.max_steps = getattr(self.runtime, "max_steps", -1)
         self.usage_stats_at_request_start = self.session.meta.get("usage_stats")
         self.ask_poll = self._ask_poll
         self.ask_timeout_result = {
@@ -2581,7 +2579,7 @@ class FlopsRunner(Runner):
             )
 
         # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
-        _max_steps_label = "无限制" if self.max_steps < 0 else str(self.max_steps)
+        _max_steps_label = "无限制" if self.runtime.max_steps < 0 else str(self.runtime.max_steps)
         logger.info(
             f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
         )
