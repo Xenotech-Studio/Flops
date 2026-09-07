@@ -38,20 +38,22 @@ from __future__ import annotations
 
 from typing_extensions import override
 import asyncio
+import json
 import logging
+from datetime import datetime
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, cast, Set
 
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session
 from .execution import Run, RunStatus
-from .interaction import UNSET, Interaction, InteractionKind, StepPlan
+from .interaction import UNSET, Interaction, InteractionKind, InteractionRequest, StepPlan
 from .loop import (
     _result_to_content,  # pyright: ignore[reportPrivateUsage]
     _StreamAccumulator,  # pyright: ignore[reportPrivateUsage]
     _tc_to_openai,  # pyright: ignore[reportPrivateUsage]
 )
-from flops_agent.entities.query import Query
+from flops_agent.entities.query import Contributor, Query
 from flops_agent.entities.session import Session
 
 if TYPE_CHECKING:  # 只给静态分析看：runtime.py 反向 import 本模块，运行期不能真 import
@@ -422,9 +424,14 @@ class Runner:
                 result = {"error": str(e)}
 
             # 工具可能并未给出终态，而是「要一个人来定夺」
+            if isinstance(result, InteractionRequest):
+                return await self._suspend_for(call, index, result)
             interaction = await self.after_execute(call, result, index)
             if interaction.kind is InteractionKind.SUSPEND:
                 self.suspend_marker = dict(interaction.marker)
+                tcid = str(self.suspend_marker.get("tool_call_id") or getattr(call, "id", "") or "")
+                if tcid:
+                    self.session.truncate_tool_calls_after(tcid)
                 await self.emit(_ev.Suspended(self.suspend_marker))
                 return False
             if interaction.kind is InteractionKind.WAIT:
@@ -465,7 +472,14 @@ class Runner:
           要接着派发；再调一次 LLM 会让模型重复请求同一批工具。
         * **桥接** —— 产品替 agent 直接注入一次调用（如把子 agent 抛回的问题
           原样转呈给用户）。
+
+        另一类情形是「续起」：本轮是用户对挂起交互的回应（``Contributor.ANSWER``），首步先把
+        回应注入成工具结果（:meth:`apply_answer`），再让模型看着它继续；没有可应用的待答交互
+        就直接收束，不调模型。
         """
+        if self.step == 0 and self.query is not None and self.query.by is Contributor.ANSWER:
+            if not await self.apply_answer():
+                return StepPlan.finish("no_pending_interaction")
         return StepPlan.call_llm()
 
     async def prepare_dispatch(self, tool_calls: List[Any]) -> Optional[List[Any]]:
@@ -484,6 +498,86 @@ class Runner:
         它们依赖流里累积的东西（usage、finish_reason），又必须早于消息成型。
         """
         return None
+
+    async def _suspend_for(self, call: Any, index: int, req: InteractionRequest) -> bool:
+        """工具要问人：记标记、截尾、发「请回应」与 Suspended，本轮挂起。"""
+        tcid = str(getattr(call, "id", "") or "")
+        marker = self.interaction_marker(call, index, req)
+        self.suspend_marker = marker
+        if tcid:
+            self.session.truncate_tool_calls_after(tcid)
+        self.runtime.mark_session_suspended(self.session, marker)
+        await self.on_interaction_requested(req, call, index)
+        await self.emit(_ev.InteractionRequested(
+            kind=req.kind, index=index, tool_name=call.function.name, tool_call_id=tcid, payload=dict(req.payload),
+        ))
+        await self.emit(_ev.Suspended(marker))
+        return False
+
+    def interaction_marker(self, call: Any, index: int, req: InteractionRequest) -> Dict[str, Any]:
+        """挂起标记的内容（会话 meta 里的待答交互）。覆写点：宿主可多记几个字段。"""
+        return {
+            "kind": req.kind,
+            "tool_call_id": str(getattr(call, "id", "") or ""),
+            "tool_name": call.function.name,
+            "index": index,
+            "payload": dict(req.payload),
+            "run_id": self.run.id,       # 归属：别的 run 收束时的守卫清除据此判断"那轮还活着"而不动它
+            "created_at": datetime.now().isoformat(),
+        }
+
+    async def on_interaction_requested(self, req: InteractionRequest, call: Any, index: int) -> None:
+        """有工具要问人了（挂起之前）。覆写点：推送通知、旁路记录……默认什么都不做。"""
+        return None
+
+    async def resolve_interaction(self, pending: Dict[str, Any], query: Query) -> Any:
+        """把用户的回应翻成挂起那次调用的**工具结果**。覆写点。
+
+        ``pending`` 是会话上的待答交互（``interaction_marker`` 记的），``query`` 是这轮的
+        ``Contributor.ANSWER`` 贡献。返回 None 表示"还没法定"（回应缺失）→ 本轮不调模型直接收束。
+        默认：把 ``query.content`` 原样当 answers。宿主按 ``pending["kind"]`` 分派：问答 / 确认 /
+        授权各自怎么变成结果（确认通过可能还要真的把那次调用执行掉）。
+        """
+        if query.content is None or (isinstance(query.content, str) and not query.content.strip()):
+            return None
+        return {"status": "answered", "answers": query.content}
+
+    async def apply_answer(self) -> bool:
+        """续起：把 ``Contributor.ANSWER`` 贡献注入成挂起调用的工具结果，清挂起标记，落库，
+        发 :class:`InteractionResolved`。返回是否注入（False = 没有可应用的待答交互）。"""
+        query = self.query
+        if query is None or query.by is not Contributor.ANSWER:
+            return False
+        pending = self.session.pending_interaction
+        if not pending:
+            return False
+        tcid = str(pending.get("tool_call_id") or "")
+        if not tcid or self.session.has_tool_result(tcid):
+            return False                                   # 已应答过（幂等）
+        result = await self.resolve_interaction(pending, query)
+        if result is None:
+            return False
+        tool_name = str(pending.get("tool_name") or "")
+        if not self.session.has_tool_call(tcid):
+            # 挂起调用不在当前历史里（被后续改写 / 解密丢失）：补一条合成 assistant 调用，让紧随其后的
+            # 工具结果成对有效，否则悬空的 tool 结果会被丢弃、模型拿不到答案。
+            self.session.append({
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": tcid, "type": "function", "function": {"name": tool_name, "arguments": "{}"}}],
+            })
+        self.session.append({
+            "role": "tool", "tool_call_id": tcid,
+            "content": json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result,
+        })
+        self.session.clear_pending_interaction()
+        self.runtime.clear_session_suspended(
+            self.session.session_id, owner_id=self.session.owner_id, reason="answered",
+        )
+        await self.persist()
+        await self.emit(_ev.InteractionResolved(
+            kind=str(pending.get("kind") or ""), tool_name=tool_name, tool_call_id=tcid, result=result,
+        ))
+        return True
 
     async def after_execute(self, call: Any, result: Any, index: int) -> Interaction:
         """工具跑完，但结果可能不是终态 —— 要不要停下等人拍板。
@@ -601,6 +695,8 @@ class Runner:
         """把这次的贡献落进历史。空 Query（或没有 Query）= 从现状接着跑。"""
         if self.query is None or self.query.is_empty:
             return
+        if self.query.by is Contributor.ANSWER:
+            return              # 回应不是一句话：它在 plan_step 里变成挂起调用的工具结果
         self.session.append({"role": "user", "content": self.query.content})
 
     async def build_request(self) -> Dict[str, Any]:

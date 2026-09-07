@@ -252,6 +252,47 @@ class Session:
         self._renamed = True
 
     @property
+    def pending_interaction(self) -> Optional[Dict[str, Any]]:
+        """会话上记着的待答交互（挂起标记）；没有则 None。"""
+        raw: Any = (self.meta or {}).get(self.suspended_field)
+        if isinstance(raw, dict) and raw:
+            return cast(Dict[str, Any], raw)
+        return None
+
+    def clear_pending_interaction(self) -> None:
+        if self.meta:
+            self.meta.pop(self.suspended_field, None)
+
+    def truncate_tool_calls_after(self, tool_call_id: str) -> bool:
+        """挂起时把挂起调用**之后**的同批 tool_calls 裁掉：它们没执行也不会执行，留着会在续起时
+        成为悬空调用。返回是否改动。宿主消息形态另有密文副本等伴生字段的，覆写时一并清。"""
+        for msg in reversed(self.messages):
+            if msg.get("role") != "assistant" or not isinstance(msg.get("tool_calls"), list):
+                continue
+            calls = cast(List[Any], msg["tool_calls"])
+            for k, tc in enumerate(calls):
+                if isinstance(tc, dict) and str(cast(Dict[str, Any], tc).get("id") or "") == tool_call_id:
+                    if k + 1 < len(calls):
+                        msg["tool_calls"] = calls[: k + 1]
+                        return True
+                    return False
+        return False
+
+    def has_tool_call(self, tool_call_id: str) -> bool:
+        for msg in self.messages:
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in cast(List[Any], msg["tool_calls"]):
+                    if isinstance(tc, dict) and str(cast(Dict[str, Any], tc).get("id") or "") == tool_call_id:
+                        return True
+        return False
+
+    def has_tool_result(self, tool_call_id: str) -> bool:
+        return any(
+            msg.get("role") == "tool" and str(msg.get("tool_call_id") or "") == tool_call_id
+            for msg in self.messages
+        )
+
+    @property
     def opened_packages(self) -> List[str]:
         """已打开的工具包路径（只含合法的 ``/tools/...`` 子路径，保持存储顺序）。"""
         raw: Any = (self.meta or {}).get(self.opened_packages_field)

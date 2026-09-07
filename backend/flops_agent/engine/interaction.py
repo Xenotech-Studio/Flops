@@ -74,6 +74,20 @@ class Interaction:
         return cls(InteractionKind.SUSPEND, marker=m)
 
 
+@dataclass
+class InteractionRequest:
+    """工具 handler 的一种返回值：「这一步我做不了主，要问人」。
+
+    内核看到它就把这一轮**挂起**（``handle_tool_call`` → SUSPEND）：发 :class:`InteractionRequested`
+    与 :class:`Suspended`，在会话上记下待答交互（kind / tool_call_id / payload），本轮以 SUSPENDED
+    收束。用户的回应以 ``Query(by=Contributor.ANSWER)`` 起下一轮，内核把它变成这次调用的工具结果
+    （``Runner.apply_answer``），模型接着跑 —— 对模型而言这就是一个返回用户答案的普通工具。
+    """
+
+    kind: str
+    payload: Dict[str, Any] = field(default_factory=_empty_dict)
+
+
 class StepPlan:
     """本步该怎么开始。
 

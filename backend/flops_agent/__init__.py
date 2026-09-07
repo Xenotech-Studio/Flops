@@ -126,6 +126,9 @@ from .engine.runtime import AgentRuntime, Runtime
 from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import DEFAULT_REGISTRY, ToolContext, ToolRegistry
 from .tools.navigation import register_navigation_tools
+from .tools.ask_user import register_ask_user_question
+from .engine.interaction import InteractionRequest
+from .entities.events import InteractionRequested, InteractionResolved
 from .wire import WIRE_TYPES, WireCodec, DEFAULT_CODEC, event_to_wire, to_sse, delivery_to_sse
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
@@ -202,6 +205,10 @@ __all__ = [
     "ToolRegistry",
     "DEFAULT_REGISTRY",
     "register_navigation_tools",
+    "register_ask_user_question",
+    "InteractionResolved",
+    "InteractionRequested",
+    "InteractionRequest",
     # 控制信号
     "ToolGate",
     "ToolAction",

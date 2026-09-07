@@ -43,6 +43,8 @@ WIRE_TYPES: Dict[Type[Any], str] = {
     _ev.StepCompleted: "step_completed",
     _ev.LoopFinished: "loop_finished",
     _ev.Suspended: "suspended",
+    _ev.InteractionRequested: "interaction_requested",
+    _ev.InteractionResolved: "interaction_resolved",
     _ev.Cancelled: "cancelled",
     _ev.Error: "error",
     _ev.LLMStreamRetrying: "llm_retrying",
@@ -139,6 +141,17 @@ class WireCodec:
             if event.send_queue_pending is not None:
                 out["send_queue_pending"] = event.send_queue_pending
             out["done"] = True    # 惯例终止位：前端据此关流，不必额外记 reason 表
+        elif isinstance(event, _ev.InteractionRequested):
+            out["kind"] = event.kind
+            out["index"] = event.index
+            out["tool_name"] = event.tool_name
+            out["tool_call_id"] = event.tool_call_id
+            out["payload"] = _jsonable(event.payload)
+        elif isinstance(event, _ev.InteractionResolved):
+            out["kind"] = event.kind
+            out["tool_name"] = event.tool_name
+            out["tool_call_id"] = event.tool_call_id
+            out["result"] = _jsonable(event.result)
         elif isinstance(event, _ev.Suspended):
             out["marker"] = _jsonable(event.marker)
             out["done"] = True

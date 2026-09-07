@@ -146,6 +146,31 @@ class Suspended:
 
 
 @dataclass
+class InteractionRequested:
+    """一次工具调用要一个人来定夺（挂起之前发给订阅者的「请回应」）。
+
+    ``kind`` 标识交互种类（如 ``ask_user_question``）；``payload`` 是要给用户看的内容（问题与
+    选项…）；``tool_call_id`` 供客户端把回应对回这次调用。紧随其后是 :class:`Suspended`。
+    """
+
+    kind: str
+    index: int
+    tool_name: str
+    tool_call_id: str
+    payload: Dict[str, Any] = field(default_factory=_empty_dict)
+
+
+@dataclass
+class InteractionResolved:
+    """续起时用户的回应已作为工具结果注入历史。客户端据 ``tool_call_id`` 把那张挂起卡置为完成。"""
+
+    kind: str
+    tool_name: str
+    tool_call_id: str
+    result: Any = None
+
+
+@dataclass
 class Cancelled:
     """The run was cancelled (client abort / worker cancel)."""
 
@@ -239,6 +264,8 @@ __all__ = [
     "StepCompleted",
     "LoopFinished",
     "Suspended",
+    "InteractionRequested",
+    "InteractionResolved",
     "Cancelled",
     "Error",
     "LLMStreamRetrying",
