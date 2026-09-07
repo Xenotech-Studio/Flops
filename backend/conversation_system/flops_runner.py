@@ -644,6 +644,11 @@ class RunTimeline:
         return max(0, _t_end - _t_text)
 
 
+class PreflightError(RuntimeError):
+    """开场门槛不过（没有可用模型 / 供应商 Key 未配）：文案即 str(exc)，经内核 describe_error
+    原样上 Error 帧，终态 FAILED。曾是发 Error 帧后 return DONE（loop 外壳消融第 4 步改）。"""
+
+
 class FlopsRunner(Runner):
     """Flops 的一轮对话执行。**内核 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
     步循环（max_steps / 取消 / step++ / should_continue / 收束 + 终帧）归内核，
@@ -682,7 +687,7 @@ class FlopsRunner(Runner):
         self.bound_agent = ""
         self.model_for_user = ""
         self._usage_ctx_token: Any = None        # on_loop_start 装、_reset_step_contexts 撤
-        self._loop_completed = False              # super().loop() 正常返回后置 True（finalize 据此推 turn_done）
+        self._error_message = ""                  # describe_error 记下的用户文案，finalize 失败推送用
         self._llm_proxy_ctx: Any = None
         self.msgs_before_context_cache: Any = None
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
@@ -828,9 +833,23 @@ class FlopsRunner(Runner):
                 self.tts_synth.finish()
             except Exception:
                 pass
-        if getattr(self, "_loop_completed", False):
-            _total_dur = time.time() - (self.request_start_time or time.time())
-            # 满 60s 的常规阈值；或任一台手机开着播报开关时不卡阈值，不到 60s 也把用户叫回来
+        _total_dur = time.time() - (self.request_start_time or time.time())
+        if status is RunStatus.FAILED:
+            # 失败推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来（文案来自 describe_error）
+            _msg = self._error_message or "本轮对话发生错误"
+            logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} ========== 错误处理完成 ==========")
+            logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} 总耗时: {_total_dur:.2f}秒")
+            spawn_push(apns_push_event(
+                app_state.redis_client_user, self.user_id, kind="turn_failed",
+                title="Flops 本轮中断",
+                body=(_msg[:80] + "…") if len(_msg) > 80 else _msg,
+                conversation_id=self.conversation_id,
+                extra={"duration_ms": int(_total_dur * 1000)},
+                dedup_ttl=60,
+            ))
+        elif status in (RunStatus.DONE, RunStatus.SUSPENDED):
+            # 完成推送：满 60s 的常规阈值；或任一台手机开着播报开关时不卡阈值。用户主动停止
+            # （STOPPED）不推"已完成"—— 曾在 loop 外壳里连软停止也推，第 4 步收掉。
             if _total_dur >= 60.0 or _has_broadcasting_phone(app_state.redis_client_user, self.user_id):
                 spawn_push(apns_push_event(
                     app_state.redis_client_user, self.user_id, kind="turn_done",
@@ -874,129 +893,6 @@ class FlopsRunner(Runner):
             tap(s)
         await super().emit(s)
         await asyncio.sleep(0)
-
-    async def loop(self) -> RunStatus:
-        """chat_v2 一轮的生命周期外壳 —— **步循环归内核**。开场已迁 ``on_loop_start``
-        （loop 外壳消融第 2 步：请求事实、TTS、prelude 帧、``_assemble_run_context``、模型 /
-        用量 / 代理上下文）。本壳只剩：模型/Key 门槛 + 入场帧 → ``super().loop()``（内核
-        步循环：max_steps / 取消 / step++ / suspend / should_continue / LoopFinished，驱动本类
-        ``run_step``）→ 错误归类 → 收尾。门槛与收场分别是第 4 / 第 3 步的事。
-
-        错误分两层：内层（门槛起）走 ``error_reporting`` 归类出用户可读文案；外层只能发裸
-        ``{'error': str(exc), 'done': True}`` 兜底帧。开场（``on_loop_start``）里的异常不经此壳：
-        内核 ``drive`` 记 FAILED、经 ``describe_error`` 发 Error。
-        收场不在此：finalize（TTS / 会话日志 / 上下文 / 完成推送）→ 内核 run.finish →
-        on_run_end（teardown）。SIGTERM cancel 路径下 finish 内的 await 再抛 CancelledError
-        时 on_run_end 不执行（密钥登记留给 recovery，设计如此）。"""
-        _final_status = RunStatus.DONE
-        request_id = self.request_id
-        request_start_time = self.request_start_time
-        conversation = self.session.meta
-        model_for_user = self.model_for_user
-        try:
-            try:
-                # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
-                if not model_for_user or not str(model_for_user).strip():
-                    logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
-                    error_msg = "当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。"
-                    await self.emit(_ev.Error(error_msg))
-                    return RunStatus.DONE
-
-                # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
-                _api_key = get_litellm_api_key(model_for_user)
-                if not _api_key or not str(_api_key).strip():
-                    logger.error(f"[{request_id}] {_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-                    error_msg = "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。"
-                    await self.emit(_ev.Error(error_msg))
-                    return RunStatus.DONE
-
-                if self.stream_initial_title is not None:
-                    await self.emit(_ev.ProductEvent('conversation_title', {'type': 'conversation_title', 'title': self.stream_initial_title, 'conversation_id': self.conversation_id}))
-
-                # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支
-                # set_active_kconv → 装载解密），是算投影的**唯一正确时机**。GET 只读路径
-                # 无钥匙、content 是占位符，那条已不再产出投影。客户端缓存此真投影并覆盖。
-                try:
-                    _proj_conv = dict(conversation)
-                    _proj_conv["messages"] = self.chat_messages
-                    # to_thread：上下文环 L1 投影（含 repair 第 3 遍 + 计数）是同步 CPU；丢线程池。
-                    _proj_l1 = await asyncio.to_thread(
-                        build_context_projection_l1_for_api,
-                        _proj_conv,
-                        primary_system_l1_chars=self.primary_cc,
-                        tools_schema_l1_chars=self.tools_cc,
-                        primary_system_l1_tokens=self.primary_tok,
-                        tools_schema_l1_tokens=self.tools_tok,
-                        model_id=self.main_model_for_compress or str(conversation.get("model") or ""),
-                    )
-                    _proj_l1["plaintext_available"] = True
-                    # 纯数字投影落库：E2E 只读 GET 无 K_conv 时据此快照直接回数字环。
-                    # 随本 run 末尾保存一并落 Redis 根 meta + SQLite。每次发消息都刷新一次。
-                    try:
-                        _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
-                        _proj_snap["as_of"] = datetime.now().isoformat()
-                        conversation["context_projection_snapshot"] = _proj_snap
-                    except Exception:
-                        pass
-                    await self.emit(_ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': self.conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False))
-                except Exception as _proj_emit_err:
-                    logger.debug(
-                        f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
-                    )
-
-                # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
-                _max_steps_label = "无限制" if self.max_steps < 0 else str(self.max_steps)
-                logger.info(
-                    f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
-                )
-
-                if self.run is not None and _executor_inflight_cancel is not None:
-                    # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
-                    _uid, _cid = self.user_id, self.conversation_id
-                    self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
-
-                # 内核 loop() 驱动本类 run_step —— 步循环（max_steps / 取消 / step++ /
-                # should_continue / 收束 + 终帧）归内核；run_step 只是一步的产品步体。
-                # 硬取消（task.cancel）的打断快照 + Cancelled 帧由内核 drive 经 on_cancelled 统一做。
-                _final_status = await super().loop()
-                self._loop_completed = True          # 完成推送在 finalize 里据此判定（异常路径不推 turn_done）
-            except Exception as e:
-                import traceback
-                # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
-                _pfx = f"[{request_id}] {_time_offset(request_start_time)} "
-                logger.error(f"{_pfx}========== 发生错误 ==========")
-                for _line in _err_report.diagnostic_lines(e):
-                    logger.error(_pfx + _line)
-                logger.error(f"{_pfx}错误堆栈:")
-                traceback.print_exc()
-
-                _cur_model = self.model_for_user or model_for_user
-                error_msg, _err_category = _err_report.classify_user_facing_error(str(e), _cur_model)
-                _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
-                _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")
-                await self.emit(_ev.Error(error_msg))
-                total_duration = time.time() - request_start_time
-                logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 错误处理完成 ==========")
-                logger.info(f"[{request_id}] {_time_offset(request_start_time)} 总耗时: {total_duration:.2f}秒")
-
-                # 失败/异常推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来
-                spawn_push(apns_push_event(
-                    app_state.redis_client_user,
-                    self.user_id,
-                    kind="turn_failed",
-                    title="Flops 本轮中断",
-                    body=(error_msg[:80] + "…") if isinstance(error_msg, str) and len(error_msg) > 80 else (error_msg or "本轮对话发生错误"),
-                    conversation_id=self.conversation_id,
-                    extra={"duration_ms": int(total_duration * 1000)},
-                    dedup_ttl=60,
-                ))
-        except Exception as exc:
-            fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
-            await self.emit(fallback)
-        # 收场（TTS 收尾 / 会话日志 / 上下文撤销 / 完成推送）在 finalize；run.finish 由内核 drive 做；
-        # finish 之后的 teardown 在 on_run_end。异常兜底路径 _final_status 保持 DONE（错误已以帧
-        # 形态告知，与历史行为一致；改为 FAILED 是第 4 步）。
-        return _final_status
 
     def _derive_wire_tail_placeholder(self) -> bool:
         """续写口径（continue / reload 续跑）且会话**以未完的助手回复收尾**（内核
@@ -2637,6 +2533,84 @@ class FlopsRunner(Runner):
         self._llm_proxy_ctx.__enter__()
         logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
         logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
+
+        # ── 门槛（loop 外壳消融第 4 步：曾是发 Error 帧后 return DONE，现抛 PreflightError →
+        #    内核 drive 记 FAILED、经 describe_error 原文发 Error 帧；store 里如实记 failed）──
+        # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
+        if not model_for_user or not str(model_for_user).strip():
+            logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
+            raise PreflightError("当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。")
+        # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
+        _api_key = get_litellm_api_key(model_for_user)
+        if not _api_key or not str(_api_key).strip():
+            logger.error(f"[{request_id}] {_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
+            raise PreflightError("当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。")
+
+        # ── 入场帧：标题 / 上下文投影 ──
+        if self.stream_initial_title is not None:
+            await self.emit(_ev.ProductEvent('conversation_title', {'type': 'conversation_title', 'title': self.stream_initial_title, 'conversation_id': self.conversation_id}))
+        # 上下文环：此处 messages 已用 K_conv 解成真明文（chat_stream 加密分支
+        # set_active_kconv → 装载解密），是算投影的**唯一正确时机**。GET 只读路径
+        # 无钥匙、content 是占位符，那条已不再产出投影。客户端缓存此真投影并覆盖。
+        try:
+            _proj_conv = dict(conversation)
+            _proj_conv["messages"] = self.chat_messages
+            # to_thread：上下文环 L1 投影（含 repair 第 3 遍 + 计数）是同步 CPU；丢线程池。
+            _proj_l1 = await asyncio.to_thread(
+                build_context_projection_l1_for_api,
+                _proj_conv,
+                primary_system_l1_chars=self.primary_cc,
+                tools_schema_l1_chars=self.tools_cc,
+                primary_system_l1_tokens=self.primary_tok,
+                tools_schema_l1_tokens=self.tools_tok,
+                model_id=self.main_model_for_compress or str(conversation.get("model") or ""),
+            )
+            _proj_l1["plaintext_available"] = True
+            # 纯数字投影落库：E2E 只读 GET 无 K_conv 时据此快照直接回数字环。
+            # 随本 run 末尾保存一并落 Redis 根 meta + SQLite。每次发消息都刷新一次。
+            try:
+                _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
+                _proj_snap["as_of"] = datetime.now().isoformat()
+                conversation["context_projection_snapshot"] = _proj_snap
+            except Exception:
+                pass
+            await self.emit(_ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': self.conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False))
+        except Exception as _proj_emit_err:
+            logger.debug(
+                f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
+            )
+
+        # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
+        _max_steps_label = "无限制" if self.max_steps < 0 else str(self.max_steps)
+        logger.info(
+            f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环，最大步数: {_max_steps_label}"
+        )
+        if self.run is not None and _executor_inflight_cancel is not None:
+            # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
+            _uid, _cid = self.user_id, self.conversation_id
+            self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
+
+    def describe_error(self, exc: BaseException) -> str:
+        """内核 drive() 在 finalize 之前调：把本轮失败翻成用户可读文案（Error 帧的 message）。
+        门槛失败（PreflightError）原文即文案；其余经 llm_system.error_reporting 归类（额度 /
+        模型不存在 / 上下文超长……），诊断字段与堆栈只进日志。文案记在 self._error_message
+        供 finalize 的失败推送用。"""
+        _pfx = f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+        if isinstance(exc, PreflightError):
+            self._error_message = str(exc)
+            return self._error_message
+        import traceback
+        # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
+        logger.error(f"{_pfx}========== 发生错误 ==========")
+        for _line in _err_report.diagnostic_lines(exc):
+            logger.error(_pfx + _line)
+        logger.error(f"{_pfx}错误堆栈:")
+        traceback.print_exc()
+        error_msg, _err_category = _err_report.classify_user_facing_error(str(exc), self.model_for_user)
+        _log = logger.warning if _err_report.is_expected_category(_err_category) else logger.error
+        _log(f"{_pfx}错误归类: {_err_category} — {error_msg.splitlines()[0]}")
+        self._error_message = error_msg
+        return error_msg
 
     def _reset_step_contexts(self) -> None:
         """撤掉 on_loop_start 装上的用量 contextvar 与 LLM 代理环境。幂等：loop 外壳收尾与

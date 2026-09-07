@@ -152,6 +152,7 @@ class Runner:
         """
         status = RunStatus.DONE
         error: Optional[BaseException] = None
+        error_message: Optional[str] = None
         cancelled = False
         try:
             await self.accept_query()
@@ -172,14 +173,22 @@ class Runner:
         except Exception as e:                      # noqa: BLE001 —— 终态要落到 Run 上
             logger.exception("runner failed run=%s", self.run.id)
             status, error = RunStatus.FAILED, e
+            try:
+                error_message = self.describe_error(e)
+            except Exception:
+                logger.exception("describe_error failed run=%s", self.run.id)
+                error_message = str(e) or type(e).__name__
+            # Error 事件经 Runner.emit 发（宿主的序列化边界在那里），finish 不再重复发。
+            # 顺序与"发帧 → finalize → finish"的历史一致：finalize 里收尾时错误已告知订阅者。
+            try:
+                await self.emit(_ev.Error(message=error_message, exc=e))
+            except Exception:
+                logger.exception("emit Error failed run=%s", self.run.id)
         try:
             await self.finalize(status)
         except Exception:
             logger.exception("runner finalize failed run=%s", self.run.id)
-        await self.run.finish(
-            status, error=error,
-            error_message=self.describe_error(error) if error is not None else None,
-        )
+        await self.run.finish(status, error=error, error_message=error_message, emit_error=False)
         if cancelled:
             await self._safe_on_run_end(status)
             raise asyncio.CancelledError()
@@ -191,9 +200,8 @@ class Runner:
         # 会话挂起标记（同族）：挂起收束 → 自动补写（宿主没在决策点自己 mark 时的
         # 电池；已 mark 则不覆盖 —— 宿主 payload 更丰）；正常收束 → 守卫清除，
         # 僵尸标记（指向已死 run）由此自愈。
-        # 判据用 suspend_marker 而非 status：宿主覆写的 loop() 外壳可能改写返回状态
-        # （Flops 的薄壳恒 return DONE —— 词汇对齐欠账，见产品 TODO），marker 是
-        # 挂起与否的直接信号，不经外壳之手。
+        # 判据用 suspend_marker 而非 status：宿主若覆写 loop() 可能改写返回状态，marker 是
+        # 挂起与否的直接信号，不经外壳之手（防御性；Flops 已不覆写 loop）。
         try:
             if self.suspend_marker is not None:
                 if self.suspend_marker and not (self.session.meta or {}).get(
@@ -584,6 +592,7 @@ class Runner:
 
         默认是异常原文。产品通常按供应商 / 模型归类成可读提示（额度用尽、模型不存在、
         上下文超长……），别把堆栈或内部标识直接给用户。只翻文案，不改终态。
+        在 ``finalize`` **之前**调（``drive`` 的 except 里），产品可顺手记下文案供 finalize 用（如失败推送）。
         """
         return str(exc) or type(exc).__name__
 

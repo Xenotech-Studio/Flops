@@ -1,7 +1,7 @@
 # 一次聊天请求的代码走读
 
 > 按执行顺序走一遍：用户发一条消息，到 system prompt 拼好发给模型，再到上下文环的数字被读回来。
-> 截至 2026-09-07（commit 85de253 之后）。代码引用的写法：链接文字是反引号包住的一段**唯一片段**，链接目标是文件路径；片段须在目标文件里恰好出现一次，
+> 代码引用的写法：链接文字是反引号包住的一段**唯一片段**，链接目标是文件路径；片段须在目标文件里恰好出现一次，
 > `scripts/check_doc_refs.py` 在 pre-commit / CI 里校验，文档过期会被当场逮住。不用行号——行号会漂。
 > 每站只说"在哪、做什么、为什么这样"。第四站是主循环的骨架，之后五站是循环里的关键环节。
 
@@ -83,61 +83,64 @@ run.task = asyncio.create_task(_drive())
 
 ## 第四站：主循环 `drive`
 
-后台协程里跑的就是 [`async def drive(self) -> RunStatus:`](../backend/flops_agent/engine/runner.py#L145)。它是一轮执行的总控，
-**产品没有覆写它**；后面五站都是它里面的环节。骨架（内核）：
+后台协程里跑的是 [`async def drive(self) -> RunStatus:`](../backend/flops_agent/engine/runner.py#L145)。一轮执行的
+整个生命周期都在这一个函数里，分三段：开场、步循环、收场。三段的**顺序、终态和守卫由内核定**，每一段里**具体
+做什么由产品经钩子提供**。下面把两者合在一张图里看：
 
 ```
 drive
-  accept_query            贡献落位：Query 进会话（新消息 append / 重答截断 …）
-  on_loop_start
-  loop                    ← 产品覆写了外壳，步循环仍是内核的（见下）
+  accept_query      贡献落位。产品：no-op —— 贡献在端点侧已经落位并持久化
+  on_loop_start     开场。产品：请求事实、TTS 合成器、prelude 帧、_assemble_run_context（第五站）、
+                    模型 / 用量 / 代理上下文、模型与 Key 门槛（不过则抛 PreflightError）、标题帧、投影帧、执行端取消回调
+  loop              步循环（内核）
     while True:
-      取消？→ STOPPED      max_steps 到？→ DONE
-      run_step            一步：plan_step → 调模型 → 落 assistant → 派发工具
-      挂起？→ SUSPENDED    should_continue？否 → DONE
+      stop_requested   → on_cancelled → Cancelled 帧 → STOPPED
+      max_steps 已到   → LoopFinished → DONE
+      run_step         一步（见下）
+      suspend_marker   → SUSPENDED，等另一次请求续起
+      should_continue  否 → on_loop_end → LoopFinished → DONE
       step += 1
-  finalize                finish 之前：落库、收场（产品：TTS / 会话日志 / 上下文撤销 / 完成推送）、安排记忆更新
-  run.finish(status)      RunStore 落终态；订阅者收到结束
-  撤会话活跃标记 / 处理挂起标记
-  on_run_end(status)      finish 之后：只做本轮资源释放（产品：密钥登记 / keystash）
-  （任务被取消：on_cancelled + Cancelled → finalize → finish → on_run_end → 原样上抛）
+  finalize          收场，在 finish 之前。产品：会话日志、上下文撤销、TTS 收尾、完成 / 失败推送、记忆更新（只在 DONE）
+  run.finish        终态落 store，订阅者收到结束
+  撤活跃标记 / 处理挂起标记（内核，带守卫）
+  on_run_end        在 finish 之后，只做释放。产品：密钥登记、keystash
 ```
 
-产品把开场放在内核钩子 `on_loop_start` 里（请求事实、TTS 合成器、prelude 帧、`_assemble_run_context`（第五站）、
-模型 / 用量 / 代理上下文）；[`async def loop(self) -> RunStatus:`](../backend/conversation_system/flops_runner.py#L878)
-仍是一层薄壳：模型 / Key 门槛 + 入场帧 → **`await super().loop()`**（步循环归内核，内核逐步调产品覆写的
-`run_step`）→ 错误归类成用户可读文案。收场已迁 `finalize` / `on_run_end`；剩下的门槛与错误归类正在消融进
-`describe_error`。
+**一步之内**（`run_step`，产品覆写步体，顺序与内核一致）：`plan_step`（含第六站 `_prepare_step`）→ `stream_llm`
+（第九站发请求、消费流）→ `build_reply` 落 assistant 轮 → 有工具调用则 `prepare_dispatch` + 逐个 `handle_tool_call`
+（挂起在这里返回）→ 吸收本步到达的插队输入 → 返回是否继续。
 
-一步之内（内核 `run_step`，产品覆写但顺序同）：`plan_step`（含第六站 `_prepare_step`）→ `stream_llm`（第九站发请求、
-消费流）→ `build_reply` 落 assistant 轮 → 有工具调用则 `prepare_dispatch` + 逐个 `handle_tool_call`（挂起就在这里返回）
-→ 吸收本步到达的插队输入 → 返回是否继续。
+**两条非常路径**：
 
-下面五站按这个顺序展开循环里的关键环节。
+- 异常：`describe_error` 把异常翻成用户可读文案（产品用 `error_reporting` 归类；门槛失败的原文即文案）→ 经
+  `Runner.emit` 发 Error 帧 → finalize → finish(FAILED) → on_run_end。
+- 任务被取消：显式停止后的硬取消先走 `on_cancelled`（产品：打断快照或尾注）+ Cancelled 帧；之后 finalize →
+  finish(STOPPED) → on_run_end → 把 CancelledError 原样上抛。会话标记不清，留给 recovery 续跑。
+
+后面五站按顺序展开开场、每步准备、system 建造与组织、发请求，以及 GET 怎么把结果读回来。
 
 ## 第五站：run 开始的一次性装配
 
-[`async def _assemble_run_context(`](../backend/conversation_system/flops_runner.py#L1014)，`loop` 里只跑一次：
+[`async def _assemble_run_context(`](../backend/conversation_system/flops_runner.py#L910)，`loop` 里只跑一次：
 
 1. 解析这场对话绑定的是哪个 agent（`self.bound_agent`）。
-2. [`_sys_text = await self._build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1048)：按本步事实**预建一份 system**，量出字符数 / token 数
+2. [`_sys_text = await self._build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L944)：按本步事实**预建一份 system**，量出字符数 / token 数
    （`primary_cc` / `primary_tok`）交给紧随其后的压缩规划；文本连同当时的事实存进 `_prebuilt_system_prompt` 给首步复用。
-   以前这里为量尺寸另拼一整套（含 Redis 读），现在建一次。
 3. tools schema 估长、上下文压缩规划、入口 drain、LLM 投影消息。
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../backend/conversation_system/flops_runner.py#L1237)（由 `plan_step` 调）：
+[`async def _prepare_step(`](../backend/conversation_system/flops_runner.py#L1133)（由 `plan_step` 调）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
-3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/conversation_system/flops_runner.py#L1274)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
+3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/conversation_system/flops_runner.py#L1170)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
    否则 `_build_system_prompt_content` 重建。按事实比对而不是按步数，是防"run 开始到首步之间用户在别的设备开了包"。
 4. 得到 `_sys_content` 后放进 `msgs_before_context_cache` 的首条 system。
 
 ## 第七站：建造 system（核心）
 
-[`async def _build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1303)，run 内 system 的**唯一**建造入口。按顺序读：
+[`async def _build_system_prompt_content(`](../backend/conversation_system/flops_runner.py#L1199)，run 内 system 的**唯一**建造入口。按顺序读：
 
 | 步 | 代码 | 说明 |
 |---|---|---|
@@ -153,8 +156,8 @@ drive
 
 ## 第八站：system 怎么组织
 
-产品版 [`def build_system_prompt(`](../backend/conversation_system/flops_runner.py#L1374)，
-内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L626) 的覆写。
+产品版 [`def build_system_prompt(`](../backend/conversation_system/flops_runner.py#L1270)，
+内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L635) 的覆写。
 
 - 内核默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
 - 产品版：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格 ——
@@ -167,12 +170,12 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../backend/conversation_system/flops_runner.py#L2359) 不调内核的：system 要在
+- 产品的 [`async def build_request(`](../backend/conversation_system/flops_runner.py#L2255) 不调内核的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
-- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/conversation_system/flops_runner.py#L2418)）：会话 meta 的 `llm_request_log` 为 True 才写
-  （逐对话开关，默认关；此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘，2026-09-07 清理过 33GB）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/conversation_system/flops_runner.py#L938)）：上下文投影的**数字**（含第七站量出的尺寸）写进
-  会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。这一步 2026-06-27 就有了。
+- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/conversation_system/flops_runner.py#L2314)）：会话 meta 的 `llm_request_log` 为 True 才写
+  （逐对话开关，默认关：此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘）。
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/conversation_system/flops_runner.py#L2574)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+  会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来
 
@@ -185,4 +188,4 @@ run 进行中客户端不用等 GET：每步的 `context_projection_l1` 帧直�
 1. **Runner 不在别的进程或线程里**。它是本进程事件循环里的协程；"直接调它"是协程间调用，隔离靠方法契约（只回计数、不回文本），不靠进程。
 2. **run 外拿不到加密对话的真 system**。K_agent / K_conv 只在带钥匙的请求上下文里有。所以 run 外读者读的是 run 内落库的数字，不是重建。
 3. **Admin 的对话导出想 1:1 还原当时的模型调用**，事后重跑 Runner 还原不了"当时"（记忆、工具都变了）；能还原的只有当时落盘的请求。
-   正确形态是请求日志用 K_conv 加密落盘 + 用户分享诊断包离线解开（待做）。
+   正确形态是请求日志用 K_conv 加密落盘 + 用户分享诊断包离线解开。

@@ -351,16 +351,19 @@ class Run:
         *,
         error: Optional[BaseException] = None,
         error_message: Optional[str] = None,
+        emit_error: bool = True,
     ) -> None:
         """收尾：冲出合并器残留、置终态、唤醒所有订阅者。幂等。
         ``error_message`` 是给用户看的文案（``Runner.describe_error`` 产出）；没给就用异常原文。
+        ``emit_error=False``：调用方已经经 ``Runner.emit``（宿主的序列化边界）发过 Error 事件，
+        这里只落终态不再发 —— ``Runner.drive`` 走的就是这条；直接调 finish 的宿主用默认值。
 
         失败时**先发一个 Error 事件再发哨兵**。不发的话订阅者只看到流正常结束 ——
         它无从区分「跑完了」和「炸了」，用户看到的是一段没有下文的回复，没有任何
         错误提示。终态记在 Run 上不够：断线重连的订阅者拿到的是 log，log 里没有
         这条它就永远看不到。
         """
-        if status is RunStatus.FAILED and error is not None and not self.done:
+        if emit_error and status is RunStatus.FAILED and error is not None and not self.done:
             from flops_agent.entities.events import Error as _ErrorEvent
 
             await self.emit(_ErrorEvent(message=error_message or str(error) or type(error).__name__, exc=error))
