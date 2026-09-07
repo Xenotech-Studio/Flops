@@ -45,7 +45,7 @@ def _wrap_sse_chunk_with_kconv(chunk: str, kconv: bytes) -> str:
     任何格式异常（非 data: 前缀 / 内部不是 JSON）→ 原样返回，让上层路径不卡。
     这是 best-effort 加密；流式生成器里偶尔的 heartbeat / 协议性字符串能透传。
     """
-    if not isinstance(chunk, str):
+    if not isinstance(chunk, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return chunk
     if not chunk.startswith(_DATA_PREFIX):
         return chunk

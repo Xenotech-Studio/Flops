@@ -23,11 +23,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Type, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Tuple, Type, Union, cast
 
-from .execution import Coalescer, Run, RunPool, RunStatus
+from .execution import Coalescer, Run, RunPool
 from flops_agent.entities.query import Query
 from .runner import Runner
 from flops_agent.seams.database import Database, sync_session
@@ -71,7 +71,7 @@ class LLMStreamRetryPolicy:
     """
 
     max_attempts: int = 3          # 含首次；即最多重试 max_attempts - 1 次
-    backoffs: tuple = (0.8, 2.0)   # 第 i 次重试前睡 backoffs[min(i-1, len-1)] 秒
+    backoffs: Tuple[float, ...] = (0.8, 2.0)   # 第 i 次重试前睡 backoffs[min(i-1, len-1)] 秒
     is_retriable: Optional[Callable[[BaseException], bool]] = None
 
     def retriable(self, exc: BaseException) -> bool:
@@ -116,7 +116,7 @@ class Runtime:
         self,
         *,
         llm: Optional[LLMStreamClient] = None,
-        tools: Optional[list] = None,
+        tools: Optional[List[Any]] = None,
         database: Optional[Database] = None,
         executor: Optional[ToolExecutor] = None,
         agent: Optional[Agent] = None,
@@ -130,7 +130,7 @@ class Runtime:
         model: Optional[str] = None,
         max_steps: int = -1,
         rescue_silent_reply: bool = True,
-        reply_rescue_plan: Optional[dict] = None,
+        reply_rescue_plan: Optional[Dict[str, Any]] = None,
         silent_reply_max_rescues: int = 1,
         llm_stream_retry: Optional[LLMStreamRetryPolicy] = None,
         **completion_kwargs: Any,
@@ -264,7 +264,7 @@ class Runtime:
         started_at，前端计时不被恢复动作刷新。"""
         try:
             f, sf = session.active_run_field, session.active_run_started_field
-            if session.meta is None:
+            if session.meta is None:  # pyright: ignore[reportUnnecessaryComparison] —— 防子类未经 __init__ 赋值
                 session.meta = {}
             if str(session.meta.get(f) or "").strip() == str(run_id):
                 return
@@ -322,14 +322,14 @@ class Runtime:
                     ) or {}
                     stored = str(meta_now.get(f) or "").strip()
                 except Exception:
-                    stored = str((session.meta or {}).get(f) or "").strip()
+                    stored = str(session.meta.get(f) or "").strip()
             else:
-                stored = str((session.meta or {}).get(f) or "").strip()
+                stored = str(session.meta.get(f) or "").strip()
             if not stored:
                 return
             if stored != str(run_id) and self._run_seems_live(stored):
                 return
-            if session.meta is not None:
+            if session.meta is not None:  # pyright: ignore[reportUnnecessaryComparison] —— 防子类未经 __init__ 赋值
                 session.meta.pop(f, None)
                 session.meta.pop(sf, None)
             self._patch_session_meta(session, {f: None, sf: None})
@@ -364,7 +364,7 @@ class Runtime:
         没调的话 ``Runner.drive`` 终态会用 ``suspend_marker`` 自动补写。"""
         try:
             f = session.suspended_field
-            if session.meta is None:
+            if session.meta is None:  # pyright: ignore[reportUnnecessaryComparison] —— 防子类未经 __init__ 赋值
                 session.meta = {}
             payload = dict(marker or {})
             session.meta[f] = payload
@@ -392,12 +392,12 @@ class Runtime:
                     ) or {}
                     stored = meta_now.get(f)
                 except Exception:
-                    stored = (session.meta or {}).get(f)
+                    stored = session.meta.get(f)
             else:
-                stored = (session.meta or {}).get(f)
+                stored = session.meta.get(f)
             if not stored:
                 return
-            marker_rid = str((stored or {}).get("run_id") or "").strip() if isinstance(stored, dict) else ""
+            marker_rid = str(cast(Dict[str, Any], stored).get("run_id") or "").strip() if isinstance(stored, dict) else ""
             if (
                 run_id
                 and marker_rid
@@ -405,7 +405,7 @@ class Runtime:
                 and self._run_seems_live(marker_rid)
             ):
                 return
-            if session.meta is not None:
+            if session.meta is not None:  # pyright: ignore[reportUnnecessaryComparison] —— 防子类未经 __init__ 赋值
                 session.meta.pop(f, None)
             self._patch_session_meta(session, {f: None})
         except Exception:
@@ -427,7 +427,7 @@ class Runtime:
 
     # ── 回合外输入投递 ───────────────────────────────────────────────────────
 
-    def deliver(self, session_id: str, message: dict, *, when: str = "turn") -> None:
+    def deliver(self, session_id: str, message: Dict[str, Any], *, when: str = "turn") -> None:
         """给（可能正在跑的）会话投一条消息。
 
         ``when="turn"`` 等这轮工作收束后作为新用户回合续跑；``when="step"`` 在
@@ -470,7 +470,7 @@ class Runtime:
         不该靠每个宿主记得包 to_thread。
         """
         meta: Optional[Mapping[str, Any]] = None
-        messages: list = []
+        messages: List[Dict[str, Any]] = []
         exists = False
         if self.database is not None:
             # 由协议的**细粒度**原语组装，而不是要求后端再实现一个 load_session。

@@ -179,7 +179,7 @@ def put(name: str, payload: bytes, ttl_seconds: int = _DEFAULT_TTL_SECONDS) -> b
     lib = _load()
     if lib is None:
         return False
-    if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return False
     data = bytes(payload)
     buf = ctypes.create_string_buffer(data, len(data))

@@ -21,15 +21,13 @@ Extracted from server.py chat_v2 generate_response().
 """
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 import logging
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from flops_agent.entities import events as _ev
-from flops_agent.seams.executor import ToolContext
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +40,7 @@ _STREAM_END = object()
 #   流累积 / 工具归一 / 可调用执行器等共用件。）
 
 
-class _StreamAccumulator:
+class _StreamAccumulator:  # pyright: ignore[reportUnusedClass] —— 供 runner.py 跨文件 import
     """Turns an OpenAI/LiteLLM chunk stream into events + assembled state.
 
     ``feed(chunk)`` yields ``TextDelta`` / ``ReasoningDelta`` / ``ToolCallStarted``
@@ -54,7 +52,7 @@ class _StreamAccumulator:
         self.text = ""
         self.reasoning = ""
         self._tc: Dict[int, Dict[str, Any]] = {}
-        self._named: set = set()
+        self._named: set[int] = set()
 
     def feed(self, chunk: Any):
         choices = getattr(chunk, "choices", None)
@@ -109,7 +107,7 @@ class _StreamAccumulator:
         ]
 
 
-class _CallableToolExecutor:
+class _CallableToolExecutor:  # pyright: ignore[reportUnusedClass] —— 供 runner.py 跨文件 import
     """Default zero-injection executor: call the Python function by name."""
 
     def __init__(self, fn_map: Dict[str, Callable[..., Any]]):
@@ -121,7 +119,7 @@ class _CallableToolExecutor:
             return {"error": f"unknown tool: {call.function.name}"}
         raw = getattr(call.function, "arguments", None)
         try:
-            args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            args: Any = json.loads(raw) if isinstance(raw, str) else (raw or {})
         except Exception:
             args = {}
         result = fn(**args) if isinstance(args, dict) else fn(args)
@@ -130,13 +128,15 @@ class _CallableToolExecutor:
         return result
 
 
-def _normalize_tools(tools: list) -> Tuple[List[dict], Dict[str, Callable[..., Any]]]:
+def _normalize_tools(  # pyright: ignore[reportUnusedFunction] —— 供 runner.py 跨文件 import，同文件内确实未调用
+    tools: List[Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Callable[..., Any]]]:
     """Split ``tools`` into (LLM schemas, name→callable map).
 
     Each item may be a bare callable (schema derived from its signature) or a
     dict: a raw OpenAI tool schema, or ``{"schema": <schema>, "fn": <callable>}``.
     """
-    schemas: List[dict] = []
+    schemas: List[Dict[str, Any]] = []
     fn_map: Dict[str, Callable[..., Any]] = {}
     for t in tools:
         if callable(t):
@@ -144,17 +144,18 @@ def _normalize_tools(tools: list) -> Tuple[List[dict], Dict[str, Callable[..., A
             schemas.append(_schema_from_callable(t, name))
             fn_map[name] = t
         elif isinstance(t, dict):
-            schema = t.get("schema", t)
+            t_dict = cast(Dict[str, Any], t)
+            schema = cast(Dict[str, Any], t_dict.get("schema") or t_dict)
             schemas.append(schema)
-            fn = t.get("fn")
-            name = ((schema.get("function") or {}).get("name")
-                    if isinstance(schema, dict) else None) or getattr(fn, "__name__", None)
+            fn = t_dict.get("fn")
+            name = (cast(Dict[str, Any], schema.get("function") or {}).get("name")
+                    if isinstance(schema, dict) else None) or getattr(fn, "__name__", None)  # pyright: ignore[reportUnnecessaryIsInstance] —— cast 只是断言，防 schema 字段实际非 dict
             if fn is not None and name:
                 fn_map[name] = fn
     return schemas, fn_map
 
 
-def _schema_from_callable(fn: Callable[..., Any], name: str) -> dict:
+def _schema_from_callable(fn: Callable[..., Any], name: str) -> Dict[str, Any]:
     """Minimal OpenAI tool schema from a callable's signature (params as strings)."""
     props: Dict[str, Any] = {}
     required: List[str] = []
@@ -178,7 +179,7 @@ def _schema_from_callable(fn: Callable[..., Any], name: str) -> dict:
     }
 
 
-def _tc_to_openai(tc: Any) -> dict:
+def _tc_to_openai(tc: Any) -> Dict[str, Any]:  # pyright: ignore[reportUnusedFunction] —— 供 runner.py 跨文件 import
     return {
         "id": getattr(tc, "id", None),
         "type": "function",
@@ -186,7 +187,7 @@ def _tc_to_openai(tc: Any) -> dict:
     }
 
 
-def _result_to_content(result: Any) -> str:
+def _result_to_content(result: Any) -> str:  # pyright: ignore[reportUnusedFunction] —— 供 runner.py 跨文件 import
     if isinstance(result, str):
         return result
     try:
@@ -195,7 +196,7 @@ def _result_to_content(result: Any) -> str:
         return str(result)
 
 
-async def _cancelled(cancel_check) -> bool:
+async def _cancelled(cancel_check: Optional[Callable[[], Any]]) -> bool:  # pyright: ignore[reportUnusedFunction] —— 未接线的历史遗留 helper，留作对照
     if cancel_check is None:
         return False
     try:

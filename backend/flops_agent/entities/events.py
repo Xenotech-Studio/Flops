@@ -23,7 +23,11 @@ AgentLoop kernel extraction (pure transport reformat, no behavior change).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Dict, Optional
+
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  Streaming: text + reasoning
@@ -96,7 +100,7 @@ class ToolResultDelta:
     """A streaming fragment of a tool's result (stdout append / patch / set)."""
 
     index: int
-    delta: dict
+    delta: Dict[str, Any]
 
 
 @dataclass
@@ -138,7 +142,7 @@ class Suspended:
     """The loop paused mid-tool awaiting a user decision (sensitive review /
     ask_user_question).  ``marker`` carries the product's resume payload."""
 
-    marker: dict = field(default_factory=dict)
+    marker: Dict[str, Any] = field(default_factory=_empty_dict)
 
 
 @dataclass
@@ -198,7 +202,7 @@ class ProductEvent:
     """
 
     kind: str
-    payload: dict
+    payload: Dict[str, Any]
     ensure_ascii: bool = True
 
 

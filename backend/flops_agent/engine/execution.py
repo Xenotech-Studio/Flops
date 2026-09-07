@@ -39,7 +39,9 @@ import logging
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Set, Tuple, runtime_checkable
+
+from flops_agent.seams.run_store import RunStore
 
 logger = logging.getLogger(__name__)
 
@@ -147,14 +149,14 @@ class Run:
         session_id: str = "",
         owner_id: str = "",
         coalescer: Optional[Coalescer] = None,
-        store: Any = None,
+        store: Optional[RunStore] = None,
     ):
         self.id = run_id
         self.session_id = session_id
         self.owner_id = owner_id
         self._coalescer: Coalescer = coalescer or PassthroughCoalescer()
         self._log: List[Any] = []
-        self._subscribers: set = set()
+        self._subscribers: Set["asyncio.Queue[Optional[Delivery]]"] = set()
         self._status = RunStatus.RUNNING
         self._error: Optional[BaseException] = None
         self._stop_requested = False
@@ -276,14 +278,14 @@ class Run:
 
     # ── log 写入：追加 vs 原地覆写槽位 ───────────────────────────────────────
 
-    def _apply_to_log(self, parts: List[Any]) -> tuple:
+    def _apply_to_log(self, parts: List[Any]) -> Tuple[List[Any], List[Tuple[int, Any]]]:
         """把合并器吐出的段写进 ``_log``，返回 ``(appended, replaced)``。
 
         ``appended`` 是要 RPUSH 的段列表；``replaced`` 是 ``[(绝对下标, 段)]`` 要 LSET。
         **必须在 ``self._lock`` 内调用** —— 槽位下标与 log 长度是一对必须同时成立的事实。
         """
         appended: List[Any] = []
-        replaced: List[tuple] = []
+        replaced: List[Tuple[int, Any]] = []
         for raw in parts or []:
             w = _as_log_write(raw)
             if w.replaces_open_slot and self._inplace_ok and self._open_slot is not None:
@@ -309,7 +311,9 @@ class Run:
             return self._open_slot
         return len(self._log)
 
-    def _persist_parts(self, appended: List[Any], replaced: Optional[List[tuple]] = None) -> None:
+    def _persist_parts(
+        self, appended: List[Any], replaced: Optional[List[Tuple[int, Any]]] = None
+    ) -> None:
         if self._store is None:
             return
         if replaced:
@@ -435,7 +439,7 @@ class Run:
         idx = max(0, int(from_cursor or 0))
         async with self._lock:
             backlog = list(self._log[idx:])
-            q: Optional[asyncio.Queue] = None
+            q: Optional["asyncio.Queue[Optional[Delivery]]"] = None
             if not self.done:
                 q = asyncio.Queue()
                 self._subscribers.add(q)

@@ -15,9 +15,11 @@ PACKAGE_SYSTEM_PROMPTS 由产品侧 ``tools.domain_info`` 持有，在
 /tools/on_executor/coding - 执行端编程工具包（Cursor Agent）
 /tools/skills - Skills 工具包
 """
+from __future__ import annotations
+
 import inspect
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, cast, runtime_checkable
 
 
 # ---------------------------------------------------------------------------
@@ -39,9 +41,9 @@ class ToolContext:
     user_id: str
     conversation_id: str
     function_name: str
-    tool_domains: list
+    tool_domains: List[str]
     client_ip: Optional[str] = None
-    stream_sink: Optional[Callable[[dict], None]] = None
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None
     flops_authorization: Optional[str] = None
     request_id: Optional[str] = None
     # 本次运行的 AgentContext（同一 run）。产品 adapter 借它取运行期状态
@@ -50,15 +52,15 @@ class ToolContext:
     agent_ctx: Optional[Any] = None
 
 
-def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[dict, "ToolContext"], Any]:
+def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolContext"], Any]:
     """把「按 arguments 键名收 **kwargs」的业务 handler 包成统一签名 ``(arguments, ctx)``。
 
     行为对齐历史 dispatcher 的通用分支：arguments 为 dict 时展开成 kwargs；
     仅当 fn 签名含 ``stream_sink`` 或 ``**kwargs`` 时注入 ctx.stream_sink，避免无关工具
     因多余参数报错。arguments 非 dict 时按位置单参调用（历史 ``handler(arguments)``）。
     """
-    async def _adapter(arguments: dict, ctx: "ToolContext"):
-        if isinstance(arguments, dict):
+    async def _adapter(arguments: Dict[str, Any], ctx: "ToolContext") -> Any:
+        if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型声明是契约，实际调用方可能违反（见下方 fn(arguments) 分支）
             kwargs = dict(arguments)
             if ctx.stream_sink is not None:
                 try:
@@ -101,11 +103,11 @@ class ToolRouter(Protocol):
 
 # 工具包元信息（用于给 Agent 展示目录结构）。
 # **kernel 内为空表**：产品侧在 init 时从 ``tools.domain_info`` 注入。
-DOMAIN_INFO = {}
+DOMAIN_INFO: Dict[str, Dict[str, Any]] = {}
 
 # 各工具包的系统提示片段：打开该包时注入到 system。键为 path，与 DOMAIN_INFO 一致。
 # **kernel 内为空表**：产品侧在 init 时注入。
-PACKAGE_SYSTEM_PROMPTS = {}
+PACKAGE_SYSTEM_PROMPTS: Dict[str, str] = {}
 
 
 # 工具注册表结构
@@ -114,9 +116,12 @@ PACKAGE_SYSTEM_PROMPTS = {}
 # - tool_def: litellm 工具定义
 # - handler: 工具执行函数
 
-TOOL_REGISTRY = {}
+TOOL_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
-def register_tool(domain_path: str, tool_name: str, tool_def: dict, handler=None):
+def register_tool(
+    domain_path: str, tool_name: str, tool_def: Dict[str, Any],
+    handler: Optional[Callable[..., Any]] = None,
+) -> None:
     """
     注册工具到注册表
 
@@ -135,22 +140,22 @@ def register_tool(domain_path: str, tool_name: str, tool_def: dict, handler=None
 
     TOOL_REGISTRY[domain_path][tool_name] = tool_def_with_handler
 
-def get_tools_for_domain(domain_path: str):
+def get_tools_for_domain(domain_path: str) -> List[Dict[str, Any]]:
     """
     获取指定路径下的所有工具（litellm 格式）——**精确匹配该 path，不收集子包**。
 
     嵌套约定：子包（如 ``/tools/flowdoc/sync``）的工具只有在该子包路径**被显式打开**后才可用；
     打开父包 ``/tools/flowdoc`` 只会在「全部可用工具包」列表里露出子包简介，不放出子包工具。
     """
-    tools = []
+    tools: List[Dict[str, Any]] = []
     defs = TOOL_REGISTRY.get(domain_path)
-    if isinstance(defs, dict):
-        for tool_name, tool_def in defs.items():
+    if defs is not None:
+        for _tool_name, tool_def in defs.items():
             tool_litellm = {k: v for k, v in tool_def.items() if not k.startswith("_")}
             tools.append(tool_litellm)
     return tools
 
-def get_tool_handler(domain_path: str, tool_name: str):
+def get_tool_handler(domain_path: str, tool_name: str) -> Optional[Callable[..., Any]]:
     """
     获取工具的执行函数
 
@@ -167,7 +172,9 @@ def get_tool_handler(domain_path: str, tool_name: str):
     return None
 
 
-def register_unified_handler(domain_path: str, tool_name: str, adapter: Callable[[dict, "ToolContext"], Any]):
+def register_unified_handler(
+    domain_path: str, tool_name: str, adapter: Callable[[Dict[str, Any], "ToolContext"], Any],
+) -> None:
     """给已注册工具挂上统一签名 ``(arguments, ctx)`` 的 adapter（``_uhandler``）。
 
     dispatcher 优先走 ``_uhandler``；产品侧迁移时逐个工具挂上，未挂的仍走历史分支。
@@ -179,21 +186,21 @@ def register_unified_handler(domain_path: str, tool_name: str, adapter: Callable
     entry["_uhandler"] = adapter
 
 
-def get_unified_handler(domain_path: str, tool_name: str):
+def get_unified_handler(domain_path: str, tool_name: str) -> Optional[Callable[..., Any]]:
     """取工具的统一签名 adapter（``_uhandler``），不存在返回 None。"""
     if domain_path in TOOL_REGISTRY:
         if tool_name in TOOL_REGISTRY[domain_path]:
             return TOOL_REGISTRY[domain_path][tool_name].get("_uhandler")
     return None
 
-def get_available_domains():
+def get_available_domains() -> List[Dict[str, Any]]:
     """
     获取所有可用的工具包（子路径）
 
     Returns:
         list: 可用工具包列表，每个元素包含 name, path, description
     """
-    domains = []
+    domains: List[Dict[str, Any]] = []
 
     # 「分组包」：自身不带工具，价值在于一条总述简介 + 打开后放出的子包索引
     # （如 /tools/on_executor 之于 basic / terminal / browser）。没有这一条的话，
@@ -220,7 +227,7 @@ def get_available_domains():
     return domains
 
 
-def get_tool_catalog_json(*, include_root: bool = True, include_parameters: bool = False) -> dict:
+def get_tool_catalog_json(*, include_root: bool = True, include_parameters: bool = False) -> Dict[str, Any]:
     """
     导出「工具包目录结构」JSON，用于直接注入给 Agent。
 
@@ -229,16 +236,16 @@ def get_tool_catalog_json(*, include_root: bool = True, include_parameters: bool
     Returns:
         dict: JSON 可序列化目录结构
     """
-    packages = []
+    packages: List[Dict[str, Any]] = []
     domain_paths = sorted(TOOL_REGISTRY.keys())
     for path in domain_paths:
         if not include_root and path == "/tools":
             continue
         info = DOMAIN_INFO.get(path, {"name": path, "description": ""})
-        tools = []
+        tools: List[Dict[str, Any]] = []
         for _tool_name, tool_def in TOOL_REGISTRY.get(path, {}).items():
-            fn = (tool_def or {}).get("function") or {}
-            tool_item = {
+            fn = cast(Dict[str, Any], tool_def.get("function") or {})
+            tool_item: Dict[str, Any] = {
                 "name": fn.get("name") or _tool_name,
                 "description": fn.get("description") or "",
             }
@@ -267,7 +274,7 @@ def get_opened_package_prompts(opened_packages: List[str]) -> str:
     根据当前已打开的工具包路径，拼接各包的系统提示片段（用于按需注入 system）。
     仅当某包在 PACKAGE_SYSTEM_PROMPTS 中有非空内容时才追加。
     """
-    parts = []
+    parts: List[str] = []
     for path in opened_packages or []:
         if not path or path == "/tools":
             continue

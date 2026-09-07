@@ -36,9 +36,9 @@ _active_kagent: contextvars.ContextVar[Optional[bytes]] = contextvars.ContextVar
 )
 
 
-def set_active_kconv(kconv_bytes: bytes) -> contextvars.Token:
+def set_active_kconv(kconv_bytes: bytes) -> "contextvars.Token[Optional[bytes]]":
     """把 K_conv 放进当前 context。返回 token，结束时用 clear_active_kconv(token) 还原。"""
-    if not isinstance(kconv_bytes, (bytes, bytearray)) or len(kconv_bytes) != 32:
+    if not isinstance(kconv_bytes, (bytes, bytearray)) or len(kconv_bytes) != 32:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise ValueError("K_conv must be 32 bytes")
     return _active_kconv.set(bytes(kconv_bytes))
 
@@ -48,7 +48,7 @@ def get_active_kconv() -> Optional[bytes]:
     return _active_kconv.get()
 
 
-def clear_active_kconv(token: Optional[contextvars.Token] = None) -> None:
+def clear_active_kconv(token: Optional["contextvars.Token[Optional[bytes]]"] = None) -> None:
     """请求结束 / 异常出口调用。给了 token 就 reset 到之前状态，
     不给 token 就强制 set None（兜底，避免 contextvar 残留）。"""
     if token is not None:
@@ -61,8 +61,8 @@ def clear_active_kconv(token: Optional[contextvars.Token] = None) -> None:
     _active_kconv.set(None)
 
 
-def set_active_kagent(kagent_bytes: bytes) -> contextvars.Token:
-    if not isinstance(kagent_bytes, (bytes, bytearray)) or len(kagent_bytes) != 32:
+def set_active_kagent(kagent_bytes: bytes) -> "contextvars.Token[Optional[bytes]]":
+    if not isinstance(kagent_bytes, (bytes, bytearray)) or len(kagent_bytes) != 32:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise ValueError("K_agent must be 32 bytes")
     return _active_kagent.set(bytes(kagent_bytes))
 
@@ -71,7 +71,7 @@ def get_active_kagent() -> Optional[bytes]:
     return _active_kagent.get()
 
 
-def clear_active_kagent(token: Optional[contextvars.Token] = None) -> None:
+def clear_active_kagent(token: Optional["contextvars.Token[Optional[bytes]]"] = None) -> None:
     if token is not None:
         try:
             _active_kagent.reset(token)

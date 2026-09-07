@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import traceback
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from .registry import (
     TOOL_REGISTRY,
@@ -26,7 +26,10 @@ from .registry import (
 logger = logging.getLogger("flops_agent.tools.dispatch")
 
 
-async def dispatch_tool(tool_call, arguments, ctx: ToolContext, *, router: Optional[ToolRouter] = None):
+async def dispatch_tool(
+    tool_call: Any, arguments: Dict[str, Any], ctx: ToolContext, *,
+    router: Optional[ToolRouter] = None,
+) -> Any:
     """package gate → route → invoke。
 
     - router 非空且 ``is_executor_routed(function_name)`` 为真：整体委托 executor（必然 return）。
@@ -44,7 +47,7 @@ async def dispatch_tool(tool_call, arguments, ctx: ToolContext, *, router: Optio
     handler = None
     domain_hint = None
     try:
-        domain_candidates = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]
+        domain_candidates = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]  # pyright: ignore[reportUnnecessaryIsInstance] —— ToolContext.tool_domains 类型是契约，构造方未必校验
     except Exception:
         domain_candidates = []
 
@@ -61,7 +64,7 @@ async def dispatch_tool(tool_call, arguments, ctx: ToolContext, *, router: Optio
         # 工具不在已打开包中：若注册表里有（_handler 或 _uhandler），提示先打开对应包；否则报未知工具
         required_domain = None
         for d, defs in TOOL_REGISTRY.items():
-            if not isinstance(d, str) or not d.strip():
+            if not isinstance(d, str) or not d.strip():  # pyright: ignore[reportUnnecessaryIsInstance] —— 防注册表被非常规写入
                 continue
             if function_name in defs and (
                 defs[function_name].get("_handler") is not None
@@ -90,7 +93,12 @@ async def dispatch_tool(tool_call, arguments, ctx: ToolContext, *, router: Optio
     try:
         # 统一调用协议：迁移过的工具挂了专用 _uhandler；其余用通用 kwargs_adapter 现场包装
         # 成 (arguments, ctx) 同一签名（含 stream_sink 按需注入）。
-        _uhandler = get_unified_handler(domain_hint, function_name) or kwargs_adapter(handler)
+        _uhandler = get_unified_handler(domain_hint, function_name)
+        if _uhandler is None:
+            if handler is None:
+                # 理论不可达：domain_hint 命中的前提就是 handler 或 _uhandler 至少一个非空
+                return {"success": False, "error": f"工具处理器丢失: {function_name}"}
+            _uhandler = kwargs_adapter(handler)
         result = await _uhandler(arguments, ctx)
         logger.info(f"工具执行成功: {function_name}, 结果: {result}")
         return result

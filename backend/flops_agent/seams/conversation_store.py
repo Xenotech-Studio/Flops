@@ -9,14 +9,14 @@ conversation_id)`` 寻址，屏蔽产品侧的 conv_key 拼接与 redis client�
 """
 from __future__ import annotations
 
-from typing import Optional, Protocol, runtime_checkable
+from typing import Any, Dict, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
 class ConversationStore(Protocol):
     """会话读写 seam。方法均同步（当前后端是快 redis/sqlite 调用）。"""
 
-    def load(self, user_id: str, conversation_id: str) -> Optional[dict]:
+    def load(self, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
         """读取合并态会话 dict（含 messages / context_summaries / 根 meta），无则 None。"""
         ...
 
@@ -24,7 +24,7 @@ class ConversationStore(Protocol):
         self,
         user_id: str,
         conversation_id: str,
-        conversation: dict,
+        conversation: Dict[str, Any],
         *,
         unchanged_prefix_len: Optional[int] = None,
     ) -> None:
@@ -36,7 +36,7 @@ class ConversationStore(Protocol):
         """
         ...
 
-    def merge_meta(self, conversation: dict, user_id: str, conversation_id: str) -> None:
+    def merge_meta(self, conversation: Dict[str, Any], user_id: str, conversation_id: str) -> None:
         """把 Redis 根 key 上的会话级 meta 字段并入 conversation（供保存前与工具并行写 meta 对齐）。"""
         ...
 

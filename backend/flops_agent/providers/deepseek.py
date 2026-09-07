@@ -13,12 +13,17 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace as _NS
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, cast
 
 try:
     import httpx
 except ImportError:  # pragma: no cover
     httpx = None  # type: ignore
+
+
+def _as_dict(x: Any) -> Dict[str, Any]:
+    """宽松取 dict：DeepSeek/OpenAI 流式 JSON 里某个字段缺失时按空表处理。"""
+    return cast(Dict[str, Any], x) if isinstance(x, dict) else {}
 
 
 def _chunk_from_json(obj: Dict[str, Any]) -> Any:
@@ -28,9 +33,9 @@ def _chunk_from_json(obj: Dict[str, Any]) -> Any:
     tool_calls}`` / ``choices[0].finish_reason`` / ``usage``，所以拼成 SimpleNamespace
     即可（DeepSeek 的 ``reasoning_content`` 也一并透传）。
     """
-    choices = []
-    for ch in obj.get("choices") or []:
-        d = ch.get("delta") or {}
+    choices: List[Any] = []
+    for ch in cast(List[Dict[str, Any]], obj.get("choices") or []):
+        d = _as_dict(ch.get("delta"))
         tcs = None
         if d.get("tool_calls"):
             tcs = [
@@ -39,11 +44,11 @@ def _chunk_from_json(obj: Dict[str, Any]) -> Any:
                     id=tc.get("id"),
                     type=tc.get("type", "function"),
                     function=_NS(
-                        name=(tc.get("function") or {}).get("name"),
-                        arguments=(tc.get("function") or {}).get("arguments"),
+                        name=_as_dict(tc.get("function")).get("name"),
+                        arguments=_as_dict(tc.get("function")).get("arguments"),
                     ),
                 )
-                for tc in d["tool_calls"]
+                for tc in cast(List[Dict[str, Any]], d["tool_calls"])
             ]
         choices.append(_NS(
             index=ch.get("index", 0),
@@ -103,6 +108,7 @@ class SampleDeepseekClient:
         url = f"{self.base_url}/chat/completions"
 
         async def _gen() -> AsyncIterator[Any]:
+            assert httpx is not None  # __init__ 已保证；此处只为类型检查器
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 async with client.stream("POST", url, headers=headers, json=body) as resp:
                     resp.raise_for_status()

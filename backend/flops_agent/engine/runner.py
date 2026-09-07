@@ -37,22 +37,20 @@
 from __future__ import annotations
 
 import asyncio
-
-import json
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, cast
 
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session
 from .execution import Run, RunStatus
 from .interaction import UNSET, Interaction, InteractionKind, StepPlan
 from .loop import (
-    _CallableToolExecutor,
-    _normalize_tools,
-    _result_to_content,
-    _StreamAccumulator,
-    _tc_to_openai,
+    _CallableToolExecutor,  # pyright: ignore[reportPrivateUsage] —— loop.py 明确标注这些是内核共用件
+    _normalize_tools,  # pyright: ignore[reportPrivateUsage]
+    _result_to_content,  # pyright: ignore[reportPrivateUsage]
+    _StreamAccumulator,  # pyright: ignore[reportPrivateUsage]
+    _tc_to_openai,  # pyright: ignore[reportPrivateUsage]
 )
 from flops_agent.entities.query import Query
 from flops_agent.entities.session import Session
@@ -111,7 +109,7 @@ class Runner:
         """本轮已武装过几次静默救回（上限 ``runtime.silent_reply_max_rescues``）。"""
         self.revision = 0
         """历史修订号，每次落库自增（随 HistoryChanged 发给客户端）。"""
-        self.keys: Optional[Mapping] = None
+        self.keys: Optional[Mapping[str, Any]] = None
         """本轮的解密密钥（零知识加密下由请求带入，内核只透传）。"""
         self.context: Any = None
         """宿主的本轮上下文（``Runtime.start(context=…)`` 透传，内核不解释）。"""
@@ -120,7 +118,7 @@ class Runner:
     # ── 便捷访问 ─────────────────────────────────────────────────────────────
 
     @property
-    def messages(self) -> List[dict]:
+    def messages(self) -> List[Dict[str, Any]]:
         """会话历史。就地追加 —— assistant / tool 轮直接进 session。"""
         return self.session.messages
 
@@ -314,7 +312,7 @@ class Runner:
                 ))
                 await self.on_llm_stream_retry(attempt, e, acc.text)
                 await asyncio.sleep(backoff)
-                if self.run is not None and self.run.stop_requested:
+                if self.run is not None and self.run.stop_requested:  # pyright: ignore[reportUnnecessaryComparison] —— self.run 类型恒非 None，防御性保留
                     return False
                 continue
             self.assistant_text = acc.text
@@ -330,7 +328,7 @@ class Runner:
         上抛给 stream_llm 的重试编排判定。宿主覆写此处调整消费细节（取消探测时机、
         事件改写），重试循环仍归内核。
         """
-        stream = await self.runtime.llm.acompletion(**request)
+        stream = await self.runtime.llm.acompletion(**request)  # pyright: ignore[reportOptionalMemberAccess] —— 未配置 llm 时的空指针属于宿主配置错误，交由调用方感知
         async for chunk in stream:
             if self.run.stop_requested:
                 return False
@@ -384,7 +382,7 @@ class Runner:
         message = await self.build_tool_message(call, result)
         if message is not None:
             self.session.append(message)
-        ok = not (isinstance(result, dict) and result.get("error"))
+        ok = not (isinstance(result, dict) and cast(Dict[str, Any], result).get("error"))
         await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
         await self.on_tool_result(call, result, index)
         return True
@@ -392,6 +390,8 @@ class Runner:
     async def _await_interaction(self, interaction: Interaction, result: Any) -> Any:
         """原地等用户回应：期间产出的事件照发（心跳帧），拿到结果即替换。"""
         resolved = result
+        if interaction.waiter is None:
+            return resolved  # 理论不可达：调用方仅在 kind is WAIT 时进这里，而 WAIT 恒带 waiter
         async for event, value in interaction.waiter:
             if event is not None:
                 await self.emit(event)
@@ -489,7 +489,7 @@ class Runner:
         self.revision += 1
         await self.emit(_ev.HistoryChanged(self.revision, message_count=len(self.session)))
 
-    async def pending_input(self) -> List[dict]:
+    async def pending_input(self) -> List[Dict[str, Any]]:
         """收束点上有没有新输入到达（deliver="turn" 的插话 + 未及投递的 "step"）。
 
         典型来源：用户在 agent 干活时又发了一条、后台任务跑完了、webhook 到了。
@@ -502,7 +502,7 @@ class Runner:
             return []
         return list(await inbox.poll(self.session, "turn") or [])
 
-    async def pending_step_input(self) -> List[dict]:
+    async def pending_step_input(self) -> List[Dict[str, Any]]:
         """最近的循环间隔点上有没有插话到达（deliver="step"）。
 
         由 ``run_step`` 在本步工具全部跑完、下次调模型之前轮询；返回的消息被
@@ -514,7 +514,7 @@ class Runner:
             return []
         return list(await inbox.poll(self.session, "step") or [])
 
-    def append_arrivals(self, arrived: List[dict]) -> List[dict]:
+    def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """把到达的插话原样落进历史（补消息 id，不造任何别的轮次）。"""
         for message in arrived or []:
             message.setdefault(self.session.id_field, f"msg_{uuid.uuid4().hex[:12]}")
@@ -562,7 +562,7 @@ class Runner:
         """解析出的事件即将投递。返回 ``None`` 可吞掉它，也可换成别的事件。"""
         return event
 
-    async def build_reply(self) -> Optional[dict]:
+    async def build_reply(self) -> Optional[Dict[str, Any]]:
         """流结束 → 组装 assistant 消息。返回 ``None`` 表示本步不落 assistant 轮。
 
         **续写与新起一轮的分别在这里体现**：尾条若是「未完的助手回复」，就该接着
@@ -572,6 +572,8 @@ class Runner:
             return None
         if self.session.ends_with_open_reply and not self.tool_calls:
             tail = self.session.last
+            if tail is None:
+                return None  # 理论不可达：ends_with_open_reply 为真时 messages 必非空
             tail["content"] = (tail.get("content") or "") + (self.assistant_text or "")
             if self.reasoning_text:
                 tail["reasoning_content"] = self.reasoning_text
@@ -736,7 +738,7 @@ class Runner:
             parts.append(new_reasoning)
         self.reasoning_text = "\n\n".join(parts)
 
-    async def before_tool(self, call: Any) -> tuple:
+    async def before_tool(self, call: Any) -> Tuple[bool, Any]:
         """工具执行前。返回 ``(是否放行, 不放行时的替代结果)``。
 
         产品在这里做安全审核、参数矫正、权限门禁。
@@ -765,7 +767,7 @@ class Runner:
         """结果整形。"""
         return result
 
-    async def build_tool_message(self, call: Any, result: Any) -> Optional[dict]:
+    async def build_tool_message(self, call: Any, result: Any) -> Optional[Dict[str, Any]]:
         """工具结果 → 写回历史的那条消息。"""
         return {
             "role": "tool",

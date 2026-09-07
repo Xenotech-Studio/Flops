@@ -18,6 +18,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 
+def _empty_list() -> List[Any]:
+    return []
+
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
+
+
 @dataclass
 class AgentContext:
     """Loop/hook context.  Kernel fields + a product ``scratch`` dict."""
@@ -29,14 +37,14 @@ class AgentContext:
 
     # Mutable references the loop owns; hooks may read (and, for messages,
     # append to) them.  Not copied — same list objects the loop mutates.
-    messages: List[Any] = field(default_factory=list)
-    llm_messages: List[Any] = field(default_factory=list)
+    messages: List[Any] = field(default_factory=_empty_list)
+    llm_messages: List[Any] = field(default_factory=_empty_list)
 
     step: int = 0
 
     # Product-owned scratchpad.  The kernel never reads this; the product uses
     # it to pass per-iteration data into hooks and to stage cross-step state.
-    scratch: Dict[str, Any] = field(default_factory=dict)
+    scratch: Dict[str, Any] = field(default_factory=_empty_dict)
 
     # Hooks push AgentEvents here; the loop drains after each hook call so
     # ordering with the loop's own yields is preserved.  Default None — the

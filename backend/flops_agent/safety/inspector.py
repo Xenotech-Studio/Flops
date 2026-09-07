@@ -34,7 +34,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, cast, runtime_checkable
+
+
+def _empty_matched() -> List[Dict[str, Any]]:
+    return []
 
 
 class Verdict(str, Enum):
@@ -82,7 +86,7 @@ class Review:
     """为什么这么判 —— 给用户看的。"""
     advice: str = ""
     """更稳妥的做法 —— 给 agent 看的。"""
-    matched: List[Dict[str, Any]] = field(default_factory=list)
+    matched: List[Dict[str, Any]] = field(default_factory=_empty_matched)
     command: str = ""
     raw: Optional[Dict[str, Any]] = None
     """审核员的原始输出，便于排查。"""
@@ -129,7 +133,11 @@ def scan(command: str, rules: List[Any]) -> List[Dict[str, Any]]:
     if not text:
         return matched
     for rule in rules or []:
-        pattern = rule.get("pattern") if isinstance(rule, dict) else getattr(rule, "pattern", "")
+        if isinstance(rule, dict):
+            rule_dict = cast(Dict[str, Any], rule)
+            pattern = rule_dict.get("pattern")
+        else:
+            pattern = getattr(rule, "pattern", "")
         if not pattern:
             continue
         try:
@@ -138,10 +146,11 @@ def scan(command: str, rules: List[Any]) -> List[Dict[str, Any]]:
         except re.error:
             continue                      # 坏正则跳过，不影响其余规则
         if isinstance(rule, dict):
+            rule_dict = cast(Dict[str, Any], rule)
             matched.append({
-                "id": str(rule.get("id") or ""),
-                "label": str(rule.get("label") or ""),
-                "risk": str(rule.get("risk") or "medium"),
+                "id": str(rule_dict.get("id") or ""),
+                "label": str(rule_dict.get("label") or ""),
+                "risk": str(rule_dict.get("risk") or "medium"),
                 "pattern": str(pattern),
             })
         else:
