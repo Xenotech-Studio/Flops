@@ -726,12 +726,15 @@ function scrollChatToContextCompressCentered(messagesEndRef) {
  * **必须共用本函数**——否则改的桶和显示的桶不一致，分隔条怎么拖都不动。
  *   · coplanner → 宽
  *   · cowriter → 仅 flowbase 文档宽
- *   · cocoder → **git tab 宽、普通文件树/文件窄**（内容自适应）
+ *   · cocoder → **恒宽**：代码 + 文件树需要横向空间，走独立的 flowbase 宽版桶
+ *     （cowriterFlowbasePaneWidth，与 coplanner/git graph 同桶，默认 innerWidth-500）。
+ *     否则文件视图会退回与 cowriter 散文共享的窄桶（默认按窗口 0.58 比例，小窗时比 Desktop
+ *     固定默认还窄），且继承散文留下的窄持久化值 —— 首次打开显得特别窄。
  */
 function isFlowbaseWidthKind({ chatLayoutMode, cowriterDocKind, cocoderActiveGitTab }) {
   if (chatLayoutMode === 'coplanner') return true;
   if (chatLayoutMode === 'cowriter') return cowriterDocKind === 'flowbase';
-  if (chatLayoutMode === 'cocoder') return !!cocoderActiveGitTab;
+  if (chatLayoutMode === 'cocoder') return true;
   return false;
 }
 
