@@ -681,12 +681,13 @@ class FlopsRunner(Runner):
         self.thinking_strength_request: Any = None
         self.bound_agent = ""
         self.model_for_user = ""
+        self._usage_ctx_token: Any = None        # on_loop_start 装、_reset_step_contexts 撤
+        self._llm_proxy_ctx: Any = None
         self.msgs_before_context_cache: Any = None
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
         self._pkg_catalog: List[Dict[str, str]] = []
         self._opened_prompts: str = ""
         self._runtime_ctx: Dict[str, Any] = {}
-        self.context_projection_l1: Any = None
         self.user_id = ""
         self.conversation_id = ""
         self.conv_key = ""
@@ -810,7 +811,9 @@ class FlopsRunner(Runner):
 
         只在整轮**正常收束**（status=DONE 且 on_loop_end 已落 final_*）时蒸馏 ——
         挂起 / 取消 / max_steps / plan.stop 的半截轮 final_* 为空或状态非 DONE，不进
-        长期记忆。落库不走内核默认 persist：产品各保存点已细粒度落库。"""
+        长期记忆。落库不走内核默认 persist：产品各保存点已细粒度落库。
+        另兜住开场（on_loop_start）抛异常时 loop 外壳没机会撤的用量/代理上下文（幂等）。"""
+        self._reset_step_contexts()
         if status is not RunStatus.DONE:
             return
         if self.final_conversation is None or self.final_messages is None:
@@ -847,51 +850,25 @@ class FlopsRunner(Runner):
         await asyncio.sleep(0)
 
     async def loop(self) -> RunStatus:
-        """chat_v2 一轮的生命周期外壳 —— **步循环归内核**：prelude 帧 → pre-loop 装配
-        （``_assemble_run_context``）→ 模型/Key 门槛 + 入场帧 → ``super().loop()``
-        （内核步循环：max_steps / 取消 / step++ / suspend / should_continue /
-        LoopFinished，驱动本类 ``run_step``）→ 错误归类 → 收尾。原
-        server.generate_response 的外壳整体住此，不另设中间层。
+        """chat_v2 一轮的生命周期外壳 —— **步循环归内核**。开场已迁 ``on_loop_start``
+        （loop 外壳消融第 2 步：请求事实、TTS、prelude 帧、``_assemble_run_context``、模型 /
+        用量 / 代理上下文）。本壳只剩：模型/Key 门槛 + 入场帧 → ``super().loop()``（内核
+        步循环：max_steps / 取消 / step++ / suspend / should_continue / LoopFinished，驱动本类
+        ``run_step``）→ 错误归类 → 收尾。门槛与收场分别是第 4 / 第 3 步的事。
 
-        错误分两层：内层（模型检查起）走 ``error_reporting`` 归类出用户可读文案；
-        外层（prelude / 装配段）只能发裸 ``{'error': str(exc), 'done': True}`` 兜底帧。
+        错误分两层：内层（门槛起）走 ``error_reporting`` 归类出用户可读文案；外层只能发裸
+        ``{'error': str(exc), 'done': True}`` 兜底帧。开场（``on_loop_start``）里的异常不经此壳：
+        内核 ``drive`` 记 FAILED、经 ``describe_error`` 发 Error。
         finally 先 tts 收尾、再 ``run.finish()``、再 teardown。SIGTERM cancel 路径下
         finish 内的 await 再抛 CancelledError 时 teardown 不执行（密钥登记留给
         recovery，设计如此，勿对 BaseException 强行兜底）。"""
-        self._bind_request_facts()
         _final_status = RunStatus.DONE
         request_id = self.request_id
         request_start_time = self.request_start_time
-        # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
-        # 自停用，绝不连火山也绝不触碰 LLM 生成）。feed()/finish() 同步非阻塞。
+        conversation = self.session.meta
+        model_for_user = self.model_for_user
         try:
-            from tts_system.audio_broker import make_run_synthesizer
-            self.tts_synth = make_run_synthesizer(
-                self.user_id, self.conversation_id, self.chat_run_id,
-                k_conv=(self.keys or {}).get("k_conv"),
-            )
-        except Exception:
-            self.tts_synth = None
-        try:
-            for _pc in self._prelude_frames():
-                await self.emit(_pc)
-            # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain、llm_messages ──
-            await self._assemble_run_context()
-            conversation = self.session.meta
-
-            model_for_user = get_conversation_model(self.user_id, conversation)
-            self.model_for_user = model_for_user
-            usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
-            self.usage_session = usage_session
-            _usage_ctx_token = set_conversation_usage_tracker(usage_session)
-            # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
-            # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI 直连。
-            _llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
-            _llm_proxy_ctx.__enter__()
             try:
-                logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
-                logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
-
                 # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
                 if not model_for_user or not str(model_for_user).strip():
                     logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
@@ -1013,13 +990,12 @@ class FlopsRunner(Runner):
                     dedup_ttl=60,
                 ))
             finally:
-                reset_conversation_usage_tracker(_usage_ctx_token)
                 if getattr(self, "_session_log", None) is not None:
                     try:
                         self._session_log.close()
                     except Exception:
                         pass
-                _llm_proxy_ctx.__exit__(None, None, None)
+                self._reset_step_contexts()
         except Exception as exc:
             fallback = f"data: {json.dumps({'content': '', 'error': str(exc), 'done': True})}\n\n"
             await self.emit(fallback)
@@ -2636,15 +2612,60 @@ class FlopsRunner(Runner):
         return result
 
     async def on_loop_start(self) -> None:
-        """内核 drive() 在 loop() 之前调的入场 seam：context_projection_l1
-        （``self.context_projection_l1`` staged 时才发；生产恒 None —— 投影帧由
-        loop() 在装配后直接发，此处保留 seam 供测试/派生注入）。"""
-        _proj_l1 = self.context_projection_l1
-        if _proj_l1 is not None:
-            await self.emit(_ev.ProductEvent('context_projection_l1', {
-                'type': 'context_projection_l1', 'conversation_id': self.conversation_id,
-                'context_projection_l1': _proj_l1,
-            }, ensure_ascii=False))
+        """内核 drive() 在 loop() 之前调：**本轮开场**（loop 外壳消融第 2 步，原外壳开场段
+        原样迁此）—— 请求事实绑定 → TTS 合成器 → prelude 帧 → pre-loop 装配
+        （``_assemble_run_context``：标题/ZWSP 事实、bound_agent、system 预建与尺寸、压缩、
+        入口 drain、llm_messages）→ 模型 / 用量追踪 / 代理环境（跨越整个循环，挂 self，
+        ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：内核 ``drive`` 记
+        FAILED、经 ``describe_error`` 发 Error。"""
+        self._bind_request_facts()
+        request_id = self.request_id
+        request_start_time = self.request_start_time
+        # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
+        # 自停用，绝不连火山也绝不触碰 LLM 生成）。feed()/finish() 同步非阻塞。
+        try:
+            from tts_system.audio_broker import make_run_synthesizer
+            self.tts_synth = make_run_synthesizer(
+                self.user_id, self.conversation_id, self.chat_run_id,
+                k_conv=(self.keys or {}).get("k_conv"),
+            )
+        except Exception:
+            self.tts_synth = None
+        for _pc in self._prelude_frames():
+            await self.emit(_pc)
+        # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain、llm_messages ──
+        await self._assemble_run_context()
+        conversation = self.session.meta
+
+        model_for_user = get_conversation_model(self.user_id, conversation)
+        self.model_for_user = model_for_user
+        usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
+        self.usage_session = usage_session
+        self._usage_ctx_token = set_conversation_usage_tracker(usage_session)
+        # 主对话与管理端能力测试共用 common.proxy_config.llm_proxy_env_for_model：
+        # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI 直连。
+        self._llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
+        self._llm_proxy_ctx.__enter__()
+        logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
+        logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
+
+    def _reset_step_contexts(self) -> None:
+        """撤掉 on_loop_start 装上的用量 contextvar 与 LLM 代理环境。幂等：loop 外壳收尾与
+        finalize 都调（开场抛异常时外壳不跑，靠 finalize 兜住，不然 contextvar / 代理环境泄漏）。"""
+        tok = getattr(self, "_usage_ctx_token", None)
+        if tok is not None:
+            self._usage_ctx_token = None
+            try:
+                reset_conversation_usage_tracker(tok)
+            except Exception:
+                pass
+        ctx = getattr(self, "_llm_proxy_ctx", None)
+        if ctx is not None:
+            self._llm_proxy_ctx = None
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
 
     async def on_event(self, event):
         """流事件透传，在首个实质 chunk / 首个正文处发流式计时帧。"""

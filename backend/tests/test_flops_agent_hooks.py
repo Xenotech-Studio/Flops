@@ -519,20 +519,6 @@ def test_on_tool_result_emits_tool_call_done():
 #  layout / build_request step_timings / on_event streaming timing)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_on_loop_start_emits_context_projection():
-    r = _mk_runner()
-    ctx = _ctx(context_projection_l1={"a": 1})
-    _run(r.on_loop_start())
-    ev = emitted()[0]
-    assert ev.kind == "context_projection_l1"
-    assert ev.payload == {"type": "context_projection_l1", "conversation_id": "c1",
-                          "context_projection_l1": {"a": 1}}
-    ctx2 = _ctx()  # nothing staged → no frame
-    _run(r.on_loop_start())
-    assert emitted() == []
-    print("test_on_loop_start_emits_context_projection OK")
-
-
 def test_on_loop_end_emits_usage():
     r = _mk_runner()
 
