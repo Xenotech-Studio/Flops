@@ -1,0 +1,37 @@
+name: flops_agent types
+
+# 跟本地 pre-commit 钩子共用同一份检查脚本（scripts/check_flops_agent_types.sh），
+# 只在 backend/flops_agent 有改动时触发，避免仓库里其余未清理目录挡住无关的 PR。
+on:
+  push:
+    paths:
+      - "backend/flops_agent/**"
+      - "pyrightconfig.flops_agent.json"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/check_flops_agent_types.sh"
+  pull_request:
+    paths:
+      - "backend/flops_agent/**"
+      - "pyrightconfig.flops_agent.json"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/check_flops_agent_types.sh"
+
+jobs:
+  pyright:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - run: npm ci
+
+      - run: bash scripts/check_flops_agent_types.sh
