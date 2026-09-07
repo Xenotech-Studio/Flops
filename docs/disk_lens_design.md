@@ -36,15 +36,29 @@
 
 ### B.2 核心决策：传输层用"轮询快照"，不是 SSE/WS
 
-三个候选：
+**这条决策被用户质疑过一次，已重新调查落实，结论不变但理由改写——原先"没有现成流式通道"的说法不准确，实际情况更具体。**
+
+#### 重新调查：现有流式通道到底是什么，扫盘能不能接
+
+调查结论：**流式通道确实存在，而且用户举的例子（subagent、本地命令行输出、文件上传进度）都是真实先例**——但它们全部建立在同一套机制上，这套机制的绑定方式决定了扫盘接不进去：
+
+- 核心中转点是 `_send_run_tool_and_wait_stream`（`server.py:11548`）：执行端通过 WS 控制通道把 `stream_chunk` 事件发回来，服务端接到后调用调用方传进来的 `stream_sink(...)`。这一层是通的，`local_exec_command` 的实时输出、`local_file_to_attachment_url` 的上传进度（`runtime_service.py:3982` `use_cos_progress_sse`）、以及 agent 工具调用的中间过程，走的都是这条路。
+- 但 `stream_sink` 最终去哪：`server.py:8905` 有一个**进程内、单消费者**的 `_executor_pending_tasks: Dict[task_id, asyncio.Queue]`，每次调用临时注册一个 queue，只有发起这次调用、且**当前还开着**的那一个 HTTP 响应能读到它。真正把这个 queue 转成浏览器能看到的 SSE 的，只有两处：`POST /api/conversations/{id}/chat_v2`（真·聊天流，绑定 `conversation_id`/`run_id`）和 `POST /api/tools/test/stream`（一个开发者用的工具测试沙盒页面，绑定一个固定的哨兵 `conversation_id`，不可重连、单次请求即失效）。**换句话说，现有的"流式"全部是"某个已经开着的 HTTP 请求，绑定在一次 agent 工具调用或一次会话上"，不是一个可以被任意 UI 独立订阅的通用通道。**
+- 磁盘透镜的扫描是**点右键菜单直接触发的浏览器 UI 动作**，不经过 agent、没有 conversation_id、没有 run_id——它天然没有地方可以挂进这套"绑定一次 HTTP 请求"的机制,除非新造一层"任意 task_id 都能被重新订阅"的路由（这套东西目前完全不存在）。
+- 系统里唯一一条**不绑定 conversation、只绑定 user_id、连接本身可以独立打开**的推送通道是 `/api/conversations/inbox/stream`（inbox SSE，`server.py:13150`），本质是给 ⏳ 后台任务/新消息提醒用的。它确实证明了"设备/任务粒度的推送"是可行的（`remote_dictation`/`remote_mic_invite` 两个事件类型只带 `device_id`，不带 `conversation_id`），但它的消息类型是前端 `ConversationList.jsx` 里手写的 if/else 白名单，新增一个类型要去改这个文件；而且它至今只推送小体量的状态字符串/布尔值，从没扛过"一棵持续增长的树"这种结构化载荷；重连后的状态恢复（`running_bg_tasks` 那套记账）从 Redis key 名到内部索引全部是按 `conversation_id` 设计的，磁盘扫描要接进来等于要重新做一遍这套按 `device_id`/`task_id` 记账的机制。
+- 而且，**Cocoder 自己现在压根没有用 SSE/WS**：`CocoderFileView.jsx`（`setInterval` 轮询文件状态）、`useCocoderDeviceList.js`（每 6 秒轮询设备列表）都是轮询。也就是说轮询快照不是"退而求其次"，而是**跟 Cocoder 现有代码同一种心智**；反倒是伸手去接聊天流式，是在借用一套专门为"conversation 内一次工具调用"设计、跟 Cocoder 的触发方式（无会话、UI 直接触发）不匹配的机制。
+
+三个候选，结论不变但把"SSE"这行的优缺点改准确：
 
 | 方案 | 优点 | 缺点 |
 |---|---|---|
 | 新开一条 WS（仿终端通道） | 真正推送，delay 最低 | 引入第二种流式协议维护成本；执行端还要维护每条 WS 的生命周期；和现有 `/api/cocoder/*` 一次性调用心智不一致 |
-| SSE | 服务端可主动推；本仓库其他地方（agent/task 更新）已有 SSE 先例，不算引入新范式 | 仍需要在执行端→服务端之间搭一条"持续汇报"的桥（执行端本身没有主动推流给服务端的现成通道，`run_tool` 是一问一答） |
-| **轮询快照（推荐）** | 零新增传输层，完全复用 `/api/cocoder/*` 的一次性 HTTP 调用模式；执行端只需维护一份"扫描中的树状态"，无需管理连接生命周期；天然幂等、断线重连无感 | 有轮询间隔造成的延迟（可接受，~800ms~1.2s） |
+| 接入 inbox SSE | 唯一真正"连接独立于会话、按用户/设备推送"的现成通道，执行端 `stream_sender`/`meta_sender` 这一端确实是现成的（`runtime_service.py:6762` 已经给任意 local 工具调用都插好了 chunk/meta 发送口子） | 中间这层——从 `stream_chunk` 路由到 inbox SSE 而不是 `_executor_pending_tasks`、按 `device_id`/`task_id` 而非 `conversation_id` 记账重连状态、`ConversationList.jsx` 里加新消息类型分支——目前完全不存在，是要新建的基础设施，不是复用；而且没有先例证明这条通道能扛住持续增长的树状载荷 |
+| **轮询快照（推荐）** | 零新增传输层，完全复用 `/api/cocoder/*` 的一次性 HTTP 调用模式，也是 Cocoder 自己现有两处轮询（`CocoderFileView.jsx`、`useCocoderDeviceList.js`）的同款心智；执行端只需维护一份"扫描中的树状态"，无需管理连接生命周期；天然幂等、断线重连无感 | 有轮询间隔造成的延迟（可接受，~800ms~1.2s） |
 
-**推荐轮询快照**，理由不止"省事"：SpaceSniffer 自己内部其实也是这个模型——扫描线程持续修改内存中的树，渲染线程周期性地从这棵树取一份当前状态重绘，两者用锁分离，不是逐条推送重绘指令。轮询快照是对这个内部架构的忠实映射，只是把"渲染线程"搬到了浏览器端，把锁换成了 HTTP 往返。
+**推荐不变，仍是轮询快照**，但理由更实在了：不是"没有流式通道"，而是"现有流式通道全部绑死在 conversation/run 一次性 HTTP 请求上，磁盘透镜这种无会话的 UI 直触发任务接不进去，接进去要新建一层目前不存在的路由/记账基础设施"。另外一个独立的类比支撑：SpaceSniffer 自己内部也是这个模型——扫描线程持续修改内存中的树，渲染线程周期性地从这棵树取一份当前状态重绘，两者用锁分离，不是逐条推送重绘指令。轮询快照对这个内部架构做了忠实映射，只是把"渲染线程"搬到了浏览器端，把锁换成了 HTTP 往返。
+
+**留一个可选的 M3 加强项，不进 M1/M2**：用 inbox SSE 发一个轻量的"提示型"事件（`{type: "disk_scan_progress", device_id, scan_id, generation}`，不带树数据本身），前端收到就立刻发一次快照请求，没收到就继续按固定间隔轮询兜底——这样能把平均延迟从"轮询间隔"降到接近实时，同时数据本体依然走轮询快照，不需要把 `_executor_pending_tasks`/重连记账那套东西按 device_id 重做一遍。这是"用现成通道传个提醒信号"和"把现成通道改造成能传大数据的新基础设施"之间工作量差一个数量级，值得分开决策：提醒信号型的加强项性价比高，可以等 M1/M2 跑起来之后再评估要不要加；把 inbox SSE 或聊天流改造成真正的通用大数据推送通道,是一个能让"所有非对话型长任务 UI"受益的独立基础设施投资，不建议为磁盘透镜一个功能单独承担。
 
 ### B.3 执行端形态：常驻扫描器（线程），不是子进程、不是前端逐层遍历
 
@@ -219,10 +233,10 @@ disk-lens-ui-core/            # 新的兄弟子模块，宿主无关（不反向
 
 ---
 
-## 待用户拍板的几个关键决策点（已在正文标注理由，这里汇总方便直接回复）
+## 决策点（已拍板）
 
-1. **传输层**：轮询快照（B.2），而非新开 WS 或引入 SSE。
-2. **执行端实现**：纯 Python `os.scandir`，一开始就跨平台，不做 Unix/Windows 双实现（B.7）。
-3. **删除走轻量同步路径**，不复用 `local_delete` 的云端安全复核链路（B.6）。
-4. **渲染用 div+CSS**，不用 Canvas（C.2）。
-5. **能力位**：新开 `executor.files.disk_scan`；删除复用已声明但闲置的 `executor.files.delete`（是否顺手把 `local_delete` 也接上这个位，算独立的代码卫生问题，不强制耦合进本次范围）。
+1. **传输层**：轮询快照（B.2）。第一版曾以"没有现成流式通道"为由推荐轮询，被质疑后重新调查：流式通道确实存在（chat_v2 的 `tool_result_chunk`、上传进度都走它），但全部绑定在"一次 conversation/run 范围内已经开着的 HTTP 请求"上，磁盘透镜是无会话的 UI 直触发任务，接不进去；唯一连接独立于会话的 inbox SSE 只是个用户级小状态提醒通道，接大体量结构化数据要新建一层目前不存在的路由/记账基础设施。轮询快照维持推荐，且额外确认它正是 Cocoder 自己现有代码（`CocoderFileView.jsx`/`useCocoderDeviceList.js`）已经在用的同款心智，不是退而求其次。M3 留了一个可选加强项：inbox SSE 发不带数据的"该刷新了"提示信号，降低平均延迟，数据本体仍走轮询。
+2. **执行端实现**：纯 Python `os.scandir`，一开始就跨平台，不做 Unix/Windows 双实现（B.7）。✅
+3. **删除走轻量同步路径**，不复用 `local_delete` 的云端安全复核链路（B.6）。✅
+4. **渲染用 div+CSS**，不用 Canvas（C.2）。✅
+5. **能力位**：新开 `executor.files.disk_scan`；删除复用已声明但闲置的 `executor.files.delete`（是否顺手把 `local_delete` 也接上这个位，算独立的代码卫生问题，不强制耦合进本次范围）。✅
