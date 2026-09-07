@@ -10,6 +10,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - "scripts/check_flops_agent_types.sh"
+      - ".github/workflows/flops-agent-types.yml"
   pull_request:
     paths:
       - "backend/flops_agent/**"
@@ -17,6 +18,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - "scripts/check_flops_agent_types.sh"
+      - ".github/workflows/flops-agent-types.yml"
 
 jobs:
   pyright:
