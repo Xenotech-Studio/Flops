@@ -1,0 +1,34 @@
+name: commit message check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 校验本次 push/PR 里的提交消息
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            range="${{ github.event.before }}..${{ github.sha }}"
+          else
+            range="${{ github.sha }}"
+          fi
+
+          pattern='claude|cursor|codex|copilot|chatgpt|gemini|codeium|windsurf|aider|devin|tabnine|cody'
+          bad=0
+          for c in $(git rev-list "$range"); do
+            if git log -1 --format=%B "$c" | grep -qiE "$pattern"; then
+              echo "::error::commit $c 未通过消息校验"
+              bad=1
+            fi
+          done
+          exit "$bad"

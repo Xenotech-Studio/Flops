@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# commit 消息内容校验。
+set -euo pipefail
+
+msg_file="$1"
+
+pattern='claude|cursor|codex|copilot|chatgpt|gemini|codeium|windsurf|aider|devin|tabnine|cody'
+
+if grep -qiE "$pattern" "$msg_file"; then
+    echo "✗ commit 消息未通过校验，请修改措辞后重试。" >&2
+    echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。" >&2
+    exit 1
+fi
+
+exit 0
