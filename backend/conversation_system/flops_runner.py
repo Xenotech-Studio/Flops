@@ -680,8 +680,10 @@ class FlopsRunner(Runner):
         self.bound_agent = ""
         self.model_for_user = ""
         self.msgs_before_context_cache: Any = None
-        self._platform_tail: str = ""
-        """本步 system 的平台尾（工具简报/运行时事实/平台规则），_prepare_step 算好、build_system_prompt 拼入。"""
+        # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
+        self._pkg_catalog: List[Dict[str, str]] = []
+        self._opened_prompts: str = ""
+        self._runtime_ctx: Dict[str, Any] = {}
         self.context_projection_l1: Any = None
         self.user_id = ""
         self.conversation_id = ""
@@ -1358,7 +1360,7 @@ class FlopsRunner(Runner):
         # 身份组装走内核形状：Runner 从 Agent **读**文本，再由可覆写的 build_system_prompt
         # 组织成 system。人设 = FlopsAgent.persona（SOUL 按绑定 agent 动态读）；记忆 =
         # Memory seam（reference_text 是产品去重参照，内核签名无此槽，故直调 seam）；
-        # 平台尾（工具简报/运行时事实/平台规则）每步变，先算好交给 build_system_prompt。
+        # 平台尾（工具简报/运行时事实/平台规则）每步变，其输入挂到 self 供 build_system_prompt 现场拼。
         # 字节与 prompts.build_chat_system_prompt_content 逐字相同（golden system 锁）。
         from .flops_memory import FlopsAgent, FlopsMemory   # 延迟：flops_memory 反向 import 本模块
         _agent = self.agent
@@ -1374,9 +1376,7 @@ class FlopsRunner(Runner):
             _mem_sec = get_agent_memory_system_section_text(
                 app_state.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
             )
-        self._platform_tail = build_chat_system_platform_tail(
-            _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
-        )
+        self._pkg_catalog, self._opened_prompts, self._runtime_ctx = _pkg_catalog, _opened_prompts, _runtime
         _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
         if _SYSTEM_TAP is not None:
             _SYSTEM_TAP(_sys_content)
@@ -1404,10 +1404,13 @@ class FlopsRunner(Runner):
         # 平台尾去重（reference_text）。没记忆时为空串；加密 agent 缺 K_agent 时是降级文案。
         sections.append(agent_memory)
 
-        # 平台尾：_prepare_step 每步算好放 self._platform_tail（prompts.build_chat_system_platform_tail）
-        # = 平台身份与规则（含术语）+ 工具包目录 + 执行端技能块 + 运行时上下文（日期/设备/
-        # 开着的包）+ 激活技能 + 回复风格。改这些去 prompts.py，别在这里拼。
-        sections.append(self._platform_tail)
+        # 平台尾 = 平台身份与规则（含术语）+ 工具包目录 + 执行端技能块 + 运行时上下文
+        # （日期/设备/开着的包）+ 激活技能 + 回复风格。三个输入是本步事实，_prepare_step
+        # 每步刷新到 self 上。改这些段的内容去 prompts.py，别在这里拼。
+        sections.append(build_chat_system_platform_tail(
+            self._pkg_catalog, self._runtime_ctx, self._opened_prompts,
+            glossary=self._runtime_ctx.get("glossary"),
+        ))
 
         return "".join(sections)
 
