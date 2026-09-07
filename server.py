@@ -9283,7 +9283,8 @@ runtime = _KernelRuntime(
     ),
     max_steps=MAX_STEPS,
 )
-# 记忆 seam：进程级 Agent 身份（现阶段只承载 Memory；人设组装仍在 prompts 侧）
+# 进程级 Agent 身份：人设经 FlopsAgent.persona（SOUL 动态读）、记忆经 FlopsMemory，
+# 由 FlopsRunner.compose_system 组织进 system（内核 Runner 从 Agent 读的形状）。
 runtime.agent = _flops_identity()
 
 

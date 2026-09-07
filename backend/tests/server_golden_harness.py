@@ -280,7 +280,7 @@ def normalize_frames(frames):
 
 
 def normalize_system(records: list) -> str:
-    """主 system prompt 全文 → 归一化文本（compose_request 迁移字节基准）。
+    """主 system prompt 全文 → 归一化文本（身份组装迁移字节基准）。
 
     system 逐步确定性构建（build_chat_system_prompt_content），与帧时序无关，故所有
     场景都做字节对拍。仅掩必然每日漂移的：ISO 日期 / 时刻（运行时上下文含当日日期）。

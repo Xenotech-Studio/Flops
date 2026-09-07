@@ -162,6 +162,7 @@ from llm_system.auxiliary_model import get_auxiliary_model_id as _get_auxiliary_
 from llm_system.prompts import (
     _LLM_EXECUTOR_SELECTION_POLICY,
     _LLM_RUNTIME_GLOSSARY,
+    build_chat_system_platform_tail,
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
@@ -680,6 +681,8 @@ class FlopsRunner(Runner):
         self.bound_agent = ""
         self.model_for_user = ""
         self.msgs_before_context_cache: Any = None
+        self._platform_tail: str = ""
+        """本步 system 的平台尾（工具简报/运行时事实/平台规则），_prepare_step 算好、compose_system 拼入。"""
         self.context_projection_l1: Any = None
         self.user_id = ""
         self.conversation_id = ""
@@ -1350,30 +1353,45 @@ class FlopsRunner(Runner):
             client_context=_cc_rt,
         )
         _baid = str(self.session.meta.get("bound_agent_id") or "").strip() or self.bound_agent
-        ensure_agent_soul_file_exists(app_state.redis_client_user, self.user_id, _baid)
-        _soul = get_soul_text_for_agent(app_state.redis_client_user, self.user_id, _baid)
         _mem_ref = build_platform_system_body_for_memory_dedupe(
             _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
         )
-        # 记忆段经内核 Memory seam（compose_request 迁移 P2）：数据来源换成
-        # FlopsMemory.recall，组装位置不变、字节不变（golden system 基准锁）。
-        # agent_id/reference_text 显式传（读侧不换位；_mem_ref 经 compose_request 流是 P3/P5）。
-        _mem = getattr(self.runtime.agent, "memory", None) if self.runtime.agent is not None else None
-        if _mem is not None:
-            _mem_sec = await _mem.recall(self.session, agent_id=_baid, reference_text=_mem_ref)
+        # 身份组装走内核形状：Runner 从 Agent **读**文本，再由可覆写的 compose_system
+        # 组织成 system。人设 = FlopsAgent.persona（SOUL 按绑定 agent 动态读）；记忆 =
+        # Memory seam（reference_text 是产品去重参照，内核签名无此槽，故直调 seam）；
+        # 平台尾（工具简报/运行时事实/平台规则）每步变，先算好交给 compose_system。
+        # 字节与 prompts.build_chat_system_prompt_content 逐字相同（golden system 锁）。
+        from .flops_memory import FlopsAgent, FlopsMemory   # 延迟：flops_memory 反向 import 本模块
+        _agent = self.agent
+        if not isinstance(_agent, FlopsAgent):             # 兜底（生产装配恒挂 FlopsAgent）
+            _agent = FlopsAgent(memory=FlopsMemory())
+        _persona = await _agent.persona(self.session, query=self.query, agent_id=_baid)
+        _mem = _agent.memory
+        if isinstance(_mem, FlopsMemory):
+            _mem_sec = await _mem.recall(
+                self.session, query=self.query, agent_id=_baid, reference_text=_mem_ref,
+            )
         else:
             _mem_sec = get_agent_memory_system_section_text(
                 app_state.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
             )
-        _sys_content = build_chat_system_prompt_content(
-            _soul, _mem_sec, _pkg_catalog, _runtime, _opened_prompts,
+        self._platform_tail = build_chat_system_platform_tail(
+            _pkg_catalog, _runtime, _opened_prompts, glossary=_runtime.get("glossary"),
         )
+        _sys_content = self.compose_system(_persona, _mem_sec)
         if _SYSTEM_TAP is not None:
             _SYSTEM_TAP(_sys_content)
         self.msgs_before_context_cache = (
             [{"role": "system", "content": _sys_content}]
             + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
         )
+
+    def compose_system(self, persona: str, memory: str) -> str:
+        """system 组织（内核 Runner.compose_system 覆写）：人设(SOUL+衔接) + 记忆段 +
+        平台尾。段间**无**分隔、不 strip —— 逐字节复现迁移前
+        prompts.build_chat_system_prompt_content（golden system 锁）。内核默认的
+        "空一行分隔"是给第三方的约定，Flops 以自己的字节为准（决策①）。"""
+        return persona + memory + self._platform_tail
 
     async def prepare_dispatch(self, tool_calls):
         """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline
@@ -3488,7 +3506,7 @@ _session_log_opener: Any = None
 # 序列化帧。取代旧的 server._sse_serialize tee（序列化搬进 FlopsRunner.emit 后，
 # 那个录制点不再是帧必经之路）。
 _FRAME_TAP: Any = None
-# 主 system prompt 全文采样钩子（golden 字节基准；compose_request 迁移用，见
+# 主 system prompt 全文采样钩子（golden 字节基准；身份组装迁移用，见
 # docs/COMPOSE_REQUEST_DESIGN.md）。非测试环境恒 None，零开销。
 _SYSTEM_TAP: Any = None
 

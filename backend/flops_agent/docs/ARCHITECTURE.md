@@ -178,6 +178,13 @@ run.done / run.status             # 终态
 
 **这个助手是谁**：人设指令、记忆、可见工具集、模型偏好。
 
+它是**纯提供者**：对外只有两个文本方法 `persona(session, query)`（默认返回静态
+`instructions`）与 `recall(session, query)`（经 Memory seam，失败降级为空串），外加
+tools / model 两项数据。怎么把这些放进 LLM 请求是 Runner 的事：`Runner.build_request`
+从 Agent 读、`Runner.compose_system(persona, memory)` 组织 system 的内容（覆写点，默认
+人设在前记忆在后）。Agent 不知道请求长什么样 —— 请求是 wire 层的形状，身份不是
+（设计记录见 `IDENTITY_ASSEMBLY_DESIGN.md`）。
+
 之所以是独立名词而非 `Runtime` 的配置：**一个进程里可以有多个人设**，
 它们共享同一个 LLM 客户端与数据库。若把人设塞进 Runtime，两个 agent 就得两个 Runtime，
 而它们的基础设施部分完全相同 —— 那是错误的切分。
@@ -366,8 +373,9 @@ patch_meta(session_id, fields)           元数据局部更新
 - **关停与恢复**：`Runtime.shutdown()`（interrupt 打断不终结、唤醒所有订阅者）；
   `Runtime.recover(resume, on_gave_up)`（枚举待恢复 run / 孤儿清理 / mark_resuming
   断路器熔断毒丸 run / 后台调度宿主 resume 钩子）。
-- **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）；记忆经 `Agent.schedule_remember`
-  在回合结束后台更新、失败不影响本轮。
+- **身份与记忆**：`Agent`（人设 + 记忆 + 工具集）作为纯提供者，`Agent.persona` /
+  `Agent.recall` 给文本，`Runner.compose_system` 组织进 system；记忆经
+  `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
 - **会话操作**：`Session` 按消息 id 或用户回合序号寻址（`truncate_after` /
   `rewind_to_user_turn`），越界明确报错、丢用户产出须 `consent`；第一条用户发言
   自动命名标题（`derive_title` 可覆写）。
