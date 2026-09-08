@@ -95,7 +95,7 @@ from agent.tool_system.registry import (
     get_tool_catalog_json,
     get_opened_package_prompts,
 )
-from user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB
+from subsystems.user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB
 
 # 与 server.py 的 _LLM_RUNTIME_GLOSSARY / _LLM_EXECUTOR_SELECTION_POLICY 保持同步（dev script，避免 import server.py 触发 FastAPI 启动副作用）
 _CHAT_RUNTIME_GLOSSARY = {

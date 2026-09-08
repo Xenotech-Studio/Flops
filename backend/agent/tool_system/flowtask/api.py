@@ -62,7 +62,7 @@ from agent.tool_system.flowtask.tools import (
     build_task_tree_lines,
     _descendants_set_via_children_id,  # pyright: ignore[reportPrivateUsage]
 )
-from user_system import get_user_id_from_token
+from subsystems.user_system import get_user_id_from_token
 from agent.conversation_system.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,

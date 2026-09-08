@@ -28,7 +28,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from infra import redis_clients
 from subsystems.tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
-from user_system import get_user_id_from_token
+from subsystems.user_system import get_user_id_from_token
 
 if TYPE_CHECKING:
     from subsystems.tts_system.audio_broker import AudioFrame, Channel, Interest

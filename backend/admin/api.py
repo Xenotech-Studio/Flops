@@ -34,7 +34,7 @@ from agent.conversation_system.compress import context_compress_enabled
 from agent.llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
 from agent.llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
 from agent.llm_system.wire_prep import materialize_image_urls_as_base64_for_model
-from user_system import self_userinfo_keys_mask
+from subsystems.user_system import self_userinfo_keys_mask
 
 # 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
 # 由 create_get_current_user_id_dependency(app) 工厂产出（server.py 持有）。路由装饰器
@@ -405,7 +405,7 @@ async def admin_create_user(
         raise HTTPException(status_code=409, detail="User already exists")
 
     # 服务端从明文派生 SRP 凭据（salt + verifier + envelope），不落明文 password。
-    # 与 backend/user_system/migrate_plaintext_to_srp.py 同一套口径；admin 本就明文输入，
+    # 与 backend/subsystems/user_system/migrate_plaintext_to_srp.py 同一套口径；admin 本就明文输入，
     # 服务端算 verifier 可接受。漏了这步会造出无 SRP 凭据、登不进去的用户（见 marvin）。
     try:
         srp_salt = srp_helper.generate_salt_hex()

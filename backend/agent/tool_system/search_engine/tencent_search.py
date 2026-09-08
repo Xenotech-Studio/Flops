@@ -52,7 +52,7 @@ def tencent_web_search(
             pass
     if not secret_id or not secret_key:
         try:
-            from flow_upload import get_tencent_credentials
+            from infra.flow_upload import get_tencent_credentials
             secret_id, secret_key = get_tencent_credentials()
         except Exception:
             pass

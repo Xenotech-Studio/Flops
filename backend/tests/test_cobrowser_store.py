@@ -24,7 +24,7 @@ class FakeRedis:
     """够用的内存 Redis：string get/set/delete + set sadd/srem/smembers + pipeline。
 
     **读一律返回 bytes**，与生产一致：``redis_client_user`` 是 ``decode_responses=False``
-    （backend/user_system/user_apis.py:387）。早期版本这里返回 str，把一个真 bug 盖住了——
+    （backend/subsystems/user_system/user_apis.py:387）。早期版本这里返回 str，把一个真 bug 盖住了——
     ``str(b"win-1")`` 得到 ``"b'win-1'"``，索引全部对不上。
 
     pipeline 在这里是"攒着最后一起执行"的顺序队列（真 Redis 也是顺序执行），

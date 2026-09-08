@@ -239,7 +239,7 @@ def register_auth_verify_routes(
         code_store.set_email_index(r, email_in, user_id)
         # SQLite dual-write of new user (best-effort)
         try:
-            from user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+            from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
             _hs_dual_save_user(user_data)
         except Exception as _e:  # noqa: BLE001
             import logging as _logging
@@ -303,7 +303,7 @@ def register_auth_verify_routes(
         code_store.set_email_index(r, email_in, user_id)
         # SQLite dual-write
         try:
-            from user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+            from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
             _hs_dual_save_user(user)
         except Exception as _e:  # noqa: BLE001
             import logging as _logging
@@ -473,7 +473,7 @@ def register_auth_verify_routes(
             code_store.set_phone_index(r, phone_in, user_id)
             # SQLite dual-write（phone 非 promoted 列，跟 email 一样落 meta_json）
             try:
-                from user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+                from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
                 _hs_dual_save_user(user)
             except Exception as _e:  # noqa: BLE001
                 import logging as _logging
@@ -636,7 +636,7 @@ def register_auth_verify_routes(
             raise HTTPException(status_code=400, detail="邮箱无对应账号")
         user_id = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
         # 复用 user_system.srp_apis.set_srp_credentials：含同一套写库 + 清明文 password 兜底
-        from user_system.srp_apis import set_srp_credentials
+        from subsystems.user_system.srp_apis import set_srp_credentials
         # 可选：客户端 happy path 也允许重发 recovery_blob（如果用户在恢复时换了新 recovery_secret）
         opt_k_user_envelope = (payload.get("k_user_envelope") or "").strip() or None
         opt_k_user_recovery_blob = (payload.get("k_user_recovery_blob") or "").strip() or None
@@ -649,7 +649,7 @@ def register_auth_verify_routes(
         )
         # 强制其他设备登出，所有 access_token 作废（连带清理 lookup 反向索引）
         try:
-            from user_system.user_apis import _hs_dual_delete_token  # pyright: ignore[reportPrivateUsage]
+            from subsystems.user_system.user_apis import _hs_dual_delete_token  # pyright: ignore[reportPrivateUsage]
         except Exception:
             _hs_dual_delete_token = None  # noqa
         try:

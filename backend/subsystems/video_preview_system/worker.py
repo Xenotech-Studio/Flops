@@ -93,7 +93,7 @@ def _parse_supported_cos_url(url: str) -> Optional[Tuple[str, str]]:
     接受顶层目录：CHAT_FILES/ 或 DOC_ATTACHMENTS/（_ACCEPTED_COS_TOP_PREFIXES）。
     host 不匹配 / 目录不在白名单 → 返回 None。
     """
-    from flow_upload.cos_upload import DEFAULT_BUCKET, DEFAULT_REGION
+    from infra.flow_upload.cos_upload import DEFAULT_BUCKET, DEFAULT_REGION
 
     try:
         u = urllib.parse.urlparse(url)
@@ -157,7 +157,7 @@ def _download_to_tmp(url: str, *, timeout_s: float = 120.0) -> Tuple[str, int]:
 
 def _upload_mirror_to_cos(local_path: str, folder_name: str, mirror_basename: str) -> Tuple[str, int]:
     """上传 H.264 镜像，返回 (mirror_url, size_bytes)。复用 flow_upload.cos_upload.bytes_to_cos_url。"""
-    from flow_upload.cos_upload import bytes_to_cos_url
+    from infra.flow_upload.cos_upload import bytes_to_cos_url
 
     with open(local_path, "rb") as f:
         body = f.read()

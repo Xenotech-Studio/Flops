@@ -93,7 +93,7 @@ def _upload_bytes(
 ) -> Optional[str]:
     """字节 → COS，返回公网 URL。失败返回 None。（明文 mp3 或加密后的 .mp3.enc 都走这里）"""
     try:
-        from flow_upload.cos_upload import bytes_to_cos_url
+        from infra.flow_upload.cos_upload import bytes_to_cos_url
         object_name = f"{conv_id}_{run_id}_{uuid.uuid4().hex[:8]}.{ext}"
         return bytes_to_cos_url(
             data,

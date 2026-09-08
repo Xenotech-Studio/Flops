@@ -51,7 +51,7 @@ jobs:
       # SSH 对公开仓库同样会被拒（之前误判成"私有仓库无权访问"就是这个原因）。
       # 这里把 github SSH 地址就地改写成 HTTPS 匿名拉取，只拉这两个；其余
       # 子模块（前端/桌面端/私有）与 pyright 无关，不拉。
-      - run: 'git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init backend/flow_upload backend/user_system'
+      - run: 'git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init backend/infra/flow_upload backend/subsystems/user_system'
 
       # config.py 是 gitignore 的本机密钥文件，全新 checkout 里天然不存在；
       # config_sample.py 既是模板也是占位默认值——代码没有 config.py 也能跑

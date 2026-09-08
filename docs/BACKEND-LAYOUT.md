@@ -23,7 +23,8 @@ conversation 存储与模型参数表的函数塞给它们）。
 backend/
   flops_agent/            内核
   common/                 redis_types（同步 redis-py 的最小类型协议）
-  infra/                  sqlite（连接 / 事务 / 建列）、redis_clients（两个句柄，startup 赋值）、bg_trigger_log
+  infra/                  sqlite（连接 / 事务 / 建列）、redis_clients（两个句柄，startup 赋值）、bg_trigger_log、
+                          flow_upload/（子模块 FlowUploadModule：COS 上传原语）
   subsystems/
     asr_system/           实时语音识别中转、跨设备语音输入（remote_mic）、开发用录音机
     tts_system/           实时语音合成中转、服务端驱动的音频调度与落库
@@ -36,6 +37,7 @@ backend/
     inbox_system/         侧栏 inbox SSE 的广播槽位（广播本体仍在 server.py）
     user_prefs_system/    用户级 UI 偏好（布局、我的小应用）
     wechat_terminal_system/ 微信助手终端脚本
+    user_system/          子模块 FlowUserSystem：SRP-6a 用户池鉴权，5 个 server 共用（import 写 subsystems.user_system）
   agent/
     conversation_system/  Runner / Session / Database / Memory 对内核的实现，会话操作、压缩、run 状态与持久化，data/ 存储层
     llm_system/           提示词、wire 整形、模型目录与偏好、供应商 key、运行时参数、代理配置、模型端点
@@ -46,8 +48,8 @@ backend/
     tool_system/          工具包（每个子目录一个包）+ 工具基础设施（注册表、分发、执行端路由、敏感确认）
   admin/                  Admin 后台 API
   server.py               装配 + 尚未拆出的端点
-  session_store_redis.py  user_system 子模块按顶层名绑定的会话存储实现（名字是子模块的契约，不能挪）
-  scripts/  tests/  secrets/  logs/  flow_upload/  user_system/
+  session_store_redis.py  user_system 按顶层名绑定的会话存储实现（名字是子模块的契约）
+  scripts/  tests/  secrets/  logs/
 ```
 
 ## 每个包同一副骨架

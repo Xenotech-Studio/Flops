@@ -32,7 +32,7 @@ import redis  # noqa: E402
 from common.redis_types import SyncRedisLike  # noqa: E402
 
 try:
-    from user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB  # type: ignore
+    from subsystems.user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB  # type: ignore
 except Exception:
     REDIS_HOST, REDIS_PORT, REDIS_USER_DB = "127.0.0.1", 6379, 7  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 

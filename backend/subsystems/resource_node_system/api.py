@@ -408,7 +408,7 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
                 await _send_auth_fail(websocket, "missing_fields", "access_token 与 node_id 必填")
                 return
             # token → user_id（复用主仓鉴权，client 无法自报 user_id）
-            from user_system import get_user_id_from_token
+            from subsystems.user_system import get_user_id_from_token
 
             user_id = get_user_id_from_token(token, redis_user) if redis_user is not None else None
             if not user_id:

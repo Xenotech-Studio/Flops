@@ -28,7 +28,7 @@ from agent.tool_system.flowdoc.client import (
 )
 from agent.tool_system.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from agent.tool_system.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
-from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
+from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 
 logger = logging.getLogger(__name__)
 

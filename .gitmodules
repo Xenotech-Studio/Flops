@@ -2,7 +2,7 @@
 path = wechat_auto
 url = git@github.com:Xenotech-Studio/wechat_auto.git
 [submodule "user_system"]
-path = backend/user_system
+	path = backend/subsystems/user_system
 url = git@github.com:Xenotech-Studio/FlowUserSystem.git
 [submodule "FlopsWeb/src/userSystem"]
 path = FlopsWeb/src/userSystem
@@ -23,7 +23,7 @@ url = git@github.com:Xenotech-Studio/flops-chat-ui.git
 path = FlopsResourceNode
 url = git@github.com:Xenotech-Studio/FlopsResourceNode.git
 [submodule "flow_upload"]
-path = backend/flow_upload
+	path = backend/infra/flow_upload
 url = git@github.com:Xenotech-Studio/FlowUploadModule.git
 [submodule "FlopsWeb/src/flowtask-core"]
 	path = FlopsWeb/src/flowtask-core

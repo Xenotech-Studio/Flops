@@ -86,7 +86,7 @@ def inherit_or_enqueue_preview_for_copied_video(
         src_mirror_key = _cos_key_from_url(src_mirror_url) if src_mirror_url else None
         if src_mirror_key:
             try:
-                from flow_upload.cos_upload import DEFAULT_BUCKET, copy_object_to_cos_url  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名）
+                from infra.flow_upload.cos_upload import DEFAULT_BUCKET, copy_object_to_cos_url  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名）
 
                 _copy_object_to_cos_url = cast(
                     "Callable[..., Dict[str, Any]]", copy_object_to_cos_url  # pyright: ignore[reportUnknownArgumentType] —— 外部子模块，返回类型未标注

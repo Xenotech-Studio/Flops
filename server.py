@@ -1,8 +1,7 @@
 import sys as _sys
 import os as _os
 import base64
-# All backend modules live in backend/; add it to sys.path so imports resolve unchanged.
-# Root-level submodules (user_system, flow_upload, wechat_auto) are still found via root.
+# 后端代码全在 backend/（分层见 docs/BACKEND-LAYOUT.md），加进 sys.path 后按包路径 import。
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend"))
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
@@ -99,11 +98,11 @@ from typing_extensions import override
 if TYPE_CHECKING:
     from common.redis_types import SyncRedisLike
     from subsystems.resource_node_system.manager import ResourceNodeConnection
-    from flow_upload.http import ObjectKeyContext
+    from infra.flow_upload.http import ObjectKeyContext
     from flops_agent.engine.execution import Delivery
 from types import FrameType, SimpleNamespace
 from pathlib import Path
-from user_system import (
+from subsystems.user_system import (
     register_user_apis,
     init_user_redis,
     create_get_current_user_id_dependency,
@@ -115,11 +114,11 @@ from user_system import (
 # 文件上传 / COS / 流式 multipart / 进度 SSE 已抽离到独立 submodule flow_upload
 # （github.com/Xenotech-Studio/FlowUploadModule）。user_system 内仍保留 cos_upload.py
 # 作为兼容回退，但本仓库统一从 flow_upload 取上传 primitives。
-from flow_upload import (
+from infra.flow_upload import (
     file_to_url,  # pyright: ignore[reportUnknownVariableType] —— flow_upload 子模块未标注类型
     bytes_to_cos_url,
 )
-from flow_upload.http import register_upload_routes  # pyright: ignore[reportUnknownVariableType] —— flow_upload 子模块未标注类型
+from infra.flow_upload.http import register_upload_routes  # pyright: ignore[reportUnknownVariableType] —— flow_upload 子模块未标注类型
 from subsystems.video_preview_system import (
     enqueue_preview_job as _enqueue_video_preview_job,
     read_url_preview_sidecar as _read_url_video_preview,

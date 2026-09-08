@@ -43,7 +43,7 @@ DEAD_NAMES = {
     "usage_system", "asr_system", "tts_system", "releasing_system", "resource_node_system",
     "auth_verify", "video_preview", "flops_wechat_terminal", "data_crypto", "devtools",
 }
-SKIP_DIRS = ("flow_upload", "user_system", "tests", "scripts", "__pycache__", "flops_agent/docs", "secrets", "logs")
+SKIP_DIRS = ("subsystems/user_system", "infra/flow_upload", "tests", "scripts", "__pycache__", "flops_agent/docs", "secrets", "logs")
 
 
 def layer_of_file(rel: str) -> int | None:
@@ -106,7 +106,8 @@ def main() -> int:
                 target_pkg = f"{parts[0]}.{parts[1]}"
                 if target_pkg != my_pkg and not (my_layer == 4 and parts[2] == "api"):
                     deep.append(f"{rel}:{lineno} → 深 import `{mod}`（应走 {target_pkg} 公开面）")
-            if root == "infra" and my_layer >= 2:
+            if root == "infra" and my_layer >= 2 and not mod.startswith("infra.flow_upload"):
+                # infra.flow_upload 是上传库（子模块），不是进程资源句柄，不计入
                 fname = p.name
                 if fname != "data.py" and "/data/" not in rel:
                     infra_misuse.append(f"{rel}:{lineno} → 非 data 层碰 infra（`{mod}`）")

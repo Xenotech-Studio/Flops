@@ -16,7 +16,7 @@ import httpx
 from agent.tool_system.flowdoc.client import create_tree_item, get_item, update_tree_item
 from agent.tool_system.output_truncate import truncate_tool_output
 from agent.llm_system.proxy_config import get_proxy_url
-from flow_upload import bytes_to_cos_url
+from infra.flow_upload import bytes_to_cos_url
 
 logger = logging.getLogger(__name__)
 

@@ -135,7 +135,7 @@ def main():
     args = ap.parse_args()
 
     import redis as _redis
-    from user_system import user_apis as _uapis
+    from subsystems.user_system import user_apis as _uapis
     r = _redis.Redis(host=_uapis.REDIS_HOST, port=_uapis.REDIS_PORT,
                      db=_uapis.REDIS_USER_DB, decode_responses=False)
 

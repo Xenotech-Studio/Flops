@@ -22,7 +22,7 @@ from agent.tool_system.flowtask.client import (
 )
 from agent.tool_system.flowtask.helpers import _fetch_user_flowtask_project_id_set  # pyright: ignore[reportPrivateUsage] —— 跨模块共用的内部 helper，签名维护在 helpers/flowtask_helpers.py（本次改动范围外）
 from agent.tool_system.output_truncate import truncate_tool_output
-from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
+from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 
 logger = logging.getLogger(__name__)
 

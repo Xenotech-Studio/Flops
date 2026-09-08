@@ -41,7 +41,7 @@ except ImportError as e:
 KEY_LEN = 32
 NONCE_LEN = 12
 
-# 必须与 backend/user_system/srp_helper.py 完全一致
+# 必须与 backend/subsystems/user_system/srp_helper.py 完全一致
 ARGON2_OPTS = dict(time_cost=3, memory_cost=64 * 1024, parallelism=4, hash_len=32, type=Type.ID)
 
 

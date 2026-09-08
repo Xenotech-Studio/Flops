@@ -93,7 +93,7 @@ def _s(v: Any) -> str:
     """规整成字符串。
 
     **必须处理 bytes**：``redis_client_user`` 是 ``decode_responses=False``
-    （见 backend/user_system/user_apis.py），``smembers`` 拿回来的是 ``set[bytes]``。
+    （见 backend/subsystems/user_system/user_apis.py），``smembers`` 拿回来的是 ``set[bytes]``。
     直接 ``str(b"win-1")`` 会得到字面量 ``"b'win-1'"``，索引从此对不上。
     """
     if isinstance(v, (bytes, bytearray)):

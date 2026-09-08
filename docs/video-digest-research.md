@@ -185,7 +185,7 @@ backend/agent/tool_system/video_digest/
 1. **ASR 默认后端确定走 Dashscope?** — 价格/中文准确率都赢,但要确认百炼有 paraformer/qwen3-asr 的批量接口,而不是只走 Realtime
 2. **`depth=visual` 是否上多模态** — 等 MVP 跑通后再决定,**默认不上**,降低首版复杂度
 3. **要不要直接接 BibiGPT 远端 API 兜底** — 当 Flops 自己处理失败(冷僻平台)时,可作为最后一道兜底;但要谈商务,先记 TODO
-4. **本地视频上传的体验** — 复用现有 [flow_upload](../backend/flow_upload/) 走 COS,然后把 COS URL 当 `source_url` 喂进去,无需新通路
+4. **本地视频上传的体验** — 复用现有 [flow_upload](../backend/infra/flow_upload/) 走 COS,然后把 COS URL 当 `source_url` 喂进去,无需新通路
 5. **是否给 FlowCut 复用底层** — `ytdlp_client` 与 FlowCut 未来下载需求可能重叠,先把它写成无状态库,别绑到对话上下文
 
 ---

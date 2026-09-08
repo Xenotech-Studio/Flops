@@ -7,8 +7,8 @@
   "exclude": [
     "backend/flops_agent/docs",
     "backend/tests",
-    "backend/flow_upload",
-    "backend/user_system",
+    "backend/subsystems/user_system",
+    "backend/infra/flow_upload",
     "backend/logs"
   ],
   "extraPaths": [

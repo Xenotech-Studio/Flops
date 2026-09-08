@@ -86,8 +86,8 @@ boss recovery 路径（Tier 3 离线）: ←┘
 
 - AES-GCM 助手：[backend/flops_agent/crypto/aes.py](../backend/flops_agent/crypto/aes.py)
 - transport keypair：[backend/flops_agent/crypto/transport.py](../backend/flops_agent/crypto/transport.py)
-- boss envelope：[backend/user_system/envelope.py](../backend/user_system/envelope.py)
-- SRP + argon2 派生：[backend/user_system/srp_helper.py](../backend/user_system/srp_helper.py)
+- boss envelope：[backend/subsystems/user_system/envelope.py](../backend/subsystems/user_system/envelope.py)
+- SRP + argon2 派生：[backend/subsystems/user_system/srp_helper.py](../backend/subsystems/user_system/srp_helper.py)
 
 ---
 
@@ -147,7 +147,7 @@ client:
   client: 直接拿 access_token 调 API；不重做 SRP；不重派生 KDK
 ```
 
-代码：[backend/user_system/srp_apis.py](../backend/user_system/srp_apis.py)。
+代码：[backend/subsystems/user_system/srp_apis.py](../backend/subsystems/user_system/srp_apis.py)。
 
 ### 4.3 用户发消息 / agent 跑
 

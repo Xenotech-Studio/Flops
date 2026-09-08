@@ -44,7 +44,7 @@ from infra import redis_clients
 from subsystems.inbox_system import emitters
 from subsystems.asr_system.volc_client import VolcASRError, VolcASRSession, VolcASRSettings
 from subsystems.asr_system import remote_mic
-from user_system import get_user_id_from_token
+from subsystems.user_system import get_user_id_from_token
 
 logger = logging.getLogger(__name__)
 

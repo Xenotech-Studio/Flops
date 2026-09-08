@@ -24,7 +24,7 @@ from agent.tool_system.flowdoc.gate import (
     _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
 )
 from agent.tool_system.flowdoc.client import get_item as flowdoc_client_get_item
-from user_system import get_user_id_from_token
+from subsystems.user_system import get_user_id_from_token
 
 router = APIRouter()
 

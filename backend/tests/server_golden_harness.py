@@ -352,7 +352,7 @@ async def _amain(args):
     #    用户的挂起 run 标记续跑）、各类 janitor/sweeper 守护 —— 测试进程碰不得。
     #    只复刻第一个 startup_event 的接线，且先桩掉会重新入队真实 pending 任务的恢复步骤。
     import redis as _redis
-    from user_system import user_apis as _uapis
+    from subsystems.user_system import user_apis as _uapis
     server.app.state.redis_user = _redis.Redis(
         host=os.getenv("FLOWSYS_REDIS_HOST", _uapis.REDIS_HOST),
         port=int(os.getenv("FLOWSYS_REDIS_PORT", _uapis.REDIS_PORT)),

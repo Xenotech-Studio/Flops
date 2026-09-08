@@ -612,7 +612,7 @@ async def _fetch_url_upload_image(data: bytes, *, url: str, user_id: str) -> dic
     """图片字节 → 降采样 → 上传 COS，返回 kind=image 的结果行字段（不含 status_code 等 HTTP 元信息）。"""
     from agent.llm_system.image_prep import downscale_image_bytes
     # 与 paper 导入 / tts / 视频预览同一条上传路径（flow_upload 是新的规范入口）
-    from flow_upload import bytes_to_cos_url
+    from infra.flow_upload import bytes_to_cos_url
 
     prepared = await asyncio.to_thread(
         downscale_image_bytes,
