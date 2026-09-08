@@ -274,7 +274,7 @@ async def get_all_users(
 
     def _sync_load_users() -> List[Dict[str, Any]]:
         # HybridStore: SQLite-direct (users not yet dual-written; SQLite reflects
-        # the migration snapshot — refresh by re-running scripts/migrate_redis_to_sqlite.py).
+        # a one-time migration snapshot from Redis, not live writes).
         out: List[Dict[str, Any]] = []
         page_cursor = 1
         while True:

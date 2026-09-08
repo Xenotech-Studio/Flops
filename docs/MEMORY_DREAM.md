@@ -143,7 +143,7 @@ POST /api/agent/{agent_id}/dream          （用户 access_token 鉴权）
 
 ### 6.1 备份策略（全部保留，不设上限）
 
-**机制**：拷贝 agent record 的密文字段（`memory_ciphertext` / `memory_recent_ciphertext`，可含 `soul_ciphertext`）到快照键——**拷密文不需 K_agent**，单份体量几百 KB。回滚 = 把某份快照密文写回 record（dream 自带一个几行的 backup/restore helper，概念上镜像现有 `restore_ciphertext_from_snapshot.py` 的快照/恢复模式）。
+**机制**：拷贝 agent record 的密文字段（`memory_ciphertext` / `memory_recent_ciphertext`，可含 `soul_ciphertext`）到快照键——**拷密文不需 K_agent**，单份体量几百 KB。回滚 = 把某份快照密文写回 record（dream 自带一个几行的 backup/restore helper，快照/恢复模式与其它字段级恢复工具概念一致）。
 
 **惰性拍照**：快照只在「本次 dream 即将做第一处实际修改」那一刻拍。**空跑 / 中止的 dream 不拍**——避免堆一串无改动的重复快照。因此每份快照都对应「某次真正改动前」的状态。
 
