@@ -29,7 +29,7 @@ from redis import Redis
 from conversation_system.crypto_context import (
     get_active_kconv, get_active_kagent, set_active_kagent, clear_active_kagent,
 )
-from data_crypto import keystash as _keystash
+from flops_agent.crypto import keystash as _keystash
 from agentf_system.storage import _agent_record_key
 
 r = Redis(db=7, decode_responses=True)

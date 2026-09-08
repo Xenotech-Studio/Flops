@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from flops_agent.crypto.transport import decrypt_with_transport_priv
 import os
 import uuid
 from datetime import datetime
@@ -44,7 +45,6 @@ def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     token = None
     if wire_b64:
         try:
-            from data_crypto.transport import decrypt_with_transport_priv
             from conversation_system.crypto_context import set_active_kagent
             kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
             if len(kagent_bytes) != 32:

@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, cast
 
 import app_state
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+from flops_agent.crypto import transport
 
 from .redact import RedactedToken
 
@@ -57,8 +58,6 @@ def _master_key() -> bytes:
     """从进程内 transport 私钥 HKDF 出 32 字节 AES 主密钥（专用 label，缓存）。"""
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
-    from flops_agent.crypto import transport
 
     priv = transport._load_private_key()  # noqa: SLF001（同库内部；transport 无公开 bytes 访问器） # pyright: ignore[reportPrivateUsage]
     der = priv.private_bytes(

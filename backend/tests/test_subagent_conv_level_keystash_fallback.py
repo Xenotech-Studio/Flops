@@ -33,7 +33,7 @@ import server
 import app_state
 from redis import Redis
 from conversation_system.crypto_context import get_active_kconv, get_active_kagent, set_active_kconv, clear_active_kconv
-from data_crypto import keystash as _keystash
+from flops_agent.crypto import keystash as _keystash
 
 r = Redis(db=7, decode_responses=True)
 app_state.redis_client_user = r

@@ -2,7 +2,7 @@
 
 > **状态**：落地规格（备份策略 §6.1 已定：全部保留、不轮替）
 > **定位**：`MEMORY_SYSTEM_TECH.md` §7「睡眠」的落地实现，对齐 `ENCRYPTION.md` 零知识约束。
-> **复用**：per-turn steward（`memory_system/steward.py`）· 设备协助自主起 run 流水线（`server.py` §3059 `_bg_task_key_blobs` / §4428 `_maybe_spawn_background_run_for_task`）· transport 解密（`routers/agentf.py` `decrypt_with_transport_priv` + `set_active_kagent`）· keystash（`data_crypto/keystash.py`，phase-2 用）。
+> **复用**：per-turn steward（`memory_system/steward.py`）· 设备协助自主起 run 流水线（`server.py` §3059 `_bg_task_key_blobs` / §4428 `_maybe_spawn_background_run_for_task`）· transport 解密（`routers/agentf.py` `decrypt_with_transport_priv` + `set_active_kagent`）· keystash（`flops_agent.crypto/keystash.py`，phase-2 用）。
 
 ---
 

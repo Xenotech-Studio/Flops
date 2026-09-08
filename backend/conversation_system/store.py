@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from flops_agent.crypto.aes import aes_gcm_encrypt
 import secrets
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
@@ -2039,7 +2040,6 @@ def _encrypt_conv_meta_string_field(meta: Dict[str, Any], field: str) -> None:
     """加密对话 meta 里的 string 字段：plain → field_ciphertext (base64) + plain=sentinel。
     幂等；K_conv 缺时只在已有 ct 时收尾（drop plain sentinel 留 ct），别的状态原样。"""
     import base64
-    from data_crypto.aes import aes_gcm_encrypt
     ct_key = f"{field}_ciphertext"
     sentinel = encrypted_meta_sentinel(field)
     has_plain = field in meta and meta[field] not in (None, "", sentinel)

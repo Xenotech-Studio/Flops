@@ -47,6 +47,9 @@ import contextvars
 import logging
 import re
 from flops_agent.entities import events as _ev
+from flops_agent.crypto import keystash as _keystash
+from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+from flops_agent.crypto.transport import decrypt_with_transport_priv, encrypt_with_transport_pub
 from conversation_system.flops_runner import (
     FlopsRunner,
     CHAT_INTERRUPT_MARK,
@@ -1050,7 +1053,6 @@ async def _execute_flops_subagent(
             if not _ck:
                 # 档B：发消息授权。命中一次性凭据（/access/decision 批准时存的目标 K_conv）→ 用它加密外发。
                 try:
-                    from data_crypto import keystash as _keystash
                     _ck = _keystash.take(f"kconv:access:{conversation_id}:{child_cid}")
                 except Exception:
                     _ck = None
@@ -2125,7 +2127,6 @@ async def _handle_wechat_watch_tool(
         try:
             _uc = str((_removed or {}).get("conversation_id") or "").strip()
             if _uc and int(redis_user.scard(f"active_watches:{ctx.user_id}:{_uc}") or 0) <= 0:  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-                from data_crypto import keystash as _keystash
                 _keystash.evict(_watch_conv_keystash_name(_uc))
         except Exception:
             pass
@@ -2186,7 +2187,6 @@ async def _handle_wechat_watch_tool(
     if _watch_encrypted and not _kcb:
         try:
             from conversation_system.crypto_context import get_active_kconv as _gk
-            from data_crypto import keystash as _keystash
             _amb = _gk()
             if _amb:
                 _watch_keystash_ready = bool(
@@ -2755,6 +2755,7 @@ from routers import user_prefs as _r_user_prefs
 from database.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 from routers import agentf as _r_agentf
 from routers import models as _r_models
+from routers import transport as _r_transport
 from routers import flowdoc as _r_flowdoc
 from routers import flowtask as _r_flowtask
 from routers import asr as _r_asr
@@ -2767,6 +2768,7 @@ from routers import github as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
+app.include_router(_r_transport.router)
 app.include_router(_r_flowdoc.router)  # incl. FlowBase proxy: /api/base/* + /api/base/ws/{table_id}
 app.include_router(_r_flowtask.router)
 app.include_router(_r_asr.router)
@@ -3003,7 +3005,6 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     _kconv_recovered: Optional[bytes] = None
     _kagent_recovered: Optional[bytes] = None
     try:
-        from data_crypto import keystash as _keystash
         _kconv_recovered = _keystash.peek(f"kconv:{rid}")
         _kagent_recovered = _keystash.peek(f"kagent:{rid}")
     except Exception:
@@ -3071,7 +3072,6 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
                 _inflight_run_keys.pop(rid, None)
                 try:
-                    from data_crypto import keystash as _keystash
                     _keystash.evict(f"kconv:{rid}")
                     _keystash.evict(f"kagent:{rid}")
                 except Exception:
@@ -3098,7 +3098,6 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
                 _inflight_run_keys.pop(rid, None)
                 try:
-                    from data_crypto import keystash as _keystash
                     _keystash.evict(f"kconv:{rid}")
                     _keystash.evict(f"kagent:{rid}")
                 except Exception:
@@ -3323,7 +3322,6 @@ async def _maybe_spawn_background_run_for_task(
         ):
             _wk = None
             try:
-                from data_crypto import keystash as _keystash
                 _wk = _keystash.peek(_watch_conv_keystash_name(conversation_id))
             except Exception:
                 _wk = None
@@ -3497,7 +3495,6 @@ def _stash_spawner_keys_for_subagent(
     绝不用空钥覆盖 keystash 里已有的好钥**（keystash.put 无钥时本就不会调）。"""
     try:
         from conversation_system.crypto_context import get_active_kconv, get_active_kagent
-        from data_crypto import keystash as _keystash
     except Exception:
         return False
     kc = ka = None
@@ -3538,7 +3535,6 @@ def _stash_spawner_keys_for_subagent(
 
 def _evict_spawner_keys_for_subagent(child_conversation_id: str) -> None:
     try:
-        from data_crypto import keystash as _keystash
         nk, na = _subagent_spawner_keystash_names(child_conversation_id)
         _keystash.evict(nk)
         _keystash.evict(na)
@@ -3555,7 +3551,6 @@ def _wrap_kconv_wire(kconv_bytes: bytes) -> Optional[str]:
     """服务端把一把自持的 K_conv 包成 transport wire（b64），用于驱动加密 child run。"""
     try:
         import base64
-        from data_crypto.transport import encrypt_with_transport_pub
         return base64.b64encode(encrypt_with_transport_pub(bytes(kconv_bytes))).decode("ascii")
     except Exception:
         logging.getLogger(__name__).exception("[flops-subagent] wrap k_conv_wire 失败")
@@ -3565,14 +3560,12 @@ def _wrap_kconv_wire(kconv_bytes: bytes) -> Optional[str]:
 def _enc_field_ct(value: Any, kconv: bytes) -> str:
     """与 message/meta 加密同形态：value → json → AES-GCM(K_conv) → b64。"""
     import base64
-    from data_crypto.aes import aes_gcm_encrypt
     blob = aes_gcm_encrypt(json.dumps(value, ensure_ascii=False).encode("utf-8"), bytes(kconv))
     return base64.b64encode(blob).decode("ascii")
 
 
 def _dec_field_ct(ct_b64: str, kconv: bytes) -> Any:
     import base64
-    from data_crypto.aes import aes_gcm_decrypt
     plain = aes_gcm_decrypt(base64.b64decode(ct_b64), bytes(kconv))
     return json.loads(plain.decode("utf-8"))
 
@@ -4154,7 +4147,6 @@ async def _wake_spawner_for_subagent(
 
     _kc = _ka = None
     try:
-        from data_crypto import keystash as _keystash
         _nk, _na = _subagent_spawner_keystash_names(stash_handle)
         # peek 不消费（与 watch 桥同款）：child 可能多轮完成、且本次唤醒可能因 spawner 正忙而 SKIP、
         # 择机重试——take 会在 SKIP 时也把 key 吞掉，导致重试无 key。留给 subagent_stop / 7 天 TTL 清理。
@@ -4167,7 +4159,6 @@ async def _wake_spawner_for_subagent(
     # 拿到的钥语义等价，同样 set contextvar → 触发加密即时写 + 唤醒。仅在**需要**且 per-handle 缺时才回退。
     if (spawner_encrypted and not _kc) or (agent_encrypted and not _ka):
         try:
-            from data_crypto import keystash as _keystash
             _ckn, _cka = _subagent_spawner_keystash_names_conv(spawner_conversation_id)
             if spawner_encrypted and not _kc:
                 _kc = _keystash.peek(_ckn)
@@ -5007,7 +4998,6 @@ def _tool_test_setup_kagent_from_header(http_request: Request):
     if not wire_b64:
         return None
     try:
-        from data_crypto.transport import decrypt_with_transport_priv
         from conversation_system.crypto_context import set_active_kagent
         kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
         if len(kagent_bytes) != 32:
@@ -7324,7 +7314,6 @@ async def _flops_read_conversation_or_authorize(
     _grant_name = f"kconv:access:{requester_conversation_id}:{target}"
     _granted = None
     try:
-        from data_crypto import keystash as _keystash
         _granted = _keystash.take(_grant_name)
     except Exception:
         _granted = None
@@ -8927,7 +8916,6 @@ def _keystash_flush_inflight(where: str) -> None:
         _keystash_probe(f"flush@{where} n={len(items)} rids={[r[:8] for r,_ in items]}")
         if not items:
             return
-        from data_crypto import keystash as _keystash
         for _rid, (_kc, _ka) in items:
             try:
                 if _kc is not None:
@@ -12482,7 +12470,6 @@ async def continue_conversation(
     new_title_plain: Optional[str] = None
 
     if src_encrypted:
-        from data_crypto.transport import decrypt_with_transport_priv
 
         def _decode_wire(field: str) -> bytes:
             raw = body.get(field)
@@ -13760,7 +13747,6 @@ async def post_conversation_title(
                 detail="encrypted conversation requires k_conv_wire to set title",
             )
         try:
-            from data_crypto.transport import decrypt_with_transport_priv
             from conversation_system.crypto_context import set_active_kconv
             _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
             if len(_kconv_bytes) != 32:
@@ -13976,7 +13962,6 @@ def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -
     if not wire:
         raise HTTPException(status_code=400, detail="encrypted conversation requires k_conv_wire")
     try:
-        from data_crypto.transport import decrypt_with_transport_priv
         kcb = decrypt_with_transport_priv(base64.b64decode(wire))
         if len(kcb) != 32:
             raise ValueError("K_conv must be 32 bytes")
@@ -14713,12 +14698,10 @@ async def submit_conversation_access_decision(
         # 续起 run 重跑 request_conversation_access 时 take() 命中即读到 D 内容（读完即弃）。
         try:
             import base64 as _b64
-            from data_crypto.transport import decrypt_with_transport_priv
             d_kconv = decrypt_with_transport_priv(_b64.b64decode(target_wire))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"target_k_conv_wire 解包失败: {e}")
         try:
-            from data_crypto import keystash as _keystash
             _keystash.put(f"kconv:access:{requester}:{target}", bytes(d_kconv), 600)
         except Exception:
             raise HTTPException(status_code=500, detail="授权凭据暂存失败")
@@ -14727,9 +14710,7 @@ async def submit_conversation_access_decision(
         # 拿得到 A 的 K_conv 来加密；缺则跳过持久化（仍有 keystash 一次性凭据兜底本次续跑，不回归）。
         if requester_wire:
             try:
-                import base64 as _b64p
-                from data_crypto.transport import decrypt_with_transport_priv as _dtp
-                _req_kconv = _dtp(_b64p.b64decode(requester_wire))
+                _req_kconv = decrypt_with_transport_priv(base64.b64decode(requester_wire))
                 if _store_authorized_conversation_kconv(user_id, requester, bytes(_req_kconv), target, bytes(d_kconv)):
                     logging.getLogger(__name__).info(
                         "[conv-access] 已持久化授权凭证 requester=%s target=%s（此后免授权直通）", requester, target)
@@ -14789,10 +14770,8 @@ async def get_subagent_conversation_view(
     _tok = None
     if kconv_wire:
         try:
-            import base64 as _b64v
-            from data_crypto.transport import decrypt_with_transport_priv as _dtpv
             from conversation_system.crypto_context import set_active_kconv as _sak
-            _parent_kconv = _dtpv(_b64v.b64decode(kconv_wire))
+            _parent_kconv = decrypt_with_transport_priv(base64.b64decode(kconv_wire))
             _tok = _sak(bytes(_parent_kconv))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"k_conv_wire 解包失败: {e}")
@@ -15401,8 +15380,6 @@ register_admin_routes(
 # transport pubkey 端点（Phase 0 加密体系地基）：客户端拉一次 forever 缓存，
 # 用于把 K_conv 加密后发到服务器。priv 在 /home/ubuntu/secrets/transport.priv，
 # 启动时 lru_cache 加载一次。无业务依赖，放哪都行。
-from data_crypto.transport_apis import register_transport_apis
-register_transport_apis(app)
 
 # 自助注册（邮箱验证码）：/api/auth/send_email_code、verify_email_code、register、bind_email。
 # 手机号绑定（短信验证码）：/api/auth/send_sms_code、verify_sms_code、bind_phone。

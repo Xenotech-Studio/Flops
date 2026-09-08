@@ -5,8 +5,8 @@
 
 子模块：
 - aes: AES-256-GCM 助手（per-call 随机 nonce），用于消息内容 / K_user wrap / K_conv wrap
-- transport: RSA-4096 transport keypair (服务端加载 priv，client 用 pub 加密 K_conv 包)
-- transport_apis: 暴露 GET /api/transport/pubkey 端点
+- transport: RSA-4096 transport keypair (服务端加载 priv，client 用 pub 加密 K_conv 包)；
+  把公钥暴露成 HTTP 端点是宿主的事（Flops：routers/transport.py）
 - keystash: Linux kernel keyring 暂存 K_conv / K_agent，扛 hot-reload（按需 import，
   不在包 import 时加载 libkeyutils）
 

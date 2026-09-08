@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, cast
 
-# 让 `database.*` / `data_crypto.*` 这类纯路径 import 在脚本独立跑时也能找到。
+# 让 `database.*` / `flops_agent.*` 这类纯路径 import 在脚本独立跑时也能找到。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import redis

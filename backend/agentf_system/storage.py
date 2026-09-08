@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from flops_agent.crypto.aes import aes_gcm_encrypt
 import uuid
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
@@ -287,7 +288,6 @@ def _encrypt_impression_segments_inplace(segs: List[Dict[str, Any]]) -> None:
     """
     try:
         from conversation_system.crypto_context import get_active_kagent
-        from data_crypto.aes import aes_gcm_encrypt
     except Exception:
         return
     k_agent = get_active_kagent()

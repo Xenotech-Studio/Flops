@@ -84,8 +84,8 @@ boss recovery 路径（Tier 3 离线）: ←┘
 
 ### 代码入口
 
-- AES-GCM 助手：[backend/data_crypto/aes.py](../backend/data_crypto/aes.py)
-- transport keypair：[backend/data_crypto/transport.py](../backend/data_crypto/transport.py)
+- AES-GCM 助手：[backend/flops_agent/crypto/aes.py](../backend/flops_agent/crypto/aes.py)
+- transport keypair：[backend/flops_agent/crypto/transport.py](../backend/flops_agent/crypto/transport.py)
 - boss envelope：[backend/user_system/envelope.py](../backend/user_system/envelope.py)
 - SRP + argon2 派生：[backend/user_system/srp_helper.py](../backend/user_system/srp_helper.py)
 
@@ -374,7 +374,7 @@ keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
 
 代码：
 
-- 模块：[backend/data_crypto/keystash.py](../backend/data_crypto/keystash.py)（ctypes 绑 libkeyutils）
+- 模块：[backend/flops_agent/crypto/keystash.py](../backend/flops_agent/crypto/keystash.py)（ctypes 绑 libkeyutils）
 - chat_v2 push：[server.py](../server.py) `chat_stream` 在 `_ChatV2Run` 创建处
 - chat_v2 evict：[server.py](../server.py) `_v2_worker.finally`（SIGTERM 路径自动 skip 见上文）
 - recovery sweep take：[server.py](../server.py) `_chatv2_self_call_resume`

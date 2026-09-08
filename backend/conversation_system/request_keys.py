@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from flops_agent.crypto.transport import decrypt_with_transport_priv
 from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 
@@ -150,7 +151,6 @@ def unwrap_request_keys(
     """
     from fastapi import HTTPException
 
-    from data_crypto.transport import decrypt_with_transport_priv
 
     from .crypto_context import (
         get_active_kagent, get_active_kconv, set_active_kagent, set_active_kconv,

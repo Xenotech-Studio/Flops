@@ -11,6 +11,7 @@ PUT          /api/agent/profile
 import base64
 import contextlib
 import json
+from flops_agent.crypto.transport import decrypt_with_transport_priv
 from typing import Any, Dict, Generator, List, Optional, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -48,7 +49,6 @@ def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     token = None
     if wire_b64:
         try:
-            from data_crypto.transport import decrypt_with_transport_priv
             from conversation_system.crypto_context import set_active_kagent
             kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
             if len(kagent_bytes) != 32:

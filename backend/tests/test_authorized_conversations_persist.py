@@ -5,7 +5,7 @@ A 的 meta 加密字段 authorized_conversations（{D_id: b64(D_K_conv)}）。�
 spawn 的 child 一样免授权直通（档 A-3）。零知识：凭据只在 A 的 meta、A K_conv 加密，服务端 at-rest 解不开。
 
 server.py 是生产服务不可 import；这里用与 server.py `_enc_field_ct`/`_dec_field_ct` **完全同一** AES-GCM
-方案（data_crypto.aes，可 import）复刻 store/read map 逻辑，验证核心加密语义：
+方案（flops_agent.crypto.aes，可 import）复刻 store/read map 逻辑，验证核心加密语义：
   ① store→read 往返：同一发起方 K_conv 能取回 target K_conv（→ 免授权直通）。
   ② 跨对话隔离：换一个发起方 K_conv（另一条对话）解不开 → 空 map → 该对话仍需授权（凭据不外泄）。
   ③ 密钥不对（目标 K_conv 轮换/凭据失效）→ 解密失败 → None → 回落重新授权。
@@ -20,7 +20,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from data_crypto.aes import aes_gcm_encrypt, aes_gcm_decrypt  # noqa: E402
+from flops_agent.crypto.aes import aes_gcm_encrypt, aes_gcm_decrypt  # noqa: E402
 
 
 # ── 复刻 server.py 的 _enc_field_ct / _dec_field_ct（逐字节同方案）──

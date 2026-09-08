@@ -35,6 +35,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Set, cast
 import app_state
 
 from flops_agent import Interaction, InteractionRequest, Runner, StepPlan
+from flops_agent.crypto import keystash as _keystash
 from flops_agent.entities.query import Contributor, Query
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session as _kernel_sync_session
@@ -1998,7 +1999,6 @@ class FlopsRunner(Runner):
         keys = self.keys or {}
         if keys.get("k_conv") is not None or keys.get("k_agent") is not None:
             try:
-                from data_crypto import keystash as _keystash
                 if keys.get("k_conv") is not None:
                     _keystash.evict(f"kconv:{rid}")
                 if keys.get("k_agent") is not None:

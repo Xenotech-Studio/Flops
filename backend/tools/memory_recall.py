@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from flops_agent.crypto.aes import aes_gcm_decrypt
 import re
 from datetime import date
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
@@ -168,7 +169,6 @@ def _segment_plain_summary(seg: Dict[str, Any]) -> str:
         return ""
     try:
         from conversation_system.crypto_context import get_active_kagent
-        from data_crypto.aes import aes_gcm_decrypt
         import base64 as _b64
     except Exception:
         return ""

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from flops_agent.crypto.aes import aes_gcm_encrypt
 import subprocess
 import time
 import uuid
@@ -92,7 +93,6 @@ def _upload_bytes(
 def _encrypt_blob(data: bytes, k_conv: bytes) -> Optional[bytes]:
     """用 K_conv 对字节做 AES-GCM 加密，返回 nonce||ciphertext||tag（与前端 aesGcmDecrypt 同布局）。"""
     try:
-        from data_crypto.aes import aes_gcm_encrypt
         return aes_gcm_encrypt(data, k_conv)
     except Exception as e:  # noqa: BLE001
         logger.warning("tts mp3 encrypt failed: %s", e)
