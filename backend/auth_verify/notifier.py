@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Optional, Protocol
+from typing import Any, List, Optional, Protocol
 
 log = logging.getLogger(__name__)
 
@@ -141,10 +141,11 @@ class TencentSESNotifier:
         template_id: int,
         subject: str = "Flops 验证码",
     ):
-        from tencentcloud.common import credential
-        from tencentcloud.common.profile.client_profile import ClientProfile
-        from tencentcloud.common.profile.http_profile import HttpProfile
-        from tencentcloud.ses.v20201002 import ses_client
+        # 腾讯云 SDK 未随包发布类型 stub，以下调用点均属此故
+        from tencentcloud.common import credential  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.profile.client_profile import ClientProfile  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.profile.http_profile import HttpProfile  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.ses.v20201002 import ses_client  # pyright: ignore[reportMissingTypeStubs]
 
         cred = credential.Credential(secret_id, secret_key)
         http_profile = HttpProfile()
@@ -158,10 +159,10 @@ class TencentSESNotifier:
         self._subject = subject
 
     def send_email_code(self, to: str, code: str) -> None:
-        from tencentcloud.ses.v20201002 import models
+        from tencentcloud.ses.v20201002 import models  # pyright: ignore[reportMissingTypeStubs]
 
         req = models.SendEmailRequest()
-        req.from_json_string(json.dumps({
+        req.from_json_string(json.dumps({  # pyright: ignore[reportUnknownMemberType]
             "FromEmailAddress": self._from,
             "Destination": [to],
             "Subject": self._subject,
@@ -170,17 +171,17 @@ class TencentSESNotifier:
                 "TemplateData": json.dumps({"code": code}),
             },
         }))
-        self._client.SendEmail(req)
+        self._client.SendEmail(req)  # pyright: ignore[reportUnknownMemberType]
 
     def send_recovery_secret(self, to: str, recovery_secret_b64: str) -> None:
         """复用同一邮件模板（{code} 槽位）；recovery_secret 字符长一点而已。
         用户邮箱里看到："您的恢复密钥：<base64 串>。请妥善保存，丢密码时凭此恢复加密对话历史。"
         如果模板里 wording 写死成"验证码"会让用户困惑——建议为 recovery 单独开 template 后改这里。
         """
-        from tencentcloud.ses.v20201002 import models
+        from tencentcloud.ses.v20201002 import models  # pyright: ignore[reportMissingTypeStubs]
 
         req = models.SendEmailRequest()
-        req.from_json_string(json.dumps({
+        req.from_json_string(json.dumps({  # pyright: ignore[reportUnknownMemberType]
             "FromEmailAddress": self._from,
             "Destination": [to],
             "Subject": "Flops 加密对话恢复密钥",
@@ -189,7 +190,7 @@ class TencentSESNotifier:
                 "TemplateData": json.dumps({"code": recovery_secret_b64}),
             },
         }))
-        self._client.SendEmail(req)
+        self._client.SendEmail(req)  # pyright: ignore[reportUnknownMemberType]
 
 
 class TencentSMSNotifier:
@@ -206,10 +207,11 @@ class TencentSMSNotifier:
         sign_name: str,
         template_id: str,
     ):
-        from tencentcloud.common import credential
-        from tencentcloud.common.profile.client_profile import ClientProfile
-        from tencentcloud.common.profile.http_profile import HttpProfile
-        from tencentcloud.sms.v20210111 import sms_client
+        # 腾讯云 SDK 未随包发布类型 stub，以下调用点均属此故
+        from tencentcloud.common import credential  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.profile.client_profile import ClientProfile  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.profile.http_profile import HttpProfile  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.sms.v20210111 import sms_client  # pyright: ignore[reportMissingTypeStubs]
 
         cred = credential.Credential(secret_id, secret_key)
         http_profile = HttpProfile()
@@ -233,7 +235,7 @@ class TencentSMSNotifier:
 
         失败一律抛 SmsSendError（带业务码），由路由层转成 502 + 可读 detail。
         """
-        from tencentcloud.sms.v20210111 import models
+        from tencentcloud.sms.v20210111 import models  # pyright: ignore[reportMissingTypeStubs]
 
         req = models.SendSmsRequest()
         req.SmsSdkAppId = self._sdk_app_id
@@ -244,7 +246,7 @@ class TencentSMSNotifier:
         req.PhoneNumberSet = [to_e164]
 
         try:
-            resp = self._client.SendSms(req)
+            resp = self._client.SendSms(req)  # pyright: ignore[reportUnknownMemberType]
         except Exception as e:
             # SDK 层异常（网络超时 / 凭据无效 / 签名算法失败）。
             # TencentCloudSDKException 带 .code（如 AuthFailure.SignatureFailure）；
@@ -252,10 +254,10 @@ class TencentSMSNotifier:
             provider_code = getattr(e, "code", None) or type(e).__name__
             raise SmsSendError(str(provider_code), provider_message=str(e)) from e
 
-        statuses = getattr(resp, "SendStatusSet", None) or []
+        statuses: List[Any] = getattr(resp, "SendStatusSet", None) or []
         if not statuses:
             raise SmsSendError("EmptySendStatusSet")
-        st = statuses[0]
+        st: Any = statuses[0]
         st_code = getattr(st, "Code", None)
         if st_code != "Ok":
             raise SmsSendError(

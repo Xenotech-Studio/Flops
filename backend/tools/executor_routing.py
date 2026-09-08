@@ -25,15 +25,17 @@ import json
 import logging
 import asyncio
 import re
-import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 
 logger = logging.getLogger(__name__)
 
 from tools.tool_defs import LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS
 
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
+
 # ── late-bound server dep（由 server.py 启动时注入）──
-redis_client_user = None
+redis_client_user: "Optional[SyncRedisLike]" = None
 
 
 def _normalize_executor_token(value: Any) -> str:
@@ -65,7 +67,7 @@ def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
         return []
     devices_key = f"local_executors:{user_id}"
     try:
-        raw_ids = redis_client_user.smembers(devices_key) or set()
+        raw_ids: Set[Any] = redis_client_user.smembers(devices_key) or set()
     except Exception:
         raw_ids = set()
 
@@ -79,10 +81,11 @@ def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
         if not redis_client_user.exists(key):
             continue
         try:
-            payload = json.loads(redis_client_user.get(key))
-            if isinstance(payload, dict):
+            payload_raw = json.loads(redis_client_user.get(key))
+            if isinstance(payload_raw, dict):
+                payload = cast(Dict[str, Any], payload_raw)
                 state = _executor_online_state(payload)
-                merged = dict(payload)
+                merged: Dict[str, Any] = dict(payload)
                 merged.update(state)
                 if not merged.get("device_id"):
                     merged["device_id"] = device_id
@@ -107,7 +110,7 @@ def _bound_executor_id_from_conversation(conversation: Dict[str, Any]) -> str:
     会话侧已声明的执行端：显式「当前对话默认」优先，其次历史绑定字段。
     不含「第一台在线」回退（避免误导模型把排序误当用户选择）。
     """
-    if not isinstance(conversation, dict):
+    if not isinstance(conversation, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— conversation 来自 Redis 会话数据，防御外部数据形态偏差
         return ""
     # fallback 顺序：新 key 优先；旧 key (session_default_executor_id / active_executor_id / active_device_id / bound_device_id) 兼容旧 Redis 数据
     for k in (
@@ -233,7 +236,7 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
         return []
     devices_key = f"local_executors:{user_id}"
     try:
-        raw_ids = redis_client_user.smembers(devices_key) or set()
+        raw_ids: Set[Any] = redis_client_user.smembers(devices_key) or set()
     except Exception:
         raw_ids = set()
 
@@ -247,11 +250,12 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
         if not redis_client_user.exists(key):
             continue
         try:
-            payload = json.loads(redis_client_user.get(key))
-            if isinstance(payload, dict):
+            payload_raw = json.loads(redis_client_user.get(key))
+            if isinstance(payload_raw, dict):
+                payload = cast(Dict[str, Any], payload_raw)
                 state = _executor_online_state(payload)
                 if state["online"]:
-                    merged = dict(payload)
+                    merged: Dict[str, Any] = dict(payload)
                     merged.update(state)
                     executors.append(merged)
         except Exception:

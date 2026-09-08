@@ -13,6 +13,8 @@ Extracted from server.py.
 
 from __future__ import annotations
 
+from typing import Any, Dict, List
+
 import os
 
 
@@ -72,7 +74,7 @@ try:
     # 从 config.py 读：config.py 是 --reload 监测的文件，改它即触发 worker 重启重读 → 热切换开关。
     SUSPEND_RESUME_USER_INPUT = bool(getattr(_cfg_sr, "SUSPEND_RESUME_USER_INPUT", False))
 except Exception:
-    SUSPEND_RESUME_USER_INPUT = (os.getenv("SUSPEND_RESUME_USER_INPUT", "0").strip().lower() in ("1", "true", "yes", "on"))
+    SUSPEND_RESUME_USER_INPUT = (os.getenv("SUSPEND_RESUME_USER_INPUT", "0").strip().lower() in ("1", "true", "yes", "on"))  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化，非运行时可变状态
 
 
 SUSPENDED_USER_INPUT_TTL_SECONDS = int(os.getenv("SUSPENDED_USER_INPUT_TTL_SECONDS", str(7 * 24 * 3600)))
@@ -97,7 +99,7 @@ TITLE_AGENT_TOOLS = [
 ]
 
 
-LOCAL_EXECUTOR_TOOLS = [
+LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -1361,7 +1363,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
 # 的资源节点执行。能力命名空间 resource.*（与 executor.* 分离）。
 # 契约见 FlopsResourceNode/docs/ws-auth-protocol.md §8。
 # =====================================================================
-RESOURCE_NODE_TOOLS = [
+RESOURCE_NODE_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -1604,7 +1606,7 @@ RESOURCE_NODE_TOOLS_BY_DOMAIN = {
 # 与 subagent_* 执行体系并列：list_conversations 列全部对话当候选；request_conversation_access
 # 拿某对话内容——自己 spawn 的加密子对话（父 meta 有镜像 key）或自己的明文对话=免授权直读（档 A）；
 # 他人/无凭据的加密对话=需用户在客户端授权、客户端帮忙解密回传（档 B，见 access/decision 端点）。
-TOOL_LIST_CONVERSATIONS = {
+TOOL_LIST_CONVERSATIONS: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "list_conversations",

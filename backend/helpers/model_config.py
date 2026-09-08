@@ -489,7 +489,7 @@ MODEL_CONTEXT_WINDOW = {
 }
 
 
-def node_reported_context_window(model_id) -> Optional[int]:
+def node_reported_context_window(model_id: Any) -> Optional[int]:
     """Flops 资源节点 REGISTER 上报的实际服务窗口（tokens）；非 flops 模型 / 无上报返回 None。
 
     只有本地 Ollama 模型有这个来源：窗口取决于**那台机器**怎么起的 `ollama serve`
@@ -505,7 +505,7 @@ def node_reported_context_window(model_id) -> Optional[int]:
     return v if isinstance(v, int) and v > 0 else None
 
 
-def manual_context_window(model_id) -> Optional[int]:
+def manual_context_window(model_id: str) -> Optional[int]:
     """该模型的输入窗口（tokens）；查不到返回 None（调用方再回退 litellm→默认）。
 
     优先级：**节点上报 > 人工表精确 > 人工表家族前缀**。
@@ -809,7 +809,7 @@ def get_user_provider_allowlist(user_id: str) -> list:
     return final
 
 
-def set_user_provider_allowlist(user_id: str, providers: list) -> list:
+def set_user_provider_allowlist(user_id: str, providers: List[Any]) -> List[str]:
     if not app_state.redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
     seen: set = set()
@@ -867,7 +867,7 @@ def get_user_allowlist(user_id: str) -> list:
     return valid
 
 
-def set_user_allowlist(user_id: str, model_ids: list) -> list:
+def set_user_allowlist(user_id: str, model_ids: List[Any]) -> List[str]:
     """设置当前用户的 allowlist。model_ids 须为该用户 catalog（owner 限定）中的 ID。返回保存后的列表。"""
     if not app_state.redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
@@ -963,7 +963,7 @@ def _get_article_gen_model_for_user(user_id: str) -> str:
     return make_model_id(owner, market) if owner else market
 
 
-def get_model_config_payload(user_id: str) -> dict:
+def get_model_config_payload(user_id: str) -> Dict[str, Any]:
     """返回模型配置；available_models 为可切换模型（catalog ∩ allowlist ∩ 持有key/订阅 ∩ provider allow）。"""
     catalog = build_user_catalog_map(user_id)
     enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
@@ -1067,7 +1067,7 @@ def _conversation_root_key(user_id: str, conversation_id: str) -> str:
 
 def get_conversation_model(
     user_id: str,
-    conversation: dict | None = None,
+    conversation: Optional[Dict[str, Any]] = None,
     conversation_id: str | None = None,
 ) -> str:
     """对话级所选模型：取对话 meta 的 model 字段，校验仍在该用户「可切换列表」内；

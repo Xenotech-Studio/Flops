@@ -14,7 +14,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, cast
 
 from fastapi import WebSocket
 
@@ -40,6 +40,7 @@ def registered_model_name(raw: Any) -> str:
     dict 变成 ``"{'name': ...}"``，模型路由静默失配（= 本地模型整体不可用）。
     """
     if isinstance(raw, dict):
+        raw = cast(Dict[str, Any], raw)
         return str(raw.get("name") or raw.get("model") or "").strip()
     return str(raw or "").strip()
 
@@ -48,6 +49,7 @@ def registered_model_context_length(raw: Any) -> Optional[int]:
     """从 REGISTER 的 models 单项取上报窗口（token）；老形态 / 缺字段 / 非正数一律 None。"""
     if not isinstance(raw, dict):
         return None
+    raw = cast(Dict[str, Any], raw)
     v = raw.get("context_length")
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
@@ -81,7 +83,7 @@ class ResourceNodeConnection:
         整表替换而非合并：models 是节点的**当前**全量快照（用户关掉某模型后它就该消失），
         窗口表跟着一起换，免得留下已下线模型的陈旧窗口。
         """
-        items = raw_models if isinstance(raw_models, list) else []
+        items: List[Any] = cast(List[Any], raw_models) if isinstance(raw_models, list) else []
         names: List[str] = []
         ctx: Dict[str, int] = {}
         for raw in items:
@@ -114,7 +116,7 @@ class ResourceNodeHub:
     def __init__(self) -> None:
         self._connections: List[ResourceNodeConnection] = []
         self._conn_lock = threading.RLock()
-        self._pending: Dict[str, asyncio.Future] = {}
+        self._pending: Dict[str, "asyncio.Future[Dict[str, Any]]"] = {}
         self._stream_sessions: Dict[str, ProxyStreamSession] = {}
 
     async def add(self, conn: ResourceNodeConnection) -> None:
@@ -243,7 +245,9 @@ class ResourceNodeHub:
             logger.warning("[resource-node] INVOKE_RESULT for unknown id=%s", req_id)
             return
         if not fut.done():
-            fut.set_result(payload if isinstance(payload, dict) else {"ok": False, "error": {"code": "exec_failed", "message": "malformed INVOKE_RESULT"}})
+            # payload 来自节点经 WebSocket 上送的 INVOKE_RESULT 帧，类型标注是契约、非运行时保证——
+            # 对端可能发来非法结构，isinstance 是真实防御，非冗余
+            fut.set_result(payload if isinstance(payload, dict) else {"ok": False, "error": {"code": "exec_failed", "message": "malformed INVOKE_RESULT"}})  # pyright: ignore[reportUnnecessaryIsInstance]
 
     def snapshot_connected_nodes(self) -> List[Dict[str, Any]]:
         """
@@ -307,18 +311,19 @@ class ResourceNodeHub:
             for name, cl in (c.model_context_lengths or {}).items():
                 if canonical_ollama_model_name(name) != target:
                     continue
-                if isinstance(cl, int) and cl > 0 and (best is None or cl < best):
+                if cl > 0 and (best is None or cl < best):
                     best = cl
         return best
 
-    def register_pending(self, req_id: str, fut: asyncio.Future) -> None:
+    def register_pending(self, req_id: str, fut: "asyncio.Future[Dict[str, Any]]") -> None:
         self._pending[req_id] = fut
 
     def resolve_proxy_response(self, req_id: str, payload: Dict[str, Any]) -> None:
         if req_id in self._stream_sessions:
             sess = self._stream_sessions.get(req_id)
             if sess is not None:
-                sess.terminal_payload = dict(payload) if isinstance(payload, dict) else {"error": str(payload)}
+                # payload 来自节点经 WebSocket 上送的 PROXY_RESPONSE 帧，isinstance 是真实防御
+                sess.terminal_payload = dict(payload) if isinstance(payload, dict) else {"error": str(payload)}  # pyright: ignore[reportUnnecessaryIsInstance]
                 try:
                     sess.queue.put_nowait(None)
                 except Exception:
@@ -396,8 +401,10 @@ def register_resource_node_redis(redis_user: Any, conn: "ResourceNodeConnection"
         prev_raw = redis_user.get(key)
         if prev_raw:
             prev = json.loads(prev_raw)
-            if isinstance(prev, dict) and prev.get("registered_at"):
-                registered_at = str(prev.get("registered_at"))
+            if isinstance(prev, dict):
+                prev = cast(Dict[str, Any], prev)
+                if prev.get("registered_at"):
+                    registered_at = str(prev.get("registered_at"))
     except Exception:
         pass
     data = {
@@ -429,8 +436,9 @@ def mark_resource_node_offline(redis_user: Any, user_id: str, node_id: str) -> N
     now = _now_iso()
     try:
         raw = redis_user.get(key)
-        data = json.loads(raw) if raw else {}
-        if not isinstance(data, dict):
+        data: Dict[str, Any] = json.loads(raw) if raw else {}
+        # json.loads 静态标注是契约，实际存的 redis 值可能不是合法 dict（脏数据/写坏），运行时防御非冗余
+        if not isinstance(data, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
             data = {}
     except Exception:
         data = {}
@@ -455,7 +463,7 @@ def list_user_resource_nodes(redis_user: Any, user_id: str) -> List[Dict[str, An
         return []
     rows: List[Dict[str, Any]] = []
     try:
-        members = redis_user.smembers(_rn_set_key(user_id)) or []
+        members: List[Any] = redis_user.smembers(_rn_set_key(user_id)) or []
     except Exception:
         members = []
     for m in members:
@@ -468,7 +476,7 @@ def list_user_resource_nodes(redis_user: Any, user_id: str) -> List[Dict[str, An
                 continue
             data = json.loads(raw)
             if isinstance(data, dict):
-                rows.append(data)
+                rows.append(cast(Dict[str, Any], data))
         except Exception:
             continue
     rows.sort(key=lambda r: str(r.get("node_id") or ""))
@@ -495,7 +503,7 @@ async def proxy_http_via_connection(
     """向指定 Resource Node 发 PROXY_REQUEST（非流式），等待 PROXY_RESPONSE。"""
     req_id = str(uuid.uuid4())
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future = loop.create_future()
+    fut: "asyncio.Future[Dict[str, Any]]" = loop.create_future()
     resource_node_hub.register_pending(req_id, fut)
 
     try:
@@ -532,7 +540,7 @@ async def invoke_via_resource_node(
     返回节点回传的 payload（{ok,data} 或 {ok:false,error}）；超时返回本地生成的 timeout error。"""
     req_id = str(uuid.uuid4())
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future = loop.create_future()
+    fut: "asyncio.Future[Dict[str, Any]]" = loop.create_future()
     resource_node_hub.register_pending(req_id, fut)
     try:
         await conn.send_json(
@@ -619,7 +627,7 @@ async def iter_chat_completion_sse_via_resource_node(
     timeout_sec: float,
     route_by_ollama_model: Optional[str],
     route_node_id: Optional[str] = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """
     向 Resource Node 发流式 PROXY_REQUEST（payload.stream=true），将节点上送的 SSE 字节原样迭代给调用方。
     须在 FastAPI 收到首个 yield 前通过首包判断错误（以便返回非 200）。

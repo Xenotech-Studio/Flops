@@ -14,14 +14,21 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import httpx
 
-try:
-    from config import FLOWDOC_API_BASE_URL
-except ImportError:
-    FLOWDOC_API_BASE_URL = os.getenv("FLOWDOC_API_BASE_URL", "")
+def _load_flowdoc_api_base_url() -> str:
+    try:
+        # config.py 是 gitignored 的仓库根级本地覆盖文件，不在 pyright 的搜索路径里
+        # （生产环境里存在）——两个 ignore 都是解析不到该模块的连带噪音。
+        from config import FLOWDOC_API_BASE_URL as _cfg_url  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
+    except ImportError:
+        return os.getenv("FLOWDOC_API_BASE_URL", "")
+    return str(_cfg_url)  # pyright: ignore[reportUnknownArgumentType]
+
+
+FLOWDOC_API_BASE_URL: str = _load_flowdoc_api_base_url()
 
 
 class ApiError(ValueError):
@@ -35,8 +42,8 @@ class ApiError(ValueError):
         super().__init__(detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False))
 
 
-def _headers(auth_header: Optional[str]) -> dict:
-    h = {"Content-Type": "application/json"}
+def _headers(auth_header: Optional[str]) -> Dict[str, str]:
+    h: Dict[str, str] = {"Content-Type": "application/json"}
     if auth_header and auth_header.strip():
         h["Authorization"] = auth_header.strip()
     return h
@@ -55,10 +62,10 @@ async def _call(
     auth_header: Optional[str],
     path: str,
     *,
-    params: Optional[dict] = None,
+    params: Optional[Dict[str, Any]] = None,
     json_body: Optional[Any] = None,
     timeout: float = 90.0,
-) -> dict:
+) -> Dict[str, Any]:
     """Issue one request to ``/api/base{path}`` and return the parsed JSON dict.
     Raises ``ApiError(status, detail)`` on any non-2xx response."""
     url = f"{_base(base_url)}{path}"
@@ -67,21 +74,26 @@ async def _call(
             method, url, headers=_headers(auth_header),
             params=params, json=json_body, timeout=timeout,
         )
+    data: Any = None
     try:
         data = r.json()
     except Exception:
         data = None
     if r.status_code >= 400:
-        detail = None
+        detail: Any = None
         if isinstance(data, dict):
-            detail = data.get("detail")
+            data_dict = cast(Dict[str, Any], data)
+            detail = data_dict.get("detail")
         raise ApiError(r.status_code, detail if detail is not None else (r.text or f"HTTP {r.status_code}"))
-    return data if isinstance(data, dict) else {}
+    if isinstance(data, dict):
+        data = cast(Dict[str, Any], data)
+        return data
+    return {}
 
 
 # ── bases ─────────────────────────────────────────────────────────────────────
 
-async def get_base(base_url, auth_header, base_id: str) -> Optional[dict]:
+async def get_base(base_url: Optional[str], auth_header: Optional[str], base_id: str) -> Optional[Dict[str, Any]]:
     """GET /bases/{id} → the Base dict, or None if not found / not owned."""
     try:
         data = await _call("GET", base_url, auth_header, f"/bases/{base_id}")
@@ -92,12 +104,14 @@ async def get_base(base_url, auth_header, base_id: str) -> Optional[dict]:
     return data.get("base")
 
 
-async def list_bases(base_url, auth_header) -> list:
+async def list_bases(base_url: Optional[str], auth_header: Optional[str]) -> List[Any]:
     data = await _call("GET", base_url, auth_header, "/bases")
     return data.get("bases") or []
 
 
-async def create_base(base_url, auth_header, name: str, description: str, parent_id) -> dict:
+async def create_base(
+    base_url: Optional[str], auth_header: Optional[str], name: str, description: str, parent_id: Any,
+) -> Dict[str, Any]:
     """POST /bases → full envelope (``base`` + ``flowdoc_item_id``). The server
     creates the flowbase tree node in-process, so the tool needn't."""
     return await _call(
@@ -107,10 +121,10 @@ async def create_base(base_url, auth_header, name: str, description: str, parent
 
 
 async def query_catalog(
-    base_url, auth_header, *, base_id=None, owner_agent=None, purpose=None,
-    source_task_id=None, limit: int = 200,
-) -> list:
-    params: dict = {"limit": limit}
+    base_url: Optional[str], auth_header: Optional[str], *, base_id: Any = None, owner_agent: Any = None,
+    purpose: Any = None, source_task_id: Any = None, limit: int = 200,
+) -> List[Any]:
+    params: Dict[str, Any] = {"limit": limit}
     if base_id:
         params["base_id"] = base_id
     if owner_agent:
@@ -125,7 +139,9 @@ async def query_catalog(
 
 # ── tables ────────────────────────────────────────────────────────────────────
 
-async def get_table(base_url, auth_header, base_id: str, table_id: str) -> Optional[dict]:
+async def get_table(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str,
+) -> Optional[Dict[str, Any]]:
     """GET a table's schema (existence check) → {table_id,name,schema} or None."""
     try:
         return await _call("GET", base_url, auth_header, f"/bases/{base_id}/tables/{table_id}/schema")
@@ -135,15 +151,15 @@ async def get_table(base_url, auth_header, base_id: str, table_id: str) -> Optio
         raise
 
 
-async def list_tables(base_url, auth_header, base_id: str) -> list:
+async def list_tables(base_url: Optional[str], auth_header: Optional[str], base_id: str) -> List[Any]:
     data = await _call("GET", base_url, auth_header, f"/bases/{base_id}/tables")
     return data.get("tables") or []
 
 
 async def create_table(
-    base_url, auth_header, base_id: str, name: str, schema,
-    *, owner_agent=None, purpose=None, source_task_id=None,
-) -> dict:
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, name: str, schema: Any,
+    *, owner_agent: Any = None, purpose: Any = None, source_task_id: Any = None,
+) -> Dict[str, Any]:
     data = await _call(
         "POST", base_url, auth_header, f"/bases/{base_id}/tables",
         json_body={
@@ -154,7 +170,7 @@ async def create_table(
     return data.get("table") or {}
 
 
-async def soft_delete_table(base_url, auth_header, base_id: str, table_id: str) -> bool:
+async def soft_delete_table(base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str) -> bool:
     try:
         await _call("DELETE", base_url, auth_header, f"/bases/{base_id}/tables/{table_id}")
     except ApiError as e:
@@ -164,7 +180,9 @@ async def soft_delete_table(base_url, auth_header, base_id: str, table_id: str) 
     return True
 
 
-async def alter_schema(base_url, auth_header, base_id: str, table_id: str, operations) -> dict:
+async def alter_schema(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str, operations: Any,
+) -> Dict[str, Any]:
     data = await _call(
         "PATCH", base_url, auth_header, f"/bases/{base_id}/tables/{table_id}/schema",
         json_body={"operations": operations},
@@ -174,7 +192,9 @@ async def alter_schema(base_url, auth_header, base_id: str, table_id: str, opera
 
 # ── rows ──────────────────────────────────────────────────────────────────────
 
-async def insert_rows(base_url, auth_header, base_id: str, table_id: str, rows) -> list:
+async def insert_rows(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str, rows: Any,
+) -> List[Any]:
     data = await _call(
         "POST", base_url, auth_header, f"/bases/{base_id}/tables/{table_id}/rows",
         json_body={"rows": rows},
@@ -183,14 +203,14 @@ async def insert_rows(base_url, auth_header, base_id: str, table_id: str, rows) 
 
 
 async def query_rows(
-    base_url, auth_header, base_id: str, table_id: str, *,
-    filters=None, sort=None, order: str = "asc", limit: int = 100, offset: int = 0,
-    fields=None, group_by=None, aggregate=None, having=None,
-) -> dict:
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str, *,
+    filters: Any = None, sort: Any = None, order: str = "asc", limit: int = 100, offset: int = 0,
+    fields: Any = None, group_by: Any = None, aggregate: Any = None, having: Any = None,
+) -> Dict[str, Any]:
     """GET rows with the same filter/sort/group/aggregate contract as
     ``store.query_rows``. Returns the result payload (rows/seq/groups/…) without
     the ``success`` flag, so the handler can splat it under its own ``success``."""
-    params: dict = {"order": order, "limit": limit, "offset": offset}
+    params: Dict[str, Any] = {"order": order, "limit": limit, "offset": offset}
     if filters is not None:
         params["filter"] = json.dumps(filters, ensure_ascii=False)
     if sort:
@@ -210,7 +230,9 @@ async def query_rows(
     return data
 
 
-async def update_row(base_url, auth_header, base_id: str, table_id: str, row_id: str, data_values) -> dict:
+async def update_row(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str, row_id: str, data_values: Any,
+) -> Dict[str, Any]:
     data = await _call(
         "PATCH", base_url, auth_header, f"/bases/{base_id}/tables/{table_id}/rows/{row_id}",
         json_body={"values": data_values or {}},
@@ -219,7 +241,10 @@ async def update_row(base_url, auth_header, base_id: str, table_id: str, row_id:
     return data
 
 
-async def delete_rows(base_url, auth_header, base_id: str, table_id: str, *, row_ids=None, filters=None) -> int:
+async def delete_rows(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, table_id: str, *,
+    row_ids: Any = None, filters: Any = None,
+) -> int:
     data = await _call(
         "DELETE", base_url, auth_header, f"/bases/{base_id}/tables/{table_id}/rows",
         json_body={"row_ids": row_ids, "filter": filters},
@@ -229,12 +254,14 @@ async def delete_rows(base_url, auth_header, base_id: str, table_id: str, *, row
 
 # ── dashboards ────────────────────────────────────────────────────────────────
 
-async def list_dashboards(base_url, auth_header, base_id: str) -> list:
+async def list_dashboards(base_url: Optional[str], auth_header: Optional[str], base_id: str) -> List[Any]:
     data = await _call("GET", base_url, auth_header, f"/bases/{base_id}/dashboards")
     return data.get("dashboards") or []
 
 
-async def get_dashboard(base_url, auth_header, base_id: str, dash_id: str) -> Optional[dict]:
+async def get_dashboard(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, dash_id: str,
+) -> Optional[Dict[str, Any]]:
     try:
         data = await _call("GET", base_url, auth_header, f"/bases/{base_id}/dashboards/{dash_id}")
     except ApiError as e:
@@ -244,7 +271,9 @@ async def get_dashboard(base_url, auth_header, base_id: str, dash_id: str) -> Op
     return data.get("dashboard")
 
 
-async def create_dashboard(base_url, auth_header, base_id: str, name: str, config) -> dict:
+async def create_dashboard(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, name: str, config: Any,
+) -> Dict[str, Any]:
     data = await _call(
         "POST", base_url, auth_header, f"/bases/{base_id}/dashboards",
         json_body={"name": name, "config": config},
@@ -252,7 +281,9 @@ async def create_dashboard(base_url, auth_header, base_id: str, name: str, confi
     return data.get("dashboard") or {}
 
 
-async def patch_dashboard(base_url, auth_header, base_id: str, dash_id: str, **kwargs) -> dict:
+async def patch_dashboard(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, dash_id: str, **kwargs: Any,
+) -> Dict[str, Any]:
     data = await _call(
         "PATCH", base_url, auth_header, f"/bases/{base_id}/dashboards/{dash_id}",
         json_body=kwargs,
@@ -260,7 +291,7 @@ async def patch_dashboard(base_url, auth_header, base_id: str, dash_id: str, **k
     return data.get("dashboard") or {}
 
 
-async def delete_dashboard(base_url, auth_header, base_id: str, dash_id: str) -> bool:
+async def delete_dashboard(base_url: Optional[str], auth_header: Optional[str], base_id: str, dash_id: str) -> bool:
     try:
         await _call("DELETE", base_url, auth_header, f"/bases/{base_id}/dashboards/{dash_id}")
     except ApiError as e:
@@ -270,10 +301,12 @@ async def delete_dashboard(base_url, auth_header, base_id: str, dash_id: str) ->
     return True
 
 
-async def query_dashboard(base_url, auth_header, base_id: str, dash_id: str, components=None) -> dict:
+async def query_dashboard(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, dash_id: str, components: Any = None,
+) -> Dict[str, Any]:
     """POST /dashboards/{id}/query — resolve the dashboard's components server-side
     (parallel + short TTL cache). Returns ``{component_id: {...}}``."""
-    body = {"components": components} if components is not None else {}
+    body: Dict[str, Any] = {"components": components} if components is not None else {}
     data = await _call(
         "POST", base_url, auth_header, f"/bases/{base_id}/dashboards/{dash_id}/query",
         json_body=body,
@@ -283,12 +316,14 @@ async def query_dashboard(base_url, auth_header, base_id: str, dash_id: str, com
 
 # ── apps ──────────────────────────────────────────────────────────────────────
 
-async def list_apps(base_url, auth_header, base_id: str) -> list:
+async def list_apps(base_url: Optional[str], auth_header: Optional[str], base_id: str) -> List[Any]:
     data = await _call("GET", base_url, auth_header, f"/bases/{base_id}/apps")
     return data.get("apps") or []
 
 
-async def get_app(base_url, auth_header, base_id: str, app_id: str) -> Optional[dict]:
+async def get_app(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, app_id: str,
+) -> Optional[Dict[str, Any]]:
     try:
         data = await _call("GET", base_url, auth_header, f"/bases/{base_id}/apps/{app_id}")
     except ApiError as e:
@@ -298,7 +333,9 @@ async def get_app(base_url, auth_header, base_id: str, app_id: str) -> Optional[
     return data.get("app")
 
 
-async def create_app(base_url, auth_header, base_id: str, name: str, config) -> dict:
+async def create_app(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, name: str, config: Any,
+) -> Dict[str, Any]:
     data = await _call(
         "POST", base_url, auth_header, f"/bases/{base_id}/apps",
         json_body={"name": name, "config": config},
@@ -306,7 +343,9 @@ async def create_app(base_url, auth_header, base_id: str, name: str, config) -> 
     return data.get("app") or {}
 
 
-async def update_app(base_url, auth_header, base_id: str, app_id: str, **kwargs) -> dict:
+async def update_app(
+    base_url: Optional[str], auth_header: Optional[str], base_id: str, app_id: str, **kwargs: Any,
+) -> Dict[str, Any]:
     data = await _call(
         "PUT", base_url, auth_header, f"/bases/{base_id}/apps/{app_id}",
         json_body=kwargs,
@@ -314,7 +353,7 @@ async def update_app(base_url, auth_header, base_id: str, app_id: str, **kwargs)
     return data.get("app") or {}
 
 
-async def delete_app(base_url, auth_header, base_id: str, app_id: str) -> bool:
+async def delete_app(base_url: Optional[str], auth_header: Optional[str], base_id: str, app_id: str) -> bool:
     try:
         await _call("DELETE", base_url, auth_header, f"/bases/{base_id}/apps/{app_id}")
     except ApiError as e:

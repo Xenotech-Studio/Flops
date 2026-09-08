@@ -17,7 +17,7 @@ import sqlite3
 import threading
 from typing import Any
 
-from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 TABLE_NAME = "access_tokens"
 
@@ -75,7 +75,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 def save_token(token_row: dict[str, Any]) -> None:
     """UPSERT a token row. ``token`` and ``user_id`` required."""
-    if not isinstance(token_row, dict):
+    if not isinstance(token_row, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"token_row must be dict, got {type(token_row).__name__}")
     tok = _require_nonempty_str(token_row.get("token"), "token_row['token']")
     uid = _require_nonempty_str(token_row.get("user_id"), "token_row['user_id']")
@@ -147,9 +147,9 @@ def list_user_tokens(user_id: str) -> list[dict[str, Any]]:
 
 
 def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
-    if not isinstance(page, int) or page < 1:
+    if not isinstance(page, int) or page < 1:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         page = 1
-    if not isinstance(page_size, int) or page_size <= 0:
+    if not isinstance(page_size, int) or page_size <= 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return 0, 0
     return min(page_size, _LIST_MAX), (page - 1) * min(page_size, _LIST_MAX)
 

@@ -11,9 +11,12 @@ import json
 import os
 import re
 from datetime import date
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
 import litellm
+
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
 
 from agentf_system.storage import (
     get_agent_memory_recall_corpus_blocks,
@@ -123,21 +126,27 @@ def _env_recall_disabled() -> bool:
 
 def _conversation_message_and_text_chars(conv: Dict[str, Any]) -> Tuple[int, int]:
     """对话消息条数、各条 content 文本总字符数（用于展示对话规模）。"""
-    msgs = conv.get("messages")
+    msgs_raw = conv.get("messages")
     n = 0
     ch = 0
-    if isinstance(msgs, list):
+    if isinstance(msgs_raw, list):
+        msgs = cast(List[Any], msgs_raw)
         n = sum(1 for m in msgs if isinstance(m, dict))
         for m in msgs:
             if not isinstance(m, dict):
                 continue
-            c = m.get("content")
+            m_d = cast(Dict[str, Any], m)
+            c = m_d.get("content")
             if isinstance(c, str):
                 ch += len(c)
             elif isinstance(c, list):
-                for part in c:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
-                        ch += len(part["text"])
+                c_list = cast(List[Any], c)
+                for part_any in c_list:
+                    if isinstance(part_any, dict):
+                        part = cast(Dict[str, Any], part_any)
+                        text_val = part.get("text")
+                        if isinstance(text_val, str):
+                            ch += len(text_val)
     else:
         mc = conv.get("message_count")
         if isinstance(mc, int) and mc >= 0:
@@ -179,10 +188,12 @@ def _format_conversation_impressions_block(conv: Dict[str, Any], *, conversation
     raw = conv.get("memory_impressions")
     if not isinstance(raw, list) or not raw:
         return None
+    raw_list = cast(List[Any], raw)
     lines: List[str] = []
-    for seg in raw:
-        if not isinstance(seg, dict):
+    for seg_any in raw_list:
+        if not isinstance(seg_any, dict):
             continue
+        seg = cast(Dict[str, Any], seg_any)
         cd = seg.get("calendar_day")
         sm = _segment_plain_summary(seg)
         if not sm.strip():
@@ -347,9 +358,10 @@ def _parse_keyword_list_from_llm_text(content: str) -> List[str]:
             return []
     if not isinstance(data, list):
         return []
+    data_list = cast(List[Any], data)
     out: List[str] = []
     seen: set[str] = set()
-    for x in data:
+    for x in data_list:
         if isinstance(x, (int, float)):
             t = str(x).strip()
         elif isinstance(x, str):
@@ -446,10 +458,12 @@ def _segments_matching_calendar_day(segs: Any, day_iso: str) -> List[Dict[str, A
         return []
     if not isinstance(segs, list):
         return []
+    segs_list = cast(List[Any], segs)
     matched: List[Dict[str, Any]] = []
-    for seg in segs:
-        if not isinstance(seg, dict):
+    for seg_any in segs_list:
+        if not isinstance(seg_any, dict):
             continue
+        seg = cast(Dict[str, Any], seg_any)
         cd = seg.get("calendar_day")
         cds = (cd if isinstance(cd, str) else "").strip()[:10]
         if cds != d10:
@@ -657,9 +671,10 @@ async def _extract_keywords_llm(query: str, main_model_id: str) -> List[str]:
         kwargs["api_base"] = bundle.api_base
 
     def _call() -> str:
-        resp = litellm.completion(**kwargs)
-        msg = resp.choices[0].message
-        return (getattr(msg, "content", None) or "").strip()
+        resp = cast("ModelResponse", litellm.completion(**kwargs))  # pyright: ignore[reportUnknownMemberType]
+        ch0 = cast("Choices", resp.choices[0])
+        msg = getattr(ch0, "message", None)
+        return str(getattr(msg, "content", None) or "").strip()
 
     content = await asyncio.to_thread(_call)
     return _parse_keyword_list_from_llm_text(content)
@@ -863,7 +878,7 @@ async def memory_recall_handler(
 __all__ = ["memory_recall_handler"]
 
 # ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
-TOOL_MEMORY_RECALL = {
+TOOL_MEMORY_RECALL: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "memory_recall",

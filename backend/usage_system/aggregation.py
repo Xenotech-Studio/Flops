@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from usage_system.metering import merge_usage_stats
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 USAGE_KEY_PREFIX = "flops_usage_v1"
 
@@ -22,10 +25,10 @@ def _month_key(user_id: str, month_str: str) -> str:
 
 
 def accumulate_user_usage_for_request(
-    redis_client,
+    redis_client: "Optional[SyncRedisLike]",
     user_id: str,
-    model_price_reference: dict,
-    request_delta: Optional[dict],
+    model_price_reference: Dict[str, Any],
+    request_delta: Optional[Dict[str, Any]],
 ) -> None:
     """
     将单次 HTTP 聊天请求产生的用量（与 usage_runs[].usage 一致）累加到用户按日、按月键。
@@ -57,7 +60,9 @@ def accumulate_user_usage_for_request(
         redis_client.set(key_suffix, json.dumps(merged))
 
 
-def fetch_user_usage_summary(redis_client, user_id: str, days: int) -> Dict[str, Any]:
+def fetch_user_usage_summary(
+    redis_client: "Optional[SyncRedisLike]", user_id: str, days: int
+) -> Dict[str, Any]:
     """
     返回最近 days 个 UTC 日历日（含今天）的每日用量；并按月汇总（仅该时间窗内）。
     """
@@ -71,7 +76,7 @@ def fetch_user_usage_summary(redis_client, user_id: str, days: int) -> Dict[str,
         }
 
     end = datetime.now(timezone.utc).date()
-    daily: list = []
+    daily: List[Dict[str, Any]] = []
     for i in range(days):
         d = end - timedelta(days=i)
         ds = d.isoformat()
@@ -92,6 +97,7 @@ def fetch_user_usage_summary(redis_client, user_id: str, days: int) -> Dict[str,
                     raw = raw.decode("utf-8", errors="replace")
                 data = json.loads(raw)
                 if isinstance(data, dict):
+                    data = cast(Dict[str, Any], data)
                     row["prompt_tokens"] = int(data.get("prompt_tokens") or 0)
                     row["completion_tokens"] = int(data.get("completion_tokens") or 0)
                     row["total_tokens"] = int(data.get("total_tokens") or 0)

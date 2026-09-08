@@ -24,9 +24,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Dict, cast
 
-from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 TABLE_NAME = "messages"
 
@@ -212,9 +212,9 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
-    if not isinstance(page, int) or page < 1:
+    if not isinstance(page, int) or page < 1:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         page = 1
-    if not isinstance(page_size, int) or page_size <= 0:
+    if not isinstance(page_size, int) or page_size <= 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return 0, 0
     limit = min(page_size, _LIST_MAX)
     return limit, (page - 1) * limit
@@ -244,7 +244,7 @@ def save_message(msg: dict[str, Any]) -> None:
 
     Raises TypeError / ValueError on bad input — never silently swallows.
     """
-    if not isinstance(msg, dict):
+    if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"msg must be dict, got {type(msg).__name__}")
     cid = _require_nonempty_str(msg.get("conversation_id"), "msg['conversation_id']")
     uid = _require_nonempty_str(msg.get("user_id"), "msg['user_id']")
@@ -281,7 +281,7 @@ def save_message(msg: dict[str, Any]) -> None:
         )
 
     created_at_raw = msg.get("created_at")
-    created_at = float(created_at_raw) if _is_real_number(created_at_raw) else _now_ts()
+    created_at = float(cast(Any, created_at_raw)) if _is_real_number(created_at_raw) else _now_ts()
 
     parent_id = msg.get("_parent_msg_id")
     if parent_id is not None and not isinstance(parent_id, str):
@@ -389,7 +389,7 @@ def get_assistant_msg_by_run(conv_id: str, run_id: str) -> tuple[str, dict[str, 
     if row is None:
         return None
     meta = _loads_or_none(row["metadata_json"])
-    return row["msg_id"], meta if isinstance(meta, dict) else {}
+    return row["msg_id"], cast(Dict[str, Any], meta) if isinstance(meta, dict) else {}
 
 
 def update_message_metadata(conv_id: str, msg_id: str, metadata: dict[str, Any]) -> bool:
@@ -397,7 +397,7 @@ def update_message_metadata(conv_id: str, msg_id: str, metadata: dict[str, Any])
     命中该行返回 True。PK 是 (conversation_id, msg_id)，故需 conv_id 定位。"""
     _require_nonempty_str(conv_id, "conv_id")
     _require_nonempty_str(msg_id, "msg_id")
-    if not isinstance(metadata, dict):
+    if not isinstance(metadata, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"metadata must be dict, got {type(metadata).__name__}")
     with transaction() as conn:
         cur = conn.execute(
@@ -415,9 +415,9 @@ def get_messages_batch(conv_id: str, msg_ids: list[str]) -> list[dict[str, Any]]
     input → ``[]``.
     """
     _require_nonempty_str(conv_id, "conv_id")
-    if not isinstance(msg_ids, list):
+    if not isinstance(msg_ids, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"msg_ids must be list, got {type(msg_ids).__name__}")
-    ids = [m for m in msg_ids if isinstance(m, str) and m]
+    ids = [m for m in msg_ids if isinstance(m, str) and m]  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
     if not ids:
         return []
     placeholders = ",".join("?" * len(ids))

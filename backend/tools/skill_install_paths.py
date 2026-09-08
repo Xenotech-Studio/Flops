@@ -21,7 +21,7 @@ False，调用方据此拒绝安装，绝不猜一个凑合的值继续走 —�
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple, cast
 from urllib.parse import unquote, urlparse
 
 SKILLS_DIR = ".flops/skills"
@@ -148,7 +148,7 @@ def parse_github_install_url(raw: str) -> Optional[Tuple[str, str, Optional[str]
 # ── 3. 命名 ──────────────────────────────────────────────────────────────────
 
 def native_slug_install_conflict(
-    *, slug: str, extract_rel: str, is_native_slug
+    *, slug: str, extract_rel: str, is_native_slug: Callable[[str], bool]
 ) -> Optional[Dict[str, Any]]:
     """安装名是否撞上内置技能；撞了返回可直接回给 agent 的错误结构，否则 ``None``。
 
@@ -194,6 +194,7 @@ def coalesce_slug_argument(arguments: Any) -> Any:
     """
     if not isinstance(arguments, dict):
         return None
+    arguments = cast(Dict[str, Any], arguments)
     for key in _SLUG_ARG_KEYS:
         v = arguments.get(key)
         if v is None or isinstance(v, (list, dict)):

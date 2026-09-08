@@ -36,16 +36,16 @@ from __future__ import annotations
 import json
 import secrets
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from .message_crypto import decrypt_message_for_use, encrypt_message_for_storage
 from .store import (
-    _decode_redis,
-    _generate_msg_id,
-    _hs_double_write_comp,
-    _hs_double_write_conv,
-    _hs_double_write_msg,
-    _meta_for_persistence,
+    _decode_redis,  # pyright: ignore[reportPrivateUsage]
+    _generate_msg_id,  # pyright: ignore[reportPrivateUsage]
+    _hs_double_write_comp,  # pyright: ignore[reportPrivateUsage]
+    _hs_double_write_conv,  # pyright: ignore[reportPrivateUsage]
+    _hs_double_write_msg,  # pyright: ignore[reportPrivateUsage]
+    _meta_for_persistence,  # pyright: ignore[reportPrivateUsage]
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
     compaction_data_key,
@@ -108,8 +108,9 @@ def _is_meaningful_user_msg(msg: Dict[str, Any]) -> bool:
         return bool(content.strip())
     if isinstance(content, list):
         # 多模态 content 数组：至少有一个非空 part 才算有意义
-        for part in content:
+        for part in cast(List[Any], content):
             if isinstance(part, dict):
+                part = cast(Dict[str, Any], part)
                 t = part.get("text")
                 if isinstance(t, str) and t.strip():
                     return True
@@ -135,13 +136,13 @@ def _is_meaningful_assistant_msg(msg: Dict[str, Any]) -> bool:
         has_content = bool(content.strip())
     elif isinstance(content, list):
         has_content = any(
-            (isinstance(p, dict) and (p.get("text") or "").strip())
+            (isinstance(p, dict) and (cast(Dict[str, Any], p).get("text") or "").strip())
             or (isinstance(p, str) and p.strip())
-            for p in content
+            for p in cast(List[Any], content)
         )
     elif content not in (None, ""):
         has_content = True
-    has_tool_calls = isinstance(tool_calls, list) and len(tool_calls) > 0
+    has_tool_calls = isinstance(tool_calls, list) and len(cast(List[Any], tool_calls)) > 0
     return has_content or has_tool_calls
 
 
@@ -150,6 +151,7 @@ def _is_error_aborted(msg: Dict[str, Any]) -> bool:
     meta = msg.get("metadata")
     if not isinstance(meta, dict):
         return False
+    meta = cast(Dict[str, Any], meta)
     for k in ("error", "aborted", "is_error", "is_aborted"):
         v = meta.get(k)
         if v is True or (isinstance(v, str) and v.strip()):
@@ -168,8 +170,6 @@ def _trim_messages_for_fork(messages: List[Dict[str, Any]]) -> List[Dict[str, An
     # Phase 1: pointwise filters
     phase1: List[Dict[str, Any]] = []
     for m in messages:
-        if not isinstance(m, dict):
-            continue
         if _is_error_aborted(m):
             continue
         if not _is_meaningful_user_msg(m):
@@ -185,8 +185,9 @@ def _trim_messages_for_fork(messages: List[Dict[str, Any]]) -> List[Dict[str, An
         if m.get("role") == "assistant":
             tcs = m.get("tool_calls")
             if isinstance(tcs, list):
-                for tc in tcs:
+                for tc in cast(List[Any], tcs):
                     if isinstance(tc, dict):
+                        tc = cast(Dict[str, Any], tc)
                         tcid = tc.get("id")
                         if isinstance(tcid, str) and tcid:
                             pending_call_ids.add(tcid)
@@ -212,12 +213,16 @@ def _trim_messages_for_fork(messages: List[Dict[str, Any]]) -> List[Dict[str, An
         if m.get("role") == "assistant":
             tcs = m.get("tool_calls")
             if isinstance(tcs, list) and tcs:
+                tcs = cast(List[Any], tcs)
                 # 如果该 assistant 的 tool_calls 全部都是孤儿 → 看 content 是否有意义
-                tc_ids = [
-                    tc.get("id")
-                    for tc in tcs
-                    if isinstance(tc, dict) and isinstance(tc.get("id"), str)
-                ]
+                tc_ids: List[str] = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc = cast(Dict[str, Any], tc)
+                    tcid_val = tc.get("id")
+                    if isinstance(tcid_val, str):
+                        tc_ids.append(tcid_val)
                 if tc_ids and all(tid in orphan_call_ids for tid in tc_ids):
                     # 整条都是未完成 tool_call。content 有意义则把 tool_calls 去掉留 text；
                     # content 也没东西则整条丢
@@ -229,12 +234,14 @@ def _trim_messages_for_fork(messages: List[Dict[str, Any]]) -> List[Dict[str, An
                 # 部分孤儿 tool_call：把孤儿条目从 tool_calls 里剔除
                 if any(tid in orphan_call_ids for tid in tc_ids):
                     new_m = dict(m)
-                    new_m["tool_calls"] = [
-                        tc
-                        for tc in tcs
-                        if isinstance(tc, dict)
-                        and tc.get("id") not in orphan_call_ids
-                    ]
+                    new_tcs: List[Any] = []
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        tc = cast(Dict[str, Any], tc)
+                        if tc.get("id") not in orphan_call_ids:
+                            new_tcs.append(tc)
+                    new_m["tool_calls"] = new_tcs
                     out.append(new_m)
                     continue
         elif m.get("role") == "tool":
@@ -261,7 +268,7 @@ def _read_source_messages_and_compactions(
     r: Any, user_id: str, src_cid: str
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     order_k = message_order_key(user_id, src_cid)
-    msg_ids = r.lrange(order_k, 0, -1) or []
+    msg_ids: List[Any] = r.lrange(order_k, 0, -1) or []
     messages: List[Dict[str, Any]] = []
     for raw_mid in msg_ids:
         mid = _decode_redis(raw_mid) or ""
@@ -275,10 +282,10 @@ def _read_source_messages_and_compactions(
         except json.JSONDecodeError:
             continue
         if isinstance(one, dict):
-            messages.append(one)
+            messages.append(cast(Dict[str, Any], one))
 
     comp_k = compaction_order_key(user_id, src_cid)
-    cids = r.lrange(comp_k, 0, -1) or []
+    cids: List[Any] = r.lrange(comp_k, 0, -1) or []
     compactions: List[Dict[str, Any]] = []
     for raw_cid in cids:
         cid = _decode_redis(raw_cid) or ""
@@ -292,7 +299,7 @@ def _read_source_messages_and_compactions(
         except json.JSONDecodeError:
             continue
         if isinstance(rec, dict):
-            compactions.append(rec)
+            compactions.append(cast(Dict[str, Any], rec))
     return messages, compactions
 
 
@@ -304,11 +311,9 @@ def _encrypt_plaintext_messages(
     """已经解密为明文形态的消息列表 → 用 K_child 重加密落地形态。
     encrypted=False 时原样 deep-copy 返回。"""
     if not encrypted:
-        return [dict(m) for m in plain_messages if isinstance(m, dict)]
+        return [dict(m) for m in plain_messages]
     out: List[Dict[str, Any]] = []
     for m in plain_messages:
-        if not isinstance(m, dict):
-            continue
         out.append(encrypt_message_for_storage(dict(m), k_child))
     return out
 
@@ -321,7 +326,7 @@ def _transcrypt_compactions(
 ) -> List[Dict[str, Any]]:
     """compaction 记录目前没有加密字段（context_summary 文本明文存），
     原样 copy 即可。预留接口供将来字段加密化。"""
-    return [dict(rec) for rec in compactions if isinstance(rec, dict)]
+    return [dict(rec) for rec in compactions]
 
 
 def _allocate_new_msg_ids(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -330,8 +335,6 @@ def _allocate_new_msg_ids(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     out: List[Dict[str, Any]] = []
     prev_new_id: Optional[str] = None
     for m in messages:
-        if not isinstance(m, dict):
-            continue
         new_m = dict(m)
         new_m.pop("_msg_id", None)
         new_m.pop("_msg_index", None)
@@ -450,6 +453,7 @@ def fork_conversation(
         raise ValueError(f"source meta corrupted: {e}")
     if not isinstance(src_meta, dict):
         raise ValueError("source meta not a dict")
+    src_meta = cast(Dict[str, Any], src_meta)
 
     src_encrypted = bool(src_meta.get("encrypted"))
 
@@ -477,10 +481,9 @@ def fork_conversation(
         plaintext_messages: List[Dict[str, Any]] = [
             decrypt_message_for_use(m, k_parent or b"")
             for m in src_messages
-            if isinstance(m, dict)
         ]
     else:
-        plaintext_messages = [dict(m) for m in src_messages if isinstance(m, dict)]
+        plaintext_messages = [dict(m) for m in src_messages]
 
     # Step 2: trim 黑名单过滤（在明文上做 —— 才能看清 content/tool_calls 配对）
     trimmed_plain = _trim_messages_for_fork(plaintext_messages)
@@ -540,7 +543,7 @@ def fork_conversation(
         source_title_snapshot_plain = (src_meta.get("title") or "").strip() or None
 
     user_msg_count_at_fork = sum(
-        1 for m in final_messages if isinstance(m, dict) and m.get("role") == "user"
+        1 for m in final_messages if m.get("role") == "user"
     )
     last_msg_id = final_messages[-1].get("_msg_id") if final_messages else None
     last_msg_index = len(final_messages) - 1 if final_messages else -1

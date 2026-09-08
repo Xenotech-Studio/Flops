@@ -24,7 +24,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 SESSION_SCOPED_TOOLS = ("subagent_continue", "subagent_get_session")
 """会话只存在于创建它的那台机器上的工具 —— 可由 session_id 反查目标。"""
@@ -50,7 +50,8 @@ def session_owner_routing(
     """
     if function_name not in SESSION_SCOPED_TOOLS or not isinstance(arguments, dict):
         return None, None
-    session_id = str(arguments.get("session_id") or "").strip()
+    args = cast(Dict[str, Any], arguments)
+    session_id = str(args.get("session_id") or "").strip()
     if not session_id:
         return None, None
     owner = session_device(session_id)

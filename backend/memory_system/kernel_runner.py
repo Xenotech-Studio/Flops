@@ -19,7 +19,7 @@ from typing_extensions import override
 import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace as SN
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from flops_agent.engine.execution import Run
 from flops_agent.engine.interaction import StepPlan
@@ -31,24 +31,24 @@ from flops_agent.entities.session import Session
 class CompletionAsKernelLLM:
     """同步整响应 completion → 内核流式 llm seam 适配。"""
 
-    def __init__(self, call_fn: Callable[[List[dict], Any], Any]):
+    def __init__(self, call_fn: Callable[[List[Dict[str, Any]], Any], Any]):
         self._call_fn = call_fn
         self.last_response: Any = None
         self.no_choices: bool = False
 
-    async def acompletion(self, **request: Any):
-        messages = request.get("messages") or []
+    async def acompletion(self, **request: Any) -> AsyncIterator[Any]:
+        messages: List[Dict[str, Any]] = request.get("messages") or []
         tools = request.get("tools")
         resp = await asyncio.to_thread(self._call_fn, messages, tools)
         self.last_response = resp
         choices = getattr(resp, "choices", None)
         self.no_choices = not choices
 
-        async def _gen():
+        async def _gen() -> AsyncIterator[Any]:
             if not choices:
                 return
             m = choices[0].message
-            tcs = getattr(m, "tool_calls", None) or []
+            tcs: List[Any] = getattr(m, "tool_calls", None) or []
             delta_tcs = [
                 SN(
                     index=i,
@@ -164,12 +164,12 @@ class StewardRunner(Runner):
             self._advance_pending = True
 
     @override
-    async def build_reply(self) -> Optional[dict]:
+    async def build_reply(self) -> Optional[Dict[str, Any]]:
         if self.assistant_text:
             self.p.log("assistant_text: " + self.p.trunc(str(self.assistant_text), 1500))
         if not self.tool_calls:
             return None   # 原实现：无工具调用的轮不落 assistant（nudge 语义）
-        from flops_agent.engine.loop import _tc_to_openai
+        from flops_agent.engine.loop import _tc_to_openai  # pyright: ignore[reportPrivateUsage] —— 同属内核 Runner 生态的机械转换，跨文件共用
         return {
             "role": "assistant",
             "content": self.assistant_text or "",
@@ -189,7 +189,7 @@ class StewardRunner(Runner):
         return result
 
     @override
-    async def build_tool_message(self, call: Any, result: Any) -> Optional[dict]:
+    async def build_tool_message(self, call: Any, result: Any) -> Optional[Dict[str, Any]]:
         return {
             "role": "tool",
             "tool_call_id": getattr(call, "id", None) or "",
@@ -222,8 +222,8 @@ class StewardRunner(Runner):
         return None
 
 
-def run_steward_on_kernel(*, call_llm: Callable[[List[dict], Any], Any],
-                          msg_list: List[dict], policy: StewardPolicy) -> None:
+def run_steward_on_kernel(*, call_llm: Callable[[List[Dict[str, Any]], Any], Any],
+                          msg_list: List[Dict[str, Any]], policy: StewardPolicy) -> None:
     """同步入口（steward 本就跑在 to_thread 工作线程里）：内核 drive 一轮到底。"""
     runtime = Runtime(llm=CompletionAsKernelLLM(call_llm))
     session = Session("memstew", messages=msg_list)

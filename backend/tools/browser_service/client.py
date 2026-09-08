@@ -13,9 +13,8 @@ import asyncio
 import logging
 import os
 import tempfile
-import time
 import uuid
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable, Dict
 
 from . import protocol as P
 from . import worker as _worker
@@ -40,9 +39,9 @@ class BrowserServiceClient:
         self._ready = asyncio.Event()
         self._connected = asyncio.Event()
         self._start_lock = asyncio.Lock()
-        self._reader_task: asyncio.Task | None = None
+        self._reader_task: asyncio.Task[Any] | None = None
         # req_id -> Future[result dict]
-        self._pending: dict[str, asyncio.Future] = {}
+        self._pending: dict[str, "asyncio.Future[Dict[str, Any]]"] = {}
         # req_id -> 流式事件回调
         self._event_cbs: dict[str, PageEventCb] = {}
         self._closed = False
@@ -67,7 +66,6 @@ class BrowserServiceClient:
         self._sock_dir = tempfile.mkdtemp(prefix="flops-browser-")
         self._sock_path = os.path.join(self._sock_dir, "bw.sock")
 
-        loop = asyncio.get_running_loop()
         # 先 listen，worker 起来后连进来
         self._server = await asyncio.start_unix_server(self._on_connect, path=self._sock_path)
 
@@ -208,7 +206,7 @@ class BrowserServiceClient:
         assert self._writer is not None
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
+        fut: "asyncio.Future[Dict[str, Any]]" = loop.create_future()
         self._pending[req_id] = fut
         if on_event:
             self._event_cbs[req_id] = on_event
@@ -242,7 +240,7 @@ class BrowserServiceClient:
         to = timeout or max(120.0, int(o.get("render_wait_ms") or 55000) / 1000 + 60)
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
+        fut: "asyncio.Future[Dict[str, Any]]" = loop.create_future()
         self._pending[req_id] = fut
         try:
             await P.write_frame(self._writer, {"type": P.REQ_SCRAPE, "req_id": req_id, "url": url, "opts": o})
@@ -267,7 +265,7 @@ class BrowserServiceClient:
         assert self._writer is not None
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
+        fut: "asyncio.Future[Dict[str, Any]]" = loop.create_future()
         self._pending[req_id] = fut
         try:
             await P.write_frame(self._writer, {
@@ -304,7 +302,7 @@ class BrowserServiceClient:
             assert self._writer is not None
             req_id = uuid.uuid4().hex
             loop = asyncio.get_running_loop()
-            fut: asyncio.Future = loop.create_future()
+            fut: "asyncio.Future[Dict[str, Any]]" = loop.create_future()
             self._pending[req_id] = fut
             await P.write_frame(self._writer, {"type": P.REQ_PING, "req_id": req_id})
             try:

@@ -21,6 +21,7 @@ owner_id 由 ``Flops/server.py`` 里注册的 unified handler 从 ctx.user_id �
 """
 
 import logging
+from typing import Any, Dict, Optional, Tuple
 
 from database import visual_data
 
@@ -113,7 +114,9 @@ GET_VISUAL_TOOL = {
 }
 
 
-def _validate(title, mode, code):
+def _validate(
+    title: Any, mode: Any, code: Any
+) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
     """返回 (title, mode, error_dict)。error_dict 非 None 时直接作为工具结果返回。"""
     mode_str = str(mode or "").strip().lower()
     if mode_str not in ("svg", "html"):
@@ -126,7 +129,14 @@ def _validate(title, mode, code):
     return title_str, mode_str, None
 
 
-async def show_visual_handler(title=None, mode=None, code=None, visual_id=None, owner_id="", **kwargs):
+async def show_visual_handler(
+    title: Any = None,
+    mode: Any = None,
+    code: Any = None,
+    visual_id: Any = None,
+    owner_id: str = "",
+    **kwargs: Any,
+) -> Dict[str, Any]:
     """校验参数 → 落库拿/推进 visual_id → 把代码交回前端渲染。
 
     返回体即端到端契约：
@@ -171,7 +181,7 @@ async def show_visual_handler(title=None, mode=None, code=None, visual_id=None, 
         store_error = str(e)
 
     # 绝不返回 requires_double_check —— 纯展示工具不进敏感确认流程
-    out = {
+    out: Dict[str, Any] = {
         "success": True,
         "visual_id": record["id"] if record else None,
         "rev": record["rev"] if record else None,
@@ -188,7 +198,9 @@ async def show_visual_handler(title=None, mode=None, code=None, visual_id=None, 
     return out
 
 
-async def get_visual_handler(visual_id=None, rev=None, requester_id="", **kwargs):
+async def get_visual_handler(
+    visual_id: Any = None, rev: Any = None, requester_id: str = "", **kwargs: Any
+) -> Dict[str, Any]:
     """按 ID 读回源码。
 
     ⚠️ 源码字段必须叫 ``code`` 而**不能**叫 ``widget_code``——

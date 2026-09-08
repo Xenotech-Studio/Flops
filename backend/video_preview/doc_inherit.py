@@ -18,15 +18,15 @@ from __future__ import annotations
 import logging
 import urllib.parse
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Dict, Optional, cast
 
 from .store_patch import (
     patch_url_preview_sidecar,
     read_url_preview_sidecar,
 )
 from .worker import (
-    _derive_mirror_basename,
-    _parse_supported_cos_url,
+    _derive_mirror_basename,  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
+    _parse_supported_cos_url,  # pyright: ignore[reportPrivateUsage]
     enqueue_preview_job,
 )
 
@@ -57,7 +57,7 @@ def inherit_or_enqueue_preview_for_copied_video(
     new_url: str,
     new_filename: str = "",
     mime_type: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """source_url 是聊天附件，new_url 是它在 DOC_ATTACHMENTS 下的拷贝。
 
     返回写入 sidecar 的最终 preview dict。r=None 时走 worker._get_redis 兜底。
@@ -68,7 +68,7 @@ def inherit_or_enqueue_preview_for_copied_video(
     if not source_url or not new_url:
         return {}
     if r is None:
-        from .worker import _get_redis as _wr_get_redis  # 避免循环导入：函数内 import
+        from .worker import _get_redis as _wr_get_redis  # pyright: ignore[reportPrivateUsage] —— 避免循环导入：函数内 import
         r = _wr_get_redis()
 
     # 解析目标 URL：必须是我们认可的 COS 路径
@@ -86,9 +86,12 @@ def inherit_or_enqueue_preview_for_copied_video(
         src_mirror_key = _cos_key_from_url(src_mirror_url) if src_mirror_url else None
         if src_mirror_key:
             try:
-                from flow_upload.cos_upload import DEFAULT_BUCKET, copy_object_to_cos_url
+                from flow_upload.cos_upload import DEFAULT_BUCKET, copy_object_to_cos_url  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名）
 
-                cp = copy_object_to_cos_url(
+                _copy_object_to_cos_url = cast(
+                    "Callable[..., Dict[str, Any]]", copy_object_to_cos_url  # pyright: ignore[reportUnknownArgumentType] —— 外部子模块，返回类型未标注
+                )
+                cp = _copy_object_to_cos_url(
                     src_mirror_key,
                     folder_name=new_folder,
                     object_name=_derive_mirror_basename(new_basename),

@@ -6,26 +6,32 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Optional
+from typing import Any, Dict, List, Optional, cast
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
 try:
-    from config import FLOWDOC_API_BASE_URL
+    from config import FLOWDOC_API_BASE_URL as _cfg_flowdoc_api_base_url  # type: ignore
 except ImportError:
-    FLOWDOC_API_BASE_URL = os.getenv("FLOWDOC_API_BASE_URL", "")
+    _cfg_flowdoc_api_base_url = None
+
+FLOWDOC_API_BASE_URL: str = (
+    str(cast(Any, _cfg_flowdoc_api_base_url))
+    if _cfg_flowdoc_api_base_url is not None
+    else os.getenv("FLOWDOC_API_BASE_URL", "")
+)
 
 
-def _headers(auth_header: str) -> dict:
-    h = {"Content-Type": "application/json"}
+def _headers(auth_header: str) -> Dict[str, str]:
+    h: Dict[str, str] = {"Content-Type": "application/json"}
     if auth_header and auth_header.strip():
         h["Authorization"] = auth_header.strip()
     return h
 
 
-async def get_item(base_url: str, auth_header: str, item_id: str) -> dict:
+async def get_item(base_url: str, auth_header: str, item_id: str) -> Dict[str, Any]:
     """按 id 取单个树节点（含 name/title 等），对应 FlowDoc GET /api/tree/item/{id}。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
@@ -45,7 +51,7 @@ async def get_item(base_url: str, auth_header: str, item_id: str) -> dict:
         item = data.get("item")
         if not isinstance(item, dict):
             raise Exception("Invalid item in response")
-        return item
+        return cast(Dict[str, Any], item)
 
 
 async def search_docs_api(
@@ -56,12 +62,12 @@ async def search_docs_api(
     mode: str = "both",
     root_id: Optional[str] = None,
     max_results: int = 20,
-) -> dict:
+) -> Dict[str, Any]:
     """调 FlowDoc 服务端 GET /api/search（标题+正文全文，权限口径同 /api/tree/tree）。
     返回 dict 并附 _status；非 2xx 不抛（由调用方决定回落本地标题搜索）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
-    params: dict = {"q": q, "mode": mode, "max_results": max_results}
+    params: Dict[str, Any] = {"q": q, "mode": mode, "max_results": max_results}
     if root_id:
         params["root_id"] = root_id
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -72,16 +78,17 @@ async def search_docs_api(
             timeout=60.0,
         )
         try:
-            data = r.json()
+            parsed: Any = r.json()
         except Exception:
-            data = {"ok": False, "error": f"non-json response: {r.text[:200]}"}
-        if not isinstance(data, dict):
-            data = {"ok": False, "error": "unexpected response shape"}
+            parsed = {"ok": False, "error": f"non-json response: {r.text[:200]}"}
+        if not isinstance(parsed, dict):
+            parsed = {"ok": False, "error": "unexpected response shape"}
+        data = cast(Dict[str, Any], parsed)
         data["_status"] = r.status_code
         return data
 
 
-async def get_tree(base_url: str, auth_header: str) -> list:
+async def get_tree(base_url: str, auth_header: str) -> List[Any]:
     """获取当前用户的完整文档树（扁平）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
@@ -92,7 +99,7 @@ async def get_tree(base_url: str, auth_header: str) -> list:
             timeout=15.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to get tree"))
         return data.get("tree", [])
@@ -106,7 +113,7 @@ async def create_tree_item(
     parent_id: Optional[str] = None,
     *,
     skip_tree_attach: bool = False,
-) -> dict:
+) -> Dict[str, Any]:
     """在 FlowDoc 文档树中创建任意类型节点（document / folder / paper / …），返回 item。
 
     skip_tree_attach=True：创建内嵌文档（subdoc），写入父级 meta.subdocs，不出现在侧栏树；须提供 parent_id。
@@ -119,7 +126,7 @@ async def create_tree_item(
     pid = str(parent_id).strip() if parent_id else None
     if skip_tree_attach and not pid:
         raise ValueError("parent_id is required when skip_tree_attach=True")
-    body: dict = {"name": str(name or "").strip() or "未命名", "type": t, "parentId": pid}
+    body: Dict[str, Any] = {"name": str(name or "").strip() or "未命名", "type": t, "parentId": pid}
     if skip_tree_attach:
         body["skipTreeAttach"] = True
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -130,13 +137,13 @@ async def create_tree_item(
             timeout=30.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to create item"))
         item = data.get("item")
         if not isinstance(item, dict):
             raise Exception("Invalid item in response")
-        return item
+        return cast(Dict[str, Any], item)
 
 
 async def update_tree_item(
@@ -145,16 +152,16 @@ async def update_tree_item(
     item_id: str,
     *,
     name: Optional[str] = None,
-    meta: Optional[dict] = None,
+    meta: Optional[Dict[str, Any]] = None,
     parent_id: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """PUT /api/tree/item/{id}：更新名称、meta 或父节点。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
     iid = str(item_id or "").strip()
     if not iid:
         raise ValueError("item_id is required")
-    body: dict = {}
+    body: Dict[str, Any] = {}
     if name is not None:
         body["name"] = name
     if meta is not None:
@@ -171,16 +178,16 @@ async def update_tree_item(
             timeout=30.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to update item"))
         item = data.get("item")
         if not isinstance(item, dict):
             raise Exception("Invalid item in response")
-        return item
+        return cast(Dict[str, Any], item)
 
 
-async def create_document(base_url: str, auth_header: str, title: str, parent_id: Optional[str]) -> dict:
+async def create_document(base_url: str, auth_header: str, title: str, parent_id: Optional[str]) -> Dict[str, Any]:
     """在 FlowDoc 中创建一篇空文档，返回 item（含 id）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
@@ -192,13 +199,13 @@ async def create_document(base_url: str, auth_header: str, title: str, parent_id
             timeout=15.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to create document"))
         return data.get("item", {})
 
 
-async def delete_item(base_url: str, auth_header: str, item_id: str) -> dict:
+async def delete_item(base_url: str, auth_header: str, item_id: str) -> Dict[str, Any]:
     """删除 FlowDoc 中的单个文档或文件夹（递归删除子项）。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
@@ -209,13 +216,13 @@ async def delete_item(base_url: str, auth_header: str, item_id: str) -> dict:
             timeout=15.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to delete item"))
         return data
 
 
-async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: str) -> dict:
+async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: str) -> Dict[str, Any]:
     """将 FlowDoc 中的文档或文件夹移动到新父节点下。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
@@ -227,13 +234,13 @@ async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: st
             timeout=15.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to move item"))
         return data.get("item", {})
 
 
-async def promote_subdoc_to_tree(base_url: str, auth_header: str, item_id: str) -> dict:
+async def promote_subdoc_to_tree(base_url: str, auth_header: str, item_id: str) -> Dict[str, Any]:
     """将内嵌文档移入侧栏树（与锚点同级）；对应 POST /api/tree/item/{id}/promote-subdoc。"""
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
@@ -248,10 +255,10 @@ async def promote_subdoc_to_tree(base_url: str, auth_header: str, item_id: str) 
             timeout=60.0,
         )
         r.raise_for_status()
-        data = r.json()
+        data: Any = r.json()
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to promote subdoc"))
         item = data.get("item")
         if not isinstance(item, dict):
             raise Exception("Invalid item in promote-subdoc response")
-        return item
+        return cast(Dict[str, Any], item)

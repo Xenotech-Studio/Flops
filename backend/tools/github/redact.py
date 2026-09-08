@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 import re
 
+from typing_extensions import override
+
 # GitHub token 家族：ghp_(classic PAT) / github_pat_(fine-grained) / gho_(oauth) /
 # ghu_(user-to-server) / ghs_(server-to-server) / ghr_(refresh)。
 _TOKEN_RE = re.compile(
@@ -49,9 +51,11 @@ class RedactedToken:
     def __bool__(self) -> bool:
         return bool(self._value)
 
+    @override
     def __repr__(self) -> str:  # noqa: D105
         return f"<RedactedToken {_REDACTED}>"
 
+    @override
     def __str__(self) -> str:  # noqa: D105
         return _REDACTED
 
@@ -59,6 +63,7 @@ class RedactedToken:
 class _GithubRedactFilter(logging.Filter):
     """兜底日志过滤器：落盘前把 record 里的 token 字面量脱敏。"""
 
+    @override
     def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
         try:
             msg = record.getMessage()
@@ -70,16 +75,16 @@ class _GithubRedactFilter(logging.Filter):
         return True
 
 
-_INSTALLED = False
+_installed = False
 
 
 def install_redaction_filter() -> None:
     """给 ``tools.github`` logger 挂脱敏过滤器（幂等）。"""
-    global _INSTALLED
-    if _INSTALLED:
+    global _installed
+    if _installed:
         return
     logging.getLogger("tools.github").addFilter(_GithubRedactFilter())
-    _INSTALLED = True
+    _installed = True
 
 
 __all__ = [

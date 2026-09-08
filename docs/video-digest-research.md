@@ -16,7 +16,7 @@
   - 待办或疑问(供后续追问)
 - 结果**落地到 FlowDoc**(参考 [paper-digest 的三步走](../backend/skill_system/native_skills/paper-digest/SKILL.md)),而不是只在对话里回一段文字 — 视频笔记的复看价值远超过聊天上下文
 
-非目标:本地剪辑(交给 [FlowCut](../../FlowCut/))、长视频字幕翻译、视频生成。
+非目标:本地剪辑(交给 FlowCut)、长视频字幕翻译、视频生成。
 
 ---
 

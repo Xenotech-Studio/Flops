@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 import app_state
 from llm_system.model_identity import market_id_of
@@ -89,8 +89,7 @@ def _coerce_think_default(raw: Any) -> Optional[bool]:
 def normalize_runtime_params(d: Any) -> Dict[str, Any]:
     """把任意来源（Redis / 请求体）的一条记录洗成 {num_ctx, temperature, think_default, updated_at}。
     三个参数**各自独立可为 None**——None 一律表示「没配」，由下游各自的默认接管。"""
-    if not isinstance(d, dict):
-        d = {}
+    d = cast(Dict[str, Any], d) if isinstance(d, dict) else {}
     return {
         "num_ctx": _coerce_num_ctx(d.get("num_ctx")),
         "temperature": _coerce_temperature(d.get("temperature")),
@@ -167,7 +166,7 @@ def list_model_runtime_params() -> Dict[str, Dict[str, Any]]:
     except Exception:
         return {}
     out: Dict[str, Dict[str, Any]] = {}
-    for k, v in (raw or {}).items():
+    for k, v in cast(Dict[Any, Any], raw or {}).items():
         mid = _redis_str(k)
         if not mid:
             continue

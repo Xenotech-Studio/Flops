@@ -25,9 +25,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, cast
 
-from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 TABLE_NAME = "compactions"
 
@@ -112,7 +112,7 @@ def save_compaction(comp: dict[str, Any]) -> None:
 
     Raises TypeError / ValueError on bad input.
     """
-    if not isinstance(comp, dict):
+    if not isinstance(comp, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"comp must be dict, got {type(comp).__name__}")
     cid = _require_nonempty_str(comp.get("id"), "comp['id']")
     conv_id = _require_nonempty_str(comp.get("conversation_id"), "comp['conversation_id']")
@@ -133,7 +133,7 @@ def save_compaction(comp: dict[str, Any]) -> None:
         )
 
     created_at_raw = comp.get("created_at")
-    created_at = float(created_at_raw) if _is_real_number(created_at_raw) else _now_ts()
+    created_at = float(cast(Any, created_at_raw)) if _is_real_number(created_at_raw) else _now_ts()
 
     with transaction() as conn:
         conn.execute(

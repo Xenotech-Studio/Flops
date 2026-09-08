@@ -12,15 +12,17 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, cast
 
 FLOPS_DEBUG_LLM_LOGS = False
 FLOPS_DEBUG_LLM_LOG_MAX_CHARS = 2_000_000  # 约 2M 字符上限（由 config.py 覆盖）
 try:
     import config as _config
-    FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))
+    # 模块加载时按 config.py 覆盖一次性初始化，此后不再改动；ALL_CAPS 是与 config.py
+    # 同名字段对齐的既定命名，非违反"常量不重赋值"的真实可变状态
+    FLOPS_DEBUG_LLM_LOGS = bool(getattr(_config, "FLOPS_DEBUG_LLM_LOGS", False))  # pyright: ignore[reportConstantRedefinition]
     try:
-        FLOPS_DEBUG_LLM_LOG_MAX_CHARS = int(
+        FLOPS_DEBUG_LLM_LOG_MAX_CHARS = int(  # pyright: ignore[reportConstantRedefinition]
             getattr(_config, "FLOPS_DEBUG_LLM_LOG_MAX_CHARS", FLOPS_DEBUG_LLM_LOG_MAX_CHARS)
         )
     except Exception:
@@ -46,9 +48,12 @@ def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
             return value
         return value[:max_chars] + f"\n...[truncated {len(value) - max_chars} chars]"
     if isinstance(value, list):
-        return [_truncate_for_llm_log(v, max_chars=max_chars) for v in value]
+        return [_truncate_for_llm_log(v, max_chars=max_chars) for v in cast(List[Any], value)]
     if isinstance(value, dict):
-        return {k: _truncate_for_llm_log(v, max_chars=max_chars) for k, v in value.items()}
+        return {
+            k: _truncate_for_llm_log(v, max_chars=max_chars)
+            for k, v in cast(Dict[str, Any], value).items()
+        }
     return value
 
 

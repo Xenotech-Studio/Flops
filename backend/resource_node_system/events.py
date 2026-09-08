@@ -35,7 +35,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +157,7 @@ def get_watch(redis_user: Any, user_id: str, watch_id: str) -> Optional[Dict[str
         rec = json.loads(_decode(raw))
     except Exception:  # noqa: BLE001
         return None
-    return rec if isinstance(rec, dict) else None
+    return cast(Dict[str, Any], rec) if isinstance(rec, dict) else None
 
 
 def unregister_watch(redis_user: Any, user_id: str, watch_id: str) -> Optional[Dict[str, Any]]:
@@ -168,7 +168,7 @@ def unregister_watch(redis_user: Any, user_id: str, watch_id: str) -> Optional[D
     try:
         redis_user.delete(watch_key(user_id, watch_id))
         redis_user.srem(user_watches_key(user_id), watch_id)
-        conv = str((rec or {}).get("conversation_id") or "")
+        conv = str((rec or {}).get("conversation_id") or "") if rec is not None else ""
         if conv:
             redis_user.srem(conv_watches_key(user_id, conv), watch_id)
     except Exception as e:  # noqa: BLE001
@@ -183,7 +183,7 @@ def list_watches(
     if redis_user is None or not user_id:
         return []
     try:
-        members = redis_user.smembers(user_watches_key(user_id)) or []
+        members: List[Any] = redis_user.smembers(user_watches_key(user_id)) or []
     except Exception:  # noqa: BLE001
         return []
     out: List[Dict[str, Any]] = []
@@ -222,10 +222,12 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
     别的用户的事件进不了你的对话，别的节点也冒充不了你的委托。
     """
     event_id = str(msg.get("id") or "").strip()
-    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    _payload_raw = msg.get("payload")
+    payload: Dict[str, Any] = cast(Dict[str, Any], _payload_raw) if isinstance(_payload_raw, dict) else {}
     watch_id = str(payload.get("watch_id") or "").strip()
     event_type = str(payload.get("event_type") or "").strip()
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    _data_raw = payload.get("data")
+    data: Dict[str, Any] = cast(Dict[str, Any], _data_raw) if isinstance(_data_raw, dict) else {}
 
     if not event_id or not watch_id or event_type != "wechat_message":
         return _ack("dropped", ok=False, reason="invalid_payload", watch_id=watch_id)
@@ -263,7 +265,7 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
         )
         return _ack("dropped", ok=False, reason="self_message", watch_id=watch_id)
 
-    te = {
+    te: Dict[str, Any] = {
         "kind": "wechat_message",
         "event_id": event_id,
         "watch_id": watch_id,
@@ -346,9 +348,9 @@ async def resync_node_watches(conn: Any, redis_user: Any) -> None:
     # 重连对账要把 blob 一并重下发：节点侧 BlobStore 不落盘，重启后是空的，
     # 不补发就再也算不出 wire，加密对话会静默退化成"不唤醒"。
     blob_provider = _key_blob_provider
-    watches = []
+    watches: List[Dict[str, Any]] = []
     for r in rows:
-        row = {
+        row: Dict[str, Any] = {
             "watch_id": r["watch_id"],
             "target_name": r.get("target_name"),
             "read_body": bool(r.get("read_body", True)),

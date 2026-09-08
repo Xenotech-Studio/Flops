@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import app_state
 from conversation_system.store import conversation_meta_key, patch_conversation_root_meta
@@ -63,6 +63,7 @@ FLOWTASK_COPLANNER_TOOLS = frozenset(
 def _tool_result_ok(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
+    result = cast(Dict[str, Any], result)
     if result.get("error"):
         return False
     if result.get("success") is True:
@@ -80,9 +81,10 @@ def _indices_from_affected_blocks(blocks: Any) -> List[int]:
     if not isinstance(blocks, list):
         return []
     out: List[int] = []
-    for b in blocks:
+    for b in cast(List[Any], blocks):
         if not isinstance(b, dict) or "top_level_index" not in b:
             continue
+        b = cast(Dict[str, Any], b)
         try:
             n = int(b["top_level_index"])
             if n >= 0:
@@ -121,7 +123,7 @@ def _focus_from_edit(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Opt
     ab = result.get("affected_block_ids")
     ids: List[str] = []
     if isinstance(ab, list):
-        ids = [str(x).strip() for x in ab if str(x).strip()]
+        ids = [str(x).strip() for x in cast(List[Any], ab) if str(x).strip()]
     idxs = _indices_from_affected_blocks(result.get("affected_blocks"))
     if not old_s and not new_s and not ids and not idxs:
         return None
@@ -141,8 +143,9 @@ def _focus_from_patch(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Op
     edits = parsed_args.get("edits")
     old_s, new_s = "", ""
     if isinstance(edits, list) and edits:
-        e0 = edits[0]
+        e0 = cast(List[Any], edits)[0]
         if isinstance(e0, dict):
+            e0 = cast(Dict[str, Any], e0)
             o = e0.get("old_string")
             if o is None:
                 o = e0.get("oldText")
@@ -155,13 +158,14 @@ def _focus_from_patch(parsed_args: Dict[str, Any], result: Dict[str, Any]) -> Op
     if not old_s:
         digests = result.get("change_digests")
         if isinstance(digests, list) and digests and isinstance(digests[0], dict):
-            mo = digests[0].get("matched_old_string")
+            d0 = cast(Dict[str, Any], digests[0])
+            mo = d0.get("matched_old_string")
             if mo:
                 old_s = str(mo)
     ab = result.get("affected_block_ids")
     ids: List[str] = []
     if isinstance(ab, list):
-        ids = [str(x).strip() for x in ab if str(x).strip()]
+        ids = [str(x).strip() for x in cast(List[Any], ab) if str(x).strip()]
     idxs = _indices_from_affected_blocks(result.get("affected_blocks"))
     if not old_s and not new_s and not ids and not idxs:
         return None
@@ -205,6 +209,7 @@ def bucketize_cowriter_layout(prev: Any) -> Dict[str, Any]:
     """
     if not isinstance(prev, dict):
         return {"active_mode": "default"}
+    prev = cast(Dict[str, Any], prev)
     # 旧单槽：带 layout_mode
     if "layout_mode" in prev:
         mode = str(prev.get("layout_mode") or "").strip().lower()
@@ -252,7 +257,7 @@ def _root_layout_base(
         meta = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except Exception:
         return conversation
-    return meta if isinstance(meta, dict) else conversation
+    return cast(Dict[str, Any], meta) if isinstance(meta, dict) else conversation
 
 
 def _persist_layout_pair(
@@ -300,10 +305,12 @@ def apply_cowriter_layout_after_flowdoc_tool(
         return None
     if not _tool_result_ok(result):
         return None
-    if not isinstance(parsed_args, dict):
+    # 类型标注是契约；parsed_args/result 来自模型工具调用参数与结果解析，防非 dict
+    if not isinstance(parsed_args, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
         parsed_args = {}
     if not isinstance(result, dict):
         result = {}
+    result = cast(Dict[str, Any], result)
     if tool_name in (
         "doc_paper_import_from_pdf_url",
         "doc_create_from_md",
@@ -324,9 +331,10 @@ def apply_cowriter_layout_after_flowdoc_tool(
     prev_ids: List[str] = []
     prev_cw = bucket.get("cowriter")
     if isinstance(prev_cw, dict):
+        prev_cw = cast(Dict[str, Any], prev_cw)
         raw = prev_cw.get("doc_ids")
         if isinstance(raw, list):
-            prev_ids = [str(x).strip() for x in raw if str(x).strip()]
+            prev_ids = [str(x).strip() for x in cast(List[Any], raw) if str(x).strip()]
 
     new_ids = _merge_doc_ids(prev_ids, doc_id)
     focus: Optional[Dict[str, Any]] = None
@@ -363,7 +371,7 @@ def _coplanner_projects_from_tool(
     tool_name: str,
     parsed_args: Dict[str, Any],
     result: Dict[str, Any],
-) -> tuple:
+) -> Tuple[List[str], str]:
     """
     从一次 flowtask 工具调用推断 CoPlanner 应涉及的项目。
     返回 ``(add_ids, active_project_id)``：
@@ -382,9 +390,10 @@ def _coplanner_projects_from_tool(
         seen: Set[str] = set()
         tasks = result.get("tasks")
         if isinstance(tasks, list):
-            for t in tasks:
+            for t in cast(List[Any], tasks):
                 if not isinstance(t, dict):
                     continue
+                t = cast(Dict[str, Any], t)
                 pid = str(t.get("project_id") or "").strip()
                 if pid and pid not in seen:
                     seen.add(pid)
@@ -422,10 +431,12 @@ def apply_coplanner_layout_after_flowtask_tool(
         return None
     if not _tool_result_ok(result):
         return None
-    if not isinstance(parsed_args, dict):
+    # 类型标注是契约；parsed_args/result 来自模型工具调用参数与结果解析，防非 dict
+    if not isinstance(parsed_args, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
         parsed_args = {}
     if not isinstance(result, dict):
         result = {}
+    result = cast(Dict[str, Any], result)
 
     # 每个工具口径不同地给出「涉及哪些项目」+「聚焦哪个」：
     add_ids, active_project_id = _coplanner_projects_from_tool(
@@ -441,9 +452,10 @@ def apply_coplanner_layout_after_flowtask_tool(
     prev_active = ""
     prev_cp = bucket.get("coplanner")
     if isinstance(prev_cp, dict):
+        prev_cp = cast(Dict[str, Any], prev_cp)
         raw = prev_cp.get("project_ids")
         if isinstance(raw, list):
-            prev_ids = [str(x).strip() for x in raw if str(x).strip()]
+            prev_ids = [str(x).strip() for x in cast(List[Any], raw) if str(x).strip()]
         prev_active = str(prev_cp.get("active_project_id") or "").strip()
 
     # 「去重列表 + 追加 id」，对 project_id 同样适用；逐个并入本次涉及的项目。

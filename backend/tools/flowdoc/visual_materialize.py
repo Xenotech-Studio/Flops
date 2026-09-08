@@ -105,7 +105,7 @@ def _build_full_fence(
         parts.append(f"title={quote(title, safe='')}")
     if caption:
         parts.append(f"caption={quote(caption, safe='')}")
-    body = code if isinstance(code, str) else ""
+    body = code if isinstance(code, str) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— code 标的是 str，但源头终归是 agent 工具调用参数，运行期未必受类型注解约束
     lines = [f"{indent}```{' '.join(parts)}"]
     lines.extend(f"{indent}{ln}" if indent else ln for ln in body.split("\n"))
     lines.append(f"{indent}```")
@@ -114,7 +114,7 @@ def _build_full_fence(
 
 def find_shorthand_ids(markdown: str) -> List[str]:
     """列出 markdown 里所有**待物化**的 visual_id（有 id、无 body），去重保序。"""
-    if not isinstance(markdown, str) or VISUAL_FENCE_TAG not in markdown:
+    if not isinstance(markdown, str) or VISUAL_FENCE_TAG not in markdown:  # pyright: ignore[reportUnnecessaryIsInstance] —— markdown 标的是 str，但源头终归是 agent 工具调用参数，运行期未必受类型注解约束
         return []
     seen: List[str] = []
     for m in _FENCE_RE.finditer(markdown):
@@ -143,13 +143,13 @@ def materialize(
     作者在简写里显式写的 **w / title / caption 优先于 store 值** ——
     它们是这一处的排版意图（这张图在这篇文档里显示多宽），不是 visual 的身份属性。
     """
-    if not isinstance(markdown, str) or VISUAL_FENCE_TAG not in markdown:
+    if not isinstance(markdown, str) or VISUAL_FENCE_TAG not in markdown:  # pyright: ignore[reportUnnecessaryIsInstance] —— markdown 标的是 str，但源头终归是 agent 工具调用参数，运行期未必受类型注解约束
         return markdown, []
 
     errors: List[Dict[str, str]] = []
     resolved: Dict[str, Dict[str, Any]] = {}
 
-    def _replace(m: re.Match) -> str:
+    def _replace(m: re.Match[str]) -> str:
         whole = m.group(0)
         if m.group("body").strip():
             return whole  # 完整形态，原样保留

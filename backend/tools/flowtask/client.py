@@ -5,26 +5,30 @@ FlowTask HTTP 客户端
 import httpx
 import logging
 import os
-from typing import Optional
+from typing import Any, Dict, List, Optional, cast
 
 logger = logging.getLogger(__name__)
 
 # FlowTaskServer 的 base URL（从环境变量或配置读取）
 # 优先级：环境变量 > config.py > 默认值
 try:
-    from config import FLOWTASK_SERVER_URL
+    import config as _config  # type: ignore
+    FLOWTASK_SERVER_URL = getattr(
+        _config, "FLOWTASK_SERVER_URL", os.getenv("FLOWTASK_SERVER_URL", "http://127.0.0.1:9999")
+    )
 except ImportError:
-    FLOWTASK_SERVER_URL = os.getenv("FLOWTASK_SERVER_URL", "http://127.0.0.1:9999")
+    # 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
+    FLOWTASK_SERVER_URL = os.getenv("FLOWTASK_SERVER_URL", "http://127.0.0.1:9999")  # pyright: ignore[reportConstantRedefinition]
 
 
-def _origin_headers_from(origin: Optional[dict]) -> dict:
+def _origin_headers_from(origin: Optional[Dict[str, Any]]) -> Dict[str, str]:
     """把 caller 抓到的 X-Origin-* 透传头打包，便于上游把 WS 广播 origin 还原。
     origin 可来自 Flops 请求头（X-Client-Instance-Id / Authorization 等转译），nil 时返回空 dict。"""
     if not isinstance(origin, dict):
         return {}
-    out: dict = {}
+    out: Dict[str, str] = {}
     for k, v in origin.items():
-        if not isinstance(k, str):
+        if not isinstance(k, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 标注为 Dict[str, Any]，但 origin 来自调用方动态转译的请求头，防御性保留
             continue
         if not (k.lower().startswith("x-origin-") or k.lower() in {"x-client-instance-id", "authorization"}):
             continue
@@ -43,7 +47,7 @@ async def get_tasks_from_flowtask(
     *,
     task_id: Optional[str] = None,
     include_archived: bool = False,
-):
+) -> List[Dict[str, Any]]:
     """
     从 FlowTaskServer 获取任务列表
 
@@ -84,7 +88,7 @@ async def get_tasks_from_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def get_task_by_id_from_flowtask(task_id: str) -> Optional[dict]:
+async def get_task_by_id_from_flowtask(task_id: str) -> Optional[Dict[str, Any]]:
     """
     仅按 task_id 查单任务（GET /api/tasks?task_id=...）。
     不传 user_id/access_token：上游 user_id 过滤会把 task.users 不含调用者的协作任务误杀，
@@ -101,34 +105,38 @@ async def get_task_by_id_from_flowtask(task_id: str) -> Optional[dict]:
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json()
+            raw: Any = response.json()
             # 上游对 task_id 查询正常返回 list[task]；这里对返回结构做防御：
             # 兼容 list / 单个 task dict / {"tasks":[...]} 三种形态，避免结构变动时静默丢任务。
-            if isinstance(data, dict):
-                if isinstance(data.get("tasks"), list):
-                    data = data["tasks"]
-                elif data.get("id"):
-                    return data
+            items: Any = raw
+            if isinstance(raw, dict):
+                raw_dict = cast(Dict[str, Any], raw)
+                tasks_val = raw_dict.get("tasks")
+                if isinstance(tasks_val, list):
+                    items = cast(List[Any], tasks_val)
+                elif raw_dict.get("id"):
+                    return raw_dict
                 else:
                     return None
-            if isinstance(data, list) and data:
-                first = data[0]
+            if isinstance(items, list) and items:
+                items_list = cast(List[Any], items)
+                first = items_list[0]
                 if isinstance(first, dict):
-                    return first
+                    return cast(Dict[str, Any], first)
             return None
         except httpx.HTTPError as e:
             logger.error(f"调用 FlowTaskServer GET /api/tasks 失败: {e}")
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def add_task_in_flowtask(task: dict, *, origin: Optional[dict] = None) -> dict:
+async def add_task_in_flowtask(task: Dict[str, Any], *, origin: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     在 FlowTaskServer 新建任务（POST /api/add_task）。
     上游零鉴权，调用方需在 Flops 路由层完成项目归属校验并补好 users/creator。
     origin: 由上层从 Flops 请求头抽取的 Authorization/X-Client-Instance-Id 等，转传给上游
     用于 WS 广播 origin 字段（origin_user_id/origin_device_name/origin_token_hash/origin_client_instance_id）。
     """
-    if not isinstance(task, dict):
+    if not isinstance(task, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注为 Dict[str, Any]，但本函数供 agent 工具层动态传参，运行期可能违反标注
         raise ValueError("task 必须为 dict")
     async with httpx.AsyncClient(trust_env=False) as client:
         try:
@@ -139,10 +147,10 @@ async def add_task_in_flowtask(task: dict, *, origin: Optional[dict] = None) -> 
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            if not isinstance(data, dict):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
-            return data
+            raw: Any = response.json() or {}
+            if not isinstance(raw, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            return cast(Dict[str, Any], raw)
         except httpx.HTTPStatusError as e:
             detail = ""
             try:
@@ -160,14 +168,14 @@ async def add_task_in_flowtask(task: dict, *, origin: Optional[dict] = None) -> 
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def update_task_in_flowtask(task_patch: dict, *, origin: Optional[dict] = None) -> dict:
+async def update_task_in_flowtask(task_patch: Dict[str, Any], *, origin: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     更新任务（POST /api/update_tasks）。
     注意：上游虽以 dict.update 合并入旧 task，但语义上 task_patch 仍按整体覆盖处理；
     它会把传入的所有字段写到 task 上（除了上游强制忽略的 lastedited* 等时间戳）。
     调用方须保证已做归属校验和 users/creator 约束。
     """
-    if not isinstance(task_patch, dict):
+    if not isinstance(task_patch, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注为 Dict[str, Any]，但本函数供 agent 工具层动态传参，运行期可能违反标注
         raise ValueError("task_patch 必须为 dict")
     if not str(task_patch.get("id") or "").strip():
         raise ValueError("task_patch.id 必填")
@@ -180,10 +188,10 @@ async def update_task_in_flowtask(task_patch: dict, *, origin: Optional[dict] = 
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            if not isinstance(data, dict):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
-            return data
+            raw: Any = response.json() or {}
+            if not isinstance(raw, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            return cast(Dict[str, Any], raw)
         except httpx.HTTPStatusError as e:
             detail = ""
             try:
@@ -201,7 +209,7 @@ async def update_task_in_flowtask(task_patch: dict, *, origin: Optional[dict] = 
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def delete_task_in_flowtask(task_id: str, *, origin: Optional[dict] = None) -> dict:
+async def delete_task_in_flowtask(task_id: str, *, origin: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """软删除任务（POST /api/delete_task）。"""
     tid = str(task_id or "").strip()
     if not tid:
@@ -215,10 +223,10 @@ async def delete_task_in_flowtask(task_id: str, *, origin: Optional[dict] = None
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            if not isinstance(data, dict):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
-            return data
+            raw: Any = response.json() or {}
+            if not isinstance(raw, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            return cast(Dict[str, Any], raw)
         except httpx.HTTPStatusError as e:
             detail = ""
             try:
@@ -240,9 +248,9 @@ async def move_task_to_project_in_flowtask(
     task_id: str,
     target_project_id: str,
     *,
-    global_position: Optional[dict] = None,
-    origin: Optional[dict] = None,
-) -> dict:
+    global_position: Optional[Dict[str, Any]] = None,
+    origin: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """跨项目移动任务子树（POST /api/move_task_to_project）。"""
     tid = str(task_id or "").strip()
     tpid = str(target_project_id or "").strip()
@@ -250,7 +258,7 @@ async def move_task_to_project_in_flowtask(
         raise ValueError("task_id 不能为空")
     if not tpid:
         raise ValueError("target_project_id 不能为空")
-    body: dict = {"task_id": tid, "target_project_id": tpid}
+    body: Dict[str, Any] = {"task_id": tid, "target_project_id": tpid}
     if isinstance(global_position, dict):
         body["global_position"] = global_position
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -262,10 +270,10 @@ async def move_task_to_project_in_flowtask(
                 timeout=15.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            if not isinstance(data, dict):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
-            return data
+            raw: Any = response.json() or {}
+            if not isinstance(raw, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            return cast(Dict[str, Any], raw)
         except httpx.HTTPStatusError as e:
             detail = ""
             try:
@@ -283,7 +291,7 @@ async def move_task_to_project_in_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def allocate_task_ids_from_flowtask(count: int = 1) -> list:
+async def allocate_task_ids_from_flowtask(count: int = 1) -> List[str]:
     """从 FlowTaskServer 预分配若干 UUID v4 任务 ID（GET /api/allocate_task_ids?count=N），1–50。"""
     n = int(count or 1)
     if n < 1:
@@ -298,18 +306,22 @@ async def allocate_task_ids_from_flowtask(count: int = 1) -> list:
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            ids = data.get("ids") if isinstance(data, dict) else None
+            raw: Any = response.json() or {}
+            ids: Any = None
+            if isinstance(raw, dict):
+                raw_dict = cast(Dict[str, Any], raw)
+                ids = raw_dict.get("ids")
             if not isinstance(ids, list):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
-            return [str(x) for x in ids if x]
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            ids_list = cast(List[Any], ids)
+            return [str(x) for x in ids_list if x]
         except httpx.HTTPError as e:
             logger.error(f"调用 FlowTaskServer allocate_task_ids 失败: {e}")
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 async def get_projects_from_flowtask(
     user_id: str, access_token: str, *, include_archived: bool = False
-):
+) -> List[Dict[str, Any]]:
     """
     从 FlowTaskServer 获取项目列表
     
@@ -344,7 +356,7 @@ async def get_projects_from_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def get_project_from_flowtask(project_id: str):
+async def get_project_from_flowtask(project_id: str) -> Dict[str, Any]:
     """
     从 FlowTaskServer 获取单个项目（GET /api/projects/{project_id}）。
     由 Flops 在验证用户归属后再调用；FlowTask 侧该接口本身不校验 access_token。
@@ -360,10 +372,10 @@ async def get_project_from_flowtask(project_id: str):
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
-            return data
+            raw: Any = response.json()
+            if not isinstance(raw, dict):
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            return cast(Dict[str, Any], raw)
         except httpx.HTTPStatusError as e:
             detail = ""
             try:
@@ -390,8 +402,8 @@ async def create_project_in_flowtask(
     project_id: str,
     name: str,
     description: str = "",
-    fields: Optional[dict] = None,
-):
+    fields: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
     在 FlowTaskServer 创建项目（POST /api/project upsert）。
 
@@ -420,10 +432,10 @@ async def create_project_in_flowtask(
         raise ValueError("项目名不能为空")
 
     # 以调用方的完整 body 为基底透传，再钉死 id/name/users（description 显式给了就以它为准）。
-    body = dict(fields) if isinstance(fields, dict) else {}
+    body: Dict[str, Any] = dict(fields) if isinstance(fields, dict) else {}
     body["id"] = str(project_id).strip()
     body["name"] = str(name).strip()
-    if description is not None and str(description).strip():
+    if description is not None and str(description).strip():  # pyright: ignore[reportUnnecessaryComparison] —— description 标注为 str，但本函数供 agent 工具层动态传参，运行期可能传入 None
         body["description"] = str(description).strip()
     else:
         body.setdefault("description", "")
@@ -438,10 +450,14 @@ async def create_project_in_flowtask(
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            project = data.get("project") if isinstance(data, dict) else None
+            raw: Any = response.json() or {}
+            project: Any = None
+            if isinstance(raw, dict):
+                raw_dict = cast(Dict[str, Any], raw)
+                project = raw_dict.get("project")
             if not isinstance(project, dict):
-                raise Exception(f"FlowTaskServer 返回格式异常: {data!r}")
+                raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
+            project = cast(Dict[str, Any], project)
             logger.info(
                 f"在 FlowTaskServer 创建项目成功: id={project.get('id')} name={project.get('name')}"
             )
@@ -463,7 +479,7 @@ async def create_project_in_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def update_project_in_flowtask(project_body: dict) -> dict:
+async def update_project_in_flowtask(project_body: Dict[str, Any]) -> Dict[str, Any]:
     """
     更新项目（POST /api/project upsert，整对象透传）。
 
@@ -473,7 +489,7 @@ async def update_project_in_flowtask(project_body: dict) -> dict:
     Returns:
         dict: FlowTaskServer 返回的 project（"project" 字段下的对象），无则返回原 body
     """
-    if not isinstance(project_body, dict):
+    if not isinstance(project_body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注为 Dict[str, Any]，但本函数供 agent 工具层动态传参，运行期可能违反标注
         raise ValueError("project_body 必须为对象")
     pid = str(project_body.get("id") or "").strip()
     if not pid:
@@ -487,10 +503,13 @@ async def update_project_in_flowtask(project_body: dict) -> dict:
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            project = data.get("project") if isinstance(data, dict) else None
+            raw: Any = response.json() or {}
+            project: Any = None
+            if isinstance(raw, dict):
+                raw_dict = cast(Dict[str, Any], raw)
+                project = raw_dict.get("project")
             if isinstance(project, dict):
-                return project
+                return cast(Dict[str, Any], project)
             return dict(project_body)
         except httpx.HTTPStatusError as e:
             detail = ""
@@ -509,7 +528,7 @@ async def update_project_in_flowtask(project_body: dict) -> dict:
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def delete_project_in_flowtask(project_id: str) -> dict:
+async def delete_project_in_flowtask(project_id: str) -> Dict[str, Any]:
     """删除项目及其关联任务（POST /api/delete_project）。"""
     pid = str(project_id or "").strip()
     if not pid:
@@ -522,8 +541,10 @@ async def delete_project_in_flowtask(project_id: str) -> dict:
                 timeout=10.0,
             )
             response.raise_for_status()
-            data = response.json() or {}
-            return data if isinstance(data, dict) else {"ok": True}
+            raw: Any = response.json() or {}
+            if isinstance(raw, dict):
+                return cast(Dict[str, Any], raw)
+            return {"ok": True}
         except httpx.HTTPStatusError as e:
             detail = ""
             try:

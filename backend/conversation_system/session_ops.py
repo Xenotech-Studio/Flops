@@ -18,24 +18,21 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 
 from fastapi import HTTPException
 
 from flops_agent.entities.query import Contributor, Query
 
 from tools.message_normalize import (
-    _append_conversation_attachment,
-    _continue_agent_strip_trailing_user_interrupt,
-    _extend_slice_include_following_is_meta_user,
-    _extract_text_from_message_content,
-    _format_flops_attachment_is_meta_content,
-    _format_flops_refs_is_meta_content,
-    _is_standalone_user_turn,
-    _maybe_enqueue_video_preview,
-    _touch_conversation_mentioned_device,
+    _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
+    _continue_agent_strip_trailing_user_interrupt,  # pyright: ignore[reportPrivateUsage]
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
+    _format_flops_attachment_is_meta_content,  # pyright: ignore[reportPrivateUsage]
+    _format_flops_refs_is_meta_content,  # pyright: ignore[reportPrivateUsage]
+    _maybe_enqueue_video_preview,  # pyright: ignore[reportPrivateUsage]
+    _touch_conversation_mentioned_device,  # pyright: ignore[reportPrivateUsage]
     replay_opened_tool_packages_from_messages,
 )
 
@@ -90,7 +87,7 @@ def maybe_convert_continue_to_regenerate(
 
 def apply_regenerate_edit(
     req: Any, *, session: Any, meta: Dict[str, Any], log: Any, log_prefix: Callable[[], str]
-) -> tuple:
+) -> Optional[int]:
     """编辑后重答：把客户端改写的 user 正文就地落到截断后的尾部（附件/引用/设备一并）。
 
     返回 ``unchanged_prefix_len``（被改 user 的下标，供落库快路径；非编辑路径
@@ -158,7 +155,7 @@ def prepare_continue(
     log: Any,
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
-) -> ContributionOutcome:
+) -> None:
     """CONTINUE：不新增消息 —— 校验尾部形态（400 守卫）+ meta-only patch。"""
     messages = meta.get("messages", [])
     active_device_id = req.active_device_id
@@ -210,7 +207,7 @@ def prepare_internal_resume(
     log: Any,
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
-) -> ContributionOutcome:
+) -> None:
     """RESUME_RUN（reload 恢复）：从库内现状续跑 step 循环（可续检查）。"""
     messages = meta.get("messages", [])
     # startup recovery sweep 内部触发：从 Redis 当前 messages 状态接着跑 step 循环。
@@ -243,7 +240,7 @@ def prepare_background_trigger(
     log: Any,
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
-) -> ContributionOutcome:
+) -> None:
     """BACKGROUND_TRIGGER（自主 run）：不写新用户消息，触发物是入口 drain 的 task_event。"""
     # executor 后台任务在 agent 空闲时自主起的 run：不写任何新用户消息。
     # 触发物是 chat-entry drain 出来的 task_event（盖 arrival='trigger'），
@@ -264,7 +261,7 @@ def prepare_resume_interaction(
     log: Any,
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
-) -> ContributionOutcome:
+) -> None:
     """RESUME_INTERACTION（挂起回应续跑）：末尾应是带未应答 tool_calls 的 assistant。"""
     messages = meta.get("messages", [])
     # 用户回应了挂起的敏感确认/提问：从 Redis 当前 messages 续跑。messages 末尾应是挂起本轮时
@@ -288,7 +285,7 @@ def append_user_message(
     log: Any,
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
-) -> ContributionOutcome:
+) -> Query:
     """新消息落历史：经 session.append（第一条用户发言由内核自动命名标题），
     附件/引用 isMeta 伴随、设备绑定、落库。返回内核 Query。"""
     messages = meta.get("messages", [])
@@ -296,7 +293,6 @@ def append_user_message(
     flops_attachment_meta = req.attachments
     flops_refs_meta = req.refs
     active_device_id = req.active_device_id
-    stream_initial_title: Optional[str] = None
     # 获取当前时间戳
     current_timestamp = datetime.now().isoformat()
 

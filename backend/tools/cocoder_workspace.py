@@ -26,11 +26,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import app_state
 from common.output_truncate import truncate_tool_output
-from llm_system.cowriter_layout import _root_layout_base, bucketize_cowriter_layout
+from llm_system.cowriter_layout import (
+    _root_layout_base,  # pyright: ignore[reportPrivateUsage]
+    bucketize_cowriter_layout,
+)
+from tools.registry import ToolContext
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +94,9 @@ def _parse_terminal(raw: str) -> Optional[Dict[str, str]]:
 
 def cocoder_workspace_state_from_bucket(bucket: Dict[str, Any]) -> Dict[str, Any]:
     """``cowriter_layout`` 分桶 → 工具返回结构。纯函数（无 IO），便于单测/离线自测。"""
-    cocoder = bucket.get("cocoder") if isinstance(bucket, dict) else None
-    active_mode = str((bucket or {}).get("active_mode") or "default").strip().lower()
-    if not isinstance(cocoder, dict) or not cocoder:
+    cocoder_raw = bucket.get("cocoder")
+    active_mode = str(bucket.get("active_mode") or "default").strip().lower()
+    if not isinstance(cocoder_raw, dict) or not cocoder_raw:
         return {
             "success": True,
             "open": False,
@@ -104,12 +108,14 @@ def cocoder_workspace_state_from_bucket(bucket: Dict[str, Any]) -> Dict[str, Any
             "safe_mode": False,
             "message": "本对话当前没有打开的 Cocoder 工作区（用户未在客户端右侧打开代码工作区，或已全部关闭）。",
         }
+    cocoder = cast(Dict[str, Any], cocoder_raw)
 
     def _strs(key: str) -> List[str]:
         raw = cocoder.get(key)
         if not isinstance(raw, list):
             return []
-        return [str(x).strip() for x in raw if str(x).strip()]
+        raw_list = cast(List[Any], raw)
+        return [str(x).strip() for x in raw_list if str(x).strip()]
 
     active_file = str(cocoder.get("active_file") or "").strip()
     preview_file = str(cocoder.get("preview_file") or "").strip()
@@ -187,11 +193,11 @@ async def cocoder_workspace_state_handler(
         return {"success": False, "error": "Redis 不可用，无法读取会话布局状态"}
     # 与布局的两个写者同一条 read 路径：只有根 key 才是「用户此刻真正开着哪些 tab」的真相。
     meta = _root_layout_base({}, uid, cid, r)
-    bucket = bucketize_cowriter_layout(meta.get("cowriter_layout") if isinstance(meta, dict) else None)
+    bucket = bucketize_cowriter_layout(meta.get("cowriter_layout"))
     return truncate_tool_output(cocoder_workspace_state_from_bucket(bucket))
 
 
-async def _u_cocoder_workspace_state(arguments, ctx) -> Dict[str, Any]:
+async def _u_cocoder_workspace_state(arguments: Dict[str, Any], ctx: "ToolContext") -> Dict[str, Any]:
     """统一签名 adapter：本工具无参数，user_id / conversation_id 全取自 ctx。"""
     _ = arguments
     return await cocoder_workspace_state_handler(
@@ -200,7 +206,7 @@ async def _u_cocoder_workspace_state(arguments, ctx) -> Dict[str, Any]:
     )
 
 
-TOOL_COCODER_WORKSPACE_STATE = {
+TOOL_COCODER_WORKSPACE_STATE: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "cocoder_workspace_state",
@@ -219,7 +225,10 @@ TOOL_COCODER_WORKSPACE_STATE = {
 }
 
 
-def register_cocoder_workspace_tools(register_tool, register_unified_handler) -> None:
+def register_cocoder_workspace_tools(
+    register_tool: Callable[[str, str, Dict[str, Any], Optional[Callable[..., Any]]], None],
+    register_unified_handler: Callable[[str, str, Callable[[Dict[str, Any], "ToolContext"], Any]], None],
+) -> None:
     """在 init_tool_registry 中调用：把 cocoder_workspace_state 注册到根包 /tools。
 
     根级常驻（对标 memory_recall / select_default_executor_for_current_session）：它回答的是

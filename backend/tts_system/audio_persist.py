@@ -18,7 +18,7 @@ import os
 import subprocess
 import time
 import uuid
-from typing import Optional
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ def _encrypt_blob(data: bytes, k_conv: bytes) -> Optional[bytes]:
         return None
 
 
-def _attach_with_retry(conv_id: str, run_id: str, audio_meta: dict) -> bool:
+def _attach_with_retry(conv_id: str, run_id: str, audio_meta: Dict[str, Any]) -> bool:
     """把 audio_meta 挂到本 run 的 assistant 消息；消息可能还没落库，重试几次。"""
     from database import hybrid_store
     for i in range(_ATTACH_ATTEMPTS):
@@ -121,7 +121,7 @@ async def persist_burst_audio(
     sample_rate: int,
     segments_so_far: list[str],
     k_conv: Optional[bytes] = None,
-) -> Optional[dict]:
+) -> Optional[Dict[str, Any]]:
     """编码→(加密)→上传→落库一段 burst 音频。返回本 run 至今的 audio 元数据 dict（成功）或 None。
     全程 to_thread，绝不阻塞事件循环。返回的 dict 供 audio_broker 通过 WS 推 audio_saved 帧给前端。
 

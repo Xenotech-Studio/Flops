@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +23,12 @@ from tools.executor_routing import (
     _resolve_executor_id,
 )
 
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
+
 # ── late-bound server dep（由 server.py 启动时注入）──
 # 只剩 redis 客户端一个；执行端相关依赖已全部经 executor_routing 直接 import。
-redis_client_user = None
+redis_client_user: "Optional[SyncRedisLike]" = None
 
 
 def _get_workspace_root_for_local_tool_session(
@@ -49,7 +52,7 @@ def _get_workspace_root_for_local_tool_session(
     resolved: Optional[Dict[str, Any]] = None
     if req:
         resolved = _resolve_executor_id(user_id, req)
-        if not isinstance(resolved, dict) or not resolved.get("ok"):
+        if not resolved.get("ok"):
             return ""
     bound_id = _bound_executor_id_from_conversation(conv_data)
     active = ""
@@ -67,11 +70,12 @@ def _get_workspace_root_for_local_tool_session(
     if not redis_client_user.exists(ekey):
         return ""
     try:
-        raw = json.loads(redis_client_user.get(ekey))
+        raw_val = json.loads(redis_client_user.get(ekey))
     except Exception:
-        raw = {}
-    if not isinstance(raw, dict):
+        raw_val = {}
+    if not isinstance(raw_val, dict):
         return ""
+    raw = cast(Dict[str, Any], raw_val)
     return str(raw.get("workspace_root") or "").strip()
 
 __all__ = ["_get_workspace_root_for_local_tool_session"]

@@ -36,7 +36,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any, Callable
+import sqlite3
+from typing import Any, Callable, Dict, List, Optional, cast
 
 import app_state
 from database import compaction_data, conversation_data, message_data, token_data, user_data
@@ -119,7 +120,7 @@ def get_conversation(conv_id: str) -> dict[str, Any] | None:
     """Cache-aside read of a single conversation row. Returns the canonical
     dict shape produced by ``conversation_data._row_to_dict`` (includes
     ``meta`` sub-dict)."""
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
     r = _redis()
 
@@ -131,7 +132,7 @@ def get_conversation(conv_id: str) -> dict[str, Any] | None:
             raw = None
         cached = _loads(raw)
         if isinstance(cached, dict):
-            return cached
+            return cast(Dict[str, Any], cached)
 
     conv = conversation_data.get_conversation(conv_id)
     if conv is None:
@@ -173,7 +174,7 @@ def delete_conversation(conv_id: str) -> bool:
 
     Returns True iff the SQLite row existed and was removed.
     """
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return False
 
     conv = conversation_data.get_conversation(conv_id)
@@ -253,9 +254,9 @@ def list_all_conversations(page: int = 1, page_size: int = 50) -> list[dict[str,
 # ===========================================================================
 
 def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
-    if not isinstance(msg_id, str) or not msg_id:
+    if not isinstance(msg_id, str) or not msg_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
     r = _redis()
 
@@ -267,7 +268,7 @@ def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
             raw = None
         cached = _loads(raw)
         if isinstance(cached, dict):
-            return cached
+            return cast(Dict[str, Any], cached)
 
     msg = message_data.get_message(conv_id, msg_id)
     if msg is None:
@@ -290,7 +291,7 @@ def attach_message_audio(conv_id: str, run_id: str, audio_meta: dict[str, Any]) 
     if found is None:
         return False
     msg_id, meta = found
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         meta = {}
     meta["audio"] = audio_meta
     ok = message_data.update_message_metadata(conv_id, msg_id, meta)
@@ -333,7 +334,7 @@ def save_message(msg: dict[str, Any]) -> None:
 # 在每次 chat 读后，用同一批已 fetch 的行，额外按「从 max-seq 叶子沿 parent_msg_id 回溯」
 # 重建活跃路径，断言它 == 现行 ORDER BY msg_index 序。不一致只**记日志**，绝不改返回值/抛错。
 # 目的：在 Phase 3 把读切到树之前，用线上真实流量证明 tree≡linear。默认开，可 env 关。
-_TREE_SHADOW_MISMATCH_LOGGED = 0
+_tree_shadow_mismatch_logged: int = 0
 _TREE_SHADOW_MISMATCH_CAP = 1000
 
 
@@ -343,7 +344,7 @@ def _tree_shadow_enabled() -> bool:
     )
 
 
-def _tree_order_ids(rows: list) -> list[str] | None:
+def _tree_order_ids(rows: List[sqlite3.Row]) -> list[str] | None:
     """从 max-seq 叶子沿 parent_msg_id 回溯重建活跃路径 id 序。断链/损坏 → None。"""
     if not rows:
         return []
@@ -376,15 +377,15 @@ def _tree_order_ids(rows: list) -> list[str] | None:
     return chain
 
 
-def _tree_shadow_validate(conv_id: str, rows: list, linear_ids: list[str]) -> None:
-    global _TREE_SHADOW_MISMATCH_LOGGED
+def _tree_shadow_validate(conv_id: str, rows: List[sqlite3.Row], linear_ids: list[str]) -> None:
+    global _tree_shadow_mismatch_logged
     try:
         tree_ids = _tree_order_ids(rows)
         if tree_ids == linear_ids:
             return
-        if _TREE_SHADOW_MISMATCH_LOGGED >= _TREE_SHADOW_MISMATCH_CAP:
+        if _tree_shadow_mismatch_logged >= _TREE_SHADOW_MISMATCH_CAP:
             return
-        _TREE_SHADOW_MISMATCH_LOGGED += 1
+        _tree_shadow_mismatch_logged += 1
         first_diff = next(
             (i for i, (a, b) in enumerate(zip(tree_ids or [], linear_ids)) if a != b),
             min(len(tree_ids) if tree_ids is not None else 0, len(linear_ids)),
@@ -405,7 +406,7 @@ def get_conv_messages(conv_id: str) -> list[dict[str, Any]]:
     consulted here because reconstructing 100+ messages via N round-trips
     is slower than a single indexed SQLite scan.
     """
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return []
     rows = get_conn().execute(
         """
@@ -417,7 +418,7 @@ def get_conv_messages(conv_id: str) -> list[dict[str, Any]]:
     ).fetchall()
     if rows and _tree_shadow_enabled():
         _tree_shadow_validate(conv_id, rows, [r["msg_id"] for r in rows])
-    return [message_data._row_to_dict(r) for r in rows]
+    return [message_data._row_to_dict(r) for r in rows]  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 
 def list_all_messages(page: int = 1, page_size: int = 50) -> list[dict[str, Any]]:
@@ -429,9 +430,9 @@ def list_all_messages(page: int = 1, page_size: int = 50) -> list[dict[str, Any]
 # ===========================================================================
 
 def get_compaction(conv_id: str, comp_id: str) -> dict[str, Any] | None:
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
-    if not isinstance(comp_id, str) or not comp_id:
+    if not isinstance(comp_id, str) or not comp_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
     r = _redis()
 
@@ -443,7 +444,7 @@ def get_compaction(conv_id: str, comp_id: str) -> dict[str, Any] | None:
             raw = None
         cached = _loads(raw)
         if isinstance(cached, dict):
-            return cached
+            return cast(Dict[str, Any], cached)
 
     comp = compaction_data.get_compaction(conv_id, comp_id)
     if comp is None:
@@ -509,7 +510,7 @@ def _flatten_conv_meta(conv: dict[str, Any]) -> dict[str, Any]:
     out = dict(conv)
     extras = out.pop("meta", None)
     if isinstance(extras, dict):
-        for k, v in extras.items():
+        for k, v in cast(Dict[str, Any], extras).items():
             out.setdefault(k, v)
     if "created_at" in out:
         out["created_at"] = _float_to_iso(out["created_at"])
@@ -518,7 +519,9 @@ def _flatten_conv_meta(conv: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v is not None}
 
 
-def _apply_encryption_view(msg: dict[str, Any], *, encrypted: bool, kconv) -> dict[str, Any]:
+def _apply_encryption_view(
+    msg: dict[str, Any], *, encrypted: bool, kconv: Optional[bytes]
+) -> dict[str, Any]:
     """Replicate the read-side encryption handling from
     ``conversation_system.store._assemble_from_child_keys`` so the merged
     output is bit-for-bit compatible.
@@ -543,11 +546,11 @@ def _apply_encryption_view(msg: dict[str, Any], *, encrypted: bool, kconv) -> di
         # （2026-07-23 已修）。文案中性不预设成因。直喂 LLM 会触发
         # "Invalid assistant message: content or tool_calls must be set" 400。
         # 与 conversation_system/store.py 保持同款修复。
-        if isinstance(decrypted, dict) and decrypted.get("role") == "assistant":
+        if isinstance(decrypted, dict) and decrypted.get("role") == "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
             _c = decrypted.get("content")
             _tc = decrypted.get("tool_calls")
             _has_content = isinstance(_c, str) and _c.strip() != ""
-            _has_tc = isinstance(_tc, list) and len(_tc) > 0
+            _has_tc = isinstance(_tc, list) and len(cast(List[Any], _tc)) > 0
             if not _has_content and not _has_tc:
                 # 有思考没正文 ≠ 数据损坏（同 conversation_system/store.py 的分流）
                 _r = decrypted.get("reasoning_content")
@@ -585,7 +588,7 @@ def load_merged_conversation(
     If ``user_id`` is provided and doesn't match the conv's owner, returns
     None — matches the legacy keyspace's implicit per-user partitioning.
     """
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
 
     conv = get_conversation(conv_id)
@@ -645,7 +648,7 @@ def load_conversation_meta(
     ``app_state.redis_client_user`` internally via the cache-aside helpers.
     Owner mismatch → None, matching the legacy per-user keyspace partitioning.
     """
-    if not isinstance(conv_id, str) or not conv_id:
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
 
     # 临时埋点（仅 /meta 端点会传 perf；其它 caller perf=None 全程 no-op）：
@@ -684,7 +687,7 @@ def load_conversation_meta(
 def get_user(user_id: str) -> dict[str, Any] | None:
     """SQLite-direct read of a user row. Returns Redis-blob-compatible
     dict shape (camelCase ``avatarUrl``, etc.)."""
-    if not isinstance(user_id, str) or not user_id:
+    if not isinstance(user_id, str) or not user_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
     return user_data.get_user(user_id)
 
@@ -699,14 +702,14 @@ def count_users() -> int:
 
 def get_token(token: str) -> dict[str, Any] | None:
     """SQLite-direct read of an access_token row."""
-    if not isinstance(token, str) or not token:
+    if not isinstance(token, str) or not token:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
     return token_data.get_token(token)
 
 
 def list_user_tokens(user_id: str) -> list[dict[str, Any]]:
     """All tokens for one user (newest-first), SQLite-direct."""
-    if not isinstance(user_id, str) or not user_id:
+    if not isinstance(user_id, str) or not user_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return []
     return token_data.list_user_tokens(user_id)
 
@@ -716,7 +719,7 @@ def list_all_tokens(page: int = 1, page_size: int = 100) -> list[dict[str, Any]]
 
 
 def count_user_tokens(user_id: str) -> int:
-    if not isinstance(user_id, str) or not user_id:
+    if not isinstance(user_id, str) or not user_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return 0
     return token_data.count_user_tokens(user_id)
 
@@ -738,7 +741,7 @@ def save_user(user: dict[str, Any]) -> None:
 
 def delete_user(user_id: str) -> bool:
     """SQLite-direct DELETE。返回 True iff 实际删了行。"""
-    if not isinstance(user_id, str) or not user_id:
+    if not isinstance(user_id, str) or not user_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return False
     return user_data.delete_user(user_id)
 
@@ -750,6 +753,6 @@ def save_token(token_row: dict[str, Any]) -> None:
 
 def delete_token(token: str) -> bool:
     """SQLite-direct DELETE。返回 True iff 实际删了行。"""
-    if not isinstance(token, str) or not token:
+    if not isinstance(token, str) or not token:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return False
     return token_data.delete_token(token)

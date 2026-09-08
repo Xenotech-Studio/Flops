@@ -132,7 +132,7 @@ python3 scripts/check_doc_refs.py         # 校验：目标存在、片段唯一
 python3 scripts/check_doc_refs.py --fix   # 代码改了行号漂了：按片段重算并回写
 ```
 
-pre-commit 钩子每次提交都跑校验，GitHub Actions（`.github/workflows/repo-checks.yml`）每次 push 也跑，两边共用这一份脚本。
+pre-commit 钩子每次提交都跑校验，GitHub Actions（`.github/workflows/doc-refs.yml`）每次 push 也跑，两边共用这一份脚本。
 
 ### 覆写标注
 
@@ -143,4 +143,4 @@ python3 scripts/check_overrides.py         # 校验
 python3 scripts/check_overrides.py --fix   # 给缺标的方法补 @override 并补 import
 ```
 
-同样进 pre-commit 与 `repo-checks.yml`。内核自身的 pyright 门槛也开了 `reportImplicitOverride`。
+同样进 pre-commit 与 `overrides.yml`。内核自身的 pyright 门槛也开了 `reportImplicitOverride`。

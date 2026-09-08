@@ -17,7 +17,7 @@ import base64
 import hashlib
 import json
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, cast
 
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ def patch_attachment_preview(
     url = (attachment_url or "").strip()
     if not url:
         return False
-    for attempt in range(max(1, int(max_retries))):
+    for _attempt in range(max(1, int(max_retries))):
         with r.pipeline() as pipe:
             try:
                 pipe.watch(conv_key)
@@ -81,9 +81,12 @@ def patch_attachment_preview(
                     pipe.unwatch()
                     return False
                 found = False
-                for it in items:
-                    if isinstance(it, dict) and str(it.get("url") or "").strip() == url:
-                        it["preview"] = dict(preview_patch)
+                for it in cast(List[Any], items):
+                    if not isinstance(it, dict):
+                        continue
+                    it_dict = cast(Dict[str, Any], it)
+                    if str(it_dict.get("url") or "").strip() == url:
+                        it_dict["preview"] = dict(preview_patch)
                         found = True
                         break
                 if not found:
@@ -132,7 +135,7 @@ def read_url_preview_sidecar(r: Any, url: str) -> Optional[Dict[str, Any]]:
         data = json.loads(payload)
     except json.JSONDecodeError:
         return None
-    return data if isinstance(data, dict) else None
+    return cast(Dict[str, Any], data) if isinstance(data, dict) else None
 
 
 def read_preview_state(r: Any, conv_key: str, attachment_url: str) -> Optional[Dict[str, Any]]:
@@ -151,8 +154,11 @@ def read_preview_state(r: Any, conv_key: str, attachment_url: str) -> Optional[D
     items = meta.get("attachments")
     if not isinstance(items, list):
         return None
-    for it in items:
-        if isinstance(it, dict) and str(it.get("url") or "").strip() == url:
-            pv = it.get("preview")
-            return dict(pv) if isinstance(pv, dict) else {}
+    for it in cast(List[Any], items):
+        if not isinstance(it, dict):
+            continue
+        it_dict = cast(Dict[str, Any], it)
+        if str(it_dict.get("url") or "").strip() == url:
+            pv = it_dict.get("preview")
+            return dict(cast(Dict[str, Any], pv)) if isinstance(pv, dict) else {}
     return None

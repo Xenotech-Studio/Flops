@@ -53,7 +53,7 @@ import json
 import logging
 import secrets
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, cast
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ def _conv_ids_of(rec: Dict[str, Any]) -> List[str]:
     owner = _s(rec.get("owner_conversation_id"))
     if owner:
         out.append(owner)
-    for c in rec.get("shared_with") or []:
+    for c in cast("list[Any]", rec.get("shared_with") or []):
         cid = _s(c)
         if cid and cid not in out:
             out.append(cid)
@@ -123,7 +123,7 @@ def normalize_record(raw: Dict[str, Any], *, executor_id: str) -> Optional[Dict[
     ``window_id`` 必须已由执行端命名空间化（``{executor_id}:{win-N}``）；这里再兜一层，
     没有前缀的补上，避免不同机器的 ``win-1`` 互相覆盖。
     """
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— raw 是执行端上报的原始条目（JSON 解码后形状未经校验），保留防御性校验
         return None
     wid = _s(raw.get("window_id"))
     owner = _s(raw.get("owner_conversation_id"))
@@ -132,8 +132,8 @@ def normalize_record(raw: Dict[str, Any], *, executor_id: str) -> Optional[Dict[
     eid = _s(raw.get("executor_id")) or _s(executor_id)
     if eid and not wid.startswith(f"{eid}:"):
         wid = f"{eid}:{wid}"
-    shared = []
-    for c in raw.get("shared_with") or []:
+    shared: List[str] = []
+    for c in cast("list[Any]", raw.get("shared_with") or []):
         cid = _s(c)
         if cid and cid != owner and cid not in shared:
             shared.append(cid)
@@ -163,7 +163,7 @@ def _opt_int(v: Any) -> Optional[int]:
         return None
 
 
-def _load_record(redis_client, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
+def _load_record(redis_client: Any, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
     try:
         raw = redis_client.get(_win_key(user_id, window_id))
     except Exception:  # noqa: BLE001
@@ -172,13 +172,15 @@ def _load_record(redis_client, user_id: str, window_id: str) -> Optional[Dict[st
         return None
     try:
         rec = json.loads(raw)
-        return rec if isinstance(rec, dict) else None
     except Exception:  # noqa: BLE001
         return None
+    if not isinstance(rec, dict):
+        return None
+    return cast("Dict[str, Any]", rec)
 
 
 def upsert_windows(
-    redis_client,
+    redis_client: Any,
     user_id: str,
     executor_id: str,
     records: Iterable[Dict[str, Any]],
@@ -198,7 +200,7 @@ def upsert_windows(
             continue
         wid = rec["window_id"]
         old = _load_record(redis_client, user_id, wid)
-        old_convs = set(_conv_ids_of(old)) if old else set()
+        old_convs: set[str] = set(_conv_ids_of(old)) if old else set()
         new_convs = set(_conv_ids_of(rec))
         if old:
             # **created_at 一经写入即不可变**。执行端上报的是「这个 WebContentsView 什么时候建的」，
@@ -231,7 +233,7 @@ def upsert_windows(
 
 
 def open_window(
-    redis_client,
+    redis_client: Any,
     user_id: str,
     executor_id: str,
     conversation_id: str,
@@ -260,7 +262,7 @@ def open_window(
     except Exception:  # noqa: BLE001
         return None
     now = int(time.time() * 1000)
-    rec = {
+    rec: Dict[str, Any] = {
         "window_id": f"{eid}:win-{secrets.token_hex(8)}",
         "executor_id": eid,
         "owner_conversation_id": cid,
@@ -279,7 +281,7 @@ def open_window(
 
 
 def close_window(
-    redis_client,
+    redis_client: Any,
     user_id: str,
     conversation_id: str,
     window_id: str,
@@ -324,7 +326,7 @@ def close_window(
 
 
 def _detach_window_from_conv(
-    redis_client,
+    redis_client: Any,
     user_id: str,
     conversation_id: str,
     window_id: str,
@@ -348,7 +350,7 @@ def _detach_window_from_conv(
         rec["owner_conversation_id"] = others[0]
         rec["shared_with"] = list(others[1:])
     else:
-        rec["shared_with"] = [c for c in (rec.get("shared_with") or []) if _s(c) != cid]
+        rec["shared_with"] = [c for c in cast("list[Any]", rec.get("shared_with") or []) if _s(c) != cid]
     pipe = redis_client.pipeline()
     pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
     pipe.srem(_conv_key(user_id, cid), wid)
@@ -356,7 +358,7 @@ def _detach_window_from_conv(
     return "unshared"
 
 
-def remove_windows(redis_client, user_id: str, window_ids: Iterable[str]) -> int:
+def remove_windows(redis_client: Any, user_id: str, window_ids: Iterable[str]) -> int:
     """删除窗口记录并从所有索引里摘除（窗口关闭 / 执行端对账）。"""
     if not redis_client or not _s(user_id):
         return 0
@@ -381,7 +383,7 @@ def remove_windows(redis_client, user_id: str, window_ids: Iterable[str]) -> int
     return n
 
 
-def list_conversation_windows(redis_client, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+def list_conversation_windows(redis_client: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
     """对话 → 窗口。返回按「用户排序 → 创建时间 → id」升序的记录列表；悬挂索引顺手清理。
 
     排序口径与前端标签条一致（见 CobrowserPane 的 allTabs）：排过序的按 sort_key 走，
@@ -392,7 +394,7 @@ def list_conversation_windows(redis_client, user_id: str, conversation_id: str) 
         return []
     ckey = _conv_key(user_id, conversation_id)
     try:
-        wids = [_s(w) for w in (redis_client.smembers(ckey) or [])]
+        wids = [_s(w) for w in cast("set[Any]", redis_client.smembers(ckey) or [])]
     except Exception:  # noqa: BLE001
         return []
     wids = [w for w in wids if w][:MAX_WINDOWS_PER_CONV]
@@ -414,7 +416,7 @@ def list_conversation_windows(redis_client, user_id: str, conversation_id: str) 
     return out
 
 
-def list_executor_window_ids(redis_client, user_id: str, executor_id: str) -> List[str]:
+def list_executor_window_ids(redis_client: Any, user_id: str, executor_id: str) -> List[str]:
     """执行端 → 它名下窗口 id 的全集（**跨对话**）。执行端 60s 实体对账拉的就是这一份。
 
     与 :func:`list_conversation_windows` 的区别不只是索引不同：那个按对话查、要返回完整记录供
@@ -430,7 +432,7 @@ def list_executor_window_ids(redis_client, user_id: str, executor_id: str) -> Li
         return []
     ekey = _exec_key(user_id, eid)
     try:
-        wids = [_s(w) for w in (redis_client.smembers(ekey) or [])]
+        wids = [_s(w) for w in cast("set[Any]", redis_client.smembers(ekey) or [])]
     except Exception:  # noqa: BLE001
         return []
     out: List[str] = []
@@ -460,7 +462,7 @@ def _order_key(rec: Dict[str, Any]):
 
 
 def reorder_windows(
-    redis_client,
+    redis_client: Any,
     user_id: str,
     conversation_id: str,
     order: Iterable[str],
@@ -481,7 +483,7 @@ def reorder_windows(
     if not redis_client or not _s(user_id) or not _s(conversation_id):
         return 0
     try:
-        member = {_s(w) for w in (redis_client.smembers(_conv_key(user_id, conversation_id)) or [])}
+        member = {_s(w) for w in cast("set[Any]", redis_client.smembers(_conv_key(user_id, conversation_id)) or [])}
     except Exception:  # noqa: BLE001
         return 0
     member.discard("")
@@ -511,21 +513,21 @@ def reorder_windows(
     return n
 
 
-def get_window(redis_client, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
+def get_window(redis_client: Any, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
     """窗口 → 对话（反查）：返回记录本身，含 owner_conversation_id / shared_with。"""
     if not redis_client or not _s(user_id) or not _s(window_id):
         return None
     return _load_record(redis_client, user_id, _s(window_id))
 
 
-def clear_conversation(redis_client, user_id: str, conversation_id: str) -> int:
+def clear_conversation(redis_client: Any, user_id: str, conversation_id: str) -> int:
     """对话永久删除：把**只属于该对话**的窗口记录删掉；被其它对话共享的只摘引用。"""
     if not redis_client or not _s(user_id) or not _s(conversation_id):
         return 0
     cid = _s(conversation_id)
     ckey = _conv_key(user_id, cid)
     try:
-        wids = [_s(w) for w in (redis_client.smembers(ckey) or []) if _s(w)]
+        wids = [_s(w) for w in cast("set[Any]", redis_client.smembers(ckey) or []) if _s(w)]
     except Exception:  # noqa: BLE001
         return 0
     n = 0
@@ -547,7 +549,7 @@ def clear_conversation(redis_client, user_id: str, conversation_id: str) -> int:
 
 
 def replace_executor_windows(
-    redis_client,
+    redis_client: Any,
     user_id: str,
     executor_id: str,
     records: Iterable[Dict[str, Any]],
@@ -563,7 +565,7 @@ def replace_executor_windows(
     normalized = [r for r in (normalize_record(x, executor_id=eid) for x in (records or [])) if r]
     alive = {r["window_id"] for r in normalized}
     try:
-        known = {_s(w) for w in (redis_client.smembers(_exec_key(user_id, eid)) or []) if _s(w)}
+        known: set[str] = {_s(w) for w in cast("set[Any]", redis_client.smembers(_exec_key(user_id, eid)) or []) if _s(w)}
     except Exception:  # noqa: BLE001
         known = set()
     upserted = upsert_windows(redis_client, user_id, eid, normalized)

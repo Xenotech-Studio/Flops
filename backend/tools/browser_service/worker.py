@@ -17,7 +17,7 @@ import asyncio
 import base64
 import sys
 import traceback
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Dict, List, cast
 
 from . import protocol as P
 
@@ -204,9 +204,11 @@ class _BrowserHub:
         def _merge(items: Any) -> None:
             if not isinstance(items, list):
                 return
+            items = cast(List[Any], items)
             for r in items:
                 if not isinstance(r, dict):
                     continue
+                r = cast(Dict[str, Any], r)
                 key = ""
                 for k in dedupe_keys:
                     v = str(r.get(k) or "").strip()
@@ -339,7 +341,7 @@ class _BrowserHub:
 
 async def _preview_jpeg(page: Any, quality: int) -> str | None:
     try:
-        vp = page.viewport_size or {}
+        vp = cast(Dict[str, Any], page.viewport_size or {})
         w = max(320, min(int(vp.get("width") or 1280), 2560))
         h = max(200, min(int(vp.get("height") or 720), 1600))
         raw = await page.screenshot(type="jpeg", quality=quality,
@@ -384,7 +386,7 @@ async def _serve_async(socket_path: str) -> None:
             await send({"type": P.RESP_ERROR, "req_id": req_id,
                         "error": f"{e}", "trace": traceback.format_exc()})
 
-    tasks: set[asyncio.Task] = set()
+    tasks: set[asyncio.Task[Any]] = set()
     try:
         while True:
             msg = await P.read_frame(reader)

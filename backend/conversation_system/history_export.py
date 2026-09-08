@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, cast
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from common.visual_widget_wire import strip_show_visual_widget_code
@@ -18,9 +18,10 @@ def strip_read_pages_display_only_for_llm(input_obj: Any) -> Any:
     if input_obj is None:
         return None
     if isinstance(input_obj, list):
-        return [strip_read_pages_display_only_for_llm(x) for x in input_obj]
+        return [strip_read_pages_display_only_for_llm(x) for x in cast(List[Any], input_obj)]
     if isinstance(input_obj, dict):
-        out = {}
+        input_obj = cast(Dict[str, Any], input_obj)
+        out: Dict[str, Any] = {}
         for k, v in input_obj.items():
             if k == "page_preview_data_url":
                 continue
@@ -29,7 +30,7 @@ def strip_read_pages_display_only_for_llm(input_obj: Any) -> Any:
     return input_obj
 
 
-def _strip_to_llm_wire_message(m: dict) -> dict:
+def _strip_to_llm_wire_message(m: Dict[str, Any]) -> Dict[str, Any]:
     """仅保留 OpenAI/LiteLLM 线路可识别的字段。"""
     out: Dict[str, Any] = {}
     for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
@@ -43,7 +44,7 @@ def _strip_to_llm_wire_message(m: dict) -> dict:
 
 
 def build_llm_messages_with_read_pages_stripped(
-    messages: Optional[List[Union[dict, Any]]],
+    messages: Optional[List[Any]],
 ) -> List[Any]:
     """
     在 build_llm_messages_with_context_projection 产出的消息列表上，
@@ -56,17 +57,20 @@ def build_llm_messages_with_read_pages_stripped(
     for m in messages or []:
         if not isinstance(m, dict):
             continue
+        m = cast(Dict[str, Any], m)
         if m.get("role") != "assistant":
             continue
         tcs = m.get("tool_calls")
         if not isinstance(tcs, list):
             continue
+        tcs = cast(List[Any], tcs)
         for tc in tcs:
             if not isinstance(tc, dict):
                 continue
+            tc = cast(Dict[str, Any], tc)
             tc_id = tc.get("id") or tc.get("tool_call_id")
             fn = tc.get("function")
-            fn_name = fn.get("name") if isinstance(fn, dict) else None
+            fn_name = cast(Dict[str, Any], fn).get("name") if isinstance(fn, dict) else None
             if tc_id and fn_name:
                 id_to_tool_name[str(tc_id)] = str(fn_name)
 
@@ -75,6 +79,7 @@ def build_llm_messages_with_read_pages_stripped(
         if not isinstance(m, dict):
             out.append(m)
             continue
+        m = cast(Dict[str, Any], m)
         if m.get("role") != "tool":
             out.append(_strip_to_llm_wire_message(m))
             continue
@@ -100,7 +105,7 @@ def build_llm_messages_with_read_pages_stripped(
             try:
                 parsed = json.loads(raw_content)
                 if isinstance(parsed, dict) and "results_by_query" in parsed:
-                    parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
+                    parsed = {k: v for k, v in cast(Dict[str, Any], parsed).items() if k != "results_by_query"}
                 mm = _strip_to_llm_wire_message(dict(m))
                 mm["content"] = json.dumps(parsed, ensure_ascii=False)
                 out.append(mm)
@@ -142,10 +147,12 @@ def _reorder_single_tool_call_name_first(tc: Any) -> Any:
     """
     if not isinstance(tc, dict):
         return tc
+    tc = cast(Dict[str, Any], tc)
     fn = tc.get("function")
     tool_name = ""
     fn_out: Optional[Dict[str, Any]] = None
     if isinstance(fn, dict):
+        fn = cast(Dict[str, Any], fn)
         tool_name = str(fn.get("name") or "")
         fn_out = {}
         if "name" in fn:
@@ -178,11 +185,12 @@ def tool_calls_name_first_in_messages(messages: Optional[List[Any]]) -> List[Any
         if not isinstance(m, dict):
             result.append(m)
             continue
+        m = cast(Dict[str, Any], m)
         tcs = m.get("tool_calls")
         if not isinstance(tcs, list) or not tcs:
             result.append(m)
             continue
-        new_m = {**m, "tool_calls": [_reorder_single_tool_call_name_first(x) for x in tcs]}
+        new_m: Dict[str, Any] = {**m, "tool_calls": [_reorder_single_tool_call_name_first(x) for x in cast(List[Any], tcs)]}
         result.append(new_m)
     return result
 

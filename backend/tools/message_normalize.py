@@ -11,30 +11,31 @@ Server-local deps are late-bound (injected by server.py at startup):
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
 
 # ── late-bound server globals (set by server.py startup wiring) ──
-_enqueue_video_preview_job = None
-_send_run_tool_and_wait_stream = None
+_enqueue_video_preview_job: Any = None
+_send_run_tool_and_wait_stream: Any = None
 
 
-def _extract_text_from_message_content(content):
+def _extract_text_from_message_content(content: Any) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被多个 conversation_system 模块及 tools/title_agent.py、tools/sensitive_review.py、server.py 引用
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = []
+        content = cast(List[Any], content)
+        parts: List[str] = []
         for item in content:
             if isinstance(item, dict):
+                item = cast(Dict[str, Any], item)
                 txt = item.get("text")
                 if isinstance(txt, str) and txt.strip():
                     parts.append(txt.strip())
@@ -44,14 +45,14 @@ def _extract_text_from_message_content(content):
     return str(content or "")
 
 
-def _chat_multimodal_max_images() -> int:
+def _chat_multimodal_max_images() -> int:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
     try:
         return max(1, int((os.getenv("FLOPS_CHAT_MULTIMODAL_MAX_IMAGES") or "8").strip() or "8"))
     except (TypeError, ValueError):
         return 8
 
 
-def _normalize_client_chat_message(raw: Any) -> Any:
+def _normalize_client_chat_message(raw: Any) -> Any:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
     """
     chat_v2 /chat 的 message 字段：兼容纯字符串，或 OpenAI 多模态 content 数组    （text + image_url，图片一般为 COS 等 HTTPS URL）。
     """
@@ -60,10 +61,12 @@ def _normalize_client_chat_message(raw: Any) -> Any:
     if isinstance(raw, str):
         return raw.strip()
     if isinstance(raw, list):
+        raw = cast(List[Any], raw)
         out: List[Dict[str, Any]] = []
         for item in raw:
             if not isinstance(item, dict):
                 continue
+            item = cast(Dict[str, Any], item)
             t = item.get("type")
             if t == "text":
                 txt = item.get("text")
@@ -75,6 +78,7 @@ def _normalize_client_chat_message(raw: Any) -> Any:
                 if isinstance(iu, str) and iu.strip():
                     url = iu.strip()
                 elif isinstance(iu, dict):
+                    iu = cast(Dict[str, Any], iu)
                     u = iu.get("url")
                     if isinstance(u, str) and u.strip():
                         url = u.strip()
@@ -87,14 +91,16 @@ def _normalize_client_chat_message(raw: Any) -> Any:
 FLOPS_ATTACHMENT_PART_TYPE = "flops_attachment"
 
 
-def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]]:
+def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
     """解析客户端 message 中的 flops_attachment（非图片 COS 附件），供写入 metadata 与 isMeta。"""
     out: List[Dict[str, Any]] = []
     if not isinstance(raw, list):
         return out
+    raw = cast(List[Any], raw)
     for item in raw:
         if not isinstance(item, dict):
             continue
+        item = cast(Dict[str, Any], item)
         if item.get("type") != FLOPS_ATTACHMENT_PART_TYPE:
             continue
         url = str(item.get("url") or "").strip()
@@ -140,7 +146,7 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
     return "\n".join(lines)
 
 
-def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict[str, Any]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / server.py 引用
     """把 agent 本轮工具取到的图片打包成一条 isMeta user,携带 image_url part。
 
     来源不止 local_read_file(还有 local_browser_screenshot 截图、fetch_url 抓网上的图),
@@ -179,6 +185,7 @@ def _extract_agent_vision_attachment_from_local_read_file_result(
     """识别单个图片形态结果。仅当 kind=='image' 且 url 非空时返回归一化字段,否则 None。"""
     if not isinstance(result, dict):
         return None
+    result = cast(Dict[str, Any], result)
     if result.get("kind") != "image":
         return None
     url = str(result.get("url") or "").strip()
@@ -198,7 +205,7 @@ def _extract_agent_vision_attachment_from_local_read_file_result(
     }
 
 
-def _extract_agent_vision_attachments_from_tool_result(result: Any) -> List[Dict[str, Any]]:
+def _extract_agent_vision_attachments_from_tool_result(result: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py 引用
     """从工具结果里收集所有图片形态条目,供 agent 视觉注入。
 
     两种形态:结果本身就是图片(local_read_file / local_browser_screenshot / 单条 fetch_url),
@@ -208,9 +215,11 @@ def _extract_agent_vision_attachments_from_tool_result(result: Any) -> List[Dict
         return [one]
     if not isinstance(result, dict):
         return []
+    result = cast(Dict[str, Any], result)
     rows = result.get("results")
     if not isinstance(rows, dict):
         return []
+    rows = cast(Dict[str, Any], rows)
     out: List[Dict[str, Any]] = []
     for row in rows.values():
         item = _extract_agent_vision_attachment_from_local_read_file_result(row)
@@ -219,7 +228,7 @@ def _extract_agent_vision_attachments_from_tool_result(result: Any) -> List[Dict
     return out
 
 
-def _touch_conversation_mentioned_device(
+def _touch_conversation_mentioned_device(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/session_ops.py / flops_runner.py / server.py 引用
     conversation: Dict[str, Any],
     *,
     device_id: str,
@@ -231,11 +240,10 @@ def _touch_conversation_mentioned_device(
     if not did:
         return False
     now = at or datetime.now().isoformat()
-    items = conversation.get("mentioned_devices")
-    if not isinstance(items, list):
-        items = []
+    items_raw = conversation.get("mentioned_devices")
+    items: List[Dict[str, Any]] = cast(List[Dict[str, Any]], items_raw) if isinstance(items_raw, list) else []
     for it in items:
-        if isinstance(it, dict) and str(it.get("device_id") or "").strip() == did:
+        if isinstance(it, dict) and str(it.get("device_id") or "").strip() == did:  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话数据来自 Redis/JSON 持久化，可能含旧版/畸形记录
             it["last_seen_at"] = now
             conversation["mentioned_devices"] = items
             return True
@@ -244,7 +252,7 @@ def _touch_conversation_mentioned_device(
     return True
 
 
-def _append_conversation_attachment(
+def _append_conversation_attachment(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/session_ops.py / flops_runner.py / server.py 引用
     conversation: Dict[str, Any],
     *,
     url: str,
@@ -257,11 +265,10 @@ def _append_conversation_attachment(
     u = (url or "").strip()
     if not u:
         return
-    items = conversation.get("attachments")
-    if not isinstance(items, list):
-        items = []
+    items_raw = conversation.get("attachments")
+    items: List[Dict[str, Any]] = cast(List[Dict[str, Any]], items_raw) if isinstance(items_raw, list) else []
     for it in items:
-        if isinstance(it, dict) and str(it.get("url") or "") == u:
+        if isinstance(it, dict) and str(it.get("url") or "") == u:  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话数据来自 Redis/JSON 持久化，可能含旧版/畸形记录
             return  # dedup by url
     row: Dict[str, Any] = {
         "url": u,
@@ -293,7 +300,7 @@ def _append_conversation_attachment(
     conversation["attachments"] = items
 
 
-def _maybe_enqueue_video_preview(
+def _maybe_enqueue_video_preview(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/session_ops.py / flops_runner.py / server.py 引用
     *,
     user_id: str,
     conversation_id: str,
@@ -322,19 +329,22 @@ def _maybe_enqueue_video_preview(
 FLOPS_REFS_FIELD = "flops_refs"
 
 
-def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:
+def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
     """从 /chat 请求体顶层取 flops_refs，规整后供 metadata 与 isMeta 使用。
     宽容处理：缺 key/kind/title 的条目被丢弃；content_md 缺省视为指针（不灌正文）；
     非数组返回 []；不抛异常。"""
     out: List[Dict[str, Any]] = []
     if not isinstance(body, dict):
         return out
+    body = cast(Dict[str, Any], body)
     raw = body.get(FLOPS_REFS_FIELD)
     if not isinstance(raw, list):
         return out
+    raw = cast(List[Any], raw)
     for item in raw:
         if not isinstance(item, dict):
             continue
+        item = cast(Dict[str, Any], item)
         key = str(item.get("key") or "").strip()
         kind = str(item.get("kind") or "").strip()
         title = str(item.get("title") or "").strip()
@@ -342,9 +352,11 @@ def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:
             continue
         cm_raw = item.get("content_md")
         content_md = cm_raw if isinstance(cm_raw, str) else ""
-        source = item.get("source") if isinstance(item.get("source"), dict) else {}
+        source_raw = item.get("source")
+        source: Dict[str, Any] = cast(Dict[str, Any], source_raw) if isinstance(source_raw, dict) else {}
         try:
-            char_count = int(item.get("char_count") if item.get("char_count") is not None else len(content_md))
+            cc_raw = item.get("char_count")
+            char_count = int(cc_raw if cc_raw is not None else len(content_md))
         except (TypeError, ValueError):
             char_count = len(content_md)
         try:
@@ -394,8 +406,6 @@ def _flops_ref_attr(name: str, value: Any) -> str:
 
 def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
     """根据 kind 给模型一行可读的"如何获取/重新获取"提示。未知 kind 返回空串。"""
-    if not isinstance(source, dict):
-        source = {}
     if kind in ("flowdoc_full", "flowdoc_selection"):
         doc_id = str(source.get("doc_id") or "").strip()
         if doc_id:
@@ -516,6 +526,7 @@ def _flops_ref_shell_hint(kind: str, source: Dict[str, Any]) -> str:
                 )
             return f'local_terminal_read(term_id="{term_id}", mode="tail"{dev}) {term_name or ""} 尾端'
         return f"终端选中文字（只读快照，无法回溯上下文）{dev}"
+    return ""
 
 
 def _flops_ref_kind_label(kind: str) -> str:
@@ -548,8 +559,6 @@ def _flops_ref_kind_label(kind: str) -> str:
 def _flops_ref_host_note(kind: str, source: Dict[str, Any]) -> str:
     """内嵌 doc 的选区引用提示：当 source 带 host_doc_id 时附一行，说明该 doc 实际是某 paper 的内嵌
     文档（不在文档树独立显示），并给出读取宿主的工具提示。无 host_doc_id 返回空串。"""
-    if not isinstance(source, dict):
-        return ""
     if kind not in ("flowdoc_full", "flowdoc_selection"):
         return ""
     host_id = str(source.get("host_doc_id") or "").strip()
@@ -570,7 +579,8 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     key = str(r.get("key") or "")
     title = str(r.get("title") or "")
     char_count = r.get("char_count", 0)
-    source = r.get("source") if isinstance(r.get("source"), dict) else {}
+    _source_raw = r.get("source")
+    source: Dict[str, Any] = cast(Dict[str, Any], _source_raw) if isinstance(_source_raw, dict) else {}
     attrs: List[str] = [
         _flops_ref_attr("kind", kind),
         _flops_ref_attr("key", key),
@@ -592,7 +602,7 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
         # cobrowser：window_id 是身份，其余是引用那一刻的观测属性（用于漂移检测/降级）
         "window_id", "executor_id", "scroll_ratio",
     ):
-        sv = source.get(sk) if isinstance(source, dict) else None
+        sv = source.get(sk)
         if sv is None or sv == "":
             continue
         attrs.append(_flops_ref_attr(sk, sv))
@@ -609,10 +619,11 @@ def _flops_ref_assistant_attrs(r: Dict[str, Any]) -> str:
     嵌进来只是噪声 + token 税。也不再内嵌 excerpt：那是会过期的快照，反而污染模型自己的历史正文。"""
     kind = str(r.get("kind") or "")
     title = str(r.get("title") or "")
-    source = r.get("source") if isinstance(r.get("source"), dict) else {}
+    _source_raw = r.get("source")
+    source: Dict[str, Any] = cast(Dict[str, Any], _source_raw) if isinstance(_source_raw, dict) else {}
     attrs: List[str] = [_flops_ref_attr("kind", kind), _flops_ref_attr("title", title)]
     for sk in ("path", "line_start", "line_end", "device_id"):
-        sv = source.get(sk) if isinstance(source, dict) else None
+        sv = source.get(sk)
         if sv is None or sv == "":
             continue
         attrs.append(_flops_ref_attr(sk, sv))
@@ -633,7 +644,8 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
             kind = str(r.get("kind") or "")
             title = str(r.get("title") or "")
             label = _flops_ref_kind_label(kind)
-            source = r.get("source") if isinstance(r.get("source"), dict) else {}
+            _source_raw = r.get("source")
+            source: Dict[str, Any] = cast(Dict[str, Any], _source_raw) if isinstance(_source_raw, dict) else {}
             hint = _flops_ref_refetch_hint(kind, source)
             mention = str(r.get("mention_text") or "").strip()
             mention_part = f"（用户在正文中以 `{mention}` 提及）" if mention else ""
@@ -645,7 +657,8 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
         lines.append("【附带片段（用户已截取；如需周边上下文请用对应工具继续读取）】")
         for r in excerpts:
             kind = str(r.get("kind") or "")
-            source = r.get("source") if isinstance(r.get("source"), dict) else {}
+            _source_raw = r.get("source")
+            source: Dict[str, Any] = cast(Dict[str, Any], _source_raw) if isinstance(_source_raw, dict) else {}
             lines.append("")
             lines.append(f"<flops_ref {_flops_ref_excerpt_attrs(r)} begin>")
             lines.append(str(r.get("content_md") or ""))
@@ -665,7 +678,7 @@ _REF_MARKER_RE = re.compile(r"\[\[ref:(.+?)\]\]", re.DOTALL)
 _REF_MARKER_MODES = ("inline", "card")
 
 
-def _parse_ref_marker_body(body: str):
+def _parse_ref_marker_body(body: str) -> Optional[Tuple[str, int, int, str, str]]:
     """从 [[ref:...]] 内文解析 (path, start, end, device_id, mode)。路径可含冒号（Windows 盘符），故从右往左切。
 
     支持可选的第 5 段「显示模式」后缀：
@@ -723,7 +736,10 @@ async def _read_ref_card_excerpt(
     except Exception as exc:
         logger.warning(f"[[ref:card]] 回读文件失败 path={path} dev={dev}: {exc}", exc_info=False)
         return None
-    if not isinstance(result, dict) or result.get("kind") == "image":
+    if not isinstance(result, dict):
+        return None
+    result = cast(Dict[str, Any], result)
+    if result.get("kind") == "image":
         return None
     if result.get("success") is False or result.get("ok") is False:
         return None
@@ -742,7 +758,7 @@ async def _read_ref_card_excerpt(
     return content or None
 
 
-async def _expand_ref_markers_in_assistant(
+async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / server.py 引用
     text: str, *, fallback_device_id: str, user_id: str
 ) -> str:
     """把 assistant 正文里所有 [[ref:...]] 标记替换成 <flops_ref> 标签。
@@ -758,7 +774,7 @@ async def _expand_ref_markers_in_assistant(
     matches = list(_REF_MARKER_RE.finditer(text))
     if not matches:
         return text
-    replacements = []  # (start_idx, end_idx, replacement_str)
+    replacements: List[Tuple[int, int, str]] = []  # (start_idx, end_idx, replacement_str)
     for mk in matches:
         parsed = _parse_ref_marker_body(mk.group(1))
         if not parsed:
@@ -784,7 +800,8 @@ async def _expand_ref_markers_in_assistant(
         replacements.append((mk.start(), mk.end(), block))
     if not replacements:
         return text
-    out, cursor = [], 0
+    out: List[str] = []
+    cursor = 0
     for s_idx, e_idx, rep in replacements:
         out.append(text[cursor:s_idx])
         out.append(rep)
@@ -801,6 +818,7 @@ def _is_standalone_user_turn(m: Any) -> bool:
     必须与前端 VirtualMessageList.userCountBefore 的口径一致，否则 regenerate 安全闸会误判"非最新"。"""
     if not isinstance(m, dict):
         return False
+    m = cast(Dict[str, Any], m)
     if m.get("role") != "user" or m.get("isMeta"):
         return False
     if m.get("arrival") == "injection":
@@ -815,19 +833,21 @@ def _extend_slice_include_following_is_meta_user(messages: List[Any], end_idx: i
     j = end_idx
     while j + 1 < len(messages):
         nxt = messages[j + 1]
-        if isinstance(nxt, dict) and nxt.get("role") == "user" and nxt.get("isMeta"):
-            j += 1
-        else:
-            break
+        if isinstance(nxt, dict):
+            nxt = cast(Dict[str, Any], nxt)
+            if nxt.get("role") == "user" and nxt.get("isMeta"):
+                j += 1
+                continue
+        break
     return j
 
 
 _USER_INTERRUPT_TRAILING_MARK = "[用户手动打断回复]"
 
 
-def _continue_agent_strip_trailing_user_interrupt(
-    messages: List[dict],
-) -> tuple[List[dict], bool, Optional[int]]:
+def _continue_agent_strip_trailing_user_interrupt(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/session_ops.py / server.py 引用
+    messages: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], bool, Optional[int]]:
     """
     继续生成前：清理 cancel 时写入的「[用户手动打断回复]」——
     1) 反复弹掉**尾部**、仅为该文案（或空白）的 assistant 行（chat_v2 取消在 tool 结果后常追加此条）；
@@ -838,7 +858,7 @@ def _continue_agent_strip_trailing_user_interrupt(
     """
     if not messages:
         return [], False, None
-    out: List[dict] = [dict(m) for m in messages]
+    out: List[Dict[str, Any]] = [dict(m) for m in messages]
     _MARK = _USER_INTERRUPT_TRAILING_MARK
     changed = False
 
@@ -858,7 +878,7 @@ def _continue_agent_strip_trailing_user_interrupt(
             u += 1
         return -1
 
-    def _return_if_user_tail() -> Optional[tuple]:
+    def _return_if_user_tail() -> Optional[Tuple[List[Dict[str, Any]], bool, int]]:
         j = _tail_non_is_meta_index()
         if j < 0:
             return None
@@ -879,7 +899,7 @@ def _continue_agent_strip_trailing_user_interrupt(
             break
         m = out[j]
         tcs = m.get("tool_calls")
-        has_tcs = bool(tcs) and isinstance(tcs, list) and len(tcs) > 0
+        has_tcs = bool(tcs) and isinstance(tcs, list) and len(cast(List[Any], tcs)) > 0
         c = m.get("content")
         if not isinstance(c, str):
             break
@@ -899,7 +919,7 @@ def _continue_agent_strip_trailing_user_interrupt(
         m = out[j]
         c = m.get("content")
         tcs = m.get("tool_calls")
-        has_tcs = bool(tcs) and isinstance(tcs, list) and len(tcs) > 0
+        has_tcs = bool(tcs) and isinstance(tcs, list) and len(cast(List[Any], tcs)) > 0
         if isinstance(c, str):
             t = c.rstrip()
             if t.endswith(_MARK) and t != _MARK:
@@ -919,13 +939,13 @@ def _continue_agent_strip_trailing_user_interrupt(
     return out, changed, None
 
 
-def _apply_regenerate_user_message_replace(
+def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/regenerate_prep.py / server.py 引用
     messages: List[Dict[str, Any]],
     message: Any,
     flops_attachment_meta: List[Dict[str, Any]],
     flops_refs_meta: List[Dict[str, Any]],
     *,
-    active_device_id: str,
+    active_device_id: Optional[str],
 ) -> int:
     """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件、资源引用）。
 
@@ -944,7 +964,8 @@ def _apply_regenerate_user_message_replace(
     if chain_end > last_real:
         del messages[last_real + 1 : chain_end + 1]
     um = messages[last_real]
-    prev_meta = um.get("metadata") if isinstance(um.get("metadata"), dict) else {}
+    _prev_meta_raw = um.get("metadata")
+    prev_meta: Dict[str, Any] = cast(Dict[str, Any], _prev_meta_raw) if isinstance(_prev_meta_raw, dict) else {}
     _umeta: Dict[str, Any] = {**prev_meta}
     _umeta["timestamp"] = datetime.now().isoformat()
     if active_device_id:
@@ -978,31 +999,15 @@ def _apply_regenerate_user_message_replace(
     return last_real
 
 
-def _client_chat_message_nonempty(message: Any) -> bool:
+def _client_chat_message_nonempty(message: Any) -> bool:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
     if isinstance(message, str):
         return bool(message.strip())
     if isinstance(message, list):
-        return len(message) > 0
+        return len(cast(List[Any], message)) > 0
     return bool(message)
 
 
-def _collect_recent_dialog_context(messages, max_items: int = 10):
-    context = []
-    for msg in messages:
-        role = msg.get("role")
-        if role not in ["user", "assistant"]:
-            continue
-        text = _extract_text_from_message_content(msg.get("content"))
-        text = text.strip()
-        if not text:
-            continue
-        if len(text) > 400:
-            text = text[:400] + "..."
-        context.append({"role": role, "content": text})
-    return context[-max_items:]
-
-
-def replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str]:
+def replay_opened_tool_packages_from_messages(messages: List[Dict[str, Any]]) -> List[str]:
     """按历史重放 open/close_tool_packages，得到截断后应有的已开包列表。实现在内核
     ``Session.opened_packages_from_history``（开关包语义归内核）。"""
     from flops_agent.entities.session import Session
@@ -1012,9 +1017,9 @@ def replay_opened_tool_packages_from_messages(messages: List[dict]) -> List[str]
 from tools.executor_routing import _online_executor_device_ids  # noqa: E402
 
 
-def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:
+def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / routers/admin.py / server.py 引用
     """仅用于简报展示：显式默认执行端且仍在线时返回。优先新 key session_default_device_id；旧用户数据回退 session_default_executor_id / active_executor_id。"""
-    if not isinstance(conversation, dict):
+    if not isinstance(conversation, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— conversation 来自 session.meta 等 Redis/JSON 持久化数据，运行时类型不受静态声明保证
         return ""
     online_ids = set(_online_executor_device_ids(online_executors))
     for k in ("session_default_device_id", "session_default_executor_id", "active_executor_id"):
@@ -1024,8 +1029,8 @@ def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_e
     return ""
 
 
-def format_message_metadata(meta: dict) -> str:
-    parts = []
+def format_message_metadata(meta: Dict[str, Any]) -> str:
+    parts: List[str] = []
     if meta.get("timestamp"):
         parts.append(f"sent_at={meta['timestamp']}")
     if meta.get("device_id"):

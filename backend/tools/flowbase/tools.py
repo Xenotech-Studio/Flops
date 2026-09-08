@@ -32,7 +32,9 @@ import asyncio
 import logging
 import shutil
 from html.parser import HTMLParser
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, Tuple, cast
+
+from typing_extensions import override
 
 from tools.flowbase import bundler, client
 
@@ -50,7 +52,9 @@ _SERIES_TRANSFORM_FNS = frozenset({"streak", "growth_rate", "running_total", "cu
 
 # ── shared helpers ──────────────────────────────────────────────────────────
 
-async def _require_owned_base(base_id: str, owner_user_id: str, base_url, auth_header) -> dict:
+async def _require_owned_base(
+    base_id: str, owner_user_id: str, base_url: Optional[str], auth_header: Optional[str]
+) -> Dict[str, Any]:
     """Load a Base the caller owns, else raise a ValueError surfaced to the LLM.
     (Ownership is enforced server-side; a 404 here means missing or not owned.)"""
     if not base_id:
@@ -61,7 +65,9 @@ async def _require_owned_base(base_id: str, owner_user_id: str, base_url, auth_h
     return base
 
 
-async def _require_table(base_id: str, table_id: str, base_url, auth_header) -> dict:
+async def _require_table(
+    base_id: str, table_id: str, base_url: Optional[str], auth_header: Optional[str]
+) -> Dict[str, Any]:
     if not table_id:
         raise ValueError("table_id is required")
     tbl = await client.get_table(base_url, auth_header, base_id, table_id)
@@ -70,7 +76,9 @@ async def _require_table(base_id: str, table_id: str, base_url, auth_header) -> 
     return tbl
 
 
-async def _require_dashboard(base_id: str, dashboard_id: str, base_url, auth_header) -> dict:
+async def _require_dashboard(
+    base_id: str, dashboard_id: str, base_url: Optional[str], auth_header: Optional[str]
+) -> Dict[str, Any]:
     if not dashboard_id:
         raise ValueError("dashboard_id is required")
     dash = await client.get_dashboard(base_url, auth_header, base_id, dashboard_id)
@@ -79,7 +87,9 @@ async def _require_dashboard(base_id: str, dashboard_id: str, base_url, auth_hea
     return dash
 
 
-async def _require_app(base_id: str, app_id: str, base_url, auth_header) -> dict:
+async def _require_app(
+    base_id: str, app_id: str, base_url: Optional[str], auth_header: Optional[str]
+) -> Dict[str, Any]:
     if not app_id:
         raise ValueError("app_id is required")
     app = await client.get_app(base_url, auth_header, base_id, app_id)
@@ -88,14 +98,15 @@ async def _require_app(base_id: str, app_id: str, base_url, auth_header) -> dict
     return app
 
 
-def _normalize_order_by(args: dict) -> tuple[Optional[str], str]:
+def _normalize_order_by(args: Dict[str, Any]) -> Tuple[Optional[str], str]:
     """Accept ``order_by`` as a string field, ``"field desc"``, or
     ``{"field":..,"direction":..}``; fall back to the separate ``order`` arg.
     Returns ``(sort_field, order)``."""
     ob = args.get("order_by")
     order = str(args.get("order") or "asc")
     if isinstance(ob, dict):
-        return (ob.get("field"), str(ob.get("direction") or ob.get("order") or order))
+        ob_dict = cast(Dict[str, Any], ob)
+        return (ob_dict.get("field"), str(ob_dict.get("direction") or ob_dict.get("order") or order))
     if isinstance(ob, str) and ob.strip():
         parts = ob.strip().split()
         if len(parts) == 2 and parts[1].lower() in ("asc", "desc"):
@@ -111,7 +122,7 @@ def _normalize_order_by(args: dict) -> tuple[Optional[str], str]:
 # expect. Grid coordinates are computed here — the Agent never sends x/y/w/h.
 
 # per-type grid footprint on a 12-column grid (w × h)
-_COMPONENT_SIZE = {
+_COMPONENT_SIZE: Dict[str, Tuple[int, int]] = {
     "metric": (2, 2),
     "chart": (6, 4),
     "pivot": (12, 6),
@@ -121,14 +132,14 @@ _GRID_COLS = 12
 _Q_KEYS = ("group_by", "aggregate", "filters", "having", "sort", "order", "order_by", "limit", "offset", "fields")
 
 
-def _normalize_component(c: dict, idx: int) -> dict:
+def _normalize_component(c: Dict[str, Any], idx: int) -> Dict[str, Any]:
     """Coerce one Agent-supplied component into the stored component shape.
     Accepts either a nested ``query`` object or flat query keys."""
     cid = str(c.get("id") or f"c{idx + 1}")
     q = c.get("query")
     if not isinstance(q, dict):
         q = {k: c[k] for k in _Q_KEYS if c.get(k) is not None}
-    out = {
+    out: Dict[str, Any] = {
         "id": cid,
         "type": str(c.get("type") or "chart"),
         "title": str(c.get("title") or ""),
@@ -147,24 +158,27 @@ def _normalize_component(c: dict, idx: int) -> dict:
     # optional read-time series transform (streak / growth_rate / running_total /
     # cumulative_goal). Stored verbatim in config; resolve_component_query applies
     # it after the query. Fail fast on an unknown fn so the Agent gets a clear error.
-    if isinstance(c.get("transform"), dict) and c["transform"]:
-        fn = str(c["transform"].get("fn") or "").strip().lower()
+    transform = c.get("transform")
+    if isinstance(transform, dict) and transform:
+        transform = cast(Dict[str, Any], transform)
+        fn = str(transform.get("fn") or "").strip().lower()
         if fn not in _SERIES_TRANSFORM_FNS:
             raise ValueError(
-                f"unknown transform fn: {c['transform'].get('fn')!r} "
+                f"unknown transform fn: {transform.get('fn')!r} "
                 f"(supported: {', '.join(sorted(_SERIES_TRANSFORM_FNS))})"
             )
-        out["transform"] = c["transform"]
+        out["transform"] = transform
     return out
 
 
-def _auto_layout(components: list[dict]) -> list[dict]:
+def _auto_layout(components: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Shelf-pack components left→right on a 12-col grid, wrapping to a new row
     when the next component doesn't fit. Returns ``[{i,x,y,w,h}]``."""
-    layout: list[dict] = []
+    layout: List[Dict[str, Any]] = []
     x = y = row_h = 0
     for c in components:
-        w, h = _COMPONENT_SIZE.get(c.get("type"), (3, 3))
+        ctype = str(c.get("type") or "")
+        w, h = _COMPONENT_SIZE.get(ctype, (3, 3))
         w = min(w, _GRID_COLS)
         if x + w > _GRID_COLS:
             x = 0
@@ -179,8 +193,8 @@ def _auto_layout(components: list[dict]) -> list[dict]:
 # ── base handlers ────────────────────────────────────────────────────────────
 
 async def flowbase_base_create_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None
+) -> Dict[str, Any]:
     """Create a Base + best-effort FlowDoc pointer node. Tables/dashboards are
     added afterwards via their own tools."""
     title = str(args.get("title") or args.get("name") or "").strip()
@@ -188,14 +202,14 @@ async def flowbase_base_create_handler(
     parent_id = args.get("parent_id")
     # The server creates the Base and its flowbase tree node (in-process) in one call.
     result = await client.create_base(base_url, auth_header, title, description, parent_id)
-    base = result.get("base") or {}
+    base: Dict[str, Any] = result.get("base") or {}
     node_id = result.get("flowdoc_item_id")
     return {"success": True, "base_id": base.get("id"), "flowdoc_node_id": node_id, "base": base}
 
 
 async def flowbase_content_list_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None
+) -> Dict[str, Any]:
     """List everything inside one Base — tables, dashboards and embedded subdocs —
     as a single mixed list ordered like the sidebar (``config.entry_order``).
 
@@ -214,7 +228,7 @@ async def flowbase_content_list_handler(
         client.list_dashboards(base_url, auth_header, base_id),
         client.list_apps(base_url, auth_header, base_id),
     )
-    table_entries = [
+    table_entries: List[Dict[str, Any]] = [
         {
             "kind": "table",
             "id": t["id"],
@@ -224,38 +238,40 @@ async def flowbase_content_list_handler(
         }
         for t in tables
     ]
-    dashboard_entries = [
-        {
+    dashboard_entries: List[Dict[str, Any]] = []
+    for d in dashboards:
+        d_cfg: Dict[str, Any] = d.get("config") or {}
+        dashboard_entries.append({
             "kind": "dashboard",
             "id": d["id"],
             "name": d["name"],
-            "component_count": len((d.get("config") or {}).get("components") or []),
-        }
-        for d in dashboards
-    ]
-    app_entries = [
-        {
+            "component_count": len(d_cfg.get("components") or []),
+        })
+    app_entries: List[Dict[str, Any]] = []
+    for a in apps:
+        a_cfg: Dict[str, Any] = a.get("config") or {}
+        app_entries.append({
             "kind": "app",
             "id": a["id"],
             "name": a["name"],
-            "source_preview": ((a.get("config") or {}).get("source") or "")[:200],
-        }
-        for a in apps
-    ]
+            "source_preview": (a_cfg.get("source") or "")[:200],
+        })
 
-    entry_order = (base.get("config") or {}).get("entry_order") or []
-    subdoc_ids = [
-        e["id"]
-        for e in entry_order
-        if isinstance(e, dict) and e.get("kind") == "subdoc" and e.get("id")
-    ]
-    subdoc_entries: list[dict] = []
+    base_cfg: Dict[str, Any] = base.get("config") or {}
+    entry_order: List[Any] = base_cfg.get("entry_order") or []
+    subdoc_ids: List[Any] = []
+    for e in entry_order:
+        if isinstance(e, dict):
+            e = cast(Dict[str, Any], e)
+            if e.get("kind") == "subdoc" and e.get("id"):
+                subdoc_ids.append(e["id"])
+    subdoc_entries: List[Dict[str, Any]] = []
     subdocs_degraded = False
     if subdoc_ids:
         if base_url and auth_header:
             from tools.flowdoc.client import get_item
 
-            async def _fetch(sid: str) -> dict:
+            async def _fetch(sid: str) -> Dict[str, Any]:
                 try:
                     it = await get_item(base_url, auth_header, sid)
                     return {
@@ -273,11 +289,12 @@ async def flowbase_content_list_handler(
             subdocs_degraded = True
 
     # order like the sidebar: by entry_order position, unregistered ones stable-appended
-    order_pos = {
-        (e["kind"], e["id"]): i
-        for i, e in enumerate(entry_order)
-        if isinstance(e, dict) and e.get("kind") and e.get("id")
-    }
+    order_pos: Dict[Any, int] = {}
+    for i, e in enumerate(entry_order):
+        if isinstance(e, dict):
+            e = cast(Dict[str, Any], e)
+            if e.get("kind") and e.get("id"):
+                order_pos[(e["kind"], e["id"])] = i
     all_entries = table_entries + dashboard_entries + app_entries + subdoc_entries
     ordered = [
         e for _, e in sorted(
@@ -299,8 +316,8 @@ async def flowbase_content_list_handler(
 # ── table handlers ────────────────────────────────────────────────────────────
 
 async def flowbase_table_create_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     tbl = await client.create_table(
         base_url, auth_header, base["id"], str(args.get("name") or args.get("title") or ""),
@@ -312,8 +329,8 @@ async def flowbase_table_create_handler(
 
 
 async def flowbase_table_delete_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
     ok = await client.soft_delete_table(base_url, auth_header, base["id"], table_id)
@@ -323,8 +340,8 @@ async def flowbase_table_delete_handler(
 
 
 async def flowbase_table_alter_schema_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Evolve a table's fields (add/rename/update/delete/reorder). Op-based, not a
     blind replace: rename keeps the column's row data + rewrites dependent
     formulas; delete refuses a field a formula still depends on."""
@@ -339,8 +356,8 @@ async def flowbase_table_alter_schema_handler(
 # ── row handlers ──────────────────────────────────────────────────────────────
 
 async def flowbase_table_rows_insert_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
     await _require_table(base["id"], table_id, base_url, auth_header)
@@ -352,8 +369,8 @@ async def flowbase_table_rows_insert_handler(
 
 
 async def flowbase_table_rows_query_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
     await _require_table(base["id"], table_id, base_url, auth_header)
@@ -371,8 +388,8 @@ async def flowbase_table_rows_query_handler(
 
 
 async def flowbase_table_rows_update_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
     await _require_table(base["id"], table_id, base_url, auth_header)
@@ -387,8 +404,8 @@ async def flowbase_table_rows_update_handler(
 
 
 async def flowbase_table_rows_delete_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     table_id = str(args.get("table_id") or "")
     await _require_table(base["id"], table_id, base_url, auth_header)
@@ -401,23 +418,26 @@ async def flowbase_table_rows_delete_handler(
 # ── dashboard handlers ────────────────────────────────────────────────────────
 
 async def flowbase_dashboard_create_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Create a dashboard; grid layout is auto-computed from component types."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     name = str(args.get("name") or args.get("title") or "").strip()
-    raw = args.get("components") or []
-    if not isinstance(raw, list):
+    raw: List[Any] = args.get("components") or []
+    if not isinstance(raw, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— raw 来自 Agent 传入的 JSON 参数，运行时类型不受静态声明保证
         raise ValueError("components must be a list")
-    comps = [_normalize_component(c, i) for i, c in enumerate(raw) if isinstance(c, dict)]
+    comps = [
+        _normalize_component(cast(Dict[str, Any], c), i)
+        for i, c in enumerate(raw) if isinstance(c, dict)
+    ]
     layout = _auto_layout(comps)
     dash = await client.create_dashboard(base_url, auth_header, base["id"], name, {"layout": layout, "components": comps})
     return {"success": True, "dashboard_id": dash["id"], "dashboard": dash}
 
 
 async def flowbase_dashboard_read_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Return the dashboard config + each component's resolved aggregate/rows in
     one call (components resolved server-side in parallel), so the Agent needn't
     read the config then query each source table itself."""
@@ -428,22 +448,26 @@ async def flowbase_dashboard_read_handler(
 
 
 async def flowbase_dashboard_edit_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Rename and/or replace the dashboard's components (whole-config replace —
     a dashboard's components are self-contained state; layout is re-auto-packed)."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     dash = await _require_dashboard(base["id"], str(args.get("dashboard_id") or ""), base_url, auth_header)
     name = args.get("name")
     components = args.get("components")
-    kwargs: dict = {}
+    kwargs: Dict[str, Any] = {}
     if name is not None and str(name).strip():
         kwargs["name"] = str(name)
     if components is not None:
         if not isinstance(components, list):
             raise ValueError("components must be a list")
-        comps = [_normalize_component(c, i) for i, c in enumerate(components) if isinstance(c, dict)]
-        cfg = dict(dash.get("config") or {})
+        components_list = cast(List[Any], components)
+        comps = [
+            _normalize_component(cast(Dict[str, Any], c), i)
+            for i, c in enumerate(components_list) if isinstance(c, dict)
+        ]
+        cfg: Dict[str, Any] = dict(dash.get("config") or {})
         cfg["components"] = comps
         cfg["layout"] = _auto_layout(comps)
         kwargs["config"] = cfg
@@ -454,8 +478,8 @@ async def flowbase_dashboard_edit_handler(
 
 
 async def flowbase_dashboard_delete_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     dash_id = str(args.get("dashboard_id") or "")
     ok = await client.delete_dashboard(base_url, auth_header, base["id"], dash_id)
@@ -481,8 +505,8 @@ _APP_SOURCE_MAX = 200_000  # bundled/served product cap (~200KB of HTML/JS)
 
 def _normalize_app_config(
     *, source: Any, sources: Any = None, runtime: Any = None, permissions: Any = None,
-    tables_declared: Any = None, platform: Any = None, base: Optional[dict] = None,
-) -> dict:
+    tables_declared: Any = None, platform: Any = None, base: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Coerce Agent-supplied app fields into the stored ``config`` shape.
     ``source`` is the (possibly bundled) HTML document served at runtime; ``sources``
     is the optional authoring-time file map that produced it; ``permissions`` is a
@@ -492,7 +516,7 @@ def _normalize_app_config(
         raise ValueError(
             f"打包后产物过大（{len(src)} > {_APP_SOURCE_MAX} 字符）——请精简源码"
         )
-    cfg: dict = {"source": src, "sdk_version": 1}
+    cfg: Dict[str, Any] = {"source": src, "sdk_version": 1}
     # authoring-time multi-file source map (opaque to the runtime; kept so future
     # edits can re-bundle from real files instead of the derived blob).
     if isinstance(sources, dict) and sources:
@@ -502,12 +526,13 @@ def _normalize_app_config(
     # target platform for the rendered app (drives safe-area / device shim). Default web.
     plat = str(platform or "web").strip().lower()
     cfg["platform"] = plat if plat in ("web", "mobile") else "web"
-    perms = permissions if isinstance(permissions, dict) else {}
+    perms: Dict[str, Any] = cast(Dict[str, Any], permissions) if isinstance(permissions, dict) else {}
     # MVP: writes are never exposed to the SDK. Persist the flag verbatim for
     # forward-compat, but the frontend bridge hard-denies writes regardless.
     cfg["permissions"] = {"write": bool(perms.get("write", False))}
     if isinstance(tables_declared, list):
-        cfg["tables_declared"] = [str(t) for t in tables_declared if t]
+        tables_declared_list = cast(List[Any], tables_declared)
+        cfg["tables_declared"] = [str(t) for t in tables_declared_list if t]
     return cfg
 
 
@@ -539,11 +564,12 @@ class _InlineScriptExtractor(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self.scripts: list[str] = []
+        self.scripts: List[str] = []
         self._grab = False
-        self._buf: list[str] = []
+        self._buf: List[str] = []
 
-    def handle_starttag(self, tag: str, attrs: list) -> None:
+    @override
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         if tag != "script":
             return
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -552,10 +578,12 @@ class _InlineScriptExtractor(HTMLParser):
         self._grab = ("src" not in a) and (typ in _JS_SCRIPT_TYPES)
         self._buf = []
 
+    @override
     def handle_data(self, data: str) -> None:
         if self._grab:
             self._buf.append(data)
 
+    @override
     def handle_endtag(self, tag: str) -> None:
         if tag == "script" and self._grab:
             self.scripts.append("".join(self._buf))
@@ -637,12 +665,13 @@ async def _validate_app_source(source: Any) -> None:
 # exactly one verb: anchor (old_string+new_string, unique swap), full-write
 # (content — creates the file if new), or delete. The map is re-bundled afterwards.
 
-def _apply_file_edits(cur: dict, edits: list) -> tuple[dict, list[str]]:
+def _apply_file_edits(cur: Dict[str, Any], edits: List[Any]) -> Tuple[Dict[str, Any], List[str]]:
     m = dict(cur)
-    changed: list[str] = []
+    changed: List[str] = []
     for i, op in enumerate(edits):
         if not isinstance(op, dict):
             raise ValueError(f"edits[{i}] 必须是对象 {{path, ...}}")
+        op = cast(Dict[str, Any], op)
         rel = bundler.safe_relpath(op.get("path") or "")  # validates path safety
         is_delete = op.get("delete") is True or str(op.get("op") or "").lower() == "delete"
         content = op.get("content")
@@ -684,8 +713,8 @@ def _apply_file_edits(cur: dict, edits: list) -> tuple[dict, list[str]]:
 
 
 async def flowbase_app_create_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Create an app. Two authoring inputs (pick one):
       * ``sources`` — a multi-file map (import/export across files); bundled to a
         single HTML document before it is stored + served;
@@ -720,8 +749,8 @@ async def flowbase_app_create_handler(
 
 
 async def flowbase_app_read_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Read an app plus the schema of every live Table in the Base (so the Agent has
     the field ids its code queries).
 
@@ -737,8 +766,11 @@ async def flowbase_app_read_handler(
         for t in await client.list_tables(base_url, auth_header, base["id"])
     ]
 
-    cfg = app.get("config") or {}
-    sources = cfg.get("sources") if isinstance(cfg.get("sources"), dict) else None
+    cfg: Dict[str, Any] = app.get("config") or {}
+    sources_val = cfg.get("sources")
+    sources: Optional[Dict[str, Any]] = (
+        cast(Dict[str, Any], sources_val) if isinstance(sources_val, dict) else None
+    )
     if sources is None:
         # legacy single-file: hand back the whole app (source included) as before.
         return {"success": True, "app": app, "tables": tables}
@@ -747,7 +779,7 @@ async def flowbase_app_read_handler(
     # bodies from the echoed config so the read stays cheap.
     tree = [{"path": p, "bytes": len(c)} for p, c in sorted(sources.items())]
     slim_cfg = {k: v for k, v in cfg.items() if k not in ("source", "sources")}
-    out: dict = {
+    out: Dict[str, Any] = {
         "success": True,
         "multi_file": True,
         "app": {**app, "config": slim_cfg},
@@ -756,10 +788,14 @@ async def flowbase_app_read_handler(
     }
     paths = args.get("paths")
     if paths is not None:
-        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        if not isinstance(paths, list):
             raise ValueError("paths 必须是字符串数组（要取全文的文件路径）")
-        selected: dict = {}
-        for p in paths:
+        paths_any = cast(List[Any], paths)
+        if not all(isinstance(p, str) for p in paths_any):
+            raise ValueError("paths 必须是字符串数组（要取全文的文件路径）")
+        paths_list = cast(List[str], paths_any)
+        selected: Dict[str, Any] = {}
+        for p in paths_list:
             rel = bundler.safe_relpath(p)
             if rel not in sources:
                 raise ValueError(f"文件不存在：{p!r}（用不带 paths 的读取查看文件树）")
@@ -771,8 +807,8 @@ async def flowbase_app_read_handler(
 
 
 async def flowbase_app_edit_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     """Rename and/or update an app's source / permissions.
 
     The source-editing verbs depend on the app's authoring model:
@@ -796,11 +832,14 @@ async def flowbase_app_edit_handler(
     call."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     app = await _require_app(base["id"], str(args.get("app_id") or ""), base_url, auth_header)
-    cur = dict(app.get("config") or {})
-    cur_sources = cur.get("sources") if isinstance(cur.get("sources"), dict) else None
+    cur: Dict[str, Any] = dict(app.get("config") or {})
+    cur_sources_val = cur.get("sources")
+    cur_sources: Optional[Dict[str, Any]] = (
+        cast(Dict[str, Any], cur_sources_val) if isinstance(cur_sources_val, dict) else None
+    )
 
     name = args.get("name")
-    kwargs: dict = {}
+    kwargs: Dict[str, Any] = {}
     if name is not None and str(name).strip():
         kwargs["name"] = str(name)
 
@@ -821,12 +860,13 @@ async def flowbase_app_edit_handler(
     )
     touches_config = multi_edit or legacy_edit or meta_touch
 
-    out_extra: dict = {}
+    out_extra: Dict[str, Any] = {}
     new_source: Any = None      # derived HTML to write (None → keep stored)
     new_sources: Any = None     # authoring map to write (None → keep stored)
 
     if multi_edit:
         # build the new file map, then bundle it to the served single-file document.
+        base_map: Dict[str, Any]
         if sources_arg is not None:
             base_map = bundler.normalize_sources(sources_arg)
         elif cur_sources is not None:
@@ -834,9 +874,12 @@ async def flowbase_app_edit_handler(
         else:
             raise ValueError("该 app 尚无多文件源码：请先用 sources 传入完整文件结构，再用 edits 增量编辑")
         if edits_arg is not None:
-            if not isinstance(edits_arg, list) or not edits_arg:
+            if not isinstance(edits_arg, list):
                 raise ValueError("edits 必须是非空的文件操作列表")
-            base_map, out_extra["files_changed"] = _apply_file_edits(base_map, edits_arg)
+            if not edits_arg:
+                raise ValueError("edits 必须是非空的文件操作列表")
+            edits_list = cast(List[Any], edits_arg)
+            base_map, out_extra["files_changed"] = _apply_file_edits(base_map, edits_list)
         new_sources = base_map
         new_source = await bundler.bundle_app(base_map)
     elif legacy_edit:
@@ -896,8 +939,8 @@ async def flowbase_app_edit_handler(
 
 
 async def flowbase_app_delete_handler(
-    *, args: dict, owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], owner_user_id: str, base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     app_id = str(args.get("app_id") or "")
     ok = await client.delete_app(base_url, auth_header, base["id"], app_id)
@@ -932,18 +975,17 @@ _HANDLERS = {
 async def execute_flowbase_tool(
     function_name: str, args: Any, *, owner_user_id: str,
     base_url: Optional[str] = None, auth_header: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """Dispatch a ``flowbase_*`` tool call. ``ValueError`` / ``LookupError`` from
     the store become ``{"success": False, "error": ...}`` so the LLM sees a clean
     message rather than a traceback."""
     handler = _HANDLERS.get(function_name)
     if handler is None:
         return {"success": False, "error": f"unknown flowbase tool: {function_name}"}
-    if not isinstance(args, dict):
-        args = {}
+    call_args: Dict[str, Any] = cast(Dict[str, Any], args) if isinstance(args, dict) else {}
     try:
         return await handler(
-            args=args, owner_user_id=owner_user_id, base_url=base_url, auth_header=auth_header
+            args=call_args, owner_user_id=owner_user_id, base_url=base_url, auth_header=auth_header
         )
     except (ValueError, LookupError) as e:
         return {"success": False, "error": str(e)}

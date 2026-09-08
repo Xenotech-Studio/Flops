@@ -1,26 +1,41 @@
 #!/usr/bin/env bash
-# flops_agent 类型门槛的本地拦截点。
+# pyright strict 类型门槛的本地拦截点。
 #
 # 启用（每个 clone 只需装一次）：
 #   git config core.hooksPath scripts/git-hooks
 #
-# 只在这次提交碰了 backend/flops_agent/ 下的文件时才跑检查；改别处的提交
-# 不受影响、也不花这份检查的时间。检查逻辑本身在 scripts/check_flops_agent_types.sh
-# ——CI（.github/workflows/flops-agent-types.yml）跑的是同一份脚本。
+# 只在这次提交碰了 pyrightconfig.strict.json 的 include 范围内的文件时才跑检查——
+# 触发条件直接读那份 include 列表，以后范围扩大只改 pyrightconfig.strict.json，
+# 这里不用跟着改。检查逻辑本身在 scripts/check_strict_types.sh，CI
+# （.github/workflows/strict-types.yml）跑的是同一份脚本。
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-if git diff --cached --name-only --diff-filter=ACM | grep -q '^backend/flops_agent/'; then
-    echo "→ flops_agent 有改动，跑 pyright strict 门槛…"
-    if ! ./scripts/check_flops_agent_types.sh; then
+staged_in_scope() {
+    git diff --cached --name-only --diff-filter=ACM | python3 -c "
+import json, sys
+staged = [l for l in sys.stdin.read().splitlines() if l]
+with open('pyrightconfig.strict.json') as f:
+    include = json.load(f).get('include', [])
+hit = any(
+    f == prefix or f.startswith(prefix.rstrip('/') + '/')
+    for f in staged for prefix in include
+)
+sys.exit(0 if hit else 1)
+"
+}
+
+if staged_in_scope; then
+    echo "→ 改动命中类型门槛范围，跑 pyright strict…"
+    if ! ./scripts/check_strict_types.sh; then
         echo ""
-        echo "✗ flops_agent pyright strict 检查未通过，提交被拦截。"
-        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐，会让内核重新带上类型债）。"
+        echo "✗ pyright strict 检查未通过，提交被拦截。"
+        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐，会带回类型债）。"
         exit 1
     fi
-    echo "✓ flops_agent 类型检查通过"
+    echo "✓ 类型检查通过"
 fi
 
 # 文档代码引用（[`唯一片段`](路径#L行号)）：目标存在、片段唯一、行号未漂。纯文本扫描，很快，每次都跑。

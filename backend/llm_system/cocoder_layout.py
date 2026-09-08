@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
+# 与 cowriter_layout 同一条 read-modify-write 根 key 的路径，模块头已说明；
+# 三个私有助手是与之同构的另一 apply（cocoder 而非 cowriter/coplanner）跨文件复用
 from llm_system.cowriter_layout import (
-    _persist_layout_pair,
-    _root_layout_base,
-    _tool_result_ok,
+    _persist_layout_pair,  # pyright: ignore[reportPrivateUsage]
+    _root_layout_base,  # pyright: ignore[reportPrivateUsage]
+    _tool_result_ok,  # pyright: ignore[reportPrivateUsage]
     bucketize_cowriter_layout,
 )
 
@@ -48,6 +50,7 @@ _AGENT_TERM_NAME_RE = re.compile(r"^Agent 终端(?:\s*(\d+))?$")
 def _strs(raw: Any) -> List[str]:
     if not isinstance(raw, list):
         return []
+    raw = cast(List[Any], raw)
     return [str(x).strip() for x in raw if str(x).strip()]
 
 
@@ -87,10 +90,12 @@ def apply_cocoder_layout_after_terminal_open(
         return None
     if not _tool_result_ok(result):
         return None
-    if not isinstance(parsed_args, dict):
+    # 类型标注是契约；parsed_args 来自模型工具调用参数解析，防模型产出非 dict 参数
+    if not isinstance(parsed_args, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
         parsed_args = {}
     if not isinstance(result, dict):
         return None
+    result = cast(Dict[str, Any], result)
     # 默认投影；显式传 false 才不投（"这个终端只有我自己用"）。
     if parsed_args.get("show_in_workspace") is False:
         return None
@@ -105,6 +110,7 @@ def apply_cocoder_layout_after_terminal_open(
     cocoder = bucket.get("cocoder")
     if not isinstance(cocoder, dict) or not cocoder:
         return None
+    cocoder = cast(Dict[str, Any], cocoder)
     if not _strs(cocoder.get("project_ids")):
         # 没有工作区根 → 客户端会把 open_files 整个丢掉（见模块头），推了也白推。
         return None
@@ -160,10 +166,12 @@ def apply_cocoder_layout_after_terminal_close(
         return None
     if not _tool_result_ok(result):
         return None
-    if not isinstance(parsed_args, dict):
+    # 类型标注是契约；parsed_args 来自模型工具调用参数解析，防模型产出非 dict 参数
+    if not isinstance(parsed_args, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
         parsed_args = {}
     if not isinstance(result, dict):
         return None
+    result = cast(Dict[str, Any], result)
     device_id = str(result.get("device_id") or parsed_args.get("device_id") or "").strip()
     term_id = str(result.get("term_id") or parsed_args.get("term_id") or "").strip()
     if not device_id or not term_id:
@@ -174,6 +182,7 @@ def apply_cocoder_layout_after_terminal_close(
     cocoder = bucket.get("cocoder")
     if not isinstance(cocoder, dict) or not cocoder:
         return None
+    cocoder = cast(Dict[str, Any], cocoder)
     key = f"{_TERM_PREFIX}{device_id}:{term_id}"
     open_files = _strs(cocoder.get("open_files"))
     kept = [x for x in open_files if _bare_term_key(x) != key]

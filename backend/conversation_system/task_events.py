@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import logging
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 import app_state
 from conversation_system.store import drain_pending_task_events, drain_user_injections
-from conversation_system.crypto_context import get_active_kconv
-from conversation_system.message_crypto import decrypt_message_for_use
 
 
 logger = logging.getLogger(__name__)
@@ -388,8 +386,9 @@ def _drain_pending_task_events_into_messages(
 
 def _te_msg_timestamp(msg: Dict[str, Any]) -> str:
     """真实用户消息的 ISO 时间戳（metadata.timestamp）；无则空串。"""
-    md = msg.get("metadata") if isinstance(msg, dict) else None
+    md = msg.get("metadata")
     if isinstance(md, dict):
+        md = cast(Dict[str, Any], md)
         ts = md.get("timestamp")
         if isinstance(ts, str):
             return ts
@@ -400,7 +399,7 @@ def _te_event_max_observed_at(events: List[Dict[str, Any]]) -> str:
     """一批事件里最大的 observed_at（ISO 字符串可直接字典序比较）；全缺失则空串。"""
     best = ""
     for ev in events:
-        oa = ev.get("observed_at") if isinstance(ev, dict) else None
+        oa = ev.get("observed_at")
         if isinstance(oa, str) and oa > best:
             best = oa
     return best
@@ -415,8 +414,6 @@ def _task_event_insert_index(messages: List[Dict[str, Any]], events: List[Dict[s
     if n == 0:
         return 0
     last = messages[-1]
-    if not isinstance(last, dict):
-        return n
     _is_meta = last.get("isMeta") in (True, 1, "true", "True")
     is_real_user = (
         last.get("role") == "user"
@@ -450,7 +447,7 @@ def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, A
     out: List[Dict[str, Any]] = []
     for it in items:
         msg = it
-        if kconv is not None and isinstance(it, dict) and "content_ciphertext" in it:
+        if kconv is not None and "content_ciphertext" in it:
             try:
                 from conversation_system.message_crypto import decrypt_message_for_use
                 msg = decrypt_message_for_use(it, kconv)
@@ -467,7 +464,8 @@ def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, A
     return out
 
 
-def _drain_pending_user_injections_into_messages(
+def _drain_pending_user_injections_into_messages(  # pyright: ignore[reportUnusedFunction] —— 旧形态兼容壳，server.py 导入保留供外部/未来调用点复用
+
     user_id: str,
     conversation_id: str,
     messages: List[Dict[str, Any]],
@@ -482,7 +480,7 @@ def _drain_pending_user_injections_into_messages(
     return appended
 
 
-def task_event_injection_sse(te):
+def task_event_injection_sse(te: Dict[str, Any]) -> str:
     """把（穿插 / 收尾 drain 的）后台任务事件实时推给订阅端，内联卡片显示。"""
     return (
         "data: "
@@ -499,7 +497,7 @@ def task_event_injection_sse(te):
     )
 
 
-def send_queue_trigger_sse(umsg):
+def send_queue_trigger_sse(umsg: Dict[str, Any]) -> str:
     """把消费的待发队首作为 trigger 用户回合推给客户端：流式期间客户端据此定格当前
     assistant 回合 + 加 user 气泡 + 重置流式累积块 + 移除待发条（done 再 re-fetch 纠正）。
     content 随同 SSE 走加密包裹（同 user_injection），明文不出传输层。"""
@@ -522,10 +520,10 @@ def drain_task_events_at_chat_entry(
     conversation_id: str,
     messages: List[Dict[str, Any]],
     meta: Dict[str, Any],
-    store,
+    store: Any,
     resume_user_interaction: bool,
     background_trigger: bool,
-    log_prefix,
+    log_prefix: Callable[[], str],
 ) -> None:
     """chat 入口 drain 后台任务完成事件：上一回合以来累积的所有 task_finished 按发生顺序
     变为 isMeta user 消息追加进 messages，模型下一次 LLM call 即可看到；有增量才落库。

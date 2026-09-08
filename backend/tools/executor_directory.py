@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 DEVICE_NAME_MAX_LEN = 128
 
@@ -54,7 +54,7 @@ def load_owned_device(r: Any, user_id: str, device_id: str) -> Optional[Dict[str
         payload = json.loads(raw)
     except Exception:
         return None
-    return payload if isinstance(payload, dict) else None
+    return cast(Dict[str, Any], payload) if isinstance(payload, dict) else None
 
 
 def save_device(r: Any, user_id: str, device_id: str, payload: Dict[str, Any]) -> None:
@@ -65,7 +65,9 @@ def save_device(r: Any, user_id: str, device_id: str, payload: Dict[str, Any]) -
         pass
 
 
-def list_owned_devices(r: Any, user_id: str, online_state) -> List[Dict[str, Any]]:
+def list_owned_devices(
+    r: Any, user_id: str, online_state: Callable[[Dict[str, Any]], Dict[str, Any]]
+) -> List[Dict[str, Any]]:
     """列出该用户所有执行端，每台并上在线状态，按「在线优先、最近活跃在前」排序。
 
     集合里有而注册信息已过期的条目直接跳过 —— 集合无 TTL、注册信息有，两者本就会

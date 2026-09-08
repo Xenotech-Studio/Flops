@@ -10,15 +10,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from fastapi import HTTPException
 
 from tools.message_normalize import (
-    _apply_regenerate_user_message_replace,
-    _extend_slice_include_following_is_meta_user,
-    _extract_text_from_message_content,
-    _is_standalone_user_turn,
+    _apply_regenerate_user_message_replace,  # pyright: ignore[reportPrivateUsage]
+    _extend_slice_include_following_is_meta_user,  # pyright: ignore[reportPrivateUsage]
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
+    _is_standalone_user_turn,  # pyright: ignore[reportPrivateUsage]
 )
 
 logger = logging.getLogger("server.regenerate_prep")
@@ -153,10 +153,13 @@ def title_from_user_message(message: Any) -> str:
         return message[:50]
     text = _extract_text_from_message_content(message)
     if not text:
-        parts = message if isinstance(message, list) else []
-        text = "图片" if any(
-            isinstance(p, dict) and p.get("type") == "image_url" for p in parts
-        ) else "新对话"
+        parts = cast(List[Any], message) if isinstance(message, list) else []
+        has_image = False
+        for p in parts:
+            if isinstance(p, dict) and cast(Dict[str, Any], p).get("type") == "image_url":
+                has_image = True
+                break
+        text = "图片" if has_image else "新对话"
     return text[:50]
 
 

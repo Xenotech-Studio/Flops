@@ -12,22 +12,22 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Coroutine, Dict, cast
 from urllib.parse import unquote, urlsplit
 
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from .serpapi_search import serpapi_web_search
-from tools.flowdoc.tools import doc_create_from_md_handler
+from tools.flowdoc.tools import doc_create_from_md_handler  # pyright: ignore[reportUnknownVariableType] —— flowdoc/tools.py 返回裸 dict，跨目录不在本次改动范围
 from tools.web_reading.goal_reading import (
-    _PLAIN_FULL_ABSOLUTE_MAX_CHARS,
-    _PLAIN_HEAD_TAIL_DEFAULT_HEAD,
-    _PLAIN_HEAD_TAIL_DEFAULT_TAIL,
-    _READER_MAX_TEXT_CHARS,
-    _emit_plain_page,
-    _head_tail_text,
-    fetch_pages_plain_text_parallel,
-    read_pages_with_goal_parallel,
+    _PLAIN_FULL_ABSOLUTE_MAX_CHARS,  # pyright: ignore[reportPrivateUsage]
+    _PLAIN_HEAD_TAIL_DEFAULT_HEAD,  # pyright: ignore[reportPrivateUsage]
+    _PLAIN_HEAD_TAIL_DEFAULT_TAIL,  # pyright: ignore[reportPrivateUsage]
+    _READER_MAX_TEXT_CHARS,  # pyright: ignore[reportPrivateUsage]
+    _emit_plain_page,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+    _head_tail_text,  # pyright: ignore[reportPrivateUsage]
+    fetch_pages_plain_text_parallel,  # pyright: ignore[reportUnknownVariableType]
+    read_pages_with_goal_parallel,  # pyright: ignore[reportUnknownVariableType]
 )
 
 # 百度临时链接解析：并行将 baidu.com/link?url=... 解析为最终 URL
@@ -55,7 +55,7 @@ def _resolve_proxy_for_url(url: str, *, use_proxy: bool | None = None) -> str | 
 def _coerce_use_proxy(value: Any) -> bool | None:
     """把模型传来的 use_proxy 归一成 True / False / None（不填即自动）。"""
     try:
-        from common.proxy_config import coerce_use_proxy
+        from common.proxy_config import coerce_use_proxy  # pyright: ignore[reportUnknownVariableType] —— proxy_config.py 参数无标注，跨目录不在本次改动范围
         return coerce_use_proxy(value)
     except Exception:
         return value if isinstance(value, bool) else None
@@ -86,8 +86,8 @@ async def _resolve_baidu_result_urls(results: list[dict[str, Any]], engine: str)
     """仅当 engine 为 baidu 时，并行将结果中的临时链接解析为实际 URL；否则原样返回。"""
     if (engine or "").strip().lower() != "baidu" or not results:
         return results
-    out = []
-    tasks = []
+    out: list[dict[str, Any]] = []
+    tasks: list[tuple[int, Coroutine[Any, Any, str]]] = []
     for r in results:
         u = (r.get("url") or "").strip()
         if _RESOLVE_BAIDU_LINK_MARKER in u:
@@ -101,11 +101,6 @@ async def _resolve_baidu_result_urls(results: list[dict[str, Any]], engine: str)
         if isinstance(res, str):
             out[i]["url"] = res
     return out
-
-
-def _default_headless() -> bool:
-    """无 DISPLAY 时默认 True，便于 Linux 无显卡服务器直接跑浏览器路径。"""
-    return (os.environ.get("DISPLAY") or "").strip() == ""
 
 
 # 对模型暴露的搜索模式（仅 API，无硬爬）
@@ -157,7 +152,7 @@ async def multi_web_search_handler(
     数量控制：results_per_query 为每条 query 要的结果数（默认 10）；
     top_n：合并去重后若结果数大于 top_n（且 top_n>0），则用 LLM 筛出 top_n 条；search_goal 为批量搜索的总目标。
     """
-    if not isinstance(queries, list):
+    if not isinstance(queries, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 工具由 Agent 按 JSON 调用，实参形状不受静态类型约束，需容错单条字符串误传
         queries = [queries] if queries is not None else []
     q_list = [str(q).strip() for q in queries if str(q).strip()]
     mode = (search_mode or SEARCH_MODE_TENCENT_API).strip().lower()
@@ -175,8 +170,8 @@ async def multi_web_search_handler(
         result = await asyncio.to_thread(tencent_web_search, q_list, results_per_query=results_per_query)
         if not result.get("success"):
             return {"success": False, "error": result.get("error") or "腾讯云搜索失败", "search_mode_used": SEARCH_MODE_TENCENT_API}
-        results = result.get("results") or []
-        top_n_val = max(0, int(top_n)) if top_n is not None else 0
+        results: list[dict[str, Any]] = result.get("results") or []
+        top_n_val = max(0, int(top_n)) if top_n is not None else 0  # pyright: ignore[reportUnnecessaryComparison] —— 工具由 Agent 按 JSON 调用，实参可能显式传 null，绕开签名默认值
         if top_n_val > 0 and len(results) > top_n_val:
             t_tn0 = time.perf_counter()
             results = await asyncio.to_thread(
@@ -206,7 +201,7 @@ async def multi_web_search_handler(
         serpapi_engine = _SERPAPI_MODE_ENGINE[mode]
         serpapi_key = kwargs.get("serpapi_api_key") or os.environ.get("SERPAPI_API_KEY")
         try:
-            import config as _config
+            import config as _config  # type: ignore
             serpapi_key = serpapi_key or getattr(_config, "SERPAPI_API_KEY", None)
         except Exception:
             pass
@@ -219,8 +214,8 @@ async def multi_web_search_handler(
         )
         if not result.get("success"):
             return {"success": False, "error": result.get("error") or "SerpAPI 失败", "search_mode_used": mode}
-        results = result.get("results") or []
-        top_n_val = max(0, int(top_n)) if top_n is not None else 0
+        results: list[dict[str, Any]] = result.get("results") or []
+        top_n_val = max(0, int(top_n)) if top_n is not None else 0  # pyright: ignore[reportUnnecessaryComparison] —— 工具由 Agent 按 JSON 调用，实参可能显式传 null，绕开签名默认值
         if top_n_val > 0 and len(results) > top_n_val:
             t_tn0 = time.perf_counter()
             results = await asyncio.to_thread(
@@ -264,13 +259,13 @@ async def _fetch_url_rendered_summarized(
     litellm_api_base: str | None = None,
     summarizer_model_id: str | None = None,
     use_proxy: bool | None = None,
-    stream_sink: Callable[[dict], None] | None = None,
+    stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     fetch_url_rendered(summarize=true) 的实现：并行有目标阅读，抓取后交概括模型产出摘要/要点。
     默认无头浏览器（Playwright）抓取、走代理；不传 use_browser 时即用浏览器。
     """
-    if items is None or not isinstance(items, list):
+    if items is None or not isinstance(items, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 工具由 Agent 按 JSON 调用，实参形状不受静态类型约束
         return {"success": False, "error": "items 不能为空，且需为列表"}
     if not items:
         return {"success": False, "error": "items 不能为空，且需为列表"}
@@ -306,7 +301,7 @@ async def _fetch_pages_write_flowdoc_for_page(
     parent_id: str,
     base_url: str,
     auth_header: str,
-    stream_sink: Callable[[dict], None] | None = None,
+    stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> None:
     """将 page 中待写入的 text_full 导入 FlowDoc，并写入 doc_id / 错误信息。"""
     text_full = page.pop("text_full", None)
@@ -358,7 +353,7 @@ async def _fetch_url_rendered_plain(
     use_proxy: bool | None = None,
     _flowdoc_base_url: str | None = None,
     _flowdoc_auth_header: str | None = None,
-    stream_sink: Callable[[dict], None] | None = None,
+    stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     fetch_url_rendered(summarize=false，默认) 的实现：批量并行抓取页面「原文」。
@@ -366,7 +361,7 @@ async def _fetch_url_rendered_plain(
     瘦身后用纯代码去残留 HTML 标签得到 text_plain。
     oversize_policy：默认 **flowdoc**（超长时首尾进上下文、全文写入 FlowDoc 供慢慢读）；可选 head_tail 仅首尾、full 尽量全文（有硬上限）。
     """
-    if items is None or not isinstance(items, list):
+    if items is None or not isinstance(items, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 工具由 Agent 按 JSON 调用，实参形状不受静态类型约束
         return {"success": False, "error": "items 不能为空，且需为列表"}
     if not items:
         return {"success": False, "error": "items 不能为空，且需为列表"}
@@ -427,7 +422,14 @@ async def _fetch_url_rendered_plain(
     auth_header = (_flowdoc_auth_header or "").strip()
     pages = result.get("pages")
     if isinstance(pages, dict) and pol == "flowdoc":
-        pending = [(k, p) for k, p in pages.items() if isinstance(p, dict) and p.get("pending_flowdoc")]
+        pages = cast(Dict[str, Any], pages)
+        pending: list[tuple[str, Dict[str, Any]]] = []
+        for k, p in pages.items():
+            if not isinstance(p, dict):
+                continue
+            p = cast(Dict[str, Any], p)
+            if p.get("pending_flowdoc"):
+                pending.append((k, p))
         if pending:
             if not base_url or not auth_header:
                 for k, p in pending:
@@ -455,11 +457,13 @@ async def _fetch_url_rendered_plain(
                     ]
                 )
     elif isinstance(pages, dict):
-        for p in pages.values():
-            if isinstance(p, dict) and p.get("text_full") is not None:
-                p.pop("text_full", None)
-            if isinstance(p, dict):
-                p.pop("pending_flowdoc", None)
+        pages = cast(Dict[str, Any], pages)
+        for pv in pages.values():
+            if isinstance(pv, dict):
+                pv = cast(Dict[str, Any], pv)
+                if pv.get("text_full") is not None:
+                    pv.pop("text_full", None)
+                pv.pop("pending_flowdoc", None)
 
     result["summarize"] = False
     return result
@@ -485,7 +489,7 @@ async def fetch_url_rendered_handler(
     summarizer_model_id: str | None = None,
     _flowdoc_base_url: str | None = None,
     _flowdoc_auth_header: str | None = None,
-    stream_sink: Callable[[dict], None] | None = None,
+    stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
     读网页的主力工具：**永远经无头浏览器渲染**后取正文（不做「先 HTTP 再升级浏览器」的判断，
@@ -778,7 +782,7 @@ async def fetch_url_handler(
     up = _coerce_use_proxy(use_proxy)
 
     try:
-        import httpx
+        import httpx  # noqa: F401  # pyright: ignore[reportUnusedImport] —— 仅用于提前探测未安装 httpx；实际请求在 _fetch_url_one 内部各自 import
     except ImportError:
         return {"success": False, "error": "未安装 httpx，请 pip install httpx"}
 
@@ -829,7 +833,7 @@ async def web_search_handler(
         )
         if not result.get("success"):
             return {"success": False, "error": result.get("error") or "搜索失败"}
-        results = result.get("results") or []
+        results: list[dict[str, Any]] = result.get("results") or []
         t_resolve_0 = time.perf_counter()
         results = await _resolve_baidu_result_urls(results, engine)
         t_resolve_1 = time.perf_counter()

@@ -22,17 +22,21 @@ import os
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Optional
+from typing import Optional
 
 import app_state
 from flops_agent.entities.agent import Agent
 from flops_agent.entities.query import Query
 from flops_agent.entities.session import Session
 from helpers.model_config import get_conversation_model
-from tools.memory_steward import _run_memory_steward_background_serialized
-from tools.message_normalize import _extract_text_from_message_content
+from tools.memory_steward import (
+    _run_memory_steward_background_serialized,  # pyright: ignore[reportPrivateUsage]
+)
+from tools.message_normalize import (
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
+)
 
-from .flops_runner import _time_offset
+from .flops_runner import _time_offset  # pyright: ignore[reportPrivateUsage]
 
 
 def _steward_enabled() -> bool:
@@ -114,7 +118,10 @@ class FlopsAgent(Agent):
         `build_chat_system_prompt_content` 的前两段逐字相同（golden system 锁）。
         ``agent_id`` 产品扩展 kwarg，语义同 :meth:`FlopsMemory.recall`。"""
         from agentf_system.storage import ensure_agent_soul_file_exists, get_soul_text_for_agent
-        from llm_system.prompts import _SOUL_DEFER_IDENTITY_LEAD, format_user_soul_system_section
+        from llm_system.prompts import (
+            _SOUL_DEFER_IDENTITY_LEAD,  # pyright: ignore[reportPrivateUsage]
+            format_user_soul_system_section,
+        )
         if session is None:
             return ""
         r = app_state.redis_client_user

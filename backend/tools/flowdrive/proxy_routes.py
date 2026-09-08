@@ -6,16 +6,19 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, cast
 from urllib.parse import quote
 
 import httpx
 from fastapi import Depends, HTTPException, Request
 
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
 try:
-    from config import FLOWDRIVE_API_BASE as _CONFIG_FLOWDRIVE_API_BASE
+    from config import FLOWDRIVE_API_BASE as _CONFIG_FLOWDRIVE_API_BASE  # type: ignore
 except ImportError:
-    _CONFIG_FLOWDRIVE_API_BASE = ""
+    _CONFIG_FLOWDRIVE_API_BASE = ""  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化，非运行时可变状态
 
 
 def flowdrive_api_base() -> str:
@@ -33,11 +36,11 @@ def _bearer_from_request(request: Request) -> str:
     return auth
 
 
-def register_flowdrive_proxy_routes(app, get_current_user_id) -> None:
+def register_flowdrive_proxy_routes(app: "FastAPI", get_current_user_id: Callable[..., Any]) -> None:
     """注册 GET /api/drive/ls、GET /api/drive/file/{id}（仅 JSON 元数据）。"""
 
     @app.get("/api/drive/ls")
-    async def api_drive_ls(
+    async def api_drive_ls(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         request: Request,
         parent_id: Optional[str] = None,
         user_id: str = Depends(get_current_user_id),
@@ -78,10 +81,11 @@ def register_flowdrive_proxy_routes(app, get_current_user_id) -> None:
             files = fr.json()
             if not isinstance(files, list):
                 raise HTTPException(status_code=502, detail="unexpected drive /files response")
+            files = cast(List[Any], files)
             return {"parent_id": resolved, "files": files}
 
     @app.get("/api/drive/file/{file_id}")
-    async def api_drive_file_meta(
+    async def api_drive_file_meta(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         request: Request,
         file_id: str,
         user_id: str = Depends(get_current_user_id),

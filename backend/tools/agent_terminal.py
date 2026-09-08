@@ -40,9 +40,9 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
-from tools.sensitive_review import _scan_sensitive_local_exec_command
+from tools.sensitive_review import _scan_sensitive_local_exec_command  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 
@@ -183,7 +183,7 @@ def read_agent_terminal(redis_client: Any, user_id: str, device_id: str, term_id
         obj = json.loads(raw)
     except Exception:  # noqa: BLE001 — 旧格式 "1"
         return {}
-    return obj if isinstance(obj, dict) else {}
+    return cast(Dict[str, Any], obj) if isinstance(obj, dict) else {}
 
 
 def forget_agent_terminal(
@@ -236,7 +236,7 @@ def list_conversation_agent_terminals(
         logger.warning("read agent terminal index failed conv=%s: %s", conversation_id, e)
         return []
     out: List[Dict[str, str]] = []
-    for m in members or []:
+    for m in cast(List[Any], members or []):
         parsed = parse_agent_terminal_member(m)
         if parsed is None:
             continue
@@ -272,11 +272,14 @@ def reconcile_agent_terminals(
         if not isinstance(res, dict) or not res.get("ok"):
             offline_devices.append(device_id)
             continue
-        live = {
-            str(t.get("term_id") or ""): t
-            for t in (res.get("terminals") or [])
-            if isinstance(t, dict) and t.get("alive")
-        }
+        live: Dict[str, Dict[str, Any]] = {}
+        for t_any in cast(List[Any], res.get("terminals") or []):
+            if not isinstance(t_any, dict):
+                continue
+            t = cast(Dict[str, Any], t_any)
+            if not t.get("alive"):
+                continue
+            live[str(t.get("term_id") or "")] = t
         for term_id in by_device[device_id]:
             sess = live.get(term_id)
             if sess is None:
@@ -325,11 +328,14 @@ def _normalized_keys(keys: Any) -> List[str]:
     """把 ``keys`` 参数归一成小写名字列表。模型偶尔会传字符串而不是数组，一并认了。"""
     if keys is None:
         return []
+    keys_seq: List[Any]
     if isinstance(keys, str):
-        keys = [keys]
-    if not isinstance(keys, (list, tuple)):
+        keys_seq = [keys]
+    elif isinstance(keys, (list, tuple)):
+        keys_seq = list(cast(List[Any], keys))
+    else:
         return []
-    return [str(k).strip().lower() for k in keys if str(k).strip()]
+    return [str(k).strip().lower() for k in keys_seq if str(k).strip()]
 
 
 def unknown_terminal_keys(keys: Any) -> List[str]:
@@ -368,11 +374,13 @@ def terminal_continuation_hint(read_after: Any) -> Optional[str]:
     """
     if not isinstance(read_after, dict):
         return None
-    lines = read_after.get("lines")
+    read_after_d = cast(Dict[str, Any], read_after)
+    lines = read_after_d.get("lines")
     if not isinstance(lines, list):
         return None
+    lines_list = cast(List[Any], lines)
     last = None
-    for ln in reversed(lines):
+    for ln in reversed(lines_list):
         if isinstance(ln, str) and ln.strip():
             last = ln.strip()
             break

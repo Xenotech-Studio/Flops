@@ -68,7 +68,7 @@ def _get_flowdoc_config(
     conversation_id: str,
     *,
     flops_authorization: Optional[str] = None,
-) -> tuple:
+) -> Tuple[str, str]:
     """
     获取 FlowDoc API 的 base_url 与 auth_header。凭证按 **user_id 实时查库**、与对话解耦
     （原「登录凭证快照进会话 meta」的机制已废弃，见 store.apply_flowdoc_auth_meta 空实现）：
@@ -179,11 +179,11 @@ _FLOWDOC_MUTATING_TOOLS = frozenset({"doc_write_as_md", "doc_edit_as_md", "doc_p
 async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     *,
     tool_name: str,
-    parsed_tool_args: dict,
+    parsed_tool_args: Dict[str, Any],
     user_id: str,
     conversation_id: str,
     flops_authorization: Optional[str],
-    tool_calls_dict: List[dict],
+    tool_calls_dict: List[Dict[str, Any]],
     assistant_msg: Dict[str, Any],
     slot_index: int,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:

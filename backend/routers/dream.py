@@ -17,7 +17,7 @@ import contextlib
 import os
 import uuid
 from datetime import datetime
-from typing import Iterator, Optional
+from typing import Any, Dict, Generator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -35,7 +35,7 @@ _DREAM_TICK_LOCK_TTL = 3000
 
 
 @contextlib.contextmanager
-def _request_kagent_context(request: Request) -> Iterator[None]:
+def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     """带 X-Flops-K-Agent-Wire 就解出 K_agent 塞 contextvar；无则不设（加密 agent 上层会拒）。
 
     与 routers/agentf.py._request_kagent_context 同形态。
@@ -135,7 +135,7 @@ async def trigger_dream(
 
 
 @router.post("/internal/dream/tick")
-async def dream_tick(request: Request):
+async def dream_tick(request: Request) -> Dict[str, Any]:
     """cron 心跳入口：仅 127.0.0.1 + 内部 token。
 
     设备协助解密（compute_kagent_wire）为后续步骤——本 skeleton 先做鉴权 + tick 锁 +

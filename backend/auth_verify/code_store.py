@@ -27,6 +27,10 @@ import json
 import re
 import secrets
 import time
+from typing import TYPE_CHECKING, Any, Dict, Optional
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 # ── 通道标识 ────────────────────────────────────────────────────────────────
 CHANNEL_EMAIL = "email"
@@ -76,7 +80,7 @@ def gen_token() -> str:
     return secrets.token_urlsafe(24)
 
 
-def normalize_phone(raw: str) -> str | None:
+def normalize_phone(raw: Any) -> Optional[str]:
     """把用户各种写法收敛成 E.164（发送通道要求这个格式）。
 
     接受 '13800138000' / '+8613800138000' / '8613800138000' / '138 0013-8000'，
@@ -127,13 +131,13 @@ def _token_prefix(ch: str = CHANNEL_EMAIL) -> str:
 
 # ── 验证码 ──────────────────────────────────────────────────────────────────
 
-def store_code(r, target: str, code: str, ch: str = CHANNEL_EMAIL) -> None:
+def store_code(r: "SyncRedisLike", target: str, code: str, ch: str = CHANNEL_EMAIL) -> None:
     key = _CODE_PREFIX_TMPL.format(ch=ch) + _norm(target, ch)
     payload = {"code": code, "attempts": 0, "created_at": time.time()}
     r.setex(key, code_ttl(ch), json.dumps(payload))
 
 
-def get_code(r, target: str, ch: str = CHANNEL_EMAIL):
+def get_code(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> Optional[Dict[str, Any]]:
     raw = r.get(_CODE_PREFIX_TMPL.format(ch=ch) + _norm(target, ch))
     if not raw:
         return None
@@ -145,7 +149,7 @@ def get_code(r, target: str, ch: str = CHANNEL_EMAIL):
         return None
 
 
-def bump_attempts(r, target: str, ch: str = CHANNEL_EMAIL):
+def bump_attempts(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> Optional[Dict[str, Any]]:
     key = _CODE_PREFIX_TMPL.format(ch=ch) + _norm(target, ch)
     raw = r.get(key)
     if not raw:
@@ -160,7 +164,7 @@ def bump_attempts(r, target: str, ch: str = CHANNEL_EMAIL):
     return data
 
 
-def consume_code(r, target: str, ch: str = CHANNEL_EMAIL) -> None:
+def consume_code(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> None:
     r.delete(_CODE_PREFIX_TMPL.format(ch=ch) + _norm(target, ch))
 
 
@@ -169,15 +173,15 @@ def consume_code(r, target: str, ch: str = CHANNEL_EMAIL) -> None:
 # 现在只服务 send_email_code / recovery_request。函数本身仍是通道无关的，
 # 将来若有别的通道需要自管频率，直接传 ch 即可。
 
-def cooldown_active(r, target: str, ch: str = CHANNEL_EMAIL) -> bool:
+def cooldown_active(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> bool:
     return bool(r.exists(_COOL_PREFIX_TMPL.format(ch=ch) + _norm(target, ch)))
 
 
-def set_cooldown(r, target: str, ch: str = CHANNEL_EMAIL) -> None:
+def set_cooldown(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> None:
     r.setex(_COOL_PREFIX_TMPL.format(ch=ch) + _norm(target, ch), RESEND_COOLDOWN, "1")
 
 
-def incr_daily(r, target: str, ch: str = CHANNEL_EMAIL) -> int:
+def incr_daily(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> int:
     today = time.strftime("%Y%m%d")
     key = _DAILY_PREFIX_TMPL.format(ch=ch) + today + ":" + _norm(target, ch)
     n = r.incr(key)
@@ -188,13 +192,13 @@ def incr_daily(r, target: str, ch: str = CHANNEL_EMAIL) -> int:
 
 # ── 一次性 verify_token ─────────────────────────────────────────────────────
 
-def store_token(r, target: str, ch: str = CHANNEL_EMAIL) -> str:
+def store_token(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> str:
     token = gen_token()
     r.setex(_token_prefix(ch) + token, token_ttl(ch), _norm(target, ch))
     return token
 
 
-def consume_token(r, token: str, ch: str = CHANNEL_EMAIL):
+def consume_token(r: "SyncRedisLike", token: str, ch: str = CHANNEL_EMAIL) -> Optional[str]:
     """读取并删除；返回该 token 绑定的目标（email 或 E.164 手机号），无效返回 None。
 
     只在 `ch` 对应的命名空间里查——跨通道的 token 在这里天然查不到。
@@ -211,7 +215,7 @@ def consume_token(r, token: str, ch: str = CHANNEL_EMAIL):
 
 # ── 反查索引 ────────────────────────────────────────────────────────────────
 
-def get_owner(r, target: str, ch: str = CHANNEL_EMAIL):
+def get_owner(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> Optional[str]:
     """target → user_id；未被占用返回 None。"""
     normalized = _norm(target, ch)
     if not normalized:
@@ -222,24 +226,24 @@ def get_owner(r, target: str, ch: str = CHANNEL_EMAIL):
     return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
 
 
-def email_taken(r, email: str) -> bool:
+def email_taken(r: "SyncRedisLike", email: str) -> bool:
     return bool(r.exists(EMAIL_INDEX_PREFIX + _norm(email)))
 
 
-def set_email_index(r, email: str, user_id: str) -> None:
+def set_email_index(r: "SyncRedisLike", email: str, user_id: str) -> None:
     r.set(EMAIL_INDEX_PREFIX + _norm(email), user_id)
 
 
-def phone_taken(r, phone: str) -> bool:
+def phone_taken(r: "SyncRedisLike", phone: str) -> bool:
     normalized = _norm(phone, CHANNEL_PHONE)
     return bool(normalized) and bool(r.exists(PHONE_INDEX_PREFIX + normalized))
 
 
-def get_phone_owner(r, phone: str):
+def get_phone_owner(r: "SyncRedisLike", phone: str) -> Optional[str]:
     return get_owner(r, phone, CHANNEL_PHONE)
 
 
-def set_phone_index(r, phone: str, user_id: str) -> None:
+def set_phone_index(r: "SyncRedisLike", phone: str, user_id: str) -> None:
     normalized = _norm(phone, CHANNEL_PHONE)
     if not normalized:
         raise ValueError("set_phone_index: 手机号无法规范化")

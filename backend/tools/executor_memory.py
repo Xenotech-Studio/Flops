@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import json
 import logging
-import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 logger = logging.getLogger(__name__)
 
 # ── late-bound server dep（由 server.py 启动时注入）──
 from datetime import datetime  # noqa: E402
 
-redis_client_user = None
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
+
+redis_client_user: "Optional[SyncRedisLike]" = None
 
 
 def _executor_memory_key(user_id: str) -> str:
@@ -55,8 +57,9 @@ def _load_executor_memory(user_id: str) -> Dict[str, Any]:
         return {"version": 1, "updated_at": "", "by_capability": {}, "by_tool": {}}
     try:
         raw = redis_client_user.get(key)
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
+        parsed_raw = json.loads(raw)
+        if isinstance(parsed_raw, dict):
+            parsed = cast(Dict[str, Any], parsed_raw)
             parsed.setdefault("version", 1)
             parsed.setdefault("by_capability", {})
             parsed.setdefault("by_tool", {})
@@ -94,37 +97,47 @@ def _record_executor_memory_success(
     if not device_id or not tool_name:
         return
     mem = _load_executor_memory(user_id)
-    by_cap = mem.get("by_capability")
-    by_tool = mem.get("by_tool")
-    if not isinstance(by_cap, dict):
+    by_cap_raw = mem.get("by_capability")
+    by_tool_raw = mem.get("by_tool")
+    if isinstance(by_cap_raw, dict):
+        by_cap = cast(Dict[str, Any], by_cap_raw)
+    else:
         by_cap = {}
         mem["by_capability"] = by_cap
-    if not isinstance(by_tool, dict):
+    if isinstance(by_tool_raw, dict):
+        by_tool = cast(Dict[str, Any], by_tool_raw)
+    else:
         by_tool = {}
         mem["by_tool"] = by_tool
 
     now = datetime.now().isoformat()
     # 按工具统计
-    tool_map = by_tool.get(tool_name)
-    if not isinstance(tool_map, dict):
+    tool_map_raw = by_tool.get(tool_name)
+    if isinstance(tool_map_raw, dict):
+        tool_map = cast(Dict[str, Any], tool_map_raw)
+    else:
         tool_map = {}
         by_tool[tool_name] = tool_map
-    tool_stats = tool_map.get(device_id) if isinstance(tool_map.get(device_id), dict) else {}
+    tool_stats_raw = tool_map.get(device_id)
+    tool_stats: Dict[str, Any] = cast(Dict[str, Any], tool_stats_raw) if isinstance(tool_stats_raw, dict) else {}
     tool_stats["count"] = int(tool_stats.get("count") or 0) + 1
     tool_stats["last_used_at"] = now
     tool_map[device_id] = tool_stats
 
     # 按能力统计
-    if isinstance(required_capabilities, list):
+    if isinstance(required_capabilities, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— required_capabilities 源自工具路由配置，非纯内部构造，防形态偏差
         for cap in required_capabilities:
-            if not isinstance(cap, str) or not cap.strip():
+            if not cap.strip():
                 continue
             cap = cap.strip()
-            cap_map = by_cap.get(cap)
-            if not isinstance(cap_map, dict):
+            cap_map_raw = by_cap.get(cap)
+            if isinstance(cap_map_raw, dict):
+                cap_map = cast(Dict[str, Any], cap_map_raw)
+            else:
                 cap_map = {}
                 by_cap[cap] = cap_map
-            cap_stats = cap_map.get(device_id) if isinstance(cap_map.get(device_id), dict) else {}
+            cap_stats_raw = cap_map.get(device_id)
+            cap_stats: Dict[str, Any] = cast(Dict[str, Any], cap_stats_raw) if isinstance(cap_stats_raw, dict) else {}
             cap_stats["count"] = int(cap_stats.get("count") or 0) + 1
             cap_stats["last_used_at"] = now
             cap_map[device_id] = cap_stats

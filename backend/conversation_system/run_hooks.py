@@ -7,11 +7,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import os
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger("server.conversation_hooks")
 
@@ -22,23 +20,23 @@ class RunLifecycleHooks:
     def __init__(
         self,
         *,
-        conversation_store,            # ConversationStore
-        redis_client_user,
+        conversation_store: Any,            # ConversationStore
+        redis_client_user: Any,
         user_id: str,
         conversation_id: str,
         request_id: str,
         request_start_time: float,
-        get_time_offset,                # callable(float) -> str
-        pending_task_events_key,        # callable(str, str) -> str
-        _drain_pending_task_events_into_messages,  # callable
-        _assistant_with_reasoning=None,  # 已废弃（filler 随 zombie bug 修复移除），兼容保留
-        schedule_async_compaction_if_idle,
-        await_context_compaction_if_past_hard_limit,
+        get_time_offset: Callable[[float], str],
+        pending_task_events_key: Callable[[str, str], str],
+        _drain_pending_task_events_into_messages: Callable[..., Any],
+        _assistant_with_reasoning: Any = None,  # 已废弃（filler 随 zombie bug 修复移除），兼容保留
+        schedule_async_compaction_if_idle: Callable[..., Any],
+        await_context_compaction_if_past_hard_limit: Callable[..., Any],
         key: str = "",                  # meta redis key
         primary_cc: int = 0,
         tools_cc: int = 0,
         main_model_for_compress: str = "",
-        meta: dict | None = None,
+        meta: Optional[Dict[str, Any]] = None,
     ):
         self._store = conversation_store
         self._redis = redis_client_user
@@ -106,7 +104,7 @@ class RunLifecycleHooks:
     # ── step-level ───────────────────────────────────────────
 
     def persist_after_interrupt(
-        self, meta: dict, messages: list
+        self, meta: Dict[str, Any], messages: List[Any]
     ) -> None:
         """持久化中断后的 meta + messages（cancel / error / tool 结果后）。"""
         try:
@@ -124,13 +122,13 @@ class RunLifecycleHooks:
 
     def try_drain_at_turn_end(
         self,
-        meta: dict,
-        messages: list,
-        llm_messages: list,
+        meta: Dict[str, Any],
+        messages: List[Any],
+        llm_messages: List[Any],
         *,
         assistant_text: str = "",
         reasoning_text: str = "",
-    ) -> list | None:
+    ) -> Optional[List[Any]]:
         """收束点：若 pending_task_events 非空则 drain 进 messages。
 
         只在真正的收束点被调（FlopsRunner.should_continue 的 had_tools 门禁），

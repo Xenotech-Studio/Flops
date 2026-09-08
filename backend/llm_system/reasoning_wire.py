@@ -7,7 +7,7 @@ Flops 在 Redis 与内部逻辑中优先使用 **reasoning_content** 作为统�
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 # 从消息 dict 中读取时尝试的键顺序（与流式 delta 上常用字段对齐）
 _INBOUND_REASONING_ALIASES = ("reasoning_content", "thinking", "reasoning")
@@ -15,7 +15,8 @@ _INBOUND_REASONING_ALIASES = ("reasoning_content", "thinking", "reasoning")
 
 def extract_canonical_reasoning_text(m: Dict[str, Any]) -> str:
     """从单条 message 中取出非空的推理文本（多别名择一）。"""
-    if not isinstance(m, dict) or m.get("role") != "assistant":
+    # 类型标注是契约；跨多模块调用（含解密后的历史消息），防调用方传入非 dict
+    if not isinstance(m, dict) or m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance]
         return ""
     for k in _INBOUND_REASONING_ALIASES:
         v = m.get(k)
@@ -29,7 +30,7 @@ def merge_reasoning_aliases_to_canonical(m: Dict[str, Any]) -> None:
     将 thinking / reasoning 等合并进 reasoning_content 并仅保留统一键（助理消息就地修改）。
     无推理内容时不动。
     """
-    if not isinstance(m, dict) or m.get("role") != "assistant":
+    if not isinstance(m, dict) or m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance]
         return
     text = extract_canonical_reasoning_text(m)
     if not text:
@@ -70,7 +71,10 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
     out = copy.deepcopy(messages)
     wire_key = reasoning_wire_key_for_model(model_id)
     for m in out:
-        if not isinstance(m, dict) or m.get("role") != "assistant":
+        if not isinstance(m, dict):
+            continue
+        m = cast(Dict[str, Any], m)
+        if m.get("role") != "assistant":
             continue
         text = extract_canonical_reasoning_text(m)
         for k in _INBOUND_REASONING_ALIASES:
@@ -84,8 +88,8 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
             _tc = m.get("tool_calls")
             _tc_valid = (
                 isinstance(_tc, list)
-                and len(_tc) > 0
-                and all(isinstance(_t, dict) for _t in _tc)
+                and len(cast(List[Any], _tc)) > 0
+                and all(isinstance(_t, dict) for _t in cast(List[Any], _tc))
             )
             if not _tc_valid:
                 m.pop("tool_calls", None)

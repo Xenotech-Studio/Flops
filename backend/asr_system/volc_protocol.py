@@ -22,7 +22,11 @@ import gzip
 import json
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
+
 
 PROTOCOL_VERSION = 0b0001
 HEADER_SIZE_UNITS = 0b0001  # 1 × 4 字节
@@ -104,14 +108,14 @@ class ServerFrame:
     kind: str
     sequence: Optional[int] = None
     is_last: bool = False
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: Dict[str, Any] = field(default_factory=_empty_dict)
     error_code: Optional[int] = None
     error_message: str = ""
 
     @property
     def result(self) -> Dict[str, Any]:
         r = self.payload.get("result")
-        return r if isinstance(r, dict) else {}
+        return cast(Dict[str, Any], r) if isinstance(r, dict) else {}
 
 
 def parse_server_frame(data: bytes) -> ServerFrame:

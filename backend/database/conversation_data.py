@@ -14,9 +14,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Dict, cast
 
-from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 # meta_json 解析是会话列表的热点：GET /api/conversations 全量一次要解 900+ 条 / 11.6MB，
 # stdlib json 实测 139ms、orjson 70ms（2.0×）。orjson 不在硬依赖里，缺了就退回 stdlib。
@@ -33,7 +33,9 @@ try:  # pragma: no cover - 取决于部署环境是否装了 orjson
             return json.loads(raw)
 
 except ImportError:  # pragma: no cover
-    _loads = json.loads
+
+    def _loads(raw: Any) -> Any:
+        return json.loads(raw)
 
 TABLE_NAME = "conversations"
 
@@ -100,7 +102,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         except ValueError:  # json / orjson 的 JSONDecodeError 都是 ValueError 子类
             loaded = None
         if isinstance(loaded, dict):
-            meta = loaded
+            meta = cast(Dict[str, Any], loaded)
     return {
         "id": row["id"],
         "user_id": row["user_id"],
@@ -135,7 +137,7 @@ def save_conversation(conv: dict[str, Any]) -> None:
     Raises ``TypeError`` / ``ValueError`` on bad input — never silently
     swallows.
     """
-    if not isinstance(conv, dict):
+    if not isinstance(conv, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"conv must be dict, got {type(conv).__name__}")
     cid = _require_nonempty_str(conv.get("id"), "conv['id']")
     uid = _require_nonempty_str(conv.get("user_id"), "conv['user_id']")
@@ -230,9 +232,9 @@ def delete_conversation(conv_id: str) -> bool:
 
 def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
     """Return (limit, offset). page is 1-indexed; page_size clamped to _LIST_MAX."""
-    if not isinstance(page, int) or page < 1:
+    if not isinstance(page, int) or page < 1:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         page = 1
-    if not isinstance(page_size, int) or page_size <= 0:
+    if not isinstance(page_size, int) or page_size <= 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return 0, 0
     limit = min(page_size, _LIST_MAX)
     return limit, (page - 1) * limit
@@ -366,9 +368,9 @@ def list_user_conversations_slice(
     a page. ``limit`` is clamped to ``_LIST_MAX``.
     """
     _require_nonempty_str(user_id, "user_id")
-    if not isinstance(limit, int) or limit <= 0:
+    if not isinstance(limit, int) or limit <= 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return []
-    if not isinstance(offset, int) or offset < 0:
+    if not isinstance(offset, int) or offset < 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         offset = 0
     rows = get_conn().execute(
         """

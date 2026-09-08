@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Dict, List, cast
 
-from .store_patch import _decode_redis_value
+from .store_patch import _decode_redis_value  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 from .worker import enqueue_preview_job
 
 
@@ -43,23 +43,26 @@ def recover_pending_on_boot(r: Any, *, max_scan: int = 50000) -> int:
             items = meta.get("attachments")
             if not isinstance(items, list):
                 continue
-            for it in items:
-                if not isinstance(it, dict):
+            for it_raw in cast(List[Any], items):
+                if not isinstance(it_raw, dict):
                     continue
+                it = cast(Dict[str, Any], it_raw)
                 pv = it.get("preview")
                 if not isinstance(pv, dict):
                     continue
+                pv = cast(Dict[str, Any], pv)
                 if pv.get("state") != "pending":
                     continue
                 url = str(it.get("url") or "").strip()
                 if not url:
                     continue
                 key = conv_key.decode("utf-8") if isinstance(conv_key, bytes) else str(conv_key)
+                mt = it.get("mime_type")
                 if enqueue_preview_job(
                     key,
                     url,
                     filename=str(it.get("filename") or ""),
-                    mime_type=it.get("mime_type") if isinstance(it.get("mime_type"), str) else None,
+                    mime_type=mt if isinstance(mt, str) else None,
                 ):
                     n += 1
     except Exception:

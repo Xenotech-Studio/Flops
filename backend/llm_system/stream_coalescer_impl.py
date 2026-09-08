@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from flops_agent.engine.execution import LogWrite
 
@@ -49,16 +49,16 @@ def _inplace_snapshot_enabled() -> bool:
 def _get_at_path(root: Any, path_str: str) -> Any:
     if not path_str:
         return root
-    cur = root
+    cur: Any = root
     for p in path_str.split("."):
         if not p:
             continue
         if cur is None or not isinstance(cur, (dict, list)):
             return None
         if p.isdigit() and isinstance(cur, list):
-            cur = cur[int(p)]
+            cur = cast(List[Any], cur)[int(p)]
         elif isinstance(cur, dict):
-            cur = cur.get(p)
+            cur = cast(Dict[str, Any], cur).get(p)
         else:
             return None
     return cur
@@ -73,6 +73,7 @@ def _set_at_path(root: Any, path_str: str, value: Any) -> None:
         nxt = parts[i + 1]
         next_is_index = nxt.isdigit()
         if p.isdigit() and isinstance(cur, list):
+            cur = cast(List[Any], cur)
             idx = int(p)
             while len(cur) <= idx:
                 cur.append([] if next_is_index else {})
@@ -80,41 +81,50 @@ def _set_at_path(root: Any, path_str: str, value: Any) -> None:
                 cur[idx] = [] if next_is_index else {}
             cur = cur[idx]
         elif isinstance(cur, dict):
+            cur = cast(Dict[str, Any], cur)
             if p not in cur or cur[p] is None or not isinstance(cur[p], (dict, list)):
                 cur[p] = [] if next_is_index else {}
             cur = cur[p]
     last = parts[-1]
     if last.isdigit() and isinstance(cur, list):
+        cur = cast(List[Any], cur)
         idx = int(last)
         while len(cur) <= idx:
             cur.append(None)
         cur[idx] = value
     elif isinstance(cur, dict):
-        cur[last] = value
+        cast(Dict[str, Any], cur)[last] = value
 
 
-def _append_at_path(root: Any, path_str: str, suffix: str) -> None:
-    if not isinstance(suffix, str):
+def _append_at_path(root: Any, path_str: str, suffix: Any) -> None:
+    # suffix 来自上游 patch 的 Any 字段（chunk["value"]），标注 str 只是契约，运行时防非 str
+    if not isinstance(suffix, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         suffix = str(suffix or "")
     cur = _get_at_path(root, path_str)
-    nxt = (cur if isinstance(cur, str) else "") + suffix if cur is None else (str(cur) if not isinstance(cur, str) else cur) + suffix
+    if cur is None:
+        nxt = suffix
+    elif isinstance(cur, str):
+        nxt = cur + suffix
+    else:
+        nxt = str(cur) + suffix
     if cur is None and not path_str:
         return
     _set_at_path(root, path_str, nxt)
 
 
 def apply_tool_result_patches(result: Any, patches: Any) -> Dict[str, Any]:
-    out: Dict[str, Any] = result if (isinstance(result, dict) and not isinstance(result, type(None))) else {}
-    if not isinstance(result, dict) or result is None:
+    out: Dict[str, Any]
+    if not isinstance(result, dict):
         out = {}
     else:
-        out = {**result}
+        out = {**cast(Dict[str, Any], result)}
     if patches is None:
         return out
-    lst = patches if isinstance(patches, list) else [patches]
+    lst: List[Any] = cast(List[Any], patches) if isinstance(patches, list) else [patches]
     for p in lst:
         if not isinstance(p, dict):
             continue
+        p = cast(Dict[str, Any], p)
         op = p.get("op")
         path = p.get("path") if isinstance(p.get("path"), str) else ""
         if not path:
@@ -128,14 +138,15 @@ def apply_tool_result_patches(result: Any, patches: Any) -> Dict[str, Any]:
 
 def _merge_attachment_transfer(prev_at: Any, inc_at: Any) -> Dict[str, Any]:
     """合并 stream_meta 分条上报的 attachment_transfer（含 server_receive / cos_upload 子对象）。"""
-    out: Dict[str, Any] = dict(prev_at) if isinstance(prev_at, dict) else {}
+    out: Dict[str, Any] = dict(cast(Dict[str, Any], prev_at)) if isinstance(prev_at, dict) else {}
     if not isinstance(inc_at, dict):
         return out
+    inc_at = cast(Dict[str, Any], inc_at)
     for k, v in inc_at.items():
         if k in ("server_receive", "cos_upload") and isinstance(v, dict):
             base = out.get(k)
-            bdict = dict(base) if isinstance(base, dict) else {}
-            out[k] = {**bdict, **v}
+            bdict = dict(cast(Dict[str, Any], base)) if isinstance(base, dict) else {}
+            out[k] = {**bdict, **cast(Dict[str, Any], v)}
         elif v is not None:
             out[k] = v
     return out
@@ -144,48 +155,43 @@ def _merge_attachment_transfer(prev_at: Any, inc_at: Any) -> Dict[str, Any]:
 def merge_tool_result_chunk(
     prev_result: Optional[Dict[str, Any]], chunk: Dict[str, Any]
 ) -> Dict[str, Any]:
-    if prev_result is not None and isinstance(prev_result, dict) and not isinstance(prev_result, list):
-        result: Dict[str, Any] = {**prev_result}
-    else:
-        result = {}
+    result: Dict[str, Any] = {**prev_result} if prev_result is not None else {}
     if chunk.get("patches") is not None:
         result = apply_tool_result_patches(result, chunk.get("patches"))
-    if isinstance(chunk.get("stdout_append"), str):
-        _merged_stdout = str(result.get("stdout") or "") + chunk["stdout_append"]
+    _stdout_append = chunk.get("stdout_append")
+    if isinstance(_stdout_append, str):
+        _merged_stdout = str(result.get("stdout") or "") + _stdout_append
         # 滚动封顶：只留末尾。见 _TRC_SNAPSHOT_STDOUT_TAIL_CAP —— 这份累计态只供 UI 回放，
         # 模型侧的完整/折叠输出走的是另一条累积器（runner 的 acc_partial）。
         if len(_merged_stdout) > _TRC_SNAPSHOT_STDOUT_TAIL_CAP:
             _merged_stdout = _merged_stdout[-_TRC_SNAPSHOT_STDOUT_TAIL_CAP:]
-        result["stdout"] = _merged_stdout  # type: ignore[index]
-    if chunk.get("set") is not None and isinstance(chunk["set"], dict):
-        s = dict(chunk["set"])
+        result["stdout"] = _merged_stdout
+    _set = chunk.get("set")
+    if isinstance(_set, dict):
+        s = dict(cast(Dict[str, Any], _set))
         if "attachment_transfer" in s:
             s["attachment_transfer"] = _merge_attachment_transfer(
                 result.get("attachment_transfer"), s["attachment_transfer"]
             )
         result = {**result, **s}
-    if chunk.get("readings_by_url") is not None and isinstance(chunk.get("readings_by_url"), dict):
-        rbu = chunk["readings_by_url"]  # type: ignore[assignment]
+    _readings_by_url = chunk.get("readings_by_url")
+    if isinstance(_readings_by_url, dict):
         base = result.get("readings")
-        bdict = base if (isinstance(base, dict) and not isinstance(base, list)) else {}
-        rbu2: Dict[str, Any] = {**cast_dict(bdict), **cast_dict(rbu)}
+        rbu2: Dict[str, Any] = {**cast_dict(base), **cast_dict(_readings_by_url)}
         result = {**result, "readings": rbu2}
-    if chunk.get("pages_by_url") is not None and isinstance(chunk.get("pages_by_url"), dict):
-        pbu = chunk["pages_by_url"]  # type: ignore[assignment]
+    _pages_by_url = chunk.get("pages_by_url")
+    if isinstance(_pages_by_url, dict):
         base = result.get("pages")
-        bdict = base if (isinstance(base, dict) and not isinstance(base, list)) else {}
-        pbu2: Dict[str, Any] = {**cast_dict(bdict), **cast_dict(pbu)}
+        pbu2: Dict[str, Any] = {**cast_dict(base), **cast_dict(_pages_by_url)}
         result = {**result, "pages": pbu2}
     return result
 
 
 def cast_dict(x: Any) -> Dict[str, Any]:
-    return x if isinstance(x, dict) else {}
+    return cast(Dict[str, Any], x) if isinstance(x, dict) else {}
 
 
 def _is_pure_content_stream(d: Dict[str, Any]) -> bool:
-    if not isinstance(d, dict):
-        return False
     if d.get("error"):
         return False
     if d.get("type") is not None:
@@ -220,7 +226,7 @@ def _parse_data_json(chunk: str) -> Optional[Dict[str, Any]]:
         j = json.loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
         return None
-    return j if isinstance(j, dict) else None
+    return cast(Dict[str, Any], j) if isinstance(j, dict) else None
 
 
 def sse_inject_replay_cursor(chunk: str, buf_len: int) -> str:
@@ -315,7 +321,7 @@ class ChatV2StreamCoalescer:
         inc_set = d.get("set")
         if isinstance(inc_set, dict) and "attachment_transfer" in inc_set:
             return False
-        if isinstance(self._trc_merged, dict) and "attachment_transfer" in self._trc_merged:
+        if "attachment_transfer" in self._trc_merged:
             return False
         return True
 

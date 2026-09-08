@@ -4,4 +4,3 @@
 ``flops_agent.engine.execution.Coalescer`` 协议（内核只规定「实时事件 → 日志段」这件事本身）。
 """
 from llm_system.stream_coalescer_impl import *  # noqa: F401,F403
-from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: F401

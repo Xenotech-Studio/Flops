@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 
 import app_state
 from llm_system.model_identity import market_id_of
@@ -49,9 +49,11 @@ VISION_CAP_SUPPORTS_KEY = {
 
 def normalize_vision_caps_stored(d: Dict[str, Any]) -> Dict[str, Any]:
     """统一为 { image_understanding: {...}, text_reading: {...}, thinking: {...} }（supports / updated_at / last_run_id）。"""
-    if not isinstance(d, dict):
+    # 类型标注是契约；本函数在 __all__ 中导出为公开 API，防调用方误传非 dict（如未校验的 Redis 解析结果）
+    if not isinstance(d, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
         d = {}
     has_nested = all(isinstance(d.get(br), dict) for br in ("image_understanding", "text_reading"))
+    out: Dict[str, Any]
     if has_nested:
         out = dict(d)
     else:
@@ -66,9 +68,8 @@ def normalize_vision_caps_stored(d: Dict[str, Any]) -> Dict[str, Any]:
             "text_reading": {"supports": False, "updated_at": None, "last_run_id": None},
         }
     for br in VISION_CAP_BRANCHES:
-        sub = out.get(br)
-        if not isinstance(sub, dict):
-            sub = {}
+        sub_raw = out.get(br)
+        sub = cast(Dict[str, Any], sub_raw) if isinstance(sub_raw, dict) else {}
         out[br] = {
             "supports": bool(sub.get("supports")),
             "updated_at": sub.get("updated_at"),
@@ -97,7 +98,7 @@ def get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
         d = json.loads(_redis_str(raw))
         if not isinstance(d, dict):
             return empty
-        return normalize_vision_caps_stored(d)
+        return normalize_vision_caps_stored(cast(Dict[str, Any], d))
     except Exception:
         return empty
 

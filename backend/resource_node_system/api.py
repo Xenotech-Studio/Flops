@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -102,10 +102,13 @@ def _content_to_text_for_merge(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
+        content = cast(List[Any], content)
         parts: List[str] = []
         for b in content:
-            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
-                parts.append(b["text"])
+            if isinstance(b, dict):
+                b = cast(Dict[str, Any], b)
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    parts.append(b["text"])
         return "\n".join(parts)
     return str(content)
 
@@ -118,7 +121,7 @@ def _prepend_text_to_message(msg: Dict[str, Any], text: str) -> Dict[str, Any]:
     out = dict(msg)
     c = out.get("content")
     if isinstance(c, list):
-        out["content"] = [{"type": "text", "text": text}] + list(c)
+        out["content"] = [{"type": "text", "text": text}] + cast(List[Any], c)
     elif isinstance(c, str):
         out["content"] = text + "\n\n" + c
     elif c is None:
@@ -137,31 +140,40 @@ def _collapse_system_messages_for_ollama(messages: Any) -> Any:
     这里把**首条之外**的所有 system 合并进其后紧邻的非 system 消息（文本前置；多模态 list
     content 则插一段 text block，保留图片），保证最终至多一条 system 且在 index 0。信息不丢，
     仅位置归并。只作用于 Ollama 代理路径；云模型（OpenAI/Anthropic 等，容忍多/中段 system）不经此处。"""
-    if not isinstance(messages, list) or len(messages) < 2:
+    if not isinstance(messages, list):
         return messages
-    sys_idx = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "system"]
+    messages = cast(List[Any], messages)
+    if len(messages) < 2:
+        return messages
+    sys_idx = [
+        i for i, m in enumerate(messages)
+        if isinstance(m, dict) and cast(Dict[str, Any], m).get("role") == "system"
+    ]
     if not sys_idx or sys_idx == [0]:
         return messages  # 已满足：0 条或仅首条 system
     out: List[Any] = []
     pending: List[str] = []
     for m in messages:
-        if isinstance(m, dict) and m.get("role") == "system":
+        m_dict: Optional[Dict[str, Any]] = cast(Dict[str, Any], m) if isinstance(m, dict) else None
+        if m_dict is not None and m_dict.get("role") == "system":
             if not out:
-                out.append(m)  # 首条 system 保留为唯一 leading system
+                out.append(m_dict)  # 首条 system 保留为唯一 leading system
             else:
-                t = _content_to_text_for_merge(m.get("content"))
+                t = _content_to_text_for_merge(m_dict.get("content"))
                 if t:
                     pending.append(t)
             continue
-        if pending and isinstance(m, dict):
-            m = _prepend_text_to_message(m, "\n\n".join(pending))
+        if pending and m_dict is not None:
+            out.append(_prepend_text_to_message(m_dict, "\n\n".join(pending)))
             pending = []
+            continue
         out.append(m)
     if pending:
         # 尾部还剩未并入的 system（其后没有非 system 消息）：并回首条 system；无首 system 则新起一条
-        if out and isinstance(out[0], dict) and out[0].get("role") == "system":
-            base = _content_to_text_for_merge(out[0].get("content"))
-            out[0] = {**out[0], "content": (base + "\n\n" + "\n\n".join(pending)).strip()}
+        if out and isinstance(out[0], dict) and cast(Dict[str, Any], out[0]).get("role") == "system":
+            first = cast(Dict[str, Any], out[0])
+            base = _content_to_text_for_merge(first.get("content"))
+            out[0] = {**first, "content": (base + "\n\n" + "\n\n".join(pending)).strip()}
         else:
             out.insert(0, {"role": "system", "content": "\n\n".join(pending)})
     return out
@@ -190,19 +202,20 @@ def _sanitize_body_for_ollama_proxy(body: Any) -> Any:
     """
     if not isinstance(body, dict):
         return body
-    out = dict(body)
+    out: Dict[str, Any] = dict(cast(Dict[str, Any], body))
 
     # --- system 消息归一（放在最前：所有 early return 分支都已生效）---
     # qwen3.8 等新模板只认「单条、开头」的 system；Flops 多轮会产生多条/中段 system → 归并。
     _msgs = out.get("messages")
     if isinstance(_msgs, list):
+        _msgs = cast(List[Any], _msgs)
         _collapsed = _collapse_system_messages_for_ollama(_msgs)
         if _collapsed is not _msgs:
             out["messages"] = _collapsed
             logger.info(
                 "[resource-node-llm] 归并非首 system 消息以适配 Ollama 模板（%d→%d 条 system）model=%s",
-                sum(1 for m in _msgs if isinstance(m, dict) and m.get("role") == "system"),
-                sum(1 for m in _collapsed if isinstance(m, dict) and m.get("role") == "system"),
+                sum(1 for m in _msgs if isinstance(m, dict) and cast(Dict[str, Any], m).get("role") == "system"),
+                sum(1 for m in _collapsed if isinstance(m, dict) and cast(Dict[str, Any], m).get("role") == "system"),
                 out.get("model"),
             )
 
@@ -296,6 +309,12 @@ def _payload_to_http_result(payload: Dict[str, Any]) -> tuple[int, Any]:
     return status, data
 
 
+def _frame_payload_dict(msg: Any) -> Dict[str, Any]:
+    """帧的 payload 字段：非 dict（缺失/畸形）一律降级为空 dict，调用方无需再判空。"""
+    p = cast(Dict[str, Any], msg).get("payload") if isinstance(msg, dict) else None
+    return cast(Dict[str, Any], p) if isinstance(p, dict) else {}
+
+
 async def _send_auth_fail(websocket: WebSocket, code: str, error: str) -> None:
     """先发结构化 auth_fail 帧，再 close(4401)。契约 §2.3 / §5。"""
     try:
@@ -313,7 +332,8 @@ async def _handle_register_frame(
 ) -> None:
     """处理 REGISTER 帧（鉴权与匿名 legacy 共用）：刷新 models/capabilities、加入 hub、
     已鉴权则写 user 命名空间 Redis，回 ACK。契约 §2.4 / §2.5。"""
-    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    _payload_raw = msg.get("payload")
+    payload: Dict[str, Any] = cast(Dict[str, Any], _payload_raw) if isinstance(_payload_raw, dict) else {}
     if conn.is_authed:
         # 已鉴权：node_id 以 auth 帧为准；REGISTER 里若带不一致的 node_id 只告警不覆盖。
         reg_node_id = str(payload.get("node_id") or "").strip()
@@ -331,8 +351,9 @@ async def _handle_register_frame(
     conn.apply_registered_models(payload.get("models"))
     caps = payload.get("capabilities")
     if isinstance(caps, list):
+        caps = cast(List[Any], caps)
         # 匿名节点的 capabilities 一律忽略（视为 ollama-only），仅鉴权节点消费。
-        conn.capabilities = list(caps) if conn.is_authed else []
+        conn.capabilities = [str(x) for x in caps] if conn.is_authed else []
 
     if not conn.added_to_hub:
         await resource_node_hub.add(conn)
@@ -390,7 +411,7 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
             conn.node_id = node_id
             conn.node_name = str(first.get("node_name") or "").strip()
             caps = first.get("capabilities")
-            conn.capabilities = list(caps) if isinstance(caps, list) else []
+            conn.capabilities = [str(x) for x in cast(List[Any], caps)] if isinstance(caps, list) else []
             await websocket.send_json(
                 {
                     "type": "auth_ok",
@@ -424,7 +445,7 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
                 await _handle_register_frame(websocket, conn, msg, redis_user if conn.is_authed else None)
             elif mtype == "PROXY_STREAM_DELTA":
                 rid = msg.get("id")
-                pl = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+                pl = _frame_payload_dict(msg)
                 if rid is None:
                     continue
                 chunk = decode_stream_delta_b64(pl)
@@ -439,12 +460,12 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
                 rid = msg.get("id")
                 if rid is None:
                     continue
-                resource_node_hub.resolve_proxy_response(str(rid), msg.get("payload") if isinstance(msg.get("payload"), dict) else {})
+                resource_node_hub.resolve_proxy_response(str(rid), _frame_payload_dict(msg))
             elif mtype == "INVOKE_RESULT":
                 rid = msg.get("id")
                 if rid is None:
                     continue
-                resource_node_hub.resolve_invoke_result(str(rid), msg.get("payload") if isinstance(msg.get("payload"), dict) else {})
+                resource_node_hub.resolve_invoke_result(str(rid), _frame_payload_dict(msg))
             elif mtype == "EVENT":
                 # 节点主动上行的事件（Phase 2.2，契约 §9）。仅已鉴权连接受理；
                 # 归属校验 + 幂等去重 + 入 pending_task_events 队列都在 events.handle_event_frame 里。
@@ -486,6 +507,7 @@ async def llm_v1_chat_completions(request: Request) -> Any:
         raise HTTPException(status_code=400, detail="JSON body required")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object required")
+    body = cast(Dict[str, Any], body)
 
     want_stream = bool(body.get("stream"))
     forward_body = _sanitize_body_for_ollama_proxy(_normalize_ollama_chat_body(body))
@@ -510,11 +532,17 @@ async def llm_v1_chat_completions(request: Request) -> Any:
         #   ② 已发首包后的中途错误——HTTP 状态已定，改发 **OpenAI 兼容 error chunk**（data: {"error":{...}}），
         #      litellm 迭代到它会抛带原始 message 的异常。二者都保证 message 抵达 flops_runner → UI。
         def _openai_error_body(status_code: int, detail: Any) -> Dict[str, Any]:
-            if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
-                return {"error": detail["error"]}
-            if isinstance(detail, dict) and ("message" in detail):
-                return {"error": {"message": detail.get("message"), "type": detail.get("type") or "api_error", "code": detail.get("code")}}
+            if isinstance(detail, dict):
+                detail = cast(Dict[str, Any], detail)
+                if isinstance(detail.get("error"), dict):
+                    return {"error": detail["error"]}
+                if "message" in detail:
+                    return {"error": {"message": detail.get("message"), "type": detail.get("type") or "api_error", "code": detail.get("code")}}
             return {"error": {"message": str(detail), "type": "api_error", "code": status_code}}
+
+        def _error_message_preview(body: Dict[str, Any]) -> str:
+            err = cast(Dict[str, Any], body.get("error") or {})
+            return str(err.get("message"))[:160]
 
         _agen = iter_chat_completion_sse_via_resource_node(
             method="POST",
@@ -536,7 +564,7 @@ async def llm_v1_chat_completions(request: Request) -> Any:
             _body = _openai_error_body(_he.status_code, _he.detail)
             logger.warning(
                 "[resource-node-llm] 首包前上游错误 → 返回 %s + OpenAI error body: %s",
-                _he.status_code, str(_body.get("error", {}).get("message"))[:160],
+                _he.status_code, _error_message_preview(_body),
             )
             return JSONResponse(status_code=_he.status_code, content=_body)
 
@@ -551,7 +579,7 @@ async def llm_v1_chat_completions(request: Request) -> Any:
                 _body = _openai_error_body(_he2.status_code, _he2.detail)
                 logger.warning(
                     "[resource-node-llm] 流中途上游错误 → 转 SSE error chunk: %s",
-                    str(_body.get("error", {}).get("message"))[:160],
+                    _error_message_preview(_body),
                 )
                 yield b"data: " + json.dumps(_body, ensure_ascii=False).encode("utf-8") + b"\n\n"
                 yield b"data: [DONE]\n\n"
@@ -621,6 +649,7 @@ async def llm_v1_models(request: Request) -> Any:
             continue
         if not isinstance(r, dict):
             continue
+        r = cast(Dict[str, Any], r)
         if r.get("error") == "timeout":
             logger.warning("[resource-node] GET /v1/models node_idx=%s timeout", idx)
             continue
@@ -637,9 +666,11 @@ async def llm_v1_models(request: Request) -> Any:
         data = r.get("data")
         if not isinstance(data, dict):
             continue
-        for item in data.get("data") or []:
+        data = cast(Dict[str, Any], data)
+        for item in cast(List[Any], data.get("data") or []):
             if not isinstance(item, dict):
                 continue
+            item = cast(Dict[str, Any], item)
             mid = item.get("id")
             if isinstance(mid, str) and mid.strip() and mid not in seen_ids:
                 seen_ids.add(mid)

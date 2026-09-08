@@ -1,0 +1,20 @@
+name: doc refs
+
+# 文档代码引用校验：scripts/check_doc_refs.py（片段唯一、行号未漂），与本地
+# pre-commit 共用同一份脚本。改代码也可能让引用行号漂移，所以每次 push 都跑，
+# 不按路径过滤。
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false   # 未检出的子模块内路径，脚本会跳过
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python3 scripts/check_doc_refs.py

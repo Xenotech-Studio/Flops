@@ -13,37 +13,37 @@ delta 可含：
 """
 from __future__ import annotations
 
-from typing import Any, Callable, List
+from typing import Any, Callable, Dict, List, Optional, cast
 
 
-def stream_stdout_append(chunk: str) -> dict:
+def stream_stdout_append(chunk: str) -> Dict[str, Any]:
     return {"stdout_append": chunk}
 
 
-def stream_set_root(updates: dict) -> dict:
+def stream_set_root(updates: Dict[str, Any]) -> Dict[str, Any]:
     return {"set": updates}
 
 
-def stream_patch_append(path: str, value: str) -> dict:
+def stream_patch_append(path: str, value: str) -> Dict[str, Any]:
     return {"patches": [{"op": "append", "path": path, "value": value}]}
 
 
-def stream_patch_set(path: str, value: Any) -> dict:
+def stream_patch_set(path: str, value: Any) -> Dict[str, Any]:
     return {"patches": [{"op": "set", "path": path, "value": value}]}
 
 
-def stream_patches(items: List[dict]) -> dict:
+def stream_patches(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"patches": list(items)}
 
 
 def emit(
-    sink: Callable[[dict], None] | None,
-    *parts: dict,
+    sink: Optional[Callable[[Dict[str, Any]], None]],
+    *parts: Dict[str, Any],
 ) -> None:
     """合并多个 delta 片段后调用 sink（忽略 None）。"""
     if sink is None or not parts:
         return
-    merged: dict = {}
+    merged: Dict[str, Any] = {}
     for p in parts:
         if not p:
             continue
@@ -51,7 +51,7 @@ def emit(
             merged["stdout_append"] = (merged.get("stdout_append") or "") + (p["stdout_append"] or "")
         if isinstance(p.get("set"), dict):
             ms = merged.setdefault("set", {})
-            ms.update(p["set"])
+            ms.update(cast(Dict[str, Any], p["set"]))
         if p.get("patches"):
             merged.setdefault("patches", []).extend(p["patches"])
     if merged:

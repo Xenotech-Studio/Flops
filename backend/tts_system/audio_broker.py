@@ -25,8 +25,8 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
-from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Optional, Set, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from tts_system.volc_client import VolcTTSSession, VolcTTSSettings
 
@@ -45,6 +45,7 @@ _SENTINEL = object()       # 文本流结束哨兵
 _BURST_IDLE_GRACE = 1.0    # 秒
 
 ConvKey = Tuple[str, str]  # (user_id, conversation_id)
+QueueItem = Tuple[str, "AudioFrame"]  # (conversation_id, frame)
 
 
 @dataclass
@@ -62,7 +63,7 @@ class AudioFrame:
     run_id: str = ""
     audio: bytes = b""
     sample_rate: int = 24000
-    meta: Optional[dict] = None
+    meta: Optional[Dict[str, Any]] = None
 
 
 # ────────────────────────────── 渠道类型 + 优先级 ──────────────────────────────
@@ -90,7 +91,7 @@ Interest = Union[object, FrozenSet[str], Set[str]]
 @dataclass(eq=False)
 class Channel:
     """一条已连接的音频 WS。eq=False → 按对象身份入 set / 作 key，interest 可原地替换。"""
-    queue: "asyncio.Queue"
+    queue: "asyncio.Queue[QueueItem]"
     ctype: ChannelType
     interest: Interest  # _ALL 或 set/frozenset[conversation_id]
     active: Optional[bool] = None  # 最近一次已通知本渠道的"是否获胜"状态（None=尚未通知）
@@ -113,7 +114,7 @@ class AudioHub:
         self._channels: Dict[str, Set[Channel]] = {}
 
     def register(self, user_id: str, ctype: ChannelType, interest: Interest) -> Channel:
-        q: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
+        q: "asyncio.Queue[QueueItem]" = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
         ch = Channel(queue=q, ctype=ctype, interest=interest)
         self._channels.setdefault(user_id, set()).add(ch)
         # 新渠道加入可能改变本 user 的获胜渠道类型；同步各渠道的 channel_status。新渠道 active=None，
@@ -149,13 +150,13 @@ class AudioHub:
             if ch.active is active:
                 continue
             ch.active = active
-            meta: dict = {"active": active}
+            meta: Dict[str, Any] = {"active": active}
             if not active:
                 meta["suppressed_by"] = suppressor
             self._enqueue(ch, ("", AudioFrame(kind="channel_status", meta=meta)))
 
     @staticmethod
-    def _enqueue(ch: Channel, item: tuple) -> None:
+    def _enqueue(ch: Channel, item: QueueItem) -> None:
         """入队一项到某渠道；满则丢最旧一项再塞（与 publish 的背压策略一致）。"""
         try:
             ch.queue.put_nowait(item)
@@ -270,18 +271,18 @@ class RunTtsSynthesizer:
         self._k_conv = k_conv                # 加密对话本 run 的 32B K_conv（非加密=None），落库加密 mp3 用
 
         self._buf = ""                       # 未成句的尾巴（切句用）
-        self._text_q: asyncio.Queue = asyncio.Queue()  # 已成句文本，喂给火山
+        self._text_q: "asyncio.Queue[Any]" = asyncio.Queue()  # 已成句文本 str 或 _SENTINEL，喂给火山
         self._started = False                # drain task 已起
         self._disabled = False               # 无订阅者 / 未配置 / 出错 → 停用
         self._finished_feeding = False       # 文本流已收尾
         self._aborted = False                # 被同对话新 run 抢占
-        self._task: Optional[asyncio.Task] = None
+        self._task: "Optional[asyncio.Task[None]]" = None
 
         # 音频落库（非加密对话）：每 burst 合成完 → mp3 → COS → 挂到 assistant 消息 metadata。
         self._persist_audio: Optional[bool] = None   # None=未判定；_run 里查一次（非加密才开）
         self._audio_urls: list[str] = []             # 本 run 已上传的各 burst 音频 URL（累积）
         self._persist_lock = asyncio.Lock()          # 串行化各 burst 的编码/上传/落库，保证 segment 有序
-        self._persist_tasks: set = set()             # 持有 fire-and-forget 落库任务引用，防 GC
+        self._persist_tasks: "Set[asyncio.Task[None]]" = set()  # 持有 fire-and-forget 落库任务引用，防 GC
 
     # -------- 供 server.py 调用（同步非阻塞，token 循环里安全）--------
     def feed(self, token: str) -> None:
@@ -423,7 +424,9 @@ class RunTtsSynthesizer:
         self._persist_tasks.add(t)
         t.add_done_callback(self._persist_tasks.discard)
 
-    async def _synthesize_burst(self, lock, settings, sr: int, first_text: str) -> bool:
+    async def _synthesize_burst(
+        self, lock: asyncio.Lock, settings: VolcTTSSettings, sr: int, first_text: str
+    ) -> bool:
         """跑一个 agent 循环的合成：抢档 → 建连 → 发文本（含 first_text）→ 静默 grace 收尾 → 播放
         延时 → 放档。返回 True 表示本 burst 末尾收到 _SENTINEL（整 run 结束）。"""
         session: Optional[VolcTTSSession] = None
@@ -432,7 +435,7 @@ class RunTtsSynthesizer:
         cancelled = False        # 被 abort（regen 抢占）→ 收尾跳过播放延时，让新 run 立刻接手
         saw_sentinel = False     # 本 burst 是否读到 _SENTINEL（整 run 收尾）
         total_bytes = 0          # 本 burst 已扇出的 PCM 总字节数，用于按播放时长延时放档
-        burst_pcm: list = []     # 本 burst 扇出的 PCM（仅落库开启时累积），burst 结束后编码上传
+        burst_pcm: List[bytes] = []  # 本 burst 扇出的 PCM（仅落库开启时累积），burst 结束后编码上传
         try:
             # 抢说话档：一个 burst 一抢。首句已在队列、马上建连合成。
             await lock.acquire()

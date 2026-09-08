@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import importlib
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 
 logger = logging.getLogger(__name__)
 
@@ -64,24 +64,27 @@ _ORDER: List[str] = [
 ]
 
 
-def iter_packages() -> List[dict]:
+def iter_packages() -> List[Dict[str, Any]]:
     """导入所有已登记的包 meta，收集其 ``PACKAGES`` 条目（发现顺序）。"""
-    out: List[dict] = []
+    out: List[Dict[str, Any]] = []
     for modpath in PACKAGE_META_MODULES:
         try:
             mod = importlib.import_module(modpath)
         except Exception:
             logger.exception("tools.packages: failed to import meta module %s", modpath)
             continue
-        for pkg in getattr(mod, "PACKAGES", None) or []:
-            if isinstance(pkg, dict) and pkg.get("path"):
-                out.append(pkg)
+        pkgs: List[Any] = getattr(mod, "PACKAGES", None) or []
+        for pkg in pkgs:
+            if isinstance(pkg, dict):
+                pkg = cast(Dict[str, Any], pkg)
+                if pkg.get("path"):
+                    out.append(pkg)
     return out
 
 
 def load_domain_info() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
     """汇总各包 meta → ``(DOMAIN_INFO, PACKAGE_SYSTEM_PROMPTS)``，按 :data:`_ORDER` 排序。"""
-    by_path: Dict[str, dict] = {}
+    by_path: Dict[str, Dict[str, Any]] = {}
     for pkg in iter_packages():
         by_path[pkg["path"]] = pkg
     ordered = [p for p in _ORDER if p in by_path] + [p for p in by_path if p not in _ORDER]

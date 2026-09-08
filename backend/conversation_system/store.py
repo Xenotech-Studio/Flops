@@ -22,7 +22,7 @@ import logging
 import os
 import secrets
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 from .crypto_context import get_active_kconv
 from .message_crypto import (
@@ -345,7 +345,7 @@ def flowtask_folder_conversations_key(user_id: str, folder_id: str) -> str:
     return f"ftfolder_conversations:{user_id}:{folder_id}"
 
 
-def load_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[dict]:
+def load_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[Dict[str, Any]]:
     if not user_id or not folder_id:
         return None
     raw = _decode_redis(r.get(flowtask_folder_meta_key(user_id, folder_id)))
@@ -355,12 +355,14 @@ def load_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[dict]
         obj = json.loads(raw)
     except json.JSONDecodeError:
         return None
-    return obj if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    return cast(Dict[str, Any], obj)
 
 
-def save_flowtask_folder(r: Any, user_id: str, folder: dict) -> None:
+def save_flowtask_folder(r: Any, user_id: str, folder: Dict[str, Any]) -> None:
     """覆盖写入文件夹元数据（created_at / updated_at 由调用方填充）。"""
-    if not isinstance(folder, dict):
+    if not isinstance(folder, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
         raise ValueError("folder must be dict")
     fid = str(folder.get("id") or "").strip()
     pid = str(folder.get("project_id") or "").strip()
@@ -372,7 +374,7 @@ def save_flowtask_folder(r: Any, user_id: str, folder: dict) -> None:
     pipe.execute()
 
 
-def delete_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[dict]:
+def delete_flowtask_folder(r: Any, user_id: str, folder_id: str) -> Optional[Dict[str, Any]]:
     """
     删除文件夹及其反向索引；返回被删除的 folder dict。
     不修改属于该文件夹的会话 meta：调用方应在调用前/后把成员会话的
@@ -396,7 +398,7 @@ def list_flowtask_folder_ids_for_project(
 ) -> List[str]:
     if not user_id or not project_id:
         return []
-    raw = r.smembers(flowtask_folders_by_project_key(user_id, project_id)) or set()
+    raw: Set[Any] = r.smembers(flowtask_folders_by_project_key(user_id, project_id)) or set()
     out: List[str] = []
     for x in raw:
         s = _decode_redis(x) or ""
@@ -407,13 +409,13 @@ def list_flowtask_folder_ids_for_project(
 
 def list_flowtask_folders_for_project(
     r: Any, user_id: str, project_id: str
-) -> List[dict]:
+) -> List[Dict[str, Any]]:
     """读取项目下所有文件夹（带 conversation_count）。
 
     排序：先按 sort_key 数值升序（用户拖拽指定）；sort_key 为 None 的历史
     folder 落在 sort 段之后，内部仍按 created_at + name 兜底。
     """
-    folders: List[dict] = []
+    folders: List[Dict[str, Any]] = []
     for fid in list_flowtask_folder_ids_for_project(r, user_id, project_id):
         f = load_flowtask_folder(r, user_id, fid)
         if not isinstance(f, dict):
@@ -426,9 +428,11 @@ def list_flowtask_folders_for_project(
         f["conversation_count"] = count_conversations_in_flowtask_folder(r, user_id, fid)
         folders.append(f)
 
-    def _sort_key(x: dict):
+    def _sort_key(x: Dict[str, Any]) -> Tuple[int, float, Any, Any]:
         sk = x.get("sort_key")
         try:
+            if sk is None:
+                raise TypeError("sort_key is None")
             sk_num = float(sk)
             has_sk = True
         except (TypeError, ValueError):
@@ -479,7 +483,7 @@ def list_conversation_ids_in_flowtask_folder(
 ) -> List[str]:
     if not user_id or not folder_id:
         return []
-    raw = r.smembers(flowtask_folder_conversations_key(user_id, folder_id)) or set()
+    raw: Set[Any] = r.smembers(flowtask_folder_conversations_key(user_id, folder_id)) or set()
     out: List[str] = []
     for x in raw:
         s = _decode_redis(x) or ""
@@ -488,11 +492,11 @@ def list_conversation_ids_in_flowtask_folder(
     return out
 
 
-def _strip_internal_msg_fields(msg: dict) -> dict:
+def _strip_internal_msg_fields(msg: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in msg.items() if k not in INTERNAL_MSG_KEYS}
 
 
-def load_merged_conversation(r: Any, conv_key: str) -> Optional[dict]:
+def load_merged_conversation(r: Any, conv_key: str) -> Optional[Dict[str, Any]]:
     """读取对话，返回合并 dict（含 messages、context_summaries）。"""
     parsed = parse_conversation_key(conv_key)
     if not parsed:
@@ -509,19 +513,22 @@ def load_merged_conversation(r: Any, conv_key: str) -> Optional[dict]:
         return None
     if not isinstance(meta, dict):
         return None
+    meta = cast(Dict[str, Any], meta)
     return _assemble_from_child_keys(r, user_id, conversation_id, meta)
 
 
-def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: dict) -> dict:
+def _assemble_from_child_keys(
+    r: Any, user_id: str, conversation_id: str, meta: Dict[str, Any]
+) -> Dict[str, Any]:
     base = _meta_for_persistence(meta)
     out = dict(base)
     order_k = message_order_key(user_id, conversation_id)
-    msg_ids = r.lrange(order_k, 0, -1) or []
+    msg_ids: List[Any] = r.lrange(order_k, 0, -1) or []
     # 加密对话：读消息时用 K_conv 把 content_ciphertext 反解出 content
     # K_conv 不在 contextvar 里 = 调用方没解开加密对话权限，回的 content 是 sentinel 字符串
     encrypted_conv = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted_conv else None
-    messages: List[dict] = []
+    messages: List[Dict[str, Any]] = []
     for i, mid_raw in enumerate(msg_ids):
         mid = _decode_redis(mid_raw) or ""
         if not mid:
@@ -534,50 +541,52 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
             one = json.loads(blob)
         except json.JSONDecodeError:
             continue
-        if isinstance(one, dict):
-            if "_msg_index" not in one:
-                one = {**one, "_msg_index": i}
-            if encrypted_conv and kconv is not None:
-                one = decrypt_message_for_use(one, kconv)
-                # ── zombie assistant 修复 ─────────────────────────────────
-                # 解密后如果 assistant msg 既无 content 又无 tool_calls，给
-                # 它注入一段 sentinel content。已知成因：2026-06-22 服务端
-                # SQLite schema 缺失 ciphertext 列 bug 的历史残留（不可恢复）；
-                # 曾有 send-queue 工具步末补空 assistant 的活 bug（2026-07-23
-                # 已修，见 flops_runner.pending_input）。文案保持中性不预设
-                # 成因 —— 误导过一次排查。直接喂给 LLM 会触发 "Invalid
-                # assistant message: content or tool_calls must be set" →
-                # 整 chat run 卡死；注入 sentinel 后 LLM wire 合法（content 不为空）。
-                if isinstance(one, dict) and one.get("role") == "assistant":
-                    _c = one.get("content")
-                    _tc = one.get("tool_calls")
-                    _has_content = isinstance(_c, str) and _c.strip() != ""
-                    _has_tc = isinstance(_tc, list) and len(_tc) > 0
-                    if not _has_content and not _has_tc:
-                        # 有思考没正文 ≠ 数据损坏：那是模型把回复写进思考通道就
-                        # 收嘴的静默步（新历史已由内核静默救回拦截，这里兜存量
-                        # 与救回失败的退化轮）。两种成因分开说，别误导模型。
-                        _r = one.get("reasoning_content")
-                        if isinstance(_r, str) and _r.strip():
-                            one["content"] = (
-                                "[此条助手消息只有内部思考、没有输出正文"
-                                "（用户未看到任何回复）。请基于前后文继续。]"
-                            )
-                        else:
-                            one["content"] = (
-                                "[此条助手消息内容缺失（历史数据损坏或运行中断），"
-                                "原 content 与 tool_calls 不可恢复。请基于前后文继续，"
-                                "如果缺失上下文影响判断请向用户确认。]"
-                            )
-            elif encrypted_conv:
-                # 没有 K_conv 但 conv 是加密的：
-                # - 保留 content_ciphertext / tool_calls_ciphertext 原文 → Phase 1+ 前端
-                #   用本机 K_user → K_conv 在 client 侧解（GET 路径不发 k_conv_wire）
-                # - 同时设个 sentinel `content` 让加密体系不感知的老前端不崩
-                if "content_ciphertext" in one and "content" not in one:
-                    one = {**one}
-                    one["content"] = "[encrypted content — needs decryption client-side]"
-            messages.append(_strip_internal_msg_fields(one))
+        if not isinstance(one, dict):
+            continue
+        one = cast(Dict[str, Any], one)
+        if "_msg_index" not in one:
+            one = {**one, "_msg_index": i}
+        if encrypted_conv and kconv is not None:
+            one = decrypt_message_for_use(one, kconv)
+            # ── zombie assistant 修复 ─────────────────────────────────
+            # 解密后如果 assistant msg 既无 content 又无 tool_calls，给
+            # 它注入一段 sentinel content。已知成因：2026-06-22 服务端
+            # SQLite schema 缺失 ciphertext 列 bug 的历史残留（不可恢复）；
+            # 曾有 send-queue 工具步末补空 assistant 的活 bug（2026-07-23
+            # 已修，见 flops_runner.pending_input）。文案保持中性不预设
+            # 成因 —— 误导过一次排查。直接喂给 LLM 会触发 "Invalid
+            # assistant message: content or tool_calls must be set" →
+            # 整 chat run 卡死；注入 sentinel 后 LLM wire 合法（content 不为空）。
+            if one.get("role") == "assistant":
+                _c = one.get("content")
+                _tc = one.get("tool_calls")
+                _has_content = isinstance(_c, str) and _c.strip() != ""
+                _has_tc = isinstance(_tc, list) and len(cast(List[Any], _tc)) > 0
+                if not _has_content and not _has_tc:
+                    # 有思考没正文 ≠ 数据损坏：那是模型把回复写进思考通道就
+                    # 收嘴的静默步（新历史已由内核静默救回拦截，这里兜存量
+                    # 与救回失败的退化轮）。两种成因分开说，别误导模型。
+                    _r = one.get("reasoning_content")
+                    if isinstance(_r, str) and _r.strip():
+                        one["content"] = (
+                            "[此条助手消息只有内部思考、没有输出正文"
+                            "（用户未看到任何回复）。请基于前后文继续。]"
+                        )
+                    else:
+                        one["content"] = (
+                            "[此条助手消息内容缺失（历史数据损坏或运行中断），"
+                            "原 content 与 tool_calls 不可恢复。请基于前后文继续，"
+                            "如果缺失上下文影响判断请向用户确认。]"
+                        )
+        elif encrypted_conv:
+            # 没有 K_conv 但 conv 是加密的：
+            # - 保留 content_ciphertext / tool_calls_ciphertext 原文 → Phase 1+ 前端
+            #   用本机 K_user → K_conv 在 client 侧解（GET 路径不发 k_conv_wire）
+            # - 同时设个 sentinel `content` 让加密体系不感知的老前端不崩
+            if "content_ciphertext" in one and "content" not in one:
+                one = {**one}
+                one["content"] = "[encrypted content — needs decryption client-side]"
+        messages.append(_strip_internal_msg_fields(one))
 
     # ── orphan tool 修复 ─────────────────────────────────────────────────
     # 上面给 zombie assistant 注入 sentinel content 后，tool_calls 仍是 None。
@@ -589,18 +598,21 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
     # 的 tool_call_id 不在这个集合 → 改成 assistant role + sentinel content。
     # 这样 wire 把它当 assistant 文本处理，不再触发 tool/call 配对校验。
     if encrypted_conv and kconv is not None:
-        _valid_call_ids: set = set()
+        _valid_call_ids: Set[str] = set()
         for _m in messages:
             if _m.get("role") != "assistant":
                 continue
             _calls = _m.get("tool_calls")
             if not isinstance(_calls, list):
                 continue
+            _calls = cast(List[Any], _calls)
             for _c in _calls:
-                if isinstance(_c, dict):
-                    _id = _c.get("id")
-                    if isinstance(_id, str) and _id:
-                        _valid_call_ids.add(_id)
+                if not isinstance(_c, dict):
+                    continue
+                _c = cast(Dict[str, Any], _c)
+                _id = _c.get("id")
+                if isinstance(_id, str) and _id:
+                    _valid_call_ids.add(_id)
         for _m in messages:
             if _m.get("role") != "tool":
                 continue
@@ -624,8 +636,8 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
     out["messages"] = messages
 
     comp_k = compaction_order_key(user_id, conversation_id)
-    cids = r.lrange(comp_k, 0, -1) or []
-    summaries: List[dict] = []
+    cids: List[Any] = r.lrange(comp_k, 0, -1) or []
+    summaries: List[Dict[str, Any]] = []
     for cid_raw in cids:
         cid = _decode_redis(cid_raw) or ""
         if not cid:
@@ -639,12 +651,12 @@ def _assemble_from_child_keys(r: Any, user_id: str, conversation_id: str, meta: 
         except json.JSONDecodeError:
             continue
         if isinstance(rec, dict):
-            summaries.append(rec)
+            summaries.append(cast(Dict[str, Any], rec))
     out["context_summaries"] = summaries
     return out
 
 
-def _meta_for_persistence(meta: dict) -> dict:
+def _meta_for_persistence(meta: Dict[str, Any]) -> Dict[str, Any]:
     """写回根 key 前的元数据：去掉不应存放在根 key 的字段。"""
     m = dict(meta)
     m.pop("messages", None)
@@ -689,7 +701,7 @@ def _persist_one_message(
     order_k: str,
     user_id: str,
     conversation_id: str,
-    msg: dict,
+    msg: Dict[str, Any],
     idx: int,
     prev_id: Optional[str],
     encrypted: bool,
@@ -732,7 +744,7 @@ def _persist_one_message(
             except json.JSONDecodeError:
                 old_existing = None
             if isinstance(old_existing, dict):
-                stored = merge_preexisting_ciphertext(stored, old_existing)
+                stored = merge_preexisting_ciphertext(stored, cast(Dict[str, Any], old_existing))
     exe.set(mk, json.dumps(stored, ensure_ascii=False))
     if push_order:
         exe.rpush(order_k, msg_id)
@@ -827,7 +839,12 @@ def _write_messages_prefix_trim(
         return False  # 非全 dict：下标对齐不可靠，回退全量
     n_in = len(messages)
     K = unchanged_prefix_len
-    if not isinstance(K, int) or isinstance(K, bool) or K < 0 or K > n_in:
+    if (
+        not isinstance(K, int)  # pyright: ignore[reportUnnecessaryIsInstance] —— K 源自公共入口 save_merged_conversation 的 Optional[int] 参数，运行时未必遵守声明类型
+        or isinstance(K, bool)
+        or K < 0
+        or K > n_in
+    ):
         return False
     exe = pipe or r
     order_k = message_order_key(user_id, conversation_id)
@@ -901,6 +918,7 @@ def _write_messages(
     for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
+        msg = cast(Dict[str, Any], msg)
         # 单条写逻辑与增量追加快路径共用 _persist_one_message，保证两路字节一致。
         msg_id = _persist_one_message(
             r, exe, order_k, user_id, conversation_id, msg, idx, prev_id, encrypted, kconv
@@ -983,7 +1001,7 @@ def _write_compactions(
     exe = pipe or r
     order_k = compaction_order_key(user_id, conversation_id)
     if pipe is None:
-        old = r.lrange(order_k, 0, -1) or []
+        old: List[Any] = r.lrange(order_k, 0, -1) or []
         for x in old:
             cid = _decode_redis(x) or ""
             if cid:
@@ -1000,6 +1018,7 @@ def _write_compactions(
     for rec in summaries:
         if not isinstance(rec, dict):
             continue
+        rec = cast(Dict[str, Any], rec)
         cid = rec.get("id")
         if not isinstance(cid, str) or not cid:
             continue
@@ -1021,7 +1040,10 @@ def pending_task_events_key(user_id: str, conversation_id: str) -> str:
 
 def push_pending_task_event(r: Any, user_id: str, conversation_id: str, payload: Dict[str, Any]) -> None:
     """把一个 task_finished payload 排进会话的 pending 队列。"""
-    if r is None or not user_id or not conversation_id or not isinstance(payload, dict):
+    if (
+        r is None or not user_id or not conversation_id
+        or not isinstance(payload, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
+    ):
         return
     try:
         r.rpush(
@@ -1045,7 +1067,7 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> Lis
         pipe.lrange(key, 0, -1)
         pipe.delete(key)
         results = pipe.execute()
-        raw_list = results[0] if results else []
+        raw_list: List[Any] = results[0] if results else []
     except Exception:
         return []
     out: List[Dict[str, Any]] = []
@@ -1058,7 +1080,7 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> Lis
         except json.JSONDecodeError:
             continue
         if isinstance(d, dict):
-            out.append(d)
+            out.append(cast(Dict[str, Any], d))
     return out
 
 
@@ -1159,7 +1181,10 @@ def upsert_subagent_session(
     首次写入自动补 created_at；每次刷新 updated_at 与 TTL、并把 session_id 记进用户索引。
     返回合并后的完整记录（失败返回 None）。
     """
-    if r is None or not user_id or not session_id or not isinstance(rec, dict):
+    if (
+        r is None or not user_id or not session_id
+        or not isinstance(rec, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
+    ):
         return None
     key = subagent_session_key(user_id, session_id)
     now = datetime.now().isoformat()
@@ -1172,7 +1197,7 @@ def upsert_subagent_session(
         try:
             prev = json.loads(_decode_redis(existing_raw) or "{}")
             if isinstance(prev, dict):
-                merged = prev
+                merged = cast(Dict[str, Any], prev)
         except json.JSONDecodeError:
             merged = {}
     merged.update({k: v for k, v in rec.items() if v is not None})
@@ -1202,7 +1227,9 @@ def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict
         d = json.loads(_decode_redis(raw) or "{}")
     except json.JSONDecodeError:
         return None
-    return d if isinstance(d, dict) else None
+    if not isinstance(d, dict):
+        return None
+    return cast(Dict[str, Any], d)
 
 
 def list_subagent_sessions(
@@ -1223,7 +1250,7 @@ def list_subagent_sessions(
     if r is None or not user_id:
         return []
     try:
-        sids = r.smembers(subagent_sessions_index_key(user_id)) or []
+        sids: List[Any] = r.smembers(subagent_sessions_index_key(user_id)) or []
     except Exception:
         return []
     running_states = {"spawned", "running", "awaiting_input"}
@@ -1294,7 +1321,7 @@ def list_unupgraded_encrypted_children(r: Any, user_id: str, parent_id: str) -> 
     if r is None or not user_id or not parent_id:
         return []
     try:
-        members = r.smembers(subagent_children_index_key(user_id, parent_id)) or []
+        members: List[Any] = r.smembers(subagent_children_index_key(user_id, parent_id)) or []
     except Exception:
         return []
     out: List[str] = []
@@ -1314,8 +1341,12 @@ def list_unupgraded_encrypted_children(r: Any, user_id: str, parent_id: str) -> 
             cm = json.loads(_decode_redis(raw) or "{}")
         except json.JSONDecodeError:
             cm = {}
+        if not isinstance(cm, dict):
+            stale.append(cid)
+            continue
+        cm = cast(Dict[str, Any], cm)
         # 已升级（有 k_conv_blob）或不再是 parent_meta → 不再依赖父，从索引剔除
-        if not isinstance(cm, dict) or cm.get("k_conv_blob") or cm.get("k_conv_source") != "parent_meta":
+        if cm.get("k_conv_blob") or cm.get("k_conv_source") != "parent_meta":
             stale.append(cid)
             continue
         out.append(cid)
@@ -1340,7 +1371,10 @@ def subagent_task_assoc_key(user_id: str, task_id: str) -> str:
 
 
 def set_subagent_task_assoc(r: Any, user_id: str, task_id: str, assoc: Dict[str, Any]) -> None:
-    if r is None or not user_id or not task_id or not isinstance(assoc, dict):
+    if (
+        r is None or not user_id or not task_id
+        or not isinstance(assoc, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
+    ):
         return
     try:
         r.set(
@@ -1365,7 +1399,9 @@ def get_subagent_task_assoc(r: Any, user_id: str, task_id: str) -> Optional[Dict
         d = json.loads(_decode_redis(raw) or "{}")
     except json.JSONDecodeError:
         return None
-    return d if isinstance(d, dict) else None
+    if not isinstance(d, dict):
+        return None
+    return cast(Dict[str, Any], d)
 
 
 def del_subagent_task_assoc(r: Any, user_id: str, task_id: str) -> None:
@@ -1491,6 +1527,7 @@ def reap_subagent_session_running_tasks(
     sess_conv = str(sess.get("spawner_conversation_id") or "").strip()
     sess_dev = str(sess.get("device_id") or "").strip()
     key = subagent_session_tasks_key(user_id, session_id)
+    tids: Set[Optional[str]] = set()
     try:
         tids = {_decode_redis(m) for m in (r.smembers(key) or ())}
     except Exception:
@@ -1591,7 +1628,10 @@ def push_send_queue_item(
 
     ``front=True`` 改排队首 —— 只给「穿插条目错过本 run、扫回待发队列」用：它本该
     立刻发出，退回时排在后来入队的消息之后会颠倒用户看到的先后。"""
-    if r is None or not user_id or not conversation_id or not isinstance(item, dict):
+    if (
+        r is None or not user_id or not conversation_id
+        or not isinstance(item, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
+    ):
         return None
     if not item.get("id"):
         item = {**item, "id": _generate_msg_id()}
@@ -1612,7 +1652,7 @@ def list_send_queue_items(r: Any, user_id: str, conversation_id: str) -> List[Di
     if r is None or not user_id or not conversation_id:
         return []
     try:
-        raws = r.lrange(pending_send_queue_key(user_id, conversation_id), 0, -1) or []
+        raws: List[Any] = r.lrange(pending_send_queue_key(user_id, conversation_id), 0, -1) or []
     except Exception:
         return []
     out: List[Dict[str, Any]] = []
@@ -1625,7 +1665,7 @@ def list_send_queue_items(r: Any, user_id: str, conversation_id: str) -> List[Di
         except json.JSONDecodeError:
             continue
         if isinstance(d, dict):
-            out.append(d)
+            out.append(cast(Dict[str, Any], d))
     return out
 
 
@@ -1637,7 +1677,7 @@ def remove_send_queue_item(
         return None
     key = pending_send_queue_key(user_id, conversation_id)
     try:
-        raws = r.lrange(key, 0, -1) or []
+        raws: List[Any] = r.lrange(key, 0, -1) or []
     except Exception:
         return None
     for raw in raws:
@@ -1648,7 +1688,10 @@ def remove_send_queue_item(
             d = json.loads(s)
         except json.JSONDecodeError:
             continue
-        if isinstance(d, dict) and str(d.get("id")) == str(item_id):
+        if not isinstance(d, dict):
+            continue
+        d = cast(Dict[str, Any], d)
+        if str(d.get("id")) == str(item_id):
             try:
                 r.lrem(key, 1, raw)
             except Exception:
@@ -1674,7 +1717,9 @@ def pop_send_queue_head(r: Any, user_id: str, conversation_id: str) -> Optional[
         d = json.loads(s)
     except json.JSONDecodeError:
         return None
-    return d if isinstance(d, dict) else None
+    if not isinstance(d, dict):
+        return None
+    return cast(Dict[str, Any], d)
 
 
 def pending_user_injection_key(user_id: str, conversation_id: str) -> str:
@@ -1684,7 +1729,10 @@ def pending_user_injection_key(user_id: str, conversation_id: str) -> str:
 
 
 def push_user_injection(r: Any, user_id: str, conversation_id: str, payload: Dict[str, Any]) -> None:
-    if r is None or not user_id or not conversation_id or not isinstance(payload, dict):
+    if (
+        r is None or not user_id or not conversation_id
+        or not isinstance(payload, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
+    ):
         return
     try:
         r.rpush(
@@ -1706,7 +1754,7 @@ def drain_user_injections(r: Any, user_id: str, conversation_id: str) -> List[Di
         pipe.lrange(key, 0, -1)
         pipe.delete(key)
         results = pipe.execute()
-        raw_list = results[0] if results else []
+        raw_list: List[Any] = results[0] if results else []
     except Exception:
         return []
     out: List[Dict[str, Any]] = []
@@ -1719,7 +1767,7 @@ def drain_user_injections(r: Any, user_id: str, conversation_id: str) -> List[Di
         except json.JSONDecodeError:
             continue
         if isinstance(d, dict):
-            out.append(d)
+            out.append(cast(Dict[str, Any], d))
     return out
 
 
@@ -1762,6 +1810,7 @@ def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
         return None
     if not isinstance(meta, dict):
         return None
+    meta = cast(Dict[str, Any], meta)
     inj = meta.pop("active_skill_user_injection", None)
     meta["active_skill_prompt"] = ""
     r.set(conv_key, json.dumps(meta, ensure_ascii=False))
@@ -1777,7 +1826,7 @@ def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
 
 
 def save_merged_conversation(
-    r: Any, conv_key: str, merged: dict, *, unchanged_prefix_len: Optional[int] = None,
+    r: Any, conv_key: str, merged: Dict[str, Any], *, unchanged_prefix_len: Optional[int] = None,
 ) -> None:
     """将合并态对话写回 Redis（根 meta + 分条 message + compaction）。
 
@@ -1791,15 +1840,13 @@ def save_merged_conversation(
     if not parsed:
         raise ValueError(f"invalid conversation key: {conv_key}")
     user_id, conversation_id = parsed
-    messages = merged.get("messages")
-    if not isinstance(messages, list):
-        messages = []
-    summaries = merged.get("context_summaries")
-    if not isinstance(summaries, list):
-        summaries = []
+    _messages_raw = merged.get("messages")
+    messages: List[Any] = cast(List[Any], _messages_raw) if isinstance(_messages_raw, list) else []
+    _summaries_raw = merged.get("context_summaries")
+    summaries: List[Any] = cast(List[Any], _summaries_raw) if isinstance(_summaries_raw, list) else []
 
     meta = _meta_for_persistence(merged)
-    meta["message_count"] = len([m for m in messages if isinstance(m, dict)])
+    meta["message_count"] = sum(1 for m in messages if isinstance(m, dict))
     encrypted = bool(meta.get("encrypted"))
     # 加密对话的 title 也走 K_conv 加密：跟 message 字段同形态（plain → ct + sentinel；
     # GET 回环 plain+ct 都在则丢 plain；K_conv 缺 + plain-only 则保持原状不抛）
@@ -1808,7 +1855,7 @@ def save_merged_conversation(
     pipe = r.pipeline(transaction=True)
     # 排查留痕（2026-07-24）：大会话每一次整存都点名调用方 —— 等长全量重写与
     # "谁在中途把尾巴先存了"的问题靠它闭环；小会话零噪音。
-    if len(merged.get("messages") or []) > 500:
+    if len(messages) > 500:
         try:
             import traceback as _tb
             _callers = " <- ".join(
@@ -1816,7 +1863,7 @@ def save_merged_conversation(
             )
             logger.info(
                 "save_merged n_in=%d conv_key=%s callers=[%s]",
-                len(merged.get("messages") or []), conv_key, _callers,
+                len(messages), conv_key, _callers,
             )
         except Exception:
             pass
@@ -1847,7 +1894,8 @@ def save_merged_conversation(
     _write_compactions(r, user_id, conversation_id, summaries, pipe=pipe)
     if _incr_on:
         # leaf 指针：两路写后 messages 末条都已回写 _msg_id（Phase 3 读模型用）。
-        _last = messages[-1] if (messages and isinstance(messages[-1], dict)) else None
+        _last_raw = messages[-1] if messages else None
+        _last = cast(Dict[str, Any], _last_raw) if isinstance(_last_raw, dict) else None
         meta["leaf_msg_id"] = _last.get("_msg_id") if _last else None
     pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
@@ -1863,7 +1911,7 @@ def save_merged_conversation(
 # 让实现去猜哪段变了 —— 这正是内核协议拆细的意义（见 flops_agent/database.py 模块注释）。
 
 
-def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, dict]:
+def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, Dict[str, Any]]:
     """读根 meta；key 非法 / 会话不存在 / 解析失败一律抛错。
 
     细粒度写的前提是会话已存在（内核 create_session 先行）。判定不出来时选择拒绝
@@ -1878,24 +1926,25 @@ def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, dict]:
     meta = json.loads(raw)
     if not isinstance(meta, dict):
         raise ValueError(f"conversation meta is not a dict: {conv_key}")
-    return parsed[0], parsed[1], meta
+    return parsed[0], parsed[1], cast(Dict[str, Any], meta)
 
 
-def append_conversation_messages(r: Any, conv_key: str, new_messages: List[dict]) -> None:
+def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[str, Any]]) -> None:
     """只追加：把 new_messages 落到既有历史之后，不读不写既有前缀。O(新增条数)。
 
     加密对话沿用 contextvar 里的 active K_conv（与 save_merged_conversation 同源）。
     根 meta 的 message_count 同步推进；leaf_msg_id 仅在增量开关开时维护（与
     save_merged_conversation 同口径）。
     """
-    msgs = [m for m in new_messages if isinstance(m, dict)]
+    msgs = [m for m in new_messages if isinstance(m, dict)]  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
     if not msgs:
         return
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     encrypted = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted else None
     order_k = message_order_key(user_id, conversation_id)
-    stored_ids = [(_decode_redis(x) or "") for x in (r.lrange(order_k, 0, -1) or [])]
+    _raw_ids: List[Any] = r.lrange(order_k, 0, -1) or []
+    stored_ids = [(_decode_redis(x) or "") for x in _raw_ids]
     n_stored = len(stored_ids)
     prev_id: Optional[str] = stored_ids[-1] if stored_ids else None
     pipe = r.pipeline(transaction=True)
@@ -1918,11 +1967,15 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
     被截掉的 message:* 子键保留为 orphan（与 _write_messages 同款"硬找回"兜底）；
     SQLite 侧按剩余 canonical 反向清扫对齐。
     """
-    if not isinstance(keep, int) or isinstance(keep, bool) or keep < 0:
+    if (
+        not isinstance(keep, int)  # pyright: ignore[reportUnnecessaryIsInstance] —— keep 是公共入口参数，运行时未必遵守声明类型
+        or isinstance(keep, bool) or keep < 0
+    ):
         raise ValueError(f"keep must be a non-negative int, got {keep!r}")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    stored_ids = [(_decode_redis(x) or "") for x in (r.lrange(order_k, 0, -1) or [])]
+    _raw_ids: List[Any] = r.lrange(order_k, 0, -1) or []
+    stored_ids = [(_decode_redis(x) or "") for x in _raw_ids]
     n_keep = min(keep, len(stored_ids))
     if n_keep == len(stored_ids) and meta.get("message_count") == n_keep:
         return  # 没有可截的，meta 也已对齐
@@ -1940,18 +1993,19 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
     _hs_double_write_conv(user_id, conversation_id, meta)
 
 
-def replace_conversation_message(r: Any, conv_key: str, index: int, message: dict) -> None:
+def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dict[str, Any]) -> None:
     """就地改写第 index 条（续写落位 / 编辑用）。只重写这一条的消息体，不动 message_order。
 
     身份保持：这条消息沿用存储中该位置的 _msg_id。incoming 若带着**不同的** _msg_id，
     视为调用方持有过期状态，抛错而不是静默改错人。越界同理抛 IndexError ——
     "替换"静默落空是一类数据丢失。
     """
-    if not isinstance(message, dict):
+    if not isinstance(message, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
         raise TypeError("message must be a dict")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    stored_ids = [(_decode_redis(x) or "") for x in (r.lrange(order_k, 0, -1) or [])]
+    _raw_ids: List[Any] = r.lrange(order_k, 0, -1) or []
+    stored_ids = [(_decode_redis(x) or "") for x in _raw_ids]
     if not (0 <= index < len(stored_ids)):
         raise IndexError(
             f"message index {index} out of range (0..{len(stored_ids) - 1}) in {conv_key}"
@@ -1981,7 +2035,7 @@ def encrypted_meta_sentinel(field: str) -> str:
     return f"[encrypted {field}]"
 
 
-def _encrypt_conv_meta_string_field(meta: dict, field: str) -> None:
+def _encrypt_conv_meta_string_field(meta: Dict[str, Any], field: str) -> None:
     """加密对话 meta 里的 string 字段：plain → field_ciphertext (base64) + plain=sentinel。
     幂等；K_conv 缺时只在已有 ct 时收尾（drop plain sentinel 留 ct），别的状态原样。"""
     import base64
@@ -2011,7 +2065,7 @@ def create_empty_conversation(
     r: Any,
     user_id: str,
     conversation_id: str,
-    meta_fields: dict,
+    meta_fields: Dict[str, Any],
 ) -> None:
     """新建会话（无消息、无压缩归档）。"""
     conv_key = conversation_meta_key(user_id, conversation_id)
@@ -2043,6 +2097,7 @@ def read_message_count_only(r: Any, conv_key: str) -> int:
         return 0
     if not isinstance(meta, dict):
         return 0
+    meta = cast(Dict[str, Any], meta)
     mc = meta.get("message_count")
     if isinstance(mc, int) and mc >= 0:
         return mc
@@ -2087,6 +2142,7 @@ def update_root_meta_active_summary_id(
         return False
     if not isinstance(meta, dict):
         return False
+    meta = cast(Dict[str, Any], meta)
     cur = meta.get("active_context_summary_id")
     if cur == new_active_id:
         return False
@@ -2135,6 +2191,7 @@ def patch_conversation_root_meta(
         return False
     if not isinstance(meta, dict):
         return False
+    meta = cast(Dict[str, Any], meta)
     changed = False
     if patch:
         for k, v in patch.items():
@@ -2172,7 +2229,7 @@ def append_compaction_record_and_set_active(
     r: Any,
     conv_key: str,
     *,
-    record: dict,
+    record: Dict[str, Any],
     prune_above_exclusive_end: int,
     new_active_id: Optional[str],
 ) -> bool:
@@ -2188,7 +2245,7 @@ def append_compaction_record_and_set_active(
     if not parsed:
         return False
     user_id, conversation_id = parsed
-    if not isinstance(record, dict):
+    if not isinstance(record, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
         return False
     cid = record.get("id")
     if not isinstance(cid, str) or not cid:
@@ -2204,10 +2261,11 @@ def append_compaction_record_and_set_active(
         return False
     if not isinstance(meta, dict):
         return False
+    meta = cast(Dict[str, Any], meta)
 
     order_k = compaction_order_key(user_id, conversation_id)
     prune_ids: List[str] = []
-    cids_raw = r.lrange(order_k, 0, -1) or []
+    cids_raw: List[Any] = r.lrange(order_k, 0, -1) or []
     for x in cids_raw:
         old_cid = _decode_redis(x) or ""
         if not old_cid:
@@ -2220,7 +2278,11 @@ def append_compaction_record_and_set_active(
             old_rec = json.loads(cb)
         except json.JSONDecodeError:
             continue
-        ee = old_rec.get("covers_exclusive_end") if isinstance(old_rec, dict) else None
+        if isinstance(old_rec, dict):
+            old_rec = cast(Dict[str, Any], old_rec)
+            ee = old_rec.get("covers_exclusive_end")
+        else:
+            ee = None
         if isinstance(ee, int) and ee > prune_above_exclusive_end:
             prune_ids.append(old_cid)
 
@@ -2241,8 +2303,8 @@ def append_compaction_record_and_set_active(
     _hs_double_write_conv(user_id, conversation_id, meta)
     return True
 def apply_flowdoc_auth_meta(
-    redis_client, conv_key: str, conversation: Dict[str, Any], auth_header: str,
-    *, log=None, log_prefix: str = "",
+    redis_client: Any, conv_key: str, conversation: Dict[str, Any], auth_header: str,
+    *, log: Optional[logging.Logger] = None, log_prefix: str = "",
 ) -> None:
     """[已废弃 · 空实现] FlowDoc 认证不再走「登录凭证快照进会话 meta」这套复杂机制——
     改为工具调用时按 user_id 实时查库（见 helpers/flowdoc_gate._get_flowdoc_config /
@@ -2254,8 +2316,8 @@ def apply_flowdoc_auth_meta(
 
 
 def apply_client_context_meta(
-    redis_client, conv_key: str, conversation: Dict[str, Any], raw_client_ctx: Any,
-    *, log=None, log_prefix: str = "",
+    redis_client: Any, conv_key: str, conversation: Dict[str, Any], raw_client_ctx: Any,
+    *, log: Optional[logging.Logger] = None, log_prefix: str = "",
 ) -> None:
     """宿主上下文（FlowDoc CoWriter / FlopsWeb 手动 CoWriter）落进会话 meta，进入 system
     运行时简报。空 dict = 显式清除。
@@ -2266,16 +2328,18 @@ def apply_client_context_meta(
         return
     from llm_system.prompts import normalize_client_context_payload
 
-    if isinstance(raw_client_ctx, dict) and len(raw_client_ctx) == 0:
-        conversation.pop("client_context", None)  # in-memory：本请求 system 简报用
-        patch_conversation_root_meta(redis_client, conv_key, remove_fields=["client_context"])
-    elif isinstance(raw_client_ctx, dict):
-        norm = normalize_client_context_payload(raw_client_ctx)
-        if norm:
-            conversation["client_context"] = norm
-            patch_conversation_root_meta(redis_client, conv_key, {"client_context": norm})
-        elif log is not None:
-            log.warning(f"{log_prefix}client_context 无效，已忽略")
+    if isinstance(raw_client_ctx, dict):
+        raw_client_ctx = cast(Dict[str, Any], raw_client_ctx)
+        if len(raw_client_ctx) == 0:
+            conversation.pop("client_context", None)  # in-memory：本请求 system 简报用
+            patch_conversation_root_meta(redis_client, conv_key, remove_fields=["client_context"])
+        else:
+            norm = normalize_client_context_payload(raw_client_ctx)
+            if norm:
+                conversation["client_context"] = norm
+                patch_conversation_root_meta(redis_client, conv_key, {"client_context": norm})
+            elif log is not None:
+                log.warning(f"{log_prefix}client_context 无效，已忽略")
     elif log is not None:
         log.warning(f"{log_prefix}client_context 类型无效，已忽略")
 

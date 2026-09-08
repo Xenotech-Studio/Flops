@@ -18,7 +18,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from urllib.parse import urlencode, unquote, quote
 
 import app_state
-from helpers.flowdoc_gate import _get_flowdoc_config, _get_flowdoc_ws_url
+from helpers.flowdoc_gate import (
+    _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage]
+    _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
+)
 from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from user_system import get_user_id_from_token
 
@@ -84,7 +87,7 @@ async def flowdoc_proxy_get_snapshot(
     if not auth_header:
         raise HTTPException(status_code=401, detail="missing FlowDoc auth")
     url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
-    headers = {}
+    headers: Dict[str, str] = {}
     if auth_header:
         headers["Authorization"] = auth_header
     try:
@@ -255,7 +258,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             pass
     if not user_id:
@@ -282,7 +285,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
 
     # 与 FlowDoc 用户系统互通：用 query 里的 Flops token 作为 Bearer 连 FlowDoc
     # websockets>=10 使用 extra_headers；误用 additional_headers 会落入 **kwargs 传到 asyncio.create_connection 并触发 TypeError，导致代理永远连不上 FlowDoc
-    extra_headers = {}
+    extra_headers: Dict[str, str] = {}
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"
 
@@ -471,7 +474,7 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             pass
     if not user_id:
@@ -513,7 +516,7 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
         return
 
     # Belt-and-suspenders: also send the Bearer header (harmless if the query wins).
-    extra_headers = {}
+    extra_headers: Dict[str, str] = {}
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"
 

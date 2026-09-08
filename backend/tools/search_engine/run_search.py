@@ -13,6 +13,7 @@
 import os
 import sys
 import json
+from typing import List
 
 # 允许在项目根目录执行
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[3]))
@@ -30,7 +31,7 @@ def main():
         "--headless" in sys.argv
         or os.environ.get("FLOPS_SEARCH_HEADLESS", "").strip().lower() in ("1", "true", "yes")
     )
-    args = []
+    args: List[str] = []
     expect = None  # "pages" | "engine" | "top"
     num_pages = 3
     top_n = 10

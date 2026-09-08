@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 # Chrome / Firefox / Safari / Edge 都原生解的视频编码。HEVC 在 Safari 行，
 # 但 Chrome / Firefox 默认不解，所以不放进白名单，强制转 H.264。
@@ -43,10 +43,10 @@ def probe_video_codec(local_path: str, *, timeout_s: float = 15.0) -> Tuple[Opti
         data = json.loads(out.stdout or "{}")
     except json.JSONDecodeError:
         return None, None
-    streams = data.get("streams") or []
+    streams = cast(List[Any], data.get("streams") or [])
     if not streams or not isinstance(streams[0], dict):
         return None, None
-    s = streams[0]
+    s = cast(Dict[str, Any], streams[0])
     codec = s.get("codec_name")
     profile = s.get("profile")
     return (str(codec) if codec else None), (str(profile) if profile else None)

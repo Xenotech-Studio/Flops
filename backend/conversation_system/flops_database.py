@@ -42,7 +42,7 @@ _META_ENCRYPT_FIELDS = ["title"]
 
 
 @contextmanager
-def _key_scope(keys: Optional[Mapping]):
+def _key_scope(keys: Optional[Mapping[str, Any]]):
     """keys 里带 k_conv 时临时设进 contextvar，出方法即还原；不带则沿用环境。"""
     token = None
     kconv = keys.get("k_conv") if keys else None
@@ -78,7 +78,7 @@ class FlopsDatabase:
     # ── 读 ───────────────────────────────────────────────────────────────────
 
     def load_meta(
-        self, session_id: str, *, owner_id: str = "", keys: Optional[Mapping] = None
+        self, session_id: str, *, owner_id: str = "", keys: Optional[Mapping[str, Any]] = None
     ) -> Optional[Dict[str, Any]]:
         with _key_scope(keys):
             meta = hybrid_store.load_conversation_meta(self._redis, owner_id, session_id)
@@ -93,15 +93,15 @@ class FlopsDatabase:
         session_id: str,
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
         start: int = 0,
         limit: Optional[int] = None,
-    ) -> List[dict]:
+    ) -> List[Dict[str, Any]]:
         with _key_scope(keys):
             merged = hybrid_store.load_merged_conversation(self._redis, owner_id, session_id)
         if not merged:
             return []
-        messages = merged.get("messages") or []
+        messages: List[Dict[str, Any]] = merged.get("messages") or []
         end = len(messages) if limit is None else start + limit
         return messages[start:end]
 
@@ -124,10 +124,10 @@ class FlopsDatabase:
     def append_messages(
         self,
         session_id: str,
-        messages: List[dict],
+        messages: List[Dict[str, Any]],
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         with _key_scope(keys):
             append_conversation_messages(
@@ -143,10 +143,10 @@ class FlopsDatabase:
         self,
         session_id: str,
         index: int,
-        message: dict,
+        message: Dict[str, Any],
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         with _key_scope(keys):
             replace_conversation_message(
@@ -159,7 +159,7 @@ class FlopsDatabase:
         fields: Dict[str, Any],
         *,
         owner_id: str = "",
-        keys: Optional[Mapping] = None,
+        keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         fields = {k: v for k, v in fields.items() if k not in _META_DROP}
         # 加密字段回环防护：Session.meta 里的 title 若还是加密哨兵（本轮没改成新明文），
@@ -183,7 +183,7 @@ class FlopsDatabase:
             )
 
     def create_session(
-        self, session_id: str, *, owner_id: str = "", meta: Optional[Dict] = None
+        self, session_id: str, *, owner_id: str = "", meta: Optional[Dict[str, Any]] = None
     ) -> None:
         key = self._key(session_id, owner_id)
         if self._redis.exists(key):

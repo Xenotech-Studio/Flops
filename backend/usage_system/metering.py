@@ -6,8 +6,8 @@ usage 或 input/output_tokens，均可汇总；未返回用量的步骤跳过，
 """
 from __future__ import annotations
 
-from contextvars import ContextVar
-from typing import Any, Dict, Mapping, Optional
+from contextvars import ContextVar, Token
+from typing import Any, Dict, Mapping, Optional, Tuple, cast
 
 # 单次 HTTP 聊天请求内：供工具内 litellm 调用把用量记入同一会话的 ConversationUsageTracker
 _conversation_usage_tracker_ctx: ContextVar[Optional["ConversationUsageTracker"]] = ContextVar(
@@ -21,7 +21,7 @@ def set_conversation_usage_tracker(tracker: Optional["ConversationUsageTracker"]
     return _conversation_usage_tracker_ctx.set(tracker)
 
 
-def reset_conversation_usage_tracker(token) -> None:
+def reset_conversation_usage_tracker(token: Token[Optional["ConversationUsageTracker"]]) -> None:
     _conversation_usage_tracker_ctx.reset(token)
 
 
@@ -29,7 +29,7 @@ def get_conversation_usage_tracker() -> Optional["ConversationUsageTracker"]:
     return _conversation_usage_tracker_ctx.get()
 
 
-def report_llm_usage(logical_model_id: str, usage: Optional[dict]) -> None:
+def report_llm_usage(logical_model_id: str, usage: Optional[Dict[str, Any]]) -> None:
     """
     工具内辅助 LLM（读页/搜索筛选等）将一步用量记入当前请求的 usage tracker。
     logical_model_id 为 MODEL_PRICE_REFERENCE 键（与主对话 add_step 一致）。
@@ -57,6 +57,7 @@ def _normalize_usage_object(usage: Any) -> Optional[Dict[str, int]]:
     if usage is None:
         return None
     if isinstance(usage, dict):
+        usage = cast(Dict[str, Any], usage)
         pt = _coerce_int(usage.get("prompt_tokens"))
         ct = _coerce_int(usage.get("completion_tokens"))
         tt = _coerce_int(usage.get("total_tokens"))
@@ -91,6 +92,7 @@ def parse_usage_from_chunk_or_response(obj: Any) -> Optional[Dict[str, int]]:
         if parsed:
             return parsed
     if isinstance(obj, dict):
+        obj = cast(Dict[str, Any], obj)
         if obj.get("usage") is not None:
             parsed = _normalize_usage_object(obj.get("usage"))
             if parsed:
@@ -126,14 +128,15 @@ def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
         return result
 
     ptd: Any = None
-    udict: Optional[dict] = None
+    udict: Optional[Dict[str, Any]] = None
     if isinstance(usage, dict):
-        udict = usage
-        ptd = usage.get("prompt_tokens_details")
+        udict = cast(Dict[str, Any], usage)
+        ptd = udict.get("prompt_tokens_details")
     elif hasattr(usage, "model_dump"):
         try:
-            udict = usage.model_dump()
-            ptd = udict.get("prompt_tokens_details") if udict else None
+            dumped: Any = usage.model_dump()
+            udict = dumped
+            ptd = dumped.get("prompt_tokens_details") if dumped else None
         except Exception:
             ptd = getattr(usage, "prompt_tokens_details", None)
     else:
@@ -141,17 +144,18 @@ def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
 
     details_dict: Optional[Dict[str, Any]] = None
     if isinstance(ptd, dict):
-        details_dict = dict(ptd)
+        details_dict = dict(cast(Dict[str, Any], ptd))
     elif ptd is not None and hasattr(ptd, "model_dump"):
         try:
             details_dict = dict(ptd.model_dump())
         except Exception:
             details_dict = None
     if details_dict is None and ptd is not None:
+        ptd_obj = cast(Any, ptd)
         details_dict = {}
         for key in ("cached_tokens", "cache_creation_input_tokens"):
-            if hasattr(ptd, key):
-                details_dict[key] = getattr(ptd, key, None)
+            if hasattr(ptd_obj, key):
+                details_dict[key] = getattr(ptd_obj, key, None)
 
     if details_dict:
         result["prompt_tokens_details"] = details_dict
@@ -273,12 +277,12 @@ def build_llm_call_meta(
 def extract_context_cache_stats_from_stream_chunk(chunk: Any) -> Dict[str, Any]:
     u = getattr(chunk, "usage", None)
     if u is None and isinstance(chunk, dict):
-        u = chunk.get("usage")
+        u = cast(Dict[str, Any], chunk).get("usage")
     return extract_context_cache_stats_from_usage(u)
 
 
 def estimate_reference_cost_usd(
-    model_price_reference: dict,
+    model_price_reference: Dict[str, Any],
     logical_model_id: str,
     prompt_tokens: int,
     completion_tokens: int,
@@ -294,16 +298,17 @@ def estimate_reference_cost_usd(
         return 0.0
     if not isinstance(ref, dict):
         return 0.0
+    ref = cast(Dict[str, Any], ref)
     inp = float(ref.get("input", 0))
     out = float(ref.get("output", 0))
     return (max(0, prompt_tokens) * inp + max(0, completion_tokens) * out) / 1_000_000.0
 
 
 def merge_usage_stats(
-    existing: Optional[dict],
-    request_delta: Optional[dict],
-    model_price_reference: dict,
-) -> dict:
+    existing: Optional[Dict[str, Any]],
+    request_delta: Optional[Dict[str, Any]],
+    model_price_reference: Dict[str, Any],
+) -> Dict[str, Any]:
     """
     合并历史 usage_stats 与本次请求增量（含 by_model），并按参考价重算 estimated_cost_usd。
     """
@@ -319,9 +324,10 @@ def merge_usage_stats(
         out["prompt_tokens"] += int(part.get("prompt_tokens") or 0)
         out["completion_tokens"] += int(part.get("completion_tokens") or 0)
         out["total_tokens"] += int(part.get("total_tokens") or 0)
-        for mid, m in (part.get("by_model") or {}).items():
+        for mid, m in cast(Dict[str, Any], part.get("by_model") or {}).items():
             if not isinstance(m, dict):
                 continue
+            m = cast(Dict[str, Any], m)
             bm = out["by_model"].setdefault(
                 mid,
                 {"prompt_tokens": 0, "completion_tokens": 0},
@@ -340,7 +346,7 @@ def merge_usage_stats(
     return out
 
 
-def stream_extra_kwargs_for_usage(logical_model_id: str) -> dict:
+def stream_extra_kwargs_for_usage(logical_model_id: str) -> Dict[str, Any]:
     """
     传给 litellm.completion(stream=True) 的额外参数，尽量让流式响应带上 usage。
 
@@ -360,18 +366,18 @@ def stream_extra_kwargs_for_usage(logical_model_id: str) -> dict:
 
 # 已知不支持 stream_options.include_usage 的供应商前缀（market_id，剥 owner 后）。
 # 原则：默认全开；仅当某供应商对未知参数显式报错（非忽略）时才加进来。
-_STREAM_USAGE_EXCLUDED_MARKET_PREFIXES: tuple = ()
+_STREAM_USAGE_EXCLUDED_MARKET_PREFIXES: Tuple[str, ...] = ()
 
 
 class ConversationUsageTracker:
     """单次 HTTP 对话请求内：按逻辑模型 id 累计各步 LLM usage。"""
 
-    def __init__(self, model_price_reference: dict):
+    def __init__(self, model_price_reference: Dict[str, Any]):
         self._ref = model_price_reference
-        self._totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self._totals: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self._by_model: Dict[str, Dict[str, int]] = {}
 
-    def add_step(self, logical_model_id: str, usage: Optional[dict]) -> None:
+    def add_step(self, logical_model_id: str, usage: Optional[Dict[str, Any]]) -> None:
         if not usage:
             return
         mid = (logical_model_id or "").strip() or "unknown"
@@ -389,15 +395,16 @@ class ConversationUsageTracker:
         bm["prompt_tokens"] += pt
         bm["completion_tokens"] += ct
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> Dict[str, Any]:
         """与 merge_usage_stats 的 request_delta 形状一致。"""
         if not self._totals["prompt_tokens"] and not self._totals["completion_tokens"]:
             return {}
-        out = {
+        out: Dict[str, Any] = {
             "prompt_tokens": self._totals["prompt_tokens"],
             "completion_tokens": self._totals["completion_tokens"],
             "total_tokens": self._totals["total_tokens"],
-            "by_model": dict(self._by_model),
+            # 逐个内层字典拷贝，避免下面写 estimated_cost_usd 时污染 self._by_model 的原始计数对象
+            "by_model": {mid: dict(bm) for mid, bm in self._by_model.items()},
         }
         total_cost = 0.0
         for mid, bm in out["by_model"].items():

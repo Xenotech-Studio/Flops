@@ -9,9 +9,9 @@
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
-from tools.message_normalize import _extract_text_from_message_content
+from tools.message_normalize import _extract_text_from_message_content  # pyright: ignore[reportPrivateUsage]
 
 # land_final_assistant_message 的落位结果标签（便于日志与断言）
 LANDED_NONE = "none"        # 无正文也无思考 → 什么都不做
@@ -31,7 +31,7 @@ def drop_kernel_appended_tail(messages: List[Dict[str, Any]], run_id: str) -> bo
     按 ``run_id`` 认定归属，避免误摘上一轮遗留的 assistant（续写场景的前半截）。
     返回是否真的摘掉了一条。
     """
-    if not messages or not isinstance(messages[-1], dict):
+    if not messages:
         return False
     tail = messages[-1]
     if (
@@ -67,10 +67,13 @@ def land_final_assistant_message(
     if not text and not (reasoning or "").strip():
         return LANDED_NONE
 
-    tail = messages[-1] if messages else None
+    tail_raw = messages[-1] if messages else None
+    if not isinstance(tail_raw, dict):
+        messages.append(build_message(text or ""))
+        return LANDED_APPEND
+    tail = tail_raw
     tail_is_plain_assistant = (
-        isinstance(tail, dict)
-        and tail.get("role") == "assistant"
+        tail.get("role") == "assistant"
         and not tail.get("tool_calls")
     )
     if not tail_is_plain_assistant:
@@ -119,6 +122,7 @@ def should_run_title_agent(
         return False
     fork_meta = meta.get("forked_from")
     if isinstance(fork_meta, dict):
+        fork_meta = cast(Dict[str, Any], fork_meta)
         base = int(fork_meta.get("user_msg_count_at_fork") or 0)
         current = sum(1 for m in final_messages if m.get("role") == "user")
         if current - base < 3:
@@ -141,7 +145,7 @@ def prepare_history_revision_sse_after_tool_step_save(
         return None
     seq = int(meta.get("history_revision_seq") or 0) + 1
     meta["history_revision_seq"] = seq
-    reason = raw_hr.get("reason") if isinstance(raw_hr, dict) else str(raw_hr or "unspecified")
+    reason = cast(Dict[str, Any], raw_hr).get("reason") if isinstance(raw_hr, dict) else str(raw_hr or "unspecified")
     return {
         "type": "history_revision",
         "conversation_id": conversation_id,

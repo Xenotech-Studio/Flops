@@ -2,13 +2,18 @@
 导航工具实现
 """
 import json as _json
+from typing import TYPE_CHECKING, Any, Dict, Optional, Set
+
 from conversation_system.store import patch_conversation_root_meta
 from common.output_truncate import truncate_tool_output
 
-# 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
-redis_client_user = None
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
-def set_redis_client(client):
+# 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
+redis_client_user: "Optional[SyncRedisLike]" = None
+
+def set_redis_client(client: "Optional[SyncRedisLike]") -> None:
     """设置 Redis 客户端（从 server.py 传入）"""
     global redis_client_user
     redis_client_user = client
@@ -55,11 +60,11 @@ async def select_default_executor_for_current_session_handler(
 
     devices_key = f"local_executors:{user_id}"
     try:
-        registered = redis_client_user.smembers(devices_key) or set()
+        registered: Set[Any] = redis_client_user.smembers(devices_key) or set()
     except Exception:
         registered = set()
 
-    def _norm(x):
+    def _norm(x: Any) -> str:
         if x is None:
             return ""
         if isinstance(x, bytes):
@@ -75,7 +80,7 @@ async def select_default_executor_for_current_session_handler(
         }
 
     _raw = redis_client_user.get(key)
-    conversation = _json.loads(_raw) if _raw else None
+    conversation: Optional[Dict[str, Any]] = _json.loads(_raw) if _raw else None
     if not isinstance(conversation, dict):
         return {"success": False, "error": "Conversation not found"}
 

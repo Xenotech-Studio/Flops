@@ -7,14 +7,14 @@ Flops 系统提示词：普通文本（人设与规则）+ 运行时上下文（
 """
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 # 记忆去重：过短片段不做「重复」判定，避免误删列表项、单字等
 _MEMORY_DEDUPE_MIN_UNIT_CHARS = 28
 _MEMORY_DEDUPE_MIN_SUBSTRING_CHARS = 36
 
 
-def format_tool_packages(catalog: List[Dict[str, str]], opened_packages=None) -> str:
+def format_tool_packages(catalog: List[Dict[str, str]], opened_packages: Optional[List[Any]] = None) -> str:
     """
     格式化「全部可用工具包」列表块（动态 + 层级）。
 
@@ -25,8 +25,8 @@ def format_tool_packages(catalog: List[Dict[str, str]], opened_packages=None) ->
     if not catalog:
         return ""
     opened = {str(x).strip() for x in (opened_packages or []) if str(x).strip()}
-    by_path = {}
-    order = []
+    by_path: Dict[str, Dict[str, str]] = {}
+    order: List[str] = []
     for p in catalog:
         path = str(p.get("path") or "").strip()
         if not path:
@@ -34,13 +34,13 @@ def format_tool_packages(catalog: List[Dict[str, str]], opened_packages=None) ->
         by_path[path] = p
         order.append(path)
 
-    def parent_of(path):
+    def parent_of(path: str) -> Optional[str]:
         if "/" not in path.strip("/"):
             return None
         par = path.rsplit("/", 1)[0]
         return par if par in by_path else None
 
-    children = {}
+    children: Dict[str, List[str]] = {}
     for path in order:
         par = parent_of(path)
         if par is not None:
@@ -48,7 +48,7 @@ def format_tool_packages(catalog: List[Dict[str, str]], opened_packages=None) ->
 
     lines = ["【全部可用工具包】", ""]
 
-    def emit(path, indent):
+    def emit(path: str, indent: int) -> None:
         p = by_path[path]
         name = p.get("name", path)
         desc = (p.get("description") or "").strip()
@@ -59,7 +59,7 @@ def format_tool_packages(catalog: List[Dict[str, str]], opened_packages=None) ->
             lines.append(f"{pad}- {path}（{name}）")
         lines.append("")
 
-    def emit_subtree(path, indent):
+    def emit_subtree(path: str, indent: int) -> None:
         emit(path, indent)
         if path in opened:  # 父包已打开才展开其子包
             for c in children.get(path, []):
@@ -83,7 +83,7 @@ def _executor_display_header(
     name = ""
     if isinstance(online_executors, list):
         for ex in online_executors:
-            if not isinstance(ex, dict):
+            if not isinstance(ex, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 元素来自 Redis/runtime_dict 解析结果，标注是契约非运行时保证
                 continue
             if str(ex.get("device_id") or "").strip() == ex_id:
                 name = str(ex.get("device_name") or "").strip()
@@ -108,7 +108,7 @@ def format_skill_catalog_block(
     # 去重：(device_id, skill_slug) 保留最后一条
     dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for e in entries:
-        if not isinstance(e, dict):
+        if not isinstance(e, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 元素来自 Redis/runtime_dict 解析结果，标注是契约非运行时保证
             continue
         slug = str(e.get("skill_slug") or "").strip()
         if not slug:
@@ -138,7 +138,7 @@ def format_skill_catalog_block(
     online_ids: List[str] = []
     if isinstance(online_executors, list):
         for ex in online_executors:
-            if not isinstance(ex, dict):
+            if not isinstance(ex, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 元素来自 Redis/runtime_dict 解析结果，标注是契约非运行时保证
                 continue
             did = str(ex.get("device_id") or "").strip()
             if did and did in by_ex and did not in online_ids:
@@ -171,7 +171,7 @@ def format_executor_skills(
         return ""
     entries: List[Dict[str, Any]] = []
     for ex in online_executors:
-        if not isinstance(ex, dict):
+        if not isinstance(ex, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 元素来自 Redis/runtime_dict 解析结果，标注是契约非运行时保证
             continue
         did = str(ex.get("device_id") or "").strip()
         if not did:
@@ -179,9 +179,10 @@ def format_executor_skills(
         raw_sk = ex.get("workspace_skills")
         if not isinstance(raw_sk, list):
             continue
-        for item in raw_sk:
+        for item in cast(List[Any], raw_sk):
             if not isinstance(item, dict):
                 continue
+            item = cast(Dict[str, Any], item)
             slug = str(item.get("skill_slug") or "").strip()
             if not slug:
                 continue
@@ -200,7 +201,7 @@ def _format_glossary(glossary: Optional[Dict[str, str]]) -> str:
     """将术语表格式化为入职培训中的一段。"""
     if not glossary:
         return ""
-    lines = []
+    lines: List[str] = []
     for k, v in glossary.items():
         v = (v or "").strip()
         if v:
@@ -231,6 +232,7 @@ def normalize_client_context_payload(raw: Any) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(raw, dict):
         return None
+    raw = cast(Dict[str, Any], raw)
     try:
         sv = int(raw.get("schema_version", _CLIENT_CONTEXT_SCHEMA_VERSION))
     except (TypeError, ValueError):
@@ -254,6 +256,7 @@ def normalize_client_context_payload(raw: Any) -> Optional[Dict[str, Any]]:
 
     cw = raw.get("cowriter")
     if isinstance(cw, dict) and cw:
+        cw = cast(Dict[str, Any], cw)
         cow: Dict[str, Any] = {}
         mode = cw.get("mode")
         if mode is not None:
@@ -262,6 +265,7 @@ def normalize_client_context_payload(raw: Any) -> Optional[Dict[str, Any]]:
                 cow["mode"] = m
         ad = cw.get("active_document")
         if isinstance(ad, dict) and ad:
+            ad = cast(Dict[str, Any], ad)
             doc: Dict[str, Any] = {}
             did = ad.get("id")
             if did is not None and str(did).strip():
@@ -279,6 +283,7 @@ def normalize_client_context_payload(raw: Any) -> Optional[Dict[str, Any]]:
 
     hints = raw.get("hints")
     if isinstance(hints, list) and hints:
+        hints = cast(List[Any], hints)
         cleaned: List[str] = []
         for h in hints[:_CLIENT_CONTEXT_MAX_HINTS]:
             if h is None:
@@ -306,11 +311,13 @@ def format_client_context_for_llm(cc: Dict[str, Any]) -> str:
         lines.append(f"  integration: {cc['integration']}")
     cow = cc.get("cowriter")
     if isinstance(cow, dict) and cow:
+        cow = cast(Dict[str, Any], cow)
         if cow.get("mode"):
             lines.append(f"  cowriter.mode: {cow['mode']}")
         ad = cow.get("active_document")
         if isinstance(ad, dict) and ad:
-            parts = []
+            ad = cast(Dict[str, Any], ad)
+            parts: List[str] = []
             if ad.get("id"):
                 parts.append(f"id={ad['id']}")
             if ad.get("title"):
@@ -322,7 +329,7 @@ def format_client_context_for_llm(cc: Dict[str, Any]) -> str:
     hints = cc.get("hints")
     if isinstance(hints, list) and hints:
         lines.append("  倾向与提醒:")
-        for h in hints:
+        for h in cast(List[Any], hints):
             lines.append(f"    - {h}")
     lines.append("")
     lines.append(
@@ -451,8 +458,8 @@ def _memory_paragraph_units(text: str) -> List[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _memory_reference_unit_norms(*texts: str) -> set:
-    out: set = set()
+def _memory_reference_unit_norms(*texts: str) -> Set[str]:
+    out: Set[str] = set()
     for raw in texts:
         if not (raw or "").strip():
             continue
@@ -471,7 +478,7 @@ def _memory_reference_blob(*texts: str) -> str:
 def _filter_redundant_memory_units(
     units: List[str],
     reference_blob: str,
-    reference_unit_norms: set,
+    reference_unit_norms: Set[str],
 ) -> List[str]:
     kept: List[str] = []
     for u in units:
@@ -668,7 +675,7 @@ def build_platform_system_body_for_memory_dedupe(
 
 def build_runtime_context_dict(
     opened_tool_packages: List[str],
-    tool_catalog: List[Any],
+    tool_catalog: Dict[str, Any],
     online_executors: List[Dict[str, Any]],
     session_default_device_id: Optional[str],
     executor_memory: Optional[Dict[str, Any]],
@@ -713,19 +720,19 @@ def format_runtime_context(
     将运行时上下文字典格式化为可读的、面向「一对一通知员工」的简报文本；
     已打开工具包的注意事项注入在简报内（紧接在「当前已打开的工具包」之后）。
     """
-    lines = []
-    cc_raw = runtime_dict.get("client_context") if isinstance(runtime_dict, dict) else None
+    lines: List[str] = []
+    cc_raw = runtime_dict.get("client_context")
     if isinstance(cc_raw, dict) and cc_raw:
-        cc_fmt = format_client_context_for_llm(cc_raw)
+        cc_fmt = format_client_context_for_llm(cast(Dict[str, Any], cc_raw))
         if cc_fmt:
             lines.append(cc_fmt)
             lines.append("")
 
-    opened = runtime_dict.get("opened_tool_packages") or []
-    executors = runtime_dict.get("online_executors") or []
+    opened = cast(List[Any], runtime_dict.get("opened_tool_packages") or [])
+    executors = cast(List[Any], runtime_dict.get("online_executors") or [])
     default_id = runtime_dict.get("session_default_device_id")
 
-    def _ex_sort_key(ex: Dict[str, Any]) -> tuple[str, str]:
+    def _ex_sort_key(ex: Dict[str, Any]) -> Tuple[str, str]:
         did = str(ex.get("device_id") or "").strip()
         dname = str(ex.get("device_name") or "").strip()
         return (did, dname)
@@ -750,16 +757,18 @@ def format_runtime_context(
     lines.append("【在线执行端】")
     if executors:
         # 为避免前缀缓存抖动：同一集合的执行端，无论心跳/注册先后，只用稳定排序渲染到 system 简报。
-        executors_sorted = sorted(executors, key=_ex_sort_key)
+        executors_sorted = sorted(
+            (cast(Dict[str, Any], ex) for ex in executors if isinstance(ex, dict)), key=_ex_sort_key
+        )
 
         for ex in executors_sorted:
             did = ex.get("device_id") or ""
             dname = ex.get("device_name") or did
             root = (ex.get("workspace_root") or "").strip()
-            caps = ex.get("capabilities") or []
+            caps: Any = ex.get("capabilities") or []
             if isinstance(caps, list):
                 # capabilities 列表顺序不保证稳定；排序后再拼接，减少前缀差异。
-                cap_str = "、".join(sorted(str(c) for c in caps if c is not None))
+                cap_str = "、".join(sorted(str(c) for c in cast(List[Any], caps) if c is not None))
             else:
                 cap_str = str(caps)
             lines.append(f"  {dname}（{did}）")
@@ -769,10 +778,11 @@ def format_runtime_context(
                 lines.append(f"    能力：{cap_str}")
             wsk = ex.get("workspace_skills")
             if isinstance(wsk, list) and wsk:
+                wsk_dicts = [cast(Dict[str, Any], x) for x in cast(List[Any], wsk) if isinstance(x, dict)]
                 slugs = sorted(
                     str(x.get("skill_slug") or "").strip()
-                    for x in wsk
-                    if isinstance(x, dict) and str(x.get("skill_slug") or "").strip()
+                    for x in wsk_dicts
+                    if str(x.get("skill_slug") or "").strip()
                 )
                 if slugs:
                     lines.append(f"    工作区技能：{'、'.join(slugs)}")
@@ -784,9 +794,15 @@ def format_runtime_context(
     # 当前对话的默认执行端（显式选择；非「列表第一台」）
     lines.append("【当前对话的默认执行器】")
     if default_id:
-        name_for_default = default_id
+        name_for_default: Any = default_id
         # 这里用同一个稳定排序后的列表，避免 device_name 找不到时的顺序差异造成系统文本漂移。
-        executors_sorted_for_default = sorted(executors, key=_ex_sort_key) if executors else []
+        executors_sorted_for_default = (
+            sorted(
+                (cast(Dict[str, Any], ex) for ex in executors if isinstance(ex, dict)), key=_ex_sort_key
+            )
+            if executors
+            else []
+        )
         for ex in executors_sorted_for_default:
             if str(ex.get("device_id")) == str(default_id):
                 name_for_default = f"{ex.get('device_name') or default_id}（{default_id}）"
@@ -796,16 +812,17 @@ def format_runtime_context(
         lines.append("  （未选择。请调用 select_default_executor_for_current_session(device_id=...) 指定；多机在线且未选时 local_* / install_skill_on_executor / invoke_skill_on_executor / list_workspace_skills_on_executor 须传 device_id。仅一台在线时可省略 device_id。search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry 为查 registry，不需执行端。）")
     lines.append("")
 
-    overlay = runtime_dict.get("skill_tool_package_overlay") if isinstance(runtime_dict, dict) else None
+    overlay = runtime_dict.get("skill_tool_package_overlay")
     if isinstance(overlay, list) and overlay:
         lines.append("【技能激活并入的工具包（overlay）】")
-        for p in overlay:
+        for p in cast(List[Any], overlay):
             if isinstance(p, str) and p.strip():
                 lines.append(f"  {p.strip()}")
         lines.append("")
 
-    meta = runtime_dict.get("active_skill_meta") if isinstance(runtime_dict, dict) else None
-    if isinstance(meta, dict) and str(meta.get("skill_slug") or "").strip():
+    meta = runtime_dict.get("active_skill_meta")
+    if isinstance(meta, dict) and str(cast(Dict[str, Any], meta).get("skill_slug") or "").strip():
+        meta = cast(Dict[str, Any], meta)
         lines.append("【当前激活的技能（摘要）】")
         lines.append(
             f"  {meta.get('skill_slug')}  @ {meta.get('device_id') or '?'}  ({meta.get('skill_md_relative') or 'SKILL.md'})"

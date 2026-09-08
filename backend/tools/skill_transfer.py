@@ -16,7 +16,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, cast
 
 
 def reserved_name_refusal(slug: str) -> Dict[str, Any]:
@@ -109,6 +109,7 @@ def source_body(read_result: Any) -> str:
     """从执行端读回的结果里取 SKILL.md 正文；取不到返回空串。"""
     if not isinstance(read_result, dict):
         return ""
+    read_result = cast(Dict[str, Any], read_result)
     return str(read_result.get("body") or "").strip()
 
 
@@ -119,7 +120,9 @@ def read_succeeded(read_result: Any) -> bool:
     按失败处理。因为下一步是拿这份正文写进用户的云端存储 —— 写进去一份空的/错的，
     用户在别的设备上激活时才会发现，且原始内容已经不在手边了。
     """
-    return isinstance(read_result, dict) and read_result.get("ok") is True
+    if not isinstance(read_result, dict):
+        return False
+    return cast(Dict[str, Any], read_result).get("ok") is True
 
 
 def global_skill_record(

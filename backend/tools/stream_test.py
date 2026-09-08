@@ -5,19 +5,22 @@
 - local_typer_test / local_progress_test：由本地执行端执行（需执行端支持流式上报）
 """
 import asyncio
-from typing import Optional, Callable, Any
+from typing import TYPE_CHECKING, Optional, Callable, Any, Dict, cast
+
+if TYPE_CHECKING:
+    from litellm import CustomStreamWrapper
 
 try:
     import litellm
 except ImportError:
-    litellm = None
+    litellm = None  # type: ignore[assignment]
 
 # --- typer_test：逐字输出，模拟打字机 ---
 async def typer_test_handler(
     message: str = "",
     delay_per_char: float = 0.05,
-    stream_sink: Optional[Callable[[dict], None]] = None,
-) -> dict:
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     """服务端：逐字输出 message，每字间隔 delay_per_char 秒。stream_sink 收到 stdout_append 增量。"""
     out = ""
     for c in (message or ""):
@@ -35,8 +38,8 @@ async def typer_test_handler(
 async def progress_test_handler(
     total: int = 10,
     delay: float = 0.3,
-    stream_sink: Optional[Callable[[dict], None]] = None,
-) -> dict:
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     """服务端：模拟 0..total-1 步进，每步 delay 秒，通过 stream_sink 发送 progress/current/total。"""
     for current in range(total):
         progress = (current + 1) / total if total else 0
@@ -59,33 +62,36 @@ async def progress_test_handler(
 # --- generate_article_test：用小模型流式生成短文，结果通过 stdout_append 推给前端 ---
 async def generate_article_test_handler(
     topic: str = "",
-    stream_sink: Optional[Callable[[dict], None]] = None,
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
     model_id: str = "",
     api_key: str = "",
-) -> dict:
+) -> Dict[str, Any]:
     """服务端：用迷你模型根据 topic 流式生成一篇短文，通过 stream_sink 推送 stdout_append。"""
     if not litellm or not model_id:
         return {"success": False, "error": "文章生成测试需要配置迷你模型（ARTICLE_GEN_TEST_MODEL）且已安装 litellm。"}
     full_text = ""
-    messages = [
+    messages: list[Dict[str, Any]] = [
         {"role": "system", "content": "你是一篇文章生成器。根据用户给的主题或简短要求，直接写一篇 200～400 字的短文，不要标题外的任何解释、不要列表。"},
         {"role": "user", "content": (topic or "随机写一篇有趣的小短文").strip() or "随机写一篇有趣的小短文"},
     ]
     try:
-        response = litellm.completion(
-            model=model_id,
-            messages=messages,
-            stream=True,
-            api_key=api_key or None,
+        response = cast(
+            "CustomStreamWrapper",
+            litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                model=model_id,
+                messages=messages,
+                stream=True,
+                api_key=api_key or None,
+            ),
         )
         for chunk in response:
             if not chunk or not getattr(chunk, "choices", None):
                 continue
             choice = chunk.choices[0]
             delta = getattr(choice, "delta", None)
-            if delta and getattr(delta, "content", None):
-                content = delta.content
-                full_text += content
+            content = getattr(delta, "content", None) if delta is not None else None
+            if delta and content:
+                full_text += str(content)
                 if stream_sink:
                     try:
                         stream_sink({"stdout_append": content})

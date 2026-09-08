@@ -7,17 +7,20 @@ Redis：android_releases（集合，成员为版本号）、android_release:{ver
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
-from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
 except Exception:
     # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
-    _ADMIN_USER_IDS = ("steven",)
+    _ADMIN_USER_IDS = ("steven",)  # pyright: ignore[reportConstantRedefinition]
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 
@@ -32,14 +35,14 @@ def _decode_str(raw: Any) -> str:
     return str(raw)
 
 
-def require_admin(redis_client, user_id: str) -> None:
+def require_admin(redis_client: "Optional[SyncRedisLike]", user_id: str) -> None:
     """仅管理员可访问；否则 raise 403。"""
     if not redis_client:
         raise HTTPException(status_code=404, detail="User not found")
     key = f"user:{user_id}"
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(redis_client.get(key))
+    user = cast(Dict[str, Any], json.loads(redis_client.get(key)))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
@@ -48,9 +51,9 @@ def _release_key(version: str) -> str:
     return f"android_release:{version}"
 
 
-def _version_tuple(version: str) -> tuple:
+def _version_tuple(version: str) -> Tuple[int, ...]:
     """将 x.y.z 转为 (x,y,z) 便于比较，非数字部分视为 0。"""
-    parts = []
+    parts: List[int] = []
     for s in (version or "").strip().split("."):
         try:
             parts.append(int(s))
@@ -70,11 +73,11 @@ def parse_version_from_filename(filename: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def get_latest_release(redis_client) -> Optional[dict]:
+def get_latest_release(redis_client: "Optional[SyncRedisLike]") -> Optional[Dict[str, Any]]:
     """返回已发布版本中最新的一条（用于客户端检查更新）。无则返回 None。"""
     if not redis_client:
         return None
-    versions = []
+    versions: List[Tuple[str, Dict[str, Any]]] = []
     for raw in redis_client.smembers("android_releases"):
         version = _decode_str(raw).strip()
         if not version:
@@ -82,7 +85,7 @@ def get_latest_release(redis_client) -> Optional[dict]:
         key = _release_key(version)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         if not data.get("published"):
             continue
         versions.append((version, data))
@@ -98,7 +101,7 @@ def get_latest_release(redis_client) -> Optional[dict]:
     }
 
 
-def get_download_url(redis_client, filename: str) -> Optional[str]:
+def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> Optional[str]:
     """根据 APK 文件名查找 COS 下载 URL。"""
     if not redis_client or not filename or ".." in filename:
         return None
@@ -109,18 +112,18 @@ def get_download_url(redis_client, filename: str) -> Optional[str]:
         key = _release_key(version)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         if (data.get("filename") or "").strip() == filename.strip():
             return data.get("cos_url")
     return None
 
 
 async def upload_release(
-    redis_client,
+    redis_client: "SyncRedisLike",
     file: UploadFile,
     version: Optional[str],
-    file_to_url_fn,
-) -> dict:
+    file_to_url_fn: Callable[..., Any],
+) -> Dict[str, Any]:
     """上传 APK 到 COS 并写入 Redis。版本默认未发布。"""
     import asyncio
     import base64
@@ -141,7 +144,7 @@ async def upload_release(
     rkey = _release_key(ver)
     if redis_client.exists(rkey):
         try:
-            prev = json.loads(redis_client.get(rkey))
+            prev = cast(Dict[str, Any], json.loads(redis_client.get(rkey)))
         except Exception:
             prev = {}
         if prev.get("published") is True:
@@ -193,11 +196,11 @@ async def upload_release(
     }
 
 
-def list_releases(redis_client) -> list:
+def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any]]:
     """列出所有 Android 版本（含 published 标记），按版本号倒序。"""
     if not redis_client:
         return []
-    releases = []
+    releases: List[Dict[str, Any]] = []
     for raw in redis_client.smembers("android_releases"):
         version = _decode_str(raw).strip()
         if not version:
@@ -205,25 +208,27 @@ def list_releases(redis_client) -> list:
         key = _release_key(version)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = data.get("published") is True
         releases.append(data)
     releases.sort(key=lambda r: _version_tuple(r.get("version") or ""), reverse=True)
     return releases
 
 
-def set_release_published(redis_client, version: str, published: bool) -> dict:
+def set_release_published(
+    redis_client: "SyncRedisLike", version: str, published: bool
+) -> Dict[str, Any]:
     """设置某版本的发布状态。"""
     key = _release_key(version)
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
-    data = json.loads(redis_client.get(key))
+    data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
     data["published"] = bool(published)
     redis_client.set(key, json.dumps(data))
     return {"message": "Updated", "version": version, "published": data["published"]}
 
 
-def delete_release(redis_client, version: str) -> dict:
+def delete_release(redis_client: "SyncRedisLike", version: str) -> Dict[str, Any]:
     """删除某版本记录（Redis）。COS 文件不删。"""
     key = _release_key(version)
     if not redis_client.exists(key):
@@ -236,23 +241,25 @@ def delete_release(redis_client, version: str) -> dict:
 # -------------------- API 路由注册 --------------------
 
 
-def _get_redis_user(request: Request):
+def _get_redis_user(request: Request) -> "SyncRedisLike":
     r = getattr(request.app.state, "redis_user", None)
     if r is None:
         raise HTTPException(status_code=503, detail="Service unavailable")
-    return r
+    return cast("SyncRedisLike", r)
 
 
 def register_android_update_routes(
-    app,
-    get_current_user_id: Callable,
-    file_to_url_fn: Callable,
+    app: FastAPI,
+    get_current_user_id: Callable[..., str],
+    file_to_url_fn: Callable[..., Any],
 ) -> None:
     """在 FastAPI app 上注册 Android 更新相关路由。"""
     redis_dep = Depends(_get_redis_user)
 
     @app.get("/api/android-update/latest")
-    async def get_android_latest(redis_client=redis_dep):
+    async def get_android_latest(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         """公开：返回当前已发布的最新版本信息（版本号、下载 URL、文件名、大小等），供客户端检查更新。"""
         latest = get_latest_release(redis_client)
         if not latest:
@@ -260,7 +267,9 @@ def register_android_update_routes(
         return latest
 
     @app.get("/api/android-update/releases")
-    async def list_published_android_releases(redis_client=redis_dep):
+    async def list_published_android_releases(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> List[Dict[str, Any]]:
         """公开：列出所有已发布的 Android 版本（不含 cos_url，仅版本号/大小/日期等）。"""
         all_releases = list_releases(redis_client)
         published = [r for r in all_releases if r.get("published")]
@@ -269,7 +278,9 @@ def register_android_update_routes(
         return published
 
     @app.get("/api/android-update/{filename:path}")
-    async def redirect_android_apk(filename: str, redis_client=redis_dep):
+    async def redirect_android_apk(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        filename: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> RedirectResponse:
         """公开：按 APK 文件名重定向到 COS 下载。"""
         if not filename.strip().lower().endswith(".apk"):
             raise HTTPException(status_code=400, detail="Invalid filename")
@@ -279,12 +290,12 @@ def register_android_update_routes(
         return RedirectResponse(url=url, status_code=302)
 
     @app.post("/api/admin/android-releases/upload")
-    async def upload_android_release(
+    async def upload_android_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         file: UploadFile = File(...),
         version: Optional[str] = Form(None),
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         """管理员上传 Android APK（仅限管理员）。上传后默认未发布，需在后台发布。"""
         require_admin(redis_client, user_id)
         if not file.filename:
@@ -294,35 +305,36 @@ def register_android_update_routes(
         return await upload_release(redis_client, file, version, file_to_url_fn)
 
     @app.get("/api/admin/android-releases")
-    async def list_android_releases_admin(
+    async def list_android_releases_admin(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> List[Dict[str, Any]]:
         """管理员：列出所有 Android 版本。"""
         require_admin(redis_client, user_id)
         return list_releases(redis_client)
 
     @app.patch("/api/admin/android-releases/{version}")
-    async def set_android_release_published(
+    async def set_android_release_published(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         version: str,
         request: Request,
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         """管理员：设置某版本已发布/未发布。body: {"published": true|false}。"""
         require_admin(redis_client, user_id)
         try:
             body = await request.json()
         except Exception:
             body = {}
-        return set_release_published(redis_client, version, body.get("published") is True)
+        published = cast(Dict[str, Any], body).get("published") is True if isinstance(body, dict) else False
+        return set_release_published(redis_client, version, published)
 
     @app.delete("/api/admin/android-releases/{version}")
-    async def delete_android_release(
+    async def delete_android_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         version: str,
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         """管理员：删除某版本记录。"""
         require_admin(redis_client, user_id)
         return delete_release(redis_client, version)

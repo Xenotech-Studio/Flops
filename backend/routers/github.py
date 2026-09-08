@@ -61,7 +61,7 @@ async def github_oauth_start(access_token: str = Query(..., description="用户 
         raise HTTPException(status_code=503, detail="Redis 未就绪")
     from user_system import get_user_id_from_token
 
-    user_id = get_user_id_from_token(access_token, r)
+    user_id = get_user_id_from_token(access_token, r)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
     if not user_id:
         raise HTTPException(status_code=403, detail="无效的 access token")
     state = github_oauth.store_state(user_id)

@@ -29,8 +29,24 @@ SERVER = ROOT / "server.py"
 BUILTIN = set(dir(builtins)) | {"__file__", "__name__", "__doc__"}
 
 
+def _is_type_checking_test(test: ast.expr) -> bool:
+    """匹配 `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:`。"""
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
 def _collect_scope_bindings(node: ast.AST) -> set[str]:
-    """一个作用域自身直接绑定的名字（不下钻进嵌套函数/类体）。"""
+    """一个作用域自身直接绑定的名字（不下钻进嵌套函数/类体）。
+
+    `if TYPE_CHECKING:` 分支运行时恒不执行，admin.py 里用它给 late-bound
+    符号写纯类型声明（`NAME: Any`，供 pyright strict 用，见该文件顶部说明）。
+    这类声明在 AST 层面也是 Store，但从不产生真实绑定——如果这里照单全收，
+    会让这些符号从 `missing` 里消失，server.py 真漏注入时本脚本也测不出来，
+    这条守门形同虚设。故对齐运行时语义：跳过该分支体本身，只下钻 orelse。
+    """
     out: set[str] = set()
 
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -49,6 +65,12 @@ def _collect_scope_bindings(node: ast.AST) -> set[str]:
 
     def walk_stmt(n: ast.AST) -> None:
         for child in ast.iter_child_nodes(n):
+            # TYPE_CHECKING 分支：只服务 pyright，运行时从不执行——分支体不算绑定，
+            # 只递归 orelse（见 _collect_scope_bindings 顶部说明）。
+            if isinstance(child, ast.If) and _is_type_checking_test(child.test):
+                for orelse_stmt in child.orelse:
+                    walk_stmt(orelse_stmt)
+                continue
             # 嵌套函数/类：只登记其名字，不下钻（它们是独立作用域）
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 out.add(child.name)

@@ -57,7 +57,9 @@ FLOWDOC_API_BASE_URL = "https://doc.xenotech.studio"
 # FLOWDOC_AUTH_HEADER = "Bearer xxx"
 
 # FlowDrive（flowdriveserver）API 根路径；Flops 仅代理 /api/drive/* 元数据，包体直传由客户端直连此域
-# FLOWDRIVE_API_BASE = "https://drive.xenotech.studio/api"
+# 留空 → 依次回落到环境变量 FLOWDRIVE_API_BASE、再到本机直连 http://127.0.0.1:9995/api；
+# 异机部署填 "https://drive.xenotech.studio/api"
+FLOWDRIVE_API_BASE = ""
 
 # 管理员用户 ID 列表（用于后台与发布相关接口权限校验）
 # 真实部署请在本地的 `config.py`（gitignore）里配置

@@ -26,7 +26,7 @@ reasoning_effort + drop_params 兜底。
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 try:
     import config as _config  # type: ignore
@@ -42,12 +42,13 @@ def _global_default_effort() -> str:
     return v if v in _VALID_EFFORTS else "medium"
 
 
-def _per_model_override(model_id: str) -> str | None:
+def _per_model_override(model_id: str) -> Optional[str]:
     if not _config or not model_id:
         return None
     table = getattr(_config, "FLOPS_THINKING_PER_MODEL", None)
     if not isinstance(table, dict):
         return None
+    table = cast(Dict[str, Any], table)
     v = table.get(model_id)
     if v is None:
         return None
@@ -417,8 +418,10 @@ def default_thinking_strength_for_model(
         return None
     if isinstance(measured, dict):
         _th = measured.get("thinking")
-        if isinstance(_th, dict) and _th.get("last_run_id") and not _th.get("supports"):
-            return None
+        if isinstance(_th, dict):
+            _th = cast(Dict[str, Any], _th)
+            if _th.get("last_run_id") and not _th.get("supports"):
+                return None
     if profile in ("claude_adaptive", "gemini_dynamic"):
         return "adaptive"
     if profile in ("thinking_enabled_block", "dashscope_qwen3_on"):

@@ -4,13 +4,15 @@ import datetime
 import json
 import logging
 import re
+from typing import Any, Callable, Dict, List, Optional, cast
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from . import code_store
+from .captcha import CaptchaVerifier
 from .captcha_page import render_captcha_page
-from .notifier import SmsSendError, sms_error_hint, sms_error_status
+from .notifier import CodeNotifier, SmsNotifier, SmsSendError, sms_error_hint, sms_error_status
 
 log = logging.getLogger(__name__)
 
@@ -33,14 +35,14 @@ def _client_ip(req: Request) -> str:
 
 
 def register_auth_verify_routes(
-    app,
+    app: FastAPI,
     *,
-    notifier,
-    get_current_user_id,
-    captcha_verifier=None,
-    captcha_app_id=None,
-    sms_notifier=None,
-):
+    notifier: CodeNotifier,
+    get_current_user_id: Callable[..., str],
+    captcha_verifier: Optional[CaptchaVerifier] = None,
+    captcha_app_id: Optional[Any] = None,
+    sms_notifier: Optional[SmsNotifier] = None,
+) -> None:
     """
     注册自助注册相关 API 路由。
 
@@ -62,7 +64,7 @@ def register_auth_verify_routes(
         return r
 
     @app.get("/api/auth/config")
-    async def auth_config():
+    async def auth_config():  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """前端启动时拉一次：知不知道要弹 captcha + 用哪个 AppId + 显不显示手机号绑定入口。"""
         return {
             "captcha_enabled": captcha_verifier is not None and captcha_app_id is not None,
@@ -72,7 +74,7 @@ def register_auth_verify_routes(
         }
 
     @app.get("/api/auth/captcha.html", response_class=HTMLResponse)
-    async def captcha_page():
+    async def captcha_page():  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """移动端 WebView 用的验证码承载页。
 
         必须由服务端以真实 https 源提供 —— RN 侧内联 HTML 的话页面源是
@@ -96,7 +98,7 @@ def register_auth_verify_routes(
         )
 
     @app.post("/api/auth/send_email_code")
-    async def send_email_code(payload: dict, request: Request):
+    async def send_email_code(payload: Dict[str, Any], request: Request):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         email = (payload.get("email") or "").strip().lower()
         if not _is_valid_email(email):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
@@ -137,7 +139,7 @@ def register_auth_verify_routes(
         return {"ok": True, "cooldown": code_store.RESEND_COOLDOWN, "code_ttl": code_store.CODE_TTL}
 
     @app.post("/api/auth/verify_email_code")
-    async def verify_email_code(payload: dict):
+    async def verify_email_code(payload: Dict[str, Any]):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         email = (payload.get("email") or "").strip().lower()
         code = (payload.get("code") or "").strip()
         if not _is_valid_email(email):
@@ -161,7 +163,7 @@ def register_auth_verify_routes(
         return {"ok": True, "verify_token": token, "token_ttl": code_store.TOKEN_TTL}
 
     @app.post("/api/auth/register")
-    async def register(payload: dict):
+    async def register(payload: Dict[str, Any]):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         user_id = (payload.get("id") or "").strip()
         email_in = (payload.get("email") or "").strip().lower()
         token = payload.get("verify_token") or ""
@@ -208,7 +210,7 @@ def register_auth_verify_routes(
         user_data = {
             "id": user_id,
             "email": email_in,
-            "created_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "created_at": datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
         }
         if srp_complete:
             user_data["srp_salt"] = srp_salt
@@ -235,7 +237,7 @@ def register_auth_verify_routes(
         code_store.set_email_index(r, email_in, user_id)
         # SQLite dual-write of new user (best-effort)
         try:
-            from user_system.user_apis import _hs_dual_save_user
+            from user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
             _hs_dual_save_user(user_data)
         except Exception as _e:  # noqa: BLE001
             import logging as _logging
@@ -258,7 +260,7 @@ def register_auth_verify_routes(
         }
 
     @app.post("/api/auth/bind_email")
-    async def bind_email(payload: dict, user_id: str = Depends(get_current_user_id)):
+    async def bind_email(payload: Dict[str, Any], user_id: str = Depends(get_current_user_id)):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """老用户补绑（user 无 email）/ 改绑邮箱。
 
         前置：前端先走 send_email_code → verify_email_code 拿到 verify_token。
@@ -299,7 +301,7 @@ def register_auth_verify_routes(
         code_store.set_email_index(r, email_in, user_id)
         # SQLite dual-write
         try:
-            from user_system.user_apis import _hs_dual_save_user
+            from user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
             _hs_dual_save_user(user)
         except Exception as _e:  # noqa: BLE001
             import logging as _logging
@@ -333,7 +335,7 @@ def register_auth_verify_routes(
 
     if sms_notifier is not None:
 
-        def _require_sms_captcha(payload: dict, request: Request) -> None:
+        def _require_sms_captcha(payload: Dict[str, Any], request: Request) -> None:
             """短信通道的人机验证：未配置 captcha 就拒绝发送（不静默放行）。"""
             if captcha_verifier is None:
                 raise HTTPException(
@@ -350,8 +352,8 @@ def register_auth_verify_routes(
                 raise HTTPException(status_code=400, detail="人机验证未通过，请重试")
 
         @app.post("/api/auth/send_sms_code")
-        async def send_sms_code(
-            payload: dict,
+        async def send_sms_code(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+            payload: Dict[str, Any],
             request: Request,
             user_id: str = Depends(get_current_user_id),
         ):
@@ -405,7 +407,7 @@ def register_auth_verify_routes(
             }
 
         @app.post("/api/auth/verify_sms_code")
-        async def verify_sms_code(payload: dict, user_id: str = Depends(get_current_user_id)):
+        async def verify_sms_code(payload: Dict[str, Any], user_id: str = Depends(get_current_user_id)):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
             phone = code_store.normalize_phone(payload.get("phone"))
             code = (payload.get("code") or "").strip()
             if not phone:
@@ -430,7 +432,7 @@ def register_auth_verify_routes(
             return {"ok": True, "verify_token": token, "token_ttl": code_store.SMS_TOKEN_TTL}
 
         @app.post("/api/auth/bind_phone")
-        async def bind_phone(payload: dict, user_id: str = Depends(get_current_user_id)):
+        async def bind_phone(payload: Dict[str, Any], user_id: str = Depends(get_current_user_id)):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
             """补绑（user 无 phone）/ 改绑手机号。与 bind_email 逐行同构。
 
             前置：前端先走 send_sms_code → verify_sms_code 拿到 verify_token。
@@ -469,7 +471,7 @@ def register_auth_verify_routes(
             code_store.set_phone_index(r, phone_in, user_id)
             # SQLite dual-write（phone 非 promoted 列，跟 email 一样落 meta_json）
             try:
-                from user_system.user_apis import _hs_dual_save_user
+                from user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
                 _hs_dual_save_user(user)
             except Exception as _e:  # noqa: BLE001
                 import logging as _logging
@@ -500,7 +502,7 @@ def register_auth_verify_routes(
     #   4) /api/auth/recovery/complete：recovery_token + 新凭据 → server 替换
 
     @app.post("/api/auth/email_recovery_secret")
-    async def email_recovery_secret(payload: dict, user_id: str = Depends(get_current_user_id)):
+    async def email_recovery_secret(payload: Dict[str, Any], user_id: str = Depends(get_current_user_id)):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """把 client 现场生成的 recovery_secret 发邮件给当前用户。
 
         server 收到 → 调 notifier 发邮件 → 立刻丢弃，不持久。
@@ -525,7 +527,7 @@ def register_auth_verify_routes(
         return {"ok": True, "emailed_to": email}
 
     @app.post("/api/auth/recovery/request")
-    async def recovery_request(payload: dict, request: Request):
+    async def recovery_request(payload: Dict[str, Any], request: Request):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """忘密码恢复第一步：用户输 email → 发验证码（同 send_email_code 的限流+captcha）。
 
         与 send_email_code 主要区别：不检查邮箱"被占"（这里要求邮箱已绑用户），
@@ -565,7 +567,7 @@ def register_auth_verify_routes(
         return {"ok": True, "cooldown": 60, "code_ttl": 600}
 
     @app.post("/api/auth/recovery/init")
-    async def recovery_init(payload: dict):
+    async def recovery_init(payload: Dict[str, Any]):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """验证 email+code → 返回 k_user_recovery_blob + srp_salt + 一次性 recovery_token。"""
         email = (payload.get("email") or "").strip().lower()
         code = (payload.get("code") or "").strip()
@@ -608,7 +610,7 @@ def register_auth_verify_routes(
         }
 
     @app.post("/api/auth/recovery/complete")
-    async def recovery_complete(payload: dict):
+    async def recovery_complete(payload: Dict[str, Any]):  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         """凭一次性 recovery_token 替换用户的 SRP 凭据 + k_user_blob。
 
         client 端：用 recovery_secret 解 k_user_recovery_blob → K_user → 用新密码
@@ -645,11 +647,11 @@ def register_auth_verify_routes(
         )
         # 强制其他设备登出，所有 access_token 作废（连带清理 lookup 反向索引）
         try:
-            from user_system.user_apis import _hs_dual_delete_token
+            from user_system.user_apis import _hs_dual_delete_token  # pyright: ignore[reportPrivateUsage]
         except Exception:
             _hs_dual_delete_token = None  # noqa
         try:
-            for tk in (r.keys(f"access_token:{user_id}:*") or []):
+            for tk in cast(List[Any], r.keys(f"access_token:{user_id}:*") or []):
                 tk_s = tk.decode("utf-8") if isinstance(tk, (bytes, bytearray)) else str(tk)
                 tok = tk_s.split(":")[-1]
                 r.delete(tk)

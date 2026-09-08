@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import List
+from typing import Any, Dict, List, cast
 
 import app_state
 
@@ -81,6 +81,7 @@ def get_user_tier(user_id: str) -> str:
     except (ValueError, TypeError):
         return TIER_NONE
     if isinstance(data, dict):
+        data = cast(Dict[str, Any], data)
         tier = str(data.get("tier") or "").strip()
         if tier in (TIER_SHAREHOLDER, TIER_FOUNDER):
             return tier
@@ -98,7 +99,7 @@ def get_user_package_market_ids(user_id: str) -> List[str]:
     return package_market_ids_for_tier(get_user_tier(user_id))
 
 
-def set_subscription_tier(user_id: str, tier: str, source: str = "admin") -> dict:
+def set_subscription_tier(user_id: str, tier: str, source: str = "admin") -> Dict[str, Any]:
     """设置订阅档位（admin 用）。tier 非法或 none 即清除订阅。返回写入/清除后的记录。"""
     uid = (user_id or "").strip()
     if not uid:
@@ -118,7 +119,7 @@ def set_subscription_tier(user_id: str, tier: str, source: str = "admin") -> dic
 
 
 # --- 兼容旧调用 ---
-def set_subscribed(user_id: str, active: bool, source: str = "admin") -> dict:
+def set_subscribed(user_id: str, active: bool, source: str = "admin") -> Dict[str, Any]:
     """旧布尔接口：True → 股东档；False → 取消。"""
     return set_subscription_tier(user_id, TIER_SHAREHOLDER if active else TIER_NONE, source=source)
 

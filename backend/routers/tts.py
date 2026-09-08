@@ -21,6 +21,7 @@ query 传 Flops access_token。
 import asyncio
 import json
 import logging
+from typing import TYPE_CHECKING, Any, List, Set, cast
 from urllib.parse import unquote
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -28,6 +29,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 import app_state
 from tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
 from user_system import get_user_id_from_token
+
+if TYPE_CHECKING:
+    from tts_system.audio_broker import AudioFrame, Channel, Interest
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +58,12 @@ def _token_from_query(websocket: WebSocket) -> str:
 
 
 @router.websocket("/api/ws/tts")
-async def ws_tts(websocket: WebSocket):
+async def ws_tts(websocket: WebSocket) -> None:
     token = _token_from_query(websocket)
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             pass
     if not user_id:
@@ -172,7 +176,7 @@ async def ws_tts(websocket: WebSocket):
             pass
 
 
-async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame) -> None:
+async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame: "AudioFrame") -> None:
     """把一帧 AudioFrame 发给客户端。控制帧一律带 conversation_id（Web 忽略未知字段；
     global 端点客户端据此归属；裸 PCM 无头，归属"最近 speak_start 的 conversation_id"）。"""
     if frame.kind == "audio":
@@ -199,7 +203,7 @@ async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame) -
         await websocket.send_json({"type": "channel_status", **(frame.meta or {})})
 
 
-async def _pump_channel(websocket: WebSocket, channel) -> None:
+async def _pump_channel(websocket: WebSocket, channel: "Channel") -> None:
     """hub → client：把扇给本渠道的帧发给客户端；空闲 _WS_PING_INTERVAL 秒发一个应用层 ping 探活。
 
     pump 是本连接对 socket 的唯一写者（reader 只收不发），故心跳并入这里、不另起并发写者（避免与
@@ -221,7 +225,7 @@ async def _pump_channel(websocket: WebSocket, channel) -> None:
 
 
 @router.websocket("/api/ws/audio")
-async def ws_audio(websocket: WebSocket):
+async def ws_audio(websocket: WebSocket) -> None:
     """单对话音频订阅端点（Web 每 tab / Mobile 单对话模式）。
 
     WS /api/ws/audio?conversation_id=...&access_token=...[&client=mobile]
@@ -243,7 +247,7 @@ async def ws_audio(websocket: WebSocket):
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             pass
     if not user_id:
@@ -280,7 +284,7 @@ async def ws_audio(websocket: WebSocket):
     pump_task = asyncio.create_task(_pump_channel(websocket, ch))
     reader_task = asyncio.create_task(reader())
     try:
-        done, pending = await asyncio.wait(
+        _done, pending = await asyncio.wait(
             [pump_task, reader_task], return_when=asyncio.FIRST_COMPLETED
         )
         for t in pending:
@@ -299,7 +303,7 @@ async def ws_audio(websocket: WebSocket):
 
 
 @router.websocket("/api/ws/audio/global")
-async def ws_audio_global(websocket: WebSocket):
+async def ws_audio_global(websocket: WebSocket) -> None:
     """全局音频订阅端点（不绑 conversation_id）：Mobile 播报模式 / Desktop 用。
 
     WS /api/ws/audio/global?access_token=...
@@ -315,14 +319,14 @@ async def ws_audio_global(websocket: WebSocket):
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             pass
     if not user_id:
         await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
         return
 
-    from tts_system.audio_broker import audio_hub, ChannelType, _ALL
+    from tts_system.audio_broker import audio_hub, ChannelType, _ALL  # pyright: ignore[reportPrivateUsage] —— 同包内部工具模块共享的哨兵值
 
     settings = VolcTTSSettings.from_config()
     await websocket.accept()
@@ -339,7 +343,7 @@ async def ws_audio_global(websocket: WebSocket):
     pump_task = None
     reader_task = None
 
-    async def pump(channel):
+    async def pump(channel: "Channel") -> None:
         # pump 带心跳：socket 死时 _pump_channel 提前返回 → 取消 reader，让 handler 收网 unregister。
         await _pump_channel(websocket, channel)
         if reader_task is not None and not reader_task.done():
@@ -363,11 +367,15 @@ async def ws_audio_global(websocket: WebSocket):
             if mtype == "register" and ch is None:
                 cli = str(data.get("client") or "").lower()
                 mode = str(data.get("mode") or "").lower()
+                interest: "Interest"
                 if cli == "mobile" and mode == "broadcast":
                     ctype, interest = ChannelType.MOBILE_BROADCAST, _ALL
                 elif cli == "desktop":
                     cids = data.get("conversation_ids")
-                    interest = set(str(c) for c in cids) if isinstance(cids, list) else set()
+                    if isinstance(cids, list):
+                        interest = set(str(c) for c in cast(List[Any], cids))
+                    else:
+                        interest = cast(Set[str], set())
                     ctype = ChannelType.DESKTOP
                 else:
                     continue  # 未知注册：忽略，等合法 register
@@ -376,7 +384,7 @@ async def ws_audio_global(websocket: WebSocket):
             elif mtype == "interest" and ch is not None:
                 cids = data.get("conversation_ids")
                 if isinstance(cids, list):
-                    audio_hub.update_interest(ch, set(str(c) for c in cids))
+                    audio_hub.update_interest(ch, set(str(c) for c in cast(List[Any], cids)))
             elif mtype == "stop_playback":
                 # 用户点「停止朗读」：abort 该对话当前合成器 → 立即释放说话档，排队的下一个对话开说。
                 # 不带 conversation_id 则 abort 该用户全部（兜底）。abort 会触发 speak_end 回落前端态。

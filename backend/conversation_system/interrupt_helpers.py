@@ -11,10 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +62,7 @@ async def resolve_pending_interaction(
             obj = json.loads(raw) if raw else None
         except Exception:
             return None
-        return obj if isinstance(obj, dict) else None
+        return cast(Dict[str, Any], obj) if isinstance(obj, dict) else None
 
     try:
         if kind == "ask_user_question":
@@ -93,20 +90,22 @@ async def resolve_pending_interaction(
                     tool_domains=tool_domains, user_id=user_id,
                     conversation_id=conversation_id, client_ip=client_ip,
                 )
-                if isinstance(executed, dict) and executed.get("requires_double_check"):
-                    result = {
-                        "success": False,
-                        "error": "Double-check approved but executor still requires review; blocked.",
-                        "safety_review": safety_review,
-                    }
-                elif isinstance(executed, dict):
-                    executed.setdefault("review_status", "approved")
-                    executed["agent_hint"] = (
-                        "此操作已触发安全审核，并由用户主动点击「确认执行」批准后才执行——"
-                        "审核流程已正常完成（不是未经审核直接通过）。请直接基于该结果继续，"
-                        "不要再用其它方式重新触发审核或重复此操作。"
-                    )
-                    result = executed
+                if isinstance(executed, dict):
+                    executed = cast(Dict[str, Any], executed)
+                    if executed.get("requires_double_check"):
+                        result = {
+                            "success": False,
+                            "error": "Double-check approved but executor still requires review; blocked.",
+                            "safety_review": safety_review,
+                        }
+                    else:
+                        executed.setdefault("review_status", "approved")
+                        executed["agent_hint"] = (
+                            "此操作已触发安全审核，并由用户主动点击「确认执行」批准后才执行——"
+                            "审核流程已正常完成（不是未经审核直接通过）。请直接基于该结果继续，"
+                            "不要再用其它方式重新触发审核或重复此操作。"
+                        )
+                        result = executed
                 else:
                     result = {"success": True, "result": executed, "review_status": "approved"}
             elif status == "rejected":
@@ -151,6 +150,7 @@ async def resolve_pending_interaction(
                     conversation_id=conversation_id, client_ip=client_ip,
                 )
                 if isinstance(executed, dict):
+                    executed = cast(Dict[str, Any], executed)
                     if executed.get("status") == "authorization_expired":
                         executed["agent_hint"] = (
                             "用户已授权，但一次性授权凭据已失效（可能服务在授权后短暂重启）。"
@@ -206,11 +206,9 @@ async def resolve_pending_interaction(
 # meta，避免与会话并发写互相 clobber；只承载 resume 检测所需的定位信息。
 # 原 server.py PUI 原语，随 staging 助手迁移搬家；redis 经 app_state 活取。
 import json as _json
-import logging as _logging
-from typing import Any as _Any, Dict as _Dict, Optional as _Optional
+from typing import Any as _Any, Dict as _Dict, List as _List, Optional as _Optional
 
 import app_state as _app_state
-from tools.tool_defs import SUSPENDED_USER_INPUT_TTL_SECONDS as _PUI_TTL
 
 
 # ── 批量标题授权 / 档B 对话访问授权：请求记录 + 明文标题缓存键（挂起式续起共用）──
@@ -241,12 +239,12 @@ _TITLES_RELAY_TTL = 600   # 未被消费的中转项（如续起 SKIP）最长�
 def stash_titles_plain(request_id: str, titles_map: _Dict[str, str]) -> None:
     """决策端点：把客户端解好的明文标题暂存进程内存（不落 Redis）。"""
     rid = str(request_id or "").strip()
-    if not rid or not isinstance(titles_map, dict):
+    if not rid or not isinstance(titles_map, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口，运行时防御调用方违反声明类型
         return
     now = _time_relay.time()
     for _k in [k for k, v in _titles_plain_relay.items() if now - float(v.get("ts") or 0) > _TITLES_RELAY_TTL]:
         _titles_plain_relay.pop(_k, None)
-    _titles_plain_relay[rid] = {"ts": now, "titles": {str(k): v for k, v in titles_map.items() if isinstance(v, str)}}
+    _titles_plain_relay[rid] = {"ts": now, "titles": {str(k): v for k, v in titles_map.items() if isinstance(v, str)}}  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，逐值防御
 
 
 def take_titles_plain(request_id: str) -> _Dict[str, str]:
@@ -255,14 +253,15 @@ def take_titles_plain(request_id: str) -> _Dict[str, str]:
     return (entry or {}).get("titles") or {}
 
 
-def _build_titles_authorization_result(decision: str, base_rows: list, titles_plain: dict) -> dict:
+def _build_titles_authorization_result(
+    decision: str, base_rows: _List[_Dict[str, _Any]], titles_plain: _Dict[str, str]
+) -> _Dict[str, _Any]:
     """批量标题授权续起：按 base 密文行 + 决策重建 list_conversations 工具结果。
     approve → 逐行用**进程内中转**的明文（titles_plain，非 Redis 缓存）覆盖加密标题（title_source=authorized）；
     reject → 原样返回密文行。零知识：明文只在内存流转，不落 Redis/磁盘。"""
-    titles_plain = titles_plain if isinstance(titles_plain, dict) else {}
-    out_convs = []
+    out_convs: _List[_Dict[str, _Any]] = []
     for row in (base_rows or []):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— base_rows 源自 Redis JSON 反序列化，声明类型不保证运行时形状
             continue
         row2 = dict(row)
         if decision == "approve" and row2.get("encrypted") and row2.get("title_source") != "authorized":
@@ -294,9 +293,11 @@ def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optiona
         raw = r.get(f"conversation:{user_id}:{conversation_id}")
         if raw:
             meta = _json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-            v = meta.get("pending_user_interaction") if isinstance(meta, dict) else None
-            if isinstance(v, dict) and v:
-                return v
+            if isinstance(meta, dict):
+                meta = cast(Dict[str, Any], meta)
+                v = meta.get("pending_user_interaction")
+                if isinstance(v, dict) and v:
+                    return cast(Dict[str, Any], v)
     except Exception:
         pass
     return None

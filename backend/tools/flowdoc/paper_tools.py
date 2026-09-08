@@ -8,7 +8,7 @@ import asyncio
 import logging
 import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -202,7 +202,7 @@ async def doc_paper_import_from_arxiv_handler(
     parent_id: Optional[str] = None,
     title: Optional[str] = None,
     try_bake_html: bool = True,
-) -> dict:
+) -> Dict[str, Any]:
     """
     解析 arXiv ID → 组装 PDF URL → 下载 → 重传 COS → 创建 paper → 写 meta（含 arxiv_id）。
     """
@@ -273,8 +273,9 @@ async def doc_paper_import_from_arxiv_handler(
     except Exception:
         prev = item
 
-    prev_meta = prev.get("meta") if isinstance(prev.get("meta"), dict) else {}
-    next_meta = dict(prev_meta)
+    prev_meta_raw = prev.get("meta")
+    prev_meta = cast(Dict[str, Any], prev_meta_raw) if isinstance(prev_meta_raw, dict) else {}
+    next_meta: Dict[str, Any] = dict(prev_meta)
     next_meta["pdf_url"] = new_pdf_url
     next_meta["pdf_original_name"] = object_name
     next_meta["arxiv_id"] = normalized
@@ -315,7 +316,7 @@ async def doc_paper_import_from_arxiv_handler(
             force_refresh=False,
         )
         out["bake_html"] = bake
-        if isinstance(bake, dict) and not bake.get("success"):
+        if not bake.get("success"):
             out["hint"] = (
                 "HTML 抓取未成功时可再调用 doc_paper_bake_html，或通过 fetch_url_rendered 直接阅读 "
                 f"{html_url} 作为备选。"
@@ -372,6 +373,7 @@ async def _paper_agent_post(
 def _map_paper_agent_result(data: Any) -> Dict[str, Any]:
     if not isinstance(data, dict):
         return {"success": False, "error": "FlowDoc Paper API 返回非 JSON"}
+    data = cast(Dict[str, Any], data)
     if data.get("ok") is True:
         out: Dict[str, Any] = {**data, "success": True}
         out.pop("ok", None)
@@ -395,7 +397,7 @@ async def doc_paper_get_sections_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     data = await _paper_agent_post(
         base_url,
         auth_header,
@@ -416,7 +418,7 @@ async def doc_paper_read_handler(
     section_path: Optional[List[str]] = None,
     max_chars: int = 24000,
     output: str = "text",
-) -> dict:
+) -> Dict[str, Any]:
     body: Dict[str, Any] = {"item_id": (doc_id or "").strip(), "max_chars": int(max_chars), "output": output}
     if section_id:
         body["section_id"] = str(section_id).strip()
@@ -434,7 +436,7 @@ async def doc_paper_bake_html_handler(
     base_url: str,
     auth_header: str,
     force_refresh: bool = False,
-) -> dict:
+) -> Dict[str, Any]:
     data = await _paper_agent_post(
         base_url,
         auth_header,
@@ -485,7 +487,7 @@ async def doc_paper_import_from_pdf_url_handler(
     parent_id: Optional[str] = None,
     title: Optional[str] = None,
     try_bake_html: bool = True,
-) -> dict:
+) -> Dict[str, Any]:
     """
     下载 PDF → 重传 COS → 创建 paper → 写入 meta（与独立站拖 PDF 一致）。
     flowdoc-server 在 PUT 变更 pdf_url 后会自动按「重新解析」同等逻辑解析 arXiv 并写回 item.meta；
@@ -553,8 +555,9 @@ async def doc_paper_import_from_pdf_url_handler(
     except Exception:
         prev = item
 
-    prev_meta = prev.get("meta") if isinstance(prev.get("meta"), dict) else {}
-    next_meta = dict(prev_meta)
+    prev_meta_raw = prev.get("meta")
+    prev_meta = cast(Dict[str, Any], prev_meta_raw) if isinstance(prev_meta_raw, dict) else {}
+    next_meta: Dict[str, Any] = dict(prev_meta)
     next_meta["pdf_url"] = new_pdf_url
     next_meta["pdf_original_name"] = object_name
     for k in ("arxiv_html_url", "arxiv_html_for_pdf_url", "arxiv_id"):
@@ -593,7 +596,7 @@ async def doc_paper_import_from_pdf_url_handler(
             force_refresh=False,
         )
         out["bake_html"] = bake
-        if isinstance(bake, dict) and not bake.get("success"):
+        if not bake.get("success"):
             out["hint"] = (
                 "HTML 抓取未成功时可再调用 doc_paper_bake_html，或使用 fetch_url_rendered 等工具尝试阅读相关页面。"
             )
@@ -645,26 +648,32 @@ TOOL_DOC_PAPER_CREATE_EXP_SUBDOC = {
 }
 
 
-def _paper_item_is_subdoc(item: dict) -> bool:
-    m = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+def _paper_item_is_subdoc(item: Dict[str, Any]) -> bool:
+    m_raw = item.get("meta")
+    m = cast(Dict[str, Any], m_raw) if isinstance(m_raw, dict) else {}
     return bool(m.get("subdocOf"))
 
 
 async def _paper_richtext_subdoc_id_by_exact_name(
     base_url: str,
     auth_header: str,
-    paper_item: dict,
+    paper_item: Dict[str, Any],
     exact_name: str,
 ) -> Optional[str]:
     want = (exact_name or "").strip()
     if not want:
         return None
-    meta = paper_item.get("meta") if isinstance(paper_item.get("meta"), dict) else {}
+    meta_raw = paper_item.get("meta")
+    meta = cast(Dict[str, Any], meta_raw) if isinstance(meta_raw, dict) else {}
     subs = meta.get("subdocs")
     if not isinstance(subs, list):
         return None
+    subs = cast(List[Any], subs)
     for ref in subs:
-        if not isinstance(ref, dict) or ref.get("type") != "document":
+        if not isinstance(ref, dict):
+            continue
+        ref = cast(Dict[str, Any], ref)
+        if ref.get("type") != "document":
             continue
         sid = str(ref.get("id") or "").strip()
         if not sid:
@@ -743,7 +752,7 @@ async def doc_paper_create_note_subdoc_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     return await _ensure_paper_richtext_subdoc(base_url, auth_header, paper_doc_id, "NOTE")
 
 
@@ -752,5 +761,5 @@ async def doc_paper_create_exp_subdoc_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     return await _ensure_paper_richtext_subdoc(base_url, auth_header, paper_doc_id, "EXP")

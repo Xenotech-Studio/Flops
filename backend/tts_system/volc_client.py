@@ -21,7 +21,7 @@ import asyncio
 import logging
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, Optional
 
 from tts_system import volc_protocol as proto
@@ -35,8 +35,12 @@ DEFAULT_SAMPLE_RATE = 24000
 NAMESPACE = "BidirectionalTTS"
 
 
-def _cfg(name: str, default=None):
-    """config.py 优先,环境变量回退(与仓库其它模块取配置的惯例一致)。"""
+def _cfg(name: str, default: Any = None) -> Any:
+    """config.py 优先,环境变量回退(与仓库其它模块取配置的惯例一致)。
+
+    返回值可能是 str(环境变量/config 里的字符串值)或原样传回的 default
+    (调用方常传 int 默认值,如采样率),按调用处约定各自 str()/int() 转换。
+    """
     try:
         import config  # type: ignore
 
@@ -117,7 +121,7 @@ class VolcTTSSession:
         self.connect_id = str(uuid.uuid4())
         self.session_id = uuid.uuid4().hex
         self.logid: str = ""
-        self._ws = None
+        self._ws: Optional[Any] = None
         self._finished = False
         self._closed = False
 
@@ -145,7 +149,7 @@ class VolcTTSSession:
         """收一帧并解析;非二进制帧跳过,连接关闭返回 None。"""
         while True:
             try:
-                raw = await self._ws.recv()
+                raw = await self._ws.recv()  # pyright: ignore[reportOptionalMemberAccess] —— self._ws 为 None 时下面的 except Exception 已兜住
             except Exception:
                 return None
             if not isinstance(raw, (bytes, bytearray)):
@@ -176,7 +180,7 @@ class VolcTTSSession:
 
         # 1) StartConnection → 等 ConnectionStarted
         await self._ws.send(proto.build_client_event(proto.EVENT_START_CONNECTION, {}))
-        frame = await self._await_event(proto.EVENT_CONNECTION_STARTED, "建连")
+        await self._await_event(proto.EVENT_CONNECTION_STARTED, "建连")
 
         # 2) StartSession → 等 SessionStarted
         await self._ws.send(

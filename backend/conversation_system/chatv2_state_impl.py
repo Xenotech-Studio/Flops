@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Set
 
 
 def _json_dumps(obj: Any) -> str:
@@ -143,7 +143,7 @@ class ChatV2RunStore:
             return None
 
     def list_active_run_ids(self) -> List[str]:
-        members = self.r.smembers(_active_runs_key()) or set()
+        members: Set[Any] = self.r.smembers(_active_runs_key()) or set()
         return sorted(_decode(x) for x in members)
 
     # -------------------- 打断意愿（RunStore 协议 stop 语义）--------------------
@@ -231,8 +231,8 @@ class ChatV2RunStore:
 
     def buffer_range(self, run_id: str, replay_from: int = 0) -> List[str]:
         idx = max(0, int(replay_from or 0))
-        raw = self.r.lrange(_buffer_key(run_id), idx, -1)
-        return [_decode(x) for x in (raw or [])]
+        raw: List[Any] = self.r.lrange(_buffer_key(run_id), idx, -1) or []
+        return [_decode(x) for x in raw]
 
     # -------------------- 状态变更 --------------------
     def mark_finished(self, run_id: str, status: str = "done") -> None:

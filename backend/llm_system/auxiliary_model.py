@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import os
-from typing import Literal, NamedTuple
+from typing import Any, Dict, Literal, NamedTuple, Tuple
 
 from llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
 from llm_system import user_provider_keys
@@ -32,14 +32,15 @@ try:
     _KIMICODE_API_KEY = getattr(_config, "KIMICODE_API_KEY", os.getenv("KIMICODE_API_KEY", ""))
     _ZHIPU_API_KEY = getattr(_config, "ZHIPU_API_KEY", os.getenv("ZHIPU_API_KEY", ""))
 except ImportError:
-    _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
-    _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
-    _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
-    _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
-    _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-    _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
-    _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")
-    _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")
+    # 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
+    _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 # 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
@@ -238,14 +239,14 @@ def get_provider_from_model(model_id: str) -> str:
     return "other"
 
 
-def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = "") -> tuple[str, dict]:
+def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = "") -> Tuple[str, Dict[str, Any]]:
     """(model_string, kwargs) 供 litellm.completion。先剥 owner 取 market 做 provider 改写，
     api_key 由 owner 决定（官方/旧 → 后台 key；用户 → BYOK）。部分供应商需 api_base。
     ``byok_fallback_user_id`` 透传给 :func:`get_litellm_api_key`（bare id 无后台 key 时的 BYOK 兜底身份，
     仅 admin 能力测试传）。"""
     if not model_id or not str(model_id).strip():
         return (model_id or "", {"api_key": _LITELLM_OPENROUTER_API_KEY or ""})
-    owner, mid = split_owner(str(model_id).strip())
+    _, mid = split_owner(str(model_id).strip())
     api_key = get_litellm_api_key(str(model_id).strip(), byok_fallback_user_id=byok_fallback_user_id)
     if mid.startswith("boundlessai/"):
         litellm_model = "openai/" + mid[len("boundlessai/") :]
@@ -398,7 +399,7 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
         from common.proxy_config import llm_proxy_env_for_model
 
         with llm_proxy_env_for_model(market):
-            litellm.completion(
+            litellm.completion(  # pyright: ignore[reportUnknownMemberType]
                 model=litellm_model,
                 messages=[{"role": "user", "content": "hi"}],
                 max_tokens=8,
@@ -445,7 +446,7 @@ _TEMPERATURE_ZERO_REJECTED = re.compile(r"^glm[-.]")
 _MIN_POSITIVE_TEMPERATURE = 0.01
 
 
-def temperature_kwargs(litellm_model: str, temperature: float) -> dict:
+def temperature_kwargs(litellm_model: str, temperature: float) -> Dict[str, Any]:
     """辅助调用的温度参数统一出口。
 
     OpenAI reasoning 系（gpt-5* / o1 / o3 / o4…）温度锁 1，显式传 temperature 会

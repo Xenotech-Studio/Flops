@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set, cast
 
 from common.terminal_normalize import normalize_tool_result_terminal_fields
 from common.visual_widget_wire import strip_show_visual_widget_code
@@ -23,7 +23,7 @@ from llm_system.image_prep import image_url_to_base64_data_uri
 _BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/")
 
 
-def _model_requires_base64_image(model_id) -> bool:
+def _model_requires_base64_image(model_id: Any) -> bool:
     market = market_id_of((model_id or "").strip())
     return market.startswith(_BASE64_ONLY_IMAGE_MARKET_PREFIXES)
 
@@ -58,15 +58,16 @@ def strip_image_url_parts_for_nonvision_model(
         return messages
 
     def _is_image_part(p: Any) -> bool:
-        return isinstance(p, dict) and p.get("type") == "image_url"
+        return isinstance(p, dict) and cast(Dict[str, Any], p).get("type") == "image_url"
 
     # quick scan 先决定要不要拷
     has_any = False
     for m in messages:
         if not isinstance(m, dict):
             continue
+        m = cast(Dict[str, Any], m)
         c = m.get("content")
-        if isinstance(c, list) and any(_is_image_part(p) for p in c):
+        if isinstance(c, list) and any(_is_image_part(p) for p in cast(List[Any], c)):
             has_any = True
             break
     if not has_any:
@@ -77,16 +78,20 @@ def strip_image_url_parts_for_nonvision_model(
         if not isinstance(m, dict):
             out.append(m)
             continue
+        m = cast(Dict[str, Any], m)
         c = m.get("content")
-        if not isinstance(c, list) or not any(_is_image_part(p) for p in c):
+        if not isinstance(c, list) or not any(_is_image_part(p) for p in cast(List[Any], c)):
             out.append(m)
             continue
+        c = cast(List[Any], c)
         new_parts: List[Any] = []
         for p in c:
             if _is_image_part(p):
+                p = cast(Dict[str, Any], p)
                 _iu = p.get("image_url")
                 _url = ""
                 if isinstance(_iu, dict):
+                    _iu = cast(Dict[str, Any], _iu)
                     _url = str(_iu.get("url") or "").strip()
                 elif isinstance(_iu, str):
                     _url = _iu.strip()
@@ -130,19 +135,22 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
        14:47 现象）。真实 answered 永远优先于合成占位。
     """
     if not isinstance(messages, list) or not messages:
-        return messages
+        return cast(Any, messages)
+    messages = cast(List[Any], messages)
     n = len(messages)
 
     # 全表预扫：每个 tool_call_id 的首个真实 tool 响应下标（跨段）。
     first_resp_idx: Dict[str, int] = {}
     for idx in range(n):
         mj = messages[idx]
-        if isinstance(mj, dict) and mj.get("role") == "tool":
-            _tid = str(mj.get("tool_call_id") or "").strip()
-            if _tid and _tid not in first_resp_idx:
-                first_resp_idx[_tid] = idx
+        if isinstance(mj, dict):
+            mj = cast(Dict[str, Any], mj)
+            if mj.get("role") == "tool":
+                _tid = str(mj.get("tool_call_id") or "").strip()
+                if _tid and _tid not in first_resp_idx:
+                    first_resp_idx[_tid] = idx
 
-    out: List[Dict[str, Any]] = []
+    out: List[Any] = []
     relocated: Set[int] = set()  # 已被提前归位的段外响应下标，遍历到原位时跳过
     i = 0
     while i < n:
@@ -152,15 +160,17 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
             continue
         m = messages[i]
         out.append(m)
+        m_dict = cast(Dict[str, Any], m) if isinstance(m, dict) else None
         if (
-            isinstance(m, dict)
-            and m.get("role") == "assistant"
-            and isinstance(m.get("tool_calls"), list)
-            and m.get("tool_calls")
+            m_dict is not None
+            and m_dict.get("role") == "assistant"
+            and isinstance(m_dict.get("tool_calls"), list)
+            and m_dict.get("tool_calls")
         ):
             want_ids: List[str] = []
-            for tc in m["tool_calls"]:
+            for tc in cast(List[Any], m_dict["tool_calls"]):
                 if isinstance(tc, dict):
+                    tc = cast(Dict[str, Any], tc)
                     _tid = str(tc.get("id") or "").strip()
                     if _tid:
                         want_ids.append(_tid)
@@ -170,7 +180,7 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
                 isinstance(messages[seg_end], dict) and messages[seg_end].get("role") == "assistant"
             ):
                 seg_end += 1
-            matched: List[Dict[str, Any]] = []
+            matched: List[Any] = []
             rest: List[Any] = []
             responded: Set[str] = set()
             # (a) 段内匹配：id 匹配的 tool 响应提前到 assistant 之后
@@ -178,9 +188,10 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
                 if j in relocated:
                     continue
                 mj = messages[j]
+                mj_dict = cast(Dict[str, Any], mj) if isinstance(mj, dict) else None
                 _tid = (
-                    str(mj.get("tool_call_id") or "").strip()
-                    if isinstance(mj, dict) and mj.get("role") == "tool"
+                    str(mj_dict.get("tool_call_id") or "").strip()
+                    if mj_dict is not None and mj_dict.get("role") == "tool"
                     else ""
                 )
                 if _tid and _tid in want_ids and _tid not in responded:
@@ -213,7 +224,24 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
     return out
 
 
-def materialize_image_urls_as_base64_for_model(messages, model_id):
+def _https_image_url_of_part(part: Any) -> Optional[str]:
+    """part 是 image_url 类型且其 url 为 https:// 直链时返回该 url，否则 None。"""
+    if not isinstance(part, dict):
+        return None
+    part = cast(Dict[str, Any], part)
+    if part.get("type") != "image_url":
+        return None
+    iu = part.get("image_url")
+    if not isinstance(iu, dict):
+        return None
+    iu = cast(Dict[str, Any], iu)
+    url = iu.get("url")
+    if isinstance(url, str) and url.startswith("https://"):
+        return url
+    return None
+
+
+def materialize_image_urls_as_base64_for_model(messages: Any, model_id: Any) -> Any:
     """Kimi / Ollama 资源节点等仅接受 base64 data URI 的视觉模型：把 HTTPS image_url 下载转为 data URI。
 
     门控：market_id（剥 owner 后）落在 _BASE64_ONLY_IMAGE_MARKET_PREFIXES 才转，否则零拷贝返回原
@@ -225,22 +253,17 @@ def materialize_image_urls_as_base64_for_model(messages, model_id):
         return messages
     if not isinstance(messages, list):
         return messages
+    messages = cast(List[Any], messages)
     # 快扫：看有没有需要转的
     need = False
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        content = msg.get("content")
+        content = cast(Dict[str, Any], msg).get("content")
         if not isinstance(content, list):
             continue
-        for part in content:
-            if (
-                isinstance(part, dict)
-                and part.get("type") == "image_url"
-                and isinstance(part.get("image_url"), dict)
-                and isinstance(part["image_url"].get("url"), str)
-                and part["image_url"]["url"].startswith("https://")
-            ):
+        for part in cast(List[Any], content):
+            if _https_image_url_of_part(part) is not None:
                 need = True
                 break
         if need:
@@ -248,39 +271,30 @@ def materialize_image_urls_as_base64_for_model(messages, model_id):
     if not need:
         return messages
     # 拷贝并替换
-    out: List[Dict[str, Any]] = []
+    out: List[Any] = []
     for msg in messages:
         if not isinstance(msg, dict):
             out.append(msg)
             continue
+        msg = cast(Dict[str, Any], msg)
         content = msg.get("content")
         if not isinstance(content, list):
             out.append(msg)
             continue
-        has_img = any(
-            isinstance(p, dict) and p.get("type") == "image_url"
-            and isinstance(p.get("image_url"), dict)
-            and isinstance(p["image_url"].get("url"), str)
-            and p["image_url"]["url"].startswith("https://")
-            for p in content
-        )
+        content = cast(List[Any], content)
+        has_img = any(_https_image_url_of_part(p) is not None for p in content)
         if not has_img:
             out.append(msg)
             continue
         # 深拷贝这条 message
         import copy
         new_msg = copy.deepcopy(msg)
-        new_parts = []
-        for part in new_msg["content"]:
-            if (
-                isinstance(part, dict)
-                and part.get("type") == "image_url"
-                and isinstance(part.get("image_url"), dict)
-                and isinstance(part["image_url"].get("url"), str)
-                and part["image_url"]["url"].startswith("https://")
-            ):
+        new_parts: List[Any] = []
+        for part in cast(List[Any], new_msg["content"]):
+            url = _https_image_url_of_part(part)
+            if url is not None:
                 try:
-                    part["image_url"]["url"] = image_url_to_base64_data_uri(part["image_url"]["url"])
+                    part["image_url"]["url"] = image_url_to_base64_data_uri(url)
                 except Exception:
                     pass  # 转换失败保留原 URL
             new_parts.append(part)
@@ -295,7 +309,7 @@ def materialize_image_urls_as_base64_for_model(messages, model_id):
 _FLOPS_LOCAL_MARKET_PREFIXES = ("flops/", "flopslocal/")
 
 
-def _model_is_flops_local(model_id) -> bool:
+def _model_is_flops_local(model_id: Any) -> bool:
     market = market_id_of((model_id or "").strip())
     return market.startswith(_FLOPS_LOCAL_MARKET_PREFIXES)
 
@@ -308,14 +322,16 @@ def _system_content_to_user_text(content: Any) -> str:
         return content
     if isinstance(content, list):
         parts: List[str] = []
-        for b in content:
-            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
-                parts.append(b["text"])
+        for b in cast(List[Any], content):
+            if isinstance(b, dict):
+                b = cast(Dict[str, Any], b)
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    parts.append(b["text"])
         return "\n".join(parts)
     return str(content)
 
 
-def convert_nonfirst_system_to_user_for_local_models(messages, model_id):
+def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: Any) -> Any:
     """本地严格模板模型（flops/ 资源节点 Ollama）：**保留开头单条 system**（角色设定 prompt），
     把其余所有 system 消息**转成 isMeta user 消息**（内容原样——Flops 的 metadata system 本就是
     "Message metadata (not user speech): ..." 这种 user 可读形态）。
@@ -341,17 +357,20 @@ def convert_nonfirst_system_to_user_for_local_models(messages, model_id):
     keep_idx=0 仅当首条就是 system 时成立（Flops 规范首条恒为 system prompt）；无 leading system
     时 keep_idx=-1 → 全部 system 转 user（0 条 system，对严格模板同样安全）。"""
     if not _model_is_flops_local(model_id) or not isinstance(messages, list) or not messages:
-        return messages
-    keep_idx = 0 if (isinstance(messages[0], dict) and messages[0].get("role") == "system") else -1
-    need = any(
-        i != keep_idx and isinstance(m, dict) and m.get("role") == "system"
-        for i, m in enumerate(messages)
-    )
+        return cast(Any, messages)
+    messages = cast(List[Any], messages)
+
+    def _is_system(x: Any) -> bool:
+        return isinstance(x, dict) and cast(Dict[str, Any], x).get("role") == "system"
+
+    keep_idx = 0 if _is_system(messages[0]) else -1
+    need = any(i != keep_idx and _is_system(m) for i, m in enumerate(messages))
     if not need:
         return messages
     out: List[Any] = []
     for i, m in enumerate(messages):
-        if i != keep_idx and isinstance(m, dict) and m.get("role") == "system":
+        if i != keep_idx and _is_system(m):
+            m = cast(Dict[str, Any], m)
             nm = dict(m)
             nm["role"] = "user"
             nm["content"] = _system_content_to_user_text(m.get("content"))
@@ -372,13 +391,14 @@ __all__ = [
 
 # read_page_subagent 的 page_preview_data_url（data:image/... base64）仅用于前端缩略图，
 # 不应进入发送给 LLM 的上下文，避免上下文膨胀。
-def strip_read_pages_display_only_for_llm(input_obj):
+def strip_read_pages_display_only_for_llm(input_obj: Any) -> Any:
     if input_obj is None:
         return None
     if isinstance(input_obj, list):
-        return [strip_read_pages_display_only_for_llm(x) for x in input_obj]
+        return [strip_read_pages_display_only_for_llm(x) for x in cast(List[Any], input_obj)]
     if isinstance(input_obj, dict):
-        out = {}
+        input_obj = cast(Dict[str, Any], input_obj)
+        out: Dict[str, Any] = {}
         for k, v in input_obj.items():
             if k == "page_preview_data_url":
                 continue
@@ -386,7 +406,7 @@ def strip_read_pages_display_only_for_llm(input_obj):
         return out
     return input_obj
 
-def _strip_to_llm_wire_message(m: dict) -> dict:
+def _strip_to_llm_wire_message(m: Dict[str, Any]) -> Dict[str, Any]:
     """仅保留 OpenAI/LiteLLM 线路可识别的字段；去掉 isMeta 等仅 UI / 存储用键。"""
     out: Dict[str, Any] = {}
     for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
@@ -398,36 +418,39 @@ def _strip_to_llm_wire_message(m: dict) -> dict:
             out["reasoning_content"] = r
     return out
 
-def build_llm_messages_with_read_pages_display_stripped(messages):
+def build_llm_messages_with_read_pages_display_stripped(messages: Any) -> List[Any]:
     """
     仅用于发给 LLM 的 messages 版本：
     - 前端展示仍保留原始 tool result（含 page_preview_data_url、results_by_query、widget_code）
     - LLM 上下文里移除：fetch_url_rendered / read_page_subagent / read_pages（旧名） 的 page_preview_data_url；search_engine 的 results_by_query（各 query 直接结果仅前端展示，对 Agent 隐藏）；show_visual 的 widget_code（图卡代码只给前端渲染）
     """
     # tool_call_id -> tool_name
-    id_to_tool_name = {}
-    for m in messages or []:
+    id_to_tool_name: Dict[str, str] = {}
+    for m in cast(List[Any], messages) or []:
         if not isinstance(m, dict):
             continue
+        m = cast(Dict[str, Any], m)
         if m.get("role") != "assistant":
             continue
         tcs = m.get("tool_calls")
         if not isinstance(tcs, list):
             continue
-        for tc in tcs:
+        for tc in cast(List[Any], tcs):
             if not isinstance(tc, dict):
                 continue
+            tc = cast(Dict[str, Any], tc)
             tc_id = tc.get("id") or tc.get("tool_call_id")
             fn = tc.get("function")
-            fn_name = fn.get("name") if isinstance(fn, dict) else None
+            fn_name = cast(Dict[str, Any], fn).get("name") if isinstance(fn, dict) else None
             if tc_id and fn_name:
                 id_to_tool_name[str(tc_id)] = str(fn_name)
 
-    out = []
-    for m in messages or []:
+    out: List[Any] = []
+    for m in cast(List[Any], messages) or []:
         if not isinstance(m, dict):
             out.append(m)
             continue
+        m = cast(Dict[str, Any], m)
         if m.get("role") != "tool":
             out.append(_strip_to_llm_wire_message(m))
             continue
@@ -453,7 +476,7 @@ def build_llm_messages_with_read_pages_display_stripped(messages):
             try:
                 parsed = json.loads(raw_content)
                 if isinstance(parsed, dict) and "results_by_query" in parsed:
-                    parsed = {k: v for k, v in parsed.items() if k != "results_by_query"}
+                    parsed = {k: v for k, v in cast(Dict[str, Any], parsed).items() if k != "results_by_query"}
                 mm = _strip_to_llm_wire_message(dict(m))
                 mm["content"] = json.dumps(parsed, ensure_ascii=False)
                 out.append(mm)
@@ -482,10 +505,12 @@ def build_llm_messages_with_read_pages_display_stripped(messages):
                     sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
                     # 结构化 agent_blocks 体量大、仅供前端卡渲染与 subagent_get_session 回看；
                     # 主 agent 上下文只需 stdout 摘要——从 LLM-wire 剥掉（存储/前端仍保留全量）。
-                    if isinstance(sanitized, dict) and isinstance(sanitized.get("agent_blocks"), list):
-                        _n_ab = len(sanitized["agent_blocks"])
-                        sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
-                        sanitized["agent_blocks_omitted"] = _n_ab
+                    if isinstance(sanitized, dict):
+                        sanitized = cast(Dict[str, Any], sanitized)
+                        if isinstance(sanitized.get("agent_blocks"), list):
+                            _n_ab = len(sanitized["agent_blocks"])
+                            sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
+                            sanitized["agent_blocks_omitted"] = _n_ab
                     mm = _strip_to_llm_wire_message(dict(m))
                     mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                     out.append(mm)

@@ -1,0 +1,23 @@
+name: overrides
+
+# 覆写标注校验：scripts/check_overrides.py（继承内核类的产品类：覆写必标
+# @override、标了的基类必须有），与本地 pre-commit 共用同一份脚本。是代码层面的
+# 检查（内核类结构），概念上跟 strict-types 更近，但依赖比 pyright 轻得多
+# （只需 import 内核类，不用整套 pyright 依赖），单独一个 workflow 更快也更清楚
+# 是哪项挂了。改代码也可能让标注失效，所以每次 push 都跑，不按路径过滤。
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false   # 未检出的子模块内路径，脚本会跳过
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: pip install fastapi httpx cryptography typing_extensions
+      - run: python3 scripts/check_overrides.py

@@ -22,7 +22,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, Optional, Set
+from typing import Any, Callable, Dict, FrozenSet, Optional, Set
+
+LoadAgentRecordFn = Callable[[Any, str, str], Optional[Dict[str, Any]]]
+ActiveKAgentFn = Callable[[], Optional[bytes]]
 
 PHASE_ALLOWED_TARGETS: Dict[str, Set[str]] = {
     "conversation": set(),      # 对话印象步不碰文件层
@@ -36,7 +39,7 @@ CONVERSATION_PHASE_TOOLS = frozenset({"update_conversation_impression", "memory_
 FILE_PHASE_TOOLS = frozenset({"memory_read_file", "memory_apply_edit", "memory_steward_done"})
 
 
-def tools_for_phase(phase: str) -> frozenset:
+def tools_for_phase(phase: str) -> FrozenSet[str]:
     """该步暴露给模型的工具名。
 
     不该用的工具**不出现在工具表里**，而不是出现了再拒绝 —— 后者等于邀请模型去试，
@@ -75,7 +78,7 @@ def wrong_target_refusal(phase: str, target: Any) -> str:
 
 
 def encryption_block_reason(
-    r: Any, uid: str, aid: str, *, load_agent_record: Callable, active_kagent: Callable
+    r: Any, uid: str, aid: str, *, load_agent_record: LoadAgentRecordFn, active_kagent: ActiveKAgentFn
 ) -> Optional[str]:
     """加密 agent 缺 K_agent 时不许动记忆；返回拒绝理由，可以动则返回 ``None``。
 
@@ -113,7 +116,7 @@ def encryption_block_reason(
 
 
 def encryption_refusal(
-    r: Any, uid: str, aid: str, *, load_agent_record: Callable, active_kagent: Callable
+    r: Any, uid: str, aid: str, *, load_agent_record: LoadAgentRecordFn, active_kagent: ActiveKAgentFn
 ) -> Optional[str]:
     """:func:`encryption_block_reason` 的 tool 通道形态（JSON 字符串）。"""
     reason = encryption_block_reason(

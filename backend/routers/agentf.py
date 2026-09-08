@@ -11,7 +11,7 @@ PUT          /api/agent/profile
 import base64
 import contextlib
 import json
-from typing import Iterator, Optional
+from typing import Any, Dict, Generator, List, Optional, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -35,7 +35,7 @@ get_current_user_id = app_state.get_current_user_id
 
 
 @contextlib.contextmanager
-def _request_kagent_context(request: Request) -> Iterator[None]:
+def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     """
     /api/agentf 系列的 read / write 需要 K_agent 在 contextvar 才能解 / 加密对应字段。
     chat_v2 之外的 HTTP 入口（设置页等）通过 X-Flops-K-Agent-Wire header 携带：
@@ -131,6 +131,7 @@ async def put_agentf(
             raise HTTPException(status_code=400, detail="invalid JSON body")
         if not isinstance(obj, dict) or "content" not in obj:
             raise HTTPException(status_code=400, detail='JSON body must include "content" string field')
+        obj = cast(Dict[str, Any], obj)
         c = obj.get("content")
         if c is not None and not isinstance(c, str):
             raise HTTPException(status_code=400, detail="content must be a string")
@@ -156,15 +157,14 @@ async def list_user_agentf_agent_ids(user_id: str = Depends(get_current_user_id)
 
 
 @router.put("/api/agentf/agent-order")
-async def put_user_agentf_order(request: dict, user_id: str = Depends(get_current_user_id)):
+async def put_user_agentf_order(request: Dict[str, Any], user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """保存逻辑 agent 的全序；列表首项即为新建对话默认绑定的 agent（与 GET agent-ids 顺序一致）。body: { agent_ids: string[] }"""
     if not app_state.redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    if not isinstance(request, dict):
-        raise HTTPException(status_code=400, detail="invalid body")
     raw = request.get("agent_ids")
     if not isinstance(raw, list):
         raise HTTPException(status_code=400, detail="agent_ids must be a list")
+    raw = cast(List[Any], raw)
     try:
         set_user_agentf_id_order(app_state.redis_client_user, user_id, [str(x) for x in raw])
     except ValueError as e:
@@ -198,7 +198,7 @@ async def get_agent_profile_api(
 
 @router.post("/api/agentf/encrypt")
 async def upgrade_agent_to_encrypted(
-    request: dict, user_id: str = Depends(get_current_user_id)
+    request: Dict[str, Any], user_id: str = Depends(get_current_user_id)
 ):
     """把已有 agent 升级成 encrypted=True 并写入 k_agent_blob。
     body: { agent_id: string, k_agent_blob: string(base64) [, k_agent_envelope: string] }
@@ -226,7 +226,11 @@ async def upgrade_agent_to_encrypted(
     # 直接走 raw Redis 路径写：避免 _save_agent_record 的加密分支需要 K_agent contextvar。
     # 这是 "agent record upgrade to encrypted" 的特殊 one-time 路径，不走加密滤镜。
     import json as _json
-    from agentf_system.storage import _agent_record_key, _user_agents_set_key, _parse_agent_record
+    from agentf_system.storage import (
+        _agent_record_key,  # pyright: ignore[reportPrivateUsage]
+        _user_agents_set_key,  # pyright: ignore[reportPrivateUsage]
+        _parse_agent_record,  # pyright: ignore[reportPrivateUsage]
+    )
     key = _agent_record_key(user_id, aid)
     raw = app_state.redis_client_user.get(key)
     rec = _parse_agent_record(raw) if raw else None
@@ -244,7 +248,7 @@ async def upgrade_agent_to_encrypted(
 
 
 @router.put("/api/agent/profile")
-async def put_agent_profile_api(request: dict, user_id: str = Depends(get_current_user_id)):
+async def put_agent_profile_api(request: Dict[str, Any], user_id: str = Depends(get_current_user_id)) -> Any:
     """更新 agent 显示名 / 称呼名。body: { agent_id, display_name?, call_name? }；缺省字段表示不修改，空字符串表示清除。"""
     if not app_state.redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")

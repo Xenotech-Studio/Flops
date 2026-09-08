@@ -1,13 +1,12 @@
 """
 FlowTask 工具实现
 """
-import json
 import re
 import unicodedata
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Set, Tuple
+from typing import Any, Optional, List, Dict, Set, Tuple, cast
 from urllib.parse import urlparse, unquote
 import logging
 
@@ -21,9 +20,9 @@ from tools.flowtask.client import (
     move_task_to_project_in_flowtask,
     allocate_task_ids_from_flowtask,
 )
-from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set
+from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType] —— 跨模块共用的内部 helper，签名维护在 helpers/flowtask_helpers.py（本次改动范围外）
 from common.output_truncate import truncate_tool_output
-from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET
+from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +78,7 @@ def normalize_include_task_fields(raw: object) -> List[str]:
         return []
     seq: List[object]
     if isinstance(raw, list):
-        seq = raw
+        seq = cast(List[object], raw)
     else:
         seq = [raw]
     out: List[str] = []
@@ -119,7 +118,7 @@ def _compact_datetime_display(raw: object) -> str:
     return s[:19] if len(s) > 19 else s
 
 
-def _format_one_task_tree_field(task: dict, field: str) -> str:
+def _format_one_task_tree_field(task: Dict[str, Any], field: str) -> str:
     v = task.get(field)
     if field in (
         "startdatetime",
@@ -133,8 +132,10 @@ def _format_one_task_tree_field(task: dict, field: str) -> str:
         t = _sanitize_one_line(str(v or ""), max_len=56)
         return t if t else "—"
     if field == "users":
-        if isinstance(v, list) and len(v) > 0:
-            return ",".join(str(x) for x in v[:8])
+        if isinstance(v, list):
+            v_list = cast(List[Any], v)
+            if len(v_list) > 0:
+                return ",".join(str(x) for x in v_list[:8])
         return "—"
     if field == "type":
         t = str(v or "").strip()
@@ -148,7 +149,7 @@ def _format_one_task_tree_field(task: dict, field: str) -> str:
     return "—"
 
 
-def _task_tree_optional_segment(task: dict, field: str) -> Optional[str]:
+def _task_tree_optional_segment(task: Dict[str, Any], field: str) -> Optional[str]:
     """
     生成「标签:值」；若该列不应出现则返回 None（不占位）。
     """
@@ -178,7 +179,7 @@ def _task_tree_optional_segment(task: dict, field: str) -> Optional[str]:
     return f"{label}:{val}"
 
 
-def _task_tree_extra_suffix(task: dict, include_fields: List[str]) -> str:
+def _task_tree_extra_suffix(task: Dict[str, Any], include_fields: List[str]) -> str:
     if not include_fields:
         return ""
     parts: List[str] = []
@@ -190,7 +191,7 @@ def _task_tree_extra_suffix(task: dict, include_fields: List[str]) -> str:
 
 
 def _task_tree_label(
-    task: dict,
+    task: Dict[str, Any],
     *,
     short_task_ids: bool = True,
     include_fields: Optional[List[str]] = None,
@@ -221,18 +222,18 @@ def _min_str_unicode(ids: List[str]) -> str:
     if not ids:
         raise ValueError("ids must be non-empty")
 
-    def sort_key(s: str) -> Tuple:
+    def sort_key(s: str) -> Tuple[int, ...]:
         t = unicodedata.normalize("NFC", s).casefold()
         return tuple(ord(ch) for ch in t)
 
     return min(ids, key=sort_key)
 
 
-def _child_to_parents_map(by_id: Dict[str, dict]) -> Dict[str, List[str]]:
+def _child_to_parents_map(by_id: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = defaultdict(list)
     for t in by_id.values():
         pid = str(t.get("id"))
-        for cid in t.get("childrenId") or []:
+        for cid in cast(List[Any], t.get("childrenId") or []):
             cs = str(cid)
             if cs in by_id:
                 out[cs].append(pid)
@@ -241,9 +242,9 @@ def _child_to_parents_map(by_id: Dict[str, dict]) -> Dict[str, List[str]]:
 
 def _resolve_primary_parent(
     task_id: str,
-    task: dict,
+    task: Dict[str, Any],
     child_to_parents: Dict[str, List[str]],
-    by_id: Dict[str, dict],
+    by_id: Dict[str, Dict[str, Any]],
 ) -> Optional[str]:
     """
     与 FlowTask convertTasksToGraph 中主父选择一致：
@@ -279,7 +280,7 @@ def _break_primary_parent_cycles(primary: Dict[str, Optional[str]], all_ids: Set
             cur = primary.get(cur)
 
 
-def _task_type_milestone_like(task: dict) -> bool:
+def _task_type_milestone_like(task: Dict[str, Any]) -> bool:
     """与 FlowTask edgeStateUtils.taskTypeMilestoneLike 一致（可折叠节点类型）。"""
     t = str(task.get("type") or "").strip()
     return t in (
@@ -295,7 +296,7 @@ def _task_type_milestone_like(task: dict) -> bool:
 _DEFAULT_CHORE_OFFSET = {"x": 75, "y": 108}
 
 
-def _task_type_is_chore_like_region(task: dict) -> bool:
+def _task_type_is_chore_like_region(task: Dict[str, Any]) -> bool:
     """与 flowtask-core edgeStateUtils.taskTypeIsChoreLikeRegion 一致：
     chore_area / periodic_group（含 legacy periodic_area）。这些父节点的子边**必须**为
     chore，否则前端 sanitizeChoreRelationsInTasks 会判定非法并断开、连带清空子任务的
@@ -304,29 +305,29 @@ def _task_type_is_chore_like_region(task: dict) -> bool:
     return t in ("chore_area", "periodic_group", "periodic_area")
 
 
-def _chore_children_edge_state_with(parent: dict, child_id: str) -> dict:
+def _chore_children_edge_state_with(parent: Dict[str, Any], child_id: str) -> Dict[str, Any]:
     """为「新挂到 chore 区 / 周期组父下的子任务」构造父任务完整的 childrenEdgeState：
     在保留既有条目的基础上补上 child_id 的 chore 标记，形状与 flowtask-core
     edgeStateUtils.buildChoreEdgeStatePayload 对齐（type=chore + order + offset）。
     order 取现有 chore 子边最大值 +1 使新子排到末尾；offset 复用同区已有子边（无则默认）。
     上游 update_tasks 会按 childrenId 对 childrenEdgeState 做一次裁剪，故须与 childrenId 同次提交。"""
-    es = dict(parent.get("childrenEdgeState") or {})
+    es: Dict[str, Any] = dict(parent.get("childrenEdgeState") or {})
     orders: List[float] = []
-    sample_offset: Optional[dict] = None
+    sample_offset: Optional[Dict[str, Any]] = None
     for v in es.values():
-        if not (isinstance(v, dict) and v.get("type") == "chore"):
+        if not isinstance(v, dict):
             continue
-        o = v.get("order")
+        v_dict = cast(Dict[str, Any], v)
+        if v_dict.get("type") != "chore":
+            continue
+        o = v_dict.get("order")
         if isinstance(o, (int, float)):
             orders.append(o)
-        off = v.get("offset")
-        if (
-            sample_offset is None
-            and isinstance(off, dict)
-            and isinstance(off.get("x"), (int, float))
-            and isinstance(off.get("y"), (int, float))
-        ):
-            sample_offset = {"x": off["x"], "y": off["y"]}
+        off = v_dict.get("offset")
+        if sample_offset is None and isinstance(off, dict):
+            off_dict = cast(Dict[str, Any], off)
+            if isinstance(off_dict.get("x"), (int, float)) and isinstance(off_dict.get("y"), (int, float)):
+                sample_offset = {"x": off_dict["x"], "y": off_dict["y"]}
     next_order = (max(orders) + 1) if orders else 0
     es[child_id] = {
         "type": "chore",
@@ -336,7 +337,7 @@ def _chore_children_edge_state_with(parent: dict, child_id: str) -> dict:
     return es
 
 
-def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, dict]) -> Set[str]:
+def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, Dict[str, Any]]) -> Set[str]:
     """
     从 root 沿各任务 childrenId 向下遍历，收集可达子节点 id（不含 root）。
     与 FlowChart getDescendantIds（按节点 children 边）一致。
@@ -346,7 +347,7 @@ def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, dict]) -> Se
         return set()
     result: Set[str] = set()
     stack: List[str] = [
-        str(c) for c in (root.get("childrenId") or []) if str(c) in by_id
+        str(c) for c in (cast(List[Any], root.get("childrenId") or [])) if str(c) in by_id
     ]
     while stack:
         cid = stack.pop()
@@ -356,14 +357,14 @@ def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, dict]) -> Se
         child = by_id.get(cid)
         if not child:
             continue
-        for c2 in child.get("childrenId") or []:
+        for c2 in cast(List[Any], child.get("childrenId") or []):
             s2 = str(c2)
             if s2 in by_id and s2 not in result:
                 stack.append(s2)
     return result
 
 
-def _hidden_ids_for_collapsed_milestones(by_id: Dict[str, dict]) -> Set[str]:
+def _hidden_ids_for_collapsed_milestones(by_id: Dict[str, Dict[str, Any]]) -> Set[str]:
     """所有「可折叠且已折叠」的里程碑类节点，其 childrenId 子图内节点均不在树中展开（与 Web 一致）。"""
     hidden: Set[str] = set()
     for t in by_id.values():
@@ -374,7 +375,7 @@ def _hidden_ids_for_collapsed_milestones(by_id: Dict[str, dict]) -> Set[str]:
     return hidden
 
 
-def _milestone_collapsed_fold(task: dict) -> bool:
+def _milestone_collapsed_fold(task: Dict[str, Any]) -> bool:
     return (
         _task_type_milestone_like(task)
         and bool(task.get("collapsible"))
@@ -384,19 +385,19 @@ def _milestone_collapsed_fold(task: dict) -> bool:
 
 def _sort_children_like_flowchart(
     parent_id: str,
-    children: List[dict],
-    by_id: Dict[str, dict],
-) -> List[dict]:
+    children: List[Dict[str, Any]],
+    by_id: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     """子节点顺序优先沿用父任务 childrenId 中的出现顺序。"""
     parent = by_id.get(parent_id)
     order: Dict[str, int] = {}
     if parent:
-        for i, cid in enumerate(parent.get("childrenId") or []):
+        for i, cid in enumerate(cast(List[Any], parent.get("childrenId") or [])):
             cs = str(cid)
             if cs not in order:
                 order[cs] = i
 
-    def key_fn(t: dict) -> Tuple:
+    def key_fn(t: Dict[str, Any]) -> Tuple[int, str, str]:
         tid = str(t.get("id"))
         return (order.get(tid, 10**9), _sanitize_one_line(t.get("title") or ""), tid)
 
@@ -404,7 +405,7 @@ def _sort_children_like_flowchart(
 
 
 def build_task_tree_lines(
-    tasks: List[dict],
+    tasks: List[Dict[str, Any]],
     root_caption: str,
     *,
     short_task_ids: bool = True,
@@ -417,7 +418,7 @@ def build_task_tree_lines(
     include_task_fields：每项任务行末尾追加的额外字段（顺序与列表一致），见 TASK_TREE_EXTRA_FIELD_LABELS。
     """
     fields = list(include_task_fields or [])
-    by_id: Dict[str, dict] = {}
+    by_id: Dict[str, Dict[str, Any]] = {}
     for t in tasks:
         tid = t.get("id")
         if tid is not None:
@@ -431,7 +432,7 @@ def build_task_tree_lines(
 
     _break_primary_parent_cycles(primary, set(by_id.keys()))
 
-    children_of: Dict[str, List[dict]] = defaultdict(list)
+    children_of: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for tid, t in by_id.items():
         p = primary.get(tid)
         if p is not None and p in by_id:
@@ -466,7 +467,7 @@ def build_task_tree_lines(
     lines: List[str] = [root_caption]
     placed: Set[str] = set()
 
-    def walk_children(parent_tasks: List[dict], prefix: str) -> None:
+    def walk_children(parent_tasks: List[Dict[str, Any]], prefix: str) -> None:
         visible_parents = [t for t in parent_tasks if str(t.get("id")) not in hidden_ids]
         for i, task in enumerate(visible_parents):
             tid = str(task.get("id"))
@@ -515,7 +516,7 @@ async def list_flowtask_projects_handler(
         projects = await get_projects_from_flowtask(
             user_id, access_token, include_archived=include_archived
         )
-        rows = []
+        rows: List[Dict[str, Any]] = []
         for p in projects:
             pid = p.get("id", "")
             name = p.get("name") or p.get("title") or "(未命名)"
@@ -527,7 +528,7 @@ async def list_flowtask_projects_handler(
                     "archived": archived,
                 }
             )
-        result = {
+        result: Dict[str, Any] = {
             "success": True,
             "count": len(rows),
             "projects": rows,
@@ -572,14 +573,14 @@ async def show_task_tree_in_project_handler(
         tasks = await get_tasks_from_flowtask(
             user_id, access_token, project_id=project_id
         )
-        if not isinstance(tasks, list):
+        if not isinstance(tasks, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注保证返回 List[Dict[str, Any]]，但数据来自上游 FlowTaskServer HTTP JSON，防御性保留
             tasks = []
 
         # 旧版 FlowTaskServer 在同时传 project_id + user_id 时会错误并集用户所有项目；此处再筛一层保证树只属于本项目
         tasks = [
             t
             for t in tasks
-            if isinstance(t, dict)
+            if isinstance(t, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，上游 JSON 形状非静态可证
             and str(t.get("project_id") or "").strip() == project_id
         ]
 
@@ -635,7 +636,7 @@ _CHILD_Y_OFFSET = 70
 _SIBLING_X_STEP = 240
 
 
-def _coerce_xy(rx, ry, default_x=0.0, default_y=0.0) -> dict:
+def _coerce_xy(rx: Any, ry: Any, default_x: float = 0.0, default_y: float = 0.0) -> Dict[str, float]:
     try:
         x = float(rx) if rx is not None else float(default_x)
     except (TypeError, ValueError):
@@ -647,16 +648,21 @@ def _coerce_xy(rx, ry, default_x=0.0, default_y=0.0) -> dict:
     return {"x": x, "y": y}
 
 
-def _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y) -> dict:
+def _default_new_task_relpos(
+    parent: Optional[Dict[str, Any]],
+    insert_child: Optional[Dict[str, Any]],
+    relpos_x: Optional[float],
+    relpos_y: Optional[float],
+) -> Dict[str, float]:
     """决定新任务的画布相对位置（relPos = 相对主父的偏移）。
     显式 relpos_* 优先；中插取被插子的旧 relPos（占住它的槽）；末尾加子单子直下、多子递增 x；无父则原点。"""
     if relpos_x is not None or relpos_y is not None:
         return _coerce_xy(relpos_x, relpos_y)
     if isinstance(insert_child, dict):
-        cr = insert_child.get("relPos") or {}
+        cr: Dict[str, Any] = insert_child.get("relPos") or {}
         return _coerce_xy(cr.get("x"), cr.get("y"), 0.0, _CHILD_Y_OFFSET)
     if isinstance(parent, dict):
-        n = len([c for c in (parent.get("childrenId") or []) if c is not None])
+        n = len([c for c in (cast(List[Any], parent.get("childrenId") or [])) if c is not None])
         return {"x": float(n * _SIBLING_X_STEP), "y": float(_CHILD_Y_OFFSET)}
     return {"x": 0.0, "y": 0.0}
 
@@ -680,7 +686,7 @@ async def _assert_user_owns_project(user_id: str, project_id: str) -> str:
     pid = str(project_id or "").strip()
     if not pid:
         raise _FlowTaskWriteError("project_id 不能为空")
-    owned = await _fetch_user_flowtask_project_id_set(user_id)
+    owned = cast(Optional[Set[str]], await _fetch_user_flowtask_project_id_set(user_id))
     if owned is None:
         raise _FlowTaskWriteError("FlowTask 服务暂不可用，无法校验项目归属")
     if pid not in owned:
@@ -712,7 +718,7 @@ async def _resolve_project_name(user_id: str, access_token: str, project_id: str
     return pid
 
 
-async def _safe_get_task_by_id(task_id: str) -> Optional[dict]:
+async def _safe_get_task_by_id(task_id: str) -> Optional[Dict[str, Any]]:
     """按 id（或十六进制前缀）反查任务；任务不存在（含上游 404）时返回 None，
     其余（连接失败等）照常抛出，避免把真正的故障误报成「任务不存在」。"""
     try:
@@ -729,7 +735,7 @@ def _norm_task_id(s: object) -> str:
     return str(s or "").strip().lower().replace("-", "")
 
 
-async def _resolve_task(user_id: str, access_token: str, task_id: str) -> Optional[dict]:
+async def _resolve_task(user_id: str, access_token: str, task_id: str) -> Optional[Dict[str, Any]]:
     """解析任务：先走便宜的 `task_id` 直查；查不到再退回用户全量任务列表做**大小写不敏感**本地匹配。
     上游 `/api/tasks?task_id=` 对某些任务（如 **大写 UUID**）会 404/返空——其 id 索引按小写键，
     大写存储的任务在该端点不可达，但项目/用户列表里有它。故失败时拉全量，按规整 id（小写、去连字符）
@@ -744,18 +750,18 @@ async def _resolve_task(user_id: str, access_token: str, task_id: str) -> Option
         tasks = await get_tasks_from_flowtask(user_id, access_token)
     except Exception:
         return None
-    if not isinstance(tasks, list):
+    if not isinstance(tasks, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注保证返回 List[Dict[str, Any]]，但数据来自上游 FlowTaskServer HTTP JSON，防御性保留
         return None
-    exact = [t for t in tasks if isinstance(t, dict) and _norm_task_id(t.get("id")) == norm]
+    exact = [t for t in tasks if isinstance(t, dict) and _norm_task_id(t.get("id")) == norm]  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，上游 JSON 形状非静态可证
     if exact:
         return exact[0]
-    pref = [t for t in tasks if isinstance(t, dict) and _norm_task_id(t.get("id")).startswith(norm)]
+    pref = [t for t in tasks if isinstance(t, dict) and _norm_task_id(t.get("id")).startswith(norm)]  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上
     if len(pref) == 1:
         return pref[0]
     return None
 
 
-def _user_owns_task(user_id: str, task: dict) -> bool:
+def _user_owns_task(user_id: str, task: Dict[str, Any]) -> bool:
     """任务级归属：当前用户是该任务的负责人之一或创建者。
     这是 FlowTask 里「能否操作此任务」的真实信号；项目归属只是它的代理，对 'default'
     等不在 /api/projects 列表中的桶会漏判（创建路由强制 users=[uid]/creator=uid，
@@ -764,12 +770,14 @@ def _user_owns_task(user_id: str, task: dict) -> bool:
     if not uid:
         return False
     users = task.get("users")
-    if isinstance(users, list) and uid in [str(u).strip() for u in users if u is not None]:
-        return True
+    if isinstance(users, list):
+        users_list = cast(List[Any], users)
+        if uid in [str(u).strip() for u in users_list if u is not None]:
+            return True
     return str(task.get("creator") or "").strip() == uid
 
 
-async def _load_owned_task(user_id: str, access_token: str, task_id: str) -> dict:
+async def _load_owned_task(user_id: str, access_token: str, task_id: str) -> Dict[str, Any]:
     """按 id（或十六进制前缀）反查任务并校验归属，返回上游原始 task dict。
     授权优先用任务级归属（users/creator），否则回退项目归属——覆盖「用户拥有项目但本人
     不在 users 里」的少见协作情形，同时不再因 task 落在 'default' 等非常规项目而误拒。"""
@@ -783,7 +791,7 @@ async def _load_owned_task(user_id: str, access_token: str, task_id: str) -> dic
         return original
     # 回退：项目归属
     src_pid = str(original.get("project_id") or "").strip()
-    owned = await _fetch_user_flowtask_project_id_set(user_id)
+    owned = cast(Optional[Set[str]], await _fetch_user_flowtask_project_id_set(user_id))
     if owned is None:
         raise _FlowTaskWriteError("FlowTask 服务暂不可用，无法校验任务归属")
     if not src_pid or src_pid not in owned:
@@ -798,7 +806,7 @@ _TASK_FILE_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._\-一-鿿()\[\]]")
 def _parse_cos_direct_url(url: str) -> Optional[Tuple[str, str, str]]:
     """解析 *.cos.<region>.myqcloud.com 直链 → (bucket, region, key)；非 COS 直链返回 None。
     与 tools/flowdoc 的同名解析同口径，用于把对话附件等 COS 直链识别出来好转存。"""
-    if not isinstance(url, str) or not url.strip():
+    if not isinstance(url, str) or not url.strip():  # pyright: ignore[reportUnnecessaryIsInstance] —— 标注为 str，但调用方数据源自任意 JSON，防御性保留
         return None
     try:
         u = urlparse(url.strip())
@@ -823,7 +831,7 @@ def _safe_task_file_basename(name: str, fallback: str = "file.bin") -> str:
     return base[:120]
 
 
-def _resolve_task_files(files: object, user_id: str) -> Tuple[List[dict], List[str]]:
+def _resolve_task_files(files: object, user_id: str) -> Tuple[List[Dict[str, Any]], List[str]]:
     """把 AI 传入的附件列表规整为可持久化的 [{url, name}]。
 
     对话附件等 *.myqcloud.com COS 直链会被**转存**到 USER_FILES/<user_id>/（COS 服务端 copy，
@@ -832,15 +840,17 @@ def _resolve_task_files(files: object, user_id: str) -> Tuple[List[dict], List[s
     返回 (resolved_files, warnings)。"""
     if not isinstance(files, list):
         return [], []
-    resolved: List[dict] = []
+    files_list = cast(List[Any], files)
+    resolved: List[Dict[str, Any]] = []
     warnings: List[str] = []
-    for item in files:
+    for item in files_list:
         if not isinstance(item, dict):
             continue
-        raw_url = str(item.get("url") or "").strip()
+        item_dict = cast(Dict[str, Any], item)
+        raw_url = str(item_dict.get("url") or "").strip()
         if not raw_url:
             continue
-        raw_name = str(item.get("name") or "").strip()
+        raw_name = str(item_dict.get("name") or "").strip()
         parsed = _parse_cos_direct_url(raw_url)
         if parsed is None:
             # 非 COS 直链：原样保留（外链/第三方 URL，无从转存）
@@ -852,14 +862,14 @@ def _resolve_task_files(files: object, user_id: str) -> Tuple[List[dict], List[s
         object_name = f"{user_id}-{ts}-{uuid.uuid4().hex[:6]}-{base_name}"
         new_url = ""
         try:
-            cp = copy_object_to_cos_url(
+            cp: Dict[str, Any] = cast(Dict[str, Any], copy_object_to_cos_url(
                 src_key,
                 folder_name=f"USER_FILES/{user_id}",
                 object_name=object_name,
                 bucket=DEFAULT_BUCKET,
                 source_bucket=src_bucket,
                 source_region=src_region,
-            )
+            ))
             new_url = str((cp or {}).get("url") or "").strip()
         except Exception as e:
             logger.warning(f"任务附件转存失败 (url={raw_url}): {e}")
@@ -878,7 +888,7 @@ async def create_task_handler(
     project_id: str,
     title: str,
     note: str = "",
-    files: Optional[List[dict]] = None,
+    files: Optional[List[Dict[str, Any]]] = None,
     parent_task_id: Optional[str] = None,
     existing_child_id: Optional[str] = None,
     start_datetime: Optional[str] = None,
@@ -928,7 +938,7 @@ async def create_task_handler(
             child_full_id = str(insert_child.get("id"))
             if parent is not None:
                 # 给了 parent：existing_child 必须当前就是 parent 的直接子，才能在二者间插（大小写不敏感）
-                pchildren = {_norm_task_id(c) for c in (parent.get("childrenId") or []) if c is not None}
+                pchildren = {_norm_task_id(c) for c in (cast(List[Any], parent.get("childrenId") or [])) if c is not None}
                 if _norm_task_id(child_full_id) not in pchildren:
                     return {
                         "success": False,
@@ -954,7 +964,7 @@ async def create_task_handler(
         rel = _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y)
         resolved_files, file_warnings = _resolve_task_files(files, user_id)
 
-        body: dict = {
+        body: Dict[str, Any] = {
             "id": new_id,
             "type": ttype,
             "project_id": pid,
@@ -989,18 +999,18 @@ async def create_task_handler(
         add_resp = await add_task_in_flowtask(body)
         # create 响应的 created_datetime 取后端落库真值（北京 naive），与 update 同源，
         # 避免回显网关本地时钟导致口径/毫秒漂移。后端若未回传则回落到 now_iso。
-        stored_created = None
-        if isinstance(add_resp, dict):
+        stored_created: Any = None
+        if isinstance(add_resp, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注保证返回 Dict[str, Any]，但数据来自上游 FlowTaskServer HTTP JSON，防御性保留
             stored_task = add_resp.get("task")
             if isinstance(stored_task, dict):
-                stored_created = stored_task.get("createddatetime")
-        created_datetime_out = stored_created or now_iso
+                stored_created = cast(Dict[str, Any], stored_task).get("createddatetime")
+        created_datetime_out: Any = stored_created or now_iso
 
         warnings: List[str] = list(file_warnings)
         # 父 childrenId 回写（双向）：中插用 new 替换 child 的位置（保序），普通挂子则追加
         if parent is not None:
             try:
-                children = [str(c) for c in (parent.get("childrenId") or []) if c is not None]
+                children = [str(c) for c in (cast(List[Any], parent.get("childrenId") or [])) if c is not None]
                 if child_full_id is not None:
                     cn = _norm_task_id(child_full_id)
                     if any(_norm_task_id(c) == cn for c in children):
@@ -1010,7 +1020,7 @@ async def create_task_handler(
                 elif new_id not in children:
                     children.append(new_id)
                 # project_id 必须带上：上游对缺失 project_id 的 update 会把任务重置到 'default'
-                parent_update: dict = {"id": parent_full_id, "childrenId": children, "project_id": pid}
+                parent_update: Dict[str, Any] = {"id": parent_full_id, "childrenId": children, "project_id": pid}
                 # chore 区 / 周期性任务组父：子边必须带 chore 标记，否则前端 sanitize 会断开
                 # 该边并清空新子的 primaryParentId。须与 childrenId 同次提交（上游按 childrenId 裁剪）。
                 if _task_type_is_chore_like_region(parent):
@@ -1050,7 +1060,7 @@ async def create_task_handler(
                     "此任务当前无父任务（属无根任务）。建议随后用 show_task_tree_in_project 找到合适的里程碑或下游任务，"
                     "再用 move_task 将其改挂到正确的父任务下。"
                 )
-        result = {
+        result: Dict[str, Any] = {
             "success": True,
             "task_id": new_id,
             "title": title,
@@ -1079,19 +1089,19 @@ async def update_task_handler(
     access_token: str,
     *,
     task_id: str,
-    title=_UNSET,
-    note=_UNSET,
-    done=_UNSET,
-    completed_time=_UNSET,
-    doing=_UNSET,
-    acceptance_status=_UNSET,
-    priority=_UNSET,
-    start_datetime=_UNSET,
-    end_datetime=_UNSET,
-    relpos_x=_UNSET,
-    relpos_y=_UNSET,
-    files=_UNSET,
-    users=_UNSET,
+    title: Any = _UNSET,
+    note: Any = _UNSET,
+    done: Any = _UNSET,
+    completed_time: Any = _UNSET,
+    doing: Any = _UNSET,
+    acceptance_status: Any = _UNSET,
+    priority: Any = _UNSET,
+    start_datetime: Any = _UNSET,
+    end_datetime: Any = _UNSET,
+    relpos_x: Any = _UNSET,
+    relpos_y: Any = _UNSET,
+    files: Any = _UNSET,
+    users: Any = _UNSET,
 ):
     """修改一条任务的标题/备注/状态/时间/优先级/画布位置/附件/负责人等（只改传入的字段）。
     不暴露 project_id（跨项目用 move_task_to_project）；creator（创建者）锁死不可改。
@@ -1101,7 +1111,7 @@ async def update_task_handler(
         original = await _load_owned_task(user_id, access_token, task_id)
         resolved_id = str(original.get("id") or task_id).strip()
 
-        patch: dict = {"id": resolved_id}
+        patch: Dict[str, Any] = {"id": resolved_id}
         updated_fields: List[str] = []
         file_warnings: List[str] = []
 
@@ -1135,7 +1145,8 @@ async def update_task_handler(
             patch["done_quality"] = acceptance_status
             updated_fields.append("acceptance_status")
         if relpos_x is not _UNSET or relpos_y is not _UNSET:
-            orig_rel = original.get("relPos") if isinstance(original.get("relPos"), dict) else {}
+            orig_rel_raw = original.get("relPos")
+            orig_rel: Dict[str, Any] = cast(Dict[str, Any], orig_rel_raw) if isinstance(orig_rel_raw, dict) else {}
             nx = relpos_x if relpos_x is not _UNSET else orig_rel.get("x")
             ny = relpos_y if relpos_y is not _UNSET else orig_rel.get("y")
             patch["relPos"] = _coerce_xy(nx, ny)
@@ -1159,7 +1170,8 @@ async def update_task_handler(
             if users is None:
                 new_users: List[str] = []
             elif isinstance(users, (list, tuple, set)):
-                new_users = [str(u).strip() for u in users if str(u or "").strip()]
+                users_seq = cast(List[Any], users)
+                new_users = [str(u).strip() for u in users_seq if str(u or "").strip()]
             else:
                 new_users = [str(users).strip()] if str(users or "").strip() else []
             patch["users"] = new_users
@@ -1263,12 +1275,12 @@ async def move_task_handler(
 
         # 拉本项目全量任务建 id 映射（同 show_task_tree：上游 project+user 可能并集，再筛一层保证同项目）
         proj_tasks = await get_tasks_from_flowtask(user_id, access_token, project_id=src_pid)
-        if not isinstance(proj_tasks, list):
+        if not isinstance(proj_tasks, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注保证返回 List[Dict[str, Any]]，但数据来自上游 FlowTaskServer HTTP JSON，防御性保留
             proj_tasks = []
-        by_id: Dict[str, dict] = {
+        by_id: Dict[str, Dict[str, Any]] = {
             str(t.get("id")): t
             for t in proj_tasks
-            if isinstance(t, dict)
+            if isinstance(t, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，上游 JSON 形状非静态可证
             and t.get("id") is not None
             and str(t.get("project_id") or "").strip() == src_pid
         }
@@ -1283,7 +1295,7 @@ async def move_task_handler(
         )
 
         # 解析新父（reparent 时）+ 前置校验
-        new_parent: Optional[dict] = None
+        new_parent: Optional[Dict[str, Any]] = None
         new_parent_full_id: Optional[str] = None
         if not detach:
             new_parent = await _resolve_task(user_id, access_token, str(parent_task_id).strip())
@@ -1304,7 +1316,7 @@ async def move_task_handler(
                 return {"success": False, "error": "不能把任务挂到它自己的子孙下面（会成环）"}
             # 已在目标父下：no-op
             np_children_norm = {
-                _norm_task_id(c) for c in (new_parent.get("childrenId") or []) if c is not None
+                _norm_task_id(c) for c in (cast(List[Any], new_parent.get("childrenId") or [])) if c is not None
             }
             if (
                 _norm_task_id(original.get("primaryParentId")) == _norm_task_id(new_parent_full_id)
@@ -1321,7 +1333,7 @@ async def move_task_handler(
         warnings: List[str] = []
 
         # ① 本任务 primaryParentId 改写（reparent → 新父；detach → 清空 + 进未整理区）
-        child_patch: dict = {"id": resolved_id, "project_id": src_pid}
+        child_patch: Dict[str, Any] = {"id": resolved_id, "project_id": src_pid}
         if detach:
             child_patch["primaryParentId"] = None
             child_patch["unorganized"] = True
@@ -1340,13 +1352,13 @@ async def move_task_handler(
                 continue  # 新父不算旧父，稍后单独回写
             if not any(
                 _norm_task_id(c) == _norm_task_id(root_key)
-                for c in (t.get("childrenId") or [])
+                for c in (cast(List[Any], t.get("childrenId") or []))
                 if c is not None
             ):
                 continue
             new_children = [
                 c
-                for c in (t.get("childrenId") or [])
+                for c in (cast(List[Any], t.get("childrenId") or []))
                 if c is not None and _norm_task_id(c) != _norm_task_id(root_key)
             ]
             try:
@@ -1359,10 +1371,12 @@ async def move_task_handler(
 
         # ③ 加入新父 childrenId（reparent）
         if not detach:
-            children = [str(c) for c in (new_parent.get("childrenId") or []) if c is not None]
+            # detach=False 时上方 ①②步前必已在 "if not detach:" 分支内解析出 new_parent 并校验为 dict，否则已提前 return
+            assert new_parent is not None
+            children = [str(c) for c in (cast(List[Any], new_parent.get("childrenId") or [])) if c is not None]
             if not any(_norm_task_id(c) == _norm_task_id(root_key) for c in children):
                 children.append(resolved_id)
-            np_patch: dict = {"id": new_parent_full_id, "childrenId": children, "project_id": src_pid}
+            np_patch: Dict[str, Any] = {"id": new_parent_full_id, "childrenId": children, "project_id": src_pid}
             # chore 区 / 周期性任务组父：子边必须带 chore 标记，否则前端 sanitize 会断开该边并清空子的
             # primaryParentId。须与 childrenId 同次提交（上游按 childrenId 裁剪 childrenEdgeState）。
             if _task_type_is_chore_like_region(new_parent):
@@ -1389,7 +1403,7 @@ async def move_task_handler(
             )
             msg = f"已将任务「{title_disp}」改挂到「{np_title}」下（含其子树）"
 
-        result = {
+        result: Dict[str, Any] = {
             "success": True,
             "task_id": resolved_id,
             "project_id": src_pid,
@@ -1442,11 +1456,11 @@ async def delete_task_handler(
         logger.error(f"删除任务失败: {e}")
         return {"success": False, "error": f"删除任务失败: {str(e)}"}
 
-def parse_datetime(dt_str: str) -> Optional[datetime]:
+def parse_datetime(dt_str: object) -> Optional[datetime]:
     """解析日期时间字符串"""
     if not dt_str:
         return None
-    
+
     # 处理 None 或非字符串类型
     if not isinstance(dt_str, str):
         dt_str = str(dt_str)
@@ -1486,7 +1500,7 @@ def parse_datetime(dt_str: str) -> Optional[datetime]:
         logger.warning(f"解析日期时间失败: {dt_str}, 错误: {e}")
         return None
 
-def filter_tasks_by_date(tasks: List[dict], year: Optional[int] = None, month: Optional[int] = None, day: Optional[int] = None, date_field: str = "createddatetime") -> List[dict]:
+def filter_tasks_by_date(tasks: List[Dict[str, Any]], year: Optional[int] = None, month: Optional[int] = None, day: Optional[int] = None, date_field: str = "createddatetime") -> List[Dict[str, Any]]:
     """
     按日期过滤任务
     
@@ -1503,7 +1517,7 @@ def filter_tasks_by_date(tasks: List[dict], year: Optional[int] = None, month: O
     if year is None:
         return tasks
     
-    filtered = []
+    filtered: List[Dict[str, Any]] = []
     stats = {
         "total": len(tasks),
         "has_field": 0,
@@ -1561,7 +1575,7 @@ def filter_tasks_by_date(tasks: List[dict], year: Optional[int] = None, month: O
     
     return filtered
 
-def filter_tasks_by_done_status(tasks: List[dict], done: Optional[bool] = None) -> List[dict]:
+def filter_tasks_by_done_status(tasks: List[Dict[str, Any]], done: Optional[bool] = None) -> List[Dict[str, Any]]:
     """
     按完成状态过滤任务
     
@@ -1695,7 +1709,7 @@ async def get_tasks_handler(
         }
 
 # ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
-TOOL_GET_TASKS = {
+TOOL_GET_TASKS: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "get_tasks",
@@ -1730,7 +1744,7 @@ TOOL_GET_TASKS = {
     }
 }
 
-TOOL_LIST_FLOWTASK_PROJECTS = {
+TOOL_LIST_FLOWTASK_PROJECTS: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "list_flowtask_projects",

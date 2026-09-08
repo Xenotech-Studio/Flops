@@ -24,10 +24,9 @@ WS     /api/flowtask/ws/project/{project_id}
 import asyncio
 import json
 import logging
-import os
 import uuid
 from datetime import datetime
-from typing import Optional, Any, Dict
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import unquote, urlencode
 
 from fastapi import (
@@ -59,7 +58,7 @@ from tools.flowtask.client import (
 )
 from tools.flowtask.tools import (
     build_task_tree_lines,
-    _descendants_set_via_children_id,
+    _descendants_set_via_children_id,  # pyright: ignore[reportPrivateUsage]
 )
 from user_system import get_user_id_from_token
 from conversation_system.store import (
@@ -67,6 +66,7 @@ from conversation_system.store import (
     add_conversation_to_flowtask_project,
     count_conversations_in_flowtask_folder,
     count_conversations_in_flowtask_project,
+    list_conversation_ids_in_flowtask_folder,
     load_flowtask_folder,
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
@@ -76,8 +76,18 @@ from conversation_system.store import (
     delete_flowtask_folder,
 )
 
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
+
 router = APIRouter()
 get_current_user_id = app_state.get_current_user_id
+
+
+def _redis() -> "SyncRedisLike":
+    r = app_state.redis_client_user
+    if r is None:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    return r
 
 
 async def _notify_sidebar_refresh(
@@ -99,12 +109,10 @@ async def _notify_sidebar_refresh(
         )
 
 
-def _augment_project_with_conversation_count(user_id: str, project: dict) -> dict:
+def _augment_project_with_conversation_count(user_id: str, project: Dict[str, Any]) -> Dict[str, Any]:
     """原样透传上游 project 的全部字段，仅附加 Flops 本端概念 conversation_count。
     绝不裁剪/白名单化字段——项目的字段形态完全由上游 FlowTaskServer(9999) 定义，
     EditProjectModal 等共享组件需要的 users/default_handler/*acceptance* 等一律直通。"""
-    if not isinstance(project, dict):
-        return project
     pid = str(project.get("id") or "").strip()
     out = dict(project)
     # 侧栏需要的会话计数（按反向索引算，未归档/已归档全部计数）
@@ -122,7 +130,7 @@ def _augment_project_with_conversation_count(user_id: str, project: dict) -> dic
 async def list_flowtask_projects_for_sidebar(
     user_id: str = Depends(get_current_user_id),
     include_archived: Optional[str] = Query(default=None, description="为 1/true 时包含已归档"),
-):
+) -> Dict[str, List[Dict[str, Any]]]:
     """侧栏拉项目列表：原样透传 FlowTask 项目（全字段），仅附加 conversation_count。"""
     token = get_user_access_token(user_id)
     if not token:
@@ -135,8 +143,8 @@ async def list_flowtask_projects_for_sidebar(
     return {
         "projects": [
             _augment_project_with_conversation_count(user_id, p)
-            for p in (projects if isinstance(projects, list) else [])
-            if isinstance(p, dict)
+            for p in (projects if isinstance(projects, list) else [])  # pyright: ignore[reportUnnecessaryIsInstance] —— 声明类型是契约，上游 FlowTaskServer HTTP 响应未必真的是 list，运行时防御
+            if isinstance(p, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，元素形状不受声明类型保证
         ]
     }
 
@@ -145,7 +153,7 @@ async def list_flowtask_projects_for_sidebar(
 async def get_flowtask_project_detail(
     project_id: str,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Dict[str, Any]]:
     """
     单个 FlowTask 项目详情：直接透传 FlowTask 数据并附加 conversation_count。
     鉴权/可见性完全由上游 FlowTaskServer(9999) 负责，Flops 只转发。
@@ -163,7 +171,7 @@ async def get_flowtask_project_detail(
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
-    if not isinstance(raw, dict) or not str(raw.get("id") or "").strip():
+    if not str(raw.get("id") or "").strip():
         raise HTTPException(status_code=404, detail="Project not found")
     return {"project": _augment_project_with_conversation_count(user_id, raw)}
 
@@ -174,7 +182,7 @@ async def update_flowtask_project_from_flops(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Dict[str, Any]]:
     """
     更新 FlowTask 项目（Web/Desktop 的 EditProjectModal 保存 / 归档走这里）。
 
@@ -190,12 +198,12 @@ async def update_flowtask_project_from_flops(
     if not token:
         raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
 
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
 
     # id 以路径为准；其余字段整对象透传给上游 /api/project upsert。
@@ -215,7 +223,7 @@ async def delete_flowtask_project_from_flops(
     project_id: str,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Any]:
     """删除 FlowTask 项目（及其关联任务）。纯代理转发给上游 9999，可见性/鉴权由上游负责。"""
     pid = str(project_id or "").strip()
     if not pid:
@@ -239,7 +247,7 @@ async def create_flowtask_project_from_flops(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Dict[str, Any]]:
     """
     在 FlowTask 创建项目（由 Flops 后端代为生成 id 并调 FlowTaskServer）。
 
@@ -248,12 +256,12 @@ async def create_flowtask_project_from_flops(
     default_handler / 验收设置等初始字段一律保留。
     Response: {"project": {...}}
     """
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
     name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) else ""
     if not name:
@@ -289,21 +297,22 @@ async def assign_conversation_flowtask_project(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Optional[str]]:
     """
     把会话移入某 FlowTask 项目，或移出（flowtask_project_id 传 null/空字符串）。
 
     Body: {"flowtask_project_id": string | null}
     Response: {"flowtask_project_id": string | null}
     """
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
 
+    r = _redis()
     raw = body.get("flowtask_project_id")
     # 解析意图：None/空串 => 设为未归属；非空字符串 => 校验后写入
     target_pid: Optional[str]
@@ -321,14 +330,14 @@ async def assign_conversation_flowtask_project(
         )
 
     key = f"conversation:{user_id}:{conversation_id}"
-    if not app_state.redis_client_user.exists(key):
+    if not r.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     # 不做项目归属校验：project 的可见性/鉴权由上游 FlowTaskServer(9999) 负责。
     # 这里只写 Flops 自己的 conversation meta（按 user_id 命名空间隔离）。
 
     # 读 meta、改字段、回写。仅改根 meta，不动 messages/compaction 子键。
-    raw_meta = app_state.redis_client_user.get(key)
+    raw_meta = r.get(key)
     if not raw_meta:
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
@@ -339,6 +348,7 @@ async def assign_conversation_flowtask_project(
         raise HTTPException(status_code=500, detail="conversation meta unreadable")
     if not isinstance(meta_obj, dict):
         raise HTTPException(status_code=500, detail="conversation meta invalid")
+    meta_obj = cast(Dict[str, Any], meta_obj)
 
     prev_pid = meta_obj.get("flowtask_project_id")
     if isinstance(prev_pid, str):
@@ -362,20 +372,20 @@ async def assign_conversation_flowtask_project(
         meta_obj.pop("flowtask_folder_id", None)
     # 故意不更新 updated_at：改归属属于元数据整理，不算对话本体活动，
     # 避免侧栏（按 updated_at 倒序）把刚移动的老对话拽到顶部。
-    app_state.redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
+    r.set(key, json.dumps(meta_obj, ensure_ascii=False))
 
     # 维护反向索引
     if prev_pid and prev_pid != target_pid:
         remove_conversation_from_flowtask_project(
-            app_state.redis_client_user, user_id, prev_pid, conversation_id
+            r, user_id, prev_pid, conversation_id
         )
     if target_pid and target_pid != prev_pid:
         add_conversation_to_flowtask_project(
-            app_state.redis_client_user, user_id, target_pid, conversation_id
+            r, user_id, target_pid, conversation_id
         )
     if prev_fid and prev_pid != target_pid:
         remove_conversation_from_flowtask_folder(
-            app_state.redis_client_user, user_id, prev_fid, conversation_id
+            r, user_id, prev_fid, conversation_id
         )
 
     if prev_pid != target_pid or prev_fid is not None:
@@ -391,7 +401,7 @@ async def assign_conversation_flowtask_project(
 # FlowTaskServer(9999)，Flops 只做纯本地存储。
 
 
-def _serialize_folder_for_api(f: dict) -> dict:
+def _serialize_folder_for_api(f: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": str(f.get("id") or ""),
         "project_id": str(f.get("project_id") or ""),
@@ -408,7 +418,7 @@ def _serialize_folder_for_api(f: dict) -> dict:
 async def list_flowtask_folders_in_project(
     project_id: str,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, List[Dict[str, Any]]]:
     """列出某 FlowTask 项目下的（Flops）子文件夹。"""
     folders = list_flowtask_folders_for_project(app_state.redis_client_user, user_id, project_id)
     return {"folders": [_serialize_folder_for_api(f) for f in folders]}
@@ -420,17 +430,17 @@ async def create_flowtask_folder_in_project(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Dict[str, Any]]:
     """
     在 FlowTask 项目下新建文件夹。
     Body: {"name": str, "parent_id"?: null}  v1：parent_id 必须为 null
     """
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
     name = body.get("name")
     if not isinstance(name, str):
@@ -448,7 +458,7 @@ async def create_flowtask_folder_in_project(
 
     fid = "f_" + uuid.uuid4().hex
     now = datetime.now().isoformat()
-    folder = {
+    folder: Dict[str, Any] = {
         "id": fid,
         "user_id": user_id,
         "project_id": str(project_id).strip(),
@@ -471,23 +481,24 @@ async def reorder_flowtask_folders(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, List[Dict[str, Any]]]:
     """
     项目内文件夹拖拽重排。
     Body: {"folder_ids": [fid1, fid2, ...]}  数组下标即新顺序。
     重写每个 folder 的 sort_key = i * 1000.0（步长留给将来不重写直接插入用）。
     入参须为该项目下所有现存 folder 的完整集合（前端发本地最新顺序前先 reload）。
     """
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
     raw = body.get("folder_ids")
     if not isinstance(raw, list):
         raise HTTPException(status_code=400, detail="folder_ids 必须为数组")
+    raw = cast(List[Any], raw)
     folder_ids: list[str] = []
     seen: set[str] = set()
     for x in raw:
@@ -530,7 +541,7 @@ async def patch_flowtask_folder(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Dict[str, Any]]:
     """
     修改文件夹。Body 任一字段：
       - name?: str
@@ -540,12 +551,12 @@ async def patch_flowtask_folder(
     folder = load_flowtask_folder(app_state.redis_client_user, user_id, folder_id)
     if not isinstance(folder, dict):
         raise HTTPException(status_code=404, detail="文件夹不存在")
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
 
     changed = False
@@ -587,7 +598,7 @@ async def delete_flowtask_folder_endpoint(
     hard: Optional[str] = Query(default=None, description="为 1/true 时同时删除文件夹内的会话；默认仅解绑"),
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Any]:
     """
     删除文件夹。默认 soft：成员会话保留，仅清空 flowtask_folder_id。
     `hard=true` 时也删除文件夹内的会话本身（连同 message / compaction 子键）。
@@ -598,26 +609,27 @@ async def delete_flowtask_folder_endpoint(
     pid = str(folder.get("project_id") or "").strip()
 
     do_hard = bool(hard) and str(hard).strip().lower() in {"1", "true", "yes"}
+    r = _redis()
     member_conv_ids = list_conversation_ids_in_flowtask_folder(
-        app_state.redis_client_user, user_id, folder_id
+        r, user_id, folder_id
     )
 
     cleared: int = 0
     deleted: int = 0
     for cid in member_conv_ids:
         key = f"conversation:{user_id}:{cid}"
-        if not app_state.redis_client_user.exists(key):
+        if not r.exists(key):
             continue
         if do_hard:
             # 删除会话（与 DELETE /api/conversations/{id} 行为对齐：清子键 + 反向索引）
             try:
                 # message_order / compaction_order 由 _write_messages/_write_compactions 写入；
                 # 这里直接删根 key 并清反向索引；后续 list_keys 会自然忽略孤儿子键。
-                app_state.redis_client_user.delete(key)
-                app_state.redis_client_user.srem(f"conversations:{user_id}", cid)
+                r.delete(key)
+                r.srem(f"conversations:{user_id}", cid)
                 if pid:
                     remove_conversation_from_flowtask_project(
-                        app_state.redis_client_user, user_id, pid, cid
+                        r, user_id, pid, cid
                     )
                 deleted += 1
             except Exception:
@@ -628,7 +640,7 @@ async def delete_flowtask_folder_endpoint(
         else:
             # soft：仅清掉 conv.meta.flowtask_folder_id
             try:
-                raw_meta = app_state.redis_client_user.get(key)
+                raw_meta = r.get(key)
                 if not raw_meta:
                     continue
                 meta_obj = json.loads(
@@ -636,10 +648,11 @@ async def delete_flowtask_folder_endpoint(
                 )
                 if not isinstance(meta_obj, dict):
                     continue
+                meta_obj = cast(Dict[str, Any], meta_obj)
                 if isinstance(meta_obj.get("flowtask_folder_id"), str):
                     meta_obj.pop("flowtask_folder_id", None)
                     meta_obj["updated_at"] = datetime.now().isoformat()
-                    app_state.redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
+                    r.set(key, json.dumps(meta_obj, ensure_ascii=False))
                     cleared += 1
             except Exception:
                 logging.getLogger(__name__).warning(
@@ -647,7 +660,7 @@ async def delete_flowtask_folder_endpoint(
                     user_id, folder_id, cid,
                 )
 
-    delete_flowtask_folder(app_state.redis_client_user, user_id, folder_id)
+    delete_flowtask_folder(r, user_id, folder_id)
     await _notify_sidebar_refresh(user_id, "folder_delete", x_client_instance_id)
     return {
         "deleted_folder_id": folder_id,
@@ -663,7 +676,7 @@ async def place_conversation_in_project_and_folder(
     request: Request,
     user_id: str = Depends(get_current_user_id),
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
-):
+) -> Dict[str, Optional[str]]:
     """
     原子设置会话的「项目 + 文件夹」归属。
 
@@ -675,18 +688,19 @@ async def place_conversation_in_project_and_folder(
       - 若设置 folder_id 非空，则该 folder 的 project_id 必须等于最终的 project_id
       - 若 project 改变（含移出），强制清空 folder_id
     """
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         body = {}
 
+    r = _redis()
     key = f"conversation:{user_id}:{conversation_id}"
-    if not app_state.redis_client_user.exists(key):
+    if not r.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    raw_meta = app_state.redis_client_user.get(key)
+    raw_meta = r.get(key)
     if not raw_meta:
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
@@ -697,6 +711,7 @@ async def place_conversation_in_project_and_folder(
         raise HTTPException(status_code=500, detail="conversation meta unreadable")
     if not isinstance(meta_obj, dict):
         raise HTTPException(status_code=500, detail="conversation meta invalid")
+    meta_obj = cast(Dict[str, Any], meta_obj)
 
     prev_pid = meta_obj.get("flowtask_project_id")
     prev_pid = prev_pid.strip() if isinstance(prev_pid, str) and prev_pid.strip() else None
@@ -745,7 +760,7 @@ async def place_conversation_in_project_and_folder(
             raise HTTPException(
                 status_code=400, detail="设置 flowtask_folder_id 必须同时归属某个 project",
             )
-        folder = load_flowtask_folder(app_state.redis_client_user, user_id, new_fid)
+        folder = load_flowtask_folder(r, user_id, new_fid)
         if not isinstance(folder, dict):
             raise HTTPException(status_code=404, detail="文件夹不存在")
         if str(folder.get("project_id") or "").strip() != new_pid:
@@ -764,24 +779,24 @@ async def place_conversation_in_project_and_folder(
         meta_obj["flowtask_folder_id"] = new_fid
     # 故意不更新 updated_at：改归属属于元数据整理，不算对话本体活动，
     # 避免侧栏（按 updated_at 倒序）把刚移动的老对话拽到顶部。
-    app_state.redis_client_user.set(key, json.dumps(meta_obj, ensure_ascii=False))
+    r.set(key, json.dumps(meta_obj, ensure_ascii=False))
 
     # 维护反向索引
     if prev_pid and prev_pid != new_pid:
         remove_conversation_from_flowtask_project(
-            app_state.redis_client_user, user_id, prev_pid, conversation_id
+            r, user_id, prev_pid, conversation_id
         )
     if new_pid and new_pid != prev_pid:
         add_conversation_to_flowtask_project(
-            app_state.redis_client_user, user_id, new_pid, conversation_id
+            r, user_id, new_pid, conversation_id
         )
     if prev_fid and prev_fid != new_fid:
         remove_conversation_from_flowtask_folder(
-            app_state.redis_client_user, user_id, prev_fid, conversation_id
+            r, user_id, prev_fid, conversation_id
         )
     if new_fid and new_fid != prev_fid:
         add_conversation_to_flowtask_folder(
-            app_state.redis_client_user, user_id, new_fid, conversation_id
+            r, user_id, new_fid, conversation_id
         )
 
     if prev_pid != new_pid or prev_fid != new_fid:
@@ -815,7 +830,7 @@ def _collect_origin_headers(request: Request) -> Dict[str, str]:
     if cid:
         out["X-Client-Instance-Id"] = cid
     for k, v in request.headers.items():
-        if isinstance(k, str) and k.lower().startswith("x-origin-"):
+        if k.lower().startswith("x-origin-"):
             sv = (v or "").strip()
             if sv:
                 out[k] = sv
@@ -839,7 +854,7 @@ async def list_flowtask_tasks(
     project_id: Optional[str] = Query(default=None),
     include_archived: Optional[str] = Query(default=None),
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, List[Dict[str, Any]]]:
     """拉取任务列表：仅支持按 project_id 拉取。可见性由上游 9999 过滤。"""
     pid = (project_id or "").strip()
     if not pid:
@@ -854,7 +869,7 @@ async def list_flowtask_tasks(
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
-    return {"tasks": tasks if isinstance(tasks, list) else []}
+    return {"tasks": tasks if isinstance(tasks, list) else []}  # pyright: ignore[reportUnnecessaryIsInstance] —— 声明类型是契约，上游 FlowTaskServer HTTP 响应未必真的是 list，运行时防御
 
 
 @router.get("/api/flowtask/task_subtree")
@@ -863,7 +878,7 @@ async def get_flowtask_task_subtree(
     task_id: Optional[str] = Query(default=None),
     include_archived: Optional[str] = Query(default=None),
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """给定项目内某任务，返回「该任务 + 其全部后代（沿 childrenId 向下）」的文本子树。
     复用 build_task_tree_lines（与 agent 的 show_task_tree_in_project 同一渲染），供前端
     flowtask_subtree 引用在插入时把 content_md 内嵌为 excerpt。"""
@@ -881,11 +896,11 @@ async def get_flowtask_task_subtree(
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
-    all_tasks = tasks if isinstance(tasks, list) else []
-    by_id: Dict[str, dict] = {
+    all_tasks = tasks if isinstance(tasks, list) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 声明类型是契约，上游 FlowTaskServer HTTP 响应未必真的是 list，运行时防御
+    by_id: Dict[str, Dict[str, Any]] = {
         str(t.get("id")): t
         for t in all_tasks
-        if isinstance(t, dict) and t.get("id") is not None
+        if isinstance(t, dict) and t.get("id") is not None  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，元素形状不受声明类型保证
     }
     root = by_id.get(tid)
     if not root:
@@ -914,7 +929,7 @@ async def get_flowtask_task_subtree(
 async def allocate_flowtask_task_ids(
     count: int = Query(default=1, ge=1, le=50),
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, List[str]]:
     """透传上游 GET /api/allocate_task_ids；只校验登录，不读项目。"""
     try:
         ids = await allocate_task_ids_from_flowtask(count=count)
@@ -927,15 +942,15 @@ async def allocate_flowtask_task_ids(
 async def add_flowtask_task(
     request: Request,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """新建任务：body 是上游 add_task 期望的 task dict（须含 project_id）。
     纯代理：不做归属校验、不改写 users/creator，原样转发给 9999。"""
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
 
     try:
@@ -949,15 +964,15 @@ async def add_flowtask_task(
 async def update_flowtask_task(
     request: Request,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """更新任务：body 是 update_tasks dict（须含 id）。
     纯代理：不做归属校验、不锁 project_id/creator/users，原样转发给 9999。"""
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
     tid = str(body.get("id") or "").strip()
     if not tid:
@@ -974,14 +989,14 @@ async def update_flowtask_task(
 async def delete_flowtask_task(
     request: Request,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """删除任务：body {"task_id": "..."}；纯代理转发给 9999。"""
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
     tid = str(body.get("task_id") or "").strip()
     if not tid:
@@ -998,15 +1013,15 @@ async def delete_flowtask_task(
 async def move_flowtask_task(
     request: Request,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """跨项目移动子树：body {"task_id","target_project_id","global_position"?}；
     纯代理转发给 9999。"""
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— request.json() 对不可信 HTTP 请求体的真实运行时防御，静态声明类型不保证
         raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
     tid = str(body.get("task_id") or "").strip()
     tpid = str(body.get("target_project_id") or "").strip()
@@ -1017,6 +1032,7 @@ async def move_flowtask_task(
     gp = body.get("global_position")
     if gp is not None and not isinstance(gp, dict):
         raise HTTPException(status_code=400, detail="global_position 必须为对象")
+    gp = cast(Optional[Dict[str, Any]], gp)
 
     try:
         result = await move_task_to_project_in_flowtask(
@@ -1028,12 +1044,12 @@ async def move_flowtask_task(
 
 
 @router.websocket("/api/flowtask/ws/project/{project_id}")
-async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str):
+async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str) -> None:
     """把浏览器 WebSocket 双向转发到 FlowTaskServer 的 /api/ws/project/{pid}。
     照抄 flowdoc_proxy_websocket 结构：query 取 access_token → 解析 user_id（仅认证）→ connect 上游。
     项目可见性由上游 9999 负责，Flops 不做 owner 校验。"""
     query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
-    qs_pairs = []
+    qs_pairs: List[Tuple[str, str]] = []
     token: Optional[str] = None
     for part in query_string.split("&"):
         if not part:
@@ -1050,7 +1066,7 @@ async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str):
     user_id: Optional[str] = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             user_id = None
     if not user_id:

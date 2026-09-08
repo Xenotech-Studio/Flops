@@ -16,6 +16,7 @@ import base64
 import io
 import logging
 from functools import lru_cache
+from typing import Any, Dict
 
 import httpx
 from PIL import Image, ImageOps
@@ -33,7 +34,7 @@ def _has_alpha(img: "Image.Image") -> bool:
     """截图/图表常带透明通道，保 PNG 无损；否则走 JPEG 有损省体积。"""
     if img.mode in ("RGBA", "LA"):
         return True
-    if img.mode == "P" and "transparency" in img.info:
+    if img.mode == "P" and "transparency" in img.info:  # pyright: ignore[reportUnknownMemberType]
         return True
     return False
 
@@ -92,11 +93,13 @@ def image_url_to_base64_data_uri(
         raise ValueError(f"image too large to fetch: {len(data)} bytes")
 
     img = Image.open(io.BytesIO(data))
-    # EXIF 方向归一，避免手机竖拍图被横过来喂给模型。
+    # EXIF 方向归一，避免手机竖拍图被横过来喂给模型。exif_transpose 仅在 in_place=True 时
+    # 才返回 None（此处未传，恒返回新 Image）。
     img = ImageOps.exif_transpose(img)
+    assert img is not None
     # thumbnail 天然 only-shrink：小图 no-op，大图等比缩到框内。
     if max_long_edge and (img.width > max_long_edge or img.height > max_long_edge):
-        img.thumbnail((max_long_edge, max_long_edge), Image.LANCZOS)
+        img.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
 
     uri, nbytes = _encode_data_uri(img, jpeg_quality)
     if nbytes > _MAX_ENCODED_BYTES:
@@ -111,7 +114,7 @@ def image_url_to_base64_data_uri(
 
 def downscale_image_bytes(
     data: bytes, *, max_long_edge: int = 1568, jpeg_quality: int = 85
-) -> dict:
+) -> Dict[str, Any]:
     """原始图片字节 → 适合送视觉通道的字节。与 image_url_to_base64_data_uri 同口径。
 
     - EXIF 方向归一（手机竖拍图不被横过来喂模型）；
@@ -123,9 +126,10 @@ def downscale_image_bytes(
     """
     img = Image.open(io.BytesIO(data))
     img = ImageOps.exif_transpose(img)
+    assert img is not None
     ow, oh = img.width, img.height
     if max_long_edge and (ow > max_long_edge or oh > max_long_edge):
-        img.thumbnail((max_long_edge, max_long_edge), Image.LANCZOS)
+        img.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
 
     raw, mime = _encode_image(img, jpeg_quality)
     if len(raw) > _MAX_ENCODED_BYTES:

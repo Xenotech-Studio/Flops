@@ -53,7 +53,7 @@ def encrypt_agent_record_for_storage(rec: Dict[str, Any], k_agent: bytes) -> Dic
     幂等：已经是加密形态的字段（密文在、明文不在）保持原样。
     缺字段（如新建 agent 没 memory_days）正常跳过。
     """
-    if not isinstance(rec, dict):
+    if not isinstance(rec, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return rec
     out = dict(rec)
     for plain_key, ct_key in _ENCRYPTED_FIELDS:
@@ -68,7 +68,7 @@ def encrypt_agent_record_for_storage(rec: Dict[str, Any], k_agent: bytes) -> Dic
 
 def decrypt_agent_record_for_use(rec: Dict[str, Any], k_agent: bytes) -> Dict[str, Any]:
     """ciphertext 字段解出明文写回原字段名。单字段失败 sentinel，不牵连其他。"""
-    if not isinstance(rec, dict):
+    if not isinstance(rec, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return rec
     out = dict(rec)
     for plain_key, ct_key in _ENCRYPTED_FIELDS:

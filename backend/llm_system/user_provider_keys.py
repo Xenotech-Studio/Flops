@@ -14,7 +14,7 @@ provider 为路由首段（``openrouter`` / ``minimax`` / ``dashscope`` / ``deep
 from __future__ import annotations
 
 import json
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Set, cast
 
 import app_state
 
@@ -43,10 +43,11 @@ def _load_raw(user_id: str) -> Dict[str, str]:
         return {}
     if not isinstance(data, dict):
         return {}
+    data = cast(Dict[str, Any], data)
     # 仅保留 str→非空 str
     out: Dict[str, str] = {}
     for k, v in data.items():
-        if isinstance(k, str) and isinstance(v, str) and v.strip():
+        if isinstance(v, str) and v.strip():
             out[k.strip()] = v
     return out
 
@@ -109,7 +110,7 @@ def get_provider_key_status(user_id: str) -> Dict[str, Dict[str, object]]:
     return out
 
 
-def get_configured_providers(user_id: str) -> set:
+def get_configured_providers(user_id: str) -> Set[str]:
     """该用户已配置 key 的供应商集合（路由首段）。"""
     return set(_load_raw(user_id).keys())
 

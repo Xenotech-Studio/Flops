@@ -31,9 +31,12 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import litellm
+
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
 
 from llm_system.auxiliary_model import (
     temperature_kwargs,
@@ -428,7 +431,7 @@ def model_max_input_tokens_for(model_id: Optional[str]) -> int:
             info = litellm.get_model_info(cand)
         except Exception:
             continue
-        if not isinstance(info, dict):
+        if not isinstance(info, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— litellm 外部库返回值，静态 ModelInfo 类型非运行时保证
             continue
         v = info.get("max_input_tokens") or info.get("max_tokens")
         if isinstance(v, (int, float)) and v > 0:
@@ -451,10 +454,10 @@ def _summary_injection_tokens(summary_text: str) -> int:
 
 
 def _latest_user_regime_b_override(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     tail_start: int,
     end: int,
-    format_metadata: Callable[[dict], str],
+    format_metadata: Callable[[Dict[str, Any]], str],
     *,
     tool_tiers: Optional[Dict[int, str]] = None,
     inj_chars: int = 0,
@@ -472,7 +475,7 @@ def _latest_user_regime_b_override(
     latest: Optional[int] = None
     for i in range(hi - 1, lo - 1, -1):
         m = messages[i]
-        if isinstance(m, dict) and m.get("role") == "user":
+        if isinstance(m, dict) and m.get("role") == "user":  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             latest = i
             break
     if latest is None:
@@ -482,7 +485,7 @@ def _latest_user_regime_b_override(
         if i == latest:
             continue
         m = messages[i]
-        if isinstance(m, dict):
+        if isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             tier = tool_tiers.get(i) if tool_tiers else None
             others_c += _projection_char_weight(m, format_metadata, tier=tier, unit="char")
     budget = (
@@ -496,11 +499,11 @@ def _latest_user_regime_b_override(
 
 
 def combined_projection_decision_tokens(
-    conversation: dict,
+    conversation: Dict[str, Any],
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
     *,
-    format_metadata: Optional[Callable[[dict], str]] = None,
+    format_metadata: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> int:
     """
     压缩判定口径的 token 合计：摘要注入 + verbatim 尾（默认不含固定系统开销，
@@ -511,7 +514,9 @@ def combined_projection_decision_tokens(
     fmt = format_metadata or _default_format_metadata
     overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
     msgs_raw = conversation.get("messages")
-    msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
+    msgs: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    )
     if not msgs:
         return overhead
 
@@ -545,7 +550,7 @@ def combined_projection_decision_tokens(
     tail_c = 0
     for i in range(tail_start, L):
         m = msgs[i]
-        if not isinstance(m, dict):
+        if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
         umc = latest_max if (latest_idx is not None and i == latest_idx) else None
         tail_c += _projection_char_weight(
@@ -557,7 +562,7 @@ def combined_projection_decision_tokens(
 def refresh_compaction_state_from_redis(
     redis_client: Any,
     redis_key: str,
-    conversation: dict,
+    conversation: Dict[str, Any],
 ) -> bool:
     """
     仅从 Redis 刷新 context_summaries / active_context_summary_id 到内存 conversation；
@@ -572,7 +577,7 @@ def refresh_compaction_state_from_redis(
 
 
 def build_context_projection_l1_for_api(
-    conversation: dict,
+    conversation: Dict[str, Any],
     *,
     primary_system_l1_chars: Optional[int] = None,
     tools_schema_l1_chars: Optional[int] = None,
@@ -591,7 +596,9 @@ def build_context_projection_l1_for_api(
     传 None 表示该项未能估算，按 0 计且不写对应 char 字段（token 字段恒写 0）。
     """
     msgs_raw = conversation.get("messages")
-    msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
+    msgs: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    )
     fmt = _default_format_metadata
     bounds = context_compress_verbatim_bounds()
     enabled = context_compress_enabled()
@@ -620,7 +627,7 @@ def build_context_projection_l1_for_api(
         tot = 0
         for i in range(tail_start, len(msgs)):
             m = msgs[i]
-            if not isinstance(m, dict):
+            if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
                 continue
             umc = _lmax if (_lidx is not None and i == _lidx) else None
             tot += _projection_char_weight(
@@ -706,7 +713,7 @@ def tool_soft_trim_tail_chars() -> int:
     return max(0, _cfg_int("FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS", 1500))
 
 
-def tool_soft_trim_exempt_names() -> set:
+def tool_soft_trim_exempt_names() -> Set[str]:
     """豁免集合里的 tool 结果**不做**软裁剪——典型 doc_read：其全文是 agent 后续 doc_edit_as_md
     拼 old_string / prefix / suffix 的唯一可信源；中间被省略后 agent 只能凭头尾「脑补」中段，
     给出的 old_string 跟实际文档对不上，整条编辑链路断在 server 端 not-found。
@@ -835,13 +842,14 @@ def _trim_user_content(content: Any, max_chars: int) -> Any:
     if isinstance(content, str):
         return _middle_omit_trim(content, max_chars)
     if isinstance(content, list):
+        content = cast(List[Any], content)
         out: List[Any] = []
         for b in content:
-            if (
-                isinstance(b, dict)
-                and b.get("type") == "text"
-                and isinstance(b.get("text"), str)
-            ):
+            if not isinstance(b, dict):
+                out.append(b)
+                continue
+            b = cast(Dict[str, Any], b)
+            if b.get("type") == "text" and isinstance(b.get("text"), str):
                 out.append({**b, "text": _middle_omit_trim(b["text"], max_chars)})
             else:
                 out.append(b)
@@ -856,14 +864,20 @@ def _trim_tool_calls_args(tool_calls: Any, max_chars: int) -> Any:
         return tool_calls
     if not isinstance(tool_calls, list):
         return tool_calls
+    tool_calls = cast(List[Any], tool_calls)
     changed = False
     out: List[Any] = []
     for tc in tool_calls:
         if not isinstance(tc, dict):
             out.append(tc)
             continue
+        tc = cast(Dict[str, Any], tc)
         fn = tc.get("function")
-        args = fn.get("arguments") if isinstance(fn, dict) else None
+        if not isinstance(fn, dict):
+            out.append(tc)
+            continue
+        fn = cast(Dict[str, Any], fn)
+        args = fn.get("arguments")
         if isinstance(args, str) and len(args) > max_chars:
             new_fn = {**fn, "arguments": _middle_omit_trim(args, max_chars)}
             out.append({**tc, "function": new_fn})
@@ -932,7 +946,7 @@ def toolcall_args_soft_trim_max_chars() -> int:
     return max(0, _cfg_int("FLOPS_TOOLCALL_ARGS_SOFT_TRIM_MAX_CHARS", 4_000))
 
 
-def _compute_tool_tiers(messages: List[dict]) -> Dict[int, str]:
+def _compute_tool_tiers(messages: List[Dict[str, Any]]) -> Dict[int, str]:
     """
     全局给每条 role=tool 消息定档（full/std/stub），key=msg_idx；非 tool 不入表。
     从尾部往前数 tool 结果条数 seen：seen<full_n → full；seen≥stub_after → stub；其余 std。
@@ -946,7 +960,7 @@ def _compute_tool_tiers(messages: List[dict]) -> Dict[int, str]:
     seen = 0
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
-        if not isinstance(m, dict) or m.get("role") != "tool":
+        if not isinstance(m, dict) or m.get("role") != "tool":  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
         if seen < full_n:
             tiers[i] = "full"
@@ -981,10 +995,11 @@ def _tool_text_for_tier(
 def _is_image_block(b: Any) -> bool:
     if not isinstance(b, dict):
         return False
+    b = cast(Dict[str, Any], b)
     return b.get("type") in ("image", "image_url") or "image_url" in b
 
 
-def _apply_image_recency_policy(llm_msgs: List[dict], keep: int) -> List[dict]:
+def _apply_image_recency_policy(llm_msgs: List[Dict[str, Any]], keep: int) -> List[Dict[str, Any]]:
     """
     只保留 llm_msgs 里最近 keep 张图为活图，更早的 image 块替换成文本占位。
     keep<0 关闭；图片总数 ≤ keep 时原样返回。仅作用于 list 形态的 content。
@@ -995,18 +1010,20 @@ def _apply_image_recency_policy(llm_msgs: List[dict], keep: int) -> List[dict]:
     for mi, m in enumerate(llm_msgs):
         c = m.get("content")
         if isinstance(c, list):
+            c = cast(List[Any], c)
             for bj, b in enumerate(c):
                 if _is_image_block(b):
                     positions.append((mi, bj))
     if len(positions) <= keep:
         return llm_msgs
     drop = set(positions[: len(positions) - keep] if keep > 0 else positions)
-    out: List[dict] = []
+    out: List[Dict[str, Any]] = []
     for mi, m in enumerate(llm_msgs):
         c = m.get("content")
         if not isinstance(c, list):
             out.append(m)
             continue
+        c = cast(List[Any], c)
         touched = False
         new_c: List[Any] = []
         for bj, b in enumerate(c):
@@ -1087,10 +1104,12 @@ def _content_text_and_image_count(content: Any) -> Tuple[str, int]:
     if isinstance(content, str):
         return content, 0
     if isinstance(content, list):
+        content = cast(List[Any], content)
         parts: List[str] = []
         imgs = 0
         for b in content:
             if isinstance(b, dict):
+                b = cast(Dict[str, Any], b)
                 if _is_image_block(b):
                     imgs += 1
                 else:
@@ -1250,9 +1269,13 @@ def _text_from_content(content: Any, max_chars: int = 8000) -> str:
     if isinstance(content, str):
         s = content
     elif isinstance(content, list):
+        content = cast(List[Any], content)
         parts: List[str] = []
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
+            if not isinstance(block, dict):
+                continue
+            block = cast(Dict[str, Any], block)
+            if block.get("type") == "text":
                 t = block.get("text")
                 if isinstance(t, str):
                     parts.append(t)
@@ -1267,19 +1290,20 @@ def _text_from_content(content: Any, max_chars: int = 8000) -> str:
 _METADATA_LINE_PREFIX = "Message metadata (not user speech): "
 
 
-def _assistant_projection_char_weight(m: dict, *, unit: str = "char") -> int:
+def _assistant_projection_char_weight(m: Dict[str, Any], *, unit: str = "char") -> int:
     """与 expand 一致：正文 + tool_calls 的 arguments（未再截断）。unit 决定字符/ token 口径。"""
     text, imgs = _content_text_and_image_count(m.get("content"))
     w = _weigh_text(text, unit) + _image_weight(imgs, unit)
     tcs = m.get("tool_calls")
     if not isinstance(tcs, list):
         return w
+    tcs = cast(List[Any], tcs)
     for tc in tcs:
         if not isinstance(tc, dict):
             continue
-        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-        if not isinstance(fn, dict):
-            continue
+        tc = cast(Dict[str, Any], tc)
+        fn_raw = tc.get("function")
+        fn: Dict[str, Any] = cast(Dict[str, Any], fn_raw) if isinstance(fn_raw, dict) else {}
         args = fn.get("arguments")
         if isinstance(args, str):
             arg_s = args
@@ -1296,10 +1320,10 @@ def _assistant_projection_char_weight(m: dict, *, unit: str = "char") -> int:
 
 
 def _verbatim_slice_char_count(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     start: int,
     end: int,
-    format_metadata: Callable[[dict], str],
+    format_metadata: Callable[[Dict[str, Any]], str],
     *,
     tool_tiers: Optional[Dict[int, str]] = None,
     unit: str = "char",
@@ -1311,14 +1335,14 @@ def _verbatim_slice_char_count(
     total = 0
     for i in range(max(0, start), min(end, len(messages))):
         m = messages[i]
-        if isinstance(m, dict):
+        if isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             total += _projection_char_weight(m, format_metadata, tier=tool_tiers.get(i), unit=unit)
     return total
 
 
 def _suffix_l1_totals(
-    messages: List[dict],
-    format_metadata: Callable[[dict], str],
+    messages: List[Dict[str, Any]],
+    format_metadata: Callable[[Dict[str, Any]], str],
     *,
     tool_tiers: Optional[Dict[int, str]] = None,
     unit: str = "char",
@@ -1332,7 +1356,7 @@ def _suffix_l1_totals(
         m = messages[i]
         w = (
             _projection_char_weight(m, format_metadata, tier=tool_tiers.get(i), unit=unit)
-            if isinstance(m, dict)
+            if isinstance(m, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             else 0
         )
         suffix[i] = suffix[i + 1] + w
@@ -1340,9 +1364,9 @@ def _suffix_l1_totals(
 
 
 def _tail_verbatim_constraints_met(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     tail_start: int,
-    format_metadata: Callable[[dict], str],
+    format_metadata: Callable[[Dict[str, Any]], str],
     *,
     suffix: Optional[List[int]] = None,
     tool_tiers: Optional[Dict[int, str]] = None,
@@ -1381,15 +1405,17 @@ def _tail_verbatim_constraints_met(
     return True
 
 
-def _prune_context_summaries_above_exclusive_end(conversation: dict, cap_exclusive_end: int) -> bool:
+def _prune_context_summaries_above_exclusive_end(conversation: Dict[str, Any], cap_exclusive_end: int) -> bool:
     """删除 covers_exclusive_end > cap 的归档（覆盖范围更激进的旧摘要）。返回是否改动了列表。"""
-    summaries = conversation.get("context_summaries")
-    if not isinstance(summaries, list):
+    summaries_raw = conversation.get("context_summaries")
+    if not isinstance(summaries_raw, list):
         return False
-    kept: List[dict] = []
+    summaries = cast(List[Any], summaries_raw)
+    kept: List[Dict[str, Any]] = []
     for s in summaries:
         if not isinstance(s, dict):
             continue
+        s = cast(Dict[str, Any], s)
         ex = s.get("covers_exclusive_end")
         if isinstance(ex, int) and ex > cap_exclusive_end:
             continue
@@ -1407,8 +1433,8 @@ def _prune_context_summaries_above_exclusive_end(conversation: dict, cap_exclusi
 
 
 def _projection_char_weight(
-    msg: dict,
-    format_metadata: Callable[[dict], str],
+    msg: Dict[str, Any],
+    format_metadata: Callable[[Dict[str, Any]], str],
     *,
     tier: Optional[str] = None,
     unit: str = "char",
@@ -1422,7 +1448,7 @@ def _projection_char_weight(
     user_max_chars：user 文本软裁预算。None → 用 regime A 默认（user_msg_soft_trim_max_chars）；
     显式传入用于 regime B（最新一条 user 按剩余预算）。与 builder 的 _trim_user_content 同口径。
     """
-    if not isinstance(msg, dict):
+    if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
         return 0
     role = msg.get("role") or ""
     if role == "user":
@@ -1438,6 +1464,7 @@ def _projection_char_weight(
         w = _weigh_text(text, unit) + _image_weight(imgs, unit)
         meta = msg.get("metadata")
         if isinstance(meta, dict):
+            meta = cast(Dict[str, Any], meta)
             ms = format_metadata(meta).strip()
             if ms:
                 w += _weigh_text(_METADATA_LINE_PREFIX + ms, unit)
@@ -1451,7 +1478,7 @@ def _projection_char_weight(
 
 
 def serialize_messages_for_summary(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     start: int,
     end: int,
 ) -> str:
@@ -1459,7 +1486,7 @@ def serialize_messages_for_summary(
     lines: List[str] = []
     for i in range(max(0, start), min(end, len(messages))):
         m = messages[i]
-        if not isinstance(m, dict):
+        if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
         role = m.get("role") or ""
         if role == "user":
@@ -1470,12 +1497,15 @@ def serialize_messages_for_summary(
             if body:
                 lines.append(f"[Assistant]: {body}")
             if isinstance(tcs, list) and tcs:
+                tcs = cast(List[Any], tcs)
                 for tc in tcs[:20]:
                     if not isinstance(tc, dict):
                         continue
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                    name = (fn.get("name") or "") if isinstance(fn, dict) else ""
-                    args = (fn.get("arguments") or "") if isinstance(fn, dict) else ""
+                    tc = cast(Dict[str, Any], tc)
+                    fn_raw = tc.get("function")
+                    fn: Dict[str, Any] = cast(Dict[str, Any], fn_raw) if isinstance(fn_raw, dict) else {}
+                    name = fn.get("name") or ""
+                    args = fn.get("arguments") or ""
                     arg_s = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
                     if len(arg_s) > 1200:
                         arg_s = arg_s[:1200] + "..."
@@ -1489,7 +1519,7 @@ def serialize_messages_for_summary(
     return "\n\n".join(lines)
 
 
-def _build_from_scratch_transcript(messages: List[dict], new_until: int) -> str:
+def _build_from_scratch_transcript(messages: List[Dict[str, Any]], new_until: int) -> str:
     """
     构造从 messages[0:new_until) 的完整 transcript，作为 _FROM_SCRATCH_PROMPT 的输入。
     若超过 max_transcript_chars_for_summary()，从最早一端做硬截断（保留最近端 + 前置截断
@@ -1528,31 +1558,23 @@ def _build_from_scratch_transcript(messages: List[dict], new_until: int) -> str:
     return body
 
 
-def _get_active_summary(conversation: dict) -> Optional[dict]:
+def _get_active_summary(conversation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     aid = conversation.get("active_context_summary_id")
     if not aid or not isinstance(aid, str):
         return None
-    for s in conversation.get("context_summaries") or []:
-        if isinstance(s, dict) and s.get("id") == aid:
+    summaries_raw: Any = conversation.get("context_summaries") or []
+    summaries: List[Any] = cast(List[Any], summaries_raw) if isinstance(summaries_raw, list) else []
+    for s in summaries:
+        if not isinstance(s, dict):
+            continue
+        s = cast(Dict[str, Any], s)
+        if s.get("id") == aid:
             return s
     return None
 
 
-def _summary_injection_char_len_for_active(messages: List[dict], active: Optional[dict]) -> int:
-    """当前 active 摘要注入长度（TAG+正文）；无效或无 active 时为 0。"""
-    if not active:
-        return 0
-    e = active.get("covers_exclusive_end")
-    summary_text = (active.get("summary_text") or "").strip()
-    if not isinstance(e, int) or e < 0 or not summary_text:
-        return 0
-    if e > len(messages):
-        return 0
-    return len(SUMMARY_SYSTEM_TAG) + len(summary_text)
-
-
 def _try_rehome_context_summary_from_archive(
-    conversation: dict,
+    conversation: Dict[str, Any],
     msg_len: int,
     *,
     primary_system_l1_chars: int = 0,
@@ -1566,11 +1588,14 @@ def _try_rehome_context_summary_from_archive(
     """
     if msg_len <= 0:
         return False
-    summaries = conversation.get("context_summaries") or []
-    if not isinstance(summaries, list):
+    summaries_raw: Any = conversation.get("context_summaries") or []
+    if not isinstance(summaries_raw, list):
         return False
+    summaries = cast(List[Any], summaries_raw)
     msgs_raw = conversation.get("messages")
-    msgs: List[dict] = msgs_raw if isinstance(msgs_raw, list) else []
+    msgs: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    )
     fmt = _default_format_metadata
     lo_c, hi_c = verbatim_bounds_tok(model_id)
     overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
@@ -1583,10 +1608,11 @@ def _try_rehome_context_summary_from_archive(
     for s in summaries:
         if not isinstance(s, dict):
             continue
+        s = cast(Dict[str, Any], s)
         e = s.get("covers_exclusive_end")
         if not isinstance(e, int) or e < 0 or e > msg_len or e == msg_len:
             continue
-        st = (s.get("summary_text") or "").strip()
+        st: str = (s.get("summary_text") or "").strip()
         if len(st) < 40:
             continue
         sid = s.get("id")
@@ -1626,7 +1652,7 @@ def _try_rehome_context_summary_from_archive(
 
 
 def repair_stale_context_summary(
-    conversation: dict,
+    conversation: Dict[str, Any],
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
     *,
@@ -1641,9 +1667,10 @@ def repair_stale_context_summary(
     summaries = conversation.get("context_summaries")
     if not isinstance(summaries, list):
         conversation["context_summaries"] = []
-    msgs = conversation.get("messages") or []
-    if not isinstance(msgs, list):
-        msgs = []
+    msgs_raw: Any = conversation.get("messages") or []
+    msgs: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    )
     L = len(msgs)
     fmt = _default_format_metadata
     lo_c, hi_c = verbatim_bounds_tok(model_id)
@@ -1676,6 +1703,7 @@ def repair_stale_context_summary(
         or end_exc == L
     )
     if not stale_len:
+        end_exc = cast(int, end_exc)
         inj = _summary_injection_tokens((active.get("summary_text") or "").strip())
         tail_start = _adjust_tail_start_for_tool_protocol(msgs, end_exc)
         tail_c = _verbatim_slice_char_count(msgs, tail_start, L, fmt, unit="token")
@@ -1757,35 +1785,46 @@ def _call_summary_llm(
 
     # 压缩在主对话 proxy context 之前跑：按模型 scoped 设/还原 proxy env
     with llm_proxy_env_for_model(mid):
-        resp = litellm.completion(
-            model=litellm_model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You compress conversation transcripts into faithful, language-preserving "
-                        "structured notes. Output only the requested sections. NEVER switch the output "
-                        "language away from the transcript's primary language (in particular, do not "
-                        "translate Chinese conversations into English summaries)."
-                    ),
-                },
-                {"role": "user", "content": user_prompt},
-            ],
-            **temperature_kwargs(litellm_model, 0.2),
-            max_tokens=max_output_tokens(),
-            **kwargs,
+        resp = cast(
+            "ModelResponse",
+            litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                model=litellm_model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You compress conversation transcripts into faithful, language-preserving "
+                            "structured notes. Output only the requested sections. NEVER switch the output "
+                            "language away from the transcript's primary language (in particular, do not "
+                            "translate Chinese conversations into English summaries)."
+                        ),
+                    },
+                    {"role": "user", "content": user_prompt},
+                ],
+                **temperature_kwargs(litellm_model, 0.2),
+                max_tokens=max_output_tokens(),
+                **kwargs,
+            ),
         )
-    choice = resp.choices[0].message
+    # 未传 stream=True，choices[0] 运行时恒为 Choices（非 StreamingChoices）；
+    # ModelResponse.choices 的类型标注是 List[Union[Choices, StreamingChoices]]
+    choice = cast("Choices", resp.choices[0]).message
     text = getattr(choice, "content", None) or ""
     if isinstance(text, list):
-        text = "".join(
-            b.get("text", "") if isinstance(b, dict) else str(b) for b in text
-        )
+        text = cast(List[Any], text)
+        parts: List[str] = []
+        for b in text:
+            if isinstance(b, dict):
+                b = cast(Dict[str, Any], b)
+                parts.append(b.get("text", ""))
+            else:
+                parts.append(str(b))
+        text = "".join(parts)
     return (text or "").strip()
 
 
 def _plan_new_compaction(
-    conversation: dict,
+    conversation: Dict[str, Any],
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
     *,
@@ -1810,8 +1849,11 @@ def _plan_new_compaction(
     """
     if not context_compress_enabled():
         return None
-    msgs = conversation.get("messages")
-    if not isinstance(msgs, list) or len(msgs) < 2:
+    msgs_raw = conversation.get("messages")
+    if not isinstance(msgs_raw, list):
+        return None
+    msgs: List[Dict[str, Any]] = cast(List[Dict[str, Any]], msgs_raw)
+    if len(msgs) < 2:
         return None
 
     fmt = _default_format_metadata
@@ -1879,7 +1921,7 @@ async def await_context_compaction_if_past_hard_limit(
     conversation_id: str,
     redis_client: Any,
     redis_key: str,
-    meta: dict,
+    meta: Dict[str, Any],
     main_model_id: str,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
@@ -1988,7 +2030,7 @@ def schedule_async_compaction_if_idle(
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
     request_id: str = "",
-    conversation_hint: Optional[dict] = None,
+    conversation_hint: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     若未启用、当前不需要压缩或已有进行中的任务，则不派发；否则在 event loop 中起后台 task。
@@ -2155,7 +2197,10 @@ def _run_compaction_worker_sync(
     if plan is None:
         return "skip:not_needed"
 
-    msgs = conv.get("messages") or []
+    msgs_raw: Any = conv.get("messages") or []
+    msgs: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    )
     transcript = _build_from_scratch_transcript(msgs, plan["new_until"])
     if len(transcript.strip()) < 200:
         return "skip:short_transcript"
@@ -2224,7 +2269,7 @@ def _run_compaction_worker_sync(
 
 
 def maybe_compress_and_update_conversation(
-    conversation: dict,
+    conversation: Dict[str, Any],
     *,
     main_model_id: str,
     redis_client: Any,
@@ -2232,7 +2277,7 @@ def maybe_compress_and_update_conversation(
     request_id: str = "",
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
-) -> Tuple[dict, bool]:
+) -> Tuple[Dict[str, Any], bool]:
     """
     [DEPRECATED-同步入口，保留供旧调用方使用]
     新代码请用 schedule_async_compaction_if_idle，避免在请求路径上阻塞 agent 循环。
@@ -2253,7 +2298,10 @@ def maybe_compress_and_update_conversation(
     plan = _plan_new_compaction(conversation, prim, tools, model_id=main_model_id)
     if plan is None:
         return conversation, False
-    msgs = conversation.get("messages") or []
+    msgs_raw: Any = conversation.get("messages") or []
+    msgs: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    )
 
     transcript = _build_from_scratch_transcript(msgs, plan["new_until"])
     if len(transcript.strip()) < 200:
@@ -2290,10 +2338,11 @@ def maybe_compress_and_update_conversation(
         )
         return conversation, False
 
-    summaries = conversation.get("context_summaries")
-    if not isinstance(summaries, list):
-        summaries = []
-        conversation["context_summaries"] = summaries
+    summaries_raw = conversation.get("context_summaries")
+    summaries: List[Dict[str, Any]] = (
+        cast(List[Dict[str, Any]], summaries_raw) if isinstance(summaries_raw, list) else []
+    )
+    conversation["context_summaries"] = summaries
 
     new_id = f"cs-{uuid.uuid4().hex[:12]}"
     old_active_id = conversation.get("active_context_summary_id")
@@ -2336,7 +2385,7 @@ def maybe_compress_and_update_conversation(
     return conversation, True
 
 
-def _default_format_metadata(meta: dict) -> str:
+def _default_format_metadata(meta: Dict[str, Any]) -> str:
     parts: List[str] = []
     if meta.get("timestamp"):
         parts.append(f"sent_at={meta['timestamp']}")
@@ -2349,7 +2398,7 @@ def _default_format_metadata(meta: dict) -> str:
     return "; ".join(parts) if parts else ""
 
 
-def _adjust_tail_start_for_tool_protocol(messages: List[dict], start_idx: int) -> int:
+def _adjust_tail_start_for_tool_protocol(messages: List[Dict[str, Any]], start_idx: int) -> int:
     """
     压缩切分点落在「工具轮」中间时，尾部会从 role=tool 开始；OpenAI/Dashscope 等要求 tool
     必须紧跟在带 tool_calls 的 assistant 之后。若检测到以 tool 开头，则向前对齐到该轮 assistant，
@@ -2385,10 +2434,10 @@ def _adjust_tail_start_for_tool_protocol(messages: List[dict], start_idx: int) -
 
 
 def _compute_ideal_covers_exclusive_end(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     min_c: int,
     max_c: int,
-    format_metadata: Callable[[dict], str],
+    format_metadata: Callable[[Dict[str, Any]], str],
     *,
     overhead: int = 0,
     model_id: Optional[str] = None,
@@ -2463,15 +2512,15 @@ def _compute_ideal_covers_exclusive_end(
 
 
 def expand_canonical_to_llm_messages(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     *,
     start_idx: int = 0,
     end_idx: Optional[int] = None,
-    format_metadata: Optional[Callable[[dict], str]] = None,
+    format_metadata: Optional[Callable[[Dict[str, Any]], str]] = None,
     tool_tiers: Optional[Dict[int, str]] = None,
     grade: bool = True,
     user_trim_overrides: Optional[Dict[int, int]] = None,
-) -> List[dict]:
+) -> List[Dict[str, Any]]:
     """与 server.py chat_stream 中逐条展开逻辑保持一致（user metadata -> 前置 system）。
     tool 结果按分级（full/std/stub）裁剪；user 文本 / tool_call 参数按读时软裁；最后对整段做
     图片读时策略（只留最近 K 张图）。tool_tiers 未传时惰性自算（与 counter 同口径）。
@@ -2499,26 +2548,34 @@ def expand_canonical_to_llm_messages(
     # 必须扫全 messages，不能只扫窗口——本轮的 tool 结果可能引用更早的 assistant tool_call。
     tc_id_to_name: Dict[str, str] = {}
     for _m in messages:
-        if not isinstance(_m, dict) or _m.get("role") != "assistant":
+        if not isinstance(_m, dict) or _m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
         _tcs = _m.get("tool_calls")
         if not isinstance(_tcs, list):
             continue
+        _tcs = cast(List[Any], _tcs)
         for _tc in _tcs:
             if not isinstance(_tc, dict):
                 continue
+            _tc = cast(Dict[str, Any], _tc)
             _tcid = _tc.get("id")
-            _fn = _tc.get("function") if isinstance(_tc.get("function"), dict) else {}
-            _name = _fn.get("name") if isinstance(_fn, dict) else None
+            _fn_raw = _tc.get("function")
+            _fn: Dict[str, Any] = cast(Dict[str, Any], _fn_raw) if isinstance(_fn_raw, dict) else {}
+            _name = _fn.get("name")
             if isinstance(_tcid, str) and isinstance(_name, str):
                 tc_id_to_name[_tcid] = _name
-    out: List[dict] = []
+    out: List[Dict[str, Any]] = []
     for idx in range(max(0, start_idx), end):
         msg = messages[idx]
-        if not isinstance(msg, dict):
+        if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
-        if msg.get("role") == "user" and "metadata" in msg and isinstance(msg["metadata"], dict):
-            meta_str = fmt(msg["metadata"])
+        if (
+            msg.get("role") == "user"
+            and "metadata" in msg
+            and isinstance((_meta_val := msg["metadata"]), dict)
+        ):
+            _meta_val = cast(Dict[str, Any], _meta_val)
+            meta_str = fmt(_meta_val)
             if meta_str:
                 out.append(
                     {
@@ -2560,7 +2617,7 @@ def expand_canonical_to_llm_messages(
 
 
 def _gather_recent_tool_results_for_reinject(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     covers_exclusive_end: int,
     *,
     k: int,
@@ -2575,17 +2632,19 @@ def _gather_recent_tool_results_for_reinject(
         return []
     upper = min(int(covers_exclusive_end), len(messages))
     # 建一次 tool_call_id -> (assistant_idx, tc dict) 索引
-    tc_lookup: Dict[str, Tuple[int, dict]] = {}
+    tc_lookup: Dict[str, Tuple[int, Dict[str, Any]]] = {}
     for i in range(upper):
         m = messages[i]
-        if not isinstance(m, dict) or m.get("role") != "assistant":
+        if not isinstance(m, dict) or m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
         tcs = m.get("tool_calls")
         if not isinstance(tcs, list):
             continue
+        tcs = cast(List[Any], tcs)
         for tc in tcs:
             if not isinstance(tc, dict):
                 continue
+            tc = cast(Dict[str, Any], tc)
             tcid = tc.get("id")
             if isinstance(tcid, str) and tcid:
                 tc_lookup[tcid] = (i, tc)
@@ -2594,7 +2653,7 @@ def _gather_recent_tool_results_for_reinject(
     used = 0
     for i in range(upper - 1, -1, -1):
         m = messages[i]
-        if not isinstance(m, dict) or m.get("role") != "tool":
+        if not isinstance(m, dict) or m.get("role") != "tool":  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
             continue
         text = tool_content_to_trimmed_str(m.get("content"))
         if len(text.strip()) < 200:
@@ -2603,9 +2662,10 @@ def _gather_recent_tool_results_for_reinject(
         tc_info = tc_lookup.get(tcid) if isinstance(tcid, str) else None
         if tc_info is not None:
             _, tc = tc_info
-            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-            name = (fn.get("name") or "?") if isinstance(fn, dict) else "?"
-            args_raw = (fn.get("arguments") or "") if isinstance(fn, dict) else ""
+            fn_raw = tc.get("function")
+            fn: Dict[str, Any] = cast(Dict[str, Any], fn_raw) if isinstance(fn_raw, dict) else {}
+            name = fn.get("name") or "?"
+            args_raw = fn.get("arguments") or ""
             if not isinstance(args_raw, str):
                 try:
                     args_raw = json.dumps(args_raw, ensure_ascii=False)
@@ -2641,14 +2701,14 @@ def _format_reinject_system_content(items: List[Tuple[int, str, str]]) -> Option
 
 
 def build_llm_messages_with_context_projection(
-    messages: List[dict],
-    conversation: dict,
+    messages: List[Dict[str, Any]],
+    conversation: Dict[str, Any],
     *,
-    format_metadata: Optional[Callable[[dict], str]] = None,
+    format_metadata: Optional[Callable[[Dict[str, Any]], str]] = None,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
     model_id: Optional[str] = None,
-) -> List[dict]:
+) -> List[Dict[str, Any]]:
     """
     根据 active 摘要构造发给 LLM 的 messages：1 条 system（摘要）+ 可选 1 条 system
     （重新注入最近 K 条已压缩区的 tool 结果）+ 尾部逐条展开。无 active 或无效时与全量展开等价。
@@ -2712,7 +2772,7 @@ def build_llm_messages_with_context_projection(
             tail_start, len(SUMMARY_SYSTEM_TAG + summary_text)
         ),
     )
-    prefix_msgs: List[dict] = [
+    prefix_msgs: List[Dict[str, Any]] = [
         {"role": "system", "content": SUMMARY_SYSTEM_TAG + summary_text},
     ]
 

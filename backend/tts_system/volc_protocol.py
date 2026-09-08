@@ -28,6 +28,10 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
+
+def _empty_dict() -> Dict[str, Any]:
+    return {}
+
 PROTOCOL_VERSION = 0b0001
 HEADER_SIZE_UNITS = 0b0001  # 1 × 4 字节
 
@@ -115,7 +119,7 @@ class ServerFrame:
     event: int = EVENT_NONE
     session_id: str = ""
     audio: bytes = b""
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: Dict[str, Any] = field(default_factory=_empty_dict)
     meta: str = ""
     error_code: Optional[int] = None
     error_message: str = ""

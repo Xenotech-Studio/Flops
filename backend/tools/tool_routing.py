@@ -8,7 +8,7 @@ executor-routed.  Split out of tool_defs.py.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from tools.tool_defs import (
     LOCAL_EXECUTOR_TOOLS_BY_DOMAIN,
@@ -57,7 +57,7 @@ SUBAGENT_TRACKS = frozenset({"sync", "notify", "none"})
 
 def _subagent_track(arguments: Any) -> str:
     if isinstance(arguments, dict):
-        return str(arguments.get("track") or "").strip().lower()
+        return str(cast(Dict[str, Any], arguments).get("track") or "").strip().lower()
     return ""
 
 
@@ -97,11 +97,11 @@ SUBAGENT_TOOL_NAMES = frozenset(
 
 def _subagent_agent_type(arguments: Any) -> str:
     if isinstance(arguments, dict):
-        return str(arguments.get("agent_type") or "").strip().lower()
+        return str(cast(Dict[str, Any], arguments).get("agent_type") or "").strip().lower()
     return ""
 
 
-def _subagent_required_caps(function_name: str, arguments: Any) -> List[str]:
+def _subagent_required_caps(function_name: str, arguments: Any) -> List[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py 引用
     """subagent_* 的能力门是动态的：按 arguments.agent_type 解析；其它工具仍走静态表。"""
     if function_name in SUBAGENT_TOOL_NAMES:
         spec = SUBAGENT_TYPES.get(_subagent_agent_type(arguments))
@@ -111,13 +111,13 @@ def _subagent_required_caps(function_name: str, arguments: Any) -> List[str]:
     return LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
 
 
-def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
+def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py 引用
     """把 subagent_*(executor 类型) 翻译成执行端真实工具名 + 参数。
 
     返回 (executor_tool_name, executor_args)；无法翻译（未知类型 / Phase 1b 未实现）返回 (None, {})。
     start/continue → run_*_agent；find → *_list_sessions；get/stop 暂未在执行端落地（Phase 1b）。
     """
-    a = args if isinstance(args, dict) else {}
+    a = args if isinstance(args, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— args 来自 LLM 工具调用参数，运行时类型不受静态声明保证
     spec = SUBAGENT_TYPES.get(_subagent_agent_type(a)) or {}
     passthrough = ("prompt", "cwd", "model", "timeout_seconds", "stream_idle_timeout_seconds", "device_id")
     # track 是服务端概念，执行端只认 background：notify/none → 异步 spawn（bg_task_registry 托管，
@@ -154,7 +154,7 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     return None, {}
 
 
-def _is_local_executor_routed_tool(function_name: str) -> bool:
+def _is_local_executor_routed_tool(function_name: str) -> bool:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py / tools/chat_toolset.py 引用
     return (
         bool(function_name and function_name.startswith("local_"))
         or function_name in SUBAGENT_TOOL_NAMES
@@ -166,7 +166,7 @@ def _is_local_executor_routed_tool(function_name: str) -> bool:
     )
 
 
-def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str]:
+def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py / tools/chat_toolset.py 引用
     for dom, tools in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         if function_name in tools:
             return dom
@@ -179,16 +179,12 @@ def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str
 RESOURCE_NODE_TOOL_NAMES = frozenset(RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.keys())
 
 
-def _is_resource_node_routed_tool(function_name: str) -> bool:
+def _is_resource_node_routed_tool(function_name: str) -> bool:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 tools/chat_toolset.py / tools/chat_dispatch.py 引用
     """是否为「经资源节点 INVOKE 执行」的工具（如微信）。与 _is_local_executor_routed_tool 互斥。"""
     return bool(function_name) and function_name in RESOURCE_NODE_TOOL_NAMES
 
 
-def _resource_node_required_caps(function_name: str) -> List[str]:
-    return RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
-
-
-def _required_domain_for_resource_node_tool(function_name: str) -> Optional[str]:
+def _required_domain_for_resource_node_tool(function_name: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 tools/chat_toolset.py 引用
     for dom, tools in RESOURCE_NODE_TOOLS_BY_DOMAIN.items():
         if function_name in tools:
             return dom

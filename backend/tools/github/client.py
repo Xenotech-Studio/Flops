@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 from urllib.parse import quote
 
 import httpx
@@ -31,7 +31,7 @@ _ASSET_MAX_BYTES = 300 * 1024 * 1024  # release 资产上限 300MB，防 OOM（�
 def _proxy() -> Optional[str]:
     """GitHub API 出站代理：默认直连；config.GITHUB_API_PROXY 显式覆盖。"""
     try:
-        import config as _config
+        import config as _config  # type: ignore
 
         raw = getattr(_config, "GITHUB_API_PROXY", None)
     except Exception:
@@ -74,7 +74,7 @@ async def github_request(
 
     ``path`` 以 ``/`` 开头的相对路径（如 ``/repos/{owner}/{repo}``）或完整 URL。
     """
-    if not isinstance(token, RedactedToken) or not token:
+    if not isinstance(token, RedactedToken) or not token:  # pyright: ignore[reportUnnecessaryIsInstance]  —— 边界防御：调用方可能在运行时传入非 RedactedToken 值
         return {"ok": False, "status": 0, "error": "未配置 GitHub token"}
     url = path if path.startswith("http") else f"{GITHUB_API_BASE}{path}"
     try:
@@ -105,14 +105,15 @@ async def github_request(
         return {"ok": False, "status": 404, "error": "目标不存在或 token 无权访问（404）。"}
 
     try:
-        data = resp.json() if resp.content else None
+        data: Any = resp.json() if resp.content else None
     except ValueError:
         data = None
 
     if resp.status_code >= 400:
         msg = ""
         if isinstance(data, dict):
-            msg = str(data.get("message") or "")
+            data_dict = cast(Dict[str, Any], data)
+            msg = str(data_dict.get("message") or "")
         return {
             "ok": False,
             "status": resp.status_code,
@@ -127,7 +128,7 @@ async def verify_token(token: RedactedToken) -> Dict[str, Any]:
     scopes 从响应头 ``X-OAuth-Scopes`` 读（classic PAT 有；fine-grained PAT 该头为空，
     属正常）。用于设置页配置校验与 status 回填。
     """
-    if not isinstance(token, RedactedToken) or not token:
+    if not isinstance(token, RedactedToken) or not token:  # pyright: ignore[reportUnnecessaryIsInstance]  —— 边界防御：调用方可能在运行时传入非 RedactedToken 值
         return {"ok": False, "error": "空 token"}
     try:
         async with httpx.AsyncClient(trust_env=False, proxy=_proxy()) as client:
@@ -139,12 +140,12 @@ async def verify_token(token: RedactedToken) -> Dict[str, Any]:
     if resp.status_code >= 400:
         return {"ok": False, "error": f"GitHub 返回 {resp.status_code}"}
     try:
-        data = resp.json()
+        data: Dict[str, Any] = resp.json() or {}
     except ValueError:
         data = {}
     raw_scopes = resp.headers.get("X-OAuth-Scopes", "")
     scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()]
-    return {"ok": True, "login": (data or {}).get("login"), "scopes": scopes}
+    return {"ok": True, "login": data.get("login"), "scopes": scopes}
 
 
 _REFRESH_SKEW = 60  # 提前 60s 视为过期，留刷新余量
@@ -209,7 +210,7 @@ async def download_and_upload_release_asset(
     - 有大小上限（_ASSET_MAX_BYTES），超限明确报错，避免把超大文件读进内存。
     - token 只进 Authorization 头，绝不日志。
     """
-    if not isinstance(token, RedactedToken) or not token:
+    if not isinstance(token, RedactedToken) or not token:  # pyright: ignore[reportUnnecessaryIsInstance]  —— 边界防御：调用方可能在运行时传入非 RedactedToken 值
         return {"ok": False, "error": "未配置 GitHub token"}
     if not str(source_url).lower().startswith("https://"):
         return {"ok": False, "error": "source_url 必须是 https 直链"}
@@ -243,11 +244,11 @@ async def download_and_upload_release_asset(
         return {"ok": False, "error": f"上传失败：{redact_secrets(e)}"}
 
     try:
-        data = resp.json() if resp.content else None
+        data: Any = resp.json() if resp.content else None
     except ValueError:
         data = None
     if resp.status_code >= 400:
-        msg = data.get("message") if isinstance(data, dict) else ""
+        msg: Any = cast(Dict[str, Any], data).get("message") if isinstance(data, dict) else ""
         return {"ok": False, "status": resp.status_code, "error": redact_secrets(msg or f"上传返回 {resp.status_code}")}
     return {"ok": True, "status": resp.status_code, "data": data}
 

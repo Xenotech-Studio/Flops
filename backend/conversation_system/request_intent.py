@@ -43,17 +43,17 @@ import uuid
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from fastapi import HTTPException
 
 from tools.message_normalize import (
-    _chat_multimodal_max_images,
-    _client_chat_message_nonempty,
-    _extract_flops_attachments_from_raw_message,
-    _extract_flops_refs_from_request_body,
-    _extract_text_from_message_content,
-    _normalize_client_chat_message,
+    _chat_multimodal_max_images,  # pyright: ignore[reportPrivateUsage]
+    _client_chat_message_nonempty,  # pyright: ignore[reportPrivateUsage]
+    _extract_flops_attachments_from_raw_message,  # pyright: ignore[reportPrivateUsage]
+    _extract_flops_refs_from_request_body,  # pyright: ignore[reportPrivateUsage]
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
+    _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -137,13 +137,13 @@ def classify(
     return Intent.SUBSCRIBE
 
 
-def conflicting_fields(body: Optional[Dict[str, Any]], *, message_nonempty: bool) -> list:
+def conflicting_fields(body: Optional[Dict[str, Any]], *, message_nonempty: bool) -> List[str]:
     """同时要求多件互斥的事时，把冲突的字段名列出来。
 
     返回空列表表示没冲突。之所以报**字段名**而不是一句「参数错误」：这些请求多半来自
     别人写的客户端，告诉他哪几个字段打架，他才知道去掉哪个。
     """
-    asked = []
+    asked: List[str] = []
     if message_nonempty:
         asked.append("message")
     for field in ("regenerate", "continue_agent", "subscribe_only"):
@@ -167,8 +167,8 @@ class ChatRequest:
     body: Dict[str, Any]
     raw_client_message: Any
     message: Any
-    attachments: List[dict]
-    refs: List[dict]
+    attachments: List[Dict[str, Any]]
+    refs: List[Dict[str, Any]]
     regenerate: bool
     continue_agent: bool
     internal_resume_run_id: str
@@ -241,8 +241,13 @@ class ChatRequest:
         if b.regenerate and b.raw_client_message is not None and not b.msg_nonempty:
             raise HTTPException(status_code=400, detail="Edited message cannot be empty")
 
-        if isinstance(b.message, list):
-            _n_img = sum(1 for p in b.message if isinstance(p, dict) and p.get("type") == "image_url")
+        _bm = b.message
+        if isinstance(_bm, list):
+            _bm = cast(List[Any], _bm)
+            _n_img = sum(
+                1 for p in _bm
+                if isinstance(p, dict) and cast(Dict[str, Any], p).get("type") == "image_url"
+            )
             if _n_img > _chat_multimodal_max_images():
                 raise HTTPException(
                     status_code=400,
@@ -259,9 +264,13 @@ class ChatRequest:
             log.info(f"{prefix}用户消息: {_prev}")
             log.info(f"{prefix}[用户消息全文]\n{message}")
         elif isinstance(message, list):
+            message = cast(List[Any], message)
             _txt = _extract_text_from_message_content(message)
             _prev = _txt[:100] + ("..." if len(_txt) > 100 else "")
-            _nimg = sum(1 for p in message if isinstance(p, dict) and p.get("type") == "image_url")
+            _nimg = sum(
+                1 for p in message
+                if isinstance(p, dict) and cast(Dict[str, Any], p).get("type") == "image_url"
+            )
             log.info(f"{prefix}用户消息(多模态): {_prev or '(无文字)'} 含图 {_nimg} 张")
             log.info(f"{prefix}[用户消息 multimodal 共 {len(message)} 段]")
 
@@ -278,7 +287,7 @@ def parse_chat_request(
     逐字段与历史端点内联解析同语义；``thinking_strength`` 的 auto/空归一为 None
     （老前端不更新也正常），``replay_from`` 非法值静默归 0。
     """
-    b = body if isinstance(body, dict) else {}
+    b: Dict[str, Any] = cast(Dict[str, Any], body) if isinstance(body, dict) else {}
     raw_client_message = b.get("message")
     attachments = _extract_flops_attachments_from_raw_message(raw_client_message)
     refs = _extract_flops_refs_from_request_body(b)

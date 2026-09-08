@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
+from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.search_engine.tools import (
     multi_web_search_handler,
     SEARCH_MODE_TENCENT_API,
-    SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
+    SEARCH_MODE_DDG_SERPAPI,
 )
 
 # 20 组 (queries, search_goal)，每组 queries 为 list[str]
@@ -43,7 +44,7 @@ GROUPS: list[tuple[list[str], str]] = [
 ]
 
 
-def _results_to_md(results: list[dict], engine: str) -> str:
+def _results_to_md(results: List[Dict[str, Any]], engine: str) -> str:
     lines = [f"**{engine} (top 5):**"]
     if not results:
         lines.append("- （无结果）")
@@ -62,8 +63,8 @@ async def run_one_group(
     group_id: int,
     queries: list[str],
     goal: str,
-) -> dict:
-    out = {
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
         "group_id": group_id,
         "queries": queries,
         "goal": goal,
@@ -91,7 +92,7 @@ async def run_one_group(
     try:
         res = await multi_web_search_handler(
             queries=queries,
-            search_mode=SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
+            search_mode=SEARCH_MODE_DDG_SERPAPI,
             results_per_query=10,
             top_n=5,
             search_goal=goal,
@@ -108,7 +109,7 @@ async def run_one_group(
 async def main() -> None:
     readme_path = Path(__file__).resolve().parent / "SEARCH_COMPARE_README.md"
     print(f"将运行 20 组 × 2 引擎，结果写入 {readme_path}", file=sys.stderr)
-    all_results: list[dict] = []
+    all_results: List[Dict[str, Any]] = []
     for i, (queries, goal) in enumerate(GROUPS, 1):
         print(f"[{i}/20] queries={queries[:2]}... goal={goal[:30]}...", file=sys.stderr)
         row = await run_one_group(i, queries, goal)

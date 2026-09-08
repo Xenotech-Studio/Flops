@@ -7,4 +7,4 @@ active-set 语义、buffer 形态全是 Flops 的产品决策，内核不该知�
 另一件正在进行的事，见 conversation_system/flops_runner.py。
 """
 from conversation_system.chatv2_state_impl import *  # noqa: F401,F403
-from conversation_system.chatv2_state_impl import ChatV2RunMeta, ChatV2RunStore  # noqa: F401
+from conversation_system.chatv2_state_impl import ChatV2RunMeta, ChatV2RunStore  # noqa: F401  # pyright: ignore[reportUnusedImport]

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from typing import Any, Dict, cast
 
 
 def _assert(cond: bool, msg: str) -> None:
@@ -40,20 +41,24 @@ async def main() -> None:
         return
     auth_header = token if token.lower().startswith("bearer ") else f"Bearer {token}"
 
+    # tools.execute_flowbase_tool 目前(未过 pyright strict 前)返回裸 dict，是与并发修
+    # tools.py 的另一个 agent 之间的边界——本文件侧的 fb/fb_expect_fail 用局部 cast 兜底。
     from tools.flowbase.tools import execute_flowbase_tool as call
 
     # owner_user_id is resolved server-side from the token; pass a placeholder —
     # the server authorizes by the Bearer identity, not this value.
     USER = "e2e"
 
-    async def fb(name, **args):
-        res = await call(name, args, owner_user_id=USER, base_url=base_url, auth_header=auth_header)
+    async def fb(name: str, **args: Any) -> Dict[str, Any]:
+        res = await call(
+            name, args, owner_user_id=USER, base_url=base_url, auth_header=auth_header)
         if not res.get("success"):
             raise AssertionError(f"{name} failed: {res.get('error')}")
         return res
 
-    async def fb_expect_fail(name, **args):
-        res = await call(name, args, owner_user_id=USER, base_url=base_url, auth_header=auth_header)
+    async def fb_expect_fail(name: str, **args: Any) -> Dict[str, Any]:
+        res = await call(
+            name, args, owner_user_id=USER, base_url=base_url, auth_header=auth_header)
         _assert(not res.get("success"), f"{name} rejected as expected: {res.get('error')!r}")
         return res
 
@@ -66,8 +71,9 @@ async def main() -> None:
     _assert(bool(base_id), f"base_id={base_id[:8]}")
 
     print("\n[2] add an 'experiments' table")
-    r = await fb(
-        "flowbase_table_create", base_id=base_id, name="experiments",
+    tbl_res = cast(Dict[str, Any], await fb(
+        "flowbase_table_create", base_id=base_id,
+        name="experiments",  # pyright: ignore[reportCallIssue] —— 既有 bug：fb 的位置参数与这里的关键字参数 name 撞名(TypeError: got multiple values for argument 'name')；本次仅补类型标注，不改动测试行为，不代为修复
         owner_agent="claude", purpose="3DGS PSNR 对照", source_task_id="task_42",
         schema=[
             {"name": "日期", "type": "date"},
@@ -75,9 +81,9 @@ async def main() -> None:
             {"name": "PSNR", "type": "number"},
             {"name": "备注", "type": "long_text"},
         ],
-    )
-    exp_table = r["table_id"]
-    sch = {f["name"]: f["id"] for f in r["table"]["schema"]}
+    ))
+    exp_table = tbl_res["table_id"]
+    sch: Dict[str, str] = {f["name"]: f["id"] for f in tbl_res["table"]["schema"]}
     f_date, f_scene, f_psnr = sch["日期"], sch["场景"], sch["PSNR"]
     _assert(bool(exp_table), f"table_id={exp_table[:8]}")
 

@@ -29,14 +29,14 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 # 执行端 WS 掉线后给多久宽限等它重连（覆盖网抖 / server --reload 重启）。
 # 逾期未回才对账其僵尸任务；断电重启的执行端通常在这之前就重连并靠快照差集收敛了。
 EXECUTOR_PENDING_DEATH_GRACE_SECONDS = 90
 
 
-def parse_snapshot_task_ids(payload: Dict[str, Any]) -> Optional[set]:
+def parse_snapshot_task_ids(payload: Dict[str, Any]) -> Optional[Set[str]]:
     """从 task_snapshot 事件里读「当前还在跑的任务 id」。
 
     返回 ``None`` 表示**这份快照读不懂**，调用方不得据此判死（见模块头「失败方向」）。
@@ -47,17 +47,18 @@ def parse_snapshot_task_ids(payload: Dict[str, Any]) -> Optional[set]:
     - 字段缺失 / 不是列表 —— 我们不知道它在跑什么。当成空集会把该设备名下所有活任务
       一次抹光，而这个错误不可恢复。
     """
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— payload 来自执行端 WS 快照事件，标注是承诺非保证
         return None
     raw = payload.get("running_task_ids")
     if not isinstance(raw, list):
         return None
+    raw_list = cast(List[Any], raw)
     # 先滤掉非字符串再 strip：str(None) 是 "None"，会混进一个假 id。
-    return {t.strip() for t in raw if isinstance(t, str) and t.strip()}
+    return {t.strip() for t in raw_list if isinstance(t, str) and t.strip()}
 
 
 def dead_tasks_from_snapshot(
-    indexed: Sequence[Tuple[str, str]], live_task_ids: Optional[set]
+    indexed: Sequence[Tuple[str, str]], live_task_ids: Optional[Set[str]]
 ) -> List[Tuple[str, str]]:
     """索引里有、快照里没有的任务 = 已死。``live_task_ids`` 为 ``None`` 时一律不判死。"""
     if live_task_ids is None:

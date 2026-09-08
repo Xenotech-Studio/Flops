@@ -23,7 +23,10 @@ import re
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, cast
+
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
 
 import litellm
 
@@ -38,7 +41,11 @@ from agentf_system.storage import (
     get_agentf_text,
     set_agentf_text,
 )
-from llm_system.auxiliary_model import temperature_kwargs, get_litellm_model_and_kwargs
+# llm_system 尚未纳入类型门槛（返回裸 dict），下方调用点已 cast 到具体类型
+from llm_system.auxiliary_model import (
+    temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
+    get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
+)
 from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
@@ -53,12 +60,9 @@ from memory_system.tool_guard import (
 )
 from memory_system.phases import (
     NO_TOOLS_NUDGE,
-    NUDGE,
     PHASE_ORDER,
-    STOP,
     canonical_phase_sequence,
     capacity_note,
-    turn_action,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,7 +81,8 @@ _MEMSTEW_LOG_MAX_ARG = 1200
 
 def _sanitize_log_path(s: str) -> str:
     """与 server._sanitize_log_path 一致：文件名/目录名安全字符。"""
-    if not s or not isinstance(s, str):
+    # 类型标注是契约；本函数被 dream.py 跨模块复用，防调用方误传非 str
+    if not s or not isinstance(s, str):  # pyright: ignore[reportUnnecessaryIsInstance]
         return "unknown"
     s = re.sub(r"[^\w\-.]", "_", s.strip())
     return s[:200] if s else "unknown"
@@ -139,7 +144,7 @@ def _memstew_log_line(log_file: Optional[Any], msg: str) -> None:
         pass
 
 
-def _format_tool_args_for_log(fn_name: str, args: dict) -> str:
+def _format_tool_args_for_log(fn_name: str, args: Dict[str, Any]) -> str:
     if not args:
         return "{}"
     a = dict(args)
@@ -157,21 +162,23 @@ def _format_tool_args_for_log(fn_name: str, args: dict) -> str:
 def _format_tool_result_for_log(result_str: str) -> str:
     raw = result_str or ""
     try:
-        o = json.loads(raw)
-        if isinstance(o, dict) and isinstance(o.get("content"), str):
-            c = o["content"]
-            if len(c) > _MEMSTEW_LOG_MAX_FIELD:
-                o["content"] = (
-                    c[:_MEMSTEW_LOG_MAX_FIELD] + f"\n…（日志截断，全文 {len(c)} 字符）"
-                )
-            return json.dumps(o, ensure_ascii=False)
+        o_raw = json.loads(raw)
+        if isinstance(o_raw, dict):
+            o = cast(Dict[str, Any], o_raw)
+            if isinstance(o.get("content"), str):
+                c = cast(str, o["content"])
+                if len(c) > _MEMSTEW_LOG_MAX_FIELD:
+                    o["content"] = (
+                        c[:_MEMSTEW_LOG_MAX_FIELD] + f"\n…（日志截断，全文 {len(c)} 字符）"
+                    )
+                return json.dumps(o, ensure_ascii=False)
     except Exception:
         pass
     if len(raw) > 8000:
         return raw[:8000] + "…（截断）"
     return raw
 
-MEMORY_STEWARD_TOOLS = [
+MEMORY_STEWARD_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -271,18 +278,18 @@ _MEMORY_STEWARD_PHASE_ORDER: Tuple[str, ...] = PHASE_ORDER
 # 各步允许的文件类 target（conversation 步无文件）
 
 
-def _tools_for_phase(phase: str) -> List[dict]:
+def _tools_for_phase(phase: str) -> List[Dict[str, Any]]:
     """conversation 步仅印象 + done；其余步为读/改文件 + done。"""
     want = tools_for_phase(phase)
-    out: List[dict] = []
+    out: List[Dict[str, Any]] = []
     for t in MEMORY_STEWARD_TOOLS:
-        fn = t.get("function") or {}
+        fn = cast(Dict[str, Any], t.get("function") or {})
         if fn.get("name") in want:
             out.append(t)
     return out
 
 
-def _last_user_text_for_phase_router(messages: List[dict]) -> str:
+def _last_user_text_for_phase_router(messages: List[Dict[str, Any]]) -> str:
     """与 server 侧抽取一致：取最后一条 user 的可见文本。"""
     for m in reversed(messages or []):
         if (m.get("role") or "") != "user":
@@ -291,12 +298,15 @@ def _last_user_text_for_phase_router(messages: List[dict]) -> str:
         if isinstance(c, str):
             return c.strip()
         if isinstance(c, list):
+            c = cast(List[Any], c)
             parts: List[str] = []
             for item in c:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    t = item["text"].strip()
-                    if t:
-                        parts.append(t)
+                if isinstance(item, dict):
+                    item = cast(Dict[str, Any], item)
+                    if isinstance(item.get("text"), str):
+                        t = item["text"].strip()
+                        if t:
+                            parts.append(t)
             return "\n".join(parts).strip()
         return str(c or "").strip()
     return ""
@@ -337,7 +347,7 @@ def _phases_explicit_list_to_prefix(phases_raw: List[Any]) -> Optional[List[str]
     return order[: max_i + 1]
 
 
-def _parse_router_json_from_content(content: str) -> Optional[dict]:
+def _parse_router_json_from_content(content: str) -> Optional[Dict[str, Any]]:
     s = (content or "").strip()
     if not s:
         return None
@@ -349,7 +359,7 @@ def _parse_router_json_from_content(content: str) -> Optional[dict]:
             if part.startswith("{"):
                 try:
                     o = json.loads(part)
-                    return o if isinstance(o, dict) else None
+                    return cast(Dict[str, Any], o) if isinstance(o, dict) else None
                 except Exception:
                     continue
     try:
@@ -357,19 +367,19 @@ def _parse_router_json_from_content(content: str) -> Optional[dict]:
         j = s.rfind("}")
         if i >= 0 and j > i:
             o = json.loads(s[i : j + 1])
-            return o if isinstance(o, dict) else None
+            return cast(Dict[str, Any], o) if isinstance(o, dict) else None
     except Exception:
         pass
     return None
 
 
-def _phases_from_router_llm_json(obj: Optional[dict]) -> List[str]:
+def _phases_from_router_llm_json(obj: Optional[Dict[str, Any]]) -> List[str]:
     if not isinstance(obj, dict):
         return ["conversation", "day"]
     if "deepest" in obj:
         return _deepest_keyword_to_phases(str(obj.get("deepest") or ""))
     if "phases" in obj and isinstance(obj["phases"], list):
-        ex = _phases_explicit_list_to_prefix(obj["phases"])
+        ex = _phases_explicit_list_to_prefix(cast(List[Any], obj["phases"]))
         if ex is not None:
             return ex
     return ["conversation", "day"]
@@ -407,12 +417,13 @@ def _memory_steward_phase_router_user_message(dialog_text: str) -> str:
 """
 
 
-def select_memory_steward_phases_legacy_regex(messages: List[dict]) -> List[str]:
+def select_memory_steward_phases_legacy_regex(messages: List[Dict[str, Any]]) -> List[str]:
     """
     旧版规则：最后一条 user 命中寒暄则跳过；命中复盘/记住等则四步全跑；否则 conversation+day。
     供 FLOPS_MEMORY_STEWARD_PHASE_ROUTER=legacy 时回退。
     """
-    if not isinstance(messages, list) or not messages:
+    # 类型标注是契约；本函数在 __all__ 中导出为公开 API，防调用方误传非 list
+    if not isinstance(messages, list) or not messages:  # pyright: ignore[reportUnnecessaryIsInstance]
         return []
     last_user = _last_user_text_for_phase_router(messages)
     if not last_user:
@@ -425,7 +436,7 @@ def select_memory_steward_phases_legacy_regex(messages: List[dict]) -> List[str]
 
 
 def resolve_memory_steward_requested_phases_sync(
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     main_model_id: str,
     request_id: str,
     request_start_time: float,
@@ -457,19 +468,22 @@ def resolve_memory_steward_requested_phases_sync(
         user_msg = _memory_steward_phase_router_user_message(dialog_text)
         # steward 在主对话 proxy context 之外的后台跑：按模型 scoped 设/还原 proxy env
         with llm_proxy_env_for_model(router_model):
-            response = litellm.completion(
-                model=_lm_model,
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": user_msg},
-                ],
-                **temperature_kwargs(_lm_model, 0),
-                **_lm_kw,
+            response = cast(
+                "ModelResponse",
+                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    model=_lm_model,
+                    messages=[
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    **temperature_kwargs(_lm_model, 0),
+                    **_lm_kw,
+                ),
             )
         usage = parse_usage_from_chunk_or_response(response)
         raw_content = ""
         if hasattr(response, "choices") and response.choices:
-            ch0 = response.choices[0]
+            ch0 = cast("Choices", response.choices[0])
             msg = getattr(ch0, "message", None)
             raw_content = getattr(msg, "content", "") if msg is not None else ""
         obj = _parse_router_json_from_content(str(raw_content))
@@ -853,8 +867,8 @@ def _merge_usage(
     }
 
 
-def _format_dialog_for_steward(messages: List[dict], max_messages: int, max_content_chars: int) -> str:
-    lines = []
+def _format_dialog_for_steward(messages: List[Dict[str, Any]], max_messages: int, max_content_chars: int) -> str:
+    lines: List[str] = []
     for msg in messages[-max_messages:]:
         role = msg.get("role") or "unknown"
         content = msg.get("content") or ""
@@ -936,51 +950,21 @@ def _apply_exact_replace(current: str, old_string: str, new_string: str) -> Tupl
     return cur.replace(old, new, 1), ""
 
 
-def _parse_tool_arguments(raw: Any) -> dict:
+def _parse_tool_arguments(raw: Any) -> Dict[str, Any]:
     if isinstance(raw, dict):
-        return raw
+        return cast(Dict[str, Any], raw)
     if isinstance(raw, str):
         try:
             o = json.loads(raw)
-            return o if isinstance(o, dict) else {}
+            return cast(Dict[str, Any], o) if isinstance(o, dict) else {}
         except Exception:
             return {}
     return {}
 
 
-def _tool_call_to_message_dict(tc: Any) -> dict:
-    fn = getattr(tc, "function", None)
-    name = getattr(fn, "name", None) or ""
-    raw_args = getattr(fn, "arguments", None) if fn is not None else None
-    if isinstance(raw_args, dict):
-        args_str = json.dumps(raw_args, ensure_ascii=False)
-    elif isinstance(raw_args, str):
-        args_str = raw_args
-    else:
-        args_str = "{}"
-    return {
-        "id": getattr(tc, "id", "") or "",
-        "type": getattr(tc, "type", None) or "function",
-        "function": {"name": name, "arguments": args_str},
-    }
-
-
-def _assistant_message_to_dict(message: Any) -> dict:
-    role = getattr(message, "role", None) or "assistant"
-    content = getattr(message, "content", None)
-    tool_calls = getattr(message, "tool_calls", None)
-    out: Dict[str, Any] = {
-        "role": role,
-        "content": content if content is not None else None,
-    }
-    if tool_calls:
-        out["tool_calls"] = [_tool_call_to_message_dict(tc) for tc in tool_calls]
-    return out
-
-
 def _execute_memory_steward_tool(
     name: str,
-    args: dict,
+    args: Dict[str, Any],
     r: Any,
     uid: str,
     aid: str,
@@ -1004,11 +988,11 @@ def _execute_memory_steward_tool(
     def _refuse_if_encrypted_no_kagent() -> Optional[str]:
         # 依赖延迟导入（循环依赖）。导入失败同样属于「判定不出加密状态」，
         # 走同一条拒绝路径 —— 不能让它炸穿整个管家，也不能放行。
-        def _load(*a, **kw):
-            from agentf_system.storage import _load_agent_record  # noqa: PLC0415
+        def _load(*a: Any, **kw: Any) -> Optional[Dict[str, Any]]:
+            from agentf_system.storage import _load_agent_record  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
             return _load_agent_record(*a, **kw)
 
-        def _kagent():
+        def _kagent() -> Optional[bytes]:
             from conversation_system.crypto_context import get_active_kagent  # noqa: PLC0415
             return get_active_kagent()
 
@@ -1166,7 +1150,7 @@ def run_memory_steward_after_turn_sync(
     r: Any,
     user_id: str,
     agent_id: str,
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     main_model_id: str,
     request_id: str,
     request_start_time: float,
@@ -1174,7 +1158,7 @@ def run_memory_steward_after_turn_sync(
     today_iso: str,
     conversation_id: str = "",
     requested_phases: Optional[List[str]] = None,
-) -> Tuple[Optional[dict], List[str]]:
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """
     同步调用记忆管理员。返回 (usage_dict|None, applied_labels)。
     失败或跳过时 usage 可能为 None；applied_labels 为实际写入过的逻辑名列表。
@@ -1246,7 +1230,7 @@ def run_memory_steward_after_turn_sync(
         )
         ensure_agent_soul_file_exists(r, uid, aid)
         _lm_model, _lm_kw = get_litellm_model_and_kwargs(logical_model)
-        msg_list: List[dict] = [
+        msg_list: List[Dict[str, Any]] = [
             {"role": "system", "content": _memory_steward_system_prompt()},
             {"role": "user", "content": _user_preview_memstew()},
             {"role": "assistant", "content": _synthetic_ack_preview()},
@@ -1277,18 +1261,23 @@ def run_memory_steward_after_turn_sync(
                 )
             return phase_user
 
-        def _call_llm(messages: List[dict], tools: Any):
+        def _call_llm(messages: List[Dict[str, Any]], tools: Any) -> "ModelResponse":
             # 全部策略（模型/代理/缓存/温度）收在这个闭包；litellm 经模块全局晚绑定
             # （测试 harness 打桩 steward.litellm 仍然生效）。
-            _msgs_for_api = maybe_apply_dashscope_context_cache(messages, logical_model)
+            _msgs_for_api = maybe_apply_dashscope_context_cache(
+                cast(List[Mapping[str, Any]], messages), logical_model
+            )
             with llm_proxy_env_for_model(logical_model):
-                return litellm.completion(
-                    model=_lm_model,
-                    messages=_msgs_for_api,
-                    tools=tools,
-                    tool_choice="auto",
-                    **temperature_kwargs(_lm_model, 0),
-                    **_lm_kw,
+                return cast(
+                    "ModelResponse",
+                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                        model=_lm_model,
+                        messages=_msgs_for_api,
+                        tools=tools,
+                        tool_choice="auto",
+                        **temperature_kwargs(_lm_model, 0),
+                        **_lm_kw,
+                    ),
                 )
 
         def _on_usage(resp: Any) -> None:

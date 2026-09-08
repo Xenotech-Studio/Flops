@@ -18,12 +18,15 @@ import os
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
-from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
 from releasing_system.desktop import require_admin
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 CLI_COS_FOLDER = "flops-cli"
 # 与 FlopsDesktop/scripts/build-headless.js 中 packageDirName = flops-headless-{platform}-{arch} 对齐
@@ -43,8 +46,8 @@ def _cli_key(version: str, variant: str) -> str:
     return f"cli_release:{version}:{variant}"
 
 
-def _version_tuple(version: str) -> tuple:
-    parts = []
+def _version_tuple(version: str) -> Tuple[int, ...]:
+    parts: List[int] = []
     for s in (version or "").strip().split("."):
         try:
             parts.append(int(s))
@@ -53,10 +56,10 @@ def _version_tuple(version: str) -> tuple:
     return tuple(parts) if parts else (0,)
 
 
-def _normalize_variant(raw: Optional[str]) -> Optional[str]:
+def _normalize_variant(raw: Any) -> Optional[str]:
     if not raw:
         return None
-    v = raw.strip().lower().replace("_", "-")
+    v = str(raw).strip().lower().replace("_", "-")
     return v if v in CLI_VARIANTS else None
 
 
@@ -69,11 +72,11 @@ def _archive_ext_from_filename(filename: str) -> str:
     return ""
 
 
-def _get_redis_user(request: Request):
+def _get_redis_user(request: Request) -> "SyncRedisLike":
     r = getattr(request.app.state, "redis_user", None)
     if r is None:
         raise HTTPException(status_code=503, detail="Service unavailable")
-    return r
+    return cast("SyncRedisLike", r)
 
 
 def _public_api_base(request: Request) -> str:
@@ -83,11 +86,13 @@ def _public_api_base(request: Request) -> str:
     return "https://flops.xenotech.studio"
 
 
-def get_latest_published_record(redis_client, variant: str) -> Optional[dict]:
+def get_latest_published_record(
+    redis_client: "Optional[SyncRedisLike]", variant: str
+) -> Optional[Dict[str, Any]]:
     """返回某 variant 下已发布版本中版本号最大的一条原始 Redis 记录。"""
     if not redis_client:
         return None
-    best: Optional[tuple] = None  # (tuple_version, data)
+    best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
     for raw in redis_client.smembers(CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
@@ -98,7 +103,7 @@ def get_latest_published_record(redis_client, variant: str) -> Optional[dict]:
         key = _cli_key(ver, variant)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         if not data.get("published"):
             continue
         vt = _version_tuple(ver)
@@ -107,7 +112,9 @@ def get_latest_published_record(redis_client, variant: str) -> Optional[dict]:
     return best[1] if best else None
 
 
-def get_latest_beta_record(redis_client, variant: str) -> Optional[dict]:
+def get_latest_beta_record(
+    redis_client: "Optional[SyncRedisLike]", variant: str
+) -> Optional[Dict[str, Any]]:
     """返回某 variant 下当前 beta 记录：max(unpublished) where version > max(published)。
 
     若没有 published 记录，则任何 unpublished 中版本号最大者即为 beta；
@@ -115,8 +122,8 @@ def get_latest_beta_record(redis_client, variant: str) -> Optional[dict]:
     """
     if not redis_client:
         return None
-    latest_pub_vt: Optional[tuple] = None
-    candidates: list[tuple] = []  # (vt, data)
+    latest_pub_vt: Optional[Tuple[int, ...]] = None
+    candidates: List[Tuple[Tuple[int, ...], Dict[str, Any]]] = []
     for raw in redis_client.smembers(CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
@@ -127,7 +134,7 @@ def get_latest_beta_record(redis_client, variant: str) -> Optional[dict]:
         key = _cli_key(ver, variant)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         vt = _version_tuple(ver)
         if data.get("published"):
             if latest_pub_vt is None or vt > latest_pub_vt:
@@ -144,7 +151,9 @@ def get_latest_beta_record(redis_client, variant: str) -> Optional[dict]:
     return candidates[0][1]
 
 
-def get_download_url_for_filename(redis_client, filename: str) -> Optional[str]:
+def get_download_url_for_filename(
+    redis_client: "Optional[SyncRedisLike]", filename: str
+) -> Optional[str]:
     if not redis_client or not filename or ".." in filename or "/" in filename:
         return None
     fn = filename.strip()
@@ -156,16 +165,16 @@ def get_download_url_for_filename(redis_client, filename: str) -> Optional[str]:
         key = _cli_key(version, variant)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         if (data.get("filename") or "").strip() == fn:
             return data.get("cos_url")
     return None
 
 
-def list_cli_releases(redis_client) -> list:
+def list_cli_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any]]:
     if not redis_client:
         return []
-    out = []
+    out: List[Dict[str, Any]] = []
     for raw in redis_client.smembers(CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
@@ -174,7 +183,7 @@ def list_cli_releases(redis_client) -> list:
         key = _cli_key(version, variant)
         if not redis_client.exists(key):
             continue
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = data.get("published") is True
         data["version"] = version
         data["variant"] = variant
@@ -385,7 +394,9 @@ def _install_powershell_pinned(
     return head + _PS_INSTALL_COMMON
 
 
-def _decorate_cli_release_row(redis_client, data: dict) -> dict:
+def _decorate_cli_release_row(
+    redis_client: "Optional[SyncRedisLike]", data: Dict[str, Any]
+) -> Dict[str, Any]:
     from releasing_system.catalog import enrich_record_with_core_meta
 
     row = dict(data)
@@ -398,15 +409,15 @@ def _decorate_cli_release_row(redis_client, data: dict) -> dict:
 
 
 async def upload_cli_release(
-    redis_client,
+    redis_client: "SyncRedisLike",
     file: UploadFile,
     version: str,
     variant: str,
-    file_to_url_fn: Callable,
+    file_to_url_fn: Callable[..., Any],
     bundled_core_version: Optional[str] = None,
     artifact_changelog_json: Optional[str] = None,
     core_changelog_json: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     import asyncio
     import logging
 
@@ -425,10 +436,10 @@ async def upload_cli_release(
     if ext not in ("tar.gz", "zip"):
         raise HTTPException(status_code=400, detail="Only .tar.gz, .tgz or .zip is accepted")
     ck = _cli_key(ver, vrt)
-    existing: dict = {}
+    existing: Dict[str, Any] = {}
     if redis_client.exists(ck):
         try:
-            existing = json.loads(redis_client.get(ck))
+            existing = cast(Dict[str, Any], json.loads(redis_client.get(ck)))
         except Exception:
             existing = {}
     if existing and existing.get("published") is True:
@@ -453,7 +464,7 @@ async def upload_cli_release(
         logger.exception("cli release upload to COS failed")
         raise HTTPException(status_code=502, detail=f"Upload to COS failed: {e}") from e
     now = datetime.now(timezone.utc).isoformat()
-    data = {
+    data: Dict[str, Any] = {
         "version": ver,
         "variant": vrt,
         "cos_url": cos_url,
@@ -490,17 +501,19 @@ async def upload_cli_release(
 
 
 def register_cli_release_routes(
-    app,
-    get_current_user_id: Callable,
-    file_to_url_fn: Callable,
+    app: FastAPI,
+    get_current_user_id: Callable[..., str],
+    file_to_url_fn: Callable[..., Any],
 ) -> None:
     redis_dep = Depends(_get_redis_user)
 
     @app.get("/api/cli/info")
-    async def cli_info(request: Request, redis_client=redis_dep):
+    async def cli_info(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        request: Request, redis_client: "SyncRedisLike" = redis_dep
+    ) -> Dict[str, Any]:
         """登录用户可读的安装说明（也允许匿名读，便于分享链接）。"""
         base = _public_api_base(request)
-        published_rows = []
+        published_rows: List[Dict[str, Any]] = []
         for raw in redis_client.smembers(CLI_RELEASES_SET):
             comp = _decode_str(raw)
             if ":" not in comp:
@@ -509,7 +522,7 @@ def register_cli_release_routes(
             key = _cli_key(version, variant)
             if not redis_client.exists(key):
                 continue
-            data = json.loads(redis_client.get(key))
+            data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
             if not data.get("published"):
                 continue
             published_rows.append(
@@ -551,13 +564,13 @@ def register_cli_release_routes(
         }
 
     @app.get("/api/cli/install")
-    async def cli_install_script(
+    async def cli_install_script(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         request: Request,
         version: Optional[str] = None,
         variant: Optional[str] = None,
         channel: Optional[str] = None,
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> PlainTextResponse:
         """安装脚本（匿名可访问）。Linux/macOS 走 bash；windows-x64 走 PowerShell。
 
         无参数：bash，按 uname 拉最新 stable（脚本内可加 `--beta`）。
@@ -596,7 +609,7 @@ def register_cli_release_routes(
             key = _cli_key(v_raw, vrt)
             if not redis_client.exists(key):
                 raise HTTPException(status_code=404, detail="CLI release not found")
-            data = json.loads(redis_client.get(key))
+            data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
             if vrt == "windows-x64":
                 body = _install_powershell_pinned(
                     base,
@@ -618,7 +631,9 @@ def register_cli_release_routes(
         return PlainTextResponse(body, media_type="text/x-shellscript; charset=utf-8")
 
     @app.get("/api/cli/meta/{variant}")
-    async def cli_meta(variant: str, redis_client=redis_dep):
+    async def cli_meta(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        variant: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> Dict[str, Any]:
         """当前 variant 已发布最新包的元数据（供安装脚本使用）。"""
         vrt = _normalize_variant(variant)
         if not vrt:
@@ -634,7 +649,9 @@ def register_cli_release_routes(
         }
 
     @app.get("/api/cli/latest/{variant}")
-    async def cli_latest_redirect(variant: str, redis_client=redis_dep):
+    async def cli_latest_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        variant: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> RedirectResponse:
         """302 到 COS 上最新已发布包。"""
         vrt = _normalize_variant(variant)
         if not vrt:
@@ -645,7 +662,9 @@ def register_cli_release_routes(
         return RedirectResponse(url=data["cos_url"], status_code=302)
 
     @app.get("/api/cli/meta-beta/{variant}")
-    async def cli_meta_beta(variant: str, redis_client=redis_dep):
+    async def cli_meta_beta(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        variant: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> Dict[str, Any]:
         """当前 variant 的 beta 元数据：max(unpublished) where version > max(published)；无 beta 则 404。"""
         vrt = _normalize_variant(variant)
         if not vrt:
@@ -661,7 +680,9 @@ def register_cli_release_routes(
         }
 
     @app.get("/api/cli/latest-beta/{variant}")
-    async def cli_latest_beta_redirect(variant: str, redis_client=redis_dep):
+    async def cli_latest_beta_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        variant: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> RedirectResponse:
         """302 到 COS 上 beta 包；无 beta 则 404。"""
         vrt = _normalize_variant(variant)
         if not vrt:
@@ -672,7 +693,9 @@ def register_cli_release_routes(
         return RedirectResponse(url=data["cos_url"], status_code=302)
 
     @app.get("/api/cli/download/{filename}")
-    async def cli_download_redirect(filename: str, redis_client=redis_dep):
+    async def cli_download_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        filename: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> RedirectResponse:
         """按文件名重定向到 COS（与桌面端下载类似）。"""
         url = get_download_url_for_filename(redis_client, filename)
         if not url:
@@ -680,7 +703,7 @@ def register_cli_release_routes(
         return RedirectResponse(url=url, status_code=302)
 
     @app.post("/api/admin/cli-releases/upload")
-    async def upload_cli_release_route(
+    async def upload_cli_release_route(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         file: UploadFile = File(...),
         version: str = Form(...),
         variant: str = Form(...),
@@ -688,8 +711,8 @@ def register_cli_release_routes(
         artifact_changelog_json: Optional[str] = Form(None),
         core_changelog_json: Optional[str] = Form(None),
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         require_admin(redis_client, user_id)
         if not file.filename:
             raise HTTPException(status_code=400, detail="File is required")
@@ -705,48 +728,50 @@ def register_cli_release_routes(
         )
 
     @app.get("/api/admin/cli-releases")
-    async def list_cli_admin(
+    async def list_cli_admin(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> List[Dict[str, Any]]:
         require_admin(redis_client, user_id)
         return list_cli_releases(redis_client)
 
     @app.patch("/api/admin/cli-releases/{version}")
-    async def patch_cli_release(
+    async def patch_cli_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         version: str,
         request: Request,
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         require_admin(redis_client, user_id)
         try:
-            body = await request.json()
+            body_raw = await request.json()
         except Exception:
-            body = {}
+            body_raw = {}
+        body = cast(Dict[str, Any], body_raw) if isinstance(body_raw, dict) else {}
         vrt = _normalize_variant(body.get("variant"))
         if not vrt:
             raise HTTPException(status_code=400, detail="body.variant required")
         key = _cli_key(version, vrt)
         if not redis_client.exists(key):
             raise HTTPException(status_code=404, detail="Release not found")
-        data = json.loads(redis_client.get(key))
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = body.get("published") is True
         redis_client.set(key, json.dumps(data))
         return {"message": "Updated", "version": version, "variant": vrt, "published": data["published"]}
 
     @app.delete("/api/admin/cli-releases/{version}")
-    async def delete_cli_release(
+    async def delete_cli_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         version: str,
         request: Request,
         user_id: str = Depends(get_current_user_id),
-        redis_client=redis_dep,
-    ):
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         require_admin(redis_client, user_id)
         try:
-            body = await request.json()
+            body_raw = await request.json()
         except Exception:
-            body = {}
+            body_raw = {}
+        body = cast(Dict[str, Any], body_raw) if isinstance(body_raw, dict) else {}
         vrt = _normalize_variant(body.get("variant"))
         if not vrt:
             raise HTTPException(status_code=400, detail="body.variant required")

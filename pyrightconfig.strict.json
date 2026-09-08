@@ -1,0 +1,33 @@
+{
+  "include": [
+    "backend/flops_agent",
+    "backend/data_crypto",
+    "backend/asr_system",
+    "backend/video_preview",
+    "backend/agentf_system",
+    "backend/common/redis_types.py",
+    "backend/tts_system",
+    "backend/database",
+    "backend/app_state.py",
+    "backend/usage_system",
+    "backend/resource_node_system",
+    "backend/memory_system",
+    "backend/auth_verify",
+    "backend/llm_system",
+    "backend/releasing_system",
+    "backend/routers",
+    "backend/conversation_system",
+    "backend/tools"
+  ],
+  "exclude": [
+    "backend/flops_agent/docs"
+  ],
+  "extraPaths": [
+    "backend"
+  ],
+  "pythonVersion": "3.10",
+  "pythonPlatform": "Linux",
+  "typeCheckingMode": "strict",
+  "reportMissingModuleSource": false,
+  "reportImplicitOverride": "error"
+}

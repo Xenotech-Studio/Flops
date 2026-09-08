@@ -9,7 +9,7 @@ DashScope（百炼）OpenAI 兼容 Chat Completions 的显式上下文缓存（C
 from __future__ import annotations
 
 import copy
-from typing import Any, List, Mapping, MutableMapping, Union
+from typing import Any, Dict, List, Mapping, MutableMapping, Union, cast
 
 # 与阿里云文档「显式缓存 → 支持的模型」对齐（dashscope/ 后的 API 模型名前缀）
 # https://help.aliyun.com/zh/model-studio/context-cache
@@ -60,17 +60,20 @@ def _attach_cache_last_text_block(content: Any) -> Any:
             }
         ]
     if isinstance(content, list):
+        content = cast(List[Any], content)
         out: List[Any] = []
         for block in content:
             if isinstance(block, dict):
-                out.append(dict(block))
+                out.append(dict(cast(Dict[str, Any], block)))
             else:
                 out.append(block)
         for j in range(len(out) - 1, -1, -1):
             b = out[j]
-            if isinstance(b, MutableMapping) and b.get("type") == "text" and "text" in b:
-                b["cache_control"] = dict(_CACHE_CONTROL)
-                break
+            if isinstance(b, MutableMapping):
+                b = cast(Dict[str, Any], b)
+                if b.get("type") == "text" and "text" in b:
+                    b["cache_control"] = dict(_CACHE_CONTROL)
+                    break
         return out
     return content
 

@@ -29,7 +29,7 @@ import urllib.request
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from .codec import needs_browser_transcode, needs_transcode, probe_video_codec
 from .store_patch import patch_attachment_preview, patch_url_preview_sidecar
@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 _executor: Optional[ThreadPoolExecutor] = None
 _executor_lock = threading.Lock()
 
-_inflight_keys: set = set()
+_inflight_keys: Set[Tuple[str, str]] = set()
 _inflight_lock = threading.Lock()
 
 _redis_client: Optional[Any] = None  # 调用方通过 set_redis_client 注入

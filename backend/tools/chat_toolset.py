@@ -6,20 +6,19 @@ import logging
 
 import json
 import uuid
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, cast
 
 import app_state
 from conversation_system.store import patch_conversation_root_meta
 from database import hybrid_store
 from llm_system.vision_caps import get_model_vision_capabilities as _get_model_vision_capabilities
 from tools.local_exec_command import _project_local_exec_command_tool_for_caps
-from tools.registry import TOOL_REGISTRY, get_tools_for_domain
-from tools.tool_defs import LOCAL_TOOL_CAPABILITY_REQUIREMENTS, RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS
+from tools.registry import TOOL_REGISTRY
 from tools.tool_routing import (
-    _is_local_executor_routed_tool,
-    _is_resource_node_routed_tool,
-    _required_domain_for_local_executor_tool,
-    _required_domain_for_resource_node_tool,
+    _is_local_executor_routed_tool,  # pyright: ignore[reportPrivateUsage]
+    _is_resource_node_routed_tool,  # pyright: ignore[reportPrivateUsage]
+    _required_domain_for_local_executor_tool,  # pyright: ignore[reportPrivateUsage]
+    _required_domain_for_resource_node_tool,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -31,14 +30,14 @@ _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH = "/tools/on_executor/basic"
 def _tool_registry_domain_for_function(function_name: str) -> Optional[str]:
     """返回 TOOL_REGISTRY 中注册了带 _handler 的该工具的路径（不含 /tools 根）。"""
     for d, defs in TOOL_REGISTRY.items():
-        if not isinstance(d, str) or not d.strip() or d == "/tools":
+        if not d.strip() or d == "/tools":
             continue
-        ent = defs.get(function_name) if isinstance(defs, dict) else None
-        if isinstance(ent, dict) and ent.get("_handler"):
+        ent = defs.get(function_name)
+        if ent and ent.get("_handler"):
             return d
     return None
 
-def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, package_path: str) -> bool:
+def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, package_path: str) -> bool:  # pyright: ignore[reportUnusedFunction] —— 供 tools/chat_dispatch.py 消费（跨文件用法，本文件独立视角看不到）
     """
     将已注册的非根工具包并入 opened_tool_packages 并写回 Redis。
     已在 opened 中则返回 True；路径非法或未注册则 False。
@@ -57,8 +56,8 @@ def _try_persist_auto_open_tool_package(user_id: str, conversation_id: str, pack
         conv = hybrid_store.load_merged_conversation(app_state.redis_client_user, user_id, conversation_id)
         if not isinstance(conv, dict):
             return False
-        opened = conv.get("opened_tool_packages") or []
-        if not isinstance(opened, list):
+        opened: List[Any] = conv.get("opened_tool_packages") or []
+        if not isinstance(opened, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— conv 是 Redis/JSON 落库回读的宽松结构，字段实际形状不受注解保证
             opened = []
         opened_set = {
             x.strip()
@@ -117,24 +116,30 @@ def _required_package_path_for_tool_name(function_name: str) -> Optional[str]:
         return reg_dom
     return None
 
-def _tc_dict_parsed_arguments(tc: dict) -> dict:
-    fn = tc.get("function") if isinstance(tc, dict) else None
+def _tc_dict_parsed_arguments(tc: Dict[str, Any]) -> Dict[str, Any]:
+    fn = tc.get("function") if isinstance(tc, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— tc 源自消息里落库/回放的 tool_call 项，声明类型未必被调用方遵守
     if not isinstance(fn, dict):
         return {}
+    fn = cast(Dict[str, Any], fn)
     args_raw = fn.get("arguments")
     if isinstance(args_raw, dict):
-        return args_raw
+        return cast(Dict[str, Any], args_raw)
     try:
-        obj = json.loads(args_raw) if args_raw else {}
-        return obj if isinstance(obj, dict) else {}
+        obj: Any = json.loads(args_raw) if args_raw else {}
+        if isinstance(obj, dict):
+            return cast(Dict[str, Any], obj)
+        return {}
     except Exception:
         return {}
 
-def _package_paths_from_open_close_args(args: dict) -> List[str]:
-    package_paths = args.get("package_paths") if isinstance(args, dict) else None
-    if isinstance(package_paths, str):
-        package_paths = [package_paths]
-    if not isinstance(package_paths, list):
+def _package_paths_from_open_close_args(args: Dict[str, Any]) -> List[str]:
+    raw_package_paths = args.get("package_paths") if isinstance(args, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— args 源自模型 tool_call 参数，声明类型未必被调用方遵守
+    package_paths: List[Any]
+    if isinstance(raw_package_paths, str):
+        package_paths = [raw_package_paths]
+    elif isinstance(raw_package_paths, list):
+        package_paths = cast(List[Any], raw_package_paths)
+    else:
         return []
     out: List[str] = []
     for p in package_paths:
@@ -143,9 +148,9 @@ def _package_paths_from_open_close_args(args: dict) -> List[str]:
             out.append(ps)
     return out
 
-def _compute_auto_open_tool_packages_prefix_plan(
-    tool_calls_dict: List[dict],
-    conversation: dict,
+def _compute_auto_open_tool_packages_prefix_plan(  # pyright: ignore[reportUnusedFunction] —— 供 conversation_system/flops_runner.py 静默开包前插消费（跨文件用法，本文件独立视角看不到）
+    tool_calls_dict: List[Dict[str, Any]],
+    conversation: Dict[str, Any],
 ) -> List[str]:
     """
     若本轮 assistant 的 tool_calls 会触发静默开包，则应在执行前插入 open_tool_packages，
@@ -154,26 +159,26 @@ def _compute_auto_open_tool_packages_prefix_plan(
     """
     if not tool_calls_dict:
         return []
-    _op_loop = conversation.get("opened_tool_packages") or []
-    if not isinstance(_op_loop, list):
-        _op_loop = []
-    _op_loop = [
+    _op_loop_raw: List[Any] = conversation.get("opened_tool_packages") or []
+    if not isinstance(_op_loop_raw, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— conversation 是 Redis/JSON 落库回读的宽松结构，字段实际形状不受注解保证
+        _op_loop_raw = []
+    _op_loop: List[str] = [
         p.strip()
-        for p in _op_loop
+        for p in _op_loop_raw
         if isinstance(p, str) and p.strip() and p.startswith("/tools/") and p != "/tools"
     ]
-    _sk_ov = conversation.get("skill_tool_package_overlay") or []
-    if not isinstance(_sk_ov, list):
+    _sk_ov: List[Any] = conversation.get("skill_tool_package_overlay") or []
+    if not isinstance(_sk_ov, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— conversation 是 Redis/JSON 落库回读的宽松结构，字段实际形状不受注解保证
         _sk_ov = []
     eff_list = _merge_opened_and_skill_overlay(_op_loop, _sk_ov)
     eff: Set[str] = set(eff_list)
     plan: List[str] = []
     plan_seen: Set[str] = set()
     for tc in tool_calls_dict:
-        if not isinstance(tc, dict):
+        if not isinstance(tc, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— tc 源自模型侧 tool_calls，声明类型未必被调用方遵守
             continue
-        fn = tc.get("function") or {}
-        name = fn.get("name") if isinstance(fn, dict) else None
+        fn: Dict[str, Any] = tc.get("function") or {}
+        name = fn.get("name") if isinstance(fn, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— fn 声明为 Dict 但源自模型侧 tool_call，运行时未必遵守
         name = str(name or "").strip()
         args = _tc_dict_parsed_arguments(tc)
         if name == "open_tool_packages":
@@ -193,10 +198,10 @@ def _compute_auto_open_tool_packages_prefix_plan(
             eff.add(need)
     return plan
 
-def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
-    tool_calls_dict: List[dict],
-    conversation: dict,
-) -> List[dict]:
+def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(  # pyright: ignore[reportUnusedFunction] —— 供 conversation_system/flops_runner.py 消费（跨文件用法，本文件独立视角看不到）
+    tool_calls_dict: List[Dict[str, Any]],
+    conversation: Dict[str, Any],
+) -> List[Dict[str, Any]]:
     """
     若本轮含有 invoke_skill_on_executor 且 /tools/on_executor/basic 尚不在已开包+overlay 的等效集合中：
     在**最后一条** `invoke_skill_on_executor` **之后** 插入一条仅打开该包的 `open_tool_packages`
@@ -207,25 +212,26 @@ def _merge_silent_on_executor_basic_for_invoke_skill_tool_calls(
     p_basic = _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH
     if p_basic not in TOOL_REGISTRY or not TOOL_REGISTRY.get(p_basic):
         return tool_calls_dict
-    _op = conversation.get("opened_tool_packages") or []
-    if not isinstance(_op, list):
+    _op: List[Any] = conversation.get("opened_tool_packages") or []
+    if not isinstance(_op, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— conversation 是 Redis/JSON 落库回读的宽松结构，字段实际形状不受注解保证
         _op = []
-    _sk = conversation.get("skill_tool_package_overlay") or []
-    if not isinstance(_sk, list):
+    _sk: List[Any] = conversation.get("skill_tool_package_overlay") or []
+    if not isinstance(_sk, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— conversation 是 Redis/JSON 落库回读的宽松结构，字段实际形状不受注解保证
         _sk = []
     if p_basic in set(_merge_opened_and_skill_overlay(_op, _sk)):
         return tool_calls_dict
     last_inv: int = -1
     for i, tc in enumerate(tool_calls_dict):
-        if not isinstance(tc, dict):
+        if not isinstance(tc, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— tc 源自模型侧 tool_calls，声明类型未必被调用方遵守
             continue
-        fn = str((tc.get("function") or {}).get("name") or "")
+        fn_obj: Dict[str, Any] = tc.get("function") or {}
+        fn = str(fn_obj.get("name") or "")
         if fn == "invoke_skill_on_executor":
             last_inv = i
     if last_inv < 0:
         return tool_calls_dict
     _syn_id = f"call_{uuid.uuid4().hex[:12]}_flops_open_on_ex_basic"
-    syn = {
+    syn: Dict[str, Any] = {
         "id": _syn_id,
         "type": "function",
         "function": {
@@ -250,13 +256,17 @@ def flops_capabilities(
     model:vision（当前模型自己能看图，read_image 对它多余）。model_id 为 None 时不判视觉。"""
     caps: Set[str] = set()
     for ex in online_executors or []:
-        for c in (ex.get("capabilities") if isinstance(ex.get("capabilities"), list) else []):
-            if isinstance(c, str):
-                caps.add(c)
+        ex_caps = ex.get("capabilities")
+        if isinstance(ex_caps, list):
+            for c in cast(List[Any], ex_caps):
+                if isinstance(c, str):
+                    caps.add(c)
     for rn in online_resource_nodes or []:
-        for c in (rn.get("capabilities") if isinstance(rn.get("capabilities"), list) else []):
-            if isinstance(c, str):
-                caps.add(c)
+        rn_caps = rn.get("capabilities")
+        if isinstance(rn_caps, list):
+            for c in cast(List[Any], rn_caps):
+                if isinstance(c, str):
+                    caps.add(c)
     if online_executors:
         caps.add("executor:online")
         caps.add("executor:known")
@@ -273,7 +283,9 @@ def flops_capabilities(
     if model_id and str(model_id).strip():
         try:
             _c = _get_model_vision_capabilities(str(model_id).strip())
-            if _c.get("image_understanding", {}).get("supports") or _c.get("text_reading", {}).get("supports"):
+            _iu: Dict[str, Any] = _c.get("image_understanding", {})
+            _tr: Dict[str, Any] = _c.get("text_reading", {})
+            if _iu.get("supports") or _tr.get("supports"):
                 caps.add("model:vision")
         except Exception:
             pass
@@ -283,19 +295,22 @@ def flops_capabilities(
 def executor_union_caps(online_executors: List[Dict[str, Any]]) -> List[str]:
     out: List[str] = []
     for ex in online_executors or []:
-        for c in (ex.get("capabilities") if isinstance(ex.get("capabilities"), list) else []):
-            if isinstance(c, str) and c not in out:
-                out.append(c)
+        ex_caps = ex.get("capabilities")
+        if isinstance(ex_caps, list):
+            for c in cast(List[Any], ex_caps):
+                if isinstance(c, str) and c not in out:
+                    out.append(c)
     return out
 
 
 def project_tools_for_caps(tools: List[Dict[str, Any]], online_executors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """按执行端能力并集裁剪个别工具的 schema（目前只有 local_exec_command 的 conda / WSL 字段）。"""
     caps = executor_union_caps(online_executors)
-    return [
-        _project_local_exec_command_tool_for_caps(t, caps) if (t.get("function") or {}).get("name") == "local_exec_command" else t
-        for t in tools
-    ]
+    out: List[Dict[str, Any]] = []
+    for t in tools:
+        t_fn: Dict[str, Any] = t.get("function") or {}
+        out.append(_project_local_exec_command_tool_for_caps(t, caps) if t_fn.get("name") == "local_exec_command" else t)
+    return out
 
 
 def build_available_tools_for_chat(
@@ -322,6 +337,7 @@ def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
     """
     if not isinstance(raw, dict):
         return None
+    raw = cast(Dict[str, Any], raw)
     src = str(raw.get("source") or "").strip().lower()
     if src not in ("github", "clawhub"):
         return None
@@ -332,6 +348,7 @@ def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
         out["installed_version"] = str(raw["installed_version"]).strip()[:200]
     gh = raw.get("github")
     if isinstance(gh, dict):
+        gh = cast(Dict[str, Any], gh)
         url = str(gh.get("url") or "").strip()[:2000]
         ref = str(gh.get("ref") or "").strip()[:200]
         gho: Dict[str, str] = {}
@@ -345,6 +362,7 @@ def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
             out["github"] = gho
     ch = raw.get("clawhub")
     if isinstance(ch, dict):
+        ch = cast(Dict[str, Any], ch)
         reg = str(ch.get("registry") or "clawhub").strip()[:64] or "clawhub"
         slug = str(ch.get("slug") or "").strip()[:200]
         ver = str(ch.get("version") or "").strip()[:200]
@@ -365,14 +383,16 @@ def _sanitize_skill_source_payload(raw: Any) -> Optional[Dict[str, Any]]:
         return None
     return out
 
-def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:
+def _normalize_workspace_skills_list(raw: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 供 conversation_system/flops_runner.py 与 routers/admin.py 消费（跨文件用法，本文件独立视角看不到）
     """规范化执行端上报的 workspace_skills（写入 Redis / 注入 runtime）。skill_source 为安装来源缓存，非权威。"""
     if not isinstance(raw, list):
         return []
+    raw = cast(List[Any], raw)
     out: List[Dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
+        item = cast(Dict[str, Any], item)
         slug = str(item.get("skill_slug") or "").strip()
         if not slug:
             continue

@@ -17,7 +17,7 @@ import base64
 import sqlite3
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -67,7 +67,7 @@ async def create_recording(
         raise HTTPException(status_code=400, detail="audio is empty")
 
     rec_id = uuid.uuid4().hex
-    created_at = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     conn = _get_conn()
     conn.execute(
         "INSERT INTO dev_recordings (id, title, transcribed_text, duration_ms, audio_data, created_at)"

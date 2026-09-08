@@ -8,9 +8,9 @@ Mobile (android) 暂时未在 upload 接口存 changelog，本轮跳过；后端
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 
 from releasing_system.catalog import (
     CORE_RELEASE_META_VERSIONS_SET,
@@ -19,15 +19,18 @@ from releasing_system.catalog import (
     semver_tuple,
 )
 
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
-def _get_redis_user(request: Request):
+
+def _get_redis_user(request: Request) -> "SyncRedisLike":
     r = getattr(request.app.state, "redis_user", None)
     if r is None:
         raise HTTPException(status_code=503, detail="Service unavailable")
-    return r
+    return cast("SyncRedisLike", r)
 
 
-def _decode(raw) -> str:
+def _decode(raw: Any) -> str:
     if raw is None:
         return ""
     if isinstance(raw, bytes):
@@ -35,7 +38,7 @@ def _decode(raw) -> str:
     return str(raw)
 
 
-def _latest_published(rows: list) -> Optional[dict]:
+def _latest_published(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """rows: dict 列表，每项含 'version' 与 'published'；返回 published 中 semver 最大的一条。"""
     pub = [r for r in (rows or []) if r.get("published")]
     if not pub:
@@ -43,7 +46,7 @@ def _latest_published(rows: list) -> Optional[dict]:
     return max(pub, key=lambda r: semver_tuple(r.get("version") or ""))
 
 
-def _component_desktop(redis_client) -> dict:
+def _component_desktop(redis_client: "Optional[SyncRedisLike]") -> Dict[str, Any]:
     from releasing_system.desktop import list_releases as list_desktop_releases
 
     rows = list_desktop_releases(redis_client) or []
@@ -56,7 +59,7 @@ def _component_desktop(redis_client) -> dict:
     return {"latest_version": latest.get("version") or "", "changelog": cl}
 
 
-def _component_cli(redis_client) -> dict:
+def _component_cli(redis_client: "Optional[SyncRedisLike]") -> Dict[str, Any]:
     from releasing_system.cli import list_cli_releases
 
     rows = list_cli_releases(redis_client) or []
@@ -69,10 +72,10 @@ def _component_cli(redis_client) -> dict:
     return {"latest_version": latest.get("version") or "", "changelog": cl}
 
 
-def _component_core(redis_client) -> dict:
+def _component_core(redis_client: "Optional[SyncRedisLike]") -> Dict[str, Any]:
     if not redis_client:
         return {"latest_version": "", "changelog": []}
-    versions: list[str] = []
+    versions: List[str] = []
     for raw in redis_client.smembers(CORE_RELEASE_META_VERSIONS_SET) or []:
         v = _decode(raw).strip()
         if v:
@@ -87,11 +90,13 @@ def _component_core(redis_client) -> dict:
     }
 
 
-def register_about_components_routes(app) -> None:
+def register_about_components_routes(app: FastAPI) -> None:
     redis_dep = Depends(_get_redis_user)
 
     @app.get("/api/about/components")
-    async def get_about_components(redis_client=redis_dep):
+    async def get_about_components(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        redis_client: "SyncRedisLike" = redis_dep,
+    ) -> Dict[str, Any]:
         """公开：返回 desktop / cli / core 三家的最新已发布版本号与 changelog 列表。"""
         return {
             "desktop": _component_desktop(redis_client),

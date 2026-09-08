@@ -19,8 +19,7 @@ from __future__ import annotations
 
 import re
 import shlex
-import copy
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # 本地工具超时策略（与 FlopsDesktop python_core 执行端一致）：
 # - TOOL_TIMEOUT_CAP_SECONDS：全链路硬上限（24h，近似「不超时」）。
@@ -140,7 +139,7 @@ def _validate_local_exec_env_profile_args(args: Dict[str, Any]) -> Optional[str]
     """
     selected: List[Tuple[str, str]] = []
     for key in _LOCAL_EXEC_ENV_PROFILE_KEYS:
-        v = str((args or {}).get(key) or "").strip()
+        v = str(args.get(key) or "").strip()
         if v:
             selected.append((key, v))
     if not selected:
@@ -236,7 +235,7 @@ def _project_local_exec_command_tool_for_caps(
     不会改动输入对象：仅当需要裁剪时返回 deepcopy。
     """
     try:
-        fn = tool.get("function") or {}
+        fn: Dict[str, Any] = tool.get("function") or {}
         if fn.get("name") != "local_exec_command":
             return tool
     except Exception:
@@ -249,8 +248,9 @@ def _project_local_exec_command_tool_for_caps(
     import copy as _copy
 
     cloned = _copy.deepcopy(tool)
-    params = ((cloned.get("function") or {}).get("parameters") or {})
-    props = params.get("properties") or {}
+    fn_clone: Dict[str, Any] = cloned.get("function") or {}
+    params: Dict[str, Any] = fn_clone.get("parameters") or {}
+    props: Dict[str, Any] = params.get("properties") or {}
     if not has_conda:
         for k in ("conda_env", "conda_prefix"):
             props.pop(k, None)
@@ -259,7 +259,7 @@ def _project_local_exec_command_tool_for_caps(
     params["properties"] = props
 
     # 重新拼描述：按缺失能力拼对应说明
-    fn2 = cloned.get("function") or {}
+    fn2: Dict[str, Any] = cloned.get("function") or {}
     desc_parts = [
         "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。",
         "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。",

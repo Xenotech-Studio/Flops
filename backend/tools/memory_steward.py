@@ -13,9 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Callable, Dict, List, Optional
-
-from redis import Redis
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, cast
 
 from helpers.model_config import MODEL_PRICE_REFERENCE
 from usage_system.metering import ConversationUsageTracker, merge_usage_stats
@@ -26,6 +24,9 @@ from memory_system.steward import (
     run_memory_steward_after_turn_sync,
 )
 from conversation_system.store import patch_conversation_root_meta
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +41,12 @@ def _conversation_id_from_conv_redis_key(conv_redis_key: str, user_id: str) -> s
 
 
 async def _run_memory_steward_background(
-    r: Redis,
+    r: "SyncRedisLike",
     user_id: str,
     conv_redis_key: str,
     chat_run_id: str,
     agent_id: str,
-    messages_for_steward: List[dict],
+    messages_for_steward: List[Dict[str, Any]],
     main_model_id: str,
     request_id: str,
     request_start_time: float,
@@ -117,11 +118,12 @@ async def _run_memory_steward_background(
         if not raw:
             return
         conv = json.loads(raw)
-        _patch = {
+        _patch: Dict[str, Any] = {
             "usage_stats": merge_usage_stats(conv.get("usage_stats"), delta, MODEL_PRICE_REFERENCE),
         }
         _ur = conv.get("usage_runs")
         if isinstance(_ur, list) and _ur:
+            _ur = cast(List[Dict[str, Any]], _ur)
             last = _ur[-1]
             if last.get("run_id") == chat_run_id:
                 last["usage"] = merge_usage_stats(last.get("usage") or {}, delta, MODEL_PRICE_REFERENCE)
@@ -172,13 +174,13 @@ async def _get_memory_steward_lock(user_id: str, agent_id: str) -> asyncio.Lock:
         return lk
 
 
-async def _run_memory_steward_background_serialized(
-    r: Redis,
+async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_memory.py 与 server.py 引用
+    r: "SyncRedisLike",
     user_id: str,
     conv_redis_key: str,
     chat_run_id: str,
     agent_id: str,
-    messages_for_steward: List[dict],
+    messages_for_steward: List[Dict[str, Any]],
     main_model_id: str,
     request_id: str,
     request_start_time: float,

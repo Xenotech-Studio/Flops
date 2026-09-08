@@ -6,7 +6,7 @@ API Key 来源：传入参数 → config.SERPAPI_API_KEY → 环境变量 SERPAP
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Dict, List, cast
 
 from common.proxy_config import get_proxy_url
 
@@ -38,7 +38,7 @@ def serpapi_web_search(
     key = (api_key or "").strip()
     if not key:
         try:
-            import config as _config
+            import config as _config  # type: ignore
             key = (getattr(_config, "SERPAPI_API_KEY", "") or "").strip()
         except Exception:
             pass
@@ -76,7 +76,7 @@ def serpapi_web_search(
             # 强制走代理，且不读 env（确定行为，不靠泄漏的 env 碰运气）
             r = httpx.get(base, params=params, timeout=30, proxy=get_proxy_url(), trust_env=False)
             r.raise_for_status()
-            data = r.json()
+            data: Dict[str, Any] = r.json()
         except httpx.HTTPStatusError as e:
             logger.warning("SerpAPI HTTP 错误 query=%s: %s", query[:50], e)
             results_by_query[query] = []
@@ -90,11 +90,12 @@ def serpapi_web_search(
         if err:
             return {"success": False, "error": "SerpAPI: %s" % (err if isinstance(err, str) else str(data))}
 
-        organic = data.get("organic_results") or []
+        organic: List[Any] = data.get("organic_results") or []
         direct: list[dict[str, Any]] = []
         for item in organic:
             if not isinstance(item, dict):
                 continue
+            item = cast(Dict[str, Any], item)
             url = (item.get("link") or item.get("url") or "").strip()
             if not url:
                 continue

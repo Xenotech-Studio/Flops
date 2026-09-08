@@ -8,25 +8,25 @@ Server.py includes this with ``app.include_router(_r_admin)``.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
-import random
 import time
-import traceback
-from datetime import datetime, timedelta
+from datetime import datetime
 import copy
 import re
 import uuid
 from pathlib import Path
 from datetime import timezone
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tuple, cast
 
 import httpx
 from fastapi import (
-    APIRouter, BackgroundTasks, Body, Cookie, Depends, Header, HTTPException, Query,
+    APIRouter, BackgroundTasks, Body, Cookie, Depends, FastAPI, Header, HTTPException, Query,
 )
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 # 真实模块（抽取时这些 import 指向的路径是臆造的，从未存在；下面是查实后的真实位置）
 from llm_system import official_subscription as _official_subscription
@@ -34,7 +34,6 @@ from conversation_system.compress import context_compress_enabled
 from llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
 from llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
 from llm_system.wire_prep import materialize_image_urls_as_base64_for_model
-from user_system.user_apis import get_user_id_from_token
 from user_system import self_userinfo_keys_mask
 
 # 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
@@ -54,7 +53,7 @@ def get_current_user_id(
         authorization=authorization, estore_access_token=estore_access_token
     )
 from database import hybrid_store
-from database.hybrid_store import _float_to_iso as _iso_str
+from database.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
 import litellm
 
 router = APIRouter()
@@ -69,10 +68,86 @@ logger = logging.getLogger(__name__)
 # 注入完整性由 scripts/check_admin_deps.py 静态保证：AST 扫描本文件所有
 # 未解析名字，必须为空。新增引用 server.py 符号时，务必同步加进 server.py 的
 # 注入字典，否则该 admin 端点会在被调用时才炸 NameError。
-redis_client_user = None
+redis_client_user: "SyncRedisLike" = None  # pyright: ignore[reportAssignmentType] —— 启动前占位；register_admin_routes 注入前不会真的服务请求，调用点按“进入请求处理时必非 None”的既有假设标注
+
+if TYPE_CHECKING:
+    # 以下符号均由 server.py 的 register_admin_routes(**deps) 在启动时写入本模块
+    # 命名空间（helper 函数 / 常量 / 子模块，深层 chat 内部：system prompt 构建、
+    # 投影估算、视觉能力探测……）。这里只是给 pyright 声明类型，从不在运行时执行
+    # （TYPE_CHECKING 恒 False），既不产生绑定也不改变“注入前引用即 NameError”的
+    # 既有语义；check_admin_deps.py 已同步识别并跳过本分支，注入完整性检查不受影响。
+    ADMIN_USER_IDS: Any
+    FLOPS_ADMIN_VISION_TEST_IMAGE_URL: Any
+    FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL: Any
+    FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT: Any
+    FLOPS_VISION_TEST_JUDGE_MODEL: Any
+    FLOPS_VISION_TEST_RUBRIC: Any
+    FLOPS_VISION_TEST_TEXT_READING_RUBRIC: Any
+    FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT: Any
+    FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT: Any
+    FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT: Any
+    FLOPS_VISION_TEST_THINKING_USER_PROMPT: Any
+    FLOPS_VISION_TEST_USER_PROMPT: Any
+    ROUTE_RESOURCE_NODE_ID_HEADER: Any
+    _LLM_EXECUTOR_SELECTION_POLICY: Any
+    _LLM_RUNTIME_GLOSSARY: Any
+    _VISION_TEST_KINDS: Any
+    _get_model_vision_capabilities: Any
+    _list_online_local_executors: Any
+    _load_all_admin_vision_row_states: Any
+    _load_executor_memory: Any
+    _maybe_apply_dashscope_context_cache: Any
+    _merge_opened_and_skill_overlay: Any
+    _normalize_ollama_chat_body: Any
+    _normalize_workspace_skills_list: Any
+    _persist_admin_vision_row_state_branch: Any
+    _persist_vision_capability: Any
+    _sanitize_body_for_ollama_proxy: Any
+    _session_default_device_id_for_prompt: Any
+    _skill_registry_http_token_proxy: Any
+    _skill_registry_tool_limit: Any
+    _vision_capability_ok_response: Any
+    _vision_capability_skip_response: Any
+    _write_llm_request_log: Any
+    app: Any
+    build_admin_llm_export_how: Any
+    build_all_models_catalog_map: Any
+    build_available_tools_for_chat: Any
+    build_chat_system_prompt_content: Any
+    build_llm_messages_with_context_projection: Any
+    build_llm_messages_with_read_pages_stripped: Any
+    build_platform_system_body_for_memory_dedupe: Any
+    build_runtime_context_dict: Any
+    check_access_token: Any
+    context_cache_effect_label: Any
+    ensure_agent_soul_file_exists: Any
+    ensure_user_has_at_least_one_agentf_soul: Any
+    envelope: Any
+    expand_canonical_to_llm_messages: Any
+    extract_context_cache_stats_from_usage: Any
+    filter_ui_hidden_models: Any
+    get_agent_memory_system_section_text: Any
+    get_available_domains: Any
+    get_conversation_model: Any
+    get_opened_package_prompts: Any
+    get_soul_text_for_agent: Any
+    get_tool_catalog_json: Any
+    iter_chat_completion_sse_via_resource_node: Any
+    list_agentf_soul_agent_ids: Any
+    llm_proxy_env_for_model: Any
+    parse_usage_from_chunk_or_response: Any
+    resource_node_hub: Any
+    skill_system: Any
+    srp_helper: Any
+    stream_extra_kwargs_for_usage: Any
+    supported_strengths_for_model: Any
+    thinking_kwargs_for_model: Any
+    thinking_kwargs_force: Any
+    tool_calls_name_first_in_messages: Any
+    wire_assistant_messages_for_model: Any
 
 
-def register_admin_routes(app, redis_client=None, **deps):
+def register_admin_routes(app: "FastAPI", redis_client: "Optional[SyncRedisLike]" = None, **deps: Any) -> None:
     """接线：注入运行期依赖 + 把 router 挂进 FastAPI app。
 
     Args:
@@ -93,7 +168,7 @@ def register_admin_routes(app, redis_client=None, **deps):
 
 
 
-def _flatten_conv_meta_for_api(conv: Dict[str, Any]) -> Dict[str, Any]:
+def _flatten_conv_meta_for_api(conv: Dict[str, Any]) -> Dict[str, Any]:  # pyright: ignore[reportUnusedFunction] —— 随 admin 抽取迁入的副本；server.py 会话列表端点实际用的是 database.hybrid_store._flatten_conv_meta 同名导入，这份留作本文件内其它端点未来复用的 helper
     """hybrid_store SQLite-shape (promoted columns + `meta` sub-dict) →
     legacy Redis-flat shape (all fields at top level) + ISO timestamps +
     None drop. Used by user-facing read endpoints that switched from
@@ -101,6 +176,7 @@ def _flatten_conv_meta_for_api(conv: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(conv)
     extras = out.pop("meta", None)
     if isinstance(extras, dict):
+        extras = cast(Dict[str, Any], extras)
         for k, v in extras.items():
             out.setdefault(k, v)
     if "created_at" in out:
@@ -187,8 +263,8 @@ async def admin_reload_server(
 
 @router.get("/api/admin/users")
 async def get_all_users(
-    filter_column: str = None,
-    filter_value: str = None,
+    filter_column: Optional[str] = None,
+    filter_value: Optional[str] = None,
     user_id: str = Depends(get_current_user_id)
 ):
     """管理员接口：获取所有用户列表（仅限管理员），支持筛选"""
@@ -196,10 +272,10 @@ async def get_all_users(
     if user_id not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
-    def _sync_load_users():
+    def _sync_load_users() -> List[Dict[str, Any]]:
         # HybridStore: SQLite-direct (users not yet dual-written; SQLite reflects
         # the migration snapshot — refresh by re-running scripts/migrate_redis_to_sqlite.py).
-        out = []
+        out: List[Dict[str, Any]] = []
         page_cursor = 1
         while True:
             batch = hybrid_store.list_users(page=page_cursor, page_size=500)
@@ -209,7 +285,7 @@ async def get_all_users(
                 # Mask sensitive fields (same as legacy) + drop SQLite-only
                 # timestamps that legacy Redis blob didn't carry (admin UI
                 # never displayed them).
-                u = {
+                u: Dict[str, Any] = {
                     k: v for k, v in user_info.items()
                     if k not in self_userinfo_keys_mask
                     and k not in ("created_at", "updated_at")
@@ -238,7 +314,7 @@ async def get_all_users(
 
 @router.post("/api/admin/official-subscription")
 async def admin_set_official_subscription(
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """管理员接口：设置某用户的订阅档位。
@@ -273,7 +349,7 @@ async def validate_login_get(user_id: str = "", access_token: str = ""):
     tok = (access_token or "").strip()
     if not uid or not tok:
         raise HTTPException(status_code=401, detail="user_id and access_token are required")
-    if redis_client_user is None:
+    if redis_client_user is None:  # pyright: ignore[reportUnnecessaryComparison] —— 类型标注为非 Optional 便于消掉调用点的 reportOptionalMemberAccess 级联；启动注入前实际仍可能是 None
         raise HTTPException(status_code=503, detail="user store not ready")
     try:
         authed, device_name = check_access_token(tok, uid, redis_client_user)
@@ -355,8 +431,8 @@ async def admin_create_user(
 
 @router.get("/api/admin/conversations")
 async def get_all_conversations(
-    filter_column: str = None,
-    filter_value: str = None,
+    filter_column: Optional[str] = None,
+    filter_value: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1),
     user_id: str = Depends(get_current_user_id)
@@ -407,7 +483,7 @@ async def get_all_conversations(
     return await asyncio.to_thread(_sync_load_conversations)
 
 @router.get("/api/admin/column-widths")
-async def get_column_widths(user_id: str = Depends(get_current_user_id)):
+async def get_column_widths(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """获取用户的列宽设置（仅限管理员）"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
@@ -416,7 +492,7 @@ async def get_column_widths(user_id: str = Depends(get_current_user_id)):
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    
+
     # 从 Redis 获取列宽设置
     column_widths_key = f"admin_column_widths:{user_id}"
     if redis_client_user.exists(column_widths_key):
@@ -426,7 +502,7 @@ async def get_column_widths(user_id: str = Depends(get_current_user_id)):
         return {}
 
 @router.post("/api/admin/column-widths")
-async def save_column_widths(column_widths: dict, user_id: str = Depends(get_current_user_id)):
+async def save_column_widths(column_widths: Dict[str, Any], user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """保存用户的列宽设置（仅限管理员）"""
     # 检查用户是否是管理员
     key = f"user:{user_id}"
@@ -435,11 +511,11 @@ async def save_column_widths(column_widths: dict, user_id: str = Depends(get_cur
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    
+
     # 保存列宽设置到 Redis
     column_widths_key = f"admin_column_widths:{user_id}"
     redis_client_user.set(column_widths_key, json.dumps(column_widths))
-    
+
     return {"message": "Column widths saved successfully", "column_widths": column_widths}
 
 
@@ -460,7 +536,7 @@ def _admin_connectivity_smoke_messages(user_content: Optional[str] = None) -> Li
 
 def _openai_sse_delta_append_thinking(delta: Dict[str, Any], thinking_parts: List[str]) -> None:
     """从 Chat Completions 流式 delta 抽取 reasoning/thinking 片段（多供应商字段名不一）。"""
-    if not isinstance(delta, dict):
+    if not isinstance(delta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— delta 最终来自第三方 SSE/JSON 解析链路，标注类型不保证运行时真是 dict
         return
     for key in ("reasoning_content", "thinking", "reasoning"):
         v = delta.get(key)
@@ -496,10 +572,12 @@ async def _collect_openai_chat_sse_reply_and_thinking(
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
-                for ch in obj.get("choices") or []:
+                choices: List[Any] = obj.get("choices") or []
+                for ch in choices:
                     if not isinstance(ch, dict):
                         continue
-                    delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                    ch = cast(Dict[str, Any], ch)
+                    delta = cast(Dict[str, Any], ch.get("delta") if isinstance(ch.get("delta"), dict) else {})
                     c = delta.get("content")
                     if isinstance(c, str) and c:
                         parts.append(c)
@@ -518,8 +596,11 @@ async def _admin_litellm_stream_collect_reply_and_thinking(
     if tools:
         _kw["tools"] = tools
     # 温度经统一出口下发：gpt-5*/k3 锁 1（不传），GLM 系（智谱区间开，0 不可取）抬到 0.01
-    stream = await litellm.acompletion(
-        model=model, messages=messages, stream=True, **_temperature_kwargs(model, 0), **_kw
+    stream = cast(
+        "litellm.CustomStreamWrapper",
+        await litellm.acompletion(  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 标成 Union 返回，stream=True 时运行时恒为 CustomStreamWrapper
+            model=model, messages=messages, stream=True, **_temperature_kwargs(model, 0), **_kw
+        ),
     )
     parts: List[str] = []
     thinking_parts: List[str] = []
@@ -537,10 +618,13 @@ async def _admin_litellm_stream_collect_reply_and_thinking(
                         if isinstance(tv, str) and tv:
                             thinking_parts.append(tv)
             elif isinstance(chunk, dict):
-                for ch in chunk.get("choices") or []:
+                chunk = cast(Dict[str, Any], chunk)
+                choices2: List[Any] = chunk.get("choices") or []
+                for ch in choices2:
                     if not isinstance(ch, dict):
                         continue
-                    d = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                    ch = cast(Dict[str, Any], ch)
+                    d = cast(Dict[str, Any], ch.get("delta") if isinstance(ch.get("delta"), dict) else {})
                     c = d.get("content")
                     if isinstance(c, str) and c:
                         parts.append(c)
@@ -583,8 +667,10 @@ def _litellm_nonstream_message_content(resp: Any) -> str:
         ch = choices[0]
         msg = getattr(ch, "message", None)
         if msg is None and isinstance(ch, dict):
+            ch = cast(Dict[str, Any], ch)
             msg = ch.get("message")
         if isinstance(msg, dict):
+            msg = cast(Dict[str, Any], msg)
             c = msg.get("content")
             if isinstance(c, str):
                 return c.strip()
@@ -593,10 +679,15 @@ def _litellm_nonstream_message_content(resp: Any) -> str:
             if isinstance(c, str):
                 return c.strip()
     if isinstance(resp, dict):
-        chs = resp.get("choices") or []
+        resp = cast(Dict[str, Any], resp)
+        chs: List[Any] = resp.get("choices") or []
         if chs and isinstance(chs[0], dict):
-            msg = chs[0].get("message") or {}
-            c = msg.get("content") if isinstance(msg, dict) else None
+            ch0 = cast(Dict[str, Any], chs[0])
+            msg: Any = ch0.get("message") or {}
+            c = None
+            if isinstance(msg, dict):
+                msg = cast(Dict[str, Any], msg)
+                c = msg.get("content")
             if isinstance(c, str):
                 return c.strip()
     return ""
@@ -616,6 +707,7 @@ def _parse_vision_judge_json(text: str) -> Dict[str, Any]:
         obj = json.loads(s)
         if not isinstance(obj, dict):
             return {"pass": False, "reason": "评委 JSON 非对象", "raw": s[:800]}
+        obj = cast(Dict[str, Any], obj)
         p = obj.get("pass")
         ok = p is True or (isinstance(p, str) and p.lower() in ("true", "yes", "1"))
         reason = obj.get("reason") or obj.get("explain") or ""
@@ -684,7 +776,7 @@ def _judge_text_reading_hardcoded(subject_reply: str) -> Dict[str, Any]:
         if amount_ok and dt_ok:
             matched.append(label)
         else:
-            why = []
+            why: List[str] = []
             if not amount_ok:
                 why.append("金额缺")
             if not dt_ok:
@@ -759,7 +851,7 @@ async def _admin_run_vision_test_judge(
                 "judge_litellm_kwargs": j_kw,
             },
         )
-    resp = await litellm.acompletion(
+    resp = await litellm.acompletion(  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 参数/返回标成部分 Unknown，下游 _litellm_nonstream_message_content 本就按 Any 处理
         model=j_model, messages=messages, stream=False, temperature=0, **j_kw
     )
     text = _litellm_nonstream_message_content(resp)
@@ -797,12 +889,13 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
     if not uid:
         raise ValueError("user_id required")
 
-    online_executors = _list_online_local_executors(uid) if redis_client_user else []
-    domains = get_available_domains() or []
+    online_executors: List[Any] = _list_online_local_executors(uid) if redis_client_user else []
+    domains: List[Any] = get_available_domains() or []
     opened_packages: List[str] = []
     for d in domains:
         if not isinstance(d, dict):
             continue
+        d = cast(Dict[str, Any], d)
         p = str(d.get("path") or "").strip()
         if not p.startswith("/tools/"):
             continue
@@ -834,12 +927,13 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
     package_catalog = get_available_domains()
     opened_package_prompts = get_opened_package_prompts(effective_opened)
 
+    aids: List[Any]
     if redis_client_user:
         ensure_user_has_at_least_one_agentf_soul(redis_client_user, uid)
         aids = list_agentf_soul_agent_ids(redis_client_user, uid)
     else:
         aids = []
-    bound_agent_id = aids[0] if aids else "default"
+    bound_agent_id: Any = aids[0] if aids else "default"
     if redis_client_user:
         ensure_agent_soul_file_exists(redis_client_user, uid, bound_agent_id)
         soul_raw = get_soul_text_for_agent(redis_client_user, uid, bound_agent_id)
@@ -904,7 +998,7 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
     else:
         user_msg = {"role": "user", "content": user_prompt_text}
     messages = [system_msg, user_msg]
-    meta = {
+    meta: Dict[str, Any] = {
         "bound_agent_id": bound_agent_id,
         "opened_tool_packages_count": len(opened_packages),
         "tools_count": len(available_tools),
@@ -914,7 +1008,7 @@ def _build_admin_vision_test_full_agent_like_messages_and_tools(
 
 
 @router.get("/api/admin/resource-nodes")
-async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id)):
+async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """管理员：当前已通过 WebSocket 连接并完成 REGISTER 的 Resource Node 列表（node_id、上报模型）。"""
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
@@ -927,7 +1021,7 @@ async def admin_list_resource_nodes(user_id: str = Depends(get_current_user_id))
 
 
 @router.get("/api/admin/model-runtime-params")
-async def admin_list_model_runtime_params(user_id: str = Depends(get_current_user_id)):
+async def admin_list_model_runtime_params(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """管理员：模型运行时参数表（Redis flops:model_runtime_params，键 market_id）。
 
     返回 params（已配的全表）+ models（当前在线资源节点上报的 flops 模型，含节点上报窗口），
@@ -946,7 +1040,7 @@ async def admin_list_model_runtime_params(user_id: str = Depends(get_current_use
     from conversation_system.compress import model_max_input_tokens_for
     from helpers.model_config import node_reported_context_window
 
-    rows = []
+    rows: List[Dict[str, Any]] = []
     for mid in resource_node_hub.get_flops_model_union():
         rows.append(
             {
@@ -1162,7 +1256,8 @@ async def admin_resource_nodes_test_chat(
     chosen_model = req_model
     if not chosen_model:
         for n in nodes:
-            for m in n.get("models") or []:
+            models_list: List[Any] = n.get("models") or []
+            for m in models_list:
                 s = str(m).strip()
                 if s:
                     chosen_model = s
@@ -1198,7 +1293,7 @@ async def admin_resource_nodes_test_chat(
         )
     except HTTPException as e:
         det = e.detail
-        msg = det if isinstance(det, str) else str(det)
+        msg = det if isinstance(det, str) else str(det)  # pyright: ignore[reportUnnecessaryIsInstance] —— starlette 基类把 self.detail 收窄成 str，但 FastAPI 子类构造签名标 Any；late-bound 的 iter_chat_completion_sse_via_resource_node 完全可能抛非 str detail
         return {
             "ok": False,
             "model": chosen_model,
@@ -1260,7 +1355,8 @@ async def admin_llm_gateway_test_chat(
             chosen_ollama = req_model_raw
     else:
         for n in nodes:
-            for m in n.get("models") or []:
+            models_list: List[Any] = n.get("models") or []
+            for m in models_list:
                 s = str(m).strip()
                 if s:
                     chosen_ollama = s
@@ -1295,7 +1391,7 @@ async def admin_llm_gateway_test_chat(
     path = "/api/llm/v1/chat/completions"
     # 旧版 httpx 的 ASGITransport 不支持 lifespan= 参数（Python 3.10 / 常见服务器环境）
     try:
-        transport = httpx.ASGITransport(app=app, lifespan="off")
+        transport = httpx.ASGITransport(app=app, lifespan="off")  # pyright: ignore[reportCallIssue] —— 当前锁定的 httpx 版本签名没有 lifespan 参数，新版才有；try/except TypeError 就是为了兼容两边
     except TypeError:
         transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://flops-internal", timeout=120.0) as client:
@@ -1355,7 +1451,8 @@ async def admin_llm_gateway_test_litellm(
 
     if not logical:
         for n in resource_node_hub.snapshot_connected_nodes():
-            for m in n.get("models") or []:
+            models_list: List[Any] = n.get("models") or []
+            for m in models_list:
                 s = str(m).strip()
                 if s:
                     logical = f"flops/{s}" if not s.startswith("flops/") else s
@@ -1487,7 +1584,10 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         _completion_kw["tools"] = _tools_req
 
     call_start_ts = time.monotonic()
-    stream = await litellm.acompletion(**_completion_kw)
+    stream = cast(
+        "litellm.CustomStreamWrapper",
+        await litellm.acompletion(**_completion_kw),  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 标成 Union 返回，stream=True 时运行时恒为 CustomStreamWrapper
+    )
 
     parts: List[str] = []
     thinking_parts: List[str] = []
@@ -1502,7 +1602,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         try:
             _u_raw = getattr(chunk, "usage", None)
             if _u_raw is None and isinstance(chunk, dict):
-                _u_raw = chunk.get("usage")
+                _u_raw = chunk.get("usage")  # pyright: ignore[reportUnknownMemberType] —— litellm ModelResponseStream 自带的 .get() 桩未标注参数类型，第三方库限制
             if _u_raw is not None:
                 last_stream_usage_raw = _u_raw
             _pu = parse_usage_from_chunk_or_response(chunk)
@@ -1524,12 +1624,15 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
                         if isinstance(tv, str) and tv:
                             thinking_parts.append(tv)
             elif isinstance(chunk, dict):
-                for ch in chunk.get("choices") or []:
+                chunk = cast(Dict[str, Any], chunk)
+                choices3: List[Any] = chunk.get("choices") or []
+                for ch in choices3:
                     if not isinstance(ch, dict):
                         continue
+                    ch = cast(Dict[str, Any], ch)
                     if ch.get("finish_reason"):
                         stream_finish_reason = str(ch.get("finish_reason"))
-                    d = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+                    d = cast(Dict[str, Any], ch.get("delta") if isinstance(ch.get("delta"), dict) else {})
                     c = d.get("content")
                     if isinstance(c, str) and c:
                         parts.append(c)
@@ -1705,19 +1808,18 @@ async def admin_vision_test_run(
     避免每个 return 点手动加调用容易漏。
     """
     out = await _admin_vision_test_run_impl(body=body, user_id=user_id)
-    if isinstance(out, dict):
-        mid = out.get("model_id")
-        tk = out.get("vision_test_kind")
-        # "前置错误"分支不含这俩字段（解析失败 / 上下文构造失败），不写 row state。
-        if mid and tk:
-            _persist_admin_vision_row_state_branch(mid, tk, out)
+    mid = out.get("model_id")
+    tk = out.get("vision_test_kind")
+    # "前置错误"分支不含这俩字段（解析失败 / 上下文构造失败），不写 row state。
+    if mid and tk:
+        _persist_admin_vision_row_state_branch(mid, tk, out)
     return out
 
 
 async def _admin_vision_test_run_impl(
     body: Optional[Dict[str, Any]],
     user_id: str,
-):
+) -> Dict[str, Any]:
     """
     管理员：对指定 logical model_id 跑一次看图任务（OpenAI 式 image_url），
     再用裁判模型（FLOPS_VISION_TEST_JUDGE_MODEL）对被测回复打分。
@@ -1818,7 +1920,7 @@ async def _admin_vision_test_run_impl(
                     admin_uid, image_url, p
                 )
                 return _msgs
-            except Exception as exc:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 return None
         return _admin_vision_test_multimodal_messages(image_url, p)
 
@@ -2345,8 +2447,8 @@ async def _admin_vision_test_run_impl(
 
 @router.get("/api/admin/messages")
 async def get_all_messages(
-    filter_column: str = None,
-    filter_value: str = None,
+    filter_column: Optional[str] = None,
+    filter_value: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1),
     user_id: str = Depends(get_current_user_id)
@@ -2401,7 +2503,7 @@ async def get_all_messages(
     return await asyncio.to_thread(_sync_load_messages)
 
 
-def _format_message_metadata_for_llm_export(meta: dict) -> str:
+def _format_message_metadata_for_llm_export(meta: Dict[str, Any]) -> str:
     """与 chat_stream 内 _format_message_metadata 同口径（user 消息 metadata 展开为前插 system 行）。"""
     parts: List[str] = []
     if meta.get("timestamp"):
@@ -2482,7 +2584,7 @@ async def admin_conversation_llm_history_export(
             # system / tools schema 的尺寸读 run 落库的纯数字投影快照（system 唯一定义在 Runner，
             # 这里不再另拼一套估长）；从未跑过 run 的对话取 0。
             _snap = conv_work.get("context_projection_snapshot")
-            _snap = _snap if isinstance(_snap, dict) else {}
+            _snap = cast(Dict[str, Any], _snap) if isinstance(_snap, dict) else {}
             _primary_cc = int(_snap.get("primary_system_l1_chars") or 0)
             _tools_cc = int(_snap.get("tools_schema_l1_chars") or 0)
             llm_messages = build_llm_messages_with_context_projection(
@@ -2515,8 +2617,8 @@ async def admin_conversation_llm_history_export(
 
 @router.get("/api/admin/context-compress")
 async def admin_list_context_compress(
-    filter_column: str = None,
-    filter_value: str = None,
+    filter_column: Optional[str] = None,
+    filter_value: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1),
     user_id: str = Depends(get_current_user_id),
@@ -2545,7 +2647,7 @@ async def admin_list_context_compress(
                 active: Optional[Dict[str, Any]] = None
                 if isinstance(active_id, str):
                     for s in summaries:
-                        if isinstance(s, dict) and s.get("id") == active_id:
+                        if s.get("id") == active_id:
                             active = s
                             break
                 rows.append({
@@ -2601,15 +2703,19 @@ async def admin_context_compress_detail(
         if not conv_data:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        summaries = conv_data.get("context_summaries") or []
+        summaries: Any = conv_data.get("context_summaries") or []
         if not isinstance(summaries, list):
             summaries = []
+        summaries = cast(List[Any], summaries)
+
         # compaction.created_at 仍是 float epoch；为兼容旧前端转成 ISO 字符串
-        summaries = [
-            {**s, "created_at": _iso_str(s.get("created_at"))}
-            if isinstance(s, dict) else s
-            for s in summaries
-        ]
+        def _iso_compaction_created_at(s: Any) -> Any:
+            if isinstance(s, dict):
+                s = cast(Dict[str, Any], s)
+                return {**s, "created_at": _iso_str(s.get("created_at"))}
+            return s
+
+        summaries = [_iso_compaction_created_at(s) for s in summaries]
 
         return {
             "conversation_id": conv_data.get("id"),

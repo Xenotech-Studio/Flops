@@ -5,14 +5,16 @@ from __future__ import annotations
 import logging
 
 import json
-import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 import app_state
 from tools.navigation import set_redis_client
 from tools.registry import ToolContext, dispatch_tool
-from tools.chat_toolset import _required_package_path_for_tool_name, _try_persist_auto_open_tool_package
-from tools.tool_routing import _is_resource_node_routed_tool
+from tools.chat_toolset import (
+    _required_package_path_for_tool_name,  # pyright: ignore[reportPrivateUsage]
+    _try_persist_auto_open_tool_package,  # pyright: ignore[reportPrivateUsage]
+)
+from tools.tool_routing import _is_resource_node_routed_tool  # pyright: ignore[reportPrivateUsage]
 
 
 logger = logging.getLogger(__name__)
@@ -42,14 +44,14 @@ def set_resource_node_executor(fn: Any) -> None:
 
 _EXEC_STREAM_RAW_ACCUM_CAP = 262144
 
-def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: dict) -> Dict[str, Any]:
+def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: Dict[str, Any]) -> Dict[str, Any]:  # pyright: ignore[reportUnusedFunction] —— 供 conversation_system/flops_runner.py 打断回看链路消费（跨文件用法，本文件独立视角看不到）
     """把一条流式 delta 合并进累计结果 acc（镜像前端 mergeToolResultChunk，原地修改并返回 acc）。
     用于打断时把进行中工具的已流式产出（stdout / executor_elapsed_seconds 等）落库，供卡片回看
     输出与已运行时长。仅做根浅合并：stdout_append 追加、set 浅覆盖、readings/pages 逐键合并；
     patches 等复杂增量忽略（打断回看价值低）。"""
-    if not isinstance(acc, dict):
+    if not isinstance(acc, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
         acc = {}
-    if not isinstance(delta, dict):
+    if not isinstance(delta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
         return acc
     sa = delta.get("stdout_append")
     if isinstance(sa, str) and sa:
@@ -61,28 +63,35 @@ def _merge_tool_result_chunk_delta(acc: Dict[str, Any], delta: dict) -> Dict[str
         acc["stdout"] = _new
     s = delta.get("set")
     if isinstance(s, dict):
+        s = cast(Dict[str, Any], s)
         for k, v in s.items():
             acc[k] = v
     for _key, _field in (("readings_by_url", "readings"), ("pages_by_url", "pages")):
         d = delta.get(_key)
         if isinstance(d, dict) and d:
-            base = acc.get(_field)
-            base = dict(base) if isinstance(base, dict) else {}
+            d = cast(Dict[str, Any], d)
+            base_raw = acc.get(_field)
+            base: Dict[str, Any]
+            if isinstance(base_raw, dict):
+                base_raw = cast(Dict[str, Any], base_raw)
+                base = dict(base_raw)
+            else:
+                base = {}
             base.update(d)
             acc[_field] = base
     return acc
 
 def _auto_resolve_tool_domains_for_execute(
     function_name: str,
-    tool_domains: list,
+    tool_domains: Optional[List[str]],
     *,
     user_id: str,
     conversation_id: str,
-) -> list:
+) -> List[str]:
     """
     模型未先 open_tool_packages 即调用子包内工具时，将对应包路径并入会话并扩展本轮 tool_domains。
     """
-    td = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]
+    td = [d for d in (tool_domains or []) if isinstance(d, str) and d.strip()]  # pyright: ignore[reportUnnecessaryIsInstance] —— tool_domains 源自会话元数据/请求体，声明类型未必被运行时遵守
     need = _required_package_path_for_tool_name(function_name)
     if need and need not in td:
         if _try_persist_auto_open_tool_package(user_id, conversation_id, need):
@@ -90,13 +99,13 @@ def _auto_resolve_tool_domains_for_execute(
     return td
 
 async def execute_tool(
-    tool_call,
+    tool_call: Any,
     *,
-    tool_domains: list,
+    tool_domains: List[str],
     user_id: str,
     conversation_id: str,
     client_ip: Optional[str] = None,
-    stream_sink: Optional[Callable[[dict], None]] = None,
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
     flops_authorization: Optional[str] = None,
     session: Any = None,
     runtime: Any = None,
@@ -108,13 +117,17 @@ async def execute_tool(
     无 stream_sink 形参的 handler：正常 return；聊天侧仍会先推空 chunk 再推最终 tool_result。
     """
     function_name = tool_call.function.name
-    arguments = json.loads(tool_call.function.arguments) if isinstance(tool_call.function.arguments, str) else tool_call.function.arguments
+    _raw_arguments = tool_call.function.arguments
+    if isinstance(_raw_arguments, str):
+        arguments: Dict[str, Any] = json.loads(_raw_arguments)
+    else:
+        arguments = _raw_arguments
 
     # 向后兼容旧工具名（历史会话 / 旧 prompt）。读页三代旧名都并进 fetch_url_rendered：
     # read_pages / read_page_subagent 是概括路径，补 summarize=True 保持原语义。
     if function_name in ("read_pages", "read_page_subagent"):
         function_name = "fetch_url_rendered"
-        if isinstance(arguments, dict) and "summarize" not in arguments:
+        if isinstance(arguments, dict) and "summarize" not in arguments:  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
             arguments["summarize"] = True
     elif function_name in ("fetch_pages_plain_text", "read_page_raw"):
         function_name = "fetch_url_rendered"
@@ -174,7 +187,7 @@ class _FlopsToolExecutor:
     behavior 1:1 — no logic moved, same kwargs in, same result out.
     """
 
-    async def execute(self, call, ctx: "ToolContext"):
+    async def execute(self, call: Any, ctx: "ToolContext") -> Any:
         return await execute_tool(
             call,
             tool_domains=ctx.tool_domains,
@@ -199,7 +212,7 @@ class _FlopsLLMClient:
     能被"构造一次、服务所有请求"的前提。
     """
 
-    async def acompletion(self, **kw):
+    async def acompletion(self, **kw: Any) -> Any:
         return await _llm_stream_client.acompletion(**kw)
 
 _flops_tool_executor = _FlopsToolExecutor()

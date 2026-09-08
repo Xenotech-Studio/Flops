@@ -21,6 +21,8 @@ RN 侧 onMessage 收到后关闭 WebView 并把 ticket/randstr 交给发码请�
 
 from __future__ import annotations
 
+from typing import Any
+
 # SDK 地址与 Web 端 (FlopsWeb/src/utils/captcha.js) 保持一致：验证码 2.0。
 # 官方明确要求动态加载，不可自行下载内联，否则无法更新对抗策略。
 CAPTCHA_SDK_URL = "https://turing.captcha.qcloud.com/TJCaptcha.js"
@@ -129,7 +131,7 @@ _CAPTCHA_HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
-def render_captcha_page(captcha_app_id) -> str:
+def render_captcha_page(captcha_app_id: Any) -> str:
     """把 CaptchaAppId 注入模板。app_id 来自 config，是纯数字的公开 ID。"""
     # 强制成数字字符串：既是格式校验，也顺手杜绝了往 JS 字符串里注入引号的可能
     app_id = str(captcha_app_id or "").strip()

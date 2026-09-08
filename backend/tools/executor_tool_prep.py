@@ -18,7 +18,7 @@ agent 看到的工具（``invoke_skill_on_executor``、``subagent_start``）与�
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, cast
 
 
 # ── invoke_skill ─────────────────────────────────────────────────────────────
@@ -30,7 +30,7 @@ def invoke_skill_inner_args(args: Dict[str, Any], slug: str) -> Dict[str, Any]:
     不该混进准备阶段的参数里。
     """
     inner: Dict[str, Any] = {"skill_slug": slug}
-    rel = args.get("skills_relative_path") if isinstance(args, dict) else None
+    rel = args.get("skills_relative_path") if isinstance(args, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— args 来自 LLM 工具调用参数，运行时类型不受静态声明保证（调用方也会传 None）
     if rel is not None and str(rel).strip():
         inner["skills_relative_path"] = str(rel).strip()
     return inner
@@ -45,7 +45,8 @@ def filter_overlay_packages(raw: Any, is_valid: Callable[[str], bool]) -> List[s
     """
     if not isinstance(raw, list):
         return []
-    return [p for p in raw if isinstance(p, str) and is_valid(p)]
+    raw_list = cast(List[Any], raw)
+    return [p for p in raw_list if isinstance(p, str) and is_valid(p)]
 
 
 def invoke_skill_success_payload(
@@ -109,7 +110,10 @@ def is_failed_result(result: Any) -> bool:
     宽松是有意的：结果结构由执行端版本决定，认不出的形态按成功处理，否则一次协议
     升级就会把所有正常结果判成失败。真正的失败执行端一定会明说。
     """
-    return isinstance(result, dict) and result.get("success") is False and bool(result.get("error"))
+    if not isinstance(result, dict):
+        return False
+    result_dict = cast(Dict[str, Any], result)
+    return result_dict.get("success") is False and bool(result_dict.get("error"))
 
 
 __all__ = [

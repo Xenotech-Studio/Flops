@@ -16,7 +16,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Generator, Optional
 
 # Prod default is the on-server path; FLOPS_SQLITE_PATH lets off-server (local
 # dev) runs redirect to a writable location. Unset ⇒ identical to before.
@@ -32,7 +32,9 @@ _schema_lock = threading.Lock()
 _SCHEMA: list[str] = []
 
 
-def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+def _ensure_columns(  # pyright: ignore[reportUnusedFunction] —— 供各 *_data.py 姊妹模块跨文件 import
+    conn: sqlite3.Connection, table: str, columns: dict[str, str]
+) -> None:
     existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     for col, decl in columns.items():
         if col not in existing:
@@ -61,7 +63,7 @@ def get_conn() -> sqlite3.Connection:
 
 
 @contextmanager
-def transaction() -> Iterator[sqlite3.Connection]:
+def transaction() -> Generator[sqlite3.Connection, None, None]:
     conn = get_conn()
     conn.execute("BEGIN")
     try:
@@ -72,5 +74,5 @@ def transaction() -> Iterator[sqlite3.Connection]:
         raise
 
 
-def _now_ts() -> float:
+def _now_ts() -> float:  # pyright: ignore[reportUnusedFunction] —— 供各 *_data.py 姊妹模块跨文件 import
     return datetime.now().timestamp()

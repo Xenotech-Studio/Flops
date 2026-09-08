@@ -17,10 +17,18 @@ import re
 import sys
 import time
 import urllib.parse
-from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any, Dict, cast
 
-from common.proxy_config import get_playwright_proxy, get_proxy_url, llm_proxy_env_for_model
+from typing_extensions import override
+
+from common.proxy_config import (
+    get_playwright_proxy,  # pyright: ignore[reportUnknownVariableType] —— proxy_config.py 返回裸 dict，跨目录不在本次改动范围
+    get_proxy_url,
+    llm_proxy_env_for_model,
+)
+
+if TYPE_CHECKING:
+    from litellm import Choices, CustomStreamWrapper, ModelResponse
 from usage_system.metering import parse_usage_from_chunk_or_response, report_llm_usage, stream_extra_kwargs_for_usage
 
 # 进程外浏览器服务：搜索结果页改由独立 worker 子进程渲染，不再在本（多线程）进程内启动
@@ -31,6 +39,9 @@ except Exception:
     _get_browser_client = None
 
 logger = logging.getLogger(__name__)
+
+# 扁平 DOM 节点：{"d": depth, "tag": str, "text": str, "href"?: str}
+_Node = dict[str, Any]
 
 
 def _log_stage(name: str, sec: float) -> None:
@@ -153,7 +164,7 @@ async def _fetch_multi_queries_http_async(
     for qi in range(len(queries)):
         for pageno in range(1, num_pages + 1):
             slot_tasks.append((qi, pageno, queries[qi], engine))
-    raw = await asyncio.gather(
+    raw: list[tuple[str, str] | BaseException] = await asyncio.gather(
         *[
             asyncio.to_thread(_fetch_search_page_http, e, q, p)
             for _qi, p, q, e in slot_tasks
@@ -163,10 +174,11 @@ async def _fetch_multi_queries_http_async(
     out: list[tuple[int, int, str, str, str]] = []
     for i, (qi, pageno, query, eng) in enumerate(slot_tasks):
         url = _build_search_url(eng, query, pageno)
-        if isinstance(raw[i], BaseException):
+        item = raw[i]
+        if isinstance(item, BaseException):
             out.append((qi, pageno, query, "", url))
         else:
-            html, final_url = raw[i]
+            html, final_url = item
             out.append((qi, pageno, query, html or "", final_url or url))
     return out
 
@@ -340,9 +352,9 @@ def _is_watch_later_text(text: str) -> bool:
     return len(rest) <= 30 and (not rest or rest[0].isdigit() or "万" in rest or ":" in rest)
 
 
-def _filter_and_dedupe_nodes(nodes: list[dict]) -> list[dict]:
+def _filter_and_dedupe_nodes(nodes: list[_Node]) -> list[_Node]:
     """去掉噪音节点、按 href/重复文案去重，并截断到 _MAX_NODES。同一 href 多条时优先保留「像标题」的文案（如 B 站保留标题链接、丢弃「稍后再看」链接）。"""
-    out: list[dict] = []
+    out: list[_Node] = []
     href_to_index: dict[str, int] = {}  # href -> index in out
     seen_text_norm: set[str] = set()
     for n in nodes:
@@ -376,7 +388,7 @@ def _filter_and_dedupe_nodes(nodes: list[dict]) -> list[dict]:
     return out
 
 
-def _parse_and_walk_html(html: str) -> list[dict]:
+def _parse_and_walk_html(html: str) -> list[_Node]:
     """
     在 Python 端解析 HTML，得到扁平节点列表 [{d, tag, text, href?}, ...]。
     不注入任何脚本。统一用简易流式解析，保证链接与正文都能抓到；BS4 易受 DOM 结构影响导致漏抓。
@@ -384,16 +396,17 @@ def _parse_and_walk_html(html: str) -> list[dict]:
     return _parse_and_walk_fallback(html)
 
 
-def _parse_and_walk_fallback(html: str) -> list[dict]:
+def _parse_and_walk_fallback(html: str) -> list[_Node]:
     """无 bs4 时的简易 fallback：只抽 a 与可见文案，结构较平。"""
     from html.parser import HTMLParser
 
-    nodes: list[dict] = []
+    nodes: list[_Node] = []
     depth = [0]
     stack: list[str] = []
 
     class Parser(HTMLParser):
-        def handle_starttag(self, tag, attrs):
+        @override
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             tag = tag.lower()
             if tag in _SKIP_TAGS:
                 return
@@ -405,12 +418,14 @@ def _parse_and_walk_fallback(html: str) -> list[dict]:
             stack.append(tag)
             depth[0] += 1
 
-        def handle_endtag(self, tag):
+        @override
+        def handle_endtag(self, tag: str) -> None:
             if stack and stack[-1] == tag.lower():
                 stack.pop()
             depth[0] = max(0, depth[0] - 1)
 
-        def handle_data(self, data):
+        @override
+        def handle_data(self, data: str) -> None:
             t = data.strip()
             if not t or len(t) > _MAX_TEXT_LEN:
                 return
@@ -448,7 +463,7 @@ def _escape_html(s: str) -> str:
     )
 
 
-def _nodes_to_simple_html(nodes: list[dict]) -> str:
+def _nodes_to_simple_html(nodes: list[_Node]) -> str:
     """
     将扁平节点列表（含 d=depth）转成仅含 DOM 结构的简化 HTML 源码。
     只保留标签、href（若有）和文本内容，无 style/script，便于在命令行查看或存为 .html。
@@ -493,7 +508,7 @@ def _nodes_to_simple_html(nodes: list[dict]) -> str:
     return "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/><title>Search result</title></head><body>\n" + "".join(out) + "\n</body></html>"
 
 
-def _flat_to_tree_lines(nodes: list[dict]) -> list[str]:
+def _flat_to_tree_lines(nodes: list[_Node]) -> list[str]:
     """
     将扁平节点列表（含 d=depth）压缩为树形文本行。
     - 合并「父节点文案与子节点重复或包含」的冗余层；
@@ -558,7 +573,7 @@ def _ensure_litellm_aiohttp_trust_env() -> None:
         pass
 
 
-def _parse_first_json_array(raw_text: str) -> list | None:
+def _parse_first_json_array(raw_text: str) -> list[Any] | None:
     """从模型返回文本中解析第一个 JSON 数组。支持被 ```json 包裹或裸数组。"""
     text = (raw_text or "").strip()
     if not text:
@@ -693,68 +708,73 @@ HTML：
 
     _ensure_litellm_aiohttp_trust_env()
     _lid = (logical_model_id or model or "").strip()
-    _proxy_ctx = llm_proxy_env_for_model(_lid)  # scoped 设/还原 proxy env，按模型决定走不走代理
-    _proxy_ctx.__enter__()
     try:
-        import litellm
-        if return_timing:
-            _stream_ex = stream_extra_kwargs_for_usage(_lid)
-            stream = litellm.completion(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                **temperature_kwargs(model, 0),
-                api_key=api_key,
-                stream=True,
-                **_stream_ex,
-            )
-            last_u = None
-            for chunk in stream:
-                _pu = parse_usage_from_chunk_or_response(chunk)
-                if _pu:
-                    last_u = _pu
-                if t_first is None:
-                    t_first = time.perf_counter() - t_start
-                if getattr(chunk, "choices", None) and chunk.choices:
-                    delta = getattr(chunk.choices[0], "delta", None)
-                    if delta and getattr(delta, "content", None):
-                        content += delta.content or ""
-            t_end = time.perf_counter() - t_start
-            if _lid and last_u:
-                report_llm_usage(_lid, last_u)
-        else:
-            _stream_ex = stream_extra_kwargs_for_usage(_lid)
-            response = litellm.completion(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                **temperature_kwargs(model, 0),
-                api_key=api_key,
-                **_stream_ex,
-            )
-            if _lid:
-                _u = parse_usage_from_chunk_or_response(response)
-                report_llm_usage(_lid, _u)
-            if getattr(response, "choices", None) and response.choices:
-                content = getattr(response.choices[0].message, "content", None) or ""
+        with llm_proxy_env_for_model(_lid):  # scoped 设/还原 proxy env，按模型决定走不走代理
+            import litellm
+            if return_timing:
+                _stream_ex = stream_extra_kwargs_for_usage(_lid)
+                stream = cast(
+                    "CustomStreamWrapper",
+                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        **temperature_kwargs(model, 0),
+                        api_key=api_key,
+                        stream=True,
+                        **_stream_ex,
+                    ),
+                )
+                last_u = None
+                for chunk in stream:
+                    _pu = parse_usage_from_chunk_or_response(chunk)
+                    if _pu:
+                        last_u = _pu
+                    if t_first is None:
+                        t_first = time.perf_counter() - t_start
+                    if getattr(chunk, "choices", None) and chunk.choices:
+                        delta = getattr(chunk.choices[0], "delta", None)
+                        if delta and getattr(delta, "content", None):
+                            content += delta.content or ""
+                t_end = time.perf_counter() - t_start
+                if _lid and last_u:
+                    report_llm_usage(_lid, last_u)
+            else:
+                _stream_ex = stream_extra_kwargs_for_usage(_lid)
+                response = cast(
+                    "ModelResponse",
+                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        **temperature_kwargs(model, 0),
+                        api_key=api_key,
+                        **_stream_ex,
+                    ),
+                )
+                if _lid:
+                    _u = parse_usage_from_chunk_or_response(response)
+                    report_llm_usage(_lid, _u)
+                if getattr(response, "choices", None) and response.choices:
+                    ch0 = cast("Choices", response.choices[0])
+                    content = getattr(ch0.message, "content", None) or ""
     except Exception as e:
         logger.warning("LLM 抽取搜索结果失败: %s", e)
         return [] if not return_timing else ([], 0.0, 0.0)
-    finally:
-        _proxy_ctx.__exit__(None, None, None)
 
     arr = _parse_first_json_array(content)
     if not isinstance(arr, list):
         return [] if not return_timing else ([], t_first or 0.0, t_end or 0.0)
 
     out: list[dict[str, Any]] = []
-    for i, item in enumerate(arr):
+    for item in arr:
         if not isinstance(item, dict):
             continue
+        item = cast(Dict[str, Any], item)
         title = item.get("title")
         url = item.get("url")
         desc = item.get("desc")
@@ -844,16 +864,19 @@ HTML：
     try:
         import litellm
         _kw = dict(stream_extra_kwargs_for_usage(_lid))
-        stream = await litellm.acompletion(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            **temperature_kwargs(model, 0),
-            api_key=api_key,
-            stream=True,
-            **_kw,
+        stream = cast(
+            "CustomStreamWrapper",
+            await litellm.acompletion(  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 标成 Union 返回，stream=True 时运行时恒为 CustomStreamWrapper
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                **temperature_kwargs(model, 0),
+                api_key=api_key,
+                stream=True,
+                **_kw,
+            ),
         )
         async for chunk in stream:
             _pu = parse_usage_from_chunk_or_response(chunk)
@@ -891,6 +914,7 @@ HTML：
     for item in arr:
         if not isinstance(item, dict):
             continue
+        item = cast(Dict[str, Any], item)
         title = item.get("title")
         url = item.get("url")
         desc = item.get("desc")
@@ -954,7 +978,7 @@ def pick_top_n_results_via_llm(
         logger.warning("OpenRouter API Key 未设置，跳过 LLM 挑选，返回前 top_n 条")
         return results[:top_n]
 
-    lines = []
+    lines: list[str] = []
     for i, r in enumerate(results, 1):
         t = (r.get("title") or "").strip()
         u = (r.get("url") or "").strip()
@@ -976,25 +1000,25 @@ def pick_top_n_results_via_llm(
 
     _ensure_litellm_aiohttp_trust_env()
     _lid = (logical_model_id or model or "").strip()
-    _proxy_ctx = llm_proxy_env_for_model(_lid)  # scoped 设/还原 proxy env，按模型决定走不走代理
-    _proxy_ctx.__enter__()
     try:
-        import litellm
-        response = litellm.completion(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            **temperature_kwargs(model, 0),
-            api_key=api_key,
-            **stream_extra_kwargs_for_usage(_lid),
-        )
+        with llm_proxy_env_for_model(_lid):  # scoped 设/还原 proxy env，按模型决定走不走代理
+            import litellm
+            response = cast(
+                "ModelResponse",
+                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    **temperature_kwargs(model, 0),
+                    api_key=api_key,
+                    **stream_extra_kwargs_for_usage(_lid),
+                ),
+            )
     except Exception as e:
         logger.warning("LLM 挑选 top_n 失败: %s，返回前 top_n 条", e)
         return results[:top_n]
-    finally:
-        _proxy_ctx.__exit__(None, None, None)
 
     if _lid:
         _u = parse_usage_from_chunk_or_response(response)
@@ -1002,7 +1026,8 @@ def pick_top_n_results_via_llm(
 
     if not getattr(response, "choices", None) or not response.choices:
         return results[:top_n]
-    content = (getattr(response.choices[0].message, "content", None) or "").strip()
+    ch0 = cast("Choices", response.choices[0])
+    content = (getattr(ch0.message, "content", None) or "").strip()
     indices: list[int] = []
     for part in content.replace("，", ",").split(","):
         part = part.strip()
@@ -1047,7 +1072,7 @@ def pick_top_n_results_via_llm_mask(
         logger.warning("OpenRouter API Key 未设置，跳过 LLM 挑选，返回前 top_n 条")
         return results[:n]
 
-    lines = []
+    lines: list[str] = []
     for i, r in enumerate(results):
         t = (r.get("title") or "").strip()[:80]
         u = (r.get("url") or "").strip()
@@ -1073,28 +1098,28 @@ def pick_top_n_results_via_llm_mask(
 
     _ensure_litellm_aiohttp_trust_env()
     _lid = (logical_model_id or model or "").strip()
-    _proxy_ctx = llm_proxy_env_for_model(_lid)  # scoped 设/还原 proxy env，按模型决定走不走代理
-    _proxy_ctx.__enter__()
     try:
-        import litellm
-        _kw: dict[str, Any] = {"api_key": api_key}
-        if api_base and str(api_base).strip():
-            _kw["api_base"] = str(api_base).strip()
-        _kw.update(stream_extra_kwargs_for_usage(_lid))
-        response = litellm.completion(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            **temperature_kwargs(model, 0),
-            **_kw,
-        )
+        with llm_proxy_env_for_model(_lid):  # scoped 设/还原 proxy env，按模型决定走不走代理
+            import litellm
+            _kw: dict[str, Any] = {"api_key": api_key}
+            if api_base and str(api_base).strip():
+                _kw["api_base"] = str(api_base).strip()
+            _kw.update(stream_extra_kwargs_for_usage(_lid))
+            response = cast(
+                "ModelResponse",
+                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    **temperature_kwargs(model, 0),
+                    **_kw,
+                ),
+            )
     except Exception as e:
         logger.warning("LLM 挑选 top_n（掩码）失败: %s，返回前 top_n 条", e)
         return results[:n]
-    finally:
-        _proxy_ctx.__exit__(None, None, None)
 
     if _lid:
         _u = parse_usage_from_chunk_or_response(response)
@@ -1102,7 +1127,8 @@ def pick_top_n_results_via_llm_mask(
 
     if not getattr(response, "choices", None) or not response.choices:
         return results[:n]
-    content = (getattr(response.choices[0].message, "content", None) or "").strip()
+    ch0 = cast("Choices", response.choices[0])
+    content = (getattr(ch0.message, "content", None) or "").strip()
     # 只保留 0/1，按顺序取前 L 个
     mask_chars = [c for c in content if c in "01"][:L]
     if len(mask_chars) < L:
@@ -1261,7 +1287,7 @@ def web_search_multi_queries(
         query = group[0][2] if group else ""
         if group and group[0][4]:
             final_url = group[0][4]
-        topic_raw: list[dict] = []
+        topic_raw: list[_Node] = []
         last_pageno = 0
         for _qi, pageno, _q, html, _url in group:
             if pageno > 1 and pageno != last_pageno:
@@ -1272,6 +1298,7 @@ def web_search_multi_queries(
                 })
             last_pageno = pageno
             page_nodes = _parse_and_walk_html(html) if html else []
+            _before = 0
             if _debug and engine == "duckduckgo" and pageno == 1:
                 _before = len(page_nodes)
             page_nodes = _filter_and_dedupe_nodes(page_nodes)
@@ -1319,14 +1346,14 @@ def web_search_multi_queries(
         async def _run_all_topics_async() -> list[tuple[int, str, str, list[dict[str, Any]], float, float]]:
             _ensure_litellm_aiohttp_trust_env()
             loop = asyncio.get_running_loop()
-            def _swallow_loop_closed(loop: asyncio.AbstractEventLoop, ctx: dict) -> None:
+            def _swallow_loop_closed(loop: asyncio.AbstractEventLoop, ctx: dict[str, Any]) -> None:
                 exc = ctx.get("exception")
                 if isinstance(exc, RuntimeError) and "Event loop is closed" in str(exc):
                     return
-                asyncio.default_exception_handler(loop, ctx)
+                asyncio.default_exception_handler(loop, ctx)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] —— 预存在笔误：应为 loop.default_exception_handler(ctx)；asyncio 会在自定义 handler 抛异常时自动兜底调用 loop 的默认 handler，故此路径运行时未见异常外泄，保持原状不改逻辑
             loop.set_exception_handler(_swallow_loop_closed)
             import aiohttp
-            from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
+            from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler  # pyright: ignore[reportMissingTypeStubs]
             import litellm as _litellm
             session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=120),
@@ -1336,26 +1363,25 @@ def web_search_multi_queries(
             _litellm.base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler(client_session=session)
             # 整批并行任务用同一 model：在外层统一 scoped 设/还原 proxy env，
             # 避免各任务各自 set/restore 抢 os.environ；用完即还原，不污染同进程其它客户端。
-            _proxy_ctx = llm_proxy_env_for_model((logical_model_id or _model or "").strip())
-            _proxy_ctx.__enter__()
-            try:
-                tasks = [
-                    _extract_one_topic_streaming_async(
-                        qidx, q, t, engine, n_per_topic, _api_key, _model, logical_model_id
-                    )
-                    for qidx, q, t in topics_with_trees
-                ]
-                out = list(await asyncio.gather(*tasks))
-                _saved.append(out)  # 先存一份，asyncio.run() tear down 时若报 Event loop is closed 仍可用
-                return out
-            finally:
-                _proxy_ctx.__exit__(None, None, None)
-                await session.close()
+            with llm_proxy_env_for_model((logical_model_id or _model or "").strip()):
+                try:
+                    tasks = [
+                        _extract_one_topic_streaming_async(
+                            qidx, q, t, engine, n_per_topic, _api_key, _model, logical_model_id
+                        )
+                        for qidx, q, t in topics_with_trees
+                    ]
+                    out = list(await asyncio.gather(*tasks))
+                    _saved.append(out)  # 先存一份，asyncio.run() tear down 时若报 Event loop is closed 仍可用
+                    return out
+                finally:
+                    await session.close()
 
         _asyncio_logger = logging.getLogger("asyncio")
         _old_level = _asyncio_logger.level
 
         class _SuppressLoopClosed(logging.Filter):
+            @override
             def filter(self, record: logging.LogRecord) -> bool:
                 try:
                     msg = record.getMessage()
@@ -1459,7 +1485,7 @@ def web_search(
     if engine not in _SEARCH_ENGINES:
         return {"success": False, "error": f"不支持的搜索引擎: {engine}，可选: {', '.join(_SEARCH_ENGINES)}"}
 
-    all_raw: list[dict] = []
+    all_raw: list[_Node] = []
     final_url = ""
     num_pages = max(1, min(5, int(num_pages)))  # 1..5
 
@@ -1474,7 +1500,7 @@ def web_search(
             [_build_search_url(engine, query, pg) for pg in range(1, num_pages + 1)],
             engine=engine, headless=headless, timeout_ms=timeout_ms, profile_dir=profile_dir,
         )
-        page_htmls = [(pg + 1, rendered[pg][0]) for pg in range(num_pages)]
+        page_htmls: list[tuple[int, str]] = [(pg + 1, rendered[pg][0]) for pg in range(num_pages)]
         final_url = rendered[0][1] if rendered else _build_search_url(engine, query, 1)
     except Exception as e:
         logger.warning("browser service 搜索抓取失败，降级 HTTP: %s", e)

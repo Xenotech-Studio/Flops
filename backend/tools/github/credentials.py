@@ -29,7 +29,7 @@ import base64
 import json
 import time
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import app_state
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
@@ -60,7 +60,7 @@ def _master_key() -> bytes:
 
     from flops_agent.crypto import transport
 
-    priv = transport._load_private_key()  # noqa: SLF001（同库内部；transport 无公开 bytes 访问器）
+    priv = transport._load_private_key()  # noqa: SLF001（同库内部；transport 无公开 bytes 访问器） # pyright: ignore[reportPrivateUsage]
     der = priv.private_bytes(
         encoding=serialization.Encoding.DER,
         format=serialization.PrivateFormat.PKCS8,
@@ -102,10 +102,12 @@ def _load_envelope(user_id: str) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
     try:
-        data = json.loads(raw)
+        data: Any = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    return cast(Dict[str, Any], data)
 
 
 def _mask(token: str) -> str:
@@ -137,11 +139,12 @@ def set_oauth_credentials(
         return
     now = int(time.time())
     prev = _load_envelope(uid) or {}
+    refresh_stripped = (refresh_token or "").strip()
     envelope = {
         "v": _ENVELOPE_VERSION,
         "kind": "oauth",
         "ct": _encrypt_token(uid, access_token.strip()),
-        "ct_refresh": _encrypt_token(uid, refresh_token.strip()) if (refresh_token or "").strip() else None,
+        "ct_refresh": _encrypt_token(uid, refresh_stripped) if refresh_stripped else None,
         "expires_at": (now + int(expires_in)) if expires_in else None,
         "login": (login or prev.get("login") or None),
         "scopes": scopes if isinstance(scopes, list) else prev.get("scopes"),
@@ -200,8 +203,9 @@ def update_access_token(
     env["hint"] = _mask(access_token)
     if expires_in is not None:
         env["expires_at"] = now + int(expires_in)
-    if (refresh_token or "").strip():
-        env["ct_refresh"] = _encrypt_token(uid, refresh_token.strip())
+    refresh_stripped = (refresh_token or "").strip()
+    if refresh_stripped:
+        env["ct_refresh"] = _encrypt_token(uid, refresh_stripped)
     env["updated_at"] = now
     r.set(_key(uid), json.dumps(env, ensure_ascii=False).encode("utf-8"))
 

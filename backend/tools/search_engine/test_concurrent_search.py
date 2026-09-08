@@ -5,8 +5,6 @@
 与 AI 调用的 search_engine 工具一致，支持多种搜索方式（--search-mode）：
 - tencent-api：腾讯云联网搜索 API（需 TENCENT_SECRET_ID/SECRET_KEY）
 - google_serp_api / bing_serp_api / ddg_serp_api：SerpAPI 的 Google、Bing、DuckDuckGo（需 SERPAPI_API_KEY）
-- duckduckgo-playwright：DuckDuckGo HTML 版（可能被验证页拦截）
-- baidu-playwright-headless：百度 + 无头浏览器（国内直连）
 
 流程：
 1. 并行执行多条搜索（按 --search-mode 选择引擎），每条 query 取 results_per_query 条（默认 10）
@@ -25,6 +23,8 @@
 """
 from __future__ import annotations
 
+from typing import Any, Dict, List
+
 import argparse
 import asyncio
 import json
@@ -37,12 +37,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tools.search_engine.tools import (
     multi_web_search_handler,
-    SEARCH_MODE_BAIDU_PLAYWRIGHT,
     SEARCH_MODE_TENCENT_API,
     SEARCH_MODE_GOOGLE_SERPAPI,
     SEARCH_MODE_BING_SERPAPI,
     SEARCH_MODE_DDG_SERPAPI,
-    SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
 )
 from tools.web_reading import read_pages_with_goal_parallel
 
@@ -70,11 +68,11 @@ def _parse_queries(s: str | None) -> list[str]:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="测试并发多查询搜索 + 有目标阅读（与 AI 工具一致：tencent-api / serpapi / duckduckgo-playwright / baidu-playwright-headless）")
+    parser = argparse.ArgumentParser(description="测试并发多查询搜索 + 有目标阅读（与 AI 工具一致：tencent-api / serpapi）")
     parser.add_argument(
         "--search-mode",
         default=SEARCH_MODE_TENCENT_API,
-        choices=(SEARCH_MODE_BAIDU_PLAYWRIGHT, SEARCH_MODE_TENCENT_API, SEARCH_MODE_GOOGLE_SERPAPI, SEARCH_MODE_BING_SERPAPI, SEARCH_MODE_DDG_SERPAPI, SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT),
+        choices=(SEARCH_MODE_TENCENT_API, SEARCH_MODE_GOOGLE_SERPAPI, SEARCH_MODE_BING_SERPAPI, SEARCH_MODE_DDG_SERPAPI),
         help="搜索方式，与 AI 调用的 search_engine 一致。默认 tencent-api",
     )
     parser.add_argument("--results-per-query", type=int, default=10, help="每条 query 要的结果数（1～50），默认 10；百度约 1 页")
@@ -107,7 +105,7 @@ async def main() -> None:
 
     # 解析 queries：命令行 --queries 多次 或 单次 "A|B" → 否则环境变量 → 否则默认
     if args.queries_list:
-        queries = []
+        queries: List[str] = []
         for part in args.queries_list:
             queries.extend(_parse_queries(part))
     else:
@@ -140,7 +138,7 @@ async def main() -> None:
     if not res.get("success"):
         print("多查询搜索失败:", res.get("error"), file=sys.stderr)
         return
-    results = res.get("results") or []
+    results: List[Dict[str, Any]] = res.get("results") or []
     print(f"2. 合并后共 {len(results)} 条来源。\n", file=sys.stderr)
 
     print("--- 最终选出的来源 ---")
@@ -148,7 +146,9 @@ async def main() -> None:
 
     if not args.reading or not results:
         return
-    use_browser = search_mode == SEARCH_MODE_BAIDU_PLAYWRIGHT
+    # 百度 + 无头浏览器（playwright）搜索模式已随 SerpAPI 迁移下线，当前所有 search_mode 均走
+    # HTTP API，有目标阅读不再需要浏览器渲染。
+    use_browser = False
     headless = not args.no_headless
     print("\n3. 有目标阅读（两阶段并行，use_browser=%s, headless=%s）…" % (use_browser, headless if use_browser else "N/A"), file=sys.stderr)
     readings = await read_pages_with_goal_parallel(

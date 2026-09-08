@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-def main():
+def main() -> None:
     query = (sys.argv[1] if len(sys.argv) > 1 else "你好").strip()
     base = "https://html.duckduckgo.com/html"
     url = f"{base}?q={urllib.parse.quote_plus(query)}"
@@ -27,7 +27,8 @@ def main():
     try:
         from common.proxy_config import get_proxy_url
     except ImportError:
-        get_proxy_url = lambda engine: None
+        def get_proxy_url(engine: str | None = None) -> str | None:
+            return None
 
     ua = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

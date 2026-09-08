@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple, cast
 
 import litellm
+
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
 
 from llm_system.auxiliary_model import (
     temperature_kwargs,
@@ -25,22 +28,24 @@ from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _m
 from usage_system.metering import parse_usage_from_chunk_or_response
 
 from tools.tool_defs import TITLE_AGENT_TOOLS
-from tools.message_normalize import _extract_text_from_message_content
-from tools.sensitive_review import _parse_first_json_object
+from tools.message_normalize import _extract_text_from_message_content  # pyright: ignore[reportPrivateUsage]
+from tools.sensitive_review import _parse_first_json_object  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 
 # ── late-bound server globals (set by server.py startup wiring) ──
-get_time_offset = None
+get_time_offset: Optional[Callable[[float], str]] = None
+
+__all__ = ["_suggest_conversation_title_sync"]
 
 
 def _suggest_conversation_title_sync(
     current_title: str,
-    messages: List[dict],
+    messages: List[Dict[str, Any]],
     request_id: str,
     request_start_time: float,
     main_model_id: str,
-) -> tuple:
+) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
     """
     同步调用：把完整对话历史交给 mini-agent，通过 function call 返回
     (need_update: bool, new_title: str|None, title_usage: dict|None)；title_usage 为本次调用的 token 用量（若供应商返回）。
@@ -49,7 +54,7 @@ def _suggest_conversation_title_sync(
     auxiliary_model = _get_auxiliary_model_id(main_model_id, "title")
     max_messages = 12
     max_content_chars = 600
-    lines = []
+    lines: List[str] = []
     for msg in messages[-max_messages:]:
         role = msg.get("role") or "unknown"
         content = _extract_text_from_message_content(msg.get("content") or "")
@@ -102,29 +107,36 @@ def _suggest_conversation_title_sync(
     user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
     try:
         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
-        _title_msgs = [
+        _title_msgs: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        _title_msgs = _maybe_apply_dashscope_context_cache(_title_msgs, auxiliary_model)
+        _title_msgs = cast(
+            List[Dict[str, Any]],
+            _maybe_apply_dashscope_context_cache(cast(List[Mapping[str, Any]], _title_msgs), auxiliary_model),
+        )
         # 不强制 tool_choice 指名函数——deepseek 等思考模式会因此 400。标题 agent 只有
         # suggest_conversation_title 一个工具，改 tool_choice="auto" + 循环：没调用工具就顶回去
         # 再要一次，直到拿到判断或试满。常态首轮即调用，无额外开销；供应商无关。
-        title_usage = None
-        parsed = None
+        title_usage: Optional[Dict[str, int]] = None
+        parsed: Optional[Dict[str, Any]] = None
         for _attempt in range(3):
-            response = litellm.completion(
-                model=_lm_model,
-                messages=_title_msgs,
-                tools=TITLE_AGENT_TOOLS,
-                tool_choice="auto",
-                **temperature_kwargs(_lm_model, 0),
-                **_lm_kw,
+            response = cast(
+                "ModelResponse",
+                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    model=_lm_model,
+                    messages=_title_msgs,
+                    tools=TITLE_AGENT_TOOLS,
+                    tool_choice="auto",
+                    **temperature_kwargs(_lm_model, 0),
+                    **_lm_kw,
+                ),
             )
             title_usage = parse_usage_from_chunk_or_response(response)
             if not (hasattr(response, "choices") and response.choices):
                 break
-            message = response.choices[0].message
+            ch0 = cast("Choices", response.choices[0])
+            message = getattr(ch0, "message", None)
             tool_calls = getattr(message, "tool_calls", None)
             if tool_calls and len(tool_calls) > 0:
                 call = tool_calls[0]
@@ -132,13 +144,15 @@ def _suggest_conversation_title_sync(
                     raw_args = call.function.arguments
                     if isinstance(raw_args, str):
                         try:
-                            parsed = json.loads(raw_args)
+                            parsed_raw = json.loads(raw_args)
                         except Exception:
-                            parsed = _parse_first_json_object(raw_args)
+                            parsed_raw = _parse_first_json_object(raw_args)
+                        parsed = cast(Dict[str, Any], parsed_raw) if isinstance(parsed_raw, dict) else None
                     elif isinstance(raw_args, dict):
-                        parsed = raw_args
+                        parsed = cast(Dict[str, Any], raw_args)
             if not isinstance(parsed, dict) and getattr(message, "content", None):
-                parsed = _parse_first_json_object(str(message.content))
+                parsed_raw = _parse_first_json_object(str(getattr(message, "content", "")))
+                parsed = cast(Dict[str, Any], parsed_raw) if isinstance(parsed_raw, dict) else None
             if isinstance(parsed, dict):
                 break
             _title_msgs = _title_msgs + [
@@ -148,7 +162,7 @@ def _suggest_conversation_title_sync(
         if not isinstance(parsed, dict):
             return (False, None, title_usage)
         need_update = bool(parsed.get("need_update") is True)
-        new_title = (parsed.get("new_title") or "").strip()
+        new_title = str(parsed.get("new_title") or "").strip()
         if need_update and new_title:
             # 限制长度，避免异常长标题
             new_title = new_title[: 80]
@@ -156,7 +170,7 @@ def _suggest_conversation_title_sync(
         return (False, None, title_usage)
     except Exception as e:
         logger.warning(
-            f"[{request_id}] {get_time_offset(request_start_time)} 标题 agent 调用失败: {e}",
+            f"[{request_id}] {cast(Callable[[float], str], get_time_offset)(request_start_time)} 标题 agent 调用失败: {e}",
             exc_info=False,
         )
         return (False, None, None)

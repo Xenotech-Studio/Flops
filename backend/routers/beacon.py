@@ -44,11 +44,14 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 import app_state
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +81,7 @@ _DEVICE_ID_MAX_LEN = 128
 _DEVICE_NAME_MAX_LEN = 128
 
 
-def _redis():
+def _redis() -> "SyncRedisLike":
     r = app_state.redis_client_user
     if r is None:
         raise HTTPException(status_code=503, detail="Redis not ready")
@@ -89,7 +92,7 @@ def _presence_key(user_id: str, device_id: str) -> str:
     return f"{_PRESENCE_KEY_PREFIX}{user_id}:{device_id}"
 
 
-def _scan_device_keys(r, user_id: str) -> List[Any]:
+def _scan_device_keys(r: "SyncRedisLike", user_id: str) -> List[Any]:
     """SCAN 出该用户所有 presence key（``flops:presence:{user_id}:*``）。返回 key 列表（可能是 bytes，
     直接回传给 r.get/r.set/r.delete 即可，无需解码）。SCAN 游标式增量遍历，不阻塞 Redis。"""
     pattern = f"{_PRESENCE_KEY_PREFIX}{user_id}:*"
@@ -99,7 +102,7 @@ def _scan_device_keys(r, user_id: str) -> List[Any]:
         return []
 
 
-def _save_record(r, user_id: str, device_id: str, rec: Dict[str, Any]) -> None:
+def _save_record(r: "SyncRedisLike", user_id: str, device_id: str, rec: Dict[str, Any]) -> None:
     """写一台设备记录 = SET 其独立 key，并用 ex 刷新 _KEY_TTL_SECONDS 兜底 TTL（每次写刷新，只要设备
     在活动就不过期）。ping/leave/merge 都经此落库。SET 带 ex 保证 key 永远不会变成无 TTL 的持久键。"""
     r.set(
@@ -131,7 +134,7 @@ def _decode(raw: Any) -> Optional[Dict[str, Any]]:
         if isinstance(raw, (bytes, bytearray)):
             raw = raw.decode("utf-8")
         rec = json.loads(raw)
-        return rec if isinstance(rec, dict) else None
+        return cast(Dict[str, Any], rec) if isinstance(rec, dict) else None
     except Exception:
         return None
 
@@ -153,7 +156,7 @@ def is_online(rec: Optional[Dict[str, Any]], now_ms: Optional[int] = None) -> bo
 
 # ── 同步 Redis 存取（供端点 to_thread 调用，也供 remote_mic / push_apns 直接 import）──────────
 
-def load_record(r, user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
+def load_record(r: "Optional[SyncRedisLike]", user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
     """读一台设备的**原始**记录（不判在线态），不存在 / 坏掉返回 None。
 
     给需要 apns_token 等字段的调用方（push_apns merge / remote_mic 唤醒寻址）用。归属由 key 里的
@@ -168,7 +171,7 @@ def load_record(r, user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
 
 
 def ping(
-    r,
+    r: "SyncRedisLike",
     user_id: str,
     *,
     device_id: str,
@@ -222,7 +225,7 @@ def ping(
     return rec
 
 
-def leave(r, user_id: str, device_id: str) -> None:
+def leave(r: "SyncRedisLike", user_id: str, device_id: str) -> None:
     """干净下线：state=offline（**不删 key**，记录留作持久身份）。无既有记录则 no-op。
 
     下线 ≠ 设备消失 —— 移动端转后台 / 关页 / 登出都走这里，保留记录才能让离线设备在 /phones 继续
@@ -240,7 +243,7 @@ def leave(r, user_id: str, device_id: str) -> None:
 
 
 def merge_apns_fields(
-    r,
+    r: "Optional[SyncRedisLike]",
     user_id: str,
     device_id: str,
     *,
@@ -272,13 +275,13 @@ def merge_apns_fields(
         rec["identifier_for_vendor"] = idfv
     rec.setdefault("first_seen_ts", now_ms)
     try:
-        _save_record(r, user_id, device_id, rec)
+        _save_record(cast("SyncRedisLike", r), user_id, device_id, rec)
     except Exception as e:
         logger.warning("[presence] apns merge failed user=%s dev=%s: %s", user_id, device_id, e)
     return rec
 
 
-def clear_apns_token(r, user_id: str, apns_token: str) -> int:
+def clear_apns_token(r: "Optional[SyncRedisLike]", user_id: str, apns_token: str) -> int:
     """APNs 返回 410/Unregistered 时清掉对应记录的 apns_* 字段（**保留 presence 本体**）。
 
     SCAN 该用户所有 presence key，按 apns_token 反查命中那条，抹掉
@@ -304,7 +307,7 @@ def clear_apns_token(r, user_id: str, apns_token: str) -> int:
 
 
 def _list_devices(
-    r, user_id: str, platforms: Optional[set], online_only: bool
+    r: "Optional[SyncRedisLike]", user_id: str, platforms: Optional[Set[str]], online_only: bool
 ) -> List[Dict[str, Any]]:
     """SCAN 该用户所有 presence key 逐个 GET → 解码 + 惰性剔除超期 key + 按 platform / 在线态过滤，
     按最近活跃降序。
@@ -342,19 +345,19 @@ def _list_devices(
     return out
 
 
-def list_live_devices(r, user_id: str, platforms: Optional[set] = None) -> List[Dict[str, Any]]:
+def list_live_devices(r: "Optional[SyncRedisLike]", user_id: str, platforms: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
     """列出该用户所有**在线**设备（state=online 且 last_seen 未超时），可按 platform 过滤。"""
     return _list_devices(r, user_id, platforms, online_only=True)
 
 
-def list_known_devices(r, user_id: str, platforms: Optional[set] = None) -> List[Dict[str, Any]]:
+def list_known_devices(r: "Optional[SyncRedisLike]", user_id: str, platforms: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
     """列出该用户所有**已知**设备（在线 + 离线，无 state 过滤），可按 platform 过滤。
 
     remote_mic /phones 用它一次拿全 ios/android 设备，再按各条 state + apns_token 算 availability。"""
     return _list_devices(r, user_id, platforms, online_only=False)
 
 
-def load_device(r, user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
+def load_device(r: "Optional[SyncRedisLike]", user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
     """读一台**在线**设备记录（state=online 且未超时），否则 None。
 
     remote_mic invite 用它判「目标此刻在线？→ 走 inbox SSE 定向；否则看 apns_token 唤醒」。"""
@@ -362,7 +365,7 @@ def load_device(r, user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
     return rec if is_online(rec) else None
 
 
-def owns_device(r, user_id: str, device_id: str) -> bool:
+def owns_device(r: "Optional[SyncRedisLike]", user_id: str, device_id: str) -> bool:
     """该 device_id 是否属于此用户（此设备的 presence key 存在）。remote_mic invite 归属校验用 ——
     即便设备当前离线（state=offline），记录仍在即算「他的设备」（iOS 可能可 APNs 唤醒）。"""
     if r is None or not user_id or not device_id:
@@ -377,9 +380,9 @@ def owns_device(r, user_id: str, device_id: str) -> bool:
 
 @router.post("/api/beacon/ping")
 async def beacon_ping(
-    body: dict = Body(...),
+    body: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """心跳 + 登记（同一幂等调用）。客户端每 ~30s 打一次；转后台/关页改走 /leave 置 offline。"""
     device_id = _normalize_device_id(body.get("device_id"))
     if not device_id:
@@ -407,9 +410,9 @@ async def beacon_ping(
 
 @router.post("/api/beacon/leave")
 async def beacon_leave(
-    body: dict = Body(...),
+    body: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """干净下线（app 退出 / tab 关闭 / 移动端转后台）：置 state=offline，不删记录。"""
     device_id = _normalize_device_id(body.get("device_id"))
     if not device_id:
@@ -420,7 +423,7 @@ async def beacon_leave(
 
 
 @router.get("/api/beacon/devices")
-async def beacon_devices(user_id: str = Depends(get_current_user_id)):
+async def beacon_devices(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """通用设备目录：当前账户所有**在线**设备（四端）。remote_mic 另有专用 /phones（只列手机
     并按 apns_token 补 wakeable/offline）；本端点面向调试与未来跨端功能。"""
     r = _redis()

@@ -14,7 +14,7 @@ Wiring（与 paper 一致，见 Flops/server.py）：
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import Any, Callable, Dict, cast
 
 import httpx
 
@@ -79,6 +79,7 @@ async def _transcription_agent_post(
 def _map_transcription_agent_result(data: Any) -> Dict[str, Any]:
     if not isinstance(data, dict):
         return {"success": False, "error": "FlowDoc Transcription API 返回非 JSON"}
+    data = cast(Dict[str, Any], data)
     if data.get("ok") is True:
         out: Dict[str, Any] = {**data, "success": True}
         out.pop("ok", None)
@@ -104,7 +105,7 @@ async def doc_transcription_read_handler(
     auth_header: str,
     max_chars: int = 24000,
     output: str = "text",
-) -> dict:
+) -> Dict[str, Any]:
     body: Dict[str, Any] = {
         "doc_id": (doc_id or "").strip(),
         "max_chars": int(max_chars),
@@ -114,7 +115,7 @@ async def doc_transcription_read_handler(
     return _map_transcription_agent_result(data)
 
 
-def register_transcription_tools(register_tool) -> None:
+def register_transcription_tools(register_tool: Callable[..., None]) -> None:
     """在 init_tool_registry 中调用：把 doc_transcription_read 注册到子包 /tools/flowdoc/transcription。"""
     register_tool(
         "/tools/flowdoc/transcription",

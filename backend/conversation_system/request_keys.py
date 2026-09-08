@@ -35,7 +35,8 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Callable, Optional, Tuple
+import logging
+from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 
 class KeyUnwrapError(Exception):
@@ -60,6 +61,7 @@ def conversation_crypto_state(raw_meta: Any) -> Tuple[bool, Optional[str]]:
         raise CryptoStateUnknown(f"对话 meta 解析失败，无法确认是否加密: {e}") from e
     if not isinstance(meta, dict):
         raise CryptoStateUnknown(f"对话 meta 不是对象（{type(meta).__name__}），无法确认是否加密")
+    meta = cast(Dict[str, Any], meta)
     return (
         bool(meta.get("encrypted")),
         str(meta.get("bound_agent_id") or "").strip() or None,
@@ -80,6 +82,7 @@ def agent_is_encrypted(raw_record: Any) -> bool:
         raise CryptoStateUnknown(f"agent record 解析失败，无法确认是否加密: {e}") from e
     if not isinstance(record, dict):
         raise CryptoStateUnknown("agent record 不是对象，无法确认是否加密")
+    record = cast(Dict[str, Any], record)
     return bool(record.get("encrypted"))
 
 
@@ -131,10 +134,10 @@ def resolve_key(
 def unwrap_request_keys(
     *,
     conv_raw_meta: Any,
-    body: dict,
+    body: Dict[str, Any],
     internal_resume: bool,
     load_agent_raw: Callable[[str], Any],
-    log,
+    log: logging.Logger,
     log_prefix: str = "",
     mark_kconv_ready: Callable[[], None] = lambda: None,
 ) -> Tuple[Optional[bytes], Optional[bytes], Any, Any]:

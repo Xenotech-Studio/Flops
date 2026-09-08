@@ -15,9 +15,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, cast
 
-from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 TABLE_NAME = "users"
 
@@ -99,7 +99,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         except json.JSONDecodeError:
             loaded = None
         if isinstance(loaded, dict):
-            meta = loaded
+            meta = cast(dict[str, Any], loaded)
     out: dict[str, Any] = dict(meta)
     out["id"] = row["id"]
     out["nickname"] = row["nickname"]
@@ -123,7 +123,7 @@ def save_user(user: dict[str, Any]) -> None:
     are JSON-encoded into ``meta_json``. ``created_at`` is preserved on
     conflict to keep the original signup timestamp stable across re-saves.
     """
-    if not isinstance(user, dict):
+    if not isinstance(user, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"user must be dict, got {type(user).__name__}")
     uid = _require_nonempty_str(user.get("id"), "user['id']")
 
@@ -208,9 +208,9 @@ def delete_user(user_id: str) -> bool:
 
 
 def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
-    if not isinstance(page, int) or page < 1:
+    if not isinstance(page, int) or page < 1:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         page = 1
-    if not isinstance(page_size, int) or page_size <= 0:
+    if not isinstance(page_size, int) or page_size <= 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return 0, 0
     return min(page_size, _LIST_MAX), (page - 1) * min(page_size, _LIST_MAX)
 

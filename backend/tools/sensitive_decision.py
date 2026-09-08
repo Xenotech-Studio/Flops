@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 
 # 审核结论（来自 review_sensitive_local_command）
 DECISION_NEED_CONFIRM = "need_confirm_after_warning"   # 要用户点确认卡
@@ -45,7 +45,7 @@ def build_delete_review_context(
     if tool_name != "local_delete":
         return None
     stats = result.get("preflight_stats")
-    ctx = {
+    ctx: Dict[str, Any] = {
         "operation": "local_delete",
         "delete_target": result.get("delete_target") or result.get("path"),
         "description": result.get("description"),
@@ -58,6 +58,7 @@ def build_delete_review_context(
 def normalize_review_decision(review: Any) -> str:
     """审核结论归一化；缺失 / 形态不对一律按"要用户确认"处理（fail-safe）。"""
     if isinstance(review, dict):
+        review = cast(Dict[str, Any], review)
         decision = str(review.get("decision") or "").strip()
         if decision:
             return decision
@@ -99,7 +100,7 @@ def withdraw_and_rethink_result(review: Dict[str, Any]) -> Dict[str, Any]:
     suggestion = (
         str(review.get("rethink_suggestion") or "").strip()
         or str(review.get("advice") or "").strip()
-    ) if isinstance(review, dict) else ""
+    )
     return {
         "success": False,
         "withdraw_and_rethink": True,

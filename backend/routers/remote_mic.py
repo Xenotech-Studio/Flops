@@ -35,13 +35,19 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 import app_state
-from common.push_apns import _list_user_tokens, push_event
+from common.push_apns import (
+    _list_user_tokens,  # pyright: ignore[reportPrivateUsage]
+    push_event,
+)
 from routers import beacon
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +69,7 @@ _SESSION_TTL_SECONDS = 2 * 3600
 _HEARTBEAT_STALE_MS = 20 * 1000
 
 
-def _redis():
+def _redis() -> "SyncRedisLike":
     r = app_state.redis_client_user
     if r is None:
         raise HTTPException(status_code=503, detail="Redis not ready")
@@ -75,7 +81,7 @@ def token_hash(device_token: str) -> str:
     return hashlib.sha256(device_token.encode("utf-8")).hexdigest()[:16]
 
 
-def _resolve_token_for_device_id(r, user_id: str, device_id: str) -> Optional[str]:
+def _resolve_token_for_device_id(r: "Optional[SyncRedisLike]", user_id: str, device_id: str) -> Optional[str]:
     """给一个 device_id，从该设备的 presence key 里取它的 apns_token（供后台 iOS 唤醒）。一条 key 一台
     设备，apns_token 就在该记录里，直接 GET 即得。Android（无 token）/ 未注册 → None。"""
     if not device_id:
@@ -94,7 +100,7 @@ def _session_key(session_id: str) -> str:
     return f"{_SESSION_KEY_PREFIX}{session_id}"
 
 
-def load_invite(r, invite_id: str) -> Optional[Dict[str, Any]]:
+def load_invite(r: "Optional[SyncRedisLike]", invite_id: str) -> Optional[Dict[str, Any]]:
     if not invite_id or r is None:
         return None
     try:
@@ -107,23 +113,23 @@ def load_invite(r, invite_id: str) -> Optional[Dict[str, Any]]:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         rec = json.loads(raw)
-        return rec if isinstance(rec, dict) else None
+        return cast(Dict[str, Any], rec) if isinstance(rec, dict) else None
     except Exception:
         return None
 
 
-def _save_invite(r, rec: Dict[str, Any], ttl: int) -> None:
+def _save_invite(r: "SyncRedisLike", rec: Dict[str, Any], ttl: int) -> None:
     r.set(_invite_key(rec["invite_id"]), json.dumps(rec, ensure_ascii=False), ex=ttl)
 
 
-def mark_invite_accepted(r, rec: Dict[str, Any], *, session_id: str) -> None:
+def mark_invite_accepted(r: "Optional[SyncRedisLike]", rec: Dict[str, Any], *, session_id: str) -> None:
     """旧数据面路径（asr.py 手机 WS 建连带 invite_id）用；per-press 模型手机改走
     POST /invite/{id}/accept，这里仅为旧客户端兼容保留。"""
     rec["status"] = "accepted"
     rec["session_id"] = session_id
     rec["accepted_ts"] = int(time.time() * 1000)
     try:
-        _save_invite(r, rec, _INVITE_FINAL_TTL_SECONDS)
+        _save_invite(cast("SyncRedisLike", r), rec, _INVITE_FINAL_TTL_SECONDS)
     except Exception as e:
         logger.warning("[remote_mic] mark accepted failed invite=%s: %s", rec.get("invite_id"), e)
 
@@ -139,7 +145,7 @@ async def _emit_connection_event(
     emitter = app_state.remote_dictation_emitter
     if emitter is None:
         return
-    payload = {
+    payload: Dict[str, Any] = {
         "event": event,
         "invite_id": rec.get("invite_id") or "",
         "forward_device_id": rec.get("desktop_device_id") or "",
@@ -159,11 +165,11 @@ async def _emit_connection_event(
 # 电脑端 mic chip 一直亮着。手机端 AppState→background 是第一层（绝大多数场景即时 sendBye）；
 # 这里是兜底：server.py 的周期 sweeper 调下面两个函数，把心跳超时的 accepted 邀请判掉线。
 
-def mark_stale_phone_sessions(r, now_ms: int) -> list:
+def mark_stale_phone_sessions(r: "Optional[SyncRedisLike]", now_ms: int) -> List[Dict[str, Any]]:
     """同步部分：扫描所有 accepted 邀请，把带心跳标记（hb）却超过 _HEARTBEAT_STALE_MS 没刷新
     的判为掉线（手机进程被强杀，/ping 心跳停）——标记 disconnected 落库，返回这些记录供上层
     发 SSE bye。只清带 hb 的新客户端；老客户端（从不 /ping）不归本机制管，保持旧行为不误杀。"""
-    marked: list = []
+    marked: List[Dict[str, Any]] = []
     if r is None:
         return marked
     try:
@@ -180,7 +186,10 @@ def mark_stale_phone_sessions(r, now_ms: int) -> list:
                 rec = json.loads(raw)
             except Exception:
                 continue
-            if not isinstance(rec, dict) or rec.get("status") != "accepted" or not rec.get("hb"):
+            if not isinstance(rec, dict):
+                continue
+            rec = cast(Dict[str, Any], rec)
+            if rec.get("status") != "accepted" or not rec.get("hb"):
                 continue
             hb_ts = int(rec.get("hb_ts") or 0)
             if hb_ts and now_ms - hb_ts <= _HEARTBEAT_STALE_MS:
@@ -219,7 +228,7 @@ def unregister_ws(session_id: str) -> None:
 
 
 def save_session_record(
-    r, session_id: str, *, user_id: str, forward_device_id: str,
+    r: "Optional[SyncRedisLike]", session_id: str, *, user_id: str, forward_device_id: str,
     conversation_id: str, invite_id: str,
 ) -> None:
     rec = {
@@ -231,14 +240,14 @@ def save_session_record(
         "ts": int(time.time() * 1000),
     }
     try:
-        r.set(_session_key(session_id), json.dumps(rec, ensure_ascii=False), ex=_SESSION_TTL_SECONDS)
+        cast("SyncRedisLike", r).set(_session_key(session_id), json.dumps(rec, ensure_ascii=False), ex=_SESSION_TTL_SECONDS)
     except Exception as e:
         logger.warning("[remote_mic] save session failed session=%s: %s", session_id, e)
 
 
-def delete_session_record(r, session_id: str) -> None:
+def delete_session_record(r: "Optional[SyncRedisLike]", session_id: str) -> None:
     try:
-        r.delete(_session_key(session_id))
+        cast("SyncRedisLike", r).delete(_session_key(session_id))
     except Exception:
         pass
 
@@ -265,7 +274,7 @@ async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
     now_ms = int(time.time() * 1000)
 
     by_key: Dict[str, Dict[str, Any]] = {}
-    seen_vendors: set = set()
+    seen_vendors: Set[str] = set()
 
     for rec in beacon.list_known_devices(r, user_id, platforms={"ios", "android"}):  # 已按 last_seen 降序
         did = (rec.get("device_id") or "").strip()
@@ -305,9 +314,9 @@ async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
 
 @router.post("/api/remote_mic/invite")
 async def remote_mic_invite(
-    body: dict = Body(...),
+    body: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """电脑发起邀请。同步 await 送达结果，delivered=false 时电脑直接提示不可达，不用干等 120s。
 
     **选择键 device_id（新）**：由**目标设备**的 beacon 在线态选通道 ——
@@ -398,7 +407,7 @@ async def remote_mic_invite(
             if int(result.get("sent") or 0) > 0:
                 delivered, channel = True, "apns"
             else:
-                results = result.get("results") or []
+                results: List[Any] = result.get("results") or []
                 reason = result.get("skipped") or (results[0].get("reason") if results else None) or "send_failed"
         else:
             reason = "offline"  # 不在线且无可唤醒 token（后台 Android / 未注册）
@@ -472,7 +481,7 @@ async def remote_mic_invite(
     delivered = apns_sent or sse_teed
     reason = result.get("skipped")
     if not delivered and not reason:
-        results = result.get("results") or []
+        results: List[Any] = result.get("results") or []
         reason = (results[0].get("reason") if results else None) or "send_failed"
     return {
         "invite_id": invite_id,
@@ -590,7 +599,7 @@ async def remote_mic_invite_send(
 @router.post("/api/remote_mic/invite/{invite_id}/navigate")
 async def remote_mic_invite_navigate(
     invite_id: str,
-    body: dict = Body(...),
+    body: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
 ):
     """手机把录音页左侧手柄的一步操作转成电脑上的导航动作。**纯转发，不改邀请状态**。

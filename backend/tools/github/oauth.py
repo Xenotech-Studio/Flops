@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import secrets as _secrets
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -33,7 +33,7 @@ _TIMEOUT = 20.0
 
 def _cfg(name: str, default: Any = "") -> Any:
     try:
-        import config as _c
+        import config as _c  # type: ignore
 
         v = getattr(_c, name, default)
     except Exception:
@@ -131,10 +131,12 @@ async def _post_token(data: Dict[str, str]) -> Dict[str, Any]:
         logger.warning("GitHub OAuth token 请求网络错误: %s", redact_secrets(e))
         return {"ok": False, "error": f"网络错误：{redact_secrets(e)}"}
     try:
-        j = resp.json()
+        raw_json: Any = resp.json()
     except ValueError:
         return {"ok": False, "error": f"GitHub 返回非 JSON（HTTP {resp.status_code}）"}
-    if resp.status_code >= 400 or (isinstance(j, dict) and j.get("error")):
+    j = cast(Dict[str, Any], raw_json)
+    has_error = isinstance(raw_json, dict) and cast(Dict[str, Any], raw_json).get("error")
+    if resp.status_code >= 400 or has_error:
         err = j.get("error_description") or j.get("error") or f"HTTP {resp.status_code}"
         return {"ok": False, "error": redact_secrets(err)}
     access = j.get("access_token")

@@ -31,7 +31,7 @@ import os
 import re
 import shutil
 import tempfile
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 # ── esbuild binary resolution ────────────────────────────────────────────────
 # Prefer an explicit override, then the copy vendored next to this module
@@ -68,7 +68,7 @@ class BundleError(ValueError):
 
 # ── source-map validation ─────────────────────────────────────────────────────
 
-def _safe_relpath(path: str) -> str:
+def _safe_relpath(path: object) -> str:
     """Normalize + guard one source path. Returns the canonical posix relpath.
     Rejects absolute paths, ``..`` escapes, empty / weird segments — bundling must
     never touch anything outside the throwaway app tree."""
@@ -77,7 +77,7 @@ def _safe_relpath(path: str) -> str:
     p = path.strip().replace("\\", "/")
     if p.startswith("/"):
         raise BundleError(f"文件路径必须是相对路径（不能以 / 开头）：{path!r}")
-    parts = []
+    parts: List[str] = []
     for seg in p.split("/"):
         if seg in ("", "."):
             continue
@@ -89,15 +89,16 @@ def _safe_relpath(path: str) -> str:
     return "/".join(parts)
 
 
-def normalize_sources(sources: object) -> dict:
+def normalize_sources(sources: object) -> Dict[str, str]:
     """Validate + canonicalize an Agent-supplied ``sources`` map. Returns a new
     ``{relpath: text}`` dict. Raises BundleError on anything malformed so the write
     is rejected before it can persist a half-broken app."""
     if not isinstance(sources, dict) or not sources:
         raise BundleError("sources 必须是非空对象（文件路径 → 文件内容）")
+    sources = cast(Dict[Any, Any], sources)
     if len(sources) > _MAX_FILES:
         raise BundleError(f"文件数过多（{len(sources)} > {_MAX_FILES}）")
-    out: dict = {}
+    out: Dict[str, str] = {}
     total = 0
     for raw_path, content in sources.items():
         rel = _safe_relpath(raw_path)
@@ -132,14 +133,14 @@ _LINK_RE = re.compile(r"<link\b(?P<attrs>[^>]*?)/?>", re.IGNORECASE | re.DOTALL)
 _ATTR_RE = re.compile(rf"""([a-zA-Z_:][\w:-]*)(?:\s*=\s*{_VAL})?""", re.DOTALL)
 
 
-def _script_src(m: "re.Match") -> str:
+def _script_src(m: "re.Match[str]") -> str:
     return m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
 
 
-def _parse_attrs(attrs: str) -> dict:
+def _parse_attrs(attrs: str) -> Dict[str, str]:
     """Flatten a tag's attribute string into ``{name_lower: value}`` (value across
     any quote style; valueless attrs map to '')."""
-    out: dict = {}
+    out: Dict[str, str] = {}
     for mt in _ATTR_RE.finditer(attrs):
         val = mt.group(2) if mt.group(2) is not None else (mt.group(3) if mt.group(3) is not None else mt.group(4))
         out[mt.group(1).lower()] = val if val is not None else ""
@@ -151,7 +152,7 @@ def _is_external_ref(ref: str) -> bool:
     return r.startswith(("http://", "https://", "//", "data:", "blob:"))
 
 
-def _resolve_ref(ref: str, sources: dict) -> Optional[str]:
+def _resolve_ref(ref: str, sources: Dict[str, str]) -> Optional[str]:
     """Map an HTML ref (``./index.js``) to a key in ``sources``. Returns the
     resolved key, or None for an external ref that should be left alone."""
     if _is_external_ref(ref):
@@ -179,7 +180,7 @@ _JAIL_MSG = (
 )
 
 
-def _path_escapes_jail(p: str) -> bool:
+def _path_escapes_jail(p: object) -> bool:
     """True if a bundle input path (esbuild reports inputs relative to cwd = the app
     root) points outside the app tree — an absolute path or a ``..`` climbing above
     the root."""
@@ -197,10 +198,11 @@ def _assert_metafile_in_jail(meta_path: str) -> None:
     tree. Fails closed if the metafile can't be read/parsed (can't prove safety)."""
     try:
         with open(meta_path, "r", encoding="utf-8") as f:
-            meta = json.loads(f.read() or "{}")
+            meta: Any = json.loads(f.read() or "{}")
     except (OSError, ValueError):
         raise BundleError("打包校验失败：无法读取构建元数据")
-    for inp in (meta.get("inputs") or {}):
+    inputs: Any = meta.get("inputs") or {}
+    for inp in inputs:
         if _path_escapes_jail(inp):
             raise BundleError(_JAIL_MSG)
 
@@ -304,7 +306,7 @@ async def bundle_app(sources: object) -> str:
 
         # collect replacements as (start, end, new_text); apply right-to-left so
         # earlier spans keep their offsets.
-        repls: list[tuple[int, int, str]] = []
+        repls: List[Tuple[int, int, str]] = []
 
         # <script src="./local.js"> → inline bundle
         for m in _SCRIPT_SRC_RE.finditer(html):
@@ -348,7 +350,7 @@ async def bundle_app(sources: object) -> str:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _assert_no_local_refs(html: str, src_map: dict) -> None:
+def _assert_no_local_refs(html: str, src_map: Dict[str, str]) -> None:
     """Safety net: after inlining, no *local* <script src>/<link stylesheet href>
     may remain — an opaque-origin srcdoc iframe can't fetch relative URLs, so a
     surviving local ref means a silently-broken app. Reject with a clear error

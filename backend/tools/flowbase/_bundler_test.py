@@ -13,6 +13,7 @@ import asyncio
 import os
 import sys
 import tempfile
+from typing import Any, Awaitable, Dict
 
 from tools.flowbase import bundler, client, tools
 
@@ -21,7 +22,7 @@ def _ok(msg: str) -> None:
     print(f"  ✓ {msg}")
 
 
-async def _assert_jailed(sources: dict, secret: str, label: str) -> None:
+async def _assert_jailed(sources: Dict[str, str], secret: str, label: str) -> None:
     """``bundle_app(sources)`` must reject an out-of-tree import with the generic
     jail message and WITHOUT echoing ``secret`` (the target file's bytes). If it
     somehow bundles, the secret must at least not be inlined."""
@@ -36,7 +37,7 @@ async def _assert_jailed(sources: dict, secret: str, label: str) -> None:
     raise AssertionError(f"{label}: expected a jail BundleError but bundling succeeded")
 
 
-async def _expect_error(coro, needle: str, label: str) -> None:
+async def _expect_error(coro: Awaitable[Any], needle: str, label: str) -> None:
     try:
         await coro
     except bundler.BundleError as e:
@@ -119,7 +120,7 @@ async def test_bundler() -> None:
     junk_fd, junk_path = tempfile.mkstemp(suffix=".txt")      # not JS → esbuild fails
     os.write(junk_fd, b'LEAK_TOKEN_123 %%% not<>valid js {{{'); os.close(junk_fd)
     try:
-        def _app(spec: str) -> dict:
+        def _app(spec: str) -> Dict[str, str]:
             return {"index.html": '<script type="module" src="./i.js"></script>',
                     "i.js": f'import x from "{spec}"; document.title = x;'}
         await _assert_jailed(_app(valid_path), "OUTSIDE_SECRET_XYZ",
@@ -134,29 +135,29 @@ async def test_bundler() -> None:
 
 
 # ── in-memory fake of the HTTP client layer ──────────────────────────────────
-_BASE = {"id": "base_1", "name": "B", "description": "", "config": {}}
-_APPS: dict = {}
-_SEQ = {"n": 0}
+_BASE: Dict[str, Any] = {"id": "base_1", "name": "B", "description": "", "config": {}}
+_APPS: Dict[str, Any] = {}
+_SEQ: Dict[str, int] = {"n": 0}
 
 
 def _install_fake_client() -> None:
-    async def get_base(bu, ah, bid):
+    async def get_base(bu: Any, ah: Any, bid: Any) -> Any:
         return _BASE if bid in ("base_1", "node_1") else None
 
-    async def list_tables(bu, ah, bid):
+    async def list_tables(bu: Any, ah: Any, bid: Any) -> Any:
         return [{"id": "tbl_1", "name": "记录",
                  "schema": [{"id": "field_1", "name": "步数", "type": "number"}], "row_count": 3}]
 
-    async def get_app(bu, ah, bid, aid):
+    async def get_app(bu: Any, ah: Any, bid: Any, aid: Any) -> Any:
         return _APPS.get(aid)
 
-    async def create_app(bu, ah, bid, name, config):
+    async def create_app(bu: Any, ah: Any, bid: Any, name: Any, config: Any) -> Any:
         _SEQ["n"] += 1
         aid = f"app_{_SEQ['n']}"
         _APPS[aid] = {"id": aid, "base_id": bid, "name": name, "config": config}
         return _APPS[aid]
 
-    async def update_app(bu, ah, bid, aid, **kw):
+    async def update_app(bu: Any, ah: Any, bid: Any, aid: Any, **kw: Any) -> Any:
         a = _APPS[aid]
         if "name" in kw:
             a["name"] = kw["name"]
@@ -169,7 +170,7 @@ def _install_fake_client() -> None:
         setattr(client, n, f)
 
 
-async def _call(fn: str, **args):
+async def _call(fn: str, **args: Any) -> Dict[str, Any]:
     return await tools.execute_flowbase_tool(
         fn, args, owner_user_id="u1", base_url="http://x", auth_header="Bearer t")
 

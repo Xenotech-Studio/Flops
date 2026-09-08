@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from common.output_truncate import truncate_tool_output
 
@@ -89,11 +89,14 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
         )
         if (e := _from_resp(resp)):
             return e
-        repos = [
-            {"full_name": r.get("full_name"), "private": r.get("private"),
-             "default_branch": r.get("default_branch"), "description": r.get("description")}
-            for r in (resp.get("data") or []) if isinstance(r, dict)
-        ]
+        repo_list: List[Any] = resp.get("data") or []
+        repos: List[Dict[str, Any]] = []
+        for r in repo_list:
+            if not isinstance(r, dict):
+                continue
+            r = cast(Dict[str, Any], r)
+            repos.append({"full_name": r.get("full_name"), "private": r.get("private"),
+                          "default_branch": r.get("default_branch"), "description": r.get("description")})
         return _ok({"repos": repos, "count": len(repos)})
 
     if action in ("get_repo", "get_file", "list_dir", "list_branches"):
@@ -105,7 +108,7 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
             resp = await github_request(token, "GET", f"/repos/{owner}/{name}")
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"repo": {k: d.get(k) for k in
                         ("full_name", "description", "default_branch", "private",
                          "open_issues_count", "stargazers_count", "language", "html_url")}})
@@ -114,33 +117,39 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
                                         params={"per_page": 100})
             if (e := _from_resp(resp)):
                 return e
-            branches = [b.get("name") for b in (resp.get("data") or []) if isinstance(b, dict)]
+            branch_list: List[Any] = resp.get("data") or []
+            branches = [cast(Dict[str, Any], b).get("name") for b in branch_list if isinstance(b, dict)]
             return _ok({"branches": branches, "count": len(branches)})
         # get_file / list_dir 共用 contents API
         path = str(args.get("path") or "").strip().lstrip("/")
-        params = {}
+        params: Dict[str, str] = {}
         if args.get("ref"):
             params["ref"] = str(args.get("ref")).strip()
         resp = await github_request(token, "GET", f"/repos/{owner}/{name}/contents/{path}", params=params)
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data")
+        raw_d: Any = resp.get("data")
         if action == "list_dir":
-            if not isinstance(d, list):
+            if not isinstance(raw_d, list):
                 return _err("该路径不是目录（改用 get_file）")
-            entries = [{"name": x.get("name"), "type": x.get("type"), "path": x.get("path")}
-                       for x in d if isinstance(x, dict)]
+            dir_list = cast(List[Any], raw_d)
+            entries = [{"name": cast(Dict[str, Any], x).get("name"),
+                        "type": cast(Dict[str, Any], x).get("type"),
+                        "path": cast(Dict[str, Any], x).get("path")}
+                       for x in dir_list if isinstance(x, dict)]
             return _ok({"path": path or "/", "entries": entries, "count": len(entries)})
         # get_file
-        if isinstance(d, list):
+        if isinstance(raw_d, list):
             return _err("该路径是目录（改用 list_dir）")
-        if not isinstance(d, dict):
+        if not isinstance(raw_d, dict):
             return _err("读取文件失败")
+        d = cast(Dict[str, Any], raw_d)
         import base64 as _b64
         content = ""
-        if d.get("encoding") == "base64" and d.get("content"):
+        raw_content = d.get("content")
+        if d.get("encoding") == "base64" and raw_content:
             try:
-                content = _b64.b64decode(d.get("content")).decode("utf-8", errors="replace")
+                content = _b64.b64decode(raw_content).decode("utf-8", errors="replace")
             except Exception:
                 content = "(二进制文件，无法以文本展示)"
         return _ok({"path": d.get("path"), "size": d.get("size"), "sha": d.get("sha"),
@@ -154,10 +163,16 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
                                     params={"q": q, "per_page": min(int(args.get("per_page") or 20), 50)})
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data") or {}
-        hits = [{"repo": (it.get("repository") or {}).get("full_name"),
-                 "path": it.get("path"), "html_url": it.get("html_url")}
-                for it in (d.get("items") or []) if isinstance(it, dict)]
+        d: Dict[str, Any] = resp.get("data") or {}
+        item_list: List[Any] = d.get("items") or []
+        hits: List[Dict[str, Any]] = []
+        for it in item_list:
+            if not isinstance(it, dict):
+                continue
+            it = cast(Dict[str, Any], it)
+            repo_info: Dict[str, Any] = it.get("repository") or {}
+            hits.append({"repo": repo_info.get("full_name"),
+                        "path": it.get("path"), "html_url": it.get("html_url")})
         return _ok({"total_count": d.get("total_count"), "results": hits})
 
     # ── 写动作：建仓（confirm 硬门禁）──
@@ -175,7 +190,7 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
         resp = await github_request(token, "POST", path, json_body=body)
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data") or {}
+        d: Dict[str, Any] = resp.get("data") or {}
         return _ok({
             "created": True,
             "full_name": d.get("full_name"),
@@ -201,7 +216,8 @@ async def github_repo_handler(token: RedactedToken, args: Dict[str, Any]) -> Dic
         info = await github_request(token, "GET", f"/repos/{owner}/{name}")
         if (e := _from_resp(info)):
             return e
-        default_branch = (info.get("data") or {}).get("default_branch")
+        info_data: Dict[str, Any] = info.get("data") or {}
+        default_branch = info_data.get("default_branch")
         if branch == default_branch:
             return _err(f"拒绝删除默认分支 {branch}（这是仓库默认分支，删除会破坏仓库）")
         resp = await github_request(token, "DELETE", f"/repos/{owner}/{name}/git/refs/heads/{branch}")
@@ -226,9 +242,14 @@ async def github_issue_handler(token: RedactedToken, args: Dict[str, Any]) -> Di
                                             "per_page": min(int(args.get("per_page") or 30), 100)})
         if (e := _from_resp(resp)):
             return e
-        issues = [{"number": i.get("number"), "title": i.get("title"), "state": i.get("state"),
-                   "is_pull_request": bool(i.get("pull_request"))}
-                  for i in (resp.get("data") or []) if isinstance(i, dict)]
+        issue_list: List[Any] = resp.get("data") or []
+        issues: List[Dict[str, Any]] = []
+        for i in issue_list:
+            if not isinstance(i, dict):
+                continue
+            i = cast(Dict[str, Any], i)
+            issues.append({"number": i.get("number"), "title": i.get("title"), "state": i.get("state"),
+                           "is_pull_request": bool(i.get("pull_request"))})
         return _ok({"issues": issues, "count": len(issues)})
 
     if action == "get":
@@ -238,7 +259,7 @@ async def github_issue_handler(token: RedactedToken, args: Dict[str, Any]) -> Di
         resp = await github_request(token, "GET", f"/repos/{owner}/{name}/issues/{int(num)}")
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data") or {}
+        d: Dict[str, Any] = resp.get("data") or {}
         return _ok({"issue": {k: d.get(k) for k in ("number", "title", "state", "body", "html_url")}})
 
     # ── 写动作：confirm 硬门禁 ──
@@ -254,7 +275,7 @@ async def github_issue_handler(token: RedactedToken, args: Dict[str, Any]) -> Di
                                         json_body={"title": title, "body": str(args.get("body") or "")})
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"created": True, "number": d.get("number"), "html_url": d.get("html_url")})
         num = args.get("number")
         if num is None:
@@ -268,7 +289,8 @@ async def github_issue_handler(token: RedactedToken, args: Dict[str, Any]) -> Di
                                         json_body={"body": body})
             if (e := _from_resp(resp)):
                 return e
-            return _ok({"commented": True, "html_url": (resp.get("data") or {}).get("html_url")})
+            comment_data: Dict[str, Any] = resp.get("data") or {}
+            return _ok({"commented": True, "html_url": comment_data.get("html_url")})
         if action in ("close", "reopen"):
             state = "closed" if action == "close" else "open"
             resp = await github_request(token, "PATCH", f"/repos/{owner}/{name}/issues/{num}",
@@ -294,9 +316,16 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                                             "per_page": min(int(args.get("per_page") or 30), 100)})
         if (e := _from_resp(resp)):
             return e
-        prs = [{"number": p.get("number"), "title": p.get("title"), "state": p.get("state"),
-                "head": (p.get("head") or {}).get("ref"), "base": (p.get("base") or {}).get("ref")}
-               for p in (resp.get("data") or []) if isinstance(p, dict)]
+        pr_list: List[Any] = resp.get("data") or []
+        prs: List[Dict[str, Any]] = []
+        for p in pr_list:
+            if not isinstance(p, dict):
+                continue
+            p = cast(Dict[str, Any], p)
+            head_info: Dict[str, Any] = p.get("head") or {}
+            base_info: Dict[str, Any] = p.get("base") or {}
+            prs.append({"number": p.get("number"), "title": p.get("title"), "state": p.get("state"),
+                       "head": head_info.get("ref"), "base": base_info.get("ref")})
         return _ok({"pulls": prs, "count": len(prs)})
 
     if action == "get":
@@ -306,10 +335,12 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
         resp = await github_request(token, "GET", f"/repos/{owner}/{name}/pulls/{int(num)}")
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data") or {}
+        d: Dict[str, Any] = resp.get("data") or {}
+        d_head: Dict[str, Any] = d.get("head") or {}
+        d_base: Dict[str, Any] = d.get("base") or {}
         return _ok({"pull": {"number": d.get("number"), "title": d.get("title"), "state": d.get("state"),
-                             "body": d.get("body"), "head": (d.get("head") or {}).get("ref"),
-                             "base": (d.get("base") or {}).get("ref"), "merged": d.get("merged"),
+                             "body": d.get("body"), "head": d_head.get("ref"),
+                             "base": d_base.get("ref"), "merged": d.get("merged"),
                              "mergeable": d.get("mergeable"), "mergeable_state": d.get("mergeable_state"),
                              "draft": d.get("draft"), "html_url": d.get("html_url")}})
 
@@ -321,10 +352,12 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                                     params={"per_page": min(int(args.get("per_page") or 100), 100)})
         if (e := _from_resp(resp)):
             return e
-        files = []
-        for f in (resp.get("data") or []):
+        files: List[Dict[str, Any]] = []
+        file_list: List[Any] = resp.get("data") or []
+        for f in file_list:
             if not isinstance(f, dict):
                 continue
+            f = cast(Dict[str, Any], f)
             patch = f.get("patch") or ""
             if patch:
                 lines = patch.split("\n")
@@ -342,26 +375,36 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
         pr = await github_request(token, "GET", f"/repos/{owner}/{name}/pulls/{int(num)}")
         if (e := _from_resp(pr)):
             return e
-        sha = ((pr.get("data") or {}).get("head") or {}).get("sha")
+        pr_data: Dict[str, Any] = pr.get("data") or {}
+        pr_head: Dict[str, Any] = pr_data.get("head") or {}
+        sha = pr_head.get("sha")
         if not sha:
             return _err("无法解析 PR head SHA")
         resp = await github_request(token, "GET", f"/repos/{owner}/{name}/commits/{sha}/check-runs",
                                     params={"per_page": 100})
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data") or {}
-        runs = [{"name": r.get("name"), "status": r.get("status"), "conclusion": r.get("conclusion"),
-                 "details_url": r.get("details_url")}
-                for r in (d.get("check_runs") or []) if isinstance(r, dict)]
+        d: Dict[str, Any] = resp.get("data") or {}
+        check_run_list: List[Any] = d.get("check_runs") or []
+        runs: List[Dict[str, Any]] = []
+        for r in check_run_list:
+            if not isinstance(r, dict):
+                continue
+            r = cast(Dict[str, Any], r)
+            runs.append({"name": r.get("name"), "status": r.get("status"), "conclusion": r.get("conclusion"),
+                        "details_url": r.get("details_url")})
         # 另查该 SHA 的 workflow runs：拿 run_id + waiting/action_required 状态，
         # 供「checks 看到 waiting → approve_workflow_run 用该 run_id」一跳完成（best-effort）。
         wf = await github_request(token, "GET", f"/repos/{owner}/{name}/actions/runs",
                                   params={"head_sha": sha, "per_page": 50})
-        workflow_runs = []
+        workflow_runs: List[Dict[str, Any]] = []
         if wf.get("ok"):
-            for r in ((wf.get("data") or {}).get("workflow_runs") or []):
+            wf_data: Dict[str, Any] = wf.get("data") or {}
+            workflow_run_list: List[Any] = wf_data.get("workflow_runs") or []
+            for r in workflow_run_list:
                 if not isinstance(r, dict):
                     continue
+                r = cast(Dict[str, Any], r)
                 workflow_runs.append({"run_id": r.get("id"), "name": r.get("name"),
                                       "status": r.get("status"), "conclusion": r.get("conclusion"),
                                       "event": r.get("event"), "html_url": r.get("html_url")})
@@ -395,7 +438,7 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                                                    "body": str(args.get("body") or "")})
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"created": True, "number": d.get("number"), "html_url": d.get("html_url")})
         num = args.get("number")
         if num is None:
@@ -410,7 +453,8 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                                         json_body={"body": body})
             if (e := _from_resp(resp)):
                 return e
-            return _ok({"commented": True, "html_url": (resp.get("data") or {}).get("html_url")})
+            comment_data: Dict[str, Any] = resp.get("data") or {}
+            return _ok({"commented": True, "html_url": comment_data.get("html_url")})
         if action == "merge":
             method = str(args.get("merge_method") or "merge").strip()
             if method not in ("merge", "squash", "rebase"):
@@ -419,7 +463,7 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                                         json_body={"merge_method": method})
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"merged": bool(d.get("merged")), "message": d.get("message"), "sha": d.get("sha")})
         if action in ("close", "reopen"):
             state = "closed" if action == "close" else "open"
@@ -427,7 +471,7 @@ async def github_pr_handler(token: RedactedToken, args: Dict[str, Any]) -> Dict[
                                         json_body={"state": state})
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"number": num, "state": d.get("state") or state, "html_url": d.get("html_url")})
 
     return _err(f"github_pr 未知 action: {action}")
@@ -441,10 +485,13 @@ async def github_ssh_key_handler(token: RedactedToken, args: Dict[str, Any]) -> 
         resp = await github_request(token, "GET", "/user/keys", params={"per_page": 100})
         if (e := _from_resp(resp)):
             return e
-        keys = [
-            {"id": k.get("id"), "title": k.get("title"), "key": k.get("key")}
-            for k in (resp.get("data") or []) if isinstance(k, dict)
-        ]
+        key_list: List[Any] = resp.get("data") or []
+        keys: List[Dict[str, Any]] = []
+        for k in key_list:
+            if not isinstance(k, dict):
+                continue
+            k = cast(Dict[str, Any], k)
+            keys.append({"id": k.get("id"), "title": k.get("title"), "key": k.get("key")})
         return _ok({"keys": keys, "count": len(keys)})
 
     # ── 写动作：confirm 硬门禁（delete 尤其不可逆）──
@@ -464,7 +511,7 @@ async def github_ssh_key_handler(token: RedactedToken, args: Dict[str, Any]) -> 
             resp = await github_request(token, "POST", "/user/keys", json_body={"title": title, "key": key})
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"added": True, "id": d.get("id"), "title": d.get("title")})
         # delete
         kid = args.get("id")
@@ -494,9 +541,14 @@ async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> 
                                     params={"per_page": min(int(args.get("per_page") or 30), 100)})
         if (e := _from_resp(resp)):
             return e
-        rels = [{"id": x.get("id"), "tag_name": x.get("tag_name"), "name": x.get("name"),
-                 "draft": x.get("draft"), "prerelease": x.get("prerelease"), "html_url": x.get("html_url")}
-                for x in (resp.get("data") or []) if isinstance(x, dict)]
+        release_list: List[Any] = resp.get("data") or []
+        rels: List[Dict[str, Any]] = []
+        for x in release_list:
+            if not isinstance(x, dict):
+                continue
+            x = cast(Dict[str, Any], x)
+            rels.append({"id": x.get("id"), "tag_name": x.get("tag_name"), "name": x.get("name"),
+                        "draft": x.get("draft"), "prerelease": x.get("prerelease"), "html_url": x.get("html_url")})
         return _ok({"releases": rels, "count": len(rels)})
 
     if action == "get":
@@ -506,11 +558,16 @@ async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> 
         resp = await github_request(token, "GET", f"/repos/{owner}/{name}/releases/{int(rid)}")
         if (e := _from_resp(resp)):
             return e
-        d = resp.get("data") or {}
-        assets = [{"id": a.get("id"), "name": a.get("name"), "size": a.get("size"),
-                   "download_count": a.get("download_count"),
-                   "browser_download_url": a.get("browser_download_url")}
-                  for a in (d.get("assets") or []) if isinstance(a, dict)]
+        d: Dict[str, Any] = resp.get("data") or {}
+        asset_list: List[Any] = d.get("assets") or []
+        assets: List[Dict[str, Any]] = []
+        for a in asset_list:
+            if not isinstance(a, dict):
+                continue
+            a = cast(Dict[str, Any], a)
+            assets.append({"id": a.get("id"), "name": a.get("name"), "size": a.get("size"),
+                           "download_count": a.get("download_count"),
+                           "browser_download_url": a.get("browser_download_url")})
         return _ok({
             "release": {k: d.get(k) for k in
                         ("id", "tag_name", "name", "body", "draft", "prerelease",
@@ -540,7 +597,7 @@ async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> 
             resp = await github_request(token, "POST", f"/repos/{owner}/{name}/releases", json_body=body_json)
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"created": True, "id": d.get("id"), "tag_name": d.get("tag_name"),
                         "draft": d.get("draft"), "prerelease": d.get("prerelease"),
                         "html_url": d.get("html_url"), "upload_url": d.get("upload_url")})
@@ -564,7 +621,7 @@ async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> 
             resp = await github_request(token, "PATCH", f"/repos/{owner}/{name}/releases/{rid}", json_body=patch)
             if (e := _from_resp(resp)):
                 return e
-            d = resp.get("data") or {}
+            d: Dict[str, Any] = resp.get("data") or {}
             return _ok({"edited": True, "id": d.get("id"), "tag_name": d.get("tag_name"),
                         "html_url": d.get("html_url")})
 
@@ -582,7 +639,8 @@ async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> 
             rel = await github_request(token, "GET", f"/repos/{owner}/{name}/releases/{rid}")
             if (e := _from_resp(rel)):
                 return e
-            upload_url = (rel.get("data") or {}).get("upload_url")
+            rel_data: Dict[str, Any] = rel.get("data") or {}
+            upload_url: Optional[str] = rel_data.get("upload_url")
             if not upload_url:
                 return _err("无法获取该 release 的 upload_url")
             up = await download_and_upload_release_asset(
@@ -590,7 +648,7 @@ async def github_release_handler(token: RedactedToken, args: Dict[str, Any]) -> 
             )
             if not up.get("ok"):
                 return _err(up.get("error") or "上传失败")
-            d = up.get("data") or {}
+            d: Dict[str, Any] = up.get("data") or {}
             return _ok({"uploaded": True, "asset_id": d.get("id"), "name": d.get("name"),
                         "size": d.get("size"), "browser_download_url": d.get("browser_download_url")})
 

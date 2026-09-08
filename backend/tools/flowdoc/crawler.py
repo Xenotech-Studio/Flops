@@ -9,18 +9,24 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+
+if TYPE_CHECKING:
+    from tools.browser_service.client import BrowserServiceClient
 
 logger = logging.getLogger(__name__)
 
 # 进程外浏览器服务客户端
+_get_browser_client: Optional[Callable[[], "BrowserServiceClient"]]
 try:
     from tools.browser_service.client import get_client as _get_browser_client
 except Exception:
     _get_browser_client = None
 
 
-def _materialize_visuals(texts: dict, *, owner_id: str) -> tuple[dict, list]:
+def _materialize_visuals(
+    texts: Dict[str, Optional[str]], *, owner_id: str
+) -> Tuple[Dict[str, Optional[str]], List[Dict[str, str]]]:
     """把待写入文本里的 ```flowdoc-visual id=… 简写展开成完整形态。
 
     resolver 查的是 Flops 的 visual store（database/visual_data.py）；查到即 touch_visual，
@@ -38,7 +44,7 @@ def _materialize_visuals(texts: dict, *, owner_id: str) -> tuple[dict, list]:
 
     from database import visual_data
 
-    def resolver(visual_id: str) -> dict:
+    def resolver(visual_id: str) -> Dict[str, Any]:
         rec = visual_data.get_visual(visual_id, str(owner_id or "") or None)
         visual_data.touch_visual(visual_id)
         return rec
@@ -46,7 +52,7 @@ def _materialize_visuals(texts: dict, *, owner_id: str) -> tuple[dict, list]:
     return materialize_all(texts, resolver)
 
 
-def _first_error(results: list[dict], fallback: str) -> str:
+def _first_error(results: List[Dict[str, Any]], fallback: str) -> str:
     """步骤因 stop_on_error 中断时，最后一条即失败步骤；取其 error。"""
     for r in reversed(results):
         if not r.get("ok"):
@@ -60,7 +66,7 @@ async def crawl_export_doc(
     access_token: str,
     timeout_ms: int = 30000,
     headless: bool = True,
-) -> dict:
+) -> Dict[str, Any]:
     """
     爬取 /tools_for_backend/export_doc 页面，获取文档的 Markdown 内容。
     返回 {"success": True, "markdown": "..."} 或 {"success": False, "error": "..."}
@@ -73,7 +79,7 @@ async def crawl_export_doc(
     if access_token:
         url += f"&access_token={access_token}"
 
-    steps = [
+    steps: List[Dict[str, Any]] = [
         {"action": "goto", "url": url, "timeout_ms": timeout_ms},
         # 须等 ok|error；[data-status] 会在 loading 阶段就匹配，导致立刻读到 loading 而误判
         {"action": "wait_for_selector",
@@ -90,7 +96,7 @@ async def crawl_export_doc(
         logger.exception("crawl_export_doc failed")
         return {"success": False, "error": str(e)}
 
-    rs = res.get("results") or []
+    rs: List[Dict[str, Any]] = res.get("results") or []
 
     def ok(i: int) -> bool:
         return i < len(rs) and bool(rs[i].get("ok"))
@@ -118,7 +124,7 @@ async def crawl_import_to_doc(
     edit_old_string: Optional[str] = None,
     edit_new_string: Optional[str] = None,
     owner_id: str = "",
-) -> dict:
+) -> Dict[str, Any]:
     """
     爬取 /tools_for_backend/import_to_doc 页面，将 Markdown 写入文档。
     注入 __IMPORT_MARKDOWN__（全量）或 __IMPORT_EDIT__（old/new，与协作态 md 单次替换）后触发 import-markdown-ready。
@@ -173,7 +179,7 @@ async def crawl_import_to_doc(
             window.dispatchEvent(new Event('import-markdown-ready'));
         """
 
-    steps = [
+    steps: List[Dict[str, Any]] = [
         {"action": "goto", "url": url, "timeout_ms": timeout_ms},
         {"action": "wait_for_selector", "selector": "#tools-import-status", "timeout_ms": timeout_ms},
         {"action": "evaluate", "js": inject_js},
@@ -193,7 +199,7 @@ async def crawl_import_to_doc(
         logger.exception("crawl_import_to_doc failed")
         return {"success": False, "error": str(e)}
 
-    rs = res.get("results") or []
+    rs: List[Dict[str, Any]] = res.get("results") or []
 
     def ok(i: int) -> bool:
         return i < len(rs) and bool(rs[i].get("ok"))
@@ -205,16 +211,16 @@ async def crawl_import_to_doc(
         return {"success": False, "error": _first_error(rs, "导入超时或状态异常")}
     status = val(4)
     if status == "ok":
-        def _parse_list(raw: Any) -> list:
+        def _parse_list(raw: Any) -> List[Any]:
             if not raw:
                 return []
             try:
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, list) else []
+                parsed: Any = json.loads(raw)
+                return cast(List[Any], parsed) if isinstance(parsed, list) else []
             except json.JSONDecodeError:
                 return []
         sid = val(7)
-        out = {
+        out: Dict[str, Any] = {
             "success": True,
             "affected_block_ids": _parse_list(val(5)),
             "affected_blocks": _parse_list(val(6)),

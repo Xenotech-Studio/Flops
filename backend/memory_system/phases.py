@@ -18,7 +18,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, List, Optional, Tuple
+from typing import Any, Iterable, Optional, Tuple
 
 PHASE_ORDER: Tuple[str, ...] = ("conversation", "day", "recent", "long")
 """按时间尺度从近到远。索引即「第几步」，提示词里的步骤号与此一致。"""

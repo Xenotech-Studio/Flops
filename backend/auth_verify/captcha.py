@@ -7,6 +7,7 @@ captcha 业务的 CaptchaAppId + AppSecretKey + 用户提交的 Ticket/Randstr/U
 
 import json
 import logging
+from typing import Optional
 
 log = logging.getLogger(__name__)
 
@@ -23,10 +24,11 @@ class CaptchaVerifier:
         captcha_app_id: int,
         captcha_app_secret: str,
     ):
-        from tencentcloud.common import credential
-        from tencentcloud.common.profile.client_profile import ClientProfile
-        from tencentcloud.common.profile.http_profile import HttpProfile
-        from tencentcloud.captcha.v20190722 import captcha_client
+        # 腾讯云 SDK 未随包发布类型 stub，以下调用点均属此故
+        from tencentcloud.common import credential  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.profile.client_profile import ClientProfile  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.profile.http_profile import HttpProfile  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.captcha.v20190722 import captcha_client  # pyright: ignore[reportMissingTypeStubs]
 
         cred = credential.Credential(tencent_secret_id, tencent_secret_key)
         http_p = HttpProfile()
@@ -40,7 +42,7 @@ class CaptchaVerifier:
 
     def verify(self, *, ticket: str, randstr: str, user_ip: str) -> bool:
         """通过 → True；不通过或异常 → False。异常会被吞，记日志。"""
-        from tencentcloud.captcha.v20190722 import models
+        from tencentcloud.captcha.v20190722 import models  # pyright: ignore[reportMissingTypeStubs]
 
         if not ticket or not randstr:
             return False
@@ -51,7 +53,7 @@ class CaptchaVerifier:
 
         try:
             req = models.DescribeCaptchaResultRequest()
-            req.from_json_string(json.dumps({
+            req.from_json_string(json.dumps({  # pyright: ignore[reportUnknownMemberType]
                 "CaptchaType": 9,
                 "Ticket": ticket,
                 "Randstr": randstr,
@@ -59,7 +61,7 @@ class CaptchaVerifier:
                 "CaptchaAppId": self._app_id,
                 "AppSecretKey": self._app_secret,
             }))
-            resp = self._client.DescribeCaptchaResult(req)
+            resp = self._client.DescribeCaptchaResult(req)  # pyright: ignore[reportUnknownMemberType]
             code = getattr(resp, "CaptchaCode", None)
             if code not in PASS_CODES:
                 log.warning(
@@ -73,7 +75,7 @@ class CaptchaVerifier:
             return False
 
 
-def build_default_verifier():
+def build_default_verifier() -> Optional[CaptchaVerifier]:
     """根据 config.py 决定是否启用 captcha。任一缺失返回 None，路由侧跳过校验。"""
     try:
         import config

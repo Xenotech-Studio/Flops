@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, List, cast
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def tencent_web_search(
     secret_key = (secret_key or "").strip()
     if not secret_id or not secret_key:
         try:
-            import config as _config
+            import config as _config  # type: ignore
             secret_id = (secret_id or getattr(_config, "TENCENT_SECRET_ID", "") or "").strip()
             secret_key = (secret_key or getattr(_config, "TENCENT_SECRET_KEY", "") or "").strip()
         except Exception:
@@ -66,9 +66,9 @@ def tencent_web_search(
     results_per_query = max(1, min(50, int(results_per_query)))
 
     try:
-        from tencentcloud.common.credential import Credential
-        from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
-        from tencentcloud.wsa.v20250508 import wsa_client, models
+        from tencentcloud.common.credential import Credential  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException  # pyright: ignore[reportMissingTypeStubs]
+        from tencentcloud.wsa.v20250508 import wsa_client, models  # pyright: ignore[reportMissingTypeStubs]
     except ImportError as e:
         logger.warning("腾讯云 WSA SDK 未安装: %s", e)
         return {
@@ -87,16 +87,17 @@ def tencent_web_search(
         req = models.SearchProRequest()
         req.Query = query
         try:
-            resp = client.SearchPro(req)
+            resp = client.SearchPro(req)  # pyright: ignore[reportUnknownMemberType] —— tencentcloud SDK 无类型 stub
         except TencentCloudSDKException as e:
             logger.warning("腾讯云 SearchPro 请求失败 query=%s: %s", query[:50], e)
             results_by_query[query] = []
             continue
-        if not getattr(resp, "Pages", None):
+        pages = getattr(resp, "Pages", None)
+        if not pages:
             results_by_query[query] = []
             continue
         query_items: list[dict[str, Any]] = []
-        for item in resp.Pages:
+        for item in cast(List[Any], pages):
             if not isinstance(item, str):
                 continue
             try:

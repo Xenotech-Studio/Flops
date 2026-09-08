@@ -19,10 +19,10 @@ import os
 import re
 import uuid
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
 if TYPE_CHECKING:
-    from redis import Redis
+    from common.redis_types import SyncRedisLike
 
 # 各逻辑文件字符上限（与 docs/MEMORY_SYSTEM_TECH.md 一致）
 AGENTF_SOUL_MAX_CHARS = 32000
@@ -157,6 +157,7 @@ def _parse_agent_record(raw: Any) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(d, dict):
         return None
+    d = cast(Dict[str, Any], d)
     # 加密 agent record（encrypted=True）：用 contextvar 里的 K_agent 解出
     # soul/memory/memory_recent/memory_days/conversation_impressions 等敏感字段。
     # K_agent 不在 = 调用方不持有该 agent 权限 → 字段保持密文状态（上层 sentinel）。
@@ -184,9 +185,10 @@ def _memory_days_from_record(rec: Optional[Dict[str, Any]]) -> Dict[str, str]:
     md = rec.get("memory_days")
     if not isinstance(md, dict):
         return {}
+    md = cast(Dict[str, Any], md)
     out: Dict[str, str] = {}
     for k, v in md.items():
-        if isinstance(k, str) and isinstance(v, str):
+        if isinstance(v, str):
             out[k] = v
     return out
 
@@ -256,9 +258,9 @@ def _normalize_impression_segments(raw: Any) -> List[Dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     out: List[Dict[str, Any]] = []
-    for seg in raw:
+    for seg in cast(List[Any], raw):
         if isinstance(seg, dict):
-            out.append(dict(seg))
+            out.append(dict(cast(Dict[str, Any], seg)))
     return out
 
 
@@ -293,7 +295,7 @@ def _encrypt_impression_segments_inplace(segs: List[Dict[str, Any]]) -> None:
         return
     import base64
     for seg in segs:
-        if not isinstance(seg, dict):
+        if not isinstance(seg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
             continue
         if "summary" not in seg:
             continue
@@ -310,7 +312,7 @@ def _encrypt_impression_segments_inplace(segs: List[Dict[str, Any]]) -> None:
 
 
 def apply_conversation_impression_segment(
-    r: "Redis",
+    r: "SyncRedisLike",
     user_id: str,
     conversation_id: str,
     summary_text: str,
@@ -343,6 +345,7 @@ def apply_conversation_impression_segment(
         return False
     if not isinstance(conv, dict):
         return False
+    conv = cast(Dict[str, Any], conv)
     segs = _normalize_impression_segments(conv.get("memory_impressions"))
     now_dt = now or datetime.now()
     now_iso = now_dt.isoformat()
@@ -415,7 +418,7 @@ def format_agent_memory_daily_for_prompt(rec: Optional[Dict[str, Any]], *, max_d
 
 
 def get_agent_daily_memory_snapshot_text(
-    r: "Redis | None",
+    r: "Optional[SyncRedisLike]",
     user_id: str,
     agent_id: str,
     *,
@@ -435,7 +438,7 @@ def get_agent_daily_memory_snapshot_text(
     return format_agent_memory_daily_for_prompt(rec, max_days=max_days)
 
 
-def _load_agent_record(r: "Redis", user_id: str, agent_id: str) -> Optional[Dict[str, Any]]:
+def _load_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str) -> Optional[Dict[str, Any]]:
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
     if not uid or not aid:
@@ -448,7 +451,7 @@ def _load_agent_record(r: "Redis", user_id: str, agent_id: str) -> Optional[Dict
 
 
 def get_agent_memory_recall_corpus_blocks(
-    r: "Redis | None", user_id: str, agent_id: str
+    r: "Optional[SyncRedisLike]", user_id: str, agent_id: str
 ) -> List[Dict[str, str]]:
     """
     供 memory_recall 工具：返回可检索记忆块列表，每项 {\"source\": 逻辑路径或标签, \"text\": 正文}。
@@ -491,7 +494,7 @@ def get_agent_memory_recall_corpus_blocks(
 
 
 def read_agent_memory_text_by_recall_source(
-    r: "Redis | None",
+    r: "Optional[SyncRedisLike]",
     user_id: str,
     agent_id: str,
     logical_source: str,
@@ -513,7 +516,9 @@ def read_agent_memory_text_by_recall_source(
     if not m_long and not m_recent and not m_day:
         return None
 
-    path_aid = (m_long or m_recent or m_day).group(1)
+    _m = m_long or m_recent or m_day
+    assert _m is not None  # 上面已排除三者全空
+    path_aid = _m.group(1)
     if path_aid != aid:
         return None
 
@@ -528,6 +533,7 @@ def read_agent_memory_text_by_recall_source(
         v = rec.get("memory_recent")
         return (v.strip() if isinstance(v, str) else "") or ""
 
+    assert m_day is not None  # m_long/m_recent 均已在上面 return，能到这里说明 m_day 非空
     day_iso = m_day.group(2)[:10]
     try:
         target = date.fromisoformat(day_iso)
@@ -535,18 +541,16 @@ def read_agent_memory_text_by_recall_source(
         return None
     md = _memory_days_from_record(rec)
     for k, v in md.items():
-        if not isinstance(k, str):
-            continue
         try:
             dk = date.fromisoformat(k[:10])
         except ValueError:
             continue
         if dk == target:
-            return (v.strip() if isinstance(v, str) else "") or ""
+            return v.strip() or ""
     return ""
 
 
-def _save_agent_record(r: "Redis", user_id: str, agent_id: str, rec: Dict[str, Any]) -> None:
+def _save_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str, rec: Dict[str, Any]) -> None:
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
     if not uid or not aid:
@@ -575,7 +579,7 @@ def _save_agent_record(r: "Redis", user_id: str, agent_id: str, rec: Dict[str, A
     r.sadd(_user_agents_set_key(uid), aid)
 
 
-def _write_agent_soul(r: "Redis", user_id: str, agent_id: str, soul: str) -> None:
+def _write_agent_soul(r: "SyncRedisLike", user_id: str, agent_id: str, soul: str) -> None:
     """soul 已为 strip 后正文；空串表示删除 agent 记录并从 SET 移除。"""
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
@@ -612,7 +616,7 @@ def _write_agent_soul(r: "Redis", user_id: str, agent_id: str, soul: str) -> Non
         )
 
 
-def _read_legacy_agentf_soul_file(r: "Redis", user_id: str, agent_id: str) -> str:
+def _read_legacy_agentf_soul_file(r: "SyncRedisLike", user_id: str, agent_id: str) -> str:
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
     if not uid or not aid:
@@ -627,7 +631,7 @@ def _read_legacy_agentf_soul_file(r: "Redis", user_id: str, agent_id: str) -> st
     return _decode_redis_str(r.get(key)).strip()
 
 
-def _read_legacy_root_soul_raw(r: "Redis", user_id: str) -> str:
+def _read_legacy_root_soul_raw(r: "SyncRedisLike", user_id: str) -> str:
     uid = (user_id or "").strip()
     if not uid:
         return ""
@@ -637,7 +641,7 @@ def _read_legacy_root_soul_raw(r: "Redis", user_id: str) -> str:
     return _decode_redis_str(r.get(key))
 
 
-def _maybe_reconcile_legacy_to_agent_records(r: "Redis", user_id: str) -> None:
+def _maybe_reconcile_legacy_to_agent_records(r: "SyncRedisLike", user_id: str) -> None:
     """
     当 user_agents SET 为空时，从旧 agentf:* 键一次性迁入 agent:{uid}:{id} 并 SADD。
     避免日常列举依赖 SCAN；仅在 SET 尚未建立时执行。
@@ -697,7 +701,7 @@ def _maybe_reconcile_legacy_to_agent_records(r: "Redis", user_id: str) -> None:
         r.delete(f"agentf:{uid}/{_LEGACY_SOUL_REDIS_SUFFIX}")
 
 
-def _list_agent_ids_from_set(r: "Redis", user_id: str) -> list[str]:
+def _list_agent_ids_from_set(r: "SyncRedisLike", user_id: str) -> list[str]:
     uid = (user_id or "").strip()
     if not uid:
         return []
@@ -726,7 +730,7 @@ def _list_agent_ids_from_set(r: "Redis", user_id: str) -> list[str]:
     return sorted(out)
 
 
-def _apply_user_agent_id_order(r: "Redis", user_id: str, canonical_sorted: list[str]) -> list[str]:
+def _apply_user_agent_id_order(r: "SyncRedisLike", user_id: str, canonical_sorted: list[str]) -> list[str]:
     """
     将 Redis 中保存的自定义顺序与 canonical（字母序 SOUL 列表）合并：
     先按已保存顺序列出仍存在的 id，再按 canonical 顺序追加未出现在保存序中的 id（新建 agent 等）。
@@ -749,7 +753,7 @@ def _apply_user_agent_id_order(r: "Redis", user_id: str, canonical_sorted: list[
         return list(canonical_sorted)
     if not isinstance(parsed, list):
         return list(canonical_sorted)
-    order = [str(x).strip() for x in parsed if str(x).strip()]
+    order = [str(x).strip() for x in cast(List[Any], parsed) if str(x).strip()]
     canon_set = set(canonical_sorted)
     seen: set[str] = set()
     out: list[str] = []
@@ -763,7 +767,7 @@ def _apply_user_agent_id_order(r: "Redis", user_id: str, canonical_sorted: list[
     return out
 
 
-def set_user_agentf_id_order(r: "Redis | None", user_id: str, order: list[str]) -> None:
+def set_user_agentf_id_order(r: "Optional[SyncRedisLike]", user_id: str, order: list[str]) -> None:
     """
     持久化全序：body 的 agent_ids 须为当前 SOUL 非空 agent 的集合的一个无重排列，否则 ValueError。
     """
@@ -785,7 +789,7 @@ def set_user_agentf_id_order(r: "Redis | None", user_id: str, order: list[str]) 
     r.set(_user_agent_id_order_key(uid), json.dumps(wanted, ensure_ascii=True))
 
 
-def get_agentf_text(r: "Redis | None", user_id: str, relpath: str) -> str:
+def get_agentf_text(r: "Optional[SyncRedisLike]", user_id: str, relpath: str) -> str:
     if not r:
         return ""
     try:
@@ -811,7 +815,7 @@ def get_agentf_text(r: "Redis | None", user_id: str, relpath: str) -> str:
         rec = _load_agent_record(r, uid, agent_id)
         md = _memory_days_from_record(rec)
         v = md.get(day_key or "", "")
-        return v.strip() if isinstance(v, str) else ""
+        return v.strip()
 
     # soul
     rec = _load_agent_record(r, uid, agent_id)
@@ -831,12 +835,12 @@ def get_agentf_text(r: "Redis | None", user_id: str, relpath: str) -> str:
     return ""
 
 
-def set_agentf_text(r: "Redis", user_id: str, relpath: str, text: str) -> str:
+def set_agentf_text(r: "SyncRedisLike", user_id: str, relpath: str, text: str) -> str:
     """
     写入逻辑文件。SOUL：超长抛 ValueError；仅空白则删除该 agent 记录并从 SET 移除。
     MEMORY / MEMORY_RECENT / 按日文件：空白则清除对应字段；按日写入时会裁剪为最近 7 个日历日。
     """
-    if not isinstance(text, str):
+    if not isinstance(text, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise ValueError("content must be a string")
     rel = normalize_agentf_file_param(relpath)
     kind, agent_id, day_key = validate_agentf_relpath(rel)
@@ -896,7 +900,7 @@ def set_agentf_text(r: "Redis", user_id: str, relpath: str, text: str) -> str:
     return stripped
 
 
-def get_soul_text_for_chat(r: "Redis | None", user_id: str) -> str:
+def get_soul_text_for_chat(r: "Optional[SyncRedisLike]", user_id: str) -> str:
     """
     读「用户级」SOUL：default agent；兼容旧根键。
     主对话路径已改为按会话 bound_agent_id 调用 get_soul_text_for_agent。
@@ -917,7 +921,7 @@ def get_soul_text_for_chat(r: "Redis | None", user_id: str) -> str:
     return ""
 
 
-def list_agentf_soul_agent_ids(r: "Redis | None", user_id: str) -> list[str]:
+def list_agentf_soul_agent_ids(r: "Optional[SyncRedisLike]", user_id: str) -> list[str]:
     """
     返回当前用户的逻辑 agent_id 列表。
     基准为字母序；若存在 user_agent_id_order 且与当前集合一致则按用户保存的顺序返回（新建、未入序者接在末尾，按字母序）。
@@ -954,7 +958,7 @@ def _normalize_agent_profile_field(raw: Any, max_len: int, field_label: str) -> 
     return t
 
 
-def get_agent_profile(r: "Redis | None", user_id: str, agent_id: str) -> Dict[str, str]:
+def get_agent_profile(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) -> Dict[str, str]:
     """读取 agent JSON 中的显示名与称呼名；无记录或缺字段时返回空串。
 
     encrypted agent 会附带 k_agent_blob，client 可派 K_agent 用于本地解密
@@ -982,7 +986,7 @@ def get_agent_profile(r: "Redis | None", user_id: str, agent_id: str) -> Dict[st
 
 
 def set_agent_profile(
-    r: "Redis",
+    r: "SyncRedisLike",
     user_id: str,
     agent_id: str,
     *,
@@ -1024,7 +1028,7 @@ def set_agent_profile(
     return get_agent_profile(r, uid, aid)
 
 
-def ensure_agent_soul_file_exists(r: "Redis | None", user_id: str, agent_id: str) -> bool:
+def ensure_agent_soul_file_exists(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) -> bool:
     """
     若该 agent 尚无非空 soul，则写入 DEFAULT_SOUL_SEED_FOR_NEW_USER。
     agent_id 非法时返回 False 且不写。
@@ -1052,7 +1056,7 @@ def ensure_agent_soul_file_exists(r: "Redis | None", user_id: str, agent_id: str
     return True
 
 
-def get_soul_text_for_agent(r: "Redis | None", user_id: str, agent_id: str) -> str:
+def get_soul_text_for_agent(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) -> str:
     """读取指定逻辑 agent 的 SOUL 正文。"""
     aid = (agent_id or "").strip()
     if not r or not aid:
@@ -1063,7 +1067,7 @@ def get_soul_text_for_agent(r: "Redis | None", user_id: str, agent_id: str) -> s
         return ""
 
 
-def ensure_user_has_at_least_one_agentf_soul(r: "Redis | None", user_id: str) -> None:
+def ensure_user_has_at_least_one_agentf_soul(r: "Optional[SyncRedisLike]", user_id: str) -> None:
     """
     若用户没有任何带非空 soul 的 agent：先 reconcile 旧键；
     若仍无，则写入 default agent 种子正文。
@@ -1080,10 +1084,10 @@ def ensure_user_has_at_least_one_agentf_soul(r: "Redis | None", user_id: str) ->
 
 
 def resolve_conversation_bound_agent_id(
-    r: "Redis | None",
+    r: "Optional[SyncRedisLike]",
     user_id: str,
     conversation_id: str,
-    conv_data: dict,
+    conv_data: Dict[str, Any],
     *,
     redis_key: Optional[str] = None,
 ) -> Tuple[str, bool]:
@@ -1094,7 +1098,7 @@ def resolve_conversation_bound_agent_id(
     """
     uid = (user_id or "").strip()
     cid = (conversation_id or "").strip()
-    if not r or not uid or not cid or not isinstance(conv_data, dict):
+    if not r or not uid or not cid or not isinstance(conv_data, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return "default", False
 
     ensure_user_has_at_least_one_agentf_soul(r, uid)
@@ -1128,7 +1132,7 @@ def resolve_conversation_bound_agent_id(
 
 
 def get_agent_memory_system_section_text(
-    r: "Redis | None",
+    r: "Optional[SyncRedisLike]",
     user_id: str,
     agent_id: str,
     *,

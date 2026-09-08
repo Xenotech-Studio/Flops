@@ -25,16 +25,18 @@ import asyncio
 import json
 import logging
 import re
-import shlex
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, cast
 
 # 由 server.py startup 注入（与 tools.executor_routing / executor_memory 同一形态）。
 # 只有 wait_sensitive_review_decision 用它 —— 那条路径是「危险命令等用户拍板」，
 # 此前这个名字根本不存在，等于用户点确认后的轮询一进来就 NameError。
-redis_client_user = None
+redis_client_user: Any = None
 
 import litellm
+
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
 
 from llm_system.auxiliary_model import (
     temperature_kwargs as _temperature_kwargs,
@@ -45,7 +47,7 @@ from llm_system.auxiliary_model import (
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from helpers.model_config import get_user_selected_model
 
-from tools.message_normalize import _extract_text_from_message_content
+from tools.message_normalize import _extract_text_from_message_content  # pyright: ignore[reportPrivateUsage]
 # 规则表是**策略**（哪些命令算危险由产品判断），与本模块的**机制**（怎么扫、
 # 怎么走审核流程）分开放；宿主可按自己的风险偏好替换那张表。
 from tools.sensitive_rules import SENSITIVE_COMMAND_RULES as _SERVER_SENSITIVE_LOCAL_EXEC_RULES
@@ -61,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 # ── late-bound server dep（由 server.py 启动时注入）──
 # 只剩这一个：审核员的 LLM 调用要落盘存证。
-_write_llm_request_log = None
+_write_llm_request_log: Optional[Callable[..., Any]] = None
 
 
 _SAFETY_REVIEW_TOOL_PROJECTION_SKIPPED = frozenset({
@@ -86,7 +88,7 @@ _SAFETY_REVIEW_TOOL_PROJECTION_SKIPPED = frozenset({
 })
 
 
-def _safety_review_tool_projection(name, raw_args):
+def _safety_review_tool_projection(name: Any, raw_args: Any) -> Optional[Dict[str, Any]]:
     """返回该 tool 调用「对安全决策有用」的紧凑投影；不相关时返回 None 跳过。"""
     if not isinstance(name, str) or not name:
         return None
@@ -99,15 +101,15 @@ def _safety_review_tool_projection(name, raw_args):
         except Exception:
             args = {}
     elif isinstance(raw_args, dict):
-        args = raw_args
+        args = cast(Dict[str, Any], raw_args)
 
-    def _short(v, n=200):
+    def _short(v: Any, n: int = 200) -> str:
         s = "" if v is None else str(v)
         s = s.strip()
         return s if len(s) <= n else (s[:n] + "…")
 
     if name == "local_exec_command":
-        out = {"cmd": _short(args.get("command"), 240), "cwd": _short(args.get("cwd"), 120)}
+        out: Dict[str, Any] = {"cmd": _short(args.get("command"), 240), "cwd": _short(args.get("cwd"), 120)}
         for k in ("conda_env", "conda_prefix", "venv"):
             v = _short(args.get(k), 80)
             if v:
@@ -153,7 +155,7 @@ def _safety_review_tool_projection(name, raw_args):
     return {"op": name, **({"args_keys": keys_preview} if keys_preview else {})}
 
 
-def _safety_review_tool_result_projection(content):
+def _safety_review_tool_result_projection(content: Any) -> Optional[Dict[str, Any]]:
     """从 tool 角色消息里抽出**服务器端注入的可信字段**给审核员；其它（命令 stdout/stderr、网页正文等）一律不喂。
 
     服务器在 review 流程里会把 review_status / safety_review / agent_hint / withdraw_and_rethink / next_actions
@@ -161,16 +163,24 @@ def _safety_review_tool_result_projection(content):
     审核员看到这些才能识别 "用户已拒绝过相似动作"、"曾建议先做 X"等连贯性场景。
     其余字段（success/error/stdout/stderr 等）不喂，避免污染与 prompt injection。
     """
-    obj = None
+    obj: Any = None
     if isinstance(content, str):
         try:
             obj = json.loads(content)
         except Exception:
             return None
     elif isinstance(content, dict):
-        obj = content
+        obj = cast(Dict[str, Any], content)
     elif isinstance(content, list):
-        text_parts = [b.get("text") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+        content_list = cast(List[Any], content)
+        text_parts: List[str] = []
+        for b in content_list:
+            if not isinstance(b, dict):
+                continue
+            b = cast(Dict[str, Any], b)
+            bt = b.get("text")
+            if isinstance(bt, str):
+                text_parts.append(bt)
         if not text_parts:
             return None
         try:
@@ -179,8 +189,9 @@ def _safety_review_tool_result_projection(content):
             return None
     if not isinstance(obj, dict):
         return None
+    obj = cast(Dict[str, Any], obj)
 
-    def _trim(s, n):
+    def _trim(s: Any, n: int) -> str:
         s = "" if s is None else str(s).strip()
         return s if len(s) <= n else (s[:n] + "…")
 
@@ -193,7 +204,8 @@ def _safety_review_tool_result_projection(content):
             out["agent_hint"] = ah
         sr = obj.get("safety_review")
         if isinstance(sr, dict):
-            sub = {}
+            sr = cast(Dict[str, Any], sr)
+            sub: Dict[str, Any] = {}
             if sr.get("decision"):
                 sub["prev_decision"] = _trim(sr.get("decision"), 40)
             if sr.get("reason"):
@@ -208,7 +220,9 @@ def _safety_review_tool_result_projection(content):
     return out or None
 
 
-def _collect_recent_dialog_context_for_safety(messages, max_items: int = 12, max_user_chars: int = 280):
+def _collect_recent_dialog_context_for_safety(
+    messages: List[Any], max_items: int = 12, max_user_chars: int = 280
+) -> List[Dict[str, Any]]:
     """供安全审核员的 transcript：user 文本 + assistant tool_use 摘要 + tool 角色里**服务器可信字段**摘要。
 
     刻意丢弃 assistant 的纯文本——assistant 文本由模型生成、可被 prompt-injection 操控；
@@ -221,6 +235,7 @@ def _collect_recent_dialog_context_for_safety(messages, max_items: int = 12, max
     for msg in messages:
         if not isinstance(msg, dict):
             continue
+        msg = cast(Dict[str, Any], msg)
         role = msg.get("role")
         if role == "user":
             text = (_extract_text_from_message_content(msg.get("content")) or "").strip()
@@ -234,11 +249,13 @@ def _collect_recent_dialog_context_for_safety(messages, max_items: int = 12, max
             tcs = msg.get("tool_calls")
             if not isinstance(tcs, list):
                 continue
+            tcs = cast(List[Any], tcs)
             for tc in tcs:
                 if not isinstance(tc, dict):
                     continue
-                fn = tc.get("function") or {}
-                if not isinstance(fn, dict):
+                tc = cast(Dict[str, Any], tc)
+                fn: Dict[str, Any] = tc.get("function") or {}
+                if not isinstance(fn, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— fn 声明为 Dict 但源自模型侧 tool_call，运行时未必遵守
                     continue
                 proj = _safety_review_tool_projection(fn.get("name"), fn.get("arguments"))
                 if proj is None:
@@ -253,7 +270,7 @@ def _collect_recent_dialog_context_for_safety(messages, max_items: int = 12, max
     return out[-max_items:]
 
 
-def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:
+def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:  # pyright: ignore[reportUnusedFunction] —— 供 tools/agent_terminal.py 与测试消费（跨文件用法，本文件独立视角看不到）
     """按规则表扫命令。**机制走内核** —— 逐条容错（坏正则跳过而非整表失效）等
     安全属性由内核保证，本处只负责把产品的规则表喂进去。"""
     return _kernel_scan(command, _SERVER_SENSITIVE_LOCAL_EXEC_RULES)
@@ -309,7 +326,7 @@ def _unsafe_abs_path_outside_workspace_sandbox(workspace_root: str, command: str
     return False
 
 
-def _should_skip_local_exec_sensitive_scan(
+def _should_skip_local_exec_sensitive_scan(  # pyright: ignore[reportUnusedFunction] —— 供 conversation_system/flops_runner.py 消费（跨文件用法，本文件独立视角看不到）
     cwd: str,
     command: str,
     workspace_root: Optional[str] = None,
@@ -329,7 +346,7 @@ def _get_sensitive_review_key(user_id: str, conversation_id: str, review_id: str
     return f"sensitive_review:{user_id}:{conversation_id}:{review_id}"
 
 
-def _get_ask_user_question_key(user_id: str, conversation_id: str) -> str:
+def _get_ask_user_question_key(user_id: str, conversation_id: str) -> str:  # pyright: ignore[reportUnusedFunction] —— 供 conversation_system/flops_runner.py 消费（跨文件用法，本文件独立视角看不到）
     # 每会话至多一个待回应提问（run 在工具循环里阻塞），故按会话定位即可，无需 question_id
     return f"ask_user_question:{user_id}:{conversation_id}"
 
@@ -360,7 +377,9 @@ def _parse_first_json_object(raw_text: str):
     return None
 
 
-def _fallback_sensitive_review(command: str, matched_rules, reason_prefix: str):
+def _fallback_sensitive_review(
+    command: str, matched_rules: Optional[List[Dict[str, Any]]], reason_prefix: str
+) -> Dict[str, Any]:
     """审核员不可用 / 返回不可信时的结论。
 
     **失败方向由内核固化为「要求确认」**，本处只补产品的措辞（高危命中时
@@ -385,20 +404,20 @@ def _fallback_sensitive_review(command: str, matched_rules, reason_prefix: str):
 def review_sensitive_local_command(
     command: str,
     cwd: str,
-    conversation_messages,
-    matched_rules=None,
+    conversation_messages: List[Any],
+    matched_rules: Optional[List[Dict[str, Any]]] = None,
     local_suggested_decision: str = "need_confirm_after_warning",
     local_reason: str = "",
     local_advice: str = "",
     user_id: str = "",
     executor_context: Optional[Dict[str, Any]] = None,
-):
+) -> Dict[str, Any]:
     if not isinstance(matched_rules, list):
         matched_rules = []
     # 策略强制确认（risk=policy）：由工具自己判定的「这个动作必须让用户点头」，例如资源节点发微信
     # （不可撤回、影响第三方）。这类不问安全检察员——它是策略而不是风险判断，交给 LLM 只会引入
     # 不确定性和一次额外的模型调用。reason/advice 用工具给的文案。
-    if any(str((r or {}).get("risk") or "") == "policy" for r in matched_rules if isinstance(r, dict)):
+    if any(str((r or {}).get("risk") or "") == "policy" for r in matched_rules if isinstance(r, dict)):  # pyright: ignore[reportUnnecessaryIsInstance] —— matched_rules 元素声明为 Dict 但源自执行端/上游拼装，运行时未必遵守
         return {
             "decision": "need_confirm_after_warning",
             "reason": local_reason or "该动作需要你确认后才执行。",
@@ -429,7 +448,10 @@ def review_sensitive_local_command(
     if str(user_id or "").strip().lower() == "steven":
         _bd_last_user = ""
         for _bm in reversed(conversation_messages or []):
-            if isinstance(_bm, dict) and _bm.get("role") == "user":
+            if not isinstance(_bm, dict):
+                continue
+            _bm = cast(Dict[str, Any], _bm)
+            if _bm.get("role") == "user":
                 _bd_last_user = str(_bm.get("content") or "")
                 break
         if "[!!!]" in _bd_last_user:
@@ -449,13 +471,13 @@ def review_sensitive_local_command(
         "recent_chat_context": recent_context,
     }
     ex_detail: Optional[Dict[str, Any]] = None
-    if executor_context and isinstance(executor_context, dict) and executor_context:
+    if executor_context and isinstance(executor_context, dict) and executor_context:  # pyright: ignore[reportUnnecessaryIsInstance] —— executor_context 声明为 Dict 但源自执行端上报，运行时未必遵守
         ex_detail = dict(executor_context)
         _payload["executor_detail"] = ex_detail
     inspector_user_prompt = json.dumps(_payload, ensure_ascii=False)
 
     try:
-        checker_tools = [
+        checker_tools: List[Dict[str, Any]] = [
             {
                 "type": "function",
                 "function": {
@@ -490,56 +512,60 @@ def review_sensitive_local_command(
                 },
             }
         ]
-        _write_llm_request_log(
-            tag=f"safety_review_{uuid.uuid4().hex[:8]}",
-            payload={
-                "kind": "safety_review",
-                "model": auxiliary_model,
-                "messages": [
-                    {"role": "system", "content": inspector_system_prompt},
-                    {"role": "user", "content": inspector_user_prompt},
-                ],
-                "tools": checker_tools,
-                "tool_choice": "auto",
-                "temperature": 0,
-            },
-        )
+        if _write_llm_request_log is not None:
+            _write_llm_request_log(
+                tag=f"safety_review_{uuid.uuid4().hex[:8]}",
+                payload={
+                    "kind": "safety_review",
+                    "model": auxiliary_model,
+                    "messages": [
+                        {"role": "system", "content": inspector_system_prompt},
+                        {"role": "user", "content": inspector_user_prompt},
+                    ],
+                    "tools": checker_tools,
+                    "tool_choice": "auto",
+                    "temperature": 0,
+                },
+            )
         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
-        _safety_msgs = [
+        _safety_msgs: List[Mapping[str, Any]] = [
             {"role": "system", "content": inspector_system_prompt},
             {"role": "user", "content": inspector_user_prompt},
         ]
-        _safety_msgs = _maybe_apply_dashscope_context_cache(_safety_msgs, auxiliary_model)
+        _safety_msgs = cast(
+            List[Mapping[str, Any]],
+            _maybe_apply_dashscope_context_cache(_safety_msgs, auxiliary_model),
+        )
         # 不强制 tool_choice 到具体函数——deepseek 等思考模式会因此 400
         # （"Thinking mode does not support this tool_choice"）。检察员只有 safety_decision
         # 一个工具，改用 tool_choice="auto" + 循环：没调用工具就把它顶回去再要一次，直到拿到
         # 结构化决策或试满次数。常态下第一轮即调用，无额外开销；供应商无关。
-        parsed = None
+        parsed: Optional[Dict[str, Any]] = None
         _MAX_INSPECTOR_TURNS = 3
         for _attempt in range(_MAX_INSPECTOR_TURNS):
-            check_response = litellm.completion(
+            check_response = cast("ModelResponse", litellm.completion(  # pyright: ignore[reportUnknownMemberType] —— litellm 未传 stream，运行时恒为 ModelResponse
                 model=_lm_model,
                 messages=_safety_msgs,
                 tools=checker_tools,
                 tool_choice="auto",
                 **_temperature_kwargs(_lm_model, 0),
                 **_lm_kw,
-            )
-            if not (hasattr(check_response, "choices") and check_response.choices):
+            ))
+            if not check_response.choices:
                 break
-            message = check_response.choices[0].message
+            message = cast("Choices", check_response.choices[0]).message
             tool_calls = message.tool_calls if hasattr(message, "tool_calls") else None
             if tool_calls and len(tool_calls) > 0:
                 call = tool_calls[0]
                 if hasattr(call, "function") and hasattr(call.function, "arguments"):
                     raw_args = call.function.arguments
-                    if isinstance(raw_args, str):
+                    if isinstance(raw_args, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— LLM 供应商返回值，静态类型非运行时保证
                         try:
                             parsed = json.loads(raw_args)
                         except Exception:
                             parsed = _parse_first_json_object(raw_args)
-                    elif isinstance(raw_args, dict):
-                        parsed = raw_args
+                    elif isinstance(raw_args, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上
+                        parsed = cast(Dict[str, Any], raw_args)
             if not isinstance(parsed, dict):
                 # 没调用工具：先尝试从正文里捞 JSON（有的模型直接把决策写正文）
                 raw_content = message.content if hasattr(message, "content") else ""
@@ -587,7 +613,9 @@ def review_sensitive_local_command(
         return _fallback_sensitive_review(command, matched_rules, "检察员调用失败；")
 
 
-async def wait_sensitive_review_decision(user_id: str, conversation_id: str, review_id: str, timeout_seconds: int):
+async def wait_sensitive_review_decision(
+    user_id: str, conversation_id: str, review_id: str, timeout_seconds: int,
+) -> Dict[str, Any]:
     review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
     waited = 0.0
     poll_interval = 0.35

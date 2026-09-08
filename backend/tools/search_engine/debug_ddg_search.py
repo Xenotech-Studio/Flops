@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-调试 DuckDuckGo Playwright 搜索：打开 FLOPS_SEARCH_DEBUG 跑一次并打印/保存中间结果。
+调试 DuckDuckGo 搜索（SerpAPI）：打开 FLOPS_SEARCH_DEBUG 跑一次并打印/保存中间结果。
 
 用法（在项目根目录）:
   FLOPS_SEARCH_DEBUG=1 python -m tools.search_engine.debug_ddg_search
@@ -22,20 +22,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.search_engine.tools import multi_web_search_handler, SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT
+from tools.search_engine.tools import multi_web_search_handler, SEARCH_MODE_DDG_SERPAPI
 
 
-async def main():
+async def main() -> None:
     query = (sys.argv[1] if len(sys.argv) > 1 else "共绪算力API文档").strip()
     os.environ["FLOPS_SEARCH_DEBUG"] = "1"
     if "FLOPS_SEARCH_DEBUG_SAVE_HTML" not in os.environ:
         os.environ["FLOPS_SEARCH_DEBUG_SAVE_HTML"] = "1"  # 调试时默认保存 HTML
 
-    print("查询: %s | 模式: duckduckgo-playwright | 调试已开启，请看 stderr 与 ~/flops_ddg_debug_*.html\n" % query, file=sys.stderr)
+    print("查询: %s | 模式: ddg_serp_api | 调试已开启，请看 stderr 与 ~/flops_ddg_debug_*.html\n" % query, file=sys.stderr)
     res = await multi_web_search_handler(
         queries=[query],
         results_per_query=10,
-        search_mode=SEARCH_MODE_DUCKDUCKGO_PLAYWRIGHT,
+        search_mode=SEARCH_MODE_DDG_SERPAPI,
         top_n=0,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

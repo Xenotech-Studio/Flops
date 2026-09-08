@@ -21,7 +21,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple
 
 import httpx
 import jwt as pyjwt  # PyJWT
@@ -29,6 +29,9 @@ from fastapi import Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
 from routers import beacon
+
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
 
 
 logger = logging.getLogger(__name__)
@@ -248,7 +251,7 @@ def _redis(app) -> Any:
     return r
 
 
-def _list_user_tokens(r, user_id: str) -> List[Tuple[str, Dict[str, Any]]]:
+def _list_user_tokens(r: "Optional[SyncRedisLike]", user_id: str) -> List[Tuple[str, Dict[str, Any]]]:
     """返回 [(token, meta), ...]，按 apns_token_ts 降序。**数据源为统一 presence 表**：每条带
     apns_token 的记录产出一条，meta 形态兼容旧字段（env/ts/topic/device_name/identifier_for_vendor/
     device_id），供 push_event / remote_mic 原样复用。list_known_devices 已顺手惰性剔除 30 天前的
@@ -367,7 +370,7 @@ def _write_prefs(r, user_id: str, prefs: Dict[str, Any]) -> Dict[str, bool]:
 # ----------------------------- 高层推送：push_event -----------------------------
 
 async def push_event(
-    redis_client,
+    redis_client: "Optional[SyncRedisLike]",
     user_id: str,
     *,
     kind: str,
@@ -611,7 +614,7 @@ def register_push_apns_routes(
         return {"ok": any_ok, "count": len(results), "results": results}
 
 
-def spawn_push(coro) -> None:
+def spawn_push(coro: "Coroutine[Any, Any, Any]") -> None:
     """把 push_event 放到事件循环里跑，吞掉所有异常 — 推送失败绝不影响主对话流。
     不在事件循环时直接 close coro 防泄漏（理论不会发生）。原 server._spawn_apns_push。"""
     import asyncio as _asyncio

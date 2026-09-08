@@ -30,13 +30,12 @@ rev 的节点需要按 (visual_id, rev) 精确取回**那一版**的源码。对
 from __future__ import annotations
 
 import hashlib
-import json
 import secrets
 import sqlite3
 import threading
 from typing import Any, Optional
 
-from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction
+from database._sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 TABLE_NAME = "visuals"
 REV_TABLE_NAME = "visual_revs"

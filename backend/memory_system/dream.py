@@ -27,23 +27,31 @@ import os
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, cast
 
 import litellm
 
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
+
+# 以下私有符号是 memory_system/agentf_system 内部共用的机械助手，非模块公开 API 但跨文件复用
 from agentf_system.storage import (
-    _agent_record_key,
+    _agent_record_key,  # pyright: ignore[reportPrivateUsage]
     get_agentf_text,
     set_agentf_text,
 )
 from memory_system.steward import (
-    _apply_exact_replace,
-    _resolve_memory_path,
-    _sanitize_log_path,
+    _apply_exact_replace,  # pyright: ignore[reportPrivateUsage]
+    _resolve_memory_path,  # pyright: ignore[reportPrivateUsage]
+    _sanitize_log_path,  # pyright: ignore[reportPrivateUsage]
     memstew_log_file_path,  # 仅复用其父目录约定（logs/llm_logs/<uid>/）
 )
 from memory_system.tool_guard import encryption_block_reason
-from llm_system.auxiliary_model import temperature_kwargs, get_litellm_model_and_kwargs
+# llm_system 尚未纳入类型门槛（返回裸 dict），下方调用点已 cast 到具体类型
+from llm_system.auxiliary_model import (
+    temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
+    get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
+)
 from common.proxy_config import llm_proxy_env_for_model
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from usage_system.metering import parse_usage_from_chunk_or_response
@@ -136,7 +144,7 @@ def _load_raw_agent_record(r: Any, uid: str, aid: str) -> Optional[Dict[str, Any
         raw = raw.decode("utf-8", "replace")
     try:
         d = json.loads(raw)
-        return d if isinstance(d, dict) else None
+        return cast(Dict[str, Any], d) if isinstance(d, dict) else None
     except Exception:
         return None
 
@@ -248,7 +256,7 @@ def restore_dream_snapshot(r: Any, uid: str, aid: str, ts: str) -> Dict[str, Any
 
 # ---------------------------------------------------------------- 工具定义
 
-DREAM_TOOLS = [
+DREAM_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -335,10 +343,10 @@ def _dream_user_message(today_iso: str, used_summary: str) -> str:
 # ---------------------------------------------------------------- 工具执行
 
 def _dream_used_line(r: Any, uid: str, aid: str, today_iso: str) -> str:
-    lines = []
+    lines: List[str] = []
     for tgt in _DREAM_TARGET_ENUM:
         path, max_c, _ = _resolve_memory_path(aid, today_iso, tgt)
-        used = len(get_agentf_text(r, uid, path) or "")
+        used = len(get_agentf_text(r, uid, path or "") or "")
         pct = int(used * 100 / max_c) if max_c else 0
         lines.append(f"- {tgt}: {used}/{max_c} 字符（{pct}%）")
     return "\n".join(lines)
@@ -346,7 +354,7 @@ def _dream_used_line(r: Any, uid: str, aid: str, today_iso: str) -> str:
 
 def _execute_dream_tool(
     name: str,
-    args: dict,
+    args: Dict[str, Any],
     r: Any,
     uid: str,
     aid: str,
@@ -435,7 +443,7 @@ def _execute_dream_tool(
 
 # ---------------------------------------------------------------- litellm 适配（同 steward）
 
-def _tool_call_to_dict(tc: Any) -> dict:
+def _tool_call_to_dict(tc: Any) -> Dict[str, Any]:
     fn = getattr(tc, "function", None)
     name = getattr(fn, "name", None) or ""
     raw_args = getattr(fn, "arguments", None) if fn is not None else None
@@ -452,7 +460,7 @@ def _tool_call_to_dict(tc: Any) -> dict:
     }
 
 
-def _assistant_message_to_dict(message: Any) -> dict:
+def _assistant_message_to_dict(message: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "role": getattr(message, "role", None) or "assistant",
         "content": getattr(message, "content", None),
@@ -463,13 +471,13 @@ def _assistant_message_to_dict(message: Any) -> dict:
     return out
 
 
-def _parse_tool_arguments(raw: Any) -> dict:
+def _parse_tool_arguments(raw: Any) -> Dict[str, Any]:
     if isinstance(raw, dict):
-        return raw
+        return cast(Dict[str, Any], raw)
     if isinstance(raw, str):
         try:
             o = json.loads(raw)
-            return o if isinstance(o, dict) else {}
+            return cast(Dict[str, Any], o) if isinstance(o, dict) else {}
         except Exception:
             return {}
     return {}
@@ -500,11 +508,11 @@ def run_dream_sync(
 
     # 加密守卫：与 steward 共用同一判定（fail-closed，理由见 tool_guard）。
     # dream 比 per-turn steward 更需要它 —— 它做 GC、跨层去重、整层重写。
-    def _load(*a, **kw):
-        from agentf_system.storage import _load_agent_record  # noqa: PLC0415
+    def _load(*a: Any, **kw: Any) -> Optional[Dict[str, Any]]:
+        from agentf_system.storage import _load_agent_record  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
         return _load_agent_record(*a, **kw)
 
-    def _kagent():
+    def _kagent() -> Optional[bytes]:
         from conversation_system.crypto_context import get_active_kagent  # noqa: PLC0415
         return get_active_kagent()
 
@@ -533,7 +541,7 @@ def run_dream_sync(
         _log_line(log_f, f"used:\n{used_summary}")
 
         _lm_model, _lm_kw = get_litellm_model_and_kwargs(logical_model)
-        msg_list: List[dict] = [
+        msg_list: List[Dict[str, Any]] = [
             {"role": "system", "content": _dream_system_prompt(_dream_long_target_pct())},
             {"role": "user", "content": _dream_user_message(today_iso, used_summary)},
         ]
@@ -541,15 +549,20 @@ def run_dream_sync(
         saw_done = False
         for turn_i in range(max_turns):
             _log_line(log_f, f"--- turn {turn_i + 1}/{max_turns}")
-            _msgs = maybe_apply_dashscope_context_cache(msg_list, logical_model)
+            _msgs = maybe_apply_dashscope_context_cache(
+                cast(List[Mapping[str, Any]], msg_list), logical_model
+            )
             with llm_proxy_env_for_model(logical_model):
-                response = litellm.completion(
-                    model=_lm_model,
-                    messages=_msgs,
-                    tools=DREAM_TOOLS,
-                    tool_choice="auto",
-                    **temperature_kwargs(_lm_model, 0),
-                    **_lm_kw,
+                response = cast(
+                    "ModelResponse",
+                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                        model=_lm_model,
+                        messages=_msgs,
+                        tools=DREAM_TOOLS,
+                        tool_choice="auto",
+                        **temperature_kwargs(_lm_model, 0),
+                        **_lm_kw,
+                    ),
                 )
             step_u = parse_usage_from_chunk_or_response(response)
             if step_u:
@@ -562,7 +575,9 @@ def run_dream_sync(
             if not getattr(response, "choices", None):
                 _log_line(log_f, "(no choices; stop)")
                 break
-            message = response.choices[0].message
+            # 未传 stream=True，choices[0] 运行时恒为 Choices（非 StreamingChoices）；
+            # ModelResponse.choices 的类型标注是 List[Union[Choices, StreamingChoices]]
+            message = cast("Choices", response.choices[0]).message
             tool_calls = getattr(message, "tool_calls", None)
             if not tool_calls:
                 # 没有工具调用：给一次收尾提示，仍不动就停

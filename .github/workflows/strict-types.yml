@@ -1,0 +1,61 @@
+name: strict types
+
+# 覆盖范围由 pyrightconfig.strict.json 的 include 决定，这里不做 path 过滤——
+# 范围扩大时只改那份 include，不用跟着改这个文件（之前改工作流文件本身却忘了
+# 把它加进 path 过滤器，导致那次改动没触发运行，踩过一次坑）。
+on:
+  push:
+  pull_request:
+
+jobs:
+  pyright:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      # 覆盖范围内用到的第三方包——本地机器是常驻装好的，CI 是每次全新环境，
+      # 必须显式装一遍 pyright 才能解析这些 import（缺装会报 reportMissingImports，
+      # 而不是本该出现的 reportMissingTypeStubs，两者在 strict 模式下都是硬错误）。
+      # 范围扩大到 llm_system/routers/tools 后新增：redis、litellm、playwright、
+      # beautifulsoup4、tencentcloud-sdk-python-*、Pillow、typing_extensions、
+      # websockets、zhdate、aiohttp、orjson。trafilatura 不在此列——它是
+      # tools/web_reading 的可选依赖，import 处已有 reportMissingImports 抑制注释
+      # + bs4 兜底，装不装都不影响类型检查通过。
+      #
+      # 全部精确钉到生产机上实际验证过的版本：不锁的话 CI 装的是当次最新版，
+      # 第三方包的类型标注随版本漂移就会产生与本地结论不一致的假失败——已经
+      # 踩过两次：litellm 新版把防御性 cast 变成 reportUnnecessaryCast / 新增联合
+      # 分支；websockets 13→16 换新 asyncio 实现，ClientConnection 没有 .closed。
+      # 与本仓库 @xyflow 前端依赖漂移是同一类根因，钉版根治，不追着报错点碎修。
+      # 本机升级了某个包、pyright 仍过，就把这里同步到新版本。
+      #
+      # tencentcloud SDK 按产品拆包发布：wsa 只覆盖 search_engine 的联网搜索，
+      # auth_verify 的验证码/邮件/短信另需 captcha、ses、sms 三个包。该 SDK 不带
+      # 类型信息（import 处已抑制 reportMissingTypeStubs），版本不影响 pyright 结论，
+      # 且本机装的是整包 tencentcloud-sdk-python 而非拆包，无对应版本可钉，故不钉。
+      - run: pip install "fastapi==0.115.6" "httpx==0.28.1" "cryptography==49.0.0" "redis==5.0.1" "litellm==1.81.15" "playwright==1.55.0" "beautifulsoup4==4.13.4" tencentcloud-sdk-python-wsa tencentcloud-sdk-python-captcha tencentcloud-sdk-python-ses tencentcloud-sdk-python-sms "Pillow==10.4.0" "typing_extensions==4.15.0" "websockets==13.1" "zhdate==0.1" "aiohttp==3.10.10" "orjson==3.10.7"
+
+      - run: npm ci
+
+      # 覆盖范围内 import 到的两个子模块（FlowUploadModule、FlowUserSystem）都是
+      # 公开仓库，但 .gitmodules 记的是 SSH 地址，runner 没有 SSH 密钥、匿名
+      # SSH 对公开仓库同样会被拒（之前误判成"私有仓库无权访问"就是这个原因）。
+      # 这里把 github SSH 地址就地改写成 HTTPS 匿名拉取，只拉这两个；其余
+      # 子模块（前端/桌面端/私有）与 pyright 无关，不拉。
+      - run: 'git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init backend/flow_upload backend/user_system'
+
+      # config.py 是 gitignore 的本机密钥文件，全新 checkout 里天然不存在；
+      # config_sample.py 既是模板也是占位默认值——代码没有 config.py 也能跑
+      # （各 import 处都有 try/except 兜底）。让 CI 直接以 sample 充当 config，
+      # pyright 才能解析 `import config`，不必在每个 import 处加抑制注释。
+      - run: cp config_sample.py config.py
+
+      - run: bash scripts/check_strict_types.sh

@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 from flops_agent.entities.session import Session
 
 from .regenerate_prep import title_from_user_message
-from tools.message_normalize import _is_standalone_user_turn
+from tools.message_normalize import _is_standalone_user_turn  # pyright: ignore[reportPrivateUsage]
 
 
 class FlopsSession(Session):
@@ -24,7 +24,7 @@ class FlopsSession(Session):
     overlay_packages_field = "skill_tool_package_overlay"
 
     @override
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         # 截断防误伤守卫默认开：会丢用户产出的截断必须显式 consent（端点把
         # TruncationNeedsConsent 翻成 409 确认流）。
         kwargs.setdefault("guard_user_message_loss", True)
@@ -44,7 +44,7 @@ class FlopsSession(Session):
         return cut_at
 
     @override
-    def is_user_turn(self, message: dict) -> bool:
+    def is_user_turn(self, message: Dict[str, Any]) -> bool:
         """「独立用户回合」的产品口径——必须与前端 after_user_index 计数一致，
         否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。
 
@@ -55,7 +55,7 @@ class FlopsSession(Session):
         return _is_standalone_user_turn(message)
 
     @override
-    def derive_title(self, message: dict) -> str:
+    def derive_title(self, message: Dict[str, Any]) -> str:
         return title_from_user_message(message.get("content"))
 
     def locate_task_event(self, task_id: str) -> Optional[str]:
@@ -68,8 +68,7 @@ class FlopsSession(Session):
             return None
         for m in self.messages:
             if (
-                isinstance(m, dict)
-                and m.get("kind") == "task_event"
+                m.get("kind") == "task_event"
                 and isinstance(m.get("task_event"), dict)
                 and str(m["task_event"].get("task_id") or "") == wanted
             ):

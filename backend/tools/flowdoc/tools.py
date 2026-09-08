@@ -7,11 +7,10 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import difflib
 import hashlib
-import os
 import re
 import uuid
 from urllib.parse import quote, unquote, urlparse
@@ -29,7 +28,7 @@ from tools.flowdoc.client import (
 )
 from tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from common.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
-from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET, DEFAULT_REGION
+from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 
 logger = logging.getLogger(__name__)
 
@@ -59,11 +58,11 @@ def _markdown_change_digest(
     *,
     window_chars: int = 200,
     max_span_preview: int = 800,
-) -> dict:
+) -> Dict[str, Any]:
     """
     替换点前后 Markdown 文摘 + 被删/被插正文预览，供 LLM 理解改动；纯删除时 after 侧仍有上下文。
     """
-    md = before_md if isinstance(before_md, str) else ""
+    md = before_md
     o = str(old_span or "")
     n = str(new_span or "")
     prev_o = o[:max_span_preview] + ("..." if len(o) > max_span_preview else "")
@@ -103,7 +102,7 @@ def _compact_updated_at_ms(raw: object) -> str:
     if raw is None:
         return "—"
     try:
-        ms = int(raw)
+        ms = int(cast(Any, raw))
     except (TypeError, ValueError):
         return "—"
     try:
@@ -114,7 +113,7 @@ def _compact_updated_at_ms(raw: object) -> str:
         return "—"
 
 
-def _doc_node_label(node: dict) -> str:
+def _doc_node_label(node: Dict[str, Any]) -> str:
     nid_disp = _format_item_id(node.get("id"))
     t = str(node.get("type") or "node").strip()
     t_cn = _DOC_TYPE_CN.get(t, t)
@@ -130,7 +129,7 @@ def _doc_node_label(node: dict) -> str:
 
 
 def build_doc_tree_lines(
-    nodes: List[dict],
+    nodes: List[Dict[str, Any]],
     *,
     max_depth: Optional[int] = None,
     char_budget: Optional[int] = None,
@@ -146,9 +145,9 @@ def build_doc_tree_lines(
     （旧行为：truncate_tool_output 全有全无，271 节点超 7% 预算 → 模型一个节点都看不到）。
     meta 增补：applied_depth（自动/显式生效的层深，None=全量）、folded_descendants、clipped_lines。
     """
-    by_id: Dict[str, dict] = {}
+    by_id: Dict[str, Dict[str, Any]] = {}
     for n in nodes:
-        if not isinstance(n, dict):
+        if not isinstance(n, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— nodes 标的是 List[Dict[str, Any]]，但源头是 FlowDoc 树 HTTP 响应的扁平节点表，运行期形状不受类型注解约束
             continue
         nid = n.get("id")
         if nid is not None:
@@ -158,7 +157,7 @@ def build_doc_tree_lines(
     if not id_set:
         return (["FlowDoc 文档树", "（无节点）"], {"node_count": 0, "root_count": 0})
 
-    def parent_in_tree(n: dict) -> Optional[str]:
+    def parent_in_tree(n: Dict[str, Any]) -> Optional[str]:
         p = n.get("parentId")
         if p is None or p == "":
             return None
@@ -290,7 +289,7 @@ def build_doc_tree_lines(
     return lines, meta
 
 # 工具定义（litellm 风格）
-TOOL_DOC_GET_TREE = {
+TOOL_DOC_GET_TREE: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "doc_get_tree",
@@ -668,16 +667,20 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
 }
 
 
-def _filter_flat_to_subtree(flat: List[dict], root_id: str) -> Optional[List[dict]]:
+def _filter_flat_to_subtree(flat: List[Dict[str, Any]], root_id: str) -> Optional[List[Dict[str, Any]]]:
     """把扁平节点表过滤为以 root_id 为根的子树；root_id 不存在返回 None。
     子边取 children 数组与 parentId 反向边的并集（与 build_doc_tree_lines 的 parentId 口径对齐）。"""
     rid = str(root_id).strip()
-    by_id = {str(n["id"]): n for n in flat if isinstance(n, dict) and n.get("id") is not None}
+    valid: List[Dict[str, Any]] = [
+        n for n in flat if isinstance(n, dict) and n.get("id") is not None  # pyright: ignore[reportUnnecessaryIsInstance] —— flat 标的是 List[Dict[str, Any]]，但源头是 FlowDoc 树 HTTP 响应的扁平节点表，运行期形状不受类型注解约束
+    ]
+    by_id: Dict[str, Dict[str, Any]] = {str(n["id"]): n for n in valid}
     if rid not in by_id:
         return None
     children_of: Dict[str, Set[str]] = defaultdict(set)
     for nid, n in by_id.items():
-        for c in n.get("children") or []:
+        children_raw: List[Any] = n.get("children") or []
+        for c in children_raw:
             children_of[nid].add(str(c))
         p = n.get("parentId")
         if p not in (None, ""):
@@ -690,7 +693,9 @@ def _filter_flat_to_subtree(flat: List[dict], root_id: str) -> Optional[List[dic
             continue
         ids.add(ns)
         frontier.extend(children_of.get(ns, ()))
-    return [n for n in flat if isinstance(n, dict) and str(n.get("id")) in ids]
+    return [
+        n for n in valid if str(n.get("id")) in ids
+    ]
 
 
 # tree 文本预算：给 message/meta/JSON 包装留余量，保证最终结果稳过 truncate_tool_output
@@ -703,7 +708,7 @@ async def doc_get_tree_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     """获取文档树，返回树状文本（供模型阅读）。root_id 只返回子树；depth 限制展开层级。
     树过大时自动收层级折叠而不是整树丢弃（历史事故：271 节点超预算 7% → 模型一个节点都看不到）。"""
     flat = await get_tree(base_url, auth_header)
@@ -716,7 +721,7 @@ async def doc_get_tree_handler(
             }
         flat = sub
 
-    if not isinstance(flat, list):
+    if not isinstance(flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— get_tree 标的是 List[Any]，但源头是 FlowDoc 树 HTTP 响应，运行期形状不受类型注解约束
         flat = []
 
     depth_int: Optional[int] = None
@@ -765,7 +770,7 @@ async def doc_search_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     """文档搜索：优先代理 FlowDoc 服务端 /api/search（标题+正文全文，服务端解码 Yjs
     快照匹配正文并带命中片段）；服务端不可用（旧版/网络故障）时回落本地标题搜索。
     匹配语义两侧一致：整串子串命中优先，其次空格拆词 AND；大小写不敏感。"""
@@ -790,15 +795,15 @@ async def doc_search_handler(
         api = None
         api_err = repr(e)
     if isinstance(api, dict) and api.get("ok"):
-        results = []
+        results: List[Dict[str, Any]] = []
         n_title = n_content = 0
-        for e in api.get("results") or []:
-            matched = e.get("matched") or []
+        for e in cast(List[Dict[str, Any]], api.get("results") or []):
+            matched: List[Any] = e.get("matched") or []
             if "title" in matched:
                 n_title += 1
             if "content" in matched:
                 n_content += 1
-            entry = {
+            entry: Dict[str, Any] = {
                 "id": e.get("id"),
                 "type": e.get("type"),
                 "label": _doc_node_label(
@@ -841,10 +846,15 @@ async def doc_search_handler(
         if sub is None:
             return {"success": False, "error": f"root_id {root_id} 不在树中"}
         flat = sub
-    if not isinstance(flat, list):
+    if not isinstance(flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— get_tree 标的是 List[Any]，但源头是 FlowDoc 树 HTTP 响应，运行期形状不受类型注解约束
         flat = []
 
-    by_id = {str(n["id"]): n for n in flat if isinstance(n, dict) and n.get("id") is not None}
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for _n in flat:
+        if isinstance(_n, dict):
+            _n = cast(Dict[str, Any], _n)
+            if _n.get("id") is not None:
+                by_id[str(_n["id"])] = _n
 
     def _path_of(nid: str) -> str:
         parts: List[str] = []
@@ -862,8 +872,8 @@ async def doc_search_handler(
 
     q_lower = q.lower()
     terms = [t for t in q_lower.split() if t]
-    exact_hits: List[dict] = []
-    term_hits: List[dict] = []
+    exact_hits: List[Dict[str, Any]] = []
+    term_hits: List[Dict[str, Any]] = []
     for n in by_id.values():
         name = str(n.get("name") or "")
         nl = name.lower()
@@ -872,7 +882,7 @@ async def doc_search_handler(
         elif len(terms) > 1 and all(t in nl for t in terms):
             term_hits.append(n)
 
-    def _upd_key(n: dict):
+    def _upd_key(n: Dict[str, Any]):
         u = n.get("updatedAt")
         return u if isinstance(u, (int, float)) else 0
 
@@ -921,9 +931,9 @@ async def doc_create_from_md_handler(
     base_url: str,
     auth_header: str,
     owner_id: str = "",
-) -> dict:
+) -> Dict[str, Any]:
     """创建文档；若提供 Markdown 则立即整篇导入（与 doc_write_as_md 同源）。"""
-    md = initial_content_from_md if isinstance(initial_content_from_md, str) else ""
+    md = initial_content_from_md
     item = await create_document(base_url, auth_header, title=title, parent_id=parent_id or None)
     doc_id = item.get("id")
     if not doc_id:
@@ -961,7 +971,7 @@ async def doc_create_folder_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     """在文档树下新建空文件夹。"""
     pid_raw = "" if parent_id is None else str(parent_id).strip()
     pid = pid_raw or None
@@ -990,14 +1000,14 @@ async def doc_delete_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     """删除一个或多个文档/文件夹。"""
     if not item_ids:
         return {"success": False, "error": "item_ids 不能为空"}
-    deleted = []
-    errors = []
+    deleted: List[str] = []
+    errors: List[Dict[str, Any]] = []
     for iid in item_ids:
-        if not iid or not isinstance(iid, str):
+        if not iid or not isinstance(iid, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— item_ids 来自 LLM 工具调用参数，运行时类型不受静态声明保证
             errors.append({"item_id": iid, "error": "无效的 item_id"})
             continue
         try:
@@ -1018,7 +1028,7 @@ async def doc_move_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     """将文档或文件夹移动到新父节点下。"""
     item = await move_item(base_url, auth_header, item_id, parent_id)
     return {
@@ -1034,13 +1044,13 @@ async def doc_update_meta_handler(
     title: Optional[str] = None,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     """更新节点元信息（patch 风格，目前只接受 title）。"""
     iid = (item_id or "").strip()
     if not iid:
         return {"success": False, "error": "item_id 不能为空"}
 
-    update_kwargs: dict = {}
+    update_kwargs: Dict[str, Any] = {}
     if title is not None:
         new_title = title.strip()
         if not new_title:
@@ -1266,7 +1276,9 @@ def _resolve_anchor_range_in_document(
     replace_all=false 时仅在唯一配对成功才返回 1 段，否则错误信息中带候选预览。
     复用 _old_string_search_candidates 的有界容错。
     """
-    if not (isinstance(prefix, str) and isinstance(suffix, str)) or prefix == "" or suffix == "":
+    if not (isinstance(prefix, str) and isinstance(suffix, str)):  # pyright: ignore[reportUnnecessaryIsInstance] —— 来自 LLM 工具调用参数（payload.get），运行时类型不受本函数声明类型保证
+        return None, "anchor mode requires non-empty prefix and suffix", None
+    if prefix == "" or suffix == "":
         return None, "anchor mode requires non-empty prefix and suffix", None
 
     bof = prefix == ANCHOR_BOF_TOKEN
@@ -1321,7 +1333,7 @@ def _resolve_anchor_range_in_document(
             chosen_ranges = None
             doc_end = len(haystack)
             for p_cand in p_cands:
-                positions = []
+                positions: List[int] = []
                 i = haystack.find(p_cand)
                 while i >= 0:
                     positions.append(i)
@@ -1338,7 +1350,7 @@ def _resolve_anchor_range_in_document(
         # sentinel 模式下所有 region 共享同一端点（BOF→0 或 EOF→len(haystack)）。
         # 多 region 必定重叠，replace_all 也救不了——直接拒绝，提示收紧另一端锚。
         if len(chosen_ranges) > 1:
-            previews = []
+            previews: List[str] = []
             for s, e in chosen_ranges[:5]:
                 head = haystack[s : s + 60].replace("\n", " ⏎ ")
                 line = haystack.count("\n", 0, s) + 1
@@ -1435,7 +1447,7 @@ def _resolve_anchor_range_in_document(
         ), None
 
     if not replace_all and len(chosen_ranges) > 1:
-        previews = []
+        previews: List[str] = []
         for s, e in chosen_ranges[:5]:
             head = haystack[s : s + 60].replace("\n", " ⏎ ")
             line = haystack.count("\n", 0, s) + 1
@@ -1462,12 +1474,6 @@ def _splice_replacements(haystack: str, ranges: List[Tuple[int, int]], new_s: st
         last = e
     pieces.append(haystack[last:])
     return "".join(pieces)
-
-
-def _occurrence_count(haystack: str, needle: str) -> int:
-    if not needle:
-        return 0
-    return haystack.count(needle)
 
 
 def _parse_replace_all_flag(raw: object) -> bool:
@@ -1501,7 +1507,7 @@ async def doc_read_handler(
     auth_header: str,
     timeout_ms: int = 30000,
     headless: bool = True,
-) -> dict:
+) -> Dict[str, Any]:
     """通过爬取前端 export 页面获取文档的 Markdown 内容。"""
     # 安全网：多维表格(flowbase) 节点没有 Yjs 正文（数据在独立的 flowbase.db），
     # 爬 export 页只会得到空内容让 agent 空转。命中就直接指路到 flowbase 工具，
@@ -1522,7 +1528,7 @@ async def doc_read_handler(
         }
     access_token = _extract_access_token(auth_header)
     result = await crawl_export_doc(base_url, doc_id, access_token, timeout_ms=timeout_ms, headless=headless)
-    if isinstance(result, dict) and result.get("success") and isinstance(result.get("markdown"), str):
+    if result.get("success") and isinstance(result.get("markdown"), str):
         # 独立 JSON 字段、置于 markdown 之后（dict 保序）：让指纹与提醒成为模型
         # 拼下一个编辑参数前最后读到的内容，不污染正文本身。
         result["content_hash"] = _markdown_content_hash(result["markdown"])
@@ -1592,7 +1598,7 @@ def _closest_match_in_document(haystack: str, needle: str) -> Optional[Tuple[str
     return haystack[best_span[0] : best_span[1]], best_ratio
 
 
-def _augment_exact_not_found_error(out: dict, haystack: str, old_string: str) -> dict:
+def _augment_exact_not_found_error(out: Dict[str, Any], haystack: str, old_string: str) -> Dict[str, Any]:
     """exact 模式 old_string 定位失败时，把「当前正文里最相似的片段 + 行动指引」并进
     错误结果——失败此刻 handler 手里就是最新全文，直接喂回省掉一轮 doc_read。"""
     if haystack.count(old_string) > 1:
@@ -1619,8 +1625,8 @@ def _augment_exact_not_found_error(out: dict, haystack: str, old_string: str) ->
 
 
 def _parse_edit_spec_from_payload(
-    payload: dict, field_prefix: str = ""
-) -> Tuple[Optional[dict], Optional[str]]:
+    payload: Dict[str, Any], field_prefix: str = ""
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     从工具参数解析编辑规格。两种互斥模式：
       - exact：必填 old_string（兼容 oldText），整段精确替换。
@@ -1669,7 +1675,7 @@ def _parse_edit_spec_from_payload(
 
 
 def _resolve_edit_spec_in_document(
-    haystack: str, spec: dict, *, replace_all: bool
+    haystack: str, spec: Dict[str, Any], *, replace_all: bool
 ) -> Tuple[Optional[List[Tuple[int, int]]], Optional[str], Optional[str]]:
     """
     根据 spec.mode 返回 haystack 中要被替换的 (start, end) 范围列表（与 _splice_replacements 配套使用）。
@@ -1718,7 +1724,7 @@ async def doc_write_as_md_handler(
     base_url: str,
     auth_header: str,
     owner_id: str = "",
-) -> dict:
+) -> Dict[str, Any]:
     """通过爬取前端 import 页面将 Markdown 整篇写入文档。"""
     access_token = _extract_access_token(auth_header)
     return await crawl_import_to_doc(base_url, doc_id, markdown, access_token, owner_id=owner_id)
@@ -1738,7 +1744,7 @@ async def doc_edit_as_md_handler(
     export_timeout_ms: int = 30000,
     import_timeout_ms: int = 45000,
     expected_content_hash: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """
     导出 Markdown → 按 spec（old_string 精确 / prefix+suffix 锚点）唯一定位 → 整篇写回。
     两种模式互斥；anchor 模式下匹配区间含两端。默认要求唯一匹配。
@@ -1772,7 +1778,7 @@ async def doc_edit_as_md_handler(
 
     ranges, resolve_err, advisory = _resolve_edit_spec_in_document(content, spec, replace_all=replace_all)
     if ranges is None:
-        out = {"success": False, "error": resolve_err}
+        out: Dict[str, Any] = {"success": False, "error": resolve_err}
         if spec["mode"] == "exact":
             _augment_exact_not_found_error(out, content, spec["old_string"])
         if stale:
@@ -1845,10 +1851,10 @@ async def doc_patch_as_md_handler(
     export_timeout_ms: int = 30000,
     import_timeout_ms: int = 45000,
     expected_content_hash: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """导出一次，在内存中按顺序应用多处 replace(..., 1)，再整篇写回；任一步失败则不写回。
     expected_content_hash 语义同 doc_edit_as_md_handler（read→edit 窗口外部改写预警）。"""
-    if not isinstance(edits, list) or len(edits) == 0:
+    if not isinstance(edits, list) or len(edits) == 0:  # pyright: ignore[reportUnnecessaryIsInstance] —— edits 来自 LLM 工具调用参数，运行时类型不受静态声明保证
         return {"success": False, "error": "edits must be a non-empty array"}
     access_token = _extract_access_token(auth_header)
     exported = await crawl_export_doc(
@@ -1862,11 +1868,12 @@ async def doc_patch_as_md_handler(
     stale = bool(expected_content_hash) and expected_content_hash != _markdown_content_hash(content)
     current = content
     applied_new_strings: List[str] = []
-    change_digests: List[dict] = []
+    change_digests: List[Dict[str, Any]] = []
     warnings: List[str] = [_DOC_STALE_WARNING] if stale else []
     for i, ed in enumerate(edits):
         if not isinstance(ed, dict):
             return {"success": False, "error": f"edits[{i}] must be an object"}
+        ed = cast(Dict[str, Any], ed)
         spec, err = _parse_edit_spec_from_payload(ed, field_prefix=f"edits[{i}]")
         if err:
             return {"success": False, "error": err}
@@ -1875,7 +1882,7 @@ async def doc_patch_as_md_handler(
         replace_all_i = _parse_replace_all_flag(ed.get("replace_all"))
         ranges, r_err, advisory_i = _resolve_edit_spec_in_document(current, spec, replace_all=replace_all_i)
         if ranges is None:
-            out_err = {"success": False, "error": f"edits[{i}]: {r_err}"}
+            out_err: Dict[str, Any] = {"success": False, "error": f"edits[{i}]: {r_err}"}
             if spec["mode"] == "exact":
                 _augment_exact_not_found_error(out_err, current, spec["old_string"])
             if stale:
@@ -1905,7 +1912,7 @@ async def doc_patch_as_md_handler(
     )
     if not imp.get("success"):
         return imp
-    out = {
+    out: Dict[str, Any] = {
         "success": True,
         "message": f"Applied {len(edits)} edit(s).",
         "applied_count": len(edits),
@@ -1933,8 +1940,9 @@ _DEFAULT_SUBDOC_DISPLAY_NAMES = {
 }
 
 
-def _item_is_embedded_subdoc(item: dict) -> bool:
-    m = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+def _item_is_embedded_subdoc(item: Dict[str, Any]) -> bool:
+    _meta_raw = item.get("meta")
+    m = cast(Dict[str, Any], _meta_raw) if isinstance(_meta_raw, dict) else {}
     return bool(m.get("subdocOf"))
 
 
@@ -2011,7 +2019,7 @@ async def doc_create_subdoc_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     pid = (parent_id or "").strip()
     st = (subdoc_type or "").strip()
     if not pid:
@@ -2076,7 +2084,7 @@ async def doc_manage_subdoc_handler(
     *,
     base_url: str,
     auth_header: str,
-) -> dict:
+) -> Dict[str, Any]:
     sid = (subdoc_id or "").strip()
     act = (action or "").strip().lower()
     if not sid:
@@ -2088,7 +2096,8 @@ async def doc_manage_subdoc_handler(
         sub = await get_item(base_url, auth_header, sid)
     except Exception as e:
         return {"success": False, "error": f"无法读取 subdoc: {e}"}
-    sm = sub.get("meta") if isinstance(sub.get("meta"), dict) else {}
+    _sub_meta_raw = sub.get("meta")
+    sm = cast(Dict[str, Any], _sub_meta_raw) if isinstance(_sub_meta_raw, dict) else {}
     anchor_id = str(sm.get("subdocOf") or "").strip()
     if not anchor_id:
         return {"success": False, "error": "该节点不是内嵌文档（缺少 meta.subdocOf）"}
@@ -2113,14 +2122,13 @@ async def doc_manage_subdoc_handler(
         parent = await get_item(base_url, auth_header, anchor_id)
     except Exception as e:
         return {"success": False, "error": f"无法读取锚点文档: {e}"}
-    pm = dict(parent.get("meta") or {})
-    raw_subs = pm.get("subdocs")
-    if not isinstance(raw_subs, list):
-        raw_subs = []
-    new_subs = [
+    pm: Dict[str, Any] = dict(parent.get("meta") or {})
+    raw_subs_v = pm.get("subdocs")
+    raw_subs: List[Any] = cast(List[Any], raw_subs_v) if isinstance(raw_subs_v, list) else []
+    new_subs: List[Any] = [
         x
         for x in raw_subs
-        if not (isinstance(x, dict) and str(x.get("id") or "").strip() == sid)
+        if not (isinstance(x, dict) and str(cast(Dict[str, Any], x).get("id") or "").strip() == sid)
     ]
     try:
         await update_tree_item(base_url, auth_header, anchor_id, meta={**pm, "subdocs": new_subs})
@@ -2146,7 +2154,7 @@ def _cos_url_to_source_key(url: str) -> Optional[Tuple[str, str, str]]:
     解析 *.cos.<region>.myqcloud.com 直链 → (bucket, region, key)。
     非 myqcloud 主机或路径为空返回 None。
     """
-    if not isinstance(url, str) or not url.strip():
+    if not url.strip():
         return None
     try:
         u = urlparse(url.strip())
@@ -2255,7 +2263,7 @@ async def _copy_url_to_doc_attachments(
     base_url: str,
     auth_header: str,
     filename: Optional[str] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """共享底层：把 *.myqcloud.com 对象转存到 DOC_ATTACHMENTS/<doc_id>/ 下。
 
     校验 doc_id 可访问 + 源 URL 合法 → 计算文件名 → COS copy。成功返回
@@ -2291,14 +2299,14 @@ async def _copy_url_to_doc_attachments(
     folder_name = f"DOC_ATTACHMENTS/{did}"
 
     try:
-        cp = copy_object_to_cos_url(
+        cp = cast(Dict[str, Any], copy_object_to_cos_url(
             src_key,
             folder_name=folder_name,
             object_name=object_name,
             bucket=DEFAULT_BUCKET,
             source_bucket=src_bucket,
             source_region=src_region,
-        )
+        ))
     except Exception as e:
         logger.exception("_copy_url_to_doc_attachments: copy failed")
         return {"success": False, "error": f"COS copy 失败: {e}"}
@@ -2344,7 +2352,7 @@ async def doc_attach_file_from_url_handler(
     width: Optional[int] = None,
     caption: Optional[str] = None,
     crop: Optional[List[float]] = None,
-) -> dict:
+) -> Dict[str, Any]:
     """
     把一个 *.myqcloud.com 上的对象复制到 DOC_ATTACHMENTS/<doc_id>/ 下。
 
@@ -2492,7 +2500,7 @@ TOOL_FEISHU_SYNC_PUSH = {
     },
 }
 
-TOOL_FEISHU_SYNC_OVERVIEW = {
+TOOL_FEISHU_SYNC_OVERVIEW: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "sync_overview",
@@ -2506,18 +2514,18 @@ TOOL_FEISHU_SYNC_OVERVIEW = {
 
 
 async def sync_list_targets_handler(
-    *, args: dict, base_url=None, auth_header=None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     doc_id = str((args or {}).get("doc_id") or "").strip()
     if not doc_id:
         return {"success": False, "error": "doc_id 不能为空"}
     targets = await _feishu_list_targets(base_url, auth_header, doc_id)
-    simplified = [
+    simplified: List[Dict[str, Any]] = [
         {
             "target_id": t.get("target_id"),
             "feishu_url": t.get("external_url"),
             "account": t.get("credential_label") or t.get("credential_feishu_name"),
-            "status": _FEISHU_STATUS_CN.get(t.get("last_status"), t.get("last_status")),
+            "status": _FEISHU_STATUS_CN.get(str(t.get("last_status") or ""), t.get("last_status")),
             "last_synced_at": t.get("last_synced_at"),
             "last_error": t.get("last_error"),
             "drifted": t.get("drifted"),
@@ -2538,8 +2546,8 @@ async def sync_list_targets_handler(
 
 
 async def sync_push_handler(
-    *, args: dict, base_url=None, auth_header=None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     doc_id = str((args or {}).get("doc_id") or "").strip()
     if not doc_id:
         return {"success": False, "error": "doc_id 不能为空"}
@@ -2553,11 +2561,11 @@ async def sync_push_handler(
         }
 
     # 正文：与 doc_read 同源，爬前端 export 页导出 Markdown（flowdoc-server 不解码 Yjs）
-    exported = await crawl_export_doc(base_url, doc_id, _extract_access_token(auth_header))
-    if not isinstance(exported, dict) or not exported.get("success"):
+    exported = await crawl_export_doc(base_url or "", doc_id, _extract_access_token(auth_header or ""))
+    if not exported.get("success"):
         return {
             "success": False,
-            "error": "导出文档正文失败：" + str((exported or {}).get("error") or "unknown"),
+            "error": "导出文档正文失败：" + str(exported.get("error") or "unknown"),
         }
     markdown = exported.get("markdown")
     if not isinstance(markdown, str) or not markdown.strip():
@@ -2580,15 +2588,15 @@ async def sync_push_handler(
 
 
 async def sync_overview_handler(
-    *, args: dict, base_url=None, auth_header=None, **_ignored
-) -> dict:
+    *, args: Dict[str, Any], base_url: Optional[str] = None, auth_header: Optional[str] = None, **_ignored: Any
+) -> Dict[str, Any]:
     docs = await _feishu_get_overview(base_url, auth_header)
-    simplified = [
+    simplified: List[Dict[str, Any]] = [
         {
             "doc_id": d.get("flowdoc_doc_id"),
             "title": d.get("title"),
             "target_count": d.get("target_count"),
-            "status": _FEISHU_STATUS_CN.get(d.get("status"), d.get("status")),
+            "status": _FEISHU_STATUS_CN.get(str(d.get("status") or ""), d.get("status")),
             "last_synced_at": d.get("last_synced_at"),
         }
         for d in (docs or [])
@@ -2608,13 +2616,13 @@ _FEISHU_HANDLERS = {
 }
 
 
-async def execute_sync_tool(function_name, args, *, base_url=None, auth_header=None) -> dict:
+async def execute_sync_tool(function_name: str, args: Dict[str, Any], *, base_url: Optional[str] = None, auth_header: Optional[str] = None) -> Dict[str, Any]:
     """分发一次 ``sync_*`` 工具调用（工具函数名不变，故分发仍按 function_name）。
     client 抛出的 ValueError（含 ApiError）转成 {"success": False, "error": ...}。"""
     handler = _FEISHU_HANDLERS.get(function_name)
     if handler is None:
         return {"success": False, "error": f"unknown feishu_sync tool: {function_name}"}
-    if not isinstance(args, dict):
+    if not isinstance(args, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公开导出的工具分发入口，运行时类型不受静态声明保证
         args = {}
     try:
         return await handler(args=args, base_url=base_url, auth_header=auth_header)

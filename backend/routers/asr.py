@@ -35,6 +35,7 @@ import binascii
 import json
 import logging
 import uuid
+from typing import Any, Dict
 from urllib.parse import unquote
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -49,9 +50,9 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _query_params(websocket: WebSocket) -> dict:
+def _query_params(websocket: WebSocket) -> Dict[str, str]:
     query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
-    out = {}
+    out: Dict[str, str] = {}
     for part in query_string.split("&"):
         if "=" in part:
             k, v = part.split("=", 1)
@@ -67,13 +68,13 @@ async def _safe_close(websocket: WebSocket) -> None:
 
 
 @router.websocket("/api/ws/asr")
-async def ws_asr(websocket: WebSocket):
+async def ws_asr(websocket: WebSocket) -> None:
     params = _query_params(websocket)
     token = params.get("access_token") or ""
     user_id = None
     if token and app_state.redis_client_user is not None:
         try:
-            user_id = get_user_id_from_token(token, app_state.redis_client_user)
+            user_id = get_user_id_from_token(token, app_state.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
         except Exception:
             pass
     if not user_id:
@@ -119,7 +120,7 @@ async def ws_asr(websocket: WebSocket):
 
     remote_ended = False  # 终态帧(done/cancelled/error)只发一次,断线兜底在最外层 finally
 
-    async def _remote_emit(event: str, **fields) -> None:
+    async def _remote_emit(event: str, **fields: Any) -> None:
         nonlocal remote_ended
         if not is_remote:
             return

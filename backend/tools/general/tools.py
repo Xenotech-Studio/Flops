@@ -2,11 +2,10 @@
 通用工具实现（时间、月相等、天气等）
 """
 import json
-import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime as dt, date
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from common.output_truncate import truncate_tool_output
 
@@ -14,12 +13,13 @@ from common.output_truncate import truncate_tool_output
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # 农历库（可选依赖）：pip install zhdate
+ZhDate: Any = None
 try:
-    from zhdate import ZhDate
+    from zhdate import ZhDate as _ZhDateImpl  # pyright: ignore[reportMissingTypeStubs] —— 三方库无类型桩，运行时已安装
+    ZhDate = _ZhDateImpl
     _ZHDATE_AVAILABLE = True
 except ImportError:
-    ZhDate = None  # type: ignore
-    _ZHDATE_AVAILABLE = False
+    _ZHDATE_AVAILABLE = False  # pyright: ignore[reportConstantRedefinition] —— 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
 
 # 常见农历节日：名称 -> (农历月, 农历日)
 LUNAR_FESTIVALS = {
@@ -38,7 +38,7 @@ LUNAR_FESTIVALS = {
 
 # 内网/本地 IP 不用于公网定位
 def _is_private_or_local_ip(ip: Optional[str]) -> bool:
-    if not ip or not isinstance(ip, str):
+    if not ip:
         return True
     ip = ip.strip()
     if ip in ("127.0.0.1", "::1", "localhost"):
@@ -47,7 +47,7 @@ def _is_private_or_local_ip(ip: Optional[str]) -> bool:
     if len(parts) != 4:
         return True
     try:
-        a, b, c, d = (int(x) for x in parts)
+        a, b, _c, _d = (int(x) for x in parts)
     except ValueError:
         return True
     if a == 10:
@@ -59,7 +59,7 @@ def _is_private_or_local_ip(ip: Optional[str]) -> bool:
     return False
 
 
-def _geo_by_ip(client_ip: str) -> Optional[dict]:
+def _geo_by_ip(client_ip: str) -> Optional[Dict[str, Any]]:
     """通过 ip-api.com 根据公网 IP 获取经纬度与城市（免费、无需 key）。"""
     url = f"http://ip-api.com/json/{urllib.parse.quote(client_ip)}?fields=status,lat,lon,city,regionName,country"
     try:
@@ -84,7 +84,7 @@ def _geo_by_city(city: str) -> Optional[Tuple[float, float]]:
     try:
         with _NO_PROXY_OPENER.open(url, timeout=5) as resp:
             data = json.loads(resp.read().decode())
-            results = data.get("results") or []
+            results: list[Any] = data.get("results") or []
             if not results:
                 return None
             r = results[0]
@@ -128,7 +128,7 @@ _DEFAULT_DAILY = "temperature_2m_max,temperature_2m_min,temperature_2m_mean,prec
 _DEFAULT_HOURLY = "temperature_2m,precipitation,weather_code"
 
 
-def _fetch_current(lat: float, lon: float) -> Optional[dict]:
+def _fetch_current(lat: float, lon: float) -> Optional[Dict[str, Any]]:
     """Open-Meteo 当前天气（forecast API current 段）。"""
     params = {
         "latitude": lat,
@@ -140,7 +140,7 @@ def _fetch_current(lat: float, lon: float) -> Optional[dict]:
     try:
         with _NO_PROXY_OPENER.open(url, timeout=10) as resp:
             data = json.loads(resp.read().decode())
-            cur = data.get("current") or {}
+            cur: Dict[str, Any] = data.get("current") or {}
             code = cur.get("weather_code", 0)
             return {
                 "temperature_2m": cur.get("temperature_2m"),
@@ -165,7 +165,7 @@ def _fetch_forecast_range(
     include_current: bool = True,
     daily_vars: Optional[str] = None,
     hourly_vars: Optional[str] = None,
-) -> Optional[dict]:
+) -> Optional[Dict[str, Any]]:
     """Open-Meteo 预报 API：当前 + 可选日期区间（含过去几天与未来预报）。"""
     params = {
         "latitude": lat,
@@ -201,7 +201,7 @@ def _fetch_archive(
     *,
     daily_vars: Optional[str] = None,
     hourly_vars: Optional[str] = None,
-) -> Optional[dict]:
+) -> Optional[Dict[str, Any]]:
     """Open-Meteo 历史天气 API（1940 年至今）。"""
     daily_vars = (daily_vars or _DEFAULT_DAILY).strip() or None
     hourly_vars = (hourly_vars or _DEFAULT_HOURLY).strip() or None
@@ -223,7 +223,11 @@ def _fetch_archive(
     except Exception:
         return None
 
-def calculate_moon_phase(year=None, month=None, day=None):
+def calculate_moon_phase(
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    day: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     计算指定日期的月相
     
@@ -250,7 +254,7 @@ def calculate_moon_phase(year=None, month=None, day=None):
         if not (1 <= day <= 31):
             raise ValueError(f"日期必须在1-31之间，当前值: {day}")
         target_date = date(year, month, day)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError):
         now = dt.now()
         target_date = now.date()
         year = now.year
@@ -390,7 +394,7 @@ async def get_lunar_calendar_handler(
             is_leap = getattr(z, "leap_month", False)
             name_cn = z.chinese()
             fest = _lunar_festival_on_date(lunar_m, lunar_d)
-            out = {
+            out: Dict[str, Any] = {
                 "solar_date": g.isoformat(),
                 "lunar_year": z.lunar_year,
                 "lunar_month": lunar_m,
@@ -421,7 +425,7 @@ async def get_lunar_calendar_handler(
             g = z.to_datetime().date()
             name_cn = z.chinese()
             fest = _lunar_festival_on_date(m, d)
-            out = {
+            out: Dict[str, Any] = {
                 "lunar_year": y,
                 "lunar_month": m,
                 "lunar_day": d,
@@ -456,7 +460,7 @@ def _resolve_location(
     """解析位置，返回 (lat, lon, location_label)。无法解析时 raise 或返回 (None, None, '')，由调用方返回错误。"""
     lat, lon = None, None
     location_label = ""
-    if city and isinstance(city, str) and city.strip():
+    if city and city.strip():
         coords = _geo_by_city(city.strip())
         if coords:
             lat, lon = coords
@@ -538,6 +542,7 @@ async def get_weather_handler(
             "message": msg,
         })
 
+    assert start_date is not None and end_date is not None
     start_date = start_date.strip()
     end_date = end_date.strip()
     request_daily = daily if daily is not None else True
@@ -569,7 +574,7 @@ async def get_weather_handler(
         })
 
     # 只放入用户请求的粒度，避免 API 多返回 hourly 时把结果撑爆并触发全局截断
-    out = {"location": location_label, "start_date": start_date, "end_date": end_date}
+    out: Dict[str, Any] = {"location": location_label, "start_date": start_date, "end_date": end_date}
     if "current" in data and (include_current if include_current is not None else False):
         out["current"] = data["current"]
     if request_daily and "daily" in data:
@@ -592,7 +597,7 @@ async def get_weather_handler(
     })
 
 # ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
-TOOL_GET_CURRENT_TIME = {
+TOOL_GET_CURRENT_TIME: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "get_current_time",
@@ -631,7 +636,7 @@ TOOL_GET_MOON_PHASE = {
     }
 }
 
-TOOL_GET_WEATHER = {
+TOOL_GET_WEATHER: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "get_weather",
@@ -685,7 +690,7 @@ TOOL_GET_WEATHER = {
     },
 }
 
-TOOL_GET_LUNAR_CALENDAR = {
+TOOL_GET_LUNAR_CALENDAR: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "get_lunar_calendar",

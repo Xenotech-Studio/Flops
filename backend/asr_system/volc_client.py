@@ -19,11 +19,19 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 
 from asr_system import volc_protocol as proto
 
 logger = logging.getLogger(__name__)
+
+def _empty_str_list() -> List[str]:
+    return []
+
+
+def _empty_utterance_list() -> List["ASRUtterance"]:
+    return []
+
 
 DEFAULT_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
 DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration"  # 豆包流式语音识别 2.0 小时版
@@ -32,14 +40,14 @@ DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration"  # 豆包流式语音识别 2
 RECOMMENDED_CHUNK_BYTES = 6400
 
 
-def _cfg(name: str, default=None):
+def _cfg(name: str, default: Optional[str] = None) -> Optional[str]:
     """config.py 优先,环境变量回退(与仓库其它模块取配置的惯例一致)。"""
     try:
         import config  # type: ignore
 
         v = getattr(config, name, None)
         if v not in (None, ""):
-            return v
+            return cast(str, v)
     except ImportError:
         pass
     return os.getenv(name, default)
@@ -51,7 +59,7 @@ class VolcASRSettings:
     access_key: str = ""
     resource_id: str = DEFAULT_RESOURCE_ID
     ws_url: str = DEFAULT_WS_URL
-    hotwords: List[str] = field(default_factory=list)
+    hotwords: List[str] = field(default_factory=_empty_str_list)
     # 二遍识别(仅 bigmodel_async 链路):definite 分句经 nostream 模型重识别,准确率更高
     enable_nonstream: bool = True
     # 强制判停静音窗口 ms(默认 800,最小 200);越小判停越快、二遍结果出得越早
@@ -59,9 +67,12 @@ class VolcASRSettings:
 
     @classmethod
     def from_config(cls) -> "VolcASRSettings":
-        hotwords = _cfg("VOLC_ASR_HOTWORDS") or []
-        if isinstance(hotwords, str):
-            hotwords = [w.strip() for w in hotwords.split(",") if w.strip()]
+        hotwords_raw: Union[str, List[str]] = _cfg("VOLC_ASR_HOTWORDS") or []
+        hotwords: List[str] = (
+            [w.strip() for w in hotwords_raw.split(",") if w.strip()]
+            if isinstance(hotwords_raw, str)
+            else hotwords_raw
+        )
         return cls(
             app_key=str(_cfg("VOLC_ASR_APP_KEY", "") or ""),
             access_key=str(_cfg("VOLC_ASR_ACCESS_KEY", "") or ""),
@@ -89,7 +100,7 @@ class ASREvent:
 
     kind: str  # "result" | "error"
     text: str = ""  # result_type=full 时为当前全量文本
-    utterances: List[ASRUtterance] = field(default_factory=list)
+    utterances: List[ASRUtterance] = field(default_factory=_empty_utterance_list)
     is_last: bool = False
     error_code: Optional[int] = None
     error_message: str = ""
@@ -214,8 +225,8 @@ class VolcASRSession:
                     start_time=int(u.get("start_time", 0) or 0),
                     end_time=int(u.get("end_time", 0) or 0),
                 )
-                for u in result.get("utterances") or []
-                if isinstance(u, dict)
+                for u in cast(List[Dict[str, Any]], result.get("utterances") or [])
+                if isinstance(u, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— cast 只是断言，防服务端下发非法元素
             ]
             yield ASREvent(
                 kind="result",
