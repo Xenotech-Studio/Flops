@@ -30,7 +30,7 @@ from flops_agent.crypto.crypto_context import (
     get_active_kconv, get_active_kagent, set_active_kagent, clear_active_kagent,
 )
 from flops_agent.crypto import keystash as _keystash
-from agent.identity.storage import _agent_record_key
+from agent.identity_system.storage import _agent_record_key
 
 r = Redis(db=7, decode_responses=True)
 redis_clients.redis_client_user = r

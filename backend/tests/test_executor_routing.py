@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tools.executor_routing import (  # noqa: E402
+from agent.tool_system.executor_routing import (  # noqa: E402
     _bound_executor_id_from_conversation as bound_id,
     _has_local_tool_default_target as has_target,
     _normalize_executor_token as norm,

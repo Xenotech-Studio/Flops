@@ -13,7 +13,7 @@
   * 已消失的包名（app_state / routers / database / helpers / *_system）不得再出现。
 
 软规则（只统计、不拦截；``--strict`` 时也报错）：
-  * 跨包只走公开面：``from subsystems.tts import X`` 合法，``from subsystems.tts.volc_client import X`` 是深 import
+  * 跨包只走公开面：``from subsystems.tts_system import X`` 合法，``from subsystems.tts_system.volc_client import X`` 是深 import
     （层 4 引用各包 ``api`` 除外）。
   * 只有 ``data.py`` / ``data/`` 碰 ``infra``。
 

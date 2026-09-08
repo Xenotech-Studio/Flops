@@ -1,0 +1,607 @@
+"""
+思考 / Reasoning 配置：把统一的 ``reasoning_effort`` 档位翻译为下发给 litellm 的 kwargs。
+
+设计目标：**让模型自己决定每轮思考多少**（adaptive / dynamic / 「开关 on，无 budget」），
+而不是手设固定 token 预算。各家命名不一：
+
+- Anthropic Claude 4.6+ / 4.7 / Mythos：``extra_body={"thinking": {"type": "adaptive"}}``（原生 adaptive）
+- Google Gemini 2.5+：``extra_body={"thinkingConfig": {"thinkingBudget": -1}}``（dynamic thinking）
+- DashScope Qwen3：``extra_body={"enable_thinking": True}``（开 thinking、不指定 budget = 模型自决）
+- DeepSeek thinking 系列：``extra_body={"thinking": {"type": "enabled"}}``
+- Z.AI GLM 4.5+ / 智谱 BigModel 直连 GLM（``zhipu/``）：``extra_body={"thinking": {"type": "enabled"}}``
+  （例外：``zhipu/glm-5.3-flash`` 只接受 enabled，关不掉 → 按「永远思考」处理）
+- MiniMax M2 / Kimi K2.6 / Qwen3-Thinking / Magistral：模型永远思考，不传任何参数
+- OpenAI GPT-5 / o-series / Mistral Small/Medium / Grok 4.3+ / 老 Claude 4.5：无真 adaptive，
+  发 ``reasoning_effort`` 让 litellm 翻译，配 ``drop_params=True`` 兜底
+- 完全不支持思考的（gpt-4 系、mistral large、grok 4.1-fast、gemini 1.5/2.0）：返回 {}，避免 422
+- Ollama (`flops/...`)：``reasoning_effort`` 经 Resource Node 代理层翻译为 Ollama 的 ``think: bool``
+
+注意：``extra_body`` 在 litellm 的 OpenAI-compat 链路（openrouter/openai/dashscope/deepseek/glm 等）
+会被原样展开到请求体顶层；但 **Anthropic provider 不会展开 extra_body**——它把 extra_body 整个当
+一个字面字段塞进请求体，上游收到不认的 key 就丢，等价于参数没生效。所以 Anthropic-native 路径
+（claude_adaptive / 直连 anthropic/）必须把 ``thinking`` / ``output_config`` 作为
+**顶层 litellm kwarg** 下发，让 litellm Anthropic 把它们放到 Messages API 请求体顶层。
+模型不支持时 Anthropic API 返回 4xx，因此 adaptive 仅在确定支持的模型 id 上开启，其他走
+reasoning_effort + drop_params 兜底。
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, cast
+
+try:
+    import config as _config
+except Exception:  # pragma: no cover
+    _config = None
+
+_VALID_EFFORTS = ("low", "medium", "high", "none")
+
+
+def _global_default_effort() -> str:
+    v = getattr(_config, "FLOPS_THINKING_DEFAULT_EFFORT", "medium") if _config else "medium"
+    v = str(v or "").strip().lower()
+    return v if v in _VALID_EFFORTS else "medium"
+
+
+def _per_model_override(model_id: str) -> Optional[str]:
+    if not _config or not model_id:
+        return None
+    table = getattr(_config, "FLOPS_THINKING_PER_MODEL", None)
+    if not isinstance(table, dict):
+        return None
+    table = cast(Dict[str, Any], table)
+    v = table.get(model_id)
+    if v is None:
+        return None
+    s = str(v).strip().lower()
+    return s if s in _VALID_EFFORTS else None
+
+
+def effort_for_model(model_id: str) -> str:
+    """返回此模型应使用的思考档位（"low"/"medium"/"high"/"none"）。"""
+    return _per_model_override(model_id) or _global_default_effort()
+
+
+def _detect_thinking_profile(model_id: str) -> str:
+    """
+    根据 logical model_id 选一个 thinking 「档案」。返回值由 :func:`thinking_kwargs_for_model` 翻译。
+
+    档案：
+      - ``claude_adaptive``：Claude 4.6+ 原生 adaptive
+      - ``gemini_dynamic``：Gemini 2.5+ thinking_budget=-1
+      - ``dashscope_qwen3_on``：DashScope enable_thinking
+      - ``thinking_enabled_block``：``{"thinking": {"type": "enabled"}}`` 投递（DeepSeek / GLM）
+      - ``always_on_no_knob``：模型永远思考，不传参数（MiniMax M2 / Kimi K2.6 / Magistral / Qwen3-Thinking）
+      - ``no_thinking_support``：模型不支持思考，传任何相关参数会 4xx，返回 {}
+      - ``effort_default``：发 reasoning_effort + drop_params，让 litellm 自处理
+    """
+    from agent.llm_system.model_identity import market_id_of
+
+    # 先剥 owner（<user_id>: / flops_official:），thinking 能力只看市面模型本身
+    mid = market_id_of(str(model_id or "").strip()).lower()
+    if not mid:
+        return "effort_default"
+    # 用 "." 统一 "-" "_" 以便简单匹配 4.6 / 4.7 等版本号
+    norm = mid.replace("_", ".").replace("-", ".")
+
+    # BoundlessAI 透传：按内部模型名递归判断
+    if mid.startswith("boundlessai/"):
+        inner = mid.split("boundlessai/", 1)[1]
+        if "deepseek-r1" in inner or "deepseek-v3.2" in inner or "deepseek-v3.1" in inner:
+            return "thinking_enabled_block"
+        if "kimi-k2-thinking" in inner or "kimi-k2.6" in inner:
+            return "always_on_no_knob"
+        if "kimi" in inner:
+            # K2.5 / K2-Instruct 等不思考的 Kimi
+            return "no_thinking_support"
+        if "qwen3-next-80b-a3b-thinking" in inner:
+            return "always_on_no_knob"
+        if "qwen3-next-80b-a3b-instruct" in inner:
+            return "no_thinking_support"
+        if "minimax-m2" in inner:
+            return "always_on_no_knob"
+        if "glm-4.6" in inner or "glm-4.7" in inner or "glm-4.5" in inner or "glm-5" in inner:
+            return "thinking_enabled_block"
+        if "step-3.5" in inner or "ring-flash" in inner or "ling-flash" in inner or "ling-mini" in inner:
+            return "no_thinking_support"
+        if "kat-dev" in inner:
+            return "no_thinking_support"
+        # 其他 Boundless 走默认
+        return "effort_default"
+
+    # Claude（含直连 anthropic 网关 / openrouter 路由）
+    is_claude = (
+        "anthropic/" in mid
+        or "claude-" in mid
+    )
+    if is_claude:
+        # 4.6+ 才有原生 adaptive；4.5 / 3.7 走 effort 让 litellm 翻译为 enabled+budget_tokens
+        if any(p in norm for p in (
+            "opus.4.6", "opus.4.7", "opus.4.8",
+            "sonnet.4.6", "sonnet.4.7", "sonnet.4.8",
+            "haiku.4.6", "haiku.4.7",
+            "mythos",
+        )):
+            return "claude_adaptive"
+        return "effort_default"
+
+    # Gemini
+    if "google/gemini" in mid or mid.startswith("gemini/"):
+        if "gemini.2.5" in norm or "gemini.3" in norm:
+            return "gemini_dynamic"
+        return "no_thinking_support"
+
+    # DashScope Qwen（OpenAI-compat enable_thinking）
+    if mid.startswith("dashscope/"):
+        return "dashscope_qwen3_on"
+
+    # DeepSeek（reasoner / v3.x / v4.x 都开 thinking、模型自决深度）
+    if mid.startswith("deepseek/"):
+        return "thinking_enabled_block"
+
+    # MiniMax M2 系列：永远思考
+    if mid.startswith("minimax/"):
+        if "minimax-m2" in mid:
+            return "always_on_no_knob"
+        return "no_thinking_support"
+
+    # Kimi Code API：全部模型永远思考，不支持任何 thinking 控制参数
+    # kimi-k3 仅支持 reasoning_effort=max；k2.7-code 系列永远思考且 thinking 只能 enabled
+    if mid.startswith("kimicode/"):
+        return "always_on_no_knob"
+
+    # Moonshot Kimi K2.6 / K2 Thinking：默认开
+    if "moonshotai/kimi-k2.6" in mid or "moonshotai/kimi-k2-thinking" in mid:
+        return "always_on_no_knob"
+    if "moonshotai/" in mid:
+        return "no_thinking_support"
+
+    # 智谱 BigModel 直连 GLM：thinking.type = enabled / disabled，无 budget 粒度（同 DeepSeek）。
+    # 例外 glm-5.3-flash：官方文档写明「thinking.type 仅支持 enabled，不支持关闭思考」，
+    # 按「永远思考」处理，免得用户在 picker 里选 disabled 被上游 4xx。
+    if mid.startswith("zhipu/") or mid.startswith("zhipu-coding/"):
+        if "flash" in mid:
+            return "always_on_no_knob"
+        return "thinking_enabled_block"
+
+    # Z.AI GLM 4.5+：开 thinking、模型自决
+    if "z-ai/glm" in mid:
+        if any(p in norm for p in ("glm.4.5", "glm.4.6", "glm.4.7", "glm.5")):
+            return "thinking_enabled_block"
+        return "no_thinking_support"
+
+    # Qwen via OpenRouter：thinking variants 默认开
+    if "openrouter/qwen/" in mid:
+        if "thinking" in mid:
+            return "always_on_no_knob"
+        return "effort_default"
+
+    # DeepSeek via OpenRouter：r1 / reasoner / v3.x thinking 都是 always-on
+    if "openrouter/deepseek/" in mid:
+        if "r1" in mid or "reasoner" in mid or "v3.2" in mid or "v3.1" in mid:
+            return "always_on_no_knob"
+        return "no_thinking_support"
+
+    # xAI Grok：只有 4.3+ 接受 reasoning_effort；4 / 4.1-fast 传了会 400
+    if "x-ai/grok" in mid:
+        if "grok.4.3" in norm or "grok.4.5" in norm or "grok.5" in norm:
+            return "effort_default"
+        return "no_thinking_support"
+
+    # Mistral：Magistral 永远思考；Small / Medium 接 effort；Large / Codestral 不支持
+    if "mistralai/" in mid:
+        if "magistral" in mid:
+            return "always_on_no_knob"
+        if "mistral-small" in mid or "mistral-medium" in mid:
+            return "effort_default"
+        return "no_thinking_support"
+
+    # OpenAI GPT-5 / o-series：reasoning_effort
+    if "openai/gpt-5" in mid or "openai/o1" in mid or "openai/o3" in mid or "openai/o4" in mid:
+        return "effort_default"
+    if "openai/gpt-4" in mid or "openai/gpt-3" in mid:
+        return "no_thinking_support"
+
+    # Flops Resource Node（Ollama）：reasoning_effort，由代理层翻译为 think:bool
+    if mid.startswith("flops/"):
+        return "effort_default"
+
+    return "effort_default"
+
+
+_EFFORT_LEVELS = ("low", "medium", "high")
+# 各家"档位 → token budget"映射（仅对原生支持 budget 控制的供应商有意义）
+_GEMINI_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
+_DASHSCOPE_BUDGET = {"low": 2048, "medium": 8192, "high": 16384}
+# OR 上 reasoning.max_tokens 通用映射（Claude on OR、Gemini on OR 都吃 max_tokens）
+_OR_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
+
+
+def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
+    """
+    主对话路径与管理端能力测试路径共用——按供应商把统一的"思考意图"翻译为该家的原生 kwargs。
+
+    ``intent`` 取值：
+      - ``"adaptive"``：纯自适应（不暗示档位，让模型完全自决）。能力测试 adaptive 列用。
+      - ``"effort:low"`` / ``"effort:medium"`` / ``"effort:high"``：偏向某一档（自适应模型仍可自决，
+        非自适应模型按档下发预算）。主对话按 config 走 ``effort:<config 档位>``；能力测试 effort 列
+        固定走 ``effort:high``。
+      - ``"off"``：强制关思考。能力测试 disabled 列用。
+
+    映射规则：
+      - ``openrouter/*``：用 OR 的 ``reasoning`` schema（{enabled, effort}），OR 会把上游 thinking 分
+        流到 ``reasoning_content`` ——不能用 Anthropic-native 的 ``thinking`` 块（会被吞）。
+      - 直连 Anthropic 网关：用 Anthropic-native ``thinking`` 块。
+      - DashScope / DeepSeek / GLM / Gemini-direct：用各家原生 schema。
+      - ``effort_default``（OpenAI o-/GPT-5、Mistral Small、Grok 4.3、Ollama 等）：``reasoning_effort``。
+    """
+    if intent in (None, "", "skip"):
+        return {}
+
+    profile = _detect_thinking_profile(model_id)
+    mid = str(model_id or "").strip().lower()
+
+    # ---- OpenRouter：按上游模型分别用最贴合的 reasoning 字段 ----
+    # OR 文档上 reasoning 抽象层有 effort/max_tokens/enabled 三种表达，但实际"哪种被上游 honor"
+    # 因家而异：
+    #   - Claude 4.6+：effort 被 OR 忽略（要用 max_tokens + verbosity）；adaptive 是原生模式
+    #   - 老 Claude（4.5 / 3.7）：max_tokens 映射 budget_tokens
+    #   - Gemini 2.5+：max_tokens 映射 thinkingBudget；budget=-1 是 dynamic
+    #   - OpenAI o-/GPT-5、Grok 4.3+：effort 是真原生参数
+    #   - GLM 4.5+：只有 enabled / disabled
+    #   - Qwen 非 thinking variants：上游不真的思考，传啥都被静默忽略——不发就好
+    # 未知 / 新模型走 fallback：reasoning.enabled=true（OR 默认 medium effort），最贴近"自适应"
+    # 又不偏激，且对各家上游都"能接住、不踩雷"。
+    if mid.startswith("openrouter/"):
+        inner = mid[len("openrouter/"):]
+        if profile in ("no_thinking_support", "always_on_no_knob"):
+            return {}
+        if intent == "off":
+            return {"extra_body": {"reasoning": {"enabled": False}}}
+        # 现代 Claude on OR（4.6+ / Mythos）—— effort 已被忽略，改用 max_tokens
+        if profile == "claude_adaptive":
+            if intent == "adaptive":
+                # 不限上限会被 max_tokens 字段缺省替代；给一个"够 adaptive 自决"的上限
+                return {"extra_body": {"reasoning": {"max_tokens": 16384}}}
+            level = intent.split(":", 1)[1] if ":" in intent else "medium"
+            if level not in _EFFORT_LEVELS:
+                level = "medium"
+            return {"extra_body": {"reasoning": {"max_tokens": _OR_BUDGET.get(level, 8192)}}}
+        # Gemini on OR —— max_tokens 直接映射 thinkingBudget
+        if profile == "gemini_dynamic":
+            if intent == "adaptive":
+                return {"extra_body": {"reasoning": {"max_tokens": 24576}}}
+            level = intent.split(":", 1)[1] if ":" in intent else "medium"
+            if level not in _EFFORT_LEVELS:
+                level = "medium"
+            return {"extra_body": {"reasoning": {"max_tokens": _GEMINI_BUDGET.get(level, 8192)}}}
+        # GLM 4.5+ on OR —— 只有 enabled / disabled，无 budget 粒度
+        if profile == "thinking_enabled_block":
+            return {"extra_body": {"reasoning": {"enabled": True}}}
+        # effort_default 再细分上游
+        if profile == "effort_default":
+            # 老 Claude（4.5 / 3.7 等 manual budget 时代）on OR：用 max_tokens
+            if "anthropic/" in inner or "claude" in inner:
+                if intent == "adaptive":
+                    return {"extra_body": {"reasoning": {"max_tokens": 16384}}}
+                level = intent.split(":", 1)[1] if ":" in intent else "medium"
+                if level not in _EFFORT_LEVELS:
+                    level = "medium"
+                return {"extra_body": {"reasoning": {"max_tokens": _OR_BUDGET.get(level, 8192)}}}
+            # OpenAI o-/GPT-5 / Grok 4.3+ on OR：用 effort（原生）
+            if (
+                "openai/o" in inner
+                or "openai/gpt-5" in inner
+                or "x-ai/grok" in inner
+                or "mistralai/mistral-small" in inner
+                or "mistralai/mistral-medium" in inner
+            ):
+                if intent == "adaptive":
+                    return {"extra_body": {"reasoning": {"effort": "medium"}}}
+                level = intent.split(":", 1)[1] if ":" in intent else "medium"
+                if level not in _EFFORT_LEVELS:
+                    level = "medium"
+                return {"extra_body": {"reasoning": {"effort": level}}}
+            # Qwen 非 thinking variants：上游不真的思考，不下发任何字段
+            if "qwen/" in inner:
+                return {}
+            # 未知 / 新模型 fallback：reasoning.enabled=true 让 OR 走默认 medium effort，
+            # 大概率"接近自适应"——支持思考的家会跑、不支持的家会静默忽略。
+            if intent == "adaptive":
+                return {"extra_body": {"reasoning": {"enabled": True}}}
+            level = intent.split(":", 1)[1] if ":" in intent else "medium"
+            if level not in _EFFORT_LEVELS:
+                level = "medium"
+            return {"extra_body": {"reasoning": {"effort": level}}}
+        return {}
+
+    # ---- 直连 Anthropic：用原生 thinking 块 ----
+    # 注意：litellm 的 Anthropic provider 不会把 extra_body 展开到请求体顶层——而是把 extra_body
+    # 整个当成一个字面字段塞进去（实测请求体里出现 {"extra_body": {"thinking": ...}}），上游收
+    # 到不认的 key 直接丢，模型按默认行为继续 think。所以 thinking / output_config 必须作为
+    # **顶层 litellm kwarg** 下发，litellm Anthropic 才会把它们放到 Anthropic Messages API 顶层。
+    if profile == "claude_adaptive":
+        if intent == "off":
+            return {"thinking": {"type": "disabled"}}
+        if intent == "adaptive":
+            return {"thinking": {"type": "adaptive"}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}
+
+    # ---- Gemini 直连（非 OR）：thinkingConfig ----
+    if profile == "gemini_dynamic":
+        if intent == "off":
+            return {"extra_body": {"thinkingConfig": {"thinkingBudget": 0}}}
+        if intent == "adaptive":
+            return {"extra_body": {"thinkingConfig": {"thinkingBudget": -1}}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {
+            "extra_body": {"thinkingConfig": {"thinkingBudget": _GEMINI_BUDGET.get(level, 8192)}}
+        }
+
+    # ---- DashScope 直连 Qwen3：enable_thinking ----
+    if profile == "dashscope_qwen3_on":
+        if intent == "off":
+            return {"extra_body": {"enable_thinking": False}}
+        if intent == "adaptive":
+            return {"extra_body": {"enable_thinking": True}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {
+            "extra_body": {
+                "enable_thinking": True,
+                "thinking_budget": _DASHSCOPE_BUDGET.get(level, 8192),
+            }
+        }
+
+    # ---- DeepSeek / GLM 等：thinking.type=enabled，无 budget 粒度 ----
+    if profile == "thinking_enabled_block":
+        if intent == "off":
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        # adaptive / effort:* 都映射到 enabled（这些家不支持 budget 调整）
+        return {"extra_body": {"thinking": {"type": "enabled"}}}
+
+    # ---- 永远思考的模型（MiniMax M2 / Kimi K2.6 / Magistral 等） ----
+    if profile == "always_on_no_knob":
+        if intent == "off":
+            # 探测：给一个 disabled 信号，上游接受则成立；不接受 4xx → 测试失败（符合"关不掉"）
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        return {}
+
+    if profile == "no_thinking_support":
+        return {}
+
+    # ---- effort_default：OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等 ----
+    if intent == "off":
+        # Claude 路由（含 anthropic/* / claude-*）走 effort_default 的 4.5 / 3.7：
+        # 给 litellm 发 reasoning_effort="none" 会触发 AttributeError —— AnthropicConfig
+        # 在 map_openai_params 里把 optional_params["thinking"] 置 None，再被 is_thinking_enabled
+        # 用 .get("type") 调用导致崩。改发 Anthropic 原生 thinking.disabled 绕开。
+        # 同 claude_adaptive 分支：必须顶层 kwarg 下发，extra_body 在 Anthropic provider 不展开。
+        mid_lower = str(model_id or "").strip().lower()
+        if (
+            "anthropic/" in mid_lower
+            or "claude-" in mid_lower
+        ):
+            return {"thinking": {"type": "disabled"}}
+        return {"reasoning_effort": "none"}
+    if intent == "adaptive":
+        # 这些家没有"自决"开关，用 medium 当折中
+        return {"reasoning_effort": "medium", "drop_params": True}
+    level = intent.split(":", 1)[1] if ":" in intent else "medium"
+    return {"reasoning_effort": level, "drop_params": True}
+
+
+def default_thinking_strength_for_model(
+    model_id: str,
+    measured: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """挑该模型最贴近"auto"的默认强度标签（UI 预选用，也是 server 自动决策的依据）。
+
+    返回值是给 UI 用的强度标签：``"adaptive"`` / ``"enabled"`` / ``"low"`` / ``"medium"`` /
+    ``"high"`` / ``None``。``None`` 表示"不发任何思考参数"——可能因为模型不会思考、
+    供应商总思考无旋钮、或实测确认这模型不具备 thinking 能力。
+
+    ``measured`` 是 Redis hash ``flops:model_image_understanding`` 里该模型的扁平 entry，
+    形如 ``{"thinking": {"supports": bool, "last_run_id": str, ...}, ...}``。``None`` 表示
+    没读到（未测过）。
+
+    决策树（保守、尊重实测）：
+      - profile == no_thinking_support → None
+      - profile == always_on_no_knob → None（模型必思考，传任何参数都多余）
+      - 实测 thinking.supports == False（last_run_id 非空且 supports=False）→ None
+      - profile ∈ {claude_adaptive, gemini_dynamic} → "adaptive"（原生 auto 档）
+      - profile ∈ {thinking_enabled_block, dashscope_qwen3_on} → "enabled"（无 effort 粒度，开就完事）
+      - profile == effort_default → "medium"（仅有 low/med/high 三档，medium 最像 auto）
+      - 未识别 → None
+    """
+    profile = _detect_thinking_profile(model_id)
+    if profile in ("no_thinking_support", "always_on_no_knob"):
+        return None
+    if isinstance(measured, dict):
+        _th = measured.get("thinking")
+        if isinstance(_th, dict):
+            _th = cast(Dict[str, Any], _th)
+            if _th.get("last_run_id") and not _th.get("supports"):
+                return None
+    if profile in ("claude_adaptive", "gemini_dynamic"):
+        return "adaptive"
+    if profile in ("thinking_enabled_block", "dashscope_qwen3_on"):
+        return "enabled"
+    if profile == "effort_default":
+        return "medium"
+    return None
+
+
+def _strength_to_intent(strength: Optional[str]) -> Optional[str]:
+    """把 UI 暴露的强度标签翻成 :func:`_thinking_kwargs` 的 intent。``None`` 表示走 auto。"""
+    if strength is None:
+        return None
+    s = str(strength).strip().lower()
+    if s in ("", "auto"):
+        return None
+    if s == "adaptive":
+        return "adaptive"
+    if s == "enabled":
+        # 对只有 enabled/disabled 的供应商（DeepSeek/GLM/Qwen3），"enabled" 与
+        # adaptive 在 _thinking_kwargs 里走同一路径
+        return "adaptive"
+    if s == "disabled":
+        return "off"
+    if s in ("low", "medium", "high"):
+        return f"effort:{s}"
+    return None
+
+
+def thinking_kwargs_smart(
+    model_id: str,
+    user_strength: Optional[str] = None,
+    measured: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """主对话/通用路径的入口：
+
+    优先级：
+      1. ``user_strength`` 由 UI 显式指定且在该模型 supported_strengths 里 → 按它下发
+      2. 否则按 :func:`default_thinking_strength_for_model` 选 auto 默认
+      3. 默认是 ``None`` → 返回 ``{}``，不发任何思考参数
+
+    旧前端不带 ``thinking_strength`` 字段时走 (2)，行为与"auto"一致。
+    """
+    strength = user_strength
+    if strength is not None and str(strength).strip().lower() not in ("", "auto"):
+        # 用户显式选择：要校验，不在 supported_strengths 里就视作 auto
+        sup = set(supported_strengths_for_model(model_id))
+        if str(strength).strip().lower() not in {s.lower() for s in sup}:
+            strength = None
+    if strength is None or str(strength).strip().lower() in ("", "auto"):
+        strength = default_thinking_strength_for_model(model_id, measured=measured)
+    intent = _strength_to_intent(strength)
+    if intent is None:
+        return {}
+    return _thinking_kwargs(model_id, intent)
+
+
+def thinking_kwargs_for_model(
+    model_id: str,
+    measured: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """主对话路径：自动选最贴近 auto 的档位。
+
+    保留旧名以兼容现有调用点；行为已升级为 :func:`thinking_kwargs_smart` 的 auto 分支
+    （读 ``measured`` 实测数据 + profile 决策）。如调用方想接 UI 显式选择，请直接调
+    :func:`thinking_kwargs_smart`。
+    """
+    return thinking_kwargs_smart(model_id, user_strength=None, measured=measured)
+
+
+def supported_strengths_for_model(model_id: str) -> list[str]:
+    """
+    返回此 (供应商, 模型) 在 thinking 维度可以下发的"强度档"集合。展示用，不影响调度。
+
+    映射逻辑与 :func:`_thinking_kwargs` 一致：
+      - claude_adaptive / gemini_dynamic / openrouter/* → 支持 adaptive + low/medium/high + disabled
+      - dashscope_qwen3_on → enabled + disabled（DashScope 没有 auto 模式；thinking_budget 仅是上限）
+      - thinking_enabled_block（DeepSeek / GLM）→ enabled + disabled
+      - always_on_no_knob（MiniMax M2 / Kimi K2-thinking / Magistral）→ ["always-on (不可关)"]
+      - no_thinking_support → []
+      - effort_default（OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama）→ low/medium/high + disabled
+    """
+    mid = str(model_id or "").strip().lower()
+    profile = _detect_thinking_profile(model_id)
+    if mid.startswith("openrouter/"):
+        inner = mid[len("openrouter/"):]
+        if profile == "no_thinking_support":
+            return []
+        if profile == "always_on_no_knob":
+            return ["always-on (不可关)"]
+        # 现代 Claude / Gemini on OR：有真原生 adaptive
+        if profile in ("claude_adaptive", "gemini_dynamic"):
+            return ["adaptive", "low", "medium", "high", "disabled"]
+        # GLM on OR：只有 enabled / disabled
+        if profile == "thinking_enabled_block":
+            return ["enabled", "disabled"]
+        if profile == "effort_default":
+            # 老 Claude：max_tokens 能控 budget，等价 effort 4 档（无 adaptive）
+            if "anthropic/" in inner or "claude" in inner:
+                return ["low", "medium", "high", "disabled"]
+            # OpenAI o-/GPT-5、Grok 4.3+：reasoning model，关不掉，三档
+            if (
+                "openai/o" in inner
+                or "openai/gpt-5" in inner
+                or "x-ai/grok" in inner
+                or "mistralai/mistral-small" in inner
+                or "mistralai/mistral-medium" in inner
+            ):
+                return ["low", "medium", "high"]
+            # Qwen 非 thinking variants：上游不真的思考，picker 不显示
+            if "qwen/" in inner:
+                return []
+            # 未知 / 新模型：默认显示一个 adaptive 档，配合 _thinking_kwargs 的 fallback
+            # 走 OR 的 reasoning.enabled=true（medium effort），大概率"接近自适应"。
+            return ["adaptive"]
+        return []
+    if profile == "claude_adaptive":
+        return ["adaptive", "low", "medium", "high", "disabled"]
+    if profile == "gemini_dynamic":
+        return ["adaptive", "low", "medium", "high", "disabled"]
+    if profile == "dashscope_qwen3_on":
+        return ["enabled", "disabled"]
+    if profile == "thinking_enabled_block":
+        return ["enabled", "disabled"]
+    if profile == "always_on_no_knob":
+        return ["always-on (不可关)"]
+    if profile == "no_thinking_support":
+        return []
+    # effort_default
+    return ["low", "medium", "high", "disabled"]
+
+
+def silent_reply_rescue_plan_for_model(
+    model_id: str,
+    *,
+    has_function_calls: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """静默救回（只思考不说话的收束步，内核 Runner.arm_reply_rescue）走哪条通道。
+
+    返回 ``None`` = 尾部 system 提示兜底（任何 OpenAI 兼容供应商都吃）；返回
+    plan dict = prefill 续写通道（成功率更高：模型被强制进入回答阶段）。
+
+    只给**实测验证过**的供应商开 prefill：DeepSeek 直连支持 chat prefix
+    completion（须切 beta 端点，v1 带 prefix 必 400；prefix 步供应商自动跳过
+    思考，thinking 参数共存不报错 —— 2026-07-24 用 v4-flash 直连 + litellm
+    流式实测均通过）。**prefix 与 function call 全方位互斥**：不但请求不能带
+    tools（内核 drop_tools 已保证），wire 历史里出现过 tool_calls/tool 轮同样
+    400（"Function call should not be used with prefix"，实测）—— 调用方据此
+    传 ``has_function_calls``，含工具痕迹的对话回落 system 兜底。BoundlessAI
+    等转发商不透传 beta 端点、dashscope 的 partial 模式未实测，先走 system 兜底。
+    """
+    from agent.llm_system.model_identity import market_id_of
+
+    mid = market_id_of(str(model_id or "").strip()).lower()
+    if has_function_calls:
+        # 不能 prefix（互斥）→ system 引导；引导仍失败的兜底（思考提升为正文）
+        # 在内核 absorb_reply_rescue，见生产实测记录（2026-07-24 conv 3d6edc01：
+        # v4-flash 无视 system 引导、第二步 314 token 继续全写思考通道）。
+        return None
+    if mid.startswith("deepseek/"):
+        return {
+            "mode": "content_prefill",
+            "flag": {"prefix": True},
+            "overrides": {"api_base": "https://api.deepseek.com/beta"},
+        }
+    return None
+
+
+def thinking_kwargs_force(model_id: str, mode: str) -> Dict[str, Any]:
+    """管理端能力测试路径：把 4 个测试 mode 映射到共享 helper 的 intent。
+
+    ``effort_medium`` 用于"显式 adaptive 模型"的参考调用——用确定的 medium effort
+    跑一遍难题，仅供详情对比、不参与 pass/fail 判定。
+    """
+    if mode == "adaptive":
+        return _thinking_kwargs(model_id, "adaptive")
+    if mode == "effort":
+        return _thinking_kwargs(model_id, "effort:high")
+    if mode == "effort_medium":
+        return _thinking_kwargs(model_id, "effort:medium")
+    if mode == "disabled":
+        return _thinking_kwargs(model_id, "off")
+    return {}

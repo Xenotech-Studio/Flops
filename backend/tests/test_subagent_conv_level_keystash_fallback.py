@@ -155,7 +155,7 @@ def test_maybe_spawn_writes_then_spawns_not_skip():
     """回归（XENO-PC 第三层断点）：加密 conv + contextvar 有 K_conv + 队列有 pending →
     path A 即时写(drain 出队) **之后仍 SPAWN**（chat_stream 被调），而不是被"pending 队列空"门禁 SKIP。
     此前把即时写放在 _wake 里、提前 drain → _maybe_spawn 门禁误判空 → 完成卡出现但 agent 不被驱动。"""
-    from agent.conversation.store import push_pending_task_event, pending_task_events_key
+    from agent.conversation_system.store import push_pending_task_event, pending_task_events_key
     cid = _mk_conv(encrypted=True)
     push_pending_task_event(r, UID, cid, {"kind": "subagent_done", "title": "x", "observed_at": "2026-09-02T22:43:54"})
     order = []

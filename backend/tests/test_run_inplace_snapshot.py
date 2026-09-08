@@ -24,8 +24,8 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from flops_agent.engine.execution import LogWrite, Run, RunStatus  # noqa: E402
 from flops_agent.seams.run_store import InMemoryRunStore  # noqa: E402
-import agent.llm.stream_coalescer_impl as sc  # noqa: E402
-from agent.llm.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
+import agent.llm_system.stream_coalescer_impl as sc  # noqa: E402
+from agent.llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 
 
 def sse(d):
@@ -497,7 +497,7 @@ class _FakeRedis:
 
 
 def test_redis_store_replace_chunk_lset_and_bounds():
-    from agent.conversation.chatv2_state_impl import ChatV2RunStore, _buffer_key, _meta_key
+    from agent.conversation_system.chatv2_state_impl import ChatV2RunStore, _buffer_key, _meta_key
 
     r = _FakeRedis()
     store = ChatV2RunStore(r)
@@ -519,7 +519,7 @@ def test_redis_store_replace_chunk_lset_and_bounds():
 def test_redis_store_append_reattaches_ttl_for_orphan():
     """迟到的 RPUSH 会把已过期的 buffer key 重建成**无 TTL** —— 那正是线上 8 个孤儿的来源。
     meta 已不在时补一个回放窗口 TTL，让它自然消失。"""
-    from agent.conversation.chatv2_state_impl import (
+    from agent.conversation_system.chatv2_state_impl import (
         ChatV2RunStore, _DONE_TTL_SECONDS, _buffer_key, _meta_key,
     )
 

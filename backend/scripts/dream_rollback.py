@@ -36,7 +36,7 @@ try:
 except Exception:
     REDIS_HOST, REDIS_PORT, REDIS_USER_DB = "127.0.0.1", 6379, 7  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
-from agent.memory.dream import (  # noqa: E402
+from agent.memory_system.dream import (  # noqa: E402
     dream_snapshot_meta,
     list_dream_snapshots,
     restore_dream_snapshot,

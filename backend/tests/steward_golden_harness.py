@@ -139,8 +139,8 @@ def main():
     r = _redis.Redis(host=_uapis.REDIS_HOST, port=_uapis.REDIS_PORT,
                      db=_uapis.REDIS_USER_DB, decode_responses=False)
 
-    import agent.memory.steward as steward_mod
-    from agent.identity.storage import _agent_record_key
+    import agent.memory_system.steward as steward_mod
+    from agent.identity_system.storage import _agent_record_key
     # 模型解析与 completion 全打桩：零真实外呼、零配置依赖
     steward_mod.get_litellm_model_and_kwargs = lambda m: (m, {})
     steward_mod.parse_usage_from_chunk_or_response = lambda resp: None

@@ -23,8 +23,8 @@ os.environ["FLOPS_SQLITE_PATH"] = os.path.join(_TMPDIR, "test.sqlite")
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from infra import redis_clients
-from agent.conversation.flops_database import FlopsDatabase  # noqa: E402
-from agent.conversation.store import (  # noqa: E402
+from agent.conversation_system.flops_database import FlopsDatabase  # noqa: E402
+from agent.conversation_system.store import (  # noqa: E402
     conversation_meta_key,
     message_data_key,
     save_merged_conversation,

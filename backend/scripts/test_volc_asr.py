@@ -19,7 +19,7 @@ _here = Path(__file__).resolve()
 sys.path.insert(0, str(_here.parent.parent))          # backend/
 sys.path.insert(0, str(_here.parent.parent.parent))   # 仓库根(config.py)
 
-from subsystems.asr.volc_client import (
+from subsystems.asr_system.volc_client import (
     RECOMMENDED_CHUNK_BYTES,
     VolcASRSession,
     VolcASRSettings,

@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.conversation.request_intent import (  # noqa: E402
+from agent.conversation_system.request_intent import (  # noqa: E402
     Intent,
     classify,
     conflicting_fields,
@@ -168,7 +168,7 @@ def test_exhaustive_equivalence_with_the_old_boolean():
 # ── ChatRequest：解析 + 组合校验（端点塌缩第 1 项迁入后可直接单测）──────────
 
 from fastapi import HTTPException as _HTTPExc  # noqa: E402
-from agent.conversation.request_intent import parse_chat_request  # noqa: E402
+from agent.conversation_system.request_intent import parse_chat_request  # noqa: E402
 
 
 def _parse(body, header=None):
@@ -213,7 +213,7 @@ def test_validate_mutual_exclusions():
 
 
 def test_validate_image_cap():
-    from agent.conversation.message_normalize import _chat_multimodal_max_images
+    from agent.conversation_system.message_normalize import _chat_multimodal_max_images
     cap = _chat_multimodal_max_images()
     imgs = [{"type": "image_url", "image_url": {"url": f"u{i}"}} for i in range(cap + 1)]
     _expect_400({"message": imgs + [{"type": "text", "text": "看图"}]}, "图片数量超过上限")

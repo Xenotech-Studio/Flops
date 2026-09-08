@@ -12,7 +12,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.memory.steward import (  # noqa: E402
+from agent.memory_system.steward import (  # noqa: E402
     _MEMSTEW_OLD_APPEND_END as END,
     _MEMSTEW_OLD_REPLACE_ALL as ALL,
     _apply_exact_replace as edit,

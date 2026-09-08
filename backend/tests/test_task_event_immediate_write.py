@@ -20,11 +20,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from redis import Redis
 
 from infra import redis_clients
-from agent.conversation.store import (
+from agent.conversation_system.store import (
     push_pending_task_event,
     pending_task_events_key,
 )
-from agent.conversation.task_events import _drain_pending_task_events_into_messages
+from agent.conversation_system.task_events import _drain_pending_task_events_into_messages
 
 
 def _mk_redis():

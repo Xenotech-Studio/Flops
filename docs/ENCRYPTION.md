@@ -183,7 +183,7 @@ client 取响应（streaming 或后续 GET）:
 - 消息字段加解密：[backend/flops_agent/crypto/message_crypto.py](../backend/flops_agent/crypto/message_crypto.py)
 - SSE chunk wrapper：[backend/flops_agent/crypto/sse_crypto.py](../backend/flops_agent/crypto/sse_crypto.py)
 - contextvar 透传：[backend/flops_agent/crypto/crypto_context.py](../backend/flops_agent/crypto/crypto_context.py)
-- agent 记录加解密：[backend/agent/identity/crypto.py](../backend/agent/identity/crypto.py)
+- agent 记录加解密：[backend/agent/identity_system/crypto.py](../backend/agent/identity_system/crypto.py)
 
 ### 4.4 新建对话
 

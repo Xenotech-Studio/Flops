@@ -1,0 +1,134 @@
+"""内核 Memory 协议的 Flops 实现 —— 记忆 seam 正式接上内核。
+
+内核约定（flops_agent.entities.agent）：机制在内核（agent 有记忆、构建请求时被读、回合
+结束后经 ``Agent.schedule_remember`` 后台更新、失败不影响本轮）；策略在产品
+（存哪、用什么提示词蒸馏、要不要加密）。本模块就是策略侧：
+
+- ``remember(session)`` = 记忆管理员（memory_system.steward，分阶段蒸馏四层记忆），
+  一切输入从 session 自足推导（owner / meta.bound_agent_id / messages / 模型 /
+  last_run_id），与旧 RunLifecycleHooks 旁路同参等价；
+- ``recall(session)`` = 记忆段（MEMORY / MEMORY_RECENT，与运行时简报去重），供
+  ``FlopsRunner.build_system_prompt`` 组织进 system；
+- :class:`FlopsAgent` 覆写内核 ``Agent.persona``：人设（SOUL）按会话绑定 agent 从
+  **同一个记忆命名空间**动态读 —— Flops 没有静态 instructions。
+
+加密 agent：K_agent 在 contextvar 上，``schedule_remember`` 的 create_task 自动
+copy_context，steward 里照常可用（与旧路径一致）。
+"""
+from __future__ import annotations
+
+from typing_extensions import override
+import os
+import time
+import uuid
+from datetime import datetime
+from typing import Optional
+
+from infra import redis_clients
+from flops_agent.entities.agent import Agent
+from flops_agent.entities.query import Query
+from flops_agent.entities.session import Session
+from agent.llm_system.model_config import get_conversation_model
+from agent.memory_system.steward_tasks import (
+    _run_memory_steward_background_serialized,  # pyright: ignore[reportPrivateUsage]
+)
+from agent.conversation_system.message_normalize import (
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
+)
+
+from .flops_runner import _time_offset  # pyright: ignore[reportPrivateUsage]
+
+
+def _steward_enabled() -> bool:
+    return (os.getenv("FLOPS_MEMORY_STEWARD") or "1").strip().lower() not in (
+        "0", "false", "off", "no",
+    )
+
+
+class FlopsMemory:
+    async def recall(
+        self, session: Optional[Session], *, query: Optional[Query] = None,
+        agent_id: str = "", reference_text: str = "",
+    ) -> str:
+        """读 agent 记忆，返回注入 system 的记忆段。
+
+        字节与迁移前 prompts 侧 `get_agent_memory_system_section_text` 逐字相同 ——
+        产品扩展 kwarg：``agent_id`` 由调用点显式给（= session.meta.bound_agent_id
+        或 runner 的 bound_agent 兜底），``reference_text`` 是与运行时简报去重的参照
+        （每步变；内核 Memory 签名没有这个槽，所以 FlopsRunner 直调本 seam 传入）。
+        加密 agent 缺 K_agent 的降级 + 拒读防误写在 get_agent_memory_system_section_text
+        内部已处理（决策②：内核照产品）。
+        """
+        from agent.identity_system.storage import get_agent_memory_system_section_text
+        r = redis_clients.redis_client_user
+        if session is None:
+            return ""
+        baid = (agent_id or "").strip() or str((session.meta or {}).get("bound_agent_id") or "").strip()
+        if r is None or not baid:
+            return ""
+        return get_agent_memory_system_section_text(
+            r, session.owner_id, baid, extra_reference_text=reference_text,
+        )
+
+    async def remember(self, session: Session) -> None:
+        if not _steward_enabled():
+            return
+        r = redis_clients.redis_client_user
+        meta = session.meta or {}
+        agent_id = str(meta.get("bound_agent_id") or "").strip()
+        msgs = [
+            {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
+            for m in (session.messages or [])
+            if m.get("role") in ("user", "assistant")
+        ]
+        if r is None or not agent_id or not msgs:
+            return
+        uid = session.owner_id
+        cid = session.session_id
+        await _run_memory_steward_background_serialized(
+            r,
+            uid,
+            f"conversation:{uid}:{cid}",
+            str(getattr(session, "last_run_id", "") or ""),
+            agent_id,
+            msgs,
+            get_conversation_model(uid, meta) or "",
+            uuid.uuid4().hex[:8],
+            time.time(),
+            datetime.now().date().isoformat(),
+            _time_offset,
+            cid,
+        )
+
+
+class FlopsAgent(Agent):
+    """Flops 的身份。进程级一个实例（server.py 装配时挂 ``runtime.agent``）。
+
+    人设不是静态 instructions：SOUL 与 MEMORY 同存 `agent:{uid}:{aid}` 命名空间，按会话
+    绑定的 agent 每步动态读（:meth:`persona`）；记忆经 :class:`FlopsMemory`；组织进 system
+    由 ``FlopsRunner.build_system_prompt`` 负责。绑定 agent 的身份两者都从 session.meta
+    自取（挂 ``session.agent`` 是下一步）。"""
+
+    @override
+    async def persona(
+        self, session: Optional[Session], *, query: Optional[Query] = None,
+        agent_id: str = "",
+    ) -> str:
+        """人设段 = 【用户 SOUL】+ 身份衔接。字节与迁移前
+        `build_chat_system_prompt_content` 的前两段逐字相同（golden system 锁）。
+        ``agent_id`` 产品扩展 kwarg，语义同 :meth:`FlopsMemory.recall`。"""
+        from agent.identity_system.storage import ensure_agent_soul_file_exists, get_soul_text_for_agent
+        from agent.llm_system.prompts import (
+            _SOUL_DEFER_IDENTITY_LEAD,  # pyright: ignore[reportPrivateUsage]
+            format_user_soul_system_section,
+        )
+        if session is None:
+            return ""
+        r = redis_clients.redis_client_user
+        baid = (agent_id or "").strip() or str((session.meta or {}).get("bound_agent_id") or "").strip()
+        ensure_agent_soul_file_exists(r, session.owner_id, baid)
+        soul = get_soul_text_for_agent(r, session.owner_id, baid)
+        return format_user_soul_system_section(soul) + _SOUL_DEFER_IDENTITY_LEAD
+
+
+__all__ = ["FlopsAgent", "FlopsMemory"]

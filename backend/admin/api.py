@@ -29,11 +29,11 @@ if TYPE_CHECKING:
     from common.redis_types import SyncRedisLike
 
 # 真实模块（抽取时这些 import 指向的路径是臆造的，从未存在；下面是查实后的真实位置）
-from agent.llm import official_subscription as _official_subscription
-from agent.conversation.compress import context_compress_enabled
-from agent.llm.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
-from agent.llm.auxiliary_model import temperature_kwargs as _temperature_kwargs
-from agent.llm.wire_prep import materialize_image_urls_as_base64_for_model
+from agent.llm_system import official_subscription as _official_subscription
+from agent.conversation_system.compress import context_compress_enabled
+from agent.llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
+from agent.llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
+from agent.llm_system.wire_prep import materialize_image_urls_as_base64_for_model
 from user_system import self_userinfo_keys_mask
 
 # 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
@@ -52,8 +52,8 @@ def get_current_user_id(
     return _current_user_id_impl(
         authorization=authorization, estore_access_token=estore_access_token
     )
-from agent.conversation.data import hybrid_store
-from agent.conversation.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
+from agent.conversation_system.data import hybrid_store
+from agent.conversation_system.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
 import litellm
 
 router = APIRouter()
@@ -1033,12 +1033,12 @@ async def admin_list_model_runtime_params(user_id: str = Depends(get_current_use
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    from agent.llm import model_runtime_params as mrp
+    from agent.llm_system import model_runtime_params as mrp
 
     params = mrp.list_model_runtime_params()
     # 在线 flops 模型 + 各自的「节点上报窗口」与「生效窗口」，让运维看得见改之前/之后的差别
-    from agent.conversation.compress import model_max_input_tokens_for
-    from agent.llm.model_config import node_reported_context_window
+    from agent.conversation_system.compress import model_max_input_tokens_for
+    from agent.llm_system.model_config import node_reported_context_window
 
     rows: List[Dict[str, Any]] = []
     for mid in resource_node_hub.get_flops_model_union():
@@ -1089,8 +1089,8 @@ async def admin_set_model_runtime_params(
     model_id = str(b.get("model_id") or b.get("market_id") or "").strip()
     if not model_id:
         raise HTTPException(status_code=400, detail="model_id is required")
-    from agent.llm import model_runtime_params as mrp
-    from agent.llm.model_identity import market_id_of
+    from agent.llm_system import model_runtime_params as mrp
+    from agent.llm_system.model_identity import market_id_of
 
     saved = mrp.set_model_runtime_params(
         model_id,
@@ -1098,7 +1098,7 @@ async def admin_set_model_runtime_params(
         temperature=b.get("temperature"),
         think_default=b.get("think_default"),
     )
-    from agent.conversation.compress import model_max_input_tokens_for
+    from agent.conversation_system.compress import model_max_input_tokens_for
 
     return {
         "ok": True,
@@ -1120,10 +1120,10 @@ async def admin_clawhub_hot_cache_status(
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    import agent.skills.clawhub.hot_cache
+    import agent.skill_system.clawhub.hot_cache
 
     site = (clawhub_site or "").strip() or None
-    return agent.skills.clawhub.hot_cache.admin_status_payload(redis_client_user, site=site)
+    return agent.skill_system.clawhub.hot_cache.admin_status_payload(redis_client_user, site=site)
 
 
 @router.get("/api/admin/clawhub-skill-detail-cache")
@@ -1138,7 +1138,7 @@ async def admin_clawhub_skill_detail_cache_status(
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    import agent.skills.clawhub.skill_detail_cache as sdc
+    import agent.skill_system.clawhub.skill_detail_cache as sdc
 
     site = (clawhub_site or "").strip() or None
     return sdc.admin_summary_payload(redis_client_user, site=site)
@@ -1168,10 +1168,10 @@ async def admin_clawhub_skill_detail_cache_refresh(
     include_versions = bool(b.get("include_versions"))
     versions_limit = _skill_registry_tool_limit(b.get("versions_limit"), 25, 200)
 
-    import agent.skills.registry
+    import agent.skill_system.registry
 
     async def _one(iv: bool, vl: int) -> Dict[str, Any]:
-        return await agent.skills.registry.registry_get_skill_detail(
+        return await agent.skill_system.registry.registry_get_skill_detail(
             registry="clawhub",
             skill_slug=slug_raw,
             include_versions=iv,
@@ -1209,15 +1209,15 @@ async def admin_clawhub_hot_cache_refresh(
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    import agent.skills.clawhub.hot_cache as chc
+    import agent.skill_system.clawhub.hot_cache as chc
 
     site = ""
     if isinstance(body, dict):
         site = str(body.get("clawhub_site") or body.get("site") or "").strip()
-    import agent.skills.clawhub.client
+    import agent.skill_system.clawhub.client
     r = await chc.try_start_background_crawl(
         redis_client_user,
-        site=site or agent.skills.clawhub.client.DEFAULT_CLAWHUB_SITE,
+        site=site or agent.skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE,
         trigger="manual",
     )
     if not r.get("started"):
@@ -1953,7 +1953,7 @@ async def _admin_vision_test_run_impl(
     else:
         thinking_kw_preview = thinking_kwargs_for_model(model_logical)
 
-    # 主对话与能力测试共用同一份 proxy 分配规则（详见 agent.llm.proxy_config）。
+    # 主对话与能力测试共用同一份 proxy 分配规则（详见 agent.llm_system.proxy_config）。
     # thinking_adaptive 走双题模式（易题 + 难题）——两次 API call 并行发起，各自有独立 run_id。
     # 此外，对于"显式支持 adaptive 参数"的模型，再附加一次 medium effort 难题调用作为参考——
     # 不参与 pass/fail 判定，仅供详情对比（看模型在显式中等强度下思考多少字、耗时多少）。

@@ -74,8 +74,8 @@ def _ctx(**fields):
 
 
 # ── 已迁入 FlopsRunner 的钩子体：直接测真模块（可 import，无需 AST 抽取）────
-import agent.conversation.flops_runner as _frmod  # noqa: E402
-from agent.conversation.flops_runner import FlopsRunner  # noqa: E402
+import agent.conversation_system.flops_runner as _frmod  # noqa: E402
+from agent.conversation_system.flops_runner import FlopsRunner  # noqa: E402
 
 
 def _mk_runner():

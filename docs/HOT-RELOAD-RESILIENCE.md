@@ -91,7 +91,7 @@ SQLite `~/.flops-desktop/executor_outbox.db`，单表 `outbox(task_id PK, payloa
 留着；收到 `tool_result_ack` 即 `outbox.ack`；每次重连 `auth_ok` 后先按 `created_at` 回放全部 pending，再接新
 `run_tool`；`prune_old(24h)` 清死信。结果因此永远不丢。
 
-### C. 服务端步内续派（[flops_runner.py](../backend/agent/conversation/flops_runner.py) `_plan_step_bridges`）
+### C. 服务端步内续派（[flops_runner.py](../backend/agent/conversation_system/flops_runner.py) `_plan_step_bridges`）
 
 派发 tool_calls 前先把带 `assistant.tool_calls` 的 messages 落库，并写 `pending_tool_calls:{run_id}` Redis hash
 （`tool_call_id → {tool_name, device_id, dispatched_at, task_id}`，`task_id` 在 `execute_tool` 生成后 merge 进去；

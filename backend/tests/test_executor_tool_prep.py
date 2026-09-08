@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tools.executor_tool_prep import (  # noqa: E402
+from agent.tool_system.executor_tool_prep import (  # noqa: E402
     filter_overlay_packages as filter_pkgs,
     invoke_skill_inner_args as inner_args,
     invoke_skill_success_payload as success_payload,

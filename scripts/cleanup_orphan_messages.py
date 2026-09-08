@@ -30,7 +30,7 @@ if _BACKEND not in sys.path:
 
 import redis  # noqa: E402
 
-from agent.conversation.store import (  # noqa: E402
+from agent.conversation_system.store import (  # noqa: E402
     list_all_message_ids_including_orphans,
     list_conversation_root_keys,
     message_data_key,

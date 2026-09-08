@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tools.executor_reconcile import (  # noqa: E402
+from agent.tool_system.executor_reconcile import (  # noqa: E402
     EXECUTOR_PENDING_DEATH_GRACE_SECONDS as GRACE,
     dead_tasks_from_snapshot as dead,
     parse_snapshot_task_ids as parse,

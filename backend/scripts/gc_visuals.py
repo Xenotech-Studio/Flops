@@ -57,7 +57,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent.tools.general import data as visual_data  # noqa: E402
+from agent.tool_system.general import data as visual_data  # noqa: E402
 
 
 def _fmt_ts(ts: float) -> str:

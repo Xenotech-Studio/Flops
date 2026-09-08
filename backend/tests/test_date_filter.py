@@ -12,8 +12,8 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from redis import Redis
-from agent.tools.flowtask.tools import filter_tasks_by_date, parse_datetime
-from agent.tools.flowtask.client import get_tasks_from_flowtask
+from agent.tool_system.flowtask.tools import filter_tasks_by_date, parse_datetime
+from agent.tool_system.flowtask.client import get_tasks_from_flowtask
 
 # 配置
 TEST_USER_ID = "steven"

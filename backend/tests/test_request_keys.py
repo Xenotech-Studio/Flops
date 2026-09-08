@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.conversation.request_keys import (  # noqa: E402
+from agent.conversation_system.request_keys import (  # noqa: E402
     KEY_LENGTH,
     CryptoStateUnknown,
     KeyUnwrapError,

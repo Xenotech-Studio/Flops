@@ -11,14 +11,14 @@
 
 | 事实 | 出处 | 对设计的影响 |
 |---|---|---|
-| 每步 LLM meta 已成型：model / prompt_tokens / completion_tokens / **cached_tokens** / **cache_hit_rate** / **time_to_first_token_ms** / thinking_time_ms / text_generation_ms / finish_reason / duration_ms / **step(1-based)** | `backend/agent/usage/metering.py:189` `build_llm_call_meta()` | 我们要的原始量**已全部现成**，不必新采集。TTFT 与 cache 命中都在 meta 里。 |
+| 每步 LLM meta 已成型：model / prompt_tokens / completion_tokens / **cached_tokens** / **cache_hit_rate** / **time_to_first_token_ms** / thinking_time_ms / text_generation_ms / finish_reason / duration_ms / **step(1-based)** | `backend/agent/usage_system/metering.py:189` `build_llm_call_meta()` | 我们要的原始量**已全部现成**，不必新采集。TTFT 与 cache 命中都在 meta 里。 |
 | meta 挂到 assistant 消息 `metadata.llm` | `flops_runner.py:1193` `_assistant_with_reasoning()` / `run_finalize.py:92` | 每步观测天然落库、可回溯。 |
 | run 结束点，run 内**全部**步骤的 meta 仍在作用域 | `flops_runner.py:1625` `_finish_run()`（由 `on_loop_end()@3179` 调用） | **生产者（入队）唯一最佳挂点**：这里能一次拿到整 run 的 N 步 meta + `usage_session.to_dict()`。 |
-| `metadata.llm` 在加密对话里也是**明文**（SQLite `messages.metadata_json`，不加密；加密的只有 content/tool_calls/reasoning） | `backend/agent/conversation/data/message.py` / `message_crypto.py` | **全量重算无需 K_conv、无需解密**，纯 `SELECT metadata_json ...` 扫描即可。这是全量重算可行的前提。 |
-| 消息有 `run_id`、`msg_index`、`created_at`(float epoch，已建索引 `idx_msg_created`) | `backend/agent/conversation/data/message.py` / `hybrid_store.py` | 重算能按 run 分组、按时间切割、按序识别“首步 vs 非首步”。 |
+| `metadata.llm` 在加密对话里也是**明文**（SQLite `messages.metadata_json`，不加密；加密的只有 content/tool_calls/reasoning） | `backend/agent/conversation_system/data/message.py` / `message_crypto.py` | **全量重算无需 K_conv、无需解密**，纯 `SELECT metadata_json ...` 扫描即可。这是全量重算可行的前提。 |
+| 消息有 `run_id`、`msg_index`、`created_at`(float epoch，已建索引 `idx_msg_created`) | `backend/agent/conversation_system/data/message.py` / `hybrid_store.py` | 重算能按 run 分组、按时间切割、按序识别“首步 vs 非首步”。 |
 | 服务器**单进程**：`uvicorn server:app --reload`，无 `--workers` | `start.sh:8` | 用户设想的“内存队列 + 独立线程”**成立**，无多进程写竞争。 |
 | SQLite 连接**按线程隔离**：`threading.local()` + `check_same_thread=False` + autocommit，另有 `transaction` 助手 | `backend/infra/sqlite.py:26,42,55` | worker 线程调用 `get_conn()` 自动拿到**自己的**连接；原子换表用 `transaction`。零跨线程连接隐患。 |
-| 现成的独立后台消费者范式 | `backend/subsystems/tts/audio_broker.py:336/345`（asyncio.Queue+worker）、`backend/flops_agent/seams/inbox.py`（producer/consumer） | worker 线程主循环可照抄这套“取一个→处理→异常不外溢”骨架。 |
+| 现成的独立后台消费者范式 | `backend/subsystems/tts_system/audio_broker.py:336/345`（asyncio.Queue+worker）、`backend/flops_agent/seams/inbox.py`（producer/consumer） | worker 线程主循环可照抄这套“取一个→处理→异常不外溢”骨架。 |
 | Admin 路由 late-bound 注入 + 鉴权转发桩；改前必跑校验 | `backend/admin/api.py`（`register_admin_routes()`）、`scripts/check_admin_deps.py`、注入点 `server.py:15174` | 新增 `GET/POST /api/admin/llm_stats*` 按此范式，`ADMIN_USER_IDS` 校验。 |
 | 前端 Admin 页 + 现成 echarts 图表组件 | `FlopsWeb/src/pages/Admin.jsx`（tab 体系 3294-3392 / loaderByTab 1637）、`FlopsWeb/src/flowdoc-editor-core/flowbase/ChartRenderer.jsx`（echarts bar/line/pie） | 新 tab + 折线图直接复用；记得 changelog + `yarn build`。 |
 
@@ -196,13 +196,13 @@ Observation = { dims: dict, value: number }
 
 | 用途 | 位置 | 说明 |
 |---|---|---|
-| 每步 meta 生成 | `backend/agent/usage/metering.py:189` `build_llm_call_meta()` | 原始量来源，无需改 |
+| 每步 meta 生成 | `backend/agent/usage_system/metering.py:189` `build_llm_call_meta()` | 原始量来源，无需改 |
 | meta 落消息 | `flops_runner.py:1193` `_assistant_with_reasoning()` / `run_finalize.py:92` | 观测天然入库 |
 | **生产者挂点** | `flops_runner.py:1625` `_finish_run()`（`on_loop_end()@3179` 后亦可） | 组装 RunStatsEvent 并 `put_nowait` |
 | run 内步序/首步判定 | `messages[*].run_id` + `msg_index`；步计数 `runner.py:92 self.step` | 首步=该 run_id 首条 assistant |
 | cooldown 取数 | `flops_runner.py:2067`(start ts) / `:1577`(updated_at 覆盖前读) | §5 |
 | 逐 run 用量快照（可参考/旁挂） | `flops_runner.py:1749` `usage_session.to_dict()`，`usage_runs` append | 已有 run 级聚合，可复用其时机 |
-| 独立 worker 范式 | `backend/subsystems/tts/audio_broker.py:336/345`；`seams/inbox.py` | 抄消费循环骨架 |
+| 独立 worker 范式 | `backend/subsystems/tts_system/audio_broker.py:336/345`；`seams/inbox.py` | 抄消费循环骨架 |
 | SQLite 连接/事务 | `backend/infra/sqlite.py:42/55` `get_conn`/`transaction` | worker 线程自动独立连接；原子换表 |
 | 全量重算数据源 | `messages.metadata_json`（明文）、`idx_msg_created`、`hybrid_store.get_conv_messages`/直接 SQL | 无需解密 |
 | Admin 路由注入 | `backend/admin/api.py` `register_admin_routes()`；注入点 `server.py:15174`；`scripts/check_admin_deps.py` | 新端点按此，提交前跑校验 |
@@ -211,7 +211,7 @@ Observation = { dims: dict, value: number }
 | 前端图表 | `FlopsWeb/src/flowdoc-editor-core/flowbase/ChartRenderer.jsx`（echarts） | 折线/柱状复用 |
 | 前端发版 | `FlopsWeb/changelog.json` + `yarn build`（nvm v20） | 别忘 |
 
-**新增文件（建议）**：`backend/agent/usage/perf_stats/`（`accumulators.py` 幺半群、`registry.py` MetricSpec+首批指标、`worker.py` 线程+队列+控制消息、`store.py` SQLite 读写+换表、`recompute.py` 全量扫描）。与 metering 解耦、便于按需加指标。
+**新增文件（建议）**：`backend/agent/usage_system/perf_stats/`（`accumulators.py` 幺半群、`registry.py` MetricSpec+首批指标、`worker.py` 线程+队列+控制消息、`store.py` SQLite 读写+换表、`recompute.py` 全量扫描）。与 metering 解耦、便于按需加指标。
 
 ---
 

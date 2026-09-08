@@ -18,7 +18,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.llm.wire_prep import (  # noqa: E402
+from agent.llm_system.wire_prep import (  # noqa: E402
     convert_nonfirst_system_to_user_for_local_models as _convert,
 )
 

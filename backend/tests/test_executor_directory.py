@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tools.executor_directory import (  # noqa: E402
+from agent.tool_system.executor_directory import (  # noqa: E402
     device_display_name as display,
     device_key,
     devices_set_key,

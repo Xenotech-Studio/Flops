@@ -24,7 +24,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.conversation.interrupt_helpers import (  # noqa: E402
+from agent.conversation_system.interrupt_helpers import (  # noqa: E402
     conv_access_req_key,
     conv_titles_req_key,
 )

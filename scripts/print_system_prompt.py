@@ -72,7 +72,7 @@ MOCK_OPENED_PACKAGES = [
 
 import redis
 
-from agent.identity.storage import (
+from agent.identity_system.storage import (
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
     get_agent_profile,
@@ -81,16 +81,16 @@ from agent.identity.storage import (
     is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
 )
-from agent.llm.prompts import (
+from agent.llm_system.prompts import (
     DEFAULT_SOUL_SEED_FOR_NEW_USER,
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
 )
-from agent.conversation.compress import build_llm_messages_with_context_projection
-from agent.conversation.store import conversation_meta_key, load_merged_conversation
-from agent.tools.navigation import set_redis_client
-from agent.tools.registry import (
+from agent.conversation_system.compress import build_llm_messages_with_context_projection
+from agent.conversation_system.store import conversation_meta_key, load_merged_conversation
+from agent.tool_system.navigation import set_redis_client
+from agent.tool_system.registry import (
     get_available_domains,
     get_tool_catalog_json,
     get_opened_package_prompts,
@@ -333,7 +333,7 @@ def _peek_raw_agent_record(
     if not r or not user_id or not agent_id:
         return None
     try:
-        from agent.identity.storage import _agent_record_key
+        from agent.identity_system.storage import _agent_record_key
 
         raw = r.get(_agent_record_key(user_id, agent_id))
     except Exception:

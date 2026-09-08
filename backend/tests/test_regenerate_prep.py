@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from fastapi import HTTPException  # noqa: E402
 
-from agent.conversation import regenerate_prep as R  # noqa: E402
+from agent.conversation_system import regenerate_prep as R  # noqa: E402
 
 
 def U(text, meta=False):
@@ -125,7 +125,7 @@ def test_flops_session_user_turn_excludes_injection():
     尾部被折叠的 injection 消息会被内核当成「会丢的用户消息」→ 凭空弹「丢 0 条」确认。"""
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-    from agent.conversation.flops_session import FlopsSession
+    from agent.conversation_system.flops_session import FlopsSession
     from flops_agent.entities.session import TruncationNeedsConsent
 
     def M(role, txt, **kw):

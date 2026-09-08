@@ -12,7 +12,7 @@ from pathlib import Path
 # backend/ 进 sys.path（与 test_tools.py 同款约定）
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from agent.tools.flowdoc.tools import (  # noqa: E402
+from agent.tool_system.flowdoc.tools import (  # noqa: E402
     _halve_even_backslash_runs,
     _resolve_old_string_in_document,
 )
