@@ -3,10 +3,13 @@
 
 层（见 docs/BACKEND-LAYOUT.md）：
   0  flops_agent            内核
-  1  common  infra          纯函数 / 进程级资源
+  1  infra                  进程级资源与其类型协议
   2  subsystems/*           独立子系统
   3  agent/*                对内核的覆写与扩展
-  4  server.py  admin/      装配与跨域端点
+  4  server.py（及自报第 4 层的包）  装配与跨域端点
+
+层号默认按目录；一个包可以在 ``__init__.py`` 里写 ``LAYER = N`` 自报（如 subsystems/admin_system：
+不是 agent 的一部分所以是 subsystem，但要看 agent 层的一切所以自报第 4 层）。
 
 硬规则（报错，pre-commit 与 CI 拦截）：
   * 高层可以 import 低层与同层；低层 import 高层 → 违规。
@@ -30,15 +33,13 @@ B = ROOT / "backend"
 
 LAYER_OF_ROOT = {
     "flops_agent": 0,
-    "common": 1,
     "infra": 1,
     "subsystems": 2,
     "agent": 3,
-    "admin": 4,
     "server": 4,
 }
 DEAD_NAMES = {
-    "app_state", "routers", "database", "helpers",
+    "app_state", "routers", "database", "helpers", "common",
     "conversation_system", "llm_system", "memory_system", "agentf_system", "skill_system",
     "usage_system", "asr_system", "tts_system", "releasing_system", "resource_node_system",
     "auth_verify", "video_preview", "flops_wechat_terminal", "data_crypto", "devtools",
@@ -46,13 +47,47 @@ DEAD_NAMES = {
 SKIP_DIRS = ("subsystems/user_system", "infra/flow_upload", "tests", "scripts", "__pycache__", "flops_agent/docs", "secrets", "logs")
 
 
+_DECLARED: dict[str, int] = {}
+
+
+def declared_layer(pkg_rel: str) -> int | None:
+    """包 __init__.py 里的 ``LAYER = N``（只认字面整数）。"""
+    if pkg_rel in _DECLARED:
+        return _DECLARED[pkg_rel]
+    init = ROOT / pkg_rel / "__init__.py"
+    val: int | None = None
+    if init.exists():
+        for node in ast.parse(init.read_text(encoding="utf-8")).body:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "LAYER"
+                    and isinstance(node.value, ast.Constant) and isinstance(node.value.value, int)):
+                val = node.value.value
+    _DECLARED[pkg_rel] = val
+    return val
+
+
 def layer_of_file(rel: str) -> int | None:
     if rel == "server.py":
         return 4
     if not rel.startswith("backend/"):
         return None
-    root = rel.split("/")[1]
+    parts = rel.split("/")
+    root = parts[1]
+    if root in ("subsystems", "agent") and len(parts) > 3:
+        declared = declared_layer(f"backend/{root}/{parts[2]}")
+        if declared is not None:
+            return declared
     return LAYER_OF_ROOT.get(root.removesuffix(".py"))
+
+
+def layer_of_module(mod: str) -> int | None:
+    parts = mod.split(".")
+    root = parts[0]
+    if root in ("subsystems", "agent") and len(parts) >= 2:
+        declared = declared_layer(f"backend/{root}/{parts[1]}")
+        if declared is not None:
+            return declared
+    return LAYER_OF_ROOT.get(root)
 
 
 def package_of(rel: str) -> str | None:
@@ -95,7 +130,7 @@ def main() -> int:
             if root in DEAD_NAMES:
                 hard.append(f"{rel}:{lineno} → import 了已不存在的 `{mod}`")
                 continue
-            target_layer = LAYER_OF_ROOT.get(root)
+            target_layer = layer_of_module(mod)
             if target_layer is None:
                 continue
             if target_layer > my_layer:
@@ -106,8 +141,8 @@ def main() -> int:
                 target_pkg = f"{parts[0]}.{parts[1]}"
                 if target_pkg != my_pkg and not (my_layer == 4 and parts[2] == "api"):
                     deep.append(f"{rel}:{lineno} → 深 import `{mod}`（应走 {target_pkg} 公开面）")
-            if root == "infra" and my_layer >= 2 and not mod.startswith("infra.flow_upload"):
-                # infra.flow_upload 是上传库（子模块），不是进程资源句柄，不计入
+            if root == "infra" and my_layer >= 2 and not mod.startswith(("infra.flow_upload", "infra.redis_types", "infra.paths")):
+                # flow_upload 是上传库（子模块）、redis_types 只是类型协议、paths 只是路径常量，都不是进程资源句柄，不计入
                 fname = p.name
                 if fname != "data.py" and "/data/" not in rel:
                     infra_misuse.append(f"{rel}:{lineno} → 非 data 层碰 infra（`{mod}`）")

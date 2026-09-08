@@ -25,7 +25,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, cast
 
-from common.redis_types import SyncRedisLike
+from infra.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 

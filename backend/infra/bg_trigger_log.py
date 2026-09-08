@@ -9,7 +9,8 @@ stdout/终端、排查不便；单独落 logs/bg_trigger.log，决策每步都�
 from __future__ import annotations
 
 import logging
-import os
+
+from .paths import logs_dir
 
 
 def make_bg_trigger_logger() -> "logging.Logger":
@@ -18,8 +19,7 @@ def make_bg_trigger_logger() -> "logging.Logger":
     lg.propagate = False
     if not lg.handlers:
         try:
-            os.makedirs("logs", exist_ok=True)
-            h = logging.FileHandler(os.path.join("logs", "bg_trigger.log"), encoding="utf-8")
+            h = logging.FileHandler(str(logs_dir() / "bg_trigger.log"), encoding="utf-8")
             h.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
             lg.addHandler(h)
         except Exception:

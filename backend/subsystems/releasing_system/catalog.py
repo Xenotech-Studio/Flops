@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 from fastapi import Depends, FastAPI, HTTPException, Request
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 CORE_RELEASE_META_PREFIX = "core_release_meta:"
 CORE_RELEASE_META_VERSIONS_SET = "core_release_meta_versions"

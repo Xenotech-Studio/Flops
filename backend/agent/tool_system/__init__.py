@@ -18,6 +18,7 @@ import asyncio  # pyright: ignore[reportUnusedImport]
 import json  # pyright: ignore[reportUnusedImport]
 import logging
 import os
+from infra.paths import logs_dir
 import re  # pyright: ignore[reportUnusedImport]
 from typing import Any, Dict, cast
 
@@ -346,7 +347,7 @@ logger = logging.getLogger(__name__)
 _gettime_probe_logger = logging.getLogger("flops.gettime_probe")
 try:
     if not _gettime_probe_logger.handlers:
-        _gp_h = logging.FileHandler(os.path.join("logs", "gettime_probe.log"), encoding="utf-8")
+        _gp_h = logging.FileHandler(str(logs_dir() / "gettime_probe.log"), encoding="utf-8")
         _gp_h.setFormatter(logging.Formatter("%(asctime)s pid=%(process)d %(message)s", datefmt="%H:%M:%S"))
         _gettime_probe_logger.addHandler(_gp_h)
         _gettime_probe_logger.setLevel(logging.INFO)
@@ -367,7 +368,7 @@ try:
     import faulthandler as _faulthandler
     import signal as _signal_for_dump
 
-    _STALL_DUMP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "logs", "stall_traceback.log")
+    _STALL_DUMP_PATH = str(logs_dir() / "stall_traceback.log")
     try:
         os.makedirs(os.path.dirname(_STALL_DUMP_PATH), exist_ok=True)
         # 进程生命周期内常开的追加句柄；faulthandler 每次收到信号往这里写一份全线程栈

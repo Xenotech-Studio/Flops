@@ -20,7 +20,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 from subsystems.releasing_system.desktop import require_admin
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 RN_CLI_COS_FOLDER = "flops-resource-node-cli"
 # 与 FlopsResourceNode 上传脚本中 frn-headless-{platform}-{arch}.tar.gz 命名对齐

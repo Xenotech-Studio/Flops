@@ -15,6 +15,7 @@
 所用 steward 主流程模型与当前会话主模型一致（传入的 main_model_id / 用户所选模型）。
 """
 from __future__ import annotations
+from infra.paths import LOGS_DIR
 
 import json
 import logging
@@ -92,8 +93,7 @@ def memstew_log_file_path(user_id: str, conversation_id: str) -> Path:
     """
     记忆 steward 专用日志路径（与主会话 logs/llm_logs/<uid>/<cid>.log 同目录，文件名 <cid>_memstew.log）。
     """
-    # 此文件位于 backend/memory_system/，上溯 3 层到仓库根，再进入 logs/llm_logs/（与主会话日志同目录）
-    base = Path(__file__).resolve().parents[2] / "logs" / "llm_logs"
+    base = LOGS_DIR / "llm_logs"   # 与主会话日志同目录
     u = _sanitize_log_path(user_id)
     c = _sanitize_log_path(conversation_id or "unknown")
     return base / u / f"{c}_memstew.log"

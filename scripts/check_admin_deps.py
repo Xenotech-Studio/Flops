@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ADMIN = ROOT / "backend" / "admin" / "api.py"
+ADMIN = ROOT / "backend" / "subsystems" / "admin_system" / "api.py"
 SERVER = ROOT / "server.py"
 
 BUILTIN = set(dir(builtins)) | {"__file__", "__name__", "__doc__"}

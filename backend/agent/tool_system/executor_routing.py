@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 from agent.tool_system.tool_defs import LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 # ── late-bound server dep（由 server.py 启动时注入）──
 redis_client_user: "Optional[SyncRedisLike]" = None

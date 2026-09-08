@@ -24,7 +24,7 @@ from agent.tool_system.executor_routing import (
 )
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 # ── late-bound server dep（由 server.py 启动时注入）──
 # 只剩 redis 客户端一个；执行端相关依赖已全部经 executor_routing 直接 import。

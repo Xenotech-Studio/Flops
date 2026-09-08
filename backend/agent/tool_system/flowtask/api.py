@@ -79,7 +79,7 @@ from agent.conversation_system.store import (
 )
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 router = APIRouter()
 

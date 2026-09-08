@@ -19,7 +19,7 @@
 | 服务器**单进程**：`uvicorn server:app --reload`，无 `--workers` | `start.sh:8` | 用户设想的“内存队列 + 独立线程”**成立**，无多进程写竞争。 |
 | SQLite 连接**按线程隔离**：`threading.local()` + `check_same_thread=False` + autocommit，另有 `transaction` 助手 | `backend/infra/sqlite.py:26,42,55` | worker 线程调用 `get_conn()` 自动拿到**自己的**连接；原子换表用 `transaction`。零跨线程连接隐患。 |
 | 现成的独立后台消费者范式 | `backend/subsystems/tts_system/audio_broker.py:336/345`（asyncio.Queue+worker）、`backend/flops_agent/seams/inbox.py`（producer/consumer） | worker 线程主循环可照抄这套“取一个→处理→异常不外溢”骨架。 |
-| Admin 路由 late-bound 注入 + 鉴权转发桩；改前必跑校验 | `backend/admin/api.py`（`register_admin_routes()`）、`scripts/check_admin_deps.py`、注入点 `server.py:15174` | 新增 `GET/POST /api/admin/llm_stats*` 按此范式，`ADMIN_USER_IDS` 校验。 |
+| Admin 路由 late-bound 注入 + 鉴权转发桩；改前必跑校验 | `backend/subsystems/admin_system/api.py`（`register_admin_routes()`）、`scripts/check_admin_deps.py`、注入点 `server.py:15174` | 新增 `GET/POST /api/admin/llm_stats*` 按此范式，`ADMIN_USER_IDS` 校验。 |
 | 前端 Admin 页 + 现成 echarts 图表组件 | `FlopsWeb/src/pages/Admin.jsx`（tab 体系 3294-3392 / loaderByTab 1637）、`FlopsWeb/src/flowdoc-editor-core/flowbase/ChartRenderer.jsx`（echarts bar/line/pie） | 新 tab + 折线图直接复用；记得 changelog + `yarn build`。 |
 
 ---
@@ -205,7 +205,7 @@ Observation = { dims: dict, value: number }
 | 独立 worker 范式 | `backend/subsystems/tts_system/audio_broker.py:336/345`；`seams/inbox.py` | 抄消费循环骨架 |
 | SQLite 连接/事务 | `backend/infra/sqlite.py:42/55` `get_conn`/`transaction` | worker 线程自动独立连接；原子换表 |
 | 全量重算数据源 | `messages.metadata_json`（明文）、`idx_msg_created`、`hybrid_store.get_conv_messages`/直接 SQL | 无需解密 |
-| Admin 路由注入 | `backend/admin/api.py` `register_admin_routes()`；注入点 `server.py:15174`；`scripts/check_admin_deps.py` | 新端点按此，提交前跑校验 |
+| Admin 路由注入 | `backend/subsystems/admin_system/api.py` `register_admin_routes()`；注入点 `server.py:15174`；`scripts/check_admin_deps.py` | 新端点按此，提交前跑校验 |
 | Admin 鉴权 | `admin.py` `get_current_user_id` 转发 + `ADMIN_USER_IDS` 校验 | 照抄现有端点 |
 | 前端 Admin tab/加载 | `FlopsWeb/src/pages/Admin.jsx:3294`(tab)/`1637`(loaderByTab) | 加 “LLM 性能统计” tab |
 | 前端图表 | `FlopsWeb/src/flowdoc-editor-core/flowbase/ChartRenderer.jsx`（echarts） | 折线/柱状复用 |

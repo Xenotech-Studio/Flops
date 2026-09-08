@@ -6,6 +6,7 @@ build_request 迁移搬家。
 force=True），因为那里的 messages 对加密对话已是明文，站点级全量落盘 = 明文上盘。
 """
 from __future__ import annotations
+from infra.paths import LOGS_DIR
 
 import json
 import re
@@ -32,9 +33,7 @@ except ImportError:
 
 
 def _llm_logs_dir() -> Path:
-    # 固定落在仓库根目录下的 logs/llm_logs_raw/（本文件在 backend/llm_system/ 下，
-    # parents[1]=backend、parents[2]=仓库根 —— 与原 server.py 同级 logs/ 保持一致）
-    return Path(__file__).resolve().parents[2] / "logs" / "llm_logs_raw"
+    return LOGS_DIR / "llm_logs_raw"
 
 
 def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:

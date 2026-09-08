@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 from agent.usage_system.metering import merge_usage_stats
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 USAGE_KEY_PREFIX = "flops_usage_v1"
 

@@ -49,7 +49,7 @@ from subsystems.push_system.apns import (
 from subsystems.presence_system import api as beacon
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 

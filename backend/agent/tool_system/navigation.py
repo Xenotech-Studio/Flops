@@ -8,7 +8,7 @@ from agent.conversation_system.store import patch_conversation_root_meta
 from agent.tool_system.output_truncate import truncate_tool_output
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 # 需要从 server.py 导入 redis_client_user，这里先定义，实际使用时从外部传入
 redis_client_user: "Optional[SyncRedisLike]" = None

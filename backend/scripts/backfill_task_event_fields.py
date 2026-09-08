@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import redis
 
-from common.redis_types import SyncRedisLike
+from infra.redis_types import SyncRedisLike
 from infra.sqlite import get_conn
 from agent.conversation_system.data import message as message_data  # 触发 init_schema（确保 ALTER ADD COLUMN 已跑）
 

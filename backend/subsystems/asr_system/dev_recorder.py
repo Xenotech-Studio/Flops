@@ -12,21 +12,21 @@ FlopsMobile DevTestScreen 的录音机功能，方便调试时把 PCM/转录文�
 仅作开发工具，正式产品流程不要依赖。
 """
 from __future__ import annotations
+from infra.paths import DATA_DIR
 
 import base64
 import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 router = APIRouter()
 
-# DB 文件落在 backend/dev_recordings.db —— 与本文件同目录的父目录（backend/）下
-_DB_PATH = Path(__file__).resolve().parent.parent / "dev_recordings.db"
+# DB 文件落在数据目录（infra.paths.DATA_DIR，默认 /home/ubuntu/database/），代码目录里不放运行产物
+_DB_PATH = DATA_DIR / "dev_recordings.db"
 _local = threading.local()
 
 

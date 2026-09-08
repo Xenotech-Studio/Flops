@@ -30,7 +30,7 @@ import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 # ── 通道标识 ────────────────────────────────────────────────────────────────
 CHANNEL_EMAIL = "email"

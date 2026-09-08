@@ -20,7 +20,7 @@ from subsystems.releasing_system.catalog import (
 )
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 
 def _get_redis_user(request: Request) -> "SyncRedisLike":

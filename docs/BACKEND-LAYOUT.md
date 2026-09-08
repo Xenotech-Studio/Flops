@@ -5,13 +5,13 @@
 | 层 | 目录 | 放什么 | 能 import 谁 |
 |---|---|---|---|
 | 0 | `flops_agent/` | 内核（可独立安装的 agent 框架） | 标准库、第三方 |
-| 1 | `common/` `infra/` | 纯函数与类型协议 / 进程级资源（SQLite 连接、Redis 句柄、文件日志） | 0 |
+| 1 | `infra/` | 进程级资源（SQLite 连接、Redis 句柄、文件日志、上传库）与它们的类型协议 | 0 |
 | 2 | `subsystems/*_system` | 与 agent 不直接相关的独立子系统 | 0、1 |
 | 3 | `agent/*_system` | Flops 对内核的覆写与扩展 | 0、1、2 |
-| 4 | `server.py` `admin/` | 装配、lifespan、跨领域端点 | 全部 |
+| 4 | `server.py`，以及自报 `LAYER = 4` 的包 | 装配、lifespan、跨领域端点 | 全部 |
 
 同层之间可以互相 import。「这东西该放哪」只看依赖：它 import 了谁、被谁 import，答案唯一。
-`common/` 里的文件一旦 import 了产品模块就该搬走；一个子系统一旦 import 了 `agent/*`，要么它其实是 agent 的一部分，
+一个子系统一旦 import 了 `agent/*`，要么它其实是 agent 的一部分，
 要么把那个依赖翻成注入（`subsystems/tts_system/audio_persist.py` 与 `subsystems/resource_node_system/api.py` 就是这样：server.py 在装配时把
 conversation 存储与模型参数表的函数塞给它们）。
 
@@ -22,8 +22,8 @@ conversation 存储与模型参数表的函数塞给它们）。
 ```
 backend/
   flops_agent/            内核
-  common/                 redis_types（同步 redis-py 的最小类型协议）
-  infra/                  sqlite（连接 / 事务 / 建列）、redis_clients（两个句柄，startup 赋值）、bg_trigger_log、
+  infra/                  sqlite（连接 / 事务 / 建列）、redis_clients（两个句柄，startup 赋值）+ redis_types（同步 redis-py 的最小类型协议）、
+                          paths（运行产物落点：日志进仓库根 logs/，数据文件进 FLOPS_DATA_DIR）、bg_trigger_log、
                           flow_upload/（子模块 FlowUploadModule：COS 上传原语）
   subsystems/
     asr_system/           实时语音识别中转、跨设备语音输入（remote_mic）、开发用录音机
@@ -37,7 +37,9 @@ backend/
     inbox_system/         侧栏 inbox SSE 的广播槽位（广播本体仍在 server.py）
     user_prefs_system/    用户级 UI 偏好（布局、我的小应用）
     wechat_terminal_system/ 微信助手终端脚本
-    user_system/          子模块 FlowUserSystem：SRP-6a 用户池鉴权，5 个 server 共用（import 写 subsystems.user_system）
+    admin_system/         Admin 后台 API（自报第 4 层：跨领域端点，可 import 一切）
+    user_system/          子模块 FlowUserSystem：SRP-6a 用户池鉴权，5 个 server 共用（import 写 subsystems.user_system；
+                          存储实现由 auth_system/session_store.py 经 register_user_apis(session_store_cls=) 注入）
   agent/
     conversation_system/  Runner / Session / Database / Memory 对内核的实现，会话操作、压缩、run 状态与持久化，data/ 存储层
     llm_system/           提示词、wire 整形、模型目录与偏好、供应商 key、运行时参数、代理配置、模型端点
@@ -46,9 +48,7 @@ backend/
     skill_system/         技能 registry（ClawHub / FlopsHub / native / 用户全局）
     usage_system/         LLM 用量计量与按日聚合，用量端点
     tool_system/          工具包（每个子目录一个包）+ 工具基础设施（注册表、分发、执行端路由、敏感确认）
-  admin/                  Admin 后台 API
   server.py               装配 + 尚未拆出的端点
-  session_store_redis.py  user_system 按顶层名绑定的会话存储实现（名字是子模块的契约）
   scripts/  tests/  secrets/  logs/
 ```
 
@@ -80,3 +80,8 @@ backend/
 
 `server.py` 里还有 78 个端点（conversations 26、cocoder 13、cobrowser 8、skill 6、tools 4 …）。按前缀归到各包的 `api.py`，
 inbox SSE 随 conversations 一起出来成为 `subsystems/inbox` 的本体，目标是 server.py 只剩装配与 lifespan。
+
+## 运行产物不进代码目录
+
+日志一律写仓库根的 `logs/`（`infra.paths.LOGS_DIR`），数据文件（SQLite 等）写 `FLOPS_DATA_DIR`（默认 `/home/ubuntu/database`，
+`infra.paths.DATA_DIR`）。`backend/` 下不该出现 `.db`、`logs/` 或任何进程写出的文件；看到了就是路径写错了。

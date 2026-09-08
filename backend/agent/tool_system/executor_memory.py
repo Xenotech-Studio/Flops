@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 from datetime import datetime  # noqa: E402
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 redis_client_user: "Optional[SyncRedisLike]" = None
 

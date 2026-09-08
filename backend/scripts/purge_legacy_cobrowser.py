@@ -48,7 +48,7 @@ import redis
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from common.redis_types import SyncRedisLike  # noqa: E402
+from infra.redis_types import SyncRedisLike  # noqa: E402
 
 # legacy 判据：window_id 形如 {executor_id}:{objectId}，只看最后一段。
 LEGACY_RE = re.compile(r"^win-\d+$")

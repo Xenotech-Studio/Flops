@@ -26,7 +26,7 @@ from agent.memory_system.steward import (
 from agent.conversation_system.store import patch_conversation_root_meta
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 

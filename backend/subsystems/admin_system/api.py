@@ -26,7 +26,7 @@ from fastapi import (
 )
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 # 真实模块（抽取时这些 import 指向的路径是臆造的，从未存在；下面是查实后的真实位置）
 from agent.llm_system import official_subscription as _official_subscription
@@ -214,11 +214,11 @@ def _admin_paginated_response(items: List[Any], page: int, page_size: int) -> Di
 
 
 def _touch_reload_trigger_file() -> None:
-    """bump backend/_reload_trigger.py 的 mtime；
+    """bump 同目录 _reload_trigger.py 的 mtime；
     uvicorn --reload 看到 .py 变更后 kill 当前 worker，新 worker import 时
     server.py 顶层 _read_server_version_and_changelog() 再跑一次。
     放在 BackgroundTasks 里执行，确保 HTTP 200 先回发再触发重启。"""
-    trigger = Path(__file__).resolve().parent / "backend" / "_reload_trigger.py"
+    trigger = Path(__file__).resolve().parent / "_reload_trigger.py"
     trigger.touch(exist_ok=True)
 
 

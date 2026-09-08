@@ -29,7 +29,7 @@ if _BACKEND not in sys.path:
 
 import redis  # noqa: E402
 
-from common.redis_types import SyncRedisLike  # noqa: E402
+from infra.redis_types import SyncRedisLike  # noqa: E402
 
 try:
     from subsystems.user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB  # type: ignore

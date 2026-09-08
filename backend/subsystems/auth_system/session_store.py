@@ -1,6 +1,6 @@
-"""RedisSessionStore —— product-side SessionStore impl（user_system 定义的协议）.
+"""RedisSessionStore —— user_system 的 SessionStore 协议在 Flops 里的实现。
 
-Lives in the main repo (not the kernel) because it binds product specifics:
+server.py 经 ``register_user_apis(..., session_store_cls=RedisSessionStore)`` 注入。绑定的是产品事实：
 the Redis client, the SQLite dual-write hook, and the token issue/resolve
 policy that live in ``user_system`` (FlowUserSystem submodule).
 

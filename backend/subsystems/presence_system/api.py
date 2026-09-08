@@ -52,7 +52,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 

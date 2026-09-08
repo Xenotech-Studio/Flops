@@ -48,6 +48,8 @@ import re
 from infra import redis_clients
 from subsystems.inbox_system import emitters
 from flops_agent.entities import events as _ev
+from subsystems.auth_system.session_store import RedisSessionStore
+from infra.paths import logs_dir
 from flops_agent.crypto import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from flops_agent.crypto.transport import decrypt_with_transport_priv, encrypt_with_transport_pub
@@ -96,7 +98,7 @@ from collections import deque
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple, cast, TYPE_CHECKING
 from typing_extensions import override
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
     from subsystems.resource_node_system.manager import ResourceNodeConnection
     from infra.flow_upload.http import ObjectKeyContext
     from flops_agent.engine.execution import Delivery
@@ -373,7 +375,7 @@ logger = logging.getLogger(__name__)
 _gettime_probe_logger = logging.getLogger("flops.gettime_probe")
 try:
     if not _gettime_probe_logger.handlers:
-        _gp_h = logging.FileHandler(os.path.join("logs", "gettime_probe.log"), encoding="utf-8")
+        _gp_h = logging.FileHandler(str(logs_dir() / "gettime_probe.log"), encoding="utf-8")
         _gp_h.setFormatter(logging.Formatter("%(asctime)s pid=%(process)d %(message)s", datefmt="%H:%M:%S"))
         _gettime_probe_logger.addHandler(_gp_h)
         _gettime_probe_logger.setLevel(logging.INFO)
@@ -2893,7 +2895,7 @@ def startup_event() -> None:
     _ts_srev.redis_client_user = redis_client_user
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
-    import admin.api as _r_admin_mod
+    import subsystems.admin_system.api as _r_admin_mod
     _r_admin_mod.redis_client_user = redis_client_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
@@ -6780,7 +6782,7 @@ from agent.tool_system.executor_reconcile import (
     pending_death_deadline,
     should_reconcile_disconnected,
 )
-from admin.api import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from subsystems.admin_system.api import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 from agent.conversation_system.request_intent import ChatRequest, parse_chat_request
 from agent.conversation_system.request_keys import (
     unwrap_request_keys,
@@ -8871,7 +8873,7 @@ def _keystash_probe(event: str) -> None:
     try:
         import os as _os
         line = f"{datetime.now().isoformat()} pid={_os.getpid()} {event}\n"
-        with open(_os.path.join("logs", "keystash_probe.log"), "a", encoding="utf-8") as _f:
+        with open(logs_dir() / "keystash_probe.log", "a", encoding="utf-8") as _f:
             _f.write(line)
     except Exception:
         pass
@@ -15262,7 +15264,7 @@ async def dad2026_verify_password(request: Request):
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
-register_user_apis(app, register_redis_init=False, file_to_url=_file_to_url_fn)
+register_user_apis(app, register_redis_init=False, file_to_url=_file_to_url_fn, session_store_cls=RedisSessionStore)
 
 # ── Admin API router 接线 ────────────────────────────────────────────────────
 # routers/admin.py 是 8ecbab2 从本文件抽取的，但那次抽取只搬了函数体、没搬依赖，
@@ -15274,7 +15276,7 @@ register_user_apis(app, register_redis_init=False, file_to_url=_file_to_url_fn)
 #    （AST 静态核对注入完整性）——漏注入只会在该端点被调用时才炸 NameError。
 # 必须在 register_user_apis 之后：admin 路由与 /api/user/{user_id} 无前缀冲突，
 # 但保持"所有 @app 路由之后"的既有约定。
-from admin.api import register_admin_routes
+from subsystems.admin_system.api import register_admin_routes
 register_admin_routes(
     app,
     _current_user_id_impl=get_current_user_id,

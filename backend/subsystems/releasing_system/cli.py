@@ -26,7 +26,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 from subsystems.releasing_system.desktop import require_admin
 
 if TYPE_CHECKING:
-    from common.redis_types import SyncRedisLike
+    from infra.redis_types import SyncRedisLike
 
 CLI_COS_FOLDER = "flops-cli"
 # 与 FlopsDesktop/scripts/build-headless.js 中 packageDirName = flops-headless-{platform}-{arch} 对齐
