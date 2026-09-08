@@ -12,7 +12,7 @@
 
 服务端给 iOS 设备发推送时用来签 JWT。
 
-- **用途**：`backend/common/push_apns.py` 通过 `config.py` 的 `APNS_AUTH_KEY_PATH` 读取，构造 ES256 JWT 调用 `api.push.apple.com` / `api.sandbox.push.apple.com`
+- **用途**：`backend/subsystems/push/apns.py` 通过 `config.py` 的 `APNS_AUTH_KEY_PATH` 读取，构造 ES256 JWT 调用 `api.push.apple.com` / `api.sandbox.push.apple.com`
 - **签发位置**：[Apple Developer 后台 → Keys](https://developer.apple.com/account/resources/authkeys/list) → Apple Push Notifications service (APNs)
 - **Key ID**：`XXXXXXXXXX`
 - **Team ID**：`TEAMIDXXXX` (Xenotech)

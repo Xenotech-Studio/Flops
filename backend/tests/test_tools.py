@@ -13,9 +13,9 @@ sys.path.insert(0, str(project_root))
 
 import json
 from redis import Redis
-from tools.flowtask.tools import get_tasks_handler
-from tools.flowtask.client import get_tasks_from_flowtask, FLOWTASK_SERVER_URL
-from tools.general.tools import get_current_time_handler, get_moon_phase_handler
+from agent.tools.flowtask.tools import get_tasks_handler
+from agent.tools.flowtask.client import get_tasks_from_flowtask, FLOWTASK_SERVER_URL
+from agent.tools.general.tools import get_current_time_handler, get_moon_phase_handler
 import httpx
 
 # 配置

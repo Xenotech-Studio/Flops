@@ -19,12 +19,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from redis import Redis
 
-import app_state
-from conversation_system.store import (
+from infra import redis_clients
+from agent.conversation.store import (
     push_pending_task_event,
     pending_task_events_key,
 )
-from conversation_system.task_events import _drain_pending_task_events_into_messages
+from agent.conversation.task_events import _drain_pending_task_events_into_messages
 
 
 def _mk_redis():
@@ -33,7 +33,7 @@ def _mk_redis():
 
 def test_immediate_write_then_drain_is_idempotent():
     r = _mk_redis()
-    app_state.redis_client_user = r
+    redis_clients.redis_client_user = r
     uid = "steven"
     cid = "test_" + uuid.uuid4().hex
     key = pending_task_events_key(uid, cid)
@@ -89,7 +89,7 @@ def test_immediate_write_then_drain_is_idempotent():
 def test_empty_queue_drain_is_noop():
     """空队列 drain 不产生消息（SPAWN 的 run 在 A 已写后 entry-drain 的常态）。"""
     r = _mk_redis()
-    app_state.redis_client_user = r
+    redis_clients.redis_client_user = r
     uid = "steven"
     cid = "test_" + uuid.uuid4().hex
     try:

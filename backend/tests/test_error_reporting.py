@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from llm_system import error_reporting as E  # noqa: E402
+from agent.llm import error_reporting as E  # noqa: E402
 
 
 class _FakeResp:

@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from conversation_system import run_finalize as F  # noqa: E402
+from agent.conversation import run_finalize as F  # noqa: E402
 
 RUN = "run-1"
 

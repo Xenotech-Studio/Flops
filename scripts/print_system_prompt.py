@@ -72,7 +72,7 @@ MOCK_OPENED_PACKAGES = [
 
 import redis
 
-from agentf_system.storage import (
+from agent.identity.storage import (
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
     get_agent_profile,
@@ -81,16 +81,16 @@ from agentf_system.storage import (
     is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
 )
-from llm_system.prompts import (
+from agent.llm.prompts import (
     DEFAULT_SOUL_SEED_FOR_NEW_USER,
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
 )
-from conversation_system.compress import build_llm_messages_with_context_projection
-from conversation_system.store import conversation_meta_key, load_merged_conversation
-from tools.navigation import set_redis_client
-from tools.registry import (
+from agent.conversation.compress import build_llm_messages_with_context_projection
+from agent.conversation.store import conversation_meta_key, load_merged_conversation
+from agent.tools.navigation import set_redis_client
+from agent.tools.registry import (
     get_available_domains,
     get_tool_catalog_json,
     get_opened_package_prompts,
@@ -314,12 +314,12 @@ def _install_keys_from_diag(payload: Dict[str, Any]) -> str:
     k_agent_b64 = str(payload.get("k_agent_b64") or "").strip()
     k_conv_b64 = str(payload.get("k_conv_b64") or "").strip()
     if k_agent_b64:
-        from conversation_system.crypto_context import set_active_kagent
+        from flops_agent.crypto.crypto_context import set_active_kagent
 
         set_active_kagent(_decode_key_b64("K_agent", k_agent_b64))
         notes.append("K_agent 已装入")
     if k_conv_b64:
-        from conversation_system.crypto_context import set_active_kconv
+        from flops_agent.crypto.crypto_context import set_active_kconv
 
         set_active_kconv(_decode_key_b64("K_conv", k_conv_b64))
         notes.append("K_conv 已装入")
@@ -333,7 +333,7 @@ def _peek_raw_agent_record(
     if not r or not user_id or not agent_id:
         return None
     try:
-        from agentf_system.storage import _agent_record_key
+        from agent.identity.storage import _agent_record_key
 
         raw = r.get(_agent_record_key(user_id, agent_id))
     except Exception:

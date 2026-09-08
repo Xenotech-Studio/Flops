@@ -179,7 +179,7 @@ def tool_chunk(index=0, tid=None, name=None, args=None):
 def _mk_flops_runner(llm, policy=None):
     """裸 FlopsRunner（绕过 __init__，同 test_flops_agent_hooks 的手法）+ 捕获式
     emit：只驱动 stream_llm 这一段，不触 DB / 网络。返回 (runner, emitted)。"""
-    from conversation_system.flops_runner import FlopsRunner
+    from agent.conversation.flops_runner import FlopsRunner
 
     r = FlopsRunner.__new__(FlopsRunner)
     r.scratch = {}
@@ -205,7 +205,7 @@ def _mk_flops_runner(llm, policy=None):
 
 def test_flops_runner_uses_kernel_stream_llm():
     """产品 runner 不得再覆写 stream_llm —— 覆写即把内核重试整个吃掉（回归护栏）。"""
-    from conversation_system.flops_runner import FlopsRunner
+    from agent.conversation.flops_runner import FlopsRunner
 
     assert FlopsRunner.stream_llm is Runner.stream_llm
     assert FlopsRunner.consume_stream is not Runner.consume_stream   # 产品只覆写单次消费

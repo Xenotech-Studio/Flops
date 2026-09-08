@@ -69,8 +69,6 @@
 
     - /tools/github（GitHub 工具包）：直连 GitHub 的集成工具包。用户谈**代码仓库、issue、Pull Request、看/搜代码、提 PR/评论**等 GitHub 事务时打开本包。需用户先在设置里配置自己的GitHub token（fine-grained PAT 优先）。
 
-    - /tools/dev（开发/测试工具包）：流式测试：generate_article_test 用迷你模型流式生成短文，typer_test 逐字输出，progress_test 进度条。用于验证工具结果流式协议。
-
 Flops 当前运行时上下文（只读，供查表使用）：
 
 【当前已打开的工具包】

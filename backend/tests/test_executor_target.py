@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from tools.executor_target import (  # noqa: E402
+from agent.tools.executor_target import (  # noqa: E402
     browser_device_required_refusal as browser_refuse,
     ambiguous_target_refusal as ambiguous,
     bound_device_is_offline as bound_offline,

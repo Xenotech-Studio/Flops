@@ -24,11 +24,11 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from llm_system.wire_prep import (  # noqa: E402
+from agent.llm.wire_prep import (  # noqa: E402
     balance_tool_calls_for_wire,
     _DANGLING_TOOL_CALL_FILLER,
 )
-from conversation_system.interrupt_helpers import (  # noqa: E402
+from agent.conversation.interrupt_helpers import (  # noqa: E402
     resolve_pending_interaction,
 )
 
@@ -178,7 +178,7 @@ def test_resume_request_answers_take_precedence():
 # 的旧快照 msgs_before_context_cache → ask 悬空 → balance 补占位。修复 = 注入后调
 # _rebuild_wire_snapshot_after_resume 重算快照，使本步 wire 含 answered。
 
-from llm_system.wire_prep import (  # noqa: E402
+from agent.llm.wire_prep import (  # noqa: E402
     build_llm_messages_with_read_pages_display_stripped,
 )
 
@@ -198,7 +198,7 @@ def _prestep_snapshot_before_inject():
 def test_resume_first_step_wire_contains_answered_not_filler():
     """修复后：apply_resume 把 answered 注入 llm_messages 后，_rebuild_wire_snapshot_after_resume
     重算快照 → 本步 wire（balance 后）含 answered、无占位。"""
-    from conversation_system.flops_runner import FlopsRunner
+    from agent.conversation.flops_runner import FlopsRunner
 
     snapshot_before = _prestep_snapshot_before_inject()          # 旧快照（注入前）
     # apply_resume 注入 answered 到 self.llm_messages（in-place append）

@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from asr_system import volc_protocol as proto
+from subsystems.asr import volc_protocol as proto
 
 
 def _unpack_client_frame(data: bytes):

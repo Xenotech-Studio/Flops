@@ -1,0 +1,25 @@
+name: layers
+
+on:
+  push:
+    paths:
+      - "backend/**/*.py"
+      - "server.py"
+      - "scripts/check_layers.py"
+      - ".github/workflows/layers.yml"
+  pull_request:
+    paths:
+      - "backend/**/*.py"
+      - "server.py"
+      - "scripts/check_layers.py"
+      - ".github/workflows/layers.yml"
+
+jobs:
+  layers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: python3 scripts/check_layers.py

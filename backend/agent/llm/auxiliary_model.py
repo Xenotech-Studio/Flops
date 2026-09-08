@@ -1,0 +1,466 @@
+"""
+按「用户当前主模型」的供应商，选用对应的小快辅助模型，并给出 LiteLLm.completion 所需的 model / api_key / api_base。
+
+统一场景（purpose）：
+- web_read：页面总结、搜索引擎结果 top_n 筛选等
+- title：对话标题 mini-agent
+- sensitive：本地命令安全审核
+- recall：memory_recall 工具从问句抽检索关键词（小快模型）；节选 vs 全文由工具 schema 说明（query 节选 / url 全文），勿在工具返回值里向终端用户塞说明文案
+
+新增类似需求时：在 MINIMAX/QWEN/BOUNDLESS/DEEPSEEK 常量或 OpenRouter 分支中扩展即可，避免在 server / 各工具里复制分支。
+"""
+from __future__ import annotations
+
+import re
+import os
+from typing import Any, Dict, Literal, NamedTuple, Tuple
+
+from agent.llm.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
+from agent.llm import user_provider_keys
+
+try:
+    import config as _config
+
+    _LITELLM_OPENROUTER_API_KEY = getattr(
+        _config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", "")
+    )
+    _MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
+    _DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
+    _BOUNDLESSAI_API_KEY = getattr(_config, "BOUNDLESSAI_API_KEY", os.getenv("BOUNDLESSAI_API_KEY", ""))
+    _DEEPSEEK_API_KEY = getattr(_config, "DEEPSEEK_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
+    _BAILIANPLAN_API_KEY = getattr(_config, "BAILIANPLAN_API_KEY", os.getenv("BAILIANPLAN_API_KEY", ""))
+    _KIMICODE_API_KEY = getattr(_config, "KIMICODE_API_KEY", os.getenv("KIMICODE_API_KEY", ""))
+    _ZHIPU_API_KEY = getattr(_config, "ZHIPU_API_KEY", os.getenv("ZHIPU_API_KEY", ""))
+except ImportError:
+    # 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
+    _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+
+BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
+# 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
+# key 为 sk-sp-* 席位密钥，按 Credits 计费。可用 BAILIANPLAN_API_BASE 环境变量覆盖。
+BAILIANPLAN_API_BASE = (os.getenv("BAILIANPLAN_API_BASE") or "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
+KIMICODE_API_BASE = (os.getenv("KIMICODE_API_BASE") or "https://api.kimi.com/coding/v1").strip().rstrip("/")
+# 智谱 BigModel 开放平台：OpenAI 兼容口，plain ``Authorization: Bearer <API_KEY>``（无需 JWT 交换）。
+# 走 openai/<model> + api_base 改写（同 kimicode / bailianplan）：litellm 静态表未覆盖 glm/ 前缀下的
+# glm-4.6 / glm-5.x，直接发 zhipu/glm-5.3 会被判成未知 provider。可用 ZHIPU_API_BASE 覆盖。
+ZHIPU_API_BASE = (os.getenv("ZHIPU_API_BASE") or "https://open.bigmodel.cn/api/paas/v4").strip().rstrip("/")
+# 智谱 GLM Coding Plan（订阅制积分套餐）：专属 coding 端点，与后付费口 paas/v4 隔离——套餐额度只在
+# coding 口生效。OpenAI 兼容 + plain Bearer 鉴权，但服务端限定「白名单工具」（含 Claude Code CLI）才放行，
+# 故走 openai/<model> + api_base 改写并伪装 User-Agent=claude-code（同 kimicode 先例）。仅 glm-5.3 / glm-5.3-flash
+# 两个模型在套餐内可用。可用 ZHIPU_CODING_API_BASE 覆盖。
+ZHIPU_CODING_API_BASE = (os.getenv("ZHIPU_CODING_API_BASE") or "https://open.bigmodel.cn/api/coding/paas/v4").strip().rstrip("/")
+
+# 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
+MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
+QWEN_AUXILIARY_MODEL = "dashscope/qwen-turbo"
+BOUNDLESSAI_AUXILIARY_MODEL = "boundlessai/Qwen/Qwen2.5-7B-Instruct"
+# DeepSeek 官方：V4-Flash 适合低延迟辅助（与主模型同 key）
+DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-v4-flash"
+# 百炼订阅：用白名单里的 flash 档做小快辅助
+BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
+# 智谱 BigModel：GLM-5.3-Flash 为该家最便宜的低延迟档（约旗舰十分之一价），与主模型同 key
+ZHIPU_AUXILIARY_MODEL = "zhipu/glm-5.3-flash"
+# 智谱 Coding Plan：辅助任务同样走套餐口，用 5.3-flash（套餐内两模型之一），避免辅助任务落到别家
+# 供应商上要另配 key（BYOK 用户往往只配了 zhipu-coding 一把 key）。
+ZHIPU_CODING_AUXILIARY_MODEL = "zhipu-coding/glm-5.3-flash"
+# read_image 工具的视觉旁路模型：非视觉主模型看不到图时，让它调这个视觉模型「代看」。
+# 恒定走 DashScope qwen-vl（后台 DASHSCOPE_API_KEY，与主模型供应商 / BYOK 无关），
+# 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
+QWEN_VISION_MODEL = (os.getenv("FLOPS_READ_IMAGE_VISION_MODEL") or "dashscope/qwen-vl-max").strip()
+
+# 兜底不再走 OpenRouter：主模型供应商无专属分支时（如 kimicode），OpenRouter 断供/欠费
+# 会让安全审核/标题/读页整族静默失败（2026-07-23：402 Insufficient credits 全挂过）。
+# DashScope 直连 + 后台 key（与 vision 旁路同款恒定可用）。
+_SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "dashscope/qwen-turbo")
+_TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
+_WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "dashscope/qwen-plus")
+
+AuxiliaryPurpose = Literal["web_read", "title", "sensitive", "recall", "vision"]
+
+
+class AuxiliaryTaskLitellmBundle(NamedTuple):
+    """logical_model_id：配置意义上的模型 id（展示、日志）；litellm_model：实际传给 litellm 的 model 字符串。"""
+
+    litellm_model: str
+    api_key: str
+    api_base: str | None
+    logical_model_id: str
+
+
+def _flops_resource_llm_api_key() -> str:
+    return (os.getenv("FLOPS_RESOURCE_LLM_API_KEY") or "flops-resource-node").strip()
+
+
+# LiteLLM（flops 供应商）访问 OpenAI 兼容网关的默认公网入口（与 Nginx 对外域名一致）；本地或其它部署请设 FLOPS_RESOURCE_LLM_API_BASE 覆盖。
+_DEFAULT_FLOPS_RESOURCE_LLM_API_BASE = "https://flops.xenotech.studio/api/llm/v1"
+
+
+def _flops_resource_llm_api_base() -> str:
+    return (os.getenv("FLOPS_RESOURCE_LLM_API_BASE") or _DEFAULT_FLOPS_RESOURCE_LLM_API_BASE).strip().rstrip("/")
+
+
+_FLOPS_RESOURCE_PREFIX = "flops/"
+_FLOPS_RESOURCE_LEGACY_PREFIX = "flopslocal/"
+
+
+def _is_flops_resource_model(mid: str) -> bool:
+    return mid.startswith(_FLOPS_RESOURCE_PREFIX) or mid.startswith(_FLOPS_RESOURCE_LEGACY_PREFIX)
+
+
+def _flops_resource_ollama_name(mid: str) -> str:
+    if mid.startswith(_FLOPS_RESOURCE_PREFIX):
+        rest = mid[len(_FLOPS_RESOURCE_PREFIX) :].strip()
+    elif mid.startswith(_FLOPS_RESOURCE_LEGACY_PREFIX):
+        rest = mid[len(_FLOPS_RESOURCE_LEGACY_PREFIX) :].strip()
+    else:
+        rest = ""
+    return rest or "llama3.2"
+
+
+def _route_segment(market_id: str) -> str:
+    """market_id 的路由首段（``deepseek/x`` → ``deepseek``）；与 allowlist provider key 口径一致。"""
+    m = (market_id or "").strip()
+    if not m:
+        return ""
+    return m.split("/", 1)[0]
+
+
+# 同族 BYOK key 回落：仅智谱 BigModel 特有——同一账号的一把 key 在后付费口(``zhipu`` → /api/paas/v4)
+# 与 Coding Plan 套餐口(``zhipu-coding`` → /api/coding/paas/v4)两端点通用。用户只需配一把，兜底查询时
+# 在同族路由段内互相回落。这是「同一账号 key 双端点通用」的供应商特例，勿泛化成通用机制。
+_BYOK_SAME_FAMILY_FALLBACK: dict[str, tuple[str, ...]] = {
+    "zhipu": ("zhipu-coding",),
+    "zhipu-coding": ("zhipu",),
+}
+
+
+def _get_byok_key_with_family_fallback(user_id: str, route_seg: str) -> str:
+    """取用户在 ``route_seg`` 下自配的 BYOK key；未命中则按同族映射回落到别名路由段再查。"""
+    key = user_provider_keys.get_user_provider_key(user_id, route_seg) or ""
+    if key:
+        return key
+    for alt in _BYOK_SAME_FAMILY_FALLBACK.get(route_seg, ()):
+        alt_key = user_provider_keys.get_user_provider_key(user_id, alt) or ""
+        if alt_key:
+            return alt_key
+    return ""
+
+
+def _server_config_key_for_market(market_id: str) -> str:
+    """后台服务器配置的供应商 key（官方套餐 / 旧 bare id / flops 资源节点走这里）。"""
+    mid = (market_id or "").strip()
+    if _is_flops_resource_model(mid):
+        return _flops_resource_llm_api_key()
+    if mid.startswith("minimax/"):
+        return _MINIMAX_API_KEY or ""
+    if mid.startswith("dashscope/"):
+        return _DASHSCOPE_API_KEY or ""
+    if mid.startswith("boundlessai/"):
+        return _BOUNDLESSAI_API_KEY or ""
+    if mid.startswith("deepseek/"):
+        return _DEEPSEEK_API_KEY or ""
+    if mid.startswith("bailianplan/"):
+        return _BAILIANPLAN_API_KEY or ""
+    if mid.startswith("kimicode/"):
+        return _KIMICODE_API_KEY or ""
+    if mid.startswith("zhipu-coding/"):
+        # 套餐口与后付费口用的是同一个 BigModel 账号 key，后台兜底复用 _ZHIPU_API_KEY（须该账号已订阅 Coding Plan）
+        return _ZHIPU_API_KEY or ""
+    if mid.startswith("zhipu/"):
+        return _ZHIPU_API_KEY or ""
+    return _LITELLM_OPENROUTER_API_KEY or ""
+
+
+def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> str:
+    """按 owner 解析 API Key：``flops_official`` / 旧 bare id → 后台配置 key；``<user_id>`` → 该用户自配 BYOK key。
+
+    ``byok_fallback_user_id``（仅 admin 能力测试等「带调用者身份」的场景传，主对话/辅助任务不传）：
+    当一个 **bare id**（无 owner）落到后台配置 key 却拿不到时——典型是纯 BYOK 供应商（如 zhipu-coding），
+    后台本就不配、也不该配它的 key——改用「该用户自配的 BYOK key」。
+    这样把「官方订阅目录 / 后台服务器 key」与「系统能否路由此供应商」两个概念解耦：纯 BYOK 供应商既不必
+    混进官方订阅列表，也不必在后台 config 兜底一把 key，就能被 admin 用自己的 key 在能力测试页测。
+    注意仅对 bare id 生效——显式 ``flops_official:`` 前缀照旧走后台 key（拿不到即拿不到，不 BYOK 兜底），
+    保持官方套餐测试路径不变。"""
+    if not model_id or not str(model_id).strip():
+        return _LITELLM_OPENROUTER_API_KEY or ""
+    owner, market = split_owner(str(model_id).strip())
+    # flops 资源节点始终走服务器资源 key（不属于 BYOK 范畴）
+    if _is_flops_resource_model(market):
+        return _flops_resource_llm_api_key()
+    if owner and owner != OFFICIAL_OWNER:
+        # BYOK：用户自配 key（按路由首段取）
+        return user_provider_keys.get_user_provider_key(owner, _route_segment(market)) or ""
+    # flops_official 或旧 bare id → 后台配置 key
+    server_key = _server_config_key_for_market(market)
+    if server_key:
+        return server_key
+    # 后台无此供应商 key：仅当是 bare id（owner is None）且调用方给了 BYOK 兜底身份时，
+    # 用该用户自配 key（纯 BYOK 供应商的 admin 测试路径）。显式 flops_official 不在此兜底。
+    if owner is None and (byok_fallback_user_id or "").strip():
+        # 同族回落：智谱后付费口(zhipu)未配 key 时复用同账号的 zhipu-coding key（反之亦然）
+        byok = _get_byok_key_with_family_fallback(byok_fallback_user_id.strip(), _route_segment(market))
+        if byok:
+            return byok
+    return server_key
+
+
+def get_provider_from_model(model_id: str) -> str:
+    """openrouter / minimax / qwen(dashscope) / boundlessai / flops / other（先剥 owner 再看 market）。"""
+    if not model_id or not str(model_id).strip():
+        return "openrouter"
+    _, mid = split_owner(str(model_id).strip())
+    if mid.startswith("openrouter/"):
+        return "openrouter"
+    if mid.startswith("minimax/"):
+        return "minimax"
+    if mid.startswith("dashscope/"):
+        return "qwen"
+    if mid.startswith("boundlessai/"):
+        return "boundlessai"
+    if mid.startswith("deepseek/"):
+        return "deepseek"
+    if mid.startswith("bailianplan/"):
+        return "bailianplan"
+    if mid.startswith("kimicode/"):
+        return "kimicode"
+    if mid.startswith("zhipu-coding/"):
+        return "zhipu-coding"
+    if mid.startswith("zhipu/"):
+        return "zhipu"
+    if _is_flops_resource_model(mid):
+        return "flops"
+    return "other"
+
+
+def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = "") -> Tuple[str, Dict[str, Any]]:
+    """(model_string, kwargs) 供 litellm.completion。先剥 owner 取 market 做 provider 改写，
+    api_key 由 owner 决定（官方/旧 → 后台 key；用户 → BYOK）。部分供应商需 api_base。
+    ``byok_fallback_user_id`` 透传给 :func:`get_litellm_api_key`（bare id 无后台 key 时的 BYOK 兜底身份，
+    仅 admin 能力测试传）。"""
+    if not model_id or not str(model_id).strip():
+        return (model_id or "", {"api_key": _LITELLM_OPENROUTER_API_KEY or ""})
+    _, mid = split_owner(str(model_id).strip())
+    api_key = get_litellm_api_key(str(model_id).strip(), byok_fallback_user_id=byok_fallback_user_id)
+    if mid.startswith("boundlessai/"):
+        litellm_model = "openai/" + mid[len("boundlessai/") :]
+        return (litellm_model, {"api_key": api_key, "api_base": BOUNDLESSAI_API_BASE})
+    if mid.startswith("bailianplan/"):
+        litellm_model = "openai/" + mid[len("bailianplan/") :]
+        return (litellm_model, {"api_key": api_key, "api_base": BAILIANPLAN_API_BASE})
+    if mid.startswith("kimicode/"):
+        litellm_model = "openai/" + mid[len("kimicode/") :]
+        return (litellm_model, {
+            "api_key": api_key,
+            "api_base": KIMICODE_API_BASE,
+            "extra_headers": {"User-Agent": "claude-code/2.1.175"},
+        })
+    if mid.startswith("zhipu-coding/"):
+        # 套餐 coding 口 + 伪装 Claude Code CLI（同 kimicode）：白名单工具才放行 Coding Plan 额度
+        litellm_model = "openai/" + mid[len("zhipu-coding/") :]
+        return (litellm_model, {
+            "api_key": api_key,
+            "api_base": ZHIPU_CODING_API_BASE,
+            "extra_headers": {"User-Agent": "claude-code/2.1.175"},
+        })
+    if mid.startswith("zhipu/"):
+        litellm_model = "openai/" + mid[len("zhipu/") :]
+        return (litellm_model, {"api_key": api_key, "api_base": ZHIPU_API_BASE})
+    if _is_flops_resource_model(mid):
+        rest = _flops_resource_ollama_name(mid)
+        return (
+            f"openai/{rest}",
+            {"api_key": _flops_resource_llm_api_key(), "api_base": _flops_resource_llm_api_base()},
+        )
+    return (mid, {"api_key": api_key})
+
+
+def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str:
+    """
+    根据用户主模型供应商，返回该场景应使用的逻辑模型 id（非 Boundless 下的 openai/ 改写形式）。
+    flops 供应商：读页 / 标题 / 安全审核等均与主模型相同。
+    """
+    # vision：与主模型供应商无关，恒定走 DashScope 视觉模型（read_image 工具用）。
+    # 放在 flops 分支之前——即便主模型是 flops 资源节点，也要用真正的视觉模型代看。
+    if purpose == "vision":
+        return QWEN_VISION_MODEL
+    mid = str(main_model_id or "").strip()
+    if mid and get_provider_from_model(mid) == "flops":
+        return mid
+    provider = get_provider_from_model(main_model_id)
+    if purpose == "web_read":
+        if provider == "minimax":
+            return MINIMAX_AUXILIARY_MODEL
+        if provider == "qwen":
+            return QWEN_AUXILIARY_MODEL
+        if provider == "boundlessai":
+            return BOUNDLESSAI_AUXILIARY_MODEL
+        if provider == "deepseek":
+            return DEEPSEEK_AUXILIARY_MODEL
+        if provider == "bailianplan":
+            return BAILIANPLAN_AUXILIARY_MODEL
+        if provider == "zhipu":
+            return ZHIPU_AUXILIARY_MODEL
+        if provider == "zhipu-coding":
+            return ZHIPU_CODING_AUXILIARY_MODEL
+        return _WEB_READ_OPENROUTER_MODEL
+    if purpose == "recall":
+        # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
+        if provider == "minimax":
+            return MINIMAX_AUXILIARY_MODEL
+        if provider == "qwen":
+            return QWEN_AUXILIARY_MODEL
+        if provider == "boundlessai":
+            return BOUNDLESSAI_AUXILIARY_MODEL
+        if provider == "deepseek":
+            return DEEPSEEK_AUXILIARY_MODEL
+        if provider == "bailianplan":
+            return BAILIANPLAN_AUXILIARY_MODEL
+        if provider == "zhipu":
+            return ZHIPU_AUXILIARY_MODEL
+        if provider == "zhipu-coding":
+            return ZHIPU_CODING_AUXILIARY_MODEL
+        if provider == "openrouter":
+            return _TITLE_AGENT_MODEL
+        return _TITLE_AGENT_MODEL
+    if provider == "minimax":
+        return MINIMAX_AUXILIARY_MODEL
+    if provider == "qwen":
+        return QWEN_AUXILIARY_MODEL
+    if provider == "boundlessai":
+        return BOUNDLESSAI_AUXILIARY_MODEL
+    if provider == "deepseek":
+        return DEEPSEEK_AUXILIARY_MODEL
+    if provider == "bailianplan":
+        return BAILIANPLAN_AUXILIARY_MODEL
+    if provider == "zhipu":
+        return ZHIPU_AUXILIARY_MODEL
+    if provider == "zhipu-coding":
+        return ZHIPU_CODING_AUXILIARY_MODEL
+    if provider == "openrouter":
+        return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
+    return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
+
+
+def auxiliary_task_litellm_bundle(
+    main_model_id: str, purpose: AuxiliaryPurpose
+) -> AuxiliaryTaskLitellmBundle:
+    """读页 / 标题 / 安全审核等：一次拿到 litellm 参数 + 逻辑模型名。
+    辅助模型继承主模型的 owner（用同一把 key：BYOK 用户用自己的、官方套餐用后台的）。"""
+    aux = get_auxiliary_model_id(main_model_id or "", purpose)
+    # 不论 get_auxiliary_model_id 返回 bare 还是带 owner，统一重挂主模型 owner，避免 BYOK 主模型却用了后台 key 跑辅助任务
+    logical = with_same_owner(main_model_id or "", market_id_of(aux))
+    lm_model, lm_kw = get_litellm_model_and_kwargs(logical)
+    key = (lm_kw.get("api_key") or "").strip()
+    base = lm_kw.get("api_base")
+    base_s = base.strip() if isinstance(base, str) and base.strip() else None
+    return AuxiliaryTaskLitellmBundle(
+        litellm_model=lm_model,
+        api_key=key,
+        api_base=base_s,
+        logical_model_id=logical,
+    )
+
+
+# 各 BYOK 供应商的探活模型（便宜/小）：用用户提供的 key 跑一次最小 completion 验证连通性
+_PROVIDER_TEST_MODEL = {
+    "openrouter": "openrouter/qwen/qwen-plus",
+    "minimax": "minimax/MiniMax-M2.1-highspeed",
+    "dashscope": "dashscope/qwen-turbo",
+    "deepseek": "deepseek/deepseek-v4-flash",
+    "bailianplan": "bailianplan/qwen3.6-flash",
+    "kimicode": "kimicode/kimi-for-coding",
+    "zhipu": "zhipu/glm-5.3-flash",
+    "zhipu-coding": "zhipu-coding/glm-5.3-flash",
+}
+
+
+def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tuple[bool, str]:
+    """用「用户提供的 key」对该供应商做一次最小 completion 探活（不落库）。返回 (ok, message)。
+    同步阻塞——调用方须在线程池里跑（勿直接 await 进事件循环）。"""
+    p = (provider or "").strip()
+    key = (api_key or "").strip()
+    if p not in _PROVIDER_TEST_MODEL:
+        return (False, f"不支持的供应商: {p}")
+    if not key:
+        return (False, "API Key 为空")
+    market = _PROVIDER_TEST_MODEL[p]
+    litellm_model, kwargs = get_litellm_model_and_kwargs(market)  # bare → 含 api_base / 模型改写
+    kwargs = dict(kwargs)
+    kwargs["api_key"] = key  # 用用户提供的 key 覆盖后台 key
+    try:
+        import litellm  # 延迟导入，避免模块级依赖
+        from agent.llm.proxy_config import llm_proxy_env_for_model
+
+        with llm_proxy_env_for_model(market):
+            litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                model=litellm_model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=8,
+                timeout=timeout,
+                **kwargs,
+            )
+        return (True, "连接成功")
+    except Exception as e:
+        return (False, str(e)[:300])
+
+
+__all__ = [
+    "AuxiliaryPurpose",
+    "AuxiliaryTaskLitellmBundle",
+    "BAILIANPLAN_API_BASE",
+    "BAILIANPLAN_AUXILIARY_MODEL",
+    "BOUNDLESSAI_API_BASE",
+    "BOUNDLESSAI_AUXILIARY_MODEL",
+    "DEEPSEEK_AUXILIARY_MODEL",
+    "MINIMAX_AUXILIARY_MODEL",
+    "QWEN_AUXILIARY_MODEL",
+    "QWEN_VISION_MODEL",
+    "ZHIPU_API_BASE",
+    "ZHIPU_AUXILIARY_MODEL",
+    "ZHIPU_CODING_API_BASE",
+    "ZHIPU_CODING_AUXILIARY_MODEL",
+    "auxiliary_task_litellm_bundle",
+    "get_auxiliary_model_id",
+    "get_litellm_api_key",
+    "get_litellm_model_and_kwargs",
+    "get_provider_from_model",
+    "test_provider_api_key",
+]
+
+
+# gpt-5*/o 系 + kimi k3 系（coding API 同样 "only 1 is allowed"）温度锁死
+_TEMPERATURE_LOCKED = re.compile(r"^(gpt-5|o\d($|[-.])|k3($|[-.]))")
+# GLM 系：智谱 BigModel 的 temperature 取值区间是**开区间** (0, 1)，0 不可取
+# （官方 OpenAI 兼容文档："do_sample = False（temperature = 0）在 OpenAI 调用中不适用"）。
+# 辅助任务大多裸传 0 求确定性，落到 zhipu/glm-* 上会踩边界，统一抬到 _MIN_POSITIVE_TEMPERATURE。
+# 注意此处只拿得到改写后的 litellm model（``openai/glm-5.3-flash``），前缀已被剥掉，
+# 所以按模型名匹配；顺带命中 openrouter/boundless 上的 GLM——它们接受 0，抬到 0.01 行为等价。
+_TEMPERATURE_ZERO_REJECTED = re.compile(r"^glm[-.]")
+_MIN_POSITIVE_TEMPERATURE = 0.01
+
+
+def temperature_kwargs(litellm_model: str, temperature: float) -> Dict[str, Any]:
+    """辅助调用的温度参数统一出口。
+
+    OpenAI reasoning 系（gpt-5* / o1 / o3 / o4…）温度锁 1，显式传 temperature 会
+    400（"only 1 is allowed"）——这类模型返回空 dict，其余返回 {"temperature": t}。
+    GLM 系不接受 temperature=0（区间开），抬到 0.01。
+    主对话路径从不传温度所以无此雷；所有裸传 temperature 的辅助 completion 一律
+    经此出口（2026-07-23 生产 400 后全量清扫）。"""
+    name = str(litellm_model or "").split("/")[-1].lower()
+    if _TEMPERATURE_LOCKED.match(name):
+        return {}
+    t = temperature
+    try:
+        if float(t) <= 0 and _TEMPERATURE_ZERO_REJECTED.match(name):
+            t = _MIN_POSITIVE_TEMPERATURE
+    except (TypeError, ValueError):
+        pass  # 非数值：保持原样透传，交由 litellm / 上游报错，行为与改动前一致
+    return {"temperature": t}

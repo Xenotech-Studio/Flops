@@ -14,9 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from redis import Redis
 
-import app_state
-from conversation_system.store import push_pending_task_event, pending_task_events_key
-from conversation_system.task_events import _drain_pending_task_events_into_messages
+from infra import redis_clients
+from agent.conversation.store import push_pending_task_event, pending_task_events_key
+from agent.conversation.task_events import _drain_pending_task_events_into_messages
 
 
 def _r():
@@ -36,7 +36,7 @@ def _kinds(messages):
 
 
 def test_insert_before_newer_user_message_multi_preserves_order():
-    r = _r(); app_state.redis_client_user = r
+    r = _r(); redis_clients.redis_client_user = r
     uid = "steven"; cid = "test_" + uuid.uuid4().hex
     try:
         # 挂起态：末尾是刚发的真实用户消息「如何」(12:00)，前面是挂起 assistant
@@ -57,7 +57,7 @@ def test_insert_before_newer_user_message_multi_preserves_order():
 
 
 def test_missing_observed_at_inserts_before():
-    r = _r(); app_state.redis_client_user = r
+    r = _r(); redis_clients.redis_client_user = r
     uid = "steven"; cid = "test_" + uuid.uuid4().hex
     try:
         messages = [_user_msg("继续", "2026-09-01T12:00:00")]
@@ -70,7 +70,7 @@ def test_missing_observed_at_inserts_before():
 
 
 def test_event_newer_than_user_message_appends():
-    r = _r(); app_state.redis_client_user = r
+    r = _r(); redis_clients.redis_client_user = r
     uid = "steven"; cid = "test_" + uuid.uuid4().hex
     try:
         messages = [_user_msg("早消息", "2026-09-01T10:00:00")]
@@ -83,7 +83,7 @@ def test_event_newer_than_user_message_appends():
 
 
 def test_trailing_non_user_appends():
-    r = _r(); app_state.redis_client_user = r
+    r = _r(); redis_clients.redis_client_user = r
     uid = "steven"; cid = "test_" + uuid.uuid4().hex
     try:
         # 背景 trigger / 工具循环边界：末尾不是真实用户消息 → append
@@ -96,7 +96,7 @@ def test_trailing_non_user_appends():
 
 
 def test_trailing_isMeta_task_event_not_treated_as_new_user():
-    r = _r(); app_state.redis_client_user = r
+    r = _r(); redis_clients.redis_client_user = r
     uid = "steven"; cid = "test_" + uuid.uuid4().hex
     try:
         # 末尾是上一条 isMeta task_event（非真实用户消息）→ 新事件 append 在其后（保序）

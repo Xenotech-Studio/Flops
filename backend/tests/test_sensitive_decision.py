@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from tools import sensitive_decision as S  # noqa: E402
+from agent.tools.sensitive import decision as S  # noqa: E402
 
 REVIEW = {"decision": S.DECISION_NEED_CONFIRM, "reason": "rm -rf 高危"}
 

@@ -32,7 +32,7 @@ import json
 from typing import AsyncIterator, Optional
 
 from .aes import aes_gcm_encrypt
-from .crypto_context import get_active_kconv
+from flops_agent.crypto.crypto_context import get_active_kconv
 
 
 _DATA_PREFIX = "data: "

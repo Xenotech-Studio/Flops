@@ -24,16 +24,16 @@ sys.path.insert(0, _BACKEND)   # app_state / conversation_system / ...
 sys.path.insert(0, _ROOT)      # server.py lives at repo root
 
 import server
-import app_state
 from redis import Redis
-from conversation_system.crypto_context import (
+from infra import redis_clients
+from flops_agent.crypto.crypto_context import (
     get_active_kconv, get_active_kagent, set_active_kagent, clear_active_kagent,
 )
 from flops_agent.crypto import keystash as _keystash
-from agentf_system.storage import _agent_record_key
+from agent.identity.storage import _agent_record_key
 
 r = Redis(db=7, decode_responses=True)
-app_state.redis_client_user = r
+redis_clients.redis_client_user = r
 server.redis_client_user = r
 
 UID = "steven"

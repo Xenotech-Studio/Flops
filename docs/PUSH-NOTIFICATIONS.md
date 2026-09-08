@@ -42,7 +42,7 @@ agent 在跑你看不到的事情时（你切到别的 app、锁屏、出门了�
 5. 该用户最近 1 分钟没推超过 6 条 (限速)                ← Redis rate
 ```
 
-具体参数（写死在 `backend/common/push_apns.py`）：
+具体参数（写死在 `backend/subsystems/push/apns.py`）：
 
 | 参数 | 值 | 解释 |
 |---|---|---|
@@ -101,7 +101,7 @@ iOS 用户点开通知后，DeepLinkRouter 会 `reset` 导航栈到 `Main → Ch
 
 ### 后端
 
-唯一对外入口是 [backend/common/push_apns.py](../backend/common/push_apns.py) 里的：
+唯一对外入口是 [backend/subsystems/push/apns.py](../backend/subsystems/push/apns.py) 里的：
 
 ```python
 async def push_event(redis_client, user_id, *, kind, title, body,

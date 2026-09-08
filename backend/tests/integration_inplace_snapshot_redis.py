@@ -25,15 +25,15 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 import redis  # noqa: E402
 
-from conversation_system import chatv2_run  # noqa: E402
-from conversation_system.chatv2_state_impl import ChatV2RunStore  # noqa: E402
-from conversation_system.kernel_chatv2 import KernelChatV2Run  # noqa: E402
+from agent.conversation import chatv2_run  # noqa: E402
+from agent.conversation.chatv2_state_impl import ChatV2RunStore  # noqa: E402
+from agent.conversation.kernel_chatv2 import KernelChatV2Run  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
-from llm_system.stream_coalescer_impl import (  # noqa: E402
+from agent.llm.stream_coalescer_impl import (  # noqa: E402
     ChatV2StreamCoalescer,
     sse_inject_replay_cursor,
 )
-import llm_system.stream_coalescer_impl as sc  # noqa: E402
+import agent.llm.stream_coalescer_impl as sc  # noqa: E402
 
 
 def sse(d):

@@ -30,13 +30,13 @@ sys.path.insert(0, _BACKEND)
 sys.path.insert(0, _ROOT)
 
 import server
-import app_state
 from redis import Redis
-from conversation_system.crypto_context import get_active_kconv, get_active_kagent, set_active_kconv, clear_active_kconv
+from infra import redis_clients
+from flops_agent.crypto.crypto_context import get_active_kconv, get_active_kagent, set_active_kconv, clear_active_kconv
 from flops_agent.crypto import keystash as _keystash
 
 r = Redis(db=7, decode_responses=True)
-app_state.redis_client_user = r
+redis_clients.redis_client_user = r
 server.redis_client_user = r
 
 UID = "steven"
@@ -155,7 +155,7 @@ def test_maybe_spawn_writes_then_spawns_not_skip():
     """回归（XENO-PC 第三层断点）：加密 conv + contextvar 有 K_conv + 队列有 pending →
     path A 即时写(drain 出队) **之后仍 SPAWN**（chat_stream 被调），而不是被"pending 队列空"门禁 SKIP。
     此前把即时写放在 _wake 里、提前 drain → _maybe_spawn 门禁误判空 → 完成卡出现但 agent 不被驱动。"""
-    from conversation_system.store import push_pending_task_event, pending_task_events_key
+    from agent.conversation.store import push_pending_task_event, pending_task_events_key
     cid = _mk_conv(encrypted=True)
     push_pending_task_event(r, UID, cid, {"kind": "subagent_done", "title": "x", "observed_at": "2026-09-02T22:43:54"})
     order = []

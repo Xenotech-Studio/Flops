@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""routers/admin.py 依赖完整性静态守门员。
+"""admin/api.py 依赖完整性静态守门员。
 
 admin router 是从 server.py 机械抽取的，函数体大量引用 server.py 的模块级
 helper / 常量，只能靠 register_admin_routes 的 late-bound 注入补齐。这类缺失
@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ADMIN = ROOT / "backend" / "routers" / "admin.py"
+ADMIN = ROOT / "backend" / "admin" / "api.py"
 SERVER = ROOT / "server.py"
 
 BUILTIN = set(dir(builtins)) | {"__file__", "__name__", "__doc__"}

@@ -39,10 +39,10 @@ except ImportError:
     sys.exit(2)
 
 try:
-    from conversation_system.message_crypto import decrypt_message_for_use
-    from conversation_system.store import load_merged_conversation
-    from conversation_system.crypto_context import set_active_kconv
-    from agentf_system.crypto import decrypt_agent_record_for_use
+    from flops_agent.crypto.message_crypto import decrypt_message_for_use
+    from agent.conversation.store import load_merged_conversation
+    from flops_agent.crypto.crypto_context import set_active_kconv
+    from agent.identity.crypto import decrypt_agent_record_for_use
     from flops_agent.crypto.aes import aes_gcm_decrypt
 except ImportError as e:
     sys.stderr.write(

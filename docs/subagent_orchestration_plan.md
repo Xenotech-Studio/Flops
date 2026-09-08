@@ -45,14 +45,14 @@ S2 会话注册表    ─┤                                                    
 S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 S3B+S5B;S8 依赖 S7。
 
 ### S1 契约与数据模型【服务器】
-- 1.1 `backend/tools/tool_defs.py` `subagent_start`:加 `track`(required,enum);`agent_type` 加 `flops`;按 kind 校验 track。
+- 1.1 `backend/agent/tools/tool_defs.py` `subagent_start`:加 `track`(required,enum);`agent_type` 加 `flops`;按 kind 校验 track。
 - 1.2 同文件 `subagent_continue/find_sessions/get_session` 的 `agent_type` 加 `flops`。
-- 1.3 `backend/tools/tool_routing.py` `SUBAGENT_TYPES` 加 `flops`(requires_executor=False, server_side=True)。
-- 1.4 `backend/tools/subagent/meta.py` 文案更新 track 三档 + flops 型说明。
+- 1.3 `backend/agent/tools/tool_routing.py` `SUBAGENT_TYPES` 加 `flops`(requires_executor=False, server_side=True)。
+- 1.4 `backend/agent/tools/subagent/meta.py` 文案更新 track 三档 + flops 型说明。
 - 验收:import 通过;缺 track 被拒;kind=flops+track=sync 被拒;agent_type=flops 能进分派。
 
 ### S2 统一会话注册表【服务器】
-- 2.1 `backend/conversation_system/store.py`:`upsert_subagent_session/get_subagent_session/list_subagent_sessions`;key `subagent_session:{user}:{sid}` JSON。
+- 2.1 `backend/agent/conversation/store.py`:`upsert_subagent_session/get_subagent_session/list_subagent_sessions`;key `subagent_session:{user}:{sid}` JSON。
 - 2.2 `server.py` 旧 `subagent_session_device` 旁写新表,读优先新表回退旧表。
 - 验收:往返一致;按 status 过滤。
 

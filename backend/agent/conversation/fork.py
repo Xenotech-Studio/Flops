@@ -1,0 +1,588 @@
+"""对话 fork（续聊）：把一个已存在的对话整段克隆为一个新对话。
+
+设计目标：新对话从一开始就带着源对话的完整上下文，agent 视角下就是"我们之前聊
+到 X，现在继续"。用户视角下"当前对话就是当前对话"，源对话只是出处。
+
+加密策略（per-conv K，wrapped K 仅作兜底，详见 docs/ENCRYPTION.md）：
+- 每个对话有独立的 K_conv。fork 时 client 现场生成 K_child，让消息密文从 K_parent
+  重加密到 K_child。client 把 K_parent 和 K_child 用 transport.pub 包好上送，
+  server 用 transport.priv 解出来跑 fork，用完即清 —— 跟 chat_v2 用 K_conv 的
+  lifecycle 同档（contextvar + finally clear，无 secure-zero，木桶效应对齐）。
+- child 顶层 meta 存 wrapped_parent_kconv = AES-GCM(K_parent, K_child)，client 算
+  好上送，server 只存 opaque blob。严格意义上 client 用 K_user 总能解所有 K_conv，
+  所以该字段冗余；但保留它做"父对话被删后 child 仍自包含访问父原文（如未来 lineage
+  awareness 功能 / 历史回看）"的兜底。
+
+trim 黑名单（fork 时静默丢弃，主对话保持纯净给 LLM 续聊用）：
+  1. 未配对的 assistant tool_call（没收到对应 tool_result）
+  2. 孤儿 tool_result（没有上游 tool_call）
+  3. content 和 tool_calls 都空的 assistant 消息（流式中断残留）
+  4. role=user 但 content 完全空的消息（极少见，安全保险）
+错误标记（metadata.error / aborted）的消息**保留** —— 错误本身也是对话信息。
+
+继承的元数据字段：agent_id / encrypted / flowtask_project_id / flowtask_folder_id /
+  active_skill_prompt / active_skill_user_injection / active_context_summary_id +
+  对应 compaction 记录。不继承：active_chat_v2_run_id（runtime）/ usage_stats（fork
+  后归零重新统计）/ bound_device_id / active_device_id / title_user_set（让 Title
+  agent 在 forked 标记下有自己的节奏）。
+
+UX 元数据：forked_from = {conv_id, msg_id, msg_index, source_title_snapshot,
+  source_agent_id, user_msg_count_at_fork}。其中 user_msg_count_at_fork 用于
+  title-agent guard（fork 后 user 新增 < 3 条时跳过自动起名）。lineage_root
+  指向整棵 fork 树的根，v1 写入不读，给 v2 lineage awareness 用。
+"""
+from __future__ import annotations
+
+import json
+import secrets
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple, cast
+
+from flops_agent.crypto.message_crypto import decrypt_message_for_use, encrypt_message_for_storage
+from .store import (
+    _decode_redis,  # pyright: ignore[reportPrivateUsage]
+    _generate_msg_id,  # pyright: ignore[reportPrivateUsage]
+    _hs_double_write_comp,  # pyright: ignore[reportPrivateUsage]
+    _hs_double_write_conv,  # pyright: ignore[reportPrivateUsage]
+    _hs_double_write_msg,  # pyright: ignore[reportPrivateUsage]
+    _meta_for_persistence,  # pyright: ignore[reportPrivateUsage]
+    add_conversation_to_flowtask_folder,
+    add_conversation_to_flowtask_project,
+    compaction_data_key,
+    compaction_order_key,
+    conversation_meta_key,
+    message_data_key,
+    message_order_key,
+)
+
+
+__all__ = [
+    "fork_conversation",
+    "descendants_key",
+    "FORKED_META_DROP_FIELDS",
+]
+
+
+def descendants_key(user_id: str, conversation_id: str) -> str:
+    """source conv 的 fork 子嗣索引（SET<child_conv_id>）。
+    v1 写入不读；给未来 lineage awareness（兄弟分支感知）用。
+    """
+    return f"conversation:{user_id}:{conversation_id}:descendants"
+
+
+# fork 时**不**带入新 conv 的字段（runtime state / 与新身份不符的标记）。
+# K_conv 相关字段（k_conv_blob）会在 fork 流程里被 caller 提供的 child 版本覆盖。
+FORKED_META_DROP_FIELDS = frozenset(
+    {
+        "id",
+        "created_at",
+        "updated_at",
+        "active_chat_v2_run_id",
+        "usage_stats",
+        "title_user_set",
+        # 与 conv 身份强绑定的 wire/key 字段：child 版本由 caller 通过新参数提供
+        "k_conv_blob",
+        "title",
+        "title_ciphertext",
+        # 父对话累积的 fork 元数据：child 这一份是自己的（child 的 forked_from 单独写）
+        "forked_from",
+        "lineage_root",
+        "wrapped_parent_kconv",
+        # 父对话 message_count（child 重算）
+        "message_count",
+    }
+)
+
+
+# --- 消息 trim（trim 黑名单见模块 docstring） ---------------------------------
+
+
+def _is_meaningful_user_msg(msg: Dict[str, Any]) -> bool:
+    """role=user 但 content 完全空 = trim。"""
+    if msg.get("role") != "user":
+        return True  # 非 user，本规则不裁
+    content = msg.get("content")
+    if content is None:
+        return False
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        # 多模态 content 数组：至少有一个非空 part 才算有意义
+        for part in cast(List[Any], content):
+            if isinstance(part, dict):
+                part = cast(Dict[str, Any], part)
+                t = part.get("text")
+                if isinstance(t, str) and t.strip():
+                    return True
+                if part.get("type") in ("image_url", "image", "input_image"):
+                    return True
+                if part.get("type") == "tool_use":
+                    return True
+            elif isinstance(part, str) and part.strip():
+                return True
+        return False
+    # 其它形态（罕见）保守保留
+    return True
+
+
+def _is_meaningful_assistant_msg(msg: Dict[str, Any]) -> bool:
+    """assistant 消息：content 空 + tool_calls 空 → trim（流式中断残留）。"""
+    if msg.get("role") != "assistant":
+        return True
+    content = msg.get("content")
+    tool_calls = msg.get("tool_calls")
+    has_content = False
+    if isinstance(content, str):
+        has_content = bool(content.strip())
+    elif isinstance(content, list):
+        has_content = any(
+            (isinstance(p, dict) and (cast(Dict[str, Any], p).get("text") or "").strip())
+            or (isinstance(p, str) and p.strip())
+            for p in cast(List[Any], content)
+        )
+    elif content not in (None, ""):
+        has_content = True
+    has_tool_calls = isinstance(tool_calls, list) and len(cast(List[Any], tool_calls)) > 0
+    return has_content or has_tool_calls
+
+
+def _is_error_aborted(msg: Dict[str, Any]) -> bool:
+    """metadata 里带 error / aborted 标记 → trim。"""
+    meta = msg.get("metadata")
+    if not isinstance(meta, dict):
+        return False
+    meta = cast(Dict[str, Any], meta)
+    for k in ("error", "aborted", "is_error", "is_aborted"):
+        v = meta.get(k)
+        if v is True or (isinstance(v, str) and v.strip()):
+            return True
+    return False
+
+
+def _trim_messages_for_fork(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按 trim 黑名单丢弃不该带入新 conv 的消息，保留语义连续性。
+
+    顺序：
+      1. 先丢 empty user / empty assistant / error-aborted
+      2. 再扫一遍 tool_call ↔ tool_result 配对，丢孤儿
+         （第 1 步如果先丢了某条 assistant，它原本绑定的 tool_result 在第 2 步会变孤儿被丢）
+    """
+    # Phase 1: pointwise filters
+    phase1: List[Dict[str, Any]] = []
+    for m in messages:
+        if _is_error_aborted(m):
+            continue
+        if not _is_meaningful_user_msg(m):
+            continue
+        if not _is_meaningful_assistant_msg(m):
+            continue
+        phase1.append(m)
+
+    # Phase 2: tool_call ↔ tool_result pairing
+    # 收集 phase1 里 assistant.tool_calls[*].id 的全集（pending），按 tool_call_id 配对
+    pending_call_ids: set[str] = set()
+    for m in phase1:
+        if m.get("role") == "assistant":
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in cast(List[Any], tcs):
+                    if isinstance(tc, dict):
+                        tc = cast(Dict[str, Any], tc)
+                        tcid = tc.get("id")
+                        if isinstance(tcid, str) and tcid:
+                            pending_call_ids.add(tcid)
+        elif m.get("role") == "tool":
+            # 暂时不动 — pending_call_ids 收齐后再判定
+            pass
+
+    # 收集 phase1 里 tool 消息的 tool_call_id 全集
+    seen_result_ids: set[str] = set()
+    for m in phase1:
+        if m.get("role") == "tool":
+            tcid = m.get("tool_call_id")
+            if isinstance(tcid, str) and tcid:
+                seen_result_ids.add(tcid)
+
+    # 孤儿 tool_call：assistant.tool_calls 里的 id 没有对应的 tool 消息回应
+    # 孤儿 tool_result：tool.tool_call_id 没有上游 assistant.tool_calls[*].id
+    orphan_call_ids = pending_call_ids - seen_result_ids
+    orphan_result_ids = seen_result_ids - pending_call_ids
+
+    out: List[Dict[str, Any]] = []
+    for m in phase1:
+        if m.get("role") == "assistant":
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                tcs = cast(List[Any], tcs)
+                # 如果该 assistant 的 tool_calls 全部都是孤儿 → 看 content 是否有意义
+                tc_ids: List[str] = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc = cast(Dict[str, Any], tc)
+                    tcid_val = tc.get("id")
+                    if isinstance(tcid_val, str):
+                        tc_ids.append(tcid_val)
+                if tc_ids and all(tid in orphan_call_ids for tid in tc_ids):
+                    # 整条都是未完成 tool_call。content 有意义则把 tool_calls 去掉留 text；
+                    # content 也没东西则整条丢
+                    new_m = dict(m)
+                    new_m.pop("tool_calls", None)
+                    if _is_meaningful_assistant_msg(new_m):
+                        out.append(new_m)
+                    continue
+                # 部分孤儿 tool_call：把孤儿条目从 tool_calls 里剔除
+                if any(tid in orphan_call_ids for tid in tc_ids):
+                    new_m = dict(m)
+                    new_tcs: List[Any] = []
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        tc = cast(Dict[str, Any], tc)
+                        if tc.get("id") not in orphan_call_ids:
+                            new_tcs.append(tc)
+                    new_m["tool_calls"] = new_tcs
+                    out.append(new_m)
+                    continue
+        elif m.get("role") == "tool":
+            tcid = m.get("tool_call_id")
+            if isinstance(tcid, str) and tcid in orphan_result_ids:
+                continue
+        out.append(m)
+
+    return out
+
+
+# --- 主流程 ----------------------------------------------------------------
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat()
+
+
+def _new_cid() -> str:
+    return secrets.token_hex(16)
+
+
+def _read_source_messages_and_compactions(
+    r: Any, user_id: str, src_cid: str
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    order_k = message_order_key(user_id, src_cid)
+    msg_ids: List[Any] = r.lrange(order_k, 0, -1) or []
+    messages: List[Dict[str, Any]] = []
+    for raw_mid in msg_ids:
+        mid = _decode_redis(raw_mid) or ""
+        if not mid:
+            continue
+        blob = _decode_redis(r.get(message_data_key(user_id, src_cid, mid)))
+        if not blob:
+            continue
+        try:
+            one = json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(one, dict):
+            messages.append(cast(Dict[str, Any], one))
+
+    comp_k = compaction_order_key(user_id, src_cid)
+    cids: List[Any] = r.lrange(comp_k, 0, -1) or []
+    compactions: List[Dict[str, Any]] = []
+    for raw_cid in cids:
+        cid = _decode_redis(raw_cid) or ""
+        if not cid:
+            continue
+        cb = _decode_redis(r.get(compaction_data_key(user_id, src_cid, cid)))
+        if not cb:
+            continue
+        try:
+            rec = json.loads(cb)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            compactions.append(cast(Dict[str, Any], rec))
+    return messages, compactions
+
+
+def _encrypt_plaintext_messages(
+    plain_messages: List[Dict[str, Any]],
+    k_child: bytes,
+    encrypted: bool,
+) -> List[Dict[str, Any]]:
+    """已经解密为明文形态的消息列表 → 用 K_child 重加密落地形态。
+    encrypted=False 时原样 deep-copy 返回。"""
+    if not encrypted:
+        return [dict(m) for m in plain_messages]
+    out: List[Dict[str, Any]] = []
+    for m in plain_messages:
+        out.append(encrypt_message_for_storage(dict(m), k_child))
+    return out
+
+
+def _transcrypt_compactions(
+    compactions: List[Dict[str, Any]],
+    k_parent: bytes,
+    k_child: bytes,
+    encrypted: bool,
+) -> List[Dict[str, Any]]:
+    """compaction 记录目前没有加密字段（context_summary 文本明文存），
+    原样 copy 即可。预留接口供将来字段加密化。"""
+    return [dict(rec) for rec in compactions]
+
+
+def _allocate_new_msg_ids(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """给新 conv 命名空间下的消息分配新 _msg_id，重写 _parent_msg_id 链。
+    保留 _msg_index 由 _write_*_for_fork 重新分配。"""
+    out: List[Dict[str, Any]] = []
+    prev_new_id: Optional[str] = None
+    for m in messages:
+        new_m = dict(m)
+        new_m.pop("_msg_id", None)
+        new_m.pop("_msg_index", None)
+        new_m.pop("_parent_msg_id", None)
+        nid = _generate_msg_id()
+        new_m["_msg_id"] = nid
+        new_m["_parent_msg_id"] = prev_new_id
+        out.append(new_m)
+        prev_new_id = nid
+    return out
+
+
+def _write_new_conv_pipeline(
+    r: Any,
+    user_id: str,
+    new_cid: str,
+    meta: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    compactions: List[Dict[str, Any]],
+    src_cid: str,
+) -> None:
+    """原子写入：新 conv meta + message_order + 所有 message:* + compaction_order + 所有
+    compaction:* + descendants 索引 + user 会话集合。
+
+    用 Redis pipeline(transaction=True) 保证整批要么全成要么全失败（exec 阶段）。
+    """
+    pipe = r.pipeline(transaction=True)
+
+    # 1. meta
+    persist_meta = _meta_for_persistence(meta)
+    pipe.set(
+        conversation_meta_key(user_id, new_cid),
+        json.dumps(persist_meta, ensure_ascii=False),
+    )
+
+    # 2. messages
+    order_k = message_order_key(user_id, new_cid)
+    pipe.delete(order_k)
+    for idx, m in enumerate(messages):
+        m["_msg_index"] = idx
+        mid = m["_msg_id"]
+        pipe.set(
+            message_data_key(user_id, new_cid, mid),
+            json.dumps(m, ensure_ascii=False),
+        )
+        pipe.rpush(order_k, mid)
+
+    # 3. compactions
+    comp_order_k = compaction_order_key(user_id, new_cid)
+    pipe.delete(comp_order_k)
+    for rec in compactions:
+        cid = rec.get("id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        pipe.set(
+            compaction_data_key(user_id, new_cid, cid),
+            json.dumps(rec, ensure_ascii=False),
+        )
+        pipe.rpush(comp_order_k, cid)
+
+    # 4. user 会话集合
+    pipe.sadd(f"conversations:{user_id}", new_cid)
+
+    # 5. 源 conv 的 fork 子嗣索引（v2 lineage awareness 用，v1 写不读）
+    pipe.sadd(descendants_key(user_id, src_cid), new_cid)
+
+    pipe.execute()
+
+    # SQLite dual-write：与 store.py 所有写路径同款纪律。fork 早于 hybrid 迁移，
+    # 此前只写 legacy Redis keyspace（conversation:* / message:*），从不落 SQLite；
+    # 而 fork 后 caller 立刻 hybrid_store.load_merged_conversation() reload 走的是
+    # SQLite canonical，读不到 → "fork succeeded but conversation reload failed" 500。
+    # 这里补齐 conv meta / messages / compactions 三类的 SQLite 镜像，与 Redis 同源。
+    _hs_double_write_conv(user_id, new_cid, persist_meta)
+    for idx, m in enumerate(messages):
+        _hs_double_write_msg(user_id, new_cid, m, idx)
+    for rec in compactions:
+        _hs_double_write_comp(new_cid, rec)
+
+
+def fork_conversation(
+    r: Any,
+    user_id: str,
+    src_cid: str,
+    *,
+    k_parent: Optional[bytes],
+    k_child: Optional[bytes],
+    k_child_blob_b64: Optional[str],
+    new_title_ciphertext: Optional[str],
+    new_title_plain: Optional[str],
+    wrapped_parent_kconv_b64: Optional[str],
+    source_title_ciphertext: Optional[str] = None,
+) -> Dict[str, Any]:
+    """把 src_cid 整段 fork 出一个新 conv，返回新 conv 的 cid + meta。
+
+    加密对话（src.encrypted=True）：
+      - k_parent / k_child 必须提供（32B 各自）
+      - k_child_blob_b64 = AES-GCM(K_child, K_user)，client 算好（与 /new 同款）
+      - new_title_ciphertext = AES-GCM(plain_title + "（续）", K_child)
+      - wrapped_parent_kconv_b64 = AES-GCM(K_parent_bytes, K_child)，client 算好
+    明文对话（src.encrypted=False）：
+      - 上述加密参数全部不需要；title 用 new_title_plain 直接落明文
+
+    抛 ValueError 表示输入不合法（caller 转 400）；其它异常 caller 转 500。
+    """
+    src_key = conversation_meta_key(user_id, src_cid)
+    if not r.exists(src_key):
+        raise ValueError("source conversation not found")
+
+    raw = _decode_redis(r.get(src_key))
+    if not raw:
+        raise ValueError("source conversation not readable")
+    try:
+        src_meta = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"source meta corrupted: {e}")
+    if not isinstance(src_meta, dict):
+        raise ValueError("source meta not a dict")
+    src_meta = cast(Dict[str, Any], src_meta)
+
+    src_encrypted = bool(src_meta.get("encrypted"))
+
+    # 加密路径参数校验
+    if src_encrypted:
+        if not isinstance(k_parent, (bytes, bytearray)) or len(k_parent) != 32:
+            raise ValueError("k_parent must be 32 bytes for encrypted source")
+        if not isinstance(k_child, (bytes, bytearray)) or len(k_child) != 32:
+            raise ValueError("k_child must be 32 bytes for encrypted source")
+        if not isinstance(k_child_blob_b64, str) or not k_child_blob_b64.strip():
+            raise ValueError("k_child_blob is required for encrypted source")
+        if not isinstance(new_title_ciphertext, str) or not new_title_ciphertext.strip():
+            raise ValueError("new_title_ciphertext is required for encrypted source")
+        if not isinstance(wrapped_parent_kconv_b64, str) or not wrapped_parent_kconv_b64.strip():
+            raise ValueError("wrapped_parent_kconv is required for encrypted source")
+    else:
+        if not isinstance(new_title_plain, str) or not new_title_plain.strip():
+            raise ValueError("new_title is required for plaintext source")
+
+    # 读取源全部消息 + compactions
+    src_messages, src_compactions = _read_source_messages_and_compactions(r, user_id, src_cid)
+
+    # Step 1: 解密到明文（加密 conv 才需要；明文 conv 就是 dict copy）
+    if src_encrypted:
+        plaintext_messages: List[Dict[str, Any]] = [
+            decrypt_message_for_use(m, k_parent or b"")
+            for m in src_messages
+        ]
+    else:
+        plaintext_messages = [dict(m) for m in src_messages]
+
+    # Step 2: trim 黑名单过滤（在明文上做 —— 才能看清 content/tool_calls 配对）
+    trimmed_plain = _trim_messages_for_fork(plaintext_messages)
+
+    # Step 3: 用 K_child 重新加密（如果 encrypted），并分配新 _msg_id 链
+    transcrypted_messages = _encrypt_plaintext_messages(
+        trimmed_plain, k_child or b"", src_encrypted
+    )
+    final_messages = _allocate_new_msg_ids(transcrypted_messages)
+
+    # compaction 记录：暂无加密字段，原样 copy
+    transcrypted_compactions = _transcrypt_compactions(
+        src_compactions, k_parent or b"", k_child or b"", src_encrypted
+    )
+
+    # 构造 child meta
+    child_cid = _new_cid()
+    now = _now_iso()
+
+    child_meta: Dict[str, Any] = {}
+    for k, v in src_meta.items():
+        if k in FORKED_META_DROP_FIELDS:
+            continue
+        child_meta[k] = v
+    child_meta["id"] = child_cid
+    child_meta["user_id"] = user_id
+    child_meta["created_at"] = now
+    child_meta["updated_at"] = now
+    child_meta["message_count"] = len(final_messages)
+
+    # title
+    if src_encrypted:
+        child_meta["encrypted"] = True
+        child_meta["k_conv_blob"] = k_child_blob_b64
+        child_meta["title_ciphertext"] = new_title_ciphertext
+        child_meta["wrapped_parent_kconv"] = wrapped_parent_kconv_b64
+        # title 字段同时给个占位 —— server 端列表 endpoint / 老 client 都按 bracket
+        # 访问 conv["title"]，缺字段会 KeyError → 500。客户端拿到后用 title_ciphertext
+        # 解出真正 title 覆盖；解不出来就显示这个占位。跟新建加密 conv 的占位 "新对话"
+        # 是同款策略。
+        child_meta["title"] = "新对话"
+    else:
+        child_meta["title"] = (new_title_plain or "").strip() or "新对话"
+
+    # forked_from + lineage_root
+    # 源 title 快照（child UI 显示"来自 X" tag 用，源后改名不跟随）：
+    #   - 加密 conv：客户端把 src plain title 用 K_child 重加密发上来（与正文消息同款），
+    #     存为 source_title_ciphertext；client 渲染时用 K_child 解。server 看不到明文。
+    #     若 client 没传，则 UI 退化为"由其它对话续聊而来"占位（不影响功能）。
+    #   - 明文 conv：source title 本身就是明文字段，直接快照
+    source_title_snapshot_plain: Optional[str] = None
+    source_title_snapshot_ct: Optional[str] = None
+    if src_encrypted:
+        if isinstance(source_title_ciphertext, str) and source_title_ciphertext.strip():
+            source_title_snapshot_ct = source_title_ciphertext.strip()
+    else:
+        source_title_snapshot_plain = (src_meta.get("title") or "").strip() or None
+
+    user_msg_count_at_fork = sum(
+        1 for m in final_messages if m.get("role") == "user"
+    )
+    last_msg_id = final_messages[-1].get("_msg_id") if final_messages else None
+    last_msg_index = len(final_messages) - 1 if final_messages else -1
+
+    child_meta["forked_from"] = {
+        "conv_id": src_cid,
+        "msg_id": last_msg_id,
+        "msg_index": last_msg_index,
+        "source_title_snapshot": source_title_snapshot_plain,
+        "source_title_ciphertext": source_title_snapshot_ct,
+        "source_agent_id": src_meta.get("bound_agent_id") or src_meta.get("agent_id") or None,
+        "user_msg_count_at_fork": user_msg_count_at_fork,
+        "forked_at": now,
+    }
+    # lineage_root：源 conv 是否也是 fork 出来的？是 → 沿用其 lineage_root；
+    # 否则 → 源 conv 自己就是根
+    src_lineage_root = None
+    src_fork_meta = src_meta.get("forked_from")
+    if isinstance(src_fork_meta, dict):
+        src_lineage_root = src_meta.get("lineage_root")
+    child_meta["lineage_root"] = (src_lineage_root or src_cid)
+
+    # 写入
+    _write_new_conv_pipeline(
+        r, user_id, child_cid, child_meta, final_messages, transcrypted_compactions, src_cid
+    )
+
+    # FlowTask 反向索引同步（继承自源 conv）
+    ftpid = (child_meta.get("flowtask_project_id") or "").strip() if isinstance(child_meta.get("flowtask_project_id"), str) else ""
+    if ftpid:
+        try:
+            add_conversation_to_flowtask_project(r, user_id, ftpid, child_cid)
+        except Exception:
+            pass
+    ftfid = (child_meta.get("flowtask_folder_id") or "").strip() if isinstance(child_meta.get("flowtask_folder_id"), str) else ""
+    if ftfid:
+        try:
+            add_conversation_to_flowtask_folder(r, user_id, ftfid, child_cid)
+        except Exception:
+            pass
+
+    return {"id": child_cid, "meta": child_meta, "message_count": len(final_messages)}

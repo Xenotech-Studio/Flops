@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from memory_system.phases import (  # noqa: E402
+from agent.memory.phases import (  # noqa: E402
     EXECUTE,
     NUDGE,
     PHASE_ORDER,

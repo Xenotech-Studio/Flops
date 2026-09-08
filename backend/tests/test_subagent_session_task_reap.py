@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from redis import Redis
 
-from conversation_system.store import (
+from agent.conversation.store import (
     upsert_subagent_session, set_subagent_task_assoc, get_subagent_task_assoc,
     add_running_bg_task, has_running_bg_tasks,
     add_running_bg_task_device_index, get_running_bg_tasks_for_device,

@@ -22,7 +22,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from conversation_system.interrupt_helpers import (  # noqa: E402
+from agent.conversation.interrupt_helpers import (  # noqa: E402
     resolve_pending_interaction,
     conv_titles_req_key,
     conv_access_req_key,
@@ -143,7 +143,7 @@ def test_suspend_truncated_tool_calls_survive_encrypt_roundtrip():
 
 def test_flops_session_truncate_pops_stale_ciphertext():
     """FlopsSession.truncate_tool_calls_after（内核挂起路径调的截尾）必须顺手清掉旧密文。"""
-    from conversation_system.flops_session import FlopsSession
+    from agent.conversation.flops_session import FlopsSession
     s = FlopsSession("c1", owner_id=U)
     s.messages.append({"role": "user", "content": "hi"})
     s.messages.append({"role": "assistant", "content": None, "tool_calls_ciphertext": "stale",
@@ -320,7 +320,7 @@ def test_access_via_get_session_expired_hint_is_tool_neutral():
 # ───────────── L0: stage_authorization_suspend（截断 + 标记 + 落库） ─────────────
 
 def test_stage_authorization_suspend_truncates_and_marks():
-    from conversation_system.flops_runner import (
+    from agent.conversation.flops_runner import (
         stage_authorization_suspend, set_conversation_store,
     )
     set_conversation_store(_FakeStore())

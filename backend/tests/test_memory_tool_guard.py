@@ -11,8 +11,8 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from memory_system.phases import PHASE_ORDER  # noqa: E402
-from memory_system.tool_guard import (  # noqa: E402
+from agent.memory.phases import PHASE_ORDER  # noqa: E402
+from agent.memory.tool_guard import (  # noqa: E402
     PHASE_ALLOWED_TARGETS,
     allowed_targets,
     conversation_phase_file_refusal as conv_refusal,

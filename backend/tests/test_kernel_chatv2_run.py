@@ -16,11 +16,11 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from conversation_system import chatv2_run as cr  # noqa: E402
-from conversation_system.kernel_chatv2 import KernelChatV2Run  # noqa: E402
-from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
+from agent.conversation import chatv2_run as cr  # noqa: E402
+from agent.conversation.kernel_chatv2 import KernelChatV2Run  # noqa: E402
+from agent.llm.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
-from llm_system.stream_coalescer_impl import sse_inject_replay_cursor  # noqa: E402
+from agent.llm.stream_coalescer_impl import sse_inject_replay_cursor  # noqa: E402
 
 
 def sse(d):

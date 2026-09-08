@@ -1,0 +1,1114 @@
+"""
+Model catalog, pricing reference, and user model preference helpers.
+
+Extracted from server.py to break the 15k-line monolith.  All functions
+that reference Redis use ``redis_clients.redis_client_user`` (set at startup).
+"""
+import json
+from typing import Iterable, Optional, Dict, List, Set, Tuple, Any, Union, cast
+
+from fastapi import HTTPException
+
+
+try:
+    from subsystems.resource_node.manager import resource_node_hub as _resource_node_hub
+except Exception:
+    _resource_node_hub = None  # type: ignore
+
+
+from infra import redis_clients
+from agent.llm.model_identity import (
+    OFFICIAL_OWNER,
+    make_model_id,
+    market_id_of,
+    split_owner,
+)
+from agent.llm import official_subscription, user_provider_keys
+
+try:
+    from agent.llm.thinking_config import (
+        supported_strengths_for_model as _supported_thinking_strengths,
+    )
+except Exception:
+    _supported_thinking_strengths = lambda m: []  # type: ignore
+
+
+AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
+    # --- OpenRouter 文本（需 LITELLM_OPENROUTER_API_KEY；id 以 OpenRouter 模型清单为准）---
+    "Qwen Plus": "openrouter/qwen/qwen-plus",
+    "Qwen3 Max": "openrouter/qwen/qwen3-max",
+    "Qwen Max Thinking": "openrouter/qwen/qwen3-max-thinking",
+    "Qwen3 Coder Flash": "openrouter/qwen/qwen3-coder-flash",
+    "Claude Opus 4.8": "openrouter/anthropic/claude-opus-4.8",
+    "Claude Opus 4.7": "openrouter/anthropic/claude-opus-4.7",
+    "Claude Opus 4.6": "openrouter/anthropic/claude-opus-4.6",
+    "Claude Opus 4.6 Fast": "openrouter/anthropic/claude-opus-4.6-fast",
+    "Claude Sonnet 4.6": "openrouter/anthropic/claude-sonnet-4.6",
+    "Claude Haiku 4.5": "openrouter/anthropic/claude-haiku-4.5",
+    "Claude Opus 4.5": "openrouter/anthropic/claude-opus-4.5",
+    "GPT-5.3 Chat": "openrouter/openai/gpt-5.3-chat",
+    "GPT-5.3 Codex": "openrouter/openai/gpt-5.3-codex",
+    "GPT-5.4": "openrouter/openai/gpt-5.4",
+    "GPT-5.4 Mini": "openrouter/openai/gpt-5.4-mini",
+    "GPT-4o Mini": "openrouter/openai/gpt-4o-mini",
+    "Kimi K2.6": "openrouter/moonshotai/kimi-k2.6",
+    "GLM 5.1": "openrouter/z-ai/glm-5.1",
+    "GLM 4.7": "openrouter/z-ai/glm-4.7",
+    "DeepSeek V3.2": "openrouter/deepseek/deepseek-v3.2",
+    "DeepSeek R1 0528": "openrouter/deepseek/deepseek-r1-0528",
+    "Gemini 2.5 Flash": "openrouter/google/gemini-2.5-flash",
+    "Gemini 2.5 Pro": "openrouter/google/gemini-2.5-pro",
+    "Gemini 3.1 Pro Preview": "openrouter/google/gemini-3.1-pro-preview",
+    "Grok 4.1 Fast": "openrouter/x-ai/grok-4.1-fast",
+    "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
+    "Mistral Small 3.2": "openrouter/mistralai/mistral-small-3.2-24b-instruct",
+    # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
+    "MiniMax M2.5": "minimax/MiniMax-M2.5",
+    "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
+    "MiniMax M2.1": "minimax/MiniMax-M2.1",
+    "MiniMax M2.1 极速": "minimax/MiniMax-M2.1-highspeed",
+    "MiniMax M2": "minimax/MiniMax-M2",
+    # --- Qwen 直连 DashScope（需配置 DASHSCOPE_API_KEY）；模型 id 见上方「阿里云百炼模型名称」链接 ---
+    "Qwen Plus 直连": "dashscope/qwen-plus",
+    "Qwen 3.6 Plus 直连": "dashscope/qwen3.6-plus",
+    "Qwen 3.7 Max 直连": "dashscope/qwen3.7-max",
+    "Qwen Turbo 直连": "dashscope/qwen-turbo",
+    "Qwen Max 直连": "dashscope/qwen-max",
+    "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
+    # --- DeepSeek 官方 API（需配置 DEEPSEEK_API_KEY；模型 id 以官网 GET /v1/models 或文档为准）---
+    "DeepSeek V4 Pro 直连": "deepseek/deepseek-v4-pro",
+    "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
+    "DeepSeek Chat 直连": "deepseek/deepseek-chat",
+    "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
+    # --- 智谱 GLM 直连 BigModel（BYOK：用户自配 open.bigmodel.cn API Key，也可配 ZHIPU_API_KEY 做后台兜底）---
+    # OpenAI 兼容口 https://open.bigmodel.cn/api/paas/v4，plain Bearer 鉴权（无需 JWT 交换）；
+    # 模型 id 见 https://docs.bigmodel.cn/cn/guide/develop/openai/introduction
+    "GLM-5.3 直连": "zhipu/glm-5.3",
+    "GLM-5.3 Flash 直连": "zhipu/glm-5.3-flash",
+    "GLM-5.2 直连": "zhipu/glm-5.2",
+    "GLM-4.6 直连": "zhipu/glm-4.6",
+    # --- 智谱 GLM Coding Plan（订阅套餐，积分制；BYOK 用户自配 open.bigmodel.cn key，须已订阅 Coding Plan）---
+    # 专属 coding 口 https://open.bigmodel.cn/api/coding/paas/v4，伪装 Claude Code CLI 调用；套餐内仅这两个模型。
+    "GLM-5.3 套餐": "zhipu-coding/glm-5.3",
+    "GLM-5.3 Flash 套餐": "zhipu-coding/glm-5.3-flash",
+    # --- Kimi Code API（需配置 KIMICODE_API_KEY；https://www.kimi.com/code/docs/models）---
+    "Kimi K3 (Code)": "kimicode/k3",
+    "Kimi K2.7 Code": "kimicode/kimi-for-coding",
+    "Kimi K2.7 Code 极速": "kimicode/kimi-for-coding-highspeed",
+    # --- 百炼订阅 Token Plan 团队版（已停用，改用 Qwen 直连 DashScope）---
+    # 专属 OpenAI 兼容口 token-plan.cn-beijing.maas.aliyuncs.com；仅文本生成类（图像生成模型走独立接口，不在此列）。
+    # 模型 id 为精确字符串白名单，逐字符匹配，版本号差一个字符即不支持。
+    # "百炼订阅 Qwen3.7 Max": "bailianplan/qwen3.7-max",
+    # "百炼订阅 Qwen3.6 Plus": "bailianplan/qwen3.6-plus",
+    # "百炼订阅 Qwen3.6 Flash": "bailianplan/qwen3.6-flash",
+    # "百炼订阅 DeepSeek V4 Pro": "bailianplan/deepseek-v4-pro",
+    # "百炼订阅 DeepSeek V4 Flash": "bailianplan/deepseek-v4-flash",
+    # "百炼订阅 DeepSeek V3.2": "bailianplan/deepseek-v3.2",
+    # "百炼订阅 Kimi K2.6": "bailianplan/kimi-k2.6",
+    # "百炼订阅 Kimi K2.5": "bailianplan/kimi-k2.5",
+    # "百炼订阅 GLM-5.1": "bailianplan/glm-5.1",
+    # "百炼订阅 GLM-5": "bailianplan/glm-5",
+    # "百炼订阅 MiniMax-M2.5": "bailianplan/MiniMax-M2.5",
+    # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
+    "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
+    "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
+    "BoundlessAI Kimi K2.5": "boundlessai/Pro/moonshotai/Kimi-K2.5",
+    "BoundlessAI GLM-4.7": "boundlessai/Pro/zai-org/GLM-4.7",
+    "BoundlessAI DeepSeek V3.2": "boundlessai/deepseek-ai/DeepSeek-V3.2",
+    "BoundlessAI DeepSeek V3.2 Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2",
+    "BoundlessAI DeepSeek V3.1 Terminus": "boundlessai/deepseek-ai/DeepSeek-V3.1-Terminus",
+    "BoundlessAI DeepSeek V3.1 Terminus Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-V3.1-Terminus",
+    "BoundlessAI Qwen3.5 397B": "boundlessai/Qwen/Qwen3.5-397B-A17B",
+    "BoundlessAI Qwen3.5 122B": "boundlessai/Qwen/Qwen3.5-122B-A10B",
+    "BoundlessAI Qwen3.5 35B": "boundlessai/Qwen/Qwen3.5-35B-A3B",
+    "BoundlessAI Qwen3.5 27B": "boundlessai/Qwen/Qwen3.5-27B",
+    "BoundlessAI Qwen3.5 9B": "boundlessai/Qwen/Qwen3.5-9B",
+    "BoundlessAI Qwen3.5 4B": "boundlessai/Qwen/Qwen3.5-4B",
+    "BoundlessAI DeepSeek R1": "boundlessai/deepseek-ai/DeepSeek-R1",
+    "BoundlessAI DeepSeek R1 Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-R1",
+    "BoundlessAI DeepSeek V3": "boundlessai/deepseek-ai/DeepSeek-V3",
+    "BoundlessAI DeepSeek V3 Pro": "boundlessai/Pro/deepseek-ai/DeepSeek-V3",
+    "BoundlessAI MiniMax M2.1": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.1",
+    "BoundlessAI Step 3.5 Flash": "boundlessai/stepfun-ai/Step-3.5-Flash",
+    "BoundlessAI Kimi K2 Thinking": "boundlessai/moonshotai/Kimi-K2-Thinking",
+    "BoundlessAI Kimi K2 Thinking Pro": "boundlessai/Pro/moonshotai/Kimi-K2-Thinking",
+    "BoundlessAI GLM-4.6": "boundlessai/zai-org/GLM-4.6",
+    "BoundlessAI KAT-Dev": "boundlessai/Kwaipilot/KAT-Dev",
+    "BoundlessAI Kimi K2 Instruct": "boundlessai/moonshotai/Kimi-K2-Instruct-0905",
+    "BoundlessAI Kimi K2 Instruct Pro": "boundlessai/Pro/moonshotai/Kimi-K2-Instruct-0905",
+    "BoundlessAI Qwen Next 80B Instruct": "boundlessai/Qwen/Qwen3-Next-80B-A3B-Instruct",
+    "BoundlessAI Qwen Next 80B Thinking": "boundlessai/Qwen/Qwen3-Next-80B-A3B-Thinking",
+    "BoundlessAI Ring-flash 2.0": "boundlessai/inclusionAI/Ring-flash-2.0",
+    "BoundlessAI Ling-flash 2.0": "boundlessai/inclusionAI/Ling-flash-2.0",
+    "BoundlessAI Ling-mini 2.0": "boundlessai/inclusionAI/Ling-mini-2.0",
+    "BoundlessAI 腾讯混元 MT 7B": "boundlessai/tencent/Hunyuan-MT-7B",
+    "BoundlessAI 字节 Seed 36B": "boundlessai/ByteDance-Seed/Seed-OSS-36B-Instruct",
+    "BoundlessAI GLM-4.5V": "boundlessai/zai-org/GLM-4.5V",
+    "BoundlessAI GLM-4.5 Air": "boundlessai/zai-org/GLM-4.5-Air",
+    "BoundlessAI Qwen3 Coder 30B": "boundlessai/Qwen/Qwen3-Coder-30B-A3B-Instruct",
+    "BoundlessAI Qwen3 Coder 480B": "boundlessai/Qwen/Qwen3-Coder-480B-A35B-Instruct",
+    "BoundlessAI Qwen3 30B Thinking": "boundlessai/Qwen/Qwen3-30B-A3B-Thinking-2507",
+    "BoundlessAI Qwen3 30B Instruct": "boundlessai/Qwen/Qwen3-30B-A3B-Instruct-2507",
+    "BoundlessAI Qwen3 235B Thinking": "boundlessai/Qwen/Qwen3-235B-A22B-Thinking-2507",
+    "BoundlessAI Qwen3 235B Instruct": "boundlessai/Qwen/Qwen3-235B-A22B-Instruct-2507",
+    "BoundlessAI 百度文心 4.5": "boundlessai/baidu/ERNIE-4.5-300B-A47B",
+    "BoundlessAI 腾讯混元 A13B": "boundlessai/tencent/Hunyuan-A13B-Instruct",
+    "BoundlessAI DeepSeek R1 蒸馏 Qwen 8B": "boundlessai/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+    "BoundlessAI Qwen3 32B": "boundlessai/Qwen/Qwen3-32B",
+    "BoundlessAI Qwen3 14B": "boundlessai/Qwen/Qwen3-14B",
+    "BoundlessAI Qwen3 8B": "boundlessai/Qwen/Qwen3-8B",
+    "BoundlessAI GLM-Z1 32B": "boundlessai/THUDM/GLM-Z1-32B-0414",
+    "BoundlessAI GLM-4 32B": "boundlessai/THUDM/GLM-4-32B-0414",
+    "BoundlessAI GLM-Z1 9B": "boundlessai/THUDM/GLM-Z1-9B-0414",
+    "BoundlessAI GLM-4 9B": "boundlessai/THUDM/GLM-4-9B-0414",
+    "BoundlessAI QwQ 32B": "boundlessai/Qwen/QwQ-32B",
+    "BoundlessAI R1 蒸馏 Qwen 32B": "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+    "BoundlessAI R1 蒸馏 Qwen 14B": "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+    "BoundlessAI R1 蒸馏 Qwen 7B": "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    "BoundlessAI DeepSeek V2.5": "boundlessai/deepseek-ai/DeepSeek-V2.5",
+    "BoundlessAI Qwen2.5 Coder 32B": "boundlessai/Qwen/Qwen2.5-Coder-32B-Instruct",
+    "BoundlessAI Qwen2.5 72B 128K": "boundlessai/Qwen/Qwen2.5-72B-Instruct-128K",
+    "BoundlessAI Qwen2.5 72B": "boundlessai/Qwen/Qwen2.5-72B-Instruct",
+    "BoundlessAI Qwen2.5 32B": "boundlessai/Qwen/Qwen2.5-32B-Instruct",
+    "BoundlessAI Qwen2.5 14B": "boundlessai/Qwen/Qwen2.5-14B-Instruct",
+    "BoundlessAI Qwen2.5 7B": "boundlessai/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI Qwen2.5 Coder 7B": "boundlessai/Qwen/Qwen2.5-Coder-7B-Instruct",
+    "BoundlessAI InternLM2.5 7B": "boundlessai/internlm/internlm2_5-7b-chat",
+    "BoundlessAI Qwen2 7B": "boundlessai/Qwen/Qwen2-7B-Instruct",
+    "BoundlessAI GLM-4 9B Chat": "boundlessai/THUDM/glm-4-9b-chat",
+    "BoundlessAI LoRA Qwen2.5 32B": "boundlessai/LoRA/Qwen/Qwen2.5-32B-Instruct",
+    "BoundlessAI LoRA Qwen2.5 14B": "boundlessai/LoRA/Qwen/Qwen2.5-14B-Instruct",
+    "BoundlessAI Pro Qwen2.5 Coder 7B": "boundlessai/Pro/Qwen/Qwen2.5-Coder-7B-Instruct",
+    "BoundlessAI Pro Qwen2.5 7B": "boundlessai/Pro/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI LoRA Qwen2.5 72B": "boundlessai/LoRA/Qwen/Qwen2.5-72B-Instruct",
+    "BoundlessAI Pro Qwen2 7B": "boundlessai/Pro/Qwen/Qwen2-7B-Instruct",
+    "BoundlessAI LoRA Qwen2.5 7B": "boundlessai/LoRA/Qwen/Qwen2.5-7B-Instruct",
+    "BoundlessAI Pro GLM-4 9B Chat": "boundlessai/Pro/THUDM/glm-4-9b-chat",
+    # --- OpenRouter 免费档（报价以 OpenRouter 为准；以下 id 带 :free 多为 $0/M）---
+    "OpenRouter Free": "openrouter/free",
+    "Gemma 3 27B Free": "openrouter/google/gemma-3-27b-it:free",
+    "Llama 3.3 70B Free": "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+    "GLM 4.5 Air Free": "openrouter/z-ai/glm-4.5-air:free",
+    # --- 本地 flops/<ollama> 由 Resource Node 上报并集动态注入 catalog，不在此写死 ---
+}
+
+# 模型价格参考（仅供参考，实际价格以供应商实时为准）。
+# value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
+MODEL_PRICE_REFERENCE: Dict[str, Any] = {
+    # 免费 / 名义免费（0 = 免费；:free 模型）
+    "openrouter/free": 0,
+    "openrouter/google/gemma-3-27b-it:free": 0,
+    "openrouter/meta-llama/llama-3.3-70b-instruct:free": 0,
+    "openrouter/z-ai/glm-4.5-air:free": 0,
+    # flops/*、flopslocal/* 本地穿透：未单独列出的键在计价时按 0 处理（见 estimate_reference_cost_usd）
+    "flopslocal/llama3.2": 0,
+    # 按量计费（$/M input, $/M output，来自 OpenRouter 公开报价，仅供参考）
+    "openrouter/qwen/qwen-plus": {"input": 0.40, "output": 1.20},
+    "openrouter/qwen/qwen3-max": {"input": 0.78, "output": 3.90},
+    "openrouter/qwen/qwen3-max-thinking": {"input": 1.00, "output": 4.00},
+    "openrouter/qwen/qwen3-coder-flash": {"input": 0.20, "output": 0.98},
+    "openrouter/anthropic/claude-sonnet-4.6": {"input": 3.00, "output": 15.00},
+    "openrouter/anthropic/claude-haiku-4.5": {"input": 1.00, "output": 5.00},
+    "openrouter/anthropic/claude-opus-4.5": {"input": 5.00, "output": 25.00},
+    "openrouter/openai/gpt-5.3-chat": {"input": 1.75, "output": 14.00},
+    "openrouter/openai/gpt-5.3-codex": {"input": 1.75, "output": 14.00},
+    "openrouter/openai/gpt-5.4": {"input": 2.50, "output": 15.00},
+    "openrouter/openai/gpt-5.4-mini": {"input": 0.75, "output": 4.50},
+    "openrouter/openai/gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    "openrouter/moonshotai/kimi-k2.6": {"input": 0.80, "output": 3.50},
+    "openrouter/z-ai/glm-5.1": {"input": 1.05, "output": 3.50},
+    "openrouter/z-ai/glm-4.7": {"input": 0.38, "output": 1.74},
+    "openrouter/deepseek/deepseek-v3.2": {"input": 0.26, "output": 0.38},
+    "openrouter/deepseek/deepseek-r1-0528": {"input": 0.50, "output": 2.15},
+    "openrouter/google/gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+    "openrouter/google/gemini-2.5-pro": {"input": 1.25, "output": 10.00},
+    "openrouter/google/gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00},
+    "openrouter/x-ai/grok-4.1-fast": {"input": 0.20, "output": 0.50},
+    "openrouter/mistralai/mistral-large-2512": {"input": 0.50, "output": 1.50},
+    "openrouter/mistralai/mistral-small-3.2-24b-instruct": {"input": 0.08, "output": 0.20},
+    # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
+    "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
+    "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
+    "minimax/MiniMax-M2.1": {"input": 0.27, "output": 0.95},
+    "minimax/MiniMax-M2.1-highspeed": {"input": 0.27, "output": 1.90},
+    "minimax/MiniMax-M2": {"input": 0.26, "output": 1.00},
+    # DashScope 直连（元/百万 token 换算为 $ 约数，以阿里云为准）
+    "dashscope/qwen-plus": {"input": 0.20, "output": 0.60},
+    # qwen3.6-plus：与 qwen-plus / qwen3.5-plus 等同档阶梯计价（元/百万 token），此处沿用 qwen-plus 的 $/M 粗算占位
+    "dashscope/qwen3.6-plus": {"input": 0.20, "output": 0.60},
+    "dashscope/qwen-turbo": {"input": 0.08, "output": 0.20},
+    "dashscope/qwen-max": {"input": 0.80, "output": 2.40},
+    # qwen3.7-max：2026-05-21 上线，旗舰（万亿参数 MoE / 1M 输入 + 64K 输出 / thinking 默认开 / function calling）。
+    # 标牌价 $2.50/$7.50 per 1M（国际口径），国内挂牌后付费现行 5 折促销约 6/18 元/M ≈ $0.85/$2.55；以账单为准。
+    "dashscope/qwen3.7-max": {"input": 2.50, "output": 7.50},
+    # qwen3.5-27b：官方为阶梯计价且分地域；下列 $/M 非账单依据，仅为 Flops 用量估算占位。
+    # 未从控制台逐档抄表；曾按网传约 0.8/4.8 元每百万 Token、≈7 人民币/美元粗算。国际线路常见口径约 0.30/2.40 $/M，请以模型列表为准自行改数：
+    # https://help.aliyun.com/zh/model-studio/getting-started/models
+    "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
+    # DeepSeek 官方（$/M，取文档 cache miss 与输出价作粗算参考；V4 含缓存阶价，以账单为准）
+    "deepseek/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
+    # 智谱 BigModel 官方直连（$/M；官方美元口径，人民币挂牌另算，促销期更低，以账单为准）
+    # glm-5.3 / 5.2：$1.40 in / $4.40 out（缓存命中 $0.26）；flash 为 5.3 的十分之一档
+    "zhipu/glm-5.3": {"input": 1.40, "output": 4.40},
+    "zhipu/glm-5.2": {"input": 1.40, "output": 4.40},
+    "zhipu/glm-5.3-flash": {"input": 0.15, "output": 0.50},
+    "zhipu/glm-4.6": {"input": 0.60, "output": 2.20},
+    # 智谱 Coding Plan：积分制套餐，按 token $ 计价无意义（会算出假成本）→ 置 0，成本统计不计入
+    "zhipu-coding/glm-5.3": 0,
+    "zhipu-coding/glm-5.3-flash": 0,
+    # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
+    # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
+    "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
+    "bailianplan/qwen3.6-plus": {"input": 0.20, "output": 0.60},
+    "bailianplan/qwen3.6-flash": {"input": 0.08, "output": 0.20},
+    "bailianplan/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    "bailianplan/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "bailianplan/deepseek-v3.2": {"input": 0.26, "output": 0.38},
+    "bailianplan/kimi-k2.6": {"input": 0.80, "output": 3.50},
+    "bailianplan/kimi-k2.5": {"input": 0.60, "output": 2.50},
+    "bailianplan/glm-5.1": {"input": 1.05, "output": 3.50},
+    "bailianplan/glm-5": {"input": 0.60, "output": 2.20},
+    "bailianplan/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
+    # BoundlessAI 政府公益项目，所有模型免费
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 0,
+    "boundlessai/Pro/zai-org/GLM-5": 0,
+    "boundlessai/Pro/moonshotai/Kimi-K2.5": 0,
+    "boundlessai/Pro/zai-org/GLM-4.7": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V3.2": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V3.1-Terminus": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3.1-Terminus": 0,
+    "boundlessai/Qwen/Qwen3.5-397B-A17B": 0,
+    "boundlessai/Qwen/Qwen3.5-122B-A10B": 0,
+    "boundlessai/Qwen/Qwen3.5-35B-A3B": 0,
+    "boundlessai/Qwen/Qwen3.5-27B": 0,
+    "boundlessai/Qwen/Qwen3.5-9B": 0,
+    "boundlessai/Qwen/Qwen3.5-4B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-R1": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V3": 0,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3": 0,
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.1": 0,
+    "boundlessai/stepfun-ai/Step-3.5-Flash": 0,
+    "boundlessai/moonshotai/Kimi-K2-Thinking": 0,
+    "boundlessai/Pro/moonshotai/Kimi-K2-Thinking": 0,
+    "boundlessai/zai-org/GLM-4.6": 0,
+    "boundlessai/Kwaipilot/KAT-Dev": 0,
+    "boundlessai/moonshotai/Kimi-K2-Instruct-0905": 0,
+    "boundlessai/Pro/moonshotai/Kimi-K2-Instruct-0905": 0,
+    "boundlessai/Qwen/Qwen3-Next-80B-A3B-Instruct": 0,
+    "boundlessai/Qwen/Qwen3-Next-80B-A3B-Thinking": 0,
+    "boundlessai/inclusionAI/Ring-flash-2.0": 0,
+    "boundlessai/inclusionAI/Ling-flash-2.0": 0,
+    "boundlessai/inclusionAI/Ling-mini-2.0": 0,
+    "boundlessai/tencent/Hunyuan-MT-7B": 0,
+    "boundlessai/ByteDance-Seed/Seed-OSS-36B-Instruct": 0,
+    "boundlessai/zai-org/GLM-4.5V": 0,
+    "boundlessai/zai-org/GLM-4.5-Air": 0,
+    "boundlessai/Qwen/Qwen3-Coder-30B-A3B-Instruct": 0,
+    "boundlessai/Qwen/Qwen3-Coder-480B-A35B-Instruct": 0,
+    "boundlessai/Qwen/Qwen3-30B-A3B-Thinking-2507": 0,
+    "boundlessai/Qwen/Qwen3-30B-A3B-Instruct-2507": 0,
+    "boundlessai/Qwen/Qwen3-235B-A22B-Thinking-2507": 0,
+    "boundlessai/Qwen/Qwen3-235B-A22B-Instruct-2507": 0,
+    "boundlessai/baidu/ERNIE-4.5-300B-A47B": 0,
+    "boundlessai/tencent/Hunyuan-A13B-Instruct": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B": 0,
+    "boundlessai/Qwen/Qwen3-32B": 0,
+    "boundlessai/Qwen/Qwen3-14B": 0,
+    "boundlessai/Qwen/Qwen3-8B": 0,
+    "boundlessai/THUDM/GLM-Z1-32B-0414": 0,
+    "boundlessai/THUDM/GLM-4-32B-0414": 0,
+    "boundlessai/THUDM/GLM-Z1-9B-0414": 0,
+    "boundlessai/THUDM/GLM-4-9B-0414": 0,
+    "boundlessai/Qwen/QwQ-32B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B": 0,
+    "boundlessai/deepseek-ai/DeepSeek-V2.5": 0,
+    "boundlessai/Qwen/Qwen2.5-Coder-32B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-72B-Instruct-128K": 0,
+    "boundlessai/Qwen/Qwen2.5-72B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-32B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-14B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-7B-Instruct": 0,
+    "boundlessai/Qwen/Qwen2.5-Coder-7B-Instruct": 0,
+    "boundlessai/internlm/internlm2_5-7b-chat": 0,
+    "boundlessai/Qwen/Qwen2-7B-Instruct": 0,
+    "boundlessai/THUDM/glm-4-9b-chat": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-32B-Instruct": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-14B-Instruct": 0,
+    "boundlessai/Pro/Qwen/Qwen2.5-Coder-7B-Instruct": 0,
+    "boundlessai/Pro/Qwen/Qwen2.5-7B-Instruct": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-72B-Instruct": 0,
+    "boundlessai/Pro/Qwen/Qwen2-7B-Instruct": 0,
+    "boundlessai/LoRA/Qwen/Qwen2.5-7B-Instruct": 0,
+    "boundlessai/Pro/THUDM/glm-4-9b-chat": 0,
+}
+
+# 各模型真实输入上下文窗口（max_input_tokens）——人工维护的权威表。
+# 为什么存在：litellm.get_model_info 是社区维护的静态表，对本站在售的这批 market id 要么查不到
+# （回退 200K 默认），要么查到但值是错的（实测 minimax/MiniMax-M2.1 被 litellm 标 1,000,000、
+# 真实仅 204,800 → 直连会 token 超限）。压缩触发线 / 硬闸以此表为准，防止超限报错，
+# 见 conversation_system.compress.model_max_input_tokens_for（优先查此表，再回退 litellm→默认）。
+#
+# 数据来源（2026-08 实测各家 /models API + 官方文档）：
+#   DashScope  GET /api/v1/models → model_info.max_input_tokens（权威）
+#   DeepSeek   官方文档（/models 只返回 id 无窗口）：V4=1M；V3 系 chat/reasoner=128K
+#   MiniMax    官方文档（/models 只返回 id 无窗口）：M3=1M；M2 / M2.1 / M2.5 / M2.7=204,800
+#   Kimi       GET /coding/v1/models → context_length（权威）：k3=1,048,576；kimi-for-coding=262,144
+#   Anthropic  官方文档：4.6 / 4.7 / 4.8 / Sonnet-4.6 标称 1M，但 1M 需 context-1m beta 头；
+#              本站代码未发送该头 → 直连 Anthropic 网关按保守 200K；
+#              openrouter 路由的 1M 由 OpenRouter 协商，按 OR /models 报告值采信。
+#   OpenRouter GET /api/v1/models → top_provider.context_length（按路由权威）
+#
+# 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
+# 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
+MODEL_CONTEXT_WINDOW: Dict[str, int] = {
+    # --- DeepSeek 官方直连（docs：V4=1M，V3 系=128K）---
+    "deepseek/deepseek-v4-pro": 1_000_000,
+    "deepseek/deepseek-v4-flash": 1_000_000,
+    "deepseek/deepseek-chat": 131_072,
+    "deepseek/deepseek-reasoner": 131_072,
+    # --- DashScope 直连（model_info.max_input_tokens，权威）---
+    "dashscope/qwen-plus": 997_952,
+    "dashscope/qwen3.6-plus": 991_808,
+    "dashscope/qwen3.7-max": 991_808,
+    "dashscope/qwen-turbo": 98_304,
+    "dashscope/qwen-max": 30_720,          # 小窗！litellm 值正确但会被旧 100K 地板丢弃换更大兜底 → 超限，见 compress
+    "dashscope/qwen3.5-27b": 260_096,
+    # --- MiniMax 直连（docs context window；litellm 对 M2.1 错标 1M）---
+    "minimax/MiniMax-M3": 1_000_000,
+    "minimax/MiniMax-M2.7": 204_800,
+    "minimax/MiniMax-M2.7-highspeed": 204_800,
+    "minimax/MiniMax-M2.5": 204_800,
+    "minimax/MiniMax-M2.5-highspeed": 204_800,
+    "minimax/MiniMax-M2.1": 204_800,
+    "minimax/MiniMax-M2.1-highspeed": 204_800,
+    "minimax/MiniMax-M2": 204_800,
+    # --- 智谱 BigModel 直连（官方模型文档标称上下文；5.x 系 1M、4.6 为 200K）---
+    "zhipu/glm-5.3": 1_000_000,
+    "zhipu/glm-5.3-flash": 1_000_000,
+    "zhipu/glm-5.2": 1_000_000,
+    "zhipu/glm-4.6": 200_000,
+    # 智谱 Coding Plan：同底模，窗口沿用后付费口
+    "zhipu-coding/glm-5.3": 1_000_000,
+    "zhipu-coding/glm-5.3-flash": 1_000_000,
+    # --- Kimi Code 直连（GET /coding/v1/models → context_length，权威）---
+    "kimicode/k3": 1_048_576,
+    "kimicode/kimi-for-coding": 262_144,
+    "kimicode/kimi-for-coding-highspeed": 262_144,
+    # --- OpenRouter（GET /api/v1/models → top_provider.context_length）---
+    # Anthropic 经 OR：4.6/4.7/4.8/Sonnet-4.6 由 OR 协商 1M；Haiku 4.5 与 Opus 4.5 为 200K
+    "openrouter/anthropic/claude-opus-4.8": 1_000_000,
+    "openrouter/anthropic/claude-opus-4.7": 1_000_000,
+    "openrouter/anthropic/claude-opus-4.6": 1_000_000,
+    "openrouter/anthropic/claude-opus-4.6-fast": 1_000_000,
+    "openrouter/anthropic/claude-sonnet-4.6": 1_000_000,
+    "openrouter/anthropic/claude-haiku-4.5": 200_000,
+    "openrouter/anthropic/claude-opus-4.5": 200_000,
+    "openrouter/qwen/qwen-plus": 1_000_000,
+    "openrouter/qwen/qwen3-max": 262_144,
+    "openrouter/qwen/qwen3-max-thinking": 262_144,
+    "openrouter/qwen/qwen3-coder-flash": 1_000_000,
+    "openrouter/openai/gpt-5.4": 1_050_000,
+    "openrouter/openai/gpt-5.4-mini": 400_000,
+    "openrouter/openai/gpt-5.3-chat": 400_000,
+    "openrouter/openai/gpt-5.3-codex": 400_000,
+    "openrouter/openai/gpt-4o-mini": 128_000,
+    "openrouter/moonshotai/kimi-k2.6": 262_144,
+    "openrouter/z-ai/glm-5.1": 202_752,
+    "openrouter/z-ai/glm-4.7": 202_752,
+    "openrouter/deepseek/deepseek-v3.2": 163_840,
+    "openrouter/deepseek/deepseek-r1-0528": 163_840,
+    "openrouter/google/gemini-2.5-flash": 1_048_576,
+    "openrouter/google/gemini-2.5-pro": 1_048_576,
+    "openrouter/google/gemini-3.1-pro-preview": 1_048_576,
+    "openrouter/mistralai/mistral-large-2512": 262_144,
+    "openrouter/mistralai/mistral-small-3.2-24b-instruct": 256_000,
+    # --- BoundlessAI（UI 隐藏、历史遗留；映射到已知开源模型窗口，长尾未逐一列）---
+    "boundlessai/Pro/zai-org/GLM-5": 202_752,
+    "boundlessai/Pro/zai-org/GLM-4.7": 202_752,
+    "boundlessai/zai-org/GLM-4.6": 202_752,
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5": 204_800,
+    "boundlessai/Pro/MiniMaxAI/MiniMax-M2.1": 204_800,
+    "boundlessai/Pro/moonshotai/Kimi-K2.5": 262_144,
+    "boundlessai/deepseek-ai/DeepSeek-V3.2": 163_840,
+    "boundlessai/Pro/deepseek-ai/DeepSeek-V3.2": 163_840,
+    # --- Flops 资源节点本地 Ollama（flops/<tag>）---
+    # 本地模型的真实窗口由**节点上报**（REGISTER 的 models[].context_length）为准，见
+    # node_reported_context_window；本表只是**上报缺失时的兜底**（老版本节点 / 没探到 /api/show）。
+    # 20480 = FlopsResourceNode 默认注入的 OLLAMA_CONTEXT_LENGTH（frn_kernel/storage.py
+    # FEATURE_DEFAULTS.ollama_context_length），两处必须同步改；Ollama 自身默认仅 4096，
+    # 不注入环境变量时模型实际窗口远小于此表——所以「补表」只是止血，真开窗靠节点侧环境变量。
+    # 为什么是 20480 而不是 16384/20000：compress.small_window_floor() = 20_000，低于它会退回
+    # **绝对兜底**（soft 64K / hard 80K），远超真实窗口 → 必超限。20480 ≥ 20_000 才走百分比方案：
+    # 软触发 20480×0.66 ≈ 13,516、硬闸 20480×0.95 = 19,456，都落在真实窗口内。
+    "flops/qwen3.5:27b": 20_480,
+    "flops/qwen3.8:27b": 20_480,
+    # --- 家族前缀兜底（新版本号未单列时命中；只低估不高估，安全）---
+    "deepseek/deepseek-v4": 1_000_000,
+    "dashscope/qwen3.7": 991_808,
+    "dashscope/qwen3.8": 991_808,
+    "minimax/MiniMax-M3": 1_000_000,
+    # flops/ 全族兜底：任何未单列的本地 tag（含量化后缀变体 qwen3.5:27b-instruct-q4_K_M 等）
+    # 都按节点默认窗口算，而不是回退 litellm→200K（本地模型绝无 200K，那是**高估 → 必超限**）。
+    # 优先级在节点上报之后，节点报了真值就用真值。
+    "flops/": 20_480,
+    # 说明：以下项 /models 未返回窗口或非当前重点，暂缺 → 回退 litellm→默认（保守 200K）：
+    #   openrouter/x-ai/grok-4.1-fast、openrouter/free、*:free（gemma-3-27b / llama-3.3-70b / glm-4.5-air）、
+    #   boundlessai 小模型长尾（多为 32K~128K，回退默认 200K 可能高估，后续按需补 TODO）。
+}
+
+
+def node_reported_context_window(model_id: Any) -> Optional[int]:
+    """Flops 资源节点 REGISTER 上报的实际服务窗口（tokens）；非 flops 模型 / 无上报返回 None。
+
+    只有本地 Ollama 模型有这个来源：窗口取决于**那台机器**怎么起的 `ollama serve`
+    （OLLAMA_CONTEXT_LENGTH），服务端无从静态知道，只能由节点自报。多节点同名 tag 取最小值，
+    见 ResourceNodeHub.get_flops_model_context_length。"""
+    market = market_id_of(str(model_id or "").strip())
+    if not market.startswith("flops/") or _resource_node_hub is None:
+        return None
+    try:
+        v = _resource_node_hub.get_flops_model_context_length(market)
+    except Exception:
+        return None
+    return v if isinstance(v, int) and v > 0 else None
+
+
+def manual_context_window(model_id: str) -> Optional[int]:
+    """该模型的输入窗口（tokens）；查不到返回 None（调用方再回退 litellm→默认）。
+
+    优先级：**节点上报 > 人工表精确 > 人工表家族前缀**。
+    节点上报最优先，因为本地模型的真实窗口只有节点自己知道（见 node_reported_context_window），
+    人工表里的 flops/ 条目只是节点没上报时的兜底。
+
+    人工表内部：先剥 owner 取 market_id，精确匹配 MODEL_CONTEXT_WINDOW，再取最长「家族前缀」
+    匹配（如 ``deepseek/deepseek-v4`` 命中 ``deepseek/deepseek-v4-pro/-flash`` 的新变体）。
+    前缀匹配只会低估不会高估，故不会引入超限风险。"""
+    reported = node_reported_context_window(model_id)
+    if reported:
+        return reported
+    market = market_id_of(str(model_id or "").strip())
+    if not market:
+        return None
+    v = MODEL_CONTEXT_WINDOW.get(market)
+    if isinstance(v, int) and v > 0:
+        return v
+    best_key = ""
+    for k in MODEL_CONTEXT_WINDOW:
+        if market.startswith(k) and len(k) > len(best_key):
+            best_key = k
+    if best_key:
+        val = MODEL_CONTEXT_WINDOW[best_key]
+        if val > 0:
+            return val
+    return None
+
+
+DEFAULT_MODEL_ALLOWLIST_IDS: List[str] = [
+    "openrouter/qwen/qwen-plus",
+    "openrouter/openai/gpt-4o-mini",
+    "openrouter/anthropic/claude-haiku-4.5",
+    "openrouter/google/gemini-2.5-flash",
+    "openrouter/free",
+    "openrouter/deepseek/deepseek-r1-0528",
+    "openrouter/google/gemma-3-27b-it:free",
+    "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-chat",
+    "deepseek/deepseek-reasoner",
+]
+
+# 服务端默认模型（用户未选择时、API 的 default_model 等），与默认 allowlist 首项一致
+LITELLM_MODEL = DEFAULT_MODEL_ALLOWLIST_IDS[0]
+
+_allowlist_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
+
+
+def _normalize_available_models(
+    raw_models: Optional[Union[str, Iterable[object]]], fallback_model: str
+) -> List[str]:
+    normalized: List[str] = []
+
+    raw_items: List[str]
+    if isinstance(raw_models, str):
+        raw_items = [item.strip() for item in raw_models.split(",")]
+    elif isinstance(raw_models, (list, tuple, set)):
+        raw_items = [str(item).strip() for item in raw_models]
+    else:
+        raw_items = []
+
+    for item in raw_items:
+        if item and item not in normalized:
+            normalized.append(item)
+
+    if fallback_model and fallback_model not in normalized:
+        normalized.append(fallback_model)
+
+    return normalized if normalized else [fallback_model]
+
+
+AVAILABLE_LITELLM_MODELS = _normalize_available_models(list(AVAILABLE_LITELLM_MODEL_MAP.values()), LITELLM_MODEL)
+MODEL_ID_TO_LABEL = {model_id: label for label, model_id in AVAILABLE_LITELLM_MODEL_MAP.items()}
+STATIC_CATALOG_MODEL_IDS = set(AVAILABLE_LITELLM_MODEL_MAP.values())
+
+
+def get_flops_online_model_ids() -> List[str]:
+    """当前已连接 Resource Node 上报的 flops/<ollama> 并集（排序）。"""
+    return (_resource_node_hub.get_flops_model_union() if _resource_node_hub else [])
+
+
+def build_all_models_catalog_map() -> Dict[str, str]:
+    """
+    打勾用全量 catalog：静态云端 + 在线 Resource Node 的 flops 并集。
+    flops 可用模型不在 AVAILABLE_LITELLM_MODEL_MAP 中写死。
+    """
+    out: Dict[str, str] = dict(AVAILABLE_LITELLM_MODEL_MAP)
+    for mid in get_flops_online_model_ids():
+        short = mid[len("flops/") :] if mid.startswith("flops/") else mid
+        label = f"Flops · {short}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = mid
+    return out
+
+
+def _official_package_label(market_id: str) -> str:
+    # 模型名统一前缀「订阅」，不分档位（档位区分留给组标题 / admin）
+    base = MODEL_ID_TO_LABEL.get(market_id, market_id)
+    return f"订阅 · {base}"
+
+
+def build_user_catalog_map(user_id: str) -> Dict[str, str]:
+    """该用户视角的全量可配置 catalog（label -> owner 限定 id）。
+
+    三部分并集：
+    1. BYOK：所有市面静态模型，owner = user_id（需该用户自配对应供应商 key 才可用）；
+    2. 官方精选套餐：owner = flops_official，仅订阅组成员可见；
+    3. Flops 资源节点：在线 flops/<ollama>，owner = flops_official（走服务器资源 key，不按订阅门控）。
+    """
+    out: Dict[str, str] = {}
+    # 1) BYOK 市面模型
+    for label, market in AVAILABLE_LITELLM_MODEL_MAP.items():
+        out[label] = make_model_id(user_id, market)
+    # 2) 官方精选套餐（订阅可见）：模型名统一「订阅 · xxx」
+    for market in official_subscription.get_user_package_market_ids(user_id):
+        out[_official_package_label(market)] = make_model_id(OFFICIAL_OWNER, market)
+    # 3) 在线资源节点（服务器 key）
+    for mid in get_flops_online_model_ids():
+        short = mid[len("flops/") :] if mid.startswith("flops/") else mid
+        label = f"Flops · {short}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = make_model_id(OFFICIAL_OWNER, mid)
+    return out
+
+
+def _is_model_usable_for_user(
+    full_id: str,
+    *,
+    online_flops: Set[str],
+    subscribed: bool,
+    configured_providers: Set[str],
+    package_markets: Set[str],
+) -> bool:
+    """owner 限定 id 对该用户是否「真的能用」（持有 key / 订阅 / 资源在线）。"""
+    owner, market = split_owner(full_id)
+    # 资源节点：在线即可用（不按订阅门控）
+    if market.startswith("flops/"):
+        return market in online_flops
+    if owner == OFFICIAL_OWNER:
+        # 官方套餐：须订阅且在套餐清单内
+        return subscribed and market in package_markets
+    if owner:
+        # BYOK：须该用户为对应供应商配过 key
+        seg = market.split("/", 1)[0] if market else ""
+        return seg in configured_providers
+    # bare/legacy / 他人 owner：不可用
+    return False
+
+
+# UI 上隐藏的供应商前缀（不在用户 allowlist 页 / 能力测试页等列表中显示）；
+# 后端仍能路由——已经被存在 Redis 里 / API 直传的 model_id 不会被砍掉，
+# 只是「列表不再列出，新选择不了」。
+_UI_HIDDEN_MODEL_PREFIXES: tuple[str, ...] = ("boundlessai/",)
+
+
+def filter_ui_hidden_models(catalog: Dict[str, str]) -> Dict[str, str]:
+    """从 label→id 映射中剔除属于 UI 隐藏供应商的条目（按 market 判断，剥 owner）。"""
+    if not _UI_HIDDEN_MODEL_PREFIXES:
+        return dict(catalog)
+    return {lab: mid for lab, mid in catalog.items() if not is_ui_hidden_model_id(mid)}
+
+
+def is_ui_hidden_model_id(model_id: str) -> bool:
+    market = market_id_of(str(model_id or "").strip())
+    return any(market.startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
+
+
+def _label_for_model_id_in_catalog(model_id: str, catalog: Dict[str, str]) -> str:
+    for lab, m in catalog.items():
+        if m == model_id:
+            return lab
+    return model_id
+
+
+# 仅 allowlist 内的模型参与下拉与选择（Model allowlist）
+ENABLED_LITELLM_MODEL_MAP = {
+    label: mid for label, mid in AVAILABLE_LITELLM_MODEL_MAP.items() if mid in _allowlist_ids
+}
+_fallback_enabled = (
+    LITELLM_MODEL if LITELLM_MODEL in _allowlist_ids else (_allowlist_ids[0] if _allowlist_ids else LITELLM_MODEL)
+)
+ENABLED_LITELLM_MODELS = _normalize_available_models(list(ENABLED_LITELLM_MODEL_MAP.values()), _fallback_enabled)
+
+def _get_model_pref_key(user_id: str) -> str:
+    return f"user_model_pref:{user_id}"
+
+
+def _get_user_allowlist_key(user_id: str) -> str:
+    return f"user_model_allowlist:{user_id}"
+
+
+# 供应商 allowlist 单一配置：key 与 model_id 前缀（LiteLLM 路由首段）一致；label 供客户端展示（GET /api/models/config）
+_ALLOWLIST_PROVIDER_CATALOG_RAW = (
+    ("official", "订阅"),
+    ("openrouter", "OpenRouter"),
+    ("minimax", "MiniMax"),
+    ("dashscope", "DashScope（Qwen 直连）"),
+    ("deepseek", "DeepSeek 官方 API"),
+    ("boundlessai", "BoundlessAI"),
+    ("kimicode", "Kimi Code"),
+    ("zhipu", "智谱 GLM（BigModel 直连）"),
+    ("zhipu-coding", "智谱 GLM Coding Plan（套餐）"),
+    # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
+    ("flops", "Flops Resource Node"),
+    ("other", "其他"),
+)
+KNOWN_ALLOWLIST_PROVIDER_KEYS = tuple(p[0] for p in _ALLOWLIST_PROVIDER_CATALOG_RAW)
+PROVIDER_ALLOWLIST_CATALOG = [{"key": k, "label": lbl} for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW]
+_PROVIDER_ALLOWLIST_KEY_SET = frozenset(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+_LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY = {lbl: k for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW}
+
+
+def _normalize_provider_allowlist_token(raw: object) -> str | None:
+    """将请求体或 Redis 中的单条供应商项转为 canonical key；无法识别则 None。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s in _PROVIDER_ALLOWLIST_KEY_SET:
+        return s
+    low = s.lower()
+    if low in _PROVIDER_ALLOWLIST_KEY_SET:
+        return low
+    legacy = _LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY.get(s)
+    if legacy:
+        return legacy
+    return None
+
+
+def _get_allowlist_provider_key(model_id: str) -> str:
+    """从 owner 限定 id 推断供应商 allowlist key（与路由前缀一致），用于与用户 allowlist 求交。
+    资源节点 flops/ 归 "flops"；官方套餐（flops_official owner）归 "official"；其余按 market 路由段。"""
+    if not model_id or not isinstance(model_id, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis / 请求体来的历史 id
+        return "other"
+    owner, mid = split_owner(str(model_id).strip())
+    if mid.startswith("flops/"):
+        return "flops"
+    if owner == OFFICIAL_OWNER:
+        return "official"
+    if mid.startswith("openrouter/"):
+        return "openrouter"
+    if mid.startswith("minimax/"):
+        return "minimax"
+    if mid.startswith("dashscope/"):
+        return "dashscope"
+    if mid.startswith("deepseek/"):
+        return "deepseek"
+    if mid.startswith("boundlessai/"):
+        return "boundlessai"
+    if mid.startswith("bailianplan/"):
+        return "bailianplan"
+    if mid.startswith("kimicode/"):
+        return "kimicode"
+    if mid.startswith("zhipu-coding/"):
+        return "zhipu-coding"
+    if mid.startswith("zhipu/"):
+        return "zhipu"
+    return "other"
+
+
+def _get_user_provider_allowlist_key(user_id: str) -> str:
+    return f"user_provider_allowlist:{user_id}"
+
+
+def get_user_provider_allowlist(user_id: str) -> List[str]:
+    """供应商 allowlist（canonical key 列表）；Redis 未设置过则视为全部允许。"""
+    full: List[str] = list(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+    if not redis_clients.redis_client_user:
+        return full
+    rkey = _get_user_provider_allowlist_key(user_id)
+    if not redis_clients.redis_client_user.exists(rkey):
+        return full
+    raw = redis_clients.redis_client_user.get(rkey)
+    if not raw:
+        return full
+    try:
+        items_raw: Any = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return full
+    if not isinstance(items_raw, list):
+        return full
+    items = cast(List[Any], items_raw)
+    if len(items) == 0:
+        return full
+    seen: Set[str] = set()
+    for x in items:
+        k = _normalize_provider_allowlist_token(x)
+        if k:
+            seen.add(k)
+    if not seen:
+        return full
+    final = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in seen]
+    had_non_key_token = any(str(x).strip() not in _PROVIDER_ALLOWLIST_KEY_SET for x in items)
+    if had_non_key_token:
+        try:
+            redis_clients.redis_client_user.set(rkey, json.dumps(final).encode("utf-8"))
+        except Exception:
+            pass
+    return final
+
+
+def set_user_provider_allowlist(user_id: str, providers: List[Any]) -> List[str]:
+    if not redis_clients.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    seen: Set[str] = set()
+    for x in providers or []:
+        k = _normalize_provider_allowlist_token(x)
+        if k:
+            seen.add(k)
+    if not seen:
+        raise HTTPException(
+            status_code=400,
+            detail="provider allowlist must contain at least one known provider key "
+            "(e.g. openrouter, flops, other)",
+        )
+    ordered = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in seen]
+    rkey = _get_user_provider_allowlist_key(user_id)
+    redis_clients.redis_client_user.set(rkey, json.dumps(ordered).encode("utf-8"))
+    return ordered
+
+
+def _allowlist_id_valid(full_id: str) -> bool:
+    """allowlist 内的 owner 限定 id 是否结构有效（market 在静态 catalog 或为 flops/<name>）。"""
+    m = market_id_of(str(full_id or "").strip())
+    if not m:
+        return False
+    return m in STATIC_CATALOG_MODEL_IDS or (m.startswith("flops/") and len(m) > len("flops/"))
+
+
+def get_user_allowlist(user_id: str) -> List[str]:
+    """该用户的模型 allowlist（owner 限定 id 列表，勾选=想在切换器出现）。
+    未设置过则默认勾选其 catalog 全部（最终能否用仍由持有 key / 订阅 / 在线门控）。"""
+    catalog_ids = list(build_user_catalog_map(user_id).values())
+    if not redis_clients.redis_client_user:
+        return catalog_ids
+    key = _get_user_allowlist_key(user_id)
+    if not redis_clients.redis_client_user.exists(key):
+        return catalog_ids
+    raw = redis_clients.redis_client_user.get(key)
+    if not raw:
+        return catalog_ids
+    try:
+        ids_raw: Any = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except Exception:
+        return catalog_ids
+    if not isinstance(ids_raw, list):
+        return catalog_ids
+    ids = cast(List[Any], ids_raw)
+    if len(ids) == 0:
+        return catalog_ids
+    valid: List[str] = [str(x).strip() for x in ids if str(x).strip() and _allowlist_id_valid(str(x).strip())]
+    if not valid:
+        return catalog_ids
+    # 官方套餐模型由订阅授予，始终视为已勾选——升级档位 / 套餐新增模型时自动纳入，
+    # 不受用户历史保存的 allowlist 影响（否则新模型默认没勾、进不了切换器）。
+    for m in official_subscription.get_user_package_market_ids(user_id):
+        pid = make_model_id(OFFICIAL_OWNER, m)
+        if pid not in valid:
+            valid.append(pid)
+    return valid
+
+
+def set_user_allowlist(user_id: str, model_ids: List[Any]) -> List[str]:
+    """设置当前用户的 allowlist。model_ids 须为该用户 catalog（owner 限定）中的 ID。返回保存后的列表。"""
+    if not redis_clients.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    catalog_values = set(build_user_catalog_map(user_id).values())
+    ids = [str(x).strip() for x in (model_ids or []) if str(x).strip() in catalog_values]
+    if not ids:
+        raise HTTPException(status_code=400, detail="allowlist must contain at least one model id from the catalog")
+    key = _get_user_allowlist_key(user_id)
+    redis_clients.redis_client_user.set(key, json.dumps(ids).encode("utf-8"))
+    return ids
+
+
+def _get_enabled_models_for_user(user_id: str) -> Tuple[Dict[str, str], List[str]]:
+    """
+    返回 (enabled_map, enabled_list)。enabled_map 为 label->owner 限定 id，enabled_list 为 id 列表。
+    可切换条件（AND）：在用户 catalog 内；在用户 model allowlist（勾选）内；**真的能用**
+    （BYOK 已配对应供应商 key / 官方套餐且订阅 / flops 资源在线）；且供应商在 provider allowlist 内。
+    硬切换：不再回退到后台全局 key 模型——没配 key 且非订阅则 enabled 确实为空。
+    若 provider allowlist 把可用项过滤空，则放宽 provider 这一层再算一遍（持有/订阅门控不放宽）。
+    """
+    catalog = build_user_catalog_map(user_id)
+    allowset = set(get_user_allowlist(user_id))
+    online_flops = set(get_flops_online_model_ids())
+    provider_allow = frozenset(get_user_provider_allowlist(user_id))
+    subscribed = official_subscription.is_subscribed(user_id)
+    configured = user_provider_keys.get_configured_providers(user_id)
+    package_markets = set(official_subscription.get_user_package_market_ids(user_id))
+
+    def fill_enabled(require_provider_gate: bool) -> Dict[str, str]:
+        em: Dict[str, str] = {}
+        for label, mid in catalog.items():
+            if mid not in allowset:
+                continue
+            if not _is_model_usable_for_user(
+                mid,
+                online_flops=online_flops,
+                subscribed=subscribed,
+                configured_providers=configured,
+                package_markets=package_markets,
+            ):
+                continue
+            if require_provider_gate and _get_allowlist_provider_key(mid) not in provider_allow:
+                continue
+            em[label] = mid
+        return em
+
+    enabled_map = fill_enabled(True)
+    if not enabled_map:
+        enabled_map = fill_enabled(False)
+
+    vals = list(enabled_map.values())
+    enabled_list = _normalize_available_models(vals, vals[0]) if vals else []
+    return enabled_map, enabled_list
+
+
+def _preferred_default_model(enabled_list: List[str]) -> str:
+    """未显式选过模型时的默认：优先官方套餐 DeepSeek V4 Pro（订阅用户），否则列表首项；空则空串。"""
+    if not enabled_list:
+        return ""
+    preferred = make_model_id(OFFICIAL_OWNER, official_subscription.PREFERRED_DEFAULT_MARKET_ID)
+    if preferred in enabled_list:
+        return preferred
+    return enabled_list[0]
+
+
+def get_user_selected_model(user_id: str) -> str:
+    """返回当前用户所选模型（owner 限定 id）；须在「可切换列表」enabled_list 内，
+    否则回退到默认（订阅用户优先 DeepSeek V4 Pro）；列表为空则返回空串。"""
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    default_model = _preferred_default_model(enabled_list)
+    if not redis_clients.redis_client_user:
+        return default_model
+
+    key = _get_model_pref_key(user_id)
+    if redis_clients.redis_client_user.exists(key):
+        value = redis_clients.redis_client_user.get(key)
+        value = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+        value = value.strip()
+        if value in enabled_list:
+            return value
+    return default_model
+
+
+def get_model_config_payload(user_id: str) -> Dict[str, Any]:
+    """返回模型配置；available_models 为可切换模型（catalog ∩ allowlist ∩ 持有key/订阅 ∩ provider allow）。"""
+    catalog = build_user_catalog_map(user_id)
+    enabled_map, enabled_list = _get_enabled_models_for_user(user_id)
+    allowlist_ids = get_user_allowlist(user_id)
+    provider_allowlist = get_user_provider_allowlist(user_id)
+    selected = get_user_selected_model(user_id)
+    selected_label = _label_for_model_id_in_catalog(selected, catalog)
+    # UI 隐藏供应商（BoundlessAI 等）：不在打勾列表 / 下拉里出现；后端仍可路由历史选择。
+    catalog = filter_ui_hidden_models(catalog)
+    enabled_map = filter_ui_hidden_models(enabled_map)
+    allowlist_ids = [mid for mid in allowlist_ids if not is_ui_hidden_model_id(mid)]
+    # BYOK / 官方套餐状态：前端据此渲染每供应商的 key 输入框 + 套餐区
+    provider_key_status = user_provider_keys.get_provider_key_status(user_id)
+    _tier = official_subscription.get_user_tier(user_id)
+    official_block = {
+        "subscribed": _tier != official_subscription.TIER_NONE,
+        "tier": _tier,
+        "tier_label": official_subscription.tier_label(_tier),
+        "package_market_ids": official_subscription.get_user_package_market_ids(user_id),
+        "owner": OFFICIAL_OWNER,
+    }
+    # thinking 强度 / 价格 / 能力均以 **market_id** 为键（剥 owner）；前端查表前先剥 owner。
+    thinking_strengths_map: Dict[str, List[str]] = {}
+    for _mid in set(catalog.values()):
+        _m = market_id_of(_mid)
+        if _m in thinking_strengths_map:
+            continue
+        try:
+            thinking_strengths_map[_m] = _supported_thinking_strengths(_m)
+        except Exception:
+            thinking_strengths_map[_m] = []
+    # 模型能力画像：把 admin 能力测试持久化的 flops:model_image_understanding 整张 hash
+    # 暴露给所有用户的 /models/config，前端 ModelPicker / Allowlist 行用同一套 icon 展示
+    # "测出来的支持情况"。形态：{ <model_id>: { basic_text:{supports,...}, ... } }。
+    capabilities_map: Dict[str, Any] = {}
+    try:
+        if redis_clients.redis_client_user:
+            raw: Dict[Any, Any] = cast(
+                Dict[Any, Any],
+                redis_clients.redis_client_user.hgetall("flops:model_image_understanding") or {},
+            )
+            for k, v in raw.items():
+                mid = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+                text = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+                try:
+                    parsed = json.loads(text)
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    capabilities_map[mid] = parsed
+    except Exception:
+        capabilities_map = {}
+    # provider 目录：official 那条按用户档位显示档位名（创始人订阅 / 股东订阅），
+    # 这样组标题在任意前端 bundle 上都按档位显示（后端驱动，不依赖前端 tier 覆盖逻辑）；
+    # 模型名仍统一「订阅 · xxx」。未订阅回落「订阅」（其官方组本就为空、不渲染）。
+    _official_group_label = official_subscription.tier_label(_tier) or "订阅"
+    user_provider_catalog = [
+        {"key": e["key"], "label": (_official_group_label if e["key"] == "official" else e["label"])}
+        for e in PROVIDER_ALLOWLIST_CATALOG
+    ]
+    return {
+        "available_models": enabled_map,
+        "all_models": catalog,
+        "allowlist_ids": allowlist_ids,
+        "allowlist_provider_keys": provider_allowlist,
+        "allowlist_provider_catalog": user_provider_catalog,
+        "provider_key_status": provider_key_status,
+        "official_subscription": official_block,
+        "flops_online_model_ids": get_flops_online_model_ids(),
+        "model_price_reference": MODEL_PRICE_REFERENCE,
+        "model_thinking_strengths": thinking_strengths_map,
+        "model_capabilities": capabilities_map,
+        "selected_model": selected,
+        "selected_model_label": selected_label,
+        "default_model": _preferred_default_model(enabled_list),
+    }
+
+
+def set_user_selected_model(user_id: str, model_name: str) -> str:
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    model = (model_name or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model is required")
+    if model not in enabled_list:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"model '{model}' is not in your current switcher list "
+                "(model allowlist ∩ provider allowlist ∩ online for flops)"
+            ),
+        )
+    if not redis_clients.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+
+    redis_clients.redis_client_user.set(_get_model_pref_key(user_id), model)
+    return model
+
+
+def _conversation_root_key(user_id: str, conversation_id: str) -> str:
+    return f"conversation:{user_id}:{conversation_id}"
+
+
+def get_conversation_model(
+    user_id: str,
+    conversation: Optional[Dict[str, Any]] = None,
+    conversation_id: str | None = None,
+) -> str:
+    """对话级所选模型：取对话 meta 的 model 字段，校验仍在该用户「可切换列表」内；
+    缺失 / 失效（如该供应商已被移出 allowlist）则回退用户级默认 get_user_selected_model
+    （其再回退全局默认）。conversation 给 dict 则直接读，否则按 conversation_id 轻量 GET 一次。
+    """
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    model = ""
+    if isinstance(conversation, dict):
+        model = str(conversation.get("model") or "").strip()
+    elif conversation_id and redis_clients.redis_client_user:
+        try:
+            raw = redis_clients.redis_client_user.get(
+                _conversation_root_key(user_id, conversation_id)
+            )
+            if raw is not None:
+                s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                meta: Any = json.loads(s)
+                if isinstance(meta, dict):
+                    model = str(cast(Dict[str, Any], meta).get("model") or "").strip()
+        except Exception:
+            model = ""
+    if model and model in enabled_list:
+        return model
+    return get_user_selected_model(user_id)
+
+
+def set_conversation_model(user_id: str, conversation_id: str, model_name: str) -> str:
+    """把某个对话的所选模型写到它的根 meta key（轻量 patch，不重写 messages，不动加密字段）。
+    model 须在该用户当前可切换列表内。"""
+    model = (model_name or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model is required")
+    cid = (conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    _, enabled_list = _get_enabled_models_for_user(user_id)
+    if model not in enabled_list:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"model '{model}' is not in your current switcher list "
+                "(model allowlist ∩ provider allowlist ∩ online for flops)"
+            ),
+        )
+    if not redis_clients.redis_client_user:
+        raise HTTPException(status_code=500, detail="Redis user client not ready")
+    key = _conversation_root_key(user_id, cid)
+    raw = redis_clients.redis_client_user.get(key)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        meta_raw: Any = json.loads(s)
+    except Exception:
+        raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    if not isinstance(meta_raw, dict):
+        raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    meta = cast(Dict[str, Any], meta_raw)
+    meta["model"] = model
+    redis_clients.redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
+    # SQLite dual-write：与 store.py 其他对话写操作同口径，把完整合并后的 meta
+    # 落到 hybrid_store（SQLite 是 canonical 真理），否则刷新页面会从 SQLite 读回
+    # 旧 model，切换失效。用同一个双写 helper（拆 promoted 列 / 时间戳强转 / 非致命）
+    # 而非只写 {id,user_id,model}——save_conversation 是全行 upsert，缺列会被 NULL 覆盖。
+    try:
+        from agent.conversation.store import _hs_double_write_conv  # pyright: ignore[reportPrivateUsage] —— 与 store.py 其他对话写操作同口径的内部双写 helper
+        _hs_double_write_conv(user_id, cid, meta)
+    except Exception:
+        pass  # dual-write failure is non-fatal（下次 read miss 会从 SQLite 回填）
+    return model

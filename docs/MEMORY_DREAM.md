@@ -2,7 +2,7 @@
 
 > **状态**：落地规格（备份策略 §6.1 已定：全部保留、不轮替）
 > **定位**：`MEMORY_SYSTEM_TECH.md` §7「睡眠」的落地实现，对齐 `ENCRYPTION.md` 零知识约束。
-> **复用**：per-turn steward（`memory_system/steward.py`）· 设备协助自主起 run 流水线（`server.py` §3059 `_bg_task_key_blobs` / §4428 `_maybe_spawn_background_run_for_task`）· transport 解密（`routers/agentf.py` `decrypt_with_transport_priv` + `set_active_kagent`）· keystash（`flops_agent.crypto/keystash.py`，phase-2 用）。
+> **复用**：per-turn steward（`agent/memory/steward.py`）· 设备协助自主起 run 流水线（`server.py` §3059 `_bg_task_key_blobs` / §4428 `_maybe_spawn_background_run_for_task`）· transport 解密（`routers/agentf.py` `decrypt_with_transport_priv` + `set_active_kagent`）· keystash（`flops_agent.crypto/keystash.py`，phase-2 用）。
 
 ---
 
@@ -106,7 +106,7 @@ POST /api/agent/{agent_id}/dream          （用户 access_token 鉴权）
 - `_bg_task_key_blobs()`：读 K_user 包裹的 blob、服务端不解。dream 只要 `k_agent_blob` → 新增瘦身版 `_agent_k_agent_blob(user_id, agent_id)`（按 agent 直读，不经会话）。
 - `/api/ws/executor` 双向 WS + `_executor_ws_connections[(user,device)]`：下行通道现成。
 - `_list_online_local_executors(user_id)`：在线设备名册现成。
-- `decrypt_with_transport_priv` + `set_active_kagent`：wire→K_agent→contextvar 现成（`routers/agentf.py`）。
+- `decrypt_with_transport_priv` + `set_active_kagent`：wire→K_agent→contextvar 现成（`agent/identity/api.py`）。
 - `_executor_ws_send_cancel_tool`：作为「服务端→指定设备发帧」的模板。
 
 ### 5.2 新增（少量）
@@ -127,7 +127,7 @@ POST /api/agent/{agent_id}/dream          （用户 access_token 鉴权）
 **与 per-turn steward 的关系：共用工具层 + 存储，换 prompt + 换 harness，不是全新 agent。**
 
 - **共用**：`MEMORY_STEWARD_TOOLS`（`memory_read_file` / `memory_apply_edit`，已带容量回压）、`_apply_exact_replace`、`_resolve_memory_path`、storage 层、加密守卫 `_refuse_if_encrypted_no_kagent`。
-- **不同**：新模块 `memory_system/dream.py`，入口 `run_dream_sync(r, uid, agent_id, dream_run_id, budget)`；一套 `mode=dream` 的 system prompt（**编辑/园丁视角、全局视图**，而非 per-turn 的四步写手）；工具一次性放开 `day(今日) / recent / long` 三层读写（per-turn 是按 phase 裁的）。
+- **不同**：新模块 `agent/memory/dream.py`，入口 `run_dream_sync(r, uid, agent_id, dream_run_id, budget)`；一套 `mode=dream` 的 system prompt（**编辑/园丁视角、全局视图**，而非 per-turn 的四步写手）；工具一次性放开 `day(今日) / recent / long` 三层读写（per-turn 是按 phase 裁的）。
 
 执行步骤：
 1. **守卫**：加密 agent 且 `get_active_kagent() is None` → 直接拒（复用 steward 判断）。
@@ -183,7 +183,7 @@ POST /api/agent/{agent_id}/dream          （用户 access_token 鉴权）
 ## 9. 改动清单
 
 **新增**
-- `memory_system/dream.py`（核心 + backup/restore helper）
+- `agent/memory/dream.py`（核心 + backup/restore helper）
 - dream 的 system / user prompts（`mode=dream`）
 - WS `compute_kagent_wire` 收发 + `request_id→Queue` pending map + `_executor_ws_send_compute_wire`
 - `POST /api/agent/{id}/dream`（用户鉴权）

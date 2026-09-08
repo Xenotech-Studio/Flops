@@ -31,7 +31,7 @@
 
 - Cocoder 前端到执行端的通道统一是 `/api/cocoder/*`：浏览器发一次 `POST`，服务端经 `_cocoder_require_online_executor` 做能力位校验后，通过执行端的常驻 WS 控制通道（`/api/ws/executor`）转发一次 `run_tool` 请求并同步等结果——**看起来是 REST，底层是一次性 RPC-over-WS，不是轮询，也不是新协议**。所有 `run_tool` 调用统一走 `_send_run_tool_and_wait_stream`（`server.py:11548`），该函数已经预留了 `stream_chunk` 中转能力，但目前所有 `/api/cocoder/*` 端点都传 `stream_sink=None`（`server.py:5636`），即没有真正用起来。
 - 执行端工具实现在 `FlopsDesktop/python_core/shared/service/runtime_service.py`，是一条 `if tool_name == "...":` 的大分发链（约 6634 行起），不是装饰器注册表。
-- 能力位表 `LOCAL_TOOL_CAPABILITY_REQUIREMENTS`（`backend/tools/tool_defs.py:1209`）把 tool name 映射到所需 capability 字符串；执行端在 `_base_executor_capabilities()`/`_get_executor_capabilities_list()` 里手动维护一份对应的能力清单（两处平行维护，非自动派生）。**`"executor.files.delete"` 已经被每个执行端声明，但目前没有任何工具引用它——是个悬空能力位**，我们可以把它捡起来用，也可以另开一个专属位，见 B.5。
+- 能力位表 `LOCAL_TOOL_CAPABILITY_REQUIREMENTS`（`backend/agent/tools/tool_defs.py:1209`）把 tool name 映射到所需 capability 字符串；执行端在 `_base_executor_capabilities()`/`_get_executor_capabilities_list()` 里手动维护一份对应的能力清单（两处平行维护，非自动派生）。**`"executor.files.delete"` 已经被每个执行端声明，但目前没有任何工具引用它——是个悬空能力位**，我们可以把它捡起来用，也可以另开一个专属位，见 B.5。
 - 唯一真正的"流式 WS"是 `/api/ws/terminal`（`server.py:10391`），专为终端 PTY 设计，query string 鉴权，双向 JSON 帧。这是系统里除执行端控制通道外唯一的第二条 WS，**不建议为扫盘再开一条**——扫盘的"流式"需求本质是"轮询取快照"，不是"逐字节转发"，语义上更贴近 `/api/cocoder/*` 的一次性调用模式，而非终端那种持续双工流。
 
 ### B.2 核心决策：传输层用"轮询快照"，不是 SSE/WS
@@ -121,7 +121,7 @@ POST /api/cocoder/disk_delete
 
 ### B.6 删除设计
 
-现有唯一的"删除某路径"先例是 agent 工具 `local_delete`（`runtime_service.py:3287`），是个两阶段、经云端小模型安全复核的重流程：第一次调用只做预检（walk 统计 file/dir count、总字节数，`_preflight_delete_stats`），返回 `requires_double_check`；服务端触发云端复核（`backend/tools/sensitive_review.py`），用户在聊天里对着一张 `LocalDeleteCard` 走 `awaiting_confirmation` 决策，复核通过后带 `__double_check_approved` 再调一次才真正 `shutil.rmtree`/`unlink`。这套流程是为"LLM agent 背着用户做了个决定，需要人补一道审"设计的。
+现有唯一的"删除某路径"先例是 agent 工具 `local_delete`（`runtime_service.py:3287`），是个两阶段、经云端小模型安全复核的重流程：第一次调用只做预检（walk 统计 file/dir count、总字节数，`_preflight_delete_stats`），返回 `requires_double_check`；服务端触发云端复核（`backend/agent/tools/sensitive/review.py`），用户在聊天里对着一张 `LocalDeleteCard` 走 `awaiting_confirmation` 决策，复核通过后带 `__double_check_approved` 再调一次才真正 `shutil.rmtree`/`unlink`。这套流程是为"LLM agent 背着用户做了个决定，需要人补一道审"设计的。
 
 磁盘透镜里的删除不是这个场景——用户是在自己盯着 treemap、看着这块矩形有多大之后手动右键删除的，视觉确认本身已经比云端复核更直接。所以**不建议**磁盘透镜的删除走 `local_delete` 的云端复核链路（多一轮网络往返、多一次模型调用，对一个"我刚刚亲眼看到这文件夹 3GB，我要删"的操作是不必要的延迟）。
 

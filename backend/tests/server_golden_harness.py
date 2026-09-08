@@ -364,7 +364,7 @@ async def _amain(args):
 
     # 0.5) 测试用户种一个假 BYOK key：让模型路由（catalog/allowlist/key 门控）全真实走通。
     #      LLM 客户端整个被打桩，假 key 永远不会被真的用于外呼。
-    from llm_system import user_provider_keys as _upk
+    from agent.llm import user_provider_keys as _upk
     _upk.set_user_provider_key(TEST_USER, "deepseek", "sk-golden-harness-fake")
 
     # 1) 零真实 LLM：标题 agent 打桩（返回"不更新"三元组）
@@ -377,7 +377,7 @@ async def _amain(args):
     #    钩子（每条落入 run 的 SSE 字符串）。取代旧的 server._sse_serialize tee。
     record: list = []
     system_records: list = []
-    import conversation_system.flops_runner as _flops_runner_mod
+    import agent.conversation.flops_runner as _flops_runner_mod
     _flops_runner_mod._FRAME_TAP = record.append
     _flops_runner_mod._SYSTEM_TAP = system_records.append
 
@@ -395,7 +395,7 @@ async def _amain(args):
             system_records.clear()
             sub_raw = bytearray()
             _llm_stub = _ScriptedLLM(spec["scripts"])
-            import tools.chat_dispatch as _chat_dispatch
+            import agent.tools.chat_dispatch as _chat_dispatch
             _chat_dispatch.set_llm_stream_client(_llm_stub)
 
             r = await client.post("/api/conversations", json={},

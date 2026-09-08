@@ -73,7 +73,7 @@ async def main():
         sys.exit(1)
 
     # 直接调用项目内的 doc_read_handler
-    from tools.flowdoc.tools import doc_read_handler
+    from agent.tools.flowdoc.tools import doc_read_handler
 
     print(f"请求 doc_id={args.doc_id}", file=sys.stderr)
     result = await doc_read_handler(

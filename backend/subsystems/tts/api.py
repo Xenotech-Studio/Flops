@@ -1,0 +1,412 @@
+"""实时语音合成(TTS)中转。
+
+WS /api/ws/tts?access_token=...
+
+客户端 → 服务端(JSON 文本):
+    {"type":"text","text":"要合成的一段文本"}   可多次发,做流式合成(边收 LLM 边喂)
+    {"type":"finish"}                            文本发完:通知火山收尾,把剩余音频出完
+    {"type":"cancel"}                            放弃本次合成,直接关闭
+
+服务端 → 客户端:
+    {"type":"ready","sample_rate":24000,"format":"pcm","channels":1}   会话已建立,可以发文本
+    二进制帧                                       原始音频分片(默认 s16le PCM,单声道,采样率见 ready)
+    {"type":"sentence_start","text":...}          一句合成开始(可用于字幕)
+    {"type":"sentence_end"}                        一句合成结束
+    {"type":"done"}                                全部音频已发完
+    {"type":"error","code":...,"message":...}
+
+一次 WS 连接 = 一次合成会话(与 /api/ws/asr 对称,方向相反)。鉴权同 ASR:
+query 传 Flops access_token。
+"""
+import asyncio
+import json
+import logging
+from typing import TYPE_CHECKING, Any, List, Set, cast
+from urllib.parse import unquote
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from infra import redis_clients
+from subsystems.tts.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
+from user_system import get_user_id_from_token
+
+if TYPE_CHECKING:
+    from subsystems.tts.audio_broker import AudioFrame, Channel, Interest
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+# 服务端心跳：纯下行订阅端点（/api/ws/audio[/global]）没有其他固定写操作，若客户端半死（进程被杀、
+# 掉网、无 TCP FIN）则 receive() 会永久阻塞、后端察觉不到断开 → 渠道滞留 → 别的端（如 Desktop）被
+# 一直误标"被压制"。故 pump 空闲超过此值就发一个应用层 ping：send 抛错即判定 socket 已死，收网 →
+# unregister → _sync_status 通知其他端。客户端忽略 {"type":"ping"}（Desktop/Mobile/Web 均已确认）。
+_WS_PING_INTERVAL = 20.0
+
+
+def _query_param(websocket: WebSocket, name: str) -> str:
+    query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
+    prefix = f"{name}="
+    for part in query_string.split("&"):
+        if part.startswith(prefix):
+            return unquote(part.split("=", 1)[1])
+    return ""
+
+
+def _token_from_query(websocket: WebSocket) -> str:
+    return _query_param(websocket, "access_token")
+
+
+@router.websocket("/api/ws/tts")
+async def ws_tts(websocket: WebSocket) -> None:
+    token = _token_from_query(websocket)
+    user_id = None
+    if token and redis_clients.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, redis_clients.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+
+    settings = VolcTTSSettings.from_config()
+    if not settings.configured:
+        await websocket.close(code=1011, reason="VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY not configured")
+        return
+
+    await websocket.accept()
+    session = VolcTTSSession(settings, uid=user_id)
+    try:
+        await session.connect()
+    except Exception as e:
+        logger.warning("volc tts connect failed user=%s: %s", user_id, e)
+        try:
+            await websocket.send_json({"type": "error", "code": None, "message": f"TTS upstream connect failed: {e}"})
+        except Exception:
+            pass
+        await session.close()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+        return
+
+    await websocket.send_json(
+        {
+            "type": "ready",
+            "sample_rate": settings.sample_rate,
+            "format": settings.audio_format,
+            "channels": 1,
+        }
+    )
+    cancelled = False
+
+    async def from_client():
+        """客户端文本 → 火山。返回时要么 finish 已发出,要么连接断了。"""
+        nonlocal cancelled
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                if msg.get("type") != "websocket.receive":
+                    continue
+                text = msg.get("text")
+                if not text:
+                    continue
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                mtype = data.get("type")
+                if mtype == "text":
+                    chunk = data.get("text") or ""
+                    if chunk:
+                        await session.send_text(chunk)
+                elif mtype == "finish":
+                    await session.finish()
+                    return
+                elif mtype == "cancel":
+                    cancelled = True
+                    await session.close()  # 解除 from_volc 的 recv 阻塞
+                    return
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            logger.warning("tts relay from_client error user=%s: %s", user_id, e)
+        # 客户端没发 finish 就断了:补一个结束标记,让火山把已收文本合成完
+        # (音频无人接收也无妨,events 循环会随连接关闭退出)
+        try:
+            await session.finish()
+        except Exception:
+            pass
+
+    async def from_volc():
+        try:
+            async for ev in session.events():
+                if cancelled:
+                    return
+                if ev.kind == "audio":
+                    await websocket.send_bytes(ev.audio)
+                elif ev.kind == "sentence_start":
+                    await websocket.send_json({"type": "sentence_start", "text": ev.text})
+                elif ev.kind == "sentence_end":
+                    await websocket.send_json({"type": "sentence_end"})
+                elif ev.kind == "done":
+                    await websocket.send_json({"type": "done"})
+        except VolcTTSError as e:
+            logger.warning("volc tts error user=%s logid=%s: %s", user_id, session.logid, e)
+            try:
+                await websocket.send_json({"type": "error", "code": e.code, "message": e.message})
+            except Exception:
+                pass
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # 客户端先断开,send_* 失败
+        except Exception as e:
+            logger.warning("tts relay from_volc error user=%s: %s", user_id, e)
+
+    try:
+        await asyncio.gather(from_client(), from_volc())
+    finally:
+        await session.close()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame: "AudioFrame") -> None:
+    """把一帧 AudioFrame 发给客户端。控制帧一律带 conversation_id（Web 忽略未知字段；
+    global 端点客户端据此归属；裸 PCM 无头，归属"最近 speak_start 的 conversation_id"）。"""
+    if frame.kind == "audio":
+        await websocket.send_bytes(frame.audio)
+    elif frame.kind == "speak_start":
+        await websocket.send_json(
+            {"type": "speak_start", "conversation_id": conversation_id,
+             "run_id": frame.run_id, "sample_rate": frame.sample_rate}
+        )
+    elif frame.kind == "speak_end":
+        await websocket.send_json(
+            {"type": "speak_end", "conversation_id": conversation_id, "run_id": frame.run_id}
+        )
+    elif frame.kind == "audio_saved":
+        # 音频已落库：把 audio 元数据下发，前端据 (conversation_id, run_id) 给对应消息注入
+        # metadata.audio → 播放按钮即刻出现（无需刷新）。
+        await websocket.send_json(
+            {"type": "audio_saved", "conversation_id": conversation_id,
+             "run_id": frame.run_id, "audio": frame.meta or {}}
+        )
+    elif frame.kind == "channel_status":
+        # 本渠道是否为获胜渠道类型（非 PCM、无 conversation 归属）。被压制时携带 suppressed_by。
+        # 前端据此把语音开关按钮标成"被手机压制"（开着但暂不出声）。
+        await websocket.send_json({"type": "channel_status", **(frame.meta or {})})
+
+
+async def _pump_channel(websocket: WebSocket, channel: "Channel") -> None:
+    """hub → client：把扇给本渠道的帧发给客户端；空闲 _WS_PING_INTERVAL 秒发一个应用层 ping 探活。
+
+    pump 是本连接对 socket 的唯一写者（reader 只收不发），故心跳并入这里、不另起并发写者（避免与
+    音频帧交错破坏 WS 帧流）。send 抛异常（socket 已死/半死）即 return——调用方据此收网（unregister →
+    _sync_status 通知其他端解除压制）。被 cancel（正常收尾）时 CancelledError 照常向上传播。"""
+    while True:
+        try:
+            conv, frame = await asyncio.wait_for(channel.queue.get(), timeout=_WS_PING_INTERVAL)
+        except asyncio.TimeoutError:
+            try:
+                await websocket.send_json({"type": "ping"})
+            except Exception:
+                return  # 心跳 send 失败：socket 已死
+            continue
+        try:
+            await _send_audio_frame(websocket, conv, frame)
+        except Exception:
+            return  # 投递 send 失败：socket 已死
+
+
+@router.websocket("/api/ws/audio")
+async def ws_audio(websocket: WebSocket) -> None:
+    """单对话音频订阅端点（Web 每 tab / Mobile 单对话模式）。
+
+    WS /api/ws/audio?conversation_id=...&access_token=...[&client=mobile]
+
+    连上即成为该对话的音频订阅者（一个渠道）。`client=mobile` → 渠道类型 MOBILE_SINGLE（优先级 P2，
+    压制 Desktop/Web）；缺省 / client=web → WEB（P4）。是否真收到语音由 AudioHub 的优先级裁决决定。
+
+    服务端 → 客户端:
+        {"type":"ready","sample_rate":24000,"format":"pcm","channels":1}
+        {"type":"speak_start","conversation_id":...,"run_id":...,"sample_rate":...}
+        二进制帧（s16le PCM）
+        {"type":"speak_end","conversation_id":...,"run_id":...}
+        {"type":"audio_saved","conversation_id":...,"run_id":...,"audio":{...}}
+    鉴权同 /api/ws/tts：query 传 Flops access_token。
+    """
+    token = _token_from_query(websocket)
+    conversation_id = _query_param(websocket, "conversation_id")
+    client = (_query_param(websocket, "client") or "web").lower()
+    user_id = None
+    if token and redis_clients.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, redis_clients.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+    if not conversation_id:
+        await websocket.close(code=4400, reason="Missing conversation_id (query)")
+        return
+
+    from subsystems.tts.audio_broker import audio_hub, ChannelType
+
+    settings = VolcTTSSettings.from_config()
+    await websocket.accept()
+    await websocket.send_json(
+        {
+            "type": "ready",
+            "sample_rate": settings.sample_rate,
+            "format": settings.audio_format,
+            "channels": 1,
+        }
+    )
+
+    ctype = ChannelType.MOBILE_SINGLE if client == "mobile" else ChannelType.WEB
+    ch = audio_hub.register(user_id, ctype, {conversation_id})
+
+    async def reader():
+        """纯订阅端点：客户端一般不发内容，仅靠此感知断连（收到 disconnect 即返回）。"""
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+
+    # pump 带心跳：socket 死时 _pump_channel 提前返回 → FIRST_COMPLETED 收网。
+    pump_task = asyncio.create_task(_pump_channel(websocket, ch))
+    reader_task = asyncio.create_task(reader())
+    try:
+        _done, pending = await asyncio.wait(
+            [pump_task, reader_task], return_when=asyncio.FIRST_COMPLETED
+        )
+        for t in pending:
+            t.cancel()
+    except Exception as e:
+        logger.warning("ws_audio error user=%s conv=%s: %s", user_id, conversation_id, e)
+    finally:
+        audio_hub.unregister(user_id, ch)
+        for t in (pump_task, reader_task):
+            if not t.done():
+                t.cancel()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@router.websocket("/api/ws/audio/global")
+async def ws_audio_global(websocket: WebSocket) -> None:
+    """全局音频订阅端点（不绑 conversation_id）：Mobile 播报模式 / Desktop 用。
+
+    WS /api/ws/audio/global?access_token=...
+
+    双向：连上先收 ready，客户端**必须**发一条 register 声明身份，之后可发 interest 更新兴趣集。
+        上行 {"type":"register","client":"mobile","mode":"broadcast"}   → MOBILE_BROADCAST(P1), interest=ALL
+             {"type":"register","client":"desktop","conversation_ids":[...]} → DESKTOP(P3), interest=openTabIds
+             {"type":"interest","conversation_ids":[...]}               → 更新 interest（desktop 随开关 tab）
+        下行同 /api/ws/audio（控制帧带 conversation_id；裸 PCM 归属最近 speak_start 的对话）。
+    是否真收到语音由 AudioHub 优先级裁决决定（Mobile 播报压制 Desktop；Mobile 不在场 Desktop 才收）。
+    """
+    token = _token_from_query(websocket)
+    user_id = None
+    if token and redis_clients.redis_client_user is not None:
+        try:
+            user_id = get_user_id_from_token(token, redis_clients.redis_client_user)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
+        except Exception:
+            pass
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        return
+
+    from subsystems.tts.audio_broker import audio_hub, ChannelType, _ALL  # pyright: ignore[reportPrivateUsage] —— 同包内部工具模块共享的哨兵值
+
+    settings = VolcTTSSettings.from_config()
+    await websocket.accept()
+    await websocket.send_json(
+        {
+            "type": "ready",
+            "sample_rate": settings.sample_rate,
+            "format": settings.audio_format,
+            "channels": 1,
+        }
+    )
+
+    ch = None            # 收到合法 register 前不建渠道
+    pump_task = None
+    reader_task = None
+
+    async def pump(channel: "Channel") -> None:
+        # pump 带心跳：socket 死时 _pump_channel 提前返回 → 取消 reader，让 handler 收网 unregister。
+        await _pump_channel(websocket, channel)
+        if reader_task is not None and not reader_task.done():
+            reader_task.cancel()
+
+    async def reader():
+        """收 register / interest 上行；靠 receive() 感知断连。register 后起带心跳的 pump。"""
+        nonlocal ch, pump_task
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+            raw = msg.get("text")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            mtype = data.get("type")
+            if mtype == "register" and ch is None:
+                cli = str(data.get("client") or "").lower()
+                mode = str(data.get("mode") or "").lower()
+                interest: "Interest"
+                if cli == "mobile" and mode == "broadcast":
+                    ctype, interest = ChannelType.MOBILE_BROADCAST, _ALL
+                elif cli == "desktop":
+                    cids = data.get("conversation_ids")
+                    if isinstance(cids, list):
+                        interest = set(str(c) for c in cast(List[Any], cids))
+                    else:
+                        interest = cast(Set[str], set())
+                    ctype = ChannelType.DESKTOP
+                else:
+                    continue  # 未知注册：忽略，等合法 register
+                ch = audio_hub.register(user_id, ctype, interest)
+                pump_task = asyncio.create_task(pump(ch))
+            elif mtype == "interest" and ch is not None:
+                cids = data.get("conversation_ids")
+                if isinstance(cids, list):
+                    audio_hub.update_interest(ch, set(str(c) for c in cast(List[Any], cids)))
+            elif mtype == "stop_playback":
+                # 用户点「停止朗读」：abort 该对话当前合成器 → 立即释放说话档，排队的下一个对话开说。
+                # 不带 conversation_id 则 abort 该用户全部（兜底）。abort 会触发 speak_end 回落前端态。
+                from subsystems.tts.audio_broker import abort_playback
+                cid = data.get("conversation_id")
+                abort_playback(user_id, str(cid) if cid else None)
+
+    reader_task = asyncio.create_task(reader())
+    try:
+        await reader_task
+    except asyncio.CancelledError:
+        pass  # pump 心跳 send 失败取消了 reader（socket 已死）
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.warning("ws_audio_global error user=%s: %s", user_id, e)
+    finally:
+        if pump_task is not None and not pump_task.done():
+            pump_task.cancel()
+        if ch is not None:
+            audio_hub.unregister(user_id, ch)
+        try:
+            await websocket.close()
+        except Exception:
+            pass

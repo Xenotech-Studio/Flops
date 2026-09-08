@@ -46,11 +46,13 @@ import subprocess
 import contextvars
 import logging
 import re
+from infra import redis_clients
+from subsystems.inbox import emitters
 from flops_agent.entities import events as _ev
 from flops_agent.crypto import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from flops_agent.crypto.transport import decrypt_with_transport_priv, encrypt_with_transport_pub
-from conversation_system.flops_runner import (
+from agent.conversation.flops_runner import (
     FlopsRunner,
     CHAT_INTERRUPT_MARK,
     set_conversation_store as _set_flops_runner_conversation_store,
@@ -60,23 +62,23 @@ from conversation_system.flops_runner import (
 )
 from urllib.parse import urlparse
 
-from common.terminal_normalize import (
+from agent.llm.terminal_normalize import (
     finalize_exec_terminal_result,
 )
-from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
-from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
-from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_store
+from agent.conversation.chatv2_state import ChatV2RunMeta, ChatV2RunStore
+from agent.llm.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
+from agent.conversation.chatv2_run import set_run_store as _set_chatv2_run_store
 # Run 统一第 6 步起：chat_v2 的执行/投递由内核 Run 承载，_ChatV2Run 绑定到内核子类
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
 # 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
-from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
+from agent.conversation.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
-from conversation_system.flops_session import FlopsSession
-from conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
+from agent.conversation.flops_session import FlopsSession
+from agent.conversation.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
 from flops_agent.entities.session import TruncationNeedsConsent
 from flops_agent.entities.query import Contributor as _Contributor, Query as _KernelQuery
-from conversation_system.session_ops import (
+from agent.conversation.session_ops import (
     append_user_message,
     apply_regenerate_edit,
     maybe_convert_continue_to_regenerate,
@@ -86,7 +88,7 @@ from conversation_system.session_ops import (
     prepare_internal_resume,
     prepare_resume_interaction,
 )
-from conversation_system.flops_database import FlopsDatabase
+from agent.conversation.flops_database import FlopsDatabase
 from flops_agent.seams.conversation_store import ConversationStore
 from flops_agent.seams.llm_client import LLMStreamClient
 
@@ -96,7 +98,7 @@ from typing import Any, AsyncGenerator, AsyncIterator, Callable, Dict, List, Opt
 from typing_extensions import override
 if TYPE_CHECKING:
     from common.redis_types import SyncRedisLike
-    from resource_node_system.manager import ResourceNodeConnection
+    from subsystems.resource_node.manager import ResourceNodeConnection
     from flow_upload.http import ObjectKeyContext
     from flops_agent.engine.execution import Delivery
 from types import FrameType, SimpleNamespace
@@ -118,13 +120,13 @@ from flow_upload import (
     bytes_to_cos_url,
 )
 from flow_upload.http import register_upload_routes  # pyright: ignore[reportUnknownVariableType] —— flow_upload 子模块未标注类型
-from video_preview import (
+from subsystems.video_preview import (
     enqueue_preview_job as _enqueue_video_preview_job,
     read_url_preview_sidecar as _read_url_video_preview,
     patch_url_preview_sidecar as _patch_url_video_preview,
     recover_pending_on_boot as _video_preview_recover_pending_on_boot,
 )
-from video_preview.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from subsystems.video_preview.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS
@@ -138,32 +140,30 @@ try:
 except Exception:
     _CONFIG_CLAWHUB_TOKEN = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
-import skill_system.clawhub.client
-import skill_system.registry
-import skill_system.user_global
-import skill_system.native
-import skill_system.purity_eval
-import skill_system.flopshub
+import agent.skills.clawhub.client
+import agent.skills.registry
+import agent.skills.user_global
+import agent.skills.native
+import agent.skills.purity_eval
+import agent.skills.flopshub
 
 ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 
 # ── Extracted helpers & routers ──────────────────────────────────────────────
-import app_state  # noqa: E402  (shared mutable state, set at startup)
-from helpers.model_config import (  # noqa: E402
+from agent.llm.model_config import (  # noqa: E402
     build_all_models_catalog_map,
     filter_ui_hidden_models,
     get_user_selected_model,
     get_conversation_model,
-    _get_article_gen_model_for_user,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from helpers.user_helpers import get_user_access_token  # noqa: E402
-from helpers.flowdoc_gate import (  # noqa: E402
+from subsystems.auth.access_token import get_user_access_token  # noqa: E402
+from agent.tools.flowdoc.gate import (  # noqa: E402
     _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _flowdoc_mark_read_ok,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _flowdoc_last_read_hash,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _flowdoc_require_recent_read,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from helpers.flowtask_helpers import (  # noqa: E402
+from agent.tools.flowtask.helpers import (  # noqa: E402
     _fetch_user_flowtask_project_id_set,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _normalize_optional_flowtask_project_id_for_assignment,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
@@ -171,7 +171,7 @@ from helpers.flowtask_helpers import (  # noqa: E402
 import litellm
 
 # 导入工具系统
-from tools.registry import (
+from agent.tools.registry import (
     get_tool_handler,
     get_available_domains,
     get_tool_catalog_json,
@@ -182,13 +182,13 @@ from tools.registry import (
     ToolRouter,
     register_unified_handler,
 )
-from tools.navigation import (
+from agent.tools.navigation import (
     set_redis_client,
     select_default_executor_for_current_session_handler,
 )
-from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
-from tools.memory_recall import memory_recall_handler
-from tools.flowtask.tools import (
+from agent.tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
+from agent.tools.memory_recall import memory_recall_handler
+from agent.tools.flowtask.tools import (
     create_task_handler,
     delete_task_handler,
     get_tasks_handler,
@@ -198,8 +198,8 @@ from tools.flowtask.tools import (
     show_task_tree_in_project_handler,
     update_task_handler,
 )
-from tools.github.client import ensure_valid_token as _github_ensure_valid_token
-from tools.github.tools import (
+from agent.tools.github.client import ensure_valid_token as _github_ensure_valid_token
+from agent.tools.github.tools import (
     github_api_handler,
     github_issue_handler,
     github_pr_handler,
@@ -207,34 +207,33 @@ from tools.github.tools import (
     github_repo_handler,
     github_ssh_key_handler,
 )
-from llm_system.auxiliary_model import (
+from agent.llm.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
-    get_litellm_api_key as _get_litellm_api_key,
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
 )
-from resource_node_system.api import (
+from subsystems.resource_node.api import (
     ROUTE_RESOURCE_NODE_ID_HEADER,
     RESOURCE_NODE_LLM_ACCESS_LOGGER,
     router as resource_node_api_router,
     _normalize_ollama_chat_body,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _sanitize_body_for_ollama_proxy,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
-from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
-from llm_system.reasoning_wire import wire_assistant_messages_for_model
-from llm_system.thinking_config import (
+from subsystems.resource_node.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
+from agent.llm.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
+from agent.llm.reasoning_wire import wire_assistant_messages_for_model
+from agent.llm.thinking_config import (
     thinking_kwargs_for_model,
     thinking_kwargs_force,
     supported_strengths_for_model,
 )
-from usage_system.metering import (
+from agent.usage.metering import (
     context_cache_effect_label,
     extract_context_cache_stats_from_usage,
     parse_usage_from_chunk_or_response,
     stream_extra_kwargs_for_usage,
 )
-from conversation_system.compress import (
+from agent.conversation.compress import (
     build_llm_messages_with_context_projection,
     expand_canonical_to_llm_messages,
     model_max_input_tokens_for,
@@ -242,13 +241,13 @@ from conversation_system.compress import (
     verbatim_max_tokens_limit,
     verbatim_min_tail_tokens,
 )
-from conversation_system.history_export import (
+from agent.conversation.history_export import (
     build_admin_llm_export_how,
     build_llm_messages_with_read_pages_stripped,
     tool_calls_name_first_in_messages,
 )
-from database import hybrid_store  # noqa: E402  (Redis-cache + SQLite source-of-truth for conv/msg/comp)
-from conversation_system.store import (
+from agent.conversation.data import hybrid_store  # noqa: E402  (Redis-cache + SQLite source-of-truth for conv/msg/comp)
+from agent.conversation.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
     create_empty_conversation,
@@ -293,12 +292,12 @@ from conversation_system.store import (
     list_unupgraded_encrypted_children,
     subagent_children_index_key,
 )
-from llm_system.cowriter_layout import (
+from agent.llm.cowriter_layout import (
     BUCKETLESS_MODES,
     LAYOUT_MODES,
     bucketize_cowriter_layout,
 )
-from tools.flowdoc.paper_tools import (
+from agent.tools.flowdoc.paper_tools import (
     doc_paper_bake_html_handler,
     doc_paper_create_exp_subdoc_handler,
     doc_paper_create_note_subdoc_handler,
@@ -307,10 +306,10 @@ from tools.flowdoc.paper_tools import (
     doc_paper_import_from_pdf_url_handler,
     doc_paper_read_handler,
 )
-from tools.flowdoc.transcription_tools import (
+from agent.tools.flowdoc.transcription_tools import (
     doc_transcription_read_handler,
 )
-from tools.flowdoc.tools import (
+from agent.tools.flowdoc.tools import (
     _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _parse_replace_all_flag,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     doc_create_from_md_handler,
@@ -327,19 +326,19 @@ from tools.flowdoc.tools import (
     doc_update_meta_handler,
     doc_write_as_md_handler,
 )
-from tools.flowbase.tools import (
+from agent.tools.flowbase.tools import (
     execute_flowbase_tool,
 )
-from tools.flowdoc.tools import (
+from agent.tools.flowdoc.tools import (
     execute_sync_tool,
 )
-from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
-from llm_system.prompts import (
+
+from agent.llm.prompts import (
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
 )
-from agentf_system.storage import (
+from agent.identity.storage import (
     get_soul_text_for_agent,
     get_agent_profile,
     ensure_agent_soul_file_exists,
@@ -348,9 +347,9 @@ from agentf_system.storage import (
     list_agentf_soul_agent_ids,
     get_agent_memory_system_section_text,
 )
-from tools import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
+from agent.tools import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
 try:
-    from common.proxy_config import (
+    from agent.llm.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
         llm_proxy_env_for_model,  # pyright: ignore[reportAssignmentType] —— 模块加载期 proxy_config 缺失时下方 no-op 类兜底
     )
@@ -385,7 +384,7 @@ except Exception:
 
 
 # bg_trigger 专用文件日志：单一来源在 common.bg_trigger_log（原先此处与 tools/__init__.py 各存一份逐字副本）。
-from common.bg_trigger_log import bg_trigger_log as _bg_trigger_log
+from infra.bg_trigger_log import bg_trigger_log as _bg_trigger_log
 
 # ---------------------------------------------------------------------------
 # 卡死诊断探针：收到 SIGUSR1 时把"所有线程"的 Python 栈 dump 到日志。
@@ -527,8 +526,8 @@ def get_time_offset(start_time: float) -> str:
 # -------------------- Tool System --------------------
 
 # ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
-from llm_system.request_log import write_llm_request_log as _write_llm_request_log
-from llm_system.vision_caps import (
+from agent.llm.request_log import write_llm_request_log as _write_llm_request_log
+from agent.llm.vision_caps import (
     VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
     get_model_vision_capabilities as _get_model_vision_capabilities,
     persist_vision_capability as _persist_vision_capability,
@@ -871,10 +870,10 @@ def _sse_tool_result_chunk_payload(index: int, delta: Dict[str, Any]) -> Dict[st
     return payload
 
 
-from tools import agent_terminal as _agent_terminal
+from agent.tools import agent_terminal as _agent_terminal
 
 # ── driver 收尾战役（Run 统一第 9 步）：三簇已迁出，保留旧名引用 ─────────────
-from tools.chat_toolset import (
+from agent.tools.chat_toolset import (
     _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _merge_opened_and_skill_overlay,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -882,17 +881,17 @@ from tools.chat_toolset import (
     _try_persist_auto_open_tool_package,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     build_available_tools_for_chat,
 )
-from tools.chat_dispatch import (
+from agent.tools.chat_dispatch import (
     _flops_llm_client,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     execute_tool,
     set_executor_router as _set_chat_dispatch_router,
     set_llm_stream_client as _set_chat_dispatch_llm,
     set_resource_node_executor as _set_chat_dispatch_resource_node_executor,
 )
-from conversation_system.task_events import (
+from agent.conversation.task_events import (
     _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from tools.message_normalize import (
+from agent.conversation.message_normalize import (
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 
@@ -931,7 +930,7 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
     site_raw = str(args.get("clawhub_site") or "").strip()
     site = site_raw or None
     if function_name == "search_skills_on_registry":
-        return await skill_system.registry.registry_search_skills(
+        return await agent.skills.registry.registry_search_skills(
             registry=reg,
             query=str(args.get("query") or args.get("q") or ""),
             limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
@@ -941,7 +940,7 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
             redis_client=redis_client_user,
         )
     if function_name == "list_hot_skills_on_registry":
-        return await skill_system.registry.registry_list_skill_hotspots(
+        return await agent.skills.registry.registry_list_skill_hotspots(
             registry=reg,
             sort=str(args.get("sort") or "trending"),
             limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
@@ -951,7 +950,7 @@ async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[
             redis_client=redis_client_user,
         )
     if function_name == "get_skill_detail_from_registry":
-        return await skill_system.registry.registry_get_skill_detail(
+        return await agent.skills.registry.registry_get_skill_detail(
             registry=reg,
             skill_slug=str(_coalesce_skill_slug_argument(args) or ""),
             include_versions=bool(args.get("include_versions")),
@@ -1096,7 +1095,7 @@ async def _execute_flops_subagent(
         _child_agent_wire = None
         if _ck is not None:
             try:
-                from conversation_system.message_crypto import encrypt_message_for_storage
+                from flops_agent.crypto.message_crypto import encrypt_message_for_storage
                 _item = encrypt_message_for_storage(_item, _ck)  # content(str/数组) → content_ciphertext
             except Exception:
                 pass
@@ -1116,7 +1115,7 @@ async def _execute_flops_subagent(
                     _req_bound = ""
                 if _child_bound == _req_bound:
                     try:
-                        from conversation_system.crypto_context import get_active_kagent as _gka
+                        from flops_agent.crypto.crypto_context import get_active_kagent as _gka
                         _ka_amb = _gka()
                     except Exception:
                         _ka_amb = None
@@ -1557,7 +1556,7 @@ async def _execute_via_executor(
         slug_tr = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
         if not slug_tr:
             return missing_slug_refusal()
-        if skill_system.native.is_native_slug(slug_tr):
+        if agent.skills.native.is_native_slug(slug_tr):
             return reserved_name_refusal(slug_tr)
         if not redis_client_user:
             return storage_unavailable_refusal()
@@ -1578,12 +1577,12 @@ async def _execute_via_executor(
                 stream_sink({"set": {"status_text": f"正在评估技能「{slug_tr}」是否为纯提示词技能..."}})
             except Exception:
                 pass
-        purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body_tr)
+        purity = await agent.skills.purity_eval.evaluate_skill_purity(skill_body_tr)
         if not purity.get("is_pure_prompt"):
             return impure_skill_refusal(purity)
 
         # 3. 落用户云端存储
-        write_result = skill_system.user_global.write_global_skill(
+        write_result = agent.skills.user_global.write_global_skill(
             redis_client_user, user_id, slug_tr,
             **global_skill_record(
                 body=skill_body_tr, purity=purity, device_id=active_device_id
@@ -2026,7 +2025,7 @@ def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext) -> Dic
     会把 None 传下去，而 list_watches 对 None 是「不过滤」，于是悄悄列出该用户的全部委托，
     却仍然标称 scope=this_conversation。宁可返回空并说明，也不要给出名不副实的结果。
     """
-    from resource_node_system.events import list_watches as _list_watches
+    from subsystems.resource_node.events import list_watches as _list_watches
 
     all_convs = bool(args.get("all_conversations"))
     conv_id = (ctx.conversation_id or "").strip()
@@ -2043,7 +2042,7 @@ def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext) -> Dic
             },
         }
     rows = _list_watches(
-        app_state.redis_client_user,
+        redis_clients.redis_client_user,
         ctx.user_id,
         conversation_id=None if all_convs else conv_id,
     )
@@ -2080,15 +2079,15 @@ async def _handle_wechat_watch_tool(
 
     绑定必须在服务端：事件上行时只带 watch_id，服务端据此才知道该把 isMeta 注入哪个对话。
     """
-    from resource_node_system.events import (
+    from subsystems.resource_node.events import (
         new_watch_id,
         register_watch,
         unregister_watch,
         get_watch,
     )
-    from resource_node_system.manager import invoke_via_resource_node
+    from subsystems.resource_node.manager import invoke_via_resource_node
 
-    redis_user = app_state.redis_client_user
+    redis_user = redis_clients.redis_client_user
 
     if function_name == "resource_node_wechat_unwatch":
         watch_id = str(args.get("watch_id") or "").strip()
@@ -2186,7 +2185,7 @@ async def _handle_wechat_watch_tool(
         _watch_encrypted = False
     if _watch_encrypted and not _kcb:
         try:
-            from conversation_system.crypto_context import get_active_kconv as _gk
+            from flops_agent.crypto.crypto_context import get_active_kconv as _gk
             _amb = _gk()
             if _amb:
                 _watch_keystash_ready = bool(
@@ -2263,7 +2262,7 @@ async def _execute_via_resource_node(function_name: str, arguments: Any, ctx: To
     资源寻址：resource_id = wechat:{node_id}:{account_key}，account_key 下发给节点做换号校验。
     发送门禁：send 未获批准且节点没上报 send_unconfirmed 能力时，返回确认卡结果，等用户放行后重跑。
     """
-    from resource_node_system.manager import invoke_via_resource_node
+    from subsystems.resource_node.manager import invoke_via_resource_node
 
     user_id = ctx.user_id
     args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
@@ -2555,11 +2554,11 @@ _CHAT_INTERRUPT_MARK = CHAT_INTERRUPT_MARK
 
 
 # ── driver 工厂与 JSON 修复/简报文本已迁出（Run 统一第 9 步）；保留旧名引用 ──
-from llm_system.prompts import (
+from agent.llm.prompts import (
     _LLM_EXECUTOR_SELECTION_POLICY,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _LLM_RUNTIME_GLOSSARY,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from conversation_system.flops_runner import (
+from agent.conversation.flops_runner import (
     inflight_run_keys as _inflight_run_keys,
     set_executor_inflight_cancel as _set_flops_runner_executor_cancel,
     set_event_serializer as _set_flops_runner_event_serializer,
@@ -2628,7 +2627,7 @@ async def get_server_info() -> Dict[str, Any]:
     admin 服务器管理面板额外用 started_at / native_skills / last_reload_trigger
     渲染状态卡。"""
     try:
-        native_skills = skill_system.native.list_native_skills()
+        native_skills = agent.skills.native.list_native_skills()
     except Exception:
         native_skills = []
     return {
@@ -2655,7 +2654,7 @@ app.add_middleware(
 # 客户端在网络层拦截 426 → 弹强制升级遮罩，避免旧端继续打老 schema。
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
-from common.client_compat import is_client_version_supported, get_min_supported_versions
+from subsystems.releasing.client_compat import is_client_version_supported, get_min_supported_versions
 
 # 兜底接口（即便客户端被网关锁住，这些路径仍要能访问）
 _CLIENT_COMPAT_BYPASS_PREFIXES = (
@@ -2748,27 +2747,29 @@ async def api_client_compatibility():
 app.include_router(resource_node_api_router)
 
 # ── Extracted routers ─────────────────────────────────────────────────────────
-from routers import user_prefs as _r_user_prefs
+from subsystems.user_prefs import api as _r_user_prefs
 # Admin 抽取（8ecbab2）时 _flatten_conv_meta_for_api 随迁 routers.admin，但会话列表端点仍在用。
 # routers.admin 依赖不存在的 common.config（死模块，从未接线），不可导入；
 # 用同源实现 database.hybrid_store._flatten_conv_meta（admin 那份即其改名复制品）。
-from database.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-from routers import agentf as _r_agentf
-from routers import models as _r_models
-from routers import transport as _r_transport
-from routers import flowdoc as _r_flowdoc
-from routers import flowtask as _r_flowtask
-from routers import asr as _r_asr
-from routers import tts as _r_tts
-from routers import dev_recorder as _r_dev_recorder
-from routers import dream as _r_dream
-from routers import remote_mic as _r_remote_mic
-from routers import beacon as _r_beacon
-from routers import github as _r_github
+from agent.conversation.data.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from agent.identity import api as _r_agentf
+from agent.llm import api as _r_models
+from subsystems.auth import api as _auth_api
+from agent.usage import api as _usage_api
+from agent.tools.flowdoc import api as _r_flowdoc
+from agent.tools.flowtask import api as _r_flowtask
+from subsystems.asr import api as _r_asr
+from subsystems.tts import api as _r_tts
+from subsystems.asr import dev_recorder as _r_dev_recorder
+from agent.memory import api as _r_dream
+from subsystems.asr import remote_mic as _r_remote_mic
+from subsystems.presence import api as _r_beacon
+from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
-app.include_router(_r_transport.router)
+app.include_router(_auth_api.router)   # transport 公钥
+app.include_router(_usage_api.router)
 app.include_router(_r_flowdoc.router)  # incl. FlowBase proxy: /api/base/* + /api/base/ws/{table_id}
 app.include_router(_r_flowtask.router)
 app.include_router(_r_asr.router)
@@ -2777,6 +2778,16 @@ app.include_router(_r_dev_recorder.router)
 app.include_router(_r_dream.router)
 app.include_router(_r_remote_mic.router)  # 跨设备语音输入：电脑长按 mic 邀请手机收音
 app.include_router(_r_beacon.router)  # 设备信标：四端实时在线目录（喂养 remote_mic /phones）
+
+# 子系统需要的 agent 层函数在这里注入（子系统不 import agent 层，分层见 docs/BACKEND-LAYOUT.md）
+from subsystems.tts import audio_persist as _audio_persist
+from subsystems.resource_node import api as _resource_node_api
+from agent.llm.model_runtime_params import get_model_runtime_params as _get_model_runtime_params
+_audio_persist.configure(
+    get_conversation=hybrid_store.get_conversation,
+    attach_message_audio=hybrid_store.attach_message_audio,
+)
+_resource_node_api.configure(runtime_params_lookup=_get_model_runtime_params)
 app.include_router(_r_github.router)  # GitHub 集成：/api/integrations/github/*（独立凭证仓库）
 
 
@@ -2838,7 +2849,7 @@ redis_client = Redis(
     retry_on_timeout=True,
     health_check_interval=30
 )
-app_state.redis_client = redis_client  # share with routers/helpers
+redis_clients.redis_client = redis_client  # share with routers/helpers
 
 # redis_client_user (db=7): 存储用户相关数据（用户信息、访问令牌）
 # 由 user_system 在 startup 时初始化，这里先设为 None
@@ -2858,12 +2869,12 @@ def startup_event() -> None:
     # 让 redis_client_user 指向 user_system 创建的连接
     redis_client_user = app.state.redis_user
     # 同步到 app_state 供各 router / helper 模块使用
-    app_state.redis_client_user = redis_client_user
+    redis_clients.redis_client_user = redis_client_user
     # ── 注入 server 侧 late-bound 全局到从 tool_defs 拆出的模块（修复 __globals__ 悬空）──
     # 这些 helper 定义在本文件，被拆出的模块按名引用；在 redis_client_user 就绪后统一注入。
-    import tools.title_agent as _ts_title
-    import tools.message_normalize as _ts_msgnorm
-    import tools.sensitive_review as _ts_sensrev
+    import agent.conversation.title_agent as _ts_title
+    import agent.conversation.message_normalize as _ts_msgnorm
+    import agent.tools.sensitive.review as _ts_sensrev
     _ts_title.get_time_offset = get_time_offset
     _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
     _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
@@ -2871,19 +2882,19 @@ def startup_event() -> None:
     # 执行端相关的 6 个符号已随「查工作区根目录」一并搬到 tools.executor_workspace
     # —— 那是执行端域的知识，不该住在安全审核模块里。
     _ts_sensrev._write_llm_request_log = _write_llm_request_log  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
-    import tools.executor_workspace as _ts_wr
+    import agent.tools.executor_workspace as _ts_wr
     _ts_wr.redis_client_user = redis_client_user
     # 执行端相关依赖已全部搬到 tools.executor_routing，那边直接 import 即可，
     # 无需注入 —— 注入只该用于「真的绕不开循环依赖」的场合。
-    import tools.executor_routing as _ts_route
+    import agent.tools.executor_routing as _ts_route
     _ts_route.redis_client_user = redis_client_user
-    import tools.executor_memory as _ts_emem
+    import agent.tools.executor_memory as _ts_emem
     _ts_emem.redis_client_user = redis_client_user
-    import tools.sensitive_review as _ts_srev
+    import agent.tools.sensitive.review as _ts_srev
     _ts_srev.redis_client_user = redis_client_user
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
-    import routers.admin as _r_admin_mod
+    import admin.api as _r_admin_mod
     _r_admin_mod.redis_client_user = redis_client_user
     # 设置导航工具模块使用的 Redis 客户端
     set_redis_client(redis_client_user)
@@ -2938,7 +2949,7 @@ def startup_event() -> None:
     _setup_session_logging()
     # 加载 native skills（扫 native_skills/ 目录到内存）
     try:
-        n = skill_system.native.load_native_skills()
+        n = agent.skills.native.load_native_skills()
         logger.info("startup: native_skills loaded count=%d", n)
     except Exception as _e:
         logger.warning("startup: native_skills load failed: %s", _e)
@@ -2974,9 +2985,9 @@ async def _startup_clawhub_hot_cache_scheduler() -> None:  # pyright: ignore[rep
     if not r:
         return
     try:
-        import skill_system.clawhub.hot_cache
+        import agent.skills.clawhub.hot_cache
 
-        skill_system.clawhub.hot_cache.start_scheduler(r)
+        agent.skills.clawhub.hot_cache.start_scheduler(r)
     except Exception as e:
         logging.getLogger(__name__).warning("clawhub hot cache scheduler init failed: %s", e)
 
@@ -3022,7 +3033,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     _kagent_token = None
     if _kconv_recovered is not None:
         try:
-            from conversation_system.crypto_context import set_active_kconv
+            from flops_agent.crypto.crypto_context import set_active_kconv
             _kconv_token = set_active_kconv(_kconv_recovered)
             log.info(
                 "chatv2 self-call: K_conv recovered from keystash run_id=%s (%dB)",
@@ -3032,7 +3043,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
             log.exception("chatv2 self-call: set_active_kconv failed run_id=%s", rid)
     if _kagent_recovered is not None:
         try:
-            from conversation_system.crypto_context import set_active_kagent
+            from flops_agent.crypto.crypto_context import set_active_kagent
             _kagent_token = set_active_kagent(_kagent_recovered)
         except Exception:
             log.exception("chatv2 self-call: set_active_kagent failed run_id=%s", rid)
@@ -3238,7 +3249,7 @@ async def _maybe_spawn_background_run_for_task(
     _watch_kconv_token = None  # keystash 兜底 set 的 contextvar token（finally 还原）
     if reuse_ambient_keys:
         try:
-            from conversation_system.crypto_context import (
+            from flops_agent.crypto.crypto_context import (
                 get_active_kconv as _gk,
                 get_active_kagent as _ga,
             )
@@ -3284,7 +3295,7 @@ async def _maybe_spawn_background_run_for_task(
             _sp_kconv = False
             if _sp_enc:
                 try:
-                    from conversation_system.crypto_context import get_active_kconv
+                    from flops_agent.crypto.crypto_context import get_active_kconv
                     _sp_kconv = get_active_kconv() is not None
                 except Exception:
                     _sp_kconv = False
@@ -3327,7 +3338,7 @@ async def _maybe_spawn_background_run_for_task(
                 _wk = None
             if _wk:
                 try:
-                    from conversation_system.crypto_context import set_active_kconv
+                    from flops_agent.crypto.crypto_context import set_active_kconv
                     _watch_kconv_token = set_active_kconv(_wk)
                     _can_reuse = True
                     _bg_trigger_log.info("keystash 兜底命中（watch 子对话自持 K_conv）conv=%s", conversation_id)
@@ -3355,7 +3366,7 @@ async def _maybe_spawn_background_run_for_task(
     _kconv_in_ctx = False
     if _enc:
         try:
-            from conversation_system.crypto_context import get_active_kconv
+            from flops_agent.crypto.crypto_context import get_active_kconv
             _kconv_in_ctx = get_active_kconv() is not None
         except Exception:
             _kconv_in_ctx = False
@@ -3412,7 +3423,7 @@ async def _maybe_spawn_background_run_for_task(
         # 还原 keystash 兜底 set 的 contextvar（worker 已由 create_task 复制到自己的快照，clear 不影响它）
         if _watch_kconv_token is not None:
             try:
-                from conversation_system.crypto_context import clear_active_kconv
+                from flops_agent.crypto.crypto_context import clear_active_kconv
                 clear_active_kconv(_watch_kconv_token)
             except Exception:
                 pass
@@ -3494,7 +3505,7 @@ def _stash_spawner_keys_for_subagent(
     chat_stream unwrap 400）。两把钥各自独立寄存；任一成功即 True。**无钥上下文（两把都空）直接返回 False，
     绝不用空钥覆盖 keystash 里已有的好钥**（keystash.put 无钥时本就不会调）。"""
     try:
-        from conversation_system.crypto_context import get_active_kconv, get_active_kagent
+        from flops_agent.crypto.crypto_context import get_active_kconv, get_active_kagent
     except Exception:
         return False
     kc = ka = None
@@ -3678,7 +3689,7 @@ def _read_authorized_conversation_kconv(user_id: str, requester_id: str, target_
     返回 None（明文发起方无持久化凭据，走一次性授权即可）。"""
     import base64
     try:
-        from conversation_system.crypto_context import get_active_kconv as _gk
+        from flops_agent.crypto.crypto_context import get_active_kconv as _gk
         kc = _gk()
     except Exception:
         kc = None
@@ -3709,7 +3720,7 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     if not parent:
         return None
     try:
-        from conversation_system.crypto_context import get_active_kconv as _gk
+        from flops_agent.crypto.crypto_context import get_active_kconv as _gk
         ambient = _gk()
     except Exception:
         ambient = None
@@ -3803,7 +3814,7 @@ async def _spawn_flops_subagent(
     # 此刻在 spawner 活跃 run 上下文里，get_active_kconv() = spawner K_conv（加密才有）。
     _spawner_kconv = None
     try:
-        from conversation_system.crypto_context import get_active_kconv as _gk
+        from flops_agent.crypto.crypto_context import get_active_kconv as _gk
         _spawner_kconv = _gk()
     except Exception:
         _spawner_kconv = None
@@ -3900,7 +3911,7 @@ async def _spawn_flops_subagent(
     }
     if _child_encrypted:
         try:
-            from conversation_system.message_crypto import encrypt_message_for_storage
+            from flops_agent.crypto.message_crypto import encrypt_message_for_storage
             _sq_item = encrypt_message_for_storage(_sq_item, _child_kconv)  # content → content_ciphertext
         except Exception:
             log.exception("[flops-subagent] 首条委托加密失败 child=%s", child_cid)
@@ -3950,7 +3961,7 @@ async def _spawn_flops_subagent(
             _sba = ""
         if _cba and _cba == _sba:
             try:
-                from conversation_system.crypto_context import get_active_kagent as _gka
+                from flops_agent.crypto.crypto_context import get_active_kagent as _gka
                 _ka_amb = _gka()
             except Exception:
                 _ka_amb = None
@@ -4114,7 +4125,7 @@ async def _wake_spawner_for_subagent(
         _bound_aid = str(_sp_meta.get("bound_agent_id") or "").strip()
         if _bound_aid:
             try:
-                from agentf_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+                from agent.identity.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
                 _araw = redis_client_user.get(_agent_record_key(user_id, _bound_aid))
                 if _araw:
                     agent_encrypted = bool(json.loads(_araw).get("encrypted"))
@@ -4177,7 +4188,7 @@ async def _wake_spawner_for_subagent(
         return
     _kct = _kat = None
     try:
-        from conversation_system.crypto_context import set_active_kconv, set_active_kagent
+        from flops_agent.crypto.crypto_context import set_active_kconv, set_active_kagent
         if _kc:
             _kct = set_active_kconv(_kc)
         if _ka:
@@ -4196,13 +4207,13 @@ async def _wake_spawner_for_subagent(
     finally:
         try:
             if _kct is not None:
-                from conversation_system.crypto_context import clear_active_kconv
+                from flops_agent.crypto.crypto_context import clear_active_kconv
                 clear_active_kconv(_kct)
         except Exception:
             pass
         try:
             if _kat is not None:
-                from conversation_system.crypto_context import clear_active_kagent
+                from flops_agent.crypto.crypto_context import clear_active_kagent
                 clear_active_kagent(_kat)
         except Exception:
             pass
@@ -4274,7 +4285,7 @@ def _subagent_cli_task_finished_push(
 # 原有的 sensitive_review:/ask_user_question: 键里（端点与客户端契约不变）。
 # ============================================================================
 # PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
-from conversation_system.interrupt_helpers import (
+from agent.conversation.interrupt_helpers import (
     get_pending_user_interaction as _get_pending_user_interaction,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
@@ -4375,7 +4386,7 @@ def _get_live_pending_user_interaction(
 # 排查了很久。一个失败不该连累另外两个，更不该只留一条笼统的 warning。
 _rn_events = None
 try:
-    from resource_node_system import events as _rn_events
+    from subsystems.resource_node import events as _rn_events
 except Exception as _e:  # noqa: BLE001
     logging.getLogger(__name__).warning("resource-node events 模块导入失败（微信监听将完全不可用）: %s", _e)
 
@@ -4898,7 +4909,7 @@ register_upload_routes(
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
 
-from tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
+from agent.tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
 
 register_flowdrive_proxy_routes(app, get_current_user_id)
 
@@ -4906,33 +4917,33 @@ register_flowdrive_proxy_routes(app, get_current_user_id)
 _file_to_url_fn = cast(Callable[..., str], file_to_url)
 
 # 桌面端自动更新：路由与逻辑在 releasing_system.desktop 模块
-from releasing_system.desktop import register_desktop_update_routes
+from subsystems.releasing.desktop import register_desktop_update_routes
 register_desktop_update_routes(app, get_current_user_id, _file_to_url_fn)
 
 # Android 应用自动更新：独立集合与 API，见 releasing_system.android 模块
-from releasing_system.android import register_android_update_routes
+from subsystems.releasing.android import register_android_update_routes
 register_android_update_routes(app, get_current_user_id, _file_to_url_fn)
 
-from releasing_system.cli import register_cli_release_routes
+from subsystems.releasing.cli import register_cli_release_routes
 register_cli_release_routes(app, get_current_user_id, _file_to_url_fn)
 
-from releasing_system.resource_node_app import register_resource_node_release_routes
+from subsystems.releasing.resource_node_app import register_resource_node_release_routes
 register_resource_node_release_routes(app, get_current_user_id, _file_to_url_fn)
 
-from releasing_system.resource_node_cli import register_resource_node_cli_release_routes
+from subsystems.releasing.resource_node_cli import register_resource_node_cli_release_routes
 register_resource_node_cli_release_routes(app, get_current_user_id, _file_to_url_fn)
 
-from releasing_system.catalog import register_release_catalog_routes
+from subsystems.releasing.catalog import register_release_catalog_routes
 
 register_release_catalog_routes(app)
 
 # 关于面板聚合：desktop/cli/core 已发布版本与 changelog（与管理员后台同源、只读、只 published）
-from releasing_system.about import register_about_components_routes
+from subsystems.releasing.about import register_about_components_routes
 
 register_about_components_routes(app)
 
 # APNs 推送（iOS）：登记 device token + 调试下发 + 业务侧 push_event
-from common.push_apns import register_push_apns_routes
+from subsystems.push.apns import register_push_apns_routes
 
 register_push_apns_routes(app, get_current_user_id)  # pyright: ignore[reportArgumentType] —— 仅作 Depends 注入用，同步依赖即可；需在 common/push_apns.py 侧放宽为 Callable[..., Any]
 
@@ -4943,7 +4954,7 @@ register_push_apns_routes(app, get_current_user_id)  # pyright: ignore[reportArg
 @app.get("/api/executor/compatibility")
 async def api_executor_compatibility():
     """公开：当前服务器要求的最低执行器（Core）版本，供客户端展示或自检。"""
-    from common.executor_compat import MIN_SUPPORTED_CORE_VERSION
+    from subsystems.releasing.executor_compat import MIN_SUPPORTED_CORE_VERSION
 
     return {"min_supported_core_version": MIN_SUPPORTED_CORE_VERSION}
 
@@ -4962,7 +4973,6 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 TOOLS_TESTABLE = frozenset({
     "search_engine", "fetch_url_rendered", "fetch_url",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
-    "typer_test", "progress_test", "generate_article_test",
     "local_list_files", "local_read_file", "local_stat_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions", "local_claude_agent", "local_claude_agent_list_sessions",
     "invoke_skill", "list_global_skills", "install_global_skill", "transfer_skill_to_global",
     "doc_get_tree",
@@ -4998,7 +5008,7 @@ def _tool_test_setup_kagent_from_header(http_request: Request):
     if not wire_b64:
         return None
     try:
-        from conversation_system.crypto_context import set_active_kagent
+        from flops_agent.crypto.crypto_context import set_active_kagent
         kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
         if len(kagent_bytes) != 32:
             raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
@@ -5013,7 +5023,7 @@ def _tool_test_clear_kagent(token: Any) -> None:
     if token is None:
         return
     try:
-        from conversation_system.crypto_context import clear_active_kagent
+        from flops_agent.crypto.crypto_context import clear_active_kagent
         clear_active_kagent(token)
     except Exception:
         pass
@@ -5290,13 +5300,6 @@ async def test_tool(
             args = dict(arguments)
             args.pop("_user_id", None)
             result = await handler(_user_id=user_id, **args)
-        elif tool_name == "generate_article_test":
-            topic = (arguments.get("topic") or arguments.get("prompt") or "").strip()
-            model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(user_id)
-            api_key = _get_litellm_api_key(model_id)
-            result = await handler(
-                topic=topic, stream_sink=None, model_id=model_id, api_key=api_key
-            )
         else:
             result = await handler(**arguments)
         return result
@@ -6606,12 +6609,12 @@ async def cancel_tool_test_run(user_id: str = Depends(get_current_user_id)):
     return {"ok": True, "executor_cancel_tools_sent": int(n)}
 
 
-from tools import init_tool_registry
+from agent.tools import init_tool_registry
 
 # ── Tool definitions / config + product helpers, split out of the old tool_defs.py ──
 # (was: from tools.tool_defs import *  — the wildcard skipped underscore names and left
 #  the moved helpers' module globals dangling; now explicit imports + late-bound wiring at startup.)
-from tools.tool_defs import (
+from agent.tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
     BROWSER_TOOL_NAMES,
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
@@ -6620,7 +6623,7 @@ from tools.tool_defs import (
     SUSPENDED_USER_INPUT_TTL_SECONDS,
     SUSPEND_RESUME_USER_INPUT,
 )
-from tools.message_normalize import (
+from agent.conversation.message_normalize import (
     _client_chat_message_nonempty,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _extract_flops_refs_from_request_body,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -6628,7 +6631,7 @@ from tools.message_normalize import (
     _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     replay_opened_tool_packages_from_messages,
 )
-from tools.sensitive_review import (
+from agent.tools.sensitive.review import (
     _get_ask_user_question_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _get_sensitive_review_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _scan_sensitive_local_exec_command,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -6712,11 +6715,11 @@ def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation
                 }
     except Exception:
         pass
-from tools.executor_memory import (
+from agent.tools.executor_memory import (
     _load_executor_memory,
     _record_executor_memory_success,
 )
-from tools.skill_install_paths import (
+from agent.tools.skill_install_paths import (
     coalesce_slug_argument as _coalesce_skill_slug_argument,
     default_install_relative as _flops_default_skill_install_relative,
     github_archive_zip_url as _flops_github_archive_zip_url,
@@ -6730,11 +6733,11 @@ from tools.skill_install_paths import (
 def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
     return native_slug_install_conflict(
         slug=slug, extract_rel=extract_rel,
-        is_native_slug=skill_system.native.is_native_slug,
+        is_native_slug=agent.skills.native.is_native_slug,
     )
 
 
-from tools.skill_transfer import (
+from agent.tools.skill_transfer import (
     empty_source_refusal,
     global_skill_record,
     impure_skill_refusal,
@@ -6746,7 +6749,7 @@ from tools.skill_transfer import (
     unreadable_source_refusal,
     write_failed_refusal,
 )
-from tools.executor_tool_prep import (
+from agent.tools.executor_tool_prep import (
     filter_overlay_packages,
     invoke_skill_success_payload,
     invoke_skill_inner_args,
@@ -6754,7 +6757,7 @@ from tools.executor_tool_prep import (
     missing_slug_refusal,
     subagent_untranslatable_refusal,
 )
-from tools.executor_target import (
+from agent.tools.executor_target import (
     ambiguous_target_refusal,
     bound_device_is_offline,
     bound_device_offline_refusal,
@@ -6764,7 +6767,7 @@ from tools.executor_target import (
     session_owner_routing,
     unresolved_selector_refusal,
 )
-from tools.executor_directory import (
+from agent.tools.executor_directory import (
     device_display_name,
     device_key,
     list_owned_devices,
@@ -6772,18 +6775,18 @@ from tools.executor_directory import (
     save_device,
     validate_device_name,
 )
-from tools.executor_reconcile import (
+from agent.tools.executor_reconcile import (
     dead_tasks_from_snapshot,
     parse_snapshot_task_ids,
     pending_death_deadline,
     should_reconcile_disconnected,
 )
-from routers.admin import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-from conversation_system.request_intent import ChatRequest, parse_chat_request
-from conversation_system.request_keys import (
+from admin.api import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from agent.conversation.request_intent import ChatRequest, parse_chat_request
+from agent.conversation.request_keys import (
     unwrap_request_keys,
 )
-from tools.executor_routing import (
+from agent.tools.executor_routing import (
     _executor_drain_inflight_for_conversation,
     _executor_register_inflight,
     _bound_executor_id_from_conversation,
@@ -6795,7 +6798,7 @@ from tools.executor_routing import (
     _online_executor_device_ids,
     _resolve_executor_id,
 )
-from tools.local_exec_command import (
+from agent.tools.local_exec_command import (
     TOOL_TIMEOUT_CAP_SECONDS,
     TOOL_TIMEOUT_LLM_DEFAULT_SECONDS,
     _LOCAL_EXEC_CONDA_CAPABILITY,
@@ -6808,10 +6811,10 @@ from tools.local_exec_command import (
     _validate_local_exec_env_profile_args,
     _wrap_local_exec_command_with_env_profile,
 )
-from tools.title_agent import (
+from agent.conversation.title_agent import (
     _suggest_conversation_title_sync,  # pyright: ignore[reportUnusedImport] —— 供 backend/tests/server_golden_harness.py 以 server.<name> monkeypatch
 )
-from tools.tool_routing import (
+from agent.tools.tool_routing import (
     SUBAGENT_TOOL_NAMES,
     SUBAGENT_TYPES,
     _is_local_executor_routed_tool,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -6823,11 +6826,10 @@ from tools.tool_routing import (
     validate_subagent_track,
 )
 
-import tools
+import agent.tools as tools
 # ── Late-bound wiring ──
 tools.redis_client_user = redis_client_user
 tools.read_image_handler = read_image_handler
-tools.generate_article_test_handler = generate_article_test_handler
 tools.get_lunar_calendar_handler = get_lunar_calendar_handler
 tools.memory_recall_handler = memory_recall_handler
 
@@ -6933,7 +6935,7 @@ async def _u_memory_recall(arguments: Dict[str, Any], ctx: ToolContext):
             _bound_override = _explicit_aid
         else:
             try:
-                from agentf_system.storage import (
+                from agent.identity.storage import (
                     ensure_user_has_at_least_one_agentf_soul,
                     list_agentf_soul_agent_ids,
                 )
@@ -7051,7 +7053,7 @@ def _read_conversation_with_kconv(
         mm = m
         if kconv is not None:
             try:
-                from conversation_system.message_crypto import decrypt_message_for_use
+                from flops_agent.crypto.message_crypto import decrypt_message_for_use
                 mm = decrypt_message_for_use(m, kconv)  # 用**目标**对话的 key 显式解
             except Exception:
                 mm = m
@@ -8180,36 +8182,7 @@ for _dom, _name, _adapter in [
     register_unified_handler(_dom, _name, _adapter)
 
 
-# ── dev/test tools ───────────────────────────────────────────────────────────
-async def _u_typer_test(arguments: Dict[str, Any], ctx: ToolContext):
-    msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    return await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=ctx.stream_sink)
-
-
-async def _u_progress_test(arguments: Dict[str, Any], ctx: ToolContext):
-    total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    return await progress_test_handler(total=total, delay=delay, stream_sink=ctx.stream_sink)
-
-
-for _dom, _name, _adapter in [
-    ("/tools/dev", "typer_test", _u_typer_test),
-    ("/tools/dev", "progress_test", _u_progress_test),
-]:
-    register_unified_handler(_dom, _name, _adapter)
-
-
-# ── helper-dependent tools（generate_article_test + sync_/flowbase_ 前缀族）──────
-async def _u_generate_article_test(arguments: Dict[str, Any], ctx: ToolContext):
-    topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(ctx.user_id)
-    api_key = _get_litellm_api_key(model_id)
-    return await generate_article_test_handler(
-        topic=topic, stream_sink=ctx.stream_sink, model_id=model_id, api_key=api_key
-    )
-
-
+# ── helper-dependent tools（sync_/flowbase_ 前缀族）──────
 async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
     # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
     # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
@@ -8241,7 +8214,6 @@ async def _u_flowbase(arguments: Dict[str, Any], ctx: ToolContext):
     )
 
 
-register_unified_handler("/tools/dev", "generate_article_test", _u_generate_article_test)
 # sync_* / flowbase_* 是前缀族（各自多个已注册工具名），共用一个 adapter，逐个已注册工具挂上：
 for _dom, _defs in list(TOOL_REGISTRY.items()):
     if not isinstance(_defs, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
@@ -8302,7 +8274,7 @@ for _dom, _name, _adapter in [
 
 
 
-from conversation_system.chatv2_state_impl import (
+from agent.conversation.chatv2_state_impl import (
     conversation_cancel_key as get_conversation_cancel_key,
 )
 # （is_conversation_cancelled 已退役：打断意愿的读方只剩内核 stop watcher——
@@ -9557,7 +9529,7 @@ async def _inbox_sse_notify_sidebar_refresh(
 
 
 # 给 backend/routers/*（按职责拆分的子路由）一个统一入口触发上面这条
-app_state.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
+emitters.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
 
 
 async def _inbox_sse_notify_remote_dictation(user_id: str, payload: Dict[str, Any]) -> None:
@@ -9570,7 +9542,7 @@ async def _inbox_sse_notify_remote_dictation(user_id: str, payload: Dict[str, An
 
 
 # 给 routers/asr.py（远程听写 tee）与 routers/remote_mic.py 的注入口，同上一条 slot 模式
-app_state.remote_dictation_emitter = _inbox_sse_notify_remote_dictation
+emitters.remote_dictation_emitter = _inbox_sse_notify_remote_dictation
 
 
 async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, Any]) -> None:
@@ -9584,7 +9556,7 @@ async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, A
 
 
 # 给 routers/remote_mic.py（前台邀请 tee）的注入口，同上一条 slot 模式
-app_state.remote_mic_invite_emitter = _inbox_sse_notify_remote_mic_invite
+emitters.remote_mic_invite_emitter = _inbox_sse_notify_remote_mic_invite
 
 
 #: inbox（侧栏 running/unread）真正会从根 blob 里读的顶层字段。两个调用方都只读这两个，
@@ -9687,7 +9659,7 @@ async def ws_executor(websocket: WebSocket):
         if not token or not device_id:
             await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
             return
-        from common.executor_compat import is_core_version_supported
+        from subsystems.releasing.executor_compat import is_core_version_supported
 
         core_raw = msg.get("core_version")
         core_reported = None
@@ -10347,8 +10319,8 @@ def _flops_sanitize_cos_path_segment(raw: str, *, fallback: str = "x", max_len: 
 
 
 def _normalize_clawhub_skill_slug(raw: Any) -> Optional[str]:
-    """与 skill_system.registry.clawhub_api_skill_slug 一致：API 仅认技能名单段。"""
-    return skill_system.registry.clawhub_api_skill_slug(str(raw or ""))
+    """与 agent.skills.registry.clawhub_api_skill_slug 一致：API 仅认技能名单段。"""
+    return agent.skills.registry.clawhub_api_skill_slug(str(raw or ""))
 
 
 def _valid_skill_overlay_package_path(p: str) -> bool:
@@ -10412,8 +10384,8 @@ def _handle_list_global_skills(user_id: str) -> Dict[str, Any]:
     if not redis_client_user:
         return {"success": False, "error": "Redis unavailable"}
     try:
-        user_skills = skill_system.user_global.list_global_skills(redis_client_user, user_id)
-        native_skills = skill_system.native.list_native_skills()
+        user_skills = agent.skills.user_global.list_global_skills(redis_client_user, user_id)
+        native_skills = agent.skills.native.list_native_skills()
         return {
             "success": True,
             "native_skills": native_skills,
@@ -10434,14 +10406,14 @@ async def _handle_install_global_skill(user_id: str, arguments: Dict[str, Any]) 
     if not slug:
         return {"success": False, "error": "Invalid or missing skill_slug"}
     # 检查是否与 native slug 冲突
-    if skill_system.native.is_native_slug(slug):
+    if agent.skills.native.is_native_slug(slug):
         return {
             "success": False,
             "error": f"Cannot install global skill with native skill name '{slug}'. Native skills are reserved by the platform.",
             "error_code": "native_slug_conflict",
         }
     # 从 FlopsHub 读元数据
-    meta = await asyncio.to_thread(skill_system.flopshub.get_skill_meta, redis_client_user, slug)
+    meta = await asyncio.to_thread(agent.skills.flopshub.get_skill_meta, redis_client_user, slug)
     if not meta:
         return {
             "success": False,
@@ -10463,12 +10435,12 @@ async def _handle_install_global_skill(user_id: str, arguments: Dict[str, Any]) 
             "error_code": "no_skill_md",
         }
     # 读取 SKILL.md 正文
-    skill_md_body = await asyncio.to_thread(skill_system.flopshub.get_skill_md_body, redis_client_user, slug)
+    skill_md_body = await asyncio.to_thread(agent.skills.flopshub.get_skill_md_body, redis_client_user, slug)
     if not skill_md_body:
         return {"success": False, "error": f"Failed to retrieve SKILL.md body for '{slug}' from FlopsHub"}
     # 写入用户全局
     write_result = await asyncio.to_thread(
-        skill_system.user_global.write_global_skill,
+        agent.skills.user_global.write_global_skill,
         redis_client_user,
         user_id,
         slug,
@@ -10504,14 +10476,14 @@ def _handle_invoke_skill(
         return {"success": False, "error": "Invalid or missing skill_slug"}
 
     # 1. 优先查 native skills（内存）
-    body: Optional[str] = skill_system.native.get_native_skill_body(slug)
+    body: Optional[str] = agent.skills.native.get_native_skill_body(slug)
     skill_source = "native" if body is not None else None
 
     # 2. 查用户全局 Redis
     if body is None:
         if not redis_client_user:
             return {"success": False, "error": "Redis unavailable"}
-        body = skill_system.user_global.read_global_skill_body(redis_client_user, user_id, slug)
+        body = agent.skills.user_global.read_global_skill_body(redis_client_user, user_id, slug)
         if body is not None:
             skill_source = "global"
 
@@ -10643,7 +10615,7 @@ async def _flops_download_github_archive_zip(
     依次尝试 ref 列表，GET GitHub archive zip；返回 (bytes, 实际命中的 ref)。
     """
     last_status: Optional[int] = None
-    zip_timeout = httpx.Timeout(skill_system.clawhub.client.CLAWHUB_ZIP_TIMEOUT_SEC)
+    zip_timeout = httpx.Timeout(agent.skills.clawhub.client.CLAWHUB_ZIP_TIMEOUT_SEC)
     for ref in try_refs:
         if not ref:
             continue
@@ -10758,7 +10730,7 @@ async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[s
     else:
         client_kw["trust_env"] = True
 
-    zip_max = int(skill_system.clawhub.client.DEFAULT_SKILL_ZIP_MAX_BYTES)
+    zip_max = int(agent.skills.clawhub.client.DEFAULT_SKILL_ZIP_MAX_BYTES)
 
     if not cos_url:
         try:
@@ -10861,7 +10833,7 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
         slug_fh = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(arguments))
         if not slug_fh:
             return {"success": False, "error": "Invalid or missing skill_slug (FlopsHub skill slug)."}
-        meta_fh = await asyncio.to_thread(skill_system.flopshub.get_skill_meta, redis_client_user, slug_fh)
+        meta_fh = await asyncio.to_thread(agent.skills.flopshub.get_skill_meta, redis_client_user, slug_fh)
         if not meta_fh:
             return {"success": False, "error": f"Skill '{slug_fh}' not found in FlopsHub."}
         cos_url_fh = str(meta_fh.get("zip_cos_url") or "").strip()
@@ -10924,9 +10896,9 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
     if (conflict_ch := _check_native_slug_conflict_for_install(slug=slug, extract_rel=extract_rel)) is not None:
         return conflict_ch
 
-    site = str(arguments.get("clawhub_site") or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE).strip()
+    site = str(arguments.get("clawhub_site") or agent.skills.clawhub.client.DEFAULT_CLAWHUB_SITE).strip()
     if not site:
-        site = skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
+        site = agent.skills.clawhub.client.DEFAULT_CLAWHUB_SITE
 
     token = None
     try:
@@ -10948,20 +10920,20 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
     cache_key: str = ""
 
     try:
-        async with skill_system.clawhub.client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
-            registry_base = await skill_system.clawhub.client.discover_registry_base(
+        async with agent.skills.clawhub.client.create_clawhub_httpx_client(proxy=_clawhub_proxy) as client:
+            registry_base = await agent.skills.clawhub.client.discover_registry_base(
                 client, site=site, redis_client=redis_client_user
             )
-            skill = await skill_system.clawhub.client.fetch_skill_metadata(client, registry_base, slug, token=token)
-            blocked = skill_system.clawhub.client.moderation_blocked(skill)
+            skill = await agent.skills.clawhub.client.fetch_skill_metadata(client, registry_base, slug, token=token)
+            blocked = agent.skills.clawhub.client.moderation_blocked(skill)
             if blocked:
                 return {"success": False, "error": blocked}
-            resolved_version = skill_system.clawhub.client.resolve_version(
+            resolved_version = agent.skills.clawhub.client.resolve_version(
                 skill, str(version_override) if version_override else None
             )
             # 与 npm clawhub install 一致：显式 version 时再校验该版本存在
             if version_override is not None and str(version_override).strip():
-                await skill_system.clawhub.client.fetch_skill_version_metadata(
+                await agent.skills.clawhub.client.fetch_skill_version_metadata(
                     client, registry_base, slug, resolved_version, token=token
                 )
 
@@ -10978,7 +10950,7 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
                 cos_url = None
 
             if not cos_url:
-                zip_bytes = await skill_system.clawhub.client.download_skill_zip(
+                zip_bytes = await agent.skills.clawhub.client.download_skill_zip(
                     client, registry_base, slug, resolved_version, token=token
                 )
     except httpx.HTTPStatusError as e:
@@ -11246,7 +11218,7 @@ def _bg_task_key_blobs(user_id: str, conversation_id: str) -> Tuple[Optional[str
             bound_aid = str(meta.get("bound_agent_id") or "").strip()
             if bound_aid:
                 try:
-                    from agentf_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+                    from agent.identity.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
                     araw = redis_client_user.get(_agent_record_key(user_id, bound_aid))
                     if araw:
                         ameta = json.loads(araw)
@@ -11579,7 +11551,7 @@ async def api_skill_registry_search(
     """按意图语义搜索技能（ClawHub /api/v1/search）。"""
     token, proxy = _skill_registry_http_token_proxy()
     site = (clawhub_site or "").strip() or None
-    return await skill_system.registry.registry_search_skills(
+    return await agent.skills.registry.registry_search_skills(
         registry=registry,
         query=q,
         limit=limit,
@@ -11600,7 +11572,7 @@ async def api_skill_registry_hot(
     """技能列表/热榜（ClawHub /api/v1/skills）。"""
     token, proxy = _skill_registry_http_token_proxy()
     site = (clawhub_site or "").strip() or None
-    return await skill_system.registry.registry_list_skill_hotspots(
+    return await agent.skills.registry.registry_list_skill_hotspots(
         registry=registry,
         sort=sort,
         limit=limit,
@@ -11623,7 +11595,7 @@ async def api_skill_registry_detail(
     """技能详情（不安装）。"""
     token, proxy = _skill_registry_http_token_proxy()
     site = (clawhub_site or "").strip() or None
-    return await skill_system.registry.registry_get_skill_detail(
+    return await agent.skills.registry.registry_get_skill_detail(
         registry=registry,
         skill_slug=skill_slug,
         include_versions=include_versions,
@@ -11867,9 +11839,9 @@ async def api_delete_global_skill(
     """卸载用户全局技能（不影响 native 技能）。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    if skill_system.native.is_native_slug(slug):
+    if agent.skills.native.is_native_slug(slug):
         raise HTTPException(status_code=400, detail=f"Cannot uninstall native skill '{slug}'")
-    result = skill_system.user_global.delete_global_skill(redis_client_user, user_id, slug)
+    result = agent.skills.user_global.delete_global_skill(redis_client_user, user_id, slug)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
     return result
@@ -11918,7 +11890,7 @@ async def api_skill_registry_transfer_to_global(
         raise HTTPException(status_code=400, detail="skill_slug is required")
 
     # 检查 native slug 冲突
-    if skill_system.native.is_native_slug(slug):
+    if agent.skills.native.is_native_slug(slug):
         raise HTTPException(
             status_code=400,
             detail=f"Cannot install global skill with native skill name '{slug}'. Native skills are reserved.",
@@ -11995,7 +11967,7 @@ async def api_skill_registry_transfer_to_global(
         raise HTTPException(status_code=400, detail="SKILL.md on executor is empty or unreadable")
 
     # AI 评估纯提示词
-    purity = await skill_system.purity_eval.evaluate_skill_purity(skill_body)
+    purity = await agent.skills.purity_eval.evaluate_skill_purity(skill_body)
     if not purity.get("is_pure_prompt"):
         return JSONResponse(
             status_code=422,
@@ -12012,7 +11984,7 @@ async def api_skill_registry_transfer_to_global(
 
     # 写入用户全局
     write_result = await asyncio.to_thread(
-        skill_system.user_global.write_global_skill,
+        agent.skills.user_global.write_global_skill,
         redis_client_user,
         user_id,
         slug,
@@ -12050,7 +12022,7 @@ async def api_admin_flopshub_list(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    return await asyncio.to_thread(skill_system.flopshub.list_skills, redis_client_user, limit, offset)
+    return await asyncio.to_thread(agent.skills.flopshub.list_skills, redis_client_user, limit, offset)
 
 
 @app.get("/api/admin/flopshub/skills/{slug}")
@@ -12063,7 +12035,7 @@ async def api_admin_flopshub_detail(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    meta = await asyncio.to_thread(skill_system.flopshub.get_skill_meta, redis_client_user, slug)
+    meta = await asyncio.to_thread(agent.skills.flopshub.get_skill_meta, redis_client_user, slug)
     if not meta:
         raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found in FlopsHub")
     return {"success": True, "skill": meta}
@@ -12109,7 +12081,7 @@ async def api_admin_flopshub_publish(
     eval_content = skill_md_body or description
     if eval_content:
         try:
-            purity_result = await skill_system.purity_eval.evaluate_skill_purity(eval_content)
+            purity_result = await agent.skills.purity_eval.evaluate_skill_purity(eval_content)
         except Exception as _e:
             logger.warning("flopshub publish purity eval failed slug=%s err=%s", slug, _e)
             purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": f"评估失败: {_e}", "detected_local_dependencies": []}
@@ -12117,7 +12089,7 @@ async def api_admin_flopshub_publish(
         purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": "无 SKILL.md 内容可供评估", "detected_local_dependencies": []}
 
     result = await asyncio.to_thread(
-        skill_system.flopshub.publish_skill,
+        agent.skills.flopshub.publish_skill,
         redis_client_user,
         slug=slug,
         name=name,
@@ -12156,7 +12128,7 @@ async def api_admin_flopshub_upload_and_publish(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    if not slug or not skill_system.flopshub.validate_slug(slug):
+    if not slug or not agent.skills.flopshub.validate_slug(slug):
         raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
 
     # 读取 zip 内容
@@ -12196,7 +12168,7 @@ async def api_admin_flopshub_upload_and_publish(
     eval_content = skill_md_body or description
     if eval_content:
         try:
-            purity_result = await skill_system.purity_eval.evaluate_skill_purity(eval_content)
+            purity_result = await agent.skills.purity_eval.evaluate_skill_purity(eval_content)
         except Exception as _e:
             logger.warning("flopshub upload purity eval failed slug=%s err=%s", slug, _e)
             purity_result = {"is_pure_prompt": False, "confidence": "low", "reasoning": f"评估失败: {_e}", "detected_local_dependencies": []}
@@ -12206,7 +12178,7 @@ async def api_admin_flopshub_upload_and_publish(
     tags_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 
     result = await asyncio.to_thread(
-        skill_system.flopshub.publish_skill,
+        agent.skills.flopshub.publish_skill,
         redis_client_user,
         slug=slug,
         name=name or slug,
@@ -12236,7 +12208,7 @@ async def api_admin_flopshub_delete(
         raise HTTPException(status_code=403, detail="Admin only")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    result = await asyncio.to_thread(skill_system.flopshub.delete_skill, redis_client_user, slug)
+    result = await asyncio.to_thread(agent.skills.flopshub.delete_skill, redis_client_user, slug)
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
     return result
@@ -12510,10 +12482,10 @@ async def continue_conversation(
     _kconv_token = None
     try:
         if k_parent_bytes is not None:
-            from conversation_system.crypto_context import set_active_kconv
+            from flops_agent.crypto.crypto_context import set_active_kconv
             _kconv_token = set_active_kconv(k_parent_bytes)
 
-        from conversation_system.fork import fork_conversation
+        from agent.conversation.fork import fork_conversation
         try:
             result = fork_conversation(
                 redis_client_user,
@@ -12532,7 +12504,7 @@ async def continue_conversation(
     finally:
         if _kconv_token is not None:
             try:
-                from conversation_system.crypto_context import clear_active_kconv
+                from flops_agent.crypto.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
             except Exception:
                 pass
@@ -12925,7 +12897,7 @@ def _redis_get_conversation_json_for_api(r: "SyncRedisLike", key: str) -> Option
 
     现走 HybridStore：cache-aside conv meta + SQLite messages + SQLite compactions。
     返回 shape 与 legacy store.load_merged_conversation 兼容（flat meta + ISO 时间戳）。
-    `r` 参数保留是为了签名向后兼容；hybrid_store 内部用 app_state.redis_client_user。"""
+    `r` 参数保留是为了签名向后兼容；hybrid_store 内部用 redis_clients.redis_client_user。"""
     parsed = parse_conversation_key(key)
     if not parsed:
         return None
@@ -13747,7 +13719,7 @@ async def post_conversation_title(
                 detail="encrypted conversation requires k_conv_wire to set title",
             )
         try:
-            from conversation_system.crypto_context import set_active_kconv
+            from flops_agent.crypto.crypto_context import set_active_kconv
             _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
             if len(_kconv_bytes) != 32:
                 raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
@@ -13770,7 +13742,7 @@ async def post_conversation_title(
     finally:
         if _kconv_token is not None:
             try:
-                from conversation_system.crypto_context import clear_active_kconv
+                from flops_agent.crypto.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
             except Exception:
                 pass
@@ -13996,7 +13968,7 @@ async def enqueue_send_message(
         meta["flops_refs"] = flops_refs
     item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     try:
-        from conversation_system.message_crypto import encrypt_message_for_storage
+        from flops_agent.crypto.message_crypto import encrypt_message_for_storage
         stored = encrypt_message_for_storage(item_msg, kconv)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
@@ -14059,7 +14031,7 @@ async def _spawn_send_queue_drain_run(
         # 的「缺 wire 就不起」判断，别 spawn 一个注定 400 的 run。
         if reuse_ambient_keys:
             try:
-                from conversation_system.crypto_context import get_active_kconv
+                from flops_agent.crypto.crypto_context import get_active_kconv
                 _can_reuse = get_active_kconv() is not None
             except Exception:
                 _can_reuse = False
@@ -14282,7 +14254,7 @@ def _regenerate_confirm_detail(req: ChatRequest, session: FlopsSession, exc: Tru
     turns = session.user_turns()
     n = req.after_user_index if (req.after_user_index is not None
                                  and 0 <= req.after_user_index < len(turns)) else len(turns) - 1
-    from tools.message_normalize import _extract_text_from_message_content as _txt  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    from agent.conversation.message_normalize import _extract_text_from_message_content as _txt  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     detail["after_user_index"] = n
     detail["latest_user_index"] = len(turns) - 1
     detail["target_preview"] = (_txt(session.messages[turns[n]].get("content") or "") or "")[:120] if turns else ""
@@ -14310,7 +14282,7 @@ def _sse_response(stream: AsyncIterator[str], *, force_kconv: Optional[bytes] = 
     """SSE 出口统一形状。加密对话把每个 chunk 整体加密成 encrypted_chunk（客户端用 K_conv
     解开还原内层 JSON 分发），明文对话 pass-through。force_kconv 显式带钥 —— contextvar
     在 worker task 里可能丢，不能依赖环境。"""
-    from conversation_system.sse_crypto import maybe_encrypt_sse_stream
+    from flops_agent.crypto.sse_crypto import maybe_encrypt_sse_stream
     return StreamingResponse(
         maybe_encrypt_sse_stream(stream, force_kconv=force_kconv),
         media_type="text/event-stream",
@@ -14400,7 +14372,7 @@ async def chat_stream(
         # 每请求密钥解包（conversation_system/request_keys）：零知识 —— 服务端不持钥，
         # K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开放进 contextvar，
         # 本请求生命周期内使用，finally 还原。判断不出加密状态一律 503 拒绝。
-        from agentf_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+        from agent.identity.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
         # internal_key_reuse：撤标后复查 spawn 的 drain run —— 它由 create_task 从上一个
         # run 的 worker context 里复制而来，K_conv/K_agent contextvar 还在，直接复用而不
         # 要求 wire（wire 缺失被吞成 400 正是 d56d909 那类「消息搁浅」的来源）。
@@ -14626,13 +14598,13 @@ async def chat_stream(
         # 避免泄到同一 task 后续的别的请求（理论上 FastAPI 每个请求独立 context，但保险起见）
         if _kconv_token is not None:
             try:
-                from conversation_system.crypto_context import clear_active_kconv
+                from flops_agent.crypto.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
             except Exception:
                 pass
         if _kagent_token is not None:
             try:
-                from conversation_system.crypto_context import clear_active_kagent
+                from flops_agent.crypto.crypto_context import clear_active_kagent
                 clear_active_kagent(_kagent_token)
             except Exception:
                 pass
@@ -14770,7 +14742,7 @@ async def get_subagent_conversation_view(
     _tok = None
     if kconv_wire:
         try:
-            from conversation_system.crypto_context import set_active_kconv as _sak
+            from flops_agent.crypto.crypto_context import set_active_kconv as _sak
             _parent_kconv = decrypt_with_transport_priv(base64.b64decode(kconv_wire))
             _tok = _sak(bytes(_parent_kconv))
         except Exception as e:
@@ -14788,7 +14760,7 @@ async def get_subagent_conversation_view(
     finally:
         if _tok is not None:
             try:
-                from conversation_system.crypto_context import clear_active_kconv as _cak
+                from flops_agent.crypto.crypto_context import clear_active_kconv as _cak
                 _cak(_tok)
             except Exception:
                 pass
@@ -14989,7 +14961,7 @@ async def submit_conversation_titles_decision(
         # 零知识：解密后的明文标题**只进程内内存中转**（不落 Redis/磁盘），紧接着的续起 run 取走重建
         # 列表即弃。以前写 conv_title_plain:{uid}:{cid}(Redis,1h) 是明文 at-rest 泄漏，已移除。
         try:
-            from conversation_system.interrupt_helpers import stash_titles_plain as _stash_titles_plain
+            from agent.conversation.interrupt_helpers import stash_titles_plain as _stash_titles_plain
             _stash_titles_plain(request_id, _titles_plain_map)
         except Exception:
             pass
@@ -15093,7 +15065,7 @@ async def delete_conversation(
             },
         )
     if _unupgraded and _cascade:
-        from conversation_system.store import delete_conversation_completely as _delc
+        from agent.conversation.store import delete_conversation_completely as _delc
         for _cid in _unupgraded:
             try:
                 _ck = f"conversation:{user_id}:{_cid}"
@@ -15136,7 +15108,7 @@ async def delete_conversation(
 
     # 彻底删除：根 meta + message_order + compaction_order + 全部 message:* / compaction:* 子键
     # （含 regenerate 截断后留下的 orphan 分支；只有这里才会真删）。
-    from conversation_system.store import delete_conversation_completely
+    from agent.conversation.store import delete_conversation_completely
     delete_conversation_completely(redis_client_user, key)
 
     # 从用户对话列表中移除
@@ -15303,7 +15275,7 @@ register_user_apis(app, register_redis_init=False, file_to_url=_file_to_url_fn)
 #    （AST 静态核对注入完整性）——漏注入只会在该端点被调用时才炸 NameError。
 # 必须在 register_user_apis 之后：admin 路由与 /api/user/{user_id} 无前缀冲突，
 # 但保持"所有 @app 路由之后"的既有约定。
-from routers.admin import register_admin_routes
+from admin.api import register_admin_routes
 register_admin_routes(
     app,
     _current_user_id_impl=get_current_user_id,
@@ -15367,7 +15339,7 @@ register_admin_routes(
     llm_proxy_env_for_model=llm_proxy_env_for_model,
     parse_usage_from_chunk_or_response=parse_usage_from_chunk_or_response,
     resource_node_hub=resource_node_hub,
-    skill_system=skill_system,
+    skill_system=agent.skills,
     srp_helper=srp_helper,
     stream_extra_kwargs_for_usage=stream_extra_kwargs_for_usage,
     supported_strengths_for_model=supported_strengths_for_model,
@@ -15384,9 +15356,9 @@ register_admin_routes(
 # 自助注册（邮箱验证码）：/api/auth/send_email_code、verify_email_code、register、bind_email。
 # 手机号绑定（短信验证码）：/api/auth/send_sms_code、verify_sms_code、bind_phone。
 # 必须在 register_user_apis 之后，借用其 app.state.redis_user。
-from auth_verify import register_auth_verify_routes
-from auth_verify.notifier import build_default_notifier, build_default_sms_notifier
-from auth_verify.captcha import build_default_verifier as _build_captcha_verifier
+from subsystems.auth import register_auth_verify_routes
+from subsystems.auth.notifier import build_default_notifier, build_default_sms_notifier
+from subsystems.auth.captcha import build_default_verifier as _build_captcha_verifier
 try:
     from config import FLOPS_CAPTCHA_APP_ID as _CAPTCHA_APP_ID
 except Exception:

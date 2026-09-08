@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from tools.skill_transfer import (  # noqa: E402
+from agent.tools.skill_transfer import (  # noqa: E402
     empty_source_refusal,
     global_skill_record as record,
     impure_skill_refusal as impure,
@@ -128,7 +128,7 @@ def test_record_matches_the_storage_function_signature():
 
     这类错误没有测试就只能在生产上第一次转移时发现，所以直接对签名校验。
     """
-    import skill_system.user_global as ug
+    import agent.skills.user_global as ug
 
     sig = inspect.signature(ug.write_global_skill)
     sig.bind(None, "u", "s", **record(body="b", purity={}, device_id="d"))

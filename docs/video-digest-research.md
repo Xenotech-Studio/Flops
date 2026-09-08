@@ -14,7 +14,7 @@
   - 按章节/时间段切分的要点(每条带 `[mm:ss]` 时间戳,方便跳读)
   - 金句 / 数据 / 名词表
   - 待办或疑问(供后续追问)
-- 结果**落地到 FlowDoc**(参考 [paper-digest 的三步走](../backend/skill_system/native_skills/paper-digest/SKILL.md)),而不是只在对话里回一段文字 — 视频笔记的复看价值远超过聊天上下文
+- 结果**落地到 FlowDoc**(参考 [paper-digest 的三步走](../backend/agent/skills/native_skills/paper-digest/SKILL.md)),而不是只在对话里回一段文字 — 视频笔记的复看价值远超过聊天上下文
 
 非目标:本地剪辑(交给 FlowCut)、长视频字幕翻译、视频生成。
 
@@ -65,7 +65,7 @@ ASR 选项对比(2026):
 
 | 方案 | 优势 | 劣势 | 适用 |
 |---|---|---|---|
-| **Dashscope Paraformer / Qwen3-ASR** | 中文 SOTA,价格便宜,直接走百炼 API([Qwen3-ASR](https://qwen-image-2512.com/blog/qwen3-asr-1.7b-complete-guide-en) 中文 WER 优于 Whisper-large-v3) | 国内 API,海外延迟略高;有上传体积限制 | **Flops 默认推荐**(已经通过 [auxiliary_model.py](../backend/llm_system/auxiliary_model.py) 接百炼) |
+| **Dashscope Paraformer / Qwen3-ASR** | 中文 SOTA,价格便宜,直接走百炼 API([Qwen3-ASR](https://qwen-image-2512.com/blog/qwen3-asr-1.7b-complete-guide-en) 中文 WER 优于 Whisper-large-v3) | 国内 API,海外延迟略高;有上传体积限制 | **Flops 默认推荐**(已经通过 [auxiliary_model.py](../backend/agent/llm/auxiliary_model.py) 接百炼) |
 | **OpenAI Whisper API** | 多语种覆盖最广,生态成熟 | 中文比 Qwen3-ASR 略差;按分钟计费 | 海外语种 fallback |
 | **Groq Whisper-large-v3** | 极快(API 端,几秒返回数分钟音频) | 仅英文+主要语种 | 英文短视频快速通道 |
 | **faster-whisper 本地** | 零成本,可控,断网可用([RTX 4070 ~12× realtime, CPU ~0.4×](https://www.promptquorum.com/power-local-llm/local-whisper-stt-comparison-2026)) | 服务器若是 CPU,1 小时音频要跑 2.5 小时,不可接受 | 仅当 Flops 服务器有 GPU 才考虑 |
@@ -135,10 +135,10 @@ ASR 选项对比(2026):
 
 ## 5. Flops 落地建议
 
-### 5.1 新增 `backend/tools/video_digest/`(与 [web_reading](../backend/tools/web_reading/) 平级)
+### 5.1 新增 `backend/agent/tools/video_digest/`(与 [web_reading](../backend/agent/tools/web_reading/) 平级)
 
 ```
-backend/tools/video_digest/
+backend/agent/tools/video_digest/
 ├── __init__.py
 ├── ytdlp_client.py       # yt-dlp 包装:拿元数据+字幕+音频
 ├── transcribe.py         # ASR 调度(默认 Dashscope,可切 Whisper API)
@@ -156,9 +156,9 @@ backend/tools/video_digest/
 | `video_transcribe` | `audio_url, lang?` | `[{t, text}]` 带时间戳 | 字幕缺失时调 |
 | `video_digest_to_flowdoc` | `source_url, parent_id?, depth="quick"` | `{doc_id}` | 主入口,内部 orchestrate 上面两步 + map-reduce + 写 FlowDoc |
 
-把 `video_digest` 加入 [navigation.py](../backend/tools/navigation.py) 的工具包列表,按需开启。
+把 `video_digest` 加入 [navigation.py](../backend/agent/tools/navigation.py) 的工具包列表,按需开启。
 
-### 5.2 SKILL.md(放在 `backend/skill_system/native_skills/video-digest/SKILL.md`)
+### 5.2 SKILL.md(放在 `backend/agent/skills/native_skills/video-digest/SKILL.md`)
 
 参照 paper-digest 的三步走 + 强约束写法。完整草稿见笔记末尾 §8。
 

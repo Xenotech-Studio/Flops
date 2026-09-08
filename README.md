@@ -66,7 +66,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 微信助手
 
-与各端（Web/手机/桌面）的聊天界面并列的**对话入口**：单例、直连 Server，不代表任何具体用户。任何用户都可加该微信账号为好友，通过微信与 Flops 对话；消息按发信人对应到已注册用户。运行方式见 [backend/flops_wechat_terminal/README.md](./backend/flops_wechat_terminal/README.md)。
+与各端（Web/手机/桌面）的聊天界面并列的**对话入口**：单例、直连 Server，不代表任何具体用户。任何用户都可加该微信账号为好友，通过微信与 Flops 对话；消息按发信人对应到已注册用户。运行方式见 [backend/subsystems/wechat_terminal/README.md](./backend/subsystems/wechat_terminal/README.md)。
 
 ---
 
@@ -122,6 +122,12 @@ cd FlopsWeb && npm install && npm run dev
 ### 前端与 SSE 事件
 
 前端通过 SSE 收到多种事件（如 `thinking`、`tool_start`、`tool_result`、`step_complete` 及文本块、结束/错误/取消等），用于展示「思考中」「正在查某某工具」及逐字回复。**各端开发请统一参考 [docs/STREAMING-FORMAT.md](docs/STREAMING-FORMAT.md)**，其中约定每条 `data` 的 JSON 字段与事件顺序，便于多端表现一致。
+
+### 后端目录分层
+
+`backend/` 按依赖方向分五层（内核 → common / infra → subsystems → agent → server.py / admin），import 只准往下指，
+每个包同一副骨架（`__init__` 公开面、`api.py`、`data.py`、`README.md`）。规则与目录地图见
+[docs/BACKEND-LAYOUT.md](docs/BACKEND-LAYOUT.md)，`scripts/check_layers.py` 在 pre-commit 与 CI 里守它。
 
 ### 文档里的代码引用
 

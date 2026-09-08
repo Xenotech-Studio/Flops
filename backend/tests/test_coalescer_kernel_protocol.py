@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from flops_agent.engine.execution import Coalescer, Run, RunStatus  # noqa: E402
 from flops_agent.engine.runtime import Runtime  # noqa: E402
-from llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
+from agent.llm.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 
 
 def sse(d):
