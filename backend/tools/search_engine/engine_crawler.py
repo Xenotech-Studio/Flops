@@ -51,12 +51,12 @@ def _log_stage(name: str, sec: float) -> None:
     print(msg, file=sys.stderr)
 
 
-# 千问抽取：模型 ID 与 OpenRouter API Key（环境变量 LITELLM_OPENROUTER_API_KEY 可覆盖 Key）
+# 千问抽取：模型 ID 与 OpenRouter API Key（读环境变量 LITELLM_OPENROUTER_API_KEY，由 config.py 在启动时注入）
 # 实测同条件下 LLM 阶段耗时：Gemini Flash 17s < qwen-plus 27s < gpt-4o-mini 39s < Claude Haiku 59s
 SEARCH_EXTRACT_LLM_MODEL = "openrouter/google/gemini-2.0-flash-001"
 # SEARCH_EXTRACT_LLM_MODEL = "openrouter/qwen/qwen-plus"
 # SEARCH_EXTRACT_LLM_MODEL = "openrouter/openai/gpt-4o-mini"
-_SEARCH_EXTRACT_OPENROUTER_API_KEY = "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"
+_SEARCH_EXTRACT_OPENROUTER_API_KEY = ""
 _SEARCH_EXTRACT_MAX_HTML_CHARS = 120000  # 超长 HTML 截断，避免超上下文
 
 # 持久化浏览器配置目录：Cookie/会话保留，验证一次后后续运行可复用（减少人机校验）
