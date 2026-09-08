@@ -13,7 +13,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 try:
-    from config import FLOWDOC_API_BASE_URL as _cfg_flowdoc_api_base_url  # type: ignore
+    from config import FLOWDOC_API_BASE_URL as _cfg_flowdoc_api_base_url
 except ImportError:
     _cfg_flowdoc_api_base_url = None
 

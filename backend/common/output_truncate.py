@@ -3,7 +3,7 @@
 用于限制工具输出的长度，避免 prompt token 爆炸
 """
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
 
 # 最大输出长度（字符数）。任务树（show_task_tree_in_project）等单项目即可达 1.3 万+ 字符，5000 会截断正文。
 MAX_TOOL_OUTPUT_LENGTH = 20000
@@ -33,46 +33,47 @@ def truncate_tool_output(result: Any) -> Dict[str, Any]:
     """
     # 如果 result 已经是字典格式
     if isinstance(result, dict):
+        result_d = cast(Dict[str, Any], result)
         # 检查是否已经有 success 字段（说明是工具返回的标准格式）
-        if "success" in result:
+        if "success" in result_d:
             # 如果是错误结果，直接返回（不截断错误信息）
-            if not result.get("success", True):
-                return result
-            
+            if not result_d.get("success", True):
+                return result_d
+
             # 计算整个结果的 JSON 长度
-            result_str = json.dumps(result, ensure_ascii=False)
-            
+            result_str = json.dumps(result_d, ensure_ascii=False)
+
             if len(result_str) <= MAX_TOOL_OUTPUT_LENGTH:
-                return result
-            
+                return result_d
+
             # 超过限制，需要截断：保留开头预览（真实数据），而不是丢掉整个 payload
-            truncated_result = {
-                "success": result.get("success", True),
+            truncated_result: Dict[str, Any] = {
+                "success": result_d.get("success", True),
                 "truncated": True,
-                "message": result.get("message", ""),
-                "summary": _generate_summary(result),
+                "message": result_d.get("message", ""),
+                "summary": _generate_summary(result_d),
                 "preview": _head_preview(result_str),
                 "original_length": len(result_str),
                 "max_length": MAX_TOOL_OUTPUT_LENGTH,
                 "hint": _TRUNCATE_HINT,
             }
-            
+
             # 保留一些关键字段
-            if "count" in result:
-                truncated_result["count"] = result["count"]
-            if "done_count" in result:
-                truncated_result["done_count"] = result["done_count"]
-            if "not_done_count" in result:
-                truncated_result["not_done_count"] = result["not_done_count"]
-            if "filters_applied" in result:
-                truncated_result["filters_applied"] = result["filters_applied"]
-            
+            if "count" in result_d:
+                truncated_result["count"] = result_d["count"]
+            if "done_count" in result_d:
+                truncated_result["done_count"] = result_d["done_count"]
+            if "not_done_count" in result_d:
+                truncated_result["not_done_count"] = result_d["not_done_count"]
+            if "filters_applied" in result_d:
+                truncated_result["filters_applied"] = result_d["filters_applied"]
+
             return truncated_result
         else:
             # 不是标准格式，检查长度
-            result_str = json.dumps(result, ensure_ascii=False)
+            result_str = json.dumps(result_d, ensure_ascii=False)
             if len(result_str) <= MAX_TOOL_OUTPUT_LENGTH:
-                return result
+                return result_d
             else:
                 return {
                     "success": True,
@@ -112,11 +113,11 @@ def _generate_summary(result: Dict[str, Any]) -> str:
     Returns:
         str: 摘要信息
     """
-    summary_parts = []
-    
+    summary_parts: List[str] = []
+
     # 处理任务列表
     if "tasks" in result and isinstance(result["tasks"], list):
-        tasks = result["tasks"]
+        tasks = cast(List[Any], result["tasks"])
         summary_parts.append(f"共找到 {len(tasks)} 个任务")
         
         # 统计信息
@@ -127,8 +128,8 @@ def _generate_summary(result: Dict[str, Any]) -> str:
         if tasks:
             summary_parts.append("\n前几个任务示例:")
             for i, task in enumerate(tasks[:5], 1):
-                task_id = task.get("id", "N/A")
-                title = task.get("title", "无标题")[:50]
+                task_id: Any = task.get("id", "N/A")
+                title: Any = task.get("title", "无标题")[:50]
                 done = "✓" if task.get("done", False) else "○"
                 summary_parts.append(f"  {i}. [{done}] {task_id}: {title}")
             
@@ -137,20 +138,20 @@ def _generate_summary(result: Dict[str, Any]) -> str:
     
     # 处理项目列表
     elif "projects" in result and isinstance(result["projects"], list):
-        projects = result["projects"]
+        projects = cast(List[Any], result["projects"])
         summary_parts.append(f"共找到 {len(projects)} 个项目")
         if projects:
             summary_parts.append("\n项目列表:")
             for i, project in enumerate(projects[:10], 1):
-                project_id = project.get("id", "N/A")
-                name = project.get("name", "无名称")[:50]
+                project_id: Any = project.get("id", "N/A")
+                name: Any = project.get("name", "无名称")[:50]
                 summary_parts.append(f"  {i}. {project_id}: {name}")
             if len(projects) > 10:
                 summary_parts.append(f"  ... 还有 {len(projects) - 10} 个项目未显示")
     
     # 处理其他列表
     elif isinstance(result.get("result"), list):
-        items = result["result"]
+        items = cast(List[Any], result["result"])
         summary_parts.append(f"共返回 {len(items)} 条数据")
         if items:
             summary_parts.append("\n前几条数据示例:")

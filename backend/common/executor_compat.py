@@ -4,20 +4,21 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional, Tuple, cast
 
 try:
     from config import MIN_SUPPORTED_CORE_VERSION as _CFG_MIN  # type: ignore
 except Exception:
-    _CFG_MIN = None
+    _CFG_MIN = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
 from releasing_system.catalog import compare_semver
 
 _DEFAULT_MIN = "0.0.0"
 
-MIN_SUPPORTED_CORE_VERSION = str(_CFG_MIN).strip() if _CFG_MIN else _DEFAULT_MIN
-if not MIN_SUPPORTED_CORE_VERSION:
-    MIN_SUPPORTED_CORE_VERSION = _DEFAULT_MIN
+# config 可选常量：未定义时上方 except 置 None；import 行带 type: ignore 故类型为 Unknown，在此收口
+_cfg_min_value = cast(Any, _CFG_MIN)
+_cfg_min_str: str = str(_cfg_min_value).strip() if _cfg_min_value else ""
+MIN_SUPPORTED_CORE_VERSION: str = _cfg_min_str or _DEFAULT_MIN
 
 
 def core_version_reported_effective(reported: Optional[str]) -> str:
@@ -26,7 +27,7 @@ def core_version_reported_effective(reported: Optional[str]) -> str:
     return s if s else "0.0.0"
 
 
-def is_core_version_supported(reported: Optional[str]):
+def is_core_version_supported(reported: Optional[str]) -> Tuple[bool, str, str]:
     """
     返回 (ok, effective_version, error_message)。
     error_message 仅在 ok=False 时供 auth_fail 使用。

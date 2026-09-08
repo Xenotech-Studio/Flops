@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
-from typing import Any, Optional, Tuple
+from typing import List, Optional
 
-def _json_brackets_balanced(s: str) -> bool:
+def _json_brackets_balanced(s: str) -> bool:  # pyright: ignore[reportUnusedFunction] —— 跨模块使用（server.py / conversation_system.flops_runner 导入）
     """粗判 JSON 字符串的 {}/[] 是否配平（忽略字符串字面量内部的括号）。
 
     配平 => 结构完整，多半不是"传输被截断"，而是语法非法（如某字段值缺引号）；
@@ -35,7 +34,7 @@ def _json_brackets_balanced(s: str) -> bool:
     return depth == 0 and not in_str
 
 
-def _try_repair_unquoted_json_values(s: str) -> Optional[str]:
+def _try_repair_unquoted_json_values(s: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块使用（server.py / conversation_system.flops_runner 导入）
     """容错修复：给对象里"冒号后未加引号的裸字符串值"补上引号后重试解析。
 
     典型畸形（某些模型在 CJK + 全角标点混排时偶发）：
@@ -105,7 +104,7 @@ def _try_repair_unquoted_json_values(s: str) -> Optional[str]:
         return None
     candidate = "".join(out)
     try:
-        obj = json.loads(candidate)
+        obj: object = json.loads(candidate)
     except Exception:
         return None
     if not isinstance(obj, dict):

@@ -41,11 +41,14 @@ import json
 import os
 import re
 import sys
+from typing import Any, Dict, Iterator, List, Tuple, cast
 
 import redis
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
+
+from common.redis_types import SyncRedisLike  # noqa: E402
 
 # legacy 判据：window_id 形如 {executor_id}:{objectId}，只看最后一段。
 LEGACY_RE = re.compile(r"^win-\d+$")
@@ -55,7 +58,7 @@ CONV_PREFIX = "cobrowser:conv:"
 EXEC_PREFIX = "cobrowser:exec:"
 
 
-def _s(v) -> str:
+def _s(v: Any) -> str:
     if isinstance(v, (bytes, bytearray)):
         try:
             return v.decode("utf-8")
@@ -68,7 +71,7 @@ def _is_legacy(window_id: str) -> bool:
     return bool(LEGACY_RE.match(_s(window_id).rsplit(":", 1)[-1]))
 
 
-def _scan(r, match: str):
+def _scan(r: SyncRedisLike, match: str) -> Iterator[str]:
     cursor = 0
     while True:
         cursor, keys = r.scan(cursor=cursor, match=match, count=500)
@@ -86,7 +89,10 @@ def main() -> int:
     ap.add_argument("--db", type=int, default=int(os.getenv("FLOWSYS_REDIS_DB", "7")))
     args = ap.parse_args()
 
-    r = redis.Redis(host=args.host, port=args.port, db=args.db, decode_responses=False)
+    r = cast(
+        SyncRedisLike,
+        redis.Redis(host=args.host, port=args.port, db=args.db, decode_responses=False),
+    )
     try:
         r.ping()
     except Exception as e:  # noqa: BLE001
@@ -99,17 +105,18 @@ def main() -> int:
     # ── 第一遍：记录键 ────────────────────────────────────────────────────────
     # key = cobrowser:win:{uid}:{window_id}；window_id 由记录内容给出，据此反推 uid，
     # 避免 uid 含冒号时切错（不靠猜分隔位置）。
-    victims = []  # (key, uid, window_id, record)
+    victims: List[Tuple[str, str, str, Any]] = []  # (key, uid, window_id, record)
     total_win = 0
     for key in _scan(r, f"{WIN_PREFIX}*"):
         total_win += 1
         rest = key[len(WIN_PREFIX):]
+        rec: Any
         try:
             raw = r.get(key)
             rec = json.loads(raw) if raw else None
         except Exception:  # noqa: BLE001
             rec = None
-        wid = _s((rec or {}).get("window_id"))
+        wid = _s(cast(Dict[str, Any], rec or {}).get("window_id"))
         if not wid:
             # 记录损坏/无 window_id：退回按最后一段判断，uid 无法可靠反推则只删键。
             if _is_legacy(rest):
@@ -122,13 +129,13 @@ def main() -> int:
 
     print(f"扫描记录键 {total_win} 个，命中 legacy {len(victims)} 个")
     for key, uid, wid, rec in victims[:20]:
-        url = _s((rec or {}).get("url"))[:70]
+        url = _s(cast(Dict[str, Any], rec or {}).get("url"))[:70]
         print(f"  - {key}   url={url or '(无)'}")
     if len(victims) > 20:
         print(f"  … 另有 {len(victims) - 20} 个")
 
     # ── 第二遍：索引里的 legacy 成员（含记录键已过期的悬挂引用）────────────────
-    index_hits = []  # (index_key, [members])
+    index_hits: List[Tuple[str, List[str]]] = []  # (index_key, [members])
     total_idx = 0
     for prefix in (CONV_PREFIX, EXEC_PREFIX):
         for key in _scan(r, f"{prefix}*"):

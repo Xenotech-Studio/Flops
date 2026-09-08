@@ -23,7 +23,9 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
+
+from common.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,7 @@ def validate_slug(slug: str) -> bool:
 # ── 发布（Admin 写入）────────────────────────────────────────────────────────
 
 def publish_skill(
-    r,
+    r: SyncRedisLike,
     *,
     slug: str,
     name: str,
@@ -107,9 +109,8 @@ def publish_skill(
 
         # 更新 index
         idx_raw = r.get(_INDEX_KEY)
-        idx: List[str] = json.loads(idx_raw) if idx_raw else []
-        if not isinstance(idx, list):
-            idx = []
+        idx_any: Any = json.loads(idx_raw) if idx_raw else []
+        idx: List[str] = cast(List[str], idx_any) if isinstance(idx_any, list) else []
         if slug not in idx:
             idx.insert(0, slug)  # 最新的在前
         r.set(_INDEX_KEY, json.dumps(idx, ensure_ascii=False))
@@ -123,7 +124,7 @@ def publish_skill(
 
 # ── 读取元数据 ────────────────────────────────────────────────────────────────
 
-def get_skill_meta(r, slug: str) -> Optional[Dict[str, Any]]:
+def get_skill_meta(r: SyncRedisLike, slug: str) -> Optional[Dict[str, Any]]:
     """读取单个技能元数据，不存在返回 None。"""
     if not validate_slug(slug):
         return None
@@ -131,35 +132,36 @@ def get_skill_meta(r, slug: str) -> Optional[Dict[str, Any]]:
         raw = r.get(_meta_key(slug))
         if not raw:
             return None
-        return json.loads(raw)
+        return cast(Dict[str, Any], json.loads(raw))
     except Exception as e:
         logger.error("flopshub get_skill_meta failed slug=%s err=%s", slug, e)
         return None
 
 
-def get_skill_md_body(r, slug: str) -> Optional[str]:
+def get_skill_md_body(r: SyncRedisLike, slug: str) -> Optional[str]:
     """读取纯提示词技能的 SKILL.md 正文（只有 is_pure_prompt=True 且上传时有的才有）。"""
     if not validate_slug(slug):
         return None
     try:
         raw = r.get(_skill_md_key(slug))
-        return raw.decode("utf-8") if isinstance(raw, bytes) else (raw or None)
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8")
+        return cast(Optional[str], raw or None)
     except Exception:
         return None
 
 
 # ── 列表 ─────────────────────────────────────────────────────────────────────
 
-def list_skills(r, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+def list_skills(r: SyncRedisLike, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
     """列出所有已发布技能（摘要，按发布时间倒序）。"""
     try:
         idx_raw = r.get(_INDEX_KEY)
-        slugs: List[str] = json.loads(idx_raw) if idx_raw else []
-        if not isinstance(slugs, list):
-            slugs = []
+        slugs_any: Any = json.loads(idx_raw) if idx_raw else []
+        slugs: List[str] = cast(List[str], slugs_any) if isinstance(slugs_any, list) else []
         total = len(slugs)
         page = slugs[offset: offset + limit]
-        items = []
+        items: List[Dict[str, Any]] = []
         for slug in page:
             meta = get_skill_meta(r, slug)
             if meta:
@@ -182,7 +184,7 @@ def list_skills(r, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
 
 # ── 搜索（简易关键词匹配）────────────────────────────────────────────────────
 
-def search_skills(r, query: str, limit: int = 25) -> Dict[str, Any]:
+def search_skills(r: SyncRedisLike, query: str, limit: int = 25) -> Dict[str, Any]:
     """简易关键词搜索：在 name、description、tags 中匹配（不区分大小写）。"""
     q = str(query or "").strip().lower()
     if not q:
@@ -191,8 +193,8 @@ def search_skills(r, query: str, limit: int = 25) -> Dict[str, Any]:
         all_skills = list_skills(r, limit=500)
         if not all_skills.get("success"):
             return all_skills
-        results = []
-        for item in all_skills.get("items", []):
+        results: List[Dict[str, Any]] = []
+        for item in cast(List[Dict[str, Any]], all_skills.get("items", [])):
             text = " ".join([
                 item.get("slug", ""),
                 item.get("name", ""),
@@ -210,7 +212,7 @@ def search_skills(r, query: str, limit: int = 25) -> Dict[str, Any]:
 
 # ── 删除（Admin）─────────────────────────────────────────────────────────────
 
-def delete_skill(r, slug: str) -> Dict[str, Any]:
+def delete_skill(r: SyncRedisLike, slug: str) -> Dict[str, Any]:
     """从 FlopsHub 删除技能（仅管理员）。"""
     if not validate_slug(slug):
         return {"success": False, "error": f"Invalid slug: {slug!r}"}
@@ -219,10 +221,12 @@ def delete_skill(r, slug: str) -> Dict[str, Any]:
         r.delete(_skill_md_key(slug))
         idx_raw = r.get(_INDEX_KEY)
         if idx_raw:
-            idx = json.loads(idx_raw)
-            if isinstance(idx, list) and slug in idx:
-                idx.remove(slug)
-                r.set(_INDEX_KEY, json.dumps(idx, ensure_ascii=False))
+            idx_any: Any = json.loads(idx_raw)
+            if isinstance(idx_any, list):
+                idx = cast(List[Any], idx_any)
+                if slug in idx:
+                    idx.remove(slug)
+                    r.set(_INDEX_KEY, json.dumps(idx, ensure_ascii=False))
         return {"success": True, "slug": slug}
     except Exception as e:
         return {"success": False, "error": str(e)}

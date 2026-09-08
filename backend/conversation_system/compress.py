@@ -58,7 +58,7 @@ from conversation_system.store import (
 logger = logging.getLogger(__name__)
 
 try:
-    import config as _flops_config  # type: ignore
+    import config as _flops_config
 except ImportError:
     _flops_config = None
 

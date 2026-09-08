@@ -13,13 +13,14 @@ dream 每次有改动前会惰性拍一份 agent record 记忆密文快照到
   python3 scripts/dream_rollback.py restore <user_id> <agent_id> <ts>          # dry-run（默认只预览）
   python3 scripts/dream_rollback.py restore <user_id> <agent_id> <ts> --apply  # 实际写回
 
-Redis 连接同 migrate_redis_to_sqlite.py（默认 user_apis 的 host/port/db，可用
-FLOWSYS_REDIS_HOST / FLOWSYS_REDIS_PORT / FLOWSYS_REDIS_DB 覆盖）。
+Redis 连接默认 user_apis 的 host/port/db，可用
+FLOWSYS_REDIS_HOST / FLOWSYS_REDIS_PORT / FLOWSYS_REDIS_DB 覆盖。
 """
 from __future__ import annotations
 
 import os
 import sys
+from typing import List, cast
 
 # backend/ 上 sys.path，便于直接 python3 scripts/dream_rollback.py 运行
 _BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,10 +29,12 @@ if _BACKEND not in sys.path:
 
 import redis  # noqa: E402
 
+from common.redis_types import SyncRedisLike  # noqa: E402
+
 try:
     from user_system.user_apis import REDIS_HOST, REDIS_PORT, REDIS_USER_DB  # type: ignore
 except Exception:
-    REDIS_HOST, REDIS_PORT, REDIS_USER_DB = "127.0.0.1", 6379, 7
+    REDIS_HOST, REDIS_PORT, REDIS_USER_DB = "127.0.0.1", 6379, 7  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
 from memory_system.dream import (  # noqa: E402
     dream_snapshot_meta,
@@ -40,15 +43,18 @@ from memory_system.dream import (  # noqa: E402
 )
 
 
-def _client() -> "redis.Redis":
-    return redis.Redis(
-        host=os.getenv("FLOWSYS_REDIS_HOST", REDIS_HOST),
-        port=int(os.getenv("FLOWSYS_REDIS_PORT", REDIS_PORT)),
-        db=int(os.getenv("FLOWSYS_REDIS_DB", REDIS_USER_DB)),
+def _client() -> SyncRedisLike:
+    return cast(
+        SyncRedisLike,
+        redis.Redis(
+            host=os.getenv("FLOWSYS_REDIS_HOST", REDIS_HOST),
+            port=int(os.getenv("FLOWSYS_REDIS_PORT", REDIS_PORT)),
+            db=int(os.getenv("FLOWSYS_REDIS_DB", REDIS_USER_DB)),
+        ),
     )
 
 
-def _cmd_list(r, uid: str, aid: str) -> int:
+def _cmd_list(r: SyncRedisLike, uid: str, aid: str) -> int:
     snaps = list_dream_snapshots(r, uid, aid)
     if not snaps:
         print(f"(no dream snapshots for {uid}/{aid})")
@@ -61,7 +67,7 @@ def _cmd_list(r, uid: str, aid: str) -> int:
     return 0
 
 
-def _cmd_show(r, uid: str, aid: str, ts: str) -> int:
+def _cmd_show(r: SyncRedisLike, uid: str, aid: str, ts: str) -> int:
     meta = dream_snapshot_meta(r, uid, aid, ts)
     if not meta:
         print(f"snapshot not found: {uid}/{aid}@{ts}")
@@ -72,12 +78,11 @@ def _cmd_show(r, uid: str, aid: str, ts: str) -> int:
     return 0
 
 
-def _cmd_restore(r, uid: str, aid: str, ts: str, apply: bool) -> int:
+def _cmd_restore(r: SyncRedisLike, uid: str, aid: str, ts: str, apply: bool) -> int:
     meta = dream_snapshot_meta(r, uid, aid, ts)
     if not meta:
         print(f"snapshot not found: {uid}/{aid}@{ts}")
         return 1
-    fields = [k[:-4] for k in meta if k.endswith("_len")]
     if not apply:
         print("DRY-RUN（未写回）。将把以下字段从快照回滚进 live record：")
         for k in meta:
@@ -91,7 +96,7 @@ def _cmd_restore(r, uid: str, aid: str, ts: str, apply: bool) -> int:
     return 0 if res.get("ok") else 1
 
 
-def main(argv) -> int:
+def main(argv: List[str]) -> int:
     if len(argv) < 2:
         print(__doc__)
         return 2

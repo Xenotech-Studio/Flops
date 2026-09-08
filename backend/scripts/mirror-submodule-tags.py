@@ -14,7 +14,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from subprocess import DEVNULL, CalledProcessError
+from subprocess import CalledProcessError
+from typing import cast
 
 SEMVER = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
@@ -25,14 +26,18 @@ def run(
     *,
     check: bool = True,
     text: bool = True,
-) -> subprocess.CompletedProcess:
-    return subprocess.run(
+) -> subprocess.CompletedProcess[str]:
+    # text 参数在本文件所有调用点都恒为 True(默认值)，运行时始终返回 str 流；
+    # 但其静态类型是 bool 而非 Literal[True]，subprocess.run 的重载无法据此
+    # 精确匹配到 CompletedProcess[str] 重载，故显式 cast 收窄。
+    result = subprocess.run(
         args,
         cwd=cwd,
         check=check,
         capture_output=True,
         text=text,
     )
+    return cast("subprocess.CompletedProcess[str]", result)
 
 
 def git_first_line(args: list[str], cwd: str | None = None) -> str:
@@ -122,7 +127,7 @@ def resolve_main_commit(
 
 def list_semver_tags(sub_repo: str) -> list[str]:
     r = run(["git", "tag", "-l"], cwd=sub_repo)
-    tags = []
+    tags: list[str] = []
     for ln in (r.stdout or "").splitlines():
         t = ln.strip()
         if t and SEMVER.match(t):
@@ -175,12 +180,15 @@ def main() -> None:
     if args.mobile_sub is None:
         args.mobile_sub = str(root / "FlopsMobile")
 
-    for sub_path, label in (
+    for sub_path, _label in (
         (args.desktop_sub, "FlopsDesktop"),
         (args.mobile_sub, "FlopsMobile"),
     ):
         try:
-            run(["git", "fetch", "origin", args.sub_branch], cwd=sub_path, check=False, stderr=DEVNULL)
+            # run() 已用 capture_output=True 吞掉 stderr，无需也不支持 stderr 参数；
+            # 此前误传 stderr=DEVNULL 导致 TypeError 被下面的 bare except 静默吞掉，
+            # git fetch 从未真正执行过 —— 现在这里的 fetch 会真的跑起来。
+            run(["git", "fetch", "origin", args.sub_branch], cwd=sub_path, check=False)
         except Exception:
             pass
 

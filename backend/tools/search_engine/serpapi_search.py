@@ -38,7 +38,7 @@ def serpapi_web_search(
     key = (api_key or "").strip()
     if not key:
         try:
-            import config as _config  # type: ignore
+            import config as _config
             key = (getattr(_config, "SERPAPI_API_KEY", "") or "").strip()
         except Exception:
             pass

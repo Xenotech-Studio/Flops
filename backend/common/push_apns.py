@@ -21,11 +21,11 @@ import logging
 import os
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Tuple, cast
 
 import httpx
 import jwt as pyjwt  # PyJWT
-from fastapi import Body, Depends, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from routers import beacon
@@ -90,7 +90,7 @@ class _ApnsConfig:
 
     def __init__(self) -> None:
         try:
-            from config import (  # type: ignore
+            from config import (
                 APNS_AUTH_KEY_PATH,
                 APNS_KEY_ID,
                 APNS_TEAM_ID,
@@ -106,7 +106,7 @@ class _ApnsConfig:
                 "请参考 config_sample.py 的 APNs 段补齐"
             ) from e
         try:
-            from config import APNS_USE_SANDBOX  # type: ignore
+            from config import APNS_USE_SANDBOX
             self.default_use_sandbox = bool(APNS_USE_SANDBOX)
         except Exception:
             self.default_use_sandbox = True
@@ -138,8 +138,8 @@ def _load_signing_key_pem(path: str) -> str:
 
 def _build_apns_jwt(cfg: _ApnsConfig, now_epoch: float) -> str:
     pem = _load_signing_key_pem(cfg.auth_key_path)
-    headers = {"alg": "ES256", "kid": cfg.key_id}
-    payload = {"iss": cfg.team_id, "iat": int(now_epoch)}
+    headers: Dict[str, Any] = {"alg": "ES256", "kid": cfg.key_id}
+    payload: Dict[str, Any] = {"iss": cfg.team_id, "iat": int(now_epoch)}
     token = pyjwt.encode(payload, pem, algorithm="ES256", headers=headers)
     if isinstance(token, bytes):
         token = token.decode("ascii")
@@ -210,7 +210,7 @@ async def send_apns(
     if payload_extra:
         payload.update(payload_extra)
 
-    headers = {
+    headers: Dict[str, str] = {
         "authorization": f"bearer {_get_apns_jwt(cfg)}",
         "apns-topic": (apns_topic or "").strip() or cfg.bundle_id,
         "apns-push-type": push_type,
@@ -228,9 +228,9 @@ async def send_apns(
     if resp.status_code == 200:
         return {"ok": True, "status": 200, "apns_id": apns_id, "reason": None}
 
-    reason = None
+    reason: Any = None
     try:
-        reason = (resp.json() or {}).get("reason")
+        reason = cast(Dict[str, Any], resp.json() or {}).get("reason")
     except Exception:
         reason = (resp.text or "").strip()[:200] or None
     return {
@@ -243,12 +243,12 @@ async def send_apns(
 
 # ----------------------------- Redis token 存取 -----------------------------
 
-def _redis(app) -> Any:
+def _redis(app: FastAPI) -> "SyncRedisLike":
     """从 FastAPI app.state 取 redis_user；尚未初始化时抛 503。"""
-    r = getattr(app.state, "redis_user", None)
+    r: Any = getattr(app.state, "redis_user", None)
     if r is None:
         raise HTTPException(status_code=503, detail="redis_user not ready")
-    return r
+    return cast("SyncRedisLike", r)
 
 
 def _list_user_tokens(r: "Optional[SyncRedisLike]", user_id: str) -> List[Tuple[str, Dict[str, Any]]]:
@@ -279,7 +279,7 @@ def _list_user_tokens(r: "Optional[SyncRedisLike]", user_id: str) -> List[Tuple[
 
 
 def _save_user_token(
-    r,
+    r: "Optional[SyncRedisLike]",
     user_id: str,
     *,
     device_token: str,
@@ -319,14 +319,14 @@ def _save_user_token(
     return meta
 
 
-def _delete_user_token(r, user_id: str, device_token: str) -> int:
+def _delete_user_token(r: "Optional[SyncRedisLike]", user_id: str, device_token: str) -> int:
     """清掉某 token（410/Unregistered 时）—— 抹掉对应记录的 apns_* 字段，保留 presence 本体。"""
     return beacon.clear_apns_token(r, user_id, device_token)
 
 
 # ----------------------------- presence gate / prefs -----------------------------
 
-def _has_online_ios_device(r, user_id: str) -> bool:
+def _has_online_ios_device(r: "Optional[SyncRedisLike]", user_id: str) -> bool:
     """是否存在任意在线 iOS 设备（platform=ios 且 state=online）—— APNs 推送抑制门的判据。
 
     在线 iOS 设备 = app 正在前台可达（移动端只在可达时才 beacon 心跳，见 routers/beacon.py），
@@ -339,9 +339,10 @@ def _has_online_ios_device(r, user_id: str) -> bool:
         return False
 
 
-def _read_prefs(r, user_id: str) -> Dict[str, bool]:
+def _read_prefs(r: "SyncRedisLike", user_id: str) -> Dict[str, bool]:
+    raw: Dict[Any, Any]
     try:
-        raw = r.hgetall(_prefs_key(user_id)) or {}
+        raw = cast(Dict[Any, Any], r.hgetall(_prefs_key(user_id)) or {})
     except Exception:
         raw = {}
     out: Dict[str, bool] = dict(_PREFS_DEFAULTS)
@@ -353,9 +354,9 @@ def _read_prefs(r, user_id: str) -> Dict[str, bool]:
     return out
 
 
-def _write_prefs(r, user_id: str, prefs: Dict[str, Any]) -> Dict[str, bool]:
+def _write_prefs(r: "SyncRedisLike", user_id: str, prefs: Dict[str, Any]) -> Dict[str, bool]:
     """只接受白名单 kind；返回写入后的最终偏好快照。"""
-    if not isinstance(prefs, dict):
+    if not isinstance(prefs, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：prefs 来自客户端请求体
         return _read_prefs(r, user_id)
     mapping: Dict[str, str] = {}
     for k, v in prefs.items():
@@ -487,23 +488,23 @@ async def push_event(
 # ----------------------------- 路由注册 -----------------------------
 
 def register_push_apns_routes(
-    app,
+    app: FastAPI,
     get_current_user_id: Callable[..., Awaitable[str]],
 ) -> None:
     """注册 /api/push/apns/* 路由；在 server.py 中调用一次。"""
 
     @app.post("/api/push/apns/register")
-    async def api_apns_register(
-        body: dict = Body(...),
+    async def api_apns_register(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        body: Dict[str, Any] = Body(...),
         user_id: str = Depends(get_current_user_id),
-    ):
-        device_token = (body.get("device_token") or "").strip()
-        env = (body.get("env") or "").strip().lower()
-        device_name = body.get("device_name") or None
-        ua = body.get("ua") or None
-        topic = (body.get("topic") or "").strip() or None
-        identifier_for_vendor = (body.get("identifier_for_vendor") or "").strip() or None
-        device_id = (body.get("device_id") or "").strip() or None
+    ) -> Dict[str, Any]:
+        device_token: str = (body.get("device_token") or "").strip()
+        env: str = (body.get("env") or "").strip().lower()
+        device_name: Optional[str] = body.get("device_name") or None
+        ua: Optional[str] = body.get("ua") or None
+        topic: Optional[str] = (body.get("topic") or "").strip() or None
+        identifier_for_vendor: Optional[str] = (body.get("identifier_for_vendor") or "").strip() or None
+        device_id: Optional[str] = (body.get("device_id") or "").strip() or None
 
         if not device_token or len(device_token) < 32:
             raise HTTPException(status_code=400, detail="invalid device_token")
@@ -522,7 +523,9 @@ def register_push_apns_routes(
         return {"ok": True, "meta": meta}
 
     @app.get("/api/push/apns/tokens")
-    async def api_apns_tokens(user_id: str = Depends(get_current_user_id)):
+    async def api_apns_tokens(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        user_id: str = Depends(get_current_user_id),
+    ) -> Dict[str, Any]:
         r = _redis(app)
         items = _list_user_tokens(r, user_id)
         return {
@@ -537,38 +540,40 @@ def register_push_apns_routes(
         }
 
     @app.get("/api/push/apns/prefs")
-    async def api_apns_prefs_get(user_id: str = Depends(get_current_user_id)):
+    async def api_apns_prefs_get(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        user_id: str = Depends(get_current_user_id),
+    ) -> Dict[str, Any]:
         r = _redis(app)
         return {"prefs": _read_prefs(r, user_id)}
 
     @app.put("/api/push/apns/prefs")
-    async def api_apns_prefs_put(
-        body: dict = Body(...),
+    async def api_apns_prefs_put(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        body: Dict[str, Any] = Body(...),
         user_id: str = Depends(get_current_user_id),
-    ):
+    ) -> Dict[str, Any]:
         r = _redis(app)
-        prefs_in = body.get("prefs") if isinstance(body, dict) else None
+        prefs_in: Any = body.get("prefs") if isinstance(body, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：请求体形状由客户端决定
         if not isinstance(prefs_in, dict):
             raise HTTPException(status_code=400, detail="body.prefs must be an object")
-        return {"prefs": _write_prefs(r, user_id, prefs_in)}
+        return {"prefs": _write_prefs(r, user_id, cast(Dict[str, Any], prefs_in))}
 
     @app.delete("/api/push/apns/tokens/{token}")
-    async def api_apns_delete_token(
+    async def api_apns_delete_token(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
         token: str,
         user_id: str = Depends(get_current_user_id),
-    ):
+    ) -> Dict[str, Any]:
         r = _redis(app)
         n = _delete_user_token(r, user_id, token)
         return {"ok": True, "removed": n}
 
     @app.post("/api/push/apns/debug")
-    async def api_apns_debug(
-        body: Optional[dict] = Body(default=None),
+    async def api_apns_debug(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        body: Optional[Dict[str, Any]] = Body(default=None),
         user_id: str = Depends(get_current_user_id),
-    ):
+    ) -> Any:
         body = body or {}
-        title = (body.get("title") or "Flops").strip() or "Flops"
-        text = (body.get("body") or "调试推送 · 后台/锁屏应可见").strip()
+        title: str = (body.get("title") or "Flops").strip() or "Flops"
+        text: str = (body.get("body") or "调试推送 · 后台/锁屏应可见").strip()
 
         r = _redis(app)
         items = _list_user_tokens(r, user_id)
@@ -620,7 +625,7 @@ def spawn_push(coro: "Coroutine[Any, Any, Any]") -> None:
     import asyncio as _asyncio
     import logging as _logging
 
-    async def _wrap():
+    async def _wrap() -> None:
         try:
             await coro
         except Exception as _e:

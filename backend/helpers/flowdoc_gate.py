@@ -7,7 +7,7 @@ import json
 import os
 import re
 import uuid
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Awaitable, Callable, Optional, Dict, Any, List, Tuple, cast
 
 import app_state
 
@@ -16,7 +16,7 @@ import app_state
 _DOC_ID_IN_PARTIAL_JSON_RE = re.compile(r'"doc_id"\s*:\s*"([0-9a-fA-F\-]+)"')
 
 
-def _extract_doc_id_from_partial_json(s: str) -> Optional[str]:
+def _extract_doc_id_from_partial_json(s: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py 导入
     """从可能不完整的 JSON 字符串中取 doc_id 值；只接受 hex+横杠 字符以避免误中。
 
     返回 None 表示当前累积里还没出现可识别的 doc_id；后续 delta 到了再调即可。
@@ -26,10 +26,13 @@ def _extract_doc_id_from_partial_json(s: str) -> Optional[str]:
     m = _DOC_ID_IN_PARTIAL_JSON_RE.search(s)
     return m.group(1) if m else None
 
+# 可选依赖：tools.flowdoc 导入失败时留 None（门禁代读路径届时不可用）。
+doc_read_handler: Optional[Callable[..., Awaitable[Dict[str, Any]]]]
 try:
-    from tools.flowdoc.tools import doc_read_handler
+    from tools.flowdoc.tools import doc_read_handler as _doc_read_handler_impl
+    doc_read_handler = _doc_read_handler_impl
 except Exception:
-    doc_read_handler = None  # type: ignore
+    doc_read_handler = None
 
 
 def _flowdoc_token_for_user(user_id: str) -> Optional[str]:
@@ -122,7 +125,7 @@ def _flowdoc_mark_read_ok(
         pass
 
 
-def _flowdoc_last_read_hash(user_id: str, conversation_id: str, doc_id: str) -> Optional[str]:
+def _flowdoc_last_read_hash(user_id: str, conversation_id: str, doc_id: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py 导入
     """取本对话对该 doc 最近一次 doc_read 的正文指纹；无记录或值为旧式 "1"（不含指纹）时返回 None。"""
     if not app_state.redis_client_user:
         return None
@@ -139,7 +142,7 @@ def _flowdoc_last_read_hash(user_id: str, conversation_id: str, doc_id: str) -> 
     return val if val and val != "1" else None
 
 
-def _flowdoc_clear_read_ok(user_id: str, conversation_id: str, doc_id: str) -> None:
+def _flowdoc_clear_read_ok(user_id: str, conversation_id: str, doc_id: str) -> None:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py 导入
     if not app_state.redis_client_user:
         return
     did = str(doc_id or "").strip()
@@ -176,7 +179,7 @@ def _flowdoc_require_recent_read(user_id: str, conversation_id: str, doc_id: str
 _FLOWDOC_MUTATING_TOOLS = frozenset({"doc_write_as_md", "doc_edit_as_md", "doc_patch_as_md"})
 
 
-async def _flowdoc_coerce_write_to_read_if_gate_blocked(
+async def _flowdoc_coerce_write_to_read_if_gate_blocked(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py / conversation_system/flops_runner.py 导入
     *,
     tool_name: str,
     parsed_tool_args: Dict[str, Any],
@@ -205,12 +208,15 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     )
     if not base_url or not auth_header:
         return False, None
-    read_res = await doc_read_handler(
+    if doc_read_handler is None:
+        # 与原先直接调用 None 一样是异常路径（导入失败的部署缺陷），只是报错更明确。
+        raise RuntimeError("doc_read_handler unavailable: tools.flowdoc import failed")
+    read_res: Dict[str, Any] = await doc_read_handler(
         doc_id=doc_id,
         base_url=base_url,
         auth_header=auth_header,
     )
-    if not isinstance(read_res, dict):
+    if not isinstance(read_res, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：外部 handler 返回值
         read_res = {"success": False, "error": str(read_res)}
     if read_res.get("success"):
         _ch = read_res.get("content_hash")
@@ -229,10 +235,12 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     }
     tool_calls_dict[slot_index] = rewritten
     _atc = assistant_msg.get("tool_calls")
-    if isinstance(_atc, list) and slot_index < len(_atc):
-        _atc[slot_index] = dict(rewritten)
+    if isinstance(_atc, list):
+        _atc_list = cast(List[Any], _atc)
+        if slot_index < len(_atc_list):
+            _atc_list[slot_index] = dict(rewritten)
 
-    out = dict(read_res)
+    out: Dict[str, Any] = dict(read_res)
     if out.get("success"):
         _note = (
             "[服务端：本次未先 doc_read，已拦截原编辑/写入工具并代你执行 doc_read；"
@@ -248,7 +256,7 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(
     return True, out
 
 
-def _get_flowdoc_ws_url(base_url: str, doc_id: str) -> str:
+def _get_flowdoc_ws_url(base_url: str, doc_id: str) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：routers/flowdoc.py 导入
     """从 FlowDoc HTTP base URL 得到 WebSocket URL。"""
     base = (base_url or "").strip().rstrip("/")
     if base.startswith("https://"):

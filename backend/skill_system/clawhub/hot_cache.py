@@ -12,7 +12,7 @@ import logging
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from zoneinfo import ZoneInfo
 
@@ -38,7 +38,7 @@ _scheduler_started = False
 
 
 def normalize_site_key(site: str) -> str:
-    return skill_system.clawhub.client._normalize_site_for_registry_cache(site)
+    return skill_system.clawhub.client.normalize_site_for_registry_cache(site)
 
 
 def canonical_hot_sort(user_sort: Optional[str]) -> Optional[str]:
@@ -108,8 +108,8 @@ def read_sort_record(redis_client: Any, site_key: str, canonical_sort: str) -> O
     if not raw:
         return None
     try:
-        d = json.loads(raw)
-        return d if isinstance(d, dict) else None
+        d: Any = json.loads(raw)
+        return cast(Dict[str, Any], d) if isinstance(d, dict) else None
     except Exception:
         return None
 
@@ -121,8 +121,8 @@ def read_meta(redis_client: Any, site_key: str) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
     try:
-        d = json.loads(raw)
-        return d if isinstance(d, dict) else None
+        d: Any = json.loads(raw)
+        return cast(Dict[str, Any], d) if isinstance(d, dict) else None
     except Exception:
         return None
 
@@ -189,9 +189,10 @@ def try_read_cached_hot_list(
     rec = read_sort_record(redis_client, site_key, cs)
     if not rec or not rec.get("success"):
         return None
-    items = rec.get("items")
-    if not isinstance(items, list) or not items:
+    items_any = rec.get("items")
+    if not isinstance(items_any, list) or not items_any:
         return None
+    items = cast(List[Any], items_any)
     try:
         lim = max(1, min(200, int(limit)))
     except (TypeError, ValueError):
@@ -224,10 +225,11 @@ async def run_hot_crawl(redis_client: Any, *, site: str, trigger: str) -> Dict[s
             limit=lim,
             headless=headless,
         )
-        items = scrape.get("items") if isinstance(scrape.get("items"), list) else []
+        items_any = scrape.get("items")
+        items: List[Any] = cast(List[Any], items_any) if isinstance(items_any, list) else []
         ok = bool(scrape.get("success")) and len(items) > 0
         err = None if ok else (scrape.get("error") or "empty or scrape failed")
-        payload = {
+        payload: Dict[str, Any] = {
             "success": ok,
             "items": items,
             "scraped_at_iso": datetime.now(timezone.utc).isoformat(),
@@ -322,11 +324,12 @@ def admin_status_payload(redis_client: Any, site: Optional[str] = None) -> Dict[
         if not rec:
             sorts_out.append({"sort": cs, "cached": False})
             continue
-        items = rec.get("items") if isinstance(rec.get("items"), list) else []
+        items_any = rec.get("items")
+        items: List[Any] = cast(List[Any], items_any) if isinstance(items_any, list) else []
         preview_slugs: List[str] = []
         for it in items[:12]:
             if isinstance(it, dict):
-                s = str(it.get("slug") or "").strip()
+                s = str(cast(Dict[str, Any], it).get("slug") or "").strip()
                 if s:
                     preview_slugs.append(s)
         sorts_out.append(

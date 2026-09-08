@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 # FlowTaskServer 的 base URL（从环境变量或配置读取）
 # 优先级：环境变量 > config.py > 默认值
 try:
-    import config as _config  # type: ignore
+    import config as _config
     FLOWTASK_SERVER_URL = getattr(
         _config, "FLOWTASK_SERVER_URL", os.getenv("FLOWTASK_SERVER_URL", "http://127.0.0.1:9999")
     )

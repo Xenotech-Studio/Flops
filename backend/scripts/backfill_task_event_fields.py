@@ -16,14 +16,17 @@ Redis 才是这三个字段的 source-of-truth（SQLite 当前缺）。脚本写
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from pathlib import Path
+from typing import Any, Dict, cast
 
 # 让 `database.*` / `data_crypto.*` 这类纯路径 import 在脚本独立跑时也能找到。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import redis
 
+from common.redis_types import SyncRedisLike
 from database._sqlite import get_conn
 from database import message_data  # 触发 init_schema（确保 ALTER ADD COLUMN 已跑）
 
@@ -32,6 +35,9 @@ REDIS_PORT = 6379
 REDIS_DB = 7
 
 KEY_PREFIX = "message:"
+
+# (is_meta, kind, te_json, cid, mid)
+_PendingRow = tuple[int, str | None, str | None, str, str]
 
 
 def parse_message_key(key: str) -> tuple[str, str, str] | None:
@@ -50,7 +56,10 @@ def parse_message_key(key: str) -> tuple[str, str, str] | None:
 
 def main() -> int:
     message_data.init_schema()  # 确保新列存在
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB, decode_responses=True)
+    r = cast(
+        SyncRedisLike,
+        redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB, decode_responses=True),
+    )
     conn = get_conn()
 
     scanned = 0
@@ -59,7 +68,7 @@ def main() -> int:
     no_sqlite_row = 0
     parse_skipped = 0
 
-    pending: list[tuple[int, str | None, str | None, str, str]] = []  # (is_meta, kind, te_json, cid, mid)
+    pending: list[_PendingRow] = []
     BATCH = 500
 
     print("scanning Redis message:* …", flush=True)
@@ -79,6 +88,7 @@ def main() -> int:
             continue
         if not isinstance(m, dict):
             continue
+        m = cast(Dict[str, Any], m)
 
         is_meta_val = m.get("isMeta")
         kind_val = m.get("kind")
@@ -115,7 +125,7 @@ def main() -> int:
     return 0
 
 
-def _flush(conn, batch: list[tuple]) -> tuple[int, int]:
+def _flush(conn: sqlite3.Connection, batch: list[_PendingRow]) -> tuple[int, int]:
     """对一批 (is_meta, kind, te_json, cid, mid) 做 UPDATE；返回 (实际改写行数, 找不到 SQLite 行数)."""
     updated = 0
     missing = 0

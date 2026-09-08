@@ -31,7 +31,7 @@ _ASSET_MAX_BYTES = 300 * 1024 * 1024  # release 资产上限 300MB，防 OOM（�
 def _proxy() -> Optional[str]:
     """GitHub API 出站代理：默认直连；config.GITHUB_API_PROXY 显式覆盖。"""
     try:
-        import config as _config  # type: ignore
+        import config as _config
 
         raw = getattr(_config, "GITHUB_API_PROXY", None)
     except Exception:

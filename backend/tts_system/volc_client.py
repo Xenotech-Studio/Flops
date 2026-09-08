@@ -42,7 +42,7 @@ def _cfg(name: str, default: Any = None) -> Any:
     (调用方常传 int 默认值,如采样率),按调用处约定各自 str()/int() 转换。
     """
     try:
-        import config  # type: ignore
+        import config
 
         v = getattr(config, name, None)
         if v not in (None, ""):

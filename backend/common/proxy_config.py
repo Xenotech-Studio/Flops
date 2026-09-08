@@ -4,6 +4,11 @@
 腾讯云联网搜索（tencent-api）不走代理，直连。
 百度、B 站等国内引擎不走代理，直连，避免 VPN 拖慢或断连。
 """
+from __future__ import annotations
+
+from types import TracebackType
+from typing import Any, Dict, Optional, Type
+
 DEFAULT_PROXY_URL = "http://127.0.0.1:7890"
 
 # 以下引擎为国内站点，一律不走代理
@@ -27,7 +32,7 @@ def get_proxy_url(engine: str | None = None) -> str | None:
     return str(url).strip()
 
 
-def get_playwright_proxy(engine: str | None = None) -> dict | None:
+def get_playwright_proxy(engine: str | None = None) -> Dict[str, str] | None:
     """Playwright 的 proxy 参数：None 表示直连，否则 {\"server\": url}。百度/B 站时强制直连。"""
     url = get_proxy_url(engine=engine)
     return {"server": url} if url else None
@@ -109,13 +114,13 @@ def resolve_proxy_url_for_url(
 
 def resolve_playwright_proxy_for_url(
     url: str, *, use_proxy: bool | None = None, engine: str | None = None
-) -> dict | None:
+) -> Dict[str, str] | None:
     """同 resolve_proxy_url_for_url，返回 Playwright 形态的 {"server": url} / None。"""
     u = resolve_proxy_url_for_url(url, use_proxy=use_proxy, engine=engine)
     return {"server": u} if u else None
 
 
-def coerce_use_proxy(value) -> bool | None:
+def coerce_use_proxy(value: Any) -> bool | None:
     """把模型 / 客户端传来的 use_proxy 归一成 True / False / None（不填即自动）。
 
     LLM 常把布尔写成字符串（"true" / "false"），此处一并认掉；其它值一律当没填。
@@ -203,7 +208,12 @@ class llm_proxy_env_for_model:
                 self._applied = True
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc: Optional[BaseException],
+        tb: Optional[TracebackType],
+    ) -> None:
         if not self._applied:
             return
         import os

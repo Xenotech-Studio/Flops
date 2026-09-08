@@ -48,6 +48,9 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # FlowTaskServer 的 base URL（可选，默认 https://task.xenotech.studio）
 # FLOWTASK_SERVER_URL = "https://task.xenotech.studio"
 
+# 生成文章测试用迷你模型（可选；留空 = 用 ARTICLE_GEN_TEST_MODEL 环境变量，再退到内置默认模型）
+ARTICLE_GEN_TEST_MODEL = ""
+
 # --------------------
 # FlowDoc（文档树 / 文档块工具、快照与 WS 代理）
 # --------------------
@@ -71,14 +74,15 @@ ADMIN_USER_IDS = ("steven",)
 # --------------------
 # 服务端将 zip 上传 COS 后把公网 URL 交给执行端下载；COS 凭证与 user_system.cos_upload.file_to_url 相同（见上方 TENCENT_SECRET_*）。
 # 可选：拉取 ClawHub 私有技能等时使用的 token（与 clawhub CLI 一致，Bearer）。
-# CLAWHUB_TOKEN = "clh_..."
+# 留空 = 只拉公开技能。
+CLAWHUB_TOKEN = ""
 
 # --------------------
 # 执行器（Core）与 WebSocket 兼容
 # --------------------
 # 本机执行器连服务器 WebSocket 时会在首包 auth 中上报 core_version；低于此 semver 的版本会被拒绝。
 # 不设或设为 "0.0.0" 时放行所有已上报/未上报的旧端（未上报按 0.0.0 处理）。
-# MIN_SUPPORTED_CORE_VERSION = "0.1.0"
+MIN_SUPPORTED_CORE_VERSION = "0.0.0"
 
 # --------------------
 # 网络代理（搜索、读页等网络工具默认走代理；腾讯云联网搜索 tencent-api 始终直连）
@@ -134,7 +138,7 @@ ADMIN_USER_IDS = ("steven",)
 # 后端用 DescribeCaptchaResult 验证票据。共用上方 TENCENT_SECRET_* 做 HTTP 签名。
 # 任一缺失 → 邮箱通道自动跳过 captcha 校验，仅靠 send_email_code 的频次限速兜底；
 # 但**短信通道会直接拒发**（每条短信要钱，不做静默放行），即 sms_enabled=false。
-# FLOPS_CAPTCHA_APP_ID = 0                   # 控制台拿到的纯数字 ID
+FLOPS_CAPTCHA_APP_ID = 0                   # 0 = 未配置；控制台拿到的纯数字 ID
 # FLOPS_CAPTCHA_APP_SECRET = "your-app-secret"
 
 # --------------------
@@ -190,8 +194,9 @@ FLOPS_TOK_SAFETY_MARGIN = 1.15
 FLOPS_TOK_GLOBAL_CALIBRATION = 1.0   # 手调纠偏；按对话真实 usage 自动校准为后续增量
 
 # POST /api/file_to_url：单文件最大字节数；并发上传同时进入 COS 线程池的最大协程数（见 server.py）
-# FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024
-# FILE_TO_URL_MAX_CONCURRENT = 8
+# 下面两个值与 server.py 里的内置兜底完全一致，改这里才会真正生效
+FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024
+FILE_TO_URL_MAX_CONCURRENT = 8
 
 # --------------------
 # 思考 / Reasoning：让模型在出正文前先做一段链式推理；后端把过程实时流给前端展示
@@ -260,13 +265,14 @@ FLOPS_TOK_GLOBAL_CALIBRATION = 1.0   # 手调纠偏；按对话真实 usage 自�
 # --------------------
 # 私钥（.p8，从 Apple Developer 「Keys」生成的 APNs Auth Key），与 firebase JSON 同放 backend/secrets/。
 # Key ID = 文件名 AuthKey_<KEYID>.p8；Team ID 在 Apple Developer 账号右上角；Bundle ID 与 iOS 工程一致。
-# import os
-# APNS_AUTH_KEY_PATH = os.path.join("backend", "secrets", "AuthKey_XXXXXXXXXX.p8")
-# APNS_KEY_ID = "XXXXXXXXXX"
-# APNS_TEAM_ID = "XXXXXXXXXX"
-# APNS_BUNDLE_ID = "com.xenotech.FlopsMobile"
+# 前三项留空 = 未配置：构造 APNs 配置时因密钥文件不存在而报错、推送功能跳过，其余功能不受影响。
+# 真实值示例：APNS_AUTH_KEY_PATH = os.path.join("backend", "secrets", "AuthKey_XXXXXXXXXX.p8")
+APNS_AUTH_KEY_PATH = ""
+APNS_KEY_ID = ""
+APNS_TEAM_ID = ""
+APNS_BUNDLE_ID = "com.xenotech.FlopsMobile"
 # 仅作显示参考；实际下发按每条 device token 自带的 env 路由（sandbox / production）
-# APNS_USE_SANDBOX = True
+APNS_USE_SANDBOX = True
 
 
 # --------------------

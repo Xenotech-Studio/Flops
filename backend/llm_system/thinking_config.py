@@ -29,7 +29,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional, cast
 
 try:
-    import config as _config  # type: ignore
+    import config as _config
 except Exception:  # pragma: no cover
     _config = None
 

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
-    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
+    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS
 except Exception:
     # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
     _ADMIN_USER_IDS = ("steven",)  # pyright: ignore[reportConstantRedefinition]

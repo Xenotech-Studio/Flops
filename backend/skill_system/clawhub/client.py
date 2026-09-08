@@ -14,7 +14,7 @@ import random
 import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar, cast
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -64,13 +64,13 @@ def create_clawhub_httpx_client(*, proxy: Optional[str] = None) -> httpx.AsyncCl
     return httpx.AsyncClient(**kwargs)
 
 
-def _normalize_site_for_registry_cache(site: str) -> str:
+def normalize_site_for_registry_cache(site: str) -> str:
     s = (site or "").strip().lower().rstrip("/")
     return s if s else DEFAULT_CLAWHUB_SITE.lower().rstrip("/")
 
 
 def _registry_cache_key(site: str) -> str:
-    return f"flops:clawhub:registry_base:{_normalize_site_for_registry_cache(site)}"
+    return f"flops:clawhub:registry_base:{normalize_site_for_registry_cache(site)}"
 
 
 def _registry_base_from_well_known_json(data: Dict[str, Any]) -> Optional[str]:
@@ -118,7 +118,7 @@ def _parse_retry_after_seconds(value: Optional[str], now_ms: float) -> Optional[
         return max(1, math.ceil(as_number))
     try:
         dt = parsedate_to_datetime(trimmed)
-        if dt is None:
+        if dt is None:  # pyright: ignore[reportUnnecessaryComparison] —— 运行时防御：旧版 email.utils 对非法输入返回 None 而非抛错
             return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -201,7 +201,7 @@ async def clawhub_run_with_retries(_label: str, fn: Callable[[], Awaitable[T]]) 
                 CLAWHUB_RETRY_BACKOFF_BASE_MS * (2**attempt),
             ) + random.randint(0, CLAWHUB_RETRY_BACKOFF_BASE_MS)
             await asyncio.sleep(delay_ms / 1000.0)
-    raise last_exc  # pragma: no cover
+    raise last_exc  # pragma: no cover  # pyright: ignore[reportGeneralTypeIssues] —— 循环末次尝试必 raise，此处不可达
 
 
 async def discover_registry_base(
@@ -249,7 +249,7 @@ async def discover_registry_base(
             data = r.json()
             if not isinstance(data, dict):
                 continue
-            reg = _registry_base_from_well_known_json(data)
+            reg = _registry_base_from_well_known_json(cast(Dict[str, Any], data))
             if not reg:
                 continue
             resolved = str(reg).rstrip("/")
@@ -295,7 +295,7 @@ async def fetch_skill_metadata(
         data = r.json()
         if not isinstance(data, dict):
             raise RuntimeError("ClawHub skill response is not a JSON object")
-        return data
+        return cast(Dict[str, Any], data)
 
     return await clawhub_run_with_retries("clawhub_skill_meta", _op)
 
@@ -322,7 +322,7 @@ async def fetch_skill_version_metadata(
         data = r.json()
         if not isinstance(data, dict):
             raise RuntimeError("ClawHub skill version response is not a JSON object")
-        return data
+        return cast(Dict[str, Any], data)
 
     return await clawhub_run_with_retries("clawhub_skill_version", _op)
 
@@ -370,9 +370,10 @@ async def download_skill_zip(
 
 
 def moderation_blocked(skill: Dict[str, Any]) -> Optional[str]:
-    mod = skill.get("moderation")
-    if not isinstance(mod, dict):
+    mod_any = skill.get("moderation")
+    if not isinstance(mod_any, dict):
         return None
+    mod = cast(Dict[str, Any], mod_any)
     if mod.get("isMalwareBlocked"):
         return "ClawHub reports this skill is blocked as malware; installation refused."
     return None
@@ -381,8 +382,9 @@ def moderation_blocked(skill: Dict[str, Any]) -> Optional[str]:
 def resolve_version(skill: Dict[str, Any], version_override: Optional[str]) -> str:
     if version_override and str(version_override).strip():
         return str(version_override).strip()
-    latest = skill.get("latestVersion")
-    if isinstance(latest, dict):
+    latest_any = skill.get("latestVersion")
+    if isinstance(latest_any, dict):
+        latest = cast(Dict[str, Any], latest_any)
         v = latest.get("version")
         if v and str(v).strip():
             return str(v).strip()
@@ -419,7 +421,7 @@ def clawhub_explore_sort_api_param(user_sort: Optional[str]) -> Optional[str]:
     )
 
 
-def _clamp_explore_limit(limit: int, fallback: int = 25, cap: int = 200) -> int:
+def clamp_explore_limit(limit: int, fallback: int = 25, cap: int = 200) -> int:
     try:
         n = int(limit)
     except (TypeError, ValueError):
@@ -442,7 +444,7 @@ async def search_skills(
     q = str(query or "").strip()
     if not q:
         raise ValueError("search query is required")
-    lim = _clamp_explore_limit(limit, 25, 200)
+    lim = clamp_explore_limit(limit, 25, 200)
     qs = urlencode({"q": q, "limit": str(lim)})
     url = f"{reg}/api/v1/search?{qs}"
 
@@ -452,7 +454,7 @@ async def search_skills(
         data = r.json()
         if not isinstance(data, dict):
             raise RuntimeError("ClawHub search response is not a JSON object")
-        return data
+        return cast(Dict[str, Any], data)
 
     return await clawhub_run_with_retries("clawhub_search", _op)
 
@@ -467,7 +469,7 @@ async def list_skills_explore(
 ) -> Dict[str, Any]:
     """GET /api/v1/skills?limit=&sort= — 与 clawhub explore 一致。"""
     reg = registry.rstrip("/")
-    lim = _clamp_explore_limit(limit, 25, 200)
+    lim = clamp_explore_limit(limit, 25, 200)
     api_sort = clawhub_explore_sort_api_param(sort)
     params: Dict[str, Any] = {"limit": str(lim)}
     if api_sort:
@@ -480,7 +482,7 @@ async def list_skills_explore(
         data = r.json()
         if not isinstance(data, dict):
             raise RuntimeError("ClawHub skills list response is not a JSON object")
-        return data
+        return cast(Dict[str, Any], data)
 
     return await clawhub_run_with_retries("clawhub_skills_list", _op)
 
@@ -496,7 +498,7 @@ async def fetch_skill_versions_page(
     """GET /api/v1/skills/{slug}/versions?limit= — 与 clawhub inspect --versions 一致。"""
     reg = registry.rstrip("/")
     enc = quote(slug, safe="")
-    lim = _clamp_explore_limit(limit, 25, 200)
+    lim = clamp_explore_limit(limit, 25, 200)
     url = f"{reg}/api/v1/skills/{enc}/versions"
     params = {"limit": str(lim)}
 
@@ -506,6 +508,6 @@ async def fetch_skill_versions_page(
         data = r.json()
         if not isinstance(data, dict):
             raise RuntimeError("ClawHub skill versions response is not a JSON object")
-        return data
+        return cast(Dict[str, Any], data)
 
     return await clawhub_run_with_retries("clawhub_skill_versions", _op)

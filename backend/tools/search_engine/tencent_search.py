@@ -45,7 +45,7 @@ def tencent_web_search(
     secret_key = (secret_key or "").strip()
     if not secret_id or not secret_key:
         try:
-            import config as _config  # type: ignore
+            import config as _config
             secret_id = (secret_id or getattr(_config, "TENCENT_SECRET_ID", "") or "").strip()
             secret_key = (secret_key or getattr(_config, "TENCENT_SECRET_KEY", "") or "").strip()
         except Exception:

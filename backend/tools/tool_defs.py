@@ -70,7 +70,7 @@ ASK_USER_QUESTION_TTL_SECONDS = 2400
 
 
 try:
-    import config as _cfg_sr  # type: ignore
+    import config as _cfg_sr
     # 从 config.py 读：config.py 是 --reload 监测的文件，改它即触发 worker 重启重读 → 热切换开关。
     SUSPEND_RESUME_USER_INPUT = bool(getattr(_cfg_sr, "SUSPEND_RESUME_USER_INPUT", False))
 except Exception:

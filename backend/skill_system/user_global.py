@@ -14,7 +14,9 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
+
+from common.redis_types import SyncRedisLike
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +44,7 @@ def validate_slug(slug: str) -> bool:
 # ── 写入（安装到用户全局）────────────────────────────────────────────────────
 
 def write_global_skill(
-    r,
+    r: SyncRedisLike,
     user_id: str,
     slug: str,
     *,
@@ -84,9 +86,8 @@ def write_global_skill(
         r.set(key, json.dumps(record, ensure_ascii=False))
         # 更新 index（追加新 slug，去重）
         idx_raw = r.get(idx_key)
-        idx: List[str] = json.loads(idx_raw) if idx_raw else []
-        if not isinstance(idx, list):
-            idx = []
+        idx_any: Any = json.loads(idx_raw) if idx_raw else []
+        idx: List[str] = cast(List[str], idx_any) if isinstance(idx_any, list) else []
         if slug not in idx:
             idx.append(slug)
         r.set(idx_key, json.dumps(idx, ensure_ascii=False))
@@ -99,7 +100,7 @@ def write_global_skill(
 
 # ── 读取 ────────────────────────────────────────────────────────────────────
 
-def read_global_skill(r, user_id: str, slug: str) -> Optional[Dict[str, Any]]:
+def read_global_skill(r: SyncRedisLike, user_id: str, slug: str) -> Optional[Dict[str, Any]]:
     """读取完整技能记录（含 skill_md_body），不存在返回 None。"""
     if not validate_slug(slug):
         return None
@@ -108,13 +109,13 @@ def read_global_skill(r, user_id: str, slug: str) -> Optional[Dict[str, Any]]:
         raw = r.get(key)
         if not raw:
             return None
-        return json.loads(raw)
+        return cast(Dict[str, Any], json.loads(raw))
     except Exception as e:
         logger.error("global_skill read failed user=%s slug=%s err=%s", user_id, slug, e)
         return None
 
 
-def read_global_skill_body(r, user_id: str, slug: str) -> Optional[str]:
+def read_global_skill_body(r: SyncRedisLike, user_id: str, slug: str) -> Optional[str]:
     """只取 skill_md_body 字段，便于 invoke 时使用。"""
     rec = read_global_skill(r, user_id, slug)
     if rec is None:
@@ -124,16 +125,17 @@ def read_global_skill_body(r, user_id: str, slug: str) -> Optional[str]:
 
 # ── 列表（摘要，不含正文）────────────────────────────────────────────────────
 
-def list_global_skills(r, user_id: str) -> List[Dict[str, Any]]:
+def list_global_skills(r: SyncRedisLike, user_id: str) -> List[Dict[str, Any]]:
     """列出用户全局技能摘要（不含 skill_md_body）。"""
     idx_key = _index_key(user_id)
     try:
         idx_raw = r.get(idx_key)
         if not idx_raw:
             return []
-        slugs = json.loads(idx_raw)
-        if not isinstance(slugs, list):
+        slugs_any: Any = json.loads(idx_raw)
+        if not isinstance(slugs_any, list):
             return []
+        slugs = cast(List[Any], slugs_any)
         out: List[Dict[str, Any]] = []
         for slug in slugs:
             rec = read_global_skill(r, user_id, slug)
@@ -154,7 +156,7 @@ def list_global_skills(r, user_id: str) -> List[Dict[str, Any]]:
 
 # ── 删除（卸载）────────────────────────────────────────────────────────────
 
-def delete_global_skill(r, user_id: str, slug: str) -> Dict[str, Any]:
+def delete_global_skill(r: SyncRedisLike, user_id: str, slug: str) -> Dict[str, Any]:
     """删除（卸载）用户全局技能。"""
     if not validate_slug(slug):
         return {"success": False, "error": f"Invalid slug: {slug!r}"}
@@ -165,10 +167,12 @@ def delete_global_skill(r, user_id: str, slug: str) -> Dict[str, Any]:
         idx_key = _index_key(user_id)
         idx_raw = r.get(idx_key)
         if idx_raw:
-            idx = json.loads(idx_raw)
-            if isinstance(idx, list) and slug in idx:
-                idx.remove(slug)
-                r.set(idx_key, json.dumps(idx, ensure_ascii=False))
+            idx_any: Any = json.loads(idx_raw)
+            if isinstance(idx_any, list):
+                idx = cast(List[Any], idx_any)
+                if slug in idx:
+                    idx.remove(slug)
+                    r.set(idx_key, json.dumps(idx, ensure_ascii=False))
         logger.info("global_skill delete user=%s slug=%s deleted=%s", user_id, slug, deleted)
         return {"success": True, "slug": slug, "was_present": bool(deleted)}
     except Exception as e:
@@ -178,7 +182,7 @@ def delete_global_skill(r, user_id: str, slug: str) -> Dict[str, Any]:
 
 # ── 检查是否已安装 ────────────────────────────────────────────────────────────
 
-def global_skill_exists(r, user_id: str, slug: str) -> bool:
+def global_skill_exists(r: SyncRedisLike, user_id: str, slug: str) -> bool:
     if not validate_slug(slug):
         return False
     return bool(r.exists(_key(user_id, slug)))

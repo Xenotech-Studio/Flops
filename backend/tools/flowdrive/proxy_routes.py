@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
 try:
-    from config import FLOWDRIVE_API_BASE as _CONFIG_FLOWDRIVE_API_BASE  # type: ignore
+    from config import FLOWDRIVE_API_BASE as _CONFIG_FLOWDRIVE_API_BASE
 except ImportError:
     _CONFIG_FLOWDRIVE_API_BASE = ""  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化，非运行时可变状态
 

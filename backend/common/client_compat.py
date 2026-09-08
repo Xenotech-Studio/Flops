@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 
 from releasing_system.catalog import compare_semver
 
@@ -31,14 +31,14 @@ _loaded_mtime: float = 0.0
 def _load_from_disk() -> Dict[str, str]:
     try:
         raw = _CONFIG_PATH.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        data: Any = json.loads(raw)
     except (OSError, ValueError):
         return dict(_DEFAULT_TABLE)
-    platforms = data.get("platforms") if isinstance(data, dict) else None
+    platforms: Any = cast(Dict[str, Any], data).get("platforms") if isinstance(data, dict) else None
     if not isinstance(platforms, dict):
         return dict(_DEFAULT_TABLE)
     out: Dict[str, str] = {}
-    for k, v in platforms.items():
+    for k, v in cast(Dict[Any, Any], platforms).items():
         if not isinstance(k, str):
             continue
         s = (str(v) or "").strip()

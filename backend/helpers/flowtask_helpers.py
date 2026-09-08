@@ -2,18 +2,17 @@
 FlowTask integration helpers shared between server.py and routers/flowtask.py.
 """
 import logging
-from typing import Optional, Any
+from typing import Optional, Any, Set
 
 from fastapi import HTTPException
 
-import app_state
 from helpers.user_helpers import get_user_access_token
 from tools.flowtask.client import get_projects_from_flowtask
 
 
-async def _fetch_user_flowtask_project_id_set(
+async def _fetch_user_flowtask_project_id_set(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py / tools/flowtask/tools.py 导入
     user_id: str, *, include_archived: bool = True
-) -> Optional[set]:
+) -> Optional[Set[str]]:
     """
     透传 FlowTask 拉当前用户的项目 id 集合（含归档），用于校验"会话归属是否合法"。
     用户没有 access_token 或 FlowTask 不可达时返回 None（调用方自行决定 403 / 跳过校验）。
@@ -30,10 +29,10 @@ async def _fetch_user_flowtask_project_id_set(
             "fetch flowtask project set failed (uid=%s): %s", user_id, e
         )
         return None
-    out: set = set()
-    if isinstance(projects, list):
+    out: Set[str] = set()
+    if isinstance(projects, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：HTTP 边界返回值
         for p in projects:
-            if not isinstance(p, dict):
+            if not isinstance(p, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：HTTP 边界返回值
                 continue
             pid = str(p.get("id") or "").strip()
             if pid:
@@ -41,7 +40,7 @@ async def _fetch_user_flowtask_project_id_set(
     return out
 
 
-def _normalize_optional_flowtask_project_id_for_assignment(
+def _normalize_optional_flowtask_project_id_for_assignment(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py 导入
     user_id: str, raw: Any
 ) -> Optional[str]:
     """

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 
 Token = Dict[str, str]  # {"t": "s", "raw": "..."} | {"t": "c", "ch": "..."}
@@ -62,7 +62,7 @@ def _cheap_linear_normalize(input_s: str) -> str:
 
 
 def _join_tokens(tokens: List[Token]) -> str:
-    out = []
+    out: List[str] = []
     for t in tokens:
         if t["t"] == "s":
             out.append(t["raw"])
@@ -218,7 +218,7 @@ def _split_incomplete_escape_suffix(s: str) -> Tuple[str, str]:
 
 
 def normalize_terminal_output(input_s: str, *, keep_sgr: bool = True) -> str:
-    if not isinstance(input_s, str) or not input_s:
+    if not isinstance(input_s, str) or not input_s:  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：上游工具结果字段来自 Any
         return ""
     # 护栏：大输入或超长行 → 走 O(n) 线性兜底，绝不让 O(行长²) 的模拟器钉死事件循环。
     if len(input_s) > _termnorm_emulator_max_chars() or _termnorm_has_overlong_line(
@@ -390,9 +390,9 @@ def _normalize_terminal_output_core(input_s: str, *, keep_sgr: bool = True) -> s
 def normalize_tool_result_terminal_fields(result: Any, *, keep_sgr: bool = True) -> Any:
     if result is None or not isinstance(result, dict):
         return result
-    out = dict(result)
+    out: Dict[str, Any] = dict(cast(Dict[str, Any], result))
     for key in ("stdout", "stderr"):
-        v = out.get(key)
+        v: Any = out.get(key)
         if isinstance(v, str) and v:
             out[key] = normalize_terminal_output(v, keep_sgr=keep_sgr)
     return out
@@ -416,13 +416,15 @@ def finalize_exec_terminal_result(
     非 dict 原样返回。（原 server.py `_finalize_exec_terminal_result`，随 Run 统一第 8 步搬入。）"""
     if not isinstance(result, dict):
         return result
-    out = dict(result)
+    out: Dict[str, Any] = dict(cast(Dict[str, Any], result))
     if isinstance(raw_stream_stdout, str) and raw_stream_stdout:
         out["stdout"] = raw_stream_stdout
-    out = normalize_tool_result_terminal_fields(out, keep_sgr=True)
-    if isinstance(out, dict):
+    normalized: Any = normalize_tool_result_terminal_fields(out, keep_sgr=True)
+    if isinstance(normalized, dict):
+        out = cast(Dict[str, Any], normalized)
         for _k in ("stdout", "stderr"):
-            _v = out.get(_k)
+            _v: Any = out.get(_k)
             if isinstance(_v, str) and len(_v) > cap:
                 out[_k] = _v[-cap:]
-    return out
+        return out
+    return normalized

@@ -15,7 +15,7 @@ import logging
 import math
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, cast
 
 import skill_system.clawhub.client
 import skill_system.clawhub.hot_cache
@@ -126,14 +126,16 @@ def try_read_cache(
     if not raw:
         return None
     try:
-        env = json.loads(raw)
+        env_any: Any = json.loads(raw)
     except Exception:
         return None
-    if not isinstance(env, dict):
+    if not isinstance(env_any, dict):
         return None
-    payload = env.get("payload")
-    if not isinstance(payload, dict):
+    env = cast(Dict[str, Any], env_any)
+    payload_any = env.get("payload")
+    if not isinstance(payload_any, dict):
         return None
+    payload = cast(Dict[str, Any], payload_any)
     if not payload.get("success"):
         return None
     return payload
@@ -151,7 +153,7 @@ def write_cache(
 ) -> None:
     if not redis_client or cache_disabled_write():
         return
-    if not isinstance(payload, dict) or not payload.get("success"):
+    if not isinstance(payload, dict) or not payload.get("success"):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         return
     slot = slot_key(include_versions, versions_limit)
     key = _data_key(site_key, auth, slug, slot)
@@ -215,14 +217,15 @@ def _load_entry_meta(
     if not raw:
         return None
     try:
-        env = json.loads(raw)
+        env_any: Any = json.loads(raw)
     except Exception:
         return None
-    if not isinstance(env, dict):
+    if not isinstance(env_any, dict):
         return None
+    env = cast(Dict[str, Any], env_any)
     refreshed = str(env.get("refreshed_at_iso") or "")
-    payload = env.get("payload")
-    ok = isinstance(payload, dict) and bool(payload.get("success"))
+    payload_any = env.get("payload")
+    ok = isinstance(payload_any, dict) and bool(cast(Dict[str, Any], payload_any).get("success"))
     return _cache_entry_age_days(refreshed), ok
 
 
@@ -230,11 +233,12 @@ def list_index_members(redis_client: Any, *, site_key: str) -> List[str]:
     if not redis_client:
         return []
     try:
-        raw = redis_client.smembers(_index_key(site_key))
+        raw: Any = redis_client.smembers(_index_key(site_key))
     except Exception:
         return []
     out: List[str] = []
-    for x in raw or []:
+    members: Iterable[Any] = raw or []
+    for x in members:
         s = _redis_decode(x)
         if s:
             out.append(s)
@@ -289,7 +293,7 @@ def select_scheduled_refresh_members(
 
     # 去重保序；优先刷新更旧、再更高 hit
     need.sort(key=lambda mem: next((float(x["age_days"]) for x in rows if x["member"] == mem), 0), reverse=True)
-    seen = set()
+    seen: Set[str] = set()
     ordered: List[str] = []
     for m in need:
         if m not in seen:
@@ -317,9 +321,9 @@ def admin_summary_payload(redis_client: Any, *, site: Optional[str] = None, samp
         refreshed_iso = ""
         if raw:
             try:
-                env = json.loads(raw)
-                if isinstance(env, dict):
-                    refreshed_iso = str(env.get("refreshed_at_iso") or "")
+                env_any: Any = json.loads(raw)
+                if isinstance(env_any, dict):
+                    refreshed_iso = str(cast(Dict[str, Any], env_any).get("refreshed_at_iso") or "")
             except Exception:
                 pass
         rows.append(
@@ -353,8 +357,9 @@ def _registry_token_and_proxy() -> Tuple[Optional[str], Optional[str]]:
     try:
         from config import CLAWHUB_TOKEN as t  # type: ignore
 
-        if t and str(t).strip():
-            token = str(t).strip()
+        t_any = cast(Any, t)  # config 可能没定义 CLAWHUB_TOKEN（上行 type: ignore 兜底），此处收口为 Any
+        if t_any and str(t_any).strip():
+            token = str(t_any).strip()
     except Exception:
         pass
     proxy = None

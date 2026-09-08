@@ -43,7 +43,7 @@ RECOMMENDED_CHUNK_BYTES = 6400
 def _cfg(name: str, default: Optional[str] = None) -> Optional[str]:
     """config.py 优先,环境变量回退(与仓库其它模块取配置的惯例一致)。"""
     try:
-        import config  # type: ignore
+        import config
 
         v = getattr(config, name, None)
         if v not in (None, ""):

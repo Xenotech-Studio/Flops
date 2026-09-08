@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Set
 logger = logging.getLogger(__name__)
 
 # 内存缓存：slug → {slug, skill_md_body, description, is_native, is_pure_prompt}
-_NATIVE_SKILLS: Dict[str, Dict[str, Any]] = {}
+_native_skills: Dict[str, Dict[str, Any]] = {}
 
 # native_skills/ 目录默认与本文件同级
 _DEFAULT_SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native_skills")
@@ -32,7 +32,7 @@ def load_native_skills(skills_dir: Optional[str] = None) -> int:
     扫描指定目录（默认 native_skills/）并加载到内存。
     在 server startup_event 中调用。返回加载数量。
     """
-    global _NATIVE_SKILLS
+    global _native_skills
     d = str(skills_dir or _DEFAULT_SKILLS_DIR)
     if not os.path.isdir(d):
         logger.info("native_skills dir not found, skipping: %s", d)
@@ -71,7 +71,7 @@ def load_native_skills(skills_dir: Optional[str] = None) -> int:
         }
         logger.info("native_skill loaded slug=%s desc_preview=%s", slug, description[:60])
 
-    _NATIVE_SKILLS = loaded
+    _native_skills = loaded
     logger.info("native_skills loaded total=%d from %s", len(loaded), d)
     return len(loaded)
 
@@ -111,7 +111,7 @@ def _strip_frontmatter(raw: str) -> str:
 
 def get_native_skill(slug: str) -> Optional[Dict[str, Any]]:
     """返回完整 native skill 记录，不存在返回 None。"""
-    return _NATIVE_SKILLS.get(str(slug or "").strip())
+    return _native_skills.get(str(slug or "").strip())
 
 
 def get_native_skill_body(slug: str) -> Optional[str]:
@@ -129,15 +129,15 @@ def list_native_skills() -> List[Dict[str, Any]]:
             "is_native": True,
             "is_pure_prompt": True,
         }
-        for v in _NATIVE_SKILLS.values()
+        for v in _native_skills.values()
     ]
 
 
 def is_native_slug(slug: str) -> bool:
     """判断 slug 是否为 native skill（用于冲突检查）。"""
-    return str(slug or "").strip() in _NATIVE_SKILLS
+    return str(slug or "").strip() in _native_skills
 
 
 def get_all_native_slugs() -> Set[str]:
     """返回全部 native slug 集合。"""
-    return set(_NATIVE_SKILLS.keys())
+    return set(_native_skills.keys())

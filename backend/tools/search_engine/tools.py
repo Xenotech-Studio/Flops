@@ -201,7 +201,7 @@ async def multi_web_search_handler(
         serpapi_engine = _SERPAPI_MODE_ENGINE[mode]
         serpapi_key = kwargs.get("serpapi_api_key") or os.environ.get("SERPAPI_API_KEY")
         try:
-            import config as _config  # type: ignore
+            import config as _config
             serpapi_key = serpapi_key or getattr(_config, "SERPAPI_API_KEY", None)
         except Exception:
             pass

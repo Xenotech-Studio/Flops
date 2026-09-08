@@ -1,6 +1,6 @@
-from typing import Optional
+from typing import Any, Optional, cast
 
-from wechat_auto import WeChat
+from wechat_auto import WeChat  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType] —— wechat_auto 为 Windows 桌面自动化子模块，无类型信息且 Linux 检查环境未检出
 
 
 def my_reply_handler(target_name: str, message: str) -> Optional[str]:
@@ -20,7 +20,7 @@ def my_reply_handler(target_name: str, message: str) -> Optional[str]:
 
 if __name__ == "__main__":
     # 示例：同时对所有会话保持响应（当前聊天窗口也会继续响应）
-    wc = WeChat()
+    wc: Any = cast(Any, WeChat)()
     # 注册自定义回复函数
     wc.register_reply_handler(my_reply_handler)
     # 开始自动回复

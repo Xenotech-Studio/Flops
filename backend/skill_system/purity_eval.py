@@ -16,11 +16,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 import litellm
 
 from llm_system.auxiliary_model import temperature_kwargs
+
+if TYPE_CHECKING:
+    from litellm import Choices, ModelResponse
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +81,10 @@ async def evaluate_skill_purity(
     # 截断防止超出 token 限制
     preview = content[:_MAX_CONTENT_CHARS]
 
-    try:
-        resp = await asyncio.wait_for(
-            asyncio.to_thread(
-                litellm.completion,
+    def _call() -> "ModelResponse":
+        return cast(
+            "ModelResponse",
+            litellm.completion(  # pyright: ignore[reportUnknownMemberType] —— litellm 未传 stream，运行时恒为 ModelResponse
                 model=m,
                 messages=[
                     {"role": "system", "content": _SYSTEM_PROMPT},
@@ -94,10 +97,12 @@ async def evaluate_skill_purity(
                 max_tokens=512,
                 response_format={"type": "json_object"},
             ),
-            timeout=timeout_seconds,
         )
-        raw_text = resp.choices[0].message.content or ""
-        parsed = json.loads(raw_text)
+
+    try:
+        resp = await asyncio.wait_for(asyncio.to_thread(_call), timeout=timeout_seconds)
+        raw_text = cast("Choices", resp.choices[0]).message.content or ""
+        parsed: Any = json.loads(raw_text)
     except asyncio.TimeoutError:
         return _error_result(m, "timeout", "评估超时，请稍后重试。")
     except json.JSONDecodeError as e:
@@ -106,11 +111,10 @@ async def evaluate_skill_purity(
         logger.error("skill_purity_eval failed: %s", e)
         return _error_result(m, "llm_error", f"评估调用失败：{e}")
 
-    deps: List[str] = [
-        str(x) for x in (parsed.get("detected_local_dependencies") or [])
-    ][:5]
+    deps_raw: List[Any] = parsed.get("detected_local_dependencies") or []
+    deps: List[str] = [str(x) for x in deps_raw][:5]
 
-    result = {
+    result: Dict[str, Any] = {
         "is_pure_prompt": bool(parsed.get("is_pure_prompt", False)),
         "confidence": str(parsed.get("confidence", "medium")),
         "reasoning": str(parsed.get("reasoning", ""))[:500],

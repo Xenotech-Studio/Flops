@@ -6,7 +6,7 @@ that reference Redis use ``app_state.redis_client_user`` (set at startup).
 """
 import json
 import os
-from typing import Optional, Dict, List, Tuple, Any
+from typing import Iterable, Optional, Dict, List, Set, Tuple, Any, Union, cast
 
 from fastapi import HTTPException
 
@@ -42,11 +42,13 @@ except Exception:
 try:
     from config import ARTICLE_GEN_TEST_MODEL as _ARTICLE_GEN_MODEL  # type: ignore
 except Exception:
-    _ARTICLE_GEN_MODEL = None
-ARTICLE_GEN_TEST_MODEL = _ARTICLE_GEN_MODEL or os.getenv("ARTICLE_GEN_TEST_MODEL") or "openrouter/google/gemini-2.0-flash-001"
+    _ARTICLE_GEN_MODEL = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+# config.py 可能不含该项（import 失败走 None），故对外类型在这里收口为 Optional[str]
+_ARTICLE_GEN_MODEL_CFG: Optional[str] = cast(Optional[str], _ARTICLE_GEN_MODEL)
+ARTICLE_GEN_TEST_MODEL: str = _ARTICLE_GEN_MODEL_CFG or os.getenv("ARTICLE_GEN_TEST_MODEL") or "openrouter/google/gemini-2.0-flash-001"
 
 # 按供应商选文章生成迷你模型（与用户当前所选主模型同供应商）
-ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
+ARTICLE_GEN_MINI_MODEL_BY_PROVIDER: Dict[str, str] = {
     "openrouter": "openrouter/google/gemini-2.0-flash-001",
     "minimax": "minimax/MiniMax-M2.5-highspeed",
     "qwen": "dashscope/qwen-turbo",
@@ -58,7 +60,7 @@ ARTICLE_GEN_MINI_MODEL_BY_PROVIDER = {
     # flops：与主模型相同（见 _get_article_gen_model_for_user）
 }
 
-AVAILABLE_LITELLM_MODEL_MAP = {
+AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     # --- OpenRouter 文本（需 LITELLM_OPENROUTER_API_KEY；id 以 OpenRouter 模型清单为准）---
     "Qwen Plus": "openrouter/qwen/qwen-plus",
     "Qwen3 Max": "openrouter/qwen/qwen3-max",
@@ -219,7 +221,7 @@ AVAILABLE_LITELLM_MODEL_MAP = {
 
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
-MODEL_PRICE_REFERENCE = {
+MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     # 免费 / 名义免费（0 = 免费；:free 模型）
     "openrouter/free": 0,
     "openrouter/google/gemma-3-27b-it:free": 0,
@@ -392,7 +394,7 @@ MODEL_PRICE_REFERENCE = {
 #
 # 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
 # 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
-MODEL_CONTEXT_WINDOW = {
+MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     # --- DeepSeek 官方直连（docs：V4=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
     "deepseek/deepseek-v4-flash": 1_000_000,
@@ -530,12 +532,12 @@ def manual_context_window(model_id: str) -> Optional[int]:
             best_key = k
     if best_key:
         val = MODEL_CONTEXT_WINDOW[best_key]
-        if isinstance(val, int) and val > 0:
+        if val > 0:
             return val
     return None
 
 
-DEFAULT_MODEL_ALLOWLIST_IDS = [
+DEFAULT_MODEL_ALLOWLIST_IDS: List[str] = [
     "openrouter/qwen/qwen-plus",
     "openrouter/openai/gpt-4o-mini",
     "openrouter/anthropic/claude-haiku-4.5",
@@ -555,9 +557,12 @@ LITELLM_MODEL = DEFAULT_MODEL_ALLOWLIST_IDS[0]
 _allowlist_ids = DEFAULT_MODEL_ALLOWLIST_IDS.copy()
 
 
-def _normalize_available_models(raw_models, fallback_model: str):
-    normalized = []
+def _normalize_available_models(
+    raw_models: Optional[Union[str, Iterable[object]]], fallback_model: str
+) -> List[str]:
+    normalized: List[str] = []
 
+    raw_items: List[str]
     if isinstance(raw_models, str):
         raw_items = [item.strip() for item in raw_models.split(",")]
     elif isinstance(raw_models, (list, tuple, set)):
@@ -580,17 +585,17 @@ MODEL_ID_TO_LABEL = {model_id: label for label, model_id in AVAILABLE_LITELLM_MO
 STATIC_CATALOG_MODEL_IDS = set(AVAILABLE_LITELLM_MODEL_MAP.values())
 
 
-def get_flops_online_model_ids() -> list:
+def get_flops_online_model_ids() -> List[str]:
     """当前已连接 Resource Node 上报的 flops/<ollama> 并集（排序）。"""
     return (_resource_node_hub.get_flops_model_union() if _resource_node_hub else [])
 
 
-def build_all_models_catalog_map() -> dict:
+def build_all_models_catalog_map() -> Dict[str, str]:
     """
     打勾用全量 catalog：静态云端 + 在线 Resource Node 的 flops 并集。
     flops 可用模型不在 AVAILABLE_LITELLM_MODEL_MAP 中写死。
     """
-    out = dict(AVAILABLE_LITELLM_MODEL_MAP)
+    out: Dict[str, str] = dict(AVAILABLE_LITELLM_MODEL_MAP)
     for mid in get_flops_online_model_ids():
         short = mid[len("flops/") :] if mid.startswith("flops/") else mid
         label = f"Flops · {short}"
@@ -609,7 +614,7 @@ def _official_package_label(market_id: str) -> str:
     return f"订阅 · {base}"
 
 
-def build_user_catalog_map(user_id: str) -> dict:
+def build_user_catalog_map(user_id: str) -> Dict[str, str]:
     """该用户视角的全量可配置 catalog（label -> owner 限定 id）。
 
     三部分并集：
@@ -617,7 +622,7 @@ def build_user_catalog_map(user_id: str) -> dict:
     2. 官方精选套餐：owner = flops_official，仅订阅组成员可见；
     3. Flops 资源节点：在线 flops/<ollama>，owner = flops_official（走服务器资源 key，不按订阅门控）。
     """
-    out: dict = {}
+    out: Dict[str, str] = {}
     # 1) BYOK 市面模型
     for label, market in AVAILABLE_LITELLM_MODEL_MAP.items():
         out[label] = make_model_id(user_id, market)
@@ -640,10 +645,10 @@ def build_user_catalog_map(user_id: str) -> dict:
 def _is_model_usable_for_user(
     full_id: str,
     *,
-    online_flops: set,
+    online_flops: Set[str],
     subscribed: bool,
-    configured_providers: set,
-    package_markets: set,
+    configured_providers: Set[str],
+    package_markets: Set[str],
 ) -> bool:
     """owner 限定 id 对该用户是否「真的能用」（持有 key / 订阅 / 资源在线）。"""
     owner, market = split_owner(full_id)
@@ -667,7 +672,7 @@ def _is_model_usable_for_user(
 _UI_HIDDEN_MODEL_PREFIXES: tuple[str, ...] = ("boundlessai/",)
 
 
-def filter_ui_hidden_models(catalog: dict) -> dict:
+def filter_ui_hidden_models(catalog: Dict[str, str]) -> Dict[str, str]:
     """从 label→id 映射中剔除属于 UI 隐藏供应商的条目（按 market 判断，剥 owner）。"""
     if not _UI_HIDDEN_MODEL_PREFIXES:
         return dict(catalog)
@@ -679,7 +684,7 @@ def is_ui_hidden_model_id(model_id: str) -> bool:
     return any(market.startswith(p) for p in _UI_HIDDEN_MODEL_PREFIXES)
 
 
-def _label_for_model_id_in_catalog(model_id: str, catalog: dict) -> str:
+def _label_for_model_id_in_catalog(model_id: str, catalog: Dict[str, str]) -> str:
     for lab, m in catalog.items():
         if m == model_id:
             return lab
@@ -743,7 +748,7 @@ def _normalize_provider_allowlist_token(raw: object) -> str | None:
 def _get_allowlist_provider_key(model_id: str) -> str:
     """从 owner 限定 id 推断供应商 allowlist key（与路由前缀一致），用于与用户 allowlist 求交。
     资源节点 flops/ 归 "flops"；官方套餐（flops_official owner）归 "official"；其余按 market 路由段。"""
-    if not model_id or not isinstance(model_id, str):
+    if not model_id or not isinstance(model_id, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis / 请求体来的历史 id
         return "other"
     owner, mid = split_owner(str(model_id).strip())
     if mid.startswith("flops/"):
@@ -775,9 +780,9 @@ def _get_user_provider_allowlist_key(user_id: str) -> str:
     return f"user_provider_allowlist:{user_id}"
 
 
-def get_user_provider_allowlist(user_id: str) -> list:
+def get_user_provider_allowlist(user_id: str) -> List[str]:
     """供应商 allowlist（canonical key 列表）；Redis 未设置过则视为全部允许。"""
-    full = list(KNOWN_ALLOWLIST_PROVIDER_KEYS)
+    full: List[str] = list(KNOWN_ALLOWLIST_PROVIDER_KEYS)
     if not app_state.redis_client_user:
         return full
     rkey = _get_user_provider_allowlist_key(user_id)
@@ -787,12 +792,15 @@ def get_user_provider_allowlist(user_id: str) -> list:
     if not raw:
         return full
     try:
-        items = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        items_raw: Any = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except Exception:
         return full
-    if not isinstance(items, list) or len(items) == 0:
+    if not isinstance(items_raw, list):
         return full
-    seen: set = set()
+    items = cast(List[Any], items_raw)
+    if len(items) == 0:
+        return full
+    seen: Set[str] = set()
     for x in items:
         k = _normalize_provider_allowlist_token(x)
         if k:
@@ -812,7 +820,7 @@ def get_user_provider_allowlist(user_id: str) -> list:
 def set_user_provider_allowlist(user_id: str, providers: List[Any]) -> List[str]:
     if not app_state.redis_client_user:
         raise HTTPException(status_code=500, detail="Redis user client not ready")
-    seen: set = set()
+    seen: Set[str] = set()
     for x in providers or []:
         k = _normalize_provider_allowlist_token(x)
         if k:
@@ -837,7 +845,7 @@ def _allowlist_id_valid(full_id: str) -> bool:
     return m in STATIC_CATALOG_MODEL_IDS or (m.startswith("flops/") and len(m) > len("flops/"))
 
 
-def get_user_allowlist(user_id: str) -> list:
+def get_user_allowlist(user_id: str) -> List[str]:
     """该用户的模型 allowlist（owner 限定 id 列表，勾选=想在切换器出现）。
     未设置过则默认勾选其 catalog 全部（最终能否用仍由持有 key / 订阅 / 在线门控）。"""
     catalog_ids = list(build_user_catalog_map(user_id).values())
@@ -850,12 +858,15 @@ def get_user_allowlist(user_id: str) -> list:
     if not raw:
         return catalog_ids
     try:
-        ids = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        ids_raw: Any = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except Exception:
         return catalog_ids
-    if not isinstance(ids, list) or len(ids) == 0:
+    if not isinstance(ids_raw, list):
         return catalog_ids
-    valid = [str(x).strip() for x in ids if str(x).strip() and _allowlist_id_valid(str(x).strip())]
+    ids = cast(List[Any], ids_raw)
+    if len(ids) == 0:
+        return catalog_ids
+    valid: List[str] = [str(x).strip() for x in ids if str(x).strip() and _allowlist_id_valid(str(x).strip())]
     if not valid:
         return catalog_ids
     # 官方套餐模型由订阅授予，始终视为已勾选——升级档位 / 套餐新增模型时自动纳入，
@@ -880,7 +891,7 @@ def set_user_allowlist(user_id: str, model_ids: List[Any]) -> List[str]:
     return ids
 
 
-def _get_enabled_models_for_user(user_id: str) -> tuple:
+def _get_enabled_models_for_user(user_id: str) -> Tuple[Dict[str, str], List[str]]:
     """
     返回 (enabled_map, enabled_list)。enabled_map 为 label->owner 限定 id，enabled_list 为 id 列表。
     可切换条件（AND）：在用户 catalog 内；在用户 model allowlist（勾选）内；**真的能用**
@@ -896,8 +907,8 @@ def _get_enabled_models_for_user(user_id: str) -> tuple:
     configured = user_provider_keys.get_configured_providers(user_id)
     package_markets = set(official_subscription.get_user_package_market_ids(user_id))
 
-    def fill_enabled(require_provider_gate: bool) -> dict:
-        em: dict = {}
+    def fill_enabled(require_provider_gate: bool) -> Dict[str, str]:
+        em: Dict[str, str] = {}
         for label, mid in catalog.items():
             if mid not in allowset:
                 continue
@@ -923,7 +934,7 @@ def _get_enabled_models_for_user(user_id: str) -> tuple:
     return enabled_map, enabled_list
 
 
-def _preferred_default_model(enabled_list: list) -> str:
+def _preferred_default_model(enabled_list: List[str]) -> str:
     """未显式选过模型时的默认：优先官方套餐 DeepSeek V4 Pro（订阅用户），否则列表首项；空则空串。"""
     if not enabled_list:
         return ""
@@ -952,7 +963,7 @@ def get_user_selected_model(user_id: str) -> str:
 
 
 # 按「当前用户所选模型的供应商」选文章生成用迷你模型（与主模型同供应商，避免跨供应商 key）
-def _get_article_gen_model_for_user(user_id: str) -> str:
+def _get_article_gen_model_for_user(user_id: str) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：server.py 导入
     """返回与当前用户所选模型同供应商的迷你模型，用于 generate_article_test。"""
     selected = get_user_selected_model(user_id)
     provider = _get_provider_from_model(selected)
@@ -986,7 +997,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "owner": OFFICIAL_OWNER,
     }
     # thinking 强度 / 价格 / 能力均以 **market_id** 为键（剥 owner）；前端查表前先剥 owner。
-    thinking_strengths_map: Dict[str, list] = {}
+    thinking_strengths_map: Dict[str, List[str]] = {}
     for _mid in set(catalog.values()):
         _m = market_id_of(_mid)
         if _m in thinking_strengths_map:
@@ -1001,9 +1012,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
     capabilities_map: Dict[str, Any] = {}
     try:
         if app_state.redis_client_user:
-            raw = app_state.redis_client_user.hgetall(
-                "flops:model_image_understanding"
-            ) or {}
+            raw: Dict[Any, Any] = cast(
+                Dict[Any, Any],
+                app_state.redis_client_user.hgetall("flops:model_image_understanding") or {},
+            )
             for k, v in raw.items():
                 mid = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
                 text = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
@@ -1085,9 +1097,9 @@ def get_conversation_model(
             )
             if raw is not None:
                 s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-                meta = json.loads(s)
+                meta: Any = json.loads(s)
                 if isinstance(meta, dict):
-                    model = str(meta.get("model") or "").strip()
+                    model = str(cast(Dict[str, Any], meta).get("model") or "").strip()
         except Exception:
             model = ""
     if model and model in enabled_list:
@@ -1121,11 +1133,12 @@ def set_conversation_model(user_id: str, conversation_id: str, model_name: str) 
         raise HTTPException(status_code=404, detail="Conversation not found")
     try:
         s = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-        meta = json.loads(s)
+        meta_raw: Any = json.loads(s)
     except Exception:
         raise HTTPException(status_code=500, detail="conversation meta corrupted")
-    if not isinstance(meta, dict):
+    if not isinstance(meta_raw, dict):
         raise HTTPException(status_code=500, detail="conversation meta corrupted")
+    meta = cast(Dict[str, Any], meta_raw)
     meta["model"] = model
     app_state.redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
     # SQLite dual-write：与 store.py 其他对话写操作同口径，把完整合并后的 meta
@@ -1133,7 +1146,7 @@ def set_conversation_model(user_id: str, conversation_id: str, model_name: str) 
     # 旧 model，切换失效。用同一个双写 helper（拆 promoted 列 / 时间戳强转 / 非致命）
     # 而非只写 {id,user_id,model}——save_conversation 是全行 upsert，缺列会被 NULL 覆盖。
     try:
-        from conversation_system.store import _hs_double_write_conv
+        from conversation_system.store import _hs_double_write_conv  # pyright: ignore[reportPrivateUsage] —— 与 store.py 其他对话写操作同口径的内部双写 helper
         _hs_double_write_conv(user_id, cid, meta)
     except Exception:
         pass  # dual-write failure is non-fatal（下次 read miss 会从 SQLite 回填）

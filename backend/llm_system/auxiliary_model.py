@@ -19,7 +19,7 @@ from llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner,
 from llm_system import user_provider_keys
 
 try:
-    import config as _config  # type: ignore
+    import config as _config
 
     _LITELLM_OPENROUTER_API_KEY = getattr(
         _config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", "")

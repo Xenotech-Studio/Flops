@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Dict, cast
 
 # show_visual 结果独有的键：用它做识别，不依赖 tool_call_id → tool_name 的反查
 # （投影侧的字符计数口径拿不到 tool_name，靠形状判定两边才能完全一致）。
@@ -45,14 +45,15 @@ def strip_show_visual_widget_code(obj: Any) -> Any:
     """
     if not isinstance(obj, dict):
         return obj
-    code = obj.get(WIDGET_CODE_KEY)
+    obj_d = cast(Dict[str, Any], obj)
+    code: Any = obj_d.get(WIDGET_CODE_KEY)
     if not isinstance(code, str):
-        return obj
+        return obj_d
     try:
         n_bytes = len(code.encode("utf-8"))
     except Exception:
         n_bytes = len(code)
-    out = {k: v for k, v in obj.items() if k != WIDGET_CODE_KEY}
+    out: Dict[str, Any] = {k: v for k, v in obj_d.items() if k != WIDGET_CODE_KEY}
     out[_OMITTED_KEY] = f"{n_bytes} bytes"
     out[_NOTE_KEY] = _NOTE_TEXT
     return out

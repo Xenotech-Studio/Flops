@@ -86,6 +86,21 @@ class SyncRedisLike(Protocol):
 
     def llen(self, name: Union[bytes, str]) -> int: ...
 
+    def lrange(self, name: str, start: int, end: int) -> Any: ...
+
+    def mget(self, keys: Any, *args: Any) -> Any: ...
+
+    def ping(self, **kwargs: Any) -> Any: ...
+
+    def scan(
+        self,
+        cursor: int = 0,
+        match: Optional[Union[bytes, str]] = None,
+        count: Optional[int] = None,
+        _type: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Any: ...
+
 
 @runtime_checkable
 class SyncPipelineLike(SyncRedisLike, Protocol):

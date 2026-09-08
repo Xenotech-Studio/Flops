@@ -5,9 +5,8 @@ import base64
 # Root-level submodules (user_system, flow_upload, wechat_auto) are still found via root.
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend"))
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body, BackgroundTasks
-from fastapi.responses import PlainTextResponse, StreamingResponse, JSONResponse, Response
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
+from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
 import json
@@ -20,19 +19,20 @@ import json
 try:  # pragma: no cover - 取决于部署环境是否装了 orjson
     import orjson as _orjson
 
-    def _json_loads(raw):
+    def _json_loads(raw: "str | bytes | bytearray") -> "Any":
         try:
             return _orjson.loads(raw)
         except ValueError:
             return json.loads(raw)
 
-    def _json_dumps_bytes(obj) -> bytes:
+    def _json_dumps_bytes(obj: "Any") -> bytes:
         return _orjson.dumps(obj)
 
 except ImportError:  # pragma: no cover
-    _json_loads = json.loads
+    def _json_loads(raw: "str | bytes | bytearray") -> "Any":
+        return json.loads(raw)
 
-    def _json_dumps_bytes(obj) -> bytes:
+    def _json_dumps_bytes(obj: "Any") -> bytes:
         # separators 与 FastAPI JSONResponse 对齐；orjson 的输出本就是这个形状的 UTF-8，
         # 两条分支字节等价（ensure_ascii=False == orjson 一贯的非 ASCII 直出）。
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -42,31 +42,23 @@ import time
 import secrets
 import os
 import asyncio
-import queue
 import subprocess
-import threading
 import contextvars
-import copy
 import logging
 import re
-import shlex
-import inspect
 from flops_agent.entities import events as _ev
 from conversation_system.flops_runner import (
     FlopsRunner,
     CHAT_INTERRUPT_MARK,
     set_conversation_store as _set_flops_runner_conversation_store,
-    stage_safety_review,
     pending_tool_calls_key,
-    _executor_resume_task_ids,
-    _executor_resume_tool_call_ids,
+    _executor_resume_task_ids,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _executor_resume_tool_call_ids,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from flops_agent.engine.context import AgentContext
-from urllib.parse import unquote, urlencode, urlparse
+from urllib.parse import urlparse
 
 from common.terminal_normalize import (
     finalize_exec_terminal_result,
-    normalize_tool_result_terminal_fields,
 )
 from conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
 from llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
@@ -77,11 +69,9 @@ from conversation_system.chatv2_run import set_run_store as _set_chatv2_run_stor
 from conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
-from flops_agent.engine.runner import Runner as _KernelRunner
-from flops_agent.engine.execution import RunStatus as _KernelRunStatus
 from conversation_system.flops_session import FlopsSession
 from conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
-from flops_agent.entities.session import MessageNotFound, TruncationNeedsConsent
+from flops_agent.entities.session import TruncationNeedsConsent
 from flops_agent.entities.query import Contributor as _Contributor, Query as _KernelQuery
 from conversation_system.session_ops import (
     append_user_message,
@@ -99,9 +89,14 @@ from flops_agent.seams.llm_client import LLMStreamClient
 
 import httpx
 from collections import deque
-from collections.abc import AsyncIterator
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
-from types import SimpleNamespace
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple, cast, TYPE_CHECKING
+from typing_extensions import override
+if TYPE_CHECKING:
+    from common.redis_types import SyncRedisLike
+    from resource_node_system.manager import ResourceNodeConnection
+    from flow_upload.http import ObjectKeyContext
+    from flops_agent.engine.execution import Delivery
+from types import FrameType, SimpleNamespace
 from pathlib import Path
 from user_system import (
     register_user_apis,
@@ -116,29 +111,29 @@ from user_system import (
 # （github.com/Xenotech-Studio/FlowUploadModule）。user_system 内仍保留 cos_upload.py
 # 作为兼容回退，但本仓库统一从 flow_upload 取上传 primitives。
 from flow_upload import (
-    file_to_url,
+    file_to_url,  # pyright: ignore[reportUnknownVariableType] —— flow_upload 子模块未标注类型
     bytes_to_cos_url,
-    multipart_upload_from_chunk_queue,
 )
-from flow_upload.http import register_upload_routes
+from flow_upload.http import register_upload_routes  # pyright: ignore[reportUnknownVariableType] —— flow_upload 子模块未标注类型
 from video_preview import (
     enqueue_preview_job as _enqueue_video_preview_job,
     read_url_preview_sidecar as _read_url_video_preview,
     patch_url_preview_sidecar as _patch_url_video_preview,
     recover_pending_on_boot as _video_preview_recover_pending_on_boot,
 )
-from video_preview.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url
+from video_preview.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
-    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS  # type: ignore
+    from config import ADMIN_USER_IDS as _ADMIN_USER_IDS
 except Exception:
     # 未配置时只允许 steven，避免在没有本地 config.py 的环境里直接报错
-    _ADMIN_USER_IDS = ("steven",)
+    _ADMIN_USER_IDS = ("steven",)  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
+_CONFIG_CLAWHUB_TOKEN: Optional[str]
 try:
     from config import CLAWHUB_TOKEN as _CONFIG_CLAWHUB_TOKEN  # type: ignore
 except Exception:
-    _CONFIG_CLAWHUB_TOKEN = None
+    _CONFIG_CLAWHUB_TOKEN = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
 import skill_system.clawhub.client
 import skill_system.registry
@@ -152,53 +147,28 @@ ADMIN_USER_IDS = tuple(_ADMIN_USER_IDS)
 # ── Extracted helpers & routers ──────────────────────────────────────────────
 import app_state  # noqa: E402  (shared mutable state, set at startup)
 from helpers.model_config import (  # noqa: E402
-    ARTICLE_GEN_TEST_MODEL,
-    ARTICLE_GEN_MINI_MODEL_BY_PROVIDER,
-    MODEL_PRICE_REFERENCE,
-    AVAILABLE_LITELLM_MODEL_MAP,
-    DEFAULT_MODEL_ALLOWLIST_IDS,
-    LITELLM_MODEL,
-    AVAILABLE_LITELLM_MODELS,
-    MODEL_ID_TO_LABEL,
-    STATIC_CATALOG_MODEL_IDS,
-    ENABLED_LITELLM_MODEL_MAP,
-    ENABLED_LITELLM_MODELS,
-    KNOWN_ALLOWLIST_PROVIDER_KEYS,
-    PROVIDER_ALLOWLIST_CATALOG,
-    get_flops_online_model_ids,
     build_all_models_catalog_map,
     filter_ui_hidden_models,
-    get_user_allowlist,
-    get_user_provider_allowlist,
     get_user_selected_model,
     get_conversation_model,
-    _get_article_gen_model_for_user,
-    get_model_config_payload,
-    _get_enabled_models_for_user,
-    _normalize_provider_allowlist_token,
+    _get_article_gen_model_for_user,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 from helpers.user_helpers import get_user_access_token  # noqa: E402
 from helpers.flowdoc_gate import (  # noqa: E402
-    _get_flowdoc_config,
-    _flowdoc_mark_read_ok,
-    _flowdoc_clear_read_ok,
-    _flowdoc_last_read_hash,
-    _flowdoc_require_recent_read,
-    _flowdoc_coerce_write_to_read_if_gate_blocked,
-    _extract_doc_id_from_partial_json,
-    _FLOWDOC_MUTATING_TOOLS,
+    _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _flowdoc_mark_read_ok,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _flowdoc_last_read_hash,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _flowdoc_require_recent_read,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 from helpers.flowtask_helpers import (  # noqa: E402
-    _fetch_user_flowtask_project_id_set,
-    _normalize_optional_flowtask_project_id_for_assignment,
+    _fetch_user_flowtask_project_id_set,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _normalize_optional_flowtask_project_id_for_assignment,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 # ─────────────────────────────────────────────────────────────────────────────
 import litellm
 
 # 导入工具系统
 from tools.registry import (
-    register_tool,
-    get_tools_for_domain,
     get_tool_handler,
     get_available_domains,
     get_tool_catalog_json,
@@ -207,10 +177,7 @@ from tools.registry import (
     DOMAIN_INFO,
     ToolContext,
     ToolRouter,
-    dispatch_tool,
     register_unified_handler,
-    get_unified_handler,
-    kwargs_adapter,
 )
 from tools.navigation import (
     set_redis_client,
@@ -218,13 +185,7 @@ from tools.navigation import (
 )
 from tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
 from tools.memory_recall import memory_recall_handler
-from tools.flowtask.client import (
-    create_project_in_flowtask,
-    get_project_from_flowtask,
-    get_projects_from_flowtask,
-)
 from tools.flowtask.tools import (
-    TASK_TREE_EXTRA_FIELD_KEYS,
     create_task_handler,
     delete_task_handler,
     get_tasks_handler,
@@ -234,7 +195,6 @@ from tools.flowtask.tools import (
     show_task_tree_in_project_handler,
     update_task_handler,
 )
-from tools.github import credentials as github_credentials
 from tools.github.client import ensure_valid_token as _github_ensure_valid_token
 from tools.github.tools import (
     github_api_handler,
@@ -244,60 +204,37 @@ from tools.github.tools import (
     github_repo_handler,
     github_ssh_key_handler,
 )
-from tools.search_engine import (
-    fetch_url_handler,
-    fetch_url_rendered_handler,
-    multi_web_search_handler,
-)
 from llm_system.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
     get_litellm_api_key as _get_litellm_api_key,
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
-    get_provider_from_model as _get_provider_from_model,
 )
 from resource_node_system.api import (
     ROUTE_RESOURCE_NODE_ID_HEADER,
     RESOURCE_NODE_LLM_ACCESS_LOGGER,
     router as resource_node_api_router,
-    _normalize_ollama_chat_body,
-    _sanitize_body_for_ollama_proxy,
+    _normalize_ollama_chat_body,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _sanitize_body_for_ollama_proxy,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 from resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
-from llm_system import official_subscription as _official_subscription
-from llm_system.model_identity import market_id_of
-from llm_system.reasoning_wire import extract_canonical_reasoning_text, wire_assistant_messages_for_model
+from llm_system.reasoning_wire import wire_assistant_messages_for_model
 from llm_system.thinking_config import (
     thinking_kwargs_for_model,
     thinking_kwargs_force,
-    thinking_kwargs_smart,
     supported_strengths_for_model,
-    default_thinking_strength_for_model,
 )
 from usage_system.metering import (
-    ConversationUsageTracker,
-    build_llm_call_meta,
     context_cache_effect_label,
     extract_context_cache_stats_from_usage,
-    merge_usage_stats,
     parse_usage_from_chunk_or_response,
-    reset_conversation_usage_tracker,
-    set_conversation_usage_tracker,
     stream_extra_kwargs_for_usage,
 )
-from usage_system.aggregation import accumulate_user_usage_for_request, fetch_user_usage_summary
 from conversation_system.compress import (
-    await_context_compaction_if_past_hard_limit,
-    build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
-    context_compress_enabled,
-    estimate_tokens,
     expand_canonical_to_llm_messages,
-    maybe_compress_and_update_conversation,
     model_max_input_tokens_for,
-    repair_stale_context_summary,
-    schedule_async_compaction_if_idle,
     verbatim_hard_max_tokens,
     verbatim_max_tokens_limit,
     verbatim_min_tail_tokens,
@@ -311,19 +248,11 @@ from database import hybrid_store  # noqa: E402  (Redis-cache + SQLite source-of
 from conversation_system.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
-    count_conversations_in_flowtask_folder,
-    count_conversations_in_flowtask_project,
     create_empty_conversation,
-    delete_flowtask_folder,
-    list_conversation_ids_in_flowtask_folder,
-    list_flowtask_folder_ids_for_project,
-    list_flowtask_folders_for_project,
     load_flowtask_folder,
     parse_conversation_key,
-    pop_root_meta_skill_user_injection,
     push_pending_task_event,
     pending_task_events_key,
-    drain_pending_task_events,
     add_running_bg_task,
     remove_running_bg_task,
     has_running_bg_tasks,
@@ -338,9 +267,7 @@ from conversation_system.store import (
     push_send_queue_item,
     list_send_queue_items,
     remove_send_queue_item,
-    pop_send_queue_head,
     push_user_injection,
-    drain_user_injections,
     sweep_user_injections_into_send_queue,
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
@@ -349,9 +276,7 @@ from conversation_system.store import (
     encrypted_meta_sentinel,
     apply_client_context_meta,
     apply_flowdoc_auth_meta,
-    save_flowtask_folder,
     save_merged_conversation,
-    update_root_meta_active_summary_id,
     upsert_subagent_session,
     get_subagent_session,
     list_subagent_sessions,
@@ -368,19 +293,9 @@ from conversation_system.store import (
 from llm_system.cowriter_layout import (
     BUCKETLESS_MODES,
     LAYOUT_MODES,
-    apply_cowriter_layout_after_flowdoc_tool,
-    apply_coplanner_layout_after_flowtask_tool,
     bucketize_cowriter_layout,
 )
-from tools.flowdoc.client import get_item as flowdoc_client_get_item
 from tools.flowdoc.paper_tools import (
-    TOOL_DOC_PAPER_BAKE_HTML,
-    TOOL_DOC_PAPER_CREATE_EXP_SUBDOC,
-    TOOL_DOC_PAPER_CREATE_NOTE_SUBDOC,
-    TOOL_DOC_PAPER_GET_SECTIONS,
-    TOOL_DOC_PAPER_IMPORT_FROM_ARXIV,
-    TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL,
-    TOOL_DOC_PAPER_READ,
     doc_paper_bake_html_handler,
     doc_paper_create_exp_subdoc_handler,
     doc_paper_create_note_subdoc_handler,
@@ -391,24 +306,10 @@ from tools.flowdoc.paper_tools import (
 )
 from tools.flowdoc.transcription_tools import (
     doc_transcription_read_handler,
-    register_transcription_tools,
 )
 from tools.flowdoc.tools import (
-    TOOL_DOC_CREATE_FROM_MD,
-    TOOL_DOC_CREATE_FOLDER,
-    TOOL_DOC_DELETE,
-    TOOL_DOC_ATTACH_FILE_FROM_URL,
-    TOOL_DOC_CREATE_SUBDOC,
-    TOOL_DOC_MANAGE_SUBDOC,
-    TOOL_DOC_EDIT_AS_MD,
-    TOOL_DOC_GET_TREE,
-    TOOL_DOC_MOVE,
-    TOOL_DOC_PATCH_AS_MD,
-    TOOL_DOC_READ,
-    TOOL_DOC_UPDATE_META,
-    TOOL_DOC_WRITE_AS_MD,
-    _parse_edit_spec_from_payload,
-    _parse_replace_all_flag,
+    _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _parse_replace_all_flag,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     doc_create_from_md_handler,
     doc_create_folder_handler,
     doc_delete_handler,
@@ -418,56 +319,15 @@ from tools.flowdoc.tools import (
     doc_edit_as_md_handler,
     doc_get_tree_handler,
     doc_move_handler,
-    doc_patch_as_md_handler,
     doc_read_handler,
     doc_search_handler,
     doc_update_meta_handler,
     doc_write_as_md_handler,
 )
 from tools.flowbase.tools import (
-    TOOL_FB_BASE_CREATE,
-    TOOL_FB_CONTENT_LIST,
-    TOOL_FB_TABLE_CREATE,
-    TOOL_FB_TABLE_DELETE,
-    TOOL_FB_TABLE_ALTER_SCHEMA,
-    TOOL_FB_ROWS_INSERT,
-    TOOL_FB_ROWS_UPDATE,
-    TOOL_FB_ROWS_DELETE,
-    TOOL_FB_ROWS_QUERY,
-    TOOL_FB_DASH_CREATE,
-    TOOL_FB_DASH_READ,
-    TOOL_FB_DASH_EDIT,
-    TOOL_FB_DASH_DELETE,
-    TOOL_FB_APP_CREATE,
-    TOOL_FB_APP_READ,
-    TOOL_FB_APP_EDIT,
-    TOOL_FB_APP_DELETE,
-    flowbase_base_create_handler,
-    flowbase_content_list_handler,
-    flowbase_table_create_handler,
-    flowbase_table_delete_handler,
-    flowbase_table_alter_schema_handler,
-    flowbase_table_rows_insert_handler,
-    flowbase_table_rows_update_handler,
-    flowbase_table_rows_delete_handler,
-    flowbase_table_rows_query_handler,
-    flowbase_dashboard_create_handler,
-    flowbase_dashboard_read_handler,
-    flowbase_dashboard_edit_handler,
-    flowbase_dashboard_delete_handler,
-    flowbase_app_create_handler,
-    flowbase_app_read_handler,
-    flowbase_app_edit_handler,
-    flowbase_app_delete_handler,
     execute_flowbase_tool,
 )
 from tools.flowdoc.tools import (
-    TOOL_FEISHU_SYNC_LIST_TARGETS,
-    TOOL_FEISHU_SYNC_PUSH,
-    TOOL_FEISHU_SYNC_OVERVIEW,
-    sync_list_targets_handler,
-    sync_push_handler,
-    sync_overview_handler,
     execute_sync_tool,
 )
 from tools.stream_test import typer_test_handler, progress_test_handler, generate_article_test_handler
@@ -475,40 +335,21 @@ from llm_system.prompts import (
     build_chat_system_prompt_content,
     build_platform_system_body_for_memory_dedupe,
     build_runtime_context_dict,
-    normalize_client_context_payload,
 )
 from agentf_system.storage import (
-    get_agentf_text,
-    set_agentf_text,
     get_soul_text_for_agent,
     get_agent_profile,
-    set_agent_profile,
     ensure_agent_soul_file_exists,
     ensure_user_has_at_least_one_agentf_soul,
     is_valid_bound_agent_id,
     list_agentf_soul_agent_ids,
-    set_user_agentf_id_order,
-    normalize_agentf_file_param,
-    max_chars_for_path,
-    resolve_conversation_bound_agent_id,
     get_agent_memory_system_section_text,
 )
-from agentf_system.field_templates import build_agent_field_templates_payload
-from memory_system.steward import (
-    append_memstew_log,
-    resolve_memory_steward_requested_phases_sync,
-    run_memory_steward_after_turn_sync,
-)
-from conversation_system.run_hooks import RunLifecycleHooks
-from conversation_system import regenerate_prep as _regen_prep
-from llm_system import error_reporting as _err_report
-from conversation_system import run_finalize as _run_finalize
-from tools import sensitive_decision as _sens_dec
 from tools import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
 try:
     from common.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
-        llm_proxy_env_for_model,
+        llm_proxy_env_for_model,  # pyright: ignore[reportAssignmentType] —— 模块加载期 proxy_config 缺失时下方 no-op 类兜底
     )
 except Exception:
     get_llm_proxy_url = lambda: None  # 无 proxy_config 时主对话不走代理
@@ -516,8 +357,8 @@ except Exception:
     class llm_proxy_env_for_model:  # type: ignore[no-redef]
         """proxy_config 不可用时的 no-op 兜底。"""
         def __init__(self, _model_id: str): ...
-        def __enter__(self): return self
-        def __exit__(self, *_a): return None
+        def __enter__(self) -> "llm_proxy_env_for_model": return self
+        def __exit__(self, *_a: Any) -> None: return None
 
 # 配置日志
 logging.basicConfig(
@@ -575,7 +416,7 @@ _session_log_file: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVa
 
 def _sanitize_log_path(s: str) -> str:
     """用于文件名/目录名：只保留安全字符，避免路径注入或非法文件名。"""
-    if not s or not isinstance(s, str):
+    if not s or not isinstance(s, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         return "unknown"
     s = re.sub(r"[^\w\-.]", "_", s.strip())
     return s[:200] if s else "unknown"
@@ -584,6 +425,7 @@ def _sanitize_log_path(s: str) -> str:
 class _NoEmitWhenSessionFilter(logging.Filter):
     """当存在会话日志上下文时，不再向 StreamHandler 输出（避免聊天日志刷到 stdout）。"""
 
+    @override
     def filter(self, record: logging.LogRecord) -> bool:
         return _session_log_file.get(None) is None
 
@@ -591,6 +433,7 @@ class _NoEmitWhenSessionFilter(logging.Filter):
 class _SessionFileHandler(logging.Handler):
     """当存在会话日志上下文时，将 log 写入该会话对应的文件。"""
 
+    @override
     def emit(self, record: logging.LogRecord) -> None:
         f = _session_log_file.get(None)
         if f is None:
@@ -620,6 +463,7 @@ def _setup_session_logging() -> None:
 class _SuppressNoisyUvicornAccessLog(logging.Filter):
     """过滤嘈杂路径的 Uvicorn 访问日志，避免刷屏（仍可通过专用文件 logger 查看）。"""
 
+    @override
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
@@ -642,6 +486,7 @@ class _SuppressExecutorWebSocketUvicornErrorLog(logging.Filter):
       需要调试时可暂时去掉本 Filter 或把 uvicorn.error 调到 WARNING。
     """
 
+    @override
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
@@ -670,7 +515,7 @@ def _setup_resource_node_llm_access_file_logging() -> None:
     )
     log.addHandler(fh)
 
-def get_time_offset(start_time):
+def get_time_offset(start_time: float) -> str:
     """获取相对于开始时间的偏移量（秒），格式化为字符串"""
     offset = time.time() - start_time
     return f"+{offset:.3f}s"
@@ -681,16 +526,9 @@ def get_time_offset(start_time):
 # ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
 from llm_system.request_log import write_llm_request_log as _write_llm_request_log
 from llm_system.vision_caps import (
-    VISION_CAP_BRANCHES as _VISION_CAP_BRANCHES,
     VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
-    VISION_CAP_SUPPORTS_KEY as _VISION_CAP_SUPPORTS_KEY,
     get_model_vision_capabilities as _get_model_vision_capabilities,
-    normalize_vision_caps_stored as _normalize_vision_caps_stored,
     persist_vision_capability as _persist_vision_capability,
-)
-from llm_system.wire_prep import (
-    balance_tool_calls_for_wire as _balance_tool_calls_for_wire,
-    strip_image_url_parts_for_nonvision_model as _strip_image_url_parts_for_nonvision_model,
 )
 
 
@@ -729,7 +567,7 @@ async def read_image_handler(
     user_id: str,
     conversation_id: str,
     main_model_id: str,
-):
+) -> Dict[str, Any]:
     """把 url 指向的图片 + question 发给视觉模型，返回其文字回答。单轮、无工具、不进任何循环。"""
     _url = (url or "").strip()
     _q = (question or "").strip()
@@ -775,7 +613,7 @@ async def read_image_handler(
         # 需借该上下文剥掉外层代理，否则被 Clash 劫持 SSL eof。直连模型下此处对环境无副作用。
         with llm_proxy_env_for_model(vision_model):
             _resp = await asyncio.wait_for(
-                litellm.acompletion(
+                litellm.acompletion(  # pyright: ignore[reportUnknownMemberType]
                     model=_lm_model,
                     messages=_vision_messages,
                     stream=False,
@@ -945,8 +783,8 @@ def _persist_admin_vision_row_state_branch(
         raw = redis_client_user.hget(FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH, model_id)
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
-        existing = json.loads(raw) if raw else {}
-        if not isinstance(existing, dict):
+        existing: Dict[str, Any] = json.loads(raw) if raw else {}
+        if not isinstance(existing, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             existing = {}
     except Exception:
         existing = {}
@@ -967,7 +805,7 @@ def _load_all_admin_vision_row_states() -> Dict[str, Any]:
     if not redis_client_user:
         return {}
     try:
-        raw = redis_client_user.hgetall(FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH) or {}
+        raw: Dict[Any, Any] = redis_client_user.hgetall(FLOPS_ADMIN_VISION_TEST_ROW_STATE_HASH) or {}
     except Exception:
         return {}
     out: Dict[str, Any] = {}
@@ -1008,33 +846,13 @@ def _vision_capability_ok_response(test_kind: str, flat: Dict[str, Any]) -> Dict
 # 【工具自行负责】何时、往结果里推什么：在 handler 内若拿到 stream_sink，可多次调用
 # stream_sink({...})，delta 形状见 _sse_tool_result_chunk_payload。不关心流式的工具不必声明
 # stream_sink（也无 **kwargs），则只有「空 chunk + 最终返回值」；关心流式的工具加参数
-# stream_sink 或用 **kwargs 接收即可（见 _kwargs_with_stream_sink）。
+# stream_sink 或用 **kwargs 接收即可（见 tools.chat_dispatch._kwargs_with_stream_sink）。
 #
 # 构造 delta 可复用 llm_system.stream_delta。前端合并见 FlopsWeb mergeToolResultChunk。
 # ---------------------------------------------------------------------------
 
 
-def _kwargs_with_stream_sink(
-    handler: Callable[..., Any],
-    kwargs: dict,
-    stream_sink: Optional[Callable[[dict], None]],
-) -> dict:
-    """仅在 handler 签名包含 stream_sink 或 **kwargs 时注入，避免无关工具因多余参数报错。"""
-    if stream_sink is None or not isinstance(kwargs, dict):
-        return kwargs
-    try:
-        sig = inspect.signature(handler)
-        if "stream_sink" in sig.parameters:
-            return {**kwargs, "stream_sink": stream_sink}
-        for p in sig.parameters.values():
-            if p.kind == inspect.Parameter.VAR_KEYWORD:
-                return {**kwargs, "stream_sink": stream_sink}
-    except (ValueError, TypeError):
-        pass
-    return kwargs
-
-
-def _sse_tool_result_chunk_payload(index: int, delta: dict) -> dict:
+def _sse_tool_result_chunk_payload(index: int, delta: Dict[str, Any]) -> Dict[str, Any]:
     """由 stream_sink(delta) 写入的字段原样进 SSE；与 FlopsWeb/FlopsMobile 解析保持一致。"""
     payload: Dict[str, Any] = {"type": "tool_result_chunk", "index": index}
     if "stdout_append" in delta:
@@ -1054,39 +872,25 @@ from tools import agent_terminal as _agent_terminal
 
 # ── driver 收尾战役（Run 统一第 9 步）：三簇已迁出，保留旧名引用 ─────────────
 from tools.chat_toolset import (
-    _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,
-    _compute_auto_open_tool_packages_prefix_plan,
-    _merge_opened_and_skill_overlay,
-    _merge_silent_on_executor_basic_for_invoke_skill_tool_calls,
-    _normalize_workspace_skills_list,
-    _package_paths_from_open_close_args,
-    _required_package_path_for_tool_name,
-    _sanitize_skill_source_payload,
-    _tc_dict_parsed_arguments,
-    _tool_registry_domain_for_function,
-    _try_persist_auto_open_tool_package,
+    _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _merge_opened_and_skill_overlay,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _sanitize_skill_source_payload,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _try_persist_auto_open_tool_package,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     build_available_tools_for_chat,
 )
 from tools.chat_dispatch import (
-    _flops_llm_client,
-    _flops_tool_executor,
-    _merge_tool_result_chunk_delta,
+    _flops_llm_client,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     execute_tool,
     set_executor_router as _set_chat_dispatch_router,
     set_llm_stream_client as _set_chat_dispatch_llm,
     set_resource_node_executor as _set_chat_dispatch_resource_node_executor,
 )
 from conversation_system.task_events import (
-    _drain_pending_task_events_into_messages,
-    drain_task_events_at_chat_entry,
-    _drain_pending_user_injections_into_messages,
-    _format_task_event_as_meta_user_content,
-)
-from conversation_system.run_finalize import (
-    prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save,
+    _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 from tools.message_normalize import (
-    _session_default_device_id_for_prompt,
+    _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 
 
@@ -1108,7 +912,7 @@ def _skill_registry_tool_limit(raw: Any, default: int = 25, cap: int = 200) -> i
 
 async def _skills_registry_dispatch(function_name: str, arguments: Any) -> Dict[str, Any]:
     """服务端直连 registry 的发现类工具（不经过执行端）。"""
-    args = arguments if isinstance(arguments, dict) else {}
+    args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
     proxy = None
     try:
         proxy = get_llm_proxy_url()
@@ -1190,15 +994,15 @@ async def _execute_flops_subagent(
     arguments: Dict[str, Any],
     user_id: str,
     conversation_id: str,
-    stream_sink=None,
-):
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     """flops 型 subagent（云端对话子 agent）的服务端处理入口（S6 分派）。
 
     与 claude/cursor（执行端 CLI）不同，flops 型在服务器进程内经 self-call chat_stream
     驱动一个新 Flops 对话。start/continue/get_session/find_sessions/stop 各自分流。
     """
     log = logging.getLogger(__name__)
-    a = arguments if isinstance(arguments, dict) else {}
+    a: Dict[str, Any] = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
 
     if function_name == "subagent_start":
         return await _spawn_flops_subagent(
@@ -1223,8 +1027,8 @@ async def _execute_flops_subagent(
         if not redis_client_user or not redis_client_user.exists(tkey):
             return {"success": False, "error": f"目标对话不存在或不属于你: {child_cid}", "tool_name": function_name}
         try:
-            _child_meta = json.loads(redis_client_user.get(tkey))
-            if not isinstance(_child_meta, dict):
+            _child_meta: Dict[str, Any] = json.loads(redis_client_user.get(tkey))
+            if not isinstance(_child_meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                 _child_meta = {}
         except Exception:
             _child_meta = {}
@@ -1304,7 +1108,7 @@ async def _execute_flops_subagent(
             if _child_bound:
                 _req_bound = ""
                 try:
-                    _rm = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
+                    _rm: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
                     _req_bound = str((_rm or {}).get("bound_agent_id") or "").strip()
                 except Exception:
                     _req_bound = ""
@@ -1355,7 +1159,7 @@ async def _execute_flops_subagent(
             running=(True if a.get("running") is True else None),
             limit=int(a.get("limit") or 20),
         )
-        sessions = []
+        sessions: List[Dict[str, Any]] = []
         for r in recs:
             sessions.append({
                 "session_id": r.get("session_id"),
@@ -1382,7 +1186,7 @@ async def _execute_flops_subagent(
             reason=str(a.get("reason") or "作为子 agent 上下文读取该对话内容"),
             resume_no_new_request=bool(a.get("__resume_no_new_request")),
         )
-        if not isinstance(res, dict):
+        if not isinstance(res, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
             return {"success": False, "tool_name": function_name, "agent_type": "flops", "error": "读取失败"}
         res["agent_type"] = "flops"
         res["tool_name"] = function_name
@@ -1415,15 +1219,15 @@ async def _execute_flops_subagent(
 
 
 async def _execute_via_executor(
-    tool_call,
+    tool_call: Any,
     *,
     function_name: str,
-    arguments,
-    tool_domains: list,
+    arguments: Any,
+    tool_domains: List[str],
     user_id: str,
     conversation_id: str,
-    stream_sink=None,
-):
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     """执行端路由工具（local_* / install_skill_on_executor / invoke_skill_on_executor 等）的统一入口。
 
     本函数为 execute_tool 中「执行器路由」块的整体抽取（行为不变）：resume bypass、
@@ -1442,7 +1246,7 @@ async def _execute_via_executor(
         if _subagent_agent_type(arguments) == "flops":
             return await _execute_flops_subagent(
                 function_name=function_name,
-                arguments=arguments if isinstance(arguments, dict) else {},
+                arguments=cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {},
                 user_id=user_id,
                 conversation_id=conversation_id,
                 stream_sink=stream_sink,
@@ -1464,7 +1268,7 @@ async def _execute_via_executor(
                 f"reusing task_id={old_task_id} device_id={old_device_id}"
             )
             # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
-            _resume_args = arguments if isinstance(arguments, dict) else {}
+            _resume_args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
             _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
             _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
             return await _send_run_tool_and_wait_stream(
@@ -1499,15 +1303,15 @@ async def _execute_via_executor(
         }
 
     conv_key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(conv_key):
+    if not redis_client_user.exists(conv_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         return {"success": False, "error": "Conversation not found while executing local tool"}
 
-    conv_data = json.loads(redis_client_user.get(conv_key))
-    if not isinstance(conv_data, dict):
+    conv_data: Dict[str, Any] = json.loads(redis_client_user.get(conv_key))  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+    if not isinstance(conv_data, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         conv_data = {}
     requested_executor_id = ""
     if isinstance(arguments, dict):
-        requested_executor_id = str(arguments.get("device_id") or "").strip()
+        requested_executor_id = str(cast(Dict[str, Any], arguments).get("device_id") or "").strip()
 
     online_executors = _list_online_local_executors(user_id)
     online_ids = _online_executor_device_ids(online_executors)
@@ -1588,7 +1392,7 @@ async def _execute_via_executor(
         return no_target_refusal()
 
     executor_key = f"local_executor:{user_id}:{active_device_id}"
-    if not redis_client_user.exists(executor_key):
+    if not redis_client_user.exists(executor_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         return {
             "success": False,
             "error": f"Local executor is offline for device {_executor_offline_display(user_id, active_device_id)}",
@@ -1598,10 +1402,10 @@ async def _execute_via_executor(
 
     # 能力校验：执行端必须声明具备该工具所需的 capabilities
     try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
+        executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
     except Exception:
         executor_data = {}
-    if not isinstance(executor_data, dict):
+    if not isinstance(executor_data, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         executor_data = {}
     executor_state = _executor_online_state(executor_data)
     if not executor_state.get("online"):
@@ -1610,8 +1414,8 @@ async def _execute_via_executor(
             "error": f"Local executor is offline for device {_executor_offline_display(user_id, active_device_id)}",
             "executor_state": executor_state,
         }
-    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-    if not isinstance(executor_caps, list):
+    executor_caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+    if not isinstance(executor_caps, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 list
         executor_caps = []
 
     missing = [cap for cap in required_caps if cap not in executor_caps]
@@ -1640,10 +1444,10 @@ async def _execute_via_executor(
             )
     except Exception as _record_e:
         logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
-    args = arguments if isinstance(arguments, dict) else {}
+    args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
     args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
 
-    async def dispatch(inner_tool: str, inner_arguments: Dict[str, Any], **extra):
+    async def dispatch(inner_tool: str, inner_arguments: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
         """把内层工具下发到已选定的执行端 —— 五个分支唯一的出口。
 
         此前各分支重复这 8 个关键字参数，除工具名/参数/超时外完全一致：新增一个下发
@@ -1669,11 +1473,11 @@ async def _execute_via_executor(
                 "success": False,
                 "error": _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
             }
-        inner_args = prep.get("inner_arguments")
+        inner_args = cast(Optional[Dict[str, Any]], prep.get("inner_arguments"))
         if not isinstance(inner_args, dict):
             return {"success": False, "error": "Internal error: missing inner_arguments for skill install"}
         result = await dispatch("_flops_install_skill_extract", inner_args)
-        if isinstance(result, dict) and result.get("ok") is True and conversation_id:
+        if isinstance(result, dict) and result.get("ok") is True and conversation_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
             try:
                 slug_i = _normalize_clawhub_skill_slug(_coalesce_skill_slug_argument(args))
                 if not slug_i:
@@ -1696,7 +1500,7 @@ async def _execute_via_executor(
                             active_device_id,
                             skill_slug=slug_i,
                             skill_md_relative=rel_i,
-                            skill_source=_src_rec if isinstance(_src_rec, dict) else None,
+                            skill_source=cast(Dict[str, Any], _src_rec) if isinstance(_src_rec, dict) else None,
                             replace_skill_source=True,
                         )
                     except Exception as _e2:
@@ -1709,8 +1513,8 @@ async def _execute_via_executor(
             return missing_slug_refusal()
         inner_inv = invoke_skill_inner_args(args, slug_inv)
         result = await dispatch("_flops_invoke_skill_prepare", inner_inv)
-        if not isinstance(result, dict) or result.get("ok") is not True:
-            return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}
+        if not isinstance(result, dict) or result.get("ok") is not True:  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
+            return result if isinstance(result, dict) else {"success": False, "error": "invoke_skill_on_executor failed"}  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         pkgs_v = filter_overlay_packages(
             result.get("open_tool_packages"), _valid_skill_overlay_package_path
         )
@@ -1800,7 +1604,7 @@ async def _execute_via_executor(
             )
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
         result = await dispatch(exec_tool, exec_args)
-        if isinstance(result, dict):
+        if isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
             result.setdefault("agent_type", _subagent_agent_type(args))
         if not is_failed_result(result):
             try:
@@ -1818,7 +1622,7 @@ async def _execute_via_executor(
         # 仍由 _augment_local_result_with_executor 写，读侧优先新表回退旧表。
         if (
             function_name in ("subagent_start", "subagent_continue")
-            and isinstance(result, dict)
+            and isinstance(result, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
             and not is_failed_result(result)
         ):
             _sa_sid = str(result.get("session_id") or "").strip()
@@ -2053,8 +1857,8 @@ async def _execute_via_executor(
                 pass
         # 后台命令：随 run_tool 下发本会话/agent 的 K_user-包裹密钥 blob，供 executor 在
         # 任务完成时算 k_conv_wire/k_agent_wire，让服务端能为加密对话自主起 run。
-        _bg_kcb = None
-        _bg_kab = None
+        _bg_kcb: Optional[str] = None
+        _bg_kab: Optional[str] = None
         # 另一处 blob 下发在资源节点监听注册里（_handle_wechat_watch_tool 直接调
         # _bg_task_key_blobs）——那条不走 run_tool，故不在本判断内，但语义与这里完全一致。
         _needs_key_blobs = conversation_id and (
@@ -2095,11 +1899,11 @@ async def _execute_via_executor(
     # local_terminal_send 防呆：read_after 末行若停在续行提示符（>> ），说明命令没提交
     #（多半是 Windows 下用了裸 \n，回车应是 \r）——附一句可操作的 hint，让模型改用 keys=["enter"]。
     # 纯附加、失败安全：检测不到就不加。core>=0.2.27 的执行端已在写入前把 \n 归一为回车，从根上消除。
-    if function_name == "local_terminal_send" and isinstance(result, dict) and result.get("ok") is True:
+    if function_name == "local_terminal_send" and isinstance(result, dict) and result.get("ok") is True:  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         _cont_hint = _agent_terminal.terminal_continuation_hint(result.get("read_after"))
         if _cont_hint and not result.get("hint"):
             result["hint"] = _cont_hint
-    if function_name in ("local_terminal_open", "local_terminal_close") and isinstance(result, dict):
+    if function_name in ("local_terminal_open", "local_terminal_close") and isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         _t_id = str(result.get("term_id") or args.get("term_id") or "").strip()
         if _t_id and result.get("ok") is True:
             if function_name == "local_terminal_open":
@@ -2123,7 +1927,7 @@ class _ExecutorToolRouter:
     def is_executor_routed(self, function_name: str) -> bool:
         return _is_local_executor_routed_tool(function_name)
 
-    async def dispatch_to_executor(self, tool_call, arguments, ctx: ToolContext):
+    async def dispatch_to_executor(self, tool_call: Any, arguments: Any, ctx: ToolContext) -> Any:
         return await _execute_via_executor(
             tool_call,
             function_name=ctx.function_name,
@@ -2164,7 +1968,7 @@ _WECHAT_SEND_UNCONFIRMED_CAP = "resource.wechat.send_unconfirmed"
 _RESOURCE_NODE_INTERNAL_ARGS = ("node_id", "resource_id", "__double_check_approved")
 
 
-def _parse_wechat_resource_id(resource_id: str):
+def _parse_wechat_resource_id(resource_id: str) -> Tuple[Optional[str], Optional[str]]:
     """wechat:{node_id}:{account_key} → (node_id, account_key)。非法返回 (None, None)。"""
     parts = str(resource_id or "").split(":", 2)
     if len(parts) != 3 or parts[0] != _WECHAT_RESOURCE_PREFIX:
@@ -2180,7 +1984,7 @@ def _wechat_resource_id(node_id: str, account_key: str) -> str:
     return f"{_WECHAT_RESOURCE_PREFIX}:{(node_id or '').strip()}:{(account_key or '').strip()}"
 
 
-def _build_wechat_send_review(target_name: str, text: str, node_id: str, account_key: str):
+def _build_wechat_send_review(target_name: str, text: str, node_id: str, account_key: str) -> Dict[str, Any]:
     """发微信的确认卡结果（与 local_exec_command / agent_terminal 同形）。
 
     runner 的安全链路认 ``requires_double_check`` + ``matched_rules``，确认卡展示 ``command`` / ``cwd``
@@ -2210,7 +2014,7 @@ def _build_wechat_send_review(target_name: str, text: str, node_id: str, account
     }
 
 
-def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext):
+def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     """列监听委托。默认只列**本对话**挂的。
 
     委托的归属单位是对话，不是用户：A 对话挂的监听不该出现在 B 对话里，更不该被 B 撤掉
@@ -2241,7 +2045,7 @@ def _list_wechat_watches_for_tool(args: Dict[str, Any], ctx: ToolContext):
         ctx.user_id,
         conversation_id=None if all_convs else conv_id,
     )
-    out = [
+    out: List[Dict[str, Any]] = [
         {
             "watch_id": r.get("watch_id"),
             "target_name": r.get("target_name"),
@@ -2269,7 +2073,7 @@ async def _handle_wechat_watch_tool(
     conn_node_id: str,
     account_key: Optional[str],
     capability: str,
-):
+) -> Dict[str, Any]:
     """watch / unwatch：节点侧注册的同时，在服务端登记 watch_id ↔ 对话的绑定。
 
     绑定必须在服务端：事件上行时只带 watch_id，服务端据此才知道该把 isMeta 注入哪个对话。
@@ -2320,12 +2124,12 @@ async def _handle_wechat_watch_tool(
         # 共享同一个 kconv:watch:{conv} 键；提前清会让共存 watch 唤醒不了）。
         try:
             _uc = str((_removed or {}).get("conversation_id") or "").strip()
-            if _uc and int(redis_user.scard(f"active_watches:{ctx.user_id}:{_uc}") or 0) <= 0:
+            if _uc and int(redis_user.scard(f"active_watches:{ctx.user_id}:{_uc}") or 0) <= 0:  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
                 from data_crypto import keystash as _keystash
                 _keystash.evict(_watch_conv_keystash_name(_uc))
         except Exception:
             pass
-        node_ok = bool(isinstance(payload, dict) and payload.get("ok"))
+        node_ok = bool(isinstance(payload, dict) and payload.get("ok"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 资源节点回包为外部边界，运行时防御
         return {
             "success": True,
             "data": {
@@ -2375,7 +2179,7 @@ async def _handle_wechat_watch_tool(
     _watch_encrypted = False
     _watch_keystash_ready = False
     try:
-        _wm_raw = redis_client_user.get(f"conversation:{ctx.user_id}:{ctx.conversation_id}")
+        _wm_raw = redis_client_user.get(f"conversation:{ctx.user_id}:{ctx.conversation_id}")  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         _watch_encrypted = bool(json.loads(_wm_raw).get("encrypted")) if _wm_raw else False
     except Exception:
         _watch_encrypted = False
@@ -2398,9 +2202,9 @@ async def _handle_wechat_watch_tool(
     payload = await invoke_via_resource_node(
         conn, capability=capability, action="watch", args=node_args, timeout_sec=30.0
     )
-    if not isinstance(payload, dict) or not payload.get("ok"):
-        error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
-        out = {
+    if not isinstance(payload, dict) or not payload.get("ok"):  # pyright: ignore[reportUnnecessaryIsInstance] —— 资源节点回包为外部边界，运行时防御
+        error: Dict[str, Any] = cast(Dict[str, Any], payload.get("error")) if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 资源节点回包为外部边界，运行时防御
+        out: Dict[str, Any] = {
             "success": False,
             "error": error.get("message") or "节点侧注册监听失败",
             "error_code": error.get("code"),
@@ -2409,7 +2213,7 @@ async def _handle_wechat_watch_tool(
             out["available_sessions"] = error.get("available_sessions")
         return out
 
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    data: Dict[str, Any] = cast(Dict[str, Any], payload.get("data")) if isinstance(payload.get("data"), dict) else {}
     resolved_target = str(data.get("target_name") or target_name)
     # 节点回报它能不能算出 wire（有 blob + 本机有 K_user）。加密对话且算不出时，
     # 事件仍会入队，只是不能在对话空闲时自主唤醒——如实告诉 agent，别让它以为一定会被叫醒。
@@ -2451,7 +2255,7 @@ async def _handle_wechat_watch_tool(
     }
 
 
-async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolContext):
+async def _execute_via_resource_node(function_name: str, arguments: Any, ctx: ToolContext) -> Dict[str, Any]:
     """把资源节点工具调用路由到「当前用户绑定、且具备该能力」的在线资源节点执行并回传。
 
     归属隔离：pick_connection_for_user_capability 只在 user_id 命名空间内挑连接；
@@ -2462,7 +2266,7 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
     from resource_node_system.manager import invoke_via_resource_node
 
     user_id = ctx.user_id
-    args = arguments if isinstance(arguments, dict) else {}
+    args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
     spec = _RESOURCE_NODE_TOOL_ACTION.get(function_name)
     if not spec:
         return {"success": False, "error": f"未知资源节点工具: {function_name}"}
@@ -2493,7 +2297,7 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
 
     conn, err = resource_node_hub.pick_connection_for_user_capability(user_id, capability, node_id)
     if err is not None:
-        out = {
+        out: Dict[str, Any] = {
             "success": False,
             "error": err.get("message") or "资源节点不可用",
             "error_code": err.get("error"),
@@ -2501,6 +2305,7 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
         if err.get("node_ids") is not None:
             out["node_ids"] = err.get("node_ids")
         return out
+    conn = cast("ResourceNodeConnection", conn)  # pick_connection 契约：err 为 None 时 conn 必非 None
 
     conn_node_id = (conn.node_id or "").strip() or "unknown"
 
@@ -2530,23 +2335,24 @@ async def _execute_via_resource_node(function_name: str, arguments, ctx: ToolCon
     payload = await invoke_via_resource_node(
         conn, capability=capability, action=action, args=call_args, timeout_sec=timeout_sec
     )
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 资源节点回包为外部边界，运行时防御
         return {"success": False, "error": "资源节点返回异常"}
     if payload.get("ok"):
         data = payload.get("data")
         # 账号资源补 resource_id：模型后续用它精确寻址（并让节点侧能做换号校验）
         if isinstance(data, dict):
+            data = cast(Dict[str, Any], data)
             if isinstance(data.get("accounts"), list):
-                for acc in data["accounts"]:
-                    if isinstance(acc, dict) and acc.get("account_key"):
+                for acc in cast(List[Dict[str, Any]], data["accounts"]):
+                    if isinstance(acc, dict) and acc.get("account_key"):  # pyright: ignore[reportUnnecessaryIsInstance] —— 资源节点回包为外部边界，运行时防御
                         acc["resource_id"] = _wechat_resource_id(conn_node_id, str(acc["account_key"]))
                         acc.setdefault("node_id", conn_node_id)
             elif data.get("account_key"):
                 data["resource_id"] = _wechat_resource_id(conn_node_id, str(data["account_key"]))
                 data.setdefault("node_id", conn_node_id)
         return {"success": True, "data": data}
-    error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
-    out = {
+    error: Dict[str, Any] = cast(Dict[str, Any], payload.get("error")) if isinstance(payload.get("error"), dict) else {}
+    out: Dict[str, Any] = {
         "success": False,
         "error": error.get("message") or "资源节点执行失败",
         "error_code": error.get("code"),
@@ -2574,23 +2380,23 @@ class _RedisConversationStore:
     - merge_meta → _merge_conv_meta_from_redis_meta_key(conv, redis, conv_key)
     """
 
-    def __init__(self, redis_client):
-        self._redis = redis_client
+    def __init__(self, redis_client: "SyncRedisLike"):
+        self._redis: "SyncRedisLike" = redis_client
 
     @staticmethod
     def _key(user_id: str, conversation_id: str) -> str:
         return f"conversation:{user_id}:{conversation_id}"
 
-    def load(self, user_id: str, conversation_id: str):
+    def load(self, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
         return hybrid_store.load_merged_conversation(self._redis, user_id, conversation_id)
 
-    def save(self, user_id: str, conversation_id: str, conversation: dict, *, unchanged_prefix_len=None):
+    def save(self, user_id: str, conversation_id: str, conversation: Dict[str, Any], *, unchanged_prefix_len: Optional[int] = None) -> None:
         save_merged_conversation(
             self._redis, self._key(user_id, conversation_id), conversation,
             unchanged_prefix_len=unchanged_prefix_len,
         )
 
-    def merge_meta(self, conversation: dict, user_id: str, conversation_id: str) -> None:
+    def merge_meta(self, conversation: Dict[str, Any], user_id: str, conversation_id: str) -> None:
         _merge_conv_meta_from_redis_meta_key(
             conversation, self._redis, self._key(user_id, conversation_id)
         )
@@ -2614,25 +2420,26 @@ class _LiteLLMStreamClient:
     _MAX_ATTEMPTS = 3            # 初始 + 2 次重试
     _BACKOFFS = (0.8, 2.0)       # 秒；attempt i 用 min(i-1, len-1)
 
-    async def acompletion(self, **completion_kwargs):
+    async def acompletion(self, **completion_kwargs: Any) -> Any:
         # wire sanitize：把位置上找不到 assistant.tool_calls 锚点的孤儿 tool 消息转 assistant 文本
         try:
             _wire = completion_kwargs.get("messages")
             if isinstance(_wire, list):
-                _sanitized: list = []
-                _active_tcids: set = set()
+                _sanitized: List[Any] = []
+                _active_tcids: Set[Any] = set()
                 _converted = 0
-                for _wm in _wire:
+                for _wm in cast(List[Any], _wire):
                     if not isinstance(_wm, dict):
                         _sanitized.append(_wm)
                         continue
+                    _wm = cast(Dict[str, Any], _wm)
                     _r = _wm.get("role")
                     if _r == "assistant":
                         _tcs = _wm.get("tool_calls")
                         if isinstance(_tcs, list) and _tcs:
                             _active_tcids = {
-                                _t.get("id") for _t in _tcs
-                                if isinstance(_t, dict) and isinstance(_t.get("id"), str)
+                                cast(Dict[str, Any], _t).get("id") for _t in cast(List[Any], _tcs)
+                                if isinstance(_t, dict) and isinstance(cast(Dict[str, Any], _t).get("id"), str)
                             }
                         else:
                             _active_tcids = set()
@@ -2677,7 +2484,7 @@ class _LiteLLMStreamClient:
         while True:
             _attempt += 1
             try:
-                return await litellm.acompletion(**completion_kwargs)
+                return await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
             except asyncio.CancelledError:
                 raise
             except Exception as _err:
@@ -2701,7 +2508,7 @@ _set_chat_dispatch_llm(_llm_stream_client)
 
 # 导入配置
 try:
-    import config as _config  # type: ignore
+    import config as _config
     LITELLM_OPENROUTER_API_KEY = getattr(_config, "LITELLM_OPENROUTER_API_KEY", os.getenv("LITELLM_OPENROUTER_API_KEY", ""))
     MINIMAX_API_KEY = getattr(_config, "MINIMAX_API_KEY", os.getenv("MINIMAX_API_KEY", ""))
     DASHSCOPE_API_KEY = getattr(_config, "DASHSCOPE_API_KEY", os.getenv("DASHSCOPE_API_KEY", ""))
@@ -2713,13 +2520,13 @@ try:
     # LLM 调用落盘日志开关已随 llm_system.request_log 模块自读 config。
 except ImportError:
     # 如果 config.py 不存在，使用环境变量作为后备
-    LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")
-    MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")
-    DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
-    BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")
-    AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")
-    DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-    BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")
+    LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    MINIMAX_API_KEY = os.getenv("MINIMAX_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    BOUNDLESSAI_API_KEY = os.getenv("BOUNDLESSAI_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    AIPRIMETECH_API_KEY = os.getenv("AIPRIMETECH_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    BAILIANPLAN_API_KEY = os.getenv("BAILIANPLAN_API_KEY", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
@@ -2748,13 +2555,9 @@ _CHAT_INTERRUPT_MARK = CHAT_INTERRUPT_MARK
 
 
 # ── driver 工厂与 JSON 修复/简报文本已迁出（Run 统一第 9 步）；保留旧名引用 ──
-from common.json_repair import (
-    _json_brackets_balanced,
-    _try_repair_unquoted_json_values,
-)
 from llm_system.prompts import (
-    _LLM_EXECUTOR_SELECTION_POLICY,
-    _LLM_RUNTIME_GLOSSARY,
+    _LLM_EXECUTOR_SELECTION_POLICY,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _LLM_RUNTIME_GLOSSARY,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 from conversation_system.flops_runner import (
     inflight_run_keys as _inflight_run_keys,
@@ -2772,7 +2575,7 @@ from conversation_system.flops_runner import (
 # - version.txt 单行 semver
 # - changelog.json 数组：[{version, date, changes: [...]}]，最新在前
 # 模块加载时读一次；watchfiles --reload 时自动重新读。
-def _read_server_version_and_changelog() -> Tuple[str, list]:
+def _read_server_version_and_changelog() -> Tuple[str, List[Any]]:
     # version.txt / changelog.json 跟 server 后端代码一起放在 backend/ 下，
     # 与前端 submodule（FlopsWeb 等）在目录层级上区分开。
     base = Path(__file__).resolve().parent / "backend"
@@ -2783,12 +2586,12 @@ def _read_server_version_and_changelog() -> Tuple[str, list]:
             ver = v
     except Exception:
         pass
-    cl: list = []
+    cl: List[Any] = []
     try:
         raw = (base / "changelog.json").read_text(encoding="utf-8")
         parsed = json.loads(raw)
         if isinstance(parsed, list):
-            cl = parsed
+            cl = cast(List[Any], parsed)
     except Exception:
         pass
     return ver, cl
@@ -2814,13 +2617,13 @@ def _read_last_reload_trigger() -> Optional[Dict[str, Any]]:
         return None
     try:
         d = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-        return d if isinstance(d, dict) else None
+        return cast(Dict[str, Any], d) if isinstance(d, dict) else None
     except Exception:
         return None
 
 
 @app.get("/api/server-info")
-async def get_server_info():
+async def get_server_info() -> Dict[str, Any]:
     """前端可调取展示版本号与 changelog；客户端兼容性追踪也可读这里。
     admin 服务器管理面板额外用 started_at / native_skills / last_reload_trigger
     渲染状态卡。"""
@@ -2850,7 +2653,7 @@ app.add_middleware(
 # 任何请求若带 X-Client-Platform + X-Client-Version 头、且低于
 # backend/min_supported_versions.json 中该 platform 的阈值，直接返回 426。
 # 客户端在网络层拦截 426 → 弹强制升级遮罩，避免旧端继续打老 schema。
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 from common.client_compat import is_client_version_supported, get_min_supported_versions
 
@@ -2865,7 +2668,8 @@ _CLIENT_COMPAT_BYPASS_PREFIXES = (
 
 
 class _ClientVersionGate(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
+    @override
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         path = request.url.path or ""
         # 临时埋点（用完即删，勿 commit）：对 GET /api/conversations/{cid}（不含子路径）测
         # 中间件视角的整请求时长，与 handler 内 [GETTIME] TOTAL 对比 → 差值 = 依赖解析(鉴权)+序列化+排队。
@@ -2908,7 +2712,8 @@ app.add_middleware(_ClientVersionGate)
 
 # ── 临时硬计时中间件（GET /conversations/{id} 全程：调度→handler→JSON序列化；用完即删，勿 commit）──
 class _GetConvProbeMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
+    @override
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         import re as _re
         path = request.url.path or ""
         is_target = bool(_re.fullmatch(r"/api/conversations/[A-Za-z0-9_-]{16,}", path))
@@ -2947,7 +2752,7 @@ from routers import user_prefs as _r_user_prefs
 # Admin 抽取（8ecbab2）时 _flatten_conv_meta_for_api 随迁 routers.admin，但会话列表端点仍在用。
 # routers.admin 依赖不存在的 common.config（死模块，从未接线），不可导入；
 # 用同源实现 database.hybrid_store._flatten_conv_meta（admin 那份即其改名复制品）。
-from database.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api
+from database.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 from routers import agentf as _r_agentf
 from routers import models as _r_models
 from routers import flowdoc as _r_flowdoc
@@ -3035,7 +2840,7 @@ app_state.redis_client = redis_client  # share with routers/helpers
 
 # redis_client_user (db=7): 存储用户相关数据（用户信息、访问令牌）
 # 由 user_system 在 startup 时初始化，这里先设为 None
-redis_client_user = None
+redis_client_user: "Optional[SyncRedisLike]" = None
 
 # 注意：register_user_apis(app, register_redis_init=False) 必须在文件末尾调用（见文末）。
 # 其中含 GET /api/user/{user_id}，若先于本文件内更具体的 /api/user/usage-summary、
@@ -3045,8 +2850,8 @@ redis_client_user = None
 init_user_redis(app)
 
 # 在 startup 事件中设置 redis_client_user 和导航工具的 Redis 客户端
-@app.on_event("startup")
-def startup_event():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+def startup_event() -> None:
     global redis_client_user, _chatv2_store
     # 让 redis_client_user 指向 user_system 创建的连接
     redis_client_user = app.state.redis_user
@@ -3058,12 +2863,12 @@ def startup_event():
     import tools.message_normalize as _ts_msgnorm
     import tools.sensitive_review as _ts_sensrev
     _ts_title.get_time_offset = get_time_offset
-    _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job
-    _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream
+    _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
+    _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
     # 安全审核只需要一件事：审核员的 LLM 调用落盘存证。
     # 执行端相关的 6 个符号已随「查工作区根目录」一并搬到 tools.executor_workspace
     # —— 那是执行端域的知识，不该住在安全审核模块里。
-    _ts_sensrev._write_llm_request_log = _write_llm_request_log
+    _ts_sensrev._write_llm_request_log = _write_llm_request_log  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
     import tools.executor_workspace as _ts_wr
     _ts_wr.redis_client_user = redis_client_user
     # 执行端相关依赖已全部搬到 tools.executor_routing，那边直接 import 即可，
@@ -3094,7 +2899,7 @@ def startup_event():
     _set_chatv2_run_store(_chatv2_store)
     # 会话持久化 seam：注入 redis-backed 实现（chat_v2 经 _conversation_store 读写）。
     global _conversation_store
-    _conversation_store = _RedisConversationStore(redis_client_user)
+    _conversation_store = _RedisConversationStore(cast("SyncRedisLike", redis_client_user))
     # staging 的挂起落库用同一 ConversationStore（flops_runner 模块注入，set_run_store 同款模式）
     _set_flops_runner_conversation_store(_conversation_store)
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
@@ -3104,7 +2909,7 @@ def startup_event():
     # §5 常量上收：进程级部署事实一次注入。
     # 单事件 → SSE 字符串的产品序列化器（GAP-1）：FlopsRunner.emit 在边界调它。
     _set_flops_runner_event_serializer(to_sse)
-    _set_flops_runner_sse_serializer(lambda gen: _sse_serialize(gen))  # 旧生成器形态，已不用（待清）
+    _set_flops_runner_sse_serializer(lambda gen: _sse_serialize(gen))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType] —— 旧生成器形态，已不用（待清）
     _set_flops_runner_server_version(SERVER_VERSION)
     _set_flops_runner_session_log_opener(_flops_session_log_open)
     # 内核 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
@@ -3117,7 +2922,7 @@ def startup_event():
     runtime.database = _kernel_database
     # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由内核机制承担
     #（构造 create_run、emit 落段、finish/interrupt 落标），产品不再自己 tee。
-    runtime.run_store = _chatv2_store
+    runtime.run_store = _chatv2_store  # pyright: ignore[reportAttributeAccessIssue] —— 需在 conversation_system/chatv2_state.py 侧对齐 RunStore 协议（参数名 owner_id/session_id、append_chunks/replace_chunk 返回值）
     # 会话活跃标记的产品语义钩子：标记本体由内核单一 owner 维护（start 写 / 终态守卫清），
     # unread 语义与 inbox 广播是产品 wire，挂在变更钩子上。
     runtime.on_session_run_marked = _on_session_run_marked
@@ -3137,8 +2942,8 @@ def startup_event():
         logger.warning("startup: native_skills load failed: %s", _e)
 
 
-@app.on_event("startup")
-async def _startup_event_loop_lag_probe():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_event_loop_lag_probe() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """临时事件循环卡顿探针（用完即删，勿 commit）：每 50ms 醒一次，测实际间隔。
     若间隔显著 > 50ms 说明事件循环被某个同步块钉住（worker 忙、无法服务新请求/SSE）。
     把 >250ms 的卡顿带时间戳打到 logs/gettime_probe.log，便于和慢 GET 时刻对齐。"""
@@ -3160,8 +2965,8 @@ async def _startup_event_loop_lag_probe():
         pass
 
 
-@app.on_event("startup")
-async def _startup_clawhub_hot_cache_scheduler():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_clawhub_hot_cache_scheduler() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """ClawHub 热榜 Playwright 缓存：每日北京时间 01:00 若数据非当日则后台重爬。"""
     r = getattr(app.state, "redis_user", None) or redis_client_user
     if not r:
@@ -3237,9 +3042,9 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
         await chat_stream(
             conversation_id=meta.conversation_id,
             request=body,
-            http_request=None,
+            http_request=None,  # pyright: ignore[reportArgumentType] —— 内部自调用不带 HTTP 传输层事实（见 chat_stream 文档）
             user_id=meta.user_id,
-            x_flops_device_id=None,
+            x_flops_device_id=None,  # pyright: ignore[reportArgumentType] —— 同上
         )
     except HTTPException as he:
         log.warning("chatv2 self-call resume HTTP %s run_id=%s detail=%s", he.status_code, rid, he.detail)
@@ -3317,7 +3122,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
 #      正常长任务会持续吐 token / 工具事件，buffer 一直在长，永远不会被判僵尸。
 # 首次见到只记基线、不下结论，必须观察到「隔了这么久还是没动」才动手。
 _BG_RUN_STALL_SEC = 180.0
-_BG_RUN_PROGRESS: Dict[str, tuple] = {}  # run_id → (buffer_len, 该长度首次出现的时刻)
+_BG_RUN_PROGRESS: Dict[str, Tuple[int, float]] = {}  # run_id → (buffer_len, 该长度首次出现的时刻)
 _BG_RUN_PROGRESS_CAP = 256
 
 
@@ -3587,9 +3392,9 @@ async def _maybe_spawn_background_run_for_task(
         await chat_stream(
             conversation_id=conversation_id,
             request=body,
-            http_request=None,
+            http_request=None,  # pyright: ignore[reportArgumentType] —— 内部自调用不带 HTTP 传输层事实（见 chat_stream 文档）
             user_id=user_id,
-            x_flops_device_id=None,
+            x_flops_device_id=None,  # pyright: ignore[reportArgumentType] —— 内部自调用不带 HTTP 传输层事实（见 chat_stream 文档）
         )
     except HTTPException as he:
         # 409 = 期间已有 run 起来了（穿插会处理）；400 = 缺 key 等。
@@ -3668,12 +3473,12 @@ _SUBAGENT_SPAWNER_KEYSTASH_TTL = 7 * 24 * 3600
 # 供 child 完成回收（_flops_subagent_finalize）时 **peek** 回来、set 进 contextvar、以 internal_key_reuse
 # 唤醒 spawner。**peek 不消费**（与 watch 桥同款）：一个 child 可能多轮完成、且唤醒可能因 spawner 正忙
 # 而 SKIP 后择机重试——key 要留着，subagent_stop / 7 天 TTL 兜底清理。
-def _subagent_spawner_keystash_names(handle: str) -> tuple:
+def _subagent_spawner_keystash_names(handle: str) -> Tuple[str, str]:
     """**per-handle** 键名（精确）：flops=child conv id，CLI=task_id。finish 按同一 handle peek。"""
     return (f"kconv:sa:{handle}", f"kagent:sa:{handle}")
 
 
-def _subagent_spawner_keystash_names_conv(spawner_conversation_id: str) -> tuple:
+def _subagent_spawner_keystash_names_conv(spawner_conversation_id: str) -> Tuple[str, str]:
     """**conv 级** 键名（回退）：按 spawner 对话 id。根治「finish 上报的 task_id ≠ 注册时 handle →
     per-handle peek MISS → 完成卡搁浅」——只要该加密 conv 近期有过带钥 run（spawn 子 agent 那次
     必然带钥），conv 级钥就在，与具体 task_id 无关。一个 conv 的所有子 agent 共用这一把（不随
@@ -3775,16 +3580,16 @@ def _dec_field_ct(ct_b64: str, kconv: bytes) -> Any:
 def _read_spawner_children_map(user_id: str, spawner_id: str, spawner_kconv: bytes) -> Dict[str, str]:
     """解出 spawner meta 里加密的 subagent_children map（{child_id: b64(child_K_conv)}）；无则空。"""
     try:
-        raw = redis_client_user.get(f"conversation:{user_id}:{spawner_id}")
-        meta = json.loads(raw) if raw else {}
+        raw = redis_client_user.get(f"conversation:{user_id}:{spawner_id}")  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        meta: Dict[str, Any] = json.loads(raw) if raw else {}
     except Exception:
         return {}
-    ct = meta.get("subagent_children_ciphertext") if isinstance(meta, dict) else None
+    ct = meta.get("subagent_children_ciphertext") if isinstance(meta, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
     if not ct:
         return {}
     try:
         m = _dec_field_ct(ct, spawner_kconv)
-        return m if isinstance(m, dict) else {}
+        return cast(Dict[str, str], m) if isinstance(m, dict) else {}
     except Exception:
         logging.getLogger(__name__).exception("[flops-subagent] 解 subagent_children map 失败 spawner=%s", spawner_id)
         return {}
@@ -3835,16 +3640,16 @@ def _read_spawner_child_kconv(user_id: str, spawner_id: str, spawner_kconv: byte
 def _read_authorized_conversations_map(user_id: str, requester_id: str, requester_kconv: bytes) -> Dict[str, str]:
     """解出发起方 meta 里加密的 authorized_conversations map（{target_id: b64(target_K_conv)}）；无则空。"""
     try:
-        raw = redis_client_user.get(f"conversation:{user_id}:{requester_id}")
-        meta = json.loads(raw) if raw else {}
+        raw = redis_client_user.get(f"conversation:{user_id}:{requester_id}")  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        meta: Dict[str, Any] = json.loads(raw) if raw else {}
     except Exception:
         return {}
-    ct = meta.get("authorized_conversations_ciphertext") if isinstance(meta, dict) else None
+    ct = meta.get("authorized_conversations_ciphertext") if isinstance(meta, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
     if not ct:
         return {}
     try:
         m = _dec_field_ct(ct, requester_kconv)
-        return m if isinstance(m, dict) else {}
+        return cast(Dict[str, str], m) if isinstance(m, dict) else {}
     except Exception:
         logging.getLogger(__name__).exception("[conv-access] 解 authorized_conversations map 失败 requester=%s", requester_id)
         return {}
@@ -3905,7 +3710,7 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     S9 修正版：判据是「child 有父镜像指针 `k_conv_parent`」，**与 child 是否已 direct（客户端已 mint
     自己的 k_conv_blob）正交**——父 agent 永久经父 map 读 child，即使 child 已成普通 direct 加密对话。
     """
-    if not isinstance(child_meta, dict):
+    if not isinstance(child_meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         return None
     parent = str(child_meta.get("k_conv_parent") or "").strip()
     if not parent:
@@ -3933,7 +3738,7 @@ def _build_subagent_user_content(prompt: str, image_urls: Any) -> Any:
     prompt = prompt or ""
     urls: List[str] = []
     if isinstance(image_urls, list):
-        for u in image_urls:
+        for u in cast(List[Any], image_urls):
             if isinstance(u, str):
                 s = u.strip()
                 if s.lower().startswith("https://"):
@@ -4073,7 +3878,7 @@ async def _spawn_flops_subagent(
     # S9：加密 child → 把 child_K_conv 存进 spawner meta 的加密 map（受 spawner K_conv 保护）
     if _child_encrypted:
         if not _store_child_kconv_in_spawner(
-            user_id, spawner_conversation_id, _spawner_kconv, child_cid, _child_kconv
+            user_id, spawner_conversation_id, cast(bytes, _spawner_kconv), child_cid, cast(bytes, _child_kconv)
         ):
             log.warning("[flops-subagent] 存 child_K_conv 到父 meta 失败，child 将无法被客户端解密 child=%s", child_cid)
         # 删父自愈：登记「父 → 未升级加密 child」反向索引（明文 id）。客户端升级 direct 后 SREM。
@@ -4138,7 +3943,7 @@ async def _spawn_flops_subagent(
         log.info("[flops-subagent] spawner 加密，已寄存 K_conv 供完成唤醒 child=%s", child_cid)
 
     # 起 run：不阻塞（create_task）。加密 child → 服务端自持 child_K_conv 包成 wire 驱动。
-    _child_wire = _wrap_kconv_wire(_child_kconv) if _child_encrypted else None
+    _child_wire = _wrap_kconv_wire(cast(bytes, _child_kconv)) if _child_encrypted else None
     # 绑定加密 agent 的 child：驱动其 run 入口还要 k_agent_wire，否则 self-call 400 → 首条消息搁浅
     # （同 subagent_continue 的躺尸根因）。child 与 spawner 绑同一 agent 时，spawner run 的 ambient
     # K_agent 即 child K_agent，就地包 wire（_wrap_kconv_wire 泛型 transport wrap，K_agent 同样适用）。
@@ -4147,7 +3952,7 @@ async def _spawn_flops_subagent(
         _cba = str(bound_agent_id).strip()
         _sba = ""
         try:
-            _sba = str((json.loads(_sp_raw0) if _sp_raw0 else {}).get("bound_agent_id") or "").strip()
+            _sba = str(cast(Dict[str, Any], json.loads(_sp_raw0) if _sp_raw0 else {}).get("bound_agent_id") or "").strip()  # pyright: ignore[reportPossiblyUnboundVariable] —— 上游 try 失败时此处同在 try 内被兜住
         except Exception:
             _sba = ""
         if _cba and _cba == _sba:
@@ -4199,10 +4004,10 @@ async def _flops_subagent_finalize(
         return
     try:
         raw = redis_client_user.get(f"conversation:{user_id}:{child_conversation_id}")
-        cmeta = json.loads(raw) if raw else {}
+        cmeta: Dict[str, Any] = json.loads(raw) if raw else {}
     except Exception:
         cmeta = {}
-    if not isinstance(cmeta, dict):
+    if not isinstance(cmeta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         return
     spawner = str(cmeta.get("subagent_spawner_conversation_id") or "").strip()
     kind = str(cmeta.get("subagent_kind") or "").strip()
@@ -4228,8 +4033,8 @@ async def _flops_subagent_finalize(
         summary = ""
         try:
             conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, child_conversation_id)
-            for m in reversed((conv or {}).get("messages") or []):
-                if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):
+            for m in reversed(cast(List[Dict[str, Any]], (conv or {}).get("messages") or [])):
+                if isinstance(m, dict) and m.get("role") == "assistant" and not m.get("isMeta"):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：历史消息未必是 dict
                     summary = _extract_text_from_message_content(m.get("content") or "")
                     if summary:
                         break
@@ -4309,14 +4114,14 @@ async def _wake_spawner_for_subagent(
     agent_encrypted = False
     try:
         _sp_raw = redis_client_user.get(f"conversation:{user_id}:{spawner_conversation_id}")
-        _sp_meta = json.loads(_sp_raw) if _sp_raw else {}
+        _sp_meta: Dict[str, Any] = json.loads(_sp_raw) if _sp_raw else {}
         spawner_encrypted = bool(_sp_meta.get("encrypted"))
         # 非加密 conv 也可能绑定**加密 agent**：那样自调用 unwrap 仍要 k_agent_wire，缺则 400
         # 「encrypted target requires k_agent_wire」→ run 不起（正是采集中控 94c595 反复栽的根因）。
         _bound_aid = str(_sp_meta.get("bound_agent_id") or "").strip()
         if _bound_aid:
             try:
-                from agentf_system.storage import _agent_record_key
+                from agentf_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
                 _araw = redis_client_user.get(_agent_record_key(user_id, _bound_aid))
                 if _araw:
                     agent_encrypted = bool(json.loads(_araw).get("encrypted"))
@@ -4482,7 +4287,6 @@ from conversation_system.interrupt_helpers import (
     get_pending_user_interaction as _get_pending_user_interaction,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
-    conv_title_plain_cache_key as _conv_title_plain_cache_key,
 )
 
 
@@ -4509,13 +4313,13 @@ def _get_live_pending_user_interaction(
     try:
         if kind == "sensitive_review":
             rid = str(marker.get("review_id") or "").strip()
-            raw = redis_client_user.get(
+            raw = redis_client_user.get(  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
                 _get_sensitive_review_key(user_id, conversation_id, rid)
             ) if rid else None
-            rec = json.loads(raw) if raw else None
+            rec: Optional[Dict[str, Any]] = json.loads(raw) if raw else None
             still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
         elif kind == "ask_user_question":
-            raw = redis_client_user.get(
+            raw = redis_client_user.get(  # pyright: ignore[reportOptionalMemberAccess] —— 同上
                 _get_ask_user_question_key(user_id, conversation_id)
             )
             rec = json.loads(raw) if raw else None
@@ -4525,13 +4329,13 @@ def _get_live_pending_user_interaction(
             # 底层 conv_access_req 记录 status=="pending" 才算 live。已 approved/rejected → 决策已定，
             # 挂起标记本应被续起 run 清掉；若泄漏留存即僵尸，自愈清除（正是 subagent_done 唤醒被挡死的根因）。
             _arid = str(marker.get("access_request_id") or "").strip()
-            raw = redis_client_user.get(_conv_access_req_key(user_id, _arid)) if _arid else None
+            raw = redis_client_user.get(_conv_access_req_key(user_id, _arid)) if _arid else None  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             rec = json.loads(raw) if raw else None
             still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
         elif kind == "titles_authorization":
             # 批量标题解密（list_conversations / subagent_find_sessions scope=all）：同上，看 conv_titles_req。
             _trid = str(marker.get("titles_request_id") or "").strip()
-            raw = redis_client_user.get(_conv_titles_req_key(user_id, _trid)) if _trid else None
+            raw = redis_client_user.get(_conv_titles_req_key(user_id, _trid)) if _trid else None  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             rec = json.loads(raw) if raw else None
             still_pending = isinstance(rec, dict) and rec.get("status") == "pending"
         else:
@@ -4558,7 +4362,7 @@ def _get_live_pending_user_interaction(
             live = read_message_count_only(
                 redis_client_user, f"conversation:{user_id}:{conversation_id}"
             )
-            if isinstance(live, int) and live > baseline:
+            if isinstance(live, int) and live > baseline:  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
                 _bg_trigger_log.info(
                     "PUI 挂起后又有新消息(live=%d > baseline=%d)，视同放弃待确认，自愈清标记 conv=%s",
                     live, baseline, conversation_id,
@@ -4596,7 +4400,9 @@ if _rn_events is not None:
     try:
         # **惰性求值**：_bg_task_key_blobs 定义在本文件更靠后的位置（模块自上而下执行，
         # 此刻它还不存在）。lambda 体在真正调用时才查名字，那时模块已加载完毕。
-        _rn_events.set_key_blob_provider(lambda u, c: _bg_task_key_blobs(u, c))
+        def _key_blob_provider(u: str, c: str) -> Tuple[Optional[str], Optional[str]]:
+            return _bg_task_key_blobs(u, c)
+        _rn_events.set_key_blob_provider(_key_blob_provider)
     except Exception as _e:  # noqa: BLE001
         logging.getLogger(__name__).warning("resource-node 接线失败[key_blob_provider]（加密对话重连后不会被唤醒）: %s", _e)
 
@@ -4662,9 +4468,9 @@ async def _spawn_user_interaction_resume_run(
         await chat_stream(
             conversation_id=conversation_id,
             request=body,
-            http_request=None,
+            http_request=None,  # pyright: ignore[reportArgumentType] —— 内部自调用不带 HTTP 传输层事实（见 chat_stream 文档）
             user_id=user_id,
-            x_flops_device_id=None,
+            x_flops_device_id=None,  # pyright: ignore[reportArgumentType] —— 内部自调用不带 HTTP 传输层事实（见 chat_stream 文档）
         )
     except HTTPException as he:
         log.info(
@@ -4691,8 +4497,8 @@ async def _spawn_user_interaction_resume_run(
             log.exception("resume-run pending task_event 兜底 spawn 失败 conv=%s", conversation_id)
 
 
-@app.on_event("startup")
-async def _startup_chatv2_install_sigterm_early_event():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_chatv2_install_sigterm_early_event() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """SIGTERM 早期信号：包装当前已注册的 SIGTERM signal handler（无论 uvicorn 用 add_signal_handler
     还是 signal.signal 装），先 set _chatv2_shutdown_event 让所有 in-flight subscribe_stream 立刻
     yield 一条 v2_reload_pending（在 ASGI tasks 被 cancel 之前把信号送出去），再调原 handler 让 uvicorn
@@ -4718,7 +4524,7 @@ async def _startup_chatv2_install_sigterm_early_event():
         log.warning("chatv2 SIGTERM wrapper: getsignal failed: %s", e)
         return
 
-    def _wrapped_handler(signum, frame):
+    def _wrapped_handler(signum: int, frame: Optional[FrameType]) -> None:
         try:
             if _chatv2_shutdown_event is not None and not _chatv2_shutdown_event.is_set():
                 _chatv2_shutdown_event.set()
@@ -4746,8 +4552,8 @@ async def _startup_chatv2_install_sigterm_early_event():
         log.warning("chatv2 SIGTERM wrapper: signal.signal failed: %s", e)
 
 
-@app.on_event("startup")
-async def _startup_chatv2_recovery_sweep():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """启动时恢复上一进程被打断的 run。编排在内核 ``Runtime.recover``（枚举 /
     孤儿清理 / mark_resuming 断路器 / 后台调度）；此处只提供两个部署钩子：
     以 endpoint 自调用方式重新起跑（_chatv2_self_call_resume，含 keystash 取钥），
@@ -4760,12 +4566,11 @@ async def _startup_chatv2_recovery_sweep():
     """
     if _chatv2_store is None or redis_client_user is None:
         return
-    await runtime.recover(
-        _chatv2_self_call_resume,
-        on_gave_up=lambda meta: runtime.clear_session_active_run(
+    def _on_gave_up(meta: ChatV2RunMeta) -> None:
+        runtime.clear_session_active_run(
             meta.conversation_id, owner_id=meta.user_id, run_id=meta.run_id
-        ),
-    )
+        )
+    await runtime.recover(_chatv2_self_call_resume, on_gave_up=_on_gave_up)
 
 
 # （pending_user_interaction 僵尸标记的全局 janitor 已退役：标记收进内核后，
@@ -4773,8 +4578,8 @@ async def _startup_chatv2_recovery_sweep():
 #   （_get_live_pending_user_interaction）已覆盖「再无触发点」的会话；旧独立 key
 #   残留由其 TTL 自然消亡。）
 
-@app.on_event("startup")
-async def _startup_executor_death_sweeper():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_executor_death_sweeper() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """执行端掉线对账守护：周期性拉出宽限已到期（executor_pending_death ZSET）仍未重连的执行端，
     把其名下僵尸后台任务从各会话运行集里剔除，让 tab ⏳ / pill 熄灯。
 
@@ -4822,8 +4627,8 @@ async def _startup_executor_death_sweeper():
     asyncio.create_task(_loop())
 
 
-@app.on_event("startup")
-async def _startup_remote_mic_death_sweeper():
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_remote_mic_death_sweeper() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """跨设备语音输入掉线对账守护：手机录音页每 ~5s POST /ping 刷 hb_ts；从任务中心把 app 强杀时
     进程即死、卸载 effect 来不及跑、bye 发不出去，accepted 邀请会挂死 → 电脑端 mic chip 一直亮着。
     周期性扫描这些心跳超时（hb 标记 + hb_ts 超 _HEARTBEAT_STALE_MS）的 accepted 邀请，标记
@@ -4857,8 +4662,8 @@ async def _startup_remote_mic_death_sweeper():
     asyncio.create_task(_loop())
 
 
-@app.on_event("shutdown")
-async def _shutdown_chatv2_mark_interrupted():
+@app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _shutdown_chatv2_mark_interrupted() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
     """SIGTERM/lifespan 关闭：
 
     1) **强制让所有进程内 SSE subscribe_stream 立即退出** —— 给每个 active run 的 subscribers 推 None。
@@ -4890,16 +4695,18 @@ async def _shutdown_chatv2_mark_interrupted():
 
 # -------------------- 文件上传接口 --------------------
 # 有界读入 + 线程池 COS，避免阻塞事件循环；并发由 Semaphore 限制（见 docs/SERVER-CONCURRENCY.md）。
+_FILE_TO_URL_MAX_BYTES: int
 try:
-    from config import FILE_TO_URL_MAX_BYTES as _FILE_TO_URL_MAX_BYTES  # type: ignore
-    _FILE_TO_URL_MAX_BYTES = max(1024, int(_FILE_TO_URL_MAX_BYTES))
+    from config import FILE_TO_URL_MAX_BYTES as _FILE_TO_URL_MAX_BYTES  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+    _FILE_TO_URL_MAX_BYTES = max(1024, int(_FILE_TO_URL_MAX_BYTES))  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 except Exception:
-    _FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB，与 config / nginx 部署约定一致
+    _FILE_TO_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB，与 config / nginx 部署约定一致  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
+_FILE_TO_URL_MAX_CONCURRENT: int
 try:
     from config import FILE_TO_URL_MAX_CONCURRENT as _FILE_TO_URL_MAX_CONCURRENT  # type: ignore
-    _FILE_TO_URL_MAX_CONCURRENT = max(1, int(_FILE_TO_URL_MAX_CONCURRENT))
+    _FILE_TO_URL_MAX_CONCURRENT = max(1, int(_FILE_TO_URL_MAX_CONCURRENT))  # pyright: ignore[reportConstantRedefinition, reportUnknownArgumentType] —— 模块加载期一次性初始化
 except Exception:
-    _FILE_TO_URL_MAX_CONCURRENT = 8
+    _FILE_TO_URL_MAX_CONCURRENT = 8  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
 
 # COS key 命名策略（聊天附件业务专用）；与 multipart 流式解析、Redis 进度等基础设施
@@ -4974,7 +4781,7 @@ def _f2u_compute_chat_object_key(
 # object_key_strategy（_chat_object_key_strategy，定义在 register_upload_routes
 # 调用处附近）使用。
 
-def _flow_upload_resolve_bearer_user_id_strict(request) -> str:
+def _flow_upload_resolve_bearer_user_id_strict(request: Request) -> str:
     """auth_resolver 的强制态：无 / 无效 token 抛 HTTPException。
 
     实现等价于原 server.py 中的 _f2u_resolve_bearer_user_id；本地 redis_client_user
@@ -4987,13 +4794,13 @@ def _flow_upload_resolve_bearer_user_id_strict(request) -> str:
     r_user = redis_client_user if redis_client_user else getattr(request.app.state, "redis_user", None)
     if not r_user:
         raise HTTPException(status_code=503, detail="Redis unavailable")
-    uid = get_user_id_from_token(token, r_user)
+    uid = get_user_id_from_token(token, cast(Redis, r_user))  # user_system 按 redis.Redis 标注；运行时即 user_system 建的同一连接
     if not uid:
         raise HTTPException(status_code=403, detail="Invalid access token")
     return str(uid)
 
 
-def _flow_upload_resolve_bearer_user_id_optional(request) -> Optional[str]:
+def _flow_upload_resolve_bearer_user_id_optional(request: Request) -> Optional[str]:
     """auth_resolver 的软态：无 token / 任何异常都返回 None。
 
     仅在「无 progress_id」的兼容上传分支由 flow_upload.http 调用，决定是否能拿到
@@ -5005,7 +4812,7 @@ def _flow_upload_resolve_bearer_user_id_optional(request) -> Optional[str]:
         return None
 
 
-def _chat_object_key_strategy(view) -> Tuple[str, str]:
+def _chat_object_key_strategy(view: "ObjectKeyContext") -> Tuple[str, str]:
     """聊天附件 COS key 策略（业务私货，不属于 flow_upload）。
 
     复用历史的 _f2u_compute_chat_object_key：CHAT_FILES/<user>/<8hex>_<YYMMDDHHmm>_<原文件名>。
@@ -5050,7 +4857,7 @@ COCODER_PREVIEW_COS_BUCKET = "flops-cocoder-preview-1302933783"
 COCODER_PREVIEW_COS_PREFIX = "COCODER_PREVIEW"
 
 
-def _cocoder_preview_object_key_strategy(view) -> Tuple[str, str]:
+def _cocoder_preview_object_key_strategy(view: "ObjectKeyContext") -> Tuple[str, str]:
     """Cocoder 预览 COS key 策略：COCODER_PREVIEW/<user>/[<folder>/]<8hex>_<YYMMDDHHmm>_<原文件名>。
 
     形状刻意与聊天附件同构（同一套防同名覆盖的 8hex + 分钟戳），只换顶层前缀——
@@ -5104,22 +4911,25 @@ from tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
 
 register_flowdrive_proxy_routes(app, get_current_user_id)
 
+# flow_upload 子模块未标注类型；发版路由按 Callable[..., str] 收，这里给一个带类型的同一对象引用
+_file_to_url_fn = cast(Callable[..., str], file_to_url)
+
 # 桌面端自动更新：路由与逻辑在 releasing_system.desktop 模块
 from releasing_system.desktop import register_desktop_update_routes
-register_desktop_update_routes(app, get_current_user_id, file_to_url)
+register_desktop_update_routes(app, get_current_user_id, _file_to_url_fn)
 
 # Android 应用自动更新：独立集合与 API，见 releasing_system.android 模块
 from releasing_system.android import register_android_update_routes
-register_android_update_routes(app, get_current_user_id, file_to_url)
+register_android_update_routes(app, get_current_user_id, _file_to_url_fn)
 
 from releasing_system.cli import register_cli_release_routes
-register_cli_release_routes(app, get_current_user_id, file_to_url)
+register_cli_release_routes(app, get_current_user_id, _file_to_url_fn)
 
 from releasing_system.resource_node_app import register_resource_node_release_routes
-register_resource_node_release_routes(app, get_current_user_id, file_to_url)
+register_resource_node_release_routes(app, get_current_user_id, _file_to_url_fn)
 
 from releasing_system.resource_node_cli import register_resource_node_cli_release_routes
-register_resource_node_cli_release_routes(app, get_current_user_id, file_to_url)
+register_resource_node_cli_release_routes(app, get_current_user_id, _file_to_url_fn)
 
 from releasing_system.catalog import register_release_catalog_routes
 
@@ -5131,13 +4941,12 @@ from releasing_system.about import register_about_components_routes
 register_about_components_routes(app)
 
 # APNs 推送（iOS）：登记 device token + 调试下发 + 业务侧 push_event
-from common.push_apns import register_push_apns_routes, push_event as _apns_push_event
+from common.push_apns import register_push_apns_routes
 
-register_push_apns_routes(app, get_current_user_id)
+register_push_apns_routes(app, get_current_user_id)  # pyright: ignore[reportArgumentType] —— 仅作 Depends 注入用，同步依赖即可；需在 common/push_apns.py 侧放宽为 Callable[..., Any]
 
 
 # 已迁 common.push_apns.spawn_push / conversation_system.flops_runner._short_tool_label；保留旧名。
-from common.push_apns import spawn_push as _spawn_apns_push
 
 
 @app.get("/api/executor/compatibility")
@@ -5210,7 +5019,7 @@ def _tool_test_setup_kagent_from_header(http_request: Request):
         raise HTTPException(status_code=400, detail=f"X-Flops-K-Agent-Wire decrypt failed: {e}")
 
 
-def _tool_test_clear_kagent(token) -> None:
+def _tool_test_clear_kagent(token: Any) -> None:
     if token is None:
         return
     try:
@@ -5222,10 +5031,10 @@ def _tool_test_clear_kagent(token) -> None:
 
 @app.post("/api/tools/test")
 async def test_tool(
-    body: dict,
+    body: Dict[str, Any],
     http_request: Request,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """
     执行单个工具调用（仅用于 Web 工具测试页）。
     body: { "domain_path": "/tools/web_search", "tool_name": "search_engine",
@@ -5241,7 +5050,7 @@ async def test_tool(
             body["arguments"]["summarize"] = True
     elif tool_name in ("fetch_pages_plain_text", "read_page_raw"):
         tool_name = "fetch_url_rendered"
-    arguments = body.get("arguments")
+    arguments = cast(Optional[Dict[str, Any]], body.get("arguments"))
     if not isinstance(arguments, dict):
         arguments = {}
     # 把 body.bound_agent_id 透传给 execute_tool 的 memory_recall 分支
@@ -5283,15 +5092,15 @@ async def test_tool(
         if not redis_client_user or not redis_client_user.exists(executor_key):
             raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
         try:
-            executor_data = json.loads(redis_client_user.get(executor_key))
+            executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
         except Exception:
             executor_data = {}
         executor_state = _executor_online_state(executor_data)
         if not executor_state.get("online"):
             raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
         required_caps = _subagent_required_caps(tool_name, arguments)
-        executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-        if not isinstance(executor_caps, list):
+        executor_caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+        if not isinstance(executor_caps, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 list
             executor_caps = []
         missing = [c for c in required_caps if c not in executor_caps]
         if missing:
@@ -5307,7 +5116,7 @@ async def test_tool(
                     status_code=502,
                     detail=_skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
                 )
-            inner_args = prep.get("inner_arguments")
+            inner_args = cast(Optional[Dict[str, Any]], prep.get("inner_arguments"))
             if not isinstance(inner_args, dict):
                 raise HTTPException(status_code=500, detail="Internal error: missing inner_arguments for skill install")
             timeout_seconds = _tool_wait_timeout_seconds("_flops_install_skill_extract", inner_args)
@@ -5358,7 +5167,7 @@ async def test_tool(
                 _raise_skill_install_executor_http(ex_err)
         if not result.get("success", True) and "error" in result:
             return {"success": False, "error": result["error"]}
-        return result if isinstance(result, dict) else {"success": True}
+        return result if isinstance(result, dict) else {"success": True}  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
 
     if tool_name == "list_workspace_skills_on_executor":
         if domain_path != "/tools/skills":
@@ -5533,14 +5342,14 @@ def _cocoder_require_online_executor(user_id: str, requested_executor_id: str, t
     if not redis_client_user or not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
     try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
+        executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
     if not _executor_online_state(executor_data).get("online"):
         raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
     required_caps = _subagent_required_caps(tool_name, {})
-    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-    if not isinstance(executor_caps, list):
+    executor_caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+    if not isinstance(executor_caps, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 list
         executor_caps = []
     missing = [c for c in required_caps if c not in executor_caps]
     if missing:
@@ -5613,20 +5422,20 @@ async def _cocoder_run_local_tool(
     except Exception as e:  # noqa: BLE001
         logger.exception("cocoder %s failed", tool_name)
         return {"ok": False, "error": str(e)}
-    if not isinstance(result, dict):
+    if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         return {"ok": False, "error": "invalid executor result"}
     if result.get("success") is False or result.get("ok") is False:
         return {"ok": False, "error": str(result.get("error") or f"{tool_name} failed")}
-    out = {k: v for k, v in result.items() if k not in ("ok", "success")}
+    out: Dict[str, Any] = {k: v for k, v in result.items() if k not in ("ok", "success")}
     out["ok"] = True
     return out
 
 
 @app.post("/api/cocoder/list_dirs")
 async def cocoder_list_dirs(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """
     批量列举执行端上的多个目录（Cocoder 文件树嵌套展开专用）。
     body: { "device_id": str, "paths": [str, ...] }
@@ -5640,8 +5449,8 @@ async def cocoder_list_dirs(
         raise HTTPException(status_code=400, detail="paths must be a list")
     # 去重保序：同一目录只列一次；空串丢弃。
     paths: List[str] = []
-    _seen_paths: set = set()
-    for p in raw_paths:
+    _seen_paths: Set[str] = set()
+    for p in cast(List[Any], raw_paths):
         s = str(p or "")
         if s in _seen_paths:
             continue
@@ -5675,7 +5484,7 @@ async def cocoder_list_dirs(
 
 @app.post("/api/cobrowser/exec")
 async def cobrowser_exec(
-    body: dict,
+    body: Dict[str, Any],
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
@@ -5690,7 +5499,7 @@ async def cobrowser_exec(
     requested_executor_id = str(body.get("device_id") or "").strip()
     conversation_id = str(body.get("conversation_id") or "").strip()
     command = str(body.get("command") or "").strip()
-    args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    args: Dict[str, Any] = cast(Dict[str, Any], body.get("args")) if isinstance(body.get("args"), dict) else {}
     if not requested_executor_id:
         raise HTTPException(status_code=400, detail="device_id is required")
     if not command:
@@ -5712,7 +5521,7 @@ async def cobrowser_exec(
     except Exception as e:  # noqa: BLE001
         logger.exception("cobrowser relay %s failed", command)
         return {"ok": False, "error": str(e)}
-    if not isinstance(result, dict):
+    if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         return {"ok": False, "error": "invalid executor result"}
     if result.get("success") is False:
         return {"ok": False, "error": str(result.get("error") or "relay failed")}
@@ -5724,7 +5533,7 @@ async def cobrowser_exec(
 
 @app.post("/api/cobrowser/windows/sync")
 async def cobrowser_windows_sync(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """执行端上报窗口注册表变更（窗口增删 / 导航 / 共享变化），落 Redis 供跨设备与重启后读取。
@@ -5744,8 +5553,8 @@ async def cobrowser_windows_sync(
         raise HTTPException(status_code=400, detail="executor_id is required")
     upsert = (body or {}).get("upsert")
     removed = (body or {}).get("removed")
-    upsert = upsert if isinstance(upsert, list) else []
-    removed = [str(x or "").strip() for x in (removed if isinstance(removed, list) else [])]
+    upsert = cast(List[Any], upsert) if isinstance(upsert, list) else []
+    removed = [str(x or "").strip() for x in (cast(List[Any], removed) if isinstance(removed, list) else [])]
     removed = [x for x in removed if x]
 
     if bool((body or {}).get("full_reconcile")):
@@ -5769,7 +5578,7 @@ async def cobrowser_windows_sync(
 
 @app.post("/api/cobrowser/windows/reorder")
 async def cobrowser_windows_reorder(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """UI 拖拽调整标签顺序：给该对话的窗口记录打 sort_key。
@@ -5788,7 +5597,7 @@ async def cobrowser_windows_reorder(
     if not isinstance(order, list):
         raise HTTPException(status_code=400, detail="order must be a list of window_id")
     n = await asyncio.to_thread(
-        cobrowser_store.reorder_windows, redis_client_user, user_id, cid, [str(x or "") for x in order]
+        cobrowser_store.reorder_windows, redis_client_user, user_id, cid, [str(x or "") for x in cast(List[Any], order)]
     )
     return {"ok": True, "updated": n}
 
@@ -5844,7 +5653,7 @@ def _cobrowser_push_tab_new(
 
 @app.post("/api/cobrowser/windows/open")
 async def cobrowser_windows_open(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """UI 开一个新标签（meta 先行）。
@@ -5877,7 +5686,7 @@ async def cobrowser_windows_open(
 
 @app.post("/api/cobrowser/windows/close")
 async def cobrowser_windows_close(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """UI 关一个标签（meta 先行）。
@@ -5972,7 +5781,7 @@ _cocoder_search_inflight: Dict[Tuple[str, str, str], str] = {}
 
 @app.post("/api/cocoder/search_files")
 async def cocoder_search_files(
-    body: dict,
+    body: Dict[str, Any],
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
@@ -6016,7 +5825,7 @@ async def cocoder_search_files(
     for k in ("include_patterns", "exclude_patterns", "exclude_dirs"):
         v = body.get(k)
         if isinstance(v, list):
-            arguments[k] = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+            arguments[k] = [str(x).strip() for x in cast(List[Any], v) if isinstance(x, str) and x.strip()]
 
     search_key = (user_id, active_device_id, path)
     task_id = uuid.uuid4().hex
@@ -6040,7 +5849,7 @@ async def cocoder_search_files(
 
 @app.post("/api/cocoder/read_file")
 async def cocoder_read_file(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6071,9 +5880,9 @@ async def cocoder_read_file(
 
 @app.post("/api/cocoder/read_files")
 async def cocoder_read_files(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """
     批量读执行端上的多个文件（Cocoder Git 面板批量读回命令输出专用）。
     body: { "device_id": str, "paths": [str, ...], "max_bytes"?: 200000 }
@@ -6086,7 +5895,7 @@ async def cocoder_read_files(
     raw_paths = body.get("paths")
     if not isinstance(raw_paths, list):
         raise HTTPException(status_code=400, detail="paths must be a list")
-    paths: List[str] = [str(p or "") for p in raw_paths]
+    paths: List[str] = [str(p or "") for p in cast(List[Any], raw_paths)]
     if not requested_executor_id:
         raise HTTPException(status_code=400, detail="device_id is required")
     if not paths:
@@ -6130,7 +5939,7 @@ async def cocoder_read_files(
 
 @app.post("/api/cocoder/write_file")
 async def cocoder_write_file(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6155,7 +5964,7 @@ async def cocoder_write_file(
 
 @app.post("/api/cocoder/stat_file")
 async def cocoder_stat_file(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6178,7 +5987,7 @@ async def cocoder_stat_file(
 
 @app.post("/api/cocoder/disk_scan_start")
 async def cocoder_disk_scan_start(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6191,7 +6000,7 @@ async def cocoder_disk_scan_start(
     path = str(body.get("path") or "").strip()
     if not path:
         raise HTTPException(status_code=400, detail="path is required")
-    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    options: Dict[str, Any] = cast(Dict[str, Any], body.get("options")) if isinstance(body.get("options"), dict) else {}
     active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_disk_scan_start")
     return await _cocoder_run_local_tool(
         user_id,
@@ -6203,7 +6012,7 @@ async def cocoder_disk_scan_start(
 
 @app.post("/api/cocoder/disk_scan_snapshot")
 async def cocoder_disk_scan_snapshot(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6237,7 +6046,7 @@ async def cocoder_disk_scan_snapshot(
 
 @app.post("/api/cocoder/disk_scan_stop")
 async def cocoder_disk_scan_stop(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6259,7 +6068,7 @@ async def cocoder_disk_scan_stop(
 
 @app.post("/api/cocoder/preview_url")
 async def cocoder_preview_url(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """把执行端上的一个非文本文件推到预览 COS 桶，返回可直接 <img>/<video> 用的 HTTPS URL。
@@ -6342,18 +6151,18 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
     except json.JSONDecodeError:
         return {"ok": False, "error": "ffprobe 输出不是合法 JSON"}
 
-    streams = [s for s in (data.get("streams") or []) if isinstance(s, dict)]
+    streams: List[Dict[str, Any]] = [cast(Dict[str, Any], s) for s in cast(List[Any], data.get("streams") or []) if isinstance(s, dict)]
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    fmt: Dict[str, Any] = cast(Dict[str, Any], data.get("format")) if isinstance(data.get("format"), dict) else {}
 
-    def _num(v):
+    def _num(v: Any) -> Optional[float]:
         try:
             return float(v)
         except (TypeError, ValueError):
             return None
 
-    def _fps(raw):
+    def _fps(raw: Any) -> Optional[float]:
         """'30/1' → 30.0；'0/0'（静态图/未知）→ None。"""
         if not raw or not isinstance(raw, str) or "/" not in raw:
             return None
@@ -6373,7 +6182,7 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
     nb_frames = None
     if video:
         try:
-            nb_frames = int(video.get("nb_frames"))
+            nb_frames = int(cast(Any, video.get("nb_frames")))  # None → TypeError 由下方 except 兜住（保持原语义）
         except (TypeError, ValueError):
             nb_frames = None
     duration = _num(fmt.get("duration"))
@@ -6442,7 +6251,7 @@ def _cocoder_run_ffprobe(url: str) -> Dict[str, Any]:
 
 @app.post("/api/cocoder/media_info")
 async def cocoder_media_info(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """对已上传到预览桶的媒体文件跑 ffprobe，返回编码 / 帧率 / 像素格式等深层元数据。
@@ -6470,7 +6279,7 @@ async def cocoder_media_info(
 
 @app.post("/api/cocoder/exec_command")
 async def cocoder_exec_command(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -6493,9 +6302,9 @@ async def cocoder_exec_command(
 
 @app.post("/api/cocoder/terminals")
 async def cocoder_terminals(
-    body: dict,
+    body: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """本对话里 **agent 自己开的、此刻还活着的**交互式终端。
 
     给「打开 Cocoder 工作区时补同步」用：终端 tab 的可见性今天来自布局桶，而布局桶是**创建
@@ -6555,10 +6364,10 @@ async def cocoder_terminals(
 
 @app.post("/api/tools/test/stream")
 async def test_tool_stream(
-    body: dict,
+    body: Dict[str, Any],
     http_request: Request,
     user_id: str = Depends(get_current_user_id),
-):
+) -> StreamingResponse:
     """
     执行单个工具调用并流式返回 SSE（与聊天界面同一套 tool_result_chunk / tool_result 协议）。
     body 同 /api/tools/test。与聊天一致：先发 tool_result_chunk（可含 patches），再 tool_result。
@@ -6571,9 +6380,9 @@ async def test_tool_stream(
             body["arguments"]["summarize"] = True
     elif tool_name in ("fetch_pages_plain_text", "read_page_raw"):
         tool_name = "fetch_url_rendered"
-    arguments = body.get("arguments")
-    if not isinstance(arguments, dict):
-        arguments = {}
+    _arguments_raw = body.get("arguments")
+    # 声明为 Dict：下方 event_stream 闭包要读它，isinstance 收窄不进闭包
+    arguments: Dict[str, Any] = cast(Dict[str, Any], _arguments_raw) if isinstance(_arguments_raw, dict) else {}
     # 把 body.bound_agent_id 透传给 execute_tool 的 memory_recall 分支
     _test_aid = (body.get("bound_agent_id") or "").strip()
     if _test_aid:
@@ -6593,7 +6402,7 @@ async def test_tool_stream(
 
     INDEX = 0
     # 模拟 LLM 流式输出：将 arguments JSON 分块发送，与真实日志中 args_chunk 类似
-    _args_str = json.dumps(arguments, ensure_ascii=False) if isinstance(arguments, dict) else str(arguments or "{}")
+    _args_str = json.dumps(arguments, ensure_ascii=False) if isinstance(arguments, dict) else str(arguments or "{}")  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
     _chunk_delay = 0.04  # 秒，每块间隔
 
     async def _emit_tool_call_streaming():
@@ -6630,7 +6439,7 @@ async def test_tool_stream(
                 resolved = _resolve_executor_id(user_id, requested_executor_id)
                 if not resolved.get("ok"):
                     if resolved.get("reason") == "ambiguous":
-                        payload = {
+                        payload: Dict[str, Any] = {
                             "type": "tool_result",
                             "index": INDEX,
                             "tool_name": tool_name,
@@ -6661,12 +6470,12 @@ async def test_tool_stream(
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {_executor_offline_display(user_id, active_device_id)} is offline'}}, ensure_ascii=False)}\n\n"
                     return
                 try:
-                    executor_data = json.loads(redis_client_user.get(executor_key))
+                    executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
                 except Exception:
                     executor_data = {}
                 required_caps = _subagent_required_caps(tool_name, arguments)
-                executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-                if not isinstance(executor_caps, list):
+                executor_caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+                if not isinstance(executor_caps, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 list
                     executor_caps = []
                 missing = [c for c in required_caps if c not in executor_caps]
                 if missing:
@@ -6682,7 +6491,7 @@ async def test_tool_stream(
                         _pe = _skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed")
                         yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': _pe}}, ensure_ascii=False)}\n\n"
                         return
-                    inner_args = prep.get("inner_arguments")
+                    inner_args = cast(Optional[Dict[str, Any]], prep.get("inner_arguments"))
                     if not isinstance(inner_args, dict):
                         yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Internal error: missing inner_arguments for skill install'}}, ensure_ascii=False)}\n\n"
                         return
@@ -6705,9 +6514,9 @@ async def test_tool_stream(
                     run_tool_name = tool_name
                     run_arguments = arguments
                     timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
-                result_queue: asyncio.Queue = asyncio.Queue()
+                result_queue: asyncio.Queue[Tuple[str, Any]] = asyncio.Queue()
 
-                def _test_stream_sink(delta: dict) -> None:
+                def _test_stream_sink(delta: Dict[str, Any]) -> None:
                     result_queue.put_nowait(("chunk", delta))
 
                 async def _run_local_via_ws() -> None:
@@ -6723,7 +6532,7 @@ async def test_tool_stream(
                     )
                     result_queue.put_nowait(("done", r))
 
-                run_task = asyncio.create_task(_run_local_via_ws())
+                _run_task = asyncio.create_task(_run_local_via_ws())  # 持引用防 GC；结果经 result_queue 回收
                 yield f"data: {json.dumps({'type': 'tool_result_chunk', 'index': INDEX, 'set': {}}, ensure_ascii=False)}\n\n"
                 await asyncio.sleep(0)
                 while True:
@@ -6755,9 +6564,9 @@ async def test_tool_stream(
             tool_domains = [domain_path]
             conversation_id = "tool-test"
 
-            stream_queue = asyncio.Queue()
+            stream_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
-            def _stream_sink(delta: dict) -> None:
+            def _stream_sink(delta: Dict[str, Any]) -> None:
                 stream_queue.put_nowait(delta)
 
             async def _run() -> Any:
@@ -6814,49 +6623,30 @@ from tools import init_tool_registry
 #  the moved helpers' module globals dangling; now explicit imports + late-bound wiring at startup.)
 from tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
-    ASK_USER_QUESTION_WAIT_SECONDS,
-    LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS,
     BROWSER_TOOL_NAMES,
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
     SENSITIVE_REVIEW_TTL_SECONDS,
-    SENSITIVE_REVIEW_WAIT_SECONDS,
     SUBAGENT_SESSION_DEVICE_TTL_SECONDS,
     SUSPENDED_USER_INPUT_TTL_SECONDS,
     SUSPEND_RESUME_USER_INPUT,
 )
 from tools.message_normalize import (
-    _append_conversation_attachment,
-    format_message_metadata,
-    _apply_regenerate_user_message_replace,
-    _build_agent_vision_inject_user_message,
-    _chat_multimodal_max_images,
-    _client_chat_message_nonempty,
-    _continue_agent_strip_trailing_user_interrupt,
-    _expand_ref_markers_in_assistant,
-    _extend_slice_include_following_is_meta_user,
-    _extract_agent_vision_attachment_from_local_read_file_result,
-    _extract_flops_attachments_from_raw_message,
-    _extract_flops_refs_from_request_body,
-    _extract_text_from_message_content,
-    _format_flops_attachment_is_meta_content,
-    _format_flops_refs_is_meta_content,
-    _is_standalone_user_turn,
-    _maybe_enqueue_video_preview,
-    _normalize_client_chat_message,
-    _touch_conversation_mentioned_device,
+    _client_chat_message_nonempty,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _extract_flops_refs_from_request_body,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _is_standalone_user_turn,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     replay_opened_tool_packages_from_messages,
 )
 from tools.sensitive_review import (
-    _get_ask_user_question_key,
-    _get_sensitive_review_key,
-    _scan_sensitive_local_exec_command,
-    _should_skip_local_exec_sensitive_scan,
-    review_sensitive_local_command,
-    wait_sensitive_review_decision,
+    _get_ask_user_question_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _get_sensitive_review_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _scan_sensitive_local_exec_command,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _should_skip_local_exec_sensitive_scan,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
 
 
-def _project_pending_interaction(out: dict, user_id: str, conversation_id: str) -> None:
+def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation_id: str) -> None:
     """把当前挂起态投影进会话读响应（GET 全量 + /meta 共用），供客户端刷新/服务重启后重建可点的
     内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出这些卡。
     四类统一：敏感审核 / ask_user_question / 批量标题授权 / 档 B 对话访问授权。全轻量 redis 读。"""
@@ -6872,8 +6662,8 @@ def _project_pending_interaction(out: dict, user_id: str, conversation_id: str) 
     try:
         if kind == "sensitive_review":
             _rid = str(_mk.get("review_id") or "").strip()
-            _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))
-            _rv = json.loads(_rraw) if _rraw else None
+            _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+            _rv: Optional[Dict[str, Any]] = json.loads(_rraw) if _rraw else None
             if isinstance(_rv, dict) and _rv.get("status") == "pending":
                 out["pending_safety_review"] = {
                     "review_id": _rid,
@@ -6889,8 +6679,8 @@ def _project_pending_interaction(out: dict, user_id: str, conversation_id: str) 
                     },
                 }
         elif kind == "ask_user_question":
-            _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))
-            _av = json.loads(_araw) if _araw else None
+            _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+            _av: Optional[Dict[str, Any]] = json.loads(_araw) if _araw else None
             if isinstance(_av, dict) and _av.get("status") == "pending":
                 _aq = _av.get("questions")
                 if not (isinstance(_aq, list) and _aq):
@@ -6902,22 +6692,22 @@ def _project_pending_interaction(out: dict, user_id: str, conversation_id: str) 
                 }
         elif kind == "titles_authorization":
             _trid = str(_mk.get("titles_request_id") or "").strip()
-            _traw = redis_client_user.get(_conv_titles_req_key(user_id, _trid))
-            _tr = json.loads(_traw) if _traw else None
+            _traw = redis_client_user.get(_conv_titles_req_key(user_id, _trid))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+            _tr: Optional[Dict[str, Any]] = json.loads(_traw) if _traw else None
             if isinstance(_tr, dict) and _tr.get("status") == "pending":
-                _tids = _tr.get("target_ids") or []
+                _tids: Any = _tr.get("target_ids") or []
                 out["pending_titles_authorization"] = {
                     "request_id": _trid,
                     "tool_call_id": str(_mk.get("tool_call_id") or ""),
                     "tool_name": str(_mk.get("tool_name") or "list_conversations"),
                     "requester_conversation_id": str(_tr.get("requester_conversation_id") or conversation_id),
                     "target_ids": _tids,
-                    "count": len(_tids) if isinstance(_tids, list) else 0,
+                    "count": len(cast(List[Any], _tids)) if isinstance(_tids, list) else 0,
                 }
         elif kind == "conversation_access":
             _arid = str(_mk.get("access_request_id") or "").strip()
-            _araw2 = redis_client_user.get(_conv_access_req_key(user_id, _arid))
-            _ar = json.loads(_araw2) if _araw2 else None
+            _araw2 = redis_client_user.get(_conv_access_req_key(user_id, _arid))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+            _ar: Optional[Dict[str, Any]] = json.loads(_araw2) if _araw2 else None
             if isinstance(_ar, dict) and _ar.get("status") == "pending":
                 out["pending_conversation_access"] = {
                     "request_id": _arid,
@@ -6998,14 +6788,9 @@ from tools.executor_reconcile import (
     pending_death_deadline,
     should_reconcile_disconnected,
 )
-from routers.admin import _litellm_nonstream_message_content
+from routers.admin import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 from conversation_system.request_intent import ChatRequest, parse_chat_request
 from conversation_system.request_keys import (
-    CryptoStateUnknown,
-    KeyUnwrapError,
-    agent_is_encrypted,
-    conversation_crypto_state,
-    resolve_key,
     unwrap_request_keys,
 )
 from tools.executor_routing import (
@@ -7020,13 +6805,11 @@ from tools.executor_routing import (
     _online_executor_device_ids,
     _resolve_executor_id,
 )
-from tools.executor_workspace import _get_workspace_root_for_local_tool_session
 from tools.local_exec_command import (
     TOOL_TIMEOUT_CAP_SECONDS,
     TOOL_TIMEOUT_LLM_DEFAULT_SECONDS,
     _LOCAL_EXEC_CONDA_CAPABILITY,
     _executor_effective_timeout_seconds_local_exec,
-    _project_local_exec_command_tool_for_caps,
     _LOCAL_EXEC_WSL_CAPABILITY,
     _detect_executor_os_kind,
     _executor_supports_env_profile,
@@ -7036,20 +6819,17 @@ from tools.local_exec_command import (
     _wrap_local_exec_command_with_env_profile,
 )
 from tools.title_agent import (
-    _suggest_conversation_title_sync,
-)
-from tools.memory_steward import (
-    _run_memory_steward_background_serialized,
+    _suggest_conversation_title_sync,  # pyright: ignore[reportUnusedImport] —— 供 backend/tests/server_golden_harness.py 以 server.<name> monkeypatch
 )
 from tools.tool_routing import (
     SUBAGENT_TOOL_NAMES,
     SUBAGENT_TYPES,
-    _is_local_executor_routed_tool,
-    _required_domain_for_local_executor_tool,
-    _subagent_agent_type,
-    _subagent_required_caps,
-    _subagent_track,
-    _subagent_translate_to_executor,
+    _is_local_executor_routed_tool,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _required_domain_for_local_executor_tool,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _subagent_agent_type,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _subagent_required_caps,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _subagent_track,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _subagent_translate_to_executor,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     validate_subagent_track,
 )
 
@@ -7070,17 +6850,17 @@ init_tool_registry()
 # helper 仍在本产品仓库内直接引用。dispatcher 命中 _uhandler 即走这里，行为不变。
 # 分组迁移：general → flowtask → flowdoc → 4 个 helper-dependent；迁完删空 elif 链。
 # ── general tools ──────────────────────────────────────────────────────────
-async def _u_select_default_executor_for_current_session(arguments, ctx):
-    raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)
-    return await select_default_executor_for_current_session_handler(raw_ex, ctx.user_id, ctx.conversation_id)
+async def _u_select_default_executor_for_current_session(arguments: Dict[str, Any], ctx: ToolContext):
+    raw_ex = (arguments.get("device_id") if isinstance(arguments, dict) else None)  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    return await select_default_executor_for_current_session_handler(raw_ex, ctx.user_id, ctx.conversation_id)  # pyright: ignore[reportArgumentType] —— handler 实际接受 None（需在 tools/navigation 侧标 Optional）
 
 
-async def _u_get_current_time(arguments, ctx):
+async def _u_get_current_time(arguments: Dict[str, Any], ctx: ToolContext):
     return await get_current_time_handler()
 
 
-async def _u_get_moon_phase(arguments, ctx):
-    if isinstance(arguments, dict):
+async def _u_get_moon_phase(arguments: Dict[str, Any], ctx: ToolContext):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         year = arguments.get("year")
         month = arguments.get("month")
         day = arguments.get("day")
@@ -7092,11 +6872,11 @@ async def _u_get_moon_phase(arguments, ctx):
             year = month = day = None
     else:
         year = month = day = None
-    return await get_moon_phase_handler(year, month, day)
+    return await get_moon_phase_handler(year, month, day)  # pyright: ignore[reportArgumentType] —— handler 实际接受 None（需在 tools/general 侧标 Optional）
 
 
-async def _u_get_weather(arguments, ctx):
-    if isinstance(arguments, dict):
+async def _u_get_weather(arguments: Dict[str, Any], ctx: ToolContext):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         city = arguments.get("city")
         latitude = arguments.get("latitude")
         longitude = arguments.get("longitude")
@@ -7125,8 +6905,8 @@ async def _u_get_weather(arguments, ctx):
     )
 
 
-async def _u_get_lunar_calendar(arguments, ctx):
-    if isinstance(arguments, dict):
+async def _u_get_lunar_calendar(arguments: Dict[str, Any], ctx: ToolContext):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         solar_date = arguments.get("solar_date")
         lunar_year = arguments.get("lunar_year")
         lunar_month = arguments.get("lunar_month")
@@ -7147,11 +6927,11 @@ async def _u_get_lunar_calendar(arguments, ctx):
     )
 
 
-async def _u_memory_recall(arguments, ctx):
+async def _u_memory_recall(arguments: Dict[str, Any], ctx: ToolContext):
     q = ""
     u = ""
     _explicit_aid = ""
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         q = str(arguments.get("query") or "").strip()
         u = str(arguments.get("url") or "").strip()
         # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；pop 掉避免泄漏到 handler 实参
@@ -7183,10 +6963,10 @@ async def _u_memory_recall(arguments, ctx):
     )
 
 
-async def _u_read_image(arguments, ctx):
+async def _u_read_image(arguments: Dict[str, Any], ctx: ToolContext):
     _ri_url = ""
     _ri_q = ""
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         _ri_url = str(arguments.get("url") or "").strip()
         _ri_q = str(arguments.get("question") or "").strip()
     _ri_main_model = get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id)
@@ -7245,7 +7025,7 @@ def _read_conversation_with_kconv(
         # role/isMeta 是明文字段（不进密文），故切分可在解密前完成，避免解密整段历史。
         disp = [
             m for m in raw_messages
-            if isinstance(m, dict) and not (m.get("isMeta") or m.get("is_meta"))
+            if isinstance(m, dict) and not (m.get("isMeta") or m.get("is_meta"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：历史消息未必是 dict
         ]
         starts = [j for j, m in enumerate(disp) if str(m.get("role") or "") == "user"]
         # 首条非 user（罕见：spawn 前的前导消息）→ 归入 round 0；去重防 starts 已含 0。
@@ -7276,7 +7056,7 @@ def _read_conversation_with_kconv(
     out_msgs: List[Dict[str, Any]] = []
     full_msgs: List[Dict[str, Any]] = []
     for m in tail:
-        if not isinstance(m, dict):
+        if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：历史消息未必是 dict
             continue
         mm = m
         if kconv is not None:
@@ -7297,7 +7077,7 @@ def _read_conversation_with_kconv(
         #  - reasoning_content/thinking/reasoning(+reasoning_seconds) → assistant 思考块（缺则弹窗看不到思考）
         #  - run_id → 按 run 分组气泡；kind/arrival → task_event / 用户穿插的内联块
         if include_full_messages:
-            def _cap20k(v):
+            def _cap20k(v: Any) -> Any:
                 return v[:20000] if isinstance(v, str) and len(v) > 20000 else v
             _fm: Dict[str, Any] = {"role": mm.get("role"), "content": _cap20k(mm.get("content"))}
             for _pk in ("tool_calls", "tool_call_id", "run_id", "reasoning_seconds", "kind", "arrival"):
@@ -7369,10 +7149,10 @@ async def _flops_list_conversations_or_authorize_titles(
             continue
         try:
             raw = redis_client_user.get(f"conversation:{user_id}:{cid}")
-            meta = json.loads(raw) if raw else {}
+            meta: Dict[str, Any] = json.loads(raw) if raw else {}
         except Exception:
             meta = {}
-        if not isinstance(meta, dict):
+        if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             continue
         encrypted = bool(meta.get("encrypted"))
         if enc_only and not encrypted:
@@ -7469,9 +7249,9 @@ async def _flops_list_conversations_or_authorize_titles(
     return resp
 
 
-async def _u_list_conversations(arguments, ctx):
+async def _u_list_conversations(arguments: Dict[str, Any], ctx: ToolContext):
     # [S-align 期二] 已并入 subagent_find_sessions(agent_type=flops, scope=all)；保留注册作迁移期兼容。
-    a = arguments if isinstance(arguments, dict) else {}
+    a = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await _flops_list_conversations_or_authorize_titles(
         user_id=ctx.user_id, requester_conversation_id=ctx.conversation_id,
         keyword=str(a.get("keyword") or ""), encrypted_only=bool(a.get("encrypted_only")),
@@ -7509,8 +7289,8 @@ async def _flops_read_conversation_or_authorize(
     if not redis_client_user.exists(tkey):
         return {"success": False, "error": f"目标对话不存在或不属于你: {target}"}
     try:
-        tmeta = json.loads(redis_client_user.get(tkey))
-        if not isinstance(tmeta, dict):
+        tmeta: Dict[str, Any] = json.loads(redis_client_user.get(tkey))
+        if not isinstance(tmeta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             tmeta = {}
     except Exception:
         tmeta = {}
@@ -7609,10 +7389,10 @@ async def _flops_read_conversation_or_authorize(
     }
 
 
-async def _u_request_conversation_access(arguments, ctx):
+async def _u_request_conversation_access(arguments: Dict[str, Any], ctx: ToolContext):
     # [S-align 期一] 已并入 subagent_get_session(agent_type=flops)；保留注册作迁移期兼容，
     # 读任意对话/档B授权统一走 _flops_read_conversation_or_authorize。新调用推荐改用 subagent_get_session。
-    a = arguments if isinstance(arguments, dict) else {}
+    a = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     target = str(a.get("target_conversation_id") or "").strip()
     reason = str(a.get("reason") or "").strip()
     if not target:
@@ -7632,7 +7412,7 @@ for _dom2, _name2, _adapter2 in [
 
 
 # ── flowtask tools（均需 user_id + FlowTask access_token）─────────────────────
-async def _u_get_tasks(arguments, ctx):
+async def _u_get_tasks(arguments: Dict[str, Any], ctx: ToolContext):
     # FlowTask 工具需要 user_id 和 access_token
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
@@ -7641,7 +7421,7 @@ async def _u_get_tasks(arguments, ctx):
             "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"
         }
     # 提取参数
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         year = arguments.get("year")
         month = arguments.get("month")
         day = arguments.get("day")
@@ -7669,7 +7449,7 @@ async def _u_get_tasks(arguments, ctx):
         return await get_tasks_handler(user_id=ctx.user_id, access_token=access_token)
 
 
-async def _u_list_flowtask_projects(arguments, ctx):
+async def _u_list_flowtask_projects(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {
@@ -7677,7 +7457,7 @@ async def _u_list_flowtask_projects(arguments, ctx):
             "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
         }
     include_archived = False
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         raw = arguments.get("include_archived")
         if raw is not None:
             include_archived = bool(raw)
@@ -7688,7 +7468,7 @@ async def _u_list_flowtask_projects(arguments, ctx):
     )
 
 
-async def _u_show_task_tree_in_project(arguments, ctx):
+async def _u_show_task_tree_in_project(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {
@@ -7698,7 +7478,7 @@ async def _u_show_task_tree_in_project(arguments, ctx):
     project_id = None
     full_task_ids = False
     include_task_fields = None
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         project_id = arguments.get("project_id")
         raw_full = arguments.get("full_task_ids")
         if raw_full is not None:
@@ -7715,11 +7495,11 @@ async def _u_show_task_tree_in_project(arguments, ctx):
     )
 
 
-async def _u_create_task(arguments, ctx):
+async def _u_create_task(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await create_task_handler(
         user_id=ctx.user_id,
         access_token=access_token,
@@ -7736,13 +7516,13 @@ async def _u_create_task(arguments, ctx):
     )
 
 
-async def _u_update_task(arguments, ctx):
+async def _u_update_task(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     # 只传已提供的字段；未传的靠 handler 的 _UNSET sentinel 跳过
-    kw: dict = {"user_id": ctx.user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
+    kw: Dict[str, Any] = {"user_id": ctx.user_id, "access_token": access_token, "task_id": str(args.get("task_id", "")).strip()}
     for _k in ("title", "note", "done", "priority", "end_datetime", "completed_time", "doing", "start_datetime", "acceptance_status"):
         if _k in args and args[_k] is not None:
             kw[_k] = args[_k]
@@ -7753,11 +7533,11 @@ async def _u_update_task(arguments, ctx):
     return await update_task_handler(**kw)
 
 
-async def _u_move_task_to_project(arguments, ctx):
+async def _u_move_task_to_project(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await move_task_to_project_handler(
         user_id=ctx.user_id,
         access_token=access_token,
@@ -7766,11 +7546,11 @@ async def _u_move_task_to_project(arguments, ctx):
     )
 
 
-async def _u_move_task(arguments, ctx):
+async def _u_move_task(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     # parent_task_id 留空/未传 → None（脱父进未整理区，与 handler 语义一致）
     return await move_task_handler(
         user_id=ctx.user_id,
@@ -7780,11 +7560,11 @@ async def _u_move_task(arguments, ctx):
     )
 
 
-async def _u_delete_task(arguments, ctx):
+async def _u_delete_task(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
         return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await delete_task_handler(
         user_id=ctx.user_id,
         access_token=access_token,
@@ -7813,7 +7593,7 @@ _GITHUB_NO_TOKEN = {
 }
 
 
-async def _github_dispatch(handler, arguments, ctx):
+async def _github_dispatch(handler: Callable[..., Any], arguments: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     """按已鉴权的 ctx.user_id 取有效 token（OAuth 近过期自动刷新），再调具体 handler。
 
     未配置 → 统一"未配置"文案；OAuth 过期且刷新失败 → 明确"请重新授权"错误。
@@ -7827,30 +7607,30 @@ async def _github_dispatch(handler, arguments, ctx):
                 "agent_hint": "让用户去设置页的「GitHub 集成」区重新连接 / 授权 GitHub，不要反复重试本工具。",
             }
         return dict(_GITHUB_NO_TOKEN)
-    return await handler(tv["token"], arguments if isinstance(arguments, dict) else {})
+    return await handler(tv["token"], arguments if isinstance(arguments, dict) else {})  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
 
 
-async def _u_github_repo(arguments, ctx):
+async def _u_github_repo(arguments: Dict[str, Any], ctx: ToolContext):
     return await _github_dispatch(github_repo_handler, arguments, ctx)
 
 
-async def _u_github_issue(arguments, ctx):
+async def _u_github_issue(arguments: Dict[str, Any], ctx: ToolContext):
     return await _github_dispatch(github_issue_handler, arguments, ctx)
 
 
-async def _u_github_pr(arguments, ctx):
+async def _u_github_pr(arguments: Dict[str, Any], ctx: ToolContext):
     return await _github_dispatch(github_pr_handler, arguments, ctx)
 
 
-async def _u_github_ssh_key(arguments, ctx):
+async def _u_github_ssh_key(arguments: Dict[str, Any], ctx: ToolContext):
     return await _github_dispatch(github_ssh_key_handler, arguments, ctx)
 
 
-async def _u_github_release(arguments, ctx):
+async def _u_github_release(arguments: Dict[str, Any], ctx: ToolContext):
     return await _github_dispatch(github_release_handler, arguments, ctx)
 
 
-async def _u_github_api(arguments, ctx):
+async def _u_github_api(arguments: Dict[str, Any], ctx: ToolContext):
     return await _github_dispatch(github_api_handler, arguments, ctx)
 
 
@@ -7870,18 +7650,18 @@ for _dom, _name, _adapter in [
 # owner_id 才能做归属与越权拦截（见 database/visual_data.py）。故走 unified handler，
 # 与 github 工具取 per-user token 是同一条路子。
 # owner_id / requester_id 一律从 ctx 取并**先剔除模型侧同名入参**——身份不能由模型自称。
-async def _u_show_visual(arguments, ctx):
+async def _u_show_visual(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools", "show_visual")
-    args = dict(arguments) if isinstance(arguments, dict) else {}
+    args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     args.pop("owner_id", None)
-    return await handler(owner_id=str(ctx.user_id or ""), **args)
+    return await handler(owner_id=str(ctx.user_id or ""), **args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
 
 
-async def _u_get_visual(arguments, ctx):
+async def _u_get_visual(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools", "get_visual")
-    args = dict(arguments) if isinstance(arguments, dict) else {}
+    args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     args.pop("requester_id", None)
-    return await handler(requester_id=str(ctx.user_id or ""), **args)
+    return await handler(requester_id=str(ctx.user_id or ""), **args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
 
 
 for _dom, _name, _adapter in [
@@ -7892,17 +7672,17 @@ for _dom, _name, _adapter in [
 
 
 # ── web_search tools ──
-async def _u_search_engine(arguments, ctx):
+async def _u_search_engine(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools/web_search", "search_engine")
     # 搜索 top_n 筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
     _b = auxiliary_task_litellm_bundle(get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read")
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         args = dict(arguments)
         if "queries" not in args and "query" in args:
             q = args.pop("query", None)
             if q is not None:
                 args["queries"] = [q] if isinstance(q, str) else (q if isinstance(q, list) else [str(q)])
-        return await handler(
+        return await handler(  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
             **{
                 **args,
                 "api_key": _b.api_key or None,
@@ -7915,9 +7695,9 @@ async def _u_search_engine(arguments, ctx):
         return await handler(arguments)
 
 
-async def _u_fetch_url_rendered(arguments, ctx):
+async def _u_fetch_url_rendered(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools/web_search", "fetch_url_rendered")
-    if isinstance(arguments, dict):
+    if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         args = dict(arguments)
         if "items" not in args and "url" in args:
             u = args.pop("url", None)
@@ -7952,17 +7732,17 @@ async def _u_fetch_url_rendered(arguments, ctx):
         args["_flowdoc_auth_header"] = _auth
         if ctx.stream_sink is not None:
             args["stream_sink"] = ctx.stream_sink
-        return await handler(**args)
+        return await handler(**args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
     else:
         return await handler(arguments)
 
 
-async def _u_fetch_url(arguments, ctx):
+async def _u_fetch_url(arguments: Dict[str, Any], ctx: ToolContext):
     """user_id 从 ctx 注入（图片转存 COS 的目录按用户分），不接受模型自称。"""
     handler = get_tool_handler("/tools/web_search", "fetch_url")
-    args = dict(arguments) if isinstance(arguments, dict) else {}
+    args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     args.pop("_user_id", None)
-    return await handler(_user_id=str(ctx.user_id or ""), **args)
+    return await handler(_user_id=str(ctx.user_id or ""), **args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
 
 
 for _dom, _name, _adapter in [
@@ -7974,19 +7754,20 @@ for _dom, _name, _adapter in [
 
 
 # ── flowdoc tools（统一走 _get_flowdoc_config gate；每工具 base_url 错误文案不同，保留原样）──
-def _flowdoc_gate_for_adapter(ctx, *, no_base_msg, no_auth_msg="未配置 FlowDoc 认证"):
-    """复刻历史 doc_* 分支顶部的 base_url/auth_header 门禁；返回 (base_url, auth_header, err_or_None)。"""
+def _flowdoc_gate_for_adapter(ctx: ToolContext, *, no_base_msg: str, no_auth_msg: str = "未配置 FlowDoc 认证") -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    """复刻历史 doc_* 分支顶部的 base_url/auth_header 门禁；返回 (base_url, auth_header, err_or_None)。
+    契约：err 非 None 时前两项不被读取（调用方一律 ``if err: return err``），故按 str 标注。"""
     base_url, auth_header = _get_flowdoc_config(
         ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
     )
     if not base_url:
-        return None, None, {"success": False, "error": no_base_msg}
+        return None, None, {"success": False, "error": no_base_msg}  # pyright: ignore[reportReturnType] —— 见契约：出错时前两项不被读取
     if not auth_header:
-        return None, None, {"success": False, "error": no_auth_msg}
+        return None, None, {"success": False, "error": no_auth_msg}  # pyright: ignore[reportReturnType] —— 见契约：出错时前两项不被读取
     return base_url, auth_header, None
 
 
-async def _u_doc_get_tree(arguments, ctx):
+async def _u_doc_get_tree(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(
         ctx,
         no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法获取文档树",
@@ -7994,31 +7775,31 @@ async def _u_doc_get_tree(arguments, ctx):
     )
     if err:
         return err
-    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None
-    depth = arguments.get("depth") if isinstance(arguments, dict) else None
+    root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    depth = arguments.get("depth") if isinstance(arguments, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await doc_get_tree_handler(root_id=root_id, depth=depth, base_url=base_url, auth_header=auth_header)
 
 
-async def _u_doc_search(arguments, ctx):
+async def _u_doc_search(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法搜索文档")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await doc_search_handler(
         query=(args.get("query") or "") or "",
         mode=(args.get("mode") or "title") or "title",
         root_id=(args.get("root_id") or None) or None,
-        max_results=args.get("max_results") if args.get("max_results") is not None else 20,
+        max_results=cast(int, args.get("max_results")) if args.get("max_results") is not None else 20,
         base_url=base_url,
         auth_header=auth_header,
     )
 
 
-async def _u_doc_create_from_md(arguments, ctx):
+async def _u_doc_create_from_md(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法创建文档")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     parent_id = (args.get("parent_id") or "") or ""
     title = (args.get("title") or "") or ""
     init_md = args.get("initial_content_from_md")
@@ -8037,11 +7818,11 @@ async def _u_doc_create_from_md(arguments, ctx):
     )
 
 
-async def _u_doc_create_folder(arguments, ctx):
+async def _u_doc_create_folder(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法创建文件夹")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     folder_name = args.get("name")
     if folder_name is None:
         folder_name = ""
@@ -8060,43 +7841,43 @@ async def _u_doc_create_folder(arguments, ctx):
     )
 
 
-async def _u_doc_delete(arguments, ctx):
+async def _u_doc_delete(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法删除文档")
     if err:
         return err
-    item_ids = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []
+    item_ids: Any = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     if not isinstance(item_ids, list):
         item_ids = [item_ids] if item_ids else []
-    return await doc_delete_handler(item_ids=item_ids, base_url=base_url, auth_header=auth_header)
+    return await doc_delete_handler(item_ids=cast(List[str], item_ids), base_url=base_url, auth_header=auth_header)
 
 
-async def _u_doc_move(arguments, ctx):
+async def _u_doc_move(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法移动文档")
     if err:
         return err
-    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""
-    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""
+    item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await doc_move_handler(item_id=item_id, parent_id=parent_id, base_url=base_url, auth_header=auth_header)
 
 
-async def _u_doc_update_meta(arguments, ctx):
+async def _u_doc_update_meta(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法更新 meta")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     item_id = (args.get("item_id") or "") or ""
     title = args.get("title") if isinstance(args.get("title"), str) else None
     return await doc_update_meta_handler(item_id=item_id, title=title, base_url=base_url, auth_header=auth_header)
 
 
-async def _u_doc_read(arguments, ctx):
+async def _u_doc_read(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法读取文档")
     if err:
         return err
-    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     result = await doc_read_handler(doc_id=doc_id, base_url=base_url, auth_header=auth_header)
     if (
-        isinstance(result, dict)
+        isinstance(result, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— FlowDoc 回包为外部边界，运行时防御
         and result.get("success")
         and isinstance(result.get("markdown"), str)
     ):
@@ -8108,12 +7889,12 @@ async def _u_doc_read(arguments, ctx):
     return result
 
 
-async def _u_doc_write_as_md(arguments, ctx):
+async def _u_doc_write_as_md(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法写入文档")
     if err:
         return err
-    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     _gate_w = _flowdoc_require_recent_read(ctx.user_id, ctx.conversation_id, doc_id)
     if _gate_w:
         return {"success": False, "error": _gate_w}
@@ -8124,29 +7905,30 @@ async def _u_doc_write_as_md(arguments, ctx):
         auth_header=auth_header,
         owner_id=str(ctx.user_id or ""),
     )
-    if isinstance(result, dict) and result.get("success"):
+    if isinstance(result, dict) and result.get("success"):  # pyright: ignore[reportUnnecessaryIsInstance] —— FlowDoc 回包为外部边界，运行时防御
         _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
     return result
 
 
-async def _u_doc_edit_as_md(arguments, ctx):
+async def _u_doc_edit_as_md(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法编辑文档")
     if err:
         return err
-    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
-    payload = arguments if isinstance(arguments, dict) else {}
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    payload = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     spec, spec_err = _parse_edit_spec_from_payload(payload)
     if spec_err:
         return {"success": False, "error": spec_err}
+    spec = cast(Dict[str, Any], spec)  # 契约：spec_err 为 None 时 spec 必非 None
     _gate_e = _flowdoc_require_recent_read(ctx.user_id, ctx.conversation_id, doc_id)
     if _gate_e:
         return {"success": False, "error": _gate_e}
     replace_all_ed = (
         _parse_replace_all_flag(arguments.get("replace_all"))
-        if isinstance(arguments, dict)
+        if isinstance(arguments, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         else False
     )
-    handler_kwargs = {
+    handler_kwargs: Dict[str, Any] = {
         "doc_id": doc_id,
         "new_string": spec["new_string"],
         "replace_all": replace_all_ed,
@@ -8162,16 +7944,16 @@ async def _u_doc_edit_as_md(arguments, ctx):
         handler_kwargs["prefix"] = spec["prefix"]
         handler_kwargs["suffix"] = spec["suffix"]
     result = await doc_edit_as_md_handler(**handler_kwargs)
-    if isinstance(result, dict) and result.get("success"):
+    if isinstance(result, dict) and result.get("success"):  # pyright: ignore[reportUnnecessaryIsInstance] —— FlowDoc 回包为外部边界，运行时防御
         _flowdoc_mark_read_ok(ctx.user_id, ctx.conversation_id, doc_id)
     return result
 
 
-async def _u_doc_attach_file_from_url(arguments, ctx):
+async def _u_doc_attach_file_from_url(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
     source_url = (args.get("source_url") or "") or ""
     fn = args.get("filename") if isinstance(args.get("filename"), str) else None
@@ -8189,9 +7971,9 @@ async def _u_doc_attach_file_from_url(arguments, ctx):
     caption = args.get("caption") if isinstance(args.get("caption"), str) else None
     crop_raw = args.get("crop")
     crop_val = None
-    if isinstance(crop_raw, list) and len(crop_raw) == 4:
+    if isinstance(crop_raw, list) and len(cast(List[Any], crop_raw)) == 4:
         try:
-            crop_val = [float(v) for v in crop_raw]
+            crop_val = [float(v) for v in cast(List[Any], crop_raw)]
         except (TypeError, ValueError):
             crop_val = None
     return await doc_attach_file_from_url_handler(
@@ -8208,19 +7990,19 @@ async def _u_doc_attach_file_from_url(arguments, ctx):
     )
 
 
-async def _u_doc_paper_get_sections(arguments, ctx):
+async def _u_doc_paper_get_sections(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""
+    doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await doc_paper_get_sections_handler(doc_id, base_url=base_url, auth_header=auth_header)
 
 
-async def _u_doc_paper_read(arguments, ctx):
+async def _u_doc_paper_read(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
     mc = args.get("max_chars", 24000)
     try:
@@ -8228,7 +8010,7 @@ async def _u_doc_paper_read(arguments, ctx):
     except (TypeError, ValueError):
         mc_i = 24000
     outp = (args.get("output") or "text") or "text"
-    sp = args.get("section_path")
+    sp = cast(Optional[List[str]], args.get("section_path"))
     if not isinstance(sp, list):
         sp = None
     oi = args.get("outline_index")
@@ -8249,11 +8031,11 @@ async def _u_doc_paper_read(arguments, ctx):
     )
 
 
-async def _u_doc_transcription_read(arguments, ctx):
+async def _u_doc_transcription_read(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
     mc = args.get("max_chars", 24000)
     try:
@@ -8270,11 +8052,11 @@ async def _u_doc_transcription_read(arguments, ctx):
     )
 
 
-async def _u_doc_paper_bake_html(arguments, ctx):
+async def _u_doc_paper_bake_html(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
     fr = args.get("force_refresh")
     return await doc_paper_bake_html_handler(
@@ -8285,11 +8067,11 @@ async def _u_doc_paper_bake_html(arguments, ctx):
     )
 
 
-async def _u_doc_paper_import_from_pdf_url(arguments, ctx):
+async def _u_doc_paper_import_from_pdf_url(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     src = (args.get("source_pdf_url") or "").strip()
     pid = args.get("parent_id")
     pid_s = str(pid).strip() if pid not in (None, "") else None
@@ -8307,11 +8089,11 @@ async def _u_doc_paper_import_from_pdf_url(arguments, ctx):
     )
 
 
-async def _u_doc_paper_import_from_arxiv(arguments, ctx):
+async def _u_doc_paper_import_from_arxiv(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     axid = (args.get("arxiv_id") or "").strip()
     pid = args.get("parent_id")
     pid_s = str(pid).strip() if pid not in (None, "") else None
@@ -8329,11 +8111,11 @@ async def _u_doc_paper_import_from_arxiv(arguments, ctx):
     )
 
 
-async def _u_doc_create_subdoc(arguments, ctx):
+async def _u_doc_create_subdoc(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     parent_for_sd = (args.get("parent_id") or "") or ""
     subdoc_t = (args.get("subdoc_type") or "") or ""
     raw_name = args.get("name")
@@ -8350,11 +8132,11 @@ async def _u_doc_create_subdoc(arguments, ctx):
     )
 
 
-async def _u_doc_manage_subdoc(arguments, ctx):
+async def _u_doc_manage_subdoc(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     sd_id = (args.get("subdoc_id") or "") or ""
     sd_action = (args.get("action") or "") or ""
     return await doc_manage_subdoc_handler(
@@ -8365,20 +8147,20 @@ async def _u_doc_manage_subdoc(arguments, ctx):
     )
 
 
-async def _u_doc_paper_create_note_subdoc(arguments, ctx):
+async def _u_doc_paper_create_note_subdoc(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     pid_paper = (args.get("paper_doc_id") or "") or ""
     return await doc_paper_create_note_subdoc_handler(pid_paper, base_url=base_url, auth_header=auth_header)
 
 
-async def _u_doc_paper_create_exp_subdoc(arguments, ctx):
+async def _u_doc_paper_create_exp_subdoc(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
         return err
-    args = arguments if isinstance(arguments, dict) else {}
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     pid_paper = (args.get("paper_doc_id") or "") or ""
     return await doc_paper_create_exp_subdoc_handler(pid_paper, base_url=base_url, auth_header=auth_header)
 
@@ -8410,15 +8192,15 @@ for _dom, _name, _adapter in [
 
 
 # ── dev/test tools ───────────────────────────────────────────────────────────
-async def _u_typer_test(arguments, ctx):
-    msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""
-    delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05
+async def _u_typer_test(arguments: Dict[str, Any], ctx: ToolContext):
+    msg = (arguments.get("message") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    delay = float(arguments.get("delay_per_char", 0.05)) if isinstance(arguments, dict) else 0.05  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await typer_test_handler(message=msg, delay_per_char=delay, stream_sink=ctx.stream_sink)
 
 
-async def _u_progress_test(arguments, ctx):
-    total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10
-    delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3
+async def _u_progress_test(arguments: Dict[str, Any], ctx: ToolContext):
+    total = int(arguments.get("total", 10)) if isinstance(arguments, dict) else 10  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    delay = float(arguments.get("delay", 0.3)) if isinstance(arguments, dict) else 0.3  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     return await progress_test_handler(total=total, delay=delay, stream_sink=ctx.stream_sink)
 
 
@@ -8430,8 +8212,8 @@ for _dom, _name, _adapter in [
 
 
 # ── helper-dependent tools（generate_article_test + sync_/flowbase_ 前缀族）──────
-async def _u_generate_article_test(arguments, ctx):
-    topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""
+async def _u_generate_article_test(arguments: Dict[str, Any], ctx: ToolContext):
+    topic = (arguments.get("topic") or arguments.get("prompt") or "") if isinstance(arguments, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     model_id = (arguments.get("model_id") or "").strip() or _get_article_gen_model_for_user(ctx.user_id)
     api_key = _get_litellm_api_key(model_id)
     return await generate_article_test_handler(
@@ -8439,7 +8221,7 @@ async def _u_generate_article_test(arguments, ctx):
     )
 
 
-async def _u_sync(arguments, ctx):
+async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
     # 飞书同步工具：base_url/auth_header 转发到 flowdoc-server 的 /api/feishu/sync/*
     # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
     # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
@@ -8448,13 +8230,13 @@ async def _u_sync(arguments, ctx):
     )
     return await execute_sync_tool(
         ctx.function_name,
-        arguments if isinstance(arguments, dict) else {},
+        arguments if isinstance(arguments, dict) else {},  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         base_url=fs_base_url,
         auth_header=fs_auth_header,
     )
 
 
-async def _u_flowbase(arguments, ctx):
+async def _u_flowbase(arguments: Dict[str, Any], ctx: ToolContext):
     # FlowBase 数据工具：owner_user_id（=user_id）做归属校验；base_url/auth_header
     # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
     # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
@@ -8463,7 +8245,7 @@ async def _u_flowbase(arguments, ctx):
     )
     return await execute_flowbase_tool(
         ctx.function_name,
-        arguments if isinstance(arguments, dict) else {},
+        arguments if isinstance(arguments, dict) else {},  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         owner_user_id=ctx.user_id,
         base_url=fb_base_url,
         auth_header=fb_auth_header,
@@ -8473,7 +8255,7 @@ async def _u_flowbase(arguments, ctx):
 register_unified_handler("/tools/dev", "generate_article_test", _u_generate_article_test)
 # sync_* / flowbase_* 是前缀族（各自多个已注册工具名），共用一个 adapter，逐个已注册工具挂上：
 for _dom, _defs in list(TOOL_REGISTRY.items()):
-    if not isinstance(_defs, dict):
+    if not isinstance(_defs, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         continue
     for _tn in list(_defs.keys()):
         if _tn.startswith("sync_"):
@@ -8485,7 +8267,7 @@ for _dom, _defs in list(TOOL_REGISTRY.items()):
 # ── skills gates（历史在 execute_tool preamble 硬编码分发；现走注册表 _uhandler）──
 # 包门禁（/tools/skills 未打开时的报错）由注册表 dispatch 的「未打开包」分支自动产出，
 # 与旧 preamble 文案一致；adapter 只保留原分发逻辑（以 ctx 取 user_id/conversation_id）。
-async def _u_list_workspace_skills_on_executor(arguments, ctx):
+async def _u_list_workspace_skills_on_executor(arguments: Dict[str, Any], ctx: ToolContext):
     conv_data: Dict[str, Any] = {}
     if redis_client_user and ctx.conversation_id:
         conv_key = f"conversation:{ctx.user_id}:{ctx.conversation_id}"
@@ -8495,25 +8277,25 @@ async def _u_list_workspace_skills_on_executor(arguments, ctx):
                 conv_data = json.loads(raw_conv) if raw_conv else {}
             except Exception:
                 conv_data = {}
-            if not isinstance(conv_data, dict):
+            if not isinstance(conv_data, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                 conv_data = {}
     return _list_workspace_skills_payload(ctx.user_id, conv_data, arguments)
 
 
-async def _u_skills_registry_dispatch(arguments, ctx):
+async def _u_skills_registry_dispatch(arguments: Dict[str, Any], ctx: ToolContext):
     # search_skills_on_registry / list_hot_skills_on_registry / get_skill_detail_from_registry
     return await _skills_registry_dispatch(ctx.function_name, arguments)
 
 
-async def _u_list_global_skills(arguments, ctx):
+async def _u_list_global_skills(arguments: Dict[str, Any], ctx: ToolContext):
     return _handle_list_global_skills(ctx.user_id)
 
 
-async def _u_install_global_skill(arguments, ctx):
+async def _u_install_global_skill(arguments: Dict[str, Any], ctx: ToolContext):
     return await _handle_install_global_skill(ctx.user_id, arguments)
 
 
-async def _u_invoke_skill(arguments, ctx):
+async def _u_invoke_skill(arguments: Dict[str, Any], ctx: ToolContext):
     return _handle_invoke_skill(ctx.user_id, ctx.conversation_id, arguments)
 
 
@@ -8546,8 +8328,8 @@ def _executor_display_name(user_id: str, device_id: str) -> str:
         raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}")
         if not raw:
             return ""
-        payload = json.loads(raw)
-        return str(payload.get("device_name") or "").strip() if isinstance(payload, dict) else ""
+        payload: Dict[str, Any] = json.loads(raw)
+        return str(payload.get("device_name") or "").strip() if isinstance(payload, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
     except Exception:
         return ""
 
@@ -8572,7 +8354,7 @@ def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, st
     if not redis_client_user or not user_id or not ids:
         return {}
     try:
-        raws = redis_client_user.mget([device_key(user_id, d) for d in ids])
+        raws: List[Any] = redis_client_user.mget([device_key(user_id, d) for d in ids])
     except Exception:
         return {}
     out: Dict[str, str] = {}
@@ -8580,10 +8362,10 @@ def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, st
         if not raw:
             continue
         try:
-            payload = json.loads(raw)
+            payload: Dict[str, Any] = json.loads(raw)
         except Exception:
             continue
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             continue
         nm = str(payload.get("device_name") or "").strip()
         if nm:
@@ -8608,10 +8390,11 @@ def _augment_conversation_executor_names(payload: Any, user_id: str) -> None:
     """
     if not isinstance(payload, dict):
         return
+    payload = cast(Dict[str, Any], payload)
     items = payload.get("mentioned_devices")
-    items = items if isinstance(items, list) else []
+    items = cast(List[Any], items) if isinstance(items, list) else []
     wanted: List[str] = [
-        str(it.get("device_id") or "") for it in items if isinstance(it, dict)
+        str(cast(Dict[str, Any], it).get("device_id") or "") for it in items if isinstance(it, dict)
     ]
     # 兜底链上另外三个来源（见 chat-ui readConvDefaultDeviceId）：这些 id 未必出现在
     # mentioned_devices 里（会话刚绑定还没调过任何工具），单靠上面那份 map 会漏。
@@ -8627,8 +8410,8 @@ def _augment_conversation_executor_names(payload: Any, user_id: str) -> None:
         merged: List[Any] = []
         for it in items:
             nm = ""
-            if isinstance(it, dict) and not str(it.get("device_name") or "").strip():
-                nm = names.get(str(it.get("device_id") or "").strip(), "")
+            if isinstance(it, dict) and not str(cast(Dict[str, Any], it).get("device_name") or "").strip():
+                nm = names.get(str(cast(Dict[str, Any], it).get("device_id") or "").strip(), "")
             merged.append({**it, "device_name": nm} if nm else it)
         payload["mentioned_devices"] = merged
     payload["executor_device_names"] = names
@@ -8640,7 +8423,8 @@ def _augment_local_result_with_executor(
     """local_* 与 executor 型 subagent_* 工具：把 device_id / device_name 注入返回 dict（前端卡片图标用，不覆盖已有字段）。"""
     if not isinstance(result, dict):
         return
-    if not isinstance(function_name, str) or not (
+    result = cast(Dict[str, Any], result)
+    if not isinstance(function_name, str) or not (  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         function_name.startswith("local_") or function_name in SUBAGENT_TOOL_NAMES
     ):
         return
@@ -8693,24 +8477,6 @@ def _subagent_session_device(user_id: str, session_id: str) -> str:
     return (v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else str(v)).strip()
 
 
-def _parse_iso_datetime(raw_value: Any) -> Optional[datetime]:
-    text = str(raw_value or "").strip()
-    if not text:
-        return None
-    normalized = text.replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    return parsed
-
-
-
-
-
-
 def _executor_redis_merge_workspace_skill(
     user_id: str,
     device_id: str,
@@ -8728,10 +8494,10 @@ def _executor_redis_merge_workspace_skill(
     if not redis_client_user.exists(key):
         return
     try:
-        payload = json.loads(redis_client_user.get(key))
+        payload: Dict[str, Any] = json.loads(redis_client_user.get(key))
     except Exception:
         return
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         return
     skills_raw = payload.get("workspace_skills")
     skills = _normalize_workspace_skills_list(skills_raw) if isinstance(skills_raw, list) else []
@@ -8768,10 +8534,10 @@ def _executor_redis_remove_workspace_skill(user_id: str, device_id: str, skill_s
     if not redis_client_user.exists(key):
         return
     try:
-        payload = json.loads(redis_client_user.get(key))
+        payload: Dict[str, Any] = json.loads(redis_client_user.get(key))
     except Exception:
         return
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         return
     skills_raw = payload.get("workspace_skills")
     skills = _normalize_workspace_skills_list(skills_raw) if isinstance(skills_raw, list) else []
@@ -8797,7 +8563,7 @@ def _list_workspace_skills_payload(
     """服务端读取 Redis 中某执行端的 workspace_skills（install/WS 同步）；不要求执行端在线。"""
     if not redis_client_user:
         return {"success": False, "error": "Redis unavailable"}
-    args = arguments if isinstance(arguments, dict) else {}
+    args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
     requested_executor_id = str(args.get("device_id") or "").strip()
     online_executors = _list_online_local_executors(user_id)
     online_ids = _online_executor_device_ids(online_executors)
@@ -8877,10 +8643,10 @@ def _list_workspace_skills_payload(
         }
 
     try:
-        payload = json.loads(redis_client_user.get(executor_key))
+        payload: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
     except Exception:
         payload = {}
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         payload = {}
     skills = _normalize_workspace_skills_list(payload.get("workspace_skills"))
     st = _executor_online_state(payload)
@@ -8908,11 +8674,11 @@ def _list_workspace_skills_payload(
 
 # -------------------- Local Executor: WebSocket 长连接（取代 HTTP 轮询） --------------------
 # (user_id, device_id) -> WebSocket
-_executor_ws_connections: Dict[tuple, WebSocket] = {}
+_executor_ws_connections: Dict[Tuple[str, str], WebSocket] = {}
 # task_id -> asyncio.Queue of messages from executor (stream_chunk / result / failed)
-_executor_pending_tasks: Dict[str, asyncio.Queue] = {}
+_executor_pending_tasks: Dict[str, "asyncio.Queue[Any]"] = {}
 # request_id -> asyncio.Future（等待 set_device_name_ack）
-_executor_set_name_pending: Dict[str, "asyncio.Future"] = {}
+_executor_set_name_pending: Dict[str, "asyncio.Future[Any]"] = {}
 _executor_ws_lock = asyncio.Lock()
 
 # -------------------- Interactive Terminal: 浏览器 xterm.js ↔ 云端中继 ↔ 执行端 PTY --------------------
@@ -9057,10 +8823,10 @@ def _pending_tool_calls_record_dispatch(
         existing: Dict[str, Any] = {}
         if existing_raw:
             try:
-                existing = json.loads(
+                existing: Dict[str, Any] = json.loads(
                     existing_raw.decode("utf-8") if isinstance(existing_raw, bytes) else str(existing_raw)
                 )
-                if not isinstance(existing, dict):
+                if not isinstance(existing, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                     existing = {}
             except Exception:
                 existing = {}
@@ -9099,8 +8865,8 @@ def _pending_tool_calls_lookup_for_resume(
         raw = redis_client_user.hget(pending_key, tool_call_id)
         if raw is None:
             return None
-        payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
-        if not isinstance(payload, dict):
+        payload: Dict[str, Any] = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+        if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             return None
         out: Dict[str, str] = {}
         for k in ("task_id", "device_id", "tool_name"):
@@ -9175,7 +8941,7 @@ def _keystash_flush_inflight(where: str) -> None:
         logging.getLogger(__name__).exception("keystash flush loop failed (%s)", where)
 
 # user_id -> subscriber queues（对话列表「进行中」等即时状态，进程内推送；多副本需日后接 Redis pubsub）
-_inbox_sse_subscribers: Dict[str, Set[asyncio.Queue]] = {}
+_inbox_sse_subscribers: Dict[str, Set["asyncio.Queue[str]"]] = {}
 _inbox_sse_lock = asyncio.Lock()
 
 
@@ -9210,7 +8976,7 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
     )
 
 
-async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
+async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> AsyncIterator[str]:
     """订阅一个内核 Run 的 SSE 流（Run 统一第 6 步起走 ``run.subscribe(from_cursor)``）。
 
     对客户端字节不变的三条约定：
@@ -9219,7 +8985,8 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0):
       单实例合并，见 PersistingChatV2Coalescer）；
     - SIGTERM 时抢在 ASGI cancel 之前吐 reload_pending。
     """
-    agen = run.subscribe(from_cursor=max(0, int(replay_from or 0)))
+    # subscribe 按协议标 AsyncIterator，实现是 async generator（下方要 __anext__ 进 create_task / aclose）
+    agen = cast("AsyncGenerator[Delivery, None]", run.subscribe(from_cursor=max(0, int(replay_from or 0))))
     get_task = None
     try:
         while True:
@@ -9282,7 +9049,7 @@ runtime = _KernelRuntime(
     run_class=_ChatV2Run,
     session_class=FlopsSession,
     runner=FlopsRunner,
-    coalescer=ChatV2StreamCoalescer,
+    coalescer=ChatV2StreamCoalescer,  # pyright: ignore[reportArgumentType] —— 需在 llm_system/stream_coalescer.py 侧对齐 Coalescer 协议参数名（chunk→event）
     llm=_flops_llm_client,        # LLM seam 归位内核（B1）：稳定包装对象，桩点 set_llm_stream_client 仍生效
     llm_stream_retry=_LLMStreamRetryPolicy(
         # Issue #6：流中途断开整步重发。分类器复用首字节前那套 —— 口径一致，
@@ -9398,7 +9165,7 @@ async def _chat_v2_abort_active_run(
 
     run_id: Optional[str] = None
     run: Optional[_ChatV2Run] = None
-    task: Optional[asyncio.Task] = None
+    task: Optional["asyncio.Task[Any]"] = None
 
     _pr = runtime.runs.find(conversation_id)
     if isinstance(_pr, _ChatV2Run) and _pr.user_id == user_id:
@@ -9418,7 +9185,7 @@ async def _chat_v2_abort_active_run(
             if redis_client_user and redis_client_user.exists(rkey):
                 # 只需 active_chat_v2_run_id：直接读根 key（权威源），不装载消息
                 _raw_m = redis_client_user.get(rkey)
-                conv = json.loads(_raw_m) if _raw_m else None
+                conv: Optional[Dict[str, Any]] = json.loads(_raw_m) if _raw_m else None
                 rid = str(conv.get("active_chat_v2_run_id") or "").strip() if isinstance(conv, dict) else ""
                 if rid:
                     runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=rid)
@@ -9474,14 +9241,14 @@ async def _chat_v2_abort_active_run(
     return out
 
 
-async def _inbox_sse_register(user_id: str) -> asyncio.Queue:
-    q: asyncio.Queue = asyncio.Queue()
+async def _inbox_sse_register(user_id: str) -> "asyncio.Queue[str]":
+    q: "asyncio.Queue[str]" = asyncio.Queue()
     async with _inbox_sse_lock:
         _inbox_sse_subscribers.setdefault(user_id, set()).add(q)
     return q
 
 
-async def _inbox_sse_unregister(user_id: str, q: asyncio.Queue) -> None:
+async def _inbox_sse_unregister(user_id: str, q: "asyncio.Queue[str]") -> None:
     async with _inbox_sse_lock:
         subs = _inbox_sse_subscribers.get(user_id)
         if not subs:
@@ -9552,7 +9319,7 @@ async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: s
     await _inbox_sse_broadcast_line(user_id, line)
 
 
-def _on_session_run_marked(session, run_id: str) -> None:
+def _on_session_run_marked(session: Any, run_id: str) -> None:
     """内核活跃标记写入后的产品语义层（原 _chat_v2_write_active_run_meta 的 wire 部分）：
     run 起跑视为已读（清 chat_v2_unread，patch_meta 手术写）+ inbox 广播 running=True。
     标记本体（active_chat_v2_run_id/started_at）已由内核单一 owner 写好，此处不碰。"""
@@ -9565,8 +9332,8 @@ def _on_session_run_marked(session, run_id: str) -> None:
         if redis_client_user is not None:
             raw = redis_client_user.get(f"conversation:{uid}:{cid}")
             if raw:
-                _m = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-                had_unread = bool(isinstance(_m, dict) and _m.get("chat_v2_unread"))
+                _m: Dict[str, Any] = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                had_unread = bool(isinstance(_m, dict) and _m.get("chat_v2_unread"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         if had_unread and _kernel_database is not None:
             _kernel_database.patch_meta(cid, {"chat_v2_unread": None}, owner_id=uid)
     except Exception:
@@ -9633,7 +9400,7 @@ def _cobrowser_reap_after_run(user_id: str, conversation_id: str) -> None:
         pass
 
 
-def _on_session_run_cleared(session, run_id: str, reason: str) -> None:
+def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
     """内核撤标后的产品语义层（原 _chat_v2_clear_redis_active_run 的 wire 部分）：
     run 结束标未读 + inbox 广播 running=False。reason="stale"（sanitize 清陈旧指针，
     用户此刻正打开会话）不标未读 —— 与旧 sanitize 落地清的语义一致。"""
@@ -9842,7 +9609,7 @@ def _inbox_snapshot_conv_pairs(
     user_id: str,
     only_conv_ids: Optional[List[str]] = None,
     only_fields: Optional[Tuple[str, ...]] = None,
-) -> List[tuple]:
+) -> List[Tuple[str, Dict[str, Any]]]:
     """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
 
     取代过去"对每个对话顺序 exists()+get() 两次同步 RTT"的写法——用户对话攒多了
@@ -9862,7 +9629,7 @@ def _inbox_snapshot_conv_pairs(
     实测 steven 的 927 条里 917 条（99%）两个 key 都不出现：整段 191ms → 15ms。
     命中任一 key 的那几条仍走完整解析，语义不打折。
     传 None 则一律完整解析（需要读其它字段的调用方必须走这条路）。"""
-    pairs: List[tuple] = []
+    pairs: List[Tuple[str, Dict[str, Any]]] = []
     if not redis_client_user:
         return pairs
     if only_conv_ids is not None:
@@ -9881,7 +9648,7 @@ def _inbox_snapshot_conv_pairs(
         return pairs
     keys = [f"conversation:{user_id}:{cid}" for cid in conv_ids]
     try:
-        values = redis_client_user.mget(keys)
+        values: List[Any] = redis_client_user.mget(keys)
     except Exception:
         return pairs
     # only_fields 的字节探针：JSON 里的 key 一定是 `"字段名"` 这个字面量（字段名全 ASCII，
@@ -9895,8 +9662,8 @@ def _inbox_snapshot_conv_pairs(
         if not val:  # key 不存在 -> None，等价于旧逻辑的 exists() 为假，跳过
             continue
         if probes_b is not None:
-            probes = probes_b if isinstance(val, (bytes, bytearray)) else probes_s
-            if not any(p in val for p in probes):
+            probes = probes_b if isinstance(val, (bytes, bytearray)) else cast(Tuple[str, ...], probes_s)  # probes_s 与 probes_b 同时置值
+            if not any(p in cast(Any, val) for p in probes):
                 # 这几个字段一个都不在原始字节里 → 解出来也全是缺席。给个空 dict：
                 # 调用方 .get() 得 None，与完整解析等价，但省掉整条 blob 的 parse。
                 # 注意仍要 append —— 空 dict 表示"根 key 存在但字段缺席"（覆盖成 False），
@@ -9918,7 +9685,7 @@ async def ws_executor(websocket: WebSocket):
     device_id: Optional[str] = None
     try:
         raw = await websocket.receive_text()
-        msg = json.loads(raw) if isinstance(raw, str) else {}
+        msg: Dict[str, Any] = json.loads(raw) if isinstance(raw, str) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         if msg.get("type") != "auth":
             await websocket.send_json({"type": "auth_fail", "error": "First message must be auth"})
             return
@@ -9926,8 +9693,8 @@ async def ws_executor(websocket: WebSocket):
         device_id = (msg.get("device_id") or "").strip()
         device_name = (msg.get("device_name") or "").strip() or "UnknownDevice"
         workspace_root = (msg.get("workspace_root") or "").strip()
-        capabilities = msg.get("capabilities")
-        if not isinstance(capabilities, list):
+        capabilities: List[Any] = cast(List[Any], msg.get("capabilities"))
+        if not isinstance(capabilities, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：WS 载荷未必是 list
             capabilities = []
         if not token or not device_id:
             await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
@@ -9963,12 +9730,12 @@ async def ws_executor(websocket: WebSocket):
         prev_workspace_skills: Optional[List[Any]] = None
         if redis_client_user and redis_client_user.exists(executor_key):
             try:
-                old = json.loads(redis_client_user.get(executor_key))
-                if isinstance(old, dict):
+                old: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
+                if isinstance(old, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                     prev_registered_at = old.get("registered_at")
                     pw = old.get("workspace_skills")
                     if isinstance(pw, list):
-                        prev_workspace_skills = pw
+                        prev_workspace_skills = cast(List[Any], pw)
             except Exception:
                 pass
         if msg.get("workspace_skills") is not None:
@@ -10012,7 +9779,7 @@ async def ws_executor(websocket: WebSocket):
 
         while True:
             raw = await websocket.receive_text()
-            data = json.loads(raw) if isinstance(raw, str) else {}
+            data: Dict[str, Any] = json.loads(raw) if isinstance(raw, str) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
             if data.get("type") == "set_device_name_ack":
                 req_id = (data.get("request_id") or "").strip()
                 if req_id:
@@ -10026,8 +9793,8 @@ async def ws_executor(websocket: WebSocket):
                     executor_key = f"local_executor:{user_id}:{device_id}"
                     if redis_client_user.exists(executor_key):
                         try:
-                            payload = json.loads(redis_client_user.get(executor_key))
-                            payload["capabilities"] = [str(c) for c in caps if c]
+                            payload: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
+                            payload["capabilities"] = [str(c) for c in cast(List[Any], caps) if c]
                             payload["updated_at"] = datetime.now().isoformat()
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
@@ -10359,7 +10126,7 @@ async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[s
         return
     line = json.dumps(data, ensure_ascii=False)
     async with _terminal_routes_lock:
-        group = _terminal_routes.get(term_id)
+        group: Optional[Dict[str, Any]] = _terminal_routes.get(term_id)
         if not group or group["user_id"] != user_id or group["device_id"] != device_id:
             return  # 无客户端在看 / 归属不符：term_output 静默丢弃，执行端 scrollback 兜底
         mtype = data.get("type")
@@ -10444,7 +10211,7 @@ async def ws_terminal(websocket: WebSocket):
     # 旧版执行端（无 executor.terminal 能力）收到 term_open 会静默忽略，客户端会白等——先拒掉。
     try:
         executor_raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}") if redis_client_user else None
-        executor_caps = (json.loads(executor_raw) or {}).get("capabilities") or [] if executor_raw else []
+        executor_caps: List[Any] = (cast(Dict[str, Any], json.loads(executor_raw) or {}).get("capabilities") or []) if executor_raw else []
     except Exception:
         executor_caps = []
     if "executor.terminal" not in executor_caps:
@@ -10454,7 +10221,7 @@ async def ws_terminal(websocket: WebSocket):
     queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=512)
     client: Dict[str, Any] = {"ws": websocket, "queue": queue}
     async with _terminal_routes_lock:
-        group = _terminal_routes.get(term_id)
+        group: Optional[Dict[str, Any]] = _terminal_routes.get(term_id)
         if group is not None and group["user_id"] != user_id:
             decision = "forbidden"  # term_id 归属他人：拒绝，不接管
         elif group is not None and group["device_id"] != device_id:
@@ -10628,14 +10395,15 @@ def _conversation_skill_catalog_upsert_after_install(
     if not _flops_skills_install_relative_path_ok(rel):
         rel = _flops_default_skill_install_relative(skill_slug)
     md_rel = f"{rel}/SKILL.md"
-    cat = conv.get("skill_catalog")
-    if not isinstance(cat, list):
+    cat = cast(List[Any], conv.get("skill_catalog"))
+    if not isinstance(cat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
         cat = []
     ex_id = str(device_id or "").strip()
     merged: List[Dict[str, Any]] = []
     for e in cat:
         if not isinstance(e, dict):
             continue
+        e = cast(Dict[str, Any], e)
         if str(e.get("skill_slug") or "") == skill_slug and str(e.get("device_id") or "") == ex_id:
             continue
         merged.append(e)
@@ -10819,57 +10587,6 @@ def _handle_invoke_skill(
 
 # ── /tools/skills 搜索路由中加 redis_client 透传 ─────────────────────────────
 
-async def _skills_registry_dispatch_with_redis(function_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    """带 redis_client 参数的 registry dispatch（FlopsHub 需要 Redis）。"""
-    args = arguments if isinstance(arguments, dict) else {}
-    reg = str(args.get("registry") or "clawhub").strip().lower()
-    site = str(args.get("clawhub_site") or "").strip()
-    token = None
-    try:
-        from config import CLAWHUB_TOKEN as _t  # type: ignore
-        if _t:
-            token = str(_t).strip()
-    except Exception:
-        pass
-    proxy = None
-    try:
-        proxy = get_llm_proxy_url()
-    except Exception:
-        pass
-    if function_name == "search_skills_on_registry":
-        return await skill_system.registry.registry_search_skills(
-            registry=reg,
-            query=str(args.get("query") or args.get("q") or ""),
-            limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
-            clawhub_site=site,
-            token=token,
-            proxy=proxy,
-            redis_client=redis_client_user,
-        )
-    if function_name == "list_hot_skills_on_registry":
-        return await skill_system.registry.registry_list_skill_hotspots(
-            registry=reg,
-            sort=str(args.get("sort") or "trending"),
-            limit=_skill_registry_tool_limit(args.get("limit"), 25, 200),
-            clawhub_site=site,
-            token=token,
-            proxy=proxy,
-            redis_client=redis_client_user,
-        )
-    if function_name == "get_skill_detail_from_registry":
-        return await skill_system.registry.registry_get_skill_detail(
-            registry=reg,
-            skill_slug=str(_coalesce_skill_slug_argument(args) or ""),
-            include_versions=bool(args.get("include_versions")),
-            versions_limit=_skill_registry_tool_limit(args.get("versions_limit"), 25, 200),
-            clawhub_site=site,
-            token=token,
-            proxy=proxy,
-            redis_client=redis_client_user,
-        )
-    return {"success": False, "error": f"Unknown registry skill tool: {function_name}"}
-
-
 # ── 原来的 _conversation_apply_invoke_skill ──────────────────────────────────
 
 def _conversation_apply_invoke_skill(
@@ -10892,7 +10609,7 @@ def _conversation_apply_invoke_skill(
     conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
     if not isinstance(conv, dict):
         return
-    validated = [p.strip() for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]
+    validated = [p.strip() for p in open_tool_packages if isinstance(p, str) and _valid_skill_overlay_package_path(p)]  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
     conv["skill_tool_package_overlay"] = validated
     inj = str(body or "")
     ao = str(args_optional or "").strip()
@@ -11027,8 +10744,8 @@ async def _flops_prepare_github_skill_install(*, user_id: str, arguments: Dict[s
     try:
         raw_cached = redis_client_user.get(cache_key)
         if raw_cached:
-            rec = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
-            if isinstance(rec, dict):
+            rec: Dict[str, Any] = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
+            if isinstance(rec, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                 u = str(rec.get("url") or "").strip()
                 if u.startswith("http://") or u.startswith("https://"):
                     cos_url = u
@@ -11264,8 +10981,8 @@ async def _flops_prepare_local_install_skill(*, user_id: str, arguments: Dict[st
             try:
                 raw_cached = redis_client_user.get(cache_key)
                 if raw_cached:
-                    rec = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
-                    if isinstance(rec, dict):
+                    rec: Dict[str, Any] = json.loads(raw_cached.decode("utf-8") if isinstance(raw_cached, bytes) else raw_cached)
+                    if isinstance(rec, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                         u = str(rec.get("url") or "").strip()
                         if u.startswith("http://") or u.startswith("https://"):
                             cos_url = u
@@ -11416,6 +11133,7 @@ def _skill_install_executor_raw_error(result: Any) -> Optional[str]:
     """执行端 _flops_install_skill_extract 返回 ok:false，或 WS 层 success:false。"""
     if not isinstance(result, dict):
         return None
+    result = cast(Dict[str, Any], result)
     if result.get("success") is False:
         e = result.get("error")
         if e is None:
@@ -11494,15 +11212,15 @@ async def _executor_ws_send_set_device_name_and_wait_ack(
         return {"ok": False, "error": "executor offline"}
     req_id = uuid.uuid4().hex
     loop = asyncio.get_event_loop()
-    fut: "asyncio.Future" = loop.create_future()
+    fut: "asyncio.Future[Any]" = loop.create_future()
     _executor_set_name_pending[req_id] = fut
     try:
         await ws.send_json(
             {"type": "set_device_name", "request_id": req_id, "device_name": new_name}
         )
         try:
-            ack = await asyncio.wait_for(fut, timeout=timeout_seconds)
-            return ack if isinstance(ack, dict) else {"ok": False, "error": "invalid ack"}
+            ack: Any = await asyncio.wait_for(fut, timeout=timeout_seconds)
+            return cast(Dict[str, Any], ack) if isinstance(ack, dict) else {"ok": False, "error": "invalid ack"}
         except asyncio.TimeoutError:
             return {"ok": False, "error": "executor ack timeout"}
     except Exception as e:
@@ -11523,14 +11241,14 @@ async def _executor_cancel_inflight_for_conversation(user_id: str, conversation_
     return n
 
 
-def _bg_task_key_blobs(user_id: str, conversation_id: str) -> tuple:
+def _bg_task_key_blobs(user_id: str, conversation_id: str) -> Tuple[Optional[str], Optional[str]]:
     """读会话 root meta 的 k_conv_blob（加密对话）与绑定 agent 的 k_agent_blob（加密 agent），
     随后台任务 run_tool 下发给 executor，供其在 task_finished 时算 wire（自主起 run 用）。
     非加密 / 读不到 → 返回 (None, None)。服务端只是转发这些 K_user-包裹的 blob，不解它们。"""
     if not redis_client_user or not user_id or not conversation_id:
         return None, None
-    kcb = None
-    kab = None
+    kcb: Optional[str] = None
+    kab: Optional[str] = None
     try:
         raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
         if raw:
@@ -11540,7 +11258,7 @@ def _bg_task_key_blobs(user_id: str, conversation_id: str) -> tuple:
             bound_aid = str(meta.get("bound_agent_id") or "").strip()
             if bound_aid:
                 try:
-                    from agentf_system.storage import _agent_record_key
+                    from agentf_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
                     araw = redis_client_user.get(_agent_record_key(user_id, bound_aid))
                     if araw:
                         ameta = json.loads(araw)
@@ -11559,7 +11277,7 @@ async def _send_run_tool_and_wait_stream(
     task_id: str,
     tool_name: str,
     arguments: Dict[str, Any],
-    stream_sink: Optional[Callable[[dict], None]],
+    stream_sink: Optional[Callable[[Dict[str, Any]], None]],
     timeout_seconds: float,
     conversation_id: Optional[str] = None,
     k_conv_blob: Optional[str] = None,
@@ -11590,7 +11308,7 @@ async def _send_run_tool_and_wait_stream(
         ws = _executor_ws_connections.get(key)
     if not ws and not is_resume:
         return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
-    q: asyncio.Queue = asyncio.Queue()
+    q: "asyncio.Queue[Any]" = asyncio.Queue()
     _executor_pending_tasks[task_id] = q
     await _executor_register_inflight(user_id, conversation_id or "", task_id, device_id)
     try:
@@ -11609,7 +11327,7 @@ async def _send_run_tool_and_wait_stream(
                 payload_run["k_conv_blob"] = str(k_conv_blob).strip()
             if k_agent_blob:
                 payload_run["k_agent_blob"] = str(k_agent_blob).strip()
-            await ws.send_json(payload_run)
+            await ws.send_json(payload_run)  # pyright: ignore[reportOptionalMemberAccess] —— 非 resume 分支：上方已保证 ws 非空
         else:
             # resume：不发 run_tool，等 executor outbox replay 推 result 进 queue（由 ws_executor handler 推）。
             # 若 ws 现在还没连上（executor 还在重连），queue 会一直挂等到 executor 连上 + replay 到达。
@@ -11745,13 +11463,13 @@ async def list_local_executor_bg_tasks(
         out["ok"] = False
         out["error"] = f"rpc failed: {exc}"
         return out
-    if isinstance(result, dict):
+    if isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         if result.get("success") is False or result.get("ok") is False:
             out["ok"] = False
             out["error"] = str(result.get("error") or "executor reported failure")
         else:
             raw_tasks = result.get("tasks")
-            tasks = raw_tasks if isinstance(raw_tasks, list) else []
+            tasks: List[Any] = cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else []
             out["tasks"] = tasks
             out["count"] = int(result.get("count") or len(tasks))
     return out
@@ -11779,7 +11497,7 @@ async def get_local_executor_bg_task_detail(
     device_name = device_display_name(payload_obj, device_id)
     online = bool(state.get("online"))
     caps = payload_obj.get("capabilities")
-    caps = caps if isinstance(caps, list) else []
+    caps = cast(List[Any], caps) if isinstance(caps, list) else []
     supports_detail = "executor.task.detail" in caps
     out: Dict[str, Any] = {
         "ok": True,
@@ -11823,7 +11541,7 @@ async def get_local_executor_bg_task_detail(
         out["ok"] = False
         out["error"] = f"rpc failed: {exc}"
         return out
-    if not isinstance(result, dict):
+    if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         out["ok"] = False
         out["error"] = "executor returned unexpected payload"
         return out
@@ -11836,9 +11554,9 @@ async def get_local_executor_bg_task_detail(
         out["task"] = task if isinstance(task, dict) else None
     else:
         raw_tasks = result.get("tasks")
-        tasks = raw_tasks if isinstance(raw_tasks, list) else []
+        tasks: List[Any] = cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else []
         out["task"] = next(
-            (t for t in tasks if isinstance(t, dict) and str(t.get("task_id") or "") == task_id),
+            (cast(Dict[str, Any], t) for t in tasks if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("task_id") or "") == task_id),
             None,
         )
     if out["task"] is None:
@@ -11946,6 +11664,7 @@ async def api_skill_registry_install_to_executor(
         body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object body required")
+    body = cast(Dict[str, Any], body)
     device_id = str(body.get("device_id") or "").strip()
     if not device_id:
         raise HTTPException(status_code=400, detail="device_id is required")
@@ -11968,23 +11687,23 @@ async def api_skill_registry_install_to_executor(
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
     try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
+        executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
     executor_state = _executor_online_state(executor_data)
     if not executor_state.get("online"):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
-    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-    if not isinstance(executor_caps, list):
+    executor_caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+    if not isinstance(executor_caps, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 list
         executor_caps = []
     missing = [c for c in (LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("install_skill_on_executor") or []) if c not in executor_caps]
     if missing:
         raise HTTPException(status_code=400, detail=f"Executor missing capabilities: {missing}")
 
-    body_d = body if isinstance(body, dict) else {}
+    body_d: Dict[str, Any] = body if isinstance(body, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
     gh_url = str(body_d.get("github_url") or body_d.get("source_github_url") or "").strip()
     if gh_url:
-        arguments = {"github_url": gh_url}
+        arguments: Dict[str, Any] = {"github_url": gh_url}
         gr = str(body_d.get("github_ref") or "").strip()
         if gr:
             arguments["github_ref"] = gr
@@ -12015,7 +11734,7 @@ async def api_skill_registry_install_to_executor(
             status_code=502,
             detail=_skill_install_prep_error_detail(prep.get("error") or "Skill install preparation failed"),
         )
-    inner_args = prep.get("inner_arguments")
+    inner_args = cast(Optional[Dict[str, Any]], prep.get("inner_arguments"))
     if not isinstance(inner_args, dict):
         raise HTTPException(status_code=500, detail="Internal error: missing inner_arguments for skill install")
     task_id = uuid.uuid4().hex
@@ -12033,7 +11752,7 @@ async def api_skill_registry_install_to_executor(
     ex_err = _skill_install_executor_raw_error(result)
     if ex_err:
         _raise_skill_install_executor_http(ex_err)
-    if isinstance(result, dict) and result.get("ok") is True:
+    if isinstance(result, dict) and result.get("ok") is True:  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         try:
             slug_i = _normalize_clawhub_skill_slug(str(inner_args.get("slug") or ""))
             if slug_i and active_device_id:
@@ -12046,12 +11765,12 @@ async def api_skill_registry_install_to_executor(
                     active_device_id,
                     skill_slug=slug_i,
                     skill_md_relative=rel_i,
-                    skill_source=src_rec if isinstance(src_rec, dict) else None,
+                    skill_source=cast(Dict[str, Any], src_rec) if isinstance(src_rec, dict) else None,
                     replace_skill_source=True,
                 )
         except Exception as _e:
             logger.warning("workspace_skills redis merge after web install failed: %s", _e)
-    return result if isinstance(result, dict) else {"success": True}
+    return result if isinstance(result, dict) else {"success": True}  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
 
 
 @app.post("/api/skill-registry/uninstall-from-executor")
@@ -12071,6 +11790,7 @@ async def api_skill_registry_uninstall_from_executor(
         body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object body required")
+    body = cast(Dict[str, Any], body)
     device_id = str(body.get("device_id") or "").strip()
     skill_slug = str(body.get("skill_slug") or body.get("slug") or "").strip()
     skill_md_relative = str(body.get("skill_md_relative") or "").strip()
@@ -12097,14 +11817,14 @@ async def api_skill_registry_uninstall_from_executor(
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
     try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
+        executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
     executor_state = _executor_online_state(executor_data)
     if not executor_state.get("online"):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
-    executor_caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
-    if not isinstance(executor_caps, list):
+    executor_caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+    if not isinstance(executor_caps, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 list
         executor_caps = []
     missing = [c for c in (LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("install_skill_on_executor") or []) if c not in executor_caps]
     if missing:
@@ -12131,14 +11851,14 @@ async def api_skill_registry_uninstall_from_executor(
     if ex_err:
         _raise_executor_skill_uninstall_http(ex_err)
     slug_done = str(skill_slug or "").strip()
-    if isinstance(result, dict) and str(result.get("skill_slug") or "").strip():
+    if isinstance(result, dict) and str(result.get("skill_slug") or "").strip():  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         slug_done = str(result.get("skill_slug")).strip()
     if slug_done:
         try:
             _executor_redis_remove_workspace_skill(user_id, active_device_id, slug_done)
         except Exception:
             pass
-    return result if isinstance(result, dict) else {"ok": True}
+    return result if isinstance(result, dict) else {"ok": True}  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
 
 
 # ── 用户全局技能 API ──────────────────────────────────────────────────────────
@@ -12177,7 +11897,7 @@ async def api_install_global_skill_from_flopshub(
         body = await request.json()
     except Exception:
         body = {}
-    result = await _handle_install_global_skill(user_id, body if isinstance(body, dict) else {})
+    result = await _handle_install_global_skill(user_id, cast(Dict[str, Any], body) if isinstance(body, dict) else {})
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Install failed"))
     return result
@@ -12201,6 +11921,7 @@ async def api_skill_registry_transfer_to_global(
         body = {}
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object body required")
+    body = cast(Dict[str, Any], body)
 
     slug = _normalize_clawhub_skill_slug(
         _coalesce_skill_slug_argument(body) or str(body.get("skill_slug") or "")
@@ -12244,7 +11965,7 @@ async def api_skill_registry_transfer_to_global(
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
 
     try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
+        executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
     executor_state = _executor_online_state(executor_data)
@@ -12272,9 +11993,9 @@ async def api_skill_registry_transfer_to_global(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read skill from executor: {e}")
 
-    if not isinstance(read_result, dict) or read_result.get("ok") is not True:
+    if not isinstance(read_result, dict) or read_result.get("ok") is not True:  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         err = ""
-        if isinstance(read_result, dict):
+        if isinstance(read_result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上
             err = str(read_result.get("error") or read_result.get("message") or "")
         raise HTTPException(
             status_code=400,
@@ -12382,6 +12103,7 @@ async def api_admin_flopshub_publish(
         raise HTTPException(status_code=400, detail="JSON body required")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON object body required")
+    body = cast(Dict[str, Any], body)
     slug = str(body.get("slug") or "").strip()
     if not slug:
         raise HTTPException(status_code=400, detail="slug is required")
@@ -12392,7 +12114,7 @@ async def api_admin_flopshub_publish(
     name = str(body.get("name") or slug)
     description = str(body.get("description") or "")
     version = str(body.get("version") or "1.0.0")
-    tags = body.get("tags") if isinstance(body.get("tags"), list) else []
+    tags: List[Any] = cast(List[Any], body.get("tags")) if isinstance(body.get("tags"), list) else []
 
     # AI 自动评估 is_pure_prompt（不阻断发布）
     purity_result: Dict[str, Any] = {}
@@ -12457,9 +12179,10 @@ async def api_admin_flopshub_upload_and_publish(
     # 上传到 COS
     try:
         cos_url = await asyncio.to_thread(
-            bytes_to_cos_url,
+            bytes_to_cos_url,  # pyright: ignore[reportUnknownArgumentType] —— flow_upload 子模块未标注类型
             zip_bytes,
-            f"flopshub/{slug}/{version}/{slug}.zip",
+            folder_name=f"flopshub/{slug}/{version}/",
+            object_name=f"{slug}.zip",
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"COS upload failed: {e}")
@@ -12532,7 +12255,7 @@ async def api_admin_flopshub_delete(
 
 
 @app.get("/api/validate_login")
-async def validate_login_get(user_id: str = "", access_token: str = ""):
+async def validate_login_get(user_id: str = "", access_token: str = "") -> Dict[str, Any]:
     """GET 版登录校验（query: user_id + access_token），对齐 FlopsWeb userSystem 前端
     （core/api.js validateLogin 用 GET）。与 user_system 子模块的 POST(cookie/SSO) 版并存——
     POST 与 GET 是同路径不同方法，FastAPI 各自路由，互不影响。
@@ -12544,7 +12267,7 @@ async def validate_login_get(user_id: str = "", access_token: str = ""):
     if redis_client_user is None:
         raise HTTPException(status_code=503, detail="user store not ready")
     try:
-        authed, device_name = check_access_token(tok, uid, redis_client_user)
+        authed, device_name = cast(Tuple[bool, str], check_access_token(tok, uid, cast(Redis, redis_client_user)))  # user_system 未标注类型；按 redis.Redis 标注取连接
     except Exception:
         authed, device_name = False, ""
     if not authed:
@@ -12552,7 +12275,7 @@ async def validate_login_get(user_id: str = "", access_token: str = ""):
     raw = redis_client_user.get(f"user:{uid}")
     if not raw:
         raise HTTPException(status_code=404, detail="User not found")
-    user = json.loads(raw)
+    user: Dict[str, Any] = json.loads(raw)
     _sensitive = {
         "password",
         "srp_salt",
@@ -12577,18 +12300,18 @@ async def create_conversation(
       - bound_agent_id: <逻辑 agent>（Web 新会话页选用）
       - flowtask_project_id: <FlowTask 项目 id>（Web 在某项目展开下"+ 新对话"时携带）
     """
-    body: dict = {}
+    body: Dict[str, Any] = {}
     try:
         body = await request.json()
     except Exception:
         body = {}
-    if not isinstance(body, dict):
+    if not isinstance(body, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：请求体未必是 JSON object
         body = {}
 
     conversation_id = uuid.uuid4().hex
     now = datetime.now().isoformat()
     
-    meta = {
+    meta: Dict[str, Any] = {
         "id": conversation_id,
         "user_id": user_id,
         "title": "新对话",
@@ -12673,7 +12396,6 @@ async def create_conversation(
             target_folder_id = s
             meta["flowtask_folder_id"] = s
 
-    key = f"conversation:{user_id}:{conversation_id}"
     create_empty_conversation(redis_client_user, user_id, conversation_id, meta)
     conversation = hybrid_store.load_merged_conversation(
         redis_client_user, user_id, conversation_id
@@ -12681,7 +12403,7 @@ async def create_conversation(
     
     # 添加到用户对话列表
     conversations_key = f"conversations:{user_id}"
-    redis_client_user.sadd(conversations_key, conversation_id)
+    redis_client_user.sadd(conversations_key, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
 
     if raw_proj:
         add_conversation_to_flowtask_project(
@@ -12748,7 +12470,7 @@ async def continue_conversation(
             src_meta = json.loads(blob) if blob else {}
     except Exception:
         src_meta = {}
-    if not isinstance(src_meta, dict):
+    if not isinstance(src_meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         src_meta = {}
     src_encrypted = bool(src_meta.get("encrypted"))
 
@@ -12830,7 +12552,6 @@ async def continue_conversation(
 
     # 装配返回：跟 POST /api/conversations 的返回形态对齐
     new_cid = result["id"]
-    new_key = f"conversation:{user_id}:{new_cid}"
     conversation = hybrid_store.load_merged_conversation(
         redis_client_user, user_id, new_cid
     )
@@ -12856,17 +12577,20 @@ def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, An
     """列表接口附带轻量 client_context（无 hints），供 FlowDoc 等按文档过滤会话。"""
     if not isinstance(cc, dict):
         return None
+    cc = cast(Dict[str, Any], cc)
     out: Dict[str, Any] = {}
     for k in ("schema_version", "surface", "integration"):
         if k in cc and cc[k] is not None:
             out[k] = cc[k]
     cw = cc.get("cowriter")
     if isinstance(cw, dict):
+        cw = cast(Dict[str, Any], cw)
         cow: Dict[str, Any] = {}
         if cw.get("mode") is not None:
             cow["mode"] = cw["mode"]
         ad = cw.get("active_document")
         if isinstance(ad, dict):
+            ad = cast(Dict[str, Any], ad)
             doc: Dict[str, Any] = {}
             if ad.get("id") is not None:
                 doc["id"] = ad["id"]
@@ -13025,10 +12749,10 @@ async def get_conversations(
         if sql_window:
             # 多取 1 条只为判 has_more，不进响应
             batch = hybrid_store.list_user_conversations_slice(
-                user_id, int(limit) + 1, offset
+                user_id, int(cast(int, limit)) + 1, offset  # sql_window 蕴含 limit is not None
             )
-            has_more = len(batch) > int(limit)
-            for raw_conv in batch[: int(limit)]:
+            has_more = len(batch) > int(cast(int, limit))
+            for raw_conv in batch[: int(cast(int, limit))]:
                 item = _project(raw_conv)
                 if item is not None:
                     conversations.append(item)
@@ -13113,7 +12837,7 @@ async def get_conversations(
             )
         except Exception:
             _root_pairs = []
-        _root_by_cid = {cid: cd for cid, cd in _root_pairs if isinstance(cd, dict)}
+        _root_by_cid = {cid: cd for cid, cd in _root_pairs if isinstance(cd, dict)}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         for _c in conversations:
             _rd = _root_by_cid.get(_c["id"])
             if _rd is None:
@@ -13165,7 +12889,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
         # connect() failed 111 + 进程满核）。与 _redis_get_conversation_json_for_api 同款处理。
         # 一次 MGET 同时算出 running / unread 两份，避免重复取数。
-        def _both_snapshots() -> tuple:
+        def _both_snapshots() -> Tuple[Dict[str, bool], Dict[str, bool], Any]:
             run_out: Dict[str, bool] = {}
             unread_out: Dict[str, bool] = {}
             # 同样只读这两个字段：SSE 每次连接/重连都要跑这段，全量 parse 是纯浪费
@@ -13209,7 +12933,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
     )
 
 
-def _redis_get_conversation_json_for_api(r: Redis, key: str) -> Optional[dict]:
+def _redis_get_conversation_json_for_api(r: "SyncRedisLike", key: str) -> Optional[Dict[str, Any]]:
     """在默认线程池执行，避免同步 Redis/SQLite 阻塞 asyncio 事件循环。
 
     现走 HybridStore：cache-aside conv meta + SQLite messages + SQLite compactions。
@@ -13222,29 +12946,15 @@ def _redis_get_conversation_json_for_api(r: Redis, key: str) -> Optional[dict]:
     return hybrid_store.load_merged_conversation(r, uid, cid)
 
 
-def _redis_set_conversation_json_for_api(r: Redis, key: str, conversation: dict) -> None:
+def _redis_set_conversation_json_for_api(r: "SyncRedisLike", key: str, conversation: Dict[str, Any]) -> None:
     save_merged_conversation(r, key, conversation)
-
-
-def _conversation_messages_are_ciphertext_only(messages: Any) -> bool:
-    """只读 GET 路径无 K_conv 时，E2E 会话每条 content 是定长占位符
-    `[encrypted content — needs decryption client-side]`，真正文在 content_ciphertext。
-    任一条仍带 content_ciphertext 即说明此快照未解密 → 不能在占位符上算上下文投影
-    （那等于数"尾部有多少条消息"，与真实正文大小完全脱钩）。
-    chat_stream 走 decrypt_message_for_use（pop 掉 ciphertext）→ 解密后不再带该字段。"""
-    if not isinstance(messages, list):
-        return False
-    for m in messages:
-        if isinstance(m, dict) and m.get("content_ciphertext"):
-            return True
-    return False
 
 
 # GET 会话 messages 分页：省略 messages_limit 时保持全量（旧客户端）；仍从 Redis 读整段 JSON，主要减少下行与浏览器解析。
 FLOPS_API_MESSAGES_MAX_LIMIT = 500
 
 
-def _count_non_meta_users(raw: list, end_exclusive: int) -> int:
+def _count_non_meta_users(raw: List[Any], end_exclusive: int) -> int:
     """raw[0:end_exclusive] 中非 isMeta user 的条数。
     供 messages_window 暴露给 client，client 用它把 windowed user 序号转成全局序号
     （regenerate 的 after_user_index 是按全局序号定位的）。"""
@@ -13255,10 +12965,10 @@ def _count_non_meta_users(raw: list, end_exclusive: int) -> int:
     return n
 
 
-def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> None:
+def _flops_apply_messages_window(out: Dict[str, Any], messages_limit: Optional[int]) -> None:
     """在 out 上原地设置 messages 与 messages_window；messages_limit 为 None 或 <=0 表示不裁剪。"""
-    raw = out.get("messages")
-    if not isinstance(raw, list):
+    raw = cast(List[Any], out.get("messages"))
+    if not isinstance(raw, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
         out["messages"] = []
         out["messages_window"] = {
             "total": 0,
@@ -13294,13 +13004,7 @@ def _flops_apply_messages_window(out: dict, messages_limit: Optional[int]) -> No
 
 
 
-def _is_root_conversation_redis_key(key: Any) -> bool:
-    """排除 message_order / compaction_order 等子 key，仅根 conversation:uid:cid。"""
-    ks = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-    return ks.startswith("conversation:") and ks.count(":") == 2
-
-
-def _merge_conv_meta_from_redis_meta_key(conversation: dict, r: Redis, key: str) -> None:
+def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncRedisLike", key: str) -> None:
     """把 Redis 根 key 上的会话级字段并入 conversation（根 key 仅存元数据）。供保存前与工具并行写 meta 对齐。"""
     try:
         raw = r.get(key)
@@ -13388,7 +13092,7 @@ async def get_conversation(
     _g0 = time.monotonic()
     key = f"conversation:{user_id}:{conversation_id}"
     conversation = await asyncio.to_thread(
-        _redis_get_conversation_json_for_api, redis_client_user, key
+        _redis_get_conversation_json_for_api, redis_client_user, key  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
     )
     _g_load = time.monotonic()
     if conversation is None:
@@ -13400,7 +13104,7 @@ async def get_conversation(
     # 都靠 _merge_conv_meta_from_redis_meta_key 把根 key meta 并回来，唯独本全量 GET 漏了——导致
     # active_chat_v2_run_id 读不到，跨设备 follow 改走全量 refetch 后接收端拿不到 run_id、restore
     # effect 不订阅实时流（用户消息能显示但 agent 流卡死的直接根因）。补上同款并入，再做 unread/sanitize。
-    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)
+    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)  # pyright: ignore[reportArgumentType] —— 同上
 
     # sanitize 会就地删掉 active_chat_v2_run_id；广播前先抓住它，否则 conversation_run 事件丢 run_id。
     _sanitize_run_id = str(conversation.get("active_chat_v2_run_id") or "").strip() or None
@@ -13420,8 +13124,8 @@ async def get_conversation(
         # 大会话是 O(n) 全量重写，实测 ~2900 条 ≈ 3.2s）。与 _chat_v2_clear_redis_active_run
         # 的"只改根 meta，不用 save_merged_conversation"同款。
         try:
-            root = json.loads(redis_client_user.get(key))
-            if isinstance(root, dict):
+            root: Dict[str, Any] = json.loads(redis_client_user.get(key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+            if isinstance(root, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                 # mark_read=False 时 dirty 只来自 sanitize（上面已不动 unread），此处整块不落库：
                 # 既不能 pop chat_v2_unread（否则后台刷新把未读清掉），也不能 pop
                 # active_chat_v2_run_id —— 否则 worker 随后 _chat_v2_clear_redis_active_run 的
@@ -13430,16 +13134,16 @@ async def get_conversation(
                     root.pop("chat_v2_unread", None)
                     root.pop("active_chat_v2_run_id", None)
                     root.pop("active_chat_v2_run_started_at", None)
-                    redis_client_user.set(key, json.dumps(root, ensure_ascii=False))
+                    redis_client_user.set(key, json.dumps(root, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             else:
                 # 退化防御：root 不是 dict（不该发生），走一次全量
                 await asyncio.to_thread(
-                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation
+                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType] —— 同上
                 )
         except Exception:
             # 连 Redis 都读不了，保守走全量
             await asyncio.to_thread(
-                _redis_set_conversation_json_for_api, redis_client_user, key, conversation
+                _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType] —— 同上
             )
     _g_sanitize = time.monotonic()
     ba = str(conversation.get("bound_agent_id") or "").strip()
@@ -13464,7 +13168,7 @@ async def get_conversation(
     # 为读快照：system 的唯一定义在 Runner，GET 不再有第二份拼法。标 source=snapshot + as_of
     # 供客户端展示「截至…」；从未跑过 run / 快照未落地 → plaintext_available False，客户端用
     # SSE 缓存（lastGoodProjectionRef）兜底。
-    _proj_snap = conversation.get("context_projection_snapshot")
+    _proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))
     if isinstance(_proj_snap, dict) and (
         _proj_snap.get("total_projection_tokens") is not None
         or _proj_snap.get("verbatim_tail_l1_chars") is not None
@@ -13499,7 +13203,7 @@ async def get_conversation(
     _gettime_probe_logger.info(
         "[GETTIME] cid=%s n_msg=%d | load=%.3f sanitize=%.3f agentprof=%.3f proj=%.3f tail=%.3f | TOTAL=%.3f",
         conversation_id,
-        len(out.get("messages") or []) if isinstance(out.get("messages"), list) else -1,
+        len(cast(List[Any], out.get("messages")) or []) if isinstance(out.get("messages"), list) else -1,
         _g_load - _g0,
         _g_sanitize - _g_load,
         _g_agentprof - _g_sanitize,
@@ -13557,7 +13261,7 @@ async def get_conversation_meta(
     # 端点漏了——导致 active_chat_v2_run_id 永远读不到，跨设备 follow 的接收端拿不到 run_id
     # 而不订阅实时流（Desktop→Web inbox 不工作的直接根因）。补上同款并入，再做 sanitize。
     _meta_root_key = f"conversation:{user_id}:{conversation_id}"
-    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, _meta_root_key)
+    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, _meta_root_key)  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
 
     # 仅修正返回 payload 的进行中状态，**不回写**（payload 无 messages，save 会
     # 用空 snapshot 覆盖 message_order）。
@@ -13599,12 +13303,12 @@ async def get_conversation_messages_before(
     """
     key = f"conversation:{user_id}:{conversation_id}"
     conv = await asyncio.to_thread(
-        _redis_get_conversation_json_for_api, redis_client_user, key
+        _redis_get_conversation_json_for_api, redis_client_user, key  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
     )
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    raw = conv.get("messages")
-    if not isinstance(raw, list):
+    raw = cast(List[Any], conv.get("messages"))
+    if not isinstance(raw, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
         raw = []
     total = len(raw)
     n = min(before_index, total)
@@ -13678,11 +13382,11 @@ async def trigger_video_preview(
         if _st == "skipped" and existing.get("reason") == "codec_already_universally_compatible":
             return {"preview": existing}
 
-    pending_state = {"state": "pending", "updated_at": datetime.now().isoformat()}
+    pending_state: Dict[str, Any] = {"state": "pending", "updated_at": datetime.now().isoformat()}
     filename = str(body.get("filename") or "").strip()
     mime_type = str(body.get("mime_type") or "video/mp4").strip().lower()
 
-    def _mark_pending_and_enqueue() -> dict:
+    def _mark_pending_and_enqueue() -> Dict[str, Any]:
         _patch_url_video_preview(redis_client_user, url, pending_state)
         _enqueue_video_preview_job(
             "",  # 没有 conv 上下文：只写 URL sidecar
@@ -13727,16 +13431,16 @@ async def upgrade_conversation_to_encrypted(
     k_conv_blob = (body.get("k_conv_blob") or "").strip()
     if not k_conv_blob:
         raise HTTPException(status_code=400, detail="k_conv_blob 必填")
-    encrypted_messages = body.get("messages")
-    if not isinstance(encrypted_messages, list):
+    encrypted_messages = cast(List[Any], body.get("messages"))
+    if not isinstance(encrypted_messages, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：请求体字段未必是 list
         raise HTTPException(status_code=400, detail="messages 必填且为 list")
     # 读现有 meta
     raw = redis_client_user.get(key)
     try:
-        meta = json.loads(raw) if raw else {}
+        meta: Dict[str, Any] = json.loads(raw) if raw else {}
     except Exception:
         meta = {}
-    if not isinstance(meta, dict):
+    if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         raise HTTPException(status_code=500, detail="对话元数据损坏")
     if meta.get("encrypted"):
         raise HTTPException(status_code=409, detail="对话已是加密状态，不需要重复升级")
@@ -13827,7 +13531,7 @@ async def post_conversation_cowriter_layout(
         ids_raw = body.get("doc_ids") if isinstance(body.get("doc_ids"), list) else body.get("cowriterDocIds")
         if not isinstance(ids_raw, list):
             ids_raw = []
-        doc_ids = list(dict.fromkeys([str(x).strip() for x in ids_raw if str(x).strip()]))
+        doc_ids = list(dict.fromkeys([str(x).strip() for x in cast(List[Any], ids_raw) if str(x).strip()]))
         active = str(body.get("active_doc_id") or body.get("cowriterActiveDocId") or "").strip()
         if active and active not in doc_ids:
             doc_ids.append(active)
@@ -13850,7 +13554,7 @@ async def post_conversation_cowriter_layout(
         ids_raw = body.get("project_ids") if isinstance(body.get("project_ids"), list) else body.get("projectIds")
         if not isinstance(ids_raw, list):
             ids_raw = []
-        proj_ids = list(dict.fromkeys([str(x).strip() for x in ids_raw if str(x).strip()]))
+        proj_ids = list(dict.fromkeys([str(x).strip() for x in cast(List[Any], ids_raw) if str(x).strip()]))
         active = str(body.get("active_project_id") or body.get("activeProjectId") or "").strip()
         if active and active not in proj_ids:
             proj_ids.append(active)
@@ -13866,7 +13570,7 @@ async def post_conversation_cowriter_layout(
             # 供刷新/重开会话恢复文件 tab。可选字段：仅当客户端显式带 open_files 时才写（coplanner 不带，不受影响）。
             of_raw = body.get("open_files") if isinstance(body.get("open_files"), list) else body.get("openFiles")
             if isinstance(of_raw, list):
-                open_files = list(dict.fromkeys([str(x).strip() for x in of_raw if str(x).strip()]))
+                open_files = list(dict.fromkeys([str(x).strip() for x in cast(List[Any], of_raw) if str(x).strip()]))
                 af = str(body.get("active_file") or body.get("activeFile") or "").strip()
                 slot["open_files"] = open_files
                 slot["active_file"] = (af if af in open_files else (open_files[0] if open_files else None)) or None
@@ -13881,7 +13585,7 @@ async def post_conversation_cowriter_layout(
             # 文件树展开状态：可选字段，显式带则写，未带则沿用旧值不丢（与 safe_mode 同款模式）。
             ek_raw = body.get("expanded_keys") if isinstance(body.get("expanded_keys"), list) else body.get("expandedKeys")
             if isinstance(ek_raw, list):
-                slot["expanded_keys"] = list(dict.fromkeys([str(x) for x in ek_raw]))
+                slot["expanded_keys"] = list(dict.fromkeys([str(x) for x in cast(List[Any], ek_raw)]))
             # cocoder 保护模式（Safe Mode）：开启后前端停自动保存。显式带则写，未带则沿用旧值不丢。
             if layout_mode == "cocoder":
                 sm = body.get("safe_mode")
@@ -13890,7 +13594,7 @@ async def post_conversation_cowriter_layout(
                 if sm is not None:
                     slot["safe_mode"] = bool(sm)
                 else:
-                    _prev_cocoder = bucket.get("cocoder") if isinstance(bucket.get("cocoder"), dict) else {}
+                    _prev_cocoder: Dict[str, Any] = cast(Dict[str, Any], bucket.get("cocoder")) if isinstance(bucket.get("cocoder"), dict) else {}
                     if isinstance(_prev_cocoder.get("safe_mode"), bool):
                         slot["safe_mode"] = _prev_cocoder["safe_mode"]
             bucket[layout_mode] = slot
@@ -13937,8 +13641,8 @@ async def post_conversation_flowtask_project(
         raw_meta = redis_client_user.get(key)
         if raw_meta:
             meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
-            meta_obj = json.loads(meta_blob) if meta_blob else {}
-            if isinstance(meta_obj, dict):
+            meta_obj: Dict[str, Any] = json.loads(meta_blob) if meta_blob else {}
+            if isinstance(meta_obj, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                 v = meta_obj.get("flowtask_project_id")
                 if isinstance(v, str) and v.strip():
                     prev_ftpid = v.strip()
@@ -14097,13 +13801,13 @@ async def post_conversation_title(
 @app.post("/api/conversations/{conversation_id}/cancel")
 async def cancel_conversation(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
     """取消当前对话的执行：协作信号 + 强制结束 chat_v2 worker，清理 active_chat_v2_run_id（避免仅发信号仍 409）。"""
     key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(key):
+    if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     device_id = (request.get("device_id") or "").strip() or (x_flops_device_id or "").strip()
@@ -14140,7 +13844,7 @@ async def cancel_conversation(
 @app.post("/api/conversations/{conversation_id}/safety/decision")
 async def submit_sensitive_review_decision(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
@@ -14154,14 +13858,14 @@ async def submit_sensitive_review_decision(
         raise HTTPException(status_code=400, detail="review_id and decision(approve|reject) are required")
 
     conv_key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(conv_key):
+    if not redis_client_user.exists(conv_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
-    if not redis_client_user.exists(review_key):
+    if not redis_client_user.exists(review_key):  # pyright: ignore[reportOptionalMemberAccess] —— 同上
         raise HTTPException(status_code=404, detail="Sensitive review request not found or expired")
 
-    review_payload = json.loads(redis_client_user.get(review_key))
+    review_payload: Dict[str, Any] = json.loads(redis_client_user.get(review_key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
     status = review_payload.get("status")
     if status != "pending":
         return {
@@ -14177,7 +13881,7 @@ async def submit_sensitive_review_decision(
     review_payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
     # 挂起态记录用长 TTL（允许事后很久才回应）；老路径仍用短 TTL。
     _review_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS
-    redis_client_user.set(review_key, json.dumps(review_payload), ex=_review_ttl)
+    redis_client_user.set(review_key, json.dumps(review_payload), ex=_review_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
 
     # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
@@ -14197,7 +13901,7 @@ async def submit_sensitive_review_decision(
 @app.post("/api/conversations/{conversation_id}/ask/answer")
 async def submit_ask_user_question_answer(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id")
 ):
@@ -14205,22 +13909,22 @@ async def submit_ask_user_question_answer(
 
     answers: [{header, question, answer}]（answer 为所选 label 拼接或自由文本）。
     每会话至多一个待回应提问，故按会话定位，无需 question_id。"""
-    answers = request.get("answers")
+    answers = cast(List[Any], request.get("answers"))
     # 挂起/恢复模式下，加密对话续起需要客户端在回应时重发 k_conv_wire（零知识，服务端不持久持钥）。
     k_conv_wire = str(request.get("k_conv_wire") or "").strip() or None
     k_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
-    if not isinstance(answers, list) or not answers:
+    if not isinstance(answers, list) or not answers:  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：请求体字段未必是 list
         raise HTTPException(status_code=400, detail="answers (non-empty list) required")
 
     conv_key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(conv_key):
+    if not redis_client_user.exists(conv_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     aq_key = _get_ask_user_question_key(user_id, conversation_id)
-    if not redis_client_user.exists(aq_key):
+    if not redis_client_user.exists(aq_key):  # pyright: ignore[reportOptionalMemberAccess] —— 同上
         raise HTTPException(status_code=404, detail="No pending question (expired or already answered)")
 
-    payload = json.loads(redis_client_user.get(aq_key))
+    payload: Dict[str, Any] = json.loads(redis_client_user.get(aq_key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
     if payload.get("status") != "pending":
         return {"ok": True, "status": payload.get("status"), "message": "already resolved"}
 
@@ -14229,7 +13933,7 @@ async def submit_ask_user_question_answer(
     payload["resolved_at"] = datetime.now().isoformat()
     payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
     _aq_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else ASK_USER_QUESTION_TTL_SECONDS
-    redis_client_user.set(aq_key, json.dumps(payload), ex=_aq_ttl)
+    redis_client_user.set(aq_key, json.dumps(payload), ex=_aq_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
 
     # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
@@ -14261,14 +13965,14 @@ def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -
     """加密对话：从请求 k_conv_wire 解出 K_conv（用于入队时加密 content 落盘）；非加密返回 None。失败 400。"""
     try:
         raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}") if redis_client_user else None
-        meta = json.loads(raw) if raw else {}
+        meta: Dict[str, Any] = json.loads(raw) if raw else {}
     except Exception:
         meta = {}
     if not bool(meta.get("encrypted")):
         return None
     wire = ""
-    if isinstance(request, dict) and isinstance(request.get("k_conv_wire"), str):
-        wire = request.get("k_conv_wire").strip()
+    if isinstance(request, dict) and isinstance(cast(Dict[str, Any], request).get("k_conv_wire"), str):
+        wire = str(cast(Dict[str, Any], request).get("k_conv_wire")).strip()  # 上一行已校验为 str，str() 为恒等
     if not wire:
         raise HTTPException(status_code=400, detail="encrypted conversation requires k_conv_wire")
     try:
@@ -14286,7 +13990,7 @@ def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -
 @app.post("/api/conversations/{conversation_id}/send_queue")
 async def enqueue_send_message(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
 ):
@@ -14375,7 +14079,7 @@ async def _spawn_send_queue_drain_run(
             except Exception:
                 _can_reuse = False
         conv_raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
-        _conv_meta = json.loads(conv_raw) if conv_raw else {}
+        _conv_meta: Dict[str, Any] = json.loads(conv_raw) if conv_raw else {}
         if (
             bool(_conv_meta.get("encrypted"))
             and not (k_conv_wire and k_conv_wire.strip())
@@ -14405,9 +14109,9 @@ async def _spawn_send_queue_drain_run(
         await chat_stream(
             conversation_id=conversation_id,
             request=body,
-            http_request=None,
+            http_request=None,  # pyright: ignore[reportArgumentType] —— 内部自调用不带 HTTP 传输层事实（见 chat_stream 文档）
             user_id=user_id,
-            x_flops_device_id=None,
+            x_flops_device_id=None,  # pyright: ignore[reportArgumentType] —— 同上
         )
     except HTTPException as he:
         # 落文件日志（bg_trigger.log）：console 会被滚掉，静默失败排查过一次就够了。
@@ -14421,7 +14125,7 @@ async def _spawn_send_queue_drain_run(
 
 
 @app.get("/api/conversations/{conversation_id}/send_queue")
-async def get_send_queue(conversation_id: str, user_id: str = Depends(get_current_user_id)):
+async def get_send_queue(conversation_id: str, user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """列出待发队列（content_ciphertext，由客户端用自己的 K_conv 解密显示）。"""
     if not redis_client_user:
         return {"ok": True, "items": []}
@@ -14450,7 +14154,7 @@ async def inject_send_queue_item_endpoint(
     try:
         # 只需 active_chat_v2_run_id：直接读根 key（权威源），不装载消息
         _raw_m = redis_client_user.get(key)
-        conv = json.loads(_raw_m) if _raw_m else {}
+        conv: Dict[str, Any] = json.loads(_raw_m) if _raw_m else {}
     except Exception:
         conv = {}
     if not str(conv.get("active_chat_v2_run_id") or "").strip():
@@ -14465,7 +14169,7 @@ async def inject_send_queue_item_endpoint(
     # 队列并起 drain run，别让它躺到下一轮才冒出来。
     try:
         _still = str(
-            (json.loads(redis_client_user.get(key) or "{}") or {}).get("active_chat_v2_run_id") or ""
+            cast(Dict[str, Any], json.loads(redis_client_user.get(key) or "{}") or {}).get("active_chat_v2_run_id") or ""
         ).strip()
     except Exception:
         _still = ""
@@ -14497,7 +14201,7 @@ async def inject_send_queue_item_endpoint(
 #  normalizes both so downstream consumers (run.append / SSE-encrypt) only ever
 #  see strings.
 # ─────────────────────────────────────────────────────────────────────────────
-def to_sse(event) -> str:
+def to_sse(event: Any) -> str:
     """Serialize one kernel event to its SSE ``data:`` frame (byte-faithful)."""
     e = event
     if isinstance(e, _ev.TextDelta):
@@ -14548,7 +14252,7 @@ def to_sse(event) -> str:
     raise TypeError(f"to_sse: unknown event type {type(e).__name__}")
 
 
-async def _sse_serialize(gen):
+async def _sse_serialize(gen: AsyncIterator[Any]) -> AsyncIterator[str]:
     """Normalize a mixed stream of SSE strings + kernel events to SSE strings.
 
     Pass-through for ``str`` (already-formatted frames not yet converted);
@@ -14570,13 +14274,13 @@ def _open_conversation_session_log(user_id: str, conversation_id: str):
         return None
 
 
-def _regenerate_confirm_detail(req, session, exc: TruncationNeedsConsent) -> dict:
+def _regenerate_confirm_detail(req: ChatRequest, session: FlopsSession, exc: TruncationNeedsConsent) -> Dict[str, Any]:
     """内核 TruncationNeedsConsent → 产品 409 payload（重答确认流）。
 
     计数一律取自异常（内核用 FlopsSession.is_user_turn 判定，与前端 after_user_index
     口径一致——守卫只在真丢独立用户回合时才抛，绝不会出现「0 条」凭空确认）。
     user 锚再补 preview 等确认框字段。"""
-    detail = {
+    detail: Dict[str, Any] = {
         "error": "non_latest_regenerate_requires_confirm",
         "message": (
             "重新处理的锚点之后还有用户消息，继续会丢掉它们。"
@@ -14593,7 +14297,7 @@ def _regenerate_confirm_detail(req, session, exc: TruncationNeedsConsent) -> dic
     turns = session.user_turns()
     n = req.after_user_index if (req.after_user_index is not None
                                  and 0 <= req.after_user_index < len(turns)) else len(turns) - 1
-    from tools.message_normalize import _extract_text_from_message_content as _txt
+    from tools.message_normalize import _extract_text_from_message_content as _txt  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     detail["after_user_index"] = n
     detail["latest_user_index"] = len(turns) - 1
     detail["target_preview"] = (_txt(session.messages[turns[n]].get("content") or "") or "")[:120] if turns else ""
@@ -14617,7 +14321,7 @@ def _flops_session_log_open(user_id: str, conversation_id: str):
     return _Handle()
 
 
-def _sse_response(stream, *, force_kconv: Optional[bytes] = None) -> StreamingResponse:
+def _sse_response(stream: AsyncIterator[str], *, force_kconv: Optional[bytes] = None) -> StreamingResponse:
     """SSE 出口统一形状。加密对话把每个 chunk 整体加密成 encrypted_chunk（客户端用 K_conv
     解开还原内层 JSON 分发），明文对话 pass-through。force_kconv 显式带钥 —— contextvar
     在 worker task 里可能丢，不能依赖环境。"""
@@ -14645,7 +14349,7 @@ async def _chat_v2_clear_stale_active_marker(
     if not run_id_from_client:
         return
     try:
-        conv_stale = _conversation_store.load(user_id, conversation_id)
+        conv_stale = _conversation_store.load(user_id, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— startup 接线后必非 None
         if (
             conv_stale
             and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
@@ -14660,24 +14364,10 @@ async def _chat_v2_clear_stale_active_marker(
 
 
 
-def _chat_v2_prelude_chunks(run_id: str, internal_resume: bool) -> list:
-    """订阅流首帧。普通 run：v2_run（给前端可重连的 run_id；旧前端忽略未知事件类型）。
-    internal_resume（重启续跑）：v2_step_rollback —— buffer 里可能有上一进程未写完的
-    partial assistant content，前端应清空未 step_complete 的 partial chunks（避免 LLM
-    重跑后拼接重复；旧前端不识别会显示重复，协议过渡期可接受）。"""
-    if internal_resume:
-        return [
-            f"data: {json.dumps({'type': 'v2_step_rollback', 'run_id': run_id, 'reason': 'reload_resume'}, ensure_ascii=False)}\n\n"
-        ]
-    return [
-        f"data: {json.dumps({'type': 'v2_run', 'run_id': run_id, 'done': False, 'server_version': SERVER_VERSION})}\n\n"
-    ]
-
-
 @app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     http_request: Request,
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
@@ -14691,12 +14381,12 @@ async def chat_stream(
     _req = parse_chat_request(
         request,
         device_header=x_flops_device_id,
-        client_ip=(
-            _get_client_ip_from_request(http_request) if http_request is not None else "internal"
+        client_ip=(  # pyright: ignore[reportArgumentType] —— 解析可得 None（历史行为原样透传）；需在 request_intent 侧标 Optional
+            _get_client_ip_from_request(http_request) if http_request is not None else "internal"  # pyright: ignore[reportUnnecessaryComparison] —— 内部自调用传 None（见 docstring）
         ),
         authorization=(
             (http_request.headers.get("Authorization") or "").strip()
-            if http_request is not None else ""
+            if http_request is not None else ""  # pyright: ignore[reportUnnecessaryComparison] —— 同上
         ),
     )
     authorization = _req.authorization
@@ -14718,14 +14408,14 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
         key = f"conversation:{user_id}:{conversation_id}"
-        if not redis_client_user.exists(key):
+        if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
         # 每请求密钥解包（conversation_system/request_keys）：零知识 —— 服务端不持钥，
         # K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开放进 contextvar，
         # 本请求生命周期内使用，finally 还原。判断不出加密状态一律 503 拒绝。
-        from agentf_system.storage import _agent_record_key
+        from agentf_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
         # internal_key_reuse：撤标后复查 spawn 的 drain run —— 它由 create_task 从上一个
         # run 的 worker context 里复制而来，K_conv/K_agent contextvar 还在，直接复用而不
         # 要求 wire（wire 缺失被吞成 400 正是 d56d909 那类「消息搁浅」的来源）。
@@ -14735,10 +14425,10 @@ async def chat_stream(
             _req.body.get("internal_key_reuse") and _req.intent.is_internal
         )
         _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
-            conv_raw_meta=redis_client_user.get(key),
+            conv_raw_meta=redis_client_user.get(key),  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             body=_req.body,
             internal_resume=_req.internal_resume or _internal_key_reuse,
-            load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),
+            load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             log=logger,
             log_prefix=f"[{request_id}] ",
         )
@@ -14777,11 +14467,12 @@ async def chat_stream(
         )
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
+        session = cast(FlopsSession, session)  # runtime.session_class=FlopsSession（构建期装配）
         # 装载一致性断言（2026-07-24 排查「大会话每轮丢上一轮问答」）：load 出的消息数
         # 与 message_order 不一致 = 读写分家，随后的等长全量重写会把缺失版写回去抹掉
         # 上一轮 —— 必须当场现形。
         try:
-            _order_n = int(redis_client_user.llen(f"conversation:{user_id}:{conversation_id}:message_order") or 0)
+            _order_n = int(redis_client_user.llen(f"conversation:{user_id}:{conversation_id}:message_order") or 0)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             if _order_n and abs(_order_n - len(session.messages)) > 0:
                 logger.error(
                     f"[{request_id}] 装载不一致：load={len(session.messages)} 条 vs message_order={_order_n} 条 "
@@ -14790,8 +14481,6 @@ async def chat_stream(
         except Exception:
             pass
         session.meta["messages"] = session.messages
-        # 本条请求开始前的累计 token（本请求结束后会与 usage_session 合并写入 usage_stats）
-        usage_stats_at_request_start = session.meta.get("usage_stats")
         # Flops↔FlowDoc 用户系统互通：本请求登录凭证落 meta，供后台/自主 run 回退认证
         # （前台工具直接走 live header；见 store.apply_flowdoc_auth_meta 注释）。
         apply_flowdoc_auth_meta(
@@ -14816,13 +14505,13 @@ async def chat_stream(
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this session.meta")
         # 新一轮请求开始时清理旧取消标记
-        redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))
+        redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
         logger.info(
             f"[{request_id}] {get_time_offset(request_start_time)} "
             f"当前对话已有 {len(session.meta.get('messages', []))} 条消息"
         )
         # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
-        _cenv = dict(
+        _cenv: Dict[str, Any] = dict(
             session=session,
             meta=session.meta, store=_conversation_store,
             redis_client=redis_client_user, conv_key=key,
@@ -14884,7 +14573,7 @@ async def chat_stream(
             _answers = _req.body.get("answers")
             _query = _KernelQuery(
                 by=_Contributor.ANSWER,
-                content=list(_answers) if isinstance(_answers, list) and _answers else None,
+                content=list(cast(List[Any], _answers)) if isinstance(_answers, list) and _answers else None,
             )
         else:
             # 用户发了新消息（新用户输入）→ **及时**作废任何未答的挂起确认（ask_user_question 选择题 /
@@ -14926,11 +14615,11 @@ async def chat_stream(
         # keys：明文对话与加密对话走同一条路——加密与否只在上面 unwrap_request_keys 里判断
         # 一次，未加密的位就是 None（两位独立：对话加密而 agent 未加密时 k_agent 为 None）。
         # 内核原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
-        run = runtime.start(
+        run = cast(_ChatV2Run, runtime.start(  # runtime.run_class=_ChatV2Run（构建期装配）
             session, _query, run_id=run_id,
             keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
             context=_req,
-        )
+        ))
         run.user_id = user_id
         run.conversation_id = conversation_id
 
@@ -14967,7 +14656,7 @@ async def chat_stream(
 @app.post("/api/conversations/{conversation_id}/access/decision")
 async def submit_conversation_access_decision(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """档 B 授权解密桥（工作包 3）：用户在客户端对「agent 想读对话 D」弹窗点 允许/拒绝。
@@ -14996,10 +14685,10 @@ async def submit_conversation_access_decision(
     if not raw:
         raise HTTPException(status_code=404, detail="授权请求不存在或已过期")
     try:
-        areq = json.loads(raw)
+        areq: Dict[str, Any] = json.loads(raw)
     except Exception:
         areq = {}
-    if not isinstance(areq, dict):
+    if not isinstance(areq, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         raise HTTPException(status_code=404, detail="授权请求损坏")
     if areq.get("status") != "pending":
         return {"ok": True, "status": areq.get("status"), "message": "该授权请求已处理"}
@@ -15063,7 +14752,7 @@ async def submit_conversation_access_decision(
 @app.post("/api/conversations/{conversation_id}/subagent_view")
 async def get_subagent_conversation_view(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """客户端「点开 subagent 卡片查看子对话」的数据接口：复用 _flops_read_conversation_or_authorize
@@ -15109,7 +14798,7 @@ async def get_subagent_conversation_view(
             raise HTTPException(status_code=400, detail=f"k_conv_wire 解包失败: {e}")
     try:
         rec = get_subagent_session(redis_client_user, user_id, target)
-        res = await _flops_read_conversation_or_authorize(
+        res: Dict[str, Any] = await _flops_read_conversation_or_authorize(
             user_id=user_id, requester_conversation_id=conversation_id,
             target=target, limit=limit,
             reason="客户端查看子对话内容",
@@ -15124,7 +14813,7 @@ async def get_subagent_conversation_view(
                 _cak(_tok)
             except Exception:
                 pass
-    if not isinstance(res, dict):
+    if not isinstance(res, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         raise HTTPException(status_code=500, detail="读取子对话失败")
     res.setdefault("session_id", target)
     # 无可用钥：resume_no_new_request 下回 authorization_expired（专为续起设计的信号）——对被动查看
@@ -15149,7 +14838,7 @@ async def get_subagent_conversation_view(
 @app.post("/api/conversations/{conversation_id}/executor_subagent_view")
 async def get_executor_subagent_view(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """查看 claude/cursor 型 CLI subagent 会话内容：把 subagent_get_session 转发到执行端，返回其
@@ -15185,12 +14874,12 @@ async def get_executor_subagent_view(
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"执行端 {active_device_id} 离线")
     try:
-        executor_data = json.loads(redis_client_user.get(executor_key))
+        executor_data: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
     except Exception:
         executor_data = {}
     if not _executor_online_state(executor_data).get("online"):
         raise HTTPException(status_code=400, detail=f"执行端 {active_device_id} 离线")
-    _caps = executor_data.get("capabilities") if isinstance(executor_data, dict) else []
+    _caps: List[Any] = cast(List[Any], executor_data.get("capabilities")) if isinstance(executor_data, dict) else []  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
     _need_cap = (SUBAGENT_TYPES.get(agent_type) or {}).get("capability")
     if _need_cap and _need_cap not in (_caps or []):
         raise HTTPException(status_code=400, detail=f"执行端缺能力 {_need_cap}")
@@ -15217,7 +14906,7 @@ async def get_executor_subagent_view(
         timeout_seconds=60.0,
         conversation_id=conversation_id,
     )
-    if not isinstance(result, dict):
+    if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         raise HTTPException(status_code=502, detail="执行端返回异常")
     # 字段名归一：执行端 get_session(mode=full/range/grep) 把选中的块放在 "blocks"（原始 agent_blocks
     # 已被 pop），而客户端卡片读 "agent_blocks"——不归一会导致卡片"暂无输出"。补一份别名。
@@ -15236,7 +14925,7 @@ async def get_conversation_titles_request_targets(
     conversation_id: str,
     request_id: str,
     user_id: str = Depends(get_current_user_id),
-):
+) -> Dict[str, Any]:
     """批量标题授权的一次性下发：取回本请求里全部隐藏对话的 {id, title_ciphertext, k_conv_blob, k_conv_parent}，
     客户端据此用 K_user **本地批量解密**全部标题（毫秒级），替代逐条 fetch meta（50 条 = 50~100 次往返）。
     conversation_id = 发起方（requester），归属校验防越权。零知识：只回本就 at-rest 在各对话 meta 里的
@@ -15250,10 +14939,10 @@ async def get_conversation_titles_request_targets(
     if not raw:
         raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
     try:
-        rec = json.loads(raw)
+        rec: Dict[str, Any] = json.loads(raw)
     except Exception:
         rec = {}
-    if not isinstance(rec, dict):
+    if not isinstance(rec, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         raise HTTPException(status_code=404, detail="标题授权请求损坏")
     requester = str(rec.get("requester_conversation_id") or "").strip()
     if requester and conversation_id and requester != conversation_id:
@@ -15264,7 +14953,7 @@ async def get_conversation_titles_request_targets(
 @app.post("/api/conversations/{conversation_id}/access/titles_decision")
 async def submit_conversation_titles_decision(
     conversation_id: str,
-    request: dict,
+    request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
     """批量标题解密授权（list_conversations 触发，**真挂起**）：用户在客户端对「agent 想看你 N 个加密
@@ -15279,7 +14968,7 @@ async def submit_conversation_titles_decision(
     """
     request_id = str(request.get("request_id") or "").strip()
     decision = str(request.get("decision") or "").strip().lower()
-    titles = request.get("titles") if isinstance(request.get("titles"), list) else []
+    titles: List[Any] = cast(List[Any], request.get("titles")) if isinstance(request.get("titles"), list) else []
     # 挂起/续起：加密发起方对话续跑需客户端重发 k_conv_wire（零知识，服务端不持久持钥）。
     # 加密 bound agent：续起 run 的 server 入口 unwrap_request_keys 还要求 k_agent_wire，缺则 400
     # 被 spawner 吞、续起 run 永不执行（安全审核/ask 决策端点都带双 wire，titles/access 也必须带）。
@@ -15294,10 +14983,10 @@ async def submit_conversation_titles_decision(
     if not raw:
         raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
     try:
-        areq = json.loads(raw)
+        areq: Dict[str, Any] = json.loads(raw)
     except Exception:
         areq = {}
-    if not isinstance(areq, dict):
+    if not isinstance(areq, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
         raise HTTPException(status_code=404, detail="标题授权请求损坏")
     if areq.get("status") != "pending":
         return {"ok": True, "status": areq.get("status"), "message": "该标题授权请求已处理"}
@@ -15308,10 +14997,11 @@ async def submit_conversation_titles_decision(
 
     _cached_n = 0
     if decision == "approve":
-        _titles_plain_map = {}
+        _titles_plain_map: Dict[str, str] = {}
         for it in titles:
             if not isinstance(it, dict):
                 continue
+            it = cast(Dict[str, Any], it)
             cid = str(it.get("conversation_id") or "").strip()
             title = it.get("title")
             # 只接受本请求 target 内的 id（防注入任意对话标题）；title 必须是字符串
@@ -15364,12 +15054,12 @@ async def upgrade_encrypted_child_kconv(
         body = await request.json()
     except Exception:
         body = {}
-    blob = (body.get("k_conv_blob") or "").strip() if isinstance(body, dict) else ""
+    blob = (cast(Dict[str, Any], body).get("k_conv_blob") or "").strip() if isinstance(body, dict) else ""
     if not blob:
         raise HTTPException(status_code=400, detail="k_conv_blob required")
     try:
-        meta = json.loads(redis_client_user.get(key))
-        if not isinstance(meta, dict):
+        meta: Dict[str, Any] = json.loads(redis_client_user.get(key))
+        if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             meta = {}
     except Exception:
         meta = {}
@@ -15403,7 +15093,7 @@ async def delete_conversation(
 ):
     """删除对话"""
     key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(key):
+    if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     # S9 删父护栏：若本对话是某些加密 flops 子对话的「密钥托管父」且这些 child 尚未升级 direct，
@@ -15429,18 +15119,18 @@ async def delete_conversation(
             try:
                 _ck = f"conversation:{user_id}:{_cid}"
                 _delc(redis_client_user, _ck)
-                redis_client_user.srem(f"conversations:{user_id}", _cid)
+                redis_client_user.srem(f"conversations:{user_id}", _cid)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             except Exception:
                 logging.getLogger(__name__).warning("cascade delete child failed cid=%s", _cid)
     # 清掉本对话作为父的「未升级 child」索引 key（无论是否级联）
     try:
-        redis_client_user.delete(subagent_children_index_key(user_id, conversation_id))
+        redis_client_user.delete(subagent_children_index_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
     except Exception:
         pass
     # 若本对话本身是某父的加密 child，从父索引里摘掉自己
     try:
-        _selfmeta = json.loads(redis_client_user.get(key) or "{}")
-        _pp = str(_selfmeta.get("k_conv_parent") or "").strip() if isinstance(_selfmeta, dict) else ""
+        _selfmeta: Dict[str, Any] = json.loads(redis_client_user.get(key) or "{}")  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+        _pp = str(_selfmeta.get("k_conv_parent") or "").strip() if isinstance(_selfmeta, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         if _pp:
             remove_encrypted_child_of_parent(redis_client_user, user_id, _pp, conversation_id)
     except Exception:
@@ -15450,11 +15140,11 @@ async def delete_conversation(
     prev_ftpid: Optional[str] = None
     prev_ftfid: Optional[str] = None
     try:
-        raw_meta = redis_client_user.get(key)
+        raw_meta = redis_client_user.get(key)  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         if raw_meta:
             meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
-            meta_obj = json.loads(meta_blob) if meta_blob else {}
-            if isinstance(meta_obj, dict):
+            meta_obj: Dict[str, Any] = json.loads(meta_blob) if meta_blob else {}
+            if isinstance(meta_obj, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
                 v = meta_obj.get("flowtask_project_id")
                 if isinstance(v, str) and v.strip():
                     prev_ftpid = v.strip()
@@ -15472,7 +15162,7 @@ async def delete_conversation(
 
     # 从用户对话列表中移除
     conversations_key = f"conversations:{user_id}"
-    redis_client_user.srem(conversations_key, conversation_id)
+    redis_client_user.srem(conversations_key, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
 
     # 同步清理内建浏览器窗口记录：只属于本对话的窗口整条删除，被其它对话共享的只摘引用。
     # （执行端本机分区 persist:flopsbrowser:{convId} 由主进程的 conversation.clearStorage 另行清盘。）
@@ -15525,16 +15215,17 @@ import hashlib as _hashlib
 from cryptography.hazmat.primitives import serialization as _serialization
 from cryptography.hazmat.primitives.asymmetric import padding as _padding
 from cryptography.hazmat.primitives import hashes as _hashes
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey as _RSAPrivateKey
 
 _DAD2026_PW_HASH = "d6f2c05aa03eff073a2d17604b23e0b1687a04a9c0dc66837d1a8142f72e56dd"
 
 # Prod default is the on-server key dir; FLOPS_DAD2026_KEY_DIR lets off-server
 # (local dev) runs point at a locally-generated keypair. Unset ⇒ unchanged.
 _DAD2026_KEY_DIR = _os.getenv("FLOPS_DAD2026_KEY_DIR", "/home/ubuntu/dad2026/private")
-_DAD2026_PRIV_KEY = _serialization.load_pem_private_key(
+_DAD2026_PRIV_KEY = cast(_RSAPrivateKey, _serialization.load_pem_private_key(  # dad2026_priv.pem 为 RSA 私钥（下方 OAEP decrypt）
     open(_os.path.join(_DAD2026_KEY_DIR, "dad2026_priv.pem"), "rb").read(),
     password=None,
-)
+))
 _DAD2026_PUB_KEY_PEM = open(_os.path.join(_DAD2026_KEY_DIR, "dad2026_pub.pem"), "rb").read()
 
 import time as _dad2026_time
@@ -15621,7 +15312,7 @@ async def dad2026_verify_password(request: Request):
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
-register_user_apis(app, register_redis_init=False, file_to_url=file_to_url)
+register_user_apis(app, register_redis_init=False, file_to_url=_file_to_url_fn)
 
 # ── Admin API router 接线 ────────────────────────────────────────────────────
 # routers/admin.py 是 8ecbab2 从本文件抽取的，但那次抽取只搬了函数体、没搬依赖，
@@ -15720,9 +15411,9 @@ from auth_verify import register_auth_verify_routes
 from auth_verify.notifier import build_default_notifier, build_default_sms_notifier
 from auth_verify.captcha import build_default_verifier as _build_captcha_verifier
 try:
-    from config import FLOPS_CAPTCHA_APP_ID as _CAPTCHA_APP_ID  # type: ignore
+    from config import FLOPS_CAPTCHA_APP_ID as _CAPTCHA_APP_ID
 except Exception:
-    _CAPTCHA_APP_ID = None
+    _CAPTCHA_APP_ID = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 register_auth_verify_routes(
     app,
     notifier=build_default_notifier(),
@@ -15754,7 +15445,7 @@ def _apply_uvicorn_default_graceful_shutdown() -> None:
             continue
         cfg = fr.frame.f_locals.get("self")
         if isinstance(cfg, uc.Config) and cfg.timeout_graceful_shutdown is None:
-            cfg.timeout_graceful_shutdown = _UVICORN_GRACEFUL_SHUTDOWN_SEC
+            cfg.timeout_graceful_shutdown = _UVICORN_GRACEFUL_SHUTDOWN_SEC  # pyright: ignore[reportAttributeAccessIssue] —— uvicorn 标 int，运行时作秒数用（float 亦可），沿用原值不改语义
             return
 
 

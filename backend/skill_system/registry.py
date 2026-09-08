@@ -10,7 +10,7 @@ import asyncio
 import logging
 import os
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
 
 import httpx
 
@@ -51,8 +51,8 @@ async def _with_clawhub_client(
     site: str,
     token: Optional[str],
     proxy: Optional[str],
-    fn,
-):
+    fn: Callable[[httpx.AsyncClient, str], Awaitable[Dict[str, Any]]],
+) -> Dict[str, Any]:
     async with skill_system.clawhub.client.create_clawhub_httpx_client(proxy=proxy) as client:
         registry_base = await skill_system.clawhub.client.discover_registry_base(
             client,
@@ -94,15 +94,14 @@ async def registry_search_skills(
     site = (clawhub_site or "").strip() or skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     try:
 
-        async def _run(client, rb):
+        async def _run(client: httpx.AsyncClient, rb: str) -> Dict[str, Any]:
             return await skill_system.clawhub.client.search_skills(
                 client, rb, q, limit=limit, token=token
             )
 
         data = await _with_clawhub_client(site=site, token=token, proxy=proxy, fn=_run)
-        results = data.get("results")
-        if not isinstance(results, list):
-            results = []
+        results_any = data.get("results")
+        results: List[Any] = cast(List[Any], results_any) if isinstance(results_any, list) else []
         logger.info(
             "skill_registry search ok registry=%s site=%s q_len=%d result_count=%d",
             reg,
@@ -177,7 +176,8 @@ async def registry_list_skill_hotspots(
             except Exception:
                 cached = None
             if cached:
-                items = cached.get("items") if isinstance(cached.get("items"), list) else []
+                items_any = cached.get("items")
+                items: List[Any] = cast(List[Any], items_any) if isinstance(items_any, list) else []
                 return {
                     "success": True,
                     "registry": reg,
@@ -194,15 +194,14 @@ async def registry_list_skill_hotspots(
                     },
                 }
 
-        async def _run(client, rb):
+        async def _run(client: httpx.AsyncClient, rb: str) -> Dict[str, Any]:
             return await skill_system.clawhub.client.list_skills_explore(
                 client, rb, limit=limit, sort=sort, token=token
             )
 
         data = await _with_clawhub_client(site=site, token=token, proxy=proxy, fn=_run)
-        items = data.get("items")
-        if not isinstance(items, list):
-            items = []
+        items_any = data.get("items")
+        items: List[Any] = cast(List[Any], items_any) if isinstance(items_any, list) else []
         playwright_scrape: Optional[Dict[str, Any]] = None
         _pw_off = os.environ.get("FLOPS_DISABLE_CLAWHUB_PLAYWRIGHT_FALLBACK", "").strip().lower() in (
             "1",
@@ -225,7 +224,7 @@ async def registry_list_skill_hotspots(
                 }
                 sc_items = scrape.get("items")
                 if scrape.get("success") and isinstance(sc_items, list) and sc_items:
-                    items = sc_items
+                    items = cast(List[Any], sc_items)
                     logger.info(
                         "skill_registry hot playwright fallback registry=%s site=%s sort=%s limit=%d item_count=%d",
                         reg,

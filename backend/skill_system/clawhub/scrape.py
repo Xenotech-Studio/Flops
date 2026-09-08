@@ -7,7 +7,6 @@ goto → 滚动 + 反复 evaluate(JS) 增量抽取，本进程不再启动 Playw
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -146,13 +145,13 @@ async def scrape_clawhub_skills_directory(
     client = _get_browser_client() if _get_browser_client else None
 
     try:
-        from common.proxy_config import get_playwright_proxy
+        from common.proxy_config import get_playwright_proxy  # pyright: ignore[reportUnknownVariableType] —— proxy_config.py 返回裸 dict，跨目录不在本次改动范围
     except Exception:
         get_playwright_proxy = lambda: None  # type: ignore[misc, assignment]
 
     try:
         url = _skills_directory_url(site, sort)
-        lim = skill_system.clawhub.client._clamp_explore_limit(limit, 25, 200)
+        lim = skill_system.clawhub.client.clamp_explore_limit(limit, 25, 200)
     except ValueError as e:
         return {"success": False, "error": str(e), "items": [], "url": ""}
 
@@ -183,7 +182,7 @@ async def scrape_clawhub_skills_directory(
         logger.warning("clawhub browser service scrape failed: %s", e)
         return {"success": False, "error": str(e), "items": [], "url": url}
 
-    rows_accum = res.get("rows") or []
+    rows_accum: List[Dict[str, Any]] = res.get("rows") or []
     items = _rows_to_api_like_items(rows_accum, lim)
     ok = len(items) > 0
     if ok:

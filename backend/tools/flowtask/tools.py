@@ -20,7 +20,7 @@ from tools.flowtask.client import (
     move_task_to_project_in_flowtask,
     allocate_task_ids_from_flowtask,
 )
-from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType] —— 跨模块共用的内部 helper，签名维护在 helpers/flowtask_helpers.py（本次改动范围外）
+from helpers.flowtask_helpers import _fetch_user_flowtask_project_id_set  # pyright: ignore[reportPrivateUsage] —— 跨模块共用的内部 helper，签名维护在 helpers/flowtask_helpers.py（本次改动范围外）
 from common.output_truncate import truncate_tool_output
 from flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 
@@ -686,7 +686,7 @@ async def _assert_user_owns_project(user_id: str, project_id: str) -> str:
     pid = str(project_id or "").strip()
     if not pid:
         raise _FlowTaskWriteError("project_id 不能为空")
-    owned = cast(Optional[Set[str]], await _fetch_user_flowtask_project_id_set(user_id))
+    owned = await _fetch_user_flowtask_project_id_set(user_id)
     if owned is None:
         raise _FlowTaskWriteError("FlowTask 服务暂不可用，无法校验项目归属")
     if pid not in owned:
@@ -791,7 +791,7 @@ async def _load_owned_task(user_id: str, access_token: str, task_id: str) -> Dic
         return original
     # 回退：项目归属
     src_pid = str(original.get("project_id") or "").strip()
-    owned = cast(Optional[Set[str]], await _fetch_user_flowtask_project_id_set(user_id))
+    owned = await _fetch_user_flowtask_project_id_set(user_id)
     if owned is None:
         raise _FlowTaskWriteError("FlowTask 服务暂不可用，无法校验任务归属")
     if not src_pid or src_pid not in owned:

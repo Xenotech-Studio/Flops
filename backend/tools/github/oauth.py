@@ -33,7 +33,7 @@ _TIMEOUT = 20.0
 
 def _cfg(name: str, default: Any = "") -> Any:
     try:
-        import config as _c  # type: ignore
+        import config as _c
 
         v = getattr(_c, name, default)
     except Exception:

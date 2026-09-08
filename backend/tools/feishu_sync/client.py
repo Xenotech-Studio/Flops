@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, cast
 import httpx
 
 try:
-    from config import FLOWDOC_API_BASE_URL  # type: ignore
+    from config import FLOWDOC_API_BASE_URL
 except ImportError:
     FLOWDOC_API_BASE_URL = os.getenv("FLOWDOC_API_BASE_URL", "")  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化，非运行时可变状态
 
