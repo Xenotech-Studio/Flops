@@ -14,7 +14,7 @@
 - nonce 永不复用（每次调用 secrets.token_bytes(12)）
 - 只放纯密码学原语，不依赖任何产品模块（Redis / FastAPI app / user_system / agentf）
 - 不在这里做密钥派生 / SRP / boss-envelope —— 那些**归属 user_system**（共享用户池
-  鉴权域，5 个 server 共用的 submodule，必须零内核依赖）。2026-07-22 决定：曾短暂
+  鉴权域，5 个 server 共用的 submodule，必须零内核依赖）。
   vendor 进来的 srp.py / envelope.py 已搬回 user_system 并从内核删除，不再回迁。
 """
 

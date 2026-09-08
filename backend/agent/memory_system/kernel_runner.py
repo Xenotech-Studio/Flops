@@ -169,15 +169,15 @@ class StewardRunner(Runner):
             self.p.log("assistant_text: " + self.p.trunc(str(self.assistant_text), 1500))
         if not self.tool_calls:
             return None   # 原实现：无工具调用的轮不落 assistant（nudge 语义）
-        from flops_agent.engine.loop import _tc_to_openai  # pyright: ignore[reportPrivateUsage] —— 同属内核 Runner 生态的机械转换，跨文件共用
+        from flops_agent.tools.schema import tool_call_to_openai
         return {
             "role": "assistant",
             "content": self.assistant_text or "",
-            "tool_calls": [_tc_to_openai(tc) for tc in self.tool_calls],
+            "tool_calls": [tool_call_to_openai(tc) for tc in self.tool_calls],
         }
 
     @override
-    async def execute_tool(self, call: Any) -> Any:
+    async def execute_tool(self, call: Any, *, stream_sink: Any = None) -> Any:
         name = getattr(call.function, "name", "") or ""
         args = self.p.parse_args(getattr(call.function, "arguments", None))
         tid = getattr(call, "id", None) or ""

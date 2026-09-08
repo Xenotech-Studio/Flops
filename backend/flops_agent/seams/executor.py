@@ -19,7 +19,7 @@ Two implementations:
   construction, executor routing, sensitive-command scanning, streaming relay,
   … before calling the same ``dispatch_tool``).
 
-Step 2 of the AgentLoop extraction.  This establishes the seam; the product
+This establishes the seam; the product
 executor still wraps the existing ``execute_tool`` unchanged.
 """
 from __future__ import annotations

@@ -3,11 +3,11 @@ import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from flops_agent.providers.deepseek import _chunk_from_json, SampleDeepseekClient
-from flops_agent.engine.loop import _StreamAccumulator
+from flops_agent.engine.stream import StreamAccumulator
 
 
 def test_chunk_shape_matches_kernel_accumulator():
-    acc = _StreamAccumulator()
+    acc = StreamAccumulator()
     evs = []
     evs += [type(e).__name__ for e in acc.feed(_chunk_from_json(
         {"choices": [{"index": 0, "delta": {"content": "你好"}, "finish_reason": None}]}))]

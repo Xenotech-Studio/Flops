@@ -12,7 +12,7 @@
 
 为什么是「每轮一个实例」而不是「进程级单例 + 一堆钩子」：一轮执行有大量中间状态
 （累积的正文、思考时段、本步工具调用、计时打点）。单例装不下它们，就只能找个共享
-字典传来传去 —— 那正是我们要摆脱的东西（历史上是 33 个钩子 + 97 个 scratch 键）。
+字典传来传去 —— 那正是要摆脱的东西。
 每轮一个实例后，``self`` 天然就是状态容器，中间状态变成有类型的实例属性。
 
 覆写点按一轮执行的自然顺序排列，每个都有能跑通的默认实现：
@@ -26,7 +26,7 @@
 ``on_event()``           解析出的事件即将投递（可改写或吞掉）
 ``consume_stream()``     一次尝试的整条流消费（重试编排仍归 stream_llm）
 ``build_reply()``        流结束 → 组装 assistant 消息
-``before_tool()``        工具执行前（放行 / 改写 / 拒绝）
+``before_tool()``        工具执行前的裁决（放行 / 改写 / 拒绝 / 挂起）
 ``execute_tool()``       实际执行
 ``after_tool()``         结果整形
 ``should_continue()``    还要再来一步吗
@@ -42,17 +42,14 @@ import json
 import logging
 from datetime import datetime
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, cast, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, cast, Set
 
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session
 from .execution import Run, RunStatus
-from .interaction import UNSET, Interaction, InteractionKind, InteractionRequest, StepPlan
-from .loop import (
-    _result_to_content,  # pyright: ignore[reportPrivateUsage]
-    _StreamAccumulator,  # pyright: ignore[reportPrivateUsage]
-    _tc_to_openai,  # pyright: ignore[reportPrivateUsage]
-)
+from .interaction import UNSET, Interaction, InteractionKind, InteractionRequest, StepPlan, ToolAction, ToolGate
+from .stream import StreamAccumulator
+from flops_agent.tools.schema import result_to_content, tool_call_to_openai
 from flops_agent.entities.query import Contributor, Query
 from flops_agent.entities.session import Session
 
@@ -192,32 +189,9 @@ class Runner:
         if cancelled:
             await self._safe_on_run_end(status)
             raise asyncio.CancelledError()
-        # 会话活跃标记撤下（内核单一 owner；带守卫，绝不误删并发新 run 的标记）。
-        # 放在 finish 之后：RunStore 已落终态，守卫的判活口径才是准的。
-        clear = getattr(self.runtime, "_clear_session_active_run", None)
-        if clear is not None:
-            clear(self.session, self.run.id)
-        # 会话挂起标记（同族）：挂起收束 → 自动补写（宿主没在决策点自己 mark 时的
-        # 电池；已 mark 则不覆盖 —— 宿主 payload 更丰）；正常收束 → 守卫清除，
-        # 僵尸标记（指向已死 run）由此自愈。
-        # 判据用 suspend_marker 而非 status：宿主若覆写 loop() 可能改写返回状态，marker 是
-        # 挂起与否的直接信号，不经外壳之手（防御性；Flops 已不覆写 loop）。
-        try:
-            if self.suspend_marker is not None:
-                if self.suspend_marker and not (self.session.meta or {}).get(
-                    self.session.suspended_field
-                ):
-                    payload = dict(self.suspend_marker)
-                    payload.setdefault("run_id", self.run.id)
-                    mark = getattr(self.runtime, "mark_session_suspended", None)
-                    if mark is not None:
-                        mark(self.session, payload)
-            else:
-                sclear = getattr(self.runtime, "_clear_session_suspended", None)
-                if sclear is not None:
-                    sclear(self.session, self.run.id)
-        except Exception:
-            logger.exception("suspend marker lifecycle failed run=%s", self.run.id)
+        # 会话上的活跃 / 挂起标记随本轮收束结算（放在 finish 之后：RunStore 已落终态，
+        # 守卫的判活口径才是准的）。判据用 suspend_marker 而非 status —— 它是挂起与否的直接信号。
+        self.runtime.settle_session_markers(self.session, self.run.id, self.suspend_marker)
         await self._safe_on_run_end(status)
         return status
 
@@ -304,6 +278,10 @@ class Runner:
             if prepared is not None:
                 self.tool_calls = list(prepared)
 
+        # 先把这批调用全部通告（参数已齐），再逐个执行：客户端一次拿到整批「待执行」，
+        # 而不是执行到第 N 个才知道有第 N 个。
+        for index, call in enumerate(self.tool_calls):
+            await self.emit(_ev.ToolCallReady(index, call.function.name, call.function.arguments))
         for index, call in enumerate(self.tool_calls):
             if self.run.stop_requested:
                 return False
@@ -336,11 +314,11 @@ class Runner:
         一份 —— 覆写整个 stream_llm 会把重试悄悄整个吃掉。
         """
         request = await self.build_request()
-        policy = getattr(self.runtime, "llm_stream_retry", None)
+        policy = self.runtime.llm_stream_retry
         attempt = 0
         while True:
             attempt += 1
-            acc = _StreamAccumulator()
+            acc = StreamAccumulator()
             try:
                 if not await self.consume_stream(request, acc):
                     return False               # 不再消费上游，尽早松开连接
@@ -387,9 +365,9 @@ class Runner:
         """
         stream = await self.runtime.llm.acompletion(**request)  # pyright: ignore[reportOptionalMemberAccess] —— 未配置 llm 时的空指针属于宿主配置错误，交由调用方感知
         async for chunk in stream:
-            if self.run.stop_requested:
-                return False
             await self.on_chunk(chunk)
+            if self.run.stop_requested:        # 先消费再探测：末 chunk 上的 usage / finish_reason 不丢
+                return False
             for event in acc.feed(chunk):
                 event = await self.on_event(event)
                 if event is not None:
@@ -407,23 +385,28 @@ class Runner:
         """
 
     async def handle_tool_call(self, index: int, call: Any) -> bool:
-        """一次工具调用：门禁 → 执行 → 交互 → 整形 → 写回。
+        """一次工具调用：门禁 → 执行（流式）→ 交互 → 整形 → 写回。
 
         返回 ``False`` 表示**这一轮挂起了**（停在等用户拍板处），调用方应就此收尾。
+        ``ToolCallReady`` 已由 :meth:`run_step` 对整批调用先行通告，这里不再发。
         """
-        await self.emit(_ev.ToolCallReady(index, call.function.name, call.function.arguments))
-
-        allowed, result = await self.before_tool(call)
-        if allowed:
+        gate = await self.before_tool(call)
+        if gate.action is ToolAction.SUSPEND:
+            self.suspend_marker = dict(gate.marker)
+            await self.emit(_ev.Suspended(gate.marker))
+            return False
+        if gate.action is ToolAction.DENY:
+            result = gate.result
+        else:
+            call = gate.effective_call or call
             await self.emit(_ev.ToolExecuting(index))
             await self.on_tool_executing(call, index)
-            try:
-                result = await self.execute_tool(call)
-            except Exception as e:                  # noqa: BLE001 —— 工具失败不该炸整轮
-                logger.exception("tool %s failed", call.function.name)
-                result = {"error": str(e)}
+            result = await self._execute_streaming(call, index)
 
-            # 工具可能并未给出终态，而是「要一个人来定夺」
+            # 工具可能并未给出终态，而是「要一个人来定夺」；宿主可在 on_interaction_request 里
+            # 把它换成普通结果（如改为原地等待），换了就不挂起。
+            if isinstance(result, InteractionRequest):
+                result = await self.on_interaction_request(call, index, result)
             if isinstance(result, InteractionRequest):
                 return await self.suspend_for(call, index, result)
             interaction = await self.after_execute(call, result, index)
@@ -448,6 +431,38 @@ class Runner:
         await self.emit(_ev.ToolResult(index, call.function.name, result, ok=ok))
         await self.on_tool_result(call, result, index)
         return True
+
+    async def _execute_streaming(self, call: Any, index: int) -> Any:
+        """执行一次调用，执行期间工具经 ``stream_sink`` 推出的增量逐条以 ``ToolResultDelta`` 发出。
+
+        执行放在独立 task 里、主协程守着队列转发：工具是否流式由它自己决定（不推增量就只有结果），
+        循环不需要区分两种工具。工具抛异常不炸整轮，折成 ``{"error": …}`` 交回模型。
+        """
+        queue: "asyncio.Queue[Any]" = asyncio.Queue()
+        end = object()
+
+        async def _run() -> Any:
+            try:
+                return await self.execute_tool(call, stream_sink=queue.put_nowait)
+            finally:
+                queue.put_nowait(end)
+
+        task = asyncio.create_task(_run())
+        while True:
+            delta = await queue.get()
+            if delta is end:
+                break
+            await self.emit(_ev.ToolResultDelta(index, delta))
+        try:
+            return await task
+        except Exception as e:                      # noqa: BLE001 —— 工具失败不该炸整轮
+            logger.exception("tool %s failed", call.function.name)
+            return {"error": str(e)}
+
+    async def on_interaction_request(self, call: Any, index: int, req: InteractionRequest) -> Any:
+        """工具要问人，挂起之前。覆写点：原样返回就挂起；返回别的东西就当作这次调用的结果继续
+        （如宿主决定这类提问不挂起而是原地等）。"""
+        return req
 
     async def _await_interaction(self, interaction: Interaction, result: Any) -> Any:
         """原地等用户回应：期间产出的事件照发（心跳帧），拿到结果即替换。"""
@@ -619,8 +634,8 @@ class Runner:
     async def persist_message(self, index: int) -> None:
         """就地改了历史中段的某一条（如挂起截尾）→ 只重写那一条。``persist`` 的差异同步
         只看条数与末条，中段改动必须由改动者当场落库。"""
-        database = getattr(self.runtime, "database", None)
-        replace = getattr(database, "replace_message", None)
+        database = self.runtime.database
+        replace = getattr(database, "replace_message", None)   # 协议里的可选方法
         if database is None or replace is None or not (0 <= index < len(self.session.messages)):
             return
         try:
@@ -637,7 +652,7 @@ class Runner:
         为什么是内核默认而非产品自选：一轮跑十步、第八步崩了不该丢掉前七步 ——
         这是服务型 agent 的正确性底线，不是可选特性。
         """
-        database = getattr(self.runtime, "database", None)
+        database = self.runtime.database
         if database is None:
             return
         try:
@@ -664,10 +679,7 @@ class Runner:
         自己的 Inbox 实现（或覆写本方法）即可获得「不结束、接着跑」的行为，
         无需自己实现续跑。
         """
-        inbox = getattr(self.runtime, "inbox", None)
-        if inbox is None:
-            return []
-        return list(await inbox.poll(self.session, "turn") or [])
+        return list(await self.runtime.inbox.poll(self.session, "turn") or [])
 
     async def pending_step_input(self) -> List[Dict[str, Any]]:
         """最近的循环间隔点上有没有插话到达（deliver="step"）。
@@ -676,10 +688,7 @@ class Runner:
         **原样 append** 进会话（绝不补造 assistant 轮 —— 两种边界上历史本就完整），
         模型下一步即见。默认轮询 ``runtime.inbox``。
         """
-        inbox = getattr(self.runtime, "inbox", None)
-        if inbox is None:
-            return []
-        return list(await inbox.poll(self.session, "step") or [])
+        return list(await self.runtime.inbox.poll(self.session, "step") or [])
 
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """把到达的插话原样落进历史（补消息 id，不造任何别的轮次）。"""
@@ -729,9 +738,9 @@ class Runner:
         tools = self.visible_tools()
         if tools:
             request["tools"] = tools
-        if getattr(self.runtime, "model", None):
+        if self.runtime.model:
             request["model"] = self.runtime.model
-        request.update(getattr(self.runtime, "completion_kwargs", None) or {})
+        request.update(self.runtime.completion_kwargs)
         agent = self.agent
         if agent is not None:
             # 身份最后写：要能覆盖 runtime 的默认模型，system 放最前。
@@ -816,7 +825,7 @@ class Runner:
         if self.reasoning_text:
             message["reasoning_content"] = self.reasoning_text
         if self.tool_calls:
-            message["tool_calls"] = [_tc_to_openai(tc) for tc in self.tool_calls]
+            message["tool_calls"] = [tool_call_to_openai(tc) for tc in self.tool_calls]
         message.setdefault(self.session.id_field, f"msg_{uuid.uuid4().hex[:12]}")
         return message
 
@@ -857,7 +866,7 @@ class Runner:
         静态配置。引导也救不回的最后兜底（思考提升为正文）在
         :meth:`absorb_reply_rescue`，不在通道选择里。
         """
-        return getattr(self.runtime, "reply_rescue_plan", None)
+        return self.runtime.reply_rescue_plan
 
     def arm_reply_rescue(self) -> bool:
         """流刚结束：这一步是不是「只思考不说话」，是则武装救回、本步不落轮。
@@ -870,9 +879,9 @@ class Runner:
         次数上限 ``runtime.silent_reply_max_rescues``（默认 1）挡死循环；
         ``runtime.rescue_silent_reply=False`` 整体关断。
         """
-        if not getattr(self.runtime, "rescue_silent_reply", True):
+        if not self.runtime.rescue_silent_reply:
             return False
-        if self.reply_rescue_attempts >= getattr(self.runtime, "silent_reply_max_rescues", 1):
+        if self.reply_rescue_attempts >= self.runtime.silent_reply_max_rescues:
             return False
         if self.tool_calls or (self.assistant_text or "").strip():
             return False
@@ -972,18 +981,18 @@ class Runner:
             parts.append(new_reasoning)
         self.reasoning_text = "\n\n".join(parts)
 
-    async def before_tool(self, call: Any) -> Tuple[bool, Any]:
-        """工具执行前。返回 ``(是否放行, 不放行时的替代结果)``。
+    async def before_tool(self, call: Any) -> ToolGate:
+        """工具执行前的裁决（:class:`ToolGate`）：放行 / 改写调用 / 拒绝并给替代结果 / 挂起本轮。
 
-        产品在这里做安全审核、参数矫正、权限门禁。
+        产品在这里做安全审核、参数矫正、权限门禁。默认放行。
         """
-        return True, None
+        return ToolGate.proceed()
 
-    async def execute_tool(self, call: Any) -> Any:
-        """实际执行一次工具调用。"""
-        return await self.runtime.executor.execute(call, self.tool_context(call))
+    async def execute_tool(self, call: Any, *, stream_sink: Any = None) -> Any:
+        """实际执行一次工具调用。``stream_sink`` 是工具推增量用的回调（内核转成 ``ToolResultDelta``）。"""
+        return await self.runtime.executor.execute(call, self.tool_context(call, stream_sink))
 
-    def tool_context(self, call: Any) -> Any:
+    def tool_context(self, call: Any, stream_sink: Any = None) -> Any:
         """构造交给执行器的上下文。产品可在此补自己的维度。"""
         from flops_agent.tools.registry import ToolContext
 
@@ -992,6 +1001,7 @@ class Runner:
             conversation_id=self.session.session_id,
             function_name=call.function.name,
             tool_domains=["/tools"] + self.session.effective_packages,
+            stream_sink=stream_sink,
             registry=self.runtime.registry,
             session=self.session,
             runtime=self.runtime,
@@ -1006,7 +1016,7 @@ class Runner:
         return {
             "role": "tool",
             "tool_call_id": getattr(call, "id", None),
-            "content": _result_to_content(result),
+            "content": result_to_content(result),
             self.session.id_field: f"msg_{uuid.uuid4().hex[:12]}",
         }
 
@@ -1030,7 +1040,7 @@ class Runner:
     @property
     def agent(self) -> Optional["Agent"]:
         """本轮的身份。会话级优先于 runtime 级 —— 一个进程可以有多个人设。"""
-        return getattr(self.session, "agent", None) or getattr(self.runtime, "agent", None)
+        return getattr(self.session, "agent", None) or self.runtime.agent
 
     async def finalize(self, status: RunStatus) -> None:
         """收尾。基类默认落库 —— 无论正常结束、被打断还是失败，都不丢进度。

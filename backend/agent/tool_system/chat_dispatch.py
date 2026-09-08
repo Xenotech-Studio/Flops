@@ -161,7 +161,7 @@ async def execute_tool(
         tool_domains=tool_domains,
         client_ip=client_ip,
         stream_sink=stream_sink,
-        flops_authorization=flops_authorization,
+        authorization=flops_authorization,
         request_id=str(getattr(tool_call, "id", "") or "") or None,
         registry=registry,
         session=session,
@@ -195,7 +195,7 @@ class _FlopsToolExecutor:
             conversation_id=ctx.conversation_id,
             client_ip=ctx.client_ip,
             stream_sink=ctx.stream_sink,
-            flops_authorization=ctx.flops_authorization,
+            flops_authorization=ctx.authorization,
             session=ctx.session,
             runtime=ctx.runtime,
             registry=ctx.registry,
@@ -208,7 +208,7 @@ class _FlopsLLMClient:
     chunk 原样吐出去。计时打点 / usage 记账 / 正文累积 / TTS 喂流全部搬到了
     _FlopsRunHooks.on_chunk —— 那里有 ctx，能拿到本次请求的状态。
 
-    这正是长生命周期组件的判据：不记住任何单次请求的事。它是 AgentRuntime
+    这正是长生命周期组件的判据：不记住任何单次请求的事。它是 Runtime
     能被"构造一次、服务所有请求"的前提。
     """
 

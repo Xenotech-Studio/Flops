@@ -185,7 +185,7 @@ class Error:
 
 @dataclass
 class LLMStreamRetrying:
-    """LLM 流式响应中途失败，按策略退避后整步重发（Issue #6）。
+    """LLM 流式响应中途失败，按策略退避后整步重发。
 
     ``attempt`` 是刚失败的尝试序号（1 起）；``partial_len`` 是失败前已产出并
     投递下游（SSE / TTS）的正文长度。语义是**丢弃重发**而非断点续写 —— 客户端

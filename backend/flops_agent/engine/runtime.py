@@ -33,7 +33,7 @@ from flops_agent.entities.query import Query
 from .runner import Runner
 from flops_agent.seams.database import Database, sync_session
 from flops_agent.tools.registry import DEFAULT_REGISTRY, ToolRegistry
-from .loop import _normalize_tools  # pyright: ignore[reportPrivateUsage] —— 内核共用件
+from flops_agent.tools.schema import normalize_tools
 from flops_agent.seams.executor import DefaultToolExecutor, ToolExecutor
 from flops_agent.seams.inbox import Inbox
 from flops_agent.seams.llm_client import LLMStreamClient
@@ -60,7 +60,7 @@ _RETRYABLE_STREAM_EXC_NAMES = frozenset({
 
 @dataclass
 class LLMStreamRetryPolicy:
-    """LLM 流式步的中途失败重试策略（Issue #6）。
+    """LLM 流式步的中途失败重试策略。
 
     只管「流已开始产出之后」的失败 —— 首字节前的瞬时错误由宿主 LLM seam 自己
     退避重试（那是 seam 的契约），两层各有上限、互不替代。
@@ -110,7 +110,7 @@ class Runtime:
             序列化。
         model: 模型 id，合并进每次请求。
         llm_stream_retry: LLM 流式步中途失败的重试策略（:class:`LLMStreamRetryPolicy`）。
-            None = 关（维持旧行为：失败即上抛）。见 Issue #6。
+            None = 关（失败即上抛）。
         **completion_kwargs: 透传给每次 ``acompletion`` 的额外参数。
     """
 
@@ -141,7 +141,7 @@ class Runtime:
         self.tools = tools
         # 扁平 ``tools=[fn | schema | {"schema", "fn"}]`` 是注册表的语法糖：登记进根包 ``/tools``
         # （根包永远可见、无需打开）。没给 registry 时用一份**私有**注册表，别污染模块默认表。
-        schemas, fn_map = _normalize_tools(tools or [])
+        schemas, fn_map = normalize_tools(tools or [])
         if registry is None and schemas:
             registry = ToolRegistry()
         #: 工具注册表（包 + 工具）。None = 模块默认实例；同进程多个 Runtime 可各持一份。
@@ -255,7 +255,7 @@ class Runtime:
 
     def _patch_session_meta(self, session: Session, fields: Dict[str, Any]) -> None:
         """best-effort 手术落盘（``patch_meta``；值 None=删字段）。绝不全量 save ——
-        全量 SET 会用陈旧快照覆盖并发写（真事故：擦掉活指针致 run 隐身）。"""
+        全量 SET 会用陈旧快照覆盖并发写，擦掉别的 run 刚写上的活指针。"""
         database = self.database
         if database is None:
             return
@@ -485,6 +485,27 @@ class Runtime:
         except Exception:
             logger.exception("clear session suspended failed session=%s", session.session_id)
 
+    def settle_session_markers(
+        self, session: Session, run_id: str, suspend_marker: Optional[Dict[str, Any]],
+    ) -> None:
+        """一轮收束时结算会话上的两个标记（``Runner.drive`` 在 ``run.finish`` 之后调）。
+
+        * 活跃 run 标记：守卫清除（绝不误删并发新 run 的标记）。
+        * 挂起标记：这轮挂起了（``suspend_marker`` 非 None）→ 宿主没在决策点自己 mark 的话补写；
+          已 mark 则不覆盖（宿主的 payload 更丰）。正常收束 → 守卫清除，指向已死 run 的僵尸标记由此自愈。
+        """
+        self._clear_session_active_run(session, run_id)
+        try:
+            if suspend_marker is not None:
+                if suspend_marker and not (session.meta or {}).get(session.suspended_field):
+                    payload = dict(suspend_marker)
+                    payload.setdefault("run_id", run_id)
+                    self.mark_session_suspended(session, payload)
+            else:
+                self._clear_session_suspended(session, run_id)
+        except Exception:
+            logger.exception("suspend marker lifecycle failed run=%s", run_id)
+
     def clear_session_suspended(
         self,
         session_id: str,
@@ -653,7 +674,7 @@ class Runtime:
         self.runs.add(run)
         # 会话活跃标记（内核单一 owner）：写上 session.meta 并经 patch_meta 手术落盘，
         # 让跨进程读者（hydrate / 侧栏快照）读会话即知「在跑」。终态由 Runner.drive
-        # 守卫清除。宿主不要自己写这两个字段 —— 多写者维护出过真事故。
+        # 守卫清除。宿主不要自己写这两个字段 —— 多写者必然互相覆盖。
         self._mark_session_active_run(session, run.id)
 
         async def _drive() -> None:
@@ -673,7 +694,7 @@ class Runtime:
         """把 store 里的打断意愿搬成 ``run.stop()``（运行监护的一部分）。
 
         跨进程/跨重启的打断需要共享存储承载意愿，而检查点只读内存标志 ——
-        这个 watcher 就是两者之间的搬运工（原宿主侧 cancel_bridge 的上收）。
+        这个 watcher 就是两者之间的搬运工。
         store 未实现 stop 语义则不起；probe 异常**不视为已打断**（误判会把跑到
         一半的工作杀掉且不可恢复，漏判只是延迟到下个 tick）。"""
         probe = getattr(self.run_store, "stop_requested", None)
@@ -833,7 +854,4 @@ class Runtime:
                 f"tools={len(self.tools or [])} active_runs={len(self.runs)}>")
 
 
-#: 兼容旧名。``Agent`` 是另一个名词，运行时不该叫 AgentRuntime。
-AgentRuntime = Runtime
-
-__all__ = ["Runtime", "AgentRuntime"]
+__all__ = ["Runtime"]

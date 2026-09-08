@@ -204,11 +204,11 @@ def _mk_flops_runner(llm, policy=None):
 
 
 def test_flops_runner_uses_kernel_stream_llm():
-    """产品 runner 不得再覆写 stream_llm —— 覆写即把内核重试整个吃掉（回归护栏）。"""
+    """产品 runner 不得覆写 stream_llm / consume_stream —— 覆写即把内核重试整个吃掉（回归护栏）。"""
     from agent.conversation_system.flops_runner import FlopsRunner
 
     assert FlopsRunner.stream_llm is Runner.stream_llm
-    assert FlopsRunner.consume_stream is not Runner.consume_stream   # 产品只覆写单次消费
+    assert FlopsRunner.consume_stream is Runner.consume_stream
 
 
 def test_flops_runner_retries_midstream_drop():

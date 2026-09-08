@@ -244,7 +244,7 @@ def test_suspend_stops_remaining_tool_calls():
     executed = []
 
     class SuspendFirstRunner(Runner):
-        async def execute_tool(self, call):
+        async def execute_tool(self, call, *, stream_sink = None):
             executed.append(call.function.name)
             return await super().execute_tool(call)
 

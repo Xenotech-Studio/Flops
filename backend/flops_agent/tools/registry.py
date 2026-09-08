@@ -42,12 +42,8 @@ class ToolContext:
     tool_domains: List[str]
     client_ip: Optional[str] = None
     stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None
-    flops_authorization: Optional[str] = None
+    authorization: Optional[str] = None
     request_id: Optional[str] = None
-    # 本次运行的 AgentContext（同一 run）。产品 adapter 借它取运行期状态
-    # （如当前已打开的工具包），从而不必闭包捕获请求变量 —— executor 因此
-    # 能是长生命周期对象。kernel 自身不读它。
-    agent_ctx: Optional[Any] = None
     #: 本次分发用的注册表（``Runtime.registry``）。None = 模块默认实例。
     registry: Optional["ToolRegistry"] = None
     #: 本次 run 的会话与运行时（内核工具如开关包要改会话状态并落盘）。run 外调用可为 None。

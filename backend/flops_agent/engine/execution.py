@@ -385,7 +385,7 @@ class Run:
                 if self.interrupted:
                     self._store.mark_interrupted(self.id)
                 else:
-                    # 终态如实落 store（done/stopped/failed/suspended）——曾硬编码
+                    # 终态如实落 store（done/stopped/failed/suspended）；挂起的 run 不是跑完
                     # "done"，挂起 run 在 store 里被记成正常跑完，按会话判活/查询
                     # 全被误导。
                     self._store.mark_finished(self.id, status=str(status.value))

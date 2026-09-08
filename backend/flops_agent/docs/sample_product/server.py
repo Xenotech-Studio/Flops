@@ -23,7 +23,8 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 # pip 装了 flops_agent 的话这行不需要；仓库内直接跑时把 backend/ 加进 path。
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
-from flops_agent import (  # noqa: E402
+from flops_agent import (
+    ToolGate,  # noqa: E402
     Agent,
     Contributor,
     InMemoryDatabase,
@@ -101,13 +102,13 @@ class ExecutorAdapter:
 
 class SampleRunner(Runner):
     @override
-    async def before_tool(self, call: Any) -> tuple:
+    async def before_tool(self, call: Any) -> ToolGate:
         """执行前门禁：危险命令审核不通过则拒绝（当作工具结果交回模型改做法）。"""
         args = json.loads(call.function.arguments or "{}")
         if call.function.name == "run_command":
             if SafetyInspector.inspect(args.get("command", "")) == "block":
-                return False, {"error": "blocked", "need_user_confirm": True}
-        return True, None
+                return ToolGate.deny({"error": "blocked", "need_user_confirm": True})
+        return ToolGate.proceed()
 
 
 # ══════════════════════════════════════════════════════════════════════════

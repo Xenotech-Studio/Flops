@@ -5,16 +5,13 @@
 
 最小用法
 --------
-    from flops_agent import AgentRuntime
 
-    runtime = AgentRuntime(llm=my_llm, tools=[get_weather])     # 构造一次
     async for event in runtime.run(messages=[{"role": "user", "content": "hi"}]):
         print(event)                                            # 每个请求
 
 对外实体一览
 ------------
 门面
-    AgentRuntime        长生命周期运行时（类比 FastAPI 的 app / redis 的客户端）
     Session             一场对话；按消息 id 操作历史，截断自带防误伤
     Run                 一轮执行的把手：订阅 / 游标重连 / 打断；执行与订阅分离
     RunPool             在途 Run 登记表（按会话找到它去打断或接流）
@@ -27,7 +24,6 @@
     Interaction         工具跑完后：继续 / 原地等人拍板 / 挂起本轮
     Query               这一轮往对话里贡献了什么（只有「贡献」才是 Query）
     Contributor         贡献者：用户说话 / 用户回答 / 系统事件
-    AgentContext        单次运行的上下文（类比 FastAPI 的 Request）
 
 输出（事件流）
     AgentEvent          事件基类
@@ -45,7 +41,6 @@ wire（默认序列化，前后端共用词汇表）
                         默认 JSON/SSE 序列化 + 重连游标注入；字符串直通，
                         产品序列化器可与之共存（Flops 即混用）
 
-扩展点（宿主实现，注入 AgentRuntime）
     LLMStreamClient     LLM 后端
     Database            会话持久化协议（细粒度：元数据 / 按范围取消息 / 追加 /
                         截断 / 就地改写 / 局部更新元数据）。冷热分层、加密、
@@ -74,7 +69,6 @@ wire（默认序列化，前后端共用词汇表）
     flops_agent.tools       工具注册表与分发协议
 """
 
-from .engine.context import AgentContext
 from .providers.deepseek import SampleDeepseekClient
 from .seams.conversation_store import ConversationStore
 from .entities.events import (
@@ -96,7 +90,7 @@ from .entities.events import (
     ToolResultDelta,
 )
 from .seams.executor import ToolExecutor
-# （hooks.py 已退役 —— 2026-07-23 对齐审计 B3：双词汇合并，ToolGate/TurnDecision
+# （ToolGate/TurnDecision
 #   并入 interaction，StepPlan/Interaction 只剩实体形态一套。）
 from .engine.interaction import (
     ToolAction,
@@ -121,8 +115,8 @@ from .engine.execution import (
     RunStatus,
 )
 from .entities.query import Contributor, Query
+from .engine.runtime import Runtime
 from .engine.runner import Runner
-from .engine.runtime import AgentRuntime, Runtime
 from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import DEFAULT_REGISTRY, ToolContext, ToolRegistry
 from .tools.navigation import register_navigation_tools
@@ -141,7 +135,6 @@ __all__ = [
     "Memory",
     # 门面
     "Runtime",
-    "AgentRuntime",
     "Runner",
     "Session",
     "Run",
@@ -173,7 +166,6 @@ __all__ = [
     "Contributor",
     "MessageNotFound",
     "TruncationNeedsConsent",
-    "AgentContext",
     # 事件
     "AgentEvent",
     "TextDelta",

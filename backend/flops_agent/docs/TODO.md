@@ -120,6 +120,26 @@ kwarg 调用点同步；漏网的 regenerate_prep 失配已修并加 golden 场�
 3. `FlopsDatabase.load_messages` 窗口读全量物化 —— 生产暂无窗口调用方，出现时做
    SQLite LIMIT 下推，勿投机实现。
 
+### 引擎面与策略面分离　`[✅ 2026-09-09 第一步]`
+`handle_tool_call` 改吃 `ToolGate`（放行 / 改写 / 拒绝 / 挂起）、工具执行经 `_execute_streaming` 把 ``stream_sink``
+增量转成 `ToolResultDelta`、`run_step` 对整批调用先发 `ToolCallReady` 再逐个执行、`consume_stream` 先消费再探测停止、
+新增 `on_interaction_request` 拦截点 —— Flops 由此删掉了自己那份 `run_step` / `handle_tool_call` / `consume_stream` /
+流式派发的副本（golden 逐帧不变）。**余**：Runner 仍是 50 余个公开方法的一整类，「不该覆写的引擎」（drive / loop /
+run_step / stream_llm / rescue / persist）与「策略钩子」没有形式上的区分；`should_continue` 仍返回 bool（`TurnDecision`
+无人消费，可删）；`after_execute` / `after_tool` / `on_tool_result` 三个工具后置钩子的边界只靠文档。
+
+### 评审台账（2026-09-09，按收益排序，未做）　`[待办]`
+1. 给 ToolCall / StreamChunk / ToolResult / RunMeta 定类型协议，替换 runner / execution / runtime 里的 `Any`（约 400 处的根因是这四个形状没有类型）；`AgentEvent` 联合补上 `InteractionRequested` / `InteractionResolved`。
+2. `RunStore` 拆成必选核心 + 可选能力协议（stop 信号 / 恢复 / 覆写段），去掉对 store 方法的 `getattr` 探测；`create_run` 对已存在 run 幂等且不重置 `resume_count`（否则续跑的毒丸 run 永远熔断不了）。
+3. keys 成为唯一密钥通道：`_patch_session_meta` / 守卫清除的 `load_meta` / `save_session_sync` 都带 keys；`crypto_context` / `keystash` / `sse_crypto` 是部署事实，迁出内核。`Agent.schedule_remember` 与 `recover` 用 `create_task` 起的任务拿不到 contextvar 里的密钥，是结构性的。
+4. 持久化按契约非阻塞：`Run.emit` 每个事件同步 `store.append_chunks`、`Runtime.start` 同步 `patch_meta`、收束时同步 `load_meta`，都在事件循环上；要么协议改 async，要么内核统一 to_thread 并按步批量落 store。
+5. `Runtime.shutdown` 只置 interrupted 不取消：驱动任务随后正常跑完仍按 interrupted 落 store，下次 recover 会再跑一遍；`with_overrides` 只复制 11 项（丢 inbox / agent / wire / rescue / retry / 钩子）；`Runtime.start` 不阻止同会话并发 run，`RunPool.add` 静默覆盖索引。
+6. `consume_stream` 被打断时不 `aclose()` 流；流中途重试后半截 `TextDelta` 已进 log，重连回放会拿到重复正文。
+7. 用户 / 模型面文案外置为可注入对象、默认英文（静默救回 prefill 与 nudge、dispatch 错误、开关包消息、导航与 ask_user 工具定义、inspector 兜底）。
+8. `Session` 硬编码产品消息形状（`isMeta`、工具名 `open_tool_packages`、`_msg_id`）；`Session.agent` 是未声明的幽灵属性；`ToolContext.session` / `runtime` 是 `Any`；`LoopFinished.send_queue_pending` 是 Flops 待发队列。
+9. `Session.append` 每次 O(n) 重数用户回合；`handle_tool_call` 的 ok 只看 `error` 键而 dispatch 约定是 `success=False`。
+10. 补测试：`Runtime.recover` 全流程与熔断、shutdown 后正常完成的终态、重试后 log 重复、同会话并发 start、`with_overrides` 全量、`before_tool` 拒绝路径、ToolRouter；把 `test_kernel_chatv2_run` 这类产品测试移出「内核测试」命名。
+
 ## 三、文档欠账
 
 ### 标准恢复配方　`[✅ 2026-07-24]`

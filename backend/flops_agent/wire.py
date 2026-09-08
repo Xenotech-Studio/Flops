@@ -160,7 +160,7 @@ class WireCodec:
         elif isinstance(event, _ev.Error):
             out["message"] = event.message   # exc 不上 wire：栈是服务端的事
         elif isinstance(event, _ev.LLMStreamRetrying):
-            # Issue #6：流中途断开即将整步重发；partial_len 提示客户端半截内容长度
+            # 流中途断开即将整步重发；partial_len 提示客户端半截内容长度
             out["attempt"] = event.attempt
             out["max_attempts"] = event.max_attempts
             out["backoff_s"] = event.backoff_s

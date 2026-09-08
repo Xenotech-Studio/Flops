@@ -14,6 +14,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from flops_agent import (  # noqa: E402
+    ToolGate,
     Query,
     Run,
     RunStatus,
@@ -221,7 +222,7 @@ def test_subclass_state_lives_on_self():
 def test_before_tool_can_deny():
     class GatedRunner(Runner):
         async def before_tool(self, call):
-            return False, {"error": "被安全策略拒绝"}
+            return ToolGate.deny({"error": "被安全策略拒绝"})
 
     async def go():
         runtime = Runtime(

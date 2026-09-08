@@ -29,6 +29,12 @@ from flops_agent.engine.interaction import (  # noqa: E402
 def _run(coro):
     return asyncio.run(coro)
 
+def _reply(hooks, text, reasoning, tool_calls):
+    """build_reply 是零参钩子：本步产出在 runner 的累积属性上。"""
+    hooks.assistant_text, hooks.reasoning_text, hooks.tool_calls = text, reasoning, tool_calls
+    return _run(hooks.build_reply())
+
+
 
 _CUR_RUNNER = None  # 最近一次 _mk_runner 的产物；scratch 键已溶为实例属性（Phase B）
 
@@ -202,7 +208,7 @@ def test_build_assistant_message_text_only():
     hooks = _mk_runner()
     ctx = _ctx(chat_run_id="run1", reasoning_started_ts=1.0, reasoning_ended_ts=2.5,
                last_call_meta={"model": "x"})
-    d = _run(hooks.build_reply("hello", "thinking", []))
+    d = _reply(hooks, "hello", "thinking", [])
     assert d == {
         "role": "assistant", "content": "hello", "run_id": "run1",
         "reasoning_content": "thinking", "reasoning_seconds": 1.5,
@@ -216,7 +222,7 @@ def test_build_assistant_message_text_only():
 def test_build_assistant_message_empty_text_is_empty_string():
     hooks = _mk_runner()
     _ctx(chat_run_id="r")
-    d = _run(hooks.build_reply("", "", []))
+    d = _reply(hooks, "", "", [])
     assert d == {"role": "assistant", "content": "", "run_id": "r"}  # "" not None
     print("test_build_assistant_message_empty_text_is_empty_string OK")
 
@@ -225,7 +231,7 @@ def test_build_assistant_message_tool_calls():
     hooks = _mk_runner()
     tc = _SN(id="c1", type="function", function=_SN(name="add", arguments='{"a":1}'))
     _ctx(chat_run_id="run1")
-    d = _run(hooks.build_reply("", "", [tc]))
+    d = _reply(hooks, "", "", [tc])
     assert d == {
         "role": "assistant", "content": None,  # None (not "") on the tool_calls path
         "tool_calls": [{"id": "c1", "type": "function",
@@ -240,7 +246,7 @@ def test_build_assistant_message_tool_calls_keep_text():
     hooks = _mk_runner()
     tc = _SN(id="c1", type="function", function=_SN(name="t", arguments="{}"))
     _ctx(chat_run_id="r")
-    d = _run(hooks.build_reply("some text", "", [tc]))
+    d = _reply(hooks, "some text", "", [tc])
     assert d["content"] == "some text"
     assert d["tool_calls"][0]["function"]["name"] == "t"
     print("test_build_assistant_message_tool_calls_keep_text OK")

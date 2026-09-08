@@ -20,7 +20,7 @@ from types import SimpleNamespace
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent import AgentRuntime, MemoryInbox, Session  # noqa: E402
+from flops_agent import Runtime, MemoryInbox, Session  # noqa: E402
 
 
 def _chunk(content=None, tool_call=None, finish=None):
@@ -87,7 +87,7 @@ def test_step_delivery_lands_at_tool_boundary():
         ("tool", "probe", "{}"),
         ("text", "收到插话，一并处理完了"),
     ])
-    runtime = AgentRuntime(llm=llm, tools=[{
+    runtime = Runtime(llm=llm, tools=[{
         "schema": {"type": "function", "function": {"name": "probe", "parameters": {}}},
         "fn": lambda **kw: {"ok": True},
     }])
@@ -115,7 +115,7 @@ def test_turn_delivery_waits_for_turn_end():
         ("text", "第一件事做完了"),
         ("text", "第二件事也回复了"),
     ])
-    runtime = AgentRuntime(llm=llm, tools=[{
+    runtime = Runtime(llm=llm, tools=[{
         "schema": {"type": "function", "function": {"name": "probe", "parameters": {}}},
         "fn": lambda **kw: {"ok": True},
     }])
@@ -146,7 +146,7 @@ def test_step_message_not_stranded_when_no_more_tool_steps():
         ("text", "直接答完"),
         ("text", "补上插话的回应"),
     ])
-    runtime = AgentRuntime(llm=llm, tools=[])
+    runtime = Runtime(llm=llm, tools=[])
     session = Session("s_fallback", messages=[{"role": "user", "content": "问个事"}])
     _drive(
         runtime, session,

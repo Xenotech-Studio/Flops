@@ -98,7 +98,7 @@ def test_codec_slot_and_subclass_override():
     """注入槽契约：runtime.wire 默认=官方标准版；子类覆写单方法即可换某类帧形态，
     注入后 sse_stream 走的就是宿主 codec。"""
     import asyncio
-    from flops_agent import AgentRuntime, WireCodec
+    from flops_agent import Runtime, WireCodec
 
     class MyCodec(WireCodec):
         def event_to_wire(self, event):
@@ -107,9 +107,9 @@ def test_codec_slot_and_subclass_override():
                 wire["type"] = "delta"            # 宿主自有分支名
             return wire
 
-    rt = AgentRuntime(wire=MyCodec())
+    rt = Runtime(wire=MyCodec())
     assert type(rt.wire).__name__ == "MyCodec"
-    assert type(AgentRuntime().wire).__name__ == "WireCodec"   # 默认=标准版
+    assert type(Runtime().wire).__name__ == "WireCodec"   # 默认=标准版
 
     class FakeRun:
         async def subscribe(self, from_cursor=0):

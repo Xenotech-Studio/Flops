@@ -17,8 +17,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flops-agent"
-version = "0.1.0"
-description = "FLOPS agent framework — extractable crypto/session kernel"
+dynamic = ["version"]
+description = "FLOPS agent kernel — a service-style agent loop (runs, sessions, tools, suspension, recovery)"
 requires-python = ">=3.10"
 dependencies = [
     "cryptography>=42",
@@ -28,11 +28,23 @@ dependencies = [
 [project.optional-dependencies]
 # argon2id KDK derivation + SRP-6a (flops_agent.crypto.kdf, planned next slice).
 kdf = ["argon2-cffi>=21", "srptools>=0.5"]
-# 自带的起步 LLM 客户端（flops_agent.llm.SampleDeepseekClient，OpenAI 协议对接 DeepSeek 等）
+# 自带的起步 LLM 客户端（flops_agent.providers.SampleDeepseekClient，OpenAI 协议对接 DeepSeek 等）
 providers = ["httpx>=0.24"]
 
 [tool.setuptools]
-packages = ["flops_agent", "flops_agent.crypto"]
+packages = [
+    "flops_agent",
+    "flops_agent.engine",
+    "flops_agent.entities",
+    "flops_agent.seams",
+    "flops_agent.tools",
+    "flops_agent.crypto",
+    "flops_agent.safety",
+    "flops_agent.providers",
+]
 
 [tool.setuptools.package-dir]
 "flops_agent" = "."
+
+[tool.setuptools.dynamic]
+version = {attr = "flops_agent.__version__"}

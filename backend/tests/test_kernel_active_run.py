@@ -20,7 +20,7 @@ from types import SimpleNamespace
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent import AgentRuntime, InMemoryDatabase, Session  # noqa: E402
+from flops_agent import Runtime, InMemoryDatabase, Session  # noqa: E402
 
 
 def _chunk(content=None, finish=None):
@@ -47,7 +47,7 @@ def test_patch_meta_none_removes_field():
 
 def test_start_marks_and_terminal_clears():
     db = InMemoryDatabase()
-    runtime = AgentRuntime(llm=OneShotLLM(), tools=[], database=db)
+    runtime = Runtime(llm=OneShotLLM(), tools=[], database=db)
     session = Session("s1", owner_id="u1",
                       messages=[{"role": "user", "content": "hi"}])
 
@@ -73,7 +73,7 @@ def test_start_marks_and_terminal_clears():
 
 def test_resume_same_run_id_preserves_started_at():
     db = InMemoryDatabase()
-    runtime = AgentRuntime(llm=OneShotLLM(), tools=[], database=db)
+    runtime = Runtime(llm=OneShotLLM(), tools=[], database=db)
     session = Session("s2", owner_id="u1",
                       messages=[{"role": "user", "content": "hi"}],
                       meta={"active_run_id": "run_x",
@@ -91,7 +91,7 @@ def test_resume_same_run_id_preserves_started_at():
 def test_guarded_clear_respects_concurrent_live_run():
     """迟到的旧 run 收尾，绝不误删并发新 run 的标记；陈旧死指针则一并清。"""
     db = InMemoryDatabase()
-    runtime = AgentRuntime(llm=OneShotLLM(), tools=[], database=db)
+    runtime = Runtime(llm=OneShotLLM(), tools=[], database=db)
     session = Session("s3", owner_id="u1")
 
     # 场景 A：标记属于池中仍活着的新 run → 旧 run 的清除必须缩手
@@ -127,7 +127,7 @@ def test_host_field_name_override():
         active_run_started_field = "active_chat_v2_run_started_at"
 
     db = InMemoryDatabase()
-    runtime = AgentRuntime(llm=OneShotLLM(), tools=[], database=db)
+    runtime = Runtime(llm=OneShotLLM(), tools=[], database=db)
     session = LegacySession("s4", owner_id="u1")
     runtime._mark_session_active_run(session, "r1")
     assert (db.load_meta("s4") or {}).get("active_chat_v2_run_id") == "r1"
@@ -139,7 +139,7 @@ def test_host_field_name_override():
 def test_suspended_marker_lifecycle():
     """挂起标记（与活跃标记同族）：mark 落盘；正常收束守卫清；他人活 run 的标记不误删。"""
     db = InMemoryDatabase()
-    runtime = AgentRuntime(llm=OneShotLLM(), tools=[], database=db)
+    runtime = Runtime(llm=OneShotLLM(), tools=[], database=db)
     session = Session("s5", owner_id="u1")
 
     runtime.mark_session_suspended(session, {"kind": "ask", "run_id": "r_susp"})
@@ -181,7 +181,7 @@ def test_suspend_run_auto_marks_at_drive_end():
             return reply
 
     db = InMemoryDatabase()
-    runtime = AgentRuntime(llm=SuspendingLLM(), tools=[], database=db, runner=SuspendRunner)
+    runtime = Runtime(llm=SuspendingLLM(), tools=[], database=db, runner=SuspendRunner)
     session = Session("s6", owner_id="u1", messages=[{"role": "user", "content": "hi"}])
 
     async def _go():
