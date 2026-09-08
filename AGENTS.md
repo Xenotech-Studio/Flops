@@ -5,7 +5,7 @@ This repo is a multi-part Flops workspace, glued together with git submodules �
 - `FlopsWeb/`: Vite + React web app. Uses npm (`package-lock.json`). Use `npm run dev`, `npm run build`, `npm run lint`.
 - `FlopsMobile/`: React Native app with `android/` and `ios/`. Uses Yarn 1. Use `yarn android`, `yarn ios`, `yarn test`, `yarn lint`.
 - `FlopsDesktop/`: Electron desktop app (macOS and Windows NSIS builds). Uses Yarn 1. Use `yarn dev`, `yarn build`.
-- `backend/`: Python backend, layered — `flops_agent/` (kernel) → `common/` + `infra/` → `subsystems/*` → `agent/*` → `server.py` + `admin/`; imports only point downward, each package follows the same skeleton (`__init__` public face, `api.py`, `data.py`, `README.md`). Rules and map in `docs/BACKEND-LAYOUT.md`.
+- `backend/`: Python backend, layered — `flops_agent/` (kernel) → `infra/` → `subsystems/*` → `agent/*` → `server.py` (+ packages declaring `LAYER = 4`, e.g. `subsystems/admin_system`); imports only point downward, each package follows the same skeleton (`__init__` public face, `api.py`, `data.py`, `README.md`). Rules and map in `docs/BACKEND-LAYOUT.md`.
 - `FlopsResourceNode/`: resource node app/package (submodule).
 
 ## Durable rules

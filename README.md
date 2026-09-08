@@ -125,7 +125,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 后端目录分层
 
-`backend/` 按依赖方向分五层（内核 → common / infra → subsystems → agent → server.py / admin），import 只准往下指，
+`backend/` 按依赖方向分五层（内核 → infra → subsystems → agent → server.py），import 只准往下指，
 每个包同一副骨架（`__init__` 公开面、`api.py`、`data.py`、`README.md`）。规则与目录地图见
 [docs/BACKEND-LAYOUT.md](docs/BACKEND-LAYOUT.md)，`scripts/check_layers.py` 在 pre-commit 与 CI 里守它。
 
