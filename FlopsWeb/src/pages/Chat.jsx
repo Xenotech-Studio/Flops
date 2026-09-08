@@ -8716,6 +8716,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   session={cocoderSession}
                   sessionId={conversationId}
                   roots={cocoderRoots}
+                  devices={cocoderDevices}
                   deviceLabels={cocoderDeviceLabels}
                   offlineDeviceIds={cocoderOfflineDeviceIds}
                   onRetryDevice={refreshCocoderDevices}
