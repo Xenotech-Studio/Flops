@@ -112,3 +112,113 @@ async def github_oauth_callback(
         scopes=scopes,
     )
     return _frontend_redirect("success")
+
+
+# ── Cocoder Git 面板：commit CI 状态（GitHub Actions）─────────────────────────
+# 批量口径：一次 actions/runs 列表（per_page=100，最近的 run 覆盖 graph 可见区）按 head_sha
+# 建映射——绝不 per-commit 拉 check-runs（N 个可见 commit = N 请求，限流杀手）。
+# 归一化参考 tools.py github_pr 的 checks action；30s 进程内 TTL 缓存吸收多面板/双端重复刷新。
+# 本段自包含（含自己的 import），不动上方 OAuth 路由的任何一行。
+import re
+import time
+from typing import Any, Dict, List, Tuple, cast
+
+from agent.tools.github.client import ensure_valid_token, github_request
+
+_CI_REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
+_CI_TTL_SECONDS = 30.0
+_CI_CACHE_MAX = 512
+# f"{user_id}|{owner/name}" → (monotonic_ts, payload)
+_ci_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+# run 完结论的聚合优先级：任一失败类 → failure；有在跑/排队 → in_progress；
+# 有待批准 → action_required；有成功 → success；全是 skipped/cancelled/neutral → neutral。
+_CI_FAILURE_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
+_CI_PENDING_STATUSES = {"queued", "in_progress", "waiting", "pending", "requested"}
+
+
+def _ci_aggregate_state(runs: List[Dict[str, Any]]) -> str:
+    concls = {str(r.get("conclusion") or "") for r in runs}
+    statuses = {str(r.get("status") or "") for r in runs}
+    if concls & _CI_FAILURE_CONCLUSIONS:
+        return "failure"
+    if statuses & _CI_PENDING_STATUSES:
+        return "in_progress"
+    if "action_required" in concls:
+        return "action_required"
+    if "success" in concls:
+        return "success"
+    return "neutral"
+
+
+@router.get("/api/github/ci_status")
+async def github_ci_status(
+    repo: str = Query(..., description="owner/name（前端已确认 remote 指向 github.com 才会调）"),
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """按仓库批量取最近 workflow run 的 head_sha → CI 状态映射（供 git graph 行徽标）。
+
+    返回 { repo, shas: { <sha>: { state, runs: [{name,status,conclusion,html_url}] } } }。
+    未连接 GitHub → 401（前端据此整列静默隐藏）；仓库无权限/不存在 → 200 空映射（同样静默）。
+    """
+    repo_key = str(repo or "").strip()
+    if not _CI_REPO_RE.match(repo_key):
+        raise HTTPException(status_code=400, detail="repo 需为 owner/name 形式")
+
+    cache_key = f"{user_id}|{repo_key}"
+    now = time.monotonic()
+    hit = _ci_cache.get(cache_key)
+    if hit and now - hit[0] < _CI_TTL_SECONDS:
+        return hit[1]
+
+    tok = await ensure_valid_token(user_id)
+    if not tok.get("ok") or not tok.get("token"):
+        raise HTTPException(status_code=401, detail=str(tok.get("error") or "GitHub 未连接"))
+
+    owner, name = repo_key.split("/", 1)
+    resp = await github_request(
+        tok["token"], "GET", f"/repos/{owner}/{name}/actions/runs", params={"per_page": 100}
+    )
+    if not resp.get("ok"):
+        status = int(resp.get("status") or 0)
+        if status == 401:
+            raise HTTPException(status_code=401, detail=str(resp.get("error") or "GitHub 鉴权失败"))
+        if status in (403, 404):
+            # 无权限 / 不存在 / Actions 未启用：按「无 CI 数据」静默降级，别把 git 面板搞出报错
+            empty: Dict[str, Any] = {"repo": repo_key, "shas": {}}
+            _ci_cache[cache_key] = (now, empty)
+            return empty
+        raise HTTPException(status_code=502, detail=str(resp.get("error") or "GitHub API 失败"))
+
+    data = cast(Dict[str, Any], resp.get("data") or {})
+    raw_runs: List[Any] = data.get("workflow_runs") or []
+    runs_by_sha: Dict[str, List[Dict[str, Any]]] = {}
+    for r_any in raw_runs:
+        if not isinstance(r_any, dict):
+            continue
+        r = cast(Dict[str, Any], r_any)
+        sha = str(r.get("head_sha") or "").lower()
+        if not sha:
+            continue
+        lst = runs_by_sha.setdefault(sha, [])
+        run_name = r.get("name")
+        # 同一 workflow 对同一 SHA 的多次 run（重跑）：列表新→旧，同名只保留最新一次
+        if any(x.get("name") == run_name for x in lst):
+            continue
+        lst.append(
+            {
+                "name": run_name,
+                "status": r.get("status"),
+                "conclusion": r.get("conclusion"),
+                "html_url": r.get("html_url"),
+            }
+        )
+
+    shas: Dict[str, Any] = {
+        sha: {"state": _ci_aggregate_state(lst), "runs": lst} for sha, lst in runs_by_sha.items()
+    }
+    payload: Dict[str, Any] = {"repo": repo_key, "shas": shas}
+    if len(_ci_cache) >= _CI_CACHE_MAX:
+        _ci_cache.clear()  # 粗暴防膨胀：512 个 (user,repo) 组合已远超真实用量
+    _ci_cache[cache_key] = (now, payload)
+    return payload
