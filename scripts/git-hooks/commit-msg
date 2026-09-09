@@ -12,4 +12,41 @@ if grep -qiE "$pattern" "$msg_file"; then
     exit 1
 fi
 
+# ---------- submodule 指针 bump 标题校验 ----------
+# 仅当暂存区出现 gitlink（mode 160000）新增/修改时触发；删除子模块豁免。
+# 无 gitlink 变动的提交完全不经过这段，动不了子模块指针的贡献者不会被误拦。
+gitlink_paths=()
+while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    rest="${meta#:* }"              # 去掉 ":旧mode "，剩 "新mode sha sha 状态"
+    new_mode="${rest%% *}"
+    if [ "$new_mode" = "160000" ]; then
+        gitlink_paths+=("$path")
+    fi
+done < <(git diff --cached --raw -z --no-renames)
+
+if [ "${#gitlink_paths[@]}" -gt 0 ]; then
+    title="$(awk '!/^#/ && NF { print; exit }' "$msg_file")"
+    bump_ok=1
+
+    # 标题以 chore: bump 开头（大小写不敏感）。
+    grep -qiE '^chore: *bump' <<< "$title" || bump_ok=0
+
+    # 每个变动的 gitlink：标题里要有其路径尾段，且其后不远跟着「→ 7~40位十六进制SHA」。
+    # 名字允许带父目录前缀（如 FlopsWeb cocoder-ui-core），中间不许隔着顿号/逗号/另一个箭头，
+    # 保证每个子模块各有自己的「→ SHA」对，而不是几个名字共用一个。
+    for p in "${gitlink_paths[@]}"; do
+        name="${p##*/}"
+        name_re="$(printf '%s' "$name" | sed -e 's/[][\.|$(){}?+*^]/\\&/g')"
+        grep -qE "${name_re}[^、，,→]{0,24}→[[:space:]]*[0-9a-fA-F]{7,40}" <<< "$title" || bump_ok=0
+    done
+
+    if [ "$bump_ok" -ne 1 ]; then
+        echo "✗ 本次提交改动了 submodule 指针（${gitlink_paths[*]}），标题要让人不看 diff 就知道每个指针落到哪：" >&2
+        echo "  以 chore: bump 开头，每个变动的子模块都写「名字 → 新短SHA」，末尾括号里一句原因，例如：" >&2
+        echo "  chore: bump FlopsDesktop → 15f70f9、FlopsWeb cocoder-ui-core → 1f05e00、flops-chat-ui → 1b0fab3 (md 预览本地图片加载)" >&2
+        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。" >&2
+        exit 1
+    fi
+fi
+
 exit 0
