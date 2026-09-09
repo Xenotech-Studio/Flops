@@ -13,11 +13,114 @@ jobs:
           fetch-depth: 0
           submodules: false
 
-      - name: 检查变动子模块 gitlink 在子仓远端可达
+      - name: 检查变动子模块 gitlink 在子仓远端可达（递归嵌套）
         env:
           ORG_READ_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          MAX_REQ=60          # 总 API 请求预算，防止深树打爆 rate limit
+          MAX_DEPTH=6
+          REQ=0; FAIL=0; N=0; VISITED=""
+          HAVE_TOKEN=0; [ -n "${ORG_READ_TOKEN:-}" ] && HAVE_TOKEN=1
+
+          # $1=url → 设 API_CODE（http 码 / budget）与 API_BODY
+          api() {
+            API_CODE=000; API_BODY=""
+            if [ "$REQ" -ge "$MAX_REQ" ]; then API_CODE=budget; return 0; fi
+            REQ=$((REQ+1))
+            local out
+            if [ "$HAVE_TOKEN" -eq 1 ]; then
+              out=$(curl -s -w $'\n%{http_code}' -H "Authorization: Bearer ${ORG_READ_TOKEN}" -H "Accept: application/vnd.github+json" "$1")
+            else
+              out=$(curl -s -w $'\n%{http_code}' -H "Accept: application/vnd.github+json" "$1")
+            fi
+            API_CODE="${out##*$'\n'}"; API_BODY="${out%$'\n'*}"
+          }
+
+          # $1=submodule url $2=父 repo（Org/Name，用于解析相对 url）→ Org/Name
+          url_to_repo() {
+            local url="$1" parent="$2" org
+            case "$url" in
+              *github.com[:/]*) echo "$url" | sed -e 's#.*github\.com[:/]##' -e 's#\.git$##' -e 's#/$##' ;;
+              ./*|../*)  org="${parent%%/*}"; echo "${org}/$(basename "${url%.git}")" ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # $1=.gitmodules 文件 $2=子模块 path → url
+          url_for_path() {
+            local k p name
+            while read -r k p; do
+              [ "${p%/}" = "${2%/}" ] || continue
+              name="${k#submodule.}"; name="${name%.path}"
+              git config -f "$1" --get "submodule.${name}.url" && return 0
+            done < <(git config -f "$1" --get-regexp '^submodule\..*\.path$' 2>/dev/null)
+            return 1
+          }
+
+          # $1=repo $2=sha $3=展示路径 $4=层级
+          check_link() {
+            local repo="$1" sha="$2" disp="$3" depth="$4" pad key
+            key="$repo@$sha"
+            case " $VISITED " in *" $key "*) return 0 ;; esac
+            VISITED="$VISITED $key"
+            pad=$(printf '%*s' $((depth*2+2)) '')
+            if [ "$depth" -ge "$MAX_DEPTH" ]; then
+              echo "::warning::$disp 嵌套深度超过 $MAX_DEPTH，停止递归"; return 0
+            fi
+            N=$((N+1))
+            api "https://api.github.com/repos/${repo}/commits/${sha}"
+            case "$API_CODE" in
+              200) echo "${pad}✓ $disp ${sha:0:9} ($repo)" ;;
+              404) echo "::error file=.gitmodules::$disp gitlink ${sha:0:9} 不在子仓远端（$repo）—— 先 push 子仓，再 push 主仓"
+                   FAIL=1; return 0 ;;
+              budget) echo "::warning::API 请求预算（$MAX_REQ）用尽，未验证 $disp ($repo)"; return 0 ;;
+              *) if [ "$HAVE_TOKEN" -eq 0 ]; then
+                   echo "::warning::无法验证 $disp（HTTP $API_CODE，无 token，$repo）"
+                 else
+                   echo "::error::验证 $disp 失败（HTTP $API_CODE，$repo）—— 检查 token 权限"; FAIL=1
+                 fi
+                 return 0 ;;
+            esac
+            check_nested "$repo" "$sha" "$disp" "$depth"
+          }
+
+          # 递归：拉该 commit 的整树，筛 mode=160000 的 gitlink，再配 .gitmodules 的 url
+          check_nested() {
+            local repo="$1" sha="$2" disp="$3" depth="$4" nd pad entries tmp npath nsha nurl nrepo
+            nd=$((depth+1)); pad=$(printf '%*s' $((nd*2+2)) '')
+            api "https://api.github.com/repos/${repo}/git/trees/${sha}?recursive=1"
+            if [ "$API_CODE" = budget ]; then echo "::warning::预算用尽，未展开 $disp 的嵌套子模块"; return 0; fi
+            if [ "$API_CODE" != 200 ]; then
+              echo "::warning::读不到 $disp 的树（HTTP $API_CODE，$repo），跳过嵌套检查"; return 0
+            fi
+            entries=$(printf '%s' "$API_BODY" | jq -r '.tree[]? | select(.mode=="160000") | "\(.path)\t\(.sha)"')
+            [ -n "$entries" ] || return 0
+            if [ "$(printf '%s' "$API_BODY" | jq -r '.truncated')" = "true" ]; then
+              echo "::warning::$disp 的树被 GitHub 截断，嵌套子模块可能未覆盖全"
+            fi
+            api "https://api.github.com/repos/${repo}/contents/.gitmodules?ref=${sha}"
+            if [ "$API_CODE" != 200 ]; then
+              echo "::warning::$disp 有嵌套 gitlink 但读不到其 .gitmodules（HTTP $API_CODE），跳过嵌套检查"; return 0
+            fi
+            tmp=$(mktemp)
+            printf '%s' "$API_BODY" | jq -r '.content' | tr -d '\n' | base64 -d >"$tmp" 2>/dev/null || {
+              echo "::warning::$disp 的 .gitmodules 解码失败，跳过嵌套检查"; rm -f "$tmp"; return 0; }
+            while IFS=$'\t' read -r npath nsha; do
+              [ -n "$npath" ] || continue
+              nurl=$(url_for_path "$tmp" "$npath" || true)
+              if [ -z "$nurl" ]; then
+                echo "::warning::$disp/$npath 有 gitlink 但 .gitmodules 无 url 声明，跳过"; continue
+              fi
+              nrepo=$(url_to_repo "$nurl" "$repo" || true)
+              if [ -z "$nrepo" ]; then
+                echo "::warning::$disp/$npath 的 url（$nurl）非 github，跳过"; continue
+              fi
+              check_link "$nrepo" "$nsha" "$disp/$npath" "$nd"
+            done <<<"$entries"
+            rm -f "$tmp"
+          }
+
           # 变动集：push = before..after；PR = base..head
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
@@ -29,7 +132,7 @@ jobs:
           fi
           echo "范围: ${RANGE:-<全量>}"
           if [ -n "$RANGE" ]; then
-            CHANGED=$(git diff --raw "$RANGE" | awk -F'\t' '$1 ~ /^:160000/ {split($1,a," "); if (a[4]!="0000000000000000000000000000000000000000") print $2 "\t" a[4]}')
+            CHANGED=$(git diff --raw --abbrev=40 "$RANGE" | awk -F'\t' '$1 ~ /^:160000/ {split($1,a," "); if (a[4] !~ /^0+$/) print $2 "\t" a[4]}')
           else
             CHANGED=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | while IFS= read -r p; do
               sha=$(git ls-tree HEAD "$p" | awk '{print $3}')
@@ -40,30 +143,14 @@ jobs:
             echo "本次无子模块指针变动，跳过验证"
             exit 0
           fi
-          echo "$CHANGED" | { n=0; fail=0; have_token=0
-            [ -n "${ORG_READ_TOKEN:-}" ] && have_token=1
-            while IFS=$'\t' read -r path sha; do
-              n=$((n+1))
-              url=$(git config -f .gitmodules --get "submodule.${path//\//.}.url" || true)
-              if [ -z "$url" ]; then echo "::warning::$path 在 .gitmodules 中无 url，跳过"; continue; fi
-              repo=$(echo "$url" | sed -e 's#.*github.com[:/]##' -e 's#\.git$##')
-              if [ "$have_token" -eq 1 ]; then
-                code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${ORG_READ_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${repo}/commits/${sha}")
-              else
-                code=$(curl -s -o /dev/null -w '%{http_code}' -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${repo}/commits/${sha}")
-              fi
-              if [ "$code" = "200" ]; then
-                echo "  ✓ $path ${sha:0:9}"
-              elif [ "$code" = "404" ]; then
-                echo "::error file=.gitmodules::$path gitlink ${sha:0:9} 不在子仓远端（$repo）—— 先 push 子仓，再 push 主仓"
-                fail=1
-              elif [ "$have_token" -eq 0 ]; then
-                echo "::warning::无法验证 $path（HTTP $code，无 token）"
-              else
-                echo "::error::验证 $path 失败（HTTP $code，$repo）—— 检查 token 权限"
-                fail=1
-              fi
-            done
-            echo "验证了 $n 个变动的 gitlink"
-            exit $fail
-          }
+          while IFS=$'\t' read -r path sha; do
+            [ -n "$path" ] || continue
+            url=$(git config -f .gitmodules --get "submodule.${path//\//.}.url" || true)
+            [ -n "$url" ] || url=$(url_for_path .gitmodules "$path" || true)
+            if [ -z "$url" ]; then echo "::warning::$path 在 .gitmodules 中无 url，跳过"; continue; fi
+            repo=$(url_to_repo "$url" "${GITHUB_REPOSITORY}" || true)
+            if [ -z "$repo" ]; then echo "::warning::$path 的 url（$url）非 github，跳过"; continue; fi
+            check_link "$repo" "$sha" "$path" 0
+          done <<<"$CHANGED"
+          echo "验证了 $N 个 gitlink（含嵌套），用掉 $REQ 次 API 请求"
+          exit $FAIL
