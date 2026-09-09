@@ -18,22 +18,43 @@ fi
 title="$(awk '!/^#/ && NF { print; exit }' "$msg_file")"
 
 # ---------- 类型前缀白名单（所有提交） ----------
-# 标题必须是「类型: 描述」或「类型(范围): 描述」，冒号中英文皆可。
-type_re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?[:：][[:space:]]*[^[:space:]]'
-if ! [[ "$title" =~ $type_re ]]; then
+# Conventional Commits 的收紧实现：类型全小写（大小写敏感，规范建议团队自定，
+# 本仓选全小写）；可带 (范围)，范围内 / \ , 等分隔符均可；破坏性变更在冒号前
+# 加 !（feat!: 或 feat(api)!:）；冒号必须半角 : 且后面恰好一个空格；描述非空。
+types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+scope='(\([^)]+\))?'
+type_head="^(${types})${scope}!?: "
+if ! [[ "$title" =~ ${type_head}[^[:space:]] ]]; then
     {
-        echo "✗ 标题须为「类型: 描述」或「类型(范围): 描述」，类型限定："
+        echo "✗ 标题须为「类型: 描述」或「类型(范围): 描述」，类型限定（全小写，大小写敏感）："
         echo "  feat fix docs style refactor perf test build ci chore revert"
+        echo "  冒号用半角 : 且后面恰好一个空格；破坏性变更在冒号前加 !（如 feat!: 或 feat(api)!:）。"
         echo "  当前标题：$title"
         echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
     } >&2
     exit 1
 fi
 
+# ---------- ! 破坏性标记：须配套 BREAKING CHANGE 说明（官方规则） ----------
+bang_head="^(${types})${scope}!: "
+if [[ "$title" =~ $bang_head ]] && \
+   ! grep -qE '^BREAKING[- ]CHANGE: [^[:space:]]' "$msg_file"; then
+    {
+        echo "✗ 标题带 ! 声明破坏性变更，正文或脚注须配套「BREAKING CHANGE: 说明」。"
+        echo "  官方格式（脚注顶行写，冒号后一个空格）："
+        echo "    chore!: 移除旧配置读取"
+        echo ""
+        echo "    BREAKING CHANGE: 不再兼容 .flopsrc，需迁移到新格式"
+        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
+    } >&2
+    exit 1
+fi
+
 # ---------- bump 专用强校验：只咬「自称 bump」的标题 ----------
-# 类型词（冒号）后紧跟 bump 才触发；有 gitlink 变动但标题不提 bump 的混合提交
-# （开发进展顺带动了子模块指针）在这里直接放行，不做任何 bump 格式检查。
-bump_re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?[:：][[:space:]]*[Bb][Uu][Mm][Pp]([^[:alnum:]]|$)'
+# 类型头（与上面同一形态，含可选 ! ）后紧跟 bump 才触发；有 gitlink 变动但标题
+# 不提 bump 的混合提交（开发进展顺带动了子模块指针）在这里直接放行，不做任何
+# bump 格式检查。
+bump_re="${type_head}[Bb][Uu][Mm][Pp]([^[:alnum:]]|$)"
 [[ "$title" =~ $bump_re ]] || exit 0
 
 # 自称 bump 的提交要求：
