@@ -250,7 +250,7 @@ def flops_capabilities(
     user_id: Optional[str] = None,
     model_id: Optional[str] = None,
 ) -> Set[str]:
-    """Flops 此刻的能力标签集合（给内核 Runner.available_capabilities / registry.visible_tools）：
+    """Flops 此刻的能力标签集合（给框架 Runner.available_capabilities / registry.visible_tools）：
     执行端与资源节点的能力位原样并入，外加四个产品定义的标签——
     executor:online（有执行端在线）、executor:known（在线或曾注册过设备）、resource_node:online、
     model:vision（当前模型自己能看图，read_image 对它多余）。model_id 为 None 时不判视觉。"""
@@ -322,7 +322,7 @@ def build_available_tools_for_chat(
     model_id: Optional[str] = None,
     online_resource_nodes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """run 外（估算 / 管理端诊断）的可见工具：与 FlopsRunner.visible_tools 同一算法——内核
+    """run 外（估算 / 管理端诊断）的可见工具：与 FlopsRunner.visible_tools 同一算法——框架
     registry.visible_tools(域, 能力标签) + local_exec_command 投影。run 内别调这个，用 Runner 的覆写点。"""
     from flops_agent.tools.registry import DEFAULT_REGISTRY
     domains = ["/tools"] + _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)

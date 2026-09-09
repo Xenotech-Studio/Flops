@@ -14,11 +14,11 @@
 为什么要去重与暂存：执行端在 ack 之前会一直重发终态（见 protocol 的 outbox 语义）。
 server 重启后，(a) 同一终态可能到两次 —— 去重；(b) 终态到达时续起的 run 还没重新
 登记队列（或已经不在了）—— 暂存，等 :meth:`dispatch` 以 ``resume=True`` 进来时先取。
-这两张表要跨进程存活，所以是 :class:`DispatchLedger` 协议（宿主用 Redis 实现，
+这两张表要跨进程存活，所以是 :class:`DispatchLedger` 协议（产品层用 Redis 实现，
 TTL 是部署事实）；进程内的等待队列不需要跨进程 —— 重启后队列就该是空的。
 
-增量喂给 ``stream_sink`` 的形态是内核工具增量词汇：``{"stdout_append": str}``（另带
-执行端附的 ``patches``）与 ``{"set": {...}}``；宿主要别的形态传 ``translate``。
+增量喂给 ``stream_sink`` 的形态是框架工具增量词汇：``{"stdout_append": str}``（另带
+执行端附的 ``patches``）与 ``{"set": {...}}``；产品层要别的形态传 ``translate``。
 """
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ class ExecutorLink:
     # ── 传输层入口 ─────────────────────────────────────────────────────────
 
     def handles(self, message_type: Any) -> bool:
-        """这条消息是不是投递协议的回传（其余类型由宿主自己处理）。"""
+        """这条消息是不是投递协议的回传（其余类型由产品层自己处理）。"""
         return message_type in P.INBOUND_TYPES
 
     def receive(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:

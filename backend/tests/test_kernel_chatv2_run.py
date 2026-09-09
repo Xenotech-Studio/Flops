@@ -1,10 +1,10 @@
-"""KernelChatV2Run（内核 Run 承载 chat_v2，Run 统一第 6 步）对拍测试。
+"""KernelChatV2Run（框架 Run 承载 chat_v2，Run 统一第 6 步）对拍测试。
 
 golden 只对比事件帧；订阅侧的机械（buffer/store 落盘、实时游标注入、finish
 尾帧、重连回放）由本测试钉住 —— 拿固定 chunk 序列喂 ``KernelChatV2Run``，要求四路输出与退役前实录的 LEGACY_* 字面量逐字节一致：
 
 1. store 落盘序列（append_chunks 的每一批）
-2. 合并后 buffer（旧 buffer vs 内核 log）
+2. 合并后 buffer（旧 buffer vs 框架 log）
 3. 在线订阅者收到的实时流（含 ``_replay_from`` 注入值与 ``v2_buffer_cursor`` 尾帧）
 4. 任意游标重连的回放段
 """
@@ -126,7 +126,7 @@ def with_store(store):
 
 
 async def _drive_kernel(chunks, *, interrupted=False, store=None):
-    """新路径：KernelChatV2Run.emit 逐条 + finish；落盘走内核 RunStore 机制。"""
+    """新路径：KernelChatV2Run.emit 逐条 + finish；落盘走框架 RunStore 机制。"""
     store = store if store is not None else _STORE
     run = KernelChatV2Run(
         "r_new", session_id="c", owner_id="u",
@@ -158,7 +158,7 @@ def test_store_buffer_live_parity():
     assert [p for _, p in new_store.appended] == LEGACY_STORE_BATCHES, (
         f"\nnew={new_store.appended}"
     )
-    # 2. 合并后内核 log == 冻结 buffer
+    # 2. 合并后框架 log == 冻结 buffer
     assert new_run._log == LEGACY_BUFFER
     # 3. 在线实时流逐字节一致（含 _replay_from 注入值与 v2_buffer_cursor 尾帧）
     assert new_live == LEGACY_LIVE, f"\nnew={new_live}"
@@ -229,7 +229,7 @@ def test_is_active_semantics():
 
 
 def test_runtime_shutdown_sweeps_shared_pool():
-    """内核监护：派生 runtime 共享基座 RunPool；shutdown 标 interrupted + store 落标
+    """框架监护：派生 runtime 共享基座 RunPool；shutdown 标 interrupted + store 落标
     + 唤醒订阅者，**不置终态**（任务由进程生命周期收走，恢复流程靠 store 标记找回）。"""
     from flops_agent.engine.runtime import Runtime
     from flops_agent.engine.runner import Runner

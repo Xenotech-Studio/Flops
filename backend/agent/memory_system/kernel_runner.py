@@ -1,13 +1,13 @@
-"""记忆管家跑在内核循环上 —— 策略留 steward，机械归内核。
+"""记忆管家跑在框架循环上 —— 策略留 steward，机械归框架。
 
 steward 原有一个手搓的双层循环（阶段 × 轮次、litellm 调用、nudge、工具分发），
-是前内核时代的私有复制品。本模块把机械换成 ``flops_agent.Runner``：
+是前框架时代的私有复制品。本模块把机械换成 ``flops_agent.Runner``：
 
-- 步循环 / 工具分发 / 打断检查 = 内核 ``Runner.loop``；
+- 步循环 / 工具分发 / 打断检查 = 框架 ``Runner.loop``；
 - 阶段推进 = ``plan_step``（进阶段注入 phase user 消息，收阶段补合成 ack）；
 - nudge-一次-后停 = ``should_continue``；
 - 无工具轮不落 assistant（nudge 语义）= ``build_reply`` 返 None；
-- litellm.completion（同步非流式）→ 内核 llm seam：整响应折成单 chunk 流，
+- litellm.completion（同步非流式）→ 框架 llm seam：整响应折成单 chunk 流，
   调用经 to_thread 下放（proxy env / dashscope cache / 模型 kwargs 全在
   steward 侧闭包里，本模块零策略）。
 
@@ -29,7 +29,7 @@ from flops_agent.entities.session import Session
 
 
 class CompletionAsKernelLLM:
-    """同步整响应 completion → 内核流式 llm seam 适配。"""
+    """同步整响应 completion → 框架流式 llm seam 适配。"""
 
     def __init__(self, call_fn: Callable[[List[Dict[str, Any]], Any], Any]):
         self._call_fn = call_fn
@@ -135,7 +135,7 @@ class StewardRunner(Runner):
         self._phase_done = False
         return True
 
-    # ── 内核覆写点 ───────────────────────────────────────────────────────────
+    # ── 框架覆写点 ───────────────────────────────────────────────────────────
 
     @override
     async def plan_step(self) -> StepPlan:
@@ -224,7 +224,7 @@ class StewardRunner(Runner):
 
 def run_steward_on_kernel(*, call_llm: Callable[[List[Dict[str, Any]], Any], Any],
                           msg_list: List[Dict[str, Any]], policy: StewardPolicy) -> None:
-    """同步入口（steward 本就跑在 to_thread 工作线程里）：内核 drive 一轮到底。"""
+    """同步入口（steward 本就跑在 to_thread 工作线程里）：框架 drive 一轮到底。"""
     runtime = Runtime(llm=CompletionAsKernelLLM(call_llm))
     session = Session("memstew", messages=msg_list)
     run = Run("memstew")

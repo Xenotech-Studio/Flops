@@ -1,5 +1,5 @@
 """聊天工具分发管线：execute_tool（域解析 + 注册表 dispatch + 执行端路由）与三个
-内核 seam 实现（工具执行器 / LLM 流客户端 / 执行适配器）。原 server.py 执行管线簇。"""
+框架 seam 实现（工具执行器 / LLM 流客户端 / 执行适配器）。原 server.py 执行管线簇。"""
 from __future__ import annotations
 
 import logging
@@ -172,7 +172,7 @@ async def execute_tool(
     if _is_resource_node_routed_tool(function_name) and _resource_node_tool_executor is not None:
         return await _resource_node_tool_executor(function_name, arguments, ctx)
 
-    # 内核薄壳分发：package gate → route(server-side|executor) → invoke。
+    # 框架薄壳分发：package gate → route(server-side|executor) → invoke。
     # 执行端路由经注入的 _executor_tool_router（ToolRouter），其余走注册表统一分发。
     return await dispatch_tool(tool_call, arguments, ctx, router=_executor_tool_router)
 
@@ -202,7 +202,7 @@ class _FlopsToolExecutor:
         )
 
 class _FlopsLLMClient:
-    """内核 LLMStreamClient 实现：**无状态、进程级唯一**。
+    """框架 LLMStreamClient 实现：**无状态、进程级唯一**。
 
     只做两件事：记一个"请求已发出"的时刻（供 TTFT 计算），然后把 litellm 的
     chunk 原样吐出去。计时打点 / usage 记账 / 正文累积 / TTS 喂流全部搬到了

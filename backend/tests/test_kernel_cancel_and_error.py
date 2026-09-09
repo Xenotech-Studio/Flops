@@ -1,6 +1,6 @@
-"""内核 drive 的两个口子：任务取消不丢终态；失败文案可由 Runner.describe_error 定制。
+"""框架 drive 的两个口子：任务取消不丢终态；失败文案可由 Runner.describe_error 定制。
 
-取消：宿主 ``run.task.cancel()``（关停 / 硬取消）时，内核必须仍 ``finish``（订阅者收到哨兵、
+取消：产品层 ``run.task.cancel()``（关停 / 硬取消）时，框架必须仍 ``finish``（订阅者收到哨兵、
 终态落 store），再把 CancelledError 原样上抛（不吞，否则关停挂住）；会话标记不清（recovery 要用）。
 文案：``Error`` 事件的 message 走 ``describe_error``，默认异常原文；产品覆写成用户可读提示。
 """
@@ -100,7 +100,7 @@ if __name__ == "__main__":
 
 
 def test_hard_cancel_after_stop_emits_cancelled_and_runs_on_run_end():
-    """宿主 stop() 后 task.cancel()：内核要经 on_cancelled 收尾、发 Cancelled，
+    """产品层 stop() 后 task.cancel()：框架要经 on_cancelled 收尾、发 Cancelled，
     再在上抛前调 on_run_end；关停式取消（未 stop）则不发 Cancelled。"""
     async def go():
         calls = []

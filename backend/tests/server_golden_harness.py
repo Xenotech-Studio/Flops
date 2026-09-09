@@ -549,7 +549,7 @@ def main():
     p.add_argument("--check", action="store_true",
                    help="与已有 golden 对比（flip 验证），不覆盖 golden")
     p.add_argument("--kernel", action="store_true",
-                   help="已废弃（内联老路径已删除，只剩内核一条路）；保留以兼容旧命令行")
+                   help="已废弃（内联老路径已删除，只剩框架一条路）；保留以兼容旧命令行")
     args = p.parse_args()
     sys.exit(asyncio.new_event_loop().run_until_complete(_amain(args)))
 

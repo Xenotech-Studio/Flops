@@ -1,4 +1,4 @@
-"""FLOPS agent kernel — tool registry & dispatch protocol.
+"""FLOPS agent framework — tool registry & dispatch protocol.
 
 Pure protocol layer: ToolContext, kwargs_adapter, register/get APIs,
 TOOL_REGISTRY, catalog/prompt getters. Contains NO product copy

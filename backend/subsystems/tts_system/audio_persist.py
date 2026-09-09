@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Optional
 logger = logging.getLogger(__name__)
 
 # ── 注入：conversation 存储的两个函数（server.py 装配时塞进来）──────────────────
-# tts 是独立子系统，不 import agent 层；落库要碰的会话存储由宿主给。未注入 = 不落库。
+# tts 是独立子系统，不 import agent 层；落库要碰的会话存储由产品层给。未注入 = 不落库。
 get_conversation: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
 attach_message_audio: Optional[Callable[[str, str, Dict[str, Any]], bool]] = None
 

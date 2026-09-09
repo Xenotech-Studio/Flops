@@ -21,9 +21,9 @@ LANDED_REPLACE = "replace"  # 覆盖尾条内容
 
 
 def drop_kernel_appended_tail(messages: List[Dict[str, Any]], run_id: str) -> bool:
-    """摘掉内核循环替本 run 追加的那条纯文本 assistant 尾轮。
+    """摘掉框架循环替本 run 追加的那条纯文本 assistant 尾轮。
 
-    内核 ``AgentLoop.run()`` 每步都会 append assistant 轮（含纯文本尾轮），而收尾
+    框架 ``AgentLoop.run()`` 每步都会 append assistant 轮（含纯文本尾轮），而收尾
     整形假设尾轮尚未落位（历史上内联循环只 append 带 tool_calls 的轮）。不摘掉，
     ``land_final_assistant_message`` 就会把同一段内容再落一次 —— 覆盖模式下看不出
     （覆盖成同值），续写模式下就是内容拼两遍 + 多留一条消息。

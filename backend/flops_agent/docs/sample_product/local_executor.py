@@ -6,13 +6,13 @@ args}`` 就在本地跑，把输出流式回传，收到 ``{cancel_tool, task_id
 工具的 schema 在 server（它拼 LLM 请求），执行端只按 ``name`` 分发。跑：
 ``python local_executor.py``（自带 self-demo，无需 server 在场）。
 
-消息词汇见内核 ``flops_agent.executor.protocol``（本文件刻意不 import 它 —— 执行端是
+消息词汇见框架 ``flops_agent.executor.protocol``（本文件刻意不 import 它 —— 执行端是
 另一个仓库，只约定形状）。真实执行端还要做协议的另一半 **outbox**：终态（result /
 failed）先落本地再发，收到 server 的 ``tool_result_ack`` 才删，重连后先按时间序回放
 未 ack 的终态再接新 dispatch。server 侧按 task_id 去重、无人等待时暂存
 （``ExecutorLink``），所以重发安全、丢失不安全。
 
-内核在这一层要求的很薄（说明 ToolExecutor seam 抽象够用）：server 侧的
+框架在这一层要求的很薄（说明 ToolExecutor seam 抽象够用）：server 侧的
 ``ExecutorAdapter`` 实现 ``ToolExecutor.execute`` 把调用转发到这里；本进程的输出
 经 WS 回去后由那个适配器喂进 ``ctx.stream_sink``。WS 传输、任务注册、断线重连
 全是**部署事实**，本文件示意其形状（用一个进程内 driver 代替真 WS）。
@@ -90,7 +90,7 @@ async def _demo() -> None:
     print("  终态:", await task)
 
     print("\n真实部署：本进程用 WS 连回 server，收 {run_tool}/{cancel_tool}、回传 "
-          "{tool_delta}。server 侧 ExecutorAdapter 把这些接进内核 ToolExecutor seam。")
+          "{tool_delta}。server 侧 ExecutorAdapter 把这些接进框架 ToolExecutor seam。")
 
 
 if __name__ == "__main__":

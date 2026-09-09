@@ -4,10 +4,10 @@
 
 | 层 | 目录 | 放什么 | 能 import 谁 |
 |---|---|---|---|
-| 0 | `flops_agent/` | 内核（可独立安装的 agent 框架） | 标准库、第三方 |
+| 0 | `flops_agent/` | 框架（可独立安装的 agent 框架） | 标准库、第三方 |
 | 1 | `infra/` | 进程级资源（SQLite 连接、Redis 句柄、文件日志、上传库）与它们的类型协议 | 0 |
 | 2 | `subsystems/*_system` | 与 agent 不直接相关的独立子系统 | 0、1 |
-| 3 | `agent/*_system` | Flops 对内核的覆写与扩展 | 0、1、2 |
+| 3 | `agent/*_system` | Flops 对框架的覆写与扩展 | 0、1、2 |
 | 4 | `server.py`，以及自报 `LAYER = 4` 的包 | 装配、lifespan、跨领域端点 | 全部 |
 
 同层之间可以互相 import。「这东西该放哪」只看依赖：它 import 了谁、被谁 import，答案唯一。
@@ -21,7 +21,7 @@ conversation 存储与模型参数表的函数塞给它们）。
 
 ```
 backend/
-  flops_agent/            内核
+  flops_agent/            框架
   infra/                  sqlite（连接 / 事务 / 建列）、redis_clients（两个句柄，startup 赋值）+ redis_types（同步 redis-py 的最小类型协议）、
                           paths（运行产物落点：日志进仓库根 logs/，数据文件进 FLOPS_DATA_DIR）、bg_trigger_log、
                           flow_upload/（子模块 FlowUploadModule：COS 上传原语）
@@ -41,7 +41,7 @@ backend/
     user_system/          子模块 FlowUserSystem：SRP-6a 用户池鉴权，5 个 server 共用（import 写 subsystems.user_system；
                           存储实现由 auth_system/session_store.py 经 register_user_apis(session_store_cls=) 注入）
   agent/
-    conversation_system/  Runner / Session / Database / Memory 对内核的实现，会话操作、压缩、run 状态与持久化，data/ 存储层
+    conversation_system/  Runner / Session / Database / Memory 对框架的实现，会话操作、压缩、run 状态与持久化，data/ 存储层
     llm_system/           提示词、wire 整形、模型目录与偏好、供应商 key、运行时参数、代理配置、模型端点
     memory_system/        记忆管家（steward）、dream、记忆工具准入，dream 端点
     identity_system/      逻辑 agent（SOUL / 字段模板）的存储与端点

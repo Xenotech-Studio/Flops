@@ -21,7 +21,7 @@
 ## 聊天与 Agent：谁并行、谁串行
 
 - 不同请求、不同对话互相独立，并发跑。
-- 一个 run 内部串行：多步 LLM + 工具调用在内核 `Runner.loop` 里顺序执行（同一步的多个工具也是逐个派发）。
+- 一个 run 内部串行：多步 LLM + 工具调用在框架 `Runner.loop` 里顺序执行（同一步的多个工具也是逐个派发）。
 - 同一对话同一时刻只有一个活跃 run：`chat_v2` 入口对普通外部请求做 active-run 检查，已有活跃 run 返回 409；
   服务端内部自起的 run（后台任务触发、挂起回应续起、待发队列）不做这个检查，由各自的 spawner 先看
   `active_chat_v2_run_id` 决定要不要起。
@@ -35,8 +35,8 @@
    同步 `litellm.completion` 只剩记忆蒸馏 / dream / 压缩这些后台路径在用。
 2. **工具流式走队列**：`_dispatch_streaming` 把工具执行放进 `asyncio.create_task`，主循环 `await q.get()` 逐 delta
    发帧，工具执行与 SSE 写出不绑死。工具实现内部仍须自己避免大块同步阻塞。
-3. **落库丢线程池**：内核 `Runner.persist` 用 `asyncio.to_thread(sync_session, …)`，加密后端的重写不卡循环；
-   `sync_session` 只写差异（追加几条写几条、等长只重写末条）。产品侧 `save_merged_conversation` 的全量重写只在
+3. **落库丢线程池**：框架 `Runner.persist` 用 `asyncio.to_thread(sync_session, …)`，加密后端的重写不卡循环；
+   `sync_session` 只写差异（追加几条写几条、等长只重写末条）。产品层 `save_merged_conversation` 的全量重写只在
    非纯追加路径（截断 / meta-only）才发生。
 4. **记忆蒸馏后台化**：一轮收尾后 `Agent.schedule_remember` 起后台 task，蒸馏本体按用户 + agent 粒度加锁串行，
    失败不影响本轮。
@@ -60,7 +60,7 @@
 都是细粒度 `asyncio.Lock` 或数据结构锁，不是「全站只能跑一个 agent」：
 
 - 本地执行器 WebSocket 登记：`_executor_ws_lock`；终端路由：`_terminal_routes_lock`；侧栏 SSE 订阅：`_inbox_sse_lock`。
-- 运行中的 run 由内核 `RunPool` 持有；跨进程接流与恢复靠 `RunStore`（Redis）。
+- 运行中的 run 由框架 `RunPool` 持有；跨进程接流与恢复靠 `RunStore`（Redis）。
 - Resource Node hub：`threading.RLock`。
 
 ---

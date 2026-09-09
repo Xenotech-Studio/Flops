@@ -1,6 +1,6 @@
 """自带电池的起步 LLM 客户端 —— 给个 DeepSeek key 就能跑。
 
-内核只要求 :class:`LLMStreamClient`（``async acompletion(**request) -> 异步可迭代流``）；
+框架只要求 :class:`LLMStreamClient`（``async acompletion(**request) -> 异步可迭代流``）；
 本模块给一个开箱即用的实现，省得每个采用者为「跑个 demo」先手搓一个假 client。
 任何 OpenAI 兼容端点都行（DeepSeek / OpenAI / 本地 vllm / OpenRouter …），换
 ``base_url`` + ``model`` 即可。
@@ -27,7 +27,7 @@ def _as_dict(x: Any) -> Dict[str, Any]:
 
 
 def _chunk_from_json(obj: Dict[str, Any]) -> Any:
-    """OpenAI 流式 chunk（JSON）→ 内核累积器认得的嵌套对象。
+    """OpenAI 流式 chunk（JSON）→ 框架累积器认得的嵌套对象。
 
     累积器/on_chunk 只用 getattr 读 ``choices[0].delta.{content,reasoning_content,
     tool_calls}`` / ``choices[0].finish_reason`` / ``usage``，所以拼成 SimpleNamespace
@@ -102,7 +102,7 @@ class SampleDeepseekClient:
         body: Dict[str, Any] = {k: v for k, v in request.items() if v is not None}
         body.setdefault("model", self.model)
         body["stream"] = True
-        # 让 usage 随最后一帧回来（内核 on_chunk 读 chunk.usage 记账）
+        # 让 usage 随最后一帧回来（框架 on_chunk 读 chunk.usage 记账）
         body.setdefault("stream_options", {"include_usage": True})
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         url = f"{self.base_url}/chat/completions"

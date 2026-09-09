@@ -34,7 +34,7 @@ class TruncationNeedsConsent(Exception):
     消息则是在销毁用户的产出**，必须先问过。触发这条通常意味着调用方拿着过期状态
     （以为在重答最后一轮，实际目标在很靠前的位置）。
 
-    异常带齐了「问用户」所需的信息，宿主可直接据此组织确认提示。
+    异常带齐了「问用户」所需的信息，产品层可直接据此组织确认提示。
     """
 
     def __init__(
@@ -56,29 +56,29 @@ class TruncationNeedsConsent(Exception):
 
 
 class Session:
-    """一场对话。宿主可继承覆写。
+    """一场对话。产品层可继承覆写。
 
     Attributes:
         session_id: 对话 id。
         owner_id: 归属用户 id。
         messages: 消息列表（就地增删；落库由 database 负责）。
         meta: 会话级元数据（标题、已打开工具包、绑定 agent、用量统计…）。
-            内核不解释具体字段。
+            框架不解释具体字段。
     """
 
-    #: 消息 id 所在的键。宿主消息形态不同可覆写。
+    #: 消息 id 所在的键。产品层消息形态不同可覆写。
     id_field = "_msg_id"
 
-    #: 标题所在的 meta 键。宿主字段名不同可覆写。
+    #: 标题所在的 meta 键。产品层字段名不同可覆写。
     title_field = "title"
 
     #: 「当前活跃 run」标记（+ 起跑时间伴生键）所在的 meta 键。
     #:
-    #: 这一对字段由**内核**当单一 owner 在 run 生命周期点维护：``Runtime.start``
+    #: 这一对字段由**框架**当单一 owner 在 run 生命周期点维护：``Runtime.start``
     #: 写入、``Runner`` 终态守卫清除，落盘走 ``Database.patch_meta`` 手术写。
-    #: 存在动机是查询速度 —— 宿主 hydrate / 侧栏快照读到会话即知「在跑吗、是哪个
-    #: run」，零额外查询；进程内的权威判定仍是 ``runtime.runs``。宿主字段名不同
-    #: （遗留 wire 契约）可覆写。宿主代码应把它当只读 —— 多写者维护此字段出过
+    #: 存在动机是查询速度 —— 产品层 hydrate / 侧栏快照读到会话即知「在跑吗、是哪个
+    #: run」，零额外查询；进程内的权威判定仍是 ``runtime.runs``。产品层字段名不同
+    #: （遗留 wire 契约）可覆写。产品层代码应把它当只读 —— 多写者维护此字段出过
     #: 否则陈旧快照全量落库会擦掉活指针，run 就「隐身」了。
     active_run_field = "active_run_id"
     active_run_started_field = "active_run_started_at"
@@ -86,19 +86,19 @@ class Session:
     #: 「挂起等用户拍板」标记所在的 meta 键（与活跃标记同族的会话级运行态）。
     #:
     #: 挂起的**事件语义**在 Interaction.SUSPEND / RunStatus.SUSPENDED；这里是它的
-    #: **会话级持久化**：宿主 hydrate 读会话即知「在等谁回应什么」。payload 由
-    #: 宿主定义（内核只补 run_id / suspended_at 兜底）。写权在内核：宿主在挂起
+    #: **会话级持久化**：产品层 hydrate 读会话即知「在等谁回应什么」。payload 由
+    #: 产品层定义（框架只补 run_id / suspended_at 兜底）。写权在框架：产品层在挂起
     #: 决策点调 ``Runtime.mark_session_suspended``（或交给 drive 终态自动补写）；
-    #: 任何 run 正常收束时内核守卫清除（僵尸标记自愈 —— 标记挡死后台触发的
-    #: 事故出过两次）。宿主字段名不同可覆写。
+    #: 任何 run 正常收束时框架守卫清除（僵尸标记自愈 —— 标记挡死后台触发的
+    #: 事故出过两次）。产品层字段名不同可覆写。
     suspended_field = "pending_interaction"
     #: 「这场会话打开了哪些工具包」所在的 meta 键（会话级状态，与工具注册表配对）。
     #:
     #: 工具按路径分包（``ToolRegistry``）；一场对话里模型经导航工具开关包，本步可见的
-    #: 工具 = 根导航 + 已开各包。写权在内核：``Runtime.open_packages`` / ``close_packages``
+    #: 工具 = 根导航 + 已开各包。写权在框架：``Runtime.open_packages`` / ``close_packages``
     #: 改这里并手术落盘；截断历史后用 :meth:`opened_packages_from_history` 重放。
     opened_packages_field = "opened_tool_packages"
-    #: 「由别的机制临时叠加打开的包」所在的 meta 键（如宿主的技能激活）。与用户开的包合并为
+    #: 「由别的机制临时叠加打开的包」所在的 meta 键（如产品层的技能激活）。与用户开的包合并为
     #: 本步有效已开包（:attr:`effective_packages`）；开关包工具不碰它，由叠加它的机制自己收。
     overlay_packages_field = "overlay_tool_packages"
 
@@ -174,7 +174,7 @@ class Session:
     def is_companion(self, message: Dict[str, Any]) -> bool:
         """是不是「附着在前一条真实发言上的伴随元消息」（附件/引用说明等）。
 
-        截断保留某条消息时，紧随其后的伴随消息与它同生死。宿主消息形态不同可覆写。
+        截断保留某条消息时，紧随其后的伴随消息与它同生死。产品层消息形态不同可覆写。
         """
         return message.get("role") == "user" and bool(message.get("isMeta"))
 
@@ -186,7 +186,7 @@ class Session:
         """是不是「用户自己写的一条」。
 
         元消息（系统注入的任务事件、skill 正文、图片注入…）虽然 role 也是 user，
-        但不是用户的产出，丢掉它们无需征得同意。宿主消息形态不同可覆写。
+        但不是用户的产出，丢掉它们无需征得同意。产品层消息形态不同可覆写。
         """
         return message.get("role") == "user" and not message.get("isMeta")
 
@@ -225,7 +225,7 @@ class Session:
         「编辑后重新生成」的一种做法：连同被改写的那条一起丢，新内容作新贡献跑一轮。
         **另一种同样合法的做法**（Flops 采用）：
         ``truncate_after`` + 就地替换正文、**保留原消息 id** —— 前端引用不断链、
-        加密存储少写一条。两者都是内核词汇；宿主按"id 稳定性要不要保"选择。
+        加密存储少写一条。两者都是框架词汇；产品层按"id 稳定性要不要保"选择。
 
         注意目标消息本身若是用户消息，它当然会被计入损失 —— 但改写它正是本意，
         所以调用方在这条路径上通常会直接给 ``consent=True``。
@@ -235,8 +235,8 @@ class Session:
 
     # ── 标题 ─────────────────────────────────────────────────────────────────
     #
-    # 「这场对话叫什么」是会话自己的事，不是宿主端点的：第一条用户发言命名会话
-    # （内核默认规则），改写唯一用户发言时宿主可经 setter 重命名。宿主要做的只有
+    # 「这场对话叫什么」是会话自己的事，不是产品层端点的：第一条用户发言命名会话
+    # （框架默认规则），改写唯一用户发言时产品层可经 setter 重命名。产品层要做的只有
     # 两件：覆写 derive_title 给出产品文案（多模态 fallback 等），以及在合适的时机
     # 用 take_renamed() 把「改名了」翻译成自己的界面通知。
 
@@ -266,7 +266,7 @@ class Session:
     def truncate_tool_calls_after(self, tool_call_id: str) -> Optional[int]:
         """挂起时把挂起调用**之后**的同批 tool_calls 裁掉：它们没执行也不会执行，留着会在续起时
         成为悬空调用。返回被改动的那条 assistant 消息的下标（没改动则 None），调用方据此只重写
-        这一条。宿主消息形态另有密文副本等伴生字段的，覆写时一并清。"""
+        这一条。产品层消息形态另有密文副本等伴生字段的，覆写时一并清。"""
         for i in range(len(self.messages) - 1, -1, -1):
             msg = self.messages[i]
             if msg.get("role") != "assistant" or not isinstance(msg.get("tool_calls"), list):
@@ -382,14 +382,14 @@ class Session:
         return self._renamed
 
     def take_renamed(self) -> Optional[str]:
-        """本轮改过名则返回新标题并复位 —— 宿主据此发一次「会话改名」通知。"""
+        """本轮改过名则返回新标题并复位 —— 产品层据此发一次「会话改名」通知。"""
         if not self._renamed:
             return None
         self._renamed = False
         return self.title
 
     def derive_title(self, message: Dict[str, Any]) -> str:
-        """从一条用户消息推导标题。默认取字符串正文前 50 字；多模态由宿主覆写。
+        """从一条用户消息推导标题。默认取字符串正文前 50 字；多模态由产品层覆写。
         返回空串 = 不命名。"""
         content = message.get("content")
         return content[:50] if isinstance(content, str) else ""
@@ -412,7 +412,7 @@ class Session:
         return self._truncate(keep + 1, anchor_id, consent)
 
     def append(self, message: Dict[str, Any]) -> Dict[str, Any]:
-        """追加一条消息。**第一条用户发言命名会话**（内核默认；推导可覆写）。"""
+        """追加一条消息。**第一条用户发言命名会话**（框架默认；推导可覆写）。"""
         self.messages.append(message)
         if self.is_user_turn(message) and sum(
             1 for m in self.messages if self.is_user_turn(m)

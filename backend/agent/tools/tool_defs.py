@@ -1123,7 +1123,7 @@ BROWSER_TOOL_NAMES = frozenset(
 
 
 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
-    # basic 的九个基础工具（跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等）定义在内核
+    # basic 的九个基础工具（跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等）定义在框架
     # flops_agent.tools.on_executor，由 init_tool_registry 先登记；这里只剩产品追加的。
     "/tools/on_executor/basic": [
         "local_stat_file",

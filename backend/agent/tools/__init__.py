@@ -581,9 +581,9 @@ def init_tool_registry():
     _kernel_registry.DOMAIN_INFO.update(_domain_info)
     _kernel_registry.PACKAGE_SYSTEM_PROMPTS.update(_system_prompts)
 
-    # 执行端基础工具包（/tools/on_executor + basic 的九个基础工具）是内核自带的：定义、
+    # 执行端基础工具包（/tools/on_executor + basic 的九个基础工具）是框架自带的：定义、
     # 执行端路由标注、能力标签都在 flops_agent.tools.on_executor。包文案上面已按产品的
-    # meta 登记，内核不覆盖；产品自己的执行端工具在下面按同一路径追加。
+    # meta 登记，框架不覆盖；产品自己的执行端工具在下面按同一路径追加。
     from flops_agent.tools.on_executor import register_on_executor_package
     register_on_executor_package(_kernel_registry.DEFAULT_REGISTRY)
 
@@ -593,7 +593,7 @@ def init_tool_registry():
 
     # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
-    # 开关包是内核自带的导航工具（会话状态 + 落盘都在内核）；这里只传产品文案。
+    # 开关包是框架自带的导航工具（会话状态 + 落盘都在框架）；这里只传产品文案。
     from flops_agent.tools.navigation import register_navigation_tools
     register_navigation_tools(open_def=TOOL_OPEN_TOOL_PACKAGES, close_def=TOOL_CLOSE_TOOL_PACKAGES)
     register_tool("/tools", "select_default_executor_for_current_session", TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION, select_default_executor_for_current_session_handler)
@@ -608,7 +608,7 @@ def init_tool_registry():
     # read_image：仅当主模型不支持视觉时才会出现在工具列表（见 build_available_tools_for_chat 反向过滤）。
     # 让非视觉模型也能通过视觉模型「代看」图片。url 从消息中图片占位文案里原样复制。
     register_tool("/tools", "read_image", TOOL_READ_IMAGE, read_image_handler)
-    # ask_user_question 是内核自带的「问用户」工具（返回 InteractionRequest → 内核挂起本轮）；
+    # ask_user_question 是框架自带的「问用户」工具（返回 InteractionRequest → 框架挂起本轮）；
     # 产品只换文案（更详尽的调用指引）。
     register_ask_user_question(tool_def=TOOL_ASK_USER_QUESTION)
 
@@ -717,7 +717,7 @@ def init_tool_registry():
     register_tool("/tools/github", "github_release", TOOL_GITHUB_RELEASE, github_release_handler)
     register_tool("/tools/github", "github_api", TOOL_GITHUB_API, github_api_handler)
 
-    # 执行端工具包：本地工具按包注册（route=executor：分流归内核，dispatch 按标注投递执行端），
+    # 执行端工具包：本地工具按包注册（route=executor：分流归框架，dispatch 按标注投递执行端），
     # agent 打开包且执行端在线时才会加入 available_tools
     for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         for _tname in _tool_names:
@@ -740,7 +740,7 @@ def init_tool_registry():
 
     # 技能包：三个在执行端上跑的标 route=executor（安装 / 调用本地技能、把本地技能转全局要读执行端文件），
     # 其余纯服务端。transfer_skill_to_global 此前只在包简介里提到、从未登记（只有工具测试页按名字硬路由
-    # 能碰到），随分流归内核一并登记。
+    # 能碰到），随分流归框架一并登记。
     for _tname, _route in (
         ("install_skill_on_executor", ROUTE_EXECUTOR),
         ("invoke_skill_on_executor", ROUTE_EXECUTOR),
@@ -761,7 +761,7 @@ def init_tool_registry():
 
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 
-    # ── 能力标签：给内核的可见推导（Runner.visible_tools）用。包级按路径前缀，工具级按能力表。──
+    # ── 能力标签：给框架的可见推导（Runner.visible_tools）用。包级按路径前缀，工具级按能力表。──
     # 标签语义由产品定（见 FlopsRunner.available_capabilities）：
     #   executor:online / executor:known（在线或曾注册过设备）/ resource_node:online / model:vision
     #   + 执行端与资源节点的能力位原样并入（executor.files.read …、resource.wechat …）。

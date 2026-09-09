@@ -1,4 +1,4 @@
-"""Flops 的内核 Session 子类：标题推导文案、截断守卫、产品 schema 锚定位。"""
+"""Flops 的框架 Session 子类：标题推导文案、截断守卫、产品 schema 锚定位。"""
 from __future__ import annotations
 
 from typing_extensions import override
@@ -11,16 +11,16 @@ from agent.conversation_system.message_normalize import _is_standalone_user_turn
 
 
 class FlopsSession(Session):
-    #: 会话活跃 run 标记（内核在 run 生命周期点维护）映射到 Flops 遗留 wire 字段名，
+    #: 会话活跃 run 标记（框架在 run 生命周期点维护）映射到 Flops 遗留 wire 字段名，
     #: 前端 hydrate / 侧栏快照 / 跨设备 follow 读的就是这两个根 meta 键，零协议变化。
-    #: 产品侧遗留写者（_chat_v2_write_active_run_meta / teardown cleaner）暂与内核
+    #: 产品层遗留写者（_chat_v2_write_active_run_meta / teardown cleaner）暂与框架
     #: 并存（幂等），退役记在 kernel TODO「按会话查活跃 run 便捷面」。
     active_run_field = "active_chat_v2_run_id"
     active_run_started_field = "active_chat_v2_run_started_at"
-    #: 挂起标记同族映射：由内核维护（挂起决策点 mark / run 收束守卫清），存会话
+    #: 挂起标记同族映射：由框架维护（挂起决策点 mark / run 收束守卫清），存会话
     #: meta。旧独立 Redis key 的过渡期回落与双清垫片已于 2026-09-07 退役。
     suspended_field = "pending_user_interaction"
-    #: 技能激活临时叠加的包（invoke_skill 写、技能退出清）→ 内核"叠加包"字段。
+    #: 技能激活临时叠加的包（invoke_skill 写、技能退出清）→ 框架"叠加包"字段。
     overlay_packages_field = "skill_tool_package_overlay"
 
     @override
@@ -34,7 +34,7 @@ class FlopsSession(Session):
 
     @override
     def truncate_tool_calls_after(self, tool_call_id: str) -> Optional[int]:
-        """挂起截尾（内核）之外，清掉那条 assistant 上残留的旧 tool_calls 密文：否则落库时
+        """挂起截尾（框架）之外，清掉那条 assistant 上残留的旧 tool_calls 密文：否则落库时
         encrypt_message_for_storage 判「密文 canonical、丢弃明文」，把刚截断的明文 tool_calls 丢掉、
         保留旧密文 → 挂起的 tool_call 落库丢失 → 续起认定无可续、agent 卡死。"""
         cut_at = super().truncate_tool_calls_after(tool_call_id)
@@ -48,7 +48,7 @@ class FlopsSession(Session):
         """「独立用户回合」的产品口径——必须与前端 after_user_index 计数一致，
         否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。
 
-        比内核默认多排除一条：``arrival == "injection"``（待发队列/后台事件穿插进
+        比框架默认多排除一条：``arrival == "injection"``（待发队列/后台事件穿插进
         某条 assistant 回合、前端不另起独立气泡，故不计入 after_user_index）。
         isMeta（附件/引用/task_event）两边都排除。见
         tools.message_normalize._is_standalone_user_turn（同一口径的唯一来源）。"""

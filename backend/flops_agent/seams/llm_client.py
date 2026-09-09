@@ -1,7 +1,7 @@
-"""flops_agent.llm_client —— LLM 流式补全 seam（kernel 协议）。
+"""flops_agent.llm_client —— LLM 流式补全 seam（framework 协议）。
 
-chat_v2 agent loop 每步向 LLM 发一次流式 completion。kernel loop 不应硬依赖具体
-provider（litellm / OpenAI / …）；它只认这个 ``LLMStreamClient`` 协议，宿主产品
+chat_v2 agent loop 每步向 LLM 发一次流式 completion。framework loop 不应硬依赖具体
+provider（litellm / OpenAI / …）；它只认这个 ``LLMStreamClient`` 协议，产品层产品
 实现并注入。
 
 实现负责：

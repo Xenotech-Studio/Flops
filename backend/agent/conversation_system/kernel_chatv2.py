@@ -1,10 +1,10 @@
-"""内核 Run 承载 chat_v2（Run 统一第 6 步接入，第 8+ 步随监护上收持续瘦身）。
+"""框架 Run 承载 chat_v2（Run 统一第 6 步接入，第 8+ 步随监护上收持续瘦身）。
 
-chat_v2 的执行/投递/持久化/关停清扫均由内核承担：``runtime.start()`` 起后台任务、
+chat_v2 的执行/投递/持久化/关停清扫均由框架承担：``runtime.start()`` 起后台任务、
 ``run.subscribe(from_cursor)`` 只读订阅、``RunStore``（ChatV2RunStore 实现）落
 合并日志与终态、``runtime.shutdown()`` 关停清扫。本模块只剩**产品知识**：
 
-- :class:`KernelChatV2Run` —— 内核 Run 的产品子类：chat_v2 外围沿用的属性面
+- :class:`KernelChatV2Run` —— 框架 Run 的产品子类：chat_v2 外围沿用的属性面
   （``run_id`` / ``worker_task`` / ``subscribers`` / ``is_active`` / ``snapshot``）、
   finish 时补投的 ``v2_buffer_cursor`` 尾帧（产品 SSE 协议）、reload 后旧 run_id
   的 ``from_redis`` 只读重建。
@@ -12,8 +12,8 @@ chat_v2 的执行/投递/持久化/关停清扫均由内核承担：``runtime.st
 事件形态：run 里流动的"事件"是序列化后的 SSE chunk 字符串（与 RunStore 持久化
 形态一致）；run_events 翻 emit 后逐步类型化。
 
-过渡期声明：``from_redis`` 与 ``snapshot`` 仍触内核私有字段（``_log`` /
-``_status`` / ``_finished`` / ``_subscribers``）——迁移窗口内的特权访问，内核与
+过渡期声明：``from_redis`` 与 ``snapshot`` 仍触框架私有字段（``_log`` /
+``_status`` / ``_finished`` / ``_subscribers``）——迁移窗口内的特权访问，框架与
 本文件同仓同改。
 """
 from __future__ import annotations
@@ -31,12 +31,12 @@ logger = logging.getLogger(__name__)
 
 
 class KernelChatV2Run(Run):
-    """chat_v2 的运行把手 = 内核 Run + 产品外围所需的面。
+    """chat_v2 的运行把手 = 框架 Run + 产品外围所需的面。
 
     ``user_id`` / ``conversation_id`` 由 ``chat_stream`` 在 ``runtime.start`` 返回后、
-    首个 await 之前补上（内核 ``owner_id`` / ``session_id`` 已有同值；这两个别名
+    首个 await 之前补上（框架 ``owner_id`` / ``session_id`` 已有同值；这两个别名
     供存量产品代码沿用，收敛后删）。持久化（create/append/终态标记）与关停打断
-    已是内核机制（``store=`` / ``interrupt_for_shutdown``），本类不再重写。
+    已是框架机制（``store=`` / ``interrupt_for_shutdown``），本类不再重写。
     """
 
     user_id: str = ""
@@ -101,7 +101,7 @@ class KernelChatV2Run(Run):
     ) -> Optional["KernelChatV2Run"]:
         """进程内已无 owned 实例、store 里还有完整 buffer/meta 时重建只读 run。
 
-        终态即 done：``subscribe`` 回放完 log 立即关流（内核对 done run 的自然行为）。
+        终态即 done：``subscribe`` 回放完 log 立即关流（框架对 done run 的自然行为）。
         构造时**不传 store**——只读重建不该再触发 create_run 覆写 meta。
         """
         if store is None:

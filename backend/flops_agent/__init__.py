@@ -1,4 +1,4 @@
-"""FLOPS agent framework —— 可独立安装的服务型 agent 运行时内核。
+"""FLOPS agent framework —— 可独立安装的服务型 agent 运行时框架。
 
 本文件即**对外契约**：这里导出的名字构成公开 API，其余一律视为内部实现，
 可以随时重构（内部目前仍有大块未拆的历史代码，但不影响这层契约）。
@@ -17,9 +17,9 @@
     RunPool             在途 Run 登记表（按会话找到它去打断或接流）
     Delivery            一次投递：事件 + 游标（重连凭据）
     RunStatus           终态：done / stopped / failed / suspended
-    Coalescer           实时事件 → 日志段（策略由宿主定；默认恒等）
+    Coalescer           实时事件 → 日志段（策略由产品层定；默认恒等）
     Verdict / Review    命令安全审查的结论与结果（提供本地执行就必须自带安全层）
-    Rule / Inspector    危险规则与审核员协议 —— 尺度由宿主定，流程在内核
+    Rule / Inspector    危险规则与审核员协议 —— 尺度由产品层定，流程在框架
     StepPlan            本步怎么开始：调 LLM / 直接派发已有调用 / 就此结束
     Interaction         工具跑完后：继续 / 原地等人拍板 / 挂起本轮
     Query               这一轮往对话里贡献了什么（只有「贡献」才是 Query）
@@ -33,10 +33,10 @@
     ToolResultDelta / ToolResult                工具输出增量与最终结果
     StepCompleted / LoopFinished                步与运行的终止
     Suspended / Cancelled / Error               挂起 / 取消 / 错误
-    ProductEvent        宿主自定义帧的直通通道（内核不解释其内容）
+    ProductEvent        产品层自定义帧的直通通道（框架不解释其内容）
 
 wire（默认序列化，前后端共用词汇表）
-    WIRE_TYPES          内核事件 → wire type 的规范表（前端 switch 的分支名）
+    WIRE_TYPES          框架事件 → wire type 的规范表（前端 switch 的分支名）
     to_sse / event_to_wire / delivery_to_sse
                         默认 JSON/SSE 序列化 + 重连游标注入；字符串直通，
                         产品序列化器可与之共存（Flops 即混用）
@@ -49,8 +49,8 @@ wire（默认序列化，前后端共用词汇表）
     ToolExecutor / ToolContext                  工具分发
     Inbox               回合外输入的投递队列：agent 在跑时到达的消息按两种时机
                         投递（deliver="turn" 等收束 / "step" 最近的循环间隔点）。
-                        存哪、跨进程怎么可见是宿主事实；何时轮询、怎么落历史、
-                        怎么续跑是内核机制。MemoryInbox 为零配置参考实现
+                        存哪、跨进程怎么可见是产品层事实；何时轮询、怎么落历史、
+                        怎么续跑是框架机制。MemoryInbox 为零配置参考实现
                         （runtime.deliver(session_id, msg, when=…) 开箱即用）
     AgentHooks / NoOpHooks                      产品中间件
 

@@ -122,7 +122,7 @@ def test_title_from_user_message():
 def test_flops_session_user_turn_excludes_injection():
     """回归：FlopsSession.is_user_turn 必须与前端 _is_standalone_user_turn 同口径
     —— arrival=='injection' 的 user 消息不算独立回合。否则重答「最新一轮」时，
-    尾部被折叠的 injection 消息会被内核当成「会丢的用户消息」→ 凭空弹「丢 0 条」确认。"""
+    尾部被折叠的 injection 消息会被框架当成「会丢的用户消息」→ 凭空弹「丢 0 条」确认。"""
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from agent.conversation_system.flops_session import FlopsSession

@@ -1,4 +1,4 @@
-"""人在回路归内核：工具要问人 → 挂起；用户回应以 ANSWER 贡献起下一轮 → 内核注入成工具结果 → 模型接着跑。"""
+"""人在回路归框架：工具要问人 → 挂起；用户回应以 ANSWER 贡献起下一轮 → 框架注入成工具结果 → 模型接着跑。"""
 import asyncio
 import json
 import os
@@ -114,7 +114,7 @@ def test_answer_without_pending_or_twice_is_a_noop():
 
 
 def test_host_resolves_other_interaction_kinds():
-    """确认类交互：宿主在 resolve_interaction 里把「同意」翻成真正执行、把「拒绝」翻成拒绝结果。"""
+    """确认类交互：产品层在 resolve_interaction 里把「同意」翻成真正执行、把「拒绝」翻成拒绝结果。"""
     async def go():
         class Host(Runner):
             async def resolve_interaction(self, pending, query):

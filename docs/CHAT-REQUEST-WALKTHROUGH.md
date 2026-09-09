@@ -50,7 +50,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
    **明文对话走的是同一条路**：加密与否只在 `unwrap_request_keys` 里判断一次，未加密的位返回 `None`，
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
-2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，内核不管。
+2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
 3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../server.py#L14330) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
@@ -84,7 +84,7 @@ run.task = asyncio.create_task(_drive())
 ## 第四站：主循环 `drive`
 
 后台协程里跑的是 [`async def drive(self) -> RunStatus:`](../backend/flops_agent/engine/runner.py#L146)。一轮执行的
-整个生命周期都在这一个函数里，分三段：开场、步循环、收场。三段的**顺序、终态和守卫由内核定**，每一段里**具体
+整个生命周期都在这一个函数里，分三段：开场、步循环、收场。三段的**顺序、终态和守卫由框架定**，每一段里**具体
 做什么由产品经钩子提供**。下面把两者合在一张图里看：
 
 ```
@@ -92,7 +92,7 @@ drive
   accept_query      贡献落位。产品：no-op —— 贡献在端点侧已经落位并持久化
   on_loop_start     开场。产品：请求事实、TTS 合成器、prelude 帧、_assemble_run_context（第五站）、
                     模型 / 用量 / 代理上下文、模型与 Key 门槛（不过则抛 PreflightError）、标题帧、投影帧、执行端取消回调
-  loop              步循环（内核）
+  loop              步循环（框架）
     while True:
       stop_requested   → on_cancelled → Cancelled 帧 → STOPPED
       run_step         一步（见下）
@@ -101,20 +101,20 @@ drive
       step += 1
   finalize          收场，在 finish 之前。产品：会话日志、上下文撤销、TTS 收尾、完成 / 失败推送、记忆更新（只在 DONE）
   run.finish        终态落 store，订阅者收到结束
-  撤活跃标记 / 处理挂起标记（内核，带守卫）
+  撤活跃标记 / 处理挂起标记（框架，带守卫）
   on_run_end        在 finish 之后，只做释放。产品：密钥登记、keystash
 ```
 
-**一步之内**（内核 `run_step`，产品不覆写步体，只覆写其中的钩子）：`plan_step`（含第六站 `_prepare_step`）→ `stream_llm`
+**一步之内**（框架 `run_step`，产品不覆写步体，只覆写其中的钩子）：`plan_step`（含第六站 `_prepare_step`）→ `stream_llm`
 （第九站发请求、消费流）→ `build_reply` 落 assistant 轮 → 有工具调用则 `prepare_dispatch` + 逐个 `handle_tool_call`
 （挂起在这里返回）→ 吸收本步到达的插队输入 → 返回是否继续。
 
-**挂起与续起**（内核交互协议）：工具 handler 返回 `InteractionRequest`（如内核自带的
+**挂起与续起**（框架交互协议）：工具 handler 返回 `InteractionRequest`（如框架自带的
 `ask_user_question`）→ `Runner.suspend_for` 记挂起标记、裁掉同批未执行的调用并单条重写落库、发
 `InteractionRequested`（产品 wire 映射成 `ask_user_question_required` 帧）与 `Suspended`（`suspended_awaiting_user`
 帧，客户端与 done 同样收尾）。用户回应经 `/ask/answer` 等决策端点写下决策后，服务端自起一个 run，body 带
 `resume_user_interaction`（选择题另带 `answers`），第二站把它变成 `Query(by=Contributor.ANSWER)`；首步
-`FlopsRunner.plan_step` 调内核 `apply_answer`，它经产品 `resolve_interaction` →
+`FlopsRunner.plan_step` 调框架 `apply_answer`，它经产品 `resolve_interaction` →
 `interrupt_helpers.resolve_pending_interaction` 按 kind（选择题 / 敏感确认 / 批量标题授权 / 对话访问授权）读决策
 记录翻成工具结果注入历史、清标记、发 `InteractionResolved`（`tool_result` 帧带 `resumed` + `tool_call_id`），
 再重算 LLM 投影与本步 wire 快照后让模型接着跑；决策未定则收束、不调模型。
@@ -139,7 +139,7 @@ drive
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L1074)（内核 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/engine/runner.py#L260) 时进入产品的 `plan_step`，第一件事就是调它）：
+[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L1074)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/engine/runner.py#L260) 时进入产品的 `plan_step`，第一件事就是调它）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
@@ -166,20 +166,20 @@ drive
 ## 第八站：system 怎么组织
 
 产品版 [`def build_system_prompt(`](../backend/agent/conversation_system/flops_runner.py#L1217)，
-内核默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L865) 的覆写。
+框架默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L865) 的覆写。
 
-- 内核默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
+- 框架默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
 - 产品版：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格 ——
   同样的连接约定。每段一行 `append` 加注释；六个平台段的 format 函数在 [prompts.py](../backend/agent/llm_system/prompts.py)。
 - **纯函数，不做 I/O**。往段里加东西别塞数据库查询。
 - system 的每个字节都影响模型行为与 dashscope 缓存命中，golden 的 `tests/golden/server/*.system.txt` 逐字节锁着。
 
-内核与产品的分工：内核定"Runner 从 Agent **读**文本（`persona()` / `recall()`）再组织成 system"，Agent 不知道请求长什么样；
+框架与产品的分工：框架定"Runner 从 Agent **读**文本（`persona()` / `recall()`）再组织成 system"，Agent 不知道请求长什么样；
 产品只多加了六段平台内容。
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../backend/agent/conversation_system/flops_runner.py#L2241) 不调内核的：system 要在
+- 产品的 [`async def build_request(`](../backend/agent/conversation_system/flops_runner.py#L2241) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2300)）：会话 meta 的 `llm_request_log` 为 True 才写
   （逐对话开关，默认关：此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘）。

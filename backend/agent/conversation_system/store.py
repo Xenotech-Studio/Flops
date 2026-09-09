@@ -565,7 +565,7 @@ def _assemble_from_child_keys(
                 _has_tc = isinstance(_tc, list) and len(cast(List[Any], _tc)) > 0
                 if not _has_content and not _has_tc:
                     # 有思考没正文 ≠ 数据损坏：那是模型把回复写进思考通道就
-                    # 收嘴的静默步（新历史已由内核静默救回拦截，这里兜存量
+                    # 收嘴的静默步（新历史已由框架静默救回拦截，这里兜存量
                     # 与救回失败的退化轮）。两种成因分开说，别误导模型。
                     _r = one.get("reasoning_content")
                     if isinstance(_r, str) and _r.strip():
@@ -1905,17 +1905,17 @@ def save_merged_conversation(
     _hs_double_write_conv(user_id, conversation_id, meta)
 
 
-# ── 细粒度写原语（内核 Database 协议适配用）─────────────────────────────────
+# ── 细粒度写原语（框架 Database 协议适配用）─────────────────────────────────
 # append / truncate / replace 三个操作各自独立落库，O(改动条数)，不装载、不重写全量。
 # 单条消息的写字节与全量重写完全一致（共用 _persist_one_message）。
 # 与 save_merged_conversation 的差别：调用方直接声明"做什么"，不需要送全量 messages
-# 让实现去猜哪段变了 —— 这正是内核协议拆细的意义（见 flops_agent/database.py 模块注释）。
+# 让实现去猜哪段变了 —— 这正是框架协议拆细的意义（见 flops_agent/database.py 模块注释）。
 
 
 def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, Dict[str, Any]]:
     """读根 meta；key 非法 / 会话不存在 / 解析失败一律抛错。
 
-    细粒度写的前提是会话已存在（内核 create_session 先行）。判定不出来时选择拒绝
+    细粒度写的前提是会话已存在（框架 create_session 先行）。判定不出来时选择拒绝
     而不是放行 —— 静默把消息写进不存在的会话，等于造出一个没有根 meta 的半截会话。
     """
     parsed = parse_conversation_key(conv_key)

@@ -1,9 +1,9 @@
-"""内核自带的「问用户」工具：``ask_user_question``。
+"""框架自带的「问用户」工具：``ask_user_question``。
 
 模型给出带选项的问题 → 本工具把它规整后返回 :class:`InteractionRequest`（kind=ask_user_question）
-→ 内核挂起本轮、发 ``InteractionRequested`` 与 ``Suspended`` → 用户点选 → 宿主以
-``Query(by=Contributor.ANSWER, content=answers)`` 起下一轮 → 内核把 answers 注入成本工具的结果
-→ 模型接着跑。宿主可传自己的工具定义（文案）替换默认。
+→ 框架挂起本轮、发 ``InteractionRequested`` 与 ``Suspended`` → 用户点选 → 产品层以
+``Query(by=Contributor.ANSWER, content=answers)`` 起下一轮 → 框架把 answers 注入成本工具的结果
+→ 模型接着跑。产品层可传自己的工具定义（文案）替换默认。
 """
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ async def _ask(arguments: Dict[str, Any], ctx: ToolContext) -> Any:
 
 
 def register_ask_user_question(registry: Optional[ToolRegistry] = None, *, tool_def: Optional[Dict[str, Any]] = None) -> None:
-    """把 ask_user_question 挂到根路径 ``/tools``（根级常驻，无需开包）。``tool_def`` 传宿主自己的文案。"""
+    """把 ask_user_question 挂到根路径 ``/tools``（根级常驻，无需开包）。``tool_def`` 传产品层自己的文案。"""
     reg = registry if registry is not None else DEFAULT_REGISTRY
     reg.register_tool("/tools", "ask_user_question", tool_def or ASK_USER_QUESTION_DEF)
     reg.register_unified_handler("/tools", "ask_user_question", _ask)

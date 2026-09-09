@@ -1,10 +1,10 @@
-"""内核会话活跃 run 标记 —— 单一 owner 生命周期（start 写入 / 终态守卫清除）。
+"""框架会话活跃 run 标记 —— 单一 owner 生命周期（start 写入 / 终态守卫清除）。
 
 背景（2026-07-23 事故）：「会话正有 run 在跑」的落盘标记曾是产品多写者维护 ——
 陈旧快照全量落库把活指针擦掉，自主 run 对前端「隐身」、点继续 409。机制收进
-内核后钉死四件事：
+框架后钉死四件事：
 
-1. ``Runtime.start`` 把标记写上 ``session.meta``（宿主可改字段名）并经
+1. ``Runtime.start`` 把标记写上 ``session.meta``（产品层可改字段名）并经
    ``Database.patch_meta`` 手术落盘 —— 绝不全量 save；
 2. 同 run_id 重入（进程重启 recovery 续跑）不刷新 started_at；
 3. 终态守卫清除：现值是自己 → 清；指向别的活 run → 不动；指向已死 run → 一并清；
@@ -121,7 +121,7 @@ def test_guarded_clear_respects_concurrent_live_run():
 
 
 def test_host_field_name_override():
-    """宿主用遗留字段名（如 Flops 的 active_chat_v2_run_id）零协议变化接入。"""
+    """产品层用遗留字段名（如 Flops 的 active_chat_v2_run_id）零协议变化接入。"""
     class LegacySession(Session):
         active_run_field = "active_chat_v2_run_id"
         active_run_started_field = "active_chat_v2_run_started_at"
@@ -163,7 +163,7 @@ def test_suspended_marker_lifecycle():
 
 
 def test_suspend_run_auto_marks_at_drive_end():
-    """宿主没在决策点自己 mark 时的电池：挂起收束自动补写（含 run_id 兜底）。"""
+    """产品层没在决策点自己 mark 时的电池：挂起收束自动补写（含 run_id 兜底）。"""
     class SuspendingLLM:
         async def acompletion(self, **kw):
             async def _stream():
@@ -199,7 +199,7 @@ def test_suspend_run_auto_marks_at_drive_end():
 
 def test_sync_session_equal_count_replaces_tail():
     """sync_session 三形态补全：等长 = 末条可能被改（收尾换尾/续写/重答），只重写末条。
-    真实教训：宿主胖 save 的纯追加探测覆盖不了等长换尾，8k 条会话每轮收尾全量重写 ~8s。"""
+    真实教训：产品层胖 save 的纯追加探测覆盖不了等长换尾，8k 条会话每轮收尾全量重写 ~8s。"""
     from flops_agent import InMemoryDatabase, Session
     from flops_agent.seams.database import sync_session
 

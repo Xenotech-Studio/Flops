@@ -1,6 +1,6 @@
-"""内核 Memory 协议的 Flops 实现 —— 记忆 seam 正式接上内核。
+"""框架 Memory 协议的 Flops 实现 —— 记忆 seam 正式接上框架。
 
-内核约定（flops_agent.entities.agent）：机制在内核（agent 有记忆、构建请求时被读、回合
+框架约定（flops_agent.entities.agent）：机制在框架（agent 有记忆、构建请求时被读、回合
 结束后经 ``Agent.schedule_remember`` 后台更新、失败不影响本轮）；策略在产品
 （存哪、用什么提示词蒸馏、要不要加密）。本模块就是策略侧：
 
@@ -9,7 +9,7 @@
   last_run_id）；
 - ``recall(session)`` = 记忆段（MEMORY / MEMORY_RECENT，与运行时简报去重），供
   ``FlopsRunner.build_system_prompt`` 组织进 system；
-- :class:`FlopsAgent` 覆写内核 ``Agent.persona``：人设（SOUL）按会话绑定 agent 从
+- :class:`FlopsAgent` 覆写框架 ``Agent.persona``：人设（SOUL）按会话绑定 agent 从
   **同一个记忆命名空间**动态读 —— Flops 没有静态 instructions。
 
 加密 agent：K_agent 在 contextvar 上，``schedule_remember`` 的 create_task 自动
@@ -55,9 +55,9 @@ class FlopsMemory:
         字节与迁移前 prompts 侧 `get_agent_memory_system_section_text` 逐字相同 ——
         产品扩展 kwarg：``agent_id`` 由调用点显式给（= session.meta.bound_agent_id
         或 runner 的 bound_agent 兜底），``reference_text`` 是与运行时简报去重的参照
-        （每步变；内核 Memory 签名没有这个槽，所以 FlopsRunner 直调本 seam 传入）。
+        （每步变；框架 Memory 签名没有这个槽，所以 FlopsRunner 直调本 seam 传入）。
         加密 agent 缺 K_agent 的降级 + 拒读防误写在 get_agent_memory_system_section_text
-        内部已处理（决策②：内核照产品）。
+        内部已处理（决策②：框架照产品）。
         """
         from agent.identity_system.storage import get_agent_memory_system_section_text
         r = redis_clients.redis_client_user

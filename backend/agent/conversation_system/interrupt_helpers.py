@@ -1,8 +1,8 @@
 """chat_v2 中断处理辅助：挂起交互的回应 → 挂起那次工具调用的结果。
 
-产品侧逻辑（不是内核 flops_agent 的一部分）。挂起 / 续起的机制在内核：工具返回
+产品层逻辑（不是框架 flops_agent 的一部分）。挂起 / 续起的机制在框架：工具返回
 ``InteractionRequest`` 或 ``after_execute`` 给 SUSPEND → 本轮挂起；用户回应以
-``Contributor.ANSWER`` 起下一轮 → 内核 ``Runner.apply_answer`` 经 ``resolve_interaction``
+``Contributor.ANSWER`` 起下一轮 → 框架 ``Runner.apply_answer`` 经 ``resolve_interaction``
 覆写点把回应翻成工具结果注入续跑。这里就是那个翻译：按挂起标记的 kind 读各自的决策
 记录（Redis），算出工具结果；决策未定返回 None（续起 run 不调模型直接收束）。
 """
@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 def _synthetic_call(tool_call_id: str, tool_name: str, arguments: Dict[str, Any]) -> Any:
-    """续起时重跑挂起调用用的 ToolCall 形态（与内核派发的 OpenAI 风格对象同构）。"""
+    """续起时重跑挂起调用用的 ToolCall 形态（与框架派发的 OpenAI 风格对象同构）。"""
     return type('ToolCall', (), {
         'id': tool_call_id, 'type': 'function',
         'function': type('Function', (), {
@@ -278,13 +278,13 @@ def _build_titles_authorization_result(
             "titles_decision": decision, "note": _note}
 
 
-# （set_pending_user_interaction 已退役：挂起标记写权收进内核 ——
+# （set_pending_user_interaction 已退役：挂起标记写权收进框架 ——
 #   Runtime.mark_session_suspended 在挂起决策点写会话 meta（FlopsSession.suspended_field
 #   = "pending_user_interaction"）+ Database.patch_meta 手术落盘。）
 
 
 def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optional[_Dict[str, _Any]]:
-    """挂起标记读：会话根 meta 字段（内核维护，FlopsSession.suspended_field）。
+    """挂起标记读：会话根 meta 字段（框架维护，FlopsSession.suspended_field）。
     旧独立 Redis key 的过渡期回落已于 2026-09-07 删除（TTL 窗口 07-30 过后）。"""
     r = redis_clients.redis_client_user
     if not r or not user_id or not conversation_id:

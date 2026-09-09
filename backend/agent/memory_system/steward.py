@@ -1287,7 +1287,7 @@ def run_memory_steward_after_turn_sync(
             if step_u:
                 _memstew_log_line(log_f, f"usage_step: {step_u}")
 
-        # 机械换内核循环（memory_system.kernel_runner）：阶段机 = plan_step、
+        # 机械换框架循环（memory_system.kernel_runner）：阶段机 = plan_step、
         # nudge = should_continue、工具 = execute_tool 覆写；本函数只供策略。
         run_steward_on_kernel(
             call_llm=_call_llm,

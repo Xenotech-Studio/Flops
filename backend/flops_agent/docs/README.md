@@ -1,6 +1,6 @@
 # flops_agent
 
-一个**服务型 agent 运行时**。宿主应用配置一次（模型怎么调、数据存哪、工具怎么
+一个**服务型 agent 运行时**。产品层应用配置一次（模型怎么调、数据存哪、工具怎么
 执行），之后每来一个请求，恢复一场对话、后台跑一轮、把事件流接给传输层。
 
 与「agent 库」的分水岭在三条能力，它们决定了全部设计：
@@ -14,7 +14,7 @@
 
 ## 最小可跑
 
-给个 DeepSeek key 就能跑——LLM 客户端和内存数据库都是内核**自带**的
+给个 DeepSeek key 就能跑——LLM 客户端和内存数据库都是框架**自带**的
 （`pip install "flops-agent[providers]"` 装上 httpx）：
 
 ```python
@@ -40,7 +40,7 @@ asyncio.run(main())
 # → TextDelta … / HistoryChanged / LoopFinished
 ```
 
-没有循环、没有取消/续跑/挂起的样板——那些全在内核里。`SampleDeepseekClient`
+没有循环、没有取消/续跑/挂起的样板——那些全在框架里。`SampleDeepseekClient`
 是「最短可用路径」（名字里的 Sample 即此意）；真实生产往往用 litellm 之类做多
 供应商路由，那时自己实现 `LLMStreamClient` 协议即可。换 `base_url` + `model`
 就能对接任意 OpenAI 兼容端点。
@@ -77,17 +77,20 @@ run = runtime.start(session, query, keys=request_keys, context=req)
 | `Agent` | 这个助手**是谁**：人设、记忆 |
 | `Event` | 类型化的产出（TextDelta / ToolResult / LoopFinished …） |
 
-seam 协议（产品实现、内核注入）：`LLMStreamClient` / `Database` / `RunStore` /
+称呼：本包叫**框架**，嵌它的那一层叫**产品层**（本仓库里就是 Flops）。文档与注释里这两个词固定不换，
+不用内核 / 宿主 / 产品侧等同义写法。
+
+seam 协议（产品层实现、框架注入）：`LLMStreamClient` / `Database` / `RunStore` /
 `ConversationStore` / `ToolExecutor` / `Coalescer` / `Memory` / `DispatchLedger`。
 工具跑在用户机器上时的投递协议与 server 侧投递中枢（派发 / 去重 / 暂存 / ack / 重启续派）
-在 `flops_agent.executor`，传输与设备目录由宿主接线。
+在 `flops_agent.executor`，传输与设备目录由产品层接线。
 
 ## 文档地图
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** —— 设计依据：每个名词为什么存在、
-  内核拥有什么 vs 宿主注入什么、扩展点、加密边界、演进纪律（待办另见 TODO.md）。
+  框架拥有什么 vs 产品层注入什么、扩展点、加密边界、演进纪律（待办另见 TODO.md）。
 - **[sample_product/](sample_product/)** —— 三个独立进程的最小产品
   （server / local_executor / frontend），只靠 wire 通信，各自 `python xxx.py`
   直接跑。
-- **[TODO.md](TODO.md)** —— 内核演进的**唯一待办**：新增能力 / 产品→内核对齐 /
+- **[TODO.md](TODO.md)** —— 框架演进的**唯一待办**：新增能力 / 产品→框架对齐 /
   文档欠账 / 非缺口澄清。别处只指向它，不复列。

@@ -1,6 +1,6 @@
-"""FlopsDatabase —— 内核 ``Database`` 协议的产品实现（Run 统一第 3 步）。
+"""FlopsDatabase —— 框架 ``Database`` 协议的产品实现（Run 统一第 3 步）。
 
-把内核的细粒度会话持久化原语映射到现有存储：
+把框架的细粒度会话持久化原语映射到现有存储：
 
 - 读：``database.hybrid_store``（Redis cache-aside + SQLite source-of-truth，
   与生产 chat 装载同一条路径），根 key 上被手术式直写的会话级字段经
@@ -8,9 +8,9 @@
   ``_merge_conv_meta_from_redis_meta_key``）。
 - 写：``conversation_system.store`` 的细粒度原语（append / truncate / replace /
   patch），每个操作 O(改动条数)，**不退化成全量重写** —— 加密大会话全量重写约 3 秒，
-  这正是内核协议拆细的动机。
+  这正是框架协议拆细的动机。
 
-密钥：内核每个方法透传 ``keys``；本实现认 ``keys["k_conv"]``（32 字节 K_conv），
+密钥：框架每个方法透传 ``keys``；本实现认 ``keys["k_conv"]``（32 字节 K_conv），
 在方法调用期间临时放进 crypto contextvar，底层加解密与现有路径同源。``keys`` 不带
 k_conv 时沿用环境里已设的 contextvar（chat_v2 请求中游走到这里的常态）。
 """
@@ -56,7 +56,7 @@ def _key_scope(keys: Optional[Mapping[str, Any]]):
 
 
 class FlopsDatabase:
-    """内核 ``flops_agent.seams.database.Database`` 的产品实现。
+    """框架 ``flops_agent.seams.database.Database`` 的产品实现。
 
     Args:
         redis_client: 用户池 redis client（legacy 根 key / message_order 所在）。
@@ -168,7 +168,7 @@ class FlopsDatabase:
         for f in _META_ENCRYPT_FIELDS:
             if fields.get(f) == encrypted_meta_sentinel(f):
                 fields.pop(f, None)
-        # 协议约定：值 None = 删除该字段（内核撤运行态标记用），翻译成 remove_fields。
+        # 协议约定：值 None = 删除该字段（框架撤运行态标记用），翻译成 remove_fields。
         removes = [k for k, v in fields.items() if v is None]
         fields = {k: v for k, v in fields.items() if v is not None}
         if not fields and not removes:

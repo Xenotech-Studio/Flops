@@ -1,9 +1,9 @@
 """批量标题授权 / 档 B 对话访问授权 —— 真挂起（SUSPEND）+ 续起决策翻译 的回归。
 
 两个决策与 ask/敏感确认同款**真挂起**：工具调用挂起、run 收尾结束、标记落库（重启不丢），
-用户拍板后续起一个 run：内核 ``Runner.apply_answer`` 经产品 ``resolve_interaction`` →
+用户拍板后续起一个 run：框架 ``Runner.apply_answer`` 经产品 ``resolve_interaction`` →
 ``interrupt_helpers.resolve_pending_interaction`` 把决策翻成挂起工具调用的返回值注入续跑
-（注入 / 合成缺失调用 / 幂等 / 清标记是内核行为，见 tests/test_kernel_interaction.py）。
+（注入 / 合成缺失调用 / 幂等 / 清标记是框架行为，见 tests/test_kernel_interaction.py）。
 
 覆盖：
   L0  stage_authorization_suspend：截断挂起 tool_call 之后的尾部、写挂起标记、落库。
@@ -142,7 +142,7 @@ def test_suspend_truncated_tool_calls_survive_encrypt_roundtrip():
 
 
 def test_flops_session_truncate_pops_stale_ciphertext():
-    """FlopsSession.truncate_tool_calls_after（内核挂起路径调的截尾）必须顺手清掉旧密文。"""
+    """FlopsSession.truncate_tool_calls_after（框架挂起路径调的截尾）必须顺手清掉旧密文。"""
     from agent.conversation_system.flops_session import FlopsSession
     s = FlopsSession("c1", owner_id=U)
     s.messages.append({"role": "user", "content": "hi"})
@@ -349,7 +349,7 @@ def test_stage_authorization_suspend_truncates_and_marks():
 
     kept = r.chat_messages[-1]["tool_calls"]
     assert [t["id"] for t in kept] == ["call_pre", TID], "挂起 tool_call 之后的尾部须截断"
-    assert marks.get("marker") is marker, "须写内核挂起标记"
+    assert marks.get("marker") is marker, "须写框架挂起标记"
 
 
 if __name__ == "__main__":

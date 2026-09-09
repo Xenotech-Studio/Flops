@@ -1,9 +1,9 @@
 """示例产品的回归测试 —— 它必须一直能跑。
 
-示例文件的价值全在「照着写就能用」。一旦内核改了签名而示例没跟上，它就从教程变成
+示例文件的价值全在「照着写就能用」。一旦框架改了签名而示例没跟上，它就从教程变成
 了陷阱：读者照抄，然后在自己的代码里撞上同一个 TypeError，并且会以为是自己写错了。
 
-所以这里不测输出好不好看，只测**它对着当前内核仍然成立**。
+所以这里不测输出好不好看，只测**它对着当前框架仍然成立**。
 """
 import asyncio
 import importlib.util
@@ -38,7 +38,7 @@ def collect(script, text):
 
 
 def test_sample_imports_against_the_current_kernel():
-    """示例只 import 契约里有的名字 —— 内核删名字时这里先红。"""
+    """示例只 import 契约里有的名字 —— 框架删名字时这里先红。"""
     assert callable(sample.build_runtime) and callable(sample.handle_chat_request)
     print("test_sample_imports_against_the_current_kernel OK")
 
@@ -79,7 +79,7 @@ def test_dangerous_command_is_blocked_before_execution():
 
 
 def test_run_failure_reaches_subscribers_as_an_error_event():
-    """本轮补的内核行为：run 炸了要让订阅者看见。
+    """本轮补的框架行为：run 炸了要让订阅者看见。
 
     此前 finish() 只把错误记在 Run 对象上，订阅者收到的是普通结束哨兵 —— 无从区分
     「跑完了」和「炸了」，用户看到一段没有下文的回复且没有任何提示。
@@ -121,7 +121,7 @@ def test_session_round_trips_through_the_fine_grained_database():
     """本轮补的另一处：Runtime 用协议里真有的原语装配会话。
 
     此前它调 database.load_session / save_session —— Database 协议根本没声明这两个，
-    内核自带的 InMemoryDatabase 也没有，照着协议实现后端的人一跑就 AttributeError。
+    框架自带的 InMemoryDatabase 也没有，照着协议实现后端的人一跑就 AttributeError。
     """
     async def _run():
         runtime = sample.build_runtime(sample.ScriptedLLM([{"chunks": ["记住了"]}]))

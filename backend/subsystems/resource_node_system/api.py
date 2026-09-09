@@ -32,7 +32,7 @@ from subsystems.resource_node_system.manager import (
 router = APIRouter(tags=["resource-node-llm"])
 
 # ── 注入：按 market_id 查 Admin 拍板的模型运行时参数（server.py 装配时塞进来）──────
-# 资源节点是独立子系统，不 import agent 层；参数表归 agent.llm_system，由宿主给。未注入 = 不加参。
+# 资源节点是独立子系统，不 import agent 层；参数表归 agent.llm_system，由产品层给。未注入 = 不加参。
 runtime_params_lookup: Optional[Callable[[str], Dict[str, Any]]] = None
 
 

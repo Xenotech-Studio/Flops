@@ -2,10 +2,10 @@
 """backend/ 分层校验：import 只准往下指。
 
 层（见 docs/BACKEND-LAYOUT.md）：
-  0  flops_agent            内核
+  0  flops_agent            框架
   1  infra                  进程级资源与其类型协议
   2  subsystems/*           独立子系统
-  3  agent/*                对内核的覆写与扩展
+  3  agent/*                对框架的覆写与扩展
   4  server.py（及自报第 4 层的包）  装配与跨域端点
 
 层号默认按目录；一个包可以在 ``__init__.py`` 里写 ``LAYER = N`` 自报（如 subsystems/admin_system：

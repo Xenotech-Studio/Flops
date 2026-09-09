@@ -1,4 +1,4 @@
-"""工具包的会话状态归内核：开关包改 Session、落盘走 patch_meta；导航工具是内核自带的；
+"""工具包的会话状态归框架：开关包改 Session、落盘走 patch_meta；导航工具是框架自带的；
 截断历史后能从历史重放出已开包。"""
 import asyncio
 import json
@@ -71,7 +71,7 @@ def test_open_and_close_change_session_and_persist():
 
 
 def test_navigation_tools_run_inside_the_kernel_loop():
-    """模型先开包再调包里的工具：两步都走内核默认执行器与注册表，不需要产品代码。"""
+    """模型先开包再调包里的工具：两步都走框架默认执行器与注册表，不需要产品代码。"""
     async def go():
         llm = ScriptedLLM(
             [_chunk(calls=[("open_tool_packages", {"package_paths": ["/tools/weather"]})])],
@@ -120,7 +120,7 @@ def test_replay_opened_packages_from_history():
 
 
 def test_visible_tools_follow_opened_packages_and_capability_tags():
-    """可见 = 根 + 已开包（含叠加包）− 包/工具缺能力 − 对宿主多余；同名去重、顺序稳定。"""
+    """可见 = 根 + 已开包（含叠加包）− 包/工具缺能力 − 对产品层多余；同名去重、顺序稳定。"""
     reg = ToolRegistry()
     register_navigation_tools(reg)
     reg.register_tool("/tools", "read_image", _tool("read_image"), hidden_when=["model:vision"])

@@ -2,16 +2,16 @@
 
 **没有「贡献步」这种 API 概念**（用户定界）：端点看到的是意图分派 + 会话实体操作
 （session.truncate_after / session.append / meta patch…），本模块只是这些操作的
-实现集合。标题命名在内核 Session（第一条用户发言自动命名 + renamed 事实）；
+实现集合。标题命名在框架 Session（第一条用户发言自动命名 + renamed 事实）；
 续写口径的 ZWSP 占位由 Runner 起跑时自推导 —— 两者都不再跨层传递。
 
 - ``maybe_convert_continue_to_regenerate`` —— continue 前置：剥打断尾注，剥出锚点
   则就地把 req 改写成 regenerate（含 req.body）
-- ``append_user_message`` —— 新消息落历史（经 session.append，内核自动命名标题；
-  附件/引用 isMeta、设备绑定、落库），返回内核 Query —— 六种写行为里唯一产生
+- ``append_user_message`` —— 新消息落历史（经 session.append，框架自动命名标题；
+  附件/引用 isMeta、设备绑定、落库），返回框架 Query —— 六种写行为里唯一产生
   Query 的
 - ``apply_regenerate_edit`` / ``persist_rewound_history`` —— 重答的编辑与落库
-  （锚定与截断全在内核：rewind_to_user_turn / truncate_after + consent 守卫；
+  （锚定与截断全在框架：rewind_to_user_turn / truncate_after + consent 守卫；
   task 锚定位在 FlopsSession）
 - ``prepare_continue`` / ``prepare_internal_resume`` / ``prepare_background_trigger`` /
   ``prepare_resume_interaction`` —— 各自的可续检查与 meta patch，无返回值
@@ -91,7 +91,7 @@ def apply_regenerate_edit(
     """编辑后重答：把客户端改写的 user 正文就地落到截断后的尾部（附件/引用/设备一并）。
 
     返回 ``unchanged_prefix_len``（被改 user 的下标，供落库快路径；非编辑路径
-    None）。编辑后全历史仅剩一条 user 时经 ``session.title`` 重命名（内核 renamed
+    None）。编辑后全历史仅剩一条 user 时经 ``session.title`` 重命名（框架 renamed
     事实置位，改名帧由 Runner 发）。"""
     messages = session.messages
     if req.raw_client_message is None:
@@ -106,7 +106,7 @@ def apply_regenerate_edit(
         active_device_id=req.active_device_id, meta=meta,
     )
     if new_title:
-        session.title = new_title   # 内核 renamed 置位 → Runner 发改名帧
+        session.title = new_title   # 框架 renamed 置位 → Runner 发改名帧
         log.info(f"{log_prefix()}编辑后仅一条 user，已更新标题: {new_title}")
     log.info(
         f"{log_prefix()}[用户消息-编辑后重新生成]\n"
@@ -286,8 +286,8 @@ def append_user_message(
     log_prefix: Callable[[], str],
     mark_timing: Callable[[str], None] = lambda _l: None,
 ) -> Query:
-    """新消息落历史：经 session.append（第一条用户发言由内核自动命名标题），
-    附件/引用 isMeta 伴随、设备绑定、落库。返回内核 Query。"""
+    """新消息落历史：经 session.append（第一条用户发言由框架自动命名标题），
+    附件/引用 isMeta 伴随、设备绑定、落库。返回框架 Query。"""
     messages = meta.get("messages", [])
     message = req.message
     flops_attachment_meta = req.attachments
@@ -332,7 +332,7 @@ def append_user_message(
         # 队列/穿插（P2）会在那时改盖 'injection'。
         "arrival": "trigger",
     }
-    session.append(user_message)   # 第一条用户发言 → 内核自动命名标题（session.renamed 置位）
+    session.append(user_message)   # 第一条用户发言 → 框架自动命名标题（session.renamed 置位）
     if flops_attachment_meta:
         session.append(
             {

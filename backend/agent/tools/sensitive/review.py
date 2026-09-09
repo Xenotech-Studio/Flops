@@ -8,7 +8,7 @@ build the safety-review context.  Split out of tool_defs.py.
 依赖收口
 --------
 
-本模块只需要宿主提供**一件事**：``_write_llm_request_log``（审核员调用的落盘日志）。
+本模块只需要产品层提供**一件事**：``_write_llm_request_log``（审核员调用的落盘日志）。
 
 此前还注入了 6 个执行端相关符号，它们全部服务于同一个问题 —— 「这次命令要在哪台
 执行端上跑、那台的工作区根目录是什么」（用于判断命令是否落在 tmp/ 沙箱内这条免审
@@ -49,11 +49,11 @@ from agent.llm_system.model_config import get_user_selected_model
 
 from agent.conversation_system.message_normalize import _extract_text_from_message_content  # pyright: ignore[reportPrivateUsage]
 # 规则表是**策略**（哪些命令算危险由产品判断），与本模块的**机制**（怎么扫、
-# 怎么走审核流程）分开放；宿主可按自己的风险偏好替换那张表。
+# 怎么走审核流程）分开放；产品层可按自己的风险偏好替换那张表。
 from agent.tools.sensitive.rules import SENSITIVE_COMMAND_RULES as _SERVER_SENSITIVE_LOCAL_EXEC_RULES
-# 审核员的判断尺度由提示词决定，同属策略面，宿主可整体替换。
+# 审核员的判断尺度由提示词决定，同属策略面，产品层可整体替换。
 from agent.tools.sensitive.prompt import build_inspector_system_prompt
-# 审查**机制**在内核：扫描的容错、失败方向的保守兜底、结论的解析。
+# 审查**机制**在框架：扫描的容错、失败方向的保守兜底、结论的解析。
 # 本模块提供的是**尺度**（规则表、审核员提示词）与产品措辞。
 from flops_agent.safety import Verdict as _Verdict
 from flops_agent.safety import fallback_decision as _kernel_fallback
@@ -270,8 +270,8 @@ def _collect_recent_dialog_context_for_safety(
 
 
 def _scan_sensitive_local_exec_command(command: str) -> List[Dict[str, str]]:  # pyright: ignore[reportUnusedFunction] —— 供 tools/agent_terminal.py 与测试消费（跨文件用法，本文件独立视角看不到）
-    """按规则表扫命令。**机制走内核** —— 逐条容错（坏正则跳过而非整表失效）等
-    安全属性由内核保证，本处只负责把产品的规则表喂进去。"""
+    """按规则表扫命令。**机制走框架** —— 逐条容错（坏正则跳过而非整表失效）等
+    安全属性由框架保证，本处只负责把产品的规则表喂进去。"""
     return _kernel_scan(command, _SERVER_SENSITIVE_LOCAL_EXEC_RULES)
 
 
@@ -381,7 +381,7 @@ def _fallback_sensitive_review(
 ) -> Dict[str, Any]:
     """审核员不可用 / 返回不可信时的结论。
 
-    **失败方向由内核固化为「要求确认」**，本处只补产品的措辞（高危命中时
+    **失败方向由框架固化为「要求确认」**，本处只补产品的措辞（高危命中时
     额外建议先跑只读命令确认范围）。绝不在此处引入「放行」这一可能。
     """
     review = _kernel_fallback(command, matched_rules or [],
@@ -578,7 +578,7 @@ def review_sensitive_local_command(
             parsed = None
         if not isinstance(parsed, dict):
             return _fallback_sensitive_review(command, matched_rules, "检察员未返回决策；")
-        # 结论解析走内核：认不出的一律落到「要确认」，绝不因为拼写差异而放行。
+        # 结论解析走框架：认不出的一律落到「要确认」，绝不因为拼写差异而放行。
         _verdict = _Verdict.parse(parsed.get("decision"))
         if _verdict is _Verdict.DANGEROUS:
             return _fallback_sensitive_review(command, matched_rules, "检察员返回非法决策；")

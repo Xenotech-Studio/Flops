@@ -1,4 +1,4 @@
-"""工具注册表 —— 按路径分包的工具目录（协议层 / kernel）。
+"""工具注册表 —— 按路径分包的工具目录（协议层 / framework）。
 
 一个 :class:`ToolRegistry` 里有三样东西：
 
@@ -10,8 +10,8 @@
 
 注册表是 ``Runtime`` 持有的对象（``Runtime(registry=…)``），同进程两个 Runtime 可以各用各的。
 ``DEFAULT_REGISTRY`` 是模块级默认实例；``register_tool`` 等模块级函数和 ``TOOL_REGISTRY`` /
-``DOMAIN_INFO`` / ``PACKAGE_SYSTEM_PROMPTS`` 三个名字都指向它，给"只用一份"的宿主省事。
-**不含任何产品文案**：包的名字、说明、提示词全由宿主登记。
+``DOMAIN_INFO`` / ``PACKAGE_SYSTEM_PROMPTS`` 三个名字都指向它，给"只用一份"的产品层省事。
+**不含任何产品文案**：包的名字、说明、提示词全由产品层登记。
 """
 from __future__ import annotations
 
@@ -23,25 +23,25 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Set, cast, run
 logger = logging.getLogger(__name__)
 
 
-#: ``register_tool(route=…)`` 的内核已知取值：工具在远程执行端上跑（经 ToolRouter 投递）。
+#: ``register_tool(route=…)`` 的框架已知取值：工具在远程执行端上跑（经 ToolRouter 投递）。
 ROUTE_EXECUTOR = "executor"
 
 
 # ---------------------------------------------------------------------------
-# 统一工具调用协议（kernel dispatch protocol）
+# 统一工具调用协议（framework dispatch protocol）
 #
 # 目标：dispatcher 只认一种 handler 签名 —— ``handler(arguments: dict, ctx) -> dict``，
 # 不再持有任何具体工具的参数形状。ctx 只承载「协议级」请求数据，绝不含任何
-# 业务（Flow-family）字段；业务上下文（flowdoc 配置 / LLM key 等）由产品侧
-# 的注册 adapter 自行解析，不经过 kernel。
+# 业务（Flow-family）字段；业务上下文（flowdoc 配置 / LLM key 等）由产品层
+# 的注册 adapter 自行解析，不经过 framework。
 # ---------------------------------------------------------------------------
 @dataclass
 class ToolContext:
-    """协议级工具调用上下文。仅含请求维度的通用数据，可整体进 kernel。
+    """协议级工具调用上下文。仅含请求维度的通用数据，可整体进 framework。
 
-    产品侧 adapter 从这里取 user_id / conversation_id / stream_sink 等协议字段，
+    产品层 adapter 从这里取 user_id / conversation_id / stream_sink 等协议字段，
     业务配置（如 flowdoc base_url、litellm key）由 adapter 直接调用产品 helper 解析，
-    不放进 ctx —— 保持 kernel 无业务污染。
+    不放进 ctx —— 保持 framework 无业务污染。
     """
     user_id: str
     conversation_id: str
@@ -53,7 +53,7 @@ class ToolContext:
     request_id: Optional[str] = None
     #: 本次分发用的注册表（``Runtime.registry``）。None = 模块默认实例。
     registry: Optional["ToolRegistry"] = None
-    #: 本次 run 的会话与运行时（内核工具如开关包要改会话状态并落盘）。run 外调用可为 None。
+    #: 本次 run 的会话与运行时（框架工具如开关包要改会话状态并落盘）。run 外调用可为 None。
     session: Optional[Any] = None
     runtime: Optional[Any] = None
     #: 本次调用所属的 run 与 LLM 生成的调用 id（派发登记的键）。run 外调用为 None。
@@ -111,14 +111,14 @@ def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolCon
 
 @runtime_checkable
 class ToolRouter(Protocol):
-    """宿主的「远程执行端」投递实现（kernel dispatch 的路由出口）。
+    """产品层的「远程执行端」投递实现（framework dispatch 的路由出口）。
 
     **哪个工具归执行端由注册表回答**（工具登记时的 ``route`` 标注，见
     :meth:`ToolRegistry.is_executor_routed`）；本协议只负责「怎么送过去」：WS 协议、
     设备发现 / 在线 / 能力校验、run_tool 下发与流式结果中继等全藏在
-    ``dispatch_to_executor`` 背后，kernel 不感知。
+    ``dispatch_to_executor`` 背后，framework 不感知。
 
-    ``is_executor_routed`` 是宿主的**追加**判定（可选）：注册表说不归执行端时再问它一次，
+    ``is_executor_routed`` 是产品层的**追加**判定（可选）：注册表说不归执行端时再问它一次，
     给尚未登记进注册表的历史工具留口。未注入 router（None）而工具又标了执行端路由，
     dispatch 直接返回错误 —— 不会误落本地 handler。
     """
@@ -145,7 +145,7 @@ class ToolRegistry:
         #: 工具：path → tool_name → litellm 工具定义（内含 ``_handler`` / ``_uhandler`` /
         #: ``_requires`` / ``_hidden_when``；下划线键不上 wire）。
         self.tools: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        #: 包级能力要求：path → 标签列表。宿主当前能力（``Runner.available_capabilities``）
+        #: 包级能力要求：path → 标签列表。产品层当前能力（``Runner.available_capabilities``）
         #: 缺任一标签，整个包不可见（如"执行端包只在有执行端在线时出现"）。
         self.package_requires: Dict[str, List[str]] = {}
 
@@ -169,12 +169,12 @@ class ToolRegistry:
     ) -> None:
         """把一个 litellm 工具定义挂到 ``domain_path`` 下；``handler`` 是执行函数（可选）。
 
-        ``requires``：宿主能力缺任一标签则本工具不可见（如需要某个执行端能力）；
-        ``hidden_when``：宿主能力含任一标签则本工具多余、不可见（如模型自己能看图就不给读图工具）；
+        ``requires``：产品层能力缺任一标签则本工具不可见（如需要某个执行端能力）；
+        ``hidden_when``：产品层能力含任一标签则本工具多余、不可见（如模型自己能看图就不给读图工具）；
         ``route``：这个工具在哪里跑。None = 本进程的 handler；:data:`ROUTE_EXECUTOR` = 送远程执行端
-        （dispatch 经 ``ToolRouter.dispatch_to_executor`` 投递，本进程不需要 handler）；宿主也可用
-        自己的字符串标别的通道（如资源节点），由宿主的执行器识别。**定义工具时标好路由，分流就归
-        内核** —— 不必再维护「哪些名字归执行端」的名单。
+        （dispatch 经 ``ToolRouter.dispatch_to_executor`` 投递，本进程不需要 handler）；产品层也可用
+        自己的字符串标别的通道（如资源节点），由产品层的执行器识别。**定义工具时标好路由，分流就归
+        框架** —— 不必再维护「哪些名字归执行端」的名单。
         """
         if domain_path not in self.tools:
             self.tools[domain_path] = {}
@@ -194,7 +194,7 @@ class ToolRegistry:
         requires: Optional[List[str]] = None, hidden_when: Optional[List[str]] = None,
         route: Optional[str] = None,
     ) -> None:
-        """给已注册工具补能力标签 / 路由（宿主按表统一打标时用）。"""
+        """给已注册工具补能力标签 / 路由（产品层按表统一打标时用）。"""
         entry = self.tools.get(domain_path, {}).get(tool_name)
         if entry is None:
             raise KeyError(f"annotate_tool: tool not registered: {domain_path}/{tool_name}")
@@ -309,8 +309,8 @@ class ToolRegistry:
         """本步模型能看到的工具（litellm 格式，按域顺序、注册顺序，同名去重）。
 
         规则：按 ``domains``（根 + 已开包）逐域取工具；包级 ``requires`` 缺任一 → 整包跳过；
-        工具级 ``requires`` 缺任一 → 跳过；``hidden_when`` 含任一 → 跳过（对当前宿主多余）。
-        ``capabilities`` 是宿主此刻的能力标签集合（``Runner.available_capabilities``）。
+        工具级 ``requires`` 缺任一 → 跳过；``hidden_when`` 含任一 → 跳过（对当前产品层多余）。
+        ``capabilities`` 是产品层此刻的能力标签集合（``Runner.available_capabilities``）。
         """
         out: List[Dict[str, Any]] = []
         seen: Set[str] = set()
@@ -345,13 +345,13 @@ class ToolRegistry:
 #: 模块级默认注册表。``Runtime(registry=None)`` 与下面的模块级函数都用它。
 DEFAULT_REGISTRY = ToolRegistry()
 
-# 兼容名：三张表就是默认注册表里的那三个 dict（同一对象，宿主 ``.update()`` 直接生效）。
+# 兼容名：三张表就是默认注册表里的那三个 dict（同一对象，产品层 ``.update()`` 直接生效）。
 TOOL_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = DEFAULT_REGISTRY.tools
 DOMAIN_INFO: Dict[str, Dict[str, Any]] = DEFAULT_REGISTRY.packages
 PACKAGE_SYSTEM_PROMPTS: Dict[str, str] = DEFAULT_REGISTRY.package_prompts
 
 
-# ── 模块级函数：全部委托默认注册表（给"只用一份"的宿主省事）──────────────
+# ── 模块级函数：全部委托默认注册表（给"只用一份"的产品层省事）──────────────
 
 def register_package(path: str, *, name: str, description: str, system_prompt: Optional[str] = None) -> None:
     DEFAULT_REGISTRY.register_package(path, name=name, description=description, system_prompt=system_prompt)

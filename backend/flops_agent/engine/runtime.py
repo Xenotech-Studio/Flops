@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 
 #: 内置保守分类器按名识别的瞬时异常（与具体 provider SDK 解耦 —— 按异常类名匹配；
-#: 宿主要完全接管时经 :attr:`LLMStreamRetryPolicy.is_retriable` 注入自己的分类器）。
+#: 产品层要完全接管时经 :attr:`LLMStreamRetryPolicy.is_retriable` 注入自己的分类器）。
 _RETRYABLE_STREAM_EXC_NAMES = frozenset({
     "MidStreamFallbackError",   # litellm：流开始后断开的可重试错误（status 503 类）
     "APIConnectionError",
@@ -62,12 +62,12 @@ _RETRYABLE_STREAM_EXC_NAMES = frozenset({
 class LLMStreamRetryPolicy:
     """LLM 流式步的中途失败重试策略。
 
-    只管「流已开始产出之后」的失败 —— 首字节前的瞬时错误由宿主 LLM seam 自己
+    只管「流已开始产出之后」的失败 —— 首字节前的瞬时错误由产品层 LLM seam 自己
     退避重试（那是 seam 的契约），两层各有上限、互不替代。
 
     语义是**整步丢弃重发**，不是断点续写：半截 tool_call JSON 不可续，续写
-    不可靠。重发前 kernel 会 emit ``LLMStreamRetrying`` 并调 ``Runner.
-    on_llm_stream_retry``，宿主与客户端据此复位半截下游状态。
+    不可靠。重发前 framework 会 emit ``LLMStreamRetrying`` 并调 ``Runner.
+    on_llm_stream_retry``，产品层与客户端据此复位半截下游状态。
 
     ``is_retriable(exc)`` 判定异常是否值得重发；None 用内置保守版：
     ``status_code >= 500`` 或 408/425/429，或异常名命中瞬时名单。
@@ -168,7 +168,7 @@ class Runtime:
             wire = WireCodec()
         #: wire 序列化注入槽。默认是**官方标准版** WireCodec（非"最简参考"——直接
         #: 用于生产）；子类覆写单方法换某类帧形态，或注入整套自有 codec。
-        #: 内核侧调用点：sse_stream()。
+        #: 框架调用点：sse_stream()。
         self.wire = wire
         self.model = model
         #: 静默救回（只思考不说话的收束步带引导重发一次；见 Runner.arm_reply_rescue）。
@@ -182,10 +182,10 @@ class Runtime:
         self.llm_stream_retry = llm_stream_retry
         self.completion_kwargs = completion_kwargs
         self.runs = RunPool()
-        #: 会话活跃标记变更的宿主钩子（可选，startup 接线；同 database/run_store 风格）。
+        #: 会话活跃标记变更的产品层钩子（可选，startup 接线；同 database/run_store 风格）。
         #: marked(session, run_id)：标记真正写入后（同 run 重入不触发）。
         #: cleared(session, run_id, reason)：标记真正撤下后。reason："finished"=run 终态、
-        #: "stale"=陈旧指针清理、其余宿主自定义。宿主在此挂自己的语义（未读点、广播）；
+        #: "stale"=陈旧指针清理、其余产品层自定义。产品层在此挂自己的语义（未读点、广播）；
         #: 钩子是同步调用，异步动作自行 create_task。
         self.on_session_run_marked: Any = None
         self.on_session_run_cleared: Any = None
@@ -246,12 +246,12 @@ class Runtime:
 
             return StreamingResponse(runtime.sse_stream(run))
 
-        重连：客户端回传最后收到的 ``cursor`` 作 ``from_cursor``。宿主要在帧间做
+        重连：客户端回传最后收到的 ``cursor`` 作 ``from_cursor``。产品层要在帧间做
         别的事（关停信号、心跳）时自己写循环，本方法只是最常见形态的一行版。"""
         async for delivery in run.subscribe(from_cursor=from_cursor):
             yield self.wire.delivery_to_sse(delivery)
 
-    # ── 会话活跃 run 标记（内核单一 owner；动机=查询速度，见 Session 字段注释）──
+    # ── 会话活跃 run 标记（框架单一 owner；动机=查询速度，见 Session 字段注释）──
 
     def _patch_session_meta(self, session: Session, fields: Dict[str, Any]) -> None:
         """best-effort 手术落盘（``patch_meta``；值 None=删字段）。绝不全量 save ——
@@ -298,7 +298,7 @@ class Runtime:
 
         进程内池命中且未 done → 活；RunStore meta 可读且 status 是终态词汇
         （done/stopped/failed）→ 死；其余（meta 缺失、未知状态、无 store）→ 活。
-        保守方向宁可留下陈旧指针（宿主的深度清理可再兜），绝不误删并发新 run 的。"""
+        保守方向宁可留下陈旧指针（产品层的深度清理可再兜），绝不误删并发新 run 的。"""
         rid = str(run_id or "").strip()
         if not rid:
             return False
@@ -362,7 +362,7 @@ class Runtime:
         run_id: str = "",
         reason: str = "cleared",
     ) -> None:
-        """宿主显式撤标入口 —— run 生命周期之外的清理走这里（陈旧指针 sanitize、
+        """产品层显式撤标入口 —— run 生命周期之外的清理走这里（陈旧指针 sanitize、
         恢复放弃、强制中止），守卫与终态清除同款。``run_id`` 可空：空 = 「现值
         指向的 run 已死就清」（纯陈旧清理）。"""
         session = self.session_class(session_id, owner_id=owner_id)
@@ -370,7 +370,7 @@ class Runtime:
 
     # ── 会话挂起标记（与活跃标记同族；见 Session.suspended_field 注释）─────────
 
-    # ── 工具包：会话级开关（写权在内核，落盘走 patch_meta）────────────────────
+    # ── 工具包：会话级开关（写权在框架，落盘走 patch_meta）────────────────────
 
     def open_packages(self, session: Session, package_paths: Any) -> Dict[str, Any]:
         """打开一个或多个工具包（累加，不关闭已有）。路径须在本 Runtime 的注册表里且有工具；
@@ -434,7 +434,7 @@ class Runtime:
     def mark_session_suspended(self, session: Session, marker: Dict[str, Any]) -> None:
         """把「这场会话挂起等用户拍板」写上会话 meta + 手术落盘。
 
-        宿主在挂起决策点调用（payload 自定，如等哪个 tool_call、问题内容）；
+        产品层在挂起决策点调用（payload 自定，如等哪个 tool_call、问题内容）；
         没调的话 ``Runner.drive`` 终态会用 ``suspend_marker`` 自动补写。"""
         try:
             f = session.suspended_field
@@ -455,7 +455,7 @@ class Runtime:
         * 标记属于别的 run 且那轮还「活着」（running / suspended 都算）→ 不动。
 
         任何 run 正常收束都会走到这里 —— 僵尸标记（指向已死 run 却没清，挡死
-        后台触发）由此自愈，不再需要宿主自己写清扫器。"""
+        后台触发）由此自愈，不再需要产品层自己写清扫器。"""
         try:
             f = session.suspended_field
             stored: Any = None
@@ -491,8 +491,8 @@ class Runtime:
         """一轮收束时结算会话上的两个标记（``Runner.drive`` 在 ``run.finish`` 之后调）。
 
         * 活跃 run 标记：守卫清除（绝不误删并发新 run 的标记）。
-        * 挂起标记：这轮挂起了（``suspend_marker`` 非 None）→ 宿主没在决策点自己 mark 的话补写；
-          已 mark 则不覆盖（宿主的 payload 更丰）。正常收束 → 守卫清除，指向已死 run 的僵尸标记由此自愈。
+        * 挂起标记：这轮挂起了（``suspend_marker`` 非 None）→ 产品层没在决策点自己 mark 的话补写；
+          已 mark 则不覆盖（产品层的 payload 更丰）。正常收束 → 守卫清除，指向已死 run 的僵尸标记由此自愈。
         """
         self._clear_session_active_run(session, run_id)
         try:
@@ -514,7 +514,7 @@ class Runtime:
         run_id: str = "",
         reason: str = "resolved",
     ) -> None:
-        """宿主显式撤挂起标入口（续起重入、读时自愈）。``run_id`` 空 = 无条件清
+        """产品层显式撤挂起标入口（续起重入、读时自愈）。``run_id`` 空 = 无条件清
         （调用方已确认该标记该走 —— 挂起 run 本身在 store 里是「活」态，带 run_id
         的守卫路径会对它缩手，显式清就是为了越过这一点）。"""
         session = self.session_class(session_id, owner_id=owner_id)
@@ -562,7 +562,7 @@ class Runtime:
 
         **同步变体**（脚本 / 测试 / 本就在工作线程里的场景用）。async 服务里
         用 :meth:`load_session` —— 装载可能是全量解密级别的重活，卡不卡事件循环
-        不该靠每个宿主记得包 to_thread。
+        不该靠每个产品层记得包 to_thread。
         """
         meta: Optional[Mapping[str, Any]] = None
         messages: List[Dict[str, Any]] = []
@@ -570,7 +570,7 @@ class Runtime:
         if self.database is not None:
             # 由协议的**细粒度**原语组装，而不是要求后端再实现一个 load_session。
             # 细粒度是有意的：后端只需实现几个小操作（读一段消息、追加、按下标替换），
-            # 「装配成一场对话」这件每个产品都一样的事由内核做一次。
+            # 「装配成一场对话」这件每个产品都一样的事由框架做一次。
             meta = self.database.load_meta(session_id, owner_id=owner_id, keys=keys)
             # 「存在」不能只看 meta：一场对话完全可以有消息而 meta 为空（还没设过标题、
             # 没绑过设备）。只认 meta 的话那些会话在重新装载时会凭空变成空的。
@@ -601,8 +601,8 @@ class Runtime:
     ) -> Optional[Session]:
         """异步装载（:meth:`load_session_sync` 的线程池包装）。
 
-        「别让阻塞卡事件循环」是服务式内核的分内事：装载可能是 SQLite 扫描 +
-        全量解密级别的重活，内核负责丢线程池，宿主直接 ``await``。
+        「别让阻塞卡事件循环」是服务式框架的分内事：装载可能是 SQLite 扫描 +
+        全量解密级别的重活，框架负责丢线程池，产品层直接 ``await``。
         contextvars（如零知识解密的密钥环境）由 to_thread 自动随行。
         """
         return await asyncio.to_thread(
@@ -655,10 +655,10 @@ class Runtime:
         二者的差别由会话状态决定，不需要声明）。
 
         ``keys``：本轮解密密钥，透传 ``runner.keys``（persist 已在用的槽位）。
-        ``context``：宿主的本轮上下文（如原始请求对象），透传 ``runner.context``，
-        内核**不解释** —— 与 Database 协议同款中立。
+        ``context``：产品层的本轮上下文（如原始请求对象），透传 ``runner.context``，
+        框架**不解释** —— 与 Database 协议同款中立。
         """
-        # run_class 与 session_class 同款注入点：宿主的 Run 子类可携带自己的
+        # run_class 与 session_class 同款注入点：产品层的 Run 子类可携带自己的
         # 产品字段；持久化（RunStore）与生命周期由基类机制承担。
         run = self.run_class(
             run_id or uuid.uuid4().hex,
@@ -672,9 +672,9 @@ class Runtime:
             runner.keys = keys
         runner.context = context
         self.runs.add(run)
-        # 会话活跃标记（内核单一 owner）：写上 session.meta 并经 patch_meta 手术落盘，
+        # 会话活跃标记（框架单一 owner）：写上 session.meta 并经 patch_meta 手术落盘，
         # 让跨进程读者（hydrate / 侧栏快照）读会话即知「在跑」。终态由 Runner.drive
-        # 守卫清除。宿主不要自己写这两个字段 —— 多写者必然互相覆盖。
+        # 守卫清除。产品层不要自己写这两个字段 —— 多写者必然互相覆盖。
         self._mark_session_active_run(session, run.id)
 
         async def _drive() -> None:
@@ -722,11 +722,11 @@ class Runtime:
     async def recover(self, resume: Any, *, on_gave_up: Any = None) -> int:
         """把上一进程被打断的 run 重新拉起。
 
-        内核负责编排：枚举 store 待恢复 run → 元数据缺失的孤儿清理 →
+        框架负责编排：枚举 store 待恢复 run → 元数据缺失的孤儿清理 →
         ``mark_resuming`` 断路器（毒丸 run 熔断由 store 计数承担）→ 逐个把
-        meta 交给宿主的 ``resume`` 钩子后台调度。**怎么重建会话、密钥从哪来、
+        meta 交给产品层的 ``resume`` 钩子后台调度。**怎么重建会话、密钥从哪来、
         以什么方式重新起跑**是部署事实，全在 resume 里；熔断放弃时调
-        ``on_gave_up(meta)`` 让宿主清掉外部指针。
+        ``on_gave_up(meta)`` 让产品层清掉外部指针。
 
         store 未实现恢复语义（list_active_run_ids / mark_resuming）则 no-op。
         返回已调度续跑的 run 数。
@@ -817,9 +817,9 @@ class Runtime:
     async def shutdown(self) -> int:
         """优雅关停清扫：所有在途 run 标 interrupted（store 落标）+ 唤醒订阅者。
 
-        **不取消驱动任务、不置终态** —— 任务由宿主的进程生命周期（SIGTERM /
+        **不取消驱动任务、不置终态** —— 任务由产品层的进程生命周期（SIGTERM /
         事件循环关闭）收走；store 里的 interrupted 标记是重启后恢复流程找回
-        这些 run 的凭据。宿主在自己的关停钩子里调本方法（连同它自己的部署事实：
+        这些 run 的凭据。产品层在自己的关停钩子里调本方法（连同它自己的部署事实：
         密钥暂存 flush 等）。返回清扫的 run 数。
         """
         swept = 0

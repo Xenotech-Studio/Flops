@@ -1,7 +1,7 @@
-"""FlopsDatabase（内核 Database 协议的产品实现）单测。
+"""FlopsDatabase（框架 Database 协议的产品实现）单测。
 
 主线三条：
-1. 协议一致性 —— 同一串操作在 FlopsDatabase 与内核参考实现 InMemoryDatabase 上
+1. 协议一致性 —— 同一串操作在 FlopsDatabase 与框架参考实现 InMemoryDatabase 上
    跑出同样的可观测状态（消息序列、条数、meta）。
 2. 不退化 —— append/truncate/replace 都不触发全量重写：追加不重写既有消息体，
    截断一个消息体都不碰（LTRIM + meta），替换只写目标那一条。
@@ -143,7 +143,7 @@ def test_protocol_parity_with_inmemory():
     # 范围读同口径
     assert [visible(m) for m in flops.load_messages(cid, owner_id=UID, start=1, limit=2)] == \
            [visible(m) for m in ref.load_messages(cid, owner_id=UID, start=1, limit=2)]
-    # meta：产品侧会多 message_count 等落库字段，只验注入字段幂等语义
+    # meta：产品层会多 message_count 等落库字段，只验注入字段幂等语义
     fm = flops.load_meta(cid, owner_id=UID)
     rm = ref.load_meta(cid, owner_id=UID)
     assert fm["title"] == rm["title"] == "hello"
@@ -304,7 +304,7 @@ def test_patch_meta_sentinel_roundtrip_keeps_title_ciphertext():
     print("test_patch_meta_sentinel_roundtrip_keeps_title_ciphertext OK")
 
 
-# ── 5. 内核 Runtime 集成：load_session / save_session 走细粒度原语 ──────────
+# ── 5. 框架 Runtime 集成：load_session / save_session 走细粒度原语 ──────────
 
 def test_kernel_sync_session_appends_only_tail():
     r = FakeRedis()

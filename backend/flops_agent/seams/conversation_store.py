@@ -1,9 +1,9 @@
-"""flops_agent.conversation_store —— 会话持久化 seam（kernel 协议）。
+"""flops_agent.conversation_store —— 会话持久化 seam（framework 协议）。
 
 chat_v2 agent loop 需要读/写会话（合并态：messages + compactions + 根 meta）。
-kernel 只认这个 ``ConversationStore`` 协议；具体后端（Redis cache-aside + SQLite
-source-of-truth 的 dual-write）由宿主产品实现并注入。协议以 ``(user_id,
-conversation_id)`` 寻址，屏蔽产品侧的 conv_key 拼接与 redis client。
+framework 只认这个 ``ConversationStore`` 协议；具体后端（Redis cache-aside + SQLite
+source-of-truth 的 dual-write）由产品层产品实现并注入。协议以 ``(user_id,
+conversation_id)`` 寻址，屏蔽产品层的 conv_key 拼接与 redis client。
 
 依赖仅标准库（typing）。无任何产品耦合。
 """

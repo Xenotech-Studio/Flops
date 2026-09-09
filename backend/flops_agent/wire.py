@@ -1,6 +1,6 @@
-"""wire —— 内核事件的 wire 序列化：注入槽 + 官方标准版。
+"""wire —— 框架事件的 wire 序列化：注入槽 + 官方标准版。
 
-采用成本最高的一块空白（原 TODO P0）：内核事件是 Python 对象，没有默认的
+采用成本最高的一块空白（原 TODO P0）：框架事件是 Python 对象，没有默认的
 「怎么变成 wire 字节」，每个采用者都得自写上百行序列化，前后端还要私下对齐
 事件类型表。本模块给出：
 
@@ -9,18 +9,18 @@
   路径能跑起来的简陋版、真实部署要换掉；WireCodec 是**标准版**，第三方直接
   用于生产 —— 注入槽存在的意义是"改一个帧形态有正名的位置"（子类覆写单个
   方法）与"整体换协议仍是一等操作"（注入自己的 codec），而不是"默认的不能用"。
-* ``runtime.sse_stream(run)`` —— 槽的内核侧调用点：标准端点体一行接流。
+* ``runtime.sse_stream(run)`` —— 槽的框架调用点：标准端点体一行接流。
 * 模块级便捷函数 ``to_sse`` / ``event_to_wire`` / ``delivery_to_sse`` ——
   委托默认 codec，脚本/单测直接用。
 
 三条契约：
 
 1. **wire type 是稳定词汇**（snake_case，见 :data:`WIRE_TYPES`）——它们是前端
-   switch 的分支名，改名即破坏协议；新增内核事件必须同步登表（契约测试把守）。
+   switch 的分支名，改名即破坏协议；新增框架事件必须同步登表（契约测试把守）。
 2. **游标由服务端注入**（``delivery_to_sse`` 的 ``cursor`` 字段）：日志下标空间由
    合并器决定，客户端不能自己数帧 —— 断线重连回传收到的 ``cursor``
    （详见 ARCHITECTURE §2.4 的硬约束）。
-3. **字符串直通**：宿主若在 emit 边界已经序列化成 SSE 行（如 Flops 的产品 wire），
+3. **字符串直通**：产品层若在 emit 边界已经序列化成 SSE 行（如 Flops 的产品 wire），
    原样透传 —— 标准 codec 与产品序列化器可以共存，各管各的事件。
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Type, Union, cast
 
 from flops_agent.entities import events as _ev
 
-#: 内核事件 → wire type 的规范表。前端据此分支；新增事件必须登表（契约测试把守）。
+#: 框架事件 → wire type 的规范表。前端据此分支；新增事件必须登表（契约测试把守）。
 WIRE_TYPES: Dict[Type[Any], str] = {
     _ev.TextDelta: "text_delta",
     _ev.ReasoningDelta: "reasoning_delta",
@@ -93,7 +93,7 @@ class WireCodec:
     # ── 事件 → wire dict ─────────────────────────────────────────────────────
 
     def event_to_wire(self, event: Any) -> Optional[Dict[str, Any]]:
-        """内核事件 → wire dict（``{"type": …, 字段…}``）。
+        """框架事件 → wire dict（``{"type": …, 字段…}``）。
 
         ``ProductEvent`` 直通其 payload（``type`` 缺省取 ``kind``，payload 自带的
         ``type`` 优先）。字符串（已序列化的 wire 行）与未知对象返回 ``None`` ——
@@ -180,7 +180,7 @@ class WireCodec:
         return "data: " + json.dumps(wire, ensure_ascii=ensure_ascii) + "\n\n"
 
     def to_sse(self, event: Any) -> str:
-        """内核事件 → SSE 行。字符串直通；未知对象降级
+        """框架事件 → SSE 行。字符串直通；未知对象降级
         ``{"type": "unknown_event", "repr": …}`` —— 宁可让前端看到一帧陌生类型，
         也不静默吞掉一个事件。"""
         if isinstance(event, str):
@@ -194,7 +194,7 @@ class WireCodec:
         """一次投递 → SSE 行，**实时段注入重连游标**（``cursor`` 字段）。
 
         回放段（``replayed=True``）原样吐 —— 游标语义只对实时段成立；字符串事件
-        （宿主已序列化）无法注入，原样透传 —— 需要游标的宿主在自己的序列化器里
+        （产品层已序列化）无法注入，原样透传 —— 需要游标的产品层在自己的序列化器里
         注入（Flops 的 ``sse_inject_replay_cursor`` 即此）。
         """
         event = getattr(delivery, "event", delivery)

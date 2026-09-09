@@ -123,7 +123,7 @@ Flops 的 agent 回复通常不是“一次 LLM 调用”，而是一个 **工�
 - `latency_ms.ttft_from_request_start`：从本次 HTTP 请求开始到收到首个流式输出（文本 chunk 或 tool delta）
 - `latency_ms.ttft_from_step_start`：从该 step 进入流式 completion 到首个输出
 
-注意：TTFT 反映的是“首个可见流式输出”，不是严格意义的“供应商侧首 token 生成时间”；但它足够用于产品侧体验与链路排查。
+注意：TTFT 反映的是“首个可见流式输出”，不是严格意义的“供应商侧首 token 生成时间”；但它足够用于产品层体验与链路排查。
 
 ---
 

@@ -1,4 +1,4 @@
-"""记忆管理员（memory_system.steward）行为基准 —— steward 换内核循环前的对拍锚。
+"""记忆管理员（memory_system.steward）行为基准 —— steward 换框架循环前的对拍锚。
 
 steward 跑在回合后的后台，chat 双点 golden 覆盖不到；本 harness 单独立基准：
 - 脚本化 litellm.completion（逐调用回放固定响应；耗尽即抛，防旁路真调用）；

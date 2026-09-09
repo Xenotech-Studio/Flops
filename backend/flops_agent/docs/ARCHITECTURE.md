@@ -9,7 +9,7 @@
 
 ## 1. 这个包是什么
 
-一个**服务型 agent 运行时**：宿主应用把「模型怎么调、数据存哪、工具怎么执行」配置一次，
+一个**服务型 agent 运行时**：产品层应用把「模型怎么调、数据存哪、工具怎么执行」配置一次，
 之后每来一个用户请求，恢复出一场对话、跑一轮、把事件流接给传输层。
 
 与「agent 库」的区别在三处，它们决定了后面所有设计：
@@ -24,12 +24,12 @@
 
 ### 1.1 定位：自带电池，而不只是一个循环
 
-**这是 v2 最重要的调整。** 起初的设想是「内核只管 agent 循环，其余全归产品」，
+**这是 v2 最重要的调整。** 起初的设想是「框架只管 agent 循环，其余全归产品」，
 但按一条判据重新盘点后，边界大幅左移。判据是：
 
-> **第三方做一个不是 Flops 的 agent，会不会也需要它？会，就该在内核。**
+> **第三方做一个不是 Flops 的 agent，会不会也需要它？会，就该在框架。**
 
-按此，下列能力属于内核（迁移前都散在产品侧，现已收进内核或经协议注入）：
+按此，下列能力属于框架（迁移前都散在产品层，现已收进框架或经协议注入）：
 
 | 能力 | 为什么普遍 |
 |---|---|
@@ -42,10 +42,10 @@
 | **安全审核** | **提供了本地执行就必须自带安全层** —— 否则等于交付一个远程代码执行原语却不管防护，第三方各自造轮子，造错了就是事故。它不是本地执行的装饰，是让本地执行**可交付**的组成部分 |
 | **记忆** | 「这个助手记得什么」是服务型 agent 与一次性问答的分水岭 |
 
-留在产品侧的是**具体策略**：哪些本地工具、危险命令的规则表与文案、记忆用什么
+留在产品层的是**具体策略**：哪些本地工具、危险命令的规则表与文案、记忆用什么
 prompt 蒸馏、界面联动帧长什么样、我们的工具包 / 子 agent 协议。
 
-一句话：**机制进内核，策略进产品**。我们踩过的坑第三方一个都躲不过，把学费变成
+一句话：**机制进框架，策略进产品**。我们踩过的坑第三方一个都躲不过，把学费变成
 包的价值，正是当初那份开源计划的目标。
 
 ---
@@ -99,9 +99,9 @@ return StreamingResponse(sse(run))
 **历史操作一律按消息 id 寻址，不按位置。** 位置寻址是错误之源：客户端算出的序号
 与服务端口径随时可能不一致（元消息计不计、前端 state 过期），一旦错位就静默删掉
 不该删的消息。按 id 则要么精确命中、要么明确报「找不到」，没有中间地带。
-（宿主 API 若仍按序号传参，翻译在产品层做 —— 协议不动，架构不将就。）
+（产品层 API 若仍按序号传参，翻译在产品层做 —— 协议不动，架构不将就。）
 
-**截断防误伤是内核安全属性，默认开**（`guard_user_message_loss`）。
+**截断防误伤是框架安全属性，默认开**（`guard_user_message_loss`）。
 截断不可逆，判据是「会不会丢掉用户自己写的消息」——
 丢助手回答正是重新生成的本意，不拦；丢用户产出则必须显式 `consent=True`，
 否则抛 `TruncationNeedsConsent`（异常带齐了问用户所需的信息）。
@@ -137,7 +137,7 @@ return StreamingResponse(sse(run))
 二者本就是同一条落位规则的两种情形。让状态说话而非让标志说话，可杜绝
 「标志与状态不一致」这类 bug（真踩过：续写内容被拼了两遍）。
 
-内核只解释 `content` 与 `by`；`attachments` / `refs` / `metadata` 原样带给产品侧。
+框架只解释 `content` 与 `by`；`attachments` / `refs` / `metadata` 原样带给产品层。
 
 ### 2.4 Run
 
@@ -196,22 +196,22 @@ model 一项数据。怎么把这些放进 LLM 请求是 Runner 的事：`Runner
 **记忆属于 Agent**，因为记忆的三个性质都指向 agent 身份而非某场对话：
 长期属于这个助手、在拼 prompt 时被读、回合结束后被更新。
 
-内核与产品的界：**「agent 有记忆、记忆参与 prompt 构建、回合后更新记忆」是机制，进内核；
+框架与产品的界：**「agent 有记忆、记忆参与 prompt 构建、回合后更新记忆」是机制，进框架；
 「记忆存哪个 key、用什么 prompt 蒸馏、多少天过期」是策略，产品实现。**
 
 ### 2.6 Event
 
 输出词汇表。分两类：
 
-- **内核事件**：文本/思考增量、工具调用装配、工具执行与结果、步与运行终止、挂起/取消/错误
-- **`ProductEvent`**：宿主自定义帧的直通通道，内核不解释其内容
+- **框架事件**：文本/思考增量、工具调用装配、工具执行与结果、步与运行终止、挂起/取消/错误
+- **`ProductEvent`**：产品层自定义帧的直通通道，框架不解释其内容
 
 SSE 序列化：注入槽 `runtime.wire`，默认**官方标准版** `WireCodec`（§3 表）；`runtime.sse_stream(run)` 一行接流。
 
 ### 2.7 人在回路：工具要问人
 
-有些工具跑到一半需要一个人来定夺（选择题、危险操作确认、授权）。内核的表达只有一个对象：
-工具 handler 返回 `InteractionRequest(kind, payload)` 而不是结果。内核据此：
+有些工具跑到一半需要一个人来定夺（选择题、危险操作确认、授权）。框架的表达只有一个对象：
+工具 handler 返回 `InteractionRequest(kind, payload)` 而不是结果。框架据此：
 
 1. 记挂起标记（`Runner.interaction_marker`，写进 `Session.suspended_field` 并手术落盘），
    裁掉同批未执行的 tool_calls（`Session.truncate_tool_calls_after`，改动的那条单独重写）；
@@ -223,10 +223,10 @@ SSE 序列化：注入槽 `runtime.wire`，默认**官方标准版** `WireCodec`
 结果**，追加 tool 消息（挂起调用若已不在历史里则补一条合成 assistant 调用）、清标记、落库、发
 `InteractionResolved`，然后模型看着结果接着跑；翻不出结果（回应缺失）则收束，不调模型。
 
-宿主的三个覆写点：`interaction_marker`（标记多记什么）、`on_interaction_requested`（推送、旁路
+产品层的三个覆写点：`interaction_marker`（标记多记什么）、`on_interaction_requested`（推送、旁路
 登记）、`resolve_interaction`（按 `kind` 把回应变成结果 —— 确认通过时可能要真的把那次调用执行掉）。
-内核自带 `tools/ask_user.register_ask_user_question`（kind=`ask_user_question`）作为第一种；
-宿主可传自己的工具文案。
+框架自带 `tools/ask_user.register_ask_user_question`（kind=`ask_user_question`）作为第一种；
+产品层可传自己的工具文案。
 
 ---
 
@@ -237,8 +237,8 @@ SSE 序列化：注入槽 `runtime.wire`，默认**官方标准版** `WireCodec`
 | `Runner` | 驱动一轮执行。产品继承它覆写步骤 | **能用**（不只是能跑，见下） |
 | `Database` | 会话持久化。冷热分层、加密、键布局皆为其内部事 | `InMemoryDatabase` |
 | `Coalescer` | 实时事件 → 日志段 | `PassthroughCoalescer`（恒等，游标即事件序号） |
-| `Inbox` | 回合外输入的投递队列：存哪、跨进程怎么可见是部署事实；**何时轮询、怎么落历史、怎么续跑是内核机制**（`run_step` 间隔点轮询 `pending_step_input` / `should_continue` 收束点轮询 `pending_input`） | `MemoryInbox`（进程内；`runtime.deliver(session_id, msg, when=…)` 开箱即用） |
-| `WireCodec`（`runtime.wire`） | 事件 → wire 字节。**默认即官方标准版**（与其它默认"最简可跑参考"定位不同——直接用于生产）；注入槽是"改一类帧 / 换整套协议"的正名位置。内核侧调用点：`runtime.sse_stream(run)` 标准端点体 | `WireCodec`（`WIRE_TYPES` 词汇表前后端共用；字符串直通与宿主自有 wire 共存） |
+| `Inbox` | 回合外输入的投递队列：存哪、跨进程怎么可见是部署事实；**何时轮询、怎么落历史、怎么续跑是框架机制**（`run_step` 间隔点轮询 `pending_step_input` / `should_continue` 收束点轮询 `pending_input`） | `MemoryInbox`（进程内；`runtime.deliver(session_id, msg, when=…)` 开箱即用） |
+| `WireCodec`（`runtime.wire`） | 事件 → wire 字节。**默认即官方标准版**（与其它默认"最简可跑参考"定位不同——直接用于生产）；注入槽是"改一类帧 / 换整套协议"的正名位置。框架调用点：`runtime.sse_stream(run)` 标准端点体 | `WireCodec`（`WIRE_TYPES` 词汇表前后端共用；字符串直通与产品层自有 wire 共存） |
 
 ### 3.0 形态：钩子仍在，但基类里就有能用的实现
 
@@ -296,9 +296,9 @@ runtime.runner = FlopsRunner        # 赋「类」，不是实例
 > 我们选继承是因为量级不同：它的定制点是个位数回调，我们是 33 个覆写点 + 97 项运行期状态。
 > 用配置回调表达这个量级，就会退化回「一堆无状态函数 + 一个共享字典」。
 
-### 3.2 Coalescer：机制进内核，策略进产品
+### 3.2 Coalescer：机制进框架，策略进产品
 
-- **机制进内核**：日志 + 实时 tap + 游标缝合 + 多订阅者。这套东西任何
+- **机制进框架**：日志 + 实时 tap + 游标缝合 + 多订阅者。这套东西任何
   「可重连的流式 agent」都需要，且难写对（锁、竞态、订阅者进出、flush 收尾）。
 - **策略进产品**：哪些帧能合、怎么合，是与前端渲染逻辑对死的契约。
 
@@ -308,14 +308,14 @@ runtime.runner = FlopsRunner        # 赋「类」，不是实例
 > 当前 `flops_agent/run/coalescer.py`（351 行）**满是产品知识** ——
 > 它认识 `tool_result_chunk` / `attachment_transfer` / `tool_call_delta` 这些我们自己的帧类型，
 > 甚至含有「attachment_transfer 不能合并，否则界面长时间无进度」这类产品判断。
-> 按本设计它应搬回产品侧，内核只留 seam。（**欠账**）
+> 按本设计它应搬回产品层，框架只留 seam。（**欠账**）
 
 ### 3.3 Database：协议粒度决定冷热分层能否实现
 
 冷热分层是**产品的靴子** —— 性能/成本权衡由产品的规模、预算、延迟要求驱动。
 第三方跑个小 agent，要的是单 SQLite 文件甚至内存，不该被迫接受 Redis+SQLite 双写。
 
-**但内核的协议粒度决定了产品能不能穿这只靴子。** 旧协议（`ConversationStore`）
+**但框架的协议粒度决定了产品能不能穿这只靴子。** 旧协议（`ConversationStore`）
 粒度是错的，证据：
 
 ```python
@@ -323,9 +323,9 @@ def save(self, user_id, conversation_id, conversation, *, unchanged_prefix_len=N
 ```
 
 `unchanged_prefix_len` 的注释写着「让实现走前缀截断快路径（跳过不变前缀的
-re-encrypt/ratchet/upsert）」—— 这是**产品的加密性能优化，漏进了号称中立的内核协议**。
+re-encrypt/ratchet/upsert）」—— 这是**产品的加密性能优化，漏进了号称中立的框架协议**。
 它之所以必须存在，是因为协议太粗：只有一个胖 `load()` 返回整个会话、
-一个胖 `save()` 写回整个会话，产品想只改尾巴，只能反过来教内核「我这次只动了后面」。
+一个胖 `save()` 写回整个会话，产品想只改尾巴，只能反过来教框架「我这次只动了后面」。
 
 同理，`load()` 返回整个合并态会话，意味着冷数据没法惰性加载 —— 一上来就全热了。
 
@@ -340,7 +340,7 @@ patch_meta(session_id, fields)           元数据局部更新
 ```
 
 **检验标准（已通过）：`unchanged_prefix_len` 能否从协议里消失** ——
-因为「追加」与「截断」本就是两个独立操作，不需要产品告诉内核「我只动了后面」。
+因为「追加」与「截断」本就是两个独立操作，不需要产品告诉框架「我只动了后面」。
 `Database` 落地后该参数已不复存在，粒度检验通过。
 
 ---
@@ -372,18 +372,18 @@ patch_meta(session_id, fields)           元数据局部更新
 
 ---
 
-## 5. 边界：内核拥有 vs 宿主注入
+## 5. 边界：框架拥有 vs 产品层注入
 
-**总原则**：服务型内核的本体就是运行监护——后台执行、优雅关停、打断、重启续跑、
-跨进程接流。**编排机制进内核，部署事实走协议注入**（与 Database 协议同构）。
+**总原则**：服务型框架的本体就是运行监护——后台执行、优雅关停、打断、重启续跑、
+跨进程接流。**编排机制进框架，部署事实走协议注入**（与 Database 协议同构）。
 
-### 内核拥有
+### 框架拥有
 
 - **执行与投递分离**：`Runtime.start()` 起后台任务驱动 Runner；`run.subscribe(
-  from_cursor)` 只读订阅，订阅者来去自如。产品的断线重连游标就是内核游标的字段名
+  from_cursor)` 只读订阅，订阅者来去自如。产品的断线重连游标就是框架游标的字段名
   直译；合并单点在 `Coalescer`（绝不能在它之外再合一次——游标会错位）。
 - **持久化**：`RunStore` 协议——Run 构造即 create_run、emit 落段、finish 落标；
-  latest 索引承载「run_id 为空的回放定位」。运行中的 run 问内核池，回放问 store +
+  latest 索引承载「run_id 为空的回放定位」。运行中的 run 问框架池，回放问 store +
   `from_redis` 只读重建（进程内 registry 无需产品自建）。
 - **打断**：入口唯一 `run.stop()`（幂等）。跨进程/跨重启意愿在 store
   （`request_stop`/`stop_requested`）；`Runtime.start` 自动起 stop watcher 把 store
@@ -391,7 +391,7 @@ patch_meta(session_id, fields)           元数据局部更新
   当场传播给**在途**外部执行（检查点只能停在边界，正在跑的长工具要有人当场喊停）。
 - **关停与恢复**：`Runtime.shutdown()`（interrupt 打断不终结、唤醒所有订阅者）；
   `Runtime.recover(resume, on_gave_up)`（枚举待恢复 run / 孤儿清理 / mark_resuming
-  断路器熔断毒丸 run / 后台调度宿主 resume 钩子）；**步内续派**：派发前落库 + 登记
+  断路器熔断毒丸 run / 后台调度产品层 resume 钩子）；**步内续派**：派发前落库 + 登记
   （`Runner.before_dispatch` / `record_dispatches` → `RunStore.record_dispatch`），续起首步
   `Runner.resume_dispatch_plan` 接着派不问模型、登记经 `ToolContext.resume_of` 交执行器。
 - **远端执行端的投递**（`flops_agent.executor`）：server ↔ 执行端的消息词汇
@@ -405,17 +405,17 @@ patch_meta(session_id, fields)           元数据局部更新
   `stop()` 后的硬取消经 `on_cancelled` + `Cancelled` 事件收尾。`on_run_end(status)` 在 `finish`
   之后调（取消路径也调，在上抛之前），只做本轮资源释放 —— 与 `finalize`（finish 之前，还能落库发帧）分工。
 - **工具包**：`ToolRegistry`（`Runtime.registry`）按路径分包登记工具与包元信息；一场会话开了哪些包是
-  `Session` 的正式字段（`opened_packages`，写权在内核：`Runtime.open_packages / close_packages`，
+  `Session` 的正式字段（`opened_packages`，写权在框架：`Runtime.open_packages / close_packages`，
   落盘走 `patch_meta`；截断历史后 `Session.opened_packages_from_history` 重放）；开关包两个导航工具
-  内核自带（`register_navigation_tools`），宿主只传文案。本步模型看到什么 = `Runner.visible_tools()`：
+  框架自带（`register_navigation_tools`），产品层只传文案。本步模型看到什么 = `Runner.visible_tools()`：
   根 + 有效已开包（含叠加包）的工具，按包 / 工具的 `requires` 与 `hidden_when` 标签对
-  `Runner.available_capabilities()` 过滤（标签语义宿主自定）。`Runtime(tools=[fn])` 是登记进根包的
+  `Runner.available_capabilities()` 过滤（标签语义产品层自定）。`Runtime(tools=[fn])` 是登记进根包的
   语法糖，默认执行器 `DefaultToolExecutor` 按注册表分发（同步 / 异步函数都行）。工具不归 `Agent`。
-  **分流归内核**：工具登记时标 `route`（`ROUTE_EXECUTOR` = 送远程执行端），dispatch 按标注经宿主注入的
-  `ToolRouter.dispatch_to_executor` 投递，没有 router 就明确报错；宿主不再维护「哪些名字归执行端」的名单。
-  内核自带 `/tools/on_executor` 分组包与 `/tools/on_executor/basic` 九个基础工具（`register_on_executor_package`：
+  **分流归框架**：工具登记时标 `route`（`ROUTE_EXECUTOR` = 送远程执行端），dispatch 按标注经产品层注入的
+  `ToolRouter.dispatch_to_executor` 投递，没有 router 就明确报错；产品层不再维护「哪些名字归执行端」的名单。
+  框架自带 `/tools/on_executor` 分组包与 `/tools/on_executor/basic` 九个基础工具（`register_on_executor_package`：
   跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等），名字与 schema 是 server 与执行端两个仓库的契约；
-  宿主往同一路径追加工具或挂兄弟子包，包文案宿主先登记则沿用。
+  产品层往同一路径追加工具或挂兄弟子包，包文案产品层先登记则沿用。
 - **身份与记忆**：`Agent`（人设 + 记忆）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
@@ -423,20 +423,20 @@ patch_meta(session_id, fields)           元数据局部更新
   `rewind_to_user_turn`），越界明确报错、丢用户产出须 `consent`；第一条用户发言
   自动命名标题（`derive_title` 可覆写）。
 - **回合外输入投递**：`Inbox` 协议 + 两个边界（收束点 / 循环间隔点）的轮询与
-  续跑归内核（`pending_input` / `pending_step_input`）；队列存储、消息加密、
-  多端可见性是部署事实，宿主实现协议注入（Flops：Redis 待发队列 = turn 级、
+  续跑归框架（`pending_input` / `pending_step_input`）；队列存储、消息加密、
+  多端可见性是部署事实，产品层实现协议注入（Flops：Redis 待发队列 = turn 级、
   穿插队列 = step 级，SSE 帧序由产品钩子保持）。
-- **会话活跃 run 标记**：`Session.active_run_field`（+started 伴生键，宿主可改名
-  对齐遗留 wire）由内核当**单一 owner** 维护 —— `Runtime.start` 写入、`Runner`
+- **会话活跃 run 标记**：`Session.active_run_field`（+started 伴生键，产品层可改名
+  对齐遗留 wire）由框架当**单一 owner** 维护 —— `Runtime.start` 写入、`Runner`
   终态守卫清除（现值是自己→清；指向别的活 run→不动；死指针→一并清），落盘走
-  `Database.patch_meta` 手术写（值 None=删字段）。动机是查询速度：宿主 hydrate /
+  `Database.patch_meta` 手术写（值 None=删字段）。动机是查询速度：产品层 hydrate /
   侧栏快照读会话即知「在跑吗」，零额外查询；进程内权威判定仍是 `runtime.runs`。
-  多写者维护此字段出过真事故（陈旧快照全量落库擦掉活指针），宿主应把它当只读。
+  多写者维护此字段出过真事故（陈旧快照全量落库擦掉活指针），产品层应把它当只读。
 
-### 宿主注入（部署事实）
+### 产品层注入（部署事实）
 
 - OS/进程层：uvicorn / reload / 信号接线；
-- 密钥监护：keystash flush/take（零知识密钥不进通用内核）、每请求 K_conv/K_agent
+- 密钥监护：keystash flush/take（零知识密钥不进通用框架）、每请求 K_conv/K_agent
   解包与 contextvar 透传；
 - 存储客户端供给：`Database` / `RunStore` / `ConversationStore` / `DispatchLedger` 的
   Redis/SQLite 实现（取消意愿按会话存、派发登记与终态暂存的 TTL 口径都是实现里的部署事实）；
@@ -463,5 +463,5 @@ patch_meta(session_id, fields)           元数据局部更新
 
 ## 6. 待办
 
-内核演进的全部待办（新增能力 / 产品→内核对齐 / 文档欠账 / 非缺口澄清）收在唯一
+框架演进的全部待办（新增能力 / 产品→框架对齐 / 文档欠账 / 非缺口澄清）收在唯一
 一份 [`TODO.md`](TODO.md)。此处不复列，以免两处失同步。

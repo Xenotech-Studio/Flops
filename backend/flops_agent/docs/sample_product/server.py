@@ -1,10 +1,10 @@
-"""宿主进程（server 层）—— 装配 Runtime、聊天/取消端点、启动恢复。
+"""产品层进程（server 层）—— 装配 Runtime、聊天/取消端点、启动恢复。
 
 这是三个**独立进程**之一。只依赖 pip 装的 ``flops_agent`` 包，不 import 另外两层
 （local_executor / frontend）—— 三层之间靠 HTTP/WS 通信，不靠 Python import。
 跑：``python server.py``。
 
-这一层的职责是**接线**：把内核的机制（执行、投递、持久化、打断、恢复）接上具体
+这一层的职责是**接线**：把框架的机制（执行、投递、持久化、打断、恢复）接上具体
 部署事实（用哪个库、密钥从哪来、HTTP 长什么样）。凡是这里出现了本该是机制的
 东西，都标了 ``GAP:``（汇总见 ../TODO.md）。
 
@@ -74,10 +74,10 @@ class SafetyInspector:
 # ══════════════════════════════════════════════════════════════════════════
 
 class ExecutorAdapter:
-    """内核 ToolExecutor 实现（server 进程）。
+    """框架 ToolExecutor 实现（server 进程）。
 
     **真实部署**：把工具调用经 WS 下发到 local_executor 进程，执行端每段 stdout
-    经 ``ctx.stream_sink`` 回喂内核（→ ToolResultDelta），run.stop 生效时经
+    经 ``ctx.stream_sink`` 回喂框架（→ ToolResultDelta），run.stop 生效时经
     ``Run.on_stop`` 通知本适配器 → WS 下发 cancel_tool。
 
     **本示例**：为让 server.py 单文件可跑，把执行内联在此（模拟输出 + 尊重
@@ -117,7 +117,7 @@ class SampleRunner(Runner):
 
 class ScriptedLLM:
     """脚本化流式 client —— **测试替身**：按剧本回放固定 chunk，离线确定性。
-    真实运行用内核自带的 SampleDeepseekClient（见 main），或自实现 LLMStreamClient。"""
+    真实运行用框架自带的 SampleDeepseekClient（见 main），或自实现 LLMStreamClient。"""
 
     def __init__(self, script: List[Dict[str, Any]]):
         self._script, self._i = script, 0
@@ -161,7 +161,7 @@ def _turn_to_chunks(turn: Dict[str, Any]) -> list:
 
 
 class NotebookMemory:
-    """agent 记忆。内核规定何时调用（recall 构建请求时 / remember 回合后），
+    """agent 记忆。框架规定何时调用（recall 构建请求时 / remember 回合后），
     存哪、怎么蒸馏由产品定。"""
 
     def __init__(self):
@@ -189,7 +189,7 @@ def build_runtime(llm: Any, agent: Optional[Agent] = None) -> Runtime:
         llm=llm,
         tools=TOOLS,
         database=InMemoryDatabase(),      # 真实产品：Redis cache-aside + SQLite
-        run_store=InMemoryRunStore(),     # 内核自带（同 InMemoryDatabase）；真实产品换 Redis
+        run_store=InMemoryRunStore(),     # 框架自带（同 InMemoryDatabase）；真实产品换 Redis
         executor=ExecutorAdapter(),       # 真实产品：WS 转发到 local_executor 进程
         runner=SampleRunner,
         model="sample-model",
@@ -200,11 +200,11 @@ def build_runtime(llm: Any, agent: Optional[Agent] = None) -> Runtime:
 async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
                               *, owner_id: str = "u1") -> AsyncIterator[str]:
     """聊天端点。**没有循环**：起一个 run 就订阅，执行在后台继续，订阅者断线不
-    影响那个 run —— 内核「执行与订阅分离」的直接结果。"""
+    影响那个 run —— 框架「执行与订阅分离」的直接结果。"""
     session = await runtime.load_session(session_id, owner_id=owner_id)
     # GAP-2（贡献分派）：真实产品这里有意图分派层（新消息/重答/继续/续跑…）。
-    # 最小示例只有新消息 → 一个 Query。会话实体操作已是内核词汇，但「HTTP 请求
-    # 翻成哪种意图」是产品协议，不该内核化 —— 见 ../TODO.md。
+    # 最小示例只有新消息 → 一个 Query。会话实体操作已是框架词汇，但「HTTP 请求
+    # 翻成哪种意图」是产品协议，不该框架化 —— 见 ../TODO.md。
     query = Query(content=text, by=Contributor.USER)
     run = runtime.start(session, query, context={"owner_id": owner_id})
     # 真实产品在这里先发 prelude 帧（v2_run/run_id），略。
@@ -213,9 +213,9 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
 
 
 async def handle_cancel(runtime: Runtime, session_id: str) -> Dict[str, Any]:
-    """取消端点：把「停这场对话」翻成内核 run.stop()。
+    """取消端点：把「停这场对话」翻成框架 run.stop()。
 
-    GAP-3（按会话取消）：内核只有 run.stop()（按 run 打断）；「这场对话当前的 run
+    GAP-3（按会话取消）：框架只有 run.stop()（按 run 打断）；「这场对话当前的 run
     是哪个」要产品自己 runs.find(session_id) 再 stop，跨进程时还要自己 session→run
     映射后写 store.request_stop。候选：Runtime.stop_session(session_id) 收掉这两步。
     """
@@ -227,7 +227,7 @@ async def handle_cancel(runtime: Runtime, session_id: str) -> Dict[str, Any]:
 
 
 async def on_startup(runtime: Runtime) -> int:
-    """进程启动：把上一进程被打断的 run 接着跑。编排全在内核 recover，产品只给
+    """进程启动：把上一进程被打断的 run 接着跑。编排全在框架 recover，产品只给
     两个部署钩子（怎么重起跑、熔断放弃时清什么）。"""
     async def _resume(meta):
         pass   # GAP-4：怎么重起跑（密钥来源/session 重建）是部署事实，见 ../TODO.md
@@ -247,7 +247,7 @@ async def _demo(title: str, llm, text, agent=None):
 
 
 async def main() -> None:
-    # 真实 LLM：给了 DEEPSEEK_API_KEY 就用内核自带的 SampleDeepseekClient 真连 DeepSeek
+    # 真实 LLM：给了 DEEPSEEK_API_KEY 就用框架自带的 SampleDeepseekClient 真连 DeepSeek
     key = os.environ.get("DEEPSEEK_API_KEY")
     if key:
         await _demo("真连 DeepSeek", SampleDeepseekClient(key), "用一句话说你是谁")

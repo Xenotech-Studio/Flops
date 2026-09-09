@@ -1,8 +1,8 @@
-"""根导航工具：打开 / 关闭工具包（内核自带）。
+"""根导航工具：打开 / 关闭工具包（框架自带）。
 
 工具按路径分包后，模型需要两个动作来改变"这场会话开了什么"：``open_tool_packages`` 与
 ``close_tool_packages``。它们只操作会话状态（``Runtime.open_packages`` / ``close_packages``，
-落盘由内核做），不含任何产品文案；宿主可传自己的工具定义（文案）替换默认。
+落盘由框架做），不含任何产品文案；产品层可传自己的工具定义（文案）替换默认。
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ CLOSE_TOOL_PACKAGES_DEF: Dict[str, Any] = {
 
 
 async def _session_and_runtime(ctx: ToolContext) -> Any:
-    """取本次调用的会话对象：run 内 ctx 直接带；run 外（宿主的测试路径）经 runtime 装载。"""
+    """取本次调用的会话对象：run 内 ctx 直接带；run 外（产品层的测试路径）经 runtime 装载。"""
     runtime = ctx.runtime
     if runtime is None:
         return None, {"success": False, "error": "open/close_tool_packages 需要 Runtime（ctx.runtime 为空）"}
@@ -81,7 +81,7 @@ def register_navigation_tools(
     open_def: Optional[Dict[str, Any]] = None,
     close_def: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """把开关包两个工具挂到根路径 ``/tools``。``open_def`` / ``close_def`` 传宿主自己的文案。"""
+    """把开关包两个工具挂到根路径 ``/tools``。``open_def`` / ``close_def`` 传产品层自己的文案。"""
     reg = registry if registry is not None else DEFAULT_REGISTRY
     reg.register_tool("/tools", "open_tool_packages", open_def or OPEN_TOOL_PACKAGES_DEF)
     reg.register_unified_handler("/tools", "open_tool_packages", _open)

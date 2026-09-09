@@ -1,7 +1,7 @@
-"""内核自带的执行端工具包 ``/tools/on_executor`` —— 工具跑在用户机器上的那一组基础能力。
+"""框架自带的执行端工具包 ``/tools/on_executor`` —— 工具跑在用户机器上的那一组基础能力。
 
 工具**名字与 schema 是契约**（server 拼请求、执行端按名分发，两端是两个仓库），所以这里
-只有定义：没有 handler，全部登记为 ``route=ROUTE_EXECUTOR``，dispatch 经宿主注入的
+只有定义：没有 handler，全部登记为 ``route=ROUTE_EXECUTOR``，dispatch 经产品层注入的
 ``ToolRouter`` 投递到执行端（协议见 ``flops_agent.executor``）。执行端要实现同名工具；
 最小示例见 ``docs/sample_product/local_executor.py``。
 
@@ -11,13 +11,13 @@
 * ``/tools/on_executor/basic``：本模块的九个工具 —— 跑命令（含后台模式）、列目录、全文检索、
   读 / 写 / 精确替换文件、后台任务的列 / 停 / 等。
 
-宿主往同一路径追加自己的工具（``register_tool("/tools/on_executor/basic", …, route=ROUTE_EXECUTOR)``）
-或挂兄弟子包（``/tools/on_executor/<自己的包>``）即可，不必改这里。包文案：宿主**先**用自己的
-文案登记了这两个包，本模块不覆盖；没登记的用内核默认文案。
+产品层往同一路径追加自己的工具（``register_tool("/tools/on_executor/basic", …, route=ROUTE_EXECUTOR)``）
+或挂兄弟子包（``/tools/on_executor/<自己的包>``）即可，不必改这里。包文案：产品层**先**用自己的
+文案登记了这两个包，本模块不覆盖；没登记的用框架默认文案。
 
 每个工具的 ``requires`` 是**执行端在报到（auth）时自报的能力标签**（``executor.files.read`` …），
-宿主把在线执行端的能力集并进 ``Runner.available_capabilities()`` 后，缺能力的工具自动不可见；
-包级 ``requires`` 默认 ``executor:online``，是宿主自定义的「有执行端在线」标签。
+产品层把在线执行端的能力集并进 ``Runner.available_capabilities()`` 后，缺能力的工具自动不可见；
+包级 ``requires`` 默认 ``executor:online``，是产品层自定义的「有执行端在线」标签。
 """
 from __future__ import annotations
 
@@ -294,9 +294,9 @@ def register_on_executor_package(
 ) -> List[str]:
     """登记分组包、basic 包与九个工具（全部 ``route=ROUTE_EXECUTOR`` + 执行端能力标签）。
 
-    ``group`` / ``basic``：包文案 ``{"name", "description", "system_prompt"}``。None 时：宿主已登记过该
-    路径就沿用宿主的文案，否则用内核默认文案。``package_requires``：两个包共同的包级能力要求
-    （宿主的「有执行端在线」标签），传空序列则不设。返回登记的工具名。
+    ``group`` / ``basic``：包文案 ``{"name", "description", "system_prompt"}``。None 时：产品层已登记过该
+    路径就沿用产品层的文案，否则用框架默认文案。``package_requires``：两个包共同的包级能力要求
+    （产品层的「有执行端在线」标签），传空序列则不设。返回登记的工具名。
     """
     reg = registry if registry is not None else DEFAULT_REGISTRY
     _ensure_package(reg, PACKAGE_PATH, group, DEFAULT_GROUP_NAME, DEFAULT_GROUP_DESCRIPTION, DEFAULT_GROUP_PROMPT)
@@ -329,7 +329,7 @@ def _ensure_package(
         )
         return
     if path in reg.packages:
-        return   # 宿主先登记了自己的文案：沿用
+        return   # 产品层先登记了自己的文案：沿用
     reg.register_package(path, name=default_name, description=default_description, system_prompt=default_prompt)
 
 

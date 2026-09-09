@@ -3,8 +3,8 @@
 `uvicorn --reload` 触发进程重启时，正在进行的 chat_v2 对话不被打断：agent 循环在新进程续跑、SSE 流自动重连、
 UI 显示「服务器热更新中」短 banner 后无缝恢复。
 
-服务端续跑的编排在内核：`Runtime.shutdown()`（SIGTERM 时打断不终结）与 `Runtime.recover()`（启动时枚举被打断的
-run、断路器、后台调度），宿主钩子的写法见 [flops_agent/docs/RECOVERY.md](../backend/flops_agent/docs/RECOVERY.md)；
+服务端续跑的编排在框架：`Runtime.shutdown()`（SIGTERM 时打断不终结）与 `Runtime.recover()`（启动时枚举被打断的
+run、断路器、后台调度），产品层钩子的写法见 [flops_agent/docs/RECOVERY.md](../backend/flops_agent/docs/RECOVERY.md)；
 run 在 Flops 里怎么起、怎么订阅见 [CHAT-REQUEST-WALKTHROUGH.md](./CHAT-REQUEST-WALKTHROUGH.md) 第二到第四站。本文只讲
 别处没有的三件事：**SSE 协议上的两帧**、**FlopsWeb 的重连**、**执行端长工具不被切**。
 
@@ -73,7 +73,7 @@ run 只打 `interrupted` 标等 recovery，续跑后就像没发生过。
 
 reload 命中「已派发 tool_calls、结果未收齐」时，不能让新进程重新调 LLM 再发一遍工具（重复执行）。三段协议：
 
-### A. Server ACK + 去重（内核 `ExecutorLink`，server.py `ws_executor` 只做 WS 接线）
+### A. Server ACK + 去重（框架 `ExecutorLink`，server.py `ws_executor` 只做 WS 接线）
 
 ```
 Executor → Server   result {task_id, result} / failed {task_id, error}
@@ -94,14 +94,14 @@ SQLite `~/.flops-desktop/executor_outbox.db`，单表 `outbox(task_id PK, payloa
 留着；收到 `tool_result_ack` 即 `outbox.ack`；每次重连 `auth_ok` 后先按 `created_at` 回放全部 pending，再接新
 `run_tool`；`prune_old(24h)` 清死信。结果因此永远不丢。
 
-### C. 服务端步内续派（内核 `Runner` 派发登记 + `ExecutorLink.dispatch(resume=True)`）
+### C. 服务端步内续派（框架 `Runner` 派发登记 + `ExecutorLink.dispatch(resume=True)`）
 
-内核派发前先 `before_dispatch`（落库带 `assistant.tool_calls` 的那一轮；Flops 覆写为自己的胖保存）再
+框架派发前先 `before_dispatch`（落库带 `assistant.tool_calls` 的那一轮；Flops 覆写为自己的胖保存）再
 `record_dispatches`：经 `RunStore.record_dispatch` 登记 `tool_call_id → {tool_name, dispatched_at}`；执行端路由拿到
 `task_id` / `device_id` 后经 `ToolContext.record_dispatch` 合并进同一条记录；step 末 `settle_dispatches` 清掉。
 Flops 的 `ChatV2RunStore` 把登记落在 `pending_tool_calls:{run_id}` Redis hash（TTL 30min）。
 
-续起 run 的 step 0：内核 `Runner.resume_dispatch_plan` 看尾条是 `assistant.tool_calls` 且登记还在 →
+续起 run 的 step 0：框架 `Runner.resume_dispatch_plan` 看尾条是 `assistant.tool_calls` 且登记还在 →
 `StepPlan.dispatch(旧 tool_calls)` 跳过 LLM，并把每条登记挂到 `ToolContext.resume_of` 交给执行器。
 `_execute_via_executor` 看到 `resume_of` 就跳过在线 / 能力检查（reload 后执行端还在重连，在线表是空的），拿记录里的
 旧 `task_id + device_id` 调 `_send_run_tool_and_wait_stream(resume=True)` → `ExecutorLink.dispatch(resume=True)`：先取

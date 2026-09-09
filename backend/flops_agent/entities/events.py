@@ -1,24 +1,24 @@
-"""Kernel agent-loop event vocabulary.
+"""Framework agent-loop event vocabulary.
 
 Structured events emitted by the agent loop, one per meaningful thing that
 happens inside a step: text/reasoning deltas, tool-call streaming, tool
-dispatch + results, and step/loop lifecycle.  These are the kernel → product
+dispatch + results, and step/loop lifecycle.  These are the framework → product
 contract that replaces the raw ``f"data: {json.dumps(...)}\\n\\n"`` SSE strings
 that used to be yielded inline from ``chat_stream``.
 
-The kernel knows nothing about SSE.  The product owns the wire mapping
+The framework knows nothing about SSE.  The product owns the wire mapping
 (``server.py``'s ``to_sse``), so the same events can drive SSE today and a
 different transport (WebSocket, a plain callback, a test harness) later.
 
 Design notes:
 - ``ProductEvent`` is the escape hatch.  Product-specific frames that have no
-  generic meaning to the kernel (title suggestion, timing telemetry, safety
+  generic meaning to the framework (title suggestion, timing telemetry, safety
   review, usage, layout hints, …) ride through as an opaque payload so the
-  product can interleave them in-order with kernel events.
+  product can interleave them in-order with framework events.
 - These are plain data.  No behavior, no I/O, no serialization here.
 
 Extracted from server.py chat_v2 generate_response() — step 1 of the
-AgentLoop kernel extraction (pure transport reformat, no behavior change).
+AgentLoop framework extraction (pure transport reformat, no behavior change).
 """
 from __future__ import annotations
 
@@ -189,7 +189,7 @@ class LLMStreamRetrying:
 
     ``attempt`` 是刚失败的尝试序号（1 起）；``partial_len`` 是失败前已产出并
     投递下游（SSE / TTS）的正文长度。语义是**丢弃重发**而非断点续写 —— 客户端
-    与宿主收到本事件后应把半截状态复位，重发的流从零重新产出本步内容。
+    与产品层收到本事件后应把半截状态复位，重发的流从零重新产出本步内容。
     """
 
     attempt: int
@@ -219,7 +219,7 @@ class HistoryChanged:
 
 @dataclass
 class ProductEvent:
-    """A product-specific frame with no generic kernel meaning.
+    """A product-specific frame with no generic framework meaning.
 
     ``payload`` is the exact object to emit (already includes its own ``type``
     field where applicable); ``kind`` is an informational tag for filtering.
@@ -231,7 +231,7 @@ class ProductEvent:
     ensure_ascii: bool = True
 
 
-# All kernel event types (excludes the ProductEvent escape hatch).
+# All framework event types (excludes the ProductEvent escape hatch).
 AgentEvent = (
     TextDelta
     | ReasoningDelta

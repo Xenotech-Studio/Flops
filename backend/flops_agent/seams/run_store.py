@@ -1,18 +1,18 @@
 """RunStore —— Run 日志与终态的持久化协议。
 
-服务式内核的运行监护（后台执行、优雅关停、重启续跑、跨进程接流）需要 run 的
-事件日志与状态**跨进程存活**；用哪种存储（Redis / SQLite / 内存）是宿主的事，
-内核只认这组操作 —— 与 ``Database`` 协议同构的边界：**编排机制在内核，部署
+服务式框架的运行监护（后台执行、优雅关停、重启续跑、跨进程接流）需要 run 的
+事件日志与状态**跨进程存活**；用哪种存储（Redis / SQLite / 内存）是产品层的事，
+框架只认这组操作 —— 与 ``Database`` 协议同构的边界：**编排机制在框架，部署
 事实走协议注入**。
 
 接线：``Runtime(run_store=...)``（或启动时赋 ``runtime.run_store``）。接上后：
 
-- ``Run`` 构造即 ``create_run``（宿主可据此建 meta：状态 running、起始时间）；
-- 每段合并产物随 ``emit`` 落 ``append_chunks``（**合并后**的日志段 —— 与内核
+- ``Run`` 构造即 ``create_run``（产品层可据此建 meta：状态 running、起始时间）；
+- 每段合并产物随 ``emit`` 落 ``append_chunks``（**合并后**的日志段 —— 与框架
   log / 重连游标同一口径，见 execution.Delivery 的警告）；
 - ``finish`` 落 ``mark_finished`` / ``mark_interrupted``（后者对应关停打断，
   见 ``Runtime.shutdown``）；
-- 重启后旧 run_id 重连：宿主经 ``get_meta`` + ``buffer_range`` 重建只读 run 回放。
+- 重启后旧 run_id 重连：产品层经 ``get_meta`` + ``buffer_range`` 重建只读 run 回放。
 
 所有方法同步（现有后端是快 Redis 调用）；实现内部失败应自行兜底（记日志、
 不上抛）—— 持久化是尽力而为的副轨，绝不该炸断正在跑的 run。
@@ -57,7 +57,7 @@ class RunStore(Protocol):
         ...
 
     def mark_interrupted(self, run_id: str) -> None:
-        """被关停/重载打断（非用户取消）：宿主的恢复流程据此找回续跑。"""
+        """被关停/重载打断（非用户取消）：产品层的恢复流程据此找回续跑。"""
         ...
 
     def request_stop(self, run_id: str) -> None:
@@ -80,7 +80,7 @@ class RunStore(Protocol):
     def mark_resuming(self, run_id: str) -> int:
         """（可选）恢复前的状态过渡 + 断路器：返回新的 resume 计数，
         **返回 0 = 熔断**（毒丸 run 反复崩起；实现应自行 finalize 并让订阅者
-        体面收场），Runtime.recover 据此放弃并触发宿主的 on_gave_up。"""
+        体面收场），Runtime.recover 据此放弃并触发产品层的 on_gave_up。"""
         ...
 
     def delete_run(self, run_id: str) -> None:
@@ -107,7 +107,7 @@ class RunStore(Protocol):
     #
     # 进程若死在工具执行期间，重启后续起的 run 看到尾条 assistant.tool_calls + 这里
     # 有登记，就知道该**接着派**而不是再问一次模型（Runner.resume_dispatch_plan）。
-    # 记录以 LLM 生成的 tool_call_id 为键；值是字段字典 —— 内核写 tool_name /
+    # 记录以 LLM 生成的 tool_call_id 为键；值是字段字典 —— 框架写 tool_name /
     # dispatched_at，执行器可追加远端任务号等派发事实（ToolContext.record_dispatch），
     # 续派时经 ctx.resume_of 原样取回。三个方法都未实现的 store 完全合法：续派退化为
     # 「重启后这一步重新问模型」。
@@ -127,7 +127,7 @@ class RunStore(Protocol):
 
 @dataclass
 class RunMeta:
-    """``InMemoryRunStore.get_meta`` 的返回形态（宿主实现可自定义字段）。"""
+    """``InMemoryRunStore.get_meta`` 的返回形态（产品层实现可自定义字段）。"""
 
     run_id: str
     owner_id: str

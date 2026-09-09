@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""覆写标注校验 / 修正：继承 flops_agent 内核类的产品类，覆写基类方法必须标 ``@override``；
-标了 ``@override`` 的方法基类里必须真有（内核改名 / 删方法时子类当场报，不再悄悄变死代码）。
+"""覆写标注校验 / 修正：继承 flops_agent 框架类的产品类，覆写基类方法必须标 ``@override``；
+标了 ``@override`` 的方法基类里必须真有（框架改名 / 删方法时子类当场报，不再悄悄变死代码）。
 
 - ``@override`` 来自 ``typing_extensions``（Python 3.12 起在 ``typing``，PEP 698）。
 - 只看**继承**（``class X(Runner)``）；Protocol 实现（``class FlopsMemory:``）不是覆写，不标。
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT))
 
-# 内核里"设计上给人继承"的具体类：名字 → 导入路径
+# 框架里"设计上给人继承"的具体类：名字 → 导入路径
 KERNEL_CLASSES = {
     "Runner": "flops_agent.engine.runner",
     "Runtime": "flops_agent.engine.runtime",
@@ -93,8 +93,8 @@ def main() -> int:
             for b in kernel_bases:
                 try:
                     base_members |= set(dir(_kernel_cls(b)))
-                except Exception as exc:  # 内核导入失败：整体报错，别静默
-                    failures.append(f"{path.relative_to(ROOT)}:{cls.lineno} → 导入内核类 {b} 失败: {exc}")
+                except Exception as exc:  # 框架导入失败：整体报错，别静默
+                    failures.append(f"{path.relative_to(ROOT)}:{cls.lineno} → 导入框架类 {b} 失败: {exc}")
                     continue
             for fn in cls.body:
                 if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -103,7 +103,7 @@ def main() -> int:
                 where = f"{path.relative_to(ROOT)}:{fn.lineno}"
                 marked, in_base = _has_override(fn), fn.name in base_members
                 if marked and not in_base:
-                    failures.append(f"{where} → {cls.name}.{fn.name} 标了 @override 但基类 {'/'.join(kernel_bases)} 没有这个方法（内核改名或删了？）")
+                    failures.append(f"{where} → {cls.name}.{fn.name} 标了 @override 但基类 {'/'.join(kernel_bases)} 没有这个方法（框架改名或删了？）")
                 elif in_base and not marked:
                     if args.fix:
                         first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])

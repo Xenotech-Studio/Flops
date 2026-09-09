@@ -56,7 +56,7 @@ def emitted():
 
 def _ctx(**fields):
     """配置当前裸 runner 的一轮步态（身份 + 干净消息列表 + 传入字段），返回该 runner。
-    钩子已是内核直接覆写（读 self），测试在同一 runner 实例上断言。
+    钩子已是框架直接覆写（读 self），测试在同一 runner 实例上断言。
 
     ``conversation=X`` 测试词汇保留：conversation 别名已消灭（§5 第 4 步），
     实体是 ``session.meta`` —— 这里翻译成会话桩的 meta。"""
@@ -85,15 +85,15 @@ from agent.conversation_system.flops_runner import FlopsRunner  # noqa: E402
 
 
 def _mk_runner():
-    """裸 FlopsRunner（绕过 __init__）：被测的内核钩子覆写只读 self，不触
+    """裸 FlopsRunner（绕过 __init__）：被测的框架钩子覆写只读 self，不触
     runtime/session/run。"""
     global _CUR_RUNNER
     r = FlopsRunner.__new__(FlopsRunner)
     r.scratch = {}
     r.request_id = "r1"
-    r.reply_rescue = None            # 内核 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
+    r.reply_rescue = None            # 框架 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
     r.reply_rescue_attempts = 0
-    r.resuming = {}                  # 内核续派态（同上）
+    r.resuming = {}                  # 框架续派态（同上）
     r.runtime = _types_cap.SimpleNamespace(run_store=None, agent=None)   # 各测试按需覆盖
     r.run = _types_cap.SimpleNamespace(id="run_test")
     r._init_chat_state()
@@ -111,7 +111,7 @@ def _mk_runner():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_finalize_remembers_on_done_with_final_state():
-    """内核 drive() 调 finalize(status)：正常收束（DONE + on_loop_end 已落 final_*）
+    """框架 drive() 调 finalize(status)：正常收束（DONE + on_loop_end 已落 final_*）
     → Agent.schedule_remember(session)；挂起/取消/半截轮不蒸馏。"""
     from flops_agent.engine.execution import RunStatus as _RS
 
@@ -278,7 +278,7 @@ def test_on_turn_end_drain_continues_and_emits():
 
 
 def test_on_turn_end_injection_continues():
-    """收束点消费**穿插队列**（内核 pending_input 钩子）：原样 append + 续跑，
+    """收束点消费**穿插队列**（框架 pending_input 钩子）：原样 append + 续跑，
     绝不补造 assistant 轮（zombie bug 回归守卫）。
 
     这是「穿插消息在 agent 结束后丢失、下一轮才冒出来」的回归守卫：穿插原本只有
@@ -466,7 +466,7 @@ def test_before_step_subagent_continue_bridge():
 
 
 def test_before_step_reload_resume_via_kernel_dispatch_records():
-    """重启续派：内核判定（尾条 assistant.tool_calls + RunStore 派发登记）→ 产品只认领尾条、标记本步不调 LLM。"""
+    """重启续派：框架判定（尾条 assistant.tool_calls + RunStore 派发登记）→ 产品只认领尾条、标记本步不调 LLM。"""
     import types as _t2
     from flops_agent import InMemoryRunStore
     store = InMemoryRunStore()

@@ -29,7 +29,7 @@ log          合并后的段（由 Coalescer 决定）      重连 / 新接入�
    **每一次投递的返回值**里，让人想忘也忘不掉。
 
 （模块名为 ``execution`` 而非 ``run``：``flops_agent.run`` 现被一个遗留的
-ChatV2 专用包占着 —— 那是产品代码住在内核里，待搬回产品侧后此模块可改名。
+ChatV2 专用包占着 —— 那是产品代码住在框架里，待搬回产品层后此模块可改名。
 对外只暴露类名，模块路径使用者不会打到。）
 """
 from __future__ import annotations
@@ -107,10 +107,10 @@ def _as_log_write(part: Any) -> LogWrite:
 
 @runtime_checkable
 class Coalescer(Protocol):
-    """实时事件 → 日志段。**机制在内核，策略由宿主定。**
+    """实时事件 → 日志段。**机制在框架，策略由产品层定。**
 
     哪些事件能合、怎么合，是与前端渲染逻辑对死的契约，属于产品知识；
-    内核只负责「边写边合、结束时收尾」这套机制。默认实现是恒等
+    框架只负责「边写边合、结束时收尾」这套机制。默认实现是恒等
     （log 与实时同粒度，游标就等于事件序号），第三方无需了解此概念。
 
     ``feed`` / ``flush`` 吐出的元素既可以是裸事件（追加），也可以是
@@ -170,7 +170,7 @@ class Run:
         self.created_at = time.time()
         self.finished_at: Optional[float] = None
         #: 被关停/重载打断（非用户取消）。``Runtime.shutdown`` 置位；``finish`` 据此
-        #: 在 store 落 interrupted 而非 done，宿主的恢复流程据此找回续跑。
+        #: 在 store 落 interrupted 而非 done，产品层的恢复流程据此找回续跑。
         self.interrupted = False
         #: 开着的「滚动快照」槽位在 log 中的绝对下标；None = 没有开着的槽。
         #: 见 :class:`LogWrite`。
@@ -356,8 +356,8 @@ class Run:
     ) -> None:
         """收尾：冲出合并器残留、置终态、唤醒所有订阅者。幂等。
         ``error_message`` 是给用户看的文案（``Runner.describe_error`` 产出）；没给就用异常原文。
-        ``emit_error=False``：调用方已经经 ``Runner.emit``（宿主的序列化边界）发过 Error 事件，
-        这里只落终态不再发 —— ``Runner.drive`` 走的就是这条；直接调 finish 的宿主用默认值。
+        ``emit_error=False``：调用方已经经 ``Runner.emit``（产品层的序列化边界）发过 Error 事件，
+        这里只落终态不再发 —— ``Runner.drive`` 走的就是这条；直接调 finish 的产品层用默认值。
 
         失败时**先发一个 Error 事件再发哨兵**。不发的话订阅者只看到流正常结束 ——
         它无从区分「跑完了」和「炸了」，用户看到的是一段没有下文的回复，没有任何
@@ -391,7 +391,7 @@ class Run:
                     self._store.mark_finished(self.id, status=str(status.value))
             except Exception:
                 logger.exception("run store mark_finished/interrupted failed run=%s", self.id)
-        # 哨兵前投递 seam：宿主可给在线订阅者补终帧（如"最终重连游标"——flush 残段
+        # 哨兵前投递 seam：产品层可给在线订阅者补终帧（如"最终重连游标"——flush 残段
         # 订阅者已实时看过，只差新游标；这类帧**不进 log**，进了会让重连者收到陈旧游标）。
         for extra in self._pre_sentinel_deliveries(flush_parts, buf_len):
             for q in targets:
@@ -413,7 +413,7 @@ class Run:
     async def interrupt_for_shutdown(self) -> None:
         """关停打断：置 interrupted、store 落标、唤醒全部订阅者 —— **不置终态**。
 
-        与 :meth:`finish` 的分别：关停时驱动任务尚在（随后被宿主/事件循环取消），
+        与 :meth:`finish` 的分别：关停时驱动任务尚在（随后被产品层/事件循环取消），
         run 不该被标成 done —— 恢复流程要靠 store 里的 interrupted 找回它续跑。
         订阅者收哨兵立即关流（前端据此走重连），与历史产品清扫钩子语义一致。
         """
@@ -485,7 +485,7 @@ class Run:
         """注册打断监听器（同步或 async 可调用）。首次 ``stop()`` 生效时逐个调用。
 
         用途：把「这一轮停了」传播给**在途的**外部执行 —— 检查点轮询只能在边界
-        停下，正在跑的长工具（如宿主执行端上的子进程）需要有人当场去喊停。
+        停下，正在跑的长工具（如产品层执行端上的子进程）需要有人当场去喊停。
         监听器异常只记日志，不影响打断本身。已停后再注册立即触发。"""
         if self._stop_requested:
             self._fire_stop_listener(fn)

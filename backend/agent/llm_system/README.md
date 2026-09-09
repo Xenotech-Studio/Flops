@@ -6,4 +6,4 @@
 运行时参数与视觉能力表（`model_runtime_params.py` `vision_caps.py`）、思考档位（`thinking_config.py`）、DashScope 缓存、
 请求日志、代理配置（`proxy_config.py`）、CoWriter / Cocoder 布局投影。
 
-依赖：内核、infra、agent.conversation_system（布局投影写会话 meta）。端点（`api.py`）：`/api/models/*`。
+依赖：框架、infra、agent.conversation_system（布局投影写会话 meta）。端点（`api.py`）：`/api/models/*`。

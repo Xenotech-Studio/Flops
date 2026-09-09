@@ -126,9 +126,9 @@ class Runner:
         self.revision = 0
         """历史修订号，每次落库自增（随 HistoryChanged 发给客户端）。"""
         self.keys: Optional[Mapping[str, Any]] = None
-        """本轮的解密密钥（零知识加密下由请求带入，内核只透传）。"""
+        """本轮的解密密钥（零知识加密下由请求带入，框架只透传）。"""
         self.context: Any = None
-        """宿主的本轮上下文（``Runtime.start(context=…)`` 透传，内核不解释）。"""
+        """产品层的本轮上下文（``Runtime.start(context=…)`` 透传，框架不解释）。"""
 
     # ── 便捷访问 ─────────────────────────────────────────────────────────────
 
@@ -146,7 +146,7 @@ class Runner:
     async def drive(self) -> RunStatus:
         """跑完这一轮。由 ``Runtime`` 在后台任务里调用，异常不外泄。
 
-        任务被**取消**（宿主 ``run.task.cancel()`` / 关停）时不吞：收尾后原样上抛，否则
+        任务被**取消**（产品层 ``run.task.cancel()`` / 关停）时不吞：收尾后原样上抛，否则
         关停会挂住。但终态与订阅者唤醒不能因此丢掉 —— 不 ``finish`` 的话订阅者永远等不到
         哨兵。会话标记（活跃 / 挂起）在取消路径**不清**：关停中断的 run 由 recovery 续跑，
         重载窗口内标记必须还在；用户主动停止走的是 ``stop_requested``（loop 内），照常清。
@@ -163,7 +163,7 @@ class Runner:
             cancelled = True
             status = RunStatus.STOPPED
             if self.run.stop_requested:
-                # 显式停止 + 硬取消（宿主 stop() 后 task.cancel()，不等这一步跑完）：
+                # 显式停止 + 硬取消（产品层 stop() 后 task.cancel()，不等这一步跑完）：
                 # 与 loop 内的 stop_requested 路径同样收尾 —— 打断快照 + Cancelled 事件。
                 # 关停引起的取消（未 stop_requested）不发：那不是"用户停了"，是"进程要走了"。
                 try:
@@ -179,7 +179,7 @@ class Runner:
             except Exception:
                 logger.exception("describe_error failed run=%s", self.run.id)
                 error_message = str(e) or type(e).__name__
-            # Error 事件经 Runner.emit 发（宿主的序列化边界在那里），finish 不再重复发。
+            # Error 事件经 Runner.emit 发（产品层的序列化边界在那里），finish 不再重复发。
             # 顺序与"发帧 → finalize → finish"的历史一致：finalize 里收尾时错误已告知订阅者。
             try:
                 await self.emit(_ev.Error(message=error_message, exc=e))
@@ -317,7 +317,7 @@ class Runner:
         未配置策略（``None``）= 维持旧行为，失败即上抛。``CancelledError``
         原样上抛，绝不重试。
 
-        **单次尝试的流消费另开 :meth:`consume_stream` 一层**：宿主要改的历来只是
+        **单次尝试的流消费另开 :meth:`consume_stream` 一层**：产品层要改的历来只是
         「一个 chunk 怎么消费」（取消探测时机、事件改写），退避重发的编排则该只有
         一份 —— 覆写整个 stream_llm 会把重试悄悄整个吃掉。
         """
@@ -368,10 +368,10 @@ class Runner:
         """一次尝试：发出 request、消费整条流、chunk 喂给 ``acc``。
 
         返回 ``False`` = 中途被打断（stream_llm 据此直接收工，不重试）。异常照常
-        上抛给 stream_llm 的重试编排判定。宿主覆写此处调整消费细节（取消探测时机、
-        事件改写），重试循环仍归内核。
+        上抛给 stream_llm 的重试编排判定。产品层覆写此处调整消费细节（取消探测时机、
+        事件改写），重试循环仍归框架。
         """
-        stream = await self.runtime.llm.acompletion(**request)  # pyright: ignore[reportOptionalMemberAccess] —— 未配置 llm 时的空指针属于宿主配置错误，交由调用方感知
+        stream = await self.runtime.llm.acompletion(**request)  # pyright: ignore[reportOptionalMemberAccess] —— 未配置 llm 时的空指针属于产品层配置错误，交由调用方感知
         async for chunk in stream:
             await self.on_chunk(chunk)
             if self.run.stop_requested:        # 先消费再探测：末 chunk 上的 usage / finish_reason 不丢
@@ -387,9 +387,9 @@ class Runner:
     ) -> None:
         """流中途失败即将整步重发（默认无操作）。
 
-        宿主在此复位半截下游状态：已累积的正文、TTS 喂流、本步 usage /
+        产品层在此复位半截下游状态：已累积的正文、TTS 喂流、本步 usage /
         finish_reason —— 重发的流会从零重新产出本步内容。客户端侧的复位由
-        ``LLMStreamRetrying`` 事件经 wire 层送达（宿主在 to_sse 映射该事件）。
+        ``LLMStreamRetrying`` 事件经 wire 层送达（产品层在 to_sse 映射该事件）。
         """
 
     async def handle_tool_call(self, index: int, call: Any) -> bool:
@@ -411,7 +411,7 @@ class Runner:
             await self.on_tool_executing(call, index)
             result = await self._execute_streaming(call, index)
 
-            # 工具可能并未给出终态，而是「要一个人来定夺」；宿主可在 on_interaction_request 里
+            # 工具可能并未给出终态，而是「要一个人来定夺」；产品层可在 on_interaction_request 里
             # 把它换成普通结果（如改为原地等待），换了就不挂起。
             if isinstance(result, InteractionRequest):
                 result = await self.on_interaction_request(call, index, result)
@@ -469,7 +469,7 @@ class Runner:
 
     async def on_interaction_request(self, call: Any, index: int, req: InteractionRequest) -> Any:
         """工具要问人，挂起之前。覆写点：原样返回就挂起；返回别的东西就当作这次调用的结果继续
-        （如宿主决定这类提问不挂起而是原地等）。"""
+        （如产品层决定这类提问不挂起而是原地等）。"""
         return req
 
     async def _await_interaction(self, interaction: Interaction, result: Any) -> Any:
@@ -553,7 +553,7 @@ class Runner:
     async def before_dispatch(self) -> None:
         """派发前落库（默认 :meth:`persist`）。带 tool_calls 的 assistant 轮必须先于工具执行
         进存储 —— 否则进程死在工具期间，重启后历史里没有这一步，续派无从谈起。
-        续派步本身不重复落（那条尾条就是从存储里读出来的）。宿主的落库另有一套时在此覆写。"""
+        续派步本身不重复落（那条尾条就是从存储里读出来的）。产品层的落库另有一套时在此覆写。"""
         if self.resuming:
             return
         await self.persist()
@@ -577,7 +577,7 @@ class Runner:
 
     def settle_dispatches(self) -> None:
         """本步工具全部收齐：清派发登记、退出续派态。:meth:`on_step_end` 默认调；覆写了
-        on_step_end 又不调 super 的宿主要自己调，否则下次重启会把收齐的那批再派一遍。"""
+        on_step_end 又不调 super 的产品层要自己调，否则下次重启会把收齐的那批再派一遍。"""
         had_calls = bool(self.tool_calls)
         self.resuming = {}
         if not had_calls:
@@ -609,7 +609,7 @@ class Runner:
 
     async def suspend_for(self, call: Any, index: int, req: InteractionRequest) -> bool:
         """工具要问人：记标记、截尾、发「请回应」与 Suspended，本轮挂起（返回 False 供
-        :meth:`handle_tool_call` 直接 return；覆写了 handle_tool_call 的宿主在同一位置调它）。"""
+        :meth:`handle_tool_call` 直接 return；覆写了 handle_tool_call 的产品层在同一位置调它）。"""
         tcid = str(getattr(call, "id", "") or "")
         marker = self.interaction_marker(call, index, req)
         self.suspend_marker = marker
@@ -626,7 +626,7 @@ class Runner:
         return False
 
     def interaction_marker(self, call: Any, index: int, req: InteractionRequest) -> Dict[str, Any]:
-        """挂起标记的内容（会话 meta 里的待答交互）。覆写点：宿主可多记几个字段。"""
+        """挂起标记的内容（会话 meta 里的待答交互）。覆写点：产品层可多记几个字段。"""
         return {
             "kind": req.kind,
             "tool_call_id": str(getattr(call, "id", "") or ""),
@@ -646,7 +646,7 @@ class Runner:
 
         ``pending`` 是会话上的待答交互（``interaction_marker`` 记的），``query`` 是这轮的
         ``Contributor.ANSWER`` 贡献。返回 None 表示"还没法定"（回应缺失）→ 本轮不调模型直接收束。
-        默认：把 ``query.content`` 原样当 answers。宿主按 ``pending["kind"]`` 分派：问答 / 确认 /
+        默认：把 ``query.content`` 原样当 answers。产品层按 ``pending["kind"]`` 分派：问答 / 确认 /
         授权各自怎么变成结果（确认通过可能还要真的把那次调用执行掉）。
         """
         if query.content is None or (isinstance(query.content, str) and not query.content.strip()):
@@ -743,14 +743,14 @@ class Runner:
     async def persist(self) -> None:
         """把会话同步到 database。**只写差异**（追加几条就写那几条）。
 
-        为什么是内核默认而非产品自选：一轮跑十步、第八步崩了不该丢掉前七步 ——
+        为什么是框架默认而非产品自选：一轮跑十步、第八步崩了不该丢掉前七步 ——
         这是服务型 agent 的正确性底线，不是可选特性。
         """
         database = self.runtime.database
         if database is None:
             return
         try:
-            # 落库可能是加密后端上的重活：内核负责丢线程池，不卡事件循环。
+            # 落库可能是加密后端上的重活：框架负责丢线程池，不卡事件循环。
             await asyncio.to_thread(sync_session, database, self.session, keys=self.keys)
         except Exception:
             logger.exception("persist failed session=%s", self.session.session_id)
@@ -769,7 +769,7 @@ class Runner:
         """收束点上有没有新输入到达（deliver="turn" 的插话 + 未及投递的 "step"）。
 
         典型来源：用户在 agent 干活时又发了一条、后台任务跑完了、webhook 到了。
-        默认轮询 ``runtime.inbox``（见 :mod:`flops_agent.seams.inbox`）；宿主注入
+        默认轮询 ``runtime.inbox``（见 :mod:`flops_agent.seams.inbox`）；产品层注入
         自己的 Inbox 实现（或覆写本方法）即可获得「不结束、接着跑」的行为，
         无需自己实现续跑。
         """
@@ -850,14 +850,14 @@ class Runner:
         return self.apply_reply_rescue(request)
 
     def available_capabilities(self) -> Set[str]:
-        """宿主此刻具备的能力标签（覆写点，默认空集）。与注册表里包 / 工具的 ``requires`` 与
+        """产品层此刻具备的能力标签（覆写点，默认空集）。与注册表里包 / 工具的 ``requires`` 与
         ``hidden_when`` 对表，决定本步哪些工具可见：如执行端在线时给 ``"executor:online"``
-        及其能力位；模型自己能看图时给 ``"model:vision"``。标签语义由宿主自定，内核只做集合运算。"""
+        及其能力位；模型自己能看图时给 ``"model:vision"``。标签语义由产品层自定，框架只做集合运算。"""
         return set()
 
     def visible_tools(self) -> List[Dict[str, Any]]:
         """本步模型能看到的工具（litellm 格式）。覆写点，默认 = 根导航 + 会话有效已开包里的工具，
-        经注册表按能力标签过滤（:meth:`ToolRegistry.visible_tools`）。宿主要对某个工具做投影
+        经注册表按能力标签过滤（:meth:`ToolRegistry.visible_tools`）。产品层要对某个工具做投影
         （按能力裁字段）可覆写：先 ``super()`` 再改。"""
         domains = ["/tools"] + self.session.effective_packages
         return self.runtime.registry.visible_tools(domains, self.available_capabilities())
@@ -929,8 +929,8 @@ class Runner:
     # 模式：把整段回复写在思考通道里，正文一个 token 都不吐就正常 stop。落库
     # 就是一条 content 空、无 tool_calls 的 assistant 轮 —— 用户体感为「只思考
     # 不说话」。业界共识是当作瞬时故障带引导重试一次（prefill 续写 / 尾部
-    # system 提示），把思考直接晾成正文只作最后兜底。内核在这里实现前者；
-    # 三个方法 + 一个能力钩子，宿主覆写了 build_request 的记得在自己的出口
+    # system 提示），把思考直接晾成正文只作最后兜底。框架在这里实现前者；
+    # 三个方法 + 一个能力钩子，产品层覆写了 build_request 的记得在自己的出口
     # 过一遍 apply_reply_rescue。
 
     def reply_rescue_plan(self) -> Optional[Dict[str, Any]]:
@@ -968,7 +968,7 @@ class Runner:
         检测三条件：无 tool_calls、正文空、思考非空。命中则这条空 assistant
         **不进历史**（杜绝僵尸空轮），loop 直接追加一步重发。**彻底空响应**
         （连思考都没有）不归本机制管 —— 那是供应商故障，注入引导救不回不存在
-        的内容，交给宿主的错误处理。
+        的内容，交给产品层的错误处理。
 
         次数上限 ``runtime.silent_reply_max_rescues``（默认 1）挡死循环；
         ``runtime.rescue_silent_reply=False`` 整体关断。
@@ -1005,7 +1005,7 @@ class Runner:
     def apply_reply_rescue(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """把在途的救回注入这次 LLM 请求（wire-only，绝不写进历史）。
 
-        内核 ``build_request`` 的最后一道；产品覆写了 build_request 的，也要在
+        框架 ``build_request`` 的最后一道；产品覆写了 build_request 的，也要在
         自己的出口（wire 整形之后）过一遍本方法。
         """
         rescue = self.reply_rescue
@@ -1083,7 +1083,7 @@ class Runner:
         return ToolGate.proceed()
 
     async def execute_tool(self, call: Any, *, stream_sink: Any = None) -> Any:
-        """实际执行一次工具调用。``stream_sink`` 是工具推增量用的回调（内核转成 ``ToolResultDelta``）。"""
+        """实际执行一次工具调用。``stream_sink`` 是工具推增量用的回调（框架转成 ``ToolResultDelta``）。"""
         return await self.runtime.executor.execute(call, self.tool_context(call, stream_sink))
 
     def tool_context(self, call: Any, stream_sink: Any = None) -> Any:

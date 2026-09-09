@@ -9,7 +9,7 @@
   再起一轮续上。适合可能等很久的场景（用户关掉页面去吃饭了）
 
 「等待」与「挂起」的取舍是产品决定：等待省一次往返但占着连接与 worker，挂起更
-稳健但要处理「怎么续起」。内核只提供表达方式，不替产品选。
+稳健但要处理「怎么续起」。框架只提供表达方式，不替产品选。
 
 为什么是数据而不是异常：控制流留在 ``run_step`` 里一眼可读。抛异常会把「暂停」
 这件正常的事伪装成错误，且难以携带「等什么」的信息。
@@ -78,9 +78,9 @@ class Interaction:
 class InteractionRequest:
     """工具 handler 的一种返回值：「这一步我做不了主，要问人」。
 
-    内核看到它就把这一轮**挂起**（``handle_tool_call`` → SUSPEND）：发 :class:`InteractionRequested`
+    框架看到它就把这一轮**挂起**（``handle_tool_call`` → SUSPEND）：发 :class:`InteractionRequested`
     与 :class:`Suspended`，在会话上记下待答交互（kind / tool_call_id / payload），本轮以 SUSPENDED
-    收束。用户的回应以 ``Query(by=Contributor.ANSWER)`` 起下一轮，内核把它变成这次调用的工具结果
+    收束。用户的回应以 ``Query(by=Contributor.ANSWER)`` 起下一轮，框架把它变成这次调用的工具结果
     （``Runner.apply_answer``），模型接着跑 —— 对模型而言这就是一个返回用户答案的普通工具。
     """
 
@@ -189,7 +189,7 @@ class ToolGate:
 
 
 class TurnAction(Enum):
-    AUTO = "auto"            # 内核默认：本步派发过工具才继续
+    AUTO = "auto"            # 框架默认：本步派发过工具才继续
     CONTINUE = "continue"    # 无工具也继续（回合边界有新输入等）
     STOP = "stop"            # 就此收束
 

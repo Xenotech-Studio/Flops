@@ -7,5 +7,5 @@
 - `session_store.py`：user_system 的 SessionStore 协议实现（SRP 挑战 / 用户记录 / token），server.py 经 `register_user_apis(session_store_cls=)` 注入。
 - `data/`：用户表与 token 表的持久化。`access_token.py`：取用户一个有效 access token（调兄弟服务用）。
 
-依赖：内核 crypto、infra、user_system 子模块。
+依赖：框架 crypto、infra、user_system 子模块。
 端点：`/api/auth/*`、`/api/transport/pubkey`。

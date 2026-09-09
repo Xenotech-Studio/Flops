@@ -148,7 +148,7 @@ MetricSpec = {
 }
 Observation = { dims: dict, value: number }
 ```
-框架侧（worker + 重算 + 读侧）**完全泛型**地遍历 `REGISTRY`：调 `extract` 拿观测 → 按 dims 找 accumulator → `observe` → 落库/合并/summarize。
+框架（worker + 重算 + 读侧）**完全泛型**地遍历 `REGISTRY`：调 `extract` 拿观测 → 按 dims 找 accumulator → `observe` → 落库/合并/summarize。
 **加新指标 = 往 REGISTRY 追加一个 MetricSpec**，框架、存储、重算、Admin 读侧全部零改动。
 
 ### 3.2 首批三个指标（覆盖用户明确需求）

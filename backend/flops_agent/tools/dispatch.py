@@ -1,11 +1,11 @@
-"""kernel 工具分发协议：**package gate → route(server-side | executor) → invoke**。
+"""framework 工具分发协议：**package gate → route(server-side | executor) → invoke**。
 
-``dispatch_tool`` 是 ``execute_tool`` 的「薄壳」内核部分：它只依赖注册表协议
+``dispatch_tool`` 是 ``execute_tool`` 的「薄壳」框架部分：它只依赖注册表协议
 （TOOL_REGISTRY / get_tool_handler / get_unified_handler / kwargs_adapter /
 DOMAIN_INFO）+ 注入的 ``ToolRouter`` + 已构造好的 ``ToolContext``。**不含任何
 产品业务**——工具名兼容、tool_domains 解析、redis 注入、ctx 构造等前置全部在
-产品侧的 ``execute_tool`` 里完成后再调用本函数。执行端路由的全部实现细节藏在
-注入的 router.dispatch_to_executor 背后，kernel 不感知。
+产品层的 ``execute_tool`` 里完成后再调用本函数。执行端路由的全部实现细节藏在
+注入的 router.dispatch_to_executor 背后，framework 不感知。
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ async def dispatch_tool(
     tool_domains = ctx.tool_domains
     reg = ctx.registry or DEFAULT_REGISTRY
 
-    # 分流归内核：注册表的路由标注是第一判据；router 的 is_executor_routed 只是宿主的追加口。
+    # 分流归框架：注册表的路由标注是第一判据；router 的 is_executor_routed 只是产品层的追加口。
     routed = reg.is_executor_routed(function_name)
     if not routed and router is not None:
         probe = getattr(router, "is_executor_routed", None)

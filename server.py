@@ -67,9 +67,9 @@ from agent.llm_system.terminal_normalize import (
 )
 from agent.conversation_system.chatv2_state_impl import ChatV2RunMeta, ChatV2RunStore
 from agent.llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
-# Run 统一第 6 步起：chat_v2 的执行/投递由内核 Run 承载，_ChatV2Run 绑定到内核子类
+# Run 统一第 6 步起：chat_v2 的执行/投递由框架 Run 承载，_ChatV2Run 绑定到框架子类
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
-# 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
+# 落盘走框架 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
 from agent.conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
@@ -125,7 +125,7 @@ from subsystems.video_preview_system import (
     patch_url_preview_sidecar as _patch_url_video_preview,
     recover_pending_on_boot as _video_preview_recover_pending_on_boot,
 )
-from subsystems.video_preview_system.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from subsystems.video_preview_system.worker import set_redis_client as _video_preview_set_redis_client, _parse_supported_cos_url as _video_preview_parse_url  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 try:
     # config.py 被 gitignore，真实管理员列表应只放这里
     from config import ADMIN_USER_IDS as _ADMIN_USER_IDS
@@ -157,14 +157,14 @@ from agent.llm_system.model_config import (  # noqa: E402
 )
 from subsystems.auth_system.access_token import get_user_access_token  # noqa: E402
 from agent.tools.flowdoc.gate import (  # noqa: E402
-    _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _flowdoc_mark_read_ok,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _flowdoc_last_read_hash,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _flowdoc_require_recent_read,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _flowdoc_mark_read_ok,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _flowdoc_last_read_hash,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _flowdoc_require_recent_read,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 from agent.tools.flowtask.helpers import (  # noqa: E402
-    _fetch_user_flowtask_project_id_set,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _normalize_optional_flowtask_project_id_for_assignment,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _fetch_user_flowtask_project_id_set,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _normalize_optional_flowtask_project_id_for_assignment,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 # ─────────────────────────────────────────────────────────────────────────────
 import litellm
@@ -215,8 +215,8 @@ from subsystems.resource_node_system.api import (
     ROUTE_RESOURCE_NODE_ID_HEADER,
     RESOURCE_NODE_LLM_ACCESS_LOGGER,
     router as resource_node_api_router,
-    _normalize_ollama_chat_body,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _sanitize_body_for_ollama_proxy,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _normalize_ollama_chat_body,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _sanitize_body_for_ollama_proxy,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 from subsystems.resource_node_system.manager import iter_chat_completion_sse_via_resource_node, resource_node_hub
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
@@ -309,8 +309,8 @@ from agent.tools.flowdoc.transcription_tools import (
     doc_transcription_read_handler,
 )
 from agent.tools.flowdoc.tools import (
-    _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _parse_replace_all_flag,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _parse_replace_all_flag,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     doc_create_from_md_handler,
     doc_create_folder_handler,
     doc_delete_handler,
@@ -873,25 +873,25 @@ from agent.tools import agent_terminal as _agent_terminal
 
 # ── driver 收尾战役（Run 统一第 9 步）：三簇已迁出，保留旧名引用 ─────────────
 from agent.tools.chat_toolset import (
-    _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _merge_opened_and_skill_overlay,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _sanitize_skill_source_payload,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _try_persist_auto_open_tool_package,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _merge_opened_and_skill_overlay,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _sanitize_skill_source_payload,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _try_persist_auto_open_tool_package,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     build_available_tools_for_chat,
 )
 from agent.tools.chat_dispatch import (
-    _flops_llm_client,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _flops_llm_client,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     execute_tool,
     set_executor_router as _set_chat_dispatch_router,
     set_llm_stream_client as _set_chat_dispatch_llm,
     set_resource_node_executor as _set_chat_dispatch_resource_node_executor,
 )
 from agent.conversation_system.task_events import (
-    _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 from agent.conversation_system.message_normalize import (
-    _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 
 
@@ -1254,7 +1254,7 @@ async def _execute_via_executor(
             )
 
     # === 重启续派 ===
-    # 内核判定本步是续派（ctx.resume_of = 上一进程登记的派发记录）时，跳过 required_domain /
+    # 框架判定本步是续派（ctx.resume_of = 上一进程登记的派发记录）时，跳过 required_domain /
     # 执行端选择 / 在线 / 能力检查（reload 后执行端还在重连，在线表是空的），拿记录里的旧
     # task_id + 旧 device_id 只等结果、不重发 run_tool：执行端经 outbox 回放把上次的结果
     # 送回（或工具还在跑、跑完直接送）。
@@ -1428,7 +1428,7 @@ async def _execute_via_executor(
         }
 
     task_id = uuid.uuid4().hex
-    # 派发事实登记回 run 的派发记录：reload 后续派时内核经 ctx.resume_of 把 task_id /
+    # 派发事实登记回 run 的派发记录：reload 后续派时框架经 ctx.resume_of 把 task_id /
     # device_id 交回来，本函数上方的续派分支据此复用旧 task_id 不重发。
     if ctx is not None:
         ctx.record_dispatch(task_id=task_id, tool_name=function_name, device_id=active_device_id)
@@ -1904,7 +1904,7 @@ async def _execute_via_executor(
     return result
 
 class _ExecutorToolRouter:
-    """产品侧 ``ToolRouter`` 实现：执行端路由判定 + 整体委托给 ``_execute_via_executor``。
+    """产品层 ``ToolRouter`` 实现：执行端路由判定 + 整体委托给 ``_execute_via_executor``。
 
     kernel dispatcher 只认 ``is_executor_routed`` / ``dispatch_to_executor`` 两个方法；
     执行端路由的 ~40 个 helper（WS 协议、设备发现/能力校验、skill/subagent prep、
@@ -2358,7 +2358,7 @@ _set_chat_dispatch_resource_node_executor(_execute_via_resource_node)
 
 
 class _RedisConversationStore:
-    """产品侧 ``ConversationStore`` 实现：把 ``(user_id, conversation_id)`` 寻址映射到
+    """产品层 ``ConversationStore`` 实现：把 ``(user_id, conversation_id)`` 寻址映射到
     现有的 Redis cache-aside 读 + 「Redis 根 meta/分条 + SQLite dual-write」写路径。
 
     仅做 (uid, cid) ↔ conv_key 的转接 + 绑定 redis client；底层调用与历史内联版**完全一致**：
@@ -2392,12 +2392,12 @@ class _RedisConversationStore:
 # 会话持久化 seam（chat_v2 经它读写；startup 时注入 redis-backed 实现）。
 _conversation_store: Optional[ConversationStore] = None
 
-# 内核 Database 协议实现（Run 统一第 3 步；第 6 步切换后 Runtime 经它装载/落库会话）。
+# 框架 Database 协议实现（Run 统一第 3 步；第 6 步切换后 Runtime 经它装载/落库会话）。
 _kernel_database: Optional[FlopsDatabase] = None
 
 
 class _LiteLLMStreamClient:
-    """产品侧 ``LLMStreamClient`` 实现：wire sanitize + 瞬时错误退避重试 + litellm.acompletion。
+    """产品层 ``LLMStreamClient`` 实现：wire sanitize + 瞬时错误退避重试 + litellm.acompletion。
 
     行为对齐历史内联版：sanitize 逻辑逐字搬入；重试参数（3 次尝试、退避 0.8/2.0s、
     仅 ``_is_transient_llm_error`` 命中才重试）不变；``CancelledError`` 原样上抛给
@@ -2543,8 +2543,8 @@ _CHAT_INTERRUPT_MARK = CHAT_INTERRUPT_MARK
 
 # ── driver 工厂与 JSON 修复/简报文本已迁出（Run 统一第 9 步）；保留旧名引用 ──
 from agent.llm_system.prompts import (
-    _LLM_EXECUTOR_SELECTION_POLICY,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _LLM_RUNTIME_GLOSSARY,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _LLM_EXECUTOR_SELECTION_POLICY,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _LLM_RUNTIME_GLOSSARY,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 from agent.conversation_system.flops_runner import (
     inflight_run_keys as _inflight_run_keys,
@@ -2739,7 +2739,7 @@ from subsystems.user_prefs_system import api as _r_user_prefs
 # Admin 抽取（8ecbab2）时 _flatten_conv_meta_for_api 随迁 routers.admin，但会话列表端点仍在用。
 # routers.admin 依赖不存在的 common.config（死模块，从未接线），不可导入；
 # 用同源实现 database.hybrid_store._flatten_conv_meta（admin 那份即其改名复制品）。
-from agent.conversation_system.data.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from agent.conversation_system.data.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 from agent.identity_system import api as _r_agentf
 from agent.llm_system import api as _r_models
 from subsystems.auth_system import api as _auth_api
@@ -2911,7 +2911,7 @@ def startup_event() -> None:
     _set_flops_runner_sse_serializer(lambda gen: _sse_serialize(gen))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType] —— 旧生成器形态，已不用（待清）
     _set_flops_runner_server_version(SERVER_VERSION)
     _set_flops_runner_session_log_opener(_flops_session_log_open)
-    # 内核 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
+    # 框架 Database 协议实现（Run 统一第 3 步）：Runtime.load_session/save_session 走它。
     # 第 6 步切换前 chat_v2 尚不经过这里；先注入是为了让接线路径在生产环境随启动被验证。
     global _kernel_database
     _kernel_database = FlopsDatabase(
@@ -2919,10 +2919,10 @@ def startup_event() -> None:
     )
     # chat_v2 基座 runtime 接上 Database：chat_stream 前奏经 runtime.load_session 装载会话。
     runtime.database = _kernel_database
-    # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由内核机制承担
+    # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由框架机制承担
     #（构造 create_run、emit 落段、finish/interrupt 落标），产品不再自己 tee。
     runtime.run_store = _chatv2_store  # pyright: ignore[reportAttributeAccessIssue] —— 需在 conversation_system/chatv2_state_impl.py 侧对齐 RunStore 协议（参数名 owner_id/session_id、append_chunks/replace_chunk 返回值）
-    # 会话活跃标记的产品语义钩子：标记本体由内核单一 owner 维护（start 写 / 终态守卫清），
+    # 会话活跃标记的产品语义钩子：标记本体由框架单一 owner 维护（start 写 / 终态守卫清），
     # unread 语义与 inbox 广播是产品 wire，挂在变更钩子上。
     runtime.on_session_run_marked = _on_session_run_marked
     runtime.on_session_run_cleared = _on_session_run_cleared
@@ -3274,7 +3274,7 @@ async def _maybe_spawn_background_run_for_task(
             # 否则事件攒到队列、等用户确认/发新消息时才随那个 run 的 drain 补写 —— 会落在新消息之后、
             # 次序反（完成明明早于新消息）。即时写后事件已出队，续起/新消息 run 的 entry-drain 找不到、
             # 不二次渲染。写入位置无碍续起：续起按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
-            # （内核 Runner.apply_answer）。
+            # （框架 Runner.apply_answer）。
             # 非加密恒可写；加密对话仅当 contextvar 有 K_conv（keystash 唤醒已 set）才能现场加密落库，
             # 否则延后到持钥的续起 run。挂起态只写卡、不 SPAWN（续起由用户确认驱动，不自主起 run）。
             _sp_enc = bool(conv.get("encrypted"))
@@ -4111,7 +4111,7 @@ async def _wake_spawner_for_subagent(
         _bound_aid = str(_sp_meta.get("bound_agent_id") or "").strip()
         if _bound_aid:
             try:
-                from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+                from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
                 _araw = redis_client_user.get(_agent_record_key(user_id, _bound_aid))
                 if _araw:
                     agent_encrypted = bool(json.loads(_araw).get("encrypted"))
@@ -4335,7 +4335,7 @@ def _get_live_pending_user_interaction(
         # 读不动底层记录时别误清——当作仍 live，下次再判。
         return marker
     if not still_pending:
-        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除（内核 meta 字段）。
+        # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除（框架 meta 字段）。
         runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="stale")
         return None
     # 底层仍 pending，但**挂起之后对话又产生了新消息**（用户没回应这条确认、直接继续对话/发新指令）
@@ -4443,7 +4443,7 @@ async def _spawn_user_interaction_resume_run(
 
     body: Dict[str, Any] = {"resume_user_interaction": True}
     if answers:
-        body["answers"] = list(answers)      # 选择题的回应随请求走（内核 Contributor.ANSWER 贡献）
+        body["answers"] = list(answers)      # 选择题的回应随请求走（框架 Contributor.ANSWER 贡献）
     if k_conv_wire and k_conv_wire.strip():
         body["k_conv_wire"] = k_conv_wire.strip()
     if k_agent_wire and k_agent_wire.strip():
@@ -4542,7 +4542,7 @@ async def _startup_chatv2_install_sigterm_early_event() -> None:  # pyright: ign
 
 @app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
 async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
-    """启动时恢复上一进程被打断的 run。编排在内核 ``Runtime.recover``（枚举 /
+    """启动时恢复上一进程被打断的 run。编排在框架 ``Runtime.recover``（枚举 /
     孤儿清理 / mark_resuming 断路器 / 后台调度）；此处只提供两个部署钩子：
     以 endpoint 自调用方式重新起跑（_chatv2_self_call_resume，含 keystash 取钥），
     熔断放弃时清 conversation 上的 active_chat_v2_run_id（防前端再订阅一个已
@@ -4561,7 +4561,7 @@ async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnu
     await runtime.recover(_chatv2_self_call_resume, on_gave_up=_on_gave_up)
 
 
-# （pending_user_interaction 僵尸标记的全局 janitor 已退役：标记收进内核后，
+# （pending_user_interaction 僵尸标记的全局 janitor 已退役：标记收进框架后，
 #   任何 run 正常收束都会守卫清除（Runner.drive），加上读时懒自愈
 #   （_get_live_pending_user_interaction）已覆盖「再无触发点」的会话；旧独立 key
 #   残留由其 TTL 自然消亡。）
@@ -4666,8 +4666,8 @@ async def _shutdown_chatv2_mark_interrupted() -> None:  # pyright: ignore[report
     # flush#2（可靠兜底）：lifespan shutdown 钩子确定会在 --reload 下执行（它写 interrupted_by_reload
     # 标记，实测必跑）。即便它在 task cancel 之后才跑也无妨——_inflight_run_keys 是模块内存、worker
     # finally 在 cancel 路径会跳过 pop，故登记仍在，能在这里 flush 进 keystash 供新进程 recovery take。
-    # 密钥监护是宿主部署事实，留在这里；run 清扫（标 interrupted + store 落标 + 唤醒订阅者）
-    # 已是内核机制（Runtime.shutdown，派生 runtime 共享同一 RunPool）。
+    # 密钥监护是产品层部署事实，留在这里；run 清扫（标 interrupted + store 落标 + 唤醒订阅者）
+    # 已是框架机制（Runtime.shutdown，派生 runtime 共享同一 RunPool）。
     _keystash_flush_inflight("lifespan-shutdown")
     swept = 0
     try:
@@ -4676,7 +4676,7 @@ async def _shutdown_chatv2_mark_interrupted() -> None:  # pyright: ignore[report
         log.exception("chatv2 shutdown: runtime.shutdown failed")
     finally:
         if swept:
-            log.info("chatv2 shutdown: %d run(s) interrupted_by_reload（内核清扫）", swept)
+            log.info("chatv2 shutdown: %d run(s) interrupted_by_reload（框架清扫）", swept)
         else:
             log.info("chatv2 shutdown: no in-flight run to interrupt")
 
@@ -6610,18 +6610,18 @@ from agent.tools.tool_defs import (
     SUSPEND_RESUME_USER_INPUT,
 )
 from agent.conversation_system.message_normalize import (
-    _client_chat_message_nonempty,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _extract_flops_refs_from_request_body,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _is_standalone_user_turn,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _client_chat_message_nonempty,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _extract_flops_refs_from_request_body,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _is_standalone_user_turn,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     replay_opened_tool_packages_from_messages,
 )
 from agent.tools.sensitive.review import (
-    _get_ask_user_question_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _get_sensitive_review_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _scan_sensitive_local_exec_command,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _should_skip_local_exec_sensitive_scan,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _get_ask_user_question_key,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _get_sensitive_review_key,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _scan_sensitive_local_exec_command,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _should_skip_local_exec_sensitive_scan,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 
 
@@ -6767,7 +6767,7 @@ from agent.tools.executor_reconcile import (
     pending_death_deadline,
     should_reconcile_disconnected,
 )
-from subsystems.admin_system.api import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+from subsystems.admin_system.api import _litellm_nonstream_message_content  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 from agent.conversation_system.request_intent import ChatRequest, parse_chat_request
 from agent.conversation_system.request_keys import (
     unwrap_request_keys,
@@ -6803,12 +6803,12 @@ from agent.conversation_system.title_agent import (
 from agent.tools.tool_routing import (
     SUBAGENT_TOOL_NAMES,
     SUBAGENT_TYPES,
-    _is_local_executor_routed_tool,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _required_domain_for_local_executor_tool,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _subagent_agent_type,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _subagent_required_caps,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _subagent_track,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _subagent_translate_to_executor,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    _is_local_executor_routed_tool,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _required_domain_for_local_executor_tool,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _subagent_agent_type,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _subagent_required_caps,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _subagent_track,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    _subagent_translate_to_executor,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     validate_subagent_track,
 )
 
@@ -6823,7 +6823,7 @@ init_tool_registry()
 
 
 # ---------------------------------------------------------------------------
-# Refactor 1 —— 统一签名工具 adapter（产品侧）。每个 adapter 逐字搬自 execute_tool
+# Refactor 1 —— 统一签名工具 adapter（产品层）。每个 adapter 逐字搬自 execute_tool
 # 历史 per-tool 分支，签名统一为 (arguments, ctx)；协议字段从 ctx 取，业务 handler /
 # helper 仍在本产品仓库内直接引用。dispatcher 命中 _uhandler 即走这里，行为不变。
 # 分组迁移：general → flowtask → flowdoc → 4 个 helper-dependent；迁完删空 elif 链。
@@ -8263,7 +8263,7 @@ for _dom, _name, _adapter in [
 from agent.conversation_system.chatv2_state_impl import (
     conversation_cancel_key as get_conversation_cancel_key,
 )
-# （is_conversation_cancelled 已退役：打断意愿的读方只剩内核 stop watcher——
+# （is_conversation_cancelled 已退役：打断意愿的读方只剩框架 stop watcher——
 #   store.stop_requested；检查点读 run.stop_requested 内存标志。）
 
 
@@ -8622,7 +8622,7 @@ def _list_workspace_skills_payload(
 # -------------------- Local Executor: WebSocket 长连接（取代 HTTP 轮询） --------------------
 # (user_id, device_id) -> WebSocket
 _executor_ws_connections: Dict[Tuple[str, str], WebSocket] = {}
-# 派发 / 等结果 / 去重 / 暂存 / ack 都在内核 ExecutorLink（agent.tools.executor_link.link）：
+# 派发 / 等结果 / 去重 / 暂存 / ack 都在框架 ExecutorLink（agent.tools.executor_link.link）：
 # ws_executor 把每条回传交 link.receive，_send_run_tool_and_wait_stream 经 link.dispatch 派发。
 # request_id -> asyncio.Future（等待 set_device_name_ack）
 _executor_set_name_pending: Dict[str, "asyncio.Future[Any]"] = {}
@@ -8659,7 +8659,7 @@ _TERMINAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # 进行中的执行端任务登记表见 tools/executor_routing.py —— 状态与读写它的函数同处一模块。
 
 
-# 执行端终态的去重 / 暂存与 run 的派发登记已归内核（flops_agent.executor.link +
+# 执行端终态的去重 / 暂存与 run 的派发登记已归框架（flops_agent.executor.link +
 # RunStore.record_dispatch）；Redis 键在 agent/tools/executor_link.py 与 chatv2_state_impl.py。
 
 
@@ -8683,7 +8683,7 @@ _CHATV2_RELOAD_PENDING_CHUNK = (
 
 
 # Run 统一第 6 步起：_ChatV2Run = conversation_system.kernel_chatv2.KernelChatV2Run
-#（内核 flops_agent.engine.execution.Run 的产品子类）。store 经 runtime.run_store
+#（框架 flops_agent.engine.execution.Run 的产品子类）。store 经 runtime.run_store
 # 注入（见 startup），由 PersistingChatV2Coalescer 落盘。此处仅保留使用点。
 
 # （_inflight_run_keys 已迁 conversation_system.flops_runner.inflight_run_keys —— 运行监护
@@ -8730,7 +8730,7 @@ _inbox_sse_lock = asyncio.Lock()
 
 
 async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> Optional[_ChatV2Run]:
-    """查找一个 run：内核 RunPool（运行中的权威源）→ store latest 索引（run_id 为空
+    """查找一个 run：框架 RunPool（运行中的权威源）→ store latest 索引（run_id 为空
     时定位近完成 run）→ RunStore 只读重建（完结回放 / reload 后旧 run_id 重连）。
 
     进程 registry 已退役：近完成 run 的 30 分钟回放窗口由 store（meta/buffer 的
@@ -8762,7 +8762,7 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
 
 
 async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> AsyncIterator[str]:
-    """订阅一个内核 Run 的 SSE 流（Run 统一第 6 步起走 ``run.subscribe(from_cursor)``）。
+    """订阅一个框架 Run 的 SSE 流（Run 统一第 6 步起走 ``run.subscribe(from_cursor)``）。
 
     对客户端字节不变的三条约定：
     - 回放段（Delivery.replayed=True，来自合并后 log）原样吐，不注入游标；
@@ -8827,7 +8827,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
             pass
 
 
-# Run 统一第 6 步：chat_v2 的内核 Runtime 基座（进程级、无状态）。每请求以
+# Run 统一第 6 步：chat_v2 的框架 Runtime 基座（进程级、无状态）。每请求以
 # with_overrides 派生 —— 挂当次的管道 Runner 与落盘合并器；run_class 恒为产品子类
 #（KernelChatV2Run：is_active / from_redis / finish 落 store 标记等外围面）。
 runtime = _KernelRuntime(
@@ -8835,7 +8835,7 @@ runtime = _KernelRuntime(
     session_class=FlopsSession,
     runner=FlopsRunner,
     coalescer=ChatV2StreamCoalescer,  # pyright: ignore[reportArgumentType] —— 需在 llm_system/stream_coalescer.py 侧对齐 Coalescer 协议参数名（chunk→event）
-    llm=_flops_llm_client,        # LLM seam 归位内核（B1）：稳定包装对象，桩点 set_llm_stream_client 仍生效
+    llm=_flops_llm_client,        # LLM seam 归位框架（B1）：稳定包装对象，桩点 set_llm_stream_client 仍生效
     llm_stream_retry=_LLMStreamRetryPolicy(
         # Issue #6：流中途断开整步重发。分类器复用首字节前那套 —— 口径一致，
         # MidStreamFallbackError（status 503）天然命中。
@@ -8843,7 +8843,7 @@ runtime = _KernelRuntime(
     ),
 )
 # 进程级 Agent 身份：人设经 FlopsAgent.persona（SOUL 动态读）、记忆经 FlopsMemory，
-# 由 FlopsRunner.build_system_prompt 组织进 system（内核 Runner 从 Agent 读的形状）。
+# 由 FlopsRunner.build_system_prompt 组织进 system（框架 Runner 从 Agent 读的形状）。
 runtime.agent = _FlopsAgent(memory=_FlopsMemory())
 
 
@@ -8918,7 +8918,7 @@ async def _chat_v2_sanitize_conversation_payload(
     conversation.pop("active_chat_v2_run_id", None)
     conversation.pop("active_chat_v2_run_started_at", None)
     # 光从返回 payload 里 pop 不改持久层没用：Redis 根 key 里死掉的 rid 会一直留着，侧栏 / inbox
-    # （直接读根 key 的判定）与跨设备 follow 仍会误判 running。落地清走内核撤标入口
+    # （直接读根 key 的判定）与跨设备 follow 仍会误判 running。落地清走框架撤标入口
     # （守卫防误删并发新 run 的指针；patch_meta 手术写不碰 message_order）。
     # reason="stale"：用户此刻正打开/读会话，产品钩子不标 chat_v2_unread。
     try:
@@ -9105,9 +9105,9 @@ async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: s
 
 
 def _on_session_run_marked(session: Any, run_id: str) -> None:
-    """内核活跃标记写入后的产品语义层（原 _chat_v2_write_active_run_meta 的 wire 部分）：
+    """框架活跃标记写入后的产品语义层（原 _chat_v2_write_active_run_meta 的 wire 部分）：
     run 起跑视为已读（清 chat_v2_unread，patch_meta 手术写）+ inbox 广播 running=True。
-    标记本体（active_chat_v2_run_id/started_at）已由内核单一 owner 写好，此处不碰。"""
+    标记本体（active_chat_v2_run_id/started_at）已由框架单一 owner 写好，此处不碰。"""
     uid = str(getattr(session, "owner_id", "") or "")
     cid = str(getattr(session, "session_id", "") or "")
     if not uid or not cid:
@@ -9186,7 +9186,7 @@ def _cobrowser_reap_after_run(user_id: str, conversation_id: str) -> None:
 
 
 def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
-    """内核撤标后的产品语义层（原 _chat_v2_clear_redis_active_run 的 wire 部分）：
+    """框架撤标后的产品语义层（原 _chat_v2_clear_redis_active_run 的 wire 部分）：
     run 结束标未读 + inbox 广播 running=False。reason="stale"（sanitize 清陈旧指针，
     用户此刻正打开会话）不标未读 —— 与旧 sanitize 落地清的语义一致。"""
     uid = str(getattr(session, "owner_id", "") or "")
@@ -9806,7 +9806,7 @@ async def ws_executor(websocket: WebSocket):
             if isinstance(mtype_s, str) and mtype_s.startswith("term_"):
                 await _terminal_forward_to_client(user_id, device_id, data)
                 continue
-            # 投递协议的回传（stream_chunk / stream_meta / result / failed）交内核投递中枢：
+            # 投递协议的回传（stream_chunk / stream_meta / result / failed）交框架投递中枢：
             # 推给等待者、按 task_id 去重、无人等待时暂存；终态一律回 ack 让执行端删 outbox。
             _ack = _executor_link.receive(data)
             if _ack is not None:
@@ -11018,7 +11018,7 @@ def _bg_task_key_blobs(user_id: str, conversation_id: str) -> Tuple[Optional[str
             bound_aid = str(meta.get("bound_agent_id") or "").strip()
             if bound_aid:
                 try:
-                    from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+                    from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
                     araw = redis_client_user.get(_agent_record_key(user_id, bound_aid))
                     if araw:
                         ameta = json.loads(araw)
@@ -11044,9 +11044,9 @@ async def _send_run_tool_and_wait_stream(
     k_agent_blob: Optional[str] = None,
     resume: bool = False,
 ) -> Dict[str, Any]:
-    """经 WebSocket 派发 run_tool 并等 stream_chunk + result（内核 ExecutorLink.dispatch 的 WS 接线）。
+    """经 WebSocket 派发 run_tool 并等 stream_chunk + result（框架 ExecutorLink.dispatch 的 WS 接线）。
 
-    ``resume=True`` = 重启续派（内核经 ctx.resume_of 判定、上方 _execute_via_executor 传入）：
+    ``resume=True`` = 重启续派（框架经 ctx.resume_of 判定、上方 _execute_via_executor 传入）：
     先取暂存的终态，没有就登记等待、等执行端重连后 outbox 回放 —— **不发 run_tool**，
     避免执行端重复执行；此时 WS 可以还没连上。
     """
@@ -13939,7 +13939,7 @@ def to_sse(event: Any) -> str:
     if isinstance(e, _ev.LoopFinished):
         return f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': e.send_queue_pending})}\n\n"
     if isinstance(e, _ev.InteractionRequested):
-        # 工具要问人（内核挂起前发）。选择题沿用客户端已消费的 ask_user_question_required 帧；
+        # 工具要问人（框架挂起前发）。选择题沿用客户端已消费的 ask_user_question_required 帧；
         # 其它种类走通用帧（目前没有：敏感确认 / 授权仍由产品 after_execute 自发各自的帧）。
         if e.kind == "ask_user_question":
             return f"data: {json.dumps({'type': 'ask_user_question_required', 'tool_name': e.tool_name, 'index': e.index, 'questions': e.payload.get('questions')}, ensure_ascii=False)}\n\n"
@@ -13987,9 +13987,9 @@ def _open_conversation_session_log(user_id: str, conversation_id: str):
 
 
 def _regenerate_confirm_detail(req: ChatRequest, session: FlopsSession, exc: TruncationNeedsConsent) -> Dict[str, Any]:
-    """内核 TruncationNeedsConsent → 产品 409 payload（重答确认流）。
+    """框架 TruncationNeedsConsent → 产品 409 payload（重答确认流）。
 
-    计数一律取自异常（内核用 FlopsSession.is_user_turn 判定，与前端 after_user_index
+    计数一律取自异常（框架用 FlopsSession.is_user_turn 判定，与前端 after_user_index
     口径一致——守卫只在真丢独立用户回合时才抛，绝不会出现「0 条」凭空确认）。
     user 锚再补 preview 等确认框字段。"""
     detail: Dict[str, Any] = {
@@ -14009,7 +14009,7 @@ def _regenerate_confirm_detail(req: ChatRequest, session: FlopsSession, exc: Tru
     turns = session.user_turns()
     n = req.after_user_index if (req.after_user_index is not None
                                  and 0 <= req.after_user_index < len(turns)) else len(turns) - 1
-    from agent.conversation_system.message_normalize import _extract_text_from_message_content as _txt  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+    from agent.conversation_system.message_normalize import _extract_text_from_message_content as _txt  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     detail["after_user_index"] = n
     detail["latest_user_index"] = len(turns) - 1
     detail["target_preview"] = (_txt(session.messages[turns[n]].get("content") or "") or "")[:120] if turns else ""
@@ -14127,7 +14127,7 @@ async def chat_stream(
         # 每请求密钥解包（conversation_system/request_keys）：零知识 —— 服务端不持钥，
         # K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开放进 contextvar，
         # 本请求生命周期内使用，finally 还原。判断不出加密状态一律 503 拒绝。
-        from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
+        from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
         # internal_key_reuse：撤标后复查 spawn 的 drain run —— 它由 create_task 从上一个
         # run 的 worker context 里复制而来，K_conv/K_agent contextvar 还在，直接复用而不
         # 要求 wire（wire 缺失被吞成 400 正是 d56d909 那类「消息搁浅」的来源）。
@@ -14162,10 +14162,10 @@ async def chat_stream(
 
 
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 装载会话（runtime.load_session → FlopsDatabase，SQLite source-of-truth）")
-        # Run 统一：会话装载走内核 load_session（Database 细粒度原语组装）。底层读与
+        # Run 统一：会话装载走框架 load_session（Database 细粒度原语组装）。底层读与
         # 旧 load_merged_conversation 同源（hybrid_store），解密沿用请求段设好的
         # K_conv contextvar（FlopsDatabase 环境取钥）。
-        # 线程下放在内核 load_session 内部（重活不卡事件循环是内核分内事），
+        # 线程下放在框架 load_session 内部（重活不卡事件循环是框架分内事），
         # contextvars（K_conv 解密环境）自动随行。
         # 与旧行为的一处有意差异：meta 在装载时即并入根 key 手术字段
         # （merge_root_meta），run-scoped 镜像字段从此整个请求期与根 key 精确一致。
@@ -14232,12 +14232,12 @@ async def chat_stream(
         )
         # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
         maybe_convert_continue_to_regenerate(_req, **_cenv)
-        _query = None   # 六种写行为里只有新消息产生内核 Query
+        _query = None   # 六种写行为里只有新消息产生框架 Query
         if _req.regenerate:
-            # 重答 = 会话实体操作直写：user 锚是内核序号（rewind_to_user_turn，
+            # 重答 = 会话实体操作直写：user 锚是框架序号（rewind_to_user_turn，
             # 越界回退最后一轮），task 锚经 FlopsSession 解析为消息 id
-            # （truncate_after；伴随元消息同生死在内核）。「越过其他用户发言须确认」
-            # 由内核 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
+            # （truncate_after；伴随元消息同生死在框架）。「越过其他用户发言须确认」
+            # 由框架 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
             try:
                 if _req.regenerate_after_task_id:
                     _mid = session.locate_task_event(_req.regenerate_after_task_id)
@@ -14279,7 +14279,7 @@ async def chat_stream(
             pass   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
         elif _req.resume_user_interaction:
             prepare_resume_interaction(_req, **_cenv)   # 挂起回应续跑：可续检查
-            # 回应是内核的 ANSWER 贡献：不落成 user 消息，首步由 Runner.apply_answer 经产品
+            # 回应是框架的 ANSWER 贡献：不落成 user 消息，首步由 Runner.apply_answer 经产品
             # resolve_interaction 翻成挂起工具的结果。选择题的 answers 随请求带来；确认 / 授权类
             # 的决策在各自 Redis 记录里，content 为空。
             _answers = _req.body.get("answers")
@@ -14290,7 +14290,7 @@ async def chat_stream(
         else:
             # 用户发了新消息（新用户输入）→ **及时**作废任何未答的挂起确认（ask_user_question 选择题 /
             # 敏感确认 / 授权确认）。与「挂起后有新消息即放弃」策略一致，但不等 gate 惰性自愈——当场清挂起
-            # 标记（内核 suspended 态 + meta 字段 + 旧 key），让本轮及之后的未读标记 / agent 循环 / 状态流转
+            # 标记（框架 suspended 态 + meta 字段 + 旧 key），让本轮及之后的未读标记 / agent 循环 / 状态流转
             # 都不被一条被遗忘的待答问题卡住（用户真回答问题走 resume_user_interaction 分支、不经这里；
             # Mobile 点不动回答卡时改发新消息，也能靠这条恢复正常）。
             if _get_pending_user_interaction(user_id, conversation_id):
@@ -14303,7 +14303,7 @@ async def chat_stream(
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
-            _query = append_user_message(_req, **_cenv)  # 新消息落历史（内核自动命名标题）
+            _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
@@ -14320,13 +14320,13 @@ async def chat_stream(
 
         run_id = chat_run_id
         # ══ 起 run（§5 装配消亡）：构建期 runtime 已配齐 runner/coalescer，
-        # 请求级事实只剩两样 —— keys 走内核槽位，context 就是 ChatRequest 本身。
+        # 请求级事实只剩两样 —— keys 走框架槽位，context 就是 ChatRequest 本身。
         # start() 内无 await：Run 构造（create_run 落盘 + latest 索引 + 池注册）在同一
         # 同步段完成，驱动任务在下一个 await 点才起跑。TTS / prelude 帧 / teardown /
         # 会话日志 / 计时器全部由 Runner 自绑自算。
         # keys：明文对话与加密对话走同一条路——加密与否只在上面 unwrap_request_keys 里判断
         # 一次，未加密的位就是 None（两位独立：对话加密而 agent 未加密时 k_agent 为 None）。
-        # 内核原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
+        # 框架原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
         run = cast(_ChatV2Run, runtime.start(  # runtime.run_class=_ChatV2Run（构建期装配）
             session, _query, run_id=run_id,
             keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
@@ -14335,7 +14335,7 @@ async def chat_stream(
         run.user_id = user_id
         run.conversation_id = conversation_id
 
-        # active_chat_v2_run_id 由内核在 runtime.start() 内单一 owner 写入
+        # active_chat_v2_run_id 由框架在 runtime.start() 内单一 owner 写入
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。
 
         return _sse_response(

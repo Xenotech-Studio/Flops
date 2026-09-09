@@ -1,4 +1,4 @@
-"""分流归内核：工具登记时标 route，dispatch 按标注投递执行端；内核自带 /tools/on_executor 基础工具包。"""
+"""分流归框架：工具登记时标 route，dispatch 按标注投递执行端；框架自带 /tools/on_executor 基础工具包。"""
 import asyncio
 import json
 import os
@@ -84,21 +84,21 @@ def test_on_executor_package_registers_nine_routed_tools():
     visible = {t["function"]["name"] for t in reg.visible_tools([BASIC_PATH], caps)}
     assert visible == {"local_exec_command", "local_read_file"}
     assert reg.visible_tools([BASIC_PATH], {"executor.files.read"}) == []
-    # 宿主追加自己的工具进同一包 / 挂兄弟子包
+    # 产品层追加自己的工具进同一包 / 挂兄弟子包
     reg.register_tool(BASIC_PATH, "local_mine", _tool("local_mine"), None, route=ROUTE_EXECUTOR)
     reg.register_package(PACKAGE_PATH + "/mine", name="mine", description="mine")
     reg.register_tool(PACKAGE_PATH + "/mine", "local_other", _tool("local_other"), None, route=ROUTE_EXECUTOR)
     assert reg.is_executor_routed("local_mine") and reg.is_executor_routed("local_other")
-    assert [t["function"]["name"] for t in reg.tools_for_domain(BASIC_PATH)][-1] == "local_mine", "内核九个在前，宿主追加在后"
+    assert [t["function"]["name"] for t in reg.tools_for_domain(BASIC_PATH)][-1] == "local_mine", "框架九个在前，产品层追加在后"
     print("test_on_executor_package_registers_nine_routed_tools OK")
 
 
 def test_host_copy_wins_and_defaults_fill_in():
     reg = ToolRegistry()
-    reg.register_package(PACKAGE_PATH, name="宿主分组", description="宿主写的", system_prompt="P")
+    reg.register_package(PACKAGE_PATH, name="产品层分组", description="产品层写的", system_prompt="P")
     register_on_executor_package(reg, package_requires=())
-    assert reg.packages[PACKAGE_PATH]["name"] == "宿主分组" and reg.package_prompts[PACKAGE_PATH] == "P", "宿主先登记的文案沿用"
-    assert reg.packages[BASIC_PATH]["name"], "没登记的用内核默认文案"
+    assert reg.packages[PACKAGE_PATH]["name"] == "产品层分组" and reg.package_prompts[PACKAGE_PATH] == "P", "产品层先登记的文案沿用"
+    assert reg.packages[BASIC_PATH]["name"], "没登记的用框架默认文案"
     assert PACKAGE_PATH not in reg.package_requires, "package_requires 传空则不设"
     reg2 = ToolRegistry()
     register_on_executor_package(reg2, basic={"name": "B", "description": "D", "system_prompt": "S"})

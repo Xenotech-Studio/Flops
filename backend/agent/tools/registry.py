@@ -1,7 +1,7 @@
-"""产品侧工具注册表壳：kernel 协议 + 产品文案组装。
+"""产品层工具注册表壳：kernel 协议 + 产品文案组装。
 
 协议层（ToolContext / register & get API / TOOL_REGISTRY / catalog & prompt 机制）
-来自 ``flops_agent.tools.registry``（开源内核，纯机制无文案）。产品文案
+来自 ``flops_agent.tools.registry``（开源框架，纯机制无文案）。产品文案
 （DOMAIN_INFO / PACKAGE_SYSTEM_PROMPTS）**不再集中**：每个工具包自持一份
 ``PACKAGES`` 元数据，由 ``tools.packages`` 发现汇总，并在 ``init_tool_registry()``
 里注入 kernel 注册表。此处的 ``DOMAIN_INFO`` / ``PACKAGE_SYSTEM_PROMPTS`` 即 kernel

@@ -62,7 +62,7 @@ def _latest_key(user_id: str, conversation_id: str) -> str:
 
 
 def pending_tool_calls_key(run_id: str) -> str:
-    """run 的派发登记（Redis HASH：tool_call_id → JSON 记录）。内核 RunStore 的
+    """run 的派发登记（Redis HASH：tool_call_id → JSON 记录）。框架 RunStore 的
     record_dispatch / pending_dispatches / clear_dispatches 三个可选方法落在这把键上。"""
     return f"pending_tool_calls:{run_id}"
 
@@ -257,7 +257,7 @@ class ChatV2RunStore:
         pipe.execute()
         # latest 指针仍指向本 run → 降 TTL 进入回放窗口；已被新 run 覆盖则不动
         # （GET-比对与新 run 覆写存在微小竞态，最坏是指针 30min 后过期而新 run 仍在跑 ——
-        # 运行中的查找由内核池回答，不受影响）。
+        # 运行中的查找由框架池回答，不受影响）。
         try:
             m = self.get_meta(run_id)
             if m and m.user_id and m.conversation_id:
@@ -363,9 +363,9 @@ class ChatV2RunStore:
 
     # -------------------- 派发登记（RunStore 协议可选方法）--------------------
     #
-    # 「派出去了、还没收齐」的工具调用。内核派发前登记 tool_name / dispatched_at，
+    # 「派出去了、还没收齐」的工具调用。框架派发前登记 tool_name / dispatched_at，
     # 执行端路由拿到 task_id / device_id 后经 ToolContext.record_dispatch 合并进来；
-    # 重启续起时内核据尾条 assistant.tool_calls + 这里有记录判定「接着派、不问模型」，
+    # 重启续起时框架据尾条 assistant.tool_calls + 这里有记录判定「接着派、不问模型」，
     # 执行端路由据 ctx.resume_of 里的旧 task_id 只等结果不重发。
 
     def record_dispatch(self, run_id: str, tool_call_id: str, record: Dict[str, Any]) -> None:

@@ -156,10 +156,10 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
 
 # ---- 路由判定：问注册表 ----
 # 「哪个工具归执行端 / 归资源节点」不再是这里的一张名单，而是每个工具**登记时的 route 标注**
-#（内核 register_tool(route=…)；分流本身在内核 dispatch）。下面几个函数只是注册表查询的旧名壳，
+#（框架 register_tool(route=…)；分流本身在框架 dispatch）。下面几个函数只是注册表查询的旧名壳，
 # 供 server.py / chat_toolset / chat_dispatch 的既有调用点使用。
 
-#: 资源节点通道的路由标注（与内核 ROUTE_EXECUTOR 并列；识别在 chat_dispatch 的资源节点执行器）。
+#: 资源节点通道的路由标注（与框架 ROUTE_EXECUTOR 并列；识别在 chat_dispatch 的资源节点执行器）。
 ROUTE_RESOURCE_NODE = "resource_node"
 
 

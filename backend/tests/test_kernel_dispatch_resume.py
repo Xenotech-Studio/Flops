@@ -1,4 +1,4 @@
-"""重启步内续派归内核：派发前落库 + 登记；进程死在工具期间 → 新进程续起首步接着派、不问模型；
+"""重启步内续派归框架：派发前落库 + 登记；进程死在工具期间 → 新进程续起首步接着派、不问模型；
 执行器经 ctx.resume_of 拿回自己登记的派发事实；收齐后登记清空。"""
 import asyncio
 import json
@@ -64,7 +64,7 @@ def test_dispatch_is_recorded_then_resumed_without_llm():
         run = rt.start(s, Query.text("go"))
         await asyncio.wait_for(started.wait(), 2)
 
-        # 派发前：带 tool_calls 的 assistant 已落库，登记含内核字段 + 执行器追加字段
+        # 派发前：带 tool_calls 的 assistant 已落库，登记含框架字段 + 执行器追加字段
         persisted = (await rt.load_session("s1", owner_id="u1")).messages
         assert persisted[-1]["role"] == "assistant" and [tc["id"] for tc in persisted[-1]["tool_calls"]] == ["c1"]
         rec = store.pending_dispatches(run.id)
@@ -124,7 +124,7 @@ def test_no_records_means_no_resume_and_answer_takes_precedence():
         assert run.status is RunStatus.DONE and llm.calls == 1
         assert not any(m.get("role") == "tool" for m in s.messages)
 
-        # store 不支持登记（缺三个可选方法）→ 内核不判续派，也不炸
+        # store 不支持登记（缺三个可选方法）→ 框架不判续派，也不炸
         class Minimal:
             def create_run(self, *a): pass
             def append_chunks(self, *a): pass

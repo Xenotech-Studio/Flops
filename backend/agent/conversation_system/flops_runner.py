@@ -1,12 +1,12 @@
 """FlopsRunner —— Flops 产品对 ``flops_agent.Runner`` 的实现。
 
-**位置刻意在产品侧**：内核里出现产品专用 Runner，就等于产品知识又住回内核了。
+**位置刻意在产品层**：框架里出现产品专用 Runner，就等于产品知识又住回框架了。
 
-现状（2026-07-23，内核塌缩完成）：**内核 ``Runner.drive()`` → ``loop()`` 是唯一生产
+现状（2026-07-23，框架塌缩完成）：**框架 ``Runner.drive()`` → ``loop()`` 是唯一生产
 路径**。``FlopsRunner.loop()`` 只是生命周期外壳（prelude 帧 → pre-loop 装配 →
-``super().loop()`` 内核步循环 → 错误归类 → 收尾），步循环本身（取消 /
-step++ / suspend / should_continue / LoopFinished）归内核，驱动本类 ``run_step()``
-（一步的产品步体）。每个覆写点是内核钩子的**直接实现**（``plan_step`` /
+``super().loop()`` 框架步循环 → 错误归类 → 收尾），步循环本身（取消 /
+step++ / suspend / should_continue / LoopFinished）归框架，驱动本类 ``run_step()``
+（一步的产品步体）。每个覆写点是框架钩子的**直接实现**（``plan_step`` /
 ``build_request`` / ``on_chunk`` / ``on_event`` / ``on_stream_end`` / ``build_reply``
 / ``prepare_dispatch`` / ``before_tool`` / ``after_execute`` / ``after_tool`` /
 ``build_tool_message`` / ``on_step_end`` / ``on_cancelled`` / ``on_loop_end`` /
@@ -307,7 +307,7 @@ def stage_authorization_suspend(
     """通用授权挂起落库（批量标题授权 / 档 B 对话访问授权共用；与 ask/safety 的挂起段同构）。
 
     截断挂起 tool_call 之后未执行的尾部 tool_calls（避免 wire 悬空被误读为「已取消」）、
-    写内核挂起标记（``marker`` 自带 kind + 定位信息，run_id 空则由 Runner.drive 终态补写）、
+    写框架挂起标记（``marker`` 自带 kind + 定位信息，run_id 空则由 Runner.drive 终态补写）、
     按 unchanged_prefix_len 快路径落库。调用方随后 ``return Interaction.suspend(marker)`` —— run
     真正收尾结束、active run 撤下（不占槽），决策到达后由续起 run 重入。"""
     suspend_tcid = tool_calls_dict[tool_index]['id'] if tool_index < len(tool_calls_dict) else None
@@ -349,7 +349,7 @@ def record_ask_user_question(
     runner: "FlopsRunner", questions: List[Any], tool_index: int, ttl_seconds: int,
 ) -> None:
     """提问登记：aq Redis 记录（客户端 GET 待答 / 自愈判活 / ``/ask/answer`` 幂等与桥接轮询的
-    落点）+ APNs 提醒。挂起提问（内核路径）与桥接提问（原地等待）共用。"""
+    落点）+ APNs 提醒。挂起提问（框架路径）与桥接提问（原地等待）共用。"""
     redis_client_user: Any = redis_clients.redis_client_user
     redis_client_user.set(
         _get_ask_user_question_key(runner.user_id, runner.conversation_id),
@@ -585,14 +585,14 @@ class RunTimeline:
 
 
 class PreflightError(RuntimeError):
-    """开场门槛不过（没有可用模型 / 供应商 Key 未配）：文案即 str(exc)，经内核 describe_error
+    """开场门槛不过（没有可用模型 / 供应商 Key 未配）：文案即 str(exc)，经框架 describe_error
     原样上 Error 帧，终态 FAILED。曾是发 Error 帧后 return DONE（loop 外壳消融第 4 步改）。"""
 
 
 class FlopsRunner(Runner):
-    """Flops 的一轮对话执行。**内核 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
-    步循环（取消 / step++ / should_continue / 收束 + 终帧）归内核，
-    产品只提供一步的步体（run_step）与内核钩子的直接覆写。emit 经
+    """Flops 的一轮对话执行。**框架 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
+    步循环（取消 / step++ / should_continue / 收束 + 终帧）归框架，
+    产品只提供一步的步体（run_step）与框架钩子的直接覆写。emit 经
     ``FlopsRunner.emit`` 序列化为 SSE 字节。
     """
 
@@ -741,10 +741,10 @@ class FlopsRunner(Runner):
         self.final_conversation: Any = None
         self.final_messages: Any = None
 
-    # ── 内核 drive() 直接驱动本类 ────────────────────────────────────────────
+    # ── 框架 drive() 直接驱动本类 ────────────────────────────────────────────
     #
     # drive() = accept_query（no-op）→ on_loop_start（默认）→ loop（外壳，内含
-    # 内核 Runner.loop() 步循环驱动 run_step）→ finalize → run.finish。
+    # 框架 Runner.loop() 步循环驱动 run_step）→ finalize → run.finish。
 
     @override
     async def accept_query(self) -> None:
@@ -755,14 +755,14 @@ class FlopsRunner(Runner):
 
     @override
     async def finalize(self, status: RunStatus) -> None:
-        """内核 drive() 在 loop() 之后调本方法：记忆经内核 seam
+        """框架 drive() 在 loop() 之后调本方法：记忆经框架 seam
         ``Agent.schedule_remember``（后台、失败不影响本轮）。
 
         只在整轮**正常收束**（status=DONE 且 on_loop_end 已落 final_*）时蒸馏 ——
         挂起 / 取消 / plan.stop 的半截轮 final_* 为空或状态非 DONE，不进
-        长期记忆。落库不走内核默认 persist：产品各保存点已细粒度落库。
+        长期记忆。落库不走框架默认 persist：产品各保存点已细粒度落库。
         本轮收场也在此（loop 外壳消融第 3 步，原外壳 finally 前半段）：会话日志关闭、用量/代理
-        上下文撤销、TTS 收尾（放在内核 run.finish 之前，确保即便 finish 抛也已通知合成器）、
+        上下文撤销、TTS 收尾（放在框架 run.finish 之前，确保即便 finish 抛也已通知合成器）、
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
         self._reset_step_contexts()
@@ -810,14 +810,14 @@ class FlopsRunner(Runner):
         if agent is None:
             return
         # last_run_id 是产品子类 FlopsSession（conversation_system/flops_session.py）的字段，
-        # 内核基类 Session 类型上不可见。
+        # 框架基类 Session 类型上不可见。
         cast(Any, self.session).last_run_id = self.chat_run_id or ""
         agent.schedule_remember(self.session)
 
     @override
     async def emit(self, event: Any) -> None:
-        """序列化边界（GAP-1）：内核事件对象 → SSE 字符串（``_event_to_wire``），已是
-        字符串的帧透传；再落入内核 ``run.emit`` → coalescer → 订阅者。
+        """序列化边界（GAP-1）：框架事件对象 → SSE 字符串（``_event_to_wire``），已是
+        字符串的帧透传；再落入框架 ``run.emit`` → coalescer → 订阅者。
 
         产品的 wire 形态收在这一处 —— 循环里 emit 事件对象即可，不必各处自己拼
         ``data: {...}\\n\\n``。harness 经 ``_FRAME_TAP`` 在此抓帧。
@@ -843,17 +843,17 @@ class FlopsRunner(Runner):
         await asyncio.sleep(0)
 
     def _derive_wire_tail_placeholder(self) -> bool:
-        """续写口径（continue / reload 续跑）且会话**以未完的助手回复收尾**（内核
+        """续写口径（continue / reload 续跑）且会话**以未完的助手回复收尾**（框架
         ``Session.ends_with_open_reply``，伴随元消息不参与判定）→ 对 LLM 的 wire
         末尾补一条 ZWSP 合成 user（只进 wire 不落库）。排除 assistant.tool_calls
-        在内核判据里：那是等工具结果的中间态，再注 ZWSP 会被夹进 tool 段尾巴，
+        在框架判据里：那是等工具结果的中间态，再注 ZWSP 会被夹进 tool 段尾巴，
         DeepSeek 会字面读成「用户发空消息」。"""
         internal_resume = bool(
             str((self.request_body or {}).get("internal_resume_run_id") or "").strip()
         )
         if not (self.continue_agent or internal_resume):
             return False
-        return self.session is not None and self.session.ends_with_open_reply  # pyright: ignore[reportUnnecessaryComparison] —— 内核基类 self.session 构造后恒非 None，保留防御式判断不做控制流精简
+        return self.session is not None and self.session.ends_with_open_reply  # pyright: ignore[reportUnnecessaryComparison] —— 框架基类 self.session 构造后恒非 None，保留防御式判断不做控制流精简
 
     async def _assemble_run_context(self) -> None:
         """pre-loop 装配（原 server.generate_response 开场段）：标题/ZWSP 事实定格 →
@@ -864,10 +864,10 @@ class FlopsRunner(Runner):
         conversation = self.session.meta
 
         # 「贡献」不是 API 概念：改名帧与续写口径的 wire 占位由本轮事实自推导 ——
-        # 前者取内核 Session 的 renamed 事实，后者看请求形态 + 历史尾部。
+        # 前者取框架 Session 的 renamed 事实，后者看请求形态 + 历史尾部。
         # 必须在入口 drain（会往尾部追加 task_event isMeta user）之前定格。
         self.stream_initial_title = (
-            self.session.take_renamed() if self.session is not None else None  # pyright: ignore[reportUnnecessaryComparison] —— 内核基类 self.session 构造后恒非 None，保留防御式判断不做控制流精简
+            self.session.take_renamed() if self.session is not None else None  # pyright: ignore[reportUnnecessaryComparison] —— 框架基类 self.session 构造后恒非 None，保留防御式判断不做控制流精简
         )
         self.inject_zwsp_user_for_llm = self._derive_wire_tail_placeholder()
 
@@ -987,11 +987,11 @@ class FlopsRunner(Runner):
 
     @override
     async def notify_history_changed(self) -> None:
-        """内核「历史变了」通知的产品 wire 实现：下发 history_revision 帧。
+        """框架「历史变了」通知的产品 wire 实现：下发 history_revision 帧。
 
-        产品粒度与内核默认不同（策略差异非缺口）：只有「流式中不可见」的持久化
+        产品粒度与框架默认不同（策略差异非缺口）：只有「流式中不可见」的持久化
         修订才广播（prepare 消费 `_history_revision` 标记并递增持久 seq，随会话
-        落库），帧在落库成功后发。无待发修订时 no-op —— 内核基类每步递增的
+        落库），帧在落库成功后发。无待发修订时 no-op —— 框架基类每步递增的
         run 内 revision 不适用产品 wire（前端契约要的是跨 run 的持久 seq）。"""
         hr = getattr(self, "_pending_history_revision", None)
         self._pending_history_revision = None
@@ -1000,12 +1000,12 @@ class FlopsRunner(Runner):
 
     @override
     async def pending_input(self) -> List[Dict[str, Any]]:
-        """内核收束点钩子（deliver="turn"）：**穿插队列**。
+        """框架收束点钩子（deliver="turn"）：**穿插队列**。
 
         穿插条目原本只在工具步的间隔点投递（``pending_step_input``），而那条路被
         ``run_step`` 的 ``if self.tool_calls:`` 与 ``on_step_end`` 的 ``had_tools``
         双重门禁挡着。于是「agent 正在吐最后一段纯文本时点立刻穿插」的条目本 run
-        无人消费，静默留到下一轮才冒出来。收束点补上同一次 poll —— 内核注释早就
+        无人消费，静默留到下一轮才冒出来。收束点补上同一次 poll —— 框架注释早就
         指明了这个位置：「在那里投递才会续跑」。
 
         复用当前 run 还活着的 K_conv（contextvar）解密，不结束 run、不重新提供密钥。
@@ -1051,7 +1051,7 @@ class FlopsRunner(Runner):
 
     @override
     async def pending_step_input(self) -> List[Dict[str, Any]]:
-        """内核间隔点钩子（deliver="step"，「最近的 loop 间隔点插入」）：穿插队列。
+        """框架间隔点钩子（deliver="step"，「最近的 loop 间隔点插入」）：穿插队列。
 
         「立刻穿插」端点把待发条移进穿插队列；本步工具跑完、下次调模型之前全量
         drain（Redis + K_conv 解密），arrival=injection。落历史与 SSE 帧序由
@@ -1064,7 +1064,7 @@ class FlopsRunner(Runner):
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """内核把到达的插话 append 进 session；这里记下本步的一批（on_step_end 发帧）并镜像到投影。"""
+        """框架把到达的插话 append 进 session；这里记下本步的一批（on_step_end 发帧）并镜像到投影。"""
         out = super().append_arrivals(arrived)
         for msg in out:
             self._mirror_to_llm(msg)
@@ -1094,7 +1094,7 @@ class FlopsRunner(Runner):
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话状态失败: {e}")
         _op, _sk, _eff, _online, _online_rn = self._step_tool_facts()
-        self.available_tools = self.visible_tools()   # 内核可见推导 + 产品能力标签（见 available_capabilities）
+        self.available_tools = self.visible_tools()   # 框架可见推导 + 产品能力标签（见 available_capabilities）
         self._opened_packages = _op
         self._skill_overlay = _sk
         # 步顶 tool_domains：挂起重入（before_step 内）要用；每个 slot 再各自刷新
@@ -1117,7 +1117,7 @@ class FlopsRunner(Runner):
     def _step_tool_facts(self) -> Tuple[List[str], List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
         """本步工具事实：(已开包, 技能 overlay, 有效工具域, 在线执行端, 在线资源节点)。
         _prepare_step 与 run 开始的预建共用，保证两处看的是同一组事实。"""
-        _op = list(self.session.opened_packages)      # 内核维护的会话状态（开关包工具改它并落盘）
+        _op = list(self.session.opened_packages)      # 框架维护的会话状态（开关包工具改它并落盘）
         _sk = list(self.session.overlay_packages)     # 技能激活叠加的包（FlopsSession 映射到 skill_tool_package_overlay）
         _eff = list(self.session.effective_packages)
         _online = _list_online_local_executors(self.user_id)
@@ -1174,9 +1174,9 @@ class FlopsRunner(Runner):
         self._pkg_catalog, self._opened_prompts, self._runtime_ctx = _pkg_catalog, _opened_prompts, _runtime
         # 记忆去重参照 = 去掉人设与记忆的 system —— 与实际注入的平台各段是同一份，不另拼。
         _mem_ref = self.build_system_prompt("", "").strip()
-        # 身份组装走内核形状：Runner 从 Agent **读**文本，再由可覆写的 build_system_prompt
+        # 身份组装走框架形状：Runner 从 Agent **读**文本，再由可覆写的 build_system_prompt
         # 组织成 system。人设 = FlopsAgent.persona（SOUL 按绑定 agent 动态读）；记忆 =
-        # Memory seam（reference_text 是产品去重参照，内核签名无此槽，故直调 seam）；
+        # Memory seam（reference_text 是产品去重参照，框架签名无此槽，故直调 seam）；
         # 平台各段（规则/工具包/技能/运行时上下文…）的输入每步变，挂到 self 供 build_system_prompt 取用。
         # 字节与 prompts.build_chat_system_prompt_content 逐字相同（golden system 锁）。
         from .flops_memory import FlopsAgent, FlopsMemory   # 延迟：flops_memory 反向 import 本模块
@@ -1210,14 +1210,14 @@ class FlopsRunner(Runner):
 
     @override
     def visible_tools(self) -> List[Dict[str, Any]]:
-        """内核可见推导之上只做一件产品事：按执行端能力裁 local_exec_command 的 conda / WSL 字段。"""
+        """框架可见推导之上只做一件产品事：按执行端能力裁 local_exec_command 的 conda / WSL 字段。"""
         return project_tools_for_caps(super().visible_tools(), getattr(self, "_online_executors", []) or [])
 
     @override
     def build_system_prompt(self, agent_soul: str, agent_memory: str) -> str:
-        """Flops 的 system 组织（内核 Runner.build_system_prompt 覆写）—— 各段平铺。
+        """Flops 的 system 组织（框架 Runner.build_system_prompt 覆写）—— 各段平铺。
 
-        连接约定与内核默认一致：每段 strip、空段跳过、段间空一行。2026-09-07 规范化前
+        连接约定与框架默认一致：每段 strip、空段跳过、段间空一行。2026-09-07 规范化前
         各段接缝是 2~5 个换行不等（历史攒出来的），规范化只动空行、不动内容；golden
         的 *.system.txt 随之重录。run 外的预览/估算路径（prompts.build_chat_system_platform_tail /
         build_chat_system_prompt_content）须与本函数同序同拼法。
@@ -1258,7 +1258,7 @@ class FlopsRunner(Runner):
 
     @override
     async def prepare_dispatch(self, tool_calls: List[Any]) -> List[Any]:
-        """dispatch 改写 + pre-dispatch save（内核 prepare_dispatch 覆写；inline
+        """dispatch 改写 + pre-dispatch save（框架 prepare_dispatch 覆写；inline
         15266-15390 等价）：静默开包 / invoke_skill 前后插，写回 assistant 轮 +
         pending_tool_calls hash。"""
         self._dispatch_slot = 0
@@ -1326,9 +1326,9 @@ class FlopsRunner(Runner):
 
     @override
     async def before_dispatch(self) -> None:
-        """派发前落库（内核 before_dispatch 覆写）：走产品的胖保存而非内核 persist。
+        """派发前落库（框架 before_dispatch 覆写）：走产品的胖保存而非框架 persist。
         续派步 / 桥接步（resume_dispatch_only_this_step）不落：尾条要么是从存储里读出来的，
-        要么是本步凭空注入、不该预存的合成轮。派发登记本身归内核（record_dispatches）。"""
+        要么是本步凭空注入、不该预存的合成轮。派发登记本身归框架（record_dispatches）。"""
         if self.resume_dispatch_only_this_step or not self.tool_calls_dict:
             return
         if not (self.chat_run_id and redis_clients.redis_client_user):
@@ -1399,7 +1399,7 @@ class FlopsRunner(Runner):
 
     @override
     async def on_step_end(self) -> None:
-        """tool 步收尾（内核 on_step_end 覆写；inline 16136-16263 等价）：注入
+        """tool 步收尾（框架 on_step_end 覆写；inline 16136-16263 等价）：注入
         isMeta user、边界 drain、逐步保存 + history_revision 帧、pending_tool_calls
         清理、"思考中"帧、run 进度清零。纯文本步（无工具）不进。"""
         self.had_tools = bool(self.tool_calls)
@@ -1428,7 +1428,7 @@ class FlopsRunner(Runner):
             ) or []
         except Exception:
             _drained_te = []
-        # 内核间隔点投递（deliver="step"）：run_step 已经 poll 过 pending_step_input 并 append 进历史
+        # 框架间隔点投递（deliver="step"）：run_step 已经 poll 过 pending_step_input 并 append 进历史
         # （append_arrivals 同步镜像到投影），这里只负责给它们发帧。
         _drained_inj = self._step_arrivals
         self._step_arrivals = []
@@ -1540,18 +1540,18 @@ class FlopsRunner(Runner):
         except Exception as _ue:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 合并 usage_stats 失败: {_ue}", exc_info=False)
         _t_finish_save = time.time()
-        # 收尾持久化切内核细粒度 persist（胖 save 调用面退役首步，台账 2026-07-24）：
-        # - messages：内核 sync_session 三形态（追加/截断/等长换尾）只写差异 ——
+        # 收尾持久化切框架细粒度 persist（胖 save 调用面退役首步，台账 2026-07-24）：
+        # - messages：框架 sync_session 三形态（追加/截断/等长换尾）只写差异 ——
         #   「收尾只动末条」不再靠 unchanged_prefix_len 提示参数（§3.3 要它从协议消失）；
         # - meta：patch_meta 手术合并写。两个前置已盘清：① patch 无删除语义 ——
-        #   收尾流程不依赖 meta 字段删除传播（运行态标记走内核 None 约定、mirror 字段
+        #   收尾流程不依赖 meta 字段删除传播（运行态标记走框架 None 约定、mirror 字段
         #   root 本就是权威、_history_revision 从不落盘）；② 拆两步的崩溃窗口 ——
         #   与 run 内各保存点同级，可接受。均下线程（redis-py 线程安全，K_conv
         #   contextvar 随 to_thread 复制传播）。
         # 排除存储自维护字段：message_count / leaf_msg_id 由粒度原语随写维护，
         # 用内存陈旧值 patch 会回退它们。
         await asyncio.to_thread(
-            functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为内核测试用最简参考态
+            functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
         )
         _meta_fields = {
             k: v for k, v in final_conversation.items()
@@ -1565,7 +1565,7 @@ class FlopsRunner(Runner):
             _meta_fields.pop(_lk, None)
         await asyncio.to_thread(
             functools.partial(
-                self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为内核测试用最简参考态
+                self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
                 self.conversation_id, _meta_fields, owner_id=self.user_id,
             )
         )
@@ -1963,14 +1963,14 @@ class FlopsRunner(Runner):
     def _bind_request_facts(self) -> None:
         """自绑本轮请求级事实 —— 端点不再向 Runner 递任何装配参数（attach 消亡）。
 
-        身份自内核实体（session / run），请求事实自 ``self.context``（即 ChatRequest，
+        身份自框架实体（session / run），请求事实自 ``self.context``（即 ChatRequest，
         经 ``runtime.start(context=req)`` 透传），其余当场衍生。"""
         req = self.context
         self.request_id = req.request_id
         self.request_start_time = req.received_at
         self.user_id = self.session.owner_id
         self.conversation_id = self.session.session_id
-        self.chat_run_id = self.run.id if self.run is not None else ""  # pyright: ignore[reportUnnecessaryComparison] —— 内核基类 self.run 构造后恒非 None，保留防御式判断不做控制流精简
+        self.chat_run_id = self.run.id if self.run is not None else ""  # pyright: ignore[reportUnnecessaryComparison] —— 框架基类 self.run 构造后恒非 None，保留防御式判断不做控制流精简
         self.conv_key = f"conversation:{self.user_id}:{self.conversation_id}"
         self.chat_messages = self.session.messages
         self.request_body = req.body
@@ -2020,8 +2020,8 @@ class FlopsRunner(Runner):
 
     @override
     async def on_run_end(self, status: RunStatus) -> None:
-        """内核 drive() 在 run.finish() 之后调：finish 之后的释放 = _teardown_run（密钥登记 /
-        keystash 暂存）。硬取消也会到这里（内核在上抛 CancelledError 前调）；finish 自身再被取消
+        """框架 drive() 在 run.finish() 之后调：finish 之后的释放 = _teardown_run（密钥登记 /
+        keystash 暂存）。硬取消也会到这里（框架在上抛 CancelledError 前调）；finish 自身再被取消
         （SIGTERM）则不调 —— 密钥登记留给 recovery。"""
         await self._teardown_run()
 
@@ -2031,7 +2031,7 @@ class FlopsRunner(Runner):
         CancelledError → 本方法不执行 —— 密钥登记留给 recovery，设计如此，勿对
         BaseException 强行兜底。"""
         rid = self.chat_run_id
-        # active 指针撤下已归内核（Runner.drive 终态守卫清除 + on_session_run_cleared
+        # active 指针撤下已归框架（Runner.drive 终态守卫清除 + on_session_run_cleared
         # 产品钩子做 unread/inbox 广播）；teardown 不再自清。
         inflight_run_keys.pop(rid, None)
         keys = self.keys or {}
@@ -2045,7 +2045,7 @@ class FlopsRunner(Runner):
                 pass
 
 
-    # ── 内核钩子的产品覆写（内核 run_step / loop 直接驱动，无 _h_* 间接层）──────
+    # ── 框架钩子的产品覆写（框架 run_step / loop 直接驱动，无 _h_* 间接层）──────
 
     @override
     async def plan_step(self) -> StepPlan:
@@ -2059,7 +2059,7 @@ class FlopsRunner(Runner):
             # 直接收束 —— 绝不能空着往下走，否则模型对着旧历史重答一遍。
             return StepPlan.finish("send_queue_empty")
         if self.step == 0 and self.query is not None and self.query.by is Contributor.ANSWER:
-            # 续起：内核把回应（经 resolve_interaction）注入成挂起工具的结果、清标记、落库、发
+            # 续起：框架把回应（经 resolve_interaction）注入成挂起工具的结果、清标记、落库、发
             # InteractionResolved；没有可应用的待答交互（决策未定 / 标记已清 / 已应答）则收束本 run，
             # 不调模型 —— 否则挂起轮尾部悬空的 tool_call 会被 wire 兜底补成占位、模型误判「已取消」。
             if not await self.apply_answer():
@@ -2077,7 +2077,7 @@ class FlopsRunner(Runner):
             self._rebuild_wire_snapshot_after_resume()
         return await self._plan_step_bridges()
 
-    # ── 人在回路（内核交互协议的产品侧）────────────────────────────────────
+    # ── 人在回路（框架交互协议的产品层）────────────────────────────────────
 
     @override
     def interaction_marker(self, call: Any, index: int, req: InteractionRequest) -> Dict[str, Any]:
@@ -2117,7 +2117,7 @@ class FlopsRunner(Runner):
 
     @override
     def reply_rescue_plan(self):
-        """静默救回通道按模型选（内核钩子覆写）：DeepSeek 直连走 chat prefix
+        """静默救回通道按模型选（框架钩子覆写）：DeepSeek 直连走 chat prefix
         completion（实测通过），其余供应商尾部 system 提示兜底。
 
         DeepSeek 的 prefix 与 function call 全方位互斥（wire 历史含 tool_calls/
@@ -2144,7 +2144,7 @@ class FlopsRunner(Runner):
     async def _plan_step_bridges(self) -> StepPlan:
         """步顶桥接注入 → SKIP_LLM，否则 PROCEED（原基类 before_step 体）。
 
-        1. 重启续派 —— 内核 resume_dispatch_plan 判定（尾条 assistant.tool_calls 悬空 +
+        1. 重启续派 —— 框架 resume_dispatch_plan 判定（尾条 assistant.tool_calls 悬空 +
            RunStore 派发登记）→ 直接派发既有调用，跳过 LLM。
         2. ask_user_question 桥接 —— staged 的子 agent 提问 → 注入合成 ask_user_question。
         3. subagent_continue 桥接 —— staged 的用户答案 → 注入合成 subagent_continue。
@@ -2155,7 +2155,7 @@ class FlopsRunner(Runner):
         llm_messages = self.llm_messages
         self.resume_dispatch_only_this_step = False
 
-        # 1) 重启续派（内核判定：尾条 assistant.tool_calls + RunStore 派发登记）。
+        # 1) 重启续派（框架判定：尾条 assistant.tool_calls + RunStore 派发登记）。
         #    产品这边只需把尾条认领为本步的 assistant 轮、标记本步不调 LLM。
         resumed = self.resume_dispatch_plan(messages)
         if resumed is not None:
@@ -2281,7 +2281,7 @@ class FlopsRunner(Runner):
         # 其余 system 转 user（比 gateway 归并更彻底——转后除首条无任何 system）。云模型零拷贝跳过。
         call_messages = convert_nonfirst_system_to_user_for_local_models(call_messages, model_for_user)
         call_messages = balance_tool_calls_for_wire(call_messages)
-        # 静默救回注入（内核 apply_reply_rescue，wire-only）：放在全部 wire 整形
+        # 静默救回注入（框架 apply_reply_rescue，wire-only）：放在全部 wire 整形
         # 之后，注入的 prefill/system 引导不被整形误伤；请求落盘日志因此也包含
         # 引导原文。除 messages 外的键是请求级覆盖（如 DeepSeek prefix completion
         # 切 beta 端点的 api_base），组装 completion_kw 后最后并入。
@@ -2484,11 +2484,11 @@ class FlopsRunner(Runner):
 
     @override
     async def on_loop_start(self) -> None:
-        """内核 drive() 在 loop() 之前调：**本轮开场**（loop 外壳消融第 2 步，原外壳开场段
+        """框架 drive() 在 loop() 之前调：**本轮开场**（loop 外壳消融第 2 步，原外壳开场段
         原样迁此）—— 请求事实绑定 → TTS 合成器 → prelude 帧 → pre-loop 装配
         （``_assemble_run_context``：标题/ZWSP 事实、bound_agent、system 预建与尺寸、压缩、
         入口 drain、llm_messages）→ 模型 / 用量追踪 / 代理环境（跨越整个循环，挂 self，
-        ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：内核 ``drive`` 记
+        ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
         request_id = self.request_id
@@ -2522,7 +2522,7 @@ class FlopsRunner(Runner):
         logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
 
         # ── 门槛（loop 外壳消融第 4 步：曾是发 Error 帧后 return DONE，现抛 PreflightError →
-        #    内核 drive 记 FAILED、经 describe_error 原文发 Error 帧；store 里如实记 failed）──
+        #    框架 drive 记 FAILED、经 describe_error 原文发 Error 帧；store 里如实记 failed）──
         # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
         if not model_for_user or not str(model_for_user).strip():
             logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
@@ -2567,16 +2567,16 @@ class FlopsRunner(Runner):
                 f"[{request_id}] context_projection_l1 SSE emit failed: {_proj_emit_err}"
             )
 
-        # 工具调用循环（见 README How the system works）— 内核 Runner.loop() 驱动 run_step
+        # 工具调用循环（见 README How the system works）— 框架 Runner.loop() 驱动 run_step
         logger.info(f"[{request_id}] {_time_offset(request_start_time)} 开始工具调用循环")
-        if self.run is not None and _executor_inflight_cancel is not None:  # pyright: ignore[reportUnnecessaryComparison] —— 内核基类 self.run 构造后恒非 None，保留防御式判断不做控制流精简
+        if self.run is not None and _executor_inflight_cancel is not None:  # pyright: ignore[reportUnnecessaryComparison] —— 框架基类 self.run 构造后恒非 None，保留防御式判断不做控制流精简
             # 打断传播到在途工具执行：stop 生效即对执行端下发 cancel_tool。
             _uid, _cid = self.user_id, self.conversation_id
             self.run.on_stop(lambda: _executor_inflight_cancel(_uid, _cid))
 
     @override
     def describe_error(self, exc: BaseException) -> str:
-        """内核 drive() 在 finalize 之前调：把本轮失败翻成用户可读文案（Error 帧的 message）。
+        """框架 drive() 在 finalize 之前调：把本轮失败翻成用户可读文案（Error 帧的 message）。
         门槛失败（PreflightError）原文即文案；其余经 llm_system.error_reporting 归类（额度 /
         模型不存在 / 上下文超长……），诊断字段与堆栈只进日志。文案记在 self._error_message
         供 finalize 的失败推送用。"""
@@ -2808,7 +2808,7 @@ class FlopsRunner(Runner):
         gate = await self._gate_tool(call)
         if gate.action is ToolAction.DENY:
             # 内联 15542-15586 帧序：DENY 槽同样走 ready(改写后)/executing/tool_start/
-            # 流开启 set{}，内核 DENY 短路不发这些帧 → 在此补齐
+            # 流开启 set{}，框架 DENY 短路不发这些帧 → 在此补齐
             tcd = self.tool_calls_dict or []
             _td: Dict[str, Any] = tcd[i] if i < len(tcd) else {"function": {}}
             _dt_fn: Dict[str, Any] = _td.get("function") or {}
@@ -3221,7 +3221,7 @@ class FlopsRunner(Runner):
         return d
 
     def _mirror_to_llm(self, msg: Dict[str, Any]) -> None:
-        """内核把消息 append 进 session（= chat_messages）；LLM 投影列表这边同步一份。"""
+        """框架把消息 append 进 session（= chat_messages）；LLM 投影列表这边同步一份。"""
         if self.llm_messages is not self.chat_messages:
             self.llm_messages.append(msg)
 
@@ -3239,7 +3239,7 @@ class FlopsRunner(Runner):
 
     async def _turn_end(self) -> TurnDecision:
         """收束点续跑判定（只在无工具步末进入 —— should_continue 的 had_tools 门禁
-        保证）：穿插队列（内核 pending_input 钩子）→ turn-end drain（任务事件）→ AUTO。
+        保证）：穿插队列（框架 pending_input 钩子）→ turn-end drain（任务事件）→ AUTO。
 
         穿插优先于任务事件：它是用户显式的「现在就要」，排在自动化事件之前。
         待发队列不在此消费 —— 它起新一轮（见 pending_input 文档）。"""
@@ -3310,13 +3310,13 @@ class FlopsRunner(Runner):
                 'conversation_id': self.conversation_id,
             }))
 
-    # ── 一步的产品步体（内核 Runner.loop() 驱动）──────────────────────────────
+    # ── 一步的产品步体（框架 Runner.loop() 驱动）──────────────────────────────
     #
-    # 内核 loop() 的外层 while（取消 / step++ / should_continue / 收束）
+    # 框架 loop() 的外层 while（取消 / step++ / should_continue / 收束）
     # 是唯一生产步循环；run_step 只承载**一步**的产品 wire 协议（ready 全前置、
     # 流式 delta、DENY 补帧、逐 chunk 取消时机、时间/布局帧…）—— 这些是 Flops
-    # 前端契约，不进通用内核。emit 经 FlopsRunner.emit 序列化为 SSE 字节。
-    # 生产固定配置内联：raise_llm_errors 恒 True（LLM 异常上抛给宿主归类）、
+    # 前端契约，不进通用框架。emit 经 FlopsRunner.emit 序列化为 SSE 字节。
+    # 生产固定配置内联：raise_llm_errors 恒 True（LLM 异常上抛给产品层归类）、
     # tools 恒 None（schemas 恒空，请求由钩子 build_request 构造）。
 
     # ── should_continue：续跑判定（工具步直通；收束点走 _turn_end → TurnDecision）──
@@ -3366,7 +3366,7 @@ class FlopsRunner(Runner):
 __all__ = ["FlopsRunner"]
 
 # 进行中 run 的 K_conv / K_agent 暂存（仅进程内存，run_id -> (kconv, kagent)）。
-# 设计：加密对话的密钥运行期一律不进 keystash，只在宿主 SIGTERM 早期 wrapper 里把
+# 设计：加密对话的密钥运行期一律不进 keystash，只在产品层 SIGTERM 早期 wrapper 里把
 # 这张表 flush 进 keystash 供新进程 recovery take。模块内存而非 Run 字段：续起 run
 # 在前奏（load+解密）阶段还没有 Run 对象，且 SIGTERM 时 worker task 的 contextvar
 # 已不可达。端点在 run_id 确定后登记；run 终态（_teardown_run）/ 续起失败 / 端点
@@ -3395,7 +3395,7 @@ def set_sse_serializer(fn: Any) -> None:
 
 
 def set_event_serializer(fn: Any) -> None:
-    """注入单事件 → SSE 字符串的产品序列化器（GAP-1）。emit 在此把内核事件对象翻成
+    """注入单事件 → SSE 字符串的产品序列化器（GAP-1）。emit 在此把框架事件对象翻成
     wire 字节；已是字符串的帧（迁移期未转换的）直接透传。"""
     global _event_to_wire
     _event_to_wire = fn
@@ -3413,7 +3413,7 @@ def set_session_log_opener(fn: Any) -> None:
     _session_log_opener = fn
 
 
-# 执行端在途任务喊停（WS 传输是宿主部署事实）：startup 经 setter 注入。
+# 执行端在途任务喊停（WS 传输是产品层部署事实）：startup 经 setter 注入。
 # run.stop() 生效时经 Run.on_stop 触发 —— 检查点轮询只能停在边界，用户机器上
 # 正在跑的子进程需要有人当场去 terminate（ARCHITECTURE.md §5 打断：Run.on_stop）。
 _executor_inflight_cancel: Any = None
@@ -3424,7 +3424,7 @@ def set_executor_inflight_cancel(fn: Any) -> None:
     _executor_inflight_cancel = fn
 
 
-# 侧栏刷新通知（进程内 SSE 基础设施在宿主）：startup 经 setter 注入。
+# 侧栏刷新通知（进程内 SSE 基础设施在产品层）：startup 经 setter 注入。
 _sidebar_refresh_notifier: Any = None
 
 

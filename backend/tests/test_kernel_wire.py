@@ -1,9 +1,9 @@
-"""内核默认 wire 序列化 —— WIRE_TYPES 词汇表 + to_sse/delivery_to_sse 契约。
+"""框架默认 wire 序列化 —— WIRE_TYPES 词汇表 + to_sse/delivery_to_sse 契约。
 
 原 TODO P0（采用成本最高的空白）：没有默认序列化时每个采用者自写上百行、
 前后端私下对齐类型表。这里钉四件事：
 
-1. **每个内核事件类都在 WIRE_TYPES 里**（新增事件漏登表 → 本测试红）；
+1. **每个框架事件类都在 WIRE_TYPES 里**（新增事件漏登表 → 本测试红）；
 2. 每类事件的 wire dict 可 JSON 化、带稳定 type；
 3. ProductEvent payload 直通（type 缺省取 kind，payload 自带 type 优先）；
 4. delivery_to_sse：实时段注入 cursor，回放段与字符串直通不注入。
@@ -28,7 +28,7 @@ def _parse(sse: str) -> dict:
 
 
 def test_every_event_class_is_in_wire_table():
-    """新增内核事件必须同步登 WIRE_TYPES —— wire type 是前端分支名，漏登=前端收到
+    """新增框架事件必须同步登 WIRE_TYPES —— wire type 是前端分支名，漏登=前端收到
     unknown_event。ProductEvent（直通）与 AgentEvent（基类）豁免。"""
     import dataclasses
     missing = []
@@ -96,7 +96,7 @@ def test_delivery_cursor_injection_and_passthrough():
 
 def test_codec_slot_and_subclass_override():
     """注入槽契约：runtime.wire 默认=官方标准版；子类覆写单方法即可换某类帧形态，
-    注入后 sse_stream 走的就是宿主 codec。"""
+    注入后 sse_stream 走的就是产品层 codec。"""
     import asyncio
     from flops_agent import Runtime, WireCodec
 
@@ -104,7 +104,7 @@ def test_codec_slot_and_subclass_override():
         def event_to_wire(self, event):
             wire = super().event_to_wire(event)
             if wire and wire.get("type") == "text_delta":
-                wire["type"] = "delta"            # 宿主自有分支名
+                wire["type"] = "delta"            # 产品层自有分支名
             return wire
 
     rt = Runtime(wire=MyCodec())

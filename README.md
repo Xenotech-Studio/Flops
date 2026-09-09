@@ -115,8 +115,8 @@ cd FlopsWeb && npm install && npm run dev
    - **返回 tool_calls** → 后端按顺序执行每个工具，把结果以「工具返回」身份追加进对话，再调一次模型；如此循环，直到模型不再调工具、只输出最终回答（默认不限步数）。
 3. 即：多轮「模型 → 可能调工具 → 把结果喂回模型」直到得到最终回复。
 
-循环本体在内核 `backend/flops_agent`（`Runner.drive` / `loop` / `run_step`），Flops 只覆写钩子；每一步在生产代码里
-落在哪见 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md) 第四站起，内核设计见
+循环本体在框架 `backend/flops_agent`（`Runner.drive` / `loop` / `run_step`），Flops 只覆写钩子；每一步在生产代码里
+落在哪见 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md) 第四站起，框架设计见
 [backend/flops_agent/docs/ARCHITECTURE.md](backend/flops_agent/docs/ARCHITECTURE.md)。
 
 ### 工具系统
@@ -140,7 +140,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 后端目录分层
 
-`backend/` 按依赖方向分五层（内核 → infra → subsystems → agent → server.py），import 只准往下指，
+`backend/` 按依赖方向分五层（框架 → infra → subsystems → agent → server.py），import 只准往下指，
 每个包同一副骨架（`__init__` 公开面、`api.py`、`data.py`、`README.md`）。规则与目录地图见
 [docs/BACKEND-LAYOUT.md](docs/BACKEND-LAYOUT.md)，`scripts/check_layers.py` 在 pre-commit 与 CI 里守它。
 
@@ -157,11 +157,11 @@ pre-commit 钩子每次提交都跑校验，GitHub Actions（`.github/workflows/
 
 ### 覆写标注
 
-继承内核类（`Runner` / `Session` / `Run` / `Agent` …）的产品类，覆写基类方法必须标 `@override`（`typing_extensions.override`，PEP 698）；标了的方法基类里必须真有。内核改名或删方法时，子类当场报错，不会悄悄变成没人调的死代码。Protocol 实现（`FlopsMemory` 这类）不是覆写，不标。
+继承框架类（`Runner` / `Session` / `Run` / `Agent` …）的产品类，覆写基类方法必须标 `@override`（`typing_extensions.override`，PEP 698）；标了的方法基类里必须真有。框架改名或删方法时，子类当场报错，不会悄悄变成没人调的死代码。Protocol 实现（`FlopsMemory` 这类）不是覆写，不标。
 
 ```bash
 python3 scripts/check_overrides.py         # 校验
 python3 scripts/check_overrides.py --fix   # 给缺标的方法补 @override 并补 import
 ```
 
-同样进 pre-commit 与 `overrides.yml`。内核自身的 pyright 门槛也开了 `reportImplicitOverride`。
+同样进 pre-commit 与 `overrides.yml`。框架自身的 pyright 门槛也开了 `reportImplicitOverride`。

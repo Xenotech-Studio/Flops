@@ -1,12 +1,12 @@
-"""ChatV2StreamCoalescer × 内核 Coalescer 协议（Run 统一第 4 步）。
+"""ChatV2StreamCoalescer × 框架 Coalescer 协议（Run 统一第 4 步）。
 
-ARCHITECTURE.md §5（执行与投递分离）的警告在此钉死：内核游标是**合并后**日志的下标，
-ChatV2StreamCoalescer 必须直接作为内核 ``Run`` 的合并器使用（一次合并），
+ARCHITECTURE.md §5（执行与投递分离）的警告在此钉死：框架游标是**合并后**日志的下标，
+ChatV2StreamCoalescer 必须直接作为框架 ``Run`` 的合并器使用（一次合并），
 而不是在它之外再合一层 —— 合两次游标就对不上，表现为重连后重复或丢帧。
 
 测试三件事：
 1. 协议一致：结构上是 ``flops_agent.engine.execution.Coalescer``，且能以类为工厂注入 Runtime。
-2. 合并语义挂进内核 Run 后成立：log 存合并段、实时订阅收原始粒度、finish 冲尾巴。
+2. 合并语义挂进框架 Run 后成立：log 存合并段、实时订阅收原始粒度、finish 冲尾巴。
 3. 游标语义：重连按合并日志下标重放，段边界处不重不漏。
 """
 import asyncio
@@ -34,7 +34,7 @@ def parse(chunk):
 
 def test_structural_conformance():
     assert isinstance(ChatV2StreamCoalescer(), Coalescer), \
-        "ChatV2StreamCoalescer 不再满足内核 Coalescer 协议（feed/flush）"
+        "ChatV2StreamCoalescer 不再满足框架 Coalescer 协议（feed/flush）"
     print("test_structural_conformance OK")
 
 
@@ -46,7 +46,7 @@ def test_runtime_accepts_class_as_factory():
     print("test_runtime_accepts_class_as_factory OK")
 
 
-# ── 2. 挂进内核 Run 的合并语义 ───────────────────────────────────────────────
+# ── 2. 挂进框架 Run 的合并语义 ───────────────────────────────────────────────
 
 async def _drive_run(chunks, *, coalescer=None):
     """把 chunks 依次 emit 进一个 Run，返回 (run, 实时订阅收到的事件列表)。"""

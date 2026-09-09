@@ -1,4 +1,4 @@
-"""SampleDeepseekClient 的 SSE 解析单测（无网络）—— chunk 形状必须与内核累积器对齐。"""
+"""SampleDeepseekClient 的 SSE 解析单测（无网络）—— chunk 形状必须与框架累积器对齐。"""
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 

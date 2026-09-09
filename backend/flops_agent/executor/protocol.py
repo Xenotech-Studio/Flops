@@ -7,7 +7,7 @@
 握手（执行端 → server → 执行端）
     ``auth``：执行端报到，带 ``device_id`` / ``device_name`` / ``capabilities``（能力标签，
     与 :meth:`Runner.available_capabilities` 的标签同一词汇）；server 回 ``auth_ok`` 或
-    ``auth_fail``。鉴权凭据与其它字段由宿主追加（``extra``）。
+    ``auth_fail``。鉴权凭据与其它字段由产品层追加（``extra``）。
 
 派发（server → 执行端）
     ``run_tool``：``task_id`` + ``tool_name`` + ``arguments``。``task_id`` 由 server 生成、
@@ -51,7 +51,7 @@ TERMINAL_TYPES = frozenset({RESULT, FAILED})
 # ── server → 执行端 ────────────────────────────────────────────────────────
 
 def run_tool(task_id: str, tool_name: str, arguments: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
-    """派发一次工具调用。``extra`` 是宿主随派发附带的部署事实（会话 id、密钥 blob…）。"""
+    """派发一次工具调用。``extra`` 是产品层随派发附带的部署事实（会话 id、密钥 blob…）。"""
     msg: Dict[str, Any] = {"type": RUN_TOOL, "task_id": task_id, "tool_name": tool_name, "arguments": arguments}
     msg.update(extra)
     return msg

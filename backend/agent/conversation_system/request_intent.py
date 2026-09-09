@@ -188,7 +188,7 @@ class ChatRequest:
     authorization: str = ""
     received_at: float = 0.0
     request_id: str = ""
-    # 重答锚（协议解析在此收口；语义执行是内核会话操作）
+    # 重答锚（协议解析在此收口；语义执行是框架会话操作）
     after_user_index: Optional[int] = None
     regenerate_after_task_id: str = ""
     confirm_truncate: bool = False

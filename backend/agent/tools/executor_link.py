@@ -1,6 +1,6 @@
-"""执行端投递中枢的产品接线：内核 ``ExecutorLink`` + Redis 版 ``DispatchLedger``。
+"""执行端投递中枢的产品接线：框架 ``ExecutorLink`` + Redis 版 ``DispatchLedger``。
 
-机制在内核（``flops_agent.executor.link``：派发、等结果、去重、暂存、ack）；这里只有
+机制在框架（``flops_agent.executor.link``：派发、等结果、去重、暂存、ack）；这里只有
 部署事实 —— 两张跨进程小表放在哪、活多久：
 
 - ``executor_result_dedup:{task_id}``  str，TTL 1h：已收过终态的 task_id（执行端 outbox 重发去重）

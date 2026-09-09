@@ -7,7 +7,7 @@
 2. 不可重试异常（如 400）→ 立即 FAILED，LLM 只调一次；
 3. 连续失败耗尽 ``max_attempts`` → FAILED，LLM 恰好调 max_attempts 次；
 4. 未配置策略（默认）→ 维持旧行为：失败即终止；
-5. 生产 runner（FlopsRunner）真的走内核重试 —— 它曾整个覆写 stream_llm 把重试吃掉，
+5. 生产 runner（FlopsRunner）真的走框架重试 —— 它曾整个覆写 stream_llm 把重试吃掉，
    而 1-4 全驱动裸 Runner 故一路全绿。
 
 不碰网络与数据库。
@@ -163,7 +163,7 @@ def test_cancelled_error_never_retried():
 #  生产路径（FlopsRunner）：重试编排必须真的跑到
 #
 #  上面的用例全驱动裸 Runner —— 而生产挂的是 FlopsRunner。它曾整个覆写
-#  stream_llm（无重试的老实现），于是内核的重试循环一次都没执行过：契约测试全绿，
+#  stream_llm（无重试的老实现），于是框架的重试循环一次都没执行过：契约测试全绿，
 #  线上照样一断就失败。这一节直接驱动 FlopsRunner。
 # ─────────────────────────────────────────────────────────────────────────────
 import json  # noqa: E402
@@ -204,7 +204,7 @@ def _mk_flops_runner(llm, policy=None):
 
 
 def test_flops_runner_uses_kernel_stream_llm():
-    """产品 runner 不得覆写 stream_llm / consume_stream —— 覆写即把内核重试整个吃掉（回归护栏）。"""
+    """产品 runner 不得覆写 stream_llm / consume_stream —— 覆写即把框架重试整个吃掉（回归护栏）。"""
     from agent.conversation_system.flops_runner import FlopsRunner
 
     assert FlopsRunner.stream_llm is Runner.stream_llm
@@ -212,7 +212,7 @@ def test_flops_runner_uses_kernel_stream_llm():
 
 
 def test_flops_runner_retries_midstream_drop():
-    """生产 runner 走内核重试：整步重发 + llm_retrying 帧 + 正文取重发后的完整版。"""
+    """生产 runner 走框架重试：整步重发 + llm_retrying 帧 + 正文取重发后的完整版。"""
     llm = ScriptedLLM(
         ([chunk(content="你")], _StreamBroken(503)),
         ([chunk(content="你好"), chunk(content="世界")], None),
@@ -226,7 +226,7 @@ def test_flops_runner_retries_midstream_drop():
     assert retries[0].attempt == 1 and retries[0].partial_len == 1
     # 客户端拿到的就是 llm_retrying 帧
     assert '"llm_retrying"' in to_sse(retries[0])
-    # 内核落位 + 产品累积器都只剩重发后的完整正文（半截「你」已被复位丢弃）
+    # 框架落位 + 产品累积器都只剩重发后的完整正文（半截「你」已被复位丢弃）
     assert r.assistant_text == "你好世界"
     assert r.assistant_message == "你好世界"
 
