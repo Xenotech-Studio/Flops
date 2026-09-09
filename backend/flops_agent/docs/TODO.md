@@ -52,6 +52,17 @@ patch_meta 落盘 + 从历史重放）；开关包导航工具内核自带；`Ru
 扁平 `Runtime(tools=…)` 是登记进根包的语法糖，默认执行器走注册表。产品只剩：包声明与能力标签、
 `flops_capabilities`（执行端 / 资源节点 / 模型视觉 → 标签）、`local_exec_command` 一处投影。
 
+### 执行端投递协议 + 重启步内续派归内核　`[✅ 2026-09-09]`
+`flops_agent.executor`：server ↔ 执行端消息词汇（`protocol`）与 server 侧投递中枢 `ExecutorLink`
+（派发 / 等结果 / 终态按 task_id 去重 / 无人等待时暂存 / ack；`DispatchLedger` 协议承载跨进程的两张表）。
+`RunStore` 加派发登记三个可选方法；`Runner` 派发前 `before_dispatch`（落库）+ `record_dispatches`，
+续起首步 `resume_dispatch_plan` 接着派不问模型，登记经 `ToolContext.resume_of` 交执行器
+（`ctx.record_dispatch()` 回写远端 task_id）。Flops：`_plan_step_bridges` 续派支、两个 resume
+contextvar、server.py 的 dedup / park / pending_tool_calls 读写全部退役，`ws_executor` 与
+`_send_run_tool_and_wait_stream` 收缩成 WS 接线（`agent/tools/executor_link.py` 的 Redis ledger）。
+**余**：设备目录（报到 / 能力 / 在线）与路由决策（发给哪台）仍在产品 `executor_*.py` 与 `ws_executor`
+鉴权段；进程内基础工具包（run_command / read_file…）内核仍无 —— 裸 agent 跑不出执行能力。
+
 ### 人在回路归内核（`InteractionRequest` / `ANSWER` 续起）　`[✅ 2026-09-08]`
 挂起与续起从产品 staging 收进内核（ARCHITECTURE §2.7）：工具 handler 返回
 `InteractionRequest(kind, payload)` → 内核记标记、截尾（改动条单独重写）、发

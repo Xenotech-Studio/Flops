@@ -73,16 +73,19 @@ run 只打 `interrupted` 标等 recovery，续跑后就像没发生过。
 
 reload 命中「已派发 tool_calls、结果未收齐」时，不能让新进程重新调 LLM 再发一遍工具（重复执行）。三段协议：
 
-### A. Server ACK + 去重（server.py `ws_executor` handler）
+### A. Server ACK + 去重（内核 `ExecutorLink`，server.py `ws_executor` 只做 WS 接线）
 
 ```
 Executor → Server   result {task_id, result} / failed {task_id, error}
 Server → Executor   tool_result_ack {task_id}
 ```
 
-每次收到 result：查 `executor_result_dedup:{task_id}`（TTL 1h），重复的只回 ACK；首次则记 dedup、推给等待中的
-worker 队列，worker 不在（已退 / 未注册）就 park 到 `executor_result_park:{task_id}`（TTL 1h）。不论重复与否都回
-ACK，让执行端删 outbox 条目。
+消息词汇在 [flops_agent/executor/protocol.py](../backend/flops_agent/executor/protocol.py)；收包逻辑在
+[flops_agent/executor/link.py](../backend/flops_agent/executor/link.py) `ExecutorLink.receive`：终态按 `task_id`
+去重，首次则推给等待中的派发协程，没人等（worker 已退 / 续起的 run 还没重新登记）就暂存；不论重复与否都返回
+ACK，`ws_executor` 原样发回让执行端删 outbox 条目。去重表与暂存区要跨进程存活，是 `DispatchLedger` 协议，
+Flops 的 Redis 实现在 [executor_link.py](../backend/agent/tools/executor_link.py)
+（`executor_result_dedup:{task_id}` / `executor_result_park:{task_id}`，各 TTL 1h）。
 
 ### B. Executor outbox（[result_outbox.py](../FlopsDesktop/python_core/executor/result_outbox.py)）
 
@@ -91,20 +94,21 @@ SQLite `~/.flops-desktop/executor_outbox.db`，单表 `outbox(task_id PK, payloa
 留着；收到 `tool_result_ack` 即 `outbox.ack`；每次重连 `auth_ok` 后先按 `created_at` 回放全部 pending，再接新
 `run_tool`；`prune_old(24h)` 清死信。结果因此永远不丢。
 
-### C. 服务端步内续派（[flops_runner.py](../backend/agent/conversation_system/flops_runner.py) `_plan_step_bridges`）
+### C. 服务端步内续派（内核 `Runner` 派发登记 + `ExecutorLink.dispatch(resume=True)`）
 
-派发 tool_calls 前先把带 `assistant.tool_calls` 的 messages 落库，并写 `pending_tool_calls:{run_id}` Redis hash
-（`tool_call_id → {tool_name, device_id, dispatched_at, task_id}`，`task_id` 在 `execute_tool` 生成后 merge 进去；
-step 末收齐后 DEL）。续起 run 的 step 0：尾条是 `assistant.tool_calls` 且 hash 存在 → `StepPlan.dispatch(旧 tool_calls)`
-跳过 LLM，同时把 `tool_call_id` 集合与 `task_id` 集合各设进一个 ContextVar（`_executor_resume_tool_call_ids` /
-`_executor_resume_task_ids`）。
+内核派发前先 `before_dispatch`（落库带 `assistant.tool_calls` 的那一轮；Flops 覆写为自己的胖保存）再
+`record_dispatches`：经 `RunStore.record_dispatch` 登记 `tool_call_id → {tool_name, dispatched_at}`；执行端路由拿到
+`task_id` / `device_id` 后经 `ToolContext.record_dispatch` 合并进同一条记录；step 末 `settle_dispatches` 清掉。
+Flops 的 `ChatV2RunStore` 把登记落在 `pending_tool_calls:{run_id}` Redis hash（TTL 30min）。
 
-下游据此识别「续派不是新发」：`execute_tool` 命中旧 `tool_call_id` 时从 hash 反查旧 `task_id + device_id`，跳过在线 /
-能力检查直接进 `_send_run_tool_and_wait_stream`（reload 后执行端还在重连，在线表是空的）；后者命中旧 `task_id`
-时先 drain park，没有就登记队列等 outbox 回放，**不再发 `run_tool`**。
+续起 run 的 step 0：内核 `Runner.resume_dispatch_plan` 看尾条是 `assistant.tool_calls` 且登记还在 →
+`StepPlan.dispatch(旧 tool_calls)` 跳过 LLM，并把每条登记挂到 `ToolContext.resume_of` 交给执行器。
+`_execute_via_executor` 看到 `resume_of` 就跳过在线 / 能力检查（reload 后执行端还在重连，在线表是空的），拿记录里的
+旧 `task_id + device_id` 调 `_send_run_tool_and_wait_stream(resume=True)` → `ExecutorLink.dispatch(resume=True)`：先取
+暂存的终态，没有就登记等待、等 outbox 回放，**不再发 `run_tool`**。
 
 两个 ID 别混：`tool_call_id` 是 LLM 生成、写进 messages 后跨 reload 稳定；`task_id` 是每次派发新生成、只在执行端与
-outbox 里出现。把两者关联起来的只有那个 hash。
+outbox 里出现。把两者关联起来的只有那条派发记录。
 
 ### 协同时序
 
@@ -124,7 +128,7 @@ T5  worker 拿到 result → 后续 step 正常
 | 执行端长期不重连 | 等到工具超时（默认 24h）→ tool error → LLM 决定重试 |
 | dedup TTL（1h）已过再回放 | 当新 result 处理；同一 task_id 不会有两个 worker 同时等 |
 | park TTL（1h）已过 | 进队列等 outbox 回放；执行端 outbox 条目 24h 内会重发 |
-| hash 里只有 tool_call_id 没 task_id（落库后、`execute_tool` 前那一瞬 reload） | 回落正常派发（重新生成 task_id）；若旧 `run_tool` 其实已发出，执行端无客户端去重，可能重复执行 —— 已知边界 |
+| 派发记录里只有 tool_call_id 没 task_id（落库后、执行器登记前那一瞬 reload） | 回落正常派发（重新生成 task_id）；若旧 `run_tool` 其实已发出，执行端无客户端去重，可能重复执行 —— 已知边界 |
 
 ---
 

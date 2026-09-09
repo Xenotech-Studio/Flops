@@ -36,6 +36,7 @@ packages = [
     "flops_agent",
     "flops_agent.engine",
     "flops_agent.entities",
+    "flops_agent.executor",
     "flops_agent.seams",
     "flops_agent.tools",
     "flops_agent.crypto",

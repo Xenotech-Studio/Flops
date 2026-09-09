@@ -78,7 +78,9 @@ run = runtime.start(session, query, keys=request_keys, context=req)
 | `Event` | 类型化的产出（TextDelta / ToolResult / LoopFinished …） |
 
 seam 协议（产品实现、内核注入）：`LLMStreamClient` / `Database` / `RunStore` /
-`ConversationStore` / `ToolExecutor` / `Coalescer` / `Memory`。
+`ConversationStore` / `ToolExecutor` / `Coalescer` / `Memory` / `DispatchLedger`。
+工具跑在用户机器上时的投递协议与 server 侧投递中枢（派发 / 去重 / 暂存 / ack / 重启续派）
+在 `flops_agent.executor`，传输与设备目录由宿主接线。
 
 ## 文档地图
 

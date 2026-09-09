@@ -24,7 +24,6 @@ from __future__ import annotations
 from typing_extensions import override
 import asyncio
 import functools
-import contextvars
 import json
 import logging
 import time
@@ -213,21 +212,6 @@ CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 # 批量标题解密授权（list_conversations 挂起式 block-wait）等用户决策的超时秒数；
 # 超时 → 返回密文标题列表（不阻断 agent 太久）。带 titles-keepalive 心跳防网关断连。
 _TITLES_WAIT_SECONDS = 300.0
-
-
-def pending_tool_calls_key(run_id: str) -> str:
-    """Phase-5.C：run 的未收齐工具派发登记（Redis HASH）。原 server._pending_tool_calls_key。"""
-    return f"pending_tool_calls:{run_id}"
-
-
-# Phase-5.C resume 的请求内传递：本步以旧 run_id 接管派发时，执行端路由据此识别
-# "这些 tool_call/task 是续跑不是新发"。原 server 同名 contextvars（server 侧旧名重绑）。
-_executor_resume_tool_call_ids: contextvars.ContextVar["frozenset[str]"] = contextvars.ContextVar(
-    "_executor_resume_tool_call_ids", default=frozenset()
-)
-_executor_resume_task_ids: contextvars.ContextVar["frozenset[str]"] = contextvars.ContextVar(
-    "_executor_resume_task_ids", default=frozenset()
-)
 
 
 def _format_ask_answers_for_subagent(answers: Any) -> str:
@@ -1104,9 +1088,6 @@ class FlopsRunner(Runner):
         self._reset_stream_state()
         self._dispatch_slot = 0
         self._in_dispatch = False
-        # resume ContextVar 每步复位（inline 14341-14342）
-        _executor_resume_tool_call_ids.set(frozenset())
-        _executor_resume_task_ids.set(frozenset())
         # 会话级字段刷新 + 可用工具（inline 14254-14293）
         try:
             _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
@@ -1332,36 +1313,6 @@ class FlopsRunner(Runner):
             if tcd and isinstance(_asst, dict) and _asst.get("role") == "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
                 _asst["tool_calls"] = tcd
                 self.assistant_msg = _asst
-            # pre-dispatch save + pending_tool_calls hash（inline 15358-15390）
-            if tcd and self.chat_run_id and redis_clients.redis_client_user:
-                try:
-                    _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
-                    self.session.meta["messages"] = self.chat_messages
-                    self.session.meta["updated_at"] = datetime.now().isoformat()
-                    await asyncio.to_thread(
-                        _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
-                    )
-                    _pending_key = pending_tool_calls_key(self.chat_run_id)
-                    _now_iso = datetime.now().isoformat()
-                    _pending_map: Dict[str, str] = {}
-                    for _td in tcd:
-                        _tid = str((_td.get("id") or "")).strip()
-                        if not _tid:
-                            continue
-                        _fn: Dict[str, Any] = _td.get("function") or {}
-                        _pending_map[_tid] = json.dumps({
-                            "tool_name": _fn.get("name") or "",
-                            "device_id": self.active_device_id or "",
-                            "dispatched_at": _now_iso,
-                        }, ensure_ascii=False)
-                    if _pending_map:
-                        redis_clients.redis_client_user.hset(_pending_key, mapping=_pending_map)
-                        redis_clients.redis_client_user.expire(_pending_key, 1800)
-                except Exception as _e:
-                    logger.warning(
-                        f"[{self.request_id}] {_time_offset(self.request_start_time)} "
-                        f"pre-dispatch save / pending_tool_calls write failed: {_e}"
-                    )
         def _td_to_namespace(_td: Dict[str, Any]) -> SimpleNamespace:
             _fn: Dict[str, Any] = _td.get("function") or {}
             return SimpleNamespace(
@@ -1372,6 +1323,28 @@ class FlopsRunner(Runner):
                 ),
             )
         return [_td_to_namespace(_td) for _td in self.tool_calls_dict]
+
+    @override
+    async def before_dispatch(self) -> None:
+        """派发前落库（内核 before_dispatch 覆写）：走产品的胖保存而非内核 persist。
+        续派步 / 桥接步（resume_dispatch_only_this_step）不落：尾条要么是从存储里读出来的，
+        要么是本步凭空注入、不该预存的合成轮。派发登记本身归内核（record_dispatches）。"""
+        if self.resume_dispatch_only_this_step or not self.tool_calls_dict:
+            return
+        if not (self.chat_run_id and redis_clients.redis_client_user):
+            return
+        try:
+            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+            self.session.meta["messages"] = self.chat_messages
+            self.session.meta["updated_at"] = datetime.now().isoformat()
+            await asyncio.to_thread(
+                _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
+            )
+        except Exception as _e:
+            logger.warning(
+                f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+                f"pre-dispatch save failed: {_e}"
+            )
 
     def _stage_tool_slot(self, i: int) -> None:
         """per-slot staging（inline 15438-15528 等价）。"""
@@ -1472,11 +1445,7 @@ class FlopsRunner(Runner):
                 _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
             )
             _save_ok = True
-            if self.chat_run_id and redis_clients.redis_client_user:
-                try:
-                    redis_clients.redis_client_user.delete(pending_tool_calls_key(self.chat_run_id))
-                except Exception:
-                    pass
+            self.settle_dispatches()
         except Exception as e:
             logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 保存步骤到 Redis 失败: {e}")
             try:
@@ -2175,67 +2144,31 @@ class FlopsRunner(Runner):
     async def _plan_step_bridges(self) -> StepPlan:
         """步顶桥接注入 → SKIP_LLM，否则 PROCEED（原基类 before_step 体）。
 
-        1. Phase-5.C resume —— step 0 且尾条 assistant.tool_calls 悬空 + Redis
-           pending_tool_calls 存在 → 直接派发既有调用（设 resume contextvars），跳过 LLM。
+        1. 重启续派 —— 内核 resume_dispatch_plan 判定（尾条 assistant.tool_calls 悬空 +
+           RunStore 派发登记）→ 直接派发既有调用，跳过 LLM。
         2. ask_user_question 桥接 —— staged 的子 agent 提问 → 注入合成 ask_user_question。
         3. subagent_continue 桥接 —— staged 的用户答案 → 注入合成 subagent_continue。
         """
-        step = self.step
         request_id = self.request_id
         request_start_time = (self.request_start_time or 0.0)
-        chat_run_id = (self.chat_run_id or "")
         messages = self.chat_messages
         llm_messages = self.llm_messages
         self.resume_dispatch_only_this_step = False
-        redis_client = redis_clients.redis_client_user
 
-        # 1) Phase-5.C resume
-        if step == 0 and chat_run_id and redis_client and messages:
-            _last_msg = messages[-1] if isinstance(messages[-1], dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-            if (
-                _last_msg
-                and _last_msg.get('role') == 'assistant'
-                and isinstance(_last_msg.get('tool_calls'), list)
-                and _last_msg['tool_calls']
-            ):
-                try:
-                    pending_key = pending_tool_calls_key(chat_run_id)
-                    if redis_client.exists(pending_key):
-                        tool_calls_dict = list(_last_msg['tool_calls'])
-                        self.assistant_msg = dict(_last_msg)
-                        self.tool_message_content = _last_msg.get('content') or ''
-                        _resume_tool_call_ids = {
-                            str((cast(Dict[str, Any], tc).get('id') if isinstance(tc, dict) else None) or '')
-                            for tc in tool_calls_dict
-                        }
-                        _resume_tool_call_ids.discard('')
-                        _resume_task_ids: Set[str] = set()
-                        try:
-                            _hash_raw: Dict[Any, Any] = redis_client.hgetall(pending_key) or {}
-                            for _k_b, _v_b in _hash_raw.items():
-                                _v_s = _v_b.decode("utf-8") if isinstance(_v_b, bytes) else str(_v_b)
-                                try:
-                                    _entry = json.loads(_v_s)
-                                except Exception:
-                                    continue
-                                if isinstance(_entry, dict):
-                                    _entry = cast(Dict[str, Any], _entry)
-                                    _tid = str(_entry.get("task_id") or "").strip()
-                                    if _tid:
-                                        _resume_task_ids.add(_tid)
-                        except Exception:
-                            pass
-                        _executor_resume_tool_call_ids.set(frozenset(_resume_tool_call_ids))
-                        _executor_resume_task_ids.set(frozenset(_resume_task_ids))
-                        self.resume_dispatch_only_this_step = True
-                        logger.info(
-                            f"[{request_id}] {_time_offset(request_start_time)} "
-                            f"Phase 5.C resume: skip LLM, dispatch existing {len(tool_calls_dict)} tool_call(s); "
-                            f"resumed task_ids={len(_resume_task_ids)}"
-                        )
-                        return StepPlan.dispatch(tool_calls_dict)
-                except Exception as _resume_e:
-                    logger.warning(f"resume detection failed: {_resume_e}")
+        # 1) 重启续派（内核判定：尾条 assistant.tool_calls + RunStore 派发登记）。
+        #    产品这边只需把尾条认领为本步的 assistant 轮、标记本步不调 LLM。
+        resumed = self.resume_dispatch_plan(messages)
+        if resumed is not None:
+            _last_msg = messages[-1]
+            self.assistant_msg = dict(_last_msg)
+            self.tool_message_content = _last_msg.get('content') or ''
+            self.resume_dispatch_only_this_step = True
+            logger.info(
+                f"[{request_id}] {_time_offset(request_start_time)} "
+                f"reload resume: skip LLM, dispatch existing {len(resumed.tool_calls)} tool_call(s); "
+                f"resumed task_ids={sum(1 for r in self.resuming.values() if r.get('task_id'))}"
+            )
+            return resumed
 
         # 2) ask_user_question bridge
         auto_ask = self.auto_ask_pending_questions
@@ -3402,6 +3335,7 @@ class FlopsRunner(Runner):
     @override
     def tool_context(self, call: Any, stream_sink: Any = None) -> Any:
         """执行器上下文补产品维度：本步 tool_domains（步顶算好）与 client_ip。"""
+        tcid = str(getattr(call, "id", "") or "") or None
         return ToolContext(
             user_id=self.user_id,
             conversation_id=self.conversation_id,
@@ -3410,6 +3344,9 @@ class FlopsRunner(Runner):
             client_ip=self.client_ip,
             stream_sink=stream_sink,
             registry=self.runtime.registry, session=self.session, runtime=self.runtime,
+            run_id=self.chat_run_id or None,
+            tool_call_id=tcid,
+            resume_of=self.resuming.get(tcid) if tcid else None,
         )
 
     @override

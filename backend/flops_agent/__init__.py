@@ -121,13 +121,14 @@ from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
 from .tools.registry import DEFAULT_REGISTRY, ToolContext, ToolRegistry
 from .tools.navigation import register_navigation_tools
 from .tools.ask_user import register_ask_user_question
+from .executor import DispatchLedger, ExecutorLink, InMemoryDispatchLedger
 from .engine.interaction import InteractionRequest
 from .entities.events import InteractionRequested, InteractionResolved
 from .wire import WIRE_TYPES, WireCodec, DEFAULT_CODEC, event_to_wire, to_sse, delivery_to_sse
 
 # 子包：出现在 __all__ 里就必须真的可取属性，否则 `from flops_agent import *`
 # 与 hasattr 检查都会失败（lazy import 在这里不成立）。
-from . import crypto, tools  # noqa: E402,F401
+from . import crypto, executor, tools  # noqa: E402,F401
 
 __all__ = [
     "SampleDeepseekClient",
@@ -198,6 +199,9 @@ __all__ = [
     "DEFAULT_REGISTRY",
     "register_navigation_tools",
     "register_ask_user_question",
+    "ExecutorLink",
+    "DispatchLedger",
+    "InMemoryDispatchLedger",
     "InteractionResolved",
     "InteractionRequested",
     "InteractionRequest",
@@ -208,6 +212,7 @@ __all__ = [
     "TurnAction",
     # 子包
     "crypto",
+    "executor",
     "tools",
 ]
 

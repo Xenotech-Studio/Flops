@@ -391,7 +391,14 @@ patch_meta(session_id, fields)           元数据局部更新
   当场传播给**在途**外部执行（检查点只能停在边界，正在跑的长工具要有人当场喊停）。
 - **关停与恢复**：`Runtime.shutdown()`（interrupt 打断不终结、唤醒所有订阅者）；
   `Runtime.recover(resume, on_gave_up)`（枚举待恢复 run / 孤儿清理 / mark_resuming
-  断路器熔断毒丸 run / 后台调度宿主 resume 钩子）。
+  断路器熔断毒丸 run / 后台调度宿主 resume 钩子）；**步内续派**：派发前落库 + 登记
+  （`Runner.before_dispatch` / `record_dispatches` → `RunStore.record_dispatch`），续起首步
+  `Runner.resume_dispatch_plan` 接着派不问模型、登记经 `ToolContext.resume_of` 交执行器。
+- **远端执行端的投递**（`flops_agent.executor`）：server ↔ 执行端的消息词汇
+  （`protocol`：auth / run_tool / cancel_tool / stream_chunk / stream_meta / result / failed /
+  tool_result_ack）与 server 侧投递中枢 `ExecutorLink`（派发、等结果、终态按 task_id 去重、
+  无人等待时暂存、ack；`resume=True` 只等不重发）。执行端在 ack 前保留终态并重连重发
+  （outbox 语义）是协议的一半，写在 protocol 模块文档与 sample_product 里。
 - **失败与取消的收尾**：`Runner.describe_error(exc) -> str` 把失败翻成给用户看的文案
   （`Error` 事件 message，默认异常原文）；`drive` 在任务被取消时仍 `finalize` + `finish`（订阅者
   收到哨兵、终态落 store）再原样上抛，且不清会话标记（关停中断的 run 由 recovery 续跑）；显式
@@ -426,8 +433,10 @@ patch_meta(session_id, fields)           元数据局部更新
 - OS/进程层：uvicorn / reload / 信号接线；
 - 密钥监护：keystash flush/take（零知识密钥不进通用内核）、每请求 K_conv/K_agent
   解包与 contextvar 透传；
-- 存储客户端供给：`Database` / `RunStore` / `ConversationStore` 的 Redis/SQLite
-  实现（取消意愿按会话存、TTL 口径都是实现里的部署事实）；
+- 存储客户端供给：`Database` / `RunStore` / `ConversationStore` / `DispatchLedger` 的
+  Redis/SQLite 实现（取消意愿按会话存、派发登记与终态暂存的 TTL 口径都是实现里的部署事实）；
+- 执行端传输与目录：WebSocket 端点与鉴权、设备归属、在线表、路由决策（发给哪台）；
+  `ExecutorLink` 只认一个 `send` 回调与交来的每条回传。
 - LLM 客户端：`LLMStreamClient` 实现（供应商坑修补 + 退避重试在此）；
 - 在途工具喊停的传输：对执行端下发 `cancel_tool`（`Run.on_stop` 触发的注入点）；
 - 恢复重起跑：endpoint 自调用（含 keystash 取钥）与熔断清指针，作为

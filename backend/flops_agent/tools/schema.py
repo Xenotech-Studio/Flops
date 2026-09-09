@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Tuple, cast
 
 
@@ -55,6 +56,22 @@ def schema_from_callable(fn: Callable[..., Any], name: str) -> Dict[str, Any]:
     }
 
 
+def tool_call_from_dict(d: Dict[str, Any]) -> Any:
+    """历史里的 OpenAI tool_call 字典 → 循环内用的调用对象（``.id`` / ``.function.name`` /
+    ``.function.arguments``）。``tool_call_to_openai`` 的反向：续派时把尾条 assistant 的
+    tool_calls 重新变成可派发的调用。"""
+    fn_raw = d.get("function")
+    fn: Dict[str, Any] = cast(Dict[str, Any], fn_raw) if isinstance(fn_raw, dict) else {}
+    args = fn.get("arguments")
+    if not isinstance(args, str):
+        args = json.dumps(args, ensure_ascii=False) if args else "{}"
+    return SimpleNamespace(
+        id=d.get("id"),
+        type=d.get("type") or "function",
+        function=SimpleNamespace(name=str(fn.get("name") or ""), arguments=args),
+    )
+
+
 def tool_call_to_openai(tc: Any) -> Dict[str, Any]:
     """流累积出的调用对象 → 写进 assistant 消息的 OpenAI tool_call 字典。"""
     return {
@@ -74,4 +91,4 @@ def result_to_content(result: Any) -> str:
         return str(result)
 
 
-__all__ = ["normalize_tools", "schema_from_callable", "tool_call_to_openai", "result_to_content"]
+__all__ = ["normalize_tools", "schema_from_callable", "tool_call_from_dict", "tool_call_to_openai", "result_to_content"]

@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, cast
 
 
 def _json_dumps(obj: Any) -> str:
@@ -59,6 +59,15 @@ def _active_runs_key() -> str:
 
 def _latest_key(user_id: str, conversation_id: str) -> str:
     return f"{_KEY_PREFIX}:conv:{user_id}:{conversation_id}:latest_run"
+
+
+def pending_tool_calls_key(run_id: str) -> str:
+    """run 的派发登记（Redis HASH：tool_call_id → JSON 记录）。内核 RunStore 的
+    record_dispatch / pending_dispatches / clear_dispatches 三个可选方法落在这把键上。"""
+    return f"pending_tool_calls:{run_id}"
+
+
+_PENDING_DISPATCH_TTL_SECONDS = 1800  # 派发登记的保底过期：run 没走到 settle（崩溃 / 挂起后被放弃）时自清
 
 
 def conversation_cancel_key(user_id: str, conversation_id: str) -> str:
@@ -348,6 +357,45 @@ class ChatV2RunStore:
 
     def delete_run(self, run_id: str) -> None:
         pipe = self.r.pipeline()
-        pipe.delete(_meta_key(run_id), _buffer_key(run_id))
+        pipe.delete(_meta_key(run_id), _buffer_key(run_id), pending_tool_calls_key(run_id))
         pipe.srem(_active_runs_key(), run_id)
         pipe.execute()
+
+    # -------------------- 派发登记（RunStore 协议可选方法）--------------------
+    #
+    # 「派出去了、还没收齐」的工具调用。内核派发前登记 tool_name / dispatched_at，
+    # 执行端路由拿到 task_id / device_id 后经 ToolContext.record_dispatch 合并进来；
+    # 重启续起时内核据尾条 assistant.tool_calls + 这里有记录判定「接着派、不问模型」，
+    # 执行端路由据 ctx.resume_of 里的旧 task_id 只等结果不重发。
+
+    def record_dispatch(self, run_id: str, tool_call_id: str, record: Dict[str, Any]) -> None:
+        key = pending_tool_calls_key(run_id)
+        existing: Dict[str, Any] = {}
+        raw = self.r.hget(key, tool_call_id)
+        if raw:
+            try:
+                loaded: Any = json.loads(_decode(raw))
+                if isinstance(loaded, dict):
+                    existing = cast(Dict[str, Any], loaded)
+            except Exception:
+                existing = {}
+        existing.update(record)
+        pipe = self.r.pipeline()
+        pipe.hset(key, tool_call_id, _json_dumps(existing))
+        pipe.expire(key, _PENDING_DISPATCH_TTL_SECONDS)
+        pipe.execute()
+
+    def pending_dispatches(self, run_id: str) -> Dict[str, Dict[str, Any]]:
+        raw: Dict[Any, Any] = self.r.hgetall(pending_tool_calls_key(run_id)) or {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, v in raw.items():
+            try:
+                loaded: Any = json.loads(_decode(v))
+            except Exception:
+                continue
+            if isinstance(loaded, dict):
+                out[_decode(k)] = cast(Dict[str, Any], loaded)
+        return out
+
+    def clear_dispatches(self, run_id: str) -> None:
+        self.r.delete(pending_tool_calls_key(run_id))

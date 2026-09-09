@@ -57,10 +57,9 @@ from agent.conversation_system.flops_runner import (
     FlopsRunner,
     CHAT_INTERRUPT_MARK,
     set_conversation_store as _set_flops_runner_conversation_store,
-    pending_tool_calls_key,
-    _executor_resume_task_ids,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
-    _executor_resume_tool_call_ids,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
+from agent.tools.executor_link import link as _executor_link
+from flops_agent.executor import protocol as _executor_protocol
 from urllib.parse import urlparse
 
 from agent.llm_system.terminal_normalize import (
@@ -1228,6 +1227,7 @@ async def _execute_via_executor(
     user_id: str,
     conversation_id: str,
     stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ctx: Optional[ToolContext] = None,
 ) -> Dict[str, Any]:
     """执行端路由工具（local_* / install_skill_on_executor / invoke_skill_on_executor 等）的统一入口。
 
@@ -1253,22 +1253,20 @@ async def _execute_via_executor(
                 stream_sink=stream_sink,
             )
 
-    # === Phase 5.C resume bypass ===
-    # 如果当前 tool_call.id 处于 resume 集合（reload 后 step 0 复用 messages 末尾的旧 tool_calls），
-    # 跳过：required_domain / executor 选择 / online 检查 / capability 检查；用 pending_tool_calls
-    # hash 中记录的旧 task_id + 旧 device_id 直接调 _send_run_tool_and_wait_stream。executor 端
-    # 通过 outbox replay 把上次的结果送回（或者工具还在跑、跑完后直接送）。
-    _resume_tc_id = str(getattr(tool_call, "id", "") or "")
-    if _resume_tc_id and _resume_tc_id in _executor_resume_tool_call_ids.get():
-        recovered = _pending_tool_calls_lookup_for_resume(user_id, conversation_id, _resume_tc_id)
-        if recovered and recovered.get("task_id") and recovered.get("device_id"):
-            old_task_id = recovered["task_id"]
-            old_device_id = recovered["device_id"]
+    # === 重启续派 ===
+    # 内核判定本步是续派（ctx.resume_of = 上一进程登记的派发记录）时，跳过 required_domain /
+    # 执行端选择 / 在线 / 能力检查（reload 后执行端还在重连，在线表是空的），拿记录里的旧
+    # task_id + 旧 device_id 只等结果、不重发 run_tool：执行端经 outbox 回放把上次的结果
+    # 送回（或工具还在跑、跑完直接送）。
+    _resume_of = ctx.resume_of if ctx is not None else None
+    if _resume_of:
+        old_task_id = str(_resume_of.get("task_id") or "").strip()
+        old_device_id = str(_resume_of.get("device_id") or "").strip()
+        if old_task_id and old_device_id:
             logger.info(
-                f"Phase 5.C resume bypass: function_name={function_name} tool_call_id={_resume_tc_id} "
+                f"reload resume: function_name={function_name} tool_call_id={ctx.tool_call_id if ctx else ''} "
                 f"reusing task_id={old_task_id} device_id={old_device_id}"
             )
-            # 复用旧 task_id（让 _send_run_tool_and_wait_stream 在 ContextVar 中识别为 resume）
             _resume_args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
             _resume_args = _apply_llm_default_timeouts_for_local_tools(function_name, _resume_args)
             _resume_timeout = _tool_wait_timeout_seconds(function_name, _resume_args)
@@ -1281,15 +1279,15 @@ async def _execute_via_executor(
                 stream_sink=stream_sink,
                 timeout_seconds=_resume_timeout,
                 conversation_id=conversation_id,
+                resume=True,
             )
-        else:
-            # hash 里没找到 task_id（边界情况：reload 命中"消息已 save 但 hash 还没写 task_id"窗口），
-            # 退化到正常路径——LLM 段已被 skip，但此处 fall-through 让 normal dispatch 跑：
-            # 重新生成 task_id + 通过 ws 发 run_tool。executor 端如果之前已收到过同 tool_call.id 的
-            # run_tool（不太可能，因为 server 没机会发），走重复执行风险；目前接受此小窗口。
-            logger.warning(
-                f"Phase 5.C resume bypass: tool_call_id={_resume_tc_id} no task_id in hash, fallback to normal dispatch"
-            )
+        # 记录里没有 task_id（边界：reload 命中「消息已落库、执行器还没登记 task_id」的窗口）：
+        # 退化到正常派发 —— 重新生成 task_id 发 run_tool。旧 run_tool 若其实已发出，执行端
+        # 无客户端去重，可能重复执行；目前接受此小窗口。
+        logger.warning(
+            f"reload resume: tool_call_id={ctx.tool_call_id if ctx else ''} has no task_id in its dispatch record, "
+            "fallback to normal dispatch"
+        )
 
     required_domain = _required_domain_for_local_executor_tool(function_name)
     if required_domain and required_domain not in (tool_domains or []):
@@ -1430,21 +1428,10 @@ async def _execute_via_executor(
         }
 
     task_id = uuid.uuid4().hex
-    # Phase 5.C：把 tool_call_id → {task_id, device_id} 映射写进 pending_tool_calls hash，让
-    # reload 后 step 0 resume 能用 messages 里 tool_call_id 反查到旧 task_id 复用。
-    try:
-        _tc_id_for_record = str(getattr(tool_call, "id", "") or "")
-        if _tc_id_for_record:
-            _pending_tool_calls_record_dispatch(
-                user_id=user_id,
-                conversation_id=conversation_id,
-                tool_call_id=_tc_id_for_record,
-                task_id=task_id,
-                tool_name=function_name,
-                device_id=active_device_id,
-            )
-    except Exception as _record_e:
-        logger.warning(f"_pending_tool_calls_record_dispatch failed: {_record_e}")
+    # 派发事实登记回 run 的派发记录：reload 后续派时内核经 ctx.resume_of 把 task_id /
+    # device_id 交回来，本函数上方的续派分支据此复用旧 task_id 不重发。
+    if ctx is not None:
+        ctx.record_dispatch(task_id=task_id, tool_name=function_name, device_id=active_device_id)
     args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
     args = _apply_llm_default_timeouts_for_local_tools(function_name, args)
 
@@ -1937,6 +1924,7 @@ class _ExecutorToolRouter:
             user_id=ctx.user_id,
             conversation_id=ctx.conversation_id,
             stream_sink=ctx.stream_sink,
+            ctx=ctx,
         )
 
 
@@ -8634,8 +8622,8 @@ def _list_workspace_skills_payload(
 # -------------------- Local Executor: WebSocket 长连接（取代 HTTP 轮询） --------------------
 # (user_id, device_id) -> WebSocket
 _executor_ws_connections: Dict[Tuple[str, str], WebSocket] = {}
-# task_id -> asyncio.Queue of messages from executor (stream_chunk / result / failed)
-_executor_pending_tasks: Dict[str, "asyncio.Queue[Any]"] = {}
+# 派发 / 等结果 / 去重 / 暂存 / ack 都在内核 ExecutorLink（agent.tools.executor_link.link）：
+# ws_executor 把每条回传交 link.receive，_send_run_tool_and_wait_stream 经 link.dispatch 派发。
 # request_id -> asyncio.Future（等待 set_device_name_ack）
 _executor_set_name_pending: Dict[str, "asyncio.Future[Any]"] = {}
 _executor_ws_lock = asyncio.Lock()
@@ -8671,170 +8659,8 @@ _TERMINAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # 进行中的执行端任务登记表见 tools/executor_routing.py —— 状态与读写它的函数同处一模块。
 
 
-# -------------------- Phase 5：Executor result outbox / 去重 / 等待结果 --------------------
-# Redis 键：
-# - executor_result_dedup:{task_id}     str (TTL 1h)：已处理过的 task_id（防止 outbox 重发被重复入 queue）
-# - executor_result_park:{task_id}      str JSON (TTL 1h)：进程内没人 await 时 result 的暂存区
-#                                                          （resume 后 generate_response 会取走）
-# - pending_tool_calls:{run_id}         Hash (TTL 30min)：派发中的 tool_call_id → JSON{tool_name, device_id, dispatched_at}
-#                                                          generate_response resume 时用来识别 step 是否处于"等结果"状态
-def _executor_result_dedup_key(task_id: str) -> str:
-    return f"executor_result_dedup:{task_id}"
-
-
-def _executor_result_park_key(task_id: str) -> str:
-    return f"executor_result_park:{task_id}"
-
-
-# 已迁入 conversation_system.flops_runner（Run 统一第 8 步）；保留旧名引用。
-_pending_tool_calls_key = pending_tool_calls_key
-
-
-
-
-
-
-
-
-def _executor_result_dedup_already_seen(task_id: str) -> bool:
-    if not redis_client_user or not task_id:
-        return False
-    try:
-        return bool(redis_client_user.exists(_executor_result_dedup_key(task_id)))
-    except Exception:
-        return False
-
-
-def _executor_result_dedup_mark(task_id: str) -> None:
-    if not redis_client_user or not task_id:
-        return
-    try:
-        redis_client_user.set(_executor_result_dedup_key(task_id), "1", ex=3600)
-    except Exception:
-        pass
-
-
-def _executor_result_park_to_redis(task_id: str, data: Dict[str, Any]) -> None:
-    """进程内没人 await 时（worker 已退或 resume 还没注册 queue）把 result/failed 落 Redis 暂存。
-    generate_response resume 路径会通过 _executor_result_park_take 取走（只取一次然后删）。"""
-    if not redis_client_user or not task_id:
-        return
-    try:
-        payload = {
-            "type": data.get("type") or "",
-            "result": data.get("result"),
-            "error": data.get("error"),
-            "task_id": task_id,
-        }
-        redis_client_user.set(_executor_result_park_key(task_id), json.dumps(payload, ensure_ascii=False), ex=3600)
-    except Exception:
-        pass
-
-
-def _executor_result_park_take(task_id: str) -> Optional[Dict[str, Any]]:
-    """resume 路径下从 Redis 取走 parked result/failed（取走即删，避免误用）。"""
-    if not redis_client_user or not task_id:
-        return None
-    try:
-        key = _executor_result_park_key(task_id)
-        raw = redis_client_user.get(key)
-        if raw is None:
-            return None
-        redis_client_user.delete(key)
-        return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
-    except Exception:
-        return None
-
-
-# Phase 5.C：当前 step 处于 resume-dispatch 模式时这两个 ContextVar 包含本 step 的 ID 集合。
-# - tool_call_ids（LLM 生成的稳定 ID）：execute_tool 入口检查，是的话从 Redis pending_tool_calls
-#   hash 读出旧 task_id + 旧 device_id，跳过 online/capability 检查直接调 _send_run_tool_and_wait_stream
-# - task_ids（server 给 executor 的 uuid）：_send_run_tool_and_wait_stream 入口检查，是的话先
-#   drain Redis park，没有则 register queue 等 executor outbox replay；不发 run_tool 避免重复执行
-# **对象已迁入 conversation_system.flops_runner（写入点在 _plan_step_bridges）**，此处
-# 顶部 import 的就是同一对象 —— 读写必须同源，别在这重新定义。
-
-
-def _pending_tool_calls_record_dispatch(
-    user_id: str,
-    conversation_id: str,
-    tool_call_id: str,
-    task_id: str,
-    tool_name: str,
-    device_id: str,
-) -> None:
-    """execute_tool 生成 task_id 后立即调用：把 tool_call_id → {task_id, device_id, ...} 写进
-    pending_tool_calls:{run_id} Redis hash，让 reload 后 step 0 resume 能用旧 task_id 复用 outbox 结果。"""
-    if not redis_client_user or not tool_call_id or not task_id:
-        return
-    rkey = f"conversation:{user_id}:{conversation_id}"
-    try:
-        if not redis_client_user.exists(rkey):
-            return
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
-        if not conv:
-            return
-        chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
-        if not chat_run_id:
-            return
-        pending_key = _pending_tool_calls_key(chat_run_id)
-        existing_raw = redis_client_user.hget(pending_key, tool_call_id)
-        existing: Dict[str, Any] = {}
-        if existing_raw:
-            try:
-                existing: Dict[str, Any] = json.loads(
-                    existing_raw.decode("utf-8") if isinstance(existing_raw, bytes) else str(existing_raw)
-                )
-                if not isinstance(existing, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-                    existing = {}
-            except Exception:
-                existing = {}
-        existing.update({
-            "task_id": task_id,
-            "tool_name": tool_name,
-            "device_id": device_id or "",
-            "dispatched_at": datetime.now().isoformat(),
-        })
-        redis_client_user.hset(pending_key, tool_call_id, json.dumps(existing, ensure_ascii=False))
-        redis_client_user.expire(pending_key, 1800)
-    except Exception:
-        pass
-
-
-def _pending_tool_calls_lookup_for_resume(
-    user_id: str,
-    conversation_id: str,
-    tool_call_id: str,
-) -> Optional[Dict[str, str]]:
-    """resume 路径下读 pending_tool_calls hash 取出 {task_id, device_id, tool_name} —— execute_tool
-    用它重建上次的派发参数，避免重新生成 task_id 而跟 executor outbox 里的旧 task_id 错位。"""
-    if not redis_client_user or not tool_call_id:
-        return None
-    rkey = f"conversation:{user_id}:{conversation_id}"
-    try:
-        if not redis_client_user.exists(rkey):
-            return None
-        conv = hybrid_store.load_merged_conversation(redis_client_user, user_id, conversation_id)
-        if not conv:
-            return None
-        chat_run_id = str(conv.get("active_chat_v2_run_id") or "").strip()
-        if not chat_run_id:
-            return None
-        pending_key = _pending_tool_calls_key(chat_run_id)
-        raw = redis_client_user.hget(pending_key, tool_call_id)
-        if raw is None:
-            return None
-        payload: Dict[str, Any] = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
-        if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-            return None
-        out: Dict[str, str] = {}
-        for k in ("task_id", "device_id", "tool_name"):
-            v = payload.get(k)
-            if isinstance(v, str) and v:
-                out[k] = v
-        return out or None
-    except Exception:
-        return None
+# 执行端终态的去重 / 暂存与 run 的派发登记已归内核（flops_agent.executor.link +
+# RunStore.record_dispatch）；Redis 键在 agent/tools/executor_link.py 与 chatv2_state_impl.py。
 
 
 # -------------------- Chat v2: detached run + buffer + subscribers --------------------
@@ -9809,7 +9635,7 @@ async def ws_executor(websocket: WebSocket):
                     logger.warning(f"notify task_status(running) failed task={bg_tid}: {_e}")
                 continue
             if data.get("type") == "task_finished":
-                # 执行端后台任务完成的异步推送：脱离当前 run_tool，不走 _executor_pending_tasks。
+                # 执行端后台任务完成的异步推送：脱离当前 run_tool，不经投递中枢（link）。
                 # 重连重发可能让同一 task_id 多次出现——用 Redis SETNX 做幂等。
                 bg_tid = (data.get("task_id") or "").strip()
                 conv_id_from_event = (data.get("conversation_id") or "").strip()
@@ -9980,37 +9806,12 @@ async def ws_executor(websocket: WebSocket):
             if isinstance(mtype_s, str) and mtype_s.startswith("term_"):
                 await _terminal_forward_to_client(user_id, device_id, data)
                 continue
-            task_id = (data.get("task_id") or "").strip()
-            if data.get("type") == "stream_chunk" and task_id:
-                q = _executor_pending_tasks.get(task_id)
-                if q:
-                    q.put_nowait({"type": "stream_chunk", "chunk": data.get("chunk") or ""})
-            elif data.get("type") == "stream_meta" and task_id:
-                q = _executor_pending_tasks.get(task_id)
-                if q:
-                    sm = data.get("set")
-                    if isinstance(sm, dict) and sm:
-                        q.put_nowait({"type": "stream_meta", "set": sm})
-            elif data.get("type") in ("result", "failed") and task_id:
-                # Phase 5.A：dedup by task_id（防止 executor outbox 重发同一个 result）。
-                # 写 Redis SET key with TTL 1h；首次见到就处理 + 推 in-memory queue；
-                # 重复（已 SET）就跳过处理，但 **照样回 ACK** 让 executor 删 outbox 条目。
-                already_delivered = _executor_result_dedup_already_seen(task_id)
-                if not already_delivered:
-                    _executor_result_dedup_mark(task_id)
-                    q = _executor_pending_tasks.get(task_id)
-                    if q:
-                        if data.get("type") == "result":
-                            q.put_nowait({"type": "result", "result": data.get("result")})
-                        else:
-                            q.put_nowait({"type": "failed", "error": data.get("error") or "Task failed"})
-                    else:
-                        # Phase 5.C 接管：进程内没人在等（resume 路径下 worker 还没注册 queue 或已结束），
-                        # 把 result/failed 落到 Redis 等 generate_response resume 时来取。
-                        _executor_result_park_to_redis(task_id, data)
-                # 不论是否 dedup，都回 ACK（让 executor 知道 server 不会再要这条 result，可以删 outbox）
+            # 投递协议的回传（stream_chunk / stream_meta / result / failed）交内核投递中枢：
+            # 推给等待者、按 task_id 去重、无人等待时暂存；终态一律回 ack 让执行端删 outbox。
+            _ack = _executor_link.receive(data)
+            if _ack is not None:
                 try:
-                    await websocket.send_json({"type": "tool_result_ack", "task_id": task_id})
+                    await websocket.send_json(_ack)
                 except Exception:
                     pass
     except WebSocketDisconnect:
@@ -11241,85 +11042,40 @@ async def _send_run_tool_and_wait_stream(
     conversation_id: Optional[str] = None,
     k_conv_blob: Optional[str] = None,
     k_agent_blob: Optional[str] = None,
+    resume: bool = False,
 ) -> Dict[str, Any]:
-    """通过 WebSocket 发送 run_tool 并等待 stream_chunk + result。
+    """经 WebSocket 派发 run_tool 并等 stream_chunk + result（内核 ExecutorLink.dispatch 的 WS 接线）。
 
-    Phase 5.C resume-mode：若 task_id 在 _executor_resume_task_ids ContextVar 中（generate_response
-    step 0 resume 时设置），先 drain Redis 中的 parked result（之前进程已收过的结果）；没有就
-    register queue 等 executor outbox replay 推送。整个过程**不通过 WS 发 run_tool**，避免 executor
-    端重复执行。
+    ``resume=True`` = 重启续派（内核经 ctx.resume_of 判定、上方 _execute_via_executor 传入）：
+    先取暂存的终态，没有就登记等待、等执行端重连后 outbox 回放 —— **不发 run_tool**，
+    避免执行端重复执行；此时 WS 可以还没连上。
     """
-    is_resume = task_id in _executor_resume_task_ids.get()
-    if is_resume:
-        # 先 drain Redis park：旧进程在 reload 之前/期间收到过 result 但 worker 已死，落到了 park 区域
-        parked = _executor_result_park_take(task_id)
-        if parked is not None:
-            ptype = parked.get("type")
-            if ptype == "result":
-                logger.info(f"Phase 5.C resume: drained parked result for task_id={task_id}")
-                return parked.get("result") or {"success": True}
-            if ptype == "failed":
-                logger.info(f"Phase 5.C resume: drained parked failed for task_id={task_id}")
-                return {"success": False, "error": parked.get("error") or "Task failed"}
-
     key = (user_id, device_id)
     async with _executor_ws_lock:
         ws = _executor_ws_connections.get(key)
-    if not ws and not is_resume:
+    if not ws and not resume:
         return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
-    q: "asyncio.Queue[Any]" = asyncio.Queue()
-    _executor_pending_tasks[task_id] = q
+    extra: Dict[str, Any] = {}
+    if conversation_id:
+        extra["conversation_id"] = str(conversation_id).strip()
+    # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
+    # executor 据此在 task_finished 时算出 k_conv_wire 供服务端自主起 run（服务端零持有 K_conv）。
+    if k_conv_blob:
+        extra["k_conv_blob"] = str(k_conv_blob).strip()
+    if k_agent_blob:
+        extra["k_agent_blob"] = str(k_agent_blob).strip()
+    payload_run = _executor_protocol.run_tool(task_id, tool_name, arguments, **extra)
     await _executor_register_inflight(user_id, conversation_id or "", task_id, device_id)
     try:
-        if not is_resume:
-            payload_run: Dict[str, Any] = {
-                "type": "run_tool",
-                "task_id": task_id,
-                "tool_name": tool_name,
-                "arguments": arguments,
-            }
-            if conversation_id:
-                payload_run["conversation_id"] = str(conversation_id).strip()
-            # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
-            # executor 据此在 task_finished 时算出 k_conv_wire 供服务端自主起 run（服务端零持有 K_conv）。
-            if k_conv_blob:
-                payload_run["k_conv_blob"] = str(k_conv_blob).strip()
-            if k_agent_blob:
-                payload_run["k_agent_blob"] = str(k_agent_blob).strip()
-            await ws.send_json(payload_run)  # pyright: ignore[reportOptionalMemberAccess] —— 非 resume 分支：上方已保证 ws 非空
-        else:
-            # resume：不发 run_tool，等 executor outbox replay 推 result 进 queue（由 ws_executor handler 推）。
-            # 若 ws 现在还没连上（executor 还在重连），queue 会一直挂等到 executor 连上 + replay 到达。
-            logger.info(f"Phase 5.C resume: waiting for outbox replay of task_id={task_id} (no run_tool sent)")
-        result_so_far: Optional[Dict[str, Any]] = None
-        deadline = asyncio.get_event_loop().time() + timeout_seconds
-        while True:
-            try:
-                remaining = max(0.01, deadline - asyncio.get_event_loop().time())
-                ev = await asyncio.wait_for(q.get(), timeout=remaining)
-            except asyncio.TimeoutError:
-                return {"success": False, "error": f"Timeout ({timeout_seconds}s)"}
-            if ev.get("type") == "stream_meta" and stream_sink:
-                sm = ev.get("set")
-                if isinstance(sm, dict) and sm:
-                    stream_sink({"set": sm})
-            elif ev.get("type") == "stream_chunk" and stream_sink:
-                d: Dict[str, Any] = {}
-                ch = ev.get("chunk")
-                if ch is not None and str(ch):
-                    d["stdout_append"] = str(ch)
-                if ev.get("patches") is not None:
-                    d["patches"] = ev["patches"]
-                if d:
-                    stream_sink(d)
-            elif ev.get("type") == "result":
-                result_so_far = ev.get("result")
-                break
-            elif ev.get("type") == "failed":
-                return {"success": False, "error": ev.get("error") or "Task failed"}
-        return result_so_far or {"success": True}
+        return await _executor_link.dispatch(
+            task_id=task_id,
+            message=payload_run,
+            send=(ws.send_json if ws is not None else None),
+            stream_sink=stream_sink,
+            timeout=timeout_seconds,
+            resume=resume,
+        )
     finally:
-        _executor_pending_tasks.pop(task_id, None)
         await _executor_unregister_inflight(user_id, conversation_id or "", task_id, device_id)
 
 

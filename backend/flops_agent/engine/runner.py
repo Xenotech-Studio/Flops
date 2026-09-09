@@ -40,6 +40,7 @@ from typing_extensions import override
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, cast, Set
@@ -49,7 +50,7 @@ from flops_agent.seams.database import sync_session
 from .execution import Run, RunStatus
 from .interaction import UNSET, Interaction, InteractionKind, InteractionRequest, StepPlan, ToolAction, ToolGate
 from .stream import StreamAccumulator
-from flops_agent.tools.schema import result_to_content, tool_call_to_openai
+from flops_agent.tools.schema import result_to_content, tool_call_from_dict, tool_call_to_openai
 from flops_agent.entities.query import Contributor, Query
 from flops_agent.entities.session import Session
 
@@ -111,6 +112,9 @@ class Runner:
         self.finish_reason: Optional[str] = None
         self.usage: Any = None
         self.tool_calls: List[Any] = []
+        #: 续派：本步派发的是上一进程已经派出去过的调用；``{tool_call_id: 派发记录}``。
+        #: 空 = 正常派发。见 :meth:`resume_dispatch_plan`。
+        self.resuming: Dict[str, Dict[str, Any]] = {}
         self.suspend_marker: Optional[Dict[str, Any]] = None
         """非空表示这一轮停在了「等用户拍板」处，终态为 ``SUSPENDED``。"""
         self.stopped_reason = ""
@@ -277,6 +281,10 @@ class Runner:
             prepared = await self.prepare_dispatch(self.tool_calls)
             if prepared is not None:
                 self.tool_calls = list(prepared)
+            # 派发前先落库、再登记：进程若死在工具执行期间，重启后续起靠的就是
+            # 「尾条 assistant.tool_calls 已在历史里 + store 里有这批登记」两件事。
+            await self.before_dispatch()
+            self.record_dispatches()
 
         # 先把这批调用全部通告（参数已齐），再逐个执行：客户端一次拿到整批「待执行」，
         # 而不是执行到第 N 个才知道有第 N 个。
@@ -495,7 +503,92 @@ class Runner:
         if self.step == 0 and self.query is not None and self.query.by is Contributor.ANSWER:
             if not await self.apply_answer():
                 return StepPlan.finish("no_pending_interaction")
+        resumed = self.resume_dispatch_plan()
+        if resumed is not None:
+            return resumed
         return StepPlan.call_llm()
+
+    def resume_dispatch_plan(self, messages: Optional[List[Dict[str, Any]]] = None) -> Optional[StepPlan]:
+        """重启续派：上一进程把 tool_calls 派出去了、结果没收齐 → 本步直接再派那批，不问模型。
+
+        判据两条同时成立：历史尾条是带 ``tool_calls`` 的 assistant，且 store 里还有这个 run
+        的派发登记（:meth:`record_dispatches` 写、:meth:`settle_dispatches` 清）。命中后
+        把登记按 tool_call_id 挂到 :attr:`resuming`，执行器经 ``ToolContext.resume_of`` 取回
+        当时的派发事实（远端任务号等）复用、不重发。只在首步判；``messages`` 可指定另一份
+        历史视图（默认会话历史）。不命中返回 None。
+
+        必须排在 ANSWER 续起之后：挂起轮尾部同样是悬空的 assistant.tool_calls，若登记
+        还在，先按续派处理会把「问人」再派一遍。
+        """
+        if self.step != 0:
+            return None
+        store = self.runtime.run_store
+        reader = getattr(store, "pending_dispatches", None)
+        if store is None or reader is None:
+            return None
+        history = messages if messages is not None else self.messages
+        tail = history[-1] if history else None
+        if not isinstance(tail, dict) or tail.get("role") != "assistant":
+            return None
+        raw_calls = tail.get("tool_calls")
+        if not isinstance(raw_calls, list) or not raw_calls:
+            return None
+        try:
+            records: Dict[str, Dict[str, Any]] = dict(reader(self.run.id) or {})
+        except Exception:
+            logger.warning("pending_dispatches failed run=%s (no resume)", self.run.id, exc_info=True)
+            return None
+        if not records:
+            return None
+        calls = [tool_call_from_dict(cast(Dict[str, Any], tc)) for tc in cast(List[Any], raw_calls) if isinstance(tc, dict)]
+        if not calls:
+            return None
+        self.resuming = {
+            str(getattr(c, "id", "") or ""): dict(records.get(str(getattr(c, "id", "") or ""), {}))
+            for c in calls
+        }
+        logger.info("resume dispatch: run=%s re-dispatching %d call(s) without LLM", self.run.id, len(calls))
+        return StepPlan.dispatch(calls)
+
+    async def before_dispatch(self) -> None:
+        """派发前落库（默认 :meth:`persist`）。带 tool_calls 的 assistant 轮必须先于工具执行
+        进存储 —— 否则进程死在工具期间，重启后历史里没有这一步，续派无从谈起。
+        续派步本身不重复落（那条尾条就是从存储里读出来的）。宿主的落库另有一套时在此覆写。"""
+        if self.resuming:
+            return
+        await self.persist()
+
+    def record_dispatches(self) -> None:
+        """把本步这批调用登记为「已派未收」（store 支持时）。续派步不重登：记录还在。"""
+        if self.resuming or not self.tool_calls:
+            return
+        recorder = getattr(self.runtime.run_store, "record_dispatch", None)
+        if recorder is None:
+            return
+        now = time.time()
+        for call in self.tool_calls:
+            tcid = str(getattr(call, "id", "") or "")
+            if not tcid:
+                continue
+            try:
+                recorder(self.run.id, tcid, {"tool_name": call.function.name, "dispatched_at": now})
+            except Exception:
+                logger.warning("record_dispatch failed run=%s call=%s", self.run.id, tcid, exc_info=True)
+
+    def settle_dispatches(self) -> None:
+        """本步工具全部收齐：清派发登记、退出续派态。:meth:`on_step_end` 默认调；覆写了
+        on_step_end 又不调 super 的宿主要自己调，否则下次重启会把收齐的那批再派一遍。"""
+        had_calls = bool(self.tool_calls)
+        self.resuming = {}
+        if not had_calls:
+            return
+        clearer = getattr(self.runtime.run_store, "clear_dispatches", None)
+        if clearer is None:
+            return
+        try:
+            clearer(self.run.id)
+        except Exception:
+            logger.warning("clear_dispatches failed run=%s", self.run.id, exc_info=True)
 
     async def prepare_dispatch(self, tool_calls: List[Any]) -> Optional[List[Any]]:
         """派发前改写整个调用列表（增删换序）。返回 ``None`` 表示照原样派发。
@@ -625,11 +718,12 @@ class Runner:
     async def on_step_end(self) -> None:
         """本步全部工具跑完。
 
-        **基类已带实现**：落库 + 通知历史变更。产品覆写时记得 ``await super()``，
-        否则会丢掉这两件事 —— 或者只覆写下面那两个更小的方法，更安全。
+        **基类已带实现**：落库 + 通知历史变更 + 清派发登记。产品覆写时记得
+        ``await super()``，否则会丢掉这三件事 —— 或者只覆写下面那两个更小的方法，更安全。
         """
         await self.persist()
         await self.notify_history_changed()
+        self.settle_dispatches()
 
     async def persist_message(self, index: int) -> None:
         """就地改了历史中段的某一条（如挂起截尾）→ 只重写那一条。``persist`` 的差异同步
@@ -996,6 +1090,7 @@ class Runner:
         """构造交给执行器的上下文。产品可在此补自己的维度。"""
         from flops_agent.tools.registry import ToolContext
 
+        tcid = str(getattr(call, "id", "") or "") or None
         return ToolContext(
             user_id=self.session.owner_id,
             conversation_id=self.session.session_id,
@@ -1005,6 +1100,9 @@ class Runner:
             registry=self.runtime.registry,
             session=self.session,
             runtime=self.runtime,
+            run_id=self.run.id,
+            tool_call_id=tcid,
+            resume_of=self.resuming.get(tcid) if tcid else None,
         )
 
     async def after_tool(self, call: Any, result: Any) -> Any:

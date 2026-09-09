@@ -103,6 +103,27 @@ class RunStore(Protocol):
         """从 ``start`` 起读日志段（重连回放用）。"""
         ...
 
+    # ── 派发登记（可选）：「派出去了、还没收齐」的工具调用 ──────────────────
+    #
+    # 进程若死在工具执行期间，重启后续起的 run 看到尾条 assistant.tool_calls + 这里
+    # 有登记，就知道该**接着派**而不是再问一次模型（Runner.resume_dispatch_plan）。
+    # 记录以 LLM 生成的 tool_call_id 为键；值是字段字典 —— 内核写 tool_name /
+    # dispatched_at，执行器可追加远端任务号等派发事实（ToolContext.record_dispatch），
+    # 续派时经 ctx.resume_of 原样取回。三个方法都未实现的 store 完全合法：续派退化为
+    # 「重启后这一步重新问模型」。
+
+    def record_dispatch(self, run_id: str, tool_call_id: str, record: Dict[str, Any]) -> None:
+        """（可选）登记或**合并更新**一条派发记录（同键多次调用字段叠加）。"""
+        ...
+
+    def pending_dispatches(self, run_id: str) -> Dict[str, Dict[str, Any]]:
+        """（可选）这个 run 尚未收齐的派发记录 ``{tool_call_id: record}``；无则空字典。"""
+        ...
+
+    def clear_dispatches(self, run_id: str) -> None:
+        """（可选）本步工具全部收齐：清掉登记。"""
+        ...
+
 
 @dataclass
 class RunMeta:
@@ -130,6 +151,7 @@ class InMemoryRunStore:
         self._meta: Dict[str, RunMeta] = {}
         self._stop: set[str] = set()
         self._latest: Dict[tuple[str, str], str] = {}
+        self._dispatches: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     # 日志段 + 终态
     def create_run(self, run_id: str, owner_id: str, session_id: str) -> None:
@@ -194,6 +216,17 @@ class InMemoryRunStore:
     def delete_run(self, run_id: str) -> None:
         self._meta.pop(run_id, None)
         self._buffers.pop(run_id, None)
+        self._dispatches.pop(run_id, None)
+
+    # 派发登记
+    def record_dispatch(self, run_id: str, tool_call_id: str, record: Dict[str, Any]) -> None:
+        self._dispatches.setdefault(run_id, {}).setdefault(tool_call_id, {}).update(record)
+
+    def pending_dispatches(self, run_id: str) -> Dict[str, Dict[str, Any]]:
+        return {k: dict(v) for k, v in self._dispatches.get(run_id, {}).items()}
+
+    def clear_dispatches(self, run_id: str) -> None:
+        self._dispatches.pop(run_id, None)
 
 
 __all__ = ["RunStore", "RunMeta", "InMemoryRunStore"]

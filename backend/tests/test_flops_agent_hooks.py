@@ -93,6 +93,9 @@ def _mk_runner():
     r.request_id = "r1"
     r.reply_rescue = None            # 内核 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
     r.reply_rescue_attempts = 0
+    r.resuming = {}                  # 内核续派态（同上）
+    r.runtime = _types_cap.SimpleNamespace(run_store=None, agent=None)   # 各测试按需覆盖
+    r.run = _types_cap.SimpleNamespace(id="run_test")
     r._init_chat_state()
     # emit → 捕获（不触 run/序列化）；每个 runner 一份干净捕获缓冲。
     r.emit = _types_cap.MethodType(_capture_emit, r)
@@ -462,11 +465,15 @@ def test_before_step_subagent_continue_bridge():
     print("test_before_step_subagent_continue_bridge OK")
 
 
-def test_before_step_phase5c_resume():
+def test_before_step_reload_resume_via_kernel_dispatch_records():
+    """重启续派：内核判定（尾条 assistant.tool_calls + RunStore 派发登记）→ 产品只认领尾条、标记本步不调 LLM。"""
     import types as _t2
-    _frmod.app_state = _t2.SimpleNamespace(
-        redis_client_user=MagicMock(exists=lambda k: True, hgetall=lambda k: {}))
+    from flops_agent import InMemoryRunStore
+    store = InMemoryRunStore()
+    store.record_dispatch("run1", "tc1", {"tool_name": "local_exec_command", "task_id": "task-9", "device_id": "dev-a"})
     hooks = _mk_runner()
+    hooks.runtime = _t2.SimpleNamespace(run_store=store, agent=None)
+    hooks.run = _t2.SimpleNamespace(id="run1")
     tail = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "tc1", "type": "function",
                             "function": {"name": "local_exec_command", "arguments": "{}"}}]}
@@ -475,10 +482,21 @@ def test_before_step_phase5c_resume():
     ctx.step = 0
     dec = _run(hooks._plan_step_bridges())
     assert dec.skip_llm
-    assert dec.tool_calls == tail["tool_calls"]  # dispatch the existing tail tool_calls
+    assert [(c.id, c.function.name) for c in dec.tool_calls] == [("tc1", "local_exec_command")]
     assert hooks.resume_dispatch_only_this_step is True
     assert hooks.assistant_msg["role"] == "assistant"
-    print("test_before_step_phase5c_resume OK")
+    assert hooks.resuming["tc1"]["task_id"] == "task-9"            # 执行端路由经 ctx.resume_of 拿到旧 task_id
+    # 登记不在 → 不是续派：正常调 LLM
+    store.clear_dispatches("run1")
+    hooks2 = _mk_runner()
+    hooks2.runtime = _t2.SimpleNamespace(run_store=store, agent=None)
+    hooks2.run = _t2.SimpleNamespace(id="run1")
+    ctx2 = _ctx(chat_run_id="run1")
+    ctx2.chat_messages.append(dict(tail))
+    ctx2.step = 0
+    dec2 = _run(hooks2._plan_step_bridges())
+    assert not dec2.skip_llm and not dec2.stop
+    print("test_before_step_reload_resume_via_kernel_dispatch_records OK")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

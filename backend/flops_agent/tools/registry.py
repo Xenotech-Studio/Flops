@@ -16,8 +16,11 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol, Set, cast, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -49,6 +52,28 @@ class ToolContext:
     #: 本次 run 的会话与运行时（内核工具如开关包要改会话状态并落盘）。run 外调用可为 None。
     session: Optional[Any] = None
     runtime: Optional[Any] = None
+    #: 本次调用所属的 run 与 LLM 生成的调用 id（派发登记的键）。run 外调用为 None。
+    run_id: Optional[str] = None
+    tool_call_id: Optional[str] = None
+    #: 续派：上一进程已把这次调用派出去过，这是当时登记的派发记录（含执行器经
+    #: :meth:`record_dispatch` 追加的远端任务号等）。None = 正常首次派发。
+    #: 远端执行器据此复用旧任务号、不重发 —— 重发就是重复执行。
+    resume_of: Optional[Dict[str, Any]] = None
+
+    def record_dispatch(self, **fields: Any) -> None:
+        """把派发事实（远端 task_id、目标设备…）合并进本次调用的派发记录。
+
+        进程若死在工具执行期间，续起的 run 经 ``resume_of`` 拿回这些字段。无 run /
+        store 不支持登记时静默 —— 登记是副轨，不该影响调用本身。
+        """
+        store = getattr(self.runtime, "run_store", None) if self.runtime is not None else None
+        recorder = getattr(store, "record_dispatch", None)
+        if recorder is None or not self.run_id or not self.tool_call_id:
+            return
+        try:
+            recorder(self.run_id, self.tool_call_id, dict(fields))
+        except Exception:
+            logger.warning("record_dispatch failed run=%s call=%s", self.run_id, self.tool_call_id, exc_info=True)
 
 
 def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolContext"], Any]:
