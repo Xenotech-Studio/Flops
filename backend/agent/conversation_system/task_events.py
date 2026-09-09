@@ -340,6 +340,40 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
     lines.append("完整输出用 local_read_file 读 log 路径（支持 offset/limit 分页）。")
     return "\n".join(lines)
 
+def render_task_events_as_messages(
+    events: List[Dict[str, Any]], arrival: str = "injection"
+) -> List[Dict[str, Any]]:
+    """后台任务事件 → isMeta user 消息（纯函数）。
+
+    ``arrival``：这些事件落进对话时是被卷进一个活跃 run（``injection``，默认）还是它们自己
+    起了一个新 run（``trigger``）。纯 UI / 路由字段，不进 LLM 内容。
+    """
+    return [
+        {
+            "role": "user",
+            "content": _format_task_event_as_meta_user_content(ev),
+            "isMeta": True,
+            "kind": "task_event",
+            "task_event": ev,       # 完整 payload，UI 可以拿来做轻量样式
+            "arrival": arrival,
+        }
+        for ev in events
+    ]
+
+
+def poll_task_events(user_id: str, conversation_id: str, arrival: str = "injection") -> List[Dict[str, Any]]:
+    """原子 drain 队列 → 渲染好的 isMeta user 消息列表（不碰任何 messages 列表）。
+
+    给框架 Inbox 用（``FlopsInbox.poll``）：投递时机、落历史、镜像投影全归框架，这里只管
+    「队列里有什么、渲染成什么」。入口 drain 另走 :func:`_drain_pending_task_events_into_messages`
+    ——它要按时间戳插位，不是单纯追加。
+    """
+    if not redis_clients.redis_client_user:
+        return []
+    events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id) or []
+    return render_task_events_as_messages(events, arrival) if events else []
+
+
 def _drain_pending_task_events_into_messages(
     user_id: str,
     conversation_id: str,
@@ -365,16 +399,7 @@ def _drain_pending_task_events_into_messages(
     events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id) or []
     if not events:
         return []
-    meta_msgs: List[Dict[str, Any]] = []
-    for ev in events:
-        meta_msgs.append({
-            "role": "user",
-            "content": _format_task_event_as_meta_user_content(ev),
-            "isMeta": True,
-            "kind": "task_event",
-            "task_event": ev,  # 完整 payload，UI 可以拿来做轻量样式
-            "arrival": arrival,
-        })
+    meta_msgs = render_task_events_as_messages(events, arrival)
     insert_idx = _task_event_insert_index(messages, events)
     messages[insert_idx:insert_idx] = meta_msgs
     if llm_messages is not None:

@@ -66,6 +66,7 @@ from agent.llm_system.terminal_normalize import (
     finalize_exec_terminal_result,
 )
 from agent.conversation_system.chatv2_state_impl import ChatV2RunMeta, ChatV2RunStore
+from agent.conversation_system.inbox import FlopsInbox
 from agent.llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
 # Run 统一第 6 步起：chat_v2 的执行/投递由框架 Run 承载，_ChatV2Run 绑定到框架子类
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
@@ -8834,6 +8835,8 @@ runtime = _KernelRuntime(
     run_class=_ChatV2Run,
     session_class=FlopsSession,
     runner=FlopsRunner,
+    inbox=FlopsInbox(),           # 回合外输入（穿插队列 + 后台任务事件）经框架 Inbox 投递
+
     coalescer=ChatV2StreamCoalescer,  # pyright: ignore[reportArgumentType] —— 需在 llm_system/stream_coalescer.py 侧对齐 Coalescer 协议参数名（chunk→event）
     llm=_flops_llm_client,        # LLM seam 归位框架（B1）：稳定包装对象，桩点 set_llm_stream_client 仍生效
     llm_stream_retry=_LLMStreamRetryPolicy(

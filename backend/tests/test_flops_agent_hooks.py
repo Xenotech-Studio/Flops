@@ -94,7 +94,12 @@ def _mk_runner():
     r.reply_rescue = None            # 框架 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
     r.reply_rescue_attempts = 0
     r.resuming = {}                  # 框架续派态（同上）
-    r.runtime = _types_cap.SimpleNamespace(run_store=None, agent=None)   # 各测试按需覆盖
+    # 各测试按需覆盖。inbox 给一个空实现：框架默认 pending_input / pending_step_input
+    # 会去 poll 它（产品那两个覆写已随 FlopsInbox 退役）。
+    class _EmptyInbox:
+        async def poll(self, session, boundary):
+            return []
+    r.runtime = _types_cap.SimpleNamespace(run_store=None, agent=None, inbox=_EmptyInbox())
     r.run = _types_cap.SimpleNamespace(id="run_test")
     r._init_chat_state()
     # emit → 捕获（不触 run/序列化）；每个 runner 一份干净捕获缓冲。

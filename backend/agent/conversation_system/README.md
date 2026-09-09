@@ -20,6 +20,8 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
   `drop_kernel_appended_tail` 再重落位；应只留 TTS 喂流与计时打点，正文取框架累积器。
 - `FlopsRunner` 上 120 余个实例属性，应拆成请求事实（直接读 `self.context`）、每步状态、每槽状态三个对象；交互 staging
   的结论改为返回值而非 `self.safety_*` 标志。
-- `pending_input` / `pending_step_input` 自己 poll Redis 穿插队列，应实现框架 `Inbox` seam；模块级 `set_*` 注入槽应改为
-  `runtime` 属性；`stage_authorization_suspend` / `stage_safety_review` 的截尾段应调 `session.truncate_tool_calls_after`。
+- 模块级 `set_*` 注入槽应改为 `runtime` 属性；`stage_authorization_suspend` / `stage_safety_review` 的截尾段应调
+  `session.truncate_tool_calls_after`。
+- 收束点的任务事件仍走 `_turn_end` 自己的 drain（那里「穿插优先于任务事件」是产品策略，先 poll 会抹掉优先级）；
+  间隔点两类输入已归框架 `Inbox`（`inbox.FlopsInbox`）。
 

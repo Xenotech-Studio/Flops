@@ -142,7 +142,6 @@ from agent.conversation_system.interrupt_helpers import (
 )
 from agent.conversation_system.run_finalize import prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save
 from agent.conversation_system.store import patch_conversation_root_meta, pop_root_meta_skill_user_injection
-from agent.conversation_system.task_events import poll_user_injections
 from agent.llm_system.model_config import MODEL_PRICE_REFERENCE, get_conversation_model
 from agent.llm_system.auxiliary_model import get_auxiliary_model_id as _get_auxiliary_model_id
 from agent.llm_system.prompts import (
@@ -999,27 +998,6 @@ class FlopsRunner(Runner):
         if hr:
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
-    @override
-    async def pending_input(self) -> List[Dict[str, Any]]:
-        """框架收束点钩子（deliver="turn"）：**穿插队列**。
-
-        穿插条目原本只在工具步的间隔点投递（``pending_step_input``），而那条路被
-        ``run_step`` 的 ``if self.tool_calls:`` 与 ``on_step_end`` 的 ``had_tools``
-        双重门禁挡着。于是「agent 正在吐最后一段纯文本时点立刻穿插」的条目本 run
-        无人消费，静默留到下一轮才冒出来。收束点补上同一次 poll —— 框架注释早就
-        指明了这个位置：「在那里投递才会续跑」。
-
-        复用当前 run 还活着的 K_conv（contextvar）解密，不结束 run、不重新提供密钥。
-        历史此刻已完整（收尾正文轮由 run_step 落过）——原样返回，由 _turn_end
-        append_arrivals 落进历史并镜像到投影。**绝不补造 assistant 轮**（历史上
-        这里的前身在工具步末补空 assistant，落库成永久「损坏消息」）。
-
-        待发队列**不在此消费**：它的语义是「等这一轮工作结束再发」，起的是新一轮
-        （新 run、arrival=trigger、独立轮次），由撤标后的复查 spawn —— 见
-        ``server._on_session_run_cleared``。
-        """
-        return await self.pending_step_input()
-
     def _pop_send_queue_head_as_trigger(self) -> List[Dict[str, Any]]:
         """弹待发队首 → arrival=trigger 用户消息（一次一条；K_conv 解密）。
         pending_input（收束点续跑）与 send_queue_trigger 入场消费共用。"""
@@ -1049,19 +1027,6 @@ class FlopsRunner(Runner):
         if isinstance(_msg.get("metadata"), dict):
             _umsg["metadata"] = _msg["metadata"]
         return [_umsg]
-
-    @override
-    async def pending_step_input(self) -> List[Dict[str, Any]]:
-        """框架间隔点钩子（deliver="step"，「最近的 loop 间隔点插入」）：穿插队列。
-
-        「立刻穿插」端点把待发条移进穿插队列；本步工具跑完、下次调模型之前全量
-        drain（Redis + K_conv 解密），arrival=injection。落历史与 SSE 帧序由
-        on_step_end 负责（产品 wire 契约：帧在落库之后发）。
-        """
-        try:
-            return poll_user_injections(self.user_id, self.conversation_id)
-        except Exception:
-            return []
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1400,16 +1365,16 @@ class FlopsRunner(Runner):
                     f"[{self.request_id}] {_time_offset(self.request_start_time)} "
                     f"agent_vision isMeta user 注入失败: {_vision_inj_err}"
                 )
-        try:
-            _drained_te = _drain_pending_task_events_into_messages(
-                self.user_id, self.conversation_id, self.chat_messages, llm_messages=self.llm_messages
-            ) or []
-        except Exception:
-            _drained_te = []
-        # 框架间隔点投递（deliver="step"）：run_step 已经 poll 过 pending_step_input 并 append 进历史
-        # （append_arrivals 同步镜像到投影），这里只负责给它们发帧。
-        _drained_inj = self._step_arrivals
+        # 后台任务事件与穿插条都由框架在间隔点投递（``FlopsInbox.poll`` → run_step →
+        # append_arrivals 落历史 + 镜像投影）。这里只按种类分开发帧：产品 wire 上它们是
+        # task_event 与 user_injection 两种帧，且帧在落库之后发。
+        _arrivals = self._step_arrivals
         self._step_arrivals = []
+        _drained_te = [
+            cast(Dict[str, Any], m["task_event"]) for m in _arrivals
+            if m.get("kind") == "task_event" and isinstance(m.get("task_event"), dict)
+        ]
+        _drained_inj = [m for m in _arrivals if m.get("kind") != "task_event"]
         _hr: Optional[Dict[str, Any]] = None
         _save_ok = False
         try:
@@ -3304,7 +3269,7 @@ class FlopsRunner(Runner):
         # 工具步末：回合未收束，无条件续步。turn 级投递（待发队列 / turn-end task
         # drain）只属于真正的收束点 —— 曾因每步末都进 _turn_end，把待发消息消费在
         # 工具步末并补出空 assistant「损坏消息」（zombie bug）。间隔点级的投递
-        # （穿插队列）已由 on_step_end → pending_step_input 处理。
+        # （任务事件 + 穿插条）已由框架 run_step 经 FlopsInbox 处理。
         if self.had_tools:
             return True
         decision = await self._turn_end()
