@@ -25,6 +25,8 @@ from typing import Any, Dict, cast
 logger = logging.getLogger(__name__)
 
 # 导入工具系统
+from flops_agent.tools.registry import ROUTE_EXECUTOR
+from agent.tools.tool_routing import ROUTE_RESOURCE_NODE
 from agent.tools.registry import (
     register_tool,
     get_tools_for_domain,
@@ -579,6 +581,12 @@ def init_tool_registry():
     _kernel_registry.DOMAIN_INFO.update(_domain_info)
     _kernel_registry.PACKAGE_SYSTEM_PROMPTS.update(_system_prompts)
 
+    # 执行端基础工具包（/tools/on_executor + basic 的九个基础工具）是内核自带的：定义、
+    # 执行端路由标注、能力标签都在 flops_agent.tools.on_executor。包文案上面已按产品的
+    # meta 登记，内核不覆盖；产品自己的执行端工具在下面按同一路径追加。
+    from flops_agent.tools.on_executor import register_on_executor_package
+    register_on_executor_package(_kernel_registry.DEFAULT_REGISTRY)
+
     # 设置 Redis 客户端（用于导航工具）
     # 注意：这里先设置 None，在 redis_client_user 初始化后再设置
     # 实际设置在 redis_client_user 初始化后调用 set_redis_client(redis_client_user)
@@ -709,12 +717,13 @@ def init_tool_registry():
     register_tool("/tools/github", "github_release", TOOL_GITHUB_RELEASE, github_release_handler)
     register_tool("/tools/github", "github_api", TOOL_GITHUB_API, github_api_handler)
 
-    # 执行端工具包：本地工具按包注册，agent 打开包且执行端在线时才会加入 available_tools
+    # 执行端工具包：本地工具按包注册（route=executor：分流归内核，dispatch 按标注投递执行端），
+    # agent 打开包且执行端在线时才会加入 available_tools
     for _domain_path, _tool_names in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
         for _tname in _tool_names:
             _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if cast(Dict[str, Any], t.get("function") or {}).get("name") == _tname), None)
             if _tdef:
-                register_tool(_domain_path, _tname, _tdef, None)
+                register_tool(_domain_path, _tname, _tdef, None, route=ROUTE_EXECUTOR)
 
     # 跨对话访问工具（挂 /tools/subagent 域，纯服务端 → 走统一 _uhandler，非 executor 路由）。
     # handler 在 server.py 的 _u_list_conversations / _u_request_conversation_access（register_unified_handler）。
@@ -727,24 +736,28 @@ def init_tool_registry():
         for _tname in _tool_names:
             _tdef = next((t for t in RESOURCE_NODE_TOOLS if cast(Dict[str, Any], t.get("function") or {}).get("name") == _tname), None)
             if _tdef:
-                register_tool(_domain_path, _tname, _tdef, None)
+                register_tool(_domain_path, _tname, _tdef, None, route=ROUTE_RESOURCE_NODE)
 
-    for _tname in (
-        "install_skill_on_executor",
-        "invoke_skill_on_executor",
-        "list_workspace_skills_on_executor",
-        "search_skills_on_registry",
-        "list_hot_skills_on_registry",
-        "get_skill_detail_from_registry",
+    # 技能包：三个在执行端上跑的标 route=executor（安装 / 调用本地技能、把本地技能转全局要读执行端文件），
+    # 其余纯服务端。transfer_skill_to_global 此前只在包简介里提到、从未登记（只有工具测试页按名字硬路由
+    # 能碰到），随分流归内核一并登记。
+    for _tname, _route in (
+        ("install_skill_on_executor", ROUTE_EXECUTOR),
+        ("invoke_skill_on_executor", ROUTE_EXECUTOR),
+        ("transfer_skill_to_global", ROUTE_EXECUTOR),
+        ("list_workspace_skills_on_executor", None),
+        ("search_skills_on_registry", None),
+        ("list_hot_skills_on_registry", None),
+        ("get_skill_detail_from_registry", None),
         # 云端全局技能工具（纯服务端）：历史上在 execute_tool preamble 里硬编码分发，
         # 现正式注册进注册表（走统一 _uhandler 分发）。schema 同样取自 LOCAL_EXECUTOR_TOOLS。
-        "invoke_skill",
-        "list_global_skills",
-        "install_global_skill",
+        ("invoke_skill", None),
+        ("list_global_skills", None),
+        ("install_global_skill", None),
     ):
         _tdef = next((t for t in LOCAL_EXECUTOR_TOOLS if cast(Dict[str, Any], t.get("function") or {}).get("name") == _tname), None)
         if _tdef:
-            register_tool("/tools/skills", _tname, _tdef, None)
+            register_tool("/tools/skills", _tname, _tdef, None, route=_route)
 
     # 新系统：不再注册 exit_tool_package / enter_tool_package
 

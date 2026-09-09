@@ -103,124 +103,6 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "local_exec_command",
-            "description": "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段，便于界面流式展示。可选传 device_id 指定在哪台设备执行。**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，别把 `conda run` / `conda activate` 写进 command**——服务端会包装（三者如何取舍、`LD_LIBRARY_PATH` 注入等详见基础工具包说明）。**`tmp/` 免审核**：若 `cwd` 设为工作区相对路径 `tmp/` 或 `tmp/子路径`，则 `rm`、`mv` 等敏感操作自动放行，无需等待用户确认弹窗——适合构建产物清理、临时文件操作等。**WSL2 透明执行**：当执行端具备 `executor.command.wsl` 能力（仅 Windows + 已装 WSL 发行版）时，可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk/curl 等 Linux 工具更顺手的场景；Unix 执行端忽略此字段。**后台模式**：传 `background=true` 时立即返回 `{task_id, pid, log_path}`，进程脱离父对话独立跑（stdout/stderr 合并到 log 文件）；适合可视化进程、dev server、watcher 等不会自然结束的长跑任务，**不要**对短时一次性命令开后台。后台任务进程结束时会以 isMeta 消息把状态自动告诉你；想中途查看输出用 `local_read_file` 读 log_path；想中止用 `local_task_stop(task_id)`；想看本机当前所有后台任务用 `local_task_list`。后台模式下 timeout_seconds 不生效。**本工具的 stdin 是关闭的**：跑不了任何需要输入的程序（交互提问、密码、REPL、ssh 会话都不行——它们会直接失败或干等到超时），**也不保留任何跨命令状态**（每次都是新进程，上一条的 `cd` / `export` / `conda activate` 到下一条就没了，所以环境要靠 conda_env/venv 参数而不是自己敲 activate）。这两类需求请改用 `local_terminal_open` 开一个真交互式终端。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "description": {"type": "string", "description": "该命令的极简短目的描述（几个字），用于界面展示，例如：列出目录、安装依赖、运行测试。请优先输出此字段。不填则界面显示为「终端命令」。"},
-                    "command": {"type": "string", "description": "命令字符串，例如 git clone https://..."},
-                    "cwd": {"type": "string", "description": "可选。工作目录（相对本地工作区根目录或绝对路径）"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。命令最长运行秒数，上限86400（24h）。短时任务建议180；较久构建/下载建议3600。若模型不填此字段，系统会默认3600。background=true 时本参数被忽略。"},
-                    "background": {"type": "boolean", "description": "可选。true 表示开后台模式：进程脱离对话独立跑，工具立即返回 {task_id, pid, log_path}，结束时自动 isMeta 通知。仅对**预期长跑且不需要立即拿 stdout 的命令**使用（dev server、可视化进程、watcher 等）。短命令、需要看输出立即决策的命令，不要开。"},
-                    "use_wsl": {"type": "boolean", "description": "可选，默认 false。仅当目标执行端具备 `executor.command.wsl` 能力时有效（Windows + 已装 WSL2 发行版）：true 时把命令透明送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk/curl/find 等在 Linux 下更顺手的命令、需 Linux 子系统的脚本/工具链等。Unix 执行端忽略此字段。注意：use_wsl=true 时命令应使用 bash 语法、路径用 Linux 风格（PowerShell 语法不会生效）。"},
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "conda_env": {"type": "string", "description": "conda 环境**名**（如 `torch2`，须在 conda 默认 envs_dirs 里）。与 conda_prefix/venv 互斥；用法详见基础工具包说明。"},
-                    "conda_prefix": {"type": "string", "description": "conda 环境目录的**绝对路径**（环境不在默认 envs_dirs、按名找不到时用它）。与 conda_env/venv 互斥；用法详见基础工具包说明。"},
-                    "venv": {"type": "string", "description": "Python venv 目录路径。与 conda_env/conda_prefix 互斥；用法详见基础工具包说明。"}
-                },
-                "required": ["command"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_list_files",
-            "description": "列出本地工作区目录内容，适合查看项目结构。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "path": {"type": "string", "description": "目录路径（相对工作区根目录或绝对路径）"},
-                    "max_depth": {"type": "integer", "description": "可选。递归深度，默认2"}
-                },
-                "required": []
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_search_files",
-            "description": "在本地执行端目录树内全文检索（等价 grep -rn，纯 Python 引擎）。默认按**字面量**匹配且大小写不敏感；is_regex=true 时 query 按 Python re 语法解释（非法正则返回 ok:false + error，不会中断会话）。默认跳过 .git/node_modules/__pycache__/.venv/dist/build/release/target 等依赖/产物目录与 package-lock.json/*.min.js 等锁文件/压缩产物（可用 exclude_patterns 覆盖，传 [] 则全不排除）、非文本扩展名文件与超 1.5MB 的大文件；include_patterns 可把范围限定到某些文件/目录（如 [\"src/\", \"*.py\"]）。最多返回 200 个匹配行、总耗时上限 10 秒；结果 truncated=true 表示被截断，此时应缩小 path 范围或换更精确的关键词再搜。返回 files:[{path(相对起始目录), matches:[{line,col,text}]}] + total_matches/files_scanned。找「某段代码在哪」优先用本工具，别用 local_exec_command 跑 grep。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "query": {"type": "string", "description": "搜索内容。默认按字面量子串匹配；is_regex=true 时按 Python 正则解释"},
-                    "path": {"type": "string", "description": "可选。起始目录（相对工作区根目录或绝对路径），默认工作区根目录。已知项目位置时尽量传子目录，更快也更少噪音"},
-                    "is_regex": {"type": "boolean", "description": "可选，默认 false（字面量匹配）。true 时 query 按 Python re 语法解释"},
-                    "case_sensitive": {"type": "boolean", "description": "可选，默认 false（大小写不敏感）"},
-                    "max_results": {"type": "integer", "description": "可选。最多返回的匹配行数，默认与硬上限均为 200"},
-                    "include_patterns": {"type": "array", "items": {"type": "string"}, "description": "可选。只搜命中这些规则的文件（files to include），语法同 exclude_patterns（gitignore 子集）、语义对偶：src/ 表示任意层级 src 目录下的全部文件；*.py 表示所有 .py 文件；/dist、dist/assets/ 表示起始目录下该路径之下的文件。不传或空列表 = 不限制。与 exclude_patterns 同时生效：结果 = 匹配 include 且不匹配 exclude"},
-                    "exclude_patterns": {"type": "array", "items": {"type": "string"}, "description": "可选。排除规则列表，gitignore 子集语法：纯目录名精确剪枝任意层级（node_modules）；名称 glob 同时匹配文件和目录（*.lock、test_*）；尾 / 只匹配目录（build/、test_*/）；含 / 锚定起始目录下的路径（/dist、dist/assets）。不支持 ! 取反与 **。不传用默认排除列表（.git/node_modules 等目录 + package-lock.json/*.min.js 等文件）；显式传值则完全按传入的算，传 [] 表示不排除任何东西"},
-                    "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "Legacy，新代码用 exclude_patterns。要排除的目录名列表（按名字精确剪枝，任意层级生效）；显式传了优先于 exclude_patterns"}
-                },
-                "required": ["query"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_read_file",
-            "description": "读取本地文件内容,**包括图片**——本工具就是 agent 看图的入口。\n\n【文本】.md/.py/.json/.txt/.log/源码/配置文件等:返回 content 字符串;大文件 offset/limit 分页续读。\n\n【图片】.png/.jpg/.jpeg/.gif/.webp:**直接调一次,下一轮你就能看到图像内容**(截图/拍照/示意图/UI mock 都行)。\n严禁以下错误姿势:\n  ✗ 跟用户说\"我无法直接看图\"/\"我是文本模型\"/\"没有视觉工具\"——你**有**,就是本工具;\n  ✗ 让用户\"把图发到聊天里\"或\"上传给你\"——他给你路径就是要你自己读;\n  ✗ fallback 到 sips/file/exiftool/identify/`open` 等元数据命令替代;\n  ✗ 用 local_file_to_attachment_url 给用户返一个下载链接当作\"答复\";\n  ✗ 在 thinking 里凭脑补判断\"这工具大概会返二进制乱码\"——它不会,**你先调再说**。\n服务端会在本轮 tool_result 之后自动把图片以视觉形态喂给下一轮 LLM call,你那时直接描述/分析画面就行。\n\n参数:path 或 file_path(二选一,相对工作区或绝对路径)。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
-                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
-                    "max_bytes": {"type": "integer", "description": "可选。最多读取字节数，默认200000"},
-                    "offset": {"type": "integer", "description": "可选。从第几行开始读（1-based），用于大文件分页续读"},
-                    "limit": {"type": "integer", "description": "可选。单次最多返回行数，用于控制单次读取长度"}
-                },
-                "required": []
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_write_file",
-            "description": "在本地工作区创建或覆盖写入整个文件。路径用 path 或 file_path（二选一）；content 为要写入的完整内容。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
-                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
-                    "content": {"type": "string", "description": "要写入的完整文件内容（整文件覆盖）"}
-                },
-                "required": ["content"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_edit_file",
-            "description": "对本地文件做精确替换：在文件中找到与 old_string/oldText 完全一致的一段文本，替换为 new_string/newText。用于小范围修改。路径用 path 或 file_path；old 与 new 可用 old_string/new_string 或 oldText/newText。new 可为空表示删除该段。**old_string 必须在文件内唯一**——若出现多次会直接报错（回报命中次数），此时应在 old_string 里加上更多周边上下文使其唯一，或传 replace_all=true 替换全部。new_string 不得与 old_string 完全相同。成功返回里带 replaced_count / match_lines（命中行号）/ diff（unified diff），据此确认改动是否落在预期位置。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID（device_id）。不填则使用当前会话绑定的设备。"},
-                    "path": {"type": "string", "description": "文件路径（相对工作区根目录或绝对路径）"},
-                    "file_path": {"type": "string", "description": "与 path 同义，二选一即可"},
-                    "old_string": {"type": "string", "description": "要替换的精确原文（必须与文件内连续片段完全一致，且在文件内唯一；不唯一会报错）"},
-                    "oldText": {"type": "string", "description": "与 old_string 同义，二选一即可"},
-                    "new_string": {"type": "string", "description": "替换后的内容，可为空表示删除该段；不得与 old_string 完全相同"},
-                    "newText": {"type": "string", "description": "与 new_string 同义，二选一即可"},
-                    "replace_all": {"type": "boolean", "description": "默认 false。为 true 时替换文件内 old_string 的全部出现；用于批量改名等场景。false 时若 old_string 不唯一会报错。"}
-                },
-                "required": []
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "local_detect_run_summary",
             "description": "根据项目目录探测推荐的运行/构建命令摘要（例如 npm scripts、python 入口等）。可选传 device_id 指定在哪台设备执行。",
             "parameters": {
@@ -681,53 +563,6 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "required": ["ref"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_task_list",
-            "description": "列出本机执行端当前内存中所有后台任务（local_exec_command 以 background=true 启动的进程），含 running / exited / killed 状态。**注册表在执行端本机内存里维护，执行端进程重启会清空**（不代表进程没了，只代表 Flops 看不到了）。可选 running_only 只看仍在跑的。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
-                    "running_only": {"type": "boolean", "description": "可选。true 表示只返回 status=running 的任务，默认 false 全部返回。"}
-                },
-                "required": []
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_task_stop",
-            "description": "中止本机执行端上的一个后台任务。先 SIGTERM 整个进程组、等 grace_seconds 仍活就 SIGKILL（Windows 走 taskkill /F /T）。**优先使用本工具**而非自己写 `kill <pid>`——后者杀不掉孙进程。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
-                    "task_id": {"type": "string", "description": "要中止的后台任务 ID（local_exec_command background 返回的 task_id；也可由 local_task_list 拿到）。"},
-                    "grace_seconds": {"type": "number", "description": "可选。SIGTERM 后等待秒数，默认 3。0 表示立即强杀。"}
-                },
-                "required": ["task_id"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "local_task_wait",
-            "description": "**显式阻塞**等指定后台任务完成（最多 timeout_seconds 秒，上限 180）。已经退出的会立即返回。完成时返回 final_status / exit_code / log_tail，省一次 local_read_file。**仅当你确实需要在等结果再决定下一步**才用，否则继续 isMeta 通知模式。每个 wait 会占用执行端一个工作线程槽位，**并行 wait 数量请控制在 1~2 个**，避免阻塞其它本地工具。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填则使用当前会话绑定的设备。"},
-                    "task_id": {"type": "string", "description": "要等待的后台任务 ID（local_exec_command background 返回的 task_id；也可由 local_task_list 拿到）。"},
-                    "timeout_seconds": {"type": "number", "description": "可选。最长等待秒数，默认 30；执行端硬上限 180（超过被 clamp）。"}
-                },
-                "required": ["task_id"]
-            }
-        }
     },
     {
         "type": "function",
@@ -1209,17 +1044,11 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
 
 
 LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
-    "local_exec_command": ["executor.command.exec"],
-    "local_list_files": ["executor.files.list"],
-    "local_search_files": ["executor.files.search"],
-    "local_read_file": ["executor.files.read"],
     "local_stat_file": ["executor.files.read"],
     # 磁盘透镜：单列能力位（不复用 files.list），非模型工具，只经 /api/cocoder/disk_scan_* 调用。
     "local_disk_scan_start": ["executor.files.disk_scan"],
     "local_disk_scan_snapshot": ["executor.files.disk_scan"],
     "local_disk_scan_stop": ["executor.files.disk_scan"],
-    "local_write_file": ["executor.files.write"],
-    "local_edit_file": ["executor.files.write"],
     "local_file_to_attachment_url": ["executor.files.read"],
     # Cocoder 非文本预览：单列能力位（不复用 files.read），让老执行端在 UI 上被识别为
     # 「不支持预览」而不是调过去才撞 Unknown local tool。非模型工具，只经 /api/cocoder/preview_url 调用。
@@ -1237,9 +1066,6 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_cursor_agent_list_sessions": ["executor.cursor.agent"],
     "local_claude_agent": ["executor.claude.agent"],
     "local_claude_agent_list_sessions": ["executor.claude.agent"],
-    "local_task_list": ["executor.task.list"],
-    "local_task_stop": ["executor.task.stop"],
-    "local_task_wait": ["executor.task.wait"],
     "local_terminal_read": ["executor.terminal"],
     "local_terminal_list": ["executor.terminal"],
     # 写输入单列一位：老执行端只有读实现，沿用 executor.terminal 会把写工具也暴露给它们
@@ -1297,20 +1123,13 @@ BROWSER_TOOL_NAMES = frozenset(
 
 
 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
+    # basic 的九个基础工具（跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等）定义在内核
+    # flops_agent.tools.on_executor，由 init_tool_registry 先登记；这里只剩产品追加的。
     "/tools/on_executor/basic": [
-        "local_exec_command",
-        "local_list_files",
-        "local_search_files",
-        "local_read_file",
         "local_stat_file",
-        "local_write_file",
-        "local_edit_file",
         "local_file_to_attachment_url",
         "local_url_to_workspace_file",
         "local_detect_run_summary",
-        "local_task_list",
-        "local_task_stop",
-        "local_task_wait",
         "local_typer_test",
         "local_progress_test",
     ],

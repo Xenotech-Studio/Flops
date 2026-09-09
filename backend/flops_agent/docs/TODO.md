@@ -61,7 +61,16 @@ patch_meta 落盘 + 从历史重放）；开关包导航工具内核自带；`Ru
 contextvar、server.py 的 dedup / park / pending_tool_calls 读写全部退役，`ws_executor` 与
 `_send_run_tool_and_wait_stream` 收缩成 WS 接线（`agent/tools/executor_link.py` 的 Redis ledger）。
 **余**：设备目录（报到 / 能力 / 在线）与路由决策（发给哪台）仍在产品 `executor_*.py` 与 `ws_executor`
-鉴权段；进程内基础工具包（run_command / read_file…）内核仍无 —— 裸 agent 跑不出执行能力。
+鉴权段。
+
+### 执行端基础工具包 + 分流归内核　`[✅ 2026-09-09]`
+`flops_agent.tools.on_executor`：`/tools/on_executor` 分组包 + `/tools/on_executor/basic` 九个基础工具
+（local_exec_command / list / search / read / write / edit files / task_list / stop / wait），名字与 schema 原样是
+server 与执行端的契约，全部 `route=ROUTE_EXECUTOR` + 执行端自报能力标签。注册表加 `route_of` /
+`is_executor_routed` / `domain_of`，dispatch 按登记时标注分流（没有 router 明确报错）；`ToolRouter.is_executor_routed`
+降为宿主追加口。Flops：`tool_routing` 的执行端 / 资源节点名单退役改问注册表，tool_defs 里九个 schema 移出，
+`transfer_skill_to_global` 首次正式登记。**余**：sample_product 的执行端示例仍是自定义 `run_command`，
+未改成实现内核 basic 包的同名工具；`local_stat_file` 在产品名单里有名无 schema（历史遗留）。
 
 ### 人在回路归内核（`InteractionRequest` / `ANSWER` 续起）　`[✅ 2026-09-08]`
 挂起与续起从产品 staging 收进内核（ARCHITECTURE §2.7）：工具 handler 返回

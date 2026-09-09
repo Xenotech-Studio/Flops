@@ -6,7 +6,9 @@ TOOL_REGISTRY, catalog/prompt getters. Contains NO product copy
 injected at init time).
 """
 from .dispatch import dispatch_tool
+from .on_executor import register_on_executor_package
 from .registry import (
+    ROUTE_EXECUTOR,
     ToolContext,
     ToolRouter,
     kwargs_adapter,
@@ -22,6 +24,8 @@ from .registry import (
 )
 
 __all__ = [
+    "ROUTE_EXECUTOR",
+    "register_on_executor_package",
     "ToolContext",
     "ToolRouter",
     "dispatch_tool",

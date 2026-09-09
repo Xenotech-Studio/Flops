@@ -10,11 +10,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, cast
 
+from flops_agent.tools.registry import DEFAULT_REGISTRY
+
 from agent.tools.tool_defs import (
-    LOCAL_EXECUTOR_TOOLS_BY_DOMAIN,
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
     RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS,
-    RESOURCE_NODE_TOOLS_BY_DOMAIN,
 )
 
 
@@ -154,25 +154,21 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     return None, {}
 
 
+# ---- 路由判定：问注册表 ----
+# 「哪个工具归执行端 / 归资源节点」不再是这里的一张名单，而是每个工具**登记时的 route 标注**
+#（内核 register_tool(route=…)；分流本身在内核 dispatch）。下面几个函数只是注册表查询的旧名壳，
+# 供 server.py / chat_toolset / chat_dispatch 的既有调用点使用。
+
+#: 资源节点通道的路由标注（与内核 ROUTE_EXECUTOR 并列；识别在 chat_dispatch 的资源节点执行器）。
+ROUTE_RESOURCE_NODE = "resource_node"
+
+
 def _is_local_executor_routed_tool(function_name: str) -> bool:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py / tools/chat_toolset.py 引用
-    return (
-        bool(function_name and function_name.startswith("local_"))
-        or function_name in SUBAGENT_TOOL_NAMES
-        or function_name in (
-            "install_skill_on_executor",
-            "invoke_skill_on_executor",
-            "transfer_skill_to_global",
-        )
-    )
+    return DEFAULT_REGISTRY.is_executor_routed(function_name)
 
 
 def _required_domain_for_local_executor_tool(function_name: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py / tools/chat_toolset.py 引用
-    for dom, tools in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.items():
-        if function_name in tools:
-            return dom
-    if function_name in ("install_skill_on_executor", "invoke_skill_on_executor", "transfer_skill_to_global"):
-        return "/tools/skills"
-    return None
+    return DEFAULT_REGISTRY.domain_of(function_name)
 
 
 # ---- 资源节点路由（Phase 1）：与 executor(local_*) 平行的一条 INVOKE 通道 ----
@@ -181,11 +177,8 @@ RESOURCE_NODE_TOOL_NAMES = frozenset(RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS.
 
 def _is_resource_node_routed_tool(function_name: str) -> bool:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 tools/chat_toolset.py / tools/chat_dispatch.py 引用
     """是否为「经资源节点 INVOKE 执行」的工具（如微信）。与 _is_local_executor_routed_tool 互斥。"""
-    return bool(function_name) and function_name in RESOURCE_NODE_TOOL_NAMES
+    return DEFAULT_REGISTRY.route_of(function_name) == ROUTE_RESOURCE_NODE
 
 
 def _required_domain_for_resource_node_tool(function_name: str) -> Optional[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 tools/chat_toolset.py 引用
-    for dom, tools in RESOURCE_NODE_TOOLS_BY_DOMAIN.items():
-        if function_name in tools:
-            return dom
-    return None
+    return DEFAULT_REGISTRY.domain_of(function_name)

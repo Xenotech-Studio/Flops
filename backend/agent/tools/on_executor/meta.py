@@ -1,6 +1,9 @@
 """on_executor 工具包元数据（DOMAIN_INFO 条目：name / description / 打开时注入的 system_prompt）。
 
 本包自持文案，`tools.packages` 发现汇总后注入 registry。纯数据，无 import。
+分组包与 basic 包的**工具定义**在内核 ``flops_agent.tools.on_executor``（九个基础工具，含执行端
+路由标注与能力标签）；这里的文案先登记、内核沿用不覆盖。basic 里产品追加的工具与 cocoder /
+cobrowser 两个子包仍由 tool_defs.LOCAL_EXECUTOR_TOOLS_BY_DOMAIN 登记。
 """
 
 PACKAGES = [

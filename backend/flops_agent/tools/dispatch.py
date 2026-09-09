@@ -29,16 +29,26 @@ async def dispatch_tool(
 ) -> Any:
     """package gate → route → invoke。
 
-    - router 非空且 ``is_executor_routed(function_name)`` 为真：整体委托 executor（必然 return）。
+    - 注册表说这个工具登记为送执行端（``register_tool(route=ROUTE_EXECUTOR)``），或 router 的追加判定
+      说是：整体委托 ``router.dispatch_to_executor``（必然 return，不落注册表）。
     - 否则：在 ctx.tool_domains（本轮已打开的包）内解析工具，走统一 ``(arguments, ctx)`` 分发。
-    - router 为 None 视作「无执行端路由」，所有工具走注册表。
+    - 登记为送执行端却没有注入 router：返回错误，不会误落本地 handler。
     """
     function_name = ctx.function_name
     tool_domains = ctx.tool_domains
     reg = ctx.registry or DEFAULT_REGISTRY
 
-    # 执行端路由工具：经 ToolRouter 委托给产品实现（必然 return，不落注册表）
-    if router is not None and router.is_executor_routed(function_name):
+    # 分流归内核：注册表的路由标注是第一判据；router 的 is_executor_routed 只是宿主的追加口。
+    routed = reg.is_executor_routed(function_name)
+    if not routed and router is not None:
+        probe = getattr(router, "is_executor_routed", None)
+        routed = bool(probe(function_name)) if probe is not None else False
+    if routed:
+        if router is None:
+            return {
+                "success": False,
+                "error": f"工具 {function_name} 登记为在执行端上运行，但本进程没有配置执行端投递（ToolRouter）。",
+            }
         return await router.dispatch_to_executor(tool_call, arguments, ctx)
 
     # 从注册表获取工具处理函数（仅在本轮已打开的 domains 内查找；未打开包则拒绝执行）

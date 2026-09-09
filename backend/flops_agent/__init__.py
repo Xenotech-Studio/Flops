@@ -118,7 +118,8 @@ from .entities.query import Contributor, Query
 from .engine.runtime import Runtime
 from .engine.runner import Runner
 from .entities.session import MessageNotFound, Session, TruncationNeedsConsent
-from .tools.registry import DEFAULT_REGISTRY, ToolContext, ToolRegistry
+from .tools.registry import DEFAULT_REGISTRY, ROUTE_EXECUTOR, ToolContext, ToolRegistry
+from .tools.on_executor import register_on_executor_package
 from .tools.navigation import register_navigation_tools
 from .tools.ask_user import register_ask_user_question
 from .executor import DispatchLedger, ExecutorLink, InMemoryDispatchLedger
@@ -199,6 +200,8 @@ __all__ = [
     "DEFAULT_REGISTRY",
     "register_navigation_tools",
     "register_ask_user_question",
+    "register_on_executor_package",
+    "ROUTE_EXECUTOR",
     "ExecutorLink",
     "DispatchLedger",
     "InMemoryDispatchLedger",

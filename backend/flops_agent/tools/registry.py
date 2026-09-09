@@ -23,6 +23,10 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Set, cast, run
 logger = logging.getLogger(__name__)
 
 
+#: ``register_tool(route=…)`` 的内核已知取值：工具在远程执行端上跑（经 ToolRouter 投递）。
+ROUTE_EXECUTOR = "executor"
+
+
 # ---------------------------------------------------------------------------
 # 统一工具调用协议（kernel dispatch protocol）
 #
@@ -107,19 +111,20 @@ def kwargs_adapter(fn: Callable[..., Any]) -> Callable[[Dict[str, Any], "ToolCon
 
 @runtime_checkable
 class ToolRouter(Protocol):
-    """产品侧「工具路由」实现的协议（kernel dispatch 前置的路由层）。
+    """宿主的「远程执行端」投递实现（kernel dispatch 的路由出口）。
 
-    kernel dispatcher 用它决定某工具走**远程执行端（executor）**还是**本地注册表
-    handler**。executor 路由的全部实现细节（WS 协议、设备发现/在线/能力校验、
-    skill 与 subagent prep、敏感命令扫描、run_tool 下发与流式结果中继、resume 兜底
-    等）都藏在 ``dispatch_to_executor`` 背后，kernel 完全不感知——它只认这两个方法。
+    **哪个工具归执行端由注册表回答**（工具登记时的 ``route`` 标注，见
+    :meth:`ToolRegistry.is_executor_routed`）；本协议只负责「怎么送过去」：WS 协议、
+    设备发现 / 在线 / 能力校验、run_tool 下发与流式结果中继等全藏在
+    ``dispatch_to_executor`` 背后，kernel 不感知。
 
-    产品在构造 dispatcher 时注入一个实现本协议的对象；未注入（None）等价于
-    「没有执行端路由」，所有工具走注册表。
+    ``is_executor_routed`` 是宿主的**追加**判定（可选）：注册表说不归执行端时再问它一次，
+    给尚未登记进注册表的历史工具留口。未注入 router（None）而工具又标了执行端路由，
+    dispatch 直接返回错误 —— 不会误落本地 handler。
     """
 
     def is_executor_routed(self, function_name: str) -> bool:
-        """该工具是否应路由到远程执行端（而非本地注册表 handler）。"""
+        """（可选）注册表之外的追加判定：该工具是否也该送执行端。"""
         ...
 
     async def dispatch_to_executor(self, tool_call: Any, arguments: Any, ctx: "ToolContext") -> Any:
@@ -160,11 +165,16 @@ class ToolRegistry:
         self, domain_path: str, tool_name: str, tool_def: Dict[str, Any],
         handler: Optional[Callable[..., Any]] = None, *,
         requires: Optional[List[str]] = None, hidden_when: Optional[List[str]] = None,
+        route: Optional[str] = None,
     ) -> None:
         """把一个 litellm 工具定义挂到 ``domain_path`` 下；``handler`` 是执行函数（可选）。
 
         ``requires``：宿主能力缺任一标签则本工具不可见（如需要某个执行端能力）；
-        ``hidden_when``：宿主能力含任一标签则本工具多余、不可见（如模型自己能看图就不给读图工具）。
+        ``hidden_when``：宿主能力含任一标签则本工具多余、不可见（如模型自己能看图就不给读图工具）；
+        ``route``：这个工具在哪里跑。None = 本进程的 handler；:data:`ROUTE_EXECUTOR` = 送远程执行端
+        （dispatch 经 ``ToolRouter.dispatch_to_executor`` 投递，本进程不需要 handler）；宿主也可用
+        自己的字符串标别的通道（如资源节点），由宿主的执行器识别。**定义工具时标好路由，分流就归
+        内核** —— 不必再维护「哪些名字归执行端」的名单。
         """
         if domain_path not in self.tools:
             self.tools[domain_path] = {}
@@ -175,13 +185,16 @@ class ToolRegistry:
             tool_def_with_handler["_requires"] = list(requires)
         if hidden_when is not None:
             tool_def_with_handler["_hidden_when"] = list(hidden_when)
+        if route is not None:
+            tool_def_with_handler["_route"] = str(route)
         self.tools[domain_path][tool_name] = tool_def_with_handler
 
     def annotate_tool(
         self, domain_path: str, tool_name: str, *,
         requires: Optional[List[str]] = None, hidden_when: Optional[List[str]] = None,
+        route: Optional[str] = None,
     ) -> None:
-        """给已注册工具补能力标签（宿主按表统一打标时用）。"""
+        """给已注册工具补能力标签 / 路由（宿主按表统一打标时用）。"""
         entry = self.tools.get(domain_path, {}).get(tool_name)
         if entry is None:
             raise KeyError(f"annotate_tool: tool not registered: {domain_path}/{tool_name}")
@@ -189,6 +202,29 @@ class ToolRegistry:
             entry["_requires"] = list(requires)
         if hidden_when is not None:
             entry["_hidden_when"] = list(hidden_when)
+        if route is not None:
+            entry["_route"] = str(route)
+
+    # ── 路由查询 ─────────────────────────────────────────────────────────
+    def route_of(self, function_name: str) -> Optional[str]:
+        """工具登记时标的路由（None = 本进程 handler）。同名工具以先登记的包为准。"""
+        for defs in self.tools.values():
+            entry = defs.get(function_name)
+            if entry is not None:
+                route = entry.get("_route")
+                return str(route) if route else None
+        return None
+
+    def is_executor_routed(self, function_name: str) -> bool:
+        """该工具是否登记为送远程执行端。"""
+        return self.route_of(function_name) == ROUTE_EXECUTOR
+
+    def domain_of(self, function_name: str) -> Optional[str]:
+        """工具所在的包路径（先登记者优先），未登记返回 None。给「先开包再用」的门禁用。"""
+        for path, defs in self.tools.items():
+            if function_name in defs:
+                return path
+        return None
 
     def register_unified_handler(
         self, domain_path: str, tool_name: str, adapter: Callable[[Dict[str, Any], "ToolContext"], Any],
@@ -323,9 +359,10 @@ def register_package(path: str, *, name: str, description: str, system_prompt: O
 
 def register_tool(
     domain_path: str, tool_name: str, tool_def: Dict[str, Any],
-    handler: Optional[Callable[..., Any]] = None,
+    handler: Optional[Callable[..., Any]] = None, *,
+    route: Optional[str] = None,
 ) -> None:
-    DEFAULT_REGISTRY.register_tool(domain_path, tool_name, tool_def, handler)
+    DEFAULT_REGISTRY.register_tool(domain_path, tool_name, tool_def, handler, route=route)
 
 
 def get_tools_for_domain(domain_path: str) -> List[Dict[str, Any]]:
