@@ -36,6 +36,7 @@ from infra import redis_clients
 from flops_agent import Interaction, InteractionRequest, Runner, StepPlan
 from flops_agent.crypto import keystash as _keystash
 from flops_agent.entities.query import Contributor, Query
+from flops_agent.tools.schema import parse_tool_arguments
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session as _kernel_sync_session
 from flops_agent.engine.execution import RunStatus
@@ -126,10 +127,6 @@ from agent.llm_system.wire_prep import (
 from agent.identity_system.storage import (
     resolve_conversation_bound_agent_id,
     get_agent_memory_system_section_text,
-)
-from agent.conversation_system.json_repair import (
-    _json_brackets_balanced,  # pyright: ignore[reportPrivateUsage]
-    _try_repair_unquoted_json_values,  # pyright: ignore[reportPrivateUsage]
 )
 from agent.conversation_system import run_finalize as _run_finalize
 from agent.conversation_system.compress import (
@@ -1363,35 +1360,12 @@ class FlopsRunner(Runner):
         tool_name = _slot_fn.get("name") or ""
         tool_args = _slot_fn.get("arguments")
         tool_args_text = tool_args if isinstance(tool_args, str) else json.dumps(tool_args, ensure_ascii=False)
-        parsed_tool_args: Dict[str, Any] = {}
-        _malformed = False
-        _fail_kind = ""
-        _parse_err = ""
-        if isinstance(tool_args, dict):
-            parsed_tool_args = dict(cast(Dict[str, Any], tool_args))
-        elif isinstance(tool_args, str):
-            _ta = tool_args.strip()
-            if _ta:
-                try:
-                    _obj = json.loads(_ta)
-                    if isinstance(_obj, dict):
-                        parsed_tool_args = cast(Dict[str, Any], _obj)
-                    else:
-                        _malformed = True
-                        _fail_kind = "not_object"
-                except Exception as _je:
-                    _parse_err = str(_je)
-                    _rep = _try_repair_unquoted_json_values(_ta)
-                    if _rep is not None:
-                        try:
-                            parsed_tool_args = json.loads(_rep)
-                        except Exception:
-                            parsed_tool_args = {}
-                            _malformed = True
-                    else:
-                        _malformed = True
-                    if _malformed:
-                        _fail_kind = "invalid_json" if _json_brackets_balanced(_ta) else "truncated"
+        # 参数解析 + 「裸值补引号」修复 + 失败分类都归框架（tools.schema.parse_tool_arguments）。
+        _parsed = parse_tool_arguments(tool_args)
+        parsed_tool_args: Dict[str, Any] = _parsed.arguments
+        _malformed = not _parsed.ok
+        _fail_kind = _parsed.fail_kind
+        _parse_err = _parsed.error
         self.tool_name = tool_name
         self.slot_index = i
         self.parsed_tool_args = parsed_tool_args

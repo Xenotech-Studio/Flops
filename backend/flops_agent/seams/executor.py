@@ -24,12 +24,12 @@ executor still wraps the existing ``execute_tool`` unchanged.
 """
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Optional, Protocol, runtime_checkable
 
 from flops_agent.tools.registry import ToolContext, ToolRouter
 from flops_agent.tools.dispatch import dispatch_tool
+from flops_agent.tools.schema import parse_tool_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +55,20 @@ class DefaultToolExecutor:
         self._router = router
 
     async def execute(self, call: Any, ctx: ToolContext) -> Any:
-        raw = getattr(call.function, "arguments", None)
-        try:
-            arguments: Any = json.loads(raw) if isinstance(raw, str) else (raw or {})
-        except Exception:
-            arguments = {}
-        return await dispatch_tool(call, arguments, ctx, router=self._router)
+        parsed = parse_tool_arguments(getattr(call.function, "arguments", None))
+        if not parsed.ok:
+            # 坏参数不静默成空字典：空参数会让工具按"没给"的语义跑，比报错更危险。
+            # 原文的失败分类回告模型，让它自己重来（truncated 值得重发，invalid_json 要改写法）。
+            logger.warning(
+                "tool %s: bad arguments (%s): %s", ctx.function_name, parsed.fail_kind, parsed.error,
+            )
+            return {
+                "success": False,
+                "error": f"工具参数不是合法 JSON（{parsed.fail_kind}）：{parsed.error}",
+                "tool_name": ctx.function_name,
+                "arguments_fail_kind": parsed.fail_kind,
+            }
+        return await dispatch_tool(call, parsed.arguments, ctx, router=self._router)
 
 
 __all__ = ["ToolExecutor", "DefaultToolExecutor", "ToolContext"]
