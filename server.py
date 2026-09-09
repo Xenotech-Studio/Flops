@@ -158,13 +158,13 @@ from agent.llm_system.model_config import (  # noqa: E402
     get_conversation_model,
 )
 from subsystems.auth_system.access_token import get_user_access_token  # noqa: E402
-from agent.tool_system.flowdoc.gate import (  # noqa: E402
+from agent.tools.flowdoc.gate import (  # noqa: E402
     _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _flowdoc_mark_read_ok,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _flowdoc_last_read_hash,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _flowdoc_require_recent_read,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
-from agent.tool_system.flowtask.helpers import (  # noqa: E402
+from agent.tools.flowtask.helpers import (  # noqa: E402
     _fetch_user_flowtask_project_id_set,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _normalize_optional_flowtask_project_id_for_assignment,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
 )
@@ -172,7 +172,7 @@ from agent.tool_system.flowtask.helpers import (  # noqa: E402
 import litellm
 
 # 导入工具系统
-from agent.tool_system.registry import (
+from agent.tools.registry import (
     get_tool_handler,
     get_available_domains,
     get_tool_catalog_json,
@@ -183,13 +183,13 @@ from agent.tool_system.registry import (
     ToolRouter,
     register_unified_handler,
 )
-from agent.tool_system.navigation import (
+from agent.tools.navigation import (
     set_redis_client,
     select_default_executor_for_current_session_handler,
 )
-from agent.tool_system.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
-from agent.tool_system.memory_recall import memory_recall_handler
-from agent.tool_system.flowtask.tools import (
+from agent.tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
+from agent.tools.memory_recall import memory_recall_handler
+from agent.tools.flowtask.tools import (
     create_task_handler,
     delete_task_handler,
     get_tasks_handler,
@@ -199,8 +199,8 @@ from agent.tool_system.flowtask.tools import (
     show_task_tree_in_project_handler,
     update_task_handler,
 )
-from agent.tool_system.github.client import ensure_valid_token as _github_ensure_valid_token
-from agent.tool_system.github.tools import (
+from agent.tools.github.client import ensure_valid_token as _github_ensure_valid_token
+from agent.tools.github.tools import (
     github_api_handler,
     github_issue_handler,
     github_pr_handler,
@@ -298,7 +298,7 @@ from agent.llm_system.cowriter_layout import (
     LAYOUT_MODES,
     bucketize_cowriter_layout,
 )
-from agent.tool_system.flowdoc.paper_tools import (
+from agent.tools.flowdoc.paper_tools import (
     doc_paper_bake_html_handler,
     doc_paper_create_exp_subdoc_handler,
     doc_paper_create_note_subdoc_handler,
@@ -307,10 +307,10 @@ from agent.tool_system.flowdoc.paper_tools import (
     doc_paper_import_from_pdf_url_handler,
     doc_paper_read_handler,
 )
-from agent.tool_system.flowdoc.transcription_tools import (
+from agent.tools.flowdoc.transcription_tools import (
     doc_transcription_read_handler,
 )
-from agent.tool_system.flowdoc.tools import (
+from agent.tools.flowdoc.tools import (
     _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _parse_replace_all_flag,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     doc_create_from_md_handler,
@@ -327,10 +327,10 @@ from agent.tool_system.flowdoc.tools import (
     doc_update_meta_handler,
     doc_write_as_md_handler,
 )
-from agent.tool_system.flowbase.tools import (
+from agent.tools.flowbase.tools import (
     execute_flowbase_tool,
 )
-from agent.tool_system.flowdoc.tools import (
+from agent.tools.flowdoc.tools import (
     execute_sync_tool,
 )
 
@@ -348,7 +348,7 @@ from agent.identity_system.storage import (
     list_agentf_soul_agent_ids,
     get_agent_memory_system_section_text,
 )
-from agent.tool_system import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
+from agent.tools import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
 try:
     from agent.llm_system.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -871,10 +871,10 @@ def _sse_tool_result_chunk_payload(index: int, delta: Dict[str, Any]) -> Dict[st
     return payload
 
 
-from agent.tool_system import agent_terminal as _agent_terminal
+from agent.tools import agent_terminal as _agent_terminal
 
 # ── driver 收尾战役（Run 统一第 9 步）：三簇已迁出，保留旧名引用 ─────────────
-from agent.tool_system.chat_toolset import (
+from agent.tools.chat_toolset import (
     _FLOPS_ON_EXECUTOR_BASIC_PACKAGE_PATH,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _merge_opened_and_skill_overlay,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -882,7 +882,7 @@ from agent.tool_system.chat_toolset import (
     _try_persist_auto_open_tool_package,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     build_available_tools_for_chat,
 )
-from agent.tool_system.chat_dispatch import (
+from agent.tools.chat_dispatch import (
     _flops_llm_client,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     execute_tool,
     set_executor_router as _set_chat_dispatch_router,
@@ -2757,15 +2757,15 @@ from agent.identity_system import api as _r_agentf
 from agent.llm_system import api as _r_models
 from subsystems.auth_system import api as _auth_api
 from agent.usage_system import api as _usage_api
-from agent.tool_system.flowdoc import api as _r_flowdoc
-from agent.tool_system.flowtask import api as _r_flowtask
+from agent.tools.flowdoc import api as _r_flowdoc
+from agent.tools.flowtask import api as _r_flowtask
 from subsystems.asr_system import api as _r_asr
 from subsystems.tts_system import api as _r_tts
 from subsystems.asr_system import dev_recorder as _r_dev_recorder
 from agent.memory_system import api as _r_dream
 from subsystems.asr_system import remote_mic as _r_remote_mic
 from subsystems.presence_system import api as _r_beacon
-from agent.tool_system.github import api as _r_github
+from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
@@ -2875,7 +2875,7 @@ def startup_event() -> None:
     # 这些 helper 定义在本文件，被拆出的模块按名引用；在 redis_client_user 就绪后统一注入。
     import agent.conversation_system.title_agent as _ts_title
     import agent.conversation_system.message_normalize as _ts_msgnorm
-    import agent.tool_system.sensitive.review as _ts_sensrev
+    import agent.tools.sensitive.review as _ts_sensrev
     _ts_title.get_time_offset = get_time_offset
     _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
     _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
@@ -2883,15 +2883,15 @@ def startup_event() -> None:
     # 执行端相关的 6 个符号已随「查工作区根目录」一并搬到 tools.executor_workspace
     # —— 那是执行端域的知识，不该住在安全审核模块里。
     _ts_sensrev._write_llm_request_log = _write_llm_request_log  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
-    import agent.tool_system.executor_workspace as _ts_wr
+    import agent.tools.executor_workspace as _ts_wr
     _ts_wr.redis_client_user = redis_client_user
     # 执行端相关依赖已全部搬到 tools.executor_routing，那边直接 import 即可，
     # 无需注入 —— 注入只该用于「真的绕不开循环依赖」的场合。
-    import agent.tool_system.executor_routing as _ts_route
+    import agent.tools.executor_routing as _ts_route
     _ts_route.redis_client_user = redis_client_user
-    import agent.tool_system.executor_memory as _ts_emem
+    import agent.tools.executor_memory as _ts_emem
     _ts_emem.redis_client_user = redis_client_user
-    import agent.tool_system.sensitive.review as _ts_srev
+    import agent.tools.sensitive.review as _ts_srev
     _ts_srev.redis_client_user = redis_client_user
     # Admin router 的 redis：模块级 register_admin_routes 调用发生在本 startup 之前，
     # 那时 redis_client_user 还是 None，故在此补注入（其余符号在注册时已注入完毕）。
@@ -4910,7 +4910,7 @@ register_upload_routes(
 # 创建 get_current_user_id 依赖注入
 get_current_user_id = create_get_current_user_id_dependency(app)
 
-from agent.tool_system.flowdrive.proxy_routes import register_flowdrive_proxy_routes
+from agent.tools.flowdrive.proxy_routes import register_flowdrive_proxy_routes
 
 register_flowdrive_proxy_routes(app, get_current_user_id)
 
@@ -6610,12 +6610,12 @@ async def cancel_tool_test_run(user_id: str = Depends(get_current_user_id)):
     return {"ok": True, "executor_cancel_tools_sent": int(n)}
 
 
-from agent.tool_system import init_tool_registry
+from agent.tools import init_tool_registry
 
 # ── Tool definitions / config + product helpers, split out of the old tool_defs.py ──
 # (was: from tools.tool_defs import *  — the wildcard skipped underscore names and left
 #  the moved helpers' module globals dangling; now explicit imports + late-bound wiring at startup.)
-from agent.tool_system.tool_defs import (
+from agent.tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
     BROWSER_TOOL_NAMES,
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
@@ -6632,7 +6632,7 @@ from agent.conversation_system.message_normalize import (
     _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     replay_opened_tool_packages_from_messages,
 )
-from agent.tool_system.sensitive.review import (
+from agent.tools.sensitive.review import (
     _get_ask_user_question_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _get_sensitive_review_key,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
     _scan_sensitive_local_exec_command,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -6716,11 +6716,11 @@ def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation
                 }
     except Exception:
         pass
-from agent.tool_system.executor_memory import (
+from agent.tools.executor_memory import (
     _load_executor_memory,
     _record_executor_memory_success,
 )
-from agent.tool_system.skill_install_paths import (
+from agent.tools.skill_install_paths import (
     coalesce_slug_argument as _coalesce_skill_slug_argument,
     default_install_relative as _flops_default_skill_install_relative,
     github_archive_zip_url as _flops_github_archive_zip_url,
@@ -6738,7 +6738,7 @@ def _check_native_slug_conflict_for_install(*, slug: str, extract_rel: str):
     )
 
 
-from agent.tool_system.skill_transfer import (
+from agent.tools.skill_transfer import (
     empty_source_refusal,
     global_skill_record,
     impure_skill_refusal,
@@ -6750,7 +6750,7 @@ from agent.tool_system.skill_transfer import (
     unreadable_source_refusal,
     write_failed_refusal,
 )
-from agent.tool_system.executor_tool_prep import (
+from agent.tools.executor_tool_prep import (
     filter_overlay_packages,
     invoke_skill_success_payload,
     invoke_skill_inner_args,
@@ -6758,7 +6758,7 @@ from agent.tool_system.executor_tool_prep import (
     missing_slug_refusal,
     subagent_untranslatable_refusal,
 )
-from agent.tool_system.executor_target import (
+from agent.tools.executor_target import (
     ambiguous_target_refusal,
     bound_device_is_offline,
     bound_device_offline_refusal,
@@ -6768,7 +6768,7 @@ from agent.tool_system.executor_target import (
     session_owner_routing,
     unresolved_selector_refusal,
 )
-from agent.tool_system.executor_directory import (
+from agent.tools.executor_directory import (
     device_display_name,
     device_key,
     list_owned_devices,
@@ -6776,7 +6776,7 @@ from agent.tool_system.executor_directory import (
     save_device,
     validate_device_name,
 )
-from agent.tool_system.executor_reconcile import (
+from agent.tools.executor_reconcile import (
     dead_tasks_from_snapshot,
     parse_snapshot_task_ids,
     pending_death_deadline,
@@ -6787,7 +6787,7 @@ from agent.conversation_system.request_intent import ChatRequest, parse_chat_req
 from agent.conversation_system.request_keys import (
     unwrap_request_keys,
 )
-from agent.tool_system.executor_routing import (
+from agent.tools.executor_routing import (
     _executor_drain_inflight_for_conversation,
     _executor_register_inflight,
     _bound_executor_id_from_conversation,
@@ -6799,7 +6799,7 @@ from agent.tool_system.executor_routing import (
     _online_executor_device_ids,
     _resolve_executor_id,
 )
-from agent.tool_system.local_exec_command import (
+from agent.tools.local_exec_command import (
     TOOL_TIMEOUT_CAP_SECONDS,
     TOOL_TIMEOUT_LLM_DEFAULT_SECONDS,
     _LOCAL_EXEC_CONDA_CAPABILITY,
@@ -6815,7 +6815,7 @@ from agent.tool_system.local_exec_command import (
 from agent.conversation_system.title_agent import (
     _suggest_conversation_title_sync,  # pyright: ignore[reportUnusedImport] —— 供 backend/tests/server_golden_harness.py 以 server.<name> monkeypatch
 )
-from agent.tool_system.tool_routing import (
+from agent.tools.tool_routing import (
     SUBAGENT_TOOL_NAMES,
     SUBAGENT_TYPES,
     _is_local_executor_routed_tool,  # pyright: ignore[reportPrivateUsage] —— 产品侧跨模块共用的内部 helper
@@ -6827,7 +6827,7 @@ from agent.tool_system.tool_routing import (
     validate_subagent_track,
 )
 
-import agent.tool_system as tools
+import agent.tools as tools
 # ── Late-bound wiring ──
 tools.redis_client_user = redis_client_user
 tools.read_image_handler = read_image_handler
@@ -7718,7 +7718,7 @@ async def _u_fetch_url_rendered(arguments: Dict[str, Any], ctx: ToolContext):
         args["litellm_api_base"] = _b.api_base
         args["summarizer_model_id"] = _b.logical_model_id
         _fb, _auth = _get_flowdoc_config(
-            ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+            ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
         )
         args["_flowdoc_base_url"] = _fb
         args["_flowdoc_auth_header"] = _auth
@@ -7750,7 +7750,7 @@ def _flowdoc_gate_for_adapter(ctx: ToolContext, *, no_base_msg: str, no_auth_msg
     """复刻历史 doc_* 分支顶部的 base_url/auth_header 门禁；返回 (base_url, auth_header, err_or_None)。
     契约：err 非 None 时前两项不被读取（调用方一律 ``if err: return err``），故按 str 标注。"""
     base_url, auth_header = _get_flowdoc_config(
-        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
     )
     if not base_url:
         return None, None, {"success": False, "error": no_base_msg}  # pyright: ignore[reportReturnType] —— 见契约：出错时前两项不被读取
@@ -8189,7 +8189,7 @@ async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
     # （见 tools/feishu_sync/client.py），与 flowbase / paper 工具同构。推送时正文由
     # 服务端从该文档导出 Markdown（crawl_export_doc），无需手动提供。
     fs_base_url, fs_auth_header = _get_flowdoc_config(
-        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
     )
     return await execute_sync_tool(
         ctx.function_name,
@@ -8204,7 +8204,7 @@ async def _u_flowbase(arguments: Dict[str, Any], ctx: ToolContext):
     # 是访问 FlowBase 后端（在 flowdoc-server，/api/base/*）的传输凭证——所有操作都
     # 经它走 HTTP（见 tools/flowbase/client.py），与 paper 工具同构。
     fb_base_url, fb_auth_header = _get_flowdoc_config(
-        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.flops_authorization
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
     )
     return await execute_flowbase_tool(
         ctx.function_name,

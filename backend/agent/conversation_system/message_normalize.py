@@ -1014,7 +1014,7 @@ def replay_opened_tool_packages_from_messages(messages: List[Dict[str, Any]]) ->
     return Session.opened_packages_from_history(messages)
 
 
-from agent.tool_system.executor_routing import _online_executor_device_ids  # noqa: E402
+from agent.tools.executor_routing import _online_executor_device_ids  # noqa: E402
 
 
 def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_executors: List[Dict[str, Any]]) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / routers/admin.py / server.py 引用

@@ -47,14 +47,14 @@ backend/
     identity_system/      逻辑 agent（SOUL / 字段模板）的存储与端点
     skill_system/         技能 registry（ClawHub / FlopsHub / native / 用户全局）
     usage_system/         LLM 用量计量与按日聚合，用量端点
-    tool_system/          工具包（每个子目录一个包）+ 工具基础设施（注册表、分发、执行端路由、敏感确认）
+    tools/                工具包（每个子目录一个包）+ 工具基础设施（注册表、分发、执行端路由、敏感确认）
   server.py               装配 + 尚未拆出的端点
   scripts/  tests/  secrets/  logs/
 ```
 
 ## 每个包同一副骨架
 
-包目录一律 `<名字>_system`（`tool_system`、`skill_system` 用单数），看到后缀就知道它是一个按本骨架组织的包。
+包目录一律 `<名字>_system`（`tools`、`skill_system` 用单数），看到后缀就知道它是一个按本骨架组织的包。
 
 ```
 <pkg>/

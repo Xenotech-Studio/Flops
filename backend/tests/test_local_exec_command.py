@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tool_system.local_exec_command import (  # noqa: E402
+from agent.tools.local_exec_command import (  # noqa: E402
     _LOCAL_EXEC_CONDA_CAPABILITY as CONDA,
     _LOCAL_EXEC_WSL_CAPABILITY as WSL,
     _executor_effective_timeout_seconds_local_exec as timeout_of,

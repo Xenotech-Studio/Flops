@@ -49,15 +49,15 @@ from flops_agent.engine.interaction import (
     UNSET as _INTERACT_UNSET,
 )
 from agent.llm_system.terminal_normalize import finalize_exec_terminal_result
-from agent.tool_system.flowdoc.gate import _flowdoc_coerce_write_to_read_if_gate_blocked  # pyright: ignore[reportPrivateUsage]
+from agent.tools.flowdoc.gate import _flowdoc_coerce_write_to_read_if_gate_blocked  # pyright: ignore[reportPrivateUsage]
 from agent.conversation_system.message_normalize import (
     format_message_metadata,
 )
-from agent.tool_system.sensitive.review import (
+from agent.tools.sensitive.review import (
     _get_ask_user_question_key,  # pyright: ignore[reportPrivateUsage]
     _get_sensitive_review_key,  # pyright: ignore[reportPrivateUsage]
 )
-from agent.tool_system.tool_defs import (
+from agent.tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
     ASK_USER_QUESTION_WAIT_SECONDS,
     SENSITIVE_REVIEW_TTL_SECONDS,
@@ -162,13 +162,13 @@ from agent.llm_system.prompts import (
     format_runtime_context,
     format_tool_packages,
 )
-from agent.tool_system.sensitive import decision as _sens_dec
-from agent.tool_system.chat_dispatch import (
+from agent.tools.sensitive import decision as _sens_dec
+from agent.tools.chat_dispatch import (
     _flops_tool_executor,  # pyright: ignore[reportPrivateUsage]
     _merge_tool_result_chunk_delta,  # pyright: ignore[reportPrivateUsage]
     execute_tool,
 )
-from agent.tool_system.chat_toolset import (
+from agent.tools.chat_toolset import (
     flops_capabilities,
     project_tools_for_caps,
     _compute_auto_open_tool_packages_prefix_plan,  # pyright: ignore[reportPrivateUsage]
@@ -176,10 +176,10 @@ from agent.tool_system.chat_toolset import (
     _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage]
     build_available_tools_for_chat,
 )
-from agent.tool_system.executor_memory import _load_executor_memory
-from agent.tool_system.executor_routing import _list_online_local_executors
+from agent.tools.executor_memory import _load_executor_memory
+from agent.tools.executor_routing import _list_online_local_executors
 from subsystems.resource_node_system.manager import list_online_resource_nodes as _list_online_resource_nodes
-from agent.tool_system.executor_workspace import _get_workspace_root_for_local_tool_session
+from agent.tools.executor_workspace import _get_workspace_root_for_local_tool_session
 from agent.conversation_system.message_normalize import (
     _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
     _build_agent_vision_inject_user_message,  # pyright: ignore[reportPrivateUsage]
@@ -189,17 +189,17 @@ from agent.conversation_system.message_normalize import (
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage]
     _touch_conversation_mentioned_device,  # pyright: ignore[reportPrivateUsage]
 )
-from agent.tool_system.registry import (
+from agent.tools.registry import (
     get_available_domains,
     get_opened_package_prompts,
     get_tool_catalog_json,
 )
-from agent.tool_system.sensitive.review import (
+from agent.tools.sensitive.review import (
     _should_skip_local_exec_sensitive_scan,  # pyright: ignore[reportPrivateUsage]
     wait_sensitive_review_decision,
 )
 from agent.conversation_system.title_agent import _suggest_conversation_title_sync  # pyright: ignore[reportPrivateUsage]
-from agent.tool_system.tool_defs import SENSITIVE_REVIEW_WAIT_SECONDS
+from agent.tools.tool_defs import SENSITIVE_REVIEW_WAIT_SECONDS
 from types import SimpleNamespace
 from agent.usage_system.aggregation import accumulate_user_usage_for_request
 from agent.usage_system.metering import merge_usage_stats
@@ -414,7 +414,7 @@ def stage_safety_review(
     写 runner 态：safety_review / safety_review_events / safety_suspend /
     safety_rejected / safety_autoapproved（need_confirm 阻塞等待时另写
     safety_review_id）。"""
-    import agent.tool_system.sensitive.review as _sr
+    import agent.tools.sensitive.review as _sr
 
     redis_client_user: Any = redis_clients.redis_client_user
     runner.safety_review = None

@@ -25,7 +25,7 @@ from agent.llm_system.cocoder_layout import (  # noqa: E402
     apply_cocoder_layout_after_terminal_close as apply_close,
     apply_cocoder_layout_after_terminal_open as apply_open,
 )
-from agent.tool_system.agent_terminal import (  # noqa: E402
+from agent.tools.agent_terminal import (  # noqa: E402
     TERMINAL_KEYS,
     agent_terminal_conv_index_key,
     agent_terminal_key,
@@ -187,7 +187,7 @@ def test_unknown_keys_are_reported_not_silently_dropped():
 def test_schema_enum_and_key_table_stay_in_sync():
     """两边任意一侧单独加键都会出事：schema 多了 → 模型按了个服务端不认的键当场报错；
     表里多了 → 模型压根不知道有这个键。"""
-    from agent.tool_system.tool_defs import LOCAL_EXECUTOR_TOOLS
+    from agent.tools.tool_defs import LOCAL_EXECUTOR_TOOLS
 
     fn = [t for t in LOCAL_EXECUTOR_TOOLS if t["function"]["name"] == "local_terminal_send"][0]["function"]
     enum = fn["parameters"]["properties"]["keys"]["items"]["enum"]
@@ -626,7 +626,7 @@ def test_scan_catches_destructive_keystrokes_and_ignores_ordinary_ones():
 
 def test_review_payload_matches_the_shape_the_runner_expects():
     """runner 认 requires_double_check + matched_rules，确认卡读 command/cwd。"""
-    from agent.tool_system.sensitive.decision import extract_command_and_cwd
+    from agent.tools.sensitive.decision import extract_command_and_cwd
 
     payload = build_terminal_send_review("rm -rf /\n", scan_terminal_input("rm -rf /\n"))
     assert payload["requires_double_check"] is True
@@ -641,7 +641,7 @@ def test_review_payload_matches_the_shape_the_runner_expects():
 def test_review_is_not_auto_approved_by_the_tmp_escape():
     """runner 在弹卡前还有一道 tmp/ 预放行（会带 __double_check_approved 直接重跑）。
     终端写入没有 cwd 可言，别让它意外落进「自动放行」那一侧。"""
-    from agent.tool_system.sensitive.review import _should_skip_local_exec_sensitive_scan as skip
+    from agent.tools.sensitive.review import _should_skip_local_exec_sensitive_scan as skip
 
     payload = build_terminal_send_review("rm -rf build\n", scan_terminal_input("rm -rf build\n"))
     assert skip(payload["cwd"], payload["command"], "/ws") is False

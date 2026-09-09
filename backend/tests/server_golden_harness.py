@@ -395,7 +395,7 @@ async def _amain(args):
             system_records.clear()
             sub_raw = bytearray()
             _llm_stub = _ScriptedLLM(spec["scripts"])
-            import agent.tool_system.chat_dispatch as _chat_dispatch
+            import agent.tools.chat_dispatch as _chat_dispatch
             _chat_dispatch.set_llm_stream_client(_llm_stub)
 
             r = await client.post("/api/conversations", json={},

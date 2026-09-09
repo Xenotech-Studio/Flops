@@ -35,7 +35,7 @@ Flops 实现以本仓库代码为准；Claude Code / OpenClaw 为机制归纳，
 | **上下文策略** | **裁剪 tools schema**：仅 **已打开** 的包内工具进入本轮请求；用 **`open_tool_packages` / `close_tool_packages`** 维护会话集合；system **简报**提示当前打开了哪些包 |
 | **硬闸** | 未 open 时可在执行层 **直接拒绝**（如 Flops 对 `local_*`） |
 
-Flops 现状：`agent/tool_system/navigation.py` 读写 Redis 中 `opened_tool_packages`；`server.py` 每步 `build_available_tools_for_chat`；`prompts.py` 中「全部可用工具包」与运行时简报。详见文末索引。
+Flops 现状：`agent/tools/navigation.py` 读写 Redis 中 `opened_tool_packages`；`server.py` 每步 `build_available_tools_for_chat`；`prompts.py` 中「全部可用工具包」与运行时简报。详见文末索引。
 
 ---
 
@@ -91,7 +91,7 @@ Flops 现状：`agent/tool_system/navigation.py` 读写 Redis 中 `opened_tool_p
 
 | 主题 | 位置 |
 |------|------|
-| open/close 实现 | `agent/tool_system/navigation.py` |
+| open/close 实现 | `agent/tools/navigation.py` |
 | 工具注册（含导航工具） | `server.py`（`init_tool_registry` 等） |
 | 系统提示与运行时简报 | `prompts.py` |
 | 每步可用工具组装与执行闸 | `server.py`（聊天流式主循环内） |

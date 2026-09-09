@@ -9,7 +9,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tool_system.skill_install_paths import (  # noqa: E402
+from agent.tools.skill_install_paths import (  # noqa: E402
     coalesce_slug_argument as slug_arg,
     default_install_relative as default_rel,
     github_archive_zip_url as zip_url,

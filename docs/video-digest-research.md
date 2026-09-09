@@ -135,10 +135,10 @@ ASR 选项对比(2026):
 
 ## 5. Flops 落地建议
 
-### 5.1 新增 `backend/agent/tool_system/video_digest/`(与 [web_reading](../backend/agent/tool_system/web_reading/) 平级)
+### 5.1 新增 `backend/agent/tools/video_digest/`(与 [web_reading](../backend/agent/tools/web_reading/) 平级)
 
 ```
-backend/agent/tool_system/video_digest/
+backend/agent/tools/video_digest/
 ├── __init__.py
 ├── ytdlp_client.py       # yt-dlp 包装:拿元数据+字幕+音频
 ├── transcribe.py         # ASR 调度(默认 Dashscope,可切 Whisper API)
@@ -156,7 +156,7 @@ backend/agent/tool_system/video_digest/
 | `video_transcribe` | `audio_url, lang?` | `[{t, text}]` 带时间戳 | 字幕缺失时调 |
 | `video_digest_to_flowdoc` | `source_url, parent_id?, depth="quick"` | `{doc_id}` | 主入口,内部 orchestrate 上面两步 + map-reduce + 写 FlowDoc |
 
-把 `video_digest` 加入 [navigation.py](../backend/agent/tool_system/navigation.py) 的工具包列表,按需开启。
+把 `video_digest` 加入 [navigation.py](../backend/agent/tools/navigation.py) 的工具包列表,按需开启。
 
 ### 5.2 SKILL.md(放在 `backend/agent/skill_system/native_skills/video-digest/SKILL.md`)
 

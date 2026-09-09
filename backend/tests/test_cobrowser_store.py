@@ -14,7 +14,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # （navigation → conversation_system → database._sqlite），后者在 import 期就要建库目录，
 # 在开发机上直接炸。本模块只依赖标准库，独立加载即可，测试因而在任何机器上都能跑。
 _spec = importlib.util.spec_from_file_location(
-    "cobrowser_store", os.path.join(_HERE, "..", "agent", "tool_system", "cobrowser_store.py")
+    "cobrowser_store", os.path.join(_HERE, "..", "agent", "tools", "cobrowser_store.py")
 )
 S = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(S)

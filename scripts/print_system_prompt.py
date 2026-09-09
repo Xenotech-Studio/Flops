@@ -89,8 +89,8 @@ from agent.llm_system.prompts import (
 )
 from agent.conversation_system.compress import build_llm_messages_with_context_projection
 from agent.conversation_system.store import conversation_meta_key, load_merged_conversation
-from agent.tool_system.navigation import set_redis_client
-from agent.tool_system.registry import (
+from agent.tools.navigation import set_redis_client
+from agent.tools.registry import (
     get_available_domains,
     get_tool_catalog_json,
     get_opened_package_prompts,

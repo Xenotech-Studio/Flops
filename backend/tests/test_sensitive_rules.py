@@ -10,8 +10,8 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tool_system.sensitive.review import _scan_sensitive_local_exec_command as scan  # noqa: E402
-from agent.tool_system.sensitive.rules import SENSITIVE_COMMAND_RULES as RULES  # noqa: E402
+from agent.tools.sensitive.review import _scan_sensitive_local_exec_command as scan  # noqa: E402
+from agent.tools.sensitive.rules import SENSITIVE_COMMAND_RULES as RULES  # noqa: E402
 
 
 def ids(command):

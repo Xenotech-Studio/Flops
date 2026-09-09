@@ -46,7 +46,7 @@ async def check_flowtask_server():
     print("="*60)
     
     try:
-        from agent.tool_system.flowtask.client import FLOWTASK_SERVER_URL
+        from agent.tools.flowtask.client import FLOWTASK_SERVER_URL
     except:
         FLOWTASK_SERVER_URL = os.getenv("FLOWTASK_SERVER_URL", "https://task.xenotech.studio")
     

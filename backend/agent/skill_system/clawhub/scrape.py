@@ -17,7 +17,7 @@ import agent.skill_system.clawhub.client
 # 进程外浏览器服务：clawhub 列表抓取改由独立 worker 子进程做（滚动 + evaluate 抽取），
 # 不再在本（多线程）API 进程内启动 Playwright，避免 fork 死锁。
 try:
-    from agent.tool_system.browser_service.client import get_client as _get_browser_client
+    from agent.tools.browser_service.client import get_client as _get_browser_client
 except Exception:
     _get_browser_client = None
 

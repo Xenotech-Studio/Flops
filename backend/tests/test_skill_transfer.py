@@ -10,7 +10,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.tool_system.skill_transfer import (  # noqa: E402
+from agent.tools.skill_transfer import (  # noqa: E402
     empty_source_refusal,
     global_skill_record as record,
     impure_skill_refusal as impure,

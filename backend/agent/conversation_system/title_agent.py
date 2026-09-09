@@ -27,9 +27,9 @@ from agent.llm_system.auxiliary_model import (
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
 
-from agent.tool_system.tool_defs import TITLE_AGENT_TOOLS
+from agent.tools.tool_defs import TITLE_AGENT_TOOLS
 from agent.conversation_system.message_normalize import _extract_text_from_message_content  # pyright: ignore[reportPrivateUsage]
-from agent.tool_system.sensitive.review import _parse_first_json_object  # pyright: ignore[reportPrivateUsage]
+from agent.tools.sensitive.review import _parse_first_json_object  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 
