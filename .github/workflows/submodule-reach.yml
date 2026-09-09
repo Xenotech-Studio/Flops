@@ -1,0 +1,69 @@
+name: submodule reachability check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: 检查变动子模块 gitlink 在子仓远端可达
+        env:
+          ORG_READ_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 变动集：push = before..after；PR = base..head
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            BEFORE="${{ github.event.before }}"
+            AFTER="${{ github.sha }}"
+            # 新分支首推（before 为全零）→ 全量
+            if [[ "$BEFORE" =~ ^0+$ ]]; then RANGE=""; else RANGE="${BEFORE}..${AFTER}"; fi
+          fi
+          echo "范围: ${RANGE:-<全量>}"
+          if [ -n "$RANGE" ]; then
+            CHANGED=$(git diff --raw "$RANGE" | awk -F'\t' '$1 ~ /^:160000/ {split($1,a," "); if (a[4]!="0000000000000000000000000000000000000000") print $2 "\t" a[4]}')
+          else
+            CHANGED=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}' | while IFS= read -r p; do
+              sha=$(git ls-tree HEAD "$p" | awk '{print $3}')
+              [ -n "$sha" ] && printf '%s\t%s\n' "$p" "$sha"
+            done)
+          fi
+          if [ -z "$CHANGED" ]; then
+            echo "本次无子模块指针变动，跳过验证"
+            exit 0
+          fi
+          echo "$CHANGED" | { n=0; fail=0; have_token=0
+            [ -n "${ORG_READ_TOKEN:-}" ] && have_token=1
+            while IFS=$'\t' read -r path sha; do
+              n=$((n+1))
+              url=$(git config -f .gitmodules --get "submodule.${path//\//.}.url" || true)
+              if [ -z "$url" ]; then echo "::warning::$path 在 .gitmodules 中无 url，跳过"; continue; fi
+              repo=$(echo "$url" | sed -e 's#.*github.com[:/]##' -e 's#\.git$##')
+              if [ "$have_token" -eq 1 ]; then
+                code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${ORG_READ_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${repo}/commits/${sha}")
+              else
+                code=$(curl -s -o /dev/null -w '%{http_code}' -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${repo}/commits/${sha}")
+              fi
+              if [ "$code" = "200" ]; then
+                echo "  ✓ $path ${sha:0:9}"
+              elif [ "$code" = "404" ]; then
+                echo "::error file=.gitmodules::$path gitlink ${sha:0:9} 不在子仓远端（$repo）—— 先 push 子仓，再 push 主仓"
+                fail=1
+              elif [ "$have_token" -eq 0 ]; then
+                echo "::warning::无法验证 $path（HTTP $code，无 token）"
+              else
+                echo "::error::验证 $path 失败（HTTP $code，$repo）—— 检查 token 权限"
+                fail=1
+              fi
+            done
+            echo "验证了 $n 个变动的 gitlink"
+            exit $fail
+          }
