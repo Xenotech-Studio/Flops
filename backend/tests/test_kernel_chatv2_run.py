@@ -16,7 +16,6 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from agent.conversation_system import chatv2_run as cr  # noqa: E402
 from agent.conversation_system.kernel_chatv2 import KernelChatV2Run  # noqa: E402
 from agent.llm_system.stream_coalescer_impl import ChatV2StreamCoalescer  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
@@ -118,13 +117,17 @@ class FakeStore:
         return out[start:]
 
 
+_STORE = None   # 测试进程内的 run store（生产是 runtime.run_store）
+
+
 def with_store(store):
-    cr.set_run_store(store)
+    global _STORE
+    _STORE = store
 
 
 async def _drive_kernel(chunks, *, interrupted=False, store=None):
     """新路径：KernelChatV2Run.emit 逐条 + finish；落盘走内核 RunStore 机制。"""
-    store = store if store is not None else cr.get_run_store()
+    store = store if store is not None else _STORE
     run = KernelChatV2Run(
         "r_new", session_id="c", owner_id="u",
         coalescer=ChatV2StreamCoalescer(), store=store,
@@ -190,7 +193,7 @@ def test_from_redis_readonly_replay():
     store = FakeStore()
     with_store(store)
     _run, _ = asyncio.run(_drive_kernel(CHUNKS))
-    inst = asyncio.run(KernelChatV2Run.from_redis("r_new", expect_user_id="u",
+    inst = asyncio.run(KernelChatV2Run.from_redis(store, "r_new", expect_user_id="u",
                                                   expect_conversation_id="c"))
     assert inst is not None
     assert inst.done and not asyncio.run(inst.is_active())
@@ -202,7 +205,7 @@ def test_from_redis_readonly_replay():
     assert replay == store.buffer_range("r_new", 0)
     assert replay, "重建实例回放不应为空"
     # 越权预期拿不到
-    assert asyncio.run(KernelChatV2Run.from_redis("r_new", expect_user_id="other")) is None
+    assert asyncio.run(KernelChatV2Run.from_redis(store, "r_new", expect_user_id="other")) is None
     print("test_from_redis_readonly_replay OK")
 
 

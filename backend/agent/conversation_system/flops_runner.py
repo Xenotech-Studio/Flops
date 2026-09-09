@@ -65,7 +65,7 @@ from agent.tools.tool_defs import (
     SUSPEND_RESUME_USER_INPUT,
 )
 from subsystems.push_system.apns import push_event as apns_push_event, spawn_push
-from .chatv2_run import get_run_store
+from .chatv2_state_impl import ChatV2RunStore
 from .store import (
     LAYOUT_META_FIELDS,
     pending_send_queue_key,
@@ -141,7 +141,6 @@ from agent.conversation_system.compress import (
     repair_stale_context_summary,
     schedule_async_compaction_if_idle,
 )
-from agent.conversation_system.run_hooks import RunLifecycleHooks
 from agent.conversation_system.interrupt_helpers import (
     resolve_pending_interaction,
 )
@@ -300,7 +299,7 @@ def _has_broadcasting_phone(redis_client: Any, user_id: str) -> bool:
     return False
 
 
-# 会话存储注入（chatv2_run.set_run_store 同款模式）：staging 的挂起落库要用
+# 会话存储注入：staging 的挂起落库要用
 # ConversationStore（merge_meta/save）；startup 一次性注入，None 时挂起落库跳过。
 _conversation_store: Any = None
 
@@ -630,7 +629,6 @@ class FlopsRunner(Runner):
         测试装载器兼容保留，运行期空置。"""
         # ── 请求级依赖（工厂 attach 时注入）───────────────────────────────
         self.chat_run_id = ""
-        self.run_hooks: Any = None
         self.request_start_time = 0.0
         self.mark_timing: Any = None
         self.step_timings: Any = None
@@ -933,27 +931,8 @@ class FlopsRunner(Runner):
                     f"[{request_id}] {_time_offset(request_start_time)} "
                     f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
                 )
-        hooks = RunLifecycleHooks(
-            conversation_store=_conversation_store,
-            redis_client_user=_r,
-            user_id=self.user_id,
-            conversation_id=self.conversation_id,
-            request_id=request_id,
-            request_start_time=request_start_time,
-            get_time_offset=_time_offset,
-            pending_task_events_key=pending_task_events_key,
-            _drain_pending_task_events_into_messages=_drain_pending_task_events_into_messages,
-            schedule_async_compaction_if_idle=schedule_async_compaction_if_idle,
-            await_context_compaction_if_past_hard_limit=await_context_compaction_if_past_hard_limit,
-            key=self.conv_key,
-            primary_cc=self.primary_cc,
-            tools_cc=self.tools_cc,
-            main_model_for_compress=main_model_for_compress,
-            meta=conversation,
-        )
-        self.run_hooks = hooks
-        await hooks.await_compaction_pre_loop()
-        await hooks.schedule_compaction_pre_loop()
+        await self._await_compaction_pre_loop(conversation, main_model_for_compress)
+        await self._schedule_compaction_pre_loop(conversation, main_model_for_compress)
         self.chat_messages = conversation.get("messages", self.chat_messages)
 
         # send_queue_trigger 自起 run：入场即弹待发队首作为本轮触发消息（无活跃 run
@@ -1527,8 +1506,8 @@ class FlopsRunner(Runner):
         # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
         await self.emit(_ev.ReasoningDelta(phase="start"))
         # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
-        _run_store = get_run_store()
-        if self.chat_run_id and _run_store is not None:
+        _run_store = self.runtime.run_store
+        if self.chat_run_id and isinstance(_run_store, ChatV2RunStore):
             try:
                 _run_store.note_progress(self.chat_run_id)
             except Exception:
@@ -1725,7 +1704,7 @@ class FlopsRunner(Runner):
                 self.llm_messages.append(_tm)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self.run_hooks.persist_after_interrupt(self.session.meta, self.chat_messages)
+            self._persist_after_interrupt()
             return
         _atc = self._accumulated_tool_calls or []
         _tcd_snap: List[Dict[str, Any]] = []
@@ -1769,14 +1748,97 @@ class FlopsRunner(Runner):
                 self.llm_messages.append(_tm2)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self.run_hooks.persist_after_interrupt(self.session.meta, self.chat_messages)
+            self._persist_after_interrupt()
         else:
             _body = ((assistant_message + "\n\n" + CHAT_INTERRUPT_MARK)
                      if assistant_message else CHAT_INTERRUPT_MARK)
             _m_cancel = self._assistant_with_reasoning(_body)
             self.chat_messages.append(_m_cancel)
             self.llm_messages.append(_m_cancel)
-            self.run_hooks.persist_after_interrupt(self.session.meta, self.chat_messages)
+            self._persist_after_interrupt()
+
+    # ── 落库与收束点 drain（原 RunLifecycleHooks 的四个方法，收进 runner）────────────
+
+    def _persist_after_interrupt(self) -> None:
+        """打断 / 出错 / 工具结果后把 meta + messages 落库。先 merge_meta 对齐根 key 上手术式直写的字段
+        （active_chat_v2_run_id 等），避免全量 SET 把它们擦掉。"""
+        try:
+            meta = self.session.meta
+            _conversation_store.merge_meta(meta, self.user_id, self.conversation_id)
+            meta["messages"] = self.chat_messages
+            meta["updated_at"] = datetime.now().isoformat()
+            _conversation_store.save(self.user_id, self.conversation_id, meta)
+        except Exception as e:
+            logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 中断后保存对话失败: {e}")
+
+    def _drain_task_events_at_turn_end(self) -> Optional[List[Any]]:
+        """收束点：pending_task_events 非空则 drain 进历史并落库，返回事件列表让调用点发帧续跑；空返回 None。
+        只在真正的收束点被调（should_continue 的 had_tools 门禁）：收尾正文轮已落进历史，直接 append 任务事件
+        即合法，**不补造 assistant 轮**。"""
+        r = redis_clients.redis_client_user
+        if not r:
+            return None
+        try:
+            if int(r.llen(pending_task_events_key(self.user_id, self.conversation_id)) or 0) <= 0:
+                return None
+        except Exception:
+            return None
+        drained = _drain_pending_task_events_into_messages(
+            self.user_id, self.conversation_id, self.chat_messages, llm_messages=self.llm_messages
+        )
+        if not drained:
+            return None
+        try:
+            meta = self.session.meta
+            _conversation_store.merge_meta(meta, self.user_id, self.conversation_id)
+            meta["messages"] = self.chat_messages
+            meta["updated_at"] = datetime.now().isoformat()
+            _conversation_store.save(self.user_id, self.conversation_id, meta)
+        except Exception as e:
+            logger.warning(f"[{self.request_id}] drain task_events at turn-end save failed: {e}")
+        logger.info(
+            f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+            f"回合收尾 drain {len(drained)} 条 task_event → 续跑同 run（复用 K_conv）"
+        )
+        return drained
+
+    async def _await_compaction_pre_loop(self, conversation: Dict[str, Any], main_model_for_compress: str) -> None:
+        """进循环前：已过硬上限则阻塞等压缩。"""
+        if not conversation:
+            return
+        try:
+            await await_context_compaction_if_past_hard_limit(
+                user_id=self.user_id,
+                conversation_id=self.conversation_id,
+                redis_client=redis_clients.redis_client_user,
+                redis_key=self.conv_key,
+                meta=conversation,
+                main_model_id=main_model_for_compress,
+                primary_system_l1_chars=self.primary_cc,
+            )
+        except Exception:
+            pass
+
+    async def _schedule_compaction_pre_loop(self, conversation: Dict[str, Any], main_model_for_compress: str) -> None:
+        """进循环前：空闲时调度一次异步压缩。"""
+        if not conversation:
+            return
+        try:
+            sched = schedule_async_compaction_if_idle(
+                user_id=self.user_id,
+                conversation_id=self.conversation_id,
+                redis_client=redis_clients.redis_client_user,
+                redis_key=self.conv_key,
+                main_model_id=main_model_for_compress,
+                primary_system_l1_chars=self.primary_cc,
+                tools_schema_l1_chars=self.tools_cc,
+                request_id=self.request_id,
+                conversation_hint=conversation,
+            )
+            if sched in ("scheduled", "running"):
+                logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} context_compress 异步状态: {sched}")
+        except Exception:
+            pass
 
     async def _safety_prepare(self, call: Any, result: Any, idx: int) -> Tuple[bool, Any]:
         """敏感命令二次确认 staging（内联 16855-17045 等价）。
@@ -3160,12 +3222,9 @@ class FlopsRunner(Runner):
             self._persist_cancel_snapshot()
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
-        run_hooks = self.run_hooks
-        conversation = (self.session.meta or {})
         self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-        if run_hooks is not None:
-            run_hooks.persist_after_interrupt(conversation, self.chat_messages)
+        self._persist_after_interrupt()
 
     @staticmethod
     def _tool_calls_to_dict(tool_calls: List[Any]) -> List[Dict[str, Any]]:
@@ -3251,9 +3310,6 @@ class FlopsRunner(Runner):
 
         穿插优先于任务事件：它是用户显式的「现在就要」，排在自动化事件之前。
         待发队列不在此消费 —— 它起新一轮（见 pending_input 文档）。"""
-        run_hooks = self.run_hooks
-        conversation = (self.session.meta or {})
-
         # 1) 穿插队列：本 run 就地消费、续跑回应（arrival=injection，内联进工作块）
         arrived = await self.pending_input()
         if arrived:
@@ -3287,17 +3343,14 @@ class FlopsRunner(Runner):
             return TurnDecision.keep_going()
 
         # 2) 后台任务事件
-        if run_hooks is not None:
-            drained = run_hooks.try_drain_at_turn_end(
-                conversation, self.chat_messages, self.llm_messages,
-            )
-            if drained:
-                for _te in drained:
-                    try:
-                        await self.emit(task_event_injection_sse(_te))
-                    except Exception:
-                        pass
-                return TurnDecision.keep_going()
+        drained = self._drain_task_events_at_turn_end()
+        if drained:
+            for _te in drained:
+                try:
+                    await self.emit(task_event_injection_sse(_te))
+                except Exception:
+                    pass
+            return TurnDecision.keep_going()
 
         return TurnDecision.auto()
 

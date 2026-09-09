@@ -260,12 +260,11 @@ def test_on_turn_end_drain_continues_and_emits():
     # 契约变更（kernel flip）：SSE builder 经 scratch 注入（task_event_sse），
     # 不再引用模块级闭包名（那是 generate_response 内的闭包，模块级并不存在）。
     hooks = _mk_runner()
-    run_hooks = MagicMock()
-    run_hooks.try_drain_at_turn_end.return_value = ["e1", "e2"]
+    hooks._drain_task_events_at_turn_end = MagicMock(return_value=["e1", "e2"])
     _orig_te = _frmod.task_event_injection_sse
     _frmod.task_event_injection_sse = lambda te: f"data: te:{te}\n\n"
     try:
-        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+        ctx = _ctx(conversation={}, assistant_message="hi",
                    reasoning_message_content="")
         dec = _run(hooks._turn_end())
     finally:
@@ -283,8 +282,7 @@ def test_on_turn_end_injection_continues():
     工具步的间隔点会 drain，纯文本收尾步无人消费。待发队列**不**在此消费 ——
     它起新一轮（撤标后复查 spawn），故本处不再发 send_queue_trigger 帧。"""
     hooks = _mk_runner()
-    run_hooks = MagicMock()
-    run_hooks.try_drain_at_turn_end.return_value = []   # nothing drained
+    hooks._drain_task_events_at_turn_end = MagicMock(return_value=[])
 
     async def _fake_pending(self):
         return [{"role": "user", "content": "inject!", "arrival": "injection"}]
@@ -293,7 +291,7 @@ def test_on_turn_end_injection_continues():
     _orig_store = _frmod._conversation_store
     _frmod._conversation_store = MagicMock()
     try:
-        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+        ctx = _ctx(conversation={}, assistant_message="hi",
                    request_start_time=0.0)
         dec = _run(hooks._turn_end())
     finally:
@@ -316,8 +314,7 @@ def test_on_turn_end_injection_continues():
 def test_on_turn_end_injection_precedes_task_events():
     """优先级：穿插（用户显式「现在就要」）排在后台任务事件之前。"""
     hooks = _mk_runner()
-    run_hooks = MagicMock()
-    run_hooks.try_drain_at_turn_end.return_value = [{"id": "e1"}]   # 有任务事件待发
+    hooks._drain_task_events_at_turn_end = MagicMock(return_value=[{"id": "e1"}])
 
     async def _fake_pending(self):
         return [{"role": "user", "content": "inject!", "arrival": "injection"}]
@@ -326,7 +323,7 @@ def test_on_turn_end_injection_precedes_task_events():
     _orig_store = _frmod._conversation_store
     _frmod._conversation_store = MagicMock()
     try:
-        ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi",
+        ctx = _ctx(conversation={}, assistant_message="hi",
                    request_start_time=0.0)
         dec = _run(hooks._turn_end())
     finally:
@@ -334,20 +331,19 @@ def test_on_turn_end_injection_precedes_task_events():
     assert dec.action is TurnAction.CONTINUE
     # 穿插先落 —— 本轮不碰任务事件（它们留给下一个收束点）
     assert hooks.chat_messages[-1]["content"] == "inject!"
-    run_hooks.try_drain_at_turn_end.assert_not_called()
+    hooks._drain_task_events_at_turn_end.assert_not_called()
     print("test_on_turn_end_injection_precedes_task_events OK")
 
 
 def test_on_turn_end_no_work_is_auto():
     hooks = _mk_runner()
-    run_hooks = MagicMock()
-    run_hooks.try_drain_at_turn_end.return_value = None
+    hooks._drain_task_events_at_turn_end = MagicMock(return_value=None)
 
     async def _fake_pending(self):
         return []
 
     hooks.pending_input = _types_cap.MethodType(_fake_pending, hooks)
-    ctx = _ctx(run_hooks=run_hooks, conversation={}, assistant_message="hi")
+    ctx = _ctx(conversation={}, assistant_message="hi")
     dec = _run(hooks._turn_end())
     assert dec.action is TurnAction.AUTO
     assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
@@ -383,22 +379,22 @@ def test_should_continue_tool_step_skips_turn_end():
 
 def test_on_cancelled_appends_mark_and_persists():
     r = _mk_runner()
-    run_hooks = MagicMock()
+    r._persist_after_interrupt = MagicMock()
     conv = {"id": "c1"}
-    ctx = _ctx(run_hooks=run_hooks, conversation=conv)
+    ctx = _ctx(conversation=conv)
     _run(r.on_cancelled())
     assert ctx.chat_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
     assert ctx.llm_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
-    run_hooks.persist_after_interrupt.assert_called_once_with(conv, ctx.chat_messages)
+    r._persist_after_interrupt.assert_called_once_with()
     print("test_on_cancelled_appends_mark_and_persists OK")
 
 
-def test_on_cancelled_noop_persist_without_run_hooks():
+def test_on_cancelled_noop_persist_without_store():
     r = _mk_runner()
-    ctx = _ctx()  # no run_hooks
-    _run(r.on_cancelled())  # marks appended, no persist, no crash
+    ctx = _ctx()  # 未注入 conversation store：落库失败只记日志
+    _run(r.on_cancelled())  # marks appended, no crash
     assert len(ctx.chat_messages) == 1 and len(ctx.llm_messages) == 1
-    print("test_on_cancelled_noop_persist_without_run_hooks OK")
+    print("test_on_cancelled_noop_persist_without_store OK")
 
 
 def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():

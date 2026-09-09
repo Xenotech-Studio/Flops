@@ -6,7 +6,7 @@
 
 - ``remember(session)`` = 记忆管理员（memory_system.steward，分阶段蒸馏四层记忆），
   一切输入从 session 自足推导（owner / meta.bound_agent_id / messages / 模型 /
-  last_run_id），与旧 RunLifecycleHooks 旁路同参等价；
+  last_run_id）；
 - ``recall(session)`` = 记忆段（MEMORY / MEMORY_RECENT，与运行时简报去重），供
   ``FlopsRunner.build_system_prompt`` 组织进 system；
 - :class:`FlopsAgent` 覆写内核 ``Agent.persona``：人设（SOUL）按会话绑定 agent 从

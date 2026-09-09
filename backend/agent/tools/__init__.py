@@ -320,7 +320,6 @@ from agent.memory_system.steward import (
     resolve_memory_steward_requested_phases_sync,
     run_memory_steward_after_turn_sync,
 )
-from agent.conversation_system.run_hooks import RunLifecycleHooks
 try:
     from agent.llm_system.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -563,7 +562,6 @@ __all__ = [
     "append_memstew_log",
     "resolve_memory_steward_requested_phases_sync",
     "run_memory_steward_after_turn_sync",
-    "RunLifecycleHooks",
     "get_llm_proxy_url",
     "llm_proxy_env_for_model",
     "init_tool_registry",

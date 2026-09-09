@@ -25,7 +25,6 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 import redis  # noqa: E402
 
-from agent.conversation_system import chatv2_run  # noqa: E402
 from agent.conversation_system.chatv2_state_impl import ChatV2RunStore  # noqa: E402
 from agent.conversation_system.kernel_chatv2 import KernelChatV2Run  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
@@ -256,7 +255,6 @@ def main():
     r = redis.from_url(args.redis_url)
     r.ping()
     store = ChatV2RunStore(r)
-    chatv2_run.set_run_store(store)
 
     print(f"# redis={args.redis_url}")
     print()

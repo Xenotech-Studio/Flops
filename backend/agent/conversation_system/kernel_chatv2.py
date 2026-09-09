@@ -25,7 +25,7 @@ from typing import Any, List, Optional, Tuple
 
 from flops_agent.engine.execution import Delivery, Run, RunStatus
 
-from .chatv2_run import get_run_store
+from .chatv2_state_impl import ChatV2RunStore
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,7 @@ class KernelChatV2Run(Run):
     @classmethod
     async def from_redis(
         cls,
+        store: Optional[ChatV2RunStore],
         run_id: str,
         expect_user_id: Optional[str] = None,
         expect_conversation_id: Optional[str] = None,
@@ -103,7 +104,6 @@ class KernelChatV2Run(Run):
         终态即 done：``subscribe`` 回放完 log 立即关流（内核对 done run 的自然行为）。
         构造时**不传 store**——只读重建不该再触发 create_run 覆写 meta。
         """
-        store = get_run_store()
         if store is None:
             return None
         meta = store.get_meta(run_id)

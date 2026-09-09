@@ -66,9 +66,8 @@ from urllib.parse import urlparse
 from agent.llm_system.terminal_normalize import (
     finalize_exec_terminal_result,
 )
-from agent.conversation_system.chatv2_state import ChatV2RunMeta, ChatV2RunStore
+from agent.conversation_system.chatv2_state_impl import ChatV2RunMeta, ChatV2RunStore
 from agent.llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_replay_cursor
-from agent.conversation_system.chatv2_run import set_run_store as _set_chatv2_run_store
 # Run 统一第 6 步起：chat_v2 的执行/投递由内核 Run 承载，_ChatV2Run 绑定到内核子类
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
 # 落盘走内核 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
@@ -2909,12 +2908,10 @@ def startup_event() -> None:
     # chat_v2 run 的 Redis 持久化（buffer / meta / active_runs 集合）：
     # 让 SSE 事件历史跨进程存活，使 reload 后前端 subscribe_only 能拿到完整内容。
     _chatv2_store = ChatV2RunStore(redis_client_user)
-    # 把同一个 store 注入内核 flops_agent.run（_ChatV2Run 从那里读，语义同历史模块级 _chatv2_store）。
-    _set_chatv2_run_store(_chatv2_store)
     # 会话持久化 seam：注入 redis-backed 实现（chat_v2 经 _conversation_store 读写）。
     global _conversation_store
     _conversation_store = _RedisConversationStore(cast("SyncRedisLike", redis_client_user))
-    # staging 的挂起落库用同一 ConversationStore（flops_runner 模块注入，set_run_store 同款模式）
+    # staging 的挂起落库用同一 ConversationStore（flops_runner 模块注入）
     _set_flops_runner_conversation_store(_conversation_store)
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
     # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
@@ -2936,7 +2933,7 @@ def startup_event() -> None:
     runtime.database = _kernel_database
     # 接上 RunStore（同一 ChatV2RunStore 实例）：run 日志/终态持久化由内核机制承担
     #（构造 create_run、emit 落段、finish/interrupt 落标），产品不再自己 tee。
-    runtime.run_store = _chatv2_store  # pyright: ignore[reportAttributeAccessIssue] —— 需在 conversation_system/chatv2_state.py 侧对齐 RunStore 协议（参数名 owner_id/session_id、append_chunks/replace_chunk 返回值）
+    runtime.run_store = _chatv2_store  # pyright: ignore[reportAttributeAccessIssue] —— 需在 conversation_system/chatv2_state_impl.py 侧对齐 RunStore 协议（参数名 owner_id/session_id、append_chunks/replace_chunk 返回值）
     # 会话活跃标记的产品语义钩子：标记本体由内核单一 owner 维护（start 写 / 终态守卫清），
     # unread 语义与 inbox 广播是产品 wire，挂在变更钩子上。
     runtime.on_session_run_marked = _on_session_run_marked
@@ -8860,7 +8857,7 @@ _CHATV2_RELOAD_PENDING_CHUNK = (
 
 
 # Run 统一第 6 步起：_ChatV2Run = conversation_system.kernel_chatv2.KernelChatV2Run
-#（内核 flops_agent.engine.execution.Run 的产品子类）。store 仍经 set_run_store(_chatv2_store)
+#（内核 flops_agent.engine.execution.Run 的产品子类）。store 经 runtime.run_store
 # 注入（见 startup），由 PersistingChatV2Coalescer 落盘。此处仅保留使用点。
 
 # （_inflight_run_keys 已迁 conversation_system.flops_runner.inflight_run_keys —— 运行监护
@@ -8931,6 +8928,7 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
     if not target_run_id or _chatv2_store is None:
         return None
     return await _ChatV2Run.from_redis(
+        _chatv2_store,
         target_run_id,
         expect_user_id=user_id,
         expect_conversation_id=conversation_id,
@@ -14551,7 +14549,7 @@ async def chat_stream(
                 )
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（内核自动命名标题）
 
-        # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / RunLifecycleHooks /
+        # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
