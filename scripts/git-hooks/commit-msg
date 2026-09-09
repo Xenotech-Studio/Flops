@@ -12,14 +12,36 @@ if grep -qiE "$pattern" "$msg_file"; then
     exit 1
 fi
 
-# ---------- submodule 指针 bump 标题校验 ----------
-# 仅当暂存区出现 gitlink（mode 160000）新增/修改时触发；删除子模块、合并提交豁免，
-# 无 gitlink 变动的提交完全不经过这段。
-# 要求：标题以 chore: bump 开头，写明每个变动子模块的「名字 → 新短SHA」（名字取路径尾段，
-# 带目录层级的可写「父目录 空格 尾段」，如 FlopsWeb cocoder-ui-core），短SHA须是新指针的
-# 真实前缀（≥7位）；标题末尾用括号说明本次子仓更新内容，多个子模块共用一份括号。
-
+# 合并提交豁免下面全部标题结构检查
 [ -e "$(git rev-parse --git-path MERGE_HEAD)" ] && exit 0
+
+title="$(awk '!/^#/ && NF { print; exit }' "$msg_file")"
+
+# ---------- 类型前缀白名单（所有提交） ----------
+# 标题必须是「类型: 描述」或「类型(范围): 描述」，冒号中英文皆可。
+type_re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?[:：][[:space:]]*[^[:space:]]'
+if ! [[ "$title" =~ $type_re ]]; then
+    {
+        echo "✗ 标题须为「类型: 描述」或「类型(范围): 描述」，类型限定："
+        echo "  feat fix docs style refactor perf test build ci chore revert"
+        echo "  当前标题：$title"
+        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
+    } >&2
+    exit 1
+fi
+
+# ---------- bump 专用强校验：只咬「自称 bump」的标题 ----------
+# 类型词（冒号）后紧跟 bump 才触发；有 gitlink 变动但标题不提 bump 的混合提交
+# （开发进展顺带动了子模块指针）在这里直接放行，不做任何 bump 格式检查。
+bump_re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?[:：][[:space:]]*[Bb][Uu][Mm][Pp]([^[:alnum:]]|$)'
+[[ "$title" =~ $bump_re ]] || exit 0
+
+# 自称 bump 的提交要求：
+# 1) 暂存区确实有 gitlink（mode 160000）指针变动（删除子模块不算 bump）；
+#    纯版本号发布（只改 package.json 之类）不许用 bump 措辞，改用 chore(release) 等。
+# 2) 每个变动子模块写明「名字 → 新短SHA」（名字取路径尾段，带目录层级的可写
+#    「父目录 空格 尾段」，如 FlopsWeb cocoder-ui-core），短SHA须是该子模块新指针的
+#    真实前缀（≥7位）；标题末尾用括号说明本次子仓更新内容，多个子模块共用一份括号。
 
 if git rev-parse -q --verify HEAD >/dev/null 2>&1; then
     base=HEAD
@@ -27,7 +49,6 @@ else
     base=$(git hash-object -t tree /dev/null)   # 首次提交：与空树对比
 fi
 
-title="$(awk '!/^#/ && NF { print; exit }' "$msg_file")"
 example='chore: bump FlopsDesktop → 15f70f9、FlopsWeb cocoder-ui-core → 1f05e00、flops-chat-ui → 1b0fab3 (md 预览本地图片加载)'
 
 seen_gitlink=0
@@ -36,7 +57,7 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     set -- ${meta#:}
     new_mode="$2"; new_sha="$4"
     [ "$new_mode" = "160000" ] || continue
-    case "$new_sha" in *[!0]*) ;; *) continue ;; esac
+    case "$new_sha" in *[!0]*) ;; *) continue ;; esac   # 新 SHA 全 0 = 删除子模块，豁免
     seen_gitlink=1
     name="${path##*/}"
     # 名字后紧跟「→ 短SHA」（只允许隔空白），保证每个子模块各有自己的箭头对，
@@ -52,22 +73,27 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     fi
 done < <(git diff-index --cached -z "$base")
 
-if [ "$seen_gitlink" = 1 ]; then
-    if ! grep -qiE '^chore: *bump' <<< "$title"; then
-        problems="  · 标题需以 chore: bump 开头"$'\n'"$problems"
-    fi
-    if ! [[ "$title" =~ [(（].+[)）][[:space:]]*$ ]]; then
-        problems+="  · 标题末尾缺少括号说明（写本次子仓更新了什么，多个子模块共用一份）"$'\n'
-    fi
-    if [ -n "$problems" ]; then
-        {
-            echo "✗ 本次提交改动了 submodule 指针，标题要让人不看 diff 就知道每个指针落到哪："
-            printf '%s' "$problems"
-            echo "  合格示例：$example"
-            echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
-        } >&2
-        exit 1
-    fi
+if [ "$seen_gitlink" = 0 ]; then
+    {
+        echo "✗ 标题声称 bump，但暂存区没有子模块指针（gitlink）变动。"
+        echo "  纯版本号等非子模块更新请换 chore(release): 之类措辞。"
+        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
+    } >&2
+    exit 1
+fi
+
+if ! [[ "$title" =~ [(（].+[)）][[:space:]]*$ ]]; then
+    problems+="  · 标题末尾缺少括号说明（写本次子仓更新了什么，多个子模块共用一份）"$'\n'
+fi
+
+if [ -n "$problems" ]; then
+    {
+        echo "✗ bump 提交的标题要让人不看 diff 就知道每个指针落到哪："
+        printf '%s' "$problems"
+        echo "  合格示例：$example"
+        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
+    } >&2
+    exit 1
 fi
 
 exit 0
