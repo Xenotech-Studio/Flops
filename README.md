@@ -47,6 +47,21 @@ git config --global core.hooksPath ~/.git-hooks-global
 
 （后三条只要在这台机器上装过一次即可——除非某个仓库自己又设了本地 `core.hooksPath` 覆盖掉全局配置。）
 
+**叠加自己的私有钩子**：`core.hooksPath` 只能指向一个目录。若想在仓库钩子之外再挂个人钩子（不进仓库、不影响他人），把它指到自己的目录，目录里放同名薄转发脚本链回仓库钩子：
+
+```bash
+mkdir -p ~/my-git-hooks
+cat > ~/my-git-hooks/pre-commit <<'EOF'
+#!/bin/sh
+# 这里先跑自己的私有检查，然后转发回仓库钩子
+exec "$(git rev-parse --show-toplevel)/scripts/git-hooks/$(basename "$0")" "$@"
+EOF
+chmod +x ~/my-git-hooks/pre-commit
+git config core.hooksPath ~/my-git-hooks
+```
+
+`commit-msg`、`pre-push` 各再放一份同样内容的脚本（按自身文件名转发，内容不用改）。
+
 紧急情况可以 `git commit --no-verify` 跳过本地钩子，不推荐。
 
 ### 客户端
