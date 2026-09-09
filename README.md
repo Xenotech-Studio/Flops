@@ -29,7 +29,7 @@ uvicorn server:app --host 0.0.0.0 --port 8300 --reload
 
 仓库装了几道跟代码质量、格式相关的自动检查，提交时（以及 push/PR 时的 CI）会跑。
 
-提交标题遵循 Conventional Commits 的收紧实现：类型全小写（大小写敏感——规范本身建议团队统一大小写，本仓选全小写），半角冒号 `:` 后恰好一个空格；破坏性变更写 `feat!:` / `feat(api)!:`，且正文或脚注须配套 `BREAKING CHANGE: 说明`。
+提交标题遵循 Conventional Commits（类型限定白名单，细节由钩子与 CI 校验，违规时会有带示例的提示）。
 
 **首次 clone 后启用（每个 clone 各装一次，不会自动跟着 clone/pull 传播）：**
 
