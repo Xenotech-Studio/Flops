@@ -12,6 +12,8 @@ eggs/
 .eggs/
 lib/
 lib64/
+# 上面 Python 的全局 lib/ 会误伤钩子共用库目录，反选回来
+!scripts/git-hooks/lib/
 parts/
 sdist/
 var/

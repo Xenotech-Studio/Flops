@@ -12,21 +12,25 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 校验本次 push/PR 里的提交消息
+      - name: 校验本次 push/PR 里的提交消息（与本地 commit-msg 钩子同一套规则）
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+            commits=$(git rev-list "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")
           elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            range="${{ github.event.before }}..${{ github.sha }}"
+            commits=$(git rev-list "${{ github.event.before }}..${{ github.sha }}")
           else
-            range="${{ github.sha }}"
+            # 新分支首推：范围取其他远端分支都够不到的提交（全新仓库即全部），
+            # 避免把收紧规则之前的历史提交整个翻出来重查。
+            not=$(git rev-parse --glob='refs/remotes/origin/*' | grep -vx "$(git rev-parse '${{ github.sha }}')" | sed 's/^/^/' || true)
+            commits=$(git rev-list "${{ github.sha }}" $not)
           fi
 
-          pattern='claude|cursor|codex|copilot|chatgpt|gemini|codeium|windsurf|aider|devin|tabnine|cody'
           bad=0
-          for c in $(git rev-list "$range"); do
-            if git log -1 --format=%B "$c" | grep -qiE "$pattern"; then
+          msg=$(mktemp)
+          for c in $commits; do
+            git log -1 --format=%B "$c" > "$msg"
+            if ! scripts/git-hooks/lib/commit_msg_check.sh "$msg" --commit "$c"; then
               echo "::error::commit $c 未通过消息校验"
               bad=1
             fi
