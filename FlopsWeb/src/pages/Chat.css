@@ -4404,6 +4404,8 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 .task-event-body {
   width: 100%;
   box-sizing: border-box;
+  min-width: 0;
+  overflow-wrap: anywhere;
   margin-top: 4px;
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 60%, transparent);
@@ -4428,6 +4430,7 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 .task-event-val {
   flex: 1 1 auto;
   min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
   color: var(--color-text, #171717);
 }
