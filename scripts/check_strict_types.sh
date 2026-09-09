@@ -9,7 +9,9 @@
 # 拉进 node_modules。之后本脚本不碰网络，只调本地二进制。
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
+# FLOPS_CHECK_ROOT：pre-commit 钩子把暂存区导出到临时目录后，用它指定检查根目录
+# （那里不是 git 工作树，rev-parse 会失败）。平时不设，就是仓库根。
+repo_root="${FLOPS_CHECK_ROOT:-$(git rev-parse --show-toplevel)}"
 cd "$repo_root"
 
 pyright_bin="node_modules/.bin/pyright"

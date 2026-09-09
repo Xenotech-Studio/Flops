@@ -13,7 +13,7 @@ This repo is a multi-part Flops workspace, glued together with git submodules �
 - Use each subproject's existing package manager and scripts; do not introduce a different one.
 - Shared modules (`flowdoc-editor-core`, `flops-chat-ui`, `flowtask-core`, `cocoder-ui-core`) are submodule-pinned into both `FlopsWeb/src/` and `FlopsDesktop/src/` — keep both pointers on the same commit.
 - Do not read, move, or commit anything under `backend/secrets/` unless explicitly asked.
-- Before committing: enable the repo hooks once per clone with `git config core.hooksPath scripts/git-hooks` (pre-commit runs pyright strict over the `pyrightconfig.strict.json` scope plus the doc-reference, `@override` and backend-layer checks — the same scripts CI runs), and make sure `python -m pytest backend/tests`, `python backend/tests/server_golden_harness.py --check` and `python backend/tests/steward_golden_harness.py --check` show no new failures. Never bypass with `--no-verify`.
+- Before committing: enable the repo hooks once per clone with `git config core.hooksPath scripts/git-hooks` (pre-commit runs pyright strict over the `pyrightconfig.strict.json` scope plus the doc-reference, `@override` and backend-layer checks — the same scripts CI runs; all four run against the staged index, not the working tree, so a check that passes on disk but fails in the hook means you forgot to `git add` something — the hook lists those files), and make sure `python -m pytest backend/tests`, `python backend/tests/server_golden_harness.py --check` and `python backend/tests/steward_golden_harness.py --check` show no new failures. Never bypass with `--no-verify`.
 
 ## Scope of this file
 
