@@ -1,7 +1,12 @@
-"""run 收尾时的消息落位与标题判定。
+"""run 收尾时的消息落位。
 
 从 chat_stream 的 153 行 ``_k_finish_run`` 里拆出的纯逻辑部分。这里几个函数都
 只操作传入的 messages / meta，不碰 Redis、不发事件，因此可以直接单测。
+（标题触发与输入整形已并入 ``title_agent``——那才是它们的归属。）
+
+前两个函数是「三重累积器」的补丁：框架循环每步 append assistant 轮，而收尾整形
+假设尾轮尚未落位，于是要先摘再落。累积器问题解掉后这两个即可消失，剩下的
+``prepare_history_revision_sse_after_tool_step_save`` 是产品自己的 SSE 协议。
 
 ``land_final_assistant_message`` 是 2026-07-21 那个"继续生成内容拼两遍"bug 的
 案发地：它有三条互斥落位路径（新增 / 追加 / 覆盖），当时靠端到端才发现走错。
@@ -10,8 +15,6 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, cast
-
-from agent.conversation_system.message_normalize import _extract_text_from_message_content  # pyright: ignore[reportPrivateUsage]
 
 # land_final_assistant_message 的落位结果标签（便于日志与断言）
 LANDED_NONE = "none"        # 无正文也无思考 → 什么都不做
@@ -94,40 +97,6 @@ def land_final_assistant_message(
     if call_meta:
         tail.setdefault("metadata", {})["llm"] = call_meta
     return landed
-
-
-def build_title_agent_input(final_messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-    """标题 agent 的输入：只保留 user/assistant 的纯文本。"""
-    return [
-        {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
-        for m in final_messages
-        if m.get("role") in ("user", "assistant")
-    ]
-
-
-def should_run_title_agent(
-    meta: Dict[str, Any], final_messages: List[Dict[str, Any]]
-) -> bool:
-    """是否触发自动起名。
-
-    三种跳过：
-      * ``title_user_set`` —— 用户手动改过名，不要覆盖其明确意图
-      * fork 出来的对话续聊未满 3 条 user —— 它开局就背着源对话历史 +「源 title（续）」，
-        这时立刻改名会撕裂"我刚 fork 完它怎么改名了"的体感
-      * 没有可用于起名的消息
-    """
-    if meta.get("title_user_set"):
-        return False
-    if not build_title_agent_input(final_messages):
-        return False
-    fork_meta = meta.get("forked_from")
-    if isinstance(fork_meta, dict):
-        fork_meta = cast(Dict[str, Any], fork_meta)
-        base = int(fork_meta.get("user_msg_count_at_fork") or 0)
-        current = sum(1 for m in final_messages if m.get("role") == "user")
-        if current - base < 3:
-            return False
-    return True
 
 
 def prepare_history_revision_sse_after_tool_step_save(

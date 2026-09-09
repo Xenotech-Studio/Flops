@@ -196,7 +196,11 @@ from agent.tools.sensitive.review import (
     _should_skip_local_exec_sensitive_scan,  # pyright: ignore[reportPrivateUsage]
     wait_sensitive_review_decision,
 )
-from agent.conversation_system.title_agent import _suggest_conversation_title_sync  # pyright: ignore[reportPrivateUsage]
+from agent.conversation_system.title_agent import (  # pyright: ignore[reportPrivateUsage]
+    _suggest_conversation_title_sync,
+    build_title_agent_input,
+    should_run_title_agent,
+)
 from agent.tools.tool_defs import SENSITIVE_REVIEW_WAIT_SECONDS
 from types import SimpleNamespace
 from agent.usage_system.aggregation import accumulate_user_usage_for_request
@@ -1573,9 +1577,9 @@ class FlopsRunner(Runner):
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
             f"收尾落库完成（{(time.time() - _t_finish_save) * 1000:.0f}ms，{len(final_messages)} 条）"
         )
-        # 标题 agent（后台）：触发条件见 run_finalize.should_run_title_agent
-        if _run_finalize.should_run_title_agent(final_conversation, final_messages):
-            _messages_for_title = _run_finalize.build_title_agent_input(final_messages)
+        # 标题 agent（后台）：触发条件见 title_agent.should_run_title_agent
+        if should_run_title_agent(final_conversation, final_messages):
+            _messages_for_title = build_title_agent_input(final_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
             async def _k_title_bg(_msgs: List[Dict[str, Any]], _cur: str) -> None:

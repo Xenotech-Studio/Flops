@@ -39,6 +39,40 @@ get_time_offset: Optional[Callable[[float], str]] = None
 __all__ = ["_suggest_conversation_title_sync"]
 
 
+def build_title_agent_input(final_messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """标题 agent 的输入：只保留 user/assistant 的纯文本。"""
+    return [
+        {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
+        for m in final_messages
+        if m.get("role") in ("user", "assistant")
+    ]
+
+
+def should_run_title_agent(
+    meta: Dict[str, Any], final_messages: List[Dict[str, Any]]
+) -> bool:
+    """是否触发自动起名。
+
+    三种跳过：
+      * ``title_user_set`` —— 用户手动改过名，不要覆盖其明确意图
+      * fork 出来的对话续聊未满 3 条 user —— 它开局就背着源对话历史 +「源 title（续）」，
+        这时立刻改名会撕裂"我刚 fork 完它怎么改名了"的体感
+      * 没有可用于起名的消息
+    """
+    if meta.get("title_user_set"):
+        return False
+    if not build_title_agent_input(final_messages):
+        return False
+    fork_meta = meta.get("forked_from")
+    if isinstance(fork_meta, dict):
+        fork_meta = cast(Dict[str, Any], fork_meta)
+        base = int(fork_meta.get("user_msg_count_at_fork") or 0)
+        current = sum(1 for m in final_messages if m.get("role") == "user")
+        if current - base < 3:
+            return False
+    return True
+
+
 def _suggest_conversation_title_sync(
     current_title: str,
     messages: List[Dict[str, Any]],

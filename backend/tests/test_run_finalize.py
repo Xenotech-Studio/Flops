@@ -11,6 +11,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from agent.conversation_system import run_finalize as F  # noqa: E402
+from agent.conversation_system import title_agent as T  # noqa: E402  —— 标题触发/输入整形已并入 title_agent
 
 RUN = "run-1"
 
@@ -120,34 +121,34 @@ CHAT = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
 
 
 def test_title_agent_runs_for_normal_conversation():
-    assert F.should_run_title_agent({}, CHAT) is True
+    assert T.should_run_title_agent({}, CHAT) is True
     print("test_title_agent_runs_for_normal_conversation OK")
 
 
 def test_title_agent_skipped_when_user_set_title():
-    assert F.should_run_title_agent({"title_user_set": True}, CHAT) is False
+    assert T.should_run_title_agent({"title_user_set": True}, CHAT) is False
     print("test_title_agent_skipped_when_user_set_title OK")
 
 
 def test_title_agent_skipped_for_fresh_fork():
     conv = {"forked_from": {"user_msg_count_at_fork": 5}}
     msgs = CHAT + [{"role": "user", "content": "q2"}]     # fork 后才 1 条新 user
-    assert F.should_run_title_agent(conv, msgs) is False
+    assert T.should_run_title_agent(conv, msgs) is False
     # 续聊满 3 条 user 后放行
     many = [{"role": "user", "content": f"q{i}"} for i in range(8)]
-    assert F.should_run_title_agent(conv, many) is True
+    assert T.should_run_title_agent(conv, many) is True
     print("test_title_agent_skipped_for_fresh_fork OK")
 
 
 def test_title_agent_skipped_without_messages():
-    assert F.should_run_title_agent({}, []) is False
-    assert F.should_run_title_agent({}, [{"role": "tool", "content": "x"}]) is False
+    assert T.should_run_title_agent({}, []) is False
+    assert T.should_run_title_agent({}, [{"role": "tool", "content": "x"}]) is False
     print("test_title_agent_skipped_without_messages OK")
 
 
 def test_build_title_agent_input_filters_roles():
     msgs = CHAT + [{"role": "tool", "content": "ignored"}]
-    out = F.build_title_agent_input(msgs)
+    out = T.build_title_agent_input(msgs)
     assert [m["role"] for m in out] == ["user", "assistant"]
     print("test_build_title_agent_input_filters_roles OK")
 
