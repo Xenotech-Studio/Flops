@@ -822,37 +822,54 @@ def _allowlist_id_valid(full_id: str) -> bool:
     return m in STATIC_CATALOG_MODEL_IDS or (m.startswith("flops/") and len(m) > len("flops/"))
 
 
-def get_user_allowlist(user_id: str) -> List[str]:
-    """该用户的模型 allowlist（owner 限定 id 列表，勾选=想在切换器出现）。
-    未设置过则默认勾选其 catalog 全部（最终能否用仍由持有 key / 订阅 / 在线门控）。"""
-    catalog_ids = list(build_user_catalog_map(user_id).values())
+def _get_saved_user_allowlist_ids(user_id: str) -> Optional[List[str]]:
+    """用户显式保存过的 allowlist（原样，无订阅重注入）；未保存过 / 保存值判定为空则 None，
+    调用方应回退到 catalog 全量默认（保证菜单不会被清空/全禁到空）。"""
     if not redis_clients.redis_client_user:
-        return catalog_ids
+        return None
     key = _get_user_allowlist_key(user_id)
     if not redis_clients.redis_client_user.exists(key):
-        return catalog_ids
+        return None
     raw = redis_clients.redis_client_user.get(key)
     if not raw:
-        return catalog_ids
+        return None
     try:
         ids_raw: Any = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except Exception:
-        return catalog_ids
+        return None
     if not isinstance(ids_raw, list):
-        return catalog_ids
+        return None
     ids = cast(List[Any], ids_raw)
     if len(ids) == 0:
-        return catalog_ids
+        return None
     valid: List[str] = [str(x).strip() for x in ids if str(x).strip() and _allowlist_id_valid(str(x).strip())]
-    if not valid:
-        return catalog_ids
-    # 官方套餐模型由订阅授予，始终视为已勾选——升级档位 / 套餐新增模型时自动纳入，
-    # 不受用户历史保存的 allowlist 影响（否则新模型默认没勾、进不了切换器）。
-    for m in official_subscription.get_user_package_market_ids(user_id):
-        pid = make_model_id(OFFICIAL_OWNER, m)
-        if pid not in valid:
-            valid.append(pid)
-    return valid
+    return valid or None
+
+
+def get_user_allowlist(user_id: str) -> List[str]:
+    """该用户的模型 allowlist（owner 限定 id 列表，勾选=想在切换器出现），字面生效——
+    用户取消勾选的订阅模型不会被强制重注入。
+    未设置过 / 清空则默认勾选其 catalog 全部（最终能否用仍由持有 key / 订阅 / 在线门控）。"""
+    saved = _get_saved_user_allowlist_ids(user_id)
+    if saved is not None:
+        return saved
+    return list(build_user_catalog_map(user_id).values())
+
+
+def get_new_package_models(user_id: str) -> List[str]:
+    """订阅套餐新增、但未被用户显式保存的 allowlist 纳入的官方套餐模型（owner 限定 id）。
+    用户从未显式保存过 allowlist（走 catalog 全量默认）时视为已自动纳入，返回空——
+    仅当用户保存过具体清单、套餐随后新增模型时才有值，供前端后续提示"订阅新增 X，去启用"。"""
+    saved = _get_saved_user_allowlist_ids(user_id)
+    if saved is None:
+        return []
+    saved_set = set(saved)
+    out: List[str] = []
+    for market in official_subscription.get_user_package_market_ids(user_id):
+        pid = make_model_id(OFFICIAL_OWNER, market)
+        if pid not in saved_set:
+            out.append(pid)
+    return out
 
 
 def set_user_allowlist(user_id: str, model_ids: List[Any]) -> List[str]:
@@ -1004,6 +1021,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "available_models": enabled_map,
         "all_models": catalog,
         "allowlist_ids": allowlist_ids,
+        "new_package_models": get_new_package_models(user_id),
         "allowlist_provider_keys": provider_allowlist,
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
@@ -1047,11 +1065,12 @@ def get_conversation_model(
     conversation: Optional[Dict[str, Any]] = None,
     conversation_id: str | None = None,
 ) -> str:
-    """对话级所选模型：取对话 meta 的 model 字段，校验仍在该用户「可切换列表」内；
-    缺失 / 失效（如该供应商已被移出 allowlist）则回退用户级默认 get_user_selected_model
+    """对话级所选模型：取对话 meta 的 model 字段，只要求「仍然真的能用」——在用户 catalog 内
+    且持有 key / 订阅 / 在线，**不**要求仍在当前 allowlist 勾选内。用户事后在设置里取消勾选
+    某模型，只应把它从切换器摘除（不能再新选），不该打断正在用它的历史对话。
+    缺失 / 真失效（如 key 撤销、订阅到期）则回退用户级默认 get_user_selected_model
     （其再回退全局默认）。conversation 给 dict 则直接读，否则按 conversation_id 轻量 GET 一次。
     """
-    _, enabled_list = _get_enabled_models_for_user(user_id)
     model = ""
     if isinstance(conversation, dict):
         model = str(conversation.get("model") or "").strip()
@@ -1067,8 +1086,16 @@ def get_conversation_model(
                     model = str(cast(Dict[str, Any], meta).get("model") or "").strip()
         except Exception:
             model = ""
-    if model and model in enabled_list:
-        return model
+    if model:
+        catalog = build_user_catalog_map(user_id)
+        if model in catalog.values() and _is_model_usable_for_user(
+            model,
+            online_flops=set(get_flops_online_model_ids()),
+            subscribed=official_subscription.is_subscribed(user_id),
+            configured_providers=user_provider_keys.get_configured_providers(user_id),
+            package_markets=set(official_subscription.get_user_package_market_ids(user_id)),
+        ):
+            return model
     return get_user_selected_model(user_id)
 
 
