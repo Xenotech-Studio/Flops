@@ -11,7 +11,7 @@ import json
 import os
 import sys
 from datetime import datetime
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _BACKEND = os.path.join(_HERE, "..")
@@ -385,7 +385,7 @@ def test_should_continue_tool_step_skips_turn_end():
 
 def test_on_cancelled_appends_mark_and_persists():
     r = _mk_runner()
-    r._persist_after_interrupt = MagicMock()
+    r._persist_after_interrupt = AsyncMock()
     conv = {"id": "c1"}
     ctx = _ctx(conversation=conv)
     _run(r.on_cancelled())
@@ -409,7 +409,11 @@ def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():
 
     r = _mk_runner()
     called = {"n": 0}
-    r._persist_cancel_snapshot = lambda: called.__setitem__("n", called["n"] + 1)
+
+    async def _fake_persist_cancel_snapshot() -> None:
+        called["n"] += 1
+
+    r._persist_cancel_snapshot = _fake_persist_cancel_snapshot
     acc = StreamAccumulator()
     acc.text = "半截"
     ctx = _ctx(stream_acc=acc)

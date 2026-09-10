@@ -48,14 +48,6 @@ class _FakeRedis:
         self.store.pop(k, None)
 
 
-class _FakeStore:
-    def merge_meta(self, *a, **k):
-        pass
-
-    def save(self, *a, **k):
-        pass
-
-
 def _resolve(store, *, marker, execute_tool_fn=None):
     async def _default_exec(*a, **k):
         raise AssertionError("execute_tool 不应被调用")
@@ -320,36 +312,49 @@ def test_access_via_get_session_expired_hint_is_tool_neutral():
 # ───────────── L0: stage_authorization_suspend（截断 + 标记 + 落库） ─────────────
 
 def test_stage_authorization_suspend_truncates_and_marks():
-    from agent.conversation_system.flops_runner import (
-        stage_authorization_suspend, set_conversation_store,
-    )
-    set_conversation_store(_FakeStore())
+    """stage_authorization_suspend 现在是 async（框架细粒度 persist：Session.
+    truncate_tool_calls_after 截断 + database.replace_message 重写那条已存的消息 +
+    sync_session 补尾）。用 InMemoryDatabase 参考实现验真落库，而不是旧的
+    ConversationStore 假桩（那条迁移路径已经退役）。"""
+    from agent.conversation_system.flops_runner import FlopsRunner, stage_authorization_suspend
+    from agent.conversation_system.flops_session import FlopsSession
+    from flops_agent.seams.database import InMemoryDatabase
 
     marks = {}
 
     class _RT:
+        def __init__(self, database):
+            self.database = database
+
         def mark_session_suspended(self, session, marker):
             marks["marker"] = marker
 
-    class _Runner:
-        pass
-
-    r = _Runner()
-    r.runtime = _RT()
-    r.session = type("S", (), {"meta": {}})()
-    r.user_id, r.conversation_id, r.request_id = U, C, "req"
-    # 挂起轮尾部：一条 assistant 带 3 个 tool_calls，挂起的是中间那个（TID）→ 之后的应被截断
+    # 挂起轮尾部：一条 assistant 带 3 个 tool_calls，挂起的是中间那个（TID）→ 之后的应被截断。
+    # 先把"挂起前"的状态存进 database，模拟这条 assistant 消息已经落过库（更贴近真实场景，
+    # 也顺带验证 replace_message 命中的是已存记录而不是巧合地跟 sync_session 的追加分支重叠）。
     tcd = [{"id": "call_pre"}, {"id": TID}, {"id": "call_after"}]
-    r.chat_messages = [
+    seed_messages = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": None, "tool_calls": list(tcd)},
     ]
+    db = InMemoryDatabase()
+    db.create_session(C, owner_id=U, meta={})
+    db.append_messages(C, seed_messages, owner_id=U)
+
+    r = FlopsRunner.__new__(FlopsRunner)  # 裸实例（绕过 __init__）：需要真实 FlopsRunner 方法
+    # （_persist_suspend_truncation / _sync_messages_and_touch），不是随便一个鸭子类型对象。
+    r.runtime = _RT(db)
+    r.session = FlopsSession(C, owner_id=U, messages=[dict(m) for m in seed_messages], meta={})
+    r.chat_messages = r.session.messages
+    r.user_id, r.conversation_id, r.request_id, r.keys = U, C, "req", None
     marker = {"kind": "titles_authorization", "tool_call_id": TID, "run_id": ""}
-    stage_authorization_suspend(r, 1, tcd, marker)
+    asyncio.run(stage_authorization_suspend(r, 1, tcd, marker))
 
     kept = r.chat_messages[-1]["tool_calls"]
     assert [t["id"] for t in kept] == ["call_pre", TID], "挂起 tool_call 之后的尾部须截断"
     assert marks.get("marker") is marker, "须写框架挂起标记"
+    stored = db.load_messages(C, owner_id=U)
+    assert [t["id"] for t in stored[-1]["tool_calls"]] == ["call_pre", TID], "截断结果须落库"
 
 
 if __name__ == "__main__":

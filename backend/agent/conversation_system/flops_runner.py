@@ -301,46 +301,21 @@ def _short_tool_label(tool_name: str) -> str:
     }.get(tool_name, tool_name)
 
 
-def stage_authorization_suspend(
+async def stage_authorization_suspend(
     runner: "FlopsRunner", tool_index: int, tool_calls_dict: List[Dict[str, Any]], marker: Dict[str, Any],
 ) -> None:
     """通用授权挂起落库（批量标题授权 / 档 B 对话访问授权共用；与 ask/safety 的挂起段同构）。
 
     截断挂起 tool_call 之后未执行的尾部 tool_calls（避免 wire 悬空被误读为「已取消」）、
     写框架挂起标记（``marker`` 自带 kind + 定位信息，run_id 空则由 Runner.drive 终态补写）、
-    按 unchanged_prefix_len 快路径落库。调用方随后 ``return Interaction.suspend(marker)`` —— run
-    真正收尾结束、active run 撤下（不占槽），决策到达后由续起 run 重入。"""
+    落库。调用方随后 ``return Interaction.suspend(marker)`` —— run 真正收尾结束、active run
+    撤下（不占槽），决策到达后由续起 run 重入。"""
     suspend_tcid = tool_calls_dict[tool_index]['id'] if tool_index < len(tool_calls_dict) else None
     if not suspend_tcid:
         return
-    _susp_prefix = None   # 被裁 assistant 的正向下标：其前消息本轮未动（落库快路径声明）
-    for _ri in range(len(runner.chat_messages) - 1, -1, -1):
-        _am = runner.chat_messages[_ri]
-        if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-            _cut = None
-            for _k, _tc in enumerate(_am['tool_calls']):
-                if isinstance(_tc, dict) and str(cast(Dict[str, Any], _tc).get('id') or '') == suspend_tcid:
-                    _cut = _k
-                    break
-            if _cut is not None:
-                _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
-                # 关键：清掉这条 assistant 上可能残留的旧 tool_calls 密文——否则落库时
-                # encrypt_message_for_storage 判「密文 canonical、丢弃明文」，会把我们刚截断的明文
-                # tool_calls 丢掉、保留旧密文，导致挂起的 tool_call 落库丢失；续起时该 tool_call 不在
-                # messages 里 → apply_resume 认定无可续 → agent 卡死不继续（点允许后一直「提交中」根因）。
-                _am.pop('tool_calls_ciphertext', None)
-                _susp_prefix = _ri
-            break
     runner.runtime.mark_session_suspended(runner.session, marker)
     try:
-        conversation = (runner.session.meta or {})
-        _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
-        conversation["messages"] = runner.chat_messages
-        conversation["updated_at"] = datetime.now().isoformat()
-        _conversation_store.save(
-            runner.user_id, runner.conversation_id, conversation,
-            unchanged_prefix_len=_susp_prefix,
-        )
+        await runner._persist_suspend_truncation(suspend_tcid)  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
     except Exception as _susp_e:
         logger.warning(f"[{runner.request_id}] suspend(authorization) save failed: {_susp_e}")
 
@@ -386,7 +361,7 @@ def stage_ask_user_question(runner: "FlopsRunner", tool_index: int, questions: L
     record_ask_user_question(runner, questions, tool_index, ASK_USER_QUESTION_TTL_SECONDS)
 
 
-def stage_safety_review(
+async def stage_safety_review(
     runner: "FlopsRunner", tool_index: int, tool_calls_dict: List[Dict[str, Any]], tool_name: str,
     parsed_tool_args: Dict[str, Any], command_text: str, cwd_text: str,
     matched_rules: Optional[List[Any]], local_decision: str, local_reason: str, local_advice: str,
@@ -488,22 +463,6 @@ def stage_safety_review(
 
         if SUSPEND_RESUME_USER_INPUT:
             suspend_tcid = tool_calls_dict[tool_index]['id']
-            _susp_prefix = None
-            for _ri in range(len(runner.chat_messages) - 1, -1, -1):
-                _am = runner.chat_messages[_ri]
-                if isinstance(_am, dict) and _am.get('role') == 'assistant' and isinstance(_am.get('tool_calls'), list):  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-                    _cut = None
-                    for _k, _tc in enumerate(_am['tool_calls']):
-                        if isinstance(_tc, dict) and str(cast(Dict[str, Any], _tc).get('id') or '') == suspend_tcid:
-                            _cut = _k
-                            break
-                    if _cut is not None:
-                        _am['tool_calls'] = _am['tool_calls'][: _cut + 1]
-                        # 见 stage_authorization_suspend 同处注释：清旧 tool_calls 密文,让落库重新加密截断后的明文。
-                        _am.pop('tool_calls_ciphertext', None)
-                        _susp_prefix = _ri
-                    break
-
             runner.runtime.mark_session_suspended(runner.session, {
                 "kind": "sensitive_review",
                 "review_id": review_id,
@@ -516,14 +475,7 @@ def stage_safety_review(
                 "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
             })
             try:
-                conversation = (runner.session.meta or {})
-                _conversation_store.merge_meta(conversation, runner.user_id, runner.conversation_id)
-                conversation["messages"] = runner.chat_messages
-                conversation["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(
-                    runner.user_id, runner.conversation_id, conversation,
-                    unchanged_prefix_len=_susp_prefix,
-                )
+                await runner._persist_suspend_truncation(suspend_tcid)  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
             except Exception as _susp_e:
                 logger.warning(f"[{runner.request_id}] suspend(sensitive) save failed: {_susp_e}")
 
@@ -926,10 +878,7 @@ class FlopsRunner(Runner):
                 self._send_queue_trigger_consumed = True
             if _sq_msgs:
                 try:
-                    _conversation_store.merge_meta(conversation, self.user_id, self.conversation_id)
-                    conversation["messages"] = self.chat_messages
-                    conversation["updated_at"] = datetime.now().isoformat()
-                    _conversation_store.save(self.user_id, self.conversation_id, conversation)
+                    await self._sync_messages_and_touch()
                 except Exception as _sq_e:
                     logger.warning(f"[{request_id}] send_queue_trigger 入场消费落库失败: {_sq_e}")
                 for _sq in _sq_msgs:
@@ -1039,7 +988,7 @@ class FlopsRunner(Runner):
         self._in_dispatch = False
         # 会话级字段刷新 + 可用工具（inline 14254-14293）
         try:
-            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+            self._refresh_meta_from_database()
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 重新加载对话状态失败: {e}")
         _op, _sk, _eff, _online, _online_rn = self._step_tool_facts()
@@ -1235,7 +1184,7 @@ class FlopsRunner(Runner):
                 })
             if tcd and redis_clients.redis_client_user:
                 try:
-                    _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+                    self._refresh_meta_from_database()
                 except Exception:
                     pass
                 _auto_prefix = _compute_auto_open_tool_packages_prefix_plan(tcd, self.session.meta)
@@ -1272,20 +1221,17 @@ class FlopsRunner(Runner):
 
     @override
     async def before_dispatch(self) -> None:
-        """派发前落库（框架 before_dispatch 覆写）：走产品的胖保存而非框架 persist。
-        续派步 / 桥接步（resume_dispatch_only_this_step）不落：尾条要么是从存储里读出来的，
-        要么是本步凭空注入、不该预存的合成轮。派发登记本身归框架（record_dispatches）。"""
+        """派发前落库（框架 before_dispatch 覆写）：框架细粒度 persist（本步新增的
+        assistant-with-tool_calls 轮已由 build_reply 追加，此刻是纯尾部追加，走
+        `_sync_messages_and_touch` 即可）。续派步 / 桥接步
+        （resume_dispatch_only_this_step）不落：尾条要么是从存储里读出来的，要么是
+        本步凭空注入、不该预存的合成轮。派发登记本身归框架（record_dispatches）。"""
         if self.resume_dispatch_only_this_step or not self.tool_calls_dict:
             return
         if not (self.chat_run_id and redis_clients.redis_client_user):
             return
         try:
-            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
-            self.session.meta["messages"] = self.chat_messages
-            self.session.meta["updated_at"] = datetime.now().isoformat()
-            await asyncio.to_thread(
-                _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
-            )
+            await self._sync_messages_and_touch()
         except Exception as _e:
             logger.warning(
                 f"[{self.request_id}] {_time_offset(self.request_start_time)} "
@@ -1295,7 +1241,7 @@ class FlopsRunner(Runner):
     def _stage_tool_slot(self, i: int) -> None:
         """per-slot staging（inline 15438-15528 等价）。"""
         try:
-            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
+            self._refresh_meta_from_database()
         except Exception:
             pass
         self.tool_domains_current = ["/tools"] + list(self.session.effective_packages)
@@ -1355,32 +1301,37 @@ class FlopsRunner(Runner):
         _drained_inj = [m for m in _arrivals if m.get("kind") != "task_event"]
         _hr: Optional[Dict[str, Any]] = None
         _save_ok = False
-        try:
-            _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
-            self.session.meta["messages"] = self.chat_messages
-            self.session.meta["updated_at"] = datetime.now().isoformat()
-            _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.session.meta)
-            # 下线程：追加快路径本身 O(新增)，但加密写 + 大根 meta（512KB 级）往返仍是
-            # 几十 ms 的同步块，工具步高频发生，别钉事件循环拖全站 SSE。
+
+        async def _do_save() -> None:
+            # 下线程：追加快路径本身 O(新增)，但加密写往返仍是几十 ms 的同步块，
+            # 工具步高频发生，别钉事件循环拖全站 SSE。
             await asyncio.to_thread(
-                _conversation_store.save, self.user_id, self.conversation_id, self.session.meta
+                functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
             )
+            _meta_fields: Dict[str, Any] = {"updated_at": datetime.now().isoformat()}
+            if "history_revision_seq" in self.session.meta:
+                _meta_fields["history_revision_seq"] = self.session.meta["history_revision_seq"]
+            await asyncio.to_thread(
+                functools.partial(
+                    self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+                    self.conversation_id, _meta_fields, owner_id=self.user_id,
+                )
+            )
+
+        try:
+            _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.session.meta)
+            await _do_save()
             _save_ok = True
             self.settle_dispatches()
         except Exception as e:
             logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 保存步骤到 Redis 失败: {e}")
+            # 重试同一组窄写原语（不再像旧胖 save 那样整条记录重新 load+覆盖——那条路径
+            # 会把 cowriter_layout 等"运行期快照"字段写回去，正是"布局跑完一轮就回退"
+            # 的成因之一，_finish_run 迁移时已经踩过这个坑并排除了 LAYOUT_META_FIELDS）。
             try:
-                _rec: Dict[str, Any] = _conversation_store.load(self.user_id, self.conversation_id) or {}
-                _rec["messages"] = self.chat_messages
-                _rec["updated_at"] = datetime.now().isoformat()
-                if "history_revision_seq" in self.session.meta:
-                    _rec["history_revision_seq"] = self.session.meta["history_revision_seq"]
-                for _fk in ("cowriter_layout_seq", "cowriter_layout"):
-                    if _fk in self.session.meta:
-                        _rec[_fk] = self.session.meta[_fk]
-                _conversation_store.save(self.user_id, self.conversation_id, _rec)
-                self.session.meta.update(_rec)
+                await _do_save()
                 _save_ok = True
+                self.settle_dispatches()
             except Exception:
                 pass
         for _te in _drained_te:
@@ -1402,6 +1353,74 @@ class FlopsRunner(Runner):
                 _run_store.note_progress(self.chat_run_id)
             except Exception:
                 pass
+
+    async def _sync_messages_and_touch(self) -> None:
+        """本步改动限定在 ``self.chat_messages`` **数组尾部**（纯追加，或框架
+        ``sync_session`` 能处理的等长换尾/截断）时的落库路径：框架细粒度 `persist`
+        （`sync_session`：追加/截断/等长换尾三态自动 diff，只写差异）+ `patch_meta`
+        只手术写 `updated_at`。
+
+        与 `_finish_run` 收尾持久化同一套原语（同样下线程避免卡事件循环），区别是
+        这里只碰 `updated_at`——中途步不像收尾那样需要回灌 usage_stats 等大片 meta。
+
+        **不适用**于对历史中段某条消息做原地改写、或把新内容插到非尾部的调用点
+        （挂起时截断某条非尾条 assistant 的 tool_calls、task_event 插队到最新用户消息
+        之前）——那些需要显式 `replace_message`/`truncate_messages`+`append_messages`
+        组合，不能走这个通用路径。
+        """
+        await asyncio.to_thread(
+            functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+        )
+        await asyncio.to_thread(
+            functools.partial(
+                self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+                self.conversation_id, {"updated_at": datetime.now().isoformat()}, owner_id=self.user_id,
+            )
+        )
+
+    def _refresh_meta_from_database(self) -> None:
+        """只读刷新 ``self.session.meta``：把 database 上已有的非 messages/context_summaries
+        字段合并进来，让本步后续逻辑读到并发写者刚写的值（如 `opened_tool_packages`）。
+
+        细粒度协议下这是纯读——旧的 `ConversationStore.merge_meta` 之所以必须在每次
+        `save()` 前调用，是为了不让整个 dict 的全量覆盖写用陈旧内存快照擦掉并发写者
+        刚写的字段；`patch_meta` 本身只写指定字段、不做全量覆盖，不再需要这层防御，
+        但"步中读到最新值"这个需求还在，所以保留读刷新，去掉写前防御的语义。
+        与 `_finish_run` 的"收尾 meta 对齐"同一种读法，区别只是触发时机。
+        """
+        _meta_now = self.runtime.database.load_meta(  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+            self.conversation_id, owner_id=self.user_id,
+        ) or {}
+        for _k, _v in _meta_now.items():
+            if _k not in ("messages", "context_summaries"):
+                self.session.meta[_k] = _v
+
+    async def _persist_suspend_truncation(self, suspend_tool_call_id: str) -> None:
+        """挂起落库：截断挂起 tool_call 之后未执行的同批 tool_calls（避免 wire 悬空被误读为
+        「已取消」，逻辑在框架 `Session.truncate_tool_calls_after`），再把改动同步进存储。
+
+        截断点可能落在一条**已经存过**的历史消息上（本步已经执行过若干个 tool_call、其结果
+        已经追加在这条 assistant 消息之后——这时挂起的不是这批调用里的第一个）。这种情况下
+        `sync_session` 的"变长→整段追加尾巴"三态 diff 看不到中段原地改，必须显式
+        `replace_message` 重写那一条；`sync_session` 只负责处理它之后真正新增的尾部
+        （本步已执行完的 tool 结果消息）。截断点若正好是本步新增的（未曾存过），
+        `replace_message` 与 `sync_session` 都会碰到它，后者按最终内容整体重写，等价。
+        """
+        changed_idx = self.session.truncate_tool_calls_after(suspend_tool_call_id)
+        if changed_idx is not None:
+            msg = self.session.messages[changed_idx]
+            # 清掉这条 assistant 上可能残留的旧 tool_calls 密文——否则落库时
+            # encrypt_message_for_storage 判「密文 canonical、丢弃明文」，会把我们刚截断的明文
+            # tool_calls 丢掉、保留旧密文，导致挂起的 tool_call 落库丢失；续起时该 tool_call 不在
+            # messages 里 → apply_resume 认定无可续 → agent 卡死不继续（点允许后一直「提交中」根因）。
+            msg.pop("tool_calls_ciphertext", None)
+            await asyncio.to_thread(
+                functools.partial(
+                    self.runtime.database.replace_message,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+                    self.conversation_id, changed_idx, msg, owner_id=self.user_id, keys=self.keys,
+                )
+            )
+        await self._sync_messages_and_touch()
 
     async def _finish_run(self) -> None:
         """run 收尾（inline 16335-16554 等价，steward 由 finalize 钩子接）。"""
@@ -1560,7 +1579,7 @@ class FlopsRunner(Runner):
         self.final_conversation = final_conversation
         self.final_messages = final_messages
 
-    def _persist_cancel_snapshot(self) -> None:
+    async def _persist_cancel_snapshot(self) -> None:
         """chat_v2 worker task.cancel() 收尾（内联 _persist_llm_stream_cancelled_snapshot
         与 _persist_tool_execution_cancelled_from_slot 的 kernel 版）：按取消时所处阶段
         （dispatch 中 / LLM 流中带 tool 分片 / 纯文本）落打断快照。
@@ -1601,7 +1620,7 @@ class FlopsRunner(Runner):
                        "content": json.dumps(_payload, ensure_ascii=False)}
                 self.chat_messages.append(_tm)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self._persist_after_interrupt()
+            await self._persist_after_interrupt()
             return
         _atc = _acc.tool_calls() if _acc is not None else []
         _tcd_snap: List[Dict[str, Any]] = []
@@ -1642,25 +1661,22 @@ class FlopsRunner(Runner):
                                               ensure_ascii=False)}
                 self.chat_messages.append(_tm2)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self._persist_after_interrupt()
+            await self._persist_after_interrupt()
         else:
             _body = ((assistant_message + "\n\n" + CHAT_INTERRUPT_MARK)
                      if assistant_message else CHAT_INTERRUPT_MARK)
             _m_cancel = self._assistant_with_reasoning(_body, reasoning_message_content)
             self.chat_messages.append(_m_cancel)
-            self._persist_after_interrupt()
+            await self._persist_after_interrupt()
 
     # ── 落库与收束点 drain（原 RunLifecycleHooks 的四个方法，收进 runner）────────────
 
-    def _persist_after_interrupt(self) -> None:
-        """打断 / 出错 / 工具结果后把 meta + messages 落库。先 merge_meta 对齐根 key 上手术式直写的字段
-        （active_chat_v2_run_id 等），避免全量 SET 把它们擦掉。"""
+    async def _persist_after_interrupt(self) -> None:
+        """打断 / 出错 / 工具结果后把 meta + messages 落库。调用点此刻对 chat_messages
+        的改动都限定在尾部追加（打断标记 / synthetic tool cancel 消息），走框架细粒度
+        `_sync_messages_and_touch` 即可——不再需要 merge_meta 给旧胖 save 的全量覆盖挡刀。"""
         try:
-            meta = self.session.meta
-            _conversation_store.merge_meta(meta, self.user_id, self.conversation_id)
-            meta["messages"] = self.chat_messages
-            meta["updated_at"] = datetime.now().isoformat()
-            _conversation_store.save(self.user_id, self.conversation_id, meta)
+            await self._sync_messages_and_touch()
         except Exception as e:
             logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 中断后保存对话失败: {e}")
 
@@ -1784,7 +1800,7 @@ class FlopsRunner(Runner):
         _exec_ctx = _sens_dec.build_delete_review_context(tool_name, result)
 
         self.current_tool_result = result
-        stage_safety_review(
+        await stage_safety_review(
             self, i, tcd, tool_name, parsed, command_text, cwd_text,
             _matched,
             str(result.get("decision") or "need_confirm_after_warning").strip(),
@@ -2878,7 +2894,7 @@ class FlopsRunner(Runner):
                     'count': len(_hidden),
                     'target_ids': _hidden,
                 }, ensure_ascii=False))
-                stage_authorization_suspend(self, index, _tcd, marker)
+                await stage_authorization_suspend(self, index, _tcd, marker)
                 return Interaction.suspend(marker)
         # 档 B 对话访问授权（未授权）：**真挂起**（与上同构）。request_conversation_access 与
         # subagent_get_session(flops 读任意对话) 共用这条路径（S-align 期一收敛）——两者返回
@@ -2924,7 +2940,7 @@ class FlopsRunner(Runner):
                     'target_conversation_id': _target,
                     'reason': str(result.get("reason") or ""),
                 }, ensure_ascii=False))
-                stage_authorization_suspend(self, index, _tcd, marker)
+                await stage_authorization_suspend(self, index, _tcd, marker)
                 return Interaction.suspend(marker)
         return Interaction.proceed()
 
@@ -3041,11 +3057,11 @@ class FlopsRunner(Runner):
         _acc = self.stream_acc
         _acc_has_output = _acc is not None and (_acc.text or _acc.reasoning or _acc.tool_calls())
         if self._in_dispatch or _acc_has_output:
-            self._persist_cancel_snapshot()
+            await self._persist_cancel_snapshot()
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
         self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-        self._persist_after_interrupt()
+        await self._persist_after_interrupt()
 
     @staticmethod
     def _tool_calls_to_dict(tool_calls: List[Any]) -> List[Dict[str, Any]]:
@@ -3135,12 +3151,8 @@ class FlopsRunner(Runner):
             for _umsg in arrived:
                 self.chat_messages.append(_umsg)
             try:
-                # run 内落库：先 merge_meta 对齐根 key 手术式直写字段（active_chat_v2_run_id
-                # 等），避免全量 SET 擦掉 —— 与 on_step_end 的落库同款纪律。
-                _conversation_store.merge_meta(self.session.meta, self.user_id, self.conversation_id)
-                self.session.meta["messages"] = self.chat_messages
-                self.session.meta["updated_at"] = datetime.now().isoformat()
-                _conversation_store.save(self.user_id, self.conversation_id, self.session.meta)
+                # run 内落库：框架细粒度 persist，纯尾部追加，同 on_step_end 落库同款原语。
+                await self._sync_messages_and_touch()
             except Exception as _e:
                 logger.warning(f"[{self.request_id}] consume user_injection save failed: {_e}")
             logger.info(
