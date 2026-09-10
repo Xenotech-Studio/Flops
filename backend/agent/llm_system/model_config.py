@@ -78,6 +78,7 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     # --- DeepSeek 官方 API（需配置 DEEPSEEK_API_KEY；模型 id 以官网 GET /v1/models 或文档为准）---
     "DeepSeek V4 Pro 直连": "deepseek/deepseek-v4-pro",
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
+    "DeepSeek V4 Flash Vision 直连": "deepseek/deepseek-v4-flash-vision-exp",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
     # --- 智谱 GLM 直连 BigModel（BYOK：用户自配 open.bigmodel.cn API Key，也可配 ZHIPU_API_KEY 做后台兜底）---
@@ -247,6 +248,7 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
     # DeepSeek 官方（$/M，取文档 cache miss 与输出价作粗算参考；V4 含缓存阶价，以账单为准）
     "deepseek/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
+    "deepseek/deepseek-v4-flash-vision-exp": {"input": 0.22, "output": 0.66},
     "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
     "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
     "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
@@ -371,6 +373,7 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     # --- DeepSeek 官方直连（docs：V4=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
     "deepseek/deepseek-v4-flash": 1_000_000,
+    "deepseek/deepseek-v4-flash-vision-exp": 1_000_000,
     "deepseek/deepseek-chat": 131_072,
     "deepseek/deepseek-reasoner": 131_072,
     # --- DashScope 直连（model_info.max_input_tokens，权威）---
@@ -520,6 +523,7 @@ DEFAULT_MODEL_ALLOWLIST_IDS: List[str] = [
     "openrouter/google/gemma-3-27b-it:free",
     "deepseek/deepseek-v4-pro",
     "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-v4-flash-vision-exp",
     "deepseek/deepseek-chat",
     "deepseek/deepseek-reasoner",
 ]

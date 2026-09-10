@@ -278,6 +278,15 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
             f"openai/{rest}",
             {"api_key": _flops_resource_llm_api_key(), "api_base": _flops_resource_llm_api_base()},
         )
+    if mid == "deepseek/deepseek-v4-flash-vision-exp":
+        # litellm 原生 deepseek provider 写死剥离 content list（DeepSeek transformation:
+        # "DeepSeek does not support content in list format"），任何图片都会在 _transform_messages
+        # 被转字符串丢弃 → 模型永远答「没看到图」。该模型是视觉模型，必须走 openai/ provider +
+        # 显式 api_base 才能保留 image_url content（与 boundless/kimi/zhipu 同款接法）。
+        return (
+            "openai/deepseek-v4-flash-vision-exp",
+            {"api_key": api_key, "api_base": "https://api.deepseek.com"},
+        )
     return (mid, {"api_key": api_key})
 
 

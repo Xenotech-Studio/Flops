@@ -20,12 +20,15 @@ from agent.llm_system.image_prep import image_url_to_base64_data_uri
 #   远程 URL 直接 "invalid image input"（ollama/ollama#6753）。
 # 门控恒以 market_id_of 剥 owner 后判定：运行时传进来的多是 owner 命名空间全 id
 # （flops_official:flops/qwen2.5-vl、steven:kimicode/k3），裸 startswith 会漏判。
+# 前缀级"只吃 base64 视觉"的供应商：前缀下所有视觉模型均只接受 data URI（拒绝远程 HTTPS 直链）。
 _BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/")
+# 精确 market_id 级例外：仅该具体模型只吃 base64（同供应商其它模型可能纯文本/接受 URL）。
+_BASE64_ONLY_IMAGE_MARKET_IDS = ("deepseek/deepseek-v4-flash-vision-exp",)
 
 
 def _model_requires_base64_image(model_id: Any) -> bool:
     market = market_id_of((model_id or "").strip())
-    return market.startswith(_BASE64_ONLY_IMAGE_MARKET_PREFIXES)
+    return market.startswith(_BASE64_ONLY_IMAGE_MARKET_PREFIXES) or market in _BASE64_ONLY_IMAGE_MARKET_IDS
 
 _NONVISION_IMAGE_PLACEHOLDER_TEXT = (
     "[图片已隐藏 — 当前模型不支持视觉。可用 read_image(url=\"<该图直链>\", question=...) "
@@ -347,7 +350,7 @@ def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: An
     的硬 raise。转换产生的连续 user 消息 Ollama/Qwen 模板照收（实测 200）。
 
     注：本函数排在 build_llm_messages_with_read_pages_display_stripped 之后，只作用于**发往
-    模型的 wire 副本**（canonical 的 chat_messages / llm_messages 不经此处），故 isMeta 在这里
+    模型的 wire 副本**（canonical 存储消息不经此处），故 isMeta 在这里
     是「随手带上的正确形态」而非 UI 开关——真落到 UI 的那条 isMeta 由注入侧自己带。wire 上多带
     一个非 OpenAI 键是安全的：消息此刻是纯 dict，网关 `_sanitize_body_for_ollama_proxy` 只剥
     body 顶层字段、消息键原样转发，Ollama 兼容层对未知消息字段直接忽略。
