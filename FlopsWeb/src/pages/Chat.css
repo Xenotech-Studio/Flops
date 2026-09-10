@@ -4296,7 +4296,8 @@ html[data-theme="dark"] .slash-skill-menu {
    actions 一起收进同一个药丸内，药丸延伸到列宽、按钮回到药丸内部右侧。仅 .task-event-row（灰卡）命中；
    trigger 黑底气泡走 .task-event-trigger-bubble（无 .task-event-row 祖先），不受影响。值与 .task-event-head 对齐，明暗自适应。 */
 .task-event-row > .task-event-headrow {
-  padding: 7px 12px;
+  /* 纵向 5px 与普通单行工具卡（.tool-card padding:5px 10px）对齐——原 7px 让完成卡比工具卡高约 4px。 */
+  padding: 5px 12px;
   border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 70%, transparent);
   border-radius: 8px;
   background: color-mix(in srgb, var(--color-text, #171717) 5%, var(--color-bg, #ffffff));
