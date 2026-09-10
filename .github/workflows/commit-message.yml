@@ -13,17 +13,43 @@ jobs:
           fetch-depth: 0
 
       - name: 校验本次 push/PR 里的提交消息（与本地 commit-msg 钩子同一套规则）
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_COMMITS: ${{ toJSON(github.event.commits) }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            commits=$(git rev-list "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")
-          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            commits=$(git rev-list "${{ github.event.before }}..${{ github.sha }}")
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            commits=$(git rev-list "${PR_BASE}..${PR_HEAD}")
           else
-            # 新分支首推：范围取其他远端分支都够不到的提交（全新仓库即全部），
-            # 避免把收紧规则之前的历史提交整个翻出来重查。
-            not=$(git rev-parse --glob='refs/remotes/origin/*' | grep -vx "$(git rev-parse '${{ github.sha }}')" | sed 's/^/^/' || true)
-            commits=$(git rev-list "${{ github.sha }}" $not)
+            # 优先用本次 push 的事件载荷列表：它精确等于「这次推进去的提交」，
+            # 不依赖 before..sha 区间。本仓历史上多次 rebase + force-push，
+            # GitHub 记录的 before 会因此落在异常靠前的位置，若仍用 before..sha
+            # 取范围，会把早已合入主线、规则收紧之前的历史提交整个翻出来重查
+            # （本函数曾因此假红：range 被撑大到 115 个提交）。载荷路径不受
+            # force-push 影响，不要改回 before..sha。
+            commits=$(printf '%s' "$PUSH_COMMITS" | jq -r '.[]?.id // empty' 2>/dev/null || true)
+            if [ -z "$commits" ]; then
+              # 载荷为空：分支/标签删除，或 before/sha 全零，此时没有新提交要校验
+              if [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || [ "$HEAD_SHA" = "0000000000000000000000000000000000000000" ]; then
+                echo "本次 push 无新增提交，跳过校验"
+                exit 0
+              fi
+              # 兜底：载荷缺省（如极老的 webhook 兼容路径）时有限回溯，
+              # 不至于把整段历史翻出来重查。BEFORE_SHA 本身也可能因
+              # force-push/rebase 变成悬空提交、clone 里拿不到对象——
+              # 这种「区间解析不出来」要和「区间有效但确实无提交」区分开，
+              # 否则 || true 会把两者一起静默吞掉
+              if ! git rev-parse -q --verify "${BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+                echo "::warning::起点提交 $BEFORE_SHA 不可解析（force-push/rebase 后的悬空提交），按无提交处理"
+                commits=""
+              else
+                commits=$(git rev-list --max-count=30 "${BEFORE_SHA}..${HEAD_SHA}" || true)
+              fi
+            fi
           fi
 
           bad=0

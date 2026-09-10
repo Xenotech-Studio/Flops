@@ -1136,7 +1136,17 @@ function AdminReleaseStatusCell({
   const showReasonCard = () => {
     if (!hasCloseReason) return;
     const rect = statusTextRef.current?.getBoundingClientRect();
-    if (rect) setReasonCardPos({ top: rect.bottom + 4, left: rect.left });
+    if (!rect) return;
+    // 向下展开、右边缘对齐触发元素右边缘（用 right 定位，卡片向左延伸），避免顶到页面右侧/侧边栏。
+    // 触发元素太靠左时，左侧可用宽度可能不够放下默认宽度的卡片：收窄卡片（钳到 160px 下限）
+    // 而不是改变对齐方向，保证「右对齐向左延伸」始终成立。
+    const viewportGutter = 8;
+    const cardMaxWidth = 320; // 与 Admin.css .admin-close-reason-card 的 max-width 保持一致
+    const cardMinWidth = 160;
+    const right = window.innerWidth - rect.right;
+    const availableWidth = rect.right - viewportGutter;
+    const maxWidth = Math.max(cardMinWidth, Math.min(cardMaxWidth, availableWidth));
+    setReasonCardPos({ top: rect.bottom + 4, right, maxWidth });
   };
   const hideReasonCard = () => setReasonCardPos(null);
   return (
@@ -1152,7 +1162,7 @@ function AdminReleaseStatusCell({
       {hasCloseReason && reasonCardPos && (
         <div
           className="admin-close-reason-card"
-          style={{ top: reasonCardPos.top, left: reasonCardPos.left }}
+          style={{ top: reasonCardPos.top, right: reasonCardPos.right, maxWidth: reasonCardPos.maxWidth }}
           onMouseEnter={showReasonCard}
           onMouseLeave={hideReasonCard}
         >

@@ -16,6 +16,7 @@ jobs:
       - name: 检查变动子模块 gitlink 在子仓远端可达（递归嵌套）
         env:
           ORG_READ_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+          PUSH_COMMITS: ${{ toJSON(github.event.commits) }}
         run: |
           set -uo pipefail
           MAX_REQ=60          # 总 API 请求预算，防止深树打爆 rate limit
@@ -121,14 +122,55 @@ jobs:
             rm -f "$tmp"
           }
 
-          # 变动集：push = before..after；PR = base..head
+          # 变动集：push 优先用本次 push 载荷反推精确基线；PR = base..head
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
           else
             BEFORE="${{ github.event.before }}"
             AFTER="${{ github.sha }}"
-            # 新分支首推（before 为全零）→ 全量
-            if [[ "$BEFORE" =~ ^0+$ ]]; then RANGE=""; else RANGE="${BEFORE}..${AFTER}"; fi
+            # 优先从本次 push 载荷（PUSH_COMMITS）反推「本次批次最早那个提交」的父，
+            # 用它做 diff 基线：force-push/rebase 后 before 可能落在异常靠前的历史
+            # 位置，撑大 RANGE，导致多验一堆早已验证过的子模块指针（浪费 API 配额，
+            # 极端情况触发限流或假红）；载荷路径不受 force-push 影响，不要改回纯
+            # before..after。载荷缺省、含无父提交（仓库首个提交）、或找不到唯一
+            # 基线（多根，罕见）时回退原逻辑。
+            RANGE=""
+            USE_FALLBACK=1
+            IDS=$(printf '%s' "$PUSH_COMMITS" | jq -r '.[]?.id // empty' 2>/dev/null || true)
+            if [ -n "$IDS" ]; then
+              FALLBACK_NEEDED=0; ROOT_COUNT=0; ROOT_PARENT=""
+              for id in $IDS; do
+                if ! git rev-parse -q --verify "${id}^" >/dev/null 2>&1; then
+                  FALLBACK_NEEDED=1; break
+                fi
+                parent=$(git rev-parse "${id}^")
+                if ! printf '%s\n' "$IDS" | grep -qxF "$parent"; then
+                  ROOT_COUNT=$((ROOT_COUNT+1)); ROOT_PARENT="$parent"
+                fi
+              done
+              if [ "$FALLBACK_NEEDED" -eq 0 ] && [ "$ROOT_COUNT" -eq 1 ]; then
+                RANGE="${ROOT_PARENT}..${AFTER}"
+                USE_FALLBACK=0
+              fi
+            fi
+            if [ "$USE_FALLBACK" -eq 1 ]; then
+              # 新分支首推（before 为全零）→ 全量；否则回退到 before..after
+              if [[ "$BEFORE" =~ ^0+$ ]]; then RANGE=""; else RANGE="${BEFORE}..${AFTER}"; fi
+            fi
+          fi
+          # RANGE 两端在校验前必须先确认对象存在：tag 被 force-move、
+          # rebase 重写等场景会让 before（或反推出的基线）落在一个已经
+          # 不再被任何 ref 引用的悬空提交上，clone 里根本拿不到该对象，
+          # 之后 git diff/ls-tree 遇 bad object 直接 128 炸穿 set -e。
+          # 两端只要有一个解析不出来就降级为全量扫描，不能硬挂。
+          if [ -n "$RANGE" ]; then
+            range_before="${RANGE%%..*}"
+            range_after="${RANGE##*..}"
+            if ! git rev-parse -q --verify "${range_before}^{commit}" >/dev/null 2>&1 \
+               || ! git rev-parse -q --verify "${range_after}^{commit}" >/dev/null 2>&1; then
+              echo "::warning::区间端点不可解析（force-push/rebase 后的悬空提交），降级为全量扫描"
+              RANGE=""
+            fi
           fi
           echo "范围: ${RANGE:-<全量>}"
           if [ -n "$RANGE" ]; then
