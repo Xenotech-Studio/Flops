@@ -501,7 +501,7 @@ def build_llm_messages_with_read_pages_display_stripped(messages: Any) -> List[A
             except Exception:
                 out.append(_strip_to_llm_wire_message(m))
             continue
-        if tool_name in ("local_exec_command", "local_cursor_agent", "local_claude_agent", "subagent_start", "subagent_continue"):
+        if tool_name in ("local_exec_command", "local_cursor_agent", "local_claude_agent", "local_codex_agent", "subagent_start", "subagent_continue"):
             try:
                 parsed = json.loads(raw_content)
                 if isinstance(parsed, dict):

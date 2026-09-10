@@ -14589,10 +14589,10 @@ async def get_executor_subagent_view(
     request: Dict[str, Any],
     user_id: str = Depends(get_current_user_id),
 ):
-    """查看 claude/cursor 型 CLI subagent 会话内容：把 subagent_get_session 转发到执行端，返回其
+    """查看 claude/cursor/codex 型 CLI subagent 会话内容：把 subagent_get_session 转发到执行端，返回其
     agent_blocks（与主对话流里子 agent 卡同构，可直接喂 CursorAgentCard）。
 
-    claude/cursor 会话存在**执行端本地**(~/.claude/projects/.../<session_id>.jsonl)、非服务端 flops
+    claude/cursor/codex 会话存在**执行端本地**(~/.claude/projects/.../<session_id>.jsonl)、非服务端 flops
     对话，故走执行端 get_session（不经 subagent_view，无加密/parent wire 需求）。也让**后台**(track=
     notify/none)跑完的 CLI subagent 事后可查看：执行端按需读 transcript 重建完整 agent_blocks。
     """
@@ -14600,8 +14600,8 @@ async def get_executor_subagent_view(
     agent_type = str(request.get("agent_type") or "").strip().lower()
     if not session_id:
         raise HTTPException(status_code=400, detail="session_id 必填")
-    if agent_type not in ("claude", "cursor"):
-        raise HTTPException(status_code=400, detail="agent_type 须为 claude 或 cursor")
+    if agent_type not in ("claude", "cursor", "codex"):
+        raise HTTPException(status_code=400, detail="agent_type 须为 claude/cursor/codex")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
     # device_id：优先 body；否则从 subagent 会话注册表取该会话所在执行端。

@@ -73,7 +73,7 @@ export default function SubagentViewModal({
   const bodyRef = useRef(null);
   const pendingAnchorRef = useRef(null);
 
-  const isExecutor = agentType === 'claude' || agentType === 'cursor';
+  const isExecutor = agentType === 'claude' || agentType === 'cursor' || agentType === 'codex';
 
   // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
   const fetchFlopsRound = useCallback(
@@ -255,7 +255,8 @@ export default function SubagentViewModal({
 
   if (!open) return null;
 
-  const agentLabel = agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : 'Flops';
+  const agentLabel =
+    agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : agentType === 'codex' ? 'Codex' : 'Flops';
   const running = isExecutor ? Boolean(data && data.running) : Boolean(data && data.is_running);
   const sidShort = String(targetSessionId || '').slice(0, 8);
   const subtitleParts = [];

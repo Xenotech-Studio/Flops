@@ -64,6 +64,7 @@ const SUBAGENT_KIND_LABEL = {
   flops: 'Flops 对话',
   claude: 'Claude Code',
   cursor: 'Cursor',
+  codex: 'Codex CLI',
 };
 
 function TaskEventField({ label, value, mono }) {

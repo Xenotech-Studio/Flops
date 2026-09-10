@@ -844,6 +844,7 @@ _LLM_RUNTIME_GLOSSARY: Dict[str, str] = {
     "session_default_device_id": "当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。",
     "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
     "executor.claude.agent": "执行端已安装 Claude Code CLI（claude 在 PATH），可通过 local_claude_agent 工具在该端运行 Claude Code Agent 完成代码级任务。本系统「支持 Claude Code」即指有在线执行端具备此能力。",
+    "executor.codex.agent": "执行端已安装 Codex CLI（codex 在 PATH），可通过 subagent_start(agent_type=codex) 在该端运行 Codex Agent 完成代码级任务。本系统「支持 Codex」即指有在线执行端具备此能力。",
 }
 
 _LLM_EXECUTOR_SELECTION_POLICY: Dict[str, Any] = {

@@ -38,6 +38,15 @@ SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
         "executor_get_tool": "local_cursor_agent_get_session",
         "tracks": ("sync", "notify", "none"),
     },
+    "codex": {
+        "label": "Codex CLI",
+        "requires_executor": True,
+        "capability": "executor.codex.agent",
+        "executor_run_tool": "local_codex_agent",
+        "executor_list_tool": "local_codex_agent_list_sessions",
+        "executor_get_tool": "local_codex_agent_get_session",
+        "tracks": ("sync", "notify", "none"),
+    },
     "flops": {
         # 云端对话型 sub agent：一个新的 Flops conversation 作为可编排子 agent。
         # 不经执行端（server_side），在服务器进程内 self-call chat_stream 驱动。

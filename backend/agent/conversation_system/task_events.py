@@ -236,7 +236,7 @@ def _format_conversation_access_result_as_meta_user_content(event: Dict[str, Any
 
 
 def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
-    """subagent 一轮完成（track=notify）→ isMeta 正文（S7）。flops（云端对话）与 CLI（claude/cursor）通用。
+    """subagent 一轮完成（track=notify）→ isMeta 正文（S7）。flops（云端对话）与 CLI（claude/cursor/codex）通用。
 
     spawner 的 agent 看到后可决定：接续处理、把结果转述给用户、或再派下一步。
     要看子 agent 完整过程/结果用 subagent_get_session(agent_type=同类型, session_id=该 id)。"""
@@ -247,7 +247,7 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     observed_at = (event.get("observed_at") or "").strip()
     status = str(event.get("status") or "").strip()
     exit_code = event.get("exit_code")
-    _kind_label = {"flops": "Flops 对话", "claude": "Claude Code", "cursor": "Cursor"}.get(kind, kind)
+    _kind_label = {"flops": "Flops 对话", "claude": "Claude Code", "cursor": "Cursor", "codex": "Codex CLI"}.get(kind, kind)
 
     lines: List[str] = [f"【子 agent 完成 · {_kind_label}】"]
     if title:

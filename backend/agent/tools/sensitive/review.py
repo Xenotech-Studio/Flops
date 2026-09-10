@@ -79,7 +79,7 @@ _SAFETY_REVIEW_TOOL_PROJECTION_SKIPPED = frozenset({
     "suggest_conversation_title", "local_list_files",
     "local_detect_run_summary", "local_file_to_attachment_url",
     "local_progress_test", "local_typer_test",
-    "local_cursor_agent_list_sessions", "local_claude_agent_list_sessions", "subagent_find_sessions", "subagent_get_session",
+    "local_cursor_agent_list_sessions", "local_claude_agent_list_sessions", "local_codex_agent_list_sessions", "subagent_find_sessions", "subagent_get_session",
     # 注：local_read_file / fetch_url_rendered / fetch_url（及旧名 read_page_raw /
     # read_page_subagent）故意保留——
     # 用户在消息里 "按 X 文档执行" 时，审核员需要能在 transcript 里看到 agent 真的读了 X，
@@ -139,6 +139,8 @@ def _safety_review_tool_projection(name: Any, raw_args: Any) -> Optional[Dict[st
         return {"op": "cursor_agent", "prompt": _short(args.get("prompt") or args.get("instruction"), 200)}
     if name == "local_claude_agent":
         return {"op": "claude_agent", "prompt": _short(args.get("prompt") or args.get("instruction"), 200)}
+    if name == "local_codex_agent":
+        return {"op": "codex_agent", "prompt": _short(args.get("prompt") or args.get("instruction"), 200)}
     if name in ("subagent_start", "subagent_continue"):
         return {
             "op": f"subagent_{str(args.get('agent_type') or '').strip().lower() or 'unknown'}",
