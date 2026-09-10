@@ -104,6 +104,8 @@ def get_latest_published_record(
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+        if data.get("closed") is True:
+            continue
         if not data.get("published"):
             continue
         vt = _version_tuple(ver)
@@ -119,6 +121,9 @@ def get_latest_beta_record(
 
     若没有 published 记录，则任何 unpublished 中版本号最大者即为 beta；
     若所有 unpublished 的版本号都 <= max(published)，则返回 None（不存在 beta）。
+
+    closed 记录永远不参与 beta 候选（也不计入 latest_pub_vt）——防止一个被撤回作废的版本，
+    在版本号更大的正常记录被清理后，重新"浮上来"被当成 beta 分发出去。
     """
     if not redis_client:
         return None
@@ -135,6 +140,8 @@ def get_latest_beta_record(
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+        if data.get("closed") is True:
+            continue
         vt = _version_tuple(ver)
         if data.get("published"):
             if latest_pub_vt is None or vt > latest_pub_vt:
@@ -167,6 +174,11 @@ def get_download_url_for_filename(
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         if (data.get("filename") or "").strip() == fn:
+            if data.get("closed") is True:
+                raise HTTPException(
+                    status_code=410,
+                    detail=f"CLI release {version} ({variant}) has been closed and is no longer available for download.",
+                )
             return data.get("cos_url")
     return None
 
@@ -185,6 +197,7 @@ def list_cli_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str,
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = data.get("published") is True
+        data["closed"] = data.get("closed") is True
         data["version"] = version
         data["variant"] = variant
         out.append(_decorate_cli_release_row(redis_client, data))
@@ -442,6 +455,14 @@ async def upload_cli_release(
             existing = cast(Dict[str, Any], json.loads(redis_client.get(ck)))
         except Exception:
             existing = {}
+    if existing and existing.get("closed") is True:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"CLI release {ver} ({vrt}) is closed and cannot be overwritten. "
+                "Reopen it in the admin UI first, or upload under a new version number."
+            ),
+        )
     if existing and existing.get("published") is True:
         raise HTTPException(
             status_code=409,
@@ -523,6 +544,8 @@ def register_cli_release_routes(
             if not redis_client.exists(key):
                 continue
             data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+            if data.get("closed") is True:
+                continue
             if not data.get("published"):
                 continue
             published_rows.append(
@@ -610,6 +633,11 @@ def register_cli_release_routes(
             if not redis_client.exists(key):
                 raise HTTPException(status_code=404, detail="CLI release not found")
             data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+            if data.get("closed") is True:
+                raise HTTPException(
+                    status_code=410,
+                    detail=f"CLI release {v_raw} ({vrt}) has been closed and is no longer available for install.",
+                )
             if vrt == "windows-x64":
                 body = _install_powershell_pinned(
                     base,
@@ -742,6 +770,8 @@ def register_cli_release_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
+        """body: {"variant": "...", "published"?: bool, "closed"?: bool}。published/closed 缺省的字段维持原值。
+        不允许结果状态同时 published=true 且 closed=true（作废版本必须先解除作废才能发布）。"""
         require_admin(redis_client, user_id)
         try:
             body_raw = await request.json()
@@ -751,13 +781,36 @@ def register_cli_release_routes(
         vrt = _normalize_variant(body.get("variant"))
         if not vrt:
             raise HTTPException(status_code=400, detail="body.variant required")
+        if "published" not in body and "closed" not in body:
+            raise HTTPException(status_code=400, detail="body must include at least one of: published, closed")
         key = _cli_key(version, vrt)
         if not redis_client.exists(key):
             raise HTTPException(status_code=404, detail="Release not found")
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        data["published"] = body.get("published") is True
+        has_published = "published" in body
+        has_closed = "closed" in body
+        new_published = bool(body.get("published")) if has_published else (data.get("published") is True)
+        new_closed = bool(body.get("closed")) if has_closed else (data.get("closed") is True)
+        if new_published and new_closed:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot set published=true and closed=true at the same time for CLI release "
+                    f'{version} ({vrt}). Un-close it first, or include "closed": false in this request.'
+                ),
+            )
+        if has_published:
+            data["published"] = new_published
+        if has_closed:
+            data["closed"] = new_closed
         redis_client.set(key, json.dumps(data))
-        return {"message": "Updated", "version": version, "variant": vrt, "published": data["published"]}
+        return {
+            "message": "Updated",
+            "version": version,
+            "variant": vrt,
+            "published": data.get("published") is True,
+            "closed": data.get("closed") is True,
+        }
 
     @app.delete("/api/admin/cli-releases/{version}")
     async def delete_cli_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用

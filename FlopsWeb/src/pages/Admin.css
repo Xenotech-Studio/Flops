@@ -81,6 +81,15 @@
   color: #737373;
 }
 
+.admin-desktop-platform-cell.is-closed {
+  opacity: 0.55;
+}
+
+.admin-desktop-platform-cell.is-closed .admin-desktop-platform-status-text {
+  color: #9a9a9a;
+  text-decoration: line-through;
+}
+
 .admin-desktop-actions {
   display: inline-flex;
   align-items: center;

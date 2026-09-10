@@ -8,6 +8,8 @@ import {
   FileText,
   Copy,
   ChevronDown,
+  Ban,
+  RotateCcw,
 } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
@@ -1103,6 +1105,61 @@ function AdminLlmHistorySplitDownload({ onDownload, disabled, variant = 'toolbar
   );
 }
 
+/**
+ * 发布状态 + 操作单元格：已发布 / 已上传 / 已作废 三态，供桌面端、Resource Node 桌面、
+ * Android、CLI 四个发布列表共用，保证四处一致。
+ * - closed=true 时「发布」按钮禁用并说明原因；「作废」按钮切换为「恢复」。
+ * - 作废是较重操作，点击后二次确认；作废动作同时把 published 置 false（避免「已发布又作废」的中间态）。
+ */
+function AdminReleaseStatusCell({ label, published, closed, cosUrl, downloadTitle = '下载', onSetPublished, onSetClosed, onDelete }) {
+  const statusClass = closed ? 'is-closed' : published ? 'is-published' : 'is-uploaded';
+  const statusText = closed ? '已作废' : published ? '已发布' : '已上传';
+  const handleToggleClosed = () => {
+    if (!closed) {
+      if (!window.confirm(`确定要将「${label}」标记为作废吗？\n作废后将不可发布、不可分发、不可安装，需先恢复才能再次操作。`)) return;
+    }
+    onSetClosed(!closed);
+  };
+  return (
+    <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${statusClass}`}>
+      <span className="admin-desktop-platform-status-text">{statusText}</span>
+      <span className="admin-desktop-actions">
+        {cosUrl && (
+          <a href={cosUrl} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title={downloadTitle}>
+            <Download size={16} />
+          </a>
+        )}
+        {published ? (
+          <button type="button" className="admin-desktop-icon-btn" onClick={() => onSetPublished(false)} title="取消发布">
+            <X size={16} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="admin-desktop-icon-btn"
+            onClick={() => onSetPublished(true)}
+            disabled={closed}
+            title={closed ? '已作废版本不可发布，请先恢复' : '发布'}
+          >
+            <Check size={16} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="admin-desktop-icon-btn"
+          onClick={handleToggleClosed}
+          title={closed ? '恢复（取消作废）' : '作废（标记为不可发布 / 不可分发）'}
+        >
+          {closed ? <RotateCcw size={16} /> : <Ban size={16} />}
+        </button>
+        <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={onDelete} title="删除">
+          <Trash2 size={16} />
+        </button>
+      </span>
+    </div>
+  );
+}
+
 function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -1423,6 +1480,25 @@ function Admin() {
     }
   }, [getAuthHeaders, loadDesktopReleases]);
 
+  // 设置桌面端版本作废状态（按平台）；作废时一并取消发布，避免出现「已发布又作废」的中间态
+  const setDesktopReleaseClosed = useCallback(async (version, platform, closed) => {
+    try {
+      const body = closed ? { closed: true, published: false, platform } : { closed: false, platform };
+      const res = await fetch(`${API_BASE}/admin/desktop-releases/${encodeURIComponent(version)}`, {
+        method: 'PATCH',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) await loadDesktopReleases();
+      else console.error('设置作废状态失败:', res.status, await res.text());
+    } catch (e) {
+      console.error('设置作废状态失败:', e);
+    }
+  }, [getAuthHeaders, loadDesktopReleases]);
+
   // 删除桌面端某版本某平台记录
   const deleteDesktopRelease = useCallback(async (version, platform) => {
     try {
@@ -1460,6 +1536,25 @@ function Admin() {
       if (res.ok) await loadAndroidReleases();
     } catch (e) {
       console.error('设置 Android 发布状态失败:', e);
+    }
+  }, [getAuthHeaders, loadAndroidReleases]);
+
+  // 设置 Android 版本作废状态；作废时一并取消发布，避免出现「已发布又作废」的中间态
+  const setAndroidReleaseClosed = useCallback(async (version, closed) => {
+    try {
+      const body = closed ? { closed: true, published: false } : { closed: false };
+      const res = await fetch(`${API_BASE}/admin/android-releases/${encodeURIComponent(version)}`, {
+        method: 'PATCH',
+        headers: {
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) await loadAndroidReleases();
+      else console.error('设置 Android 作废状态失败:', res.status, await res.text());
+    } catch (e) {
+      console.error('设置 Android 作废状态失败:', e);
     }
   }, [getAuthHeaders, loadAndroidReleases]);
 
@@ -1539,6 +1634,28 @@ function Admin() {
     [getAuthHeaders, loadCliReleases],
   );
 
+  // 设置 CLI 版本作废状态；作废时一并取消发布，避免出现「已发布又作废」的中间态
+  const setCliReleaseClosed = useCallback(
+    async (version, variant, closed) => {
+      try {
+        const body = closed ? { closed: true, published: false, variant } : { closed: false, variant };
+        const res = await fetch(`${API_BASE}/admin/cli-releases/${encodeURIComponent(version)}`, {
+          method: 'PATCH',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) await loadCliReleases();
+        else console.error('设置 CLI 作废状态失败:', res.status, await res.text());
+      } catch (e) {
+        console.error('设置 CLI 作废状态失败:', e);
+      }
+    },
+    [getAuthHeaders, loadCliReleases],
+  );
+
   const deleteCliRelease = useCallback(
     async (version, variant) => {
       try {
@@ -1590,6 +1707,28 @@ function Admin() {
         if (res.ok) await loadRnDesktopReleases();
       } catch (e) {
         console.error('设置 Resource Node 桌面发布状态失败:', e);
+      }
+    },
+    [getAuthHeaders, loadRnDesktopReleases],
+  );
+
+  // 设置 Resource Node 桌面版本作废状态；作废时一并取消发布，避免出现「已发布又作废」的中间态
+  const setRnDesktopReleaseClosed = useCallback(
+    async (version, platform, closed) => {
+      try {
+        const body = closed ? { closed: true, published: false, platform } : { closed: false, platform };
+        const res = await fetch(`${API_BASE}/admin/resource-node-releases/${encodeURIComponent(version)}`, {
+          method: 'PATCH',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) await loadRnDesktopReleases();
+        else console.error('设置 Resource Node 桌面作废状态失败:', res.status, await res.text());
+      } catch (e) {
+        console.error('设置 Resource Node 桌面作废状态失败:', e);
       }
     },
     [getAuthHeaders, loadRnDesktopReleases],
@@ -1698,6 +1837,28 @@ function Admin() {
         if (res.ok) await loadRnCliReleases();
       } catch (e) {
         console.error('设置 Resource Node CLI 发布状态失败:', e);
+      }
+    },
+    [getAuthHeaders, loadRnCliReleases],
+  );
+
+  // 设置 Resource Node CLI 版本作废状态；作废时一并取消发布，避免出现「已发布又作废」的中间态
+  const setRnCliReleaseClosed = useCallback(
+    async (version, variant, closed) => {
+      try {
+        const body = closed ? { closed: true, published: false, variant } : { closed: false, variant };
+        const res = await fetch(`${API_BASE}/admin/resource-node-cli-releases/${encodeURIComponent(version)}`, {
+          method: 'PATCH',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) await loadRnCliReleases();
+        else console.error('设置 Resource Node CLI 作废状态失败:', res.status, await res.text());
+      } catch (e) {
+        console.error('设置 Resource Node CLI 作废状态失败:', e);
       }
     },
     [getAuthHeaders, loadRnCliReleases],
@@ -4852,56 +5013,41 @@ function Admin() {
                               {!row.win32 ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
                               ) : (
-                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
-                                  <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
-                                  <span className="admin-desktop-actions">
-                                    {row.win32.cos_url && (
-                                      <a href={row.win32.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                    )}
-                                    {row.win32.published ? (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
-                                    ) : (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.win32.version, row.win32.platform, true)} title="发布"><Check size={16} /></button>
-                                    )}
-                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })} title="删除"><Trash2 size={16} /></button>
-                                  </span>
-                                </div>
+                                <AdminReleaseStatusCell
+                                  label={`桌面 v${row.win32.version} · Windows`}
+                                  published={row.win32.published}
+                                  closed={row.win32.closed}
+                                  cosUrl={row.win32.cos_url}
+                                  onSetPublished={(v) => setDesktopReleasePublished(row.win32.version, row.win32.platform, v)}
+                                  onSetClosed={(v) => setDesktopReleaseClosed(row.win32.version, row.win32.platform, v)}
+                                  onDelete={() => setDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })}
+                                />
                               )}
                               {!row.darwinArm64 ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
                               ) : (
-                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwinArm64.published ? 'is-published' : 'is-uploaded'}`}>
-                                  <span className="admin-desktop-platform-status-text">{row.darwinArm64.published ? '已发布' : '已上传'}</span>
-                                  <span className="admin-desktop-actions">
-                                    {row.darwinArm64.cos_url && (
-                                      <a href={row.darwinArm64.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                    )}
-                                    {row.darwinArm64.published ? (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinArm64.version, row.darwinArm64.platform, false)} title="取消发布"><X size={16} /></button>
-                                    ) : (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinArm64.version, row.darwinArm64.platform, true)} title="发布"><Check size={16} /></button>
-                                    )}
-                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwinArm64.version, platform: row.darwinArm64.platform, platformLabel: 'Mac（Apple 芯片）' })} title="删除"><Trash2 size={16} /></button>
-                                  </span>
-                                </div>
+                                <AdminReleaseStatusCell
+                                  label={`桌面 v${row.darwinArm64.version} · Mac（Apple 芯片）`}
+                                  published={row.darwinArm64.published}
+                                  closed={row.darwinArm64.closed}
+                                  cosUrl={row.darwinArm64.cos_url}
+                                  onSetPublished={(v) => setDesktopReleasePublished(row.darwinArm64.version, row.darwinArm64.platform, v)}
+                                  onSetClosed={(v) => setDesktopReleaseClosed(row.darwinArm64.version, row.darwinArm64.platform, v)}
+                                  onDelete={() => setDesktopDeletePending({ version: row.darwinArm64.version, platform: row.darwinArm64.platform, platformLabel: 'Mac（Apple 芯片）' })}
+                                />
                               )}
                               {!row.darwinX64 ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
                               ) : (
-                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwinX64.published ? 'is-published' : 'is-uploaded'}`}>
-                                  <span className="admin-desktop-platform-status-text">{row.darwinX64.published ? '已发布' : '已上传'}</span>
-                                  <span className="admin-desktop-actions">
-                                    {row.darwinX64.cos_url && (
-                                      <a href={row.darwinX64.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                    )}
-                                    {row.darwinX64.published ? (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinX64.version, row.darwinX64.platform, false)} title="取消发布"><X size={16} /></button>
-                                    ) : (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setDesktopReleasePublished(row.darwinX64.version, row.darwinX64.platform, true)} title="发布"><Check size={16} /></button>
-                                    )}
-                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setDesktopDeletePending({ version: row.darwinX64.version, platform: row.darwinX64.platform, platformLabel: 'Mac（Intel）' })} title="删除"><Trash2 size={16} /></button>
-                                  </span>
-                                </div>
+                                <AdminReleaseStatusCell
+                                  label={`桌面 v${row.darwinX64.version} · Mac（Intel）`}
+                                  published={row.darwinX64.published}
+                                  closed={row.darwinX64.closed}
+                                  cosUrl={row.darwinX64.cos_url}
+                                  onSetPublished={(v) => setDesktopReleasePublished(row.darwinX64.version, row.darwinX64.platform, v)}
+                                  onSetClosed={(v) => setDesktopReleaseClosed(row.darwinX64.version, row.darwinX64.platform, v)}
+                                  onDelete={() => setDesktopDeletePending({ version: row.darwinX64.version, platform: row.darwinX64.platform, platformLabel: 'Mac（Intel）' })}
+                                />
                               )}
                               <div className="flex-table-cell admin-desktop-col-date">{row.latestAt ? formatDate(row.latestAt) : '—'}</div>
                               <div className="flex-table-cell admin-desktop-col-changelog admin-desktop-changelog-icon-cell">
@@ -4966,38 +5112,28 @@ function Admin() {
                               {!row.win32 ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
                               ) : (
-                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.win32.published ? 'is-published' : 'is-uploaded'}`}>
-                                  <span className="admin-desktop-platform-status-text">{row.win32.published ? '已发布' : '已上传'}</span>
-                                  <span className="admin-desktop-actions">
-                                    {row.win32.cos_url && (
-                                      <a href={row.win32.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                    )}
-                                    {row.win32.published ? (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.win32.version, row.win32.platform, false)} title="取消发布"><X size={16} /></button>
-                                    ) : (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.win32.version, row.win32.platform, true)} title="发布"><Check size={16} /></button>
-                                    )}
-                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setRnDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })} title="删除"><Trash2 size={16} /></button>
-                                  </span>
-                                </div>
+                                <AdminReleaseStatusCell
+                                  label={`资源节点桌面 v${row.win32.version} · Windows`}
+                                  published={row.win32.published}
+                                  closed={row.win32.closed}
+                                  cosUrl={row.win32.cos_url}
+                                  onSetPublished={(v) => setRnDesktopReleasePublished(row.win32.version, row.win32.platform, v)}
+                                  onSetClosed={(v) => setRnDesktopReleaseClosed(row.win32.version, row.win32.platform, v)}
+                                  onDelete={() => setRnDesktopDeletePending({ version: row.win32.version, platform: row.win32.platform, platformLabel: 'Windows' })}
+                                />
                               )}
                               {!row.darwin ? (
                                 <div className="flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform">—</div>
                               ) : (
-                                <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${row.darwin.published ? 'is-published' : 'is-uploaded'}`}>
-                                  <span className="admin-desktop-platform-status-text">{row.darwin.published ? '已发布' : '已上传'}</span>
-                                  <span className="admin-desktop-actions">
-                                    {row.darwin.cos_url && (
-                                      <a href={row.darwin.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载"><Download size={16} /></a>
-                                    )}
-                                    {row.darwin.published ? (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.darwin.version, row.darwin.platform, false)} title="取消发布"><X size={16} /></button>
-                                    ) : (
-                                      <button type="button" className="admin-desktop-icon-btn" onClick={() => setRnDesktopReleasePublished(row.darwin.version, row.darwin.platform, true)} title="发布"><Check size={16} /></button>
-                                    )}
-                                    <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setRnDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })} title="删除"><Trash2 size={16} /></button>
-                                  </span>
-                                </div>
+                                <AdminReleaseStatusCell
+                                  label={`资源节点桌面 v${row.darwin.version} · Mac`}
+                                  published={row.darwin.published}
+                                  closed={row.darwin.closed}
+                                  cosUrl={row.darwin.cos_url}
+                                  onSetPublished={(v) => setRnDesktopReleasePublished(row.darwin.version, row.darwin.platform, v)}
+                                  onSetClosed={(v) => setRnDesktopReleaseClosed(row.darwin.version, row.darwin.platform, v)}
+                                  onDelete={() => setRnDesktopDeletePending({ version: row.darwin.version, platform: row.darwin.platform, platformLabel: 'Mac' })}
+                                />
                               )}
                               <div className="flex-table-cell admin-desktop-col-date">{row.latestAt ? formatDate(row.latestAt) : '—'}</div>
                               <div className="flex-table-cell admin-desktop-col-changelog admin-desktop-changelog-icon-cell">
@@ -5132,55 +5268,15 @@ function Admin() {
                                   </div>
                                 )}
                               </div>
-                              <div
-                                className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${
-                                  r.published ? 'is-published' : 'is-uploaded'
-                                }`}
-                              >
-                                <span className="admin-desktop-platform-status-text">
-                                  {r.published ? '已发布' : '已上传'}
-                                </span>
-                                <span className="admin-desktop-actions">
-                                  {r.cos_url && (
-                                    <a
-                                      href={r.cos_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="admin-desktop-icon-btn"
-                                      title="下载"
-                                    >
-                                      <Download size={16} />
-                                    </a>
-                                  )}
-                                  {r.published ? (
-                                    <button
-                                      type="button"
-                                      className="admin-desktop-icon-btn"
-                                      onClick={() => setCliReleasePublished(r.version, r.variant, false)}
-                                      title="取消发布"
-                                    >
-                                      <X size={16} />
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="admin-desktop-icon-btn"
-                                      onClick={() => setCliReleasePublished(r.version, r.variant, true)}
-                                      title="发布"
-                                    >
-                                      <Check size={16} />
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    className="admin-desktop-icon-btn admin-desktop-icon-btn-danger"
-                                    onClick={() => setCliDeletePending({ version: r.version, variant: r.variant })}
-                                    title="删除"
-                                  >
-                                    <Trash2 size={16} />
-                                  </button>
-                                </span>
-                              </div>
+                              <AdminReleaseStatusCell
+                                label={`CLI v${r.version} · ${r.variant}`}
+                                published={r.published}
+                                closed={r.closed}
+                                cosUrl={r.cos_url}
+                                onSetPublished={(v) => setCliReleasePublished(r.version, r.variant, v)}
+                                onSetClosed={(v) => setCliReleaseClosed(r.version, r.variant, v)}
+                                onDelete={() => setCliDeletePending({ version: r.version, variant: r.variant })}
+                              />
                             </div>
                           );
                         })
@@ -5294,55 +5390,15 @@ function Admin() {
                                   </div>
                                 )}
                               </div>
-                              <div
-                                className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${
-                                  r.published ? 'is-published' : 'is-uploaded'
-                                }`}
-                              >
-                                <span className="admin-desktop-platform-status-text">
-                                  {r.published ? '已发布' : '已上传'}
-                                </span>
-                                <span className="admin-desktop-actions">
-                                  {r.cos_url && (
-                                    <a
-                                      href={r.cos_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="admin-desktop-icon-btn"
-                                      title="下载"
-                                    >
-                                      <Download size={16} />
-                                    </a>
-                                  )}
-                                  {r.published ? (
-                                    <button
-                                      type="button"
-                                      className="admin-desktop-icon-btn"
-                                      onClick={() => setRnCliReleasePublished(r.version, r.variant, false)}
-                                      title="取消发布"
-                                    >
-                                      <X size={16} />
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="admin-desktop-icon-btn"
-                                      onClick={() => setRnCliReleasePublished(r.version, r.variant, true)}
-                                      title="发布"
-                                    >
-                                      <Check size={16} />
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    className="admin-desktop-icon-btn admin-desktop-icon-btn-danger"
-                                    onClick={() => setRnCliDeletePending({ version: r.version, variant: r.variant })}
-                                    title="删除"
-                                  >
-                                    <Trash2 size={16} />
-                                  </button>
-                                </span>
-                              </div>
+                              <AdminReleaseStatusCell
+                                label={`Resource Node CLI v${r.version} · ${r.variant}`}
+                                published={r.published}
+                                closed={r.closed}
+                                cosUrl={r.cos_url}
+                                onSetPublished={(v) => setRnCliReleasePublished(r.version, r.variant, v)}
+                                onSetClosed={(v) => setRnCliReleaseClosed(r.version, r.variant, v)}
+                                onDelete={() => setRnCliDeletePending({ version: r.version, variant: r.variant })}
+                              />
                             </div>
                           );
                         })
@@ -5381,20 +5437,16 @@ function Admin() {
                               {r.size != null ? (r.size >= 1024 * 1024 ? (r.size / (1024 * 1024)).toFixed(1) + ' MB' : (r.size / 1024).toFixed(1) + ' KB') : '—'}
                             </div>
                             <div className="flex-table-cell admin-desktop-col-date">{r.uploaded_at || r.release_date ? formatDate(r.uploaded_at || r.release_date) : '—'}</div>
-                            <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${r.published ? 'is-published' : 'is-uploaded'}`}>
-                              <span className="admin-desktop-platform-status-text">{r.published ? '已发布' : '已上传'}</span>
-                              <span className="admin-desktop-actions">
-                                {r.cos_url && (
-                                  <a href={r.cos_url} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title="下载 APK"><Download size={16} /></a>
-                                )}
-                                {r.published ? (
-                                  <button type="button" className="admin-desktop-icon-btn" onClick={() => setAndroidReleasePublished(r.version, false)} title="取消发布"><X size={16} /></button>
-                                ) : (
-                                  <button type="button" className="admin-desktop-icon-btn" onClick={() => setAndroidReleasePublished(r.version, true)} title="发布"><Check size={16} /></button>
-                                )}
-                                <button type="button" className="admin-desktop-icon-btn admin-desktop-icon-btn-danger" onClick={() => setAndroidDeletePending({ version: r.version })} title="删除"><Trash2 size={16} /></button>
-                              </span>
-                            </div>
+                            <AdminReleaseStatusCell
+                              label={`Android v${r.version}`}
+                              published={r.published}
+                              closed={r.closed}
+                              cosUrl={r.cos_url}
+                              downloadTitle="下载 APK"
+                              onSetPublished={(v) => setAndroidReleasePublished(r.version, v)}
+                              onSetClosed={(v) => setAndroidReleaseClosed(r.version, v)}
+                              onDelete={() => setAndroidDeletePending({ version: r.version })}
+                            />
                           </div>
                         ))
                       )}

@@ -230,6 +230,8 @@ def get_latest_yml_content(redis_client: "Optional[SyncRedisLike]", platform: st
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+        if data.get("closed") is True:
+            continue
         if not data.get("published"):
             continue
         if _is_darwin_platform(platform) and not _is_darwin_release_complete(data):
@@ -276,9 +278,14 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        if (data.get("filename") or "").strip() == filename:
-            return data.get("cos_url")
-        if (data.get("filename_dmg") or "").strip() == filename:
+        if (data.get("filename") or "").strip() == filename or (data.get("filename_dmg") or "").strip() == filename:
+            if data.get("closed") is True:
+                raise HTTPException(
+                    status_code=410,
+                    detail=f"Desktop release {version} ({platform}) has been closed and is no longer available for download.",
+                )
+            if (data.get("filename") or "").strip() == filename:
+                return data.get("cos_url")
             return data.get("cos_url_dmg")
     return None
 
@@ -352,6 +359,15 @@ async def upload_release(
             existing = cast(Dict[str, Any], json.loads(redis_client.get(rkey)))
         except Exception:
             existing = {}
+    if existing and existing.get("closed") is True:
+        plat_label = PLATFORM_LABEL.get(plat, plat)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Desktop {ver} ({plat_label}) is closed and cannot be overwritten. "
+                "Reopen it in the admin UI first, or upload under a new version number."
+            ),
+        )
     if existing and existing.get("published") is True:
         plat_label = PLATFORM_LABEL.get(plat, plat)
         raise HTTPException(
@@ -449,6 +465,7 @@ def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any
         if _is_darwin_platform(platform) and not _is_darwin_release_complete(data):
             continue
         data["published"] = data.get("published") is True
+        data["closed"] = data.get("closed") is True
         data["platform_label"] = PLATFORM_LABEL.get(platform, platform)
         if _is_darwin_platform(platform) and data.get("cos_url_dmg"):
             data["cos_url"] = data["cos_url_dmg"]
@@ -458,9 +475,14 @@ def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any
 
 
 def set_release_published(
-    redis_client: "Optional[SyncRedisLike]", version: str, platform: str, published: bool
+    redis_client: "Optional[SyncRedisLike]",
+    version: str,
+    platform: str,
+    published: Optional[bool],
+    closed: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """设置某版本在某平台下的发布状态（验证标记）。同平台可多版本同时为已发布，客户端取最新版本。"""
+    """设置某版本在某平台下的发布 / 作废状态。published、closed 为 None 表示本次请求未提供该字段，维持原值。
+    同平台可多版本同时为已发布，客户端取最新版本。不允许结果状态同时 published=true 且 closed=true。"""
     ensure_desktop_darwin_migrated(redis_client)
     platform = normalize_desktop_platform_param(platform)
     if platform not in PLATFORMS or redis_client is None:
@@ -469,9 +491,28 @@ def set_release_published(
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
     data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-    data["published"] = bool(published)
+    new_published = bool(published) if published is not None else (data.get("published") is True)
+    new_closed = bool(closed) if closed is not None else (data.get("closed") is True)
+    if new_published and new_closed:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot set published=true and closed=true at the same time for Desktop {version} ({platform}). "
+                'Un-close it first, or include "closed": false in this request.'
+            ),
+        )
+    if published is not None:
+        data["published"] = new_published
+    if closed is not None:
+        data["closed"] = new_closed
     redis_client.set(key, json.dumps(data))
-    return {"message": "Updated", "version": version, "platform": platform, "published": data["published"]}
+    return {
+        "message": "Updated",
+        "version": version,
+        "platform": platform,
+        "published": data.get("published") is True,
+        "closed": data.get("closed") is True,
+    }
 
 
 def delete_release(
@@ -620,7 +661,9 @@ def register_desktop_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
-        """管理员：设置某版本在某平台下已发布/未发布。body: {"published": true|false, "platform": "win32"|"darwin-arm64"|"darwin-x64"}。"""
+        """管理员：设置某版本在某平台下已发布/未发布，或作废/解除作废。
+        body: {"platform": "win32"|"darwin-arm64"|"darwin-x64", "published"?: bool, "closed"?: bool}。
+        published/closed 缺省的字段维持原值；不允许结果状态同时 published=true 且 closed=true。"""
         require_admin(redis_client, user_id)
         try:
             body_raw = await request.json()
@@ -630,7 +673,11 @@ def register_desktop_update_routes(
         plat = normalize_desktop_platform_param((body.get("platform") or "").strip().lower())
         if plat not in PLATFORMS:
             raise HTTPException(status_code=400, detail="body.platform is required (win32, darwin-arm64, darwin-x64)")
-        return set_release_published(redis_client, version, plat, body.get("published") is True)
+        if "published" not in body and "closed" not in body:
+            raise HTTPException(status_code=400, detail="body must include at least one of: published, closed")
+        published = bool(body.get("published")) if "published" in body else None
+        closed = bool(body.get("closed")) if "closed" in body else None
+        return set_release_published(redis_client, version, plat, published, closed)
 
     @app.delete("/api/admin/desktop-releases/{version}")
     async def delete_desktop_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用

@@ -86,6 +86,8 @@ def get_latest_release(redis_client: "Optional[SyncRedisLike]") -> Optional[Dict
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+        if data.get("closed") is True:
+            continue
         if not data.get("published"):
             continue
         versions.append((version, data))
@@ -114,6 +116,11 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         if (data.get("filename") or "").strip() == filename.strip():
+            if data.get("closed") is True:
+                raise HTTPException(
+                    status_code=410,
+                    detail=f"Android release {version} has been closed and is no longer available for download.",
+                )
             return data.get("cos_url")
     return None
 
@@ -147,6 +154,14 @@ async def upload_release(
             prev = cast(Dict[str, Any], json.loads(redis_client.get(rkey)))
         except Exception:
             prev = {}
+        if prev.get("closed") is True:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Android release {ver} is closed and cannot be overwritten. "
+                    "Reopen it in the admin UI first, or upload under a new version number."
+                ),
+            )
         if prev.get("published") is True:
             raise HTTPException(
                 status_code=409,
@@ -210,22 +225,42 @@ def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = data.get("published") is True
+        data["closed"] = data.get("closed") is True
         releases.append(data)
     releases.sort(key=lambda r: _version_tuple(r.get("version") or ""), reverse=True)
     return releases
 
 
 def set_release_published(
-    redis_client: "SyncRedisLike", version: str, published: bool
+    redis_client: "SyncRedisLike", version: str, published: Optional[bool], closed: Optional[bool] = None
 ) -> Dict[str, Any]:
-    """设置某版本的发布状态。"""
+    """设置某版本的发布 / 作废状态。published、closed 为 None 表示本次请求未提供该字段，维持原值。
+    不允许结果状态同时 published=true 且 closed=true。"""
     key = _release_key(version)
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
     data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-    data["published"] = bool(published)
+    new_published = bool(published) if published is not None else (data.get("published") is True)
+    new_closed = bool(closed) if closed is not None else (data.get("closed") is True)
+    if new_published and new_closed:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot set published=true and closed=true at the same time for Android {version}. "
+                'Un-close it first, or include "closed": false in this request.'
+            ),
+        )
+    if published is not None:
+        data["published"] = new_published
+    if closed is not None:
+        data["closed"] = new_closed
     redis_client.set(key, json.dumps(data))
-    return {"message": "Updated", "version": version, "published": data["published"]}
+    return {
+        "message": "Updated",
+        "version": version,
+        "published": data.get("published") is True,
+        "closed": data.get("closed") is True,
+    }
 
 
 def delete_release(redis_client: "SyncRedisLike", version: str) -> Dict[str, Any]:
@@ -320,14 +355,19 @@ def register_android_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
-        """管理员：设置某版本已发布/未发布。body: {"published": true|false}。"""
+        """管理员：设置某版本已发布/未发布，或作废/解除作废。body: {"published"?: bool, "closed"?: bool}。
+        published/closed 缺省的字段维持原值；不允许结果状态同时 published=true 且 closed=true。"""
         require_admin(redis_client, user_id)
         try:
-            body = await request.json()
+            body_raw = await request.json()
         except Exception:
-            body = {}
-        published = cast(Dict[str, Any], body).get("published") is True if isinstance(body, dict) else False
-        return set_release_published(redis_client, version, published)
+            body_raw = {}
+        body = cast(Dict[str, Any], body_raw) if isinstance(body_raw, dict) else {}
+        if "published" not in body and "closed" not in body:
+            raise HTTPException(status_code=400, detail="body must include at least one of: published, closed")
+        published = bool(body.get("published")) if "published" in body else None
+        closed = bool(body.get("closed")) if "closed" in body else None
+        return set_release_published(redis_client, version, published, closed)
 
     @app.delete("/api/admin/android-releases/{version}")
     async def delete_android_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
