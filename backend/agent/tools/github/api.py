@@ -114,22 +114,26 @@ async def github_oauth_callback(
     return _frontend_redirect("success")
 
 
-# ── Cocoder Git 面板：commit CI 状态（GitHub Actions）─────────────────────────
-# 批量口径：一次 actions/runs 列表（per_page=100，最近的 run 覆盖 graph 可见区）按 head_sha
-# 建映射——绝不 per-commit 拉 check-runs（N 个可见 commit = N 请求，限流杀手）。
-# 归一化参考 tools.py github_pr 的 checks action；30s 进程内 TTL 缓存吸收多面板/双端重复刷新。
-# 本段自包含（含自己的 import），不动上方 OAuth 路由的任何一行。
+# ── Cocoder Git 面板：commit 行元信息（GitHub Actions CI + 提交者头像）───────────
+# 批量口径：每个仓库并行两次请求——actions/runs（per_page=100，最近的 run 覆盖 graph
+# 可见区）按 head_sha 建 CI 映射；commits（per_page=100，默认分支最近提交）按 sha 取
+# GitHub 已经做好的 email→账号关联（commit.author，含 avatar_url），零额外查询成本
+# 拿到头像——绝不 per-commit / per-author 单独请求（限流杀手）。两路数据独立降级：
+# 一路 403/404（Actions 未启用 / 无提交读权限，理论上不会但保守处理）不拖累另一路。
+# CI 归一化参考 tools.py github_pr 的 checks action；30s 进程内 TTL 缓存吸收多面板/
+# 双端重复刷新。本段自包含（含自己的 import），不动上方 OAuth 路由的任何一行。
+import asyncio
 import re
 import time
 from typing import Any, Dict, List, Tuple, cast
 
 from agent.tools.github.client import ensure_valid_token, github_request
 
-_CI_REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
-_CI_TTL_SECONDS = 30.0
-_CI_CACHE_MAX = 512
+_COMMIT_META_REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
+_COMMIT_META_TTL_SECONDS = 30.0
+_COMMIT_META_CACHE_MAX = 512
 # f"{user_id}|{owner/name}" → (monotonic_ts, payload)
-_ci_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_commit_meta_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 # run 完结论的聚合优先级：任一失败类 → failure；有在跑/排队 → in_progress；
 # 有待批准 → action_required；有成功 → success；全是 skipped/cancelled/neutral → neutral。
@@ -151,45 +155,11 @@ def _ci_aggregate_state(runs: List[Dict[str, Any]]) -> str:
     return "neutral"
 
 
-@router.get("/api/github/ci_status")
-async def github_ci_status(
-    repo: str = Query(..., description="owner/name（前端已确认 remote 指向 github.com 才会调）"),
-    user_id: str = Depends(get_current_user_id),
-) -> Dict[str, Any]:
-    """按仓库批量取最近 workflow run 的 head_sha → CI 状态映射（供 git graph 行徽标）。
-
-    返回 { repo, shas: { <sha>: { state, runs: [{name,status,conclusion,html_url}] } } }。
-    未连接 GitHub → 401（前端据此整列静默隐藏）；仓库无权限/不存在 → 200 空映射（同样静默）。
-    """
-    repo_key = str(repo or "").strip()
-    if not _CI_REPO_RE.match(repo_key):
-        raise HTTPException(status_code=400, detail="repo 需为 owner/name 形式")
-
-    cache_key = f"{user_id}|{repo_key}"
-    now = time.monotonic()
-    hit = _ci_cache.get(cache_key)
-    if hit and now - hit[0] < _CI_TTL_SECONDS:
-        return hit[1]
-
-    tok = await ensure_valid_token(user_id)
-    if not tok.get("ok") or not tok.get("token"):
-        raise HTTPException(status_code=401, detail=str(tok.get("error") or "GitHub 未连接"))
-
-    owner, name = repo_key.split("/", 1)
-    resp = await github_request(
-        tok["token"], "GET", f"/repos/{owner}/{name}/actions/runs", params={"per_page": 100}
-    )
+async def _fetch_ci_by_sha(token: RedactedToken, owner: str, name: str) -> Dict[str, Dict[str, Any]]:
+    """→ { sha: {state, runs} }；Actions 未启用 / 无权限 / 网络失败一律返回空 dict（静默降级）。"""
+    resp = await github_request(token, "GET", f"/repos/{owner}/{name}/actions/runs", params={"per_page": 100})
     if not resp.get("ok"):
-        status = int(resp.get("status") or 0)
-        if status == 401:
-            raise HTTPException(status_code=401, detail=str(resp.get("error") or "GitHub 鉴权失败"))
-        if status in (403, 404):
-            # 无权限 / 不存在 / Actions 未启用：按「无 CI 数据」静默降级，别把 git 面板搞出报错
-            empty: Dict[str, Any] = {"repo": repo_key, "shas": {}}
-            _ci_cache[cache_key] = (now, empty)
-            return empty
-        raise HTTPException(status_code=502, detail=str(resp.get("error") or "GitHub API 失败"))
-
+        return {}
     data = cast(Dict[str, Any], resp.get("data") or {})
     raw_runs: List[Any] = data.get("workflow_runs") or []
     runs_by_sha: Dict[str, List[Dict[str, Any]]] = {}
@@ -213,12 +183,81 @@ async def github_ci_status(
                 "html_url": r.get("html_url"),
             }
         )
+    return {sha: {"state": _ci_aggregate_state(lst), "runs": lst} for sha, lst in runs_by_sha.items()}
 
-    shas: Dict[str, Any] = {
-        sha: {"state": _ci_aggregate_state(lst), "runs": lst} for sha, lst in runs_by_sha.items()
-    }
+
+async def _fetch_authors_by_sha(token: RedactedToken, owner: str, name: str) -> Dict[str, Dict[str, Any]]:
+    """→ { sha: {login, avatar_url, name} }；只覆盖默认分支最近 100 条提交（同 CI 的批量
+    口径，图上更早的 / 非默认分支的提交查不到属正常范围限制）。GitHub 没能把 commit 的
+    author email 关联到账号时 `author` 字段为 null——这类提交不进返回值，前端按「无匹配」
+    走文字/姓名缩写兜底，不是错误。"""
+    resp = await github_request(token, "GET", f"/repos/{owner}/{name}/commits", params={"per_page": 100})
+    if not resp.get("ok"):
+        return {}
+    raw: List[Any] = cast(List[Any], resp.get("data") or [])
+    out: Dict[str, Dict[str, Any]] = {}
+    for c_any in raw:
+        if not isinstance(c_any, dict):
+            continue
+        c = cast(Dict[str, Any], c_any)
+        sha = str(c.get("sha") or "").lower()
+        gh_author = c.get("author")  # GitHub 账号关联（可能为 null）
+        commit_info = cast(Dict[str, Any], c.get("commit") or {})
+        commit_author = cast(Dict[str, Any], commit_info.get("author") or {})
+        display_name = str(commit_author.get("name") or "")
+        if not sha or not isinstance(gh_author, dict):
+            continue
+        gh_author = cast(Dict[str, Any], gh_author)
+        avatar_url = gh_author.get("avatar_url")
+        if not avatar_url:
+            continue
+        out[sha] = {
+            "login": gh_author.get("login"),
+            "avatar_url": avatar_url,
+            "name": display_name or gh_author.get("login"),
+        }
+    return out
+
+
+@router.get("/api/github/commit_meta")
+async def github_commit_meta(
+    repo: str = Query(..., description="owner/name（前端已确认 remote 指向 github.com 才会调）"),
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """按仓库批量取 commit 行要用的两类元信息：CI 状态（Actions）+ 提交者头像（GitHub
+    账号关联）。返回 { repo, shas: { <sha>: { ci?: {state,runs}, author?: {login,avatar_url,name} } } }。
+    两个键都是可选的——某个 sha 可能只有其中一种数据，或两种都没有。
+    未连接 GitHub → 401（前端整列静默隐藏）；仓库读取失败 → 200 但对应部分为空映射（同样静默）。
+    """
+    repo_key = str(repo or "").strip()
+    if not _COMMIT_META_REPO_RE.match(repo_key):
+        raise HTTPException(status_code=400, detail="repo 需为 owner/name 形式")
+
+    cache_key = f"{user_id}|{repo_key}"
+    now = time.monotonic()
+    hit = _commit_meta_cache.get(cache_key)
+    if hit and now - hit[0] < _COMMIT_META_TTL_SECONDS:
+        return hit[1]
+
+    tok = await ensure_valid_token(user_id)
+    if not tok.get("ok") or not tok.get("token"):
+        raise HTTPException(status_code=401, detail=str(tok.get("error") or "GitHub 未连接"))
+
+    owner, name = repo_key.split("/", 1)
+    # 两路并行：各自独立降级（成功/失败没有依赖关系），比串行少一半延迟。
+    ci_by_sha, authors_by_sha = await asyncio.gather(
+        _fetch_ci_by_sha(tok["token"], owner, name),
+        _fetch_authors_by_sha(tok["token"], owner, name),
+    )
+
+    shas: Dict[str, Any] = {}
+    for sha, ci in ci_by_sha.items():
+        shas.setdefault(sha, {})["ci"] = ci
+    for sha, author in authors_by_sha.items():
+        shas.setdefault(sha, {})["author"] = author
+
     payload: Dict[str, Any] = {"repo": repo_key, "shas": shas}
-    if len(_ci_cache) >= _CI_CACHE_MAX:
-        _ci_cache.clear()  # 粗暴防膨胀：512 个 (user,repo) 组合已远超真实用量
-    _ci_cache[cache_key] = (now, payload)
+    if len(_commit_meta_cache) >= _COMMIT_META_CACHE_MAX:
+        _commit_meta_cache.clear()  # 粗暴防膨胀：512 个 (user,repo) 组合已远超真实用量
+    _commit_meta_cache[cache_key] = (now, payload)
     return payload
