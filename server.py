@@ -5405,7 +5405,13 @@ async def _cocoder_run_local_tool(
     if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         return {"ok": False, "error": "invalid executor result"}
     if result.get("success") is False or result.get("ok") is False:
-        return {"ok": False, "error": str(result.get("error") or f"{tool_name} failed")}
+        # 失败也要把执行端给的其余字段原样带上（reason/partial/failed_at 这类稳定分类码），
+        # 只回一句 error 的话前端就只能拿文案做字符串匹配 —— 磁盘透镜删除失败的分类提示
+        # （权限不足 / 被占用 / 正在删除中 / 目录删了一半…）正是靠 reason 分的。
+        fail: Dict[str, Any] = {k: v for k, v in result.items() if k not in ("ok", "success", "error")}
+        fail["ok"] = False
+        fail["error"] = str(result.get("error") or f"{tool_name} failed")
+        return fail
     out: Dict[str, Any] = {k: v for k, v in result.items() if k not in ("ok", "success")}
     out["ok"] = True
     return out
@@ -6043,6 +6049,39 @@ async def cocoder_disk_scan_stop(
         active_device_id,
         "local_disk_scan_stop",
         {"device_id": active_device_id, "scan_id": scan_id},
+    )
+
+
+@app.post("/api/cocoder/disk_scan_delete")
+async def cocoder_disk_scan_delete(
+    body: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    磁盘透镜：永久删除扫描树里的一个节点（目录递归删，文件/软链删自身），删完执行端就地做
+    树手术（摘节点 + 沿祖先扣账），下一拍 snapshot 即反映新树。
+
+    **刻意不走** local_delete 那条「模型工具 → 云端复核 → __double_check_approved」链：
+    这是用户在透镜里右键点的，不是 agent 背着他删；前端 ConfirmDialog 已经拦了一道确认。
+    越界防护落在执行端：path 必须落在该 scan_id 的扫描根**之下**（严格子树，根自己拒删）——
+    scan 的根路径只存在于执行端的内存注册表里，server 无从校验，故此处只做参数存在性检查。
+    body: { "device_id": str, "scan_id": str, "path": str }
+    返回: { "ok": True, "path", "kind", "freed_bytes", "already_gone"? }
+        | { "ok": False, "reason": "permission"|"busy"|"is_scan_root"|"outside_scan_root"|..., "error" }
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    scan_id = str(body.get("scan_id") or "").strip()
+    path = str(body.get("path") or "").strip()
+    if not scan_id:
+        raise HTTPException(status_code=400, detail="scan_id is required")
+    if not path:
+        raise HTTPException(status_code=400, detail="path is required")
+    active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_disk_scan_delete")
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_disk_scan_delete",
+        {"device_id": active_device_id, "scan_id": scan_id, "path": path},
     )
 
 

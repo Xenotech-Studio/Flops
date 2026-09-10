@@ -1049,6 +1049,9 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_disk_scan_start": ["executor.files.disk_scan"],
     "local_disk_scan_snapshot": ["executor.files.disk_scan"],
     "local_disk_scan_stop": ["executor.files.disk_scan"],
+    # 透镜里右键删除。沿用同一个能力位（不新增）：有扫描注册表的执行端就有删除实现。
+    # 与 local_delete 无关——那是模型工具、要过云端复核；这个只由用户手动触发（UI 另有确认弹窗）。
+    "local_disk_scan_delete": ["executor.files.disk_scan"],
     "local_file_to_attachment_url": ["executor.files.read"],
     # Cocoder 非文本预览：单列能力位（不复用 files.read），让老执行端在 UI 上被识别为
     # 「不支持预览」而不是调过去才撞 Unknown local tool。非模型工具，只经 /api/cocoder/preview_url 调用。
