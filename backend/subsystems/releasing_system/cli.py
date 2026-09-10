@@ -198,6 +198,7 @@ def list_cli_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str,
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = data.get("published") is True
         data["closed"] = data.get("closed") is True
+        data["close_reason"] = data.get("close_reason") or ""
         data["version"] = version
         data["variant"] = variant
         out.append(_decorate_cli_release_row(redis_client, data))
@@ -770,8 +771,10 @@ def register_cli_release_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
-        """body: {"variant": "...", "published"?: bool, "closed"?: bool}。published/closed 缺省的字段维持原值。
-        不允许结果状态同时 published=true 且 closed=true（作废版本必须先解除作废才能发布）。"""
+        """body: {"variant": "...", "published"?: bool, "closed"?: bool, "close_reason"?: str}。
+        published/closed/close_reason 缺省的字段维持原值。不允许结果状态同时 published=true 且 closed=true
+        （作废版本必须先解除作废才能发布）。close_reason 随 closed 联动：解除作废（closed=false）时清空，
+        避免残留脏数据；作废（closed=true）时若本次请求未提供 close_reason，则写入空串（不沿用历史值）。"""
         require_admin(redis_client, user_id)
         try:
             body_raw = await request.json()
@@ -781,14 +784,18 @@ def register_cli_release_routes(
         vrt = _normalize_variant(body.get("variant"))
         if not vrt:
             raise HTTPException(status_code=400, detail="body.variant required")
-        if "published" not in body and "closed" not in body:
-            raise HTTPException(status_code=400, detail="body must include at least one of: published, closed")
+        has_published = "published" in body
+        has_closed = "closed" in body
+        has_close_reason = "close_reason" in body
+        if not has_published and not has_closed and not has_close_reason:
+            raise HTTPException(
+                status_code=400,
+                detail="body must include at least one of: published, closed, close_reason",
+            )
         key = _cli_key(version, vrt)
         if not redis_client.exists(key):
             raise HTTPException(status_code=404, detail="Release not found")
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        has_published = "published" in body
-        has_closed = "closed" in body
         new_published = bool(body.get("published")) if has_published else (data.get("published") is True)
         new_closed = bool(body.get("closed")) if has_closed else (data.get("closed") is True)
         if new_published and new_closed:
@@ -799,10 +806,20 @@ def register_cli_release_routes(
                     f'{version} ({vrt}). Un-close it first, or include "closed": false in this request.'
                 ),
             )
+        new_close_reason = data.get("close_reason") or ""
+        if has_close_reason:
+            new_close_reason = str(body.get("close_reason") or "").strip()
+            if len(new_close_reason) > 500:
+                raise HTTPException(status_code=400, detail="close_reason must be at most 500 characters")
+        if not new_closed:
+            new_close_reason = ""
+        elif has_closed and not has_close_reason:
+            new_close_reason = ""
         if has_published:
             data["published"] = new_published
         if has_closed:
             data["closed"] = new_closed
+        data["close_reason"] = new_close_reason
         redis_client.set(key, json.dumps(data))
         return {
             "message": "Updated",
@@ -810,6 +827,7 @@ def register_cli_release_routes(
             "variant": vrt,
             "published": data.get("published") is True,
             "closed": data.get("closed") is True,
+            "close_reason": data.get("close_reason") or "",
         }
 
     @app.delete("/api/admin/cli-releases/{version}")

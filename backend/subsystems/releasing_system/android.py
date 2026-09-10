@@ -226,16 +226,22 @@ def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
         data["published"] = data.get("published") is True
         data["closed"] = data.get("closed") is True
+        data["close_reason"] = data.get("close_reason") or ""
         releases.append(data)
     releases.sort(key=lambda r: _version_tuple(r.get("version") or ""), reverse=True)
     return releases
 
 
 def set_release_published(
-    redis_client: "SyncRedisLike", version: str, published: Optional[bool], closed: Optional[bool] = None
+    redis_client: "SyncRedisLike",
+    version: str,
+    published: Optional[bool],
+    closed: Optional[bool] = None,
+    close_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     """设置某版本的发布 / 作废状态。published、closed 为 None 表示本次请求未提供该字段，维持原值。
-    不允许结果状态同时 published=true 且 closed=true。"""
+    不允许结果状态同时 published=true 且 closed=true。close_reason 为 None 表示本次请求未提供；
+    随 closed 联动——解除作废时清空，避免残留脏数据；作废时若未提供 close_reason，则写入空串（不沿用历史值）。"""
     key = _release_key(version)
     if not redis_client.exists(key):
         raise HTTPException(status_code=404, detail="Release not found")
@@ -250,16 +256,27 @@ def set_release_published(
                 'Un-close it first, or include "closed": false in this request.'
             ),
         )
+    new_close_reason = data.get("close_reason") or ""
+    if close_reason is not None:
+        new_close_reason = close_reason.strip()
+        if len(new_close_reason) > 500:
+            raise HTTPException(status_code=400, detail="close_reason must be at most 500 characters")
+    if not new_closed:
+        new_close_reason = ""
+    elif closed is not None and close_reason is None:
+        new_close_reason = ""
     if published is not None:
         data["published"] = new_published
     if closed is not None:
         data["closed"] = new_closed
+    data["close_reason"] = new_close_reason
     redis_client.set(key, json.dumps(data))
     return {
         "message": "Updated",
         "version": version,
         "published": data.get("published") is True,
         "closed": data.get("closed") is True,
+        "close_reason": data.get("close_reason") or "",
     }
 
 
@@ -355,19 +372,23 @@ def register_android_update_routes(
         user_id: str = Depends(get_current_user_id),
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
-        """管理员：设置某版本已发布/未发布，或作废/解除作废。body: {"published"?: bool, "closed"?: bool}。
-        published/closed 缺省的字段维持原值；不允许结果状态同时 published=true 且 closed=true。"""
+        """管理员：设置某版本已发布/未发布，或作废/解除作废。
+        body: {"published"?: bool, "closed"?: bool, "close_reason"?: str}。
+        published/closed/close_reason 缺省的字段维持原值；不允许结果状态同时 published=true 且 closed=true。"""
         require_admin(redis_client, user_id)
         try:
             body_raw = await request.json()
         except Exception:
             body_raw = {}
         body = cast(Dict[str, Any], body_raw) if isinstance(body_raw, dict) else {}
-        if "published" not in body and "closed" not in body:
-            raise HTTPException(status_code=400, detail="body must include at least one of: published, closed")
+        if "published" not in body and "closed" not in body and "close_reason" not in body:
+            raise HTTPException(
+                status_code=400, detail="body must include at least one of: published, closed, close_reason"
+            )
         published = bool(body.get("published")) if "published" in body else None
         closed = bool(body.get("closed")) if "closed" in body else None
-        return set_release_published(redis_client, version, published, closed)
+        close_reason = str(body.get("close_reason") or "") if "close_reason" in body else None
+        return set_release_published(redis_client, version, published, closed, close_reason)
 
     @app.delete("/api/admin/android-releases/{version}")
     async def delete_android_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用

@@ -1111,18 +1111,54 @@ function AdminLlmHistorySplitDownload({ onDownload, disabled, variant = 'toolbar
  * - closed=true 时「发布」按钮禁用并说明原因；「作废」按钮切换为「恢复」。
  * - 作废是较重操作，点击后二次确认；作废动作同时把 published 置 false（避免「已发布又作废」的中间态）。
  */
-function AdminReleaseStatusCell({ label, published, closed, cosUrl, downloadTitle = '下载', onSetPublished, onSetClosed, onDelete }) {
+function AdminReleaseStatusCell({
+  label,
+  published,
+  closed,
+  closeReason,
+  cosUrl,
+  downloadTitle = '下载',
+  onSetPublished,
+  onSetClosed,
+  onDelete,
+}) {
   const statusClass = closed ? 'is-closed' : published ? 'is-published' : 'is-uploaded';
   const statusText = closed ? '已作废' : published ? '已发布' : '已上传';
+  const hasCloseReason = closed && !!(closeReason && closeReason.trim());
+  const statusTextRef = useRef(null);
+  const [reasonCardPos, setReasonCardPos] = useState(null);
   const handleToggleClosed = () => {
     if (!closed) {
       if (!window.confirm(`确定要将「${label}」标记为作废吗？\n作废后将不可发布、不可分发、不可安装，需先恢复才能再次操作。`)) return;
     }
     onSetClosed(!closed);
   };
+  const showReasonCard = () => {
+    if (!hasCloseReason) return;
+    const rect = statusTextRef.current?.getBoundingClientRect();
+    if (rect) setReasonCardPos({ top: rect.bottom + 4, left: rect.left });
+  };
+  const hideReasonCard = () => setReasonCardPos(null);
   return (
     <div className={`flex-table-cell admin-desktop-platform-cell admin-desktop-col-platform ${statusClass}`}>
-      <span className="admin-desktop-platform-status-text">{statusText}</span>
+      <span
+        ref={statusTextRef}
+        className={`admin-desktop-platform-status-text${hasCloseReason ? ' has-close-reason' : ''}`}
+        onMouseEnter={showReasonCard}
+        onMouseLeave={hideReasonCard}
+      >
+        {statusText}
+      </span>
+      {hasCloseReason && reasonCardPos && (
+        <div
+          className="admin-close-reason-card"
+          style={{ top: reasonCardPos.top, left: reasonCardPos.left }}
+          onMouseEnter={showReasonCard}
+          onMouseLeave={hideReasonCard}
+        >
+          {closeReason}
+        </div>
+      )}
       <span className="admin-desktop-actions">
         {cosUrl && (
           <a href={cosUrl} target="_blank" rel="noopener noreferrer" className="admin-desktop-icon-btn" title={downloadTitle}>
@@ -1483,7 +1519,15 @@ function Admin() {
   // 设置桌面端版本作废状态（按平台）；作废时一并取消发布，避免出现「已发布又作废」的中间态
   const setDesktopReleaseClosed = useCallback(async (version, platform, closed) => {
     try {
-      const body = closed ? { closed: true, published: false, platform } : { closed: false, platform };
+      let closeReason = '';
+      if (closed) {
+        const input = window.prompt('作废原因（可选，会显示在悬停卡片里）', '');
+        if (input === null) return;
+        closeReason = input;
+      }
+      const body = closed
+        ? { closed: true, published: false, platform, close_reason: closeReason }
+        : { closed: false, platform };
       const res = await fetch(`${API_BASE}/admin/desktop-releases/${encodeURIComponent(version)}`, {
         method: 'PATCH',
         headers: {
@@ -1542,7 +1586,13 @@ function Admin() {
   // 设置 Android 版本作废状态；作废时一并取消发布，避免出现「已发布又作废」的中间态
   const setAndroidReleaseClosed = useCallback(async (version, closed) => {
     try {
-      const body = closed ? { closed: true, published: false } : { closed: false };
+      let closeReason = '';
+      if (closed) {
+        const input = window.prompt('作废原因（可选，会显示在悬停卡片里）', '');
+        if (input === null) return;
+        closeReason = input;
+      }
+      const body = closed ? { closed: true, published: false, close_reason: closeReason } : { closed: false };
       const res = await fetch(`${API_BASE}/admin/android-releases/${encodeURIComponent(version)}`, {
         method: 'PATCH',
         headers: {
@@ -1638,7 +1688,15 @@ function Admin() {
   const setCliReleaseClosed = useCallback(
     async (version, variant, closed) => {
       try {
-        const body = closed ? { closed: true, published: false, variant } : { closed: false, variant };
+        let closeReason = '';
+        if (closed) {
+          const input = window.prompt('作废原因（可选，会显示在悬停卡片里）', '');
+          if (input === null) return;
+          closeReason = input;
+        }
+        const body = closed
+          ? { closed: true, published: false, variant, close_reason: closeReason }
+          : { closed: false, variant };
         const res = await fetch(`${API_BASE}/admin/cli-releases/${encodeURIComponent(version)}`, {
           method: 'PATCH',
           headers: {
@@ -1716,7 +1774,15 @@ function Admin() {
   const setRnDesktopReleaseClosed = useCallback(
     async (version, platform, closed) => {
       try {
-        const body = closed ? { closed: true, published: false, platform } : { closed: false, platform };
+        let closeReason = '';
+        if (closed) {
+          const input = window.prompt('作废原因（可选，会显示在悬停卡片里）', '');
+          if (input === null) return;
+          closeReason = input;
+        }
+        const body = closed
+          ? { closed: true, published: false, platform, close_reason: closeReason }
+          : { closed: false, platform };
         const res = await fetch(`${API_BASE}/admin/resource-node-releases/${encodeURIComponent(version)}`, {
           method: 'PATCH',
           headers: {
@@ -1846,7 +1912,15 @@ function Admin() {
   const setRnCliReleaseClosed = useCallback(
     async (version, variant, closed) => {
       try {
-        const body = closed ? { closed: true, published: false, variant } : { closed: false, variant };
+        let closeReason = '';
+        if (closed) {
+          const input = window.prompt('作废原因（可选，会显示在悬停卡片里）', '');
+          if (input === null) return;
+          closeReason = input;
+        }
+        const body = closed
+          ? { closed: true, published: false, variant, close_reason: closeReason }
+          : { closed: false, variant };
         const res = await fetch(`${API_BASE}/admin/resource-node-cli-releases/${encodeURIComponent(version)}`, {
           method: 'PATCH',
           headers: {
@@ -5017,6 +5091,7 @@ function Admin() {
                                   label={`桌面 v${row.win32.version} · Windows`}
                                   published={row.win32.published}
                                   closed={row.win32.closed}
+                                  closeReason={row.win32.close_reason}
                                   cosUrl={row.win32.cos_url}
                                   onSetPublished={(v) => setDesktopReleasePublished(row.win32.version, row.win32.platform, v)}
                                   onSetClosed={(v) => setDesktopReleaseClosed(row.win32.version, row.win32.platform, v)}
@@ -5030,6 +5105,7 @@ function Admin() {
                                   label={`桌面 v${row.darwinArm64.version} · Mac（Apple 芯片）`}
                                   published={row.darwinArm64.published}
                                   closed={row.darwinArm64.closed}
+                                  closeReason={row.darwinArm64.close_reason}
                                   cosUrl={row.darwinArm64.cos_url}
                                   onSetPublished={(v) => setDesktopReleasePublished(row.darwinArm64.version, row.darwinArm64.platform, v)}
                                   onSetClosed={(v) => setDesktopReleaseClosed(row.darwinArm64.version, row.darwinArm64.platform, v)}
@@ -5043,6 +5119,7 @@ function Admin() {
                                   label={`桌面 v${row.darwinX64.version} · Mac（Intel）`}
                                   published={row.darwinX64.published}
                                   closed={row.darwinX64.closed}
+                                  closeReason={row.darwinX64.close_reason}
                                   cosUrl={row.darwinX64.cos_url}
                                   onSetPublished={(v) => setDesktopReleasePublished(row.darwinX64.version, row.darwinX64.platform, v)}
                                   onSetClosed={(v) => setDesktopReleaseClosed(row.darwinX64.version, row.darwinX64.platform, v)}
@@ -5116,6 +5193,7 @@ function Admin() {
                                   label={`资源节点桌面 v${row.win32.version} · Windows`}
                                   published={row.win32.published}
                                   closed={row.win32.closed}
+                                  closeReason={row.win32.close_reason}
                                   cosUrl={row.win32.cos_url}
                                   onSetPublished={(v) => setRnDesktopReleasePublished(row.win32.version, row.win32.platform, v)}
                                   onSetClosed={(v) => setRnDesktopReleaseClosed(row.win32.version, row.win32.platform, v)}
@@ -5129,6 +5207,7 @@ function Admin() {
                                   label={`资源节点桌面 v${row.darwin.version} · Mac`}
                                   published={row.darwin.published}
                                   closed={row.darwin.closed}
+                                  closeReason={row.darwin.close_reason}
                                   cosUrl={row.darwin.cos_url}
                                   onSetPublished={(v) => setRnDesktopReleasePublished(row.darwin.version, row.darwin.platform, v)}
                                   onSetClosed={(v) => setRnDesktopReleaseClosed(row.darwin.version, row.darwin.platform, v)}
@@ -5272,6 +5351,7 @@ function Admin() {
                                 label={`CLI v${r.version} · ${r.variant}`}
                                 published={r.published}
                                 closed={r.closed}
+                                closeReason={r.close_reason}
                                 cosUrl={r.cos_url}
                                 onSetPublished={(v) => setCliReleasePublished(r.version, r.variant, v)}
                                 onSetClosed={(v) => setCliReleaseClosed(r.version, r.variant, v)}
@@ -5394,6 +5474,7 @@ function Admin() {
                                 label={`Resource Node CLI v${r.version} · ${r.variant}`}
                                 published={r.published}
                                 closed={r.closed}
+                                closeReason={r.close_reason}
                                 cosUrl={r.cos_url}
                                 onSetPublished={(v) => setRnCliReleasePublished(r.version, r.variant, v)}
                                 onSetClosed={(v) => setRnCliReleaseClosed(r.version, r.variant, v)}
@@ -5441,6 +5522,7 @@ function Admin() {
                               label={`Android v${r.version}`}
                               published={r.published}
                               closed={r.closed}
+                              closeReason={r.close_reason}
                               cosUrl={r.cos_url}
                               downloadTitle="下载 APK"
                               onSetPublished={(v) => setAndroidReleasePublished(r.version, v)}
