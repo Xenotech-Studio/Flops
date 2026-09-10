@@ -422,6 +422,16 @@ patch_meta(session_id, fields)           元数据局部更新
   追加的地方都得记得同步追加，漏一处就静默错位（真实事故：续起把工具结果注入历史后没同步投影，
   wire 里那个调用悬空，模型误判「已取消」）。实测两千条消息的会话投影一次几十毫秒，相对一次 LLM
   往返可忽略。
+- **压缩机制**（`flops_agent.engine.compaction`）：`project_messages()` 该用什么算法的框架默认
+  答案，把「机械裁剪」（`ProjectionConfig`：CJK 感知 token 估算、工具结果新旧分级软裁、user 文本 /
+  tool_call 参数软裁、图片只留最近几张）与「真的对历史做总结」（`CompactionPolicy` 的触发/切分点
+  规划 + 质量门 + `default_summarize` 默认总结 agent）分开实现——前者纯函数无副作用、每次现算；
+  后者调 LLM、产生持久化的 `CompactionRecord`（`flops_agent.seams.compaction_store.
+  CompactionStore` 协议，未来给的读时投影与压缩记录存储契约），不是每次请求都做。两者共享同一套
+  字符/token 计量原语，因为压缩判定"现在多大"与投影"尾部裁成什么样"必须同口径，否则会来回抖动。
+  产品可以整个替换（换 tokenizer、换总结策略），但多数场景下框架默认值已经是生产验证过的实践——
+  产品只需把自己的阈值数字（`config.py`）与模型窗口解析、LLM 路由构造进 `ProjectionConfig` /
+  `CompactionPolicy`，不必重写算法。
 - **身份与记忆**：`Agent`（人设 + 记忆）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。

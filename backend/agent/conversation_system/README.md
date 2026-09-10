@@ -14,6 +14,12 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 
 - 已完成（2026-09-09）：平行投影列表 `llm_messages` 已退役；投影改为框架 `project_messages` 覆写点每步现算
   （`build_llm_messages_with_context_projection`），十处镜像 append、步顶 wire 快照与续起重建一并消失。
+- 已完成（2026-09-10）：`compress.py` 的机制部分（读时投影分级裁剪 + 压缩触发/切分点规划 + 质量门 +
+  摘要 prompt/transcript 构造）下沉进框架 `flops_agent.engine.compaction`（`ProjectionConfig` /
+  `CompactionPolicy` / `default_summarize`），`compress.py` 从 2789 行收窄到约 1660 行，只剩配置读取、
+  模型窗口多级解析、总结 LLM 路由、Redis 持久化编排四类产品专属代码；对外公开函数签名不变。新增
+  `flops_agent.seams.compaction_store.CompactionStore` 协议（压缩记录的存储契约，尚未接产品适配器，
+  Redis+SQLite 双写仍走 `store.py`/`data/compaction.py` 原实现）。见 `tests/test_compaction_framework_parity.py`。
 - 持久化仍有两套：框架 `persist` / `persist_message`（细粒度）与 `_conversation_store.save` / `merge_meta`（胖保存，
   `on_step_end` / `prepare_dispatch` / `stage_*` / `_finish_run`）。应全走框架细粒度，退役 `ConversationStore` seam。
 - `on_chunk` 自己再累积一份正文 / 思考 / tool_call 分片（与框架 `StreamAccumulator` 重复），`_finish_run` 因此要
