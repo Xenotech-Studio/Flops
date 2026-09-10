@@ -114,12 +114,14 @@ async def github_oauth_callback(
     return _frontend_redirect("success")
 
 
-# ── Cocoder Git 面板：commit 行元信息（GitHub Actions CI + 提交者头像）───────────
-# 批量口径：每个仓库并行两次请求——actions/runs（per_page=100，最近的 run 覆盖 graph
-# 可见区）按 head_sha 建 CI 映射；commits（per_page=100，默认分支最近提交）按 sha 取
-# GitHub 已经做好的 email→账号关联（commit.author，含 avatar_url），零额外查询成本
-# 拿到头像——绝不 per-commit / per-author 单独请求（限流杀手）。两路数据独立降级：
-# 一路 403/404（Actions 未启用 / 无提交读权限，理论上不会但保守处理）不拖累另一路。
+# ── Cocoder Git 面板：commit 行元信息（GitHub Actions CI + 提交者头像/co-author）──
+# 批量口径：每个仓库并行两次请求——REST actions/runs（per_page=100，最近的 run 覆盖
+# graph 可见区）按 head_sha 建 CI 映射；GraphQL 一次查询取默认分支最近 100 条提交的
+# authors 连接（Commit.authors：官方语义即「git author + message 里的 Co-authored-by
+# trailer，git author 恒排第一」）——REST 的 list-commits 端点没有这个字段（已用真实
+# 带 co-author 的 commit 实测确认：只有 author/committer 单人，trailer 文本混在
+# commit.message 里，要自己解析且逐个 email 查账号），GraphQL 批量拿全反而更省请求。
+# 两路数据独立降级：一路失败（Actions 未启用 / GraphQL 查询失败）不拖累另一路。
 # CI 归一化参考 tools.py github_pr 的 checks action；30s 进程内 TTL 缓存吸收多面板/
 # 双端重复刷新。本段自包含（含自己的 import），不动上方 OAuth 路由的任何一行。
 import asyncio
@@ -186,36 +188,97 @@ async def _fetch_ci_by_sha(token: RedactedToken, owner: str, name: str) -> Dict[
     return {sha: {"state": _ci_aggregate_state(lst), "runs": lst} for sha, lst in runs_by_sha.items()}
 
 
+_AUTHORS_GRAPHQL_QUERY = """
+query($owner: String!, $name: String!, $perPage: Int!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef {
+      target {
+        ... on Commit {
+          history(first: $perPage) {
+            nodes {
+              oid
+              authors(first: 10) {
+                nodes {
+                  name
+                  user { login avatarUrl }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _graphactor_to_participant(node: Dict[str, Any]) -> Dict[str, Any]:
+    """GitActor → {login?, avatar_url?, name}。只在能关联到真实 GitHub 账号时带
+    login/avatar_url——GitActor 自带的 avatarUrl 即便没关联账号也非空（gravatar 兜底图），
+    那不是「这个人的头像」，展示出来反而比前端自己的首字母圆点更误导，故只信 user.avatarUrl。"""
+    user = node.get("user")
+    name = str(node.get("name") or "")
+    if isinstance(user, dict):
+        user = cast(Dict[str, Any], user)
+        avatar_url = user.get("avatarUrl")
+        if avatar_url:
+            return {"login": user.get("login"), "avatar_url": avatar_url, "name": name or user.get("login")}
+    return {"name": name}
+
+
 async def _fetch_authors_by_sha(token: RedactedToken, owner: str, name: str) -> Dict[str, Dict[str, Any]]:
-    """→ { sha: {login, avatar_url, name} }；只覆盖默认分支最近 100 条提交（同 CI 的批量
-    口径，图上更早的 / 非默认分支的提交查不到属正常范围限制）。GitHub 没能把 commit 的
-    author email 关联到账号时 `author` 字段为 null——这类提交不进返回值，前端按「无匹配」
-    走文字/姓名缩写兜底，不是错误。"""
-    resp = await github_request(token, "GET", f"/repos/{owner}/{name}/commits", params={"per_page": 100})
+    """→ { sha: {author: {...}, co_authors: [...]}}；GraphQL 一次拿全——`Commit.authors`
+    官方语义就是「git author + message 里的 Co-authored-by trailer，git author 恒排第一」，
+    REST 的 list-commits 端点没有这个字段（已用真实带 co-author 的 commit 实测确认），要在
+    REST 上做同等效果得自己解析 trailer 文本、再对每个 co-author 邮箱单独查账号——每条
+    commit 一次查询，限流成本随参与人数线性增长；GraphQL 批量一次请求全包含，只多这一次调用。
+    只覆盖默认分支最近 100 条提交（同 CI 的批量口径，图上更早的 / 非默认分支的提交查不到
+    属正常范围限制）。参与者关联不到 GitHub 账号 → 该条目只剩 name，前端走首字母圆点兜底，
+    不是错误。"""
+    resp = await github_request(
+        token,
+        "POST",
+        "/graphql",
+        json_body={
+            "query": _AUTHORS_GRAPHQL_QUERY,
+            "variables": {"owner": owner, "name": name, "perPage": 100},
+        },
+    )
     if not resp.get("ok"):
         return {}
-    raw: List[Any] = cast(List[Any], resp.get("data") or [])
+    body = cast(Dict[str, Any], resp.get("data") or {})
+    gql_data = cast(Dict[str, Any], body.get("data") or {})
+    repository = gql_data.get("repository")
+    if not isinstance(repository, dict):
+        return {}  # 仓库不存在 / 无权限：GraphQL 用 200 + data.repository=null 表达，非 HTTP 错误
+    default_ref = cast(Dict[str, Any], cast(Dict[str, Any], repository).get("defaultBranchRef") or {})
+    target = cast(Dict[str, Any], default_ref.get("target") or {})
+    history = cast(Dict[str, Any], target.get("history") or {})
+    commit_nodes: List[Any] = history.get("nodes") or []
+
     out: Dict[str, Dict[str, Any]] = {}
-    for c_any in raw:
+    for c_any in commit_nodes:
         if not isinstance(c_any, dict):
             continue
         c = cast(Dict[str, Any], c_any)
-        sha = str(c.get("sha") or "").lower()
-        gh_author = c.get("author")  # GitHub 账号关联（可能为 null）
-        commit_info = cast(Dict[str, Any], c.get("commit") or {})
-        commit_author = cast(Dict[str, Any], commit_info.get("author") or {})
-        display_name = str(commit_author.get("name") or "")
-        if not sha or not isinstance(gh_author, dict):
+        sha = str(c.get("oid") or "").lower()
+        if not sha:
             continue
-        gh_author = cast(Dict[str, Any], gh_author)
-        avatar_url = gh_author.get("avatar_url")
-        if not avatar_url:
+        authors_conn = cast(Dict[str, Any], c.get("authors") or {})
+        author_nodes: List[Any] = authors_conn.get("nodes") or []
+        participants = [
+            _graphactor_to_participant(cast(Dict[str, Any], a)) for a in author_nodes if isinstance(a, dict)
+        ]
+        if not participants:
             continue
-        out[sha] = {
-            "login": gh_author.get("login"),
-            "avatar_url": avatar_url,
-            "name": display_name or gh_author.get("login"),
-        }
+        primary = participants[0]
+        if not (primary.get("avatar_url") or primary.get("name")):
+            continue  # 一条有效信息都没有：跳过，前端退回 commit 自带的纯文本作者名
+        entry: Dict[str, Any] = {"author": primary}
+        if len(participants) > 1:
+            entry["co_authors"] = participants[1:]
+        out[sha] = entry
     return out
 
 
@@ -224,9 +287,13 @@ async def github_commit_meta(
     repo: str = Query(..., description="owner/name（前端已确认 remote 指向 github.com 才会调）"),
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
-    """按仓库批量取 commit 行要用的两类元信息：CI 状态（Actions）+ 提交者头像（GitHub
-    账号关联）。返回 { repo, shas: { <sha>: { ci?: {state,runs}, author?: {login,avatar_url,name} } } }。
-    两个键都是可选的——某个 sha 可能只有其中一种数据，或两种都没有。
+    """按仓库批量取 commit 行要用的元信息：CI 状态（Actions）+ 提交者头像（含 co-author，
+    GitHub 账号关联）。返回 { repo, shas: { <sha>: {
+      ci?: {state,runs},
+      author?: {login,avatar_url,name},
+      co_authors?: [{login?,avatar_url?,name}]   // commit message 里 Co-authored-by trailer 的参与者
+    } } }。ci/author/co_authors 都是可选的——某个 sha 可能只有部分数据或全没有；
+    co_authors 里没关联到 GitHub 账号的条目只有 name（前端走首字母圆点兜底）。
     未连接 GitHub → 401（前端整列静默隐藏）；仓库读取失败 → 200 但对应部分为空映射（同样静默）。
     """
     repo_key = str(repo or "").strip()
@@ -253,8 +320,9 @@ async def github_commit_meta(
     shas: Dict[str, Any] = {}
     for sha, ci in ci_by_sha.items():
         shas.setdefault(sha, {})["ci"] = ci
-    for sha, author in authors_by_sha.items():
-        shas.setdefault(sha, {})["author"] = author
+    for sha, author_entry in authors_by_sha.items():
+        # author_entry = {"author": {...}, "co_authors"?: [...]}（_fetch_authors_by_sha 产出）
+        shas.setdefault(sha, {}).update(author_entry)
 
     payload: Dict[str, Any] = {"repo": repo_key, "shas": shas}
     if len(_commit_meta_cache) >= _COMMIT_META_CACHE_MAX:
