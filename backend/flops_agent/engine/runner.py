@@ -820,15 +820,34 @@ class Runner:
             return              # 回应不是一句话：它在 plan_step 里变成挂起调用的工具结果
         self.session.append({"role": "user", "content": self.query.content})
 
+    async def project_messages(self) -> List[Dict[str, Any]]:
+        """历史 → 这次要发出去的消息（**读时投影**）。默认恒等：历史即 wire。
+
+        为什么单独一层：**存下来的历史与发出去的消息不是一回事**。一场长对话里，
+        早期区段可能已被总结成一条摘要、旧的工具结果该按新旧分级裁剪、图片只留最近
+        几张、思考内容要按各家 provider 的 wire 格式改写。这些都是「读的时候」算出来
+        的，不该写回历史 —— 历史是事实，投影是这一次要说的话。
+
+        **每次组装请求都调**，所以它必须是纯函数：同样的会话算出同样的结果，随便重算。
+        代价是每步一次计算，实测两千条消息的会话在几十毫秒量级，相对一次 LLM 往返
+        可以忽略；换来的是**投影永远跟得上历史** —— 增量维护一份平行列表的做法，
+        每个往历史追加的地方都得记得同步追加，漏一处就静默错位（真实事故：续起把
+        工具结果注入历史后没同步投影，wire 里那个调用悬空，模型误判「已取消」）。
+
+        产品覆写它接自己的压缩 / 裁剪实现；重活记得丢 ``asyncio.to_thread``。
+        """
+        return self.messages
+
     async def build_request(self) -> Dict[str, Any]:
         """历史 + 工具 + 身份 → LLM 请求参数。
 
-        本方法只管**装配请求**：有哪些字段、谁的优先级高、system 放在哪。system
-        的**内容**怎么组织是另一层话题，在 :meth:`build_system_prompt`。
-        Runner 从 Agent **读**（persona / recall / tools / model）再写进请求；Agent
-        不知道请求长什么样。
+        本方法只管**装配请求**：有哪些字段、谁的优先级高、system 放在哪。发出去的
+        消息由 :meth:`project_messages` 现算（历史 ≠ wire）；system 的**内容**怎么
+        组织在 :meth:`build_system_prompt`。Runner 从 Agent **读**（persona / recall /
+        tools / model）再写进请求；Agent 不知道请求长什么样。
         """
-        request: Dict[str, Any] = {"messages": self.messages, "stream": True}
+        messages = await self.project_messages()
+        request: Dict[str, Any] = {"messages": messages, "stream": True}
         tools = self.visible_tools()
         if tools:
             request["tools"] = tools
@@ -842,7 +861,7 @@ class Runner:
             agent_memory = await agent.recall(self.session, query=self.query)
             system = self.build_system_prompt(agent_soul, agent_memory)
             if system.strip():
-                request["messages"] = _with_system(self.messages, system)
+                request["messages"] = _with_system(messages, system)
             if agent.model:
                 request["model"] = agent.model
         # 静默救回的注入放最后一道 —— 它必须落在身份之后，

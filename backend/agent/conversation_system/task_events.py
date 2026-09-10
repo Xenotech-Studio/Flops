@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, cast
 
 from infra import redis_clients
 from agent.conversation_system.store import drain_pending_task_events, drain_user_injections
@@ -364,7 +364,7 @@ def render_task_events_as_messages(
 def poll_task_events(user_id: str, conversation_id: str, arrival: str = "injection") -> List[Dict[str, Any]]:
     """原子 drain 队列 → 渲染好的 isMeta user 消息列表（不碰任何 messages 列表）。
 
-    给框架 Inbox 用（``FlopsInbox.poll``）：投递时机、落历史、镜像投影全归框架，这里只管
+    给框架 Inbox 用（``FlopsInbox.poll``）：投递时机、落历史全归框架，这里只管
     「队列里有什么、渲染成什么」。入口 drain 另走 :func:`_drain_pending_task_events_into_messages`
     ——它要按时间戳插位，不是单纯追加。
     """
@@ -378,11 +378,9 @@ def _drain_pending_task_events_into_messages(
     user_id: str,
     conversation_id: str,
     messages: List[Dict[str, Any]],
-    llm_messages: Optional[List[Dict[str, Any]]] = None,
     arrival: str = "injection",
 ) -> List[Dict[str, Any]]:
     """从 Redis 队列拿完所有 task_finished，渲染为 isMeta user 消息追加到 messages。
-    可选同时追加进 llm_messages（tool-loop 边界用得到，避免再 rebuild）。
     arrival：这些事件落进对话时是被卷进一个活跃 run（'injection'，默认）还是它们自己
     起了一个新 run（'trigger'，自主 run 路径传入）。纯 UI/路由字段，不进 LLM 内容。
     返回追加的事件列表，便于调用方记日志。
@@ -402,10 +400,6 @@ def _drain_pending_task_events_into_messages(
     meta_msgs = render_task_events_as_messages(events, arrival)
     insert_idx = _task_event_insert_index(messages, events)
     messages[insert_idx:insert_idx] = meta_msgs
-    if llm_messages is not None:
-        # LLM 视角次序不敏感（且入口 drain 不传 llm_messages；工具循环边界 drain 的末尾非新用户消息）：
-        # 直接 extend，避免两个列表下标错位。
-        llm_messages.extend(meta_msgs)
     return events
 
 
@@ -494,14 +488,11 @@ def _drain_pending_user_injections_into_messages(  # pyright: ignore[reportUnuse
     user_id: str,
     conversation_id: str,
     messages: List[Dict[str, Any]],
-    llm_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Any]:
     """兼容旧形态（poll + 就地 append）。新代码用 :func:`poll_user_injections`。"""
     appended = poll_user_injections(user_id, conversation_id)
     for umsg in appended:
         messages.append(umsg)
-        if llm_messages is not None:
-            llm_messages.append(umsg)
     return appended
 
 
@@ -576,4 +567,3 @@ def drain_task_events_at_chat_entry(
             logger.info(f"{log_prefix()}drained {len(drained)} task_event(s) at chat entry")
     except Exception as e:
         logger.warning(f"{log_prefix()}drain task_events at chat entry failed: {e}")
-

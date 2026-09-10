@@ -12,8 +12,8 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 
 ## 已知欠账（2026-09-09 评审）
 
-- `llm_messages` 是 `session.messages` 的平行投影列表，靠各处成对 append 维持同步（`_mirror_to_llm`）；应改成
-  `build_request` 里 `f(session.messages, meta) → wire` 现算（带缓存），删掉平行列表与续起后的快照重建。
+- 已完成（2026-09-09）：平行投影列表 `llm_messages` 已退役；投影改为框架 `project_messages` 覆写点每步现算
+  （`build_llm_messages_with_context_projection`），十处镜像 append、步顶 wire 快照与续起重建一并消失。
 - 持久化仍有两套：框架 `persist` / `persist_message`（细粒度）与 `_conversation_store.save` / `merge_meta`（胖保存，
   `on_step_end` / `prepare_dispatch` / `stage_*` / `_finish_run`）。应全走框架细粒度，退役 `ConversationStore` seam。
 - `on_chunk` 自己再累积一份正文 / 思考 / tool_call 分片（与框架 `StreamAccumulator` 重复），`_finish_run` 因此要
@@ -24,4 +24,3 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
   `session.truncate_tool_calls_after`。
 - 收束点的任务事件仍走 `_turn_end` 自己的 drain（那里「穿插优先于任务事件」是产品策略，先 poll 会抹掉优先级）；
   间隔点两类输入已归框架 `Inbox`（`inbox.FlopsInbox`）。
-

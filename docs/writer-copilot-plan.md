@@ -41,7 +41,7 @@
 ### 2.3 与当前 Flops 实现的对应关系
 
 - **对话状态**：沿用 `conversation:{user_id}:{conversation_id}`，可扩展字段如 `writer_doc_id`、`last_document_edit_summary`、`last_document_edit_at`。
-- **System 注入**：在构建 `llm_messages` 时，对「最后一条 user 消息」前增加 system 消息（文档编辑摘要、未来可含地理位置等），与现有「Message metadata (not user speech)」同一处逻辑（见 `server.py` 约 2721–2740 行）。
+- **System 注入**：在构建发给模型的 wire 投影时，对「最后一条 user 消息」前增加 system 消息（文档编辑摘要、未来可含地理位置等），与现有「Message metadata (not user speech)」同一处逻辑（见 `server.py` 约 2721–2740 行）。
 - **Writer 实现形态**：不引入独立 session；以**同 conversation、工具驱动的子调用**实现——主 agent 调工具 → 后端用 writer 专用 system + 文档上下文调 LLM，writer 内部可再调编辑工具，结果以 tool 返回值形式回主 agent。
 
 ---

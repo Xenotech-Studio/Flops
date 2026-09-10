@@ -173,10 +173,10 @@ def test_resume_request_answers_take_precedence():
     assert result and result["answers"] == [{"answer": "是"}]
 
 
-# ─────────────── 快照重建：resume run 首步 wire 必须含 answered（主因回归） ───────────────
+# ─────────────── 请求时现算：resume run 首步 wire 必须含 answered（主因回归） ───────────────
 # conv 2ab78437 事故：resume run 首步 wire 组装用的是 _prepare_step 在 apply_resume 注入前
-# 的旧快照 msgs_before_context_cache → ask 悬空 → balance 补占位。修复 = 注入后调
-# _rebuild_wire_snapshot_after_resume 重算快照，使本步 wire 含 answered。
+# 的旧 wire 快照 → ask 悬空 → balance 补占位。现修法 = build_request 时
+# 从历史现算投影，使本步 wire 含 answered，不再维护 / 重建平行快照。
 
 from agent.llm_system.wire_prep import (  # noqa: E402
     build_llm_messages_with_read_pages_display_stripped,
@@ -189,35 +189,81 @@ def _answered_tool():
 
 
 def _prestep_snapshot_before_inject():
-    """模拟 _prepare_step 在注入前对 self.llm_messages 拍的快照（ask 悬空、无 answered）。"""
+    """模拟旧实现里 _prepare_step 在注入前拍下的 wire 快照（ask 悬空、无 answered）。"""
     pre = [{"role": "user", "content": "/verify"}, _asst_ask()]
     return [{"role": "system", "content": "SYS"}] + \
         build_llm_messages_with_read_pages_display_stripped(pre)
 
 
 def test_resume_first_step_wire_contains_answered_not_filler():
-    """修复后：apply_resume 把 answered 注入 llm_messages 后，_rebuild_wire_snapshot_after_resume
-    重算快照 → 本步 wire（balance 后）含 answered、无占位。"""
+    """修复后：_build_completion_kw 每次调 project_messages 现算投影。
+
+    即使 runner 上残留一份注入前的旧快照，本步 wire 也必须来自当前投影，含 answered、无占位。
+    """
+    import types
+    from types import SimpleNamespace as SN
+    import agent.conversation_system.flops_runner as frmod
     from agent.conversation_system.flops_runner import FlopsRunner
 
-    snapshot_before = _prestep_snapshot_before_inject()          # 旧快照（注入前）
-    # apply_resume 注入 answered 到 self.llm_messages（in-place append）
-    llm_messages = [{"role": "user", "content": "/verify"}, _asst_ask(), _answered_tool()]
+    snapshot_before = _prestep_snapshot_before_inject()          # 旧快照（注入前，悬空）
+    projected_now = [{"role": "user", "content": "/verify"}, _asst_ask(), _answered_tool()]
 
-    class _FakeRunner:
-        pass
-    f = _FakeRunner()
-    f.msgs_before_context_cache = snapshot_before
-    f.llm_messages = llm_messages
+    patches = {
+        "maybe_apply_dashscope_context_cache": lambda msgs, _m: msgs,
+        "wire_assistant_messages_for_model": lambda _m, msgs: msgs,
+        "strip_image_url_parts_for_nonvision_model": lambda msgs, _m: msgs,
+        "materialize_image_urls_as_base64_for_model": lambda msgs, _m: msgs,
+        "convert_nonfirst_system_to_user_for_local_models": lambda msgs, _m: msgs,
+        "write_llm_request_log": lambda **_k: None,
+        "get_litellm_model_and_kwargs": lambda m: (m, {}),
+        "stream_extra_kwargs_for_usage": lambda _m: {},
+        "get_model_vision_capabilities": lambda _m: {},
+        "thinking_kwargs_smart": lambda _m, **_k: {},
+        "default_thinking_strength_for_model": lambda _m, measured=None: "off",
+    }
+    originals = {k: getattr(frmod, k) for k in patches}
+    try:
+        for k, v in patches.items():
+            setattr(frmod, k, v)
 
-    # —— 修复调用：注入后重建快照 ——
-    FlopsRunner._rebuild_wire_snapshot_after_resume(f)
+        async def _project_messages(self):
+            return projected_now
 
-    wire = balance_tool_calls_for_wire(f.msgs_before_context_cache)
+        async def _emit(_self, _item):
+            return None
+
+        f = FlopsRunner.__new__(FlopsRunner)
+        f.model_for_user = "gpt-x"
+        f.available_tools = []
+        f.step = 0
+        f.request_id = "r1"
+        f.conversation_id = "c1"
+        f.user_id = "u1"
+        f.request_start_time = 0.0
+        f._step_system_content = "SYS"
+        f.session = SN(meta={})
+        f.chat_messages = [{"role": "user", "content": "/verify"}, _asst_ask()]
+        f.stale_wire_snapshot_before_answer = snapshot_before
+        f.reply_rescue = None
+        f.reply_rescue_attempts = 0
+        f.thinking_strength_request = None
+        f.mark_timing = None
+        f.timing_kw_built_marked = False
+        f.step_timings = None
+        f._timing_step_emitted = False
+        f.chat_run_id = "run1"
+        f.project_messages = types.MethodType(_project_messages, f)
+        f.emit = types.MethodType(_emit, f)
+
+        wire = asyncio.run(FlopsRunner._build_completion_kw(f))["messages"]
+    finally:
+        for k, v in originals.items():
+            setattr(frmod, k, v)
+
     tool_contents = [m.get("content") for m in wire if m.get("role") == "tool"]
     assert any('"status": "answered"' in (c or "") for c in tool_contents), \
-        "重建后首步 wire 必须含 answered（不能还是悬空）"
-    assert all(c != _DANGLING_TOOL_CALL_FILLER for c in tool_contents), "重建后不得再补占位"
+        "现算投影后首步 wire 必须含 answered（不能还是悬空）"
+    assert all(c != _DANGLING_TOOL_CALL_FILLER for c in tool_contents), "现算投影后不得再补占位"
     assert wire and wire[0].get("role") == "system", "system 段必须保留"
 
 

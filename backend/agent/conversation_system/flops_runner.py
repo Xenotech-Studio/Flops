@@ -29,7 +29,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Set, cast
+from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple, Set, cast
 
 
 from infra import redis_clients
@@ -390,7 +390,7 @@ def stage_safety_review(
     runner: "FlopsRunner", tool_index: int, tool_calls_dict: List[Dict[str, Any]], tool_name: str,
     parsed_tool_args: Dict[str, Any], command_text: str, cwd_text: str,
     matched_rules: Optional[List[Any]], local_decision: str, local_reason: str, local_advice: str,
-    executor_ctx: Optional[Dict[str, Any]], llm_messages: List[Dict[str, Any]],
+    executor_ctx: Optional[Dict[str, Any]], recent_messages: List[Dict[str, Any]],
 ) -> None:
     """敏感命令审核 + staging（原 _FlopsAgentHooks._stage_safety_review）。
 
@@ -409,7 +409,7 @@ def stage_safety_review(
     safety_review = _sr.review_sensitive_local_command(
         command_text,
         cwd_text,
-        llm_messages,
+        recent_messages,
         matched_rules=matched_rules,
         local_suggested_decision=local_decision,
         local_reason=local_reason,
@@ -629,7 +629,7 @@ class FlopsRunner(Runner):
         self._usage_ctx_token: Any = None        # on_loop_start 装、_reset_step_contexts 撤
         self._error_message = ""                  # describe_error 记下的用户文案，finalize 失败推送用
         self._llm_proxy_ctx: Any = None
-        self.msgs_before_context_cache: Any = None
+        self._step_system_content: str = ""
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
         self._pkg_catalog: List[Dict[str, str]] = []
         self._opened_prompts: str = ""
@@ -638,7 +638,6 @@ class FlopsRunner(Runner):
         self.conversation_id = ""
         self.conv_key = ""
         self.chat_messages: List[Dict[str, Any]] = []      # 基类 messages 是 session 属性视图，故用别名
-        self.llm_messages: List[Dict[str, Any]] = []
         self.client_ip = ""
         self.active_device_id: Any = None
         self.regenerate = False
@@ -858,7 +857,7 @@ class FlopsRunner(Runner):
     async def _assemble_run_context(self) -> None:
         """pre-loop 装配（原 server.generate_response 开场段）：标题/ZWSP 事实定格 →
         bound_agent 解析 → 上下文压缩（尺寸估算 / repair / 软硬上限排空）→ 入口
-        drain → LLM 投影消息。结果全部落 ``self.*``，本方法不发帧。"""
+        drain。结果全部落 ``self.*``，本方法不发帧；历史投影到 build_request 时现算。"""
         request_id = self.request_id
         request_start_time = self.request_start_time
         conversation = self.session.meta
@@ -950,22 +949,6 @@ class FlopsRunner(Runner):
             log_prefix=lambda: f"[{request_id}] {_time_offset(request_start_time)} ",
         )
 
-        # to_thread：build_llm_messages 是发 LLM 前最重的同步 CPU 块（内含 repair 第 2 遍 +
-        # _compute_tool_tiers + 全量 expand/读时裁剪 over 投影窗）。
-        llm_messages = await asyncio.to_thread(
-            build_llm_messages_with_context_projection,
-            self.chat_messages,
-            conversation,
-            format_metadata=format_message_metadata,
-            primary_system_l1_chars=self.primary_cc,
-            tools_schema_l1_chars=self.tools_cc,
-            model_id=main_model_for_compress,
-        )
-        if self.inject_zwsp_user_for_llm:
-            llm_messages = list(llm_messages) + [{"role": "user", "content": "\u200b"}]
-        self.llm_messages = llm_messages
-        self.mark_timing("llm_messages_done")
-        logger.info(f"[{request_id}] {_time_offset(request_start_time)} 准备发送给LLM的消息数量: {len(llm_messages)}")
 
     def _assistant_with_reasoning(self, content: str) -> Dict[str, Any]:
         # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
@@ -1030,10 +1013,8 @@ class FlopsRunner(Runner):
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """框架把到达的插话 append 进 session；这里记下本步的一批（on_step_end 发帧）并镜像到投影。"""
+        """框架把到达的插话 append 进 session；这里只记下本步的一批，供 on_step_end 发帧。"""
         out = super().append_arrivals(arrived)
-        for msg in out:
-            self._mirror_to_llm(msg)
         self._step_arrivals.extend(out)
         return out
 
@@ -1075,10 +1056,7 @@ class FlopsRunner(Runner):
             _sys_content = await self._build_system_prompt_content(_op, _sk, _eff, _online)
         if _SYSTEM_TAP is not None:
             _SYSTEM_TAP(_sys_content)
-        self.msgs_before_context_cache = (
-            [{"role": "system", "content": _sys_content}]
-            + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
-        )
+        self._step_system_content = _sys_content
 
     def _step_tool_facts(self) -> Tuple[List[str], List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
         """本步工具事实：(已开包, 技能 overlay, 有效工具域, 在线执行端, 在线资源节点)。
@@ -1352,21 +1330,19 @@ class FlopsRunner(Runner):
         for _skill_inj in self.pending_skill_user_injections or []:
             _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
             self.chat_messages.append(_meta_user)
-            self.llm_messages.append(_meta_user)
         if self.pending_agent_vision_attachments:
             try:
                 _vmsg = _build_agent_vision_inject_user_message(
                     self.pending_agent_vision_attachments
                 )
                 self.chat_messages.append(_vmsg)
-                self.llm_messages.append(_vmsg)
             except Exception as _vision_inj_err:
                 logger.warning(
                     f"[{self.request_id}] {_time_offset(self.request_start_time)} "
                     f"agent_vision isMeta user 注入失败: {_vision_inj_err}"
                 )
         # 后台任务事件与穿插条都由框架在间隔点投递（``FlopsInbox.poll`` → run_step →
-        # append_arrivals 落历史 + 镜像投影）。这里只按种类分开发帧：产品 wire 上它们是
+        # append_arrivals 落历史）。这里只按种类分开发帧：产品 wire 上它们是
         # task_event 与 user_injection 两种帧，且帧在落库之后发。
         _arrivals = self._step_arrivals
         self._step_arrivals = []
@@ -1613,9 +1589,7 @@ class FlopsRunner(Runner):
                 _tm = {"role": "tool", "tool_call_id": _tid,
                        "content": json.dumps(_payload, ensure_ascii=False)}
                 self.chat_messages.append(_tm)
-                self.llm_messages.append(_tm)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self._persist_after_interrupt()
             return
         _atc = self._accumulated_tool_calls or []
@@ -1651,22 +1625,18 @@ class FlopsRunner(Runner):
                         and reasoning_ended_ts >= reasoning_started_ts):
                     _am["reasoning_seconds"] = round(reasoning_ended_ts - reasoning_started_ts, 2)
             self.chat_messages.append(_am)
-            self.llm_messages.append(_am)
             for _tc2 in _tcd_snap:
                 _tm2 = {"role": "tool", "tool_call_id": str(_tc2.get("id") or "").strip(),
                         "content": json.dumps({"cancelled": True, "error": CHAT_INTERRUPT_MARK},
                                               ensure_ascii=False)}
                 self.chat_messages.append(_tm2)
-                self.llm_messages.append(_tm2)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self._persist_after_interrupt()
         else:
             _body = ((assistant_message + "\n\n" + CHAT_INTERRUPT_MARK)
                      if assistant_message else CHAT_INTERRUPT_MARK)
             _m_cancel = self._assistant_with_reasoning(_body)
             self.chat_messages.append(_m_cancel)
-            self.llm_messages.append(_m_cancel)
             self._persist_after_interrupt()
 
     # ── 落库与收束点 drain（原 RunLifecycleHooks 的四个方法，收进 runner）────────────
@@ -1696,7 +1666,7 @@ class FlopsRunner(Runner):
         except Exception:
             return None
         drained = _drain_pending_task_events_into_messages(
-            self.user_id, self.conversation_id, self.chat_messages, llm_messages=self.llm_messages
+            self.user_id, self.conversation_id, self.chat_messages
         )
         if not drained:
             return None
@@ -1809,7 +1779,7 @@ class FlopsRunner(Runner):
             str(result.get("decision") or "need_confirm_after_warning").strip(),
             str(result.get("reason") or "").strip(),
             str(result.get("advice") or "").strip(),
-            _exec_ctx, self.llm_messages,
+            _exec_ctx, self.chat_messages,
         )
         _review = self.safety_review
         _decision = _sens_dec.normalize_review_decision(_review)
@@ -1877,31 +1847,6 @@ class FlopsRunner(Runner):
         return {"success": False, "status": _st, "questions": _qs,
                 "error": "提问已取消或失效",
                 "agent_hint": "提问未得到回应（取消/失效）。不要替用户猜答案；可重新发起或改用文本询问。"}
-
-    def _rebuild_wire_snapshot_after_resume(self) -> None:
-        """resume 注入后重建本步 wire 快照。
-
-        msgs_before_context_cache 在 _prepare_step 里已按**注入前**的 self.llm_messages
-        快照过（含系统/记忆重活）；apply_resume 随后才把 answered/审核结果注入
-        self.llm_messages。若不重算，本步 build_request → _build_completion_kw 仍用旧快照
-        发请求 → 挂起的 ask_user_question/敏感确认 tool_call 在 wire 里悬空 →
-        balance_tool_calls_for_wire 补占位，模型误读为「已取消」（conv 2ab78437 事故：
-        resume run 首步 wire 带 filler，下一步才对）。
-        复用已算好的 system 段（不重跑记忆/系统提示），只用更新后的 llm_messages 换 tool 历史尾部——
-        与 _prepare_step 的 msgs_before_context_cache 构造逐字一致。"""
-        prev = self.msgs_before_context_cache
-        _prev0 = cast(Any, prev[0]) if isinstance(prev, list) and prev else None
-        sys_head: List[Dict[str, Any]] = (
-            [cast(Dict[str, Any], _prev0)]
-            if isinstance(_prev0, dict) and cast(Dict[str, Any], _prev0).get("role") == "system"
-            else []
-        )
-        self.msgs_before_context_cache = (
-            sys_head
-            + build_llm_messages_with_read_pages_display_stripped(self.llm_messages)
-        )
-
-    # ── 请求装配 ─────────────────────────────────────────────────────────────
 
     def _bind_request_facts(self) -> None:
         """自绑本轮请求级事实 —— 端点不再向 Runner 递任何装配参数（attach 消亡）。
@@ -2007,17 +1952,6 @@ class FlopsRunner(Runner):
             # 不调模型 —— 否则挂起轮尾部悬空的 tool_call 会被 wire 兜底补成占位、模型误判「已取消」。
             if not await self.apply_answer():
                 return StepPlan.finish("resume_user_interaction")
-            # 注入进的是 chat_messages；llm_messages 投影与 _prepare_step 拍的 wire 快照都还是注入前的，
-            # 必须重算（conv 2ab78437 事故：续起 run 首步 wire 带占位）。
-            self.llm_messages[:] = build_llm_messages_with_context_projection(
-                self.chat_messages,
-                self.session.meta,
-                format_metadata=format_message_metadata,
-                primary_system_l1_chars=self.primary_cc,
-                tools_schema_l1_chars=self.tools_cc,
-                model_id=self.main_model_for_compress,
-            )
-            self._rebuild_wire_snapshot_after_resume()
         return await self._plan_step_bridges()
 
     # ── 人在回路（框架交互协议的产品层）────────────────────────────────────
@@ -2064,8 +1998,9 @@ class FlopsRunner(Runner):
         completion（实测通过），其余供应商尾部 system 提示兜底。
 
         DeepSeek 的 prefix 与 function call 全方位互斥（wire 历史含 tool_calls/
-        tool 轮即 400），所以先自查本对话 wire 历史——有工具痕迹直接回落 system。"""
-        _msgs = self.llm_messages or self.chat_messages or []
+        tool 轮即 400），所以先自查本对话历史——有工具痕迹直接回落 system。
+        查历史而非投影：压缩可能把早期工具轮折进摘要，那样查投影会漏判。"""
+        _msgs = self.chat_messages or []
         _has_fc = any(
             isinstance(_m, dict) and (_m.get("role") == "tool" or _m.get("tool_calls"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
             for _m in _msgs
@@ -2095,7 +2030,6 @@ class FlopsRunner(Runner):
         request_id = self.request_id
         request_start_time = (self.request_start_time or 0.0)
         messages = self.chat_messages
-        llm_messages = self.llm_messages
         self.resume_dispatch_only_this_step = False
 
         # 1) 重启续派（框架判定：尾条 assistant.tool_calls + RunStore 派发登记）。
@@ -2132,7 +2066,6 @@ class FlopsRunner(Runner):
                     "子 agent 需要用户在几个选项里拍板。我直接把这个问题原样转呈给用户选择，不替他猜。"
                 )
             messages.append(_bridge_asst)
-            llm_messages.append(_bridge_asst)
             self.assistant_msg = _bridge_asst
             self.tool_message_content = ""
             self.resume_dispatch_only_this_step = True
@@ -2167,7 +2100,6 @@ class FlopsRunner(Runner):
                     "用户已做出选择。我把结果原样喂回子 agent 让它继续，不另外发挥。"
                 )
             messages.append(_cont_asst)
-            llm_messages.append(_cont_asst)
             self.assistant_msg = _cont_asst
             self.tool_message_content = ""
             self.resume_dispatch_only_this_step = True
@@ -2179,6 +2111,26 @@ class FlopsRunner(Runner):
             return StepPlan.dispatch([_cont_tc])
 
         return StepPlan.call_llm()
+
+    @override
+    async def project_messages(self) -> List[Dict[str, Any]]:
+        """历史 → 本次 wire（框架 project_messages 覆写）：上下文摘要投影 + 读时分级裁剪。
+
+        每步现算，不再维护平行列表。重活（repair 第二遍 + tool 分级 + 全量 expand/裁剪）
+        丢线程池，别钉住事件循环。尾部 zwsp 占位是续写口径的 wire-only 补丁，不进历史。
+        """
+        projected = await asyncio.to_thread(
+            build_llm_messages_with_context_projection,
+            self.chat_messages,
+            self.session.meta,
+            format_metadata=format_message_metadata,
+            primary_system_l1_chars=self.primary_cc,
+            tools_schema_l1_chars=self.tools_cc,
+            model_id=self.main_model_for_compress,
+        )
+        if self.inject_zwsp_user_for_llm:
+            projected = list(projected) + [{"role": "user", "content": "\u200b"}]
+        return projected
 
     @override
     async def build_request(self) -> Dict[str, Any]:
@@ -2212,11 +2164,17 @@ class FlopsRunner(Runner):
         user_id = self.user_id
         request_start_time = (self.request_start_time or 0.0)
 
-        msgs_before_context_cache = self.msgs_before_context_cache
-        _cm_after_dash = maybe_apply_dashscope_context_cache(
-            msgs_before_context_cache, model_for_user
+        # 本步 wire 的消息部分现算（框架 project_messages → 压缩投影），再套本步 system。
+        # 现算而非步顶快照：续起注入（apply_answer）发生在步顶之后，快照会漏掉它 ——
+        # 那正是 conv 2ab78437「resume 首步 wire 带占位、模型误判已取消」的成因。
+        _sys_head: List[Dict[str, Any]] = [{"role": "system", "content": self._step_system_content}]
+        messages_before_context_cache = (
+            _sys_head + build_llm_messages_with_read_pages_display_stripped(await self.project_messages())
         )
-        dashscope_explicit_cache_attempted = _cm_after_dash is not msgs_before_context_cache
+        _cm_after_dash = maybe_apply_dashscope_context_cache(
+            cast(List[Mapping[str, Any]], messages_before_context_cache), model_for_user
+        )
+        dashscope_explicit_cache_attempted = _cm_after_dash is not messages_before_context_cache
         call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
         call_messages = strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
         call_messages = materialize_image_urls_as_base64_for_model(call_messages, model_for_user)
@@ -2430,7 +2388,7 @@ class FlopsRunner(Runner):
         """框架 drive() 在 loop() 之前调：**本轮开场**（loop 外壳消融第 2 步，原外壳开场段
         原样迁此）—— 请求事实绑定 → TTS 合成器 → prelude 帧 → pre-loop 装配
         （``_assemble_run_context``：标题/ZWSP 事实、bound_agent、system 预建与尺寸、压缩、
-        入口 drain、llm_messages）→ 模型 / 用量追踪 / 代理环境（跨越整个循环，挂 self，
+        入口 drain）→ 模型 / 用量追踪 / 代理环境（跨越整个循环，挂 self，
         ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
@@ -2448,7 +2406,7 @@ class FlopsRunner(Runner):
             self.tts_synth = None
         for _pc in self._prelude_frames():
             await self.emit(_pc)
-        # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain、llm_messages ──
+        # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain ──
         await self._assemble_run_context()
         conversation = self.session.meta
 
@@ -2989,7 +2947,6 @@ class FlopsRunner(Runner):
             "tool_call_id": tool_call_id,
             "content": json.dumps(result, ensure_ascii=False),
         }
-        self._mirror_to_llm(msg)
         return msg
 
     @override
@@ -3099,7 +3056,6 @@ class FlopsRunner(Runner):
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
         self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-        self.llm_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
         self._persist_after_interrupt()
 
     @staticmethod
@@ -3160,13 +3116,7 @@ class FlopsRunner(Runner):
         if self._emit_promoted_text:
             await self.emit(_ev.TextDelta(self._emit_promoted_text))
             self._emit_promoted_text = ""
-        self._mirror_to_llm(d)
         return d
-
-    def _mirror_to_llm(self, msg: Dict[str, Any]) -> None:
-        """框架把消息 append 进 session（= chat_messages）；LLM 投影列表这边同步一份。"""
-        if self.llm_messages is not self.chat_messages:
-            self.llm_messages.append(msg)
 
     @override
     def absorb_reply_rescue(self) -> None:
@@ -3192,7 +3142,6 @@ class FlopsRunner(Runner):
             # 收束点历史已完整（收尾正文轮由 run_step 落过）：原样双写，不补任何轮次。
             for _umsg in arrived:
                 self.chat_messages.append(_umsg)
-                self._mirror_to_llm(_umsg)
             try:
                 # run 内落库：先 merge_meta 对齐根 key 手术式直写字段（active_chat_v2_run_id
                 # 等），避免全量 SET 擦掉 —— 与 on_step_end 的落库同款纪律。

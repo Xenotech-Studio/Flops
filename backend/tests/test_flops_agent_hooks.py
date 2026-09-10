@@ -67,7 +67,6 @@ def _ctx(**fields):
         r.user_id, r.conversation_id, r.request_id = "u1", "c1", "r1"
         r.step = 0
         r.chat_messages = []
-        r.llm_messages = []
         if not hasattr(r, "session") or isinstance(getattr(r, "session", None), type(None)):
             r.session = _SN(meta={}, messages=r.chat_messages, owner_id="u1",
                             session_id="c1", agent=None)
@@ -188,18 +187,20 @@ def test_build_request_builds_completion_kw():
     ctx = _ctx(
         model_for_user="gpt-x",
         available_tools=tools,
-        msgs_before_context_cache=[{"role": "user", "content": "hi"}],
+        _step_system_content="sys",
         request_start_time=0.0,
         mark_timing=marks.append,
     )
     ctx.step = 0
+    ctx.chat_messages.append({"role": "user", "content": "hi"})
     kw = _run(hooks._build_completion_kw())
     assert kw["model"] == "gpt-x"
     assert kw["stream"] is True
-    assert kw["messages"] == [{"role": "user", "content": "hi"}]
+    # 本步 wire = 步顶 system + 现算投影（不再是步顶拍的快照）
+    assert kw["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
     assert kw["temperature"] == 0.5
     assert kw["tools"] is tools
-    assert hooks.call_messages == [{"role": "user", "content": "hi"}]
+    assert hooks.call_messages == kw["messages"]
     assert hooks.request_params["model"] == "gpt-x"
     assert marks == ["completion_kw_built"]  # timing marker fired once
     print("test_build_request_builds_completion_kw OK")
@@ -305,8 +306,7 @@ def test_on_turn_end_injection_continues():
     finally:
         _frmod._conversation_store = _orig_store
     assert dec.action is TurnAction.CONTINUE
-    assert hooks.chat_messages[-1]["content"] == "inject!"   # 原样 append
-    assert hooks.llm_messages[-1]["content"] == "inject!"    # 双列表镜像
+    assert hooks.chat_messages[-1]["content"] == "inject!"   # 原样 append（投影每次现算，无平行列表）
     # zombie 回归：投递不得补造任何 assistant 轮（历史上工具步末补空 assistant 落库）
     assert all(m.get("role") != "assistant" for m in hooks.chat_messages)
     # 帧形态与工具步间隔点投递一致：user_injection（内联进工作块），不是 send_queue_trigger
@@ -392,7 +392,6 @@ def test_on_cancelled_appends_mark_and_persists():
     ctx = _ctx(conversation=conv)
     _run(r.on_cancelled())
     assert ctx.chat_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
-    assert ctx.llm_messages == [{"role": "assistant", "content": "[用户手动打断回复]"}]
     r._persist_after_interrupt.assert_called_once_with()
     print("test_on_cancelled_appends_mark_and_persists OK")
 
@@ -401,7 +400,7 @@ def test_on_cancelled_noop_persist_without_store():
     r = _mk_runner()
     ctx = _ctx()  # 未注入 conversation store：落库失败只记日志
     _run(r.on_cancelled())  # marks appended, no crash
-    assert len(ctx.chat_messages) == 1 and len(ctx.llm_messages) == 1
+    assert len(ctx.chat_messages) == 1
     print("test_on_cancelled_noop_persist_without_store OK")
 
 
@@ -446,9 +445,8 @@ def test_before_step_ask_bridge_skips_llm():
     assert tc["id"] == "call_0123456789ab_flops_auto_ask"
     assert tc["function"]["name"] == "ask_user_question"
     assert _json.loads(tc["function"]["arguments"]) == {"questions": qs}
-    # synthetic assistant appended to both message lists; scratch consumed
+    # 合成 assistant 落进历史；scratch 已消费
     assert ctx.chat_messages[-1]["tool_calls"] == [tc]
-    assert ctx.llm_messages[-1] is ctx.chat_messages[-1]
     assert hooks.auto_ask_pending_questions is None
     assert hooks.resume_dispatch_only_this_step is True
     print("test_before_step_ask_bridge_skips_llm OK")
@@ -586,7 +584,7 @@ def test_build_request_emits_step_timings():
     _br_stub_module()
     hooks = _mk_runner()
     ctx = _ctx(model_for_user="gpt-x", available_tools=[],
-               msgs_before_context_cache=[{"role": "user", "content": "hi"}],
+               _step_system_content="sys",
                request_start_time=0.0, step_timings={"t": 1}, chat_run_id="run1")
     ctx.step = 0
     _run(hooks._build_completion_kw())

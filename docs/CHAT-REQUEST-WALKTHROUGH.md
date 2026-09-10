@@ -117,7 +117,7 @@ drive
 `FlopsRunner.plan_step` 调框架 `apply_answer`，它经产品 `resolve_interaction` →
 `interrupt_helpers.resolve_pending_interaction` 按 kind（选择题 / 敏感确认 / 批量标题授权 / 对话访问授权）读决策
 记录翻成工具结果注入历史、清标记、发 `InteractionResolved`（`tool_result` 帧带 `resumed` + `tool_call_id`），
-再重算 LLM 投影与本步 wire 快照后让模型接着跑；决策未定则收束、不调模型。
+后续 `build_request` 从历史现算投影再让模型接着跑；决策未定则收束、不调模型。
 
 **两条非常路径**：
 
@@ -130,26 +130,26 @@ drive
 
 ## 第五站：run 开始的一次性装配
 
-[`async def _assemble_run_context(`](../backend/agent/conversation_system/flops_runner.py#L858)，`loop` 里只跑一次：
+[`async def _assemble_run_context(`](../backend/agent/conversation_system/flops_runner.py#L857)，`loop` 里只跑一次：
 
 1. 解析这场对话绑定的是哪个 agent（`self.bound_agent`）。
-2. [`_sys_text = await self._build_system_prompt_content(`](../backend/agent/conversation_system/flops_runner.py#L892)：按本步事实**预建一份 system**，量出字符数 / token 数
+2. [`_sys_text = await self._build_system_prompt_content(`](../backend/agent/conversation_system/flops_runner.py#L891)：按本步事实**预建一份 system**，量出字符数 / token 数
    （`primary_cc` / `primary_tok`）交给紧随其后的压缩规划；文本连同当时的事实存进 `_prebuilt_system_prompt` 给首步复用。
-3. tools schema 估长、上下文压缩规划、入口 drain、LLM 投影消息。
+3. tools schema 估长、上下文压缩规划、入口 drain。
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L1040)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/engine/runner.py#L260) 时进入产品的 `plan_step`，第一件事就是调它）：
+[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L1021)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/engine/runner.py#L260) 时进入产品的 `plan_step`，第一件事就是调它）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
-3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/agent/conversation_system/flops_runner.py#L1070)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
+3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/agent/conversation_system/flops_runner.py#L1051)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
    否则 `_build_system_prompt_content` 重建。按事实比对而不是按步数，是防"run 开始到首步之间用户在别的设备开了包"。
-4. 得到 `_sys_content` 后放进 `msgs_before_context_cache` 的首条 system。
+4. 得到 `_sys_content` 后记进 `_step_system_content`；真正的 wire 消息到 `_build_completion_kw` 里现算。
 
 ## 第七站：建造 system（核心）
 
-[`async def _build_system_prompt_content(`](../backend/agent/conversation_system/flops_runner.py#L1094)，run 内 system 的**唯一**建造入口。按顺序读：
+[`async def _build_system_prompt_content(`](../backend/agent/conversation_system/flops_runner.py#L1072)，run 内 system 的**唯一**建造入口。按顺序读：
 
 | 步 | 代码 | 说明 |
 |---|---|---|
@@ -165,8 +165,8 @@ drive
 
 ## 第八站：system 怎么组织
 
-产品版 [`def build_system_prompt(`](../backend/agent/conversation_system/flops_runner.py#L1183)，
-框架默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L865) 的覆写。
+产品版 [`def build_system_prompt(`](../backend/agent/conversation_system/flops_runner.py#L1161)，
+框架默认版 [`def build_system_prompt(`](../backend/flops_agent/engine/runner.py#L884) 的覆写。
 
 - 框架默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
 - 产品版：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格 ——
@@ -179,11 +179,13 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../backend/agent/conversation_system/flops_runner.py#L2184) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../backend/agent/conversation_system/flops_runner.py#L2136) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
-- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2243)）：会话 meta 的 `llm_request_log` 为 True 才写
+- `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
+  套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
+- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2201)）：会话 meta 的 `llm_request_log` 为 True 才写
   （逐对话开关，默认关：此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/agent/conversation_system/flops_runner.py#L2504)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/agent/conversation_system/flops_runner.py#L2462)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来

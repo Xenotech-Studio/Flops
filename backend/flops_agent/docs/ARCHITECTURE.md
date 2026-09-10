@@ -416,6 +416,12 @@ patch_meta(session_id, fields)           元数据局部更新
   框架自带 `/tools/on_executor` 分组包与 `/tools/on_executor/basic` 九个基础工具（`register_on_executor_package`：
   跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等），名字与 schema 是 server 与执行端两个仓库的契约；
   产品层往同一路径追加工具或挂兄弟子包，包文案产品层先登记则沿用。
+- **读时投影**：`Runner.project_messages()` —— **存下来的历史与发出去的消息不是一回事**。
+  每次组装请求都现算（纯函数，可随便重算），默认恒等；产品覆写它接压缩摘要、工具结果分级裁剪、
+  图片保留策略、各家 provider 的 wire 改写。为什么不增量维护一份平行 wire 列表：那样每个往历史
+  追加的地方都得记得同步追加，漏一处就静默错位（真实事故：续起把工具结果注入历史后没同步投影，
+  wire 里那个调用悬空，模型误判「已取消」）。实测两千条消息的会话投影一次几十毫秒，相对一次 LLM
+  往返可忽略。
 - **身份与记忆**：`Agent`（人设 + 记忆）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
