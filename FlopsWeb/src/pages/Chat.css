@@ -4477,6 +4477,10 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 /* 穿插：assistant turn 内的 inline 灰条，与工具卡同列间距 */
 .task-event-inline {
   margin: 2px 0;
+  /* .tool-cards-wrap 是 grid，grid 子项默认 min-width:auto —— 本卡 min-content(标题+摘要+会话+按钮)
+     可达 ~640px，会把整条 grid 轨道撑过内容列宽，连带把同轮正文与本卡的操作按钮一起顶出右边缘。
+     置 0 让轨道回落到列宽、desc 走省略号收缩（与 .assistant-text-block 同款处理）。 */
+  min-width: 0;
 }
 /* P2 乐观穿插钉（SSE 回显前）：与上方工作内容拉开间距，和工具卡同列节奏 */
 .stream-live-injections {
