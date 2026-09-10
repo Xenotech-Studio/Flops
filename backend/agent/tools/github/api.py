@@ -200,6 +200,7 @@ query($owner: String!, $name: String!, $perPage: Int!) {
               authors(first: 10) {
                 nodes {
                   name
+                  email
                   user { login avatarUrl }
                 }
               }
@@ -214,17 +215,25 @@ query($owner: String!, $name: String!, $perPage: Int!) {
 
 
 def _graphactor_to_participant(node: Dict[str, Any]) -> Dict[str, Any]:
-    """GitActor → {login?, avatar_url?, name}。只在能关联到真实 GitHub 账号时带
+    """GitActor → {login?, avatar_url?, name, email?}。只在能关联到真实 GitHub 账号时带
     login/avatar_url——GitActor 自带的 avatarUrl 即便没关联账号也非空（gravatar 兜底图），
-    那不是「这个人的头像」，展示出来反而比前端自己的首字母圆点更误导，故只信 user.avatarUrl。"""
+    那不是「这个人的头像」，展示出来反而比前端自己的首字母圆点更误导，故只信 user.avatarUrl。
+    email 是提交本身的邮箱（等价于本地 git log --format=%ae），跟是否关联到账号无关，两个
+    分支都带。"""
     user = node.get("user")
     name = str(node.get("name") or "")
+    email = node.get("email") or None
     if isinstance(user, dict):
         user = cast(Dict[str, Any], user)
         avatar_url = user.get("avatarUrl")
         if avatar_url:
-            return {"login": user.get("login"), "avatar_url": avatar_url, "name": name or user.get("login")}
-    return {"name": name}
+            return {
+                "login": user.get("login"),
+                "avatar_url": avatar_url,
+                "name": name or user.get("login"),
+                "email": email,
+            }
+    return {"name": name, "email": email}
 
 
 async def _fetch_authors_by_sha(token: RedactedToken, owner: str, name: str) -> Dict[str, Dict[str, Any]]:
@@ -290,8 +299,8 @@ async def github_commit_meta(
     """按仓库批量取 commit 行要用的元信息：CI 状态（Actions）+ 提交者头像（含 co-author，
     GitHub 账号关联）。返回 { repo, shas: { <sha>: {
       ci?: {state,runs},
-      author?: {login,avatar_url,name},
-      co_authors?: [{login?,avatar_url?,name}]   // commit message 里 Co-authored-by trailer 的参与者
+      author?: {login,avatar_url,name,email},
+      co_authors?: [{login?,avatar_url?,name,email}]   // commit message 里 Co-authored-by trailer 的参与者
     } } }。ci/author/co_authors 都是可选的——某个 sha 可能只有部分数据或全没有；
     co_authors 里没关联到 GitHub 账号的条目只有 name（前端走首字母圆点兜底）。
     未连接 GitHub → 401（前端整列静默隐藏）；仓库读取失败 → 200 但对应部分为空映射（同样静默）。
