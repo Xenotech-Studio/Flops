@@ -72,6 +72,9 @@ class ResourceNodeConnection:
         self.user_id: str = ""
         self.node_name: str = ""
         self.capabilities: List[str] = []
+        #: 被同 (user_id, node_id) 的新连接顶替时置 True——finally 清理块据此跳过
+        #: mark_resource_node_offline，避免旧连接的迟到 disconnect 把刚上线的新连接冲成 offline。
+        self.superseded: bool = False
 
     @property
     def is_authed(self) -> bool:
@@ -122,6 +125,32 @@ class ResourceNodeHub:
     async def add(self, conn: ResourceNodeConnection) -> None:
         with self._conn_lock:
             self._connections.append(conn)
+
+    async def evict_duplicate_authed_node(self, keep: ResourceNodeConnection) -> None:
+        """REGISTER/auth 时顶掉同一 (user_id, node_id) 的旧连接——服务端没能及时发现旧连接已死
+        （网络中断/客户端未走正常关闭）时，旧的僵尸连接会一直挂在 hub 上，新连接一来就形成
+        「同一 node_id 出现两次」，按能力收集节点时炸出 ambiguous_resource_node。
+
+        只对已鉴权连接生效：匿名 legacy 节点 node_id 可能是共享的 "unknown" 占位符，
+        误挂在一起的话会跨用户误杀不相关连接。
+        """
+        node_id = (keep.node_id or "").strip()
+        if not keep.is_authed or not node_id or node_id == "unknown":
+            return
+        with self._conn_lock:
+            stale = [
+                c
+                for c in self._connections
+                if c is not keep and c.user_id == keep.user_id and (c.node_id or "").strip() == node_id
+            ]
+            for c in stale:
+                self._connections.remove(c)
+        for c in stale:
+            c.superseded = True
+            try:
+                await c.ws.close(code=4409)
+            except Exception:
+                pass
 
     async def remove(self, conn: ResourceNodeConnection) -> None:
         with self._conn_lock:

@@ -363,6 +363,9 @@ async def _handle_register_frame(
         conn.capabilities = [str(x) for x in caps] if conn.is_authed else []
 
     if not conn.added_to_hub:
+        # 先顶掉同 (user_id, node_id) 的僵尸旧连接，再挂自己——避免 hub 里同一节点出现两份、
+        # 按能力路由时被判定 ambiguous_resource_node。
+        await resource_node_hub.evict_duplicate_authed_node(conn)
         await resource_node_hub.add(conn)
         conn.added_to_hub = True
 
@@ -492,7 +495,9 @@ async def resource_node_websocket(websocket: WebSocket) -> None:
     finally:
         await resource_node_hub.remove(conn)
         conn.added_to_hub = False
-        if conn.is_authed and conn.node_id:
+        # superseded：本连接是被新连接顶替淘汰的旧僵尸连接，Redis 上的 online 状态已经是
+        # 新连接写的，这里不能再把它冲成 offline（否则新连接明明在线却被标掉线）。
+        if conn.is_authed and conn.node_id and not conn.superseded:
             mark_resource_node_offline(redis_user, conn.user_id, conn.node_id)
 
 
