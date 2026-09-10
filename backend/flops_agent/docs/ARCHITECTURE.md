@@ -432,7 +432,15 @@ patch_meta(session_id, fields)           元数据局部更新
   产品可以整个替换（换 tokenizer、换总结策略），但多数场景下框架默认值已经是生产验证过的实践——
   产品只需把自己的阈值数字（`config.py`）与模型窗口解析、LLM 路由构造进 `ProjectionConfig` /
   `CompactionPolicy`，不必重写算法。
-- **身份与记忆**：`Agent`（人设 + 记忆）作为纯提供者，`Agent.persona` /
+- **活体流式累积器**：`Runner.stream_acc`（`StreamAccumulator | None`）——`stream_llm` 每次尝试一
+  创建就赋给它，随 `consume_stream` 逐 chunk 现改。为什么需要单独暴露：`self.assistant_text` /
+  `reasoning_text` / `tool_calls` 只在流**正常走完**后才从累积器提交（见 `stream_llm` 末尾），
+  `consume_stream` 返回 `False`（打断）或抛 `CancelledError` 时都不会走到那一步，三个字段仍停在
+  步顶的重置值。取消 / 中途打断的收尾如果要知道"目前已经攒出了多少"，就得读 `self.stream_acc`，
+  不然只能自己在 `on_chunk` 里另起一份平行累积——产品层真的这么干过，两份独立维护的正文/思考/
+  tool_call 分片，一份来自框架的 `StreamAccumulator`、一份自己手搓，迟早漂移（`absorb_reply_rescue`
+  当时就得手动同步一遍）。退役平行累积器、统一读 `stream_acc` 后，产品层的静默救回、打断快照
+  两条覆写都干净了不少。`Agent`（人设 + 记忆）作为纯提供者，`Agent.persona` /
   `Agent.recall` 给文本，`Runner.build_system_prompt` 组织进 system；记忆经
   `Agent.schedule_remember` 在回合结束后台更新、失败不影响本轮。
 - **会话操作**：`Session` 按消息 id 或用户回合序号寻址（`truncate_after` /

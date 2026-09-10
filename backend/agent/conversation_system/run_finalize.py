@@ -5,8 +5,14 @@
 （标题触发与输入整形已并入 ``title_agent``——那才是它们的归属。）
 
 前两个函数是「三重累积器」的补丁：框架循环每步 append assistant 轮，而收尾整形
-假设尾轮尚未落位，于是要先摘再落。累积器问题解掉后这两个即可消失，剩下的
-``prepare_history_revision_sse_after_tool_step_save`` 是产品自己的 SSE 协议。
+假设尾轮尚未落位，于是要先摘再落。2026-09-10 已退役产品层重复维护的那份平行累积器
+（``FlopsRunner.on_chunk`` 曾自己另攒一份正文/思考/tool_call，现在统一读框架
+``Runner.stream_acc``）——但这两个函数本身**还没**删掉：`_finish_run` 是否能完全
+信任框架每步 `build_reply()` 已经落好尾轮（从而整个跳过这里的摘+落），还没有验证
+过"末步走 skip_llm 且 text/reasoning 皆空"这类边界（`Runner.build_reply` 默认在
+这种情况下返回 `None` 不落轮，而 `FlopsRunner.build_reply` 目前无条件返回字典，
+两者是否等价未经检验）。留作下一步。``prepare_history_revision_sse_after_tool_step_save``
+是产品自己的 SSE 协议，与累积器无关，会一直留着。
 
 ``land_final_assistant_message`` 是 2026-07-21 那个"继续生成内容拼两遍"bug 的
 案发地：它有三条互斥落位路径（新增 / 追加 / 覆盖），当时靠端到端才发现走错。

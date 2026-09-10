@@ -226,9 +226,10 @@ def test_flops_runner_retries_midstream_drop():
     assert retries[0].attempt == 1 and retries[0].partial_len == 1
     # 客户端拿到的就是 llm_retrying 帧
     assert '"llm_retrying"' in to_sse(retries[0])
-    # 框架落位 + 产品累积器都只剩重发后的完整正文（半截「你」已被复位丢弃）
+    # 框架落位 + 活体累积器都只剩重发后的完整正文（半截「你」已被复位丢弃——
+    # 框架 stream_llm 每次重试都换新 StreamAccumulator，不需要产品层另外复位）。
     assert r.assistant_text == "你好世界"
-    assert r.assistant_message == "你好世界"
+    assert r.stream_acc is not None and r.stream_acc.text == "你好世界"
 
 
 def test_flops_runner_retry_resets_dirty_state():
@@ -258,11 +259,11 @@ def test_flops_runner_retry_resets_dirty_state():
 
     assert _run(r.stream_llm()) is True
     assert llm.calls == 2
-    assert r.reasoning_message_content == "先想一下"          # 不是「先想先想一下」
-    assert r.assistant_message == "好了"
-    acc = r._accumulated_tool_calls
-    assert len(acc) == 1
-    assert acc[0]["function"]["name"] == "read_file"          # 不是「read_fileread_file」
-    assert json.loads(acc[0]["function"]["arguments"]) == {"path": "/a.txt"}
+    assert r.reasoning_text == "先想一下"          # 不是「先想先想一下」
+    assert r.assistant_text == "好了"
+    tool_calls = r.tool_calls
+    assert len(tool_calls) == 1
+    assert tool_calls[0].function.name == "read_file"          # 不是「read_fileread_file」
+    assert json.loads(tool_calls[0].function.arguments) == {"path": "/a.txt"}
     # TTS：半截音频作废（abort + 卸下合成器），重发的正文不再喂给它
     assert tts.aborted is True and r.tts_synth is None and tts.fed == []

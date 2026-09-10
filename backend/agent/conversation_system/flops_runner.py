@@ -660,14 +660,13 @@ class FlopsRunner(Runner):
         self.stream_initial_title: Any = None
         self._session_log: Any = None
         # ── 每步 LLM 流累积态（_k_prepare_step 每步复位）─────────────────
-        self.assistant_message = ""
-        self.reasoning_message_content = ""
+        # 正文/思考/tool_call 分片不在此重复累积——框架 self.stream_acc（活体
+        # StreamAccumulator）已经现攒；打断快照等需要"目前攒出了多少"的地方直接读它。
         self.reasoning_started_ts: Any = None
         self.reasoning_ended_ts: Any = None
         self._stream_finish_reason: Any = None
         self._last_step_usage: Any = None
         self._last_stream_usage_raw: Any = None
-        self._accumulated_tool_calls: List[Any] = []
         self.last_call_meta: Any = None
         self.call_messages: Any = None
         self.request_params: Any = None
@@ -950,14 +949,17 @@ class FlopsRunner(Runner):
         )
 
 
-    def _assistant_with_reasoning(self, content: str) -> Dict[str, Any]:
+    def _assistant_with_reasoning(self, content: str, reasoning: str = "") -> Dict[str, Any]:
         # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
         # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
         # （如挂起轮的 assistant），解决续起后刷新/接流时本轮挂起前消息丢失的问题。
         #
-        # 每步元信息（reasoning / 耗时 / last_call_meta）从 self 实例属性读。
+        # reasoning 显式传参（不读 self 状态）：调用方分属两种上下文——run 正常收尾读
+        # self.reasoning_text（框架已提交，含静默救回的提升结果），打断快照读
+        # self.stream_acc.reasoning（活体，流未走完时 reasoning_text 可能还没提交）。
+        # 两处口径不同，逼调用方显式传值好过这里悄悄读错一个。
         d: Dict[str, Any] = {"role": "assistant", "content": content or "", "run_id": self.chat_run_id}
-        _rc = self.reasoning_message_content or ""
+        _rc = reasoning or ""
         if _rc.strip():
             d["reasoning_content"] = _rc
             _rs, _re = self.reasoning_started_ts, self.reasoning_ended_ts
@@ -1403,8 +1405,11 @@ class FlopsRunner(Runner):
 
     async def _finish_run(self) -> None:
         """run 收尾（inline 16335-16554 等价，steward 由 finalize 钩子接）。"""
-        assistant_message = self.assistant_message or ""
-        reasoning_message_content = self.reasoning_message_content or ""
+        # 读框架已提交的 self.assistant_text/reasoning_text（不是 self.stream_acc）：
+        # 到这里最后一步的流已正常走完，且静默救回若提升了思考为正文，只有
+        # self.assistant_text 反映提升结果（absorb_reply_rescue 直接改它，不回写 stream_acc）。
+        assistant_message = self.assistant_text or ""
+        reasoning_message_content = self.reasoning_text or ""
         _last_call_meta = self.last_call_meta
         _run_finalize.drop_kernel_appended_tail(self.chat_messages, self.chat_run_id)
         # 收尾 meta 对齐：并入运行期间别的写者（工具/端点手术写）落下的会话级字段，
@@ -1428,7 +1433,7 @@ class FlopsRunner(Runner):
             reasoning=reasoning_message_content,
             call_meta=_last_call_meta,
             continue_agent=self.continue_agent,
-            build_message=self._assistant_with_reasoning,
+            build_message=lambda text: self._assistant_with_reasoning(text, reasoning_message_content),
         )
         logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} 最终 assistant 落位: {_landed}")
         # [[ref:path:start-end:deviceId]] → 可点击 <flops_ref> 引用块
@@ -1558,9 +1563,15 @@ class FlopsRunner(Runner):
     def _persist_cancel_snapshot(self) -> None:
         """chat_v2 worker task.cancel() 收尾（内联 _persist_llm_stream_cancelled_snapshot
         与 _persist_tool_execution_cancelled_from_slot 的 kernel 版）：按取消时所处阶段
-        （dispatch 中 / LLM 流中带 tool 分片 / 纯文本）落打断快照。"""
-        assistant_message = self.assistant_message or ""
-        reasoning_message_content = self.reasoning_message_content or ""
+        （dispatch 中 / LLM 流中带 tool 分片 / 纯文本）落打断快照。
+
+        读 self.stream_acc（框架活体累积器）而非 self.assistant_text——流被打断时
+        stream_llm 永远不会走到"提交"那一句（CancelledError 直接上抛），self.assistant_text
+        仍是步顶重置的空值；stream_acc 是取消这一刻唯一还留着"攒到哪了"的地方。
+        """
+        _acc = self.stream_acc
+        assistant_message = (_acc.text or "") if _acc is not None else ""
+        reasoning_message_content = (_acc.reasoning or "") if _acc is not None else ""
         reasoning_started_ts = self.reasoning_started_ts
         reasoning_ended_ts = self.reasoning_ended_ts
         _last_call_meta = self.last_call_meta
@@ -1592,12 +1603,12 @@ class FlopsRunner(Runner):
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
             self._persist_after_interrupt()
             return
-        _atc = self._accumulated_tool_calls or []
+        _atc = _acc.tool_calls() if _acc is not None else []
         _tcd_snap: List[Dict[str, Any]] = []
         for _d in _atc:
-            _fn: Dict[str, Any] = _d.get("function") or {}
-            _name: str = (_fn.get("name") or "").strip()
-            _args: str = (_fn.get("arguments") or "").strip()
+            _fn = getattr(_d, "function", None)
+            _name: str = ((getattr(_fn, "name", None) or "") if _fn is not None else "").strip()
+            _args: str = ((getattr(_fn, "arguments", None) or "") if _fn is not None else "").strip()
             if not _name and not _args:
                 continue
             if not _args:
@@ -1611,7 +1622,7 @@ class FlopsRunner(Runner):
                         ensure_ascii=False,
                     )
             _tcd_snap.append({
-                "id": str(_d.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:12]}",
+                "id": str(getattr(_d, "id", None) or "").strip() or f"call_{uuid.uuid4().hex[:12]}",
                 "type": "function",
                 "function": {"name": _name or "unknown", "arguments": _args},
             })
@@ -1635,7 +1646,7 @@ class FlopsRunner(Runner):
         else:
             _body = ((assistant_message + "\n\n" + CHAT_INTERRUPT_MARK)
                      if assistant_message else CHAT_INTERRUPT_MARK)
-            _m_cancel = self._assistant_with_reasoning(_body)
+            _m_cancel = self._assistant_with_reasoning(_body, reasoning_message_content)
             self.chat_messages.append(_m_cancel)
             self._persist_after_interrupt()
 
@@ -2553,22 +2564,18 @@ class FlopsRunner(Runner):
         await self.emit(_ev.ToolResultDelta(index, {'set': {}}))
 
     def _reset_stream_state(self) -> None:
-        """本步 LLM 流累积态归零 —— 步顶（``_prepare_step``）与中途重发
-        （``on_llm_stream_retry``）**共用这一份清单**，两处各自维护必然漂移：
-        漏掉 reasoning_message_content 则重发的思考文本与半截拼成重复正文，漏掉
-        _accumulated_tool_calls 则半截 tool_call 参数与重发内容 ``+=`` 成非法
-        JSON，被用户按停止时原样写进打断快照。
+        """本步产品自维护状态归零（正文/思考/tool_call 分片本身不在此列——那是框架
+        ``self.stream_acc`` 的活儿，重试时框架自己在 ``stream_llm`` 换新的
+        ``StreamAccumulator`` 并重赋 ``self.stream_acc``，不需要这里插手）。
+        步顶（``_prepare_step``）与中途重发（``on_llm_stream_retry``）共用这一份清单。
 
         计时打点不在此列（步顶另行复位；重试时刻意保留，见 on_llm_stream_retry）。
         """
-        self.assistant_message = ""
-        self.reasoning_message_content = ""
         self.reasoning_started_ts = None
         self.reasoning_ended_ts = None
         self._stream_finish_reason = None
         self._last_step_usage = None
         self._last_stream_usage_raw = None
-        self._accumulated_tool_calls = []
 
     @override
     async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:
@@ -2592,7 +2599,10 @@ class FlopsRunner(Runner):
 
     @override
     async def on_chunk(self, chunk: Any) -> None:
-        """原始 chunk：计时打点 / usage 捕获 / 正文累积 / TTS 喂流。"""
+        """原始 chunk：计时打点 / usage 捕获 / TTS 喂流。正文/思考/tool_call 分片的
+        累积交给框架 ``self.stream_acc``（活体 ``StreamAccumulator``），这里不再另起
+        一份——历史上确实起过一份（供打断快照读"目前攒到哪了"），两份各自维护、
+        真出过一次漂移事故；现在打断快照直接读 ``self.stream_acc``。"""
         mark = self.mark_timing
         timings: Dict[str, Any] = self.step_timings or {}
         timing_on = bool(self.timing_enabled)
@@ -2648,7 +2658,6 @@ class FlopsRunner(Runner):
                 f"[{self.request_id}] [TEXT流式] "
                 f"{(txt or '').replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
             )
-            self.assistant_message = (self.assistant_message or "") + txt
             if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
                 self.reasoning_ended_ts = time.monotonic()
             if not self._timing_final_staged:
@@ -2681,24 +2690,7 @@ class FlopsRunner(Runner):
                         self._ts_first_thinking_ms_marked = True
                         if mark:
                             mark("first_thinking_ms")
-                    self.reasoning_message_content = (self.reasoning_message_content or "") + rchunk
                     break
-
-        # tool_calls 分片累积：供取消快照复原"打断时已生成到哪"
-        if has_tool and delta is not None:
-            acc = self._accumulated_tool_calls
-            for tc in delta.tool_calls:
-                i = getattr(tc, "index", len(acc))
-                while len(acc) <= i:
-                    acc.append({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                if getattr(tc, "id", None):
-                    acc[i]["id"] = tc.id
-                fn = getattr(tc, "function", None)
-                if fn is not None:
-                    if getattr(fn, "name", None):
-                        acc[i]["function"]["name"] += fn.name
-                    if getattr(fn, "arguments", None):
-                        acc[i]["function"]["arguments"] += fn.arguments
 
     @override
     async def before_tool(self, call: Any) -> ToolGate:
@@ -3046,12 +3038,9 @@ class FlopsRunner(Runner):
     @override
     async def on_cancelled(self) -> None:
         """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 简单尾注 + 落库。"""
-        if (
-            self._in_dispatch
-            or self.assistant_message
-            or self.reasoning_message_content
-            or self._accumulated_tool_calls
-        ):
+        _acc = self.stream_acc
+        _acc_has_output = _acc is not None and (_acc.text or _acc.reasoning or _acc.tool_calls())
+        if self._in_dispatch or _acc_has_output:
             self._persist_cancel_snapshot()
             return
         # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
@@ -3120,15 +3109,18 @@ class FlopsRunner(Runner):
 
     @override
     def absorb_reply_rescue(self) -> None:
-        """救回步的产出没经过流式通道 —— 每步累积器必须跟上，否则收尾重落位会用流式累积的
-        空正文把提升结果擦掉。"""
+        """救回步提升思考为正文时（基类 ``absorb_reply_rescue`` 直接改 ``self.assistant_text``，
+        不经过流式通道）：若救回前原始流正文是空的（``self.stream_acc.text`` 为空——它是
+        救回步真实收到过的流式 token，不受提升影响），说明这段提升出来的正文用户在线端
+        从没见过，补一帧 TextDelta 追上；已经见过的（如 content_prefill 拼接场景）不重复补。
+        """
         rescued = self.reply_rescue
         super().absorb_reply_rescue()
         if rescued is not None and rescued.get("applied") and not self.tool_calls:
-            if not (self.assistant_message or "") and (self.assistant_text or ""):
+            _acc = self.stream_acc
+            _raw_text = (_acc.text or "") if _acc is not None else ""
+            if not _raw_text and (self.assistant_text or ""):
                 self._emit_promoted_text = self.assistant_text
-            self.assistant_message = self.assistant_text or ""
-            self.reasoning_message_content = self.reasoning_text or ""
 
     async def _turn_end(self) -> TurnDecision:
         """收束点续跑判定（只在无工具步末进入 —— should_continue 的 had_tools 门禁

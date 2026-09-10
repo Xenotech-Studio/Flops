@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
+      "退役 flops_runner 平行流式累积器：框架暴露活体 StreamAccumulator，打断快照/静默救回改读它",
       "上下文压缩机制（读时裁剪 + 摘要触发规划）下沉进 flops_agent 框架，产品层收窄为配置与存储适配",
       "接入 DeepSeek V4 Flash Vision 直连（视觉模型，走 openai provider 保留图片 content、仅接受 base64）",
       "执行端基础工具包与工具分流归内核：工具登记时标路由，服务端不再维护执行端工具名单",

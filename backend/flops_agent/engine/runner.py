@@ -112,6 +112,15 @@ class Runner:
         self.finish_reason: Optional[str] = None
         self.usage: Any = None
         self.tool_calls: List[Any] = []
+        self.stream_acc: Optional[StreamAccumulator] = None
+        """本步流式尝试的活体累积器（:meth:`stream_llm` 置入，逐 chunk 现改）。
+
+        ``self.assistant_text`` / ``reasoning_text`` / ``tool_calls`` 只在流**正常走完**后
+        才从它提交（见 :meth:`stream_llm` 末尾）——``consume_stream`` 返回 ``False``（打断）
+        或抛 ``CancelledError`` 时都不会走到那一步，三个字段仍停在本步顶的重置值。取消 /
+        中途打断的收尾如果需要"目前已经攒出了多少"，读这个字段（``.text`` / ``.reasoning`` /
+        ``.tool_calls()``），不要在 ``on_chunk`` 里另起一份平行累积——那是两处各自维护、
+        迟早漂移的重复劳动，真实事故：产品层一度专门为打断快照场景手搓了一套。"""
         #: 续派：本步派发的是上一进程已经派出去过的调用；``{tool_call_id: 派发记录}``。
         #: 空 = 正常派发。见 :meth:`resume_dispatch_plan`。
         self.resuming: Dict[str, Dict[str, Any]] = {}
@@ -255,6 +264,7 @@ class Runner:
         self.reasoning_text = ""
         self.tool_calls = []
         self.finish_reason = None
+        self.stream_acc = None
 
         # 本步计划：常态调 LLM；恢复 / 桥接时直接派发已有调用；也可就此结束
         plan = await self.plan_step()
@@ -327,6 +337,7 @@ class Runner:
         while True:
             attempt += 1
             acc = StreamAccumulator()
+            self.stream_acc = acc
             try:
                 if not await self.consume_stream(request, acc):
                     return False               # 不再消费上游，尽早松开连接

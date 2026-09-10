@@ -93,6 +93,7 @@ def _mk_runner():
     r.reply_rescue = None            # 框架 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
     r.reply_rescue_attempts = 0
     r.resuming = {}                  # 框架续派态（同上）
+    r.stream_acc = None              # 框架活体 StreamAccumulator（同上）；各测试按需覆盖
     # 各测试按需覆盖。inbox 给一个空实现：框架默认 pending_input / pending_step_input
     # 会去 poll 它（产品那两个覆写已随 FlopsInbox 退役）。
     class _EmptyInbox:
@@ -273,8 +274,7 @@ def test_on_turn_end_drain_continues_and_emits():
     _orig_te = _frmod.task_event_injection_sse
     _frmod.task_event_injection_sse = lambda te: f"data: te:{te}\n\n"
     try:
-        ctx = _ctx(conversation={}, assistant_message="hi",
-                   reasoning_message_content="")
+        ctx = _ctx(conversation={})
         dec = _run(hooks._turn_end())
     finally:
         _frmod.task_event_injection_sse = _orig_te
@@ -300,8 +300,7 @@ def test_on_turn_end_injection_continues():
     _orig_store = _frmod._conversation_store
     _frmod._conversation_store = MagicMock()
     try:
-        ctx = _ctx(conversation={}, assistant_message="hi",
-                   request_start_time=0.0)
+        ctx = _ctx(conversation={}, request_start_time=0.0)
         dec = _run(hooks._turn_end())
     finally:
         _frmod._conversation_store = _orig_store
@@ -331,8 +330,7 @@ def test_on_turn_end_injection_precedes_task_events():
     _orig_store = _frmod._conversation_store
     _frmod._conversation_store = MagicMock()
     try:
-        ctx = _ctx(conversation={}, assistant_message="hi",
-                   request_start_time=0.0)
+        ctx = _ctx(conversation={}, request_start_time=0.0)
         dec = _run(hooks._turn_end())
     finally:
         _frmod._conversation_store = _orig_store
@@ -351,7 +349,7 @@ def test_on_turn_end_no_work_is_auto():
         return []
 
     hooks.pending_input = _types_cap.MethodType(_fake_pending, hooks)
-    ctx = _ctx(conversation={}, assistant_message="hi")
+    ctx = _ctx(conversation={})
     dec = _run(hooks._turn_end())
     assert dec.action is TurnAction.AUTO
     assert dec.should_continue(had_tools=True) is True    # tools dispatched → continue
@@ -405,11 +403,16 @@ def test_on_cancelled_noop_persist_without_store():
 
 
 def test_on_cancelled_prefers_cancel_snapshot_when_mid_stream():
-    """流中被打断（有已累积正文）→ 走 persist_cancel_snapshot，不补打断尾注。"""
+    """流中被打断（有已累积正文，即框架活体 stream_acc 非空）→ 走 persist_cancel_snapshot，
+    不补打断尾注。"""
+    from flops_agent.engine.stream import StreamAccumulator
+
     r = _mk_runner()
     called = {"n": 0}
     r._persist_cancel_snapshot = lambda: called.__setitem__("n", called["n"] + 1)
-    ctx = _ctx(assistant_message="半截")
+    acc = StreamAccumulator()
+    acc.text = "半截"
+    ctx = _ctx(stream_acc=acc)
     _run(r.on_cancelled())
     assert called["n"] == 1 and ctx.chat_messages == []
     print("test_on_cancelled_prefers_cancel_snapshot_when_mid_stream OK")
