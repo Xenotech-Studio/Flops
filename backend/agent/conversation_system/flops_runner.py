@@ -141,7 +141,11 @@ from agent.conversation_system.interrupt_helpers import (
     resolve_pending_interaction,
 )
 from agent.conversation_system.run_finalize import prepare_history_revision_sse_after_tool_step_save as _prepare_history_revision_sse_after_tool_step_save
-from agent.conversation_system.store import patch_conversation_root_meta, pop_root_meta_skill_user_injection
+from agent.conversation_system.store import (
+    append_conversation_attachment_to_root_meta,
+    patch_conversation_root_meta,
+    pop_root_meta_skill_user_injection,
+)
 from agent.llm_system.model_config import MODEL_PRICE_REFERENCE, get_conversation_model
 from agent.llm_system.auxiliary_model import get_auxiliary_model_id as _get_auxiliary_model_id
 from agent.llm_system.prompts import (
@@ -3021,6 +3025,21 @@ class FlopsRunner(Runner):
                         self.session.meta, url=_att_url, filename=_att_name, mime_type=_att_mime,
                         size_bytes=int(_sz) if isinstance(_sz, int) else None, source="agent",
                     )
+                    # 立刻写根 key（而非只改内存等 run 收尾）：本步之后只要还有下一步，
+                    # 下一步顶 _prepare_step 的 _refresh_meta_from_database 会用 Redis 里
+                    # 的旧 attachments 覆盖掉刚 append 的这条内存态，见函数 docstring。
+                    if redis_clients.redis_client_user is not None:
+                        try:
+                            append_conversation_attachment_to_root_meta(
+                                redis_clients.redis_client_user, self.conv_key,
+                                url=_att_url, filename=_att_name, mime_type=_att_mime,
+                                size_bytes=int(_sz) if isinstance(_sz, int) else None, source="agent",
+                            )
+                        except Exception as _att_persist_err:
+                            logger.warning(
+                                f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+                                f"附件立即落根 key 失败（将靠 run 收尾兜底，可能仍被下一步刷新冲掉）: {_att_persist_err}"
+                            )
                     _maybe_enqueue_video_preview(
                         user_id=self.user_id, conversation_id=self.conversation_id,
                         url=_att_url, filename=_att_name, mime_type=_att_mime,

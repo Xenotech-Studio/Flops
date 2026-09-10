@@ -2216,6 +2216,66 @@ def patch_conversation_root_meta(
     return True
 
 
+def append_conversation_attachment_to_root_meta(
+    r: Any,
+    conv_key: str,
+    *,
+    url: str,
+    filename: str,
+    source: str,
+    mime_type: Optional[str] = None,
+    size_bytes: Optional[int] = None,
+    created_at: Optional[str] = None,
+) -> bool:
+    """把一条附件立即 append 进 Redis 根 meta（读基线 + append + 写回），不等 run 收尾的窄 patch。
+
+    背景：``on_tool_result`` 对 ``session.meta["attachments"]`` 的 append 只改内存
+    ——工具步收尾（``_prepare_step`` 之后的 ``on_step_end``）与 run 收尾的手术写都只
+    patch 白名单字段（``updated_at`` / usage 等），不含 ``attachments``；本步之后只要
+    还有下一步（几乎总有——模型上传完常再确认一句），下一步顶 ``_prepare_step`` 的
+    ``_refresh_meta_from_database`` 会用 Redis 里的旧 ``attachments`` 整字段覆盖回内存，
+    把刚 append 的这条**悄悄冲掉**（本函数即为该 bug 的修复：2026-09-11 排查 colmap4d
+    交付包链接未生成附件卡片，定位到这条链路——工具结果 ok/success 判定本身没问题，
+    问题是 append 从未落过 Redis）。
+
+    套用与 ``patch_conversation_root_meta`` 相同的"读根 key 基线 + 立刻写回根 key"
+    套路，让 append 在工具结果落地的当下就成为 Redis 上的事实，后续任何刷新读到的
+    都已经是含新附件的版本。去重按 URL（``_append_conversation_attachment`` 语义）。
+
+    返回是否找到并写入了根 key（key 不存在/解析失败 → False；写入本身对空 url 静默
+    跳过，与 ``_append_conversation_attachment`` 一致，此时同样返回 False）。
+    """
+    if not (url or "").strip():
+        return False
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return False
+    user_id, conversation_id = parsed
+    if not r.exists(conv_key):
+        return False
+    raw = _decode_redis(r.get(conv_key))
+    if not raw:
+        return False
+    try:
+        meta = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    meta = cast(Dict[str, Any], meta)
+    # 延迟导入：message_normalize 模块级 import agent.tools.executor_routing →
+    # agent.tools（package __init__）→ agent.tools.navigation 又 import 本模块的
+    # patch_conversation_root_meta，顶层 import 会成环；函数内导入避开。
+    from agent.conversation_system.message_normalize import _append_conversation_attachment  # pyright: ignore[reportPrivateUsage]
+    _append_conversation_attachment(
+        meta, url=url, filename=filename, mime_type=mime_type,
+        size_bytes=size_bytes, source=source, created_at=created_at,
+    )
+    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    _hs_double_write_conv(user_id, conversation_id, meta)
+    return True
+
+
 #: 布局字段对（值与 seq 同生共死，任何合并/剔除都必须整对处理）。
 #:
 #: 这两个字段的唯一真相是会话根 key：HTTP 端点 ``POST /api/conversations/{cid}/cowriter_layout``
