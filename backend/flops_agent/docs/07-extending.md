@@ -64,9 +64,13 @@ runtime = Runtime(llm=my_llm, agent=agent)
 
 这套组件目前不是 `Runtime(...)` 的一个开关，必须由产品 Runner 或产品的会话编排层接入。产品需要提供模型可用上下文窗口、摘要调用的 LLM 路由、`CompactionStore` 和何时允许落摘要；框架组件负责 CJK 感知估算、保留最近消息、工具调用边界对齐、摘要质量检查与切分规划。不要把摘要覆盖当作删除 `Session.messages`：原始历史仍是可审计、可重新投影的事实。
 
+这也是一个刻意不把代码片段伪装成“一行开启”的地方。当前公开 API 没有一个已经装好以上选择的 `Runtime(compaction=True)`；把任意一个示例参数写成那样都会误导读者。第 4 篇的投影覆写是今天最短的正确入口，完整压缩接线的冗长度已记录为设计观察。
+
 ## 远程执行器
 
 当工具必须在另一台机器运行，注入实现 `async execute(call, ctx)` 的 `ToolExecutor`。它可以把调用通过 HTTP/WS 发送给执行端，并用 `ctx.stream_sink({"op": "append", ...})` 回送增量；框架会转成 `ToolResultDelta`。停止时用 Run 的 `on_stop()` 取消远端任务，恢复时利用 `ctx.record_dispatch()` / `ctx.resume_of` 防重发。
+
+`ToolContext` 已经带有 `run_id`、`tool_call_id`、`runtime` 和 `session`；远程适配器可用它们记录自己的任务 id，并在确认 Run 仍在本进程后为其注册停止回调。不要把 WebSocket、设备发现、认证 token 或产品账户对象塞进框架实体：把它们留在执行器适配器或 `Runtime.start(..., context=...)` 的产品上下文中。
 
 工具目录、分包、能力过滤和执行端路由可放在 `ToolRegistry`；完整的 server/执行端边界见下一篇示例。框架只规定调用与生命周期，不规定你的传输、设备发现或账户授权。
 

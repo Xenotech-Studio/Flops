@@ -7,7 +7,7 @@
 关闭浏览器连接只是不再订阅，默认不会取消工作。真正的取消应调用 Run 或 Runtime：
 
 ```python
-# 已经知道 run id / 拿着运行把手
+# 手里已有运行把手时
 await run.stop()
 
 # 按会话取消；本进程优先，接有 RunStore 时也会写共享停止意愿
@@ -15,6 +15,8 @@ stopped_run_id = await runtime.stop_session("conv-42", owner_id="u-7")
 ```
 
 Runner 会在 chunk 和工具边界检查停止请求，随后发出 `Cancelled` 并以 `RunStatus.STOPPED` 收束。远程执行器还要把停止传播给自己的任务系统：可在产品的调度代码中用 `runtime.runs.get(ctx.run_id).on_stop(...)` 为已派发任务登记取消回调（先确认该 run 存在）。不要把 HTTP disconnect 当作唯一取消信号。
+
+新代码优先使用 `stop_session()`：它既能命中本进程的 Run，也会在支持停止意愿的 `RunStore` 中请求另一个 worker 停止。较早的 `runtime.stop(session_id)` 只查本进程，适合确实已持有本地运行态的低层调用。`Run.stop()` 也是请求而不是强杀：它让框架在检查点整理历史、发终止事件并唤醒订阅者；外部执行器需要利用 `Run.on_stop()` 主动终止正在跑的远端任务。
 
 ## 挂起：工具需要人来决定
 
@@ -39,6 +41,8 @@ run = runtime.start(session, Query.answer(answers))
 ```
 
 框架把这份回答变成先前工具调用的工具结果，再让模型继续。回答本身不会伪装成一条普通 user 消息。对于自定义交互类型，继承 `Runner.resolve_interaction(pending, query)`，把产品的“批准/拒绝”语义变成该工具的结果；返回 `None` 表示现在还不能解决，挂起标记保留。
+
+如果这时没有待答交互，或同一回答被重复提交，框架不会调用模型，而是以 `LoopFinished(reason="no_pending_interaction")` 正常收束。HTTP 产品应把这种技术上正常的空结果翻译成“该确认已过期或已处理”的用户可读响应；不要把它当作模型故障重试。
 
 如果决策只会等待数秒、你确实希望保持连接，`Runner.after_execute()` 可以返回 `Interaction.wait_for(waiter)`；长期等待应选择 `Interaction.suspend(...)` 或 `InteractionRequest`，释放这轮连接与 worker。两者的区别是：`InteractionRequest` 是工具 handler 的“请用户回答”结果，会自动建立可续答的标记；`Interaction` 是 Runner 在工具已执行后作出的流程决定。
 

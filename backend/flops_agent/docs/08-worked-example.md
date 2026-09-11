@@ -21,6 +21,8 @@ python backend/flops_agent/docs/sample_product/local_executor.py
 
 `handle_chat_request()` 是第 3 篇的正确端点形状：加载 `Session`，将 HTTP 输入翻成 `Query`，调用 `runtime.start()`，然后 `async for line in runtime.sse_stream(run)`。端点没有 agent 循环；连接断开也不影响 Run。
 
+它没有实现“带旧 `run_id` 的重连端点”：演示的 `handle_chat_request()` 总是发起新 Run，`frontend.html` 则只展示浏览器怎样保存实时 cursor。这是有意不伪造完整传输层，而不是框架已经自动完成 run 路由。要加入重连，产品需要认证 run、在本 worker 找到活 Run 或实施共享路由，并采用第 3 篇说明的回放游标策略。
+
 `SampleRunner.before_tool()` 是第 7 篇的策略扩展示例。它在 `ToolExecuting` 之前拒绝危险命令；拒绝会作为工具结果交还模型，而不是把安全判断塞进执行器之后。
 
 `ExecutorAdapter` 是 server 侧 `ToolExecutor` seam。为了单文件可跑，它内联模拟执行并通过 `ctx.stream_sink` 产生输出；其注释说明换成 WebSocket 转发时唯一需要替换的位置。`local_executor.py` 则展示真正执行端应认的 `run_tool`、`tool_delta` 与 `cancel_tool` 消息形状；它没有和 `server.py` 建立真实的 socket 连接。
@@ -32,6 +34,8 @@ python backend/flops_agent/docs/sample_product/local_executor.py
 ## 用它作为你的起点
 
 先复制 `build_runtime()` 的装配形状和 `handle_chat_request()` 的端点形状，随后逐项替换：内存数据库 → 你的 Database，内存 RunStore → 共享 RunStore，内联执行器 → 远程 ToolExecutor，脚本化 LLM → 你的 `LLMStreamClient`。每换一项，都保留框架的 `start → subscribe/SSE` 主线。
+
+不要把示例中 `InMemoryDatabase`、`InMemoryRunStore` 或 `SafetyInspector` 的简短实现原样带到生产。它们分别只证明协议语义、运行生命周期和门禁位置；生产存储、鉴权、审计规则以及 HTTP/WS 传输仍是产品层责任。
 
 示例的回归测试位于 `backend/tests/test_sample_product.py`；它确保示例一直与公开 API 同步。
 

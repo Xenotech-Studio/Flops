@@ -26,6 +26,18 @@
 
 `Agent` 表示“这个助手是谁”：人设、模型偏好和记忆。它不同于 `Runtime`：同一套数据库、模型客户端和执行器可以服务多个不同的 Agent。`Event` 则是框架对外说话的类型化词汇；下一篇会用到它。
 
+它们的生命周期不同，这正是它们拆成不同对象的理由：
+
+| 对象 | 通常活多久 | 不该放进去的东西 |
+|---|---|---|
+| `Runtime` | 一个进程 / 一个应用实例 | 某位用户本轮的输入、临时 UI 状态 |
+| `Agent` | 一个人设的配置存续期 | 数据库连接、某场对话的可变历史 |
+| `Session` | 可跨请求、跨进程保存 | 后台 task、HTTP 连接 |
+| `Query` | 一次入口调用 | 整段既有历史、重连游标 |
+| `Run` / `Runner` | 一轮执行 | 作为下一轮的长期真相 |
+
+当前一个 `Runtime` 在构造时接收一个 `agent`；如果产品要按请求选择人设，必须让产品层先选好 Agent，再显式用 `runtime.with_overrides(agent=chosen_agent)` 派生运行时，或为该人设装配 Runtime。不要把“当前 Agent”塞进全局变量或 Session 的临时字段。这个按请求选择入口还不够直接，设计观察中有记录。
+
 ## 最小的服务端生命周期
 
 ```python
@@ -38,6 +50,17 @@ async for delivery in run.subscribe():
 ```
 
 `start()` 创建后台任务后立即返回。即使没有调用 `subscribe()`，Runner 也会完成模型和工具工作；即使这个订阅者断开，另一个订阅者仍可接入同一个 `Run`。
+
+`Query` 只表示这次**新增**的内容。常见入口因此很少：
+
+```python
+runtime.start(session, Query.text("新的问题"))   # 用户说话
+runtime.start(session, Query.answer({"approved": True}))  # 回答一个已挂起的交互
+runtime.start(session, Query.event({"kind": "job_finished"}))  # 外部系统事件
+runtime.start(session)  # 不加新内容：基于现有历史续写或重新生成
+```
+
+最后一种不是漏传参数。重新生成先修改 `Session`（例如截掉旧回答），再以空 Query 启动；框架从历史形状决定怎样落位，避免 `regenerate=True` 之类会和真实历史脱节的标志位。
 
 ## 一轮是如何前进的
 

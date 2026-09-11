@@ -23,6 +23,8 @@ async for _ in run.subscribe():
 
 `InMemoryDatabase` 是完整语义的参考实现，适合示例和测试；它随进程消失，不能作为生产存储。
 
+实现自己的 `Database` 时，不必模仿框架的对象结构；实现这一组同步原语即可：`load_meta`、`load_messages`、`count_messages`、`append_messages`、`truncate_messages`、`replace_message`、`patch_meta` 与 `create_session`。它们都以 `session_id` 和可选 `owner_id` 定位；需要解密的读写还会收到原样透传的 `keys`。`load_session()`、`save_session()` 和 Runner 的常规持久化会把同步工作移出事件循环；但运行态元数据的低层 `patch_meta()` 调用仍可能在当前线程发生。因此网络型后端必须自行提供快速、非阻塞的适配，不能把慢 RPC 直接实现为这些同步方法。
+
 ## RunStore 保存 Run
 
 `Database` 回答“这场对话说过什么”；`RunStore` 回答“这一轮跑到哪里、浏览器该补哪些输出”。接上 `Runtime(run_store=my_store)` 后，框架会在创建 Run 时登记元数据、在每次日志段完成时保存它、结束时标记终态。
@@ -36,6 +38,8 @@ runtime = Runtime(
 ```
 
 跨进程的重连、停止意愿和重启恢复都依赖 RunStore 的相应可选能力。`InMemoryRunStore` 适合单进程演示和协议测试；生产实现通常用共享存储，并保证 `append_chunks()`、`buffer_range()` 和状态更新按同一 run id 工作。进程真正退出后，内存实现不能提供恢复所需的数据。
+
+这里的“可选”是实打实的能力分级，而不是一句配置说明：只实现日志与终态，框架仍能在当前进程运行；再实现最新 run 索引和停止意愿，才能跨 worker 请求停止；再实现活动 run 枚举、恢复计数与派发登记，才有可靠的重启恢复与避免工具重复派发。把这些能力拆成可发现的协议是未来可改善之处，当前部署前请逐项对照第 5、6 篇。
 
 ## Session 的安全编辑
 

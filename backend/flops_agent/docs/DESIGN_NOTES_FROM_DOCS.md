@@ -11,3 +11,6 @@
 7. 框架的上下文压缩组件（`ProjectionConfig`、`CompactionPolicy`、`CompactionStore`）已具备大量通用机制，但未由 `Runtime` 或默认 `Runner` 接线。文档无法给出“打开压缩”的最短正确路径，只能要求产品自行组合窗口解析、摘要 LLM 路由、存储和 `project_messages()`；这使一个应属于框架主能力的采用路径仍显得过长。
 8. `sample_product` 名义上展示 server、执行端和前端三角色，但只有 server 与执行端是可运行 self-demo；没有实际 HTTP/WS 接线，HTML 不能直接连到 `server.py`。它很适合作为 seam 形状参考，却无法充当“复制即得三进程产品”的 Quick Start，示例边界应更明确或补一个真正可启动的传输适配层。
 9. `Runtime.with_overrides()` 的派生配置没有默认保留原 Runtime 的 `agent`、`inbox`、`wire` 和部分运行策略。它可以显式传 `agent=...`，但在已有 Agent 的 Runtime 上仅覆写模型会静默丢失身份；这与“仅改少数配置”的命名承诺不一致。
+10. SSE 教程需要先解决“凭什么找到同一个 Run”才能谈 cursor：`Runtime.sse_stream()` 接受的是活的 `Run`，虽然本进程可经公开的 `runtime.runs.get(run_id)` 取得它，但没有一个公开的、由 `RunStore` 按 `run_id` 水合只读回放 Run 的门面。因此跨 worker/已结束 run 的重连主路径只能留在产品层，框架难以给出完整且安全的端点教程。
+11. 默认 `WireCodec` 为实时 Delivery 注入 `cursor`，但回放 Delivery 不携带位置字段；同时 Run 结束也没有默认的“已回放至 cursor N”帧。客户端在只收到回放且连接立即结束时无法只凭标准 wire 持久化可靠游标，必须自行改 codec 或加产品帧。将游标作为每种 Delivery 的统一协议字段会让重连契约更完整。
+12. `Runtime.recover()` 中重新使用旧 `run_id` 是正确恢复的关键，但 `Run` 构造同时调用 `RunStore.create_run()`；存储实现必须自行让同 id 创建保持日志与派发记录。这个隐含的幂等要求没有进入类型或方法命名，容易让新的持久化实现为了“创建”而覆盖正待恢复的证据。

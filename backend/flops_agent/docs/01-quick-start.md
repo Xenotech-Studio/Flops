@@ -1,6 +1,18 @@
 # 1. 五分钟跑起一个 agent
 
-先得到一个能工作的 agent，再解释它为何要有那么多部件。这个例子会请求一个 OpenAI 兼容的流式模型；框架随包提供的 `SampleDeepseekClient` 默认连 DeepSeek。
+先得到一个能工作的 agent，再解释它为何要有那么多部件。先运行随文档提供的确定性示例，不需要账号、网络或模型 key；随后再把同一条最小路径换成真实模型。框架随包提供的 `SampleDeepseekClient` 默认连 DeepSeek。
+
+## 先运行离线示例
+
+从仓库根目录执行：
+
+```bash
+python backend/flops_agent/docs/sample_product/server.py
+```
+
+你会看到 `text_delta`、工具开始与结束、`loop_finished` 等 SSE 帧。这个程序故意使用脚本化 LLM：它稳定地展示一轮纯文本、一轮工具调用，以及 `Agent` 的记忆，而不把第一次学习变成配置云服务的练习。
+
+这里的 `server.py` 是**进程内 server 演示**，不是已经监听端口的 Web 服务。第 8 篇会把它、独立执行端和浏览器参考页逐一对上；现在只要知道它是后面全部文章反复使用的可运行参照即可。
 
 ## 安装
 
@@ -38,13 +50,7 @@ asyncio.run(main())
 
 运行 `python hello.py`。你会看到文字逐段出现。`ask()` 是一次性问答的便利入口：它在内部创建临时 `Session`、启动 `Run`，但只把事件交给你。它适合命令行和原型；浏览器或 API 服务接下来应使用 `start()`，因为它还需要重连游标和取消把手。
 
-没有 DeepSeek key 也可以先验证完整离线路径：
-
-```bash
-python backend/flops_agent/docs/sample_product/server.py
-```
-
-它默认使用脚本化模型，展示文本、工具、安全门禁和记忆；设置 `DEEPSEEK_API_KEY` 后同一文件还会真正请求模型。
+同一个 `server.py` 在设置 `DEEPSEEK_API_KEY` 后还会额外演示真实模型调用；离线的脚本化部分仍保留，所以它既可作教程，也可作回归样例。
 
 ## 从脚本变成服务
 
@@ -63,7 +69,7 @@ async def chat(session_id: str, user_id: str, text: str):
         yield delivery
 ```
 
-`my_llm` 只需要实现 `async acompletion(**kwargs)` 并返回异步 chunk 流。`get_weather` 可以是普通同步或异步 Python 函数；框架会从函数签名生成工具 schema 并用默认执行器调用它。
+`my_llm` 只需要实现 `async acompletion(**kwargs)` 并返回异步 chunk 流。`get_weather` 可以是普通同步或异步 Python 函数；框架会从函数签名生成工具 schema 并用默认执行器调用它。`load_session()` 默认会在会话不存在时创建空的 `Session`，所以这段代码可直接作为新会话入口。
 
 此时你已经看到了框架最重要的形状：`start()` 立即返回，`subscribe()` 只是观察。下一篇解释为什么这不是一个普通的 async generator。
 
