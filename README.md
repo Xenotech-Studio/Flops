@@ -119,7 +119,7 @@ cd FlopsWeb && npm install && npm run dev
 
 循环本体在框架 `backend/flops_agent`（`Runner.drive` / `loop` / `run_step`），Flops 只覆写钩子；每一步在生产代码里
 落在哪见 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md) 第四站起，框架设计见
-[backend/flops_agent/docs/ARCHITECTURE.md](backend/flops_agent/docs/ARCHITECTURE.md)。
+[backend/flops_agent/docs/README.md](backend/flops_agent/docs/README.md)。
 
 ### 工具系统
 

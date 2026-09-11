@@ -1,7 +1,7 @@
 <!-- 客户端（frontend 层）—— SSE 消费 + 断线重连游标 + 取消按钮。
 
-  内核在这一层什么都没规定：客户端看到的是 wire 字节，而 wire 格式是产品定义的
-  （内核事件是 Python 对象，server 的 _sse 把它序列化成 JSON）。所以 frontend
+  框架在这一层只提供标准 wire：客户端看到的是 SSE 字节，产品可选择直接采用或自定义
+  （框架事件是 Python 对象，server 的 Runtime.sse_stream 把它序列化成 JSON）。所以 frontend
   必须知道一套「事件 type 表」+「断线重连回传哪个游标」的约定 —— 这套约定今天
   由每个产品自定义。GAP 标注见下。 -->
 <!doctype html>
@@ -31,10 +31,8 @@ let controller = null;
 async function send() {
   const text = document.getElementById("text").value;
   controller = new AbortController();
-  // GAP-5（wire 协议）：POST body 形状、SSE 帧的 type 名、done/error 的表达，
-  // 全是产品与 frontend 之间的私有约定。内核没有规范的「客户端契约」文档或
-  // 生成器 —— 换一个采用者，frontend 要重新对齐一套。候选：内核给一份 wire
-  // schema（事件 type 表 + 重连字段名），前后端共用。
+  // POST body 与 URL 是产品协议。标准框架事件使用稳定的 snake_case type；若产品
+  // 自定义 codec 或 ProductEvent，这里的 switch 同步由产品维护。
   const resp = await fetch(`/chat?session=demo&from_cursor=${lastCursor}`, {
     method: "POST",
     body: JSON.stringify({ text }),
@@ -59,8 +57,8 @@ async function send() {
 }
 
 function handleEvent(ev) {
-  // 事件 type 表由产品定义（server 的 _sse 里 type(event).__name__）。frontend
-  // 硬编码这套名字 —— TextDelta/ToolResult/LoopFinished/... 换产品就得重映射。
+  // 标准 WireCodec 使用 text_delta、tool_result、loop_finished 等 type；自定义 codec
+  // 时按产品协议映射。
   if (ev.cursor !== undefined) lastCursor = ev.cursor;
   if (ev.type === "ProductEvent" && ev.run_id) runId = ev.run_id;
   log(`${ev.type}: ${ev.repr || ""}`);

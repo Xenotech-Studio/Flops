@@ -4,7 +4,7 @@
 UI 显示「服务器热更新中」短 banner 后无缝恢复。
 
 服务端续跑的编排在框架：`Runtime.shutdown()`（SIGTERM 时打断不终结）与 `Runtime.recover()`（启动时枚举被打断的
-run、断路器、后台调度），产品层钩子的写法见 [flops_agent/docs/RECOVERY.md](../backend/flops_agent/docs/RECOVERY.md)；
+run、断路器、后台调度），产品层钩子的写法见 [flops_agent/docs/06-recovery.md](../backend/flops_agent/docs/06-recovery.md)；
 run 在 Flops 里怎么起、怎么订阅见 [CHAT-REQUEST-WALKTHROUGH.md](./CHAT-REQUEST-WALKTHROUGH.md) 第二到第四站。本文只讲
 别处没有的三件事：**SSE 协议上的两帧**、**FlopsWeb 的重连**、**执行端长工具不被切**。
 

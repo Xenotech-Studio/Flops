@@ -5,8 +5,8 @@
 跑：``python server.py``。
 
 这一层的职责是**接线**：把框架的机制（执行、投递、持久化、打断、恢复）接上具体
-部署事实（用哪个库、密钥从哪来、HTTP 长什么样）。凡是这里出现了本该是机制的
-东西，都标了 ``GAP:``（汇总见 ../TODO.md）。
+部署事实（用哪个库、密钥从哪来、HTTP 长什么样）。它是文档第 8 篇的可运行参照，
+而不是可直接用于生产的 HTTP 服务。
 
 对照 Flops：真实 server.py 就是这个形状，只是 InMemory* 换 Redis/SQLite、
 ScriptedLLM 换 litellm 包装、进程内执行器换成 WS 转发到 local_executor 进程。
@@ -202,9 +202,8 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
     """聊天端点。**没有循环**：起一个 run 就订阅，执行在后台继续，订阅者断线不
     影响那个 run —— 框架「执行与订阅分离」的直接结果。"""
     session = await runtime.load_session(session_id, owner_id=owner_id)
-    # GAP-2（贡献分派）：真实产品这里有意图分派层（新消息/重答/继续/续跑…）。
-    # 最小示例只有新消息 → 一个 Query。会话实体操作已是框架词汇，但「HTTP 请求
-    # 翻成哪种意图」是产品协议，不该框架化 —— 见 ../TODO.md。
+    # 最小示例只有“新用户消息”这一种产品意图。真实产品要先把 HTTP 请求分派为
+    # 新消息、重答、续写或恢复；这种请求协议仍属于产品层。
     query = Query(content=text, by=Contributor.USER)
     run = runtime.start(session, query, context={"owner_id": owner_id})
     # 真实产品在这里先发 prelude 帧（v2_run/run_id），略。
@@ -212,25 +211,23 @@ async def handle_chat_request(runtime: Runtime, session_id: str, text: str,
         yield line          # 标准端点体：注入槽 runtime.wire 序列化 + 重连游标注入
 
 
-async def handle_cancel(runtime: Runtime, session_id: str) -> Dict[str, Any]:
-    """取消端点：把「停这场对话」翻成框架 run.stop()。
+async def handle_cancel(runtime: Runtime, session_id: str, *, owner_id: str = "u1") -> Dict[str, Any]:
+    """取消端点：按会话请求框架停止当前 run。
 
-    GAP-3（按会话取消）：框架只有 run.stop()（按 run 打断）；「这场对话当前的 run
-    是哪个」要产品自己 runs.find(session_id) 再 stop，跨进程时还要自己 session→run
-    映射后写 store.request_stop。候选：Runtime.stop_session(session_id) 收掉这两步。
+    ``Runtime.stop_session`` 先处理进程内 run；接有共享 RunStore 时还会写停止意愿，
+    让实际执行该 run 的 worker 在轮询时收尾。
     """
-    run = runtime.runs.find(session_id)
-    if run is not None:
-        await run.stop()
-        return {"stopped": True, "run_id": run.id}
-    return {"stopped": False, "note": "no in-process run; would write store intent"}
+    run_id = await runtime.stop_session(session_id, owner_id=owner_id)
+    if run_id is not None:
+        return {"stopped": True, "run_id": run_id}
+    return {"stopped": False, "note": "no active run"}
 
 
 async def on_startup(runtime: Runtime) -> int:
     """进程启动：把上一进程被打断的 run 接着跑。编排全在框架 recover，产品只给
     两个部署钩子（怎么重起跑、熔断放弃时清什么）。"""
     async def _resume(meta):
-        pass   # GAP-4：怎么重起跑（密钥来源/session 重建）是部署事实，见 ../TODO.md
+        pass   # 部署必须在这里重建会话、密钥与请求入口；见 ../06-recovery.md。
 
     return await runtime.recover(_resume, on_gave_up=lambda meta: None)
 

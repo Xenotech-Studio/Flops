@@ -1,7 +1,7 @@
 # TODO — flops_agent 待办（唯一来源）
 
-框架演进的全部待办收在这一份。别处（ARCHITECTURE §6、sample_product 的 `# GAP:`
-标记）只指向这里，不复列 —— 关一个缺口只改这一处。
+框架演进的全部待办收在这一份。文档系列与 `sample_product` 只指向这里，
+不复列 —— 关一个缺口只改这一处。
 
 分三类：**框架新增能力**（框架还没有）、**产品→框架对齐**（产品自铸了框架该有
 的东西）、**文档欠账**。末尾附「非缺口」清单（确认留产品层，记录以免误判复发）。
@@ -35,7 +35,7 @@ recovery 全部改调 `Runtime.clear_session_active_run`（reason 区分 stale/f
 
 
 ### 身份组装（`Agent.persona` / `Runner.build_system_prompt`）/ 多人设 `session.agent`　`[P1~P3 ✅ 2026-09-07；余 P4]`
-形状见 ARCHITECTURE §2.5 Agent 与 §3.1 Runner。形状已定型：Agent 是纯提供者
+形状见文档系列第 2、7 篇。形状已定型：Agent 是纯提供者
 （`persona()` / `recall()` 两个覆写点 + tools/model 数据），Runner 从 Agent 读并经
 可覆写的 `build_system_prompt()` 组织 system、`build_request` 装配请求 —— Agent 不吃
 request。Flops 已走通：`FlopsAgent.persona` 动态读 SOUL（SOUL 属记忆命名空间，无静态
@@ -73,7 +73,7 @@ server 与执行端的契约，全部 `route=ROUTE_EXECUTOR` + 执行端自报�
 未改成实现框架 basic 包的同名工具；`local_stat_file` 在产品名单里有名无 schema（历史遗留）。
 
 ### 人在回路归框架（`InteractionRequest` / `ANSWER` 续起）　`[✅ 2026-09-08]`
-挂起与续起从产品 staging 收进框架（ARCHITECTURE §2.7）：工具 handler 返回
+挂起与续起从产品 staging 收进框架（见文档系列第 5 篇）：工具 handler 返回
 `InteractionRequest(kind, payload)` → 框架记标记、截尾（改动条单独重写）、发
 `InteractionRequested` + `Suspended`；回应以 `Query(by=Contributor.ANSWER)` 起 run，首步
 `Runner.apply_answer` 经 `resolve_interaction` 覆写点翻成工具结果注入（缺挂起调用补合成调用、
@@ -163,7 +163,7 @@ run_step / stream_llm / rescue / persist）与「策略钩子」没有形式上�
 ## 三、文档欠账
 
 ### 标准恢复配方　`[✅ 2026-07-24]`
-`docs/RECOVERY.md` 已交付：框架已做的（枚举/断路器/调度/关停位）、产品层两钩子的
+`docs/06-recovery.md` 已交付：框架已做的（枚举/断路器/调度/关停位）、产品层两钩子的
 标准形态（resume 自调用 + internal_resume 语义 + 密钥监护配方 + resume_failed
 终态纪律；on_gave_up 一行框架清标）、启动顺序与"测试进程勿跑真 recover"的坑。
 

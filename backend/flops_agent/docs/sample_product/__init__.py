@@ -5,5 +5,5 @@
 - ``frontend.html``     客户端：SSE 消费 + 断线重连游标 + 取消按钮
 
 三者**不 Python 相互 import**，只靠 HTTP/WS 通信（每个都 ``python xxx.py`` 直接跑）。
-写这个示例的价值在照出「产品被迫手写机制」的每处缝，标了 ``GAP:``，汇总见 ../TODO.md。
+阅读入口和逐文件导读见 ``../08-worked-example.md``；框架待办只见 ``../TODO.md``。
 """
