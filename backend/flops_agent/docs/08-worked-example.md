@@ -13,6 +13,8 @@ python backend/flops_agent/docs/sample_product/local_executor.py
 
 第一个命令默认使用确定性的 `ScriptedLLM`，所以不需要网络或 API key；设置 `DEEPSEEK_API_KEY` 后还会展示真实模型调用。第二个命令是独立的执行端 self-demo。`frontend.html` 是 SSE 消费、保存 cursor、重连和取消按钮的最小浏览器端示意，不需要也不应 import Python server。
 
+这里的“示例产品”有三个角色，不是已经绑定端口的完整 Web 应用：`server.py` 是可运行的进程内 server 演示，`local_executor.py` 是可运行的执行端演示，HTML 假定产品已经实现 `/chat` 和 `/cancel`。把它们接成真实的 HTTP/WS 三进程部署，正是产品层需要补上的传输与认证工作。
+
 ## 将概念对回代码
 
 `server.py` 的 `build_runtime()` 是第 1、2 篇的启动装配点：它选择 LLM、`InMemoryDatabase`、`InMemoryRunStore`、工具 schema、执行器和 `SampleRunner`。真实产品只应在这里替换部署事实。
@@ -21,7 +23,7 @@ python backend/flops_agent/docs/sample_product/local_executor.py
 
 `SampleRunner.before_tool()` 是第 7 篇的策略扩展示例。它在 `ToolExecuting` 之前拒绝危险命令；拒绝会作为工具结果交还模型，而不是把安全判断塞进执行器之后。
 
-`ExecutorAdapter` 是 server 侧 `ToolExecutor` seam。为了单文件可跑，它内联模拟执行并通过 `ctx.stream_sink` 产生输出；其注释说明换成 WebSocket 转发时唯一需要替换的位置。`local_executor.py` 则展示真正执行端应认的 `run_tool`、`tool_delta` 与 `cancel_tool` 消息形状。
+`ExecutorAdapter` 是 server 侧 `ToolExecutor` seam。为了单文件可跑，它内联模拟执行并通过 `ctx.stream_sink` 产生输出；其注释说明换成 WebSocket 转发时唯一需要替换的位置。`local_executor.py` 则展示真正执行端应认的 `run_tool`、`tool_delta` 与 `cancel_tool` 消息形状；它没有和 `server.py` 建立真实的 socket 连接。
 
 `NotebookMemory` 和 `Agent(...)` 演示身份与记忆：读取进入 system prompt，写入在收尾后后台进行。
 

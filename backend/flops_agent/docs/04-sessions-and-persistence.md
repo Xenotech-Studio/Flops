@@ -17,7 +17,7 @@ async for _ in run.subscribe():
 
 默认 Runner 在合适的边界持久化历史；你通常不需要手工调用保存。若在框架外编辑了 `Session`，使用 `await runtime.save_session(session, keys=...)`。同步脚本场景才使用 `load_session_sync()` 与 `save_session_sync()`。
 
-为什么这些 API 这么细？追加新消息不应重写旧历史；重新生成需要截断；续写需要替换尾消息；改标题不应读取或加密全部内容。`sync_session()` 会根据长度选择追加、截断或安全地重写最后一条；中段的特殊修改应当场调用 `replace_message()`，而不是寄望一次“保存整个 Session”。
+为什么这些 API 这么细？追加新消息不应重写旧历史；重新生成需要截断；续写需要替换尾消息；改标题不应读取或加密全部内容。`sync_session()` 会根据长度选择追加、截断或安全地重写最后一条；中段的特殊修改应当场调用 `Database.replace_message()`，而不是寄望一次“保存整个 Session”。`Session` 负责表达历史操作，数据库 seam 负责把某个下标的已修改消息写回去。
 
 `keys` 是透传槽。零知识加密的产品可以每次请求给后端自己的密钥形态；框架不解释、不缓存也不落盘。
 
@@ -35,12 +35,18 @@ runtime = Runtime(
 )
 ```
 
-跨进程的重连、停止意愿和重启恢复都依赖 RunStore 的相应可选能力。`InMemoryRunStore` 适合单进程演示；生产实现通常用共享存储，并保证 `append_chunks()`、`buffer_range()` 和状态更新按同一 run id 工作。
+跨进程的重连、停止意愿和重启恢复都依赖 RunStore 的相应可选能力。`InMemoryRunStore` 适合单进程演示和协议测试；生产实现通常用共享存储，并保证 `append_chunks()`、`buffer_range()` 和状态更新按同一 run id 工作。进程真正退出后，内存实现不能提供恢复所需的数据。
 
 ## Session 的安全编辑
 
 `Session` 提供按消息 id 的 `truncate_after()`、`truncate_before()` 与按用户回合的 `rewind_to_user_turn()`。可能丢掉另一个用户回合时，这些方法要求显式 `consent=True`，否则抛出 `TruncationNeedsConsent`。这是在产品层确认 UI 之前避免静默误删历史的护栏。
 
 重新生成的一般顺序是：先按产品的用户意图定位并截断 Session，保存这次编辑，然后 `runtime.start(session)` 以空 Query 续跑。不要发明一个与会话状态重复的 `regenerate=True` 参数。
+
+## 历史很长时：投影和压缩不是一回事
+
+持久化的 `Session.messages` 应保留事实；发给模型的消息可以是它的一个临时视图。默认的 `Runner.project_messages()` 原样返回历史，产品层可覆写它，在每一步请求前裁剪旧工具输出、图片或长文本。这种“读时投影”不修改历史，也不需要额外存储。
+
+真正的上下文压缩会调用模型生成摘要，并把摘要作为独立的 `CompactionRecord` 持久化到 `CompactionStore`。框架在 `flops_agent.engine.compaction` 提供 `ProjectionConfig`、`CompactionPolicy`、切分和质量检查等组件；它没有被 `Runtime` 自动接线。原因是模型窗口、摘要调用路由、何时允许写入和摘要存储都仍是产品策略。第 7 篇会说明应当把这段接线放在哪里。
 
 下一篇：[取消、挂起与续答](05-cancellation-and-suspension.md)。

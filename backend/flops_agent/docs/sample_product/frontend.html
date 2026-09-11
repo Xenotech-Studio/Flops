@@ -1,9 +1,8 @@
 <!-- 客户端（frontend 层）—— SSE 消费 + 断线重连游标 + 取消按钮。
 
-  框架在这一层只提供标准 wire：客户端看到的是 SSE 字节，产品可选择直接采用或自定义
-  （框架事件是 Python 对象，server 的 Runtime.sse_stream 把它序列化成 JSON）。所以 frontend
-  必须知道一套「事件 type 表」+「断线重连回传哪个游标」的约定 —— 这套约定今天
-  由每个产品自定义。GAP 标注见下。 -->
+  框架提供标准 WireCodec：客户端看到的是 SSE 字节，产品也可选择自定义。
+  框架事件是 Python 对象，server 的 Runtime.sse_stream 把它序列化成 JSON。这个
+  文件假定产品层已经把 /chat 与 /cancel 接到真实 HTTP 服务上。 -->
 <!doctype html>
 <meta charset="utf-8">
 <title>示例产品 · 前端</title>
@@ -23,9 +22,8 @@
 const log = (s) => document.getElementById("log").textContent += s + "\n";
 
 // 断线重连游标：服务端发出的每个实时帧带 cursor，客户端记住最后一个，重连时
-// 回传 from_cursor —— 这一条不写进契约第三方一定会踩（内核白皮书原话）。
+// 回传 from_cursor。不要按收到帧数推算游标：合并后的重放与实时帧不一定同粒度。
 let lastCursor = 0;
-let runId = null;
 let controller = null;
 
 async function send() {
@@ -60,8 +58,7 @@ function handleEvent(ev) {
   // 标准 WireCodec 使用 text_delta、tool_result、loop_finished 等 type；自定义 codec
   // 时按产品协议映射。
   if (ev.cursor !== undefined) lastCursor = ev.cursor;
-  if (ev.type === "ProductEvent" && ev.run_id) runId = ev.run_id;
-  log(`${ev.type}: ${ev.repr || ""}`);
+  log(`${ev.type}: ${ev.text || ev.message || ev.repr || ""}`);
 }
 
 async function cancel() {

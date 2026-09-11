@@ -58,6 +58,12 @@ runtime = Runtime(llm=my_llm, agent=agent)
 
 框架在构建请求时调用 `recall()`，并在 Run 收束后后台安排 `remember()`，不让记忆整理延迟用户已看完的回复。存储、召回、加密和保留策略都是产品层职责。
 
+## 上下文压缩：先投影，再决定是否写摘要
+
+长对话不能把每条历史永远塞给模型，但也不该为了省上下文直接毁掉事实历史。框架把两件事拆开：覆写 `Runner.project_messages()` 时做**读时投影**，它只是这一次请求的临时消息列表；需要模型生成摘要时，使用 `flops_agent.engine.compaction` 的 `CompactionPolicy` 规划覆盖范围，并把 `CompactionRecord` 写进产品实现的 `CompactionStore`。
+
+这套组件目前不是 `Runtime(...)` 的一个开关，必须由产品 Runner 或产品的会话编排层接入。产品需要提供模型可用上下文窗口、摘要调用的 LLM 路由、`CompactionStore` 和何时允许落摘要；框架组件负责 CJK 感知估算、保留最近消息、工具调用边界对齐、摘要质量检查与切分规划。不要把摘要覆盖当作删除 `Session.messages`：原始历史仍是可审计、可重新投影的事实。
+
 ## 远程执行器
 
 当工具必须在另一台机器运行，注入实现 `async execute(call, ctx)` 的 `ToolExecutor`。它可以把调用通过 HTTP/WS 发送给执行端，并用 `ctx.stream_sink({"op": "append", ...})` 回送增量；框架会转成 `ToolResultDelta`。停止时用 Run 的 `on_stop()` 取消远端任务，恢复时利用 `ctx.record_dispatch()` / `ctx.resume_of` 防重发。

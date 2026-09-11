@@ -233,7 +233,7 @@ async def on_startup(runtime: Runtime) -> int:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 6. 跑一遍（in-process 演示；真实部署是三进程 —— local_executor.py / frontend.html）
+# 6. 跑一遍（in-process 演示；真实部署会接上 local_executor.py 与 frontend.html）
 # ══════════════════════════════════════════════════════════════════════════
 
 async def _demo(title: str, llm, text, agent=None):
@@ -261,8 +261,8 @@ async def main() -> None:
     await _demo("带人设与记忆（脚本）", ScriptedLLM([{"chunks": ["好的。"]}]), "我叫小明", agent=agent)
     await asyncio.sleep(0.05)
     print(f"    记忆：{mem.notes}")
-    print("\n真实部署：本进程起 HTTP/WS server，另跑 python local_executor.py 连上来，"
-          "浏览器开 frontend.html。三者只靠 wire 通信，无 Python 相互 import。")
+    print("\n真实部署：产品层把本进程接到 HTTP/WS server，再接上 local_executor 与"
+          " frontend.html。三者只靠 wire 通信，无 Python 相互 import。")
 
 
 if __name__ == "__main__":

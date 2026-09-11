@@ -14,7 +14,7 @@ await run.stop()
 stopped_run_id = await runtime.stop_session("conv-42", owner_id="u-7")
 ```
 
-Runner 会在 chunk 和工具边界检查停止请求，随后发出 `Cancelled` 并以 `RunStatus.STOPPED` 收束。远程执行器应通过 `run.on_stop(...)` 将停止传播给自己的任务系统；不要把 HTTP disconnect 当作唯一取消信号。
+Runner 会在 chunk 和工具边界检查停止请求，随后发出 `Cancelled` 并以 `RunStatus.STOPPED` 收束。远程执行器还要把停止传播给自己的任务系统：可在产品的调度代码中用 `runtime.runs.get(ctx.run_id).on_stop(...)` 为已派发任务登记取消回调（先确认该 run 存在）。不要把 HTTP disconnect 当作唯一取消信号。
 
 ## 挂起：工具需要人来决定
 
@@ -40,7 +40,7 @@ run = runtime.start(session, Query.answer(answers))
 
 框架把这份回答变成先前工具调用的工具结果，再让模型继续。回答本身不会伪装成一条普通 user 消息。对于自定义交互类型，继承 `Runner.resolve_interaction(pending, query)`，把产品的“批准/拒绝”语义变成该工具的结果；返回 `None` 表示现在还不能解决，挂起标记保留。
 
-如果决策只会等待数秒、你确实希望保持连接，`Runner.after_execute()` 可以返回 `Interaction.wait_for(waiter)`；长期等待应选择 `Interaction.suspend(...)` 或 `InteractionRequest`，释放这轮连接与 worker。
+如果决策只会等待数秒、你确实希望保持连接，`Runner.after_execute()` 可以返回 `Interaction.wait_for(waiter)`；长期等待应选择 `Interaction.suspend(...)` 或 `InteractionRequest`，释放这轮连接与 worker。两者的区别是：`InteractionRequest` 是工具 handler 的“请用户回答”结果，会自动建立可续答的标记；`Interaction` 是 Runner 在工具已执行后作出的流程决定。
 
 ## 工作中收到的新输入
 
