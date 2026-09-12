@@ -527,11 +527,17 @@ async def upload_cli_release(
     file_content = await file.read()
     file_size = len(file_content)
     await file.seek(0)
+    # ⚠️ COS 对象键必须带版本号：CLI 各版本上传同名文件（flops-headless-win32-x64.zip），
+    # 无版本的键会互相覆盖 → 「固定版本安装」拿到的是最新上传的字节，历史版本不可复现。
+    # （实测教训：0.1.46 发布后按 0.1.44 安装，装到的其实是 0.1.46 的字节。）
+    # 注意版本段只能放进 folder_name——_resolve_cos_key 会对 object_name 取 basename，
+    # 放在 cos_filename 里会被切掉。
+    versioned_folder = f"{CLI_COS_FOLDER}/{ver}"
     try:
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
             file,
-            folder_name=CLI_COS_FOLDER,
+            folder_name=versioned_folder,
             cos_filename=fname,
         )
     except Exception as e:

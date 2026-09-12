@@ -404,12 +404,14 @@ async def upload_release(
     sha512_digest = base64.b64encode(hashlib.sha512(file_content).digest()).decode("ascii")
     await file.seek(0)
     cos_filename = fname
+    # COS 键带版本段（放 folder，_resolve_cos_key 会对 object_name 取 basename）
+    versioned_folder = f"{DESKTOP_COS_FOLDER}/{ver}"
 
     try:
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
             file,
-            folder_name=DESKTOP_COS_FOLDER,
+            folder_name=versioned_folder,
             cos_filename=cos_filename,
         )
     except Exception as e:

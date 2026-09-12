@@ -314,11 +314,14 @@ async def upload_cli_release(
     file_content = await file.read()
     file_size = len(file_content)
     await file.seek(0)
+    # COS 键带版本段（放 folder，_resolve_cos_key 会对 object_name 取 basename）——
+    # 各版本上传同名文件，无版本的键会互相覆盖，历史版本不可复现。
+    versioned_folder = f"{RN_CLI_COS_FOLDER}/{ver}"
     try:
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
             file,
-            folder_name=RN_CLI_COS_FOLDER,
+            folder_name=versioned_folder,
             cos_filename=fname,
         )
     except Exception as e:

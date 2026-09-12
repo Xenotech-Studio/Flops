@@ -196,12 +196,14 @@ async def upload_release(
     await file.seek(0)
     # COS 默认域名禁止直接分发 .apk/.ipa，存储为 .apk1 规避
     cos_filename = fname[:-4] + ".apk1" if fname.lower().endswith(".apk") else fname
+    # COS 键带版本段（放 folder，_resolve_cos_key 会对 object_name 取 basename）
+    versioned_folder = f"{ANDROID_COS_FOLDER}/{ver}"
 
     try:
         cos_url = await asyncio.to_thread(
             file_to_url_fn,
             file,
-            folder_name=ANDROID_COS_FOLDER,
+            folder_name=versioned_folder,
             cos_filename=cos_filename,
         )
     except Exception as e:
