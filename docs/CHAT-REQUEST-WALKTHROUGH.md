@@ -35,7 +35,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
 ```
 
 整条链唯一的"身份"对象，进程级一个。它不持有任何内容：人设和记忆每步按会话绑定的 agent 动态读。
-[`class FlopsAgent(Agent):`](../backend/agent/conversation_system/flops_memory.py#L104) 与 [`class FlopsMemory:`](../backend/agent/conversation_system/flops_memory.py#L48)。
+[`class FlopsAgent(Agent):`](../backend/agent/conversation_system/flops_memory.py#L102) 与 [`class FlopsMemory:`](../backend/agent/conversation_system/flops_memory.py#L46)。
 
 ## 第二站：HTTP 入口
 

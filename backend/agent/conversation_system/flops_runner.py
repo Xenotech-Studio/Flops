@@ -39,7 +39,7 @@ from flops_agent.entities.query import Contributor, Query
 from flops_agent.tools.schema import parse_tool_arguments
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session as _kernel_sync_session
-from flops_agent.engine.execution import RunStatus
+from flops_agent import RunStatus
 from flops_agent.seams.executor import ToolContext
 from flops_agent.engine.interaction import (
     Interaction,
