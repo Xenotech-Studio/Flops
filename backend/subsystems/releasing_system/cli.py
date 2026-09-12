@@ -163,9 +163,19 @@ def get_latest_beta_record(
 def get_download_url_for_filename(
     redis_client: "Optional[SyncRedisLike]", filename: str
 ) -> Optional[str]:
+    """按文件名解析下载直链。
+
+    ⚠️ CLI 各版本的**文件名是复用的**（如 ``flops-headless-win32-x64.zip`` 每个版本同名），
+    所以这里必须挑「版本号最大的已发布且未作废」那条，不能拿到第一个匹配就返回：
+    Redis set 的 ``smembers`` 顺序任意，而「首个匹配即返回、命中作废就抛 410」的旧写法
+    会让安装/升级随机撞上某个历史版本(实测稳定解析到已作废的 0.1.41 → 全平台安装 410)。
+    """
     if not redis_client or not filename or ".." in filename or "/" in filename:
         return None
     fn = filename.strip()
+    best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
+    fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
+    closed_hit: Optional[Tuple[str, str]] = None
     for raw in redis_client.smembers(CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
@@ -175,13 +185,27 @@ def get_download_url_for_filename(
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        if (data.get("filename") or "").strip() == fn:
-            if data.get("closed") is True:
-                raise HTTPException(
-                    status_code=410,
-                    detail=f"CLI release {version} ({variant}) has been closed and is no longer available for download.",
-                )
-            return data.get("cos_url")
+        if (data.get("filename") or "").strip() != fn:
+            continue
+        if data.get("closed") is True:
+            closed_hit = (version, variant)
+            continue
+        vt = _version_tuple(version)
+        if data.get("published") is True:
+            if best is None or vt > best[0]:
+                best = (vt, data)
+        elif fallback is None or vt > fallback[0]:
+            fallback = (vt, data)
+    if best is not None:
+        return best[1].get("cos_url")
+    if fallback is not None:
+        return fallback[1].get("cos_url")
+    if closed_hit is not None:
+        version, variant = closed_hit
+        raise HTTPException(
+            status_code=410,
+            detail=f"CLI release {version} ({variant}) has been closed and is no longer available for download.",
+        )
     return None
 
 
@@ -235,7 +259,10 @@ def _install_bash_script_pinned(
             "echo \"Flops CLI: missing package filename for this release.\" >&2\n"
             "exit 1\n"
         )
-    dl_url = f"{api_base.rstrip('/')}/api/cli/download/{quote(fn, safe='')}"
+    dl_url = (
+        f"{api_base.rstrip('/')}/api/cli/download/"
+        f"{quote(version, safe='')}/{quote(variant, safe='')}/{quote(fn, safe='')}"
+    )
     sq_ver = _shell_single_quote(version)
     sq_vrt = _shell_single_quote(variant)
     sq_url = _shell_single_quote(dl_url)
@@ -390,7 +417,8 @@ def _install_powershell_latest(api_base: str, variant: str, channel: str = "stab
         "$ArchiveExt = [string]$Meta.archive_ext\n"
         "$Filename = [string]$Meta.filename\n"
         "if ($ArchiveExt -ne 'zip') { throw \"$Variant 最新包 archive_ext=$ArchiveExt（仅支持 zip）。\" }\n"
-        "$DownloadUrl = \"$ApiBase/api/cli/download/\" + [Uri]::EscapeDataString($Filename)\n"
+        # 走「版本 + 平台 + 文件名」精确路由：CLI 各版本文件名复用，只按文件名解析会串版本。
+        "$DownloadUrl = \"$ApiBase/api/cli/download/\" + [Uri]::EscapeDataString($Version) + \"/\" + [Uri]::EscapeDataString($Variant) + \"/\" + [Uri]::EscapeDataString($Filename)\n"
     )
     return head + _PS_INSTALL_COMMON
 
@@ -418,7 +446,7 @@ def _install_powershell_pinned(
     sq_ver = _ps_single_quote(version)
     sq_vrt = _ps_single_quote(variant)
     sq_fn = _ps_single_quote(fn)
-    dl_url = f"{base}/api/cli/download/{quote(fn, safe='')}"
+    dl_url = f"{base}/api/cli/download/{quote(version, safe='')}/{quote(variant, safe='')}/{quote(fn, safe='')}"
     sq_url = _ps_single_quote(dl_url)
     head = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -746,6 +774,36 @@ def register_cli_release_routes(
         if not data or not data.get("cos_url"):
             raise HTTPException(status_code=404, detail="No beta CLI release for this variant")
         return RedirectResponse(url=data["cos_url"], status_code=302)
+
+    @app.get("/api/cli/download/{version}/{variant}/{filename}")
+    async def cli_download_pinned_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        version: str, variant: str, filename: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> RedirectResponse:
+        """按「版本 + 平台 + 文件名」精确定位并 302 到 COS。
+
+        CLI 各版本文件名复用（如 flops-headless-win32-x64.zip），只按文件名解析会串版本
+        ——固定版本安装（``?version=``）必须走这条，才能装到用户点名的那一版。
+        """
+        vrt = _normalize_variant(variant)
+        if not vrt:
+            raise HTTPException(status_code=400, detail="invalid variant")
+        if ".." in filename or "/" in filename or not filename.strip():
+            raise HTTPException(status_code=400, detail="invalid filename")
+        key = _cli_key(version, vrt)
+        if not redis_client.exists(key):
+            raise HTTPException(status_code=404, detail="Not found")
+        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+        if (data.get("filename") or "").strip() != filename.strip():
+            raise HTTPException(status_code=404, detail="Not found")
+        if data.get("closed") is True:
+            raise HTTPException(
+                status_code=410,
+                detail=f"CLI release {version} ({vrt}) has been closed and is no longer available for download.",
+            )
+        url = data.get("cos_url")
+        if not url:
+            raise HTTPException(status_code=404, detail="Not found")
+        return RedirectResponse(url=url, status_code=302)
 
     @app.get("/api/cli/download/{filename}")
     async def cli_download_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用

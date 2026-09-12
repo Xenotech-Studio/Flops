@@ -185,6 +185,11 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
     if not composite_keys:
         return None
     filename = filename.strip()
+    # smembers 顺序任意：同名文件跨记录复现时，要挑「版本号最大的已发布且未作废」那条，
+    # 不能首个匹配就返回（否则会随机撞到历史/作废版本）。
+    best: Optional[Tuple[Tuple[int, ...], Dict[str, Any], str]] = None
+    fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any], str]] = None
+    closed_hit: Optional[Tuple[str, str]] = None
     for raw in composite_keys:
         comp = _decode_str(raw)
         if ":" not in comp:
@@ -194,15 +199,31 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        if (data.get("filename") or "").strip() == filename or (data.get("filename_dmg") or "").strip() == filename:
-            if data.get("closed") is True:
-                raise HTTPException(
-                    status_code=410,
-                    detail=f"Resource Node release {version} ({platform}) has been closed and is no longer available for download.",
-                )
-            if (data.get("filename") or "").strip() == filename:
-                return data.get("cos_url")
-            return data.get("cos_url_dmg")
+        if (data.get("filename") or "").strip() == filename:
+            url_field = "cos_url"
+        elif (data.get("filename_dmg") or "").strip() == filename:
+            url_field = "cos_url_dmg"
+        else:
+            continue
+        if data.get("closed") is True:
+            closed_hit = (version, platform)
+            continue
+        vt = _version_tuple(version)
+        if data.get("published") is True:
+            if best is None or vt > best[0]:
+                best = (vt, data, url_field)
+        elif fallback is None or vt > fallback[0]:
+            fallback = (vt, data, url_field)
+    if best is not None:
+        return best[1].get(best[2])
+    if fallback is not None:
+        return fallback[1].get(fallback[2])
+    if closed_hit is not None:
+        version, platform = closed_hit
+        raise HTTPException(
+            status_code=410,
+            detail=f"Resource Node release {version} ({platform}) has been closed and is no longer available for download.",
+        )
     return None
 
 

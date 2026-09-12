@@ -111,9 +111,18 @@ def get_latest_published_record(
 def get_download_url_for_filename(
     redis_client: "Optional[SyncRedisLike]", filename: str
 ) -> Optional[str]:
+    """按文件名解析下载直链。
+
+    ⚠️ 各版本文件名可能复用，而 Redis set 的 ``smembers`` 顺序任意——必须挑
+    「版本号最大的已发布且未作废」那条。旧写法「首个匹配即返回、命中作废就抛 410」
+    会随机解析到某个历史版本，导致下载/安装 410 或装错版本。
+    """
     if not redis_client or not filename or ".." in filename or "/" in filename:
         return None
     fn = filename.strip()
+    best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
+    fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
+    closed_hit: Optional[Tuple[str, str]] = None
     for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
         comp = _decode_str(raw)
         if ":" not in comp:
@@ -123,13 +132,27 @@ def get_download_url_for_filename(
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        if (data.get("filename") or "").strip() == fn:
-            if data.get("closed") is True:
-                raise HTTPException(
-                    status_code=410,
-                    detail=f"FlopsResourceNode CLI release {version} ({variant}) has been closed and is no longer available for download.",
-                )
-            return data.get("cos_url")
+        if (data.get("filename") or "").strip() != fn:
+            continue
+        if data.get("closed") is True:
+            closed_hit = (version, variant)
+            continue
+        vt = _version_tuple(version)
+        if data.get("published") is True:
+            if best is None or vt > best[0]:
+                best = (vt, data)
+        elif fallback is None or vt > fallback[0]:
+            fallback = (vt, data)
+    if best is not None:
+        return best[1].get("cos_url")
+    if fallback is not None:
+        return fallback[1].get("cos_url")
+    if closed_hit is not None:
+        version, variant = closed_hit
+        raise HTTPException(
+            status_code=410,
+            detail=f"FlopsResourceNode CLI release {version} ({variant}) has been closed and is no longer available for download.",
+        )
     return None
 
 

@@ -107,6 +107,12 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
     """根据 APK 文件名查找 COS 下载 URL。"""
     if not redis_client or not filename or ".." in filename:
         return None
+    fn = filename.strip()
+    # smembers 顺序任意：同名文件跨记录复现时，要挑「版本号最大的已发布且未作废」那条，
+    # 不能首个匹配就返回（否则会随机撞到历史/作废版本）。
+    best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
+    fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
+    closed_hit: Optional[str] = None
     for raw in redis_client.smembers("android_releases"):
         version = _decode_str(raw).strip()
         if not version:
@@ -115,13 +121,26 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
         if not redis_client.exists(key):
             continue
         data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        if (data.get("filename") or "").strip() == filename.strip():
-            if data.get("closed") is True:
-                raise HTTPException(
-                    status_code=410,
-                    detail=f"Android release {version} has been closed and is no longer available for download.",
-                )
-            return data.get("cos_url")
+        if (data.get("filename") or "").strip() != fn:
+            continue
+        if data.get("closed") is True:
+            closed_hit = version
+            continue
+        vt = _version_tuple(version)
+        if data.get("published") is True:
+            if best is None or vt > best[0]:
+                best = (vt, data)
+        elif fallback is None or vt > fallback[0]:
+            fallback = (vt, data)
+    if best is not None:
+        return best[1].get("cos_url")
+    if fallback is not None:
+        return fallback[1].get("cos_url")
+    if closed_hit is not None:
+        raise HTTPException(
+            status_code=410,
+            detail=f"Android release {closed_hit} has been closed and is no longer available for download.",
+        )
     return None
 
 
