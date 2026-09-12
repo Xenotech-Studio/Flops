@@ -32,12 +32,16 @@ function buildCliBashPinnedInstallCommand(apiBase, version, variant) {
   return `curl -fsSL '${b}/api/cli/install?${q.toString()}' | bash`;
 }
 
-/** Windows PowerShell 一行安装（windows-x64 zip）：URL 内 & 必须靠 PS 内层 '...' 单引号保住。 */
+/**
+ * Windows PowerShell 一行安装（windows-x64 zip）：URL 内 & 必须靠 PS 内层 '...' 单引号保住。
+ * Out-String 把 irm 的输出合并成单个字符串再交给 iex，避免其在某些调用路径下返回
+ * 逐行字符串数组，导致 iex 逐元素执行把 try/catch 等多行结构拆散而报错。
+ */
 function buildCliPwshPinnedInstallCommand(apiBase, version, variant) {
   const b = String(apiBase || '').trim().replace(/\/$/, '');
   if (!b || version == null || variant == null) return '';
   const q = new URLSearchParams({ version: String(version), variant: String(variant) });
-  return `powershell -c "irm '${b}/api/cli/install?${q.toString()}' | iex"`;
+  return `powershell -c "irm '${b}/api/cli/install?${q.toString()}' | Out-String | iex"`;
 }
 
 /** .zip 等：仅复制下载 URL 的 curl 示例（备用直链） */

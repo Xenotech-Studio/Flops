@@ -5,7 +5,9 @@ Flops 命令行（Headless 压缩包）分发：COS + Redis，流程对齐桌面
   - 无参数：bash 脚本，按 uname 检测 linux/darwin，仅支持 .tar.gz/.tgz；脚本接 `--beta` 装 beta。
   - `?variant=windows-x64`（无 version）：PowerShell 脚本，运行时查 /api/cli/meta/windows-x64 装最新 stable zip。
     加 `&channel=beta` 改查 /api/cli/meta-beta/windows-x64 装最新 beta（与 bash --beta 同语义）。
-    用法：`powershell -c "irm <url> | iex"`，装到 %LOCALAPPDATA%\\flops-cli\\、写 flops.bat shim、加用户 PATH。
+    用法：`powershell -c "irm <url> | Out-String | iex"`（Out-String 防止 irm 在被包装/嵌套调用时
+    返回逐行字符串数组，导致 iex 逐元素执行把 try/catch 等多行结构拆散），装到 %LOCALAPPDATA%\\flops-cli\\、
+    写 flops.bat shim、加用户 PATH。
 - 固定版本安装：GET /api/cli/install?version=…&variant=…，**published 与未发布皆可**（版本号+variant 即记录锚点；未发布版即 beta / 过期 beta 候选）。
   variant=windows-x64 时返回 PowerShell；其余 variant 返回 bash。
 - Beta 通道：GET /api/cli/meta-beta/{variant}, GET /api/cli/latest-beta/{variant}（无 beta 时 404）。
@@ -562,11 +564,13 @@ def register_cli_release_routes(
         install_one_liner = f"curl -fsSL '{base}/api/cli/install' | bash"
         install_one_liner_beta = f"curl -fsSL '{base}/api/cli/install' | bash -s -- --beta"
         # Windows PS 一行安装。URL 内 & 必须靠 PS 内层 '...' 单引号保住。
+        # Out-String 把 irm 的输出（有时是逐行字符串数组）合并成单个字符串，
+        # 否则 iex 会逐元素执行，遇到 try/catch 等多行结构会报 MissingEndCurlyBrace。
         install_pwsh_one_liner = (
-            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64' | iex\""
+            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64' | Out-String | iex\""
         )
         install_pwsh_one_liner_beta = (
-            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64&channel=beta' | iex\""
+            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64&channel=beta' | Out-String | iex\""
         )
         # 探测是否存在任意 variant 的 beta，决定是否对外暴露 bash Beta 一行命令；
         # PS Beta 单独按 windows-x64 是否有 beta 精确探测,避免 Windows 用户点了按钮才发现 throw。
@@ -584,7 +588,7 @@ def register_cli_release_routes(
             "install_pwsh_one_liner_beta": install_pwsh_one_liner_beta if has_windows_beta else "",
             "has_beta": has_any_beta,
             "published": published_rows,
-            "note": "linux/darwin 走 bash + .tar.gz/.tgz；windows-x64 走 PowerShell + .zip（`irm ?variant=windows-x64 | iex`）。",
+            "note": "linux/darwin 走 bash + .tar.gz/.tgz；windows-x64 走 PowerShell + .zip（`irm ?variant=windows-x64 | Out-String | iex`）。",
         }
 
     @app.get("/api/cli/install")
