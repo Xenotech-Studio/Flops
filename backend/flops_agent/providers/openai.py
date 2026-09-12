@@ -1,13 +1,13 @@
-"""自带电池的起步 LLM 客户端 —— 给个 DeepSeek key 就能跑。
+"""自带电池的起步 LLM 客户端 —— 给个 OpenAI 兼容端点的 key 就能跑。
 
 框架只要求 :class:`LLMStreamClient`（``async acompletion(**request) -> 异步可迭代流``）；
 本模块给一个开箱即用的实现，省得每个采用者为「跑个 demo」先手搓一个假 client。
-任何 OpenAI 兼容端点都行（DeepSeek / OpenAI / 本地 vllm / OpenRouter …），换
+任何 OpenAI 兼容端点都行（OpenAI / DeepSeek / 本地 vllm / OpenRouter …），换
 ``base_url`` + ``model`` 即可。
 
 依赖 ``httpx``（可选组）：``pip install "flops-agent[providers]"``。真实生产往往用
 litellm 之类做多供应商路由 + 更细的坑修补，那时自己实现 LLMStreamClient 即可 ——
-本类是「最短可用路径」，不是「唯一正确路径」——名字里的 Sample 就是这个意思。
+本类是「最短可用路径」，不是「唯一正确路径」。
 """
 from __future__ import annotations
 
@@ -62,17 +62,17 @@ def _chunk_from_json(obj: Dict[str, Any]) -> Any:
     return _NS(choices=choices, usage=obj.get("usage"))
 
 
-class SampleDeepseekClient:
-    """起步用的流式 LLM 客户端。默认对接 DeepSeek，底子是 OpenAI 协议，
-    换 ``base_url`` + ``model`` 即对接任意兼容端点（OpenAI / 本地 vllm / OpenRouter…）。
+class OpenAIStreamClient:
+    """起步用的流式 LLM 客户端，走 OpenAI chat-completions 协议。
+    换 ``base_url`` + ``model`` 即对接任意兼容端点（DeepSeek / 本地 vllm / OpenRouter…）。
 
-        deepseek = SampleDeepseekClient(api_key="sk-...")
-        runtime = Runtime(llm=deepseek, database=...)
+        llm = OpenAIStreamClient(api_key="sk-...", model="gpt-4o-mini")
+        runtime = Runtime(llm=llm, database=...)
 
     Args:
-        api_key: 供应商 key（DeepSeek 就是 DeepSeek 的 key）。
+        api_key: 供应商 key。
         model: 默认模型；请求里带了 ``model`` 则以请求为准。
-        base_url: OpenAI 兼容端点，默认 DeepSeek。
+        base_url: OpenAI 兼容端点，默认 OpenAI 官方。
         timeout: 单次请求超时（秒）。
     """
 
@@ -80,13 +80,13 @@ class SampleDeepseekClient:
         self,
         api_key: str,
         *,
-        model: str = "deepseek-chat",
-        base_url: str = "https://api.deepseek.com",
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
         timeout: float = 120.0,
     ):
         if httpx is None:
             raise RuntimeError(
-                "SampleDeepseekClient 需要 httpx：pip install \"flops-agent[providers]\""
+                "OpenAIStreamClient 需要 httpx：pip install \"flops-agent[providers]\""
             )
         self.api_key = api_key
         self.model = model
@@ -127,4 +127,4 @@ class SampleDeepseekClient:
         return _gen()
 
 
-__all__ = ["SampleDeepseekClient"]
+__all__ = ["OpenAIStreamClient"]

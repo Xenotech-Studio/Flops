@@ -32,7 +32,7 @@ from flops_agent import (
     Query,
     Runner,
     Runtime,
-    SampleDeepseekClient,
+    OpenAIStreamClient,
     ToolContext,
 )
 
@@ -117,7 +117,7 @@ class SampleRunner(Runner):
 
 class ScriptedLLM:
     """脚本化流式 client —— **测试替身**：按剧本回放固定 chunk，离线确定性。
-    真实运行用框架自带的 SampleDeepseekClient（见 main），或自实现 LLMStreamClient。"""
+    真实运行用框架自带的 OpenAIStreamClient（见 main），或自实现 LLMStreamClient。"""
 
     def __init__(self, script: List[Dict[str, Any]]):
         self._script, self._i = script, 0
@@ -183,7 +183,7 @@ class NotebookMemory:
 
 def build_runtime(llm: Any, agent: Optional[Agent] = None) -> Runtime:
     """产品启动时装配一次。全部 seam 在此接线；之后每个请求只 start。
-    ``llm`` 是任意 LLMStreamClient —— 真实运行传 SampleDeepseekClient，测试传 ScriptedLLM。"""
+    ``llm`` 是任意 LLMStreamClient —— 真实运行传 OpenAIStreamClient，测试传 ScriptedLLM。"""
     return Runtime(
         agent=agent,
         llm=llm,
@@ -244,10 +244,10 @@ async def _demo(title: str, llm, text, agent=None):
 
 
 async def main() -> None:
-    # 真实 LLM：给了 DEEPSEEK_API_KEY 就用框架自带的 SampleDeepseekClient 真连 DeepSeek
+    # 真实 LLM：给了 DEEPSEEK_API_KEY 就用框架自带的 OpenAIStreamClient 真连 DeepSeek
     key = os.environ.get("DEEPSEEK_API_KEY")
     if key:
-        await _demo("真连 DeepSeek", SampleDeepseekClient(key), "用一句话说你是谁")
+        await _demo("真连 DeepSeek", OpenAIStreamClient(key, model="deepseek-chat", base_url="https://api.deepseek.com"), "用一句话说你是谁")
     else:
         print("（设 DEEPSEEK_API_KEY 可看真连 DeepSeek；以下用脚本替身演示机制）")
 

@@ -1,6 +1,6 @@
 # 1. 五分钟跑起一个 agent
 
-先得到一个能工作的 agent，再解释它为何要有那么多部件。先运行随文档提供的确定性示例，不需要账号、网络或模型 key；随后再把同一条最小路径换成真实模型。框架随包提供的 `SampleDeepseekClient` 默认连 DeepSeek。
+先得到一个能工作的 agent，再解释它为何要有那么多部件。先运行随文档提供的确定性示例，不需要账号、网络或模型 key；随后再把同一条最小路径换成真实模型。框架随包提供的 `OpenAIStreamClient` 走 OpenAI chat-completions 协议，DeepSeek/OpenRouter/本地 vllm 等换 base_url 即可复用。
 
 ## 先运行离线示例
 
@@ -29,12 +29,15 @@ export DEEPSEEK_API_KEY='你的 key'
 import asyncio
 import os
 
-from flops_agent import Runtime, SampleDeepseekClient
+from flops_agent import Runtime, OpenAIStreamClient
 
 
 runtime = Runtime(
-    llm=SampleDeepseekClient(os.environ["DEEPSEEK_API_KEY"]),
-    model="deepseek-chat",
+    llm=OpenAIStreamClient(
+        os.environ["DEEPSEEK_API_KEY"],
+        model="deepseek-chat",
+        base_url="https://api.deepseek.com",
+    ),
 )
 
 
