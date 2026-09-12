@@ -6,10 +6,13 @@ import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, cast
 
+from infra.transport_key import ensure_transport_private_key_path
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from flops_agent.crypto import TransportError, public_key_pem
+
+ensure_transport_private_key_path()
 
 from . import code_store
 from .captcha import CaptchaVerifier

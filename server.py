@@ -6,6 +6,9 @@ _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 
 # flops_agent 内核副本是 git subtree 引入的独立仓库（src/ layout）；真实包在 src/ 下，
 # 单独补一条 sys.path 条目，其余包（agent.* / subsystems.* / infra.*）仍走 backend/ 那条。
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend", "flops_agent", "src"))
+from infra.transport_key import ensure_transport_private_key_path as _ensure_transport_private_key_path
+
+_ensure_transport_private_key_path()
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
 from fastapi.responses import StreamingResponse, JSONResponse, Response

@@ -36,8 +36,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from infra.transport_key import ensure_transport_private_key_path
 from flops_agent.crypto import decrypt_with_transport_priv
 from typing import Any, Callable, Dict, Optional, Tuple, cast
+
+ensure_transport_private_key_path()
 
 
 class KeyUnwrapError(Exception):

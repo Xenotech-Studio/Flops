@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from infra.transport_key import ensure_transport_private_key_path
 from infra import redis_clients
 from subsystems.auth_system.current_user import get_current_user_id
 from flops_agent.crypto import decrypt_with_transport_priv
@@ -26,6 +27,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from agent.memory_system.dream import dream_enabled, run_dream_sync
+
+ensure_transport_private_key_path()
 
 router = APIRouter()
 
