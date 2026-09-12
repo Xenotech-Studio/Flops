@@ -39,6 +39,7 @@ os.environ["FLOPS_MEMORY_STEWARD"] = "0"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))          # backend/
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))    # repo root (server.py)
+sys.path.insert(0, os.path.join(_HERE, "..", "flops_agent", "src"))  # subtree src/ layout
 
 GOLDEN_DIR = os.path.join(_HERE, "golden", "server")
 TEST_USER = "golden_harness_test"

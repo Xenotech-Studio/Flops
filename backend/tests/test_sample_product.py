@@ -8,15 +8,19 @@
 import asyncio
 import importlib.util
 import os
-import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_HERE, ".."))
+_FLOPS_AGENT_ROOT = os.path.join(_HERE, "..", "flops_agent")
 
 def load_sample():
-    # 示例现在是包（server / local_executor / frontend 三层）；按包导入 server 层。
-    import importlib
-    return importlib.import_module("flops_agent.docs.sample_product.server")
+    # 示例（docs/sample_product/）在 flops_agent 的 src/ 布局之外（git subtree 引入
+    # 的独立仓库，docs/ 与 src/ 是平级），按文件路径加载，不依赖包边界。
+    path = os.path.join(_FLOPS_AGENT_ROOT, "docs", "sample_product", "server.py")
+    spec = importlib.util.spec_from_file_location("sample_product_server", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 sample = load_sample()

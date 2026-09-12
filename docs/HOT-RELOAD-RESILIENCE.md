@@ -80,8 +80,8 @@ Executor → Server   result {task_id, result} / failed {task_id, error}
 Server → Executor   tool_result_ack {task_id}
 ```
 
-消息词汇在 [flops_agent/executor/protocol.py](../backend/flops_agent/executor/protocol.py)；收包逻辑在
-[flops_agent/executor/link.py](../backend/flops_agent/executor/link.py) `ExecutorLink.receive`：终态按 `task_id`
+消息词汇在 [flops_agent/executor/protocol.py](../backend/flops_agent/src/flops_agent/executor/protocol.py)；收包逻辑在
+[flops_agent/executor/link.py](../backend/flops_agent/src/flops_agent/executor/link.py) `ExecutorLink.receive`：终态按 `task_id`
 去重，首次则推给等待中的派发协程，没人等（worker 已退 / 续起的 run 还没重新登记）就暂存；不论重复与否都返回
 ACK，`ws_executor` 原样发回让执行端删 outbox 条目。去重表与暂存区要跨进程存活，是 `DispatchLedger` 协议，
 Flops 的 Redis 实现在 [executor_link.py](../backend/agent/tools/executor_link.py)

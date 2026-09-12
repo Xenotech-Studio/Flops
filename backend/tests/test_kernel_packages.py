@@ -56,16 +56,16 @@ def test_open_and_close_change_session_and_persist():
         s = await rt.load_session("s1", owner_id="u1")
         assert s.opened_packages == []
         r = rt.open_packages(s, ["/tools/weather"])
-        assert r["success"] and r["opened_tool_packages"] == ["/tools/weather"] and "已打开 1 个" in r["message"]
+        assert r["success"] and r["opened_tool_packages"] == ["/tools/weather"] and "Opened 1 tool" in r["message"]
         assert s.opened_packages == ["/tools/weather"]
         assert (db.load_meta("s1", owner_id="u1") or {}).get("opened_tool_packages") == ["/tools/weather"], "落盘经 patch_meta"
-        assert rt.open_packages(s, ["/tools/nope"])["error"].startswith("工具包不存在或为空")
-        assert rt.open_packages(s, ["/tools/empty"])["error"].startswith("工具包不存在或为空"), "没工具的包不可开"
-        assert rt.open_packages(s, ["bad"])["error"].startswith("无效的工具包路径")
-        assert rt.open_packages(s, "x")["error"] == "无效的工具包路径: x（必须以 /tools/ 开头）"
-        assert rt.open_packages(s, ["/tools"])["error"] == "未提供可打开的有效工具包路径"
+        assert rt.open_packages(s, ["/tools/nope"])["error"].startswith("Tool package does not exist or is empty")
+        assert rt.open_packages(s, ["/tools/empty"])["error"].startswith("Tool package does not exist or is empty"), "没工具的包不可开"
+        assert rt.open_packages(s, ["bad"])["error"].startswith("Invalid tool package path")
+        assert rt.open_packages(s, "x")["error"] == "Invalid tool package path: x (must start with /tools/)"
+        assert rt.open_packages(s, ["/tools"])["error"] == "No valid tool package paths to open were provided"
         r = rt.close_packages(s, ["/tools/weather", "/tools/whatever"])
-        assert r["success"] and s.opened_packages == [] and "已关闭 2 个" in r["message"]
+        assert r["success"] and s.opened_packages == [] and "Closed 2 tool" in r["message"]
     asyncio.run(go())
     print("test_open_and_close_change_session_and_persist OK")
 
@@ -86,7 +86,7 @@ def test_navigation_tools_run_inside_the_kernel_loop():
         assert len(results) == 2, [type(e).__name__ for e in events]
         assert s.opened_packages == ["/tools/weather"]
         tool_msgs = [m for m in s.messages if m.get("role") == "tool"]
-        assert "已打开 1 个工具包" in json.dumps(tool_msgs[0].get("content"), ensure_ascii=False)
+        assert "Opened 1 tool package" in json.dumps(tool_msgs[0].get("content"), ensure_ascii=False)
         assert "北京" in json.dumps(tool_msgs[1].get("content"), ensure_ascii=False)
         assert run.status.name == "DONE"
     asyncio.run(go())

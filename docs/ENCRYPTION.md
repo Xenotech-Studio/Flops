@@ -84,8 +84,8 @@ boss recovery 路径（Tier 3 离线）: ←┘
 
 ### 代码入口
 
-- AES-GCM 助手：[backend/flops_agent/crypto/aes.py](../backend/flops_agent/crypto/aes.py)
-- transport keypair：[backend/flops_agent/crypto/transport.py](../backend/flops_agent/crypto/transport.py)
+- AES-GCM 助手：[backend/flops_agent/src/flops_agent/crypto/aes.py](../backend/flops_agent/src/flops_agent/crypto/aes.py)
+- transport keypair：[backend/flops_agent/src/flops_agent/crypto/transport.py](../backend/flops_agent/src/flops_agent/crypto/transport.py)
 - boss envelope：[backend/subsystems/user_system/envelope.py](../backend/subsystems/user_system/envelope.py)
 - SRP + argon2 派生：[backend/subsystems/user_system/srp_helper.py](../backend/subsystems/user_system/srp_helper.py)
 

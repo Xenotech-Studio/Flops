@@ -6,13 +6,15 @@
   ],
   "exclude": [
     "backend/flops_agent/docs",
+    "backend/flops_agent/tests",
     "backend/tests",
     "backend/subsystems/user_system",
     "backend/infra/flow_upload",
     "backend/logs"
   ],
   "extraPaths": [
-    "backend"
+    "backend",
+    "backend/flops_agent/src"
   ],
   "pythonVersion": "3.10",
   "pythonPlatform": "Linux",
