@@ -33,6 +33,7 @@
   session_default_device_id：当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。
   executor.cursor.agent：执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。
   executor.claude.agent：执行端已安装 Claude Code CLI（claude 在 PATH），可通过 local_claude_agent 工具在该端运行 Claude Code Agent 完成代码级任务。本系统「支持 Claude Code」即指有在线执行端具备此能力。
+  executor.codex.agent：执行端已安装 Codex CLI（codex 在 PATH），可通过 subagent_start(agent_type=codex) 在该端运行 Codex Agent 完成代码级任务。本系统「支持 Codex」即指有在线执行端具备此能力。
 
 
 ## 可用工具包与操作习惯
@@ -63,7 +64,7 @@
 
     - /tools/on_resource_node/wechat（资源节点·微信工具包）：在你自己的资源节点（安装在你 Windows 电脑上、已用你的账号登录、微信已登录且开了无障碍）上操作微信：列账号、列会话、读最后一条消息、发消息、把链接卡片解析成真实 URL，以及给某个会话挂新消息监听器（有新消息时主动通知你、必要时唤醒对话）。仅当该资源节点在线且上报了 resource.wechat 能力时本包内工具才可见；能力绑定你本人，别的用户看不到也用不了你的微信。
 
-    - /tools/subagent（Subagent 工具包）：子 agent（claude / cursor / claude code / cursor agent / flops 云端对话 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/claude code 去看看/分析/改 X」「用 claude code 跑个任务」「另开个 Flops 对话去做 X」；② 查会话——「是不是有个 claude/cursor 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI（执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent）、flops=另开一个 Flops 云端对话作为子 agent（服务端跑，无需执行端）。track（subagent_start 必填）：sync 阻塞等结果 / notify 异步完成后通知 / none 异步不追踪。
+    - /tools/subagent（Subagent 工具包）：子 agent（claude / cursor / codex / claude code / cursor agent / codex cli / flops 云端对话 都属于此）能力包。【何时打开本包】只要用户的话涉及这些子 agent，就该打开：① 让它干活——「让 claude/cursor/codex/claude code 去看看/分析/改 X」「用 claude code 跑个任务」「另开个 Flops 对话去做 X」；② 查会话——「是不是有个 claude/cursor/codex 对话(会话)在处理 X」「claude code 那边有没有在做 Y」「上次让 claude 做的那个会话」；③ 看进度/内容——「那个(子)会话进行到哪了/在干嘛」「看看它做了什么」；④ 续接——「继续/接着那个会话改」。注意：用户说的「claude/cursor/codex/claude code 对话」就是指这里的 subagent 会话，不是当前这个 Flops 对话——遇到上述意图先 open 本包再用对应工具，不要等用户明说「用 subagent 工具」。提供：subagent_start 新开 / subagent_continue 续接 / subagent_find_sessions 查找(按 agent类型/关键词/是否运行中/更新时间) / subagent_get_session 看内容(支持大纲/区间/grep)。agent_type：claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI（均在执行端本地跑，需对应执行端在线并具备 executor.claude.agent / executor.cursor.agent / executor.codex.agent）、flops=另开一个 Flops 云端对话作为子 agent（服务端跑，无需执行端）。track（subagent_start 必填）：sync 阻塞等结果 / notify 异步完成后通知 / none 异步不追踪。
 
     - /tools/flowdrive（FlowDrive 网盘工具包）：把 FlowDrive 网盘上的文件（自己的私有内容、别人公开分享给你的内容、或腾讯云 COS 直链）固定下载到这台执行端本机；引用形态统一支持自身相对路径、`drive://<userid|~>/<path>`、`id=<UUID>`、网页 URL 与 COS HTTPS 直链。需执行端在线并具备 executor.files.write。
 

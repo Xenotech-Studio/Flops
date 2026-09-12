@@ -13,7 +13,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "76062e16fc314896a549d1dda58122ed"
+    "conversation_id": "39c18f6823c54709b80ebb993793bc74"
   },
   "reasoning_then_text": {
     "frames": 12,
@@ -30,7 +30,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "adaffc8c1cee4d1b83d22fdbf7e7ee37"
+    "conversation_id": "80648fb07d604b898e3b329468ebc1eb"
   },
   "single_tool": {
     "frames": 27,
@@ -55,7 +55,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "41278e3ec62b47768a00a477fda07c2f"
+    "conversation_id": "10304012cb4d4300bc62201edf121400"
   },
   "multi_step_tool_with_text": {
     "frames": 29,
@@ -80,7 +80,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "2ec73df290204cc292fbf1e8623d6676"
+    "conversation_id": "a50360d2bb074003aebef95e040ac057"
   },
   "llm_error": {
     "frames": 6,
@@ -92,7 +92,7 @@
       "step_timings": 1,
       "error_done": 1
     },
-    "conversation_id": "bfd22fdac9da4c118d882db642069c8e"
+    "conversation_id": "72d67e7c5c4e403ebf0b32317da8bbd4"
   },
   "malformed_args": {
     "frames": 28,
@@ -117,7 +117,7 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "18cb1fa4f9f942fb9743a4748875e93f"
+    "conversation_id": "6cd3159ebbde43e09a4bcdea6dff0958"
   },
   "ask_suspend": {
     "frames": 13,
@@ -136,7 +136,7 @@
       "ask_user_question_required": 1,
       "suspended_awaiting_user": 1
     },
-    "conversation_id": "c0e5158bc912442497c2e619641b5324"
+    "conversation_id": "6c319c5a0a3747af881187823a5d5897"
   },
   "cancel_midstream": {
     "frames": 9,
@@ -151,7 +151,7 @@
       "content_delta": 1,
       "cancelled": 1
     },
-    "conversation_id": "b9f0bc8884a14691ba0509bdcb659764"
+    "conversation_id": "c8d7fd0b56ab4690af2abc6d4376467d"
   },
   "regenerate": {
     "frames": 19,
@@ -167,7 +167,7 @@
       "usage": 2,
       "done": 2
     },
-    "conversation_id": "071fc406c18346ccab66990f14fb7865"
+    "conversation_id": "718303e32e9d448ab6123613a7d2671c"
   },
   "regenerate_with_edit": {
     "frames": 20,
@@ -183,7 +183,7 @@
       "usage": 2,
       "done": 2
     },
-    "conversation_id": "db37dc6bb6ec4e0aa04761199c4df504"
+    "conversation_id": "28c901d5678e44d9ab37c22a39995a6f"
   },
   "continue_agent": {
     "frames": 19,
@@ -199,7 +199,7 @@
       "usage": 2,
       "done": 2
     },
-    "conversation_id": "b25979b376d7402984dca5b3507b727f"
+    "conversation_id": "c52e877d255a451191a5a41a1ccd105a"
   },
   "ask_suspend_then_resume": {
     "frames": 23,
@@ -224,6 +224,6 @@
       "usage": 1,
       "done": 1
     },
-    "conversation_id": "223ad5c35eb84785a25b1ee838ca8283"
+    "conversation_id": "96f54ed620b34cdd99a8ec071e0bb171"
   }
 }
