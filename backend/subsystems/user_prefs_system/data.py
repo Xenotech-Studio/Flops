@@ -38,6 +38,7 @@ for _, op in ipairs(ops) do
       insert(op)
     end
   end
+  raw = true
 end
 -- 删除对话后的清理也走同一原子路径。
 for i = #ids, 1, -1 do
