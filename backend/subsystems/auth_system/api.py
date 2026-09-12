@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, cast
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from flops_agent.crypto.transport import TransportError, public_key_pem
+from flops_agent.crypto import TransportError, public_key_pem
 
 from . import code_store
 from .captcha import CaptchaVerifier

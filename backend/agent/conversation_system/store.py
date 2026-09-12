@@ -20,13 +20,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-from flops_agent.crypto.aes import aes_gcm_encrypt
+from flops_agent.crypto import aes_gcm_encrypt
 import secrets
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 from flops_agent.crypto.crypto_context import get_active_kconv
-from flops_agent.crypto.message_crypto import (
+from flops_agent.crypto import (
     decrypt_message_for_use,
     encrypt_message_for_storage,
     merge_preexisting_ciphertext,

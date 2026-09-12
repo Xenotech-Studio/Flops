@@ -12,7 +12,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional, cast
 
-from flops_agent.engine.execution import LogWrite
+from flops_agent import LogWrite
 
 # 合并中的 tool_result_chunk 每隔这么久向 buffer 落一条「累计快照」：
 # 否则长跑工具（如 subagent 几分钟全是 trc）期间 pending 一直不落 buffer，

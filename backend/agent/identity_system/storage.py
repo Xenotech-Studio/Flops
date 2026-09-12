@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from flops_agent.crypto.aes import aes_gcm_encrypt
+from flops_agent.crypto import aes_gcm_encrypt
 import uuid
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast

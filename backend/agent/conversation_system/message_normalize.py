@@ -1010,7 +1010,7 @@ def _client_chat_message_nonempty(message: Any) -> bool:  # pyright: ignore[repo
 def replay_opened_tool_packages_from_messages(messages: List[Dict[str, Any]]) -> List[str]:
     """按历史重放 open/close_tool_packages，得到截断后应有的已开包列表。实现在框架
     ``Session.opened_packages_from_history``（开关包语义归框架）。"""
-    from flops_agent.entities.session import Session
+    from flops_agent import Session
     return Session.opened_packages_from_history(messages)
 
 

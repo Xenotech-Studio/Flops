@@ -36,7 +36,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from flops_agent.crypto.transport import decrypt_with_transport_priv
+from flops_agent.crypto import decrypt_with_transport_priv
 from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 

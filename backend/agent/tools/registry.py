@@ -8,7 +8,7 @@
 注册表里那两个 dict（import 时为空，init 后填满）——``from tools.registry import
 DOMAIN_INFO`` 的所有旧路径不变，拿到的是同一个会被 init 填充的对象。
 """
-from flops_agent.tools.registry import (
+from flops_agent.tools import (
     ToolContext,
     ToolRouter,
     kwargs_adapter,
@@ -23,8 +23,8 @@ from flops_agent.tools.registry import (
     get_opened_package_prompts,
     DOMAIN_INFO,
     PACKAGE_SYSTEM_PROMPTS,
+    dispatch_tool,
 )
-from flops_agent.tools.dispatch import dispatch_tool
 
 __all__ = [
     "ToolContext",

@@ -25,9 +25,7 @@ from datetime import datetime
 from typing import Optional
 
 from infra import redis_clients
-from flops_agent.entities.agent import Agent
-from flops_agent.entities.query import Query
-from flops_agent.entities.session import Session
+from flops_agent import Agent, Query, Session
 from agent.llm_system.model_config import get_conversation_model
 from agent.memory_system.steward_tasks import (
     _run_memory_steward_background_serialized,  # pyright: ignore[reportPrivateUsage]

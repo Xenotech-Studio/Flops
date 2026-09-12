@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing_extensions import override
 from typing import Any, Dict, Optional
 
-from flops_agent.entities.session import Session
+from flops_agent import Session
 
 from .regenerate_prep import title_from_user_message
 from agent.conversation_system.message_normalize import _is_standalone_user_turn  # pyright: ignore[reportPrivateUsage]

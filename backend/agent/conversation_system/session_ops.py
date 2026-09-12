@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, Optional
 
 from fastapi import HTTPException
 
-from flops_agent.entities.query import Contributor, Query
+from flops_agent import Contributor, Query
 
 from agent.conversation_system.message_normalize import (
     _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]

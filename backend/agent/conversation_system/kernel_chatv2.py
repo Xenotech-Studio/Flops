@@ -23,7 +23,7 @@ import json
 import logging
 from typing import Any, List, Optional, Tuple
 
-from flops_agent.engine.execution import Delivery, Run, RunStatus
+from flops_agent import Delivery, Run, RunStatus
 
 from .chatv2_state_impl import ChatV2RunStore
 

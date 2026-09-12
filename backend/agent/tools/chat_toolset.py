@@ -324,7 +324,7 @@ def build_available_tools_for_chat(
 ) -> List[Dict[str, Any]]:
     """run 外（估算 / 管理端诊断）的可见工具：与 FlopsRunner.visible_tools 同一算法——框架
     registry.visible_tools(域, 能力标签) + local_exec_command 投影。run 内别调这个，用 Runner 的覆写点。"""
-    from flops_agent.tools.registry import DEFAULT_REGISTRY
+    from flops_agent.tools import DEFAULT_REGISTRY
     domains = ["/tools"] + _merge_opened_and_skill_overlay(opened_packages, skill_overlay_packages)
     caps = flops_capabilities(online_executors, online_resource_nodes, user_id=user_id, model_id=model_id)
     return project_tools_for_caps(DEFAULT_REGISTRY.visible_tools(domains, caps), online_executors)

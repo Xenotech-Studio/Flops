@@ -38,7 +38,7 @@ import secrets
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, cast
 
-from flops_agent.crypto.message_crypto import decrypt_message_for_use, encrypt_message_for_storage
+from flops_agent.crypto import decrypt_message_for_use, encrypt_message_for_storage
 from .store import (
     _decode_redis,  # pyright: ignore[reportPrivateUsage]
     _generate_msg_id,  # pyright: ignore[reportPrivateUsage]

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, cast
 
-from flops_agent.tools.registry import DEFAULT_REGISTRY
+from flops_agent.tools import DEFAULT_REGISTRY
 
 from agent.tools.tool_defs import (
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,

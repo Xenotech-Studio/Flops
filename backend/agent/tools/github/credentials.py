@@ -32,7 +32,7 @@ from functools import lru_cache
 from typing import Any, Dict, List, Optional, cast
 
 from infra import redis_clients
-from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+from flops_agent.crypto import aes_gcm_decrypt, aes_gcm_encrypt
 from flops_agent.crypto import transport
 
 from .redact import RedactedToken

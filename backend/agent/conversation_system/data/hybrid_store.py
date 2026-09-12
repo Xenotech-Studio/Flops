@@ -538,7 +538,7 @@ def _apply_encryption_view(
         return msg
     if kconv is not None:
         try:
-            from flops_agent.crypto.message_crypto import decrypt_message_for_use
+            from flops_agent.crypto import decrypt_message_for_use
             decrypted = decrypt_message_for_use(msg, kconv)
         except Exception as e:  # noqa: BLE001 — fail-safe: return ciphertext form
             logger.warning("decrypt_message_for_use failed: %s", e)

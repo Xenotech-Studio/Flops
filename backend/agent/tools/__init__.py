@@ -25,7 +25,7 @@ from typing import Any, Dict, cast
 logger = logging.getLogger(__name__)
 
 # 导入工具系统
-from flops_agent.tools.registry import ROUTE_EXECUTOR
+from flops_agent.tools import ROUTE_EXECUTOR
 from agent.tools.tool_routing import ROUTE_RESOURCE_NODE
 from agent.tools.registry import (
     register_tool,
@@ -398,7 +398,7 @@ from agent.tools.navigation import (
     TOOL_READ_IMAGE,
     TOOL_ASK_USER_QUESTION,
 )
-from flops_agent.tools.ask_user import register_ask_user_question
+from flops_agent import register_ask_user_question
 from agent.tools.memory_recall import TOOL_MEMORY_RECALL  # pyright: ignore[reportUnknownVariableType]
 from agent.tools.cocoder_workspace import register_cocoder_workspace_tools  # pyright: ignore[reportUnknownVariableType]
 from agent.tools.general.visualize import GET_VISUAL_TOOL, SHOW_VISUAL_TOOL
@@ -576,16 +576,16 @@ def init_tool_registry():
     # 工具包元数据（DOMAIN_INFO / PACKAGE_SYSTEM_PROMPTS）不再集中：从各工具包自持的
     # PACKAGES 发现汇总后注入 kernel 注册表（详见 tools.packages）。
     from agent.tools.packages import load_domain_info
-    import flops_agent.tools.registry as _kernel_registry
+    from flops_agent.tools import DEFAULT_REGISTRY, DOMAIN_INFO, PACKAGE_SYSTEM_PROMPTS
     _domain_info, _system_prompts = load_domain_info()
-    _kernel_registry.DOMAIN_INFO.update(_domain_info)
-    _kernel_registry.PACKAGE_SYSTEM_PROMPTS.update(_system_prompts)
+    DOMAIN_INFO.update(_domain_info)
+    PACKAGE_SYSTEM_PROMPTS.update(_system_prompts)
 
     # 执行端基础工具包（/tools/on_executor + basic 的九个基础工具）是框架自带的：定义、
     # 执行端路由标注、能力标签都在 flops_agent.tools.on_executor。包文案上面已按产品的
     # meta 登记，框架不覆盖；产品自己的执行端工具在下面按同一路径追加。
-    from flops_agent.tools.on_executor import register_on_executor_package
-    register_on_executor_package(_kernel_registry.DEFAULT_REGISTRY)
+    from flops_agent.tools import register_on_executor_package
+    register_on_executor_package(DEFAULT_REGISTRY)
 
     # 设置 Redis 客户端（用于导航工具）
     # 注意：这里先设置 None，在 redis_client_user 初始化后再设置
@@ -594,7 +594,7 @@ def init_tool_registry():
     # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
     # 开关包是框架自带的导航工具（会话状态 + 落盘都在框架）；这里只传产品文案。
-    from flops_agent.tools.navigation import register_navigation_tools
+    from flops_agent import register_navigation_tools
     register_navigation_tools(open_def=TOOL_OPEN_TOOL_PACKAGES, close_def=TOOL_CLOSE_TOOL_PACKAGES)
     register_tool("/tools", "select_default_executor_for_current_session", TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION, select_default_executor_for_current_session_handler)
     register_tool("/tools", "memory_recall", TOOL_MEMORY_RECALL, memory_recall_handler)  # pyright: ignore[reportUnknownArgumentType]
@@ -765,7 +765,7 @@ def init_tool_registry():
     # 标签语义由产品定（见 FlopsRunner.available_capabilities）：
     #   executor:online / executor:known（在线或曾注册过设备）/ resource_node:online / model:vision
     #   + 执行端与资源节点的能力位原样并入（executor.files.read …、resource.wechat …）。
-    from flops_agent.tools.registry import DEFAULT_REGISTRY as _reg
+    from flops_agent.tools import DEFAULT_REGISTRY as _reg
     for _path in list(_reg.packages):
         if _path.startswith("/tools/on_executor"):
             _reg.package_requires[_path] = ["executor:online"]

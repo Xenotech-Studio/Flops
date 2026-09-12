@@ -16,7 +16,7 @@ import base64
 import contextlib
 from infra import redis_clients
 from subsystems.auth_system.current_user import get_current_user_id
-from flops_agent.crypto.transport import decrypt_with_transport_priv
+from flops_agent.crypto import decrypt_with_transport_priv
 import os
 import uuid
 from datetime import datetime

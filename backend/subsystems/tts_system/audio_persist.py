@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from flops_agent.crypto.aes import aes_gcm_encrypt
+from flops_agent.crypto import aes_gcm_encrypt
 import subprocess
 import time
 import uuid

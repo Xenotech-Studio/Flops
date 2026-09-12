@@ -23,7 +23,7 @@ import base64
 import json
 from typing import Any, Dict, List, Tuple
 
-from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+from flops_agent.crypto import aes_gcm_decrypt, aes_gcm_encrypt
 
 
 _ENCRYPTED_FIELDS: List[Tuple[str, str]] = [

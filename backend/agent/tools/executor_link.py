@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Optional
 
-from flops_agent.executor import ExecutorLink
+from flops_agent import ExecutorLink
 
 from infra import redis_clients
 
