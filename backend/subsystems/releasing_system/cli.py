@@ -330,13 +330,35 @@ if (-not $Has) {
   }
   [Environment]::SetEnvironmentVariable('Path', $NewPath, 'User')
   Write-Host "Added to user PATH: $BinDir"
-  Write-Host "Open a new terminal for PATH to take effect."
 } else {
   Write-Host "PATH already contains $BinDir"
+}
+# 当前会话立即生效（仅对跑安装脚本的这个进程有效；powershell -c 套一层时对用户外壳无效）
+$CurNorm = ($env:Path -split ';' | ForEach-Object { $_.TrimEnd('\').ToLower() })
+if ($CurNorm -notcontains $BinNorm) {
+  $env:Path = $env:Path + ';' + $BinDir
+}
+Write-Host "本会话已可直接使用 flops。"
+Write-Host "若是通过 powershell -c 执行本脚本，请在本机外壳手动执行: `$env:Path += ';$BinDir' 或开新终端。"
+# 广播 WM_SETTINGCHANGE，让新开终端（及已订阅的进程）刷新用户 PATH，免注销
+try {
+  if (-not ('Win32.NativeMethods' -as [type])) {
+    Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+  }
+  $result = [UIntPtr]::Zero
+  [Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$result) | Out-Null
+  Write-Host "已广播环境变量变更；新开的终端即可使用 flops。"
+} catch {
+  Write-Host "环境变更广播失败（不影响安装）: $($_.Exception.Message)"
 }
 Write-Host "Installed Flops CLI $Version to $($Bundle.FullName)"
 Write-Host "Shim: $FlopsBat"
 Write-Host "Run: flops --help"
+Write-Host "若新终端仍找不到 flops，可复制执行:"
+Write-Host "  `$env:Path += ';$BinDir'"
 """
 
 

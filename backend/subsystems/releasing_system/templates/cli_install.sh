@@ -72,15 +72,17 @@ echo "Symlink: $HOME/.local/bin/flops"
 # 把 ~/.local/bin 写进 shell rc(幂等)。macOS 默认不含此目录,且默认 shell 为 zsh。
 ensure_path_in_rc() {
   local rc="$1"
+  local line="$2"
   [ -n "$rc" ] || return 0
-  # 已含该行则跳过(认 marker 注释或裸 export 均算)
+  # 已含该行则跳过(认 marker 注释即可,不重复追加)
   if [ -f "$rc" ] && grep -q 'flops-cli PATH' "$rc"; then
     return 0
   fi
+  mkdir -p "$(dirname "$rc")"
   {
     echo ''
     echo '# flops-cli PATH'
-    echo 'export PATH="$HOME/.local/bin:$PATH"'
+    echo "$line"
   } >> "$rc"
   echo "Added ~/.local/bin to PATH in $rc"
 }
@@ -88,26 +90,35 @@ ensure_path_in_rc() {
 if [[ ":$PATH:" == *":$HOME/.local/bin:"* ]]; then
   : # 已在 PATH 中,无需改 rc
 else
-  RC_TOUCHED=""
   # 用户当前 shell;登录 shell 可能与执行本脚本的 bash 不同
   CUR_SHELL="$(basename "${SHELL:-}")"
   case "$CUR_SHELL" in
     zsh)
-      ensure_path_in_rc "${ZDOTDIR:-$HOME}/.zshrc"; RC_TOUCHED="${ZDOTDIR:-$HOME}/.zshrc" ;;
+      RC_TOUCHED="${ZDOTDIR:-$HOME}/.zshrc"; RC_LINE='export PATH="$HOME/.local/bin:$PATH"' ;;
     bash)
       if [ "$OS_TYPE" = "darwin" ]; then
-        ensure_path_in_rc "$HOME/.bash_profile"; RC_TOUCHED="$HOME/.bash_profile"
+        RC_TOUCHED="$HOME/.bash_profile"
       else
-        ensure_path_in_rc "$HOME/.bashrc"; RC_TOUCHED="$HOME/.bashrc"
-      fi ;;
+        RC_TOUCHED="$HOME/.bashrc"
+      fi
+      RC_LINE='export PATH="$HOME/.local/bin:$PATH"' ;;
+    fish)
+      RC_TOUCHED="$HOME/.config/fish/config.fish"; RC_LINE='set -gx PATH $HOME/.local/bin $PATH' ;;
     *)
       # 未知 shell:同时兜底 zsh(mac 默认)与 bash
       if [ "$OS_TYPE" = "darwin" ]; then
-        ensure_path_in_rc "$HOME/.zshrc"; RC_TOUCHED="$HOME/.zshrc"
+        RC_TOUCHED="$HOME/.zshrc"
       else
-        ensure_path_in_rc "$HOME/.bashrc"; RC_TOUCHED="$HOME/.bashrc"
-      fi ;;
+        RC_TOUCHED="$HOME/.bashrc"
+      fi
+      RC_LINE='export PATH="$HOME/.local/bin:$PATH"' ;;
   esac
+  echo ""
+  echo "# 当前会话立即生效:"
+  echo "export PATH=\"\$HOME/.local/bin:\$PATH\""
+  ensure_path_in_rc "$RC_TOUCHED" "$RC_LINE"
   export PATH="$HOME/.local/bin:$PATH"
-  echo "重开终端,或执行  source ${RC_TOUCHED:-你的 shell rc}  后即可直接使用  flops"
+  echo "本次终端已可直接使用 flops;已自动写入 $RC_TOUCHED（幂等）。"
+  echo "# 若需手动追加，可复制执行:"
+  echo "echo '$RC_LINE' >> $RC_TOUCHED"
 fi
