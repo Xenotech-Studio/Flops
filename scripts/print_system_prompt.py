@@ -314,12 +314,12 @@ def _install_keys_from_diag(payload: Dict[str, Any]) -> str:
     k_agent_b64 = str(payload.get("k_agent_b64") or "").strip()
     k_conv_b64 = str(payload.get("k_conv_b64") or "").strip()
     if k_agent_b64:
-        from flops_agent.crypto.crypto_context import set_active_kagent
+        from agent.crypto_system.crypto_context import set_active_kagent
 
         set_active_kagent(_decode_key_b64("K_agent", k_agent_b64))
         notes.append("K_agent 已装入")
     if k_conv_b64:
-        from flops_agent.crypto.crypto_context import set_active_kconv
+        from agent.crypto_system.crypto_context import set_active_kconv
 
         set_active_kconv(_decode_key_b64("K_conv", k_conv_b64))
         notes.append("K_conv 已装入")

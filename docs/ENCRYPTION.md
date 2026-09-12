@@ -180,9 +180,9 @@ client 取响应（streaming 或后续 GET）:
 ```
 
 代码索引：
-- 消息字段加解密：[backend/flops_agent/crypto/message_crypto.py](../backend/flops_agent/crypto/message_crypto.py)
-- SSE chunk wrapper：[backend/flops_agent/crypto/sse_crypto.py](../backend/flops_agent/crypto/sse_crypto.py)
-- contextvar 透传：[backend/flops_agent/crypto/crypto_context.py](../backend/flops_agent/crypto/crypto_context.py)
+- 消息字段加解密：[backend/agent/conversation_system/message_crypto.py](../backend/agent/conversation_system/message_crypto.py)
+- SSE chunk wrapper：[backend/agent/crypto_system/sse_crypto.py](../backend/agent/crypto_system/sse_crypto.py)
+- contextvar 透传：[backend/agent/crypto_system/crypto_context.py](../backend/agent/crypto_system/crypto_context.py)
 - agent 记录加解密：[backend/agent/identity_system/crypto.py](../backend/agent/identity_system/crypto.py)
 
 ### 4.4 新建对话
@@ -320,7 +320,7 @@ keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
 
 - **contextvar 而不是全局 dict**：天然作用域到当前 asyncio task / 同步调用栈；evict 时机跟请求生命周期；不需要手动管 TTL
 - **跨 task 不会泄漏**：agent 内部用 `asyncio.create_task` / `run_in_executor` 启新 context 时 K_conv 不会自动跟过去；需要的话调用方显式 `copy_context` 包一下
-- **GET 路径的回环 save 兼容 K_conv 缺失**：见 [message_crypto.py](../backend/flops_agent/crypto/message_crypto.py) 头部 docstring 的"幂等 / 回环 save 容错"四态表
+- **GET 路径的回环 save 兼容 K_conv 缺失**：见 [message_crypto.py](../backend/agent/conversation_system/message_crypto.py) 头部 docstring 的"幂等 / 回环 save 容错"四态表
 
 ### 7.1 Hot-reload keystash —— 跨进程的 K_conv 续命
 
@@ -374,7 +374,7 @@ keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
 
 代码：
 
-- 模块：[backend/flops_agent/crypto/keystash.py](../backend/flops_agent/crypto/keystash.py)（ctypes 绑 libkeyutils）
+- 模块：[backend/agent/crypto_system/keystash.py](../backend/agent/crypto_system/keystash.py)（ctypes 绑 libkeyutils）
 - chat_v2 push：[server.py](../server.py) `chat_stream` 在 `_ChatV2Run` 创建处
 - chat_v2 evict：[server.py](../server.py) `_v2_worker.finally`（SIGTERM 路径自动 skip 见上文）
 - recovery sweep take：[server.py](../server.py) `_chatv2_self_call_resume`

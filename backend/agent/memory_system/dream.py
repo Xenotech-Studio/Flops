@@ -513,7 +513,7 @@ def run_dream_sync(
         return _load_agent_record(*a, **kw)
 
     def _kagent() -> Optional[bytes]:
-        from flops_agent.crypto.crypto_context import get_active_kagent  # noqa: PLC0415
+        from agent.crypto_system.crypto_context import get_active_kagent  # noqa: PLC0415
         return get_active_kagent()
 
     _block = encryption_block_reason(r, uid, aid, load_agent_record=_load, active_kagent=_kagent)

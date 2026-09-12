@@ -34,7 +34,7 @@ from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple, Set
 
 from infra import redis_clients
 from flops_agent import Interaction, InteractionRequest, Runner, StepPlan
-from flops_agent.crypto import keystash as _keystash
+from agent.crypto_system import keystash as _keystash
 from flops_agent.entities.query import Contributor, Query
 from flops_agent.tools.schema import parse_tool_arguments
 from flops_agent.entities import events as _ev
@@ -951,13 +951,13 @@ class FlopsRunner(Runner):
             return []
         _msg: Dict[str, Any] = item
         try:
-            from flops_agent.crypto.crypto_context import get_active_kconv as _gk
+            from agent.crypto_system.crypto_context import get_active_kconv as _gk
             _kconv = _gk()
         except Exception:
             _kconv = None
         if _kconv is not None and "content_ciphertext" in item:
             try:
-                from flops_agent.crypto.message_crypto import decrypt_message_for_use as _dec
+                from agent.conversation_system.message_crypto import decrypt_message_for_use as _dec
                 _msg = _dec(item, _kconv)
             except Exception:
                 _msg = item

@@ -26,10 +26,10 @@ sys.path.insert(0, _ROOT)      # server.py lives at repo root
 import server
 from redis import Redis
 from infra import redis_clients
-from flops_agent.crypto.crypto_context import (
+from agent.crypto_system.crypto_context import (
     get_active_kconv, get_active_kagent, set_active_kagent, clear_active_kagent,
 )
-from flops_agent.crypto import keystash as _keystash
+from agent.crypto_system import keystash as _keystash
 from agent.identity_system.storage import _agent_record_key
 
 r = Redis(db=7, decode_responses=True)

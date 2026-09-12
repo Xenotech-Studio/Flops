@@ -168,7 +168,7 @@ def _segment_plain_summary(seg: Dict[str, Any]) -> str:
     if not isinstance(ct, str) or not ct.strip():
         return ""
     try:
-        from flops_agent.crypto.crypto_context import get_active_kagent
+        from agent.crypto_system.crypto_context import get_active_kagent
         import base64 as _b64
     except Exception:
         return ""

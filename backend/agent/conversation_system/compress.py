@@ -1372,7 +1372,7 @@ def _run_compaction_worker_sync(
     # asyncio.to_thread 用 contextvars.copy_context() 透传上下文是当前 Python（3.9+）
     # 的契约，但没文档保证未来不变；这里硬 assert 让破坏者立即 crash 而不是静默劣化。
     if conv.get("encrypted"):
-        from flops_agent.crypto.crypto_context import get_active_kconv
+        from agent.crypto_system.crypto_context import get_active_kconv
         assert get_active_kconv() is not None, (
             "K_conv missing in compaction worker — contextvars broken "
             "(asyncio.to_thread should copy_context); refusing to summarize ciphertext"

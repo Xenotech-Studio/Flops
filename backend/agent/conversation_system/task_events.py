@@ -459,7 +459,7 @@ def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, A
         return []
     kconv = None
     try:
-        from flops_agent.crypto.crypto_context import get_active_kconv
+        from agent.crypto_system.crypto_context import get_active_kconv
         kconv = get_active_kconv()
     except Exception:
         kconv = None
@@ -468,7 +468,7 @@ def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, A
         msg = it
         if kconv is not None and "content_ciphertext" in it:
             try:
-                from flops_agent.crypto import decrypt_message_for_use
+                from agent.conversation_system.message_crypto import decrypt_message_for_use
                 msg = decrypt_message_for_use(it, kconv)
             except Exception:
                 msg = it

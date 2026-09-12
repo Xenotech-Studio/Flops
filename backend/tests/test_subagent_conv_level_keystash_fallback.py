@@ -32,8 +32,8 @@ sys.path.insert(0, _ROOT)
 import server
 from redis import Redis
 from infra import redis_clients
-from flops_agent.crypto.crypto_context import get_active_kconv, get_active_kagent, set_active_kconv, clear_active_kconv
-from flops_agent.crypto import keystash as _keystash
+from agent.crypto_system.crypto_context import get_active_kconv, get_active_kagent, set_active_kconv, clear_active_kconv
+from agent.crypto_system import keystash as _keystash
 
 r = Redis(db=7, decode_responses=True)
 redis_clients.redis_client_user = r

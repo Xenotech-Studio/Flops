@@ -65,7 +65,7 @@ wire（默认序列化，前后端共用词汇表）
     flops_agent.entities    领域实体（Session / Query / Agent / Event）
     flops_agent.seams       seam 协议 + 零配置参考实现
     flops_agent.providers   自带电池（SampleDeepseekClient 等）
-    flops_agent.crypto      用户数据加解密（AES-GCM、传输密钥、keystash）
+    flops_agent.crypto      通用密码学原语（AES-GCM、传输密钥、按字段信封加密）
     flops_agent.tools       工具注册表与分发协议
 """
 

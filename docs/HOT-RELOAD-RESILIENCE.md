@@ -64,7 +64,7 @@ run 在 Flops 里怎么起、怎么订阅见 [CHAT-REQUEST-WALKTHROUGH.md](./CHA
 run 只打 `interrupted` 标等 recovery，续跑后就像没发生过。
 
 加密对话的 K_conv 只在请求 contextvar 里，SIGTERM 后由 `_inflight_run_keys` 在关停钩子 flush 进内核 keystash
-（[flops_agent/crypto/keystash.py](../backend/flops_agent/crypto/keystash.py)），新进程 recovery 取回；设计与威胁模型见
+（[agent/crypto_system/keystash.py](../backend/agent/crypto_system/keystash.py)），新进程 recovery 取回；设计与威胁模型见
 [ENCRYPTION.md §7.1](./ENCRYPTION.md)。
 
 ---

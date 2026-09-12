@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from agent.conversation_system.data import hybrid_store
 
-from flops_agent.crypto.crypto_context import clear_active_kconv, set_active_kconv
+from agent.crypto_system.crypto_context import clear_active_kconv, set_active_kconv
 from .store import (
     append_conversation_messages,
     conversation_meta_key,

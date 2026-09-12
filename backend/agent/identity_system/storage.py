@@ -164,7 +164,7 @@ def _parse_agent_record(raw: Any) -> Optional[Dict[str, Any]]:
     # K_agent 不在 = 调用方不持有该 agent 权限 → 字段保持密文状态（上层 sentinel）。
     if d.get("encrypted"):
         try:
-            from flops_agent.crypto.crypto_context import get_active_kagent
+            from agent.crypto_system.crypto_context import get_active_kagent
             from agent.identity_system.crypto import decrypt_agent_record_for_use
             k_agent = get_active_kagent()
             if k_agent is not None:
@@ -287,7 +287,7 @@ def _encrypt_impression_segments_inplace(segs: List[Dict[str, Any]]) -> None:
     幂等；老明文段在下次触发时自动被升级为密文（懒迁移）。
     """
     try:
-        from flops_agent.crypto.crypto_context import get_active_kagent
+        from agent.crypto_system.crypto_context import get_active_kagent
     except Exception:
         return
     k_agent = get_active_kagent()
@@ -565,7 +565,7 @@ def _save_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str, rec: Dic
     # soul/memory/memory_recent/memory_days/conversation_impressions 加密成 ciphertext。
     # K_agent 不在 → fail-loud（避免明文意外写进加密 agent）。
     if rec.get("encrypted"):
-        from flops_agent.crypto.crypto_context import get_active_kagent
+        from agent.crypto_system.crypto_context import get_active_kagent
         from agent.identity_system.crypto import encrypt_agent_record_for_storage
         k_agent = get_active_kagent()
         if k_agent is None:

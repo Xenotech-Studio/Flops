@@ -114,7 +114,7 @@ def test_suspend_truncated_tool_calls_survive_encrypt_roundtrip():
     tool_call 不在 messages 里 → agent 卡死不续。修复=挂起处 pop 掉旧密文让落库重新加密
     （FlopsSession.truncate_tool_calls_after / stage_authorization_suspend 都做）。这里用真实
     加解密验证:带旧密文时截断值被丢(复现 bug);pop 掉旧密文后截断值存活(修复)。"""
-    from flops_agent.crypto.message_crypto import encrypt_message_for_storage, decrypt_message_for_use
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage, decrypt_message_for_use
     kconv = os.urandom(32)
     suspended_tc = [{"id": TID, "type": "function",
                      "function": {"name": "list_conversations", "arguments": "{}"}}]

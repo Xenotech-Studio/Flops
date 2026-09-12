@@ -49,7 +49,7 @@ def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     token = None
     if wire_b64:
         try:
-            from flops_agent.crypto.crypto_context import set_active_kagent
+            from agent.crypto_system.crypto_context import set_active_kagent
             kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
             if len(kagent_bytes) != 32:
                 raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
@@ -66,7 +66,7 @@ def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     finally:
         if token is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kagent
+                from agent.crypto_system.crypto_context import clear_active_kagent
                 clear_active_kagent(token)
             except Exception:
                 pass

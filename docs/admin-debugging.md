@@ -28,7 +28,7 @@
 | Redis SET / 索引 / 各种 session / state key | 各处 | 明文 | ✅ |
 
 > 字段定义权威源：
-> - 消息字段：[`backend/flops_agent/crypto/message_crypto.py`](../backend/flops_agent/crypto/message_crypto.py)
+> - 消息字段：[`backend/agent/conversation_system/message_crypto.py`](../backend/agent/conversation_system/message_crypto.py)
 > - agent 字段：[`backend/agent/identity_system/crypto.py`](../backend/agent/identity_system/crypto.py)
 > - title：[`backend/agent/conversation_system/store.py`](../backend/agent/conversation_system/store.py) `_encrypt_conv_meta_string_field`
 > - 印象段：[`backend/agent/identity_system/storage.py`](../backend/agent/identity_system/storage.py) `_encrypt_impression_segments_inplace`

@@ -50,7 +50,7 @@ from subsystems.inbox_system import emitters
 from flops_agent.entities import events as _ev
 from subsystems.auth_system.session_store import RedisSessionStore
 from infra.paths import logs_dir
-from flops_agent.crypto import keystash as _keystash
+from agent.crypto_system import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from flops_agent.crypto.transport import decrypt_with_transport_priv, encrypt_with_transport_pub
 from agent.conversation_system.flops_runner import (
@@ -1095,7 +1095,7 @@ async def _execute_flops_subagent(
         _child_agent_wire = None
         if _ck is not None:
             try:
-                from flops_agent.crypto.message_crypto import encrypt_message_for_storage
+                from agent.conversation_system.message_crypto import encrypt_message_for_storage
                 _item = encrypt_message_for_storage(_item, _ck)  # content(str/数组) → content_ciphertext
             except Exception:
                 pass
@@ -1115,7 +1115,7 @@ async def _execute_flops_subagent(
                     _req_bound = ""
                 if _child_bound == _req_bound:
                     try:
-                        from flops_agent.crypto.crypto_context import get_active_kagent as _gka
+                        from agent.crypto_system.crypto_context import get_active_kagent as _gka
                         _ka_amb = _gka()
                     except Exception:
                         _ka_amb = None
@@ -2174,7 +2174,7 @@ async def _handle_wechat_watch_tool(
         _watch_encrypted = False
     if _watch_encrypted and not _kcb:
         try:
-            from flops_agent.crypto.crypto_context import get_active_kconv as _gk
+            from agent.crypto_system.crypto_context import get_active_kconv as _gk
             _amb = _gk()
             if _amb:
                 _watch_keystash_ready = bool(
@@ -3020,7 +3020,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     _kagent_token = None
     if _kconv_recovered is not None:
         try:
-            from flops_agent.crypto.crypto_context import set_active_kconv
+            from agent.crypto_system.crypto_context import set_active_kconv
             _kconv_token = set_active_kconv(_kconv_recovered)
             log.info(
                 "chatv2 self-call: K_conv recovered from keystash run_id=%s (%dB)",
@@ -3030,7 +3030,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
             log.exception("chatv2 self-call: set_active_kconv failed run_id=%s", rid)
     if _kagent_recovered is not None:
         try:
-            from flops_agent.crypto.crypto_context import set_active_kagent
+            from agent.crypto_system.crypto_context import set_active_kagent
             _kagent_token = set_active_kagent(_kagent_recovered)
         except Exception:
             log.exception("chatv2 self-call: set_active_kagent failed run_id=%s", rid)
@@ -3236,7 +3236,7 @@ async def _maybe_spawn_background_run_for_task(
     _watch_kconv_token = None  # keystash 兜底 set 的 contextvar token（finally 还原）
     if reuse_ambient_keys:
         try:
-            from flops_agent.crypto.crypto_context import (
+            from agent.crypto_system.crypto_context import (
                 get_active_kconv as _gk,
                 get_active_kagent as _ga,
             )
@@ -3282,7 +3282,7 @@ async def _maybe_spawn_background_run_for_task(
             _sp_kconv = False
             if _sp_enc:
                 try:
-                    from flops_agent.crypto.crypto_context import get_active_kconv
+                    from agent.crypto_system.crypto_context import get_active_kconv
                     _sp_kconv = get_active_kconv() is not None
                 except Exception:
                     _sp_kconv = False
@@ -3325,7 +3325,7 @@ async def _maybe_spawn_background_run_for_task(
                 _wk = None
             if _wk:
                 try:
-                    from flops_agent.crypto.crypto_context import set_active_kconv
+                    from agent.crypto_system.crypto_context import set_active_kconv
                     _watch_kconv_token = set_active_kconv(_wk)
                     _can_reuse = True
                     _bg_trigger_log.info("keystash 兜底命中（watch 子对话自持 K_conv）conv=%s", conversation_id)
@@ -3353,7 +3353,7 @@ async def _maybe_spawn_background_run_for_task(
     _kconv_in_ctx = False
     if _enc:
         try:
-            from flops_agent.crypto.crypto_context import get_active_kconv
+            from agent.crypto_system.crypto_context import get_active_kconv
             _kconv_in_ctx = get_active_kconv() is not None
         except Exception:
             _kconv_in_ctx = False
@@ -3410,7 +3410,7 @@ async def _maybe_spawn_background_run_for_task(
         # 还原 keystash 兜底 set 的 contextvar（worker 已由 create_task 复制到自己的快照，clear 不影响它）
         if _watch_kconv_token is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kconv
+                from agent.crypto_system.crypto_context import clear_active_kconv
                 clear_active_kconv(_watch_kconv_token)
             except Exception:
                 pass
@@ -3492,7 +3492,7 @@ def _stash_spawner_keys_for_subagent(
     chat_stream unwrap 400）。两把钥各自独立寄存；任一成功即 True。**无钥上下文（两把都空）直接返回 False，
     绝不用空钥覆盖 keystash 里已有的好钥**（keystash.put 无钥时本就不会调）。"""
     try:
-        from flops_agent.crypto.crypto_context import get_active_kconv, get_active_kagent
+        from agent.crypto_system.crypto_context import get_active_kconv, get_active_kagent
     except Exception:
         return False
     kc = ka = None
@@ -3676,7 +3676,7 @@ def _read_authorized_conversation_kconv(user_id: str, requester_id: str, target_
     返回 None（明文发起方无持久化凭据，走一次性授权即可）。"""
     import base64
     try:
-        from flops_agent.crypto.crypto_context import get_active_kconv as _gk
+        from agent.crypto_system.crypto_context import get_active_kconv as _gk
         kc = _gk()
     except Exception:
         kc = None
@@ -3707,7 +3707,7 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     if not parent:
         return None
     try:
-        from flops_agent.crypto.crypto_context import get_active_kconv as _gk
+        from agent.crypto_system.crypto_context import get_active_kconv as _gk
         ambient = _gk()
     except Exception:
         ambient = None
@@ -3801,7 +3801,7 @@ async def _spawn_flops_subagent(
     # 此刻在 spawner 活跃 run 上下文里，get_active_kconv() = spawner K_conv（加密才有）。
     _spawner_kconv = None
     try:
-        from flops_agent.crypto.crypto_context import get_active_kconv as _gk
+        from agent.crypto_system.crypto_context import get_active_kconv as _gk
         _spawner_kconv = _gk()
     except Exception:
         _spawner_kconv = None
@@ -3898,7 +3898,7 @@ async def _spawn_flops_subagent(
     }
     if _child_encrypted:
         try:
-            from flops_agent.crypto.message_crypto import encrypt_message_for_storage
+            from agent.conversation_system.message_crypto import encrypt_message_for_storage
             _sq_item = encrypt_message_for_storage(_sq_item, _child_kconv)  # content → content_ciphertext
         except Exception:
             log.exception("[flops-subagent] 首条委托加密失败 child=%s", child_cid)
@@ -3948,7 +3948,7 @@ async def _spawn_flops_subagent(
             _sba = ""
         if _cba and _cba == _sba:
             try:
-                from flops_agent.crypto.crypto_context import get_active_kagent as _gka
+                from agent.crypto_system.crypto_context import get_active_kagent as _gka
                 _ka_amb = _gka()
             except Exception:
                 _ka_amb = None
@@ -4175,7 +4175,7 @@ async def _wake_spawner_for_subagent(
         return
     _kct = _kat = None
     try:
-        from flops_agent.crypto.crypto_context import set_active_kconv, set_active_kagent
+        from agent.crypto_system.crypto_context import set_active_kconv, set_active_kagent
         if _kc:
             _kct = set_active_kconv(_kc)
         if _ka:
@@ -4194,13 +4194,13 @@ async def _wake_spawner_for_subagent(
     finally:
         try:
             if _kct is not None:
-                from flops_agent.crypto.crypto_context import clear_active_kconv
+                from agent.crypto_system.crypto_context import clear_active_kconv
                 clear_active_kconv(_kct)
         except Exception:
             pass
         try:
             if _kat is not None:
-                from flops_agent.crypto.crypto_context import clear_active_kagent
+                from agent.crypto_system.crypto_context import clear_active_kagent
                 clear_active_kagent(_kat)
         except Exception:
             pass
@@ -4995,7 +4995,7 @@ def _tool_test_setup_kagent_from_header(http_request: Request):
     if not wire_b64:
         return None
     try:
-        from flops_agent.crypto.crypto_context import set_active_kagent
+        from agent.crypto_system.crypto_context import set_active_kagent
         kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
         if len(kagent_bytes) != 32:
             raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
@@ -5010,7 +5010,7 @@ def _tool_test_clear_kagent(token: Any) -> None:
     if token is None:
         return
     try:
-        from flops_agent.crypto.crypto_context import clear_active_kagent
+        from agent.crypto_system.crypto_context import clear_active_kagent
         clear_active_kagent(token)
     except Exception:
         pass
@@ -7079,7 +7079,7 @@ def _read_conversation_with_kconv(
         mm = m
         if kconv is not None:
             try:
-                from flops_agent.crypto.message_crypto import decrypt_message_for_use
+                from agent.conversation_system.message_crypto import decrypt_message_for_use
                 mm = decrypt_message_for_use(m, kconv)  # 用**目标**对话的 key 显式解
             except Exception:
                 mm = m
@@ -12279,7 +12279,7 @@ async def continue_conversation(
     _kconv_token = None
     try:
         if k_parent_bytes is not None:
-            from flops_agent.crypto.crypto_context import set_active_kconv
+            from agent.crypto_system.crypto_context import set_active_kconv
             _kconv_token = set_active_kconv(k_parent_bytes)
 
         from agent.conversation_system.fork import fork_conversation
@@ -12301,7 +12301,7 @@ async def continue_conversation(
     finally:
         if _kconv_token is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kconv
+                from agent.crypto_system.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
             except Exception:
                 pass
@@ -13516,7 +13516,7 @@ async def post_conversation_title(
                 detail="encrypted conversation requires k_conv_wire to set title",
             )
         try:
-            from flops_agent.crypto.crypto_context import set_active_kconv
+            from agent.crypto_system.crypto_context import set_active_kconv
             _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
             if len(_kconv_bytes) != 32:
                 raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
@@ -13539,7 +13539,7 @@ async def post_conversation_title(
     finally:
         if _kconv_token is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kconv
+                from agent.crypto_system.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
             except Exception:
                 pass
@@ -13765,7 +13765,7 @@ async def enqueue_send_message(
         meta["flops_refs"] = flops_refs
     item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     try:
-        from flops_agent.crypto.message_crypto import encrypt_message_for_storage
+        from agent.conversation_system.message_crypto import encrypt_message_for_storage
         stored = encrypt_message_for_storage(item_msg, kconv)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
@@ -13828,7 +13828,7 @@ async def _spawn_send_queue_drain_run(
         # 的「缺 wire 就不起」判断，别 spawn 一个注定 400 的 run。
         if reuse_ambient_keys:
             try:
-                from flops_agent.crypto.crypto_context import get_active_kconv
+                from agent.crypto_system.crypto_context import get_active_kconv
                 _can_reuse = get_active_kconv() is not None
             except Exception:
                 _can_reuse = False
@@ -14079,7 +14079,7 @@ def _sse_response(stream: AsyncIterator[str], *, force_kconv: Optional[bytes] = 
     """SSE 出口统一形状。加密对话把每个 chunk 整体加密成 encrypted_chunk（客户端用 K_conv
     解开还原内层 JSON 分发），明文对话 pass-through。force_kconv 显式带钥 —— contextvar
     在 worker task 里可能丢，不能依赖环境。"""
-    from flops_agent.crypto.sse_crypto import maybe_encrypt_sse_stream
+    from agent.crypto_system.sse_crypto import maybe_encrypt_sse_stream
     return StreamingResponse(
         maybe_encrypt_sse_stream(stream, force_kconv=force_kconv),
         media_type="text/event-stream",
@@ -14395,13 +14395,13 @@ async def chat_stream(
         # 避免泄到同一 task 后续的别的请求（理论上 FastAPI 每个请求独立 context，但保险起见）
         if _kconv_token is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kconv
+                from agent.crypto_system.crypto_context import clear_active_kconv
                 clear_active_kconv(_kconv_token)
             except Exception:
                 pass
         if _kagent_token is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kagent
+                from agent.crypto_system.crypto_context import clear_active_kagent
                 clear_active_kagent(_kagent_token)
             except Exception:
                 pass
@@ -14539,7 +14539,7 @@ async def get_subagent_conversation_view(
     _tok = None
     if kconv_wire:
         try:
-            from flops_agent.crypto.crypto_context import set_active_kconv as _sak
+            from agent.crypto_system.crypto_context import set_active_kconv as _sak
             _parent_kconv = decrypt_with_transport_priv(base64.b64decode(kconv_wire))
             _tok = _sak(bytes(_parent_kconv))
         except Exception as e:
@@ -14557,7 +14557,7 @@ async def get_subagent_conversation_view(
     finally:
         if _tok is not None:
             try:
-                from flops_agent.crypto.crypto_context import clear_active_kconv as _cak
+                from agent.crypto_system.crypto_context import clear_active_kconv as _cak
                 _cak(_tok)
             except Exception:
                 pass

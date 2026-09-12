@@ -538,7 +538,7 @@ def _apply_encryption_view(
         return msg
     if kconv is not None:
         try:
-            from flops_agent.crypto import decrypt_message_for_use
+            from agent.conversation_system.message_crypto import decrypt_message_for_use
             decrypted = decrypt_message_for_use(msg, kconv)
         except Exception as e:  # noqa: BLE001 — fail-safe: return ciphertext form
             logger.warning("decrypt_message_for_use failed: %s", e)
@@ -605,7 +605,7 @@ def load_merged_conversation(
     kconv = None
     if encrypted:
         try:
-            from flops_agent.crypto.crypto_context import get_active_kconv
+            from agent.crypto_system.crypto_context import get_active_kconv
             kconv = get_active_kconv()
         except Exception as e:  # noqa: BLE001
             logger.warning("get_active_kconv() failed: %s", e)

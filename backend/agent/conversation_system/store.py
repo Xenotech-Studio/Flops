@@ -25,8 +25,8 @@ import secrets
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
-from flops_agent.crypto.crypto_context import get_active_kconv
-from flops_agent.crypto import (
+from agent.crypto_system.crypto_context import get_active_kconv
+from agent.conversation_system.message_crypto import (
     decrypt_message_for_use,
     encrypt_message_for_storage,
     merge_preexisting_ciphertext,

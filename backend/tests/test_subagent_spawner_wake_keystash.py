@@ -10,7 +10,7 @@ spawner 起 background run —— 信号只入队攒着，等用户手动发消�
   ② 唤醒侧用 take（消费式）—— 唤醒可能因 spawner 正忙而 SKIP、择机重试；take 在 SKIP 时也把
      key 吞掉 → 重试无 key。修：改 peek（不消费，与 watch 桥同款），留给 subagent_stop / TTL 清理。
 
-本测试直接对 flops_agent.crypto.keystash 验证这两点语义（server.py 是生产服务不可 import）：
+本测试直接对 agent.crypto_system.keystash 验证这两点语义（server.py 是生产服务不可 import）：
 键名/TTL/peek 语义与 server.py 的 _subagent_spawner_keystash_names / _stash_spawner_keys_for_subagent /
 _wake_spawner_for_subagent 一致。
 
@@ -22,7 +22,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from flops_agent.crypto import keystash as _ks  # noqa: E402
+from agent.crypto_system import keystash as _ks  # noqa: E402
 
 # 与 server.py 一致
 _SUBAGENT_SPAWNER_KEYSTASH_TTL = 7 * 24 * 3600
