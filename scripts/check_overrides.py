@@ -21,8 +21,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT))
-# subtree layout: flops_agent lives at backend/flops_agent/src/
-sys.path.insert(0, str(ROOT / "backend" / "flops_agent" / "src"))
 
 # 框架里"设计上给人继承"的具体类：名字 → 导入路径
 KERNEL_CLASSES = {

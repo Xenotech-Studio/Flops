@@ -6,7 +6,3 @@ _BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND not in sys.path:
     sys.path.insert(0, _BACKEND)
 
-# flops_agent 内核副本是 git subtree 引入的独立仓库（src/ layout）；真实包在 src/ 下。
-_FLOPS_AGENT_SRC = os.path.join(_BACKEND, "flops_agent", "src")
-if _FLOPS_AGENT_SRC not in sys.path:
-    sys.path.insert(0, _FLOPS_AGENT_SRC)

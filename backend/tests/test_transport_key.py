@@ -76,7 +76,7 @@ def test_product_transport_import_does_not_mutate_environment(monkeypatch):
     env = os.environ.copy()
     env.pop("TRANSPORT_PRIVATE_KEY_PATH", None)
     env["PYTHONPATH"] = (
-        f"{repo / 'backend'}:{repo / 'backend' / 'flops_agent' / 'src'}"
+        f"{repo / 'backend'}"
         + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
     )
     result = subprocess.run(
