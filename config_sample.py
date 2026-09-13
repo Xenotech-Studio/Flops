@@ -17,7 +17,8 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # --------------------
 # 产品在启动时从此配置读取 PEM；框架本身不知道文件路径、环境变量或默认位置。
 # 现有部署可继续使用原有私钥文件，确保已发出的 RSA-OAEP-SHA256 wire 与 GitHub 凭证仍可解。
-# FLOPS_TRANSPORT_PRIVATE_KEY_PATH = "/path/to/your/transport.priv"
+# 生产 config.py 必须填真实私钥路径；空占位只供样例与 CI 类型检查，不能用于启动服务。
+FLOPS_TRANSPORT_PRIVATE_KEY_PATH: str = ""
 # 生成：openssl genrsa -out /path/to/your/transport.priv 4096 && chmod 600 ...
 # 跟 boss steven.key 不同：transport.priv 是辅助 key，加载到生产进程；steven.key 永不加载。
 
