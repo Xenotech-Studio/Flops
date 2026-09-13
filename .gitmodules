@@ -31,3 +31,6 @@ url = git@github.com:Xenotech-Studio/FlowUploadModule.git
 [submodule "FlopsWeb/src/cocoder-ui-core"]
 	path = FlopsWeb/src/cocoder-ui-core
 	url = git@github.com:Xenotech-Studio/cocoder-ui-core.git
+[submodule "backend/flops_agent"]
+	path = backend/flops_agent
+	url = git@github.com:Xenotech-Studio/flops-agent.git
