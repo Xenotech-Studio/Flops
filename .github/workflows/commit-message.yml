@@ -56,14 +56,7 @@ jobs:
           msg=$(mktemp)
           for c in $commits; do
             git log -1 --format=%B "$c" > "$msg"
-            # git subtree --squash keeps its generated source-side squash
-            # commit as a second parent. It has no hand-authored Conventional
-            # Commit title, but is required to preserve the subtree lineage.
             title=$(git log -1 --format=%s "$c")
-            if [[ "$title" == "Squashed 'backend/flops_agent/'"* ]]; then
-              echo "豁免 git-subtree 底层 squash 提交 $c: $title"
-              continue
-            fi
             if ! scripts/git-hooks/lib/commit_msg_check.sh "$msg" --commit "$c"; then
               echo "::error::commit $c 未通过消息校验"
               bad=1
