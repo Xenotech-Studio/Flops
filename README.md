@@ -38,6 +38,8 @@ npm install                                     # 部分检查依赖的工具，
 git config core.hooksPath scripts/git-hooks     # 让这份 clone 使用仓库里的钩子脚本
 ```
 
+> **注意**：第二条命令会把本 clone 的钩子入口**整体指向仓库目录**。如果你在这台机器上已配置了**个人钩子层**（timechecker、私有 pre-commit 等，入口在其他目录），请勿执行它——那会把个人层顶掉；跳过本行即可，仓库钩子会由你的个人层按同名事件自动链式调用。
+
 子模块（FlopsDesktop / FlopsMobile / FlopsResourceNode 等）各自是独立的 git 仓库，上面这条本地设置不会跨仓库传播，需要再装一份全局钩子覆盖子模块和这台机器上其他仓库：
 
 ```bash
