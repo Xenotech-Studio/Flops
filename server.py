@@ -9116,6 +9116,7 @@ async def post_conversation_pins(
 ):
     """operations: add/remove(id), move(id, anchor_id, after), initialize(conversation_ids).
 
+    set_collapsed(id, collapsed) 显式设置折叠；initialize_collapsed(collapsed_ids) 仅首次迁移。
     add 不移动已存在项；move 不复活已删除项；initialize 仅首次生效。
     start=true 指向列表头，无锚点默认追加。每批操作原子提交，响应及 SSE 为整桶。
     """
@@ -9129,16 +9130,18 @@ async def post_conversation_pins(
         if not isinstance(value, dict):
             raise HTTPException(status_code=422, detail="Invalid pin operation")
         op = cast(Dict[str, Any], value)
-        if op.get("op") not in ("add", "remove", "move", "initialize"):
+        if op.get("op") not in ("add", "remove", "move", "initialize", "set_collapsed", "initialize_collapsed"):
             raise HTTPException(status_code=422, detail="Unknown pin operation")
-        if op["op"] == "initialize":
-            ids = op.get("conversation_ids")
+        if op["op"] in ("initialize", "initialize_collapsed"):
+            ids = op.get("conversation_ids" if op["op"] == "initialize" else "collapsed_ids")
             if not isinstance(ids, list) or len(cast(List[Any], ids)) > 500 or any(
                 not isinstance(x, str) or not x.strip() or len(x) > 200 for x in cast(List[Any], ids)
             ):
                 raise HTTPException(status_code=422, detail="Invalid conversation_ids")
         elif not isinstance(op.get("id"), str) or not op["id"].strip() or len(op["id"]) > 200:
             raise HTTPException(status_code=422, detail="Invalid conversation id")
+        if op["op"] == "set_collapsed" and not isinstance(op.get("collapsed"), bool):
+            raise HTTPException(status_code=422, detail="collapsed must be boolean")
         if "anchor_id" in op and not isinstance(op["anchor_id"], str):
             raise HTTPException(status_code=422, detail="Invalid anchor_id")
         if any(k in op and not isinstance(op[k], bool) for k in ("after", "start")):

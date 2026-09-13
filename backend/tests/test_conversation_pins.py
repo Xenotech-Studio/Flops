@@ -120,6 +120,39 @@ class ConversationPinsTest(unittest.TestCase):
                            {'op': 'add', 'id': 'missing'})
         self.assertEqual(state['conversation_ids'], ['a', 'b'])
 
+    def test_collapse_migration_is_atomic_and_only_claimed_once(self):
+        self.patch({'op': 'initialize', 'conversation_ids': ['a', 'b', 'c']})
+        self.assertNotIn('collapsed_ids', read_pins(self.redis, 'u'))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda ids: self.patch({'op': 'initialize_collapsed', 'collapsed_ids': ids}),
+                          [['a', 'missing'], ['b', 'c']]))
+        state = read_pins(self.redis, 'u')
+        self.assertIn(state['collapsed_ids'], [['a'], ['b', 'c']])
+        self.assertEqual(self.patch({'op': 'initialize_collapsed', 'collapsed_ids': ['c']})['collapsed_ids'],
+                         state['collapsed_ids'])
+
+    def test_explicit_expand_blocks_legacy_migration_even_when_empty(self):
+        self.patch({'op': 'add', 'id': 'a'})
+        self.patch({'op': 'set_collapsed', 'id': 'a', 'collapsed': False})
+        state = self.patch({'op': 'initialize_collapsed', 'collapsed_ids': ['a']})
+        self.assertEqual(state['collapsed_ids'], [])
+        self.assertEqual(read_pins(self.redis, 'u')['collapsed_ids'], [])
+
+    def test_collapse_is_idempotent_pruned_and_does_not_resurrect(self):
+        self.patch({'op': 'initialize', 'conversation_ids': ['a', 'b']})
+        op = {'op': 'set_collapsed', 'id': 'a', 'collapsed': True}
+        self.patch(op)
+        self.assertEqual(self.patch(op)['collapsed_ids'], ['a'])
+        state = self.patch({'op': 'move', 'id': 'b', 'start': True}, {'op': 'add', 'id': 'c'})
+        self.assertEqual(state['collapsed_ids'], ['a'])
+        self.patch({'op': 'remove', 'id': 'a'}, {'op': 'add', 'id': 'a'})
+        self.assertEqual(read_pins(self.redis, 'u')['collapsed_ids'], [])
+        self.patch(op)
+        self.redis.command('DEL', 'conversation:u:a')
+        state = self.patch({'op': 'set_collapsed', 'id': 'missing', 'collapsed': True})
+        self.assertEqual(state['conversation_ids'], ['b', 'c'])
+        self.assertEqual(state['collapsed_ids'], [])
+
     def test_user_isolation(self):
         self.redis.command('SET', 'conversation:other:private', json.dumps({}))
         self.assertEqual(self.patch({'op': 'add', 'id': 'private'})['conversation_ids'], [])
