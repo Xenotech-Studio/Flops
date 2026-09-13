@@ -133,9 +133,14 @@ from agent.conversation_system.compress import (
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
+    combined_projection_decision_tokens,
     estimate_tokens,
     repair_stale_context_summary,
     schedule_async_compaction_if_idle,
+)
+from agent.conversation_system.context_token_telemetry import (
+    build_final_wire_token_estimate,
+    with_provider_prompt_delta,
 )
 from agent.conversation_system.interrupt_helpers import (
     resolve_pending_interaction,
@@ -606,6 +611,9 @@ class FlopsRunner(Runner):
         self.request_body: Dict[str, Any] = {}
         self.flops_auth = ""
         self.primary_cc = 0
+        self._step_system_token_layers: Dict[str, int] = {
+            "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
+        }
         #: run 开始时预建的 system（(已开包, 技能 overlay, 文本)）：量完尺寸给压缩规划，首步复用；事实变了就重建。
         self._prebuilt_system_prompt: Optional[Tuple[Tuple[str, ...], Tuple[str, ...], str]] = None
         self.tools_cc = 0
@@ -624,6 +632,7 @@ class FlopsRunner(Runner):
         self._last_step_usage: Any = None
         self._last_stream_usage_raw: Any = None
         self.last_call_meta: Any = None
+        self._last_context_token_estimate: Optional[Dict[str, Any]] = None
         self.call_messages: Any = None
         self.request_params: Any = None
         self.had_tools = False
@@ -1136,22 +1145,40 @@ class FlopsRunner(Runner):
         system_prompt.append(agent_memory)
 
         # 平台身份与规则（含术语表）：Flops 是什么、行事原则。静态，与会话无关。
-        system_prompt.append(format_platform_rules(self._pkg_catalog, glossary=self._runtime_ctx.get("glossary")))
+        platform_rules = format_platform_rules(self._pkg_catalog, glossary=self._runtime_ctx.get("glossary"))
+        system_prompt.append(platform_rules)
 
         # 工具包目录：有哪些包、哪些已打开。
-        system_prompt.append(format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages")))
+        tool_package_guide = format_tool_packages(self._pkg_catalog, self._runtime_ctx.get("opened_tool_packages"))
+        system_prompt.append(tool_package_guide)
 
         # 执行端技能：各在线执行端的 workspace_skills。没有在线执行端时为空串、整段不出现。
-        system_prompt.append(format_executor_skills(self._runtime_ctx.get("online_executors")))
+        executor_skills = format_executor_skills(self._runtime_ctx.get("online_executors"))
+        system_prompt.append(executor_skills)
 
         # 运行时上下文：日期、设备、开着的包、技能 overlay 等只读事实，固定标题起头。
-        system_prompt.append(RUNTIME_CONTEXT_HEADING + format_runtime_context(self._runtime_ctx, opened_package_prompts=self._opened_prompts))
+        runtime_context = RUNTIME_CONTEXT_HEADING + format_runtime_context(
+            self._runtime_ctx, opened_package_prompts=self._opened_prompts,
+        )
+        system_prompt.append(runtime_context)
 
         # 激活技能（旧版兼容）：老会话 Redis 里残留的 active_skill_prompt；新逻辑走对话内元用户消息。
-        system_prompt.append(format_active_skill(self._runtime_ctx.get("active_skill_prompt")))
+        active_skill = format_active_skill(self._runtime_ctx.get("active_skill_prompt"))
+        system_prompt.append(active_skill)
 
         # 回复风格：谈吐要求，固定收尾。
         system_prompt.append(REPLY_STYLE_SECTION)
+
+        # 每步重建 system 时顺手保留纯数字分层；供最终 wire shadow telemetry
+        # 使用，不保存任何 prompt 原文。段间 join 的空行属于 wire overhead，统一在
+        # 最终 wire 计数处结算，避免把它任意归属到某个业务段。
+        self._step_system_token_layers = {
+            "soul": estimate_tokens(agent_soul),
+            "memory": estimate_tokens(agent_memory),
+            "platform": estimate_tokens(platform_rules) + estimate_tokens(tool_package_guide) + estimate_tokens(REPLY_STYLE_SECTION),
+            "runtime": estimate_tokens(runtime_context),
+            "skills": estimate_tokens(executor_skills) + estimate_tokens(active_skill),
+        }
 
         return "\n\n".join(part.strip() for part in system_prompt if part.strip())
 
@@ -1728,6 +1755,9 @@ class FlopsRunner(Runner):
                 meta=conversation,
                 main_model_id=main_model_for_compress,
                 primary_system_l1_chars=self.primary_cc,
+                tools_schema_l1_chars=self.tools_cc,
+                primary_system_l1_tokens=self.primary_tok,
+                tools_schema_l1_tokens=self.tools_tok,
             )
         except Exception:
             pass
@@ -2226,6 +2256,32 @@ class FlopsRunner(Runner):
         _rescue_drop_tools = bool(self.reply_rescue and self.reply_rescue.get("drop_tools"))
         _tools_for_request: List[Any] = [] if _rescue_drop_tools else available_tools
 
+        # 最终 wire shadow budget：只做 O(chars) 的本地估算并保存纯数字 ledger，
+        # 不改变这次请求、压缩计划或任何历史。canonical 预测与 final wire 并列，
+        # 供后续按供应商 prompt_tokens 校准两者的 gap。
+        self._last_context_token_estimate = None
+        try:
+            _tools_json = json.dumps(_tools_for_request, ensure_ascii=False, separators=(",", ":"))
+            _tools_cc_final = len(_tools_json)
+            _tools_tok_final = estimate_tokens(_tools_json)
+            _canonical_projection_estimate = combined_projection_decision_tokens(
+                self.session.meta,
+                self.primary_cc,
+                _tools_cc_final,
+                primary_system_l1_tokens=self.primary_tok,
+                tools_schema_l1_tokens=_tools_tok_final,
+                format_metadata=format_message_metadata,
+            )
+            self._last_context_token_estimate = build_final_wire_token_estimate(
+                call_messages,
+                _tools_for_request,
+                system_layers=self._step_system_token_layers,
+                canonical_projection_estimate=_canonical_projection_estimate,
+            )
+        except Exception as _telemetry_exc:
+            # 观测失败不得影响真实 LLM 请求；仅记录类型避免意外吐出消息内容。
+            logger.debug("[%s] final wire token telemetry skipped: %s", request_id, type(_telemetry_exc).__name__)
+
         # LLM 请求原文落盘：**逐对话开关**（会话 meta.llm_request_log 为 True 才写），不受站点级
         # 开关控制。此处的 messages 对加密对话已是明文，站点级全量落盘等于把明文写上磁盘
         # （2026-09-07 发现并清理 33GB）。开关暂存会话 meta，后续移入加密内容内以防改写 Redis 绕过。
@@ -2299,7 +2355,8 @@ class FlopsRunner(Runner):
             "api_base": _completion_kw.get("api_base"),
             "extra_headers": bool(_completion_kw.get("extra_headers")),
             "thinking": _thinking_kw,
-            "tools_count": len(available_tools) if available_tools else 0,
+            # 与最终 wire 对齐：静默救回会显式去掉 tools，不能继续记录候选工具数。
+            "tools_count": len(_tools_for_request),
         }
         self.call_messages = call_messages
         self.request_params = _request_params
@@ -2310,7 +2367,12 @@ class FlopsRunner(Runner):
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
         if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
             self.reasoning_ended_ts = time.monotonic()
-        usage = self._last_step_usage
+        _usage_raw = self._last_step_usage
+        usage: Optional[Mapping[str, Any]] = (
+            cast(Mapping[str, Any], _usage_raw)
+            if isinstance(_usage_raw, Mapping)
+            else None
+        )
         model = self.model_for_user or ""
         tracker = self.usage_session
         if tracker is not None:
@@ -2323,6 +2385,16 @@ class FlopsRunner(Runner):
             self._ts_step_end_marked = True
             if mark:
                 mark("step_end")
+        _context_estimate = self._last_context_token_estimate
+        if isinstance(_context_estimate, dict):
+            try:
+                _usage_prompt = int(usage.get("prompt_tokens") or 0) if usage else 0
+                _context_estimate = with_provider_prompt_delta(
+                    _context_estimate,
+                    _usage_prompt,
+                )
+            except (TypeError, ValueError):
+                _context_estimate = None
         self.last_call_meta = build_llm_call_meta(
             model=model,
             usage=usage,
@@ -2334,6 +2406,7 @@ class FlopsRunner(Runner):
             time_to_first_token_ms=(self.compute_ttft_ms or (lambda: 0))(),
             thinking_time_ms=(self.compute_thinking_ms or (lambda: None))(),
             text_generation_ms=(self.compute_text_generation_ms or (lambda: 0))(),
+            context_token_estimate=_context_estimate,
         )
 
     @override

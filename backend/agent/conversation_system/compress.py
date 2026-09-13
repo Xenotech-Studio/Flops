@@ -404,11 +404,33 @@ def model_max_input_tokens_for(model_id: Optional[str]) -> int:
     return resolved
 
 
-def _decision_overhead_tokens(primary_system_l1_chars: int, tools_schema_l1_chars: int) -> int:
-    """压缩判定用的固定开销（token 口径）：忽略开关打开时为 0（见 context_compress_ignore_system_overhead）。"""
+def _decision_overhead_tokens(
+    primary_system_l1_chars: int,
+    tools_schema_l1_chars: int,
+    *,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
+) -> int:
+    """压缩判定用的固定开销（token 口径）。
+
+    Runner 在持有真实 system 文本与 tools JSON 时已经会算出 CJK-aware token
+    估值；优先复用它们。只有某一侧没有该估值时，才对那一侧单独做 chars→token
+    回退。不能把两侧先相加再回退，否则中文 system / tools schema 会被 latin
+    比率系统性低估。
+    """
     if context_compress_ignore_system_overhead():
         return 0
-    return _approx_tokens_from_chars(int(primary_system_l1_chars) + int(tools_schema_l1_chars))
+    primary = (
+        max(0, int(primary_system_l1_tokens))
+        if primary_system_l1_tokens is not None
+        else _approx_tokens_from_chars(int(primary_system_l1_chars))
+    )
+    tools = (
+        max(0, int(tools_schema_l1_tokens))
+        if tools_schema_l1_tokens is not None
+        else _approx_tokens_from_chars(int(tools_schema_l1_chars))
+    )
+    return primary + tools
 
 
 def _summary_injection_tokens(summary_text: str) -> int:
@@ -420,6 +442,8 @@ def combined_projection_decision_tokens(
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
     *,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
     format_metadata: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> int:
     """
@@ -429,7 +453,12 @@ def combined_projection_decision_tokens(
     均在此体现，确保判定与 builder 同口径（见 flops_agent.engine.compaction.ProjectionConfig）。
     """
     fmt = format_metadata or _default_format_metadata
-    overhead = _decision_overhead_tokens(primary_system_l1_chars, tools_schema_l1_chars)
+    overhead = _decision_overhead_tokens(
+        primary_system_l1_chars,
+        tools_schema_l1_chars,
+        primary_system_l1_tokens=primary_system_l1_tokens,
+        tools_schema_l1_tokens=tools_schema_l1_tokens,
+    )
     msgs_raw = conversation.get("messages")
     msgs: List[Dict[str, Any]] = (
         cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
@@ -728,6 +757,11 @@ def _tok_global_calibration() -> float:
 def estimate_tokens(text: str) -> int:
     """CJK 感知的 token 估算（× 安全系数 × 全局校准）。空串 → 0。"""
     return _projection_config().estimate_tokens(text)
+
+
+def estimate_image_tokens(image_count: int) -> int:
+    """当前投影口径下 ``image_count`` 张图片的 token 估值。"""
+    return _projection_config().image_weight(max(0, int(image_count)), "token")
 
 
 # 判定阈值：token 口径。**纯百分比驱动**——触发线 = 模型窗口 × max_window_fraction()，
@@ -1055,6 +1089,8 @@ def _plan_new_compaction(
     tools_schema_l1_chars: int,
     *,
     model_id: Optional[str] = None,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     只读：判断是否需要触发新的压缩 + 计算切分点。返回 None 表示不需要；否则返回:
@@ -1081,6 +1117,8 @@ def _plan_new_compaction(
         _record_from_dict(active) if active else None,
         _default_format_metadata,
         primary_system_l1_chars=primary_system_l1_chars, tools_schema_l1_chars=tools_schema_l1_chars,
+        primary_system_l1_tokens=primary_system_l1_tokens,
+        tools_schema_l1_tokens=tools_schema_l1_tokens,
         window_usable=_window_usable(model_id),
     )
     if plan is None:
@@ -1130,6 +1168,8 @@ async def await_context_compaction_if_past_hard_limit(
     main_model_id: str,
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
     request_id: str = "",
     max_drain_rounds: int = 12,
 ) -> None:
@@ -1147,7 +1187,12 @@ async def await_context_compaction_if_past_hard_limit(
 
     def _combined() -> int:
         return combined_projection_decision_tokens(
-            meta, prim, tools, format_metadata=fmt
+            meta,
+            prim,
+            tools,
+            primary_system_l1_tokens=primary_system_l1_tokens,
+            tools_schema_l1_tokens=tools_schema_l1_tokens,
+            format_metadata=fmt,
         )
 
     if _combined() <= hard:
@@ -1181,6 +1226,8 @@ async def await_context_compaction_if_past_hard_limit(
                 main_model_id=main_model_id,
                 primary_system_l1_chars=prim,
                 tools_schema_l1_chars=tools,
+                primary_system_l1_tokens=primary_system_l1_tokens,
+                tools_schema_l1_tokens=tools_schema_l1_tokens,
                 request_id=f"{request_id}:hard-drain-{i}",
             )
             logger.info(
@@ -1207,7 +1254,14 @@ async def await_context_compaction_if_past_hard_limit(
         if _combined() <= hard:
             return
 
-        if _plan_new_compaction(meta, prim, tools, model_id=main_model_id) is None:
+        if _plan_new_compaction(
+            meta,
+            prim,
+            tools,
+            model_id=main_model_id,
+            primary_system_l1_tokens=primary_system_l1_tokens,
+            tools_schema_l1_tokens=tools_schema_l1_tokens,
+        ) is None:
             logger.warning(
                 "[%s] context_compress: combined=%s still > hard=%s; no further compaction plan",
                 request_id,
@@ -1353,6 +1407,8 @@ def _run_compaction_worker_sync(
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
     request_id: str,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
 ) -> str:
     """
     工作线程：
@@ -1398,7 +1454,14 @@ def _run_compaction_worker_sync(
                 exc_info=False,
             )
 
-    plan = _plan_new_compaction(conv, prim, tools, model_id=main_model_id)
+    plan = _plan_new_compaction(
+        conv,
+        prim,
+        tools,
+        model_id=main_model_id,
+        primary_system_l1_tokens=primary_system_l1_tokens,
+        tools_schema_l1_tokens=tools_schema_l1_tokens,
+    )
     if plan is None:
         return "skip:not_needed"
 

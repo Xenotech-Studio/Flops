@@ -201,6 +201,7 @@ def build_llm_call_meta(
     time_to_first_token_ms: Optional[int] = None,
     thinking_time_ms: Optional[int] = None,
     text_generation_ms: Optional[int] = None,
+    context_token_estimate: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """单次 LLM 调用（agent loop 里的一步）的精简元信息。
 
@@ -271,6 +272,9 @@ def build_llm_call_meta(
         meta["tools_count"] = rp["tools_count"]
     if rp.get("extra_headers") is not None:
         meta["extra_headers"] = bool(rp["extra_headers"])
+    if isinstance(context_token_estimate, Mapping):
+        # 仅接收调用方已归一化的纯数字 ledger；不在 metering 层接触 messages/tools 原文。
+        meta["context_token_estimate_v1"] = dict(context_token_estimate)
     return meta
 
 

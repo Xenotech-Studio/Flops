@@ -89,6 +89,46 @@ def test_estimate_tokens_parity(text: str) -> None:
     assert old.estimate_tokens(text) == _default_config().estimate_tokens(text)
 
 
+def test_assistant_projection_weight_includes_reasoning_once() -> None:
+    cfg = _default_config()
+    base = {"role": "assistant", "content": "正文", "tool_calls": []}
+    with_reasoning = {
+        **base,
+        "reasoning_content": "这段思考会被恢复到最终模型 wire，因此必须占投影预算。",
+        # 历史别名同时存在时只应择一，避免重复预算。
+        "thinking": "不得重复计算",
+    }
+    expected = cfg.estimate_tokens("这段思考会被恢复到最终模型 wire，因此必须占投影预算。")
+    assert (
+        cfg.assistant_projection_char_weight(with_reasoning, unit="token")
+        - cfg.assistant_projection_char_weight(base, unit="token")
+        == expected
+    )
+
+
+def test_combined_projection_prefers_cjk_aware_fixed_overhead_tokens() -> None:
+    conv: Dict[str, Any] = {"messages": [], "context_summaries": [], "active_context_summary_id": None}
+    assert old.combined_projection_decision_tokens(
+        conv,
+        primary_system_l1_chars=10_000,
+        tools_schema_l1_chars=10_000,
+        primary_system_l1_tokens=321,
+        tools_schema_l1_tokens=654,
+    ) == 975
+
+
+def test_framework_policy_prefers_known_fixed_overhead_tokens() -> None:
+    cfg = _default_config()
+    policy = _default_policy()
+    assert policy.decision_overhead_tokens(
+        cfg,
+        primary_system_l1_chars=10_000,
+        tools_schema_l1_chars=10_000,
+        primary_system_l1_tokens=321,
+        tools_schema_l1_tokens=654,
+    ) == 975
+
+
 # 底层原语（compute_tool_tiers / soft_trim_tool_text / trim_user_content / trim_tool_calls_args /
 # apply_image_recency_policy / content_text_and_image_count）不再各自留一份"old vs new"对照——
 # 它们已经从 compress.py 里删除（compress.py 不再有自己的拷贝，只剩框架这一份），继续对照会比
