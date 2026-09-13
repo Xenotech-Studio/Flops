@@ -15,10 +15,10 @@ LITELLM_OPENROUTER_API_KEY = "sk-xxx"
 # --------------------
 # Transport keypair（用户数据加密 Phase 0）
 # --------------------
-# transport.priv 在服务进程启动时加载到内存，用于解开 client 用 transport.pub
-# RSA-OAEP-SHA256 加密的 K_conv 包；GET /api/transport/pubkey 暴露公钥给客户端。
-# 默认路径 /home/ubuntu/secrets/transport.priv；可用环境变量 TRANSPORT_PRIVATE_KEY_PATH 覆盖。
-# 生成：openssl genrsa -out /home/ubuntu/secrets/transport.priv 4096 && chmod 600 ...
+# 产品在启动时从此配置读取 PEM；框架本身不知道文件路径、环境变量或默认位置。
+# 现有部署可继续使用原有私钥文件，确保已发出的 RSA-OAEP-SHA256 wire 与 GitHub 凭证仍可解。
+# FLOPS_TRANSPORT_PRIVATE_KEY_PATH = "/path/to/your/transport.priv"
+# 生成：openssl genrsa -out /path/to/your/transport.priv 4096 && chmod 600 ...
 # 跟 boss steven.key 不同：transport.priv 是辅助 key，加载到生产进程；steven.key 永不加载。
 
 # MiniMax API Key（可选，用于可选模型列表中的 MiniMax M2 / M2.1 / M2.5 等）

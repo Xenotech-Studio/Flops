@@ -6,9 +6,7 @@ _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 
 # flops_agent 框架副本是 git subtree 引入的独立仓库（src/ layout）；真实包在 src/ 下，
 # 单独补一条 sys.path 条目，其余包（agent.* / subsystems.* / infra.*）仍走 backend/ 那条。
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend", "flops_agent", "src"))
-from infra.transport_key import ensure_transport_private_key_path as _ensure_transport_private_key_path
-
-_ensure_transport_private_key_path()
+from infra.transport_key import TRANSPORT_KEY
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
 from fastapi.responses import StreamingResponse, JSONResponse, Response
@@ -3556,7 +3554,7 @@ def _wrap_kconv_wire(kconv_bytes: bytes) -> Optional[str]:
     """服务端把一把自持的 K_conv 包成 transport wire（b64），用于驱动加密 child run。"""
     try:
         import base64
-        return base64.b64encode(encrypt_with_transport_pub(bytes(kconv_bytes))).decode("ascii")
+        return base64.b64encode(encrypt_with_transport_pub(TRANSPORT_KEY, bytes(kconv_bytes))).decode("ascii")
     except Exception:
         logging.getLogger(__name__).exception("[flops-subagent] wrap k_conv_wire 失败")
         return None
@@ -5003,7 +5001,7 @@ def _tool_test_setup_kagent_from_header(http_request: Request):
         return None
     try:
         from agent.crypto_system.crypto_context import set_active_kagent
-        kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
+        kagent_bytes = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire_b64))
         if len(kagent_bytes) != 32:
             raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
         return set_active_kagent(kagent_bytes)
@@ -12302,7 +12300,7 @@ async def continue_conversation(
             if not isinstance(raw, str) or not raw.strip():
                 raise HTTPException(status_code=400, detail=f"missing {field}")
             try:
-                kb = decrypt_with_transport_priv(base64.b64decode(raw))
+                kb = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(raw))
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"{field} decrypt failed: {e}")
             if len(kb) != 32:
@@ -13576,7 +13574,7 @@ async def post_conversation_title(
             )
         try:
             from agent.crypto_system.crypto_context import set_active_kconv
-            _kconv_bytes = decrypt_with_transport_priv(base64.b64decode(k_conv_wire_b64))
+            _kconv_bytes = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(k_conv_wire_b64))
             if len(_kconv_bytes) != 32:
                 raise ValueError(f"K_conv must be 32 bytes (got {len(_kconv_bytes)})")
             _kconv_token = set_active_kconv(_kconv_bytes)
@@ -13790,7 +13788,7 @@ def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -
     if not wire:
         raise HTTPException(status_code=400, detail="encrypted conversation requires k_conv_wire")
     try:
-        kcb = decrypt_with_transport_priv(base64.b64decode(wire))
+        kcb = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire))
         if len(kcb) != 32:
             raise ValueError("K_conv must be 32 bytes")
         return kcb
@@ -14238,6 +14236,7 @@ async def chat_stream(
             _req.body.get("internal_key_reuse") and _req.intent.is_internal
         )
         _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
+            transport_key=TRANSPORT_KEY,
             conv_raw_meta=redis_client_user.get(key),  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             body=_req.body,
             internal_resume=_req.internal_resume or _internal_key_reuse,
@@ -14526,7 +14525,7 @@ async def submit_conversation_access_decision(
         # 续起 run 重跑 request_conversation_access 时 take() 命中即读到 D 内容（读完即弃）。
         try:
             import base64 as _b64
-            d_kconv = decrypt_with_transport_priv(_b64.b64decode(target_wire))
+            d_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, _b64.b64decode(target_wire))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"target_k_conv_wire 解包失败: {e}")
         try:
@@ -14538,7 +14537,7 @@ async def submit_conversation_access_decision(
         # 拿得到 A 的 K_conv 来加密；缺则跳过持久化（仍有 keystash 一次性凭据兜底本次续跑，不回归）。
         if requester_wire:
             try:
-                _req_kconv = decrypt_with_transport_priv(base64.b64decode(requester_wire))
+                _req_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(requester_wire))
                 if _store_authorized_conversation_kconv(user_id, requester, bytes(_req_kconv), target, bytes(d_kconv)):
                     logging.getLogger(__name__).info(
                         "[conv-access] 已持久化授权凭证 requester=%s target=%s（此后免授权直通）", requester, target)
@@ -14599,7 +14598,7 @@ async def get_subagent_conversation_view(
     if kconv_wire:
         try:
             from agent.crypto_system.crypto_context import set_active_kconv as _sak
-            _parent_kconv = decrypt_with_transport_priv(base64.b64decode(kconv_wire))
+            _parent_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(kconv_wire))
             _tok = _sak(bytes(_parent_kconv))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"k_conv_wire 解包失败: {e}")

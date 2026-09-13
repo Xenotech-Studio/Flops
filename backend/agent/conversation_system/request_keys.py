@@ -36,12 +36,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from infra.transport_key import ensure_transport_private_key_path
-from flops_agent.crypto import decrypt_with_transport_priv
+from flops_agent.crypto import TransportKey, decrypt_with_transport_priv
 from typing import Any, Callable, Dict, Optional, Tuple, cast
-
-ensure_transport_private_key_path()
-
 
 class KeyUnwrapError(Exception):
     """密钥解包失败。调用方把它翻成 400。"""
@@ -137,6 +133,7 @@ def resolve_key(
 
 def unwrap_request_keys(
     *,
+    transport_key: TransportKey,
     conv_raw_meta: Any,
     body: Dict[str, Any],
     internal_resume: bool,
@@ -175,7 +172,7 @@ def unwrap_request_keys(
                 label="K_conv",
                 wire_b64=body.get("k_conv_wire"),
                 existing=get_active_kconv() if internal_resume else None,
-                decrypt=decrypt_with_transport_priv,
+                decrypt=lambda ciphertext: decrypt_with_transport_priv(transport_key, ciphertext),
             )
         except KeyUnwrapError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -195,7 +192,7 @@ def unwrap_request_keys(
                     label="K_agent",
                     wire_b64=body.get("k_agent_wire"),
                     existing=get_active_kagent() if internal_resume else None,
-                    decrypt=decrypt_with_transport_priv,
+                    decrypt=lambda ciphertext: decrypt_with_transport_priv(transport_key, ciphertext),
                 )
             except KeyUnwrapError as e:
                 raise HTTPException(status_code=400, detail=str(e))

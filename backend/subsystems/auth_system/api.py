@@ -6,13 +6,11 @@ import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, cast
 
-from infra.transport_key import ensure_transport_private_key_path
+from infra.transport_key import TRANSPORT_KEY
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from flops_agent.crypto import TransportError, public_key_pem
-
-ensure_transport_private_key_path()
 
 from . import code_store
 from .captcha import CaptchaVerifier
@@ -676,7 +674,7 @@ router = APIRouter()
 def get_transport_pubkey() -> Dict[str, str]:
     """transport 公钥：客户端拉一次 forever 缓存，用来加密 K_conv 包。返回格式与 /api/srp/pubkey 对齐。"""
     try:
-        pem = public_key_pem()
+        pem = public_key_pem(TRANSPORT_KEY)
     except TransportError as e:
         raise HTTPException(status_code=500, detail=str(e))
     return {"pubkey_pem": pem, "alg": "RSA-OAEP-SHA256"}

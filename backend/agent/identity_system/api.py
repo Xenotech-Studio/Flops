@@ -11,13 +11,11 @@ PUT          /api/agent/profile
 import base64
 import contextlib
 import json
-from infra.transport_key import ensure_transport_private_key_path
+from infra.transport_key import TRANSPORT_KEY
 from infra import redis_clients
 from subsystems.auth_system.current_user import get_current_user_id
 from flops_agent.crypto import decrypt_with_transport_priv
 from typing import Any, Dict, Generator, List, Optional, cast
-
-ensure_transport_private_key_path()
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -53,7 +51,7 @@ def _request_kagent_context(request: Request) -> Generator[None, None, None]:
     if wire_b64:
         try:
             from agent.crypto_system.crypto_context import set_active_kagent
-            kagent_bytes = decrypt_with_transport_priv(base64.b64decode(wire_b64))
+            kagent_bytes = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire_b64))
             if len(kagent_bytes) != 32:
                 raise ValueError(f"K_agent must be 32 bytes (got {len(kagent_bytes)})")
             token = set_active_kagent(kagent_bytes)

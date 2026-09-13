@@ -31,21 +31,13 @@ import time
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, cast
 
-from infra.transport_key import ensure_transport_private_key_path
+from infra.transport_key import github_credentials_master_key
 from infra import redis_clients
 from flops_agent.crypto import aes_gcm_decrypt, aes_gcm_encrypt
-from flops_agent.crypto import transport
-
-ensure_transport_private_key_path()
-
 from .redact import RedactedToken
 
 # 密文信封版本（未来换算法 / 轮换主密钥时 +1，解密按版本分派）
 _ENVELOPE_VERSION = 1
-
-# HKDF 域隔离 label —— 与 transport 的其它用途（解 K_conv）互不影响，即便同源私钥。
-_HKDF_INFO = b"flops-github-cred-aes-key-v1"
-
 
 def _redis():
     return redis_clients.redis_client_user
@@ -59,18 +51,7 @@ def _key(user_id: str) -> str:
 @lru_cache(maxsize=1)
 def _master_key() -> bytes:
     """从进程内 transport 私钥 HKDF 出 32 字节 AES 主密钥（专用 label，缓存）。"""
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
-    priv = transport._load_private_key()  # noqa: SLF001（同库内部；transport 无公开 bytes 访问器） # pyright: ignore[reportPrivateUsage]
-    der = priv.private_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    return HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=None, info=_HKDF_INFO
-    ).derive(der)
+    return github_credentials_master_key()
 
 
 # ── token 加解密（唯一收口）─────────────────────────────────────────────
