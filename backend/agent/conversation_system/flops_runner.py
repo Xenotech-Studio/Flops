@@ -206,6 +206,7 @@ from agent.conversation_system.title_agent import (  # pyright: ignore[reportPri
     build_title_agent_input,
     should_run_title_agent,
 )
+from agent.conversation_system.smart_summary import refresh_conversation_summary_after_turn
 from agent.tools.tool_defs import SENSITIVE_REVIEW_WAIT_SECONDS
 from types import SimpleNamespace
 from agent.usage_system.aggregation import accumulate_user_usage_for_request
@@ -1576,6 +1577,31 @@ class FlopsRunner(Runner):
                     logger.warning(f"[{self.request_id}] 标题 agent 后台执行失败: {_te2}", exc_info=False)
 
             asyncio.create_task(_k_title_bg(_messages_for_title, _cur_title))
+        # 智能概括与标题同为收尾后的旁路：从已持久化的根 meta 读取最新印象，
+        # 不占用 SSE / 交互收尾。开始时清除上一轮概括，任何调用失败都会自然退回 preview。
+        _summary_messages = [dict(m) for m in final_messages]
+
+        async def _k_smart_summary_bg(_msgs: List[Dict[str, Any]]) -> None:
+            try:
+                async def _notify(_conv_key: str, _card: Dict[str, Any]) -> None:
+                    if _conversation_summary_notifier is not None:
+                        await _conversation_summary_notifier(self.user_id, self.conversation_id, _card)
+
+                await refresh_conversation_summary_after_turn(
+                    redis_clients.redis_client_user,
+                    self.conv_key,
+                    _msgs,
+                    self.model_for_user or "",
+                    self.request_id,
+                    _notify,
+                )
+            except Exception as _summary_error:
+                logger.warning(
+                    f"[{self.request_id}] 智能概括后台执行失败: {_summary_error}",
+                    exc_info=False,
+                )
+
+        asyncio.create_task(_k_smart_summary_bg(_summary_messages))
         # usage_runs（inline 16503-16554）
         try:
             _snap = self.usage_session.to_dict()
@@ -3419,6 +3445,16 @@ _sidebar_refresh_notifier: Any = None
 def set_sidebar_refresh_notifier(fn: Any) -> None:
     global _sidebar_refresh_notifier
     _sidebar_refresh_notifier = fn
+
+
+# 智能概括完成后走同一条 per-user inbox SSE；与 sidebar_refresh 不同，它携带
+# 窄卡片字段，让在线端直接合并内存元数据、不必重拉整个会话列表。
+_conversation_summary_notifier: Any = None
+
+
+def set_conversation_summary_notifier(fn: Any) -> None:
+    global _conversation_summary_notifier
+    _conversation_summary_notifier = fn
 
 def _estimate_chat_tools_schema_l1_sizes(
     r: Any,

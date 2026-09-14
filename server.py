@@ -2560,6 +2560,7 @@ from agent.conversation_system.flops_runner import (
     set_session_log_opener as _set_flops_runner_session_log_opener,
     set_sse_serializer as _set_flops_runner_sse_serializer,
     set_sidebar_refresh_notifier as _set_flops_runner_sidebar_notifier,
+    set_conversation_summary_notifier as _set_flops_runner_summary_notifier,
 )
 
 
@@ -2908,6 +2909,7 @@ def startup_event() -> None:
     # staging 的挂起落库用同一 ConversationStore（flops_runner 模块注入）
     _set_flops_runner_conversation_store(_conversation_store)
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
+    _set_flops_runner_summary_notifier(_inbox_sse_notify_conversation_summary)
     # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
     # 无活跃 run 的后台任务场景；双发幂等——执行端对已结束任务的 terminate 是 no-op）
     _set_flops_runner_executor_cancel(_executor_cancel_inflight_for_conversation)
@@ -9456,6 +9458,22 @@ async def _inbox_sse_notify_sidebar_refresh(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_conversation_summary(
+    user_id: str,
+    conversation_id: str,
+    summary: Dict[str, Any],
+) -> None:
+    """智能概括落库后推送窄卡片 patch，在线端无需重拉完整列表。"""
+    payload = {
+        "type": "conversation_summary",
+        "conversation_id": conversation_id,
+        "summary": summary,
+    }
+    await _inbox_sse_broadcast_line(
+        user_id, f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    )
+
+
 # 给 backend/routers/*（按职责拆分的子路由）一个统一入口触发上面这条
 emitters.inbox_sidebar_refresh_emitter = _inbox_sse_notify_sidebar_refresh
 
@@ -12531,6 +12549,11 @@ async def get_conversations(
             # preview_ciphertext。旧会话没有这些字段时保持 null，不做回填。
             "preview": conv_data.get("preview"),
             "preview_ciphertext": conv_data.get("preview_ciphertext"),
+            # 智能概括：两段均与 preview 同走 K_conv；旧会话为空时客户端回退 preview。
+            "summary_overall": conv_data.get("summary_overall"),
+            "summary_overall_ciphertext": conv_data.get("summary_overall_ciphertext"),
+            "summary_latest": conv_data.get("summary_latest"),
+            "summary_latest_ciphertext": conv_data.get("summary_latest_ciphertext"),
             "k_conv_blob": conv_data.get("k_conv_blob"),
             # S9：加密 flops 子对话的密钥路由字段（明文，不敏感）。客户端据此：
             # ① 精确判定 pre-mint child = encrypted 且无 k_conv_blob 且有 k_conv_parent；

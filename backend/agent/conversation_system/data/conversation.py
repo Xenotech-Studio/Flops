@@ -272,6 +272,11 @@ _CARD_META_SCALAR_FIELDS: tuple[str, ...] = (
     # 固定 80 字符左右的最后消息概括；和 title 一样由 K_conv 加密，列表只投影这两个小标量。
     "preview",
     "preview_ciphertext",
+    # 异步生成的两段会话概括；同 preview 走 K_conv 加密，避免列表读取完整 meta_json。
+    "summary_overall",
+    "summary_overall_ciphertext",
+    "summary_latest",
+    "summary_latest_ciphertext",
     "flowtask_project_id",
     "flowtask_folder_id",
 )

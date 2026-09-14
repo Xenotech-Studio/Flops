@@ -324,7 +324,11 @@ def test_conversation_list_api_returns_preview_fields(monkeypatch):
         "lineage_root_id": None,
         "created_at": 0.0,
         "updated_at": 0.0,
-        "meta": {"preview": "[encrypted preview]", "preview_ciphertext": "preview-ct"},
+        "meta": {
+            "preview": "[encrypted preview]", "preview_ciphertext": "preview-ct",
+            "summary_overall": "[encrypted summary_overall]", "summary_overall_ciphertext": "overall-ct",
+            "summary_latest": "[encrypted summary_latest]", "summary_latest_ciphertext": "latest-ct",
+        },
     }
     monkeypatch.setattr(server.hybrid_store, "list_user_conversation_cards", lambda _uid: [raw_card])
     monkeypatch.setattr(server, "_inbox_snapshot_conv_pairs", lambda *_a, **_kw: [])
@@ -335,6 +339,8 @@ def test_conversation_list_api_returns_preview_fields(monkeypatch):
     payload = json.loads(response.body)
     assert payload[0]["preview"] == "[encrypted preview]"
     assert payload[0]["preview_ciphertext"] == "preview-ct"
+    assert payload[0]["summary_overall_ciphertext"] == "overall-ct"
+    assert payload[0]["summary_latest_ciphertext"] == "latest-ct"
     print("test_conversation_list_api_returns_preview_fields OK")
 
 

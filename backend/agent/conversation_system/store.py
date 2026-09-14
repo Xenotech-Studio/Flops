@@ -52,6 +52,9 @@ _CONV_DROP = frozenset({"messages", "context_summaries", "storage_layout"})
 # 列表中的预览是一个固定上限的小字段，不能把最后一条消息整段带进会话根 meta。
 _CONVERSATION_PREVIEW_MAX_CHARS = 80
 
+# 智能概括是会话卡片的小标量；与 preview 同走 K_conv 加密和窄投影。
+CONVERSATION_SMART_SUMMARY_FIELDS = ("summary_overall", "summary_latest")
+
 
 def _parse_iso_or_pass(v: Any) -> Optional[float]:
     """ISO 8601 naive 字符串 → float epoch；数字 pass through；其他 None。"""
