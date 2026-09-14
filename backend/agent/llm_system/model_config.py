@@ -78,7 +78,6 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     # --- DeepSeek 官方 API（需配置 DEEPSEEK_API_KEY；模型 id 以官网 GET /v1/models 或文档为准）---
     "DeepSeek V4 Pro 直连": "deepseek/deepseek-v4-pro",
     "DeepSeek Flash (V4.1) 直连": "deepseek/deepseek-flash",
-    "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
     # --- 智谱 GLM 直连 BigModel（BYOK：用户自配 open.bigmodel.cn API Key，也可配 ZHIPU_API_KEY 做后台兜底）---
@@ -247,7 +246,8 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     # https://help.aliyun.com/zh/model-studio/getting-started/models
     "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
     # DeepSeek 官方（$/M，cache-miss 输入 / 输出；缓存阶价仍以实际账单为准）。
-    # V4.1-Flash 合并了 vision-exp；两个退役兼容 id 亦按 Flash 价格服务。
+    # V4.1-Flash 合并了 vision-exp；两个退役兼容 id 亦由 V4.1-Flash 服务，
+    # 仅保留价格记录供历史账单展示，不能再从模型目录新选。
     "deepseek/deepseek-flash": {"input": 0.15, "output": 0.60},
     "deepseek/deepseek-v4-flash": {"input": 0.15, "output": 0.60},
     "deepseek/deepseek-v4-flash-vision-exp": {"input": 0.15, "output": 0.60},
@@ -375,7 +375,6 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     # --- DeepSeek 官方直连（docs：V4 / V4.1 Flash=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
     "deepseek/deepseek-flash": 1_000_000,
-    "deepseek/deepseek-v4-flash": 1_000_000,
     "deepseek/deepseek-v4-flash-vision-exp": 1_000_000,
     "deepseek/deepseek-chat": 131_072,
     "deepseek/deepseek-reasoner": 131_072,
@@ -526,7 +525,6 @@ DEFAULT_MODEL_ALLOWLIST_IDS: List[str] = [
     "openrouter/google/gemma-3-27b-it:free",
     "deepseek/deepseek-v4-pro",
     "deepseek/deepseek-flash",
-    "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-chat",
     "deepseek/deepseek-reasoner",
 ]
