@@ -84,10 +84,11 @@ def test_default_executor_reports_bad_arguments_instead_of_running_empty():
 
     ex = DefaultToolExecutor()
     good = asyncio.run(ex.execute(SN(function=SN(name="echo", arguments='{"a": 1}')), ctx()))
-    assert good == {"ok": True, "got": {"a": 1}} and seen == [{"a": 1}]
+    assert good.ok and good.value == {"ok": True, "got": {"a": 1}} and seen == [{"a": 1}]
 
     bad = asyncio.run(ex.execute(SN(function=SN(name="echo", arguments='{"a": ')), ctx()))
-    assert bad["success"] is False and bad["arguments_fail_kind"] == FAIL_TRUNCATED
+    assert not bad.ok
+    assert bad.value["success"] is False and bad.value["arguments_fail_kind"] == FAIL_TRUNCATED
     assert len(seen) == 1, "坏参数不该跑到 handler"
     print("test_default_executor_reports_bad_arguments_instead_of_running_empty OK")
 
