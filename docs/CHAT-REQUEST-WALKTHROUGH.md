@@ -83,7 +83,7 @@ run.task = asyncio.create_task(_drive())
 
 ## 第四站：主循环 `drive`
 
-后台协程里跑的是 [`async def drive(self) -> RunStatus:`](../backend/flops_agent/src/flops_agent/engine/runner.py#L180)。一轮执行的
+后台协程里跑的是 [`async def drive(self) -> RunStatus:`](../backend/flops_agent/src/flops_agent/engine/runner.py#L188)。一轮执行的
 整个生命周期都在这一个函数里，分三段：开场、步循环、收场。三段的**顺序、终态和守卫由框架定**，每一段里**具体
 做什么由产品经钩子提供**。下面把两者合在一张图里看：
 
@@ -139,7 +139,7 @@ drive
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L985)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/src/flops_agent/engine/runner.py#L321) 时进入产品的 `plan_step`，第一件事就是调它）：
+[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L985)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/src/flops_agent/engine/runner.py#L329) 时进入产品的 `plan_step`，第一件事就是调它）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
@@ -166,7 +166,7 @@ drive
 ## 第八站：system 怎么组织
 
 产品版 [`def build_system_prompt(`](../backend/agent/conversation_system/flops_runner.py#L1125)，
-框架默认版 [`def build_system_prompt(`](../backend/flops_agent/src/flops_agent/engine/runner.py#L1087) 的覆写。
+框架默认版 [`def build_system_prompt(`](../backend/flops_agent/src/flops_agent/engine/runner.py#L1102) 的覆写。
 
 - 框架默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
 - 产品版：八段平铺 —— 人设、记忆、平台身份与规则、工具包目录、执行端技能、运行时上下文、激活技能（旧版兼容）、回复风格 ——
