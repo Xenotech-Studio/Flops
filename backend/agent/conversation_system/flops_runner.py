@@ -1578,7 +1578,7 @@ class FlopsRunner(Runner):
 
             asyncio.create_task(_k_title_bg(_messages_for_title, _cur_title))
         # 智能概括与标题同为收尾后的旁路：从已持久化的根 meta 读取最新印象，
-        # 不占用 SSE / 交互收尾。开始时清除上一轮概括，任何调用失败都会自然退回 preview。
+        # 不占用 SSE / 交互收尾；调用失败时保留上一版概括（从未生成时才显示 preview）。
         _summary_messages = [dict(m) for m in final_messages]
 
         async def _k_smart_summary_bg(_msgs: List[Dict[str, Any]]) -> None:

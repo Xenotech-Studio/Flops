@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 _USER_TEXT_LIMIT = 50
 _ASSISTANT_TEXT_LIMIT = 30
-_SUMMARY_FIELD_LIMIT = 120
+_SUMMARY_FIELD_LIMIT = 30
 _LLM_TIMEOUT_SECONDS = 20
 
 # Runner 的收尾在同一个 asyncio loop；检查与加入之间没有 await，因此这个进程内
@@ -146,7 +146,8 @@ def _parse_summary_response(content: Any) -> Optional[Dict[str, str]]:
     parsed_summary = cast(Dict[str, Any], parsed)
     overall = _clip(str(parsed_summary.get("summary_overall") or ""), _SUMMARY_FIELD_LIMIT)
     latest = _clip(str(parsed_summary.get("summary_latest") or ""), _SUMMARY_FIELD_LIMIT)
-    if not overall and not latest:
+    # 半成品不足以交代任务和进展，不能覆盖上一次完整概括。
+    if not overall or not latest:
         return None
     return {"summary_overall": overall, "summary_latest": latest}
 
@@ -164,8 +165,8 @@ def suggest_conversation_summary_sync(
     system_prompt = (
         "你是对话列表摘要助手。根据给出的对话级印象和最近三轮信息，输出极简中文 JSON，"
         "严格只有 summary_overall 和 summary_latest 两个字符串字段。"
-        "summary_overall 写持续的整体任务（不超过 35 字）；summary_latest 写刚完成/正在进行的最新进展"
-        "（不超过 35 字）。不要重复、不要寒暄、不要 Markdown、不要编造。"
+        "summary_overall 写持续的整体任务（不超过 30 字）；summary_latest 写刚完成/正在进行的最新进展"
+        "（不超过 30 字）；两项合计不超过 60 字。不要重复、不要寒暄、不要 Markdown、不要编造。"
     )
     try:
         auxiliary_model = get_auxiliary_model_id(main_model_id, "title")

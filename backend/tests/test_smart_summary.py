@@ -124,6 +124,16 @@ def test_summary_skips_when_same_conversation_is_already_in_flight(monkeypatch):
     assert called == []
 
 
+def test_summary_rejects_partial_or_oversized_model_response():
+    assert S._parse_summary_response('{"summary_overall":"任务"}') is None
+    assert S._parse_summary_response('{"summary_latest":"进展"}') is None
+    parsed = S._parse_summary_response(json.dumps({
+        "summary_overall": "任" * 40,
+        "summary_latest": "进" * 40,
+    }))
+    assert parsed == {"summary_overall": "任" * 30, "summary_latest": "进" * 30}
+
+
 def test_summary_storage_uses_preview_style_kconv_encryption(monkeypatch):
     redis = FakeRedis({KEY: json.dumps({"encrypted": True, "preview": "fallback"})})
     monkeypatch.setattr(S, "suggest_conversation_summary_sync", lambda *_args: {
