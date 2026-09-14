@@ -31,7 +31,6 @@ TIER_LABELS = {TIER_SHAREHOLDER: "股东订阅", TIER_FOUNDER: "创始人订阅"
 SHAREHOLDER_PACKAGE_MARKET_IDS: List[str] = [
     "deepseek/deepseek-v4-pro",
     "deepseek/deepseek-flash",
-    "deepseek/deepseek-v4-flash",
     "dashscope/qwen3.6-plus",
 ]
 # 创始人订阅在股东基础上追加（openrouter 路由，走后台 openrouter key）
