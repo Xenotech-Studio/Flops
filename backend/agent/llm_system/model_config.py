@@ -77,8 +77,8 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "Qwen3.5 27B 直连": "dashscope/qwen3.5-27b",
     # --- DeepSeek 官方 API（需配置 DEEPSEEK_API_KEY；模型 id 以官网 GET /v1/models 或文档为准）---
     "DeepSeek V4 Pro 直连": "deepseek/deepseek-v4-pro",
+    "DeepSeek Flash (V4.1) 直连": "deepseek/deepseek-flash",
     "DeepSeek V4 Flash 直连": "deepseek/deepseek-v4-flash",
-    "DeepSeek V4 Flash Vision 直连": "deepseek/deepseek-v4-flash-vision-exp",
     "DeepSeek Chat 直连": "deepseek/deepseek-chat",
     "DeepSeek Reasoner 直连": "deepseek/deepseek-reasoner",
     # --- 智谱 GLM 直连 BigModel（BYOK：用户自配 open.bigmodel.cn API Key，也可配 ZHIPU_API_KEY 做后台兜底）---
@@ -246,10 +246,12 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     # 未从控制台逐档抄表；曾按网传约 0.8/4.8 元每百万 Token、≈7 人民币/美元粗算。国际线路常见口径约 0.30/2.40 $/M，请以模型列表为准自行改数：
     # https://help.aliyun.com/zh/model-studio/getting-started/models
     "dashscope/qwen3.5-27b": {"input": 0.11, "output": 0.69},
-    # DeepSeek 官方（$/M，取文档 cache miss 与输出价作粗算参考；V4 含缓存阶价，以账单为准）
-    "deepseek/deepseek-v4-flash": {"input": 0.14, "output": 0.28},
-    "deepseek/deepseek-v4-flash-vision-exp": {"input": 0.22, "output": 0.66},
-    "deepseek/deepseek-v4-pro": {"input": 1.74, "output": 3.48},
+    # DeepSeek 官方（$/M，cache-miss 输入 / 输出；缓存阶价仍以实际账单为准）。
+    # V4.1-Flash 合并了 vision-exp；两个退役兼容 id 亦按 Flash 价格服务。
+    "deepseek/deepseek-flash": {"input": 0.15, "output": 0.60},
+    "deepseek/deepseek-v4-flash": {"input": 0.15, "output": 0.60},
+    "deepseek/deepseek-v4-flash-vision-exp": {"input": 0.15, "output": 0.60},
+    "deepseek/deepseek-v4-pro": {"input": 0.66, "output": 1.98},
     "deepseek/deepseek-chat": {"input": 0.14, "output": 0.28},
     "deepseek/deepseek-reasoner": {"input": 0.14, "output": 0.28},
     # 智谱 BigModel 官方直连（$/M；官方美元口径，人民币挂牌另算，促销期更低，以账单为准）
@@ -370,8 +372,9 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
 # 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
 # 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
 MODEL_CONTEXT_WINDOW: Dict[str, int] = {
-    # --- DeepSeek 官方直连（docs：V4=1M，V3 系=128K）---
+    # --- DeepSeek 官方直连（docs：V4 / V4.1 Flash=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
+    "deepseek/deepseek-flash": 1_000_000,
     "deepseek/deepseek-v4-flash": 1_000_000,
     "deepseek/deepseek-v4-flash-vision-exp": 1_000_000,
     "deepseek/deepseek-chat": 131_072,
@@ -522,8 +525,8 @@ DEFAULT_MODEL_ALLOWLIST_IDS: List[str] = [
     "openrouter/deepseek/deepseek-r1-0528",
     "openrouter/google/gemma-3-27b-it:free",
     "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-flash",
     "deepseek/deepseek-v4-flash",
-    "deepseek/deepseek-v4-flash-vision-exp",
     "deepseek/deepseek-chat",
     "deepseek/deepseek-reasoner",
 ]

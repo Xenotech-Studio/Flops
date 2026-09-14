@@ -22,8 +22,12 @@ from agent.llm_system.image_prep import image_url_to_base64_data_uri
 # （flops_official:flops/qwen2.5-vl、steven:kimicode/k3），裸 startswith 会漏判。
 # 前缀级"只吃 base64 视觉"的供应商：前缀下所有视觉模型均只接受 data URI（拒绝远程 HTTPS 直链）。
 _BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/")
-# 精确 market_id 级例外：仅该具体模型只吃 base64（同供应商其它模型可能纯文本/接受 URL）。
-_BASE64_ONLY_IMAGE_MARKET_IDS = ("deepseek/deepseek-v4-flash-vision-exp",)
+# 精确 market_id 级例外：DeepSeek V4.1-Flash 仅吃 base64；保留退役 vision-exp
+# 兼容 id，确保旧会话 / 旧 allowlist 的图片请求仍可回退。
+_BASE64_ONLY_IMAGE_MARKET_IDS = (
+    "deepseek/deepseek-flash",
+    "deepseek/deepseek-v4-flash-vision-exp",
+)
 
 
 def _model_requires_base64_image(model_id: Any) -> bool:
