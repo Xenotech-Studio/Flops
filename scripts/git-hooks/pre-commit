@@ -73,7 +73,7 @@ sys.exit(0 if hit else 1)
 # ---------- 四道检查，都在导出目录里跑 ----------
 cd "$stage_dir"
 
-if (cd "$repo_root" && staged_in_scope); then
+if [ -f "$repo_root/pyrightconfig.strict.json" ] && (cd "$repo_root" && staged_in_scope); then
     echo "→ 改动命中类型门槛范围，对暂存区跑 pyright strict…"
     if ! FLOPS_CHECK_ROOT="$stage_dir" ./scripts/check_strict_types.sh; then
         echo ""
@@ -86,7 +86,7 @@ if (cd "$repo_root" && staged_in_scope); then
 fi
 
 # 文档代码引用（[`唯一片段`](路径#L行号)）：目标存在、片段唯一、行号未漂。
-if ! python3 scripts/check_doc_refs.py; then
+if [ -f "$repo_root/scripts/check_doc_refs.py" ] && ! python3 scripts/check_doc_refs.py; then
     echo ""
     echo "✗ 文档引用校验未通过。行号漂了的跑: python3 scripts/check_doc_refs.py --fix，然后记得 git add docs/"
     hint_unstaged "python3 scripts/check_doc_refs.py"
