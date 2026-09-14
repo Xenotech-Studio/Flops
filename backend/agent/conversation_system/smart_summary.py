@@ -28,6 +28,7 @@ _USER_TEXT_LIMIT = 50
 _ASSISTANT_TEXT_LIMIT = 30
 _SUMMARY_FIELD_LIMIT = 30
 _LLM_TIMEOUT_SECONDS = 20
+_MIN_SUBSTANTIVE_USER_CHARS = 4
 
 # Runner 的收尾在同一个 asyncio loop；检查与加入之间没有 await，因此这个进程内
 # 标记能挡住 resume / 快速连续收尾造成的重复概括请求。进程重启时自然释放。
@@ -95,13 +96,14 @@ def latest_impression_summary(conversation_meta: Dict[str, Any]) -> str:
 
 
 def _latest_user_turns(messages: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
-    """Newest three user turns plus each turn's final visible agent text."""
+    """Newest three substantive user turns plus each turn's final agent text."""
     turns: List[Tuple[str, str]] = []
-    for index, message in enumerate(messages):
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
         if message.get("role") != "user":
             continue
         user_text = _clip(_message_text(message.get("content")), _USER_TEXT_LIMIT)
-        if not user_text:
+        if len("".join(user_text.split())) < _MIN_SUBSTANTIVE_USER_CHARS:
             continue
         final_agent_text = ""
         for later in messages[index + 1 :]:
@@ -113,7 +115,9 @@ def _latest_user_turns(messages: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
             if text:
                 final_agent_text = text
         turns.append((user_text, final_agent_text))
-    return turns[-3:]
+        if len(turns) == 3:
+            break
+    return list(reversed(turns))
 
 
 def build_smart_summary_input(
@@ -159,22 +163,34 @@ def suggest_conversation_summary_sync(
     request_id: str,
 ) -> Optional[Dict[str, str]]:
     """Perform exactly one small, non-streaming LLM request for a card summary."""
+    result, _reason = _suggest_conversation_summary_with_reason(
+        conversation_meta, messages, main_model_id, request_id,
+    )
+    return result
+
+
+def _suggest_conversation_summary_with_reason(
+    conversation_meta: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    main_model_id: str,
+    request_id: str,
+) -> Tuple[Optional[Dict[str, str]], str]:
+    """Return a summary with the reason when no usable result can be produced."""
     source = build_smart_summary_input(conversation_meta, messages)
     if not source:
-        return None
-    system_prompt = (
-        "你是对话列表摘要助手。根据给出的对话级印象和最近三轮信息，输出极简中文 JSON，"
-        "严格只有 summary_overall 和 summary_latest 两个字符串字段。"
-        "summary_overall 写持续的整体任务（不超过 30 字）；summary_latest 写刚完成/正在进行的最新进展"
-        "（不超过 30 字）；两项合计不超过 60 字。不要重复、不要寒暄、不要 Markdown、不要编造。"
-    )
+        return None, "概括素材为空"
     try:
         auxiliary_model = get_auxiliary_model_id(main_model_id, "title")
         litellm_model, kwargs = get_litellm_model_and_kwargs(auxiliary_model)
         response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
             model=litellm_model,
             messages=[
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": (
+                    "你是对话列表摘要助手。根据给出的对话级印象和最近三轮信息，输出极简中文 JSON，"
+                    "严格只有 summary_overall 和 summary_latest 两个字符串字段。"
+                    "summary_overall 写持续的整体任务（不超过 30 字）；summary_latest 写刚完成/正在进行的最新进展"
+                    "（不超过 30 字）；两项合计不超过 60 字。不要重复、不要寒暄、不要 Markdown、不要编造。"
+                )},
                 {"role": "user", "content": source},
             ],
             max_tokens=160,
@@ -184,12 +200,13 @@ def suggest_conversation_summary_sync(
         )
         choices = getattr(response, "choices", None)
         if not choices:
-            return None
+            return None, "LLM 失败"
         message = getattr(choices[0], "message", None)
-        return _parse_summary_response(getattr(message, "content", None))
+        result = _parse_summary_response(getattr(message, "content", None))
+        return result, "" if result else "输出为空被过滤"
     except Exception as exc:
         logger.warning("[%s] smart conversation summary failed: %s", request_id, exc, exc_info=False)
-        return None
+        return None, "LLM 失败"
 
 
 async def refresh_conversation_summary_after_turn(
@@ -226,13 +243,14 @@ async def refresh_conversation_summary_after_turn(
             return False
         if not isinstance(meta, dict):
             return False
-        result = await asyncio.to_thread(
-            suggest_conversation_summary_sync,
+        result, reason = await asyncio.to_thread(
+            _suggest_conversation_summary_with_reason,
             cast(Dict[str, Any], meta), messages, main_model_id, request_id,
         )
         # 超时、模型错误、非预期格式都保留旧概括：它比机械 fallback 更新，也不会因
         # 一次短暂上游故障让卡片闪回旧预览。
         if not result:
+            logger.info("[%s] smart conversation summary not refreshed: %s", request_id, reason)
             return False
         changed = await asyncio.to_thread(
             patch_conversation_root_meta,

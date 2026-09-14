@@ -84,6 +84,25 @@ def test_summary_input_uses_latest_impression_and_exact_turn_limits():
         clear_active_kagent(token)
 
 
+def test_summary_input_skips_short_latest_user_messages():
+    source = S.build_smart_summary_input({}, [
+        {"role": "user", "content": "先检查任务状态"},
+        {"role": "assistant", "content": "正在检查第一项"},
+        {"role": "user", "content": "再核对执行日志"},
+        {"role": "assistant", "content": "正在检查第二项"},
+        {"role": "user", "content": "11"},
+        {"role": "assistant", "content": "收到"},
+        {"role": "user", "content": "最后整理检查结果"},
+        {"role": "assistant", "content": "正在整理"},
+        {"role": "user", "content": "嗯"},
+    ])
+    assert "用户消息1：先检查任务状态" in source
+    assert "用户消息2：再核对执行日志" in source
+    assert "用户消息3：最后整理检查结果" in source
+    assert "11" not in source
+    assert "嗯" not in source
+
+
 def test_summary_failure_preserves_stale_summary_without_notification(monkeypatch):
     redis = FakeRedis({
         KEY: json.dumps({
@@ -93,7 +112,7 @@ def test_summary_failure_preserves_stale_summary_without_notification(monkeypatc
             "summary_latest": "stale latest",
         }),
     })
-    monkeypatch.setattr(S, "suggest_conversation_summary_sync", lambda *_args: None)
+    monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: (None, "LLM 失败"))
     sent = []
 
     async def notify(key, card):
@@ -113,7 +132,7 @@ def test_summary_failure_preserves_stale_summary_without_notification(monkeypatc
 def test_summary_skips_when_same_conversation_is_already_in_flight(monkeypatch):
     redis = FakeRedis({KEY: json.dumps({"preview": "mechanical fallback"})})
     called = []
-    monkeypatch.setattr(S, "suggest_conversation_summary_sync", lambda *_args: called.append(True))
+    monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: called.append(True))
     S._summary_inflight_conv_keys.add(KEY)
     try:
         assert asyncio.run(S.refresh_conversation_summary_after_turn(
@@ -136,10 +155,10 @@ def test_summary_rejects_partial_or_oversized_model_response():
 
 def test_summary_storage_uses_preview_style_kconv_encryption(monkeypatch):
     redis = FakeRedis({KEY: json.dumps({"encrypted": True, "preview": "fallback"})})
-    monkeypatch.setattr(S, "suggest_conversation_summary_sync", lambda *_args: {
+    monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: ({
         "summary_overall": "实现智能概括",
         "summary_latest": "已写入测试",
-    })
+    }, ""))
     token = set_active_kconv(KCONV)
     try:
         assert asyncio.run(S.refresh_conversation_summary_after_turn(
