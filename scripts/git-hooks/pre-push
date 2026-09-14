@@ -9,6 +9,22 @@ set -u
 ZERO=0000000000000000000000000000000000000000
 CI=0; [ "${1:-}" = "--ci" ] && CI=1
 TOP="$(git rev-parse --show-toplevel)"
+PUSH_STDIN=''
+cleanup_push_stdin() { [ -z "$PUSH_STDIN" ] || rm -f "$PUSH_STDIN"; }
+if [ "$CI" -eq 0 ]; then
+  PUSH_STDIN="$(mktemp "${TMPDIR:-/tmp}/flops-pre-push.XXXXXX")" || exit 1
+  trap cleanup_push_stdin EXIT
+  if cat >"$PUSH_STDIN"; then :; else rc=$?; exit "$rc"; fi
+fi
+
+# pre-push 的 ref 清单须同时交给个人扩展、子模块门禁和消息门禁；三者都读快照。
+source "$TOP/scripts/git-hooks/lib/personal_extension.sh"
+if [ "$CI" -eq 0 ]; then
+  if flops_run_personal_hook pre-push gate "$@" <"$PUSH_STDIN"; then :; else rc=$?; exit "$rc"; fi
+else
+  if flops_run_personal_hook pre-push gate "$@"; then :; else rc=$?; exit "$rc"; fi
+fi
+
 FAIL=0; N_CHECK=0; N_SKIP=0
 VISITED=""          # 防环：已验过的 "<子仓目录>@<sha>" 组合
 MAX_DEPTH=8
@@ -95,7 +111,7 @@ else
         [ -n "$sha" ] && [ "$sha" != "$ZERO" ] && check_one "$p" "$sha"
       done < <(git -C "$TOP" diff --raw --abbrev=40 "$remote_sha..$local_sha" 2>/dev/null | awk -F'\t' '$1 ~ /^:160000/ {split($1,a," "); if (a[4] !~ /^0+$/) print a[4] "\t" $2}')
     fi
-  done
+  done <"$PUSH_STDIN"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
@@ -130,7 +146,7 @@ if [ "$CI" -eq 0 ]; then
         fi
         rm -f "$TMPMSG"
       done
-    done
+    done <"$PUSH_STDIN"
     if [ "$MSG_FAIL" -ne 0 ]; then
       echo "commit message 检查未通过（${MSG_N} 条已扫）—— git commit --amend 后重试，或 git rebase -i 修正。" >&2
       exit 1

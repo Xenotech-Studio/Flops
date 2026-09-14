@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # 本地提交门禁：pyright strict / 文档代码引用 / @override 标注 / backend 分层。
+# 已注册的个人扩展先运行；成功后才运行本仓检查。
+source "$(git rev-parse --show-toplevel)/scripts/git-hooks/lib/personal_extension.sh"
+if flops_run_personal_hook pre-commit gate "$@"; then :; else rc=$?; exit "$rc"; fi
 #
 # 启用（每个 clone 只需装一次）：
 #   git config core.hooksPath scripts/git-hooks
