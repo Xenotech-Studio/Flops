@@ -165,7 +165,7 @@ def _br_stub_module(**over):
     """build_request 已迁 flops_runner._build_completion_kw：桩打在真模块属性上。"""
     stubs = dict(
         maybe_apply_dashscope_context_cache=lambda msgs, m: msgs,
-        wire_assistant_messages_for_model=lambda m, msgs: msgs,
+        wire_assistant_messages_for_model=lambda m, msgs, **_kwargs: msgs,
         strip_image_url_parts_for_nonvision_model=lambda msgs, m: msgs,
         balance_tool_calls_for_wire=lambda msgs: msgs,
         write_llm_request_log=lambda **k: None,

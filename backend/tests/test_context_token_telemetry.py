@@ -4,6 +4,66 @@ from agent.conversation_system.context_token_telemetry import (
     build_final_wire_token_estimate,
     with_provider_prompt_delta,
 )
+from agent.llm_system.reasoning_wire import (
+    reasoning_history_policy_for_model,
+    wire_assistant_messages_for_model,
+)
+from agent.llm_system.wire_prep import build_llm_messages_with_read_pages_display_stripped
+from flops_agent.engine.compaction import ProjectionConfig
+
+
+def test_reasoning_survives_projection_then_reaches_supported_wire_and_telemetry() -> None:
+    canonical = [
+        {
+            "role": "assistant",
+            "content": "工具调用前的可见说明",
+            "reasoning_content": "canonical reasoning must survive exactly once",
+            # A legacy duplicate must not result in a second reasoning block.
+            "thinking": "legacy duplicate that must not be replayed",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": '{"q":"x"}'},
+                }
+            ],
+        }
+    ]
+
+    projected = ProjectionConfig().expand_canonical_to_llm_messages(
+        canonical,
+        format_metadata=lambda _meta: "",
+        grade=False,
+    )
+    assert projected[0]["reasoning_content"] == canonical[0]["reasoning_content"]
+    assert "thinking" not in projected[0]
+
+    prepared = build_llm_messages_with_read_pages_display_stripped(projected)
+    wire = wire_assistant_messages_for_model(
+        "flops_official:deepseek/deepseek-v4-pro",
+        prepared,
+        has_tools=True,
+    )
+    assert wire[0]["reasoning_content"] == canonical[0]["reasoning_content"]
+
+    estimate = build_final_wire_token_estimate(
+        wire,
+        [],
+        system_layers={},
+        canonical_projection_estimate=0,
+    )
+    assert estimate["history"]["assistant_reasoning"] > 0
+
+
+def test_reasoning_wire_policy_omits_unknown_models() -> None:
+    message = [{"role": "assistant", "content": "answer", "reasoning_content": "private reasoning"}]
+
+    assert reasoning_history_policy_for_model("deepseek/deepseek-v4-pro") == "required_with_tools"
+    assert reasoning_history_policy_for_model("zhipu/glm-5.2") == "preserve_with_tools"
+    assert reasoning_history_policy_for_model("openai/gpt-5") == "omit"
+
+    wire = wire_assistant_messages_for_model("openai/gpt-5", message, has_tools=True)
+    assert "reasoning_content" not in wire[0]
 
 
 def test_final_wire_telemetry_is_numeric_and_keeps_reasoning_separate() -> None:
