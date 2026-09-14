@@ -5198,14 +5198,17 @@ async def test_tool(
             )
         )
         _flops_auth_fd = (http_request.headers.get("Authorization") or "").strip() or None
-        return await execute_tool(
-            _tc_fd,
-            tool_domains=[domain_path],
-            user_id=user_id,
-            conversation_id="tool-test",
-            client_ip=None,
-            stream_sink=None,
-            flops_authorization=_flops_auth_fd,
+        return cast(
+            Dict[str, Any],
+            await execute_tool(
+                _tc_fd,
+                tool_domains=[domain_path],
+                user_id=user_id,
+                conversation_id="tool-test",
+                client_ip=None,
+                stream_sink=None,
+                flops_authorization=_flops_auth_fd,
+            ),
         )
 
     if tool_name in ("get_tasks", "list_flowtask_projects", "show_task_tree_in_project"):
@@ -5221,14 +5224,17 @@ async def test_tool(
             )
         )
         _flops_auth_tt = (http_request.headers.get("Authorization") or "").strip() or None
-        return await execute_tool(
-            _tc,
-            tool_domains=[domain_path],
-            user_id=user_id,
-            conversation_id="tool-test",
-            client_ip=None,
-            stream_sink=None,
-            flops_authorization=_flops_auth_tt,
+        return cast(
+            Dict[str, Any],
+            await execute_tool(
+                _tc,
+                tool_domains=[domain_path],
+                user_id=user_id,
+                conversation_id="tool-test",
+                client_ip=None,
+                stream_sink=None,
+                flops_authorization=_flops_auth_tt,
+            ),
         )
 
     handler = get_tool_handler(domain_path, tool_name)
@@ -12521,6 +12527,10 @@ async def get_conversations(
             # title 留 sentinel [encrypted title]
             "encrypted": bool(conv_data.get("encrypted")),
             "title_ciphertext": conv_data.get("title_ciphertext"),
+            # 最后一条消息的固定短预览；加密对话与 title 完全同链路，客户端用 K_conv 解
+            # preview_ciphertext。旧会话没有这些字段时保持 null，不做回填。
+            "preview": conv_data.get("preview"),
+            "preview_ciphertext": conv_data.get("preview_ciphertext"),
             "k_conv_blob": conv_data.get("k_conv_blob"),
             # S9：加密 flops 子对话的密钥路由字段（明文，不敏感）。客户端据此：
             # ① 精确判定 pre-mint child = encrypted 且无 k_conv_blob 且有 k_conv_parent；

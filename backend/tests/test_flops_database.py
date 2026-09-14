@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from infra import redis_clients
 from agent.conversation_system.flops_database import FlopsDatabase  # noqa: E402
+from agent.conversation_system.data import hybrid_store  # noqa: E402
 from agent.conversation_system.store import (  # noqa: E402
     conversation_meta_key,
     message_data_key,
@@ -221,6 +222,63 @@ def test_replace_rewrites_exactly_one_body_and_keeps_identity():
     print("test_replace_rewrites_exactly_one_body_and_keeps_identity OK")
 
 
+def test_preview_tracks_last_message_and_card_projection():
+    r = FakeRedis()
+    db = FlopsDatabase(r)
+    cid = "c_preview"
+    db.create_session(cid, owner_id=UID)
+    long_text = "x" * 81
+    db.append_messages(cid, [msg("user", "ignored"), msg("assistant", long_text)], owner_id=UID)
+    meta = json.loads(r.get(conversation_meta_key(UID, cid)))
+    assert meta["preview"] == ("x" * 80) + "…"
+
+    # 末条改写与截断都必须重算，而不是把已经被裁掉的末条预览留在列表里。
+    db.replace_message(cid, 1, msg("assistant", "rewritten reply"), owner_id=UID)
+    db.truncate_messages(cid, keep=1, owner_id=UID)
+    meta = json.loads(r.get(conversation_meta_key(UID, cid)))
+    assert meta["preview"] == "ignored"
+
+    # SQLite 卡片窄投影必须带 preview，不能为它退回读取完整 meta_json。
+    cards = hybrid_store.list_user_conversation_cards(UID)
+    card = next(c for c in cards if c["id"] == cid)
+    assert card["meta"]["preview"] == "ignored"
+    print("test_preview_tracks_last_message_and_card_projection OK")
+
+
+def test_conversation_list_api_returns_preview_fields(monkeypatch):
+    """列表 HTTP 投影必须把窄查询得到的 preview 原样送到客户端。"""
+    import asyncio
+    import server
+
+    raw_card = {
+        "id": "c_preview_api",
+        "user_id": UID,
+        "title": "[encrypted title]",
+        "title_ciphertext": "title-ct",
+        "encrypted": True,
+        "k_conv_blob": "kconv-blob",
+        "model": None,
+        "message_count": 1,
+        "active_context_summary_id": None,
+        "forked_from_conv_id": None,
+        "forked_from_msg_id": None,
+        "lineage_root_id": None,
+        "created_at": 0.0,
+        "updated_at": 0.0,
+        "meta": {"preview": "[encrypted preview]", "preview_ciphertext": "preview-ct"},
+    }
+    monkeypatch.setattr(server.hybrid_store, "list_user_conversation_cards", lambda _uid: [raw_card])
+    monkeypatch.setattr(server, "_inbox_snapshot_conv_pairs", lambda *_a, **_kw: [])
+    monkeypatch.setattr(server, "running_bg_task_ids_by_conversation", lambda *_a, **_kw: {})
+    response = asyncio.run(server.get_conversations(
+        user_id=UID, flowtask_project_id=None, flowtask_folder_id=None, limit=None, offset=0,
+    ))
+    payload = json.loads(response.body)
+    assert payload[0]["preview"] == "[encrypted preview]"
+    assert payload[0]["preview_ciphertext"] == "preview-ct"
+    print("test_conversation_list_api_returns_preview_fields OK")
+
+
 # ── 3. 与全量重写等价：同一目标态，两条路径读出来一致 ───────────────────────
 
 def test_equivalence_with_full_rewrite():
@@ -271,6 +329,13 @@ def test_encrypted_roundtrip_via_keys():
         assert "content_ciphertext" in stored, stored.keys()
         assert stored.get("content") in (None, "",) or "plain" not in str(stored.get("content")), \
             f"明文泄漏进存储: {stored.get('content')!r}"
+    meta = json.loads(r.get(conversation_meta_key(UID, cid)))
+    assert meta["preview"] == "[encrypted preview]"
+    assert meta.get("preview_ciphertext"), "preview 应与 title 同样落 K_conv 密文"
+    from flops_agent.crypto import aes_gcm_decrypt
+    import base64
+    preview = json.loads(aes_gcm_decrypt(base64.b64decode(meta["preview_ciphertext"]), KCONV).decode("utf-8"))
+    assert preview == "plain-a"
     # 带 keys 读回明文
     got = [visible(m) for m in db.load_messages(cid, owner_id=UID, keys=keys)]
     assert got == [{"role": "user", "content": "plain-q"},

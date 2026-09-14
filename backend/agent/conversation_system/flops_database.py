@@ -38,7 +38,7 @@ from .store import (
 _META_DROP = frozenset({"messages", "context_summaries", "storage_layout"})
 
 # 加密对话里需随 K_conv 加密的根 meta string 字段。
-_META_ENCRYPT_FIELDS = ["title"]
+_META_ENCRYPT_FIELDS = ["title", "preview"]
 
 
 @contextmanager
