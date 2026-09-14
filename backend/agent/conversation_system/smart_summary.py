@@ -10,7 +10,7 @@ import base64
 import asyncio
 import json
 import logging
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import litellm
 from flops_agent.crypto import aes_gcm_decrypt
@@ -28,6 +28,10 @@ _USER_TEXT_LIMIT = 50
 _ASSISTANT_TEXT_LIMIT = 30
 _SUMMARY_FIELD_LIMIT = 120
 _LLM_TIMEOUT_SECONDS = 20
+
+# Runner 的收尾在同一个 asyncio loop；检查与加入之间没有 await，因此这个进程内
+# 标记能挡住 resume / 快速连续收尾造成的重复概括请求。进程重启时自然释放。
+_summary_inflight_conv_keys: Set[str] = set()
 
 __all__ = [
     "build_smart_summary_input",
@@ -195,7 +199,7 @@ async def refresh_conversation_summary_after_turn(
     request_id: str,
     notify: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
 ) -> bool:
-    """Replace stale summary after a completed turn; failure leaves preview as fallback.
+    """Refresh a completed turn without disturbing the last usable summary.
 
     The caller creates this coroutine as a background task.  All Redis and LLM work
     remains off the event loop, while contextvars carrying K_conv/K_agent propagate
@@ -206,39 +210,38 @@ async def refresh_conversation_summary_after_turn(
         patch_conversation_root_meta,
     )
 
-    remove = [
-        item
-        for field in CONVERSATION_SMART_SUMMARY_FIELDS
-        for item in (field, f"{field}_ciphertext")
-    ]
-    cleared = await asyncio.to_thread(
-        patch_conversation_root_meta, redis, conv_key, remove_fields=remove,
-    )
-    raw = await asyncio.to_thread(redis.get, conv_key)
-    if not raw:
+    if conv_key in _summary_inflight_conv_keys:
+        logger.debug("[%s] smart conversation summary already in flight", request_id)
         return False
-    text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+    _summary_inflight_conv_keys.add(conv_key)
     try:
-        meta = json.loads(text)
-    except (TypeError, ValueError):
-        return False
-    if not isinstance(meta, dict):
-        return False
-    result = await asyncio.to_thread(
-        suggest_conversation_summary_sync,
-        cast(Dict[str, Any], meta), messages, main_model_id, request_id,
-    )
-    if result:
-        await asyncio.to_thread(
+        raw = await asyncio.to_thread(redis.get, conv_key)
+        if not raw:
+            return False
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        try:
+            meta = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(meta, dict):
+            return False
+        result = await asyncio.to_thread(
+            suggest_conversation_summary_sync,
+            cast(Dict[str, Any], meta), messages, main_model_id, request_id,
+        )
+        # 超时、模型错误、非预期格式都保留旧概括：它比机械 fallback 更新，也不会因
+        # 一次短暂上游故障让卡片闪回旧预览。
+        if not result:
+            return False
+        changed = await asyncio.to_thread(
             patch_conversation_root_meta,
             redis,
             conv_key,
             result,
             encrypt_fields=list(CONVERSATION_SMART_SUMMARY_FIELDS),
         )
-    if not (cleared or result):
-        return False
-    if notify is not None:
+        if not changed or notify is None:
+            return bool(changed)
         saved_raw = await asyncio.to_thread(redis.get, conv_key)
         saved_text = saved_raw.decode("utf-8") if isinstance(saved_raw, bytes) else str(saved_raw or "")
         try:
@@ -255,4 +258,6 @@ async def refresh_conversation_summary_after_turn(
                 card[field] = saved.get(field)
                 card[f"{field}_ciphertext"] = saved.get(f"{field}_ciphertext")
             await notify(conv_key, card)
-    return bool(result)
+        return True
+    finally:
+        _summary_inflight_conv_keys.discard(conv_key)

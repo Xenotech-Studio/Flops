@@ -84,7 +84,7 @@ def test_summary_input_uses_latest_impression_and_exact_turn_limits():
         clear_active_kagent(token)
 
 
-def test_summary_failure_clears_stale_summary_and_notifies_preview_fallback(monkeypatch):
+def test_summary_failure_preserves_stale_summary_without_notification(monkeypatch):
     redis = FakeRedis({
         KEY: json.dumps({
             "encrypted": False,
@@ -105,15 +105,23 @@ def test_summary_failure_clears_stale_summary_and_notifies_preview_fallback(monk
     assert result is False
     saved = json.loads(redis.get(KEY))
     assert saved["preview"] == "mechanical fallback"
-    assert "summary_overall" not in saved and "summary_latest" not in saved
-    assert sent == [(KEY, {
-        "encrypted": False,
-        "k_conv_blob": None,
-        "summary_overall": None,
-        "summary_overall_ciphertext": None,
-        "summary_latest": None,
-        "summary_latest_ciphertext": None,
-    })]
+    assert saved["summary_overall"] == "stale overall"
+    assert saved["summary_latest"] == "stale latest"
+    assert sent == []
+
+
+def test_summary_skips_when_same_conversation_is_already_in_flight(monkeypatch):
+    redis = FakeRedis({KEY: json.dumps({"preview": "mechanical fallback"})})
+    called = []
+    monkeypatch.setattr(S, "suggest_conversation_summary_sync", lambda *_args: called.append(True))
+    S._summary_inflight_conv_keys.add(KEY)
+    try:
+        assert asyncio.run(S.refresh_conversation_summary_after_turn(
+            redis, KEY, [{"role": "user", "content": "do work"}], "model", "req",
+        )) is False
+    finally:
+        S._summary_inflight_conv_keys.discard(KEY)
+    assert called == []
 
 
 def test_summary_storage_uses_preview_style_kconv_encryption(monkeypatch):
