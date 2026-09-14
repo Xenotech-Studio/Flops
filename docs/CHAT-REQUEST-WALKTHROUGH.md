@@ -56,7 +56,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
 
 ## 第三站：起 run 和订阅
 
-**起 run**。`Runtime.start` 末尾，[`async def _drive() -> None:`](../backend/flops_agent/src/flops_agent/engine/runtime.py#L1102)
+**起 run**。`Runtime.start` 末尾，[`async def _drive() -> None:`](../backend/flops_agent/src/flops_agent/engine/runtime.py#L1096)
 
 ```python
 async def _drive() -> None:
