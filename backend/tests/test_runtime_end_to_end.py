@@ -128,8 +128,8 @@ def test_regenerate_is_truncate_plus_run():
     async def go():
         runtime = Runtime(llm=FakeLLM([chunk(content="新答案")]))
         session = Session("s1", messages=[
-            {"_msg_id": "u1", "role": "user", "content": "q"},
-            {"_msg_id": "a1", "role": "assistant", "content": "旧答案"},
+            {"external_id": "u1", "role": "user", "content": "q"},
+            {"external_id": "a1", "role": "assistant", "content": "旧答案"},
         ])
         session.truncate_after("u1")                  # 第一步：丢掉旧答案
         run = runtime.start(session)                  # 第二步：无输入地跑

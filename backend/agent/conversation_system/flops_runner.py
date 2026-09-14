@@ -40,7 +40,7 @@ from flops_agent.tools.schema import parse_tool_arguments
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session as _kernel_sync_session
 from flops_agent import RunStatus
-from flops_agent.seams.executor import ToolContext
+from agent.tools.registry import ToolContext
 from flops_agent.engine.interaction import (
     Interaction,
     ToolAction,
@@ -785,17 +785,17 @@ class FlopsRunner(Runner):
         产品的 wire 形态收在这一处 —— 循环里 emit 事件对象即可，不必各处自己拼
         ``data: {...}\\n\\n``。harness 经 ``_FRAME_TAP`` 在此抓帧。
 
-        终帧 ``LoopFinished`` 的 send_queue_pending（待发队列长度）在此填 —— 它是
+        终帧 ``LoopFinished`` 的 pending_input_count（待处理输入数）在此填 —— 它是
         产品字段，循环只管发对象。每帧后让出事件循环，订阅端逐帧取走不攒批。"""
-        if isinstance(event, _ev.LoopFinished) and event.send_queue_pending is None:
+        if isinstance(event, _ev.LoopFinished) and event.pending_input_count is None:
             try:
                 _r = redis_clients.redis_client_user
-                event.send_queue_pending = (
+                event.pending_input_count = (
                     int(_r.llen(pending_send_queue_key(self.user_id, self.conversation_id)) or 0)
                     if _r else 0
                 )
             except Exception:
-                event.send_queue_pending = 0
+                event.pending_input_count = 0
         if isinstance(event, _ev.ToolResultDelta) and self.acc_partial is not None:
             _merge_tool_result_chunk_delta(self.acc_partial, event.delta)   # 打断时落库回看 + 完成时折叠的原始来源
         s = event if isinstance(event, str) else _event_to_wire(event)

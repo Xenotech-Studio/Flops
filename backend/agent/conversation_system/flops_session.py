@@ -11,6 +11,12 @@ from agent.conversation_system.message_normalize import _is_standalone_user_turn
 
 
 class FlopsSession(Session):
+    #: Flops wire/storage message schema stays unchanged at the product boundary.
+    external_id_field = "_msg_id"
+    system_marker_field = "isMeta"
+    opened_packages_field = "opened_tool_packages"
+    open_package_action_name = "open_tool_packages"
+    close_package_action_name = "close_tool_packages"
     #: 会话活跃 run 标记（框架在 run 生命周期点维护）映射到 Flops 遗留 wire 字段名，
     #: 前端 hydrate / 侧栏快照 / 跨设备 follow 读的就是这两个根 meta 键，零协议变化。
     #: 产品层遗留写者（_chat_v2_write_active_run_meta / teardown cleaner）暂与框架

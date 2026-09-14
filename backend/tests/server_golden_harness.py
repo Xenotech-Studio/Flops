@@ -530,7 +530,7 @@ async def _amain(args):
             for t, n in sorted(types.items(), key=lambda kv: -kv[1]):
                 print(f"      {n:3d} × {t}")
 
-    if not args.scenario or not args.check:
+    if not args.scenario and not args.check:
         with open(os.path.join(GOLDEN_DIR, "inventory.json"), "w", encoding="utf-8") as f:
             json.dump(inventory, f, ensure_ascii=False, indent=2)
 

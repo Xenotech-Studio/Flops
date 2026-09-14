@@ -594,8 +594,11 @@ def init_tool_registry():
     # 注册导航工具（/tools 路径）：打开/关闭工具包；包列表已在 system 的「全部可用工具包」中提供，不再提供 list_tool_packages
     # 新系统：打开/关闭工具包（可并列、累加）
     # 开关包是框架自带的导航工具（会话状态 + 落盘都在框架）；这里只传产品文案。
-    from flops_agent import register_navigation_tools
-    register_navigation_tools(open_def=TOOL_OPEN_TOOL_PACKAGES, close_def=TOOL_CLOSE_TOOL_PACKAGES)
+    from flops_agent import register_package_navigation
+    register_package_navigation(
+        open_definition=TOOL_OPEN_TOOL_PACKAGES,
+        close_definition=TOOL_CLOSE_TOOL_PACKAGES,
+    )
     register_tool("/tools", "select_default_executor_for_current_session", TOOL_SELECT_DEFAULT_EXECUTOR_FOR_CURRENT_SESSION, select_default_executor_for_current_session_handler)
     register_tool("/tools", "memory_recall", TOOL_MEMORY_RECALL, memory_recall_handler)  # pyright: ignore[reportUnknownArgumentType]
 

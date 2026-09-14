@@ -23,14 +23,14 @@ from flops_agent.entities.session import (  # noqa: E402
 
 
 def U(mid, text="q", meta=False):
-    m = {"_msg_id": mid, "role": "user", "content": text}
+    m = {"external_id": mid, "role": "user", "content": text}
     if meta:
-        m["isMeta"] = True
+        m["is_system"] = True
     return m
 
 
 def A(mid, text="a", tool_calls=None):
-    m = {"_msg_id": mid, "role": "assistant", "content": text}
+    m = {"external_id": mid, "role": "assistant", "content": text}
     if tool_calls:
         m["tool_calls"] = tool_calls
     return m
@@ -76,7 +76,7 @@ def test_truncate_after_drops_assistant_freely():
     # 重新生成的常态：只丢助手回答，无需同意
     s = sess(U("u1"), A("a1"))
     assert s.truncate_after("u1") == 1
-    assert [m["_msg_id"] for m in s.messages] == ["u1"]
+    assert [m["external_id"] for m in s.messages] == ["u1"]
     print("test_truncate_after_drops_assistant_freely OK")
 
 
@@ -97,7 +97,7 @@ def test_truncate_after_blocks_when_user_messages_lost():
 def test_truncate_after_proceeds_with_consent():
     s = sess(U("u1"), A("a1"), U("u2"), A("a2"))
     assert s.truncate_after("u1", consent=True) == 3
-    assert [m["_msg_id"] for m in s.messages] == ["u1"]
+    assert [m["external_id"] for m in s.messages] == ["u1"]
     print("test_truncate_after_proceeds_with_consent OK")
 
 
@@ -111,7 +111,7 @@ def test_meta_user_messages_are_not_user_output():
 def test_truncate_before_includes_target():
     s = sess(U("u1"), A("a1"), U("u2"), A("a2"))
     assert s.truncate_before("u2", consent=True) == 2
-    assert [m["_msg_id"] for m in s.messages] == ["u1", "a1"]
+    assert [m["external_id"] for m in s.messages] == ["u1", "a1"]
     print("test_truncate_before_includes_target OK")
 
 
@@ -153,7 +153,7 @@ def test_guard_defaults_off():
     """开关默认关 —— 需要产品层配合的保护，不该让没适配的人踩坑。"""
     s = Session("c1", messages=[U("u1"), A("a1"), U("u2")])   # 默认关
     assert s.truncate_after("u1") == 2          # 丢了 u2 也不拦
-    assert [m["_msg_id"] for m in s.messages] == ["u1"]
+    assert [m["external_id"] for m in s.messages] == ["u1"]
     assert Session("c2").guard_user_message_loss is False     # 默认关：不适配也不会被莫名其妙拦住
     print("test_guard_defaults_off OK")
 

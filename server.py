@@ -93,7 +93,7 @@ from agent.conversation_system.session_ops import (
     prepare_resume_interaction,
 )
 from agent.conversation_system.flops_database import FlopsDatabase
-from flops_agent.seams.conversation_store import ConversationStore
+from flops_agent.seams.session_store import SessionStore
 from flops_agent.seams.llm_client import LLMStreamClient
 
 import httpx
@@ -2380,23 +2380,23 @@ class _RedisConversationStore:
     def _key(user_id: str, conversation_id: str) -> str:
         return f"conversation:{user_id}:{conversation_id}"
 
-    def load(self, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
-        return hybrid_store.load_merged_conversation(self._redis, user_id, conversation_id)
+    def load(self, owner_id: str, session_id: str) -> Optional[Dict[str, Any]]:
+        return hybrid_store.load_merged_conversation(self._redis, owner_id, session_id)
 
-    def save(self, user_id: str, conversation_id: str, conversation: Dict[str, Any], *, unchanged_prefix_len: Optional[int] = None) -> None:
+    def save(self, owner_id: str, session_id: str, session: Dict[str, Any], *, unchanged_prefix_len: Optional[int] = None) -> None:
         save_merged_conversation(
-            self._redis, self._key(user_id, conversation_id), conversation,
+            self._redis, self._key(owner_id, session_id), session,
             unchanged_prefix_len=unchanged_prefix_len,
         )
 
-    def merge_meta(self, conversation: Dict[str, Any], user_id: str, conversation_id: str) -> None:
+    def merge_meta(self, session: Dict[str, Any], owner_id: str, session_id: str) -> None:
         _merge_conv_meta_from_redis_meta_key(
-            conversation, self._redis, self._key(user_id, conversation_id)
+            session, self._redis, self._key(owner_id, session_id)
         )
 
 
 # 会话持久化 seam（chat_v2 经它读写；startup 时注入 redis-backed 实现）。
-_conversation_store: Optional[ConversationStore] = None
+_conversation_store: Optional[SessionStore] = None
 
 # 框架 Database 协议实现（Run 统一第 3 步；第 6 步切换后 Runtime 经它装载/落库会话）。
 _kernel_database: Optional[FlopsDatabase] = None
@@ -14046,7 +14046,7 @@ def to_sse(event: Any) -> str:
     if isinstance(e, _ev.StepCompleted):
         return f"data: {json.dumps({'type': 'step_complete'})}\n\n"
     if isinstance(e, _ev.LoopFinished):
-        return f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': e.send_queue_pending})}\n\n"
+        return f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': e.pending_input_count})}\n\n"
     if isinstance(e, _ev.InteractionRequested):
         # 工具要问人（框架挂起前发）。选择题沿用客户端已消费的 ask_user_question_required 帧；
         # 其它种类走通用帧（目前没有：敏感确认 / 授权仍由产品 after_execute 自发各自的帧）。

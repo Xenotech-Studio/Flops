@@ -1011,7 +1011,11 @@ def replay_opened_tool_packages_from_messages(messages: List[Dict[str, Any]]) ->
     """按历史重放 open/close_tool_packages，得到截断后应有的已开包列表。实现在框架
     ``Session.opened_packages_from_history``（开关包语义归框架）。"""
     from flops_agent import Session
-    return Session.opened_packages_from_history(messages)
+    return Session.opened_packages_from_history(
+        messages,
+        open_action_name="open_tool_packages",
+        close_action_name="close_tool_packages",
+    )
 
 
 from agent.tools.executor_routing import _online_executor_device_ids  # noqa: E402

@@ -206,20 +206,20 @@ def test_sync_session_equal_count_replaces_tail():
     db = InMemoryDatabase()
     db.create_session("s9", owner_id="u1")
     db.append_messages("s9", [
-        {"role": "user", "content": "q", "_msg_id": "m1"},
-        {"role": "assistant", "content": "旧答案", "_msg_id": "m2"},
+        {"role": "user", "content": "q", "external_id": "m1"},
+        {"role": "assistant", "content": "旧答案", "external_id": "m2"},
     ], owner_id="u1")
 
     session = Session("s9", owner_id="u1", messages=[
-        {"role": "user", "content": "q", "_msg_id": "m1"},
-        {"role": "assistant", "content": "新答案（收尾换尾）", "_msg_id": "m3"},
+        {"role": "user", "content": "q", "external_id": "m1"},
+        {"role": "assistant", "content": "新答案（收尾换尾）", "external_id": "m3"},
     ])
     delta = sync_session(db, session)
     assert delta == 0
     stored = db.load_messages("s9", owner_id="u1")
     assert len(stored) == 2 and stored[-1]["content"] == "新答案（收尾换尾）", stored
     # 追加与截断两形态回归不受影响
-    session.messages.append({"role": "user", "content": "next", "_msg_id": "m4"})
+    session.messages.append({"role": "user", "content": "next", "external_id": "m4"})
     assert sync_session(db, session) == 1
     del session.messages[1:]
     assert sync_session(db, session) == -2
