@@ -23,7 +23,7 @@ import os
 from flops_agent.crypto import aes_gcm_encrypt
 import secrets
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 
 from agent.crypto_system.crypto_context import get_active_kconv
 from agent.conversation_system.message_crypto import (
@@ -261,32 +261,65 @@ def _preview_text_from_message_content(content: Any) -> str:
             elif isinstance(part_raw, dict):
                 part = cast(Dict[str, Any], part_raw)
                 value = part.get("text")
-                if isinstance(value, str):
+                if part.get("type") in ("text", "input_text", "output_text") and isinstance(value, str):
                     parts.append(value)
         text = " ".join(parts)
     else:
         text = ""
+    try:
+        payload = json.loads(text)
+        if isinstance(payload, dict) and "ok" in payload:
+            return ""
+    except (ValueError, TypeError):
+        pass
     text = " ".join(text.split())
     if len(text) <= _CONVERSATION_PREVIEW_MAX_CHARS:
         return text
     return f"{text[:_CONVERSATION_PREVIEW_MAX_CHARS].rstrip()}…"
 
 
-def _set_conversation_preview(meta: Dict[str, Any], message: Any) -> None:
-    """按最后一条消息更新根 meta 的 preview 明文待加密值。
-
-    调用方随后以 ``_encrypt_conv_meta_string_field(meta, "preview")`` 落密文。
-    先清旧 ciphertext 是必要的：与 title 相同，旧 ct 与新明文共存会被通用加密器视作
-    GET 回环，从而错误保留旧值。
-    """
-    content = cast(Dict[str, Any], message).get("content") if isinstance(message, dict) else None
-    preview = _preview_text_from_message_content(content)
-    if not preview:
-        meta.pop("preview", None)
-        meta.pop("preview_ciphertext", None)
-        return
-    meta["preview"] = preview
+def _set_conversation_preview(meta: Dict[str, Any], messages: Iterable[Any]) -> None:
+    """从新到旧查找用户可见正文；过滤必须发生在截断和加密之前。"""
+    preview = ""
+    for raw in messages:
+        if not isinstance(raw, dict):
+            continue
+        message = cast(Dict[str, Any], raw)
+        if message.get("role") not in ("user", "assistant") or message.get("tool_call_id"):
+            continue
+        if message.get("type") not in (None, "message"):
+            continue
+        preview = _preview_text_from_message_content(message.get("content"))
+        if preview:
+            break
+    # 旧 ciphertext 必须清除，否则加密器会把新明文当作 GET 回环而丢弃。
     meta.pop("preview_ciphertext", None)
+    if preview:
+        meta["preview"] = preview
+    else:
+        meta.pop("preview", None)
+
+
+def _stored_preview_messages(
+    r: Any, user_id: str, conversation_id: str, stored_ids: List[str], encrypted: bool,
+    replacement: Optional[Tuple[int, Dict[str, Any]]] = None,
+) -> Iterator[Any]:
+    """按需反向读取，找到正文即停止；替换操作覆盖尚未提交的那条消息。"""
+    kconv = get_active_kconv() if encrypted else None
+    for index in range(len(stored_ids) - 1, -1, -1):
+        if replacement is not None and index == replacement[0]:
+            yield replacement[1]
+            continue
+        if encrypted and kconv is None:
+            continue
+        raw = _decode_redis(r.get(message_data_key(user_id, conversation_id, stored_ids[index])))
+        try:
+            message = json.loads(raw) if raw else None
+            if encrypted and isinstance(message, dict) and kconv is not None:
+                message = decrypt_message_for_use(cast(Dict[str, Any], message), kconv)
+            yield message
+        except (TypeError, ValueError):
+            continue
 
 
 def parse_conversation_key(conv_key: str) -> Optional[Tuple[str, str]]:
@@ -1896,7 +1929,7 @@ def save_merged_conversation(
     meta = _meta_for_persistence(merged)
     meta["message_count"] = sum(1 for m in messages if isinstance(m, dict))
     encrypted = bool(meta.get("encrypted"))
-    _set_conversation_preview(meta, messages[-1] if messages else None)
+    _set_conversation_preview(meta, reversed(messages))
     # 加密对话的 title 也走 K_conv 加密：跟 message 字段同形态（plain → ct + sentinel；
     # GET 回环 plain+ct 都在则丢 plain；K_conv 缺 + plain-only 则保持原状不抛）
     if encrypted:
@@ -2004,7 +2037,11 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
             msg, n_stored + offset, prev_id, encrypted, kconv,
         )
     meta["message_count"] = n_stored + len(msgs)
-    _set_conversation_preview(meta, msgs[-1])
+    from itertools import chain
+    _set_conversation_preview(meta, chain(
+        reversed(msgs),
+        _stored_preview_messages(r, user_id, conversation_id, stored_ids, encrypted),
+    ))
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
@@ -2038,21 +2075,9 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
     else:
         pipe.ltrim(order_k, 0, n_keep - 1)
     meta["message_count"] = n_keep
-    if n_keep:
-        last_raw = _decode_redis(r.get(message_data_key(user_id, conversation_id, stored_ids[n_keep - 1])))
-        try:
-            last_message = json.loads(last_raw) if last_raw else None
-            if bool(meta.get("encrypted")):
-                kconv = get_active_kconv()
-                if kconv is None:
-                    last_message = None
-                elif isinstance(last_message, dict):
-                    last_message = decrypt_message_for_use(cast(Dict[str, Any], last_message), kconv)
-        except (TypeError, ValueError, json.JSONDecodeError):
-            last_message = None
-        _set_conversation_preview(meta, last_message)
-    else:
-        _set_conversation_preview(meta, None)
+    _set_conversation_preview(meta, _stored_preview_messages(
+        r, user_id, conversation_id, stored_ids[:n_keep], bool(meta.get("encrypted")),
+    ))
     if bool(meta.get("encrypted")):
         _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
@@ -2096,12 +2121,14 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
         r, pipe, order_k, user_id, conversation_id,
         message, index, prev_id, encrypted, kconv, push_order=False,
     )
-    if index == len(stored_ids) - 1:
-        _set_conversation_preview(meta, message)
-        if encrypted:
-            _encrypt_conv_meta_string_field(meta, "preview")
-        pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    _set_conversation_preview(meta, _stored_preview_messages(
+        r, user_id, conversation_id, stored_ids, encrypted, (index, message),
+    ))
+    if encrypted:
+        _encrypt_conv_meta_string_field(meta, "preview")
+    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
+    _hs_double_write_conv(user_id, conversation_id, meta)
 
 
 def encrypted_meta_sentinel(field: str) -> str:

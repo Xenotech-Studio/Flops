@@ -245,6 +245,65 @@ def test_preview_tracks_last_message_and_card_projection():
     print("test_preview_tracks_last_message_and_card_projection OK")
 
 
+def test_preview_skips_tools_and_recomputes_visible_message():
+    import base64
+    from flops_agent.crypto import aes_gcm_decrypt
+
+    for encrypted in (False, True):
+        r = FakeRedis()
+        db = FlopsDatabase(r)
+        cid = f"c_preview_filter_{encrypted}"
+        keys = {"k_conv": KCONV} if encrypted else None
+        db.create_session(cid, owner_id=UID, meta={"encrypted": encrypted})
+
+        def preview():
+            meta = json.loads(r.get(conversation_meta_key(UID, cid)))
+            if encrypted and meta.get("preview_ciphertext"):
+                return json.loads(aes_gcm_decrypt(base64.b64decode(meta["preview_ciphertext"]), KCONV))
+            return meta.get("preview", "")
+
+        db.append_messages(cid, [msg("user", "question"), msg("assistant", "visible reply"),
+                                 msg("tool", '{"ok": true, "command": "secret"}')], owner_id=UID, keys=keys)
+        assert preview() == "visible reply"
+        # 单独追加工具、系统及调用元数据，仍向既有历史回退。
+        db.append_messages(cid, [msg("system", "internal"),
+                                 msg("assistant", None, tool_calls=[{"id": "call"}]),
+                                 msg("assistant", '{"command": "' + "x" * 100 + '", "ok": false}')],
+                           owner_id=UID, keys=keys)
+        assert preview() == "visible reply"
+        db.replace_message(cid, 1, msg("assistant", "edited reply"), owner_id=UID, keys=keys)
+        assert preview() == "edited reply"
+        db.replace_message(cid, 1, msg("tool", "not visible"), owner_id=UID, keys=keys)
+        assert preview() == "question"
+        from agent.crypto_system.crypto_context import set_active_kconv, clear_active_kconv
+        token = set_active_kconv(KCONV) if encrypted else None
+        try:
+            db.truncate_messages(cid, keep=3, owner_id=UID)
+            assert preview() == "question"
+            db.truncate_messages(cid, keep=0, owner_id=UID)
+            assert preview() == ""
+        finally:
+            if token is not None:
+                clear_active_kconv(token)
+        db.append_messages(cid, [msg("assistant", [
+            {"type": "tool_result", "text": "internal"},
+            {"type": "text", "text": "normal text"},
+            {"type": "image_url", "image_url": {"url": "hidden"}},
+        ])], owner_id=UID, keys=keys)
+        assert preview() == "normal text"
+
+
+def test_preview_full_save_filters_before_truncation():
+    r = FakeRedis()
+    key = conversation_meta_key(UID, "c_preview_save")
+    save_merged_conversation(r, key, {"messages": [msg("user", "fallback"),
+        msg("assistant", '{"ok": true, "command": "' + "x" * 100 + '"}'),
+        msg("tool", "tool output"), msg("system", "internal")]})
+    assert json.loads(r.get(key))["preview"] == "fallback"
+    save_merged_conversation(r, key, {"messages": [msg("tool", "tool only")]})
+    assert "preview" not in json.loads(r.get(key))
+
+
 def test_conversation_list_api_returns_preview_fields(monkeypatch):
     """列表 HTTP 投影必须把窄查询得到的 preview 原样送到客户端。"""
     import asyncio
