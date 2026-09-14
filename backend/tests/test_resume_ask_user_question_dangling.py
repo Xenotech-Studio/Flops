@@ -210,7 +210,7 @@ def test_resume_first_step_wire_contains_answered_not_filler():
 
     patches = {
         "maybe_apply_dashscope_context_cache": lambda msgs, _m: msgs,
-        "wire_assistant_messages_for_model": lambda _m, msgs: msgs,
+        "wire_assistant_messages_for_model": lambda _m, msgs, **_kwargs: msgs,
         "strip_image_url_parts_for_nonvision_model": lambda msgs, _m: msgs,
         "materialize_image_urls_as_base64_for_model": lambda msgs, _m: msgs,
         "convert_nonfirst_system_to_user_for_local_models": lambda msgs, _m: msgs,

@@ -7,10 +7,13 @@ Flops 在 Redis 与内部逻辑中优先使用 **reasoning_content** 作为统�
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List, cast
+from typing import Any, Dict, List, Literal, cast
+
+from agent.llm_system.model_identity import market_id_of
 
 # 从消息 dict 中读取时尝试的键顺序（与流式 delta 上常用字段对齐）
 _INBOUND_REASONING_ALIASES = ("reasoning_content", "thinking", "reasoning")
+ReasoningHistoryPolicy = Literal["required_with_tools", "preserve_with_tools", "omit"]
 
 
 def extract_canonical_reasoning_text(m: Dict[str, Any]) -> str:
@@ -50,9 +53,44 @@ def reasoning_wire_key_for_model(model_id: str) -> str:
     return "reasoning_content"
 
 
-def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> List[Any]:
+def reasoning_history_policy_for_model(model_id: str) -> ReasoningHistoryPolicy:
+    """Return whether this route accepts historical reasoning on the chat wire.
+
+    Historical reasoning is provider protocol state, not ordinary assistant text.  The
+    conservative default is therefore ``omit``: sending an unknown provider an
+    OpenAI-compatible-looking ``reasoning_content`` can produce a 4xx or corrupt its
+    reasoning protocol.
+
+    ``required_with_tools`` is for DeepSeek thinking routes.  Its tool-calling
+    protocol requires the complete prior ``reasoning_content`` on subsequent requests.
+    ``preserve_with_tools`` is for GLM interleaved-thinking routes: preserving the
+    block alongside tool results is supported/recommended, while the provider's
+    preserved-thinking switch decides whether older turns remain active.
+
+    Opaque provider state (for example Responses reasoning items / previous-response
+    IDs, or Anthropic thinking blocks) is intentionally ``omit`` until it has a
+    dedicated protocol implementation; it must not be guessed as this string field.
     """
-    深拷贝 messages，将助理消息中的推理字段整理为**单一** wire 键，避免多别名并发导致下游歧义。
+    mid = market_id_of(str(model_id or "")).lower()
+    if mid.startswith(("deepseek/", "openrouter/deepseek/")):
+        return "required_with_tools"
+    if (
+        mid.startswith(("zhipu/", "zhipu-coding/", "z-ai/glm"))
+        or mid.startswith("openrouter/z-ai/glm")
+    ):
+        return "preserve_with_tools"
+    return "omit"
+
+
+def wire_assistant_messages_for_model(
+    model_id: str,
+    messages: List[Any],
+    *,
+    has_tools: bool = False,
+) -> List[Any]:
+    """
+    深拷贝 messages，按供应商策略决定是否回传历史推理；要回传时整理为**单一** wire 键，
+    避免多别名并发导致下游歧义。``has_tools`` 必须反映本次请求最终是否携带 tools。
 
     同时清理 assistant 消息里**任何非法**的 ``tool_calls`` 值——DeepSeek 等供应商
     强校验 ``messages[i].tool_calls`` 必须是「非空的 tool_call 对象数组」。以下几类历史
@@ -70,6 +108,9 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
     """
     out = copy.deepcopy(messages)
     wire_key = reasoning_wire_key_for_model(model_id)
+    replay_reasoning = (
+        has_tools and reasoning_history_policy_for_model(model_id) != "omit"
+    )
     for m in out:
         if not isinstance(m, dict):
             continue
@@ -79,7 +120,7 @@ def wire_assistant_messages_for_model(model_id: str, messages: List[Any]) -> Lis
         text = extract_canonical_reasoning_text(m)
         for k in _INBOUND_REASONING_ALIASES:
             m.pop(k, None)
-        if text:
+        if replay_reasoning and text:
             m[wire_key] = text
         # 清理非法 tool_calls：只有「非空、且每个元素都是 dict 的 list」才是合法工具调用，
         # 其余一切形态（None / [] / 字符串 sentinel / 混入非 dict 元素）一律移除该键

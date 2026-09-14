@@ -2262,7 +2262,14 @@ class FlopsRunner(Runner):
             cast(List[Mapping[str, Any]], messages_before_context_cache), model_for_user
         )
         dashscope_explicit_cache_attempted = _cm_after_dash is not messages_before_context_cache
-        call_messages = wire_assistant_messages_for_model(model_for_user, _cm_after_dash)
+        # reasoning 的回传协议取决于本次是否真的携带 tools。静默救回步明确禁用
+        # tools，故也不能按 DeepSeek / GLM 的 tools-thinking 协议回传历史 reasoning。
+        _rescue_drop_tools = bool(self.reply_rescue and self.reply_rescue.get("drop_tools"))
+        call_messages = wire_assistant_messages_for_model(
+            model_for_user,
+            _cm_after_dash,
+            has_tools=bool(available_tools) and not _rescue_drop_tools,
+        )
         call_messages = strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
         call_messages = materialize_image_urls_as_base64_for_model(call_messages, model_for_user)
         # 本地严格模板模型（flops/ Ollama，如 qwen3.8 模板硬 raise 非首 system）：保留首条 system、
@@ -2279,7 +2286,6 @@ class FlopsRunner(Runner):
 
         # 静默救回 prefill 步不带 tools（DeepSeek prefix 与 function call 互斥；
         # 救回步的唯一目的是把正文说出来，也确实不需要工具）。
-        _rescue_drop_tools = bool(self.reply_rescue and self.reply_rescue.get("drop_tools"))
         _tools_for_request: List[Any] = [] if _rescue_drop_tools else available_tools
 
         # 最终 wire shadow budget：只做 O(chars) 的本地估算并保存纯数字 ledger，
