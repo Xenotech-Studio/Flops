@@ -91,6 +91,20 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     # 专属 coding 口 https://open.bigmodel.cn/api/coding/paas/v4，伪装 Claude Code CLI 调用；套餐内仅这两个模型。
     "GLM-5.3 套餐": "zhipu-coding/glm-5.3",
     "GLM-5.3 Flash 套餐": "zhipu-coding/glm-5.3-flash",
+    # --- 优云智算（compshare）Coding Plan（订阅套餐，按「调用次数」计费；BYOK 用户自配
+    # cp.compshare.cn 专属 key，须已订阅 Coding Plan）---
+    # 官方 OpenAI 兼容口 https://cp.compshare.cn/v1；网关同时原生暴露 Anthropic /v1/messages
+    # （官方 Claude Code 配置用 ANTHROPIC_BASE_URL 直连，不需 UA 伪装）。9 个模型 id 精确对应
+    # GET /v1/models 实测返回（2026-09-15），与同名底模的官方直连供应商互不相通（不同 key/端点）。
+    "优云 Coding · MiniMax M2.7": "compshare-coding/MiniMax-M2.7",
+    "优云 Coding · DeepSeek V4 Flash 0731": "compshare-coding/deepseek-v4-flash-0731",
+    "优云 Coding · Kimi K2.6": "compshare-coding/kimi-k2.6",
+    "优云 Coding · GLM-5.1": "compshare-coding/glm-5.1",
+    "优云 Coding · DeepSeek V4.1 Flash": "compshare-coding/deepseek-v4.1-flash",
+    "优云 Coding · GLM-5.2": "compshare-coding/glm-5.2",
+    "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
+    "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
+    "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
     # --- Kimi Code API（需配置 KIMICODE_API_KEY；https://www.kimi.com/code/docs/models）---
     "Kimi K3 (Code)": "kimicode/k3",
     "Kimi K2.7 Code": "kimicode/kimi-for-coding",
@@ -263,6 +277,17 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     # 智谱 Coding Plan：积分制套餐，按 token $ 计价无意义（会算出假成本）→ 置 0，成本统计不计入
     "zhipu-coding/glm-5.3": 0,
     "zhipu-coding/glm-5.3-flash": 0,
+    # 优云智算 Coding Plan：按「调用次数」计费的套餐（每次消耗几点次数由模型倍率决定，与
+    # token 量无关），$/M 语义完全不适用 → 置 0，成本统计不计入（同 zhipu-coding 处理方式）。
+    "compshare-coding/MiniMax-M2.7": 0,
+    "compshare-coding/deepseek-v4-flash-0731": 0,
+    "compshare-coding/kimi-k2.6": 0,
+    "compshare-coding/glm-5.1": 0,
+    "compshare-coding/deepseek-v4.1-flash": 0,
+    "compshare-coding/glm-5.2": 0,
+    "compshare-coding/deepseek-v4-flash-vision-exp": 0,
+    "compshare-coding/Qwen3.8-27B": 0,
+    "compshare-coding/glm-5.3-flash": 0,
     # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
     # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
     "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
@@ -402,6 +427,18 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     # 智谱 Coding Plan：同底模，窗口沿用后付费口
     "zhipu-coding/glm-5.3": 1_000_000,
     "zhipu-coding/glm-5.3-flash": 1_000_000,
+    # --- 优云智算 Coding Plan（第三方转发，非底模官方直连；GET /v1/models 不返回窗口字段，
+    # 以下按同名底模官方标称窗口填，未逐一实测验证，偏保守取值——只会低估不会高估）---
+    "compshare-coding/MiniMax-M2.7": 204_800,
+    "compshare-coding/deepseek-v4-flash-0731": 1_000_000,
+    "compshare-coding/kimi-k2.6": 262_144,
+    "compshare-coding/glm-5.1": 202_752,
+    "compshare-coding/deepseek-v4.1-flash": 1_000_000,
+    "compshare-coding/glm-5.2": 1_000_000,
+    "compshare-coding/deepseek-v4-flash-vision-exp": 1_000_000,
+    # Qwen3.8-27B：27B 档位参考同尺寸 qwen3.5-27b 的窗口（版本号对不上尺寸更重要，按参数量估）
+    "compshare-coding/Qwen3.8-27B": 260_096,
+    "compshare-coding/glm-5.3-flash": 1_000_000,
     # --- Kimi Code 直连（GET /coding/v1/models → context_length，权威）---
     "kimicode/k3": 1_048_576,
     "kimicode/kimi-for-coding": 262_144,
@@ -697,6 +734,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("kimicode", "Kimi Code"),
     ("zhipu", "智谱 GLM（BigModel 直连）"),
     ("zhipu-coding", "智谱 GLM Coding Plan（套餐）"),
+    ("compshare-coding", "优云智算 Coding Plan（套餐）"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -751,6 +789,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "zhipu-coding"
     if mid.startswith("zhipu/"):
         return "zhipu"
+    if mid.startswith("compshare-coding/"):
+        return "compshare-coding"
     return "other"
 
 

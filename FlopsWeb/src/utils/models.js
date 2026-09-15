@@ -49,6 +49,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (market.startsWith('kimicode/')) return 'kimicode';
   if (market.startsWith('zhipu-coding/')) return 'zhipu-coding';
   if (market.startsWith('zhipu/')) return 'zhipu';
+  if (market.startsWith('compshare-coding/')) return 'compshare-coding';
   return 'other';
 }
 

@@ -149,6 +149,7 @@ LLM_DIRECT_PREFIXES = (
     "kimicode/",  # Kimi Code API（api.kimi.com）：国内 API，必须直连
     "zhipu/",  # 智谱 BigModel（open.bigmodel.cn）：国内 API，直连更快且不会被国际网关区域锁
     "zhipu-coding/",  # 智谱 Coding Plan（open.bigmodel.cn/coding）：同为国内 API，必须直连
+    "compshare-coding/",  # 优云智算 Coding Plan（cp.compshare.cn）：国内 API，必须直连
     "flops/",  # Flops 资源节点网关 flops.xenotech.studio（自家域名，经本机 nginx）：直连 200、走 Clash 即 SSL eof，必须直连
 )
 
