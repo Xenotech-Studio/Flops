@@ -10,6 +10,11 @@ import base64
 import asyncio
 import json
 import logging
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import litellm
@@ -21,6 +26,8 @@ from agent.llm_system.auxiliary_model import (
     get_litellm_model_and_kwargs,
     temperature_kwargs,
 )
+from agent.usage_system.metering import parse_usage_from_chunk_or_response
+from infra.paths import LOGS_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +40,33 @@ _MIN_SUBSTANTIVE_USER_CHARS = 4
 # Runner 的收尾在同一个 asyncio loop；检查与加入之间没有 await，因此这个进程内
 # 标记能挡住 resume / 快速连续收尾造成的重复概括请求。进程重启时自然释放。
 _summary_inflight_conv_keys: Set[str] = set()
+
+
+def _sanitize_log_path(value: str) -> str:
+    cleaned = re.sub(r"[^\w\-.]", "_", (value or "unknown").strip())
+    return cleaned[:200] or "unknown"
+
+
+def smart_summary_log_file_path(user_id: str, conversation_id: str) -> Path:
+    """与 memstew 同目录，后台概括独立文件，绝不依赖会话 logger 的活期句柄。"""
+    return (
+        LOGS_DIR / "llm_logs" / _sanitize_log_path(user_id)
+        / f"{_sanitize_log_path(conversation_id)}_smart_summary.log"
+    )
+
+
+def append_smart_summary_log(user_id: str, conversation_id: str, line: str) -> None:
+    """追加一条可读文本行；后台任务独立 open/write/close，不碰会话句柄。"""
+    if (os.getenv("FLOPS_SMART_SUMMARY_LOG") or "1").strip().lower() in ("0", "false", "off", "no"):
+        return
+    try:
+        path = smart_summary_log_file_path(user_id, conversation_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as log_file:
+            log_file.write(line.rstrip() + "\n")
+            log_file.flush()
+    except Exception:
+        pass
 
 __all__ = [
     "build_smart_summary_input",
@@ -135,6 +169,17 @@ def build_smart_summary_input(
     return "\n".join(parts)
 
 
+def _summary_input_metrics(conversation_meta: Dict[str, Any], messages: List[Dict[str, Any]]) -> Dict[str, Any]:
+    impression = latest_impression_summary(conversation_meta)
+    turns = _latest_user_turns(messages)
+    return {
+        "impression_chars": len(impression),
+        "has_impression": bool(impression),
+        "turns": [{"user_chars": len(user), "agent_chars": len(agent)} for user, agent in turns],
+        "source_chars": len(build_smart_summary_input(conversation_meta, messages)),
+    }
+
+
 def _parse_summary_response(content: Any) -> Optional[Dict[str, str]]:
     raw = str(content or "").strip()
     if not raw:
@@ -163,7 +208,7 @@ def suggest_conversation_summary_sync(
     request_id: str,
 ) -> Optional[Dict[str, str]]:
     """Perform exactly one small, non-streaming LLM request for a card summary."""
-    result, _reason = _suggest_conversation_summary_with_reason(
+    result, _reason, _usage, _llm_ms = _suggest_conversation_summary_with_reason(
         conversation_meta, messages, main_model_id, request_id,
     )
     return result
@@ -174,11 +219,12 @@ def _suggest_conversation_summary_with_reason(
     messages: List[Dict[str, Any]],
     main_model_id: str,
     request_id: str,
-) -> Tuple[Optional[Dict[str, str]], str]:
+) -> Tuple[Optional[Dict[str, str]], str, Optional[Dict[str, int]], Optional[float]]:
     """Return a summary with the reason when no usable result can be produced."""
     source = build_smart_summary_input(conversation_meta, messages)
     if not source:
-        return None, "概括素材为空"
+        return None, "概括素材为空", None, None
+    llm_started = time.perf_counter()
     try:
         auxiliary_model = get_auxiliary_model_id(main_model_id, "title")
         litellm_model, kwargs = get_litellm_model_and_kwargs(auxiliary_model)
@@ -198,15 +244,17 @@ def _suggest_conversation_summary_with_reason(
             **temperature_kwargs(litellm_model, 0),
             **kwargs,
         )
+        llm_ms = round((time.perf_counter() - llm_started) * 1000, 1)
+        usage = parse_usage_from_chunk_or_response(response)
         choices = getattr(response, "choices", None)
         if not choices:
-            return None, "LLM 失败"
+            return None, "LLM 失败", usage, llm_ms
         message = getattr(choices[0], "message", None)
         result = _parse_summary_response(getattr(message, "content", None))
-        return result, "" if result else "输出为空被过滤"
+        return result, "" if result else "输出为空被过滤", usage, llm_ms
     except Exception as exc:
         logger.warning("[%s] smart conversation summary failed: %s", request_id, exc, exc_info=False)
-        return None, "LLM 失败"
+        return None, "LLM 失败", None, round((time.perf_counter() - llm_started) * 1000, 1)
 
 
 async def refresh_conversation_summary_after_turn(
@@ -216,6 +264,10 @@ async def refresh_conversation_summary_after_turn(
     main_model_id: str,
     request_id: str,
     notify: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
+    *,
+    user_id: str = "",
+    conversation_id: str = "",
+    run_id: str = "",
 ) -> bool:
     """Refresh a completed turn without disturbing the last usable summary.
 
@@ -228,22 +280,50 @@ async def refresh_conversation_summary_after_turn(
         patch_conversation_root_meta,
     )
 
+    summary_model = get_auxiliary_model_id(main_model_id, "title")
+    input_metrics = _summary_input_metrics({}, messages)
+    result: Optional[Dict[str, str]] = None
+    usage: Optional[Dict[str, int]] = None
+    llm_ms: Optional[float] = None
+
+    def write_event(status: str, reason: str = "") -> None:
+        overall = (result or {}).get("summary_overall", "")
+        latest = (result or {}).get("summary_latest", "")
+        append_smart_summary_log(
+            user_id, conversation_id,
+            f"{datetime.now().isoformat()} === smart_summary status={status} "
+            f"reason={reason!r} request_id={request_id} conversation_id={conversation_id} "
+            f"run_id={run_id} model={summary_model} "
+            f"input_has_impression={input_metrics['has_impression']} "
+            f"input_impression_chars={input_metrics['impression_chars']} "
+            f"input_turns={input_metrics['turns']!r} input_source_chars={input_metrics['source_chars']} "
+            f"llm_ms={llm_ms!r} usage={usage!r} "
+            f"overall_chars={len(overall)} latest_chars={len(latest)}\n"
+            f"[smart_summary overall]\n{overall}\n"
+            f"[smart_summary latest]\n{latest}",
+        )
+
     if conv_key in _summary_inflight_conv_keys:
         logger.debug("[%s] smart conversation summary already in flight", request_id)
+        write_event("skipped", "in_flight")
         return False
     _summary_inflight_conv_keys.add(conv_key)
     try:
         raw = await asyncio.to_thread(redis.get, conv_key)
         if not raw:
+            write_event("skipped", "conversation_missing")
             return False
         text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
         try:
             meta = json.loads(text)
         except (TypeError, ValueError):
+            write_event("skipped", "conversation_meta_invalid")
             return False
         if not isinstance(meta, dict):
+            write_event("skipped", "conversation_meta_invalid")
             return False
-        result, reason = await asyncio.to_thread(
+        input_metrics = _summary_input_metrics(cast(Dict[str, Any], meta), messages)
+        result, reason, usage, llm_ms = await asyncio.to_thread(
             _suggest_conversation_summary_with_reason,
             cast(Dict[str, Any], meta), messages, main_model_id, request_id,
         )
@@ -251,6 +331,7 @@ async def refresh_conversation_summary_after_turn(
         # 一次短暂上游故障让卡片闪回旧预览。
         if not result:
             logger.info("[%s] smart conversation summary not refreshed: %s", request_id, reason)
+            write_event("skipped" if reason == "概括素材为空" else "failed", reason)
             return False
         changed = await asyncio.to_thread(
             patch_conversation_root_meta,
@@ -260,6 +341,7 @@ async def refresh_conversation_summary_after_turn(
             encrypt_fields=list(CONVERSATION_SMART_SUMMARY_FIELDS),
         )
         if not changed or notify is None:
+            write_event("success" if changed else "skipped", "" if changed else "persist_no_change")
             return bool(changed)
         saved_raw = await asyncio.to_thread(redis.get, conv_key)
         saved_text = saved_raw.decode("utf-8") if isinstance(saved_raw, bytes) else str(saved_raw or "")
@@ -277,6 +359,10 @@ async def refresh_conversation_summary_after_turn(
                 card[field] = saved.get(field)
                 card[f"{field}_ciphertext"] = saved.get(f"{field}_ciphertext")
             await notify(conv_key, card)
+        write_event("success")
         return True
+    except Exception as exc:
+        write_event("failed", f"unexpected:{type(exc).__name__}")
+        raise
     finally:
         _summary_inflight_conv_keys.discard(conv_key)
