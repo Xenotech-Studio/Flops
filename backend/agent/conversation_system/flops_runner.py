@@ -2462,6 +2462,11 @@ class FlopsRunner(Runner):
             )
             if tool_name in ("subagent_start", "subagent_continue") and isinstance(result, dict):
                 result = cast(Dict[str, Any], result)
+                # 终态可能省略流式 meta 中的模型；落库和 SSE 都保留在 result.model。
+                if not str(result.get("model") or "").strip() and isinstance(acc_partial, dict):
+                    _stream_model = cast(Dict[str, Any], acc_partial).get("model")
+                    if isinstance(_stream_model, str) and _stream_model.strip():
+                        result["model"] = _stream_model.strip()
                 if not result.get("agent_blocks") and isinstance(acc_partial, dict):
                     acc_partial = cast(Dict[str, Any], acc_partial)
                     _ab = acc_partial.get("agent_blocks")
