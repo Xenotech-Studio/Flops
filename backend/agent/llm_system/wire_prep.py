@@ -24,9 +24,14 @@ from agent.llm_system.image_prep import image_url_to_base64_data_uri
 _BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/")
 # 精确 market_id 级例外：DeepSeek V4.1-Flash 仅吃 base64；保留退役 vision-exp
 # 兼容 id，确保旧会话 / 旧 allowlist 的图片请求仍可回退。
+# 优云智算 Coding Plan 转发的同名 DeepSeek 视觉模型实测（2026-09-15，真实 key）同样只吃
+# base64 data URI——远程 HTTPS 直链一律 400 invalid_request_error（不含具体格式报错），
+# 换成合法 base64 后才通过并正确识图，两个 id 均确认支持视觉。
 _BASE64_ONLY_IMAGE_MARKET_IDS = (
     "deepseek/deepseek-flash",
     "deepseek/deepseek-v4-flash-vision-exp",
+    "compshare-coding/deepseek-v4.1-flash",
+    "compshare-coding/deepseek-v4-flash-vision-exp",
 )
 
 

@@ -108,6 +108,32 @@ def _detect_thinking_profile(model_id: str) -> str:
         # 其他 Boundless 走默认
         return "effort_default"
 
+    # 优云智算 Coding Plan：转发多家底模，按内部模型名判断（同 boundlessai 风格）。
+    # 实测（2026-09-15，真实 key，thinking.type=xxx 直接探测）：
+    #   - deepseek 系（v4.1-flash / v4-flash-vision-exp / v4-flash-0731）：enabled/disabled 均生效
+    #   - glm-5.1 / glm-5.2（非 flash）：enabled/disabled 均生效
+    #   - glm-5.3-flash：仅接受 enabled，disabled/low/max 均 400"该模型始终思考，不支持关闭思考"
+    #     （错误文案本身把 low/high/max 也列成"可用值"但实测均被拒——按现象归类，不采信文案）
+    #   - kimi-k2.6：enabled/disabled 均生效（与 openrouter 路由的 kimi-k2.6 不同——那边永远思考，
+    #     这里 compshare 转发的实测确认可关，profile 按实测而非按同名模型在别处的档案）
+    #   - MiniMax-M2.7：传 disabled 不报错但仍照常思考（reasoning_content 非空）——按"关不掉"处理
+    #   - Qwen3.8-27B：传 disabled 不报错但仍照常思考（reasoning 非空，vLLM 原生服务）——同上按"关不掉"处理
+    if mid.startswith("compshare-coding/"):
+        inner = mid.split("compshare-coding/", 1)[1]
+        if "deepseek" in inner:
+            return "thinking_enabled_block"
+        if "glm" in inner and "flash" in inner:
+            return "always_on_no_knob"
+        if "glm" in inner:
+            return "thinking_enabled_block"
+        if "kimi" in inner:
+            return "thinking_enabled_block"
+        if "minimax" in inner:
+            return "always_on_no_knob"
+        if "qwen" in inner:
+            return "always_on_no_knob"
+        return "effort_default"
+
     # Claude（含直连 anthropic 网关 / openrouter 路由）
     is_claude = (
         "anthropic/" in mid
