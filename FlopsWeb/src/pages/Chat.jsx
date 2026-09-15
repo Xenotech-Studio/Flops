@@ -4333,7 +4333,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [conversation, getAuthHeaders, refetchConversationCanonical]);
 
   useEffect(() => {
-    if (!token) {
+    if (!user) {
       navigate('/login');
       return;
     }
@@ -4430,7 +4430,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return () => {
       ac.abort();
     };
-  }, [conversationId, token, navigate, getAuthHeaders, applyCowriterLayoutFromServerPayload]);
+  }, [conversationId, user, navigate, getAuthHeaders, applyCowriterLayoutFromServerPayload]);
 
   /** 切换走别的会话或回首页时，勿让「跳过 GET」标记泄漏到后续进入 /c/:id */
   useEffect(() => {
