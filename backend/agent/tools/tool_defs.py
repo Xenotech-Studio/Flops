@@ -282,7 +282,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "cwd": {"type": "string", "description": "可选。工作目录，建议绝对路径；续接通常可不传，执行端会按 session 自动定位原始 cwd。"},
                     "model": {"type": "string", "description": "可选。模型，同 subagent_start。"},
                     "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"},
-                    "timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"}
+                    "timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"},
+                    "force": {"type": "boolean", "description": "可选，默认 false。claude/cursor/codex 型：该会话上一轮后台 task 仍在跑时，本工具会拒绝（error_code=subagent_session_busy）而不是并发开第二个进程——同一会话并发会让 codex 报 active writer 冲突、让 claude 重复干活。**只有你已确认它确实停了/卡死**（如 subagent_get_session 返回 running=false）才传 true 顶替；「执行端离线」「还没收到完成通知」都不是重派的理由。"}
                 },
                 "required": ["agent_type", "session_id", "track", "prompt"]
             }
