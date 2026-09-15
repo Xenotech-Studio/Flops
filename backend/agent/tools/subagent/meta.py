@@ -16,6 +16,7 @@ PACKAGES = [
 - **何时新开**：确属新话题、或确实没有可复用的会话时才 subagent_start。**优先续接复用上下文**：只要是延续之前那件事（追问、调参、看进度、改上次的东西），就用 subagent_continue 接着原会话跑——子 agent 里已有的代码阅读/分析/上下文不必重来。
 - **session_id 必须逐字准确**：从「上一轮工具返回的 session_id」或「subagent_find_sessions 的结果」里**复制**，**别凭记忆敲**（差一个字符就 No conversation found）。
 - **continue 报 session_not_found 时**：返回里若带 `suggested_session_ids`（近似匹配，通常就是你记错一两字符的那个）→ **用最接近的那个重试 subagent_continue**；没有则先 subagent_find_sessions 拿准确 id 再 continue。**不要一失败就改用 subagent_start 新开**——那会丢掉原会话已有的全部上下文。
+- **continue 报 `subagent_session_busy` 时**：该会话上一轮后台 task 还在执行端跑着，系统拒绝并发开第二个进程——**不要换个说法再派**，等它的 subagent_done 通知或先 subagent_get_session 看进度；只有确认它已停/卡死（running=false）才 `force=true` 顶替。同理，「执行端离线」「暂时没收到完成通知」都不等于任务失败，别据此重派。
 - **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先 subagent_find_sessions(agent_type=..., cwd=项目相对路径)，按返回的 prompt 摘要/时间定位，再对选中的 session_id 调 subagent_continue 续接。
 - **查看会话内容（subagent_get_session）—— 务必"先大纲、再钻取"，别一上来全量**：会话可能上百步、上 MB。① 先 `mode=outline` 看每步一行的大纲 + 总步数 total_blocks，判断要找的内容大概在哪；② 再针对性取：知道大致位置用 `mode=range`(offset/limit 或 tail=N)取那一段完整步骤；只知关键词用 `mode=grep`(keyword, context=2~5)定位命中段。返回里 total_blocks/matched/returned 告诉你总量与覆盖，别只看一截就当看全了——必要时翻页(调大 offset)或换关键词再取。`mode=full` 仅在会话不大且确需全量时用。
 - **grep 是字面子串、不分词**：keyword 用**单个有区分度的词/标识**（如 `e-store-08`、`config.py`、`nginx`、某函数名），**不要用带空格的多词短语**（如「部署 新店」会命中 0）；要多词请分多次 grep。

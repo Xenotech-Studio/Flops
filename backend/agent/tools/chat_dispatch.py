@@ -110,11 +110,22 @@ async def execute_tool(
     session: Any = None,
     runtime: Any = None,
     registry: Any = None,
+    run_id: Optional[str] = None,
+    tool_call_id: Optional[str] = None,
+    resume_of: Optional[Dict[str, Any]] = None,
 ):
     """
     执行工具。流式「写什么、何时写」由可选的 stream_sink 决定（见本文件「工具流式：封装边界」注释块）。
     delta 字段：stdout_append、set（根浅合并）、patches（路径 append/set）。
     无 stream_sink 形参的 handler：正常 return；聊天侧仍会先推空 chunk 再推最终 tool_result。
+
+    run_id / tool_call_id / resume_of 是框架的**派发登记三元组**（Runner.tool_context 造的
+    ctx 上带着）：执行端路由靠 ``ctx.record_dispatch(task_id=…)`` 把 task_id 记进
+    ``pending_tool_calls:{run_id}``，热重载后续派时靠 ``ctx.resume_of`` 只等旧 task 的结果、
+    不重发 run_tool。本函数在下面**重建** ctx，这三项必须原样带过去 —— 2026-09-09 退役
+    Phase-5.C contextvar 改走 ctx 后这里漏传，record_dispatch 静默 no-op、resume_of 恒 None，
+    每次 uvicorn reload 都把在途的执行端工具重派一遍（子 agent 双开、部署跑两份），且 reload
+    后执行端尚未重连的几秒内还会回「executor offline」让 agent 误以为派发失败再重派。
     """
     function_name = tool_call.function.name
     _raw_arguments = tool_call.function.arguments
@@ -166,6 +177,9 @@ async def execute_tool(
         registry=registry,
         session=session,
         runtime=runtime,
+        run_id=run_id,
+        tool_call_id=tool_call_id or (str(getattr(tool_call, "id", "") or "") or None),
+        resume_of=resume_of,
     )
 
     # 资源节点工具（Phase 1：微信）：经 INVOKE 下发到用户绑定的资源节点，走独立执行器（非 executor 路径）。
@@ -199,6 +213,10 @@ class _FlopsToolExecutor:
             session=ctx.session,
             runtime=ctx.runtime,
             registry=ctx.registry,
+            # 派发登记三元组透传（见 execute_tool 文档）：丢了就等于关掉热重载续派。
+            run_id=getattr(ctx, "run_id", None),
+            tool_call_id=getattr(ctx, "tool_call_id", None),
+            resume_of=getattr(ctx, "resume_of", None),
         )
 
 class _FlopsLLMClient:

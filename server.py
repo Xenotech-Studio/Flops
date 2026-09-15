@@ -1597,6 +1597,36 @@ async def _execute_via_executor(
                 supported_types=list(SUBAGENT_TYPES.keys()),
             )
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
+        # 同一 CLI 会话的并发续接门禁：上一轮异步 task 仍在跑（注册表 running + task 仍在 spawner
+        # 运行集）就拒绝，不再开第二个进程。只拦「新派发」——热重载续派在上方 resume 分支已 return，
+        # 不会走到这里被自己上一轮的 running 挡住。force=true 由模型在确认会话已停后显式顶替。
+        if function_name == "subagent_continue" and not bool(args.get("force")):
+            _busy_sid = str(args.get("session_id") or "").strip()
+            _busy_rec = get_subagent_session(redis_client_user, user_id, _busy_sid) if _busy_sid else None
+            if _busy_rec:
+                _busy_tid = str(_busy_rec.get("task_id") or "").strip()
+                _busy_assoc = get_subagent_task_assoc(redis_client_user, user_id, _busy_tid) if _busy_tid else None
+                _busy_conv = (
+                    str((_busy_assoc or {}).get("spawner_conversation_id") or "").strip()
+                    or str(_busy_rec.get("spawner_conversation_id") or "").strip()
+                )
+                _busy_running = running_bg_task_ids_by_conversation(
+                    redis_client_user, user_id, [_busy_conv] if _busy_conv else []
+                ).get(_busy_conv, []) if _busy_conv else []
+                _live_tid = subagent_session_live_task(
+                    session_rec=_busy_rec, running_task_ids=_busy_running
+                )
+                if _live_tid:
+                    logger.info(
+                        "[subagent] continue 拒绝：会话 %s 的 task %s 仍在运行（spawner=%s），不并发开第二个进程",
+                        _busy_sid, _live_tid, _busy_conv,
+                    )
+                    return subagent_session_busy_refusal(
+                        session_id=_busy_sid,
+                        agent_type=_subagent_agent_type(args),
+                        task_id=_live_tid,
+                        spawner_conversation_id=_busy_conv,
+                    )
         result = await dispatch(exec_tool, exec_args)
         if isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
             result.setdefault("agent_type", _subagent_agent_type(args))
@@ -6794,6 +6824,8 @@ from agent.tools.executor_tool_prep import (
     invoke_skill_inner_args,
     is_failed_result,
     missing_slug_refusal,
+    subagent_session_busy_refusal,
+    subagent_session_live_task,
     subagent_untranslatable_refusal,
 )
 from agent.tools.executor_target import (

@@ -15,6 +15,8 @@ from agent.tools.executor_tool_prep import (  # noqa: E402
     invoke_skill_success_payload as success_payload,
     is_failed_result as failed,
     missing_slug_refusal,
+    subagent_session_busy_refusal as busy_refusal,
+    subagent_session_live_task as live_task,
     subagent_untranslatable_refusal as untranslatable,
 )
 
@@ -127,9 +129,43 @@ def test_unknown_agent_type_gets_the_supported_list():
 def test_all_refusals_carry_success_false():
     for r in [missing_slug_refusal(),
               untranslatable(function_name="subagent_stop", agent_type=None, supported_types=[]),
-              untranslatable(function_name="subagent_start", agent_type=None, supported_types=[])]:
+              untranslatable(function_name="subagent_start", agent_type=None, supported_types=[]),
+              busy_refusal(session_id="s1", agent_type="codex", task_id="t1", spawner_conversation_id="c1")]:
         assert r["success"] is False and r["error"]
     print("test_all_refusals_carry_success_false OK")
+
+
+# ── 同一 CLI 会话并发续接门禁 ─────────────────────────────────────────────────
+# 忙 = 注册表 running **且** 那个 task 仍在运行集。少一个证据都放行——判忙方向保守。
+
+def test_session_is_busy_only_when_registry_and_running_set_agree():
+    rec = {"status": "running", "task_id": "t1"}
+    assert live_task(session_rec=rec, running_task_ids=["t1", "t9"]) == "t1"
+    print("test_session_is_busy_only_when_registry_and_running_set_agree OK")
+
+
+def test_stale_running_status_without_live_task_is_not_busy():
+    # task_finished 丢了 / 掉线对账已把 task 从运行集剔除：注册表还写着 running 也不算忙
+    assert live_task(session_rec={"status": "running", "task_id": "t1"}, running_task_ids=[]) is None
+    assert live_task(session_rec={"status": "running", "task_id": "t1"}, running_task_ids=["t2"]) is None
+    print("test_stale_running_status_without_live_task_is_not_busy OK")
+
+
+def test_finished_or_unknown_session_is_not_busy():
+    assert live_task(session_rec={"status": "done", "task_id": "t1"}, running_task_ids=["t1"]) is None
+    assert live_task(session_rec={"status": "running", "task_id": ""}, running_task_ids=["t1"]) is None
+    assert live_task(session_rec=None, running_task_ids=["t1"]) is None
+    assert live_task(session_rec="junk", running_task_ids=["t1"]) is None
+    print("test_finished_or_unknown_session_is_not_busy OK")
+
+
+def test_busy_refusal_names_the_running_task_and_the_way_out():
+    r = busy_refusal(session_id="s1", agent_type="claude", task_id="t1", spawner_conversation_id="c1")
+    assert r["error_code"] == "subagent_session_busy"
+    assert r["running_task_id"] == "t1" and r["session_id"] == "s1" and r["agent_type"] == "claude"
+    # 拒绝里必须给出「等 / 看进度 / force 顶替」三条出路，否则模型只会原样重试
+    assert "subagent_done" in r["error"] and "subagent_get_session" in r["error"] and "force=true" in r["error"]
+    print("test_busy_refusal_names_the_running_task_and_the_way_out OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

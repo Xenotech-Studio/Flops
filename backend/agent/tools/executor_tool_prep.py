@@ -18,7 +18,7 @@ agent 看到的工具（``invoke_skill_on_executor``、``subagent_start``）与�
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 
 
 # ── invoke_skill ─────────────────────────────────────────────────────────────
@@ -104,6 +104,55 @@ def subagent_untranslatable_refusal(
     }
 
 
+def subagent_session_live_task(
+    *, session_rec: Any, running_task_ids: List[str]
+) -> Optional[str]:
+    """CLI 型会话（claude/cursor/codex）此刻是否还有一个**确证在跑**的异步 task；有则返回其 task_id。
+
+    两个证据都要：注册表说 status=running（派发时写）**且**那个 task_id 仍在 spawner 对话的
+    运行集里（task_started 加、task_finished / 掉线对账 / 重连快照差集减）。只看注册表会被
+    「task_finished 丢了」的陈旧 running 卡死；只看运行集则认不出是哪个会话。判「忙」方向
+    保守：拿不齐证据一律当空闲，宁可放行也不把正常续接挡在门外。
+    """
+    if not isinstance(session_rec, dict):
+        return None
+    rec = cast(Dict[str, Any], session_rec)
+    if str(rec.get("status") or "").strip() != "running":
+        return None
+    tid = str(rec.get("task_id") or "").strip()
+    if not tid or tid not in set(running_task_ids or []):
+        return None
+    return tid
+
+
+def subagent_session_busy_refusal(
+    *, session_id: str, agent_type: Any, task_id: str, spawner_conversation_id: str
+) -> Dict[str, Any]:
+    """同一 CLI 会话上一轮还没跑完就又来 continue → 拒绝，不再并发开第二个进程。
+
+    并发续接从来不是模型想要的：codex 会直接撞「thread already has an active writer」，
+    claude 则两个进程同写一份 session 文件——重复干活、互相踩。典型来路是模型把「执行端
+    离线」「等结果」误读成失败又派一次（2026-09-14 事故）。拒绝里给足下一步：等 subagent_done、
+    先 subagent_get_session 看进度、或确认它真的死了再 force=true 顶替。
+    """
+    return {
+        "success": False,
+        "error_code": "subagent_session_busy",
+        "error": (
+            f"会话 {session_id} 上一轮（task_id={task_id}）仍在执行端运行中，本次 continue 未派发——"
+            "同一会话不能并发跑两个进程（codex 会报 active writer 冲突、claude 会重复干活）。"
+            "请等它的完成通知（subagent_done），或先 subagent_get_session 看进度；"
+            "只有确认它确实卡死/已不在跑（例如 subagent_get_session 返回 running=false）"
+            "时，才带 force=true 重新 continue 顶替它。"
+        ),
+        "agent_type": agent_type,
+        "session_id": session_id,
+        "running_task_id": task_id,
+        "spawner_conversation_id": spawner_conversation_id,
+        "hint": "等 subagent_done / 先 subagent_get_session 看进度；确认已停才 force=true。",
+    }
+
+
 def is_failed_result(result: Any) -> bool:
     """执行端返回是否算失败 —— 判据是「明说了 success=False 且给了原因」。
 
@@ -122,5 +171,7 @@ __all__ = [
     "invoke_skill_success_payload",
     "missing_slug_refusal",
     "subagent_untranslatable_refusal",
+    "subagent_session_live_task",
+    "subagent_session_busy_refusal",
     "is_failed_result",
 ]
