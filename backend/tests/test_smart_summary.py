@@ -17,6 +17,7 @@ from agent.crypto_system.crypto_context import (  # noqa: E402
     set_active_kagent,
     set_active_kconv,
 )
+import pytest  # noqa: E402
 
 
 class FakeRedis:
@@ -39,6 +40,11 @@ KAGENT = bytes(reversed(range(32)))
 UID = "summary-user"
 CID = "summary-conv"
 KEY = conversation_meta_key(UID, CID)
+
+
+@pytest.fixture(autouse=True)
+def disable_summary_file_log(monkeypatch):
+    monkeypatch.setenv("FLOPS_SMART_SUMMARY_LOG", "0")
 
 
 def _encrypted_impression(text):
@@ -112,7 +118,7 @@ def test_summary_failure_preserves_stale_summary_without_notification(monkeypatc
             "summary_latest": "stale latest",
         }),
     })
-    monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: (None, "LLM 失败"))
+    monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: (None, "LLM 失败", None, None))
     sent = []
 
     async def notify(key, card):
@@ -158,7 +164,7 @@ def test_summary_storage_uses_preview_style_kconv_encryption(monkeypatch):
     monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: ({
         "summary_overall": "实现智能概括",
         "summary_latest": "已写入测试",
-    }, ""))
+    }, "", {"prompt_tokens": 3, "completion_tokens": 4}, 12.5))
     token = set_active_kconv(KCONV)
     try:
         assert asyncio.run(S.refresh_conversation_summary_after_turn(
@@ -175,3 +181,50 @@ def test_summary_storage_uses_preview_style_kconv_encryption(monkeypatch):
     assert json.loads(aes_gcm_decrypt(
         base64.b64decode(saved["summary_latest_ciphertext"]), KCONV
     ).decode("utf-8")) == "已写入测试"
+
+
+@pytest.mark.parametrize(("result", "reason", "status"), [
+    ({"summary_overall": "修复日志", "summary_latest": "已写入概括"}, "", "success"),
+    (None, "LLM 失败", "failed"),
+])
+def test_summary_file_log_records_success_and_failure(monkeypatch, tmp_path, result, reason, status):
+    monkeypatch.setenv("FLOPS_SMART_SUMMARY_LOG", "1")
+    monkeypatch.setattr(S, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(S, "_suggest_conversation_summary_with_reason", lambda *_args: (
+        result, reason, {"prompt_tokens": 3}, 12.5,
+    ))
+    redis = FakeRedis({KEY: json.dumps({"preview": "fallback"})})
+    asyncio.run(S.refresh_conversation_summary_after_turn(
+        redis, KEY, [{"role": "user", "content": "do work"}], "model", "req", user_id=UID,
+        conversation_id=CID, run_id="run-1",
+    ))
+    line = S.smart_summary_log_file_path(UID, CID).read_text().strip()
+    assert f"status={status}" in line and "request_id=req" in line
+    assert f"conversation_id={CID}" in line and "run_id=run-1" in line
+    assert " model=" in line and "input_has_impression=False" in line
+    assert "input_impression_chars=0" in line and "llm_ms=12.5" in line
+    assert "usage={'prompt_tokens': 3}" in line
+    assert "input_turns=[{'user_chars': 7, 'agent_chars': 0}]" in line
+    assert (
+        f"overall_chars={len((result or {}).get('summary_overall', ''))} "
+        f"latest_chars={len((result or {}).get('summary_latest', ''))}"
+    ) in line
+    assert f"[smart_summary overall]\n{(result or {}).get('summary_overall', '')}".rstrip() in line
+    assert "[smart_summary latest]" in line
+    if (result or {}).get("summary_latest"):
+        assert f"[smart_summary latest]\n{result['summary_latest']}" in line
+
+
+def test_summary_file_log_records_inflight_skip(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLOPS_SMART_SUMMARY_LOG", "1")
+    monkeypatch.setattr(S, "LOGS_DIR", tmp_path)
+    redis = FakeRedis({KEY: json.dumps({"preview": "fallback"})})
+    S._summary_inflight_conv_keys.add(KEY)
+    try:
+        assert not asyncio.run(S.refresh_conversation_summary_after_turn(
+            redis, KEY, [], "model", "req", user_id=UID, conversation_id=CID,
+        ))
+    finally:
+        S._summary_inflight_conv_keys.discard(KEY)
+    line = S.smart_summary_log_file_path(UID, CID).read_text().strip()
+    assert "status=skipped" in line and "reason='in_flight'" in line

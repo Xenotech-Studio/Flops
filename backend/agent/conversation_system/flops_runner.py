@@ -1594,6 +1594,9 @@ class FlopsRunner(Runner):
                     self.model_for_user or "",
                     self.request_id,
                     _notify,
+                    user_id=self.user_id,
+                    conversation_id=self.conversation_id,
+                    run_id=self.chat_run_id,
                 )
             except Exception as _summary_error:
                 logger.warning(
