@@ -2,8 +2,10 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import sys
+from types import SimpleNamespace
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
@@ -157,6 +159,69 @@ def test_summary_rejects_partial_or_oversized_model_response():
         "summary_latest": "进" * 40,
     }))
     assert parsed == {"summary_overall": "任" * 30, "summary_latest": "进" * 30}
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    ("前导说明：{\"summary_overall\":\"整理需求\",\"summary_latest\":\"已开始修复\"}", {
+        "summary_overall": "整理需求", "summary_latest": "已开始修复",
+    }),
+    ("前导说明：{\"summary_overall\":\"任务含\\\"引号\",\"summary_latest\":\"已开始修复\"}", {
+        "summary_overall": '任务含"引号', "summary_latest": "已开始修复",
+    }),
+    ("{\"summary_overall\":\"整理需求\",\"summary_latest\":\"已开始修复\"} 尾注", {
+        "summary_overall": "整理需求", "summary_latest": "已开始修复",
+    }),
+    ("```json\n{\"summary_overall\":\"整理需求\",\"summary_latest\":\"已开始修复\"}\n```", {
+        "summary_overall": "整理需求", "summary_latest": "已开始修复",
+    }),
+    ("说明 {\"summary_overall\":\"执行\\\"修复\\\"\",\"summary_latest\":\"已开始修复\"}", {
+        "summary_overall": "执行\"修复\"", "summary_latest": "已开始修复",
+    }),
+    ("“summary_overall”： “整理需求\n持续处理”\n“summary_latest”： “已开始修复”", {
+        "summary_overall": "整理需求 持续处理", "summary_latest": "已开始修复",
+    }),
+    ('summary_overall: "整理需求"\nsummary_latest: \'已开始修复\'', {
+        "summary_overall": "整理需求", "summary_latest": "已开始修复",
+    }),
+    ("这是没有 JSON 的普通文本", None),
+])
+def test_summary_parser_accepts_wrapped_and_fallback_formats(content, expected):
+    assert S._parse_summary_response(content, "parse-test") == expected
+
+
+def test_summary_parser_logs_rejected_original_output(caplog):
+    raw = "```json\nnot a summary\n```"
+    with caplog.at_level(logging.WARNING, logger=S.__name__):
+        assert S._parse_summary_response(raw, "rejected-test") is None
+    assert "rejected-test" in caplog.messages[-1]
+    assert raw in caplog.messages[-1]
+
+
+def test_summary_retries_without_response_format_when_unsupported(monkeypatch):
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        if "response_format" in kwargs:
+            raise RuntimeError("unsupported response_format")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content='{"summary_overall":"修复概括", "summary_latest":"已降级重试"}',
+        ))])
+
+    monkeypatch.setattr(S, "get_auxiliary_model_id", lambda *_args: "aux-model")
+    monkeypatch.setattr(S, "get_litellm_model_and_kwargs", lambda _model: ("provider/model", {}))
+    monkeypatch.setattr(S, "temperature_kwargs", lambda *_args: {})
+    monkeypatch.setattr(S.litellm, "completion", completion)
+    monkeypatch.setattr(S, "parse_usage_from_chunk_or_response", lambda _response: None)
+
+    result, reason, _usage, _ms = S._suggest_conversation_summary_with_reason(
+        {}, [{"role": "user", "content": "请修复智能概括"}], "main-model", "retry-test",
+    )
+    assert result == {"summary_overall": "修复概括", "summary_latest": "已降级重试"}
+    assert reason == ""
+    assert len(calls) == 2
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in calls[1]
 
 
 def test_summary_storage_uses_preview_style_kconv_encryption(monkeypatch):
