@@ -1,3 +1,5 @@
+import { createComposerRefLifecycle, isPendingRef, pendingRefCount } from '../flops-chat-ui/composerRefLifecycle.js';
+import ComposerRefPill from '../flops-chat-ui/ComposerRefPill.jsx';
 import {
   forwardRef,
   useCallback,
@@ -78,7 +80,7 @@ function walkParagraph(paraNode, out) {
       if (child.type === 'skill-pill') {
         out.push(`/${String(child.slug || '').trim()}\n`);
       } else if (child.type === 'ref-pill') {
-        out.push(String(child.mention || ''));
+        if (!isPendingRef(child)) out.push(String(child.mention || ''));
       }
     }
   }
@@ -128,7 +130,7 @@ function extractRefKeys(editor) {
   for (const [node] of Node.descendants(editor)) {
     if (Element.isElement(node) && node.type === 'ref-pill') {
       const k = String(node.refKey || '');
-      if (k && !seen.has(k)) {
+      if (!isPendingRef(node) && k && !seen.has(k)) {
         seen.add(k);
         out.push(k);
       }
@@ -186,8 +188,12 @@ function insertRefPillAtSelection(editor, refData) {
   const pillNode = {
     type: 'ref-pill',
     refKey,
+    requestId: refData.requestId || "",
+    refStatus: refData.refStatus || "ready",
+    refLoading: Boolean(refData.refLoading),
     mention,
     title: String(refData?.title || ''),
+    kind: String(refData?.kind || ''),
     isPointer: !(typeof refData?.content_md === 'string' && refData.content_md.length > 0),
     children: [{ text: '' }],
   };
@@ -403,29 +409,7 @@ const SkillPillElement = (props) => {
   );
 };
 
-const RefPillElement = (props) => {
-  const { attributes, children, element } = props;
-  const isPointer = Boolean(element.isPointer);
-  /*
-   * 显示文字优先走 element.title（caller 已经截短并带行号），其次回退到 mention 去掉 @ 前缀。
-   * 鼠标悬停 title 仍展示去 @ 后的可读 mention，方便看到全貌。
-   */
-  const label = String(element.title || element.mention || '').replace(/^@/, '') || '(引用)';
-  return (
-    <span {...attributes}>
-      <span
-        contentEditable={false}
-        className={`ref-chip ref-chip--inline${isPointer ? ' ref-chip--pointer' : ' ref-chip--excerpt'}`}
-        title={String(element.mention || label).replace(/^@/, '')}
-        style={{ userSelect: 'none' }}
-      >
-        <span className="ref-chip__icon" aria-hidden="true">📄</span>
-        <span className="ref-chip__title">{label}</span>
-      </span>
-      {children}
-    </span>
-  );
-};
+const RefPillElement = ComposerRefPill;
 
 function renderElement(props) {
   switch (props.element.type) {
@@ -485,15 +469,31 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   const [initialValue] = useState(() => EMPTY_VALUE);
 
   /** 同步上报 onChange 快照，避免每次 keystroke 都让 parent re-derive */
+  const changeRef = useRef(() => {});
+  const [refNotice, setRefNotice] = useState('');
+  const refLifecycle = useMemo(() => createComposerRefLifecycle(editor, {
+    insert: (ref) => insertRefPillAtSelection(editor, ref),
+    changed: () => changeRef.current(),
+    notify: setRefNotice,
+  }), [editor]);
+  useEffect(() => () => refLifecycle.cancelAll(), [refLifecycle]);
+  useEffect(() => {
+    if (!refNotice) return undefined;
+    const timer = setTimeout(() => setRefNotice(''), 4000);
+    return () => clearTimeout(timer);
+  }, [refNotice]);
+
   const reportChange = useCallback(() => {
+    refLifecycle.reconcile();
     if (typeof onChange !== 'function') return;
     const text = extractTextFromValue(editor.children);
     const skillSlug = extractSkillSlug(editor);
     const refKeys = extractRefKeys(editor);
     const empty = isEditorEmpty(editor);
     const isMultiline = measureIsMultiline(editableContainerRef.current);
-    onChange({ text, skillSlug, refKeys, isMultiline, isEmpty: empty });
-  }, [editor, onChange]);
+    onChange({ text, skillSlug, refKeys, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
+  }, [editor, onChange, refLifecycle]);
+  changeRef.current = reportChange;
 
   // 初始化时同步一次（empty + 0 行）
   useEffect(() => {
@@ -515,21 +515,17 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       getText: () => extractTextFromValue(editor.children),
       getSkillSlug: () => extractSkillSlug(editor),
       getRefKeys: () => extractRefKeys(editor),
+      hasPendingRefs: () => pendingRefCount(editor) > 0,
+      beginRefPill: refLifecycle.begin,
+      cancelPendingRefs: () => { refLifecycle.cancelAll(); reportChange(); },
       clear: () => {
+        refLifecycle.cancelAll();
         clearEditor(editor);
         // clear() 不会触发 Slate 的 onChange；我们手动同步快照
         reportChange();
       },
       insertRefPill: (refData) => {
-        try {
-          if (!editor.selection) {
-            ReactEditor.focus(editor);
-          }
-        } catch {
-          /* ignore */
-        }
-        insertRefPillAtSelection(editor, refData);
-        reportChange();
+        refLifecycle.begin(refData)?.resolve(refData);
       },
       removeRefByKey: (key) => {
         removeRefByKey(editor, key);
@@ -592,7 +588,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         reportChange();
       },
     }),
-    [editor, reportChange],
+    [editor, reportChange, refLifecycle],
   );
 
   const onSlateChange = useCallback(() => {
@@ -643,6 +639,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
 
   return (
     <Slate editor={editor} initialValue={initialValue} onChange={onSlateChange}>
+      {refNotice ? <div className="composer-ref-notice" role="status">{refNotice}</div> : null}
       <div ref={editableContainerRef} className="composer-field composer-field--slate">
         <Editable
           readOnly={disabled}

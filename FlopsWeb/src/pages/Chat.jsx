@@ -1,3 +1,4 @@
+import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import {
   formatContextComposerHoverDetail,
@@ -1071,33 +1072,88 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * mention_text 约定：caller 显式提供时优先；否则 fallback 为 `@{title}`。
    * 显示标签与 mention 解耦：pill 文字 = mention 去掉 @ 前缀，更紧凑（`xx (12-34)` 风格）。
    */
-  const insertRefIntoComposer = useCallback((ref) => {
-    if (!ref || typeof ref !== 'object') return;
-    const key = String(ref.key || '').trim();
-    const kind = String(ref.kind || '').trim();
-    const title = String(ref.title || '').trim();
-    if (!key || !kind || !title) return;
-    const explicitMention = typeof ref.mention_text === 'string' ? ref.mention_text.trim() : '';
-    const mention = explicitMention || `@${truncateMentionTitle(title)}`;
-    const cm = typeof ref.content_md === 'string' ? ref.content_md : '';
-    const fullRecord = {
-      key,
-      kind,
-      title,
-      content_md: cm,
-      char_count: typeof ref.char_count === 'number' ? ref.char_count : cm.length,
-      captured_at: typeof ref.captured_at === 'number' ? ref.captured_at : Math.floor(Date.now() / 1000),
-      source: ref.source && typeof ref.source === 'object' ? ref.source : {},
-      mention_text: mention,
-    };
-    refDataByKeyRef.current.set(key, fullRecord);
-    composerRef.current?.insertRefPill({
-      key,
-      mention_text: mention,
-      title: mention.replace(/^@/, ''),
-      content_md: cm,
-    });
-  }, []);
+  const { beginRef: beginComposerRef, insertRef: insertRefIntoComposer } = useComposerReferences({
+    composerRef, recordsRef: refDataByKeyRef, scope: conversationId, formatTitle: truncateMentionTitle,
+  });
+  /** Cocoder 代码区 Cmd+L：选中片段 → local_file_lines 引用（excerpt，直接嵌内容）插入 composer。 */
+  const insertCocoderSelectionRef = useCallback(
+    ({ text, lineStart, lineEnd, path, name, deviceId } = {}) => {
+      const p = String(path || "").trim();
+      const t = typeof text === "string" ? text : "";
+      if (!p || !t) return;
+      const dev = String(deviceId || "").trim();
+      const fname = String(name || p.split(/[\\/]/).pop() || "文件");
+      insertRefIntoComposer({
+        key: `local_file_lines:${dev}:${p}:${lineStart}-${lineEnd}`,
+        kind: "local_file_lines",
+        title: `${fname}:${lineStart}-${lineEnd}`,
+        mention_text: `@${fname}:${lineStart}-${lineEnd}`,
+        content_md: t, // 非空 → excerpt 模式，直接嵌片段
+        char_count: t.length,
+        source: { path: p, device_id: dev || undefined, line_start: lineStart, line_end: lineEnd },
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer],
+  );
+  /** Cocoder 文件树：目录节点「引用给 AI」→ local_dir 引用（pointer 模式，content_md 空；
+   *  后端投影成列目录/按需读提示，agent 自取）。mention 尾部加「/」明示是目录。 */
+  const insertCocoderDirRef = useCallback(
+    ({ path, name, deviceId } = {}) => {
+      const p = String(path || "").trim();
+      if (!p) return;
+      const dev = String(deviceId || "").trim();
+      const fname = String(name || p.split(/[\\/]/).pop() || "文件夹");
+      insertRefIntoComposer({
+        key: `local_dir:${dev}:${p}`,
+        kind: "local_dir",
+        title: fname,
+        mention_text: `@${fname}/`,
+        content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 列目录/取文件
+        char_count: 0,
+        source: { path: p, device_id: dev || undefined },
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer],
+  );
+  /** Cocoder 文件树：文件节点「引用给 AI」→ local_file_full 引用（同样 pointer 模式，content_md 空，
+   *  agent 按 hint 自取全文）。与 insertCocoderDirRef 唯一的差别是 kind 与 mention 后缀（目录带 /）——
+   *  形状对齐左区拖拽入口（insertLocalPathRefsFromEntries）里文件那一支，两个入口产出同一种 ref。
+   *  注意与 insertCocoderSelectionRef 的分工：那个是选中片段（local_file_lines，直接嵌正文）。 */
+  const insertCocoderFileRef = useCallback(
+    ({ path, name, deviceId } = {}) => {
+      const p = String(path || "").trim();
+      if (!p) return;
+      const dev = String(deviceId || "").trim();
+      const fname = String(name || p.split(/[\\/]/).pop() || "文件");
+      insertRefIntoComposer({
+        key: `local_file_full:${dev}:${p}`,
+        kind: "local_file_full",
+        title: fname,
+        mention_text: `@${fname}`,
+        content_md: "", // 空 → pointer 模式，不炸上下文；agent 按 hint 自取
+        char_count: 0,
+        source: { path: p, device_id: dev || undefined },
+      });
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer],
+  );
+  /** **已经拼好的 flops_ref 直插 composer**（不限 Cocoder：git 窗口右键「引用给 AI」、终端选区/
+   *  会话引用、cobrowser 标签页引用都走这条）。
+   *  与 insertCocoderSelectionRef / insertCocoderDirRef 的分工：那两个由本文件按参数拼 ref
+   *  （文件/目录两种固定形状）；其余 ref 形状多、正文可能要现取（diff / scrollback），拼装留在
+   *  各自的适配层（cocoderGitHostBridge / CocoderTerminal / CobrowserPane），这里只负责落进
+   *  composer 并回焦。 */
+  const insertReadyRef = useCallback(
+    (ref) => {
+      insertRefIntoComposer(ref);
+      requestAnimationFrame(() => composerRef.current?.focus?.());
+    },
+    [insertRefIntoComposer],
+  );
+
 
   /**
    * 待发送附件：图片走 image_url；非图片上传 COS 后以 flops_attachment 传 URL（与 Desktop 一致）。
@@ -3114,56 +3170,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const pid = String(projectId || '').trim();
       if (!tid || !pid) return;
       const name = String(title || '').trim() || '任务';
-      const insert = (payload) => {
-        const bridge = editComposerBridgeRef.current;
-        if (bridge) {
-          bridge.insertRef(payload);
-          requestAnimationFrame(() => bridge.focus());
-          return;
-        }
-        insertRefIntoComposer(payload);
-        requestAnimationFrame(() => composerRef.current?.focus());
+      const subtree = mode === 'subtree';
+      const preview = {
+        key: `${subtree ? 'flowtask_subtree' : 'flowtask_task'}:${pid}:${tid}`,
+        kind: subtree ? 'flowtask_subtree' : 'flowtask_task',
+        title: subtree ? `${name} +子树` : name,
+        mention_text: `@${truncateMentionTitle(name)}${subtree ? ' +子树' : ''}`,
+        content_md: '', source: { task_id: tid, project_id: pid },
       };
-      if (mode === 'subtree') {
-        let treeText = '';
-        let count = 0;
-        try {
-          const res = await fetch(
-            `${API_BASE}/flowtask/task_subtree?project_id=${encodeURIComponent(pid)}&task_id=${encodeURIComponent(tid)}`,
-            { headers: getAuthHeaders() },
-          );
-          if (res.ok) {
-            const data = await res.json();
-            treeText = typeof data?.tree === 'string' ? data.tree : '';
-            count = typeof data?.task_count === 'number' ? data.task_count : 0;
-          } else {
-            console.warn('[coplanner] task_subtree fetch failed', res.status);
-          }
-        } catch (e) {
-          console.warn('[coplanner] task_subtree fetch error', e);
-        }
-        insert({
-          key: `flowtask_subtree:${pid}:${tid}`,
-          kind: 'flowtask_subtree',
-          title: `${name} +子树`,
-          mention_text: `@${truncateMentionTitle(name)} +子树`,
-          content_md: treeText,
-          char_count: treeText.length,
-          source: { task_id: tid, project_id: pid, task_count: count },
-        });
-      } else {
-        insert({
-          key: `flowtask_task:${pid}:${tid}`,
-          kind: 'flowtask_task',
-          title: name,
-          mention_text: `@${truncateMentionTitle(name)}`,
-          content_md: '',
-          char_count: 0,
-          source: { task_id: tid, project_id: pid },
-        });
-      }
+      const editBridge = editComposerBridgeRef.current;
+      const begin = editBridge?.beginRef || beginComposerRef;
+      const ticket = begin(preview);
+      if (!ticket) return;
+      if (!subtree) { ticket.resolve(preview); return; }
+      try {
+        const res = await fetch(`${API_BASE}/flowtask/task_subtree?project_id=${encodeURIComponent(pid)}&task_id=${encodeURIComponent(tid)}`, { headers: getAuthHeaders() });
+        if (!res.ok) throw new Error('无法读取任务子树');
+        const data = await res.json();
+        if (typeof data?.tree !== 'string' || !data.tree.trim()) throw new Error('任务子树为空');
+        ticket.resolve({ ...preview, content_md: data.tree, char_count: data.tree.length,
+          source: { ...preview.source, task_count: data.task_count || 0 } });
+      } catch (error) { ticket.reject(error); }
     },
-    [insertRefIntoComposer, getAuthHeaders],
+    [beginComposerRef, getAuthHeaders],
   );
 
   /** active 项目落在打开列表外（如关掉当前 active）时纠正到首个。 */
@@ -6028,6 +6057,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       : isOverride
         ? (hasOverrideContentArray ? extractQueueText(overrideContent) : opts.overrideText || '')
         : (composerRef.current?.getText() || '');
+    if (!isContinueAgent && !isOverride && composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = (isContinueAgent || isOverride) ? [] : (composerRef.current?.getRefKeys() || []);
     const textPart = editorText.trim();
     const filesSnapshot = (isContinueAgent || isOverride) ? [] : [...pendingAttachments];
@@ -7042,6 +7072,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * disabled 校验复用 sendMessage 内部的判定，这里只挡住「明显不该发」的状态以防误触。
    */
   const handleComposerSend = useCallback(() => {
+    if (composerRef.current?.hasPendingRefs?.()) return;
     // P2：agent 在跑时（loading 或 streaming 都算运行中）按 Enter —— 有字则入待发队列
     // （默认攒队），空则不动（停止走按钮）。仅在已有对话上排队。
     if ((streaming || loading) && conversationIdRef.current) {
@@ -7906,6 +7937,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       opts && typeof opts.overrideText === 'string' ? opts.overrideText.trim() : '';
     const isOverride = Boolean(overrideText);
     const editorText = isOverride ? overrideText : (composerRef.current?.getText() || '').trim();
+    if (!isOverride && composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = isOverride ? [] : composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
@@ -8600,6 +8632,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             {cocoderVisible && cowriterWideTreeActive ? (
               <div className="cowriter-external-tree-wrap" aria-label="外置代码目录">
                 <CocoderFileTree
+                  onInsertDirRef={insertCocoderDirRef}
+                  onInsertFileRef={insertCocoderFileRef}
                   roots={cocoderRoots}
                   session={cocoderSession}
                   sessionId={conversationId}
@@ -8728,7 +8762,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               </div>
             ) : null}
             {/* Cocoder 代码工作区（Web W2 只读浏览）：与 cowriter/coplanner 共用分栏外壳几何。
-                最小必需 props；终端/git/引用/reorder/safe-mode/reveal 走 CocoderPane 默认（W2 缺口，见 W3+）。 */}
+                引用回调与 Desktop 共用两阶段生命周期；同步选区与异步 Git 引用保序插入。 */}
             {cocoderVisible ? (
               <div
                 className={`cowriter-doc-pane-shell${
@@ -8743,6 +8777,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     空间不足时 hideModeSwitcher=false 回落内联抽屉模式并注入树开关按钮（否则文件树困在无开关的
                     关闭抽屉里永远打不开，W2 实测点确认无反应根因）。 */}
                 <CocoderPane
+                  onInsertSelectionRef={insertCocoderSelectionRef}
+                  onInsertDirRef={insertCocoderDirRef}
+                  onInsertFileRef={insertCocoderFileRef}
+                  onInsertRef={insertReadyRef}
+                  onBeginRef={beginComposerRef}
                   layoutMode={chatLayoutMode}
                   onSelectLayoutMode={switchLeftPaneMode}
                   onClosePane={closeCocoderMode}
@@ -9180,7 +9219,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 : sendMessage
                           }
                           disabled={
-                            dictationActive
+                            composerSnapshot.pendingRefCount > 0 || (dictationActive
                               ? dictationState === 'finalizing'
                               : composerMicMode
                                 ? conversationFetchLoading
@@ -9191,7 +9230,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                     pendingAttachments.some((a) => a.status === 'error') ||
                                     /* 编辑器空 + 没有可发的附件 = 禁用 */
                                     (composerSnapshot.isEmpty &&
-                                      !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl))
+                                      !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl)))
                           }
                           aria-label={
                             dictationActive
