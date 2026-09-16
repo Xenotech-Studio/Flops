@@ -180,26 +180,72 @@ def _summary_input_metrics(conversation_meta: Dict[str, Any], messages: List[Dic
     }
 
 
-def _parse_summary_response(content: Any) -> Optional[Dict[str, str]]:
+def _summary_from_mapping(value: Any) -> Optional[Dict[str, str]]:
+    if not isinstance(value, dict):
+        return None
+    parsed = cast(Dict[str, Any], value)
+    overall = _clip(str(parsed.get("summary_overall") or ""), _SUMMARY_FIELD_LIMIT)
+    latest = _clip(str(parsed.get("summary_latest") or ""), _SUMMARY_FIELD_LIMIT)
+    return {"summary_overall": overall, "summary_latest": latest} if overall and latest else None
+
+def _first_balanced_json_object(raw: str) -> Optional[str]:
+    start = raw.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    quote = ""
+    escaped = False
+    for index, char in enumerate(raw[start:], start):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return raw[start : index + 1]
+    return None
+_SUMMARY_FIELD_RE = re.compile(
+    r'''(?s)["'“”‘’]?\s*(summary_overall|summary_latest)\s*["'“”‘’]?\s*[:：]\s*(?:"(?P<double>(?:\\.|[^"\\])*)"|'(?P<single>(?:\\.|[^'\\])*)'|[“‘](?P<chinese>.*?)[”’]|(?P<bare>[^,}\n]+))'''
+)
+
+def _parse_summary_response(content: Any, request_id: str = "") -> Optional[Dict[str, str]]:
     raw = str(content or "").strip()
+    rejected_raw = raw
     if not raw:
+        logger.warning("[%s] smart summary response rejected: %.300s", request_id, rejected_raw)
         return None
     if raw.startswith("```"):
         raw = raw.strip("`").removeprefix("json").strip()
     try:
-        parsed = json.loads(raw)
+        result = _summary_from_mapping(json.loads(raw))
     except (TypeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    parsed_summary = cast(Dict[str, Any], parsed)
-    overall = _clip(str(parsed_summary.get("summary_overall") or ""), _SUMMARY_FIELD_LIMIT)
-    latest = _clip(str(parsed_summary.get("summary_latest") or ""), _SUMMARY_FIELD_LIMIT)
-    # 半成品不足以交代任务和进展，不能覆盖上一次完整概括。
-    if not overall or not latest:
-        return None
-    return {"summary_overall": overall, "summary_latest": latest}
-
+        result = None
+    if result:
+        return result
+    if object_text := _first_balanced_json_object(raw):
+        try:
+            result = _summary_from_mapping(json.loads(object_text))
+        except (TypeError, ValueError):
+            result = None
+        if result:
+            return result
+    fields = {
+        match.group(1): next(value for value in match.group("double", "single", "chinese", "bare") if value is not None)
+        for match in _SUMMARY_FIELD_RE.finditer(raw)
+    }
+    result = _summary_from_mapping(fields)
+    if result:
+        return result
+    logger.warning("[%s] smart summary response rejected: %.300s", request_id, rejected_raw)
+    return None
 
 def suggest_conversation_summary_sync(
     conversation_meta: Dict[str, Any],
@@ -228,29 +274,32 @@ def _suggest_conversation_summary_with_reason(
     try:
         auxiliary_model = get_auxiliary_model_id(main_model_id, "title")
         litellm_model, kwargs = get_litellm_model_and_kwargs(auxiliary_model)
-        response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-            model=litellm_model,
-            messages=[
-                {"role": "system", "content": (
-                    "你是对话列表摘要助手。根据给出的对话级印象和最近三轮信息，输出极简中文 JSON，"
-                    "严格只有 summary_overall 和 summary_latest 两个字符串字段。"
-                    "summary_overall 写持续的整体任务（不超过 30 字）；summary_latest 写刚完成/正在进行的最新进展"
-                    "（不超过 30 字）；两项合计不超过 60 字。不要重复、不要寒暄、不要 Markdown、不要编造。"
-                )},
-                {"role": "user", "content": source},
-            ],
-            max_tokens=160,
-            timeout=_LLM_TIMEOUT_SECONDS,
-            **temperature_kwargs(litellm_model, 0),
-            **kwargs,
-        )
+        completion_args: Dict[str, Any] = {
+            "model": litellm_model,
+            "messages": [{"role": "system", "content": (
+                "你是对话列表摘要助手。根据给出的对话级印象和最近三轮信息，输出极简中文 JSON，"
+                "严格只有 summary_overall 和 summary_latest 两个字符串字段。"
+                "summary_overall 写持续的整体任务（不超过 30 字）；summary_latest 写刚完成/正在进行的最新进展"
+                "（不超过 30 字）；两项合计不超过 60 字。不要重复、不要寒暄、不要 Markdown、不要编造。"
+            )}, {"role": "user", "content": source}],
+            "max_tokens": 160, "timeout": _LLM_TIMEOUT_SECONDS,
+            **temperature_kwargs(litellm_model, 0), **kwargs,
+        }
+        try:
+            response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                **completion_args, response_format={"type": "json_object"},
+            )
+        except Exception:
+            response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                **completion_args,
+            )
         llm_ms = round((time.perf_counter() - llm_started) * 1000, 1)
         usage = parse_usage_from_chunk_or_response(response)
         choices = getattr(response, "choices", None)
         if not choices:
             return None, "LLM 失败", usage, llm_ms
         message = getattr(choices[0], "message", None)
-        result = _parse_summary_response(getattr(message, "content", None))
+        result = _parse_summary_response(getattr(message, "content", None), request_id)
         return result, "" if result else "输出为空被过滤", usage, llm_ms
     except Exception as exc:
         logger.warning("[%s] smart conversation summary failed: %s", request_id, exc, exc_info=False)
