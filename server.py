@@ -9835,7 +9835,11 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception:
                     pass
-                dedup_key = f"task_finished_dedup:{bg_tid}"
+                # dedup 按 (task_id, phase) 复合：常规任务无 phase → key 不变；两阶段事件
+                # （browser_download 的 started/done 现用**同一** task_id 让前端 ⏳ 圆点按 id 配对）
+                # 靠 phase 区分，两条都能处理，不会把 done 当成 started 的重连重发丢弃。
+                _evt_phase = str(data.get("phase") or "").strip()
+                dedup_key = f"task_finished_dedup:{bg_tid}" + (f":{_evt_phase}" if _evt_phase else "")
                 try:
                     if not redis_client_user.set(dedup_key, "1", nx=True, ex=604800):
                         # 已处理过（重连重发）——运行集/索引已在上面幂等移除、ack 已回；
