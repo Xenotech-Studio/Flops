@@ -9,6 +9,7 @@ from agent.llm_system.reasoning_wire import (
     wire_assistant_messages_for_model,
 )
 from agent.llm_system.wire_prep import build_llm_messages_with_read_pages_display_stripped
+from agent.usage_system.metering import build_llm_call_meta
 from flops_agent.engine.compaction import ProjectionConfig
 
 
@@ -144,3 +145,12 @@ def test_provider_delta_is_only_written_when_usage_exists() -> None:
         "provider_usage_present": 1,
         "provider_minus_estimate": 35,
     }
+
+
+def test_emergency_trim_count_is_persisted_as_a_number_only() -> None:
+    meta = build_llm_call_meta(
+        model="test/model",
+        usage={"prompt_tokens": 10, "completion_tokens": 1},
+        request_params={"context_emergency_trimmed_fields": 3},
+    )
+    assert meta["context_emergency_trimmed_fields"] == 3
