@@ -2551,6 +2551,39 @@ body:has(.resizer:active) {
   padding: 0.25rem 0.6rem;
 }
 
+/* 「查看源码」：工具条上的小按钮（图标 + 文字）与它右侧的一句结果提示；只在 Flops 内建浏览器里出现 */
+.admin-vision-test-source-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.admin-vision-test-source-msg {
+  font-size: 0.8rem;
+  color: var(--color-text-subtle, #999);
+}
+/* 每行 model_id 旁的更小图标：跳到该模型在 AVAILABLE_LITELLM_MODEL_MAP 里那一行 */
+.admin-vision-test-source-row-btn {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 0 0 0.35rem;
+  padding: 0.05rem 0.2rem;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-subtle, #999);
+  cursor: pointer;
+  line-height: 1;
+}
+.admin-vision-test-source-row-btn:hover:not(:disabled) {
+  color: var(--color-text, #333);
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.admin-vision-test-source-row-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* 表格内按钮：压低行高，避免 UA 默认 button 行高把整行撑高 */
 .admin-vision-test-data-table .admin-vision-test-run-btn {
   margin: 0;

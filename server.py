@@ -144,6 +144,20 @@ try:
 except Exception:
     _CONFIG_CLAWHUB_TOKEN = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
+# 本机（跑后端这台）的 Flops 执行端 device_id，只从 config.py 读、没有就空（见 config_sample.py 注释）。
+# 管理后台「能力测试」页的「查看源码」按钮据此让客户端在正确的执行端上打开模型配置文件。
+def _read_server_executor_device_id() -> str:
+    try:
+        import config as _cfg  # type: ignore
+
+        raw: object = getattr(_cfg, "SERVER_EXECUTOR_DEVICE_ID", "")
+    except Exception:
+        return ""
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+_CONFIG_SERVER_EXECUTOR_DEVICE_ID = _read_server_executor_device_id()
+
 import agent.skill_system.clawhub.client
 import agent.skill_system.registry
 import agent.skill_system.user_global
@@ -15203,6 +15217,7 @@ register_admin_routes(
     app,
     _current_user_id_impl=get_current_user_id,
     ADMIN_USER_IDS=ADMIN_USER_IDS,
+    SERVER_EXECUTOR_DEVICE_ID=_CONFIG_SERVER_EXECUTOR_DEVICE_ID,
     FLOPS_ADMIN_VISION_TEST_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_IMAGE_URL,
     FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL,
     FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT=FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
