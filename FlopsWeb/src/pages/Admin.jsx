@@ -10,6 +10,7 @@ import {
   ChevronDown,
   Ban,
   RotateCcw,
+  FileCode2,
 } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
@@ -1291,6 +1292,8 @@ function Admin() {
   const [visionSaveLlmLogs, setVisionSaveLlmLogs] = useState(true);
   /** 视觉测试：能力图标右键菜单 —— { open, x, y, modelId, testKind, label }。同时只显示一个。 */
   const [visionCapMenu, setVisionCapMenu] = useState({ open: false });
+  /** 「查看源码」：{ busy, msg }。只在 Flops 内建浏览器里有意义（window.flops.showDocument 存在时才渲染按钮）。 */
+  const [visionSourceJump, setVisionSourceJump] = useState({ busy: false, msg: '' });
   /** ClawHub 热榜 Redis 缓存（管理端） */
   const [clawhubHotCache, setClawhubHotCache] = useState({
     loading: false,
@@ -2790,6 +2793,59 @@ function Admin() {
     },
     [getAuthHeaders, searchParams, setSearchParams, startTabLoading, endTabLoading],
   );
+
+  /** 只在 Flops 内建浏览器里存在（顶层 frame）；普通浏览器 / iframe 里为 false → 不渲染「查看源码」。
+   *  协议见 FlopsDesktop/docs/cobrowser-web-api.md（window.flops.showDocument，形状同 LSP window/showDocument）。 */
+  const flopsShowDocumentAvailable =
+    typeof window !== 'undefined' && typeof window.flops?.showDocument === 'function';
+  /** catalog 的 source 块：{ file, line, model_lines, device_id, device_name, device_visible, device_online }。
+   *  device_id 只来自服务器 config.py 的 SERVER_EXECUTOR_DEVICE_ID；没配就是空串 → 调用时不传 deviceId。 */
+  const visionSource = visionCatalog?.source || null;
+  /** 配了 device_id 但它不在当前管理员名下（或离线）：客户端会静默忽略这个 deviceId、退回按标签页所在设备解析，
+   *  那会打开错误机器上的目录选择框 —— 所以直接禁用并说明原因。没配 device_id 时不涉及这项判断。 */
+  const visionSourceDeviceBlocked =
+    !!visionSource?.device_id && (!visionSource.device_visible || !visionSource.device_online);
+  const visionSourceDisabledReason = !visionSource?.file
+    ? '服务端未返回源码位置'
+    : visionSource.device_id && !visionSource.device_visible
+      ? `服务器执行端 ${visionSource.device_id} 不在你的设备列表里（需用你的账号登录该执行端）`
+      : visionSource.device_id && !visionSource.device_online
+        ? `服务器执行端 ${visionSource.device_name || visionSource.device_id} 当前离线`
+        : '';
+  /** 在 Flops 的 Cocoder 里打开模型配置源码（服务器仓库里的 model_config.py），line 为 1 基行号（可空）。 */
+  const openVisionSource = useCallback(
+    async (line) => {
+      if (!flopsShowDocumentAvailable || !visionSource?.file || visionSourceDeviceBlocked) return;
+      setVisionSourceJump({ busy: true, msg: '请在 Flops 里确认…' });
+      try {
+        const params = { path: visionSource.file };
+        if (visionSource.device_id) params.deviceId = visionSource.device_id;
+        const ln = Number(line);
+        if (Number.isFinite(ln) && ln >= 1) {
+          // 协议是零基行号（同 LSP）；后端给的是 1 基
+          params.selection = { start: { line: ln - 1, character: 0 }, end: { line: ln - 1, character: 0 } };
+        }
+        const res = await window.flops.showDocument(params);
+        let msg;
+        if (res?.success) msg = '已在 Cocoder 中打开';
+        else if (res?.reason === 'declined') msg = '未打开（未确认）';
+        else if (res?.reason === 'busy') msg = '上一个请求还在等待确认';
+        else if (res?.reason === 'timeout') msg = '等待确认超时';
+        else if (res?.reason === 'not-found') msg = '服务器上不存在该文件';
+        else msg = `无法打开：${res?.reason || 'unknown'}`;
+        setVisionSourceJump({ busy: false, msg });
+      } catch {
+        setVisionSourceJump({ busy: false, msg: '无法打开' });
+      }
+    },
+    [flopsShowDocumentAvailable, visionSource, visionSourceDeviceBlocked],
+  );
+  // 结果提示几秒后自动消失，别一直挂在工具条上
+  useEffect(() => {
+    if (!visionSourceJump.msg || visionSourceJump.busy) return undefined;
+    const t = setTimeout(() => setVisionSourceJump({ busy: false, msg: '' }), 4000);
+    return () => clearTimeout(t);
+  }, [visionSourceJump]);
 
   const loadVisionCatalog = useCallback(async () => {
     setVisionCatalogLoading(true);
@@ -4612,6 +4668,27 @@ function Admin() {
                   >
                     {visionCatalogLoading ? '刷新中…' : '刷新模型列表'}
                   </button>
+                  {/* 只在 Flops 内建浏览器里出现：在 Cocoder 里打开服务器仓库的模型配置文件（AVAILABLE_LITELLM_MODEL_MAP）。 */}
+                  {flopsShowDocumentAvailable && visionSource?.file ? (
+                    <>
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--secondary admin-vision-test-source-btn"
+                        onClick={() => openVisionSource(visionSource.line)}
+                        disabled={visionSourceJump.busy || visionSourceDeviceBlocked}
+                        title={
+                          visionSourceDisabledReason ||
+                          `在 Flops 的 Cocoder 中打开${visionSource.device_name ? ` ${visionSource.device_name} 上的` : ''} model_config.py（AVAILABLE_LITELLM_MODEL_MAP）`
+                        }
+                      >
+                        <FileCode2 size={14} aria-hidden />
+                        <span>{visionSourceJump.busy ? '等待确认…' : '查看源码'}</span>
+                      </button>
+                      {visionSourceJump.msg ? (
+                        <span className="admin-vision-test-source-msg">{visionSourceJump.msg}</span>
+                      ) : null}
+                    </>
+                  ) : null}
                   <label className="admin-vision-test-toggle">
                     <input
                       type="checkbox"
@@ -4769,6 +4846,21 @@ function Admin() {
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-mono">
                                   {mid}
+                                  {flopsShowDocumentAvailable && visionSource?.model_lines?.[mid] ? (
+                                    <button
+                                      type="button"
+                                      className="admin-vision-test-source-row-btn"
+                                      onClick={() => openVisionSource(visionSource.model_lines[mid])}
+                                      disabled={visionSourceJump.busy || visionSourceDeviceBlocked}
+                                      title={
+                                        visionSourceDisabledReason ||
+                                        `在 Cocoder 中打开 model_config.py 第 ${visionSource.model_lines[mid]} 行（该模型的配置行）`
+                                      }
+                                      aria-label="查看该模型的源码行"
+                                    >
+                                      <FileCode2 size={12} aria-hidden />
+                                    </button>
+                                  ) : null}
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
                                   <ModelCapabilityIcons
