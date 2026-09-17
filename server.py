@@ -9800,6 +9800,13 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception as _e:
                     logger.warning(f"notify task_status(running) failed task={bg_tid}: {_e}")
+                # 可靠投递 ack：让执行端 outbox 删掉 {task_id}|started 条目、停止重放（SADD 已幂等）。
+                try:
+                    await websocket.send_json(
+                        {"type": "task_event_ack", "task_id": bg_tid, "event": "started"}
+                    )
+                except Exception:
+                    pass
                 continue
             if data.get("type") == "task_finished":
                 # 执行端后台任务完成的异步推送：脱离当前 run_tool，不经投递中枢（link）。
@@ -9810,10 +9817,29 @@ async def ws_executor(websocket: WebSocket):
                     if bg_tid:
                         logger.warning(f"task_finished missing routing fields, dropped: task_id={bg_tid}")
                     continue
+                # —— 幂等副作用（每次都做，含重连重发）：从会话运行集 + 设备索引移除 + 回 ack ——
+                # 关键：SREM 与 ack 必须在 dedup 闸**之前**无条件执行。否则首投若 SREM 没落地（进程被
+                # --reload 打断 / SREM 抛错 / conversation_id 不一致打错 key），之后的重投都在 dedup 处
+                # continue 永远清不掉 running 集 → 任务卡成僵尸（99e3bffc 根因）。ack 同理每次都回，让
+                # 执行端 outbox 删掉 {task_id}|finished、停止重放；否则可靠投递会无限重发。
+                try:
+                    remove_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                    remove_running_bg_task_device_index(
+                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                    )
+                except Exception as _e:
+                    logger.warning(f"remove_running_bg_task(idempotent) failed task={bg_tid}: {_e}")
+                try:
+                    await websocket.send_json(
+                        {"type": "task_event_ack", "task_id": bg_tid, "event": "finished"}
+                    )
+                except Exception:
+                    pass
                 dedup_key = f"task_finished_dedup:{bg_tid}"
                 try:
                     if not redis_client_user.set(dedup_key, "1", nx=True, ex=604800):
-                        # 已处理过——重连重发的情况，直接丢
+                        # 已处理过（重连重发）——运行集/索引已在上面幂等移除、ack 已回；
+                        # 写完成消息 / 唤醒这类不可重复副作用不再走一遍。
                         continue
                 except Exception as _e:
                     logger.warning(f"task_finished dedup setnx failed task={bg_tid}: {_e}")
