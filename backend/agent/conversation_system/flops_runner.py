@@ -134,9 +134,11 @@ from agent.conversation_system.compress import (
     build_context_projection_l1_for_api,
     build_llm_messages_with_context_projection,
     combined_projection_decision_tokens,
+    emergency_trim_wire_messages,
     estimate_tokens,
     repair_stale_context_summary,
     schedule_async_compaction_if_idle,
+    verbatim_hard_max_tokens,
 )
 from agent.conversation_system.context_token_telemetry import (
     build_final_wire_token_estimate,
@@ -612,6 +614,9 @@ class FlopsRunner(Runner):
         self.request_body: Dict[str, Any] = {}
         self.flops_auth = ""
         self.primary_cc = 0
+        # hard-drain 无法把 canonical projection 压进窗口时置位；最终 wire 必须走
+        # emergency trim + 再计量，不能沿用旧版“warning 后照发”的 fail-open 行为。
+        self._context_hard_drain_failed = False
         self._step_system_token_layers: Dict[str, int] = {
             "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
         }
@@ -1776,7 +1781,7 @@ class FlopsRunner(Runner):
         if not conversation:
             return
         try:
-            await await_context_compaction_if_past_hard_limit(
+            drained = await await_context_compaction_if_past_hard_limit(
                 user_id=self.user_id,
                 conversation_id=self.conversation_id,
                 redis_client=redis_clients.redis_client_user,
@@ -1788,8 +1793,24 @@ class FlopsRunner(Runner):
                 primary_system_l1_tokens=self.primary_tok,
                 tools_schema_l1_tokens=self.tools_tok,
             )
-        except Exception:
-            pass
+            if not drained:
+                self._context_hard_drain_failed = True
+                logger.error(
+                    "[%s] context_compress hard gate could not reach its budget; "
+                    "final wire will require emergency trimming",
+                    self.request_id,
+                )
+        except Exception as exc:
+            # This method is called only after the pre-check found an oversized
+            # projection. Swallowing its failure used to turn a failed hard gate into
+            # an oversized provider request; preserve availability via the bounded wire
+            # fallback, never by sending the original payload.
+            self._context_hard_drain_failed = True
+            logger.exception(
+                "[%s] context_compress hard gate failed (%s); final wire will require emergency trimming",
+                self.request_id,
+                type(exc).__name__,
+            )
 
     async def _schedule_compaction_pre_loop(self, conversation: Dict[str, Any], main_model_for_compress: str) -> None:
         """进循环前：空闲时调度一次异步压缩。"""
@@ -2291,10 +2312,11 @@ class FlopsRunner(Runner):
         # 救回步的唯一目的是把正文说出来，也确实不需要工具）。
         _tools_for_request: List[Any] = [] if _rescue_drop_tools else available_tools
 
-        # 最终 wire shadow budget：只做 O(chars) 的本地估算并保存纯数字 ledger，
-        # 不改变这次请求、压缩计划或任何历史。canonical 预测与 final wire 并列，
-        # 供后续按供应商 prompt_tokens 校准两者的 gap。
+        # 最终 wire budget：正常情况下保存 shadow ledger；若 canonical hard-drain
+        # 已失败，或最终 wire 已接近模型硬线，则对 wire 做一次有界紧急裁剪并重计。
+        # 这是发送前的最后一道防线：原历史、摘要计划都不被改写。
         self._last_context_token_estimate = None
+        _emergency_trimmed_fields = 0
         try:
             _tools_json = json.dumps(_tools_for_request, ensure_ascii=False, separators=(",", ":"))
             _tools_cc_final = len(_tools_json)
@@ -2307,14 +2329,50 @@ class FlopsRunner(Runner):
                 tools_schema_l1_tokens=_tools_tok_final,
                 format_metadata=format_message_metadata,
             )
-            self._last_context_token_estimate = build_final_wire_token_estimate(
-                call_messages,
-                _tools_for_request,
-                system_layers=self._step_system_token_layers,
-                canonical_projection_estimate=_canonical_projection_estimate,
+            def _measure_final_wire() -> Dict[str, Any]:
+                return build_final_wire_token_estimate(
+                    call_messages,
+                    _tools_for_request,
+                    system_layers=self._step_system_token_layers,
+                    canonical_projection_estimate=_canonical_projection_estimate,
+                )
+
+            _final_estimate = _measure_final_wire()
+            _wire_hard = verbatim_hard_max_tokens(self.main_model_for_compress or model_for_user)
+            # 线上实测本地估算存在约 11% 的低估尾部；把最终 wire 闸提前到 hard 的
+            # 89.5%（1M 模型约 850K），为供应商 tokenizer / wire 协议留出确定余量。
+            _wire_safe = max(1, int(_wire_hard * 0.895))
+            _requires_emergency_trim = (
+                self._context_hard_drain_failed
+                or int(_final_estimate.get("estimate_total") or 0) > _wire_safe
             )
+            if _requires_emergency_trim:
+                call_messages, _emergency_trimmed_fields = emergency_trim_wire_messages(call_messages)
+                _final_estimate = _measure_final_wire()
+                _after = int(_final_estimate.get("estimate_total") or 0)
+                logger.warning(
+                    "[%s] emergency context wire trim fields=%s estimate=%s safe=%s hard=%s",
+                    request_id,
+                    _emergency_trimmed_fields,
+                    _after,
+                    _wire_safe,
+                    _wire_hard,
+                )
+                if _after > _wire_safe:
+                    raise PreflightError(
+                        "本次上下文在压缩与紧急裁剪后仍超出安全预算，已阻止发送以避免模型超窗。"
+                        "请缩短最近的工具输出或新开对话后重试。"
+                    )
+            self._last_context_token_estimate = _final_estimate
+        except PreflightError:
+            raise
         except Exception as _telemetry_exc:
-            # 观测失败不得影响真实 LLM 请求；仅记录类型避免意外吐出消息内容。
+            # 若 hard-drain 已失败，连最终计量也失败就不能再沿用原 payload；其他普通
+            # telemetry 故障仍保持观测旁路语义，避免单点观测把正常对话打断。
+            if self._context_hard_drain_failed:
+                raise PreflightError(
+                    "上下文压缩未能完成且无法验证最终请求预算，已阻止发送以避免模型超窗。"
+                ) from _telemetry_exc
             logger.debug("[%s] final wire token telemetry skipped: %s", request_id, type(_telemetry_exc).__name__)
 
         # LLM 请求原文落盘：**逐对话开关**（会话 meta.llm_request_log 为 True 才写），不受站点级
@@ -2392,6 +2450,7 @@ class FlopsRunner(Runner):
             "thinking": _thinking_kw,
             # 与最终 wire 对齐：静默救回会显式去掉 tools，不能继续记录候选工具数。
             "tools_count": len(_tools_for_request),
+            "context_emergency_trimmed_fields": _emergency_trimmed_fields,
         }
         self.call_messages = call_messages
         self.request_params = _request_params
