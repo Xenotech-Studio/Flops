@@ -423,8 +423,8 @@
 
 .admin-tabs--sidebar {
   flex-direction: column;
-  gap: 0.28rem;
-  padding: 0.45rem 0.35rem 0.65rem;
+  gap: 0.55rem;
+  padding: 0.6rem 0.35rem 0.75rem;
   border-bottom: none;
   flex: 1;
   overflow-y: auto;
@@ -467,6 +467,59 @@
   border-bottom-color: transparent;
   border-left-color: #007bff;
   background-color: var(--color-bg-muted);
+}
+
+/* 侧栏信息架构：分组本身不改变既有 tab / URL，只负责收纳入口。 */
+.admin-nav-group {
+  min-width: 0;
+}
+
+.admin-nav-group-title {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.2rem 0.48rem;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-muted, #858585);
+  cursor: pointer;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.045em;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.admin-nav-group-title:hover {
+  color: var(--color-text, #444);
+}
+
+.admin-nav-group-title svg {
+  flex: 0 0 auto;
+}
+
+.admin-nav-group-title svg.is-expanded {
+  transform: rotate(180deg);
+}
+
+.admin-nav-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  margin-top: 0.2rem;
+}
+
+.admin-tabs--sidebar .admin-nav-group-items .tab-button {
+  padding: 0.5rem 0.72rem 0.5rem 1rem;
+}
+
+.admin-nav-group-empty {
+  margin: 0.12rem 0.72rem 0.2rem 1rem;
+  color: var(--color-text-muted, #999);
+  font-size: 0.78rem;
+  line-height: 1.4;
 }
 
 .admin-content {
@@ -541,25 +594,24 @@
   }
 
   .admin-tabs--sidebar {
-    flex-direction: row;
+    flex-direction: column;
     flex-wrap: wrap;
-    overflow-x: auto;
+    overflow-y: auto;
     padding: 0.35rem 0.5rem;
     gap: 0.25rem;
   }
 
   .admin-tabs--sidebar .tab-button {
-    width: auto;
-    border-left: none;
-    border-bottom: 2px solid transparent;
-    border-radius: var(--radius-sm);
+    width: 100%;
+    border-left: 3px solid transparent;
+    border-bottom: none;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
     padding: 0.5rem 0.72rem;
-    white-space: nowrap;
   }
 
   .admin-tabs--sidebar .tab-button.active {
-    border-left-color: transparent;
-    border-bottom-color: #007bff;
+    border-left-color: #007bff;
+    border-bottom-color: transparent;
   }
 }
 
