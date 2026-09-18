@@ -16,6 +16,7 @@ import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
 import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
+import AdminLlmAnalytics from '../components/AdminLlmAnalytics.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
@@ -1022,6 +1023,7 @@ const DEFAULT_ADMIN_FILTERS = {
   resourceNodes: { column: '', value: '' },
   clawhubHot: { column: '', value: '' },
   visionTest: { column: '', value: '' },
+  llmAnalytics: { column: '', value: '' },
 };
 
 /** 首屏与带 query 直链时，tab/筛选与 URL 一致，避免后一个 useEffect 仍用 initial activeTab=users 误载全量 */
@@ -3135,7 +3137,7 @@ function Admin() {
       loadContextCompress(filterColumn, filterValue);
     } else if (activeTab === 'visionTest') {
       loadVisionCatalog();
-    } else if (activeTab === 'flopsHub' || activeTab === 'server') {
+    } else if (activeTab === 'llmAnalytics' || activeTab === 'flopsHub' || activeTab === 'server') {
       // 自管面板（FlopsHubAdminPanel / 服务器管理）各自在面板内拉数据，不走 loadData，
       // 也就保持上面默认的 setLoading(false)，避免触发 4 个无关的 users/conversations 查询。
     } else {
@@ -3702,6 +3704,13 @@ function Admin() {
             </button>
             <button
               type="button"
+              className={`tab-button ${activeTab === 'llmAnalytics' ? 'active' : ''}`}
+              onClick={() => handleTabChange('llmAnalytics')}
+            >
+              LLM 分析
+            </button>
+            <button
+              type="button"
               className={`tab-button ${activeTab === 'resourceNodes' ? 'active' : ''}`}
               onClick={() => handleTabChange('resourceNodes')}
             >
@@ -3775,7 +3784,7 @@ function Admin() {
         <div className="admin-main">
       {/* 筛选UI（flopsHub / server 为纯自定义面板，无数据表，不渲染筛选工具栏；
           否则会读未在 DEFAULT_ADMIN_FILTERS 注册的 filters[activeTab] 而崩溃） */}
-      {activeTab !== 'flopsHub' && activeTab !== 'server' && (
+      {activeTab !== 'llmAnalytics' && activeTab !== 'flopsHub' && activeTab !== 'server' && (
       <div className="admin-filters">
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
@@ -3957,6 +3966,9 @@ function Admin() {
           <div className="loading">加载中...</div>
         ) : (
           <div className="admin-content-body">
+            {activeTab === 'llmAnalytics' && (
+              <AdminLlmAnalytics getAuthHeaders={getAuthHeaders} />
+            )}
             {activeTab === 'resourceNodes' && (
               <div className="admin-resource-nodes-workspace">
                 {resourceNodesError ? (
