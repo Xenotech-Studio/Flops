@@ -326,7 +326,7 @@ function formatMemoryDayTabLabel(iso) {
 export default function Settings({ onClose }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, token, getAuthHeaders, logout } = useAuthContext();
+  const { user, authenticated, getAuthHeaders, logout } = useAuthContext();
   const {
     showTokenUsageInChat,
     setShowTokenUsageInChat,
@@ -783,7 +783,7 @@ export default function Settings({ onClose }) {
   }, [activeSection, loadAgentIds]);
 
   useEffect(() => {
-    if (activeSection !== 'models' || !token) return;
+    if (activeSection !== 'models' || !authenticated) return;
     setAllowlistSaveError('');
     setModelAllowlistLoading(true);
     (async () => {
@@ -835,7 +835,7 @@ export default function Settings({ onClose }) {
         setModelAllowlistLoading(false);
       }
     })();
-  }, [activeSection, token, getAuthHeaders]);
+  }, [activeSection, authenticated, getAuthHeaders]);
 
   useEffect(() => {
     const cat = modelConfigForSettings?.allowlist_provider_catalog;
