@@ -22,8 +22,8 @@ from flops_agent.crypto import aes_gcm_decrypt
 
 from agent.crypto_system.crypto_context import get_active_kagent
 from agent.llm_system.auxiliary_model import (
+    auxiliary_task_litellm_bundle,
     get_auxiliary_model_id,
-    get_litellm_model_and_kwargs,
     temperature_kwargs,
 )
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
@@ -272,8 +272,11 @@ def _suggest_conversation_summary_with_reason(
         return None, "概括素材为空", None, None
     llm_started = time.perf_counter()
     try:
-        auxiliary_model = get_auxiliary_model_id(main_model_id, "title")
-        litellm_model, kwargs = get_litellm_model_and_kwargs(auxiliary_model)
+        bundle = auxiliary_task_litellm_bundle(main_model_id, "title")
+        litellm_model = bundle.litellm_model
+        kwargs: Dict[str, Any] = {"api_key": bundle.api_key or None}
+        if bundle.api_base:
+            kwargs["api_base"] = bundle.api_base
         completion_args: Dict[str, Any] = {
             "model": litellm_model,
             "messages": [{"role": "system", "content": (
@@ -297,13 +300,14 @@ def _suggest_conversation_summary_with_reason(
         usage = parse_usage_from_chunk_or_response(response)
         choices = getattr(response, "choices", None)
         if not choices:
-            return None, "LLM 失败", usage, llm_ms
+            return None, "LLM 失败: 无 choices", usage, llm_ms
         message = getattr(choices[0], "message", None)
         result = _parse_summary_response(getattr(message, "content", None), request_id)
         return result, "" if result else "输出为空被过滤", usage, llm_ms
     except Exception as exc:
         logger.warning("[%s] smart conversation summary failed: %s", request_id, exc, exc_info=False)
-        return None, "LLM 失败", None, round((time.perf_counter() - llm_started) * 1000, 1)
+        reason = f"LLM 失败: {type(exc).__name__}: {_clip(str(exc), 200)}"
+        return None, reason, None, round((time.perf_counter() - llm_started) * 1000, 1)
 
 
 async def refresh_conversation_summary_after_turn(
