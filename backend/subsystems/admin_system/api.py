@@ -54,6 +54,7 @@ def get_current_user_id(
     )
 from agent.conversation_system.data import hybrid_store
 from agent.conversation_system.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
+from subsystems.admin_system.llm_analytics import get_llm_analytics
 import litellm
 
 router = APIRouter()
@@ -260,6 +261,24 @@ async def admin_reload_server(
         "triggered_by": user_id,
         "triggered_at": triggered_at,
     }
+
+
+@router.get("/api/admin/llm-analytics")
+async def admin_llm_analytics(
+    days: int = Query(7, ge=1, le=31),
+    model: str = Query("", max_length=256),
+    refresh: bool = Query(False),
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """Aggregated LLM budget/latency telemetry for the admin dashboard.
+
+    The worker SCANs Redis only on an expired (five minute) cache entry.  The
+    response is deliberately aggregate-only; neither message contents nor IDs
+    are read into the response.
+    """
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    return await asyncio.to_thread(get_llm_analytics, redis_client_user, days, model, refresh)
 
 
 @router.get("/api/admin/users")
@@ -2782,5 +2801,3 @@ async def admin_context_compress_detail(
         }
 
     return await asyncio.to_thread(_sync_load_cc_detail)
-
-
