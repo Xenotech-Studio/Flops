@@ -121,7 +121,9 @@ POST /api/cocoder/disk_delete
 
 ### B.6 删除设计
 
-现有唯一的"删除某路径"先例是 agent 工具 `local_delete`（`runtime_service.py:3287`），是个两阶段、经云端小模型安全复核的重流程：第一次调用只做预检（walk 统计 file/dir count、总字节数，`_preflight_delete_stats`），返回 `requires_double_check`；服务端触发云端复核（`backend/agent/tools/sensitive/review.py`），用户在聊天里对着一张 `LocalDeleteCard` 走 `awaiting_confirmation` 决策，复核通过后带 `__double_check_approved` 再调一次才真正 `shutil.rmtree`/`unlink`。这套流程是为"LLM agent 背着用户做了个决定，需要人补一道审"设计的。
+现有唯一的"删除某路径"先例是 agent 工具 `local_delete`（`runtime_service.py:3287`），是个两阶段、经云端小模型安全复核的重流程：第一次调用只做预检（walk 统计 file/dir count、总字节数，`_preflight_delete_stats`），返回 `requires_double_check`；服务端触发云端复核（`backend/agent/tools/sensitive/review.py`），用户在聊天里对着一张 `LocalDeleteCard` 走 `awaiting_confirmation` 决策，复核通过后**由服务端**带上 `__double_check_approved` 再调一次才真正 `shutil.rmtree`/`unlink`。这套流程是为"LLM agent 背着用户做了个决定，需要人补一道审"设计的。
+
+注意两阶段的**放行标志由服务端注入，不是调用方给的**：`__double_check_approved` 是内部参数，模型自带的会在 `flops_runner._stage_tool_slot` 被剥掉（`_strip_model_internal_args`），`/api/tools/test[.stream]` 直连通道同样剥。所以"第一次只预检、第二次才真删"这条契约由服务端保证，不依赖模型或调用方自律——磁盘透镜若要复刻，也必须走同一套服务端注入。
 
 磁盘透镜里的删除不是这个场景——用户是在自己盯着 treemap、看着这块矩形有多大之后手动右键删除的，视觉确认本身已经比云端复核更直接。所以**不建议**磁盘透镜的删除走 `local_delete` 的云端复核链路（多一轮网络往返、多一次模型调用，对一个"我刚刚亲眼看到这文件夹 3GB，我要删"的操作是不必要的延迟）。
 

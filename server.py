@@ -167,6 +167,7 @@ from agent.tools.flowdoc.gate import (  # noqa: E402
     _flowdoc_last_read_hash,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _flowdoc_require_recent_read,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
+from agent.tools.internal_args import strip_internal_tool_args  # noqa: E402
 from agent.tools.flowtask.helpers import (  # noqa: E402
     _fetch_user_flowtask_project_id_set,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _normalize_optional_flowtask_project_id_for_assignment,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
@@ -5024,6 +5025,162 @@ TOOLS_TESTABLE = frozenset({
 FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID = "tool-test-inflight"
 
 
+# ── 直连执行端通道的共用门禁 ────────────────────────────────────────────────────
+# 聊天路径是 staging → execute_tool → _execute_via_executor，敏感扫描 + 用户确认是完整的一套。
+# 下面三条端点**不走 runner**，直接调 _send_run_tool_and_wait_stream，因此历史上零门禁：
+#   POST /api/tools/test         （工具测试页）
+#   POST /api/tools/test/stream  （工具测试页·流式）
+#   POST /api/cocoder/exec_command（Cocoder 文件树）
+# 它们只凭 access_token 就能把任意 local_exec_command 原样下发。共用 helper 补齐两道：
+
+def _strip_caller_internal_tool_args(
+    arguments: Dict[str, Any], *, context: str, user_id: str
+) -> Dict[str, Any]:
+    """直连端点的入口剥离：调用方自带的 ``__`` 前缀内部参数键一律不要。
+
+    剥离本身见 ``agent.tools.internal_args``（与 flops_runner 的聊天路径共用同一份实现 —
+    「什么算内部键」是安全不变量，两处各写一遍迟早漂移）。
+    ``__double_check_approved`` 这类标志只该由服务端在用户批准后注入（见
+    flops_runner._reexec_with_approval / interrupt_helpers 的 sensitive_review 续起）；
+    调用方能自带就等于自批准，所有 gate 一起失效。命中时记审计日志，只记 key 名。
+    """
+    cleaned, internal = strip_internal_tool_args(arguments)
+    if not internal:
+        return arguments
+    logger.warning(
+        "security: stripped caller-supplied internal tool args context=%s user_id=%s keys=%s",
+        context, user_id, internal,
+    )
+    return cleaned
+
+
+def _requested_executor_workspace_root(user_id: str, requested_device: str, *, context: str) -> str:
+    """请求里给的执行端选择符（device_id 或 device_name）→ 该端上报的工作区根目录。
+
+    只服务 tmp/ 豁免判定；解析不出来（没注册 / 歧义）就返回空串 —— 空串会让
+    ``_should_skip_local_exec_sensitive_scan`` 走「不豁免」分支，fail-closed。
+    """
+    if not redis_client_user or not requested_device:
+        return ""
+    try:
+        resolved = _resolve_executor_id(user_id, requested_device)
+    except Exception as _e:
+        # 别静默吞：这里出异常 → 拿不到 workspace_root → tmp/ 豁免失效 → 合法命令会
+        # 被多余的 409 拦下。这正是要能在日志里看见的「安全门在误报」信号。
+        # 只记异常类型，不记 exception 正文（可能带上设备选择符等外部串）。
+        logger.warning(
+            "security: executor selector lookup failed (tmp exemption unavailable) "
+            "context=%s user_id=%s err=%s",
+            context, user_id, type(_e).__name__,
+        )
+        return ""
+    if not resolved.get("ok"):
+        return ""
+    executor_data: Dict[str, Any] = resolved.get("executor") or {}
+    return str(executor_data.get("workspace_root") or "").strip()
+
+
+def _exec_command_log_fingerprint(command: str) -> str:
+    """审计日志里代替命令正文的**结构性**摘要 —— 只给长度，不给任何命令内容。
+
+    shell 命令常内嵌凭证（``curl -H "Authorization: Bearer …"``、``mysql --password=…``、
+    ``AWS_SECRET_ACCESS_KEY=…``）。仓库里现成的
+    ``agent.tools.github.redact.redact_secrets`` **挡不住这些**：它只认 GitHub token
+    家族（``ghp_`` / ``github_pat_`` / …），实测对上面几种一律原样放行 —— 拿它包一层
+    只是"看起来脱敏了"的安心符，反而会让人以为命令正文可以照记。与其赌正则覆盖全，
+    不如正文根本不进日志：要复现就用 context / user_id / device / 时间点去对会话记录
+    （409 的响应体里也已把命令原文回给发起方本人，那不是泄漏）。
+    """
+    return f"command_len={len(command)}"
+
+
+def _gate_direct_local_exec_command(
+    *, user_id: str, arguments: Dict[str, Any], context: str
+) -> None:
+    """直连通道的 local_exec_command 敏感扫描门禁（非 local_exec_command 直接返回）。
+
+    命中敏感规则、且不在工作区 tmp/ 豁免内、调用方又没显式 ``acknowledge_risk``
+    → 抛 409，body 带命中的规则与确认方式。
+
+    为什么用 ack 标志而不是聊天路径那套完整确认流：这两个端点用的是虚拟会话
+    ``tool-test-inflight``，Redis 里没有会话记录，异步确认卡（review 记录 + 挂起续起）
+    依赖真实会话上下文，改造面远大于收益。这两个端点的定位本就是「用户自己在页面上点」，
+    ack 把「脚本化无感执行」抬高成「调用方必须显式确认风险」，与定位相称。
+    """
+    command = str(arguments.get("command") or "").strip()
+    if not command:
+        return
+    cwd = str(arguments.get("cwd") or "").strip()
+    if _should_skip_local_exec_sensitive_scan(
+        cwd,
+        command,
+        _requested_executor_workspace_root(
+            user_id, str(arguments.get("device_id") or ""), context=context
+        ) or None,
+    ):
+        return
+    matched = _scan_sensitive_local_exec_command(command)
+    if not matched:
+        return
+    _rules = [str(m.get("id")) for m in matched]
+    if arguments.get("acknowledge_risk") is True:
+        logger.warning(
+            "security: direct-endpoint local_exec_command acknowledged context=%s user_id=%s "
+            "device=%s rules=%s %s",
+            context, user_id, str(arguments.get("device_id") or ""), _rules,
+            _exec_command_log_fingerprint(command),
+        )
+        return
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "error": "sensitive_command_requires_acknowledgement",
+            "reason": (
+                "命令命中敏感规则，直连执行端通道不会静默下发；"
+                "确认风险后带上 acknowledge_risk 重试。"
+            ),
+            "command": command,
+            "cwd": cwd,
+            "matched_rules": matched,
+            "hint": '确认过风险就在 arguments 里加 "acknowledge_risk": true 重新发起。',
+        },
+    )
+
+
+def _sanitize_direct_exec_arguments(
+    arguments: Dict[str, Any], *, tool_name: str, context: str, user_id: str
+) -> Dict[str, Any]:
+    """直连端点共用的「剥键 + 门禁」两步，返回清洗后的 arguments。
+
+    只服务**会拦**的两个端点（工具测试页两条）。Cocoder 因为正常流量必被规则表误伤、
+    不能拦，它直接调 ``_audit_direct_local_exec_command`` 留痕（见那边的 docstring）。
+    """
+    arguments = _strip_caller_internal_tool_args(arguments, context=context, user_id=user_id)
+    if tool_name == "local_exec_command":
+        _gate_direct_local_exec_command(user_id=user_id, arguments=arguments, context=context)
+    return arguments
+
+
+def _audit_direct_local_exec_command(
+    *, user_id: str, arguments: Dict[str, Any], context: str
+) -> None:
+    """不拦截的直连通道（Cocoder）也要留痕：谁、在哪台机器、命中哪几条规则、命令多长。
+
+    不拦截的原因见 cocoder_exec_command 的 docstring：该端点的正常流量（gitBatch 的
+    ``rm -rf <tmp>`` 清理、文件树拖拽的 ``mv``）必然命中规则表，硬拦会打断正常功能。
+    """
+    command = str(arguments.get("command") or "").strip()
+    if not command:
+        return
+    matched = _scan_sensitive_local_exec_command(command)
+    logger.warning(
+        "security: direct-endpoint local_exec_command (no gate) context=%s user_id=%s "
+        "device=%s rules=%s %s",
+        context, user_id, str(arguments.get("device_id") or ""),
+        [str(m.get("id")) for m in matched], _exec_command_log_fingerprint(command),
+    )
+
+
 def _tool_test_setup_kagent_from_header(http_request: Request):
     """读 X-Flops-K-Agent-Wire header → 解出 K_agent → set_active_kagent。
     返回 contextvar token（None = header 没传）；caller 在 finally 里 clear。
@@ -5086,6 +5243,11 @@ async def test_tool(
         raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    # 本端点不走 runner，缺 staging 那层剥离与敏感扫描 —— 在这里补上（见 helper 处说明）。
+    arguments = _sanitize_direct_exec_arguments(
+        arguments, tool_name=tool_name, context="tools/test", user_id=user_id
+    )
 
     # 注：K_agent contextvar 在 FastAPI 每个请求独立 task 里活；task 结束自然消散，
     # 这里多分支早 return 没显式 clear。stream 端点有统一的 event_stream 入口走 try/finally。
@@ -6348,17 +6510,32 @@ async def cocoder_exec_command(
     在执行端上跑一条 shell 命令（Cocoder 文件树拖拽移动 mv/Move-Item 专用）。
     body: { "device_id": str, "command": str }
     返回: { "ok": True, "stdout"?, "stderr"?, "exit_code"?, ... } | { "ok": False, "error" }
+
+    本端点也不走 runner。**不做敏感命令拦截，只记审计日志** ——
+    实测该端点的正常流量必然命中规则表：gitBatch 收尾的 ``rm -rf /tmp/.cocoder-git-<nonce>``
+    命中 rm_delete(high)、Windows 版 gitBatchPs 命中 ps_remove_item(high)、文件树拖拽的
+    ``mv`` 命中 move_overwrite(medium)。而 body 不带 cwd、命令里的 /tmp 也不在执行端工作区
+    根之下，`_should_skip_local_exec_sensitive_scan` 的 tmp/ 豁免永远不会生效 ——
+    硬拦会直接打断 Cocoder 的 git 面板与拖拽移动。留痕交给 _audit_direct_local_exec_command。
+
+    这里直调审计而**不走** ``_sanitize_direct_exec_arguments``：那一步的 ``__`` 键剥离对本端点
+    是空转 —— arguments 是服务端自己从 body 的两个标量拼的，调用方塞不进 ``__`` 键。
+    （哪天本端点改成透传调用方给的 arguments 字典，就必须先过那道剥离再审计。）
     """
     device_id = str(body.get("device_id") or "").strip()
     command = str(body.get("command") or "")
     if not command.strip():
         raise HTTPException(status_code=400, detail="command is required")
     active_device_id = _cocoder_require_online_executor(user_id, device_id, "local_exec_command")
+    arguments = {"device_id": active_device_id, "command": command}
+    _audit_direct_local_exec_command(
+        user_id=user_id, arguments=arguments, context="cocoder/exec_command"
+    )
     return await _cocoder_run_local_tool(
         user_id,
         active_device_id,
         "local_exec_command",
-        {"device_id": active_device_id, "command": command},
+        arguments,
     )
 
 
@@ -6454,6 +6631,12 @@ async def test_tool_stream(
         raise HTTPException(status_code=400, detail="domain_path and tool_name are required")
     if tool_name not in TOOLS_TESTABLE:
         raise HTTPException(status_code=400, detail=f"Tool {tool_name} is not testable via this API")
+
+    # 同 test_tool：本端点不走 runner。门禁放在建 StreamingResponse 之前 —— 一旦开始吐 SSE
+    # 就没法再回 409 了。
+    arguments = _sanitize_direct_exec_arguments(
+        arguments, tool_name=tool_name, context="tools/test/stream", user_id=user_id
+    )
 
     # X-Flops-K-Agent-Wire header → 解 K_agent → 设 contextvar；event_stream 内
     # finally 块兜底 clear（task 结束本来就会消散，这里求 hygiene）

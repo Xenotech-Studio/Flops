@@ -50,6 +50,7 @@ from flops_agent.engine.interaction import (
 )
 from agent.llm_system.terminal_normalize import finalize_exec_terminal_result
 from agent.tools.flowdoc.gate import _flowdoc_coerce_write_to_read_if_gate_blocked  # pyright: ignore[reportPrivateUsage]
+from agent.tools.internal_args import strip_internal_tool_args
 from agent.conversation_system.message_normalize import (
     format_message_metadata,
 )
@@ -551,6 +552,23 @@ class PreflightError(RuntimeError):
     原样上 Error 帧，终态 FAILED。曾是发 Error 帧后 return DONE（loop 外壳消融第 4 步改）。"""
 
 
+def _strip_model_internal_args(
+    parsed_tool_args: Dict[str, Any], tool_name: str
+) -> Tuple[Dict[str, Any], List[str]]:
+    """聊天路径的入口剥离：模型自带的 ``__`` 前缀内部参数键一律不要。
+
+    剥离本身见 ``agent.tools.internal_args``（与 server.py 的直连端点共用同一份实现 —
+    「什么算内部键」是安全不变量，两处各写一遍迟早漂移）。
+    模型能自带就等于自批准：带 ``__double_check_approved: true`` 的 tool_call 会让
+    ``_execute_via_executor`` 里的敏感命令扫描整条跳过（那里的门就是
+    ``not args.get("__double_check_approved")``）。日志只记 key 名不记 value。
+    """
+    cleaned, stripped = strip_internal_tool_args(parsed_tool_args)
+    if stripped:
+        logger.warning(f"剥离模型自带的内部参数键 tool={tool_name} keys={stripped}")
+    return cleaned, stripped
+
+
 class FlopsRunner(Runner):
     """Flops 的一轮对话执行。**框架 ``Runner.loop()`` 驱动本类的 ``run_step()``** ——
     步循环（取消 / step++ / should_continue / 收束 + 终帧）归框架，
@@ -665,6 +683,9 @@ class FlopsRunner(Runner):
         self.slot_index = 0
         self.tool_name: Any = None
         self.parsed_tool_args: Any = None
+        #: 本槽位从模型参数里剥掉的内部键（见 _strip_model_internal_args）；非空时说明
+        #: 框架手里那个 tool_call 对象的 arguments 也要同步换掉（_gate_tool 里做）。
+        self.stripped_internal_args: List[str] = []
         self.tool_args_text: Any = None
         self.tool_args_malformed = False
         self.tool_args_fail_kind: Any = None
@@ -1286,6 +1307,23 @@ class FlopsRunner(Runner):
         # 参数解析 + 「裸值补引号」修复 + 失败分类都归框架（tools.schema.parse_tool_arguments）。
         _parsed = parse_tool_arguments(tool_args)
         parsed_tool_args: Dict[str, Any] = _parsed.arguments
+        # ``__`` 前缀键是**服务端内部标志**（如 __double_check_approved = 用户已放行敏感命令、
+        # __resume_no_new_request = 挂起续起），只该由服务端在用户批准后注入
+        # （见本文件 _reexec_with_approval 与 interrupt_helpers 的 sensitive_review 续起，
+        # 那两处直接调 execute_tool，不经 staging）。模型能自带就等于自批准，
+        # server.py 的几处 gate 全部失效 —— 入口处一律剥掉。
+        parsed_tool_args, _stripped_keys = _strip_model_internal_args(parsed_tool_args, tool_name)
+        self.stripped_internal_args = _stripped_keys
+        if _stripped_keys:
+            # 就地改 tool_calls_dict[i]（先例：_flowdoc_coerce_write_to_read_if_gate_blocked），
+            # 让 transcript / 落库 / 重放看到的是剥离后的参数，而不是模型原样。
+            # _slot_fn 就是 _td["function"]（缺省态下是游离的空 dict，写入无害）。
+            _stripped_args_text = json.dumps(parsed_tool_args, ensure_ascii=False)
+            _slot_fn["arguments"] = _stripped_args_text
+            # tool_args_text 也要跟着换：on_tool_executing 的 tool_start SSE 帧发的是它，
+            # 不换就等于「客户端看到的参数」与「实际执行的参数」不一致，而且模型自带的
+            # __double_check_approved 会被原样回显给客户端。
+            tool_args_text = _stripped_args_text
         _malformed = not _parsed.ok
         _fail_kind = _parsed.fail_kind
         _parse_err = _parsed.error
@@ -2906,6 +2944,14 @@ class FlopsRunner(Runner):
             })
 
         self.skip_kind = None
+        # tool_calls_dict 那份已经在 _stage_tool_slot 改成剥离后的参数，但**执行用的是框架手里
+        # 这个 call 对象**（流式装配阶段就造好，prepare_dispatch 之后按对象引用传下来）——
+        # 只改 dict 不影响它，模型自带的 __double_check_approved 会原样送到执行端。
+        # 就地换掉它的 arguments，让「解析出的参数」与「真正执行的参数」是同一份。
+        if self.stripped_internal_args:
+            _call_fn = getattr(call, "function", None)
+            if _call_fn is not None:
+                _call_fn.arguments = json.dumps(self.parsed_tool_args, ensure_ascii=False)
         return ToolGate.proceed()
 
     async def _block_wait(self, kind: str) -> AsyncIterator[Tuple[Any, Any]]:
