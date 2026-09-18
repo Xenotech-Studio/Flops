@@ -445,6 +445,8 @@
 
 .admin-tabs--sidebar .tab-button {
   width: 100%;
+  box-sizing: border-box;
+  min-height: 2.9rem;
   padding: 0.68rem 0.72rem;
   line-height: 1.45;
   border-bottom: none;
@@ -476,16 +478,18 @@
 
 .admin-nav-group-title {
   width: 100%;
+  box-sizing: border-box;
+  min-height: 2.9rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding: 0.2rem 0.48rem;
+  padding: 0.68rem 0.72rem;
   border: 0;
   background: transparent;
   color: var(--color-text-muted, #858585);
   cursor: pointer;
-  font-size: 0.72rem;
+  font-size: var(--text-sm);
   font-weight: 600;
   letter-spacing: 0.045em;
   line-height: 1.4;
@@ -512,7 +516,7 @@
 }
 
 .admin-tabs--sidebar .admin-nav-group-items .tab-button {
-  padding: 0.5rem 0.72rem 0.5rem 1rem;
+  padding: 0.68rem 0.72rem 0.68rem 1rem;
 }
 
 .admin-nav-group-empty {

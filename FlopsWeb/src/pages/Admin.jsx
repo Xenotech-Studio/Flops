@@ -1046,9 +1046,26 @@ const ADMIN_NAV_GROUPS = [
     tabs: ['llmAnalytics', 'visionTest', 'server'],
   },
 ];
+const ADMIN_SIDEBAR_GROUPS_LS_KEY = 'flops:admin-sidebar-groups';
 
 function adminNavGroupForTab(tab) {
   return ADMIN_NAV_GROUPS.find((group) => group.tabs.includes(tab))?.id || 'tables';
+}
+
+function readAdminSidebarExpandedGroups(fallbackGroupId) {
+  const allowed = new Set(ADMIN_NAV_GROUPS.map((group) => group.id));
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return new Set([fallbackGroupId]);
+  }
+  try {
+    const raw = window.localStorage.getItem(ADMIN_SIDEBAR_GROUPS_LS_KEY);
+    if (raw == null) return new Set([fallbackGroupId]);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set([fallbackGroupId]);
+    return new Set(parsed.filter((groupId) => typeof groupId === 'string' && allowed.has(groupId)));
+  } catch {
+    return new Set([fallbackGroupId]);
+  }
 }
 
 /** 首屏与带 query 直链时，tab/筛选与 URL 一致，避免后一个 useEffect 仍用 initial activeTab=users 误载全量 */
@@ -1281,9 +1298,9 @@ function Admin() {
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState(() => urlInit.activeTab);
-  // 首屏只展开当前入口所属分组；用户手动展开的其它分组保持状态。
+  // 首屏优先恢复本机偏好；没有偏好时仅展开当前入口所属分组。
   const [expandedNavGroups, setExpandedNavGroups] = useState(
-    () => new Set([adminNavGroupForTab(urlInit.activeTab)]),
+    () => readAdminSidebarExpandedGroups(adminNavGroupForTab(urlInit.activeTab)),
   );
   const [resourceNodes, setResourceNodes] = useState([]);
   const [resourceNodesError, setResourceNodesError] = useState('');
@@ -3391,11 +3408,15 @@ function Admin() {
   };
 
   useEffect(() => {
-    const activeGroup = adminNavGroupForTab(activeTab);
-    setExpandedNavGroups((previous) => (
-      previous.has(activeGroup) ? previous : new Set([...previous, activeGroup])
-    ));
-  }, [activeTab]);
+    try {
+      window.localStorage?.setItem(
+        ADMIN_SIDEBAR_GROUPS_LS_KEY,
+        JSON.stringify([...expandedNavGroups]),
+      );
+    } catch {
+      // 隐私模式 / 配额异常时保留当前内存态，不影响导航。
+    }
+  }, [expandedNavGroups]);
 
   // 处理查看对话内容
   const handleViewConversationMessages = (conversationId) => {
