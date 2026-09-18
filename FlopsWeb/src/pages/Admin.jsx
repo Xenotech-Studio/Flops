@@ -1026,6 +1026,31 @@ const DEFAULT_ADMIN_FILTERS = {
   llmAnalytics: { column: '', value: '' },
 };
 
+/** 侧栏仅重组既有 tab；tab / URL / 加载逻辑仍由原有 activeTab 负责。 */
+const ADMIN_NAV_GROUPS = [
+  {
+    id: 'tables', label: '数据表',
+    tabs: ['users', 'conversations', 'messages', 'contextCompress'],
+  },
+  { id: 'caches', label: '缓存表', tabs: [], empty: '暂无独立缓存表' },
+  {
+    id: 'subsystems', label: '子系统',
+    tabs: ['resourceNodes', 'clawhubHot', 'flopsHub'],
+  },
+  {
+    id: 'releases', label: '版本发布',
+    tabs: ['desktop', 'android', 'cli', 'rnDesktop', 'rnCli'],
+  },
+  {
+    id: 'monitoring', label: '统计与监控',
+    tabs: ['llmAnalytics', 'visionTest', 'server'],
+  },
+];
+
+function adminNavGroupForTab(tab) {
+  return ADMIN_NAV_GROUPS.find((group) => group.tabs.includes(tab))?.id || 'tables';
+}
+
 /** 首屏与带 query 直链时，tab/筛选与 URL 一致，避免后一个 useEffect 仍用 initial activeTab=users 误载全量 */
 function getInitialAdminStateFromUrl() {
   if (typeof window === 'undefined') {
@@ -1256,6 +1281,10 @@ function Admin() {
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState(() => urlInit.activeTab);
+  // 首屏只展开当前入口所属分组；用户手动展开的其它分组保持状态。
+  const [expandedNavGroups, setExpandedNavGroups] = useState(
+    () => new Set([adminNavGroupForTab(urlInit.activeTab)]),
+  );
   const [resourceNodes, setResourceNodes] = useState([]);
   const [resourceNodesError, setResourceNodesError] = useState('');
   const [resourceNodeTestLoading, setResourceNodeTestLoading] = useState(false);
@@ -3350,6 +3379,24 @@ function Admin() {
     updateSearchParams(tab, tabFilters ? tabFilters.column : '', tabFilters ? tabFilters.value : '');
   };
 
+  const toggleNavGroup = (groupId) => {
+    // 当前页入口不能被收起，避免导航丢失当前上下文。
+    if (groupId === adminNavGroupForTab(activeTab)) return;
+    setExpandedNavGroups((previous) => {
+      const next = new Set(previous);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const activeGroup = adminNavGroupForTab(activeTab);
+    setExpandedNavGroups((previous) => (
+      previous.has(activeGroup) ? previous : new Set([...previous, activeGroup])
+    ));
+  }, [activeTab]);
+
   // 处理查看对话内容
   const handleViewConversationMessages = (conversationId) => {
     setActiveTab('messages');
@@ -3660,6 +3707,24 @@ function Admin() {
     return [];
   };
 
+  const navLabels = {
+    users: `用户列表 (${users.length})`,
+    conversations: `对话列表 (${conversationsTotal})`,
+    messages: `消息列表 (${messagesTotal})`,
+    contextCompress: `上下文压缩 (${contextCompressTotal})`,
+    resourceNodes: `资源节点 (${resourceNodes.length})`,
+    clawhubHot: 'ClawHub 热榜缓存',
+    flopsHub: 'FlopsHub',
+    desktop: `桌面端版本 (${desktopReleasesByVersion.length})`,
+    android: `Android 版本 (${androidReleases.length})`,
+    cli: `CLI / Headless (${cliReleases.length})`,
+    rnDesktop: `资源节点桌面 (${rnDesktopReleasesByVersion.length})`,
+    rnCli: `资源节点 CLI (${rnCliReleases.length})`,
+    llmAnalytics: 'LLM 分析',
+    visionTest: '能力测试',
+    server: '服务器管理',
+  };
+
   return (
     <div className="admin-container">
       <div className="admin-header">
@@ -3674,111 +3739,39 @@ function Admin() {
       <div className="admin-body">
         <aside className="admin-sidebar" aria-label="管理模块">
           <nav className="admin-tabs admin-tabs--sidebar">
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'users' ? 'active' : ''}`}
-              onClick={() => handleTabChange('users')}
-            >
-              用户列表 ({users.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'conversations' ? 'active' : ''}`}
-              onClick={() => handleTabChange('conversations')}
-            >
-              对话列表 ({conversationsTotal})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'messages' ? 'active' : ''}`}
-              onClick={() => handleTabChange('messages')}
-            >
-              消息列表 ({messagesTotal})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'contextCompress' ? 'active' : ''}`}
-              onClick={() => handleTabChange('contextCompress')}
-            >
-              上下文压缩 ({contextCompressTotal})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'llmAnalytics' ? 'active' : ''}`}
-              onClick={() => handleTabChange('llmAnalytics')}
-            >
-              LLM 分析
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'resourceNodes' ? 'active' : ''}`}
-              onClick={() => handleTabChange('resourceNodes')}
-            >
-              资源节点 ({resourceNodes.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'visionTest' ? 'active' : ''}`}
-              onClick={() => handleTabChange('visionTest')}
-            >
-              能力测试
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'clawhubHot' ? 'active' : ''}`}
-              onClick={() => handleTabChange('clawhubHot')}
-            >
-              ClawHub 热榜缓存
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
-              onClick={() => handleTabChange('desktop')}
-            >
-              桌面端版本 ({desktopReleasesByVersion.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'android' ? 'active' : ''}`}
-              onClick={() => handleTabChange('android')}
-            >
-              Android 版本 ({androidReleases.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'cli' ? 'active' : ''}`}
-              onClick={() => handleTabChange('cli')}
-            >
-              CLI / Headless ({cliReleases.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'rnDesktop' ? 'active' : ''}`}
-              onClick={() => handleTabChange('rnDesktop')}
-            >
-              资源节点桌面 ({rnDesktopReleasesByVersion.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'rnCli' ? 'active' : ''}`}
-              onClick={() => handleTabChange('rnCli')}
-            >
-              资源节点 CLI ({rnCliReleases.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'flopsHub' ? 'active' : ''}`}
-              onClick={() => handleTabChange('flopsHub')}
-            >
-              FlopsHub
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'server' ? 'active' : ''}`}
-              onClick={() => handleTabChange('server')}
-            >
-              服务器管理
-            </button>
+            {ADMIN_NAV_GROUPS.map((group) => {
+              const activeGroup = adminNavGroupForTab(activeTab) === group.id;
+              const expanded = activeGroup || expandedNavGroups.has(group.id);
+              return (
+                <section className="admin-nav-group" key={group.id}>
+                  <button
+                    type="button"
+                    className="admin-nav-group-title"
+                    aria-expanded={expanded}
+                    aria-disabled={activeGroup}
+                    onClick={() => toggleNavGroup(group.id)}
+                  >
+                    <span>{group.label}</span>
+                    <ChevronDown size={14} className={expanded ? 'is-expanded' : ''} />
+                  </button>
+                  {expanded && (
+                    <div className="admin-nav-group-items">
+                      {group.tabs.map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          className={`tab-button ${activeTab === tab ? 'active' : ''}`}
+                          onClick={() => handleTabChange(tab)}
+                        >
+                          {navLabels[tab]}
+                        </button>
+                      ))}
+                      {group.empty && <p className="admin-nav-group-empty">{group.empty}</p>}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
           </nav>
         </aside>
         <div className="admin-main">
