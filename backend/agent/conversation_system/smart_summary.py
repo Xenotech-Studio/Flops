@@ -285,7 +285,12 @@ def _suggest_conversation_summary_with_reason(
                 "summary_overall 写持续的整体任务（不超过 30 字）；summary_latest 写刚完成/正在进行的最新进展"
                 "（不超过 30 字）；两项合计不超过 60 字。不要重复、不要寒暄、不要 Markdown、不要编造。"
             )}, {"role": "user", "content": source}],
-            "max_tokens": 160, "timeout": _LLM_TIMEOUT_SECONDS,
+            # deepseek-flash 等推理模型思考轨迹（reasoning_content）与正式输出共用同一份 max_tokens
+            # 配额，且 deepseek 无法像部分供应商那样用 reasoning_effort/budget 单独收窄思考长度
+            # （thinking_config 里 deepseek 恒为 thinking_enabled_block，只有开关，没有档位）；
+            # 160 太小，思考先吃满导致正式 JSON 输出被截断为空（对应生产日志 39 次「输出为空被过滤」）。
+            # 抬到 500 留出思考+两字段（各≤30字）JSON 的双重空间。
+            "max_tokens": 500, "timeout": _LLM_TIMEOUT_SECONDS,
             **temperature_kwargs(litellm_model, 0), **kwargs,
         }
         try:
