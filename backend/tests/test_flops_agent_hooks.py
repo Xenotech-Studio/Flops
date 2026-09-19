@@ -111,6 +111,21 @@ def _mk_runner():
     return r
 
 
+def test_hard_compaction_drain_failure_is_not_swallowed(monkeypatch):
+    """硬闸排空失败必须把最终 wire 标为需要 emergency guard。"""
+    hooks = _mk_runner()
+    hooks.user_id, hooks.conversation_id, hooks.conv_key = "u1", "c1", "conversation:u1:c1"
+    hooks.primary_cc = hooks.tools_cc = 0
+    hooks.primary_tok = hooks.tools_tok = 0
+
+    async def _cannot_drain(**_kwargs):
+        return False
+
+    monkeypatch.setattr(_frmod, "await_context_compaction_if_past_hard_limit", _cannot_drain)
+    _run(hooks._await_compaction_pre_loop({"messages": []}, "compshare-coding/deepseek-v4.1-flash"))
+    assert hooks._context_hard_drain_failed is True
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  finalize
 # ─────────────────────────────────────────────────────────────────────────────

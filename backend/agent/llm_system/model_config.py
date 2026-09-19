@@ -5,6 +5,7 @@ Extracted from server.py to break the 15k-line monolith.  All functions
 that reference Redis use ``redis_clients.redis_client_user`` (set at startup).
 """
 import json
+from pathlib import Path
 from typing import Iterable, Optional, Dict, List, Set, Tuple, Any, Union, cast
 
 from fastapi import HTTPException
@@ -603,6 +604,43 @@ STATIC_CATALOG_MODEL_IDS = set(AVAILABLE_LITELLM_MODEL_MAP.values())
 def get_flops_online_model_ids() -> List[str]:
     """当前已连接 Resource Node 上报的 flops/<ollama> 并集（排序）。"""
     return (_resource_node_hub.get_flops_model_union() if _resource_node_hub else [])
+
+
+def static_catalog_source_locations() -> Dict[str, Any]:
+    """静态模型表（AVAILABLE_LITELLM_MODEL_MAP）在**本文件**里的位置，给管理后台「查看源码」用：
+    返回 { file: 本文件绝对路径, line: 该 dict 定义所在行, model_lines: { model_id: 该条目所在行 } }，行号 1 基。
+
+    直接扫源码文本而不是 inspect：这是个 dict 字面量，不是函数，inspect 拿不到它的行；按字面量匹配
+    ``"<model_id>"`` 也刚好只命中表里那一行（同一 id 出现两次时取第一次）。读不到源码（打包成字节码等）
+    就只返回 file，line 缺省 —— 前端仍能打开文件，只是不定位。
+    """
+    file_path = str(Path(__file__).resolve())
+    out: Dict[str, Any] = {"file": file_path, "line": None, "model_lines": {}}
+    try:
+        lines = Path(file_path).read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return out
+    wanted = {f'"{mid}"' for mid in STATIC_CATALOG_MODEL_IDS}
+    model_lines: Dict[str, int] = {}
+    for idx, text in enumerate(lines, start=1):
+        if out["line"] is None and text.startswith("AVAILABLE_LITELLM_MODEL_MAP"):
+            out["line"] = idx
+            continue
+        if out["line"] is None:
+            continue
+        stripped = text.strip()
+        if stripped.startswith("}"):
+            break  # dict 字面量结束，后面同名字符串不算
+        # 每行形如 "Label": "model_id",  —— 取冒号后的那个字符串
+        colon = stripped.find(":")
+        if colon < 0:
+            continue
+        rhs = stripped[colon + 1 :].strip().rstrip(",").strip()
+        if rhs in wanted:
+            mid = rhs[1:-1]
+            model_lines.setdefault(mid, idx)
+    out["model_lines"] = model_lines
+    return out
 
 
 def build_all_models_catalog_map() -> Dict[str, str]:

@@ -21,8 +21,8 @@ if TYPE_CHECKING:
 
 from agent.llm_system.auxiliary_model import (
     temperature_kwargs,
+    auxiliary_task_litellm_bundle as _auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
-    get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
 )
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
@@ -140,7 +140,14 @@ def _suggest_conversation_title_sync(
     )
     user_prompt = f"当前标题：{current_title or '（无）'}\n\n对话内容：\n{dialog_text}"
     try:
-        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
+        # 重新挂回主模型 owner（auxiliary_model 只是 bare market id）：否则 BYOK 用户（zhipu-coding /
+        # compshare-coding 这类纯订阅套餐，后台本不配 key）解析出空 api_key，litellm 报 Missing
+        # credentials，标题 agent 静默失败（与 smart_summary 同因，见该模块同款修复）。
+        _bundle = _auxiliary_task_litellm_bundle(main_model_id, "title")
+        _lm_model = _bundle.litellm_model
+        _lm_kw: Dict[str, Any] = {"api_key": _bundle.api_key or None}
+        if _bundle.api_base:
+            _lm_kw["api_base"] = _bundle.api_base
         _title_msgs: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -203,8 +210,11 @@ def _suggest_conversation_title_sync(
             return (True, new_title, title_usage)
         return (False, None, title_usage)
     except Exception as e:
+        # 带上异常类型，便于跟 smart_summary 同款问题（owner 丢失→Missing credentials）对齐排查，
+        # 不再只留一句笼统的"调用失败"。
         logger.warning(
-            f"[{request_id}] {cast(Callable[[float], str], get_time_offset)(request_start_time)} 标题 agent 调用失败: {e}",
+            f"[{request_id}] {cast(Callable[[float], str], get_time_offset)(request_start_time)} "
+            f"标题 agent 调用失败: {type(e).__name__}: {e}",
             exc_info=False,
         )
         return (False, None, None)

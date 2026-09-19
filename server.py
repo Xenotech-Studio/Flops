@@ -144,6 +144,20 @@ try:
 except Exception:
     _CONFIG_CLAWHUB_TOKEN = None  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化
 
+# 本机（跑后端这台）的 Flops 执行端 device_id，只从 config.py 读、没有就空（见 config_sample.py 注释）。
+# 管理后台「能力测试」页的「查看源码」按钮据此让客户端在正确的执行端上打开模型配置文件。
+def _read_server_executor_device_id() -> str:
+    try:
+        import config as _cfg  # type: ignore
+
+        raw: object = getattr(_cfg, "SERVER_EXECUTOR_DEVICE_ID", "")
+    except Exception:
+        return ""
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+_CONFIG_SERVER_EXECUTOR_DEVICE_ID = _read_server_executor_device_id()
+
 import agent.skill_system.clawhub.client
 import agent.skill_system.registry
 import agent.skill_system.user_global
@@ -3272,6 +3286,8 @@ async def _maybe_spawn_background_run_for_task(
         return
     _can_reuse = False
     _watch_kconv_token = None  # keystash 兜底 set 的 contextvar token（finally 还原）
+    _watch_kagent_token = None  # 加密 agent 的 K_agent keystash 兜底 token（finally 还原）
+    _kagent_unavailable = False  # 加密 agent 但拿不到 K_agent（wire/ambient/keystash 全缺）→ 跳过注定 400 的 SPAWN
     if reuse_ambient_keys:
         try:
             from agent.crypto_system.crypto_context import (
@@ -3374,6 +3390,52 @@ async def _maybe_spawn_background_run_for_task(
                     "SKIP(加密对话缺 k_conv_wire 且无 ambient 复用/keystash) conv=%s", conversation_id
                 )
                 return
+        # 非加密 conv 也可能绑定**加密 agent**（如 default agent encrypted=True）：自调用 unwrap 仍要
+        # K_agent，缺则 chat_stream 400「encrypted target requires k_agent_wire」→ run 不起（采集中控
+        # 94c595 反复栽的根因——subagent 完成路径有 keystash 双钥桥，但 executor 非 subagent 事件
+        # 走 9966 那条只带事件 wire、不桥 K_agent）。这里把桥下沉进本函数，让**所有**唤醒入口都受益：
+        # 事件没带 k_agent_wire、且 contextvar 无 ambient K_agent 时，按 conv 级 keystash 键
+        # kagent:sa:conv:{cid}（spawn 加密子 agent 时寄存、7 天 TTL、同名刷新）peek 回来 set 进 contextvar，
+        # 以 internal_key_reuse 驱动。peek 不 take（同 watch 桥，unwatch/TTL 才清）。
+        _agent_enc = False
+        try:
+            _bound_aid = str(conv.get("bound_agent_id") or "").strip()
+            if _bound_aid:
+                from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+                _araw = redis_client_user.get(_agent_record_key(user_id, _bound_aid))
+                if _araw:
+                    _agent_enc = bool(json.loads(_araw).get("encrypted"))
+        except Exception:
+            _agent_enc = False
+        if _agent_enc and not (k_agent_wire and k_agent_wire.strip()):
+            _has_ka = False
+            try:
+                from agent.crypto_system.crypto_context import get_active_kagent as _gka
+                _has_ka = _gka() is not None
+            except Exception:
+                _has_ka = False
+            if not _has_ka:
+                _ak = None
+                try:
+                    _, _cka = _subagent_spawner_keystash_names_conv(conversation_id)
+                    _ak = _keystash.peek(_cka)
+                except Exception:
+                    _ak = None
+                if _ak:
+                    try:
+                        from agent.crypto_system.crypto_context import set_active_kagent
+                        _watch_kagent_token = set_active_kagent(_ak)
+                        _can_reuse = True
+                        _bg_trigger_log.info(
+                            "keystash 兜底命中（加密 agent conv 级 K_agent）conv=%s", conversation_id
+                        )
+                    except Exception:
+                        _watch_kagent_token = None
+                if _watch_kagent_token is None:
+                    # keystash 也没有（key 超 TTL / 从没 spawn 过加密子 agent）→ 自调用注定 400。
+                    # 非加密 conv 的入队即写（下方 path A）仍会落卡保住可见性；跳过这次必失败的 SPAWN，
+                    # 事件留队列待下次带钥 run（用户消息 / 带 wire 事件）drain。
+                    _kagent_unavailable = True
     except Exception:
         log.exception("background trigger precheck failed conv=%s", conversation_id)
         _bg_trigger_log.exception("ERROR precheck conv=%s", conversation_id)
@@ -3409,6 +3471,22 @@ async def _maybe_spawn_background_run_for_task(
             log.exception("入队即写失败 conv=%s", conversation_id)
             _bg_trigger_log.exception("WRITE-FAIL(入队即写) conv=%s", conversation_id)
 
+    # 加密 agent 但 K_agent 三路（wire/ambient/keystash）全缺：SPAWN 必 400（run 起不来）。path A 的
+    # 入队即写已保住可见性（非加密 conv），这里跳过注定失败的自调用，避免刷 400 噪音；事件留队列，待
+    # 下次带钥 run（用户消息 / 带 wire 的完成事件）drain 时驱动 agent。
+    if _kagent_unavailable:
+        _bg_trigger_log.warning(
+            "SKIP-SPAWN(加密 agent 缺 K_agent：wire/ambient/keystash 全缺，事件已入队即写待带钥 run) conv=%s",
+            conversation_id,
+        )
+        if _watch_kconv_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_watch_kconv_token)
+            except Exception:
+                pass
+        return
+
     body: Dict[str, Any] = {"background_trigger": True}
     if _can_reuse:
         # 入口 unwrap_request_keys(internal_resume) 据此复用 contextvar 里已在的 K_conv/K_agent
@@ -3421,6 +3499,7 @@ async def _maybe_spawn_background_run_for_task(
         "SPAWN background_trigger run conv=%s (k_conv_wire=%s k_agent_wire=%s ambient=%s)",
         conversation_id, bool(k_conv_wire), bool(k_agent_wire), _can_reuse,
     )
+    _self_call_raised = False  # self-call 是否抛错（400/EXC）→ 决定自检判「未落地」的口径
     try:
         # runtime.start 在函数内 spawn 驱动任务；返回的 StreamingResponse 不消费。
         await chat_stream(
@@ -3441,9 +3520,11 @@ async def _maybe_spawn_background_run_for_task(
         _bg_trigger_log.warning(
             "SELF-CALL HTTP %s conv=%s detail=%s", he.status_code, conversation_id, he.detail,
         )
+        _self_call_raised = True
     except Exception as _sc_e:
         log.exception("background trigger self-call failed conv=%s", conversation_id)
         _bg_trigger_log.exception("SELF-CALL EXC conv=%s: %s", conversation_id, _sc_e)
+        _self_call_raised = True
     finally:
         # 还原 keystash 兜底 set 的 contextvar（worker 已由 create_task 复制到自己的快照，clear 不影响它）
         if _watch_kconv_token is not None:
@@ -3452,31 +3533,65 @@ async def _maybe_spawn_background_run_for_task(
                 clear_active_kconv(_watch_kconv_token)
             except Exception:
                 pass
+        if _watch_kagent_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kagent
+                clear_active_kagent(_watch_kagent_token)
+            except Exception:
+                pass
 
     # ── B · idle 自调用落地自检（补强）───────────────────────────────────
-    # 自调用返回后复查：run 落地会 drain 掉队列 → pending 应为空。若 pending 仍非空，说明 SPAWN
-    # 空转了（未落地成执行 run）。非加密对话此前已被 A 入队即写、队列已空、这里不会触发；触发的
-    # 主要是加密对话失败——落文件日志钉证据（可见性仍待其 run，无 K_conv 不能在此加密落库）。
-    # 非加密若因竞态又被重新入队，则再走一次入队即写兜底（幂等：drain 出队）。
+    # self-call 只在函数内 spawn 驱动任务即返回（StreamingResponse 不消费），真正的 entry-drain 在那个
+    # **异步任务**里跑；旧实现同协程紧接着读 LLEN 是**竞态**——run 已落地、只是异步 drain 未及，也会读到
+    # pending>0，把这种正常情况误报成「未落地」（历史 1232 次里 ~98.5% 是这种噪音）。改判据：
+    #   · self-call 抛错（400/EXC，上面已单独 WARN）→ run 真没起 → 判未落地，非加密走兜底入队即写；
+    #   · self-call 未抛错 → 让出事件循环给驱动任务 drain 的机会，再复查；仍非空则查 run 是否**真落地**
+    #     （active_chat_v2_run_id 置位且 is_active）——只有确未落地才 WARN，否则静默（drain 只是时间问题）。
     try:
         _pending_left = int(
             redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0
         )
         if _pending_left > 0:
-            _bg_trigger_log.warning(
-                "SELF-CHECK 自调用未落地 conv=%s pending_left=%s", conversation_id, _pending_left,
-            )
-            if not bool(conv.get("encrypted")):
-                try:
-                    _fb_n = await asyncio.to_thread(
-                        _persist_pending_task_events_now, user_id, conversation_id
-                    )
-                    if _fb_n:
-                        _bg_trigger_log.info(
-                            "SELF-CHECK 兜底入队即写 conv=%s events=%s", conversation_id, _fb_n,
+            _landed = False
+            if not _self_call_raised:
+                # 背景协程、非用户请求路径，可容此让步：给刚 spawn 的驱动任务跑到 entry-drain 的机会
+                await asyncio.sleep(0.3)
+                _pending_left = int(
+                    redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0
+                )
+                if _pending_left <= 0:
+                    _landed = True
+                else:
+                    # 队列仍非空：run 落地会置 active_chat_v2_run_id 且 active → 视为已落地（drain 是时间问题）
+                    try:
+                        _cm2 = hybrid_store.load_conversation_meta(
+                            redis_client_user, user_id, conversation_id
                         )
-                except Exception:
-                    _bg_trigger_log.exception("SELF-CHECK 兜底入队即写失败 conv=%s", conversation_id)
+                        if _cm2:
+                            _merge_conv_meta_from_redis_meta_key(_cm2, redis_client_user, key)
+                            _rid2 = str(_cm2.get("active_chat_v2_run_id") or "").strip()
+                            if _rid2:
+                                _r2 = await _chat_v2_get_run(user_id, conversation_id, _rid2)
+                                if _r2 is not None and await _r2.is_active():
+                                    _landed = True
+                    except Exception:
+                        pass
+            if not _landed:
+                _bg_trigger_log.warning(
+                    "SELF-CHECK 自调用未落地 conv=%s pending_left=%s self_call_raised=%s",
+                    conversation_id, _pending_left, _self_call_raised,
+                )
+                if not bool(conv.get("encrypted")):
+                    try:
+                        _fb_n = await asyncio.to_thread(
+                            _persist_pending_task_events_now, user_id, conversation_id
+                        )
+                        if _fb_n:
+                            _bg_trigger_log.info(
+                                "SELF-CHECK 兜底入队即写 conv=%s events=%s", conversation_id, _fb_n,
+                            )
+                    except Exception:
+                        _bg_trigger_log.exception("SELF-CHECK 兜底入队即写失败 conv=%s", conversation_id)
     except Exception:
         pass
 
@@ -9969,6 +10084,13 @@ async def ws_executor(websocket: WebSocket):
                     )
                 except Exception as _e:
                     logger.warning(f"notify task_status(running) failed task={bg_tid}: {_e}")
+                # 可靠投递 ack：让执行端 outbox 删掉 {task_id}|started 条目、停止重放（SADD 已幂等）。
+                try:
+                    await websocket.send_json(
+                        {"type": "task_event_ack", "task_id": bg_tid, "event": "started"}
+                    )
+                except Exception:
+                    pass
                 continue
             if data.get("type") == "task_finished":
                 # 执行端后台任务完成的异步推送：脱离当前 run_tool，不经投递中枢（link）。
@@ -9979,10 +10101,33 @@ async def ws_executor(websocket: WebSocket):
                     if bg_tid:
                         logger.warning(f"task_finished missing routing fields, dropped: task_id={bg_tid}")
                     continue
-                dedup_key = f"task_finished_dedup:{bg_tid}"
+                # —— 幂等副作用（每次都做，含重连重发）：从会话运行集 + 设备索引移除 + 回 ack ——
+                # 关键：SREM 与 ack 必须在 dedup 闸**之前**无条件执行。否则首投若 SREM 没落地（进程被
+                # --reload 打断 / SREM 抛错 / conversation_id 不一致打错 key），之后的重投都在 dedup 处
+                # continue 永远清不掉 running 集 → 任务卡成僵尸（99e3bffc 根因）。ack 同理每次都回，让
+                # 执行端 outbox 删掉 {task_id}|finished、停止重放；否则可靠投递会无限重发。
+                try:
+                    remove_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                    remove_running_bg_task_device_index(
+                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                    )
+                except Exception as _e:
+                    logger.warning(f"remove_running_bg_task(idempotent) failed task={bg_tid}: {_e}")
+                try:
+                    await websocket.send_json(
+                        {"type": "task_event_ack", "task_id": bg_tid, "event": "finished"}
+                    )
+                except Exception:
+                    pass
+                # dedup 按 (task_id, phase) 复合：常规任务无 phase → key 不变；两阶段事件
+                # （browser_download 的 started/done 现用**同一** task_id 让前端 ⏳ 圆点按 id 配对）
+                # 靠 phase 区分，两条都能处理，不会把 done 当成 started 的重连重发丢弃。
+                _evt_phase = str(data.get("phase") or "").strip()
+                dedup_key = f"task_finished_dedup:{bg_tid}" + (f":{_evt_phase}" if _evt_phase else "")
                 try:
                     if not redis_client_user.set(dedup_key, "1", nx=True, ex=604800):
-                        # 已处理过——重连重发的情况，直接丢
+                        # 已处理过（重连重发）——运行集/索引已在上面幂等移除、ack 已回；
+                        # 写完成消息 / 唤醒这类不可重复副作用不再走一遍。
                         continue
                 except Exception as _e:
                     logger.warning(f"task_finished dedup setnx failed task={bg_tid}: {_e}")
@@ -15386,6 +15531,7 @@ register_admin_routes(
     app,
     _current_user_id_impl=get_current_user_id,
     ADMIN_USER_IDS=ADMIN_USER_IDS,
+    SERVER_EXECUTOR_DEVICE_ID=_CONFIG_SERVER_EXECUTOR_DEVICE_ID,
     FLOPS_ADMIN_VISION_TEST_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_IMAGE_URL,
     FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL,
     FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT=FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,

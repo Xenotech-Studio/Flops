@@ -266,6 +266,10 @@ export default function CowriterFlowDocTreeSidebar({
   const [expanded, setExpanded] = useState(() => new Set());
   const treeListRef = useRef(null);
   const [query, setQuery] = useState("");
+  const searchInputRef = useRef(null);
+  useEffect(() => {
+    if (open && presentation === "dialog") searchInputRef.current?.focus();
+  }, [open, presentation]);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteValue, setPasteValue] = useState("");
   const [pasteError, setPasteError] = useState(null);
@@ -501,6 +505,7 @@ export default function CowriterFlowDocTreeSidebar({
             <div className="cowriter-flowdoc-tree-search">
               <Search className="cowriter-flowdoc-tree-search-icon" size={14} strokeWidth={2} aria-hidden />
               <input
+                ref={searchInputRef}
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}

@@ -70,6 +70,13 @@ FLOWDRIVE_API_BASE = ""
 # 这里仅给出最小示例
 ADMIN_USER_IDS = ("steven",)
 
+# 跑着这个后端的那台机器上的 Flops 执行端 device_id（形如 "dev_xxxxxxxx…"）。
+# 用途：管理后台「能力测试」页的「查看源码」按钮——在 Flops 内建浏览器里点它，会请求在 Cocoder 中打开
+# **本机**仓库里的模型配置文件（backend/agent/llm_system/model_config.py），这个 id 告诉客户端
+# "那个文件在哪台执行端上"。留空 / 不配 = 不传设备，客户端按浏览器标签页所在设备解析（通常不是服务器）。
+# 取值：服务器上 `~/.flops-desktop/config.json` 的 device_id。
+SERVER_EXECUTOR_DEVICE_ID = ""
+
 # --------------------
 # 执行端技能安装（ClawHub 等）：install_skill_on_executor（须打开 /tools/skills）
 # --------------------

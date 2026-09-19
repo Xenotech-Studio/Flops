@@ -54,6 +54,7 @@ def get_current_user_id(
     )
 from agent.conversation_system.data import hybrid_store
 from agent.conversation_system.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
+from subsystems.admin_system.llm_analytics import get_llm_analytics
 import litellm
 
 router = APIRouter()
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     # （TYPE_CHECKING 恒 False），既不产生绑定也不改变“注入前引用即 NameError”的
     # 既有语义；check_admin_deps.py 已同步识别并跳过本分支，注入完整性检查不受影响。
     ADMIN_USER_IDS: Any
+    SERVER_EXECUTOR_DEVICE_ID: Any
     FLOPS_ADMIN_VISION_TEST_IMAGE_URL: Any
     FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL: Any
     FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT: Any
@@ -259,6 +261,24 @@ async def admin_reload_server(
         "triggered_by": user_id,
         "triggered_at": triggered_at,
     }
+
+
+@router.get("/api/admin/llm-analytics")
+async def admin_llm_analytics(
+    days: int = Query(7, ge=1, le=31),
+    model: str = Query("", max_length=256),
+    refresh: bool = Query(False),
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """Aggregated LLM budget/latency telemetry for the admin dashboard.
+
+    The worker SCANs Redis only on an expired (five minute) cache entry.  The
+    response is deliberately aggregate-only; neither message contents nor IDs
+    are read into the response.
+    """
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    return await asyncio.to_thread(get_llm_analytics, redis_client_user, days, model, refresh)
 
 
 @router.get("/api/admin/users")
@@ -1713,6 +1733,54 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     return subject_reply, thinking_trace, thinking_seconds
 
 
+def _vision_test_source_block(user_id: str) -> Dict[str, Any]:
+    """「查看源码」按钮要的一切：
+      file / line / model_lines —— 静态模型表在本机仓库里的位置（model_config.static_catalog_source_locations）
+      device_id / device_name / device_visible / device_online —— 本机执行端（只从 config.py 的
+        SERVER_EXECUTOR_DEVICE_ID 读，没配就是空串：前端调 showDocument 时不传 deviceId）。
+        visible/online 按**当前管理员**名下的执行端表判：id 不在他名下时客户端会静默忽略这个 deviceId、
+        退回按标签页所在设备解析——那会打开错误机器上的目录选择框，所以前端据此把按钮禁用并提示。
+    读不到位置（打包等）只影响定位，不抛。"""
+    from agent.llm_system.model_config import static_catalog_source_locations
+
+    loc: Dict[str, Any]
+    try:
+        loc = static_catalog_source_locations()
+    except Exception:
+        loc = {"file": "", "line": None, "model_lines": {}}
+    device_id = str(SERVER_EXECUTOR_DEVICE_ID or "").strip()
+    device_name = ""
+    device_visible = False
+    device_online = False
+    if device_id:
+        # visible = 注册在当前管理员名下（离线也算）；online 另看在线表
+        try:
+            raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}") if redis_client_user else None
+            if raw:
+                device_visible = True
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    device_name = str(cast(Dict[str, Any], payload).get("device_name") or "").strip()
+        except Exception:
+            pass
+        if device_visible:
+            try:
+                device_online = any(
+                    str(ex.get("device_id") or "").strip() == device_id for ex in _list_online_local_executors(user_id)
+                )
+            except Exception:
+                device_online = False
+    return {
+        "file": loc.get("file") or "",
+        "line": loc.get("line"),
+        "model_lines": loc.get("model_lines") or {},
+        "device_id": device_id,
+        "device_name": device_name,
+        "device_visible": device_visible,
+        "device_online": device_online,
+    }
+
+
 @router.get("/api/admin/vision-test/catalog")
 async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id)):
     """管理员：视觉测试用模型清单（与设置页全量 catalog 一致：静态 + 在线 flops）及当前测试图、裁判模型。"""
@@ -1764,6 +1832,9 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         )
     return {
         "models": models,
+        # 「查看源码」：静态模型表在本机仓库里的位置 + 本机执行端。前端在 Flops 内建浏览器里据此调
+        # window.flops.showDocument 把文件在 Cocoder 打开（见 FlopsDesktop/docs/cobrowser-web-api.md）。
+        "source": _vision_test_source_block(user_id),
         "image_url": FLOPS_ADMIN_VISION_TEST_IMAGE_URL,
         "text_reading_image_url": FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL,
         "judge_model_logical": FLOPS_VISION_TEST_JUDGE_MODEL,
@@ -2730,5 +2801,3 @@ async def admin_context_compress_detail(
         }
 
     return await asyncio.to_thread(_sync_load_cc_detail)
-
-

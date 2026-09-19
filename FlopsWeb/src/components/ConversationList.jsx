@@ -279,7 +279,7 @@ export default function ConversationList({
   // 用 ref 持有，避免回调身份变化导致 inbox SSE effect 重订阅
   const onConversationRunRef = useRef(onConversationRun);
   onConversationRunRef.current = onConversationRun;
-  const { token, getAuthHeaders, user } = useAuthContext();
+  const { authenticated, getAuthHeaders, user } = useAuthContext();
   const userIdForCache = user?.id ? String(user.id) : null;
   /**
    * SWR seed：上次拉到的 conversations / projects / foldersByProject 在 localStorage 里有一份镜像，
@@ -419,7 +419,7 @@ export default function ConversationList({
   }, []);
 
   useEffect(() => {
-    if (!token) return;
+    if (!authenticated) return;
     loadConversations();
 
     const handleUpdate = () => {
@@ -432,11 +432,11 @@ export default function ConversationList({
       window.removeEventListener('conversation-updated', handleUpdate);
       window.removeEventListener('conversation-changed', handleUpdate);
     };
-  }, [token]);
+  }, [authenticated]);
 
   /** 加载 FlowTask 项目；监听 flowtask-projects-changed 事件触发刷新 */
   useEffect(() => {
-    if (!token) return;
+    if (!authenticated) return;
     let cancelled = false;
     const load = async () => {
       try {
@@ -471,7 +471,7 @@ export default function ConversationList({
       cancelled = true;
       window.removeEventListener('flowtask-projects-changed', handleChanged);
     };
-  }, [token, getAuthHeaders]);
+  }, [authenticated, getAuthHeaders]);
 
   /** 拉单个项目的子文件夹列表；失败时不抛，仅置空。 */
   const loadFoldersForProject = useCallback(
@@ -497,7 +497,7 @@ export default function ConversationList({
 
   /** 项目集合变化时：批量拉 folders；并监听 flowtask-folders-changed 触发增量刷新 */
   useEffect(() => {
-    if (!token) return undefined;
+    if (!authenticated) return undefined;
     let cancelled = false;
     const ids = projects.map((p) => String(p?.id || '')).filter(Boolean);
     if (ids.length === 0) {
@@ -546,7 +546,7 @@ export default function ConversationList({
       window.removeEventListener('flowtask-folders-changed', handleChanged);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projects, token]);
+  }, [projects, authenticated]);
 
   /**
    * 侧栏 inbox SSE：常驻长连推送 running / unread / 结构变化（sidebar_refresh）。
@@ -555,7 +555,7 @@ export default function ConversationList({
    * 补齐断开期间漏掉的状态。组件卸载 / token 变化时 cancelled=true + abort 当前 AC，定时器一并清掉。
    */
   useEffect(() => {
-    if (!token) return undefined;
+    if (!authenticated) return undefined;
     let cancelled = false;
     let attempt = 0;
     let activeAc = null;
@@ -761,7 +761,7 @@ export default function ConversationList({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [authenticated]);
 
   const persistArchived = useCallback((nextSet) => {
     setArchivedConversationIds(nextSet);
@@ -844,7 +844,7 @@ export default function ConversationList({
    * 父 K_conv —— 不需要用户「打开过」父对话。真拿不到（父被删）就跳过，保持锁定态。
    */
   const autoMintFromList = useCallback(async (rawList) => {
-    if (!token || !Array.isArray(rawList) || rawList.length === 0) return;
+    if (!authenticated || !Array.isArray(rawList) || rawList.length === 0) return;
     try {
       const minted = await autoMintPreMintChildren(rawList, {
         fetchConvMeta: async (cid) => {
@@ -880,7 +880,7 @@ export default function ConversationList({
     } catch (e) {
       console.warn('[auto-mint] 列表扫描失败（不影响列表显示）:', e?.message || e);
     }
-  }, [token, getAuthHeaders]);
+  }, [authenticated, getAuthHeaders]);
 
   /** loadConversations 定义在下面、autoMintFromList 又要回调它 —— 用 ref 绕开 TDZ。 */
   const loadConversationsRef = useRef(null);

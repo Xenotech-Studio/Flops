@@ -10,11 +10,13 @@ import {
   ChevronDown,
   Ban,
   RotateCcw,
+  FileCode2,
 } from 'lucide-react';
 import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
 import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
+import AdminLlmAnalytics from '../components/AdminLlmAnalytics.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
@@ -1021,7 +1023,50 @@ const DEFAULT_ADMIN_FILTERS = {
   resourceNodes: { column: '', value: '' },
   clawhubHot: { column: '', value: '' },
   visionTest: { column: '', value: '' },
+  llmAnalytics: { column: '', value: '' },
 };
+
+/** 侧栏仅重组既有 tab；tab / URL / 加载逻辑仍由原有 activeTab 负责。 */
+const ADMIN_NAV_GROUPS = [
+  {
+    id: 'tables', label: '数据表',
+    tabs: ['users', 'conversations', 'messages', 'contextCompress'],
+  },
+  { id: 'caches', label: '缓存表', tabs: [], empty: '暂无独立缓存表' },
+  {
+    id: 'subsystems', label: '子系统',
+    tabs: ['resourceNodes', 'clawhubHot', 'flopsHub'],
+  },
+  {
+    id: 'releases', label: '版本发布',
+    tabs: ['desktop', 'android', 'cli', 'rnDesktop', 'rnCli'],
+  },
+  {
+    id: 'monitoring', label: '统计与监控',
+    tabs: ['llmAnalytics', 'visionTest', 'server'],
+  },
+];
+const ADMIN_SIDEBAR_GROUPS_LS_KEY = 'flops:admin-sidebar-groups';
+
+function adminNavGroupForTab(tab) {
+  return ADMIN_NAV_GROUPS.find((group) => group.tabs.includes(tab))?.id || 'tables';
+}
+
+function readAdminSidebarExpandedGroups(fallbackGroupId) {
+  const allowed = new Set(ADMIN_NAV_GROUPS.map((group) => group.id));
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return new Set([fallbackGroupId]);
+  }
+  try {
+    const raw = window.localStorage.getItem(ADMIN_SIDEBAR_GROUPS_LS_KEY);
+    if (raw == null) return new Set([fallbackGroupId]);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set([fallbackGroupId]);
+    return new Set(parsed.filter((groupId) => typeof groupId === 'string' && allowed.has(groupId)));
+  } catch {
+    return new Set([fallbackGroupId]);
+  }
+}
 
 /** 首屏与带 query 直链时，tab/筛选与 URL 一致，避免后一个 useEffect 仍用 initial activeTab=users 误载全量 */
 function getInitialAdminStateFromUrl() {
@@ -1253,6 +1298,10 @@ function Admin() {
   const [releaseChangelogModal, setReleaseChangelogModal] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState(() => urlInit.activeTab);
+  // 首屏优先恢复本机偏好；没有偏好时仅展开当前入口所属分组。
+  const [expandedNavGroups, setExpandedNavGroups] = useState(
+    () => readAdminSidebarExpandedGroups(adminNavGroupForTab(urlInit.activeTab)),
+  );
   const [resourceNodes, setResourceNodes] = useState([]);
   const [resourceNodesError, setResourceNodesError] = useState('');
   const [resourceNodeTestLoading, setResourceNodeTestLoading] = useState(false);
@@ -1291,6 +1340,8 @@ function Admin() {
   const [visionSaveLlmLogs, setVisionSaveLlmLogs] = useState(true);
   /** 视觉测试：能力图标右键菜单 —— { open, x, y, modelId, testKind, label }。同时只显示一个。 */
   const [visionCapMenu, setVisionCapMenu] = useState({ open: false });
+  /** 「查看源码」：{ busy, msg }。只在 Flops 内建浏览器里有意义（window.flops.showDocument 存在时才渲染按钮）。 */
+  const [visionSourceJump, setVisionSourceJump] = useState({ busy: false, msg: '' });
   /** ClawHub 热榜 Redis 缓存（管理端） */
   const [clawhubHotCache, setClawhubHotCache] = useState({
     loading: false,
@@ -2791,6 +2842,59 @@ function Admin() {
     [getAuthHeaders, searchParams, setSearchParams, startTabLoading, endTabLoading],
   );
 
+  /** 只在 Flops 内建浏览器里存在（顶层 frame）；普通浏览器 / iframe 里为 false → 不渲染「查看源码」。
+   *  协议见 FlopsDesktop/docs/cobrowser-web-api.md（window.flops.showDocument，形状同 LSP window/showDocument）。 */
+  const flopsShowDocumentAvailable =
+    typeof window !== 'undefined' && typeof window.flops?.showDocument === 'function';
+  /** catalog 的 source 块：{ file, line, model_lines, device_id, device_name, device_visible, device_online }。
+   *  device_id 只来自服务器 config.py 的 SERVER_EXECUTOR_DEVICE_ID；没配就是空串 → 调用时不传 deviceId。 */
+  const visionSource = visionCatalog?.source || null;
+  /** 配了 device_id 但它不在当前管理员名下（或离线）：客户端会静默忽略这个 deviceId、退回按标签页所在设备解析，
+   *  那会打开错误机器上的目录选择框 —— 所以直接禁用并说明原因。没配 device_id 时不涉及这项判断。 */
+  const visionSourceDeviceBlocked =
+    !!visionSource?.device_id && (!visionSource.device_visible || !visionSource.device_online);
+  const visionSourceDisabledReason = !visionSource?.file
+    ? '服务端未返回源码位置'
+    : visionSource.device_id && !visionSource.device_visible
+      ? `服务器执行端 ${visionSource.device_id} 不在你的设备列表里（需用你的账号登录该执行端）`
+      : visionSource.device_id && !visionSource.device_online
+        ? `服务器执行端 ${visionSource.device_name || visionSource.device_id} 当前离线`
+        : '';
+  /** 在 Flops 的 Cocoder 里打开模型配置源码（服务器仓库里的 model_config.py），line 为 1 基行号（可空）。 */
+  const openVisionSource = useCallback(
+    async (line) => {
+      if (!flopsShowDocumentAvailable || !visionSource?.file || visionSourceDeviceBlocked) return;
+      setVisionSourceJump({ busy: true, msg: '请在 Flops 里确认…' });
+      try {
+        const params = { path: visionSource.file };
+        if (visionSource.device_id) params.deviceId = visionSource.device_id;
+        const ln = Number(line);
+        if (Number.isFinite(ln) && ln >= 1) {
+          // 协议是零基行号（同 LSP）；后端给的是 1 基
+          params.selection = { start: { line: ln - 1, character: 0 }, end: { line: ln - 1, character: 0 } };
+        }
+        const res = await window.flops.showDocument(params);
+        let msg;
+        if (res?.success) msg = '已在 Cocoder 中打开';
+        else if (res?.reason === 'declined') msg = '未打开（未确认）';
+        else if (res?.reason === 'busy') msg = '上一个请求还在等待确认';
+        else if (res?.reason === 'timeout') msg = '等待确认超时';
+        else if (res?.reason === 'not-found') msg = '服务器上不存在该文件';
+        else msg = `无法打开：${res?.reason || 'unknown'}`;
+        setVisionSourceJump({ busy: false, msg });
+      } catch {
+        setVisionSourceJump({ busy: false, msg: '无法打开' });
+      }
+    },
+    [flopsShowDocumentAvailable, visionSource, visionSourceDeviceBlocked],
+  );
+  // 结果提示几秒后自动消失，别一直挂在工具条上
+  useEffect(() => {
+    if (!visionSourceJump.msg || visionSourceJump.busy) return undefined;
+    const t = setTimeout(() => setVisionSourceJump({ busy: false, msg: '' }), 4000);
+    return () => clearTimeout(t);
+  }, [visionSourceJump]);
+
   const loadVisionCatalog = useCallback(async () => {
     setVisionCatalogLoading(true);
     setVisionCatalogError('');
@@ -3079,7 +3183,7 @@ function Admin() {
       loadContextCompress(filterColumn, filterValue);
     } else if (activeTab === 'visionTest') {
       loadVisionCatalog();
-    } else if (activeTab === 'flopsHub' || activeTab === 'server') {
+    } else if (activeTab === 'llmAnalytics' || activeTab === 'flopsHub' || activeTab === 'server') {
       // 自管面板（FlopsHubAdminPanel / 服务器管理）各自在面板内拉数据，不走 loadData，
       // 也就保持上面默认的 setLoading(false)，避免触发 4 个无关的 users/conversations 查询。
     } else {
@@ -3291,6 +3395,28 @@ function Admin() {
     }));
     updateSearchParams(tab, tabFilters ? tabFilters.column : '', tabFilters ? tabFilters.value : '');
   };
+
+  const toggleNavGroup = (groupId) => {
+    // 当前页入口不能被收起，避免导航丢失当前上下文。
+    if (groupId === adminNavGroupForTab(activeTab)) return;
+    setExpandedNavGroups((previous) => {
+      const next = new Set(previous);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    try {
+      window.localStorage?.setItem(
+        ADMIN_SIDEBAR_GROUPS_LS_KEY,
+        JSON.stringify([...expandedNavGroups]),
+      );
+    } catch {
+      // 隐私模式 / 配额异常时保留当前内存态，不影响导航。
+    }
+  }, [expandedNavGroups]);
 
   // 处理查看对话内容
   const handleViewConversationMessages = (conversationId) => {
@@ -3602,6 +3728,24 @@ function Admin() {
     return [];
   };
 
+  const navLabels = {
+    users: `用户列表 (${users.length})`,
+    conversations: `对话列表 (${conversationsTotal})`,
+    messages: `消息列表 (${messagesTotal})`,
+    contextCompress: `上下文压缩 (${contextCompressTotal})`,
+    resourceNodes: `资源节点 (${resourceNodes.length})`,
+    clawhubHot: 'ClawHub 热榜缓存',
+    flopsHub: 'FlopsHub',
+    desktop: `桌面端版本 (${desktopReleasesByVersion.length})`,
+    android: `Android 版本 (${androidReleases.length})`,
+    cli: `CLI / Headless (${cliReleases.length})`,
+    rnDesktop: `资源节点桌面 (${rnDesktopReleasesByVersion.length})`,
+    rnCli: `资源节点 CLI (${rnCliReleases.length})`,
+    llmAnalytics: 'LLM 分析',
+    visionTest: '能力测试',
+    server: '服务器管理',
+  };
+
   return (
     <div className="admin-container">
       <div className="admin-header">
@@ -3616,110 +3760,45 @@ function Admin() {
       <div className="admin-body">
         <aside className="admin-sidebar" aria-label="管理模块">
           <nav className="admin-tabs admin-tabs--sidebar">
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'users' ? 'active' : ''}`}
-              onClick={() => handleTabChange('users')}
-            >
-              用户列表 ({users.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'conversations' ? 'active' : ''}`}
-              onClick={() => handleTabChange('conversations')}
-            >
-              对话列表 ({conversationsTotal})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'messages' ? 'active' : ''}`}
-              onClick={() => handleTabChange('messages')}
-            >
-              消息列表 ({messagesTotal})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'contextCompress' ? 'active' : ''}`}
-              onClick={() => handleTabChange('contextCompress')}
-            >
-              上下文压缩 ({contextCompressTotal})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'resourceNodes' ? 'active' : ''}`}
-              onClick={() => handleTabChange('resourceNodes')}
-            >
-              资源节点 ({resourceNodes.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'visionTest' ? 'active' : ''}`}
-              onClick={() => handleTabChange('visionTest')}
-            >
-              能力测试
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'clawhubHot' ? 'active' : ''}`}
-              onClick={() => handleTabChange('clawhubHot')}
-            >
-              ClawHub 热榜缓存
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'desktop' ? 'active' : ''}`}
-              onClick={() => handleTabChange('desktop')}
-            >
-              桌面端版本 ({desktopReleasesByVersion.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'android' ? 'active' : ''}`}
-              onClick={() => handleTabChange('android')}
-            >
-              Android 版本 ({androidReleases.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'cli' ? 'active' : ''}`}
-              onClick={() => handleTabChange('cli')}
-            >
-              CLI / Headless ({cliReleases.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'rnDesktop' ? 'active' : ''}`}
-              onClick={() => handleTabChange('rnDesktop')}
-            >
-              资源节点桌面 ({rnDesktopReleasesByVersion.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'rnCli' ? 'active' : ''}`}
-              onClick={() => handleTabChange('rnCli')}
-            >
-              资源节点 CLI ({rnCliReleases.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'flopsHub' ? 'active' : ''}`}
-              onClick={() => handleTabChange('flopsHub')}
-            >
-              FlopsHub
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === 'server' ? 'active' : ''}`}
-              onClick={() => handleTabChange('server')}
-            >
-              服务器管理
-            </button>
+            {ADMIN_NAV_GROUPS.map((group) => {
+              const activeGroup = adminNavGroupForTab(activeTab) === group.id;
+              const expanded = activeGroup || expandedNavGroups.has(group.id);
+              return (
+                <section className="admin-nav-group" key={group.id}>
+                  <button
+                    type="button"
+                    className="admin-nav-group-title"
+                    aria-expanded={expanded}
+                    aria-disabled={activeGroup}
+                    onClick={() => toggleNavGroup(group.id)}
+                  >
+                    <span>{group.label}</span>
+                    <ChevronDown size={14} className={expanded ? 'is-expanded' : ''} />
+                  </button>
+                  {expanded && (
+                    <div className="admin-nav-group-items">
+                      {group.tabs.map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          className={`tab-button ${activeTab === tab ? 'active' : ''}`}
+                          onClick={() => handleTabChange(tab)}
+                        >
+                          {navLabels[tab]}
+                        </button>
+                      ))}
+                      {group.empty && <p className="admin-nav-group-empty">{group.empty}</p>}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
           </nav>
         </aside>
         <div className="admin-main">
       {/* 筛选UI（flopsHub / server 为纯自定义面板，无数据表，不渲染筛选工具栏；
           否则会读未在 DEFAULT_ADMIN_FILTERS 注册的 filters[activeTab] 而崩溃） */}
-      {activeTab !== 'flopsHub' && activeTab !== 'server' && (
+      {activeTab !== 'llmAnalytics' && activeTab !== 'flopsHub' && activeTab !== 'server' && (
       <div className="admin-filters">
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
@@ -3901,6 +3980,9 @@ function Admin() {
           <div className="loading">加载中...</div>
         ) : (
           <div className="admin-content-body">
+            {activeTab === 'llmAnalytics' && (
+              <AdminLlmAnalytics getAuthHeaders={getAuthHeaders} />
+            )}
             {activeTab === 'resourceNodes' && (
               <div className="admin-resource-nodes-workspace">
                 {resourceNodesError ? (
@@ -4612,6 +4694,27 @@ function Admin() {
                   >
                     {visionCatalogLoading ? '刷新中…' : '刷新模型列表'}
                   </button>
+                  {/* 只在 Flops 内建浏览器里出现：在 Cocoder 里打开服务器仓库的模型配置文件（AVAILABLE_LITELLM_MODEL_MAP）。 */}
+                  {flopsShowDocumentAvailable && visionSource?.file ? (
+                    <>
+                      <button
+                        type="button"
+                        className="admin-rn-btn admin-rn-btn--secondary admin-vision-test-source-btn"
+                        onClick={() => openVisionSource(visionSource.line)}
+                        disabled={visionSourceJump.busy || visionSourceDeviceBlocked}
+                        title={
+                          visionSourceDisabledReason ||
+                          `在 Flops 的 Cocoder 中打开${visionSource.device_name ? ` ${visionSource.device_name} 上的` : ''} model_config.py（AVAILABLE_LITELLM_MODEL_MAP）`
+                        }
+                      >
+                        <FileCode2 size={14} aria-hidden />
+                        <span>{visionSourceJump.busy ? '等待确认…' : '查看源码'}</span>
+                      </button>
+                      {visionSourceJump.msg ? (
+                        <span className="admin-vision-test-source-msg">{visionSourceJump.msg}</span>
+                      ) : null}
+                    </>
+                  ) : null}
                   <label className="admin-vision-test-toggle">
                     <input
                       type="checkbox"
@@ -4769,6 +4872,21 @@ function Admin() {
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-mono">
                                   {mid}
+                                  {flopsShowDocumentAvailable && visionSource?.model_lines?.[mid] ? (
+                                    <button
+                                      type="button"
+                                      className="admin-vision-test-source-row-btn"
+                                      onClick={() => openVisionSource(visionSource.model_lines[mid])}
+                                      disabled={visionSourceJump.busy || visionSourceDeviceBlocked}
+                                      title={
+                                        visionSourceDisabledReason ||
+                                        `在 Cocoder 中打开 model_config.py 第 ${visionSource.model_lines[mid]} 行（该模型的配置行）`
+                                      }
+                                      aria-label="查看该模型的源码行"
+                                    >
+                                      <FileCode2 size={12} aria-hidden />
+                                    </button>
+                                  ) : null}
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
                                   <ModelCapabilityIcons

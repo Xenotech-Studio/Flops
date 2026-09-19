@@ -40,9 +40,8 @@ if TYPE_CHECKING:
 
 from agent.llm_system.auxiliary_model import (
     temperature_kwargs as _temperature_kwargs,
+    auxiliary_task_litellm_bundle as _auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
-    get_litellm_api_key as _get_litellm_api_key,
-    get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
 )
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from agent.llm_system.model_config import get_user_selected_model
@@ -436,8 +435,12 @@ def review_sensitive_local_command(
         }
 
     main_model = get_user_selected_model(user_id) if user_id else ""
+    # 重新挂回主模型 owner：否则 BYOK 用户（zhipu-coding / compshare-coding 等纯订阅套餐，
+    # 后台本不配 key）解析出空 api_key，安全检察员静默退化为本地回退决策（与 smart_summary /
+    # title_agent 同因，见两者同款修复）。
+    _bundle = _auxiliary_task_litellm_bundle(main_model, "sensitive")
     auxiliary_model = _get_auxiliary_model_id(main_model, "sensitive")
-    api_key = _get_litellm_api_key(auxiliary_model)
+    api_key = _bundle.api_key
     if not api_key or not str(api_key).strip():
         return _fallback_sensitive_review(command, matched_rules, "安全检察员模型不可用；")
 
@@ -528,7 +531,10 @@ def review_sensitive_local_command(
                     "temperature": 0,
                 },
             )
-        _lm_model, _lm_kw = _get_litellm_model_and_kwargs(auxiliary_model)
+        _lm_model = _bundle.litellm_model
+        _lm_kw: Dict[str, Any] = {"api_key": _bundle.api_key or None}
+        if _bundle.api_base:
+            _lm_kw["api_base"] = _bundle.api_base
         _safety_msgs: List[Mapping[str, Any]] = [
             {"role": "system", "content": inspector_system_prompt},
             {"role": "user", "content": inspector_user_prompt},
