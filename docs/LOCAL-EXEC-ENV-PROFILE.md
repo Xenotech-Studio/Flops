@@ -89,6 +89,7 @@ execute_tool（Flops/server.py）
 - **先校验、再决定分叉路径**；两条路径看到的字段语义一致。
 - 旧版路径包装**后**扫描（扫到的即是发给执行端真正会跑的那一行）；新版路径扫描作用在原始 `command`，但因为字段已严格校验，无法把危险命令藏进 profile 字段。
 - double-check 通过后重试路径（`approved_args = dict(parsed_tool_args) + __double_check_approved=True`）会**再跑一次**该分叉流程，幂等。
+- `__double_check_approved` **只由服务端在用户批准后注入**：`flops_runner._stage_tool_slot` 会把模型自带的所有 `__` 前缀键在入口剥掉（`_strip_model_internal_args`），`/api/tools/test[.stream]` 直连通道同样剥。模型能自带就等于自批准，扫描与确认会一起失效。
 
 ### 3.2 OS 识别来源
 
@@ -110,7 +111,7 @@ execute_tool（Flops/server.py）
 ### 4.1 旧版执行端 → 新版服务端
 
 - 服务端检测 `executor.command.env_profile` 不在 `executor_caps` → 就地包装并**弹出** `conda_env` / `conda_prefix` / `venv`。
-- 发往执行端 WebSocket 的 `run_tool.arguments` 字典只含既有字段（`command` / `cwd` / `timeout_seconds` / `executor_id` / `description` / `__double_check_approved`）。
+- 发往执行端 WebSocket 的 `run_tool.arguments` 字典只含既有字段（`command` / `cwd` / `timeout_seconds` / `executor_id` / `description` / `__double_check_approved`）。其中 `__double_check_approved` 一律是服务端批准后注入的（见 §3.1 末条），不会来自模型参数或直连 API 的调用方。
 - 执行端代码完全无感，按既有逻辑跑。
 
 ### 4.2 新版执行端 → 旧版服务端
