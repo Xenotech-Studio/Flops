@@ -19,6 +19,7 @@ FLOPS_CONTEXT_*/FLOPS_TOK_*/... 键"），这样 compress.py 的 ``_cfg_*`` 读�
 """
 from __future__ import annotations
 
+import asyncio
 import sys
 from typing import Any, Dict, List
 
@@ -104,6 +105,45 @@ def test_assistant_projection_weight_includes_reasoning_once() -> None:
         - cfg.assistant_projection_char_weight(base, unit="token")
         == expected
     )
+
+
+def test_emergency_wire_trim_overrides_exempt_tool_without_breaking_protocol() -> None:
+    """硬闸失败时 doc_read 也必须让位于供应商窗口；历史原文不在这里改写。"""
+    original = "文档正文" * 10_000
+    messages = [
+        {
+            "role": "assistant",
+            "content": "准备编辑",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "doc_read", "arguments": "{}"}}],
+            "reasoning_content": "思考" * 10_000,
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": original},
+    ]
+    wire, trimmed = old.emergency_trim_wire_messages(messages, max_chars_per_field=800)
+    assert trimmed == 2
+    assert wire[0]["tool_calls"] == messages[0]["tool_calls"]
+    assert wire[1]["tool_call_id"] == "call_1"
+    assert len(wire[0]["reasoning_content"]) <= 800
+    assert len(wire[1]["content"]) <= 800
+    assert messages[1]["content"] == original, "emergency trim must never mutate canonical history"
+
+
+def test_hard_drain_reports_failure_instead_of_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无可继续的 summary plan 时，调用方必须得到 False，而不是继续照发。"""
+    monkeypatch.setattr(old, "context_compress_enabled", lambda: True)
+    monkeypatch.setattr(old, "verbatim_hard_max_tokens", lambda _model: 100)
+    monkeypatch.setattr(old, "combined_projection_decision_tokens", lambda *_a, **_k: 101)
+    monkeypatch.setattr(old, "borrow_inflight_compaction_task", lambda *_a: None)
+    monkeypatch.setattr(old, "_run_compaction_worker_sync", lambda **_k: {"status": "no_plan"})
+    monkeypatch.setattr(old, "refresh_compaction_state_from_redis", lambda *_a: False)
+    monkeypatch.setattr(old, "repair_stale_context_summary", lambda *_a, **_k: False)
+    monkeypatch.setattr(old, "_plan_new_compaction", lambda *_a, **_k: None)
+    assert asyncio.run(
+        old.await_context_compaction_if_past_hard_limit(
+            user_id="u", conversation_id="c", redis_client=object(), redis_key="k",
+            meta={"messages": []}, main_model_id="test", max_drain_rounds=1,
+        )
+    ) is False
 
 
 def test_combined_projection_prefers_cjk_aware_fixed_overhead_tokens() -> None:

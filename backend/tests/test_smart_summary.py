@@ -209,7 +209,10 @@ def test_summary_retries_without_response_format_when_unsupported(monkeypatch):
         ))])
 
     monkeypatch.setattr(S, "get_auxiliary_model_id", lambda *_args: "aux-model")
-    monkeypatch.setattr(S, "get_litellm_model_and_kwargs", lambda _model: ("provider/model", {}))
+    monkeypatch.setattr(
+        S, "auxiliary_task_litellm_bundle",
+        lambda *_args: SimpleNamespace(litellm_model="provider/model", api_key="k", api_base=None),
+    )
     monkeypatch.setattr(S, "temperature_kwargs", lambda *_args: {})
     monkeypatch.setattr(S.litellm, "completion", completion)
     monkeypatch.setattr(S, "parse_usage_from_chunk_or_response", lambda _response: None)

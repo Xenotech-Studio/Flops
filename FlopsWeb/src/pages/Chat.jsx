@@ -781,7 +781,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const conversationId =
     routeConversationId !== undefined ? routeConversationId : params.conversationId;
   const navigate = useNavigate();
-  const { user, token, getAuthHeaders, logout } = useAuthContext();
+  const { user, token, authenticated, getAuthHeaders, logout } = useAuthContext();
   const { showTokenUsageInChat, usageCurrencyDisplay, ttsAutoplay, setTtsAutoplay } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
   const conversationIdRef = useRef(conversationId);
@@ -1437,11 +1437,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 取对话顶层 meta（加密解密辅助用）。同上，须在授权回调之前定义避免 TDZ。 */
   const fetchConvMetaForCrypto = useCallback(async (cid) => {
     const id = String(cid || '').trim();
-    if (!id || !token) return null;
+    if (!id || !authenticated) return null;
     const res = await fetch(buildConversationMetaUrl(id), { headers: getAuthHeaders() });
     if (!res.ok) return null;
     return res.json();
-  }, [token, getAuthHeaders]);
+  }, [authenticated, getAuthHeaders]);
 
   const handleAuthorizationDecision = useCallback(
     async (payload) => {
@@ -2350,7 +2350,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const pushCowriterLayoutToServer = useCallback(
     async (body) => {
       const cid = String(conversationIdRef.current || '').trim();
-      if (!cid || !token) return;
+      if (!cid || !authenticated) return;
       try {
         await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/cowriter_layout`, {
           method: 'POST',
@@ -2361,7 +2361,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         console.warn('[cowriter_layout]', e);
       }
     },
-    [token, getAuthHeaders],
+    [authenticated, getAuthHeaders],
   );
 
   /* ═══════════════════ Coplanner（任务规划）逻辑 ═══════════════════ */
@@ -2407,14 +2407,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     (pid) => {
       const next = pid != null && String(pid).trim() ? String(pid).trim() : null;
       const cid = String(conversationIdRef.current || '').trim();
-      if (!cid || !token) return;
+      if (!cid || !authenticated) return;
       fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/flowtask_project`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ flowtask_project_id: next }),
       }).catch((e) => console.warn('[coplanner] persist flowtask_project_id failed', e));
     },
-    [token, getAuthHeaders],
+    [authenticated, getAuthHeaders],
   );
 
   /** 会话绑定的 FlowTask 项目回填：读 getConversation 的 flowtask_project_id，仅当尚未打开任何项目时
@@ -2523,7 +2523,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // base 为空会被 `if (!base) return` 挡死永不连；origin 经 http→ws 替换成 wss://origin，HTTP 仍同源可用。
   const cocoderSession = useMemo(
     () => ({ server_base_url: window.location.origin, access_token: getAccessToken() }),
-    [token],
+    [authenticated],
   );
   const {
     devices: cocoderDevices,
@@ -3502,12 +3502,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [pushCowriterLayoutToServer]);
 
   const cowriterVisible =
-    chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0 && Boolean(token);
+    chatLayoutMode === 'cowriter' && cowriterOpenDocIds.length > 0 && Boolean(authenticated);
   // Coplanner 与 cowriter 互斥可见（chatLayoutMode 二选一），共用同一分栏外壳几何。
   // coplanner 无需已打开项目即可见（无项目时展示项目选择器兜底，对标 Desktop）。
-  const coplannerVisible = chatLayoutMode === 'coplanner' && Boolean(token);
+  const coplannerVisible = chatLayoutMode === 'coplanner' && Boolean(authenticated);
   // Cocoder（代码工作区）可见（Web W2）：无根时展示添加根弹窗兜底，对标 Desktop。共用分栏外壳几何。
-  const cocoderVisible = chatLayoutMode === 'cocoder' && Boolean(token);
+  const cocoderVisible = chatLayoutMode === 'cocoder' && Boolean(authenticated);
   // 左区（cowriter | coplanner | cocoder）是否可见 + 当前内容类型（coplanner/cocoder 走 flowbase 宽版桶）。
   const leftPaneVisible = cowriterVisible || coplannerVisible || cocoderVisible;
   // 宽度桶 kind：与拖拽侧共用 isFlowbaseWidthKind。cocoder git tab→flowbase 宽、普通文件→document 窄（自适应）。
@@ -3936,7 +3936,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const recoverChildKeyFromParent = useCallback(async (childId, parentId) => {
     const pid = String(parentId || '').trim();
     const cid = String(childId || '').trim();
-    if (!pid || !cid || !token) return false;
+    if (!pid || !cid || !authenticated) return false;
     if (parentKeyFetchInFlightRef.current.has(pid)) return false;
     parentKeyFetchInFlightRef.current.add(pid);
     try {
@@ -3959,7 +3959,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     } finally {
       parentKeyFetchInFlightRef.current.delete(pid);
     }
-  }, [token, getAuthHeaders, getKUserBytesLocal]);
+  }, [authenticated, getAuthHeaders, getKUserBytesLocal]);
 
   /** 拉一条对话的顶层 meta（/meta 轻量端点，不带 messages）。授权与 mint 都只要 meta 里那几个字段。 */
   // fetchConvMetaForCrypto 已上移到 handleAuthorizationDecision 之前定义（避免 useCallback 依赖数组 TDZ）。
@@ -3979,7 +3979,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const minted = new Set();
     const onChildSpawned = (ev) => {
       const childId = String(ev?.detail?.childConversationId || '').trim();
-      if (!childId || minted.has(childId) || !token) return;
+      if (!childId || minted.has(childId) || !authenticated) return;
       minted.add(childId);
       (async () => {
         try {
@@ -4005,7 +4005,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     };
     window.addEventListener(SUBAGENT_CHILD_SPAWNED_EVENT, onChildSpawned);
     return () => window.removeEventListener(SUBAGENT_CHILD_SPAWNED_EVENT, onChildSpawned);
-  }, [token, getAuthHeaders, fetchConvMetaForCrypto, getKUserBytesLocal]);
+  }, [authenticated, getAuthHeaders, fetchConvMetaForCrypto, getKUserBytesLocal]);
   /**
    * 加密对话:server 给的 messages 带 *_ciphertext 形态,本地用 K_conv 解明文回填。
    * 派 K_conv / 解 messages / 解 title 这套 orchestration 已下沉到 chat-ui;
@@ -4072,7 +4072,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const skipActiveRunTruncate = options && options.skipActiveRunTruncate === true;
       const metaOnly = options && options.metaOnly === true;
       const rid = String(cid || '').trim();
-      if (!rid || !token || conversationIdRef.current !== rid) return;
+      if (!rid || !authenticated || conversationIdRef.current !== rid) return;
       // metaOnly：只为读 active_chat_v2_run_id 触发 restore effect（约 3108）的探查路径。
       // 走轻量 /meta 端点（不返 messages），把 run id 合并进 conversation state 即可——
       // 不拉/不解密/不合并 messages，避免为读一个顶层字段而全量加载并逐条解密。
@@ -4131,7 +4131,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         /* refetch 失败不阻断流式 */
       }
     },
-    [token, getAuthHeaders, applyCowriterLayoutFromServerPayload],
+    [authenticated, getAuthHeaders, applyCowriterLayoutFromServerPayload],
   );
   refetchConversationCanonicalRef.current = refetchConversationCanonical;
 
@@ -4362,6 +4362,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [conversation, getAuthHeaders, refetchConversationCanonical]);
 
   useEffect(() => {
+    // SSO 登录凭证放在 HttpOnly Cookie 中，前端永远读不到 token。路由层已经
+    // 用 /api/validate_login 的 user 作为唯一登录态；这里再以 token 判定会让
+    // 已登录用户被送往 /login，而 PublicRoute 又会立即送回首页，形成重定向循环。
     if (!user) {
       navigate('/login');
       return;
@@ -4471,7 +4474,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [conversationId]);
 
   const loadOlderMessages = useCallback(async () => {
-    if (!conversationId || !token) return;
+    if (!conversationId || !authenticated) return;
     // 同步 ref 闸：React 的 loadingOlderMessages 状态异步，上滚时多个 scroll 事件会在状态翻 true 前
     // 都穿过守卫 → 并发重复加载同一批（闭包里 vs/messages 还是旧值）。用 ref 同步挡住。
     if (loadingOlderRef.current) return;
@@ -4534,7 +4537,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
   }, [
     conversationId,
-    token,
+    authenticated,
     getAuthHeaders,
     messageWindowMeta,
     conversation?.messages,
@@ -4714,7 +4717,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /** 首页新会话草稿：拉取可选逻辑 agent 列表 */
   useEffect(() => {
-    if (!token || conversationId) return;
+    if (!authenticated || conversationId) return;
     const ac = new AbortController();
     (async () => {
       try {
@@ -4733,7 +4736,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     })();
     return () => ac.abort();
-  }, [token, conversationId, getAuthHeaders]);
+  }, [authenticated, conversationId, getAuthHeaders]);
 
   /** 草稿页默认选中列表首项（GET agent-ids：用户可排序，无自定义序时为字母序；与 resolve_conversation_bound_agent_id 一致） */
   useEffect(() => {
@@ -4744,7 +4747,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /** 首页草稿：拉取当前选中 agent 的显示名等（用于气泡标签） */
   useEffect(() => {
-    if (!token || conversationId || !draftAgentId) return;
+    if (!authenticated || conversationId || !draftAgentId) return;
     const ac = new AbortController();
     (async () => {
       try {
@@ -4768,10 +4771,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     })();
     return () => ac.abort();
-  }, [token, conversationId, draftAgentId, getAuthHeaders]);
+  }, [authenticated, conversationId, draftAgentId, getAuthHeaders]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!authenticated) return;
     const ac = new AbortController();
     (async () => {
       try {
@@ -4790,10 +4793,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     })();
     return () => ac.abort();
-  }, [token, getAuthHeaders]);
+  }, [authenticated, getAuthHeaders]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!authenticated) return;
     const onRefresh = () => {
       void (async () => {
         try {
@@ -4809,7 +4812,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     };
     window.addEventListener(FLOPS_MODELS_CONFIG_REFRESH_EVENT, onRefresh);
     return () => window.removeEventListener(FLOPS_MODELS_CONFIG_REFRESH_EVENT, onRefresh);
-  }, [token, getAuthHeaders]);
+  }, [authenticated, getAuthHeaders]);
 
   const modelOptions = useMemo(() => {
     const am = modelConfigSnapshot.available_models || {};
@@ -5331,7 +5334,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 页面刷新或重新打开：服务端仍标记有进行中的 chat_v2 run 时，自动订阅并回放 + 续播 */
   useEffect(() => {
     const rid = conversation?.active_chat_v2_run_id;
-    if (!token || !conversationId || !rid) return;
+    if (!authenticated || !conversationId || !rid) return;
 
     const effectConvId = conversationId;
     const ac = new AbortController();
@@ -5934,7 +5937,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       setCurrentAssistantBlocks([]);
       setThinkingStatus('');
     };
-  }, [conversationId, conversation?.active_chat_v2_run_id, token, getAuthHeaders, refetchConversationCanonical]);
+  }, [conversationId, conversation?.active_chat_v2_run_id, authenticated, getAuthHeaders, refetchConversationCanonical]);
 
   /**
    * 切会话 / 拉完列表 / 流式结束：绘制前瞬贴底，避免闪动。
@@ -7843,7 +7846,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const fetchSendQueue = useCallback(
     async (cid) => {
       const id = String(cid || conversationIdRef.current || '');
-      if (!id || !token) return;
+      if (!id || !authenticated) return;
       try {
         const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
           headers: getAuthHeaders(),
@@ -7876,7 +7879,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         /* ignore */
       }
     },
-    [token, getAuthHeaders],
+    [authenticated, getAuthHeaders],
   );
   /** 兜底续发：原子地认领待发队首（GET 取队首 → DELETE 该 id；DELETE 仅胜者返回 removed=true，
    *  天然多端互斥）。返回 { id, text, refs } 供调用方用 sendMessage override 起新 run 发出；
@@ -7885,7 +7888,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const claimSendQueueHead = useCallback(
     async (cid) => {
       const id = String(cid || conversationIdRef.current || '');
-      if (!id || !token) return null;
+      if (!id || !authenticated) return null;
       try {
         const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
           headers: getAuthHeaders(),
@@ -7924,7 +7927,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         return null;
       }
     },
-    [token, getAuthHeaders],
+    [authenticated, getAuthHeaders],
   );
   /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。
    *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
@@ -9272,7 +9275,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         </button>
                       </div>
                     </div>
-                    {(modelOptions.length > 0 || token || composerContextMeter) && (
+                    {(modelOptions.length > 0 || authenticated || composerContextMeter) && (
                       <div className="chat-composer-model-agent-row">
                         <div className="chat-composer-model-agent-row-main">
                           {modelOptions.length > 0 ? (
@@ -9295,7 +9298,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             value={thinkingStrength}
                             onChange={setThinkingStrength}
                           />
-                          {token ? (
+                          {authenticated ? (
                             <AgentPicker
                               menuRef={agentMenuRef}
                               isOpen={agentMenuOpen}

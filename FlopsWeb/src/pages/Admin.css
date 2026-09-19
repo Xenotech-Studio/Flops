@@ -423,8 +423,8 @@
 
 .admin-tabs--sidebar {
   flex-direction: column;
-  gap: 0.28rem;
-  padding: 0.45rem 0.35rem 0.65rem;
+  gap: 0.55rem;
+  padding: 0.6rem 0.35rem 0.75rem;
   border-bottom: none;
   flex: 1;
   overflow-y: auto;
@@ -445,6 +445,8 @@
 
 .admin-tabs--sidebar .tab-button {
   width: 100%;
+  box-sizing: border-box;
+  min-height: 2.9rem;
   padding: 0.68rem 0.72rem;
   line-height: 1.45;
   border-bottom: none;
@@ -467,6 +469,61 @@
   border-bottom-color: transparent;
   border-left-color: #007bff;
   background-color: var(--color-bg-muted);
+}
+
+/* 侧栏信息架构：分组本身不改变既有 tab / URL，只负责收纳入口。 */
+.admin-nav-group {
+  min-width: 0;
+}
+
+.admin-nav-group-title {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 2.9rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.68rem 0.72rem;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-muted, #858585);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  letter-spacing: 0.045em;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.admin-nav-group-title:hover {
+  color: var(--color-text, #444);
+}
+
+.admin-nav-group-title svg {
+  flex: 0 0 auto;
+}
+
+.admin-nav-group-title svg.is-expanded {
+  transform: rotate(180deg);
+}
+
+.admin-nav-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  margin-top: 0.2rem;
+}
+
+.admin-tabs--sidebar .admin-nav-group-items .tab-button {
+  padding: 0.68rem 0.72rem 0.68rem 1rem;
+}
+
+.admin-nav-group-empty {
+  margin: 0.12rem 0.72rem 0.2rem 1rem;
+  color: var(--color-text-muted, #999);
+  font-size: 0.78rem;
+  line-height: 1.4;
 }
 
 .admin-content {
@@ -541,25 +598,24 @@
   }
 
   .admin-tabs--sidebar {
-    flex-direction: row;
+    flex-direction: column;
     flex-wrap: wrap;
-    overflow-x: auto;
+    overflow-y: auto;
     padding: 0.35rem 0.5rem;
     gap: 0.25rem;
   }
 
   .admin-tabs--sidebar .tab-button {
-    width: auto;
-    border-left: none;
-    border-bottom: 2px solid transparent;
-    border-radius: var(--radius-sm);
+    width: 100%;
+    border-left: 3px solid transparent;
+    border-bottom: none;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
     padding: 0.5rem 0.72rem;
-    white-space: nowrap;
   }
 
   .admin-tabs--sidebar .tab-button.active {
-    border-left-color: transparent;
-    border-bottom-color: #007bff;
+    border-left-color: #007bff;
+    border-bottom-color: transparent;
   }
 }
 
@@ -2549,6 +2605,39 @@ body:has(.resizer:active) {
 .admin-vision-test-run-btn {
   font-size: 0.8rem;
   padding: 0.25rem 0.6rem;
+}
+
+/* 「查看源码」：工具条上的小按钮（图标 + 文字）与它右侧的一句结果提示；只在 Flops 内建浏览器里出现 */
+.admin-vision-test-source-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.admin-vision-test-source-msg {
+  font-size: 0.8rem;
+  color: var(--color-text-subtle, #999);
+}
+/* 每行 model_id 旁的更小图标：跳到该模型在 AVAILABLE_LITELLM_MODEL_MAP 里那一行 */
+.admin-vision-test-source-row-btn {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 0 0 0.35rem;
+  padding: 0.05rem 0.2rem;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-subtle, #999);
+  cursor: pointer;
+  line-height: 1;
+}
+.admin-vision-test-source-row-btn:hover:not(:disabled) {
+  color: var(--color-text, #333);
+  background: var(--color-bg-muted, #f3f4f6);
+}
+.admin-vision-test-source-row-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 /* 表格内按钮：压低行高，避免 UA 默认 button 行高把整行撑高 */

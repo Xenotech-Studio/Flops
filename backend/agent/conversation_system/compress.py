@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -759,6 +760,74 @@ def estimate_tokens(text: str) -> int:
     return _projection_config().estimate_tokens(text)
 
 
+def emergency_trim_wire_messages(
+    messages: List[Dict[str, Any]], *, max_chars_per_field: int = 8_000,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """最后一道 context fail-safe：只裁最终 wire、绝不改写历史。
+
+    正常 L1 投影会保留 ``doc_read`` 等工具全文，保障后续编辑可按原文定位；但当
+    硬闸已经无法把 canonical history 压到安全线内时，这个保证必须让位于“不发一个
+    注定超窗的请求”。此处连同豁免 tool 一起做头尾截断，消息 / tool-call 配对及图片
+    块保持不变。调用方必须随后重新计量；仍超安全预算则拒绝请求。
+    """
+    cap = max(256, int(max_chars_per_field))
+
+    def _trim_content(value: Any) -> Tuple[Any, bool]:
+        if isinstance(value, str):
+            trimmed = _compaction.middle_omit_trim(value, cap)
+            return trimmed, trimmed != value
+        if isinstance(value, list):
+            out: List[Any] = []
+            changed = False
+            for block_raw in cast(List[Any], value):
+                if isinstance(block_raw, dict):
+                    block = cast(Dict[str, Any], block_raw)
+                else:
+                    block = None
+                if block is not None and block.get("type") in ("text", "input_text"):
+                    text = block.get("text")
+                    if isinstance(text, str):
+                        clipped = _compaction.middle_omit_trim(text, cap)
+                        if clipped != text:
+                            out.append({**block, "text": clipped})
+                            changed = True
+                            continue
+                out.append(block_raw)
+            return out if changed else cast(List[Any], value), changed
+        # OpenAI tool content should be text. Legacy structured values are converted to
+        # bounded JSON only in this emergency path, rather than leaking an unbounded blob.
+        if value is not None:
+            try:
+                raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            except (TypeError, ValueError):
+                raw = str(value)
+            return _compaction.middle_omit_trim(raw, cap), True
+        return value, False
+
+    out: List[Dict[str, Any]] = []
+    trimmed_fields = 0
+    for raw in messages:
+        msg = dict(raw)
+        # System instructions are fixed overhead rather than history. Do not silently
+        # corrupt them; caller rejects if those alone still exhaust the safe budget.
+        if msg.get("role") != "system":
+            content, changed = _trim_content(msg.get("content"))
+            if changed:
+                msg["content"] = content
+                trimmed_fields += 1
+        if msg.get("role") == "assistant":
+            for key in ("reasoning_content", "thinking", "reasoning"):
+                value = msg.get(key)
+                if isinstance(value, str):
+                    clipped = _compaction.middle_omit_trim(value, cap)
+                    if clipped != value:
+                        msg[key] = clipped
+                        trimmed_fields += 1
+                    break
+        out.append(msg)
+    return out, trimmed_fields
+
+
 def estimate_image_tokens(image_count: int) -> int:
     """当前投影口径下 ``image_count`` 张图片的 token 估值。"""
     return _projection_config().image_weight(max(0, int(image_count)), "token")
@@ -1172,14 +1241,15 @@ async def await_context_compaction_if_past_hard_limit(
     tools_schema_l1_tokens: Optional[int] = None,
     request_id: str = "",
     max_drain_rounds: int = 12,
-) -> None:
+) -> bool:
     """
     L1 合计 > 硬上限时：先 await 已在跑的压缩任务；若无则同步跑一轮 worker；
     再从 Redis 刷新摘要字段到内存（不覆盖 messages），必要时 repair。
-    循环直到合计 ≤ 硬上限或无法继续规划压缩。
+    循环直到合计 ≤ 硬上限或无法继续规划压缩。返回 ``True`` 仅表示当前估算
+    已在硬上限内；``False`` 表示无法继续压缩，调用方不得照发原请求。
     """
     if not context_compress_enabled():
-        return
+        return True
     hard = verbatim_hard_max_tokens(main_model_id)
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
@@ -1196,7 +1266,7 @@ async def await_context_compaction_if_past_hard_limit(
         )
 
     if _combined() <= hard:
-        return
+        return True
 
     logger.info(
         "[%s] context_compress: combined_tok=%s > hard_max_tok=%s, draining before LLM",
@@ -1208,7 +1278,7 @@ async def await_context_compaction_if_past_hard_limit(
     rounds = max(1, int(max_drain_rounds))
     for i in range(rounds):
         if _combined() <= hard:
-            return
+            return True
 
         t = borrow_inflight_compaction_task(user_id, conversation_id)
         if t is not None and not t.done():
@@ -1252,7 +1322,7 @@ async def await_context_compaction_if_past_hard_limit(
                 )
 
         if _combined() <= hard:
-            return
+            return True
 
         if _plan_new_compaction(
             meta,
@@ -1268,7 +1338,7 @@ async def await_context_compaction_if_past_hard_limit(
                 _combined(),
                 hard,
             )
-            return
+            return False
 
     logger.warning(
         "[%s] context_compress: combined=%s still > hard=%s after %s drain rounds",
@@ -1277,6 +1347,7 @@ async def await_context_compaction_if_past_hard_limit(
         hard,
         rounds,
     )
+    return False
 
 
 def schedule_async_compaction_if_idle(

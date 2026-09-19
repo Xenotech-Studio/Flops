@@ -270,6 +270,13 @@ def build_llm_call_meta(
         meta["thinking"] = rp["thinking"]
     if rp.get("tools_count") is not None:
         meta["tools_count"] = rp["tools_count"]
+    if rp.get("context_emergency_trimmed_fields") is not None:
+        try:
+            meta["context_emergency_trimmed_fields"] = max(
+                0, int(rp["context_emergency_trimmed_fields"])
+            )
+        except (TypeError, ValueError):
+            pass
     if rp.get("extra_headers") is not None:
         meta["extra_headers"] = bool(rp["extra_headers"])
     if isinstance(context_token_estimate, Mapping):
