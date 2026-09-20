@@ -6153,6 +6153,25 @@ async def cocoder_search_files(
             _cocoder_search_inflight.pop(search_key, None)
 
 
+# Independent raw file transport; legacy tool output remains unchanged.
+from agent.tools.file_stream import bridge as _file_bridge
+
+async def _cocoder_file_peer(user_id: str, device_id: str, write: bool) -> Any:
+    active_id = _cocoder_require_online_executor(user_id, device_id, "local_write_file" if write else "local_read_file")
+    if redis_client_user is None:
+        raise HTTPException(503, "Executor registry unavailable")
+    record = json.loads(redis_client_user.get(f"local_executor:{user_id}:{active_id}") or "{}")
+    if "executor.files.read_stream.v1" not in record.get("capabilities", []):
+        raise HTTPException(501, "Executor has no complete file channel")
+    async with _executor_ws_lock:
+        peer = _executor_ws_connections.get((user_id, active_id))
+    if peer is None:
+        raise HTTPException(409, "Executor disconnected")
+    return peer
+
+app.include_router(_file_bridge.router(get_current_user_id, _cocoder_file_peer))
+
+
 @app.post("/api/cocoder/read_file")
 async def cocoder_read_file(
     body: Dict[str, Any],
@@ -10023,6 +10042,9 @@ async def ws_executor(websocket: WebSocket):
                     if fut and not fut.done():
                         fut.set_result(dict(data))
                 continue
+            if str(data.get("type", "")).startswith("file_"):
+                _file_bridge.receive(websocket, data)
+                continue
             if data.get("type") == "update_capabilities":
                 caps = data.get("capabilities")
                 if isinstance(caps, list) and user_id and device_id and redis_client_user:
@@ -10300,6 +10322,7 @@ async def ws_executor(websocket: WebSocket):
     except Exception as e:
         logger.exception("executor ws: %s", e)
     finally:
+        _file_bridge.disconnect(websocket)
         if user_id and device_id:
             was_current = False
             async with _executor_ws_lock:
