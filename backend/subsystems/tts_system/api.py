@@ -29,6 +29,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from infra import redis_clients
 from subsystems.tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
 from subsystems.user_system import get_user_id_from_token
+from subsystems.auth_system.current_user import ws_access_token
 
 if TYPE_CHECKING:
     from subsystems.tts_system.audio_broker import AudioFrame, Channel, Interest
@@ -54,7 +55,8 @@ def _query_param(websocket: WebSocket, name: str) -> str:
 
 
 def _token_from_query(websocket: WebSocket) -> str:
-    return _query_param(websocket, "access_token")
+    # query ?access_token= 优先；cookie 模式（浏览器无 JS token）回退 SSO Cookie estore_access_token。
+    return ws_access_token(websocket) or ""
 
 
 @router.websocket("/api/ws/tts")

@@ -8687,6 +8687,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   serverBaseUrl=""
                   getAuthHeaders={getAuthHeaders}
                   token={token}
+                  authenticated={authenticated}
                   layoutMode={chatLayoutMode}
                   onSelectLayoutMode={switchLeftPaneMode}
                   activeLayoutModes={activeLeftPaneModes}

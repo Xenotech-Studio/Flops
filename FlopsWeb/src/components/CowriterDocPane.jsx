@@ -229,6 +229,7 @@ function CowriterConnectedDocSession({
   conversationId,
   getAuthHeaders,
   token,
+  authenticated,
   serverBaseUrl,
   hidden,
   focusAnchorRequest,
@@ -340,7 +341,11 @@ function CowriterConnectedDocSession({
 
   const authReady = typeof getAuthHeaders === 'function';
   const tokenOk = typeof token === 'string' && token.trim().length > 0;
-  const missingTokenMsg = id && authReady && !tokenOk ? '未登录，无法建立文档协同连接' : '';
+  // cookie-SSO：浏览器读不到 JS token（token 恒 null）但已登录（authenticated）。此时 WS/HTTP
+  // 同源自动带 HttpOnly SSO Cookie，后端已加 cookie 回退鉴权，故 authed 放行；WS URL 不拼
+  // access_token（FastapiWSProvider 见空即省略该参数），让 cookie 承载。Desktop 仍有真 token，tokenOk=true。
+  const authed = tokenOk || Boolean(authenticated);
+  const missingTokenMsg = id && authReady && !authed ? '未登录，无法建立文档协同连接' : '';
 
   const httpRoot = flowdocHttpApiRoot(serverBaseUrl);
   const wsServerUrl = flowdocWsServerUrl(serverBaseUrl);
@@ -356,7 +361,7 @@ function CowriterConnectedDocSession({
   collabUserRef.current = collabUser;
 
   useEffect(() => {
-    if (!id || !authReady || !tokenOk) {
+    if (!id || !authReady || !authed) {
       setDocKind('loading');
       setPaperMeta(null);
       setPaperPdfUrl('');
@@ -447,7 +452,7 @@ function CowriterConnectedDocSession({
     return () => {
       cancelled = true;
     };
-  }, [id, treeManager, authReady, tokenOk, seedSnapshot]);
+  }, [id, treeManager, authReady, authed, seedSnapshot]);
 
   useEffect(() => {
     setSubdocActiveTab('main');
@@ -704,11 +709,11 @@ function CowriterConnectedDocSession({
    * 短命连接不会写脏数据：provider 只在 30s 定时检查且更新量超阈值时才 POST snapshot。
    */
   const yjsEligible =
-    Boolean(id && authReady && tokenOk) && !NON_YJS_DOC_KINDS.includes(docKind);
+    Boolean(id && authReady && authed) && !NON_YJS_DOC_KINDS.includes(docKind);
   const docSessionKey = makeDocSessionKey(id, conversationId);
   const providerKey =
     yjsEligible && wsServerUrl
-      ? [id, String(conversationId || '').trim(), wsServerUrl, token.trim()].join(' ')
+      ? [id, String(conversationId || '').trim(), wsServerUrl, (token || '').trim()].join(' ')
       : '';
   const docSession = acquireDocSession(docSessionKey, providerKey, (poolYdoc) => {
     const cid = String(conversationId || '').trim();
@@ -717,7 +722,7 @@ function CowriterConnectedDocSession({
       docId: id,
       ydoc: poolYdoc,
       debug: false,
-      accessToken: token.trim(),
+      accessToken: (token || '').trim(),
       snapshotSearch: cid ? `?conversation_id=${encodeURIComponent(cid)}` : '',
       getSnapshotHeaders: () => getAuthHeadersRef.current(),
       collabUser:
@@ -871,7 +876,7 @@ function CowriterConnectedDocSession({
   }, [paperSubdocEffectiveType, paperSubdocEffectiveId, treeManager]);
 
   useEffect(() => {
-    if (!paperSubdocYjsId || !authReady || !tokenOk || !httpRoot) return undefined;
+    if (!paperSubdocYjsId || !authReady || !authed || !httpRoot) return undefined;
     const ac = new AbortController();
     const cid = String(conversationId || '').trim();
     const q = cid ? `?conversation_id=${encodeURIComponent(cid)}` : '';
@@ -900,13 +905,13 @@ function CowriterConnectedDocSession({
       }
     })();
     return () => ac.abort();
-  }, [paperSubdocYjsId, paperSubdocYdoc, conversationId, getAuthHeaders, authReady, tokenOk, httpRoot]);
+  }, [paperSubdocYjsId, paperSubdocYdoc, conversationId, getAuthHeaders, authReady, authed, httpRoot]);
 
   /** 内嵌 doc 的 provider：与主文档同一套渲染期同步取/建，避免切进内嵌文档时先闪一帧「加载中…」 */
   const paperSubdocProviderCacheRef = useRef(null);
   const paperSubdocProviderKey =
-    paperSubdocYjsId && authReady && tokenOk && wsServerUrl
-      ? [paperSubdocYjsId, String(conversationId || '').trim(), wsServerUrl, token.trim()].join(' ')
+    paperSubdocYjsId && authReady && authed && wsServerUrl
+      ? [paperSubdocYjsId, String(conversationId || '').trim(), wsServerUrl, (token || '').trim()].join(' ')
       : '';
   const paperSubdocProvider = useMemo(() => {
     const cached = paperSubdocProviderCacheRef.current;
@@ -926,7 +931,7 @@ function CowriterConnectedDocSession({
       docId: paperSubdocYjsId,
       ydoc: paperSubdocYdoc,
       debug: false,
-      accessToken: token.trim(),
+      accessToken: (token || '').trim(),
       snapshotSearch: cid ? `?conversation_id=${encodeURIComponent(cid)}` : '',
       getSnapshotHeaders: () => getAuthHeadersRef.current(),
       collabUser:
@@ -1366,6 +1371,7 @@ export default function CowriterDocPane({
   serverBaseUrl = '',
   getAuthHeaders,
   token,
+  authenticated,
   onSelectDoc,
   onOpenDoc,
   onCloseDoc,
@@ -1915,6 +1921,7 @@ export default function CowriterDocPane({
             conversationId={conversationId}
             getAuthHeaders={getAuthHeaders}
             token={token}
+            authenticated={authenticated}
             serverBaseUrl={serverBaseUrl}
             hidden={docId !== activeDocId}
             focusAnchorRequest={activeDocId === docId ? focusAnchorRequest : null}

@@ -10443,6 +10443,10 @@ async def ws_terminal(websocket: WebSocket):
     """
     qp = websocket.query_params
     token = (qp.get("access_token") or "").strip()
+    # cookie 模式（Web 无 JS token）：query 无有效 access_token 时回退 SSO Cookie estore_access_token。
+    if not token or token in ("null", "undefined"):
+        from subsystems.auth_system.current_user import ws_access_token
+        token = ws_access_token(websocket) or ""
     device_id = (qp.get("device_id") or "").strip()
     term_id = (qp.get("term_id") or "").strip()
     await websocket.accept()

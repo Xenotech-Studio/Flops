@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from urllib.parse import urlencode, unquote, quote
 
 from infra import redis_clients
-from subsystems.auth_system.current_user import get_current_user_id
+from subsystems.auth_system.current_user import get_current_user_id, ws_access_token
 from agent.tools.flowdoc.gate import (
     _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage]
     _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
@@ -249,12 +249,8 @@ async def flowdoc_paper_api_proxy(
 async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     """将浏览器 WebSocket 与 FlowDoc 文档同步 WS 双向转发。需带鉴权：query 传 access_token（Flops 登录 token），转发到 FlowDoc 时带 FlowDoc 的 Authorization。"""
     # 从 query 取 Flops access_token，解析 user_id，再取 FlowDoc 认证并带给 FlowDoc
-    query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
-    token = None
-    for part in query_string.split("&"):
-        if part.startswith("access_token="):
-            token = unquote(part.split("=", 1)[1])
-            break
+    # query ?access_token= 优先；cookie 模式（浏览器无 JS token）回退 SSO Cookie estore_access_token。
+    token = ws_access_token(websocket)
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:
@@ -465,12 +461,8 @@ def _get_flowbase_ws_url(base_url: str, table_id: str) -> str:
 async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
     """将浏览器 FlowBase 协作 WS 与 flowdoc-server 的 /api/base/ws/{table_id} 双向转发。
     鉴权：query 传 access_token（Flops 登录 token），转发到 flowdoc-server 时带 Bearer。"""
-    query_string = (websocket.scope.get("query_string") or b"").decode("utf-8")
-    token = None
-    for part in query_string.split("&"):
-        if part.startswith("access_token="):
-            token = unquote(part.split("=", 1)[1])
-            break
+    # query ?access_token= 优先；cookie 模式（浏览器无 JS token）回退 SSO Cookie estore_access_token。
+    token = ws_access_token(websocket)
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:

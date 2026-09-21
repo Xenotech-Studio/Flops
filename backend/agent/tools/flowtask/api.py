@@ -41,7 +41,7 @@ from fastapi import (
 )
 
 from infra import redis_clients
-from subsystems.auth_system.current_user import get_current_user_id
+from subsystems.auth_system.current_user import get_current_user_id, ws_access_token
 from subsystems.inbox_system import emitters
 from subsystems.auth_system.access_token import get_user_access_token
 from agent.tools.flowtask.client import (
@@ -1064,6 +1064,14 @@ async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str) -> Non
         else:
             qs_pairs.append((part, ""))
 
+    # cookie 模式（浏览器无 JS token）：query 无有效 access_token 时回退 SSO Cookie，
+    # 并补进转发 query（上游 9999 的 _ws_auth_user_id 读 ?access_token=），Bearer 头也随之带上。
+    if not token or token in ("null", "undefined"):
+        _ck = ws_access_token(websocket)
+        if _ck:
+            token = _ck
+            if not any(k == "access_token" for k, _ in qs_pairs):
+                qs_pairs.append(("access_token", _ck))
     user_id: Optional[str] = None
     if token and redis_clients.redis_client_user is not None:
         try:
@@ -1071,7 +1079,7 @@ async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str) -> Non
         except Exception:
             user_id = None
     if not user_id:
-        await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
+        await websocket.close(code=4401, reason="Missing or invalid access_token (query/cookie)")
         return
 
     pid = str(project_id or "").strip()

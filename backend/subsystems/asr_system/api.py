@@ -45,6 +45,7 @@ from subsystems.inbox_system import emitters
 from subsystems.asr_system.volc_client import VolcASRError, VolcASRSession, VolcASRSettings
 from subsystems.asr_system import remote_mic
 from subsystems.user_system import get_user_id_from_token
+from subsystems.auth_system.current_user import ws_access_token
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,8 @@ async def _safe_close(websocket: WebSocket) -> None:
 @router.websocket("/api/ws/asr")
 async def ws_asr(websocket: WebSocket) -> None:
     params = _query_params(websocket)
-    token = params.get("access_token") or ""
+    # query ?access_token= 优先；cookie 模式（浏览器无 JS token）回退 SSO Cookie estore_access_token。
+    token = ws_access_token(websocket) or ""
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:
