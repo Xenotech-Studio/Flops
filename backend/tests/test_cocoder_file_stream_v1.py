@@ -128,3 +128,42 @@ async def test_bad_terminal_digest_never_completes_http(tmp_path):
             await client.get('/api/cocoder/file_stream?device_id=gpu&path=data')
     assert not bridge.completed and not bridge.active
     manager.close()
+
+@pytest.mark.anyio
+async def test_large_edit_negotiation_and_guarded_save(tmp_path):
+    path, bridge, manager, peer, app = setup(tmp_path)
+    raw = b'x' * (17 * 1024 * 1024)
+    path.write_bytes(raw)
+    endpoint = '/api/cocoder/file_stream?device_id=gpu&path=data'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        head = await client.head(endpoint)
+        assert int(head.headers['x-file-max-edit-bytes']) == 64 * 1024 * 1024
+        assert head.headers['x-file-id'] and head.headers['x-file-session']
+        import hashlib
+        conditional = {'X-File-Version':head.headers['x-file-version'], 'X-File-Sha256':hashlib.sha256(raw).hexdigest()}
+        original = path.stat().st_mtime_ns
+        save = await client.put(endpoint, headers=conditional, content=raw)
+        assert save.status_code == 200 and path.read_bytes() == raw
+        assert path.stat().st_mtime_ns == original
+        changed = raw[:-1] + b'y'
+        save = await client.put(endpoint, headers=conditional, content=changed)
+        assert save.status_code == 200 and path.read_bytes() == changed
+        stale = await client.put(endpoint, headers=conditional, content=raw)
+        assert stale.status_code == 412 and path.read_bytes() == changed
+    manager.close()
+
+@pytest.mark.anyio
+async def test_old_core_metadata_negotiates_16mib(tmp_path):
+    path, bridge, manager, peer, app = setup(tmp_path)
+    path.write_bytes(b'old')
+    original = manager.metadata
+    def old_metadata(path, st):
+        meta = original(path, st)
+        del meta['max_edit_bytes']
+        return meta
+    manager.metadata = old_metadata
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        head = await client.head('/api/cocoder/file_stream?device_id=gpu&path=data')
+        assert head.status_code == 200
+        assert int(head.headers['x-file-max-edit-bytes']) == 16 * 1024 * 1024
+    manager.close()

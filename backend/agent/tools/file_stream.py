@@ -16,7 +16,7 @@ from typing_extensions import override
 
 CAPABILITY = "executor.files.read_stream.v1"
 CHUNK = 256 * 1024
-LIMIT = 16 * 1024 * 1024
+LIMIT = 64 * 1024 * 1024
 
 
 class FileResponse(StreamingResponse):
@@ -145,8 +145,8 @@ class FileBridge:
                         for start in range(0, len(incoming), CHUNK):
                             chunk = incoming[start:start + CHUNK]
                             total += len(chunk)
-                            if total > LIMIT:
-                                raise HTTPException(413, "Full editing limit is 16 MiB")
+                            if total > min(LIMIT, int(meta.get("max_edit_bytes", 16 * 1024 * 1024))):
+                                raise HTTPException(413, "Executor full editing limit exceeded")
                             await transfer.send("file_write_chunk", sequence=seq, data=base64.b64encode(chunk).decode("ascii"))
                             ack = await transfer.next()
                             if ack.get("type") != "file_ack" or ack.get("sequence") != seq:
@@ -162,8 +162,11 @@ class FileBridge:
                 headers = {"Accept-Ranges": "bytes", "ETag": f'W/"{meta["version"]}"',
                            "X-File-Version": str(meta["version"]), "X-File-Request-Id": rid,
                            "X-File-Size": str(meta["size_bytes"]), "Cache-Control": "no-store, no-transform",
+                           "X-File-Id": str(meta["file_id"]),
+                           "X-File-Session": str(meta["executor_session_id"]),
+                           "X-File-Max-Edit-Bytes": str(meta.get("max_edit_bytes", 16 * 1024 * 1024)),
                            "X-Accel-Buffering": "no",
-                           "Access-Control-Expose-Headers": "ETag,Content-Range,Content-Length,X-File-Version,X-File-Size,X-File-Request-Id"}
+                           "Access-Control-Expose-Headers": "ETag,Content-Range,Content-Length,X-File-Version,X-File-Size,X-File-Request-Id,X-File-Id,X-File-Session,X-File-Max-Edit-Bytes"}
                 if op == "stat":
                     end = await transfer.next()
                     if end.get("complete") is not True:
