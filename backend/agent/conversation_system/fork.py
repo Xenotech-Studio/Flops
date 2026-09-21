@@ -90,6 +90,16 @@ FORKED_META_DROP_FIELDS = frozenset(
         "wrapped_parent_kconv",
         # 父对话 message_count（child 重算）
         "message_count",
+        # per-conv K 加密字段：跟 title 同款问题——child 是全新 K_child，父密文原样带过来
+        # 永远解不开。preview 会在 child 收到第一条消息时同步用 K_child 重写，自愈快；
+        # summary_* 要等后台概括下一次成功才会被覆盖，中间会一直显示服务端哨兵占位符。
+        # 干脆都不带：child 在此之前本就该是"新对话、还没有概括/预览"的状态。
+        "preview",
+        "preview_ciphertext",
+        "summary_overall",
+        "summary_overall_ciphertext",
+        "summary_latest",
+        "summary_latest_ciphertext",
     }
 )
 
