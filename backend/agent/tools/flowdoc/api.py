@@ -15,7 +15,7 @@ from typing import Optional, Dict
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
-from urllib.parse import urlencode, unquote, quote
+from urllib.parse import urlencode, quote
 
 from infra import redis_clients
 from subsystems.auth_system.current_user import get_current_user_id, ws_access_token

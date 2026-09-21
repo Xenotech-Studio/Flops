@@ -19,14 +19,15 @@ from flops_agent.crypto import TransportError, transport_key_from_pem
 
 def _read_transport_private_key_pem() -> bytes:
     try:
-        from config import FLOPS_TRANSPORT_PRIVATE_KEY_PATH
+        import config
+        key_path: object = getattr(config, "FLOPS_TRANSPORT_PRIVATE_KEY_PATH")
     except Exception as exc:
         raise TransportError(
             "FLOPS_TRANSPORT_PRIVATE_KEY_PATH must be configured in config.py"
         ) from exc
-    if not isinstance(FLOPS_TRANSPORT_PRIVATE_KEY_PATH, str) or not FLOPS_TRANSPORT_PRIVATE_KEY_PATH:  # pyright: ignore[reportUnnecessaryIsInstance] -- deployment config remains runtime input
+    if not isinstance(key_path, str) or not key_path:
         raise TransportError("FLOPS_TRANSPORT_PRIVATE_KEY_PATH must be a non-empty path")
-    path = Path(FLOPS_TRANSPORT_PRIVATE_KEY_PATH).expanduser()
+    path = Path(key_path).expanduser()
     try:
         return path.read_bytes()
     except OSError as exc:

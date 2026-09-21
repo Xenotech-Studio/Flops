@@ -13954,6 +13954,43 @@ async def post_conversation_flowtask_project(
     return {"ok": True, "flowtask_project_id": new_ftpid}
 
 
+@app.post("/api/conversations/{conversation_id}/agent")
+async def post_conversation_agent(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+    x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
+):
+    """仅更新明文绑定 meta；消息与 K_conv 保持原样，由客户端确认上下文身份风险。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+    if conv is None or not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    raw_agent = body.get("bound_agent_id")
+    if not isinstance(raw_agent, str) or not is_valid_bound_agent_id(raw_agent.strip()):
+        raise HTTPException(status_code=400, detail="invalid bound_agent_id")
+    aid = raw_agent.strip()
+    if aid not in list_agentf_soul_agent_ids(redis_client_user, user_id):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    _merge_conv_meta_from_redis_meta_key(conv, redis_client_user, key)
+    await _chat_v2_sanitize_conversation_payload(conv, user_id, conversation_id)
+    if conv.get("active_chat_v2_run_id"):
+        raise HTTPException(status_code=409, detail="请先停止当前生成，再切换 agent")
+    profile = get_agent_profile(redis_client_user, user_id, aid)
+    if conv.get("bound_agent_id") != aid:
+        if not patch_conversation_root_meta(redis_client_user, key, patch={"bound_agent_id": aid}):
+            raise HTTPException(status_code=409, detail="对话状态已变化，请刷新后重试")
+    conv["bound_agent_id"] = aid
+    conv["agent_profile"] = profile
+    try:
+        await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_agent", x_client_instance_id)
+    except Exception:
+        pass
+    return {"ok": True, "conversation": conv}
+
+
 @app.post("/api/conversations/{conversation_id}/title")
 async def post_conversation_title(
     conversation_id: str,
