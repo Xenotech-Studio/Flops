@@ -13348,7 +13348,8 @@ async def get_conversation(
         conversation.pop("chat_v2_unread", None)
         dirty = True
         await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
-    if await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id):
+    stale_run_cleared = await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id)
+    if stale_run_cleared:
         await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=_sanitize_run_id)
         dirty = True
     if dirty:
@@ -13365,8 +13366,15 @@ async def get_conversation(
                 # "== run_id" 守卫失配，chat_v2_unread 永不落盘 / unread 广播永不发出（竞态）。
                 if mark_read:
                     root.pop("chat_v2_unread", None)
-                    root.pop("active_chat_v2_run_id", None)
-                    root.pop("active_chat_v2_run_started_at", None)
+                    # 运行态标记只在 sanitize 确认陈旧时才一并清（sanitize 已走框架撤标入口落地，这里
+                    # 只是同一次写里顺手带上）。以前这里无条件 pop：用户点开一个「有未读、且此刻恰有新 run
+                    # 刚起跑」的会话（典型：上一轮 done 置了未读 → 服务端紧接着自起待发队列 run），会把
+                    # **活着的** run 指针从根 key 抹掉 —— 此后 GET/meta/inbox 快照都读不到它（前端以为空闲、
+                    # 一发就 409），且 run 结束时撤标守卫 `stored 为空 → return` 不再触发 on_session_run_cleared
+                    # → 不广播 running=False、不标未读，tab 永远转圈。
+                    if stale_run_cleared:
+                        root.pop("active_chat_v2_run_id", None)
+                        root.pop("active_chat_v2_run_started_at", None)
                     redis_client_user.set(key, json.dumps(root, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             else:
                 # 退化防御：root 不是 dict（不该发生），走一次全量
