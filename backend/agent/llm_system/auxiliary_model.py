@@ -505,8 +505,21 @@ __all__ = [
 ]
 
 
-# gpt-5*/o 系 + kimi k3 系（coding API 同样 "only 1 is allowed"）温度锁死
-_TEMPERATURE_LOCKED = re.compile(r"^(gpt-5|o\d($|[-.])|k3($|[-.]))")
+# gpt-5*/o 系 + kimi k3 系（coding API 同样 "only 1 is allowed"）温度锁死。
+# 正则按 litellm_model 剥 owner/provider 后的**裸模型名**匹配（如 "kimicode/k3" → "k3"，
+# "compshare/kimi-k2.7-code" → "kimi-k2.7-code"）——kimicode 与 compshare 两个供应商托管
+# 同一家族模型时命名不同，必须都覆盖，否则同一颗地雷在新供应商前缀下会再炸一次。
+# 实测（2026-09-23，真实 key，compshare/ModelVerse 网关）：
+#   - kimi-k3：显式 temperature=0 单独不报错，但只要请求里带 thinking.type=disabled
+#     （不论温度是否显式给了 1）就 400 "invalid temperature: only 1 is allowed"——
+#     上游给「关思考」隐式套了非 1 的温度默认值，与 k3 强制 temperature=1 冲突。
+#   - kimi-k2.7-code / kimi-k2.7-code-highspeed：比 k3 更严格——**任何**显式非 1 温度
+#     （哪怕只是显式传 0，且与 thinking/tools 无关）单独就 400；不传 temperature 字段
+#     （让上游用自己的默认值）才正常。
+#   - kimi-k2.6：以上两种探测都不受影响，未归入本锁（保留可控温度 + 可控 thinking）。
+_TEMPERATURE_LOCKED = re.compile(
+    r"^(gpt-5|o\d($|[-.])|k3($|[-.])|kimi-k3($|[-.])|kimi-k2\.7-code(-highspeed)?($|[-.]))"
+)
 # GLM 系：智谱 BigModel 的 temperature 取值区间是**开区间** (0, 1)，0 不可取
 # （官方 OpenAI 兼容文档："do_sample = False（temperature = 0）在 OpenAI 调用中不适用"）。
 # 辅助任务大多裸传 0 求确定性，落到 zhipu/glm-* 上会踩边界，统一抬到 _MIN_POSITIVE_TEMPERATURE。

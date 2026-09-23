@@ -143,9 +143,19 @@ def _detect_thinking_profile(model_id: str) -> str:
     #   - glm-5.3-flash：同 Coding Plan，仅接受 enabled，disabled 400"该模型始终思考"
     #   - qwen 系（3.8-max / 3.7-plus 实测；3.7-max / max-preview 同族推定）：disabled 生效
     #   - kimi-k3：disabled 会触发"invalid temperature: only 1 is allowed"（网关给 disabled
-    #     配了非 1 的隐式温度，与 k3 强制 temperature=1 冲突）——不能对它发 disabled，按
-    #     "关不掉"处理（与 kimicode 的 k3 档案一致，同一模型家族的既有先例）
-    #   - kimi-k2.6：disabled 生效（k2.7-code / k2.7-code-highspeed 同族推定）
+    #     配了非 1 的隐式温度，与 k3 强制 temperature=1 冲突）——不能对它发 disabled。
+    #     k3 双重限制：(a) 不能发 thinking.type=disabled，(b) temperature 只能不传或传 1，
+    #     显式非 1 值配合 disabled 才炸——单独显式 temperature=0（不带 disabled）实测不报错，
+    #     但 _TEMPERATURE_LOCKED（auxiliary_model.py）已把它当"能不传就不传"处理，两处防线
+    #     叠加更保险。按"关不掉"处理，同 kimicode 的 k3 档案先例。
+    #   - kimi-k2.7-code / kimi-k2.7-code-highspeed：**不与 k2.6 同族**（2026-09-23 admin
+    #     vision-test 实测证伪了旧注释"同族推定"）——这两个模型 (a) 发 disabled 直接 400
+    #     "invalid thinking: only type=enabled is allowed" / MaaS 组件拒绝，(b) 且比 k3 更严格：
+    #     任何显式非 1 温度（哪怕只是单独显式传 0，不涉及 thinking）单独就 400，必须让
+    #     temperature 字段完全不传。两处限制均已在 auxiliary_model.py 的
+    #     _TEMPERATURE_LOCKED 里覆盖（正则同时匹配 kimi-k3 与 kimi-k2.7-code(-highspeed)）。
+    #   - kimi-k2.6：disabled 生效、任意温度都能显式传，两种探测都不受影响，是这四个 kimi
+    #     变体里唯一真正"可控"的——像是走的不同的服务后端/校验层，不能按名字家族类推别的档案。
     #   - MiniMax-M3：disabled 生效（未见 error，reasoning_tokens 消失）
     #   - doubao-seed-2-1-turbo：disabled 生效（reasoning_tokens=0）
     #   - mimo-v2.5-pro：disabled 生效（reasoning_tokens=0）
@@ -156,6 +166,8 @@ def _detect_thinking_profile(model_id: str) -> str:
         if "glm" in inner:
             return "always_on_no_knob"
         if "kimi-k3" in inner:
+            return "always_on_no_knob"
+        if "kimi-k2.7-code" in inner:
             return "always_on_no_knob"
         if "kimi" in inner:
             return "thinking_enabled_block"

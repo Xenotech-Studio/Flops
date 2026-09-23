@@ -32,6 +32,11 @@ _BASE64_ONLY_IMAGE_MARKET_IDS = (
     "deepseek/deepseek-v4-flash-vision-exp",
     "compshare-coding/deepseek-v4.1-flash",
     "compshare-coding/deepseek-v4-flash-vision-exp",
+    # 优云智算 ModelVerse kimi-k2.7-code：实测（2026-09-23，真实 key）远程 HTTPS 直链 400
+    # "unsupported image url"，换成合法 base64 后正常识图。同族的 kimi-k3 / kimi-k2.7-code-
+    # highspeed 均实测正常吃远程 URL，不受影响——这是 kimi-k2.7-code 独有的限制，不能按
+    # 家族前缀泛化（该模型系列没有统一的图片输入行为）。
+    "compshare/kimi-k2.7-code",
 )
 
 
