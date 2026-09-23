@@ -121,12 +121,9 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
 done < <(gitlink_changes)
 
 if [ "$seen_gitlink" = 0 ]; then
-    {
-        echo "✗ 标题声称 bump，但本次提交没有子模块指针（gitlink）变动。"
-        echo "  纯版本号等非子模块更新请换 chore(release): 之类措辞。"
-        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
-    } >&2
-    exit 1
+    # 标题含 bump 但无 gitlink 变动 → 是版本号 bump（chore(release): bump xxx）等场景，
+    # 不是子模块指针更新，放行（bump 在日常也指 bump 版本号，不应强制要求 gitlink）
+    exit 0
 fi
 
 if ! [[ "$title" =~ [(（].+[)）][[:space:]]*$ ]]; then
