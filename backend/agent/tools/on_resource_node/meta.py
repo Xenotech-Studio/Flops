@@ -49,6 +49,15 @@ PACKAGES = [
 拿到的是卡片的原始链接（可能是 `b23.tv` 这类短链），想看内容就再用抓取类工具打开它。
 `unsupported_browser` 表示用户的默认浏览器不是 Chromium 系（Chrome/Edge），这条路走不通，直接告诉用户。
 
+**图片消息 → 公网 URL**
+图片消息在界面上只是一张图（摘要 `[Photo]`、正文占位 `Image`），要看内容得先拿到文件。
+`resource_node_wechat_resolve_image(target_name=...)` 取该会话最近一条图片：节点右键 Copy 拿到微信解密后的原图，
+自己上传到 COS，返回可直接访问的 `url`（原格式，另带宽高/字节数）——拿到 URL 后用看图/抓取类工具打开即可。
+代价：抢约 2 秒焦点、短暂占用用户剪贴板（会还回去）、把会话标成已读、一次上传（整体约 5 秒）。
+**监听器收到图片消息时已经自动做了**：通知正文带 `Image URL: …` 一行，别再重复调；只有通知里
+`image_state` 不是 ready/cached（failed / budget，或一次连发多张只带了最新一张）、或用户主动要某张图时才调。
+`upload_failed` 是图片拿到了但没传上去，可重试一次；`no_image_message` 是该会话可见消息里根本没有图片。
+
 **持续监听某个会话（委托，不是轮询）**
 `resource_node_wechat_watch(target_name=...)` 给某个会话挂一个新消息监听器，**立刻返回 watch_id**——
 不要在那儿等消息、更不要写循环反复 list_sessions。之后那个会话一来新消息，系统会主动以 isMeta 消息

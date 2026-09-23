@@ -1314,6 +1314,33 @@ RESOURCE_NODE_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "resource_node_wechat_resolve_image",
+            "description": "把微信里的**图片消息**（会话摘要显示 [Photo]/[图片]、正文占位 Image 的那种）取出来并上传到 COS，返回可直接访问的公网 URL。取的是该会话当前可见消息里**最近的一条**图片。节点的做法是「右键图片气泡 → Copy → 从剪贴板拿到微信刚解密落盘的原图字节 → POST /api/file_to_url 上传」，原格式保留（png/jpg/gif/webp），返回 url、format、width、height、bytes、md5。真实代价：① 会抢走微信窗口焦点约 2 秒并把该会话标成已读；② 会短暂占用用户剪贴板（用完自动还回去）；③ 上传要走网络，整体约 5 秒。**监听器（watch）收到图片消息时已经自动做了这件事**，通知正文里会带 `Image URL: …` 一行——只有通知里 image_state 不是 ready/cached（比如 failed、budget，或一次连发多张只带了最新一张）、或用户主动要某会话最近那张图时才需要调它。错误：no_image_message（该会话可见消息里没有图片）、upload_failed（图片拿到了但上传失败，附 status，可重试）、resolve_timeout（Copy 后剪贴板没拿到图片）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_name": {
+                        "type": "string",
+                        "description": "会话名（须在 list_sessions 结果中存在）"
+                    },
+                    "resource_id": {
+                        "type": "string",
+                        "description": "可选但推荐。目标微信账号资源 id，形如 wechat:{node_id}:{account_key}，由 resource_node_wechat_list_accounts 返回。带上它时节点会校验当前登录的还是不是同一个微信号。"
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "可选。目标资源节点 node_id。传了 resource_id 就不必再传；多台节点具备微信能力且未传 resource_id 时必填。"
+                    }
+                },
+                "required": [
+                    "target_name"
+                ]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "resource_node_wechat_watch",
             "description": "给某个微信会话挂一个新消息监听器，然后**立刻返回** watch_id——不要在这里等消息。之后那个会话一有新消息，系统会主动以 isMeta 消息通知你（对话正在跑就直接插进来；对话已经停了会把它唤醒），通知里带会话名、发信人和正文。体验和 local_exec_command(background=true) 一样：委托出去、该干嘛干嘛、有结果自然会找你。监听是持续的，直到你 resource_node_wechat_unwatch，或节点/微信下线。read_body=true（默认）时会读消息正文——节点为此要短暂切到该会话，只在用户空闲时才动手；用户一直在用电脑就先只推元信息（正文标记为 deferred），别当成消息是空的。同一会话重复挂多个监听没有意义，挂之前先用 resource_node_wechat_list_watches 看看。",
             "parameters": {
@@ -1400,6 +1427,9 @@ RESOURCE_NODE_TOOL_CAPABILITY_REQUIREMENTS = {
     "resource_node_wechat_resolve_link": [
         "resource.wechat"
     ],
+    "resource_node_wechat_resolve_image": [
+        "resource.wechat"
+    ],
 "resource_node_wechat_watch": [
         "resource.wechat"
     ],
@@ -1418,6 +1448,7 @@ RESOURCE_NODE_TOOLS_BY_DOMAIN = {
         "resource_node_wechat_read",
         "resource_node_wechat_send",
         "resource_node_wechat_resolve_link",
+        "resource_node_wechat_resolve_image",
         "resource_node_wechat_watch",
         "resource_node_wechat_unwatch",
         "resource_node_wechat_list_watches"
