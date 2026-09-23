@@ -278,6 +278,15 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
         "preview": data.get("preview") or "",
         "text": data.get("text") or "",
         "body_state": data.get("body_state") or "",
+        # 链接卡片 / 图片消息自动解析的结构化结果与状态：节点侧已把 URL 并进 text（"Image URL: …"
+        # 一行），但那只够 agent 读文字；把 image/image_state 一并带进 te，渲染层才能像正常用户发图
+        # 那样给 LLM 一个真正的 image_url 视觉块（见 task_events._format_wechat_message_as_meta_user_content）。
+        # link 同理留给后续工具用。缺省态（老节点不带这些字段）退化为 None/""，向后兼容。
+        "link": data.get("link"),
+        "link_state": data.get("link_state") or "",
+        "image": data.get("image"),
+        "image_state": data.get("image_state") or "",
+        "image_error": data.get("image_error") or "",
         "change_count": data.get("change_count"),
         "observed_at": data.get("observed_at") or "",
     }

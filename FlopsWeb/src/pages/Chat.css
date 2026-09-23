@@ -4496,6 +4496,14 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   max-height: 260px;
   overflow: auto;
 }
+.task-event-wechat-image {
+  display: block;
+  max-width: 220px;
+  max-height: 220px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 90%, transparent);
+  object-fit: contain;
+}
 .task-event-hint {
   opacity: 0.7;
   font-size: 12px;

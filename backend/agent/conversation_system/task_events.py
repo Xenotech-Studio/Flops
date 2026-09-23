@@ -125,12 +125,19 @@ def _format_browser_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
+def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> Any:
     """资源节点微信监听事件 → isMeta 正文（Phase 2.3，契约 §9.3）。
 
     正文可能缺席：读正文要切会话抢焦点，节点只在用户空闲时才动手，等不到就先把元信息推上来
     （body_state=deferred）。这种情况**必须如实说明**——让 agent 知道「有消息但正文还没读到」，
     而不是以为那条消息是空的。
+
+    **图片消息**：节点已把图片上传到 COS 并把 URL 并进 text（"Image URL: …"）。当 image_state 为
+    ready/cached 且拿到 url 时，本函数返回 OpenAI 多模态 content **list**——
+    ``[{"type":"text","text":<上面拼好的正文>}, {"type":"image_url","image_url":{"url":<url>}}]``，
+    形态严格对齐正常用户发图（见 message_normalize._normalize_client_chat_message）：文字块给 agent
+    读元信息 + URL（供工具调用），image_url 块走 LLM 视觉通道让它真正看到图。无图 / 失败态仍返回
+    纯 str（向后兼容——下游 content 既吃 str 也吃 list）。
     """
     session = str(event.get("session_name") or "").strip()
     sender = str(event.get("sender") or "").strip()
@@ -185,7 +192,24 @@ def _format_wechat_message_as_meta_user_content(event: Dict[str, Any]) -> str:
         "这条来自你挂的微信监听器。要回复用 resource_node_wechat_send；"
         "不再需要监听用 resource_node_wechat_unwatch(watch_id=...)。"
     )
-    return chr(10).join(lines)
+    text_body = chr(10).join(lines)
+
+    # 图片消息：已上传成功（ready/cached）且拿到 url → 返回多模态 content list，让 LLM 走视觉通道。
+    # image_state 非 ready/cached（failed/budget/mismatch/disabled/none）或缺 url → 保持纯 str：
+    # 正文里已带节点写的说明 / "Image URL:" 行，agent 需要时可手动 resource_node_wechat_resolve_image。
+    image = event.get("image")
+    image_state = str(event.get("image_state") or "").strip()
+    image_url = (
+        str(cast(Dict[str, Any], image).get("url") or "").strip()
+        if isinstance(image, dict)
+        else ""
+    )
+    if image_state in ("ready", "cached") and image_url:
+        return [
+            {"type": "text", "text": text_body},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]
+    return text_body
 
 
 def _format_conversation_titles_result_as_meta_user_content(event: Dict[str, Any]) -> str:
@@ -273,10 +297,13 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> str:
+def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> Any:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
     用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
     带 log_tail 的就直接把尾部输出片段附进来，省一次 local_read_file。
+
+    返回值多为 str；**微信图片消息**（kind=wechat_message 且 image_state ready/cached）返回 OpenAI
+    多模态 content list（text + image_url），对齐正常用户发图的呈现形态。下游 content 两形态皆吃。
 
     kind 分流：这条通道原本只走「子进程任务完成」，现在也承载执行端侧其它异步事件
     （首个是内建浏览器下载）。缺省 kind（旧执行端）仍按后台任务渲染，不影响既有行为。"""

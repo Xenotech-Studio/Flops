@@ -121,6 +121,13 @@ export default function TaskEventCard({
   const wxPreview = String(ev.preview || '').trim();
   const wxBodyState = String(ev.body_state || '').trim();
   const wxObservedAt = String(ev.observed_at || '').trim();
+  // 图片消息：节点自动上传到 COS 的原图（events.py te.image / te.image_state）。ready/cached 且有 url 时
+  // 直接在卡里贴缩略图（同一张 URL 也已作为 image_url 视觉块喂给了 LLM）。
+  const wxImage = ev.image && typeof ev.image === 'object' ? ev.image : null;
+  const wxImageUrl =
+    wxImage && typeof wxImage.url === 'string' && ['ready', 'cached'].includes(String(ev.image_state || '').trim())
+      ? wxImage.url.trim()
+      : '';
   // 正文优先，读不到就退回会话列表摘要；正文暂缺时明确提示。
   const wxBody =
     wxBodyState === 'ready' && wxText
@@ -451,6 +458,14 @@ export default function TaskEventCard({
             <div className="task-event-tailwrap">
               <span className="task-event-key">{wxBodyState === 'ready' && wxText ? '正文' : '会话摘要'}</span>
               <div className="task-event-conclusion">{wxText || wxPreview}</div>
+            </div>
+          ) : null}
+          {isWechat && wxImageUrl ? (
+            <div className="task-event-tailwrap">
+              <span className="task-event-key">图片</span>
+              <a href={wxImageUrl} target="_blank" rel="noreferrer">
+                <img className="task-event-wechat-image" src={wxImageUrl} alt="微信图片" loading="lazy" />
+              </a>
             </div>
           ) : null}
           {isSubagentDone && saConclusion ? (
