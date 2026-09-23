@@ -134,6 +134,41 @@ def _detect_thinking_profile(model_id: str) -> str:
             return "always_on_no_knob"
         return "effort_default"
 
+    # 优云智算 ModelVerse：同样转发多家底模，但与上面 Coding Plan **不是同一网关**，实测
+    # 行为不完全一致，按各自实测结果分别归档，不假设两个产品线共享档案。
+    # 实测（2026-09-23，真实 key，thinking.type=xxx 直接探测）：
+    #   - deepseek 系（v4.1-flash 等 4 个变体）：enabled/disabled 均生效
+    #   - glm-5.2 / glm-5.3（非 flash）：disabled 不报错但仍照常思考（与 Coding Plan 的
+    #     glm-5.1/5.2 不同——那边 disabled 真生效；ModelVerse 这边静默忽略）——按"关不掉"处理
+    #   - glm-5.3-flash：同 Coding Plan，仅接受 enabled，disabled 400"该模型始终思考"
+    #   - qwen 系（3.8-max / 3.7-plus 实测；3.7-max / max-preview 同族推定）：disabled 生效
+    #   - kimi-k3：disabled 会触发"invalid temperature: only 1 is allowed"（网关给 disabled
+    #     配了非 1 的隐式温度，与 k3 强制 temperature=1 冲突）——不能对它发 disabled，按
+    #     "关不掉"处理（与 kimicode 的 k3 档案一致，同一模型家族的既有先例）
+    #   - kimi-k2.6：disabled 生效（k2.7-code / k2.7-code-highspeed 同族推定）
+    #   - MiniMax-M3：disabled 生效（未见 error，reasoning_tokens 消失）
+    #   - doubao-seed-2-1-turbo：disabled 生效（reasoning_tokens=0）
+    #   - mimo-v2.5-pro：disabled 生效（reasoning_tokens=0）
+    if mid.startswith("compshare/"):
+        inner = mid.split("compshare/", 1)[1]
+        if "deepseek" in inner:
+            return "thinking_enabled_block"
+        if "glm" in inner:
+            return "always_on_no_knob"
+        if "kimi-k3" in inner:
+            return "always_on_no_knob"
+        if "kimi" in inner:
+            return "thinking_enabled_block"
+        if "qwen" in inner:
+            return "thinking_enabled_block"
+        if "minimax" in inner:
+            return "thinking_enabled_block"
+        if "doubao" in inner:
+            return "thinking_enabled_block"
+        if "mimo" in inner:
+            return "thinking_enabled_block"
+        return "effort_default"
+
     # Claude（含直连 anthropic 网关 / openrouter 路由）
     is_claude = (
         "anthropic/" in mid

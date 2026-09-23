@@ -34,6 +34,7 @@ try:
     _COMPSHARE_CODING_API_KEY = getattr(
         _config, "COMPSHARE_CODING_API_KEY", os.getenv("COMPSHARE_CODING_API_KEY", "")
     )
+    _COMPSHARE_API_KEY = getattr(_config, "COMPSHARE_API_KEY", os.getenv("COMPSHARE_API_KEY", ""))
 except ImportError:
     # 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
     _LITELLM_OPENROUTER_API_KEY = os.getenv("LITELLM_OPENROUTER_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
@@ -45,6 +46,7 @@ except ImportError:
     _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _COMPSHARE_CODING_API_KEY = os.getenv("COMPSHARE_CODING_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _COMPSHARE_API_KEY = os.getenv("COMPSHARE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
 # 百炼订阅（Token Plan 团队版）：专属 OpenAI 兼容口（cn-beijing maas，区别于普通 DashScope）；
@@ -66,6 +68,11 @@ ZHIPU_CODING_API_BASE = (os.getenv("ZHIPU_CODING_API_BASE") or "https://open.big
 # 实测（2026-09-15，真实 key）：GET /v1/models 无 context_length / 能力字段；9 个模型全部
 # 走本 openai 兼容口即可，无需伪装 UA。可用 COMPSHARE_CODING_API_BASE 覆盖。
 COMPSHARE_CODING_API_BASE = (os.getenv("COMPSHARE_CODING_API_BASE") or "https://cp.compshare.cn/v1").strip().rstrip("/")
+# 优云智算（compshare）ModelVerse：按 token 计费的通用模型 API（与上面 Coding Plan 套餐是并行的
+# 两条产品线，域名/计费/鉴权互相独立）。OpenAI 兼容 + plain Bearer 鉴权（key 为无 sk- 前缀的 UUID
+# 形态，与 Coding Plan 的 sk-cp-* 不同体系）。实测（2026-09-23，真实 key）GET /v1/models 275 个模型，
+# 同样无 context_length / 能力字段；无需伪装 UA。可用 COMPSHARE_API_BASE 覆盖。
+COMPSHARE_API_BASE = (os.getenv("COMPSHARE_API_BASE") or "https://api.modelverse.cn/v1").strip().rstrip("/")
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -83,6 +90,8 @@ ZHIPU_CODING_AUXILIARY_MODEL = "zhipu-coding/glm-5.3-flash"
 # 优云智算 Coding Plan：辅助任务用套餐内单次减扣最低档（Qwen3.8-27B，0.5 次/调用，且实测支持
 # 工具调用），避免辅助任务（标题/安全审核/读页）挤占大模型档位的次数配额。
 COMPSHARE_CODING_AUXILIARY_MODEL = "compshare-coding/Qwen3.8-27B"
+# 优云智算 ModelVerse：按 token 计费，取全套餐最便宜档（glm-5.3-flash，0.8/2.8 元每 M）做辅助任务
+COMPSHARE_AUXILIARY_MODEL = "compshare/glm-5.3-flash"
 # read_image 工具的视觉旁路模型：非视觉主模型看不到图时，让它调这个视觉模型「代看」。
 # 恒定走 DashScope qwen-vl（后台 DASHSCOPE_API_KEY，与主模型供应商 / BYOK 无关），
 # 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
@@ -190,6 +199,8 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _ZHIPU_API_KEY or ""
     if mid.startswith("compshare-coding/"):
         return _COMPSHARE_CODING_API_KEY or ""
+    if mid.startswith("compshare/"):
+        return _COMPSHARE_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
 
 
@@ -251,6 +262,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "zhipu"
     if mid.startswith("compshare-coding/"):
         return "compshare-coding"
+    if mid.startswith("compshare/"):
+        return "compshare"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -294,6 +307,9 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
         # 白名单识别套餐调用，compshare 靠域名/路径区分，见 COMPSHARE_CODING_API_BASE 注释）。
         litellm_model = "openai/" + mid[len("compshare-coding/") :]
         return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_CODING_API_BASE})
+    if mid.startswith("compshare/"):
+        litellm_model = "openai/" + mid[len("compshare/") :]
+        return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_API_BASE})
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
         return (
@@ -347,6 +363,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return ZHIPU_CODING_AUXILIARY_MODEL
         if provider == "compshare-coding":
             return COMPSHARE_CODING_AUXILIARY_MODEL
+        if provider == "compshare":
+            return COMPSHARE_AUXILIARY_MODEL
         return _WEB_READ_OPENROUTER_MODEL
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -366,6 +384,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return ZHIPU_CODING_AUXILIARY_MODEL
         if provider == "compshare-coding":
             return COMPSHARE_CODING_AUXILIARY_MODEL
+        if provider == "compshare":
+            return COMPSHARE_AUXILIARY_MODEL
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -385,6 +405,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return ZHIPU_CODING_AUXILIARY_MODEL
     if provider == "compshare-coding":
         return COMPSHARE_CODING_AUXILIARY_MODEL
+    if provider == "compshare":
+        return COMPSHARE_AUXILIARY_MODEL
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -421,6 +443,7 @@ _PROVIDER_TEST_MODEL = {
     "zhipu": "zhipu/glm-5.3-flash",
     "zhipu-coding": "zhipu-coding/glm-5.3-flash",
     "compshare-coding": "compshare-coding/Qwen3.8-27B",
+    "compshare": "compshare/glm-5.3-flash",
 }
 
 
@@ -461,6 +484,8 @@ __all__ = [
     "BAILIANPLAN_AUXILIARY_MODEL",
     "BOUNDLESSAI_API_BASE",
     "BOUNDLESSAI_AUXILIARY_MODEL",
+    "COMPSHARE_API_BASE",
+    "COMPSHARE_AUXILIARY_MODEL",
     "COMPSHARE_CODING_API_BASE",
     "COMPSHARE_CODING_AUXILIARY_MODEL",
     "DEEPSEEK_AUXILIARY_MODEL",

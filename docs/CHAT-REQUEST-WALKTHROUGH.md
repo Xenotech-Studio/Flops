@@ -183,9 +183,9 @@ drive
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2419)）：会话 meta 的 `llm_request_log` 为 True 才写
+- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2423)）：会话 meta 的 `llm_request_log` 为 True 才写
   （逐对话开关，默认关：此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/agent/conversation_system/flops_runner.py#L2703)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/agent/conversation_system/flops_runner.py#L2707)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来

@@ -106,6 +106,30 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
     "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
     "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
+    # --- 优云智算（compshare）ModelVerse（按 token 计费，需配置 COMPSHARE_API_KEY；与上面
+    # Coding Plan 是并行产品线：不同域名/不同 key 体系）---
+    # 官方 OpenAI 兼容口 https://api.modelverse.cn/v1；20 个模型 id 对齐控制台「模型广场」
+    # 页面 + GET /v1/models 实测返回（2026-09-23，真实 key）。
+    "优云 API · DeepSeek V4.1 Flash": "compshare/deepseek-v4.1-flash",
+    "优云 API · DeepSeek V4 Flash Vision Exp": "compshare/deepseek-v4-flash-vision-exp",
+    "优云 API · DeepSeek V4 Pro 0813": "compshare/deepseek-v4-pro-0813",
+    "优云 API · DeepSeek V4 Flash 0731": "compshare/deepseek-v4-flash-0731",
+    "优云 API · GLM-5.3 Flash": "compshare/glm-5.3-flash",
+    "优云 API · GLM-5.3": "compshare/glm-5.3",
+    "优云 API · GLM-5.2": "compshare/glm-5.2",
+    "优云 API · Qwen3.8 Max": "compshare/qwen3.8-max",
+    "优云 API · Qwen3.7 Max": "compshare/qwen3.7-max",
+    "优云 API · Qwen3.7 Plus": "compshare/qwen3.7-plus",
+    "优云 API · Qwen3 Max Preview": "compshare/qwen3-max-preview",
+    "优云 API · Kimi K3": "compshare/kimi-k3",
+    "优云 API · Kimi K2.7 Code 极速": "compshare/kimi-k2.7-code-highspeed",
+    "优云 API · Kimi K2.7 Code": "compshare/kimi-k2.7-code",
+    "优云 API · Kimi K2.6": "compshare/kimi-k2.6",
+    "优云 API · 豆包 Seed Evolving": "compshare/doubao-seed-evolving",
+    "优云 API · 豆包 Seed 2.1 Turbo": "compshare/doubao-seed-2-1-turbo-260628",
+    "优云 API · 豆包 Seed 2.1 Pro": "compshare/doubao-seed-2-1-pro-260628",
+    "优云 API · MiniMax M3": "compshare/MiniMax-M3",
+    "优云 API · Mimo V2.5 Pro": "compshare/mimo-v2.5-pro",
     # --- Kimi Code API（需配置 KIMICODE_API_KEY；https://www.kimi.com/code/docs/models）---
     "Kimi K3 (Code)": "kimicode/k3",
     "Kimi K2.7 Code": "kimicode/kimi-for-coding",
@@ -289,6 +313,31 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     "compshare-coding/deepseek-v4-flash-vision-exp": 0,
     "compshare-coding/Qwen3.8-27B": 0,
     "compshare-coding/glm-5.3-flash": 0,
+    # 优云智算 ModelVerse：按 token 计费，控制台「模型广场」报人民币价（元/百万 token）；
+    # 按 1 USD = 7.2 CNY 折算成 $/M 入库（与 MODEL_PRICE_REFERENCE 全表美元口径统一）。
+    # 实际计价含峰谷分时（DeepSeek 系）/ 上下文分档（MiniMax-M3）等更细规则，此处取控制台
+    # 展示的标牌价（DeepSeek 取峰时价、MiniMax-M3 取 ≤512K 档），实测（2026-09-23）确认与
+    # GET /v1/models pricing[] 里的 "峰时"/"输入长度(0, 512K]" 首档一致。
+    "compshare/deepseek-v4.1-flash": {"input": 0.2778, "output": 1.1111},  # 优云人民币价 2/8 元/M
+    "compshare/deepseek-v4-flash-vision-exp": {"input": 0.4167, "output": 1.25},  # 优云人民币价 3/9 元/M
+    "compshare/deepseek-v4-pro-0813": {"input": 1.25, "output": 3.75},  # 优云人民币价 9/27 元/M
+    "compshare/deepseek-v4-flash-0731": {"input": 0.4167, "output": 1.25},  # 优云人民币价 3/9 元/M
+    "compshare/glm-5.3-flash": {"input": 0.1111, "output": 0.3889},  # 优云人民币价 0.8/2.8 元/M
+    "compshare/glm-5.3": {"input": 1.1111, "output": 3.8889},  # 优云人民币价 8/28 元/M
+    "compshare/glm-5.2": {"input": 1.1111, "output": 3.8889},  # 优云人民币价 8/28 元/M
+    "compshare/qwen3.8-max": {"input": 1.6667, "output": 5.0},  # 优云人民币价 12/36 元/M
+    "compshare/qwen3.7-max": {"input": 1.6667, "output": 5.0},  # 优云人民币价 12/36 元/M
+    "compshare/qwen3.7-plus": {"input": 0.2778, "output": 1.1111},  # 优云人民币价 2/8 元/M
+    "compshare/qwen3-max-preview": {"input": 0.8333, "output": 3.3333},  # 优云人民币价 6/24 元/M
+    "compshare/kimi-k3": {"input": 2.7778, "output": 13.8889},  # 优云人民币价 20/100 元/M
+    "compshare/kimi-k2.7-code-highspeed": {"input": 1.8056, "output": 7.5},  # 优云人民币价 13/54 元/M
+    "compshare/kimi-k2.7-code": {"input": 0.9028, "output": 3.75},  # 优云人民币价 6.5/27 元/M
+    "compshare/kimi-k2.6": {"input": 0.9028, "output": 3.75},  # 优云人民币价 6.5/27 元/M
+    "compshare/doubao-seed-evolving": {"input": 0.8333, "output": 4.1667},  # 优云人民币价 6/30 元/M
+    "compshare/doubao-seed-2-1-turbo-260628": {"input": 0.4167, "output": 2.0833},  # 优云人民币价 3/15 元/M
+    "compshare/doubao-seed-2-1-pro-260628": {"input": 0.8333, "output": 4.1667},  # 优云人民币价 6/30 元/M
+    "compshare/MiniMax-M3": {"input": 0.5833, "output": 2.3333},  # 优云人民币价 4.2/16.8 元/M
+    "compshare/mimo-v2.5-pro": {"input": 0.9722, "output": 2.9167},  # 优云人民币价 7/21 元/M
     # 百炼订阅 Token Plan：实际按 Credits 从套餐额度抵扣（非按 token $ 计费），
     # 下列 $/M 仅借各模型公开口径做用量估算占位，账单以阿里云 Credits 为准。
     "bailianplan/qwen3.7-max": {"input": 2.50, "output": 7.50},
@@ -440,6 +489,28 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     # Qwen3.8-27B：27B 档位参考同尺寸 qwen3.5-27b 的窗口（版本号对不上尺寸更重要，按参数量估）
     "compshare-coding/Qwen3.8-27B": 260_096,
     "compshare-coding/glm-5.3-flash": 1_000_000,
+    # --- 优云智算 ModelVerse（按控制台「模型广场」标注窗口；GET /v1/models 不返回该字段）---
+    # 1000K/1M → 1_000_000；256K → 262_144（本站统一二进制换算口径，同 kimicode 262_144 先例）
+    "compshare/deepseek-v4.1-flash": 1_000_000,
+    "compshare/deepseek-v4-flash-vision-exp": 1_000_000,
+    "compshare/deepseek-v4-pro-0813": 1_000_000,
+    "compshare/deepseek-v4-flash-0731": 1_000_000,
+    "compshare/glm-5.3-flash": 1_000_000,
+    "compshare/glm-5.3": 1_000_000,
+    "compshare/glm-5.2": 1_000_000,
+    "compshare/qwen3.8-max": 1_000_000,
+    "compshare/qwen3.7-max": 1_000_000,
+    "compshare/qwen3.7-plus": 1_000_000,
+    "compshare/qwen3-max-preview": 262_144,
+    "compshare/kimi-k3": 1_000_000,
+    "compshare/kimi-k2.7-code-highspeed": 262_144,
+    "compshare/kimi-k2.7-code": 262_144,
+    "compshare/kimi-k2.6": 262_144,
+    "compshare/doubao-seed-evolving": 1_000_000,
+    "compshare/doubao-seed-2-1-turbo-260628": 262_144,
+    "compshare/doubao-seed-2-1-pro-260628": 262_144,
+    "compshare/MiniMax-M3": 1_000_000,
+    "compshare/mimo-v2.5-pro": 1_000_000,
     # --- Kimi Code 直连（GET /coding/v1/models → context_length，权威）---
     "kimicode/k3": 1_048_576,
     "kimicode/kimi-for-coding": 262_144,
@@ -773,6 +844,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("zhipu", "智谱 GLM（BigModel 直连）"),
     ("zhipu-coding", "智谱 GLM Coding Plan（套餐）"),
     ("compshare-coding", "优云智算 Coding Plan（套餐）"),
+    ("compshare", "优云智算 模型 API（按量）"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -829,6 +901,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "zhipu"
     if mid.startswith("compshare-coding/"):
         return "compshare-coding"
+    if mid.startswith("compshare/"):
+        return "compshare"
     return "other"
 
 

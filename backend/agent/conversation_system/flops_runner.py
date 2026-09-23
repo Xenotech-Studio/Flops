@@ -2381,7 +2381,7 @@ class FlopsRunner(Runner):
             # 89.5%（1M 模型约 850K），为供应商 tokenizer / wire 协议留出确定余量。
             _wire_safe = max(1, int(_wire_hard * 0.895))
             _requires_emergency_trim = (
-                self._context_hard_drain_failed
+                getattr(self, "_context_hard_drain_failed", False)
                 or int(_final_estimate.get("estimate_total") or 0) > _wire_safe
             )
             if _requires_emergency_trim:
@@ -2407,7 +2407,11 @@ class FlopsRunner(Runner):
         except Exception as _telemetry_exc:
             # 若 hard-drain 已失败，连最终计量也失败就不能再沿用原 payload；其他普通
             # telemetry 故障仍保持观测旁路语义，避免单点观测把正常对话打断。
-            if self._context_hard_drain_failed:
+            # getattr 防御：本 except 分支本身就是"telemetry 出岔子也不能打断正常对话"的
+            # 兜底，若连读取这个标记都因构造方式特殊（如测试用 __new__ 绕过 __init__）而
+            # AttributeError，就会在兜底里再抛一次异常，反而击穿这道防线——默认值 False
+            # 与 __init__ 里的初始值一致，正常 runner 行为不变。
+            if getattr(self, "_context_hard_drain_failed", False):
                 raise PreflightError(
                     "上下文压缩未能完成且无法验证最终请求预算，已阻止发送以避免模型超窗。"
                 ) from _telemetry_exc
