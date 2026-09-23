@@ -12866,6 +12866,8 @@ async def get_conversations(
             "「服务端列表即权威」的删除对账）；传值=只返回 updated_at DESC 排序后的一页。"
         ),
     ),
+    query: str = "",
+    mode: str = "simple",
     offset: int = Query(
         default=0,
         ge=0,
@@ -12873,6 +12875,9 @@ async def get_conversations(
     ),
 ):
     """获取用户的对话列表（HybridStore：SQLite 为源，Redis 缓存兜底）。
+
+    query：去首尾空白、大小写不敏感的标题子串；空串不过滤。
+    mode：当前仅 simple；加密标题无法在服务端匹配。过滤在分页之前执行。
 
     两种返回形态，按是否传 ``limit`` 分流——这样老客户端（不传 limit）拿到的东西一个字节
     都没变：
@@ -12885,6 +12890,12 @@ async def get_conversations(
     所以翻页稳定不重不漏。注意 offset 分页的固有语义：翻页途中若有会话被更新而上浮，
     可能跨页重复/漏掉一条——客户端按 id 去重即可（FlopsMobile ConversationContext 已做）。
     """
+    # simple 只匹配明文标题；加密标题仍由客户端解密，不匹配占位符。
+    # 保留 mode 参数，后续搜索模式可独立演进，不改变现有列表契约。
+    if mode != "simple":
+        raise HTTPException(status_code=400, detail="Unsupported conversation search mode")
+    title_query = query.strip().casefold()
+
     # 解析过滤参数：None = 不过滤；"" / "null" = 未归项目；其它 = 指定项目 id
     filter_mode: Optional[str] = None  # None / "unassigned" / "project"
     filter_project_id: Optional[str] = None
@@ -12906,7 +12917,7 @@ async def get_conversations(
             folder_filter_mode = "folder"
             folder_filter_id = s
 
-    has_filter = filter_mode is not None or folder_filter_mode is not None
+    has_filter = bool(title_query) or filter_mode is not None or folder_filter_mode is not None
     # flowtask_project_id / flowtask_folder_id 都住在 meta_json 里（不是 promoted 列），
     # 过滤只能在 Python 侧做 → 带过滤时仍得全扫再切片；无过滤时把 LIMIT/OFFSET 下推 SQLite。
     sql_window = limit is not None and not has_filter
@@ -12915,6 +12926,11 @@ async def get_conversations(
         """SQLite 行 → 列表项。被过滤掉返回 None。"""
         # 把 SQLite shape (meta 子 dict) 摊平回 legacy flat shape + ISO 时间戳
         conv_data = _flatten_conv_meta_for_api(raw_conv)
+        if title_query and (
+            conv_data.get("encrypted")
+            or title_query not in str(conv_data.get("title") or "新对话").casefold()
+        ):
+            return None
         ftpid = conv_data.get("flowtask_project_id")
         ftpid_norm = str(ftpid).strip() if isinstance(ftpid, str) and ftpid.strip() else None
         ftfid = conv_data.get("flowtask_folder_id")
