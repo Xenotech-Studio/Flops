@@ -11702,6 +11702,40 @@ async def list_local_executor_bg_tasks(
             tasks: List[Any] = cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else []
             out["tasks"] = tasks
             out["count"] = int(result.get("count") or len(tasks))
+            # 顺手对账（消 task_finished 迟到窗口内的 tab/pill 分歧）：这次 RPC 拿回的是该执行端「当前
+            # running 全量」（list_tasks include_running_only=True 与重连 task_snapshot 同性质、是全量）。
+            # 服务端运行集/设备索引里有、而执行端 live 集里没有的 task = 已完成但 task_finished 迟到
+            # （执行端 outbox 压着、等重连才 replay）→ 立即 SREM + 熄灯，不再等那 N 分钟。
+            # 安全（误剔不可恢复，见 executor_reconcile 模块头）：只在 running_only（拿到纯 running 全量）
+            # 且 tasks 可读（isinstance list）时对账；读不懂不判死。执行端在 emit task_started 前必先注册，
+            # 故服务端已索引的 task 若在跑必出现在 live 集里，空集只会在真的无 running 时出现。
+            # 只剔运行集/索引 + 发 task_status(disconnected)；**绝不**写完成卡 / SPAWN 唤醒——那是
+            # task_finished handler 凭 dedup 键的单一职责，本对账不碰 dedup，两路径幂等不打架
+            # （SREM 幂等；完成卡/唤醒仍由随后到达的 task_finished 按 dedup 正常触发）。
+            if running_only and isinstance(raw_tasks, list) and redis_client_user is not None:
+                try:
+                    live_ids: Set[str] = set()
+                    for _t in tasks:
+                        if not isinstance(_t, dict):
+                            continue
+                        _tid_val = cast(Dict[str, Any], _t).get("task_id")
+                        if _tid_val is None:
+                            continue
+                        _tid_s = str(_tid_val).strip()
+                        if _tid_s:
+                            live_ids.add(_tid_s)
+                    indexed = get_running_bg_tasks_for_device(
+                        redis_client_user, user_id, device_id
+                    )
+                    dead = dead_tasks_from_snapshot(indexed, live_ids)
+                    if dead:
+                        asyncio.create_task(
+                            _reap_dead_bg_tasks_for_device(
+                                user_id, device_id, dead, reason="pill_live_query_diff"
+                            )
+                        )
+                except Exception as _e:
+                    logger.warning(f"pill live-query diff failed device={device_id}: {_e}")
     return out
 
 
