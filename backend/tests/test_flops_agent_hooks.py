@@ -628,6 +628,43 @@ def test_on_event_emits_streaming_timing():
     print("test_on_event_emits_streaming_timing OK")
 
 
+def test_prefill_progress_cycles_and_stops_at_first_model_output():
+    """首 token 前服务端持续发四态信号；一有正文则立即停，不能留后台 task 串进真实内容。"""
+    runner = _mk_runner()
+    runner._prefill_progress_interval_seconds = 0.001
+
+    async def wait_for_count(n):
+        for _ in range(100):
+            if len(_EMITTED) >= n:
+                return
+            await asyncio.sleep(0.001)
+        raise AssertionError(f"prefill pulse did not reach {n} frames: {_EMITTED!r}")
+
+    async def scenario():
+        await runner.on_stream_open()
+        await wait_for_count(5)
+        pulses = list(_EMITTED)
+        assert [(p.payload["phase"], p.payload["text"]) for p in pulses[:5]] == [
+            (0, "Thinking"), (1, "Thinking ."), (2, "Thinking .."),
+            (3, "Thinking ..."), (0, "Thinking"),
+        ]
+        assert all(p.kind == "prefill_progress" for p in pulses)
+
+        # 真实正文到达前后分别取快照：首 token 先停止 task，随后即使让出事件循环也不能再多发。
+        token = _SN(choices=[_SN(delta=_SN(
+            content="hello", reasoning_content=None, thinking=None, reasoning=None, tool_calls=None,
+        ), finish_reason=None)], usage=None)
+        await runner.on_chunk(token)
+        count_after_token = len(_EMITTED)
+        await asyncio.sleep(0.01)
+        assert runner._prefill_progress_task is None
+        assert len(_EMITTED) == count_after_token
+
+    _run(scenario())
+    emitted()
+    print("test_prefill_progress_cycles_and_stops_at_first_model_output OK")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  after_execute / _block_wait (block-wait interaction)
 #  （ask 分支两测试已删：基类死分支随方法删除；live 挂起/阻塞路径由 golden

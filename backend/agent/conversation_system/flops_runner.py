@@ -222,6 +222,11 @@ logger = logging.getLogger(__name__)
 # 两处字面量一旦漂移，打断痕迹就剥不掉。
 CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 
+# 首 token 前的服务端驱动占位信号。文本是协议的一部分：客户端只按收到的内容渲染，
+# 以后可在这里替换成任意服务端定义的 prefill 动画，无需发客户端版本。
+PREFILL_PROGRESS_TEXTS = ("Thinking", "Thinking .", "Thinking ..", "Thinking ...")
+PREFILL_PROGRESS_INTERVAL_SECONDS = 0.8
+
 # 批量标题解密授权（list_conversations 挂起式 block-wait）等用户决策的超时秒数；
 # 超时 → 返回密文标题列表（不阻断 agent 太久）。带 titles-keepalive 心跳防网关断连。
 _TITLES_WAIT_SECONDS = 300.0
@@ -655,6 +660,9 @@ class FlopsRunner(Runner):
         self._stream_finish_reason: Any = None
         self._last_step_usage: Any = None
         self._last_stream_usage_raw: Any = None
+        # 每个 Runner（即每个 chat run）独占一个 prefill task；绝不放模块全局，避免
+        # 多会话互相串信号。on_stream_open 建立，首个实质模型增量/收尾/取消都会回收。
+        self._prefill_progress_task: Optional[asyncio.Task[None]] = None
         self.last_call_meta: Any = None
         self._last_context_token_estimate: Optional[Dict[str, Any]] = None
         self.call_messages: Any = None
@@ -755,6 +763,7 @@ class FlopsRunner(Runner):
         上下文撤销、TTS 收尾（放在框架 run.finish 之前，确保即便 finish 抛也已通知合成器）、
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
+        await self._stop_prefill_progress()
         self._reset_step_contexts()
         if getattr(self, "_session_log", None) is not None:
             try:
@@ -2499,8 +2508,59 @@ class FlopsRunner(Runner):
         return _completion_kw
 
     @override
+    async def on_stream_open(self) -> None:
+        """LLM 请求已建立流、首个实质输出尚未到达时，开始服务端 prefill 脉冲。"""
+        # 一次尝试只允许一个 task；重试时框架会再次调用本钩子，旧 task 已由
+        # on_llm_stream_retry 停掉。这里仍幂等回收，避免测试桩或未来调用点重入泄漏。
+        await self._stop_prefill_progress()
+        self._prefill_progress_task = asyncio.create_task(self._emit_prefill_progress())
+
+    async def _emit_prefill_progress(self) -> None:
+        """按服务器定义的四态文本发轻量事件，直到本 attempt 收到首个实质输出。"""
+        phase = 0
+        interval = float(
+            getattr(self, "_prefill_progress_interval_seconds", PREFILL_PROGRESS_INTERVAL_SECONDS)
+        )
+        while True:
+            await self.emit(_ev.ProductEvent("prefill_progress", {
+                "type": "prefill_progress",
+                "phase": phase,
+                "text": PREFILL_PROGRESS_TEXTS[phase],
+            }, ensure_ascii=False))
+            phase = (phase + 1) % len(PREFILL_PROGRESS_TEXTS)
+            await asyncio.sleep(max(0.001, interval))
+
+    async def _stop_prefill_progress(self) -> None:
+        """取消并回收本 Runner 的 prefill task；可安全重复调用。"""
+        task = getattr(self, "_prefill_progress_task", None)
+        self._prefill_progress_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    @staticmethod
+    def _chunk_has_substantive_model_output(chunk: Any) -> bool:
+        """role-only/usage-only chunk 不算首 token；正文、思考或工具分片一到即结束 prefill。"""
+        choices = getattr(chunk, "choices", None)
+        delta = choices[0].delta if choices else None
+        if delta is None:
+            return False
+        return bool(
+            getattr(delta, "content", None)
+            or getattr(delta, "reasoning_content", None)
+            or getattr(delta, "thinking", None)
+            or getattr(delta, "reasoning", None)
+            or getattr(delta, "tool_calls", None)
+        )
+
+    @override
     async def on_stream_end(self) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
+        await self._stop_prefill_progress()
         if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
             self.reasoning_ended_ts = time.monotonic()
         _usage_raw = self._last_step_usage
@@ -2822,6 +2882,7 @@ class FlopsRunner(Runner):
         留作后续改进。
         计时打点不复位：step_timings 记的是本步整体，重试耗时不污染首次 TTFT。
         """
+        await self._stop_prefill_progress()
         self._reset_stream_state()
         tts = self.tts_synth
         if tts is not None:
@@ -2837,6 +2898,11 @@ class FlopsRunner(Runner):
         累积交给框架 ``self.stream_acc``（活体 ``StreamAccumulator``），这里不再另起
         一份——历史上确实起过一份（供打断快照读"目前攒到哪了"），两份各自维护、
         真出过一次漂移事故；现在打断快照直接读 ``self.stream_acc``。"""
+        if self._chunk_has_substantive_model_output(chunk):
+            # 停在原始 chunk 边界（早于 event accumulator / SSE 下游），保证首个正文、
+            # reasoning 或 tool-call 到达后不会再有迟到的 prefill 脉冲覆盖真实内容。
+            await self._stop_prefill_progress()
+
         mark = self.mark_timing
         timings: Dict[str, Any] = self.step_timings or {}
         timing_on = bool(self.timing_enabled)
@@ -3295,6 +3361,7 @@ class FlopsRunner(Runner):
     @override
     async def on_cancelled(self) -> None:
         """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 简单尾注 + 落库。"""
+        await self._stop_prefill_progress()
         _acc = self.stream_acc
         _acc_has_output = _acc is not None and (_acc.text or _acc.reasoning or _acc.tool_calls())
         if self._in_dispatch or _acc_has_output:
