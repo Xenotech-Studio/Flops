@@ -661,7 +661,7 @@ class FlopsRunner(Runner):
         self._last_step_usage: Any = None
         self._last_stream_usage_raw: Any = None
         # 每个 Runner（即每个 chat run）独占一个 prefill task；绝不放模块全局，避免
-        # 多会话互相串信号。on_stream_open 建立，首个实质模型增量/收尾/取消都会回收。
+        # 多会话互相串信号。before_llm_call 建立，首个实质模型增量/收尾/取消都会回收。
         self._prefill_progress_task: Optional[asyncio.Task[None]] = None
         self.last_call_meta: Any = None
         self._last_context_token_estimate: Optional[Dict[str, Any]] = None
@@ -2508,12 +2508,30 @@ class FlopsRunner(Runner):
         return _completion_kw
 
     @override
-    async def on_stream_open(self) -> None:
-        """LLM 请求已建立流、首个实质输出尚未到达时，开始服务端 prefill 脉冲。"""
-        # 一次尝试只允许一个 task；重试时框架会再次调用本钩子，旧 task 已由
-        # on_llm_stream_retry 停掉。这里仍幂等回收，避免测试桩或未来调用点重入泄漏。
+    async def before_llm_call(self) -> None:
+        """即将调用 acompletion()、尚无任何网络 I/O 发生时，开始服务端 prefill 脉冲。
+
+        实测：acompletion() 经常要等供应商真正把响应准备好才返回（等待发生在调用
+        内部，不是拿到生成器后逐 chunk 读取的过程中）——四步真实请求的
+        acompletion_returned - acompletion_called 分别量到 14.6s/6.2s/3.9s/4.2s，
+        而 returned 到首个 chunk 之间只有 1~10ms。旧版起点在 on_stream_open()
+        （acompletion() 返回之后），对这类供应商而言起点几乎贴着首 token，脉冲任务
+        拿不到一丁点真实时间片，实测 0 次脉冲。本钩子在请求发出前就起，覆盖这整段
+        等待。
+
+        一次 attempt 只留一个 task；框架每次 consume_stream()（含 on_llm_stream_retry
+        触发的整步重发）都会重新调本钩子，先幂等收掉旧 task 再起新的——重试前
+        on_llm_stream_retry 也会显式停一次，这里的收尾只是双保险，不依赖调用顺序。"""
         await self._stop_prefill_progress()
         self._prefill_progress_task = asyncio.create_task(self._emit_prefill_progress())
+
+    @override
+    async def on_stream_open(self) -> None:
+        """prefill 脉冲已经在 before_llm_call() 里起了；本钩子这里无需再起一次
+        （避免重复 create_task 造成的孤儿任务/双发脉冲），保留覆写只是不留空子给
+        未来误读"这个钩子不存在于产品层"。幂等：即便未来改成仍由此处起，
+        _stop_prefill_progress() 也会先收掉旧 task。"""
+        return None
 
     async def _emit_prefill_progress(self) -> None:
         """按服务器定义的四态文本发轻量事件，直到本 attempt 收到首个实质输出。"""

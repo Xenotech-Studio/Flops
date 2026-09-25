@@ -641,7 +641,7 @@ def test_prefill_progress_cycles_and_stops_at_first_model_output():
         raise AssertionError(f"prefill pulse did not reach {n} frames: {_EMITTED!r}")
 
     async def scenario():
-        await runner.on_stream_open()
+        await runner.before_llm_call()
         await wait_for_count(5)
         pulses = list(_EMITTED)
         assert [(p.payload["phase"], p.payload["text"]) for p in pulses[:5]] == [
