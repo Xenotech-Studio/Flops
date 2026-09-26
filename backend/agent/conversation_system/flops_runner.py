@@ -661,8 +661,12 @@ class FlopsRunner(Runner):
         self._last_step_usage: Any = None
         self._last_stream_usage_raw: Any = None
         # 每个 Runner（即每个 chat run）独占一个 prefill task；绝不放模块全局，避免
-        # 多会话互相串信号。before_llm_call 建立，首个实质模型增量/收尾/取消都会回收。
+        # 多会话互相串信号。on_loop_start 建立（run 刚起、还没进 _assemble_run_context
+        # 那段准备之前），首个实质模型增量/收尾/取消都会回收。
         self._prefill_progress_task: Optional[asyncio.Task[None]] = None
+        # on_loop_start 已经起过本轮第一个 prefill task；before_llm_call 据此判断第一次
+        # 调用是不是紧跟在 on_loop_start 后面（那样已经覆盖，不用再起一次），见 before_llm_call。
+        self._prefill_started_at_run_start = False
         self.last_call_meta: Any = None
         self._last_context_token_estimate: Optional[Dict[str, Any]] = None
         self.call_messages: Any = None
@@ -2507,30 +2511,43 @@ class FlopsRunner(Runner):
         self.request_params = _request_params
         return _completion_kw
 
-    @override
-    async def before_llm_call(self) -> None:
-        """即将调用 acompletion()、尚无任何网络 I/O 发生时，开始服务端 prefill 脉冲。
-
-        实测：acompletion() 经常要等供应商真正把响应准备好才返回（等待发生在调用
-        内部，不是拿到生成器后逐 chunk 读取的过程中）——四步真实请求的
-        acompletion_returned - acompletion_called 分别量到 14.6s/6.2s/3.9s/4.2s，
-        而 returned 到首个 chunk 之间只有 1~10ms。旧版起点在 on_stream_open()
-        （acompletion() 返回之后），对这类供应商而言起点几乎贴着首 token，脉冲任务
-        拿不到一丁点真实时间片，实测 0 次脉冲。本钩子在请求发出前就起，覆盖这整段
-        等待。
-
-        一次 attempt 只留一个 task；框架每次 consume_stream()（含 on_llm_stream_retry
-        触发的整步重发）都会重新调本钩子，先幂等收掉旧 task 再起新的——重试前
-        on_llm_stream_retry 也会显式停一次，这里的收尾只是双保险，不依赖调用顺序。"""
+    async def _start_prefill_progress(self) -> None:
+        """幂等起一个 prefill 脉冲 task：自己先收掉旧的（如果有）再建新的，调用方
+        不用记得先停——on_loop_start / before_llm_call 两处调用点都直接靠这份
+        幂等性，不必关心对方是否已经起过。"""
         await self._stop_prefill_progress()
         self._prefill_progress_task = asyncio.create_task(self._emit_prefill_progress())
 
     @override
+    async def before_llm_call(self) -> None:
+        """即将调用 acompletion()、尚无任何网络 I/O 发生时，确保服务端 prefill 脉冲在跑。
+
+        实测：acompletion() 经常要等供应商真正把响应准备好才返回（等待发生在调用
+        内部，不是拿到生成器后逐 chunk 读取的过程中）——四步真实请求的
+        acompletion_returned - acompletion_called 分别量到 14.6s/6.2s/3.9s/4.2s，
+        而 returned 到首个 chunk 之间只有 1~10ms。
+
+        真实长对话（19441 条消息/49.6 万 token）又测出更早的缺口：本 run 第一次
+        调用本钩子之前，_assemble_run_context 那段准备（压缩检查、上下文投影、
+        wire 构造与 token 估算）本身就要 ~2 秒，且完全没有任何脉冲覆盖——起点在
+        before_llm_call 时用户已经干等了这 2 秒。第一步的起点现已挪到
+        on_loop_start（run 刚绑定完请求事实、准备工作还没开始的最早点，见该方法），
+        这里只在"这次调用不是紧跟在 on_loop_start 后面"时才起：
+        - 第一步第一次尝试：on_loop_start 已经起过，_prefill_started_at_run_start
+          为 True，这里跳过（不重复起，避免刚起没多久就被重置回 phase 0 的空转），
+          并把标记清掉——本轮往后不管是这一步的重试、还是下一步的新调用，都要正常起。
+        - 除此之外的任何情况（第 2+ 步、第 1 步的重试、on_loop_start 因故没起到——
+          比如未来内部调用路径绕过它）：正常幂等起停，与之前行为一致。"""
+        if self._prefill_started_at_run_start:
+            self._prefill_started_at_run_start = False
+            return
+        await self._start_prefill_progress()
+
+    @override
     async def on_stream_open(self) -> None:
-        """prefill 脉冲已经在 before_llm_call() 里起了；本钩子这里无需再起一次
-        （避免重复 create_task 造成的孤儿任务/双发脉冲），保留覆写只是不留空子给
-        未来误读"这个钩子不存在于产品层"。幂等：即便未来改成仍由此处起，
-        _stop_prefill_progress() 也会先收掉旧 task。"""
+        """prefill 脉冲已经在 on_loop_start/before_llm_call 里起了；本钩子这里无需
+        再起一次（避免重复 create_task 造成的孤儿任务/双发脉冲），保留覆写只是不
+        留空子给未来误读"这个钩子不存在于产品层"。"""
         return None
 
     async def _emit_prefill_progress(self) -> None:
@@ -2715,6 +2732,13 @@ class FlopsRunner(Runner):
         ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
+        # prefill 脉冲起点：run 刚绑完请求事实、_assemble_run_context 那段准备
+        # （压缩检查、上下文投影、wire 构造与 token 估算，长对话下实测能到 ~2 秒）
+        # 还没开始，是本轮能拿到的最早时机——比 before_llm_call（进 LLM 调用前）
+        # 提前了整段准备期。标记见 before_llm_call：它据此判断第一次调用是不是紧跟
+        # 在这里后面，不重复起。
+        await self._start_prefill_progress()
+        self._prefill_started_at_run_start = True
         request_id = self.request_id
         request_start_time = self.request_start_time
         # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
