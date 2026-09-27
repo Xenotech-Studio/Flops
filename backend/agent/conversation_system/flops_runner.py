@@ -225,7 +225,7 @@ CHAT_INTERRUPT_MARK = "[用户手动打断回复]"
 # 首 token 前的服务端驱动占位信号。文本是协议的一部分：客户端只按收到的内容渲染，
 # 以后可在这里替换成任意服务端定义的 prefill 动画，无需发客户端版本。
 PREFILL_PROGRESS_TEXTS = ("Thinking", "Thinking .", "Thinking ..", "Thinking ...")
-PREFILL_PROGRESS_INTERVAL_SECONDS = 0.8
+PREFILL_PROGRESS_INTERVAL_SECONDS = 0.5
 
 # 批量标题解密授权（list_conversations 挂起式 block-wait）等用户决策的超时秒数；
 # 超时 → 返回密文标题列表（不阻断 agent 太久）。带 titles-keepalive 心跳防网关断连。
