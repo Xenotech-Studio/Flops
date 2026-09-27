@@ -15,6 +15,7 @@ function useUserProjects() {
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -32,6 +33,14 @@ function useUserProjects() {
     return () => {
       cancelled = true;
     };
+  }, [reloadKey]);
+  // 新建/归档/删除项目等操作统一广播 flowtask-projects-changed（见 ConversationList.jsx /
+  // CoplannerProjectTreeSidebar.jsx 自取模式）；顶部 tab 的 nameById 也来自本 hook，
+  // 若不跟着重拉，刚创建的项目在 tab 上会因为查不到名字而 fallback 显示裸 id。
+  useEffect(() => {
+    const onChanged = () => setReloadKey((k) => k + 1);
+    window.addEventListener('flowtask-projects-changed', onChanged);
+    return () => window.removeEventListener('flowtask-projects-changed', onChanged);
   }, []);
   return { projects, loading, error };
 }
