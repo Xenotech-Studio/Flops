@@ -92,6 +92,7 @@ export default function CoplannerPane({
   userId = '',
   onSelectProject,
   onCloseProject,
+  onCreateProject = null,
   hideModeSwitcher = false,
   isActive = true,
   /** string[]：只显示「当前有打开项」的 mode，透传给 SidebarModeSwitcher */
@@ -214,7 +215,9 @@ export default function CoplannerPane({
           onClose={() => setTreeOpen(false)}
           panelId={COPLANNER_TREE_PANEL_ID}
           selectedProjectId={activeId}
+          openProjectIds={ids}
           onSelectProject={handleTreeSelectProject}
+          onCreateProject={onCreateProject}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">

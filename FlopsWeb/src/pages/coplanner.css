@@ -323,6 +323,7 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
   color: var(--color-text, #111111);
   font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--color-accent, #2563eb);
 }
 
 html[data-theme="dark"] .coplanner-tree-item:hover {
@@ -349,6 +350,41 @@ html[data-theme="dark"] .coplanner-tree-item--active:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 已打开但非 active 的项目：次级圆点标记（多项目同开场景，区分「已开」与「当前查看」） */
+.coplanner-tree-item-open-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-accent, #2563eb);
+  opacity: 0.55;
+}
+
+/* 侧栏头部「新建项目」加号 */
+.coplanner-tree-panel-create-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.coplanner-tree-panel-create-btn:hover {
+  background: color-mix(in srgb, #000 12%, transparent);
+  color: var(--color-text);
+}
+
+html[data-theme="dark"] .coplanner-tree-panel-create-btn:hover {
+  background: color-mix(in srgb, #000 42%, transparent);
+  color: var(--color-text);
 }
 
 /* 已归档折叠区 */

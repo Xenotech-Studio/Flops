@@ -129,6 +129,7 @@ import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
 import CoplannerPane from '../components/CoplannerPane.jsx';
 import CoplannerProjectTreeSidebar from '../components/CoplannerProjectTreeSidebar.jsx';
+import FlowtaskCreateProjectModal from '../components/FlowtaskCreateProjectModal.jsx';
 import SidebarModeSwitcher from '../components/SidebarModeSwitcher.jsx';
 import LeftPaneModeMenu from '../components/LeftPaneModeMenu.jsx';
 import './coplanner.css';
@@ -2442,6 +2443,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       persistActiveCoplannerProject(next);
     },
     [persistActiveCoplannerProject, persistLeftPaneMultiProject],
+  );
+
+  /** 项目侧栏「新建项目」弹窗：创建成功后自动打开新项目 + 广播 flowtask-projects-changed
+   *  让侧栏（及其它订阅该事件的项目视图）重拉列表。 */
+  const [coplannerCreateProjectOpen, setCoplannerCreateProjectOpen] = useState(false);
+  const openCoplannerCreateProject = useCallback(() => setCoplannerCreateProjectOpen(true), []);
+  const closeCoplannerCreateProject = useCallback(() => setCoplannerCreateProjectOpen(false), []);
+  const handleCoplannerProjectCreated = useCallback(
+    (proj) => {
+      const pid = proj?.id != null ? String(proj.id) : '';
+      if (!pid) return;
+      window.dispatchEvent(new Event('flowtask-projects-changed'));
+      openCoplannerProject(pid);
+    },
+    [openCoplannerProject],
   );
 
   /** 退出 coplanner 模式：回退到有打开项的其它 mode（Web 仅 cowriter），否则 default；清空 coplanner 桶。
@@ -8611,7 +8627,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               <div className="cowriter-external-tree-wrap" aria-label="外置项目目录">
                 <CoplannerProjectTreeSidebar
                   selectedProjectId={coplannerActiveProjectId}
+                  openProjectIds={coplannerOpenProjectIds}
                   onSelectProject={(pid) => openCoplannerProject(pid)}
+                  onCreateProject={openCoplannerCreateProject}
                   headerSlot={
                     <SidebarModeSwitcher
                       mode={chatLayoutMode}
@@ -8744,6 +8762,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   userId={user?.id ? String(user.id) : ''}
                   onSelectProject={(pid) => openCoplannerProject(pid)}
                   onCloseProject={(pid) => closeCoplannerProject(pid)}
+                  onCreateProject={openCoplannerCreateProject}
                   hideModeSwitcher={cowriterWideTreeActive}
                   activeLayoutModes={activeLeftPaneModes}
                   focusTaskRequest={coplannerFocusTask}
@@ -9409,6 +9428,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               }}
             />
           ) : null}
+          <FlowtaskCreateProjectModal
+            open={coplannerCreateProjectOpen}
+            onClose={closeCoplannerCreateProject}
+            onCreated={handleCoplannerProjectCreated}
+            getAuthHeaders={getAuthHeaders}
+          />
           </>
         </FlowDocItemMetaProvider>
         </>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronRight, Clock, Folder, ListTodo, X } from 'lucide-react';
+import { ChevronRight, Clock, Folder, ListTodo, Plus, X } from 'lucide-react';
 import { fetchUserProjects, taskApi } from '../flowtaskCoreInit.js';
 import { ContextMenu } from '../flowtask-core';
 
@@ -116,6 +116,7 @@ function ProjectCard({ project, active, onPick }) {
  *
  * @param {Array<{id:any,name?:string,archived?:boolean}>} [props.projects] 可选：外部已有的项目列表（传入即不自取）
  * @param {string|null} props.selectedProjectId 当前选中项目 id
+ * @param {Array<string>} [props.openProjectIds] 当前已打开的项目 id 列表（多开场景，非 active 的已开项目标次级标记）
  * @param {(pid: string, proj: object) => void} props.onSelectProject 选中项目回调
  * @param {React.ReactNode} [props.headerSlot] 头部槽（wide-tree 下渲染模式切换器）
  * @param {boolean} [props.open] 内联叠层是否展开（仅 overlay 模式生效）
@@ -126,6 +127,7 @@ function ProjectCard({ project, active, onPick }) {
 export default function CoplannerProjectTreeSidebar({
   projects: projectsProp = null,
   selectedProjectId = null,
+  openProjectIds = null,
   onSelectProject,
   headerSlot = null,
   open = true,
@@ -147,6 +149,10 @@ export default function CoplannerProjectTreeSidebar({
   const [error, setError] = useState(null);
   const [showArchived, setShowArchived] = useState(false);
   const listRef = useRef(null);
+  const openIdSet = useMemo(
+    () => new Set((Array.isArray(openProjectIds) ? openProjectIds : []).map((x) => String(x))),
+    [openProjectIds],
+  );
 
   // 项目右键菜单（对标 FlowTask 独立站 LeftSidebar）：项目项上 → 打开/编辑/归档/删除；
   // 空白处 → 新建项目。仅在非 dialog（选项目弹窗）且宿主提供了任一回调时启用。
@@ -190,6 +196,7 @@ export default function CoplannerProjectTreeSidebar({
     [ctxMenu.project, closeMenu, onCreateProject, onOpenProject, onEditProject, onDeleteProject, onArchiveProject, onUnarchiveProject],
   );
 
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     if (controlled) {
       setProjects(projectsProp);
@@ -212,7 +219,16 @@ export default function CoplannerProjectTreeSidebar({
     return () => {
       cancelled = true;
     };
-  }, [controlled, projectsProp]);
+  }, [controlled, projectsProp, reloadKey]);
+
+  // 新建/编辑/归档/删除项目等外部动作统一广播 flowtask-projects-changed（见 ConversationList.jsx），
+  // 自取模式下监听它触发重拉，保持与宿主其它项目视图（会话列表侧栏等）同步。
+  useEffect(() => {
+    if (controlled) return undefined;
+    const onChanged = () => setReloadKey((k) => k + 1);
+    window.addEventListener('flowtask-projects-changed', onChanged);
+    return () => window.removeEventListener('flowtask-projects-changed', onChanged);
+  }, [controlled]);
 
   const { activeProjects, archivedProjects } = useMemo(() => {
     const byName = (a, b) =>
@@ -244,18 +260,22 @@ export default function CoplannerProjectTreeSidebar({
       return <ProjectCard key={pid} project={p} active={active} onPick={handlePick} />;
     }
     const name = p.name || '(未命名)';
+    const isOpen = !active && openIdSet.has(pid);
     return (
       <li key={pid}>
         <button
           type="button"
-          className={`coplanner-tree-item${active ? ' coplanner-tree-item--active' : ''}`}
+          className={`coplanner-tree-item${active ? ' coplanner-tree-item--active' : ''}${
+            isOpen ? ' coplanner-tree-item--open' : ''
+          }`}
           onClick={() => handlePick(p)}
           onContextMenu={menuEnabled ? (e) => openItemMenu(e, p) : undefined}
-          title={name}
+          title={isOpen ? `${name}（已打开）` : name}
           aria-current={active ? 'true' : undefined}
         >
           <Folder size={14} strokeWidth={2} aria-hidden className="coplanner-tree-item-icon" />
           <span className="coplanner-tree-item-name">{name}</span>
+          {isOpen ? <span className="coplanner-tree-item-open-dot" aria-hidden /> : null}
         </button>
       </li>
     );
@@ -292,6 +312,17 @@ export default function CoplannerProjectTreeSidebar({
           ) : (
             <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
           )}
+          {!isDialog && onCreateProject ? (
+            <button
+              type="button"
+              className="coplanner-tree-panel-create-btn"
+              onClick={() => onCreateProject()}
+              aria-label="新建项目"
+              title="新建项目"
+            >
+              <Plus size={16} strokeWidth={2} aria-hidden />
+            </button>
+          ) : null}
           {overlay ? (
             <button
               type="button"
