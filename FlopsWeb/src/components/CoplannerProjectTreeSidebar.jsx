@@ -277,6 +277,7 @@ export default function CoplannerProjectTreeSidebar({
         >
           <Folder size={14} strokeWidth={2} aria-hidden className="coplanner-tree-item-icon" />
           <span className="coplanner-tree-item-name">{name}</span>
+          {isOpen ? <span className="coplanner-tree-item-open-label">已打开</span> : null}
         </button>
       </li>
     );

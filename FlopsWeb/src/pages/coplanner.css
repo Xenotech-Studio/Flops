@@ -361,6 +361,15 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   white-space: nowrap;
 }
 
+/* 已打开但非 active 的项目：行内 muted 小字标签，与 ConversationList 的
+   .sidebar-project-row-count（项目行右侧计数）同一字号/字重/配色语言 */
+.coplanner-tree-item-open-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--color-text-muted);
+}
+
 /* 侧栏头部右侧操作组（新建项目加号 + 关闭），紧贴在一起，不被 header 的 space-between 拉开 */
 .coplanner-tree-panel-header-actions {
   flex-shrink: 0;
