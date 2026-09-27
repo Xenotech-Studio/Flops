@@ -229,6 +229,20 @@ def test_bounded_messages_reencrypt_roundtrip_is_noop():
 
 
 if __name__ == "__main__":
+    # /tmp/bdecrypt_off 是生产上用来做有界解密 A/B 对照的全局开关（另一条并发会话在用，
+    # 不该由这个单测去删）；它一旦存在会让 load_merged_conversation 强制退回全量解密，
+    # 跟这份单测要验的"稳态下确实收窄了范围"直接冲突。测试进程里屏蔽这一个路径的
+    # os.path.exists 判定，不动真实文件、也不影响其它任何路径的 exists() 结果。
+    import os.path as _os_path
+    _real_exists = _os_path.exists
+
+    def _exists_ignoring_bdecrypt_off(path):  # type: ignore[no-untyped-def]
+        if path == "/tmp/bdecrypt_off":
+            return False
+        return _real_exists(path)
+
+    _os_path.exists = _exists_ignoring_bdecrypt_off  # type: ignore[assignment]
+
     tests = [v for k, v in list(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0
     for t in tests:

@@ -404,6 +404,10 @@ except Exception:
     pass
 
 
+# TEMP-PROBE（有界解密验收，测完即删）：静默期分段落 logs/bdecrypt_probe.log。
+from infra.bdprobe_temp import bdprobe as _bdprobe
+
+
 # bg_trigger 专用文件日志：单一来源在 common.bg_trigger_log（原先此处与 tools/__init__.py 各存一份逐字副本）。
 from infra.bg_trigger_log import bg_trigger_log as _bg_trigger_log
 
@@ -7021,7 +7025,6 @@ from agent.conversation_system.message_normalize import (
     _client_chat_message_nonempty,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _extract_flops_refs_from_request_body,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
-    _is_standalone_user_turn,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _normalize_client_chat_message,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     replay_opened_tool_packages_from_messages,
 )
@@ -13267,17 +13270,30 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
     )
 
 
-def _redis_get_conversation_json_for_api(r: "SyncRedisLike", key: str) -> Optional[Dict[str, Any]]:
+def _redis_get_conversation_json_for_api(
+    r: "SyncRedisLike",
+    key: str,
+    *,
+    msg_start: Optional[int] = None,
+    msg_end: Optional[int] = None,
+    msg_tail_limit: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
     """在默认线程池执行，避免同步 Redis/SQLite 阻塞 asyncio 事件循环。
 
     现走 HybridStore：cache-aside conv meta + SQLite messages + SQLite compactions。
     返回 shape 与 legacy store.load_merged_conversation 兼容（flat meta + ISO 时间戳）。
-    `r` 参数保留是为了签名向后兼容；hybrid_store 内部用 redis_clients.redis_client_user。"""
+    `r` 参数保留是为了签名向后兼容；hybrid_store 内部用 redis_clients.redis_client_user。
+
+    ``msg_start``/``msg_end``/``msg_tail_limit``：分页下推透传给
+    ``hybrid_store.load_merged_conversation``——不传时整段拉取解密（旧行为）；
+    传了则只拉那一段、只解密那一段，见该函数文档。"""
     parsed = parse_conversation_key(key)
     if not parsed:
         return None
     uid, cid = parsed
-    return hybrid_store.load_merged_conversation(r, uid, cid)
+    return hybrid_store.load_merged_conversation(
+        r, uid, cid, msg_start=msg_start, msg_end=msg_end, msg_tail_limit=msg_tail_limit
+    )
 
 
 def _redis_set_conversation_json_for_api(r: "SyncRedisLike", key: str, conversation: Dict[str, Any]) -> None:
@@ -13288,49 +13304,44 @@ def _redis_set_conversation_json_for_api(r: "SyncRedisLike", key: str, conversat
 FLOPS_API_MESSAGES_MAX_LIMIT = 500
 
 
-def _count_non_meta_users(raw: List[Any], end_exclusive: int) -> int:
-    """raw[0:end_exclusive] 中非 isMeta user 的条数。
-    供 messages_window 暴露给 client，client 用它把 windowed user 序号转成全局序号
-    （regenerate 的 after_user_index 是按全局序号定位的）。"""
-    n = 0
-    for i in range(min(end_exclusive, len(raw))):
-        if _is_standalone_user_turn(raw[i]):
-            n += 1
-    return n
+def _flops_messages_window_meta(
+    out: Dict[str, Any], messages_limit: Optional[int], conv_id: str
+) -> None:
+    """分页下推版：``out['messages']`` 已经是 ``hybrid_store.load_merged_conversation``
+    按 ``msg_tail_limit=messages_limit`` 从 SQL 层直接拉回来、且只解密了这一段的结果——
+    这里**不再重新切片**，只补 ``messages_window`` 元信息。
 
+    ``total`` 优先信 ``out['message_count']``（会话行上维护的计数，逐条写入时同步更新，
+    实测跟真实行数一致）；拿不到才退化用返回条数顶替（此时等价于"没有更早的了"）。
 
-def _flops_apply_messages_window(out: Dict[str, Any], messages_limit: Optional[int]) -> None:
-    """在 out 上原地设置 messages 与 messages_window；messages_limit 为 None 或 <=0 表示不裁剪。"""
+    ``user_count_before`` 用 ``hybrid_store.count_user_turns_before``——纯 SQL 明文列
+    计数，口径与旧版 in-memory 的 ``_is_standalone_user_turn`` 逐字一致（role=='user' 且
+    非 isMeta 且 arrival!='injection'），regenerate 靠这个数把"窗口内第几个 user"换算成
+    全局序号，算错会让安全闸误判。"""
     raw = cast(List[Any], out.get("messages"))
     if not isinstance(raw, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
         out["messages"] = []
         out["messages_window"] = {
-            "total": 0,
-            "returned_start": 0,
-            "returned_end": -1,
-            "has_older": False,
-            "user_count_before": 0,
+            "total": 0, "returned_start": 0, "returned_end": -1,
+            "has_older": False, "user_count_before": 0,
         }
         return
-    total = len(raw)
-    if messages_limit is None or messages_limit <= 0 or total <= messages_limit:
-        out["messages"] = list(raw)
+    n_returned = len(raw)
+    _total_field = out.get("message_count")
+    total = _total_field if isinstance(_total_field, int) and _total_field >= n_returned else n_returned
+    if messages_limit is None or messages_limit <= 0 or n_returned >= total:
         out["messages_window"] = {
-            "total": total,
-            "returned_start": 0,
-            "returned_end": total - 1 if total else -1,
-            "has_older": False,
-            "user_count_before": 0,
+            "total": total, "returned_start": 0, "returned_end": total - 1 if total else -1,
+            "has_older": False, "user_count_before": 0,
         }
         return
-    start = total - messages_limit
-    out["messages"] = raw[-messages_limit:]
+    start = total - n_returned
     out["messages_window"] = {
         "total": total,
         "returned_start": start,
         "returned_end": total - 1,
         "has_older": start > 0,
-        "user_count_before": _count_non_meta_users(raw, start),
+        "user_count_before": hybrid_store.count_user_turns_before(conv_id, start) if start > 0 else 0,
     }
 
 
@@ -13426,7 +13437,8 @@ async def get_conversation(
     _g0 = time.monotonic()
     key = f"conversation:{user_id}:{conversation_id}"
     conversation = await asyncio.to_thread(
-        _redis_get_conversation_json_for_api, redis_client_user, key  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        _redis_get_conversation_json_for_api, redis_client_user, key,  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        msg_tail_limit=messages_limit,
     )
     _g_load = time.monotonic()
     if conversation is None:
@@ -13537,7 +13549,7 @@ async def get_conversation(
     else:
         out["context_projection_l1"] = {"plaintext_available": False}
     _g_proj_done = time.monotonic()
-    _flops_apply_messages_window(out, messages_limit)
+    _flops_messages_window_meta(out, messages_limit, conversation_id)
     # 挂起/恢复：附带当前"待确认"交互（敏感审核 / ask / 批量标题授权 / 档B访问授权），供客户端刷新后
     # 重建可点的内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出。
     _project_pending_interaction(out, user_id, conversation_id)
@@ -13641,21 +13653,28 @@ async def get_conversation_messages_before(
 ):
     """
     拉取更早的原始 messages 片段，与 GET 主接口 messages_window.returned_start 配合做上滚加载。
-    与主接口相同：仍从 Redis 读取整段会话再切片。
+
+    分页下推：先拿一次便宜的会话行（cache-aside 单行，含 message_count）算出这次要
+    的 [start, n) 区间，再按这个区间去 SQL 层直接取、只解密这一段——不再像旧版那样
+    整段拉取解密后在内存里切。
     """
+    conv_meta = await asyncio.to_thread(hybrid_store.get_conversation, conversation_id)
+    if conv_meta is None or conv_meta.get("user_id") != user_id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    _total_field = conv_meta.get("message_count")
+    total = _total_field if isinstance(_total_field, int) and _total_field >= 0 else 0
+    n = min(before_index, total)
+    start = max(0, n - limit)
     key = f"conversation:{user_id}:{conversation_id}"
     conv = await asyncio.to_thread(
-        _redis_get_conversation_json_for_api, redis_client_user, key  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        _redis_get_conversation_json_for_api, redis_client_user, key,  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        msg_start=start, msg_end=n,
     )
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    raw = cast(List[Any], conv.get("messages"))
-    if not isinstance(raw, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
-        raw = []
-    total = len(raw)
-    n = min(before_index, total)
-    start = max(0, n - limit)
-    chunk = raw[start:n]
+    chunk = cast(List[Any], conv.get("messages"))
+    if not isinstance(chunk, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
+        chunk = []
     return {
         "messages": chunk,
         "window": {
@@ -13663,7 +13682,7 @@ async def get_conversation_messages_before(
             "returned_start": start,
             "returned_end": n - 1 if n else -1,
             "has_older": start > 0,
-            "user_count_before": _count_non_meta_users(raw, start),
+            "user_count_before": hybrid_store.count_user_turns_before(conversation_id, start) if start > 0 else 0,
         },
     }
 
@@ -14811,6 +14830,7 @@ async def chat_stream(
             log_prefix=f"[{request_id}] ",
         )
 
+        _bdprobe.info("[SILENCE] rid=%s cid=%s stage=keys_unwrapped t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
         if not _req.intent.starts_execution:
             # 接流分支：不改历史、不起 run —— 找到正在跑的 run 挂上订阅流即返回。
             run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
@@ -14843,6 +14863,7 @@ async def chat_stream(
             keys={"k_conv": _kconv_bytes} if _kconv_bytes is not None else None,
             create_if_missing=False,
         )
+        _bdprobe.info("[SILENCE] rid=%s cid=%s stage=load_session t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
         session = cast(FlopsSession, session)  # runtime.session_class=FlopsSession（构建期装配）
@@ -14969,7 +14990,9 @@ async def chat_stream(
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
+            _bdprobe.info("[SILENCE] rid=%s cid=%s stage=append_user_begin t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
+            _bdprobe.info("[SILENCE] rid=%s cid=%s stage=append_user_done t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
@@ -15000,6 +15023,7 @@ async def chat_stream(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
+        _bdprobe.info("[SILENCE] rid=%s cid=%s stage=runtime_start t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
 
         # active_chat_v2_run_id 由框架在 runtime.start() 内单一 owner 写入
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。
