@@ -19,6 +19,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# 与 server.py 的 sys.path 顺序保持一致：flops_agent/src 必须先于 backend/ 插入，
+# 否则 "import flops_agent" 会落到 pip editable 装的独立开发副本（可能落后于随主仓提交的子模块）。
+sys.path.insert(0, str(ROOT / "backend" / "flops_agent" / "src"))
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT))
 
