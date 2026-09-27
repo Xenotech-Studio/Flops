@@ -236,6 +236,16 @@ def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
     return conversation_data.list_user_conversation_cards(user_id)
 
 
+def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float]]:
+    """SQLite freshness index without encrypted card payloads."""
+    return conversation_data.list_conversation_id_updated_pairs(user_id)
+
+
+def list_conversation_cards_by_ids(user_id: str, ids: list[str]) -> list[dict[str, Any]]:
+    """Owned cards using the shared narrow projection."""
+    return conversation_data.list_conversation_cards_by_ids(user_id, ids)
+
+
 def list_user_conversations_slice(
     user_id: str, limit: int, offset: int = 0
 ) -> list[dict[str, Any]]:

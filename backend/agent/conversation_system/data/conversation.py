@@ -306,7 +306,32 @@ def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
     注意：``json_extract`` 撞上非法 JSON 会让**整条查询**报错（``_row_to_dict``
     则是静默降级成空 meta）。调用方应捕获 :class:`sqlite3.Error` 退回全量路径。
     """
+    return _list_conversation_cards(user_id)
+
+
+def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float]]:
+    """Minimal freshness index, without metadata or encryption material."""
     _require_nonempty_str(user_id, "user_id")
+    rows = get_conn().execute(
+        "SELECT id, updated_at FROM conversations WHERE user_id = ?",
+        (user_id,),
+    ).fetchall()
+    return [(str(row[0]), float(row[1])) for row in rows]
+
+
+def list_conversation_cards_by_ids(user_id: str, ids: list[str]) -> list[dict[str, Any]]:
+    """Return owned cards; missing and other users' IDs are omitted."""
+    if not ids:
+        return []
+    return _list_conversation_cards(user_id, ids)
+
+
+def _list_conversation_cards(
+    user_id: str, ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    _require_nonempty_str(user_id, "user_id")
+    id_filter = "" if ids is None else f" AND id IN ({','.join('?' for _ in ids)})"
+    parameters: tuple[str, ...] = (user_id, *(ids or []))
     meta_fields = _CARD_META_SCALAR_FIELDS + _CARD_META_OBJECT_FIELDS
     # 字段名全是本模块里写死的常量，不含外部输入 —— 可以安全拼进 SQL。
     extracts = ", ".join(f"json_extract(meta_json, '$.{f}')" for f in meta_fields)
@@ -317,10 +342,10 @@ def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
                forked_from_conv_id, forked_from_msg_id, lineage_root_id,
                created_at, updated_at, {extracts}
         FROM conversations
-        WHERE user_id = ?
+        WHERE user_id = ?{id_filter}
         ORDER BY updated_at DESC
         """,
-        (user_id,),
+        parameters,
     ).fetchall()
 
     n_scalar = len(_CARD_META_SCALAR_FIELDS)

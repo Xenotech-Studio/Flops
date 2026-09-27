@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, cast
 from unittest.mock import Mock
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.testclient import TestClient
 
 
@@ -25,6 +25,8 @@ def search_api():
     ]
     store = SimpleNamespace(
         list_user_conversation_cards=Mock(return_value=rows),
+        list_conversation_id_updated_pairs=Mock(return_value=[("a", 123.0), ("d", 456.0)]),
+        list_conversation_cards_by_ids=Mock(side_effect=lambda uid, ids: [r for r in rows if r["user_id"] == uid and r["id"] in ids]),
         list_user_conversations_slice=Mock(return_value=rows[:2]),
         count_user_conversations=Mock(return_value=len(rows)),
         list_user_conversations=Mock(return_value=rows),
@@ -38,8 +40,8 @@ def search_api():
               redis_client_user=None, _json_dumps_bytes=lambda value: json.dumps(value).encode(),
               logger=logging.getLogger(__name__))
     tree = ast.parse((Path(__file__).resolve().parents[2] / "server.py").read_text())
-    fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "get_conversations")
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), "server.py", "exec"), ns)
+    fns = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name in {"get_conversations", "get_conversation_index"}]
+    exec(compile(ast.Module(body=fns, type_ignores=[]), "server.py", "exec"), ns)
     with TestClient(app) as client:
         yield client, store
 
@@ -81,3 +83,69 @@ def test_fallback_and_invalid_mode(search_api):
     store.list_user_conversation_cards.side_effect = ValueError('invalid meta')
     assert len(client.get('/api/conversations', params={"query": "alpha"}).json()) == 2
     assert client.get('/api/conversations', params={"query": "alpha", "mode": "semantic"}).status_code == 400
+
+
+def test_freshness_index_is_minimal(search_api):
+    client, store = search_api
+    response = client.get('/api/conversations/index')
+    assert response.status_code == 200
+    assert response.json() == [{"id": "a", "updated_at": 123.0}, {"id": "d", "updated_at": 456.0}]
+    store.list_conversation_id_updated_pairs.assert_called_once_with("u")
+    store.list_user_conversation_cards.assert_not_called()
+
+
+def test_ids_share_page_projection_and_skip_missing(search_api):
+    client, store = search_api
+    page = client.get('/api/conversations', params={"limit": 2}).json()['conversations']
+    response = client.get('/api/conversations', params={"ids": "a,b,deleted,foreign"})
+    assert response.status_code == 200
+    assert response.json() == page
+    store.list_conversation_cards_by_ids.assert_called_once_with("u", ["a", "b", "deleted", "foreign"])
+    assert client.get('/api/conversations', params={"ids": ""}).json() == []
+
+
+@pytest.mark.parametrize("other,value", [("limit", "1"), ("query", ""), ("offset", "0"), ("mode", "simple")])
+def test_ids_reject_even_default_conflicting_params(search_api, other, value):
+    client, store = search_api
+    assert client.get('/api/conversations', params={"ids": "a", other: value}).status_code == 400
+    store.list_conversation_cards_by_ids.assert_not_called()
+
+
+def test_ids_batch_limit(search_api):
+    client, _ = search_api
+    assert client.get('/api/conversations', params={"ids": ','.join(['a'] * 500)}).status_code == 200
+    assert client.get('/api/conversations', params={"ids": ','.join(['a'] * 501)}).status_code == 400
+
+
+def test_sqlite_index_and_owned_batch_share_exact_projection():
+    import sqlite3
+    conn = sqlite3.connect(':memory:')
+    conn.execute('''CREATE TABLE conversations (
+        id TEXT, user_id TEXT, title TEXT, title_ciphertext TEXT, encrypted INTEGER,
+        k_conv_blob TEXT, model TEXT, message_count INTEGER, active_context_summary_id TEXT,
+        forked_from_conv_id TEXT, forked_from_msg_id TEXT, lineage_root_id TEXT,
+        created_at REAL, updated_at REAL, meta_json TEXT)''')
+    for cid, uid in [('owned', 'u'), ('foreign', 'other')]:
+        conn.execute('INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                     (cid, uid, 'title', 'cipher', 1, 'key', 'm', 2, None, None, None, None,
+                      1.0, 2.0, json.dumps({'cowriter_layout': {'x': 1}, 'preview': 'p'})))
+    path = Path(__file__).resolve().parents[1] / 'agent/conversation_system/data/conversation.py'
+    tree = ast.parse(path.read_text())
+    names = {'list_user_conversation_cards', 'list_conversation_cards_by_ids',
+             'list_conversation_id_updated_pairs', '_list_conversation_cards'}
+    nodes = [n for n in tree.body if
+             (isinstance(n, ast.FunctionDef) and n.name in names) or
+             (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id.startswith('_CARD_')) or
+             (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_CARD_BASE_COLUMNS' for t in n.targets))]
+    ns = dict(globals(), get_conn=lambda: conn, _loads=json.loads,
+              _require_nonempty_str=lambda *args: None)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    assert ns['list_conversation_id_updated_pairs']('u') == [('owned', 2.0)]
+    assert statements == ["SELECT id, updated_at FROM conversations WHERE user_id = 'u'"]
+    cards = ns['list_conversation_cards_by_ids']('u', ['owned', 'foreign', 'deleted'])
+    assert cards == ns['list_user_conversation_cards']('u')
+    assert len(cards) == 1 and cards[0]['meta']['cowriter_layout'] == {'x': 1}
+    assert ns['list_conversation_cards_by_ids']('u', []) == []
+    conn.close()

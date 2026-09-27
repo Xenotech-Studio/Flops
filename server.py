@@ -12868,8 +12868,17 @@ def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, An
     return out
 
 
+@app.get("/api/conversations/index")
+async def get_conversation_index(user_id: str = Depends(get_current_user_id)):
+    """Pure freshness index: never include card, ciphertext or key fields."""
+    pairs = await asyncio.to_thread(hybrid_store.list_conversation_id_updated_pairs, user_id)
+    return [{"id": cid, "updated_at": updated_at} for cid, updated_at in pairs]
+
+
 @app.get("/api/conversations")
 async def get_conversations(
+    request: Request = cast(Request, None),
+    ids: Optional[str] = None,
     user_id: str = Depends(get_current_user_id),
     flowtask_project_id: Optional[str] = Query(
         default=None,
@@ -12924,6 +12933,14 @@ async def get_conversations(
     所以翻页稳定不重不漏。注意 offset 分页的固有语义：翻页途中若有会话被更新而上浮，
     可能跨页重复/漏掉一条——客户端按 id 去重即可（FlopsMobile ConversationContext 已做）。
     """
+    requested_ids: Optional[List[str]] = None
+    if ids is not None:
+        if any(name in request.query_params for name in ("limit", "offset", "query", "mode")):
+            raise HTTPException(status_code=400, detail="ids cannot be combined with limit/offset/query/mode")
+        requested_ids = [cid.strip() for cid in ids.split(",") if cid.strip()]
+        if len(requested_ids) > 500:
+            raise HTTPException(status_code=400, detail="At most 500 conversation ids are allowed")
+
     # simple 只匹配明文标题；加密标题仍由客户端解密，不匹配占位符。
     # 保留 mode 参数，后续搜索模式可独立演进，不改变现有列表契约。
     if mode != "simple":
@@ -13034,7 +13051,12 @@ async def get_conversations(
         has_more = False
         total: Optional[int] = None
 
-        if sql_window:
+        if requested_ids is not None:
+            for raw_conv in hybrid_store.list_conversation_cards_by_ids(user_id, requested_ids):
+                item = _project(raw_conv)
+                if item is not None:
+                    conversations.append(item)
+        elif sql_window:
             # 多取 1 条只为判 has_more，不进响应
             batch = hybrid_store.list_user_conversations_slice(
                 user_id, int(cast(int, limit)) + 1, offset  # sql_window 蕴含 limit is not None
