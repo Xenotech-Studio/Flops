@@ -2562,6 +2562,17 @@ class FlopsRunner(Runner):
                 "phase": phase,
                 "text": PREFILL_PROGRESS_TEXTS[phase],
             }, ensure_ascii=False))
+            if not getattr(self, "_temp_probe_first_prefill_logged", False):  # TEMP-PROBE（有界解密验收，测完即删）
+                self._temp_probe_first_prefill_logged = True
+                try:
+                    from infra.bdprobe_temp import bdprobe as _bdp
+                    _bdp.info(
+                        "[SILENCE] rid=%s cid=%s stage=first_prefill_frame_emitted t=%.3f",
+                        self.request_id, self.conversation_id,
+                        time.time() - (self.request_start_time or time.time()),
+                    )
+                except Exception:
+                    pass
             phase = (phase + 1) % len(PREFILL_PROGRESS_TEXTS)
             await asyncio.sleep(max(0.001, interval))
 
@@ -2741,6 +2752,14 @@ class FlopsRunner(Runner):
         self._prefill_started_at_run_start = True
         request_id = self.request_id
         request_start_time = self.request_start_time
+        try:  # TEMP-PROBE（有界解密验收，测完即删）：静默期终点 = 第一帧 prefill 已起
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=prefill_started t=%.3f",
+                request_id, self.conversation_id, time.time() - (request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         # 服务端驱动 TTS：本 run 的合成器（懒启动；无音频订阅者 / 未配置 / 出错则
         # 自停用，绝不连火山也绝不触碰 LLM 生成）。feed()/finish() 同步非阻塞。
         try:
@@ -2753,8 +2772,24 @@ class FlopsRunner(Runner):
             self.tts_synth = None
         for _pc in self._prelude_frames():
             await self.emit(_pc)
+        try:  # TEMP-PROBE（有界解密验收，测完即删）：v2_run 已 emit
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=v2_run_emitted t=%.3f",
+                request_id, self.conversation_id, time.time() - (request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain ──
         await self._assemble_run_context()
+        try:  # TEMP-PROBE（有界解密验收，测完即删）：pre-loop 装配（心跳期主体）耗时
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=assembled t=%.3f",
+                request_id, self.conversation_id, time.time() - (request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         conversation = self.session.meta
 
         model_for_user = get_conversation_model(self.user_id, conversation)
