@@ -287,6 +287,32 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   line-height: 1.35;
 }
 
+/* 共享壳 .cowriter-flowdoc-tree-panel-body 默认隐藏滚动条（FlowDoc 树用）；
+   Coplanner 项目列表对齐 ConversationList 的细滚动条观感，仅在包含本列表时覆盖，
+   不影响 FlowDoc 文档树侧栏。 */
+.cowriter-flowdoc-tree-panel-body:has(.coplanner-tree-list) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+.cowriter-flowdoc-tree-panel-body:has(.coplanner-tree-list)::-webkit-scrollbar {
+  display: block;
+  width: 6px;
+}
+
+.cowriter-flowdoc-tree-panel-body:has(.coplanner-tree-list)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cowriter-flowdoc-tree-panel-body:has(.coplanner-tree-list)::-webkit-scrollbar-thumb {
+  background-color: var(--color-border-strong);
+  border-radius: 3px;
+}
+
+.cowriter-flowdoc-tree-panel-body:has(.coplanner-tree-list)::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-text-muted);
+}
+
 .coplanner-tree-group {
   list-style: none;
   margin: 0;
@@ -296,52 +322,35 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
 .coplanner-tree-item {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   width: 100%;
-  min-height: 30px;
-  margin: 0;
-  padding: 6px 12px;
+  margin: 0 0 2px;
+  padding: 6px 10px;
   border: none;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
-  color: var(--color-text-body, #262626);
+  color: var(--color-text-body);
   font: inherit;
-  font-size: 12px;
+  font-size: 14px;
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
   box-sizing: border-box;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease;
 }
 
 .coplanner-tree-item:hover {
-  background: var(--color-bg-muted, #f3f4f6);
-  color: var(--color-text, #111111);
+  background: var(--sidebar-list-hover);
 }
 
 .coplanner-tree-item--active,
 .coplanner-tree-item--active:hover {
-  background: color-mix(in srgb, var(--color-text, #111111) 8%, transparent);
-  color: var(--color-text, #111111);
-  font-weight: 600;
-  box-shadow: inset 3px 0 0 var(--color-accent, #2563eb);
-}
-
-html[data-theme="dark"] .coplanner-tree-item:hover {
-  background: color-mix(in srgb, var(--color-text, #ffffff) 8%, transparent);
-}
-
-html[data-theme="dark"] .coplanner-tree-item--active,
-html[data-theme="dark"] .coplanner-tree-item--active:hover {
-  background: color-mix(in srgb, var(--color-text, #ffffff) 14%, transparent);
+  background: var(--sidebar-list-active);
 }
 
 .coplanner-tree-item-icon {
   flex-shrink: 0;
   color: var(--color-text-muted);
-}
-
-.coplanner-tree-item--active .coplanner-tree-item-icon {
-  color: var(--color-text, #111111);
 }
 
 .coplanner-tree-item-name {
@@ -370,46 +379,40 @@ html[data-theme="dark"] .coplanner-tree-item--active:hover {
   gap: 2px;
 }
 
-/* 侧栏头部「新建项目」加号 */
+/* 侧栏头部「新建项目」加号：与 ConversationList「项目」分区头加号（.sidebar-section-header-create-project）同一形状/配色 */
 .coplanner-tree-panel-create-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: none;
-  border-radius: 50%;
+  border-radius: 4px;
   background: transparent;
   color: var(--color-text-muted);
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .coplanner-tree-panel-create-btn:hover {
-  background: color-mix(in srgb, #000 12%, transparent);
-  color: var(--color-text);
+  background: color-mix(in srgb, var(--color-text) 8%, transparent);
+  color: var(--color-text-body);
 }
 
-html[data-theme="dark"] .coplanner-tree-panel-create-btn:hover {
-  background: color-mix(in srgb, #000 42%, transparent);
-  color: var(--color-text);
-}
-
-/* 已归档折叠区 */
+/* 已归档折叠区：与 ConversationList 的 .sidebar-global-archived-toggle 同一间距/配色语言 */
 .coplanner-tree-archived {
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid color-mix(in srgb, var(--color-border, #e5e5e5) 60%, transparent);
+  margin-top: 4px;
 }
 
 .coplanner-tree-archived-toggle {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   width: 100%;
-  min-height: 28px;
+  height: 28px;
   margin: 0;
-  padding: 5px 12px;
+  padding: 0 10px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -418,15 +421,11 @@ html[data-theme="dark"] .coplanner-tree-panel-create-btn:hover {
   font-size: 12px;
   text-align: left;
   cursor: pointer;
+  transition: background 0.12s ease;
 }
 
 .coplanner-tree-archived-toggle:hover {
-  background: var(--color-bg-muted, #f3f4f6);
-  color: var(--color-text, #111111);
-}
-
-html[data-theme="dark"] .coplanner-tree-archived-toggle:hover {
-  background: color-mix(in srgb, var(--color-text, #ffffff) 8%, transparent);
+  background: var(--sidebar-list-hover);
 }
 
 .coplanner-tree-archived-chevron {
