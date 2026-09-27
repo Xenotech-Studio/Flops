@@ -586,6 +586,65 @@ def _apply_encryption_view(
     return msg
 
 
+def _find_active_summary(
+    conv: dict[str, Any], summaries: list[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    """``conv['active_context_summary_id']`` 指向 ``summaries`` 里的哪条摘要；找不到/未设 → None。"""
+    aid = conv.get("active_context_summary_id")
+    if not aid:
+        return None
+    for s in summaries:
+        if s.get("id") == aid:
+            return s
+    return None
+
+
+def _adjust_tail_start_for_undecrypted_tool_protocol(
+    raw_messages: list[dict[str, Any]], start_idx: int
+) -> int:
+    """``flops_agent.engine.compaction.adjust_tail_start_for_tool_protocol`` 的加密感知版：
+    那个框架函数靠 ``messages[j].get("tool_calls")`` 的真值判断"这条 assistant 是否带了
+    工具调用"，但本函数在**解密之前**对原始行工作——加密对话里未解密的 assistant 消息只有
+    ``tool_calls_ciphertext``，没有明文 ``tool_calls``，直接套用框架函数会把这个真值判成
+    False，边界会多算漏（错误地把该保留的 assistant 锚点划出尾部之外）。这里额外认
+    ``tool_calls_ciphertext`` 存在也算"带工具调用"，语义与解密后完全等价（该字段非空
+    ⟺ 加密前 tool_calls 非空，写路径 encrypt_fields_for_storage 保证）。"""
+    n = len(raw_messages)
+    if start_idx <= 0 or start_idx >= n:
+        return start_idx
+    if raw_messages[start_idx].get("role") != "tool":
+        return start_idx
+    j = start_idx - 1
+    while j >= 0 and raw_messages[j].get("role") == "tool":
+        j -= 1
+    if j >= 0 and raw_messages[j].get("role") == "assistant" and (
+        raw_messages[j].get("tool_calls") or raw_messages[j].get("tool_calls_ciphertext")
+    ):
+        return j
+    k = start_idx
+    while k < n and raw_messages[k].get("role") == "tool":
+        k += 1
+    return k
+
+
+def _decrypt_tail_start(
+    conv: dict[str, Any], summaries: list[dict[str, Any]], raw_messages: list[dict[str, Any]]
+) -> int:
+    """有界解密的窗口起点：稳态（有效活跃摘要存在）下，摘要边界之前的历史只有摘要
+    本身会被送进 LLM，原始正文从不会被展开——摘要边界之前的消息因此不需要解密，
+    留着密文形态（跟"没有 K_conv"时的读路径同一种形状，早已被写路径/兼容逻辑支持，
+    不是新引入的状态）。找不到有效活跃摘要（未压缩过 / 摘要失效待 rehome）时返回 0，
+    退回原有的"全部解密"行为——rehome 时 compress.py 的 suffix_l1_totals 需要对
+    候选摘要边界之后的正文做字符量估算，边界不确定时没法安全地少解密，宁可保守。"""
+    active = _find_active_summary(conv, summaries)
+    if active is None:
+        return 0
+    cee = active.get("covers_exclusive_end")
+    if not isinstance(cee, int) or isinstance(cee, bool) or cee < 0 or cee > len(raw_messages):
+        return 0
+    return _adjust_tail_start_for_undecrypted_tool_protocol(raw_messages, cee)
+
+
 def load_merged_conversation(
     redis_client: Any,
     user_id: str,
@@ -622,12 +681,23 @@ def load_merged_conversation(
             kconv = None
 
     raw_messages = get_conv_messages(conv_id)
-    messages: list[dict[str, Any]] = []
-    for m in raw_messages:
-        m = _apply_encryption_view(m, encrypted=encrypted, kconv=kconv)
-        messages.append(_strip_for_api(m))
-
+    # summaries 挪到解密循环之前：有界解密要用活跃摘要的 covers_exclusive_end 算窗口起点。
     summaries = list_conv_compactions(conv_id)
+
+    # 有界解密：只有真在解密（kconv 在手）时才收窄范围。kconv=None 的老路径（GET 未带钥，
+    # 客户端本地解）保持逐条过 _apply_encryption_view 不变——那条路径本来就便宜（~30ms 量级，
+    # 实测），且它还兼管"content 缺失时补哨兵文案"的兼容逻辑，窗口外的老消息也得走到。
+    tail_start = 0
+    if encrypted and kconv is not None:
+        tail_start = _decrypt_tail_start(conv, summaries, raw_messages)
+
+    messages: list[dict[str, Any]] = []
+    for i, m in enumerate(raw_messages):
+        if kconv is not None and i < tail_start:
+            pass  # 窗口外：保留密文形态，不解密（形状与 kconv=None 时完全一致）
+        else:
+            m = _apply_encryption_view(m, encrypted=encrypted, kconv=kconv)
+        messages.append(_strip_for_api(m))
 
     out = _flatten_conv_meta(conv)
     out["messages"] = messages
