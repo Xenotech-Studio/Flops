@@ -210,6 +210,7 @@ from agent.tools.memory_recall import memory_recall_handler
 from agent.tools.flowtask.tools import (
     create_task_handler,
     delete_task_handler,
+    get_task_detail_handler,
     get_tasks_handler,
     list_flowtask_projects_handler,
     move_task_handler,
@@ -7864,12 +7865,16 @@ async def _u_show_task_tree_in_project(arguments: Dict[str, Any], ctx: ToolConte
     project_id = None
     full_task_ids = False
     include_task_fields = None
+    hide_finished_subtrees = False
     if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         project_id = arguments.get("project_id")
         raw_full = arguments.get("full_task_ids")
         if raw_full is not None:
             full_task_ids = bool(raw_full)
         include_task_fields = arguments.get("include_task_fields")
+        raw_hide = arguments.get("hide_finished_subtrees")
+        if raw_hide is not None:
+            hide_finished_subtrees = bool(raw_hide)
     if project_id is not None:
         project_id = str(project_id).strip()
     return await show_task_tree_in_project_handler(
@@ -7878,6 +7883,22 @@ async def _u_show_task_tree_in_project(arguments: Dict[str, Any], ctx: ToolConte
         project_id=project_id or "",
         full_task_ids=full_task_ids,
         include_task_fields=include_task_fields,
+        hide_finished_subtrees=hide_finished_subtrees,
+    )
+
+
+async def _u_get_task_detail(arguments: Dict[str, Any], ctx: ToolContext):
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {
+            "success": False,
+            "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask",
+        }
+    args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    return await get_task_detail_handler(
+        user_id=ctx.user_id,
+        access_token=access_token,
+        task_id=str(args.get("task_id", "")).strip(),
     )
 
 
@@ -7960,6 +7981,7 @@ async def _u_delete_task(arguments: Dict[str, Any], ctx: ToolContext):
 
 for _dom, _name, _adapter in [
     ("/tools/planning", "get_tasks", _u_get_tasks),
+    ("/tools/planning", "get_task_detail", _u_get_task_detail),
     ("/tools/planning", "list_flowtask_projects", _u_list_flowtask_projects),
     ("/tools/planning", "show_task_tree_in_project", _u_show_task_tree_in_project),
     ("/tools/planning", "create_task", _u_create_task),
@@ -14821,6 +14843,7 @@ async def chat_stream(
             keys={"k_conv": _kconv_bytes} if _kconv_bytes is not None else None,
             create_if_missing=False,
         )
+        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEMP-PROBE] runtime.load_session 返回")  # 静默期分段测量，查完即删
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
         session = cast(FlopsSession, session)  # runtime.session_class=FlopsSession（构建期装配）
@@ -14947,7 +14970,9 @@ async def chat_stream(
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEMP-PROBE] append_user_message 开始")  # 静默期分段测量，查完即删
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
+            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEMP-PROBE] append_user_message 返回")  # 静默期分段测量，查完即删
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）

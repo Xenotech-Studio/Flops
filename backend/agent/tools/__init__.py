@@ -71,6 +71,7 @@ from agent.tools.flowtask.tools import (
     TASK_TREE_EXTRA_FIELD_KEYS,
     create_task_handler,  # pyright: ignore[reportUnknownVariableType]
     delete_task_handler,
+    get_task_detail_handler,
     get_tasks_handler,
     list_flowtask_projects_handler,
     move_task_handler,
@@ -410,6 +411,7 @@ from agent.tools.general.tools import (
 )
 from agent.tools.flowtask.tools import (
     TOOL_GET_TASKS,  # pyright: ignore[reportUnknownVariableType]
+    TOOL_GET_TASK_DETAIL,  # pyright: ignore[reportUnknownVariableType]
     TOOL_LIST_FLOWTASK_PROJECTS,  # pyright: ignore[reportUnknownVariableType]
     TOOL_SHOW_TASK_TREE_IN_PROJECT,
     TOOL_CREATE_TASK,
@@ -632,6 +634,7 @@ def init_tool_registry():
     
     # 注册 Planning 工具包（路径 /tools/planning）
     register_tool("/tools/planning", "get_tasks", TOOL_GET_TASKS, get_tasks_handler)  # pyright: ignore[reportUnknownArgumentType]
+    register_tool("/tools/planning", "get_task_detail", TOOL_GET_TASK_DETAIL, get_task_detail_handler)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/planning", "list_flowtask_projects", TOOL_LIST_FLOWTASK_PROJECTS, list_flowtask_projects_handler)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/planning", "show_task_tree_in_project", TOOL_SHOW_TASK_TREE_IN_PROJECT, show_task_tree_in_project_handler)
 

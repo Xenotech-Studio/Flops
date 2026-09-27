@@ -36,6 +36,20 @@ def _sanitize_one_line(text: str, max_len: int = 100) -> str:
     return s
 
 
+# get_tasks 批量返回时对 note/description 的宽松兜底上限（字符）：防止单条任务的超长归档式
+# note（实测最长 5550 字符）独占 truncate_tool_output 的 12000 字符预览、把同批其它任务全挤出去。
+# 500 字符足够看出任务大概内容；比这更精细的「简介/详情分层」展示改造本轮不做。
+_TASK_TEXT_FIELD_SOFT_CAP = 500
+
+
+def _cap_task_text_field(task: Dict[str, Any], field: str) -> None:
+    """原地截断 task[field]（note/description）；超限则截断并附「完整内容用 get_task_detail 查」提示。"""
+    v = task.get(field)
+    if not isinstance(v, str) or len(v) <= _TASK_TEXT_FIELD_SOFT_CAP:
+        return
+    task[field] = v[:_TASK_TEXT_FIELD_SOFT_CAP] + f"…（完整 {field} {len(v)} 字，用 get_task_detail 查该任务）"
+
+
 def _display_task_id_for_tree(tid: object, *, full: bool) -> str:
     """树状输出中的任务 id：默认 8 位十六进制缩写（与 UUID 首段一致），full 时输出完整 UUID。"""
     if tid is None or tid == "":
@@ -404,18 +418,55 @@ def _sort_children_like_flowchart(
     return sorted(children, key=key_fn)
 
 
+def _compute_prunable_finished_subtree_ids(
+    by_id: Dict[str, Dict[str, Any]],
+    children_of: Dict[str, List[Dict[str, Any]]],
+) -> Set[str]:
+    """
+    自下而上判定「整棵子树都已结束、可整枝剪掉」的节点集合（后序遍历）：
+    - 普通节点：自身 done 且全部子节点都可剪，才可剪；子树里只要有一个节点不满足，
+      通往它的路径全部保留。
+    - 容器类节点（chore_area / periodic_group / periodic_area，见
+      _task_type_is_chore_like_region）：这类节点本身永远不会被标 done（没有「完成」语义），
+      判定时不看自身 done，只看子节点是否都可剪——否则会因为 done 恒为 false 而永远保留，
+      即便内容已全部完成。
+    「结束」只看 done 字段，不看 acceptance_status（待验收也算已结束）——保守、可预测。
+    """
+    memo: Dict[str, bool] = {}
+
+    def has_undone(tid: str) -> bool:
+        if tid in memo:
+            return memo[tid]
+        memo[tid] = True  # 环路保护占位（正常不会命中：children_of 建自已去环的主父树）
+        t = by_id[tid]
+        self_undone = False if _task_type_is_chore_like_region(t) else not bool(t.get("done"))
+        result = self_undone or any(
+            has_undone(str(c.get("id"))) for c in children_of.get(tid, [])
+        )
+        memo[tid] = result
+        return result
+
+    for tid in by_id:
+        has_undone(tid)
+    return {tid for tid in by_id if not memo.get(tid, True)}
+
+
 def build_task_tree_lines(
     tasks: List[Dict[str, Any]],
     root_caption: str,
     *,
     short_task_ids: bool = True,
     include_task_fields: Optional[List[str]] = None,
+    hide_finished_subtrees: bool = False,
 ) -> Tuple[List[str], Dict[str, object]]:
     """
     按 FlowTask 主父（primaryParentId + childrenId 反推的 parents，与 minStr 规则）
     生成类似 Unix `tree` 的文本行；多父时只展开主父链，与画布层级一致。
     可折叠且已折叠的里程碑类节点：不展开子树，仅输出一行「共 N 条子内容已折叠」（与 Web 画布折叠一致）。
     include_task_fields：每项任务行末尾追加的额外字段（顺序与列表一致），见 TASK_TREE_EXTRA_FIELD_LABELS。
+    hide_finished_subtrees：为 True 时剪掉「整棵子树都已结束」的分支（见
+    _compute_prunable_finished_subtree_ids）；只要子树里还有未完成任务就保留该节点及通往它的路径，
+    不是全局过滤已完成任务。剪掉的分支不留痕迹（不追加提示行）。
     """
     fields = list(include_task_fields or [])
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -461,6 +512,19 @@ def build_task_tree_lines(
         meta["cycle_or_multi_parent_fallback"] = True
         roots = [t for t in by_id.values() if str(t.get("id")) not in hidden_ids]
         meta["root_count"] = len(roots)
+
+    if hide_finished_subtrees:
+        prunable_ids = _compute_prunable_finished_subtree_ids(by_id, children_of)
+        if prunable_ids:
+            for pid in list(children_of.keys()):
+                children_of[pid] = [c for c in children_of[pid] if str(c.get("id")) not in prunable_ids]
+            roots = [r for r in roots if str(r.get("id")) not in prunable_ids]
+            meta["root_count"] = len(roots)
+        meta["hide_finished_subtrees"] = True
+        meta["pruned_finished_subtree_count"] = len(prunable_ids)
+    else:
+        meta["hide_finished_subtrees"] = False
+        meta["pruned_finished_subtree_count"] = 0
 
     roots.sort(key=lambda x: (_sanitize_one_line(x.get("title") or ""), str(x.get("id"))))
 
@@ -546,11 +610,14 @@ async def show_task_tree_in_project_handler(
     project_id: str,
     full_task_ids: bool = False,
     include_task_fields: Optional[List[str]] = None,
+    hide_finished_subtrees: bool = False,
 ):
     """
     获取某项目下全部任务，并格式化为 tree 风格文本。
     full_task_ids 为 True 时在树中输出完整任务 UUID，否则默认仅 8 位十六进制缩写。
     include_task_fields：要在每行任务后附加展示的字段名列表（多选），合法键见 TASK_TREE_EXTRA_FIELD_LABELS。
+    hide_finished_subtrees：为 True 时剪掉整棵已结束的子树（见 build_task_tree_lines），项目任务数
+    大、输出被截断时可开启；默认 False 保持既有全量行为不变。
     """
     if not project_id or not str(project_id).strip():
         return {"success": False, "error": "project_id 不能为空"}
@@ -590,6 +657,7 @@ async def show_task_tree_in_project_handler(
             project_title,
             short_task_ids=not full_task_ids,
             include_task_fields=inc_fields,
+            hide_finished_subtrees=bool(hide_finished_subtrees),
         )
         tree_text = "\n".join(tree_lines)
 
@@ -1677,6 +1745,11 @@ async def get_tasks_handler(
                     date_field = alt_field
                     break
         
+        for t in tasks:
+            if isinstance(t, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 上游 JSON 形状非静态可证
+                _cap_task_text_field(t, "note")
+                _cap_task_text_field(t, "description")
+
         # 统计信息
         total_count = len(tasks)
         done_count = sum(1 for t in tasks if t.get("done", False))
@@ -1707,6 +1780,33 @@ async def get_tasks_handler(
             "success": False,
             "error": f"获取任务失败: {str(e)}"
         }
+
+
+async def get_task_detail_handler(
+    user_id: str,
+    access_token: str,
+    task_id: str,
+):
+    """按 id（或十六进制前缀）取单条任务的完整字段——note/description 不截断。
+    get_tasks / show_task_tree_in_project 里这两个字段超过 500 字符会被截断并提示改用本工具，
+    需要看完整备注/描述时精确取这一条，不必把全项目/全量任务再拉一遍。"""
+    try:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return {"success": False, "error": "task_id 不能为空"}
+        task = await _resolve_task(user_id, access_token, tid)
+        if not isinstance(task, dict):
+            return {"success": False, "error": "任务不存在（请检查 task_id 是否正确）"}
+        result = {
+            "success": True,
+            "task": task,
+            "message": f"已获取任务「{_sanitize_one_line(str(task.get('title') or tid), max_len=60)}」的完整详情",
+        }
+        return truncate_tool_output(result)
+    except Exception as e:
+        logger.error(f"获取任务详情失败: {e}")
+        return {"success": False, "error": f"获取任务详情失败: {str(e)}"}
+
 
 # ── 工具 schema 常量（本模块 handler 的 function schema；从 tools/__init__.py 迁入）──
 TOOL_GET_TASKS: Dict[str, Any] = {
@@ -1742,6 +1842,24 @@ TOOL_GET_TASKS: Dict[str, Any] = {
             "required": []
         }
     }
+}
+
+TOOL_GET_TASK_DETAIL: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_task_detail",
+        "description": "按 task_id 查看单条任务的完整字段，note/description 全文不截断。get_tasks 和 show_task_tree_in_project 里的 note/description 超过 500 字符会被截断并提示「完整内容用 get_task_detail 查」——需要看完整备注/描述时用本工具精确取那一条，不必把全量任务或整棵树再拉一遍。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "要查看的任务 ID（必填）。完整 UUID 或前 8 位十六进制前缀均可（全库唯一时）。",
+                }
+            },
+            "required": ["task_id"],
+        },
+    },
 }
 
 TOOL_LIST_FLOWTASK_PROJECTS: Dict[str, Any] = {
@@ -1785,6 +1903,10 @@ TOOL_SHOW_TASK_TREE_IN_PROJECT = {
                         "enum": sorted(TASK_TREE_EXTRA_FIELD_KEYS),
                     },
                     "description": "可选。每项任务行末尾追加展示的字段（多选，顺序即输出顺序）。startdatetime 仅=时段/区间开始（非 DDL）；enddatetime=截止/DDL（与 start 不可混用，见 Planning 包系统说明）。还可选：lastediteddatetime、createddatetime、completed_time、priority、note、type、doing（仅进行中显示）、acceptance_status、creator、users。done_quality 已弃用，映射为 acceptance_status。",
+                },
+                "hide_finished_subtrees": {
+                    "type": "boolean",
+                    "description": "可选，默认 false。为 true 时剪掉「整棵子树都已结束」的分支——只要子树里还有一个未完成任务，就保留该节点及通往它的路径；不是全局过滤已完成任务，不会打断链路。项目任务数大、输出被截断或返回异常时优先开启此参数重试，而不是拆分成多次查询。",
                 },
             },
             "required": ["project_id"],
