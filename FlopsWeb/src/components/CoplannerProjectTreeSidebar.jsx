@@ -262,7 +262,9 @@ export default function CoplannerProjectTreeSidebar({
       return <ProjectCard key={pid} project={p} active={active} onPick={handlePick} />;
     }
     const name = p.name || '(未命名)';
-    const isOpen = !active && openIdSet.has(pid);
+    // active 项目按不变量必然在 openProjectIds 里（父级选中即加入 open 集合），
+    // 「已打开」标签不再排除 active——当前选中的项目也一并显示。
+    const isOpen = openIdSet.has(pid);
     return (
       <li key={pid}>
         <button
