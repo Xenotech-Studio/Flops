@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import subprocess
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -613,14 +614,12 @@ async def _node_syntax_error(code: str, *, as_module: bool) -> Optional[str]:
         return None
     argv = [_NODE_BIN, "--check", "--input-type", "module" if as_module else "commonjs", "-"]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        returncode, err = await bundler.run_subprocess(
+            argv, stdin=code.encode("utf-8"), timeout=5.0,
         )
-        _, err = await asyncio.wait_for(proc.communicate(code.encode("utf-8")), timeout=5.0)
-    except (OSError, asyncio.TimeoutError):
+    except (OSError, subprocess.TimeoutExpired):
         return None  # never block a write because the checker itself misbehaved
-    if proc.returncode == 0:
+    if returncode == 0:
         return None
     return (err.decode("utf-8", "replace").strip() or "语法错误")[:400]
 

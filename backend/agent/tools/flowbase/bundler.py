@@ -30,8 +30,25 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple, cast
+
+
+async def run_subprocess(
+    argv: List[str], *, cwd: Optional[str] = None,
+    stdin: Optional[bytes] = None, timeout: float,
+) -> Tuple[int, bytes]:
+    # Not asyncio.create_subprocess_*: uvloop's fork can deadlock pre-exec and freeze the event loop.
+    def _run() -> Tuple[int, bytes]:
+        cp = subprocess.run(
+            argv, cwd=cwd, input=stdin,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=timeout, check=False,
+        )
+        return cp.returncode, cp.stderr
+    return await asyncio.to_thread(_run)
 
 # ── esbuild binary resolution ────────────────────────────────────────────────
 # Prefer an explicit override, then the copy vendored next to this module
@@ -233,16 +250,14 @@ async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> str:
     ]
     try:
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv, cwd=workdir,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            returncode, err = await run_subprocess(
+                argv, cwd=workdir, timeout=_ESBUILD_TIMEOUT,
             )
-            _, err = await asyncio.wait_for(proc.communicate(), timeout=_ESBUILD_TIMEOUT)
-        except asyncio.TimeoutError:
+        except subprocess.TimeoutExpired:
             raise BundleError(f"打包超时（>{_ESBUILD_TIMEOUT:.0f}s）：{entry_rel}")
         except OSError as e:
             raise BundleError(f"无法启动打包器：{e}")
-        if proc.returncode != 0:
+        if returncode != 0:
             detail = _clean_esbuild_err(err.decode("utf-8", "replace"), workdir)
             raise BundleError(f"打包失败（{entry_rel}）：\n{detail}")
         # success — enforce the jail from esbuild's authoritative input list BEFORE
