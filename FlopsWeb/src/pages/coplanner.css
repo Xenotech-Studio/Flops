@@ -361,16 +361,6 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   white-space: nowrap;
 }
 
-/* 已打开但非 active 的项目：次级圆点标记（多项目同开场景，区分「已开」与「当前查看」） */
-.coplanner-tree-item-open-dot {
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--color-accent, #2563eb);
-  opacity: 0.55;
-}
-
 /* 侧栏头部右侧操作组（新建项目加号 + 关闭），紧贴在一起，不被 header 的 space-between 拉开 */
 .coplanner-tree-panel-header-actions {
   flex-shrink: 0;
