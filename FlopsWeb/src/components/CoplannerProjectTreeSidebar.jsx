@@ -155,29 +155,31 @@ export default function CoplannerProjectTreeSidebar({
   );
 
   // 项目右键菜单（对标 FlowTask 独立站 LeftSidebar）：项目项上 → 打开/编辑/归档/删除；
-  // 空白处 → 新建项目。仅在非 dialog（选项目弹窗）且宿主提供了任一回调时启用。
+  // 空白处 → 新建项目。两者分开判定启用——ContextMenu 的项目分支一次性渲染全部四个操作按钮，
+  // 若仅 onCreateProject 而无任一项目操作回调，项目行右键会弹出一堆点了没反应的死按钮，
+  // 故项目行右键要求至少有一个操作回调；空白处右键只看 onCreateProject。
   const [ctxMenu, setCtxMenu] = useState({ visible: false, x: 0, y: 0, project: null });
-  const menuEnabled =
-    !isDialog &&
-    !!(onCreateProject || onOpenProject || onEditProject || onDeleteProject || onArchiveProject || onUnarchiveProject);
+  const itemMenuEnabled =
+    !isDialog && !!(onOpenProject || onEditProject || onDeleteProject || onArchiveProject || onUnarchiveProject);
+  const paneMenuEnabled = !isDialog && !!onCreateProject;
 
   const openItemMenu = useCallback(
     (e, proj) => {
-      if (!menuEnabled) return;
+      if (!itemMenuEnabled) return;
       e.preventDefault();
       e.stopPropagation();
       setCtxMenu({ visible: true, x: e.clientX, y: e.clientY, project: proj || null });
     },
-    [menuEnabled],
+    [itemMenuEnabled],
   );
 
   const openPaneMenu = useCallback(
     (e) => {
-      if (!menuEnabled || !onCreateProject) return;
+      if (!paneMenuEnabled) return;
       e.preventDefault();
       setCtxMenu({ visible: true, x: e.clientX, y: e.clientY, project: null });
     },
-    [menuEnabled, onCreateProject],
+    [paneMenuEnabled],
   );
 
   const closeMenu = useCallback(() => setCtxMenu((s) => ({ ...s, visible: false })), []);
@@ -269,7 +271,7 @@ export default function CoplannerProjectTreeSidebar({
             isOpen ? ' coplanner-tree-item--open' : ''
           }`}
           onClick={() => handlePick(p)}
-          onContextMenu={menuEnabled ? (e) => openItemMenu(e, p) : undefined}
+          onContextMenu={itemMenuEnabled ? (e) => openItemMenu(e, p) : undefined}
           title={isOpen ? `${name}（已打开）` : name}
           aria-current={active ? 'true' : undefined}
         >
@@ -346,7 +348,7 @@ export default function CoplannerProjectTreeSidebar({
             <div
               className="coplanner-tree-list"
               ref={listRef}
-              onContextMenu={menuEnabled && onCreateProject ? openPaneMenu : undefined}
+              onContextMenu={paneMenuEnabled ? openPaneMenu : undefined}
             >
               {activeProjects.length ? (
                 <ul className="coplanner-tree-group">{activeProjects.map(renderItem)}</ul>
