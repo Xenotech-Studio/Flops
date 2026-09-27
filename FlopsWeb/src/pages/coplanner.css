@@ -362,6 +362,14 @@ html[data-theme="dark"] .coplanner-tree-item--active:hover {
   opacity: 0.55;
 }
 
+/* 侧栏头部右侧操作组（新建项目加号 + 关闭），紧贴在一起，不被 header 的 space-between 拉开 */
+.coplanner-tree-panel-header-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
 /* 侧栏头部「新建项目」加号 */
 .coplanner-tree-panel-create-btn {
   display: inline-flex;

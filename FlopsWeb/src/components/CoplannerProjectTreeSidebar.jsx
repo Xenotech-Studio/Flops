@@ -314,27 +314,31 @@ export default function CoplannerProjectTreeSidebar({
           ) : (
             <span className="cowriter-flowdoc-tree-panel-title">{headerTitle}</span>
           )}
-          {!isDialog && onCreateProject ? (
-            <button
-              type="button"
-              className="coplanner-tree-panel-create-btn"
-              onClick={() => onCreateProject()}
-              aria-label="新建项目"
-              title="新建项目"
-            >
-              <Plus size={16} strokeWidth={2} aria-hidden />
-            </button>
-          ) : null}
-          {overlay ? (
-            <button
-              type="button"
-              className="cowriter-flowdoc-tree-panel-close"
-              onClick={onClose}
-              aria-label="关闭项目目录"
-              title="关闭"
-            >
-              <X size={16} strokeWidth={2} aria-hidden />
-            </button>
+          {(!isDialog && onCreateProject) || overlay ? (
+            <div className="coplanner-tree-panel-header-actions">
+              {!isDialog && onCreateProject ? (
+                <button
+                  type="button"
+                  className="coplanner-tree-panel-create-btn"
+                  onClick={() => onCreateProject()}
+                  aria-label="新建项目"
+                  title="新建项目"
+                >
+                  <Plus size={16} strokeWidth={2} aria-hidden />
+                </button>
+              ) : null}
+              {overlay ? (
+                <button
+                  type="button"
+                  className="cowriter-flowdoc-tree-panel-close"
+                  onClick={onClose}
+                  aria-label="关闭项目目录"
+                  title="关闭"
+                >
+                  <X size={16} strokeWidth={2} aria-hidden />
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
         <div className="cowriter-flowdoc-tree-panel-body">
