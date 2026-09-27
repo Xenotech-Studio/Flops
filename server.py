@@ -14843,7 +14843,6 @@ async def chat_stream(
             keys={"k_conv": _kconv_bytes} if _kconv_bytes is not None else None,
             create_if_missing=False,
         )
-        logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEMP-PROBE] runtime.load_session 返回")  # 静默期分段测量，查完即删
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
         session = cast(FlopsSession, session)  # runtime.session_class=FlopsSession（构建期装配）
@@ -14970,9 +14969,7 @@ async def chat_stream(
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEMP-PROBE] append_user_message 开始")  # 静默期分段测量，查完即删
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
-            logger.info(f"[{request_id}] {get_time_offset(request_start_time)} [TEMP-PROBE] append_user_message 返回")  # 静默期分段测量，查完即删
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
