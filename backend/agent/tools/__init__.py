@@ -57,6 +57,7 @@ from agent.tools.tool_defs import (
     RESOURCE_NODE_TOOLS_BY_DOMAIN,
     TOOL_LIST_CONVERSATIONS,  # pyright: ignore[reportUnknownVariableType]
     TOOL_REQUEST_CONVERSATION_ACCESS,
+    TOOL_CONVERSATION_SUBSCRIPTION,
 )
 
 from agent.tools.general.tools import get_current_time_handler, get_moon_phase_handler, get_weather_handler, get_lunar_calendar_handler
@@ -735,6 +736,7 @@ def init_tool_registry():
     # handler 在 server.py 的 _u_list_conversations / _u_request_conversation_access（register_unified_handler）。
     register_tool("/tools/subagent", "list_conversations", TOOL_LIST_CONVERSATIONS, None)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/subagent", "request_conversation_access", TOOL_REQUEST_CONVERSATION_ACCESS, None)
+    register_tool("/tools/subagent", "conversation_subscription", TOOL_CONVERSATION_SUBSCRIPTION, None)
 
     # 资源节点工具包（Phase 1：微信）：虚拟包，工具由资源节点经 INVOKE 执行，服务端无 handler。
     # 打开包 + 用户有在线且具备 resource.wechat 能力的节点时才加入 available_tools（见 chat_toolset）。

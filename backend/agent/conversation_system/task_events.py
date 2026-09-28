@@ -297,6 +297,36 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_conversation_activity_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """被订阅的对话跑完一轮 → isMeta 正文（多对多订阅 fan-out）。
+
+    只当门铃：不搬运正文（连非加密的也不带），要看内容让 agent 自己调 subagent_get_session ——
+    那条路径有完整的凭证分级 / 授权闸，内容走它才不会绕过权限。
+    """
+    src_id = str(event.get("source_conversation_id") or "").strip()
+    title = str(event.get("title") or "").strip()
+    observed_at = str(event.get("observed_at") or "").strip()
+    lines: List[str] = ["【你订阅的对话有新动静】"]
+    if title:
+        lines.append(f"- 标题: {title}")
+    if src_id:
+        lines.append(f"- conversation_id: {src_id}")
+    if observed_at:
+        lines.append(f"- 时间: {observed_at}")
+    if event.get("encrypted"):
+        lines.append("")
+        lines.append("（该对话为加密对话，正文未随通知带出。）")
+    lines.append("")
+    lines.append(
+        "它刚跑完一轮。要看它做了什么："
+        f"subagent_get_session(agent_type=\"flops\", session_id=\"{src_id or '…'}\")；"
+        "不想再收到它的提醒："
+        f"conversation_subscription(action=\"unsubscribe\", target_conversation_id=\"{src_id or '…'}\")"
+        "（退订不会收回你已有的访问权）。"
+    )
+    return "\n".join(lines)
+
+
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> Any:
     """把执行端送过来的 task_finished payload 渲染成 isMeta user 消息正文。
     用 Flops 现有 prompt 习惯的【】块 + 缩进键值，不用 XML tag。
@@ -316,6 +346,8 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> Any:
         return _format_wechat_message_as_meta_user_content(event)
     if _kind == "subagent_done":
         return _format_subagent_done_as_meta_user_content(event)
+    if _kind == "conversation_activity":
+        return _format_conversation_activity_as_meta_user_content(event)
     if _kind == "conversation_access_result":
         return _format_conversation_access_result_as_meta_user_content(event)
     if _kind == "conversation_titles_result":

@@ -311,6 +311,12 @@ from agent.conversation_system.store import (
     remove_encrypted_child_of_parent,
     list_unupgraded_encrypted_children,
     subagent_children_index_key,
+    add_conversation_subscription,
+    remove_conversation_subscription,
+    get_conversation_subscribers,
+    get_conversation_subscriptions,
+    is_conversation_subscribed,
+    purge_conversation_subscriptions,
 )
 from subsystems.user_prefs_system import patch_pins, read_pins
 from agent.llm_system.cowriter_layout import (
@@ -1237,9 +1243,13 @@ async def _execute_flops_subagent(
                 upsert_subagent_session(redis_client_user, user_id, child_cid, {"status": "archived"})
             except Exception:
                 pass
+            # 归档必须同时掐掉原生通知：_flops_subagent_finalize 只看子对话 meta 的 subagent_track，
+            # 压根不读注册表 status —— 只改 status 的话，被"停掉"的子对话每轮落幕仍会继续通知 spawner
+            # （历史缺陷：停不掉）。这里把 track 落到 none，与退订同一开关、即时生效。
+            _set_native_subagent_track(user_id, child_cid, "none")
             _evict_spawner_keys_for_subagent(child_cid)
         return {"success": True, "agent_type": "flops", "session_id": child_cid, "status": "archived",
-                "note": "已标记归档（flops 子 agent 的活跃 run 若在跑会自然收束）。"}
+                "note": "已标记归档并停止其完成通知（活跃 run 若在跑会自然收束）。此前拿到的解密凭证仍保留，之后仍可用 subagent_get_session 读它。"}
 
     return {"success": False, "error": f"flops 型不支持 {function_name}", "tool_name": function_name, "agent_type": "flops"}
 
@@ -4146,7 +4156,7 @@ async def _spawn_flops_subagent(
 
 async def _flops_subagent_finalize(
     user_id: str, child_conversation_id: str, run_id: str, reason: str
-) -> None:
+) -> Optional[str]:
     """S5B：flops 子 agent 对话一轮 run 落幕后的回收。
 
     - 只对「本对话确实是 flops 子 agent」生效（meta 带 subagent_spawner_conversation_id）。
@@ -4244,6 +4254,137 @@ async def _flops_subagent_finalize(
         return
     log.info("[flops-subagent] finalize child=%s → notify spawner=%s", child_conversation_id, spawner)
     await _wake_spawner_for_subagent(user_id, spawner, stash_handle=child_conversation_id)
+    # 返回已通知者：订阅 fan-out 会跳过它，避免「原生 spawner 同时又订阅了本对话」被通知两遍。
+    return spawner
+
+
+def _set_native_subagent_track(user_id: str, child_conversation_id: str, track: str) -> bool:
+    """改子对话 meta 的 subagent_track（原生 1对1 通知的唯一开关）。
+
+    _flops_subagent_finalize 每次落幕都现读 subagent_track（不缓存、不看注册表 status），故这里一改
+    立即生效。**只碰这一个字段**：spawner 指针、父 meta 里的 child_K_conv 镜像（subagent_children）
+    全都不动 —— 退订/归档只是"不再提醒"，凭证与可达性原样保留。
+    """
+    if not redis_client_user or not user_id or not child_conversation_id:
+        return False
+    try:
+        return bool(
+            patch_conversation_root_meta(
+                redis_client_user,
+                f"conversation:{user_id}:{child_conversation_id}",
+                {"subagent_track": track},
+            )
+        )
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "[conv-sub] 改 subagent_track 失败 child=%s track=%s", child_conversation_id, track
+        )
+        return False
+
+
+def _conversation_still_busy(user_id: str, conversation_id: str, cmeta: Dict[str, Any]) -> bool:
+    """本轮落幕后对话是否"还有活要干"（待发队列非空 / 仍有活跃 run）。
+
+    与 _flops_subagent_finalize 的同款判断一致：还忙就别急着对外播完成，等真正闲下来那次落幕再播。
+    （已知既有行为：恰好 mid-run 落幕会跳过这一次播报，下次落幕补上——此处沿用同口径，不放大它。）
+    """
+    if not redis_client_user:
+        return False
+    try:
+        if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) > 0:
+            return True
+        if str(cmeta.get("active_chat_v2_run_id") or "").strip():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _conversation_subscribers_fanout(
+    user_id: str, conversation_id: str, reason: str, *, skip: Optional[str] = None
+) -> int:
+    """对话落幕 → 把"它动完了"播给**所有订阅者**（多对多，Phase 1）。
+
+    与原生 spawner 通知并列：原生那条读子对话 meta 的单一 spawner（向后兼容保留），这条读反向索引
+    conv_subscribers:{user}:{本对话}，支持任意 A 订阅任意 B（含非自建）。``skip`` 传原生已通知的
+    spawner，避免它既是 spawner 又订阅了本对话时被通知两遍。
+
+    载荷不带任何正文（连非加密的都不带）：订阅方要看内容自己调 subagent_get_session，那条路径本就有
+    完整的凭证分级/授权闸；这里只当"门铃"，不做内容搬运，天然不泄漏。
+    返回实际通知的订阅者数。
+    """
+    log = logging.getLogger(__name__)
+    if not redis_client_user or not user_id or not conversation_id:
+        return 0
+    try:
+        subscribers = get_conversation_subscribers(redis_client_user, user_id, conversation_id)
+    except Exception:
+        return 0
+    targets = [s for s in subscribers if s and s != conversation_id and s != (skip or "")]
+    if not targets:
+        return 0
+    # 有订阅者才付出读 meta 的代价（上面的 SMEMBERS 是廉价热路径门槛）
+    try:
+        _raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        cmeta: Dict[str, Any] = json.loads(_raw) if _raw else {}
+        if not isinstance(cmeta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+            cmeta = {}
+    except Exception:
+        cmeta = {}
+    if _conversation_still_busy(user_id, conversation_id, cmeta):
+        return 0
+    _title = "" if bool(cmeta.get("encrypted")) else str(cmeta.get("title") or "").strip()
+    payload = {
+        "kind": "conversation_activity",
+        "source_conversation_id": conversation_id,
+        "title": _title,
+        "encrypted": bool(cmeta.get("encrypted")),
+        "reason": str(reason or "").strip(),
+        "observed_at": datetime.now().isoformat(),
+    }
+    sent = 0
+    for sub in targets:
+        try:
+            if not redis_client_user.exists(f"conversation:{user_id}:{sub}"):
+                # 订阅方已删 → 顺手把这条悬空订阅清掉，别每轮都重试
+                remove_conversation_subscription(redis_client_user, user_id, sub, conversation_id)
+                continue
+            push_pending_task_event(redis_client_user, user_id, sub, payload)
+        except Exception:
+            log.exception("[conv-sub] push 订阅通知失败 sub=%s source=%s", sub, conversation_id)
+            continue
+        sent += 1
+        try:
+            # 复用原生唤醒（含加密订阅方的 keystash 取钥兜底；拿不到钥优雅降级：事件留队列，
+            # 用户下次打开该对话 drain 可见）。stash_handle 用订阅方自己的 conv id：订阅时已按
+            # conv 级键寄存过它的 K_conv/K_agent。
+            await _wake_spawner_for_subagent(user_id, sub, stash_handle=sub)
+        except Exception:
+            log.exception("[conv-sub] 唤醒订阅方失败 sub=%s", sub)
+    if sent:
+        log.info("[conv-sub] fan-out source=%s → %d 个订阅者", conversation_id, sent)
+    return sent
+
+
+async def _conversation_run_finalize_notify(
+    user_id: str, conversation_id: str, run_id: str, reason: str
+) -> None:
+    """run 落幕后的对外通知总入口：① 原生 flops 子对话 → 单一 spawner；② 多对多订阅者 fan-out。
+
+    两条并存：① 向后兼容（spawn 时定死、开关是子 meta 的 subagent_track）；② 新的任意订阅。
+    ① 通知过的 spawner 会从 ② 里剔除，避免重复。
+    """
+    notified: Optional[str] = None
+    try:
+        notified = await _flops_subagent_finalize(user_id, conversation_id, run_id, reason)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "[flops-subagent] finalize 失败 conv=%s", conversation_id
+        )
+    try:
+        await _conversation_subscribers_fanout(user_id, conversation_id, reason, skip=notified)
+    except Exception:
+        logging.getLogger(__name__).exception("[conv-sub] fan-out 失败 conv=%s", conversation_id)
 
 
 async def _wake_spawner_for_subagent(
@@ -7794,9 +7935,158 @@ async def _u_request_conversation_access(arguments: Dict[str, Any], ctx: ToolCon
     )
 
 
+def _conv_brief(user_id: str, conversation_id: str) -> Dict[str, Any]:
+    """订阅列表用的一行摘要：id + 是否加密 + 标题（加密对话不回明文标题）。"""
+    out: Dict[str, Any] = {"conversation_id": conversation_id, "exists": False}
+    if not redis_client_user:
+        return out
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        if not raw:
+            return out
+        m: Dict[str, Any] = json.loads(raw)
+        if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+            return out
+    except Exception:
+        return out
+    out["exists"] = True
+    out["encrypted"] = bool(m.get("encrypted"))
+    out["title"] = "" if out["encrypted"] else str(m.get("title") or "").strip()
+    return out
+
+
+async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolContext):
+    """订阅/退订/查看「另一个对话跑完就通知我」。
+
+    与原生子对话通知（子 meta 的 subagent_track，spawn 时定死单一 spawner）并存：这里是多对多，
+    任意对话可订阅任意属于本用户的对话（含非自建）。凭证与订阅**解耦**——退订只删关系，绝不动
+    父 meta 的 child_K_conv 镜像 / authorized_conversations，故退订后照样能 subagent_get_session。
+    """
+    a = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+    action = str(a.get("action") or "").strip().lower()
+    target = str(a.get("target_conversation_id") or "").strip()
+    reason = str(a.get("reason") or "").strip()
+    me = str(ctx.conversation_id or "").strip()
+    user_id = ctx.user_id
+    if not redis_client_user:
+        return {"success": False, "error": "storage unavailable"}
+    if action not in ("subscribe", "unsubscribe", "list"):
+        return {"success": False, "error": "action 只能是 subscribe / unsubscribe / list"}
+    if not me:
+        return {"success": False, "error": "缺少当前对话上下文"}
+
+    if action == "list":
+        subs = get_conversation_subscriptions(redis_client_user, user_id, me)
+        by = get_conversation_subscribers(redis_client_user, user_id, me)
+        return {
+            "success": True, "action": "list",
+            "subscribed_to": [_conv_brief(user_id, c) for c in subs],
+            "subscribed_by": [_conv_brief(user_id, c) for c in by],
+            "note": "subscribed_to=本对话订阅了谁（它们跑完会通知你）；subscribed_by=谁订阅了本对话。",
+        }
+
+    if not target:
+        return {"success": False, "error": "target_conversation_id 必填（action=subscribe/unsubscribe）"}
+    if target == me:
+        return {"success": False, "error": "不能订阅本对话自己"}
+    if not redis_client_user.exists(f"conversation:{user_id}:{target}"):
+        return {"success": False, "error": f"目标对话不存在或不属于你: {target}"}
+
+    if action == "unsubscribe":
+        removed = remove_conversation_subscription(redis_client_user, user_id, me, target)
+        # 原生档：目标若是本对话 spawn 的 flops 子对话，它的通知开关在子 meta 的 subagent_track 上，
+        # 与订阅表是两条路——一并关掉，否则"退订了还在响"。
+        native_off = False
+        try:
+            _raw = redis_client_user.get(f"conversation:{user_id}:{target}")
+            _tm: Dict[str, Any] = json.loads(_raw) if _raw else {}
+            if (
+                isinstance(_tm, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+                and str(_tm.get("subagent_spawner_conversation_id") or "").strip() == me
+                and str(_tm.get("subagent_track") or "").strip() == "notify"
+            ):
+                native_off = _set_native_subagent_track(user_id, target, "none")
+        except Exception:
+            native_off = False
+        return {
+            "success": True, "action": "unsubscribe",
+            "target_conversation_id": target,
+            "removed_subscription": removed, "native_notify_disabled": native_off,
+            "credentials_retained": True,
+            "note": (
+                "已退订：该对话之后跑完不再通知你。"
+                "**此前拿到的解密凭证仍然保留**——你随时还能用 "
+                f"subagent_get_session(agent_type=\"flops\", session_id=\"{target}\") 读它，不需要重新授权。"
+                if (removed or native_off) else
+                "本对话本来就没有订阅该对话（无需退订）。"
+            ),
+        }
+
+    # action == "subscribe"
+    if is_conversation_subscribed(redis_client_user, user_id, me, target):
+        return {"success": True, "action": "subscribe", "target_conversation_id": target,
+                "already_subscribed": True, "note": "本对话已订阅该对话，无需重复订阅。"}
+    try:
+        _traw = redis_client_user.get(f"conversation:{user_id}:{target}")
+        tmeta: Dict[str, Any] = json.loads(_traw) if _traw else {}
+        if not isinstance(tmeta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+            tmeta = {}
+    except Exception:
+        tmeta = {}
+
+    # 可达性探测（**不消费**一次性凭据）：明文 / 自建加密子对话 / 已记住的授权凭证 三档直接放行。
+    access = ""
+    if not bool(tmeta.get("encrypted")):
+        access = "plaintext_own"
+    elif _get_encrypted_child_kconv(user_id, target, tmeta):
+        access = "own_subagent_child"
+    elif _read_authorized_conversation_kconv(user_id, me, target):
+        access = "authorized_persisted"
+    if not access:
+        # 加密且本对话无凭证 → 复用既有授权桥（登记 conv_access_req + 发 SSE 授权窗 + 挂起本轮）。
+        # 用户点允许 → 续起 run 重跑本工具，此时凭证已在（或 keystash 一次性凭据可取）→ 落订阅。
+        probe = await _flops_read_conversation_or_authorize(
+            user_id=user_id, requester_conversation_id=me, target=target, limit=1,
+            reason=(reason or "订阅该对话的完成通知"),
+            resume_no_new_request=bool(a.get("__resume_no_new_request")),
+        )
+        if not isinstance(probe, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+            return {"success": False, "error": "订阅前的可达性检查失败"}
+        if probe.get("status") == "needs_authorization":
+            return {
+                **probe, "action": "subscribe", "target_conversation_id": target,
+                "note": "已向用户发起访问授权请求（订阅加密对话需要先拿到它的解密凭证）。本轮将挂起等用户拍板：批准后会自动续跑并完成订阅，你无需重试。",
+            }
+        if not probe.get("success"):
+            return {"success": False, "action": "subscribe", "target_conversation_id": target,
+                    "error": str(probe.get("error") or "无法访问目标对话，订阅未建立")}
+        access = str(probe.get("access") or "authorized_once")
+
+    # 订阅方（本对话）的 K_conv/K_agent 按 conv 级键寄存：目标落幕唤醒本对话时要用它解密驱动。
+    # 此刻正处在本对话自己的 run 里，ambient 就是本对话的钥（非加密对话无 ambient，返回 False 无妨）。
+    try:
+        _stash_spawner_keys_for_subagent(me, me)
+    except Exception:
+        pass
+    added = add_conversation_subscription(redis_client_user, user_id, me, target)
+    logging.getLogger(__name__).info(
+        "[conv-sub] subscribe %s → %s access=%s added=%s", me, target, access, added
+    )
+    return {
+        "success": True, "action": "subscribe", "target_conversation_id": target,
+        "access": access, "subscribed": True,
+        "note": (
+            "已订阅：该对话每跑完一轮会给你推一条通知并唤醒你。通知只当门铃用、不带正文，"
+            f"要看内容用 subagent_get_session(agent_type=\"flops\", session_id=\"{target}\")。"
+            "不想再收提醒时用 conversation_subscription(action=\"unsubscribe\") —— 退订不会收回访问权。"
+        ),
+    }
+
+
 for _dom2, _name2, _adapter2 in [
     ("/tools/subagent", "list_conversations", _u_list_conversations),
     ("/tools/subagent", "request_conversation_access", _u_request_conversation_access),
+    ("/tools/subagent", "conversation_subscription", _u_conversation_subscription),
 ]:
     register_unified_handler(_dom2, _name2, _adapter2)
 
@@ -9700,10 +9990,11 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
     _cobrowser_reap_after_run(uid, cid)
 
     # S5B：若本对话是一个 flops 子 agent（meta 带 subagent_spawner_conversation_id），它这一轮
-    # 跑完 → 更新注册表状态；track=notify 时把完成信号 push 回 spawner 对话并唤醒它。best-effort。
+    # 跑完 → 更新注册表状态；track=notify 时把完成信号 push 回 spawner 对话并唤醒它。
+    # 并列跑多对多订阅 fan-out（任意对话订阅任意对话；原生已通知的 spawner 会被剔除去重）。best-effort。
     if reason != "stale":
         try:
-            asyncio.create_task(_flops_subagent_finalize(uid, cid, run_id, reason))
+            asyncio.create_task(_conversation_run_finalize_notify(uid, cid, run_id, reason))
         except RuntimeError:
             pass
 
@@ -15060,6 +15351,95 @@ async def chat_stream(
                 pass
         raise
 
+@app.get("/api/conversations/{conversation_id}/subscriptions")
+async def list_conversation_subscriptions(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """本对话的订阅关系：它订阅了谁（subscribed_to）、谁订阅了它（subscribed_by）。
+
+    供前端展示"这条对话跑完会通知谁 / 它会被谁的动静打扰"。加密对话不回明文标题。
+    另附 native_children：本对话 spawn 出、仍开着原生完成通知（subagent_track=notify）的子对话
+    —— 那条是与订阅表并存的老通道，UI 要一起展示才不会让用户困惑"退订了怎么还在响"。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    if not redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    subs = get_conversation_subscriptions(redis_client_user, user_id, conversation_id)
+    by = get_conversation_subscribers(redis_client_user, user_id, conversation_id)
+    # 原生子对话取自 subagent 注册表（subagent_enc_children 索引只含"未升级加密 child"，覆盖不全）
+    native: List[Dict[str, Any]] = []
+    try:
+        for rec in list_subagent_sessions(redis_client_user, user_id, limit=200) or []:
+            if not isinstance(rec, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+                continue
+            if str(rec.get("kind") or "") != "flops":
+                continue
+            if str(rec.get("spawner_conversation_id") or "") != conversation_id:
+                continue
+            _cid = str(rec.get("child_conversation_id") or rec.get("session_id") or "").strip()
+            if not _cid:
+                continue
+            _b = _conv_brief(user_id, _cid)
+            if not _b.get("exists"):
+                continue
+            # 以子对话 meta 的 subagent_track 为准（注册表里的 track 是 spawn 时快照，可能已被退订改掉）
+            try:
+                _cm: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{_cid}") or "{}")
+                _tk = str(_cm.get("subagent_track") or "").strip() if isinstance(_cm, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+            except Exception:
+                _tk = ""
+            _b["native_track"] = _tk
+            _b["notifying"] = (_tk == "notify")
+            native.append(_b)
+    except Exception:
+        logging.getLogger(__name__).exception("[conv-sub] 列原生子对话失败 conv=%s", conversation_id)
+    return {
+        "ok": True,
+        "conversation_id": conversation_id,
+        "subscribed_to": [_conv_brief(user_id, c) for c in subs],
+        "subscribed_by": [_conv_brief(user_id, c) for c in by],
+        "native_children": native,
+    }
+
+
+@app.delete("/api/conversations/{conversation_id}/subscriptions/{target_id}")
+async def delete_conversation_subscription(
+    conversation_id: str,
+    target_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """用户手动退订：本对话不再接收 target 的完成通知。
+
+    与工具层 conversation_subscription(action=unsubscribe) 同语义：删订阅关系 + 关掉原生
+    subagent_track，**绝不碰任何密钥/凭证**（退订=不再提醒，不是收回访问权）。退订无需任何钥，
+    故可以纯服务端完成、不用客户端参与。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    if not redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    removed = remove_conversation_subscription(redis_client_user, user_id, conversation_id, target_id)
+    native_off = False
+    try:
+        _raw = redis_client_user.get(f"conversation:{user_id}:{target_id}")
+        _tm: Dict[str, Any] = json.loads(_raw) if _raw else {}
+        if (
+            isinstance(_tm, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+            and str(_tm.get("subagent_spawner_conversation_id") or "").strip() == conversation_id
+            and str(_tm.get("subagent_track") or "").strip() == "notify"
+        ):
+            native_off = _set_native_subagent_track(user_id, target_id, "none")
+    except Exception:
+        native_off = False
+    return {
+        "ok": True, "conversation_id": conversation_id, "target_conversation_id": target_id,
+        "removed_subscription": removed, "native_notify_disabled": native_off,
+        "credentials_retained": True,
+    }
+
+
 @app.post("/api/conversations/{conversation_id}/access/decision")
 async def submit_conversation_access_decision(
     conversation_id: str,
@@ -15534,6 +15914,11 @@ async def delete_conversation(
         _pp = str(_selfmeta.get("k_conv_parent") or "").strip() if isinstance(_selfmeta, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         if _pp:
             remove_encrypted_child_of_parent(redis_client_user, user_id, _pp, conversation_id)
+    except Exception:
+        pass
+    # 订阅网两侧痕迹一并清掉（它订的 / 订它的），否则留下悬空关系每轮 fan-out 空转
+    try:
+        purge_conversation_subscriptions(redis_client_user, user_id, conversation_id)
     except Exception:
         pass
 

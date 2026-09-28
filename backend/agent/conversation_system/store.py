@@ -1442,6 +1442,130 @@ def list_unupgraded_encrypted_children(r: Any, user_id: str, parent_id: str) -> 
     return out
 
 
+# ── 对话订阅（多对多）──────────────────────────────────────────────────────────────
+# 与「子对话 meta 里的 subagent_spawner_conversation_id + subagent_track」那条**原生 1对1** 通知并存：
+# 那条是 spawn 时定死的单一 spawner（只能表达一个父），这里让**任意对话 A 订阅任意对话 B**（含非 A
+# 自建的 B），B 每轮 run 落幕时 fan-out 通知全部订阅者。两条并存、互不替代：原生那条保持向后兼容。
+#
+# 双向索引（成对维护，缺一不可）：
+#   正向 conv_subscriptions:{user}:{A} = SET(B…)  —— A 订阅了谁；列举 / 退订 / 删对话时清理用
+#   反向 conv_subscribers:{user}:{B}   = SET(A…)  —— 谁订阅了 B；**B 落幕 fan-out 的热路径**
+#
+# 无 TTL：订阅是 agent/用户的显式意图，不该自己过期（与凭证 authorized_conversations 同样无 TTL —
+# 取消订阅只删这里的关系，绝不碰凭证，故「退订后仍能访问」是天然结果，见 server 的退订实现）。
+def conversation_subscribers_key(user_id: str, target_id: str) -> str:
+    """反向索引：谁订阅了 target（fan-out 用）。"""
+    return f"conv_subscribers:{user_id}:{target_id}"
+
+
+def conversation_subscriptions_key(user_id: str, subscriber_id: str) -> str:
+    """正向索引：subscriber 订阅了谁（列举/清理用）。"""
+    return f"conv_subscriptions:{user_id}:{subscriber_id}"
+
+
+def add_conversation_subscription(
+    r: Any, user_id: str, subscriber_id: str, target_id: str
+) -> bool:
+    """登记 subscriber → target 的订阅。返回 True=本次新增，False=早已存在（幂等）。
+
+    正反两个索引一起写；自订阅（subscriber == target）无意义，直接拒。
+    """
+    if r is None or not user_id or not subscriber_id or not target_id:
+        return False
+    if subscriber_id == target_id:
+        return False
+    try:
+        added = int(
+            r.sadd(conversation_subscribers_key(user_id, target_id), subscriber_id) or 0
+        )
+        r.sadd(conversation_subscriptions_key(user_id, subscriber_id), target_id)
+        return added > 0
+    except Exception:
+        return False
+
+
+def remove_conversation_subscription(
+    r: Any, user_id: str, subscriber_id: str, target_id: str
+) -> bool:
+    """解除 subscriber → target 的订阅。返回 True=本次确有删除。
+
+    **只删关系，不动任何密钥/凭证**（child_K_conv 镜像、authorized_conversations 都不碰）——
+    退订语义是「不再提醒」，不是「以后访问不到」。
+    """
+    if r is None or not user_id or not subscriber_id or not target_id:
+        return False
+    try:
+        removed = int(
+            r.srem(conversation_subscribers_key(user_id, target_id), subscriber_id) or 0
+        )
+        r.srem(conversation_subscriptions_key(user_id, subscriber_id), target_id)
+        return removed > 0
+    except Exception:
+        return False
+
+
+def _smembers_str(r: Any, key: str) -> List[str]:
+    try:
+        members: List[Any] = r.smembers(key) or []
+    except Exception:
+        return []
+    out: List[str] = []
+    for m in members:
+        s = _decode_redis(m)
+        if s:
+            out.append(s)
+    out.sort()
+    return out
+
+
+def get_conversation_subscribers(r: Any, user_id: str, target_id: str) -> List[str]:
+    """谁订阅了 target（fan-out 读这个）。"""
+    if r is None or not user_id or not target_id:
+        return []
+    return _smembers_str(r, conversation_subscribers_key(user_id, target_id))
+
+
+def get_conversation_subscriptions(r: Any, user_id: str, subscriber_id: str) -> List[str]:
+    """subscriber 订阅了哪些对话。"""
+    if r is None or not user_id or not subscriber_id:
+        return []
+    return _smembers_str(r, conversation_subscriptions_key(user_id, subscriber_id))
+
+
+def is_conversation_subscribed(
+    r: Any, user_id: str, subscriber_id: str, target_id: str
+) -> bool:
+    if r is None or not user_id or not subscriber_id or not target_id:
+        return False
+    try:
+        return bool(r.sismember(conversation_subscribers_key(user_id, target_id), subscriber_id))
+    except Exception:
+        return False
+
+
+def purge_conversation_subscriptions(r: Any, user_id: str, conversation_id: str) -> None:
+    """删对话时把它在订阅网里的两侧痕迹都清掉（它订的、订它的），避免悬空关系。"""
+    if r is None or not user_id or not conversation_id:
+        return
+    for target in get_conversation_subscriptions(r, user_id, conversation_id):
+        try:
+            r.srem(conversation_subscribers_key(user_id, target), conversation_id)
+        except Exception:
+            pass
+    for sub in get_conversation_subscribers(r, user_id, conversation_id):
+        try:
+            r.srem(conversation_subscriptions_key(user_id, sub), conversation_id)
+        except Exception:
+            pass
+    try:
+        r.delete(
+            conversation_subscriptions_key(user_id, conversation_id),
+            conversation_subscribers_key(user_id, conversation_id),
+        )
+    except Exception:
+        pass
+
+
 # ── 异步 CLI subagent 的 task_id → 关联记录（S3B）─────────────────────────────────
 # CLI 型（claude/cursor）异步 spawn 时，执行端把 CLI 进程交给 bg_task_registry 托管，完成时
 # 发 task_finished(task_id)。track（notify/none）是服务端概念，执行端不知道；故服务端在 spawn

@@ -3,6 +3,7 @@
     "version": "0.1.8",
     "date": "2026-06-04",
     "changes": [
+      "对话支持订阅/退订其它对话的完成通知，退订不收回访问权",
       "修复小应用打包偶发卡死整个服务（起子进程改走线程）",
       "会话落库改走框架细粒度 persist：8 处胖存 + 2 处挂起截断改用 sync_session/patch_meta/replace_message",
       "退役 flops_runner 平行流式累积器：框架暴露活体 StreamAccumulator，打断快照/静默救回改读它",

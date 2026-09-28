@@ -39,6 +39,7 @@ __all__ = [
     'RESOURCE_NODE_TOOLS_BY_DOMAIN',
     'TOOL_LIST_CONVERSATIONS',
     'TOOL_REQUEST_CONVERSATION_ACCESS',
+    'TOOL_CONVERSATION_SUBSCRIPTION',
 ]
 
 
@@ -1175,6 +1176,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "subagent_find_sessions",
         "subagent_get_session",
         "subagent_stop",
+        "conversation_subscription",
     ],
     "/tools/flowdrive": ["local_flowdrive_download"],
 }
@@ -1493,4 +1495,44 @@ TOOL_REQUEST_CONVERSATION_ACCESS = {
             "required": ["target_conversation_id", "reason"]
         }
     }
+}
+
+TOOL_CONVERSATION_SUBSCRIPTION: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "conversation_subscription",
+        "description": (
+            "管理本对话对其它 Flops 对话的完成通知订阅（订阅/退订/查看）。"
+            "订阅后，目标对话每跑完一轮就会把一条完成通知推给本对话并唤醒你；"
+            "退订后不再收到任何提醒，但**此前已获得的访问凭证仍然保留**——以后照样能用 "
+            "subagent_get_session 读它，退订只是不再打扰、不是断绝访问。"
+            "可订阅任意属于你的对话（不限于本对话自己 spawn 的子对话）。"
+            "订阅加密且你尚无凭证的对话时，会挂起本轮请用户授权，用户同意后自动续跑并完成订阅。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["subscribe", "unsubscribe", "list"],
+                    "description": (
+                        "subscribe=订阅目标对话的完成通知；unsubscribe=退订（保留凭证）；"
+                        "list=列出本对话订阅了谁、以及谁订阅了本对话（不需要 target_conversation_id）。"
+                    ),
+                },
+                "target_conversation_id": {
+                    "type": "string",
+                    "description": "目标对话 id。action=subscribe/unsubscribe 时必填；list 时忽略。",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": (
+                        "订阅理由。目标是加密对话且你无凭证时会展示在用户的授权弹窗里"
+                        "（『agent 想订阅 XX 用于 …』）。建议 subscribe 时总是带上。"
+                    ),
+                },
+            },
+            "required": ["action"],
+        },
+    },
 }
