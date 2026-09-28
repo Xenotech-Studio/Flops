@@ -1262,7 +1262,7 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel--dialog.cowriter-flowdoc-tr
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 14px 12px 10px 20px;
+  padding: 14px 12px 10px 12px;
 }
 
 .cowriter-flowdoc-tree-panel-title {
@@ -1304,7 +1304,7 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 0 0 12px;
+  padding: 0 0 12px 8px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   -ms-overflow-style: none;
