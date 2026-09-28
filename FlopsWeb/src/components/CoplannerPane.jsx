@@ -427,6 +427,14 @@ export default function CoplannerPane({
               setEditingProject(null);
               window.dispatchEvent(new Event('flowtask-projects-changed'));
             }}
+            onDeleted={(proj) => {
+              const pid = proj?.id != null ? String(proj.id) : '';
+              setEditingProject(null);
+              window.dispatchEvent(new Event('flowtask-projects-changed'));
+              // 删的是当前打开的项目 tab 才需要关：走跟顶部 tab「关闭」同一条路径，
+              // active 切剩余/空态由 onCloseProject（父级 closeCoplannerProject）负责。
+              if (pid && ids.includes(pid)) handleCloseTab(pid);
+            }}
             requestUserInfo={requestUserInfo}
           />
         </div>
