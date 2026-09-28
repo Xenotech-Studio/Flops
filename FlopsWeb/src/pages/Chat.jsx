@@ -8370,6 +8370,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         onClose={() => setConversationInfoSummary(null)}
         summary={conversationInfoSummary}
         agentIds={agentIds}
+        getAuthHeaders={getAuthHeaders}
       />
       <MessageDetailsModal
         open={Boolean(messageDetailsTarget)}

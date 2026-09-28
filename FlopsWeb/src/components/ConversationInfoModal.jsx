@@ -9,6 +9,7 @@ import {
   getCachedKAgent,
   setCachedKAgent,
 } from '../flops-chat-ui';
+import ConversationSubscriptions from './ConversationSubscriptions.jsx';
 import './ConversationInfoModal.css';
 
 function formatAgentDisplayLabel(agentId) {
@@ -66,7 +67,7 @@ function _decryptImpressionSegments(segs, kAgent) {
  * @param {object | null} props.summary — { id, title, updated_at, created_at?, message_count?, bound_agent_id?, agent_profile?, memory_impressions? }
  * @param {string[]} props.agentIds — 字母序 agent 列表，与后端缺省绑定一致
  */
-export default function ConversationInfoModal({ open, onClose, summary, agentIds }) {
+export default function ConversationInfoModal({ open, onClose, summary, agentIds, getAuthHeaders }) {
   const navigate = useNavigate();
 
   const resolvedAgentId = useMemo(() => {
@@ -176,6 +177,11 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
               )}
             </dd>
           </dl>
+
+          <ConversationSubscriptions
+            conversationId={summary.id}
+            getAuthHeaders={getAuthHeaders}
+          />
 
           <p className="conversation-info-memory-hint">
             长期 / 近期 / 按日记忆在设置里编辑，并与当前逻辑 agent 下所有会话共享。
