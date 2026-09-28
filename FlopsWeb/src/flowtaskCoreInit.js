@@ -245,6 +245,47 @@ const fetchUserProjects = async () => {
     }
 };
 
+/** 项目 upsert（EditProjectModal 保存用）。网关按 project id 走 POST /projects/{id}。 */
+const updateProject = async (projectData) => {
+    const pid = projectData?.id != null ? String(projectData.id).trim() : '';
+    if (!pid) return false;
+    try {
+        const res = await fetch(url(`/projects/${encodeURIComponent(pid)}`), {
+            method: 'POST',
+            headers: getMutationHeaders(),
+            body: JSON.stringify(projectData),
+        });
+        if (!res.ok) {
+            console.error('[flowtaskCoreInit] updateProject failed:', await res.text());
+            return false;
+        }
+        return true;
+    } catch (err) {
+        console.error('[flowtaskCoreInit] updateProject error:', err);
+        return false;
+    }
+};
+
+/** 删除项目（侧栏右键删除 / EditProjectModal 删除项目）。网关 DELETE /projects/{id}。 */
+const deleteProject = async (projectId) => {
+    const pid = projectId != null ? String(projectId).trim() : '';
+    if (!pid) return false;
+    try {
+        const res = await fetch(url(`/projects/${encodeURIComponent(pid)}`), {
+            method: 'DELETE',
+            headers: getMutationHeaders(),
+        });
+        if (!res.ok) {
+            console.error('[flowtaskCoreInit] deleteProject failed:', await res.text());
+            return false;
+        }
+        return true;
+    } catch (err) {
+        console.error('[flowtaskCoreInit] deleteProject error:', err);
+        return false;
+    }
+};
+
 configureFlowTaskCore({
     taskApi,
     getAuthHeaders: buildAuthHeaders,
@@ -256,6 +297,8 @@ configureFlowTaskCore({
     requestUserInfo,
     fetchUserCandidates,
     fetchUserProjects,
+    updateProject,
+    deleteProject,
     FileCard: TaskFileCard,
 });
 
