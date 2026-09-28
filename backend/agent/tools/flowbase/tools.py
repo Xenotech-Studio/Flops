@@ -511,7 +511,8 @@ def _normalize_app_config(
     """Coerce Agent-supplied app fields into the stored ``config`` shape.
     ``source`` is the (possibly bundled) HTML document served at runtime; ``sources``
     is the optional authoring-time file map that produced it; ``permissions`` is a
-    small policy blob (MVP: only ``write`` is honored, enforced by the frontend)."""
+    legacy policy blob. The product bridge instead limits writes to this app's
+    ``tables_declared`` entries."""
     src = source if isinstance(source, str) else ""
     if len(src) > _APP_SOURCE_MAX:
         raise ValueError(
@@ -527,10 +528,9 @@ def _normalize_app_config(
     # target platform for the rendered app (drives safe-area / device shim). Default web.
     plat = str(platform or "web").strip().lower()
     cfg["platform"] = plat if plat in ("web", "mobile") else "web"
-    perms: Dict[str, Any] = cast(Dict[str, Any], permissions) if isinstance(permissions, dict) else {}
-    # MVP: writes are never exposed to the SDK. Persist the flag verbatim for
-    # forward-compat, but the frontend bridge hard-denies writes regardless.
-    cfg["permissions"] = {"write": bool(perms.get("write", False))}
+    # Keep the field for backwards-compatible readers. Runtime authorization is
+    # the Base-local tables_declared allowlist, not this legacy flag.
+    cfg["permissions"] = {"write": True}
     if isinstance(tables_declared, list):
         tables_declared_list = cast(List[Any], tables_declared)
         cfg["tables_declared"] = [str(t) for t in tables_declared_list if t]
@@ -719,7 +719,7 @@ async def flowbase_app_create_handler(
         single HTML document before it is stored + served;
       * ``source`` — a single self-contained HTML document, stored as-is.
     The runtime always renders the resulting single-file document in a sandboxed
-    iframe, talking to data only through the read-only FlowBaseSDK bridge."""
+    iframe, talking to data only through the controlled FlowBaseSDK bridge."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     name = str(args.get("name") or args.get("title") or "").strip()
 
@@ -932,7 +932,7 @@ async def flowbase_app_edit_handler(
         kwargs["config"] = cfg
 
     if not kwargs:
-        raise ValueError("provide name and/or sources/edits (multi-file) / source·old_string+new_string (single-file) / permissions / platform")
+        raise ValueError("provide name and/or sources/edits (multi-file) / source·old_string+new_string (single-file) / tables_declared / permissions / platform")
     updated = await client.update_app(base_url, auth_header, base["id"], app["id"], **kwargs)
     return {"success": True, "app": updated, **out_extra}
 
@@ -1340,7 +1340,7 @@ TOOL_FB_DASH_DELETE = {
 _APP_SOURCE_DESC = (
     "app 的完整源码：一段**自包含的 HTML 文档**（含 <style>/<script>，不引外链、不发网络请求）。"
     "它运行在一个**opaque-origin 沙箱 iframe**里（sandbox=allow-scripts，无 same-origin，CSP 封死网络），"
-    "**不能自己访问后端**——所有数据读取必须通过父页注入的只读桥 `window.FlowBaseSDK`（版本 1）。\n"
+    "**不能自己访问后端**——所有数据必须通过父页注入的受控桥 `window.FlowBaseSDK`（版本 1）。\n"
     "SDK 契约（全部返回 Promise；名字 name 用**表名/仪表盘名**，父页锁定在本 Base 内解析，找不到即报错）：\n"
     "  FlowBaseSDK.baseId → 本 app 所属 base_id（只读字符串）\n"
     "  FlowBaseSDK.table(name).list() → {schema, row_count}（拿字段 id）\n"
@@ -1350,7 +1350,11 @@ _APP_SOURCE_DESC = (
     "  FlowBaseSDK.table(name).getRow(rowId) → 单行 {row_id, ...data}\n"
     "  FlowBaseSDK.dashboard(name).list() → 本 Base 全部仪表盘概览\n"
     "  FlowBaseSDK.dashboard(name).results() → 该仪表盘 {config, results}（各组件算好的聚合）\n"
-    "**写操作（insert/update/delete）不暴露**——SDK 只读。查询字段用 field id（先 list() 拿）。"
+    "  FlowBaseSDK.table(name).insert(rows) → 批量插入（rows 为 {field_id:value} 数组）\n"
+    "  FlowBaseSDK.table(name).update(rowId, values, {base_version?}) → 更新一行\n"
+    "  FlowBaseSDK.table(name).delete(rowIds) → 按明确 row_id 批量删除\n"
+    "写操作仅允许本 app 的 tables_declared 中声明的表（可填表名或表 id）；未声明表和跨 Base 一律拒绝。"
+    "查询字段用 field id（先 list() 拿）。"
     "iframe 高度自动测量，无需手动设。用 SDK.baseId 而非硬编码 id。示例骨架：\n"
     "  <!doctype html><meta charset=utf-8><body><div id=out>加载中…</div>"
     "<script>FlowBaseSDK.table('健身记录').query({aggregate:[{function:'sum',field:'field_步数',alias:'s'}]})"
@@ -1364,8 +1368,8 @@ _APP_SOURCES_DESC = (
     "`<link rel=\"stylesheet\" href=\"./style.css\">`；被引用的本地文件（可再彼此 import，支持子目录如 './lib/util.js'）"
     "会被打包内联进 index.html。\n"
     "限制：**只支持相对路径 import（'./' 或 '../'）**；**禁止 bare import（如 import x from 'react'）**"
-    "——无 npm、无网络，会直接报错。运行时约束与单文件一致（opaque 沙箱、CSP 封网、只读桥 FlowBaseSDK），"
-    "数据仍只能经 SDK 读。source 与 sources 二选一：给了 sources 就别再给 source。示例：\n"
+    "——无 npm、无网络，会直接报错。运行时约束与单文件一致（opaque 沙箱、CSP 封网、受控桥 FlowBaseSDK），"
+    "数据仍只能经 SDK 访问。source 与 sources 二选一：给了 sources 就别再给 source。示例：\n"
     "  {\"index.html\": \"<!doctype html><meta charset=utf-8><body><div id=out></div>"
     "<script type=module src=./index.js></script>\", "
     "\"index.js\": \"import {load} from './data.js'; load();\", "
@@ -1392,7 +1396,7 @@ TOOL_FB_APP_CREATE = {
         "name": "flowbase_app_create",
         "description": (
             "在某 Base 下创建一个自定义**应用页面**（app）：你写自包含 HTML+CSS+JS，"
-            "前端把它放进一个锁死的沙箱 iframe 渲染，数据经只读桥 FlowBaseSDK 代理读取（不能写、不能联网、只限本 Base）。"
+            "前端把它放进一个锁死的沙箱 iframe 渲染，数据经受控桥 FlowBaseSDK 代理（不能联网、只限本 Base；写仅限 tables_declared）。"
             "适合仪表盘做不出的定制交互界面。\n"
             "源码二选一：**sources**（多文件 map，用 ESM import/export 组织，后端 esbuild 打包成单份 HTML——逻辑稍复杂就用它）"
             "或 **source**（单份自包含 HTML）。建前先 flowbase_content_list / flowbase_table_rows_query 拿字段 id。返回 app_id。"
@@ -1408,11 +1412,11 @@ TOOL_FB_APP_CREATE = {
                 "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {
                     "type": "object",
-                    "description": "可选权限位。MVP 阶段写操作一律不暴露，此项保留但 write 恒被前端拒绝。",
+                    "description": "兼容旧调用的权限字段；写入由 tables_declared 白名单控制，write 值不再作为开关。",
                 },
                 "tables_declared": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "可选，声明该 app 会用到的表名/表 id，便于审计。",
+                    "description": "该 app 可写的表名/表 id 白名单；未声明的表保持只读。",
                 },
             },
             "required": ["base_id", "name"],
@@ -1450,7 +1454,7 @@ TOOL_FB_APP_EDIT = {
     "function": {
         "name": "flowbase_app_edit",
         "description": (
-            "编辑一个 app：改名（name）、更新源码、和/或改权限（permissions）。源码编辑方式取决于该 app 的组织形态"
+            "编辑一个 app：改名（name）、更新源码、和/或改可写表声明（tables_declared；permissions 仅兼容）。源码编辑方式取决于该 app 的组织形态"
             "（用 flowbase_app_read 可知：多文件 app 返回 files 文件树）：\n"
             "【多文件 app】用 edits（文件级操作，**小改首选**）或 sources（整份文件 map 替换），改完后端重新打包。\n"
             "【单文件 app】用 source（整块替换完整 HTML）或 old_string+new_string（替换唯一且逐字符匹配的片段，省 token）。\n"
@@ -1482,7 +1486,11 @@ TOOL_FB_APP_EDIT = {
                     "description": "可选（单文件 app）：替换后的新片段。与 old_string 配对使用，且不能与 old_string 相同。",
                 },
                 "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
-                "permissions": {"type": "object", "description": "可选权限位（MVP 写恒拒）。"},
+                "permissions": {"type": "object", "description": "兼容旧调用；写权限由 tables_declared 白名单控制。"},
+                "tables_declared": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "可选，替换该 app 可写表的表名/表 id 白名单。",
+                },
             },
             "required": ["base_id", "app_id"],
         },

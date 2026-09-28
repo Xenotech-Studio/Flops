@@ -27,13 +27,16 @@ PACKAGES = [
 - **Dashboard**：`flowbase_dashboard_create`（给 components 即可，后端自动排版网格）/ `flowbase_dashboard_read`（一次返回配置 + 各组件算好的聚合数据）/ `flowbase_dashboard_edit`（改名 / 整块替换 components）/ `flowbase_dashboard_delete`
 - **App（自定义应用页面）**：`flowbase_app_create`（写 HTML+CSS+JS，前端放进锁死沙箱 iframe 渲染；可传单文件 `source` 或多文件 `sources` map——后者用 ESM import/export 拆文件、后端 esbuild 打包成单份 HTML）/ `flowbase_app_read`（单文件返回 source，多文件默认返回文件树、`paths=[…]` 取指定文件全文；均附本 Base 全部表 schema）/ `flowbase_app_edit`（单文件用 source/old_string+new_string；多文件用 `edits` 文件级操作或 `sources` 整替，改完自动重打包）/ `flowbase_app_delete`
 
-**App 是什么、什么时候用**：仪表盘（图表/指标卡）满足不了的**定制交互界面**——自定义布局、表单式浏览、多表拼装的小工具等。你写的是一段普通网页源码；它跑在 **opaque-origin 沙箱 iframe**（`sandbox=allow-scripts`、无 same-origin、CSP 封网），**不能自己碰后端、不能联网**。所有数据读取只能走父页注入的**只读**桥 `window.FlowBaseSDK`（v1）：
+**App 是什么、什么时候用**：仪表盘（图表/指标卡）满足不了的**定制交互界面**——自定义布局、表单式浏览、多表拼装的小工具等。你写的是一段普通网页源码；它跑在 **opaque-origin 沙箱 iframe**（`sandbox=allow-scripts`、无 same-origin、CSP 封网），**不能自己碰后端、不能联网**。所有数据都只能走父页注入的受控桥 `window.FlowBaseSDK`（v1）：
 - `FlowBaseSDK.baseId`（本 Base id，别硬编码）
 - `FlowBaseSDK.table(名).list()` → {schema,row_count}（拿 field id）
 - `FlowBaseSDK.table(名).query({filter,order_by,limit,offset,fields,group_by,aggregate,having})` → {rows,...} 或 {groups,...}（语义同 `flowbase_table_rows_query`）。**注意：行字段在 `.data` 内**——`rows[0].field_002` 是 undefined，须 `rows[0].data.field_002` 取值。
 - `FlowBaseSDK.table(名).getRow(rowId)` — 返回同嵌套格式，取值同样走 `.data.field_id`。
+- `FlowBaseSDK.table(名).insert(rows)` — 批量插入 `{field_id: value}` 行数组。
+- `FlowBaseSDK.table(名).update(rowId, values, {base_version?})` — 更新一行。
+- `FlowBaseSDK.table(名).delete(rowIds)` — 按明确 row id 批量删除。
 - `FlowBaseSDK.dashboard(名).list()` / `.results()`（读仪表盘配置 + 算好的聚合）
-表名/仪表盘名由父页锁定在本 Base 内解析，跨 Base 无法访问。**写操作（insert/update/delete）一律不暴露，SDK 只读**。查询用 field id（先 `list()` 或 `flowbase_app_read` 拿）。iframe 高度自动测量。
+表名/仪表盘名由父页锁定在本 Base 内解析，跨 Base 无法访问。写操作仅允许该 app `tables_declared` 中声明的表（表名或 id）；缺少声明的既有 app 保持只读。查询用 field id（先 `list()` 或 `flowbase_app_read` 拿）。iframe 高度自动测量。
 
 **设备与安全区**：沙箱内 `env(safe-area-inset-*)` 恒 0、`window.devicePixelRatio` 不可信，别用。父页分三层投递设备/安全区信息：①CSS 变量 `--fb-*`（`--fb-safe-area-top/right/bottom/left`、`--fb-status-bar-height`、`--fb-home-indicator-height`、`--fb-keyboard-height`、`--fb-pixel-ratio`、`--fb-env`），CSS 里用 `var(--fb-safe-area-bottom, 0px)`；②JS `FlowBaseSDK.device`（`.get()` 同步取快照、`.onChange(cb)` 订阅变化）；③**默认已自动给 `<html>` 贴上下安全区 padding**——状态栏 / home indicator 免手动处理，多数竖屏 app 什么都不用写就已避让，`<body>` 不动、视觉自由。想要全出血 / 自定义留白的 app 一行 CSS 即可解除：`html { padding: 0 !important; }` 或 `:root { --fb-safe-area-top: 0px !important; --fb-safe-area-bottom: 0px !important; }`。**左右安全区、键盘高度不自动处理**，需要时自己读 `--fb-safe-area-left/right`、`--fb-keyboard-height` 适配；一律别硬编码像素；`--fb-env` 仅供调试，勿据它分两套布局。**右上角胶囊**（微信小程序菜单按钮）位置经 `--fb-capsule-top/height/left/right`（及 `FlowBaseSDK.device.capsule = {top,height,left,right,width}`，无胶囊宿主为 null / 变量为 0）给出；坐标基线与安全区一致——**`--fb-capsule-top` 从安全区顶量起、`--fb-capsule-left/right` 是距屏幕左沿的 x**（即"上下安全区已内缩后"的内容盒坐标系，常规流直接用；`position:fixed` 元素需自补 `calc(var(--fb-safe-area-top) + var(--fb-capsule-top))`）。做自定义顶栏时用它避让胶囊（如标题 `max-width: var(--fb-capsule-left)`）。
 
