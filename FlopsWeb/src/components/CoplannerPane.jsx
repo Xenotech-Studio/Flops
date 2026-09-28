@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X, Folder, ListTree } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { X, Folder, ListTree, Settings } from 'lucide-react';
 import CoplannerProjectTreeSidebar from './CoplannerProjectTreeSidebar.jsx';
 import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
 import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import { fetchUserProjects } from '../flowtaskCoreInit.js';
+import { EditProjectModal } from '../flowtask-core';
+import { requestUserInfo } from '../userSystem';
+
+/** 右键菜单估算尺寸（clamp 用）：与 CowriterDocTabSegment 的右键菜单同一套定位规则。 */
+const PROJECT_TAB_CTX_MENU_EST_W = 200;
+const PROJECT_TAB_CTX_MENU_EST_H = 90;
 
 const COPLANNER_TREE_PANEL_ID = 'coplanner-project-tree-panel';
 
@@ -45,13 +52,26 @@ function useUserProjects() {
   return { projects, loading, error };
 }
 
-/** 与 CowriterDocTabSegment 同款：灰色轨道 + 选中项白色浮片；多项目时可关单页。 */
-function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowClose }) {
+/** 与 CowriterDocTabSegment 同款：灰色轨道 + 选中项白色浮片；多项目时可关单页；右键菜单同款交互。 */
+function CoplannerProjectTab({ pid, name, isActive, onSelect, onCloseTab, allowClose, onContextMenu }) {
   const label = name || pid || '—';
+
+  const handleContextMenu = useCallback(
+    (e) => {
+      if (typeof onContextMenu !== 'function') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      onContextMenu(pid, { rect, label });
+    },
+    [onContextMenu, pid, label],
+  );
+
   return (
     <div
       className={`cowriter-doc-tab-segment${isActive ? ' cowriter-doc-tab-segment--active' : ''}`}
       role="none"
+      onContextMenu={handleContextMenu}
     >
       <button
         type="button"
@@ -181,6 +201,47 @@ export default function CoplannerPane({
     [onCloseProject],
   );
 
+  // 顶部项目 tab 右键菜单：项目设置（EditProjectModal）+ 关闭，定位规则对标 CowriterDocTabSegment
+  // 的 handleTabContextMenu（tab 左缘向右错开 18px、底缘下方 4px 开口，溢出视口时往里 clamp）。
+  const [tabCtxMenu, setTabCtxMenu] = useState(null);
+  const tabCtxMenuRef = useRef(null);
+  const [editingProject, setEditingProject] = useState(null);
+
+  const handleTabContextMenu = useCallback((pid, payload) => {
+    if (!pid) return;
+    const rect = payload?.rect;
+    if (!rect) return;
+    const label = String(payload?.label || '').trim() || pid;
+    const pad = 8;
+    const menuW = PROJECT_TAB_CTX_MENU_EST_W;
+    const menuH = PROJECT_TAB_CTX_MENU_EST_H;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 600;
+    const x = Math.min(Math.max(pad, rect.left + 18), vw - menuW - pad);
+    const y = Math.min(Math.max(pad, rect.bottom + 4), vh - menuH - pad);
+    setTabCtxMenu({ pid, label, x, y });
+  }, []);
+
+  useEffect(() => {
+    if (!tabCtxMenu) return undefined;
+    const onEsc = (ev) => {
+      if (ev.key === 'Escape') setTabCtxMenu(null);
+    };
+    const onPointerDown = (ev) => {
+      if (tabCtxMenuRef.current?.contains(ev.target)) return;
+      setTabCtxMenu(null);
+    };
+    const t = window.setTimeout(() => {
+      document.addEventListener('pointerdown', onPointerDown, true);
+    }, 0);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [tabCtxMenu]);
+
   // 长宽比自适应：coplanner 画布区宽高比 < 1:1 时，任务详情从右侧栏改挂底部面板。
   // 观察承载图面板的 host（尺寸只随外层分栏变化，不随详情面板增删——无反馈回路），
   // rAF 防抖 + 滞回带（1.0↘进 bottom / 1.05↗退回 sidebar）避免临界抖动。
@@ -265,6 +326,7 @@ export default function CoplannerPane({
                       onSelect={handleSelectTab}
                       onCloseTab={handleCloseTab}
                       allowClose
+                      onContextMenu={handleTabContextMenu}
                     />
                   ))
                 : null}
@@ -312,6 +374,63 @@ export default function CoplannerPane({
           onSelectProject={onSelectProject}
         />
       )}
+      {tabCtxMenu
+        ? createPortal(
+            <div
+              ref={tabCtxMenuRef}
+              className="webpage-header-subtab-dropdown cowriter-doc-tab-context-menu"
+              style={{ top: tabCtxMenu.y, left: tabCtxMenu.x }}
+              role="menu"
+              aria-label="项目标签操作"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const pid = tabCtxMenu.pid;
+                  setTabCtxMenu(null);
+                  const proj = (Array.isArray(projects) ? projects : []).find(
+                    (p) => String(p?.id) === String(pid),
+                  );
+                  if (proj) setEditingProject(proj);
+                }}
+              >
+                <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>项目设置</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const pid = tabCtxMenu.pid;
+                  setTabCtxMenu(null);
+                  if (pid) handleCloseTab(pid);
+                }}
+              >
+                <X className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>关闭</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+      {editingProject ? (
+        <div className="ftc-root">
+          <EditProjectModal
+            visible
+            project={editingProject}
+            onClose={() => setEditingProject(null)}
+            onSuccess={() => {
+              setEditingProject(null);
+              window.dispatchEvent(new Event('flowtask-projects-changed'));
+            }}
+            requestUserInfo={requestUserInfo}
+          />
+        </div>
+      ) : null}
     </aside>
   );
 }
