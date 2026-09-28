@@ -13812,7 +13812,10 @@ async def upgrade_conversation_to_encrypted(
     # 自动 skip plain → ct 转换，保留 content_ciphertext 不变）
     meta["messages"] = encrypted_messages
     meta["context_summaries"] = []
-    save_merged_conversation(redis_client_user, key, meta)
+    # to_thread：这是整表替换，append 探测必不命中，会走 save_merged_conversation 全量
+    # 重写分支（秒级税）——裸同步跑会钉住事件循环，虽然这个端点低频，但一旦撞上大会话
+    # 升级还是会拖累同进程内所有其它请求。
+    await asyncio.to_thread(save_merged_conversation, redis_client_user, key, meta)
     return {"ok": True, "id": conversation_id, "encrypted": True, "message_count": len(encrypted_messages)}
 
 
@@ -14745,7 +14748,9 @@ async def _chat_v2_clear_stale_active_marker(
     if not run_id_from_client:
         return
     try:
-        conv_stale = _conversation_store.load(user_id, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— startup 接线后必非 None
+        # to_thread：全量装载解密一次只为读一个 active_run_id 字段，本身就该改成
+        # meta-only 读；先止血别让它裸同步跑在事件循环上（大会话 SQL+decrypt 偶发到秒级）。
+        conv_stale = await asyncio.to_thread(_conversation_store.load, user_id, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— startup 接线后必非 None
         if (
             conv_stale
             and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client

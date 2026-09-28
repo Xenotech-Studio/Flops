@@ -39,7 +39,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
 
 ## 第二站：HTTP 入口
 
-[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../server.py#L14763) → `chat_stream`。
+[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../server.py#L14768) → `chat_stream`。
 它是**所有** run 的唯一入口：用户发消息走它；服务端内部起 run（重启后续跑、后台任务触发、
 挂起后续起）也直接调它并传 `http_request=None`，不伪造 HTTP。
 
@@ -51,7 +51,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
-3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../server.py#L15019) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../server.py#L15024) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
 ## 第三站：起 run 和订阅
@@ -139,17 +139,17 @@ drive
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L1025)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/src/flops_agent/engine/runner.py#L332) 时进入产品的 `plan_step`，第一件事就是调它）：
+[`async def _prepare_step(`](../backend/agent/conversation_system/flops_runner.py#L1028)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../backend/flops_agent/src/flops_agent/engine/runner.py#L332) 时进入产品的 `plan_step`，第一件事就是调它）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
-3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/agent/conversation_system/flops_runner.py#L1055)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
+3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../backend/agent/conversation_system/flops_runner.py#L1058)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
    否则 `_build_system_prompt_content` 重建。按事实比对而不是按步数，是防"run 开始到首步之间用户在别的设备开了包"。
 4. 得到 `_sys_content` 后记进 `_step_system_content`；真正的 wire 消息到 `_build_completion_kw` 里现算。
 
 ## 第七站：建造 system（核心）
 
-[`async def _build_system_prompt_content(`](../backend/agent/conversation_system/flops_runner.py#L1076)，run 内 system 的**唯一**建造入口。按顺序读：
+[`async def _build_system_prompt_content(`](../backend/agent/conversation_system/flops_runner.py#L1079)，run 内 system 的**唯一**建造入口。按顺序读：
 
 | 步 | 代码 | 说明 |
 |---|---|---|
@@ -165,7 +165,7 @@ drive
 
 ## 第八站：system 怎么组织
 
-产品版 [`def build_system_prompt(`](../backend/agent/conversation_system/flops_runner.py#L1165)，
+产品版 [`def build_system_prompt(`](../backend/agent/conversation_system/flops_runner.py#L1168)，
 框架默认版 [`def build_system_prompt(`](../backend/flops_agent/src/flops_agent/engine/runner.py#L1125) 的覆写。
 
 - 框架默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
@@ -179,13 +179,13 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../backend/agent/conversation_system/flops_runner.py#L2298) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../backend/agent/conversation_system/flops_runner.py#L2304) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2436)）：会话 meta 的 `llm_request_log` 为 True 才写
+- 请求原文落盘（[`if self.session.meta.get("llm_request_log") is True:`](../backend/agent/conversation_system/flops_runner.py#L2442)）：会话 meta 的 `llm_request_log` 为 True 才写
   （逐对话开关，默认关：此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/agent/conversation_system/flops_runner.py#L2844)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../backend/agent/conversation_system/flops_runner.py#L2850)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来

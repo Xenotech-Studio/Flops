@@ -941,8 +941,11 @@ class FlopsRunner(Runner):
                         pass
                 logger.info(f"[{request_id}] {_time_offset(request_start_time)} send_queue_trigger 入场消费 1 条待发消息")
 
-        # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）
-        drain_task_events_at_chat_entry(
+        # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）。
+        # to_thread：内部 store.save 非追加时会走 save_merged_conversation 全量重写分支
+        # （秒级税），裸同步跑会钉住事件循环——同函数体里其它步骤已是这个套路，跟上。
+        await asyncio.to_thread(
+            drain_task_events_at_chat_entry,
             user_id=self.user_id, conversation_id=self.conversation_id,
             messages=self.chat_messages, meta=conversation, store=_conversation_store,
             resume_user_interaction=self.resume_user_interaction,
@@ -1796,10 +1799,13 @@ class FlopsRunner(Runner):
         except Exception as e:
             logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 中断后保存对话失败: {e}")
 
-    def _drain_task_events_at_turn_end(self) -> Optional[List[Any]]:
+    async def _drain_task_events_at_turn_end(self) -> Optional[List[Any]]:
         """收束点：pending_task_events 非空则 drain 进历史并落库，返回事件列表让调用点发帧续跑；空返回 None。
         只在真正的收束点被调（should_continue 的 had_tools 门禁）：收尾正文轮已落进历史，直接 append 任务事件
-        即合法，**不补造 assistant 轮**。"""
+        即合法，**不补造 assistant 轮**。
+
+        merge_meta/save 走 to_thread：save 非追加时会走 save_merged_conversation 全量重写分支
+        （秒级税），裸同步跑会钉住事件循环——llen 是单次 O(1) Redis 往返，量级上不值得同样包一层。"""
         r = redis_clients.redis_client_user
         if not r:
             return None
@@ -1815,10 +1821,10 @@ class FlopsRunner(Runner):
             return None
         try:
             meta = self.session.meta
-            _conversation_store.merge_meta(meta, self.user_id, self.conversation_id)
+            await asyncio.to_thread(_conversation_store.merge_meta, meta, self.user_id, self.conversation_id)
             meta["messages"] = self.chat_messages
             meta["updated_at"] = datetime.now().isoformat()
-            _conversation_store.save(self.user_id, self.conversation_id, meta)
+            await asyncio.to_thread(_conversation_store.save, self.user_id, self.conversation_id, meta)
         except Exception as e:
             logger.warning(f"[{self.request_id}] drain task_events at turn-end save failed: {e}")
         logger.info(
@@ -3557,7 +3563,7 @@ class FlopsRunner(Runner):
             return TurnDecision.keep_going()
 
         # 2) 后台任务事件
-        drained = self._drain_task_events_at_turn_end()
+        drained = await self._drain_task_events_at_turn_end()
         if drained:
             for _te in drained:
                 try:

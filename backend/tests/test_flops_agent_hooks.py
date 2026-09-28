@@ -285,7 +285,7 @@ def test_on_turn_end_drain_continues_and_emits():
     # 契约变更（kernel flip）：SSE builder 经 scratch 注入（task_event_sse），
     # 不再引用模块级闭包名（那是 generate_response 内的闭包，模块级并不存在）。
     hooks = _mk_runner()
-    hooks._drain_task_events_at_turn_end = MagicMock(return_value=["e1", "e2"])
+    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=["e1", "e2"])
     _orig_te = _frmod.task_event_injection_sse
     _frmod.task_event_injection_sse = lambda te: f"data: te:{te}\n\n"
     try:
@@ -306,7 +306,7 @@ def test_on_turn_end_injection_continues():
     工具步的间隔点会 drain，纯文本收尾步无人消费。待发队列**不**在此消费 ——
     它起新一轮（撤标后复查 spawn），故本处不再发 send_queue_trigger 帧。"""
     hooks = _mk_runner()
-    hooks._drain_task_events_at_turn_end = MagicMock(return_value=[])
+    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=[])
 
     async def _fake_pending(self):
         return [{"role": "user", "content": "inject!", "arrival": "injection"}]
@@ -336,7 +336,7 @@ def test_on_turn_end_injection_continues():
 def test_on_turn_end_injection_precedes_task_events():
     """优先级：穿插（用户显式「现在就要」）排在后台任务事件之前。"""
     hooks = _mk_runner()
-    hooks._drain_task_events_at_turn_end = MagicMock(return_value=[{"id": "e1"}])
+    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=[{"id": "e1"}])
 
     async def _fake_pending(self):
         return [{"role": "user", "content": "inject!", "arrival": "injection"}]
@@ -358,7 +358,7 @@ def test_on_turn_end_injection_precedes_task_events():
 
 def test_on_turn_end_no_work_is_auto():
     hooks = _mk_runner()
-    hooks._drain_task_events_at_turn_end = MagicMock(return_value=None)
+    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=None)
 
     async def _fake_pending(self):
         return []
