@@ -1265,19 +1265,24 @@ async def await_context_compaction_if_past_hard_limit(
             format_metadata=fmt,
         )
 
-    if _combined() <= hard:
+    # to_thread：逐条对尾部做 tier 分档 + 字符/token 加权，纯 CPU，量级跟真实投影构建
+    # 同一档（实测千条级消息 ~50-60ms）——跟同函数下面的 repair_stale_context_summary /
+    # _run_compaction_worker_sync 一样不该裸跑在事件循环上。
+    combined_v = await asyncio.to_thread(_combined)
+    if combined_v <= hard:
         return True
 
     logger.info(
         "[%s] context_compress: combined_tok=%s > hard_max_tok=%s, draining before LLM",
         request_id,
-        _combined(),
+        combined_v,
         hard,
     )
 
     rounds = max(1, int(max_drain_rounds))
     for i in range(rounds):
-        if _combined() <= hard:
+        combined_v = await asyncio.to_thread(_combined)
+        if combined_v <= hard:
             return True
 
         t = borrow_inflight_compaction_task(user_id, conversation_id)
@@ -1321,36 +1326,41 @@ async def await_context_compaction_if_past_hard_limit(
                     e,
                 )
 
-        if _combined() <= hard:
+        combined_v = await asyncio.to_thread(_combined)
+        if combined_v <= hard:
             return True
 
-        if _plan_new_compaction(
+        plan = await asyncio.to_thread(
+            _plan_new_compaction,
             meta,
             prim,
             tools,
             model_id=main_model_id,
             primary_system_l1_tokens=primary_system_l1_tokens,
             tools_schema_l1_tokens=tools_schema_l1_tokens,
-        ) is None:
+        )
+        if plan is None:
+            combined_v = await asyncio.to_thread(_combined)
             logger.warning(
                 "[%s] context_compress: combined=%s still > hard=%s; no further compaction plan",
                 request_id,
-                _combined(),
+                combined_v,
                 hard,
             )
             return False
 
+    combined_v = await asyncio.to_thread(_combined)
     logger.warning(
         "[%s] context_compress: combined=%s still > hard=%s after %s drain rounds",
         request_id,
-        _combined(),
+        combined_v,
         hard,
         rounds,
     )
     return False
 
 
-def schedule_async_compaction_if_idle(
+async def schedule_async_compaction_if_idle(
     *,
     user_id: str,
     conversation_id: str,
@@ -1371,6 +1381,11 @@ def schedule_async_compaction_if_idle(
     `conversation_hint`：调用方手中的内存版 conversation 仅用于「初步」判定是否需要压缩，
     避免不必要的 task 派发；后台任务内部仍会 **重新 load Redis** 重新计算切分点，所以
     与该 hint 不一致也安全（hint 偏旧不会导致漏压，最多多调度一次但被 plan==None 跳过）。
+
+    `_plan_new_compaction` 走 to_thread：纯 CPU（尾部 tier 分档 + 加权，跟
+    `await_context_compaction_if_past_hard_limit` 的 `_combined()` 同款量级），只读
+    `conversation_hint`，本协程期间没有并发写者，下线程安全。`asyncio.get_running_loop()`/
+    `loop.create_task()` 必须留在事件循环线程上，不能一起下线程。
     """
     if not context_compress_enabled():
         return "disabled"
@@ -1380,7 +1395,8 @@ def schedule_async_compaction_if_idle(
         return "no_event_loop"
 
     if isinstance(conversation_hint, dict):
-        plan_hint = _plan_new_compaction(
+        plan_hint = await asyncio.to_thread(
+            _plan_new_compaction,
             conversation_hint, primary_system_l1_chars, tools_schema_l1_chars,
             model_id=main_model_id,
         )

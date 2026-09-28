@@ -892,6 +892,14 @@ class FlopsRunner(Runner):
         # system 只建一次：run 开始按本步事实预建，量出尺寸给下面的压缩规划用，首步
         # _prepare_step 直接复用（以前这里为量尺寸另拼一整套、含若干 Redis 读）。
         _op, _sk, _eff, _online, _ = self._step_tool_facts()
+        try:  # TEMP-PROBE（首帧→assembled 盲区拆解，测完即删）：工具目录刷新完成（拉在线执行端/资源节点/技能列表）
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=tool_facts_refreshed t=%.3f",
+                request_id, self.conversation_id, time.time() - (request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         _sys_text = await self._build_system_prompt_content(_op, _sk, _eff, _online)
         self._prebuilt_system_prompt = (tuple(_op), tuple(_sk), _sys_text)
         # to_thread：tools schema 估长含若干 Redis 读；repair 纯 CPU。均不卡事件循环。
@@ -901,6 +909,14 @@ class FlopsRunner(Runner):
         self.tools_cc = _tools_sizes[0] if _tools_sizes else 0
         self.tools_tok = _tools_sizes[1] if _tools_sizes else None
         self.mark_timing("estimates_done")
+        try:  # TEMP-PROBE（首帧→assembled 盲区拆解，测完即删）：上下文估算完成（纯 CPU）
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=estimates_done t=%.3f",
+                request_id, self.conversation_id, time.time() - (request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         _cc_dirty = await asyncio.to_thread(
             repair_stale_context_summary,
             conversation,
@@ -920,6 +936,14 @@ class FlopsRunner(Runner):
                 )
         await self._await_compaction_pre_loop(conversation, main_model_for_compress)
         await self._schedule_compaction_pre_loop(conversation, main_model_for_compress)
+        try:  # TEMP-PROBE（首帧→assembled 盲区拆解，测完即删）：压缩检查完成（repair/await/schedule）
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=compaction_checked t=%.3f",
+                request_id, self.conversation_id, time.time() - (request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         self.chat_messages = conversation.get("messages", self.chat_messages)
 
         # send_queue_trigger 自起 run：入场即弹待发队首作为本轮触发消息（无活跃 run
@@ -1874,7 +1898,7 @@ class FlopsRunner(Runner):
         if not conversation:
             return
         try:
-            sched = schedule_async_compaction_if_idle(
+            sched = await schedule_async_compaction_if_idle(
                 user_id=self.user_id,
                 conversation_id=self.conversation_id,
                 redis_client=redis_clients.redis_client_user,
@@ -2309,6 +2333,14 @@ class FlopsRunner(Runner):
         if mark is not None and not self._timing_step_emitted:
             mark("llm_call_start")
         req = await self._build_completion_kw()
+        try:  # TEMP-PROBE（首帧→assembled 盲区拆解，测完即删）：completion kwargs 组装完成（投影+wire+token估算）
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=completion_kw_built t=%.3f",
+                self.request_id, self.conversation_id, time.time() - (self.request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         if req is None:  # pyright: ignore[reportUnnecessaryComparison] —— 兜底（生产不会为 None）：最小可发请求
             req = {"messages": self.chat_messages, "stream": True}
         # 请求即将发出：本步计时基线 + TTFT 起点。
@@ -2544,6 +2576,14 @@ class FlopsRunner(Runner):
           并把标记清掉——本轮往后不管是这一步的重试、还是下一步的新调用，都要正常起。
         - 除此之外的任何情况（第 2+ 步、第 1 步的重试、on_loop_start 因故没起到——
           比如未来内部调用路径绕过它）：正常幂等起停，与之前行为一致。"""
+        try:  # TEMP-PROBE（首帧→assembled 盲区拆解，测完即删）：即将真正发出 LLM 请求（尚无网络 I/O）
+            from infra.bdprobe_temp import bdprobe as _bdp
+            _bdp.info(
+                "[SILENCE] rid=%s cid=%s stage=llm_call_dispatched t=%.3f",
+                self.request_id, self.conversation_id, time.time() - (self.request_start_time or time.time()),
+            )
+        except Exception:
+            pass
         if self._prefill_started_at_run_start:
             self._prefill_started_at_run_start = False
             return
