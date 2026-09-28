@@ -295,7 +295,7 @@ export default function CoplannerProjectTreeSidebar({
         <div
           className={`cowriter-flowdoc-tree-backdrop${
             panelOpen ? ' cowriter-flowdoc-tree-backdrop--visible' : ''
-          }${overlay ? ' cowriter-flowdoc-tree-backdrop--fixed' : ''}`}
+          }${isDialog ? ' cowriter-flowdoc-tree-backdrop--fixed' : ''}`}
           aria-hidden={!panelOpen}
           onClick={onClose}
         />
@@ -405,12 +405,11 @@ export default function CoplannerProjectTreeSidebar({
     </>
   );
 
-  // dialog（居中模态）/ drawer（侧滑抽屉）都用 position:fixed 铺满视口。若 DOM 上游存在
-  // transform / filter / contain 等会新建"containing block"的祖先，fixed 会退化为相对该祖先
-  // 定位 + 被其 overflow 裁掉 → 弹窗/抽屉整块跑到屏外/被切没（看似空白），或被限制在宿主
-  // pane 范围内贴不到窗口真实左缘（全宽模式下 pane 左边还有对话标签栏等兄弟栏目时会这样）。
-  // 挂到 document.body 让 fixed 恒相对视口，免疫任何祖先 CSS。
-  if (overlay && typeof document !== 'undefined') {
+  // dialog（居中模态）用 position:fixed 铺满视口。若 DOM 上游存在 transform / filter /
+  // contain 等会新建"containing block"的祖先，fixed 会退化为相对该祖先定位 + 被其
+  // overflow 裁掉 → 弹窗整块跑到屏外/被切没（看似空白）。挂到 document.body 让 fixed
+  // 恒相对视口，免疫任何祖先 CSS。drawer（侧滑）需相对分栏定位，保持原地不 portal。
+  if (isDialog && typeof document !== 'undefined') {
     return createPortal(tree, document.body);
   }
   return tree;
