@@ -1747,7 +1747,10 @@ def _default_format_metadata(meta: Dict[str, Any]) -> str:
     if meta.get("device_id"):
         parts.append(f"device_id={meta['device_id']}")
     for k, v in meta.items():
-        if k in ("timestamp", "device_id", "isMeta", "flops_attachments") or v is None:
+        # 跟 message_normalize.format_message_metadata / admin_system.api.
+        # _format_message_metadata_for_llm_export 保持同步——新增排除字段时三处都要改，
+        # 否则这里的估算会比真实发给模型的内容偏大（历史上 flops_refs 就漏过一次）。
+        if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
             continue
         parts.append(f"{k}={v}")
     return "; ".join(parts) if parts else ""
