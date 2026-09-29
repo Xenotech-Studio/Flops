@@ -37,7 +37,6 @@ import json
 import logging
 import os
 import sqlite3
-import time  # TEMP-PROBE（有界解密验收）测完即删
 from typing import Any, Callable, Dict, List, Optional, cast
 
 from infra import redis_clients
@@ -420,7 +419,6 @@ def get_conv_messages(
     start: Optional[int] = None,
     end: Optional[int] = None,
     tail_limit: Optional[int] = None,
-    _probe: Optional[dict[str, float]] = None,
 ) -> list[dict[str, Any]]:
     """Ordered message list for a conversation.
 
@@ -441,54 +439,36 @@ def get_conv_messages(
     parent 回溯重建整条路径再跟线性序比对，喂它一段裁过的子集不成立（不是"结论
     不准"，是这个算法的输入前提就不满足，做了也没有诊断意义）——分页读跳过，
     全量读（chat 路径）不受影响。
-
-    ``_probe``：TEMP-PROBE（有界解密验收，测完即删）—— 传入一个 dict，把 SQL /
-    影子校验 / row→dict 三段秒数写进去。
     """
     if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return []
     _bounded = tail_limit is not None or start is not None or end is not None
-    _t0 = time.monotonic()
+    _reverse = False
     if tail_limit is not None:
-        rows = list(reversed(get_conn().execute(
-            """
-            SELECT * FROM messages
-            WHERE conversation_id = ?
-            ORDER BY msg_index DESC
-            LIMIT ?
-            """,
-            (conv_id, tail_limit),
-        ).fetchall()))
+        _sql = (
+            "SELECT * FROM messages WHERE conversation_id = ? "
+            "ORDER BY msg_index DESC LIMIT ?"
+        )
+        _params: list[Any] = [conv_id, tail_limit]
+        _reverse = True
     elif start is not None or end is not None:
         _s = start if start is not None else 0
         _clauses = ["conversation_id = ?", "msg_index >= ?"]
-        _params: list[Any] = [conv_id, _s]
+        _params = [conv_id, _s]
         if end is not None:
             _clauses.append("msg_index < ?")
             _params.append(end)
-        rows = get_conn().execute(
-            f"SELECT * FROM messages WHERE {' AND '.join(_clauses)} ORDER BY msg_index ASC",
-            _params,
-        ).fetchall()
+        _sql = f"SELECT * FROM messages WHERE {' AND '.join(_clauses)} ORDER BY msg_index ASC"
     else:
-        rows = get_conn().execute(
-            """
-            SELECT * FROM messages
-            WHERE conversation_id = ?
-            ORDER BY msg_index ASC
-            """,
-            (conv_id,),
-        ).fetchall()
-    _t1 = time.monotonic()
+        _sql = "SELECT * FROM messages WHERE conversation_id = ? ORDER BY msg_index ASC"
+        _params = [conv_id]
+
+    rows = get_conn().execute(_sql, _params).fetchall()
+    if _reverse:
+        rows = list(reversed(rows))
     if rows and not _bounded and _tree_shadow_enabled():
         _tree_shadow_validate(conv_id, rows, [r["msg_id"] for r in rows])
-    _t2 = time.monotonic()
-    out = [message_data._row_to_dict(r) for r in rows]  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
-    if _probe is not None:
-        _probe["sql"] = _t1 - _t0
-        _probe["shadow"] = _t2 - _t1
-        _probe["row2dict"] = time.monotonic() - _t2
-    return out
+    return [message_data._row_to_dict(r) for r in rows]  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 
 
 def count_user_turns_before(conv_id: str, msg_index_end: int) -> int:
@@ -755,7 +735,6 @@ def load_merged_conversation(
     if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return None
 
-    _pt_start = time.monotonic()                               # TEMP-PROBE 测完即删
     conv = get_conversation(conv_id)
     if conv is None:
         return None
@@ -772,16 +751,12 @@ def load_merged_conversation(
             logger.warning("get_active_kconv() failed: %s", e)
             kconv = None
 
-    _paged = msg_start is not None or msg_end is not None or msg_tail_limit is not None  # TEMP-PROBE 标注沿用，非临时逻辑
-    _p: dict[str, float] = {}                                  # TEMP-PROBE 测完即删
-    _pt0 = time.monotonic()                                    # TEMP-PROBE
+    _paged = msg_start is not None or msg_end is not None or msg_tail_limit is not None
     raw_messages = get_conv_messages(
-        conv_id, start=msg_start, end=msg_end, tail_limit=msg_tail_limit, _probe=_p
+        conv_id, start=msg_start, end=msg_end, tail_limit=msg_tail_limit
     )
-    _pt1 = time.monotonic()                                    # TEMP-PROBE
     # summaries 挪到解密循环之前：有界解密要用活跃摘要的 covers_exclusive_end 算窗口起点。
     summaries = list_conv_compactions(conv_id)
-    _pt2 = time.monotonic()                                    # TEMP-PROBE
 
     # 有界解密：只有真在解密（kconv 在手）时才收窄范围。kconv=None 的老路径（GET 未带钥，
     # 客户端本地解）保持逐条过 _apply_encryption_view 不变——那条路径本来就便宜（~30ms 量级，
@@ -792,46 +767,14 @@ def load_merged_conversation(
     tail_start = 0
     if not _paged and encrypted and kconv is not None:
         tail_start = _decrypt_tail_start(conv, summaries, raw_messages)
-    # TEMP-PROBE（有界解密验收 A/B，测完即删）：touch /tmp/bdecrypt_off 即退回全量解密，
-    # 不必重启就能在同一条对话、同一份缓存状态下做 before/after 对照。
-    _bd_off = False
-    try:
-        import os.path as _op
-        if _op.exists("/tmp/bdecrypt_off"):
-            _bd_off = True
-            tail_start = 0
-    except Exception:
-        pass
 
     messages: list[dict[str, Any]] = []
-    _dec_acc = 0.0                                             # TEMP-PROBE 解密净耗时累计
-    _dec_n = 0                                                 # TEMP-PROBE 实际过解密视图的条数
     for i, m in enumerate(raw_messages):
         if kconv is not None and i < tail_start:
             pass  # 窗口外：保留密文形态，不解密（形状与 kconv=None 时完全一致）
         else:
-            _d0 = time.monotonic()                             # TEMP-PROBE
             m = _apply_encryption_view(m, encrypted=encrypted, kconv=kconv)
-            _dec_acc += time.monotonic() - _d0                 # TEMP-PROBE
-            _dec_n += 1                                        # TEMP-PROBE
         messages.append(_strip_for_api(m))
-    _pt3 = time.monotonic()                                    # TEMP-PROBE
-    try:                                                       # TEMP-PROBE 整块测完即删
-        from infra.bdprobe_temp import bdprobe as _bdp
-        _n = len(raw_messages)
-        _bdp.info(
-            "[LOADMERGE]%s%s cid=%s n=%d enc=%d kconv=%d tail_start=%d decrypted=%d(%.1f%%) | "
-            "conv=%.3f sql=%.3f shadow=%.3f row2dict=%.3f comp=%.3f loop=%.3f(decrypt=%.3f strip=%.3f) | TOTAL=%.3f",
-            "[BD-OFF]" if _bd_off else "",
-            f"[PAGED s={msg_start} e={msg_end} k={msg_tail_limit}]" if _paged else "",
-            conv_id, _n, 1 if encrypted else 0, 1 if kconv is not None else 0,
-            tail_start, _dec_n, (100.0 * _dec_n / _n) if _n else 0.0,
-            _pt0 - _pt_start, _p.get("sql", -1.0), _p.get("shadow", -1.0), _p.get("row2dict", -1.0),
-            _pt2 - _pt1, _pt3 - _pt2, _dec_acc, (_pt3 - _pt2) - _dec_acc,
-            _pt3 - _pt_start,
-        )
-    except Exception:
-        pass
 
     out = _flatten_conv_meta(conv)
     out["messages"] = messages

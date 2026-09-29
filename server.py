@@ -410,10 +410,6 @@ except Exception:
     pass
 
 
-# TEMP-PROBE（有界解密验收，测完即删）：静默期分段落 logs/bdecrypt_probe.log。
-from infra.bdprobe_temp import bdprobe as _bdprobe
-
-
 # bg_trigger 专用文件日志：单一来源在 common.bg_trigger_log（原先此处与 tools/__init__.py 各存一份逐字副本）。
 from infra.bg_trigger_log import bg_trigger_log as _bg_trigger_log
 
@@ -15126,7 +15122,6 @@ async def chat_stream(
             log_prefix=f"[{request_id}] ",
         )
 
-        _bdprobe.info("[SILENCE] rid=%s cid=%s stage=keys_unwrapped t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
         if not _req.intent.starts_execution:
             # 接流分支：不改历史、不起 run —— 找到正在跑的 run 挂上订阅流即返回。
             run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
@@ -15159,7 +15154,6 @@ async def chat_stream(
             keys={"k_conv": _kconv_bytes} if _kconv_bytes is not None else None,
             create_if_missing=False,
         )
-        _bdprobe.info("[SILENCE] rid=%s cid=%s stage=load_session t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
         session = cast(FlopsSession, session)  # runtime.session_class=FlopsSession（构建期装配）
@@ -15286,9 +15280,7 @@ async def chat_stream(
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
-            _bdprobe.info("[SILENCE] rid=%s cid=%s stage=append_user_begin t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
-            _bdprobe.info("[SILENCE] rid=%s cid=%s stage=append_user_done t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
 
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
@@ -15319,7 +15311,6 @@ async def chat_stream(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
-        _bdprobe.info("[SILENCE] rid=%s cid=%s stage=runtime_start t=%.3f", request_id, conversation_id, time.time() - request_start_time)  # TEMP-PROBE 测完即删
 
         # active_chat_v2_run_id 由框架在 runtime.start() 内单一 owner 写入
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。
