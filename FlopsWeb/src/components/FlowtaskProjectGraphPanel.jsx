@@ -18,6 +18,7 @@ import {
     FlowChart,
     TaskInspectorSidebar,
     TaskInspectorBottomPanel,
+    TaskAgendaPanel,
     useTaskGraph,
     useTaskViewMode,
     getCoreDeps,
@@ -205,17 +206,27 @@ export default function FlowtaskProjectGraphPanel({
         [setTasks, setSelectedTask],
     );
 
+    // 日程占位里勾选完成：只写回 tasks（diff-sync），不切到详情
+    const handleAgendaTaskChange = useCallback(
+        (next) => {
+            if (!next || next.id == null) return;
+            setTasks((prev) => prev.map((t) => (String(t.id) === String(next.id) ? next : t)));
+        },
+        [setTasks],
+    );
+
     const reloadProjectTasks = useCallback(() => {
         loadTasks?.({ background: true });
     }, [loadTasks]);
 
     // 底部卡片布局：coplanner 恒传 layout='bottom' + bottomPanelSlot（其 aside 之后的槽位）。
-    // 任务详情（TaskInspectorBottomPanel）包进 CoplannerTaskDetailCard portal 到槽位，成为流程图卡片
-    // 下方的独立第二张卡；画布不再让出右侧栏宽度。「任务规划」Tab 走默认右侧栏。
+    // CoplannerTaskDetailCard portal 到槽位，成为流程图卡片下方的独立第二张卡，sidebar 模式下常驻：
+    // 选中任务 → 任务详情（TaskInspectorBottomPanel，右上角「返回日历」）；未选中 → 日程占位
+    // （TaskAgendaPanel：左月历 + 右当日任务）。画布不再让出右侧栏宽度。「任务规划」Tab 走默认右侧栏。
     const isBottomLayout = layout === 'bottom';
-    // 详情面板（右侧栏 / 底部）当前是否已渲染——与下方渲染条件（selectedTask && taskViewMode==='sidebar'）同口径。
-    // 用于聚焦补偿：已开则本次跳转不会再收缩画布，补偿归零，避免二次跳过头。
-    const focusPanelOpen = selectedTask != null && taskViewMode === 'sidebar';
+    // 详情面板（右侧栏 / 底部卡片）当前是否已渲染——与下方渲染条件同口径。底部卡片 sidebar 模式下常驻，
+    // 不依赖 selectedTask。用于聚焦补偿：已开则本次跳转不会再收缩画布，补偿归零，避免二次跳过头。
+    const focusPanelOpen = taskViewMode === 'sidebar' && (isBottomLayout || selectedTask != null);
 
     if (!projectId) {
         return (
@@ -284,37 +295,46 @@ export default function FlowtaskProjectGraphPanel({
                     />
                 </ReactFlowProvider>
             </div>
-            {selectedTask && taskViewMode === 'sidebar' ? (
-                isBottomLayout ? (
-                    bottomPanelSlot ? createPortal(
-                        <CoplannerTaskDetailCard>
-                            <TaskInspectorBottomPanel
-                                task={selectedTask}
-                                onTaskChange={handleInspectorTaskChange}
-                                onClose={() => setSelectedTask(null)}
-                                userOptions={userOptions}
-                                requestUserInfo={requestUserInfo}
-                                projects={projects}
-                                reloadProjectTasks={reloadProjectTasks}
-                                uiSize={uiSize}
-                            />
-                        </CoplannerTaskDetailCard>,
-                        bottomPanelSlot,
-                    ) : null
-                ) : (
-                    <TaskInspectorSidebar
-                        task={selectedTask}
-                        onTaskChange={handleInspectorTaskChange}
-                        onClose={() => setSelectedTask(null)}
-                        onWidthChange={setSidebarWidth}
-                        userOptions={userOptions}
-                        requestUserInfo={requestUserInfo}
+            {isBottomLayout && taskViewMode === 'sidebar' && bottomPanelSlot ? createPortal(
+                <CoplannerTaskDetailCard>
+                    {selectedTask ? (
+                        <TaskInspectorBottomPanel
+                            task={selectedTask}
+                            onTaskChange={handleInspectorTaskChange}
+                            onClose={() => setSelectedTask(null)}
+                            bottomBackLabel="返回日历"
+                            userOptions={userOptions}
+                            requestUserInfo={requestUserInfo}
+                            projects={projects}
+                            reloadProjectTasks={reloadProjectTasks}
+                            uiSize={uiSize}
+                        />
+                    ) : null}
+                    {/* 看详情时只隐藏不卸载：「返回日历」回到原先选中的日期 / 折叠状态 */}
+                    <TaskAgendaPanel
+                        hidden={selectedTask != null}
+                        tasks={tasks}
+                        onTaskSelect={setSelectedTask}
+                        onTaskChange={handleAgendaTaskChange}
                         projects={projects}
-                        reloadProjectTasks={reloadProjectTasks}
                         uiSize={uiSize}
-                        sidebarId={sidebarId}
                     />
-                )
+                </CoplannerTaskDetailCard>,
+                bottomPanelSlot,
+            ) : null}
+            {!isBottomLayout && selectedTask && taskViewMode === 'sidebar' ? (
+                <TaskInspectorSidebar
+                    task={selectedTask}
+                    onTaskChange={handleInspectorTaskChange}
+                    onClose={() => setSelectedTask(null)}
+                    onWidthChange={setSidebarWidth}
+                    userOptions={userOptions}
+                    requestUserInfo={requestUserInfo}
+                    projects={projects}
+                    reloadProjectTasks={reloadProjectTasks}
+                    uiSize={uiSize}
+                    sidebarId={sidebarId}
+                />
             ) : null}
         </div>
     );
