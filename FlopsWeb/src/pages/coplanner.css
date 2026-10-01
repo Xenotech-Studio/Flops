@@ -41,15 +41,90 @@
   --cowriter-doc-tab-min-width: 112px;
 }
 
-/* ProjectGraphPanel 承载壳：填满 coplanner 正文区（floating bar 为 absolute 叠层，不占流）。
-   CoplannerPane 用 ResizeObserver 量它的长宽比切 sidebar/bottom 布局——尺寸只随外层分栏变，
-   不随底部详情面板增删，无反馈回路。 */
+/* FlowtaskProjectGraphPanel 承载壳：填满 coplanner 正文区（floating bar 为 absolute 叠层，不占流）。 */
 .coplanner-graph-host {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* ── Coplanner 任务详情底部卡片（对标 .cocoder-term-panel）──
+   CoplannerPane 在流程图卡片（aside）后放 display:contents 槽位，FlowtaskProjectGraphPanel 把
+   CoplannerTaskDetailCard portal 进来 → 卡片是 pane-shell flex 列的平级子节点。
+   有卡片时流程图卡片下行圆角收小，两卡间留 gap 接缝；无卡片时流程图卡片独占满圆角。 */
+.cowriter-doc-pane-shell {
+  --coplanner-detail-card-radius: 16px;
+  --coplanner-detail-card-gap: 10px; /* 与 utils/coplannerDetailCardHeight.js DETAIL_CARD_GAP 一致 */
+}
+.coplanner-detail-slot {
+  display: contents;
+}
+.cowriter-doc-pane-shell:has(> .coplanner-detail-slot > .coplanner-detail-card)
+  > .cowriter-doc-pane.left-pane-placeholder--coplanner {
+  border-bottom-left-radius: var(--coplanner-detail-card-radius);
+  border-bottom-right-radius: var(--coplanner-detail-card-radius);
+}
+.coplanner-detail-card {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 120px; /* 窗口极矮时也不塌成 0（min 胜过内联 height） */
+  margin-top: var(--coplanner-detail-card-gap);
+  background: var(--color-bg, #ffffff);
+  border-radius: var(--coplanner-detail-card-radius);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border, #e5e5e5) 50%, transparent),
+    0 2px 10px color-mix(in srgb, var(--color-text, #111111) 5%, transparent),
+    0 10px 32px color-mix(in srgb, var(--color-text, #111111) 4%, transparent);
+}
+html[data-theme="dark"] .coplanner-detail-card {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-border, #3a3a44) 40%, transparent),
+    0 4px 20px rgba(0, 0, 0, 0.42),
+    0 0 1px rgba(0, 0, 0, 0.6);
+}
+/* 分隔条：热区跨接缝上下各半（top = -gap、height = 2×gap），横线贴详情卡片上沿 */
+.coplanner-detail-card-resizer {
+  position: absolute;
+  top: calc(-1 * var(--coplanner-detail-card-gap) - 1px);
+  left: 0;
+  right: 0;
+  height: calc(2 * var(--coplanner-detail-card-gap));
+  cursor: row-resize;
+  z-index: 5;
+  touch-action: none;
+}
+.coplanner-detail-card-resizer::before {
+  content: "";
+  position: absolute;
+  top: calc(var(--coplanner-detail-card-gap) - 0.5px);
+  left: 10px; /* 避开卡片圆角弧，只覆盖直线段 */
+  right: 10px;
+  height: 1.5px;
+  background: var(--color-border, #e5e5e5);
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+.coplanner-detail-card-resizer:hover::before,
+.coplanner-detail-card--resizing .coplanner-detail-card-resizer::before {
+  opacity: 1;
+}
+/* 圆角裁剪放内层：不能放 .coplanner-detail-card（会裁掉上探到接缝里的 resizer） */
+.coplanner-detail-card__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--coplanner-detail-card-radius);
+  overflow: hidden;
+  background: var(--color-bg, #ffffff);
+}
+.coplanner-detail-card--resizing .coplanner-detail-card__body {
+  pointer-events: none;
 }
 
 .sidebar-mode-switcher {

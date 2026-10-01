@@ -3,13 +3,14 @@
  *
  * 两处复用同一组件：
  *   - 「任务规划」Tab（FlowtaskProjectDetailPage）：仅传 projectId，走大画布默认布局。
- *   - Coplanner 左栏（CoplannerPane）：传 uiSize='small' + layout + focusTaskRequest + onFocusResult +
- *     nodeContextMenuExtras 等，走窄画布 + 长宽比自适应（sidebar/bottom）+ 聚焦跳转 + 节点右键引用。
+ *   - Coplanner 左栏（CoplannerPane）：传 uiSize='small' + layout='bottom' + bottomPanelSlot + focusTaskRequest +
+ *     onFocusResult + nodeContextMenuExtras 等，走窄画布 + 底部详情卡片 + 聚焦跳转 + 节点右键引用。
  *
  * 数据流由 useTaskGraph 接管：projectId 变化 → 拉任务 + 起 WS；FlowChart 写 tasks → diff-sync。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 
@@ -27,6 +28,8 @@ import {
     getDeviceInstanceId,
 } from '../flowtask-core';
 import { authStorage, requestUserInfo } from '../userSystem';
+import CoplannerTaskDetailCard from './CoplannerTaskDetailCard.jsx';
+import { DETAIL_CARD_GAP, readDetailCardHeight } from '../utils/coplannerDetailCardHeight.js';
 
 const NOOP = () => {};
 
@@ -45,8 +48,9 @@ export default function FlowtaskProjectGraphPanel({
     unorganizedLeftOffset = 0,
     sidebarId = 'project-task-inspector',
     uiSize,
-    sidebarDefaultWidth,
     layout = 'sidebar',
+    /** layout='bottom' 时详情卡片的 portal 目标（CoplannerPane 的槽位节点）；未就绪（null）时暂不渲染详情 */
+    bottomPanelSlot = null,
     focusTaskRequest = null,
     onFocusResult = null,
     nodeContextMenuExtras = [],
@@ -205,8 +209,9 @@ export default function FlowtaskProjectGraphPanel({
         loadTasks?.({ background: true });
     }, [loadTasks]);
 
-    // 底部面板布局：coplanner 区域长宽比不足时由宿主传 layout='bottom'。
-    // 此时任务详情改挂画布下方（TaskInspectorBottomPanel），画布不再让出右侧栏宽度。
+    // 底部卡片布局：coplanner 恒传 layout='bottom' + bottomPanelSlot（其 aside 之后的槽位）。
+    // 任务详情（TaskInspectorBottomPanel）包进 CoplannerTaskDetailCard portal 到槽位，成为流程图卡片
+    // 下方的独立第二张卡；画布不再让出右侧栏宽度。「任务规划」Tab 走默认右侧栏。
     const isBottomLayout = layout === 'bottom';
     // 详情面板（右侧栏 / 底部）当前是否已渲染——与下方渲染条件（selectedTask && taskViewMode==='sidebar'）同口径。
     // 用于聚焦补偿：已开则本次跳转不会再收缩画布，补偿归零，避免二次跳过头。
@@ -226,7 +231,7 @@ export default function FlowtaskProjectGraphPanel({
             style={{
                 position: 'relative',
                 display: 'flex',
-                flexDirection: isBottomLayout ? 'column' : 'row',
+                flexDirection: 'row',
                 width: '100%',
                 height: '100%',
                 minHeight: 0,
@@ -273,23 +278,29 @@ export default function FlowtaskProjectGraphPanel({
                         focusZoom={uiSize === 'small' ? 1.2 : 2}
                         // 聚焦补偿：只在「本次跳转会新开面板、画布随后收缩」时给真实尺寸；面板已开（focusPanelOpen）
                         // 时画布已是收缩态、本次不再变化 → 传 0，否则会二次补偿把节点推过头（二次跳 bug）。
-                        focusSideBarWidth={(!focusPanelOpen && !isBottomLayout) ? (sidebarWidth || sidebarDefaultWidth || 0) : 0}
-                        focusBottomPanelHeight={(!focusPanelOpen && isBottomLayout) ? 220 : 0}
+                        // 右侧栏 = 面板将开启的宽度（用当前/上次宽度）；底部卡片 = 持久化高度 + 两卡接缝。
+                        focusSideBarWidth={(!focusPanelOpen && !isBottomLayout) ? sidebarWidth : 0}
+                        focusBottomPanelHeight={(!focusPanelOpen && isBottomLayout) ? readDetailCardHeight() + DETAIL_CARD_GAP : 0}
                     />
                 </ReactFlowProvider>
             </div>
             {selectedTask && taskViewMode === 'sidebar' ? (
                 isBottomLayout ? (
-                    <TaskInspectorBottomPanel
-                        task={selectedTask}
-                        onTaskChange={handleInspectorTaskChange}
-                        onClose={() => setSelectedTask(null)}
-                        userOptions={userOptions}
-                        requestUserInfo={requestUserInfo}
-                        projects={projects}
-                        reloadProjectTasks={reloadProjectTasks}
-                        uiSize={uiSize}
-                    />
+                    bottomPanelSlot ? createPortal(
+                        <CoplannerTaskDetailCard>
+                            <TaskInspectorBottomPanel
+                                task={selectedTask}
+                                onTaskChange={handleInspectorTaskChange}
+                                onClose={() => setSelectedTask(null)}
+                                userOptions={userOptions}
+                                requestUserInfo={requestUserInfo}
+                                projects={projects}
+                                reloadProjectTasks={reloadProjectTasks}
+                                uiSize={uiSize}
+                            />
+                        </CoplannerTaskDetailCard>,
+                        bottomPanelSlot,
+                    ) : null
                 ) : (
                     <TaskInspectorSidebar
                         task={selectedTask}
@@ -302,7 +313,6 @@ export default function FlowtaskProjectGraphPanel({
                         reloadProjectTasks={reloadProjectTasks}
                         uiSize={uiSize}
                         sidebarId={sidebarId}
-                        defaultWidth={sidebarDefaultWidth}
                     />
                 )
             ) : null}
