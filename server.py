@@ -13253,6 +13253,32 @@ async def get_conversations(
         if len(requested_ids) > 500:
             raise HTTPException(status_code=400, detail="At most 500 conversation ids are allowed")
 
+    return await _load_conversation_list(
+        user_id, requested_ids, flowtask_project_id, flowtask_folder_id, limit, query, mode, offset
+    )
+
+
+@app.post("/api/conversations/by_ids")
+async def post_conversations_by_ids(
+    ids: List[str] = Body(..., embed=True),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Fetch bounded card batches without putting UUIDs in the request URL."""
+    if len(ids) > 500:
+        raise HTTPException(status_code=400, detail="At most 500 conversation ids are allowed")
+    return await _load_conversation_list(user_id, [cid.strip() for cid in ids if cid.strip()])
+
+
+async def _load_conversation_list(
+    user_id: str,
+    requested_ids: Optional[List[str]] = None,
+    flowtask_project_id: Optional[str] = None,
+    flowtask_folder_id: Optional[str] = None,
+    limit: Optional[int] = None,
+    query: str = "",
+    mode: str = "simple",
+    offset: int = 0,
+):
     # simple 只匹配明文标题；加密标题仍由客户端解密，不匹配占位符。
     # 保留 mode 参数，后续搜索模式可独立演进，不改变现有列表契约。
     if mode != "simple":
@@ -13453,7 +13479,7 @@ async def get_conversations(
         try:
             _root_pairs = _inbox_snapshot_conv_pairs(
                 user_id,
-                only_conv_ids=_page_ids if limit is not None else None,
+                only_conv_ids=_page_ids if limit is not None or requested_ids is not None else None,
                 # 下面的覆盖循环只读这两个字段，声明出来让 99% 的 blob 免于 json.loads
                 only_fields=_INBOX_FLAG_FIELDS,
             )

@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, cast
 from unittest.mock import Mock
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.testclient import TestClient
 
 
@@ -40,7 +40,7 @@ def search_api():
               redis_client_user=None, _json_dumps_bytes=lambda value: json.dumps(value).encode(),
               logger=logging.getLogger(__name__))
     tree = ast.parse((Path(__file__).resolve().parents[2] / "server.py").read_text())
-    fns = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name in {"get_conversations", "get_conversation_index"}]
+    fns = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name in {"get_conversations", "get_conversation_index", "post_conversations_by_ids", "_load_conversation_list"}]
     exec(compile(ast.Module(body=fns, type_ignores=[]), "server.py", "exec"), ns)
     with TestClient(app) as client:
         yield client, store
@@ -149,3 +149,25 @@ def test_sqlite_index_and_owned_batch_share_exact_projection():
     assert len(cards) == 1 and cards[0]['meta']['cowriter_layout'] == {'x': 1}
     assert ns['list_conversation_cards_by_ids']('u', []) == []
     conn.close()
+
+
+def test_post_ids_matches_get_and_skips_invalid_or_foreign(search_api):
+    client, store = search_api
+    store.list_user_conversation_cards.return_value.append(
+        {"id": "foreign", "user_id": "other", "title": "Private"}
+    )
+    ids = ["a", "b", "deleted", "invalid UUID", "foreign", "d"]
+    response = client.post('/api/conversations/by_ids', json={"ids": ids})
+    assert response.status_code == 200
+    assert response.json() == client.get('/api/conversations', params={"ids": ','.join(ids)}).json()
+    assert {row['id'] for row in response.json()} == {"a", "b", "d"}
+    store.list_user_conversation_cards.assert_not_called()
+    assert client.post('/api/conversations/by_ids', json={"ids": []}).json() == []
+
+
+def test_post_ids_limit(search_api):
+    client, store = search_api
+    assert client.post('/api/conversations/by_ids', json={"ids": ['a'] * 500}).status_code == 200
+    store.list_conversation_cards_by_ids.reset_mock()
+    assert client.post('/api/conversations/by_ids', json={"ids": ['a'] * 501}).status_code == 400
+    store.list_conversation_cards_by_ids.assert_not_called()
