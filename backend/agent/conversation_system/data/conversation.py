@@ -45,6 +45,7 @@ _SCHEMA: tuple[str, ...] = (
         id                         TEXT PRIMARY KEY,
         user_id                    TEXT NOT NULL,
         title                      TEXT,
+        title_rev                  INTEGER NOT NULL DEFAULT 0,
         title_ciphertext           TEXT,
         encrypted                  INTEGER NOT NULL DEFAULT 0,
         k_conv_blob                TEXT,
@@ -87,9 +88,8 @@ def init_schema() -> None:
         conn = get_conn()
         for stmt in _SCHEMA:
             conn.execute(stmt)
-        # Extension point for forward-compat column additions on existing
-        # DB files. Empty until the schema grows.
-        _ensure_columns(conn, TABLE_NAME, {})
+        # Existing databases gain a revision without changing activity timestamps.
+        _ensure_columns(conn, TABLE_NAME, {"title_rev": "INTEGER NOT NULL DEFAULT 0"})
         _schema_ready = True
 
 
@@ -176,6 +176,14 @@ def save_conversation(conv: dict[str, Any]) -> None:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 user_id = excluded.user_id,
+                -- All title writers (manual, agent, encryption upgrade) converge here.
+                -- Compare atomically; never trust a revision from Redis or a stale caller.
+                title_rev = conversations.title_rev + CASE WHEN
+                    conversations.title IS NOT excluded.title
+                    OR conversations.title_ciphertext IS NOT excluded.title_ciphertext
+                    OR conversations.encrypted IS NOT excluded.encrypted
+                    OR conversations.k_conv_blob IS NOT excluded.k_conv_blob
+                    THEN 1 ELSE 0 END,
                 title = excluded.title,
                 title_ciphertext = excluded.title_ciphertext,
                 encrypted = excluded.encrypted,
@@ -309,14 +317,14 @@ def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
     return _list_conversation_cards(user_id)
 
 
-def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float]]:
-    """Minimal freshness index, without metadata or encryption material."""
+def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float, int]]:
+    """Return (id, updated_at, title_rev), without metadata or encryption material."""
     _require_nonempty_str(user_id, "user_id")
     rows = get_conn().execute(
-        "SELECT id, updated_at FROM conversations WHERE user_id = ?",
+        "SELECT id, updated_at, title_rev FROM conversations WHERE user_id = ?",
         (user_id,),
     ).fetchall()
-    return [(str(row[0]), float(row[1])) for row in rows]
+    return [(str(row[0]), float(row[1]), int(row[2])) for row in rows]
 
 
 def list_conversation_cards_by_ids(user_id: str, ids: list[str]) -> list[dict[str, Any]]:

@@ -25,7 +25,7 @@ def search_api():
     ]
     store = SimpleNamespace(
         list_user_conversation_cards=Mock(return_value=rows),
-        list_conversation_id_updated_pairs=Mock(return_value=[("a", 123.0), ("d", 456.0)]),
+        list_conversation_id_updated_pairs=Mock(return_value=[("a", 123.0, 2), ("d", 456.0, 0)]),
         list_conversation_cards_by_ids=Mock(side_effect=lambda uid, ids: [r for r in rows if r["user_id"] == uid and r["id"] in ids]),
         list_user_conversations_slice=Mock(return_value=rows[:2]),
         count_user_conversations=Mock(return_value=len(rows)),
@@ -89,7 +89,7 @@ def test_freshness_index_is_minimal(search_api):
     client, store = search_api
     response = client.get('/api/conversations/index')
     assert response.status_code == 200
-    assert response.json() == [{"id": "a", "updated_at": 123.0}, {"id": "d", "updated_at": 456.0}]
+    assert response.json() == [{"id": "a", "updated_at": 123.0, "title_rev": 2}, {"id": "d", "updated_at": 456.0, "title_rev": 0}]
     store.list_conversation_id_updated_pairs.assert_called_once_with("u")
     store.list_user_conversation_cards.assert_not_called()
 
@@ -124,11 +124,11 @@ def test_sqlite_index_and_owned_batch_share_exact_projection():
         id TEXT, user_id TEXT, title TEXT, title_ciphertext TEXT, encrypted INTEGER,
         k_conv_blob TEXT, model TEXT, message_count INTEGER, active_context_summary_id TEXT,
         forked_from_conv_id TEXT, forked_from_msg_id TEXT, lineage_root_id TEXT,
-        created_at REAL, updated_at REAL, meta_json TEXT)''')
+        created_at REAL, updated_at REAL, meta_json TEXT, title_rev INTEGER NOT NULL DEFAULT 0)''')
     for cid, uid in [('owned', 'u'), ('foreign', 'other')]:
-        conn.execute('INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        conn.execute('INSERT INTO conversations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                      (cid, uid, 'title', 'cipher', 1, 'key', 'm', 2, None, None, None, None,
-                      1.0, 2.0, json.dumps({'cowriter_layout': {'x': 1}, 'preview': 'p'})))
+                      1.0, 2.0, json.dumps({'cowriter_layout': {'x': 1}, 'preview': 'p'}), 0))
     path = Path(__file__).resolve().parents[1] / 'agent/conversation_system/data/conversation.py'
     tree = ast.parse(path.read_text())
     names = {'list_user_conversation_cards', 'list_conversation_cards_by_ids',
@@ -142,8 +142,8 @@ def test_sqlite_index_and_owned_batch_share_exact_projection():
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
     statements = []
     conn.set_trace_callback(statements.append)
-    assert ns['list_conversation_id_updated_pairs']('u') == [('owned', 2.0)]
-    assert statements == ["SELECT id, updated_at FROM conversations WHERE user_id = 'u'"]
+    assert ns['list_conversation_id_updated_pairs']('u') == [('owned', 2.0, 0)]
+    assert statements == ["SELECT id, updated_at, title_rev FROM conversations WHERE user_id = 'u'"]
     cards = ns['list_conversation_cards_by_ids']('u', ['owned', 'foreign', 'deleted'])
     assert cards == ns['list_user_conversation_cards']('u')
     assert len(cards) == 1 and cards[0]['meta']['cowriter_layout'] == {'x': 1}

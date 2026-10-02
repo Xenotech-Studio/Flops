@@ -13184,7 +13184,8 @@ def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, An
 async def get_conversation_index(user_id: str = Depends(get_current_user_id)):
     """Pure freshness index: never include card, ciphertext or key fields."""
     pairs = await asyncio.to_thread(hybrid_store.list_conversation_id_updated_pairs, user_id)
-    return [{"id": cid, "updated_at": updated_at} for cid, updated_at in pairs]
+    return [{"id": cid, "updated_at": updated_at, "title_rev": title_rev}
+            for cid, updated_at, title_rev in pairs]
 
 
 @app.get("/api/conversations")

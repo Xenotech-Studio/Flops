@@ -236,7 +236,7 @@ def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
     return conversation_data.list_user_conversation_cards(user_id)
 
 
-def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float]]:
+def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float, int]]:
     """SQLite freshness index without encrypted card payloads."""
     return conversation_data.list_conversation_id_updated_pairs(user_id)
 
