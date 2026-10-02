@@ -94,14 +94,14 @@ def test_freshness_index_is_minimal(search_api):
     store.list_user_conversation_cards.assert_not_called()
 
 
-def test_ids_share_page_projection_and_skip_missing(search_api):
+def test_post_ids_share_page_projection_and_skip_missing(search_api):
     client, store = search_api
     page = client.get('/api/conversations', params={"limit": 2}).json()['conversations']
-    response = client.get('/api/conversations', params={"ids": "a,b,deleted,foreign"})
+    response = client.post('/api/conversations/by_ids', json={"ids": ["a", "b", "deleted", "foreign"]})
     assert response.status_code == 200
     assert response.json() == page
     store.list_conversation_cards_by_ids.assert_called_once_with("u", ["a", "b", "deleted", "foreign"])
-    assert client.get('/api/conversations', params={"ids": ""}).json() == []
+    assert client.post('/api/conversations/by_ids', json={"ids": []}).json() == []
 
 
 @pytest.mark.parametrize("other,value", [("limit", "1"), ("query", ""), ("offset", "0"), ("mode", "simple")])
@@ -111,10 +111,16 @@ def test_ids_reject_even_default_conflicting_params(search_api, other, value):
     store.list_conversation_cards_by_ids.assert_not_called()
 
 
-def test_ids_batch_limit(search_api):
-    client, _ = search_api
-    assert client.get('/api/conversations', params={"ids": ','.join(['a'] * 500)}).status_code == 200
-    assert client.get('/api/conversations', params={"ids": ','.join(['a'] * 501)}).status_code == 400
+@pytest.mark.parametrize("ids", ["", "a", "a,b", ','.join(['a'] * 501)])
+def test_get_rejects_removed_ids_parameter(search_api, ids):
+    client, store = search_api
+    response = client.get('/api/conversations', params={"ids": ids})
+    assert response.status_code == 400
+    assert "POST /api/conversations/by_ids" in response.json()['detail']
+    store.list_conversation_cards_by_ids.assert_not_called()
+    store.list_user_conversation_cards.assert_not_called()
+    parameters = client.get('/openapi.json').json()['paths']['/api/conversations']['get']['parameters']
+    assert 'ids' not in {parameter['name'] for parameter in parameters}
 
 
 def test_sqlite_index_and_owned_batch_share_exact_projection():
@@ -151,7 +157,7 @@ def test_sqlite_index_and_owned_batch_share_exact_projection():
     conn.close()
 
 
-def test_post_ids_matches_get_and_skips_invalid_or_foreign(search_api):
+def test_post_ids_matches_list_projection_and_skips_invalid_or_foreign(search_api):
     client, store = search_api
     store.list_user_conversation_cards.return_value.append(
         {"id": "foreign", "user_id": "other", "title": "Private"}
@@ -159,9 +165,10 @@ def test_post_ids_matches_get_and_skips_invalid_or_foreign(search_api):
     ids = ["a", "b", "deleted", "invalid UUID", "foreign", "d"]
     response = client.post('/api/conversations/by_ids', json={"ids": ids})
     assert response.status_code == 200
-    assert response.json() == client.get('/api/conversations', params={"ids": ','.join(ids)}).json()
     assert {row['id'] for row in response.json()} == {"a", "b", "d"}
     store.list_user_conversation_cards.assert_not_called()
+    assert response.json() == [row for row in client.get('/api/conversations').json()
+                               if row['id'] in {"a", "b", "d"}]
     assert client.post('/api/conversations/by_ids', json={"ids": []}).json() == []
 
 

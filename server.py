@@ -13191,7 +13191,6 @@ async def get_conversation_index(user_id: str = Depends(get_current_user_id)):
 @app.get("/api/conversations")
 async def get_conversations(
     request: Request = cast(Request, None),
-    ids: Optional[str] = None,
     user_id: str = Depends(get_current_user_id),
     flowtask_project_id: Optional[str] = Query(
         default=None,
@@ -13246,16 +13245,11 @@ async def get_conversations(
     所以翻页稳定不重不漏。注意 offset 分页的固有语义：翻页途中若有会话被更新而上浮，
     可能跨页重复/漏掉一条——客户端按 id 去重即可（FlopsMobile ConversationContext 已做）。
     """
-    requested_ids: Optional[List[str]] = None
-    if ids is not None:
-        if any(name in request.query_params for name in ("limit", "offset", "query", "mode")):
-            raise HTTPException(status_code=400, detail="ids cannot be combined with limit/offset/query/mode")
-        requested_ids = [cid.strip() for cid in ids.split(",") if cid.strip()]
-        if len(requested_ids) > 500:
-            raise HTTPException(status_code=400, detail="At most 500 conversation ids are allowed")
+    if request is not None and "ids" in request.query_params:  # pyright: ignore[reportUnnecessaryComparison] —— 非 HTTP 的直接调用允许省略 request
+        raise HTTPException(status_code=400, detail="Use POST /api/conversations/by_ids for ID batches")
 
     return await _load_conversation_list(
-        user_id, requested_ids, flowtask_project_id, flowtask_folder_id, limit, query, mode, offset
+        user_id, None, flowtask_project_id, flowtask_folder_id, limit, query, mode, offset
     )
 
 
