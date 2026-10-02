@@ -317,6 +317,7 @@ export default function FlowtaskProjectGraphPanel({
                         onTaskSelect={setSelectedTask}
                         onTaskChange={handleAgendaTaskChange}
                         projects={projects}
+                        requestUserInfo={requestUserInfo}
                         uiSize={uiSize}
                     />
                 </CoplannerTaskDetailCard>,
