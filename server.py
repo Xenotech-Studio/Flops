@@ -1034,12 +1034,47 @@ async def _execute_flops_subagent(
     a: Dict[str, Any] = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
 
     if function_name == "subagent_start":
+        # agent_id：不填则**与本对话保持一致**（继承本对话 meta 的原样字段——本对话没有该字段时
+        # 子对话也不写，默认行为与向后兼容都不变：没有 bound agent 的对话其 run 入口本就不要 K_agent）。
+        # 指定了别的 agent → 要那个 agent 的 K_agent，走与 K_conv 同构的三级闸（同 agent 复用 / 否则授权）。
+        _explicit_aid = str(a.get("agent_id") or a.get("bound_agent_id") or "").strip()
+        _spawner_raw_aid = ""
+        try:
+            if redis_client_user:
+                _sm: Dict[str, Any] = json.loads(
+                    redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
+                _spawner_raw_aid = str((_sm or {}).get("bound_agent_id") or "").strip()
+        except Exception:
+            _spawner_raw_aid = ""
+        _meta_aid = _explicit_aid or _spawner_raw_aid  # 可能为 ""（= 继承"无 bound agent"）
+        _spawn_kagent: Optional[bytes] = None
+        if _meta_aid:
+            _spawn_kagent, _sk_status = _resolve_kagent_for_target(
+                user_id, conversation_id, "", _meta_aid,
+                requester_agent_id=_norm_agent_id(_spawner_raw_aid),
+            )
+            if _sk_status == "needs_authorization":
+                if bool(a.get("__resume_no_new_request")):
+                    return {"success": False, "status": "authorization_expired", "tool_name": function_name,
+                            "error": "一次性 agent 授权凭据已失效（可能服务在授权后短暂重启）"}
+                _res = _emit_conv_access_request(
+                    user_id, conversation_id, "", str(a.get("reason") or "").strip(),
+                    mode="use_agent", need_conv_key=False, need_agent_key=True,
+                    target_agent_id=_meta_aid, tool_name=function_name,
+                )
+                _res["note"] = (
+                    f"要用 agent {_norm_agent_id(_meta_aid)!r} 起子对话，但它是加密 agent 且本对话没有它的密钥，"
+                    "已请求用户授权。本次调用将挂起等待用户拍板：批准后自动续跑把子对话真正建起来，"
+                    "拒绝则返回拒绝——你无需重试或重新调用，等待即可。"
+                )
+                return _res
         return await _spawn_flops_subagent(
             user_id=user_id,
             prompt=str(a.get("prompt") or ""),
             track=_subagent_track(a),
             spawner_conversation_id=conversation_id,
-            bound_agent_id=a.get("bound_agent_id"),
+            bound_agent_id=(_meta_aid or None),
+            kagent_bytes=_spawn_kagent,
             model=a.get("model"),
             image_urls=a.get("image_urls"),
         )
@@ -1069,7 +1104,10 @@ async def _execute_flops_subagent(
             "role": "user", "content": _content,
             "metadata": {"timestamp": now, "subagent_delegation": True},
         }
+        # ── 目标 K_conv（三级闸：父镜像 / 已记住凭证 / 一次性凭据，全缺则弹授权卡挂起）──
         _ck = None
+        _target_agent_id = _norm_agent_id(_child_meta.get("bound_agent_id"))
+        _requester_agent_id = _conv_bound_agent_id(user_id, conversation_id)
         if _child_enc:
             # 先试父镜像 key（本对话自 spawn 的加密子对话，ambient=本对话 K_conv）
             _ck = _get_encrypted_child_kconv(user_id, child_cid, _child_meta)
@@ -1082,42 +1120,35 @@ async def _execute_flops_subagent(
                     _ck = _keystash.take(f"kconv:access:{conversation_id}:{child_cid}")
                 except Exception:
                     _ck = None
-                if not _ck:
-                    if bool(a.get("__resume_no_new_request")):
-                        return {"success": False, "status": "authorization_expired", "tool_name": function_name,
-                                "target_conversation_id": child_cid,
-                                "error": "一次性发送授权凭据已失效（可能服务在授权后短暂重启）"}
-                    _reason = str(a.get("reason") or "").strip()
-                    _req_id = uuid.uuid4().hex
-                    _areq = {
-                        "request_id": _req_id, "requester_conversation_id": conversation_id,
-                        "target_conversation_id": child_cid, "reason": _reason, "mode": "send",
-                        "created_at": now, "status": "pending",
-                    }
-                    try:
-                        redis_client_user.set(_conv_access_req_key(user_id, _req_id),
-                                              json.dumps(_areq, ensure_ascii=False), ex=7 * 24 * 3600)
-                    except Exception:
-                        pass
-                    logging.getLogger(__name__).info(
-                        "[conv-send] 发送授权请求 req=%s requester=%s target=%s reason=%r",
-                        _req_id, conversation_id, child_cid, _reason[:80])
-                    try:
-                        _line = "data: " + json.dumps({
-                            "type": "conversation_access_request", "request_id": _req_id,
-                            "requester_conversation_id": conversation_id, "target_conversation_id": child_cid,
-                            "reason": _reason, "mode": "send",
-                        }, ensure_ascii=False) + "\n\n"
-                        asyncio.create_task(_inbox_sse_broadcast_line(user_id, _line))
-                    except Exception:
-                        pass
-                    return {
-                        "success": True, "grade": "B", "status": "needs_authorization",
-                        "authorization_kind": "access", "authorization_action": "send",
-                        "request_id": _req_id, "target_conversation_id": child_cid, "reason": _reason,
-                        "tool_name": function_name,
-                        "note": "已请求用户授权向该加密对话发消息。本次调用将挂起等待用户拍板：批准后自动续跑把消息真正发到目标对话，拒绝则返回拒绝——你无需重试或重新调用，等待即可。",
-                    }
+        # ── 目标 bound agent 的 K_agent（与 K_conv 同构的三级闸）────────────────────────
+        # **与目标对话是否加密无关**：明文对话绑加密 agent 时，驱动它的 run 入口同样要 k_agent_wire，
+        # 缺了照样 400（实测 94c595 / 3602378 都是 conv_enc=False 却反复 400 的例子）。故这段放在
+        # _child_enc 之外。同 agent → 复用本对话已知的钥，不打扰用户；跨 agent 且无凭证 → 走授权。
+        _ka, _ka_status = _resolve_kagent_for_target(
+            user_id, conversation_id, child_cid, _target_agent_id,
+            requester_agent_id=_requester_agent_id,
+        )
+        # ── 任一把钥缺失 → 一张授权卡一次要齐（挂起本轮，批准后续跑重跑本工具）──────────
+        _need_conv = bool(_child_enc and not _ck)
+        _need_agent = bool(_ka_status == "needs_authorization")
+        if _need_conv or _need_agent:
+            if bool(a.get("__resume_no_new_request")):
+                return {"success": False, "status": "authorization_expired", "tool_name": function_name,
+                        "target_conversation_id": child_cid,
+                        "error": "一次性发送授权凭据已失效（可能服务在授权后短暂重启）"}
+            _res = _emit_conv_access_request(
+                user_id, conversation_id, child_cid, str(a.get("reason") or "").strip(),
+                mode="send", need_conv_key=_need_conv, need_agent_key=_need_agent,
+                target_agent_id=_target_agent_id, tool_name=function_name,
+            )
+            _res["note"] = (
+                "已请求用户授权向该对话发消息"
+                + ("（需要目标对话的解密密钥" if _need_conv else "（需要目标 agent 的密钥")
+                + ("＋目标 agent 的密钥）" if (_need_conv and _need_agent) else "）")
+                + "。本次调用将挂起等待用户拍板：批准后自动续跑把消息真正发到目标对话，"
+                  "拒绝则返回拒绝——你无需重试或重新调用，等待即可。"
+            )
+            return _res
         _child_wire = None
         _child_agent_wire = None
         if _ck is not None:
@@ -1127,27 +1158,8 @@ async def _execute_flops_subagent(
             except Exception:
                 pass
             _child_wire = _wrap_kconv_wire(_ck)
-            # 目标是**绑定加密 agent** 的对话：驱动它的 run 入口 unwrap_request_keys 还要 k_agent_wire，
-            # 缺则 send_queue_trigger self-call 400「encrypted target requires k_agent_wire」→ run 不执行 →
-            # 消息永远躺在待发区（目标空闲、无轮末复查来救——实测 conv=360815/a17136… 反复 400 搁浅的根因）。
-            # 目标 K_agent：当目标与本对话(发起方)**绑定同一 agent** 时，本 run 的 ambient K_agent 即目标
-            # K_agent，就地包 wire（_wrap_kconv_wire 是泛型 transport wrap，对 K_agent 同样适用）。
-            _child_bound = str(_child_meta.get("bound_agent_id") or "").strip()
-            if _child_bound:
-                _req_bound = ""
-                try:
-                    _rm: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
-                    _req_bound = str((_rm or {}).get("bound_agent_id") or "").strip()
-                except Exception:
-                    _req_bound = ""
-                if _child_bound == _req_bound:
-                    try:
-                        from agent.crypto_system.crypto_context import get_active_kagent as _gka
-                        _ka_amb = _gka()
-                    except Exception:
-                        _ka_amb = None
-                    if _ka_amb:
-                        _child_agent_wire = _wrap_kconv_wire(bytes(_ka_amb))
+        if _ka is not None:
+            _child_agent_wire = _wrap_kconv_wire(bytes(_ka))  # 泛型 transport wrap，对 K_agent 同样适用
         push_send_queue_item(redis_client_user, user_id, child_cid, _item)
         # 注册 subagent 子会话才刷登记表 + 寄存 spawner key（唤醒加密 spawner）；任意对话不适用。
         if rec is not None and rec.get("kind") == "flops":
@@ -3887,6 +3899,279 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     return _read_spawner_child_kconv(user_id, parent, ambient, child_id)
 
 
+# ── K_agent 的三级闸（与上面 K_conv 的 A-2/A-3/档B 同构）────────────────────────────
+# K_conv 是 per-conversation 密钥，"A 想读/写 B"天然是跨主体授权问题，故有完整三级闸。
+# K_agent 不同：它是 **per-agent 长期密钥**（k_agent_blob = AES-GCM(K_agent, K_user) 挂在 agent
+# 记录上，保护该 agent 的 soul/memory），同一用户名下大量对话共用一把。历史上因此**没有**任何
+# 闸位——只有"目标与本对话绑同一 agent 且本 run 恰好有 ambient K_agent"这一条极窄来源，缺了就
+# 让 self-call 撞 400「encrypted target requires k_agent_wire」→ 目标 run 永不启动、消息躺在待发区
+# （实测 40 次）。这里把它补齐成与 K_conv 对称的闸位 + 授权流。
+#
+# 注意语义差异：持久化凭证按 **agent_id** 索引（不是 target_conv_id）——K_agent 本就是 per-agent，
+# 按对话索引会把同一把钥重复存 N 份、且给人"按对话授权"的错觉。授权 agent X 只意味着"可以用 X 的
+# 身份/记忆驱动 run"，**不等于**能读任何绑 X 的对话内容（那仍要各自的 K_conv，闸位独立）。
+_DEFAULT_AGENT_ID = "default"
+
+
+def _norm_agent_id(v: Any) -> str:
+    """归一化 bound_agent_id：字段缺失/空串 → "default"（隐式默认）。
+
+    实测 steven 名下 1060 条对话里 **353 条根本没有 bound_agent_id 字段**、686 条显式写 "default"。
+    裸字符串比较 "default" == "" 会假阴性 → 明明同一个 agent 却判成跨 agent → K_agent 复用失效。
+    """
+    s = str(v or "").strip()
+    return s or _DEFAULT_AGENT_ID
+
+
+def _agent_record_is_encrypted(user_id: str, agent_id: str) -> bool:
+    """该 agent 是否加密（决定驱动它的 run 要不要 K_agent）。读不到 → 视为不加密（没钥可要）。"""
+    aid = _norm_agent_id(agent_id)
+    if not redis_client_user:
+        return False
+    try:
+        from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+        raw = redis_client_user.get(_agent_record_key(user_id, aid))
+        if not raw:
+            return False
+        rec: Dict[str, Any] = json.loads(raw)
+        return bool(rec.get("encrypted")) if isinstance(rec, dict) else False  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+    except Exception:
+        return False
+
+
+def _read_authorized_agents_map(user_id: str, requester_id: str, requester_kconv: bytes) -> Dict[str, str]:
+    """解出发起方 meta 里加密的 authorized_agents map（{agent_id: b64(K_agent)}）；无则空。"""
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{requester_id}")  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        meta: Dict[str, Any] = json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+    ct = meta.get("authorized_agents_ciphertext") if isinstance(meta, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+    if not ct:
+        return {}
+    try:
+        m = _dec_field_ct(ct, requester_kconv)
+        return cast(Dict[str, str], m) if isinstance(m, dict) else {}
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "[conv-access] 解 authorized_agents map 失败 requester=%s", requester_id)
+        return {}
+
+
+def _store_authorized_agent_kagent(
+    user_id: str, requester_id: str, requester_kconv: bytes, agent_id: str, kagent: bytes
+) -> bool:
+    """把某 agent 的 K_agent 记进发起方 meta 的加密 authorized_agents map（用发起方 K_conv 加密）。"""
+    import base64
+    aid = _norm_agent_id(agent_id)
+    m = _read_authorized_agents_map(user_id, requester_id, requester_kconv)
+    m[aid] = base64.b64encode(bytes(kagent)).decode("ascii")
+    try:
+        patch_conversation_root_meta(
+            redis_client_user,
+            f"conversation:{user_id}:{requester_id}",
+            patch={
+                "authorized_agents_ciphertext": _enc_field_ct(m, requester_kconv),
+                "authorized_agents": encrypted_meta_sentinel("authorized_agents"),
+            },
+        )
+        return True
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "[conv-access] 写 authorized_agents 失败 requester=%s", requester_id)
+        return False
+
+
+def _read_authorized_agent_kagent(user_id: str, requester_id: str, agent_id: str) -> Optional[bytes]:
+    """取发起方已持久化授权过的某 agent 的 K_agent；无则 None。依赖 ambient K_conv == 发起方 K_conv。"""
+    import base64
+    try:
+        from agent.crypto_system.crypto_context import get_active_kconv as _gk
+        kc = _gk()
+    except Exception:
+        kc = None
+    if not kc:
+        return None
+    b64 = _read_authorized_agents_map(user_id, requester_id, kc).get(_norm_agent_id(agent_id))
+    if not b64:
+        return None
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        return None
+
+
+def _kagent_access_keystash_name(
+    requester_id: str, target_conversation_id: str, target_agent_id: str
+) -> str:
+    """一次性 K_agent 授权凭据的 keystash 键名（与 kconv:access:{A}:{B} 对称）。
+
+    有具体目标对话 → 按对话；只授权某个 agent（如 subagent_start 指定别的 agent、还没有子对话）
+    → 退化成 ``agent:{aid}`` 作目标 token。授权端与取用端必须用同一个 helper 算，否则对不上。
+    """
+    tok = (target_conversation_id or "").strip() or f"agent:{_norm_agent_id(target_agent_id)}"
+    return f"kagent:access:{requester_id}:{tok}"
+
+
+def _resolve_kagent_for_target(
+    user_id: str,
+    requester_conversation_id: str,
+    target_conversation_id: str,
+    target_agent_id: str,
+    *,
+    requester_agent_id: Optional[str] = None,
+    consume_one_time: bool = True,
+) -> Tuple[Optional[bytes], str]:
+    """为"驱动目标对话（或目标 agent）的 run"取 K_agent。返回 ``(key, status)``。
+
+    status：``not_needed``（目标 agent 不加密，无需钥）/ ``resolved``（拿到了）/
+    ``needs_authorization``（全缺，该弹授权卡）。
+
+    闸位顺序：
+      1. **同 agent 优先复用**（归一化比较）：本 run 的 ambient K_agent → 本对话 conv 级寄存
+         ``kagent:sa:conv:{requester}``。同一把钥，不需要任何授权。
+      2. 已记住凭证 ``A.meta.authorized_agents[agent_id]``（用户此前批准过）。
+      3. 一次性凭据 ``kagent:access:{A}:{target}``（/access/decision 批准时存，take 即删）。
+      4. 目标自己的 conv 级寄存 ``kagent:sa:conv:{target}``（目标自己跑过时寄存的，与同/跨 agent 无关）。
+    """
+    taid = _norm_agent_id(target_agent_id)
+    if not _agent_record_is_encrypted(user_id, taid):
+        return None, "not_needed"
+
+    # 1. 同 agent → 复用本对话已知的
+    raid = _norm_agent_id(
+        requester_agent_id if requester_agent_id is not None else _conv_bound_agent_id(user_id, requester_conversation_id)
+    )
+    if raid == taid:
+        try:
+            from agent.crypto_system.crypto_context import get_active_kagent as _gka
+            amb = _gka()
+        except Exception:
+            amb = None
+        if amb:
+            return bytes(amb), "resolved"
+        try:
+            _, _na = _subagent_spawner_keystash_names_conv(requester_conversation_id)
+            k = _keystash.peek(_na)
+            if k:
+                return bytes(k), "resolved"
+        except Exception:
+            pass
+
+    # 2. 已记住凭证（按 agent_id）
+    k2 = _read_authorized_agent_kagent(user_id, requester_conversation_id, taid)
+    if k2:
+        return bytes(k2), "resolved"
+
+    # 3. 一次性凭据（与 kconv:access 对称）
+    try:
+        name = _kagent_access_keystash_name(requester_conversation_id, target_conversation_id, taid)
+        k3 = _keystash.take(name) if consume_one_time else _keystash.peek(name)
+        if k3:
+            return bytes(k3), "resolved"
+    except Exception:
+        pass
+
+    # 4. 目标自己的 conv 级寄存
+    if target_conversation_id:
+        try:
+            _, _na2 = _subagent_spawner_keystash_names_conv(target_conversation_id)
+            k4 = _keystash.peek(_na2)
+            if k4:
+                return bytes(k4), "resolved"
+        except Exception:
+            pass
+
+    return None, "needs_authorization"
+
+
+def _conv_bound_agent_id(user_id: str, conversation_id: str) -> str:
+    """读某对话归一化后的 bound_agent_id（字段缺失 → default）。"""
+    if not redis_client_user or not conversation_id:
+        return _DEFAULT_AGENT_ID
+    try:
+        raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        m: Dict[str, Any] = json.loads(raw) if raw else {}
+        return _norm_agent_id(m.get("bound_agent_id") if isinstance(m, dict) else None)  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+    except Exception:
+        return _DEFAULT_AGENT_ID
+
+
+def _emit_conv_access_request(
+    user_id: str,
+    requester_conversation_id: str,
+    target_conversation_id: str,
+    reason: str,
+    *,
+    mode: str,
+    need_conv_key: bool,
+    need_agent_key: bool,
+    target_agent_id: str = "",
+    tool_name: str = "",
+) -> Dict[str, Any]:
+    """登记跨对话授权请求 + 发 SSE 授权卡 + 返回 needs_authorization 载荷（读/写/K_agent 共用）。
+
+    ``need_conv_key`` / ``need_agent_key`` 告诉客户端这次要上送哪几把钥的 wire：
+    目标 K_conv（``target_k_conv_wire``）、目标 bound agent 的 K_agent（``target_k_agent_wire``）。
+    新增字段是**追加**的，老客户端只认 conv 那套、行为不变。
+    """
+    _req_id = uuid.uuid4().hex
+    _areq: Dict[str, Any] = {
+        "request_id": _req_id,
+        "requester_conversation_id": requester_conversation_id,
+        "target_conversation_id": target_conversation_id,
+        "reason": reason,
+        "mode": mode,
+        "need_conv_key": bool(need_conv_key),
+        "need_agent_key": bool(need_agent_key),
+        "target_agent_id": _norm_agent_id(target_agent_id) if need_agent_key else "",
+        "created_at": datetime.now().isoformat(),
+        "status": "pending",
+    }
+    try:
+        redis_client_user.set(  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+            _conv_access_req_key(user_id, _req_id),
+            json.dumps(_areq, ensure_ascii=False), ex=7 * 24 * 3600,
+        )
+    except Exception:
+        pass
+    logging.getLogger(__name__).info(
+        "[conv-access] 授权请求 req=%s requester=%s target=%s mode=%s need_conv=%s need_agent=%s(%s) reason=%r",
+        _req_id, requester_conversation_id, target_conversation_id, mode,
+        need_conv_key, need_agent_key, _areq["target_agent_id"], reason[:80],
+    )
+    try:
+        _line = "data: " + json.dumps({
+            "type": "conversation_access_request",
+            "request_id": _req_id,
+            "requester_conversation_id": requester_conversation_id,
+            "target_conversation_id": target_conversation_id,
+            "reason": reason,
+            "mode": mode,
+            "need_conv_key": bool(need_conv_key),
+            "need_agent_key": bool(need_agent_key),
+            "target_agent_id": _areq["target_agent_id"],
+        }, ensure_ascii=False) + "\n\n"
+        asyncio.create_task(_inbox_sse_broadcast_line(user_id, _line))
+    except Exception:
+        pass
+    out: Dict[str, Any] = {
+        "success": True, "grade": "B", "status": "needs_authorization",
+        "authorization_kind": "access", "authorization_action": mode,
+        "request_id": _req_id, "target_conversation_id": target_conversation_id,
+        "reason": reason,
+        # 透给前端：决定客户端这次要解/上送哪几把钥（flops_runner 把它们搬进 tool_authorization_required
+        # SSE → 前端 auth_request → buildAccessDecisionBody）。
+        "need_conv_key": bool(need_conv_key),
+        "need_agent_key": bool(need_agent_key),
+        "target_agent_id": _areq["target_agent_id"],
+        "needs": ([] if not need_conv_key else ["target_k_conv"]) + ([] if not need_agent_key else ["target_k_agent"]),
+    }
+    if tool_name:
+        out["tool_name"] = tool_name
+    return out
+
+
 _SUBAGENT_MAX_IMAGES = 4
 
 
@@ -3924,6 +4209,7 @@ async def _spawn_flops_subagent(
     spawner_conversation_id: str,
     *,
     bound_agent_id: Optional[str] = None,
+    kagent_bytes: Optional[bytes] = None,
     model: Optional[str] = None,
     image_urls: Any = None,
 ) -> Dict[str, Any]:
@@ -4109,22 +4395,16 @@ async def _spawn_flops_subagent(
     # 绑定加密 agent 的 child：驱动其 run 入口还要 k_agent_wire，否则 self-call 400 → 首条消息搁浅
     # （同 subagent_continue 的躺尸根因）。child 与 spawner 绑同一 agent 时，spawner run 的 ambient
     # K_agent 即 child K_agent，就地包 wire（_wrap_kconv_wire 泛型 transport wrap，K_agent 同样适用）。
+    # **与 child 是否加密无关**：明文 child 绑加密 agent 时，驱动它的 run 入口同样要 k_agent_wire。
+    # 优先用调用方（分流处）已按三级闸解好的钥；没给则就地再解一次（兼容其它调用点）。
     _child_agent_wire = None
-    if _child_encrypted and bound_agent_id:
-        _cba = str(bound_agent_id).strip()
-        _sba = ""
-        try:
-            _sba = str(cast(Dict[str, Any], json.loads(_sp_raw0) if _sp_raw0 else {}).get("bound_agent_id") or "").strip()  # pyright: ignore[reportPossiblyUnboundVariable] —— 上游 try 失败时此处同在 try 内被兜住
-        except Exception:
-            _sba = ""
-        if _cba and _cba == _sba:
-            try:
-                from agent.crypto_system.crypto_context import get_active_kagent as _gka
-                _ka_amb = _gka()
-            except Exception:
-                _ka_amb = None
-            if _ka_amb:
-                _child_agent_wire = _wrap_kconv_wire(bytes(_ka_amb))
+    _ka_for_child = kagent_bytes
+    if _ka_for_child is None and bound_agent_id:
+        _ka_for_child, _ = _resolve_kagent_for_target(
+            user_id, spawner_conversation_id, child_cid, str(bound_agent_id)
+        )
+    if _ka_for_child is not None:
+        _child_agent_wire = _wrap_kconv_wire(bytes(_ka_for_child))  # 泛型 transport wrap，K_agent 同样适用
     async def _kickoff():
         try:
             await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire, _child_agent_wire)
@@ -14794,6 +15074,40 @@ async def _spawn_send_queue_drain_run(
         ):
             _bg_trigger_log.warning("SKIP(加密对话缺 k_conv_wire) conv=%s", conversation_id)
             return
+        # ── K_agent 门禁（此前缺失 → 40 次「SPAWN 后必 400」的直接成因）─────────────────
+        # 目标绑加密 agent 时，run 入口 unwrap_request_keys 同样要 k_agent_wire。此前这里只守 K_conv，
+        # 于是照常 SPAWN 一个注定 400 的 run，400 被 except 吞掉只剩一行日志，消息永远躺待发区。
+        # 现在：缺钥先按 conv 级 keystash 桥兜底（与 _maybe_spawn_background_run_for_task 同款），
+        # 还拿不到就**不发**这个注定失败的 run，落显式 SKIP-SPAWN 让它可观测。
+        # 注意 _can_reuse 只证明 ambient 有 K_conv，**不保证有 K_agent**，故这里独立验。
+        _tgt_aid = str(_conv_meta.get("bound_agent_id") or "").strip()
+        if _tgt_aid and _agent_record_is_encrypted(user_id, _tgt_aid):
+            _have_agent = bool(k_agent_wire and k_agent_wire.strip())
+            if not _have_agent and _can_reuse:
+                try:
+                    from agent.crypto_system.crypto_context import get_active_kagent as _gka2
+                    _have_agent = _gka2() is not None
+                except Exception:
+                    _have_agent = False
+            if not _have_agent:
+                _bridged = None
+                try:
+                    _, _na3 = _subagent_spawner_keystash_names_conv(conversation_id)
+                    _bridged = _keystash.peek(_na3)
+                except Exception:
+                    _bridged = None
+                if _bridged:
+                    k_agent_wire = _wrap_kconv_wire(bytes(_bridged))
+                    _have_agent = bool(k_agent_wire)
+                    if _have_agent:
+                        _bg_trigger_log.info(
+                            "keystash 兜底命中（加密 agent conv 级 K_agent）conv=%s", conversation_id)
+            if not _have_agent:
+                _bg_trigger_log.warning(
+                    "SKIP-SPAWN(加密 agent 缺 K_agent：wire/ambient/keystash 全缺，待发条目留队列等带钥 run) conv=%s agent=%s",
+                    conversation_id, _norm_agent_id(_tgt_aid),
+                )
+                return
     except Exception:
         log.exception("send_queue drain precheck failed conv=%s", conversation_id)
         return
@@ -15475,6 +15789,9 @@ async def submit_conversation_access_decision(
     requester_wire = str(request.get("requester_k_conv_wire") or "").strip() or None
     # 加密 bound agent：续起 run 入口还要 k_agent_wire，缺则 400 被吞、续起不执行（同 titles 决策）。
     requester_agent_wire = str(request.get("requester_k_agent_wire") or "").strip() or None
+    # 目标 bound agent 的 K_agent（与 target_k_conv_wire 对称）：驱动**目标**对话的 run 要它。
+    # 老客户端不送 → None，一切照旧（只有跨 agent/无凭证场景才真的需要它）。
+    target_agent_wire = str(request.get("target_k_agent_wire") or "").strip() or None
     if not request_id or decision not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="request_id 与 decision(approve|reject) 必填")
     if not redis_client_user:
@@ -15506,23 +15823,32 @@ async def submit_conversation_access_decision(
     )
 
     if decision == "approve":
-        if not target_wire:
+        # 本次请求要哪几把钥：老请求没有 need_* 字段 → 按历史语义视作"要 conv 钥"（向后兼容）。
+        _need_conv_key = bool(areq.get("need_conv_key", True))
+        _need_agent_key = bool(areq.get("need_agent_key", False))
+        if _need_conv_key and not target_wire:
             raise HTTPException(status_code=400, detail="approve 需带 target_k_conv_wire（D 的 K_conv 经 transport.pub 包）")
-        # unwrap D 的 K_conv → keystash 暂存（一次性授权凭据，内核内存不落盘·零知识不破）。
-        # 续起 run 重跑 request_conversation_access 时 take() 命中即读到 D 内容（读完即弃）。
-        try:
-            import base64 as _b64
-            d_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, _b64.b64decode(target_wire))
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"target_k_conv_wire 解包失败: {e}")
-        try:
-            _keystash.put(f"kconv:access:{requester}:{target}", bytes(d_kconv), 600)
-        except Exception:
-            raise HTTPException(status_code=500, detail="授权凭据暂存失败")
+        if _need_agent_key and not target_agent_wire:
+            raise HTTPException(
+                status_code=400,
+                detail="approve 需带 target_k_agent_wire（目标 bound agent 的 K_agent 经 transport.pub 包）")
+        d_kconv = None
+        if target_wire:
+            # unwrap D 的 K_conv → keystash 暂存（一次性授权凭据，内核内存不落盘·零知识不破）。
+            # 续起 run 重跑 request_conversation_access 时 take() 命中即读到 D 内容（读完即弃）。
+            try:
+                import base64 as _b64
+                d_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, _b64.b64decode(target_wire))
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"target_k_conv_wire 解包失败: {e}")
+            try:
+                _keystash.put(f"kconv:access:{requester}:{target}", bytes(d_kconv), 600)
+            except Exception:
+                raise HTTPException(status_code=500, detail="授权凭据暂存失败")
         # 「记住凭证」（用户拍板）：把 D 的 K_conv 用**发起方 A 自己的 K_conv 加密**持久化进 A 的 meta，
         # 此后 A 读 D / 给 D 发消息就像自己 spawn 的 child 一样免授权直通（档 A-3）。需 requester_wire 才
         # 拿得到 A 的 K_conv 来加密；缺则跳过持久化（仍有 keystash 一次性凭据兜底本次续跑，不回归）。
-        if requester_wire:
+        if requester_wire and d_kconv is not None:
             try:
                 _req_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(requester_wire))
                 if _store_authorized_conversation_kconv(user_id, requester, bytes(_req_kconv), target, bytes(d_kconv)):
@@ -15532,6 +15858,35 @@ async def submit_conversation_access_decision(
                 logging.getLogger(__name__).exception(
                     "[conv-access] 持久化授权凭证失败（不影响本次续跑，一次性凭据仍在） requester=%s target=%s",
                     requester, target)
+
+        # ── 目标 bound agent 的 K_agent（与上面 K_conv 完全对称的两处落点）──────────────
+        # ① keystash 一次性凭据 kagent:access:{A}:{target|agent:aid}（600s、take 即删）
+        # ② 若客户端同时上了 requester_k_conv_wire → 用 A 的 K_conv 加密持久化进 A.meta
+        #    authorized_agents（**按 agent_id 索引**：K_agent 本就是 per-agent，按对话存会把同一把钥
+        #    重复 N 份、且给人"按对话授权"的错觉。授权 agent X ≠ 能读任何绑 X 的对话内容，那仍要各自 K_conv）
+        if target_agent_wire:
+            _t_aid = _norm_agent_id(areq.get("target_agent_id"))
+            try:
+                import base64 as _b64a
+                d_kagent = decrypt_with_transport_priv(TRANSPORT_KEY, _b64a.b64decode(target_agent_wire))
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"target_k_agent_wire 解包失败: {e}")
+            try:
+                _keystash.put(
+                    _kagent_access_keystash_name(requester, target, _t_aid), bytes(d_kagent), 600)
+            except Exception:
+                raise HTTPException(status_code=500, detail="agent 授权凭据暂存失败")
+            if requester_wire:
+                try:
+                    _rk = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(requester_wire))
+                    if _store_authorized_agent_kagent(user_id, requester, bytes(_rk), _t_aid, bytes(d_kagent)):
+                        logging.getLogger(__name__).info(
+                            "[conv-access] 已持久化 agent 授权凭证 requester=%s agent=%s（此后免授权直通）",
+                            requester, _t_aid)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "[conv-access] 持久化 agent 授权凭证失败（一次性凭据仍在） requester=%s agent=%s",
+                        requester, _t_aid)
 
     # 续起被挂起那轮（真挂起，与 titles / ask / 敏感确认统一）：写完决策后自主起一个 resume run，
     # apply_resume 带凭据重跑 request_conversation_access 读到内容（approve）或回拒绝（reject）作为

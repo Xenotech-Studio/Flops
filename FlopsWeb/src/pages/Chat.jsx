@@ -403,13 +403,20 @@ function attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByI
     kind: data.authorization_kind === 'access' ? 'access' : 'titles',
     // action=send（subagent_continue 向无钥加密对话发消息）vs read（读取）——仅切卡片文案，
     // 加解密/决策路径与 access 完全一致（走 buildAccessDecisionBody + /access/decision）。
-    action: data.authorization_action === 'send' ? 'send' : 'read',
+    // use_agent = subagent_start 指定了本对话没有密钥的加密 agent，只要 agent 钥、没有目标对话
+    action: ['send', 'use_agent'].includes(data.authorization_action)
+      ? data.authorization_action
+      : 'read',
     request_id: String(data.request_id || ''),
     requester_conversation_id: String(data.requester_conversation_id || ''),
     count: Number(data.count || 0),
     target_ids: Array.isArray(data.target_ids) ? data.target_ids.map(String) : [],
     target_conversation_id: String(data.target_conversation_id || ''),
     reason: String(data.reason || ''),
+    // 这次要解/上送哪几把钥（服务端追加字段；老服务端不发 → 按"只要 conv 钥"的历史语义）
+    need_conv_key: data.need_conv_key !== false,
+    need_agent_key: data.need_agent_key === true,
+    target_agent_id: String(data.target_agent_id || ''),
   };
   if (!authReq.request_id) return;
   let attachedIdx = -1;
@@ -1444,6 +1451,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return res.json();
   }, [authenticated, getAuthHeaders]);
 
+  /** 按 agent_id 拉 agent profile（只为拿 k_agent_blob 现场派生目标 K_agent）。
+   *  同 fetchConvMetaForCrypto，须在授权回调之前定义以避开 useCallback 依赖数组的 TDZ。 */
+  const fetchAgentProfileForCrypto = useCallback(async (agentId) => {
+    const aid = String(agentId || '').trim();
+    if (!aid || !authenticated) return null;
+    const res = await fetch(
+      `${API_BASE}/agent/profile?agent_id=${encodeURIComponent(aid)}`,
+      { headers: getAuthHeaders() },
+    );
+    if (!res.ok) return null;
+    return res.json();
+  }, [authenticated, getAuthHeaders]);
+
   const handleAuthorizationDecision = useCallback(
     async (payload) => {
       const kind = payload?.kind === 'access' ? 'access' : 'titles';
@@ -1469,6 +1489,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             fetchConvMeta: fetchConvMetaForCrypto,
             getKUserBytes: getKUserBytesLocal,
             getTransportPubkey,
+            // 本次要哪几把钥（缺字段 → 老语义：只要目标 K_conv）
+            needConvKey: payload?.need_conv_key !== false,
+            needAgentKey: payload?.need_agent_key === true,
+            targetAgentId: String(payload?.target_agent_id || ''),
+            // 目标 agent 的 K_agent 本机没解锁过时，按 agent_id 拉 profile 拿 k_agent_blob 现场派生
+            fetchAgentProfile: fetchAgentProfileForCrypto,
           });
           url = `${API_BASE}/conversations/${encodeURIComponent(requester)}/access/decision`;
         } else {
@@ -1513,7 +1539,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setSubmittingAuthorizationId('');
       }
     },
-    [submittingAuthorizationId, patchToolBlocksByAuthRequestId, getAuthHeaders, fetchConvMetaForCrypto, getKUserBytesLocal],
+    [submittingAuthorizationId, patchToolBlocksByAuthRequestId, getAuthHeaders, fetchConvMetaForCrypto, fetchAgentProfileForCrypto, getKUserBytesLocal],
   );
 
   /** 每会话布局：default 居中单列；cowriter 左侧文档区 + 右侧聊天 */

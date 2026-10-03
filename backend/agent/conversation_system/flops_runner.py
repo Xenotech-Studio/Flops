@@ -3241,7 +3241,10 @@ class FlopsRunner(Runner):
         # status=needs_authorization 即在此挂起，marker/emit 的 tool_name 用**实际工具名**，续起 run
         # 据 marker.tool_name 重跑发起它的工具（interrupt_helpers.apply_resume 已按 marker.tool_name 分派）。
         if (
-            tool_name in ("request_conversation_access", "subagent_get_session", "subagent_continue")
+            tool_name in (
+                "request_conversation_access", "subagent_get_session",
+                "subagent_continue", "subagent_start",
+            )
             and isinstance(result, dict)
         ):
             result = cast(Dict[str, Any], result)
@@ -3279,6 +3282,11 @@ class FlopsRunner(Runner):
                     'requester_conversation_id': self.conversation_id,
                     'target_conversation_id': _target,
                     'reason': str(result.get("reason") or ""),
+                    # 这次要客户端解/上送哪几把钥：目标 K_conv / 目标 bound agent 的 K_agent。
+                    # 纯追加字段，老客户端读不到就按"只要 conv 钥"的历史语义走（服务端同样默认）。
+                    'need_conv_key': bool(result.get("need_conv_key", True)),
+                    'need_agent_key': bool(result.get("need_agent_key", False)),
+                    'target_agent_id': str(result.get("target_agent_id") or ""),
                 }, ensure_ascii=False))
                 await stage_authorization_suspend(self, index, _tcd, marker)
                 return Interaction.suspend(marker)
