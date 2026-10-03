@@ -59,12 +59,11 @@ _SCHEMA: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_msg_conv_idx ON messages(conversation_id, msg_index)",
-    # canonical 位置唯一：(conv_id, msg_index) 这对儿在任何时刻只能对应一条 msg。
-    # INSERT OR REPLACE 撞此索引时会先删旧行再插新行——天然让 dual-write 在
-    # regenerate 后碰到 idx 复用时自动清掉 orphan 行（防止两条 msg_id 同 idx
-    # 共存、ORDER BY msg_index 在 tie 时不稳定的 step 13 后遗症）。
-    # 添加前提：旧数据无碰撞（_ensure_no_msg_index_collisions 启动时校验）。
-    "CREATE UNIQUE INDEX IF NOT EXISTS uniq_msg_canonical_pos ON messages(conversation_id, msg_index)",
+    # canonical 位置唯一改为 **部分唯一索引**（WHERE is_canonical=1），见 init_schema 的
+    # _migrate_canonical_pos_index：只有当前 canonical 行受 (conv_id, msg_index) 唯一约束，
+    # orphan 行（is_canonical=0，regenerate/截断留下的旧版本）豁免、与 canonical 共享 msg_index
+    # 不冲突。老库里的全量 uniq_msg_canonical_pos 会在启动迁移时被替换为部分索引。
+    # （该索引引用 is_canonical 列，须在 _ensure_columns 之后建，故不在此 _SCHEMA 里。）
     "CREATE INDEX IF NOT EXISTS idx_msg_created  ON messages(created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_msg_run      ON messages(run_id)",
 )
@@ -105,6 +104,9 @@ def init_schema() -> None:
             # Phase 0 树迁移：单调创建序。当前镜像 msg_index（见 save_message），
             # 后续阶段切真·每对话单调计数器，用于尾读 + 兄弟分支按时序定序。
             "seq":                          "INTEGER",
+            # is_canonical：1=当前有效对话的消息；0=orphan（regenerate/截断丢弃的旧版本，
+            # 保留供分支历史/审计/硬找回）。默认 1，存量行迁移后全部视为 canonical。
+            "is_canonical":                 "INTEGER NOT NULL DEFAULT 1",
         })
         # Phase 0 树迁移索引：parent_msg_id 回溯（读时从 leaf 沿 parent 重建活跃路径）+
         # seq 尾读。须在 seq 列 ADD 之后建，故放 _ensure_columns 之后而非 _SCHEMA 里。
@@ -114,7 +116,39 @@ def init_schema() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_msg_conv_seq ON messages(conversation_id, seq)"
         )
+        # canonical 位置部分唯一索引（替换老的全量 uniq_msg_canonical_pos）+ canonical 读索引。
+        # 须在 is_canonical 列 ADD 之后建。
+        _migrate_canonical_pos_index(conn)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_conv_canon_idx "
+            "ON messages(conversation_id, is_canonical, msg_index)"
+        )
         _schema_ready = True
+
+
+def _migrate_canonical_pos_index(conn: sqlite3.Connection) -> None:
+    """把 (conversation_id, msg_index) 的唯一约束从「全量唯一」迁到「仅 canonical 唯一」。
+
+    老库里的全量 UNIQUE ``uniq_msg_canonical_pos`` 一旦 orphan 行进表就会撞约束。
+    改为部分唯一索引 ``uniq_msg_canon_pos``（``WHERE is_canonical=1``）：只约束当前有效
+    消息的位置唯一，orphan（is_canonical=0）豁免。
+
+    **crash-safe 顺序**：先建新部分索引、成功后再删旧全量索引——任何中途失败都不会留下
+    「无任何唯一约束」的窗口（建失败→旧的仍在；建成功删失败→两个都在，部分索引已生效）。
+    幂等：新部分索引已存在就只负责清掉旧全量索引。迁移前提——存量行都是 canonical
+    （旧全量唯一约束保证无 (conv,idx) 碰撞），故新部分唯一索引必能建成。
+    """
+    names = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='messages'"
+    )}
+    if "uniq_msg_canon_pos" not in names:
+        # 旧全量索引（若在）在此期间继续保护唯一性。
+        conn.execute(
+            "CREATE UNIQUE INDEX uniq_msg_canon_pos "
+            "ON messages(conversation_id, msg_index) WHERE is_canonical=1"
+        )
+    # 新部分索引已就位 → 旧全量索引退役。
+    conn.execute("DROP INDEX IF EXISTS uniq_msg_canonical_pos")
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +351,20 @@ def save_message(msg: dict[str, Any]) -> None:
     te_raw = msg.get("task_event")
     task_event_json_val = _dumps_or_none(te_raw) if isinstance(te_raw, dict) else None
 
+    # is_canonical：默认 1（当前有效消息）；仅显式传 0 才算 orphan（回填旧版本时用）。
+    is_canonical_int = 0 if msg.get("is_canonical") == 0 else 1
+
     with transaction() as conn:
+        # canonical 写：先把同位（conv, msg_index）的另一条 canonical 旧行降级为 orphan，
+        # 而不是让 INSERT OR REPLACE 撞部分唯一索引把它删掉——这是「保留旧版本」的关键。
+        # msg_id 相同的本行不降级（下面 OR REPLACE 原地更新它，is_canonical 保持 1）。
+        # orphan 写（is_canonical=0，回填）不触发降级、也不受部分唯一索引约束。
+        if is_canonical_int == 1:
+            conn.execute(
+                "UPDATE messages SET is_canonical=0 "
+                "WHERE conversation_id=? AND msg_index=? AND is_canonical=1 AND msg_id<>?",
+                (cid, msg_index_raw, mid),
+            )
         conn.execute(
             """
             INSERT OR REPLACE INTO messages (
@@ -328,8 +375,8 @@ def save_message(msg: dict[str, Any]) -> None:
                 reasoning_seconds, reasoning_seconds_ciphertext,
                 run_id, arrival, metadata_json,
                 msg_index, parent_msg_id, created_at,
-                is_meta, kind, task_event_json, seq
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_meta, kind, task_event_json, seq, is_canonical
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 mid,
@@ -357,6 +404,7 @@ def save_message(msg: dict[str, Any]) -> None:
                 # Phase 0：seq 暂镜像 msg_index（追加场景与位置同序、可比较）。
                 # 后续阶段引入每对话单调计数器后改为真正的创建序。
                 msg_index_raw,
+                is_canonical_int,
             ),
         )
 
@@ -381,7 +429,7 @@ def get_assistant_msg_by_run(conv_id: str, run_id: str) -> tuple[str, dict[str, 
     row = get_conn().execute(
         """
         SELECT msg_id, metadata_json FROM messages
-        WHERE conversation_id = ? AND run_id = ? AND role = 'assistant'
+        WHERE conversation_id = ? AND run_id = ? AND role = 'assistant' AND is_canonical = 1
         ORDER BY msg_index DESC LIMIT 1
         """,
         (conv_id, run_id),
@@ -435,7 +483,7 @@ def get_messages_batch(conv_id: str, msg_ids: list[str]) -> list[dict[str, Any]]
 def list_conv_messages(
     conv_id: str, page: int = 1, page_size: int = 50
 ) -> list[dict[str, Any]]:
-    """Oldest-first page within a conversation (``msg_index ASC``)."""
+    """Oldest-first page within a conversation (``msg_index ASC``). Canonical only."""
     _require_nonempty_str(conv_id, "conv_id")
     limit, offset = _clamp_page(page, page_size)
     if limit == 0:
@@ -443,7 +491,7 @@ def list_conv_messages(
     rows = get_conn().execute(
         """
         SELECT * FROM messages
-        WHERE conversation_id = ?
+        WHERE conversation_id = ? AND is_canonical = 1
         ORDER BY msg_index ASC
         LIMIT ? OFFSET ?
         """,
@@ -453,13 +501,14 @@ def list_conv_messages(
 
 
 def list_all_messages(page: int = 1, page_size: int = 50) -> list[dict[str, Any]]:
-    """Newest-first page across all conversations — admin / debug surface."""
+    """Newest-first page across all conversations — admin / debug surface. Canonical only."""
     limit, offset = _clamp_page(page, page_size)
     if limit == 0:
         return []
     rows = get_conn().execute(
         """
         SELECT * FROM messages
+        WHERE is_canonical = 1
         ORDER BY created_at DESC
         LIMIT ? OFFSET ?
         """,
@@ -486,7 +535,7 @@ def delete_conversation_messages(conv_id: str) -> int:
 def count_conv_messages(conv_id: str) -> int:
     _require_nonempty_str(conv_id, "conv_id")
     row = get_conn().execute(
-        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
+        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND is_canonical = 1",
         (conv_id,),
     ).fetchone()
     return int(row["n"]) if row is not None else 0
@@ -494,7 +543,7 @@ def count_conv_messages(conv_id: str) -> int:
 
 def count_all_messages() -> int:
     row = get_conn().execute(
-        "SELECT COUNT(*) AS n FROM messages"
+        "SELECT COUNT(*) AS n FROM messages WHERE is_canonical = 1"
     ).fetchone()
     return int(row["n"]) if row is not None else 0
 

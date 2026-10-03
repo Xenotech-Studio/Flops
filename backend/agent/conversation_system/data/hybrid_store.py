@@ -442,25 +442,27 @@ def get_conv_messages(
     """
     if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         return []
+    # is_canonical=1：只取当前有效对话的消息；orphan（regenerate/截断丢弃的旧版本，
+    # is_canonical=0）不进任何常规读。
     _bounded = tail_limit is not None or start is not None or end is not None
     _reverse = False
     if tail_limit is not None:
         _sql = (
-            "SELECT * FROM messages WHERE conversation_id = ? "
+            "SELECT * FROM messages WHERE conversation_id = ? AND is_canonical = 1 "
             "ORDER BY msg_index DESC LIMIT ?"
         )
         _params: list[Any] = [conv_id, tail_limit]
         _reverse = True
     elif start is not None or end is not None:
         _s = start if start is not None else 0
-        _clauses = ["conversation_id = ?", "msg_index >= ?"]
+        _clauses = ["conversation_id = ?", "is_canonical = 1", "msg_index >= ?"]
         _params = [conv_id, _s]
         if end is not None:
             _clauses.append("msg_index < ?")
             _params.append(end)
         _sql = f"SELECT * FROM messages WHERE {' AND '.join(_clauses)} ORDER BY msg_index ASC"
     else:
-        _sql = "SELECT * FROM messages WHERE conversation_id = ? ORDER BY msg_index ASC"
+        _sql = "SELECT * FROM messages WHERE conversation_id = ? AND is_canonical = 1 ORDER BY msg_index ASC"
         _params = [conv_id]
 
     rows = get_conn().execute(_sql, _params).fetchall()
@@ -486,6 +488,7 @@ def count_user_turns_before(conv_id: str, msg_index_end: int) -> int:
         """
         SELECT COUNT(*) AS n FROM messages
         WHERE conversation_id = ? AND msg_index < ?
+          AND is_canonical = 1
           AND role = 'user'
           AND (is_meta IS NULL OR is_meta = 0)
           AND (arrival IS NULL OR arrival != 'injection')
