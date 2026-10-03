@@ -7525,7 +7525,15 @@ def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation
                     "reason": _ar.get("reason") or "",
                     # send 写授权（subagent_continue）vs read 读授权（subagent_get_session /
                     # request_conversation_access）：仅供前端切文案，重载后仍显示对的那套。
-                    "action": ("send" if _ar.get("mode") == "send" else "read"),
+                    "action": (
+                        "use_agent" if _ar.get("mode") == "use_agent"
+                        else ("send" if _ar.get("mode") == "send" else "read")
+                    ),
+                    # 刷新/重启后恢复出来的授权卡，同样要知道本次该解哪几把钥，否则点允许又少带
+                    # target_k_agent_wire（老请求无此字段 → 按历史语义只要 conv 钥）。
+                    "need_conv_key": bool(_ar.get("need_conv_key", True)),
+                    "need_agent_key": bool(_ar.get("need_agent_key", False)),
+                    "target_agent_id": str(_ar.get("target_agent_id") or ""),
                 }
     except Exception:
         pass
@@ -15822,16 +15830,24 @@ async def submit_conversation_access_decision(
         request_id, decision, requester, target,
     )
 
+    _agent_key_missing = False
     if decision == "approve":
         # 本次请求要哪几把钥：老请求没有 need_* 字段 → 按历史语义视作"要 conv 钥"（向后兼容）。
         _need_conv_key = bool(areq.get("need_conv_key", True))
         _need_agent_key = bool(areq.get("need_agent_key", False))
         if _need_conv_key and not target_wire:
             raise HTTPException(status_code=400, detail="approve 需带 target_k_conv_wire（D 的 K_conv 经 transport.pub 包）")
-        if _need_agent_key and not target_agent_wire:
-            raise HTTPException(
-                status_code=400,
-                detail="approve 需带 target_k_agent_wire（目标 bound agent 的 K_agent 经 transport.pub 包）")
+        # 目标 agent 的 K_agent 缺失时**不再硬 400**：老 core 的桌面端（renderer 只发最小 body、
+        # 解钥在 core，而 core 还没有 target K_agent 这条通路）会把用户卡在一句看不懂的英文 detail 上。
+        # 降级为：照常受理 approve、照常存 K_conv 那部分，只在回包里标明这把钥没拿到，让 agent 侧拿到
+        # 结构化信号（授权成功但目标 run 起不来），而不是把失败伪装成"提交失败"。
+        _agent_key_missing = bool(_need_agent_key and not target_agent_wire)
+        if _agent_key_missing:
+            logging.getLogger(__name__).warning(
+                "[conv-access] approve 缺 target_k_agent_wire（客户端未上送，多为老 core 桌面端）"
+                " req=%s requester=%s target=%s agent=%s —— 已受理授权但目标 run 仍会缺 K_agent",
+                request_id, requester, target, _norm_agent_id(areq.get("target_agent_id")),
+            )
         d_kconv = None
         if target_wire:
             # unwrap D 的 K_conv → keystash 暂存（一次性授权凭据，内核内存不落盘·零知识不破）。
@@ -15896,7 +15912,16 @@ async def submit_conversation_access_decision(
         asyncio.create_task(
             _spawn_user_interaction_resume_run(user_id, requester, requester_wire, requester_agent_wire)
         )
-    return {"ok": True, "status": areq["status"], "request_id": request_id}
+    _out: Dict[str, Any] = {"ok": True, "status": areq["status"], "request_id": request_id}
+    if decision == "approve" and _agent_key_missing:
+        _out["agent_key_missing"] = True
+        _out["target_agent_id"] = _norm_agent_id(areq.get("target_agent_id"))
+        _out["message"] = (
+            "授权已记下，但本次没有收到目标 agent 的密钥，所以目标对话的 run 仍然起不来。"
+            "这通常是桌面端的本地 core 版本偏旧（它还不会上送目标 agent 密钥）—— 升级客户端后重试即可；"
+            "网页端请刷新后重试。"
+        )
+    return _out
 
 
 @app.post("/api/conversations/{conversation_id}/subagent_view")
