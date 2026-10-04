@@ -183,26 +183,30 @@ def _hs_double_write_delete_conv(conv_id: str) -> None:
 
 
 def _hs_trim_orphan_msgs(conv_id: str, canonical_msg_ids: List[str]) -> None:
-    """_write_messages 完成一轮 dual-write 之后调用：从 SQLite messages 表删掉
-    所有 msg_id 不在 canonical 列表里的"残留"行。
+    """_write_messages 完成一轮 dual-write 之后调用：把 SQLite messages 表里所有
+    msg_id 不在 canonical 列表里的行**降级为 orphan**（is_canonical=0），而不是删除。
 
-    背景：step 13 之前 chat 走 Redis 直读，SQLite 这边写得脏不脏没人看；step 13
-    把 chat load 切到 hybrid_store 后，SQLite 必须是 canonical 真理。但
-    `_write_messages` 单条 INSERT OR REPLACE，从不删 trim 掉的旧 msg——regenerate
-    截断后会留 orphan 在 SQLite 里，下次 hybrid load 把它们当 canonical 全捞回来。
-    本函数在每轮 save 末尾按 canonical 列表反向清扫，让 SQLite 严格只剩当前
-    canonical。
+    背景：chat read 走 hybrid_store（SQLite canonical）。`_write_messages` 单条
+    INSERT OR REPLACE 只写当前 canonical；regenerate/截断后旧版本行会残留。
+    本函数在每轮 save 末尾把这些残留行标 is_canonical=0——它们**留在 SQLite 里**
+    作为分支历史/审计/硬找回的真理，而常规读（get_conv_messages 等）只取
+    is_canonical=1，所以旧版本不会被当 canonical 捞回来。
 
-    canonical_msg_ids 可空：意味"这个 conv 现在没消息"，全删。caller 必须给完整
-    list（_write_messages 由 save_merged_conversation 单调用、入参 messages 一定
-    是 conv 全量）。
+    （旧实现是 DELETE——那会让「Redis 有、SQLite 没有」的旧版本永远只活在 Redis、
+    挡住 Redis 退役为纯缓存。改为降级后 SQLite 成为真·全量 source of truth。）
+
+    canonical_msg_ids 可空：意味"这个 conv 现在没有效消息"，把全部行降级为 orphan。
+    caller 必须给完整 list（_write_messages 由 save_merged_conversation 单调用、
+    入参 messages 一定是 conv 全量）。只动当前 is_canonical=1 的行，已是 orphan 的不重写。
     """
     try:
         from infra.sqlite import transaction
         with transaction() as conn:
             if not canonical_msg_ids:
                 conn.execute(
-                    "DELETE FROM messages WHERE conversation_id = ?", (conv_id,)
+                    "UPDATE messages SET is_canonical = 0 "
+                    "WHERE conversation_id = ? AND is_canonical = 1",
+                    (conv_id,),
                 )
                 return
             # 避免 SQLite 表达式数上限（最多 ~999 个 ? 占位）：把 canonical 全集塞
@@ -214,12 +218,13 @@ def _hs_trim_orphan_msgs(conv_id: str, canonical_msg_ids: List[str]) -> None:
                 [(m,) for m in canonical_msg_ids],
             )
             conn.execute(
-                "DELETE FROM messages WHERE conversation_id = ? "
+                "UPDATE messages SET is_canonical = 0 WHERE conversation_id = ? "
+                "AND is_canonical = 1 "
                 "AND msg_id NOT IN (SELECT msg_id FROM _trim_canonical)",
                 (conv_id,),
             )
     except Exception as e:
-        _hs_logger.warning("dual-write trim orphan msgs failed cid=%s: %s", conv_id, e)
+        _hs_logger.warning("dual-write demote orphan msgs failed cid=%s: %s", conv_id, e)
 # ── end dual-write helpers ───────────────────────────────────────────────────
 
 # _msg_id：每条消息的唯一 redis key 标识，写一次定终生（一旦 _write_messages 给它分配，
