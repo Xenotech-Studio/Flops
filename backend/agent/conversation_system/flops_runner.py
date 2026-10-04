@@ -332,10 +332,27 @@ async def stage_authorization_suspend(
     if not suspend_tcid:
         return
     runner.runtime.mark_session_suspended(runner.session, marker)
+    # 手机提醒：safety 与 ask 早就有 need_confirm 推送，授权类（批量标题 / 档 B 对话访问）一直没有
+    # —— 用户在手机上对"agent 等你授权"完全无感。这是对称性漏洞而非设计选择，这里补齐。
+    try:
+        _kind = str((marker or {}).get("kind") or "")
+        _body = "有一个对话访问授权待你确认" if _kind == "conversation_access" else "有一批对话标题待你授权解密"
+        spawn_push(apns_push_event(
+            redis_clients.redis_client_user, runner.user_id,
+            kind="need_confirm",
+            title="Flops 等你授权",
+            body=_body,
+            conversation_id=runner.conversation_id,
+            extra={"kind": _kind},
+            dedup_ttl=30,
+        ))
+    except Exception:
+        pass
     try:
         await runner._persist_suspend_truncation(suspend_tcid)  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
     except Exception as _susp_e:
         logger.warning(f"[{runner.request_id}] suspend(authorization) save failed: {_susp_e}")
+    notify_pending_decision(runner, str((marker or {}).get("kind") or ""))
 
 
 def record_ask_user_question(
@@ -377,6 +394,7 @@ def stage_ask_user_question(runner: "FlopsRunner", tool_index: int, questions: L
             ensure_ascii=False)
     ]
     record_ask_user_question(runner, questions, tool_index, ASK_USER_QUESTION_TTL_SECONDS)
+    notify_pending_decision(runner, "ask_user_question")
 
 
 async def stage_safety_review(
@@ -497,6 +515,7 @@ async def stage_safety_review(
             except Exception as _susp_e:
                 logger.warning(f"[{runner.request_id}] suspend(sensitive) save failed: {_susp_e}")
 
+            notify_pending_decision(runner, "sensitive_review")
             runner.safety_suspend = True
             runner.safety_review_events.append(
                 _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id,
@@ -3701,6 +3720,29 @@ _conversation_summary_notifier: Any = None
 def set_conversation_summary_notifier(fn: Any) -> None:
     global _conversation_summary_notifier
     _conversation_summary_notifier = fn
+
+
+# 挂起待决策的**用户级**广播。授权类（access / titles）本来就在 server 侧发 inbox 事件，
+# 而 safety / ask 只发 run-SSE —— 后台触发的 run 撞上敏感确认或提问时，用户没开那个对话就
+# 完全看不到，那一轮一直挂着。这里补一条同通道的用户级提醒，让四类对齐。
+_pending_decision_notifier: Any = None
+
+
+def set_pending_decision_notifier(fn: Any) -> None:
+    global _pending_decision_notifier
+    _pending_decision_notifier = fn
+
+
+def notify_pending_decision(runner: "FlopsRunner", kind: str) -> None:
+    """告诉在线客户端"这条对话有一个待你决策的挂起"。best-effort，失败不影响挂起本身。"""
+    fn = _pending_decision_notifier
+    if fn is None:
+        return
+    try:
+        _t = asyncio.create_task(fn(runner.user_id, runner.conversation_id, kind))
+        _t.add_done_callback(lambda _f: _f.exception())
+    except Exception:
+        pass
 
 def _estimate_chat_tools_schema_l1_sizes(
     r: Any,

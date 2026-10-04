@@ -2636,6 +2636,7 @@ from agent.conversation_system.flops_runner import (
     set_sse_serializer as _set_flops_runner_sse_serializer,
     set_sidebar_refresh_notifier as _set_flops_runner_sidebar_notifier,
     set_conversation_summary_notifier as _set_flops_runner_summary_notifier,
+    set_pending_decision_notifier as _set_flops_runner_pending_decision_notifier,
 )
 
 
@@ -2985,6 +2986,7 @@ def startup_event() -> None:
     _set_flops_runner_conversation_store(_conversation_store)
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
     _set_flops_runner_summary_notifier(_inbox_sse_notify_conversation_summary)
+    _set_flops_runner_pending_decision_notifier(_inbox_sse_notify_pending_decision)
     # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
     # 无活跃 run 的后台任务场景；双发幂等——执行端对已结束任务的 terminate 是 no-op）
     _set_flops_runner_executor_cancel(_executor_cancel_inflight_for_conversation)
@@ -7453,6 +7455,134 @@ from agent.tools.sensitive.review import (
 )
 
 
+# ── 归一化决策出口（与下面四个 pending_* 并存，不动旧键）──────────────────────────
+# 为什么要这层：挂起的**底座**早已统一（内核 Runtime.mark_session_suspended 把 marker 连 kind
+# 一起写进 session 单槽 + apply_resume 按 kind 统一续跑），但**对外消费面**是四套：四个形状各异
+# 的 pending_* 键、四条提交路径、四种载荷。于是每个新前端都得把四类各实现一遍 —— 实测 CLI 实现了
+# **0 类**（只认一个事件名用来刷状态行，连 safety 都提交不了，那一轮就永远挂着）。
+#
+# 归一化后 headless 只认一个键：打印 prompt、按 options 让用户选、POST 到 submit.path 即可。
+#
+# needs 的准确语义是「**直连服务端**提交时调用方须自备的材料」（目标对话 K_conv、目标 agent
+# K_agent、批量标题明文）。**经 core 的调用方（CLI / 桌面端）可以忽略它** —— core 持 K_user，
+# 这些材料它自己就能解出来并补进 body（见 runtime_service 的四个决策方法）。所以 needs 非空
+# 不等于 headless 不能自助；它只约束 Web / Mobile 这类直连端。
+#
+# prompt / options 由服务端产出：文案集中一处，CLI 才能直接拿去用；图形端仍可用自己更精细的
+# 文案（它们读 detail 或旧键），这里只保证存在一份人话兜底。
+_PENDING_DECISION_SUBMIT: Dict[str, str] = {
+    "sensitive_review": "/api/conversations/{cid}/safety/decision",
+    "ask_user_question": "/api/conversations/{cid}/ask/answer",
+    "titles_authorization": "/api/conversations/{cid}/access/titles_decision",
+    "conversation_access": "/api/conversations/{cid}/access/decision",
+}
+
+_APPROVE_REJECT_LABELS: Dict[str, str] = {
+    "read": "允许本次读取",
+    "send": "允许本次发送",
+    "use_agent": "允许使用该 agent",
+}
+
+
+def _norm_decision_options(approve_label: str) -> List[Dict[str, str]]:
+    return [
+        {"value": "approve", "label": approve_label},
+        {"value": "reject", "label": "拒绝"},
+    ]
+
+
+def _build_pending_decision(
+    kind: str, conversation_id: str, detail: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """把某一类挂起的旧形状 detail 归一成统一的待决策对象。认不出的 kind 返回 None。"""
+    path_tpl = _PENDING_DECISION_SUBMIT.get(kind)
+    if not path_tpl:
+        return None
+    prompt = ""
+    options: List[Dict[str, str]] = []
+    needs: List[str] = []
+    request_id = str(detail.get("request_id") or detail.get("review_id") or "").strip()
+
+    if kind == "sensitive_review":
+        _cmd = str(detail.get("command") or "").strip()
+        _rv_raw = detail.get("review")
+        _rv: Dict[str, Any] = cast(Dict[str, Any], _rv_raw) if isinstance(_rv_raw, dict) else {}
+        _reason = str(_rv.get("reason") or "").strip()
+        prompt = "这个对话里的 agent 想执行一个高风险操作，需要你确认。"
+        if _cmd:
+            prompt += f"\n操作：{_cmd}"
+        if _reason:
+            prompt += f"\n安全检察员的判断：{_reason}"
+        options = _norm_decision_options("允许执行")
+    elif kind == "ask_user_question":
+        _qs = detail.get("questions")
+        _qlist = cast(List[Any], _qs) if isinstance(_qs, list) else []
+        prompt = (
+            f"这个对话里的 agent 有 {len(_qlist)} 个问题等你选择。"
+            if len(_qlist) != 1 else "这个对话里的 agent 有一个问题等你选择。"
+        )
+        _fd: Dict[str, Any] = (
+            cast(Dict[str, Any], _qlist[0]) if _qlist and isinstance(_qlist[0], dict) else {}
+        )
+        if _fd:
+            _qt = str(_fd.get("question") or _fd.get("header") or "").strip()
+            if _qt:
+                prompt += f"\n{_qt}"
+            _opts = _fd.get("options")
+            if len(_qlist) == 1 and isinstance(_opts, list):
+                for _o in cast(List[Any], _opts):
+                    _lbl = (
+                        str(cast(Dict[str, Any], _o).get("label") or "").strip()
+                        if isinstance(_o, dict) else str(_o).strip()
+                    )
+                    if _lbl:
+                        options.append({"value": _lbl, "label": _lbl})
+        # answers 是自由文本/标签拼接，没有 approve/reject 语义；多题时交给 detail.questions。
+    elif kind == "titles_authorization":
+        _n = int(detail.get("count") or 0)
+        prompt = (
+            f"这个对话里的 agent 想列出你的对话来定位，其中 {_n} 个是加密对话、标题服务端看不到。"
+            "同意后才会用你的密钥把这些标题解出来交给它（只给标题、不含内容）。"
+        )
+        options = _norm_decision_options("允许解密标题")
+        needs = ["titles"]
+    elif kind == "conversation_access":
+        _action = str(detail.get("action") or "read").strip()
+        _tgt = str(detail.get("target_conversation_id") or "").strip()
+        _reason2 = str(detail.get("reason") or "").strip()
+        if _action == "use_agent":
+            prompt = "这个对话里的 agent 想用另一个加密 agent 的身份新开一个子对话。"
+        elif _action == "send":
+            prompt = "这个对话里的 agent 想给另一条对话发消息并让它跑起来。"
+        else:
+            prompt = "这个对话里的 agent 想读取另一条加密对话的内容。"
+        prompt += "那把密钥只有你手里有，服务端解不开 —— 同意后客户端才会把它交出去（一次性，10 分钟内有效）。"
+        if _tgt:
+            prompt += f"\n目标对话：{_tgt}"
+        if _reason2:
+            prompt += f"\n理由：{_reason2}"
+        options = _norm_decision_options(_APPROVE_REJECT_LABELS.get(_action, "允许"))
+        if bool(detail.get("need_conv_key", True)):
+            needs.append("target_k_conv")
+        if bool(detail.get("need_agent_key", False)):
+            needs.append("target_k_agent")
+
+    return {
+        "kind": kind,
+        "request_id": request_id,
+        "tool_call_id": str(detail.get("tool_call_id") or ""),
+        "tool_name": str(detail.get("tool_name") or ""),
+        "prompt": prompt,
+        "options": options,
+        "needs": needs,
+        # 经 core 的调用方（CLI / 桌面端）不必自备 needs 里的材料，core 会解并补进 body。
+        "core_autofills_needs": True,
+        "submit": {"path": path_tpl.format(cid=conversation_id), "method": "POST"},
+        # 该 kind 的原始载荷（= 对应旧键内容），供需要细节的图形端用，免得再读一遍旧键。
+        "detail": detail,
+    }
+
+
 def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation_id: str) -> None:
     """把当前挂起态投影进会话读响应（GET 全量 + /meta 共用），供客户端刷新/服务重启后重建可点的
     内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出这些卡。
@@ -7535,6 +7665,20 @@ def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation
                     "need_agent_key": bool(_ar.get("need_agent_key", False)),
                     "target_agent_id": str(_ar.get("target_agent_id") or ""),
                 }
+        # 归一化出口：从上面刚落的那个旧键派生，不再读一次 redis，也天然继承"status==pending"门禁。
+        # 挂起槽是单数（内核 marker 写 session 单字段），所以这里是单对象而非数组。
+        _legacy_key = {
+            "sensitive_review": "pending_safety_review",
+            "ask_user_question": "pending_ask_user_question",
+            "titles_authorization": "pending_titles_authorization",
+            "conversation_access": "pending_conversation_access",
+        }.get(kind)
+        if _legacy_key:
+            _d = out.get(_legacy_key)
+            if isinstance(_d, dict):
+                _nd = _build_pending_decision(kind, conversation_id, cast(Dict[str, Any], _d))
+                if _nd is not None:
+                    out["pending_decision"] = _nd
     except Exception:
         pass
 from agent.tools.executor_memory import (
@@ -10396,6 +10540,26 @@ async def _reap_dead_bg_tasks_for_device(
             )
         except Exception as _e:
             logger.warning(f"reap notify task_status(disconnected) failed task={task_id}: {_e}")
+
+
+async def _inbox_sse_notify_pending_decision(
+    user_id: str, conversation_id: str, kind: str
+) -> None:
+    """挂起待决策的**用户级**提醒（四类对齐用）。
+
+    授权类（conversation_access / titles_authorization）本就在发起处单独发了带载荷的
+    conversation_access_request / conversation_titles_request 事件；safety / ask 此前只有
+    run-SSE —— 后台触发的 run 撞上敏感确认或提问时，用户没打开那个对话就完全看不到，那一轮
+    一直挂着等不到人。这里补一条**不带任何敏感载荷**的轻提醒：只说"哪条对话有一个什么类型的
+    待决策"，客户端据此去拉 GET 会话（那里有 pending_decision 的完整投影）。
+    不带载荷也就不会在加密对话上泄漏内容。"""
+    payload: Dict[str, Any] = {
+        "type": "pending_decision_waiting",
+        "conversation_id": str(conversation_id or ""),
+        "kind": str(kind or ""),
+    }
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
 
 
 async def _inbox_sse_notify_sidebar_refresh(

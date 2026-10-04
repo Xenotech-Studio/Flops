@@ -4248,6 +4248,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           if (b?.type === 'tool' && String(b.tool_call_id || '') === tcid && b.status !== 'awaiting_confirmation') {
             changed = true;
             return {
+              // P0 归一化出口：统一卡片优先用它的 prompt/options（没有则回退旧字段）
+              pending_decision: conversation?.pending_decision || undefined,
               ...b,
               status: 'awaiting_confirmation',
               review_id: psr.review_id,
@@ -4297,7 +4299,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const blocks = msg.blocks.map((b) => {
           if (b?.type === 'tool' && String(b.tool_call_id || '') === tcid && b.status !== 'awaiting_authorization') {
             changed = true;
-            return { ...b, status: 'awaiting_authorization', auth_request: authReq, authorization_error: '' };
+            return { ...b, status: 'awaiting_authorization', auth_request: authReq,
+              // P0 归一化出口：有就挂上，统一卡片优先用它的 prompt/options（没有则回退旧字段）
+              pending_decision: conversation?.pending_decision || undefined,
+              authorization_error: '' };
           }
           return b;
         });
