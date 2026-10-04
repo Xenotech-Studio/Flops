@@ -9,15 +9,26 @@ refresh from repeatedly SCANing the user database.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any, DefaultDict, Dict, Iterable, List, Mapping, Optional, Tuple, cast
+from typing import Any, Callable, DefaultDict, Dict, Iterable, List, Mapping, Optional, Tuple, cast
+
+from infra.sqlite import get_conn
 
 
+# Freshness is deliberately short, but the snapshot itself lives longer in
+# Redis.  The latter is essential: this product runs uvicorn with --reload,
+# so a process-local cache alone is lost whenever somebody edits Python.
 _CACHE_TTL_SECONDS = 300
+_PERSISTENT_CACHE_RETENTION_SECONDS = 24 * 60 * 60
+_REFRESH_LOCK_TTL_SECONDS = 120
+_PROGRESS_TTL_SECONDS = 180
+_DONE_PROGRESS_TTL_SECONDS = 30
+_PROGRESS_UPDATE_MIN_INTERVAL_SECONDS = 0.25
 _SCAN_COUNT = 2_000
 _MGET_BATCH = 500
 _LOCAL_TZ = timezone(timedelta(hours=8))
@@ -32,6 +43,126 @@ _LAYER_PATHS: Tuple[Tuple[str, str], ...] = (
 )
 _cache_lock = threading.Lock()
 _cache: Dict[Tuple[int, str], Tuple[float, Dict[str, Any]]] = {}
+
+
+def _persistent_cache_key(days: int, model_filter: str) -> str:
+    """A shared key without putting a potentially arbitrary query value in Redis."""
+    model_digest = hashlib.sha256(model_filter.encode("utf-8")).hexdigest()[:16]
+    # v2 adds available_models; old v1 snapshots deliberately cannot make the
+    # selector stable after a filtered response.
+    return f"admin:llm_analytics:v2:{days}:{model_digest}"
+
+
+def _persistent_lock_key(cache_key: str) -> str:
+    return f"{cache_key}:refreshing"
+
+
+def _progress_key(cache_key: str) -> str:
+    return f"{cache_key}:progress"
+
+
+def _decode_snapshot(raw: Any) -> Optional[Tuple[float, Dict[str, Any]]]:
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if not isinstance(raw, str):
+        return None
+    try:
+        container = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(container, dict):
+        return None
+    generated_at = _number(container.get("generated_at"))
+    payload = container.get("payload")
+    if generated_at is None or not isinstance(payload, dict):
+        return None
+    return generated_at, cast(Dict[str, Any], payload)
+
+
+def _read_persistent_snapshot(redis_client: Any, cache_key: str) -> Optional[Tuple[float, Dict[str, Any]]]:
+    try:
+        return _decode_snapshot(redis_client.get(cache_key))
+    except Exception:
+        # The dashboard should retain its original local-cache behaviour if a
+        # Redis operation is transiently unavailable; its source scan will
+        # surface the real connection error if Redis is actually down.
+        return None
+
+
+def _write_persistent_snapshot(redis_client: Any, cache_key: str, payload: Dict[str, Any]) -> None:
+    container = {"generated_at": time.time(), "payload": payload}
+    try:
+        redis_client.set(
+            cache_key,
+            json.dumps(container, ensure_ascii=False, separators=(",", ":")),
+            ex=_PERSISTENT_CACHE_RETENTION_SECONDS,
+        )
+    except Exception:
+        # The in-process result is still useful; do not fail an otherwise
+        # successful admin request only because the cross-reload cache failed.
+        return
+
+
+def _remember_local(key: Tuple[int, str], payload: Dict[str, Any]) -> None:
+    with _cache_lock:
+        _cache[key] = (time.monotonic(), payload)
+
+
+def _with_cache_info(payload: Dict[str, Any], *, tier: str, age_seconds: float, stale: bool = False,
+                     refreshing: bool = False) -> Dict[str, Any]:
+    answer = dict(payload)
+    answer["cache"] = {
+        "hit": tier != "cold",
+        "tier": tier,
+        "age_seconds": round(max(0.0, age_seconds), 1),
+        "stale": stale,
+        "refreshing": refreshing,
+    }
+    return answer
+
+
+def _try_acquire_refresh_lock(redis_client: Any, lock_key: str) -> bool:
+    try:
+        return bool(redis_client.set(lock_key, "1", nx=True, ex=_REFRESH_LOCK_TTL_SECONDS))
+    except Exception:
+        return False
+
+
+def _release_refresh_lock(redis_client: Any, lock_key: str) -> None:
+    try:
+        redis_client.delete(lock_key)
+    except Exception:
+        pass
+
+
+def _write_progress(redis_client: Any, progress_key: str, payload: Dict[str, Any], *, done: bool = False) -> None:
+    """Publish numeric-only, short-lived scan progress for the admin UI."""
+    try:
+        redis_client.set(
+            progress_key,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            ex=_DONE_PROGRESS_TTL_SECONDS if done else _PROGRESS_TTL_SECONDS,
+        )
+    except Exception:
+        # Progress is observational only; a Redis hiccup must not abort the
+        # aggregation that is producing the actual dashboard response.
+        return
+
+
+def get_llm_analytics_progress(redis_client: Any, days: int = 7, model_filter: str = "") -> Dict[str, Any]:
+    """Read the current per-query progress record, without inspecting messages."""
+    days = max(1, min(int(days), 31))
+    model_filter = str(model_filter or "").strip()
+    try:
+        raw = redis_client.get(_progress_key(_persistent_cache_key(days, model_filter)))
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        payload = json.loads(raw) if isinstance(raw, str) else None
+    except Exception:
+        payload = None
+    if not isinstance(payload, dict):
+        return {"active": False}
+    return cast(Dict[str, Any], payload)
 
 
 def _number(value: Any) -> Optional[float]:
@@ -99,7 +230,12 @@ def _new_model_row() -> Dict[str, Any]:
     }
 
 
-def _aggregate(redis_client: Any, days: int, model_filter: str) -> Dict[str, Any]:
+def _aggregate(
+    redis_client: Any,
+    days: int,
+    model_filter: str,
+    progress_callback: Optional[Callable[[int, Optional[int], int, int, bool], None]] = None,
+) -> Dict[str, Any]:
     now = datetime.now(_LOCAL_TZ)
     start = now - timedelta(days=days)
     start_ts = start.timestamp()
@@ -114,12 +250,39 @@ def _aggregate(redis_client: Any, days: int, model_filter: str) -> Dict[str, Any
     layer_totals: DefaultDict[str, float] = defaultdict(float)
     daily: DefaultDict[str, DefaultDict[str, float]] = defaultdict(lambda: defaultdict(float))
     model_rows: DefaultDict[str, Dict[str, Any]] = defaultdict(_new_model_row)
+    # This is deliberately collected before applying model_filter.  The UI
+    # selector must remain stable after selecting one model.
+    available_models = set()
 
-    cursor: Any = 0
+    try:
+        # 数据源改为 SQLite（SoT）——message:* body 已退役，不再扫 Redis。
+        scan_total_estimate = int(get_conn().execute(
+            "SELECT COUNT(*) FROM messages WHERE is_canonical = 1 AND metadata_json LIKE '%\"llm\"%'"
+        ).fetchone()[0])
+    except Exception:
+        scan_total_estimate = None
+    scanned_keys = 0
+    if progress_callback:
+        progress_callback(scanned_keys, scan_total_estimate, all_llm, in_range_llm, False)
+
+    # 数据源：SQLite messages.metadata_json（SoT）。message:* body 已退役。
+    # 只计 is_canonical=1（有效轮）；orphan（regenerate/截断丢弃的旧轮）不计，避免 token 重复累计。
+    # 把每行 (metadata_json, created_at) 重组成 legacy message blob 形态的 JSON 串喂给原聚合逻辑，
+    # 保持下方聚合体与进度回调完全不变（只换数据来源）。
+    _cur = get_conn().execute(
+        "SELECT metadata_json, created_at FROM messages "
+        "WHERE is_canonical = 1 AND metadata_json LIKE '%\"llm\"%'"
+    )
     while True:
-        cursor, keys = redis_client.scan(cursor=cursor, match="message:*", count=_SCAN_COUNT)
-        for offset in range(0, len(keys), _MGET_BATCH):
-            for raw in redis_client.mget(keys[offset:offset + _MGET_BATCH]):
+        _rows = _cur.fetchmany(_SCAN_COUNT)
+        if not _rows:
+            break
+        for offset in range(0, len(_rows), _MGET_BATCH):
+            batch = _rows[offset:offset + _MGET_BATCH]
+            for raw in (
+                '{"metadata":' + (mj or "null") + ',"created_at":' + json.dumps(ca) + "}"
+                for (mj, ca) in batch
+            ):
                 if not raw:
                     continue
                 try:
@@ -142,6 +305,7 @@ def _aggregate(redis_client: Any, days: int, model_filter: str) -> Dict[str, Any
                 if timestamp is None or timestamp < start_ts:
                     continue
                 model = _market_model(llm.get("model"))
+                available_models.add(model)
                 if model_filter and model != model_filter:
                     continue
                 in_range_llm += 1
@@ -183,8 +347,12 @@ def _aggregate(redis_client: Any, days: int, model_filter: str) -> Dict[str, Any
                     row["relative_errors"].append(relative)
                     daily[day]["residual_sum"] += residual
                     daily[day]["residual_count"] += 1
-        if cursor == 0 or cursor == "0":
-            break
+            scanned_keys += len(batch)
+            if progress_callback:
+                progress_callback(scanned_keys, scan_total_estimate, all_llm, in_range_llm, False)
+
+    if progress_callback:
+        progress_callback(scanned_keys, scan_total_estimate, all_llm, in_range_llm, True)
 
     budget_total = sum(layer_totals.values())
     budget: List[Dict[str, Any]] = []
@@ -245,24 +413,147 @@ def _aggregate(redis_client: Any, days: int, model_filter: str) -> Dict[str, Any
             "relative_error_p90": _round(_percentile(relative_errors, .9), 5),
         },
         "budget": budget, "trends": trends, "models": models,
+        "available_models": sorted(available_models),
         "scan": {"all_llm_records_seen": all_llm, "cache_ttl_seconds": _CACHE_TTL_SECONDS},
     }
 
 
+def _refresh_snapshot(
+    redis_client: Any,
+    days: int,
+    model_filter: str,
+    local_key: Tuple[int, str],
+    persistent_key: str,
+    lock_key: str,
+) -> Dict[str, Any]:
+    """Do the expensive scan once, then publish the numeric result to both tiers."""
+    progress_key = _progress_key(persistent_key)
+    last_emit_at = 0.0
+    last_percent: Optional[int] = None
+
+    def report_progress(scanned: int, total_estimate: Optional[int], llm_seen: int,
+                        in_range: int, done: bool) -> None:
+        nonlocal last_emit_at, last_percent
+        if done:
+            percent = 100
+        elif total_estimate and total_estimate > 0:
+            # DBSIZE includes a small number of non-message keys, so it is an
+            # upper-bound estimate rather than a promise of exact completion.
+            percent = min(99, max(0, int(scanned * 100 / total_estimate)))
+        else:
+            percent = 0
+        now = time.monotonic()
+        if not done and percent == last_percent and now - last_emit_at < _PROGRESS_UPDATE_MIN_INTERVAL_SECONDS:
+            return
+        last_emit_at = now
+        last_percent = percent
+        _write_progress(redis_client, progress_key, {
+            "active": not done,
+            "stage": "complete" if done else "scanning",
+            "percent": percent,
+            "scanned_keys": scanned,
+            "estimated_total_keys": total_estimate,
+            "llm_metadata_seen": llm_seen,
+            "in_range_records": in_range,
+        }, done=done)
+
+    try:
+        answer = _aggregate(redis_client, days, model_filter, progress_callback=report_progress)
+        _remember_local(local_key, answer)
+        _write_persistent_snapshot(redis_client, persistent_key, answer)
+        return answer
+    except Exception:
+        _write_progress(redis_client, progress_key, {
+            "active": False, "stage": "failed", "percent": 0,
+        }, done=True)
+        raise
+    finally:
+        _release_refresh_lock(redis_client, lock_key)
+
+
+def _start_background_refresh(
+    redis_client: Any,
+    days: int,
+    model_filter: str,
+    local_key: Tuple[int, str],
+    persistent_key: str,
+    lock_key: str,
+) -> None:
+    # A stale analytics snapshot is far more useful than a 20–30 second blank
+    # page.  The Redis NX lock makes this single-flight across reload workers.
+    worker = threading.Thread(
+        target=_refresh_snapshot,
+        args=(redis_client, days, model_filter, local_key, persistent_key, lock_key),
+        name="llm-analytics-refresh",
+        daemon=True,
+    )
+    worker.start()
+
+
 def get_llm_analytics(redis_client: Any, days: int = 7, model_filter: str = "", force: bool = False) -> Dict[str, Any]:
-    """Return a cached numeric snapshot.  Call this from a thread, not an ASGI loop."""
+    """Return an aggregate-only snapshot without repeatedly SCANing Redis.
+
+    Call this from a thread, not an ASGI loop.  Fresh snapshots use the local
+    cache first.  A Redis-backed snapshot survives ``uvicorn --reload`` and
+    separate workers; once it is older than five minutes it is returned
+    immediately while exactly one background worker refreshes it.
+    """
     days = max(1, min(int(days), 31))
     model_filter = str(model_filter or "").strip()
-    key = (days, model_filter)
-    now = time.monotonic()
-    with _cache_lock:
-        cached = _cache.get(key)
-        if cached and not force and now - cached[0] < _CACHE_TTL_SECONDS:
-            answer = dict(cached[1])
-            answer["cache"] = {"hit": True, "age_seconds": round(now - cached[0], 1)}
-            return answer
-        answer = _aggregate(redis_client, days, model_filter)
-        _cache[key] = (now, answer)
-    returned = dict(answer)
-    returned["cache"] = {"hit": False, "age_seconds": 0}
-    return returned
+    local_key = (days, model_filter)
+    persistent_key = _persistent_cache_key(days, model_filter)
+    lock_key = _persistent_lock_key(persistent_key)
+    now_monotonic = time.monotonic()
+
+    if not force:
+        with _cache_lock:
+            cached = _cache.get(local_key)
+        if cached and now_monotonic - cached[0] < _CACHE_TTL_SECONDS:
+            return _with_cache_info(
+                cached[1], tier="memory", age_seconds=now_monotonic - cached[0]
+            )
+
+        persistent = _read_persistent_snapshot(redis_client, persistent_key)
+        if persistent:
+            generated_at, payload = persistent
+            age = time.time() - generated_at
+            if age < _CACHE_TTL_SECONDS:
+                _remember_local(local_key, payload)
+                return _with_cache_info(payload, tier="redis", age_seconds=age)
+
+            refreshing = _try_acquire_refresh_lock(redis_client, lock_key)
+            if refreshing:
+                _start_background_refresh(
+                    redis_client, days, model_filter, local_key, persistent_key, lock_key
+                )
+            return _with_cache_info(
+                payload, tier="redis", age_seconds=age, stale=True, refreshing=refreshing
+            )
+
+    # No snapshot exists yet (or an administrator explicitly requested a
+    # refresh).  This is the only request path that waits for the full SCAN.
+    # An explicit refresh intentionally bypasses the five-minute freshness
+    # window, but still republishes a shared snapshot for all workers.
+    lock_acquired = _try_acquire_refresh_lock(redis_client, lock_key)
+    if not lock_acquired and not force:
+        # Another worker is generating the first snapshot.  Wait for that
+        # result rather than letting concurrent page opens multiply a full-db
+        # scan.  A timeout falls back to this request's own scan for liveness.
+        deadline = time.monotonic() + _REFRESH_LOCK_TTL_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(0.2)
+            persistent = _read_persistent_snapshot(redis_client, persistent_key)
+            if persistent:
+                generated_at, payload = persistent
+                age = time.time() - generated_at
+                _remember_local(local_key, payload)
+                return _with_cache_info(payload, tier="redis", age_seconds=age)
+        lock_acquired = _try_acquire_refresh_lock(redis_client, lock_key)
+
+    # If Redis locking itself is unavailable, retain the previous behaviour:
+    # a successful request still returns a result instead of failing closed.
+    answer = _refresh_snapshot(
+        redis_client, days, model_filter, local_key, persistent_key,
+        lock_key if lock_acquired else "",
+    )
+    return _with_cache_info(answer, tier="cold", age_seconds=0)
