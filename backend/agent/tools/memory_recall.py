@@ -26,7 +26,18 @@ from agent.identity_system.storage import (
     resolve_conversation_bound_agent_id,
 )
 from agent.llm_system.auxiliary_model import auxiliary_task_litellm_bundle
-from agent.conversation_system.store import load_merged_conversation, parse_conversation_key
+from agent.conversation_system.store import parse_conversation_key
+from agent.conversation_system.data import hybrid_store as _hybrid
+
+
+def load_merged_conversation(redis_client: Any, conv_key: str) -> Optional[Dict[str, Any]]:
+    """读合并态对话 —— 已从 legacy Redis message:* 切到 SQLite（hybrid_store，SoT）。
+    保留 (redis_client, conv_key) 签名让 5 处调用零改动。"""
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return None
+    uid, cid = parsed
+    return _hybrid.load_merged_conversation(redis_client, uid, cid)
 from agent.tools.output_truncate import truncate_tool_output
 
 _MAX_KEYWORDS = 12

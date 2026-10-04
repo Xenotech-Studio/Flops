@@ -51,9 +51,9 @@ from .store import (
     compaction_data_key,
     compaction_order_key,
     conversation_meta_key,
-    message_data_key,
     message_order_key,
 )
+from agent.conversation_system.data import message as _message_data
 
 
 __all__ = [
@@ -284,13 +284,9 @@ def _read_source_messages_and_compactions(
         mid = _decode_redis(raw_mid) or ""
         if not mid:
             continue
-        blob = _decode_redis(r.get(message_data_key(user_id, src_cid, mid)))
-        if not blob:
-            continue
-        try:
-            one = json.loads(blob)
-        except json.JSONDecodeError:
-            continue
+        # message:* body 已退役，源消息体从 SQLite(SoT) 读 raw stored 形态（含密文，
+        # _row_to_dict 不解密，正好供 fork 原样复制）；顺序仍走 Redis message_order。
+        one = _message_data.get_message(src_cid, mid)
         if isinstance(one, dict):
             messages.append(cast(Dict[str, Any], one))
 
@@ -386,10 +382,8 @@ def _write_new_conv_pipeline(
     for idx, m in enumerate(messages):
         m["_msg_index"] = idx
         mid = m["_msg_id"]
-        pipe.set(
-            message_data_key(user_id, new_cid, mid),
-            json.dumps(m, ensure_ascii=False),
-        )
+        # message:* body 已退役：不写 Redis 消息体（SQLite 双写在下方补齐，读走 SQLite）。
+        # 仍维护 message_order（写路径承重件）。
         pipe.rpush(order_k, mid)
 
     # 3. compactions

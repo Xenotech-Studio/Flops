@@ -36,6 +36,7 @@ from agent.conversation_system.message_crypto import (
 # 所有 Redis 写完之后追加一次 SQLite 写。失败只打 warning，绝不抛——
 # Redis 路径是主，SQLite 落地是副。后续 contract 阶段才会反过来。
 from agent.conversation_system.data import hybrid_store as _hs
+from agent.conversation_system.data import message as _message_data
 
 _hs_logger = logging.getLogger("flops.store.dualwrite")
 logger = logging.getLogger(__name__)
@@ -320,9 +321,9 @@ def _stored_preview_messages(
             continue
         if encrypted and kconv is None:
             continue
-        raw = _decode_redis(r.get(message_data_key(user_id, conversation_id, stored_ids[index])))
+        # 从 SQLite（SoT）读既存消息体做预览——message:* body 已退役。
+        message = _message_data.get_message(conversation_id, stored_ids[index])
         try:
-            message = json.loads(raw) if raw else None
             if encrypted and isinstance(message, dict) and kconv is not None:
                 message = decrypt_message_for_use(cast(Dict[str, Any], message), kconv)
             yield message
@@ -818,23 +819,19 @@ def _persist_one_message(
     stored = dict(msg)
     if encrypted:
         stored = encrypt_message_for_storage(stored, kconv)
-    mk = message_data_key(user_id, conversation_id, msg_id)
     if encrypted:
-        # Ratchet 防御：覆盖写前看一眼 Redis 旧值，密文字段被清空时拷回，防丢。
+        # Ratchet 防御：覆盖写前看一眼 **SQLite（SoT）** 旧值，密文字段被清空时拷回，防丢。
+        # 原先读 Redis message:* body；body 已退役（读全切 SQLite），改从 SQLite 读既存消息——
+        # SoT 恒有密文，且与本函数下面的 SQLite 双写同口径。get_message 返回的 row dict
+        # 带 content_ciphertext/tool_calls_ciphertext/... 与 ENCRYPTED_FIELDS 对齐。
         try:
-            old_blob = r.get(mk)
+            old_existing = _message_data.get_message(conversation_id, msg_id)
         except Exception:
-            old_blob = None
-        if old_blob:
-            try:
-                old_existing = json.loads(
-                    old_blob.decode("utf-8") if isinstance(old_blob, bytes) else old_blob
-                )
-            except json.JSONDecodeError:
-                old_existing = None
-            if isinstance(old_existing, dict):
-                stored = merge_preexisting_ciphertext(stored, cast(Dict[str, Any], old_existing))
-    exe.set(mk, json.dumps(stored, ensure_ascii=False))
+            old_existing = None
+        if isinstance(old_existing, dict):
+            stored = merge_preexisting_ciphertext(stored, cast(Dict[str, Any], old_existing))
+    # message:* body 已退役：不再写 Redis 消息体（读全切 SQLite/hybrid_store）。
+    # 仍维护 message_order（写路径 truncate/prefix 的承重件）+ SQLite 双写（SoT）。
     if push_order:
         exe.rpush(order_k, msg_id)
     _hs_double_write_msg(user_id, conversation_id, stored, idx)

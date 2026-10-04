@@ -49,11 +49,25 @@ from agent.llm_system.visual_widget_wire import (
 )
 from agent.conversation_system.store import (
     append_compaction_record_and_set_active,
-    load_merged_conversation,
+    parse_conversation_key,
     update_root_meta_active_summary_id,
 )
+from agent.conversation_system.data import hybrid_store as _hybrid
 
 logger = logging.getLogger(__name__)
+
+
+def load_merged_conversation(redis_client: Any, conv_key: str) -> Optional[Dict[str, Any]]:
+    """读合并态对话 —— 已从 legacy Redis message:* 切到 SQLite（hybrid_store，SoT）。
+
+    保留 ``(redis_client, conv_key)`` 签名让既有调用零改动；内部解析 uid/cid 后走
+    ``hybrid_store.load_merged_conversation``（SQLite canonical + Redis conv 缓存）。
+    """
+    parsed = parse_conversation_key(conv_key)
+    if not parsed:
+        return None
+    uid, cid = parsed
+    return _hybrid.load_merged_conversation(redis_client, uid, cid)
 
 try:
     import config as _flops_config
