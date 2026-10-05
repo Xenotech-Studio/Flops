@@ -6,6 +6,7 @@ import httpx
 import logging
 import os
 from typing import Any, Dict, List, Optional, cast
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -561,3 +562,25 @@ async def delete_project_in_flowtask(project_id: str) -> Dict[str, Any]:
             logger.error(f"调用 FlowTaskServer API 失败: {e}")
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
+
+
+async def get_task_events_from_flowtask(
+    user_id: str, access_token: str, scope: str, entity_id: str,
+    *, limit: int = 50, cursor: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Phase 1 event queries; propagate auth and upstream error status to the gateway."""
+    if scope not in {"tasks", "projects"}:
+        raise ValueError("Invalid history scope")
+    params: Dict[str, Any] = {"user_id": user_id, "access_token": access_token, "limit": limit}
+    if cursor:
+        params["cursor"] = cursor
+    async with httpx.AsyncClient(trust_env=False) as client:
+        response = await client.get(
+            f"{FLOWTASK_SERVER_URL}/api/{scope}/{quote(entity_id, safe='')}/events",
+            params=params, timeout=15.0,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("Invalid history response")
+        return cast(Dict[str, Any], result)

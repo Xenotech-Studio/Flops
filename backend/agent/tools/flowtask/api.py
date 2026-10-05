@@ -22,6 +22,7 @@ GET    /api/flowtask/allocate_task_ids
 WS     /api/flowtask/ws/project/{project_id}
 """
 import asyncio
+import httpx
 import json
 import logging
 import uuid
@@ -55,6 +56,7 @@ from agent.tools.flowtask.client import (
     update_project_in_flowtask,
     get_projects_from_flowtask,
     get_tasks_from_flowtask,
+    get_task_events_from_flowtask,
     move_task_to_project_in_flowtask,
     update_task_in_flowtask,
 )
@@ -1168,3 +1170,36 @@ async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str) -> Non
                 pass
 
     await run_proxy()
+
+
+async def _flowtask_events_page(user_id: str, scope: str, entity_id: str,
+                               limit: int, cursor: Optional[str]) -> Dict[str, Any]:
+    token = get_user_access_token(user_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
+    try:
+        return await get_task_events_from_flowtask(user_id, token, scope, entity_id,
+                                                  limit=limit, cursor=cursor)
+    except httpx.HTTPStatusError as exc:
+        # Do not include upstream request URLs (they contain an access token).
+        status = exc.response.status_code
+        raise HTTPException(status_code=status if status in {400, 401, 403, 404, 422} else 502,
+                            detail="无法读取任务流水") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="任务流水服务暂不可用") from exc
+
+
+@router.get("/api/flowtask/tasks/{task_id}/events")
+async def list_flowtask_task_events(task_id: str,
+                                   limit: int = Query(default=50, ge=1, le=200),
+                                   cursor: Optional[str] = Query(default=None),
+                                   user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    return await _flowtask_events_page(user_id, "tasks", task_id, limit, cursor)
+
+
+@router.get("/api/flowtask/projects/{project_id}/events")
+async def list_flowtask_project_events(project_id: str,
+                                      limit: int = Query(default=50, ge=1, le=200),
+                                      cursor: Optional[str] = Query(default=None),
+                                      user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    return await _flowtask_events_page(user_id, "projects", project_id, limit, cursor)
