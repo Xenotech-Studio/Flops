@@ -93,7 +93,8 @@ def test_same_agent_reuses_ambient():
     tok = set_active_kagent(KAGENT)
     try:
         k, st = server._resolve_kagent_for_target(UID, a, b, aid)
-        assert st == "resolved" and k == KAGENT, "同 agent 应直接复用 ambient，不弹授权"
+        assert st == "resolved_same_agent" and k == KAGENT, "同 agent 应直接复用 ambient，不弹授权"
+        assert server._kagent_authz(st) == server.AUTHZ_NOT_REQUIRED, "同 agent 复用不算用户授权"
     finally:
         clear_active_kagent(tok); _cleanup([a, b], [aid])
 
@@ -110,7 +111,7 @@ def test_implicit_default_normalizes_to_same_agent():
     tok = set_active_kagent(KAGENT)
     try:
         k, st = server._resolve_kagent_for_target(UID, a, b, "default")
-        assert st == "resolved" and k == KAGENT, "隐式 default 必须归一化成同 agent 复用"
+        assert st == "resolved_same_agent" and k == KAGENT, "隐式 default 必须归一化成同 agent 复用"
     finally:
         clear_active_kagent(tok); _cleanup([a, b])
 
@@ -124,7 +125,7 @@ def test_same_agent_falls_back_to_conv_keystash():
     _keystash.put(na, KAGENT, ttl_seconds=300)
     try:
         k, st = server._resolve_kagent_for_target(UID, a, b, aid)
-        assert st == "resolved" and k == KAGENT
+        assert st == "resolved_same_agent" and k == KAGENT
     finally:
         _cleanup([a, b], [aid])
 
@@ -142,7 +143,8 @@ def test_cross_agent_needs_authorization_then_one_time_grant():
         # 模拟用户批准：/access/decision 把目标 K_agent 放进一次性凭据
         _keystash.put(name, b"B" * 32, ttl_seconds=300)
         k2, st2 = server._resolve_kagent_for_target(UID, a, b, aid_b)
-        assert st2 == "resolved" and k2 == b"B" * 32
+        assert st2 == "resolved_just_granted" and k2 == b"B" * 32
+        assert server._kagent_authz(st2) == server.AUTHZ_JUST_GRANTED, "一次性凭据命中=用户刚批准"
         # take 语义：取出即删 → 再解一次又回到要授权
         k3, st3 = server._resolve_kagent_for_target(UID, a, b, aid_b)
         assert st3 == "needs_authorization", "一次性凭据必须用完即失效"
@@ -181,7 +183,8 @@ def test_target_own_conv_keystash_bridge():
     _keystash.put(nb, b"T" * 32, ttl_seconds=300)
     try:
         k, st = server._resolve_kagent_for_target(UID, a, b, aid_b)
-        assert st == "resolved" and k == b"T" * 32
+        assert st == "resolved_target_stash" and k == b"T" * 32
+        assert server._kagent_authz(st) == server.AUTHZ_NOT_REQUIRED, "目标自己的寄存钥不是用户授权"
     finally:
         _cleanup([a, b], [aid_a, aid_b])
 

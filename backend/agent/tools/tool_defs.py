@@ -270,7 +270,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_continue",
-            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。\n\n**track 必填（每次显式选择、不继承上次）：请按任务性质选——需要立即拿到结果继续当前对话用 sync；长任务放后台、完成时要被通知用 notify；放后台且不关心回执用 none。不传会直接报错。** （上一轮是 notify 起的、想接着后台跑，就再传一次 notify，不会自动沿用。）\n\n需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track 三档语义（同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor/codex）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。flops 型只支持 notify/none（不支持 sync）。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**缺钥时**（目标是无钥的加密对话，或目标绑了本对话没有密钥的加密 agent）→ 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。目标与本对话绑同一 agent 时会自动复用本对话已有的 agent 密钥，不打扰用户。",
+            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。\n\n**track 必填（每次显式选择、不继承上次）：请按任务性质选——需要立即拿到结果继续当前对话用 sync；长任务放后台、完成时要被通知用 notify；放后台且不关心回执用 none。不传会直接报错。** （上一轮是 notify 起的、想接着后台跑，就再传一次 notify，不会自动沿用。）\n\n需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track 三档语义（同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor/codex）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。flops 型只支持 notify/none（不支持 sync）。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**缺钥时**（目标是无钥的加密对话，或目标绑了本对话没有密钥的加密 agent）→ 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。目标与本对话绑同一 agent 时会自动复用本对话已有的 agent 密钥，不打扰用户。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -319,7 +319,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_get_session",
-            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude/codex→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。\n\n**flops 型（读任意 Flops 对话）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 或 list_conversations 找到 id）。返回其尾部消息内容。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接返回内容；**无钥的加密对话** → 本次调用会**挂起本轮**并请求用户在客户端授权，批准后自动续跑并把内容作为返回值给你、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。这条路径取代了旧的 request_conversation_access。",
+            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude/codex→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。\n\n**flops 型（读任意 Flops 对话）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 或 list_conversations 找到 id）。返回其尾部消息内容。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接返回内容；**无钥的加密对话** → 本次调用会**挂起本轮**并请求用户在客户端授权，批准后自动续跑并把内容作为返回值给你、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。这条路径取代了旧的 request_conversation_access。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1509,6 +1509,9 @@ TOOL_CONVERSATION_SUBSCRIPTION: Dict[str, Any] = {
             "subagent_get_session 读它，退订只是不再打扰、不是断绝访问。"
             "可订阅任意属于你的对话（不限于本对话自己 spawn 的子对话）。"
             "订阅加密且你尚无凭证的对话时，会挂起本轮请用户授权，用户同意后自动续跑并完成订阅。"
+            "返回里 `subscription` 表示这次到底做了什么（created=新建了订阅 / already_active=本来就订阅着 / "
+            "removed=退订成功 / not_subscribed=本来就没订阅），`authorization` 表示这次有没有刚弹过授权"
+            "（just_granted=用户刚点了允许 / pre_existing=用的是以前记住的凭证 / not_required=不需要授权）。"
         ),
         "parameters": {
             "type": "object",

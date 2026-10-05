@@ -159,9 +159,19 @@ async def resolve_pending_interaction(
                             "发起授权后再读；不要静默放弃。"
                         )
                     else:
+                        # **唯一确定知道"用户刚批准"的地方**：这里手上就是 status==approved 的请求记录。
+                        # 被重跑的工具自己只能靠 __resume_no_new_request 推断（且不是每条成功路径都接了），
+                        # 所以在这个收口处无条件盖章 —— 读/发消息/订阅/起子对话全都受益。
+                        # 为什么必须盖：批准时凭证已被持久化，重跑必然命中"已记住凭证"档，返回的
+                        # grade=A / access=authorized_persisted 与"本来就有权、没触发授权"字面一致。
+                        executed["authorization"] = "just_granted"
+                        _at = str(req.get("resolved_at") or "").strip()
+                        if _at:
+                            executed["authorized_at"] = _at
                         executed.setdefault("agent_hint",
-                            "用户已主动授权本次操作，授权流程已正常完成。请直接据此继续"
-                            "（读取→已拿到对话内容；发送→消息已投递并唤醒目标对话），"
+                            "用户已主动授权本次操作（本结果里 authorization=just_granted、authorized_at "
+                            "即用户点允许的时刻），授权流程已正常完成——**不是你本来就有权限**。"
+                            "请直接据此继续（读取→已拿到对话内容；发送→消息已投递并唤醒目标对话），"
                             "不要重复发起授权或重复操作。")
                     result = executed
                 else:

@@ -1048,6 +1048,7 @@ async def _execute_flops_subagent(
             _spawner_raw_aid = ""
         _meta_aid = _explicit_aid or _spawner_raw_aid  # 可能为 ""（= 继承"无 bound agent"）
         _spawn_kagent: Optional[bytes] = None
+        _sk_status = "not_needed"
         if _meta_aid:
             _spawn_kagent, _sk_status = _resolve_kagent_for_target(
                 user_id, conversation_id, "", _meta_aid,
@@ -1068,7 +1069,7 @@ async def _execute_flops_subagent(
                     "拒绝则返回拒绝——你无需重试或重新调用，等待即可。"
                 )
                 return _res
-        return await _spawn_flops_subagent(
+        _spawned = await _spawn_flops_subagent(
             user_id=user_id,
             prompt=str(a.get("prompt") or ""),
             track=_subagent_track(a),
@@ -1078,6 +1079,14 @@ async def _execute_flops_subagent(
             model=a.get("model"),
             image_urls=a.get("image_urls"),
         )
+        # 指定别的 agent 起子对话时，拿钥这一步可能刚经过用户授权 —— 成功返回里要说清楚，
+        # 否则"刚授权完"与"本来就有这把钥"在返回里长得一样（读路径踩过的同一个坑）。
+        if isinstance(_spawned, dict) and _spawned.get("success"):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+            _start_authz = _kagent_authz(_sk_status)
+            _spawned["agent_key_source"] = _sk_status
+            _spawned["authorization"] = _start_authz
+            _spawned["note"] = _authz_note(_start_authz) + str(_spawned.get("note") or "")
+        return _spawned
 
     if function_name == "subagent_continue":
         child_cid = str(a.get("session_id") or "").strip()
@@ -1106,20 +1115,32 @@ async def _execute_flops_subagent(
         }
         # ── 目标 K_conv（三级闸：父镜像 / 已记住凭证 / 一次性凭据，全缺则弹授权卡挂起）──
         _ck = None
+        # 钥的来源 + 授权时机：发消息成功后要回给 agent（否则"刚授权完"与"本来就有钥"在返回里
+        # 完全一样 —— 读路径踩过的同一个坑）。_just_granted 判据同读路径（只由续起注入）。
+        _ck_access = "plaintext_own"
+        _ck_authz = AUTHZ_NOT_REQUIRED
+        _just_granted = bool(a.get("__resume_no_new_request"))
         _target_agent_id = _norm_agent_id(_child_meta.get("bound_agent_id"))
         _requester_agent_id = _conv_bound_agent_id(user_id, conversation_id)
         if _child_enc:
             # 先试父镜像 key（本对话自 spawn 的加密子对话，ambient=本对话 K_conv）
             _ck = _get_encrypted_child_kconv(user_id, child_cid, _child_meta)
+            if _ck:
+                _ck_access, _ck_authz = "own_subagent_child", AUTHZ_NOT_REQUIRED
             # 档 A-3：本对话之前已授权过该目标、凭证被「记住」→ 免授权直通发消息（等同自 spawn 的 child）。
             if not _ck:
                 _ck = _read_authorized_conversation_kconv(user_id, conversation_id, child_cid)
+                if _ck:
+                    _ck_access = "authorized_persisted"
+                    _ck_authz = AUTHZ_JUST_GRANTED if _just_granted else AUTHZ_PRE_EXISTING
             if not _ck:
                 # 档B：发消息授权。命中一次性凭据（/access/decision 批准时存的目标 K_conv）→ 用它加密外发。
                 try:
                     _ck = _keystash.take(f"kconv:access:{conversation_id}:{child_cid}")
                 except Exception:
                     _ck = None
+                if _ck:
+                    _ck_access, _ck_authz = "authorized_once", AUTHZ_JUST_GRANTED
         # ── 目标 bound agent 的 K_agent（与 K_conv 同构的三级闸）────────────────────────
         # **与目标对话是否加密无关**：明文对话绑加密 agent 时，驱动它的 run 入口同样要 k_agent_wire，
         # 缺了照样 400（实测 94c595 / 3602378 都是 conv_enc=False 却反复 400 的例子）。故这段放在
@@ -1176,11 +1197,16 @@ async def _execute_flops_subagent(
             except Exception:
                 log.exception("[flops-subagent] continue kickoff 失败 child=%s", child_cid)
         asyncio.create_task(_kickoff_continue())
+        # 两把钥各自的授权时机合并取最强（见 _authz_strongest）：K_conv 可能是以前记住的、
+        # K_agent 可能是本次刚批的，消费方最该知道的是"本次调用有没有刚发生过用户授权"。
+        _send_authz = _authz_strongest(_ck_authz, _kagent_authz(_ka_status))
         return {
             "success": True, "agent_type": "flops", "session_id": child_cid,
             "track": (rec.get("track") if rec else None), "status": "spawned",
             "tool_name": function_name,
-            "note": "已把消息投给目标 Flops 对话并唤醒它继续跑。",
+            "access": _ck_access, "agent_key_source": _ka_status,
+            "authorization": _send_authz,
+            "note": _authz_note(_send_authz) + "已把消息投给目标 Flops 对话并唤醒它继续跑。",
         }
 
     if function_name == "subagent_find_sessions":
@@ -4015,6 +4041,60 @@ def _kagent_access_keystash_name(
     return f"kagent:access:{requester_id}:{tok}"
 
 
+# ── 授权时机轴（与「凭证来源」轴 access 正交）──────────────────────────────────────
+# access / grade 只回答「钥从哪来、现在在不在手上」，**不回答**「用户有没有授权过、什么时候授权的」。
+# 两个问题挤进一个字段时 authorized_persisted（grade=A）既像"历史已授权、本来就有权"也像"用户刚刚
+# 点了允许"——而且**刚授权完的那次必然长成后者**：/access/decision 批准时会同时①存一次性 keystash
+# 凭据②（带 requester_wire 时）把凭证持久化进 A.meta.authorized_conversations，而读闸顺序里档 A-3
+# 在档 B 之前，于是续起重跑必然命中 A-3 → 回 grade=A / access=authorized_persisted，与"本来就有权"
+# 字面完全一致。消费方（含模型自己）据此误判成"没触发授权"。
+#
+# 故把「授权时机」拆成独立字段 authorization，取值闭合为三个：
+AUTHZ_NOT_REQUIRED = "not_required"   # 从不需要用户授权：明文自有 / 自建加密子对话 / 同 agent 复用 / 目标自己寄存的钥
+AUTHZ_PRE_EXISTING = "pre_existing"   # 用户**以前**批准过、凭证被记住（authorized_conversations / authorized_agents）
+AUTHZ_JUST_GRANTED = "just_granted"   # 用户**本次**刚批准（挂起 → 决策 → 续起重跑这一跳）
+
+#: authorization 各取值配套的人话（字段 + 自然语言双保险：只看 note 的消费方也不会误读）。
+_AUTHZ_NOTE: Dict[str, str] = {
+    AUTHZ_NOT_REQUIRED: "本次不需要用户授权（目标明文自有，或解密钥本来就在本对话手上），没有弹过授权卡。",
+    AUTHZ_PRE_EXISTING: "本次用的是**此前**用户已批准并被记住的授权凭证——这次没有新弹授权卡，用户没被打扰。",
+    AUTHZ_JUST_GRANTED: "**用户刚刚为本次调用点了允许**，授权流程已完整走完一遍（不是你本来就有权）。请直接据此继续，不要重复发起授权或重复本操作。",
+}
+
+
+def _authz_note(authorization: str) -> str:
+    """取 authorization 对应的说明句（未知取值 → 空串，调用方据此不写 note）。"""
+    return _AUTHZ_NOTE.get(authorization, "")
+
+
+def _authz_strongest(*values: str) -> str:
+    """合并多把钥各自的授权时机，取「用户参与度最高」的那个。
+
+    一次调用可能同时要目标 K_conv 与目标 K_agent（subagent_continue 就是），两把钥的来路可以不同
+    （K_conv 是以前记住的、K_agent 是本次刚批的）。对消费方而言"本次调用有没有刚发生过用户授权"
+    是最该知道的事实，故 just_granted > pre_existing > not_required。
+    """
+    for want in (AUTHZ_JUST_GRANTED, AUTHZ_PRE_EXISTING):
+        if want in values:
+            return want
+    return AUTHZ_NOT_REQUIRED
+
+
+#: _resolve_kagent_for_target 各 ``resolved_*`` 闸位 → 授权时机轴。
+_KAGENT_STATUS_AUTHZ: Dict[str, str] = {
+    "not_needed": AUTHZ_NOT_REQUIRED,
+    "resolved_same_agent": AUTHZ_NOT_REQUIRED,
+    "resolved_target_stash": AUTHZ_NOT_REQUIRED,
+    "resolved_pre_existing": AUTHZ_PRE_EXISTING,
+    "resolved_just_granted": AUTHZ_JUST_GRANTED,
+}
+
+
+def _kagent_authz(status: str) -> str:
+    """把 _resolve_kagent_for_target 的细化 status 映射到 authorization 轴。"""
+    return _KAGENT_STATUS_AUTHZ.get(status, AUTHZ_NOT_REQUIRED)
+
+
 def _resolve_kagent_for_target(
     user_id: str,
     requester_conversation_id: str,
@@ -4026,8 +4106,11 @@ def _resolve_kagent_for_target(
 ) -> Tuple[Optional[bytes], str]:
     """为"驱动目标对话（或目标 agent）的 run"取 K_agent。返回 ``(key, status)``。
 
-    status：``not_needed``（目标 agent 不加密，无需钥）/ ``resolved``（拿到了）/
-    ``needs_authorization``（全缺，该弹授权卡）。
+    status：``not_needed``（目标 agent 不加密，无需钥）/ ``needs_authorization``（全缺，该弹授权卡）/
+    命中时按**闸位**细分，`` resolved_same_agent`` / ``resolved_pre_existing`` /
+    ``resolved_just_granted`` / ``resolved_target_stash`` —— 细分是为了让调用方能区分"本来就有钥"
+    与"用户刚授权"（单一个 ``resolved`` 会把这个区别压掉，见上方 authorization 轴的注释）。
+    调用方只关心成败时判 ``status == "needs_authorization"`` 即可；要授权时机用 ``_kagent_authz``。
 
     闸位顺序：
       1. **同 agent 优先复用**（归一化比较）：本 run 的 ambient K_agent → 本对话 conv 级寄存
@@ -4051,26 +4134,26 @@ def _resolve_kagent_for_target(
         except Exception:
             amb = None
         if amb:
-            return bytes(amb), "resolved"
+            return bytes(amb), "resolved_same_agent"
         try:
             _, _na = _subagent_spawner_keystash_names_conv(requester_conversation_id)
             k = _keystash.peek(_na)
             if k:
-                return bytes(k), "resolved"
+                return bytes(k), "resolved_same_agent"
         except Exception:
             pass
 
     # 2. 已记住凭证（按 agent_id）
     k2 = _read_authorized_agent_kagent(user_id, requester_conversation_id, taid)
     if k2:
-        return bytes(k2), "resolved"
+        return bytes(k2), "resolved_pre_existing"
 
     # 3. 一次性凭据（与 kconv:access 对称）
     try:
         name = _kagent_access_keystash_name(requester_conversation_id, target_conversation_id, taid)
         k3 = _keystash.take(name) if consume_one_time else _keystash.peek(name)
         if k3:
-            return bytes(k3), "resolved"
+            return bytes(k3), "resolved_just_granted"
     except Exception:
         pass
 
@@ -4080,7 +4163,7 @@ def _resolve_kagent_for_target(
             _, _na2 = _subagent_spawner_keystash_names_conv(target_conversation_id)
             k4 = _keystash.peek(_na2)
             if k4:
-                return bytes(k4), "resolved"
+                return bytes(k4), "resolved_target_stash"
         except Exception:
             pass
 
@@ -8239,8 +8322,20 @@ async def _flops_read_conversation_or_authorize(
     requester_conversation_id = 发起读取的对话：授权凭据 keystash 键 kconv:access:{requester}:{D}
     与决策端点归属校验都用它。resume_no_new_request=True 时（续起重入）凭据失效不再新建请求，
     直接回 authorization_expired 让 agent 重新发起。
+
+    **返回里的三个判据字段各管一件事，别混用**（见 AUTHZ_* 常量上方的长注释）：
+    - ``grade`` ``A``/``B``：钥现在在不在手上（A=直通可读、B=走了授权桥）。**不表示有没有经过
+      用户授权** —— 用户刚批准那次凭证已被持久化，命中档 A-3 回的就是 grade=A。
+    - ``access``：凭证**来源**（plaintext_own / own_subagent_child / authorized_persisted /
+      authorized_once）。
+    - ``authorization``：用户授权的**时机**（not_required / pre_existing / just_granted）。
+      要判断"这次是不是刚弹过授权卡"只看这个字段。
     """
     limit = max(1, min(int(limit or 20), 100))
+    # 本次调用是不是「挂起 → 用户批准 → 续起重跑」这一跳。__resume_no_new_request 只由
+    # interrupt_helpers.apply_resume 在授权请求记录 status==approved 时注入，模型自带的同名参数会被
+    # _strip_model_internal_args 在 staging 入口剥掉（见 agent/tools/internal_args.py）→ 可信判据。
+    _just_granted = bool(resume_no_new_request)
     if not target:
         return {"success": False, "error": "target_conversation_id 必填"}
     if not redis_client_user:
@@ -8261,7 +8356,8 @@ async def _flops_read_conversation_or_authorize(
             rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is None:
             return {"success": False, "error": "读取目标对话失败"}
-        return {"success": True, "grade": "A", "access": "plaintext_own", **content}
+        return {"success": True, "grade": "A", "access": "plaintext_own", **content,
+                "authorization": AUTHZ_NOT_REQUIRED, "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
     _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:
@@ -8269,7 +8365,8 @@ async def _flops_read_conversation_or_authorize(
             rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
-        return {"success": True, "grade": "A", "access": "own_subagent_child", **content}
+        return {"success": True, "grade": "A", "access": "own_subagent_child", **content,
+                "authorization": AUTHZ_NOT_REQUIRED, "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-3：本对话之前已授权过该目标、凭证被「记住」（authorized_conversations map，本对话 K_conv 加密）
     # → 像自己 spawn 的 child 一样免授权直通。凭证读不动目标（已删/失效）→ 回落档 B 重新授权。
     _ak = _read_authorized_conversation_kconv(user_id, requester_conversation_id, target)
@@ -8277,7 +8374,11 @@ async def _flops_read_conversation_or_authorize(
         content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit, include_full_messages=include_full_messages,
             rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is not None:
-            return {"success": True, "grade": "A", "access": "authorized_persisted", **content}
+            # 这条分支**同时**是"历史已授权"与"用户刚批准"的落点（决策端点 approve 时就把凭证持久化了，
+            # 而本闸在档 B 之前）。两者只有 authorization 能分开，grade/access 字面完全一样。
+            _authz = AUTHZ_JUST_GRANTED if _just_granted else AUTHZ_PRE_EXISTING
+            return {"success": True, "grade": "A", "access": "authorized_persisted", **content,
+                    "authorization": _authz, "note": _authz_note(_authz)}
     # 档 B：加密且非本对话可解 → 授权解密桥。
     # 先看「是否已被授权」：用户批准时 /access/decision 已把 D 的 K_conv 暂存进 keystash（内核内存，
     # 不落盘），键 kconv:access:{A}:{D}。take 命中 → 本次读取（一次性，读完即弃，符合默认一次性授权）。
@@ -8292,8 +8393,12 @@ async def _flops_read_conversation_or_authorize(
             rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
         if content is None:
             return {"success": False, "error": "读取目标对话失败（授权已到但读取失败）"}
+        # 一次性凭据只由 /access/decision 批准时写入（TTL 600s、take 即删）→ 命中必然意味着
+        # "用户刚刚批准过"，与是不是续起重跑无关。
         return {"success": True, "grade": "B", "access": "authorized_once", **content,
-                "note": "本次为一次性授权读取；如需再读需用户再次授权（或把结果存进你自己对话 meta 复用）。"}
+                "authorization": AUTHZ_JUST_GRANTED,
+                "note": _authz_note(AUTHZ_JUST_GRANTED)
+                        + "本次为一次性授权读取；如需再读需用户再次授权（或把结果存进你自己对话 meta 复用）。"}
     # 续起重入专用：授权已批准、但一次性凭据（keystash）已失效（如决策后进程重启，keystash 是
     # 内核内存态、不落盘）。此时不再新建一次授权请求 + 弹窗（会产生孤儿请求），直接回失效信号，
     # 由 apply_resume 转成明确的 authorization_expired 提示让 agent 重新发起。
@@ -8439,6 +8544,9 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
         return {
             "success": True, "action": "unsubscribe",
             "target_conversation_id": target,
+            # subscription 是**正向**判别字段：原先要靠 removed_subscription / native_notify_disabled
+            # 两个 bool 自己推断"到底退没退"，读者漏看一个就误判。旧字段保留不动（向后兼容）。
+            "subscription": ("removed" if (removed or native_off) else "not_subscribed"),
             "removed_subscription": removed, "native_notify_disabled": native_off,
             "credentials_retained": True,
             "note": (
@@ -8453,7 +8561,8 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
     # action == "subscribe"
     if is_conversation_subscribed(redis_client_user, user_id, me, target):
         return {"success": True, "action": "subscribe", "target_conversation_id": target,
-                "already_subscribed": True, "note": "本对话已订阅该对话，无需重复订阅。"}
+                "subscription": "already_active", "already_subscribed": True,
+                "note": "本对话已订阅该对话，无需重复订阅（本次没有新建订阅、也没有弹授权卡）。"}
     try:
         _traw = redis_client_user.get(f"conversation:{user_id}:{target}")
         tmeta: Dict[str, Any] = json.loads(_traw) if _traw else {}
@@ -8463,13 +8572,18 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
         tmeta = {}
 
     # 可达性探测（**不消费**一次性凭据）：明文 / 自建加密子对话 / 已记住的授权凭证 三档直接放行。
+    # authorization = 授权时机（与 access 正交）：已记住的凭证在**续起重跑**里就是"用户刚批准"，
+    # 不续起就是"以前批准过"——否则订阅成功的返回里这两种情形字面一样（读路径同一个坑）。
     access = ""
+    authorization = AUTHZ_NOT_REQUIRED
+    _just_granted = bool(a.get("__resume_no_new_request"))
     if not bool(tmeta.get("encrypted")):
         access = "plaintext_own"
     elif _get_encrypted_child_kconv(user_id, target, tmeta):
         access = "own_subagent_child"
     elif _read_authorized_conversation_kconv(user_id, me, target):
         access = "authorized_persisted"
+        authorization = AUTHZ_JUST_GRANTED if _just_granted else AUTHZ_PRE_EXISTING
     if not access:
         # 加密且本对话无凭证 → 复用既有授权桥（登记 conv_access_req + 发 SSE 授权窗 + 挂起本轮）。
         # 用户点允许 → 续起 run 重跑本工具，此时凭证已在（或 keystash 一次性凭据可取）→ 落订阅。
@@ -8489,6 +8603,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
             return {"success": False, "action": "subscribe", "target_conversation_id": target,
                     "error": str(probe.get("error") or "无法访问目标对话，订阅未建立")}
         access = str(probe.get("access") or "authorized_once")
+        authorization = str(probe.get("authorization") or AUTHZ_JUST_GRANTED)
 
     # 订阅方（本对话）的 K_conv/K_agent 按 conv 级键寄存：目标落幕唤醒本对话时要用它解密驱动。
     # 此刻正处在本对话自己的 run 里，ambient 就是本对话的钥（非加密对话无 ambient，返回 False 无妨）。
@@ -8498,13 +8613,15 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
         pass
     added = add_conversation_subscription(redis_client_user, user_id, me, target)
     logging.getLogger(__name__).info(
-        "[conv-sub] subscribe %s → %s access=%s added=%s", me, target, access, added
+        "[conv-sub] subscribe %s → %s access=%s authz=%s added=%s", me, target, access, authorization, added
     )
     return {
         "success": True, "action": "subscribe", "target_conversation_id": target,
-        "access": access, "subscribed": True,
+        "access": access, "authorization": authorization,
+        "subscription": "created", "subscribed": True,
         "note": (
-            "已订阅：该对话每跑完一轮会给你推一条通知并唤醒你。通知只当门铃用、不带正文，"
+            _authz_note(authorization)
+            + "已订阅：该对话每跑完一轮会给你推一条通知并唤醒你。通知只当门铃用、不带正文，"
             f"要看内容用 subagent_get_session(agent_type=\"flops\", session_id=\"{target}\")。"
             "不想再收提醒时用 conversation_subscription(action=\"unsubscribe\") —— 退订不会收回访问权。"
         ),
