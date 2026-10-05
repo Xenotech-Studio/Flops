@@ -54,6 +54,7 @@ cookie/localStorage。本模块同步的只是"这个对话开过哪些窗口（
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import secrets
 import time
@@ -200,6 +201,56 @@ def _load_record(redis_client: Any, user_id: str, window_id: str, *, strict: boo
     return cast("Dict[str, Any]", rec)
 
 
+def _migration_key(user_id: str, window_id: str) -> str:
+    return f"cobrowser:newtab-migrated:{user_id}:{window_id}"
+
+
+def _migrate_legacy_newtab(redis_client: Any, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
+    """CAS migration: preserve membership/order, retire the device-bound identity permanently.
+
+    The alias is also a sync tombstone. Refreshing it on rejected sync prevents a still-running
+    legacy session from resurrecting the old record, including after the neutral tab is closed.
+    WATCH covers navigation/sync racing the migration; never convert a newly navigated webpage.
+    """
+    from redis.exceptions import WatchError
+
+    key = _win_key(user_id, window_id)
+    alias = _migration_key(user_id, window_id)
+    for _attempt in range(5):
+        pipe = redis_client.pipeline()
+        try:
+            pipe.watch(key, alias)
+            migrated = _s(pipe.get(alias))
+            if migrated:
+                return _load_record(redis_client, user_id, migrated, strict=True)
+            raw = pipe.get(key)
+            rec = json.loads(raw) if raw else None
+            if not rec or rec.get("special") == "newtab" or not is_newtab_url(rec.get("url", "")):
+                return rec
+            new_id = "newtab-" + hashlib.sha256(window_id.encode()).hexdigest()[:16]
+            old_eid = _s(rec.get("executor_id"))
+            rec.update(window_id=new_id, executor_id="", special="newtab", url=NEW_TAB_URL)
+            pipe.multi()
+            pipe.set(alias, new_id, ex=TTL_SECONDS)
+            pipe.set(_win_key(user_id, new_id), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
+            pipe.delete(key)
+            for cid in _conv_ids_of(rec):
+                pipe.srem(_conv_key(user_id, cid), window_id)
+                pipe.sadd(_conv_key(user_id, cid), new_id)
+                pipe.expire(_conv_key(user_id, cid), TTL_SECONDS)
+            if old_eid:
+                pipe.srem(_exec_key(user_id, old_eid), window_id)
+            pipe.sadd(_newtab_key(user_id), new_id)
+            pipe.expire(_newtab_key(user_id), TTL_SECONDS)
+            pipe.execute()
+            return rec
+        except WatchError:
+            continue
+        finally:
+            pipe.reset()
+    raise RuntimeError("Default-page migration raced repeated updates; retry the read")
+
+
 def upsert_windows(
     redis_client: Any,
     user_id: str,
@@ -220,20 +271,27 @@ def upsert_windows(
         if not rec:
             continue
         wid = rec["window_id"]
-        old = _load_record(redis_client, user_id, wid)
-        old_convs: set[str] = set(_conv_ids_of(old)) if old else set()
-        new_convs = set(_conv_ids_of(rec))
-        if old:
-            # **created_at 一经写入即不可变**。执行端上报的是「这个 WebContentsView 什么时候建的」，
-            # 而恢复一个休眠标签会重新 createWindow、拿到 nowMs()——于是每恢复一次，这条记录的
-            # created_at 就往后跳一次，标签条按它排序就会整排重洗。用户看到的「排序很不固定」正是
-            # 这么来的。创建时间是 tab-object 的属性，不是 session 的属性，服务端这份才是权威。
-            rec["created_at"] = int(old.get("created_at") or 0) or int(rec.get("created_at") or 0)
-            # sort_key 同理：执行端不上报（normalize 出来恒为 None），不能让例行 sync 把它抹掉。
-            if rec.get("sort_key") is None:
-                rec["sort_key"] = _opt_int(old.get("sort_key"))
+        pipe = redis_client.pipeline()
         try:
-            pipe = redis_client.pipeline()
+            alias = _migration_key(user_id, wid)
+            pipe.watch(_win_key(user_id, wid), alias)
+            if pipe.get(alias):
+                pipe.reset()
+                redis_client.expire(alias, TTL_SECONDS)
+                continue
+            old = _load_record(pipe, user_id, wid, strict=True)
+            old_convs: set[str] = set(_conv_ids_of(old)) if old else set()
+            new_convs = set(_conv_ids_of(rec))
+            if old:
+                # **created_at 一经写入即不可变**。执行端上报的是「这个 WebContentsView 什么时候建的」，
+                # 而恢复一个休眠标签会重新 createWindow、拿到 nowMs()——于是每恢复一次，这条记录的
+                # created_at 就往后跳一次，标签条按它排序就会整排重洗。用户看到的「排序很不固定」正是
+                # 这么来的。创建时间是 tab-object 的属性，不是 session 的属性，服务端这份才是权威。
+                rec["created_at"] = int(old.get("created_at") or 0) or int(rec.get("created_at") or 0)
+                # sort_key 同理：执行端不上报（normalize 出来恒为 None），不能让例行 sync 把它抹掉。
+                if rec.get("sort_key") is None:
+                    rec["sort_key"] = _opt_int(old.get("sort_key"))
+            pipe.multi()
             pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
             for cid in new_convs - old_convs:
                 pipe.sadd(_conv_key(user_id, cid), wid)
@@ -250,6 +308,8 @@ def upsert_windows(
             n += 1
         except Exception:  # noqa: BLE001
             logger.exception("cobrowser upsert window %s failed", wid)
+        finally:
+            pipe.reset()
     return n
 
 
@@ -339,6 +399,8 @@ def close_window(
     out = {"ok": False, "action": "missing", "window_id": wid, "executor_id": ""}
     if not redis_client or not _s(user_id) or not cid or not wid:
         return out
+    wid = _s(redis_client.get(_migration_key(user_id, wid))) or wid
+    out["window_id"] = wid
     rec = _load_record(redis_client, user_id, wid)
     if not rec:
         # 记录已经没了：索引里可能还挂着一条悬挂引用，顺手摘掉，然后当成功返回（幂等）。
@@ -439,8 +501,9 @@ def list_conversation_windows(redis_client: Any, user_id: str, conversation_id: 
     out: List[Dict[str, Any]] = []
     stale: List[str] = []
     for wid in wids:
-        rec = _load_record(redis_client, user_id, wid)
+        rec = _migrate_legacy_newtab(redis_client, user_id, wid)
         if rec:
+            wid = _s(rec["window_id"])
             out.append(rec)
             if rec.get("special") == "newtab":
                 redis_client.expire(_win_key(user_id, wid), TTL_SECONDS)
@@ -529,6 +592,7 @@ def reorder_windows(
     """
     if not redis_client or not _s(user_id) or not _s(conversation_id):
         return 0
+    list_conversation_windows(redis_client, user_id, conversation_id)  # migrate before taking the order snapshot
     try:
         member = {_s(w) for w in cast("set[Any]", redis_client.smembers(_conv_key(user_id, conversation_id)) or [])}
     except Exception:  # noqa: BLE001
@@ -538,6 +602,7 @@ def reorder_windows(
     seq: List[str] = []
     for raw_wid in list(order or [])[:MAX_WINDOWS_PER_CONV]:
         wid = _s(raw_wid)
+        wid = _s(redis_client.get(_migration_key(user_id, wid))) or wid
         if wid in member and wid not in seq:
             seq.append(wid)
     # 未被列出的记录（UI 没看到 / 刚由别处新建）按现行口径接在后面，不打乱它们彼此的相对次序。

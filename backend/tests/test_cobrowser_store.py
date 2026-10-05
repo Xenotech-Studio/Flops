@@ -76,6 +76,18 @@ class _Pipe:
         self.r = r
         self.ops = []
 
+    def watch(self, *keys):
+        pass
+
+    def get(self, key):
+        return self.r.get(key)
+
+    def multi(self):
+        pass
+
+    def reset(self):
+        self.ops = []
+
     def __getattr__(self, name):
         def _queue(*a, **kw):
             self.ops.append((name, a, kw))
@@ -290,13 +302,24 @@ def test_neutral_reorder_and_conversation_delete():
     assert S.list_executor_window_ids(r, U, EID) == []
 
 
-def test_legacy_device_bound_home_record_is_not_migrated_on_read():
+def test_legacy_newtab_migrates_without_losing_membership_and_cannot_resurrect():
     r = FakeRedis()
-    S.upsert_windows(r, U, EID, [W("win-1234567890abcdef", "c1", url=S.NEW_TAB_URL)])
+    old = W("win-legacy", "c1", shared=["c2"], url=S.NEW_TAB_URL, created=123)
+    S.upsert_windows(r, U, EID, [old])
+    S.reorder_windows(r, U, "c1", [EID + ":win-legacy"])
     rec = S.list_conversation_windows(r, U, "c1")[0]
-    assert rec["executor_id"] == EID
-    assert "special" not in rec
-    assert S.list_executor_window_ids(r, U, "dev_pc") == []
+    assert rec["special"] == "newtab" and rec["executor_id"] == ""
+    assert rec["created_at"] == 123 and rec["sort_key"] == 0
+    wid = rec["window_id"]
+    assert S.list_conversation_windows(r, U, "c2")[0]["window_id"] == wid
+    assert S.list_executor_window_ids(r, U, "dev_pc") == [wid]
+    assert S.list_executor_window_ids(r, U, EID) == [wid]
+    assert S.upsert_windows(r, U, EID, [old]) == 0
+    assert S.close_window(r, U, "c1", EID + ":win-legacy")["action"] == "unshared"
+    assert S.close_window(r, U, "c2", wid)["action"] == "removed"
+    assert S.upsert_windows(r, U, EID, [old]) == 0
+    assert S.list_conversation_windows(r, U, "c1") == []
+    assert S.list_executor_window_ids(r, U, EID) == []
 
 
 def _endpoint(name, redis):
@@ -365,3 +388,73 @@ def test_reconciliation_does_not_treat_redis_failure_as_empty_meta():
     with pytest.raises(ConnectionError):
         S.list_executor_window_ids(r, U, EID)
     assert r.smembers(S._newtab_key(U)) == {b"newtab-0123456789abcdef"}
+
+
+def test_real_redis_migration_cas_against_inflight_sync_and_navigation():
+    """Exercise WATCH/MULTI on isolated Redis, including both directions of the race."""
+    import shutil
+    import subprocess
+    import time
+    import pytest
+    import redis
+
+    binary = shutil.which("redis-server")
+    if not binary:
+        pytest.skip("redis-server required for transaction integration test")
+    import tempfile
+    socket_dir = tempfile.mkdtemp(prefix="cb-redis-", dir="/tmp")
+    socket = socket_dir + "/redis.sock"
+    process = subprocess.Popen([binary, "--port", "0", "--unixsocket", socket,
+                                "--save", "", "--appendonly", "no"], stdout=subprocess.DEVNULL)
+    r = redis.Redis(unix_socket_path=socket)
+    try:
+        for _ in range(100):
+            try:
+                if r.ping():
+                    break
+            except redis.ConnectionError:
+                time.sleep(0.02)
+        else:
+            raise AssertionError("isolated Redis did not start")
+
+        class Interleave:
+            def __init__(self, action):
+                self.action = action
+
+            def __getattr__(self, name):
+                return getattr(r, name)
+
+            def pipeline(self):
+                pipe = r.pipeline()
+                original = pipe.multi
+
+                def multi():
+                    action, self.action = self.action, None
+                    if action:
+                        action()
+                    original()
+
+                pipe.multi = multi
+                return pipe
+
+        old = W("win-race", "race", url=S.NEW_TAB_URL)
+        S.upsert_windows(r, U, EID, [old])
+        hooked = Interleave(lambda: S.list_conversation_windows(r, U, "race"))
+        assert S.upsert_windows(hooked, U, EID, [old]) == 0
+        rec = S.list_conversation_windows(r, U, "race")[0]
+        assert rec["special"] == "newtab"
+        assert S.get_window(r, U, EID + ":win-race") is None
+        assert S.list_executor_window_ids(r, U, "other-device") == [rec["window_id"]]
+
+        old = W("win-navigate", "navigate", url=S.NEW_TAB_URL)
+        S.upsert_windows(r, U, EID, [old])
+        navigated = dict(old, url="https://example.com/search")
+        hooked = Interleave(lambda: S.upsert_windows(r, U, EID, [navigated]))
+        rec = S.list_conversation_windows(hooked, U, "navigate")[0]
+        assert rec["url"] == navigated["url"] and rec["executor_id"] == EID
+        assert not rec.get("special"), "a concurrently navigated real page must keep its device"
+    finally:
+        r.close()
+        process.terminate()
+        process.wait(timeout=5)
+        shutil.rmtree(socket_dir)
