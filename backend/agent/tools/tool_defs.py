@@ -247,7 +247,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_start",
-            "description": "新开一个 subagent 会话去完成任务/答疑。subagent 是一类「子 agent」：由 agent_type 指定用哪种——claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI（均在执行端本地运行，适合代码级/项目级任务）；flops=一个新的 Flops 云端对话（作为可编排的子 agent，适合让另一个 Flops agent 独立跑一段委托任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。\n\n**track 必填，每次显式选择**：sync=阻塞等它跑完、结果直接在本工具返回里（仅 claude/cursor/codex 支持）；notify=异步开启、立刻返回 session_id 不阻塞、它完成后会主动通知你（把完成事件送回本对话唤醒你）；none=异步开启、开了就不追踪、之后你要主动用 subagent_get_session 查它状态/结果才看得到。你自己判断：要马上拿结果继续用 sync；开了让它后台跑、完成时想被叫醒用 notify；纯派发出去不关心回执用 none。\n\n约束：flops 型只支持 track=notify/none（不支持 sync）。需先 open_tool_packages 打开 /tools/subagent；claude/cursor/codex 还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent、codex→executor.codex.agent）。cwd/device_id/model 等仅 claude/cursor/codex 适用。\n\n**给子 agent 发图片（image_urls，仅 flops 型）**：任务涉及看图/截图/图表/UI/照片等视觉内容时，把图片的 COS HTTPS 直链放进 image_urls，子 agent 才能真正“看到”这些图（就像用户发图给它一样）——视觉模型直接看，非视觉模型会得到提示并可用 read_image 工具旁路看。图片 URL 从哪来：用户发给你的图、或本地文件经 local_file_to_attachment_url 转出的 COS 直链。同时 prompt 里要用文字说明上下文（图文结合，别只丢图不说要它干嘛）。",
+            "description": "新开一个 subagent 会话去完成任务/答疑。subagent 是一类「子 agent」：由 agent_type 指定用哪种——claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI（均在执行端本地运行，适合代码级/项目级任务）；flops=一个新的 Flops 云端对话（作为可编排的子 agent，适合让另一个 Flops agent 独立跑一段委托任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。\n\n**track 必填，每次显式选择**：sync=阻塞等它跑完、结果直接在本工具返回里（仅 claude/cursor/codex 支持）；notify=异步开启、立刻返回 session_id 不阻塞、它完成后会主动通知你（把完成事件送回本对话唤醒你）；none=异步开启、开了就不追踪、之后你要主动用 subagent_get_session 查它状态/结果才看得到。你自己判断：要马上拿结果继续用 sync；开了让它后台跑、完成时想被叫醒用 notify；纯派发出去不关心回执用 none。\n\n约束：flops 型只支持 track=notify/none（不支持 sync）。需先 open_tool_packages 打开 /tools/subagent；claude/cursor/codex 还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent、codex→executor.codex.agent）。cwd/device_id/model 等仅 claude/cursor/codex 适用。\n\n**给子 agent 发图片（image_urls，仅 flops 型）**：任务涉及看图/截图/图表/UI/照片等视觉内容时，把图片的 COS HTTPS 直链放进 image_urls，子 agent 才能真正“看到”这些图（就像用户发图给它一样）——视觉模型直接看，非视觉模型会得到提示并可用 read_image 工具旁路看。图片 URL 从哪来：用户发给你的图、或本地文件经 local_file_to_attachment_url 转出的 COS 直链。同时 prompt 里要用文字说明上下文（图文结合，别只丢图不说要它干嘛）。\n\nFlops 跨对话操作成功返回 authorization（not_required=本次操作无需授权；pre_existing=复用历史批准的凭证；just_granted=本次刚批准）和 authorized_at（批准记录中的时间；无需授权或历史时间未知时为 null）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -270,7 +270,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_continue",
-            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。\n\n**track 必填（每次显式选择、不继承上次）：请按任务性质选——需要立即拿到结果继续当前对话用 sync；长任务放后台、完成时要被通知用 notify；放后台且不关心回执用 none。不传会直接报错。** （上一轮是 notify 起的、想接着后台跑，就再传一次 notify，不会自动沿用。）\n\n需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track 三档语义（同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor/codex）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。flops 型只支持 notify/none（不支持 sync）。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**缺钥时**（目标是无钥的加密对话，或目标绑了本对话没有密钥的加密 agent）→ 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。目标与本对话绑同一 agent 时会自动复用本对话已有的 agent 密钥，不打扰用户。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。",
+            "description": "在已有 subagent 会话里继续对话/追加任务。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。\n\n**track 必填（每次显式选择、不继承上次）：请按任务性质选——需要立即拿到结果继续当前对话用 sync；长任务放后台、完成时要被通知用 notify；放后台且不关心回执用 none。不传会直接报错。** （上一轮是 notify 起的、想接着后台跑，就再传一次 notify，不会自动沿用。）\n\n需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track 三档语义（同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor/codex）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。flops 型只支持 notify/none（不支持 sync）。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**缺钥时**（目标是无钥的加密对话，或目标绑了本对话没有密钥的加密 agent）→ 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。目标与本对话绑同一 agent 时会自动复用本对话已有的 agent 密钥，不打扰用户。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。\n\nauthorized_at 在无需授权或历史批准时间未知时为 null；待决/失败仍按 status/error 判断，不代表已获授权。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -295,7 +295,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_find_sessions",
-            "description": "查找已有的 subagent 会话（用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」「还在跑的有哪些」时定位）。按 agent_type 去对应后端实时查（claude→读执行端 ~/.claude 原生会话；codex→读执行端 codex 原生会话），返回 session_id、标题、首条 prompt 摘要、更新时间、消息数、是否运行中；据此对选中的 session_id 调 subagent_get_session 看内容或 subagent_continue 续接。支持多字段组合筛选。需已打开 /tools/subagent。\n\n**flops 型的 scope（范围）**：scope=spawned（默认）只列注册的 subagent 会话（本用户经 subagent_start 起的 Flops 子对话）；scope=all 列**全部** Flops 对话（不限 subagent，把任意对话当可编排候选，返回 conversations 列表含 id/标题/是否加密），其中**加密对话的标题需用户授权才能看到明文**——有不可见标题时本次调用会挂起并请用户在客户端授权批量解密（可传 request_title_decrypt=false 只取 id 不触发弹窗）。scope=all 取代了旧的 list_conversations。",
+            "description": "查找已有的 subagent 会话（用于用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」「还在跑的有哪些」时定位）。按 agent_type 去对应后端实时查（claude→读执行端 ~/.claude 原生会话；codex→读执行端 codex 原生会话），返回 session_id、标题、首条 prompt 摘要、更新时间、消息数、是否运行中；据此对选中的 session_id 调 subagent_get_session 看内容或 subagent_continue 续接。支持多字段组合筛选。需已打开 /tools/subagent。\n\n**flops 型的 scope（范围）**：scope=spawned（默认）只列注册的 subagent 会话（本用户经 subagent_start 起的 Flops 子对话）；scope=all 列**全部** Flops 对话（不限 subagent，把任意对话当可编排候选，返回 conversations 列表含 id/标题/是否加密），其中**加密对话的标题需用户授权才能看到明文**——有不可见标题时本次调用会挂起并请用户在客户端授权批量解密（可传 request_title_decrypt=false 只取 id 不触发弹窗）。scope=all 取代了旧的 list_conversations。\n\nFlops 跨对话操作成功返回 authorization（not_required=本次操作无需授权；pre_existing=复用历史批准的凭证；just_granted=本次刚批准）和 authorized_at（批准记录中的时间；无需授权或历史时间未知时为 null）。titles_decision 保留 approve/reject 的决策结果含义，不表示授权发生时间；标题已可用的历史凭证会直接复用。scope=spawned 只列登记元信息，authorization=not_required。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -319,7 +319,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_get_session",
-            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude/codex→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。\n\n**flops 型（读任意 Flops 对话）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 或 list_conversations 找到 id）。返回其尾部消息内容。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接返回内容；**无钥的加密对话** → 本次调用会**挂起本轮**并请求用户在客户端授权，批准后自动续跑并把内容作为返回值给你、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。这条路径取代了旧的 request_conversation_access。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。",
+            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude/codex→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。\n\n**flops 型（读任意 Flops 对话）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 或 list_conversations 找到 id）。返回其尾部消息内容。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接返回内容；**无钥的加密对话** → 本次调用会**挂起本轮**并请求用户在客户端授权，批准后自动续跑并把内容作为返回值给你、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。这条路径取代了旧的 request_conversation_access。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。\n\nauthorized_at 在无需授权或历史批准时间未知时为 null；待决/失败仍按 status/error 判断，不代表已获授权。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1467,7 +1467,7 @@ TOOL_LIST_CONVERSATIONS: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "list_conversations",
-        "description": "【已废弃·请改用 subagent_find_sessions(agent_type=flops, scope=all)】列出全部 Flops 对话已收敛进 subagent_find_sessions 的 scope=all（同样的加密标题挂起授权流）。本工具保留仅作迁移期兼容。列出当前用户的全部 Flops 对话作为可访问/可委托候选，返回 id/更新时间/标题/是否加密/title_source/是否本对话自 spawn 子对话；有加密标题不可见时挂起请用户授权批量解密（request_title_decrypt=false 关掉）。要看某对话内容改用 subagent_get_session(agent_type=flops, session_id=对话id)。",
+        "description": "【已废弃·请改用 subagent_find_sessions(agent_type=flops, scope=all)】列出全部 Flops 对话已收敛进 subagent_find_sessions 的 scope=all（同样的加密标题挂起授权流）。本工具保留仅作迁移期兼容。列出当前用户的全部 Flops 对话作为可访问/可委托候选，返回 id/更新时间/标题/是否加密/title_source/是否本对话自 spawn 子对话；有加密标题不可见时挂起请用户授权批量解密（request_title_decrypt=false 关掉）。要看某对话内容改用 subagent_get_session(agent_type=flops, session_id=对话id)。\n\nFlops 跨对话操作成功返回 authorization（not_required=本次操作无需授权；pre_existing=复用历史批准的凭证；just_granted=本次刚批准）和 authorized_at（批准记录中的时间；无需授权或历史时间未知时为 null）。titles_decision 保留 approve/reject 的决策结果含义，不表示授权发生时间；标题已可用的历史凭证会直接复用。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1485,7 +1485,7 @@ TOOL_REQUEST_CONVERSATION_ACCESS = {
     "type": "function",
     "function": {
         "name": "request_conversation_access",
-        "description": "【已废弃·请改用 subagent_get_session(agent_type=flops, session_id=目标对话id)】读取另一个 Flops 对话的内容已收敛进 subagent_get_session 的 flops 分支（同样的免授权直读/无钥挂起授权两档）。本工具保留仅作迁移期兼容，行为与 subagent_get_session 一致。请求读取另一个 Flops 对话的内容：档 A（本对话自 spawn 的加密子对话或本用户明文对话）直接返回内容；档 B（无可达密钥的加密对话）挂起本轮请用户授权后续起拿到内容。",
+        "description": "【已废弃·请改用 subagent_get_session(agent_type=flops, session_id=目标对话id)】读取另一个 Flops 对话的内容已收敛进 subagent_get_session 的 flops 分支（同样的免授权直读/无钥挂起授权两档）。本工具保留仅作迁移期兼容，行为与 subagent_get_session 一致。请求读取另一个 Flops 对话的内容：档 A（本对话自 spawn 的加密子对话或本用户明文对话）直接返回内容；档 B（无可达密钥的加密对话）挂起本轮请用户授权后续起拿到内容。\n\nFlops 跨对话操作成功返回 authorization（not_required=本次操作无需授权；pre_existing=复用历史批准的凭证；just_granted=本次刚批准）和 authorized_at（批准记录中的时间；无需授权或历史时间未知时为 null）。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1512,6 +1512,8 @@ TOOL_CONVERSATION_SUBSCRIPTION: Dict[str, Any] = {
             "返回里 `subscription` 表示这次到底做了什么（created=新建了订阅 / already_active=本来就订阅着 / "
             "removed=退订成功 / not_subscribed=本来就没订阅），`authorization` 表示这次有没有刚弹过授权"
             "（just_granted=用户刚点了允许 / pre_existing=用的是以前记住的凭证 / not_required=不需要授权）。"
+            "authorized_at 是批准记录中的时间；无需授权或历史批准时间未知时为 null。"
+            "list、unsubscribe 和 already_active 只处理订阅元信息，不读取目标内容，authorization=not_required。"
         ),
         "parameters": {
             "type": "object",

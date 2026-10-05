@@ -14,6 +14,8 @@ import json
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
 
+from .authorization import AUTHZ_NOT_REQUIRED, authorization_fields, stamp_granted
+
 logger = logging.getLogger(__name__)
 
 
@@ -130,10 +132,16 @@ async def resolve_pending_interaction(
             status = req.get("status")
             if status in ("approved", "rejected"):
                 decision = "approve" if status == "approved" else "reject"
-                titles_plain = take_titles_plain(trid) if decision == "approve" else {}
+                # 中转还可能包含挂起前就能解开的标题；拒绝新授权也保留已有访问结果。
+                titles_plain = take_titles_plain(trid)
                 result = _build_titles_authorization_result(
                     decision, req.get("base_conversations") or [], titles_plain
                 )
+                if decision == "approve":
+                    stamp_granted(result, req.get("resolved_at"))
+                else:
+                    # 拒绝只返回列表中原已可见的内容，不表示获得了新授权。
+                    result.update(authorization_fields(str(req.get("base_authorization") or AUTHZ_NOT_REQUIRED)))
         elif kind == "conversation_access":
             # approve → 决策端点已把目标 K_conv 暂存 keystash（内核内存·零知识不落盘），这里带
             # __resume_no_new_request 重跑发起工具：命中授权凭据即读到目标对话内容（读完即弃）；
@@ -158,16 +166,13 @@ async def resolve_pending_interaction(
                             "请重新调用该读取工具（subagent_get_session / request_conversation_access）"
                             "发起授权后再读；不要静默放弃。"
                         )
-                    else:
+                    elif executed.get("success"):
                         # **唯一确定知道"用户刚批准"的地方**：这里手上就是 status==approved 的请求记录。
                         # 被重跑的工具自己只能靠 __resume_no_new_request 推断（且不是每条成功路径都接了），
                         # 所以在这个收口处无条件盖章 —— 读/发消息/订阅/起子对话全都受益。
                         # 为什么必须盖：批准时凭证已被持久化，重跑必然命中"已记住凭证"档，返回的
                         # grade=A / access=authorized_persisted 与"本来就有权、没触发授权"字面一致。
-                        executed["authorization"] = "just_granted"
-                        _at = str(req.get("resolved_at") or "").strip()
-                        if _at:
-                            executed["authorized_at"] = _at
+                        stamp_granted(executed, req.get("resolved_at"))
                         executed.setdefault("agent_hint",
                             "用户已主动授权本次操作（本结果里 authorization=just_granted、authorized_at "
                             "即用户点允许的时刻），授权流程已正常完成——**不是你本来就有权限**。"
@@ -176,6 +181,7 @@ async def resolve_pending_interaction(
                     result = executed
                 else:
                     result = {"success": True, "result": executed}
+                    stamp_granted(result, req.get("resolved_at"))
             elif status == "rejected":
                 result = {
                     "success": False,
@@ -246,7 +252,7 @@ _titles_plain_relay: _Dict[str, _Dict[str, _Any]] = {}   # request_id -> {"ts": 
 _TITLES_RELAY_TTL = 600   # 未被消费的中转项（如续起 SKIP）最长驻留 10min，兜底清理
 
 
-def stash_titles_plain(request_id: str, titles_map: _Dict[str, str]) -> None:
+def stash_titles_plain(request_id: str, titles_map: _Dict[str, str], *, merge: bool = False) -> None:
     """决策端点：把客户端解好的明文标题暂存进程内存（不落 Redis）。"""
     rid = str(request_id or "").strip()
     if not rid or not isinstance(titles_map, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口，运行时防御调用方违反声明类型
@@ -254,7 +260,9 @@ def stash_titles_plain(request_id: str, titles_map: _Dict[str, str]) -> None:
     now = _time_relay.time()
     for _k in [k for k, v in _titles_plain_relay.items() if now - float(v.get("ts") or 0) > _TITLES_RELAY_TTL]:
         _titles_plain_relay.pop(_k, None)
-    _titles_plain_relay[rid] = {"ts": now, "titles": {str(k): v for k, v in titles_map.items() if isinstance(v, str)}}  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，逐值防御
+    titles = dict((_titles_plain_relay.get(rid) or {}).get("titles") or {}) if merge else {}
+    titles.update({str(k): v for k, v in titles_map.items() if isinstance(v, str)})  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，逐值防御
+    _titles_plain_relay[rid] = {"ts": now, "titles": titles}
 
 
 def take_titles_plain(request_id: str) -> _Dict[str, str]:
@@ -268,22 +276,22 @@ def _build_titles_authorization_result(
 ) -> _Dict[str, _Any]:
     """批量标题授权续起：按 base 密文行 + 决策重建 list_conversations 工具结果。
     approve → 逐行用**进程内中转**的明文（titles_plain，非 Redis 缓存）覆盖加密标题（title_source=authorized）；
-    reject → 原样返回密文行。零知识：明文只在内存流转，不落 Redis/磁盘。"""
+    reject → 仅保留挂起前已可读的标题。零知识：明文只在内存流转，不落 Redis/磁盘。"""
     out_convs: _List[_Dict[str, _Any]] = []
     for row in (base_rows or []):
         if not isinstance(row, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— base_rows 源自 Redis JSON 反序列化，声明类型不保证运行时形状
             continue
         row2 = dict(row)
-        if decision == "approve" and row2.get("encrypted") and row2.get("title_source") != "authorized":
+        if row2.get("encrypted") and row2.get("title_source") != "authorized":
             _t = titles_plain.get(str(row2.get("id") or ""))
             if isinstance(_t, str) and _t:
                 row2["title"] = _t
                 row2["title_source"] = "authorized"
         out_convs.append(row2)
     if decision == "approve":
-        _note = "用户已授权，加密对话的标题已解密（title_source=authorized 的即明文）；据此定位你要的对话。"
+        _note = "title_source=authorized 的加密标题已解密；仍显示 [加密标题·需授权解密] 的标题未取得明文（可能中转已失效）。据此定位你要的对话。"
     else:
-        _note = "用户拒绝了标题解密。加密对话的标题保持不可见（[加密标题·需授权解密]）；请改用其它线索或直接询问用户。"
+        _note = "用户拒绝了本次标题解密请求。尚未授权的标题保持不可见（[加密标题·需授权解密]）；已可见的标题保留，请改用已有线索或直接询问用户。"
     return {"success": True, "conversations": out_convs, "total": len(out_convs),
             "titles_decision": decision, "note": _note}
 

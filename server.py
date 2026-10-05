@@ -1084,7 +1084,7 @@ async def _execute_flops_subagent(
         if isinstance(_spawned, dict) and _spawned.get("success"):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
             _start_authz = _kagent_authz(_sk_status)
             _spawned["agent_key_source"] = _sk_status
-            _spawned["authorization"] = _start_authz
+            _spawned.update(_authorization_fields(_start_authz))
             _spawned["note"] = _authz_note(_start_authz) + str(_spawned.get("note") or "")
         return _spawned
 
@@ -1205,7 +1205,7 @@ async def _execute_flops_subagent(
             "track": (rec.get("track") if rec else None), "status": "spawned",
             "tool_name": function_name,
             "access": _ck_access, "agent_key_source": _ka_status,
-            "authorization": _send_authz,
+            **_authorization_fields(_send_authz),
             "note": _authz_note(_send_authz) + "已把消息投给目标 Flops 对话并唤醒它继续跑。",
         }
 
@@ -1236,7 +1236,8 @@ async def _execute_flops_subagent(
                 "updated_at": r.get("updated_at"),
                 "is_running": r.get("status") in ("spawned", "running", "awaiting_input"),
             })
-        return {"success": True, "agent_type": "flops", "sessions": sessions, "total": len(sessions)}
+        return {"success": True, "agent_type": "flops", "sessions": sessions, "total": len(sessions),
+                **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
 
     if function_name == "subagent_get_session":
         child_cid = str(a.get("session_id") or "").strip()
@@ -1283,6 +1284,7 @@ async def _execute_flops_subagent(
             _set_native_subagent_track(user_id, child_cid, "none")
             _evict_spawner_keys_for_subagent(child_cid)
         return {"success": True, "agent_type": "flops", "session_id": child_cid, "status": "archived",
+                **_authorization_fields(AUTHZ_NOT_REQUIRED),
                 "note": "已标记归档并停止其完成通知（活跃 run 若在跑会自然收束）。此前拿到的解密凭证仍保留，之后仍可用 subagent_get_session 读它。"}
 
     return {"success": False, "error": f"flops 型不支持 {function_name}", "tool_name": function_name, "agent_type": "flops"}
@@ -4050,21 +4052,12 @@ def _kagent_access_keystash_name(
 # 字面完全一致。消费方（含模型自己）据此误判成"没触发授权"。
 #
 # 故把「授权时机」拆成独立字段 authorization，取值闭合为三个：
-AUTHZ_NOT_REQUIRED = "not_required"   # 从不需要用户授权：明文自有 / 自建加密子对话 / 同 agent 复用 / 目标自己寄存的钥
-AUTHZ_PRE_EXISTING = "pre_existing"   # 用户**以前**批准过、凭证被记住（authorized_conversations / authorized_agents）
-AUTHZ_JUST_GRANTED = "just_granted"   # 用户**本次**刚批准（挂起 → 决策 → 续起重跑这一跳）
-
-#: authorization 各取值配套的人话（字段 + 自然语言双保险：只看 note 的消费方也不会误读）。
-_AUTHZ_NOTE: Dict[str, str] = {
-    AUTHZ_NOT_REQUIRED: "本次不需要用户授权（目标明文自有，或解密钥本来就在本对话手上），没有弹过授权卡。",
-    AUTHZ_PRE_EXISTING: "本次用的是**此前**用户已批准并被记住的授权凭证——这次没有新弹授权卡，用户没被打扰。",
-    AUTHZ_JUST_GRANTED: "**用户刚刚为本次调用点了允许**，授权流程已完整走完一遍（不是你本来就有权）。请直接据此继续，不要重复发起授权或重复本操作。",
-}
-
-
-def _authz_note(authorization: str) -> str:
-    """取 authorization 对应的说明句（未知取值 → 空串，调用方据此不写 note）。"""
-    return _AUTHZ_NOTE.get(authorization, "")
+from agent.conversation_system.authorization import (
+    AUTHZ_NOT_REQUIRED, AUTHZ_PRE_EXISTING, AUTHZ_JUST_GRANTED,
+    AUTHZ_NOTE, authz_note as _authz_note,
+    authorization_fields as _authorization_fields,
+)
+_AUTHZ_NOTE = AUTHZ_NOTE  # 保留既有测试/诊断入口；文案权威定义与续起共用。
 
 
 def _authz_strongest(*values: str) -> str:
@@ -4943,6 +4936,7 @@ from agent.conversation_system.interrupt_helpers import (
     get_pending_user_interaction as _get_pending_user_interaction,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
+    stash_titles_plain as _stash_titles_plain,
 )
 
 
@@ -8183,7 +8177,8 @@ async def _flops_list_conversations_or_authorize_titles(
     except Exception:
         ids = []
     rows: List[Dict[str, Any]] = []
-    hidden_ids: List[str] = []  # 加密且标题仍密文（缓存未命中）的对话 id → 需授权解密
+    hidden_ids: List[str] = []  # 加密且现有凭证不可解的标题 → 需授权解密
+    title_authorizations: Dict[str, str] = {}
     # 批量解密性能：把每条隐藏对话的 title_ciphertext + k_conv_blob(+父指针) 一并收好，随请求记录下发，
     # 客户端一次性用 K_user 本地批量解全部（毫秒级），不再逐条 fetch meta（50 条 = 50~100 次往返）。
     # 这些密文/blob 本就 at-rest 在各对话 meta 里、只有 K_user 能解，随请求下发不破坏零知识。
@@ -8205,9 +8200,29 @@ async def _flops_list_conversations_or_authorize_titles(
         title_hidden = encrypted and bool(meta.get("title_ciphertext"))
         title_plain = None if title_hidden else meta.get("title")
         title_source = "plain"
-        # 零知识：不再有服务端明文标题缓存（conv_title_plain 已移除——那是明文 at-rest 泄漏）。因此
-        # 每次列表里有加密对话就照常算进 hidden → 每次触发授权弹卡（用户接受：安全优先于便利，且批量
-        # 本地解密已很快）。解密后的明文只在客户端 + 决策端点→续起 run 的进程内内存流转，不落 Redis。
+        # 与读取正文使用同一凭证来源：自己的钥/父镜像无需授权，已记住的凭证是历史授权。
+        # 只有真正解出标题才算命中；失效凭证仍走原来的标题授权桥，不读取一次性正文授权。
+        if title_hidden:
+            title_authz = AUTHZ_NOT_REQUIRED
+            title_key = None
+            if cid == requester_conversation_id:
+                from agent.crypto_system.crypto_context import get_active_kconv
+                title_key = get_active_kconv()
+            if not title_key:
+                title_key = _get_encrypted_child_kconv(user_id, cid, meta)
+            if not title_key:
+                title_key = _read_authorized_conversation_kconv(user_id, requester_conversation_id, cid)
+                title_authz = AUTHZ_PRE_EXISTING
+            if title_key:
+                try:
+                    decrypted_title = _dec_field_ct(meta["title_ciphertext"], title_key)
+                    if isinstance(decrypted_title, str) and decrypted_title:
+                        title_plain = decrypted_title
+                        title_hidden = False
+                        title_source = "authorized"
+                        title_authorizations[cid] = title_authz
+                except Exception:
+                    pass
         if keyword:
             if not title_plain or keyword not in str(title_plain).lower():
                 continue  # 仍是密文标题 → 匹配不到，跳过
@@ -8238,6 +8253,9 @@ async def _flops_list_conversations_or_authorize_titles(
         for r in rows
         if str(r.get("title") or "") == "[加密标题·需授权解密]"
     ][:_TITLES_MAX_BATCH]
+    authorization = _authz_strongest(*(
+        title_authorizations.get(str(row["id"]), AUTHZ_NOT_REQUIRED) for row in rows
+    ))
 
     resp: Dict[str, Any] = {
         "success": True,
@@ -8253,6 +8271,16 @@ async def _flops_list_conversations_or_authorize_titles(
     if hidden_ids and want_titles:
         # hidden_ids 已在上面从最终显示 rows 里挑好并截到 _TITLES_MAX_BATCH，这里不再重复截断。
         _req_id = uuid.uuid4().hex
+        # 已凭现有密钥解出的标题只能在内存中转，不能混进持久化的 base_conversations。
+        # 决策端点把新批准的明文合并进同一中转，续起在 approve/reject 两条路径都取走一次。
+        known_titles = {str(row["id"]): str(row["title"]) for row in rows
+                        if row.get("encrypted") and row.get("title_source") == "authorized"}
+        base_rows = [
+            {**row, "title": "[加密标题·需授权解密]", "title_source": "plain"}
+            if str(row["id"]) in known_titles else dict(row)
+            for row in rows
+        ]
+        _stash_titles_plain(_req_id, known_titles)
         _rec = {
             "request_id": _req_id,
             "kind": "titles",
@@ -8262,7 +8290,8 @@ async def _flops_list_conversations_or_authorize_titles(
             "targets": [{"id": h, **hidden_crypto.get(h, {})} for h in hidden_ids],
             # base 密文行随请求记录一起持久化（7d，重启不丢）：续起重入时据此 + 明文缓存
             # 重建列表结果，无需重跑工具、也不依赖已结束那轮 run 的内存态。
-            "base_conversations": rows,
+            "base_conversations": base_rows,
+            "base_authorization": authorization,
             "created_at": datetime.now().isoformat(),
             "status": "pending",
         }
@@ -8291,6 +8320,9 @@ async def _flops_list_conversations_or_authorize_titles(
         resp["requester_conversation_id"] = requester_conversation_id
         resp["hidden_ids"] = hidden_ids
         resp["note"] = f"有 {len(hidden_ids)} 个加密对话的标题不可见；正在等待用户在客户端授权解密（本次调用会挂起直到用户决策）。"
+    else:
+        resp.update(_authorization_fields(authorization))
+        resp["note"] = _authz_note(authorization) + resp["note"]
     return resp
 
 
@@ -8359,7 +8391,7 @@ async def _flops_read_conversation_or_authorize(
         if content is None:
             return {"success": False, "error": "读取目标对话失败"}
         return {"success": True, "grade": "A", "access": "plaintext_own", **content,
-                "authorization": AUTHZ_NOT_REQUIRED, "note": _authz_note(AUTHZ_NOT_REQUIRED)}
+                **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
     _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:
@@ -8368,7 +8400,7 @@ async def _flops_read_conversation_or_authorize(
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
         return {"success": True, "grade": "A", "access": "own_subagent_child", **content,
-                "authorization": AUTHZ_NOT_REQUIRED, "note": _authz_note(AUTHZ_NOT_REQUIRED)}
+                **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-3：本对话之前已授权过该目标、凭证被「记住」（authorized_conversations map，本对话 K_conv 加密）
     # → 像自己 spawn 的 child 一样免授权直通。凭证读不动目标（已删/失效）→ 回落档 B 重新授权。
     _ak = _read_authorized_conversation_kconv(user_id, requester_conversation_id, target)
@@ -8380,7 +8412,7 @@ async def _flops_read_conversation_or_authorize(
             # 而本闸在档 B 之前）。两者只有 authorization 能分开，grade/access 字面完全一样。
             _authz = AUTHZ_JUST_GRANTED if _just_granted else AUTHZ_PRE_EXISTING
             return {"success": True, "grade": "A", "access": "authorized_persisted", **content,
-                    "authorization": _authz, "note": _authz_note(_authz)}
+                    **_authorization_fields(_authz), "note": _authz_note(_authz)}
     # 档 B：加密且非本对话可解 → 授权解密桥。
     # 先看「是否已被授权」：用户批准时 /access/decision 已把 D 的 K_conv 暂存进 keystash（内核内存，
     # 不落盘），键 kconv:access:{A}:{D}。take 命中 → 本次读取（一次性，读完即弃，符合默认一次性授权）。
@@ -8398,7 +8430,7 @@ async def _flops_read_conversation_or_authorize(
         # 一次性凭据只由 /access/decision 批准时写入（TTL 600s、take 即删）→ 命中必然意味着
         # "用户刚刚批准过"，与是不是续起重跑无关。
         return {"success": True, "grade": "B", "access": "authorized_once", **content,
-                "authorization": AUTHZ_JUST_GRANTED,
+                **_authorization_fields(AUTHZ_JUST_GRANTED),
                 "note": _authz_note(AUTHZ_JUST_GRANTED)
                         + "本次为一次性授权读取；如需再读需用户再次授权（或把结果存进你自己对话 meta 复用）。"}
     # 续起重入专用：授权已批准、但一次性凭据（keystash）已失效（如决策后进程重启，keystash 是
@@ -8515,6 +8547,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
         by = get_conversation_subscribers(redis_client_user, user_id, me)
         return {
             "success": True, "action": "list",
+            **_authorization_fields(AUTHZ_NOT_REQUIRED),
             "subscribed_to": [_conv_brief(user_id, c) for c in subs],
             "subscribed_by": [_conv_brief(user_id, c) for c in by],
             "note": "subscribed_to=本对话订阅了谁（它们跑完会通知你）；subscribed_by=谁订阅了本对话。",
@@ -8545,6 +8578,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
             native_off = False
         return {
             "success": True, "action": "unsubscribe",
+            **_authorization_fields(AUTHZ_NOT_REQUIRED),
             "target_conversation_id": target,
             # subscription 是**正向**判别字段：原先要靠 removed_subscription / native_notify_disabled
             # 两个 bool 自己推断"到底退没退"，读者漏看一个就误判。旧字段保留不动（向后兼容）。
@@ -8564,7 +8598,8 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
     if is_conversation_subscribed(redis_client_user, user_id, me, target):
         return {"success": True, "action": "subscribe", "target_conversation_id": target,
                 "subscription": "already_active", "already_subscribed": True,
-                "note": "本对话已订阅该对话，无需重复订阅（本次没有新建订阅、也没有弹授权卡）。"}
+                **_authorization_fields(AUTHZ_NOT_REQUIRED),
+                "note": "本对话已订阅该对话，无需重复订阅（本次没有新建订阅）。"}
     try:
         _traw = redis_client_user.get(f"conversation:{user_id}:{target}")
         tmeta: Dict[str, Any] = json.loads(_traw) if _traw else {}
@@ -8578,6 +8613,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
     # 不续起就是"以前批准过"——否则订阅成功的返回里这两种情形字面一样（读路径同一个坑）。
     access = ""
     authorization = AUTHZ_NOT_REQUIRED
+    authorized_at: Optional[str] = None
     _just_granted = bool(a.get("__resume_no_new_request"))
     if not bool(tmeta.get("encrypted")):
         access = "plaintext_own"
@@ -8606,6 +8642,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
                     "error": str(probe.get("error") or "无法访问目标对话，订阅未建立")}
         access = str(probe.get("access") or "authorized_once")
         authorization = str(probe.get("authorization") or AUTHZ_JUST_GRANTED)
+        authorized_at = str(probe.get("authorized_at") or "").strip() or None
 
     # 订阅方（本对话）的 K_conv/K_agent 按 conv 级键寄存：目标落幕唤醒本对话时要用它解密驱动。
     # 此刻正处在本对话自己的 run 里，ambient 就是本对话的钥（非加密对话无 ambient，返回 False 无妨）。
@@ -8619,7 +8656,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
     )
     return {
         "success": True, "action": "subscribe", "target_conversation_id": target,
-        "access": access, "authorization": authorization,
+        "access": access, **_authorization_fields(authorization, authorized_at),
         "subscription": "created", "subscribed": True,
         "note": (
             _authz_note(authorization)
@@ -16466,8 +16503,7 @@ async def submit_conversation_titles_decision(
         # 零知识：解密后的明文标题**只进程内内存中转**（不落 Redis/磁盘），紧接着的续起 run 取走重建
         # 列表即弃。以前写 conv_title_plain:{uid}:{cid}(Redis,1h) 是明文 at-rest 泄漏，已移除。
         try:
-            from agent.conversation_system.interrupt_helpers import stash_titles_plain as _stash_titles_plain
-            _stash_titles_plain(request_id, _titles_plain_map)
+            _stash_titles_plain(request_id, _titles_plain_map, merge=True)
         except Exception:
             pass
         _cached_n = len(_titles_plain_map)
