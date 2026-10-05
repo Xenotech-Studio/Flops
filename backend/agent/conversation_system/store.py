@@ -325,7 +325,7 @@ def _stored_preview_messages(
         message = _message_data.get_message(conversation_id, stored_ids[index])
         try:
             if encrypted and isinstance(message, dict) and kconv is not None:
-                message = decrypt_message_for_use(cast(Dict[str, Any], message), kconv)
+                message = decrypt_message_for_use(message, kconv)
             yield message
         except (TypeError, ValueError):
             continue
@@ -829,7 +829,7 @@ def _persist_one_message(
         except Exception:
             old_existing = None
         if isinstance(old_existing, dict):
-            stored = merge_preexisting_ciphertext(stored, cast(Dict[str, Any], old_existing))
+            stored = merge_preexisting_ciphertext(stored, old_existing)
     # message:* body 已退役：不再写 Redis 消息体（读全切 SQLite/hybrid_store）。
     # 仍维护 message_order（写路径 truncate/prefix 的承重件）+ SQLite 双写（SoT）。
     if push_order:

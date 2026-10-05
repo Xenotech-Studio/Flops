@@ -288,7 +288,7 @@ def _read_source_messages_and_compactions(
         # _row_to_dict 不解密，正好供 fork 原样复制）；顺序仍走 Redis message_order。
         one = _message_data.get_message(src_cid, mid)
         if isinstance(one, dict):
-            messages.append(cast(Dict[str, Any], one))
+            messages.append(one)
 
     comp_k = compaction_order_key(user_id, src_cid)
     cids: List[Any] = r.lrange(comp_k, 0, -1) or []

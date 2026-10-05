@@ -23,13 +23,14 @@ import json
 import os
 import sys
 import time
+from typing import Any, cast
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-import sqlite3  # noqa: E402
 from redis import Redis  # noqa: E402
+from infra.redis_types import SyncRedisLike  # noqa: E402
 
 from agent.conversation_system.data import conversation as conversation_data  # noqa: E402
 from agent.conversation_system.data import message as message_data  # noqa: E402
@@ -51,7 +52,7 @@ def _d(v: object) -> str | None:
     return str(v)
 
 
-def _msg_row(blob: dict, user: str, cid: str, mid: str, msg_index: int, is_canonical: int) -> dict | None:
+def _msg_row(blob: dict[str, Any], user: str, cid: str, mid: str, msg_index: int, is_canonical: int) -> dict[str, Any] | None:
     m = dict(blob)
     m["conversation_id"] = cid
     m["user_id"] = user
@@ -82,8 +83,8 @@ def main() -> None:
     message_data.init_schema()
     compaction_data.init_schema()
 
-    r = Redis(host="localhost", port=6379, db=7, decode_responses=False,
-              socket_connect_timeout=5, socket_timeout=15, retry_on_timeout=True)
+    r = cast(SyncRedisLike, Redis(host="localhost", port=6379, db=7, decode_responses=False,
+              socket_connect_timeout=5, socket_timeout=15, retry_on_timeout=True))
     d = get_conn()
     sq_conv = set(row[0] for row in d.execute("SELECT id FROM conversations"))
 
@@ -108,7 +109,7 @@ def main() -> None:
         except Exception:
             print(f"  SKIP {user}/{cid}: root not JSON")
             continue
-        order = [_d(x) for x in (r.lrange(f"conversation:{user}:{cid}:message_order", 0, -1) or [])]
+        order = [_d(x) for x in cast(list[object], r.lrange(f"conversation:{user}:{cid}:message_order", 0, -1) or [])]
         order = [m for m in order if m]
         order_set = set(order)
         # all message:* mids for this conv
@@ -161,7 +162,7 @@ def main() -> None:
             message_data.save_message(row)
             tot_orphan += 1
         # 4. compactions
-        corder = [_d(x) for x in (r.lrange(f"conversation:{user}:{cid}:compaction_order", 0, -1) or [])]
+        corder = [_d(x) for x in cast(list[object], r.lrange(f"conversation:{user}:{cid}:compaction_order", 0, -1) or [])]
         for comp_id in [c for c in corder if c]:
             cb = _d(r.get(f"compaction:{user}:{cid}:{comp_id}"))
             if not cb:

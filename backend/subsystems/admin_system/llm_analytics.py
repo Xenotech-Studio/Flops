@@ -72,6 +72,7 @@ def _decode_snapshot(raw: Any) -> Optional[Tuple[float, Dict[str, Any]]]:
         return None
     if not isinstance(container, dict):
         return None
+    container = cast(Dict[str, Any], container)
     generated_at = _number(container.get("generated_at"))
     payload = container.get("payload")
     if generated_at is None or not isinstance(payload, dict):
@@ -252,7 +253,7 @@ def _aggregate(
     model_rows: DefaultDict[str, Dict[str, Any]] = defaultdict(_new_model_row)
     # This is deliberately collected before applying model_filter.  The UI
     # selector must remain stable after selecting one model.
-    available_models = set()
+    available_models: set[str] = set()
 
     try:
         # 数据源改为 SQLite（SoT）——message:* body 已退役，不再扫 Redis。

@@ -24,12 +24,14 @@ import json
 import os
 import sys
 import time
+from typing import Any, cast
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))  # repo root: config.py
 sys.path.insert(0, os.path.join(_HERE, ".."))         # backend/
 
 from redis import Redis  # noqa: E402
+from infra.redis_types import SyncRedisLike  # noqa: E402
 
 from agent.conversation_system.data import conversation as conversation_data  # noqa: E402
 from agent.conversation_system.data import message as message_data  # noqa: E402
@@ -47,7 +49,7 @@ def _decode(v: object) -> str:
     return str(v)
 
 
-def _map_blob_to_row(blob: dict, user: str, cid: str, mid: str) -> dict | None:
+def _map_blob_to_row(blob: dict[str, Any], user: str, cid: str, mid: str) -> dict[str, Any] | None:
     """Redis message blob → save_message 入参（镜像 store._hs_double_write_msg），标 orphan。"""
     m = dict(blob)
     m["conversation_id"] = cid
@@ -87,8 +89,8 @@ def main() -> None:
         message_data.init_schema()
         compaction_data.init_schema()
 
-    r = Redis(host="localhost", port=6379, db=7, decode_responses=False,
-              socket_connect_timeout=5, socket_timeout=15, retry_on_timeout=True)
+    r = cast(SyncRedisLike, Redis(host="localhost", port=6379, db=7, decode_responses=False,
+              socket_connect_timeout=5, socket_timeout=15, retry_on_timeout=True))
 
     print(f"[{time.strftime('%H:%M:%S')}] loading SQLite (conversation_id,msg_id) set …")
     have: set[tuple[str, str]] = set(
@@ -131,7 +133,7 @@ def main() -> None:
             blob = json.loads(_decode(rawv))
             if not isinstance(blob, dict):
                 continue
-            row = _map_blob_to_row(blob, user, cid, mid)
+            row = _map_blob_to_row(cast(dict[str, Any], blob), user, cid, mid)
             if row is None:
                 skipped_norole += 1
                 continue

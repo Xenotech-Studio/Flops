@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import time
+from typing import cast
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 import sqlite3  # noqa: E402
 from redis import Redis  # noqa: E402
+from infra.redis_types import SyncRedisLike  # noqa: E402
 
 
 def _d(v: object) -> str | None:
@@ -41,8 +43,8 @@ def main() -> None:
     ap.add_argument("--sqlite", default=os.getenv("FLOPS_SQLITE_PATH", "/home/ubuntu/database/flops.sqlite"))
     args = ap.parse_args()
 
-    r = Redis(host="localhost", port=6379, db=7, decode_responses=False,
-              socket_connect_timeout=5, socket_timeout=15, retry_on_timeout=True)
+    r = cast(SyncRedisLike, Redis(host="localhost", port=6379, db=7, decode_responses=False,
+              socket_connect_timeout=5, socket_timeout=15, retry_on_timeout=True))
     d = sqlite3.connect(args.sqlite)
     sq_conv = set(row[0] for row in d.execute("SELECT id FROM conversations"))
 
@@ -66,7 +68,7 @@ def main() -> None:
             has_root = root is not None
             if has_root:
                 n_rooted += 1
-            order = [_d(x) for x in (r.lrange(f"conversation:{user}:{cid}:message_order", 0, -1) or [])]
+            order = [_d(x) for x in cast(list[object], r.lrange(f"conversation:{user}:{cid}:message_order", 0, -1) or [])]
             # all message:* for this conv
             msgs: dict[str, str] = {}
             for raw in r.scan_iter(match=f"message:{user}:{cid}:*", count=2000):
@@ -77,7 +79,7 @@ def main() -> None:
                     if val is not None:
                         msgs[mid] = val
             n_msgs += len(msgs)
-            corder = [_d(x) for x in (r.lrange(f"conversation:{user}:{cid}:compaction_order", 0, -1) or [])]
+            corder = [_d(x) for x in cast(list[object], r.lrange(f"conversation:{user}:{cid}:compaction_order", 0, -1) or [])]
             comps: dict[str, str] = {}
             for raw in r.scan_iter(match=f"compaction:{user}:{cid}:*", count=2000):
                 ck = _d(raw) or ""
