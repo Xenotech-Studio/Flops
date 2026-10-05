@@ -6375,7 +6375,7 @@ async def cobrowser_windows_sync(
     removed = (body or {}).get("removed")
     upsert = cast(List[Any], upsert) if isinstance(upsert, list) else []
     removed = [str(x or "").strip() for x in (cast(List[Any], removed) if isinstance(removed, list) else [])]
-    removed = [x for x in removed if x]
+    removed = [x for x in removed if x and not cobrowser_store.is_newtab_id(x)]
 
     if bool((body or {}).get("full_reconcile")):
         stats = await asyncio.to_thread(
@@ -6493,14 +6493,16 @@ async def cobrowser_windows_open(
     url = str((body or {}).get("url") or "").strip()
     if not cid:
         raise HTTPException(status_code=400, detail="conversation_id is required")
-    if not device_id:
+    if not device_id and not cobrowser_store.is_newtab_url(url):
         raise HTTPException(status_code=400, detail="device_id is required")
     rec = await asyncio.to_thread(
         cobrowser_store.open_window, redis_client_user, user_id, device_id, cid, url
     )
     if not rec:
         raise HTTPException(status_code=409, detail="无法新建标签页（该对话标签数已达上限，或状态存储不可用）")
-    _cobrowser_push_tab_new(user_id, device_id, cid, str(rec.get("window_id") or ""), str(rec.get("url") or ""))
+    # A device-neutral page is materialized independently by each viewing client.
+    if rec.get("special") != "newtab":
+        _cobrowser_push_tab_new(user_id, device_id, cid, str(rec.get("window_id") or ""), str(rec.get("url") or ""))
     return {"ok": True, "window_id": rec.get("window_id"), "window": rec}
 
 

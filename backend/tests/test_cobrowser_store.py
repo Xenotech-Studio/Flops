@@ -61,6 +61,9 @@ class FakeRedis:
     def smembers(self, k):
         return set(self.sets.get(k, set()))
 
+    def scard(self, k):
+        return len(self.sets.get(k, set()))
+
     def expire(self, k, ttl):
         return True
 
@@ -222,3 +225,143 @@ if __name__ == "__main__":
                 print(f"FAIL  {name}: {e}")
     print("all passed" if not fails else f"{fails} failed")
     sys.exit(1 if fails else 0)
+
+
+def test_newtab_has_no_device_and_is_retained_by_every_executor():
+    r = FakeRedis()
+    rec = S.open_window(r, U, "dev_mac", "c1", S.NEW_TAB_URL)
+    assert rec["special"] == "newtab"
+    assert rec["executor_id"] == ""
+    assert rec["window_id"].startswith("newtab-")
+    for device in ["dev_mac", "dev_pc"]:
+        assert S.list_executor_window_ids(r, U, device) == [rec["window_id"]]
+        assert r.smembers(S._exec_key(U, device)) == set()
+    assert S.list_conversation_windows(r, U, "c1") == [rec]
+
+
+def test_newtab_open_without_executor_but_regular_page_still_requires_one():
+    r = FakeRedis()
+    assert S.open_window(r, U, "", "c1", S.NEW_TAB_URL)
+    assert S.open_window(r, U, "", "c1", "https://example.com") is None
+    assert S.open_window(r, U, EID, "c1", "https://example.com")["executor_id"] == EID
+
+
+def test_replica_sync_cannot_bind_overwrite_or_resurrect_newtab():
+    r = FakeRedis()
+    rec = S.open_window(r, U, "", "c1", S.NEW_TAB_URL)
+    wid = rec["window_id"]
+    for device in ["dev_mac", "dev_pc"]:
+        assert S.upsert_windows(r, U, device, [{**rec, "url": "https://other.test"}]) == 0
+        assert S.upsert_windows(r, U, device, [W(f"{device}:{wid}", "c1")]) == 0
+        assert S.get_window(r, U, wid) == rec
+    S.close_window(r, U, "c1", wid)
+    assert S.upsert_windows(r, U, "dev_pc", [rec]) == 0
+    assert S.list_conversation_windows(r, U, "c1") == []
+
+
+def test_executor_full_reconcile_does_not_delete_neutral_tabs():
+    r = FakeRedis()
+    rec = S.open_window(r, U, "", "c1", S.NEW_TAB_URL)
+    for device in ["dev_mac", "dev_pc"]:
+        S.replace_executor_windows(r, U, device, [])
+        assert S.get_window(r, U, rec["window_id"]) == rec
+
+
+def test_neutral_close_removes_all_replica_retention_and_respects_conversation():
+    r = FakeRedis()
+    rec = S.open_window(r, U, "", "c1", S.NEW_TAB_URL)
+    wid = rec["window_id"]
+    assert not S.close_window(r, U, "other", wid)["ok"]
+    assert S.close_window(r, U, "c1", wid)["action"] == "removed"
+    assert S.close_window(r, U, "c1", wid)["ok"]
+    assert S.list_conversation_windows(r, U, "c1") == []
+    assert S.list_executor_window_ids(r, U, "dev_mac") == []
+    assert S.list_executor_window_ids(r, U, "dev_pc") == []
+
+
+def test_neutral_reorder_and_conversation_delete():
+    r = FakeRedis()
+    neutral = S.open_window(r, U, "", "c1", S.NEW_TAB_URL)
+    regular = S.open_window(r, U, EID, "c1", "https://example.com")
+    S.reorder_windows(r, U, "c1", [regular["window_id"], neutral["window_id"]])
+    assert [w["window_id"] for w in S.list_conversation_windows(r, U, "c1")] == [regular["window_id"], neutral["window_id"]]
+    S.clear_conversation(r, U, "c1")
+    assert S.list_executor_window_ids(r, U, "dev_pc") == []
+    assert S.list_executor_window_ids(r, U, EID) == []
+
+
+def test_legacy_device_bound_home_record_is_not_migrated_on_read():
+    r = FakeRedis()
+    S.upsert_windows(r, U, EID, [W("win-1234567890abcdef", "c1", url=S.NEW_TAB_URL)])
+    rec = S.list_conversation_windows(r, U, "c1")[0]
+    assert rec["executor_id"] == EID
+    assert "special" not in rec
+    assert S.list_executor_window_ids(r, U, "dev_pc") == []
+
+
+def _endpoint(name, redis):
+    """Exercise the actual endpoint body without importing server's unrelated runtime dependencies."""
+    import ast
+    import asyncio
+    import typing
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).parents[2] / "server.py").read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
+    node.decorator_list = []
+    calls = []
+
+    class HTTPError(Exception):
+        def __init__(self, status_code, detail):
+            self.status_code = status_code
+            super().__init__(detail)
+
+    namespace = {
+        "asyncio": asyncio, "Dict": typing.Dict, "Any": typing.Any, "List": typing.List,
+        "cast": typing.cast, "Depends": lambda _: None, "get_current_user_id": None,
+        "HTTPException": HTTPError, "redis_client_user": redis, "cobrowser_store": S,
+        "_cobrowser_push_tab_new": lambda *args: calls.append(args),
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "server.py", "exec"), namespace)
+    return namespace[name], calls, HTTPError
+
+
+def test_open_endpoint_accepts_neutral_without_device_and_does_not_push():
+    import asyncio
+    import pytest
+
+    r = FakeRedis()
+    endpoint, pushed, error = _endpoint("cobrowser_windows_open", r)
+    response = asyncio.run(endpoint({"conversation_id": "c1", "url": S.NEW_TAB_URL}, U))
+    assert response["window"]["executor_id"] == ""
+    assert pushed == []
+    with pytest.raises(error) as ex:
+        asyncio.run(endpoint({"conversation_id": "c1", "url": "https://example.com"}, U))
+    assert ex.value.status_code == 400
+    asyncio.run(endpoint({"conversation_id": "c1", "url": "https://example.com", "device_id": EID}, U))
+    assert pushed[0][1] == EID
+
+
+def test_sync_endpoint_cannot_remove_neutral_meta():
+    import asyncio
+
+    r = FakeRedis()
+    rec = S.open_window(r, U, "", "c1", S.NEW_TAB_URL)
+    endpoint, _, _ = _endpoint("cobrowser_windows_sync", r)
+    response = asyncio.run(endpoint({"executor_id": EID, "removed": [rec["window_id"]], "upsert": [rec]}, U))
+    assert response == {"ok": True, "upserted": 0, "removed": 0}
+    assert S.get_window(r, U, rec["window_id"]) == rec
+
+
+def test_reconciliation_does_not_treat_redis_failure_as_empty_meta():
+    import pytest
+
+    class BrokenRead(FakeRedis):
+        def get(self, key):
+            raise ConnectionError("offline")
+
+    r = BrokenRead()
+    r.sadd(S._newtab_key(U), "newtab-0123456789abcdef")
+    with pytest.raises(ConnectionError):
+        S.list_executor_window_ids(r, U, EID)
+    assert r.smembers(S._newtab_key(U)) == {b"newtab-0123456789abcdef"}

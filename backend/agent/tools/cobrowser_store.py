@@ -18,7 +18,11 @@
 
 - ``cobrowser:win:{uid}:{wid}``   → JSON 窗口记录（权威）
 - ``cobrowser:conv:{uid}:{cid}``  → Set[window_id]：该对话 owner + shared 的窗口（对话 → 窗口）
-- ``cobrowser:exec:{uid}:{eid}``  → Set[window_id]：该执行端上的窗口（执行端重启时全量对账）
+- ``cobrowser:exec:{uid}:{eid}``  → Set[window_id]：该执行端上的普通窗口
+- ``cobrowser:newtabs:{uid}``    → Set[window_id]：无设备默认页，所有执行端的副本均可保留
+
+默认页记录为 ``special=newtab``、``executor_id=""``、``newtab-<16hex>`` ID；只有 UI/显式标签
+操作可以写它，执行端副本的常规同步不能改写或复活它。关闭共同 meta 后，各执行端对账回收副本。
 
 ``window_id`` 由执行端侧命名空间化为 ``{executor_id}:{本机 win-N}``——主进程内的序号是 per-process
 的，两台机器都会产出 ``win-1``，不做前缀就会在服务端互相踩踏。
@@ -62,6 +66,19 @@ TTL_SECONDS = 30 * 24 * 3600
 
 # 单对话窗口数上限：防御异常执行端把注册表刷爆（正常用法远低于此）。
 MAX_WINDOWS_PER_CONV = 200
+NEW_TAB_URL = "flops://newtab"
+
+
+def is_newtab_url(url: str) -> bool:
+    return _s(url).rstrip("/") == NEW_TAB_URL
+
+
+def _newtab_key(user_id: str) -> str:
+    return f"cobrowser:newtabs:{user_id}"
+
+
+def is_newtab_id(window_id: str) -> bool:
+    return _s(window_id).rsplit(":", 1)[-1].startswith("newtab-")
 
 _ALLOWED_FIELDS = (
     "window_id",
@@ -74,6 +91,7 @@ _ALLOWED_FIELDS = (
     "created_at",
     "updated_at",
     "sort_key",
+    "special",
 )
 
 
@@ -127,7 +145,8 @@ def normalize_record(raw: Dict[str, Any], *, executor_id: str) -> Optional[Dict[
         return None
     wid = _s(raw.get("window_id"))
     owner = _s(raw.get("owner_conversation_id"))
-    if not wid or not owner:
+    if not wid or not owner or is_newtab_id(wid) or raw.get("special") == "newtab":
+        # Shared default-page meta is UI-owned; executor replicas must never upsert/revive it.
         return None
     eid = _s(raw.get("executor_id")) or _s(executor_id)
     if eid and not wid.startswith(f"{eid}:"):
@@ -163,10 +182,12 @@ def _opt_int(v: Any) -> Optional[int]:
         return None
 
 
-def _load_record(redis_client: Any, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
+def _load_record(redis_client: Any, user_id: str, window_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
     try:
         raw = redis_client.get(_win_key(user_id, window_id))
     except Exception:  # noqa: BLE001
+        if strict:
+            raise
         return None
     if not raw:
         return None
@@ -246,15 +267,17 @@ def open_window(
     与执行端 ``newWindowObjectId`` 同一形制，因此执行端拿到推送后可以用 ``ensureSession`` 直接
     按这个 id 绑一个 session 出来，不需要任何 id 转译或事后认领。
 
+    ``flops://newtab`` 是无设备特例，写独立索引而不写任一执行端索引。
     ``url`` 空则落 ``about:blank``：**不能留空串**。执行端的 ``fetchConvRecords`` 会把 url 为空的
     记录过滤掉（那是「没导航过的记录」的旧语义），于是一条空 url 的记录既恢复不了、也点不开，
     变成一个只能看不能用的死标签。
 
     返回 None = 拒绝（参数缺失 / 该对话标签数已达 MAX_WINDOWS_PER_CONV / 写入失败）。
     """
-    eid = _s(executor_id)
+    special = is_newtab_url(url)
+    eid = "" if special else _s(executor_id)
     cid = _s(conversation_id)
-    if not redis_client or not _s(user_id) or not eid or not cid:
+    if not redis_client or not _s(user_id) or (not eid and not special) or not cid:
         return None
     try:
         if int(redis_client.scard(_conv_key(user_id, cid)) or 0) >= MAX_WINDOWS_PER_CONV:
@@ -263,7 +286,7 @@ def open_window(
         return None
     now = int(time.time() * 1000)
     rec: Dict[str, Any] = {
-        "window_id": f"{eid}:win-{secrets.token_hex(8)}",
+        "window_id": f"newtab-{secrets.token_hex(8)}" if special else f"{eid}:win-{secrets.token_hex(8)}",
         "executor_id": eid,
         "owner_conversation_id": cid,
         "shared_with": [],
@@ -275,7 +298,20 @@ def open_window(
         # sort_key=None：新标签落到队尾（见 _order_key），不插进用户排好的序列中间。
         "sort_key": None,
     }
-    if not upsert_windows(redis_client, user_id, eid, [rec]):
+    if special:
+        rec.update(special="newtab", url=NEW_TAB_URL, title="新标签页")
+        try:
+            pipe = redis_client.pipeline()
+            pipe.set(_win_key(user_id, rec["window_id"]), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
+            pipe.sadd(_conv_key(user_id, cid), rec["window_id"])
+            pipe.expire(_conv_key(user_id, cid), TTL_SECONDS)
+            pipe.sadd(_newtab_key(user_id), rec["window_id"])
+            pipe.expire(_newtab_key(user_id), TTL_SECONDS)
+            pipe.execute()
+        except Exception:  # noqa: BLE001
+            logger.exception("cobrowser open newtab failed")
+            return None
+    elif not upsert_windows(redis_client, user_id, eid, [rec]):
         return None
     return rec
 
@@ -376,6 +412,8 @@ def remove_windows(redis_client: Any, user_id: str, window_ids: Iterable[str]) -
             eid = _s((rec or {}).get("executor_id"))
             if eid:
                 pipe.srem(_exec_key(user_id, eid), wid)
+            if is_newtab_id(wid):
+                pipe.srem(_newtab_key(user_id), wid)
             pipe.execute()
             n += 1
         except Exception:  # noqa: BLE001
@@ -404,6 +442,10 @@ def list_conversation_windows(redis_client: Any, user_id: str, conversation_id: 
         rec = _load_record(redis_client, user_id, wid)
         if rec:
             out.append(rec)
+            if rec.get("special") == "newtab":
+                redis_client.expire(_win_key(user_id, wid), TTL_SECONDS)
+                redis_client.expire(_newtab_key(user_id), TTL_SECONDS)
+                redis_client.expire(ckey, TTL_SECONDS)
         else:
             # win 键已 TTL 过期而索引还在 → 顺手摘掉，避免索引无限累积。
             stale.append(wid)
@@ -433,20 +475,25 @@ def list_executor_window_ids(redis_client: Any, user_id: str, executor_id: str) 
     ekey = _exec_key(user_id, eid)
     try:
         wids = [_s(w) for w in cast("set[Any]", redis_client.smembers(ekey) or [])]
+        wids.extend(_s(w) for w in cast("set[Any]", redis_client.smembers(_newtab_key(user_id)) or []))
     except Exception:  # noqa: BLE001
-        return []
+        # A failed read is not an empty authoritative set: let the endpoint fail so replicas survive.
+        raise
     out: List[str] = []
     stale: List[str] = []
     for wid in wids:
         if not wid:
             continue
-        if _load_record(redis_client, user_id, wid):
+        if _load_record(redis_client, user_id, wid, strict=True):
             out.append(wid)
         else:
             stale.append(wid)
     if stale:
         try:
             redis_client.srem(ekey, *stale)
+            stale_newtabs = [wid for wid in stale if is_newtab_id(wid)]
+            if stale_newtabs:
+                redis_client.srem(_newtab_key(user_id), *stale_newtabs)
         except Exception:  # noqa: BLE001
             pass
     return out
@@ -576,6 +623,9 @@ def replace_executor_windows(
 __all__ = [
     "TTL_SECONDS",
     "MAX_WINDOWS_PER_CONV",
+    "NEW_TAB_URL",
+    "is_newtab_url",
+    "is_newtab_id",
     "normalize_record",
     "upsert_windows",
     "open_window",
