@@ -1,0 +1,239 @@
+"""Disposable databases shared by pytest and standalone golden harnesses.
+
+This prevents accidental access to application databases; it is not an OS
+security boundary for hostile Python code. Never fall back to configured Redis.
+"""
+from __future__ import annotations
+
+import atexit
+import _sqlite3
+import inspect
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
+
+_guard_root = None
+_guard_socket = None
+_audit_installed = False
+_patches = []
+
+
+def _check_sqlite_path(database):
+    if _guard_root is None:
+        return
+    name = os.fsdecode(database)
+    if name in ('', ':memory:'):
+        return
+    if name.startswith('file:'):
+        uri = urlsplit(name)
+        if uri.netloc not in ('', 'localhost'):
+            raise RuntimeError('test SQLite cannot use an external database URI')
+        name = unquote(uri.path)
+        if name == ':memory:':
+            return
+    path = Path(name).resolve()
+    if not path.is_relative_to(_guard_root):
+        raise RuntimeError(f'test SQLite must stay inside {_guard_root}: {path}')
+    if path.exists() and path.stat().st_nlink > 1:
+        raise RuntimeError('test SQLite cannot open a hard-linked database')
+
+
+def _sqlite_authorizer(action, arg1, arg2, database, trigger):
+    if action == sqlite3.SQLITE_ATTACH:
+        try:
+            _check_sqlite_path(arg1)
+        except (RuntimeError, TypeError, ValueError):
+            return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _audit(event, args):
+    if _guard_root is None:
+        return
+    if event == 'sqlite3.connect':
+        _check_sqlite_path(args[0])
+
+
+def install_guards(root, socket_path):
+    """Also called by sitecustomize in Python subprocesses before user imports."""
+    global _guard_root, _guard_socket, _audit_installed
+    if _guard_root is not None:
+        return
+    root = Path(root).resolve()
+    socket_path = str(Path(socket_path).resolve())
+    if not root.is_dir() or not Path(socket_path).is_relative_to(root):
+        raise RuntimeError('invalid test database sandbox')
+    _guard_root = root
+    _guard_socket = socket_path
+    if not _audit_installed:
+        sys.addaudithook(_audit)
+        _audit_installed = True
+
+    import redis
+    import redis.asyncio as async_redis
+
+    def apply(target, name, replacement):
+        p = patch.object(target, name, replacement)
+        p.start()
+        _patches.append(p)
+
+    original_connect = sqlite3.connect
+    original_connection = sqlite3.Connection
+
+    class GuardedConnection(original_connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.set_authorizer(_sqlite_authorizer)
+
+    def connect(*args, **kwargs):
+        if len(args) < 6 and 'factory' not in kwargs:
+            kwargs['factory'] = GuardedConnection
+        connection = original_connect(*args, **kwargs)
+        connection.set_authorizer(_sqlite_authorizer)
+        return connection
+
+    for module in (sqlite3, sqlite3.dbapi2, _sqlite3):
+        apply(module, 'connect', connect)
+        apply(module, 'Connection', GuardedConnection)
+
+    def redirect(original):
+        signature = inspect.signature(original)
+
+        def init(self, *args, **kwargs):
+            bound = signature.bind(self, *args, **kwargs)
+            pool = bound.arguments.get('connection_pool')
+            if pool is not None:
+                if pool.connection_kwargs.get('path') != socket_path:
+                    raise RuntimeError('tests cannot use an external Redis connection pool')
+            else:
+                bound.arguments['unix_socket_path'] = socket_path
+            original(*bound.args, **bound.kwargs)
+        return init
+
+    def check_transport(connection):
+        if getattr(connection, 'path', None) != socket_path:
+            raise RuntimeError('tests cannot connect to external Redis transports')
+
+    def guard_transport(original):
+        if inspect.iscoroutinefunction(original):
+            async def connect(self, *args, **kwargs):
+                check_transport(self)
+                return await original(self, *args, **kwargs)
+        else:
+            def connect(self, *args, **kwargs):
+                check_transport(self)
+                return original(self, *args, **kwargs)
+        return connect
+
+    for module in (redis, async_redis):
+        apply(module.Redis, '__init__', redirect(module.Redis.__init__))
+        for cls in (module.connection.Connection, module.connection.UnixDomainSocketConnection):
+            apply(cls, '_connect', guard_transport(cls._connect))
+
+
+class TestSandbox:
+    """Own the temporary directory, Redis process and test-only environment."""
+    __test__ = False
+
+    def __init__(self):
+        self.work = None
+        self.process = None
+        self.log = None
+        self.environ = None
+        self.old_tempdir = tempfile.tempdir
+        self.shared = False
+
+    def __enter__(self):
+        if _guard_root is not None:
+            self.shared = True
+            self.root = _guard_root
+            self.socket = _guard_socket
+            return self
+        binary = shutil.which('redis-server')
+        if not binary:
+            raise RuntimeError('redis-server is required; refusing to use configured databases')
+        # Keep the Unix socket path short even when inherited TMPDIR is long.
+        self.work = tempfile.TemporaryDirectory(prefix='flops-tests-', dir='/tmp')
+        self.root = Path(self.work.name)
+        self.socket = str(self.root / 'redis.sock')
+        self.log = (self.root / 'redis.log').open('w+')
+        try:
+            self.process = subprocess.Popen(
+                [binary, '--port', '0', '--unixsocket', self.socket,
+                 '--unixsocketperm', '700', '--dir', str(self.root), '--databases', '32',
+                 '--save', '', '--appendonly', 'no'], stdout=self.log, stderr=subprocess.STDOUT,
+            )
+            import redis
+            probe = redis.Redis(unix_socket_path=self.socket, socket_connect_timeout=1)
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        if probe.ping():
+                            break
+                    except redis.ConnectionError:
+                        pass
+                    if self.process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError('isolated Redis failed to start; refusing fallback')
+                    time.sleep(.02)
+            finally:
+                probe.close()
+            repo = Path(__file__).resolve().parents[1]
+            values = {
+                'FLOPS_TESTING': '1', 'FLOPS_TEST_ROOT': str(self.root),
+                'FLOPS_TEST_REDIS_SOCKET': self.socket,
+                'FLOPS_SQLITE_PATH': str(self.root / 'flops.sqlite'),
+                'TMPDIR': str(self.root),
+                'PYTHONPATH': os.pathsep.join([str(repo / 'scripts/test_bootstrap'), str(repo), os.environ.get('PYTHONPATH', '')]),
+            }
+            self.environ = {key: os.environ.get(key) for key in values}
+            os.environ.update(values)
+            tempfile.tempdir = str(self.root)
+            install_guards(self.root, self.socket)
+            atexit.register(self.close)
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        global _guard_root, _guard_socket
+        if self.shared:
+            return
+        for p in reversed(_patches):
+            p.stop()
+        _patches.clear()
+        _guard_root = None
+        _guard_socket = None
+        if self.environ is not None:
+            for key, value in self.environ.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            self.environ = None
+            tempfile.tempdir = self.old_tempdir
+        if self.process is not None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+            self.process = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        if self.work is not None:
+            self.work.cleanup()
+            self.work = None
+
+    def __exit__(self, *exc):
+        self.close()

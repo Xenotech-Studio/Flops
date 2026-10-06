@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from datetime import datetime
@@ -21,7 +22,6 @@ from typing import Generator, Optional
 # Prod default is the on-server path; FLOPS_SQLITE_PATH lets off-server (local
 # dev) runs redirect to a writable location. Unset ⇒ identical to before.
 DB_PATH = Path(os.getenv("FLOPS_SQLITE_PATH", "/home/ubuntu/database/flops.sqlite"))
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _local = threading.local()
 _schema_lock = threading.Lock()
@@ -42,6 +42,12 @@ def _ensure_columns(  # pyright: ignore[reportUnusedFunction] —— 供各 *_da
 
 
 def _connect() -> sqlite3.Connection:
+    # 收集顺序、继承的配置或遗漏 conftest 都不能让测试连接业务库。
+    if "pytest" in sys.modules or os.environ.get("FLOPS_TESTING") == "1":
+        root = os.environ.get("FLOPS_TEST_ROOT")
+        if not root or not DB_PATH.resolve().is_relative_to(Path(root).resolve()):
+            raise RuntimeError(f"tests require an isolated SQLite path: {DB_PATH}")
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")

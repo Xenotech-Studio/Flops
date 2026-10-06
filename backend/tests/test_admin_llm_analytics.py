@@ -1,50 +1,42 @@
 import json
-import os
-import tempfile
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
-# _aggregate 的数据源已从 Redis message:* 切到 SQLite messages.metadata_json（SoT）。
-# 必须在 import 任何绑定 DB_PATH 的模块之前设好临时库，不碰生产库。
-os.environ["FLOPS_SQLITE_PATH"] = os.path.join(
-    tempfile.mkdtemp(prefix="flops_llm_analytics_test_"), "t.sqlite"
-)
+import pytest
 
-from infra import redis_clients  # noqa: E402
-from infra.sqlite import get_conn  # noqa: E402
-from agent.conversation_system.data import conversation as conversation_data  # noqa: E402
-from agent.conversation_system.data import message as message_data  # noqa: E402
-from agent.conversation_system.data import compaction as compaction_data  # noqa: E402
-from subsystems.admin_system import llm_analytics  # noqa: E402
-from subsystems.admin_system.llm_analytics import _aggregate  # noqa: E402
-
-redis_clients.redis_client_user = None
-conversation_data.init_schema()
-message_data.init_schema()
-compaction_data.init_schema()
+from subsystems.admin_system import llm_analytics
+from subsystems.admin_system.llm_analytics import _aggregate
 
 
-def _seed(records):
-    """清空 messages 表并把给定记录写进 SQLite。
-    records: list of {"created_at", "metadata", 可选 "is_canonical"(默认1)/"content"}。
-    _aggregate 读全表 is_canonical=1，故每个用例先 DELETE 保证隔离。"""
-    conn = get_conn()
-    conn.execute("DELETE FROM messages")
-    conversation_data.save_conversation({
-        "id": "ct_llm", "user_id": "u", "encrypted": False,
-        "message_count": 0, "created_at": 0.0, "updated_at": 0.0,
-    })
-    for i, rec in enumerate(records):
-        m = {
-            "conversation_id": "ct_llm", "user_id": "u", "_msg_id": f"m{i}",
-            "role": "assistant", "_msg_index": i,
-            "metadata": rec["metadata"], "created_at": rec["created_at"],
-        }
-        if "content" in rec:
-            m["content"] = rec["content"]
-        if "is_canonical" in rec:
-            m["is_canonical"] = rec["is_canonical"]
-        message_data.save_message(m)
+@pytest.fixture
+def analytics_db(monkeypatch):
+    # 每个用例显式持有全新的内存库；不依赖环境变量或其他测试的导入顺序。
+    conn = sqlite3.connect(":memory:")
+    conn.execute("""
+        CREATE TABLE messages (
+            created_at REAL NOT NULL,
+            metadata_json TEXT,
+            is_canonical INTEGER NOT NULL,
+            content TEXT
+        )
+    """)
+    monkeypatch.setattr(llm_analytics, "get_conn", lambda: conn)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _seed(conn, records):
+    """只向调用方提供的内存库添加统计样本，不清空任何表。"""
+    assert conn.execute("PRAGMA database_list").fetchall() == [(0, "main", "")]
+    conn.executemany(
+        "INSERT INTO messages (created_at, metadata_json, is_canonical, content) "
+        "VALUES (?, ?, ?, ?)",
+        [(rec["created_at"], json.dumps(rec["metadata"]),
+          rec.get("is_canonical", 1), rec.get("content")) for rec in records],
+    )
 
 
 class _FakeRedis:
@@ -76,7 +68,7 @@ class _CachingFakeRedis(_FakeRedis):
         self.cache.pop(key, None)
 
 
-def test_aggregate_llm_analytics_only_returns_numeric_rollups():
+def test_aggregate_llm_analytics_only_returns_numeric_rollups(analytics_db):
     now = datetime.now(timezone(timedelta(hours=8))).timestamp()
     record = {
         "created_at": now,
@@ -95,7 +87,7 @@ def test_aggregate_llm_analytics_only_returns_numeric_rollups():
             },
         }},
     }
-    _seed([{"created_at": record["created_at"], "metadata": record["metadata"],
+    _seed(analytics_db, [{"created_at": record["created_at"], "metadata": record["metadata"],
             "content": record["content"]}])
     result = _aggregate(None, 1, "")
 
@@ -108,22 +100,22 @@ def test_aggregate_llm_analytics_only_returns_numeric_rollups():
     assert "this must never be returned" not in json.dumps(result)
 
 
-def test_available_models_is_not_narrowed_by_the_active_model_filter():
+def test_available_models_is_not_narrowed_by_the_active_model_filter(analytics_db):
     now = datetime.now(timezone(timedelta(hours=8))).timestamp()
     def record(model):
         return {"created_at": now, "metadata": {"llm": {"model": model, "prompt_tokens": 10}}}
 
-    _seed([record("owner:deepseek/example"), record("owner:zhipu/example")])
+    _seed(analytics_db, [record("owner:deepseek/example"), record("owner:zhipu/example")])
     result = _aggregate(None, 1, "deepseek/example")
 
     assert [row["model"] for row in result["models"]] == ["deepseek/example"]
     assert result["available_models"] == ["deepseek/example", "zhipu/example"]
 
 
-def test_aggregate_reports_real_processed_key_progress():
+def test_aggregate_reports_real_processed_key_progress(analytics_db):
     now = datetime.now(timezone(timedelta(hours=8))).timestamp()
     progress = []
-    _seed([
+    _seed(analytics_db, [
         {"created_at": now, "metadata": {"llm": {"model": "m"}}},
         {"created_at": now, "metadata": {"llm": {"model": "m"}}},
     ])
@@ -134,10 +126,10 @@ def test_aggregate_reports_real_processed_key_progress():
     assert progress[-1][-1] is True
 
 
-def test_aggregate_excludes_orphan_rows():
+def test_aggregate_excludes_orphan_rows(analytics_db):
     """is_canonical=0 的 orphan 旧轮不计入用量（避免 regenerate 重复计 token）。"""
     now = datetime.now(timezone(timedelta(hours=8))).timestamp()
-    _seed([
+    _seed(analytics_db, [
         {"created_at": now, "metadata": {"llm": {"model": "m", "prompt_tokens": 10}}, "is_canonical": 1},
         {"created_at": now, "metadata": {"llm": {"model": "m", "prompt_tokens": 999}}, "is_canonical": 0},
     ])
