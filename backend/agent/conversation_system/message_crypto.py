@@ -51,7 +51,7 @@ FLOPS_REFS_DECRYPTION_ERROR = "flops_refs_decryption_error"
 _REF_FIELDS: list[FieldPair] = [(FLOPS_REFS, FLOPS_REFS_CIPHERTEXT)]
 
 # 先部署所有读取端；后续独立发布再开启。已有密文的覆盖写/换钥不允许降级。
-FLOPS_REFS_ENCRYPTION_WRITES_ENABLED = False
+FLOPS_REFS_ENCRYPTION_WRITES_ENABLED = True  # 2026-10-07 正式启用：refs 加密写入
 
 
 def has_encrypted_flops_refs(msg: Dict[str, Any]) -> bool:
