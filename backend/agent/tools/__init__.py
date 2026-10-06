@@ -214,7 +214,9 @@ from agent.tools.flowdoc.paper_tools import (
     doc_paper_read_handler,  # pyright: ignore[reportUnknownVariableType]
 )
 from agent.tools.flowdoc.transcription_tools import (
+    doc_transcription_create_handler,
     doc_transcription_read_handler,  # pyright: ignore[reportUnknownVariableType]
+    doc_transcription_write_handler,
     register_transcription_tools,  # pyright: ignore[reportUnknownVariableType]
 )
 from agent.tools.flowdoc.tools import (
@@ -541,6 +543,8 @@ __all__ = [
     "bucketize_cowriter_layout",
     "flowdoc_client_get_item",
     "doc_transcription_read_handler",
+    "doc_transcription_create_handler",
+    "doc_transcription_write_handler",
     "_parse_edit_spec_from_payload",
     "_parse_replace_all_flag",
     "execute_flowbase_tool",

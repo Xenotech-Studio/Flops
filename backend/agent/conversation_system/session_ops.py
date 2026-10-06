@@ -289,6 +289,11 @@ def append_user_message(
     """新消息落历史：经 session.append（第一条用户发言由框架自动命名标题），
     附件/引用 isMeta 伴随、设备绑定、落库。返回框架 Query。"""
     messages = meta.get("messages", [])
+    # 本函数只会往 messages 尾部 session.append（用户消息 + 可选附件/引用 isMeta），
+    # 不会改动已存的前缀；显式声明 unchanged_prefix_len 让 store.save 有机会走前缀不变
+    # 快路径（O(新增)），不必依赖 _append_messages_incremental 的隐式纯追加探测——
+    # 探测本身没错，但只是安全网，显式声明才是本该有的写法（防御性修复，见排查记录）。
+    _unchanged_prefix_len = len(messages)
     message = req.message
     flops_attachment_meta = req.attachments
     flops_refs_meta = req.refs
@@ -369,7 +374,7 @@ def append_user_message(
     # 先保存用户消息到 Redis
     log.info(f"{log_prefix()}保存用户消息到Redis")
     meta["messages"] = messages
-    store.save(user_id, conversation_id, meta)
+    store.save(user_id, conversation_id, meta, unchanged_prefix_len=_unchanged_prefix_len)
 
     return Query(
         content=message,

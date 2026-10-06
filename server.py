@@ -334,7 +334,9 @@ from agent.tools.flowdoc.paper_tools import (
     doc_paper_read_handler,
 )
 from agent.tools.flowdoc.transcription_tools import (
+    doc_transcription_create_handler,
     doc_transcription_read_handler,
+    doc_transcription_write_handler,
 )
 from agent.tools.flowdoc.tools import (
     _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
@@ -9337,6 +9339,34 @@ async def _u_doc_transcription_read(arguments: Dict[str, Any], ctx: ToolContext)
     )
 
 
+async def _u_doc_transcription_write(arguments: Dict[str, Any], ctx: ToolContext):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    if "entries" not in arguments:
+        return {"success": False, "error": "entries required"}
+    return await doc_transcription_write_handler(
+        arguments.get("doc_id") or "",
+        entries=arguments["entries"],
+        mode=arguments.get("mode", "replace"),
+        metadata=arguments.get("metadata"),
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
+async def _u_doc_transcription_create(arguments: Dict[str, Any], ctx: ToolContext):
+    base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
+    if err:
+        return err
+    return await doc_transcription_create_handler(
+        title=arguments.get("title") or "",
+        parent_id=arguments.get("parent_id") or "",
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+
+
 async def _u_doc_paper_bake_html(arguments: Dict[str, Any], ctx: ToolContext):
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL")
     if err:
@@ -9472,6 +9502,8 @@ for _dom, _name, _adapter in [
     ("/tools/flowdoc/paper", "doc_paper_create_note_subdoc", _u_doc_paper_create_note_subdoc),
     ("/tools/flowdoc/paper", "doc_paper_create_exp_subdoc", _u_doc_paper_create_exp_subdoc),
     ("/tools/flowdoc/transcription", "doc_transcription_read", _u_doc_transcription_read),
+    ("/tools/flowdoc/transcription", "doc_transcription_write", _u_doc_transcription_write),
+    ("/tools/flowdoc/transcription", "doc_transcription_create", _u_doc_transcription_create),
 ]:
     register_unified_handler(_dom, _name, _adapter)
 

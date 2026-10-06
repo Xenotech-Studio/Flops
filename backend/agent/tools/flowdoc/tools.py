@@ -490,6 +490,7 @@ TOOL_DOC_WRITE_AS_MD = {
     "function": {
         "name": "doc_write_as_md",
         "description": (
+            "transcription（会议记录 / 转写）节点禁止用本工具，必须用 doc_transcription_write 写结构化条目。"
             "将 Markdown **整篇覆盖**写入指定文档（**破坏性**：未出现在参数里的旧正文全部丢失）。"
             "**默认禁止**用本工具改已有文档：只要是在改「现成一篇」里的局部内容，必须用 doc_edit_as_md（多处就连发多次），**禁止**为省事、怕麻烦或「一次写完」而整篇覆盖。"
             "**仅**在下列情况之一才可用本工具：（1）**新建**文档后首次写入、或目标文档**实质为空**需一次性灌入；（2）用户**明确要求**整篇重写/清空重写；（3）正文已**损坏**、无法可靠用替换修复（先简要说明为何不能 edit/patch）。"
@@ -1726,6 +1727,13 @@ async def doc_write_as_md_handler(
     owner_id: str = "",
 ) -> Dict[str, Any]:
     """通过爬取前端 import 页面将 Markdown 整篇写入文档。"""
+    item = await get_item(base_url, auth_header, doc_id)
+    if str(item.get("type") or "").lower() == "transcription":
+        return {
+            "success": False,
+            "error_code": "structured_transcription_required",
+            "error": "transcription 节点禁止用 doc_write_as_md；请打开 /tools/flowdoc/transcription，使用 doc_transcription_write 写入 speaker/time/content 结构化条目。",
+        }
     access_token = _extract_access_token(auth_header)
     return await crawl_import_to_doc(base_url, doc_id, markdown, access_token, owner_id=owner_id)
 

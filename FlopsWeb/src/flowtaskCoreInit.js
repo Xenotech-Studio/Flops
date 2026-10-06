@@ -183,7 +183,18 @@ const openProjectSocket = (projectId, extraParams = {}) => {
     return new WebSocket(wsUrl);
 };
 
+const fetchProjectEvents = async (projectId, { limit = 50, cursor, signal } = {}) => {
+    const query = buildQuery({ limit, cursor });
+    const response = await fetch(url(`/projects/${encodeURIComponent(projectId)}/events`) + query,
+        { headers: buildAuthHeaders(), signal });
+    if (!response.ok) throw new Error(`Activity request failed (${response.status})`);
+    const page = await response.json();
+    if (!Array.isArray(page.items)) throw new Error('Invalid activity response');
+    return page;
+};
+
 const taskApi = {
+    fetchProjectEvents,
     fetchTasks,
     allocateTaskIds,
     addTask,

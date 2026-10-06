@@ -161,7 +161,7 @@ class TestSandbox:
             raise RuntimeError('redis-server is required; refusing to use configured databases')
         # Keep the Unix socket path short even when inherited TMPDIR is long.
         self.work = tempfile.TemporaryDirectory(prefix='flops-tests-', dir='/tmp')
-        self.root = Path(self.work.name)
+        self.root = Path(self.work.name).resolve()
         self.socket = str(self.root / 'redis.sock')
         self.log = (self.root / 'redis.log').open('w+')
         try:

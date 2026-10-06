@@ -43,8 +43,8 @@ export function resolveEffectiveTheme(mode) {
   return getSystemPrefersDark() ? 'dark' : 'light';
 }
 
-/** 这些路径始终用浅色界面，不跟随用户「外观」主题（管理后台、工具测试等） */
-export const FIXED_LIGHT_CHROME_PATH_PREFIXES = ['/admin', '/tools-test'];
+/** 这些独立调试页始终用浅色界面；管理后台跟随用户「外观」主题。 */
+export const FIXED_LIGHT_CHROME_PATH_PREFIXES = ['/tools-test'];
 
 export function pathUsesFixedLightChrome(pathname) {
   const p = pathname || '';

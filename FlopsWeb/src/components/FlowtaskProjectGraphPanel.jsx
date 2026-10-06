@@ -68,6 +68,7 @@ export default function FlowtaskProjectGraphPanel({
     });
     localOriginRef.current.userId = userId || null;
 
+
     const taskGraphRef = useRef(null);
     const onRemoteProjectChanged = useCallback(() => {
         taskGraphRef.current?.loadTasks?.({ background: true });
@@ -96,6 +97,23 @@ export default function FlowtaskProjectGraphPanel({
 
     const [sidebarWidth, setSidebarWidth] = useState(0);
     const [centerAfterLoad, setCenterAfterLoad] = useState(null);
+
+    /** 画布跳转由宿主注入：只聚焦，不打开详情；菜单位置紧接「查看 JSON」。
+     *  底部日历卡片「下一步」侧栏不需要「引用任务及子树到对话」——按 key 剔除，画布节点菜单
+     *  （上面的 FlowChart）不受影响，照常拿完整 extras。flowtask-core 不认业务语义，过滤只能
+     *  发生在这层宿主接线处，不能让 key 字符串渗进 submodule。 */
+    const agendaNodeContextMenuExtras = useMemo(
+        () => [
+            {
+                key: 'focus_task_in_graph',
+                label: '跳转到图中对应位置',
+                onClick: (nodeId) => setCenterAfterLoad({ task_id: String(nodeId), openDetails: false }),
+            },
+            ...nodeContextMenuExtras.filter((item) => item?.key !== 'insert_task_ref_subtree'),
+        ],
+        [nodeContextMenuExtras, setCenterAfterLoad],
+    );
+
 
     /* 聚焦请求（来自 chat 端任务工具卡点击）：命中本项目时经 centerAfterLoad 交给 FlowChart——
      * 其内建 settleTimer 会等节点加载后 setCenter + 选中，未找到则继续重试、命中后自清。
@@ -312,12 +330,16 @@ export default function FlowtaskProjectGraphPanel({
                     ) : null}
                     {/* 看详情时只隐藏不卸载：「返回日历」回到原先选中的日期 / 折叠状态 */}
                     <TaskAgendaPanel
+                        projectId={projectId}
                         hidden={selectedTask != null}
                         tasks={tasks}
                         onTaskSelect={setSelectedTask}
                         onTaskChange={handleAgendaTaskChange}
+                        setTasks={setTasks}
+                        reloadProjectTasks={reloadProjectTasks}
                         projects={projects}
                         requestUserInfo={requestUserInfo}
+                        nodeContextMenuExtras={agendaNodeContextMenuExtras}
                         uiSize={uiSize}
                     />
                 </CoplannerTaskDetailCard>,

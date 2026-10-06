@@ -8,6 +8,7 @@ import {
   FileText,
   Copy,
   ChevronDown,
+  ChevronRight,
   Ban,
   RotateCcw,
   FileCode2,
@@ -3769,11 +3770,11 @@ function Admin() {
                     type="button"
                     className="admin-nav-group-title"
                     aria-expanded={expanded}
-                    aria-disabled={activeGroup}
+                    disabled={activeGroup}
                     onClick={() => toggleNavGroup(group.id)}
                   >
                     <span>{group.label}</span>
-                    <ChevronDown size={14} className={expanded ? 'is-expanded' : ''} />
+                    {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                   </button>
                   {expanded && (
                     <div className="admin-nav-group-items">
@@ -3787,7 +3788,7 @@ function Admin() {
                           {navLabels[tab]}
                         </button>
                       ))}
-                      {group.empty && <p className="admin-nav-group-empty">{group.empty}</p>}
+                      {group.empty && <div className="admin-nav-group-empty" role="note">{group.empty}</div>}
                     </div>
                   )}
                 </section>
