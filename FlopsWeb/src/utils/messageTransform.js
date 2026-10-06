@@ -85,7 +85,8 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
   if (role === 'user') {
     if (rawUserMessageIsTaskEvent(msg)) return taskEventToLocal(msg);
     if (rawUserMessageIsMetaOnly(msg)) return null;
-    const metadata = inheritedMetadata || msg.metadata || null;
+    // 旧 system 消息只补时间/设备；不能覆盖掉 Ref 明文或解密错误状态。
+    const metadata = inheritedMetadata ? { ...(msg.metadata || {}), ...inheritedMetadata } : (msg.metadata || null);
     return { role: 'user', content, metadata };
   }
   if (role === 'assistant') {

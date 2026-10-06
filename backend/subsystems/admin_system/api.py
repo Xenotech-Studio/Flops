@@ -2590,17 +2590,10 @@ async def get_all_messages(
 
 
 def _format_message_metadata_for_llm_export(meta: Dict[str, Any]) -> str:
-    """与 chat_stream 内 _format_message_metadata 同口径（user 消息 metadata 展开为前插 system 行）。"""
-    parts: List[str] = []
-    if meta.get("timestamp"):
-        parts.append(f"sent_at={meta['timestamp']}")
-    if meta.get("device_id"):
-        parts.append(f"device_id={meta['device_id']}")
-    for k, v in meta.items():
-        if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
-            continue
-        parts.append(f"{k}={v}")
-    return "; ".join(parts) if parts else ""
+    """与在线模型/压缩估算共用投影，排除 Ref 密文和读取错误状态。"""
+    from agent.conversation_system.message_metadata import format_message_metadata
+
+    return format_message_metadata(meta)
 
 
 @router.get("/api/admin/conversation-llm-history-export")

@@ -828,8 +828,6 @@ def _persist_one_message(
     msg["_parent_msg_id"] = parent_id
     stored = dict(msg)
     if encrypted:
-        stored = encrypt_message_for_storage(stored, kconv)
-    if encrypted:
         # Ratchet 防御：覆盖写前看一眼 **SQLite（SoT）** 旧值，密文字段被清空时拷回，防丢。
         # 原先读 Redis message:* body；body 已退役（读全切 SQLite），改从 SQLite 读既存消息——
         # SoT 恒有密文，且与本函数下面的 SQLite 双写同口径。get_message 返回的 row dict
@@ -837,7 +835,12 @@ def _persist_one_message(
         try:
             old_existing = _message_data.get_message(conversation_id, msg_id)
         except Exception:
+            # 无法确认旧 Ref 是否已加密时，不能在写入开关关闭期间明文覆盖它。
+            meta = stored.get("metadata")
+            if isinstance(meta, dict) and "flops_refs" in meta:
+                raise
             old_existing = None
+        stored = encrypt_message_for_storage(stored, kconv, existing=old_existing)
         if isinstance(old_existing, dict):
             stored = merge_preexisting_ciphertext(stored, old_existing)
     # message:* body 已退役：不再写 Redis 消息体（读全切 SQLite/hybrid_store）。
