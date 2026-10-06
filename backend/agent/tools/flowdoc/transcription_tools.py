@@ -1,15 +1,7 @@
 """
-FlowDoc Transcription（会议记录 / 转写）Agent 工具：经 flowdoc-server
-/api/transcription/agent/read 读取 transcription 类型文档里的转写正文
-（transcription-entry 块）。仿照 paper_tools.py，但只做纯读取——没有章节、
-没有 bake/pending、没有导入。
-
-Wiring（与 paper 一致，见 Flops/server.py）：
-  * 顶部 import ``TOOL_DOC_TRANSCRIPTION_READ`` + ``doc_transcription_read_handler``
-    （或直接 ``register_transcription_tools``）
-  * ``init_tool_registry()`` 里调用 ``register_transcription_tools(register_tool)``
-  * ``execute_tool`` 加一条 ``elif function_name == "doc_transcription_read"`` 分支，
-    注入 ``base_url`` / ``auth_header`` 后调 handler（与 doc_paper_read 分支同款）。
+FlowDoc Transcription（会议记录 / 转写）Agent 工具：创建节点、结构化读写。
+正文经 /api/transcription/agent/{read,write} 使用真正的 transcription-entry 块。
+register_transcription_tools 注册子包；server.py 的统一 adapter 注入 base_url/auth_header。
 """
 from __future__ import annotations
 
@@ -19,6 +11,7 @@ from typing import Any, Callable, Dict, cast
 import httpx
 
 from agent.tools.output_truncate import truncate_tool_output
+from agent.tools.flowdoc.client import create_tree_item
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +50,72 @@ TOOL_DOC_TRANSCRIPTION_READ = {
 }
 
 
+TOOL_DOC_TRANSCRIPTION_WRITE = {
+    "type": "function",
+    "function": {
+        "name": "doc_transcription_write",
+        "description": (
+            "结构化写入会议记录 / 对话 / 转写，生成真正的 transcription-entry 块，保留说话人和时间线。"
+            "transcription 节点必须用本工具，禁止用 doc_write_as_md。"
+            "mode=append 追加；replace（默认）覆盖全部正文，已有内容应先 doc_transcription_read，"
+            "仅在用户要求重写时覆盖。metadata 只更新提供的键，null 清空该键。"
+            "entry_count 返回本次写入条数。新节点先用 doc_transcription_create。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "doc_id": {"type": "string", "description": "transcription 节点 id。"},
+                "mode": {"type": "string", "enum": ["replace", "append"], "default": "replace"},
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "speaker": {"type": ["string", "null"]},
+                            "time": {
+                                "type": ["string", "null"],
+                                "description": "HH:MM:SS；未知时省略、null 或空字符串。",
+                                "pattern": r"^(?:[0-9]{2}:[0-5][0-9]:[0-5][0-9])?$",
+                            },
+                            "content": {"type": "string", "description": "该条发言的纯文本。"},
+                        },
+                        "required": ["content"],
+                        "additionalProperties": False,
+                    },
+                },
+                "metadata": {
+                    "type": "object",
+                    "properties": {
+                        "time": {"type": ["string", "null"], "description": "会议时间。"},
+                        "location": {"type": ["string", "null"]},
+                        "speakerList": {"type": ["array", "null"], "items": {"type": "string"}},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["doc_id", "entries"],
+        },
+    },
+}
+
+
+TOOL_DOC_TRANSCRIPTION_CREATE = {
+    "type": "function",
+    "function": {
+        "name": "doc_transcription_create",
+        "description": "在侧栏树中创建 transcription（会议记录 / 转写）节点，返回 doc_id；随后用 doc_transcription_write 写结构化条目。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "parent_id": {"type": "string", "description": "父节点 id；省略或空字符串表示用户根目录。"},
+                "title": {"type": "string", "description": "会议记录标题。"},
+            },
+            "required": ["title"],
+        },
+    },
+}
+
+
 async def _transcription_agent_post(
     base_url: str,
     auth_header: str,
@@ -84,7 +143,7 @@ def _map_transcription_agent_result(data: Any) -> Dict[str, Any]:
         out: Dict[str, Any] = {**data, "success": True}
         out.pop("ok", None)
         return truncate_tool_output(out)
-    msg = data.get("error") or data.get("message") or "transcription agent 请求失败"
+    msg = data.get("error") or data.get("message") or data.get("detail") or "transcription agent 请求失败"
     err_code = data.get("error_code")
     slim: Dict[str, Any] = {
         "success": False,
@@ -115,11 +174,51 @@ async def doc_transcription_read_handler(
     return _map_transcription_agent_result(data)
 
 
+async def doc_transcription_write_handler(
+    doc_id: str,
+    entries: list[Dict[str, Any]],
+    *,
+    base_url: str,
+    auth_header: str,
+    mode: str = "replace",
+    metadata: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"doc_id": (doc_id or "").strip(), "mode": mode, "entries": entries}
+    if metadata is not None:
+        body["metadata"] = metadata
+    data = await _transcription_agent_post(base_url, auth_header, "write", body)
+    return _map_transcription_agent_result(data)
+
+
+async def doc_transcription_create_handler(
+    title: str,
+    parent_id: str = "",
+    *,
+    base_url: str,
+    auth_header: str,
+) -> Dict[str, Any]:
+    item = await create_tree_item(
+        base_url, auth_header, name=title, item_type="transcription", parent_id=parent_id or None,
+    )
+    doc_id = item.get("id")
+    if not doc_id:
+        return {"success": False, "error": "FlowDoc 未返回文档 ID"}
+    return {"success": True, "doc_id": doc_id, "message": "已创建会议记录；请用 doc_transcription_write 写入结构化条目。"}
+
+
 def register_transcription_tools(register_tool: Callable[..., None]) -> None:
-    """在 init_tool_registry 中调用：把 doc_transcription_read 注册到子包 /tools/flowdoc/transcription。"""
+    """注册 /tools/flowdoc/transcription 的创建、读、写工具。"""
     register_tool(
         "/tools/flowdoc/transcription",
         "doc_transcription_read",
         TOOL_DOC_TRANSCRIPTION_READ,
         doc_transcription_read_handler,
+    )
+    register_tool(
+        "/tools/flowdoc/transcription", "doc_transcription_write",
+        TOOL_DOC_TRANSCRIPTION_WRITE, doc_transcription_write_handler,
+    )
+    register_tool(
+        "/tools/flowdoc/transcription", "doc_transcription_create",
+        TOOL_DOC_TRANSCRIPTION_CREATE, doc_transcription_create_handler,
     )

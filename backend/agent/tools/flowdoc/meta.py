@@ -66,7 +66,7 @@ PACKAGES = [
 - **HTML 注释一般保留**：`<!-- ... -->` 在 FlowDoc 里被当作 markdown 节点保留。除了上面 `flowdoc-*` 系列是协议元数据**严禁删改**外，普通用户注释可以正常增删。
 - **代码块**：用 ``` 围栏，**不要**用 4 空格缩进的代码块（会和列表嵌套混淆）。
 - **分割线**：用 `---`（单独一行）。
-- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。\n\n**论文（在子包里）**：处理 FlowDoc 里 paper 类型节点（读论文章节/正文、从 PDF/arxiv 导入、paper 下 NOTE/EXP 富文本子文档）的工具在**子包 `/tools/flowdoc/paper`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；处理论文时**先 `open_tool_packages(["/tools/flowdoc/paper"])` 打开该子包**，再用其中的 `doc_paper_*` 工具。\n\n**会议记录 / 转写（在子包里）**：读取 FlowDoc 里 transcription 类型节点转写正文（含说话人与时间线）的工具在**子包 `/tools/flowdoc/transcription`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；transcription 节点**不能用 `doc_read`**，需要读会议记录 / 转写时**先 `open_tool_packages(["/tools/flowdoc/transcription"])` 打开该子包**，再用其中的 `doc_transcription_read`。""",
+- **多处改动的并发姿势**：在同一个 `tool_calls` 数组里**串行连发多个 `doc_edit_as_md`** 是可以的（gate 在同一 turn 内已 doc_read 过即视为新鲜），但**不要混着 `doc_read` 一起并发**（如 `[edit, read, edit]`），那样第二个 edit 会被 gate 拦截到 fresh-read 之前的状态。原则：要么"一轮 read + 多 edit"连发，要么每个 edit 单独一轮跟 read。\n\n**飞书文档同步（在子包里）**：把文档同步/推送到飞书、查看同步状态的工具在**子包 `/tools/flowdoc/sync`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要同步或查同步状态时，**先 `open_tool_packages(["/tools/flowdoc/sync"])` 打开该子包**，再调用其中的 `sync_overview`（盘点所有配了同步的文档）、`sync_list_targets`（查某文档的同步目标与状态）、`sync_push`（把某文档推送到它的全部飞书目标，可带 force 强制覆盖）。\n\n**FlowBase 结构化数据（在子包里）**：把数据按字段与行组织、做筛选排序与分组聚合统计（实验记录/对照表、结构化清单、仪表盘等）的工具在**子包 `/tools/flowdoc/base`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；需要建表或增量存查结构化数据时，**先 `open_tool_packages(["/tools/flowdoc/base"])` 打开该子包**，再用其中的 `flowbase_*` 工具（建 Base/表、行的增删改查、仪表盘与 App 等）。\n\n**论文（在子包里）**：处理 FlowDoc 里 paper 类型节点（读论文章节/正文、从 PDF/arxiv 导入、paper 下 NOTE/EXP 富文本子文档）的工具在**子包 `/tools/flowdoc/paper`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；处理论文时**先 `open_tool_packages(["/tools/flowdoc/paper"])` 打开该子包**，再用其中的 `doc_paper_*` 工具。\n\n**会议记录 / 转写（在子包里）**：创建、读取、结构化写入 FlowDoc 里 transcription 类型会议记录（含说话人与时间线）的工具在**子包 `/tools/flowdoc/transcription`**——它会缩进显示在上文「全部可用工具包」列表里本包名下。这些工具**不随本包一起可用**；transcription 节点**不能用 `doc_read`**，需要读会议记录 / 转写时**先 `open_tool_packages(["/tools/flowdoc/transcription"])` 打开该子包**，再用其中的 `doc_transcription_read`。记录会议或对话必须用 `doc_transcription_write` 的结构化 entries，禁止 `doc_write_as_md`；新建用 `doc_transcription_create`。""",
     },
     {
         "path": '/tools/flowdoc/paper',
@@ -81,9 +81,10 @@ PACKAGES = [
     {
         "path": '/tools/flowdoc/transcription',
         "name": "会议记录工具",
-        "description": "读取 FlowDoc 里 transcription（会议记录 / 转写）类型节点的转写正文（transcription-entry 块，含说话人与时间线）；这类节点不能用 doc_read。",
+        "description": "创建、读取、结构化写入 transcription（会议记录 / 转写）节点，保留说话人、时间线与会议元数据；禁止用 doc_write_as_md 写入。",
         "system_prompt": """## 会议记录工具（已打开）
 处理 FlowDoc 树里类型为 **transcription（会议记录 / 转写）** 的节点。
-**读转写**：transcription 节点**不要**用 `doc_read`（那是富文本 Markdown）。须用 `doc_transcription_read`——默认返回纯文本摘录（有 `max_chars` 截断），`output=json` 返回结构化转写条目（含说话人与时间线）。节点 id 来自 `get_doc_tree`。""",
+**读转写**：transcription 节点**不要**用 `doc_read`（那是富文本 Markdown）。须用 `doc_transcription_read`——默认返回纯文本摘录（有 `max_chars` 截断），`output=json` 返回结构化转写条目（含说话人与时间线）。节点 id 来自 `doc_get_tree`。
+**记录会议 / 对话**：先用 `doc_transcription_create(parent_id, title)` 创建侧栏树中的转写节点（parent_id 省略或为空时在用户根目录），然后用 `doc_transcription_write(doc_id, entries, mode, metadata)`。每条 entries 为 `{speaker, time, content}`，time 为 HH:MM:SS（未知时省略/null/空字符串）；metadata 可含 time、location、speakerList。mode=append 追加，replace（默认）覆盖正文；已有内容先读，只有用户要求重写时才覆盖。只修改提供的 metadata 键，null 清空该键。transcription 节点禁止用 `doc_write_as_md` / `doc_edit_as_md` 写入，它们会破坏说话人与时间线结构。""",
     },
 ]

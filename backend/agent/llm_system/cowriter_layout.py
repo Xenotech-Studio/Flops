@@ -30,6 +30,8 @@ FLOWDOC_COWRITER_TOOLS = frozenset(
         "doc_create_from_md",
         "doc_read",
         "doc_transcription_read",
+        "doc_transcription_create",
+        "doc_transcription_write",
         "doc_write_as_md",
         "doc_edit_as_md",
         "doc_patch_as_md",
@@ -314,6 +316,7 @@ def apply_cowriter_layout_after_flowdoc_tool(
     if tool_name in (
         "doc_paper_import_from_pdf_url",
         "doc_create_from_md",
+        "doc_transcription_create",
         "doc_create_subdoc",
         "doc_paper_create_note_subdoc",
         "doc_paper_create_exp_subdoc",
