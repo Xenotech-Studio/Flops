@@ -1007,8 +1007,21 @@ async def delete_flowtask_task(
 
     try:
         result = await delete_task_in_flowtask(tid, origin=_collect_origin_headers(request))
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"FlowTask delete_task 失败: {e}")
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        detail: Any = "FlowTask delete_task 失败"
+        if 400 <= status < 500:
+            try:
+                payload: Any = exc.response.json()
+                if isinstance(payload, dict):
+                    detail = cast(Dict[str, Any], payload).get("detail") or detail
+            except ValueError:
+                pass
+        else:
+            status = 502
+        raise HTTPException(status_code=status, detail=detail) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="FlowTask delete_task 服务暂不可用") from exc
     return result
 
 

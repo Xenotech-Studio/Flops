@@ -229,20 +229,17 @@ async def delete_task_in_flowtask(task_id: str, *, origin: Optional[Dict[str, An
                 raise Exception(f"FlowTaskServer 返回格式异常: {raw!r}")
             return cast(Dict[str, Any], raw)
         except httpx.HTTPStatusError as e:
-            detail = ""
-            try:
-                detail = e.response.text
-            except Exception:
-                detail = ""
             logger.error(
-                f"调用 FlowTaskServer delete_task 失败: status={e.response.status_code} detail={detail}"
+                "FlowTaskServer delete_task failed: task_id=%s status=%s",
+                tid, e.response.status_code,
             )
-            raise Exception(
-                f"FlowTaskServer delete_task 失败 (HTTP {e.response.status_code}): {detail}"
-            )
+            raise
         except httpx.HTTPError as e:
-            logger.error(f"调用 FlowTaskServer API 失败: {e}")
-            raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
+            logger.error(
+                "FlowTaskServer delete_task transport failed: task_id=%s error=%s",
+                tid, type(e).__name__,
+            )
+            raise
 
 
 async def move_task_to_project_in_flowtask(
