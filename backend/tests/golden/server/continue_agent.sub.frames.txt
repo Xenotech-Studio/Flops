@@ -15,5 +15,5 @@
 {"conversation_id": "<ID>", "run_id": "<ID>", "timings": "<TIMINGS>", "type": "step_timings_stream"}
 {"conversation_id": "<ID>", "run_id": "<ID>", "timings": "<TIMINGS>", "type": "step_timings_final"}
 {"content": " CCCC", "done": false}
-{"conversation_id": "<ID>", "type": "usage", "usage_run": {"after_user_index": null, "completed_at": "<T>", "continue_agent": true, "last_message_index": 1, "regenerate": false, "run_id": "<ID>", "usage": "<USAGE>"}, "usage_stats": "<USAGE>"}
+{"conversation_id": "<ID>", "type": "usage", "usage_run": {"after_user_index": null, "completed_at": "<T>", "continue_agent": true, "last_message_index": 2, "regenerate": false, "run_id": "<ID>", "usage": "<USAGE>"}, "usage_stats": "<USAGE>"}
 {"content": "", "done": true, "send_queue_pending": 0}

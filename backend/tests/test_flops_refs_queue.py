@@ -32,6 +32,7 @@ REF = {"key": "source", "kind": "flowdoc_full", "title": "私有标题", "mentio
 
 @pytest.fixture
 def queue_api():
+    from agent.conversation_system import conversation_refs
     # 不 import server（那会启动整组基础设施）；编译原文件的真实函数体，无测试副本。
     path = Path(__file__).resolve().parents[2] / "server.py"
     tree = ast.parse(path.read_text())
@@ -47,6 +48,7 @@ def queue_api():
                  _normalize_client_chat_message=_normalize_client_chat_message,
                  _extract_flops_refs_from_request_body=_extract_flops_refs_from_request_body,
                  _client_chat_message_nonempty=_client_chat_message_nonempty,
+                 _conversation_refs=conversation_refs,
                  runtime=SimpleNamespace(active_run=lambda *args, **kwargs: object()))
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
     return scope

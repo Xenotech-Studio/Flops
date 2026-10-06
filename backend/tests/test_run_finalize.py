@@ -77,8 +77,8 @@ def test_landing_append_on_empty_or_user_tail():
 
 
 def test_landing_concat_for_continue_agent():
-    """事故场景：尾条是被打断的半截，续写必须拼接而非覆盖，且不新增消息。"""
-    msgs = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "AAAA BBBB"}]
+    """同一个 run 的续跑保留已有半截，不重复落位。"""
+    msgs = [{"role": "user", "content": "q"}, build("AAAA BBBB")]
     assert land(msgs, text=" CCCC", continue_agent=True) == F.LANDED_CONCAT
     assert len(msgs) == 2                       # 不新增
     assert msgs[-1]["content"] == "AAAA BBBB CCCC"   # 不丢前半截、不重复
@@ -86,14 +86,14 @@ def test_landing_concat_for_continue_agent():
 
 
 def test_landing_replace_for_normal_run():
-    msgs = [{"role": "assistant", "content": "占位"}]
+    msgs = [build("占位")]
     assert land(msgs, text="final") == F.LANDED_REPLACE
     assert len(msgs) == 1 and msgs[-1]["content"] == "final"
     print("test_landing_replace_for_normal_run OK")
 
 
 def test_landing_reasoning_set_and_cleared():
-    msgs = [{"role": "assistant", "content": "x", "reasoning_content": "旧思考"}]
+    msgs = [{**build("x"), "reasoning_content": "旧思考"}]
     land(msgs, text="y", reasoning="新思考")
     assert msgs[-1]["reasoning_content"] == "新思考"
     land(msgs, text="z", reasoning="   ")       # 空白思考 → 清掉残留
@@ -102,7 +102,7 @@ def test_landing_reasoning_set_and_cleared():
 
 
 def test_landing_attaches_call_meta():
-    msgs = [{"role": "assistant", "content": "x"}]
+    msgs = [build("x")]
     land(msgs, text="y", meta={"model": "m1"})
     assert msgs[-1]["metadata"]["llm"] == {"model": "m1"}
     print("test_landing_attaches_call_meta OK")
@@ -113,6 +113,17 @@ def test_landing_reasoning_only_still_lands():
     msgs = [{"role": "user", "content": "q"}]
     assert land(msgs, text="", reasoning="想了想") == F.LANDED_APPEND
     print("test_landing_reasoning_only_still_lands OK")
+
+
+def test_new_run_never_changes_previous_message_identity_or_content():
+    for old_run in (None, "older-run"):
+        for continuing in (False, True):
+            old = {"role": "assistant", "content": "original", "_msg_id": "original-id"}
+            if old_run:
+                old["run_id"] = old_run
+            messages = [dict(old)]
+            assert land(messages, text="new work", continue_agent=continuing) == F.LANDED_APPEND
+            assert messages == [old, build("new work")]
 
 
 # ── 标题 agent 触发判定 ──────────────────────────────────────────────────────
