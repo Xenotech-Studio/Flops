@@ -398,6 +398,11 @@
 }
 
 .admin-sidebar {
+  --admin-nav-row-height: 2.5rem;
+  --admin-nav-space-1: 0.25rem;
+  --admin-nav-space-2: 0.5rem;
+  --admin-nav-inline: 0.625rem;
+  --admin-nav-child-inset: 1.25rem;
   flex: 0 0 11.75rem;
   max-width: 13rem;
   background-color: var(--color-bg);
@@ -423,8 +428,8 @@
 
 .admin-tabs--sidebar {
   flex-direction: column;
-  gap: 0.55rem;
-  padding: 0.6rem 0.35rem 0.75rem;
+  gap: 0;
+  padding: var(--admin-nav-space-2) var(--admin-nav-space-1);
   border-bottom: none;
   flex: 1;
   overflow-y: auto;
@@ -446,12 +451,12 @@
 .admin-tabs--sidebar .tab-button {
   width: 100%;
   box-sizing: border-box;
-  min-height: 2.9rem;
-  padding: 0.68rem 0.72rem;
-  line-height: 1.45;
+  min-height: var(--admin-nav-row-height);
+  padding: 0 var(--admin-nav-inline);
+  line-height: 1.35;
   border-bottom: none;
   border-left: 3px solid transparent;
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border-radius: var(--radius-sm);
 }
 
 .tab-button:hover {
@@ -476,54 +481,65 @@
   min-width: 0;
 }
 
+.admin-nav-group + .admin-nav-group {
+  margin-top: var(--admin-nav-space-1);
+  padding-top: var(--admin-nav-space-1);
+  border-top: 1px solid var(--color-border);
+}
+
 .admin-nav-group-title {
   width: 100%;
   box-sizing: border-box;
-  min-height: 2.9rem;
+  min-height: var(--admin-nav-row-height);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.68rem 0.72rem;
+  gap: var(--admin-nav-space-2);
+  padding: 0 var(--admin-nav-inline);
   border: 0;
   background: transparent;
-  color: var(--color-text-muted, #858585);
+  color: var(--color-text, #4b5563);
   cursor: pointer;
   font-size: var(--text-sm);
   font-weight: 600;
-  letter-spacing: 0.045em;
-  line-height: 1.4;
+  letter-spacing: 0;
+  line-height: 1.35;
   text-align: left;
 }
 
 .admin-nav-group-title:hover {
-  color: var(--color-text, #444);
+  background: var(--color-bg-muted);
+}
+
+.admin-nav-group-title:disabled {
+  cursor: default;
 }
 
 .admin-nav-group-title svg {
   flex: 0 0 auto;
 }
 
-.admin-nav-group-title svg.is-expanded {
-  transform: rotate(180deg);
-}
-
 .admin-nav-group-items {
   display: flex;
   flex-direction: column;
-  gap: 0.12rem;
-  margin-top: 0.2rem;
+  gap: 0;
+  margin-top: 0;
 }
 
 .admin-tabs--sidebar .admin-nav-group-items .tab-button {
-  padding: 0.68rem 0.72rem 0.68rem 1rem;
+  padding-left: var(--admin-nav-child-inset);
+  color: var(--color-text-muted, #656b75);
 }
 
 .admin-nav-group-empty {
-  margin: 0.12rem 0.72rem 0.2rem 1rem;
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: var(--admin-nav-row-height);
+  padding: 0 var(--admin-nav-inline) 0 var(--admin-nav-child-inset);
   color: var(--color-text-muted, #999);
-  font-size: 0.78rem;
-  line-height: 1.4;
+  font-size: var(--text-sm);
+  line-height: 1.35;
 }
 
 .admin-content {
@@ -658,14 +674,12 @@
   font-size: 0.9rem;
   padding: 0.3rem 0.6rem;
 }
-@media (prefers-color-scheme: dark) {
-  .admin-skel-bar {
-    background-color: rgba(255, 255, 255, 0.12);
-  }
-  .flex-table-row.admin-skel-banner {
-    background-color: rgba(255, 193, 7, 0.16);
-    color: #ffd97a;
-  }
+html[data-theme="dark"] .admin-skel-bar {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+html[data-theme="dark"] .flex-table-row.admin-skel-banner {
+  background-color: rgba(255, 193, 7, 0.16);
+  color: #ffd97a;
 }
 
 /* Flex 表格容器 */
@@ -2093,11 +2107,9 @@ body:has(.resizer:active) {
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
 }
 
-@media (prefers-color-scheme: dark) {
-  .admin-vision-cap-icon-wrap[data-tooltip]:hover::before {
-    background: rgba(226, 232, 240, 0.95);
-    color: #0f172a;
-  }
+html[data-theme="dark"] .admin-vision-cap-icon-wrap[data-tooltip]:hover::before {
+  background: rgba(226, 232, 240, 0.95);
+  color: #0f172a;
 }
 
 .admin-vision-cap-icon {
@@ -2130,10 +2142,8 @@ body:has(.resizer:active) {
   opacity: 0.55;
 }
 
-@media (prefers-color-scheme: dark) {
-  .admin-vision-cap-icon-wrap--inferred .admin-vision-cap-icon {
-    color: #94a3b8;
-  }
+html[data-theme="dark"] .admin-vision-cap-icon-wrap--inferred .admin-vision-cap-icon {
+  color: #94a3b8;
 }
 
 /* 已测过、确认不具备：图标上叠一条对角斜线 */
@@ -2160,14 +2170,12 @@ body:has(.resizer:active) {
   pointer-events: none;
 }
 
-@media (prefers-color-scheme: dark) {
-  .admin-vision-cap-icon-wrap--struck .admin-vision-cap-icon {
-    color: #64748b;
-  }
-  .admin-vision-cap-icon-wrap--struck::after {
-    background: #94a3b8;
-    opacity: 0.7;
-  }
+html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck .admin-vision-cap-icon {
+  color: #64748b;
+}
+html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
+  background: #94a3b8;
+  opacity: 0.7;
 }
 
 .admin-vision-test-filter-hint {
@@ -3383,6 +3391,179 @@ body:has(.resizer:active) {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+/* Admin 曾由路由强制浅色；恢复跟随 html[data-theme] 后，旧页面里遗留的
+   亮色直写值在这里归并到全局 --color-* token。保留状态色，但不让白底/深灰字穿透。 */
+html[data-theme="dark"] .admin-container {
+  --admin-code-bg: color-mix(in srgb, var(--color-bg-subtle) 88%, black);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-table-panel,
+  .flex-table-container,
+  .flex-table-header,
+  .flex-table-row,
+  .modal-body,
+  .modal-json-content,
+  .modal-footer,
+  .modal-content,
+  .admin-cc-detail-summary,
+  .admin-resource-nodes-workspace,
+  .admin-rn-result-card,
+  .admin-rn-node-card,
+  .admin-chc-panel,
+  .admin-chc-table th,
+  .admin-chc-table td,
+  .admin-vision-test-extra,
+  .admin-vision-test-prompt-preview,
+  .admin-vision-test-data-table th,
+  .admin-vision-test-data-table td,
+  .admin-vision-test-branch-tabpane,
+  .admin-vision-test-result-block,
+  .admin-fh-section,
+  .admin-fh-detail-panel,
+  .admin-fh-skill-md-pre,
+  .admin-sm-section,
+  .admin-llm-history-dl__menu
+) {
+  background-color: var(--color-bg);
+  border-color: var(--color-border);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-header h1,
+  .user-name,
+  .tab-button,
+  .loading,
+  .flex-table-cell,
+  .modal-header h2,
+  .modal-body,
+  .modal-json-content,
+  .modal-close-button,
+  .filter-controls label,
+  .empty-cell,
+  .admin-pagination-info,
+  .admin-cc-detail-summary-text,
+  .admin-rn-title,
+  .admin-rn-step-title,
+  .admin-rn-result-card-title,
+  .admin-rn-result-reply,
+  .admin-chc-table,
+  .admin-vision-test-label,
+  .admin-vision-test-mono,
+  .admin-vision-test-result-cell,
+  .admin-fh-title,
+  .admin-fh-section-title,
+  .admin-fh-label,
+  .admin-sm-title,
+  .admin-sm-section-title,
+  .admin-sm-status-value
+) {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .back-button,
+  .filter-select,
+  .filter-input,
+  .filter-clear-button,
+  .filter-toggle-button,
+  .filter-collapse-button,
+  .filter-clear-button,
+  .admin-pagination-btn,
+  .admin-rn-btn--secondary,
+  .admin-rn-btn--ghost,
+  .admin-rn-model-select,
+  .admin-fh-refresh-btn,
+  .admin-fh-input,
+  .admin-fh-action-btn--detail,
+  .admin-sm-refresh-btn,
+  .modal-copy-button,
+  .modal-close-button-footer,
+  .admin-create-user-input,
+  .admin-filter-copy-config-btn,
+  .source-button,
+  .admin-sm-tag
+) {
+  background-color: var(--color-bg-subtle);
+  border-color: var(--color-border);
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-table-panel,
+  .flex-table-container,
+  .admin-rn-result-card,
+  .admin-rn-node-card,
+  .admin-chc-panel,
+  .admin-fh-section,
+  .admin-sm-section
+) {
+  box-shadow: none;
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-desktop-platform-card.is-ready,
+  .admin-fh-msg--ok
+) {
+  background: color-mix(in srgb, #166534 28%, var(--color-bg));
+  border-color: #166534;
+  color: #bbf7d0;
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-desktop-platform-card.is-ready .admin-desktop-platform-card-value,
+  .admin-desktop-platform-cell.is-published .admin-desktop-platform-status-text,
+  .admin-copy-config-feedback,
+  .admin-cli-install-copied
+) {
+  color: #86efac;
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-create-user-error,
+  .admin-cc-detail-error,
+  .admin-rn-banner--error,
+  .admin-vision-test-error,
+  .admin-fh-msg--err,
+  .admin-sm-error
+) {
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger);
+}
+
+html[data-theme="dark"] .admin-sidebar .tab-button:hover {
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .admin-sidebar .tab-button.active {
+  color: var(--color-accent);
+  border-left-color: var(--color-accent);
+  background-color: color-mix(in srgb, var(--color-accent) 16%, var(--color-bg));
+}
+
+html[data-theme="dark"] .admin-container .flex-table-row:hover {
+  background-color: var(--color-bg-subtle);
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .source-button:hover,
+  .modal-close-button:hover,
+  .filter-clear-button:hover,
+  .filter-toggle-button:hover,
+  .filter-collapse-button:hover,
+  .admin-llm-history-dl__menu-item:hover
+) {
+  background-color: color-mix(in srgb, var(--color-accent) 12%, var(--color-bg-subtle));
+  color: var(--color-text-body);
+}
+
+html[data-theme="dark"] .admin-container .admin-llm-history-dl__menu-item {
+  color: var(--color-text-body);
 }
 
 /* 触发按钮 + 状态 + 确认弹窗的样式集中在 ServerHotReloadAction.css；这里只保留容器布局。 */

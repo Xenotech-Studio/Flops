@@ -9,7 +9,8 @@ import {
 } from '../utils/colorTheme.js';
 
 /**
- * 将用户主题同步到 document.documentElement；后台路由强制浅色，与 DisplaySettingsProvider 解耦（Provider 在 Router 外无法用 useLocation）。
+ * 将用户主题同步到 document.documentElement；少数固定浅色调试页例外，
+ * 与 DisplaySettingsProvider 解耦（Provider 在 Router 外无法用 useLocation）。
  */
 export default function DocumentThemeSync() {
   const location = useLocation();
@@ -31,8 +32,10 @@ export default function DocumentThemeSync() {
 
   const pathRef = useRef(location.pathname);
   const modeRef = useRef(colorThemeMode);
-  pathRef.current = location.pathname;
-  modeRef.current = colorThemeMode;
+  useLayoutEffect(() => {
+    pathRef.current = location.pathname;
+    modeRef.current = colorThemeMode;
+  }, [location.pathname, colorThemeMode]);
 
   useEffect(() => {
     if (normalizeColorThemeMode(colorThemeMode) !== 'system') return;

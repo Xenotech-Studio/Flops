@@ -619,12 +619,19 @@ def _assemble_from_child_keys(
     encrypted_conv = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted_conv else None
     messages: List[Dict[str, Any]] = []
+    # 逐条 r.get() 曾是 N 次同步往返（N=19459 时实测 ~2.7s，占 load_merged_conversation
+    # 总耗时的九成）；改成一次 MGET 批量取，同一批 key 一次往返，逐条处理逻辑不变。
+    _valid_idx_mid: List[Tuple[int, str]] = []
+    _fetch_keys: List[str] = []
     for i, mid_raw in enumerate(msg_ids):
         mid = _decode_redis(mid_raw) or ""
         if not mid:
             continue
-        mk = message_data_key(user_id, conversation_id, mid)
-        blob = _decode_redis(r.get(mk))
+        _valid_idx_mid.append((i, mid))
+        _fetch_keys.append(message_data_key(user_id, conversation_id, mid))
+    _blobs: List[Any] = r.mget(_fetch_keys) if _fetch_keys else []
+    for (i, mid), blob_raw in zip(_valid_idx_mid, _blobs):
+        blob = _decode_redis(blob_raw)
         if not blob:
             continue
         try:
@@ -728,12 +735,15 @@ def _assemble_from_child_keys(
     comp_k = compaction_order_key(user_id, conversation_id)
     cids: List[Any] = r.lrange(comp_k, 0, -1) or []
     summaries: List[Dict[str, Any]] = []
+    _comp_keys: List[str] = []
     for cid_raw in cids:
         cid = _decode_redis(cid_raw) or ""
         if not cid:
             continue
-        ck = compaction_data_key(user_id, conversation_id, cid)
-        cb = _decode_redis(r.get(ck))
+        _comp_keys.append(compaction_data_key(user_id, conversation_id, cid))
+    _comp_blobs: List[Any] = r.mget(_comp_keys) if _comp_keys else []
+    for cb_raw in _comp_blobs:
+        cb = _decode_redis(cb_raw)
         if not cb:
             continue
         try:
