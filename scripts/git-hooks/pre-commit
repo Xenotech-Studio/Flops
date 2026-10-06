@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 本地提交门禁：pyright strict / 文档代码引用 / @override 标注 / backend 分层。
+# 本地提交门禁：测试数据库隔离 / pyright strict / 文档代码引用 / @override 标注 / backend 分层。
 # 已注册的个人扩展先运行；成功后才运行本仓检查。
 source "$(git rev-parse --show-toplevel)/scripts/git-hooks/lib/personal_extension.sh"
 if flops_run_personal_hook pre-commit gate "$@"; then :; else rc=$?; exit "$rc"; fi
@@ -7,7 +7,7 @@ if flops_run_personal_hook pre-commit gate "$@"; then :; else rc=$?; exit "$rc";
 # 启用（每个 clone 只需装一次）：
 #   git config core.hooksPath scripts/git-hooks
 #
-# 四道检查全部对**暂存区**跑，不对工作树跑：先用 git checkout-index 把暂存区导出到
+# 五道检查全部对**暂存区**跑，不对工作树跑：先用 git checkout-index 把暂存区导出到
 # 临时目录（索引只有 ~20MB，导出 0.2s），再在那里执行 CI 用的同一批脚本。
 # 这样钩子看到的就是 commit 生效后仓库的样子——部分暂存 / add 漏了目录时，
 # 工作树里改好了但没 stage 的文件不会再让检查"假过"。
@@ -70,8 +70,14 @@ sys.exit(0 if hit else 1)
 "
 }
 
-# ---------- 四道检查，都在导出目录里跑 ----------
+# ---------- 五道检查，都检查导出目录 ----------
 cd "$stage_dir"
+
+# 先验证数据库隔离；外层也启动独立数据库，防止被检查版本的入口回退时触碰业务库。
+if ! FLOPS_CHECK_ROOT="$stage_dir" python3 "$repo_root/scripts/check_test_database_isolation.py"; then
+    echo "✗ 测试数据库隔离检查未通过，提交被拦截。"
+    exit 1
+fi
 
 if [ -f "$repo_root/pyrightconfig.strict.json" ] && (cd "$repo_root" && staged_in_scope); then
     echo "→ 改动命中类型门槛范围，对暂存区跑 pyright strict…"
@@ -79,7 +85,7 @@ if [ -f "$repo_root/pyrightconfig.strict.json" ] && (cd "$repo_root" && staged_i
         echo ""
         echo "✗ pyright strict 检查未通过，提交被拦截。"
         hint_unstaged "./scripts/check_strict_types.sh"
-        echo "  紧急情况可用 git commit --no-verify 跳过（不推荐，会带回类型债）。"
+        echo "  修复暂存区中的错误后再提交，不要绕过检查。"
         exit 1
     fi
     echo "✓ 类型检查通过"

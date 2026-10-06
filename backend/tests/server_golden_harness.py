@@ -21,9 +21,9 @@
   python3 backend/tests/server_golden_harness.py --check    # 与已有 golden 对比（flip 用）
   python3 backend/tests/server_golden_harness.py --scenario plain_text
 
-安全设计：测试专用用户（golden_harness_test），不触碰真实用户数据；
+安全设计：SQLite 与 Redis 均为临时独立实例，测试专用用户（golden_harness_test）；
 FLOPS_MEMORY_STEWARD=0 + 标题 agent 打桩，测试进程内零真实 LLM 调用；
-每场景新建一个会话，录完保留在 Redis 里便于事后检查（同一测试用户下）。
+每场景新建一个会话，运行结束清理临时数据库。
 """
 import argparse
 import asyncio
@@ -555,4 +555,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from scripts.test_sandbox import TestSandbox
+    with TestSandbox():
+        main()

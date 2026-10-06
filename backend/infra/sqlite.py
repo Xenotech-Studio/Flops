@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from datetime import datetime
@@ -21,7 +22,6 @@ from typing import Generator, Optional
 # Prod default is the on-server path; FLOPS_SQLITE_PATH lets off-server (local
 # dev) runs redirect to a writable location. Unset ⇒ identical to before.
 DB_PATH = Path(os.getenv("FLOPS_SQLITE_PATH", "/home/ubuntu/database/flops.sqlite"))
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _local = threading.local()
 _schema_lock = threading.Lock()
@@ -41,7 +41,17 @@ def _ensure_columns(  # pyright: ignore[reportUnusedFunction] —— 供各 *_da
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
+def _check_test_path(path: Path) -> None:
+    # 收集顺序、继承的配置或遗漏 conftest 都不能让测试连接业务库。
+    if "pytest" in sys.modules or os.environ.get("FLOPS_TESTING") == "1":
+        root = os.environ.get("FLOPS_TEST_ROOT")
+        if not root or not path.resolve().is_relative_to(Path(root).resolve()):
+            raise RuntimeError(f"tests require an isolated SQLite path: {path}")
+
+
 def _connect() -> sqlite3.Connection:
+    _check_test_path(DB_PATH)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
@@ -55,10 +65,16 @@ def _connect() -> sqlite3.Connection:
 
 
 def get_conn() -> sqlite3.Connection:
+    _check_test_path(DB_PATH)
     conn: Optional[sqlite3.Connection] = getattr(_local, "conn", None)
     if conn is None:
         conn = _connect()
         _local.conn = conn
+    elif "pytest" in sys.modules or os.environ.get("FLOPS_TESTING") == "1":
+        # 修改 DB_PATH 也不能放行测试启动前已经缓存的业务连接。
+        for row in conn.execute("PRAGMA database_list"):
+            if row[2]:
+                _check_test_path(Path(row[2]))
     return conn
 
 

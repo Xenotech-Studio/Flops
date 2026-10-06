@@ -27,7 +27,8 @@ r = Redis(db=7, decode_responses=True)
 redis_clients.redis_client_user = r
 server.redis_client_user = r
 
-UID = "steven"
+# 即使单独运行本文件，也只能写本次测试的用户命名空间。
+UID = "test_kagent_" + uuid.uuid4().hex
 KAGENT = b"A" * 32
 KCONV = b"C" * 32
 
@@ -107,13 +108,13 @@ def test_implicit_default_normalizes_to_same_agent():
     a, b = _cid(), _cid()
     _mk_conv(a)                                  # 故意不写 bound_agent_id
     _mk_conv(b, bound_agent_id="default")
-    _mk_agent("default", encrypted=True)         # 注意：真实环境 default 本就是加密的
+    _mk_agent("default", encrypted=True)
     tok = set_active_kagent(KAGENT)
     try:
         k, st = server._resolve_kagent_for_target(UID, a, b, "default")
         assert st == "resolved_same_agent" and k == KAGENT, "隐式 default 必须归一化成同 agent 复用"
     finally:
-        clear_active_kagent(tok); _cleanup([a, b])
+        clear_active_kagent(tok); _cleanup([a, b], ["default"])
 
 
 def test_same_agent_falls_back_to_conv_keystash():
