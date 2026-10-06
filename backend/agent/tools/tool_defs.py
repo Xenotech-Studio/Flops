@@ -325,6 +325,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
+                    "msg_id": {"type": "string", "description": "仅 flops：精确读取已提交的用户消息当前内容；与 run_id 互斥。来自 conversation_message 引用，不按消息位置猜。"},
+                    "run_id": {"type": "string", "description": "仅 flops：读取已完成的一轮工作及全部工具调用/结果；与 msg_id 互斥。旧 run 被替换则返回失效，不能自动改读新 run。引用授权仅允许读取。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
                     "cwd": {"type": "string", "description": "可选。该会话所在工作目录，建议绝对路径；给定可加速定位。"},
                     "mode": {"type": "string", "enum": ["outline", "range", "grep", "full"], "description": "取数方式：outline=每步一行大纲+总数(默认，最省)；range=按区间取完整步(配 offset/limit 或 tail)；grep=按 keyword 在会话内检索(配 context)；full=全量(有上限)。"},

@@ -10,6 +10,60 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 依赖：框架、infra、agent.llm_system / memory / identity / usage / tools、subsystems.push_system / presence / resource_node。
 一次请求的完整路径见 `docs/CHAT-REQUEST-WALKTHROUGH.md`。
 
+## 对话引用协议
+
+`conversation_refs.py` 负责入站校验与只读解析，`conversation_grants.py` 负责持久化凭证。
+本期仅接受已提交的用户消息、已结束的 run 和整个对话的指针；不保存正文快照。
+
+Ref 沿用 `key / kind / title / mention_text / content_md / char_count / captured_at / source`。
+两种 kind 的 source：
+
+```json
+{"kind":"conversation_full","source":{"conversation_id":"target","encrypted":true}}
+{"kind":"conversation_message","source":{"conversation_id":"target","message_role":"user","msg_id":"m_123","encrypted":true}}
+{"kind":"conversation_message","source":{"conversation_id":"target","message_role":"assistant","run_id":"run123","encrypted":true}}
+```
+
+服务端重建 key：`conversation_full:<cid>` 或 `conversation_message:<cid>:<user|assistant>:<msg_id|run_id>`。
+`msg_id` 与 `run_id` 互斥，老 assistant 没有 run_id 时不推断分组。
+`encrypted` 以目标记录为准；`content_md` 恒为空、`char_count` 为 0。
+加密目标的 title 永远使用通用标签（加密对话 / 加密对话中的用户消息 / 加密对话中的 Agent 工作），
+mention 只允许 `@对话`、`@消息`、`@工作` 及可选 `[序号]`，不接受客户端的私密标题。
+整个 Ref 数组继续复用 `flops_refs_ciphertext`，兼容写入开关两种状态。
+
+chat_v2（包括编辑后 regenerate）和 send_queue 都接受请求级旁路：
+
+```json
+{"flops_refs":[],"k_conv_wire":"RSA(K_current)","flops_ref_credentials":[
+  {"conversation_id":"target","target_k_conv_wire":"RSA(K_target)"}
+]}
+```
+
+实际请求的 flops_refs 必须包含每个凭证对应的目标。wire 是现有 transport 公钥包装后的 base64，
+不是明文密钥；消费后从请求删除，不进入 runner context 或消息。已有凭证可复用。
+所有目标验证通过后，先保存凭证、再修改历史或入队；持久化失败返回 503。
+加密目标只能引用到加密当前对话；明文当前对话返回
+`encrypted_ref_requires_encrypted_conversation` 并引导切换加密对话。明文目标仍可引用。
+双方必须属于同一用户。
+
+凭证仍是当前对话的 `authorized_conversations_ciphertext = AES-GCM(K_current, {cid: base64(K_target)})`。
+配套 `authorized_conversation_scopes = {cid:["read"]}` 是服务端写入的 scope；
+没有 scope 的历史授权保持 read/send。引用不扩大已有权限，显式发送授权才升级 read 到 send。
+SQLite 事务独占更新这三个授权字段，普通会话保存保留权威值；Redis 根 key 是镜像。
+旧 map 不能解密时拒绝覆盖。fork 只给保留下来的 Ref 换钥并授予 read，不改目标 ID，
+不复制父对话的授权密文或无关授权。
+
+点击读取：`POST /api/conversations/{current_id}/refs/resolve`，请求为
+`{"k_conv_wire":"...","ref":{...}}`。返回 `Cache-Control: no-store`；此端点不创建 run 或授权请求。
+成功返回 `status=available`、`source`、`messages`（含 `_msg_id`、`run_id`、工具调用与结果）。
+整对话读取最多返回末尾 100 条原始消息，`has_older` 明示有前文；工作引用不裁剪。
+失败返回 `success=false` 与稳定 status：`work_replaced`（原工作已被替换）、
+`message_replaced`、`anchor_unavailable`、`conversation_unavailable`、`work_in_progress`、
+`credential_required`、`credential_invalid`。不读取 orphan，不自动跳转新 run，不递归展开 Ref。
+模型通过 `subagent_get_session(agent_type="flops", session_id=..., msg_id=... | run_id=...)` 精确读取。
+新 tool 消息同时写入 run_id；旧 tool 根据调用 ID 和对应 assistant 的调用区间关联，
+run 的身份仍只来自 assistant 上已有的 run_id。
+
 ## 已知欠账（2026-09-09 评审）
 
 - 已完成（2026-09-09）：平行投影列表 `llm_messages` 已退役；投影改为框架 `project_messages` 覆写点每步现算

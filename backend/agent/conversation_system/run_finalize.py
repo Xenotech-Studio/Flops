@@ -67,26 +67,29 @@ def land_final_assistant_message(
     三条互斥路径：
       * 尾条不是"纯文本 assistant"（空历史 / 尾条是 user 或 tool / 尾条带 tool_calls）
         → 追加新的一条（``LANDED_APPEND``）
-      * 尾条是纯文本 assistant 且本次是"继续生成" → 拼到其内容之后（``LANDED_CONCAT``）。
-        必须是拼接而非覆盖：尾条是上一轮被打断的半截，覆盖会让前半截永久消失。
-      * 尾条是纯文本 assistant 且非继续生成 → 覆盖其内容（``LANDED_REPLACE``），
+      * 尾条属于其它 run（包括没有 run_id 的历史消息）→ 追加，保留原消息身份。
+      * 尾条是本 run 的纯文本 assistant 且继续生成 → 拼接（``LANDED_CONCAT``）。
+      * 尾条是本 run 的纯文本 assistant 且非继续生成 → 覆盖（``LANDED_REPLACE``），
         因为那条是本轮自己的占位。
     正文与思考皆空时不落位（``LANDED_NONE``）。
     """
     if not text and not (reasoning or "").strip():
         return LANDED_NONE
 
+    incoming = build_message(text or "")
     tail_raw = messages[-1] if messages else None
     if not isinstance(tail_raw, dict):
-        messages.append(build_message(text or ""))
+        messages.append(incoming)
         return LANDED_APPEND
     tail = tail_raw
     tail_is_plain_assistant = (
         tail.get("role") == "assistant"
         and not tail.get("tool_calls")
+        and bool(incoming.get("run_id"))
+        and tail.get("run_id") == incoming.get("run_id")
     )
     if not tail_is_plain_assistant:
-        messages.append(build_message(text or ""))
+        messages.append(incoming)
         return LANDED_APPEND
 
     if continue_agent:

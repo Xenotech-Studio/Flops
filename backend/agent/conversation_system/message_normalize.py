@@ -22,6 +22,7 @@ from fastapi import HTTPException
 
 from .message_crypto import clear_message_flops_refs, replace_message_flops_refs
 from .message_metadata import format_message_metadata as format_message_metadata
+from .conversation_refs import KINDS as CONVERSATION_REF_KINDS, normalize_ref
 
 logger = logging.getLogger(__name__)
 
@@ -335,7 +336,7 @@ FLOPS_REFS_FIELD = "flops_refs"
 def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
     """从 /chat 请求体顶层取 flops_refs，规整后供 metadata 与 isMeta 使用。
     宽容处理：缺 key/kind/title 的条目被丢弃；content_md 缺省视为指针（不灌正文）；
-    非数组返回 []；不抛异常。"""
+    非数组返回 []；新的对话引用严格校验身份，错误返回 400。"""
     out: List[Dict[str, Any]] = []
     if not isinstance(body, dict):
         return out
@@ -348,6 +349,9 @@ def _extract_flops_refs_from_request_body(body: Any) -> List[Dict[str, Any]]:  #
         if not isinstance(item, dict):
             continue
         item = cast(Dict[str, Any], item)
+        if isinstance(item.get("kind"), str) and item["kind"] in CONVERSATION_REF_KINDS:
+            out.append(normalize_ref(item))
+            continue
         key = str(item.get("key") or "").strip()
         kind = str(item.get("kind") or "").strip()
         title = str(item.get("title") or "").strip()
@@ -409,6 +413,14 @@ def _flops_ref_attr(name: str, value: Any) -> str:
 
 def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
     """根据 kind 给模型一行可读的"如何获取/重新获取"提示。未知 kind 返回空串。"""
+    if kind in CONVERSATION_REF_KINDS:
+        import json
+        args = {"agent_type": "flops", "session_id": source.get("conversation_id")}
+        if kind == "conversation_message":
+            anchor = "msg_id" if source.get("message_role") == "user" else "run_id"
+            args[anchor] = source.get(anchor)
+        return ("subagent_get_session(" + ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
+                + ") 读取当前内容；只读引用，不授权发送消息。原身份失效时说明原因，不改读新的 run。")
     if kind in ("flowdoc_full", "flowdoc_selection"):
         doc_id = str(source.get("doc_id") or "").strip()
         if doc_id:
@@ -534,6 +546,10 @@ def _flops_ref_shell_hint(kind: str, source: Dict[str, Any]) -> str:
 
 def _flops_ref_kind_label(kind: str) -> str:
     """指针段使用的人话资源类型短描述。未知 kind 用 "资源"。"""
+    if kind == "conversation_full":
+        return "Flops 对话"
+    if kind == "conversation_message":
+        return "Flops 消息/工作"
     if kind in ("flowdoc_full", "flowdoc_selection"):
         return "FlowDoc 文档"
     if kind in ("local_file_full", "local_file_lines"):

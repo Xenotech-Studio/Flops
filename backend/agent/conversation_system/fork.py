@@ -59,6 +59,7 @@ from .store import (
     message_order_key,
 )
 from agent.conversation_system.data import message as _message_data
+from .conversation_grants import authoritative_meta, fork_reference_grants
 
 
 __all__ = [
@@ -80,6 +81,13 @@ def descendants_key(user_id: str, conversation_id: str) -> str:
 FORKED_META_DROP_FIELDS = frozenset(
     {
         "id",
+        "authorized_conversations",
+        "authorized_conversations_ciphertext",
+        "authorized_conversation_scopes",
+        "subagent_children",
+        "subagent_children_ciphertext",
+        "authorized_agents",
+        "authorized_agents_ciphertext",
         "created_at",
         "updated_at",
         "active_chat_v2_run_id",
@@ -502,6 +510,10 @@ def fork_conversation(
 
     # Step 2: trim 黑名单过滤（在明文上做 —— 才能看清 content/tool_calls 配对）
     trimmed_plain = _trim_messages_for_fork(plaintext_messages)
+    ref_grants = fork_reference_grants(
+        authoritative_meta(r, user_id, src_cid), trimmed_plain, src_cid,
+        k_parent or b"", k_child or b"",
+    ) if src_encrypted else {}
 
     # Step 3: 用 K_child 重新加密（如果 encrypted），并分配新 _msg_id 链
     transcrypted_messages = _encrypt_plaintext_messages(
@@ -529,6 +541,7 @@ def fork_conversation(
     child_meta["created_at"] = now
     child_meta["updated_at"] = now
     child_meta["message_count"] = len(final_messages)
+    child_meta.update(ref_grants)
 
     # title
     if src_encrypted:

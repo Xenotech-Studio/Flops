@@ -923,6 +923,8 @@ from agent.conversation_system.task_events import (
 from agent.conversation_system.message_normalize import (
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
+from agent.conversation_system import conversation_refs as _conversation_refs
+from agent.conversation_system import conversation_grants as _conversation_grants
 
 
 # 流式累积原始 stdout 的滚动封顶（仅折叠前的内存/性能护栏，非语义截断；折叠后另按下方上限）。
@@ -1131,7 +1133,7 @@ async def _execute_flops_subagent(
                 _ck_access, _ck_authz = "own_subagent_child", AUTHZ_NOT_REQUIRED
             # 档 A-3：本对话之前已授权过该目标、凭证被「记住」→ 免授权直通发消息（等同自 spawn 的 child）。
             if not _ck:
-                _ck = _read_authorized_conversation_kconv(user_id, conversation_id, child_cid)
+                _ck = _read_authorized_conversation_kconv(user_id, conversation_id, child_cid, "send")
                 if _ck:
                     _ck_access = "authorized_persisted"
                     _ck_authz = AUTHZ_JUST_GRANTED if _just_granted else AUTHZ_PRE_EXISTING
@@ -1243,6 +1245,33 @@ async def _execute_flops_subagent(
 
     if function_name == "subagent_get_session":
         child_cid = str(a.get("session_id") or "").strip()
+        # 显式 read scope 来自用户引用；整对话读取也走失效态解析，不弹授权、不降级。
+        _read_only_ref = False
+        try:
+            _grant_meta = _conversation_grants.authoritative_meta(redis_client_user, user_id, conversation_id)
+            _scopes: Dict[str, Any] = _grant_meta.get("authorized_conversation_scopes") or {}
+            _read_only_ref = _scopes.get(child_cid) == ["read"]
+        except Exception:
+            pass
+        if _read_only_ref and "msg_id" not in a and "run_id" not in a:
+            from agent.crypto_system.crypto_context import get_active_kconv
+            result = await asyncio.to_thread(
+                _conversation_refs.resolve_ref, redis_client_user, user_id, conversation_id,
+                get_active_kconv(), {"kind": "conversation_full", "source": {"conversation_id": child_cid}},
+            )
+            return {**result, "agent_type": "flops", "tool_name": function_name, "session_id": child_cid}
+        if "msg_id" in a or "run_id" in a:
+            from agent.crypto_system.crypto_context import get_active_kconv
+            source: Dict[str, Any] = {"conversation_id": child_cid,
+                                     "message_role": "user" if "msg_id" in a else "assistant"}
+            for anchor in ("msg_id", "run_id"):
+                if anchor in a:
+                    source[anchor] = a[anchor]
+            result = await asyncio.to_thread(
+                _conversation_refs.resolve_ref, redis_client_user, user_id, conversation_id,
+                get_active_kconv(), {"kind": "conversation_message", "source": source},
+            )
+            return {**result, "agent_type": "flops", "tool_name": function_name, "session_id": child_cid}
         if not child_cid:
             return {"success": False, "error": "subagent_get_session 需要 session_id", "tool_name": function_name}
         # [S-align 期一] 读取走统一「读任意对话或授权」helper：不再要求 session_id 必须是注册 subagent
@@ -3843,40 +3872,23 @@ def _read_spawner_child_kconv(user_id: str, spawner_id: str, spawner_kconv: byte
 # 写进 A 的 meta 加密字段 authorized_conversations（map {D_id: b64(D_K_conv)}）。此后 A 的 agent 读 D /
 # 给 D 发消息就像读自己 spawn 的 child 一样免授权直通（档 A-3）。零知识：凭据只在 A 的 meta、A K_conv
 # 加密，服务端 at-rest 解不开。目标删/K_conv 变 → 解出的 key 读不动目标 → 优雅回落到重新授权。
-def _read_authorized_conversations_map(user_id: str, requester_id: str, requester_kconv: bytes) -> Dict[str, str]:
-    """解出发起方 meta 里加密的 authorized_conversations map（{target_id: b64(target_K_conv)}）；无则空。"""
+def _read_authorized_conversations_map(user_id: str, requester_id: str, requester_kconv: bytes) -> Dict[str, str]:  # pyright: ignore[reportUnusedFunction] —— 历史测试/授权消费者的兼容入口
+    """读取权威凭证 map；读取失败视为无可用授权，写入路径则严格拒绝。"""
     try:
-        raw = redis_client_user.get(f"conversation:{user_id}:{requester_id}")  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-        meta: Dict[str, Any] = json.loads(raw) if raw else {}
+        meta = _conversation_grants.authoritative_meta(redis_client_user, user_id, requester_id)
+        return _conversation_grants.credential_map(meta, requester_kconv)
     except Exception:
-        return {}
-    ct = meta.get("authorized_conversations_ciphertext") if isinstance(meta, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-    if not ct:
-        return {}
-    try:
-        m = _dec_field_ct(ct, requester_kconv)
-        return cast(Dict[str, str], m) if isinstance(m, dict) else {}
-    except Exception:
-        logging.getLogger(__name__).exception("[conv-access] 解 authorized_conversations map 失败 requester=%s", requester_id)
         return {}
 
 
 def _store_authorized_conversation_kconv(
     user_id: str, requester_id: str, requester_kconv: bytes, target_id: str, target_kconv: bytes
 ) -> bool:
-    """把 target_K_conv 加进发起方 meta 的加密 authorized_conversations map（读改写，用发起方 K_conv 加密）。"""
-    import base64
-    m = _read_authorized_conversations_map(user_id, requester_id, requester_kconv)
-    m[target_id] = base64.b64encode(bytes(target_kconv)).decode("ascii")
+    """显式访问授权沿用 read/send；用户引用另走 prepare_refs，只授予 read。"""
     try:
-        new_ct = _enc_field_ct(m, requester_kconv)
-        patch_conversation_root_meta(
-            redis_client_user,
-            f"conversation:{user_id}:{requester_id}",
-            patch={
-                "authorized_conversations_ciphertext": new_ct,
-                "authorized_conversations": encrypted_meta_sentinel("authorized_conversations"),
-            },
+        _conversation_grants.persist_grants(
+            redis_client_user, user_id, requester_id, requester_kconv,
+            {target_id: target_kconv}, scope="send",
         )
         return True
     except Exception:
@@ -3884,25 +3896,17 @@ def _store_authorized_conversation_kconv(
         return False
 
 
-def _read_authorized_conversation_kconv(user_id: str, requester_id: str, target_id: str) -> Optional[bytes]:
-    """取发起方已持久化授权过的 target 的 K_conv（bytes）；无则 None。
-
-    依赖 ambient K_conv == 发起方 A 的 K_conv（本工具在 A 的 run 内被调）。明文发起方 ambient 为 None →
-    返回 None（明文发起方无持久化凭据，走一次性授权即可）。"""
-    import base64
-    try:
-        from agent.crypto_system.crypto_context import get_active_kconv as _gk
-        kc = _gk()
-    except Exception:
-        kc = None
-    if not kc:
-        return None
-    m = _read_authorized_conversations_map(user_id, requester_id, kc)
-    b64 = m.get(target_id)
-    if not b64:
+def _read_authorized_conversation_kconv(
+    user_id: str, requester_id: str, target_id: str, required_scope: str = "read",
+) -> Optional[bytes]:
+    """每个消费者检查所需 scope；引用凭证绝不能成为发送消息的授权。"""
+    from agent.crypto_system.crypto_context import get_active_kconv
+    key = get_active_kconv()
+    if key is None:
         return None
     try:
-        return base64.b64decode(b64)
+        meta = _conversation_grants.authoritative_meta(redis_client_user, user_id, requester_id)
+        return _conversation_grants.grant_key(meta, key, target_id, required_scope)
     except Exception:
         return None
 
@@ -14309,6 +14313,15 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
         return
     if not isinstance(meta, dict):
         return
+    # 授权的唯一写者是 SQLite 事务；根 key 可能被旧 run 快照覆盖，不能用它扩大 scope。
+    _parts = key.split(":", 2)
+    if len(_parts) == 3:
+        _grants = _conversation_grants.authoritative_meta(r, _parts[1], _parts[2])
+        for field in _conversation_grants.GRANT_FIELDS:
+            if field in _grants:
+                conversation[field] = _grants[field]
+            else:
+                conversation.pop(field, None)
     # 下面这几个 run-scoped 字段的权威源**只有**根 key（chat_v2 worker / cleanup / mark_read 手术式
     # 直写），必须与根 key 精确镜像——包括"不存在"。仅 copy-if-present 不够：conversation 常从
     # hybrid/SQLite 载入，而 SQLite meta_json 会残留上一轮结束时的陈旧 chat_v2_unread=True（见
@@ -15340,6 +15353,24 @@ def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -
         raise HTTPException(status_code=400, detail=f"K_conv decrypt failed: {e}")
 
 
+@app.post("/api/conversations/{conversation_id}/refs/resolve")
+async def resolve_conversation_reference(
+    conversation_id: str, request: Dict[str, Any], user_id: str = Depends(get_current_user_id),
+):
+    """点击引用读取当前内容；无授权弹窗、无执行副作用。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    key = _resolve_kconv_for_queue(request, user_id, conversation_id)
+    ref = request.get("ref")
+    if not isinstance(ref, dict):
+        raise HTTPException(status_code=400, detail="ref is required")
+    result = await asyncio.to_thread(
+        _conversation_refs.resolve_ref, redis_client_user, user_id, conversation_id,
+        key, cast(Dict[str, Any], ref),
+    )
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/conversations/{conversation_id}/send_queue")
 async def enqueue_send_message(
     conversation_id: str,
@@ -15351,11 +15382,17 @@ async def enqueue_send_message(
     自动作为触发按序发（一条处理完再发下一条）。content 用 K_conv 加密后落盘（明文不存）。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
+    ref_credentials = request.pop(_conversation_refs.CREDENTIALS_FIELD, None)
     message = _normalize_client_chat_message(request.get("message"))
     flops_refs = _extract_flops_refs_from_request_body(request)
     if not _client_chat_message_nonempty(message) and not flops_refs:
         raise HTTPException(status_code=400, detail="message is required")
     kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
+    flops_refs, _ = await asyncio.to_thread(
+        _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
+        kconv, flops_refs, ref_credentials,
+        lambda raw: decrypt_with_transport_priv(TRANSPORT_KEY, raw),
+    )
     meta: Dict[str, Any] = {
         "timestamp": datetime.now().isoformat(),
         "device_id": (request.get("device_id") or x_flops_device_id or "").strip() or None,
@@ -15769,6 +15806,8 @@ async def chat_stream(
     服务端内部起 run（恢复续跑 / 后台触发 / 挂起续起）**直接调本函数并传
     ``http_request=None``**：内部调用没有传输层事实（path / client_ip /
     Authorization 取内部默认），不构造假 Request 伪装 HTTP。"""
+    # wire 只在本请求内消费；不得进入 ChatRequest / runner context / 消息 metadata。
+    ref_credentials = request.pop(_conversation_refs.CREDENTIALS_FIELD, None)
     _req = parse_chat_request(
         request,
         device_header=x_flops_device_id,
@@ -15896,6 +15935,14 @@ async def chat_stream(
             existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this session.meta")
+        _req.refs, ref_grant_patch = await asyncio.to_thread(
+            _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
+            _kconv_bytes, _req.refs, ref_credentials,
+            lambda raw: decrypt_with_transport_priv(TRANSPORT_KEY, raw),
+        )
+        session.meta.update(ref_grant_patch)
+        if "flops_refs" in _req.body:
+            _req.body["flops_refs"] = _req.refs
         # 新一轮请求开始时清理旧取消标记
         redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
         logger.info(

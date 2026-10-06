@@ -3320,6 +3320,7 @@ class FlopsRunner(Runner):
         msg = {
             "role": "tool",
             "tool_call_id": tool_call_id,
+            "run_id": self.chat_run_id,
             "content": json.dumps(result, ensure_ascii=False),
         }
         return msg

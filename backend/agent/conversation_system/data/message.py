@@ -419,6 +419,54 @@ def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
     return _row_to_dict(row) if row is not None else None
 
 
+def get_reference_anchor(
+    conv_id: str, user_id: str, *, msg_id: str = "", run_id: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
+    """精确身份查询：只返回 canonical；第二项表示原身份有被替换的产物。"""
+    if bool(msg_id) == bool(run_id):
+        raise ValueError("Exactly one reference anchor is required")
+    clause = "msg_id = ?" if msg_id else "run_id = ? AND role = 'assistant'"
+    rows = get_conn().execute(
+        f"SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? AND {clause} ORDER BY msg_index",
+        (conv_id, user_id, msg_id or run_id),
+    ).fetchall()
+    return ([_row_to_dict(row) for row in rows if row["is_canonical"]],
+            any(not row["is_canonical"] for row in rows))
+
+
+def get_reference_tool_results(
+    conv_id: str, user_id: str, run_id: str, calls: dict[str, list[int]],
+) -> list[dict[str, Any]]:
+    """老工具消息没有 run_id，按本 run 解出的 tool_call_id 精确关联，绝不按相邻位置猜。"""
+    result: list[dict[str, Any]] = []
+    call_ids = list(calls)
+    for offset in range(0, len(call_ids), 500):
+        chunk = call_ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = get_conn().execute(
+            "SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? "
+            "AND is_canonical = 1 AND role = 'tool' AND (run_id = ? OR run_id IS NULL OR run_id = '') "
+            f"AND tool_call_id IN ({placeholders}) ORDER BY msg_index",
+            (conv_id, user_id, run_id, *chunk),
+        ).fetchall()
+        for row in rows:
+            if not row["run_id"]:
+                # call id 可能跨 run 重用。老 tool 还须处于发起该调用的 assistant
+                # 与下一条 assistant 之间；这只是验证调用配对，run 锚仍来自明确 run_id。
+                origin = max((i for i in calls[row["tool_call_id"]] if i < row["msg_index"]), default=-1)
+                if origin < 0:
+                    continue
+                intervening = get_conn().execute(
+                    "SELECT 1 FROM messages WHERE conversation_id = ? AND user_id = ? "
+                    "AND is_canonical = 1 AND role = 'assistant' AND msg_index > ? AND msg_index < ? LIMIT 1",
+                    (conv_id, user_id, origin, row["msg_index"]),
+                ).fetchone()
+                if intervening is not None:
+                    continue
+            result.append(_row_to_dict(row))
+    return result
+
+
 def get_assistant_msg_by_run(conv_id: str, run_id: str) -> tuple[str, dict[str, Any]] | None:
     """本 run 最新的 assistant 消息 ``(msg_id, metadata_dict)``；找不到返回 None。
 

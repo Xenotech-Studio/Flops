@@ -14,9 +14,41 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from typing import Any, Dict, cast
+from typing import Any, Callable, Dict, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
+
+# 这些字段由授权事务独占更新；普通会话的旧内存快照不得撤销或扩大授权。
+CONVERSATION_GRANT_FIELDS = (
+    "authorized_conversations", "authorized_conversations_ciphertext",
+    "authorized_conversation_scopes",
+)
+
+
+def update_conversation_grants(
+    conv_id: str, user_id: str,
+    update: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """在 SQLite 写事务内读改写整批授权，失败回滚，不吞掉持久化错误。"""
+    with transaction() as conn:
+        # BEGIN 是 deferred；先取写锁，再读 map，避免并发读到同一旧版本。
+        conn.execute("UPDATE conversations SET id = id WHERE id = ? AND user_id = ?", (conv_id, user_id))
+        row = conn.execute(
+            "SELECT meta_json FROM conversations WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Conversation not found")
+        meta: dict[str, Any] = json.loads(row["meta_json"] or "{}")
+        patch = update(meta)
+        if set(patch) - set(CONVERSATION_GRANT_FIELDS):
+            raise ValueError("Unexpected grant field")
+        meta.update(patch)
+        conn.execute(
+            "UPDATE conversations SET meta_json = ? WHERE id = ? AND user_id = ?",
+            (json.dumps(meta, ensure_ascii=False), conv_id, user_id),
+        )
+    return patch
 
 # meta_json 解析是会话列表的热点：GET /api/conversations 全量一次要解 900+ 条 / 11.6MB，
 # stdlib json 实测 139ms、orjson 70ms（2.0×）。orjson 不在硬依赖里，缺了就退回 stdlib。
@@ -160,6 +192,18 @@ def save_conversation(conv: dict[str, Any]) -> None:
         raise ValueError(f"conv['message_count'] must be int-coercible: {mc_raw!r}") from e
 
     with transaction() as conn:
+        conn.execute("UPDATE conversations SET id = id WHERE id = ?", (cid,))
+        previous = conn.execute("SELECT meta_json FROM conversations WHERE id = ?", (cid,)).fetchone()
+        if previous is not None:
+            previous_meta: dict[str, Any] = json.loads(previous["meta_json"] or "{}")
+            merged_meta = dict(cast(dict[str, Any], meta or {}))
+            for field in CONVERSATION_GRANT_FIELDS:
+                if field in previous_meta:
+                    merged_meta[field] = previous_meta[field]
+                else:
+                    merged_meta.pop(field, None)
+            meta_json = json.dumps(merged_meta, ensure_ascii=False)
+            conv["meta"] = merged_meta
         # UPSERT (not INSERT OR REPLACE). SQLite REPLACE deletes the existing
         # row before inserting, which fires ON DELETE CASCADE on the messages
         # and compactions FKs — wiping out all child rows. The UPSERT form
