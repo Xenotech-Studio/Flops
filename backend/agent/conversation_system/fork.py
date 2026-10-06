@@ -38,7 +38,12 @@ import secrets
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, cast
 
-from agent.conversation_system.message_crypto import decrypt_message_for_use, encrypt_message_for_storage
+from agent.conversation_system.message_crypto import (
+    decrypt_message_for_use,
+    encrypt_message_for_storage,
+    has_encrypted_flops_refs,
+    require_decrypted_flops_refs,
+)
 from .store import (
     _decode_redis,  # pyright: ignore[reportPrivateUsage]
     _generate_msg_id,  # pyright: ignore[reportPrivateUsage]
@@ -313,6 +318,7 @@ def _encrypt_plaintext_messages(
     plain_messages: List[Dict[str, Any]],
     k_child: bytes,
     encrypted: bool,
+    *, encrypt_refs: bool | None = None,
 ) -> List[Dict[str, Any]]:
     """已经解密为明文形态的消息列表 → 用 K_child 重加密落地形态。
     encrypted=False 时原样 deep-copy 返回。"""
@@ -320,7 +326,7 @@ def _encrypt_plaintext_messages(
         return [dict(m) for m in plain_messages]
     out: List[Dict[str, Any]] = []
     for m in plain_messages:
-        out.append(encrypt_message_for_storage(dict(m), k_child))
+        out.append(encrypt_message_for_storage(dict(m), k_child, encrypt_refs=encrypt_refs))
     return out
 
 
@@ -489,12 +495,18 @@ def fork_conversation(
     else:
         plaintext_messages = [dict(m) for m in src_messages]
 
+    # Ref 解密失败保留父密文供恢复；不能把它当成已完成解密的消息换钥保存到 child。
+    # 在 trim/分配 id/写入之前检查，避免失败 Ref 被裁剪规则掩盖。
+    for message in plaintext_messages:
+        require_decrypted_flops_refs(message)
+
     # Step 2: trim 黑名单过滤（在明文上做 —— 才能看清 content/tool_calls 配对）
     trimmed_plain = _trim_messages_for_fork(plaintext_messages)
 
     # Step 3: 用 K_child 重新加密（如果 encrypted），并分配新 _msg_id 链
     transcrypted_messages = _encrypt_plaintext_messages(
-        trimmed_plain, k_child or b"", src_encrypted
+        trimmed_plain, k_child or b"", src_encrypted,
+        encrypt_refs=True if any(has_encrypted_flops_refs(m) for m in src_messages) else None,
     )
     final_messages = _allocate_new_msg_ids(transcrypted_messages)
 

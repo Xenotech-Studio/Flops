@@ -1,4 +1,5 @@
 import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
+import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import {
   formatContextComposerHoverDetail,
@@ -7236,6 +7237,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     }
     if (truncateIdx < 0) return;
+    if (flopsRefsUnavailable(messages[truncateIdx]?.metadata)) {
+      alert(FLOPS_REFS_UNAVAILABLE_TEXT);
+      return;
+    }
 
     if (editedMessage !== undefined && (loading || streaming)) {
       await handleStopCurrentRun();
@@ -7935,7 +7940,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 兜底续发：原子地认领待发队首（GET 取队首 → DELETE 该 id；DELETE 仅胜者返回 removed=true，
    *  天然多端互斥）。返回 { id, text, refs } 供调用方用 sendMessage override 起新 run 发出；
    *  队列空 / 认领失败（被别端抢先）/ 无 id 返回 null。content 用本机 K_conv 解密成明文，
-   *  refs 取自明文 metadata.flops_refs（metadata 不在加密字段集，落盘即明文）。 */
+   *  完整解密并检查后才认领，refs 取自解密后的 metadata.flops_refs。 */
   const claimSendQueueHead = useCallback(
     async (cid) => {
       const id = String(cid || conversationIdRef.current || '');
@@ -7951,28 +7956,30 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const raw = items[0];
         const headId = raw?.id;
         if (!headId) return null;
+        let decoded;
+        try {
+          const fake = {
+            ...conversationRef.current,
+            id,
+            messages: [{ ...raw }],
+          };
+          decryptIncomingMessagesIfNeeded(fake);
+          decoded = requireReadableQueueMessage(fake.messages[0]);
+        } catch (error) {
+          alert(error.message);
+          return null;
+        }
+        if (conversationIdRef.current !== id) return null;
         const del = await fetch(`${API_BASE}/conversations/${id}/send_queue/${headId}`, {
           method: 'DELETE',
           headers: getAuthHeaders(),
         });
         const dj = await del.json().catch(() => ({}));
         if (!dj.removed) return null; // 被别端 / 别路径抢先认领
-        setSendQueue((q) => q.filter((it) => it.id !== headId)); // 乐观移除待发条
-        let content = '';
-        try {
-          const fake = {
-            id,
-            encrypted: Boolean(conversationRef.current?.encrypted),
-            k_conv_blob: conversationRef.current?.k_conv_blob,
-            messages: [{ ...raw }],
-          };
-          decryptIncomingMessagesIfNeeded(fake);
-          content = normalizeQueueContent((fake.messages?.[0] || raw).content);
-        } catch {
-          content = normalizeQueueContent(raw.content);
-        }
+        setSendQueue((q) => q.filter((it) => it.id !== headId));
+        const content = normalizeQueueContent(decoded.content);
         const text = extractQueueText(content);
-        const refs = Array.isArray(raw?.metadata?.flops_refs) ? raw.metadata.flops_refs : undefined;
+        const refs = Array.isArray(decoded.metadata?.flops_refs) ? decoded.metadata.flops_refs : undefined;
         return { id: headId, content, text, refs };
       } catch {
         return null;

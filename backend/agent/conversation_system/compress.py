@@ -53,6 +53,7 @@ from agent.conversation_system.store import (
     update_root_meta_active_summary_id,
 )
 from agent.conversation_system.data import hybrid_store as _hybrid
+from agent.conversation_system.message_metadata import format_message_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -1755,19 +1756,7 @@ def maybe_compress_and_update_conversation(
 
 
 def _default_format_metadata(meta: Dict[str, Any]) -> str:
-    parts: List[str] = []
-    if meta.get("timestamp"):
-        parts.append(f"sent_at={meta['timestamp']}")
-    if meta.get("device_id"):
-        parts.append(f"device_id={meta['device_id']}")
-    for k, v in meta.items():
-        # 跟 message_normalize.format_message_metadata / admin_system.api.
-        # _format_message_metadata_for_llm_export 保持同步——新增排除字段时三处都要改，
-        # 否则这里的估算会比真实发给模型的内容偏大（历史上 flops_refs 就漏过一次）。
-        if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
-            continue
-        parts.append(f"{k}={v}")
-    return "; ".join(parts) if parts else ""
+    return format_message_metadata(meta)
 
 
 def expand_canonical_to_llm_messages(

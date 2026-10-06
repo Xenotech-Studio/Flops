@@ -15311,12 +15311,18 @@ _replay_opened_tool_packages_from_messages = replay_opened_tool_packages_from_me
 
 def _resolve_kconv_for_queue(request: Any, user_id: str, conversation_id: str) -> Optional[bytes]:
     """加密对话：从请求 k_conv_wire 解出 K_conv（用于入队时加密 content 落盘）；非加密返回 None。失败 400。"""
+    from agent.conversation_system.request_keys import conversation_crypto_state
+
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
     try:
-        raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}") if redis_client_user else None
-        meta: Dict[str, Any] = json.loads(raw) if raw else {}
-    except Exception:
-        meta = {}
-    if not bool(meta.get("encrypted")):
+        raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        encrypted, _ = conversation_crypto_state(raw)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail="cannot determine conversation encryption state") from e
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if not encrypted:
         return None
     wire = ""
     if isinstance(request, dict) and isinstance(cast(Dict[str, Any], request).get("k_conv_wire"), str):
@@ -15359,7 +15365,9 @@ async def enqueue_send_message(
     item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     try:
         from agent.conversation_system.message_crypto import encrypt_message_for_storage
-        stored = encrypt_message_for_storage(item_msg, kconv)
+        # resolver 只在已确认明文对话时返回 None；加密状态未知/缺钥均已拒绝。
+        # 明文对话保留原政策，不把 None 传给严格的 Ref 加密入口。
+        stored = encrypt_message_for_storage(item_msg, kconv) if kconv is not None else item_msg
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
     item_id = push_send_queue_item(redis_client_user, user_id, conversation_id, stored)

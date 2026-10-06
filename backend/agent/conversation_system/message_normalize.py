@@ -20,6 +20,9 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 
 from fastapi import HTTPException
 
+from .message_crypto import clear_message_flops_refs, replace_message_flops_refs
+from .message_metadata import format_message_metadata as format_message_metadata
+
 logger = logging.getLogger(__name__)
 
 # ── late-bound server globals (set by server.py startup wiring) ──
@@ -960,11 +963,16 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
             break
     if last_real is None:
         raise HTTPException(status_code=400, detail="No user message to replace")
+    # 先验证/准备引用替换，失败时不截断历史，也不把解密失败误作主动清空。
+    replacement = (
+        replace_message_flops_refs(messages[last_real], flops_refs_meta)
+        if flops_refs_meta else clear_message_flops_refs(messages[last_real])
+    )
     chain_end = _extend_slice_include_following_is_meta_user(messages, last_real)
     if chain_end > last_real:
         del messages[last_real + 1 : chain_end + 1]
     um = messages[last_real]
-    _prev_meta_raw = um.get("metadata")
+    _prev_meta_raw = replacement.get("metadata")
     prev_meta: Dict[str, Any] = cast(Dict[str, Any], _prev_meta_raw) if isinstance(_prev_meta_raw, dict) else {}
     _umeta: Dict[str, Any] = {**prev_meta}
     _umeta["timestamp"] = datetime.now().isoformat()
@@ -974,10 +982,6 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
         _umeta["flops_attachments"] = flops_attachment_meta
     else:
         _umeta.pop("flops_attachments", None)
-    if flops_refs_meta:
-        _umeta["flops_refs"] = flops_refs_meta
-    else:
-        _umeta.pop("flops_refs", None)
     um["content"] = message
     um["metadata"] = _umeta
     if flops_attachment_meta:
@@ -1031,16 +1035,3 @@ def _session_default_device_id_for_prompt(conversation: Dict[str, Any], online_e
         if sid and sid in online_ids:
             return sid
     return ""
-
-
-def format_message_metadata(meta: Dict[str, Any]) -> str:
-    parts: List[str] = []
-    if meta.get("timestamp"):
-        parts.append(f"sent_at={meta['timestamp']}")
-    if meta.get("device_id"):
-        parts.append(f"device_id={meta['device_id']}")
-    for k, v in meta.items():
-        if k in ("timestamp", "device_id", "isMeta", "flops_attachments", "flops_refs") or v is None:
-            continue
-        parts.append(f"{k}={v}")
-    return "; ".join(parts) if parts else ""
