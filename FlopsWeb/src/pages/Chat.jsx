@@ -1,3 +1,7 @@
+import UserMessageContent from '../flops-chat-ui/UserMessageContent.jsx';
+import '../flops-chat-ui/conversationReferences.css';
+import { ConversationReferencesProvider, ConversationReferenceButton } from '../flops-chat-ui/ConversationReferences.jsx';
+import { createConversationRefsApi } from '../utils/conversationRefsApi.js';
 import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
@@ -1451,6 +1455,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!res.ok) return null;
     return res.json();
   }, [authenticated, getAuthHeaders]);
+
+  const conversationRefsApi = useMemo(() => createConversationRefsApi({
+    getAuthHeaders, getKUserBytes: getKUserBytesLocal, getTransportPubkey,
+    getCurrentId: () => conversationIdRef.current,
+    isNewEncrypted: () => pendingNewChatEncryptedRef.current,
+    open: id => navigate(`/c/${encodeURIComponent(id)}`),
+  }), [getAuthHeaders, getKUserBytesLocal, navigate]);
 
   /** 按 agent_id 拉 agent profile（只为拿 k_agent_blob 现场派生目标 K_agent）。
    *  同 fetchConvMetaForCrypto，须在授权回调之前定义以避开 useCallback 依赖数组的 TDZ。 */
@@ -6836,6 +6847,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             }
           }
         }
+        Object.assign(requestPayload, await conversationRefsApi.prepare(requestPayload.flops_refs, streamConvId));
         let response;
         try {
           response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
@@ -6854,6 +6866,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           continue;
         }
         if (!response.ok) {
+          const failure = await response.clone().json().catch(() => ({}));
+          if (failure.detail?.message) throw new Error(failure.detail.message);
           if (response.status === 409) {
             throw new Error('该对话已有进行中的回复，请等待结束或刷新页面恢复');
           }
@@ -7252,7 +7266,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       return sliced.map((m, i) => {
         if (i !== truncateIdx || m.role !== 'user') return m;
         const nextMeta = { ...(m.metadata || {}) };
-        if (Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0) {
+        if (Array.isArray(editedFlopsRefs)) {
           nextMeta.flops_refs = editedFlopsRefs;
         } else {
           delete nextMeta.flops_refs;
@@ -7762,7 +7776,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 ? { regenerate_after_task_id: reprocessTaskId }
                 : { after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0) }),
               ...(editedMessage !== undefined ? { message: editedMessage } : {}),
-              ...(Array.isArray(editedFlopsRefs) && editedFlopsRefs.length > 0
+              ...(Array.isArray(editedFlopsRefs)
                 ? { flops_refs: editedFlopsRefs }
                 : {}),
               ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
@@ -7785,6 +7799,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             }
           }
         }
+        Object.assign(requestPayload, await conversationRefsApi.prepare(requestPayload.flops_refs, streamConvId));
         let response;
         try {
           response = await fetch(`${API_BASE}/conversations/${streamConvId}/chat_v2`, {
@@ -7822,7 +7837,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             }
             throw e;
           }
-          throw new Error('重新回答请求失败');
+          const failure = await response.json().catch(() => ({}));
+          throw new Error(failure.detail?.message || failure.detail || '重新回答请求失败');
         }
         if (!response.body) throw new Error('流响应缺少 body');
         /* fetch 200：server 已恢复在线，清「服务器热更新中」banner（若之前 v2_reload_pending 设过） */
@@ -7929,6 +7945,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
             content: normalizeQueueContent(m.content),
             text: extractQueueText(m.content),
+            metadata: m.metadata,
           })),
         );
       } catch {
@@ -7991,8 +8008,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
    *  不带附件与引用。注意本函数也被直接当 onClick 用（收到的是 MouseEvent，无该字段）→ 行为不变。 */
+  const queueSubmitPendingRef = useRef(false);
   const enqueueMessage = useCallback(async (opts) => {
     const id = conversationIdRef.current;
+    if (queueSubmitPendingRef.current) return;
     if (!id) return;
     const overrideText =
       opts && typeof opts.overrideText === 'string' ? opts.overrideText.trim() : '';
@@ -8010,16 +8029,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     // 保持「条目上看到的」与「真正发出去的」一致。
     const outbound = buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
+    queueSubmitPendingRef.current = true;
+    let refCredentials;
+    try { refCredentials = await conversationRefsApi.prepare(refsSnapshot, id); }
+    catch (error) { queueSubmitPendingRef.current = false; window.alert(error.message); return; }
+    if (conversationIdRef.current !== id) { queueSubmitPendingRef.current = false; return; }
     const tempId = `tmp-${Date.now()}`;
-    setSendQueue((q) => [...q, { id: tempId, content: outbound, text: queuedText, pending: true }]);
-    if (!isOverride) {
-      composerRef.current?.clear?.();
-      refDataByKeyRef.current = new Map();
-      // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
-      removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
-    }
+    setSendQueue((q) => [...q, { id: tempId, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot }, pending: true }]);
+
     const body = {
       message: outbound,
+      ...refCredentials,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
     };
     try {
@@ -8043,16 +8063,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (!res.ok) throw new Error(`enqueue ${res.status}`);
+      if (!res.ok) { const failure = await res.json().catch(() => ({})); throw new Error(failure.detail?.message || failure.detail || `enqueue ${res.status}`); }
       const data = await res.json();
+      if (!isOverride && conversationIdRef.current === id
+        && (composerRef.current?.getText() || '').trim() === editorText
+        && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
+        composerRef.current?.clear?.();
+        refDataByKeyRef.current = new Map();
+        // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
+        removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
+      }
       setSendQueue((q) =>
-        q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText } : it)),
+        q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot } } : it)),
       );
     } catch (e) {
       setSendQueue((q) => q.filter((it) => it.id !== tempId));
+      window.alert(e?.message || '入队失败，请重试');
       console.warn('[send_queue] enqueue failed:', e?.message || e);
-    }
+    } finally { queueSubmitPendingRef.current = false; }
   }, [
+    conversationRefsApi,
     getAuthHeaders,
     getTransportPubkey,
     pendingAttachments,
@@ -8374,6 +8404,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const cocoderPathInWorkspace = useCallback(() => false, []);
 
   return (
+    <ConversationReferencesProvider key={conversationId || "new"} api={conversationRefsApi}>
     <CocoderRefContext.Provider value={openCocoderRefPreview}>
     <CocoderWorkspaceContext.Provider value={cocoderPathInWorkspace}>
     <div className="chat-container">
@@ -9136,7 +9167,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               key={it.id}
                               className={`send-queue-item${it.pending ? ' send-queue-item--pending' : ''}`}
                             >
-                              <span className="send-queue-text">{it.text || '（空）'}</span>
+                              <span className="send-queue-text"><UserMessageContent content={it.text || '（空）'} metadata={it.metadata} /></span>
                               <div className="send-queue-actions">
                                 {streaming ? (
                                   <button
@@ -9195,6 +9226,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               role="menu"
                               aria-label="附件来源"
                             >
+                              <ConversationReferenceButton className="composer-attach-menu__item"
+                                existingRefs={() => refDataByKeyRef.current}
+                                onPick={ref => { setComposerAttachMenuOpen(false); insertRefIntoComposer(ref); }} />
                               <button
                                 type="button"
                                 role="menuitem"
@@ -9573,5 +9607,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     />
     </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>
+    </ConversationReferencesProvider>
   );
 }

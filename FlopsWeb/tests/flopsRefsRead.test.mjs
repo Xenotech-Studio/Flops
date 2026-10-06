@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { build } from 'esbuild';
 import { decryptMessageLocal } from '../src/flops-chat-ui/crypto/conv.js';
+import { buildConversationRef } from '../src/flops-chat-ui/conversationReferences.js';
 import { rawMessagesToLocal as webMessages } from '../src/utils/messageTransform.js';
 import { rawMessagesToLocal as desktopMessages } from '../../FlopsDesktop/src/utils/messageTransform.js';
 
@@ -60,6 +61,18 @@ test('actual history pills are identical for legacy, Core-decoded and Web-decode
       assert.equal(local[0].metadata.timestamp, 'now');
       assert.equal(module.exports.content(local[0]), expected);
     }
+  }
+});
+
+test('both conversation kinds render as pointer chips with generic encrypted labels', () => {
+  const target = { id: 'target', title: 'private title', encrypted: true };
+  for (const anchor of [null, { message_role: 'user', msg_id: 'u' }, { message_role: 'assistant', run_id: 'r' }]) {
+    const ref = buildConversationRef(target, anchor);
+    const html = module.exports.content({ content: `read ${ref.mention_text}`, metadata: { flops_refs: [ref] } });
+    assert.match(html, /ref-chip--pointer/);
+    assert.match(html, /点击查看/);
+    assert.match(html, /lucide-message/);
+    assert.doesNotMatch(html, /private title|target_k_conv_wire/);
   }
 });
 
