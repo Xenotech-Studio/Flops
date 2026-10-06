@@ -32,6 +32,7 @@ def outside_database():
     # This independent process only creates our new disposable sentinel.
     result = subprocess.run([sys.executable, '-c',
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+        "c.execute('PRAGMA journal_mode=WAL'); "
         "c.execute('CREATE TABLE messages(content TEXT)'); "
         "c.execute(\"INSERT INTO messages VALUES ('must survive')\"); c.commit()", str(path)],
         env=clean_environment(), capture_output=True, text=True, timeout=10)
@@ -133,6 +134,34 @@ def test_cached_application_path_fails_closed_after_test_start(outside_database)
                 raise AssertionError('cached database path escaped isolation')
     """
     result = subprocess.run([sys.executable, '-c', textwrap.dedent(code)],
+                            env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('change_path', [False, True])
+def test_connection_opened_before_test_start_cannot_be_reused(outside_database, change_path):
+    env = clean_environment()
+    env['FLOPS_SQLITE_PATH'] = str(outside_database)
+    code = """
+        import os,sys
+        from pathlib import Path
+        import infra.sqlite as storage
+        connection=storage.get_conn()
+        from scripts.test_sandbox import TestSandbox
+        try:
+            with TestSandbox():
+                if sys.argv[1]=='True':
+                    storage.DB_PATH=Path(os.environ['FLOPS_SQLITE_PATH'])
+                try:
+                    storage.get_conn()
+                except RuntimeError as exc:
+                    assert 'isolated SQLite path' in str(exc)
+                else:
+                    raise AssertionError('cached connection escaped isolation')
+        finally:
+            connection.close()
+    """
+    result = subprocess.run([sys.executable, '-c', textwrap.dedent(code), str(change_path)],
                             env=env, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 

@@ -41,12 +41,16 @@ def _ensure_columns(  # pyright: ignore[reportUnusedFunction] —— 供各 *_da
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
-def _connect() -> sqlite3.Connection:
+def _check_test_path(path: Path) -> None:
     # 收集顺序、继承的配置或遗漏 conftest 都不能让测试连接业务库。
     if "pytest" in sys.modules or os.environ.get("FLOPS_TESTING") == "1":
         root = os.environ.get("FLOPS_TEST_ROOT")
-        if not root or not DB_PATH.resolve().is_relative_to(Path(root).resolve()):
-            raise RuntimeError(f"tests require an isolated SQLite path: {DB_PATH}")
+        if not root or not path.resolve().is_relative_to(Path(root).resolve()):
+            raise RuntimeError(f"tests require an isolated SQLite path: {path}")
+
+
+def _connect() -> sqlite3.Connection:
+    _check_test_path(DB_PATH)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -61,10 +65,16 @@ def _connect() -> sqlite3.Connection:
 
 
 def get_conn() -> sqlite3.Connection:
+    _check_test_path(DB_PATH)
     conn: Optional[sqlite3.Connection] = getattr(_local, "conn", None)
     if conn is None:
         conn = _connect()
         _local.conn = conn
+    elif "pytest" in sys.modules or os.environ.get("FLOPS_TESTING") == "1":
+        # 修改 DB_PATH 也不能放行测试启动前已经缓存的业务连接。
+        for row in conn.execute("PRAGMA database_list"):
+            if row[2]:
+                _check_test_path(Path(row[2]))
     return conn
 
 
