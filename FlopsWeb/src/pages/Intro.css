@@ -156,6 +156,11 @@
   line-height: 1.8;
 }
 
+.intro-footer a {
+  color: inherit;
+  text-underline-offset: 4px;
+}
+
 .intro-framework-links {
   display: flex;
   flex-wrap: wrap;

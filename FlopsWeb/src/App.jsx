@@ -4,6 +4,7 @@ import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
 import Intro from './pages/Intro';
+import Docs from './pages/Docs';
 import Register from './pages/Register';
 import ForgotPassword from './pages/ForgotPassword';
 import Chat from './pages/Chat';
@@ -137,6 +138,8 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/intro" element={<Intro />} />
+      <Route path="/docs" element={<Docs />} />
+      <Route path="/docs/:slug" element={<Docs />} />
       <Route
         path="/login"
         element={

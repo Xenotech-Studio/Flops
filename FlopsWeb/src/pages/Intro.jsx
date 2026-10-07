@@ -17,6 +17,7 @@ export default function Intro() {
             <nav className="intro-actions" aria-label="开始使用 Flops">
               <Link className="intro-button intro-button--primary" to="/login">登录 / 进入</Link>
               <Link className="intro-button" to="/download">下载客户端</Link>
+              <Link className="intro-button" to="/docs">看文档</Link>
             </nav>
           </section>
 
@@ -46,7 +47,7 @@ export default function Intro() {
           </section>
         </main>
 
-        <footer className="intro-footer">© {new Date().getFullYear()} Flops</footer>
+        <footer className="intro-footer">© {new Date().getFullYear()} Flops · <Link to="/docs">文档</Link></footer>
       </div>
     </div>
   );
