@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigat
 import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
+import Intro from './pages/Intro';
 import Register from './pages/Register';
 import ForgotPassword from './pages/ForgotPassword';
 import Chat from './pages/Chat';
@@ -25,7 +26,7 @@ function ProtectedRoute({ children }) {
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/intro" replace />;
   }
 
   return children;
@@ -55,7 +56,7 @@ function AdminRoute({ children }) {
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/intro" replace />;
   }
 
   if (!ADMIN_USER_IDS.includes(user.id)) {
@@ -135,6 +136,7 @@ function ChatPersistentLayout() {
 function AppRoutes() {
   return (
     <Routes>
+      <Route path="/intro" element={<Intro />} />
       <Route
         path="/login"
         element={
@@ -187,22 +189,8 @@ function AppRoutes() {
           </ProtectedRoute>
         }
       />
-      <Route
-        path="/download"
-        element={
-          <ProtectedRoute>
-            <Downloads />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/download_frn"
-        element={
-          <ProtectedRoute>
-            <DownloadFrn />
-          </ProtectedRoute>
-        }
-      />
+      <Route path="/download" element={<Downloads />} />
+      <Route path="/download_frn" element={<DownloadFrn />} />
       <Route
         path="/tools-test/:packagePath/:toolName"
         element={
