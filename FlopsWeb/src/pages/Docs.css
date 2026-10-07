@@ -15,52 +15,9 @@
   outline-offset: 3px;
 }
 
-.docs-header {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: var(--color-bg);
-  border-bottom: 1px solid var(--color-border);
-}
-
-.docs-header-inner {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  max-width: 1120px;
-  min-height: 72px;
-  margin: 0 auto;
-  padding: 16px 32px;
-}
-
-.docs-page .docs-brand {
-  color: var(--color-text-strong);
-  font-size: 24px;
-  font-weight: var(--font-weight-semibold);
-  letter-spacing: -0.04em;
-  text-decoration: none;
-}
-
-.docs-header-label,
 .docs-breadcrumb {
   color: var(--color-text-muted);
   font-size: var(--text-sm);
-}
-
-.docs-header-links {
-  display: flex;
-  gap: 24px;
-  margin-left: auto;
-  font-size: var(--text-base);
-}
-
-.docs-header-links a {
-  color: var(--color-text);
-  text-decoration: none;
-}
-
-.docs-header-links a:hover {
-  text-decoration: underline;
 }
 
 .docs-layout {
@@ -309,15 +266,6 @@
 }
 
 @media (max-width: 900px) {
-  .docs-header-inner {
-    gap: 12px;
-    padding-inline: 20px;
-  }
-
-  .docs-header-links {
-    gap: 16px;
-  }
-
   .docs-layout {
     grid-template-columns: minmax(0, 1fr);
     gap: 28px;

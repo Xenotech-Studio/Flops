@@ -3,6 +3,7 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSlug from 'rehype-slug';
+import PublicHeader from '../components/PublicHeader.jsx';
 import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import './Docs.css';
@@ -103,16 +104,7 @@ export default function Docs() {
 
   return (
     <div className="docs-page" ref={pageRef}>
-      <header className="docs-header">
-        <div className="docs-header-inner">
-          <Link className="docs-brand" to="/intro">Flops</Link>
-          <span className="docs-header-label">文档</span>
-          <nav className="docs-header-links" aria-label="产品导航">
-            <Link to="/intro">产品介绍</Link>
-            <Link to="/login">登录</Link>
-          </nav>
-        </div>
-      </header>
+      <PublicHeader />
       <div className="docs-layout">
         <DocsSidebar key={pathname} activeSlug={slug} />
         <main className="docs-main">

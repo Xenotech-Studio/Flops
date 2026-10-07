@@ -8,24 +8,7 @@
 .intro-content {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 32px clamp(20px, 5vw, 64px);
-}
-
-.intro-brand {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 16px;
-  font-size: 24px;
-  font-weight: var(--font-weight-semibold);
-  letter-spacing: -0.04em;
-}
-
-.intro-brand span {
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-  font-weight: 400;
-  letter-spacing: normal;
+  padding: 0 32px 32px;
 }
 
 .intro-hero {
@@ -99,7 +82,7 @@
 }
 
 .intro-button:focus-visible,
-.intro-framework-links a:focus-visible {
+.intro-footer a:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 4px;
 }
@@ -150,6 +133,11 @@
 }
 
 .intro-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   margin-top: 40px;
   color: var(--color-text-muted);
   font-size: var(--text-xs);
@@ -161,16 +149,17 @@
   text-underline-offset: 4px;
 }
 
-.intro-framework-links {
+.intro-footer-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px 24px;
-  margin-top: 20px;
+  gap: 12px 20px;
+  font-size: var(--text-sm);
 }
 
-.intro-framework-links a {
-  color: var(--color-accent);
-  text-underline-offset: 4px;
+@media (max-width: 900px) {
+  .intro-content {
+    padding-inline: 20px;
+  }
 }
 
 @media (max-width: 640px) {

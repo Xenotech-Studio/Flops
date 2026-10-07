@@ -1,12 +1,15 @@
 import { Link } from 'react-router-dom';
+import PublicHeader from '../components/PublicHeader.jsx';
+import { useAuthContext } from '../userSystem/app/index.js';
 import './Intro.css';
 
 export default function Intro() {
+  const { user } = useAuthContext();
+
   return (
     <div className="intro-page">
+      <PublicHeader />
       <div className="intro-content">
-        <header className="intro-brand">Flops <span>以你为中心的 AI 管家</span></header>
-
         <main>
           <section className="intro-hero" aria-labelledby="intro-title">
             <h1 id="intro-title">让最复杂的工作，也能在出租车、跑步机、沙滩长椅上完成。</h1>
@@ -15,9 +18,7 @@ export default function Intro() {
             <p className="intro-description"><strong>官方实例：</strong>最省事，登录就能用。<strong>自托管：</strong>整件事都跑在你自己的机器上。</p>
             <p className="intro-description"><strong>而你的设备是它的手，不是客人</strong>——每一台电脑、服务器都可以接进来干活。</p>
             <nav className="intro-actions" aria-label="开始使用 Flops">
-              <Link className="intro-button intro-button--primary" to="/login">登录 / 进入</Link>
-              <Link className="intro-button" to="/download">下载客户端</Link>
-              <Link className="intro-button" to="/docs">看文档</Link>
+              <Link className="intro-button intro-button--primary" to={user ? '/' : '/login'}>{user ? '进入应用' : '登录 / 进入'}</Link>
             </nav>
           </section>
 
@@ -39,15 +40,18 @@ export default function Intro() {
           <section className="intro-framework" aria-labelledby="intro-promise">
             <h2 id="intro-promise">它不把信息丢给你，它把决定交给你。</h2>
             <p>Flops 是 flops-agent 框架之上的一个具体实现（我们自己那一个）；同一个框架还能用来做企业级 agent 自动化、别的个人助理工具——那是它的用法，不是它的边界。</p>
-            <nav className="intro-framework-links" aria-label="了解 flops-agent 框架">
-              <a href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">框架官网</a>
-              <a href="https://github.com/Xenotech-Studio/flops-agent" target="_blank" rel="noreferrer">GitHub</a>
-              <a href="https://pypi.org/project/flops-agent/" target="_blank" rel="noreferrer">PyPI</a>
-            </nav>
           </section>
         </main>
 
-        <footer className="intro-footer">© {new Date().getFullYear()} Flops · <Link to="/docs">文档</Link></footer>
+        <footer className="intro-footer">
+          <span>© {new Date().getFullYear()} Flops</span>
+          <nav className="intro-footer-links" aria-label="更多资源">
+            <a href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">框架官网</a>
+            <a href="https://github.com/Xenotech-Studio/flops-agent" target="_blank" rel="noreferrer">GitHub</a>
+            <a href="https://pypi.org/project/flops-agent/" target="_blank" rel="noreferrer">PyPI</a>
+            <Link to="/docs">文档</Link>
+          </nav>
+        </footer>
       </div>
     </div>
   );
