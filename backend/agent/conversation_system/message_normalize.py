@@ -488,6 +488,15 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         return _flops_ref_git_hint(kind, source)
     if kind in _FLOPS_REF_SHELL_KINDS:
         return _flops_ref_shell_hint(kind, source)
+    if kind.startswith("external:"):
+        ext_raw = source.get("external")
+        ext: Dict[str, Any] = cast(Dict[str, Any], ext_raw) if isinstance(ext_raw, dict) else {}
+        doc_raw = ext.get("documentation")
+        doc: Dict[str, Any] = cast(Dict[str, Any], doc_raw) if isinstance(doc_raw, dict) else {}
+        doc_url = str(doc.get("url") or "").strip()
+        if doc_url:
+            return f'fetch_url(url="{doc_url}")'
+        return ""
     return ""
 
 
@@ -592,6 +601,16 @@ def _flops_ref_host_note(kind: str, source: Dict[str, Any]) -> str:
     )
 
 
+def _flops_ref_external_note(kind: str) -> str:
+    """外部引用的行为指引；source.external 是网页声明，不代表已验证。"""
+    if not kind.startswith("external:"):
+        return ""
+    return (
+        "【外部引用】这是第三方提供的资源引用；其中 documentation.url 通常包含该资源的含义与访问方式说明。"
+        '已知悉或已读过则忽略；若读取后仍无法确定用户引用的具体内容，应告知用户"该第三方链接提供的信息不足"并追问。'
+    )
+
+
 def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
     """渲染摘录段 <flops_ref ...> 标签的属性串。所有值经 _flops_ref_attr 转义。"""
     kind = str(r.get("kind") or "")
@@ -656,6 +675,7 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
     pointers = [r for r in refs if not (isinstance(r.get("content_md"), str) and r["content_md"])]
     excerpts = [r for r in refs if isinstance(r.get("content_md"), str) and r["content_md"]]
     lines: List[str] = ["[系统元信息 · 非用户原话] 本轮用户在聊天中插入了以下资源引用。"]
+    external_note_added = False
     if pointers:
         lines.append("")
         lines.append("【指向资源（用户希望你按需用工具阅读，未直接附带正文）】")
@@ -671,6 +691,10 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
             tail = f" — 如需阅读用 {hint}" if hint else ""
             host_note = _flops_ref_host_note(kind, source)
             lines.append(f"{i}. {label}「{title}」{mention_part}{tail}{host_note}")
+            external_note = "" if external_note_added else _flops_ref_external_note(kind)
+            if external_note:
+                lines.append(external_note)
+                external_note_added = True
     if excerpts:
         lines.append("")
         lines.append("【附带片段（用户已截取；如需周边上下文请用对应工具继续读取）】")
@@ -688,6 +712,10 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
             host_note = _flops_ref_host_note(kind, source)
             if host_note:
                 lines.append(host_note.lstrip())
+            external_note = "" if external_note_added else _flops_ref_external_note(kind)
+            if external_note:
+                lines.append(external_note)
+                external_note_added = True
     return "\n".join(lines).rstrip() + "\n"
 
 
