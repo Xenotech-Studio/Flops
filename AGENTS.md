@@ -10,6 +10,7 @@ This repo is a multi-part Flops workspace, glued together with git submodules â€
 
 ## Durable rules
 
+- **Do not create branches.** Unless the user explicitly requests a branch in the current task, commit directly on the main branch (`master`). If local and remote history diverge, rebase the local work onto the remote main branch and push normally; do not create feature, fix, or temporary branches. Delete branches once their work has been merged.
 - Use each subproject's existing package manager and scripts; do not introduce a different one.
 - Shared modules (`flowdoc-editor-core`, `flops-chat-ui`, `flowtask-core`, `cocoder-ui-core`) are submodule-pinned into both `FlopsWeb/src/` and `FlopsDesktop/src/` â€” keep both pointers on the same commit.
 - Do not read, move, or commit anything under `backend/secrets/` unless explicitly asked.
