@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import './AccountMenu.css';
 import { X, Folder, ListTree, Settings, ExternalLink } from 'lucide-react';
 import CoplannerProjectTreeSidebar from './CoplannerProjectTreeSidebar.jsx';
 import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
@@ -12,7 +13,7 @@ import { requestUserInfo } from '../userSystem';
 const FLOWTASK_WEB_ORIGIN = (import.meta.env.VITE_FLOWTASK_WEB_ORIGIN ?? 'https://task.xenotech.studio').trim().replace(/\/+$/, '');
 
 const PROJECT_TAB_CTX_MENU_EST_W = 200;
-const PROJECT_TAB_CTX_MENU_EST_H = 130;
+const PROJECT_TAB_CTX_MENU_EST_H = 150;
 
 const COPLANNER_TREE_PANEL_ID = 'coplanner-project-tree-panel';
 
@@ -371,28 +372,13 @@ export default function CoplannerPane({
                 onClick={() => {
                   const pid = tabCtxMenu.pid;
                   setTabCtxMenu(null);
-                  const proj = (Array.isArray(projects) ? projects : []).find(
-                    (p) => String(p?.id) === String(pid),
-                  );
-                  if (proj) setEditingProject(proj);
-                }}
-              >
-                <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
-                <span>项目设置</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="webpage-header-subtab-dropdown__item"
-                onClick={() => {
-                  const pid = tabCtxMenu.pid;
-                  setTabCtxMenu(null);
                   if (pid) handleCloseTab(pid);
                 }}
               >
                 <X className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>关闭</span>
               </button>
+              <div className="account-menu-dropdown-divider" role="separator" />
               <button
                 type="button"
                 role="menuitem"
@@ -408,6 +394,23 @@ export default function CoplannerPane({
               >
                 <ExternalLink className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>在 FlowTask 独立站打开</span>
+              </button>
+              <div className="account-menu-dropdown-divider" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                onClick={() => {
+                  const pid = tabCtxMenu.pid;
+                  setTabCtxMenu(null);
+                  const proj = (Array.isArray(projects) ? projects : []).find(
+                    (p) => String(p?.id) === String(pid),
+                  );
+                  if (proj) setEditingProject(proj);
+                }}
+              >
+                <Settings className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>项目设置</span>
               </button>
             </div>,
             document.body,
