@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Folder, ListTree, Settings } from 'lucide-react';
+import { X, Folder, ListTree, Settings, ExternalLink } from 'lucide-react';
 import CoplannerProjectTreeSidebar from './CoplannerProjectTreeSidebar.jsx';
 import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
 import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
@@ -9,8 +9,10 @@ import { EditProjectModal } from '../flowtask-core';
 import { requestUserInfo } from '../userSystem';
 
 /** 右键菜单估算尺寸（clamp 用）：与 CowriterDocTabSegment 的右键菜单同一套定位规则。 */
+const FLOWTASK_WEB_ORIGIN = (import.meta.env.VITE_FLOWTASK_WEB_ORIGIN ?? 'https://task.xenotech.studio').trim().replace(/\/+$/, '');
+
 const PROJECT_TAB_CTX_MENU_EST_W = 200;
-const PROJECT_TAB_CTX_MENU_EST_H = 90;
+const PROJECT_TAB_CTX_MENU_EST_H = 130;
 
 const COPLANNER_TREE_PANEL_ID = 'coplanner-project-tree-panel';
 
@@ -390,6 +392,23 @@ export default function CoplannerPane({
               >
                 <X className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
                 <span>关闭</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="webpage-header-subtab-dropdown__item"
+                disabled={!FLOWTASK_WEB_ORIGIN}
+                onClick={() => {
+                  const pid = tabCtxMenu.pid;
+                  setTabCtxMenu(null);
+                  if (!pid || !FLOWTASK_WEB_ORIGIN) return;
+                  const url = new URL(FLOWTASK_WEB_ORIGIN);
+                  url.searchParams.set('project', pid);
+                  window.open(url.toString(), '_blank', 'noopener,noreferrer');
+                }}
+              >
+                <ExternalLink className="cowriter-doc-tab-context-menu__item-icon" size={14} strokeWidth={2} aria-hidden />
+                <span>在 FlowTask 独立站打开</span>
               </button>
             </div>,
             document.body,
