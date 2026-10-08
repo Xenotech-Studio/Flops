@@ -1,11 +1,14 @@
 import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { publicDocument } from './docs-metadata.mjs';
 
 // 相对脚本定位；除 userdoc 外，仅聚合清单中明确允许公开的来源。
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const sourceDir = join(repoRoot, 'docs/userdoc');
 const outputDir = fileURLToPath(new URL('../src/content/docs/', import.meta.url));
+const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
+const publicSourceDir = join(publicDir, 'docs-source');
 
 function parseScalar(value) {
   const doubleQuoted = value.match(/^("(?:[^"\\]|\\.)*")(?:\s+#.*)?$/);
@@ -41,6 +44,7 @@ function parseDocument(filename, source) {
   }
   return {
     slug: filename.slice(0, -3), section: 'use', title, group, order: Number(rawOrder),
+    source: `docs/userdoc/${filename}`,
     // frontmatter 只用于导航，正文保持原样，不进入渲染。
     markdown: source.slice(match[0].length),
   };
@@ -61,7 +65,7 @@ async function readListedDocument(entry) {
     throw new Error(`无法读取清单来源 ${entry.source}：${error.message}；请确认文件存在、相关子模块已检出`);
   }
   const { slug, section, title, group, order } = entry;
-  return { slug, section, title, group, order, markdown };
+  return { slug, section, title, group, order, source: relative(repoRoot, path).split(sep).join('/'), markdown };
 }
 
 function validatePages(docs) {
@@ -95,23 +99,28 @@ async function syncDocs() {
   validatePages(docs);
   docs.sort((a, b) => a.order - b.order || a.slug.localeCompare(b.slug, 'en'));
   const groups = new Map();
-  for (const { markdown: _markdown, ...page } of docs) {
+  for (const { markdown: _markdown, source: _source, ...page } of docs) {
     // 分组按最小 order 首次出现的顺序排列，组名来自文档或清单元数据。
     const key = JSON.stringify([page.section, page.group]);
     if (!groups.has(key)) groups.set(key, { title: page.group, section: page.section, pages: [] });
     groups.get(key).pages.push(page);
   }
 
-  await mkdir(outputDir, { recursive: true });
-  const generated = await readdir(outputDir);
+  // 公开出口与页面正文使用同一集合；解析失败时也不触碰上次成功的生成物。
+  const publicDocs = docs.map(publicDocument);
   const currentFiles = new Set(docs.map((doc) => `${doc.slug}.md`));
-  for (const filename of generated) {
-    if (filename.endsWith('.md') && !currentFiles.has(filename)) await unlink(join(outputDir, filename));
+  for (const dir of [outputDir, publicSourceDir]) {
+    await mkdir(dir, { recursive: true });
+    for (const filename of await readdir(dir)) {
+      if (filename.endsWith('.md') && !currentFiles.has(filename)) await unlink(join(dir, filename));
+    }
   }
   for (const doc of docs) await writeFile(join(outputDir, `${doc.slug}.md`), doc.markdown);
   await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups: [...groups.values()] }, null, 2)}\n`);
+  for (const doc of publicDocs) await writeFile(join(publicSourceDir, `${doc.entry.slug}.md`), doc.markdown);
+  await writeFile(join(publicDir, 'docs-index.json'), `${JSON.stringify(publicDocs.map((doc) => doc.entry), null, 2)}\n`);
   const useCount = docs.filter((doc) => doc.section === 'use').length;
-  console.log(`已同步 使用 ${useCount} 篇 / 构建 ${docs.length - useCount} 篇（${groups.size} 个分组）。`);
+  console.log(`已同步 使用 ${useCount} 篇 / 构建 ${docs.length - useCount} 篇（${groups.size} 个分组），已生成 ${publicDocs.length} 篇公开 Markdown 与 docs-index.json。`);
 }
 
 syncDocs().catch((error) => {
