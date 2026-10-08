@@ -12,6 +12,10 @@ dist
 dist-ssr
 *.local
 
+# 构建时从 ../docs/userdoc 生成，正文只维护真源。
+/src/content/docs/*.md
+/src/content/docs/_meta.json
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
