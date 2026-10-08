@@ -1,7 +1,7 @@
 ---
 title: FAQ
 group: 参考
-order: 7
+order: 8
 ---
 # FAQ
 
