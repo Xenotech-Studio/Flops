@@ -402,8 +402,7 @@ export default function CoplannerPane({
                   const pid = tabCtxMenu.pid;
                   setTabCtxMenu(null);
                   if (!pid || !FLOWTASK_WEB_ORIGIN) return;
-                  const url = new URL(FLOWTASK_WEB_ORIGIN);
-                  url.searchParams.set('project', pid);
+                  const url = new URL(`/p/${encodeURIComponent(pid)}`, FLOWTASK_WEB_ORIGIN);
                   window.open(url.toString(), '_blank', 'noopener,noreferrer');
                 }}
               >
