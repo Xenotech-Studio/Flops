@@ -73,4 +73,4 @@ Flops **不会**自动把任何目录变成工作区根——这一步永远由�
 
 ---
 
-**给网页开发者**：完整规范（可用性检测、签名、原因码、示例）见 `FlopsDesktop/docs/cobrowser-web-api.md`；机制与架构设计见 `docs/devdoc/cobrowser-showdocument-mechanics.md` 与 `FlopsDesktop/docs/cobrowser-architecture.md`。
+想让你的网页接入 Flops？参阅 [Cobrowser Web API：在 Cocoder 中打开文件或文件夹](/docs/build/cobrowser-web-api)。

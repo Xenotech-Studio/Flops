@@ -8,7 +8,7 @@ import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import './Docs.css';
 
-function DocsSidebar({ activeSlug }) {
+function DocsSidebar({ activeSlug, groups }) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -17,14 +17,14 @@ function DocsSidebar({ activeSlug }) {
         文档目录 <span aria-hidden="true">{open ? '−' : '+'}</span>
       </button>
       <nav id="docs-navigation" className={`docs-navigation${open ? ' is-open' : ''}`} aria-label="文档目录">
-        {DOC_GROUPS.map((group) => (
+        {groups.map((group) => (
           <div className="docs-nav-group" key={group.title}>
             <p className="docs-nav-group-title">{group.title}</p>
             <ul>
               {group.pages.map((page) => (
                 <li key={page.slug}>
                   <Link
-                    to={`/docs/${page.slug}`}
+                    to={page.href}
                     className={`docs-nav-link${page.slug === activeSlug ? ' is-active' : ''}`}
                     aria-current={page.slug === activeSlug ? 'page' : undefined}
                     onClick={() => setOpen(false)}
@@ -73,21 +73,27 @@ const markdownComponents = {
   pre: ({ children }) => <pre tabIndex={0} aria-label="代码块，可横向滚动">{children}</pre>,
 };
 
-export default function Docs() {
-  const { slug = 'quick-start' } = useParams();
+export default function Docs({ section = 'use' }) {
+  const { slug = section === 'use' ? 'quick-start' : undefined } = useParams();
   const { pathname, hash } = useLocation();
   const pageRef = useRef(null);
-  const index = DOC_PAGES.findIndex((page) => page.slug === slug);
-  const doc = DOC_PAGES[index];
-  const previous = DOC_PAGES[index - 1];
-  const next = DOC_PAGES[index + 1];
+  const groups = DOC_GROUPS.filter((group) => group.section === section);
+  const pages = DOC_PAGES.filter((page) => page.section === section);
+  const index = pages.findIndex((page) => page.slug === slug);
+  const doc = pages[index];
+  const previous = pages[index - 1];
+  const next = pages[index + 1];
+  const isBuildHome = section === 'build' && !slug;
+  const homeHref = section === 'build' ? '/docs/build' : '/docs';
+  const homeLabel = section === 'build' ? '返回构建与接入首页' : '返回文档首页';
+  const pageTitle = doc?.title || (isBuildHome ? '构建与接入' : '文档不存在');
   const markdown = useMemo(() => doc ? normalizeDocsContainers(doc.markdown) : '', [doc]);
 
   useEffect(() => {
     const originalTitle = document.title;
-    document.title = `${doc?.title || '文档不存在'} · Flops 文档`;
+    document.title = `${pageTitle} · Flops 文档`;
     return () => { document.title = originalTitle; };
-  }, [doc]);
+  }, [pageTitle]);
 
   useEffect(() => {
     if (hash) {
@@ -106,13 +112,26 @@ export default function Docs() {
     <div className="docs-page" ref={pageRef}>
       <PublicHeader />
       <div className="docs-layout">
-        <DocsSidebar key={pathname} activeSlug={slug} />
+        <DocsSidebar key={pathname} activeSlug={slug} groups={groups} />
         <main className="docs-main">
+          <nav className="docs-breadcrumb" aria-label="文档区域">
+            <Link to="/docs" aria-current={section === 'use' ? 'page' : undefined}>{section === 'use' ? <strong>使用 Flops</strong> : '使用 Flops'}</Link>
+            <span aria-hidden="true"> · </span>
+            <Link to="/docs/build" aria-current={section === 'build' ? 'page' : undefined}>{section === 'build' ? <strong>构建与接入</strong> : '构建与接入'}</Link>
+          </nav>
           <nav className="docs-breadcrumb" aria-label="文档位置">
-            <Link to="/docs">返回文档首页</Link>
+            <Link to={homeHref}>{homeLabel}</Link>
             {doc ? <span> / {doc.group}</span> : null}
           </nav>
-          {doc ? (
+          {isBuildHome ? (
+            <article className="docs-markdown">
+              <h1>构建与接入</h1>
+              <p>面向网页作者与集成开发者，了解如何让网页和工具接入 Flops。</p>
+              <ul>
+                {pages.map((page) => <li key={page.slug}><Link to={page.href}>{page.title}</Link></li>)}
+              </ul>
+            </article>
+          ) : doc ? (
             <>
               <article className="docs-markdown">
                 <ReactMarkdown
@@ -125,17 +144,17 @@ export default function Docs() {
               </article>
               <nav className="docs-pagination" aria-label="文档翻页">
                 {previous ? (
-                  <Link to={`/docs/${previous.slug}`} rel="prev"><span>上一篇</span>{previous.title}</Link>
+                  <Link to={previous.href} rel="prev"><span>上一篇</span>{previous.title}</Link>
                 ) : <span />}
                 {next ? (
-                  <Link to={`/docs/${next.slug}`} rel="next"><span>下一篇</span>{next.title}</Link>
+                  <Link to={next.href} rel="next"><span>下一篇</span>{next.title}</Link>
                 ) : null}
               </nav>
             </>
           ) : (
             <article className="docs-markdown">
               <h1>文档不存在</h1>
-              <p>请从左侧目录选择一篇文档，或<Link to="/docs">返回文档首页</Link>。</p>
+              <p>请从左侧目录选择一篇文档，或<Link to={homeHref}>{homeLabel}</Link>。</p>
             </article>
           )}
         </main>

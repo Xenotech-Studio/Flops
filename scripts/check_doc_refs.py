@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -28,6 +29,27 @@ SCAN_DIRS = [ROOT / "docs", ROOT / "backend" / "flops_agent" / "docs"]
 USERDOC_DIR = ROOT / "docs" / "userdoc"
 LINK_RE = re.compile(r"\[(`[^`]+`|[^\]]+)\]\(([^)\s]+)\)")
 PATHLIKE_RE = re.compile(r"[\w./-]+")
+BUILD_ROUTE_RE = re.compile(r"/docs/build/([a-z0-9]+(?:-[a-z0-9]+)*)/?")
+BUILD_ZONE_HOME = ("/docs/build", "/docs/build/")
+DOCS_MANIFEST = ROOT / "FlopsWeb" / "scripts" / "docs-sources.json"
+
+
+def _build_zone_sources() -> dict[str, Path]:
+    """发布清单里属于 build 区的 slug → 正文真源（跨仓来源靠清单解析）。"""
+    if not DOCS_MANIFEST.exists():
+        return {}
+    try:
+        entries = json.loads(DOCS_MANIFEST.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, Path] = {}
+    for e in entries if isinstance(entries, list) else []:
+        if not isinstance(e, dict) or e.get("section") != "build":
+            continue
+        slug, src = e.get("slug"), e.get("source")
+        if slug and src:
+            out[slug] = (ROOT / src).resolve()
+    return out
 
 
 def _submodule_paths() -> list[Path]:
@@ -52,6 +74,7 @@ def main() -> int:
     ap.add_argument("--fix", action="store_true", help="按片段重算 #L 行号并回写 md")
     args = ap.parse_args()
     subs = _submodule_paths()
+    build_sources = _build_zone_sources()
     failures: list[str] = []
     checked = fixed = 0
     for d in SCAN_DIRS:
@@ -66,11 +89,19 @@ def main() -> int:
                         return m.group(0)
                     rel, _, frag = target.partition("#")
                     route = re.fullmatch(r"/docs/([a-z0-9]+(?:-[a-z0-9]+)*)/?", rel)
-                    if md.is_relative_to(USERDOC_DIR) and route:
+                    build_route = BUILD_ROUTE_RE.fullmatch(rel)
+                    where = f"{md.relative_to(ROOT)}:{i + 1}"
+                    if md.is_relative_to(USERDOC_DIR) and rel in BUILD_ZONE_HOME:
+                        return m.group(0)  # 构建区首页由前端渲染，没有对应 md
+                    if md.is_relative_to(USERDOC_DIR) and build_route:
+                        path = build_sources.get(build_route.group(1))
+                        if path is None:
+                            failures.append(f"{where} → 构建区没有这个 slug: {rel}")
+                            return m.group(0)
+                    elif md.is_relative_to(USERDOC_DIR) and route:
                         path = USERDOC_DIR / f"{route.group(1)}.md"
                     else:
                         path = (md.parent / rel).resolve()
-                    where = f"{md.relative_to(ROOT)}:{i + 1}"
                     if _in_unchecked_submodule(path, subs):
                         return m.group(0)
                     if not path.exists():
