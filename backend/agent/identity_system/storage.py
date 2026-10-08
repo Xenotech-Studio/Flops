@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
 
-# 各逻辑文件字符上限（与 docs/MEMORY_SYSTEM_TECH.md 一致）
+# 各逻辑文件字符上限（与 docs/devdoc/MEMORY_SYSTEM_TECH.md 一致）
 AGENTF_SOUL_MAX_CHARS = 32000
 AGENTF_MEMORY_MAX_CHARS = 32000
 AGENTF_MEMORY_RECENT_MAX_CHARS = 12000

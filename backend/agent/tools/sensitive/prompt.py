@@ -18,7 +18,7 @@ def build_inspector_system_prompt() -> str:
     """审核员的 system prompt。
 
     设计参考 claude-code Auto mode 的安全审核员提示，按 Flops 业务本地化
-    （详见 docs/claude-code-auto-mode.md）。
+    （详见 docs/devdoc/claude-code-auto-mode.md）。
     """
     return (
     "你是 Flops 高危操作监督员。被监督的是 chat agent，能在用户授权的本地执行端跑 shell、删本地文件、调用各类工具；任务通常持续较长时间，**用户可能没盯着实时输出**。\n"

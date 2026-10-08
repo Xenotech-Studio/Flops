@@ -4,7 +4,7 @@
 UI 显示「服务器热更新中」短 banner 后无缝恢复。
 
 服务端续跑的编排在框架：`Runtime.shutdown()`（SIGTERM 时打断不终结）与 `Runtime.recover()`（启动时枚举被打断的
-run、断路器、后台调度），产品层钩子的写法见 [flops_agent/docs/06-recovery.md](../backend/flops_agent/docs/06-recovery.md)；
+run、断路器、后台调度），产品层钩子的写法见 [flops_agent/docs/06-recovery.md](../../backend/flops_agent/docs/06-recovery.md)；
 run 在 Flops 里怎么起、怎么订阅见 [CHAT-REQUEST-WALKTHROUGH.md](./CHAT-REQUEST-WALKTHROUGH.md) 第二到第四站。本文只讲
 别处没有的三件事：**SSE 协议上的两帧**、**FlopsWeb 的重连**、**执行端长工具不被切**。
 
@@ -48,7 +48,7 @@ run 在 Flops 里怎么起、怎么订阅见 [CHAT-REQUEST-WALKTHROUGH.md](./CHA
 
 ---
 
-## FlopsWeb 重连（[Chat.jsx](../FlopsWeb/src/pages/Chat.jsx)）
+## FlopsWeb 重连（[Chat.jsx](../../FlopsWeb/src/pages/Chat.jsx)）
 
 - 三处 `consumeReader`（发送 / 重答 / 恢复）共享同一模式：`reader.read()` 的 `AbortError` 重抛（切对话 / 取消要正确
   处理），其它错误静默返回让外层 while 走重连；识别 `v2_reload_pending`（`setReloadPending(true)` + 返回）与
@@ -57,14 +57,14 @@ run 在 Flops 里怎么起、怎么订阅见 [CHAT-REQUEST-WALKTHROUGH.md](./CHA
 - 重连期间 fetch 直接 reject（server 还没起来）当作「再试一次」：`CHAT_V2_RECONNECT_MAX = 20`、
   `CHAT_V2_RECONNECT_DELAY_MS = 500`，约 10 秒兜底窗口（reload 实测 5~8 秒）。任一 fetch 200 后
   `setReloadPending(false)`，banner 消失。
-- banner：`.chat-reload-pending-banner`（[Chat.css](../FlopsWeb/src/pages/Chat.css)），三跳动小点 + 「服务器热更新中，
+- banner：`.chat-reload-pending-banner`（[Chat.css](../../FlopsWeb/src/pages/Chat.css)），三跳动小点 + 「服务器热更新中，
   稍后将继续…」。
 
 **用户主动取消 vs reload 打断**：取消会写 cancel 标记、messages 里留「[用户手动打断回复]」；reload 什么都不写，
 run 只打 `interrupted` 标等 recovery，续跑后就像没发生过。
 
 加密对话的 K_conv 只在请求 contextvar 里，SIGTERM 后由 `_inflight_run_keys` 在关停钩子 flush 进内核 keystash
-（[agent/crypto_system/keystash.py](../backend/agent/crypto_system/keystash.py)），新进程 recovery 取回；设计与威胁模型见
+（[agent/crypto_system/keystash.py](../../backend/agent/crypto_system/keystash.py)），新进程 recovery 取回；设计与威胁模型见
 [ENCRYPTION.md §7.1](./ENCRYPTION.md)。
 
 ---
@@ -80,17 +80,17 @@ Executor → Server   result {task_id, result} / failed {task_id, error}
 Server → Executor   tool_result_ack {task_id}
 ```
 
-消息词汇在 [flops_agent/executor/protocol.py](../backend/flops_agent/src/flops_agent/executor/protocol.py)；收包逻辑在
-[flops_agent/executor/link.py](../backend/flops_agent/src/flops_agent/executor/link.py) `ExecutorLink.receive`：终态按 `task_id`
+消息词汇在 [flops_agent/executor/protocol.py](../../backend/flops_agent/src/flops_agent/executor/protocol.py)；收包逻辑在
+[flops_agent/executor/link.py](../../backend/flops_agent/src/flops_agent/executor/link.py) `ExecutorLink.receive`：终态按 `task_id`
 去重，首次则推给等待中的派发协程，没人等（worker 已退 / 续起的 run 还没重新登记）就暂存；不论重复与否都返回
 ACK，`ws_executor` 原样发回让执行端删 outbox 条目。去重表与暂存区要跨进程存活，是 `DispatchLedger` 协议，
-Flops 的 Redis 实现在 [executor_link.py](../backend/agent/tools/executor_link.py)
+Flops 的 Redis 实现在 [executor_link.py](../../backend/agent/tools/executor_link.py)
 （`executor_result_dedup:{task_id}` / `executor_result_park:{task_id}`，各 TTL 1h）。
 
-### B. Executor outbox（[result_outbox.py](../FlopsDesktop/python_core/executor/result_outbox.py)）
+### B. Executor outbox（[result_outbox.py](../../FlopsDesktop/python_core/executor/result_outbox.py)）
 
 SQLite `~/.flops-desktop/executor_outbox.db`，单表 `outbox(task_id PK, payload_json, status, attempts, ...)`。
-接入点在 [remote.py](../FlopsDesktop/python_core/executor/remote.py)：工具跑完先 `outbox.put` 再 `ws.send`，发不出去
+接入点在 [remote.py](../../FlopsDesktop/python_core/executor/remote.py)：工具跑完先 `outbox.put` 再 `ws.send`，发不出去
 留着；收到 `tool_result_ack` 即 `outbox.ack`；每次重连 `auth_ok` 后先按 `created_at` 回放全部 pending，再接新
 `run_tool`；`prune_old(24h)` 清死信。结果因此永远不丢。
 

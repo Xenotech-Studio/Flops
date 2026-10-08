@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Dream 快照回滚 CLI（见 docs/MEMORY_DREAM.md §6.1）。
+"""Dream 快照回滚 CLI（见 docs/devdoc/MEMORY_DREAM.md §6.1）。
 
 dream 每次有改动前会惰性拍一份 agent record 记忆密文快照到
 `agent:{uid}:{aid}:dreamsnap:{ts}`，全部保留、不轮替。本工具用于：

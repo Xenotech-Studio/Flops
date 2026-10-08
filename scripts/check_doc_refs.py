@@ -10,6 +10,7 @@
 其它规则：
 - 链接文字本身像路径（`docs/x.md`、`x.py`、`dir/`）的是普通文件链接，只查文件存在；
 - http(s) / mailto / 页内锚点跳过；
+- docs/userdoc/ 中的 /docs/<slug> 站内链接按同目录 <slug>.md 校验；
 - 指向未检出的 git 子模块内的路径跳过（本机没法验）。
 
 扫描范围：docs/**/*.md、backend/flops_agent/docs/**/*.md。pre-commit 与 CI 共用本脚本。
@@ -24,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_DIRS = [ROOT / "docs", ROOT / "backend" / "flops_agent" / "docs"]
+USERDOC_DIR = ROOT / "docs" / "userdoc"
 LINK_RE = re.compile(r"\[(`[^`]+`|[^\]]+)\]\(([^)\s]+)\)")
 PATHLIKE_RE = re.compile(r"[\w./-]+")
 
@@ -63,7 +65,11 @@ def main() -> int:
                     if target.startswith(("http://", "https://", "#", "mailto:")):
                         return m.group(0)
                     rel, _, frag = target.partition("#")
-                    path = (md.parent / rel).resolve()
+                    route = re.fullmatch(r"/docs/([a-z0-9]+(?:-[a-z0-9]+)*)/?", rel)
+                    if md.is_relative_to(USERDOC_DIR) and route:
+                        path = USERDOC_DIR / f"{route.group(1)}.md"
+                    else:
+                        path = (md.parent / rel).resolve()
                     where = f"{md.relative_to(ROOT)}:{i + 1}"
                     if _in_unchecked_submodule(path, subs):
                         return m.group(0)

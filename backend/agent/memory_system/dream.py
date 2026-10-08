@@ -12,7 +12,7 @@
 contextvar），否则直接拒——与 steward._refuse_if_encrypted_no_kagent 同一道纵深防御。
 
 备份：每次「即将做第一处实际修改」时惰性拍一份 agent record 密文快照到
-`agent:{uid}:{aid}:dreamsnap:{ts}`，**全部保留、不轮替**（见 docs/MEMORY_DREAM.md §6.1）。
+`agent:{uid}:{aid}:dreamsnap:{ts}`，**全部保留、不轮替**（见 docs/devdoc/MEMORY_DREAM.md §6.1）。
 拷密文不需 K_agent。
 
 关闭：环境变量 FLOPS_MEMORY_DREAM=0（或 false/off/no）。

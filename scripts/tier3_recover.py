@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tier 3 用户密码恢复 helper —— **只在离线设备跑**。
 
-参见 docs/tier3-recovery-sop.md。
+参见 docs/devdoc/tier3-recovery-sop.md。
 
 子命令：
   unwrap   用 steven.key 解 k_user_envelope，输出 K_user base64

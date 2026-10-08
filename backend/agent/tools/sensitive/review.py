@@ -229,7 +229,7 @@ def _collect_recent_dialog_context_for_safety(
     工具调用摘要才是审核员的可信信号。tool 结果默认跳过（结果可能巨量、来自不可信源），
     但服务器自己注入的 review_status / withdraw_and_rethink / agent_hint 等字段会被抽出来——这些是
     用户对前一次审核的反应记录，让审核员能识别"用户已拒绝过相似动作"等连贯性场景。
-    借鉴 claude-code yoloClassifier 的 transcript 设计（见 docs/claude-code-auto-mode.md）。
+    借鉴 claude-code yoloClassifier 的 transcript 设计（见 docs/devdoc/claude-code-auto-mode.md）。
     """
     out: List[Dict[str, Any]] = []
     for msg in messages:
@@ -445,7 +445,7 @@ def review_sensitive_local_command(
         return _fallback_sensitive_review(command, matched_rules, "安全检察员模型不可用；")
 
     recent_context = _collect_recent_dialog_context_for_safety(conversation_messages, max_items=12, max_user_chars=280)
-    # 设计参考 claude-code Auto mode 的安全审核员系统提示，按 Flops 业务本地化（详见 docs/claude-code-auto-mode.md）
+    # 设计参考 claude-code Auto mode 的安全审核员系统提示，按 Flops 业务本地化（详见 docs/devdoc/claude-code-auto-mode.md）
     inspector_system_prompt = build_inspector_system_prompt()
     # 【测试后门】steven 用 [!!!] 记号显式要求强制触发审核时，给检察员加一条最高优先级硬指令。
     # 仅 steven + 最近 user 消息含 [!!!] 生效；验证完连同上游 requires_double_check 强制一并移除。
@@ -591,7 +591,7 @@ def review_sensitive_local_command(
         if _verdict is _Verdict.DANGEROUS:
             return _fallback_sensitive_review(command, matched_rules, "检察员返回非法决策；")
         decision = _verdict.value
-        # 不再硬钳模型的 allow——按客观安全评估（详见 system prompt 与 docs/claude-code-auto-mode.md）。
+        # 不再硬钳模型的 allow——按客观安全评估（详见 system prompt 与 docs/devdoc/claude-code-auto-mode.md）。
         # matched_rules / local_suggested_decision / executor_detail 都已透传给模型作为信号，
         # 由它综合判断；此处只做"强信号丢失"的防御兜底：
         # 当上游已判需复核且 matched_rules 为空（疑似传输丢失）时，allow 钳制为 need_confirm_after_warning，

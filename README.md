@@ -76,7 +76,7 @@ cd FlopsWeb && npm install && npm run dev
 
 ## How the system works
 
-> **想知道一次对话请求在服务端到底经过了什么**：读 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md)。
+> **想知道一次对话请求在服务端到底经过了什么**：读 [docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md](docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md)。
 > 它按十站把一条 `chat_v2` 请求从 HTTP 入口跟到把结果读回来，每一步都链到对应代码行；引用受 CI 校验，代码改了行号会跟着走，
 > 不会读到过期的说明。下面这一节只是概览。
 
@@ -105,7 +105,7 @@ cd FlopsWeb && npm install && npm run dev
 3. 即：多轮「模型 → 可能调工具 → 把结果喂回模型」直到得到最终回复。
 
 循环本体在框架 `backend/flops_agent`（`Runner.drive` / `loop` / `run_step`），Flops 只覆写钩子；每一步在生产代码里
-落在哪见 [docs/CHAT-REQUEST-WALKTHROUGH.md](docs/CHAT-REQUEST-WALKTHROUGH.md) 第四站起，框架设计见
+落在哪见 [docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md](docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md) 第四站起，框架设计见
 [backend/flops_agent/docs/README.md](backend/flops_agent/docs/README.md)。
 
 ### 工具系统
@@ -125,13 +125,13 @@ cd FlopsWeb && npm install && npm run dev
 
 ### 前端与 SSE 事件
 
-前端通过 SSE 收到多种事件（如 `thinking`、`tool_start`、`tool_result`、`step_complete` 及文本块、结束/错误/取消等），用于展示「思考中」「正在查某某工具」及逐字回复。**各端开发请统一参考 [docs/STREAMING-FORMAT.md](docs/STREAMING-FORMAT.md)**，其中约定每条 `data` 的 JSON 字段与事件顺序，便于多端表现一致。
+前端通过 SSE 收到多种事件（如 `thinking`、`tool_start`、`tool_result`、`step_complete` 及文本块、结束/错误/取消等），用于展示「思考中」「正在查某某工具」及逐字回复。**各端开发请统一参考 [docs/devdoc/STREAMING-FORMAT.md](docs/devdoc/STREAMING-FORMAT.md)**，其中约定每条 `data` 的 JSON 字段与事件顺序，便于多端表现一致。
 
 ### 后端目录分层
 
 `backend/` 按依赖方向分五层（框架 → infra → subsystems → agent → server.py），import 只准往下指，
 每个包同一副骨架（`__init__` 公开面、`api.py`、`data.py`、`README.md`）。规则与目录地图见
-[docs/BACKEND-LAYOUT.md](docs/BACKEND-LAYOUT.md)，`scripts/check_layers.py` 在 pre-commit 与 CI 里守它。
+[docs/devdoc/BACKEND-LAYOUT.md](docs/devdoc/BACKEND-LAYOUT.md)，`scripts/check_layers.py` 在 pre-commit 与 CI 里守它。
 
 ### 文档里的代码引用
 

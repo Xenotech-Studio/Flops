@@ -549,7 +549,7 @@ hydrate、分页、待发/穿插、重发及分支回放使用同一明文形状
 - Mobile：沿用 AsyncStorage 中的 K_user 和现有 K_conv 缓存/blob/父密钥链。
   `decryptMessageLocal` 优先使用 RN 原生 AES-GCM，JS 实现兜底；API、历史转换和队列
   保留 refs 或原密文/错误状态。历史及穿插 pill、编辑/复制/重生成保护、显式空数组提交
-  已补齐。实现和验证范围见 [Mobile 读取说明](../FlopsMobile/docs/flops-refs-encrypted-read.md)。
+  已补齐。实现和验证范围见 [Mobile 读取说明](../../FlopsMobile/docs/flops-refs-encrypted-read.md)。
 - 两端共享 UI 仍按 `mention_text` 重建历史 pill 与编辑器节点。成功的客户端读取视图移除
   Ref 密文，编辑提交顶层 `flops_refs`；服务端显式替换/清空后再保存，不把旧密文盖回新值。
   复制按钮仍是文本复制（含原 mention 文本），不新增复制整个 Ref 快照的剪贴板协议。

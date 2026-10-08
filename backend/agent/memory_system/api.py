@@ -1,4 +1,4 @@
-"""Dream（记忆整理）路由。见 docs/MEMORY_DREAM.md。
+"""Dream（记忆整理）路由。见 docs/devdoc/MEMORY_DREAM.md。
 
 - POST /api/agent/{agent_id}/dream   手动触发（仅后端，开发/测试用）
 - POST /internal/dream/tick          定时心跳入口（cron 打，绑 127.0.0.1 + 内部 token）

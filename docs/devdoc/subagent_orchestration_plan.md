@@ -190,7 +190,7 @@ S1+S2 地基先行;A 线(S3A→S3B)与 B 线(S4B→S5B→S6)可并行;S7 依赖 
 
 对象:加密 flops 子对话全链路(spawn 服务端 + child_K_conv 存父 meta 加密字段 + 三端客户端解密 + keystash 唤醒 + 删父自愈)。
 
-### 1. 威胁模型对齐(docs/ENCRYPTION.md 分级)
+### 1. 威胁模型对齐(docs/devdoc/ENCRYPTION.md 分级)
 - T1 拖库 Redis：child 消息/标题=密文(child_K_conv),child_K_conv 只在**父 meta 加密字段**(父 K_conv 加密),父 K_conv 又是 `AES-GCM(·,K_user)`——**纯拖库解不开**(缺 K_user)。✅ 与普通加密对话同级。
 - T2 攻破运行进程：spawn 时刻 + child run 期间进程内存短暂持 child_K_conv(与任何加密对话跑时同档);keystash 里父 K_conv 驻留至 child 完成(≤1h)。属既有威胁模型 #6，未扩大边界。
 - T3/T4(steven.key / transport.priv)：child_K_conv **从不**用 transport.pub 落库(只有 wire 传输态用一次即弃),故 transport.priv 泄露只危及「截获的 wire 历史里的 child_K_conv」,与普通对话同。steven.key 全恢复不受影响。

@@ -84,10 +84,10 @@ boss recovery 路径（Tier 3 离线）: ←┘
 
 ### 代码入口
 
-- AES-GCM 助手：[backend/flops_agent/src/flops_agent/crypto/aes.py](../backend/flops_agent/src/flops_agent/crypto/aes.py)
-- transport keypair：[backend/flops_agent/src/flops_agent/crypto/transport.py](../backend/flops_agent/src/flops_agent/crypto/transport.py)
-- boss envelope：[backend/subsystems/user_system/envelope.py](../backend/subsystems/user_system/envelope.py)
-- SRP + argon2 派生：[backend/subsystems/user_system/srp_helper.py](../backend/subsystems/user_system/srp_helper.py)
+- AES-GCM 助手：[backend/flops_agent/src/flops_agent/crypto/aes.py](../../backend/flops_agent/src/flops_agent/crypto/aes.py)
+- transport keypair：[backend/flops_agent/src/flops_agent/crypto/transport.py](../../backend/flops_agent/src/flops_agent/crypto/transport.py)
+- boss envelope：[backend/subsystems/user_system/envelope.py](../../backend/subsystems/user_system/envelope.py)
+- SRP + argon2 派生：[backend/subsystems/user_system/srp_helper.py](../../backend/subsystems/user_system/srp_helper.py)
 
 ---
 
@@ -147,7 +147,7 @@ client:
   client: 直接拿 access_token 调 API；不重做 SRP；不重派生 KDK
 ```
 
-代码：[backend/subsystems/user_system/srp_apis.py](../backend/subsystems/user_system/srp_apis.py)。
+代码：[backend/subsystems/user_system/srp_apis.py](../../backend/subsystems/user_system/srp_apis.py)。
 
 ### 4.3 用户发消息 / agent 跑
 
@@ -180,10 +180,10 @@ client 取响应（streaming 或后续 GET）:
 ```
 
 代码索引：
-- 消息字段加解密：[backend/agent/conversation_system/message_crypto.py](../backend/agent/conversation_system/message_crypto.py)
-- SSE chunk wrapper：[backend/agent/crypto_system/sse_crypto.py](../backend/agent/crypto_system/sse_crypto.py)
-- contextvar 透传：[backend/agent/crypto_system/crypto_context.py](../backend/agent/crypto_system/crypto_context.py)
-- agent 记录加解密：[backend/agent/identity_system/crypto.py](../backend/agent/identity_system/crypto.py)
+- 消息字段加解密：[backend/agent/conversation_system/message_crypto.py](../../backend/agent/conversation_system/message_crypto.py)
+- SSE chunk wrapper：[backend/agent/crypto_system/sse_crypto.py](../../backend/agent/crypto_system/sse_crypto.py)
+- contextvar 透传：[backend/agent/crypto_system/crypto_context.py](../../backend/agent/crypto_system/crypto_context.py)
+- agent 记录加解密：[backend/agent/identity_system/crypto.py](../../backend/agent/identity_system/crypto.py)
 
 ### 4.4 新建对话
 
@@ -320,7 +320,7 @@ keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
 
 - **contextvar 而不是全局 dict**：天然作用域到当前 asyncio task / 同步调用栈；evict 时机跟请求生命周期；不需要手动管 TTL
 - **跨 task 不会泄漏**：agent 内部用 `asyncio.create_task` / `run_in_executor` 启新 context 时 K_conv 不会自动跟过去；需要的话调用方显式 `copy_context` 包一下
-- **GET 路径的回环 save 兼容 K_conv 缺失**：见 [message_crypto.py](../backend/agent/conversation_system/message_crypto.py) 头部 docstring 的"幂等 / 回环 save 容错"四态表
+- **GET 路径的回环 save 兼容 K_conv 缺失**：见 [message_crypto.py](../../backend/agent/conversation_system/message_crypto.py) 头部 docstring 的"幂等 / 回环 save 容错"四态表
 
 ### 7.1 Hot-reload keystash —— 跨进程的 K_conv 续命
 
@@ -374,10 +374,10 @@ keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
 
 代码：
 
-- 模块：[backend/agent/crypto_system/keystash.py](../backend/agent/crypto_system/keystash.py)（ctypes 绑 libkeyutils）
-- chat_v2 push：[server.py](../server.py) `chat_stream` 在 `_ChatV2Run` 创建处
-- chat_v2 evict：[server.py](../server.py) `_v2_worker.finally`（SIGTERM 路径自动 skip 见上文）
-- recovery sweep take：[server.py](../server.py) `_chatv2_self_call_resume`
+- 模块：[backend/agent/crypto_system/keystash.py](../../backend/agent/crypto_system/keystash.py)（ctypes 绑 libkeyutils）
+- chat_v2 push：[server.py](../../server.py) `chat_stream` 在 `_ChatV2Run` 创建处
+- chat_v2 evict：[server.py](../../server.py) `_v2_worker.finally`（SIGTERM 路径自动 skip 见上文）
+- recovery sweep take：[server.py](../../server.py) `_chatv2_self_call_resume`
 
 ---
 
@@ -399,7 +399,7 @@ keystash.evict(kconv:{run_id})  + clear_active_kconv()  ← finally 兜底
 
 ## 9. 客户端最低版本网关
 
-破坏性 server 变更（包括加密 schema 演进）通过 [backend/min_supported_versions.json](../backend/min_supported_versions.json) 卡阈值。低于阈值的 client 请求 → server 返回 426 → 客户端进入升级遮罩。
+破坏性 server 变更（包括加密 schema 演进）通过 [backend/min_supported_versions.json](../../backend/min_supported_versions.json) 卡阈值。低于阈值的 client 请求 → server 返回 426 → 客户端进入升级遮罩。
 
 当前阈值：
 

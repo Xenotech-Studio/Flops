@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """backend/ 分层校验：import 只准往下指。
 
-层（见 docs/BACKEND-LAYOUT.md）：
+层（见 docs/devdoc/BACKEND-LAYOUT.md）：
   0  flops_agent            框架
   1  infra                  进程级资源与其类型协议
   2  subsystems/*           独立子系统

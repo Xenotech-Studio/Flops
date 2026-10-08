@@ -3,7 +3,7 @@
 设计目标：新对话从一开始就带着源对话的完整上下文，agent 视角下就是"我们之前聊
 到 X，现在继续"。用户视角下"当前对话就是当前对话"，源对话只是出处。
 
-加密策略（per-conv K，wrapped K 仅作兜底，详见 docs/ENCRYPTION.md）：
+加密策略（per-conv K，wrapped K 仅作兜底，详见 docs/devdoc/ENCRYPTION.md）：
 - 每个对话有独立的 K_conv。fork 时 client 现场生成 K_child，让消息密文从 K_parent
   重加密到 K_child。client 把 K_parent 和 K_child 用 transport.pub 包好上送，
   server 用 transport.priv 解出来跑 fork，用完即清 —— 跟 chat_v2 用 K_conv 的

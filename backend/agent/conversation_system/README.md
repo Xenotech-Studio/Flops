@@ -8,7 +8,7 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 `data/`：会话 / 消息 / 压缩摘要的 SQLite canonical + Redis 缓存（`hybrid_store.py`）。
 
 依赖：框架、infra、agent.llm_system / memory / identity / usage / tools、subsystems.push_system / presence / resource_node。
-一次请求的完整路径见 `docs/CHAT-REQUEST-WALKTHROUGH.md`。
+一次请求的完整路径见 `docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md`。
 
 ## 对话引用协议
 

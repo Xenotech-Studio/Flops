@@ -148,7 +148,7 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     # "百炼订阅 GLM-5.1": "bailianplan/glm-5.1",
     # "百炼订阅 GLM-5": "bailianplan/glm-5",
     # "百炼订阅 MiniMax-M2.5": "bailianplan/MiniMax-M2.5",
-    # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/boundlessai-api.md）---
+    # --- BoundlessAI 政府公益（需配置 BOUNDLESSAI_API_KEY，见 docs/devdoc/boundlessai-api.md）---
     "BoundlessAI MiniMax M2.5": "boundlessai/Pro/MiniMaxAI/MiniMax-M2.5",
     "BoundlessAI GLM-5": "boundlessai/Pro/zai-org/GLM-5",
     "BoundlessAI Kimi K2.5": "boundlessai/Pro/moonshotai/Kimi-K2.5",

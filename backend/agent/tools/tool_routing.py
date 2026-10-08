@@ -60,7 +60,7 @@ SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
 }
 
 
-# track（结果关注度/执行模式）的全集与语义见 docs/subagent_orchestration_plan.md
+# track（结果关注度/执行模式）的全集与语义见 docs/devdoc/subagent_orchestration_plan.md
 SUBAGENT_TRACKS = frozenset({"sync", "notify", "none"})
 
 

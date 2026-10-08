@@ -1,7 +1,7 @@
 # 调用户使用数据：作为 coding agent 的工作手册
 
 加密体系上线（2026-05 起）后，server 端不再持有任何能解开用户内容的钥匙——boss 私钥
-也明确不在生产 server 上（[`docs/tier3-recovery-sop.md`](tier3-recovery-sop.md)）。所以"直接 SSH 上 server
+也明确不在生产 server 上（[`docs/devdoc/tier3-recovery-sop.md`](tier3-recovery-sop.md)）。所以"直接 SSH 上 server
 抓 Redis 看消息"这条路对加密对话已经走不通。
 
 本 doc 给出新的工作流：**默认只能看 metadata，碰到需要看内容的 bug → 走"用户授权诊断 blob"流程**。
@@ -28,11 +28,11 @@
 | Redis SET / 索引 / 各种 session / state key | 各处 | 明文 | ✅ |
 
 > 字段定义权威源：
-> - 消息字段：[`backend/agent/conversation_system/message_crypto.py`](../backend/agent/conversation_system/message_crypto.py)
-> - agent 字段：[`backend/agent/identity_system/crypto.py`](../backend/agent/identity_system/crypto.py)
-> - title：[`backend/agent/conversation_system/store.py`](../backend/agent/conversation_system/store.py) `_encrypt_conv_meta_string_field`
-> - 印象段：[`backend/agent/identity_system/storage.py`](../backend/agent/identity_system/storage.py) `_encrypt_impression_segments_inplace`
-> - K_user / K_conv / K_agent 的派生与包装：[`docs/ENCRYPTION.md`](ENCRYPTION.md)
+> - 消息字段：[`backend/agent/conversation_system/message_crypto.py`](../../backend/agent/conversation_system/message_crypto.py)
+> - agent 字段：[`backend/agent/identity_system/crypto.py`](../../backend/agent/identity_system/crypto.py)
+> - title：[`backend/agent/conversation_system/store.py`](../../backend/agent/conversation_system/store.py) `_encrypt_conv_meta_string_field`
+> - 印象段：[`backend/agent/identity_system/storage.py`](../../backend/agent/identity_system/storage.py) `_encrypt_impression_segments_inplace`
+> - K_user / K_conv / K_agent 的派生与包装：[`docs/devdoc/ENCRYPTION.md`](ENCRYPTION.md)
 
 ---
 
@@ -118,13 +118,13 @@ redis-cli -n 7 SMEMBERS "user_agents:{uid}"
 - **永远不要**在生产 server 上跑 Tier 3 工具（`scripts/tier3_recover.py`）——只在隔离设备
 - **永远不要**假设"我登上 server 就能看到任何明文"——加密之后没这码事；想看就走 blob
 - Mobile / Desktop 客户端**还没有**这个「复制诊断资料」按钮——遇到 mobile / desktop 报的问题暂时只能"让用户去 web 同账号打开同对话点按钮"，或者用户在客户端截图复述
-- 服务端 hot reload（[docs/HOT-RELOAD-RESILIENCE.md](HOT-RELOAD-RESILIENCE.md)）：改完代码即上线；崩溃看 supervisor / journal，不需要 restart 重连
+- 服务端 hot reload（[docs/devdoc/HOT-RELOAD-RESILIENCE.md](HOT-RELOAD-RESILIENCE.md)）：改完代码即上线；崩溃看 supervisor / journal，不需要 restart 重连
 
 ---
 
 ## 跟其他文档的关系
 
-- [`docs/ENCRYPTION.md`](ENCRYPTION.md) — 加密体系整体说明，schema / key 派生权威源
-- [`docs/tier3-recovery-sop.md`](tier3-recovery-sop.md) — 用户忘密码 / 没有 trusted device 时的 boss 私钥应急恢复（**与本 doc 正交**：那个是把 K_user 解出来给用户用，不是把数据解出来给开发者看）
-- [`docs/MEMORY_SYSTEM_TECH.md`](MEMORY_SYSTEM_TECH.md) — agent 记忆模型（哪些字段、什么时候写）
-- [`backend/min_supported_versions.json`](../backend/min_supported_versions.json) — 客户端最低版本网关；charset 越来越窄、bug 越来越多发的源
+- [`docs/devdoc/ENCRYPTION.md`](ENCRYPTION.md) — 加密体系整体说明，schema / key 派生权威源
+- [`docs/devdoc/tier3-recovery-sop.md`](tier3-recovery-sop.md) — 用户忘密码 / 没有 trusted device 时的 boss 私钥应急恢复（**与本 doc 正交**：那个是把 K_user 解出来给用户用，不是把数据解出来给开发者看）
+- [`docs/devdoc/MEMORY_SYSTEM_TECH.md`](MEMORY_SYSTEM_TECH.md) — agent 记忆模型（哪些字段、什么时候写）
+- [`backend/min_supported_versions.json`](../../backend/min_supported_versions.json) — 客户端最低版本网关；charset 越来越窄、bug 越来越多发的源

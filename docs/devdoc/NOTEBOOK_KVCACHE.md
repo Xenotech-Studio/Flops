@@ -206,6 +206,6 @@ Flops 本次已做的“低风险稳定化”：
 | 主对话流式与 step 日志 | `server.py`（`chat_*_stream` / `chat_*_stream_usage` 写入） |
 | 运行时简报渲染（executor 列表/能力排序） | `prompts.py`（`format_runtime_context_for_llm`） |
 | usage 解析与缓存字段提取 | `tools/usage_metering.py` |
-| 用量/参考价整体体系 | `docs/usage-stats.md` |
-| SSE/流式协议 | `docs/STREAMING-FORMAT.md`、`docs/CHAT-REQUEST-WALKTHROUGH.md` |
+| 用量/参考价整体体系 | `docs/devdoc/usage-stats.md` |
+| SSE/流式协议 | `docs/devdoc/STREAMING-FORMAT.md`、`docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md` |
 

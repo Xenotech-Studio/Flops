@@ -101,7 +101,7 @@ iOS 用户点开通知后，DeepLinkRouter 会 `reset` 导航栈到 `Main → Ch
 
 ### 后端
 
-唯一对外入口是 [backend/subsystems/push_system/apns.py](../backend/subsystems/push_system/apns.py) 里的：
+唯一对外入口是 [backend/subsystems/push_system/apns.py](../../backend/subsystems/push_system/apns.py) 里的：
 
 ```python
 async def push_event(redis_client, user_id, *, kind, title, body,
@@ -114,9 +114,9 @@ async def push_event(redis_client, user_id, *, kind, title, body,
 
 | 触发点 | 位置 | 关键条件 |
 |---|---|---|
-| `need_confirm` | [server.py: yield `safety_confirmation_required` 之后](../server.py) | 在 `wait_sensitive_review_decision` 阻塞**之前** |
-| `turn_done` | [server.py: 成功 `done` 信号之后](../server.py) | 仅当 `total_duration >= 60` |
-| `turn_failed` | [server.py: 异常 `done` 信号之后](../server.py) | 无门槛 |
+| `need_confirm` | [server.py: yield `safety_confirmation_required` 之后](../../server.py) | 在 `wait_sensitive_review_decision` 阻塞**之前** |
+| `turn_done` | [server.py: 成功 `done` 信号之后](../../server.py) | 仅当 `total_duration >= 60` |
+| `turn_failed` | [server.py: 异常 `done` 信号之后](../../server.py) | 无门槛 |
 
 Redis 键空间：
 
@@ -138,11 +138,11 @@ Redis 键空间：
 
 | 文件 | 职责 |
 |---|---|
-| [BeaconReporter.tsx](../FlopsMobile/src/notifications/BeaconReporter.tsx) | AppState → `/presence`；前台 60s 心跳，后台立即上报 |
-| [DeepLinkRouter.tsx](../FlopsMobile/src/notifications/DeepLinkRouter.tsx) | 冷启动 + 热启动两条 deep link 路径 |
-| [NotificationSettingsScreen.tsx](../FlopsMobile/src/screens/NotificationSettingsScreen.tsx) | 「提醒类型」3 个开关（乐观更新 + 失败回滚） |
-| [AppDelegate.swift](../FlopsMobile/ios/FlopsMobile/AppDelegate.swift) | `userNotificationCenter:didReceive:` 提取 userInfo → `cacheDeepLink` |
-| [FlopsPushModule.swift](../FlopsMobile/ios/FlopsMobile/FlopsPushModule.swift) | `cacheDeepLink` + `getPendingDeepLink` + `onAPNsDeepLink` 事件 |
+| [BeaconReporter.tsx](../../FlopsMobile/src/notifications/BeaconReporter.tsx) | AppState → `/presence`；前台 60s 心跳，后台立即上报 |
+| [DeepLinkRouter.tsx](../../FlopsMobile/src/notifications/DeepLinkRouter.tsx) | 冷启动 + 热启动两条 deep link 路径 |
+| [NotificationSettingsScreen.tsx](../../FlopsMobile/src/screens/NotificationSettingsScreen.tsx) | 「提醒类型」3 个开关（乐观更新 + 失败回滚） |
+| [AppDelegate.swift](../../FlopsMobile/ios/FlopsMobile/AppDelegate.swift) | `userNotificationCenter:didReceive:` 提取 userInfo → `cacheDeepLink` |
+| [FlopsPushModule.swift](../../FlopsMobile/ios/FlopsMobile/FlopsPushModule.swift) | `cacheDeepLink` + `getPendingDeepLink` + `onAPNsDeepLink` 事件 |
 
 ### 调试
 
