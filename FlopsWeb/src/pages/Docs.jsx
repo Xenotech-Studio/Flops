@@ -8,11 +8,23 @@ import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import './Docs.css';
 
-function DocsSidebar({ activeSlug, groups }) {
+function lastDocHref(section) {
+  try {
+    const href = sessionStorage.getItem(`flops.docs.last.${section}`);
+    if (DOC_PAGES.some((page) => page.section === section && page.href === href)) return href;
+  } catch { /* 存储不可用时仍可从区域首页进入。 */ }
+  return section === 'build' ? '/docs/build' : '/docs';
+}
+
+function DocsSidebar({ activeSlug, groups, section }) {
   const [open, setOpen] = useState(false);
 
   return (
     <aside className="docs-sidebar">
+      <nav className="docs-area-switch" aria-label="切换文档区域">
+        <Link className="docs-area-link" to={section === 'use' ? '/docs' : lastDocHref('use')} aria-current={section === 'use' ? 'page' : undefined}>使用 Flops</Link>
+        <Link className="docs-area-link" to={section === 'build' ? '/docs/build' : lastDocHref('build')} aria-current={section === 'build' ? 'page' : undefined}>构建与接入</Link>
+      </nav>
       <button type="button" className="docs-menu-toggle" aria-expanded={open} aria-controls="docs-navigation" onClick={() => setOpen(!open)}>
         文档目录 <span aria-hidden="true">{open ? '−' : '+'}</span>
       </button>
@@ -90,6 +102,13 @@ export default function Docs({ section = 'use' }) {
   const markdown = useMemo(() => doc ? normalizeDocsContainers(doc.markdown) : '', [doc]);
 
   useEffect(() => {
+    if (doc?.href !== pathname) return;
+    try {
+      sessionStorage.setItem(`flops.docs.last.${section}`, pathname);
+    } catch { /* 不阻塞文档阅读，也不依赖 localStorage。 */ }
+  }, [doc, pathname, section]);
+
+  useEffect(() => {
     const originalTitle = document.title;
     document.title = `${pageTitle} · Flops 文档`;
     return () => { document.title = originalTitle; };
@@ -112,17 +131,24 @@ export default function Docs({ section = 'use' }) {
     <div className="docs-page" ref={pageRef}>
       <PublicHeader />
       <div className="docs-layout">
-        <DocsSidebar key={pathname} activeSlug={slug} groups={groups} />
+        <DocsSidebar key={pathname} activeSlug={slug} groups={groups} section={section} />
         <main className="docs-main">
-          <nav className="docs-breadcrumb" aria-label="文档区域">
-            <Link to="/docs" aria-current={section === 'use' ? 'page' : undefined}>{section === 'use' ? <strong>使用 Flops</strong> : '使用 Flops'}</Link>
-            <span aria-hidden="true"> · </span>
-            <Link to="/docs/build" aria-current={section === 'build' ? 'page' : undefined}>{section === 'build' ? <strong>构建与接入</strong> : '构建与接入'}</Link>
-          </nav>
           <nav className="docs-breadcrumb" aria-label="文档位置">
             <Link to={homeHref}>{homeLabel}</Link>
             {doc ? <span> / {doc.group}</span> : null}
           </nav>
+          {pathname === '/docs' || pathname === '/docs/' ? (
+            <nav className="docs-routes" aria-label="选择文档路线">
+              <Link className="docs-route-card" to="/docs/quick-start">
+                <span><strong>我要用 Flops</strong><span>从快速开始，跑通使用流程。</span></span>
+                <span aria-hidden="true">→</span>
+              </Link>
+              <Link className="docs-route-card" to="/docs/build/cobrowser-web-api">
+                <span><strong>我要让网页或工具接进来</strong><span>从公开 API 规范开始接入。</span></span>
+                <span aria-hidden="true">→</span>
+              </Link>
+            </nav>
+          ) : null}
           {isBuildHome ? (
             <article className="docs-markdown">
               <h1>构建与接入</h1>

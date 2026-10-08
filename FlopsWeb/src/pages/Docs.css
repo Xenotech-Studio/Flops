@@ -46,6 +46,45 @@
   display: none;
 }
 
+.docs-area-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  margin-bottom: 24px;
+  padding: 3px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+}
+
+.docs-page .docs-area-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 6px 4px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.docs-page .docs-area-link:hover {
+  color: var(--color-text-strong);
+}
+
+.docs-page .docs-area-link[aria-current="page"] {
+  background: var(--color-bg);
+  color: var(--color-text-strong);
+  font-weight: var(--font-weight-semibold);
+  box-shadow: 0 1px 2px #0000000d;
+}
+
+.docs-page :is(.docs-area-link, .docs-route-card):focus-visible {
+  outline-color: var(--color-text-strong);
+}
+
 .docs-nav-group + .docs-nav-group {
   margin-top: 24px;
 }
@@ -88,6 +127,44 @@
 
 .docs-breadcrumb {
   margin-bottom: 24px;
+}
+
+.docs-routes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 32px;
+}
+
+.docs-page .docs-route-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  color: var(--color-text-strong);
+  font-size: var(--text-base);
+  text-decoration: none;
+}
+
+.docs-route-card:hover {
+  border-color: var(--color-border-strong);
+  background: var(--color-bg-subtle);
+}
+
+.docs-route-card strong {
+  display: block;
+  font-weight: var(--font-weight-semibold);
+}
+
+.docs-route-card > span > span {
+  display: block;
+  margin-top: 6px;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: 1.6;
 }
 
 .docs-markdown {
@@ -295,6 +372,14 @@
     background: var(--color-bg-muted);
     color: var(--color-text);
     cursor: pointer;
+  }
+
+  .docs-area-switch {
+    margin: 8px;
+  }
+
+  .docs-routes {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .docs-navigation {

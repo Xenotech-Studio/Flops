@@ -57,6 +57,54 @@
   text-underline-offset: 4px;
 }
 
+.public-header-docs {
+  position: relative;
+}
+
+.public-header-docs summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.public-header-docs summary::-webkit-details-marker {
+  display: none;
+}
+
+.public-header-docs-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: -8px;
+  width: 184px;
+  max-width: calc(100vw - 32px);
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elevated);
+  box-shadow: 0 6px 20px #00000014;
+}
+
+.public-header .public-header-docs-menu a {
+  display: block;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-muted);
+  text-decoration: none;
+}
+
+.public-header .public-header-docs-menu a:hover,
+.public-header .public-header-docs-menu a[aria-current] {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-strong);
+}
+
+.public-header .public-header-docs :is(a, summary):focus-visible {
+  outline: 2px solid var(--color-text-strong);
+  outline-offset: 2px;
+}
+
 .public-header .public-header-entry {
   display: inline-flex;
   align-items: center;
