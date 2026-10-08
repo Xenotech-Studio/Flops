@@ -32,9 +32,14 @@
 
 .docs-sidebar {
   position: sticky;
-  top: 96px;
-  max-height: calc(100dvh - 120px);
+  top: calc(var(--public-header-offset, 65px) + 24px);
+  max-height: calc(100dvh - var(--public-header-offset, 65px) - 48px);
   overflow-y: auto;
+  transition: top 180ms ease, max-height 180ms ease;
+}
+
+.public-header:has(:focus-visible) + .docs-layout .docs-sidebar {
+  transition: none;
 }
 
 .docs-menu-toggle {
@@ -94,7 +99,7 @@
 .docs-markdown :is(h1, h2, h3, h4, h5, h6) {
   color: var(--color-text-strong);
   line-height: 1.45;
-  scroll-margin-top: 96px;
+  scroll-margin-top: calc(var(--public-header-offset, 65px) + 24px);
 }
 
 .docs-markdown h1 {
@@ -305,5 +310,11 @@
 
   .docs-nav-group + .docs-nav-group {
     margin-top: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .docs-sidebar {
+    transition: none;
   }
 }

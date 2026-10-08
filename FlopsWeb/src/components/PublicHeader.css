@@ -4,6 +4,17 @@
   z-index: 2;
   border-bottom: 1px solid var(--color-border);
   background: var(--color-bg);
+  transform: translateY(0);
+  transition: transform 180ms ease;
+}
+
+.public-header.is-collapsed {
+  transform: translateY(-100%);
+}
+
+.public-header:has(:focus-visible) {
+  transform: translateY(0);
+  transition: none;
 }
 
 .public-header-inner {
@@ -93,5 +104,11 @@
   .public-header .public-header-entry {
     min-height: 32px;
     padding: 6px 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .public-header {
+    transition: none;
   }
 }
