@@ -37,7 +37,7 @@ export function describeMarkdown(source) {
   return { markdown, summary, headings };
 }
 
-export function publicDocument(doc) {
+export function publicDocument(doc, section) {
   const { markdown, summary, headings } = describeMarkdown(doc.markdown);
   const status = '本次构建读取的仓库内容';
   const header = {
@@ -50,7 +50,8 @@ export function publicDocument(doc) {
     markdown: `---\n${frontmatter}\n---\n\n${markdown}${markdown.endsWith('\n') ? '' : '\n'}`,
     entry: {
       slug: doc.slug, title: doc.title, summary, section: doc.section,
-      kind: doc.section === 'build' ? 'contract' : 'use', status,
+      section_title: section.title, section_url: section.href, section_order: section.order,
+      kind: section.kind, status,
       canonical_url: doc.href, markdown_url: `/docs-source/${doc.slug}.md`,
       source: doc.source, group: doc.group, headings,
     },

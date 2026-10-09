@@ -1,4 +1,8 @@
 .docs-page {
+  --color-accent: var(--color-text-strong);
+  --color-primary: var(--color-text-strong);
+  --color-primary-hover: var(--color-text-body);
+  --color-bg-muted: var(--color-bg-subtle);
   height: 100%;
   overflow-y: auto;
   background: var(--color-bg);
@@ -22,23 +26,25 @@
 
 .docs-layout {
   display: grid;
-  grid-template-columns: 200px minmax(0, 1fr);
+  grid-template-columns: 200px minmax(0, 1fr) 200px;
   align-items: start;
-  gap: 48px;
-  max-width: 1120px;
+  gap: 36px;
+  max-width: 1320px;
   margin: 0 auto;
   padding: 40px 32px 64px;
 }
 
-.docs-sidebar {
+.docs-sidebar,
+.docs-outline {
   position: sticky;
-  top: calc(var(--public-header-offset, 65px) + 24px);
-  max-height: calc(100dvh - var(--public-header-offset, 65px) - 48px);
+  top: calc(var(--public-header-offset, 65px) + var(--docs-area-height, 49px) + 24px);
+  max-height: calc(100dvh - var(--public-header-offset, 65px) - var(--docs-area-height, 49px) - 48px);
   overflow-y: auto;
   transition: top 180ms ease, max-height 180ms ease;
 }
 
-.public-header:has(:focus-visible) + .docs-layout .docs-sidebar {
+.public-header:has(:focus-visible) ~ .docs-layout :is(.docs-sidebar, .docs-outline),
+.public-header:has(:focus-visible) ~ .docs-area-bar {
   transition: none;
 }
 
@@ -46,43 +52,93 @@
   display: none;
 }
 
-.docs-area-switch {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px;
-  margin-bottom: 24px;
-  padding: 3px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-subtle);
+.docs-area-bar {
+  position: sticky;
+  top: var(--public-header-offset, 65px);
+  z-index: 1;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg);
+  transition: top 180ms ease;
 }
 
-.docs-page .docs-area-link {
+.docs-area-inner {
   display: flex;
   align-items: center;
-  justify-content: center;
-  min-height: 32px;
-  padding: 6px 4px;
-  border-radius: var(--radius-sm);
+  justify-content: space-between;
+  gap: 20px;
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 0 32px;
+}
+
+.docs-area-inner nav {
+  display: flex;
+  gap: 28px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.docs-page .docs-area-inner nav a {
+  flex-shrink: 0;
+  padding: 14px 0 12px;
+  border-bottom: 2px solid transparent;
   color: var(--color-text-muted);
-  font-size: var(--text-sm);
+  font-size: var(--text-base);
   white-space: nowrap;
   text-decoration: none;
 }
 
-.docs-page .docs-area-link:hover {
+.docs-page .docs-area-inner nav a:hover {
   color: var(--color-text-strong);
 }
 
-.docs-page .docs-area-link[aria-current="page"] {
-  background: var(--color-bg);
+.docs-page .docs-area-inner nav a[aria-current="page"] {
+  border-bottom-color: currentColor;
   color: var(--color-text-strong);
   font-weight: var(--font-weight-semibold);
-  box-shadow: 0 1px 2px #0000000d;
 }
 
-.docs-page :is(.docs-area-link, .docs-route-card):focus-visible {
-  outline-color: var(--color-text-strong);
+.docs-area-inner nav a:focus-visible {
+  outline-offset: -3px;
+}
+
+.docs-index-status {
+  padding-block: 14px;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.docs-search-trigger,
+.docs-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 7px;
+  padding: 7px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.docs-search-trigger:hover,
+.docs-copy:hover {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-strong);
+}
+
+.docs-search-trigger:disabled,
+.docs-copy:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.docs-search-trigger kbd {
+  font: inherit;
+  color: var(--color-text-subtle);
 }
 
 .docs-nav-group + .docs-nav-group {
@@ -123,6 +179,59 @@
 
 .docs-main {
   min-width: 0;
+}
+
+.docs-article {
+  position: relative;
+}
+
+.docs-copy {
+  position: absolute;
+  top: 5px;
+  right: 0;
+}
+
+.docs-article .docs-markdown h1 {
+  padding-right: 185px;
+}
+
+.docs-outline {
+  font-size: var(--text-sm);
+}
+
+.docs-outline p {
+  margin: 0 0 12px;
+  color: var(--color-text-strong);
+  font-weight: var(--font-weight-semibold);
+}
+
+.docs-outline ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.docs-page .docs-outline a {
+  display: block;
+  padding: 7px 0 7px 12px;
+  border-left: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.docs-outline [data-level="3"] a {
+  padding-left: 24px;
+}
+
+.docs-page .docs-outline a:hover,
+.docs-page .docs-outline a[aria-current] {
+  border-left-color: var(--color-text-strong);
+  color: var(--color-text-strong);
+}
+
+.docs-outline a[aria-current] {
+  font-weight: var(--font-weight-semibold);
 }
 
 .docs-breadcrumb {
@@ -176,7 +285,7 @@
 .docs-markdown :is(h1, h2, h3, h4, h5, h6) {
   color: var(--color-text-strong);
   line-height: 1.45;
-  scroll-margin-top: calc(var(--public-header-offset, 65px) + 24px);
+  scroll-margin-top: calc(var(--public-header-height, 65px) + var(--docs-area-height, 49px) + 24px);
 }
 
 .docs-markdown h1 {
@@ -347,6 +456,118 @@
   text-align: right;
 }
 
+.docs-search-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100dvh - 64px);
+  margin: min(16vh, 120px) auto auto;
+  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-body);
+  box-shadow: 0 16px 64px #00000033;
+}
+
+.docs-search-dialog::backdrop {
+  background: #00000066;
+}
+
+.docs-search-input-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.docs-search-input-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+}
+
+.docs-search-input-row input:focus-visible {
+  outline: none;
+}
+
+.docs-search-input-row button {
+  display: flex;
+  padding: 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.docs-search-input-row button:hover {
+  background: var(--color-bg-subtle);
+}
+
+.docs-search-dialog ul {
+  max-height: min(50dvh, 440px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 8px;
+  list-style: none;
+}
+
+.docs-search-dialog li {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.docs-search-dialog li[aria-selected="true"] {
+  background: var(--color-bg-subtle);
+}
+
+.docs-search-dialog li strong {
+  display: block;
+  color: var(--color-text-strong);
+  font-size: var(--text-base);
+}
+
+.docs-search-dialog li span {
+  display: -webkit-box;
+  margin-top: 4px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.docs-search-help,
+.docs-search-empty {
+  padding: 12px 16px;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.docs-search-help {
+  border-top: 1px solid var(--color-border);
+}
+
+@media (max-width: 1200px) {
+  .docs-layout {
+    grid-template-columns: 200px minmax(0, 1fr);
+    max-width: 1120px;
+  }
+
+  .docs-area-inner {
+    max-width: 1120px;
+  }
+
+  .docs-outline {
+    display: none;
+  }
+}
+
 @media (max-width: 900px) {
   .docs-layout {
     grid-template-columns: minmax(0, 1fr);
@@ -374,8 +595,13 @@
     cursor: pointer;
   }
 
-  .docs-area-switch {
-    margin: 8px;
+  .docs-area-inner {
+    padding-inline: 20px;
+    gap: 12px;
+  }
+
+  .docs-area-inner nav {
+    gap: 20px;
   }
 
   .docs-routes {
@@ -398,8 +624,31 @@
   }
 }
 
+@media (max-width: 640px) {
+  .docs-search-trigger {
+    padding: 6px;
+  }
+
+  .docs-search-trigger kbd {
+    display: none;
+  }
+
+  .docs-copy {
+    position: static;
+    display: flex;
+    width: fit-content;
+    margin: 0 0 16px auto;
+  }
+
+  .docs-article .docs-markdown h1 {
+    padding-right: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .docs-sidebar {
+  .docs-sidebar,
+  .docs-outline,
+  .docs-area-bar {
     transition: none;
   }
 }

@@ -1,0 +1,4 @@
+[
+  { "id": "use", "title": "使用 Flops", "href": "/docs", "order": 10, "kind": "use" },
+  { "id": "build", "title": "构建与接入", "href": "/docs/build", "order": 20, "kind": "contract" }
+]

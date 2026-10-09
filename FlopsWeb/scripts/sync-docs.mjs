@@ -68,20 +68,21 @@ async function readListedDocument(entry) {
   return { slug, section, title, group, order, source: relative(repoRoot, path).split(sep).join('/'), markdown };
 }
 
-function validatePages(docs) {
+function validatePages(docs, sections) {
   const slugs = new Set();
+  const reserved = new Set([...sections.values()].filter((section) => section.href !== '/docs').map((section) => section.id.toLowerCase()));
   for (const doc of docs) {
-    if (typeof doc.slug !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(doc.slug) || doc.slug.toLowerCase() === 'build') {
-      throw new Error(`无效 slug ${JSON.stringify(doc.slug)}：仅允许单段字母、数字、下划线或连字符，build 为保留名称`);
+    if (typeof doc.slug !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(doc.slug) || reserved.has(doc.slug.toLowerCase())) {
+      throw new Error(`无效 slug ${JSON.stringify(doc.slug)}：仅允许单段字母、数字、下划线或连字符，区域名称为保留名称`);
     }
     if (slugs.has(doc.slug)) throw new Error(`重复 slug：${doc.slug}（所有区域必须全局唯一）`);
     slugs.add(doc.slug);
-    if (!['use', 'build'].includes(doc.section)) throw new Error(`${doc.slug}: section 必须是 use 或 build`);
+    if (!sections.has(doc.section)) throw new Error(`${doc.slug}: section 必须在 docs-sections.json 中配置`);
     if (!Number.isSafeInteger(doc.order)) throw new Error(`${doc.slug}: order 必须是整数`);
     if (typeof doc.title !== 'string' || !doc.title.trim() || typeof doc.group !== 'string' || !doc.group.trim()) {
       throw new Error(`${doc.slug}: title / group 不能为空`);
     }
-    doc.href = doc.section === 'build' ? `/docs/build/${doc.slug}` : `/docs/${doc.slug}`;
+    doc.href = `${sections.get(doc.section).href}/${doc.slug}`;
   }
 }
 
@@ -92,11 +93,21 @@ async function syncDocs() {
   // 先读完并校验全部源文件，再更新生成物；错误时保留上次成功生成的内容。
   const sources = JSON.parse(await readFile(new URL('./docs-sources.json', import.meta.url), 'utf8'));
   if (!Array.isArray(sources)) throw new Error('docs-sources.json 必须是来源数组');
+  const definitions = JSON.parse(await readFile(new URL('./docs-sections.json', import.meta.url), 'utf8'));
+  if (!Array.isArray(definitions)) throw new Error('docs-sections.json 必须是区域数组');
+  const sections = new Map();
+  for (const section of definitions) {
+    if (!section || typeof section.id !== 'string' || !/^[a-z][a-z0-9-]*$/.test(section.id) || sections.has(section.id)
+      || typeof section.title !== 'string' || !section.title.trim() || !Number.isSafeInteger(section.order)
+      || section.href !== (section.id === 'use' ? '/docs' : `/docs/${section.id}`)
+      || !['use', 'contract'].includes(section.kind)) throw new Error('无效或重复的文档区域配置');
+    sections.set(section.id, section);
+  }
   const docs = await Promise.all([
     ...filenames.map(async (filename) => parseDocument(filename, await readFile(join(sourceDir, filename), 'utf8'))),
     ...sources.map(readListedDocument),
   ]);
-  validatePages(docs);
+  validatePages(docs, sections);
   docs.sort((a, b) => a.order - b.order || a.slug.localeCompare(b.slug, 'en'));
   const groups = new Map();
   for (const { markdown: _markdown, source: _source, ...page } of docs) {
@@ -107,7 +118,7 @@ async function syncDocs() {
   }
 
   // 公开出口与页面正文使用同一集合；解析失败时也不触碰上次成功的生成物。
-  const publicDocs = docs.map(publicDocument);
+  const publicDocs = docs.map((doc) => publicDocument(doc, sections.get(doc.section)));
   const currentFiles = new Set(docs.map((doc) => `${doc.slug}.md`));
   for (const dir of [outputDir, publicSourceDir]) {
     await mkdir(dir, { recursive: true });

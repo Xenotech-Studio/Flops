@@ -1,30 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSlug from 'rehype-slug';
 import PublicHeader from '../components/PublicHeader.jsx';
+import { CopyMarkdown, DocsOutline, DocsSearch } from '../components/DocsTools.jsx';
+import { Search } from 'lucide-react';
 import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import './Docs.css';
 
-function lastDocHref(section) {
-  try {
-    const href = sessionStorage.getItem(`flops.docs.last.${section}`);
-    if (DOC_PAGES.some((page) => page.section === section && page.href === href)) return href;
-  } catch { /* 存储不可用时仍可从区域首页进入。 */ }
-  return section === 'build' ? '/docs/build' : '/docs';
-}
-
-function DocsSidebar({ activeSlug, groups, section }) {
+function DocsSidebar({ activeSlug, groups }) {
   const [open, setOpen] = useState(false);
 
   return (
     <aside className="docs-sidebar">
-      <nav className="docs-area-switch" aria-label="切换文档区域">
-        <Link className="docs-area-link" to={section === 'use' ? '/docs' : lastDocHref('use')} aria-current={section === 'use' ? 'page' : undefined}>使用 Flops</Link>
-        <Link className="docs-area-link" to={section === 'build' ? '/docs/build' : lastDocHref('build')} aria-current={section === 'build' ? 'page' : undefined}>构建与接入</Link>
-      </nav>
       <button type="button" className="docs-menu-toggle" aria-expanded={open} aria-controls="docs-navigation" onClick={() => setOpen(!open)}>
         文档目录 <span aria-hidden="true">{open ? '−' : '+'}</span>
       </button>
@@ -85,28 +75,65 @@ const markdownComponents = {
   pre: ({ children }) => <pre tabIndex={0} aria-label="代码块，可横向滚动">{children}</pre>,
 };
 
-export default function Docs({ section = 'use' }) {
-  const { slug = section === 'use' ? 'quick-start' : undefined } = useParams();
+export default function Docs({ section: routeSection = 'use' }) {
+  const { slug: routeSlug, area: routeArea } = useParams();
   const { pathname, hash } = useLocation();
   const pageRef = useRef(null);
+  const areaRef = useRef(null);
+  const [docIndex, setDocIndex] = useState([]);
+  const [indexFailed, setIndexFailed] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const sections = useMemo(() => [...new Map(docIndex.map((page) => [page.section, {
+    id: page.section, title: page.section_title, href: page.section_url, order: page.section_order,
+  }])).values()].sort((a, b) => a.order - b.order), [docIndex]);
+  const sectionHome = sections.find((area) => area.href === pathname.replace(/\/$/, ''));
+  const section = routeArea || sectionHome?.id || routeSection;
+  const currentSection = sections.find((area) => area.id === section);
+  const isSectionHome = section !== 'use' && (!routeSlug || Boolean(sectionHome));
+  const slug = isSectionHome ? undefined : routeSlug || (section === 'use' ? 'quick-start' : undefined);
   const groups = DOC_GROUPS.filter((group) => group.section === section);
   const pages = DOC_PAGES.filter((page) => page.section === section);
-  const index = pages.findIndex((page) => page.slug === slug);
+  const index = pages.findIndex((page) => page.slug === slug && (!routeArea || page.href === pathname.replace(/\/$/, '')));
   const doc = pages[index];
+  const pageMetadata = docIndex.find((page) => page.slug === doc?.slug && page.section === section);
   const previous = pages[index - 1];
   const next = pages[index + 1];
-  const isBuildHome = section === 'build' && !slug;
-  const homeHref = section === 'build' ? '/docs/build' : '/docs';
-  const homeLabel = section === 'build' ? '返回构建与接入首页' : '返回文档首页';
-  const pageTitle = doc?.title || (isBuildHome ? '构建与接入' : '文档不存在');
-  const markdown = useMemo(() => doc ? normalizeDocsContainers(doc.markdown) : '', [doc]);
+  const homeHref = currentSection?.href || '/docs';
+  const homeLabel = section !== 'use' && currentSection ? `返回${currentSection.title}首页` : '返回文档首页';
+  const pageTitle = doc?.title || (isSectionHome ? currentSection?.title || '文档' : '文档不存在');
+  const markdown = normalizeDocsContainers(doc?.markdown || '');
 
   useEffect(() => {
-    if (doc?.href !== pathname) return;
-    try {
-      sessionStorage.setItem(`flops.docs.last.${section}`, pathname);
-    } catch { /* 不阻塞文档阅读，也不依赖 localStorage。 */ }
-  }, [doc, pathname, section]);
+    const controller = new AbortController();
+    fetch('/docs-index.json', { signal: controller.signal }).then(async (response) => {
+      if (!response.ok) throw new Error('Index unavailable');
+      const data = await response.json();
+      if (!Array.isArray(data) || data.some((page) => !page.section_title || !page.section_url || !Array.isArray(page.headings))) throw new Error('Invalid index');
+      setDocIndex(data);
+    }).catch(() => { if (!controller.signal.aborted) setIndexFailed(true); });
+    return () => controller.abort();
+  }, []);
+
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    const area = areaRef.current;
+    const measure = () => page.style.setProperty('--docs-area-height', `${area.getBoundingClientRect().height}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(area);
+    return () => { observer.disconnect(); page.style.removeProperty('--docs-area-height'); };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && docIndex.length) {
+        event.preventDefault();
+        setSearchOpen((open) => !open);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [docIndex]);
 
   useEffect(() => {
     const originalTitle = document.title;
@@ -130,8 +157,19 @@ export default function Docs({ section = 'use' }) {
   return (
     <div className="docs-page" ref={pageRef}>
       <PublicHeader />
+      <div className="docs-area-bar" ref={areaRef}>
+        <div className="docs-area-inner">
+          <nav aria-label="文档区域">
+            {sections.map((area) => <Link key={area.id} to={area.href} aria-current={area.id === section ? 'page' : undefined}>{area.title}</Link>)}
+            {!sections.length ? <span className="docs-index-status" role="status">{indexFailed ? '文档索引暂不可用' : '加载文档索引…'}</span> : null}
+          </nav>
+          <button type="button" className="docs-search-trigger" onClick={() => setSearchOpen(true)} disabled={!docIndex.length} aria-keyshortcuts="Meta+K Control+K">
+            <Search size={14} aria-hidden="true" /><span>搜索文档</span><kbd>⌘K</kbd>
+          </button>
+        </div>
+      </div>
       <div className="docs-layout">
-        <DocsSidebar key={pathname} activeSlug={slug} groups={groups} section={section} />
+        <DocsSidebar key={pathname} activeSlug={slug} groups={groups} />
         <main className="docs-main">
           <nav className="docs-breadcrumb" aria-label="文档位置">
             <Link to={homeHref}>{homeLabel}</Link>
@@ -149,17 +187,19 @@ export default function Docs({ section = 'use' }) {
               </Link>
             </nav>
           ) : null}
-          {isBuildHome ? (
+          {isSectionHome ? (
             <article className="docs-markdown">
-              <h1>构建与接入</h1>
-              <p>面向网页作者与集成开发者，了解如何让网页和工具接入 Flops。</p>
+              <h1>{currentSection?.title || '文档'}</h1>
+              <p>{section === 'build' ? '面向网页作者与集成开发者，了解如何让网页和工具接入 Flops。' : '从下面选择一篇文档。'}</p>
               <ul>
                 {pages.map((page) => <li key={page.slug}><Link to={page.href}>{page.title}</Link></li>)}
               </ul>
             </article>
           ) : doc ? (
             <>
-              <article className="docs-markdown">
+              <div className="docs-article">
+                <CopyMarkdown key={doc.slug} url={pageMetadata?.markdown_url || `/docs-source/${doc.slug}.md`} />
+                <article className="docs-markdown">
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm, remarkDocsCallouts]}
                   rehypePlugins={[[rehypeSlug, { prefix: 'docs-' }]]}
@@ -167,7 +207,8 @@ export default function Docs({ section = 'use' }) {
                 >
                   {markdown}
                 </ReactMarkdown>
-              </article>
+                </article>
+              </div>
               <nav className="docs-pagination" aria-label="文档翻页">
                 {previous ? (
                   <Link to={previous.href} rel="prev"><span>上一篇</span>{previous.title}</Link>
@@ -184,7 +225,9 @@ export default function Docs({ section = 'use' }) {
             </article>
           )}
         </main>
+        {pageMetadata?.headings.length ? <DocsOutline key={doc.slug} headings={pageMetadata.headings} scrollRef={pageRef} /> : null}
       </div>
+      {searchOpen ? <DocsSearch pages={docIndex} section={section} onClose={() => setSearchOpen(false)} /> : null}
     </div>
   );
 }
