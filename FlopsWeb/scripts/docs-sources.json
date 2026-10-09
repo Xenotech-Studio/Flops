@@ -14,5 +14,13 @@
     "title": "showDocument",
     "group": "Cobrowser Web API",
     "order": 20
+  },
+  {
+    "source": "FlopsDesktop/docs/cobrowser-web-api/insert-reference.md",
+    "slug": "cobrowser-web-api/insert-reference",
+    "section": "build",
+    "title": "insertReference",
+    "group": "Cobrowser Web API",
+    "order": 30
   }
 ]
