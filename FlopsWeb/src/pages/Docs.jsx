@@ -92,9 +92,10 @@ export default function Docs({ section: routeSection = 'use' }) {
     : sectionHome?.id || routeSection;
   const currentSection = sections.find((area) => area.id === section);
   const isSectionHome = section !== 'use' && (!routeSlug || Boolean(sectionHome));
-  const slug = isSectionHome ? undefined : routeSlug || (section === 'use' ? 'quick-start' : undefined);
   const groups = DOC_GROUPS.filter((group) => group.section === section);
   const pages = DOC_PAGES.filter((page) => page.section === section);
+  const homeDoc = isSectionHome ? pages.find((page) => page.overview) || (pages.length === 1 ? pages[0] : undefined) : undefined;
+  const slug = isSectionHome ? homeDoc?.slug : routeSlug || (section === 'use' ? 'quick-start' : undefined);
   const index = pages.findIndex((page) => page.slug === slug && (!routeArea || page.href === pathname.replace(/\/$/, '')));
   const doc = pages[index];
   const pageMetadata = docIndex.find((page) => page.slug === doc?.slug && page.section === section);
@@ -154,7 +155,7 @@ export default function Docs({ section: routeSection = 'use' }) {
       }
     }
     pageRef.current?.scrollTo({ top: 0 });
-  }, [pathname, hash]);
+  }, [pathname, hash, doc?.slug]);
 
   return (
     <div className="docs-page" ref={pageRef}>
@@ -189,7 +190,7 @@ export default function Docs({ section: routeSection = 'use' }) {
               </Link>
             </nav>
           ) : null}
-          {isSectionHome ? (
+          {isSectionHome && !doc ? (
             <article className="docs-markdown">
               <h1>{currentSection?.title || '文档'}</h1>
               <p>{section === 'build' ? '面向网页作者与集成开发者，了解如何让网页和工具接入 Flops。' : '从下面选择一篇文档。'}</p>

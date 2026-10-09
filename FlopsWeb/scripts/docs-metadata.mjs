@@ -42,7 +42,7 @@ export function publicDocument(doc, section) {
   const status = '本次构建读取的仓库内容';
   const header = {
     canonical: doc.href, section: doc.section, title: doc.title, group: doc.group,
-    status, source: doc.source,
+    status, source: doc.source, overview: doc.overview,
   };
   // JSON 字符串是合法的 YAML 双引号标量，可安全表达引号、冒号和换行。
   const frontmatter = Object.entries(header).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n');
@@ -53,7 +53,7 @@ export function publicDocument(doc, section) {
       section_title: section.title, section_url: section.href, section_order: section.order,
       kind: section.kind, status,
       canonical_url: doc.href, markdown_url: `/docs-source/${doc.slug}.md`,
-      source: doc.source, group: doc.group, headings,
+      source: doc.source, group: doc.group, overview: doc.overview, headings,
     },
   };
 }

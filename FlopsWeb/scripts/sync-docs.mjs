@@ -38,12 +38,17 @@ function parseDocument(filename, source) {
   const title = fields.get('title');
   const group = fields.get('group');
   const rawOrder = fields.get('order');
+  const rawOverview = fields.get('overview');
+  if (rawOverview !== undefined && !['true', 'false'].includes(rawOverview)) {
+    throw new Error(`${filename}: overview 必须是 true 或 false`);
+  }
   if (!title?.trim() || !group?.trim()) throw new Error(`${filename}: title / group 不能为空`);
   if (!/^-?\d+$/.test(rawOrder || '') || !Number.isSafeInteger(Number(rawOrder))) {
     throw new Error(`${filename}: order 必须是整数`);
   }
   return {
     slug: filename.slice(0, -3), section: fields.get('section') ?? 'use', title, group, order: Number(rawOrder),
+    overview: rawOverview === 'true',
     source: `docs/userdoc/${filename}`,
     // frontmatter 只用于导航，正文保持原样，不进入渲染。
     markdown: source.slice(match[0].length),
@@ -65,11 +70,12 @@ async function readListedDocument(entry) {
     throw new Error(`无法读取清单来源 ${entry.source}：${error.message}；请确认文件存在、相关子模块已检出`);
   }
   const { slug, section, title, group, order } = entry;
-  return { slug, section, title, group, order, source: relative(repoRoot, path).split(sep).join('/'), markdown };
+  return { slug, section, title, group, order, overview: false, source: relative(repoRoot, path).split(sep).join('/'), markdown };
 }
 
 function validatePages(docs, sections) {
   const slugs = new Set();
+  const overviews = new Set();
   const reserved = new Set([...sections.values()].filter((section) => section.href !== '/docs').map((section) => section.href.slice('/docs/'.length).toLowerCase()));
   for (const doc of docs) {
     if (typeof doc.slug !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(doc.slug) || reserved.has(doc.slug.toLowerCase())) {
@@ -78,6 +84,10 @@ function validatePages(docs, sections) {
     if (slugs.has(doc.slug)) throw new Error(`重复 slug：${doc.slug}（所有区域必须全局唯一）`);
     slugs.add(doc.slug);
     if (!sections.has(doc.section)) throw new Error(`${doc.slug}: section 必须在 docs-sections.json 中配置`);
+    if (doc.overview) {
+      if (overviews.has(doc.section)) throw new Error(`${doc.section}: 每个区域只能有一篇 overview`);
+      overviews.add(doc.section);
+    }
     if (!Number.isSafeInteger(doc.order)) throw new Error(`${doc.slug}: order 必须是整数`);
     if (typeof doc.title !== 'string' || !doc.title.trim() || typeof doc.group !== 'string' || !doc.group.trim()) {
       throw new Error(`${doc.slug}: title / group 不能为空`);
