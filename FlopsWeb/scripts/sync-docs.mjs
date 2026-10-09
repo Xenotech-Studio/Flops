@@ -1,6 +1,6 @@
-import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { publicDocument } from './docs-metadata.mjs';
 
 // 相对脚本定位；除 userdoc 外，仅聚合清单中明确允许公开的来源。
@@ -78,8 +78,8 @@ function validatePages(docs, sections) {
   const overviews = new Set();
   const reserved = new Set([...sections.values()].filter((section) => section.href !== '/docs').map((section) => section.href.slice('/docs/'.length).toLowerCase()));
   for (const doc of docs) {
-    if (typeof doc.slug !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(doc.slug) || reserved.has(doc.slug.toLowerCase())) {
-      throw new Error(`无效 slug ${JSON.stringify(doc.slug)}：仅允许单段字母、数字、下划线或连字符，区域名称为保留名称`);
+    if (typeof doc.slug !== 'string' || !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(doc.slug) || reserved.has(doc.slug.split('/')[0].toLowerCase())) {
+      throw new Error(`无效 slug ${JSON.stringify(doc.slug)}：每段仅允许字母、数字、下划线或连字符，以 / 分隔，首段不能是区域保留名称`);
     }
     if (slugs.has(doc.slug)) throw new Error(`重复 slug：${doc.slug}（所有区域必须全局唯一）`);
     slugs.add(doc.slug);
@@ -94,6 +94,43 @@ function validatePages(docs, sections) {
     }
     doc.href = `${sections.get(doc.section).href}/${doc.slug}`;
   }
+}
+
+// 同组中先列父页，再递归列出子页；同级继续沿用 order / slug 顺序。
+function parentFirst(pages) {
+  const bySlug = new Map(pages.map((page) => [page.slug, page]));
+  const children = new Map();
+  for (const page of pages) {
+    const parts = page.slug.split('/');
+    let parent;
+    while (parts.length > 1) {
+      parts.pop();
+      if (bySlug.has(parts.join('/'))) { parent = parts.join('/'); break; }
+    }
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(page);
+  }
+  const visit = (parent) => (children.get(parent) || []).flatMap((page) => [page, ...visit(page.slug)]);
+  return visit(undefined);
+}
+
+async function cleanGenerated(dir, currentFiles, prefix = '') {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const name = `${prefix}${entry.name}`;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await cleanGenerated(path, currentFiles, `${name}/`);
+      if (!(await readdir(path)).length) await rmdir(path);
+    } else if (entry.isFile() && name.endsWith('.md') && !currentFiles.has(name)) {
+      await unlink(path);
+    }
+  }
+}
+
+async function writeDocument(dir, slug, markdown) {
+  const path = join(dir, `${slug}.md`);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, markdown);
 }
 
 async function syncDocs() {
@@ -129,19 +166,18 @@ async function syncDocs() {
     if (!groups.has(key)) groups.set(key, { title: page.group, section: page.section, pages: [] });
     groups.get(key).pages.push(page);
   }
+  for (const group of groups.values()) group.pages = parentFirst(group.pages);
 
   // 公开出口与页面正文使用同一集合；解析失败时也不触碰上次成功的生成物。
   const publicDocs = docs.map((doc) => publicDocument(doc, sections.get(doc.section)));
   const currentFiles = new Set(docs.map((doc) => `${doc.slug}.md`));
   for (const dir of [outputDir, publicSourceDir]) {
     await mkdir(dir, { recursive: true });
-    for (const filename of await readdir(dir)) {
-      if (filename.endsWith('.md') && !currentFiles.has(filename)) await unlink(join(dir, filename));
-    }
+    await cleanGenerated(dir, currentFiles);
   }
-  for (const doc of docs) await writeFile(join(outputDir, `${doc.slug}.md`), doc.markdown);
+  for (const doc of docs) await writeDocument(outputDir, doc.slug, doc.markdown);
   await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups: [...groups.values()] }, null, 2)}\n`);
-  for (const doc of publicDocs) await writeFile(join(publicSourceDir, `${doc.entry.slug}.md`), doc.markdown);
+  for (const doc of publicDocs) await writeDocument(publicSourceDir, doc.entry.slug, doc.markdown);
   await writeFile(join(publicDir, 'docs-index.json'), `${JSON.stringify(publicDocs.map((doc) => doc.entry), null, 2)}\n`);
   const counts = [...sections.values()].sort((a, b) => a.order - b.order)
     .map((section) => `${section.title} ${docs.filter((doc) => doc.section === section.id).length} 篇`);

@@ -4,7 +4,15 @@
     "slug": "cobrowser-web-api",
     "section": "build",
     "title": "Cobrowser Web API",
-    "group": "网页接入",
+    "group": "Cobrowser Web API",
     "order": 10
+  },
+  {
+    "source": "FlopsDesktop/docs/cobrowser-web-api/show-document.md",
+    "slug": "cobrowser-web-api/show-document",
+    "section": "build",
+    "title": "showDocument",
+    "group": "Cobrowser Web API",
+    "order": 20
   }
 ]

@@ -29,7 +29,7 @@ SCAN_DIRS = [ROOT / "docs", ROOT / "backend" / "flops_agent" / "docs"]
 USERDOC_DIR = ROOT / "docs" / "userdoc"
 LINK_RE = re.compile(r"\[(`[^`]+`|[^\]]+)\]\(([^)\s]+)\)")
 PATHLIKE_RE = re.compile(r"[\w./-]+")
-BUILD_ROUTE_RE = re.compile(r"/docs/build/([a-z0-9]+(?:-[a-z0-9]+)*)/?")
+BUILD_ROUTE_RE = re.compile(r"/docs/build/([a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*)/?")
 BUILD_ZONE_HOME = ("/docs/build", "/docs/build/")
 USE_ZONE_HOME = ("/docs", "/docs/")
 # 站点静态资源（构建产物，如 /docs-index.json、/docs-source/xxx.md）：不按仓库文件校验

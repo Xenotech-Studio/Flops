@@ -31,7 +31,7 @@ function DocsSidebar({ activeSlug, groups }) {
                     aria-current={page.slug === activeSlug ? 'page' : undefined}
                     onClick={() => setOpen(false)}
                   >
-                    {page.title}
+                    {group.pages.some((child) => child.slug.startsWith(`${page.slug}/`)) ? '总述' : page.title}
                   </Link>
                 </li>
               ))}
@@ -76,7 +76,8 @@ const markdownComponents = {
 };
 
 export default function Docs({ section: routeSection = 'use' }) {
-  const { slug: routeSlug, area: routeArea } = useParams();
+  const { slug: singleSlug, area: routeArea, '*': nestedSlug } = useParams();
+  const routeSlug = singleSlug || nestedSlug?.replace(/\/$/, '');
   const { pathname, hash } = useLocation();
   const pageRef = useRef(null);
   const areaRef = useRef(null);
@@ -98,6 +99,8 @@ export default function Docs({ section: routeSection = 'use' }) {
   const slug = isSectionHome ? homeDoc?.slug : routeSlug || (section === 'use' ? 'quick-start' : undefined);
   const index = pages.findIndex((page) => page.slug === slug && (!routeArea || page.href === pathname.replace(/\/$/, '')));
   const doc = pages[index];
+  const ancestors = doc ? doc.slug.split('/').slice(0, -1).map((_, i, parts) =>
+    pages.find((page) => page.slug === parts.slice(0, i + 1).join('/'))).filter(Boolean) : [];
   const pageMetadata = docIndex.find((page) => page.slug === doc?.slug && page.section === section);
   const previous = pages[index - 1];
   const next = pages[index + 1];
@@ -175,8 +178,11 @@ export default function Docs({ section: routeSection = 'use' }) {
         <DocsSidebar key={pathname} activeSlug={slug} groups={groups} />
         <main className="docs-main">
           <nav className="docs-breadcrumb" aria-label="文档位置">
-            <Link to={homeHref}>{homeLabel}</Link>
-            {doc ? <span> / {doc.group}</span> : null}
+            <Link to={homeHref}>{ancestors.length ? currentSection?.title : homeLabel}</Link>
+            {ancestors.length ? <>
+              {ancestors.map((parent) => <span key={parent.slug}> / <Link to={parent.href}>{parent.title}</Link></span>)}
+              <span aria-current="page"> / {doc.title}</span>
+            </> : doc ? <span> / {doc.group}</span> : null}
           </nav>
           {pathname === '/docs' || pathname === '/docs/' ? (
             <nav className="docs-routes" aria-label="选择文档路线">
