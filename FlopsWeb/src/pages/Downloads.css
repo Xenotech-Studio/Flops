@@ -1,4 +1,5 @@
 .downloads-page {
+  --page-container: 1100px;
   min-height: 100%;
   max-height: 100%;
   overflow-y: auto;
@@ -53,7 +54,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  max-width: 1100px;
+  max-width: var(--page-container);
   margin: 0 auto 14px;
 }
 
@@ -79,7 +80,7 @@
 }
 
 .downloads-hero {
-  max-width: 1100px;
+  max-width: var(--page-container);
   margin: 0 auto 18px;
   padding: 18px 4px 8px;
 }
@@ -111,7 +112,7 @@
 }
 
 .downloads-error {
-  max-width: 1100px;
+  max-width: var(--page-container);
   margin: 0 auto 14px;
   padding: 12px 14px;
   border-radius: 12px;
@@ -121,7 +122,7 @@
 }
 
 .downloads-grid {
-  max-width: 1100px;
+  max-width: var(--page-container);
   margin: 0 auto;
   display: grid;
   grid-template-columns: repeat(12, 1fr);
@@ -514,4 +515,3 @@ button.downloads-primary {
     grid-template-columns: 1fr 1fr 1fr;
   }
 }
-

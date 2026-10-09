@@ -87,7 +87,9 @@ export default function Docs({ section: routeSection = 'use' }) {
     id: page.section, title: page.section_title, href: page.section_url, order: page.section_order,
   }])).values()].sort((a, b) => a.order - b.order), [docIndex]);
   const sectionHome = sections.find((area) => area.href === pathname.replace(/\/$/, ''));
-  const section = routeArea || sectionHome?.id || routeSection;
+  const section = routeArea
+    ? sections.find((area) => area.href === `/docs/${routeArea}`)?.id
+    : sectionHome?.id || routeSection;
   const currentSection = sections.find((area) => area.id === section);
   const isSectionHome = section !== 'use' && (!routeSlug || Boolean(sectionHome));
   const slug = isSectionHome ? undefined : routeSlug || (section === 'use' ? 'quick-start' : undefined);
@@ -163,7 +165,7 @@ export default function Docs({ section: routeSection = 'use' }) {
             {sections.map((area) => <Link key={area.id} to={area.href} aria-current={area.id === section ? 'page' : undefined}>{area.title}</Link>)}
             {!sections.length ? <span className="docs-index-status" role="status">{indexFailed ? '文档索引暂不可用' : '加载文档索引…'}</span> : null}
           </nav>
-          <button type="button" className="docs-search-trigger" onClick={() => setSearchOpen(true)} disabled={!docIndex.length} aria-keyshortcuts="Meta+K Control+K">
+          <button type="button" className="docs-search-trigger" aria-label="搜索文档" onClick={() => setSearchOpen(true)} disabled={!docIndex.length} aria-keyshortcuts="Meta+K Control+K">
             <Search size={14} aria-hidden="true" /><span>搜索文档</span><kbd>⌘K</kbd>
           </button>
         </div>

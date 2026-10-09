@@ -1,12 +1,16 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
+import docsSections from '../../scripts/docs-sections.json';
 import './PublicHeader.css';
+
+const menuSections = [...docsSections].sort((a, b) => a.order - b.order);
 
 function DocsMenu({ pathname }) {
   const menuRef = useRef(null);
   const inDocs = pathname === '/docs' || pathname.startsWith('/docs/');
-  const inBuild = pathname === '/docs/build' || pathname.startsWith('/docs/build/');
+  const currentSection = menuSections.filter((section) => pathname === section.href || pathname.startsWith(`${section.href}/`))
+    .sort((a, b) => b.href.length - a.href.length)[0];
 
   useEffect(() => {
     const menu = menuRef.current;
@@ -35,8 +39,9 @@ function DocsMenu({ pathname }) {
         文档 <span aria-hidden="true">⌄</span>
       </summary>
       <div className="public-header-docs-menu" id="public-docs-menu" onClick={() => { menuRef.current.open = false; }}>
-        <Link to="/docs" aria-current={inDocs && !inBuild ? 'location' : undefined}>使用 Flops</Link>
-        <Link to="/docs/build" aria-current={inBuild ? 'location' : undefined}>构建与接入</Link>
+        {menuSections.map((section) => (
+          <Link key={section.id} to={section.href} aria-current={currentSection?.id === section.id ? 'location' : undefined}>{section.title}</Link>
+        ))}
       </div>
     </details>
   );

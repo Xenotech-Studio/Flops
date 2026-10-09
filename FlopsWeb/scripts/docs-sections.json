@@ -1,4 +1,6 @@
 [
   { "id": "use", "title": "使用 Flops", "href": "/docs", "order": 10, "kind": "use" },
-  { "id": "build", "title": "构建与接入", "href": "/docs/build", "order": 20, "kind": "contract" }
+  { "id": "build", "title": "开发者", "href": "/docs/build", "order": 20, "kind": "contract" },
+  { "id": "security", "title": "数据安全", "href": "/docs/security", "order": 30, "kind": "use" },
+  { "id": "changelog", "title": "更新内容", "href": "/docs/whats-new", "order": 40, "kind": "use" }
 ]

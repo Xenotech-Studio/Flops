@@ -1,4 +1,5 @@
 .intro-page {
+  --page-container: 1056px;
   height: 100%;
   overflow-y: auto;
   background: var(--color-bg);
@@ -6,9 +7,10 @@
 }
 
 .intro-content {
-  max-width: 1120px;
+  width: calc(100% - 64px);
+  max-width: var(--page-container);
   margin: 0 auto;
-  padding: 0 32px 32px;
+  padding: 0 0 32px;
 }
 
 .intro-hero {
@@ -158,6 +160,7 @@
 
 @media (max-width: 900px) {
   .intro-content {
+    width: auto;
     padding-inline: 20px;
   }
 }

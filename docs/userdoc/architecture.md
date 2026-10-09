@@ -20,7 +20,7 @@ Flops 把对话与任务调度放在服务端，把本地操作交给用户自�
       产品通过执行端与资源节点接入用户自己的机器
 ```
 
-Flops 由 flops-agent 驱动；框架是另一个项目，有自己的仓库、文档站和版本节奏，细节见 [flops-agent 文档](https://flops-agent.xenotech.studio)。 框架站刚上线，仓库仍是私有。
+Flops 由 flops-agent 驱动；框架是另一个项目，有自己的仓库、文档站和版本节奏，细节见 [flops-agent 文档](https://flops-agent.xenotech.studio)。 框架站已上线，仓库已开源（MIT）。
 
 ## Agent 循环在云端运行
 

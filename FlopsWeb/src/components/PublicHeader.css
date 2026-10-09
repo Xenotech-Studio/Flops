@@ -22,10 +22,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  max-width: 1120px;
+  width: calc(100% - 64px);
+  max-width: var(--page-container, 1056px);
   min-height: 64px;
   margin: 0 auto;
-  padding: 12px 32px;
+  padding: 12px 0;
 }
 
 .public-header .public-header-brand {
@@ -129,6 +130,7 @@
 
 @media (max-width: 900px) {
   .public-header-inner {
+    width: auto;
     padding-inline: 20px;
   }
 }

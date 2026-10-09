@@ -43,7 +43,7 @@ function parseDocument(filename, source) {
     throw new Error(`${filename}: order 必须是整数`);
   }
   return {
-    slug: filename.slice(0, -3), section: 'use', title, group, order: Number(rawOrder),
+    slug: filename.slice(0, -3), section: fields.get('section') ?? 'use', title, group, order: Number(rawOrder),
     source: `docs/userdoc/${filename}`,
     // frontmatter 只用于导航，正文保持原样，不进入渲染。
     markdown: source.slice(match[0].length),
@@ -70,7 +70,7 @@ async function readListedDocument(entry) {
 
 function validatePages(docs, sections) {
   const slugs = new Set();
-  const reserved = new Set([...sections.values()].filter((section) => section.href !== '/docs').map((section) => section.id.toLowerCase()));
+  const reserved = new Set([...sections.values()].filter((section) => section.href !== '/docs').map((section) => section.href.slice('/docs/'.length).toLowerCase()));
   for (const doc of docs) {
     if (typeof doc.slug !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(doc.slug) || reserved.has(doc.slug.toLowerCase())) {
       throw new Error(`无效 slug ${JSON.stringify(doc.slug)}：仅允许单段字母、数字、下划线或连字符，区域名称为保留名称`);
@@ -96,12 +96,15 @@ async function syncDocs() {
   const definitions = JSON.parse(await readFile(new URL('./docs-sections.json', import.meta.url), 'utf8'));
   if (!Array.isArray(definitions)) throw new Error('docs-sections.json 必须是区域数组');
   const sections = new Map();
+  const sectionHrefs = new Set();
   for (const section of definitions) {
     if (!section || typeof section.id !== 'string' || !/^[a-z][a-z0-9-]*$/.test(section.id) || sections.has(section.id)
       || typeof section.title !== 'string' || !section.title.trim() || !Number.isSafeInteger(section.order)
-      || section.href !== (section.id === 'use' ? '/docs' : `/docs/${section.id}`)
+      || typeof section.href !== 'string' || sectionHrefs.has(section.href)
+      || (section.id === 'use' ? section.href !== '/docs' : !/^\/docs\/[a-z][a-z0-9-]*$/.test(section.href))
       || !['use', 'contract'].includes(section.kind)) throw new Error('无效或重复的文档区域配置');
     sections.set(section.id, section);
+    sectionHrefs.add(section.href);
   }
   const docs = await Promise.all([
     ...filenames.map(async (filename) => parseDocument(filename, await readFile(join(sourceDir, filename), 'utf8'))),
@@ -130,8 +133,9 @@ async function syncDocs() {
   await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups: [...groups.values()] }, null, 2)}\n`);
   for (const doc of publicDocs) await writeFile(join(publicSourceDir, `${doc.entry.slug}.md`), doc.markdown);
   await writeFile(join(publicDir, 'docs-index.json'), `${JSON.stringify(publicDocs.map((doc) => doc.entry), null, 2)}\n`);
-  const useCount = docs.filter((doc) => doc.section === 'use').length;
-  console.log(`已同步 使用 ${useCount} 篇 / 构建 ${docs.length - useCount} 篇（${groups.size} 个分组），已生成 ${publicDocs.length} 篇公开 Markdown 与 docs-index.json。`);
+  const counts = [...sections.values()].sort((a, b) => a.order - b.order)
+    .map((section) => `${section.title} ${docs.filter((doc) => doc.section === section.id).length} 篇`);
+  console.log(`已同步 ${counts.join(' / ')}（${groups.size} 个分组），已生成 ${publicDocs.length} 篇公开 Markdown 与 docs-index.json。`);
 }
 
 syncDocs().catch((error) => {

@@ -31,6 +31,9 @@ LINK_RE = re.compile(r"\[(`[^`]+`|[^\]]+)\]\(([^)\s]+)\)")
 PATHLIKE_RE = re.compile(r"[\w./-]+")
 BUILD_ROUTE_RE = re.compile(r"/docs/build/([a-z0-9]+(?:-[a-z0-9]+)*)/?")
 BUILD_ZONE_HOME = ("/docs/build", "/docs/build/")
+USE_ZONE_HOME = ("/docs", "/docs/")
+# 站点静态资源（构建产物，如 /docs-index.json、/docs-source/xxx.md）：不按仓库文件校验
+SITE_ASSET_RE = re.compile(r"^/[^\s]*\.(?:json|txt|xml|svg|png|ico|webmanifest|md)$")
 DOCS_MANIFEST = ROOT / "FlopsWeb" / "scripts" / "docs-sources.json"
 
 
@@ -93,6 +96,10 @@ def main() -> int:
                     where = f"{md.relative_to(ROOT)}:{i + 1}"
                     if md.is_relative_to(USERDOC_DIR) and rel in BUILD_ZONE_HOME:
                         return m.group(0)  # 构建区首页由前端渲染，没有对应 md
+                    if md.is_relative_to(USERDOC_DIR) and rel in USE_ZONE_HOME:
+                        return m.group(0)  # 使用区首页由前端渲染（列出区内页面），没有对应 md
+                    if SITE_ASSET_RE.match(rel):
+                        return m.group(0)  # 站点静态资源（构建产物），不在这里校验
                     if md.is_relative_to(USERDOC_DIR) and build_route:
                         path = build_sources.get(build_route.group(1))
                         if path is None:
