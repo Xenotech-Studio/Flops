@@ -83,4 +83,4 @@ Flops **不会**自动把任何目录变成工作区根——这一步永远由�
 
 ---
 
-想让你的网页接入 Flops？参阅 [Cobrowser Web API：网页与 Flops 互通](/docs/build/cobrowser-web-api)。
+想让你的网页接入 Flops？参阅 [初识 Cobrowser Web API](/docs/build/cobrowser-web-api)。

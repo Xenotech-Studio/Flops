@@ -3,7 +3,7 @@
     "source": "FlopsDesktop/docs/cobrowser-web-api.md",
     "slug": "cobrowser-web-api",
     "section": "build",
-    "title": "Cobrowser Web API",
+    "title": "初识 Cobrowser Web API",
     "group": "Cobrowser Web API",
     "order": 10
   },
@@ -11,7 +11,7 @@
     "source": "FlopsDesktop/docs/cobrowser-web-api/show-document.md",
     "slug": "cobrowser-web-api/show-document",
     "section": "build",
-    "title": "跳转到本地文件",
+    "title": "API：跳转到本地文件",
     "group": "Cobrowser Web API",
     "order": 20
   },
@@ -19,7 +19,7 @@
     "source": "FlopsDesktop/docs/cobrowser-web-api/insert-reference.md",
     "slug": "cobrowser-web-api/insert-reference",
     "section": "build",
-    "title": "引用内容到聊天",
+    "title": "API：引用内容到聊天",
     "group": "Cobrowser Web API",
     "order": 30
   }
