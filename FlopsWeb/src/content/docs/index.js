@@ -1,6 +1,6 @@
 import metadata from './_meta.json';
 
-const markdownFiles = import.meta.glob('./*.md', { query: '?raw', import: 'default', eager: true });
+const markdownFiles = import.meta.glob('./**/*.md', { query: '?raw', import: 'default', eager: true });
 
 export const DOC_GROUPS = metadata.groups;
 

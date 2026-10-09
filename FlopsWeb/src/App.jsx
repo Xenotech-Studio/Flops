@@ -140,7 +140,7 @@ function AppRoutes() {
       <Route path="/intro" element={<Intro />} />
       <Route path="/docs" element={<Docs />} />
       <Route path="/docs/build" element={<Docs section="build" />} />
-      <Route path="/docs/build/:slug" element={<Docs section="build" />} />
+      <Route path="/docs/build/*" element={<Docs section="build" />} />
       <Route path="/docs/:slug" element={<Docs />} />
       <Route path="/docs/:area/:slug" element={<Docs />} />
       <Route
