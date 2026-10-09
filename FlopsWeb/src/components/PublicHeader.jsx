@@ -1,51 +1,7 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
-import docsSections from '../../scripts/docs-sections.json';
 import './PublicHeader.css';
-
-const menuSections = [...docsSections].sort((a, b) => a.order - b.order);
-
-function DocsMenu({ pathname }) {
-  const menuRef = useRef(null);
-  const inDocs = pathname === '/docs' || pathname.startsWith('/docs/');
-  const currentSection = menuSections.filter((section) => pathname === section.href || pathname.startsWith(`${section.href}/`))
-    .sort((a, b) => b.href.length - a.href.length)[0];
-
-  useEffect(() => {
-    const menu = menuRef.current;
-    const onOutside = (event) => {
-      if (!menu.contains(event.target)) menu.open = false;
-    };
-    const onEscape = (event) => {
-      if (event.key !== 'Escape' || !menu.open) return;
-      event.preventDefault();
-      menu.open = false;
-      if (menu.contains(document.activeElement)) menu.querySelector('summary').focus();
-    };
-    document.addEventListener('pointerdown', onOutside);
-    document.addEventListener('keydown', onEscape);
-    return () => {
-      document.removeEventListener('pointerdown', onOutside);
-      document.removeEventListener('keydown', onEscape);
-    };
-  }, []);
-
-  return (
-    <details className="public-header-docs" ref={menuRef} onBlur={(event) => {
-      if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
-    }}>
-      <summary className="public-header-link" aria-current={inDocs ? 'page' : undefined} aria-controls="public-docs-menu">
-        文档 <span aria-hidden="true">⌄</span>
-      </summary>
-      <div className="public-header-docs-menu" id="public-docs-menu" onClick={() => { menuRef.current.open = false; }}>
-        {menuSections.map((section) => (
-          <Link key={section.id} to={section.href} aria-current={currentSection?.id === section.id ? 'location' : undefined}>{section.title}</Link>
-        ))}
-      </div>
-    </details>
-  );
-}
 
 export default function PublicHeader() {
   const { user } = useAuthContext();
@@ -79,7 +35,7 @@ export default function PublicHeader() {
       const current = scrollTop();
       const delta = current - previous;
       previous = current;
-      if (current < 40 || header.querySelector(':focus-visible, .public-header-docs[open]')) {
+      if (current < 40 || header.querySelector(':focus-visible')) {
         reveal();
         return;
       }
@@ -138,7 +94,7 @@ export default function PublicHeader() {
       <div className="public-header-inner">
         <Link className="public-header-brand" to="/intro">Flops</Link>
         <nav className="public-header-nav" aria-label="产品导航">
-          <DocsMenu key={pathname} pathname={pathname} />
+          <Link className="public-header-link" to="/docs" aria-current={pathname === '/docs' || pathname.startsWith('/docs/') ? 'page' : undefined}>文档</Link>
           <Link className="public-header-link" to="/download">下载</Link>
           <a className="public-header-link" href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">框架</a>
           <Link className="public-header-entry" to={user ? '/' : '/login'}>{user ? '进入应用' : '登录 / 进入'}</Link>
