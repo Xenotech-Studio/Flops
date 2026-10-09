@@ -19,8 +19,24 @@
     "source": "FlopsDesktop/docs/cobrowser-web-api/insert-reference.md",
     "slug": "cobrowser-web-api/insert-reference",
     "section": "build",
-    "title": "API：引用内容到聊天",
+    "title": "API：引用内容到对话",
     "group": "Cobrowser Web API",
     "order": 30
+  },
+  {
+    "source": "FlopsResourceNode/docs/resource-node.md",
+    "slug": "resource-node",
+    "section": "build",
+    "title": "接本机能力",
+    "group": "资源节点",
+    "order": 100
+  },
+  {
+    "source": "FlopsResourceNode/docs/resource-node/wechat-listen.md",
+    "slug": "resource-node/wechat-listen",
+    "section": "build",
+    "title": "微信新消息监听",
+    "group": "资源节点",
+    "order": 110
   }
 ]
