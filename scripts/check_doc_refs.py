@@ -11,7 +11,7 @@
 - 链接文字本身像路径（`docs/x.md`、`x.py`、`dir/`）的是普通文件链接，只查文件存在；
 - http(s) / mailto / 页内锚点跳过；
 - docs/userdoc/ 中的 /docs/<slug> 站内链接按同目录 <slug>.md 校验；
-- 指向未检出的 git 子模块内的路径跳过（本机没法验）。
+- 指向 git 子模块内的路径一律跳过并汇总提示（父仓无法可靠校验）。
 
 扫描范围：docs/**/*.md、backend/flops_agent/docs/**/*.md。pre-commit 与 CI 共用本脚本。
 退出码：0 通过；1 有失败（逐条打印 md:行号 → 原因）。
@@ -59,16 +59,18 @@ def _submodule_paths() -> list[Path]:
     gm = ROOT / ".gitmodules"
     if not gm.exists():
         return []
-    return [ROOT / m.group(1).strip() for m in re.finditer(r"^\s*path\s*=\s*(.+)$", gm.read_text(), re.M)]
+    # 暂存区快照会把子模块软链到真实检出；与引用目标一样 resolve，保持路径坐标一致。
+    return [(ROOT / m.group(1).strip()).resolve() for m in re.finditer(r"^\s*path\s*=\s*(.+)$", gm.read_text(), re.M)]
 
 
-def _in_unchecked_submodule(path: Path, subs: list[Path]) -> bool:
+def _in_submodule(path: Path, subs: list[Path]) -> bool:
+    path = path.resolve()
     for s in subs:
         try:
             path.relative_to(s)
         except ValueError:
             continue
-        return not any(s.iterdir()) if s.is_dir() else True
+        return True
     return False
 
 
@@ -79,14 +81,14 @@ def main() -> int:
     subs = _submodule_paths()
     build_sources = _build_zone_sources()
     failures: list[str] = []
-    checked = fixed = 0
+    checked = fixed = skipped = 0
     for d in SCAN_DIRS:
         for md in sorted(d.rglob("*.md")):
             lines = md.read_text(encoding="utf-8").splitlines(keepends=True)
             changed = False
             for i, line in enumerate(lines):
                 def repl(m: "re.Match[str]") -> str:
-                    nonlocal checked, fixed
+                    nonlocal checked, fixed, skipped
                     text, target = m.group(1), m.group(2)
                     if target.startswith(("http://", "https://", "#", "mailto:")):
                         return m.group(0)
@@ -109,7 +111,8 @@ def main() -> int:
                         path = USERDOC_DIR / f"{route.group(1)}.md"
                     else:
                         path = (md.parent / rel).resolve()
-                    if _in_unchecked_submodule(path, subs):
+                    if _in_submodule(path, subs):
+                        skipped += 1
                         return m.group(0)
                     if not path.exists():
                         failures.append(f"{where} → 文件不存在: {rel}")
@@ -145,6 +148,8 @@ def main() -> int:
                 md.write_text("".join(lines), encoding="utf-8")
     for f in failures:
         print("✗", f)
+    if skipped:
+        print(f"跳过 {skipped} 处子模块内引用（无法从父仓校验）")
     tail = f"，--fix 回写 {fixed} 处行号" if args.fix else ""
     print(f"{'✗' if failures else '✓'} 文档引用校验：{checked} 处片段引用，{len(failures)} 处失败{tail}")
     return 1 if failures else 0
