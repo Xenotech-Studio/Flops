@@ -1,5 +1,6 @@
-import { memo } from 'react';
-import { MarkdownContent, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
+import { memo, useMemo } from 'react';
+import { ConversationDefaultExecutorContext, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
+import AssistantMarkdownWithRefs from '../flops-chat-ui/AssistantMarkdownWithRefs.jsx';
 import VirtualMessageList from './VirtualMessageList.jsx';
 import ThinkingBlock from './ThinkingBlock.jsx';
 import TaskEventCard from './TaskEventCard.jsx';
@@ -94,6 +95,10 @@ function ChatMessagesThreadInner({
   onOpenSubagentView,
   onOpenConversation,
 }) {
+  const referenceExecutorContext = useMemo(
+    () => ({ executorDeviceNames: conversation?.executor_device_names }),
+    [conversation?.executor_device_names],
+  );
   const canContinueAgentTail =
     messages.length > 0 && messages[messages.length - 1]?.role === 'assistant';
   /** 继续生成时：不另起底部气泡，流式区段接到最后一条助手内 */
@@ -131,7 +136,7 @@ function ChatMessagesThreadInner({
           onContextMenu={onBlockContextMenu}
           data-llm-index={block.llm_index != null ? block.llm_index : undefined}
         >
-          <MarkdownContent
+          <AssistantMarkdownWithRefs
             text={block.content}
             showCopyButton={regenOpts?.showCopyButton ?? false}
             showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
@@ -237,7 +242,7 @@ function ChatMessagesThreadInner({
   };
 
   return (
-    <>
+    <ConversationDefaultExecutorContext.Provider value={referenceExecutorContext}>
       {conversationFetchLoading && conversationId ? (
         <div className="conversation-thread-loading" aria-busy="true" aria-label="加载对话">
           <div className="conversation-thread-loading-spinner" />
@@ -289,7 +294,7 @@ function ChatMessagesThreadInner({
         />
       )}
       <div ref={messagesEndRef} />
-    </>
+    </ConversationDefaultExecutorContext.Provider>
   );
 }
 
