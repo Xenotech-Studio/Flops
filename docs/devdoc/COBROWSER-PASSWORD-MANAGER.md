@@ -79,7 +79,25 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 
 聚焦仅提示，不自动填；用户点击账号才授权。每次绑定实际 WebContents、主 frame、文档随机 token、origin 和导航 generation；导航/销毁使未完成授权失效，填充前重新校验，DOM 目标被替换则重新选择。程序化设置原生 value setter 后派发 input/change；网站可能拒绝合成事件，不能保证全站兼容。
 
-保存：用户点击工具栏钥匙图标，可选择“下次提交时询问保存”（仅本页，两分钟有效），或“保存当前输入…”。捕获后只暂存在主进程内存，两分钟超时/关闭确认窗口/锁屏清除。submit 不等于成功，必须再次明确确认保存/更新，取消不覆盖原记录；同 origin+username 更新同一条记录。当前支持顶层唯一表单 submit，SPA 没有 submit 时用手动捕获；自动页面变化成功识别尚未实现。不向 Agent/中继上传捕获值、不记录到对话，但没有阻止其独立读取网页。
+保存（自动检测，仍需确认）：隔离 preload 在可信 submit、登录/继续按钮点击、输入框 Enter 的捕获阶段，先读取唯一受支持表单的值；主进程按实际主 frame、文档 token 与 HTTPS origin 验证，不接受网页声称的 origin。普通页面不持续扫描；存在候选时每 300ms 采样一次布尔 DOM 信号。
+
+- **导航型**：同 origin URL 改变，页面加载完成，可见密码框消失、无可见错误/验证码字段，且目标路径不是 login/auth/verify/MFA/error/reset/register 等，连续稳定 2.5 秒后提示。
+- **SPA 型**（包括 URL 未变）：同样要求表单消失、没有错误/验证码，并出现提交前不存在的明确“Log out / Sign out / 退出登录 / 登出”控件，稳定 2.5 秒。仅头像、账号文字或表单消失不足以判成功。站内 URL 改变的 SPA 适用导航型规则。
+- **失败/清理**：出现可识别的可见错误（role=alert、aria-invalid、常见 error 类）后丢弃；导航后密码框持续存在 2.5 秒、原页面持续存在 8 秒也丢弃；跨 origin 导航立即丢弃；其余未决候选最长 30 秒。销毁、锁屏/挂起清空；JS 无法保证物理内存擦除。
+- **多步登录**：只在账号步骤提交/继续时保留同 origin 的 autocomplete=username 或 email 值，最长两分钟；密码步骤提交才创建候选。跨站流程、未标注的用户名步骤可能漏检，手动入口兜底。
+- **去重**：一次候选只产生一次提示；同标签、同凭据两分钟抑制重复（包括取消、关闭提示），仅存随机会话 HMAC 指纹。成功后才在本机解锁密码库比较；同 origin+username 且密码未变不打扰，变更只提示更新，绝不自动覆盖。安全存储不可用时自动提示静默跳过，手动入口显示错误。其他标签已有确认时不覆盖该确认。
+- **确认与兜底**：复用 chrome view 保存/更新界面，候选确认阶段最长两分钟，取消/关闭/锁屏清除；保留钥匙 → “保存当前输入…”，移除“下次提交时询问保存”开关。
+
+这是启发式，**不是服务器认证成功证明**：自定义错误 DOM、没有密码框的失败中转页、延迟超过稳定窗口的错误仍可能误提示；慢登录、SSO、验证码、多 iframe、shadow DOM、非标准提交及非中英文退出控件可能漏提示。Cookie/session 变化不参与判定（失败/分析请求也会写 Cookie），也不读取 Cookie 内容。用户必须核对确认，不将“识别成功”作为任何访问授权。不向 Agent/中继上传捕获值、不写进对话；仍不阻断其独立读取页面。
+
+
+自动检测验证（2026-10-10）：
+
+- `node --test scripts/test-login-attempt.js scripts/test-password-vault.js`：9 项通过（判定稳定性、失败/跨站/验证码、用户名步骤、TTL/重复提交及加密库回归）。
+- `npx electron scripts/probe-password-auto.js`：临时 profile + 实际隔离 preload/IPC/chrome view/OS safeStorage，导航成功、SPA 更新、未变密码不提示、取消后抑制、错误提示拒绝、回登录页拒绝、多步导航账号传递均通过。
+- `npx electron scripts/probe-password-ui.js`：手动保存/确认/填充/删除、隔离通道、跨站拒填、锁屏回归通过。
+- `--real-site` 尝试公开练习站点 the-internet.herokuapp.com（只用公开测试凭据）：Electron TLS 握手失败/20 秒加载超时，**未验证真实公网提交闭环**，不将本地 HTTPS fixture 视为全站兼容证明。另跑原有 `probe-password-manager.js --real-sites`，GitHub 真实登录页的识别与虚构凭据填入通过，未提交该站表单。
+- webpack development 与所有改动 JS 的 `node --check` 通过。后端全量测试受既有测试配置影响（收集阶段 30 项错误）；server golden 缺测试 transport key 配置，steward golden 通过；本轮未改后端或读取真实密钥。
 
 ## 7. 跨机与未来可选私人登录模式
 
@@ -107,7 +125,7 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 
 实现：`FlopsDesktop/main/passwords/PasswordVault.js`、`passwordManager.js`，以及 `bridge/cobrowser-passwords.*` 可信管理 UI。browserView 通过 Electron 40 session.registerPreloadScript 注册隔离 preload，与已有 reference preload 共存；工具栏经专用本机 IPC 打开独立 chrome WebContentsView。未增加中继命令。
 
-本机入口：工具栏钥匙图标 → 当前输入捕获/下次提交捕获 → 确认保存或更新；相同 origin 账号可点填充；管理支持显示 15 秒/隐藏/删除二次确认。锁屏或挂起关闭管理视图并清除解密缓存；重新打开按 OS safeStorage 解锁，不新增主密码。库文件：Electron userData/cobrowser-password-vault.json。
+本机入口：工具栏钥匙图标 → 手动当前输入捕获（或登录成功自动提示） → 确认保存或更新；相同 origin 账号可点填充；管理支持显示 15 秒/隐藏/删除二次确认。锁屏或挂起关闭管理视图并清除解密缓存；重新打开按 OS safeStorage 解锁，不新增主密码。库文件：Electron userData/cobrowser-password-vault.json。
 
 本轮证据（macOS / Electron 40）：
 
