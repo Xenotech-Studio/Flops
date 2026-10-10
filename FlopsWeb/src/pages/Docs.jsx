@@ -31,7 +31,7 @@ function DocsSidebar({ activeSlug, groups }) {
                     aria-current={page.slug === activeSlug ? 'page' : undefined}
                     onClick={() => setOpen(false)}
                   >
-                    {group.pages.some((child) => child.slug.startsWith(`${page.slug}/`)) ? '总述' : page.title}
+                    {page.title}
                   </Link>
                 </li>
               ))}

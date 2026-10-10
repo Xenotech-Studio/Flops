@@ -13,7 +13,7 @@ dist-ssr
 *.local
 
 # 由 userdoc 与发布清单生成，正文只维护真源。
-/src/content/docs/*.md
+/src/content/docs/**/*.md
 /src/content/docs/_meta.json
 /public/docs-source/
 /public/docs-index.json
