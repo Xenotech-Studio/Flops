@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import './Downloads.css';
+import ThemeToggleButton from '../components/ThemeToggleButton.jsx';
 
 const API_RN_DESKTOP_RELEASES = '/api/resource-node-update/releases';
 const API_RN_CLI_INFO = '/api/resource-node-cli/info';
@@ -120,6 +121,7 @@ export default function DownloadFrn() {
           返回对话
         </button>
         <div className="downloads-topbar-spacer" />
+        <ThemeToggleButton />
       </div>
 
       <div className="downloads-hero">
