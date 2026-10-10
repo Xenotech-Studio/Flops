@@ -42,7 +42,7 @@ safeStorage 只提供本机静态保护，不保证对同用户恶意进程安�
 
 ## 3. 对外安全边界（本机版）
 
-> 网页没有读取或枚举密码库的接口，也不能请求其他站点的密码。填充按精确 origin 匹配，仅在用户从本机可信界面选择账号后执行。密码库文件中的账号、密码与记录数据密钥均以密文保存，不主动把明文凭据写入磁盘或日志。
+> 网页没有读取或枚举密码库的接口，也不能请求其他站点的密码。填充按精确 origin 匹配，仅在用户从工具栏管理界面或字段候选中主动选择账号后执行。密码库文件中的账号、密码与记录数据密钥均以密文保存，不主动把明文凭据写入磁盘或日志。
 >
 > 本版本没有私人登录模式。用户登录期间，已有权限的 Agent 与远端查看方仍能看到并操作页面，包括输入过程；具备页面脚本读取能力的 Agent 可能读到填写值，即使屏幕显示的是密码圆点。本产品在这一点没有“防 AI 偷看”的额外优势，可类比 Chrome 加 Agent 插件的访问模型，但不代表两者整体安全性等同。
 >
@@ -66,8 +66,8 @@ safeStorage 只提供本机静态保护，不保证对同用户恶意进程安�
 ## 5. 三层实现与数据格式
 
 1. 主进程 `PasswordService`：密码库加密存储、精确 origin 筛选、用户授权、文档/帧身份绑定与锁定。私人登录状态仅保留未接入的原型。主进程验证 IPC sender/senderFrame，不信任页面传来的 origin 或权限。
-2. 网页专用 sandbox preload：contextIsolation=true、nodeIntegration=false；只做顶层表单识别及一次性填充，不 exposeInMainWorld，不使用可伪造的 console/postMessage 作为权限通道，不提供枚举密码库 API。主进程通过 WebFrameMain.send 与 preload 的 ipcRenderer 私有收发通信。
-3. 独立 chrome view：可信账号选择、保存/更新确认、管理删除 UI。页面内 DOM 浮层可被网站观察与干扰，MVP 不用它承载凭据选择或授权。
+2. 网页专用 sandbox preload：contextIsolation=true、nodeIntegration=false；执行顶层表单识别、本站字段提示及一次性填充，不 exposeInMainWorld，不使用可伪造的 console/postMessage 作为权限通道，不提供枚举密码库 API。主进程通过 WebFrameMain.send 与 preload 的 ipcRenderer 私有收发通信。
+3. 独立 chrome view：保存/更新专用确认、管理删除与工具栏填充兜底。字段候选由隔离 preload 的封闭 Shadow DOM 浮层展示；页面可检测/干扰它，不将它视为可信浏览器 chrome。凭据授权和精确 origin 校验仍在主进程。
 
 数据格式 v1：vaultId、keyId、schemaVersion、包裹列表；每条 entryId/revision/nonce/ciphertext/tag。随机 96 位 nonce、AES-256-GCM；AAD 绑定 vaultId/entryId/schemaVersion/revision。origin、username、password、时间等业务内容放入密文。包裹项区分 safeStorage-local 与未来 kuser-aes-gcm，不把任意公钥包裹作为 IPC 能力。当前实现 PasswordVault：safeStorage-local 包裹 K_vault；dataKeyWrap 用 K_vault 包裹 K_data，AAD 为 `[1,vaultId,keyId,"data-key"]`；条目由 K_data 加密。写入临时文件仅含密文，0600 权限、fsync 后原子替换；损坏、认证失败、不可用 OS 密钥库均拒绝覆盖。
 
@@ -75,9 +75,15 @@ safeStorage 只提供本机静态保护，不保证对同用户恶意进程安�
 
 精确 origin = scheme + host + 有效 port；只接受 HTTPS（探针允许 loopback HTTP），eTLD+1 仅分组不授权。显示规范化主机名/必要时 Punycode；不同子域、协议、端口不互填。
 
-MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/email/text；拒绝隐藏、disabled、readonly、含多个密码字段的歧义表单、注册/new-password 和跨 origin action。多表单交由可信 UI 明确选择；SPA 在用户操作时重新扫描，DOM ready/MutationObserver/focus 可用于后续提示。iframe（含同域）及 shadow DOM 首版不支持，不以顶层 origin 代替 frame origin。
+MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/email/text；拒绝隐藏、disabled、readonly、含多个密码字段的歧义表单、注册/new-password 和跨 origin action。字段提示绑定当前聚焦字段所属表单；工具栏填充目前要求唯一可识别表单。SPA 在聚焦/用户操作时重新扫描，MutationObserver 负责浮层生命周期。iframe（含同域）及 shadow DOM 首版不支持，不以顶层 origin 代替 frame origin。
 
-聚焦仅提示，不自动填；用户点击账号才授权。每次绑定实际 WebContents、主 frame、文档随机 token、origin 和导航 generation；导航/销毁使未完成授权失效，填充前重新校验，DOM 目标被替换则重新选择。程序化设置原生 value setter 后派发 input/change；网站可能拒绝合成事件，不能保证全站兼容。
+填充交互：**字段级提示 + 工具栏兜底**。聚焦受支持的用户名/密码输入框时，只在精确 origin 有已保存账号的情况下显示候选及“管理密码…”入口。用户点击候选或方向键选择后回车才填充，不自动填写。失焦、Esc、点别处、字段删除/隐藏、窗口失焦、导航或 30 秒超时收起。滚动/缩放时重新定位，空间不足向字段上方展开。多账号完整列出，长列表内部滚动。
+
+选择页内方案的理由：可直接使用字段 viewport rect、原生滚动/DOM 生命周期，无需改动跨设备帧管线或将坐标换算成主窗口/屏幕坐标。原生 view 在页面隔离上更强，但需处理 WebContentsView 偏移、缩放、遮挡、切标签和多屏；后续可替换展示层。
+
+页内浮层采用随机名称的固定定位节点、封闭 Shadow DOM 和独立构造样式表，使用 popover 顶层以减少裁剪/普通网页遮挡，不占页面布局。**页面仍能检测、删除、移动浮层或伪造外观；Shadow DOM/随机名称不是安全边界，也不能承诺防点击劫持。** 仅把本站账号名及不透明条目 ID 发到隔离 preload，不发送密码列表；不公开主世界接口，不接受脚本合成点击。点击检查可信事件、当前聚焦字段与点击位置；主进程校验当前主 frame、文档 token、origin、导航 generation、候选 ID 集合及 30 秒一次性 focus 授权，再读取单条密码。不同 origin 永不互填。网站仍可读取最终填入的本次密码；Agent/远端访问边界不变。
+
+填充前及用户名 input/change 回调后再次检查字段身份、可见可编辑状态、form action 和焦点；导航/销毁/DOM 替换使旧选择失效。密码框替换时拒填，用户可使用工具栏重新选择。页面可能拒绝合成 input/change，不保证全站兼容。iframe 与 shadow DOM 内的登录字段仍不支持。
 
 保存（自动检测，仍需确认）：隔离 preload 在可信 submit、登录/继续按钮点击、输入框 Enter 的捕获阶段，先读取唯一受支持表单的值；主进程按实际主 frame、文档 token 与 HTTPS origin 验证，不接受网页声称的 origin。普通页面不持续扫描；存在候选时每 300ms 采样一次布尔 DOM 信号。
 
@@ -86,10 +92,16 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 - **失败/清理**：出现可识别的可见错误（role=alert、aria-invalid、常见 error 类）后丢弃；导航后密码框持续存在 2.5 秒、原页面持续存在 8 秒也丢弃；跨 origin 导航立即丢弃；其余未决候选最长 30 秒。销毁、锁屏/挂起清空；JS 无法保证物理内存擦除。
 - **多步登录**：只在账号步骤提交/继续时保留同 origin 的 autocomplete=username 或 email 值，最长两分钟；密码步骤提交才创建候选。跨站流程、未标注的用户名步骤可能漏检，手动入口兜底。
 - **去重**：一次候选只产生一次提示；同标签、同凭据两分钟抑制重复（包括取消、关闭提示），仅存随机会话 HMAC 指纹。成功后才在本机解锁密码库比较；同 origin+username 且密码未变不打扰，变更只提示更新，绝不自动覆盖。安全存储不可用时自动提示静默跳过，手动入口显示错误。其他标签已有确认时不覆盖该确认。
-- **确认与兜底**：复用 chrome view 保存/更新界面，候选确认阶段最长两分钟，取消/关闭/锁屏清除；保留钥匙 → “保存当前输入…”，移除“下次提交时询问保存”开关。
+- **确认与兜底**：chrome view 专用保存/更新界面与管理列表分开展示，显示实际 HTTPS origin（不信任网页标题）、账号、默认固定打码密码；点击显示仅临时展示 15 秒，失焦重新打码。按钮为“保存/更新密码”“不保存”“此网站永不询问”；自动提示确认/拒绝后关闭，手动捕获后返回管理页。永不询问按精确 origin 持久保存，可在管理页恢复，不删除已有账号、不禁止主动填充；它只抑制自动保存提示，手动捕获仍可用。偏好使用数据密钥 AES-GCM 加密，AAD `[1,vaultId,keyId,"preferences"]`，旧 v1 无此可选字段时视为空列表。候选确认阶段最长两分钟，取消/关闭/锁屏清除；保留钥匙 → “保存当前输入…”，移除“下次提交时询问保存”开关。
 
 这是启发式，**不是服务器认证成功证明**：自定义错误 DOM、没有密码框的失败中转页、延迟超过稳定窗口的错误仍可能误提示；慢登录、SSO、验证码、多 iframe、shadow DOM、非标准提交及非中英文退出控件可能漏提示。Cookie/session 变化不参与判定（失败/分析请求也会写 Cookie），也不读取 Cookie 内容。用户必须核对确认，不将“识别成功”作为任何访问授权。不向 Agent/中继上传捕获值、不写进对话；仍不阻断其独立读取页面。
 
+
+字段提示与保存专用界面验证（2026-10-10）：
+
+- `scripts/probe-password-fields.js`：独立临时 profile，真实 OS safeStorage、隔离 preload/IPC、CDP 可信鼠标/键盘输入。覆盖无凭据/跨 origin 不提示、多账号选择、input 事件、Esc/失焦/点外部、脚本 click 无效、删除字段/浮层及替换 body、管理入口、打码/显示/失焦隐藏、永不询问加密重启/抑制自动提示/恢复。截图人工检查通过。使用 CDP 焦点模拟避免探针抢占用户窗口。
+- `scripts/test-password-vault.js` 与 `scripts/test-login-attempt.js` 共 10 项通过，包括新增偏好加密/重启/损坏拒绝测试；原自动保存及管理 UI 探针回归通过。
+- webpack development、所有改动 JS 的 `node --check` 通过。本轮没有新增 browser 中继命令，没有修改帧管线；修改主进程/session preload，需重启 Electron。
 
 自动检测验证（2026-10-10）：
 
@@ -101,7 +113,7 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 
 ## 7. 跨机与未来可选私人登录模式
 
-当前：密码只在页面所在设备解密，只填本机页面。远端标签禁用本机密码按钮，用户需要到页面所在设备操作；不通过浏览器中继发送密码或根密钥。**不改变现有 Agent/远端页面访问权限。**
+当前：密码只在页面所在设备解密，只填本机页面。远端标签仍禁用查看端工具栏的本机密码按钮，不通过浏览器中继增加密码/根密钥传输 API。页内浮层属于执行端页面，会进入现有远端帧；已有 Agent/远端输入权限也可能选择候选，届时在页面所在设备解密填入，不能声称只允许本地物理用户触发。**不改变现有 Agent/远端页面访问权限。**
 
 私人登录模式为未来可选项，未实施、不阻塞本轮交付。将来若用户需要“授权 AI 代办但不让 AI 读取登录凭据”，再考虑它。保留的 guard 原型不构成生产保护。
 
