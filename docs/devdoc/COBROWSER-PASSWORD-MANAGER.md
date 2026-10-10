@@ -1,6 +1,6 @@
 # Cobrowser 密码管理与自动填充
 
-> 状态：架构决策已接受；第一阶段为独立可行性原型，尚未接入生产浏览器或开放真实密码保存。
+> 状态：本机功能闭环已接入，待小范围内测；私人登录模式降级为未来可选项，未实施。
 > 更新：2026-10-10。本文持续维护现状、决策、边界、实现与验收记录；不得将目标能力写成已上线保证。
 > 对话密钥现状见 [ENCRYPTION.md](./ENCRYPTION.md)；浏览器资源与中继见 [cobrowser 架构](../../FlopsDesktop/docs/cobrowser-architecture.md)。
 
@@ -29,26 +29,28 @@
 ```text
 登录密码 → KDK → K_user（本机 safeStorage 保护，不再明文落盘）
                     ├─ K_conv / K_agent → 按需交给云端运行
-                    └─ K_vault → 仅由密码管理模块使用，永不给 Agent
+                    └─ K_vault → K_data（记录数据密钥）→ 仅由密码管理模块使用，不提供给 Agent 的取钥 API
 ```
 
 K_vault 必须保留：独立随机 256 位数据密钥，未来可换包裹方式或加独立口令，不必为单纯换包裹重加密全部条目。若旧 K_vault 已泄漏，重包不能撤销旧副本，需另行换数据密钥并重加密。
 
 必须完成的本机迁移：当前 K_user 在 python_core 会话 JSON 与 renderer localStorage 中以 Base64 明文保存，Base64 不是加密。迁移到主进程/受限本机密钥模块的 safeStorage 包裹；解锁后不能把根密钥重新交给 renderer/通用 core。聊天只获得获授权的子密钥。此改造涉及现有聊天调用，不能通过删除 localStorage 一步完成。
 
-首版本机库可先由 safeStorage 包裹 K_vault，保留 key ID、版本与多包裹结构；根密钥迁移及同步接入完成后再增加 K_user 包裹。此阶段不得宣称 K_user 已完成加固。
+当前本机库由 safeStorage 包裹 K_vault，K_vault 用 AES-GCM 包裹独立 K_data，K_data 加密条目。保留 key ID、版本与多包裹结构；未来用 K_user 增加跨设备包裹，不伪造已有账户 K_user 集成。现有聊天 K_user 的 JSON/localStorage 明文副本本轮不迁移，列为独立待办；此阶段不得宣称整个应用的密钥均已加固。
 
 safeStorage 只提供本机静态保护，不保证对同用户恶意进程安全。Linux 无可用密钥库或 backend 为 basic_text 时拒绝持久保存，绝不静默降级；macOS Touch ID 可作操作确认，不等于自动对每次解密实施硬件访问控制。锁屏清理缓存，重启重新解锁。JS/IPC 无法承诺物理内存绝对擦除；避免日志、剪贴板、临时文件，控制明文存活时间并审查崩溃转储。
 
-## 3. 对外安全边界（上线验收通过后适用）
+## 3. 对外安全边界（本机版）
 
-可引用的目标说明：
-
-> 网页不能枚举或读取密码库，也不能请求其他站点的密码。密码按精确 origin 匹配，只有用户在可信界面选择并确认后才填入。私人登录期间，产品内的 Agent 和远端浏览器通道无法读取、截图或操作受保护页面。密码库在本机加密保存。
+> 网页没有读取或枚举密码库的接口，也不能请求其他站点的密码。填充按精确 origin 匹配，仅在用户从本机可信界面选择账号后执行。密码库文件中的账号、密码与记录数据密钥均以密文保存，不主动把明文凭据写入磁盘或日志。
 >
-> 填入的网站能够读取本次填入的密码；隔离世界隔离脚本变量和接口，不隔离共享 DOM。云端运行对话时可以取得 K_conv/K_agent，因此对话内容不是对服务端保密的端到端加密。官方保留 K_user 恢复能力，因此理论上可恢复并解密密码库。我们不承诺抵御已攻破的本机、恶意客户端更新或用户主动将凭据交给第三方。
+> 本版本没有私人登录模式。用户登录期间，已有权限的 Agent 与远端查看方仍能看到并操作页面，包括输入过程；具备页面脚本读取能力的 Agent 可能读到填写值，即使屏幕显示的是密码圆点。本产品在这一点没有“防 AI 偷看”的额外优势，可类比 Chrome 加 Agent 插件的访问模型，但不代表两者整体安全性等同。
+>
+> 被填入的网站能够读取本次密码：隔离世界保护脚本变量和 IPC 接口，不保护共享 DOM。云端运行对话时能够取得 K_conv/K_agent，因此对话内容不是对服务端保密的端到端加密。官方保留 K_user 恢复能力，未来 K_user 包裹密码库后官方理论上可恢复密码库。
 
-**目前上述为目标，原型不是已上线的私人登录保护。** 同 origin 的恶意脚本/XSS 仍可读已填密码；精确 origin 匹配不是识别站点善恶的机制。
+当前本机库仅有 safeStorage 包裹，没有上传或 K_user 包裹，不能把“理论官方恢复等级”误写成已实现远端恢复。库按本机浏览器 profile 保存，**不按 Flops 账号隔离**，同一系统账户使用同一 profile 可访问；UI 明示此范围。删除是应用层删除，不保证 SSD/备份中的历史密文物理擦除。
+
+“明文不落盘”指密码库代码的主动持久化行为，不覆盖网站自行存储填入值、浏览器/系统崩溃转储、同用户恶意程序、用户主动导出或已有聊天 K_user 明文副本。精确 origin 匹配不防同 origin XSS。
 
 ## 4. 已核实风险登记（本次不修复）
 
@@ -63,11 +65,11 @@ safeStorage 只提供本机静态保护，不保证对同用户恶意进程安�
 
 ## 5. 三层实现与数据格式
 
-1. 主进程 `PasswordService`：密码库加密存储、精确 origin 筛选、用户授权、文档/帧身份绑定、私人登录状态、锁定及审计。主进程验证 IPC sender/senderFrame，不信任页面传来的 origin 或权限。
+1. 主进程 `PasswordService`：密码库加密存储、精确 origin 筛选、用户授权、文档/帧身份绑定与锁定。私人登录状态仅保留未接入的原型。主进程验证 IPC sender/senderFrame，不信任页面传来的 origin 或权限。
 2. 网页专用 sandbox preload：contextIsolation=true、nodeIntegration=false；只做顶层表单识别及一次性填充，不 exposeInMainWorld，不使用可伪造的 console/postMessage 作为权限通道，不提供枚举密码库 API。主进程通过 WebFrameMain.send 与 preload 的 ipcRenderer 私有收发通信。
 3. 独立 chrome view：可信账号选择、保存/更新确认、管理删除 UI。页面内 DOM 浮层可被网站观察与干扰，MVP 不用它承载凭据选择或授权。
 
-数据格式 v1：vaultId、keyId、schemaVersion、包裹列表；每条 entryId/revision/nonce/ciphertext/tag。随机 96 位 nonce、AES-256-GCM；AAD 绑定 vaultId/entryId/schemaVersion/revision。origin、username、password、时间等业务内容放入密文。包裹项区分 safeStorage-local 与未来 kuser-aes-gcm，不把任意公钥包裹作为 IPC 能力。schema 骨架不代表已实现加密存储。
+数据格式 v1：vaultId、keyId、schemaVersion、包裹列表；每条 entryId/revision/nonce/ciphertext/tag。随机 96 位 nonce、AES-256-GCM；AAD 绑定 vaultId/entryId/schemaVersion/revision。origin、username、password、时间等业务内容放入密文。包裹项区分 safeStorage-local 与未来 kuser-aes-gcm，不把任意公钥包裹作为 IPC 能力。当前实现 PasswordVault：safeStorage-local 包裹 K_vault；dataKeyWrap 用 K_vault 包裹 K_data，AAD 为 `[1,vaultId,keyId,"data-key"]`；条目由 K_data 加密。写入临时文件仅含密文，0600 权限、fsync 后原子替换；损坏、认证失败、不可用 OS 密钥库均拒绝覆盖。
 
 ## 6. 识别、填充与保存
 
@@ -77,29 +79,47 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 
 聚焦仅提示，不自动填；用户点击账号才授权。每次绑定实际 WebContents、主 frame、文档随机 token、origin 和导航 generation；导航/销毁使未完成授权失效，填充前重新校验，DOM 目标被替换则重新选择。程序化设置原生 value setter 后派发 input/change；网站可能拒绝合成事件，不能保证全站兼容。
 
-保存：仅在私人登录且用户授权的捕获窗口观察 submit/input；不能把 form.submit 事件等同登录成功。导航、表单消失、页面变化仅作为建议保存的启发式，最后由用户确认。登录失败不得覆盖原记录；更新须明确确认。无上传页面脚本字符串、无凭据 console 日志、不记录密码到对话。
+保存：用户点击工具栏钥匙图标，可选择“下次提交时询问保存”（仅本页，两分钟有效），或“保存当前输入…”。捕获后只暂存在主进程内存，两分钟超时/关闭确认窗口/锁屏清除。submit 不等于成功，必须再次明确确认保存/更新，取消不覆盖原记录；同 origin+username 更新同一条记录。当前支持顶层唯一表单 submit，SPA 没有 submit 时用手动捕获；自动页面变化成功识别尚未实现。不向 Agent/中继上传捕获值、不记录到对话，但没有阻止其独立读取网页。
 
-## 7. 私人登录与跨机
+## 7. 跨机与未来可选私人登录模式
 
-进入保护必须先封锁新 Agent/远端任务，停帧流与监听、清缓存、取消/排空进行中的操作，确认停稳后才允许填充。结果返回前复核 generation，丢弃保护前启动、保护后返回的结果。已发送的旧帧无法撤回，所以保护生效之前禁止注入凭据。
+当前：密码只在页面所在设备解密，只填本机页面。远端标签禁用本机密码按钮，用户需要到页面所在设备操作；不通过浏览器中继发送密码或根密钥。**不改变现有 Agent/远端页面访问权限。**
 
-不能仅检查 ctx.origin=agent：当前远端也可能被归成 user；需在可信入口标明本机用户/Agent/远端来源，默认拒绝未知来源。逐项接入：execCommand、frame.next/grab/start、推送帧回调、read/query/eval/CDP、input、DevTools、窗口捕获、其他会话共享同一实体、诊断/录屏与通用 shell 访问。生产接入前必须完成入口审计；仅模块 guard 的测试通过不等于这些通道已接入。
+私人登录模式为未来可选项，未实施、不阻塞本轮交付。将来若用户需要“授权 AI 代办但不让 AI 读取登录凭据”，再考虑它。保留的 guard 原型不构成生产保护。
 
-保护跨导航保持，导航只撤销填充授权，不能自动解除保护。结束前清除敏感 DOM/销毁并重建页面实体，撤销旧 CDP 会话与残留任务，再开放受控通道；保留的登录 Cookie 仍代表账号权限，恢复 Agent 操作需用户明确授权。OS 级录屏/同权限恶意进程不在浏览器 guard 可保证的范围。
+未来设计：进入时阻止新的外部操作，停帧流/监听、清缓存、排空进行中的操作，再允许填入；返回时校验 generation 丢弃旧结果。必须覆盖 execCommand、持续帧回调、读取/eval/CDP、输入、DevTools、共享窗口与其他捕获路径；不能只判断 ctx.origin=agent，因为远端可能归为 user。通用 shell/桌面捕获另需权限隔离。
 
-密码在页面所在设备解密，只填该设备本机页面。MVP 不通过中继传密码，也不允许远端替用户发出填充授权；远端标签提示在页面所在设备完成登录。
+未来保护跨导航保持；退出前清理或重建实体并撤销旧任务，保留的登录 Cookie 仍代表账号权限。OS 级录屏与同用户恶意进程不能靠页面 guard 完全防住。
 
 ## 8. MVP、计划与验收
 
-范围：本机库、工具栏选择账号填充、保存/更新确认、管理删除、私人登录保护。
+范围：本机库、工具栏选择账号填充、保存/更新确认、管理显示/隐藏/删除。私人登录保护移出 MVP。
 
 不做：iframe、跨设备同步、远端填充、密码生成、泄露检测、Passkey、OTP、Chrome 导入。
 
-规划估算：可行性验证 2–3 天 → 功能闭环约 1 周 → 交付加固 1–2 周；2–3 周内测、3–4 周小范围。生产私密模式入口审计与本机密钥隔离是放量门槛，不用日历取代验收。
+调整后规划估算：可行性已完成；功能闭环约 3–5 个工作日；跨平台及交付加固约 3–5 个工作日，约 1–2 周内测、2–3 周小范围。省去最重的外部访问入口审计与帧管线隔离，不代表省去 IPC、密码库和导航测试。现有聊天 K_user 迁移另估，不计入本机库功能闭环。
 
-验收：伪造 IPC/子 frame/其他 WebContents；同形字、子域与跨 origin form action；隐藏/替换字段；填充中导航/重定向/SPA；错误密码不覆盖；锁屏/重启/删除；Linux basic_text；Agent 和远端读写/帧/在途请求拿不到凭据；无真实秘密出现在磁盘、日志、对话、错误上报中。
+验收：伪造 IPC/子 frame/其他 WebContents；同形字、子域与跨 origin form action；隐藏/替换字段；填充中导航/重定向/SPA；错误密码不覆盖；锁屏/重启/删除；Linux basic_text；网页不能通过密码管理 IPC 读取库/其他 origin；用户知悉 Agent/远端页面访问未阻断；密码管理模块不主动将明文凭据写入磁盘、日志、对话或错误上报（不承诺阻断 Agent 自行读取页面后产生的记录）。
 
-## 9. 第一阶段实现与证据
+## 9. 实施与证据
+
+### 第二阶段：本机功能闭环
+
+实现：`FlopsDesktop/main/passwords/PasswordVault.js`、`passwordManager.js`，以及 `bridge/cobrowser-passwords.*` 可信管理 UI。browserView 通过 Electron 40 session.registerPreloadScript 注册隔离 preload，与已有 reference preload 共存；工具栏经专用本机 IPC 打开独立 chrome WebContentsView。未增加中继命令。
+
+本机入口：工具栏钥匙图标 → 当前输入捕获/下次提交捕获 → 确认保存或更新；相同 origin 账号可点填充；管理支持显示 15 秒/隐藏/删除二次确认。锁屏或挂起关闭管理视图并清除解密缓存；重新打开按 OS safeStorage 解锁，不新增主密码。库文件：Electron userData/cobrowser-password-vault.json。
+
+本轮证据（macOS / Electron 40）：
+
+- `node --test scripts/test-password-vault.js`：4 组通过；加密落盘/实例重开、更新/删除、精确 origin、密文/AAD/包裹篡改拒绝、不可用 keyring/basic_text 拒绝、原子写失败保留旧文件。
+- `npx electron scripts/probe-password-ui.js`：真实 safeStorage、session preload 与原有 reference preload 共存、可信 UI 捕获/确认/填充/显示/删除、网页无管理接口、未注册 sender IPC 拒绝、提交不自动覆盖、跨 origin 拒填、模拟 lock-screen 信号关闭 UI，通过。使用独立临时 profile 和虚构凭据，无真实登录。
+- 原隔离/导航探针 10 组通过；其中私人 guard 测试仅保留原型研究价值，并非产品已实施。
+- `npx webpack --config config/webpack.config.js --mode development` 成功；改动 JS 的 node --check 通过。UI 截图检查通过。
+- 未进行 Windows/Linux 和真实 OS 锁屏/跨进程恢复测试；实例重开通过不能替代它们。
+
+待办：现有聊天 K_user 安全迁移；真正跨进程重启/锁屏交互实测；Windows DPAPI/Linux keyring 实测；多表单选择与 React/Vue 兼容；SPA 无 submit 自动成功识别；跨设备同步；独立口令。私人登录不再是必做门槛。
+
+### 第一阶段历史记录（下文仅描述当时状态）
 
 实现入口：[PasswordService](../../FlopsDesktop/main/passwords/PasswordService.js)、[sandbox preload](../../FlopsDesktop/bridge/cobrowserPasswordPreload.js)、[格式草案](../../FlopsDesktop/main/passwords/vault-format.schema.json)、[Electron 探针](../../FlopsDesktop/scripts/probe-password-manager.js)。
 
@@ -115,11 +135,11 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 | 导航 / 表单变化 | 导航前授权失效、隐藏目标拒填、跨 origin action 拒绝；导航不解除私人状态 |
 | 私人 guard 原型 | 拒绝经 guard 的 JS 读取、capturePage、sendInputEvent；进入保护等待在途操作排空，拒绝旧结果 |
 
-尚未验证/实现：生产 execCommand 与帧管线接入、持续推流缓存清除、通用 shell/桌面捕获隔离、真实点击 chrome UI 授权、子 frame 伪造、React/Vue、Windows/Linux、保存/更新/加密落盘、safeStorage/K_user 迁移、锁屏。**本阶段没有修改 browserView，也没有给真实用户页面开启保护或密码管理。** 后续必须在所有读取与输入入口接入，不得把原型的 guard 单测当成端到端保护完成。
+尚未验证/实现：生产 execCommand 与帧管线接入、持续推流缓存清除、通用 shell/桌面捕获隔离、真实点击 chrome UI 授权、子 frame 伪造、React/Vue、Windows/Linux、保存/更新/加密落盘、safeStorage/K_user 迁移、锁屏。**第一阶段当时没有修改 browserView，也没有开启密码管理；第二阶段接入见上文，仍没有私人登录保护。** 若未来启用私人登录，必须在所有读取与输入入口接入，不得把原型的 guard 单测当成端到端保护完成。
 
 构建检查：`npx webpack --config config/webpack.config.js --mode development` 成功，现有 ChatTab 的 conversationReferences 导出不匹配产生 2 条警告（本阶段未改这些文件）。三个新增 JS 的 `node --check` 通过。主仓数据库隔离门禁在 Homebrew Python 下 25 项通过（系统 Python 缺 pytest/redis）。完整 backend/tests 尝试后出现 43 个 collection errors；server golden 缺 FLOPS_TRANSPORT_PRIVATE_KEY_PATH 测试配置，steward golden 的 user_apis 导入失败。未读取生产密钥补齐环境，不能宣称后端回归通过；本次无后端实现改动。
 
-原型文件独立于生产 browserView，默认不加载；不新增 browser 中继命令，因此本阶段不改变 runtime_service 白名单。后续若新增中继命令，必须同步白名单，但密码明文与根密钥不允许进入中继。
+第一阶段原型文件独立于生产 browserView，当时默认不加载；第二阶段已接入，仍不新增 browser 中继命令，因此本阶段不改变 runtime_service 白名单。后续若新增中继命令，必须同步白名单，但密码明文与根密钥不允许进入中继。
 
 ## 10. 未来升级
 
