@@ -1,5 +1,7 @@
 # 用户数据加密体系
 
+> 密码管理的新决策、目标密钥隔离与已知旁路见 [COBROWSER-PASSWORD-MANAGER.md](./COBROWSER-PASSWORD-MANAGER.md)。本文的“密码永不上 server”“公司无持久解密能力”等历史概述不能作为对外保证：恢复信封、旧明文兼容接口和邮件恢复均有例外；运行密钥还可在内核 keyring 留存。密码库接受官方理论恢复能力，目标本机保护尚未上线。
+
 本文描述 Flops **当前生产线上**的用户数据加密体系：消息内容、agent 长期记忆等用户隐私数据，在 Redis 与 wire 上都是密文；agent 运行时只在 LLM/工具循环的瞬间短暂拿到 K_conv 明文；密码本身走 SRP-6a 永不上 server。
 
 > 落地节点：2026-05-17 全栈切到 SRP + envelope；2026-05-20 strip-plaintext 完成；后续多轮补加密字段（title / 印象段等）。
