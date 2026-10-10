@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './PublicHeader.css';
+import ThemeToggleButton from './ThemeToggleButton.jsx';
 
 export default function PublicHeader() {
   const { user } = useAuthContext();
@@ -98,6 +99,7 @@ export default function PublicHeader() {
           <Link className="public-header-link" to="/download">下载</Link>
           <a className="public-header-link" href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">框架</a>
           <Link className="public-header-entry" to={user ? '/' : '/login'}>{user ? '进入应用' : '登录 / 进入'}</Link>
+          <ThemeToggleButton />
         </nav>
       </div>
     </header>

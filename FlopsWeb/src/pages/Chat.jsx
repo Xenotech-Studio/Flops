@@ -84,6 +84,7 @@ import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
 import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
 import VoiceToggleButton from '../components/VoiceToggleButton.jsx';
+import ThemeToggleButton from '../components/ThemeToggleButton.jsx';
 import '../flops-chat-ui/chat-ui.css';
 import {
   rawMessagesToLocal,
@@ -8649,6 +8650,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 进入后台
               </Link>
             )}
+            <ThemeToggleButton />
           </div>
         </div>
         <FlowDocItemMetaProvider
