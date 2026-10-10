@@ -5,14 +5,14 @@ order: 3
 ---
 # 安装与部署
 
-本页只介绍 **Flops 产品部署**。聊天需要服务端和一个前端；要操作本机文件，还需要一台在线的执行端，桌面端可以同时承担界面与执行端两个角色。
+本页只介绍 **Flops 产品部署**。对话需要服务端和一个前端；要操作本机文件，还需要一台在线的执行端，桌面端可以同时承担界面与执行端两个角色。
 
 | 组件 | 技术 | 必装？ | 作用 |
 | --- | --- | --- | --- |
 | 服务端 | FastAPI + Redis | ✅ 必装 | 认证、对话、记忆、模型调用、工具调度 |
-| FlopsWeb | Vite + React | 前端选项 | 浏览器里的聊天界面 |
-| FlopsDesktop | Electron | 前端及执行端选项 | 桌面聊天界面 + **本机执行端** |
-| FlopsMobile | React Native | 可选 | 手机聊天界面 |
+| FlopsWeb | Vite + React | 前端选项 | 浏览器里的对话界面 |
+| FlopsDesktop | Electron | 前端及执行端选项 | 桌面对话界面 + **本机执行端** |
+| FlopsMobile | React Native | 可选 | 手机对话界面 |
 | FlopsResourceNode | Electron + Python 运行组件 | 可选 | 把本地 Ollama 模型接进云端 |
 | 微信助手 | Windows 脚本 + WebSocket | 可选 | 把微信变成一个对话入口 |
 
