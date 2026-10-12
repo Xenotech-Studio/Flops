@@ -110,6 +110,7 @@ from agent.llm_system.cowriter_layout import (
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.llm_system.reasoning_wire import wire_assistant_messages_for_model
 from agent.llm_system.request_log import write_llm_request_log
+from agent.llm_system.stream_diagnostics import EmptyLLMResponseError
 from agent.llm_system.thinking_config import (
     default_thinking_strength_for_model,
     silent_reply_rescue_plan_for_model,
@@ -2534,6 +2535,20 @@ class FlopsRunner(Runner):
         }
         self.call_messages = call_messages
         self.request_params = _request_params
+        # Structural evidence for repeatable failures; never log message bodies or credentials.
+        logger.info("[%s] LLM_REQUEST_DIAGNOSTICS %s", self.request_id, json.dumps({
+            "run_id": self.chat_run_id, "step": step + 1, "model": _lm_model,
+            "continue_agent": self.continue_agent, "background_trigger": self.background_trigger,
+            "max_tokens": _completion_kw.get("max_tokens"),
+            "max_completion_tokens": _completion_kw.get("max_completion_tokens"),
+            "messages_count": len(call_messages), "tools_count": len(_tools_for_request),
+            "tail": [{
+                "role": m.get("role"), "content_type": type(m.get("content")).__name__,
+                "content_length": len(m.get("content") or ""),
+                "tool_calls_count": len(m.get("tool_calls") or []),
+                "has_tool_call_id": bool(m.get("tool_call_id")),
+            } for m in call_messages[-4:]],
+        }, ensure_ascii=False))
         return _completion_kw
 
     async def _start_prefill_progress(self) -> None:
@@ -2664,6 +2679,23 @@ class FlopsRunner(Runner):
             text_generation_ms=(self.compute_text_generation_ms or (lambda: 0))(),
             context_token_estimate=_context_estimate,
         )
+        empty = not (self.assistant_text or "").strip() and not (self.reasoning_text or "").strip() and not self.tool_calls
+        record = {
+            "run_id": self.chat_run_id, "step": self.step + 1, "model": model,
+            "finish_reason": self._stream_finish_reason, "usage": usage,
+            "content_chars": len(self.assistant_text or ""),
+            "reasoning_chars": len(self.reasoning_text or ""), "tool_calls": len(self.tool_calls),
+            "empty": empty,
+        }
+        (logger.error if empty else logger.info)(
+            "[%s] LLM_STEP_END %s", self.request_id, json.dumps(record, ensure_ascii=False),
+        )
+        if empty:
+            # The framework's silent-reply rescue handles reasoning-only replies.
+            # A completely empty result must surface through FAILED/Error, not DONE.
+            raise EmptyLLMResponseError(
+                f"模型调用结束，但未收到正文、思考或工具调用。本轮已标记失败。诊断请求 ID：{self.request_id}"
+            )
 
     @override
     async def after_tool(self, call: Any, result: Any) -> Any:

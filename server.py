@@ -1,7 +1,7 @@
 import sys as _sys
 import os as _os
 import base64
-# 后端代码全在 backend/（分层见 docs/BACKEND-LAYOUT.md），加进 sys.path 后按包路径 import。
+# 后端代码全在 backend/（分层见 docs/devdoc/BACKEND-LAYOUT.md），加进 sys.path 后按包路径 import。
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend"))
 # flops_agent 框架副本是 git subtree 引入的独立仓库（src/ layout）；真实包在 src/ 下，
 # 单独补一条 sys.path 条目，其余包（agent.* / subsystems.* / infra.*）仍走 backend/ 那条。
@@ -556,6 +556,7 @@ def get_time_offset(start_time: float) -> str:
 
 # ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
 from agent.llm_system.request_log import write_llm_request_log as _write_llm_request_log
+from agent.llm_system.stream_diagnostics import observe_llm_stream
 from agent.llm_system.vision_caps import (
     VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
     get_model_vision_capabilities as _get_model_vision_capabilities,
@@ -2611,7 +2612,8 @@ class _LiteLLMStreamClient:
         while True:
             _attempt += 1
             try:
-                return await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
+                stream = await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
+                return observe_llm_stream(stream, model=str(completion_kwargs.get("model") or ""))
             except asyncio.CancelledError:
                 raise
             except Exception as _err:
@@ -2909,7 +2911,7 @@ app.include_router(_r_dream.router)
 app.include_router(_r_remote_mic.router)  # 跨设备语音输入：电脑长按 mic 邀请手机收音
 app.include_router(_r_beacon.router)  # 设备信标：四端实时在线目录（喂养 remote_mic /phones）
 
-# 子系统需要的 agent 层函数在这里注入（子系统不 import agent 层，分层见 docs/BACKEND-LAYOUT.md）
+# 子系统需要的 agent 层函数在这里注入（子系统不 import agent 层，分层见 docs/devdoc/BACKEND-LAYOUT.md）
 from subsystems.tts_system import audio_persist as _audio_persist
 from subsystems.resource_node_system import api as _resource_node_api
 from agent.llm_system.model_runtime_params import get_model_runtime_params as _get_model_runtime_params
@@ -5350,7 +5352,7 @@ async def _shutdown_chatv2_mark_interrupted() -> None:  # pyright: ignore[report
 
 
 # -------------------- 文件上传接口 --------------------
-# 有界读入 + 线程池 COS，避免阻塞事件循环；并发由 Semaphore 限制（见 docs/SERVER-CONCURRENCY.md）。
+# 有界读入 + 线程池 COS，避免阻塞事件循环；并发由 Semaphore 限制（见 docs/devdoc/SERVER-CONCURRENCY.md）。
 _FILE_TO_URL_MAX_BYTES: int
 try:
     from config import FILE_TO_URL_MAX_BYTES as _FILE_TO_URL_MAX_BYTES  # pyright: ignore[reportConstantRedefinition] —— 模块加载期一次性初始化

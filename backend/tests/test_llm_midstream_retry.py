@@ -13,6 +13,7 @@
 不碰网络与数据库。
 """
 import asyncio
+import pytest
 import os
 import sys
 from types import SimpleNamespace as SN
@@ -267,3 +268,26 @@ def test_flops_runner_retry_resets_dirty_state():
     assert json.loads(tool_calls[0].function.arguments) == {"path": "/a.txt"}
     # TTS：半截音频作废（abort + 卸下合成器），重发的正文不再喂给它
     assert tts.aborted is True and r.tts_synth is None and tts.fed == []
+
+
+@pytest.mark.parametrize("chunks", [
+    [],
+    [SN(choices=[], usage=SN(prompt_tokens=321, completion_tokens=0, total_tokens=321))],
+    [SN(choices=[SN(delta=SN(content=None), finish_reason="stop")], usage=None)],
+])
+def test_flops_runner_empty_response_is_an_error(chunks, caplog):
+    from agent.llm_system.stream_diagnostics import EmptyLLMResponseError
+
+    llm = ScriptedLLM((chunks, None))
+    r, _ = _mk_flops_runner(llm, _policy())
+    with pytest.raises(EmptyLLMResponseError, match="诊断请求 ID：r1"):
+        _run(r.stream_llm())
+    assert llm.calls == 1  # Deterministic empty responses must not become an endless retry.
+    assert "LLM_STEP_END" in caplog.text and '"empty": true' in caplog.text
+    assert r._prefill_progress_task is None
+
+
+def test_flops_runner_reasoning_only_still_reaches_rescue():
+    r, _ = _mk_flops_runner(ScriptedLLM(([chunk(reasoning_content="thinking")], None)))
+    assert _run(r.stream_llm()) is True
+    assert r.reasoning_text == "thinking"
