@@ -20,18 +20,11 @@ export function createConversationRefsApi({ getAuthHeaders, getKUserBytes, getTr
   const wrapKey = async key => wrapKConvForWire(key, await getTransportPubkey());
   return {
     open,
-    async list() {
-      const data = await request('');
-      const rows = Array.isArray(data) ? data : data.conversations || [];
-      return Promise.all(rows.map(async row => {
-        const view = await decryptIncomingConvIfNeeded({ ...row, messages: [] }, { getKUserBytes });
-        return { ...row, title: view.conv.title, locked_reason: view.lockedReason };
-      }));
-    },
     async load(id) {
-      const raw = await request(`/${encodeURIComponent(id)}?mark_read=false`);
+      // Reference preparation must not download/decrypt the conversation's message history.
+      const raw = await fetchMeta(id);
       if (raw.encrypted && !(await resolveKey(id))) throw new Error('对话已锁定，请解锁后再引用');
-      const result = await decryptIncomingConvIfNeeded(raw, { getKUserBytes, getParentConvData: fetchMeta });
+      const result = await decryptIncomingConvIfNeeded({ ...raw, messages: [] }, { getKUserBytes, getParentConvData: fetchMeta });
       return { ...result.conv, id, locked_reason: result.lockedReason };
     },
     async currentEncrypted() {
