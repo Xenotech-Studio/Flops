@@ -85,7 +85,7 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 
 填充前及用户名 input/change 回调后再次检查字段身份、可见可编辑状态、form action 和焦点；导航/销毁/DOM 替换使旧选择失效。密码框替换时拒填，用户可使用工具栏重新选择。页面可能拒绝合成 input/change，不保证全站兼容。iframe 与 shadow DOM 内的登录字段仍不支持。
 
-保存（自动检测，仍需确认）：隔离 preload 在可信 submit、登录/继续按钮点击、输入框 Enter 的捕获阶段，先读取唯一受支持表单的值；主进程按实际主 frame、文档 token 与 HTTPS origin 验证，不接受网页声称的 origin。普通页面不持续扫描；存在候选时每 300ms 采样一次布尔 DOM 信号。
+保存（自动检测，仍需确认）：隔离 preload 在可信 submit、登录/继续按钮点击、输入框 Enter 的捕获阶段，先读取唯一受支持表单的值；主进程按实际主 frame、文档 token 与 HTTPS origin 验证，不接受网页声称的 origin。普通页面按 DOM/可见性事件合并扫描字段元数据（不轮询或读取密码值）；存在提交候选时每 300ms 采样一次布尔 DOM 信号。
 
 - **导航型**：同 origin URL 改变，页面加载完成，可见密码框消失、无可见错误/验证码字段，且目标路径不是 login/auth/verify/MFA/error/reset/register 等，连续稳定 2.5 秒后提示。
 - **SPA 型**（包括 URL 未变）：同样要求表单消失、没有错误/验证码，并出现提交前不存在的明确“Log out / Sign out / 退出登录 / 登出”控件，稳定 2.5 秒。仅头像、账号文字或表单消失不足以判成功。站内 URL 改变的 SPA 适用导航型规则。
@@ -96,6 +96,18 @@ MVP：顶层可见、可编辑的 password 字段，加同表单相邻 username/
 
 这是启发式，**不是服务器认证成功证明**：自定义错误 DOM、没有密码框的失败中转页、延迟超过稳定窗口的错误仍可能误提示；慢登录、SSO、验证码、多 iframe、shadow DOM、非标准提交及非中英文退出控件可能漏提示。Cookie/session 变化不参与判定（失败/分析请求也会写 Cookie），也不读取 Cookie 内容。用户必须核对确认，不将“识别成功”作为任何访问授权。不向 Agent/中继上传捕获值、不写进对话；仍不阻断其独立读取页面。
 
+
+动态登录 pane 支持（2026-10-12）：
+
+- 隔离 preload 监听 DOM 增删、class/style/hidden/inert/disabled/readonly/type/autocomplete/form/action 变化，以及 resize、transitionend、animationend，80ms 合并重新扫描。用户名已聚焦时，新出现的可用密码表单可以请求账号候选；不读取密码、不因 tab 切换产生保存提示。提交时仍同步扫描，不依赖异步观察器是否先执行。
+- 未改变的字段组合保留 ID，避免观察器使已有填充授权失效；隐藏/移除/更换字段组合后撤销旧提示。填充或 Esc 收起后，普通 DOM 变化不重新弹出；再次聚焦或表单退出后重新出现才重新评估。
+- 非 submit 的登录按钮使用可见文字并归一化空白，支持组件常见的“登 录”和嵌套 span。用户名步骤只检查可用密码框，其他隐藏 pane 中的密码框不再阻断用户名记忆。精确 origin、可信事件、单次选择授权和成功判定阈值保持不变；未新增中继命令。
+- 真实优云站点 `https://passport.compshare.cn/login`：短信页识别 0 个密码表单，可信点击账号 tab 后识别 1 个；用户名 name=username，密码框可见，form action 同 origin，登录按钮为 type=button、文字“登录”。**旧版手动 inspect 也能识别切换后的表单，因此未证实“初始扫描一次”是该站登录后不提示的根因**；现有 submit/click/focus 本来就会重新扫描。缺失的是独立的 pane 变化观察，而按钮空白问题是另一个可复现的兼容盲点。真实站点只探测结构，未输入账号、未提交，不能宣称其认证后提示已经验证。
+- `scripts/probe-password-tabs.js`（默认 SPA 无 submit、`--native` 原生 submit）覆盖：初始隐藏 → 显示 → 填入 → 提交 → 保存窗口；聚焦用户名后密码框出现而无需重新聚焦、Esc 后普通 DOM 变化不重开、隐藏 pane 撤销提示、变更只扫描元数据。`scripts/probe-password-tab-site.js` 使用临时 profile，只读真实站点结构并切换 tab，断言 0 → 1。
+
+旧版对照：用 `7b9579c` 的 preload 在独立临时目录运行同一探针，原生提交仍提示，但“已聚焦用户名后显示密码框”候选断言失败（0 个浮层）；带空白文字的 SPA button 流程 captures=0、prompt=false。新版两项通过。
+
+本轮回归：12 项单测、字段浮层、自动保存、多步、删除后重登、隔离通道本地探针通过，webpack 与改动 JS 的 `node --check` 通过。优云真实站点结构断言通过；GitHub 本轮加载超时、GitLab 未识别到受支持顶层表单，记为 blocked，不宣称公网回归通过。仓库要求的 backend pytest 仍有 30 项配置缺失收集错误，server golden 缺测试 transport key 配置；steward golden 通过，未读取生产密钥。
 
 删除后再次登录回归（2026-10-10）：
 
