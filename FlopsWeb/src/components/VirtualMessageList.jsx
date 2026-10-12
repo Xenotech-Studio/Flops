@@ -123,7 +123,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   ref,
 ) {
   // 文本消息右键「显示消息详情」菜单（组件顶层单实例，避免在 map/条件里调 hook）
-  const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails);
+  const { openMenuAt, menuPortal } = useMessageDetailsMenu(onShowMessageDetails, { ...conversation, id: conversationId });
   // 只数非 isMeta 的 user：跟 server 跳 isMeta 的口径对齐。
   // 注意这是 windowed messages 上的「局部」序号；发 server 时由 Chat.jsx 在 send 边界
   // 加上 messageWindowMeta.userCountBefore（窗口之前那段的非-meta user 数）转成 server 期望的全局序号。
@@ -317,7 +317,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         content={msg.content}
         metadata={msg.metadata}
         EditComposer={MiniSlateComposer}
-        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
+        onContextMenu={(e) => openMenuAt(e, msg)}
         afterUserIndex={afterUserIndex}
         requestRegenerate={requestRegenerate}
         regenDisabled={!conversationId || conversationFetchLoading || (loading && !streaming)}
@@ -429,7 +429,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return (
       <div
         className="assistant-bubble-wrap"
-        onContextMenu={onShowMessageDetails ? (e) => openMenuAt(e, msg) : undefined}
+        onContextMenu={(e) => openMenuAt(e, msg)}
       >
         <div className="bubble assistant-bubble">
           {!isContinuationAssistant ? (

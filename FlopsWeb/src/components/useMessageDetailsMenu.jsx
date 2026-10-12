@@ -1,15 +1,17 @@
+import { conversationMessageAnchor, copyConversationRef } from '../flops-chat-ui/conversationReferences.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 /**
- * 文本消息（user / assistant）右键菜单：单项「显示消息详情」。
+ * 文本消息（user / assistant）右键菜单：「复制引用」及「显示消息详情」。
  * 复用工具卡右键菜单的样式（.tool-card-context-menu / -item），portal 固定定位到 body。
  * 组件顶层只调一次，返回 openMenuAt(e, msg) 和要渲染的 menuPortal——避免在 map / 条件里调 hook。
  * @param {(msg: object) => void} onShowDetails
  */
-export function useMessageDetailsMenu(onShowDetails) {
+export function useMessageDetailsMenu(onShowDetails, conversation) {
   const [ctx, setCtx] = useState(null); // { x, y, msg }
   const menuRef = useRef(null);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     if (!ctx) return undefined;
@@ -31,12 +33,13 @@ export function useMessageDetailsMenu(onShowDetails) {
 
   const openMenuAt = useCallback(
     (e, msg) => {
-      if (typeof onShowDetails !== 'function' || !msg) return;
+      if (!msg) return;
+      setError('');
       e.preventDefault();
       e.stopPropagation();
       setCtx({ x: e.clientX, y: e.clientY, msg });
     },
-    [onShowDetails],
+    [],
   );
 
   const menuPortal =
@@ -50,7 +53,18 @@ export function useMessageDetailsMenu(onShowDetails) {
         aria-label="消息菜单"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <button
+        <button type="button" role="menuitem" className="tool-card-context-menu-item"
+          disabled={!conversation?.id || !conversationMessageAnchor(ctx.msg, conversation)}
+          onClick={async () => {
+            try {
+              await copyConversationRef(conversation, conversationMessageAnchor(ctx.msg, conversation));
+              close();
+            } catch { setError('复制失败，请重试'); }
+          }}>
+          复制引用
+        </button>
+        {error && <div role="alert">{error}</div>}
+        {typeof onShowDetails === 'function' && <button
           type="button"
           role="menuitem"
           className="tool-card-context-menu-item"
@@ -61,7 +75,7 @@ export function useMessageDetailsMenu(onShowDetails) {
           }}
         >
           显示消息详情
-        </button>
+        </button>}
       </div>,
       document.body,
     );
