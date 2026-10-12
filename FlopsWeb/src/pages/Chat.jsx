@@ -1,8 +1,8 @@
 import UserMessageContent from '../flops-chat-ui/UserMessageContent.jsx';
 import '../flops-chat-ui/conversationReferences.css';
-import { ConversationReferencesProvider, ConversationReferenceButton } from '../flops-chat-ui/ConversationReferences.jsx';
+import { ConversationReferencesProvider } from '../flops-chat-ui/ConversationReferences.jsx';
 import { createConversationRefsApi } from '../utils/conversationRefsApi.js';
-import { useComposerReferences } from '../flops-chat-ui/useComposerReferences.js';
+import { useComposerReferences, useConversationReferencePaste } from '../flops-chat-ui/useComposerReferences.js';
 import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import {
@@ -3923,8 +3923,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    *   缓存命中（同会话之前请求过）几乎瞬返；冷起最坏一次 RTT。
    * 失败回退到 docId-as-title，至少 pill 能插进去。
    */
+  const pasteConversationReference = useConversationReferencePaste({
+    api: conversationRefsApi, beginRef: beginComposerRef, recordsRef: refDataByKeyRef,
+  });
   const onComposerPasteText = useCallback(
     (text) => {
+      if (pasteConversationReference(text)) return true;
       const docId = parseFlowDocUrl(text);
       if (!docId) return false;
       // cowriter 立开走同步路径：不等 title 拉回，匹配 picker 体验
@@ -3941,7 +3945,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       })();
       return true;
     },
-    [flowdocPickTreeManager, insertFlowDocReferenceInComposer, onActivateCowriterFromDoc],
+    [pasteConversationReference, flowdocPickTreeManager, insertFlowDocReferenceInComposer, onActivateCowriterFromDoc],
   );
 
   useEffect(() => {
@@ -9228,9 +9232,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               role="menu"
                               aria-label="附件来源"
                             >
-                              <ConversationReferenceButton className="composer-attach-menu__item"
-                                existingRefs={() => refDataByKeyRef.current}
-                                onPick={ref => { setComposerAttachMenuOpen(false); insertRefIntoComposer(ref); }} />
                               <button
                                 type="button"
                                 role="menuitem"
