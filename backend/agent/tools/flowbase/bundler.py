@@ -32,7 +32,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple, cast
+
+from typing_extensions import override
 
 
 async def run_subprocess(
@@ -69,7 +72,7 @@ _ESBUILD_BIN = _resolve_esbuild()
 
 # ── limits ───────────────────────────────────────────────────────────────────
 ENTRY_HTML = "index.html"
-_SOURCES_TOTAL_MAX = 1_000_000  # raw sources map sanity cap (~1MB across all files)
+_SOURCES_TOTAL_MAX = 4_000_000  # characters across authoring files (not bytes)
 _MAX_FILES = 64                 # a hand-authored app should never approach this
 _ESBUILD_TIMEOUT = 20.0
 
@@ -81,6 +84,86 @@ class BundleError(ValueError):
     """A source map could not be bundled (bad paths, esbuild error, size cap …).
     Subclasses ValueError so the flowbase tool dispatch surfaces a clean message
     to the LLM instead of a traceback — same contract as ApiError."""
+
+
+class _AppHTMLParser(HTMLParser):
+    """Check script/style containers using HTML raw-text semantics.
+
+    CSS insertion offsets refer to the original HTML, never generated JS strings.
+    """
+
+    def __init__(self, source: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self._line_offsets = [0] + [m.end() for m in re.finditer("\n", source)]
+        self._open: Optional[Tuple[str, int, int]] = None
+        self.head_insert: Optional[int] = None
+        self.prefix_end = 0
+        self.references: List[Tuple[str, str]] = []
+        self.reference_offsets: set[int] = set()
+
+    def _offset(self) -> int:
+        line, col = self.getpos()
+        return self._line_offsets[line - 1] + col
+
+    @override
+    def handle_decl(self, decl: str) -> None:
+        if decl.lower().startswith("doctype"):
+            self.prefix_end = self._offset() + len(decl) + 3
+
+    @override
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag in ("script", "style"):
+            line, col = self.getpos()
+            self._open = (tag, line, col + 1)
+        end = self._offset() + len(self.get_starttag_text() or "")
+        if tag == "head":
+            self.head_insert = end
+        elif tag == "html":
+            self.prefix_end = end
+        a = dict(attrs)
+        if tag in ("script", "link"):
+            self.reference_offsets.add(self._offset())
+        if tag == "script" and a.get("src"):
+            self.references.append(("script", a["src"] or ""))
+        elif tag == "link" and (a.get("rel") or "").lower() == "stylesheet":
+            self.references.append(("stylesheet", a.get("href") or ""))
+
+    @override
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag in ("script", "style"):
+            line, col = self.getpos()
+            raise BundleError(f"HTML 结构不完整：第 {line} 行第 {col + 1} 列 <{tag}/> 不能自闭合，请补 </{tag}>")
+        self.handle_starttag(tag, attrs)
+
+    @override
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "head":
+            self.head_insert = self._offset()
+        if tag not in ("script", "style"):
+            return
+        if self._open is None or self._open[0] != tag:
+            line, col = self.getpos()
+            raise BundleError(f"HTML 结构不完整：第 {line} 行第 {col + 1} 列 </{tag}> 没有对应的 <{tag}>")
+        self._open = None
+
+    @override
+    def close(self) -> None:
+        super().close()
+        if self._open is not None:
+            tag, line, col = self._open
+            raise BundleError(f"HTML 结构不完整：第 {line} 行第 {col} 列 <{tag}> 未闭合，请补 </{tag}>")
+
+
+def _parse_app_html(source: str) -> _AppHTMLParser:
+    parser = _AppHTMLParser(source)
+    parser.feed(source)
+    parser.close()
+    return parser
+
+
+def check_html_structure(source: str) -> None:
+    """Ignore tag-like text inside JS/CSS/comments when validating containers."""
+    _parse_app_html(source)
 
 
 # ── source-map validation ─────────────────────────────────────────────────────
@@ -210,7 +293,7 @@ def _path_escapes_jail(p: object) -> bool:
     return norm == ".." or norm.startswith("../")
 
 
-def _assert_metafile_in_jail(meta_path: str) -> None:
+def _assert_metafile_in_jail(meta_path: str) -> Dict[str, Any]:
     """Reject a *successful* build whose metafile lists any input outside the app
     tree. Fails closed if the metafile can't be read/parsed (can't prove safety)."""
     try:
@@ -222,10 +305,11 @@ def _assert_metafile_in_jail(meta_path: str) -> None:
     for inp in inputs:
         if _path_escapes_jail(inp):
             raise BundleError(_JAIL_MSG)
+    return cast(Dict[str, Any], meta)
 
 
-async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> str:
-    """Bundle ``entry_rel`` (relative to ``workdir``) and return the bundle text.
+async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> Tuple[str, List[str]]:
+    """Return the entry output and accompanying CSS outputs, in output order.
     Runs with cwd=workdir + a relative entry so esbuild's messages/comments carry
     clean in-app paths (``index.js:3:1``) rather than temp-dir noise. See the import
     jail note above: ``--metafile`` (success) + ``_clean_esbuild_err`` (failure)
@@ -236,10 +320,10 @@ async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> str:
         )
     # --metafile needs an on-disk output path (can't pair with stdout). Keep both
     # scratch files OUTSIDE the app tree so they never register as inputs.
-    out_fd, out_path = tempfile.mkstemp(prefix="flowbase_bundle_", suffix=".out")
-    meta_fd, meta_path = tempfile.mkstemp(prefix="flowbase_meta_", suffix=".json")
-    os.close(out_fd)
-    os.close(meta_fd)
+    out_dir = tempfile.mkdtemp(prefix="flowbase_bundle_")
+    extension = ".css" if entry_rel.lower().endswith(".css") else ".js"
+    out_path = os.path.join(out_dir, "entry" + extension)
+    meta_path = os.path.join(out_dir, "meta.json")
     argv = [
         _ESBUILD_BIN, entry_rel,
         "--bundle", f"--format={fmt}",
@@ -262,15 +346,27 @@ async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> str:
             raise BundleError(f"打包失败（{entry_rel}）：\n{detail}")
         # success — enforce the jail from esbuild's authoritative input list BEFORE
         # the bundle (which may already carry inlined foreign bytes) leaves here.
-        _assert_metafile_in_jail(meta_path)
-        with open(out_path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        meta = _assert_metafile_in_jail(meta_path)
+        css: List[str] = []
+        entry: Optional[str] = None
+        outputs: Dict[str, Any] = meta.get("outputs") or {}
+        for output in outputs:
+            path = os.path.realpath(os.path.join(workdir, output))
+            if os.path.dirname(path) != os.path.realpath(out_dir):
+                raise BundleError("打包输出越出临时目录")
+            if path != os.path.realpath(out_path) and not path.endswith(".css"):
+                raise BundleError("打包产生了无法内联的额外文件；app 必须是自包含 HTML")
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+            if path == os.path.realpath(out_path):
+                entry = content
+            else:
+                css.append(content)
+        if entry is None:
+            raise BundleError("打包失败：缺少入口产物")
+        return entry, css
     finally:
-        for p in (out_path, meta_path):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 # esbuild prints an error location as an indented ``<path>:line:col:`` line (the
@@ -309,6 +405,8 @@ async def bundle_app(sources: object) -> str:
     re-normalizes idempotently)."""
     src_map = normalize_sources(sources)
     html = src_map[ENTRY_HTML]
+    # Check user HTML before building or injecting generated styles.
+    parsed_html = _parse_app_html(html)
 
     tmp = tempfile.mkdtemp(prefix="flowbase_app_")
     try:
@@ -322,9 +420,12 @@ async def bundle_app(sources: object) -> str:
         # collect replacements as (start, end, new_text); apply right-to-left so
         # earlier spans keep their offsets.
         repls: List[Tuple[int, int, str]] = []
+        imported_css: List[str] = []
 
         # <script src="./local.js"> → inline bundle
         for m in _SCRIPT_SRC_RE.finditer(html):
+            if m.start() not in parsed_html.reference_offsets:
+                continue
             ref = _script_src(m)
             key = _resolve_ref(ref, src_map)
             if key is None:
@@ -336,13 +437,16 @@ async def bundle_app(sources: object) -> str:
             attrs = _parse_attrs((m.group(1) or "") + " " + (m.group(5) or ""))
             is_module = attrs.get("type", "").strip().lower() == "module"
             fmt = "esm" if is_module else "iife"
-            code = await _run_esbuild(key, tmp, fmt=fmt)
+            code, css_outputs = await _run_esbuild(key, tmp, fmt=fmt)
+            imported_css.extend(css_outputs)
             code = _neutralize_close(code, "script")
             type_attr = ' type="module"' if is_module else ""
             repls.append((m.start(), m.end(), f"<script{type_attr}>\n{code}</script>"))
 
         # <link rel="stylesheet" href="./local.css"> → inline <style>
         for m in _LINK_RE.finditer(html):
+            if m.start() not in parsed_html.reference_offsets:
+                continue
             attrs = _parse_attrs(m.group("attrs") or "")
             if attrs.get("rel", "").strip().lower() != "stylesheet":
                 continue
@@ -352,9 +456,20 @@ async def bundle_app(sources: object) -> str:
                 continue  # external stylesheet — leave as-is
             if key not in src_map:
                 raise BundleError(f"{ENTRY_HTML} 引用了不存在的样式文件：{href!r}")
-            css = await _run_esbuild(key, tmp, fmt="esm")
+            css, css_outputs = await _run_esbuild(key, tmp, fmt="esm")
+            imported_css.extend(css_outputs)
             css = _neutralize_close(css, "style")
             repls.append((m.start(), m.end(), f"<style>\n{css}</style>"))
+
+        if imported_css:
+            css = _neutralize_close("\n".join(imported_css), "style")
+            style = f"<style>\n{css}</style>"
+            if parsed_html.head_insert is not None:
+                position = parsed_html.head_insert
+            else:
+                position = parsed_html.prefix_end
+                style = f"<head>{style}</head>"
+            repls.append((position, position, style))
 
         for start, end, new in sorted(repls, key=lambda r: r[0], reverse=True):
             html = html[:start] + new + html[end:]
@@ -370,18 +485,12 @@ def _assert_no_local_refs(html: str, src_map: Dict[str, str]) -> None:
     may remain — an opaque-origin srcdoc iframe can't fetch relative URLs, so a
     surviving local ref means a silently-broken app. Reject with a clear error
     instead of shipping it."""
-    for m in _SCRIPT_SRC_RE.finditer(html):
-        if _resolve_ref(_script_src(m), src_map) is not None:
+    # Only actual tags count; bundle strings containing HTML are raw text.
+    for kind, ref in _parse_app_html(html).references:
+        if _resolve_ref(ref, src_map) is not None:
             raise BundleError(
-                f"index.html 里有未能内联的本地脚本引用：{_script_src(m)!r}——请确认它是标准的 "
-                f"<script src=\"./x.js\"></script> 且文件在 sources 里"
-            )
-    for m in _LINK_RE.finditer(html):
-        a = _parse_attrs(m.group("attrs") or "")
-        if a.get("rel", "").strip().lower() == "stylesheet" and _resolve_ref(a.get("href", ""), src_map) is not None:
-            raise BundleError(
-                f"index.html 里有未能内联的本地样式引用：{a.get('href')!r}——请确认它是标准的 "
-                f"<link rel=\"stylesheet\" href=\"./x.css\">"
+                f"index.html 里有未能内联的本地 {kind} 引用：{ref!r}——"
+                "请确认标签格式正确且文件在 sources 里"
             )
 
 

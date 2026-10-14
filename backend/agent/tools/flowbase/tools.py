@@ -501,7 +501,7 @@ async def flowbase_dashboard_delete_handler(
 #     across .js files) and ``config.source`` is the esbuild-bundled, single-file
 #     *derived* artifact. The runtime only ever reads ``config.source``, so it is
 #     oblivious to which model produced it (``config.sources`` is authoring-only).
-_APP_SOURCE_MAX = 200_000  # bundled/served product cap (~200KB of HTML/JS)
+_APP_SOURCE_MAX = 2_000_000  # characters in the served product (not gzip bytes)
 
 
 def _normalize_app_config(
@@ -540,9 +540,9 @@ def _normalize_app_config(
 # ── app source validation (Tier-2: reject corrupt edits before they persist) ──
 # Two cheap, high-signal, low-false-positive checks run before any app source is
 # written (create / full-replace / incremental edit):
-#   1. HTML: <script>/<style> open-close counts must balance — the dominant
+#   1. HTML: parsed <script>/<style> containers must close — the dominant
 #      corruption mode of a bad edit is a truncated / cut tag block. Deliberately
-#      narrow (no html/head/body requirement, no void-element bookkeeping) so
+#      narrow (raw JS/CSS text is ignored; no html/head/body requirement) so
 #      valid HTML never trips it.
 #   2. JS: every inline <script> body must parse. We shell out to ``node --check``
 #      (a real JS parser) rather than Python's ``ast.parse`` (that parses *Python*
@@ -596,15 +596,8 @@ class _InlineScriptExtractor(HTMLParser):
 
 
 def _check_html_structure(source: str) -> None:
-    """Balance <script>/<style> open/close tags; raise on mismatch (truncation)."""
-    low = source.lower()
-    for tag in ("script", "style"):
-        opens, closes = low.count(f"<{tag}"), low.count(f"</{tag}")
-        if opens != closes:
-            raise ValueError(
-                f"HTML 结构不完整：<{tag}> 开合标签数量不匹配（{opens} 开 / {closes} 合）——"
-                f"源码疑似被截断或替换破坏了标签，已拒绝写入"
-            )
+    """Validate real HTML containers, ignoring tag-like JS/CSS raw text."""
+    bundler.check_html_structure(source)
 
 
 async def _node_syntax_error(code: str, *, as_module: bool) -> Optional[str]:

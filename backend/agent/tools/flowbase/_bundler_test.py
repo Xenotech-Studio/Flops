@@ -13,7 +13,10 @@ import asyncio
 import os
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any, Awaitable, Dict
+
+import pytest
 
 from agent.tools.flowbase import bundler, client, tools
 
@@ -47,7 +50,7 @@ async def _expect_error(coro: Awaitable[Any], needle: str, label: str) -> None:
     raise AssertionError(f"{label}: expected BundleError containing {needle!r}")
 
 
-async def test_bundler() -> None:
+async def _test_bundler() -> None:
     print("bundler:")
     assert bundler.bundler_available(), "esbuild binary not resolved (vendor/esbuild?)"
 
@@ -134,13 +137,17 @@ async def test_bundler() -> None:
         os.remove(junk_path)
 
 
+def test_bundler() -> None:
+    asyncio.run(_test_bundler())
+
+
 # ── in-memory fake of the HTTP client layer ──────────────────────────────────
 _BASE: Dict[str, Any] = {"id": "base_1", "name": "B", "description": "", "config": {}}
 _APPS: Dict[str, Any] = {}
 _SEQ: Dict[str, int] = {"n": 0}
 
 
-def _install_fake_client() -> None:
+def _install_fake_client(monkeypatch: pytest.MonkeyPatch) -> None:
     async def get_base(bu: Any, ah: Any, bid: Any) -> Any:
         return _BASE if bid in ("base_1", "node_1") else None
 
@@ -167,7 +174,7 @@ def _install_fake_client() -> None:
 
     for n, f in [("get_base", get_base), ("list_tables", list_tables), ("get_app", get_app),
                  ("create_app", create_app), ("update_app", update_app)]:
-        setattr(client, n, f)
+        monkeypatch.setattr(client, n, f)
 
 
 async def _call(fn: str, **args: Any) -> Dict[str, Any]:
@@ -175,9 +182,9 @@ async def _call(fn: str, **args: Any) -> Dict[str, Any]:
         fn, args, owner_user_id="u1", base_url="http://x", auth_header="Bearer t")
 
 
-async def test_tools() -> None:
+async def _test_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     print("tool layer:")
-    _install_fake_client()
+    _install_fake_client(monkeypatch)
 
     r = await _call("flowbase_app_create", base_id="base_1", name="仪表", sources={
         "index.html": '<body><div id=out></div><script type="module" src="./index.js"></script>',
@@ -245,23 +252,145 @@ async def test_tools() -> None:
     assert not r["success"] and "lodash" in r["error"] and _APPS[aid]["config"]["source"] == before
     _ok("failed bundle → write rejected, app unchanged")
 
-    # 200KB served-product cap
+    # Large legitimate apps fit; extreme generated output still has a guardrail.
+    r = await _call("flowbase_app_create", base_id="base_1", name="large", sources={
+        "index.html": '<script type=module src=./index.js></script>',
+        "index.js": 'document.title="' + "x" * 250_000 + '";'})
+    assert r["success"]
     r = await _call("flowbase_app_create", base_id="base_1", name="big", sources={
         "index.html": '<script type=module src=./index.js></script>',
-        "index.js": 'const s="' + "x" * 250000 + '"; document.title=s;'})
-    assert not r["success"] and "过大" in r["error"]
-    _ok("bundled-product 200KB cap")
+        "index.js": 'const s="' + "x" * 2_000_000 + '"; document.title=s;'})
+    assert not r["success"] and "2000000 字符" in r["error"]
+    _ok("bundled-product 2M character cap")
 
 
-async def main() -> None:
-    await test_bundler()
-    await test_tools()
+def test_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    asyncio.run(_test_tools(monkeypatch))
+
+
+@pytest.mark.parametrize("shell", [
+    '<!doctype html><html><head><style>body{margin:0}</style></head><body>{scripts}</body></html>',
+    '<!doctype html><html><body>{scripts}</body></html>',
+    '<!doctype html><body>{scripts}',
+    '{scripts}',
+])
+def test_css_imports_inlined_in_order(shell: str) -> None:
+    async def run() -> None:
+        scripts = '<script type="module" src="./a.js"></script><script src="./b.js"></script>'
+        html = await bundler.bundle_app({
+            "index.html": shell.replace("{scripts}", scripts),
+            "a.js": 'import "./a.css"; import styles from "./button.module.css"; console.log(styles.button);',
+            "a.css": '@import "./base.css"; body { color: red; }',
+            "base.css": 'body { padding: 7px; }',
+            "button.module.css": '.button { border-width: 3px; }',
+            "b.js": 'import "./b.css"; console.log("second");',
+            "b.css": 'body { color: blue; }',
+        })
+        assert html.index("padding: 7px") < html.index("color: red") < html.index("color: blue")
+        assert html.index("<head>") < html.index("padding: 7px") < html.index("</head>")
+        assert "border-width: 3px" in html and "button_button" in html
+        assert '<script src=' not in html and 'src="./a.js"' not in html
+        await tools._validate_app_source(html)  # pyright: ignore[reportPrivateUsage] -- save-time validator regression
+    asyncio.run(run())
+
+
+def test_bundle_tag_literals_pass_validation() -> None:
+    async def run() -> None:
+        html = await bundler.bundle_app({
+            "index.html": '<head><!-- <link rel="stylesheet" href="./ghost.css"> --></head>'
+                          '<body><script src="./main.js"></script>',
+            "main.js": '''document.title = '<script src="./not-a-file.js">';
+                          console.log('<style', '</head>'); import './style.css';''',
+            "style.css": 'body::before { content: "<script"; }',
+        })
+        assert '<script src="./not-a-file.js">' in html
+        await tools._validate_app_source(html)  # pyright: ignore[reportPrivateUsage] -- save-time validator regression
+    asyncio.run(run())
+
+
+def test_bundle_cleans_all_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    async def run() -> None:
+        await bundler.bundle_app({
+            "index.html": '<script src="./a.js"></script>',
+            "a.js": 'import "./a.css"; console.log(1)',
+            "a.css": 'body { color:red }',
+        })
+        assert not list(tmp_path.iterdir())
+        with pytest.raises(bundler.BundleError):
+            await bundler.bundle_app({
+                "index.html": '<script src="./a.js"></script>',
+                "a.js": 'import "./missing.css";',
+            })
+        assert not list(tmp_path.iterdir())
+    asyncio.run(run())
+
+
+def test_single_file_tag_literals_pass_validation() -> None:
+    async def run() -> None:
+        source = '''<!-- <script><style> -->
+    <SCRIPT>console.log("<script", "<style");</SCRIPT>
+    <style>body::before { content: "<script"; }</style>
+    <div title="<script">OK</div>'''
+        await tools._validate_app_source(source)  # pyright: ignore[reportPrivateUsage] -- raw-text regression
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("source, expected", [
+    ('<div>ok</div>\n<script>console.log(1)', '第 2 行第 1 列 <script> 未闭合'),
+    ('<style>body { color:red }', '<style> 未闭合'),
+    ('</script>', '</script> 没有对应'),
+    ('</style>', '</style> 没有对应'),
+    ('<script src="./main.js"/>', '<script/> 不能自闭合'),
+])
+def test_unbalanced_html_rejected_before_bundle(source: str, expected: str) -> None:
+    async def run() -> None:
+        with pytest.raises(ValueError, match=expected):
+            await tools._validate_app_source(source)  # pyright: ignore[reportPrivateUsage] -- save-time validator regression
+        with pytest.raises(bundler.BundleError, match=expected):
+            await bundler.bundle_app({"index.html": source, "main.js": 'console.log(1)'})
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_invalid_html_edit_preserves_app(monkeypatch: pytest.MonkeyPatch, multi_file: bool) -> None:
+    async def run() -> None:
+        _install_fake_client(monkeypatch)
+        valid = '<script>console.log("<script");</script>'
+        args = {"sources": {"index.html": valid}} if multi_file else {"source": valid}
+        result = await _call("flowbase_app_create", base_id="base_1", name="HTML", **args)
+        assert result["success"]
+        aid = result["app_id"]
+        before = dict(_APPS[aid]["config"])
+        edit = {"edits": [{"path": "index.html", "content": '<script>console.log(1)'}]} if multi_file else {
+            "source": '<script>console.log(1)'}
+        result = await _call("flowbase_app_edit", base_id="base_1", app_id=aid, **edit)
+        assert not result["success"] and "<script> 未闭合" in result["error"]
+        assert _APPS[aid]["config"] == before
+    asyncio.run(run())
+
+
+def test_source_limits_are_character_based() -> None:
+    source = "中" * 2_000_000
+    assert tools._normalize_app_config(source=source)["source"] == source  # pyright: ignore[reportPrivateUsage] -- boundary regression
+    with pytest.raises(ValueError, match="2000000 字符"):
+        tools._normalize_app_config(source=source + "中")  # pyright: ignore[reportPrivateUsage] -- boundary regression
+    assert bundler.normalize_sources({"index.html": "中" * 4_000_000})
+    with pytest.raises(bundler.BundleError, match="4000000 字符"):
+        bundler.normalize_sources({"index.html": "中" * 4_000_000, "more.js": "x"})
+
+
+def main() -> None:
+    test_bundler()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        test_tools(monkeypatch)
     print("\nALL BUNDLER + TOOL TESTS PASSED")
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        main()
     except AssertionError as e:
         print(f"FAILED: {e}")
         sys.exit(1)
