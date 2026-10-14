@@ -14,7 +14,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Awaitable, Dict
+from typing import Any, Awaitable, Dict, List, cast
 
 import pytest
 
@@ -379,6 +379,112 @@ def test_source_limits_are_character_based() -> None:
     assert bundler.normalize_sources({"index.html": "中" * 4_000_000})
     with pytest.raises(bundler.BundleError, match="4000000 字符"):
         bundler.normalize_sources({"index.html": "中" * 4_000_000, "more.js": "x"})
+
+
+def _react_sources(*, package: str = "react") -> Dict[str, str]:
+    return {
+        "main.jsx": (
+            'import React, {useState} from "' + package + '";'
+            'import {createRoot} from "react-dom/client";'
+            'import Button from "./Button.jsx"; import "./global.css";'
+            'createRoot(document.getElementById("root")).render(<Button/>);'
+        ),
+        "Button.jsx": (
+            'import {useState} from "react"; import styles from "./Button.module.css";'
+            'import logo from "./logo.svg"; export default function Button(){'
+            'const [count,setCount]=useState(0); return <button className={styles.card} '
+            'onClick={()=>setCount(count+1)}><img src={logo}/>Count {count}</button>}'
+        ),
+        "Button.module.css": ".card { color: rgb(1, 2, 3); }",
+        "global.css": "body { margin: 0; }",
+        "logo.svg": '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>',
+    }
+
+
+def test_react_v1_bundle_is_self_contained() -> None:
+    async def run() -> None:
+        html = await bundler.bundle_app(_react_sources(), runtime="react-v1", name="计数 <应用>")
+        assert "<title>计数 &lt;应用&gt;</title>" in html
+        assert '<div id="root"></div>' in html and "createRoot" in html
+        assert "<style>" in html and "color:#010203" in html and "margin:0" in html
+        assert "data:image/svg+xml" in html
+        assert "react-dom" not in html.lower() or len(html) > 100_000
+        assert "src=\"./" not in html and "href=\"./" not in html
+        assert len(html) < 800_000
+        await tools._validate_app_source(html)  # pyright: ignore[reportPrivateUsage] -- generated artifact regression
+    asyncio.run(run())
+
+
+def test_react_v1_tools_create_edit_whitelist_and_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        _install_fake_client(monkeypatch)
+        made = await _call(
+            "flowbase_app_create", base_id="base_1", name="Counter",
+            runtime="react-v1", sources=_react_sources(),
+        )
+        assert made["success"]
+        aid = made["app_id"]
+        cfg = _APPS[aid]["config"]
+        assert cfg["runtime"] == "react-v1" and "<title>Counter</title>" in cfg["source"]
+
+        edited = await _call(
+            "flowbase_app_edit", base_id="base_1", app_id=aid,
+            edits=[{"path": "Button.jsx", "old_string": "Count ", "new_string": "Clicks "}],
+        )
+        assert edited["success"] and "Clicks " in _APPS[aid]["config"]["source"]
+
+        rejected = await _call(
+            "flowbase_app_create", base_id="base_1", name="Bad",
+            runtime="react-v1", sources=_react_sources(package="lodash"),
+        )
+        assert not rejected["success"] and "lodash" in rejected["error"]
+        assert "react-dom/client" in rejected["error"]
+
+        missing = await _call(
+            "flowbase_app_create", base_id="base_1", name="Missing",
+            runtime="react-v1", sources={"App.jsx": "export default 1"},
+        )
+        assert not missing["success"] and "main.jsx" in missing["error"]
+
+        with pytest.raises(ValueError, match="800000 字符"):
+            tools._normalize_app_config(  # pyright: ignore[reportPrivateUsage] -- runtime cap boundary
+                source="x" * 800_001, runtime="react-v1",
+            )
+    asyncio.run(run())
+
+
+def test_react_v1_counter_mounts_in_sandbox_iframe(monkeypatch: pytest.MonkeyPatch) -> None:
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    async def create() -> str:
+        _install_fake_client(monkeypatch)
+        made = await _call(
+            "flowbase_app_create", base_id="base_1", name="Counter",
+            runtime="react-v1", sources=_react_sources(),
+        )
+        assert made["success"]
+        return cast(str, _APPS[made["app_id"]]["config"]["source"])
+
+    source = asyncio.run(create())
+    with playwright.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"Playwright Chromium unavailable: {exc}")
+        page = browser.new_page()
+        requests: List[str] = []
+        def record_request(request: Any) -> None:
+            requests.append(cast(str, request.url))
+        page.on("request", record_request)
+        page.set_content("<iframe sandbox=allow-scripts></iframe>")
+        page.locator("iframe").evaluate("(frame, html) => frame.srcdoc = html", source)
+        button = page.frame_locator("iframe").get_by_role("button")
+        assert button.inner_text() == "Count 0"
+        button.click()
+        assert button.inner_text() == "Count 1"
+        assert button.evaluate("el => getComputedStyle(el).color") == "rgb(1, 2, 3)"
+        assert requests == []
+        browser.close()
 
 
 def main() -> None:

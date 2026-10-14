@@ -502,6 +502,8 @@ async def flowbase_dashboard_delete_handler(
 #     *derived* artifact. The runtime only ever reads ``config.source``, so it is
 #     oblivious to which model produced it (``config.sources`` is authoring-only).
 _APP_SOURCE_MAX = 2_000_000  # characters in the served product (not gzip bytes)
+_REACT_APP_SOURCE_MAX = 800_000
+_APP_RUNTIMES = ("html", "react-v1")
 
 
 def _normalize_app_config(
@@ -514,17 +516,20 @@ def _normalize_app_config(
     legacy policy blob. The product bridge instead limits writes to this app's
     ``tables_declared`` entries."""
     src = source if isinstance(source, str) else ""
-    if len(src) > _APP_SOURCE_MAX:
+    rt = str(runtime or "html").strip().lower()
+    if rt not in _APP_RUNTIMES:
+        raise ValueError(f"不支持的 app runtime：{rt!r}（可用：html、react-v1）")
+    source_max = _REACT_APP_SOURCE_MAX if rt == "react-v1" else _APP_SOURCE_MAX
+    if len(src) > source_max:
         raise ValueError(
-            f"打包后产物过大（{len(src)} > {_APP_SOURCE_MAX} 字符）——请精简源码"
+            f"打包后产物过大（{len(src)} > {source_max} 字符，runtime={rt}）——请精简源码"
         )
     cfg: Dict[str, Any] = {"source": src, "sdk_version": 1}
     # authoring-time multi-file source map (opaque to the runtime; kept so future
     # edits can re-bundle from real files instead of the derived blob).
     if isinstance(sources, dict) and sources:
         cfg["sources"] = sources
-    rt = str(runtime or "html").strip().lower()
-    cfg["runtime"] = rt if rt in ("html",) else "html"
+    cfg["runtime"] = rt
     # target platform for the rendered app (drives safe-area / device shim). Default web.
     plat = str(platform or "web").strip().lower()
     cfg["platform"] = plat if plat in ("web", "mobile") else "web"
@@ -715,12 +720,17 @@ async def flowbase_app_create_handler(
     iframe, talking to data only through the controlled FlowBaseSDK bridge."""
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     name = str(args.get("name") or args.get("title") or "").strip()
+    runtime = str(args.get("runtime") or "html").strip().lower()
+    if runtime not in _APP_RUNTIMES:
+        raise ValueError(f"不支持的 app runtime：{runtime!r}（可用：html、react-v1）")
 
     sources_arg = args.get("sources")
     if sources_arg is not None:
-        src_map = bundler.normalize_sources(sources_arg)   # BundleError ⊂ ValueError
-        bundled = await bundler.bundle_app(src_map)
+        src_map = bundler.normalize_sources(sources_arg, runtime=runtime)   # BundleError ⊂ ValueError
+        bundled = await bundler.bundle_app(src_map, runtime=runtime, name=name)
     elif args.get("source") is not None:
+        if runtime == "react-v1":
+            raise ValueError("react-v1 必须使用 sources，并提供 main.jsx；不接受单文件 source")
         src_map = None
         bundled = args.get("source")
     else:
@@ -729,7 +739,7 @@ async def flowbase_app_create_handler(
     cfg = _normalize_app_config(
         source=bundled,
         sources=src_map,
-        runtime=args.get("runtime"),
+        runtime=runtime,
         permissions=args.get("permissions"),
         tables_declared=args.get("tables_declared"),
         platform=args.get("platform"),
@@ -829,6 +839,9 @@ async def flowbase_app_edit_handler(
     cur_sources: Optional[Dict[str, Any]] = (
         cast(Dict[str, Any], cur_sources_val) if isinstance(cur_sources_val, dict) else None
     )
+    target_runtime = str(args.get("runtime") or cur.get("runtime") or "html").strip().lower()
+    if target_runtime not in _APP_RUNTIMES:
+        raise ValueError(f"不支持的 app runtime：{target_runtime!r}（可用：html、react-v1）")
 
     name = args.get("name")
     kwargs: Dict[str, Any] = {}
@@ -849,8 +862,10 @@ async def flowbase_app_edit_handler(
         args.get("permissions") is not None
         or args.get("platform") is not None
         or args.get("tables_declared") is not None
+        or args.get("runtime") is not None
     )
-    touches_config = multi_edit or legacy_edit or meta_touch
+    rebuild_react_title = target_runtime == "react-v1" and name is not None
+    touches_config = multi_edit or legacy_edit or meta_touch or rebuild_react_title
 
     out_extra: Dict[str, Any] = {}
     new_source: Any = None      # derived HTML to write (None → keep stored)
@@ -860,7 +875,9 @@ async def flowbase_app_edit_handler(
         # build the new file map, then bundle it to the served single-file document.
         base_map: Dict[str, Any]
         if sources_arg is not None:
-            base_map = bundler.normalize_sources(sources_arg)
+            if not isinstance(sources_arg, dict):
+                raise ValueError("sources 必须是非空对象（文件路径 → 文件内容）")
+            base_map = cast(Dict[str, Any], sources_arg)
         elif cur_sources is not None:
             base_map = dict(cur_sources)
         else:
@@ -872,8 +889,11 @@ async def flowbase_app_edit_handler(
                 raise ValueError("edits 必须是非空的文件操作列表")
             edits_list = cast(List[Any], edits_arg)
             base_map, out_extra["files_changed"] = _apply_file_edits(base_map, edits_list)
-        new_sources = base_map
-        new_source = await bundler.bundle_app(base_map)
+        new_sources = bundler.normalize_sources(base_map, runtime=target_runtime)
+        new_source = await bundler.bundle_app(
+            new_sources, runtime=target_runtime,
+            name=str(name).strip() if name is not None else str(app.get("name") or ""),
+        )
     elif legacy_edit:
         incremental = old_string is not None or new_string is not None
         if incremental:
@@ -901,6 +921,17 @@ async def flowbase_app_edit_handler(
             new_source = full_source
 
     if touches_config:
+        if new_source is None and cur_sources is not None and (
+            args.get("runtime") is not None or rebuild_react_title
+        ):
+            new_sources = bundler.normalize_sources(cur_sources, runtime=target_runtime)
+            new_source = await bundler.bundle_app(
+                new_sources, runtime=target_runtime,
+                name=str(name).strip() if name is not None else str(app.get("name") or ""),
+            )
+        if target_runtime == "react-v1" and new_source is None:
+            if cur_sources is None:
+                raise ValueError("切换到 react-v1 时必须提供包含 main.jsx 的 sources")
         if new_source is None:
             new_source = cur.get("source")
         if new_sources is None:
@@ -910,7 +941,7 @@ async def flowbase_app_edit_handler(
         cfg = _normalize_app_config(
             source=new_source,
             sources=new_sources,
-            runtime=args.get("runtime") or cur.get("runtime"),
+            runtime=target_runtime,
             permissions=args["permissions"] if args.get("permissions") is not None else cur.get("permissions"),
             tables_declared=args.get("tables_declared") if args.get("tables_declared") is not None else cur.get("tables_declared"),
             platform=args["platform"] if args.get("platform") is not None else cur.get("platform"),
@@ -925,7 +956,7 @@ async def flowbase_app_edit_handler(
         kwargs["config"] = cfg
 
     if not kwargs:
-        raise ValueError("provide name and/or sources/edits (multi-file) / source·old_string+new_string (single-file) / tables_declared / permissions / platform")
+        raise ValueError("provide name and/or runtime / sources/edits (multi-file) / source·old_string+new_string (single-file) / tables_declared / permissions / platform")
     updated = await client.update_app(base_url, auth_header, base["id"], app["id"], **kwargs)
     return {"success": True, "app": updated, **out_extra}
 
@@ -1357,11 +1388,12 @@ _APP_SOURCE_DESC = (
 _APP_SOURCES_DESC = (
     "【多文件源码，import/export 首选】文件路径→文件内容的对象（map），让你把 app 拆成多个文件用 "
     "ESM `import`/`export` 组织，后端用 esbuild 打包成单份 HTML 再存储/渲染。\n"
-    "约定：**必须含入口 `index.html`**，由它内引脚本/样式：`<script type=\"module\" src=\"./index.js\"></script>`、"
+    "runtime=html 时必须含 `index.html`，由它内引脚本/样式：`<script type=\"module\" src=\"./index.js\"></script>`、"
     "`<link rel=\"stylesheet\" href=\"./style.css\">`；被引用的本地文件（可再彼此 import，支持子目录如 './lib/util.js'）"
     "会被打包内联进 index.html。\n"
-    "限制：**只支持相对路径 import（'./' 或 '../'）**；**禁止 bare import（如 import x from 'react'）**"
-    "——无 npm、无网络，会直接报错。运行时约束与单文件一致（opaque 沙箱、CSP 封网、受控桥 FlowBaseSDK），"
+    "runtime=react-v1 时必须含 `main.jsx`，系统生成含 #root 的 HTML 外壳；支持 JSX/TSX、CSS/CSS Modules import、"
+    "SVG/常见图片 data URL 内联，允许 bare import 仅限 react、react-dom、react-dom/client、react/jsx-runtime。"
+    "其余 bare import（如 lodash）仍拒绝。html runtime 仍只支持相对 import。运行时约束与单文件一致（opaque 沙箱、CSP 封网、受控桥 FlowBaseSDK），"
     "数据仍只能经 SDK 访问。source 与 sources 二选一：给了 sources 就别再给 source。示例：\n"
     "  {\"index.html\": \"<!doctype html><meta charset=utf-8><body><div id=out></div>"
     "<script type=module src=./index.js></script>\", "
@@ -1401,7 +1433,7 @@ TOOL_FB_APP_CREATE = {
                 "name": {"type": "string", "description": "应用名称。"},
                 "sources": {"type": "object", "description": _APP_SOURCES_DESC},
                 "source": {"type": "string", "description": "（与 sources 二选一）单文件模式：" + _APP_SOURCE_DESC},
-                "runtime": {"type": "string", "description": "可选，默认 'html'（当前仅支持 html）。"},
+                "runtime": {"type": "string", "enum": ["html", "react-v1"], "description": "可选，默认 html；react-v1 使用 main.jsx 和平台预置 React 19.2。"},
                 "platform": {"type": "string", "enum": ["web", "mobile"], "description": _APP_PLATFORM_DESC},
                 "permissions": {
                     "type": "object",
@@ -1461,6 +1493,7 @@ TOOL_FB_APP_EDIT = {
                 "base_id": {"type": "string", "description": _BASE_ID_DESC},
                 "app_id": {"type": "string", "description": "app id。"},
                 "name": {"type": "string", "description": "可选。新名称。"},
+                "runtime": {"type": "string", "enum": ["html", "react-v1"], "description": "可选。切换构建 runtime；切换时源码必须满足目标入口约定。"},
                 "edits": {
                     "type": "array", "items": {"type": "object"},
                     "description": "可选（多文件 app）：" + _APP_EDITS_DESC,

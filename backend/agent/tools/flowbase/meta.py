@@ -28,6 +28,8 @@ PACKAGES = [
 - **App（自定义应用页面）**：`flowbase_app_create`（写 HTML+CSS+JS，前端放进锁死沙箱 iframe 渲染；可传单文件 `source` 或多文件 `sources` map——后者用 ESM import/export 拆文件、后端 esbuild 打包成单份 HTML）/ `flowbase_app_read`（单文件返回 source，多文件默认返回文件树、`paths=[…]` 取指定文件全文；均附本 Base 全部表 schema）/ `flowbase_app_edit`（单文件用 source/old_string+new_string；多文件用 `edits` 文件级操作或 `sources` 整替，改完自动重打包）/ `flowbase_app_delete`
 
 **App 是什么、什么时候用**：仪表盘（图表/指标卡）满足不了的**定制交互界面**——自定义布局、表单式浏览、多表拼装的小工具等。你写的是一段普通网页源码；它跑在 **opaque-origin 沙箱 iframe**（`sandbox=allow-scripts`、无 same-origin、CSP 封网），**不能自己碰后端、不能联网**。所有数据都只能走父页注入的受控桥 `window.FlowBaseSDK`（v1）：
+
+**React 创作**：需要组件化界面时，`flowbase_app_create` 传 `runtime:"react-v1"` 和 `sources`。入口固定为 `main.jsx`（不写 `index.html`），系统生成带 `#root` 的 HTML 外壳；用 `ReactDOM.createRoot(document.getElementById('root')).render(<App />)` 挂载。支持 `.jsx/.tsx`、普通 CSS import、CSS Modules、SVG/常见图片 import（内联 data URL）。平台固定预置 React/React DOM 19.2；允许的 bare import 只有 `react`、`react-dom`、`react-dom/client`、`react/jsx-runtime`，其他包（如 lodash/echarts）仍禁止。组件和相对模块可自由拆文件。编辑仍用 `edits`，系统自动重打包；不要写 package.json、Vite 配置、CDN 或网络请求。
 - `FlowBaseSDK.baseId`（本 Base id，别硬编码）
 - `FlowBaseSDK.table(名).list()` → {schema,row_count}（拿 field id）
 - `FlowBaseSDK.table(名).query({filter,order_by,limit,offset,fields,group_by,aggregate,having})` → {rows,...} 或 {groups,...}（语义同 `flowbase_table_rows_query`）。**注意：行字段在 `.data` 内**——`rows[0].field_002` 是 undefined，须 `rows[0].data.field_002` 取值。

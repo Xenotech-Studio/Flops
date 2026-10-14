@@ -7,7 +7,7 @@ path → text). The stored/served artifact is still a single HTML document
 must be inlined. This module is that inliner.
 
 Pipeline (all in a throwaway temp dir; resolution is locked inside the app tree):
-  1. validate the map — safe relative paths, an ``index.html`` entry, size caps;
+  1. validate the map — safe relative paths, the runtime's entry, size caps;
   2. materialize every file into the temp dir;
   3. scan ``index.html`` for *local* ``<script src>`` / ``<link rel=stylesheet href>``
      refs — external (``http(s)://`` / ``//`` / ``data:``) refs are left untouched
@@ -17,11 +17,10 @@ Pipeline (all in a throwaway temp dir; resolution is locked inside the app tree)
   5. inline each bundle back into the HTML (``<script src>`` → ``<script>…</script>``,
      ``<link>`` → ``<style>…</style>``) and return the merged document.
 
-esbuild is the resolver *and* the validator: a bare import (``import x from 'react'``)
-has no npm/no network to resolve against, so esbuild fails with a ``Could not
-resolve`` error which we surface verbatim (temp path stripped). Circular imports are
-left to esbuild's browser-ESM semantics — not pre-rejected. esbuild is a static Go
-binary invoked as a subprocess; no Node, no network.
+For the default ``html`` runtime, bare imports have no npm/no network to resolve
+against. ``react-v1`` adds a fixed, vendored allowlist for React 19.2 while keeping
+all other bare imports closed. Circular imports are left to esbuild's browser-ESM
+semantics. esbuild is a static Go binary invoked as a subprocess; no Node or network.
 """
 from __future__ import annotations
 
@@ -32,6 +31,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from html import escape as html_escape
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -72,12 +72,20 @@ _ESBUILD_BIN = _resolve_esbuild()
 
 # ── limits ───────────────────────────────────────────────────────────────────
 ENTRY_HTML = "index.html"
+REACT_ENTRY = "main.jsx"
+REACT_RUNTIME = "react-v1"
+REACT_PUBLIC_IMPORTS = ("react", "react-dom", "react-dom/client", "react/jsx-runtime")
 _SOURCES_TOTAL_MAX = 4_000_000  # characters across authoring files (not bytes)
 _MAX_FILES = 64                 # a hand-authored app should never approach this
 _ESBUILD_TIMEOUT = 20.0
 
 # file extensions esbuild will bundle as JS entries (referenced by <script src>)
 _JS_EXTS = (".js", ".mjs", ".jsx", ".ts", ".tsx")
+_STATIC_IMPORT_RE = re.compile(
+    r"^\s*(?:import\s+(?:[^;\n]*?\s+from\s+)?|export\s+[^;\n]*?\s+from\s+)[\"']([^\"']+)[\"']",
+    re.MULTILINE,
+)
+_CALL_IMPORT_RE = re.compile(r"\b(?:import|require)\s*\(\s*[\"']([^\"']+)[\"']")
 
 
 class BundleError(ValueError):
@@ -189,7 +197,7 @@ def _safe_relpath(path: object) -> str:
     return "/".join(parts)
 
 
-def normalize_sources(sources: object) -> Dict[str, str]:
+def normalize_sources(sources: object, *, runtime: str = "html") -> Dict[str, str]:
     """Validate + canonicalize an Agent-supplied ``sources`` map. Returns a new
     ``{relpath: text}`` dict. Raises BundleError on anything malformed so the write
     is rejected before it can persist a half-broken app."""
@@ -212,9 +220,32 @@ def normalize_sources(sources: object) -> Dict[str, str]:
         raise BundleError(
             f"sources 总量过大（{total} > {_SOURCES_TOTAL_MAX} 字符）——请精简源码"
         )
-    if ENTRY_HTML not in out:
-        raise BundleError(f"多文件 app 必须包含入口文件 {ENTRY_HTML!r}")
+    if runtime == REACT_RUNTIME:
+        if REACT_ENTRY not in out:
+            raise BundleError(f"react-v1 app 必须包含入口文件 {REACT_ENTRY!r}")
+    elif runtime == "html":
+        if ENTRY_HTML not in out:
+            raise BundleError(f"多文件 app 必须包含入口文件 {ENTRY_HTML!r}")
+    else:
+        raise BundleError(f"不支持的 app runtime：{runtime!r}（可用：html、react-v1）")
     return out
+
+
+def _assert_react_imports(src_map: Dict[str, str]) -> None:
+    allowed = set(REACT_PUBLIC_IMPORTS)
+    for path, source in src_map.items():
+        if not path.lower().endswith(_JS_EXTS):
+            continue
+        specs = [m.group(1) for m in _STATIC_IMPORT_RE.finditer(source)]
+        specs.extend(m.group(1) for m in _CALL_IMPORT_RE.finditer(source))
+        for spec in specs:
+            if spec.startswith(("./", "../")):
+                continue
+            if spec not in allowed:
+                raise BundleError(
+                    f"react-v1 不允许 bare import {spec!r}；可用导入："
+                    + "、".join(REACT_PUBLIC_IMPORTS)
+                )
 
 
 # ── html ref scanning + inlining ──────────────────────────────────────────────
@@ -293,7 +324,9 @@ def _path_escapes_jail(p: object) -> bool:
     return norm == ".." or norm.startswith("../")
 
 
-def _assert_metafile_in_jail(meta_path: str) -> Dict[str, Any]:
+def _assert_metafile_in_jail(
+    meta_path: str, *, workdir: Optional[str] = None, allowed_root: Optional[str] = None,
+) -> Dict[str, Any]:
     """Reject a *successful* build whose metafile lists any input outside the app
     tree. Fails closed if the metafile can't be read/parsed (can't prove safety)."""
     try:
@@ -303,12 +336,19 @@ def _assert_metafile_in_jail(meta_path: str) -> Dict[str, Any]:
         raise BundleError("打包校验失败：无法读取构建元数据")
     inputs: Any = meta.get("inputs") or {}
     for inp in inputs:
-        if _path_escapes_jail(inp):
+        if _path_escapes_jail(inp) and not (
+            allowed_root is not None and workdir is not None
+            and os.path.commonpath((os.path.realpath(os.path.join(workdir, inp)), os.path.realpath(allowed_root)))
+                == os.path.realpath(allowed_root)
+        ):
             raise BundleError(_JAIL_MSG)
     return cast(Dict[str, Any], meta)
 
 
-async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> Tuple[str, List[str]]:
+async def _run_esbuild(
+    entry_rel: str, workdir: str, *, fmt: str,
+    runtime: str = "html", vendor_root: Optional[str] = None,
+) -> Tuple[str, List[str]]:
     """Return the entry output and accompanying CSS outputs, in output order.
     Runs with cwd=workdir + a relative entry so esbuild's messages/comments carry
     clean in-app paths (``index.js:3:1``) rather than temp-dir noise. See the import
@@ -332,6 +372,21 @@ async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> Tuple[str, 
         f"--outfile={out_path}",
         f"--metafile={meta_path}",
     ]
+    if runtime == REACT_RUNTIME:
+        if vendor_root is None:
+            raise BundleError("react-v1 vendor 不可用")
+        packages = os.path.join(vendor_root, "packages")
+        argv.extend([
+            "--platform=browser", "--target=es2020", "--minify",
+            "--jsx=automatic", "--jsx-import-source=react",
+            '--define:process.env.NODE_ENV="production"',
+            f"--alias:react={os.path.join(packages, 'react')}",
+            f"--alias:react-dom={os.path.join(packages, 'react-dom')}",
+            f"--alias:scheduler={os.path.join(packages, 'scheduler')}",
+            "--loader:.svg=dataurl", "--loader:.png=dataurl",
+            "--loader:.jpg=dataurl", "--loader:.jpeg=dataurl",
+            "--loader:.gif=dataurl", "--loader:.webp=dataurl",
+        ])
     try:
         try:
             returncode, err = await run_subprocess(
@@ -343,10 +398,12 @@ async def _run_esbuild(entry_rel: str, workdir: str, *, fmt: str) -> Tuple[str, 
             raise BundleError(f"无法启动打包器：{e}")
         if returncode != 0:
             detail = _clean_esbuild_err(err.decode("utf-8", "replace"), workdir)
+            if "Could not resolve" in detail:
+                detail += "\nreact-v1 可用 bare import：" + "、".join(REACT_PUBLIC_IMPORTS)
             raise BundleError(f"打包失败（{entry_rel}）：\n{detail}")
         # success — enforce the jail from esbuild's authoritative input list BEFORE
         # the bundle (which may already carry inlined foreign bytes) leaves here.
-        meta = _assert_metafile_in_jail(meta_path)
+        meta = _assert_metafile_in_jail(meta_path, workdir=workdir, allowed_root=vendor_root)
         css: List[str] = []
         entry: Optional[str] = None
         outputs: Dict[str, Any] = meta.get("outputs") or {}
@@ -396,14 +453,56 @@ def _clean_esbuild_err(text: str, workdir: str) -> str:
     return text[:1200] if len(text) > 1200 else text
 
 
-async def bundle_app(sources: object) -> str:
+def _insert_css(html: str, css_outputs: List[str]) -> str:
+    if not css_outputs:
+        return html
+    parser = _parse_app_html(html)
+    css = _neutralize_close("\n".join(css_outputs), "style")
+    style = f"<style>\n{css}</style>"
+    if parser.head_insert is not None:
+        position = parser.head_insert
+    else:
+        position = parser.prefix_end
+        style = f"<head>{style}</head>"
+    return html[:position] + style + html[position:]
+
+
+async def _bundle_react(src_map: Dict[str, str], *, name: str) -> str:
+    _assert_react_imports(src_map)
+    tmp = tempfile.mkdtemp(prefix="flowbase_react_app_")
+    vendor_root = os.path.join(os.path.dirname(__file__), "vendor", REACT_RUNTIME)
+    try:
+        for rel, content in src_map.items():
+            dest = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(dest) or tmp, exist_ok=True)
+            with open(dest, "w", encoding="utf-8") as f:
+                f.write(content)
+        code, css_outputs = await _run_esbuild(
+            REACT_ENTRY, tmp, fmt="iife", runtime=REACT_RUNTIME, vendor_root=vendor_root,
+        )
+        code = _neutralize_close(code, "script")
+        html = (
+            "<!doctype html><html><head><meta charset=\"utf-8\">"
+            f"<title>{html_escape(name)}</title></head>"
+            f"<body><div id=\"root\"></div><script>{code}</script></body></html>"
+        )
+        html = _insert_css(html, css_outputs)
+        _assert_no_local_refs(html, src_map)
+        return html
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def bundle_app(sources: object, *, runtime: str = "html", name: str = "") -> str:
     """Bundle a validated/raw ``sources`` map into one self-contained HTML string
     (the derived ``config.source``). Raises BundleError on any failure so the
     caller can reject the write and pass the message straight to the Agent.
 
     Accepts either an already-``normalize_sources``'d dict or a raw one (it
     re-normalizes idempotently)."""
-    src_map = normalize_sources(sources)
+    src_map = normalize_sources(sources, runtime=runtime)
+    if runtime == REACT_RUNTIME:
+        return await _bundle_react(src_map, name=name)
     html = src_map[ENTRY_HTML]
     # Check user HTML before building or injecting generated styles.
     parsed_html = _parse_app_html(html)
@@ -461,18 +560,10 @@ async def bundle_app(sources: object) -> str:
             css = _neutralize_close(css, "style")
             repls.append((m.start(), m.end(), f"<style>\n{css}</style>"))
 
-        if imported_css:
-            css = _neutralize_close("\n".join(imported_css), "style")
-            style = f"<style>\n{css}</style>"
-            if parsed_html.head_insert is not None:
-                position = parsed_html.head_insert
-            else:
-                position = parsed_html.prefix_end
-                style = f"<head>{style}</head>"
-            repls.append((position, position, style))
-
         for start, end, new in sorted(repls, key=lambda r: r[0], reverse=True):
             html = html[:start] + new + html[end:]
+
+        html = _insert_css(html, imported_css)
 
         _assert_no_local_refs(html, src_map)
         return html
