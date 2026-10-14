@@ -1,0 +1,22 @@
+{
+  "preset": "react-v1",
+  "packages": {
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "scheduler": "0.27.0"
+  },
+  "public_imports": [
+    "react",
+    "react/jsx-runtime",
+    "react-dom",
+    "react-dom/client"
+  ],
+  "sha256": {
+    "packages/react/cjs/react.production.js": "ae0aae9b31dcccfc8b194dc6ab1cc9cc4525e25b887d10cc22ae4f8fbd2482cc",
+    "packages/react/cjs/react-jsx-runtime.production.js": "1e46f15002696985e80c61d47aaa30dabb03c954270a690f5f7dfbbacfa9002b",
+    "packages/react-dom/cjs/react-dom.production.js": "42795132f241ebdede96f4a154b6dbac95ff73ed3bb90e86b39ffa28da02392a",
+    "packages/react-dom/cjs/react-dom-client.production.js": "c59e90f48ba6343343d378d9976b774be6af15a555ecf4ecf3810f62c4381997",
+    "packages/scheduler/cjs/scheduler.production.js": "679adff761d31e9426604f80c0e99be44a3e6f4c6834b0218ecf0312a67c171f"
+  },
+  "license": "MIT"
+}
