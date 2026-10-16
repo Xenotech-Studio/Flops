@@ -18,8 +18,9 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from fastapi import HTTPException
 
@@ -34,10 +35,37 @@ from agent.conversation_system.message_normalize import (
     _maybe_enqueue_video_preview,  # pyright: ignore[reportPrivateUsage]
     _touch_conversation_mentioned_device,  # pyright: ignore[reportPrivateUsage]
     replay_opened_tool_packages_from_messages,
+    with_user_attachment_context,
 )
 
 from . import regenerate_prep as _regen_prep
-from .store import patch_conversation_root_meta
+from .store import (
+    append_conversation_attachment_to_root_meta,
+    conversation_meta_key,
+    patch_conversation_root_meta,
+)
+
+
+def prepare_queued_user_message(
+    message: Dict[str, Any], *, redis_client: Any, user_id: str, conversation_id: str,
+) -> List[Dict[str, Any]]:
+    """解密后的待发/穿插消息共用落位：补附件提示，并立即持久化根附件清单。"""
+    messages = with_user_attachment_context([message])
+    meta = cast(Dict[str, Any], messages[0].get("metadata") or {})
+    for attachment in cast(List[Dict[str, Any]], meta.get("flops_attachments") or []):
+        try:
+            append_conversation_attachment_to_root_meta(
+                redis_client, conversation_meta_key(user_id, conversation_id),
+                url=attachment["url"], filename=attachment["filename"],
+                mime_type=attachment.get("mime_type"), source="user",
+                created_at=meta.get("timestamp"),
+            )
+        except Exception:
+            # 队列已弹出，辅助清单写失败不能让 Inbox 吞掉整条用户输入。
+            # 消息本身仍携带附件 metadata/isMeta，后续按正常消息路径落库。
+            logging.getLogger(__name__).exception("queued attachment root-meta persistence failed")
+    return messages
+
 
 def maybe_convert_continue_to_regenerate(
     req: Any,
@@ -386,6 +414,7 @@ def append_user_message(
 
 
 __all__ = [
+    "prepare_queued_user_message",
     "maybe_convert_continue_to_regenerate",
     "append_user_message",
     "apply_regenerate_edit",

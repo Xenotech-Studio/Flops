@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, cast
 
 from infra import redis_clients
 from agent.conversation_system.store import drain_pending_task_events, drain_user_injections
+from agent.conversation_system.session_ops import prepare_queued_user_message
 
 
 logger = logging.getLogger(__name__)
@@ -538,7 +539,8 @@ def poll_user_injections(user_id: str, conversation_id: str) -> List[Dict[str, A
         }
         if isinstance(msg.get("metadata"), dict):
             umsg["metadata"] = msg["metadata"]
-        out.append(umsg)
+        out.extend(prepare_queued_user_message(umsg, redis_client=redis_clients.redis_client_user,
+                                               user_id=user_id, conversation_id=conversation_id))
     return out
 
 

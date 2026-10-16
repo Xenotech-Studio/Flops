@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from fastapi import HTTPException
 
 from agent.conversation_system.message_normalize import (
+    _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
     _apply_regenerate_user_message_replace,  # pyright: ignore[reportPrivateUsage]
     _extend_slice_include_following_is_meta_user,  # pyright: ignore[reportPrivateUsage]
     _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
@@ -182,6 +183,9 @@ def apply_client_edit(
         messages, message, flops_attachment_meta, flops_refs_meta,
         active_device_id=active_device_id,
     )
+    for attachment in cast(List[Dict[str, Any]], flops_attachment_meta or []):
+        _append_conversation_attachment(meta, url=attachment["url"], filename=attachment["filename"],
+                                        mime_type=attachment.get("mime_type"), source="user")
     new_title = None
     if len(standalone_user_indices(messages)) == 1:
         new_title = title_from_user_message(message)

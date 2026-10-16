@@ -12,10 +12,12 @@ Server-local deps are late-bound (injected by server.py at startup):
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import re
 import uuid
 from datetime import datetime
+from urllib.parse import unquote, urlsplit
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from fastapi import HTTPException
@@ -96,28 +98,100 @@ FLOPS_ATTACHMENT_PART_TYPE = "flops_attachment"
 
 
 def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
-    """解析客户端 message 中的 flops_attachment（非图片 COS 附件），供写入 metadata 与 isMeta。"""
-    out: List[Dict[str, Any]] = []
+    """统一提取原始图片地址和显式附件；按 URL 去重，显式文件名/MIME 优先。
+
+    image_url 指向上传原件；本函数在 wire 的缩放/base64 转换前运行。
+    data/blob/file URI 只能用于视觉或客户端，不伪装成可下载附件。
+    """
     if not isinstance(raw, list):
-        return out
-    raw = cast(List[Any], raw)
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        item = cast(Dict[str, Any], item)
+        return []
+    parts = [cast(Dict[str, Any], item) for item in cast(List[Any], raw) if isinstance(item, dict)]
+    explicit: Dict[str, Dict[str, Any]] = {}
+    for item in parts:
         if item.get("type") != FLOPS_ATTACHMENT_PART_TYPE:
             continue
         url = str(item.get("url") or "").strip()
         if not url:
             continue
-        row: Dict[str, Any] = {
-            "url": url,
-            "filename": str(item.get("filename") or "attachment").strip() or "attachment",
-        }
+        row: Dict[str, Any] = {"url": url, "filename": str(item.get("filename") or "attachment").strip() or "attachment"}
         mt = item.get("mime_type")
         if isinstance(mt, str) and mt.strip():
             row["mime_type"] = mt.strip()
-        out.append(row)
+        explicit.setdefault(url, row)
+    out: Dict[str, Dict[str, Any]] = {}
+    for item in parts:
+        if item.get("type") == FLOPS_ATTACHMENT_PART_TYPE:
+            url = str(item.get("url") or "").strip()
+            if url in explicit:
+                out.setdefault(url, explicit[url])
+        elif item.get("type") == "image_url":
+            iu = item.get("image_url")
+            value = cast(Dict[str, Any], iu).get("url") if isinstance(iu, dict) else iu
+            if not isinstance(value, str) or not value.strip():
+                continue
+            url = value.strip()
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                continue
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                continue
+            filename = unquote(parsed.path.rsplit("/", 1)[-1]) or "image"
+            row = {"url": url, "filename": filename}
+            mime = mimetypes.guess_type(filename)[0]
+            if mime and mime.startswith("image/"):
+                row["mime_type"] = mime
+            row.update(explicit.get(url, {}))
+            out[url] = row
+    return list(out.values())
+
+
+def with_user_attachment_context(
+    messages: List[Dict[str, Any]], *, wire_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """给用户图片补 metadata 和文本引用；纯投影，不改历史索引或视觉内容。
+
+    用于旧历史回放及队列消费。邻接的已有附件提示按 URL 去重；投影后
+    isMeta 标记可能已被剥离，因此同时识别既有系统附件提示的固定前缀。
+    """
+    out: List[Dict[str, Any]] = []
+    for i, msg in enumerate(messages):
+        if msg.get("role") != "user" or msg.get("isMeta"):
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        if wire_only and _extract_text_from_message_content(content).startswith("[系统元信息"):
+            out.append(msg)
+            continue
+        metadata = msg.get("metadata")
+        meta = dict(cast(Dict[str, Any], metadata)) if isinstance(metadata, dict) else {}
+        raw = list(cast(List[Any], content)) if isinstance(content, list) else []
+        stored = meta.get("flops_attachments")
+        if isinstance(stored, list):
+            raw.extend({**cast(Dict[str, Any], a), "type": FLOPS_ATTACHMENT_PART_TYPE}
+                       for a in cast(List[Any], stored) if isinstance(a, dict))
+        attachments = _extract_flops_attachments_from_raw_message(raw)
+        if not attachments:
+            out.append(msg)
+            continue
+        meta["flops_attachments"] = attachments
+        out.append(msg if wire_only else {**msg, "metadata": meta})
+        mentioned: set[str] = set()
+        for j in range(i + 1, len(messages)):
+            following = messages[j]
+            text = following.get("content")
+            if following.get("role") == "system":
+                continue
+            if (following.get("role") != "user" or not isinstance(text, str)
+                    or not text.startswith("[系统元信息 · 非用户原话] 本轮用户在聊天中附带以下")):
+                break
+            mentioned.update(line.strip()[5:] for line in text.splitlines() if line.strip().startswith("URL: "))
+        missing = [a for a in attachments if a["url"] not in mentioned]
+        if missing:
+            hint: Dict[str, Any] = {"role": "user", "content": _format_flops_attachment_is_meta_content(missing)}
+            if not wire_only:
+                hint["isMeta"] = True
+            out.append(hint)
     return out
 
 

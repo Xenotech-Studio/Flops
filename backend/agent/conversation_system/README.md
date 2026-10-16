@@ -95,3 +95,28 @@ run 的身份仍只来自 assistant 上已有的 run_id。
   的结论改为返回值而非 `self.safety_*` 标志。
 - 收束点的任务事件仍走 `_turn_end` 自己的 drain（那里「穿插优先于任务事件」是产品策略，先 poll 会抹掉优先级）；
   间隔点两类输入已归框架 `Inbox`（`inbox.FlopsInbox`）。
+
+
+## 用户图片的可操作引用
+
+产品层从用户 `content` 的 HTTP(S) `image_url` 统一提取原始对象地址，并与显式
+`flops_attachment` 按 URL 合并；客户端不必双发。显式文件名/MIME 优先，缺失时
+仅从 URL 路径推断，不请求远端，也不改写 URL 的 query。普通发送与编辑重发写
+`metadata.flops_attachments`、会话根 `attachments` 和附件 `isMeta` 文本。
+待发队列先保留附件 metadata，解密消费时与穿插消息共用
+`session_ops.prepare_queued_user_message`，同时立即持久化根清单，避免下一步
+刷新覆盖内存追加。附件元消息不作为单独的用户 SSE 气泡发送。
+
+旧历史、无编辑重答、续跑在 `FlopsRunner.project_messages` 的投影结果中补齐缺失
+URL 文本，不插入 canonical 历史，不改消息 ID/索引、引用锚或加密记录。已存在的
+附件提示按 URL 去重；已被摘要省略的图片不会被重新加入视觉上下文。历史读取 API
+本身不批量迁移旧附件清单。
+
+引用保留输入 `image_url` 的地址；正常客户端上传时它指向原件。后续视觉缩放和
+base64 转换只作用于 wire 图片副本，文本 URL 保持原件地址。`data:`、`blob:`、
+`file:` 不具备服务端可下载 URL，维持原有视觉行为，不伪造路径/附件 handle。
+该补齐不扩大下载工具的域名、执行端路径或文档权限。
+
+回归：`backend/tests/test_user_image_attachments.py`；HTTP 到工具分发验证：
+`backend/tests/test_user_image_http.py`（真实 chat_v2、临时数据库、脚本模型、
+FlowDoc/COS 复制边界桩；不外呼真实模型或云存储）。

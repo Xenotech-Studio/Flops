@@ -15385,6 +15385,8 @@ async def enqueue_send_message(
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
     ref_credentials = request.pop(_conversation_refs.CREDENTIALS_FIELD, None)
+    from agent.conversation_system.message_normalize import _extract_flops_attachments_from_raw_message  # pyright: ignore[reportPrivateUsage]
+    attachments = _extract_flops_attachments_from_raw_message(request.get("message"))
     message = _normalize_client_chat_message(request.get("message"))
     flops_refs = _extract_flops_refs_from_request_body(request)
     if not _client_chat_message_nonempty(message) and not flops_refs:
@@ -15401,6 +15403,8 @@ async def enqueue_send_message(
     }
     if flops_refs:
         meta["flops_refs"] = flops_refs
+    if attachments:
+        meta["flops_attachments"] = attachments
     item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     try:
         from agent.conversation_system.message_crypto import encrypt_message_for_storage

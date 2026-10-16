@@ -192,6 +192,7 @@ from agent.conversation_system.message_normalize import (
     _build_agent_vision_inject_user_message,  # pyright: ignore[reportPrivateUsage]
     _expand_ref_markers_in_assistant,  # pyright: ignore[reportPrivateUsage]
     _extract_agent_vision_attachments_from_tool_result,  # pyright: ignore[reportPrivateUsage]
+    with_user_attachment_context,
     _maybe_enqueue_video_preview,  # pyright: ignore[reportPrivateUsage]
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage]
     _touch_conversation_mentioned_device,  # pyright: ignore[reportPrivateUsage]
@@ -955,6 +956,8 @@ class FlopsRunner(Runner):
                 except Exception as _sq_e:
                     logger.warning(f"[{request_id}] send_queue_trigger 入场消费落库失败: {_sq_e}")
                 for _sq in _sq_msgs:
+                    if _sq.get("isMeta"):
+                        continue
                     try:
                         await self.emit(send_queue_trigger_sse(_sq))
                     except Exception:
@@ -1036,7 +1039,9 @@ class FlopsRunner(Runner):
         _umsg: Dict[str, Any] = {"role": "user", "content": _msg.get("content"), "arrival": "trigger"}
         if isinstance(_msg.get("metadata"), dict):
             _umsg["metadata"] = _msg["metadata"]
-        return [_umsg]
+        from agent.conversation_system.session_ops import prepare_queued_user_message
+        return prepare_queued_user_message(_umsg, redis_client=redis_clients.redis_client_user,
+                                           user_id=self.user_id, conversation_id=self.conversation_id)
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1409,7 +1414,7 @@ class FlopsRunner(Runner):
             cast(Dict[str, Any], m["task_event"]) for m in _arrivals
             if m.get("kind") == "task_event" and isinstance(m.get("task_event"), dict)
         ]
-        _drained_inj = [m for m in _arrivals if m.get("kind") != "task_event"]
+        _drained_inj = [m for m in _arrivals if m.get("kind") != "task_event" and not m.get("isMeta")]
         _hr: Optional[Dict[str, Any]] = None
         _save_ok = False
 
@@ -2316,6 +2321,7 @@ class FlopsRunner(Runner):
             tools_schema_l1_chars=self.tools_cc,
             model_id=self.main_model_for_compress,
         )
+        projected = with_user_attachment_context(projected, wire_only=True)
         if self.inject_zwsp_user_for_llm:
             projected = list(projected) + [{"role": "user", "content": "\u200b"}]
         return projected
@@ -3578,6 +3584,8 @@ class FlopsRunner(Runner):
             # 帧形态与工具步间隔点投递一致（user_injection，内联进工作块），
             # 不是 send_queue_trigger —— 那是新一轮的起手帧。
             for _umsg in arrived:
+                if _umsg.get("isMeta"):
+                    continue
                 try:
                     await self.emit(_ev.ProductEvent('user_injection', {
                         'type': 'user_injection', 'content': _umsg.get('content'),
