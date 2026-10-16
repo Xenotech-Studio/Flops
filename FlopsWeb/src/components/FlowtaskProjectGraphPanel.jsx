@@ -1,3 +1,4 @@
+import { LocateFixed } from 'lucide-react';
 /**
  * FlowTask 项目图面板：把 flowtask-core 的 FlowChart + TaskInspectorSidebar 嵌进 FlopsWeb。
  *
@@ -107,6 +108,7 @@ export default function FlowtaskProjectGraphPanel({
             {
                 key: 'focus_task_in_graph',
                 label: '跳转到图中对应位置',
+                icon: <LocateFixed size={14} />,
                 onClick: (nodeId) => setCenterAfterLoad({ task_id: String(nodeId), openDetails: false }),
             },
             ...nodeContextMenuExtras.filter((item) => item?.key !== 'insert_task_ref_subtree'),
