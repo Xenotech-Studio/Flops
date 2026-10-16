@@ -134,3 +134,16 @@ def test_region_filters_occurrence_fallback_and_default_viewport():
     assert ns['u1']['worldPosition']==dict(x=38,y=54)
     assert ns['u2']['worldPosition']==dict(x=38,y=116)
     assert report['viewportStatus']=='assumed-default-not-user-viewport'
+
+
+def test_refresh_cannot_bless_stale_js_bundle(tmp_path, monkeypatch):
+    spec=importlib.util.spec_from_file_location('golden_generator_test',ROOT/'backend/tests/generate_flowtask_layout_goldens.py')
+    generator=importlib.util.module_from_spec(spec);spec.loader.exec_module(generator)
+    monkeypatch.setattr(generator,'ROOT',tmp_path)
+    bundle=tmp_path/'FlopsWeb/dist/task-placement';bundle.mkdir(parents=True)
+    (bundle/'manifest.json').write_text(json.dumps(dict(coreCommit='old',sourceDirty=False)))
+    source=tmp_path/'backend/agent/tools/flowtask/layout_model';source.mkdir(parents=True)
+    (source/'sources.json').write_text(json.dumps(dict(coreCommit='old')))
+    monkeypatch.setattr(generator.subprocess,'check_output',lambda args,**kwargs:'new' if 'rev-parse' in args else '')
+    with pytest.raises(RuntimeError,match='current clean checkout'):
+        asyncio.run(generator.main(refresh_sources=True))

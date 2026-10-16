@@ -42,12 +42,20 @@ def cases():
 
 
 async def main(refresh_sources=False):
-    from playwright.async_api import async_playwright
     bundle=ROOT/'FlopsWeb/dist/task-placement'
     manifest=json.loads((bundle/'manifest.json').read_text())
     sources=json.loads((ROOT/'backend/agent/tools/flowtask/layout_model/sources.json').read_text())
+    core=ROOT/'FlopsWeb/src/flowtask-core'
+    checkout=subprocess.check_output(['git','-C',str(core),'rev-parse','HEAD'],text=True).strip()
+    dirty=subprocess.check_output(['git','-C',str(core),'status','--porcelain'],text=True).strip()
+    if dirty or manifest['coreCommit'] != checkout:
+        raise RuntimeError('Renderer must be rebuilt from the current clean checkout, including when refreshing sources')
+    for filename,key in [('placement.js','bundleSha256'),('placement.css','cssSha256')]:
+        if hashlib.sha256((bundle/filename).read_bytes()).hexdigest()!=manifest[key]:
+            raise RuntimeError('Mixed renderer artifact: '+filename)
     if (not refresh_sources and manifest['coreCommit']!=sources['coreCommit']) or manifest['sourceDirty']:
         raise RuntimeError('Build clean pinned core before regenerating goldens')
+    from playwright.async_api import async_playwright
     async with async_playwright() as pw:
         browser=await pw.chromium.launch(channel='chrome',headless=True)
         try:
