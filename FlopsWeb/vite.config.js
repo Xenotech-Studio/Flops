@@ -30,6 +30,7 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
+      '@flops/overlay-events': path.resolve(__dirname, 'src/cocoder-ui-core/git-util-ui-core/overlayEvents.js'),
       '@': path.resolve(__dirname, 'src'),
     },
   },
