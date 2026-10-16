@@ -5487,6 +5487,8 @@ def _chat_object_key_strategy(view: "ObjectKeyContext") -> Tuple[str, str]:
 
 
 # 注册 /api/file_to_url（POST 流式上传）+ /api/file_to_url/progress（SSE 双通道）
+from infra.upload_metadata import save_upload_metadata
+
 # Redis 命名空间前缀保持原值，兼容旧数据；extra_form_fields 声明 conversation_id
 # 让 flow_upload 解析并塞进 form_fields，由策略闭包按需读取。
 # redis_for_progress 用 lambda 而非直接传实例：redis_client_user 在 @app.on_event("startup")
@@ -5500,6 +5502,7 @@ register_upload_routes(
     max_bytes=_FILE_TO_URL_MAX_BYTES,
     max_concurrent=_FILE_TO_URL_MAX_CONCURRENT,
     route_prefix="/api/file_to_url",
+    on_uploaded=save_upload_metadata,
     redis_state_prefix="flops:f2u_prog:",
     redis_owner_prefix="flops:f2u_prog_owner:",
     extra_form_fields=["conversation_id"],

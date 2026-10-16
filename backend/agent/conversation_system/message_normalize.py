@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlsplit
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from fastapi import HTTPException
+from infra.upload_metadata import get_upload_metadata
 
 from .message_crypto import clear_message_flops_refs, replace_message_flops_refs
 from .message_metadata import format_message_metadata as format_message_metadata
@@ -98,7 +99,7 @@ FLOPS_ATTACHMENT_PART_TYPE = "flops_attachment"
 
 
 def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/request_intent.py / server.py 引用
-    """统一提取原始图片地址和显式附件；按 URL 去重，显式文件名/MIME 优先。
+    """统一提取原始图片地址和显式附件；按 URL 去重，图片优先使用上传记录。
 
     image_url 指向上传原件；本函数在 wire 的缩放/base64 转换前运行。
     data/blob/file URI 只能用于视觉或客户端，不伪装成可下载附件。
@@ -142,6 +143,7 @@ def _extract_flops_attachments_from_raw_message(raw: Any) -> List[Dict[str, Any]
             if mime and mime.startswith("image/"):
                 row["mime_type"] = mime
             row.update(explicit.get(url, {}))
+            row.update(get_upload_metadata(url))
             out[url] = row
     return list(out.values())
 

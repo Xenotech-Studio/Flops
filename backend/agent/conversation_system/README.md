@@ -100,8 +100,10 @@ run 的身份仍只来自 assistant 上已有的 run_id。
 ## 用户图片的可操作引用
 
 产品层从用户 `content` 的 HTTP(S) `image_url` 统一提取原始对象地址，并与显式
-`flops_attachment` 按 URL 合并；客户端不必双发。显式文件名/MIME 优先，缺失时
-仅从 URL 路径推断，不请求远端，也不改写 URL 的 query。普通发送与编辑重发写
+`flops_attachment` 按 URL 合并；客户端不必双发。图片文件名/MIME 优先读取 `/api/file_to_url` 上传成功后
+保存的 Redis 对象记录（无 TTL），再回退显式附件信息和 URL 路径推断。查询不请求 COS，
+签名 query 不参与对象身份匹配，消息中的原始 URL 不改写。上传记录写入失败时请求失败；
+读取失败时兼容回退，不回填旧数据。普通发送与编辑重发写
 `metadata.flops_attachments`、会话根 `attachments` 和附件 `isMeta` 文本。
 待发队列先保留附件 metadata，解密消费时与穿插消息共用
 `session_ops.prepare_queued_user_message`，同时立即持久化根清单，避免下一步

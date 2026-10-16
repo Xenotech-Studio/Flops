@@ -29,6 +29,7 @@ from agent.tools.flowdoc.client import (
 from agent.tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from agent.tools.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
 from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
+from infra.upload_metadata import get_upload_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -634,7 +635,7 @@ TOOL_DOC_ATTACH_FILE_FROM_URL = {
                 },
                 "filename": {
                     "type": "string",
-                    "description": "可选。新文件在文档下的存储文件名；不填则从 source_url 末段推断。",
+                    "description": "可选。新文件在文档下的存储文件名；不填优先使用图片上传时的原始名，否则从 source_url 末段推断。",
                 },
                 "as_image": {
                     "type": "boolean",
@@ -2300,6 +2301,10 @@ async def _copy_url_to_doc_attachments(
         return {"success": False, "error": f"doc_id 指向的不是文档（type={item_type}）"}
 
     fn_input = (filename or "").strip()
+    if not fn_input:
+        uploaded = get_upload_metadata(src)
+        if uploaded.get("mime_type", "").startswith("image/"):
+            fn_input = uploaded.get("filename", "")
     base_name = _safe_attachment_basename(fn_input or src_key.rsplit("/", 1)[-1])
     ts = datetime.now(timezone.utc).astimezone().strftime("%y%m%d%H%M")
     prefix = uuid.uuid4().hex[:8]

@@ -39,9 +39,7 @@ export function getReadyAttachmentsForSend(pendingAttachments) {
 }
 
 /**
- * 待发队列（agent 在跑时入队）只吃得下图片：服务端 enqueue 的 message 归一化只保留 text /
- * image_url 两种段，flops_attachment 段会被丢弃，且不像正常发送那样被抽进 metadata。
- * 所以非图片附件不入队（入了就静默消失），留在 composer 待发行里随下一条真实发送走。
+ * 待发队列维持仅入队图片的客户端策略；非图片留在 composer 随下一条普通发送走。
  *
  * @param {Array<{ id?: string, status?: string, cosUrl?: string | null, kind?: ChatAttachmentKind }>} pendingAttachments
  * @returns {Array<Record<string, unknown>>} 原始 pending 条目（含 id，供入队后定点移除）
@@ -82,18 +80,7 @@ export function buildChatOutboundMessage(textTrim, readyItems) {
     if (it.kind === "image") {
       // 视觉通道：image_url 让 LLM 真的"看见"图
       parts.push({ type: "image_url", image_url: { url: it.url } });
-      // 文本通道：flops_attachment 让 server 走 isMeta 把 URL 当字符串回灌给 agent。
-      // agent 需要它当 source_url 喂给 doc_attach_file_from_url(as_image=true) 才能把图转存进文档。
-      const imgRow = {
-        type: "flops_attachment",
-        url: it.url,
-        filename: it.filename || "image",
-        presentation: "url_only",
-      };
-      if (it.mimeType) {
-        imgRow.mime_type = it.mimeType;
-      }
-      parts.push(imgRow);
+      // 原始文件名/MIME 由服务端上传记录补齐，图片只需发送一个视觉块。
     } else {
       const row = {
         type: "flops_attachment",

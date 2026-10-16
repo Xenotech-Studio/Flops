@@ -6293,7 +6293,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     pendingSnapToEndRef.current = true;
     if (!isContinueAgent) {
       /* 乐观追加：sidecar 字段（flops_refs）需要透到 metadata，否则气泡 chip 要等流结束拉 canonical 才出现 */
-      const optimisticMeta = hasRefs ? { flops_refs: refsSnapshot } : null;
+      const optimisticMeta = {
+        ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+        // 仅用于即时显示；请求仍只发送 image_url，持久化信息由上传记录补齐。
+        flops_attachments: readyItems.map((a) => ({ url: a.url, filename: a.filename, mime_type: a.mimeType })),
+      };
       setMessages((prev) => [
         ...prev,
         optimisticMeta
