@@ -10,6 +10,7 @@ from typing import Any, Optional, List, Dict, Set, Tuple, cast
 from urllib.parse import urlparse, unquote
 import logging
 
+from agent.tools.flowtask.placement import plan_task_placement
 from agent.tools.flowtask.client import (
     get_tasks_from_flowtask,
     get_projects_from_flowtask,
@@ -698,10 +699,6 @@ _UNSET = object()
 # zone 配置的高级类型（AI 误建成本高）。
 _CREATE_ALLOWED_TYPES = ("task", "milestone")
 
-# 画布 relPos 默认值：子相对父的纵向偏移 + 多兄弟的横向步进。
-# 缺了它们新任务会堆在原点 / 盖在父头上（子位置 = 父位置 + relPos）。
-_CHILD_Y_OFFSET = 70
-_SIBLING_X_STEP = 240
 
 
 def _coerce_xy(rx: Any, ry: Any, default_x: float = 0.0, default_y: float = 0.0) -> Dict[str, float]:
@@ -716,23 +713,27 @@ def _coerce_xy(rx: Any, ry: Any, default_x: float = 0.0, default_y: float = 0.0)
     return {"x": x, "y": y}
 
 
-def _default_new_task_relpos(
+async def _default_new_task_relpos(
     parent: Optional[Dict[str, Any]],
     insert_child: Optional[Dict[str, Any]],
     relpos_x: Optional[float],
     relpos_y: Optional[float],
-) -> Dict[str, float]:
-    """决定新任务的画布相对位置（relPos = 相对主父的偏移）。
-    显式 relpos_* 优先；中插取被插子的旧 relPos（占住它的槽）；末尾加子单子直下、多子递增 x；无父则原点。"""
+    *,
+    tasks: List[Dict[str, Any]],
+    task: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Only choose the new/moved node's position; all geometry lives in core."""
     if relpos_x is not None or relpos_y is not None:
-        return _coerce_xy(relpos_x, relpos_y)
-    if isinstance(insert_child, dict):
-        cr: Dict[str, Any] = insert_child.get("relPos") or {}
-        return _coerce_xy(cr.get("x"), cr.get("y"), 0.0, _CHILD_Y_OFFSET)
-    if isinstance(parent, dict):
-        n = len([c for c in (cast(List[Any], parent.get("childrenId") or [])) if c is not None])
-        return {"x": float(n * _SIBLING_X_STEP), "y": float(_CHILD_Y_OFFSET)}
-    return {"x": 0.0, "y": 0.0}
+        return {"relPos": _coerce_xy(relpos_x, relpos_y), "policy": "explicit"}
+    if parent is None:
+        # Root creation has no relative parent. Preserve existing explicit-root semantics.
+        rel: Dict[str, Any] = (insert_child or {}).get("relPos") or {}
+        return {"relPos": _coerce_xy(rel.get("x"), rel.get("y")), "policy": "root"}
+    if _task_type_is_chore_like_region(parent):
+        return {"relPos": {"x": 0.0, "y": 0.0}, "policy": "region-managed",
+                "warning": "区域成员沿用区域排序及 recentLimit；持久 relPos 不是最终槽位。"}
+    return await plan_task_placement(tasks, str(parent["id"]), task,
+                                     preserve_child_id=str(insert_child["id"]) if insert_child else None)
 
 
 class _FlowTaskWriteError(Exception):
@@ -1029,7 +1030,6 @@ async def create_task_handler(
         note_text = str(note or "")
         parent_full_id = str(parent.get("id")) if parent else None
         child_full_id = str(insert_child.get("id")) if insert_child else None
-        rel = _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y)
         resolved_files, file_warnings = _resolve_task_files(files, user_id)
 
         body: Dict[str, Any] = {
@@ -1043,7 +1043,7 @@ async def create_task_handler(
             "done": False,
             "doing": False,
             "primaryParentId": parent_full_id,
-            "relPos": rel,
+            "relPos": {"x": 0.0, "y": 0.0},
             "startdatetime": start_datetime,
             "enddatetime": end_datetime,
             "completed_time": None,
@@ -1064,6 +1064,11 @@ async def create_task_handler(
             body["collapsible"] = False
             body["collapsed"] = False
 
+        placement_tasks = await get_tasks_from_flowtask(user_id, access_token, project_id=pid) if parent else []
+        placement_tasks = [t for t in placement_tasks if str(t.get("project_id") or "") == pid]
+        placement = await _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y,
+                                                 tasks=placement_tasks, task=body)
+        body["relPos"] = placement["relPos"]
         add_resp = await add_task_in_flowtask(body)
         # create 响应的 created_datetime 取后端落库真值（北京 naive），与 update 同源，
         # 避免回显网关本地时钟导致口径/毫秒漂移。后端若未回传则回落到 now_iso。
@@ -1075,6 +1080,8 @@ async def create_task_handler(
         created_datetime_out: Any = stored_created or now_iso
 
         warnings: List[str] = list(file_warnings)
+        if placement.get("warning"):
+            warnings.append(str(placement["warning"]))
         # 父 childrenId 回写（双向）：中插用 new 替换 child 的位置（保序），普通挂子则追加
         if parent is not None:
             try:
@@ -1104,13 +1111,15 @@ async def create_task_handler(
                     )
                 else:
                     warnings.append("回写父任务子列表失败，画布层级可能需手动确认")
-        # 中插：existing_child 改挂到新任务下（主父 + 下移避免重叠）
+        # 中插：普通父下保留 existing_child 的世界坐标，不重排已有子树。
         if insert_child is not None:
             try:
                 await update_task_in_flowtask({
                     "id": child_full_id,
                     "primaryParentId": new_id,
-                    "relPos": {"x": 0.0, "y": float(_CHILD_Y_OFFSET)},
+                    # Explicit/root/region insertion retains its existing offset;
+                    # measured ordinary-parent insertion preserves world position.
+                    "relPos": placement.get("preservedChildRelPos", {"x": 0.0, "y": 70.0}),
                     "project_id": pid,
                 })
             except Exception as e:
@@ -1138,6 +1147,7 @@ async def create_task_handler(
             "created_datetime": created_datetime_out,
             "message": msg,
         }
+        result["placement"] = placement
         if parent_full_id:
             result["parent_task_id"] = parent_full_id
         if child_full_id:
@@ -1401,6 +1411,7 @@ async def move_task_handler(
         warnings: List[str] = []
 
         # ① 本任务 primaryParentId 改写（reparent → 新父；detach → 清空 + 进未整理区）
+        placement: Dict[str, Any] = {"policy": "unorganized"}
         child_patch: Dict[str, Any] = {"id": resolved_id, "project_id": src_pid}
         if detach:
             child_patch["primaryParentId"] = None
@@ -1408,7 +1419,9 @@ async def move_task_handler(
         else:
             child_patch["primaryParentId"] = new_parent_full_id
             child_patch["unorganized"] = False
-            child_patch["relPos"] = _default_new_task_relpos(new_parent, None, None, None)
+            placement = await _default_new_task_relpos(new_parent, None, None, None,
+                                                      tasks=list(by_id.values()), task=original)
+            child_patch["relPos"] = placement["relPos"]
         await update_task_in_flowtask(child_patch)
 
         # ② 从所有旧父的 childrenId 摘除本任务（含仅单端维护的父边；上游按 childrenId 自动裁剪 edgeState）
@@ -1478,6 +1491,9 @@ async def move_task_handler(
             "project_name": await _resolve_project_name(user_id, access_token, src_pid),
             "message": msg,
         }
+        result["placement"] = placement
+        if placement.get("warning"):
+            warnings.append(str(placement["warning"]))
         if detach:
             result["unorganized"] = True
         else:
