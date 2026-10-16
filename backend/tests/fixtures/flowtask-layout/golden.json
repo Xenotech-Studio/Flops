@@ -1,0 +1,650 @@
+{
+  "coreCommit": "41422ea9b29d9fe19682c22222e04c1392b6efb4",
+  "oracle": "local Chromium actual core; synthetic data; never a runtime dependency",
+  "cases": [
+    {
+      "name": "cards-and-collapse",
+      "tasks": [
+        {
+          "id": "card-0",
+          "title": "Short",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 0,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-1",
+          "title": "customize-runner: customize the local execution runner",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 260,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-2",
+          "title": "context-window: managing conversation context windows",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 520,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-3",
+          "title": "重写：停止任务并接收用户输入（05）",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 780,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-4",
+          "title": "中文 English 混排标题\n第二行",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 1040,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-5",
+          "title": "项目总结",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 1300,
+            "y": 0
+          },
+          "fontSize": 18
+        },
+        {
+          "id": "card-6",
+          "title": "First\nSecond\n",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 1560,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-7",
+          "title": "一期基础框架搭建\n",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 1820,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-8",
+          "title": "This_is_one_unbreakable_identifier_with_no_spaces",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 2080,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "card-9",
+          "title": "Markdown is plain **text**",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 2340,
+            "y": 0
+          },
+          "fontSize": 14
+        },
+        {
+          "id": "milestone",
+          "title": "里程碑",
+          "type": "milestone",
+          "childrenId": [
+            "hidden"
+          ],
+          "relPos": {
+            "x": 2600,
+            "y": 0
+          },
+          "collapsible": true,
+          "collapsed": true,
+          "icon": "🎯"
+        },
+        {
+          "id": "hidden",
+          "title": "hidden",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 0,
+            "y": 100
+          },
+          "primaryParentId": "milestone"
+        }
+      ],
+      "expected": [
+        {
+          "id": "card-0",
+          "position": {
+            "x": 0,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-1",
+          "position": {
+            "x": 260,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 91
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-2",
+          "position": {
+            "x": 520,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 112
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-3",
+          "position": {
+            "x": 780,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 70
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-4",
+          "position": {
+            "x": 1040,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 91
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-5",
+          "position": {
+            "x": 1300,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 51
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-6",
+          "position": {
+            "x": 1560,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 70
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-7",
+          "position": {
+            "x": 1820,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-8",
+          "position": {
+            "x": 2080,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "card-9",
+          "position": {
+            "x": 2340,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 70
+          },
+          "hidden": false
+        },
+        {
+          "id": "milestone",
+          "position": {
+            "x": 2600,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "hidden",
+          "position": {
+            "x": 2600,
+            "y": 100
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": true
+        }
+      ]
+    },
+    {
+      "name": "regions-and-subtrees",
+      "tasks": [
+        {
+          "id": "periodic",
+          "title": "periodic",
+          "type": "periodic_group",
+          "childrenId": [
+            "old",
+            "middle",
+            "new"
+          ],
+          "relPos": {
+            "x": 0,
+            "y": 0
+          },
+          "childrenEdgeState": {
+            "old": {
+              "type": "chore",
+              "order": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            "middle": {
+              "type": "chore",
+              "order": 1,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            "new": {
+              "type": "chore",
+              "order": 2,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            }
+          },
+          "periodicZone": {
+            "recentLimit": 2
+          }
+        },
+        {
+          "id": "old",
+          "title": "old",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 90,
+            "y": 88
+          },
+          "primaryParentId": "periodic",
+          "periodicSpawn": {
+            "occurrenceDate": "2026-09-22"
+          }
+        },
+        {
+          "id": "middle",
+          "title": "middle",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 90,
+            "y": 88
+          },
+          "primaryParentId": "periodic",
+          "periodicSpawn": {
+            "occurrenceDate": "2026-10-13"
+          }
+        },
+        {
+          "id": "new",
+          "title": "new",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 90,
+            "y": 88
+          },
+          "primaryParentId": "periodic",
+          "periodicSpawn": {
+            "occurrenceDate": "2026-10-20"
+          }
+        },
+        {
+          "id": "chore",
+          "title": "chore",
+          "type": "chore_area",
+          "childrenId": [
+            "member",
+            "done"
+          ],
+          "relPos": {
+            "x": 600,
+            "y": 0
+          },
+          "childrenEdgeState": {
+            "member": {
+              "type": "chore",
+              "order": 0,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            "done": {
+              "type": "chore",
+              "order": 1,
+              "offset": {
+                "x": 0,
+                "y": 0
+              }
+            }
+          },
+          "choreZone": {
+            "filter": "hide_done"
+          }
+        },
+        {
+          "id": "member",
+          "title": "member",
+          "type": "task",
+          "childrenId": [
+            "desc"
+          ],
+          "relPos": {
+            "x": 0,
+            "y": 0
+          },
+          "primaryParentId": "chore"
+        },
+        {
+          "id": "desc",
+          "title": "customize-runner: customize the local execution runner",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 0,
+            "y": 120
+          },
+          "primaryParentId": "member"
+        },
+        {
+          "id": "done",
+          "title": "done",
+          "type": "task",
+          "childrenId": [],
+          "relPos": {
+            "x": 0,
+            "y": 0
+          },
+          "primaryParentId": "chore",
+          "done": true
+        }
+      ],
+      "expected": [
+        {
+          "id": "periodic",
+          "position": {
+            "x": 0,
+            "y": 0
+          },
+          "size": {
+            "width": 210,
+            "height": 214
+          },
+          "hidden": false
+        },
+        {
+          "id": "old",
+          "position": {
+            "x": 10000,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": true
+        },
+        {
+          "id": "middle",
+          "position": {
+            "x": 30,
+            "y": 114
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "new",
+          "position": {
+            "x": 30,
+            "y": 52
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "chore",
+          "position": {
+            "x": 600,
+            "y": 0
+          },
+          "size": {
+            "width": 238,
+            "height": 335
+          },
+          "hidden": false
+        },
+        {
+          "id": "member",
+          "position": {
+            "x": 630,
+            "y": 52
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": false
+        },
+        {
+          "id": "desc",
+          "position": {
+            "x": 630,
+            "y": 172
+          },
+          "size": {
+            "width": 150,
+            "height": 91
+          },
+          "hidden": false
+        },
+        {
+          "id": "done",
+          "position": {
+            "x": 10600,
+            "y": 0
+          },
+          "size": {
+            "width": 150,
+            "height": 49
+          },
+          "hidden": true
+        }
+      ]
+    }
+  ],
+  "placements": [
+    {
+      "input": {
+        "parent": {
+          "x": 0,
+          "y": 0,
+          "width": 150,
+          "height": 91
+        },
+        "siblings": [],
+        "obstacles": [
+          {
+            "x": 0,
+            "y": 0,
+            "width": 150,
+            "height": 91
+          },
+          {
+            "x": 0,
+            "y": 101,
+            "width": 150,
+            "height": 70
+          }
+        ],
+        "size": {
+          "width": 150,
+          "height": 49
+        }
+      },
+      "expected": {
+        "position": {
+          "x": 0,
+          "y": 181
+        },
+        "relPos": {
+          "x": 0,
+          "y": 181
+        },
+        "size": {
+          "width": 150,
+          "height": 49
+        },
+        "gap": 10,
+        "policy": "nearby-measured-v1"
+      }
+    },
+    {
+      "input": {
+        "parent": {
+          "x": 0,
+          "y": 0,
+          "width": 150,
+          "height": 70
+        },
+        "siblings": [
+          {
+            "x": 160,
+            "y": 80,
+            "width": 150,
+            "height": 49
+          }
+        ],
+        "obstacles": [
+          {
+            "x": 0,
+            "y": 0,
+            "width": 150,
+            "height": 70
+          },
+          {
+            "x": 0,
+            "y": 80,
+            "width": 150,
+            "height": 500
+          }
+        ],
+        "size": {
+          "width": 150,
+          "height": 70
+        }
+      },
+      "expected": {
+        "position": {
+          "x": 160,
+          "y": 80
+        },
+        "relPos": {
+          "x": 160,
+          "y": 80
+        },
+        "size": {
+          "width": 150,
+          "height": 70
+        },
+        "gap": 10,
+        "policy": "nearby-measured-v1"
+      }
+    }
+  ]
+}

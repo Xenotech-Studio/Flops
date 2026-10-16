@@ -46,7 +46,7 @@ PACKAGES = [
   - **建一条全新顺链 root→A→B→C：直接逐级追加**——先建 A 挂 root，拿到返回的 `task_id`，再建 B 挂 A（`parent_task_id=A 的 id`），再建 C 挂 B……**别用 `existing_child_id`**。创建顺序与最终链方向一致（先建最靠根的 A），不会反。
 - 父子间中插（**仅用于往已有边里塞节点**）：`create_task(parent_task_id=父, existing_child_id=原子)` → 父→新→原子。
   - **方向警告**：新节点会成为 `existing_child_id` 的**父**（插在它**上方**），不是它的兄弟。若想得到 root→A→B→C 却用中插，脑内创建顺序必须**从叶到根倒着来**（先有最深的 C，再中插 B 到其上，再 A……），极易建反。所以**新链一律走上面的追加姿势**，中插只留给「已有 root→A，想在中间塞个新节点」这种改造场景。
-- `relPos`：横向偏移 0 = 直下（单链感）；普通新建使用实测尺寸寻找父/兄弟附近空位，不按兄弟数递增 x；区域成员仍由区域排序。一般不用手填（归属规则见上「归属原则」）。
+- `relPos`：横向偏移 0 = 直下（单链感）；普通新建使用 layout-model-v1 近似尺寸寻找父/兄弟附近空位，不按兄弟数递增 x；区域成员仍由区域排序。一般不用手填（归属规则见上「归属原则」）。
 
 **建任务归属原则（铁律）**：**新任务必须有归属，绝不裸建根节点。**
 - 有明确归属的：挂到对应目标（里程碑/上级任务）下作为前置。
@@ -60,7 +60,7 @@ PACKAGES = [
 - 布局修改前用 get_canvas_layout 读全分页取得 baseHash，再用 preview_canvas_changes 看候选冲突。写入传 expected_layout_hashes，防止用过期快照。
 - 写入 success 只代表数据写入；必须检查 layoutImpact 的 geometryStatus、issues 和所有分页。pending、suspected 或未读完不能说“布局没问题”。
 - 必要时显式调用get_canvas_screenshot做视觉复核；截图不是默认写入步骤，也不能代替全图几何检查。
-- isolated-flowchart-dom 是同版本隔离渲染器，不是用户当前视口；不得宣称已经看过用户屏幕。跨项目预览需分别读取源/目标、提供projectHashes；普通边中插用existingChildId。区域中插预览拒绝，不假装普通堆叠能覆盖区域规则。
+- 默认 layout-model-v1 是 Python 近似模型，尺寸/区域投影不是实测；无疑似碰撞也不能保证像素级无重叠。只在显式截图时调用隔离渲染器，不得宣称已经看过用户屏幕。跨项目预览需分别读取源/目标、提供projectHashes；普通边中插用existingChildId。区域中插预览拒绝，不假装普通堆叠能覆盖区域规则。
 
 **红线**
 - **最小改动**：已有的好结构别推倒重排，只做必要的增改。

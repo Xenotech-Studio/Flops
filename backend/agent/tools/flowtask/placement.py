@@ -1,8 +1,7 @@
-"""Use the core's real DOM measurer and single placement implementation.
+"""Default geometry uses the approximate Python layout model.
 
-No Python height estimator or alternate layout algorithm. Build the offline
-bundle with FlopsWeb yarn build; failure stops the write rather than reverting
-to the old sibling-count offset. Browser service owns process isolation.
+Only explicit screenshot review uses the optional version-checked DOM renderer.
+No client or browser service is needed for placement, queries or previews.
 """
 import json
 import hashlib
@@ -10,7 +9,6 @@ import subprocess
 from pathlib import Path
 from typing import Any, cast
 
-from agent.tools.browser_service.client import get_client
 
 _BUNDLE_DIR = Path(__file__).resolve().parents[4] / 'FlopsWeb/dist/task-placement'
 
@@ -39,6 +37,10 @@ def load_renderer() -> tuple[str, str, dict[str, Any]]:
 async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
     if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges', 'previewProjectCanvasChanges', 'prepareCanvasScreenshot'}:
         raise ValueError('Unsupported geometry method')
+    if method != 'prepareCanvasScreenshot':
+        from .layout_model import evaluate
+        return evaluate(method, payload)
+    from agent.tools.browser_service.client import get_client
     js, css, manifest = load_renderer()
     encoded = json.dumps(payload, ensure_ascii=True)
     steps: list[dict[str, Any]] = [
@@ -62,8 +64,6 @@ async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, A
     if not isinstance(result, dict):
         raise RuntimeError('Task placement returned no coordinates')
     placement = cast(dict[str, Any], result)
-    if method == 'planMeasuredPlacement' and not isinstance(placement.get('relPos'), dict):
-        raise RuntimeError('Task placement returned no coordinates')
     placement['rendererVersion'] = manifest
     if screenshot:
         placement['imageDataUrl'] = rows[3]['value']

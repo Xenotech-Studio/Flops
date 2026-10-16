@@ -98,8 +98,8 @@ def with_layout_impact(handler: Callable[..., Awaitable[dict[str, Any]]]) -> Cal
                 # and external neighbors are never omitted from collision checking.
                 report['placementPolicy'] = result.get('placement', {}).get('policy', 'persisted-projection')
                 reports.append({'projectId': pid, **page_report(report, tasks, None, 30)})
-            result['layoutImpact'] = {'geometryStatus': 'measured', 'projects': reports,
-                'scope': 'whole-project-superset', 'verification': 'renderer-only; not active client viewport'}
+            result['layoutImpact'] = {'geometryStatus': 'estimated', 'geometrySource': 'layout-model-v1', 'projects': reports,
+                'scope': 'whole-project-superset', 'verification': 'approximate Python model; not measured, not user viewport'}
         except Exception as exc:
             result['layoutImpact'] = {'geometryStatus': 'pending', 'issues': None, 'error': str(exc),
                 'writeSucceeded': True, 'retry': 'get_canvas_layout; do not repeat the write'}
@@ -108,7 +108,7 @@ def with_layout_impact(handler: Callable[..., Awaitable[dict[str, Any]]]) -> Cal
 
 
 TOOL_GET_CANVAS_LAYOUT: dict[str, Any] = {'type': 'function', 'function': {
-    'name': 'get_canvas_layout', 'description': '只读全项目画布几何。先全图检测再分页；读取全部页后再下结论。isolated-core-dom不是用户实时视口；pending不能当成无重叠。',
+    'name': 'get_canvas_layout', 'description': '只读全项目画布几何。先全图检测再分页；读取全部页后再下结论。layout-model-v1是Python近似模型，不是实测或用户实时视口；pending不能当成无重叠。',
     'parameters': {'type': 'object', 'properties': {'project_id': {'type': 'string'},
         'cursor': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, 'required': ['project_id']}}}
 

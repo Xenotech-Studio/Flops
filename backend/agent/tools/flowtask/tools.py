@@ -1118,7 +1118,7 @@ async def create_task_handler(
                     "id": child_full_id,
                     "primaryParentId": new_id,
                     # Explicit/root/region insertion retains its existing offset;
-                    # measured ordinary-parent insertion preserves world position.
+                    # Ordinary-parent insertion preserves projected world position.
                     "relPos": placement.get("preservedChildRelPos", {"x": 0.0, "y": 70.0}),
                     "project_id": pid,
                 })
