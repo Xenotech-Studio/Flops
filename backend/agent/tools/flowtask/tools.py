@@ -1064,7 +1064,7 @@ async def create_task_handler(
             body["collapsible"] = False
             body["collapsed"] = False
 
-        placement_tasks = await get_tasks_from_flowtask(user_id, access_token, project_id=pid) if parent else []
+        placement_tasks = await get_tasks_from_flowtask("", "", project_id=pid, include_archived=True) if parent else []
         placement_tasks = [t for t in placement_tasks if str(t.get("project_id") or "") == pid]
         placement = await _default_new_task_relpos(parent, insert_child, relpos_x, relpos_y,
                                                  tasks=placement_tasks, task=body)
@@ -1352,7 +1352,7 @@ async def move_task_handler(
         detach = not str(parent_task_id or "").strip()
 
         # 拉本项目全量任务建 id 映射（同 show_task_tree：上游 project+user 可能并集，再筛一层保证同项目）
-        proj_tasks = await get_tasks_from_flowtask(user_id, access_token, project_id=src_pid)
+        proj_tasks = await get_tasks_from_flowtask("", "", project_id=src_pid, include_archived=True)
         if not isinstance(proj_tasks, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注保证返回 List[Dict[str, Any]]，但数据来自上游 FlowTaskServer HTTP JSON，防御性保留
             proj_tasks = []
         by_id: Dict[str, Dict[str, Any]] = {
@@ -2120,3 +2120,8 @@ TOOL_DELETE_TASK = {
         },
     },
 }
+
+
+# Public access boundary shared by read-only geometry tools.
+assert_project_access = _assert_user_owns_project
+load_owned_task = _load_owned_task

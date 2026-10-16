@@ -15,15 +15,21 @@ _BUNDLE_DIR = Path(__file__).resolve().parents[4] / 'FlopsWeb/dist/task-placemen
 
 async def plan_task_placement(tasks: list[dict[str, Any]], parent_id: str,
                               task: dict[str, Any], *, preserve_child_id: str | None = None) -> dict[str, Any]:
+    return await evaluate_geometry('planMeasuredPlacement', {'tasks': tasks, 'parentId': parent_id, 'task': task,
+        'regionMember': True, 'preserveChildId': preserve_child_id})
+
+
+async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if method not in {'planMeasuredPlacement', 'getCanvasLayout'}:
+        raise ValueError('Unsupported geometry method')
     js = (_BUNDLE_DIR / 'placement.js').read_text()
     css = (_BUNDLE_DIR / 'placement.css').read_text()
-    payload = json.dumps({'tasks': tasks, 'parentId': parent_id, 'task': task,
-                          'regionMember': True, 'preserveChildId': preserve_child_id}, ensure_ascii=True)
+    encoded = json.dumps(payload, ensure_ascii=True)
     response = await get_client().session([
         {'action': 'evaluate', 'js': "() => { const s=document.createElement('style'); s.textContent="
          + json.dumps(css) + "; document.head.appendChild(s); }"},
         {'action': 'evaluate', 'js': '() => { ' + js + '; window.__placement = FlowtaskPlacement; }'},
-        {'action': 'evaluate', 'js': 'async () => window.__placement.planMeasuredPlacement(' + payload + ')'},
+        {'action': 'evaluate', 'js': 'async () => window.__placement.' + method + '(' + encoded + ')'},
     ], opts={'locale': 'zh-CN', 'timeout_ms': 20000}, timeout=40)
     raw_rows: Any = response.get('results')
     if not isinstance(raw_rows, list):
@@ -35,6 +41,6 @@ async def plan_task_placement(tasks: list[dict[str, Any]], parent_id: str,
     if not isinstance(result, dict):
         raise RuntimeError('Task placement returned no coordinates')
     placement = cast(dict[str, Any], result)
-    if not isinstance(placement.get('relPos'), dict):
+    if method == 'planMeasuredPlacement' and not isinstance(placement.get('relPos'), dict):
         raise RuntimeError('Task placement returned no coordinates')
     return placement

@@ -1,0 +1,108 @@
+"""Authorized, read-only full-project geometry and post-write receipts.
+
+Never turn a successful write into a failure because its later measurement
+failed. Pagination only slices the report AFTER whole-project collision checks.
+"""
+from functools import wraps
+import hashlib
+import json
+from typing import Any, Awaitable, Callable
+from .client import get_tasks_from_flowtask
+from .placement import evaluate_geometry
+
+
+def base_hash(tasks: list[dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(sorted(tasks, key=lambda t: str(t['id'])),
+        sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+
+
+async def read_project(user_id: str, project_id: str) -> list[dict[str, Any]]:
+    from .tools import assert_project_access
+    pid = await assert_project_access(user_id, project_id)
+    # Ownership was checked; do NOT restrict geometry to tasks assigned to caller.
+    rows = await get_tasks_from_flowtask('', '', project_id=pid, include_archived=True)
+    return [t for t in rows if str(t.get('project_id')) == pid]
+
+
+def page_report(report: dict[str, Any], tasks: list[dict[str, Any]], cursor: str | None, limit: int) -> dict[str, Any]:
+    digest = base_hash(tasks)
+    offset = 0
+    if cursor:
+        revision, value = cursor.split(':', 1)
+        if revision != digest:
+            raise ValueError('Layout changed; restart pagination without cursor')
+        offset = int(value)
+        if offset < 0: raise ValueError('Invalid cursor')
+    limit = max(1, min(int(limit), 100))
+    nodes = sorted(report['nodes'], key=lambda n: str(n['id']))
+    issues = sorted(report['issues'], key=lambda i: (i['kind'], tuple(i['nodeIds'])))
+    # Nodes and issues use separate offsets to avoid silently dropping issues.
+    return {**report, 'nodes': nodes[offset:offset + limit], 'issues': issues[offset:offset + limit],
+        'baseHash': digest, 'totalNodes': len(nodes), 'totalIssues': len(issues), 'checkedNodeCount': len(nodes),
+        'checkScope': 'whole-project', 'hasMore': offset + limit < max(len(nodes), len(issues)),
+        'nextCursor': f'{digest}:{offset + limit}' if offset + limit < max(len(nodes), len(issues)) else None}
+
+
+async def get_canvas_layout_handler(user_id: str, access_token: str, *, project_id: str,
+                                    cursor: str | None = None, limit: int = 30) -> dict[str, Any]:
+    try:
+        tasks = await read_project(user_id, project_id)
+        report = await evaluate_geometry('getCanvasLayout', {'tasks': tasks})
+        return {'success': True, 'projectId': project_id, 'layoutImpact': page_report(report, tasks, cursor, limit)}
+    except Exception as exc:
+        return {'success': False, 'geometryStatus': 'pending', 'error': str(exc)}
+
+
+def with_layout_impact(handler: Callable[..., Awaitable[dict[str, Any]]]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    @wraps(handler)
+    async def wrapped(user_id: str, access_token: str, **kwargs: Any) -> dict[str, Any]:
+        from .tools import load_owned_task
+        before: dict[str, list[dict[str, Any]]] = {}
+        snapshot_error = None
+        try:
+            pids = {str(kwargs[k]) for k in ('project_id', 'target_project_id') if kwargs.get(k)}
+            for key in ('task_id', 'parent_task_id', 'existing_child_id'):
+                if kwargs.get(key):
+                    task = await load_owned_task(user_id, access_token, str(kwargs[key]))
+                    pids.add(str(task['project_id']))
+            for pid in pids: before[pid] = await read_project(user_id, pid)
+        except Exception as exc:
+            snapshot_error = str(exc)
+        result = await handler(user_id, access_token, **kwargs)
+        if not result.get('success'): return result
+        reports: list[dict[str, Any]] = []
+        try:
+            if snapshot_error: raise RuntimeError(snapshot_error)
+            pids = set(before)
+            for key in ('project_id', 'target_project_id'):
+                if result.get(key): pids.add(str(result[key]))
+            if not pids: raise RuntimeError('Project not resolved for receipt')
+            for pid in sorted(pids):
+                tasks = await read_project(user_id, pid)
+                report = await evaluate_geometry('getCanvasLayout', {'tasks': tasks})
+                old = {str(t['id']): t for t in before.get(pid, [])}
+                now = {str(t['id']): t for t in tasks}
+                report['changedIds'] = sorted(k for k in old.keys() | now.keys() if old.get(k) != now.get(k))
+                report['removedIds'] = sorted(old.keys() - now.keys())
+                if report['removedIds']:
+                    prior = await evaluate_geometry('getCanvasLayout', {'tasks': list(old.values())})
+                    removed = set(report['removedIds'])
+                    report['removedNodes'] = [{**n, 'state': 'removed', 'geometryTime': 'before-write'}
+                        for n in prior['nodes'] if n['id'] in removed]
+                # Entire project is the conservative impact superset: descendants
+                # and external neighbors are never omitted from collision checking.
+                report['placementPolicy'] = result.get('placement', {}).get('policy', 'persisted-projection')
+                reports.append({'projectId': pid, **page_report(report, tasks, None, 30)})
+            result['layoutImpact'] = {'geometryStatus': 'measured', 'projects': reports,
+                'scope': 'whole-project-superset', 'verification': 'renderer-only; not active client viewport'}
+        except Exception as exc:
+            result['layoutImpact'] = {'geometryStatus': 'pending', 'issues': None, 'error': str(exc),
+                'writeSucceeded': True, 'retry': 'get_canvas_layout; do not repeat the write'}
+        return result
+    return wrapped
+
+
+TOOL_GET_CANVAS_LAYOUT: dict[str, Any] = {'type': 'function', 'function': {
+    'name': 'get_canvas_layout', 'description': '只读全项目画布几何。先全图检测再分页；读取全部页后再下结论。isolated-core-dom不是用户实时视口；pending不能当成无重叠。',
+    'parameters': {'type': 'object', 'properties': {'project_id': {'type': 'string'},
+        'cursor': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, 'required': ['project_id']}}}

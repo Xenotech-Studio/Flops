@@ -68,6 +68,7 @@ from agent.tools.flowtask.client import (
     get_project_from_flowtask,
     get_projects_from_flowtask,
 )
+from agent.tools.flowtask.layout import with_layout_impact, get_canvas_layout_handler, TOOL_GET_CANVAS_LAYOUT
 from agent.tools.flowtask.tools import (
     TASK_TREE_EXTRA_FIELD_KEYS,
     create_task_handler,  # pyright: ignore[reportUnknownVariableType]
@@ -643,12 +644,14 @@ def init_tool_registry():
     register_tool("/tools/planning", "list_flowtask_projects", TOOL_LIST_FLOWTASK_PROJECTS, list_flowtask_projects_handler)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/planning", "show_task_tree_in_project", TOOL_SHOW_TASK_TREE_IN_PROJECT, show_task_tree_in_project_handler)
 
+    register_tool("/tools/planning", "get_canvas_layout", TOOL_GET_CANVAS_LAYOUT, get_canvas_layout_handler)
+
     # FlowTask 写工具 — 创建任务
-    register_tool("/tools/planning", "create_task", TOOL_CREATE_TASK, create_task_handler)  # pyright: ignore[reportUnknownArgumentType]
-    register_tool("/tools/planning", "update_task", TOOL_UPDATE_TASK, update_task_handler)
-    register_tool("/tools/planning", "move_task", TOOL_MOVE_TASK, move_task_handler)
-    register_tool("/tools/planning", "move_task_to_project", TOOL_MOVE_TASK_TO_PROJECT, move_task_to_project_handler)
-    register_tool("/tools/planning", "delete_task", TOOL_DELETE_TASK, delete_task_handler)
+    register_tool("/tools/planning", "create_task", TOOL_CREATE_TASK, with_layout_impact(create_task_handler))  # pyright: ignore[reportUnknownArgumentType]
+    register_tool("/tools/planning", "update_task", TOOL_UPDATE_TASK, with_layout_impact(update_task_handler))
+    register_tool("/tools/planning", "move_task", TOOL_MOVE_TASK, with_layout_impact(move_task_handler))
+    register_tool("/tools/planning", "move_task_to_project", TOOL_MOVE_TASK_TO_PROJECT, with_layout_impact(move_task_to_project_handler))
+    register_tool("/tools/planning", "delete_task", TOOL_DELETE_TASK, with_layout_impact(delete_task_handler))
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
     register_tool("/tools/general", "get_weather", TOOL_GET_WEATHER, get_weather_handler)  # pyright: ignore[reportUnknownArgumentType]

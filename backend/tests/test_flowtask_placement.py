@@ -110,6 +110,11 @@ async def run_api_cases(server):
             async def measure(rows):
                 return await page.evaluate('tasks => FlowtaskPlacement.measurePlacementNodes(tasks)', rows)
 
+            facts = await page.evaluate('() => FlowtaskPlacement.getCanvasLayout({tasks:[{id: \"parent\", title: \"Parent\", type: \"task\", childrenId: [], relPos: {x: 0, y: 0}}]})')
+            assert facts['geometryStatus'] == 'measured'
+            assert facts['nodes'][0]['size']['height'] > 0
+            assert facts['nodes'][0]['size']['source'] == 'measured'
+
             async def create(pid, title, parent=None):
                 result = await env['create_task_handler']('placement-test-user', '', project_id=pid,
                                                         title=title, parent_task_id=parent)
