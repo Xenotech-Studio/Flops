@@ -5,7 +5,7 @@ from functools import wraps
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 
 import pytest
 
@@ -13,7 +13,7 @@ import pytest
 def definitions():
     path = Path(__file__).parents[1] / 'agent/tools/flowtask/layout.py'
     tree = ast.parse(path.read_text())
-    env = dict(Any=Any, Awaitable=Awaitable, Callable=Callable, hashlib=hashlib, json=json, wraps=wraps)
+    env = dict(cast=cast, Any=Any, Awaitable=Awaitable, Callable=Callable, hashlib=hashlib, json=json, wraps=wraps)
     body = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), 'exec'), env)
     return env
@@ -60,6 +60,8 @@ def test_write_receipt_keeps_success_and_deleted_descendants(monkeypatch):
         state.clear()
         return {'success': True, 'project_id': 'test-project'}
     env.update(read_project=read, evaluate_geometry=measure)
+    stale = asyncio.run(env['with_layout_impact'](delete)('test-user', '', task_id='parent', expected_layout_hashes={'test-project':'stale'}))
+    assert stale['writePerformed'] is False and len(state) == 2
     result = asyncio.run(env['with_layout_impact'](delete)('test-user', '', task_id='parent'))
     report = result['layoutImpact']['projects'][0]
     assert report['removedIds'] == ['child', 'parent']
@@ -70,3 +72,13 @@ def test_write_receipt_keeps_success_and_deleted_descendants(monkeypatch):
     assert result['success'] is True
     assert result['layoutImpact']['geometryStatus'] == 'pending'
     assert result['layoutImpact']['issues'] is None
+
+
+def test_stale_preview_does_not_run_renderer_or_write():
+    env = definitions()
+    async def read(*args): return [{'id': 'changed'}]
+    async def forbidden(*args): raise AssertionError('must not run stale preview')
+    env.update(read_project=read,evaluate_geometry=forbidden)
+    result=asyncio.run(env['preview_canvas_changes_handler']('test-user','',project_id='test-project',baseHash='stale',operations=[]))
+    assert not result['success'] and result['readOnly']
+    assert 'Stale' in result['error']

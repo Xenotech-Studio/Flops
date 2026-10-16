@@ -68,7 +68,7 @@ from agent.tools.flowtask.client import (
     get_project_from_flowtask,
     get_projects_from_flowtask,
 )
-from agent.tools.flowtask.layout import with_layout_impact, get_canvas_layout_handler, TOOL_GET_CANVAS_LAYOUT
+from agent.tools.flowtask.layout import with_layout_impact, get_canvas_layout_handler, TOOL_GET_CANVAS_LAYOUT, preview_canvas_changes_handler, TOOL_PREVIEW_CANVAS_CHANGES
 from agent.tools.flowtask.tools import (
     TASK_TREE_EXTRA_FIELD_KEYS,
     create_task_handler,  # pyright: ignore[reportUnknownVariableType]
@@ -645,6 +645,8 @@ def init_tool_registry():
     register_tool("/tools/planning", "show_task_tree_in_project", TOOL_SHOW_TASK_TREE_IN_PROJECT, show_task_tree_in_project_handler)
 
     register_tool("/tools/planning", "get_canvas_layout", TOOL_GET_CANVAS_LAYOUT, get_canvas_layout_handler)
+
+    register_tool("/tools/planning", "preview_canvas_changes", TOOL_PREVIEW_CANVAS_CHANGES, preview_canvas_changes_handler)
 
     # FlowTask 写工具 — 创建任务
     register_tool("/tools/planning", "create_task", TOOL_CREATE_TASK, with_layout_impact(create_task_handler))  # pyright: ignore[reportUnknownArgumentType]

@@ -6,7 +6,7 @@ failed. Pagination only slices the report AFTER whole-project collision checks.
 from functools import wraps
 import hashlib
 import json
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 from .client import get_tasks_from_flowtask
 from .placement import evaluate_geometry
 
@@ -57,6 +57,7 @@ def with_layout_impact(handler: Callable[..., Awaitable[dict[str, Any]]]) -> Cal
     @wraps(handler)
     async def wrapped(user_id: str, access_token: str, **kwargs: Any) -> dict[str, Any]:
         from .tools import load_owned_task
+        expected = kwargs.pop('expected_layout_hashes', None)
         before: dict[str, list[dict[str, Any]]] = {}
         snapshot_error = None
         try:
@@ -68,6 +69,10 @@ def with_layout_impact(handler: Callable[..., Awaitable[dict[str, Any]]]) -> Cal
             for pid in pids: before[pid] = await read_project(user_id, pid)
         except Exception as exc:
             snapshot_error = str(exc)
+        if expected is not None:
+            if snapshot_error or not isinstance(expected, dict) or not before or any(
+                cast(dict[str, Any], expected).get(pid) != base_hash(rows) for pid, rows in before.items()):
+                return {'success': False, 'error': 'Layout changed or incomplete expected_layout_hashes; preview again', 'writePerformed': False}
         result = await handler(user_id, access_token, **kwargs)
         if not result.get('success'): return result
         reports: list[dict[str, Any]] = []
@@ -106,3 +111,29 @@ TOOL_GET_CANVAS_LAYOUT: dict[str, Any] = {'type': 'function', 'function': {
     'name': 'get_canvas_layout', 'description': '只读全项目画布几何。先全图检测再分页；读取全部页后再下结论。isolated-core-dom不是用户实时视口；pending不能当成无重叠。',
     'parameters': {'type': 'object', 'properties': {'project_id': {'type': 'string'},
         'cursor': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, 'required': ['project_id']}}}
+
+
+async def preview_canvas_changes_handler(user_id: str, access_token: str, *, project_id: str,
+        baseHash: str, operations: list[dict[str, Any]], placementIntent: str = 'nearby') -> dict[str, Any]:
+    try:
+        tasks = await read_project(user_id, project_id)
+        if base_hash(tasks) != baseHash:
+            return {'success': False, 'error': 'Stale baseHash; read layout again', 'readOnly': True}
+        preview = await evaluate_geometry('previewCanvasChanges', {'tasks': tasks, 'operations': operations, 'placementIntent': placementIntent})
+        # No add/update/delete API calls: the write plan remains a proposal.
+        preview.pop('candidateTasks', None)
+        return {'success': True, 'readOnly': True, 'baseHash': baseHash, 'layoutImpact': preview}
+    except Exception as exc:
+        return {'success': False, 'readOnly': True, 'geometryStatus': 'pending', 'error': str(exc)}
+
+
+TOOL_PREVIEW_CANVAS_CHANGES: dict[str, Any] = {'type': 'function', 'function': {
+    'name': 'preview_canvas_changes', 'description': '只读写前预览，先get_canvas_layout取得baseHash。单项目create/update/move/delete草案，不自动提交。未知或跨项目操作拒绝；不把预览当写入成功。',
+    'parameters': {'type': 'object', 'properties': {
+        'project_id': {'type': 'string'}, 'baseHash': {'type': 'string'},
+        'placementIntent': {'type': 'string', 'enum': ['nearby', 'explicit']},
+        'operations': {'type': 'array', 'maxItems': 100, 'items': {'type': 'object', 'properties': {
+            'kind': {'type': 'string', 'enum': ['create','update','move','delete']},
+            'taskId': {'type': 'string'}, 'task': {'type': 'object', 'description': 'create: include a unique temporary id and title'},
+            'parentId': {'type': 'string'}, 'patch': {'type': 'object'}, 'relPos': {'type': 'object'}}, 'required': ['kind']}}
+    }, 'required': ['project_id','baseHash','operations']}}}

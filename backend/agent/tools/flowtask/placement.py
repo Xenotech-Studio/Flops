@@ -20,7 +20,7 @@ async def plan_task_placement(tasks: list[dict[str, Any]], parent_id: str,
 
 
 async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if method not in {'planMeasuredPlacement', 'getCanvasLayout'}:
+    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges'}:
         raise ValueError('Unsupported geometry method')
     js = (_BUNDLE_DIR / 'placement.js').read_text()
     css = (_BUNDLE_DIR / 'placement.css').read_text()

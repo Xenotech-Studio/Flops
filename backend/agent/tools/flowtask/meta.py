@@ -56,6 +56,11 @@ PACKAGES = [
 
 **整理流程**：① 先 `show_task_tree_in_project` 看全貌 → ② 先 `get_tasks` 搜关键字（**先找后建**，别造重复）→ ③ 按「归属原则」选父节点（有目标挂目标、杂物挂杂项、不明问用户）→ ④ 控颗粒度 → ⑤ 改完用大白话给**摘要**（动了啥、挂哪、为啥）。
 
+**画布核查**
+- 布局修改前用 get_canvas_layout 读全分页取得 baseHash，再用 preview_canvas_changes 看候选冲突。写入传 expected_layout_hashes，防止用过期快照。
+- 写入 success 只代表数据写入；必须检查 layoutImpact 的 geometryStatus、issues 和所有分页。pending、suspected 或未读完不能说“布局没问题”。
+- isolated-core-dom 是同版本隔离渲染器，不是用户当前视口；不得宣称已经看过用户屏幕。预览只支持明确声明的单项目操作，跨项目需分别读取源/目标并检查写后回执。
+
 **红线**
 - **最小改动**：已有的好结构别推倒重排，只做必要的增改。
 - **删除级联子树**：删前先看树确认范围 + 向用户确认。

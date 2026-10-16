@@ -2125,3 +2125,11 @@ TOOL_DELETE_TASK = {
 # Public access boundary shared by read-only geometry tools.
 assert_project_access = _assert_user_owns_project
 load_owned_task = _load_owned_task
+
+
+# Consumed by the registered geometry wrapper, before calling these handlers.
+for _write_schema in (TOOL_CREATE_TASK, TOOL_UPDATE_TASK, TOOL_DELETE_TASK, TOOL_MOVE_TASK, TOOL_MOVE_TASK_TO_PROJECT):
+    _layout_schema = cast(Dict[str, Any], _write_schema)
+    _layout_schema['function']['parameters']['properties']['expected_layout_hashes'] = {
+        'type': 'object', 'additionalProperties': {'type': 'string'},
+        'description': '预览后的 project_id → baseHash；有变化拒绝写入。跨项目提供源与目标两项。'}
