@@ -3446,7 +3446,7 @@ class FlopsRunner(Runner):
                         user_id=self.user_id, conversation_id=self.conversation_id,
                         url=_att_url, filename=_att_name, mime_type=_att_mime,
                     )
-        if tool_name in ("local_read_file", "local_browser_screenshot", "fetch_url"):
+        if tool_name in ("local_read_file", "local_browser_screenshot", "fetch_url", "get_canvas_screenshot"):
             # local_browser_screenshot / fetch_url 都复用 local_read_file 的图片形态结果
             # （kind=="image" + COS url），走同一条 agent 视觉注入路径，让下一轮 LLM 直接看到图。
             # fetch_url 批量时图片在 results 映射里，故用复数版收集。

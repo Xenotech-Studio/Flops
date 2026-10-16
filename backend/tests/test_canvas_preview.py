@@ -78,3 +78,27 @@ async def check_regions():
             assert len(facts['regions'])==2
             Path('/tmp/perception-C-regions.json').write_text(json.dumps(facts,ensure_ascii=False,indent=2))
         finally: await browser.close()
+
+@pytest.mark.skipif(os.environ.get('FLOWTASK_PLACEMENT_E2E') != '1', reason='requires built renderer and Chrome')
+def test_optional_readonly_screenshot():
+    asyncio.run(check_screenshot())
+
+async def check_screenshot():
+    from playwright.async_api import async_playwright
+    bundle=Path(__file__).parents[2]/'FlopsWeb/dist/task-placement'
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch(channel='chrome',headless=True)
+        try:
+            page=await browser.new_page(viewport={'width':1440,'height':900})
+            await page.context.set_offline(True)
+            await page.add_style_tag(content=(bundle/'placement.css').read_text())
+            await page.add_script_tag(content=(bundle/'placement.js').read_text())
+            result=await page.evaluate('''async()=>FlowtaskPlacement.prepareCanvasScreenshot({tasks:[
+                {id:'parent',title:'Canvas review — readonly',type:'task',childrenId:['child'],relPos:{x:0,y:0}},
+                {id:'child',title:'Measured 150px card',type:'task',childrenId:[],relPos:{x:0,y:130},primaryParentId:'parent'}]})''')
+            assert result['viewportStatus']=='not-user-viewport'
+            assert result['canvas']=={'width':1440,'height':900}
+            assert await page.locator('.react-flow__node').count()==2
+            assert await page.locator('.ftc-root').evaluate('(e)=>getComputedStyle(e).visibility')=='visible'
+            await page.screenshot(path='/tmp/perception-E-review.png')
+        finally: await browser.close()

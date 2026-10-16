@@ -39,7 +39,7 @@ PACKAGES = [
 - `update_task`：改一条任务多字段（只改传入的，未传不变；`done=true` 自动记完成时间）。**改不了父节点**——改挂父用 `move_task`。
 - `move_task`：**同项目内**把已有任务改挂到另一父节点下，或脱父（`parent_task_id` 留空）进未整理区；整棵子树跟随、非破坏（不换 id、不丢历史）。整理已有结构的首选，别再走删了重建。
 - `move_task_to_project`：把任务连子树整体移到**另一个项目**。
-- `delete_task`：删任务，**级联整棵子树**——破坏性，先看树确认范围 + 向用户确认。
+- `delete_task`：删指定任务，**子任务保留，脱父后位置可能变化**——破坏性，先看树确认范围 + 向用户确认。
 
 **建任务两种姿势**
 - 末尾加前置（**默认**）：`create_task(parent_task_id=目标)` → 新任务成为目标的新子。
@@ -59,11 +59,12 @@ PACKAGES = [
 **画布核查**
 - 布局修改前用 get_canvas_layout 读全分页取得 baseHash，再用 preview_canvas_changes 看候选冲突。写入传 expected_layout_hashes，防止用过期快照。
 - 写入 success 只代表数据写入；必须检查 layoutImpact 的 geometryStatus、issues 和所有分页。pending、suspected 或未读完不能说“布局没问题”。
-- isolated-core-dom 是同版本隔离渲染器，不是用户当前视口；不得宣称已经看过用户屏幕。预览只支持明确声明的单项目操作，跨项目需分别读取源/目标并检查写后回执。
+- 必要时显式调用get_canvas_screenshot做视觉复核；截图不是默认写入步骤，也不能代替全图几何检查。
+- isolated-flowchart-dom 是同版本隔离渲染器，不是用户当前视口；不得宣称已经看过用户屏幕。预览只支持明确声明的单项目操作，跨项目需分别读取源/目标并检查写后回执。
 
 **红线**
 - **最小改动**：已有的好结构别推倒重排，只做必要的增改。
-- **删除级联子树**：删前先看树确认范围 + 向用户确认。
+- **删除任务（子任务保留）**：删前先看树确认范围 + 向用户确认。
 - **不靠猜连依赖**：读 `title`/`note` 判断逻辑关系，信息不足就问。
 - 跨项目只用 `move_task_to_project`；`update_task` **不能**改 `project_id`、**不能**改 `creator`（创建者锁死）；可用 `users` 改派负责人（整体替换）。
 

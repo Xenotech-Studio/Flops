@@ -1514,7 +1514,7 @@ async def delete_task_handler(
     *,
     task_id: str,
 ):
-    """软删除一条任务（级联其子树）。先反查归属再放行。"""
+    """软删除一条任务（子任务保留）。先反查归属再放行。"""
     try:
         original = await _load_owned_task(user_id, access_token, task_id)
         resolved_id = str(original.get("id") or task_id).strip()
@@ -1531,7 +1531,7 @@ async def delete_task_handler(
             "project_name": await _resolve_project_name(user_id, access_token, dpid),
             "type": str(original.get("type") or "task").strip() or "task",
             "created_datetime": original.get("createddatetime"),
-            "message": f"已删除任务「{title_disp}」（含其子树）",
+            "message": f"已删除任务「{title_disp}」（子任务保留，请检查画布位置）",
         }
         return truncate_tool_output(result)
     except _FlowTaskWriteError as e:
@@ -2107,7 +2107,7 @@ TOOL_DELETE_TASK = {
     "type": "function",
     "function": {
         "name": "delete_task",
-        "description": "删除一条任务，**级联删除整棵子树**——破坏性操作，务必先确认影响范围。默认软删（可恢复至 Last-deleted area）。",
+        "description": "删除指定任务，子任务保留；清理父引用后后代位置可能变化——破坏性操作，务必先确认影响范围并检查layoutImpact。默认软删（可恢复至 Last-deleted area）。",
         "parameters": {
             "type": "object",
             "properties": {

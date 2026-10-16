@@ -137,3 +137,36 @@ TOOL_PREVIEW_CANVAS_CHANGES: dict[str, Any] = {'type': 'function', 'function': {
             'taskId': {'type': 'string'}, 'task': {'type': 'object', 'description': 'create: include a unique temporary id and title'},
             'parentId': {'type': 'string'}, 'patch': {'type': 'object'}, 'relPos': {'type': 'object'}}, 'required': ['kind']}}
     }, 'required': ['project_id','baseHash','operations']}}}
+
+
+async def get_canvas_screenshot_handler(user_id: str, access_token: str, *, project_id: str,
+        baseHash: str | None = None) -> dict[str, Any]:
+    """Explicit image review using the same authorized, offline renderer. No task writes."""
+    try:
+        import asyncio
+        import base64
+        import uuid
+        tasks = await read_project(user_id, project_id)
+        digest = base_hash(tasks)
+        if baseHash is not None and baseHash != digest:
+            return {'success': False, 'readOnly': True, 'error': 'Stale baseHash; read layout again'}
+        result = await evaluate_geometry('prepareCanvasScreenshot', {'tasks': tasks})
+        data_url = str(result.pop('imageDataUrl'))
+        if not data_url.startswith('data:image/jpeg;base64,'):
+            raise ValueError('Renderer returned invalid screenshot')
+        body = base64.b64decode(data_url.split(',', 1)[1], validate=True)
+        filename = f'canvas-{uuid.uuid4().hex}.jpg'
+        from infra.flow_upload.cos_upload import bytes_to_cos_url
+        url = await asyncio.to_thread(bytes_to_cos_url, body,
+            folder_name=f'CHAT_FILES/{user_id}/canvas-review', object_name=filename, content_type='image/jpeg')
+        return {**result, 'success':True, 'readOnly':True, 'projectId':project_id, 'baseHash':digest,
+            'kind':'image', 'url':url, 'filename':filename, 'mime_type':'image/jpeg',
+            'width':1440, 'height':900, 'displayed_bytes':len(body), 'resized':False}
+    except Exception as exc:
+        return {'success':False, 'readOnly':True, 'geometryStatus':'pending', 'error':str(exc)}
+
+
+TOOL_GET_CANVAS_SCREENSHOT: dict[str, Any] = {'type':'function', 'function':{
+    'name':'get_canvas_screenshot',
+    'description':'按需只读画布截图（同版本离线FlowChart，不是用户实时屏幕）。先用几何回执检查，大图截图不能替代全图碰撞检查。仅显式调用时生成图片。',
+    'parameters':{'type':'object','properties':{'project_id':{'type':'string'},'baseHash':{'type':'string'}},'required':['project_id']}}}

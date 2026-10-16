@@ -8,6 +8,8 @@ import ast
 import asyncio
 import importlib.util
 import json
+import hashlib
+import subprocess
 import logging
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import typing
 import unicodedata
 import uuid
 from collections import defaultdict
+from functools import wraps
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, unquote
 
@@ -100,7 +103,7 @@ async def run_api_cases(server):
                         return {'results': [{'ok': True, 'value': await page.evaluate(step['js'])} for step in steps]}
                     finally:
                         await page.close()
-            placement_env = dict(vars(typing), json=json, _BUNDLE_DIR=BUNDLE, get_client=lambda: Session())
+            placement_env = dict(vars(typing), json=json, hashlib=hashlib, subprocess=subprocess, _BUNDLE_DIR=BUNDLE, get_client=lambda: Session())
             load_defs(TOOLS / 'placement.py', placement_env)
             env['plan_task_placement'] = placement_env['plan_task_placement']
             page = await browser.new_page()
@@ -217,6 +220,40 @@ async def run_api_cases(server):
                 gaps = [b['y'] - a['y'] - a['height'] for a, b in zip(ordered, ordered[1:])]
                 assert all(abs(g - 10) < 0.01 for g in gaps)
                 records['chain'] = {'heights': [r['height'] for r in ordered], 'gaps': gaps, 'overlaps': overlaps(chain)}
+
+                # Real write receipt + real API delete semantics: children survive.
+                receipt_env = dict(vars(typing), json=json, hashlib=hashlib, wraps=wraps,
+                    __package__='placement_receipt_test', evaluate_geometry=placement_env['evaluate_geometry'])
+                load_defs(TOOLS / 'layout.py', receipt_env)
+                module=types.ModuleType('placement_receipt_test.tools')
+                module.load_owned_task=env['_load_owned_task']
+                sys.modules['placement_receipt_test.tools']=module
+                async def read_project(user_id, project_id):
+                    assert project_id in projects
+                    return await tasks(project_id=project_id)
+                receipt_env['read_project']=read_project
+                async def remove(task_id):return await call('POST','/api/delete_task',json={'task_id':task_id})
+                env['delete_task_in_flowtask']=remove
+                try:
+                    prior=await tasks(project_id=chain_pid)
+                    root=next(t for t in prior if not t.get('primaryParentId'))
+                    predicted=await placement_env['evaluate_geometry']('previewCanvasChanges',{'tasks':prior,'operations':[{'kind':'delete','taskId':root['id']}]})
+                    result=await receipt_env['with_layout_impact'](env['delete_task_handler'])(
+                        'placement-test-user','',task_id=root['id'])
+                    assert result['success'] and result['layoutImpact']['geometryStatus']=='measured',result
+                    report=result['layoutImpact']['projects'][0]
+                    remaining=await tasks(project_id=chain_pid)
+                    assert len(remaining)==len(prior)-1
+                    assert report['removedIds']==[root['id']]
+                    assert len(report['removedNodes'])==1
+                    actual={n['id']:(n['worldPosition'],n['hidden']) for n in report['nodes']}
+                    planned={n['id']:(n['worldPosition'],n['hidden']) for n in predicted['nodes']}
+                    assert actual==planned
+                    assert all(t['relPos']==next(old['relPos'] for old in prior if old['id']==t['id']) for t in remaining)
+                    records['delete_receipt']={'removed':len(report['removedIds']),'descendants_retained':len(remaining),'preview_matches_api':True}
+                finally:
+                    sys.modules.pop('placement_receipt_test.tools',None)
+
             finally:
                 for pid in projects:
                     await call('POST', '/api/delete_project', json={'id': pid})

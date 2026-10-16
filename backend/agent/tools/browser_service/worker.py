@@ -274,7 +274,7 @@ class _BrowserHub:
         """在单个页面上按序执行一串原语步骤，返回每步结果 [{ok, value|error}, ...]。
 
         支持的 action：goto / wait_for_selector / evaluate / get_attribute / inner_text /
-        content / sleep。步骤默认 stop_on_error=True（失败即停，其后步骤不返回）；读类步骤可
+        content / screenshot / sleep。步骤默认 stop_on_error=True（失败即停，其后步骤不返回）；读类步骤可
         显式置 false 以保证都执行。供 flowdoc 导入/导出等"交互序列"使用，worker 不含业务逻辑。
         """
         headless = bool(opts.get("headless", True))
@@ -294,6 +294,8 @@ class _BrowserHub:
         if proxy:
             ctx_kwargs["proxy"] = proxy
         context = await browser.new_context(**ctx_kwargs)
+        if opts.get("offline"):
+            await context.set_offline(True)
         results: list[dict[str, Any]] = []
         final_url = ""
         try:
@@ -317,6 +319,10 @@ class _BrowserHub:
                         value = (await el.inner_text()) if el else None
                     elif action == "content":
                         value = await page.content()
+                    elif action == "screenshot":
+                        value = await _preview_jpeg(page, max(1, min(int(step.get("quality") or 85), 100)))
+                        if not value:
+                            raise RuntimeError("Screenshot capture failed")
                     elif action == "sleep":
                         await asyncio.sleep(float(step.get("seconds") or 0))
                         value = None

@@ -5,6 +5,8 @@ bundle with FlopsWeb yarn build; failure stops the write rather than reverting
 to the old sibling-count offset. Browser service owns process isolation.
 """
 import json
+import hashlib
+import subprocess
 from pathlib import Path
 from typing import Any, cast
 
@@ -19,28 +21,50 @@ async def plan_task_placement(tasks: list[dict[str, Any]], parent_id: str,
         'regionMember': True, 'preserveChildId': preserve_child_id})
 
 
-async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges'}:
-        raise ValueError('Unsupported geometry method')
+def load_renderer() -> tuple[str, str, dict[str, Any]]:
+    """Fail closed on stale/mixed build artifacts; no task data is accessed here."""
+    manifest = cast(dict[str, Any], json.loads((_BUNDLE_DIR / 'manifest.json').read_text()))
     js = (_BUNDLE_DIR / 'placement.js').read_text()
     css = (_BUNDLE_DIR / 'placement.css').read_text()
+    for content, key in ((js, 'bundleSha256'), (css, 'cssSha256')):
+        if hashlib.sha256(content.encode()).hexdigest() != manifest.get(key):
+            raise RuntimeError('Geometry renderer artifact hash mismatch; rebuild FlopsWeb')
+    expected = subprocess.check_output(['git', 'rev-parse', 'HEAD:FlopsWeb/src/flowtask-core'],
+        cwd=_BUNDLE_DIR.parents[2], text=True).strip()
+    if manifest.get('coreCommit') != expected:
+        raise RuntimeError('Geometry renderer core version differs from deployed gitlink; rebuild FlopsWeb')
+    return js, css, manifest
+
+
+async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges', 'prepareCanvasScreenshot'}:
+        raise ValueError('Unsupported geometry method')
+    js, css, manifest = load_renderer()
     encoded = json.dumps(payload, ensure_ascii=True)
-    response = await get_client().session([
+    steps: list[dict[str, Any]] = [
         {'action': 'evaluate', 'js': "() => { const s=document.createElement('style'); s.textContent="
          + json.dumps(css) + "; document.head.appendChild(s); }"},
         {'action': 'evaluate', 'js': '() => { ' + js + '; window.__placement = FlowtaskPlacement; }'},
         {'action': 'evaluate', 'js': 'async () => window.__placement.' + method + '(' + encoded + ')'},
-    ], opts={'locale': 'zh-CN', 'timeout_ms': 20000}, timeout=40)
+    ]
+    screenshot = method == 'prepareCanvasScreenshot'
+    if screenshot:
+        steps.append({'action':'screenshot', 'quality':85})
+    response = await get_client().session(steps, opts={'locale':'zh-CN', 'timeout_ms':30000,
+        'offline':True, 'viewport':{'width':1440,'height':900}}, timeout=60)
     raw_rows: Any = response.get('results')
     if not isinstance(raw_rows, list):
-        raise RuntimeError('Task DOM placement failed; task was not written')
+        raise RuntimeError('Geometry measurement failed; no verified layout is available')
     rows = cast(list[Any], raw_rows)
-    if len(rows) != 3 or not all(isinstance(row, dict) and cast(dict[str, Any], row).get('ok') for row in rows):
-        raise RuntimeError('Task DOM placement failed; task was not written')
-    result: Any = rows[-1].get('value')
+    if len(rows) != len(steps) or not all(isinstance(row, dict) and cast(dict[str, Any], row).get('ok') for row in rows):
+        raise RuntimeError('Geometry measurement failed; no verified layout is available')
+    result: Any = rows[2].get('value')
     if not isinstance(result, dict):
         raise RuntimeError('Task placement returned no coordinates')
     placement = cast(dict[str, Any], result)
     if method == 'planMeasuredPlacement' and not isinstance(placement.get('relPos'), dict):
         raise RuntimeError('Task placement returned no coordinates')
+    placement['rendererVersion'] = manifest
+    if screenshot:
+        placement['imageDataUrl'] = rows[3]['value']
     return placement

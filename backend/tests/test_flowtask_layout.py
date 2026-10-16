@@ -82,3 +82,40 @@ def test_stale_preview_does_not_run_renderer_or_write():
     result=asyncio.run(env['preview_canvas_changes_handler']('test-user','',project_id='test-project',baseHash='stale',operations=[]))
     assert not result['success'] and result['readOnly']
     assert 'Stale' in result['error']
+
+
+def test_screenshot_authorization_stale_guard_and_vision_contract(monkeypatch):
+    import base64, sys, types
+    env=definitions()
+    calls=[]
+    upload=types.ModuleType('infra.flow_upload.cos_upload')
+    def store(body, **kwargs):
+        calls.append((body,kwargs))
+        return 'https://example.test/synthetic-canvas.jpg'
+    upload.bytes_to_cos_url=store
+    monkeypatch.setitem(sys.modules,'infra.flow_upload.cos_upload',upload)
+    async def read(*args):return [{'id':'synthetic'}]
+    async def measure(method,payload):
+        assert method=='prepareCanvasScreenshot'
+        return {'imageDataUrl':'data:image/jpeg;base64,'+base64.b64encode(b'synthetic jpeg').decode(),
+                'viewportStatus':'not-user-viewport','rendererVersion':{'coreCommit':'test-version'}}
+    env.update(read_project=read,evaluate_geometry=measure)
+    stale=asyncio.run(env['get_canvas_screenshot_handler']('test-user','',project_id='p',baseHash='old'))
+    assert not stale['success'] and not calls
+    image=asyncio.run(env['get_canvas_screenshot_handler']('test-user','',project_id='p'))
+    assert image['kind']=='image' and image['readOnly'] and image['success']
+    assert image['rendererVersion']['coreCommit']=='test-version' and 'imageDataUrl' not in image
+    assert calls[0][1]['folder_name']=='CHAT_FILES/test-user/canvas-review'
+    from typing import Dict, List, Optional
+    path=Path(__file__).parents[1]/'agent/conversation_system/message_normalize.py'
+    tree=ast.parse(path.read_text())
+    names={'_extract_agent_vision_attachment_from_local_read_file_result','_extract_agent_vision_attachments_from_tool_result'}
+    vision=dict(Any=Any,Dict=Dict,List=List,Optional=Optional,cast=cast)
+    exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[]),str(path),'exec'),vision)
+    attachments=vision['_extract_agent_vision_attachments_from_tool_result'](image)
+    assert len(attachments)==1 and attachments[0]['url']==image['url']
+
+    async def denied(*args):raise PermissionError('no access')
+    env['read_project']=denied
+    assert not asyncio.run(env['get_canvas_screenshot_handler']('other','',project_id='p'))['success']
+    assert len(calls)==1
