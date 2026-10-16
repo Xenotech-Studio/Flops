@@ -37,3 +37,44 @@ async def check_preview():
             }''')
             assert result=={'siblingsBefore':3,'siblingsAfter':0,'chainBefore':2,'chainAfter':0,'unchanged':True,'readOnly':True},result
         finally: await browser.close()
+
+@pytest.mark.skipif(os.environ.get('FLOWTASK_PLACEMENT_E2E') != '1', reason='requires built renderer and Chrome')
+def test_full_flowchart_regions_and_hidden_nodes():
+    asyncio.run(check_regions())
+
+async def check_regions():
+    import json
+    from playwright.async_api import async_playwright
+    bundle=Path(__file__).parents[2]/'FlopsWeb/dist/task-placement'
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch(channel='chrome',headless=True)
+        try:
+            page=await browser.new_page()
+            await page.add_style_tag(content=(bundle/'placement.css').read_text())
+            await page.add_script_tag(content=(bundle/'placement.js').read_text())
+            facts=await page.evaluate('''async()=>{
+                const child=(id,parent,extra={})=>({id,title:id,type:'task',childrenId:[],primaryParentId:parent,relPos:{x:30,y:70},...extra});
+                const edge=(order)=>({type:'chore',order,offset:{x:0,y:0}});
+                const tasks=[
+                    {id:'periodic',title:'periodic',type:'periodic_group',relPos:{x:0,y:0},childrenId:['old','middle','new'],childrenEdgeState:{old:edge(0),middle:edge(1),new:edge(2)},periodicZone:{recentLimit:2}},
+                    child('old','periodic',{periodicSpawn:{occurrenceDate:'2026-09-22'}}),child('middle','periodic',{periodicSpawn:{occurrenceDate:'2026-10-13'}}),child('new','periodic',{periodicSpawn:{occurrenceDate:'2026-10-20'}}),
+                    {id:'chore',title:'chore',type:'chore_area',relPos:{x:600,y:0},childrenId:['member'],childrenEdgeState:{member:edge(0)},choreZone:{filter:'all'}},
+                    child('member','chore',{childrenId:['descendant']}),child('descendant','member',{title:'customize-runner: customize the local execution runner',relPos:{x:0,y:120}}),
+                    {id:'collapsed',title:'collapsed',type:'milestone',relPos:{x:1200,y:0},childrenId:['hidden'],collapsible:true,collapsed:true},child('hidden','collapsed')];
+                const original=JSON.stringify(tasks);
+                const report=await FlowtaskPlacement.getCanvasLayout({tasks});
+                if(JSON.stringify(tasks)!==original)throw Error('renderer changed input');
+                return report;
+            }''')
+            by_id={n['id']:n for n in facts['nodes']}
+            assert facts['measurementContext']=='isolated-flowchart-dom'
+            assert by_id['old']['hidden'] and by_id['old']['hiddenReason']=='region_filter_or_recent_limit'
+            assert by_id['hidden']['hidden'] and by_id['hidden']['hiddenReason']=='collapsed_ancestor'
+            assert by_id['new']['worldPosition']['y'] < by_id['middle']['worldPosition']['y']
+            assert by_id['descendant']['regionId']=='chore'
+            for key in ('periodic','chore','member','descendant','collapsed'):
+                assert by_id[key]['size']['source']=='measured'
+                assert by_id[key]['measuredCardRect']['height']>0
+            assert len(facts['regions'])==2
+            Path('/tmp/perception-C-regions.json').write_text(json.dumps(facts,ensure_ascii=False,indent=2))
+        finally: await browser.close()
