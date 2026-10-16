@@ -189,7 +189,8 @@ export function useChatImageAttachments({ getServerBaseUrl, getUploadHeaders }) 
 
   const handleAttachmentSelected = useCallback(
     (event) => {
-      const files = event.target.files;
+      // FileList 是活列表；清空 input 前复制，否则选中的文件也会被清空。
+      const files = Array.from(event.target.files || []);
       event.target.value = "";
       handleAttachmentFiles(files);
     },
