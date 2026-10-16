@@ -119,3 +119,25 @@ def test_screenshot_authorization_stale_guard_and_vision_contract(monkeypatch):
     env['read_project']=denied
     assert not asyncio.run(env['get_canvas_screenshot_handler']('other','',project_id='p'))['success']
     assert len(calls)==1
+
+
+def test_cross_project_preview_requires_authorization_and_each_hash():
+    env=definitions();calls=[]
+    rows={'source':[{'id':'one'}],'target':[{'id':'two'}]}
+    async def read(user_id,pid):
+        calls.append(pid)
+        if pid not in rows:raise PermissionError('no access')
+        return rows[pid]
+    async def render(method,payload):
+        assert method=='previewProjectCanvasChanges'
+        return {'projects':[{'projectId':pid,'candidateTasks':tasks} for pid,tasks in payload['projects'].items()]}
+    env.update(read_project=read,evaluate_geometry=render)
+    args=dict(project_id='source',baseHash=env['base_hash'](rows['source']),operations=[{'kind':'move_to_project','taskId':'one','targetProjectId':'target'}])
+    missing=asyncio.run(env['preview_canvas_changes_handler']('user','',**args))
+    assert not missing['success'] and 'projectHashes' in missing['error']
+    good=asyncio.run(env['preview_canvas_changes_handler']('user','',**args,projectHashes={'target':env['base_hash'](rows['target'])}))
+    assert good['success'] and good['readOnly']
+    assert all('candidateTasks' not in p and p['baseHash'] for p in good['layoutImpact']['projects'])
+    args['operations'][0]['targetProjectId']='forbidden'
+    denied=asyncio.run(env['preview_canvas_changes_handler']('user','',**args))
+    assert not denied['success'] and 'no access' in denied['error']

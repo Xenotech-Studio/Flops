@@ -114,12 +114,31 @@ TOOL_GET_CANVAS_LAYOUT: dict[str, Any] = {'type': 'function', 'function': {
 
 
 async def preview_canvas_changes_handler(user_id: str, access_token: str, *, project_id: str,
-        baseHash: str, operations: list[dict[str, Any]], placementIntent: str = 'nearby') -> dict[str, Any]:
+        baseHash: str, operations: list[dict[str, Any]], placementIntent: str = 'nearby',
+        projectHashes: dict[str, str] | None = None) -> dict[str, Any]:
     try:
         tasks = await read_project(user_id, project_id)
         if base_hash(tasks) != baseHash:
             return {'success': False, 'error': 'Stale baseHash; read layout again', 'readOnly': True}
-        preview = await evaluate_geometry('previewCanvasChanges', {'tasks': tasks, 'operations': operations, 'placementIntent': placementIntent})
+        if not operations or len(operations) > 100:
+            raise ValueError('1–100 operations required')
+        if any(op.get('kind') == 'move_to_project' or op.get('projectId', project_id) != project_id for op in operations):
+            ids = {project_id}
+            for op in operations:
+                ids.add(str(op.get('projectId') or project_id))
+                if op.get('kind') == 'move_to_project': ids.add(str(op.get('targetProjectId') or ''))
+            projects = {project_id: tasks}
+            for pid in sorted(ids - {project_id}):
+                projects[pid] = await read_project(user_id, pid)
+                if not projectHashes or projectHashes.get(pid) != base_hash(projects[pid]):
+                    raise ValueError('Missing or stale projectHashes; read every project layout first')
+            preview = await evaluate_geometry('previewProjectCanvasChanges', {'projects': projects,
+                'operations': [{**op, 'projectId': op.get('projectId') or project_id} for op in operations], 'placementIntent': placementIntent})
+            for report in preview['projects']:
+                report.pop('candidateTasks', None)
+                report['baseHash'] = base_hash(projects[report['projectId']])
+        else:
+            preview = await evaluate_geometry('previewCanvasChanges', {'tasks': tasks, 'operations': operations, 'placementIntent': placementIntent})
         # No add/update/delete API calls: the write plan remains a proposal.
         preview.pop('candidateTasks', None)
         return {'success': True, 'readOnly': True, 'baseHash': baseHash, 'layoutImpact': preview}
@@ -128,13 +147,15 @@ async def preview_canvas_changes_handler(user_id: str, access_token: str, *, pro
 
 
 TOOL_PREVIEW_CANVAS_CHANGES: dict[str, Any] = {'type': 'function', 'function': {
-    'name': 'preview_canvas_changes', 'description': '只读写前预览，先get_canvas_layout取得baseHash。单项目create/update/move/delete草案，不自动提交。未知或跨项目操作拒绝；不把预览当写入成功。',
+    'name': 'preview_canvas_changes', 'description': '只读写前预览，先get_canvas_layout取得baseHash。create/update/move/delete及move_to_project草案，不自动提交。跨项目必须提供projectHashes并分别鉴权；普通边中插用existingChildId。不把预览当写入成功。',
     'parameters': {'type': 'object', 'properties': {
         'project_id': {'type': 'string'}, 'baseHash': {'type': 'string'},
+        'projectHashes': {'type':'object','additionalProperties':{'type':'string'},'description':'Other participating project IDs to baseHash, required for cross-project previews'},
         'placementIntent': {'type': 'string', 'enum': ['nearby', 'explicit']},
         'operations': {'type': 'array', 'maxItems': 100, 'items': {'type': 'object', 'properties': {
-            'kind': {'type': 'string', 'enum': ['create','update','move','delete']},
+            'kind': {'type': 'string', 'enum': ['create','update','move','delete','move_to_project']},
             'taskId': {'type': 'string'}, 'task': {'type': 'object', 'description': 'create: include a unique temporary id and title'},
+            'projectId': {'type':'string'}, 'targetProjectId': {'type':'string'}, 'existingChildId': {'type':'string'},
             'parentId': {'type': 'string'}, 'patch': {'type': 'object'}, 'relPos': {'type': 'object'}}, 'required': ['kind']}}
     }, 'required': ['project_id','baseHash','operations']}}}
 

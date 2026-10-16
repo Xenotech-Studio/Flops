@@ -184,6 +184,9 @@ async def run_api_cases(server):
                 records['move'] = {'unchanged_other_nodes': len(before_rects) - 1, 'placement': moved['placement']}
 
                 # Insert changes the old child's relative parent, not its world position.
+                insertion_preview = await placement_env['evaluate_geometry']('previewCanvasChanges', {
+                    'tasks':await tasks(project_id=pid),'operations':[{'kind':'create','task':{'id':'preview-insert','title':'Inserted task'},
+                    'parentId':root_id,'existingChildId':child_ids[1]}]})
                 inserted = await env['create_task_handler']('placement-test-user', '', project_id=pid,
                     title='Inserted task', parent_task_id=root_id, existing_child_id=child_ids[1])
                 assert inserted.get('success'), inserted
@@ -191,6 +194,12 @@ async def run_api_cases(server):
                 assert all(inserted_rects[nid] == r for nid, r in after_rects.items())
                 assert not overlaps(list(inserted_rects.values()))
                 records['insert'] = {'unchanged_world_positions': len(after_rects)}
+                insertion_actual=await placement_env['evaluate_geometry']('getCanvasLayout',{'tasks':await tasks(project_id=pid)})
+                predicted={n['id']:n['worldPosition'] for n in insertion_preview['nodes']}
+                actual={n['id']:n['worldPosition'] for n in insertion_actual['nodes']}
+                assert actual.pop(inserted['task_id'])==predicted.pop('preview-insert')
+                assert actual==predicted
+
 
                 # Failure must occur before task writes, not silently fall back.
                 count_before = len(await tasks(project_id=pid))
@@ -251,6 +260,24 @@ async def run_api_cases(server):
                     assert actual==planned
                     assert all(t['relPos']==next(old['relPos'] for old in prior if old['id']==t['id']) for t in remaining)
                     records['delete_receipt']={'removed':len(report['removedIds']),'descendants_retained':len(remaining),'preview_matches_api':True}
+                    # Cross-project preview against the actual move API, not a second mock mutator.
+                    destination=parents['before'][0]
+                    moving=next(t for t in remaining if t['primaryParentId']==root['id'])
+                    snapshots={chain_pid:remaining,destination:await tasks(project_id=destination)}
+                    cross=await placement_env['evaluate_geometry']('previewProjectCanvasChanges',{'projects':snapshots,
+                        'operations':[{'kind':'move_to_project','projectId':chain_pid,'taskId':moving['id'],'targetProjectId':destination}]})
+                    async def transfer(task_id,target_project_id):
+                        return await call('POST','/api/move_task_to_project',json={'task_id':task_id,'target_project_id':target_project_id})
+                    env['move_task_to_project_in_flowtask']=transfer
+                    moved=await receipt_env['with_layout_impact'](env['move_task_to_project_handler'])(
+                        'placement-test-user','',task_id=moving['id'],target_project_id=destination)
+                    assert moved['success'] and moved['layoutImpact']['geometryStatus']=='measured',moved
+                    for expected in cross['projects']:
+                        actual=next(p for p in moved['layoutImpact']['projects'] if p['projectId']==expected['projectId'])
+                        assert {n['id']:(n['worldPosition'],n['hidden']) for n in actual['nodes']}=={n['id']:(n['worldPosition'],n['hidden']) for n in expected['nodes']}
+                        assert not expected['writePlan']['deletedIds']
+                    records['cross_project']={'preview_matches_api':True,'moved_nodes':len(remaining),'checked_projects':2}
+
                 finally:
                     sys.modules.pop('placement_receipt_test.tools',None)
 

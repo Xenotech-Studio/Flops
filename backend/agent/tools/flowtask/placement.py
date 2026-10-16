@@ -37,7 +37,7 @@ def load_renderer() -> tuple[str, str, dict[str, Any]]:
 
 
 async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges', 'prepareCanvasScreenshot'}:
+    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges', 'previewProjectCanvasChanges', 'prepareCanvasScreenshot'}:
         raise ValueError('Unsupported geometry method')
     js, css, manifest = load_renderer()
     encoded = json.dumps(payload, ensure_ascii=True)
