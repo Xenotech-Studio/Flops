@@ -60,7 +60,7 @@ PACKAGES = [
 - 布局修改前用 get_canvas_layout 读全分页取得 baseHash，再用 preview_canvas_changes 看候选冲突。写入传 expected_layout_hashes，防止用过期快照。
 - 写入 success 只代表数据写入；必须检查 layoutImpact 的 geometryStatus、issues 和所有分页。pending、suspected 或未读完不能说“布局没问题”。
 - 必要时显式调用get_canvas_screenshot做视觉复核；截图不是默认写入步骤，也不能代替全图几何检查。
-- 默认 layout-model-v1 是 Python 近似模型，尺寸/区域投影不是实测；无疑似碰撞也不能保证像素级无重叠。只在显式截图时调用隔离渲染器，不得宣称已经看过用户屏幕。跨项目预览需分别读取源/目标、提供projectHashes；普通边中插用existingChildId。区域中插预览拒绝，不假装普通堆叠能覆盖区域规则。
+- 默认 layout-model-v1 是 Python 近似模型，尺寸/区域投影不是实测；无疑似碰撞也不能保证像素级无重叠。只在显式截图时调用隔离渲染器，不得宣称已经看过用户屏幕。跨项目预览需分别读取源/目标、提供projectHashes；普通边中插用existingChildId。区域中插继承原成员 order，使用区域投影；order 排序接管顺序槽位，日期排序可能移位或被 recentLimit 隐藏，以 regionInsertions 回执为准。
 
 **红线**
 - **最小改动**：已有的好结构别推倒重排，只做必要的增改。

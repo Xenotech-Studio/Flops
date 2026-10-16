@@ -89,6 +89,18 @@ def with_layout_impact(handler: Callable[..., Awaitable[dict[str, Any]]]) -> Cal
                 now = {str(t['id']): t for t in tasks}
                 report['changedIds'] = sorted(k for k in old.keys() | now.keys() if old.get(k) != now.get(k))
                 report['removedIds'] = sorted(old.keys() - now.keys())
+                if result.get('inserted_before_task_id'):
+                    from .layout_model import insertion_facts
+                    prior = await evaluate_geometry('getCanvasLayout', {'tasks': list(old.values())})
+                    report['regionInsertions'] = insertion_facts(list(old.values()), tasks, prior, report)
+                    def issue_key(issue: dict[str, Any]) -> str:
+                        return json.dumps([issue['kind'], sorted(issue['nodeIds']), issue.get('overlapArea')])
+                    old_issues = {issue_key(issue) for issue in prior['issues']}
+                    report['introducedIssues'] = [issue for issue in report['issues'] if issue_key(issue) not in old_issues]
+                    for insertion in report['regionInsertions']:
+                        if insertion['hidden']:
+                            report['introducedIssues'].append({'kind': 'hidden_candidate', 'nodeIds': [insertion['newNodeId']],
+                                'overlapArea': None, 'severity': 'warning', 'confidence': 'suspected'})
                 if report['removedIds']:
                     prior = await evaluate_geometry('getCanvasLayout', {'tasks': list(old.values())})
                     removed = set(report['removedIds'])

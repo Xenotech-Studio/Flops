@@ -147,3 +147,31 @@ def test_refresh_cannot_bless_stale_js_bundle(tmp_path, monkeypatch):
     monkeypatch.setattr(generator.subprocess,'check_output',lambda args,**kwargs:'new' if 'rev-parse' in args else '')
     with pytest.raises(RuntimeError,match='current clean checkout'):
         asyncio.run(generator.main(refresh_sources=True))
+
+
+@pytest.mark.parametrize('sort', ['order', 'created', 'ddl', 'periodic'])
+def test_region_insertion_inherits_order_and_preserves_other_members(sort):
+    members = [t(name, parent='area', createddatetime=f'200{i}-01-01', enddatetime=f'200{i}-01-01',
+                 periodicSpawn={'occurrenceDate':f'{2099-i}-01-01'}) for i,name in enumerate(['a','b','c'])]
+    edges = {name:dict(type='chore',order=(i+1)*10,offset=dict(x=0,y=0)) for i,name in enumerate(['a','b','c'])}
+    area = {**t('area'), 'type':'periodic_group' if sort=='periodic' else 'chore_area',
+            'childrenId':['a','b','c'], 'childrenEdgeState':edges,
+            'choreZone':{'sort':sort,'offset':dict(x=0,y=0)}, 'periodicZone':{'recentLimit':2}}
+    tasks = [area,*members]
+    original = deepcopy(tasks)
+    report = model.preview(tasks,[dict(kind='create',task=t('new',createddatetime='2026-10-16',enddatetime='2026-10-16'),parentId='area',existingChildId='b')])
+    by_id = {n['id']:n for n in report['candidateTasks']}
+    assert tasks == original
+    assert by_id['area']['childrenId'] == ['a','new','c']
+    assert by_id['area']['childrenEdgeState']['new'] == edges['b']
+    assert 'b' not in by_id['area']['childrenEdgeState']
+    assert by_id['new']['childrenId'] == ['b'] and by_id['b']['primaryParentId'] == 'new'
+    for name in ['a','c']:
+        assert by_id[name] == next(t for t in original if t['id']==name)
+        assert by_id['area']['childrenEdgeState'][name] == edges[name]
+    fact = report['regionInsertions'][0]
+    assert fact['outcome'] == ('slot_taken_over' if sort=='order' else 'hidden_by_recent_limit' if sort=='periodic' else 'sorted_elsewhere')
+    assert fact['unchangedOtherMembersPersistence']
+    assert not [i for i in report['introducedIssues'] if i['kind']=='overlap']
+    appended=model.preview(report['candidateTasks'],[dict(kind='create',task=t('appended'),parentId='area')])
+    assert next(t for t in appended['candidateTasks'] if t['id']=='area')['childrenEdgeState']['appended']['order']==31

@@ -320,11 +320,11 @@ def _task_type_is_chore_like_region(task: Dict[str, Any]) -> bool:
     return t in ("chore_area", "periodic_group", "periodic_area")
 
 
-def _chore_children_edge_state_with(parent: Dict[str, Any], child_id: str) -> Dict[str, Any]:
+def _chore_children_edge_state_with(parent: Dict[str, Any], child_id: str, replaced_child_id: Optional[str] = None) -> Dict[str, Any]:
     """为「新挂到 chore 区 / 周期组父下的子任务」构造父任务完整的 childrenEdgeState：
     在保留既有条目的基础上补上 child_id 的 chore 标记，形状与 flowtask-core
     edgeStateUtils.buildChoreEdgeStatePayload 对齐（type=chore + order + offset）。
-    order 取现有 chore 子边最大值 +1 使新子排到末尾；offset 复用同区已有子边（无则默认）。
+    追加时 order 取现有 chore 子边最大值 +1；中插继承被替换成员的 order/offset 并移除旧条目。
     上游 update_tasks 会按 childrenId 对 childrenEdgeState 做一次裁剪，故须与 childrenId 同次提交。"""
     es: Dict[str, Any] = dict(parent.get("childrenEdgeState") or {})
     orders: List[float] = []
@@ -343,7 +343,16 @@ def _chore_children_edge_state_with(parent: Dict[str, Any], child_id: str) -> Di
             off_dict = cast(Dict[str, Any], off)
             if isinstance(off_dict.get("x"), (int, float)) and isinstance(off_dict.get("y"), (int, float)):
                 sample_offset = {"x": off_dict["x"], "y": off_dict["y"]}
+    # Read the replaced payload before removing it; append keeps max+1.
+    inherited = es.pop(replaced_child_id, None) if replaced_child_id else None
+    inherited_payload = cast(Dict[str, Any], inherited) if isinstance(inherited, dict) else {}
     next_order = (max(orders) + 1) if orders else 0
+    if replaced_child_id:
+        inherited_order = inherited_payload.get("order")
+        next_order = inherited_order if isinstance(inherited_order, (int, float)) else 1e9
+        inherited_offset = inherited_payload.get("offset")
+        if isinstance(inherited_offset, dict):
+            sample_offset = cast(Dict[str, Any], inherited_offset)
     es[child_id] = {
         "type": "chore",
         "order": next_order,
@@ -729,7 +738,7 @@ async def _default_new_task_relpos(
         # Root creation has no relative parent. Preserve existing explicit-root semantics.
         rel: Dict[str, Any] = (insert_child or {}).get("relPos") or {}
         return {"relPos": _coerce_xy(rel.get("x"), rel.get("y")), "policy": "root"}
-    if _task_type_is_chore_like_region(parent):
+    if _task_type_is_chore_like_region(parent) and insert_child is None:
         return {"relPos": {"x": 0.0, "y": 0.0}, "policy": "region-managed",
                 "warning": "区域成员沿用区域排序及 recentLimit；持久 relPos 不是最终槽位。"}
     return await plan_task_placement(tasks, str(parent["id"]), task,
@@ -1099,7 +1108,7 @@ async def create_task_handler(
                 # chore 区 / 周期性任务组父：子边必须带 chore 标记，否则前端 sanitize 会断开
                 # 该边并清空新子的 primaryParentId。须与 childrenId 同次提交（上游按 childrenId 裁剪）。
                 if _task_type_is_chore_like_region(parent):
-                    parent_update["childrenEdgeState"] = _chore_children_edge_state_with(parent, new_id)
+                    parent_update["childrenEdgeState"] = _chore_children_edge_state_with(parent, new_id, child_full_id)
                 await update_task_in_flowtask(parent_update)
             except Exception as e:
                 em = str(e)

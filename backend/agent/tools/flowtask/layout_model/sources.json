@@ -1,12 +1,12 @@
 {
-  "coreCommit": "41422ea9b29d9fe19682c22222e04c1392b6efb4",
+  "coreCommit": "dc80cbee4e5d21621296cc514d9d830e8ff9f7a9",
   "files": {
     "graph/nearbyPlacement.js": "91c01e006f4ba8a3862e3bc377c8a209f8ecab9ddcebb8342d7a3c78be846250",
     "graph/taskUtils.jsx": "26948b1aa9dc67741b8e003b12fced43f297f1678eca1930c01650f6920c2558",
     "graph/edgeStateUtils.js": "554dc887363ba26c2d767e9cbe79192392efe528800b565a513f6b4b29eaac29",
     "graph/descendants.js": "63cbbb57db27bdcb0f7238b4daaf6ef13f07bfe96f47412f5c5f2541108c5249",
-    "graph/previewCanvasChanges.jsx": "b9f8c893fc735300ba3aade8f9bdeb3d106c97f637039c3ef247cb60b61be76f",
-    "graph/measuredPlacement.jsx": "d1aface5cb38515d488221ed4e07a3475e3497ae33df80f584c86f00de4239ea",
+    "graph/previewCanvasChanges.jsx": "3a62e9d07b64bf202d23aff223e14a5f75a98a2338c1ed4079ce598781c49d51",
+    "graph/measuredPlacement.jsx": "29c1f48526b5e7c0fc72af5c07540d45839b62b8800a2856de490fa12810e96d",
     "graph/layoutFacts.js": "3612c6c0db147c556950af732c2fe1844d1cfed6049b4677973280447562bdd8",
     "components/FlowChart/EditableNode/EditableNode.jsx": "9a92c2e88cfa3e40f0a9fe72b750c1af0cab609a11910f32efc15ed194d1c68a",
     "components/FlowChart/EditableNode/EditableNode.css": "9003e92470e5bba61734b71d4238a8bc492b826a1c13ca16e958cd0d1ed8fbb3",

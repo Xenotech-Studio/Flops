@@ -31,7 +31,7 @@ to core `41422ea9b29d9fe19682c22222e04c1392b6efb4`. Hashes cover 12 relevant sou
 | Unorganized viewport pin, margin12/innerX26/innerY20/header22/gap10 | `taskUtils.jsx:138–154,300–365` | Default viewport(0,0,1) only; window1440×900. Fixed card width does not depend on window width |
 | Nearby candidates only parent/sibling columns; advance below collisions, nearest Euclidean candidate, x tie | `graph/nearbyPlacement.js:5–35` | `nearby`; same algorithm, approximate dimensions; gap10 |
 | Moving subtree box, exclude moving nodes, preserve inserted child's world position | `graph/measuredPlacement.jsx:66–119` | `plan` |
-| Structural preview, single-node deletion, parent cleanup, cross-project subtree retaining offsets | `graph/previewCanvasChanges.jsx:30–176`; `choreFlowMutations.js:599–644` | `preview`, `preview_projects`; region insertion still rejected |
+| Structural preview, single-node deletion, parent cleanup, cross-project subtree retaining offsets | `graph/previewCanvasChanges.jsx:30–176`; `choreFlowMutations.js:599–644` | `preview`, `preview_projects`; region insertion inherits member order and uses the existing region projection; date ordering and recentLimit remain authoritative |
 | Full graph overlap/region overflow, exclude intended container containment | `graph/layoutFacts.js:2–34` | `inspect`, always `suspected` |
 
 **Position qualification:** persisted relPos is authoritative *input*, not always

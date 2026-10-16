@@ -213,6 +213,85 @@ async def run_api_cases(server):
                 assert len(await tasks(project_id=pid)) == count_before
                 env['plan_task_placement'] = placement_env['plan_task_placement']
 
+                # Region insertion: real task API, Python preview/receipt and JS oracle.
+                region_records = []
+                for mode in ('order', 'created', 'periodic'):
+                    rpid = 'region-insert-' + mode + '-' + uuid.uuid4().hex
+                    projects.add(rpid)
+                    await call('POST','/api/project',json={'id':rpid,'name':rpid,'users':['placement-test-user']})
+                    rid = str(uuid.uuid4())
+                    mids = [str(uuid.uuid4()) for _ in range(3)]
+                    leafids = [str(uuid.uuid4()) for _ in range(3)]
+                    def fixture(tid,title,**extra):
+                        return {'id':tid,'project_id':rpid,'title':title,'type':'task','childrenId':[],
+                                'relPos':{'x':0,'y':0},'users':['placement-test-user'],**extra}
+                    edges={mid:{'type':'chore','order':(i+1)*10,'offset':{'x':0,'y':0}} for i,mid in enumerate(mids)}
+                    area=fixture(rid,'Area',type='periodic_group' if mode=='periodic' else 'chore_area',childrenId=mids,childrenEdgeState=edges,
+                        choreZone={'unifiedBody':True,'offset':{'x':0,'y':0},'sort':mode if mode=='created' else 'order'},
+                        periodicZone={'unifiedBody':True,'offset':{'x':0,'y':0},'recentLimit':2})
+                    await add(area)
+                    for i,(mid,leaf) in enumerate(zip(mids,leafids)):
+                        await add(fixture(mid,'Member '+str(i),childrenId=[leaf],primaryParentId=rid,
+                            createddatetime=f'200{i}-01-01T00:00:00',periodicSpawn={'occurrenceDate':f'{2099-i}-01-01'}))
+                        await add(fixture(leaf,'Leaf '+str(i),primaryParentId=mid,relPos={'x':0,'y':70}))
+                        # add_task assigns its own creation timestamp; establish historical fixtures via API.
+                        await update({'id':mid,'project_id':rpid,'createddatetime':f'200{i}-01-01T00:00:00'})
+                    before_rows=await tasks(project_id=rpid)
+                    before_facts=await placement_env['evaluate_geometry']('getCanvasLayout',{'tasks':before_rows})
+                    operation={'kind':'create','task':fixture('preview-region','Inserted',createddatetime='2026-10-16T00:00:00'),
+                               'parentId':rid,'existingChildId':mids[1]}
+                    preview=await placement_env['evaluate_geometry']('previewCanvasChanges',{'tasks':before_rows,'operations':[operation]})
+                    js_preview=await page.evaluate('payload=>FlowtaskPlacement.previewCanvasChanges(payload)',{'tasks':before_rows,'operations':[operation]})
+                    assert preview['regionInsertions'][0]['outcome']==js_preview['regionInsertions'][0]['outcome']
+                    assert {n['id']:(n['worldPosition'],n['hidden']) for n in preview['nodes']}=={n['id']:(n['worldPosition'],n['hidden']) for n in js_preview['nodes']}
+                    result=await env['create_task_handler']('placement-test-user','',project_id=rpid,title='Inserted',parent_task_id=rid,existing_child_id=mids[1])
+                    assert result['success'],result
+                    after_rows=await tasks(project_id=rpid)
+                    after_facts=await placement_env['evaluate_geometry']('getCanvasLayout',{'tasks':after_rows})
+                    new_id=result['task_id']; area_after=next(t for t in after_rows if t['id']==rid)
+                    assert area_after['childrenId']==[mids[0],new_id,mids[2]]
+                    assert area_after['childrenEdgeState'][new_id]['order']==20
+                    assert mids[1] not in area_after['childrenEdgeState']
+                    old_by={t['id']:t for t in before_rows};new_by={t['id']:t for t in after_rows}
+                    for tid in [mids[0],mids[2],*leafids]:
+                        assert old_by[tid]==new_by[tid],(mode,tid,'persistent task changed')
+                    assert all(area_after['childrenEdgeState'][mid]==edges[mid] for mid in (mids[0],mids[2]))
+                    expected={n['id']:(n['worldPosition'],n['hidden']) for n in preview['nodes']}
+                    actual={n['id']:(n['worldPosition'],n['hidden']) for n in after_facts['nodes']}
+                    expected[new_id]=expected.pop('preview-region')
+                    assert actual==expected,(mode,actual,expected)
+                    # JS oracle measures cards; runtime remains the Python approximation.
+                    assert not [i for i in js_preview['introducedIssues'] if i['kind']=='overlap'], js_preview['introducedIssues']
+                    new_overlaps=[i for i in preview['introducedIssues'] if i['kind']=='overlap']
+                    assert not new_overlaps,(mode,new_overlaps)
+                    outcome=preview['regionInsertions'][0]['outcome']
+                    assert outcome=={'order':'slot_taken_over','created':'sorted_elsewhere','periodic':'hidden_by_recent_limit'}[mode]
+                    # Exercise the real write wrapper with before/after snapshots (no second write).
+                    region_env=dict(vars(typing),json=json,hashlib=hashlib,wraps=wraps,__package__='region_receipt_test',evaluate_geometry=placement_env['evaluate_geometry'])
+                    load_defs(TOOLS/'layout.py',region_env)
+                    owned=types.ModuleType('region_receipt_test.tools');owned.load_owned_task=env['_load_owned_task']
+                    sys.modules['region_receipt_test.tools']=owned
+                    sys.modules['region_receipt_test.layout_model']=sys.modules['placement_model_api.layout_model']
+                    states=iter([before_rows,after_rows])
+                    async def read_region(*args):return next(states)
+                    async def completed_write(*args,**kwargs):return dict(result)
+                    region_env['read_project']=read_region
+                    receipt=await region_env['with_layout_impact'](completed_write)('placement-test-user','',project_id=rpid,parent_task_id=rid,existing_child_id=mids[1])
+                    assert receipt['layoutImpact']['geometryStatus']=='estimated',receipt
+                    fact=receipt['layoutImpact']['projects'][0]['regionInsertions'][0]
+                    assert fact['outcome']==outcome and fact['unchangedOtherMembersPersistence']
+                    sys.modules.pop('region_receipt_test.tools',None);sys.modules.pop('region_receipt_test.layout_model',None)
+                    before_nodes={n['id']:n for n in before_facts['nodes']}
+                    region_records.append({'mode':mode,'outcome':outcome,'oldOrder':20,'newOrder':20,
+                        'coordinates':[{'node':label,'before':before_nodes.get(tid,{}).get('worldPosition'),
+                            'after':actual[tid][0],'hidden':actual[tid][1]} for label,tid in [('first',mids[0]),('inserted',new_id),('replaced',mids[1]),('replaced-leaf',leafids[1]),('last',mids[2])]],
+                        'previewMatchesApi':True,'jsMatchesPython':True,'newOverlaps':len(new_overlaps)})
+                    appended=await create(rpid,'Appended',rid)
+                    assert appended['success']
+                    appended_area=next(t for t in await tasks(project_id=rpid) if t['id']==rid)
+                    assert appended_area['childrenEdgeState'][appended['task_id']]['order']==31
+                records['region_insertions']=region_records
+
                 titles_file = Path('/tmp/flowtask-placement-chain-titles.json')
                 titles = json.loads(titles_file.read_text()) if titles_file.exists() else [
                     'FlowApplet 产品集成', 'customize-runner: customize the local execution runner',

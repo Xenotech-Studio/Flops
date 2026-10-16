@@ -384,6 +384,7 @@ def plan(tasks: list[Json], parent_id: str, task: Json, preserve_child_id: str |
         raise ValueError('Placement parent is missing')
     if region(by_id[parent_id]):
         return {'relPos': point(None), 'policy': 'region-managed', 'geometryStatus': 'estimated', 'geometrySource': SOURCE,
+                **({'preservedChildRelPos': {'x': 0, 'y': slot_height(task) + GAP}} if preserve_child_id else {}),
                 'warning': 'Region ordering/recentLimit owns the projected slot, not stored relPos'}
     report = get_layout(tasks)
     nodes = {n['id']: n for n in report['nodes']}
@@ -443,6 +444,48 @@ def assert_graph(tasks: list[Json]) -> None:
         visit(nid)
 
 
+def insertion_facts(tasks: list[Json], draft: list[Json], before: Json, after: Json) -> list[Json]:
+    """Describe region insertions from existing projection outputs; never place nodes."""
+    old = {str(t['id']): t for t in tasks}
+    new = {str(t['id']): t for t in draft}
+    old_nodes = {n['id']: n for n in before['nodes']}
+    new_nodes = {n['id']: n for n in after['nodes']}
+    facts: list[Json] = []
+    now = datetime.now(TZ).timestamp()
+    for pid, parent in old.items():
+        if not region(parent) or pid not in new:
+            continue
+        current = new[pid]
+        previous_ids = list(map(str, parent.get('childrenId', [])))
+        current_ids = list(map(str, current.get('childrenId', [])))
+        old_visible, _ = ordered_members(parent, old, now)
+        new_visible, _ = ordered_members(current, new, now)
+        sort = 'occurrence_date' if periodic(parent) else obj(parent.get('choreZone')).get('sort', 'order')
+        for nid in current_ids:
+            if nid in previous_ids or nid not in new or not chore_edge(current, nid):
+                continue
+            for cid in map(str, new[nid].get('childrenId', [])):
+                if cid not in previous_ids or cid in current_ids or not chore_edge(parent, cid):
+                    continue
+                n = new_nodes[nid]
+                old_index = old_visible.index(cid) if cid in old_visible else None
+                new_index = new_visible.index(nid) if nid in new_visible else None
+                reason = n['hiddenReason']
+                outcome = ('hidden_by_recent_limit' if periodic(parent) and reason == 'region_filter_or_recent_limit' else 'hidden_by_filter_or_collapse') if n['hidden'] else 'slot_taken_over' if old_index is not None and old_index == new_index else 'sorted_elsewhere'
+                unchanged = all(old[mid].get('relPos') == new[mid].get('relPos') and obj(parent.get('childrenEdgeState')).get(mid) == obj(current.get('childrenEdgeState')).get(mid)
+                    for mid in previous_ids if mid != cid and mid in new and mid in current_ids)
+                facts.append({'regionId': pid, 'newNodeId': nid, 'replacedNodeId': cid, 'sortMode': sort,
+                    'outcome': outcome, 'orderBased': sort == 'order', 'beforeVisibleIndex': old_index, 'afterVisibleIndex': new_index,
+                    'inheritedOrder': obj(obj(current.get('childrenEdgeState')).get(nid)).get('order'),
+                    'previousOrder': obj(obj(parent.get('childrenEdgeState')).get(cid)).get('order'),
+                    'beforePosition': old_nodes[cid]['worldPosition'], 'afterPosition': n['worldPosition'],
+                    'hidden': n['hidden'], 'hiddenReason': reason, 'unchangedOtherMembersPersistence': unchanged,
+                    'members': [{'id': mid, 'beforePosition': old_nodes.get(mid, {}).get('worldPosition'),
+                        'position': new_nodes[mid]['worldPosition'], 'size': new_nodes[mid]['size'], 'hidden': new_nodes[mid]['hidden'], 'hiddenReason': new_nodes[mid]['hiddenReason']}
+                        for mid in current_ids if mid in new_nodes and chore_edge(current, mid)]})
+    return facts
+
+
 def describe(tasks: list[Json], draft: list[Json], intentional: set[str], intent: str) -> Json:
     before, after = get_layout(tasks), get_layout(draft)
     old_nodes = {n['id']: n for n in before['nodes']}
@@ -457,7 +500,7 @@ def describe(tasks: list[Json], draft: list[Json], intentional: set[str], intent
         for n in rows:
             warnings.append({'kind': kind, 'nodeIds': [n['id']], 'overlapArea': None, 'severity': 'warning', 'confidence': 'suspected'})
     original = {str(t['id']): t for t in tasks}
-    return {**after, 'issues': after['issues'] + warnings, 'introducedIssues': introduced + warnings,
+    return {**after, 'regionInsertions': insertion_facts(tasks, draft, before, after), 'issues': after['issues'] + warnings, 'introducedIssues': introduced + warnings,
             'readOnly': True, 'candidateTasks': draft, 'unchangedExistingPositions': not unexpected,
             'placementPolicy': 'nearby-layout-model-v1' if intent == 'nearby' else 'explicit',
             'writePlan': {'upserts': [t for t in draft if t != original.get(str(t['id']))],
@@ -508,8 +551,7 @@ def preview(tasks: list[Json], operations: list[Json], intent: str = 'nearby') -
             child = by_id.get(cid)
             if cid and (kind != 'create' or child is None or cid not in list(map(str, parent.get('childrenId', [])))):
                 raise ValueError('Insertion requires an existing parent-child edge')
-            if cid and region(parent):
-                raise ValueError('Region insertion is managed by region ordering')
+            inherited: Json = deepcopy(obj(obj(parent.get('childrenEdgeState')).get(cid))) if cid and region(parent) else {}
             placement: Json = plan(draft, pid, target, cid or None) if intent == 'nearby' else {'relPos': op.get('relPos') or target.get('relPos')}
             raw_pos: Json = obj(placement.get('relPos'))
             if any(not isinstance(raw_pos.get(k), (int, float)) or not math.isfinite(raw_pos[k]) for k in ['x', 'y']):
@@ -528,10 +570,13 @@ def preview(tasks: list[Json], operations: list[Json], intent: str = 'nearby') -
             if region(parent):
                 edges = parent.setdefault('childrenEdgeState', {})
                 orders = [number(obj(edges.get(c)).get('order'), 1e9) for c in map(str, parent['childrenId']) if c != nid and chore_edge(parent, c)]
-                offset = mode_offset(parent)
-                edges[nid] = {'type': 'chore', 'order': max(orders, default=-1) + 1, 'offset': offset}
-                zone = 'periodicZone' if periodic(parent) else 'choreZone'
-                parent[zone] = {**obj(parent.get(zone)), 'offset': offset}
+                offset = point(inherited['offset']) if isinstance(inherited.get('offset'), dict) else {'x': 75, 'y': 108} if cid else mode_offset(parent)
+                edges[nid] = {'type': 'chore', 'order': number(inherited.get('order'), 1e9) if cid else max(orders, default=-1) + 1, 'offset': offset}
+                if cid:
+                    intentional.update(descendants({str(t['id']):t for t in draft}, pid))
+                else:
+                    zone = 'periodicZone' if periodic(parent) else 'choreZone'
+                    parent[zone] = {**obj(parent.get(zone)), 'offset': offset}
         else:
             raise ValueError('Unsupported operation kind')
         assert_graph(draft)
