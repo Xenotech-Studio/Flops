@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import json
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location(
@@ -73,3 +74,36 @@ def test_bookmarks_are_user_scoped():
     S.upsert_bookmark(redis, "alice", url="https://a.example", title="A")
     assert len(S.list_bookmarks(redis, "alice")) == 1
     assert S.list_bookmarks(redis, "bob") == []
+
+
+def test_icon_url_persistence_legacy_and_old_client_updates():
+    redis = FakeRedis()
+    icon = "https://assets.example/icon-512.png"
+    saved = S.upsert_bookmark(redis, "icons", url="https://example.com", icon_url=icon)
+    restarted = FakeRedis()
+    restarted.values = dict(redis.values)
+    assert S.list_bookmarks(restarted, "icons")[0]["iconUrl"] == icon
+    assert S.upsert_bookmark(restarted, "icons", url=saved["url"], title="Old client")["iconUrl"] == icon
+    assert S.upsert_bookmark(restarted, "icons", url=saved["url"], icon_url="")["iconUrl"] == ""
+    for invalid in ("data:image/png;base64,aaa", "file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com/i", {"data": "image"}):
+        assert S.upsert_bookmark(restarted, "icons", url=saved["url"], icon_url=invalid)["iconUrl"] == ""
+    legacy = dict(saved)
+    legacy.pop("iconUrl")
+    restarted.set(S._key("legacy"), json.dumps([legacy]))
+    assert S.list_bookmarks(restarted, "legacy")[0]["iconUrl"] == ""
+
+
+def test_icon_roundtrip_in_isolated_redis():
+    # Root conftest redirects every Redis connection to its temporary Unix socket.
+    import redis
+    import uuid
+
+    user = "bookmark-icon-test-" + uuid.uuid4().hex
+    client = redis.Redis(decode_responses=True)
+    saved = S.upsert_bookmark(client, user, url="https://example.test", icon_url="https://example.test/180.png")
+    assert json.loads(client.get(S._key(user)))[0]["iconUrl"] == saved["iconUrl"]
+    client.close()
+    reopened = redis.Redis(decode_responses=True)
+    assert S.list_bookmarks(reopened, user) == [saved]
+    assert S.delete_bookmark(reopened, user, saved["id"])
+    reopened.close()

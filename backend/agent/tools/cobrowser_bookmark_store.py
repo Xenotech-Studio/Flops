@@ -8,12 +8,25 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional, cast
 
 MAX_BOOKMARKS = 1000
 MAX_URL = 4096
 MAX_TITLE = 512
 MAX_FOLDER = 256
+
+
+def _icon_url(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > MAX_URL or any(ord(c) < 32 for c in value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username and not parsed.password:
+            return value
+    except ValueError:
+        pass
+    return ""
 
 
 def _key(user_id: str) -> str:
@@ -58,6 +71,7 @@ def _load(raw: Any) -> List[Dict[str, Any]]:
             "createdAt": int(cast(Any, record.get("createdAt")) or 0),
             "updatedAt": int(cast(Any, record.get("updatedAt")) or 0),
             "folder": _text(record.get("folder"), MAX_FOLDER) or None,
+            "iconUrl": _icon_url(record.get("iconUrl")),
         })
     return sorted(out, key=lambda x: (-int(x["updatedAt"]), x["id"]))[:MAX_BOOKMARKS]
 
@@ -73,6 +87,7 @@ def upsert_bookmark(
     url: str,
     title: str = "",
     folder: Optional[str] = None,
+    icon_url: Optional[str] = None,
     bookmark_id: str = "",
 ) -> Dict[str, Any]:
     """Create/update a bookmark; URL uniqueness wins over a supplied id."""
@@ -102,13 +117,18 @@ def upsert_bookmark(
                     "createdAt": now,
                     "updatedAt": now,
                     "folder": _text(folder, MAX_FOLDER) or None,
+                    "iconUrl": _icon_url(icon_url),
                 }
                 items.append(existing)
             else:
+                if existing["url"] != clean_url:
+                    existing["iconUrl"] = ""
                 existing["url"] = clean_url
                 existing["title"] = _text(title, MAX_TITLE) or clean_url
                 if folder is not None:
                     existing["folder"] = _text(folder, MAX_FOLDER) or None
+                if icon_url is not None:
+                    existing["iconUrl"] = _icon_url(icon_url)
                 existing["updatedAt"] = now
             items = sorted(items, key=lambda x: (-int(x["updatedAt"]), x["id"]))
             if hasattr(pipe, "multi"):

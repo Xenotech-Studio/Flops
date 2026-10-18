@@ -6423,6 +6423,7 @@ async def cobrowser_bookmarks_upsert(
             url=str((body or {}).get("url") or ""),
             title=str((body or {}).get("title") or ""),
             folder=(body or {}).get("folder"),
+            icon_url=(body or {}).get("iconUrl"),
             bookmark_id=str((body or {}).get("id") or ""),
         )
     except ValueError as exc:
