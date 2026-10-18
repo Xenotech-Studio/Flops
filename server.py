@@ -377,6 +377,7 @@ from agent.identity_system.storage import (
     get_agent_memory_system_section_text,
 )
 from agent.tools import cobrowser_store  # 内建浏览器窗口状态的服务端持久化（对话↔窗口双向索引）
+from agent.tools import cobrowser_bookmark_store
 try:
     from agent.llm_system.proxy_config import (
         get_proxy_url as get_llm_proxy_url,
@@ -6399,6 +6400,47 @@ async def cobrowser_windows_sync(
             cobrowser_store.remove_windows, redis_client_user, user_id, removed
         )
     return {"ok": True, "upserted": n_up, "removed": n_rm}
+
+
+@app.get("/api/cobrowser/bookmarks")
+async def cobrowser_bookmarks_list(user_id: str = Depends(get_current_user_id)):
+    """Return the authenticated user's global bookmark collection."""
+    items = await asyncio.to_thread(cobrowser_bookmark_store.list_bookmarks, redis_client_user, user_id)
+    return {"ok": True, "bookmarks": items}
+
+
+@app.post("/api/cobrowser/bookmarks")
+async def cobrowser_bookmarks_upsert(
+    body: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+):
+    """Create or edit a bookmark. Equal URLs collapse to the existing record."""
+    try:
+        item = await asyncio.to_thread(
+            cobrowser_bookmark_store.upsert_bookmark,
+            redis_client_user,
+            user_id,
+            url=str((body or {}).get("url") or ""),
+            title=str((body or {}).get("title") or ""),
+            folder=(body or {}).get("folder"),
+            bookmark_id=str((body or {}).get("id") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "bookmark": item}
+
+
+@app.delete("/api/cobrowser/bookmarks/{bookmark_id}")
+async def cobrowser_bookmarks_delete(
+    bookmark_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    deleted = await asyncio.to_thread(
+        cobrowser_bookmark_store.delete_bookmark, redis_client_user, user_id, bookmark_id
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="bookmark not found")
+    return {"ok": True, "deleted": True}
 
 
 @app.post("/api/cobrowser/windows/reorder")
