@@ -107,3 +107,59 @@ def test_icon_roundtrip_in_isolated_redis():
     assert S.list_bookmarks(reopened, user) == [saved]
     assert S.delete_bookmark(reopened, user, saved["id"])
     reopened.close()
+
+
+def test_folders_legacy_move_rename_delete_and_restart():
+    redis = FakeRedis()
+    legacy = [{"id": "old-1", "url": "https://old.example", "title": "Old"},
+              {"id": "old-2", "url": "https://older.example", "folder": "Bookmarks Bar"}]
+    redis.set(S._key("probe-folders"), json.dumps(legacy))
+    assert all(x["parentFolderId"] is None for x in S.list_bookmarks(redis, "probe-folders"))
+    a = S.upsert_bookmark(redis, "probe-folders", record_type="folder", name="A")
+    b = S.upsert_bookmark(redis, "probe-folders", record_type="folder", name="B")
+    moved = S.upsert_bookmark(redis, "probe-folders", url=legacy[0]["url"], parent_folder_id=a["id"])
+    assert moved["id"] == "old-1"
+    # An old client editing the title must not clear the new relationship.
+    assert S.upsert_bookmark(redis, "probe-folders", url=moved["url"], title="Old client")["parentFolderId"] == a["id"]
+    renamed = S.upsert_bookmark(redis, "probe-folders", record_type="folder", bookmark_id=a["id"], name="Renamed")
+    assert renamed["createdAt"] == a["createdAt"]
+    assert S.upsert_bookmark(redis, "probe-folders", url=moved["url"], parent_folder_id=b["id"])["parentFolderId"] == b["id"]
+    assert S.delete_bookmark(redis, "probe-folders", b["id"])
+    restarted = FakeRedis(); restarted.values = dict(redis.values)
+    items = S.list_bookmarks(restarted, "probe-folders")
+    assert len(items) == 3
+    assert {x["id"] for x in items if x["type"] == "bookmark"} == {"old-1", "old-2"}
+    assert all(x["parentFolderId"] is None for x in items)
+    assert next(x for x in items if x["id"] == a["id"])["name"] == "Renamed"
+
+
+def test_folder_validation_and_nested_children_are_not_lost():
+    import pytest
+    redis = FakeRedis()
+    a = S.upsert_bookmark(redis, "probe-validation", record_type="folder", name="A")
+    b = S.upsert_bookmark(redis, "probe-validation", record_type="folder", name="B", parent_folder_id=a["id"])
+    for parent in [a["id"], b["id"], "absent"]:
+        with pytest.raises(ValueError):
+            S.upsert_bookmark(redis, "probe-validation", record_type="folder", bookmark_id=a["id"], name="A", parent_folder_id=parent)
+    with pytest.raises(ValueError):
+        S.upsert_bookmark(redis, "probe-validation", record_type="folder", name=" ")
+    with pytest.raises(ValueError):
+        S.upsert_bookmark(redis, "probe-validation", bookmark_id=a["id"], url="https://example.test")
+    S.delete_bookmark(redis, "probe-validation", a["id"])
+    assert S.list_bookmarks(redis, "probe-validation")[0]["parentFolderId"] is None
+    assert S.list_bookmarks(redis, "another-user") == []
+
+
+def test_folder_transactions_in_isolated_redis():
+    import redis
+    import uuid
+    client = redis.Redis(decode_responses=True)
+    user = "probe-folder-test-" + uuid.uuid4().hex
+    folder = S.upsert_bookmark(client, user, record_type="folder", name="Nine")
+    for i in range(10):
+        S.upsert_bookmark(client, user, url=f"https://example.test/{i}", parent_folder_id=folder["id"])
+    assert len(S.list_bookmarks(client, user)) == 11
+    S.delete_bookmark(client, user, folder["id"])
+    items = S.list_bookmarks(client, user)
+    assert len(items) == 10 and all(x["parentFolderId"] is None for x in items)
+    client.close()

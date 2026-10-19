@@ -6425,10 +6425,14 @@ async def cobrowser_bookmarks_upsert(
             folder=(body or {}).get("folder"),
             icon_url=(body or {}).get("iconUrl"),
             bookmark_id=str((body or {}).get("id") or ""),
+            record_type=str(body.get("type") or "bookmark"),
+            name=str(body.get("name") or ""),
+            parent_folder_id=str(body.get("parentFolderId") or "") if "parentFolderId" in body else None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"ok": True, "bookmark": item}
+    items = await asyncio.to_thread(cobrowser_bookmark_store.list_bookmarks, redis_client_user, user_id)
+    return {"ok": True, "bookmark": item, "bookmarks": items}
 
 
 @app.delete("/api/cobrowser/bookmarks/{bookmark_id}")
@@ -6441,7 +6445,8 @@ async def cobrowser_bookmarks_delete(
     )
     if not deleted:
         raise HTTPException(status_code=404, detail="bookmark not found")
-    return {"ok": True, "deleted": True}
+    items = await asyncio.to_thread(cobrowser_bookmark_store.list_bookmarks, redis_client_user, user_id)
+    return {"ok": True, "deleted": True, "bookmarks": items}
 
 
 @app.post("/api/cobrowser/windows/reorder")

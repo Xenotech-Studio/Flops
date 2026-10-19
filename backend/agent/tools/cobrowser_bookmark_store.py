@@ -60,12 +60,20 @@ def _load(raw: Any) -> List[Dict[str, Any]]:
         record = cast(Dict[str, Any], item)
         bid = _text(record.get("id"), 80)
         url = _text(record.get("url"), MAX_URL)
-        if not bid or not url or bid in seen_ids or url in seen_urls:
+        is_folder = record.get("type") == "folder"
+        if not bid or bid in seen_ids or (not is_folder and (not url or url in seen_urls)):
             continue
         seen_ids.add(bid)
+        common = {"id": bid, "type": "folder" if is_folder else "bookmark",
+                  "parentFolderId": _text(record.get("parentFolderId"), 80) or None,
+                  "createdAt": int(cast(Any, record.get("createdAt")) or 0),
+                  "updatedAt": int(cast(Any, record.get("updatedAt")) or 0)}
+        if is_folder:
+            out.append({**common, "name": _text(record.get("name"), MAX_FOLDER) or "未命名文件夹"})
+            continue
         seen_urls.add(url)
         out.append({
-            "id": bid,
+            **common,
             "url": url,
             "title": _text(record.get("title"), MAX_TITLE) or url,
             "createdAt": int(cast(Any, record.get("createdAt")) or 0),
@@ -73,7 +81,12 @@ def _load(raw: Any) -> List[Dict[str, Any]]:
             "folder": _text(record.get("folder"), MAX_FOLDER) or None,
             "iconUrl": _icon_url(record.get("iconUrl")),
         })
-    return sorted(out, key=lambda x: (-int(x["updatedAt"]), x["id"]))[:MAX_BOOKMARKS]
+    # Missing parents in old/imported data must not hide otherwise valid bookmarks.
+    folders = {x["id"] for x in out if x["type"] == "folder"}
+    for record in out:
+        if record["parentFolderId"] not in folders:
+            record["parentFolderId"] = None
+    return sorted(out, key=lambda x: (-int(x["updatedAt"]), x["id"]))
 
 
 def list_bookmarks(redis_client: Any, user_id: str) -> List[Dict[str, Any]]:
@@ -84,15 +97,24 @@ def upsert_bookmark(
     redis_client: Any,
     user_id: str,
     *,
-    url: str,
+    url: str = "",
     title: str = "",
     folder: Optional[str] = None,
     icon_url: Optional[str] = None,
     bookmark_id: str = "",
+    record_type: str = "bookmark",
+    name: str = "",
+    parent_folder_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create/update a bookmark; URL uniqueness wins over a supplied id."""
     clean_url = _text(url, MAX_URL)
-    if not clean_url:
+    if record_type not in ("bookmark", "folder"):
+        raise ValueError("invalid record type")
+    is_folder = record_type == "folder"
+    clean_name = _text(name, MAX_FOLDER)
+    if is_folder and not clean_name:
+        raise ValueError("folder name is required")
+    if not is_folder and not clean_url:
         raise ValueError("url is required")
     now = int(time.time() * 1000)
     key = _key(user_id)
@@ -104,9 +126,22 @@ def upsert_bookmark(
             if hasattr(pipe, "watch"):
                 pipe.watch(key)
             items = _load(pipe.get(key))
-            existing = next((x for x in items if x["url"] == clean_url), None)
+            existing = None if is_folder else next((x for x in items if x.get("url") == clean_url), None)
             if existing is None and bookmark_id:
                 existing = next((x for x in items if x["id"] == bookmark_id), None)
+            if existing and existing["type"] != record_type:
+                raise ValueError("record type cannot change")
+            parent = (_text(parent_folder_id, 80) or None) if parent_folder_id is not None else (existing or {}).get("parentFolderId")
+            folders = {x["id"]: x for x in items if x["type"] == "folder"}
+            if parent and parent not in folders:
+                raise ValueError("parent folder not found")
+            ancestor = parent
+            seen: set[str] = set()
+            while ancestor:
+                if ancestor == (existing or {}).get("id") or ancestor in seen:
+                    raise ValueError("folder cycle")
+                seen.add(ancestor)
+                ancestor = folders.get(ancestor, {}).get("parentFolderId")
             if existing is None:
                 if len(items) >= MAX_BOOKMARKS:
                     raise ValueError(f"bookmark limit reached ({MAX_BOOKMARKS})")
@@ -119,7 +154,13 @@ def upsert_bookmark(
                     "folder": _text(folder, MAX_FOLDER) or None,
                     "iconUrl": _icon_url(icon_url),
                 }
+                if is_folder:
+                    existing = {"id": existing["id"], "name": clean_name,
+                                "createdAt": now, "updatedAt": now}
                 items.append(existing)
+            elif is_folder:
+                existing["name"] = clean_name
+                existing["updatedAt"] = now
             else:
                 if existing["url"] != clean_url:
                     existing["iconUrl"] = ""
@@ -130,6 +171,8 @@ def upsert_bookmark(
                 if icon_url is not None:
                     existing["iconUrl"] = _icon_url(icon_url)
                 existing["updatedAt"] = now
+            existing["type"] = record_type
+            existing["parentFolderId"] = parent
             items = sorted(items, key=lambda x: (-int(x["updatedAt"]), x["id"]))
             if hasattr(pipe, "multi"):
                 pipe.multi()
@@ -161,6 +204,10 @@ def delete_bookmark(redis_client: Any, user_id: str, bookmark_id: str) -> bool:
             kept = [x for x in items if x["id"] != bid]
             if len(kept) == len(items):
                 return False
+            for item in kept:
+                if item.get("parentFolderId") == bid:
+                    item["parentFolderId"] = None
+                    item["updatedAt"] = int(time.time() * 1000)
             if hasattr(pipe, "multi"):
                 pipe.multi()
             pipe.set(key, json.dumps(kept, ensure_ascii=False, separators=(",", ":")))
