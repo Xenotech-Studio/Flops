@@ -56,6 +56,7 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import re
 import secrets
 import time
 from typing import Any, Dict, Iterable, List, Optional, cast
@@ -319,8 +320,12 @@ def open_window(
     executor_id: str,
     conversation_id: str,
     url: str = "",
+    window_id: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """UI 直接开标签（meta 先行）：分配 window_id、写下记录，返回这条记录本身。
+    """UI 显式开标签：写下权威记录，返回这条记录本身。
+
+    原生默认页可预分配 ``window_id`` 先在本机呈现，再异步发布；同用户同归属的重试幂等，
+    不允许借指定 ID 覆盖其他对话。未指定 ID 的旧客户端仍由服务端分配。
 
     **为什么由服务端分配 id 而不是执行端**：这条路径的前提就是「执行端可能不在线」——标签是
     对话的属性，开一个新标签不该被某台机器的在线状态拦住。id 用 ``win-<16hex>``（64 位随机），
@@ -334,10 +339,43 @@ def open_window(
 
     返回 None = 拒绝（参数缺失 / 该对话标签数已达 MAX_WINDOWS_PER_CONV / 写入失败）。
     """
+    # Native '+' may materialize before the HTTP round trip. Its stable identity
+    # is accepted only for device-neutral home pages, never ordinary executor tabs.
+    requested_id = _s(window_id)
     special = is_newtab_url(url)
+    if requested_id and (not special or not re.fullmatch(r"newtab-[a-f0-9]{16}", requested_id)):
+        return None
     eid = "" if special else _s(executor_id)
     cid = _s(conversation_id)
     if not redis_client or not _s(user_id) or (not eid and not special) or not cid:
+        return None
+    if requested_id:
+        for _ in range(3):
+            pipe = redis_client.pipeline()
+            try:
+                key = _win_key(user_id, requested_id)
+                pipe.watch(key, _conv_key(user_id, cid))
+                old = _load_record(pipe, user_id, requested_id, strict=True)
+                if old:
+                    return old if old.get("special") == "newtab" and old.get("owner_conversation_id") == cid else None
+                if int(redis_client.scard(_conv_key(user_id, cid)) or 0) >= MAX_WINDOWS_PER_CONV:
+                    return None
+                now = int(time.time() * 1000)
+                rec = {"window_id": requested_id, "executor_id": "", "special": "newtab",
+                       "owner_conversation_id": cid, "shared_with": [], "url": NEW_TAB_URL,
+                       "title": "新标签页", "passive": False, "created_at": now, "updated_at": now, "sort_key": None}
+                pipe.multi()
+                pipe.set(key, json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
+                pipe.sadd(_conv_key(user_id, cid), requested_id)
+                pipe.expire(_conv_key(user_id, cid), TTL_SECONDS)
+                pipe.sadd(_newtab_key(user_id), requested_id)
+                pipe.expire(_newtab_key(user_id), TTL_SECONDS)
+                pipe.execute()
+                return rec
+            except Exception:  # noqa: BLE001 — retry an optimistic transaction conflict
+                logger.exception("cobrowser publish newtab failed")
+            finally:
+                pipe.reset()
         return None
     try:
         if int(redis_client.scard(_conv_key(user_id, cid)) or 0) >= MAX_WINDOWS_PER_CONV:

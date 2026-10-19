@@ -6531,7 +6531,8 @@ async def cobrowser_windows_open(
 ):
     """UI 开一个新标签（meta 先行）。
 
-    body: { conversation_id, device_id, url? }
+    body: { conversation_id, device_id, url?, window_id? }
+    window_id 仅供原生默认页预分配身份、幂等异步发布；普通标签仍由服务端分配。
 
     与 /windows/sync 那条「执行端上报」的路子相反：**这里是 UI 直接对 meta 落笔**，服务端分配
     window_id、写下记录就算成功，标签立刻出现在所有设备的标签条上。实体（执行端那个
@@ -6549,7 +6550,8 @@ async def cobrowser_windows_open(
     if not device_id and not cobrowser_store.is_newtab_url(url):
         raise HTTPException(status_code=400, detail="device_id is required")
     rec = await asyncio.to_thread(
-        cobrowser_store.open_window, redis_client_user, user_id, device_id, cid, url
+        cobrowser_store.open_window, redis_client_user, user_id, device_id, cid, url,
+        str((body or {}).get("window_id") or "").strip(),
     )
     if not rec:
         raise HTTPException(status_code=409, detail="无法新建标签页（该对话标签数已达上限，或状态存储不可用）")

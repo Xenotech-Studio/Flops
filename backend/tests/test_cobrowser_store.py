@@ -71,6 +71,23 @@ class FakeRedis:
         return _Pipe(self)
 
 
+def test_native_newtab_stable_identity_and_idempotency():
+    r = FakeRedis()
+    wid = 'newtab-0123456789abcdef'
+    first = S.open_window(r, 'probe', '', 'conv', S.NEW_TAB_URL, wid)
+    assert first['window_id'] == wid
+    assert first['executor_id'] == ''
+    assert first['special'] == 'newtab'
+    assert S.open_window(r, 'probe', '', 'conv', S.NEW_TAB_URL, wid) == first
+    assert r.scard(S._conv_key('probe', 'conv')) == 1
+    assert S.open_window(r, 'probe', '', 'other', S.NEW_TAB_URL, wid) is None
+    assert S.open_window(r, 'probe', 'device', 'conv', 'https://example.com', wid) is None
+    assert S.open_window(r, 'probe', '', 'conv', S.NEW_TAB_URL, 'newtab-invalid') is None
+    assert S.open_window(r, 'another-user', '', 'conv', S.NEW_TAB_URL, wid)['window_id'] == wid
+    assert S.close_window(r, 'probe', 'conv', wid)['action'] == 'removed'
+    assert r.scard(S._conv_key('probe', 'conv')) == 0
+
+
 class _Pipe:
     def __init__(self, r):
         self.r = r
