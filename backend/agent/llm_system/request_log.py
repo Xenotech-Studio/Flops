@@ -1,9 +1,9 @@
 """LLM 请求落盘日志（debug）。原 server.py debug-log 簇，Run 统一第 8 步随
 build_request 迁移搬家。
 
-站点级开关 FLOPS_DEBUG_LLM_LOGS 只读 config.py，且只对非聊天的遗留调用点生效；
-主对话（chat_stream）的落盘由**逐对话**开关决定（会话 meta.llm_request_log，调用方传
-force=True），因为那里的 messages 对加密对话已是明文，站点级全量落盘 = 明文上盘。
+站点级开关 FLOPS_DEBUG_LLM_LOGS 只读 config.py，默认关闭；开启时记录全部聊天请求，
+无视会话开关。全局关闭时，主对话仅在 meta.llm_request_log 显式为 True 时记录。
+聊天入口判定后显式传 force=True，避免再次被全局开关拦截。messages 为解密后的明文。
 """
 from __future__ import annotations
 from infra.paths import LOGS_DIR
@@ -64,7 +64,7 @@ def write_llm_request_log(
     subdir: Optional[str] = None,
 ) -> None:
     """
-    force=True 时跳过 FLOPS_DEBUG_LLM_LOGS（供管理端视觉测试等必落盘场景）。
+    force=True 时跳过 FLOPS_DEBUG_LLM_LOGS（供已判定开启的聊天请求、管理端视觉测试等场景）。
     subdir 非空时落到 logs/llm_logs_raw/<subdir>/ 下（用于按"一次点击"归档同一组测试）。
     """
     if not force and not FLOPS_DEBUG_LLM_LOGS:

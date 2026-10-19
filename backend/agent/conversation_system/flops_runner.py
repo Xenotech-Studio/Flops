@@ -109,6 +109,7 @@ from agent.llm_system.cowriter_layout import (
 )
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.llm_system.reasoning_wire import wire_assistant_messages_for_model
+from agent.llm_system import request_log
 from agent.llm_system.request_log import write_llm_request_log
 from agent.llm_system.stream_diagnostics import EmptyLLMResponseError
 from agent.llm_system.thinking_config import (
@@ -2462,12 +2463,13 @@ class FlopsRunner(Runner):
                 ) from _telemetry_exc
             logger.debug("[%s] final wire token telemetry skipped: %s", request_id, type(_telemetry_exc).__name__)
 
-        # LLM 请求原文落盘：**逐对话开关**（会话 meta.llm_request_log 为 True 才写），不受站点级
-        # 开关控制。此处的 messages 对加密对话已是明文，站点级全量落盘等于把明文写上磁盘
-        # （2026-09-07 发现并清理 33GB）。开关暂存会话 meta，后续移入加密内容内以防改写 Redis 绕过。
-        if self.session.meta.get("llm_request_log") is True:
+        # 全局开关优先：开启时全记；否则仅记录显式开启的会话。内容是解密后的明文。
+        # 单会话关闭须写 False，不能删字段（运行中 meta 按合并方式刷新）。
+        capture_request = request_log.FLOPS_DEBUG_LLM_LOGS or self.session.meta.get("llm_request_log") is True
+        if capture_request:
             write_llm_request_log(
                 tag=f"chat_{request_id}_step{step + 1}_stream",
+                force=True,
                 payload={
                     "kind": "chat_stream",
                     "request_id": request_id,
