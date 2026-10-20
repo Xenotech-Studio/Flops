@@ -141,6 +141,13 @@ function AppRoutes() {
       <Route path="/docs" element={<Docs />} />
       <Route path="/docs/build" element={<Docs section="build" />} />
       <Route path="/docs/build/*" element={<Docs section="build" />} />
+      <Route path="/docs/quick-start" element={<Navigate to="/docs/what-is-flops" replace />} />
+      <Route path="/docs/concepts" element={<Navigate to="/docs/what-is-flops" replace />} />
+      <Route path="/docs/install" element={<Navigate to="/docs/install-and-onboard" replace />} />
+      <Route path="/docs/data-security" element={<Navigate to="/docs/privacy-security" replace />} />
+      <Route path="/docs/cases" element={<Navigate to="/docs/scenarios" replace />} />
+      <Route path="/docs/browser" element={<Navigate to="/docs/cobrowser" replace />} />
+      <Route path="/docs/tutorial" element={<Navigate to="/docs/what-is-flops" replace />} />
       <Route path="/docs/:slug" element={<Docs />} />
       <Route path="/docs/:area/:slug" element={<Docs />} />
       <Route

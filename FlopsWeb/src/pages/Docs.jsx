@@ -96,7 +96,7 @@ export default function Docs({ section: routeSection = 'use' }) {
   const groups = DOC_GROUPS.filter((group) => group.section === section);
   const pages = DOC_PAGES.filter((page) => page.section === section);
   const homeDoc = isSectionHome ? pages.find((page) => page.overview) || (pages.length === 1 ? pages[0] : undefined) : undefined;
-  const slug = isSectionHome ? homeDoc?.slug : routeSlug || (section === 'use' ? 'quick-start' : undefined);
+  const slug = isSectionHome ? homeDoc?.slug : routeSlug || pages.find((page) => page.overview)?.slug;
   const index = pages.findIndex((page) => page.slug === slug && (!routeArea || page.href === pathname.replace(/\/$/, '')));
   const doc = pages[index];
   const ancestors = doc ? doc.slug.split('/').slice(0, -1).map((_, i, parts) =>
@@ -186,7 +186,7 @@ export default function Docs({ section: routeSection = 'use' }) {
           </nav>
           {pathname === '/docs' || pathname === '/docs/' ? (
             <nav className="docs-routes" aria-label="选择文档路线">
-              <Link className="docs-route-card" to="/docs/quick-start">
+              <Link className="docs-route-card" to={pages.find((page) => page.overview)?.href || "/docs"}>
                 <span><strong>我要用 Flops</strong><span>从快速开始，跑通使用流程。</span></span>
                 <span aria-hidden="true">→</span>
               </Link>
@@ -210,6 +210,7 @@ export default function Docs({ section: routeSection = 'use' }) {
                 <CopyMarkdown key={doc.slug} url={pageMetadata?.markdown_url || `/docs-source/${doc.slug}.md`} />
                 <article className="docs-markdown">
                 <ReactMarkdown
+                  skipHtml
                   remarkPlugins={[remarkGfm, remarkDocsCallouts]}
                   rehypePlugins={[[rehypeSlug, { prefix: 'docs-' }]]}
                   components={markdownComponents}

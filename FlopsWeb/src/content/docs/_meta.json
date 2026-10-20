@@ -1,0 +1,274 @@
+{
+  "groups": [
+    {
+      "title": "快速开始",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "what-is-flops",
+          "section": "use",
+          "title": "介绍 Flops",
+          "group": "快速开始",
+          "order": 1,
+          "overview": true,
+          "href": "/docs/what-is-flops"
+        },
+        {
+          "slug": "scenarios",
+          "section": "use",
+          "title": "使用场景和功能",
+          "group": "快速开始",
+          "order": 2,
+          "overview": false,
+          "href": "/docs/scenarios"
+        },
+        {
+          "slug": "install-and-onboard",
+          "section": "use",
+          "title": "下载、注册与上手",
+          "group": "快速开始",
+          "order": 3,
+          "overview": false,
+          "href": "/docs/install-and-onboard"
+        },
+        {
+          "slug": "privacy-security",
+          "section": "use",
+          "title": "隐私与数据安全",
+          "group": "快速开始",
+          "order": 4,
+          "overview": false,
+          "href": "/docs/privacy-security"
+        },
+        {
+          "slug": "whats-next",
+          "section": "use",
+          "title": "继续深入使用 Flops / What's Next",
+          "group": "快速开始",
+          "order": 5,
+          "overview": false,
+          "href": "/docs/whats-next"
+        }
+      ]
+    },
+    {
+      "title": "基本使用",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "prompting",
+          "section": "use",
+          "title": "如何提出需求",
+          "group": "基本使用",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/prompting"
+        },
+        {
+          "slug": "models",
+          "section": "use",
+          "title": "模型供应商配置",
+          "group": "基本使用",
+          "order": 2,
+          "overview": false,
+          "href": "/docs/models"
+        },
+        {
+          "slug": "sessions",
+          "section": "use",
+          "title": "会话管理和状态查看",
+          "group": "基本使用",
+          "order": 3,
+          "overview": false,
+          "href": "/docs/sessions"
+        },
+        {
+          "slug": "planning",
+          "section": "use",
+          "title": "Planning 规划功能",
+          "group": "基本使用",
+          "order": 4,
+          "overview": false,
+          "href": "/docs/planning"
+        },
+        {
+          "slug": "docs-cowriter",
+          "section": "use",
+          "title": "Docs 文档与 CoWriter 模式",
+          "group": "基本使用",
+          "order": 5,
+          "overview": false,
+          "href": "/docs/docs-cowriter"
+        },
+        {
+          "slug": "cobrowser",
+          "section": "use",
+          "title": "CoBrowser 内置浏览器",
+          "group": "基本使用",
+          "order": 6,
+          "overview": false,
+          "href": "/docs/cobrowser"
+        },
+        {
+          "slug": "cococoder",
+          "section": "use",
+          "title": "CoCoder 查看本地代码",
+          "group": "基本使用",
+          "order": 7,
+          "overview": false,
+          "href": "/docs/cococoder"
+        }
+      ]
+    },
+    {
+      "title": "使用案例",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "usecase-cross-device-office",
+          "section": "use",
+          "title": "跨设备办公：从另一台电脑整理会前资料",
+          "group": "使用案例",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/usecase-cross-device-office"
+        },
+        {
+          "slug": "usecase-developer",
+          "section": "use",
+          "title": "开发者日常：从另一台电脑检查开发机上的项目",
+          "group": "使用案例",
+          "order": 2,
+          "overview": false,
+          "href": "/docs/usecase-developer"
+        }
+      ]
+    },
+    {
+      "title": "参考",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "faq",
+          "section": "use",
+          "title": "FAQ",
+          "group": "参考",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/faq"
+        },
+        {
+          "slug": "license",
+          "section": "use",
+          "title": "许可证与贡献",
+          "group": "参考",
+          "order": 2,
+          "overview": false,
+          "href": "/docs/license"
+        }
+      ]
+    },
+    {
+      "title": "概览",
+      "section": "build",
+      "pages": [
+        {
+          "slug": "dev-overview",
+          "section": "build",
+          "title": "开发者",
+          "group": "概览",
+          "order": 1,
+          "overview": true,
+          "href": "/docs/build/dev-overview"
+        }
+      ]
+    },
+    {
+      "title": "架构说明",
+      "section": "build",
+      "pages": [
+        {
+          "slug": "architecture",
+          "section": "build",
+          "title": "架构说明",
+          "group": "架构说明",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/build/architecture"
+        }
+      ]
+    },
+    {
+      "title": "Cobrowser Web API",
+      "section": "build",
+      "pages": [
+        {
+          "slug": "cobrowser-web-api",
+          "section": "build",
+          "title": "初识 Cobrowser Web API",
+          "group": "Cobrowser Web API",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/build/cobrowser-web-api"
+        },
+        {
+          "slug": "cobrowser-web-api/show-document",
+          "section": "build",
+          "title": "API：跳转到本地文件",
+          "group": "Cobrowser Web API",
+          "order": 2,
+          "overview": false,
+          "href": "/docs/build/cobrowser-web-api/show-document"
+        },
+        {
+          "slug": "cobrowser-web-api/insert-reference",
+          "section": "build",
+          "title": "API：引用内容到对话",
+          "group": "Cobrowser Web API",
+          "order": 3,
+          "overview": false,
+          "href": "/docs/build/cobrowser-web-api/insert-reference"
+        }
+      ]
+    },
+    {
+      "title": "资源节点",
+      "section": "build",
+      "pages": [
+        {
+          "slug": "resource-node",
+          "section": "build",
+          "title": "接本机能力",
+          "group": "资源节点",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/build/resource-node"
+        },
+        {
+          "slug": "resource-node/wechat-listen",
+          "section": "build",
+          "title": "微信新消息监听",
+          "group": "资源节点",
+          "order": 2,
+          "overview": false,
+          "href": "/docs/build/resource-node/wechat-listen"
+        }
+      ]
+    },
+    {
+      "title": "产品动态",
+      "section": "changelog",
+      "pages": [
+        {
+          "slug": "release-notes",
+          "section": "changelog",
+          "title": "更新内容",
+          "group": "产品动态",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/whats-new/release-notes"
+        }
+      ]
+    }
+  ]
+}
