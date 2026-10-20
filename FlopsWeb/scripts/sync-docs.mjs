@@ -156,10 +156,20 @@ async function syncDocs() {
   })));
   validatePages(docs, sections);
   const groups = metadata.groups;
+  const englishDir = fileURLToPath(new URL('../src/content/docs-en/', import.meta.url));
+  const englishMetadata = JSON.parse(await readFile(join(englishDir, '_meta.json'), 'utf8'));
+  const englishSections = new Map([['use', { id: 'use', title: 'User Guide', href: '/en/docs', order: 1, kind: 'use' }]]);
+  const englishDocs = await Promise.all(englishMetadata.groups.flatMap((group) => group.pages.map(async (page) => ({
+    ...page, section: group.section, group: group.title,
+    source: `FlopsWeb/src/content/docs-en/${page.slug}.md`,
+    markdown: await readFile(join(englishDir, `${page.slug}.md`), 'utf8'),
+  }))));
+  validatePages(englishDocs, englishSections);
+  const englishPublicDocs = englishDocs.map((doc) => publicDocument(doc, englishSections.get(doc.section), 'en'));
 
   // 公开出口与页面正文使用同一集合；解析失败时也不触碰上次成功的生成物。
   const publicDocs = docs.map((doc) => publicDocument(doc, sections.get(doc.section)));
-  const currentFiles = new Set(docs.map((doc) => `${doc.slug}.md`));
+  const currentFiles = new Set([...docs.map((doc) => `${doc.slug}.md`), ...englishDocs.map((doc) => `en/${doc.slug}.md`)]);
   for (const dir of [outputDir, publicSourceDir]) {
     await mkdir(dir, { recursive: true });
     if (dir === publicSourceDir) await cleanGenerated(dir, currentFiles);
@@ -168,6 +178,9 @@ async function syncDocs() {
   await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups }, null, 2)}\n`);
   for (const doc of publicDocs) await writeDocument(publicSourceDir, doc.entry.slug, doc.markdown);
   await writeFile(join(publicDir, 'docs-index.json'), `${JSON.stringify(publicDocs.map((doc) => doc.entry), null, 2)}\n`);
+  for (const doc of englishPublicDocs) await writeDocument(publicSourceDir, `en/${doc.entry.slug}`, doc.markdown);
+  await writeFile(join(publicDir, 'docs-index-en.json'), `${JSON.stringify(englishPublicDocs.map((doc) => doc.entry), null, 2)}\n`);
+  console.log(`English: ${englishPublicDocs.length} pages → docs-source/en and docs-index-en.json`);
   const counts = [...sections.values()].sort((a, b) => a.order - b.order)
     .map((section) => `${section.title} ${docs.filter((doc) => doc.section === section.id).length} 篇`);
   console.log(`已同步 ${counts.join(' / ')}（${groups.length} 个分组），已生成 ${publicDocs.length} 篇公开 Markdown 与 docs-index.json。`);

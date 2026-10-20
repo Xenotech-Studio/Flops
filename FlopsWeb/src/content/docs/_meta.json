@@ -43,7 +43,7 @@
         {
           "slug": "whats-next",
           "section": "use",
-          "title": "继续深入使用 Flops / What's Next",
+          "title": "继续深入使用 Flops",
           "group": "快速开始",
           "order": 5,
           "overview": false,
@@ -58,7 +58,7 @@
         {
           "slug": "prompting",
           "section": "use",
-          "title": "如何提出需求",
+          "title": "如何向 Flops 提问",
           "group": "基本使用",
           "order": 1,
           "overview": false,

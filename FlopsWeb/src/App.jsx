@@ -150,6 +150,18 @@ function AppRoutes() {
       <Route path="/docs/tutorial" element={<Navigate to="/docs/what-is-flops" replace />} />
       <Route path="/docs/:slug" element={<Docs />} />
       <Route path="/docs/:area/:slug" element={<Docs />} />
+      <Route path="/en/docs" element={<Docs key="en" lang="en" />} />
+      <Route path="/en/docs/build" element={<Docs key="en" lang="en" section="build" />} />
+      <Route path="/en/docs/build/*" element={<Docs key="en" lang="en" section="build" />} />
+      <Route path="/en/docs/quick-start" element={<Navigate to="/en/docs/what-is-flops" replace />} />
+      <Route path="/en/docs/concepts" element={<Navigate to="/en/docs/what-is-flops" replace />} />
+      <Route path="/en/docs/install" element={<Navigate to="/en/docs/install-and-onboard" replace />} />
+      <Route path="/en/docs/data-security" element={<Navigate to="/en/docs/privacy-security" replace />} />
+      <Route path="/en/docs/cases" element={<Navigate to="/en/docs/scenarios" replace />} />
+      <Route path="/en/docs/browser" element={<Navigate to="/en/docs/cobrowser" replace />} />
+      <Route path="/en/docs/tutorial" element={<Navigate to="/en/docs/what-is-flops" replace />} />
+      <Route path="/en/docs/:slug" element={<Docs key="en" lang="en" />} />
+      <Route path="/en/docs/:area/:slug" element={<Docs key="en" lang="en" />} />
       <Route
         path="/login"
         element={
