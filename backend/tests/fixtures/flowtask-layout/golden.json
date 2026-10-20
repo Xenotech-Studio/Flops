@@ -1,5 +1,5 @@
 {
-  "coreCommit": "dc80cbee4e5d21621296cc514d9d830e8ff9f7a9",
+  "coreCommit": "f7baa344ef7425d6a0dd9db334f959fd281753bb",
   "oracle": "local Chromium actual core; synthetic data; never a runtime dependency",
   "cases": [
     {

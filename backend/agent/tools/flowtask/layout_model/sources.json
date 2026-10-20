@@ -1,5 +1,5 @@
 {
-  "coreCommit": "dc80cbee4e5d21621296cc514d9d830e8ff9f7a9",
+  "coreCommit": "f7baa344ef7425d6a0dd9db334f959fd281753bb",
   "files": {
     "graph/nearbyPlacement.js": "91c01e006f4ba8a3862e3bc377c8a209f8ecab9ddcebb8342d7a3c78be846250",
     "graph/taskUtils.jsx": "26948b1aa9dc67741b8e003b12fced43f297f1678eca1930c01650f6920c2558",
@@ -10,9 +10,9 @@
     "graph/layoutFacts.js": "3612c6c0db147c556950af732c2fe1844d1cfed6049b4677973280447562bdd8",
     "components/FlowChart/EditableNode/EditableNode.jsx": "9a92c2e88cfa3e40f0a9fe72b750c1af0cab609a11910f32efc15ed194d1c68a",
     "components/FlowChart/EditableNode/EditableNode.css": "9003e92470e5bba61734b71d4238a8bc492b826a1c13ca16e958cd0d1ed8fbb3",
-    "components/FlowChart/FlowChart.jsx": "b5bca61c1b2139231dce609de153b92fb3681c77f176dce5b1d5ea92b8a9a361",
+    "components/FlowChart/FlowChart.jsx": "7f4f87c0d94cbf9d998a825e8d0a7040f31b22701c81dc9724495c03db695864",
     "theme.css": "f87481c7b37e525e5086ad3b609869cdbf9b0a87f6d9f4c2b5b78fb7fbdf6caa",
-    "graph/choreFlowMutations.js": "c8c9c08198de98aa625943af5a048e12b6ff9fa8b628a3196102cbed0b0f307e"
+    "graph/choreFlowMutations.js": "6add8d6730eca2d60d30adef014dea0d630a2c3154cc05ae1038dff7c7aea3e8"
   },
   "arialAdvances14": {
     "0": 7.7861328125,
