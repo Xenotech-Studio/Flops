@@ -1,0 +1,579 @@
+[
+  {
+    "slug": "what-is-flops",
+    "title": "What is Flops",
+    "summary": "By the end of this guide, you will understand how Flops connects your devices and have used its web assistant to list the files on your computer's desktop.",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/what-is-flops",
+    "markdown_url": "/docs-source/en/what-is-flops.md",
+    "source": "FlopsWeb/src/content/docs-en/what-is-flops.md",
+    "group": "Getting Started",
+    "overview": true,
+    "headings": [
+      {
+        "level": 2,
+        "text": "An AI assistant built around you",
+        "id": "docs-an-ai-assistant-built-around-you"
+      },
+      {
+        "level": 2,
+        "text": "Different devices, the same assistant",
+        "id": "docs-different-devices-the-same-assistant"
+      },
+      {
+        "level": 2,
+        "text": "Try a cross-device task in about three minutes",
+        "id": "docs-try-a-cross-device-task-in-about-three-minutes"
+      }
+    ]
+  },
+  {
+    "slug": "scenarios",
+    "title": "What You Can Do",
+    "summary": "By the end of this guide, you will be able to choose where to start based on the work at hand and know what each workflow produces. Try one scenario first; you do not need to learn every feature at on…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/scenarios",
+    "markdown_url": "/docs-source/en/scenarios.md",
+    "source": "FlopsWeb/src/content/docs-en/scenarios.md",
+    "group": "Getting Started",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Choose the most convenient way in",
+        "id": "docs-choose-the-most-convenient-way-in"
+      },
+      {
+        "level": 2,
+        "text": "I have lots of loose ends and need a next step",
+        "id": "docs-i-have-lots-of-loose-ends-and-need-a-next-step"
+      },
+      {
+        "level": 2,
+        "text": "I want to write without copying and pasting repeatedly",
+        "id": "docs-i-want-to-write-without-copying-and-pasting-repeatedly"
+      },
+      {
+        "level": 2,
+        "text": "I want to find material on my computer",
+        "id": "docs-i-want-to-find-material-on-my-computer"
+      },
+      {
+        "level": 2,
+        "text": "I want to view webpages and organize what they say",
+        "id": "docs-i-want-to-view-webpages-and-organize-what-they-say"
+      },
+      {
+        "level": 2,
+        "text": "I want to work with code or project files",
+        "id": "docs-i-want-to-work-with-code-or-project-files"
+      }
+    ]
+  },
+  {
+    "slug": "install-and-onboard",
+    "title": "Download, Sign Up, and Get Started",
+    "summary": "By the end of this guide, you will be able to choose a client, connect a computer, and confirm that it is online. You will also know where to check when connections or paths cause problems.",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/install-and-onboard",
+    "markdown_url": "/docs-source/en/install-and-onboard.md",
+    "source": "FlopsWeb/src/content/docs-en/install-and-onboard.md",
+    "group": "Getting Started",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Start on the download page",
+        "id": "docs-start-on-the-download-page"
+      },
+      {
+        "level": 2,
+        "text": "Sign up and use the same account on every client",
+        "id": "docs-sign-up-and-use-the-same-account-on-every-client"
+      },
+      {
+        "level": 2,
+        "text": "Start with either CLI or GUI",
+        "id": "docs-start-with-either-cli-or-gui"
+      },
+      {
+        "level": 2,
+        "text": "Check three settings after installation",
+        "id": "docs-check-three-settings-after-installation"
+      },
+      {
+        "level": 2,
+        "text": "Confirm that the device is online in the frontend",
+        "id": "docs-confirm-that-the-device-is-online-in-the-frontend"
+      },
+      {
+        "level": 2,
+        "text": "Troubleshoot by symptom",
+        "id": "docs-troubleshoot-by-symptom"
+      },
+      {
+        "level": 2,
+        "text": "Planned for later",
+        "id": "docs-planned-for-later"
+      }
+    ]
+  },
+  {
+    "slug": "privacy-security",
+    "title": "Privacy and Data Security",
+    "summary": "By the end of this guide, you will be able to judge which data passes through the cloud, who can decrypt it and when, and which permissions to check before connecting a computer.",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/privacy-security",
+    "markdown_url": "/docs-source/en/privacy-security.md",
+    "source": "FlopsWeb/src/content/docs-en/privacy-security.md",
+    "group": "Getting Started",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Distinguish three places where data is handled",
+        "id": "docs-distinguish-three-places-where-data-is-handled"
+      },
+      {
+        "level": 2,
+        "text": "What encryption protects",
+        "id": "docs-what-encryption-protects"
+      },
+      {
+        "level": 2,
+        "text": "Who can decrypt it",
+        "id": "docs-who-can-decrypt-it"
+      },
+      {
+        "level": 2,
+        "text": "How cloud convenience and personal data protection fit together",
+        "id": "docs-how-cloud-convenience-and-personal-data-protection-fit-together"
+      },
+      {
+        "level": 2,
+        "text": "Make three checks before connecting a device",
+        "id": "docs-make-three-checks-before-connecting-a-device"
+      }
+    ]
+  },
+  {
+    "slug": "whats-next",
+    "title": "What's Next",
+    "summary": "By the end of this guide, you will be able to choose the fundamentals worth learning first and turn a one-off trial into a repeatable way of working. The Essentials guides offer seven paths forward.",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/whats-next",
+    "markdown_url": "/docs-source/en/whats-next.md",
+    "source": "FlopsWeb/src/content/docs-en/whats-next.md",
+    "group": "Getting Started",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Seven paths at a glance",
+        "id": "docs-seven-paths-at-a-glance"
+      },
+      {
+        "level": 2,
+        "text": "New to Flops? Start with the first three guides",
+        "id": "docs-new-to-flops-start-with-the-first-three-guides"
+      },
+      {
+        "level": 2,
+        "text": "For everyday work, learn planning and documents next",
+        "id": "docs-for-everyday-work-learn-planning-and-documents-next"
+      },
+      {
+        "level": 2,
+        "text": "Read about the browser and code when you need them",
+        "id": "docs-read-about-the-browser-and-code-when-you-need-them"
+      },
+      {
+        "level": 2,
+        "text": "Check the result with one small task",
+        "id": "docs-check-the-result-with-one-small-task"
+      }
+    ]
+  },
+  {
+    "slug": "prompting",
+    "title": "How to Ask Flops",
+    "summary": "By the end of this guide, you will be able to turn a vague idea into a request that can be carried out and checked, and give precise corrections when results drift off course. You do not need to memor…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/prompting",
+    "markdown_url": "/docs-source/en/prompting.md",
+    "source": "FlopsWeb/src/content/docs-en/prompting.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Two ways to ask for the same thing",
+        "id": "docs-two-ways-to-ask-for-the-same-thing"
+      },
+      {
+        "level": 2,
+        "text": "Include four kinds of information",
+        "id": "docs-include-four-kinds-of-information"
+      },
+      {
+        "level": 2,
+        "text": "Break long tasks down by deliverable",
+        "id": "docs-break-long-tasks-down-by-deliverable"
+      },
+      {
+        "level": 2,
+        "text": "Specify local tools explicitly",
+        "id": "docs-specify-local-tools-explicitly"
+      },
+      {
+        "level": 2,
+        "text": "Point out the gap when a result misses the mark",
+        "id": "docs-point-out-the-gap-when-a-result-misses-the-mark"
+      }
+    ]
+  },
+  {
+    "slug": "models",
+    "title": "Model Providers",
+    "summary": "By the end of this guide, you will be able to check your official subscription status, configure your own model API, and test the connection. A model provider is the service that processes model reque…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/models",
+    "markdown_url": "/docs-source/en/models.md",
+    "source": "FlopsWeb/src/content/docs-en/models.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Check the official subscription first",
+        "id": "docs-check-the-official-subscription-first"
+      },
+      {
+        "level": 2,
+        "text": "Add your own API",
+        "id": "docs-add-your-own-api"
+      },
+      {
+        "level": 2,
+        "text": "Try it in practice after the test succeeds",
+        "id": "docs-try-it-in-practice-after-the-test-succeeds"
+      },
+      {
+        "level": 2,
+        "text": "Protect your credentials",
+        "id": "docs-protect-your-credentials"
+      }
+    ]
+  },
+  {
+    "slug": "sessions",
+    "title": "Sessions and Status",
+    "summary": "By the end of this guide, you will be able to find past work, tell whether the assistant is still running, and organize your session list. Here, a session means a conversation in the interface that ho…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/sessions",
+    "markdown_url": "/docs-source/en/sessions.md",
+    "source": "FlopsWeb/src/content/docs-en/sessions.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Distinguish a conversation from the current run",
+        "id": "docs-distinguish-a-conversation-from-the-current-run"
+      },
+      {
+        "level": 2,
+        "text": "Check progress in three places",
+        "id": "docs-check-progress-in-three-places"
+      },
+      {
+        "level": 2,
+        "text": "Organize and reopen conversations",
+        "id": "docs-organize-and-reopen-conversations"
+      },
+      {
+        "level": 2,
+        "text": "What happens when you switch devices",
+        "id": "docs-what-happens-when-you-switch-devices"
+      }
+    ]
+  },
+  {
+    "slug": "planning",
+    "title": "Planning",
+    "summary": "By the end of this guide, you will be able to break goals into tasks with FlowTask, check prerequisites on the canvas, and keep adjusting the plan through conversation. Planning is the planning capabi…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/planning",
+    "markdown_url": "/docs-source/en/planning.md",
+    "source": "FlopsWeb/src/content/docs-en/planning.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Understand four concepts first",
+        "id": "docs-understand-four-concepts-first"
+      },
+      {
+        "level": 2,
+        "text": "Generate a plan from a request",
+        "id": "docs-generate-a-plan-from-a-request"
+      },
+      {
+        "level": 2,
+        "text": "Add tasks manually and rearrange them",
+        "id": "docs-add-tasks-manually-and-rearrange-them"
+      },
+      {
+        "level": 2,
+        "text": "Keep the plan aligned with what actually happens",
+        "id": "docs-keep-the-plan-aligned-with-what-actually-happens"
+      }
+    ]
+  },
+  {
+    "slug": "docs-cowriter",
+    "title": "Docs and CoWriter",
+    "summary": "By the end of this guide, you will be able to turn ideas from a conversation into a document and keep revising the same text with the assistant. FlowDoc is Flops's structured document system. CoWriter…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/docs-cowriter",
+    "markdown_url": "/docs-source/en/docs-cowriter.md",
+    "source": "FlopsWeb/src/content/docs-en/docs-cowriter.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "What FlowDoc stores",
+        "id": "docs-what-flowdoc-stores"
+      },
+      {
+        "level": 2,
+        "text": "Collaborate in CoWriter",
+        "id": "docs-collaborate-in-cowriter"
+      },
+      {
+        "level": 2,
+        "text": "Start from a blank draft",
+        "id": "docs-start-from-a-blank-draft"
+      },
+      {
+        "level": 2,
+        "text": "How it relates to Markdown",
+        "id": "docs-how-it-relates-to-markdown"
+      },
+      {
+        "level": 2,
+        "text": "When to use a document",
+        "id": "docs-when-to-use-a-document"
+      }
+    ]
+  },
+  {
+    "slug": "cobrowser",
+    "title": "CoBrowser",
+    "summary": "By the end of this guide, you will be able to decide when to use CoBrowser and understand the scope of sign-in sessions and website permissions. CoBrowser is the built-in browser in FlopsDesktop. The …",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/cobrowser",
+    "markdown_url": "/docs-source/en/cobrowser.md",
+    "source": "FlopsWeb/src/content/docs-en/cobrowser.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Why use the built-in browser",
+        "id": "docs-why-use-the-built-in-browser"
+      },
+      {
+        "level": 2,
+        "text": "Distinguish two ways to access the web",
+        "id": "docs-distinguish-two-ways-to-access-the-web"
+      },
+      {
+        "level": 2,
+        "text": "How to use it",
+        "id": "docs-how-to-use-it"
+      },
+      {
+        "level": 2,
+        "text": "Boundaries between webpages and local resources",
+        "id": "docs-boundaries-between-webpages-and-local-resources"
+      }
+    ]
+  },
+  {
+    "slug": "cococoder",
+    "title": "CoCoder",
+    "summary": "By the end of this guide, you will be able to view a local workspace in CoCoder and have the assistant work with actual code. A workspace is the project directory you choose. The assistant reads and o…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/cococoder",
+    "markdown_url": "/docs-source/en/cococoder.md",
+    "source": "FlopsWeb/src/content/docs-en/cococoder.md",
+    "group": "Essentials",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "Start with the device and directory",
+        "id": "docs-start-with-the-device-and-directory"
+      },
+      {
+        "level": 2,
+        "text": "Ask questions about the actual code",
+        "id": "docs-ask-questions-about-the-actual-code"
+      },
+      {
+        "level": 2,
+        "text": "How this differs from uploading files",
+        "id": "docs-how-this-differs-from-uploading-files"
+      },
+      {
+        "level": 2,
+        "text": "The switch for access outside the workspace",
+        "id": "docs-the-switch-for-access-outside-the-workspace"
+      },
+      {
+        "level": 2,
+        "text": "Keep your development environment",
+        "id": "docs-keep-your-development-environment"
+      }
+    ]
+  },
+  {
+    "slug": "usecase-cross-device-office",
+    "title": "Cross-Device Office Work",
+    "summary": "You are preparing for a meeting on another computer, while the project description, previous meeting notes, and to-dos are on your office computer. Usually, you find the files, send them to yourself, …",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/usecase-cross-device-office",
+    "markdown_url": "/docs-source/en/usecase-cross-device-office.md",
+    "source": "FlopsWeb/src/content/docs-en/usecase-cross-device-office.md",
+    "group": "Use Cases",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "How this usually works",
+        "id": "docs-how-this-usually-works"
+      },
+      {
+        "level": 2,
+        "text": "What changes with Flops",
+        "id": "docs-what-changes-with-flops"
+      },
+      {
+        "level": 2,
+        "text": "Step by step",
+        "id": "docs-step-by-step"
+      },
+      {
+        "level": 2,
+        "text": "Where to go from here",
+        "id": "docs-where-to-go-from-here"
+      }
+    ]
+  },
+  {
+    "slug": "usecase-developer",
+    "title": "Developer Workflows",
+    "summary": "Your code and dependencies are on the development machine, but you are at another computer. To check whether the project builds, you usually return to the development machine or pull the code, install…",
+    "section": "use",
+    "section_title": "User Guide",
+    "section_url": "/en/docs",
+    "section_order": 1,
+    "kind": "use",
+    "status": "本次构建读取的仓库内容",
+    "canonical_url": "/en/docs/usecase-developer",
+    "markdown_url": "/docs-source/en/usecase-developer.md",
+    "source": "FlopsWeb/src/content/docs-en/usecase-developer.md",
+    "group": "Use Cases",
+    "overview": false,
+    "headings": [
+      {
+        "level": 2,
+        "text": "How this usually works",
+        "id": "docs-how-this-usually-works"
+      },
+      {
+        "level": 2,
+        "text": "What changes with Flops",
+        "id": "docs-what-changes-with-flops"
+      },
+      {
+        "level": 2,
+        "text": "Step by step",
+        "id": "docs-step-by-step"
+      },
+      {
+        "level": 2,
+        "text": "Where to go from here",
+        "id": "docs-where-to-go-from-here"
+      }
+    ]
+  }
+]
