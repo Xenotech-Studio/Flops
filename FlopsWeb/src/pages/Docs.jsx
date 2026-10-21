@@ -11,6 +11,8 @@ import { DOC_GROUPS as EN_GROUPS, DOC_PAGES as EN_PAGES } from '../content/docs-
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import './Docs.css';
 
+const defaultDescription = 'Flops 是能够实际使用计算机和工具的 AI Agent，也是你与整个 AI Agent 工作生态之间的统一入口。官方实例登录就能用，也支持自托管。';
+
 function DocsSidebar({ activeSlug, groups, lang }) {
   const [open, setOpen] = useState(false);
 

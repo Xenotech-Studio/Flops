@@ -12,35 +12,51 @@ export default function Intro() {
       <div className="intro-content">
         <main>
           <section className="intro-hero" aria-labelledby="intro-title">
-            <h1 id="intro-title">让最复杂的工作，也能在出租车、跑步机、沙滩长椅上完成。</h1>
-            <p className="intro-subtitle">Flops 是以你为中心的 AI 管家：你说要什么，剩下它安排、执行、回报。</p>
-            <p className="intro-description">不是 coding agent，也不是待办清单。</p>
+            <h1 id="intro-title">你与所有 AI Agent 的工作，一个入口。</h1>
+            <p className="intro-subtitle">Flops 是你的 AI Agent，也是你使用整个 AI 工作生态的统一入口。</p>
+            <p className="intro-description">它能直接使用你的电脑、浏览器和开发环境，也能调用 Codex、Claude Code 等专业 Agent，利用你已有的工具和计算资源完成工作。</p>
+            <p className="intro-description">从任务规划、实际执行到成果整理，你可以把工作交给 Flops，也可以通过文档、代码和任务界面直接参与其中。</p>
+            <p className="intro-description">不必围绕各种 AI 工具切换工作。让它们围绕你工作。</p>
             <p className="intro-description"><strong>官方实例：</strong>最省事，登录就能用。<strong>自托管：</strong>整件事都跑在你自己的机器上。</p>
             <p className="intro-description"><strong>而你的设备是它的手，不是客人</strong>——每一台电脑、服务器都可以接进来干活。</p>
             <nav className="intro-actions" aria-label="开始使用 Flops">
-              <Link className="intro-button intro-button--primary" to={user ? '/' : '/login'}>{user ? '进入应用' : '登录 / 进入'}</Link>
+              <Link className="intro-button intro-button--primary" to={user ? '/' : '/login'}>开始使用</Link>
+              <a className="intro-button" href="#intro-tools">了解 Flops</a>
+              <Link className="intro-button" to="/docs">查看文档</Link>
             </nav>
           </section>
 
-          <ol className="intro-steps" aria-label="Flops 的三个动作">
-            <li>
-              <span className="intro-step-number" aria-hidden="true">01</span>
-              <p>把复杂的事压成你一眼看完的一小段<span className="intro-step-term">（压缩呈报）</span></p>
-            </li>
-            <li>
-              <span className="intro-step-number" aria-hidden="true">02</span>
-              <p>把你的宏观意图拆成具体动作，交给能碰到设备的一方<span className="intro-step-term">（展开派发）</span></p>
-            </li>
-            <li>
-              <span className="intro-step-number" aria-hidden="true">03</span>
-              <p>记住你是谁、有什么在跑、卡在哪、什么时候该回来找你<span className="intro-step-term">（中间持有）</span></p>
-            </li>
-          </ol>
-
-          <section className="intro-framework" aria-labelledby="intro-promise">
-            <h2 id="intro-promise">它不把信息丢给你，它把决定交给你。</h2>
-            <p>Flops 是 flops-agent 框架之上的一个具体实现（我们自己那一个）；同一个框架还能用来做企业级 agent 自动化、别的个人助理工具——那是它的用法，不是它的边界。</p>
+          <section className="intro-framework" aria-labelledby="intro-tools">
+            <h2 id="intro-tools">不只是对话，真正使用你的工具。</h2>
+            <p className="intro-description">Flops 能够连接你的计算机，访问文件、运行命令、操作浏览器，并使用你已经安装的开发工具。</p>
+            <p className="intro-description">它可以自己完成任务，也可以把专业工作交给 Codex、Claude Code 等其他 Agent。</p>
+            <p className="intro-description">你不需要坐在执行任务的电脑前。通过 Flops，你可以从不同设备访问同一个 Agent，并使用已经连接的计算资源。</p>
+            <p className="intro-description">你的设备和工具，都是 Flops 可以为你使用的能力。</p>
           </section>
+
+          <section className="intro-framework" aria-labelledby="intro-collaboration">
+            <h2 id="intro-collaboration">不只交代任务，也能一起动手。</h2>
+            <p className="intro-description">并不是所有工作都适合在聊天框里完成。</p>
+            <p className="intro-description">Flops 提供了一系列为人与 AI Agent 共同使用而设计的应用：</p>
+            <p className="intro-description"><strong>Planning & FlowTask</strong>：将目标组织成可查看、可调整的任务与计划。</p>
+            <p className="intro-description"><strong>CoWriter & FlowDoc</strong>：你和 Agent 可以围绕同一份文档阅读、编写和修改内容。</p>
+            <p className="intro-description"><strong>CoCoder</strong>：直接查看项目文件、代码与修改结果，和 Agent 一起处理实际开发工作。</p>
+            <p className="intro-description"><strong>FlowBase</strong>：让工作数据不再只是对话里的文字，而可以被结构化地组织和使用。</p>
+            <p className="intro-description">你可以让 Flops 自己动手，也可以随时回到这些界面亲自参与。</p>
+            <p className="intro-description">委托或协作，由你决定。</p>
+          </section>
+
+          <section className="intro-framework" aria-labelledby="intro-choice">
+            <h2 id="intro-choice">你的 AI，你的选择。</h2>
+            <p className="intro-description">Flops 不要求你放弃熟悉的工具，也不试图替代所有专业 Agent。</p>
+            <p className="intro-description">你可以选择不同的模型，连接自己的电脑与计算资源，并根据需求扩展 Agent 的能力。</p>
+            <p className="intro-description">Flops 由独立的开源 Agent Framework 驱动。我们希望让它逐渐成为一个更加开放、可扩展的 AI 工作环境，让更多人能够参与探索人与 Agent 的新工作方式。</p>
+            <nav className="intro-actions" aria-label="进一步了解 Flops">
+              <Link className="intro-button intro-button--primary" to={user ? '/' : '/login'}>开始使用 Flops</Link>
+              <Link className="intro-button" to="/docs/architecture">了解架构与扩展</Link>
+            </nav>
+          </section>
+
         </main>
 
         <footer className="intro-footer">
