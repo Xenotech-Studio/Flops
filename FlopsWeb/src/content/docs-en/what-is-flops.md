@@ -1,68 +1,94 @@
 # What is Flops
 
-A unified entry point to all your agents' work.
+*A unified entry point to all your agents' work.*
 
-Flops is an AI agent that uses computers and tools to get work done. Chat from your phone, the web, or the desktop app to work with files, terminals, and browsers on a connected computer, or call specialist agents such as Codex and Claude Code that you have configured there. You can also take part directly through built-in task, document, and code interfaces.
+Flops is an AI agent (an intelligent assistant) that uses computers and tools to get real work done.
 
-## Why use it
+You can chat with Flops from your phone, the web, or the desktop app. Ask it to work with files, terminals, and browsers on connected computers, or call specialist agents such as Codex and Claude Code to complete tasks.
 
-You are away from your computer with only your phone, but need to check a project on your computer at home. Send a request like this:
+You can also take part directly through Flops's built-in task, document, and code interfaces.
 
-> Check the project in the default workspace on my home computer and identify any problems that need fixing. Use Codex configured on that computer if needed, run the project tests, and report your findings and test results. Ask me before changing code, and do not commit anything yet.
+## Why use Flops?
 
-Flops can work with the actual project and its existing development environment. You do not have to control every step remotely or copy the project into another environment. It also handles work beyond development: organizing material, finding information in a browser, and turning it into documents and tasks you can keep editing.
+Imagine you are out with only your phone, but a project needs your attention on your computer at home.
 
-You set the goal and make the decisions. Flops gets the work done with the tools and computing resources you already have.
+You can simply tell Flops:
 
-<!-- 待补截图：Figure 1 — a phone request, work on a computer. Show the Flops conversation on a phone on the left and execution records or CoCoder on the computer on the right, preferably from the same real task. Include the project-check request, actual tool activity, and test results; do not fabricate a conversation. -->
+> Check `~/Projects/my-app` on “My home computer” for problems in the recent code. If changes are needed, you can use Codex on that computer. Run the tests when you are done and tell me the results. Do not commit anything yet.
 
-## How to approach working with Flops
+Flops can access the actual project through your connected computer, use its existing development environment and coding agents to do the work, and send the results back to your phone.
+
+You do not need to control every step remotely or copy the whole project into another environment.
+
+This goes beyond development. You can also ask Flops to organize material using files on your computer, find information in a browser, or organize work into documents and tasks you can keep editing.
+
+**You set the goals and make the decisions. Flops helps you get things done with the tools and computing resources you already have.**
+
+![Illustration based on the product UI: a phone requests a check of ~/Projects/my-app, the computer runs tests, and results return to the phone.](/docs-img/usage-cross-device-en.svg)
+*Illustration: send a request from your phone; your computer executes it and sends the results back.*
+
+## How to understand and use Flops?
 
 ### One agent, multiple work environments
 
-**Where you chat and where the work runs are separate things.**
+The key thing about Flops is this: **where you chat with it and where it does the work are two separate things.**
 
-- **Your interface**: a phone, the web, the desktop app, or the CLI, where you tell Flops what you need.
-- **Flops Agent**: runs on the server, interprets your request, calls models, organizes tasks, and coordinates tools.
-- **The execution environment**: a connected computer with its files, terminal, browser, and configured specialist agents.
+You can think of the system as three parts:
 
-For example, you can send a message from your phone while Python runs on your connected workstation. The same Flops agent can use capabilities from different devices.
+- **Your interface**: your phone, the web, the desktop app, or the CLI. Use these to tell Flops what you need and review the results.
+- **Flops Agent**: runs on the server. It interprets your requests, calls models, organizes tasks, and coordinates tools.
+- **The execution environment**: your connected computers and their files, terminals, browsers, and specialist agents. Local operations run on the corresponding device.
 
-<!-- 待补截图：Figure 2 — a user-facing overview. You (phone / Web / desktop) → Flops Agent (understand goals · call tools · coordinate work), branching to Connected computers (files · terminal · browser; Codex · Claude Code) and Flops built-in apps (Planning · CoWriter · CoCoder · FlowBase). Show that you can also work directly in the apps. Explain where you chat, who coordinates, where work runs, and where you participate; omit architecture details. -->
+For example, you might send a message from your phone while your connected workstation runs the Python program.
 
-### Give Flops the tools and tell it the goal
+The same Flops agent can use capabilities from different devices without being tied to a single computer.
 
-You usually do not need to specify every tool call. When it matters, clarify three things:
+![System structure: you chat and receive results on phone, Web or desktop; Flops Agent organizes work on connected computers and built-in apps, where you can also collaborate directly.](/docs-img/system-structure-en-light.svg)
+*Conceptual overview; model services, specific permissions, and the execution boundaries of individual tools are omitted.*
 
-- **Where to work**: which computer, project, or directory.
-- **What to use**: any particular tool, model, or specialist agent.
+### Give Flops the tools, and tell it the goal
+
+You usually do not need to arrange every tool call yourself.
+
+Describe what you want to accomplish. When needed, specify:
+
+- **Where to work**: which computer, project, or working directory to use.
+- **What to use**: whether you need a particular tool, model, or specialist agent.
 - **How far to go**: which changes are allowed and which actions need your approval first.
 
-For a simple task, state the goal. For more involved work, use Planning to break it down and adjust the plan together.
+For simple tasks, just state the goal. For complex tasks, you can also use **Planning** to break down, adjust, and manage the plan with Flops.
 
-The target device must be online with the necessary tools and permissions configured. Requests such as “do not commit yet” are instructions to the agent, not a separate permission setting. A task marked complete in a plan is not proof that execution succeeded; check the tool results and the resulting work.
+The target device must be online with the necessary tools and permissions configured. Flops does not treat a completed plan as proof that execution succeeded. You can still check the tool results and the actual work produced.
 
-### You do not have to do everything in chat
+### Not everything has to happen in the chat box
 
-- **Planning / FlowTask**: plan tasks together, adjust them, and track progress.
-- **CoWriter / FlowDoc**: write and edit documents alongside the agent.
-- **CoCoder**: inspect and edit project files.
-- **CoBrowser**: let the agent use the desktop app's built-in browser, and take part yourself.
-- **FlowBase**: organize and manage structured data.
+Alongside delegating tasks through chat, Flops provides interfaces where you can take part directly:
 
-None of these is a required step. You can work entirely through chat or open an interface and take part directly. A unified entry point still leaves room for hands-on work.
+- **Planning / FlowTask**: plan goals, organize tasks, and check progress.
+- **CoWriter / FlowDoc**: write and edit documents with the agent.
+- **CoCoder**: view and edit project files, and use development tools.
+- **CoBrowser**: let the agent operate the browser, or take part yourself.
+- **FlowBase**: organize and use structured data.
 
-## Get started
+These are not steps you have to go through every time.
 
-Have a computer and another device ready for a roughly three-minute cross-device exercise, excluding initial installation and configuration:
+You can complete a task entirely through chat, or open the relevant interface when you need to review, edit, or continue the work directly.
 
-1. **Create an account.** Register or sign in on the [website](https://flops.xenotech.studio/) and make sure an available model service is configured.
-2. **Connect your computer.** Install FlopsDesktop or the CLI executor from the [download page](/download), sign in to the same account, and set the default workspace.
-3. **Check that it is online.** Under 设置 → 可用设备 (Settings → Available devices), confirm that the computer shows `online`. Note its name and keep both the computer and executor running.
-4. **Send a request from another device.** Sign in to the same account in your phone's browser and send the request below, replacing “My computer” with the actual device name. If the returned list matches the computer's directory, the exercise worked.
+**Flops is your unified entry point, and you can still do things yourself.**
 
-> On “My computer,” list the names of the files and folders at the top level of the default workspace. Do not modify any files.
+## How to get started?
 
-Next, try finding information, running a program, using the browser, or calling a specialist agent you have configured.
+Connect just one computer to try the core Flops workflow.
 
-[Download, sign up, and get started →](/en/docs/install-and-onboard)
+1. **Create an account**: open the Flops web app, register or sign in, and make sure a model service is available.
+2. **Connect your computer**: install FlopsDesktop or the CLI executor on your computer, sign in to the same account, and set the default workspace.
+3. **Confirm the device is online**: in Flops, go to 设置 → 可用设备 (Settings → Available devices) and confirm that your computer shows `online`.
+4. **Send a request from another device**: for example, open your phone's browser and tell Flops:
+
+   > On “My computer,” list the names of the files and folders at the top level of the default workspace. Do not modify any files.
+
+If the list matches what is on your computer, Flops can now use your computer across devices.
+
+Next, try asking it to find information, run programs, operate a browser, or call specialist agents you have already configured.
+
+**[Download, sign up, and get started →](/en/docs/install-and-onboard)**

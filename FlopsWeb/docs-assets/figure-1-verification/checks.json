@@ -1,0 +1,42 @@
+[
+  {
+    "lang": "zh",
+    "src": "/docs-img/usage-cross-device.svg",
+    "width": 240,
+    "height": 150,
+    "displayWidth": 848,
+    "theme": "light",
+    "complete": true,
+    "overflow": false
+  },
+  {
+    "lang": "zh",
+    "src": "/docs-img/usage-cross-device.svg",
+    "width": 240,
+    "height": 150,
+    "displayWidth": 848,
+    "theme": "dark",
+    "complete": true,
+    "overflow": false
+  },
+  {
+    "lang": "en",
+    "src": "/docs-img/usage-cross-device-en.svg",
+    "width": 240,
+    "height": 150,
+    "displayWidth": 848,
+    "theme": "light",
+    "complete": true,
+    "overflow": false
+  },
+  {
+    "lang": "en",
+    "src": "/docs-img/usage-cross-device-en.svg",
+    "width": 240,
+    "height": 150,
+    "displayWidth": 848,
+    "theme": "dark",
+    "complete": true,
+    "overflow": false
+  }
+]
