@@ -1,0 +1,148 @@
+{
+  "groups": [
+    {
+      "title": "Getting Started",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "what-is-flops",
+          "section": "use",
+          "title": "What is Flops",
+          "group": "Getting Started",
+          "order": 1,
+          "overview": true,
+          "href": "/en/docs/what-is-flops"
+        },
+        {
+          "slug": "scenarios",
+          "section": "use",
+          "title": "What You Can Do",
+          "group": "Getting Started",
+          "order": 2,
+          "overview": false,
+          "href": "/en/docs/scenarios"
+        },
+        {
+          "slug": "install-and-onboard",
+          "section": "use",
+          "title": "Download, Sign Up, and Get Started",
+          "group": "Getting Started",
+          "order": 3,
+          "overview": false,
+          "href": "/en/docs/install-and-onboard"
+        },
+        {
+          "slug": "privacy-security",
+          "section": "use",
+          "title": "Privacy and Data Security",
+          "group": "Getting Started",
+          "order": 4,
+          "overview": false,
+          "href": "/en/docs/privacy-security"
+        },
+        {
+          "slug": "whats-next",
+          "section": "use",
+          "title": "What's Next",
+          "group": "Getting Started",
+          "order": 5,
+          "overview": false,
+          "href": "/en/docs/whats-next"
+        }
+      ]
+    },
+    {
+      "title": "Essentials",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "prompting",
+          "section": "use",
+          "title": "How to Ask Flops",
+          "group": "Essentials",
+          "order": 1,
+          "overview": false,
+          "href": "/en/docs/prompting"
+        },
+        {
+          "slug": "models",
+          "section": "use",
+          "title": "Model Providers",
+          "group": "Essentials",
+          "order": 2,
+          "overview": false,
+          "href": "/en/docs/models"
+        },
+        {
+          "slug": "sessions",
+          "section": "use",
+          "title": "Sessions and Status",
+          "group": "Essentials",
+          "order": 3,
+          "overview": false,
+          "href": "/en/docs/sessions"
+        },
+        {
+          "slug": "planning",
+          "section": "use",
+          "title": "Planning",
+          "group": "Essentials",
+          "order": 4,
+          "overview": false,
+          "href": "/en/docs/planning"
+        },
+        {
+          "slug": "docs-cowriter",
+          "section": "use",
+          "title": "Docs and CoWriter",
+          "group": "Essentials",
+          "order": 5,
+          "overview": false,
+          "href": "/en/docs/docs-cowriter"
+        },
+        {
+          "slug": "cobrowser",
+          "section": "use",
+          "title": "CoBrowser",
+          "group": "Essentials",
+          "order": 6,
+          "overview": false,
+          "href": "/en/docs/cobrowser"
+        },
+        {
+          "slug": "cococoder",
+          "section": "use",
+          "title": "CoCoder",
+          "group": "Essentials",
+          "order": 7,
+          "overview": false,
+          "href": "/en/docs/cococoder"
+        }
+      ]
+    },
+    {
+      "title": "Use Cases",
+      "section": "use",
+      "pages": [
+        {
+          "slug": "usecase-cross-device-office",
+          "section": "use",
+          "title": "Cross-Device Office Work",
+          "group": "Use Cases",
+          "order": 1,
+          "overview": false,
+          "href": "/en/docs/usecase-cross-device-office"
+        },
+        {
+          "slug": "usecase-developer",
+          "section": "use",
+          "title": "Developer Workflows",
+          "group": "Use Cases",
+          "order": 2,
+          "overview": false,
+          "href": "/en/docs/usecase-developer"
+        }
+      ]
+    }
+  ]
+}

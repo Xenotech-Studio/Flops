@@ -96,24 +96,6 @@ function validatePages(docs, sections) {
   }
 }
 
-// 同组中先列父页，再递归列出子页；同级继续沿用 order / slug 顺序。
-function parentFirst(pages) {
-  const bySlug = new Map(pages.map((page) => [page.slug, page]));
-  const children = new Map();
-  for (const page of pages) {
-    const parts = page.slug.split('/');
-    let parent;
-    while (parts.length > 1) {
-      parts.pop();
-      if (bySlug.has(parts.join('/'))) { parent = parts.join('/'); break; }
-    }
-    if (!children.has(parent)) children.set(parent, []);
-    children.get(parent).push(page);
-  }
-  const visit = (parent) => (children.get(parent) || []).flatMap((page) => [page, ...visit(page.slug)]);
-  return visit(undefined);
-}
-
 async function cleanGenerated(dir, currentFiles, prefix = '') {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const name = `${prefix}${entry.name}`;
@@ -153,35 +135,55 @@ async function syncDocs() {
     sections.set(section.id, section);
     sectionHrefs.add(section.href);
   }
-  const docs = await Promise.all([
+  const sourceDocs = await Promise.all([
     ...filenames.map(async (filename) => parseDocument(filename, await readFile(join(sourceDir, filename), 'utf8'))),
     ...sources.map(readListedDocument),
   ]);
+  // _meta.json 是站点导航的权威清单；未列出的旧正文保留在磁盘。
+  // 原有文档继续同步其来源，新正文直接维护在 content/docs 中。
+  const metadata = JSON.parse(await readFile(join(outputDir, '_meta.json'), 'utf8'));
+  const sourceBySlug = new Map(sourceDocs.map((doc) => [doc.slug, doc]));
+  const docs = await Promise.all(metadata.groups.flatMap((group) => group.pages.map(async (page) => {
+    const sourceDoc = sourceBySlug.get(page.slug);
+    return {
+      ...sourceDoc,
+      ...page,
+      group: group.title,
+      section: group.section,
+      source: sourceDoc?.source || `FlopsWeb/src/content/docs/${page.slug}.md`,
+      markdown: sourceDoc?.markdown ?? await readFile(join(outputDir, `${page.slug}.md`), 'utf8'),
+    };
+  })));
   validatePages(docs, sections);
-  docs.sort((a, b) => a.order - b.order || a.slug.localeCompare(b.slug, 'en'));
-  const groups = new Map();
-  for (const { markdown: _markdown, source: _source, ...page } of docs) {
-    // 分组按最小 order 首次出现的顺序排列，组名来自文档或清单元数据。
-    const key = JSON.stringify([page.section, page.group]);
-    if (!groups.has(key)) groups.set(key, { title: page.group, section: page.section, pages: [] });
-    groups.get(key).pages.push(page);
-  }
-  for (const group of groups.values()) group.pages = parentFirst(group.pages);
+  const groups = metadata.groups;
+  const englishDir = fileURLToPath(new URL('../src/content/docs-en/', import.meta.url));
+  const englishMetadata = JSON.parse(await readFile(join(englishDir, '_meta.json'), 'utf8'));
+  const englishSections = new Map([['use', { id: 'use', title: 'User Guide', href: '/en/docs', order: 1, kind: 'use' }]]);
+  const englishDocs = await Promise.all(englishMetadata.groups.flatMap((group) => group.pages.map(async (page) => ({
+    ...page, section: group.section, group: group.title,
+    source: `FlopsWeb/src/content/docs-en/${page.slug}.md`,
+    markdown: await readFile(join(englishDir, `${page.slug}.md`), 'utf8'),
+  }))));
+  validatePages(englishDocs, englishSections);
+  const englishPublicDocs = englishDocs.map((doc) => publicDocument(doc, englishSections.get(doc.section), 'en'));
 
   // 公开出口与页面正文使用同一集合；解析失败时也不触碰上次成功的生成物。
   const publicDocs = docs.map((doc) => publicDocument(doc, sections.get(doc.section)));
-  const currentFiles = new Set(docs.map((doc) => `${doc.slug}.md`));
+  const currentFiles = new Set([...docs.map((doc) => `${doc.slug}.md`), ...englishDocs.map((doc) => `en/${doc.slug}.md`)]);
   for (const dir of [outputDir, publicSourceDir]) {
     await mkdir(dir, { recursive: true });
-    await cleanGenerated(dir, currentFiles);
+    if (dir === publicSourceDir) await cleanGenerated(dir, currentFiles);
   }
   for (const doc of docs) await writeDocument(outputDir, doc.slug, doc.markdown);
-  await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups: [...groups.values()] }, null, 2)}\n`);
+  await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups }, null, 2)}\n`);
   for (const doc of publicDocs) await writeDocument(publicSourceDir, doc.entry.slug, doc.markdown);
   await writeFile(join(publicDir, 'docs-index.json'), `${JSON.stringify(publicDocs.map((doc) => doc.entry), null, 2)}\n`);
+  for (const doc of englishPublicDocs) await writeDocument(publicSourceDir, `en/${doc.entry.slug}`, doc.markdown);
+  await writeFile(join(publicDir, 'docs-index-en.json'), `${JSON.stringify(englishPublicDocs.map((doc) => doc.entry), null, 2)}\n`);
+  console.log(`English: ${englishPublicDocs.length} pages → docs-source/en and docs-index-en.json`);
   const counts = [...sections.values()].sort((a, b) => a.order - b.order)
     .map((section) => `${section.title} ${docs.filter((doc) => doc.section === section.id).length} 篇`);
-  console.log(`已同步 ${counts.join(' / ')}（${groups.size} 个分组），已生成 ${publicDocs.length} 篇公开 Markdown 与 docs-index.json。`);
+  console.log(`已同步 ${counts.join(' / ')}（${groups.length} 个分组），已生成 ${publicDocs.length} 篇公开 Markdown 与 docs-index.json。`);
 }
 
 syncDocs().catch((error) => {

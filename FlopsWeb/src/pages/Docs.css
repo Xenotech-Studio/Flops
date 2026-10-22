@@ -241,44 +241,6 @@
   margin-bottom: 24px;
 }
 
-.docs-routes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 32px;
-}
-
-.docs-page .docs-route-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  color: var(--color-text-strong);
-  font-size: var(--text-base);
-  text-decoration: none;
-}
-
-.docs-route-card:hover {
-  border-color: var(--color-border-strong);
-  background: var(--color-bg-subtle);
-}
-
-.docs-route-card strong {
-  display: block;
-  font-weight: var(--font-weight-semibold);
-}
-
-.docs-route-card > span > span {
-  display: block;
-  margin-top: 6px;
-  color: var(--color-text-muted);
-  font-size: var(--text-sm);
-  line-height: 1.6;
-}
-
 .docs-markdown {
   font-size: 16px;
   line-height: 1.85;
@@ -602,10 +564,6 @@
 
   .docs-area-inner nav {
     gap: 20px;
-  }
-
-  .docs-routes {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .docs-navigation {

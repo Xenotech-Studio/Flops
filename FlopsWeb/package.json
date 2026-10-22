@@ -10,7 +10,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "postbuild": "node scripts/build-task-placement.mjs"
+    "postbuild": "node scripts/build-task-placement.mjs && node scripts/prerender-docs.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",

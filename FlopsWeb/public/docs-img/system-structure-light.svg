@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="570" viewBox="0 0 840 570" role="img" aria-labelledby="title" xml:lang="zh-CN">
+  <title id="title">用户视角的系统结构</title>
+  <rect x="1" y="1" width="838" height="568" rx="20" fill="#f8fafc" stroke="#64788c"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">
+    <text x="420" y="65" fill="#202b38" font-size="30" font-weight="600">你 · 手机 / Web / 桌面端</text>
+    <text x="420" y="105" fill="#4c5c6d" font-size="23" font-weight="400">发起任务、查看结果、直接协作</text>
+    <g fill="none" stroke="#385f82" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M420 133v46m-7-39 7-7 7 7m-14 32 7 7 7-7"/>
+    </g>
+    <rect x="60" y="204" width="720" height="112" rx="14" fill="#eaf1f7" stroke="#385f82" stroke-width="1.5"/>
+    <text x="420" y="249" fill="#202b38" font-size="30" font-weight="600">Flops Agent</text>
+    <text x="420" y="286" fill="#4c5c6d" font-size="23" font-weight="400">理解目标 · 调用工具 · 组织执行</text>
+    <g fill="none" stroke="#385f82" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M420 317v31M220 377v-29h400v29m-407-7 7 7 7-7m386 0 7 7 7-7"/>
+      <rect x="198" y="402" width="44" height="29" rx="3"/>
+      <path d="M220 431v9m-13 0h26"/>
+      <rect x="601" y="401" width="15" height="15" rx="3"/>
+      <rect x="624" y="401" width="15" height="15" rx="3"/>
+      <rect x="601" y="424" width="15" height="15" rx="3"/>
+      <rect x="624" y="424" width="15" height="15" rx="3"/>
+    </g>
+    <text x="220" y="477" fill="#202b38" font-size="26" font-weight="600">连接的电脑</text>
+    <text x="620" y="477" fill="#202b38" font-size="26" font-weight="600">Flops 内置应用</text>
+    <text x="220" y="511" fill="#4c5c6d" font-size="22" font-weight="400">文件 · 终端 · 浏览器</text>
+    <text x="620" y="511" fill="#4c5c6d" font-size="22" font-weight="400">Planning · CoWriter</text>
+    <text x="220" y="541" fill="#4c5c6d" font-size="22" font-weight="400">Codex · Claude Code</text>
+    <text x="620" y="541" fill="#4c5c6d" font-size="22" font-weight="400">CoCoder · FlowBase</text>
+  </g>
+</svg>

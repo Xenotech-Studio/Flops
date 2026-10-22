@@ -37,7 +37,7 @@ export function describeMarkdown(source) {
   return { markdown, summary, headings };
 }
 
-export function publicDocument(doc, section) {
+export function publicDocument(doc, section, lang = 'zh') {
   const { markdown, summary, headings } = describeMarkdown(doc.markdown);
   const status = '本次构建读取的仓库内容';
   const header = {
@@ -52,7 +52,7 @@ export function publicDocument(doc, section) {
       slug: doc.slug, title: doc.title, summary, section: doc.section,
       section_title: section.title, section_url: section.href, section_order: section.order,
       kind: section.kind, status,
-      canonical_url: doc.href, markdown_url: `/docs-source/${doc.slug}.md`,
+      canonical_url: doc.href, markdown_url: `/docs-source/${lang === 'en' ? 'en/' : ''}${doc.slug}.md`,
       source: doc.source, group: doc.group, overview: doc.overview, headings,
     },
   };
