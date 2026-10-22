@@ -1,6 +1,10 @@
 """Approximate core layout, without a browser, client snapshot, or task writes.
 
-JS source hashes and calibrated Arial advances live in sources.json. Two heights
+This is a manually calibrated snapshot: runtime never checks frontend source drift.
+Recalibrate explicitly with generate_flowtask_layout_goldens.py --refresh-sources,
+review the measurements and commit them when the model needs updating.
+JS hashes in sources.json are provenance for manual diagnosis only; calibrated
+Arial advances remain runtime constants. Two heights
 are intentional: CSS card bounds vs JS's conservative region-slot estimator.
 See README.md for source lines, assumptions and reproducible golden generation.
 """
@@ -29,7 +33,11 @@ MANIFEST: Json = json.loads(Path(__file__).with_name('sources.json').read_text()
 
 
 def check_sources(core: Path | None = None) -> None:
-    """Fail closed on source drift; this reads source files, never runs JS."""
+    """Optional manual diagnosis only; never an automatic/runtime gate.
+
+    Compare recorded source hashes on explicit human request. Layout operations
+    use the calibrated snapshot regardless of this diagnostic's result.
+    """
     root = core or Path(__file__).resolve().parents[5] / 'FlopsWeb/src/flowtask-core'
     for name, expected in MANIFEST['files'].items():
         if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
@@ -627,7 +635,6 @@ def preview_projects(projects: dict[str, list[Json]], operations: list[Json], in
 
 
 def evaluate(method: str, payload: Json) -> Json:
-    check_sources()
     if method == 'getCanvasLayout':
         return get_layout(payload['tasks'], number(payload.get('windowWidth'), 1440))
     if method == 'planMeasuredPlacement':  # existing internal dispatch name retained for callers

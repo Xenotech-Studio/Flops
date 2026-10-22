@@ -1,4 +1,4 @@
-"""No browser/API required: Python model, JS goldens and source drift gates."""
+"""No browser/API required: calibrated model, JS goldens and drift-independent runtime."""
 import asyncio
 from copy import deepcopy
 import importlib.util
@@ -19,15 +19,30 @@ def t(id, title=None, parent=None, x=0, y=0, **extra):
     return dict(id=id,title=title or id,type='task',childrenId=[],relPos=dict(x=x,y=y),primaryParentId=parent,**extra)
 
 
-def test_js_source_hashes_and_drift_failure(tmp_path):
-    model.check_sources()
+@pytest.mark.parametrize('method,payload', [
+    ('getCanvasLayout', dict(tasks=[t('parent')])),
+    ('planMeasuredPlacement', dict(tasks=[t('parent')], parentId='parent', task=t('new'))),
+    ('previewCanvasChanges', dict(tasks=[t('parent')], operations=[dict(kind='create', task=t('new'), parentId='parent')])),
+    ('previewProjectCanvasChanges', dict(projects={'source': [t('parent')], 'target': []},
+        operations=[dict(kind='move_to_project', projectId='source', targetProjectId='target', taskId='parent')])),
+])
+def test_frontend_drift_does_not_gate_model(tmp_path, monkeypatch, method, payload):
+    # Mirror the default relative source lookup, without modifying the real checkout.
+    snapshot = tmp_path/'backend/agent/tools/flowtask/layout_model'
+    shutil.copytree(SOURCE, snapshot)
     core=ROOT/'FlopsWeb/src/flowtask-core'
     for name in model.MANIFEST['files']:
-        dest=tmp_path/name
+        dest=tmp_path/'FlopsWeb/src/flowtask-core'/name
         dest.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(core/name,dest)
-    (tmp_path/'graph/nearbyPlacement.js').write_text('// changed rule')
-    with pytest.raises(ValueError,match='source drift'):model.check_sources(tmp_path)
+    spec=importlib.util.spec_from_file_location('drift_independent_model',snapshot/'__init__.py')
+    isolated=importlib.util.module_from_spec(spec);spec.loader.exec_module(isolated)
+    expected=isolated.evaluate(method, deepcopy(payload))
+    (tmp_path/'FlopsWeb/src/flowtask-core/components/FlowChart/FlowChart.jsx').write_text('// changed frontend source')
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Manual source diagnosis must never gate model operations')
+    monkeypatch.setattr(isolated, 'check_sources', forbidden)
+    assert isolated.evaluate(method, deepcopy(payload)) == expected
 
 
 def test_js_dom_goldens():

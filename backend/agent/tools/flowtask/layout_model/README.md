@@ -13,8 +13,10 @@ this model; whole-project checks precede pagination. Previews operate on copies.
 
 ## Rules and authoritative source
 
-All paths below are relative to `FlopsWeb/src/flowtask-core`, pinned in `sources.json`
-to core `41422ea9b29d9fe19682c22222e04c1392b6efb4`. Hashes cover 12 relevant source files.
+All paths below are relative to `FlopsWeb/src/flowtask-core`. `sources.json` records
+the calibration's `coreCommit`, `fontCalibration`, `arialAdvances14` and hashes of
+12 relevant source files. The `files` hashes are retained for traceability and
+optional manual diagnosis only; they do not participate in runtime validation.
 
 | Rule | JS source | Python implementation |
 |---|---|---|
@@ -40,7 +42,7 @@ member positions using the rules above. Unorganized viewport pinning is estimate
 Updating/querying never rewrites old coordinates. Cross-project previews preserve
 stored offsets and let the destination graph resolve parents/projected positions.
 
-## Text approximation and drift guard
+## Calibrated snapshot and manual maintenance
 
 ASCII advances are calibrated once from CSS's `14px Arial` using local Chromium,
 stored as constants. Runtime uses only Python: CJK1em, combining/variation marks0,
@@ -48,10 +50,14 @@ Latin word tokens, newline handling and approximate hanging CJK closing punctuat
 These are model assumptions rather than new frontend layout rules. The JS slot
 estimator is mirrored separately because it actually controls region positions.
 
-`check_sources()` compares source SHA256 before every default geometry operation.
-Drift fails closed (receipt/query pending; automatic placement fails before write),
-without silently switching to a renderer or old sibling-count placement. Tests
-exercise a deliberately changed JS file to ensure the guard trips.
+This model is a snapshot of one calibration, not a live mirror of frontend code.
+Placement, queries, previews and write receipts always use its existing constants
+and rules: frontend changes do not invalidate the model, trigger remeasurement or
+block task writes. There is no automatic source-drift detection or gate.
+`check_sources(core=None)` remains available only for an explicitly requested manual
+SHA256 comparison; no runtime path, automated test or CI gate invokes it.
+Regression tests change frontend files in a temporary checkout and verify all four
+model dispatch methods still produce the same results without calling the diagnostic.
 
 Synthetic JS-generated goldens cover 20 nodes: Latin/CJK/mixed titles, explicit and
 trailing newlines, font18, unbreakable identifier, milestone collapse, region subtree,
@@ -61,7 +67,9 @@ The regression suite additionally checks chain2→0, siblings3→0, external-nei
 stability, insertion, delete-parent, cross-project, invalid coordinates, all-graph
 checks and default dispatch with a forbidden browser/renderer.
 
-Regenerate explicitly after reviewing changed JS rules and updating this model:
+When this snapshot no longer matches the desired behavior, a human reviews the
+frontend changes, updates the model if needed, reruns measurement in the authoritative
+calibration environment and commits the reviewed source record and goldens:
 
 ```
 cd FlopsWeb && yarn build
