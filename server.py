@@ -8840,6 +8840,21 @@ async def _u_get_task_detail(arguments: Dict[str, Any], ctx: ToolContext):
     )
 
 
+async def _u_canvas_query(arguments: Dict[str, Any], ctx: ToolContext):
+    """Canvas reads use the same trusted identity/token boundary as task tools."""
+    access_token = get_user_access_token(ctx.user_id)
+    if not access_token:
+        return {"success": False, "error": "无法获取用户的访问令牌，请确保用户已登录 FlowTask"}
+    handler = get_tool_handler("/tools/planning", ctx.function_name)
+    if handler is None:
+        return {"success": False, "error": "Canvas query handler is not registered"}
+    args = dict(arguments)
+    # Identity is supplied by the session, never by model-generated arguments.
+    args.pop("user_id", None)
+    args.pop("access_token", None)
+    return await handler(user_id=ctx.user_id, access_token=access_token, **args)
+
+
 async def _u_create_task(arguments: Dict[str, Any], ctx: ToolContext):
     access_token = get_user_access_token(ctx.user_id)
     if not access_token:
@@ -8922,6 +8937,9 @@ for _dom, _name, _adapter in [
     ("/tools/planning", "get_task_detail", _u_get_task_detail),
     ("/tools/planning", "list_flowtask_projects", _u_list_flowtask_projects),
     ("/tools/planning", "show_task_tree_in_project", _u_show_task_tree_in_project),
+    ("/tools/planning", "get_canvas_layout", _u_canvas_query),
+    ("/tools/planning", "preview_canvas_changes", _u_canvas_query),
+    ("/tools/planning", "get_canvas_screenshot", _u_canvas_query),
     ("/tools/planning", "create_task", _u_create_task),
     ("/tools/planning", "update_task", _u_update_task),
     ("/tools/planning", "move_task", _u_move_task),
