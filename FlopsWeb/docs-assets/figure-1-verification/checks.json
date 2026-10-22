@@ -1,42 +1,210 @@
 [
   {
     "lang": "zh",
-    "src": "/docs-img/usage-cross-device.svg",
-    "width": 240,
-    "height": 150,
-    "displayWidth": 848,
+    "displayWidth": 699.96875,
+    "displayHeight": 452.65625,
     "theme": "light",
-    "complete": true,
-    "overflow": false
+    "overflow": false,
+    "phoneBodyFontPx": 11.313364691501192,
+    "viewport": {
+      "width": 1236,
+      "height": 1000
+    },
+    "source": {
+      "canvas": {
+        "width": 750,
+        "height": 485,
+        "top": 0,
+        "bottom": 485
+      },
+      "screen": {
+        "width": 640,
+        "height": 400,
+        "top": 36,
+        "bottom": 436
+      },
+      "phone": {
+        "width": 134.40625,
+        "height": 279.234375,
+        "top": 182,
+        "bottom": 461.234375
+      },
+      "mobile": {
+        "width": 124.4100341796875,
+        "height": 269.2359924316406,
+        "top": 187,
+        "bottom": 456.2359924316406
+      },
+      "font": 38,
+      "scale": 0.31900008764022436,
+      "reply": {
+        "width": 116.7540283203125,
+        "height": 68.32080078125,
+        "top": 323.3924560546875,
+        "bottom": 391.7132568359375
+      },
+      "composer": {
+        "width": 112.92596435546875,
+        "height": 21.37298583984375,
+        "top": 419.551025390625,
+        "bottom": 440.92401123046875
+      }
+    }
   },
   {
     "lang": "zh",
-    "src": "/docs-img/usage-cross-device.svg",
-    "width": 240,
-    "height": 150,
-    "displayWidth": 848,
+    "displayWidth": 699.96875,
+    "displayHeight": 452.65625,
     "theme": "dark",
-    "complete": true,
-    "overflow": false
+    "overflow": false,
+    "phoneBodyFontPx": 11.313364691501192,
+    "viewport": {
+      "width": 1236,
+      "height": 1000
+    },
+    "source": {
+      "canvas": {
+        "width": 750,
+        "height": 485,
+        "top": 0,
+        "bottom": 485
+      },
+      "screen": {
+        "width": 640,
+        "height": 400,
+        "top": 36,
+        "bottom": 436
+      },
+      "phone": {
+        "width": 134.40625,
+        "height": 279.234375,
+        "top": 182,
+        "bottom": 461.234375
+      },
+      "mobile": {
+        "width": 124.4100341796875,
+        "height": 269.2359924316406,
+        "top": 187,
+        "bottom": 456.2359924316406
+      },
+      "font": 38,
+      "scale": 0.31900008764022436,
+      "reply": {
+        "width": 116.7540283203125,
+        "height": 68.32080078125,
+        "top": 323.3924560546875,
+        "bottom": 391.7132568359375
+      },
+      "composer": {
+        "width": 112.92596435546875,
+        "height": 21.37298583984375,
+        "top": 419.551025390625,
+        "bottom": 440.92401123046875
+      }
+    }
   },
   {
     "lang": "en",
-    "src": "/docs-img/usage-cross-device-en.svg",
-    "width": 240,
-    "height": 150,
-    "displayWidth": 848,
+    "displayWidth": 699.96875,
+    "displayHeight": 452.65625,
     "theme": "light",
-    "complete": true,
-    "overflow": false
+    "overflow": false,
+    "phoneBodyFontPx": 11.313364691501192,
+    "viewport": {
+      "width": 1236,
+      "height": 1000
+    },
+    "source": {
+      "canvas": {
+        "width": 750,
+        "height": 485,
+        "top": 0,
+        "bottom": 485
+      },
+      "screen": {
+        "width": 640,
+        "height": 400,
+        "top": 36,
+        "bottom": 436
+      },
+      "phone": {
+        "width": 134.40625,
+        "height": 279.234375,
+        "top": 182,
+        "bottom": 461.234375
+      },
+      "mobile": {
+        "width": 124.4100341796875,
+        "height": 269.2359924316406,
+        "top": 187,
+        "bottom": 456.2359924316406
+      },
+      "font": 38,
+      "scale": 0.31900008764022436,
+      "reply": {
+        "width": 116.7540283203125,
+        "height": 68.32086181640625,
+        "top": 337.93682861328125,
+        "bottom": 406.2576904296875
+      },
+      "composer": {
+        "width": 112.92596435546875,
+        "height": 21.37298583984375,
+        "top": 419.551025390625,
+        "bottom": 440.92401123046875
+      }
+    }
   },
   {
     "lang": "en",
-    "src": "/docs-img/usage-cross-device-en.svg",
-    "width": 240,
-    "height": 150,
-    "displayWidth": 848,
+    "displayWidth": 699.96875,
+    "displayHeight": 452.65625,
     "theme": "dark",
-    "complete": true,
-    "overflow": false
+    "overflow": false,
+    "phoneBodyFontPx": 11.313364691501192,
+    "viewport": {
+      "width": 1236,
+      "height": 1000
+    },
+    "source": {
+      "canvas": {
+        "width": 750,
+        "height": 485,
+        "top": 0,
+        "bottom": 485
+      },
+      "screen": {
+        "width": 640,
+        "height": 400,
+        "top": 36,
+        "bottom": 436
+      },
+      "phone": {
+        "width": 134.40625,
+        "height": 279.234375,
+        "top": 182,
+        "bottom": 461.234375
+      },
+      "mobile": {
+        "width": 124.4100341796875,
+        "height": 269.2359924316406,
+        "top": 187,
+        "bottom": 456.2359924316406
+      },
+      "font": 38,
+      "scale": 0.31900008764022436,
+      "reply": {
+        "width": 116.7540283203125,
+        "height": 68.32086181640625,
+        "top": 337.93682861328125,
+        "bottom": 406.2576904296875
+      },
+      "composer": {
+        "width": 112.92596435546875,
+        "height": 21.37298583984375,
+        "top": 419.551025390625,
+        "bottom": 440.92401123046875
+      }
+    }
   }
 ]
