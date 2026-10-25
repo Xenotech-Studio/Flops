@@ -1,0 +1,31 @@
+{
+  "source": "Existing dist/docs/what-is-flops/index.html, scripts removed; current Docs.css; updated public image",
+  "measurements": [
+    {
+      "theme": "light",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "figure": {
+        "x": 296,
+        "y": 250.796875,
+        "width": 847.984375,
+        "height": 548.703125
+      }
+    },
+    {
+      "theme": "dark",
+      "viewport": {
+        "width": 1440,
+        "height": 1050
+      },
+      "figure": {
+        "x": 296,
+        "y": 250.796875,
+        "width": 847.984375,
+        "height": 548.703125
+      }
+    }
+  ]
+}
