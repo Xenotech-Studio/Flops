@@ -290,7 +290,7 @@
   line-height: 0;
 }
 .device-card-name-edit-btn:hover {
-  background: var(--color-bg-hover, rgba(0, 0, 0, 0.05));
+  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.05));
   color: var(--color-text-strong, #3a3a42);
 }
 

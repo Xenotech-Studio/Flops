@@ -1,15 +1,13 @@
-/* GitHub 集成设置面板。配色遵守 灰/蓝/白/黑 约束：
-   蓝 #2563eb（强调）、黑 #1a1a1a（标题）、灰阶 #6b7280/#9ca3af/#e5e7eb/#f3f4f6/#f9fafb、
-   仅错误用红 #dc2626、成功用深灰蓝而非饱和绿以贴合克制配色。 */
+/* GitHub 集成面板使用宿主语义色，随亮暗主题切换。 */
 
 .gh-integration {
   max-width: 720px;
 }
 
 .gh-card {
-  border: 1px solid #e5e7eb;
+  border: 1px solid var(--color-border);
   border-radius: 12px;
-  background: #ffffff;
+  background: var(--color-bg-elevated);
   padding: 20px;
 }
 
@@ -21,7 +19,7 @@
 }
 
 .gh-card-icon {
-  color: #1a1a1a;
+  color: var(--color-text-strong);
   margin-top: 2px;
   flex-shrink: 0;
 }
@@ -29,21 +27,21 @@
 .gh-card-title {
   font-size: 15px;
   font-weight: 600;
-  color: #1a1a1a;
+  color: var(--color-text-strong);
 }
 
 .gh-card-desc {
   margin-top: 4px;
   font-size: 12.5px;
   line-height: 1.6;
-  color: #6b7280;
+  color: var(--color-text-muted);
 }
 
 .gh-loading {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: #6b7280;
+  color: var(--color-text-muted);
   font-size: 13px;
   padding: 8px 0;
 }
@@ -66,20 +64,20 @@
 }
 
 .gh-badge--ok {
-  color: #1a1a1a;
-  background: #f3f4f6;
-  border: 1px solid #e5e7eb;
+  color: var(--color-text-strong);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
 }
 
 .gh-badge--off {
-  color: #6b7280;
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
+  color: var(--color-text-muted);
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
 }
 
 .gh-status-detail {
   font-size: 12.5px;
-  color: #6b7280;
+  color: var(--color-text-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -92,9 +90,9 @@
 
 .gh-scope-chip {
   font-size: 11px;
-  color: #2563eb;
-  background: #eff3fe;
-  border: 1px solid #dbe4fb;
+  color: var(--color-accent);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
   border-radius: 6px;
   padding: 2px 7px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -114,15 +112,15 @@
   font-weight: 500;
   padding: 7px 14px;
   border-radius: 8px;
-  border: 1px solid #e5e7eb;
-  background: #ffffff;
-  color: #1a1a1a;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-strong);
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 }
 
 .gh-btn:hover:not(:disabled) {
-  background: #f9fafb;
+  background: var(--color-bg-muted);
 }
 
 .gh-btn:disabled {
@@ -131,12 +129,12 @@
 }
 
 .gh-btn--danger {
-  color: #dc2626;
-  border-color: #f0d0d0;
+  color: var(--color-danger);
+  border-color: var(--color-danger-border);
 }
 
 .gh-btn--danger:hover:not(:disabled) {
-  background: #fdf2f2;
+  background: var(--color-danger-bg);
 }
 
 .gh-msg {
@@ -148,37 +146,37 @@
 }
 
 .gh-msg--ok {
-  color: #1a1a1a;
-  background: #f3f4f6;
-  border: 1px solid #e5e7eb;
+  color: var(--color-text-strong);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
 }
 
 .gh-msg--err {
-  color: #dc2626;
-  background: #fdf2f2;
-  border: 1px solid #f0d0d0;
+  color: var(--color-danger);
+  background: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
 }
 
 .gh-hint {
   margin-top: 14px;
   font-size: 11.5px;
   line-height: 1.6;
-  color: #9ca3af;
+  color: var(--color-text-subtle);
 }
 
 /* 能力说明块 */
 .gh-caps {
   margin: 4px 0 14px;
   padding: 12px 14px;
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
   border-radius: 10px;
 }
 
 .gh-caps-title {
   font-size: 12.5px;
   font-weight: 600;
-  color: #1a1a1a;
+  color: var(--color-text-strong);
   margin-bottom: 8px;
 }
 
@@ -197,7 +195,7 @@
   gap: 8px;
   font-size: 12.5px;
   line-height: 1.5;
-  color: #6b7280;
+  color: var(--color-text-muted);
 }
 
 .gh-cap-tag {
@@ -211,15 +209,15 @@
 }
 
 .gh-cap-tag--read {
-  color: #6b7280;
-  background: #f3f4f6;
-  border: 1px solid #e5e7eb;
+  color: var(--color-text-muted);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
 }
 
 .gh-cap-tag--write {
-  color: #2563eb;
-  background: #eff3fe;
-  border: 1px solid #dbe4fb;
+  color: var(--color-accent);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
 }
 
 .gh-cap-text {
@@ -232,27 +230,27 @@
   padding: 10px 12px;
   font-size: 12px;
   line-height: 1.6;
-  color: #6b7280;
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
+  color: var(--color-text-muted);
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
   border-radius: 10px;
 }
 
 .gh-manage-hint code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  background: #f3f4f6;
-  border: 1px solid #e5e7eb;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
   border-radius: 4px;
   padding: 0 4px;
   margin: 0 2px;
-  color: #1a1a1a;
+  color: var(--color-text-strong);
 }
 
 /* 未配置 OAuth 的管理员提示（仍走灰阶，不引入警示色） */
 .gh-manage-hint--warn {
-  color: #1a1a1a;
-  background: #f3f4f6;
+  color: var(--color-text-strong);
+  background: var(--color-bg-subtle);
 }
 
 /* OAuth 一键连接区 */
@@ -268,26 +266,26 @@
   font-weight: 600;
   padding: 10px 18px;
   border-radius: 9px;
-  border: 1px solid #1a1a1a;
-  background: #1a1a1a;
-  color: #ffffff;
+  border: 1px solid var(--color-text-strong);
+  background: var(--color-text-strong);
+  color: var(--color-bg-elevated);
   cursor: pointer;
   transition: background 0.15s;
 }
 
 .gh-connect-btn:hover {
-  background: #000000;
+  background: var(--color-primary-hover);
 }
 
 .gh-oauth-sub {
   margin-top: 8px;
   font-size: 12px;
   line-height: 1.6;
-  color: #6b7280;
+  color: var(--color-text-muted);
 }
 
 .gh-oauth-sub b {
-  color: #1a1a1a;
+  color: var(--color-text-strong);
   font-weight: 600;
 }
 

@@ -53,7 +53,10 @@
 
   /* 设置侧栏等用到的抬升面与强调色（fallback 与 Settings.css 一致） */
   --color-bg-elevated: #ffffff;
+  --color-surface: var(--color-bg-elevated);
+  --color-text-primary: var(--color-text-strong);
   --color-accent: #2563eb;
+  --color-on-accent: #ffffff;
 
   /* 会话列表行悬停 / 选中（略深于 --color-bg-muted） */
   --sidebar-list-hover: #f0f0f0;
@@ -152,7 +155,7 @@ html[data-theme="dark"] {
   --color-text-strong: #fafafa;
   --color-text-body: #e5e5e5;
   --color-text-muted: #a3a3a3;
-  --color-text-subtle: #737373;
+  --color-text-subtle: #a3a3a3;
   --color-text-muted-alt: #a3a3a3;
   --color-border: #404040;
   --color-border-strong: #525252;
@@ -165,7 +168,10 @@ html[data-theme="dark"] {
   --color-disabled: #737373;
 
   --color-bg-elevated: #1c1c1c;
+  --color-surface: var(--color-bg-elevated);
+  --color-text-primary: var(--color-text-strong);
   --color-accent: #60a5fa;
+  --color-on-accent: #111111;
 
   --sidebar-list-hover: #262626;
   --sidebar-list-active: #2e2e2e;
@@ -192,3 +198,9 @@ html[data-theme="dark"] *::-webkit-scrollbar-thumb:hover {
 
 /* 主题切换为瞬时（对齐 Desktop）：不再用全局 theme-switching 过渡——
    渐变遮罩(background-image)无法参与 background-color 过渡、会先 snap 造成不同步，故全部瞬时以保证同步。 */
+
+/* 表单默认提示也使用主题字阶；组件的明确 placeholder 规则仍可覆盖。 */
+:where(input, textarea)::placeholder {
+  color: var(--color-text-muted);
+  opacity: 1;
+}

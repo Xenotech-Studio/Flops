@@ -900,7 +900,7 @@ body:has(.settings-page) {
 .settings-agent-editor-btn-primary {
   border-color: var(--color-accent, #2563eb);
   background: var(--color-accent, #2563eb);
-  color: #fff;
+  color: var(--color-on-accent);
 }
 
 .settings-agent-editor-btn-danger {
@@ -958,14 +958,14 @@ body:has(.settings-page) {
   line-height: 1.55;
   tab-size: 2;
   background: var(--color-bg-muted, #f9fafb);
-  color: #111;
-  caret-color: #111;
+  color: var(--color-text-body);
+  caret-color: currentColor;
   overflow: auto;
   outline: none;
 }
 
 .settings-agent-code-editor::placeholder {
-  color: #9ca3af;
+  color: var(--color-text-subtle);
 }
 
 .settings-agent-code-editor:disabled {
@@ -1094,7 +1094,7 @@ body:has(.settings-page) {
 .settings-notification-pref-row {
   align-items: flex-start;
   padding: 10px 0;
-  border-bottom: 1px solid var(--color-border-muted, #f1f5f9);
+  border-bottom: 1px solid var(--color-border, #f1f5f9);
 }
 
 .settings-notification-pref-row:last-child {
@@ -1553,7 +1553,7 @@ body:has(.settings-page) {
   word-break: break-word;
   border-radius: 8px;
   background: var(--color-bg-muted, rgba(0, 0, 0, 0.06));
-  border: 1px solid var(--color-border-subtle, rgba(0, 0, 0, 0.08));
+  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.08));
 }
 
 /* —— 模型 allowlist（与 FlopsDesktop 对齐） —— */
@@ -1678,7 +1678,7 @@ body:has(.settings-page) {
   font-size: 12px;
   font-weight: 500;
   color: var(--color-text-muted, #737373);
-  background: var(--color-border, #e5e7eb);
+  background: var(--color-bg-subtle);
   padding: 2px 8px;
   border-radius: 999px;
 }
@@ -2475,8 +2475,8 @@ body:has(.settings-page) {
 }
 
 .skills-hub-search-btn:hover:not(:disabled) {
-  background: #2a2a2a;
-  border-color: #2a2a2a;
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
 }
 
 .skills-hub-search-btn:disabled {
@@ -3081,8 +3081,8 @@ body:has(.settings-page) {
 }
 
 .skills-hub-primary-btn:hover:not(:disabled) {
-  background: #2a2a2a;
-  border-color: #2a2a2a;
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
 }
 
 .skills-hub-primary-btn:disabled {
@@ -3201,7 +3201,7 @@ body:has(.settings-page) {
   font-weight: 600;
   letter-spacing: 0.02em;
   background: var(--color-accent, #6366f1);
-  color: #fff;
+  color: var(--color-on-accent);
   border-radius: 4px;
   padding: 1px 5px;
   margin-left: 6px;
