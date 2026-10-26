@@ -5,7 +5,7 @@
 
 /* Hardware uses illustration px; each screen uniformly scales logical UI px. */
 .figure{width:850px;height:550px}
-.laptop{left:32px;top:130px;width:538px;height:350px;padding:3px;container-type:size;overflow:hidden;background:#090a0c;border:1px solid rgba(255,255,255,.22);border-radius:16px 16px 7px 7px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
+.laptop{left:32px;top:130px;width:538px;height:350px;padding:2px;container-type:size;overflow:hidden;background:#090a0c;border:1px solid rgba(255,255,255,.22);border-radius:16px 16px 7px 7px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
 .camera{z-index:1;top:5px;background:#242a31;box-shadow:0 0 0 1px #000}
 .screen{width:800px;height:500px;transform:scale(.64);transform-origin:top left;border-radius:6px}
 .chrome{height:55px}
@@ -20,15 +20,16 @@
 .base{left:22px;top:480px;width:558px;height:18px;background:#3a3d42;border:1px solid rgba(255,255,255,.18);border-radius:2px 2px 40px 40px;box-shadow:0 16px 28px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12),inset 0 -4px 0 rgba(0,0,0,.18)}
 .base:after{width:90px;height:5px;background:#25282d}
 .phone{left:580px;top:26px;width:228px;height:494px;padding:4px;container-type:size;overflow:hidden;background:#070809;border:1px solid rgba(255,255,255,.24);border-radius:37px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
-.mobile{--ui-scale:calc(100cqw / 360px);width:360px;height:calc(100cqh / var(--ui-scale));border-radius:calc(26.57777778px / var(--ui-scale));transform:scale(var(--ui-scale));transform-origin:top left}
+.mobile{--ui-scale:calc(100cqw / 360px);width:360px;height:calc(100cqh / var(--ui-scale));border-radius:calc((37px - 5px) / var(--ui-scale));transform:scale(var(--ui-scale));transform-origin:top left}
 .ear{top:17px;width:56px;height:15px;left:calc(50% - 28px);background:#030304;box-shadow:inset 0 1px 0 #ffffff0a}
 .mobileheader{height:115px;padding:55px 16px 12px}
 .assistant{font-size:16px;line-height:24px}
 .composer{height:52px;padding:16px 92px 9px 48px;white-space:nowrap}
 
 /* Fill the fixed hardware content box; scale uniformly and derive logical height.
-   Screen corner radii retain their original illustration-pixel sizes. */
-.screen{--ui-scale:calc(100cqw / 1440px);width:1440px;height:calc(100cqh / var(--ui-scale));border-radius:calc(2.13333333px / var(--ui-scale));transform:scale(var(--ui-scale));background:#161616;color:#ededed}
+   Concentric radii use illustration px divided by the UI scale.
+   Insets include the 1px hardware border: laptop 3px, phone 5px. */
+.screen{--ui-scale:calc(100cqw / 1440px);width:1440px;height:calc(100cqh / var(--ui-scale));border-radius:calc((16px - 3px) / var(--ui-scale)) calc((16px - 3px) / var(--ui-scale)) calc((7px - 3px) / var(--ui-scale)) calc((7px - 3px) / var(--ui-scale));transform:scale(var(--ui-scale));background:#161616;color:#ededed}
 .screen .chrome{height:30px;padding:0 16px;gap:12px;background:#161616;font-size:12px}
 .screen .conversation-tab{background:#262626;border-radius:6px;padding:5px 12px;display:flex;gap:30px}
 .screen .chrome-end{margin-left:auto;display:flex;gap:16px}
