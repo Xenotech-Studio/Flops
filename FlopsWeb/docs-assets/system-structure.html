@@ -13,8 +13,8 @@ const params = new URLSearchParams(location.search);
 const lang = params.get('lang') === 'en' ? 'en' : 'zh';
 const theme = params.get('theme') === 'dark' ? 'dark' : 'light';
 const palettes = {
-  light: { card:'#FFFFFF', panel:'#FCFBF9', border:'#D9D3CA', text:'#35322D', muted:'#6F675C', subtle:'#EDE9E3', accent:'#3E9077', shadow:'.10' },
-  dark: { card:'#1A1A1E', panel:'#141417', border:'#33333A', text:'#F3F4F6', muted:'#9A9AA3', subtle:'#26262C', accent:'#4FB394', shadow:'.28' },
+  light: { card:'#FFFFFF', panel:'#FCFBF9', border:'#D9D3CA', text:'#35322D', muted:'#6F675C', subtle:'#EDE9E3', accent:'#35322D', shadow:'.10' },
+  dark: { card:'#1A1A1E', panel:'#141417', border:'#33333A', text:'#F3F4F6', muted:'#9A9AA3', subtle:'#26262C', accent:'#F3F4F6', shadow:'.28' },
 };
 const labels = {
   zh: ['用户视角的系统结构','你 · 手机 / Web / 桌面端','发起任务、查看结果、直接协作','理解目标 · 调用工具 · 组织执行','连接的电脑','文件 · 终端 · 浏览器','Flops 内置应用'],

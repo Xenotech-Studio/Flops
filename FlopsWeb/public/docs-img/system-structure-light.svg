@@ -9,12 +9,12 @@
   <g font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">
     <text x="360" y="45" fill="#35322D" font-size="18" font-weight="600">你 · 手机 / Web / 桌面端</text>
     <text x="360" y="71" fill="#6F675C" font-size="13">发起任务、查看结果、直接协作</text>
-    <g fill="none" stroke="#3E9077" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+    <g fill="none" stroke="#35322D" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
       <path d="M360 87V111 M357 90L360 87l3 3 M357 108L360 111l3-3"></path>
       <path d="M360 208V230 M206 247V230H514V247 M203 244L206 247l3-3 M511 244L514 247l3-3"></path>
     </g>
     <rect x="176" y="122" width="368" height="86" rx="14" fill="#FFFFFF" stroke="#D9D3CA" stroke-width="0.75" filter="url(#agent-shadow)"></rect>
-    <g transform="translate(284 139)" fill="none" stroke="#3E9077" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(284 139)" fill="none" stroke="#35322D" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 2.5l2.7 6.8 6.8 2.7-6.8 2.7-2.7 6.8-2.7-6.8L2.5 12l6.8-2.7Z"></path>
     </g>
     <text x="373" y="157" fill="#35322D" font-size="17" font-weight="600">Flops Agent</text>
