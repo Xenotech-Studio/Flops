@@ -7,6 +7,8 @@
    Keep screen positions/sizes fixed: laptop bezel 3px + 1px outline, phone 4px + 1px. */
 .figure{width:850px;height:550px}
 .laptop{left:41px;top:141px;width:520px;height:328px;padding:3px;background:#101010;border:1px solid rgba(255,255,255,.10);border-radius:6px 6px 4px 4px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
+/* Restore the lower hinge connection to the original base at y=480; keep the narrow display bezel independent. */
+.laptop:after{content:"";position:absolute;left:3px;right:3px;top:327px;height:12px;background:#101010}
 .camera{top:0px;width:2px;height:2px;background:#242a31;box-shadow:0 0 0 1px #000}
 .screen{width:800px;height:500px;transform:scale(.64);transform-origin:top left;border-radius:6px}
 .chrome{height:55px}
@@ -18,8 +20,8 @@
 .code{padding:4px 0}
 .ln{box-sizing:content-box;width:3ch;padding:0 12px 0 8px;margin:0}
 .terminal{height:240px}
-.base{left:31px;top:469px;width:540px;height:8px;background:#181818;border:1px solid rgba(255,255,255,.10);border-radius:2px 2px 40px 40px;box-shadow:0 16px 28px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12),inset 0 -4px 0 rgba(0,0,0,.18)}
-.base:after{width:90px;height:2px;background:#101010}
+.base{left:22px;top:480px;width:558px;height:18px;background:#181818;border:1px solid rgba(255,255,255,.10);border-radius:2px 2px 40px 40px;box-shadow:0 16px 28px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12),inset 0 -4px 0 rgba(0,0,0,.18)}
+.base:after{width:90px;height:5px;background:#101010}
 .phone{left:585px;top:31px;width:218px;height:484px;padding:4px;background:#101010;border:1px solid rgba(255,255,255,.10);border-radius:32px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
 .mobile{width:360px;height:820.3846px;border-radius:46px;transform:scale(.5777777778);transform-origin:top left}
 .ear{top:12px;width:56px;height:15px;left:calc(50% - 28px);background:#030304;box-shadow:inset 0 1px 0 #ffffff0a}
