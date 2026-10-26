@@ -18,6 +18,7 @@ PACKAGES = [
 **新建文件夹**：用 **`doc_create_folder`**（`name`、可选 **`parent_id`**；根下可省略 parent_id）。
 **改 meta（标题等，不动正文）**：用 **`doc_update_meta`**（`item_id` + 至少一个 meta 字段；当前只支持 `title`）。改文档名 / 文件夹名都走这把；正文相关动作仍走 read / edit / write / patch。
 **编辑**：`doc_edit_as_md` 单次替换；多处改动**连发多次** `doc_edit_as_md`（不再提供批量工具）。两种模式二选一：**精确模式** 传 `old_string`（短小局部编辑首选，必须**逐字符**复自最近 doc_read）；**锚点模式** 传 `prefix` + `suffix`（大段重写首选，服务端唯一锁定 `[prefix..suffix]` **含两端**整段后替换，中间不用 1:1 复述；每端建议 ≥30 字 / 跨 ≥1 换行；多匹配会拒绝并回报候选位置）。**锚点关键约束**：`prefix` 必须**严格出现在 `suffix` 之前**且不重叠；把 suffix 字面塞到 prefix 末尾 = 自我撞死（服务端识别后退化按 prefix 单段替换 + warnings 提示，属失误姿势）。**Open-ended 哨兵**：`prefix=\"<<BOF>>\"` = 从文档开头开始；`suffix=\"<<EOF>>\"` = 一直替换到文档末尾。两者只能取一边（同时用 = 整篇覆盖，应改用 `doc_write_as_md`）。服务端对 `old_string` / `prefix` / `suffix` 都做有界容错（弯直引号、换行、NBSP、零宽与常见全半角标点等），仍以 read 正文为准。
+**参数错误恢复**：参数直接放顶层，不要再套 `arguments`。精确模式示例：`{"doc_id":"文档ID","old_string":"原段","new_string":""}`；锚点模式示例：`{"doc_id":"文档ID","prefix":"开头","suffix":"结尾","new_string":"索引"}`。`missing` / `required` 属于参数格式错误，应修参数后重试；**禁止**换锚点试探、猜「写锁」、让用户关客户端，或升级成整篇 `doc_write_as_md`。只有明确的 `not-found` / `multiple-match`（正文未找到 / 多处匹配）才进入锚点诊断。`no-change` 探测也必须先通过参数解析，不能用 `missing` 判断正文是否匹配。`doc_write_as_md` 同样不能套 `arguments`，其 `doc_id` / `markdown` 须在顶层。
 **内嵌文档（subdoc）**：挂在锚点 `meta.subdocs`，侧栏不单独列出。**新建**：普通锚点（如 **webpage**）用 **`doc_create_subdoc`**（`parent_id`、`subdoc_type`：document/webpage/transcription/paper，可选 `name`）。**删除或转为树中普通文档**（少见）：**`doc_manage_subdoc`**（`subdoc_id`、`action`：`delete` | `promote_to_tree`）。
 
 ---
