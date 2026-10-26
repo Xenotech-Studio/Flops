@@ -3,13 +3,10 @@
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:Arial,'Noto Sans CJK SC',sans-serif}.figure{width:750px;height:530px;position:relative;background:transparent;color:#ededed;overflow:hidden}.laptop{position:absolute;left:12px;top:100px;width:532px;height:344px;padding:11px 9px;background:#242428;border:1px solid #73737b;border-radius:13px 13px 5px 5px;box-shadow:0 8px 15px #0003}.camera{position:absolute;top:4px;left:50%;width:4px;height:4px;border-radius:50%;background:#080809}.screen{width:512px;height:320px;border-radius:4px;background:#161616;overflow:hidden}.chrome{height:35px;display:flex;align-items:center;gap:12px;padding:0 12px;font-size:12px}.pill{font-weight:600}.path{color:#aaa;font-size:11px}.desktop-body{display:flex;height:285px;gap:6px;padding:0 7px 7px}.tree{width:146px;flex-shrink:0;font-size:12px;line-height:26px;color:#bcbcbc;overflow:hidden}.root{color:#ededed;font-weight:600}.indent{padding-left:12px}.selected{background:#ffffff14;border-radius:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.main{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}.editor{flex:1;background:#1e1e1e;border-radius:10px;overflow:hidden}.tabbar{height:36px;padding:4px 6px;display:flex;gap:5px;align-items:center}.tab{border-radius:14px;background:#1e1e1e;border:1px solid #3a3a44;font-size:11px;height:28px;display:flex;align-items:center;padding:0 9px;gap:14px}.code{padding:4px 8px;white-space:pre;font:11.5px/1.5 ui-monospace,'SFMono-Regular',Menlo,Monaco,Consolas,monospace;margin:0}.ln{color:#777;display:inline-block;width:26px;text-align:right;margin-right:12px}.kw{color:#569CD6}.fn{color:#DCDCAA}.str{color:#CE9178}.terminal{height:154px;flex-shrink:0;display:flex;border-radius:12px;background:#1e1e1e;overflow:hidden}.output{flex:1;min-width:0;padding:10px 8px}.output pre{font:11.5px/18px Menlo,Monaco,'SF Mono',Consolas,'Courier New',monospace;margin:0;white-space:pre-wrap;overflow-wrap:anywhere}.success{color:#ededed}.tabs{width:95px;border-left:1px solid #ffffff1a;padding:5px;flex-shrink:0;font-size:10px}.termname{background:#ffffff1c;border-radius:5px;padding:7px 4px;white-space:nowrap}.plus{text-align:center;border:1px dashed #ffffff33;border-radius:5px;margin-top:5px;font-size:17px}.base{position:absolute;left:2px;top:444px;width:550px;height:12px;background:linear-gradient(#a1a1a8,#53535a);border-radius:2px 2px 32px 32px}.base:after{content:'';display:block;width:90px;height:4px;background:#34343a;border-radius:0 0 7px 7px;margin:auto}.phone{position:absolute;left:510px;top:18px;width:228px;height:494px;border-radius:31px;background:#242428;border:1px solid #85858e;padding:4px;box-shadow:0 9px 15px #0004}.mobile{height:100%;border-radius:26px;background:#101010;color:#f3f4f6;position:relative;overflow:hidden}.ear{position:absolute;top:8px;left:calc(50% - 25px);width:50px;height:12px;background:#050505;border-radius:9px;z-index:2}.mobileheader{height:80px;padding:25px 6px 7px;display:flex;align-items:center;justify-content:space-between;gap:0}.mobileheader b{color:#f9fafb;flex:1;padding-left:14px;padding-right:8px;font-size:18px;font-weight:700}.round{width:48px;height:48px;display:grid;place-items:center;border-radius:50%;background:#1f1f1f;font-size:24px;color:#d1d5db;flex-shrink:0}.messages{padding:8px 5px 0}.user{color:#c9c9d1;max-width:85%;margin-left:auto;margin-bottom:14px;background:#34343a;padding:12px 14px;border-radius:14px;font-size:16px;line-height:22px;overflow-wrap:anywhere}.assistant{background:transparent;padding:10px 4px;font-size:14px;line-height:20px}.role{color:#9ca3af;font-size:11px;line-height:16px;margin-bottom:3px}.composer{position:absolute;left:16px;right:16px;bottom:34px;height:96px;border-radius:26px;background:#1c1c1e;border:0.5px solid #ffffff26;padding:16px 20px;color:#71717a;font-size:14px}.controls{position:absolute;bottom:7px;left:10px;right:7px;height:38px;display:flex;align-items:center}.add{width:32px;font-size:25px;font-weight:300;text-align:center}.mic{margin-left:auto;width:38px;height:20px}.send{width:38px;height:38px;display:grid;place-items:center;border-radius:50%;background:#3e3e45;color:#ededed;font-size:22px}.meta{position:absolute;bottom:17px;left:32px;color:#71717a;font-size:11px}.home{position:absolute;bottom:6px;left:calc(50% - 40px);width:80px;height:4px;border-radius:3px;background:#ddd}
 
-/* Hardware uses illustration px; each screen uniformly scales logical UI px.
-   Keep screen positions/sizes fixed: laptop bezel 3px + 1px outline, phone 4px + 1px. */
+/* Hardware uses illustration px; each screen uniformly scales logical UI px. */
 .figure{width:850px;height:550px}
-.laptop{left:41px;top:141px;width:520px;height:328px;padding:3px;background:#101010;border:1px solid rgba(255,255,255,.10);border-radius:6px 6px 4px 4px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
-/* Restore the lower hinge connection to the original base at y=480; keep the narrow display bezel independent. */
-.laptop:after{content:"";position:absolute;left:3px;right:3px;top:327px;height:12px;background:#101010}
-.camera{top:0px;width:2px;height:2px;background:#242a31;box-shadow:0 0 0 1px #000}
+.laptop{left:32px;top:130px;width:538px;height:350px;padding:14px 12px;background:#090a0c;border:1px solid rgba(255,255,255,.22);border-radius:16px 16px 7px 7px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
+.camera{top:5px;background:#242a31;box-shadow:0 0 0 1px #000}
 .screen{width:800px;height:500px;transform:scale(.64);transform-origin:top left;border-radius:6px}
 .chrome{height:55px}
 .desktop-body{height:445px;gap:10px;padding:0 11px 11px}
@@ -20,11 +17,11 @@
 .code{padding:4px 0}
 .ln{box-sizing:content-box;width:3ch;padding:0 12px 0 8px;margin:0}
 .terminal{height:240px}
-.base{left:22px;top:480px;width:558px;height:18px;background:#181818;border:1px solid rgba(255,255,255,.10);border-radius:2px 2px 40px 40px;box-shadow:0 16px 28px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12),inset 0 -4px 0 rgba(0,0,0,.18)}
-.base:after{width:90px;height:5px;background:#101010}
-.phone{left:585px;top:31px;width:218px;height:484px;padding:4px;background:#101010;border:1px solid rgba(255,255,255,.10);border-radius:32px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
+.base{left:22px;top:480px;width:558px;height:18px;background:#3a3d42;border:1px solid rgba(255,255,255,.18);border-radius:2px 2px 40px 40px;box-shadow:0 16px 28px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12),inset 0 -4px 0 rgba(0,0,0,.18)}
+.base:after{width:90px;height:5px;background:#25282d}
+.phone{left:580px;top:26px;width:228px;height:494px;padding:9px;background:#070809;border:1px solid rgba(255,255,255,.24);border-radius:37px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
 .mobile{width:360px;height:820.3846px;border-radius:46px;transform:scale(.5777777778);transform-origin:top left}
-.ear{top:12px;width:56px;height:15px;left:calc(50% - 28px);background:#030304;box-shadow:inset 0 1px 0 #ffffff0a}
+.ear{top:17px;width:56px;height:15px;left:calc(50% - 28px);background:#030304;box-shadow:inset 0 1px 0 #ffffff0a}
 .mobileheader{height:115px;padding:55px 16px 12px}
 .assistant{font-size:16px;line-height:24px}
 .composer{height:52px;padding:16px 92px 9px 48px;white-space:nowrap}
@@ -97,10 +94,6 @@
    cocoderThemes.js Modern Light and CocoderTerminal.jsx LIGHT_THEME.
    Hardware stays physical; only product surfaces follow the theme. */
 html[data-theme="light"]{--color-bg:#fff;--color-bg-muted:#f3f4f6;--color-border:#e5e5e5;--color-text-body:#262626;--color-text-muted:#525252}
-/* Same black hardware in both themes; retain the softer light-theme shadows. */
-html[data-theme="light"] .laptop{box-shadow:0 10px 24px rgba(0,0,0,.12),inset 0 1px 0 rgba(255,255,255,.7),inset 0 -3px 0 #101010}
-html[data-theme="light"] .base{box-shadow:0 10px 20px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.7),inset 0 -4px 0 rgba(0,0,0,.08)}
-html[data-theme="light"] .phone{box-shadow:0 10px 24px rgba(0,0,0,.14),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
 html[data-theme="light"] .screen{background:#fff;color:#111}
 html[data-theme="light"] .screen .chrome{background:#fff}
 html[data-theme="light"] .screen .conversation-tab,
