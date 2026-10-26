@@ -1,47 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="394" viewBox="0 0 720 394" role="img" aria-labelledby="title description" xml:lang="en">
-  <title id="title">System structure from your perspective</title>
-  <desc id="description">You · Phone / Web / Desktop ↔ Flops Agent → Connected computer / Built-in apps</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="448" viewBox="0 0 760 448" role="img" aria-labelledby="title description" xml:lang="en">
+  <title id="title">Flops entry points, Agent and execution targets</title>
+  <desc id="description">Send tasks and receive results through FlopsDesktop on your computer, your phone or the web. Flops Agent dispatches work to your computer, servers or Flow apps.</desc>
   <defs>
     <filter id="agent-shadow" x="-20%" y="-50%" width="140%" height="220%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#000000" flood-opacity=".28"></feDropShadow>
     </filter>
   </defs>
   <g font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">
-    <text x="360" y="45" fill="#F3F4F6" font-size="18" font-weight="600">You · Phone / Web / Desktop</text>
-    <text x="360" y="71" fill="#9A9AA3" font-size="13">Start tasks · Review results · Collaborate directly</text>
+    <text x="380" y="29" fill="#9A9AA3" font-size="13">Send requests and view results here</text>
+    <g>
+    <rect x="165" y="48" width="130" height="88" rx="12" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <g transform="translate(218 65)" fill="none" stroke="#F3F4F6" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M12 17v4 M7 21h10"></path></g>
+    <text x="230" y="116" fill="#F3F4F6" font-size="15" font-weight="600">Computer</text>
+  </g>
+<g>
+    <rect x="315" y="48" width="130" height="88" rx="12" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <g transform="translate(368 65)" fill="none" stroke="#F3F4F6" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"></rect><path d="M10 5h4 M11 19h2"></path></g>
+    <text x="380" y="116" fill="#F3F4F6" font-size="15" font-weight="600">Phone</text>
+  </g>
+<g>
+    <rect x="465" y="48" width="130" height="88" rx="12" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <g transform="translate(518 65)" fill="none" stroke="#F3F4F6" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="18" rx="2"></rect><path d="M2 8h20 M5 5.5h1 M9 5.5h1"></path></g>
+    <text x="530" y="116" fill="#F3F4F6" font-size="15" font-weight="600">Web</text>
+  </g>
+    <!-- Entry cards join a bus; the central open arrows indicate requests AND results. -->
     <g fill="none" stroke="#F3F4F6" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M360 87V111 M357 90L360 87l3 3 M357 108L360 111l3-3"></path>
-      <path d="M360 208V230 M206 247V230H514V247 M203 244L206 247l3-3 M511 244L514 247l3-3"></path>
+      <path d="M230 136V155H530V136 M380 136V155"></path>
+      <path d="M380 155V192 M377 158L380 155l3 3 M377 189L380 192l3-3"></path>
+      <!-- Agent dispatches execution in one direction to each target. -->
+      <path d="M380 280V304 M156 324V304H604V324 M380 304V324"></path>
+      <path d="M153 321l3 3 3-3 M377 321l3 3 3-3 M601 321l3 3 3-3"></path>
     </g>
-    <rect x="176" y="122" width="368" height="86" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75" filter="url(#agent-shadow)"></rect>
-    <g transform="translate(284 139)" fill="none" stroke="#F3F4F6" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="180" y="200" width="400" height="80" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75" filter="url(#agent-shadow)"></rect>
+    <g transform="translate(300 215)" fill="none" stroke="#F3F4F6" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 2.5l2.7 6.8 6.8 2.7-6.8 2.7-2.7 6.8-2.7-6.8L2.5 12l6.8-2.7Z"></path>
     </g>
-    <text x="373" y="157" fill="#F3F4F6" font-size="17" font-weight="600">Flops Agent</text>
-    <text x="360" y="182.5" fill="#9A9AA3" font-size="13">Understand goals · Use tools · Organize work</text>
-    <rect x="64" y="258" width="284" height="105" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
-    <rect x="372" y="258" width="284" height="105" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
-    <g transform="translate(90 276)" fill="none" stroke="#9A9AA3" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="2" y="3" width="20" height="14" rx="2"></rect>
-      <path d="M12 17v4 M7 21h10"></path>
-    </g>
-    <g transform="translate(398 276)" fill="none" stroke="#9A9AA3" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
-      <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
-      <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
-      <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
-    </g>
-    <!-- Content: 24px title/icon row + 6px gap + two 19.5px lines = 69px.
-         Both cards: 69 + 18 + 18 = 105px. No backing panel. -->
-    <g fill="#F3F4F6" font-size="15" font-weight="600" text-anchor="start" dominant-baseline="central">
-      <text x="128" y="288">Connected computer</text>
-      <text x="436" y="288">Built-in apps</text>
-    </g>
-    <g fill="#9A9AA3" font-size="13" text-anchor="start" dominant-baseline="central">
-      <text x="128" y="315.75">Files · Terminal · Browser</text>
-      <text x="128" y="335.25">Codex · Claude Code</text>
-      <text x="436" y="315.75">Planning · CoWriter</text>
-      <text x="436" y="335.25">CoCoder · FlowBase</text>
-    </g>
+    <text x="394" y="233" fill="#F3F4F6" font-size="18" font-weight="600">Flops Agent</text>
+    <text x="380" y="258" fill="#9A9AA3" font-size="13">Understand goals · Use tools · Organize work</text>
+    <g>
+    <rect x="56" y="332" width="200" height="92" rx="12" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <text x="156" y="358" fill="#F3F4F6" font-size="15" font-weight="600">Your computer</text>
+    <text x="156" y="381" fill="#9A9AA3" font-size="13">Files · Terminal · Browser</text>
+    <text x="156" y="400.5" fill="#9A9AA3" font-size="13">Codex · Claude Code</text>
+  </g>
+<g>
+    <rect x="280" y="332" width="200" height="92" rx="12" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <text x="380" y="358" fill="#F3F4F6" font-size="15" font-weight="600">Server</text>
+    <text x="380" y="381" fill="#9A9AA3" font-size="13">GPU machines</text>
+    <text x="380" y="400.5" fill="#9A9AA3" font-size="13">Long-running tasks</text>
+  </g>
+<g>
+    <rect x="504" y="332" width="200" height="92" rx="12" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <text x="604" y="358" fill="#F3F4F6" font-size="15" font-weight="600">Flow apps</text>
+    <text x="604" y="381" fill="#9A9AA3" font-size="13">Planning · FlowDoc</text>
+    <text x="604" y="400.5" fill="#9A9AA3" font-size="13">FlowTask · FlowBase</text>
+  </g>
   </g>
 </svg>

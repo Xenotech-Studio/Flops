@@ -4,69 +4,87 @@
 <title>Flops · System structure</title>
 <style>
   html, body { margin: 0; background: transparent; }
-  svg { display: block; width: 720px; height: 394px; }
+  svg { display: block; width: 760px; height: auto; }
 </style>
 <body>
 <script>
-// Single geometry for all four assets. ?lang=zh|en&theme=light|dark
+// Shared geometry; preview with ?lang=zh|en&theme=light|dark.
 const params = new URLSearchParams(location.search);
 const lang = params.get('lang') === 'en' ? 'en' : 'zh';
 const theme = params.get('theme') === 'dark' ? 'dark' : 'light';
 const palettes = {
-  light: { card:'#FFFFFF', panel:'#FCFBF9', border:'#D9D3CA', text:'#35322D', muted:'#6F675C', subtle:'#EDE9E3', accent:'#35322D', shadow:'.10' },
-  dark: { card:'#1A1A1E', panel:'#141417', border:'#33333A', text:'#F3F4F6', muted:'#9A9AA3', subtle:'#26262C', accent:'#F3F4F6', shadow:'.28' },
+  light: { card:'#FFFFFF', border:'#D9D3CA', text:'#35322D', muted:'#6F675C', shadow:'.10' },
+  dark: { card:'#1A1A1E', border:'#33333A', text:'#F3F4F6', muted:'#9A9AA3', shadow:'.28' },
 };
 const labels = {
-  zh: ['用户视角的系统结构','你 · 手机 / Web / 桌面端','发起任务、查看结果、直接协作','理解目标 · 调用工具 · 组织执行','连接的电脑','文件 · 终端 · 浏览器','Flops 内置应用'],
-  en: ['System structure from your perspective','You · Phone / Web / Desktop','Start tasks · Review results · Collaborate directly','Understand goals · Use tools · Organize work','Connected computer','Files · Terminal · Browser','Built-in apps'],
+  zh: {
+    title:'Flops 的入口、Agent 与执行目标',
+    description:'通过电脑上的 FlopsDesktop、手机或网页提交任务并接收结果；Flops Agent 将任务派发到你的电脑、服务器或 Flow 软件执行。',
+    intro:'你在这里向 Flops 提需求、看结果',
+    entries:['电脑','手机','网页'],
+    agent:'理解目标 · 调用工具 · 组织执行',
+    targets:[['你的电脑','文件 · 终端 · 浏览器','Codex · Claude Code'],['服务器','GPU 机器 · 长时间任务',''],['Flow 软件','Planning · FlowDoc','FlowTask · FlowBase']],
+  },
+  en: {
+    title:'Flops entry points, Agent and execution targets',
+    description:'Send tasks and receive results through FlopsDesktop on your computer, your phone or the web. Flops Agent dispatches work to your computer, servers or Flow apps.',
+    intro:'Send requests and view results here',
+    entries:['Computer','Phone','Web'],
+    agent:'Understand goals · Use tools · Organize work',
+    targets:[['Your computer','Files · Terminal · Browser','Codex · Claude Code'],['Server','GPU machines','Long-running tasks'],['Flow apps','Planning · FlowDoc','FlowTask · FlowBase']],
+  },
 };
 const c = palettes[theme], t = labels[lang];
-// Baseline spacing follows 1.5 line height: 27 / 25.5 / 22.5 / 19.5.
-const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="394" viewBox="0 0 720 394" role="img" aria-labelledby="title description" xml:lang="${lang === 'zh' ? 'zh-CN' : 'en'}">
-  <title id="title">${t[0]}</title>
-  <desc id="description">${t[1]} ↔ Flops Agent → ${t[4]} / ${t[6]}</desc>
+const icons = [
+  '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4 M7 21h10"/>',
+  '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 5h4 M11 19h2"/>',
+  '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 8h20 M5 5.5h1 M9 5.5h1"/>',
+];
+const entryCards = t.entries.map((label,i) => {
+  const x = 165 + i * 150, center = x + 65;
+  return `<g>
+    <rect x="${x}" y="48" width="130" height="88" rx="12" fill="${c.card}" stroke="${c.border}" stroke-width="0.75"/>
+    <g transform="translate(${center-12} 65)" fill="none" stroke="${c.text}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">${icons[i]}</g>
+    <text x="${center}" y="116" fill="${c.text}" font-size="15" font-weight="600">${label}</text>
+  </g>`;
+}).join('\n');
+const targetCards = t.targets.map(([title,first,second],i) => {
+  const x = 56 + i * 224, center = x + 100;
+  return `<g>
+    <rect x="${x}" y="332" width="200" height="92" rx="12" fill="${c.card}" stroke="${c.border}" stroke-width="0.75"/>
+    <text x="${center}" y="358" fill="${c.text}" font-size="15" font-weight="600">${title}</text>
+    <text x="${center}" y="381" fill="${c.muted}" font-size="13">${first}</text>
+    <text x="${center}" y="400.5" fill="${c.muted}" font-size="13">${second}</text>
+  </g>`;
+}).join('\n');
+// 24px bottom margin; canvas height derives from the last card's lower edge.
+const height = 332 + 92 + 24;
+const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="760" height="${height}" viewBox="0 0 760 ${height}" role="img" aria-labelledby="title description" xml:lang="${lang === 'zh' ? 'zh-CN' : 'en'}">
+  <title id="title">${t.title}</title>
+  <desc id="description">${t.description}</desc>
   <defs>
     <filter id="agent-shadow" x="-20%" y="-50%" width="140%" height="220%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#000000" flood-opacity="${c.shadow}"/>
     </filter>
   </defs>
   <g font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">
-    <text x="360" y="45" fill="${c.text}" font-size="18" font-weight="600">${t[1]}</text>
-    <text x="360" y="71" fill="${c.muted}" font-size="13">${t[2]}</text>
-    <g fill="none" stroke="${c.accent}" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M360 87V111 M357 90L360 87l3 3 M357 108L360 111l3-3"/>
-      <path d="M360 208V230 M206 247V230H514V247 M203 244L206 247l3-3 M511 244L514 247l3-3"/>
+    <text x="380" y="29" fill="${c.muted}" font-size="13">${t.intro}</text>
+    ${entryCards}
+    <!-- Entry cards join a bus; the central open arrows indicate requests AND results. -->
+    <g fill="none" stroke="${c.text}" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M230 136V155H530V136 M380 136V155"/>
+      <path d="M380 155V192 M377 158L380 155l3 3 M377 189L380 192l3-3"/>
+      <!-- Agent dispatches execution in one direction to each target. -->
+      <path d="M380 280V304 M156 324V304H604V324 M380 304V324"/>
+      <path d="M153 321l3 3 3-3 M377 321l3 3 3-3 M601 321l3 3 3-3"/>
     </g>
-    <rect x="176" y="122" width="368" height="86" rx="14" fill="${c.card}" stroke="${c.border}" stroke-width="0.75" filter="url(#agent-shadow)"/>
-    <g transform="translate(284 139)" fill="none" stroke="${c.accent}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="180" y="200" width="400" height="80" rx="14" fill="${c.card}" stroke="${c.border}" stroke-width="0.75" filter="url(#agent-shadow)"/>
+    <g transform="translate(300 215)" fill="none" stroke="${c.text}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 2.5l2.7 6.8 6.8 2.7-6.8 2.7-2.7 6.8-2.7-6.8L2.5 12l6.8-2.7Z"/>
     </g>
-    <text x="373" y="157" fill="${c.text}" font-size="17" font-weight="600">Flops Agent</text>
-    <text x="360" y="182.5" fill="${c.muted}" font-size="13">${t[3]}</text>
-    <rect x="64" y="258" width="284" height="105" rx="14" fill="${c.card}" stroke="${c.border}" stroke-width="0.75"/>
-    <rect x="372" y="258" width="284" height="105" rx="14" fill="${c.card}" stroke="${c.border}" stroke-width="0.75"/>
-    <g transform="translate(90 276)" fill="none" stroke="${c.muted}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="2" y="3" width="20" height="14" rx="2"/>
-      <path d="M12 17v4 M7 21h10"/>
-    </g>
-    <g transform="translate(398 276)" fill="none" stroke="${c.muted}" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="3" y="3" width="7" height="7" rx="1.5"/>
-      <rect x="14" y="3" width="7" height="7" rx="1.5"/>
-      <rect x="3" y="14" width="7" height="7" rx="1.5"/>
-      <rect x="14" y="14" width="7" height="7" rx="1.5"/>
-    </g>
-    <!-- Content: 24px title/icon row + 6px gap + two 19.5px lines = 69px.
-         Both cards: 69 + 18 + 18 = 105px. No backing panel. -->
-    <g fill="${c.text}" font-size="15" font-weight="600" text-anchor="start" dominant-baseline="central">
-      <text x="128" y="288">${t[4]}</text>
-      <text x="436" y="288">${t[6]}</text>
-    </g>
-    <g fill="${c.muted}" font-size="13" text-anchor="start" dominant-baseline="central">
-      <text x="128" y="315.75">${t[5]}</text>
-      <text x="128" y="335.25">Codex · Claude Code</text>
-      <text x="436" y="315.75">Planning · CoWriter</text>
-      <text x="436" y="335.25">CoCoder · FlowBase</text>
-    </g>
+    <text x="394" y="233" fill="${c.text}" font-size="18" font-weight="600">Flops Agent</text>
+    <text x="380" y="258" fill="${c.muted}" font-size="13">${t.agent}</text>
+    ${targetCards}
   </g>
 </svg>`;
 document.body.insertAdjacentHTML('afterbegin', svg);
