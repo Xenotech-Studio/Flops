@@ -46,52 +46,52 @@
       ],
       "output": "FlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_exit_without_enter_is_ignored PASSED [ 83%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_legacy_47_and_1047_recognized PASSED [ 85%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_unterminated_alt_screen_swallows_rest PASSED [ 88%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_vim_session_collapsed PASSED [ 90%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_empty PASSED [ 92%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_matches_decode_output_join PASSED [ 95%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_strips_surrounding_blank_lines_only PASSED [ 97%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestPurity::test_module_has_no_third_party_imports PASSED [100%]\n\n============================== 42 passed in 0.07s ==============================",
       "tree": {
-        "x": 50.68888854980469,
-        "y": 161,
-        "w": 85.33332824707031,
-        "h": 296.8888854980469,
+        "x": 41.88888931274414,
+        "y": 150.5625,
+        "w": 88.33334350585938,
+        "h": 318.07476806640625,
         "logicalWidth": 240,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "main": {
-        "x": 141.71112060546875,
-        "y": 161,
-        "w": 213.33334350585938,
-        "h": 296.8888854980469,
+        "x": 136.11111450195312,
+        "y": 150.5625,
+        "w": 220.83331298828125,
+        "h": 318.07476806640625,
         "logicalWidth": 600,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "chat": {
-        "x": 360.73333740234375,
-        "y": 161,
-        "w": 189.15557861328125,
-        "h": 296.8888854980469,
+        "x": 362.8333435058594,
+        "y": 150.5625,
+        "w": 195.80551147460938,
+        "h": 318.07476806640625,
         "logicalWidth": 532,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "terminal": {
-        "x": 141.71112060546875,
-        "y": 372.5555419921875,
-        "w": 213.33334350585938,
-        "h": 85.33334350585938,
+        "x": 136.11111450195312,
+        "y": 380.3039245605469,
+        "w": 220.83331298828125,
+        "h": 88.33334350585938,
         "logicalWidth": 600,
         "logicalHeight": 240
       },
       "terminalList": {
-        "x": 302.4222412109375,
-        "y": 372.5555419921875,
-        "w": 52.622222900390625,
-        "h": 85.33334350585938,
+        "x": 302.47222900390625,
+        "y": 380.3039245605469,
+        "w": 54.472198486328125,
+        "h": 88.33334350585938,
         "logicalWidth": 148,
         "logicalHeight": 240
       },
       "screen": {
-        "x": 45,
-        "y": 145,
-        "w": 512,
-        "h": 320,
+        "x": 36,
+        "y": 134,
+        "w": 530,
+        "h": 341.9983825683594,
         "logicalWidth": 1440,
-        "logicalHeight": 900
+        "logicalHeight": 929
       },
       "phone": {
         "x": 580,
@@ -236,52 +236,52 @@
       ],
       "output": "FlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_exit_without_enter_is_ignored PASSED [ 83%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_legacy_47_and_1047_recognized PASSED [ 85%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_unterminated_alt_screen_swallows_rest PASSED [ 88%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_vim_session_collapsed PASSED [ 90%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_empty PASSED [ 92%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_matches_decode_output_join PASSED [ 95%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_strips_surrounding_blank_lines_only PASSED [ 97%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestPurity::test_module_has_no_third_party_imports PASSED [100%]\n\n============================== 42 passed in 0.07s ==============================",
       "tree": {
-        "x": 50.68888854980469,
-        "y": 161,
-        "w": 85.33332824707031,
-        "h": 296.8888854980469,
+        "x": 41.88888931274414,
+        "y": 150.5625,
+        "w": 88.33334350585938,
+        "h": 318.07476806640625,
         "logicalWidth": 240,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "main": {
-        "x": 141.71112060546875,
-        "y": 161,
-        "w": 213.33334350585938,
-        "h": 296.8888854980469,
+        "x": 136.11111450195312,
+        "y": 150.5625,
+        "w": 220.83331298828125,
+        "h": 318.07476806640625,
         "logicalWidth": 600,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "chat": {
-        "x": 360.73333740234375,
-        "y": 161,
-        "w": 189.15557861328125,
-        "h": 296.8888854980469,
+        "x": 362.8333435058594,
+        "y": 150.5625,
+        "w": 195.80551147460938,
+        "h": 318.07476806640625,
         "logicalWidth": 532,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "terminal": {
-        "x": 141.71112060546875,
-        "y": 372.5555419921875,
-        "w": 213.33334350585938,
-        "h": 85.33334350585938,
+        "x": 136.11111450195312,
+        "y": 380.3039245605469,
+        "w": 220.83331298828125,
+        "h": 88.33334350585938,
         "logicalWidth": 600,
         "logicalHeight": 240
       },
       "terminalList": {
-        "x": 302.4222412109375,
-        "y": 372.5555419921875,
-        "w": 52.622222900390625,
-        "h": 85.33334350585938,
+        "x": 302.47222900390625,
+        "y": 380.3039245605469,
+        "w": 54.472198486328125,
+        "h": 88.33334350585938,
         "logicalWidth": 148,
         "logicalHeight": 240
       },
       "screen": {
-        "x": 45,
-        "y": 145,
-        "w": 512,
-        "h": 320,
+        "x": 36,
+        "y": 134,
+        "w": 530,
+        "h": 341.9983825683594,
         "logicalWidth": 1440,
-        "logicalHeight": 900
+        "logicalHeight": 929
       },
       "phone": {
         "x": 580,
@@ -426,52 +426,52 @@
       ],
       "output": "FlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_exit_without_enter_is_ignored PASSED [ 83%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_legacy_47_and_1047_recognized PASSED [ 85%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_unterminated_alt_screen_swallows_rest PASSED [ 88%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_vim_session_collapsed PASSED [ 90%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_empty PASSED [ 92%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_matches_decode_output_join PASSED [ 95%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_strips_surrounding_blank_lines_only PASSED [ 97%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestPurity::test_module_has_no_third_party_imports PASSED [100%]\n\n============================== 42 passed in 0.07s ==============================",
       "tree": {
-        "x": 50.68888854980469,
-        "y": 161,
-        "w": 85.33332824707031,
-        "h": 296.8888854980469,
+        "x": 41.88888931274414,
+        "y": 150.5625,
+        "w": 88.33334350585938,
+        "h": 318.07476806640625,
         "logicalWidth": 240,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "main": {
-        "x": 141.71112060546875,
-        "y": 161,
-        "w": 213.33334350585938,
-        "h": 296.8888854980469,
+        "x": 136.11111450195312,
+        "y": 150.5625,
+        "w": 220.83331298828125,
+        "h": 318.07476806640625,
         "logicalWidth": 600,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "chat": {
-        "x": 360.73333740234375,
-        "y": 161,
-        "w": 189.15557861328125,
-        "h": 296.8888854980469,
+        "x": 362.8333435058594,
+        "y": 150.5625,
+        "w": 195.80551147460938,
+        "h": 318.07476806640625,
         "logicalWidth": 532,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "terminal": {
-        "x": 141.71112060546875,
-        "y": 372.5555419921875,
-        "w": 213.33334350585938,
-        "h": 85.33334350585938,
+        "x": 136.11111450195312,
+        "y": 380.3039245605469,
+        "w": 220.83331298828125,
+        "h": 88.33334350585938,
         "logicalWidth": 600,
         "logicalHeight": 240
       },
       "terminalList": {
-        "x": 302.4222412109375,
-        "y": 372.5555419921875,
-        "w": 52.622222900390625,
-        "h": 85.33334350585938,
+        "x": 302.47222900390625,
+        "y": 380.3039245605469,
+        "w": 54.472198486328125,
+        "h": 88.33334350585938,
         "logicalWidth": 148,
         "logicalHeight": 240
       },
       "screen": {
-        "x": 45,
-        "y": 145,
-        "w": 512,
-        "h": 320,
+        "x": 36,
+        "y": 134,
+        "w": 530,
+        "h": 341.9983825683594,
         "logicalWidth": 1440,
-        "logicalHeight": 900
+        "logicalHeight": 929
       },
       "phone": {
         "x": 580,
@@ -616,52 +616,52 @@
       ],
       "output": "FlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_exit_without_enter_is_ignored PASSED [ 83%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_legacy_47_and_1047_recognized PASSED [ 85%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_unterminated_alt_screen_swallows_rest PASSED [ 88%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_vim_session_collapsed PASSED [ 90%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_empty PASSED [ 92%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_matches_decode_output_join PASSED [ 95%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_strips_surrounding_blank_lines_only PASSED [ 97%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestPurity::test_module_has_no_third_party_imports PASSED [100%]\n\n============================== 42 passed in 0.07s ==============================",
       "tree": {
-        "x": 50.68888854980469,
-        "y": 161,
-        "w": 85.33332824707031,
-        "h": 296.8888854980469,
+        "x": 41.88888931274414,
+        "y": 150.5625,
+        "w": 88.33334350585938,
+        "h": 318.07476806640625,
         "logicalWidth": 240,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "main": {
-        "x": 141.71112060546875,
-        "y": 161,
-        "w": 213.33334350585938,
-        "h": 296.8888854980469,
+        "x": 136.11111450195312,
+        "y": 150.5625,
+        "w": 220.83331298828125,
+        "h": 318.07476806640625,
         "logicalWidth": 600,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "chat": {
-        "x": 360.73333740234375,
-        "y": 161,
-        "w": 189.15557861328125,
-        "h": 296.8888854980469,
+        "x": 362.8333435058594,
+        "y": 150.5625,
+        "w": 195.80551147460938,
+        "h": 318.07476806640625,
         "logicalWidth": 532,
-        "logicalHeight": 835
+        "logicalHeight": 864
       },
       "terminal": {
-        "x": 141.71112060546875,
-        "y": 372.5555419921875,
-        "w": 213.33334350585938,
-        "h": 85.33334350585938,
+        "x": 136.11111450195312,
+        "y": 380.3039245605469,
+        "w": 220.83331298828125,
+        "h": 88.33334350585938,
         "logicalWidth": 600,
         "logicalHeight": 240
       },
       "terminalList": {
-        "x": 302.4222412109375,
-        "y": 372.5555419921875,
-        "w": 52.622222900390625,
-        "h": 85.33334350585938,
+        "x": 302.47222900390625,
+        "y": 380.3039245605469,
+        "w": 54.472198486328125,
+        "h": 88.33334350585938,
         "logicalWidth": 148,
         "logicalHeight": 240
       },
       "screen": {
-        "x": 45,
-        "y": 145,
-        "w": 512,
-        "h": 320,
+        "x": 36,
+        "y": 134,
+        "w": 530,
+        "h": 341.9983825683594,
         "logicalWidth": 1440,
-        "logicalHeight": 900
+        "logicalHeight": 929
       },
       "phone": {
         "x": 580,
