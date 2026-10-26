@@ -1,6 +1,22 @@
 # 图 1：对话组织与真实素材来源
 
-本轮只修改 `FlopsWeb/docs-assets/` 与 `FlopsWeb/public/docs-img/`，没有 commit、push 或运行 `npm run build`。保留透明背景、电脑三栏、1440×900 桌面逻辑视口、240px 文件树、600px 工作区及原有设备外壳。产品界面保持原有深色，透明图分别放在亮色、暗色页面上验收。
+图 1 通过 `figure-1.html?lang=zh|en&theme=light|dark` 生成。保留透明背景、电脑三栏、1440×900 桌面逻辑视口、240px 文件树、600px 工作区及原有设备外壳。产品界面按真实亮/暗色配色绘制，设备外壳保持原样。未 commit 或 push。
+
+## 亮色 token 来源
+
+路径均相对仓库根目录，行号对应本次核对的工作区版本：
+
+| 区块 | 来源（文件:行号）与取值 |
+| --- | --- |
+| 手机聊天背景、表面、输入框 | `FlopsMobile/src/theme/appColors.ts:110`、`:135–153`：iOS `chatScreenBackground=#f9fafb`、`surface/inputBg/composerModernBg=#ffffff` |
+| 手机文字、边框 | `FlopsMobile/src/theme/appColors.ts:158–180`、`:216`：主文字 `#111827`、标题 `#0f172a`、次文字 `#374151`、弱文字 `#6b7280`、边框 `#e5e7eb`、输入细边 `rgba(0,0,0,0.10)` |
+| 手机工具卡、用户气泡、发送按钮 | `FlopsMobile/src/theme/appColors.ts:182–199`：工具底 `#f5f5f5`、徽章底 `#e5e5e5`、边框 `#d4d4d4`；气泡 `#1c1c1c/#f0f0f0`；发送底 `#374151`。亮色主题的用户气泡仍是深底浅字，两端示意图统一使用这组气泡色 |
+| 桌面背景、面板、文字、边框 | `FlopsDesktop/src/app.css:27–36`：`--color-bg=#ffffff`、`--color-bg-muted=#f3f4f6`、正文 `#262626`、弱文字 `#525252`、边框 `#e5e5e5` |
+| 代码高亮 | `FlopsDesktop/src/cocoder-ui-core/lib/cocoderThemes.js:68–91`：Modern Light 蓝色关键字 `#0000FF`、字符串 `#A31515`、函数 `#795E26`、变量 `#001080`、注释 `#008000`、黑色标点、白底及 4% 黑色当前行。按 Dark/Light 语义 token 配对替换，不使用反相滤镜 |
+| 桌面终端 | `FlopsDesktop/src/cocoder-ui-core/components/CocoderTerminal.jsx:21–25`：LIGHT_THEME 背景 `#ffffff`、前景 `#262626` |
+| 桌面真实 ExecCommandCard | `FlopsDesktop/src/flops-chat-ui/chat-ui.css:615–618`、`:1033–1046`、`:1090–1098`：复用组件自身亮色规则，包括浅灰卡片、徽章、命令字色与绿色提示符；暗色继续使用该文件的 data-theme 规则 |
+
+主题缺省/非法参数保留原来的暗色效果。文档引用 `-light.svg`，`Docs.jsx` 共用正则覆盖 `system-structure` 与 `usage-cross-device`（含 `-en`），暗色时换成 `-dark.svg`。共用图片组件还订阅系统主题变化，补足偏好上下文仅在模式变化时重算的限制。
 
 ## 两端一致的消息序列
 
@@ -40,22 +56,29 @@ PYTHONDONTWRITEBYTECODE=1 python -m pytest FlopsDesktop/python_core/tests/test_t
 
 ## 验证与截图
 
-独立 `file://` HTML + Playwright，无 Vite 服务、无应用构建。`figure-1-verification/checks.json` 记录中英文结果：两端均为 `user → assistant → tool → assistant → assistant`；消息标识数均为 `[0,1,0,0,0]`；两端文本相同；真实卡片与收起控件存在；全部消息位于输入框上方；三个项目标签均为 my-app；代码与日志核对通过；三栏尺寸、终端尺寸和可见性保持；无页面横向溢出或 JS 错误。
+`npm run build` 成功（包含文档同步与 42 篇预渲染）。构建现有警告包括 Editor.jsx 重复 onFocus、动态/静态混合导入和大包体积。
 
-- 亮色页面实拍：`figure-1-verification/docs-what-is-flops-light.png`
-- 暗色页面实拍：`figure-1-verification/docs-what-is-flops-dark.png`
-- 图本身亮暗验收：`figure-1-verification/{zh,en}-{light,dark}.png`
-- 桌面放大：`figure-1-verification/desktop-detail.png`
-- 透明正式图：`../public/docs-img/usage-cross-device{,-en}.{png,svg}`
+`verify-figure-1.mjs` 对中英文、亮暗四种组合验证：代码与已有真实日志逐字核对、消息一致性、三栏及终端几何、内容可见性、透明背景、手机和终端背景色、代码关键字色，无页面 JS 错误。`checks.json` 保存测量结果。
 
-页面实拍来自已有 `dist/docs/what-is-flops/index.html` 的独立静态副本：删除应用脚本，引用已有 CSS 与当前 `src/pages/Docs.css`，使用最新正式图片。不是线上交互页面截图。视口 1440×1050，图片区宽约 848px，测量见 `docs-measurements.json`。已目视检查亮暗页面截图。
+`capture-docs-figure-1.mjs` 启动独立随机端口 Vite preview，加载实际构建的应用（保留应用脚本），在 `/docs/what-is-flops`、`/en/docs/what-is-flops` 点击真实主题按钮，在同一页面切换亮/暗，并验证跟随系统的即时变化。图 1 和图 2 同时检查；实际 `<img src>`、完整 URL、HTTP 状态记录在 `figure-1-verification/docs-theme-evidence.json`。
+
+- 本地应用实拍：`figure-1-verification/docs-{zh,en}-{light,dark}.png`
+- 透明图验收：`figure-1-verification/{zh,en}-{light,dark}.png`
+- 正式资源（每项均有 PNG 与内嵌 PNG 的 SVG，1700×1100）：
+  - `../public/docs-img/usage-cross-device-light.{png,svg}`
+  - `../public/docs-img/usage-cross-device-dark.{png,svg}`
+  - `../public/docs-img/usage-cross-device-en-light.{png,svg}`
+  - `../public/docs-img/usage-cross-device-en-dark.{png,svg}`
+
+旧无主题后缀资源已删除；旧静态验证副本及比较页的引用已迁移。早期 `docs-what-is-flops-*.png`、`docs-measurements.json` 和静态 HTML 仅保留为历史记录，当前验收以 docs-theme-evidence.json 和 docs-{zh,en}-*.png 为准。未部署或验证线上。
 
 从仓库根目录复现：
 
 ```sh
-node FlopsWeb/docs-assets/render-command-card.mjs
-python FlopsWeb/docs-assets/fill-figure-1.py
 PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node FlopsWeb/docs-assets/render-figure-1.mjs
 PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node FlopsWeb/docs-assets/verify-figure-1.mjs
+(cd FlopsWeb && npm run build)
 PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node FlopsWeb/docs-assets/capture-docs-figure-1.mjs
 ```
+
+`PLAYWRIGHT_MODULE` 可替换为本机 Playwright 的绝对入口路径；已安装可直接导入的 playwright 时可省略。

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -9,6 +9,7 @@ import { Search } from 'lucide-react';
 import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import { DOC_GROUPS as EN_GROUPS, DOC_PAGES as EN_PAGES } from '../content/docs-en/index.js';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import './Docs.css';
 
 const defaultDescription = 'Flops 是能够实际使用计算机和工具的 AI Agent，也是你与整个 AI Agent 工作生态之间的统一入口。官方实例登录就能用，也支持自托管。';
@@ -63,7 +64,41 @@ function MarkdownHeading({ level, id, children }) {
   );
 }
 
+// Keep Markdown portable: light SVGs are the fallback outside the themed Docs UI.
+const themedDocsImage = /^\/docs-img\/(?:system-structure|usage-cross-device)(?:-en)?-light\.svg$/;
+
+// The preference context only recomputes on mode changes; subscribe to OS changes
+// as well so system mode follows the live document theme without a reload.
+function subscribeSystemTheme(onChange) {
+  const media = window.matchMedia('(prefers-color-scheme: dark)');
+  media.addEventListener('change', onChange);
+  return () => media.removeEventListener('change', onChange);
+}
+const systemIsDark = () => window.matchMedia('(prefers-color-scheme: dark)').matches;
+const serverIsDark = () => false;
+
+function MarkdownImage({ src, alt, title }) {
+  const { colorThemeMode, resolvedColorTheme } = useDisplaySettings();
+  const prefersDark = useSyncExternalStore(subscribeSystemTheme, systemIsDark, serverIsDark);
+  const currentTheme = colorThemeMode === 'system' ? (prefersDark ? 'dark' : 'light') : resolvedColorTheme;
+  const themedSrc = themedDocsImage.test(src) && currentTheme === 'dark'
+    ? src.replace('-light.svg', '-dark.svg') : src;
+  return <img src={themedSrc} alt={alt} title={title} />;
+}
+
+function MarkdownParagraph({ node, children }) {
+  const content = node.children.filter((child) => child.type !== 'text' || child.value.trim());
+  if (content.length === 2 && content[0].tagName === 'img'
+    && themedDocsImage.test(content[0].properties.src) && content[1].tagName === 'em') {
+    const [image, caption] = Children.toArray(children).filter((child) => typeof child !== 'string' || child.trim());
+    return <figure className="docs-system-figure">{image}<figcaption>{caption}</figcaption></figure>;
+  }
+  return <p>{children}</p>;
+}
+
 const markdownComponents = {
+  img: MarkdownImage,
+  p: MarkdownParagraph,
   a: MarkdownLink,
   h2: (props) => <MarkdownHeading level={2} {...props} />,
   h3: (props) => <MarkdownHeading level={3} {...props} />,
@@ -154,6 +189,13 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
     document.title = `${pageTitle} · Flops ${en ? 'Docs' : '文档'}`;
     return () => { document.title = originalTitle; };
   }, [pageTitle, en]);
+
+  useEffect(() => {
+    const meta = document.querySelector('meta[name="description"]');
+    if (!meta) return;
+    meta.content = pageMetadata?.summary || pageTitle;
+    return () => { meta.content = defaultDescription; };
+  }, [pageMetadata?.summary, pageTitle]);
 
   useEffect(() => {
     const originalLang = document.documentElement.lang;

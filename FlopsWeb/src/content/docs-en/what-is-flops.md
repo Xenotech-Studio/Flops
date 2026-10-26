@@ -24,7 +24,7 @@ This goes beyond development. You can also ask Flops to organize material using 
 
 **You set the goals and make the decisions. Flops helps you get things done with the tools and computing resources you already have.**
 
-![Illustration based on the product UI: a phone requests a check of ~/Projects/my-app, the computer runs tests, and results return to the phone.](/docs-img/usage-cross-device-en.svg)
+![Illustration based on the product UI: a phone requests a check of ~/Projects/my-app, the computer runs tests, and results return to the phone.](/docs-img/usage-cross-device-en-light.svg)
 
 *Figure 1: Ask on your phone. Work on your computer. Illustration based on the product UI; terminal output is excerpted from local tests, not a record of a real remote task.*
 

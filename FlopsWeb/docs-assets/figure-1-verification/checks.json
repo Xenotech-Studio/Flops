@@ -1,9 +1,10 @@
 {
-  "mode": "standalone file://; fixed dark product UI on light/dark page backgrounds",
+  "mode": "standalone file://; real light/dark product palettes with transparent backgrounds",
   "errors": [],
   "checks": [
     {
       "lang": "zh",
+      "theme": "light",
       "density": {
         "editorLines": 28,
         "treeNodes": 24,
@@ -163,10 +164,227 @@
           "my-app",
           "my-app"
         ]
+      },
+      "palette": {
+        ".mobile": {
+          "background": "rgb(249, 250, 251)",
+          "color": "rgb(17, 24, 39)"
+        },
+        ".screen": {
+          "background": "rgb(255, 255, 255)",
+          "color": "rgb(17, 17, 17)"
+        },
+        ".editor": {
+          "background": "rgb(255, 255, 255)",
+          "color": "rgb(17, 17, 17)"
+        },
+        ".terminal": {
+          "background": "rgb(255, 255, 255)",
+          "color": "rgb(17, 17, 17)"
+        },
+        ".user": {
+          "background": "rgb(28, 28, 28)",
+          "color": "rgb(240, 240, 240)"
+        },
+        ".code span[style]": {
+          "background": "rgba(0, 0, 0, 0)",
+          "color": "rgb(0, 0, 255)"
+        }
+      }
+    },
+    {
+      "lang": "zh",
+      "theme": "dark",
+      "density": {
+        "editorLines": 28,
+        "treeNodes": 24,
+        "terminalLines": 10,
+        "desktopMessages": 5,
+        "phoneMessages": 5,
+        "codeVisible": true,
+        "terminalVisible": true
+      },
+      "code": [
+        "class TestNormalizeText(unittest.TestCase):",
+        "    def test_matches_decode_output_join(self):",
+        "        raw = f\"{ESC}[32mline one   {ESC}[0m\\nline two\\t\\n\"",
+        "        decoded = \"\\n\".join(tt.decode_scrollback(raw.encode(\"utf-8\")))",
+        "        # 客户端选中的是渲染后的文本（无转义序列），但可能带尾随空格 / CRLF",
+        "        selected = \"line one   \\r\\nline two\\r\\n\"",
+        "        self.assertEqual(tt.normalize_text(selected), decoded)",
+        "",
+        "    def test_empty(self):",
+        "        self.assertEqual(tt.normalize_text(\"\"), \"\")",
+        "        self.assertEqual(tt.normalize_text(\"\\n\\n\"), \"\")",
+        "",
+        "    def test_strips_surrounding_blank_lines_only(self):",
+        "        self.assertEqual(tt.normalize_text(\"\\na\\n\\nb\\n\\n\"), \"a\\n\\nb\")",
+        "",
+        "",
+        "class TestPurity(unittest.TestCase):",
+        "    def test_module_has_no_third_party_imports(self):",
+        "        \"\"\"terminal_text 必须保持零依赖（可在任意环境、任意上下文里安全 import）。\"\"\"",
+        "        src = _MOD_PATH.read_text(encoding=\"utf-8\")",
+        "        allowed = {\"from __future__ import annotations\", \"from typing import List\"}",
+        "        for line in src.splitlines():",
+        "            s = line.strip()",
+        "            if s.startswith(\"import \") or s.startswith(\"from \"):",
+        "                self.assertIn(s, allowed, f\"terminal_text.py 出现了预期外的 import: {s}\")",
+        "",
+        "",
+        "if __name__ == \"__main__\":"
+      ],
+      "output": "FlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_exit_without_enter_is_ignored PASSED [ 83%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_legacy_47_and_1047_recognized PASSED [ 85%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_unterminated_alt_screen_swallows_rest PASSED [ 88%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_vim_session_collapsed PASSED [ 90%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_empty PASSED [ 92%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_matches_decode_output_join PASSED [ 95%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_strips_surrounding_blank_lines_only PASSED [ 97%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestPurity::test_module_has_no_third_party_imports PASSED [100%]\n\n============================== 42 passed in 0.07s ==============================",
+      "tree": {
+        "x": 50.68888854980469,
+        "y": 161,
+        "w": 85.33332824707031,
+        "h": 296.8888854980469,
+        "logicalWidth": 240,
+        "logicalHeight": 835
+      },
+      "main": {
+        "x": 141.71112060546875,
+        "y": 161,
+        "w": 213.33334350585938,
+        "h": 296.8888854980469,
+        "logicalWidth": 600,
+        "logicalHeight": 835
+      },
+      "chat": {
+        "x": 360.73333740234375,
+        "y": 161,
+        "w": 189.15557861328125,
+        "h": 296.8888854980469,
+        "logicalWidth": 532,
+        "logicalHeight": 835
+      },
+      "terminal": {
+        "x": 141.71112060546875,
+        "y": 372.5555419921875,
+        "w": 213.33334350585938,
+        "h": 85.33334350585938,
+        "logicalWidth": 600,
+        "logicalHeight": 240
+      },
+      "terminalList": {
+        "x": 302.4222412109375,
+        "y": 372.5555419921875,
+        "w": 52.622222900390625,
+        "h": 85.33334350585938,
+        "logicalWidth": 148,
+        "logicalHeight": 240
+      },
+      "screen": {
+        "x": 45,
+        "y": 145,
+        "w": 512,
+        "h": 320,
+        "logicalWidth": 1440,
+        "logicalHeight": 900
+      },
+      "phone": {
+        "x": 580,
+        "y": 26,
+        "w": 228,
+        "h": 494,
+        "logicalWidth": 228,
+        "logicalHeight": 494
+      },
+      "plusOpacity": "0",
+      "transparent": "rgba(0, 0, 0, 0)",
+      "overflow": false,
+      "conversation": {
+        "desktop": {
+          "sequence": [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "assistant"
+          ],
+          "labels": [
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "texts": [
+            "帮我检查家里电脑上的项目，必要时调用 Codex，跑完测试告诉我结果，先不要提交代码。",
+            "Flops我来检查一下项目，先跑一遍测试看看当前状态。",
+            "终端命令 (python)成功$ python -m pytest -v -p no:cacheprovider my-app/python_core/tests/test_terminal_text.py42 passed in 0.07s执行完成pytest 耗时：0.07s",
+            "42 项测试全部通过。",
+            "这组测试通过，未发现需要修改的地方。没有修改或提交代码。"
+          ],
+          "cards": 1,
+          "collapse": 1,
+          "visible": true,
+          "output": "42 passed in 0.07s"
+        },
+        "phone": {
+          "sequence": [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "assistant"
+          ],
+          "labels": [
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "texts": [
+            "帮我检查家里电脑上的项目，必要时调用 Codex，跑完测试告诉我结果，先不要提交代码。",
+            "Flops我来检查一下项目，先跑一遍测试看看当前状态。",
+            "终端命令 (python)成功$ python -m pytest -v -p no:cacheprovider my-app/python_core/tests/test_terminal_text.py42 passed in 0.07s执行完成pytest 耗时：0.07s",
+            "42 项测试全部通过。",
+            "这组测试通过，未发现需要修改的地方。没有修改或提交代码。"
+          ],
+          "cards": 1,
+          "collapse": 1,
+          "visible": true,
+          "output": "42 passed in 0.07s"
+        },
+        "project": [
+          "my-app",
+          "my-app",
+          "my-app"
+        ]
+      },
+      "palette": {
+        ".mobile": {
+          "background": "rgb(16, 16, 16)",
+          "color": "rgb(243, 244, 246)"
+        },
+        ".screen": {
+          "background": "rgb(22, 22, 22)",
+          "color": "rgb(237, 237, 237)"
+        },
+        ".editor": {
+          "background": "rgb(30, 30, 30)",
+          "color": "rgb(237, 237, 237)"
+        },
+        ".terminal": {
+          "background": "rgb(30, 30, 30)",
+          "color": "rgb(237, 237, 237)"
+        },
+        ".user": {
+          "background": "rgb(52, 52, 58)",
+          "color": "rgb(201, 201, 209)"
+        },
+        ".code span[style]": {
+          "background": "rgba(0, 0, 0, 0)",
+          "color": "rgb(86, 156, 214)"
+        }
       }
     },
     {
       "lang": "en",
+      "theme": "light",
       "density": {
         "editorLines": 28,
         "treeNodes": 24,
@@ -326,6 +544,222 @@
           "my-app",
           "my-app"
         ]
+      },
+      "palette": {
+        ".mobile": {
+          "background": "rgb(249, 250, 251)",
+          "color": "rgb(17, 24, 39)"
+        },
+        ".screen": {
+          "background": "rgb(255, 255, 255)",
+          "color": "rgb(17, 17, 17)"
+        },
+        ".editor": {
+          "background": "rgb(255, 255, 255)",
+          "color": "rgb(17, 17, 17)"
+        },
+        ".terminal": {
+          "background": "rgb(255, 255, 255)",
+          "color": "rgb(17, 17, 17)"
+        },
+        ".user": {
+          "background": "rgb(28, 28, 28)",
+          "color": "rgb(240, 240, 240)"
+        },
+        ".code span[style]": {
+          "background": "rgba(0, 0, 0, 0)",
+          "color": "rgb(0, 0, 255)"
+        }
+      }
+    },
+    {
+      "lang": "en",
+      "theme": "dark",
+      "density": {
+        "editorLines": 28,
+        "treeNodes": 24,
+        "terminalLines": 10,
+        "desktopMessages": 5,
+        "phoneMessages": 5,
+        "codeVisible": true,
+        "terminalVisible": true
+      },
+      "code": [
+        "class TestNormalizeText(unittest.TestCase):",
+        "    def test_matches_decode_output_join(self):",
+        "        raw = f\"{ESC}[32mline one   {ESC}[0m\\nline two\\t\\n\"",
+        "        decoded = \"\\n\".join(tt.decode_scrollback(raw.encode(\"utf-8\")))",
+        "        # 客户端选中的是渲染后的文本（无转义序列），但可能带尾随空格 / CRLF",
+        "        selected = \"line one   \\r\\nline two\\r\\n\"",
+        "        self.assertEqual(tt.normalize_text(selected), decoded)",
+        "",
+        "    def test_empty(self):",
+        "        self.assertEqual(tt.normalize_text(\"\"), \"\")",
+        "        self.assertEqual(tt.normalize_text(\"\\n\\n\"), \"\")",
+        "",
+        "    def test_strips_surrounding_blank_lines_only(self):",
+        "        self.assertEqual(tt.normalize_text(\"\\na\\n\\nb\\n\\n\"), \"a\\n\\nb\")",
+        "",
+        "",
+        "class TestPurity(unittest.TestCase):",
+        "    def test_module_has_no_third_party_imports(self):",
+        "        \"\"\"terminal_text 必须保持零依赖（可在任意环境、任意上下文里安全 import）。\"\"\"",
+        "        src = _MOD_PATH.read_text(encoding=\"utf-8\")",
+        "        allowed = {\"from __future__ import annotations\", \"from typing import List\"}",
+        "        for line in src.splitlines():",
+        "            s = line.strip()",
+        "            if s.startswith(\"import \") or s.startswith(\"from \"):",
+        "                self.assertIn(s, allowed, f\"terminal_text.py 出现了预期外的 import: {s}\")",
+        "",
+        "",
+        "if __name__ == \"__main__\":"
+      ],
+      "output": "FlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_exit_without_enter_is_ignored PASSED [ 83%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_legacy_47_and_1047_recognized PASSED [ 85%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_unterminated_alt_screen_swallows_rest PASSED [ 88%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestAlternateScreen::test_vim_session_collapsed PASSED [ 90%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_empty PASSED [ 92%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_matches_decode_output_join PASSED [ 95%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestNormalizeText::test_strips_surrounding_blank_lines_only PASSED [ 97%]\nFlopsDesktop/python_core/tests/test_terminal_text.py::TestPurity::test_module_has_no_third_party_imports PASSED [100%]\n\n============================== 42 passed in 0.07s ==============================",
+      "tree": {
+        "x": 50.68888854980469,
+        "y": 161,
+        "w": 85.33332824707031,
+        "h": 296.8888854980469,
+        "logicalWidth": 240,
+        "logicalHeight": 835
+      },
+      "main": {
+        "x": 141.71112060546875,
+        "y": 161,
+        "w": 213.33334350585938,
+        "h": 296.8888854980469,
+        "logicalWidth": 600,
+        "logicalHeight": 835
+      },
+      "chat": {
+        "x": 360.73333740234375,
+        "y": 161,
+        "w": 189.15557861328125,
+        "h": 296.8888854980469,
+        "logicalWidth": 532,
+        "logicalHeight": 835
+      },
+      "terminal": {
+        "x": 141.71112060546875,
+        "y": 372.5555419921875,
+        "w": 213.33334350585938,
+        "h": 85.33334350585938,
+        "logicalWidth": 600,
+        "logicalHeight": 240
+      },
+      "terminalList": {
+        "x": 302.4222412109375,
+        "y": 372.5555419921875,
+        "w": 52.622222900390625,
+        "h": 85.33334350585938,
+        "logicalWidth": 148,
+        "logicalHeight": 240
+      },
+      "screen": {
+        "x": 45,
+        "y": 145,
+        "w": 512,
+        "h": 320,
+        "logicalWidth": 1440,
+        "logicalHeight": 900
+      },
+      "phone": {
+        "x": 580,
+        "y": 26,
+        "w": 228,
+        "h": 494,
+        "logicalWidth": 228,
+        "logicalHeight": 494
+      },
+      "plusOpacity": "0",
+      "transparent": "rgba(0, 0, 0, 0)",
+      "overflow": false,
+      "conversation": {
+        "desktop": {
+          "sequence": [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "assistant"
+          ],
+          "labels": [
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "texts": [
+            "Check the project on my home computer. Use Codex if needed, run tests and report the results. Do not commit code yet.",
+            "FlopsI’ll check the project and run the tests first.",
+            "终端命令 (python)成功$ python -m pytest -v -p no:cacheprovider my-app/python_core/tests/test_terminal_text.py42 passed in 0.07s执行完成pytest duration: 0.07s",
+            "All 42 tests passed.",
+            "This test suite passed, with no changes indicated. No code was changed or committed."
+          ],
+          "cards": 1,
+          "collapse": 1,
+          "visible": true,
+          "output": "42 passed in 0.07s"
+        },
+        "phone": {
+          "sequence": [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "assistant"
+          ],
+          "labels": [
+            0,
+            1,
+            0,
+            0,
+            0
+          ],
+          "texts": [
+            "Check the project on my home computer. Use Codex if needed, run tests and report the results. Do not commit code yet.",
+            "FlopsI’ll check the project and run the tests first.",
+            "终端命令 (python)成功$ python -m pytest -v -p no:cacheprovider my-app/python_core/tests/test_terminal_text.py42 passed in 0.07s执行完成pytest duration: 0.07s",
+            "All 42 tests passed.",
+            "This test suite passed, with no changes indicated. No code was changed or committed."
+          ],
+          "cards": 1,
+          "collapse": 1,
+          "visible": true,
+          "output": "42 passed in 0.07s"
+        },
+        "project": [
+          "my-app",
+          "my-app",
+          "my-app"
+        ]
+      },
+      "palette": {
+        ".mobile": {
+          "background": "rgb(16, 16, 16)",
+          "color": "rgb(243, 244, 246)"
+        },
+        ".screen": {
+          "background": "rgb(22, 22, 22)",
+          "color": "rgb(237, 237, 237)"
+        },
+        ".editor": {
+          "background": "rgb(30, 30, 30)",
+          "color": "rgb(237, 237, 237)"
+        },
+        ".terminal": {
+          "background": "rgb(30, 30, 30)",
+          "color": "rgb(237, 237, 237)"
+        },
+        ".user": {
+          "background": "rgb(52, 52, 58)",
+          "color": "rgb(201, 201, 209)"
+        },
+        ".code span[style]": {
+          "background": "rgba(0, 0, 0, 0)",
+          "color": "rgb(86, 156, 214)"
+        }
       }
     }
   ]
