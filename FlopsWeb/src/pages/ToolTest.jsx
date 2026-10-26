@@ -1669,7 +1669,7 @@ function MemoryRecallTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
               )}
 
               {kUserMissing && (
-                <p className="tool-test-form-hint" style={{ color: '#888' }}>
+                <p className="tool-test-form-hint" style={{ color: 'var(--color-text-muted)' }}>
                   未登录加密，无法查询加密 agent 的记忆——请先在 FlopsWeb 完成 Phase 1 加密登录（K_user 写进本机 localStorage）后再回来。
                 </p>
               )}

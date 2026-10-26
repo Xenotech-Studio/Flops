@@ -86,7 +86,7 @@
   background: transparent;
   cursor: pointer;
   font-size: 0.95rem;
-  color: #262626;
+  color: var(--color-text-body);
 }
 
 .tool-test-tree-package-btn:hover {
@@ -120,12 +120,12 @@
   background: transparent;
   cursor: pointer;
   font-size: 0.9rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .tool-test-tree-tool-btn:hover {
   background: #f0f0f0;
-  color: #262626;
+  color: var(--color-text-body);
 }
 
 .tool-test-tree-tool-btn.active {
@@ -237,7 +237,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.95rem;
 }
 
@@ -253,7 +253,7 @@
   flex-shrink: 0;
   font-size: 0.9rem;
   font-weight: 600;
-  color: #555;
+  color: var(--color-text-muted);
   margin-bottom: 0.75rem;
   padding-bottom: 0.5rem;
   border-bottom: 1px solid #eee;
@@ -272,7 +272,7 @@
   align-items: center;
   justify-content: center;
   height: 200px;
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 1rem;
 }
 
@@ -296,7 +296,7 @@
 
 .tool-test-form label span {
   font-size: 0.9rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .tool-test-form textarea,
@@ -345,7 +345,7 @@
   align-self: flex-start;
   padding: 0.6rem 1.2rem;
   background: #fff;
-  color: #444;
+  color: var(--color-text-body);
   border: 1px solid #c5c5c5;
   border-radius: 6px;
   cursor: pointer;
@@ -395,7 +395,7 @@
 }
 
 .tool-test-result-tabs button:hover {
-  color: #262626;
+  color: var(--color-text-body);
 }
 
 .tool-test-result-tabs button.active {
@@ -444,13 +444,13 @@
 
 .tool-result-msg {
   margin: 0.5rem 0 0;
-  color: #555;
+  color: var(--color-text-muted);
   font-size: 0.9rem;
 }
 
 .tool-result-muted {
   margin: 0;
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.9rem;
 }
 
@@ -484,7 +484,7 @@
 .tool-result-time-value {
   font-size: 1.25rem;
   font-weight: 600;
-  color: #262626;
+  color: var(--color-text-body);
   font-variant-numeric: tabular-nums;
 }
 
@@ -501,11 +501,11 @@
 .tool-result-moon-date {
   font-size: 1.1rem;
   font-weight: 600;
-  color: #262626;
+  color: var(--color-text-body);
 }
 
 .tool-result-moon-name {
-  color: #555;
+  color: var(--color-text-muted);
   margin: 0.25rem 0 0.5rem;
 }
 
@@ -528,7 +528,7 @@
 
 .tool-result-weather-loc {
   font-weight: 600;
-  color: #262626;
+  color: var(--color-text-body);
   margin-bottom: 0.5rem;
 }
 
@@ -546,7 +546,7 @@
 .tool-result-weather-daily h4 {
   margin: 0.5rem 0 0.25rem;
   font-size: 0.9rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .tool-result-weather-daily ul {
@@ -579,7 +579,7 @@
 .tool-result-search-title {
   font-size: 1rem;
   font-weight: 500;
-  color: #222;
+  color: var(--color-text-strong);
   line-height: 1.35;
   margin-bottom: 0.35rem;
 }
@@ -594,7 +594,7 @@
 
 .tool-result-search-link-label {
   flex-shrink: 0;
-  color: #888;
+  color: var(--color-text-muted);
   font-size: 0.8rem;
 }
 
@@ -643,7 +643,7 @@
 .tool-result-snippet {
   margin: 0.35rem 0 0;
   font-size: 0.9rem;
-  color: #555;
+  color: var(--color-text-muted);
   line-height: 1.4;
 }
 
@@ -667,13 +667,13 @@
   background: #e8e8e8;
   border-radius: 4px;
   font-size: 0.8rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .tool-result-doctree-id {
   margin-left: 0.5rem;
   font-size: 0.8rem;
-  color: #888;
+  color: var(--color-text-muted);
 }
 
 /* show_task_tree_in_project：同一行左标题右灰字摘要 + 无背景代码区 + 复制 */
@@ -692,7 +692,7 @@
   min-width: 0;
   font-size: 0.95rem;
   font-weight: 600;
-  color: #1a1a1a;
+  color: var(--color-text-strong);
   line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -748,7 +748,7 @@
   padding: 1.6rem 2.25rem 0.25rem 0;
   background: transparent;
   border: none;
-  color: #262626;
+  color: var(--color-text-body);
   font-size: 0.8125rem;
   line-height: 1.45;
   white-space: pre;
@@ -813,13 +813,13 @@
 .tool-test-no-executor-msg {
   font-size: 1.1rem;
   font-weight: 600;
-  color: #555;
+  color: var(--color-text-muted);
   margin: 0.5rem 0;
 }
 
 .tool-test-no-executor-hint {
   font-size: 0.9rem;
-  color: #777;
+  color: var(--color-text-muted);
   margin: 0.25rem 0 0;
 }
 
@@ -834,7 +834,7 @@
 
 .tool-test-executor-select label span {
   font-size: 0.9rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .tool-test-executor-select select {
@@ -930,7 +930,7 @@
   padding: 6px 12px;
   font-size: 13px;
   cursor: pointer;
-  color: #262626;
+  color: var(--color-text-body);
 }
 
 /* 覆盖 .tool-test-form label { flex-direction: column }，否则复选框与文字会上下分行 */
@@ -954,7 +954,7 @@
   flex: 1;
   min-width: 0;
   font-size: 13px;
-  color: #262626;
+  color: var(--color-text-body);
   line-height: 1.35;
 }
 

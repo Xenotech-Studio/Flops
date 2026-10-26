@@ -286,12 +286,12 @@
 .admin-release-android-hint {
   margin: 0 0 0.75rem;
   font-size: 0.85rem;
-  color: var(--color-text-subtle, #666);
+  color: var(--color-text-muted, #666);
 }
 
 .admin-desktop-delete-modal .modal-body p {
   margin: 0;
-  color: #333;
+  color: var(--color-text-body);
 }
 
 .admin-desktop-delete-confirm-btn {
@@ -348,7 +348,7 @@
 .admin-header h1 {
   margin: 0;
   font-size: 1.2rem;
-  color: #333;
+  color: var(--color-text-body);
 }
 
 .admin-header-actions {
@@ -358,7 +358,7 @@
 }
 
 .user-name {
-  color: #666;
+  color: var(--color-text-muted);
   font-size: 0.9rem;
 }
 
@@ -374,7 +374,7 @@
 
 .back-button {
   background-color: var(--color-bg-subtle);
-  color: #333;
+  color: var(--color-text-body);
 }
 
 .back-button:hover {
@@ -439,7 +439,7 @@
   padding: 0.5rem 0.65rem;
   border: none;
   background-color: transparent;
-  color: #666;
+  color: var(--color-text-muted);
   cursor: pointer;
   font-size: var(--text-sm);
   line-height: 1.35;
@@ -460,7 +460,7 @@
 }
 
 .tab-button:hover {
-  color: #333;
+  color: var(--color-text-body);
   background-color: var(--color-bg-muted);
 }
 
@@ -641,7 +641,7 @@
   align-items: center;
   flex: 1;
   min-height: 12rem;
-  color: #666;
+  color: var(--color-text-muted);
   font-size: 1.1rem;
 }
 
@@ -738,7 +738,7 @@ html[data-theme="dark"] .flex-table-row.admin-skel-banner {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #666;
+  color: var(--color-text-muted);
   position: relative;
 }
 
@@ -755,7 +755,7 @@ html[data-theme="dark"] .flex-table-row.admin-skel-banner {
 
 .flex-table-header-cell {
   font-weight: 600;
-  color: #333;
+  color: var(--color-text-body);
   user-select: none;
   display: flex;
   align-items: center;
@@ -841,7 +841,7 @@ body:has(.resizer:active) {
 /* 空状态 */
 .empty-cell {
   text-align: center;
-  color: #999;
+  color: var(--color-text-muted);
   padding: 2rem;
   justify-content: center;
 }
@@ -876,7 +876,7 @@ body:has(.resizer:active) {
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-sm);
   background-color: var(--color-bg-muted);
-  color: #333;
+  color: var(--color-text-body);
   cursor: pointer;
   font-size: 0.9rem;
   font-family: monospace;
@@ -935,14 +935,14 @@ body:has(.resizer:active) {
 .modal-header h2 {
   margin: 0;
   font-size: 1.25rem;
-  color: #333;
+  color: var(--color-text-body);
 }
 
 .modal-close-button {
   background: none;
   border: none;
   font-size: 1.5rem;
-  color: #666;
+  color: var(--color-text-muted);
   cursor: pointer;
   padding: 0;
   width: 30px;
@@ -956,7 +956,7 @@ body:has(.resizer:active) {
 
 .modal-close-button:hover {
   background-color: #e9ecef;
-  color: #333;
+  color: var(--color-text-body);
 }
 
 .modal-body {
@@ -975,7 +975,7 @@ body:has(.resizer:active) {
   font-family: 'Courier New', monospace;
   font-size: 0.9rem;
   line-height: 1.5;
-  color: #333;
+  color: var(--color-text-body);
   white-space: pre-wrap;
   word-wrap: break-word;
   overflow-x: auto;
@@ -1066,7 +1066,7 @@ body:has(.resizer:active) {
   border: 1px solid #ddd;
   border-radius: 4px;
   background-color: #fff;
-  color: #333;
+  color: var(--color-text-body);
   cursor: pointer;
   font-size: 0.9rem;
   transition: all 0.2s;
@@ -1147,7 +1147,7 @@ body:has(.resizer:active) {
   border: 1px solid #ddd;
   border-radius: 4px;
   background-color: #fff;
-  color: #333;
+  color: var(--color-text-body);
   font-size: 0.9rem;
   cursor: pointer;
   transition: background-color 0.2s, border-color 0.2s;
@@ -1226,7 +1226,7 @@ body:has(.resizer:active) {
   list-style: none;
   min-width: 16rem;
   background: #fff;
-  color: #333;
+  color: var(--color-text-body);
   border: 1px solid #ccc;
   border-radius: 4px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
@@ -1240,7 +1240,7 @@ body:has(.resizer:active) {
   padding: 0.5rem 0.9rem;
   border: none;
   background: none;
-  color: #333;
+  color: var(--color-text-body);
   font: inherit;
   text-align: left;
   cursor: pointer;
@@ -1265,7 +1265,7 @@ body:has(.resizer:active) {
 
 .filter-controls label {
   font-size: 0.9rem;
-  color: #666;
+  color: var(--color-text-muted);
   white-space: nowrap;
 }
 
@@ -1296,7 +1296,7 @@ body:has(.resizer:active) {
   border: 1px solid #ddd;
   border-radius: 4px;
   background-color: #fff;
-  color: #666;
+  color: var(--color-text-muted);
   cursor: pointer;
   font-size: 0.9rem;
   transition: all 0.2s;
@@ -1313,7 +1313,7 @@ body:has(.resizer:active) {
   border: 1px solid #ddd;
   border-radius: 4px;
   background-color: #fff;
-  color: #333;
+  color: var(--color-text-body);
   cursor: pointer;
   font-size: 0.9rem;
   transition: all 0.2s;
@@ -1384,7 +1384,7 @@ body:has(.resizer:active) {
 .delete-progress-info {
   margin-bottom: 0.5rem;
   font-size: 0.9rem;
-  color: #666;
+  color: var(--color-text-muted);
 }
 
 .delete-progress-bar {
@@ -1532,7 +1532,7 @@ body:has(.resizer:active) {
   border-radius: 8px;
   font-size: 0.875rem;
   font-weight: 600;
-  color: var(--color-text-subtle, #555);
+  color: var(--color-text-muted, #555);
   background: transparent;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
@@ -1594,7 +1594,7 @@ body:has(.resizer:active) {
   margin: 0;
   font-size: 0.9rem;
   line-height: 1.55;
-  color: var(--color-text-subtle, #555);
+  color: var(--color-text-muted, #555);
 }
 
 .admin-rn-lead-mono {
@@ -1663,7 +1663,7 @@ body:has(.resizer:active) {
 
 .admin-rn-btn--primary {
   background: var(--color-accent, #2563eb);
-  color: #fff;
+  color: var(--color-on-accent);
   border-color: var(--color-accent, #2563eb);
 }
 
@@ -1892,7 +1892,7 @@ body:has(.resizer:active) {
 .admin-rn-empty-nodes {
   margin: 0;
   font-size: 0.875rem;
-  color: var(--color-text-subtle, #666);
+  color: var(--color-text-muted, #666);
 }
 
 .admin-rn-node-cards {
@@ -2451,7 +2451,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 
 .admin-vision-test-branch-tab:hover {
   color: var(--color-text-body, #333);
-  background: var(--color-surface-hover, rgba(0, 0, 0, 0.03));
+  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.03));
 }
 
 .admin-vision-test-branch-tab.is-active {
@@ -2730,7 +2730,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 .admin-vision-cap-context-menu {
   position: fixed;
   z-index: 1000;
-  background: var(--color-bg-surface, #fff);
+  background: var(--color-bg-elevated, #fff);
   border: 1px solid var(--color-border, #d0d7de);
   border-radius: 4px;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
@@ -2878,7 +2878,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 }
 
 .admin-fh-section {
-  background: var(--color-bg-card, #fff);
+  background: var(--color-bg-elevated, #fff);
   border: 1px solid var(--color-border, #e5e7eb);
   border-radius: 12px;
   padding: 20px 22px;
@@ -2937,7 +2937,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   color: var(--color-text, #3f3f46);
 }
 .admin-fh-label--full { grid-column: 1 / -1; }
-.admin-fh-required { color: #ef4444; }
+.admin-fh-required { color: var(--color-danger); }
 
 .admin-fh-input {
   border: 1px solid var(--color-border, #d4d4d8);
@@ -3132,7 +3132,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   width: 460px;
   max-width: 92vw;
   height: 100vh;
-  background: var(--color-bg-card, #fff);
+  background: var(--color-bg-elevated, #fff);
   box-shadow: -4px 0 24px rgba(0,0,0,0.12);
   display: flex;
   flex-direction: column;
@@ -3263,7 +3263,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 }
 
 .admin-sm-section {
-  background: var(--color-bg-card, #fff);
+  background: var(--color-bg-elevated, #fff);
   border: 1px solid var(--color-border, #e5e7eb);
   border-radius: 12px;
   padding: 18px 22px;

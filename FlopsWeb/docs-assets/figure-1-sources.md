@@ -1,54 +1,61 @@
-# 图 1：来源与复现
+# 图 1：对话组织与真实素材来源
 
-采用 A：独立 HTML/CSS，Playwright 800 × 500 CSS px、deviceScaleFactor=2，导出 1600 × 1000 PNG。中性底色兼容亮暗主题；中英文各一份。Markdown 使用内嵌同一 PNG 的自适应 SVG：当前文档页未对普通图片设置 max-width，SVG 的百分比宽度避免裁切，不修改页面组件或 CSS。
+本轮只修改 `FlopsWeb/docs-assets/` 与 `FlopsWeb/public/docs-img/`，没有 commit、push 或运行 `npm run build`。保留透明背景、电脑三栏、1440×900 桌面逻辑视口、240px 文件树、600px 工作区及原有设备外壳。产品界面保持原有深色，透明图分别放在亮色、暗色页面上验收。
 
-这是一幅基于真实产品组件结构的静态示意图，不是产品运行截图，不是像素级组件快照，也不是一次真实跨设备任务的记录。展示的是执行尾段与回传结果。设备外壳、排版、顶部流程说明和底部诚实标注属于配图设计，不是产品功能。
+## 两端一致的消息序列
 
-## 文案、元素来源（路径相对仓库根目录）
+手机和电脑右侧均为五块，内容与顺序相同：
 
-| 画面元素 | 来源与处理 |
-| --- | --- |
-| CoCoder 名称 | `FlopsWeb/src/content/docs/what-is-flops.md` 的 CoCoder 条目；工作区组件 `FlopsWeb/src/cocoder-ui-core/components/CocoderPane.jsx`。 |
-| 文件树、文件标签、关闭符号 | `FlopsWeb/src/cocoder-ui-core/components/CocoderFileTree.jsx`、`CocoderPane.jsx`；样式 `components/cocoder-desktop.css`。按真实树 / 文件视图 / 下方终端结构压缩排版。 |
-| `python_core/tests/test_terminal_text.py`、204–206 行代码 | `FlopsDesktop/python_core/tests/test_terminal_text.py`，真实路径和原文。`my-app` 为正文示例项目名；把此真实测试文件放在该示例项目下是示意映射，不代表那个目录实际存在。 |
-| `Agent 终端` | `FlopsWeb/src/cocoder-ui-core/lib/cocoderTerminal.js` 的 `AGENT_TERM_NAME`。 |
-| 终端右侧竖列、加号 | `FlopsWeb/src/cocoder-ui-core/components/CocoderPane.jsx:1203` 起；`components/cocoder-desktop.css` 的 `cocoder-term-panel` / `cocoder-term-item`。 |
-| 终端暗色、等宽字体 | `FlopsWeb/src/cocoder-ui-core/components/CocoderTerminal.jsx` 的 DARK_THEME、Terminal fontFamily；深色卡片背景使用该组件说明的 `#1e1e1e`。为配图适当调整字号。 |
-| 终端提示符 | 有意不展示：`FlopsDesktop/python_core/executor/terminal.py` 使用执行端自己的 login shell，产品没有固定 `user@host` / `$` 提示符；没有编造一个产品提示符。 |
-| 输出 `collecting ... collected 42 items`、`42 passed in 0.07s` | 本次实际运行 `python -m pytest FlopsDesktop/python_core/tests/test_terminal_text.py -v` 的摘录，完整输出在 `figure-1-verification/terminal-output.txt`。点状进度和 `[100%]` 来自先前同一测试的 `-q` 输出（42 passed in 0.08s）；图中为两种日志格式的排版摘要，不是连续终端原始截图。测试从仓库根目录运行，使用根 conftest 的隔离配置。 |
-| 手机用户气泡、透明助手回复、Flops 角色名 | `FlopsMobile/src/screens/ChatScreen.tsx:5796` 起；`FlopsMobile/src/screens/chat/ChatScreen.styles.ts:525` 起的 `userBubble`、`assistantBubble`、`bubbleRole`。图中 85% 用户气泡、14px 圆角依照这些参数。 |
-| 手机背景、文字与气泡颜色 | `FlopsMobile/src/theme/appColors.ts`：暗色 `chatScreenBackground: #101010`、`textPrimary: #f3f4f6`、`userBubble: #34343a`、`surface: #1f1f1f`。 |
-| 顶栏会话名、返回、更多 | `FlopsMobile/src/screens/ChatScreen.tsx` 的 header / conversationTitle（约 6380 行）；图中会话名取正文项目名 `my-app`。图标用 HTML 字符简化描绘。 |
-| `输入消息`、加号、麦克风、发送箭头 | `FlopsMobile/src/screens/ChatScreen.tsx:6813` 起的 renderPlusBtn / renderSendBtn / renderMicBtn，以及 7069 行 placeholder。英文图保留实际中文产品固定文案，未虚构英文版控件。图标为静态简化绘制。 |
-| 手机用户请求 | 中英文 `FlopsWeb/src/content/docs{,-en}/what-is-flops.md` 的 `~/Projects/my-app` 段落，缩写为检查项目、运行测试、不提交。属于任务内容，不是产品固定 UI 文案。 |
-| 手机完成回复 | 根据本地实际测试结果写出的示例回复：42 项通过，没有提交代码。不是从服务器取得的对话，也不声称已全面审查示例项目或调用 Codex。 |
-| 字体 | 终端依照 CocoderTerminal 的字体栈；普通文字使用 Arial / Noto Sans CJK SC 的本机可用替代，不声称 Linux 能还原 iOS 系统字体。 |
+1. 用户：帮我检查家里电脑上的项目，必要时调用 Codex，跑完测试告诉我结果，先不要提交代码。
+2. agent（唯一带 Flops 标识）：我来检查一下项目，先跑一遍测试看看当前状态。
+3. 工具：真实 ExecCommandCard 静态展开态，展示 pytest 命令、成功、真实结果 `42 passed in 0.07s`、收起按钮；卡片下标明 pytest 耗时 0.07s。
+4. agent（无标识）：42 项测试全部通过。
+5. agent（无标识）：这组测试通过，未发现需要修改的地方。没有修改或提交代码。
 
-## 复现
+总结限于展示的测试组，不声称已检查整个项目或调用了 Codex。没有添加未经执行的读取文件或 git 状态工具卡片。输入区已有的 Flops 产品/选择器文字不是 agent 消息标识，保持原样。
 
-不增加项目依赖；利用环境已有 Playwright（或指定自己的安装路径）：
+## 项目名与真实性
 
-```bash
-cd FlopsWeb
-PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node docs-assets/render-figure-1.mjs
-npm run build
-npm run dev -- --host 127.0.0.1 --port 5187 --strictPort
-# 另一个终端：
-PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node docs-assets/verify-figure-1.mjs
+**目录名为示意，代码与输出取自真实文件/真实运行。** 工作区标签、电脑会话标签、树根和手机会话标题统一为 `my-app`。卡片中的 `my-app/python_core/tests/test_terminal_text.py` 对应仓库真实文件 `FlopsDesktop/python_core/tests/test_terminal_text.py`。仅映射项目根目录名称，不改真实文件名、代码或测试结果；`terminal_text.py` 是实际模块名，不是遗留项目名。
+
+沿用已有真实运行日志 `figure-1-verification/terminal-density-output.txt`，本轮没有重新运行 pytest 或伪造新耗时。该日志的原执行命令为：
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python -m pytest FlopsDesktop/python_core/tests/test_terminal_text.py -v -p no:cacheprovider
 ```
 
-输出：`public/docs-img/usage-cross-device{,-en}.{png,svg}`。PNG 为 1600 × 1000；SVG 内嵌同一 PNG，没有外部资源依赖。
+图中为便于阅读调整参数顺序、隐藏禁止写入字节码的环境变量，并使用上述示意路径。0.07s 是日志记录的 pytest 耗时，不是工具执行器的墙钟耗时，因此没有填入组件的 `executor_elapsed_seconds`。
 
-## 验证
+| 区块 | 真实来源与呈现方式 |
+| --- | --- |
+| 编辑器 | `FlopsDesktop/python_core/tests/test_terminal_text.py:196–223`，连续 28 行，验证逐字一致。第 202 行浅色当前行。长行沿原宽度裁切 |
+| 语法配色 | `FlopsDesktop/src/cocoder-ui-core/lib/cocoderThemes.js` 的 Modern Dark 色值；使用 Python tokenize 分词，不是完整 CodeMirror 运行时 |
+| 文件树 | `figure-1-verification/tree-paths.json` 中 23 个真实路径加 my-app 示意根节点，共 24 个；生成器检查文件存在性 |
+| 终端 | `figure-1-verification/terminal-density-output.txt` 的最后 8 条详细测试与原始总结；重复真实路径前缀仅在视觉上隐藏，原文仍在 DOM 和日志中 |
+| 两端工具卡片 | `FlopsDesktop/src/flops-chat-ui/ToolBlock/cards/ExecCommandCard.jsx` 及 `ToolCardFrame.jsx`；`card-entry.jsx` 直接调用真实 React 组件的 `renderToStaticMarkup`，引用真实 `chat-ui.css`。两端复用同一份 markup，手机仅调整容器尺寸和命令换行 |
+| 工具输出 | 从真实日志最后一行摘取 `42 passed in 0.07s`，只去掉 pytest 分隔用等号，避免窄屏裁切结果 |
+| 对话文本 | 本次指定的用户请求，以及基于已有真实测试结果编写的说明；不是历史远程 Flops 会话逐字实录 |
 
-- `npm run build` 成功（退出码 0），Vite 24.56s；postbuild 成功。完整输出 `figure-1-verification/build.log`。已有源码的重复 onFocus 属性警告、chunk 大小警告均未阻断构建。
-- `/docs/what-is-flops`：`figure-1-verification/zh-light.png`、`zh-dark.png`。
-- `/en/docs/what-is-flops`：`figure-1-verification/en-light.png`、`en-dark.png`。
-- 四张截图均为 1440 × 1100 视口、2x；图片显示宽 848px，与正文相同。完整图及图注在截图中可见；手机任务和测试结果可读，暗色中设备与中性背景分离清楚。
-- `checks.json` 保存加载结果、实际主题、显示宽度；SVG 自身的 naturalWidth 是浏览器的默认尺寸，嵌入 PNG 的真实尺寸仍为 1600 × 1000。
+展开/收起控件保留真实组件的静态展开形态，没有接通交互或 Flops 消息流。模型选择器保留原有 `current-backend-model` 标签，不声称实际调用该模型。
 
-## 误认风险
+## 验证与截图
 
-真实产品布局和真实通过数字可能让读者误认为是一次远程执行实录；示例路径也不是测试实际运行路径。因此图片顶部、底部、Markdown alt、图注均标明示意；底部明确输出取自本地测试。应保留完整图，避免裁掉这些说明。没有真实登录用户、设备连接或 Codex 调用的证明，也未声称有。
+独立 `file://` HTML + Playwright，无 Vite 服务、无应用构建。`figure-1-verification/checks.json` 记录中英文结果：两端均为 `user → assistant → tool → assistant → assistant`；消息标识数均为 `[0,1,0,0,0]`；两端文本相同；真实卡片与收起控件存在；全部消息位于输入框上方；三个项目标签均为 my-app；代码与日志核对通过；三栏尺寸、终端尺寸和可见性保持；无页面横向溢出或 JS 错误。
 
-没有 commit、push 或部署。两篇文档原有的其他工作区修改被保留。
+- 亮色页面实拍：`figure-1-verification/docs-what-is-flops-light.png`
+- 暗色页面实拍：`figure-1-verification/docs-what-is-flops-dark.png`
+- 图本身亮暗验收：`figure-1-verification/{zh,en}-{light,dark}.png`
+- 桌面放大：`figure-1-verification/desktop-detail.png`
+- 透明正式图：`../public/docs-img/usage-cross-device{,-en}.{png,svg}`
+
+页面实拍来自已有 `dist/docs/what-is-flops/index.html` 的独立静态副本：删除应用脚本，引用已有 CSS 与当前 `src/pages/Docs.css`，使用最新正式图片。不是线上交互页面截图。视口 1440×1050，图片区宽约 848px，测量见 `docs-measurements.json`。已目视检查亮暗页面截图。
+
+从仓库根目录复现：
+
+```sh
+node FlopsWeb/docs-assets/render-command-card.mjs
+python FlopsWeb/docs-assets/fill-figure-1.py
+PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node FlopsWeb/docs-assets/render-figure-1.mjs
+PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node FlopsWeb/docs-assets/verify-figure-1.mjs
+PLAYWRIGHT_MODULE=/tmp/flops-system-figure/browser/node_modules/playwright/index.mjs node FlopsWeb/docs-assets/capture-docs-figure-1.mjs
+```
