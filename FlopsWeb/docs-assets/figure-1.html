@@ -5,8 +5,8 @@
 
 /* Hardware uses illustration px; each screen uniformly scales logical UI px. */
 .figure{width:850px;height:550px}
-.laptop{left:32px;top:130px;width:538px;height:350px;padding:14px 12px;background:#090a0c;border:1px solid rgba(255,255,255,.22);border-radius:16px 16px 7px 7px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
-.camera{top:5px;background:#242a31;box-shadow:0 0 0 1px #000}
+.laptop{left:32px;top:130px;width:538px;height:350px;padding:3px;container-type:size;overflow:hidden;background:#090a0c;border:1px solid rgba(255,255,255,.22);border-radius:16px 16px 7px 7px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.15)}
+.camera{z-index:1;top:5px;background:#242a31;box-shadow:0 0 0 1px #000}
 .screen{width:800px;height:500px;transform:scale(.64);transform-origin:top left;border-radius:6px}
 .chrome{height:55px}
 .desktop-body{height:445px;gap:10px;padding:0 11px 11px}
@@ -19,20 +19,21 @@
 .terminal{height:240px}
 .base{left:22px;top:480px;width:558px;height:18px;background:#3a3d42;border:1px solid rgba(255,255,255,.18);border-radius:2px 2px 40px 40px;box-shadow:0 16px 28px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12),inset 0 -4px 0 rgba(0,0,0,.18)}
 .base:after{width:90px;height:5px;background:#25282d}
-.phone{left:580px;top:26px;width:228px;height:494px;padding:9px;background:#070809;border:1px solid rgba(255,255,255,.24);border-radius:37px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
-.mobile{width:360px;height:820.3846px;border-radius:46px;transform:scale(.5777777778);transform-origin:top left}
+.phone{left:580px;top:26px;width:228px;height:494px;padding:4px;container-type:size;overflow:hidden;background:#070809;border:1px solid rgba(255,255,255,.24);border-radius:37px;box-shadow:0 16px 32px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.10),inset 2px 0 2px rgba(255,255,255,.06)}
+.mobile{--ui-scale:calc(100cqw / 360px);width:360px;height:calc(100cqh / var(--ui-scale));border-radius:calc(26.57777778px / var(--ui-scale));transform:scale(var(--ui-scale));transform-origin:top left}
 .ear{top:17px;width:56px;height:15px;left:calc(50% - 28px);background:#030304;box-shadow:inset 0 1px 0 #ffffff0a}
 .mobileheader{height:115px;padding:55px 16px 12px}
 .assistant{font-size:16px;line-height:24px}
 .composer{height:52px;padding:16px 92px 9px 48px;white-space:nowrap}
 
-/* Desktop: wide-tree conversation layout; 1440×900 logical px, one uniform scale. */
-.screen{width:1440px;height:900px;transform:scale(.3555555556);background:#161616;color:#ededed}
+/* Fill the fixed hardware content box; scale uniformly and derive logical height.
+   Screen corner radii retain their original illustration-pixel sizes. */
+.screen{--ui-scale:calc(100cqw / 1440px);width:1440px;height:calc(100cqh / var(--ui-scale));border-radius:calc(2.13333333px / var(--ui-scale));transform:scale(var(--ui-scale));background:#161616;color:#ededed}
 .screen .chrome{height:30px;padding:0 16px;gap:12px;background:#161616;font-size:12px}
 .screen .conversation-tab{background:#262626;border-radius:6px;padding:5px 12px;display:flex;gap:30px}
 .screen .chrome-end{margin-left:auto;display:flex;gap:16px}
 .screen svg{width:14px;height:14px;flex-shrink:0;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-.screen .desktop-body{height:870px;padding:15px 20px 20px 16px;gap:16px}
+.screen .desktop-body{height:calc(100% - 30px);padding:15px 20px 20px 16px;gap:16px}
 .screen .tree{width:240px;font-size:12px;line-height:26px;color:#969696}
 .screen .tree-header{height:44px;padding:0 8px 12px}
 .screen .mode{height:30px;display:inline-flex;align-items:center;gap:6px;padding:0 12px;background:#303030;border-radius:7px;color:#ededed}
@@ -83,7 +84,7 @@
 
 /* Density only: hardware and three-column geometry retained. */
 :root{--color-bg:#1e1e1e;--color-bg-muted:#262626;--color-border:#3e3e3e;--color-text-body:#c6c6c6;--color-text-muted:#969696}
-.code-line{display:inline-block;min-width:100%}.code-line[data-line="202"]{background:#ffffff0a}
+.code-line{display:inline-block;min-width:100%;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}.code-line[data-line="202"]{background:#ffffff0a}
 .screen .tree-node{height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .logpath{display:none}.screen .output pre{line-height:13px}.screen .desktop-chat{padding-top:24px}
 .screen .chat-reply{margin-top:18px}.command-record{max-width:450px;margin:18px auto 0}
