@@ -49,71 +49,38 @@ html[data-theme="dark"] .cap-icon-tooltip {
   color: #0f172a;
 }
 
-/* 四态颜色：on 近黑实色 · inferred 中灰 · struck 浅灰 + 斜线 · off 极浅灰 */
-.cap-icon-wrap--on .cap-icon {
-  color: #0f172a;
-  opacity: 1;
+/* 状态使用宿主主题色；显式主题不受操作系统配色偏好干扰。 */
+.cap-icon-wrap {
+  color: var(--color-text-muted, #525252);
 }
 
-.cap-icon-wrap--off .cap-icon {
-  color: #cbd5e1;
-  opacity: 0.95;
+.cap-icon-wrap--on {
+  color: var(--color-text-body, #262626);
 }
 
-/* 实测合格但非原生支持（adaptive 兜底到 effort:medium 仍表现自适应等场景）：
-   介于 on 与 struck 之间的中灰，无斜线 —— 表达"算用得了，但不是供应商原生暴露的旋钮" */
-.cap-icon-wrap--inferred .cap-icon {
-  color: #475569;
-  opacity: 0.95;
+.cap-icon {
+  display: block;
+  flex-shrink: 0;
+  color: inherit;
 }
 
-.cap-icon-wrap--inferred .brain-spark-bolt {
-  opacity: 0.55;
-}
-
-.cap-icon-wrap--struck {
-  position: relative;
-}
-
-.cap-icon-wrap--struck .cap-icon {
-  color: #94a3b8;
-  opacity: 0.85;
-}
-
+/* 不再降低描边透明度，避免小尺寸图标在暗色背景上发暗。 */
 .cap-icon-wrap--struck::after {
   content: '';
   position: absolute;
   top: 50%;
   left: 50%;
-  width: var(--cap-icon-size, 14px);
+  width: var(--cap-icon-size, 16px);
   height: 1px;
-  background: #94a3b8;
-  opacity: 0.65;
+  background: currentColor;
   transform: translate(-50%, -50%) rotate(-45deg);
   transform-origin: center;
   pointer-events: none;
 }
 
-@media (prefers-color-scheme: dark) {
-  .cap-icon-wrap--inferred .cap-icon {
-    color: #94a3b8;
-  }
-  .cap-icon-wrap--struck .cap-icon {
-    color: #64748b;
-  }
-  .cap-icon-wrap--struck::after {
-    background: #94a3b8;
-    opacity: 0.7;
-  }
-}
-
-html[data-theme="dark"] .cap-icon-wrap--inferred .cap-icon {
-  color: #94a3b8;
-}
-html[data-theme="dark"] .cap-icon-wrap--struck .cap-icon {
-  color: #64748b;
-}
-html[data-theme="dark"] .cap-icon-wrap--struck::after {
-  background: #94a3b8;
-  opacity: 0.7;
+.cap-icon-wrap:is(:hover, :focus-within),
+.allowlist-checkbox-row:is(:hover, .is-checked) .cap-icon-wrap,
+.model-option:is(:hover, .is-selected) .cap-icon-wrap,
+.admin-vision-test-data-table tr:hover .cap-icon-wrap {
+  color: var(--color-text-strong, #171717);
 }
