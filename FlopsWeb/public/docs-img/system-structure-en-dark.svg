@@ -1,29 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="840" height="570" viewBox="0 0 840 570" role="img" aria-labelledby="title" xml:lang="en">
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="394" viewBox="0 0 720 394" role="img" aria-labelledby="title description" xml:lang="en">
   <title id="title">System structure from your perspective</title>
-  <rect x="1" y="1" width="838" height="568" rx="20" fill="#191919" stroke="#626d79"/>
+  <desc id="description">You · Phone / Web / Desktop ↔ Flops Agent → Connected computer / Built-in apps</desc>
+  <defs>
+    <filter id="agent-shadow" x="-20%" y="-50%" width="140%" height="220%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#000000" flood-opacity=".28"></feDropShadow>
+    </filter>
+  </defs>
   <g font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">
-    <text x="420" y="65" fill="#e4e4e7" font-size="30" font-weight="600">You · Phone / Web / Desktop</text>
-    <text x="420" y="105" fill="#b4bac2" font-size="23" font-weight="400">Start tasks · Review results · Collaborate directly</text>
-    <g fill="none" stroke="#aac6df" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M420 133v46m-7-39 7-7 7 7m-14 32 7 7 7-7"/>
+    <text x="360" y="45" fill="#F3F4F6" font-size="18" font-weight="600">You · Phone / Web / Desktop</text>
+    <text x="360" y="71" fill="#9A9AA3" font-size="13">Start tasks · Review results · Collaborate directly</text>
+    <g fill="none" stroke="#4FB394" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M360 87V111 M357 90L360 87l3 3 M357 108L360 111l3-3"></path>
+      <path d="M360 208V230 M206 247V230H514V247 M203 244L206 247l3-3 M511 244L514 247l3-3"></path>
     </g>
-    <rect x="60" y="204" width="720" height="112" rx="14" fill="#242a30" stroke="#aac6df" stroke-width="1.5"/>
-    <text x="420" y="249" fill="#e4e4e7" font-size="30" font-weight="600">Flops Agent</text>
-    <text x="420" y="286" fill="#b4bac2" font-size="23" font-weight="400">Understand goals · Use tools · Organize work</text>
-    <g fill="none" stroke="#aac6df" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M420 317v31M220 377v-29h400v29m-407-7 7 7 7-7m386 0 7 7 7-7"/>
-      <rect x="198" y="402" width="44" height="29" rx="3"/>
-      <path d="M220 431v9m-13 0h26"/>
-      <rect x="601" y="401" width="15" height="15" rx="3"/>
-      <rect x="624" y="401" width="15" height="15" rx="3"/>
-      <rect x="601" y="424" width="15" height="15" rx="3"/>
-      <rect x="624" y="424" width="15" height="15" rx="3"/>
+    <rect x="176" y="122" width="368" height="86" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75" filter="url(#agent-shadow)"></rect>
+    <g transform="translate(284 139)" fill="none" stroke="#4FB394" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 2.5l2.7 6.8 6.8 2.7-6.8 2.7-2.7 6.8-2.7-6.8L2.5 12l6.8-2.7Z"></path>
     </g>
-    <text x="220" y="477" fill="#e4e4e7" font-size="26" font-weight="600">Connected computers</text>
-    <text x="620" y="477" fill="#e4e4e7" font-size="26" font-weight="600">Flops built-in apps</text>
-    <text x="220" y="511" fill="#b4bac2" font-size="22" font-weight="400">Files · Terminal · Browser</text>
-    <text x="620" y="511" fill="#b4bac2" font-size="22" font-weight="400">Planning · CoWriter</text>
-    <text x="220" y="541" fill="#b4bac2" font-size="22" font-weight="400">Codex · Claude Code</text>
-    <text x="620" y="541" fill="#b4bac2" font-size="22" font-weight="400">CoCoder · FlowBase</text>
+    <text x="373" y="157" fill="#F3F4F6" font-size="17" font-weight="600">Flops Agent</text>
+    <text x="360" y="182.5" fill="#9A9AA3" font-size="13">Understand goals · Use tools · Organize work</text>
+    <rect x="64" y="258" width="284" height="105" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <rect x="372" y="258" width="284" height="105" rx="14" fill="#1A1A1E" stroke="#33333A" stroke-width="0.75"></rect>
+    <g transform="translate(90 276)" fill="none" stroke="#9A9AA3" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+      <path d="M12 17v4 M7 21h10"></path>
+    </g>
+    <g transform="translate(398 276)" fill="none" stroke="#9A9AA3" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+      <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+      <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+      <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+    </g>
+    <!-- Content: 24px title/icon row + 6px gap + two 19.5px lines = 69px.
+         Both cards: 69 + 18 + 18 = 105px. No backing panel. -->
+    <g fill="#F3F4F6" font-size="15" font-weight="600" text-anchor="start" dominant-baseline="central">
+      <text x="128" y="288">Connected computer</text>
+      <text x="436" y="288">Built-in apps</text>
+    </g>
+    <g fill="#9A9AA3" font-size="13" text-anchor="start" dominant-baseline="central">
+      <text x="128" y="315.75">Files · Terminal · Browser</text>
+      <text x="128" y="335.25">Codex · Claude Code</text>
+      <text x="436" y="315.75">Planning · CoWriter</text>
+      <text x="436" y="335.25">CoCoder · FlowBase</text>
+    </g>
   </g>
 </svg>
