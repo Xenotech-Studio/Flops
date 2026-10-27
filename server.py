@@ -6552,7 +6552,7 @@ async def cobrowser_windows_open(
         raise HTTPException(status_code=400, detail="device_id is required")
     rec = await asyncio.to_thread(
         cobrowser_store.open_window, redis_client_user, user_id, device_id, cid, url,
-        str((body or {}).get("window_id") or "").strip(),
+        str((body or {}).get("window_id") or "").strip(), str((body or {}).get("insert_after") or "").strip(),
     )
     if not rec:
         raise HTTPException(status_code=409, detail="无法新建标签页（该对话标签数已达上限，或状态存储不可用）")
