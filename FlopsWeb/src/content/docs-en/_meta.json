@@ -6,6 +6,7 @@
       "pages": [
         {
           "slug": "what-is-flops",
+          "noNext": true,
           "section": "use",
           "title": "What is Flops",
           "group": "Getting Started",

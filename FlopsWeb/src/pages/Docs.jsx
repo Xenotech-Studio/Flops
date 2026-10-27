@@ -298,7 +298,7 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
                 {previous ? (
                   <Link to={previous.href} rel="prev"><span>{t('上一篇', 'Previous')}</span>{previous.title}</Link>
                 ) : <span />}
-                {next ? (
+                {next && !doc.noNext ? (
                   <Link to={next.href} rel="next"><span>{t('下一篇', 'Next')}</span>{next.title}</Link>
                 ) : null}
               </nav>
