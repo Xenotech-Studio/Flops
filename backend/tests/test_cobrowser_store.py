@@ -122,6 +122,81 @@ U = "user-1"
 EID = "dev_mac"
 
 
+def test_adjacent_creation_order_and_idempotent_sync():
+    r = FakeRedis()
+    original = [S.open_window(r, U, EID, 'probe', 'https://example.com') for _ in range(5)]
+    ids = [row['window_id'] for row in original]
+    S.reorder_windows(r, U, 'probe', ids)
+    new_id = 'newtab-0123456789abcdef'
+    new = S.open_window(r, U, '', 'probe', S.NEW_TAB_URL, new_id, ids[2])
+    order = lambda: [w['window_id'] for w in S.list_conversation_windows(r, U, 'probe')]
+    assert order() == ids[:3] + [new_id] + ids[3:]
+    assert new['sort_key'] == 3
+    assert S.open_window(r, U, '', 'probe', S.NEW_TAB_URL, new_id, ids[0]) == new
+    # Manual reorder must survive creation retries and normal executor sync.
+    dragged = list(reversed(order()))
+    S.reorder_windows(r, U, 'probe', dragged)
+    S.open_window(r, U, '', 'probe', S.NEW_TAB_URL, new_id, ids[2])
+    assert order() == dragged
+    popup = {**original[0], 'window_id': f'{EID}:popup', 'sort_key': None, 'insert_after': ids[2]}
+    assert S.upsert_windows(r, U, EID, [popup]) == 1
+    at = dragged.index(ids[2]) + 1
+    expected = dragged[:at] + [popup['window_id']] + dragged[at:]
+    assert order() == expected
+    S.reorder_windows(r, U, 'probe', list(reversed(expected)))
+    assert S.upsert_windows(r, U, EID, [popup]) == 1
+    assert order() == list(reversed(expected))
+    # A consumed default page remains shared metadata; its local replacement
+    # occupies precisely its position when the consumed row is hidden locally.
+    before = order()
+    replacement = {**popup, 'window_id': f'{EID}:replacement', 'insert_after': '', 'insert_before': new_id}
+    assert S.upsert_windows(r, U, EID, [replacement]) == 1
+    visible = [wid for wid in order() if wid != new_id]
+    assert visible == [replacement['window_id'] if wid == new_id else wid for wid in before]
+
+
+def test_insertion_last_and_foreign_anchor():
+    r = FakeRedis()
+    first = S.open_window(r, U, EID, 'probe', 'https://example.com')
+    second = S.open_window(r, U, '', 'probe', S.NEW_TAB_URL, '', first['window_id'])
+    third = S.open_window(r, U, '', 'probe', S.NEW_TAB_URL, '', second['window_id'])
+    assert [w['window_id'] for w in S.list_conversation_windows(r, U, 'probe')] == [
+        first['window_id'], second['window_id'], third['window_id']]
+    unrelated = S.open_window(r, U, '', 'other', S.NEW_TAB_URL, '', first['window_id'])
+    assert unrelated['sort_key'] is None
+
+
+def test_insertion_retries_against_concurrent_drag():
+    from redis.exceptions import WatchError
+    r = FakeRedis()
+    initial = [S.open_window(r, U, EID, 'probe', 'https://example.com') for _ in range(3)]
+    ids = [row['window_id'] for row in initial]
+    S.reorder_windows(r, U, 'probe', ids)
+    original_pipeline = r.pipeline
+    raced = False
+
+    def racing_pipeline():
+        pipe = original_pipeline()
+        original_execute = pipe.execute
+
+        def execute():
+            nonlocal raced
+            if not raced:
+                raced = True
+                S.reorder_windows(r, U, 'probe', list(reversed(ids)))
+                raise WatchError('simulated concurrent drag')
+            return original_execute()
+
+        pipe.execute = execute
+        return pipe
+
+    r.pipeline = racing_pipeline
+    popup = {**initial[0], 'window_id': f'{EID}:popup', 'sort_key': None, 'insert_after': ids[1]}
+    assert S.upsert_windows(r, U, EID, [popup]) == 1
+    assert [w['window_id'] for w in S.list_conversation_windows(r, U, 'probe')] == [
+        ids[2], ids[1], popup['window_id'], ids[0]]
+
+
 def W(wid, owner, shared=None, url="https://e.com", created=1):
     return {
         "window_id": wid,

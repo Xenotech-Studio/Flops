@@ -252,11 +252,40 @@ def _migrate_legacy_newtab(redis_client: Any, user_id: str, window_id: str) -> O
     raise RuntimeError("Default-page migration raced repeated updates; retry the read")
 
 
+def _insertion_updates(redis_client: Any, pipe: Any, user_id: str, rec: Dict[str, Any],
+                       after: str = "", before: str = "") -> List[Dict[str, Any]]:
+    """Creation-only ordering, committed atomically with the new record.
+
+    Watch membership and records so concurrent insert/drag cannot overwrite a
+    newer order. Anchors outside this conversation are deliberately ignored.
+    """
+    anchor = _s(before or after)
+    if not anchor:
+        return []
+    cid = rec["owner_conversation_id"]
+    conv_key = _conv_key(user_id, cid)
+    pipe.watch(conv_key)
+    ids = [_s(w) for w in cast("set[Any]", redis_client.smembers(conv_key) or set())]
+    if anchor not in ids:
+        return []
+    pipe.watch(*[_win_key(user_id, wid) for wid in ids])
+    rows = [r for wid in ids if (r := _load_record(pipe, user_id, wid, strict=True))]
+    rows.sort(key=_order_key)
+    index = next((i for i, r in enumerate(rows) if r["window_id"] == anchor), -1)
+    if index < 0:
+        return []
+    rows.insert(index + (0 if before else 1), rec)
+    for index, row in enumerate(rows):
+        row["sort_key"] = index
+    return [r for r in rows if r is not rec]
+
+
 def upsert_windows(
     redis_client: Any,
     user_id: str,
     executor_id: str,
     records: Iterable[Dict[str, Any]],
+    _attempt: int = 0,
 ) -> int:
     """写入/更新窗口记录，并同步维护 conv / exec 两个索引。
 
@@ -292,7 +321,11 @@ def upsert_windows(
                 # sort_key 同理：执行端不上报（normalize 出来恒为 None），不能让例行 sync 把它抹掉。
                 if rec.get("sort_key") is None:
                     rec["sort_key"] = _opt_int(old.get("sort_key"))
+            ordered = [] if old else _insertion_updates(redis_client, pipe, user_id, rec,
+                                                         _s(raw.get("insert_after")), _s(raw.get("insert_before")))
             pipe.multi()
+            for row in ordered:
+                pipe.set(_win_key(user_id, row["window_id"]), json.dumps(row, ensure_ascii=False), ex=TTL_SECONDS)
             pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
             for cid in new_convs - old_convs:
                 pipe.sadd(_conv_key(user_id, cid), wid)
@@ -307,7 +340,12 @@ def upsert_windows(
                 pipe.expire(_exec_key(user_id, eid), TTL_SECONDS)
             pipe.execute()
             n += 1
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            from redis.exceptions import WatchError
+            if isinstance(error, WatchError) and _attempt < 4:
+                pipe.reset()
+                n += upsert_windows(redis_client, user_id, executor_id, [raw], _attempt + 1)
+                continue
             logger.exception("cobrowser upsert window %s failed", wid)
         finally:
             pipe.reset()
@@ -321,6 +359,7 @@ def open_window(
     conversation_id: str,
     url: str = "",
     window_id: str = "",
+    insert_after: str = "",
 ) -> Optional[Dict[str, Any]]:
     """UI 显式开标签：写下权威记录，返回这条记录本身。
 
@@ -349,6 +388,9 @@ def open_window(
     cid = _s(conversation_id)
     if not redis_client or not _s(user_id) or (not eid and not special) or not cid:
         return None
+    if special and not requested_id:
+        return open_window(redis_client, user_id, executor_id, conversation_id, url,
+                           f"newtab-{secrets.token_hex(8)}", insert_after)
     if requested_id:
         for _ in range(3):
             pipe = redis_client.pipeline()
@@ -364,7 +406,10 @@ def open_window(
                 rec = {"window_id": requested_id, "executor_id": "", "special": "newtab",
                        "owner_conversation_id": cid, "shared_with": [], "url": NEW_TAB_URL,
                        "title": "新标签页", "passive": False, "created_at": now, "updated_at": now, "sort_key": None}
+                ordered = _insertion_updates(redis_client, pipe, user_id, rec, insert_after)
                 pipe.multi()
+                for row in ordered:
+                    pipe.set(_win_key(user_id, row["window_id"]), json.dumps(row, ensure_ascii=False), ex=TTL_SECONDS)
                 pipe.set(key, json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
                 pipe.sadd(_conv_key(user_id, cid), requested_id)
                 pipe.expire(_conv_key(user_id, cid), TTL_SECONDS)
@@ -409,9 +454,9 @@ def open_window(
         except Exception:  # noqa: BLE001
             logger.exception("cobrowser open newtab failed")
             return None
-    elif not upsert_windows(redis_client, user_id, eid, [rec]):
+    elif not upsert_windows(redis_client, user_id, eid, [{**rec, "insert_after": insert_after}]):
         return None
-    return rec
+    return _load_record(redis_client, user_id, rec["window_id"])
 
 
 def close_window(
@@ -631,36 +676,41 @@ def reorder_windows(
     if not redis_client or not _s(user_id) or not _s(conversation_id):
         return 0
     list_conversation_windows(redis_client, user_id, conversation_id)  # migrate before taking the order snapshot
-    try:
-        member = {_s(w) for w in cast("set[Any]", redis_client.smembers(_conv_key(user_id, conversation_id)) or [])}
-    except Exception:  # noqa: BLE001
-        return 0
-    member.discard("")
-
-    seq: List[str] = []
-    for raw_wid in list(order or [])[:MAX_WINDOWS_PER_CONV]:
-        wid = _s(raw_wid)
-        wid = _s(redis_client.get(_migration_key(user_id, wid))) or wid
-        if wid in member and wid not in seq:
-            seq.append(wid)
-    # 未被列出的记录（UI 没看到 / 刚由别处新建）按现行口径接在后面，不打乱它们彼此的相对次序。
-    rest = [r for r in list_conversation_windows(redis_client, user_id, conversation_id) if r.get("window_id") not in seq]
-    seq.extend(_s(r.get("window_id")) for r in rest)
-
-    n = 0
-    for idx, wid in enumerate(seq):
-        rec = _load_record(redis_client, user_id, wid)
-        if not rec:
-            continue
-        if _opt_int(rec.get("sort_key")) == idx:
-            continue  # 已经就位，省一次写
-        rec["sort_key"] = idx
+    requested = list(order or [])[:MAX_WINDOWS_PER_CONV]
+    for _attempt in range(5):
+        pipe = redis_client.pipeline()
         try:
-            redis_client.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
-            n += 1
+            ck = _conv_key(user_id, conversation_id)
+            pipe.watch(ck)
+            member = {_s(w) for w in cast("set[Any]", redis_client.smembers(ck) or set())} - {""}
+            if not member:
+                return 0
+            pipe.watch(*[_win_key(user_id, wid) for wid in member])
+            rows = {wid: rec for wid in member if (rec := _load_record(pipe, user_id, wid, strict=True))}
+            seq: List[str] = []
+            for raw_wid in requested:
+                wid = _s(raw_wid)
+                wid = _s(redis_client.get(_migration_key(user_id, wid))) or wid
+                if wid in rows and wid not in seq:
+                    seq.append(wid)
+            rest = sorted((r for wid, r in rows.items() if wid not in seq), key=_order_key)
+            seq.extend(r["window_id"] for r in rest)
+            pipe.multi()
+            n = 0
+            for idx, wid in enumerate(seq):
+                rec = rows[wid]
+                if _opt_int(rec.get("sort_key")) == idx:
+                    continue
+                rec["sort_key"] = idx
+                pipe.set(_win_key(user_id, wid), json.dumps(rec, ensure_ascii=False), ex=TTL_SECONDS)
+                n += 1
+            pipe.execute()
+            return n
         except Exception:  # noqa: BLE001
-            logger.exception("cobrowser reorder window %s failed", wid)
-    return n
+            logger.exception("cobrowser reorder conflict/failed")
+        finally:
+            pipe.reset()
+    return 0
 
 
 def get_window(redis_client: Any, user_id: str, window_id: str) -> Optional[Dict[str, Any]]:
