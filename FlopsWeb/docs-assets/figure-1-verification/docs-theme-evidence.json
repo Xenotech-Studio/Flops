@@ -1,0 +1,97 @@
+{
+  "origin": "http://127.0.0.1:42037",
+  "mode": "Built app; real theme button and OS media changes; no reload between theme changes",
+  "evidence": [
+    {
+      "route": "/docs/what-is-flops",
+      "theme": "light",
+      "src": "/docs-img/usage-cross-device-light.svg",
+      "currentSrc": "http://127.0.0.1:42037/docs-img/usage-cross-device-light.svg",
+      "systemSrc": "/docs-img/system-structure-light.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/figure-1-verification/docs-zh-light.png"
+    },
+    {
+      "route": "/docs/what-is-flops",
+      "theme": "dark",
+      "src": "/docs-img/usage-cross-device-dark.svg",
+      "currentSrc": "http://127.0.0.1:42037/docs-img/usage-cross-device-dark.svg",
+      "systemSrc": "/docs-img/system-structure-dark.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/figure-1-verification/docs-zh-dark.png"
+    },
+    {
+      "route": "/docs/what-is-flops",
+      "mode": "system",
+      "theme": "dark",
+      "src": "/docs-img/usage-cross-device-dark.svg"
+    },
+    {
+      "route": "/docs/what-is-flops",
+      "mode": "system",
+      "theme": "light",
+      "src": "/docs-img/usage-cross-device-light.svg"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "theme": "light",
+      "src": "/docs-img/usage-cross-device-en-light.svg",
+      "currentSrc": "http://127.0.0.1:42037/docs-img/usage-cross-device-en-light.svg",
+      "systemSrc": "/docs-img/system-structure-en-light.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/figure-1-verification/docs-en-light.png"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "theme": "dark",
+      "src": "/docs-img/usage-cross-device-en-dark.svg",
+      "currentSrc": "http://127.0.0.1:42037/docs-img/usage-cross-device-en-dark.svg",
+      "systemSrc": "/docs-img/system-structure-en-dark.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/figure-1-verification/docs-en-dark.png"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "mode": "system",
+      "theme": "dark",
+      "src": "/docs-img/usage-cross-device-en-dark.svg"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "mode": "system",
+      "theme": "light",
+      "src": "/docs-img/usage-cross-device-en-light.svg"
+    }
+  ],
+  "requests": [
+    {
+      "url": "http://127.0.0.1:42037/docs-img/system-structure-light.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/usage-cross-device-light.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/system-structure-dark.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/usage-cross-device-dark.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/system-structure-en-light.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/usage-cross-device-en-light.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/system-structure-en-dark.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:42037/docs-img/usage-cross-device-en-dark.svg",
+      "status": 200
+    }
+  ],
+  "errors": []
+}

@@ -339,6 +339,7 @@ from agent.tools.flowdoc.transcription_tools import (
     doc_transcription_write_handler,
 )
 from agent.tools.flowdoc.tools import (
+    _reject_nested_flowdoc_arguments,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _parse_edit_spec_from_payload,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _parse_replace_all_flag,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     doc_create_from_md_handler,
@@ -9254,6 +9255,9 @@ async def _u_doc_read(arguments: Dict[str, Any], ctx: ToolContext):
 
 
 async def _u_doc_write_as_md(arguments: Dict[str, Any], ctx: ToolContext):
+    shape_error = _reject_nested_flowdoc_arguments(arguments, tool_name="doc_write_as_md")
+    if shape_error:
+        return shape_error
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法写入文档")
     if err:
         return err
@@ -9275,6 +9279,9 @@ async def _u_doc_write_as_md(arguments: Dict[str, Any], ctx: ToolContext):
 
 
 async def _u_doc_edit_as_md(arguments: Dict[str, Any], ctx: ToolContext):
+    shape_error = _reject_nested_flowdoc_arguments(arguments, tool_name="doc_edit_as_md")
+    if shape_error:
+        return shape_error
     base_url, auth_header, err = _flowdoc_gate_for_adapter(ctx, no_base_msg="未配置 FLOWDOC_API_BASE_URL，无法编辑文档")
     if err:
         return err

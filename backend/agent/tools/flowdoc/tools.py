@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import difflib
 import hashlib
+import json
 import re
 import uuid
 from urllib.parse import quote, unquote, urlparse
@@ -523,6 +524,10 @@ TOOL_DOC_EDIT_AS_MD = {
         "description": (
             "对文档 Markdown 做一次精确替换（read-modify-write）。**改已有文档时的默认手段**。"
             "两种模式：传 `old_string`（精确）或 `prefix + suffix`（锚点，整段 `[prefix..suffix]` 含两端被 new_string 替换）。"
+            "参数直接放顶层，不要再套 arguments。精确示例：{\"doc_id\":\"文档ID\",\"old_string\":\"原段\",\"new_string\":\"\"}；"
+            "锚点示例：{\"doc_id\":\"文档ID\",\"prefix\":\"开头\",\"suffix\":\"结尾\",\"new_string\":\"索引\"}。"
+            "missing/required 表示参数格式错误，应修参数后重试；禁止换锚点试探、猜写锁、让用户关客户端或升级成整篇 doc_write_as_md。"
+            "只有明确的 not-found / multiple-match（正文未找到 / 多处匹配）才进入锚点诊断；no-change 探测也必须先通过参数解析，不能用 missing 判断是否匹配。"
             "**编辑约定（先读后改、锚点排序与 BOF/EOF 哨兵、`\\n` 换行规则、JSON-escape、code span verbatim 等）全部见 `/tools/flowdoc` 包描述的「编辑」段与「FlowDoc Markdown 协议约定（必读）」**，本工具不重复。"
             "本工具返回：`change_digest`（替换点前后片段 + 被删/被插预览）、`edit_mode`、`matched_old_string`、`affected_blocks`（含 `top_level_index` 供 blockId 漂移时滚动定位）；服务端触发兜底（如重叠 anchor 退化）时附 `warnings` 字段。"
         ),
@@ -1624,6 +1629,39 @@ def _augment_exact_not_found_error(out: Dict[str, Any], haystack: str, old_strin
             "请重新 doc_read 获取最新全文后换锚重试。"
         )
     return out
+
+
+def _reject_nested_flowdoc_arguments(  # pyright: ignore[reportUnusedFunction] —— server.py 的两个 FlowDoc 写工具入口共用
+    payload: Dict[str, Any], *, tool_name: str,
+) -> Optional[Dict[str, Any]]:
+    """只识别两个写工具多套 arguments 的形状；不解包执行、不回显字段值。"""
+    if set(payload) != {"arguments"}:
+        return None
+    inner = payload["arguments"]
+    if isinstance(inner, str):
+        try:
+            inner = json.loads(inner)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(inner, dict):
+        return None
+    if tool_name == "doc_edit_as_md":
+        fields = {"doc_id", "new_string", "old_string", "prefix", "suffix", "oldText", "newText"}
+        instruction = "请把 doc_id / new_string / old_string 或 prefix+suffix 放在顶层，不要套 arguments。"
+    elif tool_name == "doc_write_as_md":
+        fields = {"doc_id", "markdown"}
+        instruction = "请把 doc_id / markdown 放在顶层，不要套 arguments。"
+    else:
+        return None
+    if not fields.intersection(cast(Dict[str, Any], inner)):
+        return None
+    return {
+        "success": False,
+        "error_code": "invalid_tool_arguments",
+        "stage": "argument_validation",
+        "received_top_level_keys": sorted(payload),
+        "error": "这是顶层参数缺失，不是正文锚点没找到；" + instruction + "修正参数后重试。",
+    }
 
 
 def _parse_edit_spec_from_payload(

@@ -1,0 +1,77 @@
+{
+  "origin": "http://127.0.0.1:33717",
+  "mode": "Built app; real theme button and OS media changes; no reload between theme changes",
+  "evidence": [
+    {
+      "route": "/docs/what-is-flops",
+      "theme": "light",
+      "src": "/docs-img/system-structure-light.svg",
+      "currentSrc": "http://127.0.0.1:33717/docs-img/system-structure-light.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/system-structure-verification/docs-zh-light.png"
+    },
+    {
+      "route": "/docs/what-is-flops",
+      "theme": "dark",
+      "src": "/docs-img/system-structure-dark.svg",
+      "currentSrc": "http://127.0.0.1:33717/docs-img/system-structure-dark.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/system-structure-verification/docs-zh-dark.png"
+    },
+    {
+      "route": "/docs/what-is-flops",
+      "mode": "system",
+      "theme": "dark",
+      "src": "/docs-img/system-structure-dark.svg"
+    },
+    {
+      "route": "/docs/what-is-flops",
+      "mode": "system",
+      "theme": "light",
+      "src": "/docs-img/system-structure-light.svg"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "theme": "light",
+      "src": "/docs-img/system-structure-en-light.svg",
+      "currentSrc": "http://127.0.0.1:33717/docs-img/system-structure-en-light.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/system-structure-verification/docs-en-light.png"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "theme": "dark",
+      "src": "/docs-img/system-structure-en-dark.svg",
+      "currentSrc": "http://127.0.0.1:33717/docs-img/system-structure-en-dark.svg",
+      "screenshot": "/home/ubuntu/flowseries/Flops/FlopsWeb/docs-assets/system-structure-verification/docs-en-dark.png"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "mode": "system",
+      "theme": "dark",
+      "src": "/docs-img/system-structure-en-dark.svg"
+    },
+    {
+      "route": "/en/docs/what-is-flops",
+      "mode": "system",
+      "theme": "light",
+      "src": "/docs-img/system-structure-en-light.svg"
+    }
+  ],
+  "requests": [
+    {
+      "url": "http://127.0.0.1:33717/docs-img/system-structure-light.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:33717/docs-img/system-structure-dark.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:33717/docs-img/system-structure-en-light.svg",
+      "status": 200
+    },
+    {
+      "url": "http://127.0.0.1:33717/docs-img/system-structure-en-dark.svg",
+      "status": 200
+    }
+  ],
+  "errors": []
+}

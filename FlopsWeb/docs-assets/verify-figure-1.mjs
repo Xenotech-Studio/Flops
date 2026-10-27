@@ -13,8 +13,8 @@ try {
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  const codeLines=(await readFile(path.join(assets,'../../FlopsDesktop/python_core/tests/test_terminal_text.py'),'utf8')).split('\n').slice(195,223);
  const log=await readFile(path.join(dir,'terminal-density-output.txt'),'utf8');
- for(const lang of ['zh','en']) {
-  await page.goto(pathToFileURL(path.join(assets,'figure-1.html')).href+'?lang='+lang);
+ for(const lang of ['zh','en']) for(const theme of ['light','dark']) {
+  await page.goto(pathToFileURL(path.join(assets,'figure-1.html')).href+'?lang='+lang+'&theme='+theme);
   await page.evaluate(()=>document.fonts.ready);
   const state=await page.evaluate(()=>{
    const q=s=>document.querySelector(s);
@@ -43,17 +43,21 @@ try {
   assert.equal(state.tree.logicalWidth,240);assert.equal(state.main.logicalWidth,600);
   assert.equal(state.terminal.logicalHeight,240);assert.equal(state.terminalList.logicalWidth,148);
   assert(state.chat.x>state.main.x+state.main.w);assert.equal(state.plusOpacity,'0');assert(!state.overflow);
-  for(const theme of ['light','dark']) {
-   await page.evaluate(t=>document.body.style.background=t==='light'?'#ffffff':'#111111',theme);
-   await page.screenshot({path:path.join(dir,`${lang}-${theme}.png`)});
-  }
-  checks.push({lang,...state});
+  assert.equal(await page.evaluate(()=>document.documentElement.dataset.theme),theme);
+  assert.equal(state.transparent,'rgba(0, 0, 0, 0)');
+  const palette=await page.evaluate(()=>Object.fromEntries(['.mobile','.screen','.editor','.terminal','.user','.code span[style]'].map(s=>{const c=getComputedStyle(document.querySelector(s));return [s,{background:c.backgroundColor,color:c.color}]})));
+  assert.equal(palette['.mobile'].background,theme==='light'?'rgb(249, 250, 251)':'rgb(16, 16, 16)');
+  assert.equal(palette['.terminal'].background,theme==='light'?'rgb(255, 255, 255)':'rgb(30, 30, 30)');
+  assert.equal(palette['.code span[style]'].color,theme==='light'?'rgb(0, 0, 255)':'rgb(86, 156, 214)');
+  state.palette=palette;
+  await page.screenshot({path:path.join(dir,`${lang}-${theme}.png`),omitBackground:true});
+  checks.push({lang,theme,...state});
  }
  await page.goto(pathToFileURL(path.join(assets,'figure-1.html')).href);
  await page.addStyleTag({content:'.figure{width:1440px;height:900px}.laptop{position:static;padding:0;border:0;box-shadow:none;width:1440px;height:900px;border-radius:0}.screen{transform:none!important}.phone,.base,.camera{display:none}'});
  await page.setViewportSize({width:1440,height:900});
  await page.screenshot({path:path.join(dir,'desktop-detail.png')});
  assert.deepEqual(errors,[]);
- await writeFile(path.join(dir,'checks.json'),JSON.stringify({mode:'standalone file://; fixed dark product UI on light/dark page backgrounds',errors,checks},null,2)+'\n');
+ await writeFile(path.join(dir,'checks.json'),JSON.stringify({mode:'standalone file://; real light/dark product palettes with transparent backgrounds',errors,checks},null,2)+'\n');
  console.log('PASS: code lines, real pytest excerpts, three columns, terminal geometry, theme screenshots, no page errors.');
 } finally {await browser.close()}

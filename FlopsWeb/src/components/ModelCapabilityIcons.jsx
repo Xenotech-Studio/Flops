@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Type, Image, ScanText, Brain } from 'lucide-react';
+import { FileText, Image, ScanText, Brain } from 'lucide-react';
 import './ModelCapabilityIcons.css';
 
 /** BrainCog 的脑形轮廓抽出来 + 把中间齿轮去掉 = "空心大脑"，本身作为"不思考"图标。
@@ -36,11 +36,8 @@ export function BrainHollow({ size = 16, strokeWidth = 2, className, ...rest }) 
   );
 }
 
-/** 空心大脑里塞一个闪电 = "自适应思考"：脑子在但只在需要时点火。
- *  闪电直接用 lucide Zap 的官方 path，按 0.55 缩放居中到脑内 (12, 12)，filled，不描边——
- *  小尺寸下 outlined 闪电细节糊在一起认不出，solid 形状识别度高很多。 */
-const ZAP_PATH =
-  'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z';
+/** 自适应思考：脑形与内部闪电都使用同一套 currentColor 线性描边。 */
+const ZAP_PATH = 'M13 8 9 13h3l-1 4 5-6h-4z';
 
 export function BrainSpark({ size = 16, strokeWidth = 2, className, ...rest }) {
   return (
@@ -60,9 +57,7 @@ export function BrainSpark({ size = 16, strokeWidth = 2, className, ...rest }) {
       {BRAIN_HOLLOW_OUTLINE_PATHS.map((d, i) => (
         <path key={i} d={d} />
       ))}
-      <g className="brain-spark-bolt" transform="translate(5.4 5.4) scale(0.55)">
-        <path d={ZAP_PATH} fill="currentColor" stroke="none" />
-      </g>
+      <path className="brain-spark-bolt" d={ZAP_PATH} />
     </svg>
   );
 }
@@ -76,7 +71,7 @@ export function ModelCapabilityIcon({
   nativelySupported,
   Icon,
   label,
-  size = 14,
+  size = 16,
   extraTooltip,
   onContextMenu,
 }) {
@@ -125,7 +120,7 @@ export function ModelCapabilityIcon({
         <Icon
           className="cap-icon"
           size={size}
-          strokeWidth={state === 'on' ? 2.25 : state === 'inferred' ? 2.0 : 1.65}
+          strokeWidth={2}
           aria-hidden
         />
       </span>
@@ -182,7 +177,7 @@ function readCap(caps, adminRow, branchKey) {
  *  - capabilities  嵌套形态 { basic_text:{supports,last_run_id,...}, ...}（/models/config 的 model_capabilities[mid]）
  *  - adminRow      扁平形态（admin catalog row），二选一
  *  - supportedThinkingStrengths  该模型在 thinking 维度可下发的强度档 array，用于 thinking icon 的 tooltip 与 adaptive icon 的 nativelySupported 判定
- *  - size          icon 大小（px）。默认 14；聊天底部小尺寸传 12 也行
+ *  - size          icon 大小（px）。默认 16；聊天底部小尺寸传 12 也行
  *  - className     wrap span 额外类名
  *  - compact       true 时只显示"已具备"的核心能力（basic_text / image_understanding / text_reading / thinking），
  *                  自动隐藏自适应思考 / 不思考 / 未测 / 已测不具备的项。聊天底部下拉用此模式。
@@ -191,7 +186,7 @@ export default function ModelCapabilityIcons({
   capabilities,
   adminRow,
   supportedThinkingStrengths,
-  size = 14,
+  size = 16,
   className,
   compact = false,
   onContextMenuForKey,
@@ -223,7 +218,7 @@ export default function ModelCapabilityIcons({
   }
 
   const allItems = [
-    { key: 'basic_text', Icon: Type, label: '基本文字输出' },
+    { key: 'basic_text', Icon: FileText, label: '基本文字输出' },
     { key: 'image_understanding', Icon: Image, label: '读图' },
     { key: 'text_reading', Icon: ScanText, label: '图中文字认读' },
     { key: 'thinking', Icon: Brain, label: '思考', extraTooltip: strengthsTooltip },

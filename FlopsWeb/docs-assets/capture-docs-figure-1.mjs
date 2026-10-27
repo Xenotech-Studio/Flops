@@ -1,28 +1,52 @@
-import {readFile,writeFile} from 'node:fs/promises';
-import {pathToFileURL} from 'node:url';
+// Run after npm run build. Uses the actual application and its theme button.
+import {writeFile} from 'node:fs/promises';
 import path from 'node:path';
+import assert from 'node:assert/strict';
+import {preview} from 'vite';
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assets=import.meta.dirname, web=path.resolve(assets,'..');
-let html=await readFile(path.join(web,'dist/docs/what-is-flops/index.html'),'utf8');
-// Existing pre-rendered route; no application bundle, server or site build.
-html=html.replace(/ crossorigin/g,'');
-html=html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'');
-html=html.replace(/(href|src)="\/(?!\/)([^"]+)"/g,(m,a,p)=>`${a}="${pathToFileURL(path.join(web,p.startsWith('docs-img/')?'public/'+p:'dist/'+p)).href}"`);
-html=html.replace('</head>',`<link rel="stylesheet" href="${pathToFileURL(path.join(web,'src/pages/Docs.css'))}"></head>`);
-const snapshot=path.join(assets,'figure-1-verification/what-is-flops-static.html');
-await writeFile(snapshot,html);
+const server=await preview({root:web,preview:{host:'127.0.0.1',port:0,strictPort:true,open:false}});
+const origin=`http://127.0.0.1:${server.httpServer.address().port}`;
 const browser=await chromium.launch({headless:true});
-try{
- const page=await browser.newPage({viewport:{width:1440,height:1050},deviceScaleFactor:1});
- await page.goto(pathToFileURL(snapshot).href);
- await page.evaluate(()=>Promise.all([...document.images].map(i=>i.decode().catch(()=>{}))));
- const img=page.locator('img[src*="usage-cross-device.svg"]');
- await img.evaluate(i=>i.scrollIntoView({block:'center'}));
- const measurements=[];
- for(const theme of ['light','dark']){
-  await page.evaluate(t=>{document.documentElement.dataset.theme=t;document.documentElement.style.colorScheme=t},theme);
-  await page.screenshot({path:path.join(assets,`figure-1-verification/docs-what-is-flops-${theme}.png`)});
-  measurements.push({theme,viewport:page.viewportSize(),figure:await img.boundingBox()});
+const evidence=[],requests=[],errors=[];
+try {
+ for(const lang of ['zh','en']) {
+  const context=await browser.newContext({viewport:{width:1440,height:1050},colorScheme:'light'});
+  await context.addInitScript(()=>localStorage.setItem('flops.colorTheme','light'));
+  const page=await context.newPage();
+  page.on('pageerror',e=>errors.push(e.message));
+  page.on('response',r=>{if(/docs-img\/(usage-cross-device|system-structure)/.test(r.url())) requests.push({url:r.url(),status:r.status()})});
+  const route=lang==='en'?'/en/docs/what-is-flops':'/docs/what-is-flops';
+  await page.goto(origin+route);
+  const img=page.locator('article img[src*="usage-cross-device"]');
+  for(const theme of ['light','dark']) {
+   if(theme==='dark') await page.locator('.theme-toggle-btn').click();
+   const expected=`/docs-img/usage-cross-device${lang==='en'?'-en':''}-${theme}.svg`;
+   await page.waitForFunction(src=>document.querySelector(`article img[src="${src}"]`)?.complete,expected);
+   await img.evaluate(i=>i.decode());
+   assert.equal(await img.getAttribute('src'),expected);
+   assert.equal(await page.evaluate(()=>document.documentElement.dataset.theme),theme);
+   const system=page.locator('article img[src*="system-structure"]');
+   assert.equal(await system.getAttribute('src'),`/docs-img/system-structure${lang==='en'?'-en':''}-${theme}.svg`);
+   await img.scrollIntoViewIfNeeded();
+   const screenshot=path.join(assets,`figure-1-verification/docs-${lang}-${theme}.png`);
+   await page.screenshot({path:screenshot});
+   evidence.push({route,theme,src:await img.getAttribute('src'),currentSrc:await img.evaluate(i=>i.currentSrc),systemSrc:await system.getAttribute('src'),screenshot});
+  }
+  // dark → system, then emulate both OS themes without reloading.
+  await page.locator('.theme-toggle-btn').click();
+  for(const theme of ['dark','light']) {
+   await page.emulateMedia({colorScheme:theme});
+   await page.waitForFunction(t=>document.querySelector('article img[src*="usage-cross-device"]')?.getAttribute('src').endsWith(`-${t}.svg`),theme);
+   evidence.push({route,mode:'system',theme,src:await img.getAttribute('src')});
+  }
+  await context.close();
  }
- await writeFile(path.join(assets,'figure-1-verification/docs-measurements.json'),JSON.stringify({source:'Existing dist/docs/what-is-flops/index.html, scripts removed; current Docs.css; updated public image',measurements},null,2)+'\n');
-}finally{await browser.close()}
+ assert.deepEqual(errors,[]);
+ assert(requests.every(r=>r.status===200));
+ await writeFile(path.join(assets,'figure-1-verification/docs-theme-evidence.json'),JSON.stringify({origin,mode:'Built app; real theme button and OS media changes; no reload between theme changes',evidence,requests,errors},null,2)+'\n');
+ console.log(JSON.stringify({evidence,requests,errors},null,2));
+} finally {
+ await browser.close();
+ await new Promise(resolve=>server.httpServer.close(resolve));
+}
