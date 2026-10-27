@@ -1,3 +1,4 @@
+import { createRegenerateRequest, regenerateRequestBody } from '../utils/regenerateRequest.mjs';
 import UserMessageContent from '../flops-chat-ui/UserMessageContent.jsx';
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from '../flops-chat-ui/ConversationReferences.jsx';
@@ -7214,24 +7215,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [slashMenuOpen, loadSlashSkills],
   );
 
-  /** 重新回答：从第 afterUserIndex 条 user 消息之后重新生成 assistant 回复；editedPayload 若传入则先替换该条 user 再生成（可为 string 或 { message, flops_refs }）；opts.confirmNonLatestRegenerate 由 409 兜底弹窗确认后内部递归调用使用 */
-  const handleRegenerate = async (afterUserIndex, editedPayload, opts) => {
-    const cid = conversationId;
-    if (!cid) return;
-    let editedMessage = undefined;
-    let editedFlopsRefs = undefined;
-    if (editedPayload !== undefined) {
-      if (typeof editedPayload === 'string') {
-        editedMessage = editedPayload;
-      } else if (editedPayload && typeof editedPayload === 'object') {
-        editedMessage = editedPayload.message;
-        editedFlopsRefs = editedPayload.flops_refs;
-      }
-    }
-    const confirmNonLatestRegenerate = Boolean(opts && opts.confirmNonLatestRegenerate);
-    // P1d：trigger task_event 的"重新处理"——按 task_event.task_id 锚定，不走 after_user_index。
-    const reprocessTaskId =
-      opts && typeof opts.reprocessTaskId === 'string' ? opts.reprocessTaskId.trim() : '';
+  /** A complete request owns its global anchor and edits, independently of the message window. */
+  const handleRegenerate = async (request, { confirmNonLatestRegenerate = false } = {}) => {
+    const cid = request.convId;
+    if (!cid || cid !== conversationIdRef.current) return;
+    const { message: editedMessage, flops_refs: editedFlopsRefs,
+      regenerate_after_task_id: reprocessTaskId = '' } = request.payload;
+    const afterUserIndex = request.payload.after_user_index - (messageWindowMeta?.userCountBefore || 0);
     // 内部 confirm-retry 路径豁免 loading/streaming bail：catch 里把 loading 清掉了但
     // 闭包里 loading 还是 true（state 异步未刷新），不豁免就被这行直接 return。
     if (editedMessage === undefined && (loading || streaming) && !confirmNonLatestRegenerate) return;
@@ -7259,8 +7249,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
       }
     }
-    if (truncateIdx < 0) return;
-    if (flopsRefsUnavailable(messages[truncateIdx]?.metadata)) {
+    // Confirmation is a server operation even when the reloaded window has no target.
+    if (!confirmNonLatestRegenerate && truncateIdx < 0) {
+      alert('重新回答目标不在当前窗口，请重新加载后重试');
+      return;
+    }
+    if (!confirmNonLatestRegenerate && flopsRefsUnavailable(messages[truncateIdx]?.metadata)) {
       alert(FLOPS_REFS_UNAVAILABLE_TEXT);
       return;
     }
@@ -7269,7 +7263,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       await handleStopCurrentRun();
     }
 
-    setMessages((prev) => {
+    if (!confirmNonLatestRegenerate) setMessages((prev) => {
       const sliced = prev.slice(0, truncateIdx + 1);
       if (editedMessage === undefined) return sliced;
       return sliced.map((m, i) => {
@@ -7775,24 +7769,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const isReconnect = reconnectAttempt > 0;
         const requestPayload = isReconnect
           ? { subscribe_only: true, run_id: v2RunId, replay_from: replayFrom }
-          : {
-              regenerate: true,
-              // server 端 after_user_index 按 conv 全量算非 isMeta user 序号；
-              // 本地 afterUserIndex 是 windowed messages 上数的，所以要把窗口前缀里的非-meta user 数补回去。
-              // 没窗口（老 server / 全量返回）时 userCountBefore=0，等价于旧行为。
-              // reprocess 模式改用 task_id 锚点（与 user 序号无关，不受窗口影响）。
-              ...(reprocessTaskId
-                ? { regenerate_after_task_id: reprocessTaskId }
-                : { after_user_index: afterUserIndex + (messageWindowMeta?.userCountBefore || 0) }),
-              ...(editedMessage !== undefined ? { message: editedMessage } : {}),
-              ...(Array.isArray(editedFlopsRefs)
-                ? { flops_refs: editedFlopsRefs }
-                : {}),
-              ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
-              ...(confirmNonLatestRegenerate
-                ? { confirm_non_latest_regenerate: true }
-                : {}),
-            };
+          : regenerateRequestBody(request, confirmNonLatestRegenerate);
         {
           const _kcSend = getCachedKConv(streamConvId);
           const _boundAgentId = String(conversation?.bound_agent_id || '').trim();
@@ -7887,12 +7864,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (_e) { /* ignore reload errors */ }
         if (conversationIdRef.current === streamConvId) {
-          setRegenConfirmRequest({
-            detail: error.detail,
-            afterUserIndex,
-            editedPayload,
-            convId: streamConvId,
-          });
+          setRegenConfirmRequest({ detail: error.detail, request });
         }
       } else {
         console.error('重新回答失败:', error);
@@ -7913,14 +7885,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
   const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
-    void handleRegenerateRef.current(afterUserIndex, editedMessage);
-  }, []);
-  /** trigger task_event 卡的"重新处理"：按 task_id 截断其后并让 agent 重新处理该后台事件 */
+    void handleRegenerateRef.current?.(createRegenerateRequest({
+      convId: conversationId, afterUserIndex, editedPayload: editedMessage,
+      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
+    }));
+  }, [conversationId, messageWindowMeta?.userCountBefore, thinkingStrength]);
   const requestReprocess = useCallback((taskId) => {
     const tid = typeof taskId === 'string' ? taskId.trim() : '';
     if (!tid) return;
-    void handleRegenerateRef.current(null, undefined, { reprocessTaskId: tid });
-  }, []);
+    void handleRegenerateRef.current?.(createRegenerateRequest({
+      convId: conversationId, reprocessTaskId: tid, thinkingStrength,
+    }));
+  }, [conversationId, thinkingStrength]);
 
   // ── P2 待发队列 ───────────────────────────────────────────────────────
   /** 拉服务端待发队列并解密 content 显示（多端/刷新场景）。 */
@@ -8493,8 +8469,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           setRegenConfirmRequest(null);
           if (payload) {
             void handleRegenerateRef.current?.(
-              payload.afterUserIndex,
-              payload.editedPayload,
+              payload.request,
               { confirmNonLatestRegenerate: true },
             );
           }

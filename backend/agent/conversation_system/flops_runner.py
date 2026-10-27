@@ -31,7 +31,7 @@ import uuid
 from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple, Set, cast
 
-
+from agent.conversation_system.tool_repeat_guard import repeated_tail_tool, TOOL_REPEAT_LIMIT
 from infra import redis_clients
 from flops_agent import Interaction, InteractionRequest, Runner, StepPlan
 from agent.crypto_system import keystash as _keystash
@@ -3645,11 +3645,24 @@ class FlopsRunner(Runner):
 
     @override
     async def should_continue(self) -> bool:
-        # 工具步末：回合未收束，无条件续步。turn 级投递（待发队列 / turn-end task
-        # drain）只属于真正的收束点 —— 曾因每步末都进 _turn_end，把待发消息消费在
-        # 工具步末并补出空 assistant「损坏消息」（zombie bug）。间隔点级的投递
-        # （任务事件 + 穿插条）已由框架 run_step 经 FlopsInbox 处理。
+        # Only identical calls at the current run's history tail count. Recovery
+        # reconstructs chat_messages, so no in-memory counter or framework change.
         if self.had_tools:
+            repeated = repeated_tail_tool(self.chat_messages, self.chat_run_id)
+            if repeated:
+                notice = (
+                    f"工具 {repeated} 已连续调用 {TOOL_REPEAT_LIMIT} 次无进展，"
+                    "已自动暂停，回复可继续"
+                )
+                # Use the normal final-assistant path in on_loop_end/_finish_run:
+                # it appends and persists this text after the last tool result.
+                # Never reuse the tool step's reasoning or model-usage metadata.
+                self.assistant_text = notice
+                self.reasoning_text = ""
+                self.last_call_meta = None
+                await self.emit(_ev.TextDelta(notice))
+                return False
+            # Tool steps do not consume turn-end task events or pending user input.
             return True
         decision = await self._turn_end()
         return decision.should_continue(self.had_tools)
