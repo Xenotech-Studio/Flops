@@ -92,4 +92,3 @@ If the list matches what is on your computer, Flops can now use your computer ac
 
 Next, try asking it to find information, run programs, operate a browser, or call specialist agents you have already configured.
 
-**[Download, sign up, and get started →](/en/docs/install-and-onboard)**

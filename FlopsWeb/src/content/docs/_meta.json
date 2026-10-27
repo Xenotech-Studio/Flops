@@ -6,7 +6,6 @@
       "pages": [
         {
           "slug": "what-is-flops",
-          "noNext": true,
           "section": "use",
           "title": "认识 Flops",
           "group": "快速开始",
