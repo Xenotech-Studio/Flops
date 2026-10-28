@@ -34,6 +34,7 @@ try:
     _COMPSHARE_CODING_API_KEY = getattr(
         _config, "COMPSHARE_CODING_API_KEY", os.getenv("COMPSHARE_CODING_API_KEY", "")
     )
+    _SUANLI_API_KEY = getattr(_config, "SUANLI_API_KEY", os.getenv("SUANLI_API_KEY", ""))
     _COMPSHARE_API_KEY = getattr(_config, "COMPSHARE_API_KEY", os.getenv("COMPSHARE_API_KEY", ""))
 except ImportError:
     # 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
@@ -46,6 +47,7 @@ except ImportError:
     _KIMICODE_API_KEY = os.getenv("KIMICODE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _COMPSHARE_CODING_API_KEY = os.getenv("COMPSHARE_CODING_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _SUANLI_API_KEY = os.getenv("SUANLI_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _COMPSHARE_API_KEY = os.getenv("COMPSHARE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
@@ -73,6 +75,10 @@ COMPSHARE_CODING_API_BASE = (os.getenv("COMPSHARE_CODING_API_BASE") or "https://
 # 形态，与 Coding Plan 的 sk-cp-* 不同体系）。实测（2026-09-23，真实 key）GET /v1/models 275 个模型，
 # 同样无 context_length / 能力字段；无需伪装 UA。可用 COMPSHARE_API_BASE 覆盖。
 COMPSHARE_API_BASE = (os.getenv("COMPSHARE_API_BASE") or "https://api.modelverse.cn/v1").strip().rstrip("/")
+
+SUANLI_API_BASE = "https://api.suanli.cn/v1"
+# 暂不设置共绩辅助模型及 completion 探活：官网测评报告 GLM/DeepSeek 在
+# max_tokens=300 时正文为空，标题等短输出任务需等真实 key 实测后再选型。
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -199,6 +205,8 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _ZHIPU_API_KEY or ""
     if mid.startswith("compshare-coding/"):
         return _COMPSHARE_CODING_API_KEY or ""
+    if mid.startswith("suanli/"):
+        return _SUANLI_API_KEY or ""
     if mid.startswith("compshare/"):
         return _COMPSHARE_API_KEY or ""
     return _LITELLM_OPENROUTER_API_KEY or ""
@@ -262,6 +270,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "zhipu"
     if mid.startswith("compshare-coding/"):
         return "compshare-coding"
+    if mid.startswith("suanli/"):
+        return "suanli"
     if mid.startswith("compshare/"):
         return "compshare"
     if _is_flops_resource_model(mid):
@@ -307,6 +317,10 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
         # 白名单识别套餐调用，compshare 靠域名/路径区分，见 COMPSHARE_CODING_API_BASE 注释）。
         litellm_model = "openai/" + mid[len("compshare-coding/") :]
         return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_CODING_API_BASE})
+    if mid.startswith("suanli/"):
+        # 仅剥最外层 market 前缀，保留 deepseek/deepseek-v4-flash 等完整上游 ID。
+        litellm_model = "openai/" + mid[len("suanli/") :]
+        return (litellm_model, {"api_key": api_key, "api_base": SUANLI_API_BASE})
     if mid.startswith("compshare/"):
         litellm_model = "openai/" + mid[len("compshare/") :]
         return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_API_BASE})
@@ -452,6 +466,8 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
     同步阻塞——调用方须在线程池里跑（勿直接 await 进事件循环）。"""
     p = (provider or "").strip()
     key = (api_key or "").strip()
+    if p == "suanli":
+        return (False, "共绩算力暂未启用连接探活，可直接保存 API Key；连通性待实际模型调用验证")
     if p not in _PROVIDER_TEST_MODEL:
         return (False, f"不支持的供应商: {p}")
     if not key:
@@ -484,6 +500,7 @@ __all__ = [
     "BAILIANPLAN_AUXILIARY_MODEL",
     "BOUNDLESSAI_API_BASE",
     "BOUNDLESSAI_AUXILIARY_MODEL",
+    "SUANLI_API_BASE",
     "COMPSHARE_API_BASE",
     "COMPSHARE_AUXILIARY_MODEL",
     "COMPSHARE_CODING_API_BASE",
@@ -517,6 +534,9 @@ __all__ = [
 #     （哪怕只是显式传 0，且与 thinking/tools 无关）单独就 400；不传 temperature 字段
 #     （让上游用自己的默认值）才正常。
 #   - kimi-k2.6：以上两种探测都不受影响，未归入本锁（保留可控温度 + 可控 thinking）。
+# 共绩网关同款限制（官网测评实锤），待实测复核：temperature_kwargs 取 ID 末段，
+# openai/moonshotai/kimi-k3（或 suanli/kimi/kimi-k3）自然命中 kimi-k3；
+# deepseek/deepseek-v4-flash 末段不命中锁温度规则。
 _TEMPERATURE_LOCKED = re.compile(
     r"^(gpt-5|o\d($|[-.])|k3($|[-.])|kimi-k3($|[-.])|kimi-k2\.7-code(-highspeed)?($|[-.]))"
 )

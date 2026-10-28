@@ -106,6 +106,15 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
     "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
     "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
+    # 共绩纯 BYOK：前两款 ID 有官方文档示例；其余按命名惯例预置，
+    # id 待用户配 key 后核对（含大小写），不代表已实测可用。
+    "共绩 API · DeepSeek V4 Flash": "suanli/deepseek/deepseek-v4-flash",
+    "共绩 API · Kimi K3": "suanli/moonshotai/kimi-k3",
+    "共绩 API · DeepSeek V4 Pro": "suanli/deepseek/deepseek-v4-pro",
+    "共绩 API · GLM 5.2": "suanli/zhipu/glm-5.2",
+    "共绩 API · Kimi K2.6": "suanli/moonshotai/kimi-k2.6",
+    "共绩 API · Qwen 3.7 Max": "suanli/qwen/qwen3.7-max",
+    "共绩 API · Tencent HY3 Preview": "suanli/Tencent/hy3-preview",
     # --- 优云智算（compshare）ModelVerse（按 token 计费，需配置 COMPSHARE_API_KEY；与上面
     # Coding Plan 是并行产品线：不同域名/不同 key 体系）---
     # 官方 OpenAI 兼容口 https://api.modelverse.cn/v1；20 个模型 id 对齐控制台「模型广场」
@@ -234,6 +243,15 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
 MODEL_PRICE_REFERENCE: Dict[str, Any] = {
+    # 共绩：官方价格页调研快照（2026-10-21），1 USD = 7.2 CNY；实际账单待核对。
+    "suanli/deepseek/deepseek-v4-flash": {"input": 0.1389, "output": 0.2778},  # 人民币 1/2 元/M
+    "suanli/moonshotai/kimi-k3": {"input": 2.7778, "output": 13.8889},  # 人民币 20/100 元/M
+    "suanli/deepseek/deepseek-v4-pro": {"input": 0.4167, "output": 0.8333},  # 人民币 3/6 元/M
+    "suanli/zhipu/glm-5.2": {"input": 1.1111, "output": 3.8889},  # 人民币 8/28 元/M
+    "suanli/moonshotai/kimi-k2.6": {"input": 0.9028, "output": 3.7500},  # 人民币 6.5/27 元/M
+    "suanli/qwen/qwen3.7-max": {"input": 1.6667, "output": 5.0000},  # 人民币 12/36 元/M
+    "suanli/Tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},  # 人民币 1.2/4 元/M
+
     # 免费 / 名义免费（0 = 免费；:free 模型）
     "openrouter/free": 0,
     "openrouter/google/gemma-3-27b-it:free": 0,
@@ -447,6 +465,8 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
 # 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
 # 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
 MODEL_CONTEXT_WINDOW: Dict[str, int] = {
+    # 共绩七款模型的网关窗口均待实测，暂不填 suanli/ 条目或家族前缀。
+    # 不套用其他供应商窗口，交由现有未匹配模型的默认窗口逻辑处理。
     # --- DeepSeek 官方直连（docs：V4 / V4.1 Flash=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
     "deepseek/deepseek-flash": 1_000_000,
@@ -845,6 +865,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("zhipu-coding", "智谱 GLM Coding Plan（套餐）"),
     ("compshare-coding", "优云智算 Coding Plan（套餐）"),
     ("compshare", "优云智算 模型 API（按量）"),
+    ("suanli", "共绩算力 API（按量）"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -901,6 +922,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "zhipu"
     if mid.startswith("compshare-coding/"):
         return "compshare-coding"
+    if mid.startswith("suanli/"):
+        return "suanli"
     if mid.startswith("compshare/"):
         return "compshare"
     return "other"

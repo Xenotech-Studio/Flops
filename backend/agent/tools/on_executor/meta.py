@@ -92,14 +92,14 @@ PACKAGES = [
     {
         "path": "/tools/on_executor/cocoder",
         "name": "Cocoder 终端工具包（交互式终端）",
-        "description": "**Cocoder 工作区的终端面板**：操作用户 Cocoder 界面里的**终端区域**（界面另有文件树/编辑区/Git 面板）。真交互式终端（PTY）：local_terminal_open（自建长驻终端，**返回值即带 term_id**，跑 REPL/ssh/需要 stdin 的程序）、local_terminal_send（替用户按键，答交互提问、发 Ctrl+C、带 read_after_ms 回带新增输出）、local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列会话）、local_terminal_close（关会话）。**既能接管用户在终端面板手开的会话**（其 term_id 用根级 cocoder_workspace_state 查），也能自建。需有在线执行端且打开本包后可用；写入需 executor.terminal.input、自建需 executor.terminal.open 能力。",
+        "description": "**Cocoder 工作区的终端面板**：操作用户 Cocoder 界面里的**终端区域**（界面另有文件树/编辑区/Git 面板）。真交互式终端（PTY）：local_terminal_open（自建长驻终端，**返回值即带 term_id**，跑 REPL/ssh、处理 sudo/提权密码等交互输入）、local_terminal_send（替用户按键，答交互提问、发 Ctrl+C、带 read_after_ms 回带新增输出）、local_terminal_read（按 tail/around 内容寻址回看输出）、local_terminal_list（列会话）、local_terminal_close（关会话）。**既能接管用户在终端面板手开的会话**（其 term_id 用根级 cocoder_workspace_state 查），也能自建。需有在线执行端且打开本包后可用；写入需 executor.terminal.input、自建需 executor.terminal.open 能力。",
         "system_prompt": """## 终端工具包（已打开）
 
 真交互式终端（PTY，长驻会话）。与 `local_exec_command` 是**互补**而非重复的两种执行模型，别混用（见下方分工）。
 
 **何时用**
 - 需要**跨命令保持状态**：REPL（python / node / psql / redis-cli）反复求值并保留变量与加载好的数据；ssh 连一次跑多条；`conda activate` / `source` / `cd` 之后接着敲 → local_terminal_open
-- 程序**要读 stdin**：交互提问（y/N、选版本、密码）、`git rebase -i`、需要真 TTY 才肯跑或才有彩色/进度条的程序 → local_terminal_open
+- 程序**要读 stdin**：交互提问（y/N、选版本、sudo/提权密码）、`git rebase -i`、需要真 TTY 才肯跑或才有彩色/进度条的程序 → local_terminal_open
 - 用户那个终端**卡在交互提问上**、或**跑飞了要打断**、或用户说「在我那个终端里接着敲…」→ local_terminal_send（写进他已经开着的那个）
 - 用户在聊天里引用了一段终端输出（shell_selection 资源引用，带 term_id + anchor_sha256），要看上下文 → local_terminal_read(mode="around", anchor_sha256=...)
 - 用户说「看看我那个终端里跑成什么样了」/ 提到某个终端但没给 term_id → 先 cocoder_workspace_state（根级，直接给面板终端 term_id/名字/哪个激活），再不济 local_terminal_list，然后 local_terminal_read(mode="tail")

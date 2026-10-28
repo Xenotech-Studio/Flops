@@ -141,6 +141,7 @@ def coerce_use_proxy(value: Any) -> bool | None:
 # 以下供应商走直连，不注入 HTTP(S)_PROXY 给 litellm —— 直连这些国内/亚太厂商更快且不会被
 # 国际网关误判。OpenRouter / 等公共网关需要走代理才能不被区域锁。
 LLM_DIRECT_PREFIXES = (
+    "suanli/",  # 共绩算力国内 OpenAI 兼容 API
     "minimax/",
     "dashscope/",
     "deepseek/",
