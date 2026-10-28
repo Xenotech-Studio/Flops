@@ -71,3 +71,16 @@ test('failed busy send stays in queue with its complete retry payload and no dup
  assert.equal(view.queue[0].local_pending,true);assert.deepEqual(view.queue[0].content,payload);
  assert.deepEqual(view.queue[0].refs,refs);assert.deepEqual(composer,{content:[],refs:[]});
 });
+
+test('a completed assistant cannot move before its optimistic user while canonical hydration is pending',()=>{
+ const previous={role:'assistant',content:'previous round'};let snapshot;
+ startInputPresentation({id:'one',content:payload,refs,conversationId:'conv',direct:true,historyLength:1,
+  clearComposer:()=>{},publish:value=>snapshot=value});
+ const reply={role:'assistant',content:'new reply'};
+ const view=projectInputPresentation([previous,reply],[],[snapshot],'conv');
+ assert.deepEqual(view.messages.map(m=>m.role),['assistant','user','assistant']);
+ assert.equal(view.messages[1].metadata.client_msg_id,'one');
+ const canonical={role:'user',content:payload,metadata:{client_msg_id:'one'}};
+ assert.deepEqual(projectInputPresentation([previous,canonical,reply],[],[snapshot],'conv').messages,
+  [previous,canonical,reply]);
+});

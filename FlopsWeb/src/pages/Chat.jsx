@@ -6187,7 +6187,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       ? opts.thinkingStrength : thinkingStrength;
     const clientMessageId = opts?.clientMsgId || crypto.randomUUID();
     if (!isContinueAgent) startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
-      conversationId, direct: true, thinkingStrength: sendThinkingStrength,
+      conversationId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: opts?.historyLength ?? messages.length,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
       } },
@@ -9208,7 +9208,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       )}
 
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength })}>
+                  disabled={loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
                   发送未确认，重试</button>)}
                       {inputPresentation.queue.length > 0 ? (
                         <div className="send-queue" aria-label="待发消息队列">

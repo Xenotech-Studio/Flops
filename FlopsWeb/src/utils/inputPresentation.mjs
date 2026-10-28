@@ -10,12 +10,12 @@ export function isDirectInput(item) {
 }
 
 export function startInputPresentation({ id, content, refs = [], conversationId, direct,
-  thinkingStrength, clearComposer, publish }) {
+  thinkingStrength, historyLength, clearComposer, publish }) {
   const metadata = { client_msg_id: id, flops_refs: structuredClone(refs) };
   metadata.flops_attachments = inputAttachments(content);
   const snapshot = { id, content: structuredClone(content), metadata, refs: metadata.flops_refs,
     conversation_id: conversationId || '', direct_input: direct, pending: true,
-    local_pending: false, thinking_strength: thinkingStrength };
+    local_pending: false, thinking_strength: thinkingStrength, history_length: historyLength };
   // Both callbacks run synchronously before any network/IPC wait. Preserve the
   // complete immutable payload before clearing attachment/reference widgets.
   clearComposer();
@@ -35,9 +35,17 @@ export function projectInputPresentation(messages, queue, local, conversationId)
     if (isDirectInput(item) && !canonicalIds.has(item.id)) direct.set(item.id, item);
   }
   const directIds = new Set(direct.keys());
+  // A completed assistant may arrive before canonical user hydration. Keep the
+  // optimistic input at its original boundary instead of moving it after that reply.
+  const boundary = item => Number.isInteger(item.history_length)
+    ? Math.max(0, Math.min(item.history_length, messages.length)) : messages.length;
+  const projected = [...messages];
+  [...direct.values()].sort((a, b) => boundary(a) - boundary(b)).forEach((item, offset) => {
+    projected.splice(boundary(item) + offset, 0, { role: 'user', content: item.content,
+      metadata: { flops_attachments: inputAttachments(item.content), ...item.metadata, client_msg_id: item.id } });
+  });
   return {
-    messages: [...messages, ...[...direct.values()].map(item => ({ role: 'user', content: item.content,
-      metadata: { flops_attachments: inputAttachments(item.content), ...item.metadata, client_msg_id: item.id } }))],
+    messages: projected,
     queue: queue.filter(item => !isDirectInput(item) && !directIds.has(item.id) && !canonicalIds.has(item.id)),
     retries: [...direct.values()].filter(item => item.local_pending && !item.pending),
   };
