@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
-import { createRegenerateRequest, regenerateRequestBody } from '../src/utils/regenerateRequest.mjs';
+import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../src/utils/regenerateRequest.mjs';
 
 const require = createRequire(import.meta.url);
 const { parse } = require('@babel/parser');
@@ -34,11 +34,11 @@ function environment(task, failReload = false) {
   const noop = () => {};
   const scope = {
     structuredClone, AbortController, TextDecoder, console: { error: (...v) => errors.push(v), warn: noop },
-    regenerateRequestBody, conversationId: 'test-conv', panelId: 'test-conv',
+    regenerateRequestBody, findRegenerateTarget, conversationId: 'test-conv', panelId: 'test-conv',
     conversationIdRef: { current: 'test-conv' }, conversation: {},
     coreApi: { runtimeBaseUrl: '/test-api' }, API_BASE: '/test-api',
     loading: false, streaming: false, messageWindowMeta: { userCountBefore: 280 },
-    messages: task ? [{ role: 'task_event', task_event: { task_id: 'test-task' } }] : [{ role: 'user', content: 'old' }],
+    messages: task ? [{ role: 'task_event', _msg_id: 'test-message', task_event: { task_id: 'test-task' } }] : [{ role: 'user', content: 'old' }],
     agentSwitchBusyRef: { current: false }, manualStopRef: { current: true },
     outboundStreamAbortRef: { current: null }, currentStreamAbortRef: { current: null },
     currentStreamSessionRef: { current: null },
@@ -91,8 +91,8 @@ for (const task of [false, true]) {
   for (const edited of [false, true]) {
     test(`${web ? 'Web' : 'Desktop'} actual 409 -> 60-message reload -> confirm: ${task ? 'task' : 'user'} ${edited ? 'edit' : ''}`, async () => {
       const { scope, sent, errors, getRetry } = environment(task);
-      const request = createRegenerateRequest({ convId: 'test-conv', afterUserIndex: 0,
-        userCountBefore: 280, reprocessTaskId: task ? 'test-task' : '',
+      const request = createRegenerateRequest({ convId: 'test-conv', afterUserIndex: task ? undefined : 0,
+        userCountBefore: 280, reprocessMessageId: task ? 'test-message' : '',
         editedPayload: edited ? { message: [{ type: 'text', text: 'edited' }], flops_refs: [{ id: 'ref' }] } : undefined,
         thinkingStrength: 'high' });
       await scope.handle(request);
@@ -103,7 +103,7 @@ for (const task of [false, true]) {
       await getRetry();
       assert.equal(sent.length, 2, JSON.stringify(errors));
       assert.deepEqual(sent[1], { ...sent[0], confirm_non_latest_regenerate: true });
-      assert.equal(task ? sent[1].regenerate_after_task_id : sent[1].after_user_index, task ? 'test-task' : 280);
+      assert.equal(task ? sent[1].regenerate_after_message_id : sent[1].after_user_index, task ? 'test-message' : 280);
       assert.deepEqual(errors, []);
     });
   }
@@ -140,4 +140,63 @@ test('reload failure still preserves a confirmable request', async () => {
   await getRetry();
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[1], { ...sent[0], confirm_non_latest_regenerate: true });
+});
+
+const events = [
+  { role: 'user' },
+  { role: 'task_event', _msg_id: 'older', task_event: { task_id: 'same' } },
+  { role: 'assistant' },
+  { role: 'task_event', _msg_id: 'selected', task_event: { task_id: 'same' } },
+  { role: 'user', isMeta: true },
+  { role: 'assistant' },
+];
+test('exact ID selects the clicked duplicate event, keeping it and dropping adjacent meta', async () => {
+  const { scope, sent, getRetry } = environment(true, true);
+  scope.messages = structuredClone(events);
+  const request = createRegenerateRequest({ convId: 'test-conv', reprocessMessageId: 'selected' });
+  assert.equal(findRegenerateTarget(events, request), 3);
+  await scope.handle(request);
+  assert.deepEqual(JSON.parse(JSON.stringify(scope.messages)), events.slice(0, 4));
+  assert.equal(sent[0].regenerate_after_message_id, 'selected');
+  assert.equal('after_user_index' in sent[0], false);
+  assert.equal('regenerate_after_task_id' in sent[0], false);
+  scope.messages = [];
+  scope.confirm();
+  await getRetry();
+  assert.deepEqual(sent[1], { ...sent[0], confirm_non_latest_regenerate: true });
+});
+test('legacy duplicate task IDs fail visibly; absent IDs do not fall back to a user', async () => {
+  const legacy = createRegenerateRequest({ convId: 'test-conv', reprocessTaskId: 'same' });
+  assert.throws(() => findRegenerateTarget(events, legacy), /多条后台提醒/);
+  const { scope, sent, errors } = environment(true);
+  await scope.handle(createRegenerateRequest({ convId: 'test-conv', reprocessMessageId: 'missing' }));
+  assert.equal(sent.length, 0);
+  assert.ok(errors.length);
+});
+test('task and user anchors are mutually exclusive', () => {
+  for (const input of [
+    { afterUserIndex: 0, reprocessMessageId: 'm' },
+    { afterUserIndex: 0, reprocessTaskId: 't' },
+    { reprocessMessageId: 'm', reprocessTaskId: 't' },
+  ]) assert.throws(() => createRegenerateRequest({ convId: 'c', ...input }), /只能选择一种/);
+});
+test('message conversion and card callback retain the persisted message ID', () => {
+  const transform = readFileSync(resolve(root, 'src/utils/messageTransform.js'), 'utf8');
+  const tree = parse(transform, { sourceType: 'module', plugins: ['jsx'] });
+  const found = [];
+  function visit(n) {
+    if (!n || typeof n !== 'object') return;
+    if (n.type === 'FunctionDeclaration' && ['taskEventToLocal', 'taskEventToBlock'].includes(n.id?.name)) found.push(n);
+    for (const v of Object.values(n)) if (Array.isArray(v)) v.forEach(visit); else if (v && typeof v === 'object') visit(v);
+  }
+  visit(tree);
+  assert.equal(found.length, 2);
+  for (const n of found) {
+    const fn = vm.runInNewContext(`(${transform.slice(n.start, n.end)})`);
+    assert.equal(fn({ _msg_id: 'selected', task_event: { task_id: 'same' } })._msg_id, 'selected');
+  }
+  const cards = readFileSync(resolve(root, 'src/components/VirtualMessageList.jsx'), 'utf8');
+  assert.match(cards, /const messageId = (?:msg|tmsg)\._msg_id/);
+  assert.match(cards, /requestReprocess\(messageId\)/);
+  assert.match(source, /reprocessMessageId: mid/);
 });

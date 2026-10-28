@@ -1,4 +1,4 @@
-import { createRegenerateRequest, regenerateRequestBody } from '../utils/regenerateRequest.mjs';
+import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
 import UserMessageContent from '../flops-chat-ui/UserMessageContent.jsx';
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from '../flops-chat-ui/ConversationReferences.jsx';
@@ -7219,40 +7219,23 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleRegenerate = async (request, { confirmNonLatestRegenerate = false } = {}) => {
     const cid = request.convId;
     if (!cid || cid !== conversationIdRef.current) return;
-    const { message: editedMessage, flops_refs: editedFlopsRefs,
-      regenerate_after_task_id: reprocessTaskId = '' } = request.payload;
-    const afterUserIndex = request.payload.after_user_index - (messageWindowMeta?.userCountBefore || 0);
+    const { message: editedMessage, flops_refs: editedFlopsRefs } = request.payload;
     // 内部 confirm-retry 路径豁免 loading/streaming bail：catch 里把 loading 清掉了但
     // 闭包里 loading 还是 true（state 异步未刷新），不豁免就被这行直接 return。
     if (editedMessage === undefined && (loading || streaming) && !confirmNonLatestRegenerate) return;
 
     let truncateIdx = -1;
-    if (reprocessTaskId) {
-      // 锚到该 task_event 气泡（含），截断其后，重跑让 agent 重新处理这条后台事件
-      for (let i = 0; i < messages.length; i++) {
-        const m = messages[i];
-        if (m?.role === 'task_event' && m?.task_event && m.task_event.task_id === reprocessTaskId) {
-          truncateIdx = i;
-          break;
-        }
+    if (!confirmNonLatestRegenerate) {
+      try {
+        truncateIdx = findRegenerateTarget(messages, request, messageWindowMeta?.userCountBefore || 0);
+      } catch (error) {
+        alert(error.message);
+        return;
       }
-    } else {
-      // afterUserIndex 数的是非 isMeta user（跟 server / VirtualMessageList 口径一致）
-      let userCount = 0;
-      for (let i = 0; i < messages.length; i++) {
-        if (messages[i].role === 'user' && !messages[i].isMeta) {
-          userCount++;
-          if (userCount === afterUserIndex + 1) {
-            truncateIdx = i;
-            break;
-          }
-        }
+      if (truncateIdx < 0) {
+        alert('重新回答目标不在当前窗口，请重新加载后重试');
+        return;
       }
-    }
-    // Confirmation is a server operation even when the reloaded window has no target.
-    if (!confirmNonLatestRegenerate && truncateIdx < 0) {
-      alert('重新回答目标不在当前窗口，请重新加载后重试');
-      return;
     }
     if (!confirmNonLatestRegenerate && flopsRefsUnavailable(messages[truncateIdx]?.metadata)) {
       alert(FLOPS_REFS_UNAVAILABLE_TEXT);
@@ -7848,7 +7831,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         error.detail.error === 'non_latest_regenerate_requires_confirm' &&
         !confirmNonLatestRegenerate
       ) {
-        // server 安全闸命中：本次 regenerate target 不是最新 user，会丢中间消息。
+        // server 安全闸命中：所选锚点之后会删除独立 user 消息，需要确认。
         // 先把 UI 从乐观截断态拉回真实状态，再开自定义全屏 modal 等用户确认（不用原生 window.confirm）。
         try {
           const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
@@ -7890,11 +7873,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
     }));
   }, [conversationId, messageWindowMeta?.userCountBefore, thinkingStrength]);
-  const requestReprocess = useCallback((taskId) => {
-    const tid = typeof taskId === 'string' ? taskId.trim() : '';
-    if (!tid) return;
+  const requestReprocess = useCallback((messageId) => {
+    const mid = typeof messageId === 'string' ? messageId.trim() : '';
+    if (!mid) return;
     void handleRegenerateRef.current?.(createRegenerateRequest({
-      convId: conversationId, reprocessTaskId: tid, thinkingStrength,
+      convId: conversationId, reprocessMessageId: mid, thinkingStrength,
     }));
   }, [conversationId, thinkingStrength]);
 

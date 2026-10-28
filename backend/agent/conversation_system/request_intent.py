@@ -191,12 +191,19 @@ class ChatRequest:
     # 重答锚（协议解析在此收口；语义执行是框架会话操作）
     after_user_index: Optional[int] = None
     regenerate_after_task_id: str = ""
+    regenerate_after_message_id: str = ""
     confirm_truncate: bool = False
     intent: Intent = field(default=Intent.SUBSCRIBE)
 
     def validate(self) -> None:
         """组合合法性检查（逐条与历史端点内联版同序同文案）。"""
         b = self
+        event_anchors = bool(b.regenerate_after_message_id) + bool(b.regenerate_after_task_id)
+        if event_anchors and (not b.regenerate or event_anchors > 1 or b.after_user_index is not None):
+            raise HTTPException(
+                status_code=400,
+                detail="重新处理后台提醒必须使用 regenerate，且消息 ID、task_id、user 序号只能选择一种锚点。",
+            )
         if (not b.regenerate and not b.continue_agent and not b.internal_resume
                 and not b.background_trigger and not b.resume_user_interaction
                 and not b.send_queue_trigger and not b.msg_nonempty):
@@ -325,6 +332,7 @@ def parse_chat_request(
     req = ChatRequest(
         after_user_index=_aui,
         regenerate_after_task_id=str(b.get("regenerate_after_task_id") or "").strip(),
+        regenerate_after_message_id=str(b.get("regenerate_after_message_id") or "").strip(),
         confirm_truncate=bool(
             b.get("confirm_non_latest_regenerate") or b.get("force_truncate")
         ),

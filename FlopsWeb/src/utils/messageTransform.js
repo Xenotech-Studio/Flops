@@ -28,6 +28,7 @@ export function rawUserMessageIsTaskEvent(msg) {
 /** task_event 原始消息 → 独立气泡（触发：自成一个 turn 头） */
 function taskEventToLocal(msg) {
   return {
+    _msg_id: msg._msg_id ?? null,
     role: 'task_event',
     content: typeof msg.content === 'string' ? msg.content : '',
     task_event: msg.task_event || null,
@@ -38,6 +39,7 @@ function taskEventToLocal(msg) {
 /** task_event 原始消息 → assistant turn 内的 inline block（穿插：并入当前工作块，不另起 turn） */
 function taskEventToBlock(msg) {
   return {
+    _msg_id: msg._msg_id ?? null,
     type: 'task_event',
     content: typeof msg.content === 'string' ? msg.content : '',
     task_event: msg.task_event || null,

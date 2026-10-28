@@ -5,9 +5,14 @@ from typing_extensions import override
 from typing import Any, Dict, Optional
 
 from flops_agent import Session
+from flops_agent.entities.session import MessageNotFound
 
 from .regenerate_prep import title_from_user_message
 from agent.conversation_system.message_normalize import _is_standalone_user_turn  # pyright: ignore[reportPrivateUsage]
+
+
+class AmbiguousTaskEvent(ValueError):
+    """A legacy task id identifies more than one event message."""
 
 
 class FlopsSession(Session):
@@ -65,21 +70,45 @@ class FlopsSession(Session):
         return title_from_user_message(message.get("content"))
 
     def locate_task_event(self, task_id: str) -> Optional[str]:
-        """按 task_id 定位 task_event 消息（trigger「重新处理」的锚），返回消息 id。
-
-        task_event 是 Flops 的消息 schema，所以住在产品 Session 子类上；
-        找不到（或消息无 id）返回 None，HTTP 语义由端点翻译。"""
+        """Legacy task anchors are accepted only when unique in this conversation."""
         wanted = str(task_id or "").strip()
         if not wanted:
             return None
-        for m in self.messages:
-            if (
-                m.get("kind") == "task_event"
-                and isinstance(m.get("task_event"), dict)
-                and str(m["task_event"].get("task_id") or "") == wanted
-            ):
-                return self.message_id(m)
-        return None
+        matches = [m for m in self.messages if self._is_task_event(m)
+                   and str(m["task_event"].get("task_id") or "") == wanted]
+        if len(matches) > 1:
+            raise AmbiguousTaskEvent(
+                "同一任务有多条后台提醒，无法确定要重新处理哪一条；"
+                "请刷新客户端并点击具体提醒，使用消息 ID 重试。"
+            )
+        return self.message_id(matches[0]) if matches else None
+
+    @staticmethod
+    def _is_task_event(message: Dict[str, Any]) -> bool:
+        return (message.get("role") == "user" and bool(message.get("isMeta"))
+                and message.get("kind") == "task_event"
+                and isinstance(message.get("task_event"), dict))
+
+    def rewind_to_task_event(
+        self, *, message_id: str = "", task_id: str = "", consent: bool = False,
+    ) -> int:
+        """Retain exactly the selected event; even adjacent meta messages are removed.
+
+        Lookups are scoped to this session. Use the public truncate_before API
+        on its successor, avoiding truncate_after's companion expansion.
+        """
+        anchor = message_id or self.locate_task_event(task_id)
+        if not anchor:
+            raise MessageNotFound("后台任务提醒不存在或已不在当前对话，请刷新后重试。")
+        index = self.index_of(anchor)
+        if not self._is_task_event(self.messages[index]):
+            raise MessageNotFound("指定消息不是当前对话中的后台任务提醒。")
+        if index + 1 == len(self.messages):
+            return 0
+        next_id = self.message_id(self.messages[index + 1])
+        if not next_id:
+            raise MessageNotFound("提醒后的消息缺少消息 ID，无法安全回退，请刷新后重试。")
+        return self.truncate_before(next_id, consent=consent)
 
 
-__all__ = ["FlopsSession"]
+__all__ = ["FlopsSession", "AmbiguousTaskEvent"]

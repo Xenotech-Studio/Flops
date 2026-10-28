@@ -334,9 +334,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     const msg = messages[idx];
     if (!msg || msg.role !== 'task_event') return null;
     // trigger 卡（独立 turn 头）才给"重新处理"；穿插 inline block 不给（它在 assistant turn 内）
-    const tid = msg.task_event && msg.task_event.task_id ? String(msg.task_event.task_id) : '';
+    const messageId = msg._msg_id;
     const onReprocess =
-      tid && typeof requestReprocess === 'function' ? () => requestReprocess(tid) : undefined;
+      messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
     return (
       <TaskEventCard
         taskEvent={msg.task_event}

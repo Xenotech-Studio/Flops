@@ -78,9 +78,9 @@ from agent.llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_
 from agent.conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
-from agent.conversation_system.flops_session import FlopsSession
+from agent.conversation_system.flops_session import FlopsSession, AmbiguousTaskEvent
 from agent.conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
-from flops_agent.entities.session import TruncationNeedsConsent
+from flops_agent.entities.session import TruncationNeedsConsent, MessageNotFound
 from flops_agent.entities.query import Contributor as _Contributor, Query as _KernelQuery
 from agent.conversation_system.session_ops import (
     append_user_message,
@@ -15800,6 +15800,9 @@ def _regenerate_confirm_detail(req: ChatRequest, session: FlopsSession, exc: Tru
         "user_messages_to_drop": exc.dropped_user_messages,
         "total_messages": exc.total,
     }
+    if req.regenerate_after_message_id:
+        detail["regenerate_after_message_id"] = req.regenerate_after_message_id
+        return detail
     if req.regenerate_after_task_id:
         detail["regenerate_after_task_id"] = req.regenerate_after_task_id
         return detail
@@ -16046,15 +16049,15 @@ async def chat_stream(
         _query = None   # 六种写行为里只有新消息产生框架 Query
         if _req.regenerate:
             # 重答 = 会话实体操作直写：user 锚是框架序号（rewind_to_user_turn，
-            # 越界回退最后一轮），task 锚经 FlopsSession 解析为消息 id
-            # （truncate_after；伴随元消息同生死在框架）。「越过其他用户发言须确认」
+            # 越界回退最后一轮），事件精确锚保留本条、删除其后全部（含相邻元消息）。
+            # 老 task_id 只接受唯一匹配。「越过其他用户发言须确认」
             # 由框架 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
             try:
-                if _req.regenerate_after_task_id:
-                    _mid = session.locate_task_event(_req.regenerate_after_task_id)
-                    if not _mid:
-                        raise HTTPException(status_code=404, detail="regenerate_after_task_id not found")
-                    session.truncate_after(_mid, consent=_req.confirm_truncate)
+                if _req.regenerate_after_message_id or _req.regenerate_after_task_id:
+                    session.rewind_to_task_event(
+                        message_id=_req.regenerate_after_message_id,
+                        task_id=_req.regenerate_after_task_id, consent=_req.confirm_truncate,
+                    )
                 else:
                     if not session.user_turns():
                         raise HTTPException(status_code=400, detail="No user message to regenerate from")
@@ -16065,6 +16068,12 @@ async def chat_stream(
                             f"[{request_id}] after_user_index={_aui} 超出范围，回退到最后一条 user"
                         )
                     session.rewind_to_user_turn(_n, consent=_req.confirm_truncate)
+            except MessageNotFound as _missing:
+                raise HTTPException(status_code=404, detail=str(_missing))
+            except AmbiguousTaskEvent as _ambiguous:
+                raise HTTPException(status_code=409, detail={
+                    "error": "ambiguous_task_event", "message": str(_ambiguous),
+                })
             except TruncationNeedsConsent as _tc:
                 logger.warning(
                     f"[{request_id}] regenerate 命中截断确认闸: {_tc}"
