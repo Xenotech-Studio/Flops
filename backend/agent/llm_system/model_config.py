@@ -106,11 +106,11 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
     "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
     "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
-    # 国产专区：2026-10-28 用户实测可达；多模态/OCR 输入能力待专项验证。
-    "共绩·国区 · DeepSeek V4 Flash 0731 Free": "suanli-guochan/deepseek/deepseek-v4-flash-0731-free",
-    "共绩·国区 · Qwen3.8 27B": "suanli-guochan/qwen/qwen3.8-27b",
-    "共绩·国区 · MiniMax M2.5 AWQ": "suanli-guochan/minimax/minimax-m2.5-awq",
-    "共绩·国区 · MinerU 2.5 Pro（OCR）": "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b",
+    # 免费区：2026-10-28 用户实测可达；多模态/OCR 输入能力待专项验证。
+    "共绩·免费区 · DeepSeek V4 Flash 0731 Free": "suanli-guochan/deepseek/deepseek-v4-flash-0731-free",
+    "共绩·免费区 · Qwen3.8 27B": "suanli-guochan/qwen/qwen3.8-27b",
+    "共绩·免费区 · MiniMax M2.5 AWQ": "suanli-guochan/minimax/minimax-m2.5-awq",
+    "共绩·免费区 · MinerU 2.5 Pro（OCR）": "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b",
     # 共绩纯 BYOK：2026-10-28 default 分组用户精选 7 款。
     # 分组互斥；/v1/models 列出不等于可调用，已移除无渠道的 V4 Pro 和授权失败的 HY3 Preview。
     # 视觉/thinking 能力仍待专项实测。
@@ -251,11 +251,11 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
 MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     "suanli/deepseek/deepseek-v4-pro": {"input": 1.2500, "output": 3.7500},  # 已下架，保留供历史账单；原 default 广场快照 9/27 元/M，1 USD = 7.2 CNY
     "suanli/tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},  # 已下架，保留供历史账单；官网价格页 1.2/4 元/M，1 USD = 7.2 CNY
-    # 国产专区：2026-10-28 /maas/api/pricing 返回 model_ratio=0、guochan 倍率=1。
-    "suanli-guochan/deepseek/deepseek-v4-flash-0731-free": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
-    "suanli-guochan/qwen/qwen3.8-27b": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
-    "suanli-guochan/minimax/minimax-m2.5-awq": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
-    "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
+    # 免费区：2026-10-28 /maas/api/pricing 返回 model_ratio=0、guochan 倍率=1。
+    "suanli-guochan/deepseek/deepseek-v4-flash-0731-free": 0,  # 免费区，免费渠道（用户实测确认 + 模型广场标价 0）
+    "suanli-guochan/qwen/qwen3.8-27b": 0,  # 免费区，免费渠道（用户实测确认 + 模型广场标价 0）
+    "suanli-guochan/minimax/minimax-m2.5-awq": 0,  # 免费区，免费渠道（用户实测确认 + 模型广场标价 0）
+    "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b": 0,  # 免费区，免费渠道（用户实测确认 + 模型广场标价 0）
     # 共绩 default：2026-10-28 模型广场 /maas/api/pricing，1 USD = 7.2 CNY。
     # 页面公式：输入元/M=model_ratio*2，输出=输入*completion_ratio，default group_ratio=1。
     # V4 Flash 当前广场 2/8 与官网静态页 1/2 不同，采用广场当前计价。
@@ -481,7 +481,7 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
 # 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
 # 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
 MODEL_CONTEXT_WINDOW: Dict[str, int] = {
-    # 国产专区四款网关窗口未公布，留空走默认 200k；不套用底模窗口。
+    # 免费区四款网关窗口未公布，留空走默认 200k；不套用底模窗口。
     # 共绩：仅采用 2026-10-28 模型广场对应 ID 描述明确给出的 1M 窗口，未做边界实测。
     # 其余 default 模型窗口待确认，不填家族前缀，沿用现有默认兜底。
     "suanli/z-ai/glm-5.2": 1_000_000,
@@ -889,7 +889,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("compshare-coding", "优云智算 Coding Plan（套餐）"),
     ("compshare", "优云智算 模型 API（按量）"),
     ("suanli", "共绩算力 API（按量）"),
-    ("suanli-guochan", "共绩算力 · 国产专区"),
+    ("suanli-guochan", "共绩算力 · 免费区"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
