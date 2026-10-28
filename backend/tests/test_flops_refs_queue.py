@@ -5,6 +5,7 @@ import base64
 from datetime import datetime
 import json
 import logging
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -50,6 +51,13 @@ def queue_api():
                  _client_chat_message_nonempty=_client_chat_message_nonempty,
                  _conversation_refs=conversation_refs,
                  runtime=SimpleNamespace(active_run=lambda *args, **kwargs: object()))
+    from agent.conversation_system.data import inbound
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage
+    def receive(uid, cid, mid, item, key):
+        stored = encrypt_message_for_storage(item,key) if key else item
+        scope["push_send_queue_item"](scope["redis_client_user"],uid,cid,stored)
+        return {"client_msg_id":mid,"state":"pending"}
+    scope.update(uuid=uuid, _inbound=inbound, _durable_input=SimpleNamespace(receive=receive))
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
     return scope
 

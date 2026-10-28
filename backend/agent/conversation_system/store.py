@@ -129,6 +129,14 @@ def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg
             m["_msg_index"] = msg_index
         if not isinstance(m.get("role"), str) or not m["role"]:
             return  # role NOT NULL
+        # Preserve multimodal type in SQLite, including a later sync of an inbox delivery.
+        _content_meta: Dict[str, Any] = dict(m.get("metadata") or {})
+        if isinstance(m.get("content"), (list, dict)):
+            _content_meta["_inbound_content_json"] = True
+        elif isinstance(m.get("content"), str):
+            _content_meta.pop("_inbound_content_json", None)
+        if _content_meta:
+            m["metadata"] = _content_meta
         # content / reasoning_content 多模态扁平化
         for fld in ("content", "reasoning_content"):
             m[fld] = _coerce_text_for_sqlite(m.get(fld))
@@ -1847,102 +1855,33 @@ def push_send_queue_item(
     r: Any, user_id: str, conversation_id: str, item: Dict[str, Any],
     *, front: bool = False,
 ) -> Optional[str]:
-    """把一条待发消息排进队尾。item 缺 id 则补一个。返回 item id。
-
-    ``front=True`` 改排队首 —— 只给「穿插条目错过本 run、扫回待发队列」用：它本该
-    立刻发出，退回时排在后来入队的消息之后会颠倒用户看到的先后。"""
-    if (
-        r is None or not user_id or not conversation_id
-        or not isinstance(item, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
-    ):
-        return None
-    if not item.get("id"):
-        item = {**item, "id": _generate_msg_id()}
-    try:
-        _push = r.lpush if front else r.rpush
-        _push(
-            pending_send_queue_key(user_id, conversation_id),
-            json.dumps(item, ensure_ascii=False),
-        )
-        r.expire(pending_send_queue_key(user_id, conversation_id), 7 * 86400)
-    except Exception:
-        return None
-    return str(item.get("id"))
+    """Durable compatibility entry. Redis never owns the only copy."""
+    from .data import inbound
+    from .durable_input import fingerprint
+    mid = str(item.get("client_msg_id") or item.get("id") or _generate_msg_id())
+    inbound.accept(user_id, conversation_id, mid, item, fingerprint(item),
+                   encrypted=bool(item.get("content_ciphertext")))
+    return mid
 
 
 def list_send_queue_items(r: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
-    """列出待发队列（保持 FIFO 顺序）。"""
-    if r is None or not user_id or not conversation_id:
-        return []
-    try:
-        raws: List[Any] = r.lrange(pending_send_queue_key(user_id, conversation_id), 0, -1) or []
-    except Exception:
-        return []
-    out: List[Dict[str, Any]] = []
-    for raw in raws:
-        s = _decode_redis(raw)
-        if not s:
-            continue
-        try:
-            d = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(d, dict):
-            out.append(cast(Dict[str, Any], d))
-    return out
+    from .data import inbound
+    return inbound.pending(user_id, conversation_id)
 
 
-def remove_send_queue_item(
-    r: Any, user_id: str, conversation_id: str, item_id: str
-) -> Optional[Dict[str, Any]]:
-    """按 id 移除一条待发消息并返回它；找不到返回 None。"""
-    if r is None or not user_id or not conversation_id or not item_id:
-        return None
-    key = pending_send_queue_key(user_id, conversation_id)
-    try:
-        raws: List[Any] = r.lrange(key, 0, -1) or []
-    except Exception:
-        return None
-    for raw in raws:
-        s = _decode_redis(raw)
-        if not s:
-            continue
-        try:
-            d = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(d, dict):
-            continue
-        d = cast(Dict[str, Any], d)
-        if str(d.get("id")) == str(item_id):
-            try:
-                r.lrem(key, 1, raw)
-            except Exception:
-                pass
-            return d
+def send_queue_count(user_id: str, conversation_id: str) -> int:
+    from .data import inbound
+    return len(inbound.pending(user_id, conversation_id))
+
+
+def remove_send_queue_item(r: Any, user_id: str, conversation_id: str, item_id: str) -> Optional[Dict[str, Any]]:
+    """Legacy destructive receive is retired. Explicit cancellation has its own API."""
     return None
 
 
 def pop_send_queue_head(r: Any, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
-    """弹出队首一条（自动发用）。空返回 None。"""
-    if r is None or not user_id or not conversation_id:
-        return None
-    try:
-        raw = r.lpop(pending_send_queue_key(user_id, conversation_id))
-    except Exception:
-        return None
-    if not raw:
-        return None
-    s = _decode_redis(raw)
-    if not s:
-        return None
-    try:
-        d = json.loads(s)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(d, dict):
-        return None
-    return cast(Dict[str, Any], d)
+    """No destructive pop is permitted; use inbound.claim + transactional delivery."""
+    raise RuntimeError("durable input requires a recoverable claim")
 
 
 def pending_user_injection_key(user_id: str, conversation_id: str) -> str:
@@ -2168,8 +2107,17 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     encrypted = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted else None
     order_k = message_order_key(user_id, conversation_id)
-    _raw_ids: List[Any] = r.lrange(order_k, 0, -1) or []
-    stored_ids = [(_decode_redis(x) or "") for x in _raw_ids]
+    from .data.message import canonical_message_ids
+    stored_ids = canonical_message_ids(conversation_id, owner_id=user_id)
+    # Redis is a disposable index. Never derive SQLite write positions from it.
+    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
+    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
+    if cached_ids != stored_ids:
+        rebuild = r.pipeline(transaction=True)
+        rebuild.delete(order_k)
+        if stored_ids:
+            rebuild.rpush(order_k, *stored_ids)
+        rebuild.execute()
     n_stored = len(stored_ids)
     prev_id: Optional[str] = stored_ids[-1] if stored_ids else None
     pipe = r.pipeline(transaction=True)
@@ -2206,8 +2154,17 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
         raise ValueError(f"keep must be a non-negative int, got {keep!r}")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    _raw_ids: List[Any] = r.lrange(order_k, 0, -1) or []
-    stored_ids = [(_decode_redis(x) or "") for x in _raw_ids]
+    from .data.message import canonical_message_ids
+    stored_ids = canonical_message_ids(conversation_id, owner_id=user_id)
+    # Redis is a disposable index. Never derive SQLite write positions from it.
+    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
+    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
+    if cached_ids != stored_ids:
+        rebuild = r.pipeline(transaction=True)
+        rebuild.delete(order_k)
+        if stored_ids:
+            rebuild.rpush(order_k, *stored_ids)
+        rebuild.execute()
     n_keep = min(keep, len(stored_ids))
     if n_keep == len(stored_ids) and meta.get("message_count") == n_keep:
         return  # 没有可截的，meta 也已对齐
@@ -2241,8 +2198,17 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
         raise TypeError("message must be a dict")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    _raw_ids: List[Any] = r.lrange(order_k, 0, -1) or []
-    stored_ids = [(_decode_redis(x) or "") for x in _raw_ids]
+    from .data.message import canonical_message_ids
+    stored_ids = canonical_message_ids(conversation_id, owner_id=user_id)
+    # Redis is a disposable index. Never derive SQLite write positions from it.
+    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
+    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
+    if cached_ids != stored_ids:
+        rebuild = r.pipeline(transaction=True)
+        rebuild.delete(order_k)
+        if stored_ids:
+            rebuild.rpush(order_k, *stored_ids)
+        rebuild.execute()
     if not (0 <= index < len(stored_ids)):
         raise IndexError(
             f"message index {index} out of range (0..{len(stored_ids) - 1}) in {conv_key}"

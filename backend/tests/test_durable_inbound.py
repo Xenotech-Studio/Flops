@@ -116,3 +116,122 @@ def test_migration_idempotent_backup_and_safe_rollback(tmp_path):
     with sqlite3.connect(backup) as conn:
         assert conn.execute("SELECT count(*) FROM sqlite_master WHERE name='conversation_inbound'").fetchone()[0]==0
     migrate(path,rollback=True);migrate(path,rollback=True)
+
+
+def test_process_death_before_delivery_commit_is_recoverable(env):
+    """An actual child exit, not merely an exception caught by the transaction wrapper."""
+    import multiprocessing
+    import os
+    import threading
+    from infra import sqlite as db
+    accept(env)
+    def child():
+        db._local = threading.local()
+        item = inbound.claim(*env, seconds=0.05)
+        def crash(conn, mid):
+            append_for(item)(conn, mid)
+            os._exit(27)
+        inbound.deliver(item, crash)
+    process = multiprocessing.get_context('fork').Process(target=child)
+    process.start()
+    process.join(timeout=5)
+    assert process.exitcode == 27
+    time.sleep(0.06)
+    assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0] == 0
+    recovered = inbound.claim(*env)
+    assert recovered is not None
+    inbound.deliver(recovered, append_for(recovered))
+    assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0] == 1
+
+
+def test_injection_changes_preference_without_removing_input(env):
+    accept(env)
+    assert inbound.request_injection(*env, 'client-one')
+    assert inbound.injections(*env) == ['client-one']
+    item = inbound.claim(*env,owner='active-run',client_msg_id='client-one')
+    assert item['payload']['arrival'] == 'injection'
+    inbound.deliver(item,append_for(item))
+    assert inbound.injections(*env) == []
+    assert inbound.get(*env,'client-one')['state'] == 'delivered'
+
+
+def test_same_run_can_claim_injection_without_fencing_its_original_input(env):
+    accept(env,'one');accept(env,'two')
+    first=inbound.claim(*env,owner='run')
+    second=inbound.claim(*env,owner='run',client_msg_id='two')
+    assert first['version'] == second['version']
+    inbound.release(first,state='completed')
+    with inbound.write() as conn: inbound.assert_claim(conn,second)
+    assert not inbound.ready_to_claim(*env)
+    inbound.release(second,state='completed')
+    assert inbound.ready_to_claim(*env)
+
+
+def test_cache_failure_after_commit_retries_without_duplicate_history(env, request):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import redis
+    from agent.conversation_system import durable_input
+    accept(env)
+    first=inbound.claim(*env)
+    broken=Mock()
+    broken.get.return_value=None
+    broken.pipeline.side_effect=OSError('Redis offline')
+    with pytest.raises(OSError):
+        durable_input.deliver(first,session=SimpleNamespace(messages=[],meta={}),key=None,redis=broken)
+    assert inbound.get(*env,'client-one')['message_id']
+    assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==1
+    inbound.release(first)
+    recovered=inbound.claim(*env)
+    r=redis.Redis(unix_socket_path=request.config._flops_test_redis_socket,decode_responses=True)
+    assert durable_input.deliver(recovered,session=SimpleNamespace(messages=[{}],meta={}),key=None,redis=r)==[]
+    assert r.llen('conversation:'+env[0]+':'+env[1]+':message_order')==1
+    assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==1
+
+
+def test_missing_redis_order_cannot_overwrite_a_delivered_user(env, request):
+    import json
+    import redis
+    from agent.conversation_system.flops_database import FlopsDatabase
+    accept(env)
+    item=inbound.claim(*env)
+    mid=inbound.deliver(item,append_for(item))
+    r=redis.Redis(unix_socket_path=request.config._flops_test_redis_socket,decode_responses=True)
+    r.set('conversation:'+env[0]+':'+env[1],json.dumps({'id':env[1],'user_id':env[0],'message_count':0}))
+    db=FlopsDatabase(r)
+    db.append_messages(env[1],[{'role':'assistant','content':'reply'}],owner_id=env[0])
+    rows=get_conn().execute('SELECT msg_id,role FROM messages WHERE conversation_id=? AND is_canonical=1 ORDER BY msg_index',(env[1],)).fetchall()
+    assert [(row['msg_id'],row['role']) for row in rows][0] == (mid,'user')
+    assert len(rows)==2
+
+
+def test_legacy_import_crash_after_sqlite_commit_is_idempotent(env, request, monkeypatch):
+    import json
+    import redis
+    from agent.conversation_system import durable_input
+    r=redis.Redis(unix_socket_path=request.config._flops_test_redis_socket,decode_responses=True)
+    queue='pending_send_queue:'+env[0]+':'+env[1]
+    r.rpush(queue,json.dumps({'id':'legacy-stable','role':'user','content':'kept'}))
+    remove=r.lrem
+    monkeypatch.setattr(r,'scan_iter',lambda match: [queue] if match=='pending_send_queue:*' else [])
+    monkeypatch.setattr(r,'lrem',lambda *a:(_ for _ in ()).throw(OSError('process lost Redis after commit')))
+    with pytest.raises(OSError):durable_input.import_legacy_queues(r)
+    assert inbound.get(*env,'legacy-stable') is not None
+    assert r.llen(queue)==1
+    monkeypatch.setattr(r,'lrem',remove)
+    assert durable_input.import_legacy_queues(r)==1
+    assert r.llen(queue)==0
+    assert len(inbound.pending(*env))==1
+
+
+def test_missing_key_delivery_keeps_ciphertext_and_waits(env):
+    from agent.conversation_system import durable_input
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage
+    payload=encrypt_message_for_storage({'role':'user','content':'private'},b'k'*32)
+    inbound.accept(*env,'encrypted',payload,'same-fingerprint',encrypted=True)
+    claim=inbound.claim(*env)
+    assert durable_input.deliver(claim,session=None,key=None,redis=None)==[]
+    receipt=inbound.get(*env,'encrypted')
+    assert receipt['state']=='waiting_key'
+    assert receipt['message_id'] is None
+    assert inbound.pending(*env)[0]['content_ciphertext']==payload['content_ciphertext']

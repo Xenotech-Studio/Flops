@@ -78,6 +78,10 @@ from agent.llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_
 from agent.conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
 from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
+from agent.conversation_system.request_intent import Intent
+from agent.conversation_system.data import inbound as _inbound
+from agent.conversation_system import durable_input as _durable_input
+from agent.conversation_system.store import send_queue_count
 from agent.conversation_system.flops_session import FlopsSession, AmbiguousTaskEvent
 from agent.conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
 from flops_agent.entities.session import TruncationNeedsConsent, MessageNotFound
@@ -285,11 +289,8 @@ from agent.conversation_system.store import (
     mark_executor_pending_death,
     clear_executor_pending_death,
     due_executor_pending_deaths,
-    pending_send_queue_key,
     push_send_queue_item,
     list_send_queue_items,
-    remove_send_queue_item,
-    push_user_injection,
     sweep_user_injections_into_send_queue,
     read_message_count_only,
     remove_conversation_from_flowtask_folder,
@@ -2779,6 +2780,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Flops-Input-Id"],
 )
 
 
@@ -4547,7 +4549,7 @@ async def _flops_subagent_finalize(
 
     # 还有更多轮要跑（待发队列非空 / 仍有活跃 run）→ 本轮不算完成，等下轮落幕再回收
     try:
-        if int(redis_client_user.llen(pending_send_queue_key(user_id, child_conversation_id)) or 0) > 0:
+        if send_queue_count(user_id, child_conversation_id) > 0:
             return
         if str(cmeta.get("active_chat_v2_run_id") or "").strip():
             return
@@ -4655,7 +4657,7 @@ def _conversation_still_busy(user_id: str, conversation_id: str, cmeta: Dict[str
     if not redis_client_user:
         return False
     try:
-        if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) > 0:
+        if send_queue_count(user_id, conversation_id) > 0:
             return True
         if str(cmeta.get("active_chat_v2_run_id") or "").strip():
             return True
@@ -5230,7 +5232,18 @@ async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnu
         runtime.clear_session_active_run(
             meta.conversation_id, owner_id=meta.user_id, run_id=meta.run_id
         )
+    await asyncio.to_thread(_durable_input.import_legacy_queues, redis_client_user)
     await runtime.recover(_chatv2_self_call_resume, on_gave_up=_on_gave_up)
+    async def recover_pending_inputs() -> None:
+        while True:
+            try:
+                for uid, cid in await asyncio.to_thread(_inbound.ready_conversations):
+                    await _spawn_send_queue_drain_run(uid, cid)
+            except Exception:
+                logger.exception("durable input scheduling scan failed")
+            await asyncio.sleep(10)
+    app.state.inbound_recovery_task = asyncio.create_task(recover_pending_inputs())
+
 
 
 # （pending_user_interaction 僵尸标记的全局 janitor 已退役：标记收进框架后，
@@ -10722,7 +10735,7 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
             _bg_trigger_log.info(
                 "SWEEP 穿插残留 %d 条 → 待发队列队首 conv=%s reason=%s", moved, cid, reason
             )
-        if int(redis_client_user.llen(pending_send_queue_key(uid, cid)) or 0) <= 0:
+        if send_queue_count(uid, cid) <= 0:
             return
     except Exception:
         logger.exception("撤标后队列复查失败 conv=%s", cid)
@@ -15462,6 +15475,12 @@ async def enqueue_send_message(
     自动作为触发按序发（一条处理完再发下一条）。content 用 K_conv 加密后落盘（明文不存）。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
+    if request.get("drain_only") is True:
+        _resolve_kconv_for_queue(request, user_id, conversation_id)
+        await _spawn_send_queue_drain_run(user_id, conversation_id,
+            str(request.get("k_conv_wire") or "") or None,
+            str(request.get("k_agent_wire") or "") or None)
+        return {"ok": True, "protocol": 2}
     ref_credentials = request.pop(_conversation_refs.CREDENTIALS_FIELD, None)
     from agent.conversation_system.message_normalize import _extract_flops_attachments_from_raw_message  # pyright: ignore[reportPrivateUsage]
     attachments = _extract_flops_attachments_from_raw_message(request.get("message"))
@@ -15479,6 +15498,10 @@ async def enqueue_send_message(
         "timestamp": datetime.now().isoformat(),
         "device_id": (request.get("device_id") or x_flops_device_id or "").strip() or None,
     }
+    if request.get("_direct_input") is True:
+        meta["supersede_suspension"] = True
+    if request.get("thinking_strength"):
+        meta["thinking_strength"] = request["thinking_strength"]
     if flops_refs:
         meta["flops_refs"] = flops_refs
     if attachments:
@@ -15491,9 +15514,17 @@ async def enqueue_send_message(
         stored = encrypt_message_for_storage(item_msg, kconv) if kconv is not None else item_msg
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
-    item_id = push_send_queue_item(redis_client_user, user_id, conversation_id, stored)
-    if not item_id:
-        raise HTTPException(status_code=500, detail="enqueue failed")
+    item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
+    try:
+        accepted = await asyncio.to_thread(
+            _durable_input.receive, user_id, conversation_id, item_id, item_msg, kconv,
+        )
+    except _inbound.Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     # 无活跃 run：入队即搁浅（没有任何消费者）——自起一个 send_queue_trigger run 立刻
     # 消费（「等一轮工作结束再发」的"没在工作就立刻发"半边；2026-07-23 事故补齐）。
     # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
@@ -15506,10 +15537,26 @@ async def enqueue_send_message(
             )
     except Exception:
         logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
-    return {"ok": True, "id": item_id, "item": {**stored, "id": item_id}}
+    return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**stored, "id": item_id}}
+
+
+_input_schedule_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
 
 
 async def _spawn_send_queue_drain_run(
+    user_id: str, conversation_id: str,
+    k_conv_wire: Optional[str] = None, k_agent_wire: Optional[str] = None,
+    *, reuse_ambient_keys: bool = False,
+) -> None:
+    # Coalesce same-process notifications while session loading awaits I/O.
+    # SQLite leases remain the cross-process ownership authority.
+    lock = _input_schedule_locks.setdefault((user_id, conversation_id), asyncio.Lock())
+    async with lock:
+        await _spawn_send_queue_drain_run_unlocked(user_id, conversation_id,
+            k_conv_wire, k_agent_wire, reuse_ambient_keys=reuse_ambient_keys)
+
+
+async def _spawn_send_queue_drain_run_unlocked(
     user_id: str,
     conversation_id: str,
     k_conv_wire: Optional[str] = None,
@@ -15531,8 +15578,10 @@ async def _spawn_send_queue_drain_run(
     if not redis_client_user or not user_id or not conversation_id:
         return
     try:
-        if int(redis_client_user.llen(pending_send_queue_key(user_id, conversation_id)) or 0) <= 0:
+        if send_queue_count(user_id, conversation_id) <= 0:
             _bg_trigger_log.info("SKIP(待发队列空) conv=%s", conversation_id)
+            return
+        if not _inbound.ready_to_claim(user_id, conversation_id):
             return
         if runtime.active_run(conversation_id, owner_id=user_id) is not None:
             _bg_trigger_log.info("SKIP(active run, 交给收束点消费) conv=%s", conversation_id)
@@ -15540,11 +15589,15 @@ async def _spawn_send_queue_drain_run(
         # 挂起中的会话不自动续：用户还没拍板那个确认/提问，待发条目留在队列里等
         # 续起后按序发（「挂起本就不该自动续」）。撤标后复查会把穿插残留扫进待发
         # 队列，所以这道门禁必须在这里、而不是只在收束点。
+        head = _inbound.pending(user_id, conversation_id)[0]
+        if head.get("state") == "waiting_key" and reuse_ambient_keys:
+            return  # A failed key must not cause an empty-run self-restart loop.
         if _get_pending_user_interaction(user_id, conversation_id):
-            _bg_trigger_log.info(
-                "SKIP(会话挂起中, 待发条目留队列等续起) conv=%s", conversation_id
-            )
-            return
+            if head.get("metadata", {}).get("supersede_suspension"):
+                runtime.clear_session_suspended(conversation_id, owner_id=user_id,
+                    reason="superseded_by_new_message")
+            else:
+                return  # Explicitly queued input waits for the user's interaction decision.
         # 「打算复用」不等于「真有得复用」：本函数也会从 sanitize 清陈旧指针那条路
         # 被叫到，那里没有 run 上下文、contextvar 是空的。当场验一下，空就退回原来
         # 的「缺 wire 就不起」判断，别 spawn 一个注定 400 的 run。
@@ -15555,12 +15608,17 @@ async def _spawn_send_queue_drain_run(
             except Exception:
                 _can_reuse = False
         conv_raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+        if conv_raw is None:
+            _durable_input.restore_conversation_cache(redis_client_user, user_id, conversation_id)
+            conv_raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+
         _conv_meta: Dict[str, Any] = json.loads(conv_raw) if conv_raw else {}
         if (
             bool(_conv_meta.get("encrypted"))
             and not (k_conv_wire and k_conv_wire.strip())
             and not _can_reuse
         ):
+            _inbound.waiting_for_key(user_id, conversation_id, "等待客户端提供会话密钥")
             _bg_trigger_log.warning("SKIP(加密对话缺 k_conv_wire) conv=%s", conversation_id)
             return
         # ── K_agent 门禁（此前缺失 → 40 次「SPAWN 后必 400」的直接成因）─────────────────
@@ -15592,6 +15650,7 @@ async def _spawn_send_queue_drain_run(
                         _bg_trigger_log.info(
                             "keystash 兜底命中（加密 agent conv 级 K_agent）conv=%s", conversation_id)
             if not _have_agent:
+                _inbound.waiting_for_key(user_id, conversation_id, "等待客户端提供 agent 密钥")
                 _bg_trigger_log.warning(
                     "SKIP-SPAWN(加密 agent 缺 K_agent：wire/ambient/keystash 全缺，待发条目留队列等带钥 run) conv=%s agent=%s",
                     conversation_id, _norm_agent_id(_tgt_aid),
@@ -15601,6 +15660,12 @@ async def _spawn_send_queue_drain_run(
         log.exception("send_queue drain precheck failed conv=%s", conversation_id)
         return
     body: Dict[str, Any] = {"send_queue_trigger": True}
+    head_meta: Dict[str, Any] = head.get("metadata") or {}
+    if head_meta.get("device_id"):
+        body["device_id"] = head_meta["device_id"]
+    if head_meta.get("thinking_strength"):
+        body["thinking_strength"] = head_meta["thinking_strength"]
+
     if _can_reuse:
         # 入口 unwrap_request_keys 据此复用 contextvar 里已在的 K_conv/K_agent
         # （外部请求带上这个标记也无害：它们的 context 是干净的，取到 None 后照旧要 wire）
@@ -15639,7 +15704,7 @@ async def get_send_queue(conversation_id: str, user_id: str = Depends(get_curren
     """列出待发队列（content_ciphertext，由客户端用自己的 K_conv 解密显示）。"""
     if not redis_client_user:
         return {"ok": True, "items": []}
-    return {"ok": True, "items": list_send_queue_items(redis_client_user, user_id, conversation_id)}
+    return {"ok": True, "protocol": 2, "items": list_send_queue_items(redis_client_user, user_id, conversation_id)}
 
 
 @app.delete("/api/conversations/{conversation_id}/send_queue/{item_id}")
@@ -15648,8 +15713,35 @@ async def delete_send_queue_item_endpoint(
 ):
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
-    removed = remove_send_queue_item(redis_client_user, user_id, conversation_id, item_id)
-    return {"ok": bool(removed), "removed": bool(removed)}
+    return {"ok": False, "removed": False, "protocol": 2,
+            "message": "消息由服务端可靠投递；旧版客户端不能认领删除，请升级客户端。"}
+
+
+@app.post("/api/conversations/{conversation_id}/send_queue/{item_id}/cancel")
+async def cancel_durable_input(conversation_id: str, item_id: str,
+                               user_id: str = Depends(get_current_user_id)):
+    cancelled = await asyncio.to_thread(_inbound.cancel, user_id, conversation_id, item_id)
+    return {"ok": cancelled, "cancelled": cancelled, "protocol": 2,
+            "receipt": await asyncio.to_thread(_inbound.get, user_id, conversation_id, item_id)}
+
+
+@app.post("/api/conversations/{conversation_id}/send_queue/drain")
+async def drain_durable_input(conversation_id: str, request: Dict[str, Any],
+                              user_id: str = Depends(get_current_user_id)):
+    # This endpoint never claims/deletes a message. Keys are transient execution capabilities.
+    await _spawn_send_queue_drain_run(user_id, conversation_id,
+        str(request.get("k_conv_wire") or "") or None,
+        str(request.get("k_agent_wire") or "") or None)
+    return {"ok": True, "protocol": 2}
+
+
+@app.get("/api/conversations/{conversation_id}/inbound/{client_msg_id}")
+async def get_input_receipt(conversation_id: str, client_msg_id: str,
+                            user_id: str = Depends(get_current_user_id)):
+    result = await asyncio.to_thread(_inbound.get, user_id, conversation_id, client_msg_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Message receipt not found")
+    return {"ok": True, "receipt": result, "protocol": 2}
 
 
 @app.post("/api/conversations/{conversation_id}/send_queue/{item_id}/inject")
@@ -15669,34 +15761,10 @@ async def inject_send_queue_item_endpoint(
         conv = {}
     if not str(conv.get("active_chat_v2_run_id") or "").strip():
         raise HTTPException(status_code=409, detail="no active run to inject into")
-    item = remove_send_queue_item(redis_client_user, user_id, conversation_id, item_id)
-    if not item:
-        raise HTTPException(status_code=404, detail="queue item not found")
-    push_user_injection(redis_client_user, user_id, conversation_id, item)
-    # 生产者侧的定序另一半：先 push、**再**回看活跃标记。上面那次读标记只是前置条件
-    # （没跑就没得穿插），挡不住「读到还在 → run 恰好落幕 → 本条落进穿插队列时消费者
-    # 的撤标复查已经过去」这个交错。回看一眼：标记已空说明本条没人接了，就地扫回待发
-    # 队列并起 drain run，别让它躺到下一轮才冒出来。
-    try:
-        _still = str(
-            cast(Dict[str, Any], json.loads(redis_client_user.get(key) or "{}") or {}).get("active_chat_v2_run_id") or ""
-        ).strip()
-    except Exception:
-        _still = ""
-    if not _still:
-        moved = sweep_user_injections_into_send_queue(redis_client_user, user_id, conversation_id)
-        _bg_trigger_log.info(
-            "INJECT 落空(run 已落幕) → 扫回待发队列 %d 条 conv=%s item=%s",
-            moved, conversation_id, item_id,
-        )
-        try:
-            asyncio.create_task(_spawn_send_queue_drain_run(user_id, conversation_id))
-        except RuntimeError:
-            pass
-        # 与「一开始就没有活跃 run」同码同文案：条目已安全回到待发队列，现有客户端的
-        # catch 分支（撤乐观钉 → 落回待发行）拿到 409 就是对的处理，无需改前端。
-        raise HTTPException(status_code=409, detail="no active run to inject into")
-    return {"ok": True, "injected": item_id}
+    if not await asyncio.to_thread(_inbound.request_injection, user_id, conversation_id, item_id):
+        raise HTTPException(status_code=409, detail="消息已被消费或已取消，请刷新状态")
+    return {"ok": True, "injected": item_id, "protocol": 2}
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -15925,7 +15993,9 @@ async def chat_stream(
         logger.info(f"[{request_id}] {get_time_offset(request_start_time)} 用户ID: {user_id}, 对话ID: {conversation_id}")
 
         key = f"conversation:{user_id}:{conversation_id}"
-        if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+        if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
+            await asyncio.to_thread(_durable_input.restore_conversation_cache, redis_client_user, user_id, conversation_id)
+        if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -15961,6 +16031,30 @@ async def chat_stream(
                 _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
                 force_kconv=_kconv_bytes,
             )
+
+        _req.validate()
+        if _req.intent is Intent.NEW_MESSAGE:
+            _accept_meta = json.loads(redis_client_user.get(key) or "{}")  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
+            apply_flowdoc_auth_meta(redis_client_user, key, _accept_meta, authorization,
+                log=logger, log_prefix=f"[{request_id}] ")
+            apply_client_context_meta(redis_client_user, key, _accept_meta, _req.body.get("client_context"),
+                log=logger, log_prefix=f"[{request_id}] ")
+            accepted = await enqueue_send_message(conversation_id, {**_req.body, "_direct_input": True, _conversation_refs.CREDENTIALS_FIELD: ref_credentials}, user_id, x_flops_device_id)
+            async def acceptance_stream():
+                yield "data: " + json.dumps({"type": "input_accepted", **accepted}, ensure_ascii=False) + "\n\n"
+                await _spawn_send_queue_drain_run(user_id, conversation_id,
+                    str(_req.body.get("k_conv_wire") or "") or None,
+                    str(_req.body.get("k_agent_wire") or "") or None)
+                active_id = runtime.active_run(conversation_id, owner_id=user_id)
+                active = await _chat_v2_get_run(user_id, conversation_id, active_id) if active_id else None
+                if active is not None:
+                    async for frame in _chat_v2_subscribe_stream(active):
+                        yield frame
+                else:
+                    yield 'data: {"done":true,"accepted_only":true}\n\n'
+            response = _sse_response(acceptance_stream(), force_kconv=_kconv_bytes)
+            response.headers["X-Flops-Input-Id"] = str(accepted["id"])
+            return response
 
         # 组合合法性（400 序列与文案在 ChatRequest.validate，逐条与历史内联同序同文）
         _req.validate()

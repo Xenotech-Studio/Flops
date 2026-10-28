@@ -28,7 +28,6 @@ from .store import (
     create_empty_conversation,
     encrypted_meta_sentinel,
     patch_conversation_root_meta,
-    read_message_count_only,
     replace_conversation_message,
     truncate_conversation_messages,
 )
@@ -106,18 +105,8 @@ class FlopsDatabase:
         return messages[start:end]
 
     def count_messages(self, session_id: str, *, owner_id: str = "") -> int:
-        if owner_id:
-            key = self._key(session_id, owner_id)
-            if self._redis.exists(key):
-                return read_message_count_only(self._redis, key)
-        # 根 key 不在（或未给 owner）：回落 SQLite source-of-truth 的 meta。
-        meta = hybrid_store.load_conversation_meta(
-            self._redis, owner_id, session_id, include_summaries=False
-        )
-        if not meta:
-            return 0
-        mc = meta.get("message_count")
-        return mc if isinstance(mc, int) and mc >= 0 else 0
+        from agent.conversation_system.data.message import count_canonical_messages
+        return count_canonical_messages(session_id, owner_id=owner_id)
 
     # ── 写 ───────────────────────────────────────────────────────────────────
 

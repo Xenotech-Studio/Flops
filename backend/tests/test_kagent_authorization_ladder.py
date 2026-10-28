@@ -9,6 +9,7 @@
 """
 import asyncio, json, os, sys, uuid
 from typing import Any, Dict, List, Optional
+from types import SimpleNamespace
 
 _BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ROOT = os.path.dirname(_BACKEND)
@@ -277,6 +278,8 @@ def _run_drain(conv: str, k_conv_wire=None, k_agent_wire=None):
         def active_run(*a: Any, **k: Any): return None
 
     with _Patched(chat_stream=_fake_chat_stream, runtime=_NoRun,
+                  send_queue_count=lambda *a: 1,
+                  _inbound=SimpleNamespace(ready_to_claim=lambda *a: True, pending=lambda *a: [{"metadata":{}}], waiting_for_key=lambda *a: None),
                   _get_pending_user_interaction=lambda *a, **k: None):
         asyncio.run(server._spawn_send_queue_drain_run(UID, conv, k_conv_wire, k_agent_wire))
     return called

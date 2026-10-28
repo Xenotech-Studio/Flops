@@ -1,4 +1,4 @@
-"""Explicit, additive migration. Run --backup PATH before --apply on a live WAL DB.
+"""Explicit, additive migration. Supply --backup PATH on the first migration of a live WAL DB.
 
 Rollback: deploy a reader that preserves conversation_inbound first; do NOT restore
 an old database over live writes. --rollback drops only EMPTY new tables and refuses

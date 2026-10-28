@@ -20,6 +20,10 @@ step++ / suspend / should_continue / LoopFinished）归框架，驱动本类 ``r
 ``backend/tests/server_golden_harness.py --check`` 锁字节级 SSE 契约。
 """
 from __future__ import annotations
+from agent.conversation_system.data import inbound as durable_inbound
+from agent.conversation_system import durable_input
+from agent.conversation_system.store import send_queue_count
+
 
 from typing_extensions import override
 import asyncio
@@ -69,9 +73,7 @@ from subsystems.push_system.apns import push_event as apns_push_event, spawn_pus
 from .chatv2_state_impl import ChatV2RunStore
 from .store import (
     LAYOUT_META_FIELDS,
-    pending_send_queue_key,
     pending_task_events_key,
-    pop_send_queue_head,
     update_root_meta_active_summary_id,
 )
 from .task_events import (
@@ -789,6 +791,25 @@ class FlopsRunner(Runner):
         上下文撤销、TTS 收尾（放在框架 run.finish 之前，确保即便 finish 抛也已通知合成器）、
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
+        _claims = getattr(self, "_inbound_claims", [])
+        _heartbeat = getattr(self, "_inbound_heartbeat", None)
+        if _heartbeat is not None:
+            _heartbeat.cancel()
+        for _claim in _claims:
+            try:
+                # Shutdown cancellation is recoverable; an explicit user stop is terminal.
+                if status == RunStatus.STOPPED and not self.run.stop_requested:
+                    _terminal = "pending"
+                elif status in (RunStatus.DONE, RunStatus.SUSPENDED):
+                    # Suspended context already contains the input. The existing persisted
+                    # interaction marker owns resumption; never replay the user message.
+                    _terminal = "completed"
+                else:
+                    _terminal = "failed"
+                durable_inbound.release(_claim, state=_terminal,
+                    error=None if _terminal == "completed" else str(status))
+            except durable_inbound.Conflict:
+                pass  # An expired consumer cannot commit a receipt for the new owner.
         await self._stop_prefill_progress()
         self._reset_step_contexts()
         if getattr(self, "_session_log", None) is not None:
@@ -853,7 +874,7 @@ class FlopsRunner(Runner):
             try:
                 _r = redis_clients.redis_client_user
                 event.pending_input_count = (
-                    int(_r.llen(pending_send_queue_key(self.user_id, self.conversation_id)) or 0)
+                    send_queue_count(self.user_id, self.conversation_id)
                     if _r else 0
                 )
             except Exception:
@@ -949,9 +970,15 @@ class FlopsRunner(Runner):
         if self.send_queue_trigger:
             _sq_msgs = self._pop_send_queue_head_as_trigger()
             for _sq in _sq_msgs:
-                self.chat_messages.append(_sq)
+                self.session.append(_sq)
                 self._send_queue_trigger_consumed = True
             if _sq_msgs:
+                renamed = self.session.take_renamed()
+                if renamed is not None:
+                    self.stream_initial_title = renamed
+                    await asyncio.to_thread(functools.partial(
+                        self.runtime.database.patch_meta, self.conversation_id, {"title": renamed},  # pyright: ignore[reportOptionalMemberAccess] -- production database is configured
+                        owner_id=self.user_id, keys=self.keys))
                 try:
                     await self._sync_messages_and_touch()
                 except Exception as _sq_e:
@@ -1012,42 +1039,41 @@ class FlopsRunner(Runner):
         if hr:
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
+    def _claim_durable_input(self, client_msg_id: str | None = None) -> List[Dict[str, Any]]:
+        item = durable_inbound.claim(self.user_id, self.conversation_id,
+            owner=self.chat_run_id, client_msg_id=client_msg_id)
+        if item is None:
+            return []
+        durable_inbound.bind_run(item, self.chat_run_id)
+        messages = durable_input.deliver(item, session=self.session,
+            key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user)
+        if not messages and not item.get("message_id"):
+            return []  # Missing key released the claim; it remains waiting_key.
+        claims = getattr(self, "_inbound_claims", [])
+        if not claims:
+            self._inbound_heartbeat = asyncio.create_task(durable_input.heartbeat(item, asyncio.current_task()))
+        claims.append(item)
+        self._inbound_claims = claims
+        if item.get("message_id"):
+            self._send_queue_trigger_consumed = True
+        return messages
+
     def _pop_send_queue_head_as_trigger(self) -> List[Dict[str, Any]]:
-        """弹待发队首 → arrival=trigger 用户消息（一次一条；K_conv 解密）。
-        pending_input（收束点续跑）与 send_queue_trigger 入场消费共用。"""
-        if not redis_clients.redis_client_user:
-            return []
-        try:
-            if int(redis_clients.redis_client_user.llen(pending_send_queue_key(self.user_id, self.conversation_id)) or 0) <= 0:
-                return []
-        except Exception:
-            return []
-        item = pop_send_queue_head(redis_clients.redis_client_user, self.user_id, self.conversation_id)
-        if not item:
-            return []
-        _msg: Dict[str, Any] = item
-        try:
-            from agent.crypto_system.crypto_context import get_active_kconv as _gk
-            _kconv = _gk()
-        except Exception:
-            _kconv = None
-        if _kconv is not None and "content_ciphertext" in item:
-            try:
-                from agent.conversation_system.message_crypto import decrypt_message_for_use as _dec
-                _msg = _dec(item, _kconv)
-            except Exception:
-                _msg = item
-        _umsg: Dict[str, Any] = {"role": "user", "content": _msg.get("content"), "arrival": "trigger"}
-        if isinstance(_msg.get("metadata"), dict):
-            _umsg["metadata"] = _msg["metadata"]
-        from agent.conversation_system.session_ops import prepare_queued_user_message
-        return prepare_queued_user_message(_umsg, redis_client=redis_clients.redis_client_user,
-                                           user_id=self.user_id, conversation_id=self.conversation_id)
+        return self._claim_durable_input()
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """框架把到达的插话 append 进 session；这里只记下本步的一批，供 on_step_end 发帧。"""
-        out = super().append_arrivals(arrived)
+        out: List[Dict[str, Any]] = []
+        for message in arrived:
+            durable_id = message.get("_durable_input_id")
+            if durable_id:
+                # Flush the preceding tool step before admitting input at its exact tail.
+                # The admission itself and its receipt share a single SQLite transaction.
+                _kernel_sync_session(self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] -- production runtime always has a database
+                delivered = self._claim_durable_input(str(durable_id))
+                out.extend(super().append_arrivals(delivered))
+            else:
+                out.extend(super().append_arrivals([message]))
         self._step_arrivals.extend(out)
         return out
 
@@ -2797,6 +2823,16 @@ class FlopsRunner(Runner):
         ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
+        previous_run = str((self.request_body or {}).get("internal_resume_run_id") or "")
+        if previous_run:
+            recovering_ids = durable_inbound.inputs_for_run(self.user_id, self.conversation_id, previous_run)
+            if recovering_ids:
+                while not durable_inbound.ready_to_claim(self.user_id, self.conversation_id):
+                    await asyncio.sleep(1)
+                for input_id in recovering_ids:
+                    recovered = self._claim_durable_input(input_id)
+                    for message in recovered:
+                        self.session.append(message)
         # prefill 脉冲起点：run 刚绑完请求事实、_assemble_run_context 那段准备
         # （压缩检查、上下文投影、wire 构造与 token 估算，长对话下实测能到 ~2 秒）
         # 还没开始，是本轮能拿到的最早时机——比 before_llm_call（进 LLM 调用前）

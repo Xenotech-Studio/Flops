@@ -41,6 +41,8 @@ class FlopsInbox:
             out.extend(poll_user_injections(user_id, conversation_id))
         except Exception:
             pass
+        from agent.conversation_system.data import inbound
+        out.extend({'_durable_input_id': mid} for mid in inbound.injections(user_id, conversation_id))
         return out
 
 

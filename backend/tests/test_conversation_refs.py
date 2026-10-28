@@ -285,6 +285,22 @@ def test_real_chat_and_edit_persist_grants_before_history_and_strip_wire(env, se
         body.update(regenerate=True, after_user_index=0)
     async def send():
         return await server.chat_stream(env.current, body, None, env.uid, "test-device")
+    if not edit:
+        from agent.conversation_system.data import inbound
+        from agent.conversation_system import durable_input
+        monkeypatch.setattr(server, "_sse_response", lambda stream, **kw: SimpleNamespace(headers={}))
+        monkeypatch.setattr(server.runtime, "active_run", lambda *a, **kw: "busy", raising=False)
+        response = asyncio.run(send())
+        mid = response.headers["X-Flops-Input-Id"]
+        assert inbound.get(env.uid,env.current,mid)["state"] == "pending"
+        assert hybrid_store.get_conv_messages(env.current) == []
+        grant_meta = grants.authoritative_meta(env.r,env.uid,env.current)
+        assert grants.grant_key(grant_meta,CURRENT_KEY,env.target) == TARGET_KEY
+        claim = inbound.claim(env.uid,env.current)
+        landed = durable_input.deliver(claim,session=session,key=CURRENT_KEY,redis=env.r)
+        assert landed[0]["metadata"]["flops_refs"][0]["title"] == "加密对话"
+        assert "target_k_conv_wire" not in json.dumps(inbound.pending(env.uid,env.current))
+        return
     assert asyncio.run(send()) == "started"
     req = started[0][1]["context"]
     assert "flops_ref_credentials" not in body and "flops_ref_credentials" not in req.body

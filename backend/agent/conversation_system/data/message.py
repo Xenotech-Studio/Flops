@@ -224,6 +224,11 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "metadata": metadata if isinstance(metadata, dict) else {},
         "created_at": float(row["created_at"]),
     }
+    if isinstance(metadata, dict) and cast(dict[str, Any], metadata).get("_inbound_content_json") and isinstance(out.get("content"), str):
+        try:
+            out["content"] = json.loads(out["content"])
+        except (ValueError, TypeError):
+            pass  # A legacy editor may have replaced the body without its format marker.
     # 加密字段：列缺失时跳过，存在时只在非空时出现在输出（跟 legacy Redis blob 一致）
     for ct_col in ("tool_calls_ciphertext", "reasoning_content_ciphertext", "reasoning_seconds_ciphertext"):
         val = _row_get(row, ct_col)
@@ -598,3 +603,18 @@ def count_all_messages() -> int:
 
 
 init_schema()
+
+
+def count_canonical_messages(conversation_id: str, *, owner_id: str = "") -> int:
+    row = get_conn().execute(
+        "SELECT count(*) FROM messages WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?)",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    return int(row[0])
+
+
+def canonical_message_ids(conversation_id: str, *, owner_id: str) -> list[str]:
+    return [str(row[0]) for row in get_conn().execute(
+        'SELECT msg_id FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
+        (conversation_id, owner_id),
+    )]

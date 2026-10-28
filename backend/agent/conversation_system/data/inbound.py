@@ -61,6 +61,7 @@ def init_schema() -> None:
 
 @contextmanager
 def write() -> Generator[sqlite3.Connection]:
+    init_schema()
     conn = get_conn()
     conn.execute('PRAGMA synchronous=FULL')
     conn.execute('BEGIN IMMEDIATE')
@@ -86,9 +87,11 @@ def accept(user_id: str, conversation_id: str, client_msg_id: str,
     if encrypted and (payload.get('content') is not None or not payload.get('content_ciphertext')):
         raise ValueError('encrypted input requires ciphertext, never plaintext')
     with write() as conn:
-        owner = conn.execute('SELECT user_id FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+        owner = conn.execute('SELECT user_id,encrypted FROM conversations WHERE id=?', (conversation_id,)).fetchone()
         if owner is None or owner['user_id'] != user_id:
             raise LookupError('Conversation not found')
+        if bool(owner['encrypted']) and not encrypted:
+            raise ValueError('encrypted conversation requires encrypted input')
         old = conn.execute('SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
                            (user_id,conversation_id,client_msg_id)).fetchone()
         if old is not None:
@@ -110,31 +113,35 @@ def get(user_id: str, conversation_id: str, client_msg_id: str) -> dict[str, Any
 
 
 def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
+    init_schema()
     rows = get_conn().execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?
         AND state IN ('pending','waiting_key','processing','delivered') ORDER BY ordinal""",(user_id,conversation_id)).fetchall()
     return [{**json.loads(r['payload']), **receipt(r), 'id':r['client_msg_id']} for r in rows]
 
 
 def ready_conversations() -> list[tuple[str,str]]:
+    init_schema()
     return [(r[0],r[1]) for r in get_conn().execute("""SELECT DISTINCT user_id,conversation_id FROM conversation_inbound
         WHERE state IN ('pending','waiting_key','processing','delivered')""")]
 
 
 def claim(user_id: str, conversation_id: str, *, owner: str | None = None,
-          seconds: float = 120, now: float | None = None) -> dict[str, Any] | None:
+          seconds: float = 120, now: float | None = None,
+          client_msg_id: str | None = None) -> dict[str, Any] | None:
     at = time.time() if now is None else now
     token = owner or uuid.uuid4().hex
     with write() as conn:
         lock = conn.execute('SELECT * FROM conversation_delivery_lease WHERE user_id=? AND conversation_id=?',
                             (user_id,conversation_id)).fetchone()
-        if lock is not None and lock['lease_until'] > at:
+        reuse = lock is not None and lock['lease_until'] > at and lock['owner'] == token
+        if lock is not None and lock['lease_until'] > at and not reuse:
             return None
         row = conn.execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?
-            AND state IN ('pending','waiting_key','processing','delivered') ORDER BY ordinal LIMIT 1""",
-            (user_id,conversation_id)).fetchone()
+            AND state IN ('pending','waiting_key','processing','delivered') AND (? IS NULL OR client_msg_id=?) ORDER BY ordinal LIMIT 1""",
+            (user_id,conversation_id,client_msg_id,client_msg_id)).fetchone()
         if row is None:
             return None
-        version = (lock['version'] if lock is not None else 0) + 1
+        version = int(lock['version']) if reuse and lock is not None else (int(lock['version']) if lock is not None else 0) + 1
         conn.execute('''INSERT INTO conversation_delivery_lease VALUES (?,?,?,?,?)
             ON CONFLICT(user_id,conversation_id) DO UPDATE SET owner=excluded.owner,
             version=excluded.version,lease_until=excluded.lease_until''',
@@ -163,7 +170,8 @@ def renew(item: dict[str, Any], *, seconds: float = 120) -> None:
         until=time.time()+seconds
         conn.execute('UPDATE conversation_delivery_lease SET lease_until=? WHERE user_id=? AND conversation_id=?',
                      (until,item['user_id'],item['conversation_id']))
-        conn.execute('UPDATE conversation_inbound SET lease_until=? WHERE ordinal=?',(until,item['ordinal']))
+        conn.execute('UPDATE conversation_inbound SET lease_until=? WHERE user_id=? AND conversation_id=? AND lease_owner=? AND version=?',
+                     (until,item['user_id'],item['conversation_id'],item['lease_owner'],item['version']))
 
 
 def deliver(item: dict[str, Any], append: Callable[[sqlite3.Connection,str],None]) -> str:
@@ -196,8 +204,9 @@ def release(item: dict[str, Any], *, state: str = 'pending', error: str | None =
             lease_until=NULL,lease_owner=NULL,error=?,completed_at=? WHERE ordinal=?''',
             (state,state,error,time.time() if state in ('completed','failed') else None,item['ordinal']))
         # Preserve monotonic fencing version even after release.
-        conn.execute('UPDATE conversation_delivery_lease SET lease_until=0 WHERE user_id=? AND conversation_id=?',
-                     (item['user_id'],item['conversation_id']))
+        conn.execute('''UPDATE conversation_delivery_lease SET lease_until=0 WHERE user_id=? AND conversation_id=?
+            AND NOT EXISTS (SELECT 1 FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND lease_owner=? AND version=? AND state IN ('processing','delivered'))''',
+                     (item['user_id'],item['conversation_id'],item['user_id'],item['conversation_id'],item['lease_owner'],item['version']))
 
 
 def cancel(user_id: str, conversation_id: str, client_msg_id: str) -> bool:
@@ -206,3 +215,41 @@ def cancel(user_id: str, conversation_id: str, client_msg_id: str) -> bool:
             WHERE user_id=? AND conversation_id=? AND client_msg_id=? AND state IN ('pending','waiting_key')""",
             (time.time(),user_id,conversation_id,client_msg_id))
         return result.rowcount == 1
+
+
+def request_injection(user_id: str, conversation_id: str, client_msg_id: str) -> bool:
+    """Change delivery preference without transferring/removing the durable payload."""
+    with write() as conn:
+        row = conn.execute("SELECT payload FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND client_msg_id=? AND state IN ('pending','waiting_key')",
+                           (user_id,conversation_id,client_msg_id)).fetchone()
+        if row is None:
+            return False
+        payload = json.loads(row['payload'])
+        payload['arrival'] = 'injection'
+        conn.execute('UPDATE conversation_inbound SET payload=? WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
+                     (json.dumps(payload,ensure_ascii=False),user_id,conversation_id,client_msg_id))
+        return True
+
+
+def injections(user_id: str, conversation_id: str) -> list[str]:
+    return [r['id'] for r in pending(user_id,conversation_id)
+            if r.get('arrival') == 'injection' and r['state'] in ('pending','waiting_key')]
+
+
+def ready_to_claim(user_id: str, conversation_id: str) -> bool:
+    init_schema()
+    lock = get_conn().execute('SELECT lease_until FROM conversation_delivery_lease WHERE user_id=? AND conversation_id=?',
+                              (user_id,conversation_id)).fetchone()
+    return lock is None or lock['lease_until'] <= time.time()
+
+
+def waiting_for_key(user_id: str, conversation_id: str, reason: str) -> None:
+    with write() as conn:
+        conn.execute("UPDATE conversation_inbound SET state='waiting_key',error=? WHERE user_id=? AND conversation_id=? AND state IN ('pending','waiting_key')",
+                     (reason,user_id,conversation_id))
+
+
+def inputs_for_run(user_id: str, conversation_id: str, run_id: str) -> list[str]:
+    init_schema()
+    return [str(row[0]) for row in get_conn().execute("SELECT client_msg_id FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND run_id=? AND state IN ('pending','waiting_key','processing','delivered') ORDER BY ordinal",
+                                                    (user_id,conversation_id,run_id))]
