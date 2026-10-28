@@ -15,15 +15,21 @@ from agent.llm_system.thinking_config import (
     thinking_kwargs_smart,
 )
 
-# 2026-10-28 账号分组真实 chat 清单；0 仅作价格占位，窗口待平台确认。
+# default 分组用户双 key 交叉实测可达 ID、广场人民币价格及明确窗口。
+# None 表示待确认。
 MODELS = [
-    ("deepseek/deepseek-v4-flash-0731-free", None, "unverified_no_knob"),
-    ("qwen/qwen3.8-27b", None, "unverified_no_knob"),
-    ("qwen/qwen3-32b", None, "unverified_no_knob"),
-    ("qwen/qwen3-vl-30b-a3b-instruct", None, "unverified_no_knob"),
-    ("qwen/qwen3-vl-32b-instruct", None, "unverified_no_knob"),
-    ("qwen/qwen3-omni-30b-a3b-instruct", None, "unverified_no_knob"),
-    ("minimax/minimax-m2.5-awq", None, "unverified_no_knob"),
+    ("z-ai/glm-5.2", (8, 28.0), 1000000, "unverified_no_knob"),
+    ("z-ai/glm-5", (6, 22.0), None, "unverified_no_knob"),
+    ("z-ai/glm-5.3", (8, 28.0), None, "unverified_no_knob"),
+    ("z-ai/glm-5.3-flash", (0.8, 2.8), None, "unverified_no_knob"),
+    ("deepseek/deepseek-v4-flash", (2, 8), 1000000, "unverified_no_knob"),
+    ("deepseek/deepseek-v4-flash-0731", (3.0, 9.0), 1000000, "unverified_no_knob"),
+    ("deepseek/deepseek-v4-pro-0813", (9.0, 27.0), 1000000, "unverified_no_knob"),
+    ("deepseek/deepseek-v4.1-flash", (2, 8), 1000000, "unverified_no_knob"),
+    ("deepseek/deepseek-v4.1-flash-1017", (2, 8), None, "unverified_no_knob"),
+    ("moonshotai/kimi-k3", (20, 100), 1000000, "unverified_no_knob"),
+    ("moonshotai/kimi-k2.6", (6.5, 27.0), None, "unverified_no_knob"),
+    ("qwen/qwen3.7-max", (12, 36), None, "unverified_no_knob"),
 ]
 
 
@@ -35,8 +41,8 @@ def isolated_user_redis(monkeypatch, pytestconfig):
     client.close()
 
 
-@pytest.mark.parametrize("upstream,window,thinking", MODELS)
-def test_suanli_catalog_and_owned_routing(upstream, window, thinking):
+@pytest.mark.parametrize("upstream,price,window,thinking", MODELS)
+def test_suanli_catalog_and_owned_routing(upstream, price, window, thinking):
     uid = "test-suanli-routing"
     market = f"suanli/{upstream}"
     owned = f"{uid}:{market}"
@@ -55,7 +61,8 @@ def test_suanli_catalog_and_owned_routing(upstream, window, thinking):
         assert aux.get_provider_from_model(owned) == "suanli"
         assert catalog._get_allowlist_provider_key(owned) == "suanli"
         assert not llm_model_needs_proxy(owned)
-        assert catalog.MODEL_PRICE_REFERENCE[market] == 0
+        expected_price = 0 if price is None else {"input": round(price[0] / 7.2, 4), "output": round(price[1] / 7.2, 4)}
+        assert catalog.MODEL_PRICE_REFERENCE[market] == expected_price
         assert catalog.manual_context_window(owned) == window
         assert _detect_thinking_profile(owned) == thinking
         assert market not in catalog.DEFAULT_MODEL_ALLOWLIST_IDS
@@ -72,7 +79,7 @@ def test_suanli_byok_api_save_test_replace_delete(monkeypatch):
         "provider_key_status": user_provider_keys.get_provider_key_status(user_id),
     })
     assert "suanli" in api._BYOK_PROVIDERS
-    assert aux._PROVIDER_TEST_MODEL["suanli"] == "suanli/deepseek/deepseek-v4-flash-0731-free"
+    assert aux._PROVIDER_TEST_MODEL["suanli"] == "suanli/z-ai/glm-5.3-flash"
     payload = asyncio.run(api.set_provider_key({"provider": "suanli", "api_key": "test-key-1234"}, uid))
     assert payload["provider_key_status"]["suanli"]["configured"] is True
     assert "test-key-1234" not in str(payload)
@@ -86,7 +93,7 @@ def test_suanli_byok_api_save_test_replace_delete(monkeypatch):
     result = asyncio.run(api.test_provider_key({"provider": "suanli", "api_key": "test-unsaved-key"}, uid))
     assert result["ok"] is True
     assert calls[-1]["api_key"] == "test-unsaved-key"
-    assert calls[-1]["model"] == "openai/deepseek/deepseek-v4-flash-0731-free"
+    assert calls[-1]["model"] == "openai/z-ai/glm-5.3-flash"
     assert calls[-1]["api_base"] == "https://api.suanli.cn/v1"
     assert user_provider_keys.get_user_provider_key(uid, "suanli") == "test-key-1234"
     asyncio.run(api.set_provider_key({"provider": "suanli", "api_key": "test-key-5678"}, uid))
@@ -97,19 +104,19 @@ def test_suanli_byok_api_save_test_replace_delete(monkeypatch):
 
 def test_suanli_server_key_and_owner_isolation(monkeypatch):
     monkeypatch.setattr(aux, "_SUANLI_API_KEY", "test-server-key")
-    market = "suanli/deepseek/deepseek-v4-flash-0731-free"
+    market = "suanli/z-ai/glm-5.3-flash"
     assert aux.get_litellm_model_and_kwargs(market)[1]["api_key"] == "test-server-key"
     assert aux.get_litellm_model_and_kwargs("test-suanli-no-key:" + market)[1]["api_key"] == ""
     assert aux.temperature_kwargs("openai/moonshotai/kimi-k3", 0) == {}
     assert aux.temperature_kwargs("suanli/kimi/kimi-k3", 0) == {}
-    assert aux.temperature_kwargs("openai/deepseek/deepseek-v4-flash-0731-free", 0) == {"temperature": 0}
+    assert aux.temperature_kwargs("openai/z-ai/glm-5.3-flash", 0) == {"temperature": 0.01}
     for purpose in ("title", "web_read", "recall", "sensitive"):
         assert not aux.get_auxiliary_model_id(market, purpose).startswith("suanli/")
 
 
 def test_admin_suanli_bare_id_byok_fallback(monkeypatch):
     uid = "test-suanli-admin"
-    market = "suanli/deepseek/deepseek-v4-flash-0731-free"
+    market = "suanli/z-ai/glm-5.3-flash"
     user_provider_keys.set_user_provider_key(uid, "suanli", "test-admin-byok")
     try:
         monkeypatch.setattr(aux, "_SUANLI_API_KEY", "")
@@ -135,8 +142,9 @@ def test_suanli_probe_surfaces_upstream_failure(monkeypatch):
 
 
 def test_suanli_catalog_contains_only_verified_chat_ids():
+    assert len(MODELS) == 12
     expected = {"suanli/" + row[0] for row in MODELS}
     actual = {mid for mid in catalog.AVAILABLE_LITELLM_MODEL_MAP.values() if mid.startswith("suanli/")}
     assert actual == expected
     assert {mid for mid in catalog.MODEL_PRICE_REFERENCE if mid.startswith("suanli/")} == expected
-    assert not any(mid.startswith("suanli/") for mid in catalog.MODEL_CONTEXT_WINDOW)
+    assert {mid: value for mid, value in catalog.MODEL_CONTEXT_WINDOW.items() if mid.startswith("suanli/")} == {"suanli/" + row[0]: row[2] for row in MODELS if row[2] is not None}

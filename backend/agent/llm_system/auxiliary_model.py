@@ -458,7 +458,7 @@ _PROVIDER_TEST_MODEL = {
     "zhipu-coding": "zhipu-coding/glm-5.3-flash",
     "compshare-coding": "compshare-coding/Qwen3.8-27B",
     "compshare": "compshare/glm-5.3-flash",
-    "suanli": "suanli/deepseek/deepseek-v4-flash-0731-free",
+    "suanli": "suanli/z-ai/glm-5.3-flash",  # default 广场价 0.8/2.8 元/M，低成本探活
 }
 
 

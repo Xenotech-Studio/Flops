@@ -106,15 +106,21 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
     "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
     "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
-    # 共绩纯 BYOK：2026-10-28 从 GET /v1/models 实测校对（当前 key 分组）。
-    # 仅纳入 chat，视觉/全模态能力待 vision-test；非 chat 的 embedding/rerank/ASR/OCR 排除。
-    "共绩 API · DeepSeek V4 Flash 0731 Free": "suanli/deepseek/deepseek-v4-flash-0731-free",
-    "共绩 API · Qwen3.8 27B": "suanli/qwen/qwen3.8-27b",
-    "共绩 API · Qwen3 32B": "suanli/qwen/qwen3-32b",
-    "共绩 API · Qwen3 VL 30B A3B Instruct": "suanli/qwen/qwen3-vl-30b-a3b-instruct",
-    "共绩 API · Qwen3 VL 32B Instruct": "suanli/qwen/qwen3-vl-32b-instruct",
-    "共绩 API · Qwen3 Omni 30B A3B Instruct": "suanli/qwen/qwen3-omni-30b-a3b-instruct",
-    "共绩 API · MiniMax M2.5 AWQ": "suanli/minimax/minimax-m2.5-awq",
+    # 共绩纯 BYOK：2026-10-28 default 分组清单，经用户双 key 交叉实测收窄为 12 个。
+    # 分组互斥；/v1/models 列出不等于可调用，五个无渠道/授权失败模型不纳入。
+    # 视觉/thinking 能力仍待专项实测。
+    "共绩 API · GLM 5.2": "suanli/z-ai/glm-5.2",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · GLM 5": "suanli/z-ai/glm-5",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · GLM 5.3": "suanli/z-ai/glm-5.3",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · GLM 5.3 Flash": "suanli/z-ai/glm-5.3-flash",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · DeepSeek V4 Flash": "suanli/deepseek/deepseek-v4-flash",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · DeepSeek V4 Flash 0731": "suanli/deepseek/deepseek-v4-flash-0731",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · DeepSeek V4 Pro 0813": "suanli/deepseek/deepseek-v4-pro-0813",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · DeepSeek V4.1 Flash": "suanli/deepseek/deepseek-v4.1-flash",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · DeepSeek V4.1 Flash 1017": "suanli/deepseek/deepseek-v4.1-flash-1017",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · Kimi K3": "suanli/moonshotai/kimi-k3",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · Kimi K2.6": "suanli/moonshotai/kimi-k2.6",  # 2026-10-28 双 key 交叉实测可达
+    "共绩 API · Qwen3.7 Max": "suanli/qwen/qwen3.7-max",  # 2026-10-28 双 key 交叉实测可达
     # --- 优云智算（compshare）ModelVerse（按 token 计费，需配置 COMPSHARE_API_KEY；与上面
     # Coding Plan 是并行产品线：不同域名/不同 key 体系）---
     # 官方 OpenAI 兼容口 https://api.modelverse.cn/v1；20 个模型 id 对齐控制台「模型广场」
@@ -243,15 +249,22 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
 MODEL_PRICE_REFERENCE: Dict[str, Any] = {
-    # 共绩：开源模型，价格待平台确认；0 为暂存占位，不代表平台承诺免费。
-    # 2026-10-28 官方价格页未列以下精确 ID，不沿用其他模型价格。
-    "suanli/deepseek/deepseek-v4-flash-0731-free": 0,  # 开源模型，价格待平台确认
-    "suanli/qwen/qwen3.8-27b": 0,  # 开源模型，价格待平台确认
-    "suanli/qwen/qwen3-32b": 0,  # 开源模型，价格待平台确认
-    "suanli/qwen/qwen3-vl-30b-a3b-instruct": 0,  # 开源模型，价格待平台确认
-    "suanli/qwen/qwen3-vl-32b-instruct": 0,  # 开源模型，价格待平台确认
-    "suanli/qwen/qwen3-omni-30b-a3b-instruct": 0,  # 开源模型，价格待平台确认
-    "suanli/minimax/minimax-m2.5-awq": 0,  # 开源模型，价格待平台确认
+    # 共绩 default：2026-10-28 模型广场 /maas/api/pricing，1 USD = 7.2 CNY。
+    # 页面公式：输入元/M=model_ratio*2，输出=输入*completion_ratio，default group_ratio=1。
+    # V4 Flash 当前广场 2/8 与官网静态页 1/2 不同，采用广场当前计价。
+    # 0 仅为未知价格占位，不表示免费；不将同族版本价格相互套用。
+    "suanli/z-ai/glm-5.2": {"input": 1.1111, "output": 3.8889},  # 人民币 8/28 元/M
+    "suanli/z-ai/glm-5": {"input": 0.8333, "output": 3.0556},  # 人民币 6/22 元/M
+    "suanli/z-ai/glm-5.3": {"input": 1.1111, "output": 3.8889},  # 人民币 8/28 元/M
+    "suanli/z-ai/glm-5.3-flash": {"input": 0.1111, "output": 0.3889},  # 人民币 0.8/2.8 元/M
+    "suanli/deepseek/deepseek-v4-flash": {"input": 0.2778, "output": 1.1111},  # 人民币 2/8 元/M
+    "suanli/deepseek/deepseek-v4-flash-0731": {"input": 0.4167, "output": 1.2500},  # 人民币 3/9 元/M
+    "suanli/deepseek/deepseek-v4-pro-0813": {"input": 1.2500, "output": 3.7500},  # 人民币 9/27 元/M
+    "suanli/deepseek/deepseek-v4.1-flash": {"input": 0.2778, "output": 1.1111},  # 人民币 2/8 元/M
+    "suanli/deepseek/deepseek-v4.1-flash-1017": {"input": 0.2778, "output": 1.1111},  # 人民币 2/8 元/M
+    "suanli/moonshotai/kimi-k3": {"input": 2.7778, "output": 13.8889},  # 人民币 20/100 元/M
+    "suanli/moonshotai/kimi-k2.6": {"input": 0.9028, "output": 3.7500},  # 人民币 6.5/27 元/M
+    "suanli/qwen/qwen3.7-max": {"input": 1.6667, "output": 5.0000},  # 人民币 12/36 元/M
 
     # 免费 / 名义免费（0 = 免费；:free 模型）
     "openrouter/free": 0,
@@ -466,8 +479,14 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
 # 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
 # 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
 MODEL_CONTEXT_WINDOW: Dict[str, int] = {
-    # 共绩七款模型的网关窗口均待实测，暂不填 suanli/ 条目或家族前缀。
-    # 不套用其他供应商窗口，交由现有未匹配模型的默认窗口逻辑处理。
+    # 共绩：仅采用 2026-10-28 模型广场对应 ID 描述明确给出的 1M 窗口，未做边界实测。
+    # 其余 default 模型窗口待确认，不填家族前缀，沿用现有默认兜底。
+    "suanli/z-ai/glm-5.2": 1_000_000,
+    "suanli/deepseek/deepseek-v4-flash": 1_000_000,
+    "suanli/deepseek/deepseek-v4-flash-0731": 1_000_000,
+    "suanli/deepseek/deepseek-v4-pro-0813": 1_000_000,
+    "suanli/deepseek/deepseek-v4.1-flash": 1_000_000,
+    "suanli/moonshotai/kimi-k3": 1_000_000,
     # --- DeepSeek 官方直连（docs：V4 / V4.1 Flash=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
     "deepseek/deepseek-flash": 1_000_000,
@@ -634,6 +653,9 @@ def manual_context_window(model_id: str) -> Optional[int]:
     v = MODEL_CONTEXT_WINDOW.get(market)
     if isinstance(v, int) and v > 0:
         return v
+    # 共绩按网关精确 ID 确认窗口；未确认的日期版本不得继承基础版窗口。
+    if market.startswith("suanli/"):
+        return None
     best_key = ""
     for k in MODEL_CONTEXT_WINDOW:
         if market.startswith(k) and len(k) > len(best_key):
