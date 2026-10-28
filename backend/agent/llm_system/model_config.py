@@ -106,15 +106,15 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
     "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
     "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
-    # 共绩纯 BYOK：前两款 ID 有官方文档示例；其余按命名惯例预置，
-    # id 待用户配 key 后核对（含大小写），不代表已实测可用。
-    "共绩 API · DeepSeek V4 Flash": "suanli/deepseek/deepseek-v4-flash",
-    "共绩 API · Kimi K3": "suanli/moonshotai/kimi-k3",
-    "共绩 API · DeepSeek V4 Pro": "suanli/deepseek/deepseek-v4-pro",
-    "共绩 API · GLM 5.2": "suanli/zhipu/glm-5.2",
-    "共绩 API · Kimi K2.6": "suanli/moonshotai/kimi-k2.6",
-    "共绩 API · Qwen 3.7 Max": "suanli/qwen/qwen3.7-max",
-    "共绩 API · Tencent HY3 Preview": "suanli/Tencent/hy3-preview",
+    # 共绩纯 BYOK：2026-10-28 从 GET /v1/models 实测校对（当前 key 分组）。
+    # 仅纳入 chat，视觉/全模态能力待 vision-test；非 chat 的 embedding/rerank/ASR/OCR 排除。
+    "共绩 API · DeepSeek V4 Flash 0731 Free": "suanli/deepseek/deepseek-v4-flash-0731-free",
+    "共绩 API · Qwen3.8 27B": "suanli/qwen/qwen3.8-27b",
+    "共绩 API · Qwen3 32B": "suanli/qwen/qwen3-32b",
+    "共绩 API · Qwen3 VL 30B A3B Instruct": "suanli/qwen/qwen3-vl-30b-a3b-instruct",
+    "共绩 API · Qwen3 VL 32B Instruct": "suanli/qwen/qwen3-vl-32b-instruct",
+    "共绩 API · Qwen3 Omni 30B A3B Instruct": "suanli/qwen/qwen3-omni-30b-a3b-instruct",
+    "共绩 API · MiniMax M2.5 AWQ": "suanli/minimax/minimax-m2.5-awq",
     # --- 优云智算（compshare）ModelVerse（按 token 计费，需配置 COMPSHARE_API_KEY；与上面
     # Coding Plan 是并行产品线：不同域名/不同 key 体系）---
     # 官方 OpenAI 兼容口 https://api.modelverse.cn/v1；20 个模型 id 对齐控制台「模型广场」
@@ -243,14 +243,15 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
 MODEL_PRICE_REFERENCE: Dict[str, Any] = {
-    # 共绩：官方价格页调研快照（2026-10-21），1 USD = 7.2 CNY；实际账单待核对。
-    "suanli/deepseek/deepseek-v4-flash": {"input": 0.1389, "output": 0.2778},  # 人民币 1/2 元/M
-    "suanli/moonshotai/kimi-k3": {"input": 2.7778, "output": 13.8889},  # 人民币 20/100 元/M
-    "suanli/deepseek/deepseek-v4-pro": {"input": 0.4167, "output": 0.8333},  # 人民币 3/6 元/M
-    "suanli/zhipu/glm-5.2": {"input": 1.1111, "output": 3.8889},  # 人民币 8/28 元/M
-    "suanli/moonshotai/kimi-k2.6": {"input": 0.9028, "output": 3.7500},  # 人民币 6.5/27 元/M
-    "suanli/qwen/qwen3.7-max": {"input": 1.6667, "output": 5.0000},  # 人民币 12/36 元/M
-    "suanli/Tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},  # 人民币 1.2/4 元/M
+    # 共绩：开源模型，价格待平台确认；0 为暂存占位，不代表平台承诺免费。
+    # 2026-10-28 官方价格页未列以下精确 ID，不沿用其他模型价格。
+    "suanli/deepseek/deepseek-v4-flash-0731-free": 0,  # 开源模型，价格待平台确认
+    "suanli/qwen/qwen3.8-27b": 0,  # 开源模型，价格待平台确认
+    "suanli/qwen/qwen3-32b": 0,  # 开源模型，价格待平台确认
+    "suanli/qwen/qwen3-vl-30b-a3b-instruct": 0,  # 开源模型，价格待平台确认
+    "suanli/qwen/qwen3-vl-32b-instruct": 0,  # 开源模型，价格待平台确认
+    "suanli/qwen/qwen3-omni-30b-a3b-instruct": 0,  # 开源模型，价格待平台确认
+    "suanli/minimax/minimax-m2.5-awq": 0,  # 开源模型，价格待平台确认
 
     # 免费 / 名义免费（0 = 免费；:free 模型）
     "openrouter/free": 0,

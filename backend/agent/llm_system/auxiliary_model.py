@@ -77,8 +77,8 @@ COMPSHARE_CODING_API_BASE = (os.getenv("COMPSHARE_CODING_API_BASE") or "https://
 COMPSHARE_API_BASE = (os.getenv("COMPSHARE_API_BASE") or "https://api.modelverse.cn/v1").strip().rstrip("/")
 
 SUANLI_API_BASE = "https://api.suanli.cn/v1"
-# 暂不设置共绩辅助模型及 completion 探活：官网测评报告 GLM/DeepSeek 在
-# max_tokens=300 时正文为空，标题等短输出任务需等真实 key 实测后再选型。
+# 暂不设置共绩辅助模型：官网测评报告 GLM/DeepSeek 在 max_tokens=300 时正文为空，
+# 标题等短输出任务需单独验证。连接探活只检查请求成功，不要求生成非空正文。
 
 # 与主模型同供应商时的「小快」模型（title / sensitive / web_read 共用 minimax、qwen、boundless、deepseek 等）
 MINIMAX_AUXILIARY_MODEL = "minimax/MiniMax-M2.1-highspeed"
@@ -458,6 +458,7 @@ _PROVIDER_TEST_MODEL = {
     "zhipu-coding": "zhipu-coding/glm-5.3-flash",
     "compshare-coding": "compshare-coding/Qwen3.8-27B",
     "compshare": "compshare/glm-5.3-flash",
+    "suanli": "suanli/deepseek/deepseek-v4-flash-0731-free",
 }
 
 
@@ -466,8 +467,6 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
     同步阻塞——调用方须在线程池里跑（勿直接 await 进事件循环）。"""
     p = (provider or "").strip()
     key = (api_key or "").strip()
-    if p == "suanli":
-        return (False, "共绩算力暂未启用连接探活，可直接保存 API Key；连通性待实际模型调用验证")
     if p not in _PROVIDER_TEST_MODEL:
         return (False, f"不支持的供应商: {p}")
     if not key:

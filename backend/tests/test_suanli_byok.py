@@ -15,15 +15,15 @@ from agent.llm_system.thinking_config import (
     thinking_kwargs_smart,
 )
 
-# 输入/输出为人民币元/M，窗口 None 表示不臆填。
+# 2026-10-28 账号分组真实 chat 清单；0 仅作价格占位，窗口待平台确认。
 MODELS = [
-    ("deepseek/deepseek-v4-flash", 1, 2, None, "unverified_no_knob"),
-    ("moonshotai/kimi-k3", 20, 100, None, "unverified_no_knob"),
-    ("deepseek/deepseek-v4-pro", 3, 6, None, "unverified_no_knob"),
-    ("zhipu/glm-5.2", 8, 28, None, "unverified_no_knob"),
-    ("moonshotai/kimi-k2.6", 6.5, 27, None, "unverified_no_knob"),
-    ("qwen/qwen3.7-max", 12, 36, None, "unverified_no_knob"),
-    ("Tencent/hy3-preview", 1.2, 4, None, "unverified_no_knob"),
+    ("deepseek/deepseek-v4-flash-0731-free", None, "unverified_no_knob"),
+    ("qwen/qwen3.8-27b", None, "unverified_no_knob"),
+    ("qwen/qwen3-32b", None, "unverified_no_knob"),
+    ("qwen/qwen3-vl-30b-a3b-instruct", None, "unverified_no_knob"),
+    ("qwen/qwen3-vl-32b-instruct", None, "unverified_no_knob"),
+    ("qwen/qwen3-omni-30b-a3b-instruct", None, "unverified_no_knob"),
+    ("minimax/minimax-m2.5-awq", None, "unverified_no_knob"),
 ]
 
 
@@ -35,8 +35,8 @@ def isolated_user_redis(monkeypatch, pytestconfig):
     client.close()
 
 
-@pytest.mark.parametrize("upstream,price_in,price_out,window,thinking", MODELS)
-def test_suanli_catalog_and_owned_routing(upstream, price_in, price_out, window, thinking):
+@pytest.mark.parametrize("upstream,window,thinking", MODELS)
+def test_suanli_catalog_and_owned_routing(upstream, window, thinking):
     uid = "test-suanli-routing"
     market = f"suanli/{upstream}"
     owned = f"{uid}:{market}"
@@ -55,9 +55,7 @@ def test_suanli_catalog_and_owned_routing(upstream, price_in, price_out, window,
         assert aux.get_provider_from_model(owned) == "suanli"
         assert catalog._get_allowlist_provider_key(owned) == "suanli"
         assert not llm_model_needs_proxy(owned)
-        assert catalog.MODEL_PRICE_REFERENCE[market] == {
-            "input": round(price_in / 7.2, 4), "output": round(price_out / 7.2, 4),
-        }
+        assert catalog.MODEL_PRICE_REFERENCE[market] == 0
         assert catalog.manual_context_window(owned) == window
         assert _detect_thinking_profile(owned) == thinking
         assert market not in catalog.DEFAULT_MODEL_ALLOWLIST_IDS
@@ -74,13 +72,23 @@ def test_suanli_byok_api_save_test_replace_delete(monkeypatch):
         "provider_key_status": user_provider_keys.get_provider_key_status(user_id),
     })
     assert "suanli" in api._BYOK_PROVIDERS
-    assert "suanli" not in aux._PROVIDER_TEST_MODEL
+    assert aux._PROVIDER_TEST_MODEL["suanli"] == "suanli/deepseek/deepseek-v4-flash-0731-free"
     payload = asyncio.run(api.set_provider_key({"provider": "suanli", "api_key": "test-key-1234"}, uid))
     assert payload["provider_key_status"]["suanli"]["configured"] is True
     assert "test-key-1234" not in str(payload)
+    import litellm
+    calls = []
+    monkeypatch.setattr(litellm, "completion", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(aux, "_SUANLI_API_KEY", "test-server-key-not-user-key")
     result = asyncio.run(api.test_provider_key({"provider": "suanli"}, uid))
-    assert result["ok"] is False
-    assert "暂未启用" in result["message"]
+    assert result == {"ok": True, "message": "连接成功"}
+    assert calls[-1]["api_key"] == "test-key-1234"
+    result = asyncio.run(api.test_provider_key({"provider": "suanli", "api_key": "test-unsaved-key"}, uid))
+    assert result["ok"] is True
+    assert calls[-1]["api_key"] == "test-unsaved-key"
+    assert calls[-1]["model"] == "openai/deepseek/deepseek-v4-flash-0731-free"
+    assert calls[-1]["api_base"] == "https://api.suanli.cn/v1"
+    assert user_provider_keys.get_user_provider_key(uid, "suanli") == "test-key-1234"
     asyncio.run(api.set_provider_key({"provider": "suanli", "api_key": "test-key-5678"}, uid))
     assert user_provider_keys.get_user_provider_key(uid, "suanli") == "test-key-5678"
     asyncio.run(api.set_provider_key({"provider": "suanli", "api_key": ""}, uid))
@@ -89,11 +97,46 @@ def test_suanli_byok_api_save_test_replace_delete(monkeypatch):
 
 def test_suanli_server_key_and_owner_isolation(monkeypatch):
     monkeypatch.setattr(aux, "_SUANLI_API_KEY", "test-server-key")
-    market = "suanli/deepseek/deepseek-v4-flash"
+    market = "suanli/deepseek/deepseek-v4-flash-0731-free"
     assert aux.get_litellm_model_and_kwargs(market)[1]["api_key"] == "test-server-key"
     assert aux.get_litellm_model_and_kwargs("test-suanli-no-key:" + market)[1]["api_key"] == ""
     assert aux.temperature_kwargs("openai/moonshotai/kimi-k3", 0) == {}
     assert aux.temperature_kwargs("suanli/kimi/kimi-k3", 0) == {}
-    assert aux.temperature_kwargs("openai/deepseek/deepseek-v4-flash", 0) == {"temperature": 0}
+    assert aux.temperature_kwargs("openai/deepseek/deepseek-v4-flash-0731-free", 0) == {"temperature": 0}
     for purpose in ("title", "web_read", "recall", "sensitive"):
         assert not aux.get_auxiliary_model_id(market, purpose).startswith("suanli/")
+
+
+def test_admin_suanli_bare_id_byok_fallback(monkeypatch):
+    uid = "test-suanli-admin"
+    market = "suanli/deepseek/deepseek-v4-flash-0731-free"
+    user_provider_keys.set_user_provider_key(uid, "suanli", "test-admin-byok")
+    try:
+        monkeypatch.setattr(aux, "_SUANLI_API_KEY", "")
+        assert aux.get_litellm_model_and_kwargs(market, byok_fallback_user_id=uid)[1]["api_key"] == "test-admin-byok"
+        assert aux.get_litellm_model_and_kwargs("flops_official:" + market, byok_fallback_user_id=uid)[1]["api_key"] == ""
+        monkeypatch.setattr(aux, "_SUANLI_API_KEY", "test-backend-key")
+        assert aux.get_litellm_model_and_kwargs(market, byok_fallback_user_id=uid)[1]["api_key"] == "test-backend-key"
+    finally:
+        user_provider_keys.delete_user_provider_key(uid, "suanli")
+
+
+def test_suanli_probe_surfaces_upstream_failure(monkeypatch):
+    import litellm
+
+    def unavailable(**kwargs):
+        raise RuntimeError("No available channel for model under group guochan")
+
+    monkeypatch.setattr(litellm, "completion", unavailable)
+    ok, message = aux.test_provider_api_key("suanli", "test-user-key")
+    assert not ok
+    assert "No available channel" in message
+    assert aux.test_provider_api_key("suanli", "")[0] is False
+
+
+def test_suanli_catalog_contains_only_verified_chat_ids():
+    expected = {"suanli/" + row[0] for row in MODELS}
+    actual = {mid for mid in catalog.AVAILABLE_LITELLM_MODEL_MAP.values() if mid.startswith("suanli/")}
+    assert actual == expected
+    assert {mid for mid in catalog.MODEL_PRICE_REFERENCE if mid.startswith("suanli/")} == expected
+    assert not any(mid.startswith("suanli/") for mid in catalog.MODEL_CONTEXT_WINDOW)
