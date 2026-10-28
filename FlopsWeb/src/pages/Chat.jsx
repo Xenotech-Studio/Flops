@@ -1,3 +1,4 @@
+import { cancelAndRefreshInput, cancellationOutcome, isPendingInput } from '../utils/queueCancellation.mjs';
 import { retainInput, inputOutboxFor, requireDurableProtocol } from '../utils/durableInput';
 import { mergePendingInputs, mergeDeliveredInput } from '../utils/inputOutbox.mjs';
 import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
@@ -7923,18 +7924,33 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         } catch {
           /* 解密失败则原样（密文）显示兜底 */
         }
-        const local = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted))
-          .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, content: record.payload.message,
+        const outbox = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted));
+        const scope = `${API_BASE}:${id}`;
+        await Promise.all(outbox.list(scope).map(async (record) => {
+          const known = items.find((item) => item.client_msg_id === record.id);
+          if (data.protocol !== 2) return;
+          try {
+            const response = known ? { protocol: 2, receipt: known } : await fetch(
+              `${API_BASE}/conversations/${id}/inbound/${record.id}`, { headers: getAuthHeaders() }
+            ).then(async (reply) => reply.ok ? reply.json() : null);
+            if (response?.receipt?.client_msg_id === record.id) outbox.acknowledge(scope, record.id, response);
+          } catch { /* Keep unconfirmed drafts on network errors. */ }
+        }));
+        if (conversationIdRef.current !== id) return;
+        const local = outbox.list(scope).map((record) => ({ id: record.id, content: record.payload.message,
             text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
         setSendQueue(mergePendingInputs(
           decItems.map((m, idx) => ({
             id: items[idx]?.id,
+            state: m.state,
+            message_id: m.message_id,
+            delivered_at: m.delivered_at,
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
             content: normalizeQueueContent(m.content),
             text: m.state === 'waiting_key' ? '等待密钥，解锁后继续投递' : extractQueueText(m.content),
             waiting_key: m.state === 'waiting_key',
             metadata: m.metadata,
-          })),
+          })).filter(isPendingInput),
           local,
         ));
       } catch {
@@ -8113,18 +8129,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const cid = conversationIdRef.current;
     if (!cid || !itemId) return;
     try {
-      const response = await fetch(`${API_BASE}/conversations/${cid}/send_queue/${itemId}/cancel`, {
-        method: 'POST', headers: getAuthHeaders(),
+      await cancelAndRefreshInput({ id: itemId,
+        cancel: async () => {
+          const response = await fetch(`${API_BASE}/conversations/${cid}/send_queue/${itemId}/cancel`, {
+            method: 'POST', headers: getAuthHeaders(),
+          });
+          if (!response.ok) throw new Error('取消未确认，消息已保留，请稍后重试');
+          const data = await response.json();
+          // Validate the receipt before removing the local durable copy.
+          cancellationOutcome(data, itemId);
+          const outbox = inputOutboxFor(cid, Boolean(conversationRef.current?.encrypted));
+          if (data.receipt) outbox.acknowledge(`${API_BASE}:${cid}`, itemId, data);
+          else outbox.discard(`${API_BASE}:${cid}`, itemId);
+          return data;
+        },
+        refresh: () => fetchSendQueue(cid),
+        remove: () => { if (conversationIdRef.current === cid) setSendQueue((items) => items.filter((it) => it.id !== itemId)); },
+        notify: (message) => window.alert(message),
       });
-      const data = await response.json();
-      // No receipt yet: cancelling only the local draft is an explicit user action.
-      const outbox = inputOutboxFor(cid, Boolean(conversationRef.current?.encrypted));
-      const local = outbox.list(`${API_BASE}:${cid}`).some((it) => it.id === itemId);
-      if (!response.ok || (!data.cancelled && (!local || data.receipt))) throw new Error('消息已投递，无法取消；请刷新状态');
-      outbox.discard(`${API_BASE}:${cid}`, itemId);
-      setSendQueue((items) => items.filter((it) => it.id !== itemId));
     } catch (error) { window.alert(error.message); }
-  }, [getAuthHeaders]);
+  }, [getAuthHeaders, fetchSendQueue]);
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run。 */
   const injectQueueItem = useCallback(
     async (itemId) => {
@@ -9188,6 +9212,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               <span className="send-queue-text"><UserMessageContent content={it.text || '（空）'} metadata={it.metadata} /></span>
                               <div className="send-queue-actions">
                                 {it.local_pending ? <button type="button" onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
+                                {it.state === 'processing' ? <span role="status">正在接收</span> : null}
                                 {it.waiting_key ? <button type="button" onClick={() => claimSendQueueHead(conversationId)}>供钥并继续</button> : null}
                                 {streaming ? (
                                   <button
