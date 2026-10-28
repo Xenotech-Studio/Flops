@@ -835,6 +835,9 @@ def _persist_one_message(
     msg["_msg_index"] = idx
     msg["_parent_msg_id"] = parent_id
     stored = dict(msg)
+    content_is_replacement = stored.pop("_content_is_replacement", False) is True
+    if content_is_replacement and encrypted and kconv is None:
+        raise ValueError("K_conv is required to persist an explicit content replacement")
     if encrypted:
         # Ratchet 防御：覆盖写前看一眼 **SQLite（SoT）** 旧值，密文字段被清空时拷回，防丢。
         # 原先读 Redis message:* body；body 已退役（读全切 SQLite），改从 SQLite 读既存消息——
@@ -850,6 +853,10 @@ def _persist_one_message(
             old_existing = None
         stored = encrypt_message_for_storage(stored, kconv, existing=old_existing)
         if isinstance(old_existing, dict):
+            if content_is_replacement:
+                # An explicit edit must not be mistaken for accidental null-like
+                # ciphertext by the length heuristic. Keep every other ratchet.
+                old_existing = {k: v for k, v in old_existing.items() if k != "content_ciphertext"}
             stored = merge_preexisting_ciphertext(stored, old_existing)
     # message:* body 已退役：不再写 Redis 消息体（读全切 SQLite/hybrid_store）。
     # 仍维护 message_order（写路径 truncate/prefix 的承重件）+ SQLite 双写（SoT）。

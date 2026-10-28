@@ -972,7 +972,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
   const [streamingFromResume, setStreamingFromResume] = useState(false);
   /** 重新回复非最新 user 命中 server 409 安全闸时，弹出确认对话框；null = 关闭。
-   *  shape: { detail: {...}, afterUserIndex, editedPayload, convId } */
+   *  shape: { detail: {...}, request, optimisticState: { messages, messageWindowMeta } } */
   const [regenConfirmRequest, setRegenConfirmRequest] = useState(null);
   /** 分支续聊前的二次确认；null = 关闭。shape: { convOverride, title, messageCount } */
   const [branchConfirmRequest, setBranchConfirmRequest] = useState(null);
@@ -7246,7 +7246,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   );
 
   /** A complete request owns its global anchor and edits, independently of the message window. */
-  const handleRegenerate = async (request, { confirmNonLatestRegenerate = false } = {}) => {
+  const handleRegenerate = async (request, { confirmNonLatestRegenerate = false, optimisticState = null } = {}) => {
     const cid = request.convId;
     if (!cid || cid !== conversationIdRef.current) return;
     const { message: editedMessage, flops_refs: editedFlopsRefs } = request.payload;
@@ -7276,20 +7276,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       await handleStopCurrentRun();
     }
 
-    if (!confirmNonLatestRegenerate) setMessages((prev) => {
-      const sliced = prev.slice(0, truncateIdx + 1);
-      if (editedMessage === undefined) return sliced;
-      return sliced.map((m, i) => {
-        if (i !== truncateIdx || m.role !== 'user') return m;
-        const nextMeta = { ...(m.metadata || {}) };
-        if (Array.isArray(editedFlopsRefs)) {
-          nextMeta.flops_refs = editedFlopsRefs;
-        } else {
-          delete nextMeta.flops_refs;
-        }
-        return { ...m, content: editedMessage, metadata: nextMeta };
-      });
-    });
+    // 409 reload may replace the window entirely. Keep the first attempt's edited
+    // projection and window cursor with the confirmation, separate from its wire body.
+    const retryOptimisticState = optimisticState || (!confirmNonLatestRegenerate ? structuredClone({
+      messages: (() => {
+        const sliced = messages.slice(0, truncateIdx + 1);
+        if (editedMessage === undefined) return sliced;
+        return sliced.map((m, i) => {
+          if (i !== truncateIdx || m.role !== 'user') return m;
+          const nextMeta = { ...(m.metadata || {}) };
+          if (Array.isArray(editedFlopsRefs)) {
+            nextMeta.flops_refs = editedFlopsRefs;
+          } else {
+            delete nextMeta.flops_refs;
+          }
+          return { ...m, content: editedMessage, metadata: nextMeta };
+        });
+      })(),
+      messageWindowMeta: { ...messageWindowMeta },
+    }) : null);
+    if (retryOptimisticState) {
+      setMessages(structuredClone(retryOptimisticState.messages));
+      setMessageWindowMeta({ ...retryOptimisticState.messageWindowMeta });
+    }
     setLoading(true);
     setStreaming(true);
     setStreamingFromResume(false);
@@ -7873,7 +7882,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (_e) { /* ignore reload errors */ }
         if (conversationIdRef.current === streamConvId) {
-          setRegenConfirmRequest({ detail: error.detail, request });
+          setRegenConfirmRequest({ detail: error.detail, request, optimisticState: retryOptimisticState });
         }
       } else {
         console.error('重新回答失败:', error);
@@ -8532,7 +8541,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           if (payload) {
             void handleRegenerateRef.current?.(
               payload.request,
-              { confirmNonLatestRegenerate: true },
+              { confirmNonLatestRegenerate: true, optimisticState: payload.optimisticState },
             );
           }
         }}

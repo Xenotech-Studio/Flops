@@ -48,6 +48,7 @@ function environment(task, failReload = false) {
     markChatSend: noop, markRegenerateConfirm: noop, markEotStage: noop,
     alert: text => errors.push(text), onError: text => { if (text) errors.push(text); },
     setMessages: value => { scope.messages = typeof value === 'function' ? value(scope.messages) : value; },
+    setMessageWindowMeta: value => { scope.messageWindowMeta = value; },
     setRegenConfirmRequest: value => { scope.regenConfirmRequest = value; },
     buildConversationGetUrl: () => '/test-get', withCachedProjection: x => x,
     rawMessagesToLocal: x => x, decryptIncomingMessagesIfNeeded: x => x,
@@ -55,7 +56,7 @@ function environment(task, failReload = false) {
     hydrateFromServerConversation: async () => reload(),
     createAssistantChatStreamSession: () => ({ onEvent: noop, cancelPendingSync: noop }),
   };
-  for (const key of ['setConversation','setMessageWindowMeta','setLoading','setStreaming',
+  for (const key of ['setConversation','setLoading','setStreaming',
     'setStreamingFromResume','setCurrentAssistantBlocks','setThinkingStatus','setStreamingText',
     'setStreamStatus','setReloadPending','onConversationMetaUpdate','markSendQueuePendingFromDone',
     'mergeUsageFromStreamEvent','mergeContextProjectionFromStreamEvent','completeSuspendedBlockByToolCallId',
@@ -68,6 +69,7 @@ function environment(task, failReload = false) {
   }
   const detail = { error: 'non_latest_regenerate_requires_confirm', user_messages_to_drop: 1 };
   function record(body) {
+    scope.atSend = structuredClone({ messages: scope.messages, messageWindowMeta: scope.messageWindowMeta });
     sent.push(JSON.parse(JSON.stringify(body)));
     if (sent.length > 1) { const e = new Error('test transport stopped after capturing retry'); e.name = 'AbortError'; throw e; }
   }
@@ -199,4 +201,100 @@ test('message conversion and card callback retain the persisted message ID', () 
   assert.match(cards, /const messageId = (?:msg|tmsg)\._msg_id/);
   assert.match(cards, /requestReprocess\(messageId\)/);
   assert.match(source, /reprocessMessageId: mid/);
+});
+
+for (const task of [false, true]) {
+  test(`confirmation restores ${task ? 'event boundary' : 'edited bubble'} after the target left the window`, async () => {
+    const { scope, getRetry } = environment(task);
+    const request = createRegenerateRequest({ convId: 'test-conv', afterUserIndex: task ? undefined : 0,
+      userCountBefore: 280, reprocessMessageId: task ? 'test-message' : '',
+      editedPayload: task ? undefined : { message: 'new text', flops_refs: [{ id: 'edited-ref' }] } });
+    await scope.handle(request);
+    assert.equal(scope.messages.length, 60);
+    scope.confirm();
+    await getRetry();
+    assert.equal(scope.atSend.messages.length, 1);
+    assert.equal(scope.atSend.messageWindowMeta.userCountBefore, 280);
+    if (task) assert.equal(scope.atSend.messages[0]._msg_id, 'test-message');
+    else {
+      assert.equal(scope.atSend.messages[0].content, 'new text');
+      assert.equal(scope.atSend.messages[0].metadata.flops_refs[0].id, 'edited-ref');
+    }
+  });
+}
+
+test('real edit handler and confirmation callback over loopback HTTP', {
+  skip: !process.env.FLOPS_EDIT_PROBE_URL,
+}, async () => {
+  const base = process.env.FLOPS_EDIT_PROBE_URL;
+  const cid = process.env.FLOPS_EDIT_PROBE_CID;
+  const index = Number(process.env.FLOPS_EDIT_PROBE_INDEX);
+  const edit = process.env.FLOPS_EDIT_PROBE_CONTENT || 'edited new content';
+  const task = process.env.FLOPS_EDIT_PROBE_TASK === '1';
+  const { scope, getRetry } = environment(task);
+  const initial = await (await fetch(`${base}/fixture/history`)).json();
+  scope.messages = initial;
+  scope.messageWindowMeta = { userCountBefore: 0 };
+  scope.conversationIdRef.current = cid;
+  scope.panelId = cid;
+  const traces = [];
+  async function send(body) {
+    const display = structuredClone(scope.messages);
+    const response = await fetch(`${base}/api/conversations/${cid}/chat_v2`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    traces.push({ body, status: response.status, display, response: data });
+    if (response.ok) {
+      // Stop at the accepted transport boundary: no model or external tools run.
+      throw Object.assign(new Error('probe accepted'), { name: 'AbortError' });
+    }
+    return { ok: false, status: response.status, json: async () => data };
+  }
+  scope.fetch = async (_url, options) => {
+    if (options.method === 'POST') return send(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ messages: initial }) };
+  };
+  scope.hydrateFromServerConversation = async () => {
+    scope.messages = initial;
+    scope.messageWindowMeta = { userCountBefore: 0 };
+  };
+  scope.streamChatV2SubscribeLoop = async (_url, options) => {
+    const response = await send(options.initialPayload);
+    throw Object.assign(new Error('confirmation required'), await response.json());
+  };
+  const request = createRegenerateRequest({ convId: cid,
+    afterUserIndex: task ? undefined : index, reprocessMessageId: task ? initial[1]._msg_id : '',
+    editedPayload: task ? undefined : { message: edit, flops_refs: [] },
+  });
+  await scope.handle(request);
+  if (index === 0) {
+    assert.equal(traces[0].status, 409);
+    scope.confirm();
+    await getRetry();
+    assert.equal(traces.length, 2);
+    assert.deepEqual(traces[1].body, { ...traces[0].body, confirm_non_latest_regenerate: true });
+  }
+  assert.equal(traces.at(-1).status, 200);
+  if (!task) {
+    assert.equal(traces.at(-1).body.message, edit);
+    assert.equal(traces.at(-1).display.at(-1).content, edit);
+  } else {
+    assert.equal(traces.at(-1).display.at(-1)._msg_id, initial[1]._msg_id);
+  }
+  console.log('EDIT_HTTP_TRACE', JSON.stringify({ client: web ? 'Web' : 'Desktop', traces }));
+});
+
+test('confirmation preserves the edited multimodal content and reference snapshot', async () => {
+  const { scope, getRetry } = environment(false);
+  const content = [{ type: 'text', text: 'new instruction' },
+    { type: 'image_url', image_url: { url: 'https://example.invalid/new.png' } },
+    { type: 'flops_attachment', url: 'https://example.invalid/new.pdf', filename: 'new.pdf' }];
+  const request = createRegenerateRequest({ convId: 'test-conv', afterUserIndex: 0,
+    userCountBefore: 280, editedPayload: { message: content, flops_refs: [{ id: 'new-ref' }] } });
+  await scope.handle(request);
+  scope.confirm();
+  await getRetry();
+  assert.deepEqual(scope.atSend.messages[0].content, content);
+  assert.deepEqual(scope.atSend.messages[0].metadata.flops_refs, [{ id: 'new-ref' }]);
 });

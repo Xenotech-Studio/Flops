@@ -1102,6 +1102,10 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
         _umeta["flops_attachments"] = flops_attachment_meta
     else:
         _umeta.pop("flops_attachments", None)
+    # Explicit replacement is authoritative even when the new encrypted text is
+    # short. The storage boundary consumes this transient flag before writing.
+    um.pop("content_ciphertext", None)
+    um["_content_is_replacement"] = True
     um["content"] = message
     um["metadata"] = _umeta
     if flops_attachment_meta:
