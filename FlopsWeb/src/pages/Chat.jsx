@@ -1,3 +1,4 @@
+import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, cancellationOutcome, isPendingInput } from '../utils/queueCancellation.mjs';
 import { retainInput, inputOutboxFor, requireDurableProtocol } from '../utils/durableInput';
 import { mergePendingInputs, mergeDeliveredInput } from '../utils/inputOutbox.mjs';
@@ -100,7 +101,6 @@ import {
   useChatImageAttachments,
   buildChatOutboundMessage,
   getReadyAttachmentsForSend,
-  getQueueableImageAttachments,
 } from '../utils/chatImageAttachments.js';
 import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
@@ -948,6 +948,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** P2 待发队列：agent 跑时发的消息排这里（服务端存），本段结束后自动作触发发；每条可「立刻穿插」。
    *  每项 { id, text, pending? }。 */
   const [sendQueue, setSendQueue] = useState([]);
+  const [directInputs, setDirectInputs] = useState([]);
+  const inputPresentation = projectInputPresentation(messages, sendQueue, directInputs, conversationId);
+  useEffect(() => {
+    const deliveredIds = new Set(messages.map(message => message.metadata?.client_msg_id).filter(Boolean));
+    if (deliveredIds.size) setDirectInputs(current => current.filter(item =>
+      item.conversation_id !== (conversationId || '') || !deliveredIds.has(item.id)));
+  }, [messages, conversationId]);
+
   /** sendQueue 的最新镜像：injectQueueItem 要同步取被点项的文本（不能靠 setSendQueue updater 副作用，
    *  那是异步的，会导致乐观钉拿不到文本而不显示）。 */
   const sendQueueRef = useRef([]);
@@ -6175,6 +6183,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         ? overrideContent
         : buildChatOutboundMessage(textPart, readyItems);
 
+    const sendThinkingStrength = opts && Object.prototype.hasOwnProperty.call(opts, 'thinkingStrength')
+      ? opts.thinkingStrength : thinkingStrength;
+    const clientMessageId = opts?.clientMsgId || crypto.randomUUID();
+    if (!isContinueAgent) startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
+      conversationId, direct: true, thinkingStrength: sendThinkingStrength,
+      clearComposer: () => { if (!isOverride) {
+        composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
+      } },
+      publish: snapshot => setDirectInputs(current => [...current.filter(item => item.id !== snapshot.id), snapshot]),
+    });
     let currentConversationId = conversationId;
     // 首条消息走 POST /api/conversations 创建会话后，setConversation(newConv) 的 React state
     // 更新是异步的；本函数闭包里的 conversation 仍指向 null/旧值。下面 chat_v2 发送时计算
@@ -6219,6 +6237,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             _pendingKConvForCache = kConvBytes;
           } catch (e) {
             pendingNewChatEncryptedRef.current = false;
+            setDirectInputs(current => current.map(item => item.id === clientMessageId
+              ? { ...item, pending: false, local_pending: true } : item));
             alert(`加密对话创建失败：${e?.message || e}`);
             setLoading(false);
             return;
@@ -6257,6 +6277,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (e) { console.warn('[encrypted agent new-conv cache]', e); }
         currentConversationId = newConv.id;
+        setDirectInputs(current => current.map(item => item.id === clientMessageId
+          ? { ...item, conversation_id: newConv.id } : item));
         currentConversationObj = newConv;
         setConversation(newConv);
         // 须在 navigate 之前设置：Router 可能同步提交路由，若 defer 晚于 navigate，loadConversation 会先发起阻塞 GET
@@ -6266,6 +6288,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         navigate(`/c/${currentConversationId}`, { replace: true });
         window.dispatchEvent(new Event('conversation-updated'));
       } catch (error) {
+        setDirectInputs(current => current.map(item => item.id === clientMessageId
+          ? { ...item, pending: false, local_pending: true } : item));
         console.error('创建对话失败:', error);
         setLoading(false);
         return;
@@ -6276,20 +6300,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!isContinueAgent) {
       try {
         pendingInputRecord = retainInput(API_BASE, currentConversationId, {
-          message: userMessage, ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
-          ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+          client_msg_id: clientMessageId, message: userMessage, ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+          ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
           _input_endpoint: 'chat_v2',
         }, Boolean((currentConversationObj || conversation)?.encrypted));
-      } catch (error) { window.alert(error.message); setLoading(false); return; }
-    }
-    if (!isContinueAgent && !isOverride) {
-      for (const a of filesSnapshot) {
-        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      } catch (error) {
+        setDirectInputs(current => current.map(item => item.id === clientMessageId ? { ...item, pending: false, local_pending: true } : item));
+        window.alert(error.message); setLoading(false); return;
       }
-
-      composerRef.current?.clear();
-      refDataByKeyRef.current = new Map();
-      clearPendingAttachments();
     }
 
     outboundStreamAbortRef.current?.abort();
@@ -6301,21 +6319,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     /* 发送即贴底：不管原来滚到哪都把视图带到最新一条。layout effect 消费一次后自清 */
     pendingSnapToEndRef.current = true;
-    if (!isContinueAgent) {
-      /* 乐观追加：sidecar 字段（flops_refs）需要透到 metadata，否则气泡 chip 要等流结束拉 canonical 才出现 */
-      const optimisticMeta = {
-        client_msg_id: pendingInputRecord?.id,
-        ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
-        // 仅用于即时显示；请求仍只发送 image_url，持久化信息由上传记录补齐。
-        flops_attachments: readyItems.map((a) => ({ url: a.url, filename: a.filename, mime_type: a.mimeType })),
-      };
-      setMessages((prev) => [
-        ...prev,
-        optimisticMeta
-          ? { role: 'user', content: userMessage, metadata: optimisticMeta }
-          : { role: 'user', content: userMessage },
-      ]);
-    }
     setStreaming(true);
     if (isContinueAgent) {
       setStreamingContinuesLastAssistant(true);
@@ -6323,6 +6326,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
 
+    let inputAccepted = false;
     try {
       let v2RunId = '';
       let replayFrom = 0;
@@ -6442,6 +6446,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               }
               if (data.type === 'input_accepted' && pendingInputRecord) {
                 pendingInputRecord.outbox.acknowledge(pendingInputRecord.scope, pendingInputRecord.id, data);
+                inputAccepted = true;
+                setDirectInputs(current => current.map(item => item.id === clientMessageId ? { ...item, pending: false, local_pending: false } : item));
                 continue; // Admission control frames are not run-buffer cursor positions.
               }
               if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
@@ -6841,12 +6847,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           : isContinueAgent
             ? {
                 continue_agent: true,
-                ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+                ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
               }
             : {
                 message: userMessage,
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
-                ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+                ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
               };
         // 加密 conv：用缓存 K_conv 算 k_conv_wire 附在 body 里（每次重发 / 重连都重算 nonce）
         {
@@ -6894,6 +6900,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (durableRecord && response.headers.get('X-Flops-Input-Id') === durableRecord.id) {
           durableRecord.outbox.acknowledge(durableRecord.scope, durableRecord.id,
             { protocol: 2, receipt: { client_msg_id: durableRecord.id } });
+          inputAccepted = true;
+          setDirectInputs(current => current.map(item => item.id === clientMessageId ? { ...item, pending: false, local_pending: false } : item));
         }
         if (!response.ok) {
           const failure = await response.clone().json().catch(() => ({}));
@@ -6932,6 +6940,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         await new Promise((resolve) => setTimeout(resolve, CHAT_V2_RECONNECT_DELAY_MS));
       }
     } catch (error) {
+      if (!isContinueAgent && !inputAccepted) setDirectInputs(current => current.map(item => item.id === clientMessageId
+        ? { ...item, pending: false, local_pending: true } : item));
       if (error?.name === 'AbortError' || streamAc.signal.aborted || conversationIdRef.current !== streamConvId) {
         /* 切换对话或主动中止 */
       } else {
@@ -7177,7 +7187,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if ((streaming || loading) && conversationIdRef.current) {
       // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
       // 否则这张图会被留在待发行里、和它本该同行的文字分家。
-      const imageAtts = pendingAttachments.filter((a) => a.kind === 'image');
+      const imageAtts = pendingAttachments;
       if (imageAtts.some((a) => a.status === 'uploading')) {
         alert('附件仍在上传，请稍候再发送');
         return;
@@ -7186,7 +7196,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         alert('有附件上传失败，请移除后再发送');
         return;
       }
-      const hasQueueableImages = getQueueableImageAttachments(pendingAttachments).length > 0;
+      const hasQueueableImages = getReadyAttachmentsForSend(pendingAttachments).length > 0;
       if (!composerSnapshot.isEmpty || hasQueueableImages) void enqueueMessage();
       return;
     }
@@ -7937,12 +7947,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           } catch { /* Keep unconfirmed drafts on network errors. */ }
         }));
         if (conversationIdRef.current !== id) return;
-        const local = outbox.list(scope).map((record) => ({ id: record.id, content: record.payload.message,
+        const local = outbox.list(scope).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
             text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
-        setSendQueue(mergePendingInputs(
+        setSendQueue(current => reconcilePendingPresentation(mergePendingInputs(
           decItems.map((m, idx) => ({
             id: items[idx]?.id,
             state: m.state,
+            direct_input: m.metadata?.supersede_suspension,
             message_id: m.message_id,
             delivered_at: m.delivered_at,
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
@@ -7952,11 +7963,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             metadata: m.metadata,
           })).filter(isPendingInput),
           local,
-        ));
+        ), current));
       } catch {
         try {
           const local = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted))
-            .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, content: record.payload.message,
+            .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
               text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
           if (conversationIdRef.current === id) setSendQueue((current) => mergePendingInputs(current, local));
         } catch { /* Encrypted drafts remain stored until their key is available. */ }
@@ -8010,7 +8021,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const refsSnapshot = editorRefKeys
       .map((k) => refDataByKeyRef.current.get(k))
       .filter((r) => r && typeof r === 'object');
-    const queueableRaw = isOverride ? [] : getQueueableImageAttachments(pendingAttachments);
+    const queueableRaw = isOverride ? [] : pendingAttachments.filter(a => a.status === 'ready' && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
     if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
@@ -8018,10 +8029,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const outbound = buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
     queueSubmitPendingRef.current = true;
-    let refCredentials;
-    try { refCredentials = await conversationRefsApi.prepare(refsSnapshot, id); }
-    catch (error) { queueSubmitPendingRef.current = false; window.alert(error.message); return; }
-    if (conversationIdRef.current !== id) { queueSubmitPendingRef.current = false; return; }
     let durableRecord;
     try {
       durableRecord = retainInput(API_BASE, id, { message: outbound, flops_refs: refsSnapshot }, Boolean(conversationRef.current?.encrypted));
@@ -8031,12 +8038,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       return;
     }
     const tempId = durableRecord.id;
-    setSendQueue((q) => [...q, { id: tempId, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot }, pending: true }]);
+    startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
+      clearComposer: () => { if (!isOverride) {
+        composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
+        removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
+      } },
+      publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText }]),
+    });
 
     const body = {
       client_msg_id: tempId,
       message: outbound,
-      ...refCredentials,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
     };
     try {
@@ -8055,6 +8067,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       console.warn('[send_queue] wrap K_conv/K_agent failed:', e?.message || e);
     }
     try {
+      Object.assign(body, await conversationRefsApi.prepare(refsSnapshot, id));
       await requireDurableProtocol(API_BASE, id, getAuthHeaders());
       const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
         method: 'POST',
@@ -8064,14 +8077,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (!res.ok) { const failure = await res.json().catch(() => ({})); throw new Error(failure.detail?.message || failure.detail || `enqueue ${res.status}`); }
       const data = await res.json();
       durableRecord.outbox.acknowledge(durableRecord.scope, tempId, data);
-      if (!isOverride && conversationIdRef.current === id
-        && (composerRef.current?.getText() || '').trim() === editorText
-        && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
-        composerRef.current?.clear?.();
-        refDataByKeyRef.current = new Map();
-        // 只清掉被带进队列的图片；非图片附件（服务端入队会丢）留在待发行里随下次真实发送走
-        removePendingAttachmentsByIds(queueableRaw.map((a) => a.id));
-      }
       setSendQueue((q) =>
         q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot } } : it)),
       );
@@ -9027,7 +9032,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     conversationFetchLoading={conversationFetchLoading}
                     conversationId={conversationId}
                     conversation={conversation}
-                    messages={messages}
+                    messages={inputPresentation.messages}
                     messageKeyOffset={
                       messageWindowMeta && Number.isFinite(messageWindowMeta.viewStart)
                         ? messageWindowMeta.viewStart
@@ -9202,9 +9207,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         </div>
                       )}
 
-                      {sendQueue.length > 0 ? (
+                {inputPresentation.retries.map(item => <button key={item.id} type="button"
+                  disabled={loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength })}>
+                  发送未确认，重试</button>)}
+                      {inputPresentation.queue.length > 0 ? (
                         <div className="send-queue" aria-label="待发消息队列">
-                          {sendQueue.map((it) => (
+                          {inputPresentation.queue.map((it) => (
                             <div
                               key={it.id}
                               className={`send-queue-item${it.pending ? ' send-queue-item--pending' : ''}`}
