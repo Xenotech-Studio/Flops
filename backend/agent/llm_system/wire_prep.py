@@ -349,31 +349,18 @@ def _system_content_to_user_text(content: Any) -> str:
 
 
 def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: Any) -> Any:
-    """本地严格模板模型（flops/ 资源节点 Ollama）：**保留开头单条 system**（角色设定 prompt），
-    把其余所有 system 消息**转成 isMeta user 消息**（内容原样——Flops 的 metadata system 本就是
-    "Message metadata (not user speech): ..." 这种 user 可读形态）。
+    """严格模板的 wire-only 适配：保留开头 system，其余转 isMeta user。
 
-    形态与 invoke_skill 的技能正文注入（flops_runner.on_step_end 的
-    ``{"role": "user", "content": ..., "isMeta": True}``）**同构**：role=user 让严格
-    chat_template 收得下，``isMeta: True`` 标明「这不是用户说的话、不给人看」——前端
-    (messageTransform.rawUserMessageIsMetaOnly) 判到 isMeta 就不入 UI。这些 metadata
-    本就不是给用户看的，转普通 user 会让它们变成「用户说的话」。
-
-    与 gateway 的 `_collapse_system_messages_for_ollama`（归并进后续消息）互补：转换更彻底——
-    转换后除首条外**没有任何 system**，任何严格度的 chat_template 都不会命中 system-position
-    的硬 raise。转换产生的连续 user 消息 Ollama/Qwen 模板照收（实测 200）。
-
-    注：本函数排在 build_llm_messages_with_read_pages_display_stripped 之后，只作用于**发往
-    模型的 wire 副本**（canonical 存储消息不经此处），故 isMeta 在这里
-    是「随手带上的正确形态」而非 UI 开关——真落到 UI 的那条 isMeta 由注入侧自己带。wire 上多带
-    一个非 OpenAI 键是安全的：消息此刻是纯 dict，网关 `_sanitize_body_for_ollama_proxy` 只剥
-    body 顶层字段、消息键原样转发，Ollama 兼容层对未知消息字段直接忽略。
-
-    门控：market_id（剥 owner）落在 flops/ | flopslocal/ 才转，其它模型（云端，容忍多/中段 system）
-    零拷贝原样返回。与 strip_image/materialize 同款：快扫→决定拷→只改需要改的。
-    keep_idx=0 仅当首条就是 system 时成立（Flops 规范首条恒为 system prompt）；无 leading system
-    时 keep_idx=-1 → 全部 system 转 user（0 条 system，对严格模板同样安全）。"""
-    if not _model_is_flops_local(model_id) or not isinstance(messages, list) or not messages:
+    历史函数名保留以兼容调用方。除 flops/、flopslocal/ 外，按实测精确 ID
+    扩展：2026-10-28 共绩国区 Qwen3.8-27B 拒绝非首 system。
+    同次测试共绩/优云按量 Qwen3.7 Max、DashScope Qwen Plus 均接受，
+    故不对 Qwen 全家或所有云模型统一降级 system 语义。
+    必须在 rescue 等所有消息注入之后调用，避免重新插入非首 system。
+    无需转换时返回原 list；有转换时仅复制被转换的消息，canonical 不变。
+    """
+    market = market_id_of((model_id or "").strip())
+    strict_cloud = market == "suanli-guochan/qwen/qwen3.8-27b"
+    if not (_model_is_flops_local(model_id) or strict_cloud) or not isinstance(messages, list) or not messages:
         return cast(Any, messages)
     messages = cast(List[Any], messages)
 

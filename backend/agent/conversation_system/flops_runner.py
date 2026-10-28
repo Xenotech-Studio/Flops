@@ -2380,9 +2380,6 @@ class FlopsRunner(Runner):
         )
         call_messages = strip_image_url_parts_for_nonvision_model(call_messages, model_for_user)
         call_messages = materialize_image_urls_as_base64_for_model(call_messages, model_for_user)
-        # 本地严格模板模型（flops/ Ollama，如 qwen3.8 模板硬 raise 非首 system）：保留首条 system、
-        # 其余 system 转 user（比 gateway 归并更彻底——转后除首条无任何 system）。云模型零拷贝跳过。
-        call_messages = convert_nonfirst_system_to_user_for_local_models(call_messages, model_for_user)
         call_messages = balance_tool_calls_for_wire(call_messages)
         # 静默救回注入（框架 apply_reply_rescue，wire-only）：放在全部 wire 整形
         # 之后，注入的 prefill/system 引导不被整形误伤；请求落盘日志因此也包含
@@ -2391,6 +2388,9 @@ class FlopsRunner(Runner):
         _rescue_wire = self.apply_reply_rescue({"messages": call_messages})
         call_messages = _rescue_wire.pop("messages")
         _rescue_overrides = _rescue_wire
+        # rescue 的 system_nudge 会追加 system：严格模板适配必须在所有注入之后，
+        # token 计量之前；后续 wire budget 只裁内容，不添加消息或改变角色。
+        call_messages = convert_nonfirst_system_to_user_for_local_models(call_messages, model_for_user)
 
         # 静默救回 prefill 步不带 tools（DeepSeek prefix 与 function call 互斥；
         # 救回步的唯一目的是把正文说出来，也确实不需要工具）。

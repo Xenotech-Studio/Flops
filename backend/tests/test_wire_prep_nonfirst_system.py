@@ -3,7 +3,7 @@
 
 钉四件事：
 
-1. **门控**：只有 flops/ | flopslocal/（剥 owner 后的 market_id）才转，云模型零拷贝返回；
+1. **门控**：flops/ | flopslocal/ 与已实测严格云模型才转，其余零拷贝返回；
 2. **保首条**：开头那条 system（角色设定 prompt）原样留在 index 0，不被转；
 3. **isMeta 形态**：转出来的消息 role=user + ``isMeta: True``，与 invoke_skill 的技能正文
    注入（flops_runner.on_step_end 的 ``{"role": "user", "content": ..., "isMeta": True}``）
@@ -156,6 +156,19 @@ def test_flopslocal_prefix_and_owner_namespace_gated_in():
         assert out is not msgs and _is_meta_user(out[1]), model
     print("test_flopslocal_prefix_and_owner_namespace_gated_in OK")
 
+
+def test_strict_cloud_id_and_tolerant_qwen_channels():
+    msgs = [{"role": "system", "content": "soul"}, {"role": "user", "content": "hi"},
+            {"role": "system", "content": "metadata"}]
+    for model in ("suanli-guochan/qwen/qwen3.8-27b", "owner:suanli-guochan/qwen/qwen3.8-27b"):
+        out = _convert(msgs, model)
+        assert out is not msgs and out[0] is msgs[0]
+        assert _is_meta_user(out[2])
+        assert msgs[2]["role"] == "system"
+        assert _convert(out, model) is out
+    for model in ("suanli/qwen/qwen3.7-max", "compshare/qwen3.7-max", "dashscope/qwen-plus",
+                  "suanli-guochan/qwen/qwen3.8-27b-other"):
+        assert _convert(msgs, model) is msgs
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
