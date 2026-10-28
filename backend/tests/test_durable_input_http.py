@@ -30,7 +30,7 @@ def test_two_devices_duplicate_post_and_legacy_delete_over_real_http(request, mo
     monkeypatch.setattr(server,'_spawn_send_queue_drain_run',spawn)
     app=FastAPI()
     names={'enqueue_send_message','get_send_queue','delete_send_queue_item_endpoint',
-           'cancel_durable_input','get_input_receipt'}
+           'cancel_durable_input','get_input_receipt','chat_stream'}
     for route in server.app.routes:
         if getattr(route,'name','') in names:
             app.add_api_route(route.path,route.endpoint,methods=list(route.methods))
@@ -62,6 +62,20 @@ def test_two_devices_duplicate_post_and_legacy_delete_over_real_http(request, mo
         assert len(call('GET','send_queue')['items'])==1
         assert call('POST','send_queue/same-logical-id/cancel',{})['cancelled']
         assert inbound.get(uid,cid,'same-logical-id')['state']=='cancelled'
+        def normal_post(device):
+            req=urllib.request.Request(f'http://127.0.0.1:{port}/api/conversations/{cid}/chat_v2',
+                data=json.dumps({'message':'ordinary input','client_msg_id':'normal-http'}).encode(),
+                headers={'Content-Type':'application/json','X-Flops-Device-Id':device},method='POST')
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=10) as response:
+                assert response.headers['X-Flops-Input-Id']=='normal-http'
+                frames=[json.loads(line[6:]) for line in response.read().decode().splitlines() if line.startswith('data: ')]
+                assert frames[0]['type']=='input_accepted'
+                assert frames[-1]['accepted_only'] is True
+                return frames[0]['receipt']
+        with ThreadPoolExecutor(2) as pool:
+            ordinary=list(pool.map(normal_post,['a','b']))
+        assert ordinary[0]==ordinary[1]
+        assert get_conn().execute('SELECT count(*) FROM conversation_inbound WHERE conversation_id=?',(cid,)).fetchone()[0]==2
         print(f'INPUT_HTTP_PASSED port={port} duplicate=1 legacy_delete=preserved explicit_cancel=retained')
     finally:
         probe.should_exit=True

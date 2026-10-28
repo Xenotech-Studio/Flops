@@ -1,10 +1,12 @@
+import { retainInput, inputOutboxFor, requireDurableProtocol } from '../utils/durableInput';
+import { mergePendingInputs, mergeDeliveredInput } from '../utils/inputOutbox.mjs';
 import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../utils/regenerateRequest.mjs';
 import UserMessageContent from '../flops-chat-ui/UserMessageContent.jsx';
 import '../flops-chat-ui/conversationReferences.css';
 import { ConversationReferencesProvider } from '../flops-chat-ui/ConversationReferences.jsx';
 import { createConversationRefsApi } from '../utils/conversationRefsApi.js';
 import { useComposerReferences, useConversationReferencePaste } from '../flops-chat-ui/useComposerReferences.js';
-import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT, requireReadableQueueMessage } from '../flops-chat-ui/flopsRefsState.js';
+import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT } from '../flops-chat-ui/flopsRefsState.js';
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import {
   formatContextComposerHoverDetail,
@@ -5772,12 +5774,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 {
                   // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
                   const _tc = normalizeQueueContent(data.content);
-                  const _tcText = extractQueueText(_tc);
-                  setMessages((prev) => [
-                    ...prev,
-                    { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' },
-                  ]);
-                  setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+                  setMessages((prev) => mergeDeliveredInput(prev, { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' }));
+                  setSendQueue((q) => q.filter((it) => it.id !== data.metadata?.client_msg_id));
                 }
                 localAssistantBlocks = [];
                 assistantMessageContent = '';
@@ -6273,6 +6271,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
     }
 
+    let pendingInputRecord = null;
+    if (!isContinueAgent) {
+      try {
+        pendingInputRecord = retainInput(API_BASE, currentConversationId, {
+          message: userMessage, ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+          ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+          _input_endpoint: 'chat_v2',
+        }, Boolean((currentConversationObj || conversation)?.encrypted));
+      } catch (error) { window.alert(error.message); setLoading(false); return; }
+    }
     if (!isContinueAgent && !isOverride) {
       for (const a of filesSnapshot) {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
@@ -6295,6 +6303,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!isContinueAgent) {
       /* 乐观追加：sidecar 字段（flops_refs）需要透到 metadata，否则气泡 chip 要等流结束拉 canonical 才出现 */
       const optimisticMeta = {
+        client_msg_id: pendingInputRecord?.id,
         ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
         // 仅用于即时显示；请求仍只发送 image_url，持久化信息由上传记录补齐。
         flops_attachments: readyItems.map((a) => ({ url: a.url, filename: a.filename, mime_type: a.mimeType })),
@@ -6429,6 +6438,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     }
                   } catch (e) { console.warn('[encrypted_chunk send] decrypt failed:', e?.message || e); continue; }
                 } else { console.warn('[encrypted_chunk send] no cached K_conv'); continue; }
+              }
+              if (data.type === 'input_accepted' && pendingInputRecord) {
+                pendingInputRecord.outbox.acknowledge(pendingInputRecord.scope, pendingInputRecord.id, data);
+                continue; // Admission control frames are not run-buffer cursor positions.
               }
               if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
                 replayFrom = data._replay_from;
@@ -6666,12 +6679,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 {
                   // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
                   const _tc = normalizeQueueContent(data.content);
-                  const _tcText = extractQueueText(_tc);
-                  setMessages((prev) => [
-                    ...prev,
-                    { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' },
-                  ]);
-                  setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+                  setMessages((prev) => mergeDeliveredInput(prev, { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' }));
+                  setSendQueue((q) => q.filter((it) => it.id !== data.metadata?.client_msg_id));
                 }
                 localAssistantBlocks = [];
                 assistantMessageContent = '';
@@ -6791,7 +6800,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 if (data.send_queue_pending > 0) pendingAutoFireQueueRef.current = true;
 
                 /* 继续生成时流已并入最后一条 assistant，勿再追一条，避免与拉全量重复 */
-                if (!isContinueAgent) {
+                if (!isContinueAgent && !data.accepted_only) {
                   setMessages((prev) => [
                     ...prev,
                     {
@@ -6857,6 +6866,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             }
           }
         }
+        let durableRecord = null;
+        if (!isReconnect && !isContinueAgent) {
+          durableRecord = pendingInputRecord;
+          requestPayload.client_msg_id = durableRecord.id;
+          await requireDurableProtocol(API_BASE, streamConvId, getAuthHeaders(), streamAc.signal);
+        }
         Object.assign(requestPayload, await conversationRefsApi.prepare(requestPayload.flops_refs, streamConvId));
         let response;
         try {
@@ -6874,6 +6889,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           if (reconnectAttempt > CHAT_V2_RECONNECT_MAX) throw new Error('流重连次数已达上限（fetch）');
           await new Promise((r) => setTimeout(r, CHAT_V2_RECONNECT_DELAY_MS));
           continue;
+        }
+        if (durableRecord && response.headers.get('X-Flops-Input-Id') === durableRecord.id) {
+          durableRecord.outbox.acknowledge(durableRecord.scope, durableRecord.id,
+            { protocol: 2, receipt: { client_msg_id: durableRecord.id } });
         }
         if (!response.ok) {
           const failure = await response.clone().json().catch(() => ({}));
@@ -7609,12 +7628,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     {
                       // content 原样进消息（数组含 image_url 段时用户气泡才出得来图）；去重比对用抽出的纯文本
                       const _tc = normalizeQueueContent(data.content);
-                      const _tcText = extractQueueText(_tc);
-                      setMessages((prev) => [
-                        ...prev,
-                        { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' },
-                      ]);
-                      setSendQueue((q) => q.filter((it) => it.text !== _tcText));
+                      setMessages((prev) => mergeDeliveredInput(prev, { role: 'user', content: _tc, metadata: data.metadata || {}, arrival: 'trigger' }));
+                      setSendQueue((q) => q.filter((it) => it.id !== data.metadata?.client_msg_id));
                     }
                     localAssistantBlocks = [];
                     assistantMessageContent = '';
@@ -7891,7 +7906,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
           headers: getAuthHeaders(),
         });
-        if (!res.ok || conversationIdRef.current !== id) return;
+        if (conversationIdRef.current !== id) return;
+        if (!res.ok) throw new Error('queue unavailable');
         const data = await res.json();
         const items = Array.isArray(data.items) ? data.items : [];
         let decItems = items;
@@ -7907,17 +7923,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         } catch {
           /* 解密失败则原样（密文）显示兜底 */
         }
-        setSendQueue(
+        const local = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted))
+          .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, content: record.payload.message,
+            text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
+        setSendQueue(mergePendingInputs(
           decItems.map((m, idx) => ({
             id: items[idx]?.id,
             // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
             content: normalizeQueueContent(m.content),
-            text: extractQueueText(m.content),
+            text: m.state === 'waiting_key' ? '等待密钥，解锁后继续投递' : extractQueueText(m.content),
+            waiting_key: m.state === 'waiting_key',
             metadata: m.metadata,
           })),
-        );
+          local,
+        ));
       } catch {
-        /* ignore */
+        try {
+          const local = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted))
+            .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, content: record.payload.message,
+              text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
+          if (conversationIdRef.current === id) setSendQueue((current) => mergePendingInputs(current, local));
+        } catch { /* Encrypted drafts remain stored until their key is available. */ }
       }
     },
     [authenticated, getAuthHeaders],
@@ -7930,7 +7956,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       try {
         const body = { drain_only: true };
         const kc = getCachedKConv(id);
-        if (kc) body.k_conv_wire = wrapKConvForWire(kc, await getTransportPubkey());
+        const aid = String(conversationRef.current?.bound_agent_id || '');
+        const ka = aid ? _resolveKAgentForSend(conversationRef.current, aid) : null;
+        if (kc || ka) {
+          const pub = await getTransportPubkey();
+          if (kc) body.k_conv_wire = wrapKConvForWire(kc, pub);
+          if (ka) body.k_agent_wire = wrapKAgentForWire(ka, pub);
+        }
         await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
           method: 'POST', headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
         });
@@ -7941,6 +7973,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [authenticated, getAuthHeaders, getTransportPubkey],
   );
+  useEffect(() => {
+    if (!streaming && sendQueue.length > 0) void claimSendQueueHead(conversationId);
+  }, [streaming, sendQueue.length, conversationId, claimSendQueueHead]);
   /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。
    *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
@@ -7971,10 +8006,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     try { refCredentials = await conversationRefsApi.prepare(refsSnapshot, id); }
     catch (error) { queueSubmitPendingRef.current = false; window.alert(error.message); return; }
     if (conversationIdRef.current !== id) { queueSubmitPendingRef.current = false; return; }
-    const tempId = `tmp-${Date.now()}`;
+    let durableRecord;
+    try {
+      durableRecord = retainInput(API_BASE, id, { message: outbound, flops_refs: refsSnapshot }, Boolean(conversationRef.current?.encrypted));
+    } catch (error) {
+      queueSubmitPendingRef.current = false;
+      window.alert(error.message);
+      return;
+    }
+    const tempId = durableRecord.id;
     setSendQueue((q) => [...q, { id: tempId, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot }, pending: true }]);
 
     const body = {
+      client_msg_id: tempId,
       message: outbound,
       ...refCredentials,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
@@ -7995,6 +8039,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       console.warn('[send_queue] wrap K_conv/K_agent failed:', e?.message || e);
     }
     try {
+      await requireDurableProtocol(API_BASE, id, getAuthHeaders());
       const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
         method: 'POST',
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
@@ -8002,6 +8047,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       });
       if (!res.ok) { const failure = await res.json().catch(() => ({})); throw new Error(failure.detail?.message || failure.detail || `enqueue ${res.status}`); }
       const data = await res.json();
+      durableRecord.outbox.acknowledge(durableRecord.scope, tempId, data);
       if (!isOverride && conversationIdRef.current === id
         && (composerRef.current?.getText() || '').trim() === editorText
         && JSON.stringify(composerRef.current?.getRefKeys() || []) === JSON.stringify(editorRefKeys)) {
@@ -8014,7 +8060,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot } } : it)),
       );
     } catch (e) {
-      setSendQueue((q) => q.filter((it) => it.id !== tempId));
+      setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       window.alert(e?.message || '入队失败，请重试');
       console.warn('[send_queue] enqueue failed:', e?.message || e);
     } finally { queueSubmitPendingRef.current = false; }
@@ -8028,22 +8074,57 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
-  const deleteQueueItem = useCallback(
-    async (itemId) => {
-      const id = conversationIdRef.current;
-      setSendQueue((q) => q.filter((it) => it.id !== itemId));
-      if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
-      try {
-        await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders(),
-        });
-      } catch {
-        /* ignore */
+  const retryPendingInput = useCallback(async (item) => {
+    const cid = conversationIdRef.current;
+    const outbox = inputOutboxFor(cid, Boolean(conversationRef.current?.encrypted));
+    const scope = `${API_BASE}:${cid}`;
+    const record = outbox.list(scope).find((entry) => entry.id === item.id);
+    if (!record) return;
+    try {
+      await requireDurableProtocol(API_BASE, cid, getAuthHeaders());
+      const body = { ...record.payload, client_msg_id: record.id,
+        ...await conversationRefsApi.prepare(record.payload.flops_refs, cid) };
+      const kc = getCachedKConv(cid);
+      const aid = String(conversationRef.current?.bound_agent_id || '');
+      const ka = aid ? _resolveKAgentForSend(conversationRef.current, aid) : null;
+      if (kc || ka) {
+        const pub = await getTransportPubkey();
+        if (kc) body.k_conv_wire = wrapKConvForWire(kc, pub);
+        if (ka) body.k_agent_wire = wrapKAgentForWire(ka, pub);
       }
-    },
-    [getAuthHeaders],
-  );
+      const endpoint = record.payload._input_endpoint === 'chat_v2' ? 'chat_v2' : 'send_queue';
+      delete body._input_endpoint;
+      const response = await fetch(`${API_BASE}/conversations/${cid}/${endpoint}`, {
+        method: 'POST', headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (endpoint === 'chat_v2' && response.headers.get('X-Flops-Input-Id') === record.id) {
+        outbox.acknowledge(scope, record.id, { protocol: 2, receipt: { client_msg_id: record.id } });
+        await response.body?.cancel();
+        await fetchSendQueue(cid);
+        return;
+      }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || '重试失败，消息已保留');
+      outbox.acknowledge(scope, record.id, data);
+      await fetchSendQueue(cid);
+    } catch (error) { window.alert(error.message); }
+  }, [conversationRefsApi, getAuthHeaders, getTransportPubkey, fetchSendQueue]);
+  const deleteQueueItem = useCallback(async (itemId) => {
+    const cid = conversationIdRef.current;
+    if (!cid || !itemId) return;
+    try {
+      const response = await fetch(`${API_BASE}/conversations/${cid}/send_queue/${itemId}/cancel`, {
+        method: 'POST', headers: getAuthHeaders(),
+      });
+      const data = await response.json();
+      // No receipt yet: cancelling only the local draft is an explicit user action.
+      const outbox = inputOutboxFor(cid, Boolean(conversationRef.current?.encrypted));
+      const local = outbox.list(`${API_BASE}:${cid}`).some((it) => it.id === itemId);
+      if (!response.ok || (!data.cancelled && (!local || data.receipt))) throw new Error('消息已投递，无法取消；请刷新状态');
+      outbox.discard(`${API_BASE}:${cid}`, itemId);
+      setSendQueue((items) => items.filter((it) => it.id !== itemId));
+    } catch (error) { window.alert(error.message); }
+  }, [getAuthHeaders]);
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run。 */
   const injectQueueItem = useCallback(
     async (itemId) => {
@@ -9106,6 +9187,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             >
                               <span className="send-queue-text"><UserMessageContent content={it.text || '（空）'} metadata={it.metadata} /></span>
                               <div className="send-queue-actions">
+                                {it.local_pending ? <button type="button" onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
+                                {it.waiting_key ? <button type="button" onClick={() => claimSendQueueHead(conversationId)}>供钥并继续</button> : null}
                                 {streaming ? (
                                   <button
                                     type="button"
