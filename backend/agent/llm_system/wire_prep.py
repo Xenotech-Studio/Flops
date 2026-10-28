@@ -320,17 +320,6 @@ def materialize_image_urls_as_base64_for_model(messages: Any, model_id: Any) -> 
     return out
 
 
-# 「只允许开头单条 system」的本地 Ollama 模型（qwen3.8 等，GGUF 内嵌 Jinja chat_template 里有硬
-# `raise_exception('System message must be at the beginning.')`；老 qwen3.5 走 Ollama 内置 Go 渲染器
-# 故不报）。按 market_id 剥 owner 后判定，与 _model_requires_base64_image 同口径。
-_FLOPS_LOCAL_MARKET_PREFIXES = ("flops/", "flopslocal/")
-
-
-def _model_is_flops_local(model_id: Any) -> bool:
-    market = market_id_of((model_id or "").strip())
-    return market.startswith(_FLOPS_LOCAL_MARKET_PREFIXES)
-
-
 def _system_content_to_user_text(content: Any) -> str:
     """system.content → 纯文本（str 原样；list 取 text block 拼接；其余 str()）。转 user 消息用。"""
     if content is None:
@@ -348,8 +337,16 @@ def _system_content_to_user_text(content: Any) -> str:
     return str(content)
 
 
+# 2026-10-28：本地 Ollama 严格模板沿用口级保护。
+# 云端同口不一致：国区 Qwen3.8 拒绝，MiniMax/MinerU 接受；优云按量
+# glm-5.3-flash、DeepSeek V4.1 Flash（含 1017）、Qwen3.7 Max 接受。
+# compshare/z-ai/glm-5.3-flash 是无效 ID（400 not support for model），不是模板证据。
+_NONFIRST_SYSTEM_INTOLERANT_PREFIXES = ("flops/", "flopslocal/")
+_NONFIRST_SYSTEM_INTOLERANT_MODEL_IDS = frozenset({"suanli-guochan/qwen/qwen3.8-27b"})
+
+
 def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: Any) -> Any:
-    """严格模板的 wire-only 适配：保留开头 system，其余转 isMeta user。
+    """严格模板的 wire-only 适配：保留开头 system，其余转 user；不向供应商添加 UI 标记。
 
     历史函数名保留以兼容调用方。除 flops/、flopslocal/ 外，按实测精确 ID
     扩展：2026-10-28 共绩国区 Qwen3.8-27B 拒绝非首 system。
@@ -359,8 +356,8 @@ def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: An
     无需转换时返回原 list；有转换时仅复制被转换的消息，canonical 不变。
     """
     market = market_id_of((model_id or "").strip())
-    strict_cloud = market == "suanli-guochan/qwen/qwen3.8-27b"
-    if not (_model_is_flops_local(model_id) or strict_cloud) or not isinstance(messages, list) or not messages:
+    strict = market.startswith(_NONFIRST_SYSTEM_INTOLERANT_PREFIXES) or market in _NONFIRST_SYSTEM_INTOLERANT_MODEL_IDS
+    if not strict or not isinstance(messages, list) or not messages:
         return cast(Any, messages)
     messages = cast(List[Any], messages)
 
@@ -378,7 +375,8 @@ def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: An
             nm = dict(m)
             nm["role"] = "user"
             nm["content"] = _system_content_to_user_text(m.get("content"))
-            nm["isMeta"] = True  # 与 invoke_skill 注入同字段名/同形态：非用户口吻、前端不渲染
+            # wire-only：canonical/UI 不经过这里；LiteLLM 会透传未知消息字段。
+            nm.pop("isMeta", None)
             out.append(nm)
         else:
             out.append(m)
