@@ -15,11 +15,9 @@ from agent.llm_system.thinking_config import (
     thinking_kwargs_smart,
 )
 
-# default 精选 ID（含两款待部署/授权模型）、人民币价格及明确窗口。
+# default 精选可用 ID、人民币价格及明确窗口。
 # None 表示待确认。
 MODELS = [
-    ("deepseek/deepseek-v4-pro", (9, 27), None, "unverified_no_knob"),
-    ("tencent/hy3-preview", (1.2, 4), None, "unverified_no_knob"),
     ("z-ai/glm-5.2", (8, 28.0), 1000000, "unverified_no_knob"),
     ("z-ai/glm-5.3", (8, 28.0), None, "unverified_no_knob"),
     ("z-ai/glm-5.3-flash", (0.8, 2.8), None, "unverified_no_knob"),
@@ -139,11 +137,19 @@ def test_suanli_probe_surfaces_upstream_failure(monkeypatch):
 
 
 def test_suanli_catalog_contains_only_selected_ids():
-    assert len(MODELS) == 9
+    assert len(MODELS) == 7
     expected = {"suanli/" + row[0] for row in MODELS}
     actual = {mid for mid in catalog.AVAILABLE_LITELLM_MODEL_MAP.values() if mid.startswith("suanli/")}
     assert actual == expected
-    assert {mid for mid in catalog.MODEL_PRICE_REFERENCE if mid.startswith("suanli/")} == expected
+    # 下架模型仅保留历史账单价格，不得重新出现在可选目录。
+    retired_prices = {
+        "suanli/deepseek/deepseek-v4-pro": {"input": 1.25, "output": 3.75},
+        "suanli/tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},
+    }
+    assert actual.isdisjoint(retired_prices)
+    assert {mid for mid in catalog.MODEL_PRICE_REFERENCE if mid.startswith("suanli/")} == expected | retired_prices.keys()
+    for mid, price in retired_prices.items():
+        assert catalog.MODEL_PRICE_REFERENCE[mid] == price
     assert {mid: value for mid, value in catalog.MODEL_CONTEXT_WINDOW.items() if mid.startswith("suanli/")} == {"suanli/" + row[0]: row[2] for row in MODELS if row[2] is not None}
 
 

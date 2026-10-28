@@ -111,11 +111,9 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "共绩·国区 · Qwen3.8 27B": "suanli-guochan/qwen/qwen3.8-27b",
     "共绩·国区 · MiniMax M2.5 AWQ": "suanli-guochan/minimax/minimax-m2.5-awq",
     "共绩·国区 · MinerU 2.5 Pro（OCR）": "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b",
-    # 共绩纯 BYOK：2026-10-28 default 分组用户精选 9 款。
-    # 分组互斥；/v1/models 列出不等于可调用，按用户要求保留两款尚无渠道或需单独授权的模型，见逐项注释。
+    # 共绩纯 BYOK：2026-10-28 default 分组用户精选 7 款。
+    # 分组互斥；/v1/models 列出不等于可调用，已移除无渠道的 V4 Pro 和授权失败的 HY3 Preview。
     # 视觉/thinking 能力仍待专项实测。
-    "共绩 API · DeepSeek V4 Pro": "suanli/deepseek/deepseek-v4-pro",  # 实测无渠道，待平台部署
-    "共绩 API · Tencent HY3 Preview": "suanli/tencent/hy3-preview",  # 实测需单独授权
     "共绩 API · GLM 5.2": "suanli/z-ai/glm-5.2",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · GLM 5.3": "suanli/z-ai/glm-5.3",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · GLM 5.3 Flash": "suanli/z-ai/glm-5.3-flash",  # 2026-10-28 双 key 交叉实测可达
@@ -251,8 +249,8 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
 MODEL_PRICE_REFERENCE: Dict[str, Any] = {
-    "suanli/deepseek/deepseek-v4-pro": {"input": 1.2500, "output": 3.7500},  # 原 default 广场快照 9/27 元/M，1 USD = 7.2 CNY
-    "suanli/tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},  # 官网价格页 1.2/4 元/M，1 USD = 7.2 CNY
+    "suanli/deepseek/deepseek-v4-pro": {"input": 1.2500, "output": 3.7500},  # 已下架，保留供历史账单；原 default 广场快照 9/27 元/M，1 USD = 7.2 CNY
+    "suanli/tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},  # 已下架，保留供历史账单；官网价格页 1.2/4 元/M，1 USD = 7.2 CNY
     # 国产专区：2026-10-28 /maas/api/pricing 返回 model_ratio=0、guochan 倍率=1。
     "suanli-guochan/deepseek/deepseek-v4-flash-0731-free": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
     "suanli-guochan/qwen/qwen3.8-27b": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
