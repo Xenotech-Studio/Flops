@@ -7922,55 +7922,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     },
     [authenticated, getAuthHeaders],
   );
-  /** 兜底续发：原子地认领待发队首（GET 取队首 → DELETE 该 id；DELETE 仅胜者返回 removed=true，
-   *  天然多端互斥）。返回 { id, text, refs } 供调用方用 sendMessage override 起新 run 发出；
-   *  队列空 / 认领失败（被别端抢先）/ 无 id 返回 null。content 用本机 K_conv 解密成明文，
-   *  完整解密并检查后才认领，refs 取自解密后的 metadata.flops_refs。 */
+  // A client may wake the server consumer, but never claim or remove queued input.
   const claimSendQueueHead = useCallback(
     async (cid) => {
       const id = String(cid || conversationIdRef.current || '');
       if (!id || !authenticated) return null;
       try {
-        const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
-          headers: getAuthHeaders(),
+        const body = { drain_only: true };
+        const kc = getCachedKConv(id);
+        if (kc) body.k_conv_wire = wrapKConvForWire(kc, await getTransportPubkey());
+        await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
+          method: 'POST', headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
         });
-        if (!res.ok || conversationIdRef.current !== id) return null;
-        const data = await res.json();
-        const items = Array.isArray(data.items) ? data.items : [];
-        if (items.length === 0) return null;
-        const raw = items[0];
-        const headId = raw?.id;
-        if (!headId) return null;
-        let decoded;
-        try {
-          const fake = {
-            ...conversationRef.current,
-            id,
-            messages: [{ ...raw }],
-          };
-          decryptIncomingMessagesIfNeeded(fake);
-          decoded = requireReadableQueueMessage(fake.messages[0]);
-        } catch (error) {
-          alert(error.message);
-          return null;
-        }
-        if (conversationIdRef.current !== id) return null;
-        const del = await fetch(`${API_BASE}/conversations/${id}/send_queue/${headId}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders(),
-        });
-        const dj = await del.json().catch(() => ({}));
-        if (!dj.removed) return null; // 被别端 / 别路径抢先认领
-        setSendQueue((q) => q.filter((it) => it.id !== headId));
-        const content = normalizeQueueContent(decoded.content);
-        const text = extractQueueText(content);
-        const refs = Array.isArray(decoded.metadata?.flops_refs) ? decoded.metadata.flops_refs : undefined;
-        return { id: headId, content, text, refs };
       } catch {
-        return null;
+        // Input remains owned by the server; a later notification can retry.
       }
+      return null;
     },
-    [authenticated, getAuthHeaders],
+    [authenticated, getAuthHeaders, getTransportPubkey],
   );
   /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。
    *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
