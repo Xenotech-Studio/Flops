@@ -71,6 +71,7 @@ def _detect_thinking_profile(model_id: str) -> str:
       - ``dashscope_qwen3_on``：DashScope enable_thinking
       - ``thinking_enabled_block``：``{"thinking": {"type": "enabled"}}`` 投递（DeepSeek / GLM）
       - ``always_on_no_knob``：模型永远思考，不传参数（MiniMax M2 / Kimi K2.6 / Magistral / Qwen3-Thinking）
+      - ``unverified_no_knob``：网关行为待实测，不发送参数、不提供档位
       - ``no_thinking_support``：模型不支持思考，传任何相关参数会 4xx，返回 {}
       - ``effort_default``：发 reasoning_effort + drop_params，让 litellm 自处理
     """
@@ -133,6 +134,11 @@ def _detect_thinking_profile(model_id: str) -> str:
         if "qwen" in inner:
             return "always_on_no_knob"
         return "effort_default"
+
+    # 共绩专属保守档案：网关行为待实测，不发送任何 thinking 参数。
+    # 未知不等于不支持或永远开启；也不沿用其他供应商的同族档案。
+    if mid.startswith("suanli/"):
+        return "unverified_no_knob"
 
     # 优云智算 ModelVerse：同样转发多家底模，但与上面 Coding Plan **不是同一网关**，实测
     # 行为不完全一致，按各自实测结果分别归档，不假设两个产品线共享档案。
@@ -326,7 +332,7 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     # 又不偏激，且对各家上游都"能接住、不踩雷"。
     if mid.startswith("openrouter/"):
         inner = mid[len("openrouter/"):]
-        if profile in ("no_thinking_support", "always_on_no_knob"):
+        if profile in ("no_thinking_support", "always_on_no_knob", "unverified_no_knob"):
             return {}
         if intent == "off":
             return {"extra_body": {"reasoning": {"enabled": False}}}
@@ -439,7 +445,7 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
             return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {}
 
-    if profile == "no_thinking_support":
+    if profile in ("no_thinking_support", "unverified_no_knob"):
         return {}
 
     # ---- effort_default：OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等 ----
@@ -487,7 +493,7 @@ def default_thinking_strength_for_model(
       - 未识别 → None
     """
     profile = _detect_thinking_profile(model_id)
-    if profile in ("no_thinking_support", "always_on_no_knob"):
+    if profile in ("no_thinking_support", "always_on_no_knob", "unverified_no_knob"):
         return None
     if isinstance(measured, dict):
         _th = measured.get("thinking")
@@ -581,7 +587,7 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
     profile = _detect_thinking_profile(model_id)
     if mid.startswith("openrouter/"):
         inner = mid[len("openrouter/"):]
-        if profile == "no_thinking_support":
+        if profile in ("no_thinking_support", "unverified_no_knob"):
             return []
         if profile == "always_on_no_knob":
             return ["always-on (不可关)"]
@@ -621,7 +627,7 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
         return ["enabled", "disabled"]
     if profile == "always_on_no_knob":
         return ["always-on (不可关)"]
-    if profile == "no_thinking_support":
+    if profile in ("no_thinking_support", "unverified_no_knob"):
         return []
     # effort_default
     return ["low", "medium", "high", "disabled"]
