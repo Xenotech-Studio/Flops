@@ -22,6 +22,7 @@ rename keys when migrating reads off Redis.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 import sqlite3
 import threading
 from typing import Any, Dict, cast
@@ -258,7 +259,7 @@ def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
 # Public API
 # ---------------------------------------------------------------------------
 
-def save_message(msg: dict[str, Any]) -> None:
+def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None = None) -> None:
     """Full-row upsert. ``msg`` must include:
 
       - ``_msg_id`` (non-empty str)
@@ -354,7 +355,7 @@ def save_message(msg: dict[str, Any]) -> None:
     # is_canonical：默认 1（当前有效消息）；仅显式传 0 才算 orphan（回填旧版本时用）。
     is_canonical_int = 0 if msg.get("is_canonical") == 0 else 1
 
-    with transaction() as conn:
+    with (nullcontext(connection) if connection is not None else transaction()) as conn:
         # canonical 写：先把同位（conv, msg_index）的另一条 canonical 旧行降级为 orphan，
         # 而不是让 INSERT OR REPLACE 撞部分唯一索引把它删掉——这是「保留旧版本」的关键。
         # msg_id 相同的本行不降级（下面 OR REPLACE 原地更新它，is_canonical 保持 1）。
