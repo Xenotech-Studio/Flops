@@ -106,20 +106,22 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "优云 Coding · DeepSeek V4 Flash Vision Exp": "compshare-coding/deepseek-v4-flash-vision-exp",
     "优云 Coding · Qwen3.8 27B": "compshare-coding/Qwen3.8-27B",
     "优云 Coding · GLM-5.3 Flash": "compshare-coding/glm-5.3-flash",
-    # 共绩纯 BYOK：2026-10-28 default 分组清单，经用户双 key 交叉实测收窄为 12 个。
-    # 分组互斥；/v1/models 列出不等于可调用，五个无渠道/授权失败模型不纳入。
+    # 国产专区：2026-10-28 用户实测可达；多模态/OCR 输入能力待专项验证。
+    "共绩·国区 · DeepSeek V4 Flash 0731 Free": "suanli-guochan/deepseek/deepseek-v4-flash-0731-free",
+    "共绩·国区 · Qwen3.8 27B": "suanli-guochan/qwen/qwen3.8-27b",
+    "共绩·国区 · MiniMax M2.5 AWQ": "suanli-guochan/minimax/minimax-m2.5-awq",
+    "共绩·国区 · MinerU 2.5 Pro（OCR）": "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b",
+    # 共绩纯 BYOK：2026-10-28 default 分组用户精选 9 款。
+    # 分组互斥；/v1/models 列出不等于可调用，按用户要求保留两款尚无渠道或需单独授权的模型，见逐项注释。
     # 视觉/thinking 能力仍待专项实测。
+    "共绩 API · DeepSeek V4 Pro": "suanli/deepseek/deepseek-v4-pro",  # 实测无渠道，待平台部署
+    "共绩 API · Tencent HY3 Preview": "suanli/tencent/hy3-preview",  # 实测需单独授权
     "共绩 API · GLM 5.2": "suanli/z-ai/glm-5.2",  # 2026-10-28 双 key 交叉实测可达
-    "共绩 API · GLM 5": "suanli/z-ai/glm-5",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · GLM 5.3": "suanli/z-ai/glm-5.3",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · GLM 5.3 Flash": "suanli/z-ai/glm-5.3-flash",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · DeepSeek V4 Flash": "suanli/deepseek/deepseek-v4-flash",  # 2026-10-28 双 key 交叉实测可达
-    "共绩 API · DeepSeek V4 Flash 0731": "suanli/deepseek/deepseek-v4-flash-0731",  # 2026-10-28 双 key 交叉实测可达
-    "共绩 API · DeepSeek V4 Pro 0813": "suanli/deepseek/deepseek-v4-pro-0813",  # 2026-10-28 双 key 交叉实测可达
-    "共绩 API · DeepSeek V4.1 Flash": "suanli/deepseek/deepseek-v4.1-flash",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · DeepSeek V4.1 Flash 1017": "suanli/deepseek/deepseek-v4.1-flash-1017",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · Kimi K3": "suanli/moonshotai/kimi-k3",  # 2026-10-28 双 key 交叉实测可达
-    "共绩 API · Kimi K2.6": "suanli/moonshotai/kimi-k2.6",  # 2026-10-28 双 key 交叉实测可达
     "共绩 API · Qwen3.7 Max": "suanli/qwen/qwen3.7-max",  # 2026-10-28 双 key 交叉实测可达
     # --- 优云智算（compshare）ModelVerse（按 token 计费，需配置 COMPSHARE_API_KEY；与上面
     # Coding Plan 是并行产品线：不同域名/不同 key 体系）---
@@ -249,21 +251,23 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
 # 模型价格参考（仅供参考，实际价格以供应商实时为准）。
 # value: 0 = 免费；dict = 按量计费，input/output 为美元/百万 tokens（$/M）
 MODEL_PRICE_REFERENCE: Dict[str, Any] = {
+    "suanli/deepseek/deepseek-v4-pro": {"input": 1.2500, "output": 3.7500},  # 原 default 广场快照 9/27 元/M，1 USD = 7.2 CNY
+    "suanli/tencent/hy3-preview": {"input": 0.1667, "output": 0.5556},  # 官网价格页 1.2/4 元/M，1 USD = 7.2 CNY
+    # 国产专区：2026-10-28 /maas/api/pricing 返回 model_ratio=0、guochan 倍率=1。
+    "suanli-guochan/deepseek/deepseek-v4-flash-0731-free": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
+    "suanli-guochan/qwen/qwen3.8-27b": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
+    "suanli-guochan/minimax/minimax-m2.5-awq": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
+    "suanli-guochan/mineru/mineru2.5-pro-2604-1.2b": 0,  # 国产专区，免费渠道（用户实测确认 + 模型广场标价 0）
     # 共绩 default：2026-10-28 模型广场 /maas/api/pricing，1 USD = 7.2 CNY。
     # 页面公式：输入元/M=model_ratio*2，输出=输入*completion_ratio，default group_ratio=1。
     # V4 Flash 当前广场 2/8 与官网静态页 1/2 不同，采用广场当前计价。
     # 0 仅为未知价格占位，不表示免费；不将同族版本价格相互套用。
     "suanli/z-ai/glm-5.2": {"input": 1.1111, "output": 3.8889},  # 人民币 8/28 元/M
-    "suanli/z-ai/glm-5": {"input": 0.8333, "output": 3.0556},  # 人民币 6/22 元/M
     "suanli/z-ai/glm-5.3": {"input": 1.1111, "output": 3.8889},  # 人民币 8/28 元/M
     "suanli/z-ai/glm-5.3-flash": {"input": 0.1111, "output": 0.3889},  # 人民币 0.8/2.8 元/M
     "suanli/deepseek/deepseek-v4-flash": {"input": 0.2778, "output": 1.1111},  # 人民币 2/8 元/M
-    "suanli/deepseek/deepseek-v4-flash-0731": {"input": 0.4167, "output": 1.2500},  # 人民币 3/9 元/M
-    "suanli/deepseek/deepseek-v4-pro-0813": {"input": 1.2500, "output": 3.7500},  # 人民币 9/27 元/M
-    "suanli/deepseek/deepseek-v4.1-flash": {"input": 0.2778, "output": 1.1111},  # 人民币 2/8 元/M
     "suanli/deepseek/deepseek-v4.1-flash-1017": {"input": 0.2778, "output": 1.1111},  # 人民币 2/8 元/M
     "suanli/moonshotai/kimi-k3": {"input": 2.7778, "output": 13.8889},  # 人民币 20/100 元/M
-    "suanli/moonshotai/kimi-k2.6": {"input": 0.9028, "output": 3.7500},  # 人民币 6.5/27 元/M
     "suanli/qwen/qwen3.7-max": {"input": 1.6667, "output": 5.0000},  # 人民币 12/36 元/M
 
     # 免费 / 名义免费（0 = 免费；:free 模型）
@@ -479,13 +483,11 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
 # 键为 market_id（不含 owner）。查不到时按「家族前缀」最长匹配（见 manual_context_window），
 # 仍无则回退 litellm→默认。前缀兜底只会低估不会高估（取家族保守窗口），因此不会引入超限风险。
 MODEL_CONTEXT_WINDOW: Dict[str, int] = {
+    # 国产专区四款网关窗口未公布，留空走默认 200k；不套用底模窗口。
     # 共绩：仅采用 2026-10-28 模型广场对应 ID 描述明确给出的 1M 窗口，未做边界实测。
     # 其余 default 模型窗口待确认，不填家族前缀，沿用现有默认兜底。
     "suanli/z-ai/glm-5.2": 1_000_000,
     "suanli/deepseek/deepseek-v4-flash": 1_000_000,
-    "suanli/deepseek/deepseek-v4-flash-0731": 1_000_000,
-    "suanli/deepseek/deepseek-v4-pro-0813": 1_000_000,
-    "suanli/deepseek/deepseek-v4.1-flash": 1_000_000,
     "suanli/moonshotai/kimi-k3": 1_000_000,
     # --- DeepSeek 官方直连（docs：V4 / V4.1 Flash=1M，V3 系=128K）---
     "deepseek/deepseek-v4-pro": 1_000_000,
@@ -654,7 +656,7 @@ def manual_context_window(model_id: str) -> Optional[int]:
     if isinstance(v, int) and v > 0:
         return v
     # 共绩按网关精确 ID 确认窗口；未确认的日期版本不得继承基础版窗口。
-    if market.startswith("suanli/"):
+    if market.startswith(("suanli/", "suanli-guochan/")):
         return None
     best_key = ""
     for k in MODEL_CONTEXT_WINDOW:
@@ -889,6 +891,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("compshare-coding", "优云智算 Coding Plan（套餐）"),
     ("compshare", "优云智算 模型 API（按量）"),
     ("suanli", "共绩算力 API（按量）"),
+    ("suanli-guochan", "共绩算力 · 国产专区"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -945,6 +948,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "zhipu"
     if mid.startswith("compshare-coding/"):
         return "compshare-coding"
+    if mid.startswith("suanli-guochan/"):
+        return "suanli-guochan"
     if mid.startswith("suanli/"):
         return "suanli"
     if mid.startswith("compshare/"):

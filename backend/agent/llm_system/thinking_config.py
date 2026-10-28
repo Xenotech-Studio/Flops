@@ -137,7 +137,7 @@ def _detect_thinking_profile(model_id: str) -> str:
 
     # 共绩专属保守档案：网关行为待实测，不发送任何 thinking 参数。
     # 未知不等于不支持或永远开启；也不沿用其他供应商的同族档案。
-    if mid.startswith("suanli/"):
+    if mid.startswith(("suanli/", "suanli-guochan/")):
         return "unverified_no_knob"
 
     # 优云智算 ModelVerse：同样转发多家底模，但与上面 Coding Plan **不是同一网关**，实测

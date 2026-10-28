@@ -35,6 +35,7 @@ try:
         _config, "COMPSHARE_CODING_API_KEY", os.getenv("COMPSHARE_CODING_API_KEY", "")
     )
     _SUANLI_API_KEY = getattr(_config, "SUANLI_API_KEY", os.getenv("SUANLI_API_KEY", ""))
+    _SUANLI_GUOCHAN_API_KEY = getattr(_config, "SUANLI_GUOCHAN_API_KEY", os.getenv("SUANLI_GUOCHAN_API_KEY", ""))
     _COMPSHARE_API_KEY = getattr(_config, "COMPSHARE_API_KEY", os.getenv("COMPSHARE_API_KEY", ""))
 except ImportError:
     # 与 try 分支同名重赋值：二选一的模块加载期一次性初始化，非运行时可变状态
@@ -48,6 +49,7 @@ except ImportError:
     _ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _COMPSHARE_CODING_API_KEY = os.getenv("COMPSHARE_CODING_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _SUANLI_API_KEY = os.getenv("SUANLI_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
+    _SUANLI_GUOCHAN_API_KEY = os.getenv("SUANLI_GUOCHAN_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
     _COMPSHARE_API_KEY = os.getenv("COMPSHARE_API_KEY", "")  # pyright: ignore[reportConstantRedefinition]
 
 BOUNDLESSAI_API_BASE = "http://tokenapi.boundlessai.tech/v1"
@@ -77,6 +79,7 @@ COMPSHARE_CODING_API_BASE = (os.getenv("COMPSHARE_CODING_API_BASE") or "https://
 COMPSHARE_API_BASE = (os.getenv("COMPSHARE_API_BASE") or "https://api.modelverse.cn/v1").strip().rstrip("/")
 
 SUANLI_API_BASE = "https://api.suanli.cn/v1"
+SUANLI_GUOCHAN_API_BASE = "https://api.suanli.cn/v1"
 # 暂不设置共绩辅助模型：官网测评报告 GLM/DeepSeek 在 max_tokens=300 时正文为空，
 # 标题等短输出任务需单独验证。连接探活只检查请求成功，不要求生成非空正文。
 
@@ -205,6 +208,8 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _ZHIPU_API_KEY or ""
     if mid.startswith("compshare-coding/"):
         return _COMPSHARE_CODING_API_KEY or ""
+    if mid.startswith("suanli-guochan/"):
+        return _SUANLI_GUOCHAN_API_KEY or ""
     if mid.startswith("suanli/"):
         return _SUANLI_API_KEY or ""
     if mid.startswith("compshare/"):
@@ -270,6 +275,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "zhipu"
     if mid.startswith("compshare-coding/"):
         return "compshare-coding"
+    if mid.startswith("suanli-guochan/"):
+        return "suanli-guochan"
     if mid.startswith("suanli/"):
         return "suanli"
     if mid.startswith("compshare/"):
@@ -317,6 +324,10 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
         # 白名单识别套餐调用，compshare 靠域名/路径区分，见 COMPSHARE_CODING_API_BASE 注释）。
         litellm_model = "openai/" + mid[len("compshare-coding/") :]
         return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_CODING_API_BASE})
+    # 同 base、不同分组 key；仅剥外层 provider，保留上游斜杠及大小写。
+    if mid.startswith("suanli-guochan/"):
+        return ("openai/" + mid[len("suanli-guochan/"):],
+                {"api_key": api_key, "api_base": SUANLI_GUOCHAN_API_BASE})
     if mid.startswith("suanli/"):
         # 仅剥最外层 market 前缀，保留 deepseek/deepseek-v4-flash 等完整上游 ID。
         litellm_model = "openai/" + mid[len("suanli/") :]
@@ -458,6 +469,7 @@ _PROVIDER_TEST_MODEL = {
     "zhipu-coding": "zhipu-coding/glm-5.3-flash",
     "compshare-coding": "compshare-coding/Qwen3.8-27B",
     "compshare": "compshare/glm-5.3-flash",
+    "suanli-guochan": "suanli-guochan/deepseek/deepseek-v4-flash-0731-free",
     "suanli": "suanli/z-ai/glm-5.3-flash",  # default 广场价 0.8/2.8 元/M，低成本探活
 }
 
@@ -500,6 +512,7 @@ __all__ = [
     "BOUNDLESSAI_API_BASE",
     "BOUNDLESSAI_AUXILIARY_MODEL",
     "SUANLI_API_BASE",
+    "SUANLI_GUOCHAN_API_BASE",
     "COMPSHARE_API_BASE",
     "COMPSHARE_AUXILIARY_MODEL",
     "COMPSHARE_CODING_API_BASE",

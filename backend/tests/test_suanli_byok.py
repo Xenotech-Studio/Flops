@@ -15,20 +15,17 @@ from agent.llm_system.thinking_config import (
     thinking_kwargs_smart,
 )
 
-# default 分组用户双 key 交叉实测可达 ID、广场人民币价格及明确窗口。
+# default 精选 ID（含两款待部署/授权模型）、人民币价格及明确窗口。
 # None 表示待确认。
 MODELS = [
+    ("deepseek/deepseek-v4-pro", (9, 27), None, "unverified_no_knob"),
+    ("tencent/hy3-preview", (1.2, 4), None, "unverified_no_knob"),
     ("z-ai/glm-5.2", (8, 28.0), 1000000, "unverified_no_knob"),
-    ("z-ai/glm-5", (6, 22.0), None, "unverified_no_knob"),
     ("z-ai/glm-5.3", (8, 28.0), None, "unverified_no_knob"),
     ("z-ai/glm-5.3-flash", (0.8, 2.8), None, "unverified_no_knob"),
     ("deepseek/deepseek-v4-flash", (2, 8), 1000000, "unverified_no_knob"),
-    ("deepseek/deepseek-v4-flash-0731", (3.0, 9.0), 1000000, "unverified_no_knob"),
-    ("deepseek/deepseek-v4-pro-0813", (9.0, 27.0), 1000000, "unverified_no_knob"),
-    ("deepseek/deepseek-v4.1-flash", (2, 8), 1000000, "unverified_no_knob"),
     ("deepseek/deepseek-v4.1-flash-1017", (2, 8), None, "unverified_no_knob"),
     ("moonshotai/kimi-k3", (20, 100), 1000000, "unverified_no_knob"),
-    ("moonshotai/kimi-k2.6", (6.5, 27.0), None, "unverified_no_knob"),
     ("qwen/qwen3.7-max", (12, 36), None, "unverified_no_knob"),
 ]
 
@@ -141,10 +138,64 @@ def test_suanli_probe_surfaces_upstream_failure(monkeypatch):
     assert aux.test_provider_api_key("suanli", "")[0] is False
 
 
-def test_suanli_catalog_contains_only_verified_chat_ids():
-    assert len(MODELS) == 12
+def test_suanli_catalog_contains_only_selected_ids():
+    assert len(MODELS) == 9
     expected = {"suanli/" + row[0] for row in MODELS}
     actual = {mid for mid in catalog.AVAILABLE_LITELLM_MODEL_MAP.values() if mid.startswith("suanli/")}
     assert actual == expected
     assert {mid for mid in catalog.MODEL_PRICE_REFERENCE if mid.startswith("suanli/")} == expected
     assert {mid: value for mid, value in catalog.MODEL_CONTEXT_WINDOW.items() if mid.startswith("suanli/")} == {"suanli/" + row[0]: row[2] for row in MODELS if row[2] is not None}
+
+
+GUOCHAN_MODELS = [
+    'deepseek/deepseek-v4-flash-0731-free', 'qwen/qwen3.8-27b',
+    'mineru/mineru2.5-pro-2604-1.2b', 'minimax/minimax-m2.5-awq',
+]
+
+
+@pytest.mark.parametrize('upstream', GUOCHAN_MODELS)
+def test_guochan_catalog_and_isolated_keys(monkeypatch, upstream):
+    monkeypatch.setattr(aux, '_SUANLI_API_KEY', 'default-server')
+    monkeypatch.setattr(aux, '_SUANLI_GUOCHAN_API_KEY', 'guochan-server')
+    market = 'suanli-guochan/' + upstream
+    owned = 'test-guochan:' + market
+    assert market_id_of(owned) == market
+    assert aux._route_segment(market) == 'suanli-guochan'
+    assert aux.get_provider_from_model(owned) == 'suanli-guochan'
+    assert catalog._get_allowlist_provider_key(owned) == 'suanli-guochan'
+    assert not llm_model_needs_proxy(owned)
+    assert catalog.MODEL_PRICE_REFERENCE[market] == 0
+    assert catalog.manual_context_window(owned) is None
+    assert market not in catalog.DEFAULT_MODEL_ALLOWLIST_IDS
+    assert _detect_thinking_profile(owned) == 'unverified_no_knob'
+    assert market not in official_subscription.FOUNDER_PACKAGE_MARKET_IDS
+    assert not wire_prep._model_requires_base64_image(market)
+    assert aux.get_litellm_model_and_kwargs(market) == (
+        'openai/' + upstream,
+        {'api_key': 'guochan-server', 'api_base': aux.SUANLI_GUOCHAN_API_BASE},
+    )
+    assert aux.get_litellm_model_and_kwargs('suanli/z-ai/glm-5.3-flash')[1]['api_key'] == 'default-server'
+    user_provider_keys.set_user_provider_key('test-guochan', 'suanli', 'default-user')
+    # 无国区 BYOK 时不得借用 default BYOK 或后台 key。
+    assert aux.get_litellm_model_and_kwargs(owned)[1]['api_key'] == ''
+    user_provider_keys.set_user_provider_key('test-guochan', 'suanli-guochan', 'guochan-user')
+    assert aux.get_litellm_model_and_kwargs(owned)[1]['api_key'] == 'guochan-user'
+    assert aux.get_litellm_model_and_kwargs('test-guochan:suanli/z-ai/glm-5.3-flash')[1]['api_key'] == 'default-user'
+    user_provider_keys.delete_user_provider_key('test-guochan', 'suanli-guochan')
+    assert user_provider_keys.get_user_provider_key('test-guochan', 'suanli') == 'default-user'
+    user_provider_keys.delete_user_provider_key('test-guochan', 'suanli')
+
+
+def test_guochan_catalog_and_probe(monkeypatch):
+    assert len(GUOCHAN_MODELS) == 4
+    expected = {'suanli-guochan/' + mid for mid in GUOCHAN_MODELS}
+    assert {mid for mid in catalog.MODEL_PRICE_REFERENCE if mid.startswith('suanli-guochan/')} == expected
+    assert {mid for mid in catalog.AVAILABLE_LITELLM_MODEL_MAP.values() if mid.startswith('suanli-guochan/')} == expected
+    assert 'suanli-guochan' in api._BYOK_PROVIDERS
+    import litellm
+    calls = []
+    monkeypatch.setattr(litellm, 'completion', lambda **kw: calls.append(kw))
+    assert aux.test_provider_api_key('suanli-guochan', 'unsaved-guochan')[0]
+    assert calls[0]['api_key'] == 'unsaved-guochan'
+    assert calls[0]['model'] == 'openai/deepseek/deepseek-v4-flash-0731-free'
+    assert calls[0]['api_base'] == 'https://api.suanli.cn/v1'

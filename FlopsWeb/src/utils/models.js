@@ -52,6 +52,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (market.startsWith('compshare-coding/')) return 'compshare-coding';
   if (market.startsWith('compshare/')) return 'compshare';
   if (market.startsWith('suanli/')) return 'suanli';
+  if (market.startsWith('suanli-guochan/')) return 'suanli-guochan';
   return 'other';
 }
 
