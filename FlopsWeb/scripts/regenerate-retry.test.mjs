@@ -420,7 +420,7 @@ test('actual last-reply button -> handler -> isolated HTTP -> canonical history'
   const display = fixture.outbox ? [{ role: 'user', content: 'local outbox' }, ...canonical] : canonical;
   const clicked = fixture.older ? display.find(m => m.role === 'assistant') : display.at(-1);
   if (fixture.mode === 'edit-user') {
-    scope.idx = 0; scope.resolveRegenerateAnchor = resolveRegenerateAnchor;
+    scope.idx = 0; scope.resolveRegenerateAnchor = resolveRegenerateAnchor; scope.anchor = resolveRegenerateAnchor(scope.messages, 0);
     scope.requestRegenerate = (target, edit) => scope.request(target, edit);
     vm.runInContext(`(${callbackIn(listSource, 'function renderUserAtIdx', 'requestRegenerate')})(9999, { message: 'fixture edited' })`, scope);
   } else if (fixture.mode.startsWith('empty') || fixture.mode.startsWith('error')) {
@@ -523,7 +523,7 @@ test('single resolver handles persisted replies, injections, events and unacknow
 test('user edit adapter discards shared component ordinal and binds input identity', async () => {
   const { scope, sent, getRetry } = environment(false);
   scope.messages = [{ role: 'user', _msg_id: 'u', content: 'old' }];
-  scope.idx = 0; scope.resolveRegenerateAnchor = resolveRegenerateAnchor;
+  scope.idx = 0; scope.resolveRegenerateAnchor = resolveRegenerateAnchor; scope.anchor = resolveRegenerateAnchor(scope.messages, 0);
   scope.requestRegenerate = (target, edit) => scope.request(target, edit);
   const cb = callbackIn(listSource, 'function renderUserAtIdx', 'requestRegenerate');
   vm.runInContext(`(${cb})(9999, { message: 'edited' })`, scope);

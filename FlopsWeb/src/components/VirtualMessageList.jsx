@@ -305,6 +305,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   function renderUserAtIdx(idx) {
     const msg = messages[idx];
     if (!msg || msg.role !== 'user') return null;
+    const resolvedAnchor = resolveRegenerateAnchor(messages, idx);
+    // Editing must replace this user, never a preceding reply or event.
+    const anchor = resolvedAnchor?.userMessageId === msg._msg_id ? resolvedAnchor : null;
+    const editDisabled = !conversationId || loading || streaming || conversationFetchLoading;
     const afterUserIndex = userCountBefore[idx + 1] - 1;
     return (
       <UserMessageBubbleRow
@@ -313,8 +317,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         EditComposer={MiniSlateComposer}
         onContextMenu={(e) => openMenuAt(e, msg)}
         afterUserIndex={afterUserIndex}
-        requestRegenerate={(_unusedIndex, edit) => requestRegenerate(resolveRegenerateAnchor(messages, idx), edit)}
-        regenDisabled={!msg._msg_id || msg.isMeta || msg.arrival === 'injection' || !conversationId || conversationFetchLoading || (loading && !streaming)}
+        requestRegenerate={(_unusedIndex, edit) => requestRegenerate(anchor, edit)}
+        editDisabled={editDisabled}
+        regenDisabled={editDisabled || !anchor}
+        regenDisabledReason={!anchor ? '暂时无法定位这条消息的重答位置，编辑内容会保留。' : undefined}
         editingActive={editingUserAfterIndex === afterUserIndex}
         onRequestEdit={() => setEditingUserAfterIndex(afterUserIndex)}
         onDismissEdit={() => setEditingUserAfterIndex(null)}
@@ -390,7 +396,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       _adjAssistantRole(1) === 'assistant' ||
       (isLastAssistantInThread && streaming && streamingFromResume);
     const anchor = resolveRegenerateAnchor(messages, idx);
-    const regenDisabled = !anchor || !conversationId || loading || streaming || conversationFetchLoading;
+    const replyActionDisabled = !conversationId || loading || streaming || conversationFetchLoading;
+    const regenDisabled = !anchor || replyActionDisabled;
+    const continueDisabled = replyActionDisabled;
+    const canContinue = isLastAssistantInThread && canContinueAgentTail && typeof requestContinueAgent === 'function';
     const onRegenerateForThis = anchor ? () => requestRegenerate(anchor) : undefined;
     const canRegenerate = Boolean(anchor);
     let lastTextBlockIdx = -1;
@@ -447,7 +456,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                             showContinueAgentHere && typeof requestContinueAgent === 'function'
                               ? requestContinueAgent
                               : undefined,
-                          continueAgentDisabled: regenDisabled,
+                          continueAgentDisabled: continueDisabled,
                           // 语音回放：与复制按钮同口径挂在「回复结束」那条的末段文本工具栏上。
                           // 传整个 audio 对象（含 encrypted 标记），加密对话由按钮内解密后再播。
                           audio:
@@ -509,12 +518,12 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                 ) : null}
               </div>
               {lastTextBlockIdx < 0 &&
-              canRegenerate &&
-              onRegenerateForThis &&
+              (canRegenerate || canContinue) &&
               !pinContinueStream &&
               !msgHasAwaitingTool &&
               !(showTokenUsageInChat && isLastAssistantInThread && segmentTiny) ? (
                 <div className="markdown-content-toolbar markdown-content-toolbar-end">
+                  {canRegenerate && onRegenerateForThis ? (
                   <button
                     type="button"
                     className="markdown-regenerate-btn"
@@ -538,6 +547,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       <path d="M3 3v5h5" />
                     </svg>
                   </button>
+                  ) : null}
                   {isLastAssistantInThread &&
                   canContinueAgentTail &&
                   typeof requestContinueAgent === 'function' ? (
@@ -545,7 +555,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       type="button"
                       className="markdown-continue-agent-btn"
                       onClick={requestContinueAgent}
-                      disabled={regenDisabled}
+                      disabled={continueDisabled}
                       title="继续生成"
                       aria-label="继续生成"
                     >
@@ -581,7 +591,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     regenerateDisabled={regenDisabled}
                     showContinueAgentButton={!!canContinueAgentTail && !hideStreamToolbar}
                     onContinueAgent={canContinueAgentTail ? requestContinueAgent : undefined}
-                    continueAgentDisabled={regenDisabled}
+                    continueAgentDisabled={continueDisabled}
                     usageHint={!hideStreamToolbar ? segmentTiny || undefined : undefined}
                     usageHoverTitle={!hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined}
                   />
@@ -610,7 +620,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   onContinueAgent={
                     isLastAssistantInThread && canContinueAgentTail ? requestContinueAgent : undefined
                   }
-                  continueAgentDisabled={regenDisabled}
+                  continueAgentDisabled={continueDisabled}
                   usageHint={isLastAssistantInThread && !hideStreamToolbar ? segmentTiny || undefined : undefined}
                   usageHoverTitle={
                     isLastAssistantInThread && !hideStreamToolbar ? segmentUsageHoverBase || undefined : undefined
