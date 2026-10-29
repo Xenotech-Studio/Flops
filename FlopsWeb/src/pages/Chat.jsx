@@ -1,3 +1,4 @@
+import { injectionBlocks, reconcileInjections, upsertInjection } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, cancellationOutcome, isPendingInput } from '../utils/queueCancellation.mjs';
 import { retainInput, inputOutboxFor, requireDurableProtocol } from '../utils/durableInput';
@@ -5751,15 +5752,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'user_injection') {
                 // P2：服务端把「立刻穿插」消息流式推来 → 内联进当前流式工作块；撤掉本地乐观钉
-                localAssistantBlocks.push({
-                  type: 'user_injection',
-                  content: data.content,
-                  arrival: 'injection',
-                });
+                localAssistantBlocks = upsertInjection(localAssistantBlocks, data);
                 syncBlocks();
                 {
-                  const _t = extractQueueText(data.content);
-                  setLiveInjections((p) => p.filter((it) => it.text !== _t));
+                  setLiveInjections((p) => reconcileInjections(p, [data]));
                 }
               } else if (data.type === 'task_event') {
                 // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
@@ -6654,15 +6650,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 void refetchConversationCanonical(data.conversation_id);
               } else if (data.type === 'user_injection') {
                 // P2：服务端把「立刻穿插」消息流式推来 → 内联进当前流式工作块；撤掉本地乐观钉
-                localAssistantBlocks.push({
-                  type: 'user_injection',
-                  content: data.content,
-                  arrival: 'injection',
-                });
+                localAssistantBlocks = upsertInjection(localAssistantBlocks, data);
                 syncBlocks();
                 {
-                  const _t = extractQueueText(data.content);
-                  setLiveInjections((p) => p.filter((it) => it.text !== _t));
+                  setLiveInjections((p) => reconcileInjections(p, [data]));
                 }
               } else if (data.type === 'task_event') {
                 // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
@@ -7616,15 +7607,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   } else if (data.type === 'history_revision') {
                     void refetchConversationCanonical(data.conversation_id);
                   } else if (data.type === 'user_injection') {
-                    localAssistantBlocks.push({
-                      type: 'user_injection',
-                      content: data.content,
-                      arrival: 'injection',
-                    });
+                    localAssistantBlocks = upsertInjection(localAssistantBlocks, data);
                     syncBlocks();
                     {
-                      const _t = extractQueueText(data.content);
-                      setLiveInjections((p) => p.filter((it) => it.text !== _t));
+                      setLiveInjections((p) => reconcileInjections(p, [data]));
                     }
                   } else if (data.type === 'task_event') {
                     // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
@@ -8234,19 +8220,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   useEffect(() => {
     setLiveInjections((prev) => {
       if (prev.length === 0) return prev;
-      const persisted = new Set();
-      for (const m of messages) {
-        if (m && m.role === 'assistant' && Array.isArray(m.blocks)) {
-          for (const b of m.blocks) {
-            if (b && b.type === 'user_injection') {
-              // 持久化块的 content 也可能是多模态数组 → 同样按抽出的文本比对
-              persisted.add(extractQueueText(b.content));
-            }
-          }
-        }
-      }
-      const next = prev.filter((it) => !persisted.has(it.text));
-      return next.length === prev.length ? prev : next;
+      return reconcileInjections(prev, injectionBlocks(messages));
     });
   }, [messages]);
 

@@ -307,7 +307,8 @@ const transformSource = readFileSync(transformPath, 'utf8').replace(
   /(['"])\.\.\/flops-chat-ui\/utils\/mergeDocumentBlocks\.js\1/,
   JSON.stringify(new URL('../src/flops-chat-ui/utils/mergeDocumentBlocks.js', import.meta.url).href),
 );
-const { rawMessagesToLocal } = await import(`data:text/javascript,${encodeURIComponent(transformSource)}`);
+const linkedTransformSource = transformSource.replace(/(['"])\.\/injectionIdentity\.mjs\1/, JSON.stringify(new URL('../src/utils/injectionIdentity.mjs', import.meta.url).href));
+const { rawMessagesToLocal } = await import(`data:text/javascript,${encodeURIComponent(linkedTransformSource)}`);
 const listSource = readFileSync(resolve(root, 'src/components/VirtualMessageList.jsx'), 'utf8');
 let replyClick;
 function findReplyClick(node) {

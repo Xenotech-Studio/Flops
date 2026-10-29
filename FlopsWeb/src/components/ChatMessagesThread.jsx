@@ -1,3 +1,4 @@
+import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { memo, useMemo } from 'react';
 import { ConversationDefaultExecutorContext, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
 import AssistantMarkdownWithRefs from '../flops-chat-ui/AssistantMarkdownWithRefs.jsx';
@@ -186,15 +187,8 @@ function ChatMessagesThreadInner({
     }
     if (block.type === 'user_injection') {
       // P2 用户「立刻穿插」：工作块内的内联用户消息条（区别于独立 user 气泡）
-      const _uiText =
-        typeof block.content === 'string'
-          ? block.content
-          : Array.isArray(block.content)
-            ? block.content
-                .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
-                .map((p) => p.text)
-                .join('')
-            : '';
+      const _uiText = injectionText(block);
+      if (!_uiText) return null;
       return (
         <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
           <span className="user-injection-tag">穿插</span>
@@ -276,8 +270,8 @@ function ChatMessagesThreadInner({
           loading={loading}
           streaming={streaming}
           streamingFromResume={streamingFromResume}
-          currentAssistantBlocks={currentAssistantBlocks}
-          streamBlocks={streamBlocks}
+          currentAssistantBlocks={withoutPersistedInjections(currentAssistantBlocks, messages)}
+          streamBlocks={withoutPersistedInjections(streamBlocks, messages)}
           liveInjections={liveInjections}
           streamStatusLabel={streamStatusLabel}
           assistantBubbleName={assistantBubbleName}

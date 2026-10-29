@@ -69,7 +69,8 @@ def _ctx(**fields):
         r.chat_messages = []
         if not hasattr(r, "session") or isinstance(getattr(r, "session", None), type(None)):
             r.session = _SN(meta={}, messages=r.chat_messages, owner_id="u1",
-                            session_id="c1", agent=None)
+                            session_id="c1", agent=None, external_id_field="_msg_id",
+                            append=r.chat_messages.append)
         conv = fields.pop("conversation", None)
         if conv is not None:
             r.session.meta = conv

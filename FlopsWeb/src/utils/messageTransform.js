@@ -1,3 +1,4 @@
+import { injectionBlock, upsertInjection } from "./injectionIdentity.mjs";
 import { mergeDocumentBlocks } from '../flops-chat-ui/utils/mergeDocumentBlocks.js';
 
 /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
@@ -65,12 +66,7 @@ function rawUserMessageIsInjection(msg) {
 
 /** 穿插用户消息 → assistant turn 内 inline block（不另起独立用户气泡） */
 function userInjectionToBlock(msg) {
-  return {
-    type: 'user_injection',
-    content: msg.content,
-    metadata: msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : null,
-    arrival: 'injection',
-  };
+  return injectionBlock(msg);
 }
 
 export function serverMessageToLocal(msg, inheritedMetadata) {
@@ -195,7 +191,7 @@ export function coalesceAssistantTurn(messages) {
       i++;
     } else if (msg.role === 'user' && msg.arrival === 'injection') {
       // P2 用户「立刻穿插」：作为 inline block 嵌在当前 assistant 工作块里
-      blocks.push(userInjectionToBlock(msg));
+      blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
       i++;
     } else {
       i++;
@@ -587,7 +583,7 @@ function buildPreMergeBlocksWithRawStarts(group) {
       starts.push(rawIdx);
       i++;
     } else if (msg.role === 'user' && msg.arrival === 'injection') {
-      blocks.push(userInjectionToBlock(msg));
+      blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
       starts.push(rawIdx);
       i++;
     } else {

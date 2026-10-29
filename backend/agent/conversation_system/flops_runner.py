@@ -1079,6 +1079,12 @@ class FlopsRunner(Runner):
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = self._land_arrivals(arrived)
+        self._step_arrivals.extend(out)
+        return out
+
+    def _land_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Resolve durable references at both step and turn boundaries before history/wire."""
         out: List[Dict[str, Any]] = []
         for message in arrived:
             durable_id = message.get("_durable_input_id")
@@ -1090,7 +1096,6 @@ class FlopsRunner(Runner):
                 out.extend(super().append_arrivals(delivered))
             else:
                 out.extend(super().append_arrivals([message]))
-        self._step_arrivals.extend(out)
         return out
 
     async def _prepare_step(self) -> None:
@@ -1499,6 +1504,8 @@ class FlopsRunner(Runner):
             await self.emit(_ev.ProductEvent('user_injection', {
                 'type': 'user_injection', 'content': _inj.get('content'),
                 'arrival': 'injection', 'metadata': _inj.get('metadata'),
+                '_msg_id': _inj.get('_msg_id'),
+                'client_msg_id': cast(Dict[str, Any], _inj['metadata']).get('client_msg_id') if isinstance(_inj.get('metadata'), dict) else None,
             }, ensure_ascii=False))
         if _save_ok and _hr:
             self._pending_history_revision = _hr
@@ -3621,11 +3628,10 @@ class FlopsRunner(Runner):
         穿插优先于任务事件：它是用户显式的「现在就要」，排在自动化事件之前。
         待发队列不在此消费 —— 它起新一轮（见 pending_input 文档）。"""
         # 1) 穿插队列：本 run 就地消费、续跑回应（arrival=injection，内联进工作块）
-        arrived = await self.pending_input()
+        # Inbox entries can be durable references, not messages. Use the same
+        # admission path as tool steps; never append or emit a reference shell.
+        arrived = self._land_arrivals(await self.pending_input())
         if arrived:
-            # 收束点历史已完整（收尾正文轮由 run_step 落过）：原样双写，不补任何轮次。
-            for _umsg in arrived:
-                self.chat_messages.append(_umsg)
             try:
                 # run 内落库：框架细粒度 persist，纯尾部追加，同 on_step_end 落库同款原语。
                 await self._sync_messages_and_touch()
@@ -3644,6 +3650,8 @@ class FlopsRunner(Runner):
                     await self.emit(_ev.ProductEvent('user_injection', {
                         'type': 'user_injection', 'content': _umsg.get('content'),
                         'arrival': 'injection', 'metadata': _umsg.get('metadata'),
+                        '_msg_id': _umsg.get('_msg_id'),
+                        'client_msg_id': cast(Dict[str, Any], _umsg['metadata']).get('client_msg_id') if isinstance(_umsg.get('metadata'), dict) else None,
                     }, ensure_ascii=False))
                 except Exception:
                     pass
