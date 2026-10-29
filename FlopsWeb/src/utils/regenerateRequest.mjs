@@ -1,34 +1,37 @@
 /**
  * @typedef {{ convId: string, payload: {
- *   regenerate: boolean, after_user_index?: number, regenerate_after_task_id?: string, regenerate_after_message_id?: string,
+ *   regenerate: boolean, regenerate_reply_message_id?: string, after_user_index?: number, regenerate_after_task_id?: string, regenerate_after_message_id?: string,
  *   message?: unknown, flops_refs?: unknown[], thinking_strength?: string,
  * } }} RegenerateRequest
  */
 /** Capture the wire payload once; confirmation must survive window reloads.
  * @param {{ convId: string, afterUserIndex?: number, userCountBefore?: number,
- *   reprocessMessageId?: string, reprocessTaskId?: string, editedPayload?: string | {message?: unknown, flops_refs?: unknown[]},
+ *   replyMessageId?: string, reprocessMessageId?: string, reprocessTaskId?: string, editedPayload?: string | {message?: unknown, flops_refs?: unknown[]},
  *   thinkingStrength?: string }} input
  * @returns {RegenerateRequest}
  */
 export function createRegenerateRequest({
   convId, afterUserIndex, userCountBefore = 0, reprocessTaskId = '', reprocessMessageId = '',
-  editedPayload, thinkingStrength,
+  editedPayload, thinkingStrength, replyMessageId = '',
 }) {
+  const replyId = replyMessageId.trim();
   const taskId = reprocessTaskId.trim();
   const messageId = reprocessMessageId.trim();
-  const eventAnchorCount = Number(Boolean(messageId)) + Number(Boolean(taskId));
+  const eventAnchorCount = Number(Boolean(replyId)) + Number(Boolean(messageId)) + Number(Boolean(taskId));
   if (eventAnchorCount > 1 || (eventAnchorCount && afterUserIndex != null)) {
-    throw new Error('消息 ID、task_id、user 序号只能选择一种重新回答锚点');
+    throw new Error('回复消息 ID、后台提醒消息 ID、task_id、user 序号只能选择一种重新回答锚点');
   }
-  if (!convId || (!messageId && !taskId && (afterUserIndex === undefined || !Number.isInteger(afterUserIndex) || afterUserIndex < 0))) {
+  if (!convId || (!replyId && !messageId && !taskId && (afterUserIndex === undefined || !Number.isInteger(afterUserIndex) || afterUserIndex < 0))) {
     throw new Error('重新回答缺少有效目标');
   }
+  if (replyId && editedPayload !== undefined) throw new Error('回复消息锚点不能携带用户编辑正文');
   const edit = typeof editedPayload === 'string' ? { message: editedPayload } : editedPayload;
   return {
     convId,
     payload: structuredClone({
       regenerate: true,
-      ...(messageId ? { regenerate_after_message_id: messageId }
+      ...(replyId ? { regenerate_reply_message_id: replyId }
+        : messageId ? { regenerate_after_message_id: messageId }
         : taskId ? { regenerate_after_task_id: taskId }
         : { after_user_index: (afterUserIndex ?? 0) + userCountBefore }),
       ...(edit?.message !== undefined ? { message: edit.message } : {}),
@@ -56,8 +59,18 @@ export function regenerateRequestBody(request, confirm = false) {
  * @param {number} userCountBefore
  */
 export function findRegenerateTarget(messages, request, userCountBefore = 0) {
-  const { regenerate_after_message_id: messageId, regenerate_after_task_id: taskId,
+  const { regenerate_reply_message_id: replyId, regenerate_after_message_id: messageId, regenerate_after_task_id: taskId,
     after_user_index: userIndex } = request.payload;
+  if (replyId) {
+    const reply = messages.findIndex(m => m.role === 'assistant' && m._msg_id === replyId);
+    for (let i = reply - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.arrival !== 'injection' && ((m.role === 'user' && !m.isMeta) || m.role === 'task_event')) return i;
+    }
+    // The input can be outside the current window. Only the server resolves
+    // the canonical boundary; -1 means an empty local projection, not failure.
+    return -1;
+  }
   if (messageId) {
     return messages.findIndex(m => m.role === 'task_event' && m._msg_id === messageId);
   }

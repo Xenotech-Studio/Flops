@@ -69,6 +69,26 @@ class FlopsSession(Session):
     def derive_title(self, message: Dict[str, Any]) -> str:
         return title_from_user_message(message.get("content"))
 
+    def rewind_to_reply(self, message_id: str, *, consent: bool = False) -> int:
+        """Resolve a clicked assistant against full canonical history, never a UI window.
+
+        A visible turn can span resumed runs. Its input is the nearest independent
+        user (including queue triggers) or non-injected task event before the reply.
+        Injections are part of the answer, not independent regeneration boundaries.
+        """
+        index = self.index_of(message_id)
+        if self.messages[index].get("role") != "assistant":
+            raise MessageNotFound("指定消息不是当前对话中的助手回复，请刷新后重试。")
+        for i in range(index - 1, -1, -1):
+            msg = self.messages[i]
+            if self.is_user_turn(msg):
+                # Existing companion and consent semantics apply without guessing
+                # a global user ordinal from a paginated client view.
+                return self.truncate_after(self.message_id(msg) or "", consent=consent)
+            if self._is_task_event(msg) and msg.get("arrival") != "injection":
+                return self.rewind_to_task_event(message_id=self.message_id(msg) or "", consent=consent)
+        raise MessageNotFound("这条回复之前没有可重答的用户消息或后台事件，无法安全定位回合。")
+
     def locate_task_event(self, task_id: str) -> Optional[str]:
         """Legacy task anchors are accepted only when unique in this conversation."""
         wanted = str(task_id or "").strip()

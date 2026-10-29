@@ -375,7 +375,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         if (String(b?.tool_name || '') === 'ask_user_question') return true;
         return false;
       });
-    const afterUserIndex = userCountBefore[idx] - 1;
+
     // B 续起：续起是独立新 run，落库成与挂起那条「相邻的另一条」assistant message（中间无 standalone
     // user / task_event 分隔；tool result 与 injection isMeta user 不算轮边界）。把这种「同一轮的多
     // message 续段」识别出来，避免被渲染成两轮：
@@ -396,8 +396,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       _adjAssistantRole(1) === 'assistant' ||
       (isLastAssistantInThread && streaming && streamingFromResume);
     const regenDisabled = !conversationId || loading || streaming || conversationFetchLoading;
-    const onRegenerateForThis = afterUserIndex >= 0 ? () => requestRegenerate(afterUserIndex) : undefined;
-    const canRegenerate = afterUserIndex >= 0;
+    const onRegenerateForThis = msg._msg_id ? () => requestRegenerate({ replyMessageId: msg._msg_id }) : undefined;
+    const canRegenerate = Boolean(msg._msg_id);
     let lastTextBlockIdx = -1;
     if (msg.blocks && msg.blocks.length > 0) {
       msg.blocks.forEach((b, i) => {

@@ -15868,6 +15868,9 @@ def _regenerate_confirm_detail(req: ChatRequest, session: FlopsSession, exc: Tru
         "user_messages_to_drop": exc.dropped_user_messages,
         "total_messages": exc.total,
     }
+    if req.regenerate_reply_message_id:
+        detail["regenerate_reply_message_id"] = req.regenerate_reply_message_id
+        return detail
     if req.regenerate_after_message_id:
         detail["regenerate_after_message_id"] = req.regenerate_after_message_id
         return detail
@@ -16142,12 +16145,14 @@ async def chat_stream(
         maybe_convert_continue_to_regenerate(_req, **_cenv)
         _query = None   # 六种写行为里只有新消息产生框架 Query
         if _req.regenerate:
-            # 重答 = 会话实体操作直写：user 锚是框架序号（rewind_to_user_turn，
+            # 重答 = 会话实体操作直写：回复 ID 从完整历史解析回合；user 锚是框架序号（rewind_to_user_turn，
             # 越界回退最后一轮），事件精确锚保留本条、删除其后全部（含相邻元消息）。
             # 老 task_id 只接受唯一匹配。「越过其他用户发言须确认」
             # 由框架 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
             try:
-                if _req.regenerate_after_message_id or _req.regenerate_after_task_id:
+                if _req.regenerate_reply_message_id:
+                    session.rewind_to_reply(_req.regenerate_reply_message_id, consent=_req.confirm_truncate)
+                elif _req.regenerate_after_message_id or _req.regenerate_after_task_id:
                     session.rewind_to_task_event(
                         message_id=_req.regenerate_after_message_id,
                         task_id=_req.regenerate_after_task_id, consent=_req.confirm_truncate,

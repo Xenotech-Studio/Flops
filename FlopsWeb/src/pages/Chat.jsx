@@ -7262,7 +7262,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         alert(error.message);
         return;
       }
-      if (truncateIdx < 0) {
+      if (truncateIdx < 0 && !request.payload.regenerate_reply_message_id) {
         alert('重新回答目标不在当前窗口，请重新加载后重试');
         return;
       }
@@ -7902,9 +7902,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
-  const requestRegenerate = useCallback((afterUserIndex, editedMessage) => {
+  const requestRegenerate = useCallback((target, editedMessage) => {
     void handleRegenerateRef.current?.(createRegenerateRequest({
-      convId: conversationId, afterUserIndex, editedPayload: editedMessage,
+      convId: conversationId,
+      ...(typeof target === 'object' ? { replyMessageId: target.replyMessageId } : { afterUserIndex: target }),
+      editedPayload: editedMessage,
       userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
     }));
   }, [conversationId, messageWindowMeta?.userCountBefore, thinkingStrength]);

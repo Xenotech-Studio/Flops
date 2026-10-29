@@ -13,10 +13,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const web = existsSync(resolve(root, 'src/pages/Chat.jsx'));
 const source = readFileSync(resolve(root, web ? 'src/pages/Chat.jsx' : 'src/components/ChatConversationPanel.jsx'), 'utf8');
 const ast = parse(source, { sourceType: 'module', plugins: ['jsx'] });
-let handler, confirm;
+let handler, confirm, requestHandler;
 function walk(node) {
   if (!node || typeof node !== 'object') return;
   if (node.type === 'VariableDeclarator' && node.id?.name === 'handleRegenerate') handler = node.init;
+  if (node.type === 'VariableDeclarator' && node.id?.name === 'requestRegenerate') requestHandler = node.init.arguments[0];
   if (node.type === 'FunctionDeclaration' && node.id?.name === 'handleRegenerate') handler = node;
   if (node.type === 'JSXOpeningElement' && node.name?.name === 'RegenerateConfirmModal') {
     confirm = node.attributes.find(a => a.name?.name === 'onConfirm').value.expression;
@@ -34,7 +35,7 @@ function environment(task, failReload = false) {
   const noop = () => {};
   const scope = {
     structuredClone, AbortController, TextDecoder, console: { error: (...v) => errors.push(v), warn: noop },
-    regenerateRequestBody, findRegenerateTarget, conversationId: 'test-conv', panelId: 'test-conv',
+    createRegenerateRequest, regenerateRequestBody, findRegenerateTarget, thinkingStrength: undefined, conversationId: 'test-conv', panelId: 'test-conv',
     conversationIdRef: { current: 'test-conv' }, conversation: {},
     coreApi: { runtimeBaseUrl: '/test-api' }, API_BASE: '/test-api',
     loading: false, streaming: false, messageWindowMeta: { userCountBefore: 280 },
@@ -83,7 +84,7 @@ function environment(task, failReload = false) {
     throw Object.assign(new Error('confirmation required'), { detail });
   };
   vm.createContext(scope);
-  vm.runInContext(`globalThis.handle = (${source.slice(handler.start, handler.end)}); globalThis.confirm = (${source.slice(confirm.start, confirm.end)});`, scope);
+  vm.runInContext(`globalThis.handle = (${source.slice(handler.start, handler.end)}); globalThis.confirm = (${source.slice(confirm.start, confirm.end)}); globalThis.request = (${source.slice(requestHandler.start, requestHandler.end)});`, scope);
   let retry;
   scope.handleRegenerateRef = { current: (...args) => { retry = scope.handle(...args); return retry; } };
   return { scope, sent, errors, getRetry: () => retry };
@@ -297,4 +298,138 @@ test('confirmation preserves the edited multimodal content and reference snapsho
   await getRetry();
   assert.deepEqual(scope.atSend.messages[0].content, content);
   assert.deepEqual(scope.atSend.messages[0].metadata.flops_refs, [{ id: 'new-ref' }]);
+});
+
+// Preserve message identities through the real converter, including Desktop's
+// CommonJS package boundary (the renderer source itself is an ES module).
+const transformPath = resolve(root, 'src/utils/messageTransform.js');
+const transformSource = readFileSync(transformPath, 'utf8').replace(
+  /(['"])\.\.\/flops-chat-ui\/utils\/mergeDocumentBlocks\.js\1/,
+  JSON.stringify(new URL('../src/flops-chat-ui/utils/mergeDocumentBlocks.js', import.meta.url).href),
+);
+const { rawMessagesToLocal } = await import(`data:text/javascript,${encodeURIComponent(transformSource)}`);
+const listSource = readFileSync(resolve(root, 'src/components/VirtualMessageList.jsx'), 'utf8');
+let replyClick;
+function findReplyClick(node) {
+  if (!node || typeof node !== 'object') return;
+  if (node.type === 'VariableDeclarator' && node.id?.name === 'onRegenerateForThis') replyClick = node.init;
+  for (const child of Object.values(node)) {
+    if (Array.isArray(child)) child.forEach(findReplyClick);
+    else if (child && typeof child === 'object') findReplyClick(child);
+  }
+}
+findReplyClick(parse(listSource, { sourceType: 'module', plugins: ['jsx'] }));
+
+function clickReply(scope, msg) {
+  scope.msg = msg;
+  scope.requestRegenerate = target => scope.request(target);
+  vm.runInContext(`(${listSource.slice(replyClick.start, replyClick.end)})()`, scope);
+}
+
+for (const windowOffset of [0, 1253, 9999]) {
+  test(`last reply with no user in its window ignores offset ${windowOffset}`, async () => {
+    const { scope, sent, errors, getRetry } = environment(false);
+    scope.messages = rawMessagesToLocal([
+      { role: 'assistant', _msg_id: 'a1', run_id: 'r', content: 'step' },
+      { role: 'tool', tool_call_id: 't', content: 'result' },
+      { role: 'assistant', _msg_id: 'a2', run_id: 'r', content: 'final' },
+    ]);
+    scope.messageWindowMeta = { userCountBefore: windowOffset };
+    clickReply(scope, scope.messages.at(-1));
+    await getRetry();
+    assert.deepEqual(sent[0], { regenerate: true, regenerate_reply_message_id: 'a2' });
+    assert.equal(findRegenerateTarget(scope.messages, scope.regenConfirmRequest.request, windowOffset), -1);
+    assert.deepEqual(errors, []); // No local-window guard blocks HTTP.
+  });
+}
+
+test('leading injection keeps its arrival, trigger counts as one independent user', () => {
+  const local = rawMessagesToLocal([
+    { role: 'user', _msg_id: 'injected', arrival: 'injection', content: 'injected' },
+    { role: 'assistant', _msg_id: 'a', run_id: 'old', content: 'reply' },
+    { role: 'user', _msg_id: 'trigger', arrival: 'trigger', content: 'queued' },
+    { role: 'assistant', _msg_id: 'b', run_id: 'new', content: 'reply' },
+  ]);
+  assert.equal(local[0].arrival, 'injection');
+  assert.equal(local.filter(m => m.role === 'user' && !m.isMeta && m.arrival !== 'injection').length, 1);
+  const user = createRegenerateRequest({ convId: 'c', afterUserIndex: 0, userCountBefore: 1253 });
+  assert.equal(local[findRegenerateTarget(local, user, 1253)]._msg_id, 'trigger');
+});
+
+test('display-only outbox user cannot change the reply anchor or retained boundary', async () => {
+  const { scope, sent, getRetry } = environment(false);
+  scope.messages = [{ role: 'user', _msg_id: 'trigger', arrival: 'trigger', content: 'input' },
+    { role: 'assistant', _msg_id: 'reply', content: 'answer' }];
+  // The rendered list can contain more local users than canonical messages.
+  const display = [{ role: 'user', content: 'unacknowledged local outbox' }, ...scope.messages];
+  clickReply(scope, display.at(-1));
+  await getRetry();
+  assert.deepEqual(sent[0], { regenerate: true, regenerate_reply_message_id: 'reply' });
+  assert.equal(scope.atSend.messages.at(-1)._msg_id, 'trigger');
+});
+
+test('reply confirmation reuses the assistant ID after reload removed every input', async () => {
+  const { scope, sent, getRetry } = environment(false);
+  scope.messages = [{ role: 'assistant', _msg_id: 'reply', content: 'answer' }];
+  clickReply(scope, scope.messages[0]); await getRetry();
+  scope.confirm(); await getRetry();
+  assert.deepEqual(sent[1], { regenerate: true, regenerate_reply_message_id: 'reply', confirm_non_latest_regenerate: true });
+});
+
+test('reply anchor cannot be combined with a user ordinal, task anchor, or user edit', () => {
+  for (const extra of [{ afterUserIndex: 0 }, { reprocessMessageId: 'event' },
+    { reprocessTaskId: 'task' }, { editedPayload: 'edited' }]) {
+    assert.throws(() => createRegenerateRequest({ convId: 'c', replyMessageId: 'reply', ...extra }));
+  }
+});
+
+test('actual last-reply button -> handler -> isolated HTTP -> canonical history', {
+  skip: !process.env.FLOPS_REPLY_PROBE_URL,
+}, async () => {
+  const base = process.env.FLOPS_REPLY_PROBE_URL;
+  const fixture = await (await fetch(`${base}/fixture/history`)).json();
+  const { scope, getRetry } = environment(false);
+  const canonical = rawMessagesToLocal(fixture.messages);
+  scope.messages = canonical;
+  scope.messageWindowMeta = { userCountBefore: fixture.offset };
+  scope.conversationId = fixture.cid;
+  scope.conversationIdRef.current = fixture.cid;
+  scope.panelId = fixture.cid;
+  const traces = [];
+  async function send(body) {
+    const response = await fetch(`${base}/api/conversations/${fixture.cid}/chat_v2`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    traces.push({ body, status: response.status,
+      optimisticBoundary: findRegenerateTarget(canonical, { convId: fixture.cid, payload: body }, fixture.offset),
+      response: data });
+    if (response.ok) throw Object.assign(new Error('probe accepted'), { name: 'AbortError' });
+    return { ok: false, status: response.status, json: async () => data };
+  }
+  scope.fetch = async (_url, options) => options.method === 'POST'
+    ? send(JSON.parse(options.body))
+    : { ok: true, json: async () => ({ messages: canonical }) };
+  scope.hydrateFromServerConversation = async () => { scope.messages = canonical; };
+  scope.streamChatV2SubscribeLoop = async (_url, options) => {
+    const response = await send(options.initialPayload);
+    throw Object.assign(new Error('confirmation required'), await response.json());
+  };
+  // The display may include an outbox user that is absent from canonical history.
+  const display = fixture.outbox ? [{ role: 'user', content: 'local outbox' }, ...canonical] : canonical;
+  const clicked = fixture.older ? display.find(m => m.role === 'assistant') : display.at(-1);
+  clickReply(scope, clicked);
+  await getRetry();
+  if (fixture.older) {
+    assert.equal(traces[0].status, 409);
+    scope.confirm(); await getRetry();
+    assert.deepEqual(traces[1].body, { ...traces[0].body, confirm_non_latest_regenerate: true });
+  }
+  assert.equal(traces.at(-1)?.status, 200, JSON.stringify(traces));
+  assert.equal(traces[0].body.regenerate_reply_message_id, clicked._msg_id);
+  assert.equal(traces[0].body.after_user_index, undefined);
+  const stored = await (await fetch(`${base}/fixture/canonical`)).json();
+  assert.equal(stored.at(-1)._msg_id, fixture.expected);
+  console.log('REPLY_HTTP_TRACE', JSON.stringify({ client: web ? 'Web' : 'Desktop',
+    mode: fixture.mode, clicked: clicked._msg_id, traces, storedTail: stored.at(-1) }));
 });
