@@ -18,8 +18,8 @@ import pytest
 @pytest.mark.parametrize("encrypted", [False, True])
 @pytest.mark.parametrize(
     "mode",
-    ["tail", "mixed", "shift", "outbox", "older", "event"]
-    + (["copy"] if os.environ.get("FLOPS_REPLY_METADATA_FIXTURE") else []),
+    ["tail", "mixed", "shift", "outbox", "older", "event", "empty", "error-user", "error-reply", "edit-user"]
+    + (["copy", "error-copy", "empty-copy"] if os.environ.get("FLOPS_REPLY_METADATA_FIXTURE") else []),
 )
 @pytest.mark.parametrize("client", ["FlopsWeb", "FlopsDesktop"])
 def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, client):
@@ -78,7 +78,7 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
             )
         )
         expected = "event"
-    for i in range(70 if mode == "tail" else 10):
+    for i in range(70 if mode in {"tail", "error-reply"} else 10):
         messages.append(m(f"answer-{i}", run_id="current"))
         messages.append(m(f"tool-{i}", "tool", tool_call_id=f"call-{i}"))
         if i == 3:
@@ -94,9 +94,9 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
                 )
             )
     messages.append(m("last-answer", run_id="current"))
-    if mode == "older":
+    if mode in {"older", "edit-user"}:
         expected = "earlier-user"
-    if mode == "copy":
+    if mode in {"copy", "error-copy", "empty-copy"}:
         # Optional sanitized shape exported read-only from an incident DB copy;
         # fixture content replaces all real text and the owner remains synthetic.
         messages = json.loads(
@@ -109,8 +109,12 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
             and not m.get("isMeta")
             and m.get("arrival") != "injection"
         )
+    if mode in {"empty", "error-user"}:
+        messages = messages[:3]
+    if mode == "empty-copy":
+        messages = messages[:next(i for i, row in enumerate(messages) if row["_msg_id"] == expected) + 1]
     expected_reply = next(
-        m["_msg_id"] for m in reversed(messages) if m["role"] == "assistant"
+        (m["_msg_id"] for m in reversed(messages) if m["role"] == "assistant"), None
     )
     save_merged_conversation(
         r,
@@ -171,7 +175,7 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
     @app.get("/fixture/history")
     async def get_history():
         rows = db.load_messages(cid, owner_id=uid, keys={"k_conv": key})
-        window = rows[-60:] if mode == "tail" else rows
+        window = rows[-60:] if mode in {"tail", "error-reply"} else rows
         return {
             "messages": window,
             "cid": cid,
@@ -239,11 +243,14 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
         )
         assert started[-1][-1]["_msg_id"] == expected
         assert stored[-1]["_msg_id"] == expected
-        assert "fixture " + expected in projected[-1][-1]["content"]
-        assert len(bodies) == (2 if mode == "older" else 1)
-        assert bodies[-1]["regenerate_reply_message_id"] == (
-            "earlier-answer" if mode == "older" else expected_reply
-        )
+        assert ("fixture edited" if mode == "edit-user" else "fixture " + expected) in projected[-1][-1]["content"]
+        assert len(bodies) == (2 if mode in {"older", "edit-user"} else 1)
+        if mode in {"empty", "empty-copy", "error-user", "edit-user"}:
+            assert bodies[-1]["regenerate_user_message_id"] == expected
+        else:
+            assert bodies[-1]["regenerate_reply_message_id"] == (
+                "earlier-answer" if mode == "older" else expected_reply
+            )
         assert "after_user_index" not in bodies[-1]
     finally:
         probe.should_exit = True

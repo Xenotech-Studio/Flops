@@ -7262,7 +7262,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         alert(error.message);
         return;
       }
-      if (truncateIdx < 0 && !request.payload.regenerate_reply_message_id) {
+      if (truncateIdx < 0 && !request.payload.regenerate_reply_message_id && !request.payload.regenerate_user_message_id) {
         alert('重新回答目标不在当前窗口，请重新加载后重试');
         return;
       }
@@ -7903,20 +7903,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleRegenerateRef = useRef(handleRegenerate);
   handleRegenerateRef.current = handleRegenerate;
   const requestRegenerate = useCallback((target, editedMessage) => {
+    if (!target || typeof target !== 'object') return;
     void handleRegenerateRef.current?.(createRegenerateRequest({
       convId: conversationId,
-      ...(typeof target === 'object' ? { replyMessageId: target.replyMessageId } : { afterUserIndex: target }),
+      ...target,
       editedPayload: editedMessage,
       userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
     }));
   }, [conversationId, messageWindowMeta?.userCountBefore, thinkingStrength]);
   const requestReprocess = useCallback((messageId) => {
     const mid = typeof messageId === 'string' ? messageId.trim() : '';
-    if (!mid) return;
-    void handleRegenerateRef.current?.(createRegenerateRequest({
-      convId: conversationId, reprocessMessageId: mid, thinkingStrength,
-    }));
-  }, [conversationId, thinkingStrength]);
+    if (mid) requestRegenerate({ reprocessMessageId: mid });
+  }, [requestRegenerate]);
 
   // ── P2 待发队列 ───────────────────────────────────────────────────────
   /** 拉服务端待发队列并解密 content 显示（多端/刷新场景）。 */

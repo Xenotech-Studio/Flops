@@ -69,6 +69,13 @@ class FlopsSession(Session):
     def derive_title(self, message: Dict[str, Any]) -> str:
         return title_from_user_message(message.get("content"))
 
+    def rewind_to_user_message(self, message_id: str, *, consent: bool = False) -> int:
+        """Replay an acknowledged input even when no assistant was ever persisted."""
+        index = self.index_of(message_id)
+        if not self.is_user_turn(self.messages[index]):
+            raise MessageNotFound("指定消息不是独立用户输入，请刷新后重试。")
+        return self.truncate_after(message_id, consent=consent)
+
     def rewind_to_reply(self, message_id: str, *, consent: bool = False) -> int:
         """Resolve a clicked assistant against full canonical history, never a UI window.
 

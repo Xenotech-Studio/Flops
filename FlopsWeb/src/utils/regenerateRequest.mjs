@@ -1,27 +1,28 @@
 /**
  * @typedef {{ convId: string, payload: {
- *   regenerate: boolean, regenerate_reply_message_id?: string, after_user_index?: number, regenerate_after_task_id?: string, regenerate_after_message_id?: string,
+ *   regenerate: boolean, regenerate_user_message_id?: string, regenerate_reply_message_id?: string, after_user_index?: number, regenerate_after_task_id?: string, regenerate_after_message_id?: string,
  *   message?: unknown, flops_refs?: unknown[], thinking_strength?: string,
  * } }} RegenerateRequest
  */
 /** Capture the wire payload once; confirmation must survive window reloads.
  * @param {{ convId: string, afterUserIndex?: number, userCountBefore?: number,
- *   replyMessageId?: string, reprocessMessageId?: string, reprocessTaskId?: string, editedPayload?: string | {message?: unknown, flops_refs?: unknown[]},
+ *   userMessageId?: string, replyMessageId?: string, reprocessMessageId?: string, reprocessTaskId?: string, editedPayload?: string | {message?: unknown, flops_refs?: unknown[]},
  *   thinkingStrength?: string }} input
  * @returns {RegenerateRequest}
  */
 export function createRegenerateRequest({
   convId, afterUserIndex, userCountBefore = 0, reprocessTaskId = '', reprocessMessageId = '',
-  editedPayload, thinkingStrength, replyMessageId = '',
+  editedPayload, thinkingStrength, replyMessageId = '', userMessageId = '',
 }) {
+  const userId = userMessageId.trim();
   const replyId = replyMessageId.trim();
   const taskId = reprocessTaskId.trim();
   const messageId = reprocessMessageId.trim();
-  const eventAnchorCount = Number(Boolean(replyId)) + Number(Boolean(messageId)) + Number(Boolean(taskId));
+  const eventAnchorCount = Number(Boolean(userId)) + Number(Boolean(replyId)) + Number(Boolean(messageId)) + Number(Boolean(taskId));
   if (eventAnchorCount > 1 || (eventAnchorCount && afterUserIndex != null)) {
-    throw new Error('回复消息 ID、后台提醒消息 ID、task_id、user 序号只能选择一种重新回答锚点');
+    throw new Error('用户消息 ID、回复消息 ID、后台提醒消息 ID、task_id、user 序号只能选择一种重新回答锚点');
   }
-  if (!convId || (!replyId && !messageId && !taskId && (afterUserIndex === undefined || !Number.isInteger(afterUserIndex) || afterUserIndex < 0))) {
+  if (!convId || (!userId && !replyId && !messageId && !taskId && (afterUserIndex === undefined || !Number.isInteger(afterUserIndex) || afterUserIndex < 0))) {
     throw new Error('重新回答缺少有效目标');
   }
   if (replyId && editedPayload !== undefined) throw new Error('回复消息锚点不能携带用户编辑正文');
@@ -30,7 +31,8 @@ export function createRegenerateRequest({
     convId,
     payload: structuredClone({
       regenerate: true,
-      ...(replyId ? { regenerate_reply_message_id: replyId }
+      ...(userId ? { regenerate_user_message_id: userId }
+        : replyId ? { regenerate_reply_message_id: replyId }
         : messageId ? { regenerate_after_message_id: messageId }
         : taskId ? { regenerate_after_task_id: taskId }
         : { after_user_index: (afterUserIndex ?? 0) + userCountBefore }),
@@ -59,8 +61,9 @@ export function regenerateRequestBody(request, confirm = false) {
  * @param {number} userCountBefore
  */
 export function findRegenerateTarget(messages, request, userCountBefore = 0) {
-  const { regenerate_reply_message_id: replyId, regenerate_after_message_id: messageId, regenerate_after_task_id: taskId,
+  const { regenerate_user_message_id: userId, regenerate_reply_message_id: replyId, regenerate_after_message_id: messageId, regenerate_after_task_id: taskId,
     after_user_index: userIndex } = request.payload;
+  if (userId) return messages.findIndex(m => m.role === 'user' && !m.isMeta && m.arrival !== 'injection' && m._msg_id === userId);
   if (replyId) {
     const reply = messages.findIndex(m => m.role === 'assistant' && m._msg_id === replyId);
     for (let i = reply - 1; i >= 0; i -= 1) {
@@ -82,4 +85,21 @@ export function findRegenerateTarget(messages, request, userCountBefore = 0) {
   }
   let index = userCountBefore;
   return messages.findIndex(m => m.role === 'user' && !m.isMeta && m.arrival !== 'injection' && index++ === userIndex);
+}
+
+/** One identity resolver for reply, error, empty reply and edit controls.
+ * Never cross an unacknowledged independent input to replay an older turn.
+ * @param {{role: string, _msg_id?: string | null, isMeta?: boolean, arrival?: string}[]} messages
+ * @param {number} index
+ * @returns {{replyMessageId?: string, userMessageId?: string, reprocessMessageId?: string} | null}
+ */
+export function resolveRegenerateAnchor(messages, index) {
+  for (let i = Math.min(index, messages.length - 1); i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.role === 'assistant' && m._msg_id) return { replyMessageId: m._msg_id };
+    if (m.arrival === 'injection') continue;
+    if (m.role === 'user' && !m.isMeta) return m._msg_id ? { userMessageId: m._msg_id } : null;
+    if (m.role === 'task_event') return m._msg_id ? { reprocessMessageId: m._msg_id } : null;
+  }
+  return null;
 }

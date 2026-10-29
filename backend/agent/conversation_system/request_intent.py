@@ -192,6 +192,7 @@ class ChatRequest:
     after_user_index: Optional[int] = None
     regenerate_after_task_id: str = ""
     regenerate_after_message_id: str = ""
+    regenerate_user_message_id: str = ""
     regenerate_reply_message_id: str = ""
     confirm_truncate: bool = False
     intent: Intent = field(default=Intent.SUBSCRIBE)
@@ -202,11 +203,11 @@ class ChatRequest:
         if b.regenerate_reply_message_id and b.raw_client_message is not None:
             raise HTTPException(status_code=400, detail="回复消息锚点不接受编辑正文；编辑用户消息请使用用户消息锚点。")
         stable_anchors = (bool(b.regenerate_after_message_id) + bool(b.regenerate_after_task_id)
-                         + bool(b.regenerate_reply_message_id))
+                         + bool(b.regenerate_reply_message_id) + bool(b.regenerate_user_message_id))
         if stable_anchors and (not b.regenerate or stable_anchors > 1 or b.after_user_index is not None):
             raise HTTPException(
                 status_code=400,
-                detail="重新回答必须使用 regenerate，且回复消息 ID、后台提醒消息 ID、task_id、user 序号只能选择一种锚点。",
+                detail="重新回答必须使用 regenerate，且用户消息 ID、回复消息 ID、后台提醒消息 ID、task_id、user 序号只能选择一种锚点。",
             )
         if (not b.regenerate and not b.continue_agent and not b.internal_resume
                 and not b.background_trigger and not b.resume_user_interaction
@@ -335,6 +336,7 @@ def parse_chat_request(
         _aui = None
     req = ChatRequest(
         after_user_index=_aui,
+        regenerate_user_message_id=str(b.get("regenerate_user_message_id") or "").strip(),
         regenerate_reply_message_id=str(b.get("regenerate_reply_message_id") or "").strip(),
         regenerate_after_task_id=str(b.get("regenerate_after_task_id") or "").strip(),
         regenerate_after_message_id=str(b.get("regenerate_after_message_id") or "").strip(),

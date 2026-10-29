@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
-import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget } from '../src/utils/regenerateRequest.mjs';
+import { createRegenerateRequest, regenerateRequestBody, findRegenerateTarget, resolveRegenerateAnchor } from '../src/utils/regenerateRequest.mjs';
 
 const require = createRequire(import.meta.url);
 const { parse } = require('@babel/parser');
@@ -322,6 +322,7 @@ findReplyClick(parse(listSource, { sourceType: 'module', plugins: ['jsx'] }));
 
 function clickReply(scope, msg) {
   scope.msg = msg;
+  scope.anchor = resolveRegenerateAnchor([msg], 0);
   scope.requestRegenerate = target => scope.request(target);
   vm.runInContext(`(${listSource.slice(replyClick.start, replyClick.end)})()`, scope);
 }
@@ -418,18 +419,134 @@ test('actual last-reply button -> handler -> isolated HTTP -> canonical history'
   // The display may include an outbox user that is absent from canonical history.
   const display = fixture.outbox ? [{ role: 'user', content: 'local outbox' }, ...canonical] : canonical;
   const clicked = fixture.older ? display.find(m => m.role === 'assistant') : display.at(-1);
-  clickReply(scope, clicked);
+  if (fixture.mode === 'edit-user') {
+    scope.idx = 0; scope.resolveRegenerateAnchor = resolveRegenerateAnchor;
+    scope.requestRegenerate = (target, edit) => scope.request(target, edit);
+    vm.runInContext(`(${callbackIn(listSource, 'function renderUserAtIdx', 'requestRegenerate')})(9999, { message: 'fixture edited' })`, scope);
+  } else if (fixture.mode.startsWith('empty') || fixture.mode.startsWith('error')) {
+    clickSpecial(scope, fixture.mode.startsWith('empty') ? 'empty' : 'error');
+  } else clickReply(scope, clicked);
   await getRetry();
-  if (fixture.older) {
+  if (fixture.older || fixture.mode === 'edit-user') {
     assert.equal(traces[0].status, 409);
     scope.confirm(); await getRetry();
     assert.deepEqual(traces[1].body, { ...traces[0].body, confirm_non_latest_regenerate: true });
   }
   assert.equal(traces.at(-1)?.status, 200, JSON.stringify(traces));
-  assert.equal(traces[0].body.regenerate_reply_message_id, clicked._msg_id);
+  if (fixture.mode.startsWith('empty') || fixture.mode === 'error-user' || fixture.mode === 'edit-user') assert.equal(traces[0].body.regenerate_user_message_id, fixture.expected);
+  else assert.equal(traces[0].body.regenerate_reply_message_id, clicked._msg_id);
   assert.equal(traces[0].body.after_user_index, undefined);
   const stored = await (await fetch(`${base}/fixture/canonical`)).json();
   assert.equal(stored.at(-1)._msg_id, fixture.expected);
   console.log('REPLY_HTTP_TRACE', JSON.stringify({ client: web ? 'Web' : 'Desktop',
     mode: fixture.mode, clicked: clicked._msg_id, traces, storedTail: stored.at(-1) }));
+});
+
+// Extract the actual secondary button callbacks, not just the request builder.
+function callbackIn(source, marker, attribute) {
+  let found;
+  function visit(n) {
+    if (!n || typeof n !== 'object') return;
+    if (n.type === 'JSXAttribute' && n.name.name === attribute && n.start > source.indexOf(marker) && !found) found = n.value.expression;
+    for (const v of Object.values(n)) { if (Array.isArray(v)) v.forEach(visit); else if (v && typeof v === 'object') visit(v); }
+  }
+  visit(parse(source, { sourceType: 'module', plugins: ['jsx'] }));
+  assert.ok(found, marker);
+  return source.slice(found.start, found.end);
+}
+const emptyClick = callbackIn(listSource, "case 'no-reply':", 'onRegenerate');
+const errorSource = web ? listSource : readFileSync(resolve(root, 'src/components/ChatConversationMessages.jsx'), 'utf8');
+const errorClick = web ? null : callbackIn(errorSource, 'const renderErrorRow', 'onClick');
+function findNamed(source, name) {
+  let found;
+  function visit(n) {
+    if (!n || typeof n !== 'object') return;
+    if (n.type === 'FunctionDeclaration' && n.id?.name === name) found = n;
+    if (n.type === 'VariableDeclarator' && n.id?.name === name) found = n.init.arguments[0];
+    for (const v of Object.values(n)) { if (Array.isArray(v)) v.forEach(visit); else if (v && typeof v === 'object') visit(v); }
+  }
+  visit(parse(source, { sourceType: 'module', plugins: ['jsx'] }));
+  return source.slice(found.start, found.end);
+}
+function renderSecondary(scope, kind) {
+  const text = kind === 'empty' ? findNamed(listSource, 'renderVRow') : findNamed(errorSource, 'renderErrorRow');
+  const input = `globalThis.renderSecondary = (${text});`;
+  const { code } = web ? require('esbuild').transformSync(input, { loader: 'jsx', jsxFactory: 'h' }) : require('@babel/core').transformSync(input, {
+    configFile: false, babelrc: false,
+    plugins: [[require('@babel/plugin-transform-react-jsx'), { pragma: 'h' }]],
+  });
+  Object.assign(scope, {
+    resolveRegenerateAnchor, assistantBubbleName: 'Flops', MarkdownContent: 'MarkdownContent',
+    conversationFetchLoading: false, h: (tag, props, ...children) => ({ tag, props, children }),
+  });
+  vm.runInContext(code, scope);
+  return scope.renderSecondary(kind === 'empty' ? { k: 'no-reply', i: scope.messages.length - 1 } : scope.messages.length - 1);
+}
+function findAction(tree) {
+  if (!tree || typeof tree !== 'object') return null;
+  if (tree.props?.onRegenerate || tree.props?.onClick) return tree.props;
+  return tree.children?.flat(Infinity).map(findAction).find(Boolean) || null;
+}
+function clickSpecial(scope, kind) {
+  if (kind === 'error') scope.messages = [...scope.messages, { role: web ? 'assistant' : 'error', content: 'fixture failure' }];
+  scope.requestRegenerate = target => scope.request(target);
+  if (kind === 'error' && web) {
+    scope.anchor = resolveRegenerateAnchor(scope.messages, scope.messages.length - 1);
+    vm.runInContext(`(${listSource.slice(replyClick.start, replyClick.end)})()`, scope);
+  } else {
+    const action = findAction(renderSecondary(scope, kind));
+    assert.ok(action); assert.ok(!action.disabled && !action.regenerateDisabled);
+    (action.onClick || action.onRegenerate)();
+  }
+}
+for (const kind of ['empty', 'error']) {
+  test(`${kind} button uses durable input ID and confirmation keeps it`, async () => {
+    const { scope, sent, errors, getRetry } = environment(false);
+    scope.messages = [{ role: 'user', _msg_id: 'u', arrival: 'trigger', content: 'input' }];
+    scope.messageWindowMeta = { userCountBefore: 9999 };
+    clickSpecial(scope, kind); await getRetry();
+    assert.deepEqual(sent[0], { regenerate: true, regenerate_user_message_id: 'u' });
+    scope.confirm(); await getRetry();
+    assert.deepEqual(sent[1], { ...sent[0], confirm_non_latest_regenerate: true });
+    assert.deepEqual(errors, []);
+  });
+}
+test('single resolver handles persisted replies, injections, events and unacknowledged inputs', () => {
+  const user = { role: 'user', _msg_id: 'u', arrival: 'trigger' };
+  assert.deepEqual(resolveRegenerateAnchor([user, { role: 'error' }], 1), { userMessageId: 'u' });
+  assert.deepEqual(resolveRegenerateAnchor([{ role: 'assistant', _msg_id: 'a' }, { role: 'error' }], 1), { replyMessageId: 'a' });
+  assert.deepEqual(resolveRegenerateAnchor([user, { role: 'user', _msg_id: 'i', arrival: 'injection' }], 1), { userMessageId: 'u' });
+  assert.deepEqual(resolveRegenerateAnchor([{ role: 'task_event', _msg_id: 'event' }, { role: 'error' }], 1), { reprocessMessageId: 'event' });
+  assert.equal(resolveRegenerateAnchor([user, { role: 'user' }, { role: 'error' }], 2), null);
+  assert.equal(resolveRegenerateAnchor([{ role: 'error' }], 0), null);
+});
+test('user edit adapter discards shared component ordinal and binds input identity', async () => {
+  const { scope, sent, getRetry } = environment(false);
+  scope.messages = [{ role: 'user', _msg_id: 'u', content: 'old' }];
+  scope.idx = 0; scope.resolveRegenerateAnchor = resolveRegenerateAnchor;
+  scope.requestRegenerate = (target, edit) => scope.request(target, edit);
+  const cb = callbackIn(listSource, 'function renderUserAtIdx', 'requestRegenerate');
+  vm.runInContext(`(${cb})(9999, { message: 'edited' })`, scope);
+  await getRetry();
+  assert.deepEqual(sent[0], { regenerate: true, regenerate_user_message_id: 'u', message: 'edited' });
+});
+
+test('all product regeneration buttons use stable targets, never window ordinals', () => {
+  for (const text of [listSource, errorSource]) {
+    assert.doesNotMatch(text, /requestRegenerate\((?:noReplyJ|afterUserIndexErr|afterUserIndex|userIndex|[0-9])/);
+  }
+  assert.match(source, /if \(!target \|\| typeof target !== 'object'\) return/);
+  assert.match(source, /requestRegenerate\(\{ reprocessMessageId: mid \}\)/);
+});
+
+test('empty placeholder is built from its message position, not a user ordinal', () => {
+  const { scope } = environment(false);
+  Object.assign(scope, { contextCompressPlacement: null, conversationFetchLoading: false,
+    mergeStreamIntoLastAssistant: false, resolveRegenerateAnchor });
+  scope.messages = [{ role: 'user', _msg_id: 'u', arrival: 'trigger' }];
+  scope.userCountBefore = [9999, 10000];
+  const rows = vm.runInContext(`(${findNamed(listSource, 'virtualRows')})()`, scope);
+  assert.equal(rows.at(-1).k, 'no-reply'); assert.equal(rows.at(-1).i, 0);
+  scope.messages = [{ role: 'user', content: 'unacknowledged' }];
+  assert.equal(findAction(renderSecondary(scope, 'empty')).regenerateDisabled, true);
 });

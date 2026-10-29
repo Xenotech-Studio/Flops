@@ -113,3 +113,38 @@ def test_reply_anchor_parses_and_preserves_consent():
     req.validate()
     assert req.regenerate_reply_message_id == "reply"
     assert req.confirm_truncate
+
+
+@pytest.mark.parametrize("extra", [{"arrival": "injection"}, {"isMeta": True}])
+def test_user_id_rejects_non_independent_input(extra):
+    session = FlopsSession("test-user-id", messages=[msg("u", "user", **extra)])
+    with pytest.raises(MessageNotFound):
+        session.rewind_to_user_message("u")
+
+
+def test_user_id_empty_reply_and_historical_consent():
+    history = [msg("u", "user"), msg("a"), msg("new", "user", arrival="trigger")]
+    session = FlopsSession("test-user-id", messages=deepcopy(history))
+    session.rewind_to_user_message("new")
+    assert session.messages == history
+    with pytest.raises(TruncationNeedsConsent):
+        session.rewind_to_user_message("u")
+    session.rewind_to_user_message("u", consent=True)
+    assert session.messages == history[:1]
+    with pytest.raises(MessageNotFound):
+        session.rewind_to_user_message("foreign")
+
+
+@pytest.mark.parametrize("other", ["regenerate_reply_message_id", "regenerate_after_message_id", "regenerate_after_task_id", "after_user_index"])
+def test_user_id_is_mutually_exclusive(other):
+    req = parse_chat_request({"regenerate": True, "regenerate_user_message_id": "u", other: 0 if other == "after_user_index" else "x"}, device_header=None)
+    with pytest.raises(HTTPException):
+        req.validate()
+
+
+def test_user_id_parses_edit_and_consent():
+    req = parse_chat_request({"regenerate": True, "regenerate_user_message_id": " u ", "message": "edited", "confirm_non_latest_regenerate": True}, device_header=None)
+    req.validate()
+    assert req.regenerate_user_message_id == "u"
+    assert req.message == "edited"
+    assert req.confirm_truncate
