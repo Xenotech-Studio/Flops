@@ -886,11 +886,10 @@ def _append_messages_incremental(
         return False  # 非全 dict：下标对齐不可靠，回退全量
     exe = pipe or r
     order_k = message_order_key(user_id, conversation_id)
-    try:
-        raw_ids = r.lrange(order_k, 0, -1)  # 一次同步读，拿已存 canonical id 序
-    except Exception:
-        return False
-    stored_ids = [(_decode_redis(x) or "") for x in raw_ids]
+    from .data.message import canonical_message_positions
+    positions = canonical_message_positions(conversation_id, owner_id=user_id)
+    stored_ids = [mid for mid, _ in positions]
+    next_position = positions[-1][1] + 1 if positions else 0
     n_stored = len(stored_ids)
     n_in = len(messages)
     if n_in <= n_stored:
@@ -910,11 +909,17 @@ def _append_messages_incremental(
                     i, messages[i].get("_msg_id"), stored_ids[i], conversation_id,
                 )
             return False  # 前缀 id 不一致 = 中段变了 → 回退全量
+    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
+    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
+    if cached_ids != stored_ids:
+        exe.delete(order_k)
+        if stored_ids:
+            exe.rpush(order_k, *stored_ids)
     kconv = get_active_kconv() if encrypted else None
     prev_id: Optional[str] = stored_ids[-1] if n_stored > 0 else None
     for idx in range(n_stored, n_in):
         prev_id = _persist_one_message(
-            r, exe, order_k, user_id, conversation_id, messages[idx], idx, prev_id, encrypted, kconv
+            r, exe, order_k, user_id, conversation_id, messages[idx], next_position + idx - n_stored, prev_id, encrypted, kconv
         )
     return True
 
@@ -962,11 +967,9 @@ def _write_messages_prefix_trim(
         return False
     exe = pipe or r
     order_k = message_order_key(user_id, conversation_id)
-    try:
-        raw_ids = r.lrange(order_k, 0, -1)  # 一次同步读，拿已存 canonical id 序
-    except Exception:
-        return False
-    stored_ids = [(_decode_redis(x) or "") for x in raw_ids]
+    from .data.message import canonical_message_positions
+    positions = canonical_message_positions(conversation_id, owner_id=user_id)
+    stored_ids = [mid for mid, _ in positions]
     if K > len(stored_ids):
         return False  # 声称 unchanged 的前缀比已存储还长 → 不可能，回退全量
     incoming_ids = [m.get("_msg_id") for m in messages]
@@ -979,9 +982,10 @@ def _write_messages_prefix_trim(
     if K > 0:
         exe.rpush(order_k, *incoming_ids[:K])
     prev_id: Optional[str] = incoming_ids[K - 1] if K > 0 else None
+    next_position = positions[K - 1][1] + 1 if K else 0
     for idx in range(K, n_in):
         prev_id = _persist_one_message(
-            r, exe, order_k, user_id, conversation_id, messages[idx], idx, prev_id, encrypted, kconv
+            r, exe, order_k, user_id, conversation_id, messages[idx], next_position + idx - K, prev_id, encrypted, kconv
         )
     # [K:] 段 _persist 可能为新消息生成并回写 _msg_id，故循环后再收集 canonical 全集。
     canonical_ids = [
@@ -2114,8 +2118,10 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     encrypted = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted else None
     order_k = message_order_key(user_id, conversation_id)
-    from .data.message import canonical_message_ids
-    stored_ids = canonical_message_ids(conversation_id, owner_id=user_id)
+    from .data.message import canonical_message_positions
+    positions = canonical_message_positions(conversation_id, owner_id=user_id)
+    stored_ids = [mid for mid, _ in positions]
+    next_position = positions[-1][1] + 1 if positions else 0
     # Redis is a disposable index. Never derive SQLite write positions from it.
     cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
     cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
@@ -2131,7 +2137,7 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     for offset, msg in enumerate(msgs):
         prev_id = _persist_one_message(
             r, pipe, order_k, user_id, conversation_id,
-            msg, n_stored + offset, prev_id, encrypted, kconv,
+            msg, next_position + offset, prev_id, encrypted, kconv,
         )
     meta["message_count"] = n_stored + len(msgs)
     from itertools import chain
@@ -2205,8 +2211,9 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
         raise TypeError("message must be a dict")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    from .data.message import canonical_message_ids
-    stored_ids = canonical_message_ids(conversation_id, owner_id=user_id)
+    from .data.message import canonical_message_positions
+    positions = canonical_message_positions(conversation_id, owner_id=user_id)
+    stored_ids = [mid for mid, _ in positions]
     # Redis is a disposable index. Never derive SQLite write positions from it.
     cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
     cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
@@ -2234,7 +2241,7 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
     pipe = r.pipeline(transaction=True)
     _persist_one_message(
         r, pipe, order_k, user_id, conversation_id,
-        message, index, prev_id, encrypted, kconv, push_order=False,
+        message, positions[index][1], prev_id, encrypted, kconv, push_order=False,
     )
     _set_conversation_preview(meta, _stored_preview_messages(
         r, user_id, conversation_id, stored_ids, encrypted, (index, message),

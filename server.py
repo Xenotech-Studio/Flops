@@ -15589,9 +15589,14 @@ async def _spawn_send_queue_drain_run_unlocked(
         # 挂起中的会话不自动续：用户还没拍板那个确认/提问，待发条目留在队列里等
         # 续起后按序发（「挂起本就不该自动续」）。撤标后复查会把穿插残留扫进待发
         # 队列，所以这道门禁必须在这里、而不是只在收束点。
-        head = _inbound.pending(user_id, conversation_id)[0]
-        if head.get("state") == "waiting_key" and reuse_ambient_keys:
-            return  # A failed key must not cause an empty-run self-restart loop.
+        pending_inputs = _inbound.pending(user_id, conversation_id)
+        if not pending_inputs:
+            return
+        head = pending_inputs[0]
+        if reuse_ambient_keys and head.get("state") == "waiting_key":
+            head = next((entry for entry in pending_inputs if entry.get("state") != "waiting_key"), head)
+            if head.get("state") == "waiting_key":
+                return  # All inputs need a newly supplied key; avoid empty-run loops.
         if _get_pending_user_interaction(user_id, conversation_id):
             if head.get("metadata", {}).get("supersede_suspension"):
                 runtime.clear_session_suspended(conversation_id, owner_id=user_id,

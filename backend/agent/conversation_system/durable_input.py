@@ -59,12 +59,15 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any)
 
     meta_patch: dict[str, Any] = {}
     def append(conn: Any, mid: str) -> None:
-        tail=conn.execute('SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND is_canonical=1 ORDER BY msg_index DESC LIMIT 1',
-                          (item['conversation_id'],)).fetchone()
+        history=conn.execute('SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
+                             (item['conversation_id'],item['user_id'])).fetchall()
+        # Positions can have holes after historical edits. Compare identities,
+        # not max(position)+1 against a logical list length; reject real stale views.
+        if [row['msg_id'] for row in history] != [msg.get('_msg_id') for msg in session.messages]:
+            raise inbound.Conflict('history changed before input delivery; reload required')
+        tail=history[-1] if history else None
         index=tail['msg_index']+1 if tail else 0
         parent=tail['msg_id'] if tail else None
-        if index != len(session.messages):
-            raise inbound.Conflict('history changed before input delivery; reload required')
         for offset,msg in enumerate(messages):
             msg.update(_msg_id=mid if offset==0 else mid+'_'+str(offset),_msg_index=index+offset,_parent_msg_id=parent,
                        conversation_id=item['conversation_id'],user_id=item['user_id'])
@@ -96,7 +99,7 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any)
         conn.execute('UPDATE conversations SET meta_json=? WHERE id=?',
                      (json.dumps(meta,ensure_ascii=False),item['conversation_id']))
         conn.execute('UPDATE conversations SET message_count=?,updated_at=? WHERE id=? AND user_id=?',
-                     (index+len(messages),time.time(),item['conversation_id'],item['user_id']))
+                     (len(history)+len(messages),time.time(),item['conversation_id'],item['user_id']))
     inbound.deliver(item,append)
     session.meta.update(meta_patch)
     repair_input_cache(item, redis)

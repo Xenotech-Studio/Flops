@@ -122,3 +122,34 @@ base64 转换只作用于 wire 图片副本，文本 URL 保持原件地址。`d
 回归：`backend/tests/test_user_image_attachments.py`；HTTP 到工具分发验证：
 `backend/tests/test_user_image_http.py`（真实 chat_v2、临时数据库、脚本模型、
 FlowDoc/COS 复制边界桩；不外呼真实模型或云存储）。
+
+## Durable input delivery and recovery
+
+SQLite canonical message identities define the history admitted by
+`durable_input.deliver`. Logical list offsets/counts are not stored `msg_index`
+values: old edits can leave gaps. Admission compares the complete ordered identity
+sequence inside the delivery transaction, then appends beyond the stored tail.
+All canonical roles count, including injection, task events and attachment/ref
+companions. Orphans do not count. Incremental append/replace/prefix writes preserve
+stored positions; no history renumbering or ciphertext rewrite is needed.
+
+The scheduling scan fences expired conversation leases and releases abandoned
+claims even without encryption keys. Delivery exceptions release claims before
+runner lifecycle registration. Committed inputs remain `delivered`; uncommitted
+inputs return to `pending`, retaining the original payload and idempotency ID.
+Live leases are never reclaimed. No schema migration is required.
+
+Unreadable ciphertext remains `waiting_key`. A consumer tries each input at most
+once per admission pass and can deliver a later readable input; this intentionally
+relaxes FIFO only across unreadable inputs. If every input needs a key, automatic
+ambient-key restarts stop. A client-supplied key on a wake/send request retries the
+preserved inputs. Keys and replacement plaintext are never stored for recovery.
+
+For a reviewed incident, `recover_inbound.py --database PATH --user USER
+--conversation ID` inspects only (read-only URI). Adding `--apply --backup NEW_PATH`
+backs up SQLite through its backup API, then fences/releases expired claims in
+that conversation. It does not start a run, delete data, approve interactions, or
+change live claims. Repeating it is safe. The normal scheduler may subsequently
+consume eligible input; encrypted input still requires a key. Keep the snapshot
+for offline comparison; never restore it over newer production writes. A code
+rollback requires no schema downgrade and retains all input receipts.

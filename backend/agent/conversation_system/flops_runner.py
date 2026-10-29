@@ -1040,15 +1040,31 @@ class FlopsRunner(Runner):
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
     def _claim_durable_input(self, client_msg_id: str | None = None) -> List[Dict[str, Any]]:
-        item = durable_inbound.claim(self.user_id, self.conversation_id,
-            owner=self.chat_run_id, client_msg_id=client_msg_id)
-        if item is None:
-            return []
-        durable_inbound.bind_run(item, self.chat_run_id)
-        messages = durable_input.deliver(item, session=self.session,
-            key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user)
-        if not messages and not item.get("message_id"):
-            return []  # Missing key released the claim; it remains waiting_key.
+        skipped: list[str] = []
+        while True:
+            item = durable_inbound.claim(self.user_id, self.conversation_id,
+                owner=self.chat_run_id, client_msg_id=client_msg_id, exclude=tuple(skipped))
+            if item is None:
+                return []
+            try:
+                durable_inbound.bind_run(item, self.chat_run_id)
+                messages = durable_input.deliver(item, session=self.session,
+                    key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user)
+            except BaseException:
+                # Admission failed before lifecycle ownership was registered. Keep
+                # the input retryable immediately, including a post-commit cache failure.
+                try:
+                    durable_inbound.release(item, error="input delivery interrupted; awaiting retry")
+                except durable_inbound.Conflict:
+                    pass  # A newer lease owns recovery now.
+                raise
+            if messages or item.get("message_id"):
+                break
+            # An unreadable encrypted item released its lease as waiting_key.
+            # Try other inputs once each; never discard it or spin on the same head.
+            if client_msg_id is not None:
+                return []
+            skipped.append(item['client_msg_id'])
         claims = getattr(self, "_inbound_claims", [])
         if not claims:
             self._inbound_heartbeat = asyncio.create_task(durable_input.heartbeat(item, asyncio.current_task()))

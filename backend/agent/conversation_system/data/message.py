@@ -618,3 +618,11 @@ def canonical_message_ids(conversation_id: str, *, owner_id: str) -> list[str]:
         'SELECT msg_id FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
         (conversation_id, owner_id),
     )]
+
+
+def canonical_message_positions(conversation_id: str, *, owner_id: str) -> list[tuple[str, int]]:
+    """Logical order and stored positions are distinct; historical positions may have gaps."""
+    return [(str(row[0]), int(row[1])) for row in get_conn().execute(
+        'SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
+        (conversation_id, owner_id),
+    )]

@@ -120,14 +120,15 @@ def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
 
 
 def ready_conversations() -> list[tuple[str,str]]:
-    init_schema()
+    recover_expired()
     return [(r[0],r[1]) for r in get_conn().execute("""SELECT DISTINCT user_id,conversation_id FROM conversation_inbound
         WHERE state IN ('pending','waiting_key','processing','delivered')""")]
 
 
 def claim(user_id: str, conversation_id: str, *, owner: str | None = None,
           seconds: float = 120, now: float | None = None,
-          client_msg_id: str | None = None) -> dict[str, Any] | None:
+          client_msg_id: str | None = None,
+          exclude: tuple[str, ...] = ()) -> dict[str, Any] | None:
     at = time.time() if now is None else now
     token = owner or uuid.uuid4().hex
     with write() as conn:
@@ -137,8 +138,9 @@ def claim(user_id: str, conversation_id: str, *, owner: str | None = None,
         if lock is not None and lock['lease_until'] > at and not reuse:
             return None
         row = conn.execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?
-            AND state IN ('pending','waiting_key','processing','delivered') AND (? IS NULL OR client_msg_id=?) ORDER BY ordinal LIMIT 1""",
-            (user_id,conversation_id,client_msg_id,client_msg_id)).fetchone()
+            AND state IN ('pending','waiting_key','processing','delivered') AND (? IS NULL OR client_msg_id=?)
+            AND client_msg_id NOT IN (SELECT value FROM json_each(?)) ORDER BY ordinal LIMIT 1""",
+            (user_id,conversation_id,client_msg_id,client_msg_id,json.dumps(exclude))).fetchone()
         if row is None:
             return None
         version = int(lock['version']) if reuse and lock is not None else (int(lock['version']) if lock is not None else 0) + 1
@@ -253,3 +255,34 @@ def inputs_for_run(user_id: str, conversation_id: str, run_id: str) -> list[str]
     init_schema()
     return [str(row[0]) for row in get_conn().execute("SELECT client_msg_id FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND run_id=? AND state IN ('pending','waiting_key','processing','delivered') ORDER BY ordinal",
                                                     (user_id,conversation_id,run_id))]
+
+
+def recover_expired(*, now: float | None = None, user_id: str | None = None,
+                    conversation_id: str | None = None) -> int:
+    """Return abandoned claims to durable scheduling, preserving payload and delivery.
+
+    The same write lock fences the old owner before releasing its rows. A live
+    conversation lease is never disturbed, even if an individual row is old.
+    Optional scope supports a reviewed incident recovery without replaying input.
+    """
+    at = time.time() if now is None else now
+    with write() as conn:
+        rows = conn.execute("""SELECT DISTINCT i.user_id,i.conversation_id FROM conversation_inbound i
+            LEFT JOIN conversation_delivery_lease l
+              ON l.user_id=i.user_id AND l.conversation_id=i.conversation_id
+            WHERE i.state IN ('processing','delivered') AND i.lease_owner IS NOT NULL
+              AND (l.lease_until IS NULL OR l.lease_until<=?)
+              AND (i.lease_until IS NULL OR i.lease_until<=?)
+              AND (? IS NULL OR i.user_id=?) AND (? IS NULL OR i.conversation_id=?)""",
+            (at,at,user_id,user_id,conversation_id,conversation_id)).fetchall()
+        recovered = 0
+        for row in rows:
+            conn.execute("""UPDATE conversation_delivery_lease SET version=version+1,lease_until=0
+                WHERE user_id=? AND conversation_id=?""", tuple(row))
+            result = conn.execute("""UPDATE conversation_inbound
+                SET state=CASE WHEN delivered_at IS NULL THEN 'pending' ELSE 'delivered' END,
+                    lease_owner=NULL,lease_until=NULL,error='delivery lease expired; awaiting retry'
+                WHERE user_id=? AND conversation_id=? AND state IN ('processing','delivered')
+                  AND lease_owner IS NOT NULL""", tuple(row))
+            recovered += result.rowcount
+        return recovered
