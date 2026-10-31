@@ -10,7 +10,6 @@ This repo is a multi-part Flops workspace, glued together with git submodules â€
 
 ## Durable rules
 
-- Run repository Git commands and Python commands requiring project dependencies in a **non-login shell (`login=false`)**. In this macOS execution environment, this preserves Homebrew-first PATH (`/opt/homebrew/bin/python3`, with `redis`); login zsh may select system Python instead. Never work around hook failures by disabling or bypassing hooks (`core.hooksPath=/dev/null`, `--no-verify`, hook-path redirection, etc.). Only `TIMECHECKER_SKIP=1` is permitted to skip timechecker alone; all other hooks must remain enabled. Report hook failures and correct validation errors before retrying.
 - **Do not create branches.** Unless the user explicitly requests a branch in the current task, commit directly on the main branch (`master`). If local and remote history diverge, rebase the local work onto the remote main branch and push normally; do not create feature, fix, or temporary branches. Delete branches once their work has been merged.
 - Use each subproject's existing package manager and scripts; do not introduce a different one.
 - Shared modules (`flowdoc-editor-core`, `flops-chat-ui`, `flowtask-core`, `cocoder-ui-core`) are submodule-pinned into both `FlopsWeb/src/` and `FlopsDesktop/src/` â€” keep both pointers on the same commit.
