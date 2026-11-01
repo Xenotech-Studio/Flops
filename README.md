@@ -1,4 +1,6 @@
-# Flow-Oriented Pilot Service (Flops)
+# Flow-Oriented Piloting Service (Flops)
+
+<sub>面向 Flow 系列产品的中央 AI 协调与统筹服务</sub>
 
 ## Intro
 
