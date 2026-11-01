@@ -1856,7 +1856,7 @@ async def doc_edit_as_md_handler(
     else:
         imp = await crawl_import_to_doc(
             base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms,
-            owner_id=owner_id,
+            owner_id=owner_id, edit_base_markdown=content,
         )
     if not imp.get("success"):
         return imp
@@ -1955,7 +1955,7 @@ async def doc_patch_as_md_handler(
         applied_new_strings.append(new_s)
     imp = await crawl_import_to_doc(
         base_url, doc_id, current, access_token, timeout_ms=import_timeout_ms,
-        owner_id=owner_id,
+        owner_id=owner_id, edit_base_markdown=content,
     )
     if not imp.get("success"):
         return imp

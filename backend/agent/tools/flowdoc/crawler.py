@@ -8,6 +8,7 @@ evaluate → 读状态）作为一串原语步骤发给独立浏览器 worker �
 from __future__ import annotations
 
 import json
+import difflib
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
@@ -50,6 +51,18 @@ def _materialize_visuals(
         return rec
 
     return materialize_all(texts, resolver)
+
+
+def _edit_payload(base: str, target: str) -> Dict[str, Any]:
+    offsets = [0]
+    for char in base:
+        offsets.append(offsets[-1] + (2 if ord(char) > 0xFFFF else 1))
+    replacements = [
+        {"start": offsets[a], "end": offsets[b], "new_string": target[c:d]}
+        for tag, a, b, c, d in difflib.SequenceMatcher(None, base, target, autojunk=False).get_opcodes()
+        if tag != "equal"
+    ]
+    return {"base_markdown": base, "replacements": replacements}
 
 
 def _first_error(results: List[Dict[str, Any]], fallback: str) -> str:
@@ -124,6 +137,7 @@ async def crawl_import_to_doc(
     edit_old_string: Optional[str] = None,
     edit_new_string: Optional[str] = None,
     owner_id: str = "",
+    edit_base_markdown: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     爬取 /tools_for_backend/import_to_doc 页面，将 Markdown 写入文档。
@@ -164,7 +178,18 @@ async def crawl_import_to_doc(
         and edit_new_string is not None
         and str(edit_old_string) != ""
     )
-    if use_edit:
+    if edit_base_markdown is not None:
+        # Keep disjoint edits disjoint, including replacements that use the full
+        # import fallback. JS offsets count UTF-16 units, Python counts codepoints.
+        base = edit_base_markdown.replace("\r\n", "\n")
+        target = markdown.replace("\r\n", "\n")
+        edit_json = json.dumps(_edit_payload(base, target), ensure_ascii=False)
+        inject_js = f"""
+            window.__IMPORT_EDIT__ = {edit_json};
+            window.__IMPORT_MARKDOWN__ = undefined;
+            window.dispatchEvent(new Event('import-markdown-ready'));
+        """
+    elif use_edit:
         edit_json = json.dumps({"old_string": edit_old_string, "new_string": edit_new_string}, ensure_ascii=False)
         inject_js = f"""
             window.__IMPORT_EDIT__ = {edit_json};
