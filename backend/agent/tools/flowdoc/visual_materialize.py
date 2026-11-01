@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote
 
 logger = logging.getLogger(__name__)
@@ -39,13 +39,86 @@ VISUAL_FENCE_TAG = "flowdoc-visual"
 # 需要 URL 编码的字段：可能含空格，而 info string 是空格分隔的（同 markdown.js 的 _VISUAL_ENCODED_KEYS）
 _ENCODED_KEYS = ("title", "caption")
 
-# 匹配一整个 ```flowdoc-visual 围栏块。DOTALL 让 body 能跨行，非贪婪确保停在**最近**的收尾围栏。
-_FENCE_RE = re.compile(
-    r"^(?P<indent>[ \t]*)```(?P<info>" + re.escape(VISUAL_FENCE_TAG) + r"[^\n]*)\n"
-    r"(?P<body>.*?)"
-    r"^(?P=indent)```[ \t]*$",
-    re.MULTILINE | re.DOTALL,
-)
+# Wire grammar mirrors markdownFences.js / visualWire.js. Shared protocol
+# fixtures exercise both implementations. Ordinary code bodies are opaque.
+_OPEN = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+_CLOSE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_QUOTE = re.compile(r"^(?:[ \t]*>[ \t]?)+")
+
+
+def _context(line: str) -> Tuple[int, str, str]:
+    quote = _QUOTE.match(line)
+    prefix = quote.group(0) if quote else ""
+    return prefix.count(">"), line[len(prefix):], prefix
+
+
+def _classify_visual(info: str, body: str) -> Tuple[str, str]:
+    tokens = info.strip().split()
+    if not tokens or tokens[0] != VISUAL_FENCE_TAG:
+        return "ordinary", ""
+    seen: Set[str] = set()
+    mode = ""
+    vid = ""
+    for token in tokens[1:]:
+        if "=" not in token:
+            if token not in ("svg", "html") or mode:
+                return "invalid", "visual mode 必须是 svg 或 html，且只能指定一次"
+            mode = token
+            continue
+        key, value = token.split("=", 1)
+        if key not in ("id", "rev", "png", "w", "title", "caption") or not value or key in seen:
+            return "invalid", "visual 字段未知、为空或重复"
+        seen.add(key)
+        if key == "id":
+            vid = value
+        if key == "w" and not re.fullmatch(r"[1-9][0-9]*", value):
+            return "invalid", "visual 宽度必须为正整数"
+    if vid and not re.fullmatch(r"vis_[A-Za-z0-9_-]+", vid):
+        return "invalid", "visual id 格式错误"
+    if body.strip():
+        return "complete", vid
+    return ("shorthand" if vid else "placeholder"), vid
+
+
+def _scan_fences(markdown: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    blocks: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    active: Optional[Dict[str, Any]] = None
+    offset = 0
+    # Split only Markdown line endings, not Python's other Unicode separators.
+    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", markdown)
+    for number, raw in enumerate(lines, 1):
+        if not raw:
+            continue
+        line = raw.rstrip("\r\n")
+        depth, text, prefix = _context(line)
+        end = offset + len(raw)
+        if active is not None:
+            close = _CLOSE.match(text)
+            if depth == active["depth"] and close and close[1][0] == active["marker"] and len(close[1]) >= active["length"]:
+                active["end"] = end
+                active["ending"] = raw[len(line):]
+                active["body"] = "\n".join(active["body_lines"])
+                kind, detail = _classify_visual(active["info"], active["body"])
+                active["kind"] = kind
+                active["id"] = detail
+                if kind == "invalid":
+                    errors.append({"code": "invalid-visual", "line": str(active["line"]), "error": detail})
+                blocks.append(active)
+                active = None
+            else:
+                active["body_lines"].append(text)
+        else:
+            opening = _OPEN.match(text)
+            if opening:
+                if opening[2][0] == "`" and "`" in opening[3]:
+                    errors.append({"code": "invalid-fence-info", "line": str(number), "error": "围栏首行含反引号；图引用须换行并以独立围栏行闭合"})
+                else:
+                    active = {"start": offset, "depth": depth, "prefix": prefix + opening[1], "marker": opening[2][0], "length": len(opening[2]), "info": opening[3].strip(), "line": number, "body_lines": []}
+        offset = end
+    if active is not None:
+        errors.append({"code": "unclosed-fence", "line": str(active["line"]), "error": "代码围栏没有独立的闭合行"})
+    return blocks, errors
 
 
 def _parse_info(info: str) -> Dict[str, Any]:
@@ -106,84 +179,64 @@ def _build_full_fence(
     if caption:
         parts.append(f"caption={quote(caption, safe='')}")
     body = code if isinstance(code, str) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— code 标的是 str，但源头终归是 agent 工具调用参数，运行期未必受类型注解约束
-    lines = [f"{indent}```{' '.join(parts)}"]
+    runs = re.findall(r"`+", body)
+    fence = "`" * max([3] + [len(run) + 1 for run in runs])
+    lines = [f"{indent}{fence}{' '.join(parts)}"]
     lines.extend(f"{indent}{ln}" if indent else ln for ln in body.split("\n"))
-    lines.append(f"{indent}```")
+    lines.append(f"{indent}{fence}")
     return "\n".join(lines)
 
 
 def find_shorthand_ids(markdown: str) -> List[str]:
-    """列出 markdown 里所有**待物化**的 visual_id（有 id、无 body），去重保序。"""
-    if not isinstance(markdown, str) or VISUAL_FENCE_TAG not in markdown:  # pyright: ignore[reportUnnecessaryIsInstance] —— markdown 标的是 str，但源头终归是 agent 工具调用参数，运行期未必受类型注解约束
-        return []
-    seen: List[str] = []
-    for m in _FENCE_RE.finditer(markdown):
-        if m.group("body").strip():
-            continue  # 已是完整形态（自带源码），不碰
-        vid = _parse_info(m.group("info")).get("id") or ""
-        if vid and vid not in seen:
-            seen.append(vid)
-    return seen
+    """References outside opaque code bodies; validation happens in materialize."""
+    blocks, _ = _scan_fences(markdown)
+    return list(dict.fromkeys(str(block["id"]) for block in blocks if block["kind"] == "shorthand"))
 
 
 def materialize(
     markdown: str,
     resolver: Callable[[str], Dict[str, Any]],
 ) -> Tuple[str, List[Dict[str, str]]]:
-    """把 markdown 里的简写引用展开成完整形态。
+    """Validate before resolving; errors reject the entire input.
 
-    :param resolver: ``visual_id -> {mode, code, png, rev, title}``；取不到应抛异常，
-                     异常消息会原样进 errors 交给 agent。
-    :returns: (新 markdown, errors)。errors 非空时**调用方应放弃本次写入**——
-              半物化的文档会在正文里留下空的 visual 块，比不写更糟。
-
-    已是完整形态的块（body 非空）一律不碰：文档一旦写入，其中的源码就是权威，
-    不该被 store 的当前版本悄悄覆盖（那会让"文档钉住某一版"的语义失效）。
-
-    作者在简写里显式写的 **w / title / caption 优先于 store 值** ——
-    它们是这一处的排版意图（这张图在这篇文档里显示多宽），不是 visual 的身份属性。
+    Complete source is self-contained, including a historical/deleted id. Empty
+    blocks without an id are explicit placeholders. Neither requires store IO.
     """
-    if not isinstance(markdown, str) or VISUAL_FENCE_TAG not in markdown:  # pyright: ignore[reportUnnecessaryIsInstance] —— markdown 标的是 str，但源头终归是 agent 工具调用参数，运行期未必受类型注解约束
-        return markdown, []
-
-    errors: List[Dict[str, str]] = []
+    blocks, errors = _scan_fences(markdown)
+    if errors:
+        return markdown, errors
     resolved: Dict[str, Dict[str, Any]] = {}
-
-    def _replace(m: re.Match[str]) -> str:
-        whole = m.group(0)
-        if m.group("body").strip():
-            return whole  # 完整形态，原样保留
-        info = _parse_info(m.group("info"))
-        vid = info.get("id") or ""
-        if not vid:
-            # 既没 body 又没 id：空的可视化块，用户可能就是想插个占位，放行
-            return whole
+    replacements: List[Tuple[int, int, str]] = []
+    for block in blocks:
+        if block["kind"] != "shorthand":
+            continue
+        vid = str(block["id"])
         if vid not in resolved:
             try:
                 rec = resolver(vid)
-            except Exception as e:  # noqa: BLE001 — 解析失败要能逐个报给 agent
-                errors.append({"visual_id": vid, "error": str(e)})
+                if not rec or not str(rec.get("code") or "").strip() or rec.get("mode", "html") not in ("svg", "html"):
+                    raise ValueError("visual 记录没有有效的源码或 mode")
+                resolved[vid] = rec
+            except Exception as exc:
+                errors.append({"code": "unresolved-visual", "line": str(block["line"]), "visual_id": vid, "error": str(exc)})
                 resolved[vid] = {}
-                return whole
-            resolved[vid] = rec or {}
         rec = resolved[vid]
         if not rec:
-            return whole  # 前面已记过错
-        return _build_full_fence(
-            mode=str(rec.get("mode") or "html"),
-            code=str(rec.get("code") or ""),
-            visual_id=vid,
-            rev=str(rec.get("rev") or ""),
-            png=str(rec.get("png") or ""),
-            # 作者显式给的排版字段优先；没给才用 store 的
-            width=info.get("w") or 0,
-            title=info.get("title") or str(rec.get("title") or ""),
-            caption=info.get("caption") or "",
-            indent=m.group("indent") or "",
-        )
-
-    out = _FENCE_RE.sub(_replace, markdown)
-    return out, errors
+            continue
+        info = _parse_info(block["info"])
+        full = _build_full_fence(
+            mode=str(rec.get("mode") or "html"), code=str(rec.get("code") or ""),
+            visual_id=vid, rev=str(rec.get("rev") or ""), png=str(rec.get("png") or ""),
+            width=info.get("w") or 0, title=info.get("title") or str(rec.get("title") or ""),
+            caption=info.get("caption") or "", indent=str(block["prefix"]),
+        ) + block["ending"]
+        replacements.append((block["start"], block["end"], full))
+    if errors:
+        return markdown, errors
+    out = markdown
+    for start, end, replacement in reversed(replacements):
+        out = out[:start] + replacement + out[end:]
+    return out, []
 
 
 def materialize_all(
@@ -211,8 +264,8 @@ def format_errors(errors: List[Dict[str, str]]) -> str:
     """把物化失败拼成给 agent 看的一句话。"""
     if not errors:
         return ""
-    items = "；".join(f"{e.get('visual_id', '?')}（{e.get('error', '未知错误')}）" for e in errors)
-    return (
-        f"以下 visual 引用无法解析，文档未做任何修改：{items}。"
-        "请确认 visual_id 是否正确、是否属于你；或改用完整形态（```flowdoc-visual <mode> + 源码）写入。"
+    items = "；".join(
+        f"第 {e.get('line', '?')} 行 [{e.get('code', 'unresolved-visual')}] "
+        f"{e.get('visual_id', '')} {e.get('error', '未知错误')}" for e in errors
     )
+    return f"Markdown 写入被拒绝，文档未做任何修改：{items}。请修正围栏格式或 visual 引用后重试。"

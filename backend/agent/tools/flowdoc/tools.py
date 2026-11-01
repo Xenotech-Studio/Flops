@@ -1837,27 +1837,14 @@ async def doc_edit_as_md_handler(
         return {"success": False, "error": "No changes: new_string equals the matched text."}
 
     new_content = _splice_replacements(content, ranges, spec["new_string"])
-    # 单段且匹配子串在全文中唯一 → 走带 edit_old_string 的快路径让 import 端做精准定位
+    # Materialize in the final document context: a reference-looking insertion
+    # inside an existing code example must stay literal, not query the store.
     actual_old = matched_olds[0]
-    single_region_unique = (
-        len(ranges) == 1 and content.count(actual_old) == 1
+    imp = await crawl_import_to_doc(
+        base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms,
+        owner_id=owner_id, edit_base_markdown=content, edit_ranges=ranges,
+        edit_focus=(actual_old, spec["new_string"]),
     )
-    if single_region_unique and not replace_all:
-        imp = await crawl_import_to_doc(
-            base_url,
-            doc_id,
-            "",
-            access_token,
-            timeout_ms=import_timeout_ms,
-            edit_old_string=actual_old,
-            edit_new_string=spec["new_string"],
-            owner_id=owner_id,
-        )
-    else:
-        imp = await crawl_import_to_doc(
-            base_url, doc_id, new_content, access_token, timeout_ms=import_timeout_ms,
-            owner_id=owner_id, edit_base_markdown=content,
-        )
     if not imp.get("success"):
         return imp
 

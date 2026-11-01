@@ -37,15 +37,13 @@ def _materialize_visuals(
     store 不可用（模块缺失等）时不阻断写入：没有简写要物化的文档本来就不受影响，
     真有简写的话会在下面走 resolver 异常 → errors → 整篇不写。
     """
-    from agent.tools.flowdoc.visual_materialize import find_shorthand_ids, materialize_all
+    from agent.tools.flowdoc.visual_materialize import materialize_all
 
-    # 先探一眼有没有简写，没有就完全不碰 store（绝大多数写入都是这条路）
-    if not any(find_shorthand_ids(t) for t in texts.values() if isinstance(t, str)):
-        return dict(texts), []
-
-    from agent.tools.general import data as visual_data
-
+    # Always validate syntax, even when no well-formed shorthand was found.
+    # Store imports stay lazy: ordinary code and complete visuals need no IO.
     def resolver(visual_id: str) -> Dict[str, Any]:
+        from agent.tools.general import data as visual_data
+
         rec = visual_data.get_visual(visual_id, str(owner_id or "") or None)
         visual_data.touch_visual(visual_id)
         return rec
@@ -53,16 +51,37 @@ def _materialize_visuals(
     return materialize_all(texts, resolver)
 
 
-def _edit_payload(base: str, target: str) -> Dict[str, Any]:
+def _edit_payload(base: str, target: str, allowed_ranges: Optional[List[Tuple[int, int]]] = None) -> Dict[str, Any]:
     offsets = [0]
     for char in base:
         offsets.append(offsets[-1] + (2 if ord(char) > 0xFFFF else 1))
-    replacements = [
-        {"start": offsets[a], "end": offsets[b], "new_string": target[c:d]}
-        for tag, a, b, c, d in difflib.SequenceMatcher(None, base, target, autojunk=False).get_opcodes()
-        if tag != "equal"
-    ]
-    return {"base_markdown": base, "replacements": replacements}
+    # Diff lines first: character-level SequenceMatcher(autojunk=False) is
+    # quadratic on long, repetitive reports. Trim equal edges inside each hunk
+    # so unchanged separator newlines do not enlarge the authorized edit scope.
+    before_lines = base.splitlines(keepends=True)
+    after_lines = target.splitlines(keepends=True)
+    line_offsets = [0]
+    for line in before_lines:
+        line_offsets.append(line_offsets[-1] + len(line))
+    replacements: List[Dict[str, Any]] = []
+    for tag, a, b, c, d in difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        old = "".join(before_lines[a:b])
+        new = "".join(after_lines[c:d])
+        left = 0
+        while left < min(len(old), len(new)) and old[left] == new[left]:
+            left += 1
+        right = 0
+        while right < min(len(old), len(new)) - left and old[len(old) - right - 1] == new[len(new) - right - 1]:
+            right += 1
+        start = line_offsets[a] + left
+        end = line_offsets[b] - right
+        replacements.append({"start": offsets[start], "end": offsets[end], "new_string": new[left:len(new) - right]})
+    payload: Dict[str, Any] = {"base_markdown": base, "replacements": replacements}
+    if allowed_ranges is not None:
+        payload["allowed_ranges"] = [{"start": offsets[a], "end": offsets[b]} for a, b in allowed_ranges]
+    return payload
 
 
 def _first_error(results: List[Dict[str, Any]], fallback: str) -> str:
@@ -138,6 +157,8 @@ async def crawl_import_to_doc(
     edit_new_string: Optional[str] = None,
     owner_id: str = "",
     edit_base_markdown: Optional[str] = None,
+    edit_ranges: Optional[List[Tuple[int, int]]] = None,
+    edit_focus: Optional[Tuple[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     爬取 /tools_for_backend/import_to_doc 页面，将 Markdown 写入文档。
@@ -183,7 +204,11 @@ async def crawl_import_to_doc(
         # import fallback. JS offsets count UTF-16 units, Python counts codepoints.
         base = edit_base_markdown.replace("\r\n", "\n")
         target = markdown.replace("\r\n", "\n")
-        edit_json = json.dumps(_edit_payload(base, target), ensure_ascii=False)
+        payload = _edit_payload(base, target, edit_ranges)
+        if edit_focus is not None:
+            # UI anchors only; never materialize an isolated source fragment.
+            payload["focus"] = {"old_string": edit_focus[0], "new_string": edit_focus[1]}
+        edit_json = json.dumps(payload, ensure_ascii=False)
         inject_js = f"""
             window.__IMPORT_EDIT__ = {edit_json};
             window.__IMPORT_MARKDOWN__ = undefined;
