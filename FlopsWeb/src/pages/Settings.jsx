@@ -402,6 +402,37 @@ export default function Settings({ onClose }) {
   const agentDragIdRef = useRef(null);
 
   const [modelConfigForSettings, setModelConfigForSettings] = useState(null);
+  const [defaultModelSaving, setDefaultModelSaving] = useState(false);
+  const [defaultModelError, setDefaultModelError] = useState('');
+  const defaultModelBusy = useRef(false);
+  const defaultModelOptions = Object.entries(modelConfigForSettings?.available_models || {});
+  const defaultModel = modelConfigForSettings?.selected_model || '';
+
+  async function handleDefaultModelChange(model) {
+    if (!model || model === defaultModel || defaultModelBusy.current || modelAllowlistLoading) return;
+    if (!defaultModelOptions.some(([, value]) => value === model)) return;
+    defaultModelBusy.current = true;
+    setDefaultModelSaving(true);
+    setDefaultModelError('');
+    try {
+      // 不传 conversation_id：只修改用户默认模型。
+      const response = await fetch('/api/models/select', {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+      if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`);
+      const result = await response.json();
+      if (result?.ok === false) throw new Error(result.error || '保存失败');
+      setModelConfigForSettings((prev) => ({ ...prev, ...result, selected_model: result.selected_model || model }));
+      notifyModelsConfigChanged();
+    } catch (error) {
+      setDefaultModelError(`保存默认模型失败：${error?.message || String(error)}`);
+    } finally {
+      defaultModelBusy.current = false;
+      setDefaultModelSaving(false);
+    }
+  }
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
   const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
   const [allowlistSaveError, setAllowlistSaveError] = useState('');
@@ -799,6 +830,7 @@ export default function Settings({ onClose }) {
         const prov = providerKeysFromConfigResponse(res);
         setAllowlistProviderKeys(prov);
         setModelConfigForSettings({
+          ...res,
           all_models: allModels,
           allowlist_ids: ids,
           allowlist_provider_keys: prov,
@@ -884,6 +916,7 @@ export default function Settings({ onClose }) {
           prev
             ? {
                 ...prev,
+                ...res,
                 allowlist_provider_keys: prov,
                 allowlist_provider_catalog: Array.isArray(res?.allowlist_provider_catalog)
                   ? res.allowlist_provider_catalog
@@ -935,6 +968,7 @@ export default function Settings({ onClose }) {
           prev
             ? {
                 ...prev,
+                ...res,
                 allowlist_ids: res?.allowlist_ids ?? nextIds,
                 all_models: res?.all_models ?? prev.all_models,
                 model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
@@ -2077,6 +2111,31 @@ export default function Settings({ onClose }) {
             <div className="settings-sections">
               <section className="settings-card settings-models-allowlist">
                 <h2 className="settings-card-title">模型与供应商</h2>
+                <h3 className="settings-card-title">默认模型</h3>
+                <p className="settings-card-desc" id="default-model-description">
+                  选择后自动保存，新建对话将使用此模型。已有对话仍可在聊天页单独切换模型。
+                </p>
+                <div className="settings-default-model-row">
+                  <label htmlFor="default-model-select">更改默认模型 </label>
+                  <select
+                    id="default-model-select"
+                    aria-describedby="default-model-description"
+                    value={defaultModelOptions.some(([, value]) => value === defaultModel) ? defaultModel : ''}
+                    disabled={modelAllowlistLoading || defaultModelSaving || !modelConfigForSettings || defaultModelOptions.length === 0}
+                    onChange={(event) => handleDefaultModelChange(event.target.value)}
+                  >
+                    {!defaultModelOptions.some(([, value]) => value === defaultModel) ? (
+                      <option value="" disabled>{modelAllowlistLoading ? '加载中…' : defaultModelOptions.length ? '请选择默认模型' : '暂无可用模型'}</option>
+                    ) : null}
+                    {defaultModelOptions.map(([label, value]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </div>
+                {defaultModelSaving ? <p className="settings-card-desc" role="status">保存中…</p> : null}
+                {defaultModelError ? <p className="settings-models-allowlist-err" role="alert">{defaultModelError}</p> : null}
+                {!modelAllowlistLoading && modelConfigForSettings && defaultModelOptions.length === 0 ? (
+                  <p className="settings-card-desc">暂无可用模型，请在下方检查供应商配置与模型勾选。</p>
+                ) : null}
+
                 <p className="settings-card-desc">
                   订阅由平台后台提供（需管理员开通）。其余供应商点「添加订阅」选择类型后，填入你自己的 API Key 即可使用其全部模型。
                 </p>

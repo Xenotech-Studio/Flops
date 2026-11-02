@@ -3403,3 +3403,25 @@ body:has(.settings-page) {
   color: hsl(0 55% 38%);
 }
 
+
+.settings-default-model-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.settings-default-model-row select {
+  max-width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border, #e5e5e5);
+  background: var(--color-surface, #fff);
+  color: inherit;
+  font: inherit;
+}
+
+.settings-default-model-row select:disabled {
+  opacity: 0.5;
+}
