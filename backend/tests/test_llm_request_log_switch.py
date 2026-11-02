@@ -112,3 +112,22 @@ def test_request_log_isolated_and_stops_after_explicit_false(capture, monkeypatc
     build(target)
     build(other)
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize("model", ["test-owner:suanli-guochan/qwen/qwen3.8-27b", "flops/qwen3.8"])
+def test_strict_template_conversion_runs_after_rescue(capture, monkeypatch, model):
+    from agent.llm_system.wire_prep import convert_nonfirst_system_to_user_for_local_models
+    monkeypatch.setattr(flops_runner, "convert_nonfirst_system_to_user_for_local_models",
+                        convert_nonfirst_system_to_user_for_local_models)
+    monkeypatch.setattr(request_log, "FLOPS_DEBUG_LLM_LOGS", False)
+    make_runner, build, _writes = capture
+    runner = make_runner("strict_template_rescue_test", {})
+    runner.model_for_user = model
+    runner.reply_rescue = {"mode": "system_nudge", "reasoning": "test reasoning",
+                          "drop_tools": False, "overrides": {}, "applied": False}
+    result = build(runner)
+    assert runner.reply_rescue["applied"]
+    assert result["messages"][0]["role"] == "system"
+    assert all(m["role"] != "system" for m in result["messages"][1:])
+    assert result["messages"][-1]["role"] == "user"
+    assert "test reasoning" in result["messages"][-1]["content"]
