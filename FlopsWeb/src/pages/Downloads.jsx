@@ -1,7 +1,9 @@
+import usePublicCopy from '../hooks/usePublicCopy.js';
+import { DOWNLOADS_COPY } from '../i18n/publicCopy.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import './Downloads.css';
-import ThemeToggleButton from '../components/ThemeToggleButton.jsx';
+import PublicHeader from '../components/PublicHeader.jsx';
 
 const API_DESKTOP_RELEASES = '/api/desktop-update/releases';
 const API_ANDROID_LATEST = '/api/android-update/latest';
@@ -30,6 +32,7 @@ function pickFirst(arr) {
 }
 
 export default function Downloads() {
+  const { t } = usePublicCopy(DOWNLOADS_COPY);
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
@@ -53,15 +56,15 @@ export default function Downloads() {
     try {
       await navigator.clipboard.writeText(String(text ?? ''));
       setCopiedKey(key);
-      setToast({ open: true, text: '已复制到剪贴板' });
+      setToast({ open: true, text: t("已复制到剪贴板") });
       setTimeout(() => setCopiedKey(''), 1200);
       setTimeout(() => setToast({ open: false, text: '' }), 1200);
     } catch {
       setCopiedKey('');
-      setToast({ open: true, text: '复制失败（无权限）' });
+      setToast({ open: true, text: t("复制失败（无权限）") });
       setTimeout(() => setToast({ open: false, text: '' }), 1600);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     let cancelled = false;
@@ -94,7 +97,7 @@ export default function Downloads() {
         setCliInfo(cli);
 
         if (!win && !macArm && !macX64 && !and && !cli) {
-          setErr('暂无可用下载（可能尚未发布，或服务端未启用分发接口）。');
+          setErr(t("暂无可用下载（可能尚未发布，或服务端未启用分发接口）。"));
         }
       } catch (e) {
         if (!cancelled) setErr(e?.message || String(e));
@@ -106,7 +109,7 @@ export default function Downloads() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [t]);
 
   const desktopWinDownload = useMemo(() => {
     const fn = desktopWin?.filename;
@@ -145,25 +148,22 @@ export default function Downloads() {
 
   return (
     <div className="downloads-page">
+      <PublicHeader />
       {toast.open ? (
         <div className="downloads-toast" role="status" aria-live="polite">
           {toast.text}
         </div>
       ) : null}
       <div className="downloads-topbar">
-        <button type="button" className="downloads-back" onClick={() => navigate('/')}>
-          ← 返回对话
-        </button>
+        <button type="button" className="downloads-back" onClick={() => navigate('/')}>{t("← 返回对话")}</button>
         <div className="downloads-topbar-spacer" />
-        <ThemeToggleButton />
+
       </div>
 
       <div className="downloads-hero">
         <div className="downloads-hero-badge">Release Hub</div>
-        <h1 className="downloads-title">下载</h1>
-        <p className="downloads-subtitle">
-          这里汇总了已发布的各平台下载与安装方式（Desktop / Android / CLI）。
-        </p>
+        <h1 className="downloads-title">{t("下载")}</h1>
+        <p className="downloads-subtitle">{t("这里汇总了已发布的各平台下载与安装方式（Desktop / Android / CLI）。")}</p>
       </div>
 
       {loading ? (
@@ -185,60 +185,52 @@ export default function Downloads() {
                 <div className="downloads-card-kicker">Desktop</div>
                 <div className="downloads-card-title">FlopsDesktop</div>
               </div>
-              <div className="downloads-card-tag">自动更新</div>
+              <div className="downloads-card-tag">{t("自动更新")}</div>
             </div>
 
             <div className="downloads-split">
               <div className="downloads-split-col">
                 <div className="downloads-platform">Windows</div>
                 <div className="downloads-meta">
-                  <span className="downloads-meta-item">版本：{desktopWin?.version || '—'}</span>
-                  <span className="downloads-meta-item">大小：{fmtBytes(desktopWin?.size)}</span>
+                  <span className="downloads-meta-item">{t("版本：")}{desktopWin?.version || '—'}</span>
+                  <span className="downloads-meta-item">{t("大小：")}{fmtBytes(desktopWin?.size)}</span>
                 </div>
                 {desktopWinDownload ? (
-                  <a className="downloads-primary" href={desktopWinDownload}>
-                    下载 Windows 安装包
-                  </a>
+                  <a className="downloads-primary" href={desktopWinDownload}>{t("下载 Windows 安装包")}</a>
                 ) : (
-                  <div className="downloads-muted">暂无已发布 Windows 包</div>
+                  <div className="downloads-muted">{t("暂无已发布 Windows 包")}</div>
                 )}
               </div>
 
               <div className="downloads-split-col">
-                <div className="downloads-platform">macOS（Apple 芯片）</div>
+                <div className="downloads-platform">{t("macOS（Apple 芯片）")}</div>
                 <div className="downloads-meta">
-                  <span className="downloads-meta-item">版本：{desktopMacArm64?.version || '—'}</span>
-                  <span className="downloads-meta-item">大小：{fmtBytes(desktopMacArm64?.size)}</span>
+                  <span className="downloads-meta-item">{t("版本：")}{desktopMacArm64?.version || '—'}</span>
+                  <span className="downloads-meta-item">{t("大小：")}{fmtBytes(desktopMacArm64?.size)}</span>
                 </div>
                 {desktopMacArm64Download ? (
-                  <a className="downloads-primary" href={desktopMacArm64Download}>
-                    下载 DMG
-                  </a>
+                  <a className="downloads-primary" href={desktopMacArm64Download}>{t("下载 DMG")}</a>
                 ) : (
-                  <div className="downloads-muted">暂无已发布 Apple 芯片包</div>
+                  <div className="downloads-muted">{t("暂无已发布 Apple 芯片包")}</div>
                 )}
               </div>
 
               <div className="downloads-split-col">
                 <div className="downloads-platform">macOS（Intel）</div>
                 <div className="downloads-meta">
-                  <span className="downloads-meta-item">版本：{desktopMacX64?.version || '—'}</span>
-                  <span className="downloads-meta-item">大小：{fmtBytes(desktopMacX64?.size)}</span>
+                  <span className="downloads-meta-item">{t("版本：")}{desktopMacX64?.version || '—'}</span>
+                  <span className="downloads-meta-item">{t("大小：")}{fmtBytes(desktopMacX64?.size)}</span>
                 </div>
                 {desktopMacX64Download ? (
-                  <a className="downloads-primary" href={desktopMacX64Download}>
-                    下载 DMG
-                  </a>
+                  <a className="downloads-primary" href={desktopMacX64Download}>{t("下载 DMG")}</a>
                 ) : (
-                  <div className="downloads-muted">暂无已发布 Intel 包</div>
+                  <div className="downloads-muted">{t("暂无已发布 Intel 包")}</div>
                 )}
               </div>
             </div>
 
-            <div className="downloads-footnote">
-              桌面端通过 <code>/api/desktop-update</code> 分发；Apple 芯片与 Intel 分开发布记录（<code>darwin-arm64</code> /{' '}
-              <code>darwin-x64</code>）。网页下载为 DMG，应用内更新使用 ZIP。
-            </div>
+            <div className="downloads-footnote">{t("桌面端通过")}<code>/api/desktop-update</code>{t("分发；Apple 芯片与 Intel 分开发布记录（")}<code>darwin-arm64</code> /{' '}
+              <code>darwin-x64</code>{t("）。网页下载为 DMG，应用内更新使用 ZIP。")}</div>
           </div>
 
           <div className="downloads-card downloads-card--android">
@@ -247,25 +239,21 @@ export default function Downloads() {
                 <div className="downloads-card-kicker">Android</div>
                 <div className="downloads-card-title">FlopsMobile</div>
               </div>
-              <div className="downloads-card-tag">APK 分发</div>
+              <div className="downloads-card-tag">{t("APK 分发")}</div>
             </div>
 
             <div className="downloads-meta">
-              <span className="downloads-meta-item">最新版本：{androidLatest?.version || '—'}</span>
-              <span className="downloads-meta-item">大小：{fmtBytes(androidLatest?.size)}</span>
+              <span className="downloads-meta-item">{t("最新版本：")}{androidLatest?.version || '—'}</span>
+              <span className="downloads-meta-item">{t("大小：")}{fmtBytes(androidLatest?.size)}</span>
             </div>
 
             {androidDownload ? (
-              <a className="downloads-primary" href={androidDownload}>
-                下载 APK
-              </a>
+              <a className="downloads-primary" href={androidDownload}>{t("下载 APK")}</a>
             ) : (
-              <div className="downloads-muted">暂无已发布 Android 包</div>
+              <div className="downloads-muted">{t("暂无已发布 Android 包")}</div>
             )}
 
-            <div className="downloads-footnote">
-              Android 分发通过 <code>/api/android-update</code>；若浏览器阻止下载，请改用系统下载器或复制链接。
-            </div>
+            <div className="downloads-footnote">{t("Android 分发通过")}<code>/api/android-update</code>{t("；若浏览器阻止下载，请改用系统下载器或复制链接。")}</div>
           </div>
 
           <div className="downloads-card downloads-card--cli">
@@ -274,19 +262,19 @@ export default function Downloads() {
                 <div className="downloads-card-kicker">CLI</div>
                 <div className="downloads-card-title">Flops Headless</div>
               </div>
-              <div className="downloads-card-tag">命令行安装</div>
+              <div className="downloads-card-tag">{t("命令行安装")}</div>
             </div>
 
             <div className="downloads-block">
               <div className="downloads-block-head">
                 <div className="downloads-block-title">
-                  {cliOs === 'windows' ? '一键安装（Windows）' : '一键安装（Linux / macOS）'}
+                  {cliOs === 'windows' ? t("一键安装（Windows）") : t("一键安装（Linux / macOS）")}
                 </div>
                 <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
                   <div
                     className="downloads-channel-toggle"
                     role="tablist"
-                    aria-label="选择操作系统"
+                    aria-label={t("选择操作系统")}
                   >
                     <button
                       type="button"
@@ -294,7 +282,7 @@ export default function Downloads() {
                       aria-selected={cliOs === 'windows'}
                       className={`downloads-channel-btn ${cliOs === 'windows' ? 'is-active' : ''}`}
                       onClick={() => setCliOs('windows')}
-                      title="Windows（PowerShell 安装）"
+                      title={t("Windows（PowerShell 安装）")}
                     >
                       Windows
                     </button>
@@ -304,7 +292,7 @@ export default function Downloads() {
                       aria-selected={cliOs === 'unix'}
                       className={`downloads-channel-btn ${cliOs === 'unix' ? 'is-active' : ''}`}
                       onClick={() => setCliOs('unix')}
-                      title="Linux / macOS（bash 安装）"
+                      title={t("Linux / macOS（bash 安装）")}
                     >
                       Linux / macOS
                     </button>
@@ -312,7 +300,7 @@ export default function Downloads() {
                   <div
                     className="downloads-channel-toggle"
                     role="tablist"
-                    aria-label="选择安装通道"
+                    aria-label={t("选择安装通道")}
                   >
                     <button
                       type="button"
@@ -320,10 +308,8 @@ export default function Downloads() {
                       aria-selected={effectiveChannel === 'stable'}
                       className={`downloads-channel-btn ${effectiveChannel === 'stable' ? 'is-active' : ''}`}
                       onClick={() => setCliChannel('stable')}
-                      title="最新已发布版本"
-                    >
-                      稳定版
-                    </button>
+                      title={t("最新已发布版本")}
+                    >{t("稳定版")}</button>
                     <button
                       type="button"
                       role="tab"
@@ -333,10 +319,10 @@ export default function Downloads() {
                       disabled={!cliCurrentBeta}
                       title={
                         cliCurrentBeta
-                          ? '已上传但未发布的最新版本（超前体验）'
+                          ? t("已上传但未发布的最新版本（超前体验）")
                           : cliOs === 'windows'
-                            ? '当前没有 windows-x64 Beta 版本'
-                            : '当前没有 Beta 版本'
+                            ? t("当前没有 windows-x64 Beta 版本")
+                            : t("当前没有 Beta 版本")
                       }
                     >
                       Beta
@@ -351,8 +337,8 @@ export default function Downloads() {
                     type="button"
                     className="downloads-snippet-copy"
                     onClick={() => copyText(`cli-install-${cliOs}-${effectiveChannel}`, cliCurrentSnippet)}
-                    aria-label="复制安装命令"
-                    title={copiedKey === `cli-install-${cliOs}-${effectiveChannel}` ? '已复制' : '复制命令'}
+                    aria-label={t("复制安装命令")}
+                    title={copiedKey === `cli-install-${cliOs}-${effectiveChannel}` ? t("已复制") : t("复制命令")}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                       <path
@@ -371,7 +357,7 @@ export default function Downloads() {
                   </button>
                 </div>
               ) : (
-                <div className="downloads-muted">暂无 CLI 安装信息</div>
+                <div className="downloads-muted">{t("暂无 CLI 安装信息")}</div>
               )}
             </div>
 
@@ -384,14 +370,10 @@ export default function Downloads() {
                 <div className="downloads-card-kicker">Resource Node</div>
                 <div className="downloads-card-title">FlopsResourceNode（FRN）</div>
               </div>
-              <div className="downloads-card-tag">专页</div>
+              <div className="downloads-card-tag">{t("专页")}</div>
             </div>
-            <p className="downloads-muted downloads-frn-teaser-text">
-              在本机运行 Ollama 等资源、通过隧道提供给云端使用的说明与安装包，请前往独立页面查看与下载。
-            </p>
-            <button type="button" className="downloads-primary" onClick={() => navigate('/download_frn')}>
-              进入 FRN 专页
-            </button>
+            <p className="downloads-muted downloads-frn-teaser-text">{t("在本机运行 Ollama 等资源、通过隧道提供给云端使用的说明与安装包，请前往独立页面查看与下载。")}</p>
+            <button type="button" className="downloads-primary" onClick={() => navigate('/download_frn')}>{t("进入 FRN 专页")}</button>
           </div>
         </div>
       ) : null}

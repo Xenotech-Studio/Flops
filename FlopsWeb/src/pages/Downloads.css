@@ -515,3 +515,5 @@ button.downloads-primary {
     grid-template-columns: 1fr 1fr 1fr;
   }
 }
+
+.downloads-page > .public-header { margin: -20px -18px 20px; }

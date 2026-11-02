@@ -1,13 +1,36 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './PublicHeader.css';
+import useLang from '../hooks/useLang.js';
+import { languagePath } from '../utils/publicLanguage.js';
 import ThemeToggleButton from './ThemeToggleButton.jsx';
 
-export default function PublicHeader() {
+export default function PublicHeader({ languageSwitch }) {
+  const { lang, en, path, setLang } = useLang();
   const { user } = useAuthContext();
   const { pathname, hash } = useLocation();
   const headerRef = useRef(null);
+
+  useEffect(() => {
+    const bare = languagePath(pathname, 'en').replace(/\/$/, '') || '/';
+    const titles = { '/': ['Flops — 以你为中心的 AI 管家', 'Flops — Your personal AI steward'], '/intro': ['Flops — 以你为中心的 AI 管家', 'Flops — Your personal AI steward'], '/download': ['下载 · Flops', 'Downloads · Flops'], '/login': ['登录 · Flops', 'Log in · Flops'], '/register': ['注册 · Flops', 'Sign up · Flops'] };
+    if (!titles[bare]) return;
+    const meta = document.querySelector('meta[name="description"]');
+    const oldDescription = meta?.content;
+    if (meta) meta.content = en ? 'Flops is your personal AI steward: say what you need, and it plans, executes, and reports back. Sign in to the hosted instance or self-host.' : 'Flops 是以你为中心的 AI 管家：你说要什么，剩下它安排、执行、回报。官方实例登录就能用，也支持自托管。';
+    const oldTitle = document.title;
+    document.title = titles[bare][en ? 1 : 0];
+    const links = [['canonical', languagePath(bare, lang)], ['alternate', bare, 'en'], ['alternate', bare, 'x-default'], ['alternate', languagePath(bare, 'zh'), 'zh-CN']].map(([rel, href, hreflang]) => {
+      const link = document.createElement('link');
+      link.rel = rel;
+      link.href = 'https://flops.xenotech.studio' + href;
+      if (hreflang) link.hreflang = hreflang;
+      document.head.appendChild(link);
+      return link;
+    });
+    return () => { document.title = oldTitle; if (meta) meta.content = oldDescription; links.forEach((link) => link.remove()); };
+  }, [pathname, lang, en]);
 
   useLayoutEffect(() => {
     const header = headerRef.current;
@@ -93,13 +116,18 @@ export default function PublicHeader() {
   return (
     <header className="public-header" ref={headerRef}>
       <div className="public-header-inner">
-        <Link className="public-header-brand" to="/intro">Flops</Link>
-        <nav className="public-header-nav" aria-label="产品导航">
-          <Link className="public-header-link" to="/docs" aria-current={pathname === '/docs' || pathname.startsWith('/docs/') ? 'page' : undefined}>文档</Link>
-          <Link className="public-header-link" to="/download">下载</Link>
-          <a className="public-header-link" href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">框架</a>
-          <Link className="public-header-entry" to={user ? '/' : '/login'}>{user ? '进入应用' : '登录 / 进入'}</Link>
-          <ThemeToggleButton />
+        <Link className="public-header-brand" to={path('/intro')}>Flops</Link>
+        <nav className="public-header-nav" aria-label={en ? 'Product navigation' : '产品导航'}>
+          <Link className="public-header-link" to={path('/docs')} aria-current={pathname === path('/docs') || pathname.startsWith(path('/docs/')) ? 'page' : undefined}>{en ? 'Docs' : '文档'}</Link>
+          <Link className="public-header-link" to={path('/download')}>{en ? 'Downloads' : '下载'}</Link>
+          <a className="public-header-link" href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">{en ? 'Framework' : '框架'}</a>
+          <Link className="public-header-entry" to={user ? '/' : path('/login')}>{user ? (en ? 'Open app' : '进入应用') : (en ? 'Log in / Enter' : '登录 / 进入')}</Link>
+          <ThemeToggleButton lang={lang} />
+          <div className="public-language-switch" role="group" aria-label="Language / 语言">
+            {languageSwitch || <>{[['zh', '中文'], ['en', 'English']].map(([value, label]) =>
+              <button key={value} type="button" lang={value === 'zh' ? 'zh-CN' : 'en'} aria-pressed={lang === value} onClick={() => setLang(value)}>{label}</button>
+            )}</>}
+          </div>
         </nav>
       </div>
     </header>

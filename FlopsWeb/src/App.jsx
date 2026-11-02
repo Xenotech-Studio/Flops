@@ -17,16 +17,23 @@ import { DisplaySettingsProvider } from './context/DisplaySettingsContext.jsx';
 import DocumentThemeSync from './components/DocumentThemeSync.jsx';
 import BeaconReporter from './lib/BeaconReporter.jsx';
 import './App.css';
+import useLang from './hooks/useLang.js';
+import { preferredLanguage } from './utils/publicLanguage.js';
 
 // 保护路由组件
 function ProtectedRoute({ children }) {
+  const { en } = useLang();
   const { user, loading } = useAuthContext();
+  const { pathname, search, hash } = useLocation();
 
   if (loading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>加载中...</div>;
+    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>{en ? 'Loading…' : '加载中...'}</div>;
   }
 
   if (!user) {
+    if (pathname === '/') {
+      return preferredLanguage() === 'zh' ? <Navigate to={'/cn' + search + hash} replace /> : <Intro />;
+    }
     return <Navigate to="/intro" replace />;
   }
 
@@ -35,10 +42,11 @@ function ProtectedRoute({ children }) {
 
 // 公开路由组件（如果已登录则重定向）
 function PublicRoute({ children }) {
+  const { en } = useLang();
   const { user, loading } = useAuthContext();
 
   if (loading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>加载中...</div>;
+    return <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>{en ? 'Loading…' : '加载中...'}</div>;
   }
 
   if (user) {
@@ -134,50 +142,36 @@ function ChatPersistentLayout() {
   );
 }
 
+const legacySlugs = { 'quick-start': 'what-is-flops', concepts: 'what-is-flops', install: 'install-and-onboard', 'data-security': 'privacy-security', cases: 'scenarios', browser: 'cobrowser', tutorial: 'what-is-flops' };
+
+function PublicRedirect({ to }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={to + search + hash} replace />;
+}
+
+function LegacyEnglishRedirect() {
+  const { pathname } = useLocation();
+  return <PublicRedirect to={pathname.replace(/^\/en/, '')} />;
+}
+
 function AppRoutes() {
+  const { lang } = useLang();
+  useEffect(() => { document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; }, [lang]);
   return (
     <Routes>
-      <Route path="/intro" element={<Intro />} />
-      <Route path="/docs" element={<Docs />} />
-      <Route path="/docs/build" element={<Docs section="build" />} />
-      <Route path="/docs/build/*" element={<Docs section="build" />} />
-      <Route path="/docs/quick-start" element={<Navigate to="/docs/what-is-flops" replace />} />
-      <Route path="/docs/concepts" element={<Navigate to="/docs/what-is-flops" replace />} />
-      <Route path="/docs/install" element={<Navigate to="/docs/install-and-onboard" replace />} />
-      <Route path="/docs/data-security" element={<Navigate to="/docs/privacy-security" replace />} />
-      <Route path="/docs/cases" element={<Navigate to="/docs/scenarios" replace />} />
-      <Route path="/docs/browser" element={<Navigate to="/docs/cobrowser" replace />} />
-      <Route path="/docs/tutorial" element={<Navigate to="/docs/what-is-flops" replace />} />
-      <Route path="/docs/:slug" element={<Docs />} />
-      <Route path="/docs/:area/:slug" element={<Docs />} />
-      <Route path="/en/docs" element={<Docs key="en" lang="en" />} />
-      <Route path="/en/docs/build" element={<Docs key="en" lang="en" section="build" />} />
-      <Route path="/en/docs/build/*" element={<Docs key="en" lang="en" section="build" />} />
-      <Route path="/en/docs/quick-start" element={<Navigate to="/en/docs/what-is-flops" replace />} />
-      <Route path="/en/docs/concepts" element={<Navigate to="/en/docs/what-is-flops" replace />} />
-      <Route path="/en/docs/install" element={<Navigate to="/en/docs/install-and-onboard" replace />} />
-      <Route path="/en/docs/data-security" element={<Navigate to="/en/docs/privacy-security" replace />} />
-      <Route path="/en/docs/cases" element={<Navigate to="/en/docs/scenarios" replace />} />
-      <Route path="/en/docs/browser" element={<Navigate to="/en/docs/cobrowser" replace />} />
-      <Route path="/en/docs/tutorial" element={<Navigate to="/en/docs/what-is-flops" replace />} />
-      <Route path="/en/docs/:slug" element={<Docs key="en" lang="en" />} />
-      <Route path="/en/docs/:area/:slug" element={<Docs key="en" lang="en" />} />
-      <Route
-        path="/login"
-        element={
-          <PublicRoute>
-            <Login />
-          </PublicRoute>
-        }
-      />
-      <Route
-        path="/register"
-        element={
-          <PublicRoute>
-            <Register />
-          </PublicRoute>
-        }
-      />
+      <Route path="/en/docs/*" element={<LegacyEnglishRedirect />} />
+      <Route path="/cn" element={<Intro />} />
+      {['', '/cn'].map((prefix) => <Route key={prefix}>
+        <Route path={`${prefix}/intro`} element={<Intro />} />
+        <Route path={`${prefix}/docs`} element={<Docs key={prefix} />} />
+        <Route path={`${prefix}/docs/build/*`} element={<Docs key={prefix} section="build" />} />
+        {Object.entries(legacySlugs).map(([old, current]) => <Route key={old} path={`${prefix}/docs/${old}`} element={<PublicRedirect to={`${prefix}/docs/${current}`} />} />)}
+        <Route path={`${prefix}/docs/:slug`} element={<Docs key={prefix} />} />
+        <Route path={`${prefix}/docs/:area/:slug`} element={<Docs key={prefix} />} />
+        <Route path={`${prefix}/download`} element={<Downloads />} />
+        <Route path={`${prefix}/login`} element={<PublicRoute><Login /></PublicRoute>} />
+        <Route path={`${prefix}/register`} element={<PublicRoute><Register /></PublicRoute>} />
+      </Route>)}
       <Route
         path="/forgot-password"
         element={
@@ -214,7 +208,6 @@ function AppRoutes() {
           </ProtectedRoute>
         }
       />
-      <Route path="/download" element={<Downloads />} />
       <Route path="/download_frn" element={<DownloadFrn />} />
       <Route
         path="/tools-test/:packagePath/:toolName"

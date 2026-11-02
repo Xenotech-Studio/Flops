@@ -2,252 +2,362 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://flops.xenotech.studio/</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/intro</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/intro" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/intro" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/intro" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/intro" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/intro</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/intro" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/intro" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/intro" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/download</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/download" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/download" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/download" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/download</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/download" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/download" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/download" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/login</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/login" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/login" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/login" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/login</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/login" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/login" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/login" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/register</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/register" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/register" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/register" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/register</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/register" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/register" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/register" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/whats-new</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-new" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-new" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/what-is-flops</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/what-is-flops" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/what-is-flops" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/what-is-flops" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/scenarios</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/scenarios" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/scenarios" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/scenarios" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/install-and-onboard</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/install-and-onboard" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/install-and-onboard" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/install-and-onboard" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/privacy-security</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/privacy-security" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/privacy-security" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/privacy-security" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/whats-next</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-next" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/whats-next" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-next" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/prompting</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/prompting" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/prompting" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/prompting" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/models</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/models" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/models" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/models" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/sessions</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/sessions" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/sessions" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/sessions" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/planning</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/planning" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/planning" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/planning" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/docs-cowriter</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/docs-cowriter" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/docs-cowriter" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/docs-cowriter" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/cobrowser</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/cobrowser" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/cobrowser" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/cobrowser" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/cococoder</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/cococoder" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/cococoder" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/cococoder" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/usecase-cross-device-office</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/usecase-cross-device-office" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/usecase-developer</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/usecase-developer" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/usecase-developer" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/usecase-developer" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/faq</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/faq" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/faq" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/license</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/license" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/license" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/dev-overview</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/dev-overview" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/dev-overview" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/architecture</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/architecture" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/architecture" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/show-document</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/show-document" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/show-document" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/insert-reference</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/insert-reference" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/resource-node</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/whats-new/release-notes</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-new/release-notes" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-new/release-notes" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/whats-new</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/whats-new" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-new" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-new" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/what-is-flops</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/what-is-flops" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/what-is-flops" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/what-is-flops" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/what-is-flops" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/what-is-flops" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/scenarios</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/scenarios" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/scenarios" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/scenarios" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/scenarios" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/scenarios" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/install-and-onboard</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/install-and-onboard" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/install-and-onboard" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/install-and-onboard" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/install-and-onboard" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/install-and-onboard" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/privacy-security</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/privacy-security" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/privacy-security" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/privacy-security" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/privacy-security" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/privacy-security" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/whats-next</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/whats-next" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-next" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/whats-next" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-next" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/whats-next" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/prompting</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/prompting" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/prompting" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/prompting" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/prompting" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/prompting" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/models</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/models" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/models" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/models" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/models" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/models" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/sessions</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/sessions" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/sessions" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/sessions" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/sessions" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/sessions" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/planning</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/planning" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/planning" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/planning" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/planning" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/planning" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/docs-cowriter</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/docs-cowriter" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/docs-cowriter" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/docs-cowriter" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/docs-cowriter" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/docs-cowriter" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/cobrowser</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/cobrowser" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/cobrowser" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/cobrowser" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/cobrowser" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/cobrowser" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/cococoder</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/cococoder" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/cococoder" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/cococoder" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/cococoder" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/cococoder" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/usecase-cross-device-office</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/usecase-cross-device-office" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/usecase-cross-device-office" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/usecase-developer</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/usecase-developer" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/usecase-developer" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/docs/usecase-developer" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/usecase-developer" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/usecase-developer" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/faq</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/faq" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/faq" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/faq" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/license</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/license" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/license" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/license" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/dev-overview</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/dev-overview" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/dev-overview" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/dev-overview" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/architecture</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/architecture" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/architecture" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/architecture" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api/show-document</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/show-document" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/show-document" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/show-document" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/insert-reference" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/resource-node</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/resource-node" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/resource-node/wechat-listen</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/whats-new/release-notes</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/whats-new/release-notes" />
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-new/release-notes" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-new/release-notes" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/what-is-flops</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/what-is-flops" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/what-is-flops" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/what-is-flops" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/scenarios</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/scenarios" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/scenarios" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/scenarios" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/install-and-onboard</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/install-and-onboard" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/install-and-onboard" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/install-and-onboard" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/privacy-security</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/privacy-security" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/privacy-security" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/privacy-security" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/whats-next</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/whats-next" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-next" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/whats-next" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/prompting</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/prompting" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/prompting" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/prompting" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/models</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/models" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/models" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/models" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/sessions</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/sessions" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/sessions" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/sessions" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/planning</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/planning" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/planning" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/planning" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/docs-cowriter</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/docs-cowriter" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/docs-cowriter" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/docs-cowriter" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/cobrowser</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/cobrowser" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/cobrowser" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/cobrowser" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/cococoder</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/cococoder" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/cococoder" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/cococoder" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/usecase-cross-device-office</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/usecase-cross-device-office" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/usecase-cross-device-office" />
-  </url>
-  <url>
-    <loc>https://flops.xenotech.studio/en/docs/usecase-developer</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/docs/usecase-developer" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/usecase-developer" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://flops.xenotech.studio/en/docs/usecase-developer" />
   </url>
 </urlset>

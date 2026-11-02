@@ -2,6 +2,9 @@ import { mkdir, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/prom
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { publicDocument } from './docs-metadata.mjs';
+import { languagePath } from '../src/utils/publicLanguage.js';
+
+const publicOnly = process.env.FLOPS_DOCS_PUBLIC_ONLY === '1';
 
 // 相对脚本定位；除 userdoc 外，仅聚合清单中明确允许公开的来源。
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -151,14 +154,14 @@ async function syncDocs() {
       group: group.title,
       section: group.section,
       source: sourceDoc?.source || `FlopsWeb/src/content/docs/${page.slug}.md`,
-      markdown: sourceDoc?.markdown ?? await readFile(join(outputDir, `${page.slug}.md`), 'utf8'),
+      markdown: !publicOnly && sourceDoc ? sourceDoc.markdown : await readFile(join(outputDir, `${page.slug}.md`), 'utf8'),
     };
   })));
   validatePages(docs, sections);
   const groups = metadata.groups;
   const englishDir = fileURLToPath(new URL('../src/content/docs-en/', import.meta.url));
   const englishMetadata = JSON.parse(await readFile(join(englishDir, '_meta.json'), 'utf8'));
-  const englishSections = new Map([['use', { id: 'use', title: 'User Guide', href: '/en/docs', order: 1, kind: 'use' }]]);
+  const englishSections = new Map([['use', { id: 'use', title: 'User Guide', href: '/docs', order: 1, kind: 'use' }]]);
   const englishDocs = await Promise.all(englishMetadata.groups.flatMap((group) => group.pages.map(async (page) => ({
     ...page, section: group.section, group: group.title,
     source: `FlopsWeb/src/content/docs-en/${page.slug}.md`,
@@ -168,14 +171,16 @@ async function syncDocs() {
   const englishPublicDocs = englishDocs.map((doc) => publicDocument(doc, englishSections.get(doc.section), 'en'));
 
   // 公开出口与页面正文使用同一集合；解析失败时也不触碰上次成功的生成物。
-  const publicDocs = docs.map((doc) => publicDocument(doc, sections.get(doc.section)));
+  const publicDocs = docs.map((doc) => publicDocument({ ...doc, href: languagePath(doc.href, 'zh') }, { ...sections.get(doc.section), href: languagePath(sections.get(doc.section).href, 'zh') }));
   const currentFiles = new Set([...docs.map((doc) => `${doc.slug}.md`), ...englishDocs.map((doc) => `en/${doc.slug}.md`)]);
   for (const dir of [outputDir, publicSourceDir]) {
     await mkdir(dir, { recursive: true });
     if (dir === publicSourceDir) await cleanGenerated(dir, currentFiles);
   }
-  for (const doc of docs) await writeDocument(outputDir, doc.slug, doc.markdown);
-  await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups }, null, 2)}\n`);
+  if (!publicOnly) {
+    for (const doc of docs) await writeDocument(outputDir, doc.slug, doc.markdown);
+    await writeFile(join(outputDir, '_meta.json'), `${JSON.stringify({ groups }, null, 2)}\n`);
+  }
   for (const doc of publicDocs) await writeDocument(publicSourceDir, doc.entry.slug, doc.markdown);
   await writeFile(join(publicDir, 'docs-index.json'), `${JSON.stringify(publicDocs.map((doc) => doc.entry), null, 2)}\n`);
   for (const doc of englishPublicDocs) await writeDocument(publicSourceDir, `en/${doc.entry.slug}`, doc.markdown);

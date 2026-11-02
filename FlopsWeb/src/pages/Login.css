@@ -158,3 +158,7 @@ html[data-theme="dark"] .form-group input:focus {
   border-radius: 8px;
   font-size: 13px;
 }
+
+.public-auth-page { height: 100%; overflow-y: auto; background: var(--color-bg-muted); }
+.public-auth-page .login-container { height: auto; min-height: calc(100% - var(--public-header-height, 64px)); max-height: none; overflow: visible; padding: 32px 16px; }
+.public-auth-page .login-box { box-sizing: border-box; }

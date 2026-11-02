@@ -4,9 +4,9 @@ import './ThemeToggleButton.css';
 const NEXT_MODE = { system: 'light', light: 'dark', dark: 'system' };
 const LABELS = { system: '自动（跟随系统）', light: '亮色', dark: '暗色' };
 
-export default function ThemeToggleButton() {
+export default function ThemeToggleButton({ lang = 'zh' }) {
   const { colorThemeMode, setColorThemeMode } = useDisplaySettings();
-  const label = `主题：${LABELS[colorThemeMode]}`;
+  const label = lang === 'en' ? `Theme: ${{ system: 'System', light: 'Light', dark: 'Dark' }[colorThemeMode]}` : `主题：${LABELS[colorThemeMode]}`;
   return (
     <button type="button" className="theme-toggle-btn" title={label} aria-label={label}
       onClick={() => setColorThemeMode(NEXT_MODE[colorThemeMode])}>

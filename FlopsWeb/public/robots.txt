@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+
+# 文档已经是服务端可读的静态 HTML（无需 JS）
+# 原始 Markdown 也可直接取：/docs-source/<slug>.md、/docs-source/en/<slug>.md
+# 文档索引：/docs-index.json、/docs-index-en.json
+
+Sitemap: https://flops.xenotech.studio/sitemap.xml

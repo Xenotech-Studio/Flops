@@ -114,3 +114,12 @@
     transition: none;
   }
 }
+
+.public-language-switch { display: flex; gap: 4px; margin-left: auto; }
+.public-language-switch button { border: 0; border-radius: var(--radius-md); padding: 6px 8px; background: transparent; color: var(--color-text-muted); font: inherit; cursor: pointer; }
+.public-language-switch button[aria-pressed="true"] { color: var(--color-text-strong); background: var(--color-bg-secondary); text-decoration: underline; text-underline-offset: 4px; }
+.public-language-switch button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+@media (max-width: 640px) {
+  .public-header-inner { flex-wrap: wrap; gap: 4px; }
+  .public-header-nav { flex-wrap: wrap; gap: 8px; }
+}

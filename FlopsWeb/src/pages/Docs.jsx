@@ -11,8 +11,8 @@ import { DOC_GROUPS as EN_GROUPS, DOC_PAGES as EN_PAGES } from '../content/docs-
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import './Docs.css';
-
-const defaultDescription = 'Flops 是能够实际使用计算机和工具的 AI Agent，也是你与整个 AI Agent 工作生态之间的统一入口。官方实例登录就能用，也支持自托管。';
+import useLang from '../hooks/useLang.js';
+import { languagePath } from '../utils/publicLanguage.js';
 
 function DocsSidebar({ activeSlug, groups, lang }) {
   const [open, setOpen] = useState(false);
@@ -22,7 +22,7 @@ function DocsSidebar({ activeSlug, groups, lang }) {
       <button type="button" className="docs-menu-toggle" aria-expanded={open} aria-controls="docs-navigation" onClick={() => setOpen(!open)}>
         {lang === 'en' ? 'Contents' : '文档目录'} <span aria-hidden="true">{open ? '−' : '+'}</span>
       </button>
-      <nav id="docs-navigation" className={`docs-navigation${open ? ' is-open' : ''}`} aria-label="文档目录">
+      <nav id="docs-navigation" className={`docs-navigation${open ? ' is-open' : ''}`} aria-label={lang === 'en' ? 'Contents' : '文档目录'}>
         {groups.map((group) => (
           <div className="docs-nav-group" key={group.title}>
             <p className="docs-nav-group-title">{group.title}</p>
@@ -48,6 +48,8 @@ function DocsSidebar({ activeSlug, groups, lang }) {
 }
 
 function MarkdownLink({ href = '', children, title }) {
+  const { lang } = useLang();
+  if (/^\/(?:en\/|cn\/)?(?:docs|intro|download|login|register)(?:\/|$)/.test(href)) href = languagePath(href, lang);
   if ((href.startsWith('/') && !href.startsWith('//')) || href.startsWith('#')) {
     return <Link to={href} title={title}>{children}</Link>;
   }
@@ -113,11 +115,20 @@ const markdownComponents = {
   pre: ({ children }) => <pre tabIndex={0} aria-label="代码块，可横向滚动">{children}</pre>,
 };
 
-export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
+export default function Docs({ section: routeSection = 'use' }) {
+  const { lang } = useLang();
   const en = lang === 'en';
-  const base = en ? '/en/docs' : '/docs';
-  const allGroups = en ? EN_GROUPS : DOC_GROUPS;
-  const allPages = en ? EN_PAGES : DOC_PAGES;
+  const base = en ? '/docs' : '/cn/docs';
+  const allPages = DOC_PAGES.map((page) => {
+    const translated = en && EN_PAGES.find((candidate) => candidate.slug === page.slug);
+    return { ...(translated || page), href: languagePath(page.href, lang), untranslated: en && !translated };
+  });
+  const groupLabels = { '参考': 'Reference', '概览': 'Overview', '架构说明': 'Architecture', '资源节点': 'Resource Nodes', '产品动态': 'Product Updates' };
+  const allGroups = DOC_GROUPS.map((group) => ({
+    ...group,
+    title: en ? EN_GROUPS.find((candidate) => candidate.pages.some((page) => group.pages.some((other) => other.slug === page.slug)))?.title || groupLabels[group.title] || group.title : group.title,
+    pages: group.pages.map((page) => allPages.find((candidate) => candidate.slug === page.slug)),
+  }));
   const t = (zh, english) => en ? english : zh;
   const { slug: singleSlug, area: routeArea, '*': nestedSlug } = useParams();
   const routeSlug = singleSlug || nestedSlug?.replace(/\/$/, '');
@@ -149,19 +160,33 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
   const next = pages[index + 1];
   const homeHref = currentSection?.href || base;
   const homeLabel = en ? 'Back to documentation' : section !== 'use' && currentSection ? `返回${currentSection.title}首页` : '返回文档首页';
-  const pageTitle = doc?.title || (en ? 'Translation coming soon' : null) || (isSectionHome ? currentSection?.title || '文档' : '文档不存在');
+  const pageTitle = doc?.title || (isSectionHome ? currentSection?.title || t('文档', 'Docs') : t('文档不存在', 'Page not found'));
   const markdown = normalizeDocsContainers(doc?.markdown || '');
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch(en ? '/docs-index-en.json' : '/docs-index.json', { signal: controller.signal }).then(async (response) => {
+    const readIndex = async (url) => {
+      const response = await fetch(url, { signal: controller.signal });
       if (!response.ok) throw new Error('Index unavailable');
       const data = await response.json();
       if (!Array.isArray(data) || data.some((page) => !page.section_title || !page.section_url || !Array.isArray(page.headings))) throw new Error('Invalid index');
-      setDocIndex(data);
+      return data;
+    };
+    Promise.all([readIndex('/docs-index.json'), en ? readIndex('/docs-index-en.json') : Promise.resolve([])]).then(([chinese, english]) => {
+      const sectionLabels = { use: 'User Guide', build: 'Developers', changelog: "What's New" };
+      setDocIndex(chinese.map((page) => {
+        const translated = en && english.find((candidate) => candidate.slug === page.slug);
+        return {
+          ...(translated || page),
+          canonical_url: languagePath(page.canonical_url, lang),
+          section_url: languagePath(page.section_url, lang),
+          section_title: en ? sectionLabels[page.section] || page.section_title : page.section_title,
+        };
+      }));
+      setIndexFailed(false);
     }).catch(() => { if (!controller.signal.aborted) setIndexFailed(true); });
     return () => controller.abort();
-  }, [en]);
+  }, [en, lang]);
 
   useLayoutEffect(() => {
     const page = pageRef.current;
@@ -193,18 +218,17 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
   useEffect(() => {
     const meta = document.querySelector('meta[name="description"]');
     if (!meta) return;
+    const originalDescription = meta.content;
     meta.content = pageMetadata?.summary || pageTitle;
-    return () => { meta.content = defaultDescription; };
+    return () => { meta.content = originalDescription; };
   }, [pageMetadata?.summary, pageTitle]);
 
   useEffect(() => {
-    const originalLang = document.documentElement.lang;
-    document.documentElement.lang = en ? 'en' : 'zh-CN';
     const origin = 'https://flops.xenotech.studio';
     const path = pathname.replace(/\/$/, '');
     const zhPage = DOC_PAGES.find((page) => page.slug === doc?.slug);
     const enPage = EN_PAGES.find((page) => page.slug === doc?.slug);
-    const home = path === base;
+    const home = path === base || isSectionHome;
     const links = [];
     const add = (rel, href, hreflang) => {
       const link = document.createElement('link');
@@ -216,16 +240,15 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
     };
     add('canonical', path);
     if (home || zhPage) {
-      add('alternate', home ? '/docs' : zhPage.href, 'zh-CN');
-      add('alternate', home ? '/docs' : zhPage.href, 'x-default');
+      add('alternate', home ? languagePath(path, 'zh') : languagePath(zhPage.href, 'zh'), 'zh-CN');
     }
     // Only advertise real translations as language alternatives.
-    if (home || enPage) add('alternate', home ? '/en/docs' : enPage.href, 'en');
+    if (enPage) add('alternate', home ? languagePath(path, 'en') : languagePath(enPage.href, 'en'), 'en');
+    if (doc?.slug) add('alternate', languagePath(path, 'en'), 'x-default');
     return () => {
-      document.documentElement.lang = originalLang;
       links.forEach((link) => link.remove());
     };
-  }, [en, pathname, doc?.slug, base]);
+  }, [en, pathname, doc?.slug, base, isSectionHome]);
 
   useEffect(() => {
     if (hash) {
@@ -242,21 +265,14 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
 
   return (
     <div className="docs-page" ref={pageRef}>
-      <PublicHeader lang={lang} languageSwitch={
-        <>
-          <Link className="public-header-link" to={DOC_PAGES.find((page) => page.slug === slug)?.href || '/docs'} lang="zh-CN" aria-current={!en ? 'true' : undefined}>中文</Link>
-          {EN_PAGES.some((page) => page.slug === slug) ?
-            <Link className="public-header-link" to={EN_PAGES.find((page) => page.slug === slug).href} lang="en" aria-current={en ? 'true' : undefined}>English</Link> :
-            <span className="public-header-link" aria-disabled="true" title="该篇暂无英文">English <small>（该篇暂无英文）</small></span>}
-        </>
-      } />
+      <PublicHeader />
       <div className="docs-area-bar" ref={areaRef}>
         <div className="docs-area-inner">
-          <nav aria-label="文档区域">
+          <nav aria-label={t('文档区域', 'Documentation sections')}>
             {sections.map((area) => <Link key={area.id} to={area.href} aria-current={area.id === section ? 'page' : undefined}>{area.title}</Link>)}
             {!sections.length ? <span className="docs-index-status" role="status">{indexFailed ? t('文档索引暂不可用', 'Documentation index unavailable') : t('加载文档索引…', 'Loading documentation…')}</span> : null}
           </nav>
-          <button type="button" className="docs-search-trigger" aria-label="搜索文档" onClick={() => setSearchOpen(true)} disabled={!docIndex.length} aria-keyshortcuts="Meta+K Control+K">
+          <button type="button" className="docs-search-trigger" aria-label={t('搜索文档', 'Search docs')} onClick={() => setSearchOpen(true)} disabled={!docIndex.length} aria-keyshortcuts="Meta+K Control+K">
             <Search size={14} aria-hidden="true" /><span>{t('搜索文档', 'Search docs')}</span><kbd>⌘K</kbd>
           </button>
         </div>
@@ -264,13 +280,14 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
       <div className="docs-layout">
         <DocsSidebar key={pathname} activeSlug={slug} groups={groups} lang={lang} />
         <main className="docs-main">
-          <nav className="docs-breadcrumb" aria-label="文档位置">
+          <nav className="docs-breadcrumb" aria-label={t('文档位置', 'Breadcrumb')}>
             <Link to={homeHref}>{ancestors.length ? currentSection?.title : homeLabel}</Link>
             {ancestors.length ? <>
               {ancestors.map((parent) => <span key={parent.slug}> / <Link to={parent.href}>{parent.title}</Link></span>)}
               <span aria-current="page"> / {doc.title}</span>
             </> : doc ? <span> / {doc.group}</span> : null}
           </nav>
+          {doc?.untranslated ? <div className="docs-translation-notice" role="note" lang="en">This page isn't translated yet — showing the Chinese version.</div> : null}
           {isSectionHome && !doc ? (
             <article className="docs-markdown">
               <h1>{currentSection?.title || '文档'}</h1>
@@ -282,8 +299,8 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
           ) : doc ? (
             <>
               <div className="docs-article">
-                <CopyMarkdown key={`${lang}-${doc.slug}`} lang={lang} url={pageMetadata?.markdown_url || `/docs-source/${en ? 'en/' : ''}${doc.slug}.md`} />
-                <article className="docs-markdown">
+                <CopyMarkdown key={`${lang}-${doc.slug}`} lang={lang} url={pageMetadata?.markdown_url || `/docs-source/${en && !doc.untranslated ? 'en/' : ''}${doc.slug}.md`} />
+                <article className="docs-markdown" lang={doc.untranslated || !en ? 'zh-CN' : 'en'}>
                 <ReactMarkdown
                   skipHtml
                   remarkPlugins={[remarkGfm, remarkDocsCallouts]}
@@ -294,7 +311,7 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
                 </ReactMarkdown>
                 </article>
               </div>
-              <nav className="docs-pagination" aria-label="文档翻页">
+              <nav className="docs-pagination" aria-label={t('文档翻页', 'Pagination')}>
                 {previous ? (
                   <Link to={previous.href} rel="prev"><span>{t('上一篇', 'Previous')}</span>{previous.title}</Link>
                 ) : <span />}
@@ -305,8 +322,8 @@ export default function Docs({ section: routeSection = 'use', lang = 'zh' }) {
             </>
           ) : (
             <article className="docs-markdown">
-              <h1>{t('文档不存在', 'Translation coming soon')}</h1>
-              <p>{en ? <>This page is not available in English yet. <Link to={DOC_PAGES.find((page) => page.slug === routeSlug)?.href || '/docs'}>Read in Chinese</Link> or <Link to={homeHref}>browse English documentation</Link>.</> : <>请从左侧目录选择一篇文档，或<Link to={homeHref}>{homeLabel}</Link>。</>}</p>
+              <h1>{t('文档不存在', 'Page not found')}</h1>
+              <p>{en ? <>This documentation page could not be found. <Link to={languagePath('/docs', 'zh')}>Browse Chinese documentation</Link> or <Link to={homeHref}>browse English documentation</Link>.</> : <>请从左侧目录选择一篇文档，或<Link to={homeHref}>{homeLabel}</Link>。</>}</p>
             </article>
           )}
         </main>

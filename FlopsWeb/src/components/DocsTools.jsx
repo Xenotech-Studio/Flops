@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Copy, Search, X } from 'lucide-react';
 
-export function CopyMarkdown({ url }) {
+export function CopyMarkdown({ url, lang = 'en' }) {
   const [status, setStatus] = useState('idle');
   useEffect(() => {
     if (status !== 'copied' && status !== 'failed') return;
@@ -23,12 +23,12 @@ export function CopyMarkdown({ url }) {
   return (
     <button type="button" className="docs-copy" onClick={copy} disabled={status === 'copying'}>
       <Copy size={14} aria-hidden="true" />
-      <span aria-live="polite">{status === 'copied' ? '已复制' : status === 'failed' ? '复制失败' : status === 'copying' ? '复制中…' : '复制本页 Markdown'}</span>
+      <span aria-live="polite">{lang === 'en' ? { copied: 'Copied', failed: 'Copy failed', copying: 'Copying…', idle: 'Copy Markdown' }[status] : { copied: '已复制', failed: '复制失败', copying: '复制中…', idle: '复制本页 Markdown' }[status]}</span>
     </button>
   );
 }
 
-export function DocsOutline({ headings, scrollRef }) {
+export function DocsOutline({ headings, scrollRef, lang = 'en' }) {
   const [active, setActive] = useState(headings[0]?.id);
   useEffect(() => {
     const root = scrollRef.current;
@@ -75,8 +75,8 @@ export function DocsOutline({ headings, scrollRef }) {
 
   return (
     <aside className="docs-outline">
-      <nav aria-label="本页目录">
-        <p>本页目录</p>
+      <nav aria-label={lang === 'en' ? 'On this page' : '本页目录'}>
+        <p>{lang === 'en' ? 'On this page' : '本页目录'}</p>
         <ul>{headings.map((heading) => (
           <li key={heading.id} data-level={heading.level}>
             <a href={`#${encodeURIComponent(heading.id)}`} aria-current={active === heading.id ? 'location' : undefined} onClick={(event) => jump(event, heading.id)}>{heading.text}</a>
@@ -102,7 +102,7 @@ function matchScore(text, query) {
   return Math.max(1, 40 - (cursor - first) - Math.min(first, 20));
 }
 
-export function DocsSearch({ pages, section, onClose }) {
+export function DocsSearch({ pages, section, onClose, lang = 'en' }) {
   const dialogRef = useRef(null);
   const inputRef = useRef(null);
   const [query, setQuery] = useState('');
@@ -144,10 +144,10 @@ export function DocsSearch({ pages, section, onClose }) {
   }
 
   return (
-    <dialog className="docs-search-dialog" ref={dialogRef} aria-label="搜索文档" onCancel={(event) => { event.preventDefault(); onClose(); }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <dialog className="docs-search-dialog" ref={dialogRef} aria-label={lang === 'en' ? 'Search docs' : '搜索文档'} onCancel={(event) => { event.preventDefault(); onClose(); }} onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="docs-search-input-row">
         <Search size={18} aria-hidden="true" />
-        <input ref={inputRef} role="combobox" aria-label="搜索文档" aria-expanded="true" aria-autocomplete="list" aria-controls="docs-search-results" aria-activedescendant={active >= 0 ? `docs-search-result-${active}` : undefined} placeholder="搜索标题、摘要和小节…" value={query} onChange={(event) => { setQuery(event.target.value); setSelected(0); }} onKeyDown={(event) => {
+        <input ref={inputRef} role="combobox" aria-label={lang === 'en' ? 'Search docs' : '搜索文档'} aria-expanded="true" aria-autocomplete="list" aria-controls="docs-search-results" aria-activedescendant={active >= 0 ? `docs-search-result-${active}` : undefined} placeholder={lang === 'en' ? 'Search titles, summaries, and sections…' : '搜索标题、摘要和小节…'} value={query} onChange={(event) => { setQuery(event.target.value); setSelected(0); }} onKeyDown={(event) => {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             if (results.length) setSelected((active + (event.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length);
@@ -156,17 +156,17 @@ export function DocsSearch({ pages, section, onClose }) {
             go(results[active].page);
           }
         }} />
-        <button type="button" onClick={onClose} aria-label="关闭搜索"><X size={18} aria-hidden="true" /></button>
+        <button type="button" onClick={onClose} aria-label={lang === 'en' ? 'Close search' : '关闭搜索'}><X size={18} aria-hidden="true" /></button>
       </div>
-      <ul id="docs-search-results" role="listbox" aria-label="搜索结果">
+      <ul id="docs-search-results" role="listbox" aria-label={lang === 'en' ? 'Search results' : '搜索结果'}>
         {results.map(({ page }, index) => (
           <li key={page.slug} id={`docs-search-result-${index}`} role="option" aria-selected={index === active} onMouseMove={() => setSelected(index)} onMouseDown={(event) => event.preventDefault()} onClick={() => go(page)}>
             <strong>{page.title}</strong><span>{page.summary}</span>
           </li>
         ))}
       </ul>
-      {!results.length ? <p className="docs-search-empty" role="status">没有找到相关文档</p> : null}
-      <div className="docs-search-help">↑↓ 选择 · Enter 打开 · Esc 关闭</div>
+      {!results.length ? <p className="docs-search-empty" role="status">{lang === 'en' ? 'No matching documents' : '没有找到相关文档'}</p> : null}
+      <div className="docs-search-help">{lang === 'en' ? '↑↓ Select · Enter Open · Esc Close' : '↑↓ 选择 · Enter 打开 · Esc 关闭'}</div>
     </dialog>
   );
 }

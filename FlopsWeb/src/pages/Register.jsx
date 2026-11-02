@@ -1,3 +1,5 @@
+import usePublicCopy from '../hooks/usePublicCopy.js';
+import { REGISTER_COPY } from '../i18n/publicCopy.js';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
@@ -12,6 +14,7 @@ import {
 import { obtainCaptcha, isCaptchaCanceled } from '../utils/captcha.js';
 import { setCooldown as persistCooldown, remainingCooldown } from '../utils/cooldownStorage.js';
 import './Login.css';
+import PublicHeader from '../components/PublicHeader.jsx';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
@@ -41,6 +44,7 @@ async function checkUserIdAvailable(userId) {
 }
 
 export default function Register() {
+  const { t, path } = usePublicCopy(REGISTER_COPY);
   const [userId, setUserId] = useState('');
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
@@ -107,7 +111,7 @@ export default function Register() {
     setInfo('');
     const target = email.trim().toLowerCase();
     if (!EMAIL_RE.test(target)) {
-      setError('请输入正确的邮箱');
+      setError(t("请输入正确的邮箱"));
       return;
     }
     setSending(true);
@@ -127,9 +131,9 @@ export default function Register() {
       const secs = data?.cooldown || 60;
       persistCooldown('register', target, secs);
       startCooldown(secs);
-      setInfo('验证码已发送，请查收邮箱（含垃圾箱）');
+      setInfo(t("验证码已发送，请查收邮箱（含垃圾箱）"));
     } catch (err) {
-      setError(err?.message || '验证码发送失败');
+      setError(err?.message || t("验证码发送失败"));
     } finally {
       setSending(false);
     }
@@ -145,7 +149,7 @@ export default function Register() {
       code: code.trim(),
     });
     const tok = data?.verify_token;
-    if (!tok) throw new Error('验证码校验失败');
+    if (!tok) throw new Error(t("验证码校验失败"));
     setVerifyToken(tok);
     setVerifiedEmail(target);
     return tok;
@@ -158,18 +162,18 @@ export default function Register() {
 
     const id = userId.trim();
     const target = email.trim().toLowerCase();
-    if (!id) return setError('用户ID 不能为空');
-    if (id.includes(':')) return setError('用户ID 不能包含冒号');
-    if (!EMAIL_RE.test(target)) return setError('请输入正确的邮箱');
-    if (!code.trim()) return setError('请填写邮箱验证码');
-    if (password.length < 6) return setError('密码至少 6 个字符');
-    if (password !== confirm) return setError('两次输入的密码不一致');
+    if (!id) return setError(t("用户ID 不能为空"));
+    if (id.includes(':')) return setError(t("用户ID 不能包含冒号"));
+    if (!EMAIL_RE.test(target)) return setError(t("请输入正确的邮箱"));
+    if (!code.trim()) return setError(t("请填写邮箱验证码"));
+    if (password.length < 6) return setError(t("密码至少 6 个字符"));
+    if (password !== confirm) return setError(t("两次输入的密码不一致"));
 
     setLoading(true);
     try {
       const available = await checkUserIdAvailable(id);
       if (!available) {
-        setError('该用户ID 已被占用，请换一个');
+        setError(t("该用户ID 已被占用，请换一个"));
         return;
       }
       const token = await ensureVerifyToken();
@@ -188,7 +192,7 @@ export default function Register() {
           k_user_recovery_blob = bytesToBase64(aesGcmEncrypt(kUserBytes, recoverySecret));
           recoverySecretB64 = bytesToBase64(recoverySecret);
         } catch (e) {
-          setError(`恢复密钥生成失败：${e?.message || e}`);
+          setError(`${t('恢复密钥生成失败：')}${e?.message || e}`);
           return;
         }
       }
@@ -224,19 +228,21 @@ export default function Register() {
       }
       navigate('/');
     } catch (err) {
-      setError(err?.message || '注册失败');
+      setError(err?.message || t("注册失败"));
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="login-container">
+    <div className="public-auth-page">
+      <PublicHeader />
+      <div className="login-container">
       <div className="login-box">
-        <h1>注册</h1>
+        <h1>{t("注册")}</h1>
         <form onSubmit={handleSubmit}>
           <div className="form-group">
-            <label htmlFor="reg-userId">用户ID</label>
+            <label htmlFor="reg-userId">{t("用户ID")}</label>
             <input
               id="reg-userId"
               type="text"
@@ -248,7 +254,7 @@ export default function Register() {
             />
           </div>
           <div className="form-group">
-            <label htmlFor="reg-email">邮箱</label>
+            <label htmlFor="reg-email">{t("邮箱")}</label>
             <input
               id="reg-email"
               type="email"
@@ -260,7 +266,7 @@ export default function Register() {
             />
           </div>
           <div className="form-group">
-            <label htmlFor="reg-code">邮箱验证码</label>
+            <label htmlFor="reg-code">{t("邮箱验证码")}</label>
             <div className="reg-code-row">
               <input
                 id="reg-code"
@@ -280,12 +286,12 @@ export default function Register() {
                 onClick={handleSendCode}
                 disabled={sending || loading || cooldown > 0 || !EMAIL_RE.test(email.trim())}
               >
-                {sending ? '发送中…' : cooldown > 0 ? `${cooldown}s 后重发` : '获取验证码'}
+                {sending ? t("发送中…") : cooldown > 0 ? t('{seconds}s 后重发').replace('{seconds}', cooldown) : t("获取验证码")}
               </button>
             </div>
           </div>
           <div className="form-group">
-            <label htmlFor="reg-password">密码</label>
+            <label htmlFor="reg-password">{t("密码")}</label>
             <input
               id="reg-password"
               type="password"
@@ -297,7 +303,7 @@ export default function Register() {
             />
           </div>
           <div className="form-group">
-            <label htmlFor="reg-confirm">确认密码</label>
+            <label htmlFor="reg-confirm">{t("确认密码")}</label>
             <input
               id="reg-confirm"
               type="password"
@@ -318,25 +324,21 @@ export default function Register() {
                 style={{ marginTop: 3 }}
               />
               <span style={{ color: 'var(--color-text-muted, #666)' }}>
-                <strong style={{ color: 'var(--color-text-primary, #222)' }}>生成恢复密钥并发到我的邮箱</strong>
+                <strong style={{ color: 'var(--color-text-primary, #222)' }}>{t("生成恢复密钥并发到我的邮箱")}</strong>
                 <br />
-                <span style={{ fontSize: '0.78rem' }}>
-                  勾选 = 这封邮件可以在你忘密码时恢复加密对话历史。**这意味着这封邮件就是你账户的备用钥匙**，
-                  邮箱被攻破即数据可能泄露。**不勾选** = 真正只有你密码能解你的数据，但忘密码 + 设备都没了 =
-                  数据永久丢失（除非走人工工单恢复，较慢）。
-                </span>
+                <span style={{ fontSize: '0.78rem' }}>{t("勾选 = 这封邮件可以在你忘密码时恢复加密对话历史。**这意味着这封邮件就是你账户的备用钥匙**， 邮箱被攻破即数据可能泄露。**不勾选** = 真正只有你密码能解你的数据，但忘密码 + 设备都没了 = 数据永久丢失（除非走人工工单恢复，较慢）。")}</span>
               </span>
             </label>
           </div>
           {error && <div className="error-message">{error}</div>}
           {!error && info && <div className="info-message">{info}</div>}
           <button type="submit" disabled={loading} className="login-button">
-            {loading ? '注册中...' : '注册'}
+            {loading ? t("注册中...") : t("注册")}
           </button>
         </form>
-        <div className="login-alt-action">
-          已有账号？<Link to="/login">直接登录</Link>
+        <div className="login-alt-action">{t("已有账号？")}<Link to={path('/login')}>{t("直接登录")}</Link>
         </div>
+      </div>
       </div>
     </div>
   );

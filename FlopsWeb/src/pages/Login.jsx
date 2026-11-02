@@ -1,3 +1,5 @@
+import usePublicCopy from '../hooks/usePublicCopy.js';
+import { LOGIN_COPY } from '../i18n/publicCopy.js';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
@@ -8,6 +10,7 @@ import {
   kUserToStorageString,
 } from '../userSystem/index.js';
 import './Login.css';
+import PublicHeader from '../components/PublicHeader.jsx';
 
 /**
  * cookie-SSO 改造后 loginSRP 不再派生 K_user（旧版在 SDK 内做，重写时删了），登录后本机无
@@ -34,6 +37,7 @@ async function materializeKUserAfterLogin(userId, password, loginData) {
 }
 
 export default function Login() {
+  const { t, path } = usePublicCopy(LOGIN_COPY);
   const [userId, setUserId] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -59,12 +63,14 @@ export default function Login() {
   };
 
   return (
-    <div className="login-container">
+    <div className="public-auth-page">
+      <PublicHeader />
+      <div className="login-container">
       <div className="login-box">
-        <h1>登录</h1>
+        <h1>{t("登录")}</h1>
         <form onSubmit={handleSubmit}>
           <div className="form-group">
-            <label htmlFor="userId">用户ID</label>
+            <label htmlFor="userId">{t("用户ID")}</label>
             <input
               id="userId"
               type="text"
@@ -75,7 +81,7 @@ export default function Login() {
             />
           </div>
           <div className="form-group">
-            <label htmlFor="password">密码</label>
+            <label htmlFor="password">{t("密码")}</label>
             <input
               id="password"
               type="password"
@@ -87,15 +93,14 @@ export default function Login() {
           </div>
           {error && <div className="error-message">{error}</div>}
           <button type="submit" disabled={loading} className="login-button">
-            {loading ? '登录中...' : '登录'}
+            {loading ? t("登录中...") : t("登录")}
           </button>
         </form>
-        <div className="login-alt-action">
-          还没有账号？<Link to="/register">注册一个</Link>
-          <span style={{ marginLeft: 12 }}>
-            忘密码？<Link to="/forgot-password">恢复</Link>
+        <div className="login-alt-action">{t("还没有账号？")}<Link to={path('/register')}>{t("注册一个")}</Link>
+          <span style={{ marginLeft: 12 }}>{t("忘密码？")}<Link to="/forgot-password">{t("恢复")}</Link>
           </span>
         </div>
+      </div>
       </div>
     </div>
   );
