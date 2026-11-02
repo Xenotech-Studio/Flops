@@ -175,3 +175,8 @@
     flex: 1;
   }
 }
+
+/* Preserve editorial breaks on wide screens; balance the sentence on narrow screens. */
+@media (max-width: 640px) {
+  .intro-title-break { display: none; }
+}

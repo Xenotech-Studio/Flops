@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import usePublicCopy from '../hooks/usePublicCopy.js';
 import { INTRO_COPY } from '../i18n/publicCopy.js';
 import { Link } from 'react-router-dom';
@@ -15,7 +16,12 @@ export default function Intro() {
       <div className="intro-content">
         <main>
           <section className="intro-hero" aria-labelledby="intro-title">
-            <h1 id="intro-title">{t("你与所有 AI Agent 的工作，一个入口。")}</h1>
+            <h1 id="intro-title">{t("你与所有 AI Agent 的工作，一个入口。").split('\n').map((line, index) => (
+              <Fragment key={index}>
+                {index > 0 && <><br className="intro-title-break" />{' '}</>}
+                {line}
+              </Fragment>
+            ))}</h1>
             <p className="intro-subtitle">{t("Flops 是你的 AI Agent，也是你使用整个 AI 工作生态的统一入口。")}</p>
             <p className="intro-description">{t("它能直接使用你的电脑、浏览器和开发环境，也能调用 Codex、Claude Code 等专业 Agent，利用你已有的工具和计算资源完成工作。")}</p>
             <p className="intro-description">{t("从任务规划、实际执行到成果整理，你可以把工作交给 Flops，也可以通过文档、代码和任务界面直接参与其中。")}</p>
