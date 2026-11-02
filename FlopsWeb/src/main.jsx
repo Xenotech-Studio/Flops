@@ -19,5 +19,8 @@ setPreviewApiAuthHeadersFn(() => getAuthHeaders({ includeContentType: false }))
 import './flowtaskCoreInit.js'
 import App from './App.jsx'
 
+// Static SEO links are replaced by the route's effects on client navigation.
+document.querySelectorAll('[data-docs-static]').forEach((node) => node.remove())
+
 // 禁用 StrictMode，避免开发态 effect 双跑导致重复请求与长连接被 abort 再连。
 createRoot(document.getElementById('root')).render(<App />)

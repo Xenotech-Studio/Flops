@@ -624,3 +624,25 @@
     transition: none;
   }
 }
+
+.docs-system-figure {
+  margin: 28px 0;
+}
+
+.docs-system-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 840 / 570;
+}
+
+.docs-system-figure figcaption {
+  margin-top: 10px;
+  color: var(--color-text-muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.docs-system-figure figcaption em {
+  font-style: normal;
+}
