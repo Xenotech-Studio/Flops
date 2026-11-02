@@ -2,7 +2,7 @@
 
 端点（除 OAuth callback 外均按已鉴权 user_id 严格 per-user）：
 - GET    /api/integrations/github/status         查看连接状态（login + scopes + oauth_available，无明文 token）
-- GET    /api/integrations/github/oauth/start     发起 OAuth 授权（Query access_token，因是顶层跳转无 Bearer 头）
+- GET    /api/integrations/github/oauth/start     发起 OAuth 授权（SSO Cookie，兼容 Query access_token）
 - GET    /api/integrations/github/oauth/callback  GitHub 回调：校验 state → 换 token → 加密落库 → 回跳前端
 - DELETE /api/integrations/github/token           断开连接（清除该用户凭证）
 
@@ -12,10 +12,9 @@ OAuth：state 一次性防 CSRF；client_secret / code / token 绝不进日志�
 """
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query
 from fastapi.responses import RedirectResponse
 
-from infra import redis_clients
 from subsystems.auth_system.current_user import get_current_user_id
 from agent.tools.github import credentials as github_credentials
 from agent.tools.github import oauth as github_oauth
@@ -48,22 +47,18 @@ async def disconnect_github(user_id: str = Depends(get_current_user_id)):
 
 
 @router.get("/api/integrations/github/oauth/start")
-async def github_oauth_start(access_token: str = Query(..., description="用户 access_token（顶层跳转无法带 Bearer 头，故走 query）")):
-    """发起 GitHub OAuth 授权：校验用户 → 建一次性 state → 302 跳 GitHub 授权页。
-
-    因为是浏览器顶层导航（window.location），无法携带 Authorization 头，
-    故用 access_token query 参数解析用户身份（与 WS 路由同惯例）。
-    """
+async def github_oauth_start(
+    access_token: str | None = Query(None, description="兼容旧客户端的 access_token"),
+    authorization: str | None = Header(None),
+    estore_access_token: str | None = Cookie(None),
+):
+    """顶层导航自动携带 SSO Cookie；兼容旧客户端的 query token 与 Bearer。"""
     if not github_oauth.is_configured():
         raise HTTPException(status_code=503, detail="本站未配置 GitHub OAuth，请联系管理员在 config.py 配置")
-    r = redis_clients.redis_client_user
-    if r is None:
-        raise HTTPException(status_code=503, detail="Redis 未就绪")
-    from subsystems.user_system import get_user_id_from_token
-
-    user_id = get_user_id_from_token(access_token, r)  # pyright: ignore[reportArgumentType] —— user_system 是独立子模块，其签名标的是 redis.Redis；同一份 redis-py 实例满足两边
-    if not user_id:
-        raise HTTPException(status_code=403, detail="无效的 access token")
+    user_id = get_current_user_id(
+        authorization=f"Bearer {access_token}" if access_token else (authorization or ""),
+        estore_access_token=estore_access_token,
+    )
     state = github_oauth.store_state(user_id)
     if not state:
         raise HTTPException(status_code=503, detail="无法创建授权会话")
