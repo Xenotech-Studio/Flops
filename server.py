@@ -7220,9 +7220,34 @@ async def cocoder_media_info(
         return await asyncio.to_thread(_cocoder_run_ffprobe, url)
 
 
+@app.post("/api/cocoder/git_query")
+async def cocoder_git_query(
+    body: Dict[str, Any], request: Request,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """Structured, read-only Git batches; old executors are rejected by capability."""
+    device_id = _cocoder_require_online_executor(user_id, str(body.get("device_id") or ""), "local_git_query")
+    raw_commands = body.get("cmds")
+    if not isinstance(raw_commands, list):
+        raise HTTPException(status_code=400, detail="Git query requires 1..64 commands")
+    commands = cast(List[Any], raw_commands)
+    if not 1 <= len(commands) <= 64:
+        raise HTTPException(status_code=400, detail="Git query requires 1..64 commands")
+    arguments: Dict[str, Any] = {
+        "repo_path": str(body.get("repo_path") or ""), "cmds": commands,
+        "refresh_environment": body.get("refresh_environment") is True,
+        "use_wsl": body.get("use_wsl") is True,
+        "supersede_key": f"{user_id}:" + str(body.get("supersede_key") or "")[:200]
+            if body.get("supersede_key") else "",
+    }
+    return await _cocoder_run_local_tool(user_id, device_id, "local_git_query", arguments,
+                                         cancel_on_disconnect=request)
+
+
 @app.post("/api/cocoder/exec_command")
 async def cocoder_exec_command(
     body: Dict[str, Any],
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """
@@ -7255,6 +7280,7 @@ async def cocoder_exec_command(
         active_device_id,
         "local_exec_command",
         arguments,
+        cancel_on_disconnect=request,
     )
 
 

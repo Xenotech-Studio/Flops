@@ -1049,6 +1049,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
 
 
 LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
+    "local_git_query": ["executor.git.query.v1"],
     "local_stat_file": ["executor.files.read"],
     # 磁盘透镜：单列能力位（不复用 files.list），非模型工具，只经 /api/cocoder/disk_scan_* 调用。
     "local_disk_scan_start": ["executor.files.disk_scan"],
