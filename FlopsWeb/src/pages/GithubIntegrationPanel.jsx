@@ -73,14 +73,14 @@ export default function GithubIntegrationPanel({ getAuthHeaders }) {
     }
   }, [loadStatus]);
 
-  // 顶层跳转发起 OAuth：无法带 Bearer 头，故把 access_token 放 query（后端据此解析用户）
+  // SSO 登录时 token 在 HttpOnly Cookie 中，顶层同源导航会自动携带。
+  // 保留旧 Bearer 客户端的 query token 兼容。
   const connectOAuth = useCallback(() => {
-    const bearer = (getAuthHeaders()?.Authorization || '').replace(/^Bearer\s+/i, '');
-    if (!bearer) {
-      setMsg({ kind: 'err', text: '未获取到登录凭证，请重新登录后再试。' });
-      return;
-    }
-    window.location.href = `${API_OAUTH_START}?access_token=${encodeURIComponent(bearer)}`;
+    const headers = new Headers(getAuthHeaders());
+    const bearer = (headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+    window.location.href = bearer
+      ? `${API_OAUTH_START}?access_token=${encodeURIComponent(bearer)}`
+      : API_OAUTH_START;
   }, [getAuthHeaders]);
 
   const disconnect = useCallback(async () => {

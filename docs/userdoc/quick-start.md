@@ -5,7 +5,7 @@ order: 1
 ---
 # 快速开始
 
-这条路线带你跑起 **Flops 产品：服务端 + Redis + 一个前端 + 一台执行端（你自己的机器）**。
+这条路线带你跑起 **Flops 产品：服务端 + Redis + 一个前端 + 一台执行端（你自己的机器）** 。
 
 想先跑框架？见 [flops-agent 文档](https://flops-agent.xenotech.studio)。 框架站刚上线，仓库仍是私有。
 
