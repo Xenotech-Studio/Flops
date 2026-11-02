@@ -2137,10 +2137,7 @@ export default function Settings({ onClose }) {
                 ) : null}
 
                 <p className="settings-card-desc">
-                  订阅由平台后台提供（需管理员开通）。其余供应商点「添加订阅」选择类型后，填入你自己的 API Key 即可使用其全部模型。
-                </p>
-                <p className="settings-card-desc settings-models-allowlist-note">
-                  模型下拉中的参考价是否与「偏好设置 → 在对话中显示 token 用量」一致，由该开关控制。
+                  订阅由平台提供；其他供应商添加后填入自己的 API Key 即可使用。
                 </p>
                 {allowlistSaveError ? (
                   <p className="settings-models-allowlist-err">{allowlistSaveError}</p>
