@@ -1,4 +1,5 @@
 """File channel integration without importing production server configuration."""
+import ast
 import asyncio
 import importlib.util
 import json
@@ -8,6 +9,7 @@ import tracemalloc
 import httpx
 import pytest
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'FlopsDesktop'))
 from python_core.executor.file_stream import FileStreams
@@ -35,6 +37,52 @@ def setup(tmp_path):
     app = FastAPI()
     app.include_router(bridge.router(auth, get_peer))
     return path, bridge, manager, peer, app
+
+
+def server_cors_options():
+    """Use the production middleware settings without importing server side effects."""
+    tree = ast.parse((ROOT / 'server.py').read_text())
+    call, = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and node.func.attr == 'add_middleware' and node.args
+             and isinstance(node.args[0], ast.Name) and node.args[0].id == 'CORSMiddleware']
+    return {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('origin', [None, 'app://flops', 'https://client.example'])
+async def test_file_headers_survive_global_cors(tmp_path, origin):
+    path, bridge, manager, peer, app = setup(tmp_path)
+    path.write_bytes(b'hello\n')
+    app.add_middleware(CORSMiddleware, **server_cors_options())
+    endpoint = '/api/cocoder/file_stream?device_id=gpu&path=data'
+    required = {'etag', 'content-range', 'content-length', 'x-file-version', 'x-file-size',
+                'x-file-request-id', 'x-file-id', 'x-file-session', 'x-file-max-edit-bytes'}
+    headers = {'Origin': origin} if origin else {}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test', headers=headers) as client:
+            for method, extra, status in [('HEAD', {}, 200), ('GET', {}, 200),
+                                          ('GET', {'Range': 'bytes=1-3'}, 206)]:
+                res = await client.request(method, endpoint, headers=extra)
+                assert res.status_code == status
+                exposed = {name.strip().lower() for name in res.headers['access-control-expose-headers'].split(',')}
+                assert required <= exposed
+                assert res.headers['x-file-size'] == '6'
+                for name in required - {'content-range'}:
+                    assert res.headers[name]
+                if origin:
+                    assert 'x-flops-input-id' in exposed
+                    assert res.headers['access-control-allow-origin'] in ('*', origin)
+                if status == 206:
+                    assert res.headers['content-range'] == 'bytes 1-3/6'
+                    assert res.content == b'ell'
+            if origin:
+                invalid = await client.get(endpoint, headers={'Range': 'bytes=6-'})
+                assert invalid.status_code == 416
+                assert invalid.headers['content-range'] == 'bytes */6'
+                assert 'content-range' in invalid.headers['access-control-expose-headers'].lower()
+    finally:
+        manager.close()
 
 @pytest.mark.anyio
 async def test_end_to_end_read_range_save_and_conflict(tmp_path):

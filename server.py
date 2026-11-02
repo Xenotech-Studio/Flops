@@ -2773,14 +2773,14 @@ async def get_server_info() -> Dict[str, Any]:
         "last_reload_trigger": _read_last_reload_trigger(),
     }
 
-# 配置 CORS
+# 配置 CORS：带 Origin 时会覆盖路由的 expose 列表，文件通道头须在此同步声明。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # 在生产环境中应该限制具体域名
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Flops-Input-Id"],
+    expose_headers=["X-Flops-Input-Id", "ETag", "Content-Range", "Content-Length", "X-File-Version", "X-File-Size", "X-File-Request-Id", "X-File-Id", "X-File-Session", "X-File-Max-Edit-Bytes"],
 )
 
 
