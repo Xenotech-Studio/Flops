@@ -27,6 +27,7 @@ from agent.tools.flowdoc.client import (
     promote_subdoc_to_tree,
     update_tree_item,
 )
+from agent.flowdoc_protocol import PROTOCOL
 from agent.tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from agent.tools.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
 from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
@@ -353,6 +354,7 @@ TOOL_DOC_CREATE_FROM_MD = {
             "正文在服务端经与 doc_write_as_md 相同的导入链路写入，无需再调 start/stop 或把 Markdown 当作聊天流输出。"
             "若只需空文档，传空的 initial_content_from_md 或省略该参数，之后用 doc_read / doc_edit_as_md 等继续。"
             "**写入正文必须遵守 `/tools/flowdoc` 包描述的「FlowDoc Markdown 协议约定（必读）」**——尤其段落之间用 `\\n\\n` 分隔（单 `\\n` 是 soft break 会被渲染成空格）。"
+            + "\n" + PROTOCOL["short_reminder"]
         ),
         "parameters": {
             "type": "object",
@@ -499,6 +501,7 @@ TOOL_DOC_WRITE_AS_MD = {
             "新建带初稿的文档请优先用 **doc_create_from_md**（一次完成创建 + initial_content_from_md）。"
             "若只是润色、增删段落、改几处措辞，**一律 edit/patch**。若需参考当前正文再决定怎么写，**先 doc_read**（历史 read 可能过时）。"
             "**写入正文必须遵守 `/tools/flowdoc` 包描述的「FlowDoc Markdown 协议约定（必读）」**——尤其段落之间用 `\\n\\n` 分隔（单 `\\n` 是 soft break 会被渲染成空格）。"
+            + "\n" + PROTOCOL["short_reminder"]
         ),
         "parameters": {
             "type": "object",
@@ -530,6 +533,7 @@ TOOL_DOC_EDIT_AS_MD = {
             "只有明确的 not-found / multiple-match（正文未找到 / 多处匹配）才进入锚点诊断；no-change 探测也必须先通过参数解析，不能用 missing 判断是否匹配。"
             "**编辑约定（先读后改、锚点排序与 BOF/EOF 哨兵、`\\n` 换行规则、JSON-escape、code span verbatim 等）全部见 `/tools/flowdoc` 包描述的「编辑」段与「FlowDoc Markdown 协议约定（必读）」**，本工具不重复。"
             "本工具返回：`change_digest`（替换点前后片段 + 被删/被插预览）、`edit_mode`、`matched_old_string`、`affected_blocks`（含 `top_level_index` 供 blockId 漂移时滚动定位）；服务端触发兜底（如重叠 anchor 退化）时附 `warnings` 字段。"
+            + "\n" + PROTOCOL["short_reminder"]
         ),
         "parameters": {
             "type": "object",
@@ -571,6 +575,7 @@ TOOL_DOC_PATCH_AS_MD = {
             "每笔 edit 项的字段 / 模式 / 约定与 doc_edit_as_md **完全相同**，详情见 `/tools/flowdoc` 包描述的「编辑」段与「FlowDoc Markdown 协议约定（必读）」。"
             "本工具特有的批量约束：每项默认 `replace_all=false`，匹配是在**当步剩余正文**中要求唯一；后一步的匹配段**不能仅落在此前某步 new 插入的文本中**（会失败）。"
             "本工具返回：`change_digests`（与 `edits` 顺序对应的文摘数组，每项含替换点前后片段、预览、`edit_mode`）；任一项触发兜底时附 `warnings` 字段（含项序号）。"
+            + "\n" + PROTOCOL["short_reminder"]
         ),
         "parameters": {
             "type": "object",

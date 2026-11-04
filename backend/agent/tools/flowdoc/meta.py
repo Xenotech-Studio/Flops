@@ -1,7 +1,9 @@
 """flowdoc 工具包元数据（DOMAIN_INFO 条目：name / description / 打开时注入的 system_prompt）。
 
-本包自持文案，`tools.packages` 发现汇总后注入 registry。纯数据，无 import。
+本包自持文案，`tools.packages` 发现汇总后注入 registry。仅拼装协议文案，不访问外部服务。
 """
+
+from agent.flowdoc_protocol import visual_instruction
 
 PACKAGES = [
     {
@@ -26,7 +28,7 @@ PACKAGES = [
 **FlowDoc Markdown 协议约定（必读）**
 你不能直接操作 FlowDoc 内部的富文本树，**markdown 就是你和 FlowDoc 之间的协议线**。FlowDoc 用的是高度标准化的 CommonMark + GFM 方言，下面这些约定要严格遵守，否则会出格式损失或元数据丢失：
 
-- **块分隔**：顶层块之间**必须**用空行（`\\n\\n`）分隔。两个相邻段落只用单换行会被并成一段。
+""" + "**已有图引用**：" + visual_instruction() + "\n\n" + """- **块分隔**：顶层块之间**必须**用空行（`\\n\\n`）分隔。两个相邻段落只用单换行会被并成一段。
 - **空段（视觉空行）= `<!-- flowdoc-blank -->` 单独成段** ⚠️：CommonMark 把连续多个空行合并为一个块分隔符（"再加多少空行都不出视觉空行"），所以**写 `\\n\\n\\n\\n` / `\\n\\n\\n` 这种"多塞几个 `\\n`"路线没用**。FlowDoc 协议用一个**显式 HTML 注释 marker** 来标记空段：要在两段间留 1 个视觉空行/空段，连接处写 `\\n\\n<!-- flowdoc-blank -->\\n\\n`（marker 单独成段、前后都是普通段分隔 `\\n\\n`）。多个连续空段就连发多个 marker（每个 marker 单独成段）。这条 marker 跟 `<!-- flowdoc-table-id:... -->` 同 namespace，是 FlowDoc 协议元数据。
 
   **示例**：要在 B 段和 C 段中间留 1 个视觉空行：

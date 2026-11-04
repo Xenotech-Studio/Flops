@@ -20,6 +20,8 @@ owner_id 由 ``Flops/server.py`` 里注册的 unified handler 从 ctx.user_id �
 发回本对话，并带 `【图卡·{title}】` 前缀，agent 据此关联到自己画的是哪张卡。
 """
 
+from agent.flowdoc_protocol import visual_instruction
+
 import logging
 from typing import Any, Dict, Optional, Tuple
 
@@ -53,7 +55,7 @@ SHOW_VISUAL_TOOL = {
             "【visual_id】每次调用都会返回一个 vis_ 开头的稳定 ID。**改一张已经画过的图时，"
             "务必带上它原来的 visual_id**——那会把这张图更新到新版本（ID 不变），而不是新增一张无关的图。"
             "不带 visual_id = 新建一张。想在改之前看回源码（你的上下文里没有留），用 get_visual(visual_id)。"
-            "要把画过的图插进 FlowDoc 文档时，用 ```flowdoc-visual id=<visual_id> 引用即可，不必复述整份源码。"
+            + "\n" + visual_instruction()
         ),
         "parameters": {
             "type": "object",
@@ -94,7 +96,8 @@ GET_VISUAL_TOOL = {
             "你画过的图，其源码不会留在你的上下文里（太占地方已被剥掉），要基于现有的图做**增量修改**就得先用本工具读回来。"
             "**返回的源码会完整进入上下文，可能很长——只在确实要改图时调用。**"
             "改完后用同一个 visual_id 调 show_visual 提交新版本。"
-            "只是想把图插进文档、不改内容的话，直接用 ```flowdoc-visual id=<visual_id> 引用即可，不要调本工具。"
+            "只是插图、不改内容时不要调本工具。"
+            + "\n" + visual_instruction()
         ),
         "parameters": {
             "type": "object",

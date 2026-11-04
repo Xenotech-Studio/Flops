@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+from agent.flowdoc_protocol import visual_instruction
+
 import json
 from typing import Any, Dict, cast
 
@@ -33,7 +35,7 @@ _NOTE_TEXT = (
     "[图卡已渲染给用户；代码不回喂模型以省上下文。"
     "要改这张图：带上同一个 visual_id 调 show_visual（不要重画一张新的）；"
     "要先看回源码：get_visual(visual_id)；"
-    "要插进 FlowDoc：用 ```flowdoc-visual id=<visual_id> 引用，不必复述源码]"
+    "]"
 )
 
 
@@ -55,7 +57,7 @@ def strip_show_visual_widget_code(obj: Any) -> Any:
         n_bytes = len(code)
     out: Dict[str, Any] = {k: v for k, v in obj_d.items() if k != WIDGET_CODE_KEY}
     out[_OMITTED_KEY] = f"{n_bytes} bytes"
-    out[_NOTE_KEY] = _NOTE_TEXT
+    out[_NOTE_KEY] = _NOTE_TEXT + "\n" + visual_instruction(str(obj_d.get("visual_id") or "vis_example"))
     return out
 
 
