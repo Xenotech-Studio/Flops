@@ -46,6 +46,9 @@ while IFS= read -r sub; do
     fi
 done < <(git ls-files -s | awk '$1 == "160000" { print $4 }')
 
+# Published protocol must agree with the checked-out shared core before staging can pass.
+python3 "$stage_dir/scripts/sync_flowdoc_protocol.py" --check
+
 # ---------- 失败时的提示 ----------
 # 暂存区没过而工作树能过，几乎必然是改好了忘了 stage：把工作树≠暂存区的文件列出来。
 hint_unstaged() {

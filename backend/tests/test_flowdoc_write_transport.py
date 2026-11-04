@@ -84,6 +84,7 @@ def test_large_repetitive_report_keeps_disjoint_changes(crawler):
 
 @pytest.mark.parametrize('text,rejected', [
     ('```flowdoc-visual html id=vis_test```', True),
+    ('```flowdoc-visual\nid=vis_test\n```', True),
     ('````md\n```flowdoc-visual id=vis_test\n```\n````', False),
     ('```flowdoc-visual svg id=vis_deleted\n<svg/>\n```', False),
 ])
@@ -105,7 +106,12 @@ def test_real_materialization_gate_before_browser_io(crawler, monkeypatch, text,
     assert result['success'] is not rejected
     assert bool(calls) is not rejected
     if rejected:
-        assert 'invalid-fence-info' in result['error']
+        assert result['body_unchanged'] is True
+        assert result['validation_errors']
+        if '\nid=' in text:
+            assert result['validation_errors'][0]['suggested_markdown'] == '```flowdoc-visual id=vis_test\n```'
+        else:
+            assert 'invalid-fence-info' in result['error']
 
 
 def test_edit_tool_materializes_complete_context_and_keeps_authorized_scope(crawler):
