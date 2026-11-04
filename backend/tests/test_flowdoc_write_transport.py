@@ -142,3 +142,21 @@ def test_edit_tool_materializes_complete_context_and_keeps_authorized_scope(craw
     assert kwargs['edit_ranges'] == [(start, start + len(old))]
     assert kwargs['edit_focus'] == (old, new)
     assert 'edit_new_string' not in kwargs
+
+
+def test_create_failure_reports_created_document_and_preserves_validation_details():
+    source = Path(__file__).parents[1] / 'agent/tools/flowdoc/tools.py'
+    tree = ast.parse(source.read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'doc_create_from_md_handler')
+    async def create(*args, **kwargs):
+        return {'id': 'scratch'}
+    async def imported(*args, **kwargs):
+        return {'success': False, 'error': 'bad reference', 'body_unchanged': True,
+                'validation_errors': [{'code': 'misplaced-visual-reference', 'suggested_markdown': 'example'}]}
+    scope = dict(Dict=Dict, Any=Any, create_document=create, crawl_import_to_doc=imported, _extract_access_token=lambda _: '')
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec'), scope)
+    result = asyncio.run(scope[fn.name]('', 'test', 'bad input', base_url='unused', auth_header=''))
+    assert result['success'] is False and result['document_created'] is True
+    assert result['doc_id'] == 'scratch' and result['body_unchanged'] is True
+    assert result['validation_errors'][0]['suggested_markdown'] == 'example'
+    assert '文档已创建' in result['error']

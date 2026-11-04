@@ -186,7 +186,7 @@ async def crawl_import_to_doc(
         # 文档保持原样 ⇒ agent 手里的简写形态也就自然还在，改对 id 重发即可。
         from agent.tools.flowdoc.visual_materialize import format_errors
 
-        return {"success": False, "error": format_errors(mat_errors)}
+        return {"success": False, "error": format_errors(mat_errors), "validation_errors": mat_errors, "body_unchanged": True}
     markdown = materialized.get("markdown") or ""
     edit_new_string = materialized.get("edit_new_string")
 

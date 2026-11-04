@@ -32,6 +32,8 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote
 
+from agent.flowdoc_protocol import PROTOCOL, reference_markdown
+
 logger = logging.getLogger(__name__)
 
 VISUAL_FENCE_TAG = "flowdoc-visual"
@@ -61,12 +63,12 @@ def _classify_visual(info: str, body: str) -> Tuple[str, str]:
     vid = ""
     for token in tokens[1:]:
         if "=" not in token:
-            if token not in ("svg", "html") or mode:
+            if token not in tuple(PROTOCOL["modes"]) or mode:
                 return "invalid", "visual mode 必须是 svg 或 html，且只能指定一次"
             mode = token
             continue
         key, value = token.split("=", 1)
-        if key not in ("id", "rev", "png", "w", "title", "caption") or not value or key in seen:
+        if key not in tuple(PROTOCOL["fields"]) or not value or key in seen:
             return "invalid", "visual 字段未知、为空或重复"
         seen.add(key)
         if key == "id":
@@ -75,6 +77,10 @@ def _classify_visual(info: str, body: str) -> Tuple[str, str]:
             return "invalid", "visual 宽度必须为正整数"
     if vid and not re.fullmatch(r"vis_[A-Za-z0-9_-]+", vid):
         return "invalid", "visual id 格式错误"
+    fields = body.split()
+    if fields and all(any(token.startswith(key + "=") for key in PROTOCOL["fields"]) for token in fields) and any(token.startswith("id=") for token in fields):
+        body_id = next(token[3:] for token in fields if token.startswith("id="))
+        return "misplaced", vid or body_id
     if body.strip():
         return "complete", vid
     return ("shorthand" if vid else "placeholder"), vid
@@ -102,6 +108,9 @@ def _scan_fences(markdown: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, st
                 kind, detail = _classify_visual(active["info"], active["body"])
                 active["kind"] = kind
                 active["id"] = detail
+                if kind == "misplaced":
+                    suggestion = reference_markdown(detail)
+                    errors.append({"code": PROTOCOL["misplaced_code"], "line": str(active["line"]), "error": PROTOCOL["misplaced_reason"], "suggested_markdown": suggestion})
                 if kind == "invalid":
                     errors.append({"code": "invalid-visual", "line": str(active["line"]), "error": detail})
                 blocks.append(active)
@@ -126,7 +135,7 @@ def _parse_info(info: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {"mode": "", "id": "", "rev": "", "png": "", "w": 0, "title": "", "caption": ""}
     tokens = str(info or "").strip().split()
     for tok in tokens[1:]:  # 跳过 flowdoc-visual 本身
-        if tok in ("svg", "html"):
+        if tok in tuple(PROTOCOL["modes"]):
             out["mode"] = tok
             continue
         eq = tok.find("=")
@@ -214,11 +223,11 @@ def materialize(
         if vid not in resolved:
             try:
                 rec = resolver(vid)
-                if not rec or not str(rec.get("code") or "").strip() or rec.get("mode", "html") not in ("svg", "html"):
+                if not rec or not str(rec.get("code") or "").strip() or rec.get("mode", "html") not in tuple(PROTOCOL["modes"]):
                     raise ValueError("visual 记录没有有效的源码或 mode")
                 resolved[vid] = rec
             except Exception as exc:
-                errors.append({"code": "unresolved-visual", "line": str(block["line"]), "visual_id": vid, "error": str(exc)})
+                errors.append({"code": "unresolved-visual", "line": str(block["line"]), "visual_id": vid, "error": "引用无法解析（可能不存在、不可访问或源码无效），请确认 visual ID；无需改写围栏。" + str(exc)})
                 resolved[vid] = {}
         rec = resolved[vid]
         if not rec:
@@ -266,6 +275,7 @@ def format_errors(errors: List[Dict[str, str]]) -> str:
         return ""
     items = "；".join(
         f"第 {e.get('line', '?')} 行 [{e.get('code', 'unresolved-visual')}] "
-        f"{e.get('visual_id', '')} {e.get('error', '未知错误')}" for e in errors
+        f"{e.get('visual_id', '')} {e.get('error', '未知错误')}"
+        + ("\n正确写法：\n" + e["suggested_markdown"] if e.get("suggested_markdown") else "") for e in errors
     )
-    return f"Markdown 写入被拒绝，文档未做任何修改：{items}。请修正围栏格式或 visual 引用后重试。"
+    return f"Markdown 正文写入被拒绝：{items}。"

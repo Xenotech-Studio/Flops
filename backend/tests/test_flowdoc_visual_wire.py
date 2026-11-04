@@ -57,7 +57,8 @@ def test_missing_or_forbidden_reference_never_produces_partial_output():
     output, errors = wire.materialize(text, resolver)
     assert output == text
     assert errors[0]['visual_id'] == 'vis_missing'
-    assert '文档未做任何修改' in wire.format_errors(errors)
+    assert '引用无法解析' in wire.format_errors(errors)
+    assert '文档未做任何修改' not in wire.format_errors(errors)
 
 
 def test_materialized_body_with_fences_round_trips_and_stays_self_contained():
@@ -87,3 +88,9 @@ def test_reference_inserted_inside_an_existing_code_example_is_never_resolved():
     output, errors = wire.materialize(candidate, lambda _: pytest.fail('example must be opaque'))
     assert output == candidate
     assert not errors
+
+
+def test_misplaced_reference_has_copyable_correction():
+    _, errors = wire.materialize('```flowdoc-visual\nid=vis_test\n```', lambda _: pytest.fail('no lookup'))
+    assert errors[0]['suggested_markdown'] == '```flowdoc-visual id=vis_test\n```'
+    assert errors[0]['suggested_markdown'] in wire.format_errors(errors)

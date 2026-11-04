@@ -958,8 +958,10 @@ async def doc_create_from_md_handler(
     if not imp.get("success"):
         return {
             "success": False,
-            "error": imp.get("error", "写入初始 Markdown 失败"),
+            "error": "文档已创建，但初始正文导入失败：" + str(imp.get("error", "写入初始 Markdown 失败")),
             "doc_id": doc_id,
+            "document_created": True,
+            **{k: imp[k] for k in ("validation_errors", "body_unchanged") if k in imp},
         }
     out: Dict[str, object] = {
         "success": True,
