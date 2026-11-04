@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "tag": "flowdoc-visual",
+  "fields": [
+    "id",
+    "rev",
+    "png",
+    "w",
+    "title",
+    "caption"
+  ],
+  "modes": [
+    "svg",
+    "html"
+  ],
+  "id_pattern": "^vis_[A-Za-z0-9_-]+$",
+  "reference_template": "```flowdoc-visual id={visual_id}\n```",
+  "instruction": "将已有图插入 FlowDoc：使用下面两行 Markdown。id 必须在首行，正文留空，第二行仅为闭围栏；不要把 id 放进正文，不要合成一行。",
+  "short_reminder": "已有图用首行带 id、正文为空的两行围栏引用，格式见 /tools/flowdoc 的 Markdown 协议约定。",
+  "misplaced_code": "misplaced-visual-reference",
+  "misplaced_reason": "引用字段写进了源码区，请把 id 放在围栏首行，正文留空。",
+  "states": {
+    "shorthand": "合法首行 ID + 空正文：物化后写入",
+    "complete": "自包含源码：不要求 ID、不查库；正文仅为裸引用字段除外",
+    "placeholder": "无 ID + 空正文：保留网页空图",
+    "ordinary": "非 visual 围栏：正文不解释为引用"
+  }
+}
