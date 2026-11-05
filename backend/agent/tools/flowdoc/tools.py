@@ -1638,10 +1638,10 @@ def _augment_exact_not_found_error(out: Dict[str, Any], haystack: str, old_strin
     return out
 
 
-def _reject_nested_flowdoc_arguments(  # pyright: ignore[reportUnusedFunction] —— server.py 的两个 FlowDoc 写工具入口共用
+def _reject_nested_flowdoc_arguments(  # pyright: ignore[reportUnusedFunction] —— server.py 的工具 adapter 入口共用
     payload: Dict[str, Any], *, tool_name: str,
 ) -> Optional[Dict[str, Any]]:
-    """只识别两个写工具多套 arguments 的形状；不解包执行、不回显字段值。"""
+    """按工具识别多套 arguments 的形状；不解包执行、不回显字段值。"""
     if set(payload) != {"arguments"}:
         return None
     inner = payload["arguments"]
@@ -1652,14 +1652,28 @@ def _reject_nested_flowdoc_arguments(  # pyright: ignore[reportUnusedFunction] �
             return None
     if not isinstance(inner, dict):
         return None
-    if tool_name == "doc_edit_as_md":
-        fields = {"doc_id", "new_string", "old_string", "prefix", "suffix", "oldText", "newText"}
-        instruction = "请把 doc_id / new_string / old_string 或 prefix+suffix 放在顶层，不要套 arguments。"
-    elif tool_name == "doc_write_as_md":
-        fields = {"doc_id", "markdown"}
-        instruction = "请把 doc_id / markdown 放在顶层，不要套 arguments。"
-    else:
+    rules = {
+        "doc_edit_as_md": (
+            {"doc_id", "new_string", "old_string", "prefix", "suffix", "oldText", "newText"},
+            "这是顶层参数缺失，不是正文锚点没找到；",
+            "请把 doc_id / new_string / old_string 或 prefix+suffix 放在顶层，不要套 arguments。",
+        ),
+        "doc_write_as_md": (
+            {"doc_id", "markdown"},
+            "这是顶层参数缺失，不是正文锚点没找到；",
+            "请把 doc_id / markdown 放在顶层，不要套 arguments。",
+        ),
+        "show_visual": (
+            {"mode", "code", "title", "visual_id"},
+            "这是顶层参数缺失，不是参数值不对；",
+            '请把 mode / code / title 放在顶层，不要套 arguments。正确形态：'
+            '{"mode":"svg","code":"<svg/>","title":"示意图"}；更新已有图时 visual_id 也放在顶层。',
+        ),
+    }
+    rule = rules.get(tool_name)
+    if rule is None:
         return None
+    fields, explanation, instruction = rule
     if not fields.intersection(cast(Dict[str, Any], inner)):
         return None
     return {
@@ -1667,7 +1681,7 @@ def _reject_nested_flowdoc_arguments(  # pyright: ignore[reportUnusedFunction] �
         "error_code": "invalid_tool_arguments",
         "stage": "argument_validation",
         "received_top_level_keys": sorted(payload),
-        "error": "这是顶层参数缺失，不是正文锚点没找到；" + instruction + "修正参数后重试。",
+        "error": explanation + instruction + "修正参数后重试。",
     }
 
 

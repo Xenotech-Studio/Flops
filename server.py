@@ -9055,6 +9055,9 @@ for _dom, _name, _adapter in [
 # 与 github 工具取 per-user token 是同一条路子。
 # owner_id / requester_id 一律从 ctx 取并**先剔除模型侧同名入参**——身份不能由模型自称。
 async def _u_show_visual(arguments: Dict[str, Any], ctx: ToolContext):
+    shape_error = _reject_nested_flowdoc_arguments(arguments, tool_name="show_visual")
+    if shape_error is not None:
+        return shape_error
     handler = get_tool_handler("/tools", "show_visual")
     args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     args.pop("owner_id", None)
