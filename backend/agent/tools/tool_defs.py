@@ -104,6 +104,35 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "local_document_parse",
+            "description": "document-parse：在执行端只读解析 PDF/DOCX（含聊天附件 COS HTTPS URL）。path/file_path/url 三选一，本地路径沿用工作区规则；URL 临时下载后清理。返回 metadata、blocks 和全文 text；index 从 0 开始，char_start/char_end 为全文 Unicode 字符的左闭右开偏移，块间两个换行。PDF page 从 1 开始；DOCX 无渲染页码，page/page_count 为 null。无 OCR、不写回；锚点仅适用于 metadata.sha256 对应的文档版本。上限 50 MiB。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "本地文件路径或 HTTPS URL"
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": "path 的别名"
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "COS 或公网 HTTPS 下载链接"
+                    },
+                    "device_id": {
+                        "type": "string",
+                        "description": "可选目标执行端 ID"
+                    }
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_detect_run_summary",
             "description": "根据项目目录探测推荐的运行/构建命令摘要（例如 npm scripts、python 入口等）。可选传 device_id 指定在哪台设备执行。",
             "parameters": {
@@ -1049,6 +1078,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
 
 
 LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
+    "local_document_parse": ["executor.document.parse"],
     "local_git_query": ["executor.git.query.v1"],
     "local_stat_file": ["executor.files.read"],
     # 磁盘透镜：单列能力位（不复用 files.list），非模型工具，只经 /api/cocoder/disk_scan_* 调用。
@@ -1135,6 +1165,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     # basic 的九个基础工具（跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等）定义在框架
     # flops_agent.tools.on_executor，由 init_tool_registry 先登记；这里只剩产品追加的。
     "/tools/on_executor/basic": [
+        "local_document_parse",
         "local_stat_file",
         "local_file_to_attachment_url",
         "local_url_to_workspace_file",
