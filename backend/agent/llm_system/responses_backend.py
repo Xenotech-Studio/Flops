@@ -161,7 +161,7 @@ def get_backend(name: str) -> Optional[ResponsesBackendConfig]:
 
 
 class ResponsesUpstreamError(RuntimeError):
-    """上游在**开始流式输出之前**就返回了 4xx/5xx。
+    """上游 HTTP / 业务错误或 Responses 流失败。
 
     带 ``status_code`` 是为了让产品层的 ``_is_transient_llm_error`` 能照常判瞬时
     （429 / 5xx 退避重试、401 立即上抛）。
@@ -385,7 +385,7 @@ def build_responses_payload(
             payload["parallel_tool_calls"] = body["parallel_tool_calls"]
 
     effort = str(body.get("reasoning_effort") or "").strip()
-    if effort and effort != "none":
+    if effort:
         payload["reasoning"] = {"effort": effort}
 
     for chat_key, responses_key in config.forward_params.items():
@@ -442,7 +442,26 @@ async def iter_responses_events(
             if resp.status_code >= 400:
                 raw = await resp.aread()
                 raise ResponsesUpstreamError(resp.status_code, raw.decode("utf-8", "replace"))
+            if "application/json" in resp.headers.get("content-type", "").lower():
+                raw = (await resp.aread()).decode("utf-8", "replace")
+                try:
+                    obj = _as_dict(json.loads(raw))
+                except ValueError:
+                    obj = {}
+                # 业务码不是 HTTP 状态；保留供应商 code/msg/message。
+                if obj.get("success") is False or obj.get("error"):
+                    raise ResponsesUpstreamError(400, raw)
+                raise ResponsesUpstreamError(502, f"预期 SSE，收到 JSON: {raw}")
             async for line in resp.aiter_lines():
+                if line.lstrip().startswith("{"):
+                    try:
+                        envelope = json.loads(line)
+                    except ValueError:
+                        envelope = None
+                    if isinstance(envelope, dict):
+                        obj = cast(Dict[str, Any], envelope)
+                        if obj.get("success") is False or obj.get("error"):
+                            raise ResponsesUpstreamError(400, line)
                 if not line.startswith("data:"):
                     continue  # event: / id: / 心跳空行
                 data = line[len("data:") :].strip()
@@ -454,7 +473,10 @@ async def iter_responses_events(
                     logger.debug("[%s] 跳过无法解析的 SSE data（%d 字节）", config.log_label, len(data))
                     continue
                 if isinstance(parsed, dict):
-                    yield cast(Dict[str, Any], parsed)
+                    event = cast(Dict[str, Any], parsed)
+                    if not event.get("type") and (event.get("success") is False or event.get("error")):
+                        raise ResponsesUpstreamError(400, data)
+                    yield event
 
 
 async def iter_chat_chunks(
@@ -492,6 +514,7 @@ async def iter_chat_chunks(
     usage: Optional[Dict[str, Any]] = None
     saw_text = False
     terminal_seen = False
+    error_seen = False
     finish_reason: Optional[str] = None
 
     async for event in iter_responses_events(payload, access_token, config):
@@ -535,6 +558,9 @@ async def iter_chat_chunks(
             terminal_seen = True
             usage = convert_usage(_as_dict(_as_dict(event.get("response")).get("usage")))
         elif etype in ("error", "response.failed", "response.incomplete"):
+            if error_seen:
+                continue
+            error_seen = True
             if not config.legacy_stream_errors:
                 terminal_seen = True
                 response = _as_dict(event.get("response"))
