@@ -41,6 +41,7 @@ from agent.llm_system.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_litellm_model_and_kwargs,
 )
+from agent.llm_system import responses_backend
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
 from agent.llm_system.model_identity import market_id_of as _market_id_of
 from agent.llm_system.visual_widget_wire import (
@@ -751,7 +752,7 @@ def toolcall_args_soft_trim_max_chars() -> int:
 
 
 def _tok_cjk_chars_per_token() -> float:
-    return max(0.5, float(_cfg_num("FLOPS_TOK_CJK_CHARS_PER_TOKEN", 1.7)))
+    return max(0.5, float(_cfg_num("FLOPS_TOK_CJK_CHARS_PER_TOKEN", 1.5)))
 
 
 def _tok_latin_chars_per_token() -> float:
@@ -763,7 +764,7 @@ def _tok_image_tokens() -> int:
 
 
 def _tok_safety_margin() -> float:
-    return max(1.0, float(_cfg_num("FLOPS_TOK_SAFETY_MARGIN", 1.15)))
+    return max(1.0, float(_cfg_num("FLOPS_TOK_SAFETY_MARGIN", 1.25)))
 
 
 def _tok_global_calibration() -> float:
@@ -1111,44 +1112,43 @@ def _call_summary_llm(
             "context_compress: no main_model_id supplied; falling back to auxiliary 'title' model "
             "(quality will degrade — caller should pass conversation's main_model_id)"
         )
-        litellm_model = bundle.litellm_model
-        kwargs: Dict[str, Any] = dict(api_key=bundle.api_key)
-        if bundle.api_base:
-            kwargs["api_base"] = bundle.api_base
-        if not bundle.api_key:
-            raise RuntimeError("No API key for context compress fallback model")
-    else:
-        litellm_model, kw = get_litellm_model_and_kwargs(mid)
-        kwargs = {}
-        api_key = (kw.get("api_key") or "").strip()
-        if not api_key:
-            raise RuntimeError(f"No API key for compress main model {mid!r}")
-        kwargs["api_key"] = api_key
-        if kw.get("api_base"):
-            kwargs["api_base"] = kw["api_base"]
+        mid = bundle.logical_model_id
+    litellm_model, kwargs = get_litellm_model_and_kwargs(mid)
+    kwargs = dict(kwargs)
+    if not str(kwargs.get("api_key") or "").strip():
+        raise RuntimeError(f"No API key for compress main model {mid!r}")
 
     # 压缩在主对话 proxy context 之前跑：按模型 scoped 设/还原 proxy env
     with llm_proxy_env_for_model(mid):
+        completion_kwargs: Dict[str, Any] = dict(
+            model=litellm_model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You compress conversation transcripts into faithful, language-preserving "
+                        "structured notes. Output only the requested sections. NEVER switch the output "
+                        "language away from the transcript's primary language (in particular, do not "
+                        "translate Chinese conversations into English summaries)."
+                    ),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+            **temperature_kwargs(litellm_model, 0.2),
+            max_tokens=max_output_tokens(),
+            **kwargs,
+        )
+        # 与主对话 seam 共用后端选择；同步压缩运行于 worker 线程。
+        # Responses 上游使用流式传输，但摘要必须等到正文聚合完成后再交给质量门。
+        backend = responses_backend.backend_for_completion_kwargs(completion_kwargs)
+        completion_kwargs.pop(responses_backend.FLOPS_BACKEND_KWARG, None)
+        if backend is not None:
+            body, token = responses_backend.chat_body_from_completion_kwargs(completion_kwargs, backend)
+            result = asyncio.run(responses_backend.collect_chat_completion(body, token, backend))
+            return str(result["choices"][0]["message"].get("content") or "").strip()
         resp = cast(
             "ModelResponse",
-            litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                model=litellm_model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You compress conversation transcripts into faithful, language-preserving "
-                            "structured notes. Output only the requested sections. NEVER switch the output "
-                            "language away from the transcript's primary language (in particular, do not "
-                            "translate Chinese conversations into English summaries)."
-                        ),
-                    },
-                    {"role": "user", "content": user_prompt},
-                ],
-                **temperature_kwargs(litellm_model, 0.2),
-                max_tokens=max_output_tokens(),
-                **kwargs,
-            ),
+            litellm.completion(**completion_kwargs),  # pyright: ignore[reportUnknownMemberType]
         )
     # 未传 stream=True，choices[0] 运行时恒为 Choices（非 StreamingChoices）；
     # ModelResponse.choices 的类型标注是 List[Union[Choices, StreamingChoices]]
