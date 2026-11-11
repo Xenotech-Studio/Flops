@@ -2644,9 +2644,9 @@ class _FlopsLLMStreamClient:
     async def acompletion(self, **completion_kwargs: Any) -> AsyncIterator[StreamChunk]:
         """本步 LLM 流：sanitize → 按后端取流 → 观测包装。
 
-        seam 对外只产框架声明的四型 ``StreamChunk``，两条后端各自负责转换到位：
-        litellm 回的是 OpenAI 鸭子 chunk，故套一层 ``adapt_litellm_stream``；SIWC
-        的协议转换层自己就产四型，不再经这一层。下游（观测、框架累积器、
+        seam 对外只产框架声明的四型 ``StreamChunk``：litellm 回的是 OpenAI 鸭子
+        chunk，故套一层 ``adapt_litellm_stream``；注册的 Responses 后端（SIWC、
+        DeepSeek、智谱 Coding Plan）按 sentinel 分流，协议转换层自己就产四型。下游（观测、框架累积器、
         ``FlopsRunner.on_chunk``）只见四型。
         """
         self._sanitize_wire(completion_kwargs)

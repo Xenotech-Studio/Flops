@@ -17,7 +17,7 @@ import os
 from typing import Any, Dict, Literal, NamedTuple, Tuple
 
 from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
-from agent.llm_system import deepseek_responses, responses_backend, siwc_stream, siwc_tokens, user_provider_keys
+from agent.llm_system import deepseek_responses, responses_backend, siwc_stream, siwc_tokens, user_provider_keys, zhipu_responses
 
 _logger = logging.getLogger(__name__)
 
@@ -349,6 +349,12 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
             "api_key": api_key,
             "api_base": KIMICODE_API_BASE,
             "extra_headers": {"User-Agent": "claude-code/2.1.175"},
+        })
+    if mid.startswith("zhipu-coding/") and zhipu_responses.responses_api_enabled():
+        return ("openai/" + mid[len("zhipu-coding/"):], {
+            "api_key": api_key,
+            "api_base": zhipu_responses.ZHIPU_RESPONSES_API_BASE,
+            responses_backend.FLOPS_BACKEND_KWARG: zhipu_responses.ZHIPU_BACKEND,
         })
     if mid.startswith("zhipu-coding/"):
         # 套餐 coding 口 + 伪装 Claude Code CLI（同 kimicode）：白名单工具才放行 Coding Plan 额度

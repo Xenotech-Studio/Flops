@@ -237,6 +237,10 @@ def _detect_thinking_profile(model_id: str) -> str:
     # 智谱 BigModel 直连 GLM：thinking.type = enabled / disabled，无 budget 粒度（同 DeepSeek）。
     # 例外 glm-5.3-flash：官方文档写明「thinking.type 仅支持 enabled，不支持关闭思考」，
     # 按「永远思考」处理，免得用户在 picker 里选 disabled 被上游 4xx。
+    if mid.startswith("zhipu-coding/"):
+        from agent.llm_system.zhipu_responses import responses_api_enabled
+        if responses_api_enabled():
+            return "always_on_no_knob"
     if mid.startswith("zhipu/") or mid.startswith("zhipu-coding/"):
         if "flash" in mid:
             return "always_on_no_knob"
