@@ -504,11 +504,16 @@ def _collect_impressions_for_calendar_day(
         if not parsed:
             continue
         _u, cid = parsed
+        # 只要 memory_impressions → 先读 meta（不扫 messages 表）；命中该日才加载全量算统计。
+        # 曾对 800 个会话逐个全量 load，在 SQLite + 内存紧张时单次调用跑数分钟。
+        meta = _hybrid.load_conversation_meta(r, _u, cid, include_summaries=False)
+        if not isinstance(meta, dict):
+            continue
+        segs = _segments_matching_calendar_day(meta.get("memory_impressions"), d10)
+        if not segs:
+            continue
         merged = load_merged_conversation(r, ck)
         if not isinstance(merged, dict):
-            continue
-        segs = _segments_matching_calendar_day(merged.get("memory_impressions"), d10)
-        if not segs:
             continue
         lines: List[str] = []
         for seg in segs:
@@ -691,110 +696,78 @@ async def _extract_keywords_llm(query: str, main_model_id: str) -> List[str]:
     return _parse_keyword_list_from_llm_text(content)
 
 
-async def memory_recall_handler(
+def _recall_direct_url_sync(
     *,
-    query: str = "",
-    url: str = "",
+    u: str,
     user_id: str,
     conversation_id: str,
-    main_model_id: str,
     redis_client: Any,
-    bound_agent_id_override: str = "",
+    override_aid: str,
 ) -> Dict[str, Any]:
-    """bound_agent_id_override：测试页用的虚拟 conv（如 "tool-test"）走这条路绕开
-    resolve_conversation_bound_agent_id 的"找不到 bound 就把 chosen 写回 conv"
-    副作用——否则会在 Redis 留一个 conversation:{uid}:tool-test 假根。
-    生产 chat 路径 caller 不传此参数，保持原行为。"""
-    q = (query or "").strip()
-    u = (url or "").strip()
-    if q and u:
-        return truncate_tool_output({"success": False, "error": "query 与 url 互斥，请勿同时传入"})
-    if not q and not u:
-        return truncate_tool_output({"success": False, "error": "请提供 query 或 url 其一"})
-
-    override_aid = (bound_agent_id_override or "").strip()
-
-    if u:
-        if not redis_client:
-            return truncate_tool_output({"success": False, "error": "Redis 不可用，无法读取记忆"})
-        conv_key = f"conversation:{(user_id or '').strip()}:{(conversation_id or '').strip()}"
-        conv_data: Dict[str, Any] = {}
-        if redis_client.exists(conv_key):
-            merged = load_merged_conversation(redis_client, conv_key)
-            conv_data = merged if isinstance(merged, dict) else {}
-        if override_aid and is_valid_bound_agent_id(override_aid):
-            agent_id = override_aid
-        else:
-            agent_id, _changed = resolve_conversation_bound_agent_id(
-                redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
-            )
-        norm = _normalize_memory_url(u)
-        src, body, err = _resolve_direct_memory_by_source(
-            redis_client, user_id, agent_id, norm
-        )
-        if err:
-            return truncate_tool_output({"success": False, "error": err})
-        mem_direct: Dict[str, Any] = {"source": src or norm, "text": body}
-        cm = _CONV_IMP_SOURCE_RE.match(norm)
-        if cm:
-            oc = (cm.group(1) or "").strip()
-            if oc:
-                ck_stats = f"conversation:{(user_id or '').strip()}:{oc}"
-                mg = load_merged_conversation(redis_client, ck_stats)
-                if isinstance(mg, dict):
-                    mc, tch = _conversation_message_and_text_chars(mg)
-                    mem_direct["message_count"] = mc
-                    mem_direct["conversation_text_chars"] = tch
-        return truncate_tool_output(
-            {
-                "success": True,
-                "result": {
-                    "mode": "direct_url",
-                    "agent_id": agent_id,
-                    "memory_direct": mem_direct,
-                    "keywords": [],
-                    "grep_keywords": [],
-                    "date_targets": [],
-                    "keyword_source": "direct_url",
-                    "per_keyword": [],
-                    "hits": [],
-                    "truncated": False,
-                    "date_hits": [],
-                    "conversation_scan_truncated": False,
-                },
-                "message": f"直接打开记忆：{src or norm}（agent={agent_id}）",
-            }
-        )
-
-    if _env_recall_disabled():
-        kws = _fallback_keywords(q)
-        kw_source = "fallback_split"
+    """url 模式的同步主体（Redis/SQLite 读），由 handler 经 asyncio.to_thread 调用。"""
+    if not redis_client:
+        return truncate_tool_output({"success": False, "error": "Redis 不可用，无法读取记忆"})
+    conv_key = f"conversation:{(user_id or '').strip()}:{(conversation_id or '').strip()}"
+    conv_data: Dict[str, Any] = {}
+    if redis_client.exists(conv_key):
+        merged = load_merged_conversation(redis_client, conv_key)
+        conv_data = merged if isinstance(merged, dict) else {}
+    if override_aid and is_valid_bound_agent_id(override_aid):
+        agent_id = override_aid
     else:
-        try:
-            kws = await _extract_keywords_llm(q, main_model_id)
-            kw_source = "mini_llm"
-        except Exception:
-            kws = _fallback_keywords(q)
-            kw_source = "fallback_split_after_llm_error"
-        if not kws:
-            kws = _fallback_keywords(q)
-            if kw_source == "mini_llm":
-                kw_source = "fallback_split"
-
-    if not kws:
-        return truncate_tool_output(
-            {
-                "success": True,
-                "result": {
-                    "keywords": [],
-                    "keyword_source": kw_source,
-                    "hits": [],
-                    "date_hits": [],
-                },
-                "message": "未能从问句得到可用关键词或日期 token，请换种说法或稍后再试。",
-            }
+        agent_id, _changed = resolve_conversation_bound_agent_id(
+            redis_client, user_id, conversation_id, conv_data, redis_key=conv_key
         )
+    norm = _normalize_memory_url(u)
+    src, body, err = _resolve_direct_memory_by_source(
+        redis_client, user_id, agent_id, norm
+    )
+    if err:
+        return truncate_tool_output({"success": False, "error": err})
+    mem_direct: Dict[str, Any] = {"source": src or norm, "text": body}
+    cm = _CONV_IMP_SOURCE_RE.match(norm)
+    if cm:
+        oc = (cm.group(1) or "").strip()
+        if oc:
+            ck_stats = f"conversation:{(user_id or '').strip()}:{oc}"
+            mg = load_merged_conversation(redis_client, ck_stats)
+            if isinstance(mg, dict):
+                mc, tch = _conversation_message_and_text_chars(mg)
+                mem_direct["message_count"] = mc
+                mem_direct["conversation_text_chars"] = tch
+    return truncate_tool_output(
+        {
+            "success": True,
+            "result": {
+                "mode": "direct_url",
+                "agent_id": agent_id,
+                "memory_direct": mem_direct,
+                "keywords": [],
+                "grep_keywords": [],
+                "date_targets": [],
+                "keyword_source": "direct_url",
+                "per_keyword": [],
+                "hits": [],
+                "truncated": False,
+                "date_hits": [],
+                "conversation_scan_truncated": False,
+            },
+            "message": f"直接打开记忆：{src or norm}（agent={agent_id}）",
+        }
+    )
 
+
+def _recall_search_sync(
+    *,
+    kws: List[str],
+    kw_source: str,
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any,
+    override_aid: str,
+) -> Dict[str, Any]:
+    """query 模式拿到检索词之后的同步主体（Redis scan + 逐会话 SQLite 读），
+    由 handler 经 asyncio.to_thread 调用。"""
     if not redis_client:
         return truncate_tool_output({"success": False, "error": "Redis 不可用，无法读取记忆"})
 
@@ -883,6 +856,81 @@ async def memory_recall_handler(
             },
             "message": "；".join(msg_parts),
         }
+    )
+
+
+async def memory_recall_handler(
+    *,
+    query: str = "",
+    url: str = "",
+    user_id: str,
+    conversation_id: str,
+    main_model_id: str,
+    redis_client: Any,
+    bound_agent_id_override: str = "",
+) -> Dict[str, Any]:
+    """bound_agent_id_override：测试页用的虚拟 conv（如 "tool-test"）走这条路绕开
+    resolve_conversation_bound_agent_id 的"找不到 bound 就把 chosen 写回 conv"
+    副作用——否则会在 Redis 留一个 conversation:{uid}:tool-test 假根。
+    生产 chat 路径 caller 不传此参数，保持原行为。"""
+    q = (query or "").strip()
+    u = (url or "").strip()
+    if q and u:
+        return truncate_tool_output({"success": False, "error": "query 与 url 互斥，请勿同时传入"})
+    if not q and not u:
+        return truncate_tool_output({"success": False, "error": "请提供 query 或 url 其一"})
+
+    override_aid = (bound_agent_id_override or "").strip()
+
+    # 下面两段同步主体会逐会话读 SQLite/Redis（按日扫描最多 800 个会话），
+    # 必须进线程：工具 handler 跑在事件循环上，同步阻塞会卡死整个服务。
+    if u:
+        return await asyncio.to_thread(
+            _recall_direct_url_sync,
+            u=u,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            redis_client=redis_client,
+            override_aid=override_aid,
+        )
+
+    if _env_recall_disabled():
+        kws = _fallback_keywords(q)
+        kw_source = "fallback_split"
+    else:
+        try:
+            kws = await _extract_keywords_llm(q, main_model_id)
+            kw_source = "mini_llm"
+        except Exception:
+            kws = _fallback_keywords(q)
+            kw_source = "fallback_split_after_llm_error"
+        if not kws:
+            kws = _fallback_keywords(q)
+            if kw_source == "mini_llm":
+                kw_source = "fallback_split"
+
+    if not kws:
+        return truncate_tool_output(
+            {
+                "success": True,
+                "result": {
+                    "keywords": [],
+                    "keyword_source": kw_source,
+                    "hits": [],
+                    "date_hits": [],
+                },
+                "message": "未能从问句得到可用关键词或日期 token，请换种说法或稍后再试。",
+            }
+        )
+
+    return await asyncio.to_thread(
+        _recall_search_sync,
+        kws=kws,
+        kw_source=kw_source,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        redis_client=redis_client,
+        override_aid=override_aid,
     )
 
 
