@@ -562,10 +562,11 @@ def get_time_offset(start_time: float) -> str:
 from agent.llm_system.request_log import write_llm_request_log as _write_llm_request_log
 from agent.llm_system.stream_diagnostics import observe_llm_stream
 from agent.llm_system.stream_chunks import adapt_litellm_stream
-from agent.llm_system.siwc_stream import (
-    FLOPS_BACKEND_KWARG as _SIWC_BACKEND_KWARG,
-    is_siwc_completion_kwargs as _siwc_is_backend,
-    open_siwc_stream as _siwc_open_stream,
+from agent.llm_system.siwc_stream import open_siwc_stream as _siwc_open_stream
+from agent.llm_system.responses_backend import (
+    FLOPS_BACKEND_KWARG as _RESPONSES_BACKEND_KWARG,
+    backend_for_completion_kwargs as _responses_backend_for_kwargs,
+    open_responses_stream as _responses_open_stream,
 )
 from agent.llm_system.vision_caps import (
     VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
@@ -2548,16 +2549,12 @@ _kernel_database: Optional[FlopsDatabase] = None
 
 
 class _FlopsLLMStreamClient:
-    """产品层对内核的**唯一** LLM seam —— 内部按后端分发，litellm 只是其中一条实现。
+    """产品层对框架的**唯一** LLM seam —— 内部按后端分发，litellm 只是其中一条实现。
 
-    内核的 ``Runtime(llm=...)`` 只认一个 client 实例，所以"支持多后端"必须在这里面分流，
-    不能靠换 client。当前两条后端路径：
-
+    框架的 ``Runtime(llm=...)`` 只认一个 client 实例，各后端在此分流：
     - ``_litellm_stream``：默认路径。OpenRouter / BYOK / 各 OpenAI 兼容网关全走它。
-    - ``_siwc_stream``：ChatGPT 订阅（Sign in with ChatGPT）。令牌只开放 OpenAI 的
-      Responses API，协议在进程内翻译（``agent.llm_system.siwc_stream``），不经 litellm、
-      也不再经本机转换代理（8791 已退役为离线调试工具）。
-
+    - ``_siwc_stream``：订阅令牌仅开放 Responses API；进程内转换，8791 仅用于离线调试。
+    - DeepSeek：注册的 Responses 后端；关闭环境开关或请求 Chat 专用续写时走 litellm。
     分流判据是 ``_build_completion_kw`` → ``get_litellm_model_and_kwargs`` 写进 kwargs 的
     私有 sentinel ``flops_backend``，在这里 pop 掉、**绝不透传给 litellm**。不看 ``model``
     前缀是因为 siwc 的 market id ``siwc/<slug>`` 早已被改写成 ``openai/<slug>``，与 zhipu /
@@ -2653,8 +2650,8 @@ class _FlopsLLMStreamClient:
         ``FlopsRunner.on_chunk``）只见四型。
         """
         self._sanitize_wire(completion_kwargs)
-        _backend_siwc = _siwc_is_backend(completion_kwargs)
-        completion_kwargs.pop(_SIWC_BACKEND_KWARG, None)  # sentinel 绝不透传给任何后端
+        _backend = _responses_backend_for_kwargs(completion_kwargs)
+        completion_kwargs.pop(_RESPONSES_BACKEND_KWARG, None)  # sentinel 绝不透传给任何后端
         _model = str(completion_kwargs.get("model") or "")
 
         # 首字节前瞬时错误退避重试：拿到 stream 对象之前尚未发出任何 chunk，重试幂等且安全。
@@ -2663,8 +2660,11 @@ class _FlopsLLMStreamClient:
         while True:
             _attempt += 1
             try:
-                if _backend_siwc:
-                    stream = await self._siwc_stream(**completion_kwargs)
+                if _backend is not None:
+                    if _backend.name == "siwc":
+                        stream = await self._siwc_stream(**completion_kwargs)
+                    else:
+                        stream = await _responses_open_stream(_backend, **completion_kwargs)
                 else:
                     # 包装在 await 之后：首字节前的上游错误仍由上面那次 await 抛出，
                     # 落进本循环的退避重试（adapt 是 async generator，调用不触发迭代）。
@@ -2677,7 +2677,7 @@ class _FlopsLLMStreamClient:
                     _bo = self._BACKOFFS[min(_attempt - 1, len(self._BACKOFFS) - 1)]
                     logging.getLogger("flops.llm.stream").warning(
                         "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs backend=%s type=%s status=%r cause=%r err=%r",
-                        _attempt, self._MAX_ATTEMPTS, _bo, "siwc" if _backend_siwc else "litellm",
+                        _attempt, self._MAX_ATTEMPTS, _bo, _backend.name if _backend is not None else "litellm",
                         type(_err).__name__,
                         getattr(_err, "status_code", None), _err.__cause__, str(_err)[:200],
                     )

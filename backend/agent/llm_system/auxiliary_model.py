@@ -17,7 +17,7 @@ import os
 from typing import Any, Dict, Literal, NamedTuple, Tuple
 
 from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
-from agent.llm_system import siwc_stream, siwc_tokens, user_provider_keys
+from agent.llm_system import deepseek_responses, responses_backend, siwc_stream, siwc_tokens, user_provider_keys
 
 _logger = logging.getLogger(__name__)
 
@@ -395,6 +395,15 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
             f"openai/{rest}",
             {"api_key": _flops_resource_llm_api_key(), "api_base": _flops_resource_llm_api_base()},
         )
+    if deepseek_responses.is_deepseek_market_id(mid) and deepseek_responses.responses_api_enabled():
+        return (
+            "openai/" + mid[len(deepseek_responses.DEEPSEEK_MARKET_PREFIX):],
+            {
+                "api_key": api_key,
+                "api_base": deepseek_responses.DEEPSEEK_API_BASE,
+                responses_backend.FLOPS_BACKEND_KWARG: deepseek_responses.DEEPSEEK_BACKEND,
+            },
+        )
     if mid in (
         "deepseek/deepseek-flash",
         # 退役但兼容：保留旧会话 / 旧 allowlist 的视觉请求可用。
@@ -540,6 +549,7 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
     market = _PROVIDER_TEST_MODEL[p]
     litellm_model, kwargs = get_litellm_model_and_kwargs(market)  # bare → 含 api_base / 模型改写
     kwargs = dict(kwargs)
+    kwargs.pop(responses_backend.FLOPS_BACKEND_KWARG, None)  # 探活仍直接走 litellm
     kwargs["api_key"] = key  # 用用户提供的 key 覆盖后台 key
     try:
         import litellm  # 延迟导入，避免模块级依赖
