@@ -11,12 +11,15 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import os
 from typing import Any, Dict, Literal, NamedTuple, Tuple
 
 from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
-from agent.llm_system import user_provider_keys
+from agent.llm_system import siwc_stream, siwc_tokens, user_provider_keys
+
+_logger = logging.getLogger(__name__)
 
 try:
     import config as _config
@@ -233,6 +236,10 @@ def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> st
     # flops 资源节点始终走服务器资源 key（不属于 BYOK 范畴）
     if _is_flops_resource_model(market):
         return _flops_resource_llm_api_key()
+    if siwc_tokens.is_siwc_market_id(market):
+        # SIWC：凭据不是 API key 而是 OAuth access_token（owner 即令牌主人）。
+        # 它作为 Bearer 透传给本机 siwc 代理，再由代理原样转给 OpenAI。
+        return siwc_access_token_for_owner(owner)
     if owner and owner != OFFICIAL_OWNER:
         # BYOK：用户自配 key（按路由首段取）
         return user_provider_keys.get_user_provider_key(owner, _route_segment(market)) or ""
@@ -248,6 +255,39 @@ def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> st
         if byok:
             return byok
     return server_key
+
+
+#: SIWC 令牌取不到时的门槛文案：与 BYOK 的「去设置填 API Key」区分开——这边要重新走 OAuth。
+SIWC_AUTH_EXPIRED_MESSAGE = "ChatGPT 订阅授权已失效，请到「设置 → 模型」重新登录 ChatGPT。"
+
+
+def siwc_access_token_for_owner(owner: str | None) -> str:
+    """SIWC 模型的凭据：令牌主人（owner = user_id）当前可用的 access_token，必要时自动刷新。
+
+    取不到（从未连接 / refresh_token 作废 / 上游不可达）一律返回空串——与 BYOK 未配 key 同
+    形态，由调用方（门槛）翻成 :data:`SIWC_AUTH_EXPIRED_MESSAGE`。注意刷新是同步网络调用，
+    异步路径上调用方应自行丢线程池（见 flops_runner 的门槛）。
+    """
+    uid = (owner or "").strip()
+    if not uid or uid == OFFICIAL_OWNER:
+        # SIWC 额度属于用户本人，不存在官方 owner 形态。
+        return ""
+    try:
+        return siwc_tokens.get_valid_access_token(uid)
+    except siwc_tokens.SiwcError as exc:
+        # 这里不能抛：get_litellm_api_key 的全部调用方都按「空串 = 没凭据」处理。
+        _logger.warning("[siwc] 取 access_token 失败（user=%s）：%s", uid, exc)
+        return ""
+
+
+def missing_api_key_message(model_id: str) -> str:
+    """门槛文案：当前模型拿不到凭据时该跟用户说什么（BYOK / 官方订阅 vs SIWC 授权失效）。"""
+    if siwc_tokens.is_siwc_market_id(market_id_of(str(model_id or "").strip())):
+        return SIWC_AUTH_EXPIRED_MESSAGE
+    return (
+        "当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 "
+        "API Key；若是股东订阅，请联系管理员。"
+    )
 
 
 def get_provider_from_model(model_id: str) -> str:
@@ -281,6 +321,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "suanli"
     if mid.startswith("compshare/"):
         return "compshare"
+    if siwc_tokens.is_siwc_market_id(mid):
+        return "siwc"
     if _is_flops_resource_model(mid):
         return "flops"
     return "other"
@@ -335,6 +377,18 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
     if mid.startswith("compshare/"):
         litellm_model = "openai/" + mid[len("compshare/") :]
         return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_API_BASE})
+    if siwc_tokens.is_siwc_market_id(mid):
+        # ChatGPT 订阅（SIWC）：令牌只开放 OpenAI 的 Responses API，这条请求根本不走 litellm——
+        # 产品层 LLM seam（server._FlopsLLMStreamClient）按 flops_backend sentinel 分流到
+        # agent.llm_system.siwc_stream.open_siwc_stream，在进程内翻成 Responses 再出网。
+        # 故这里不给 api_base（历史上曾指向本机 8791 转换代理，已退役为离线调试工具）；
+        # api_key 即 access_token（原样当 Bearer 用）。model 保持 openai/<slug> 不变——
+        # 请求日志 / 诊断字段的形状不动，裸 slug 由 siwc_stream 自己剥。
+        litellm_model = "openai/" + mid[len(siwc_tokens.SIWC_MARKET_PREFIX) :]
+        return (litellm_model, {
+            "api_key": api_key,
+            siwc_stream.FLOPS_BACKEND_KWARG: siwc_stream.SIWC_BACKEND,
+        })
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
         return (

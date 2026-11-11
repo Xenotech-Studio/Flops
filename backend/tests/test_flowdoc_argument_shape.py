@@ -149,9 +149,12 @@ def test_show_visual_each_known_field_detects_wrapping(field):
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_stream_assembly_and_parser_do_not_add_argument_wrapper(wrapped, legacy):
-    from types import SimpleNamespace
+def test_stream_assembly_and_parser_do_not_add_argument_wrapper(wrapped):
+    """分片装配 + 参数解析都不许凭空套一层 ``{"arguments": ...}``。
+
+    原先这条还有一个 ``legacy`` 参数轴，拿鸭子 chunk 走框架那条兼容分支跑同一组断言；
+    兼容分支已删（seam 只接四型），该轴随之去掉，断言本身不变。
+    """
     from flops_agent.engine.stream import StreamAccumulator
     from flops_agent.entities.contracts import ToolCallStreamChunk
     from flops_agent.tools.schema import parse_tool_arguments
@@ -160,13 +163,11 @@ def test_stream_assembly_and_parser_do_not_add_argument_wrapper(wrapped, legacy)
     raw = json.dumps(payload)
     accumulator = StreamAccumulator()
     for index, fragment in enumerate([raw[:11], raw[11:]]):
-        if legacy:
-            chunk = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(tool_calls=[
-                SimpleNamespace(index=0, id="test", function=SimpleNamespace(name="show_visual" if index == 0 else "", arguments=fragment))
-            ]))])
-        else:
-            chunk = ToolCallStreamChunk(index=0, id="test", name="show_visual" if index == 0 else "", arguments_delta=fragment)
-        list(accumulator.feed(chunk))
+        list(accumulator.feed(ToolCallStreamChunk(
+            index=0, id="test",
+            name="show_visual" if index == 0 else "",
+            arguments_delta=fragment,
+        )))
     call = accumulator.tool_calls()[0]
     assert call.function.arguments == raw
     assert parse_tool_arguments(call.function.arguments).arguments == payload

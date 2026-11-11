@@ -7,7 +7,6 @@ system 提示），把原思考合并进最终那条回复；重发仍哑则原�
 import asyncio
 import os
 import sys
-from types import SimpleNamespace as SN
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
@@ -19,19 +18,11 @@ from flops_agent.engine.runner import (  # noqa: E402
 )
 from flops_agent.seams.database import InMemoryDatabase  # noqa: E402
 
+from conftest import reasoning_chunk, text_chunk, tool_chunk  # noqa: E402
+
 
 def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
-
-
-def chunk(**delta):
-    d = {"content": None, "reasoning_content": None, "tool_calls": None, **delta}
-    return SN(choices=[SN(delta=SN(**d), finish_reason=None)], usage=None)
-
-
-def tool_chunk(name, args="{}"):
-    return chunk(tool_calls=[SN(index=0, id="c1", type="function",
-                                function=SN(name=name, arguments=args))])
 
 
 class FakeLLM:
@@ -51,7 +42,7 @@ class FakeLLM:
         return gen()
 
 
-SILENT = [chunk(reasoning_content="其实答案是 42，我直接告诉用户就好。")]
+SILENT = [reasoning_chunk("其实答案是 42，我直接告诉用户就好。")]
 
 
 def _session(db):
@@ -64,7 +55,7 @@ def _session(db):
 def test_silent_step_rescued_via_system_nudge():
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [chunk(reasoning_content="补个思考。"), chunk(content="答案是 42。")])
+        llm = FakeLLM(SILENT, [reasoning_chunk("补个思考。"), text_chunk("答案是 42。")])
         runtime = Runtime(llm=llm, database=db)
         await runtime.start(_session(db), Query.text("答案是什么")).wait()
 
@@ -89,7 +80,7 @@ def test_silent_step_rescued_via_system_nudge():
 def test_content_prefill_channel():
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [chunk(content="答案是 42。")])
+        llm = FakeLLM(SILENT, [text_chunk("答案是 42。")])
         runtime = Runtime(
             llm=llm, database=db,
             reply_rescue_plan={"mode": "content_prefill", "flag": {"prefix": True}},
@@ -111,7 +102,7 @@ def test_content_prefill_channel():
 def test_reasoning_prefill_channel():
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [chunk(content="答案是 42。")])
+        llm = FakeLLM(SILENT, [text_chunk("答案是 42。")])
         runtime = Runtime(
             llm=llm, database=db,
             reply_rescue_plan={"mode": "reasoning_prefill", "flag": {"partial": True}},
@@ -139,7 +130,7 @@ def test_prefill_rescue_drops_tools_and_merges_overrides():
 
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [chunk(content="答案是 42。")])
+        llm = FakeLLM(SILENT, [text_chunk("答案是 42。")])
         runtime = Runtime(
             llm=llm, database=db, tools=[ping],
             reply_rescue_plan={"mode": "content_prefill", "flag": {"prefix": True},
@@ -160,7 +151,7 @@ def test_system_nudge_keeps_tools():
 
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [chunk(content="答案是 42。")])
+        llm = FakeLLM(SILENT, [text_chunk("答案是 42。")])
         runtime = Runtime(llm=llm, database=db, tools=[ping])
         await runtime.start(_session(db), Query.text("答案是什么")).wait()
         assert "tools" in llm.requests[1]
@@ -173,7 +164,7 @@ def test_system_nudge_keeps_tools():
 def test_normal_replies_untouched():
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM([chunk(reasoning_content="想一下。"), chunk(content="正常回复。")])
+        llm = FakeLLM([reasoning_chunk("想一下。"), text_chunk("正常回复。")])
         runtime = Runtime(llm=llm, database=db)
         await runtime.start(_session(db), Query.text("你好")).wait()
         assert llm.calls == 1
@@ -202,7 +193,7 @@ def test_rescue_fires_once_then_promotes_reasoning():
     模型想说的话，晾出来远胜沉默；原思考留在思考通道，绝不第二次武装。"""
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [chunk(reasoning_content="还是只想不说。")])
+        llm = FakeLLM(SILENT, [reasoning_chunk("还是只想不说。")])
         runtime = Runtime(llm=llm, database=db)
         await runtime.start(_session(db), Query.text("答案是什么")).wait()
         assert llm.calls == 2
@@ -237,7 +228,7 @@ def test_rescue_step_may_switch_to_tools():
 
     async def go():
         db = InMemoryDatabase()
-        llm = FakeLLM(SILENT, [tool_chunk("ping")], [chunk(content="查完了。")])
+        llm = FakeLLM(SILENT, [tool_chunk("ping")], [text_chunk("查完了。")])
         runtime = Runtime(llm=llm, database=db, tools=[ping])
         await runtime.start(_session(db), Query.text("查一下")).wait()
         stored = db.load_messages("s1")

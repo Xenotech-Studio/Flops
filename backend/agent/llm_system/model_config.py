@@ -24,7 +24,7 @@ from agent.llm_system.model_identity import (
     market_id_of,
     split_owner,
 )
-from agent.llm_system import official_subscription, user_provider_keys
+from agent.llm_system import official_subscription, siwc_tokens, user_provider_keys
 
 try:
     from agent.llm_system.thinking_config import (
@@ -787,7 +787,8 @@ def build_user_catalog_map(user_id: str) -> Dict[str, str]:
     三部分并集：
     1. BYOK：所有市面静态模型，owner = user_id（需该用户自配对应供应商 key 才可用）；
     2. 官方精选套餐：owner = flops_official，仅订阅组成员可见；
-    3. Flops 资源节点：在线 flops/<ollama>，owner = flops_official（走服务器资源 key，不按订阅门控）。
+    3. Flops 资源节点：在线 flops/<ollama>，owner = flops_official（走服务器资源 key，不按订阅门控）；
+    4. ChatGPT 订阅（SIWC）：owner = user_id，仅该用户登录过 ChatGPT 后可见。
     """
     out: Dict[str, str] = {}
     # 1) BYOK 市面模型
@@ -806,6 +807,20 @@ def build_user_catalog_map(user_id: str) -> Dict[str, str]:
             label = f"{base_label} ({n})"
             n += 1
         out[label] = make_model_id(OFFICIAL_OWNER, mid)
+    # 4) 用户自己登录的 ChatGPT 订阅（SIWC）：owner = user_id（额度属于用户本人），
+    #    清单是该用户连接时从 /v1/models 拉回来缓存的，未登录的用户这里天然为空。
+    for entry in siwc_tokens.get_user_siwc_models(user_id):
+        slug = str(entry.get("slug") or "").strip()
+        if not slug:
+            continue
+        display = str(entry.get("display_name") or slug).strip() or slug
+        label = f"ChatGPT · {display}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = make_model_id(user_id, siwc_tokens.SIWC_MARKET_PREFIX + slug)
     return out
 
 
@@ -890,6 +905,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("compshare", "优云智算 模型 API（按量）"),
     ("suanli", "共绩算力 API（按量）"),
     ("suanli-guochan", "共绩算力 · 免费区"),
+    ("siwc", "ChatGPT 订阅（Sign in with ChatGPT）"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -952,6 +968,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "suanli"
     if mid.startswith("compshare/"):
         return "compshare"
+    if siwc_tokens.is_siwc_market_id(mid):
+        return "siwc"
     return "other"
 
 
@@ -1016,12 +1034,57 @@ def set_user_provider_allowlist(user_id: str, providers: List[Any]) -> List[str]
     return ordered
 
 
+def ensure_provider_allowlisted(user_id: str, provider_key: str) -> bool:
+    """把某供应商补进用户**已保存**的供应商 allowlist（刚连上的供应商理应当即可用）。
+
+    从未保存过（=默认全部允许）则什么都不做，返回 False；已在列表里同样 False。
+    给 SIWC 这类「用户现场连上」的供应商用——否则老用户保存过的清单里没有 siwc，
+    登录完 ChatGPT 还得自己去勾一下供应商才看得见模型。
+    """
+    key = _normalize_provider_allowlist_token(provider_key)
+    if not key or not redis_clients.redis_client_user:
+        return False
+    rkey = _get_user_provider_allowlist_key(user_id)
+    if not redis_clients.redis_client_user.exists(rkey):
+        return False  # 没保存过 = 全部允许，本来就看得见
+    current = get_user_provider_allowlist(user_id)
+    if key in current:
+        return False
+    merged = [k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k in set(current) | {key}]
+    redis_clients.redis_client_user.set(rkey, json.dumps(merged).encode("utf-8"))
+    return True
+
+
+def ensure_models_allowlisted(user_id: str, model_ids: List[str]) -> List[str]:
+    """把新出现的模型补进用户**已保存**的 model allowlist（勾选列表），返回实际补进去的 id。
+
+    从未保存过（=默认勾选 catalog 全部）则什么都不做。与 ensure_provider_allowlisted 配对，
+    用于「用户刚连上一个供应商，它带来的模型应当直接出现在切换器里」。
+    """
+    saved = _get_saved_user_allowlist_ids(user_id)
+    if saved is None or not redis_clients.redis_client_user:
+        return []
+    saved_set = set(saved)
+    added = [mid for mid in model_ids if mid and mid not in saved_set and _allowlist_id_valid(mid)]
+    if not added:
+        return []
+    redis_clients.redis_client_user.set(
+        _get_user_allowlist_key(user_id), json.dumps(saved + added).encode("utf-8")
+    )
+    return added
+
+
 def _allowlist_id_valid(full_id: str) -> bool:
     """allowlist 内的 owner 限定 id 是否结构有效（market 在静态 catalog 或为 flops/<name>）。"""
     m = market_id_of(str(full_id or "").strip())
     if not m:
         return False
-    return m in STATIC_CATALOG_MODEL_IDS or (m.startswith("flops/") and len(m) > len("flops/"))
+    if m in STATIC_CATALOG_MODEL_IDS:
+        return True
+    if m.startswith("flops/") and len(m) > len("flops/"):
+        return True
+    # SIWC 模型清单是 per-user 动态的（登录后从 /v1/models 拉），静态表里查不到
+    return siwc_tokens.is_siwc_market_id(m) and len(m) > len(siwc_tokens.SIWC_MARKET_PREFIX)
 
 
 def _get_saved_user_allowlist_ids(user_id: str) -> Optional[List[str]]:
@@ -1087,6 +1150,15 @@ def set_user_allowlist(user_id: str, model_ids: List[Any]) -> List[str]:
     return ids
 
 
+def _configured_providers_for_user(user_id: str) -> Set[str]:
+    """该用户「持有凭据」的供应商集合：BYOK 已配 key 的 ∪（登录过 ChatGPT 则加 siwc）。
+    SIWC 没有 API key，但在可用性门控上与 BYOK 同义——持有自己的凭据即可用。"""
+    configured = set(user_provider_keys.get_configured_providers(user_id))
+    if siwc_tokens.has_user_siwc(user_id):
+        configured.add(siwc_tokens.SIWC_PROVIDER_KEY)
+    return configured
+
+
 def _get_enabled_models_for_user(user_id: str) -> Tuple[Dict[str, str], List[str]]:
     """
     返回 (enabled_map, enabled_list)。enabled_map 为 label->owner 限定 id，enabled_list 为 id 列表。
@@ -1100,7 +1172,7 @@ def _get_enabled_models_for_user(user_id: str) -> Tuple[Dict[str, str], List[str
     online_flops = set(get_flops_online_model_ids())
     provider_allow = frozenset(get_user_provider_allowlist(user_id))
     subscribed = official_subscription.is_subscribed(user_id)
-    configured = user_provider_keys.get_configured_providers(user_id)
+    configured = _configured_providers_for_user(user_id)
     package_markets = set(official_subscription.get_user_package_market_ids(user_id))
 
     def fill_enabled(require_provider_gate: bool) -> Dict[str, str]:
@@ -1172,6 +1244,8 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
     allowlist_ids = [mid for mid in allowlist_ids if not is_ui_hidden_model_id(mid)]
     # BYOK / 官方套餐状态：前端据此渲染每供应商的 key 输入框 + 套餐区
     provider_key_status = user_provider_keys.get_provider_key_status(user_id)
+    # ChatGPT 订阅（SIWC）：对外安全形态（无令牌），前端据此渲染「登录 / 已连接」那条
+    siwc_status = siwc_tokens.get_public_status(user_id)
     _tier = official_subscription.get_user_tier(user_id)
     official_block = {
         "subscribed": _tier != official_subscription.TIER_NONE,
@@ -1227,6 +1301,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "allowlist_provider_keys": provider_allowlist,
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
+        "siwc": siwc_status,
         "official_subscription": official_block,
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
@@ -1294,7 +1369,7 @@ def get_conversation_model(
             model,
             online_flops=set(get_flops_online_model_ids()),
             subscribed=official_subscription.is_subscribed(user_id),
-            configured_providers=user_provider_keys.get_configured_providers(user_id),
+            configured_providers=_configured_providers_for_user(user_id),
             package_markets=set(official_subscription.get_user_package_market_ids(user_id)),
         ):
             return model

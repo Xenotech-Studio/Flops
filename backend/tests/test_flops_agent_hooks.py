@@ -18,6 +18,7 @@ _BACKEND = os.path.join(_HERE, "..")
 sys.path.insert(0, _BACKEND)
 
 from flops_agent.entities import events as _ev  # noqa: E402
+from flops_agent.entities.contracts import TextStreamChunk  # noqa: E402
 from flops_agent.engine.interaction import (  # noqa: E402
     Interaction, InteractionKind, StepPlan, ToolAction, ToolGate,
     TurnAction, TurnDecision, UNSET as _HOOKS_UNSET,
@@ -652,10 +653,7 @@ def test_prefill_progress_cycles_and_stops_at_first_model_output():
         assert all(p.kind == "prefill_progress" for p in pulses)
 
         # 真实正文到达前后分别取快照：首 token 先停止 task，随后即使让出事件循环也不能再多发。
-        token = _SN(choices=[_SN(delta=_SN(
-            content="hello", reasoning_content=None, thinking=None, reasoning=None, tool_calls=None,
-        ), finish_reason=None)], usage=None)
-        await runner.on_chunk(token)
+        await runner.on_chunk(TextStreamChunk("hello"))
         count_after_token = len(_EMITTED)
         await asyncio.sleep(0.01)
         assert runner._prefill_progress_task is None

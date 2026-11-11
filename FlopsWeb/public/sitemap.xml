@@ -181,6 +181,11 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/architecture" />
   </url>
   <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/device-identity</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/device-identity" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/device-identity" />
+  </url>
+  <url>
     <loc>https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api" />
@@ -204,6 +209,11 @@
     <loc>https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/llm-provider-integration</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/llm-provider-integration" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/llm-provider-integration" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/cn/docs/whats-new/release-notes</loc>
@@ -331,6 +341,11 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/architecture" />
   </url>
   <url>
+    <loc>https://flops.xenotech.studio/docs/build/device-identity</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/device-identity" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/device-identity" />
+  </url>
+  <url>
     <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api" />
@@ -354,6 +369,11 @@
     <loc>https://flops.xenotech.studio/docs/build/resource-node/wechat-listen</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/docs/build/llm-provider-integration</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/llm-provider-integration" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/llm-provider-integration" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/whats-new/release-notes</loc>

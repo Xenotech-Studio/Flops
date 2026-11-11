@@ -78,6 +78,15 @@ def _normalize_usage_object(usage: Any) -> Optional[Dict[str, int]]:
     return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
 
 
+def parse_usage_mapping(usage: Any) -> Optional[Dict[str, int]]:
+    """已经取到手的 usage（mapping / 供应商对象）→ 三元 token 计数。
+
+    流式路径用它：四型 ``FinishStreamChunk.usage`` 已经是 mapping，不必再过一遍
+    ``parse_usage_from_chunk_or_response`` 的 chunk 寻址。
+    """
+    return _normalize_usage_object(usage)
+
+
 def parse_usage_from_chunk_or_response(obj: Any) -> Optional[Dict[str, int]]:
     """
     从流式 chunk、或非流式 completion 响应上解析 usage。
@@ -440,6 +449,7 @@ __all__ = [
     "get_conversation_usage_tracker",
     "merge_usage_stats",
     "parse_usage_from_chunk_or_response",
+    "parse_usage_mapping",
     "report_llm_usage",
     "reset_conversation_usage_tracker",
     "set_conversation_usage_tracker",

@@ -86,6 +86,7 @@ from agent.conversation_system.flops_session import FlopsSession, AmbiguousTaskE
 from agent.conversation_system.flops_memory import FlopsAgent as _FlopsAgent, FlopsMemory as _FlopsMemory
 from flops_agent.entities.session import TruncationNeedsConsent, MessageNotFound
 from flops_agent.entities.query import Contributor as _Contributor, Query as _KernelQuery
+from flops_agent.entities.contracts import StreamChunk
 from agent.conversation_system.session_ops import (
     append_user_message,
     apply_regenerate_edit,
@@ -560,6 +561,12 @@ def get_time_offset(start_time: float) -> str:
 # ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
 from agent.llm_system.request_log import write_llm_request_log as _write_llm_request_log
 from agent.llm_system.stream_diagnostics import observe_llm_stream
+from agent.llm_system.stream_chunks import adapt_litellm_stream
+from agent.llm_system.siwc_stream import (
+    FLOPS_BACKEND_KWARG as _SIWC_BACKEND_KWARG,
+    is_siwc_completion_kwargs as _siwc_is_backend,
+    open_siwc_stream as _siwc_open_stream,
+)
 from agent.llm_system.vision_caps import (
     VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
     get_model_vision_capabilities as _get_model_vision_capabilities,
@@ -2540,18 +2547,32 @@ _conversation_store: Optional[SessionStore] = None
 _kernel_database: Optional[FlopsDatabase] = None
 
 
-class _LiteLLMStreamClient:
-    """产品层 ``LLMStreamClient`` 实现：wire sanitize + 瞬时错误退避重试 + litellm.acompletion。
+class _FlopsLLMStreamClient:
+    """产品层对内核的**唯一** LLM seam —— 内部按后端分发，litellm 只是其中一条实现。
 
-    行为对齐历史内联版：sanitize 逻辑逐字搬入；重试参数（3 次尝试、退避 0.8/2.0s、
-    仅 ``_is_transient_llm_error`` 命中才重试）不变；``CancelledError`` 原样上抛给
-    orchestration 收尾。差异仅日志文案（不再带 conv/run/request_id 前缀）——非功能。
+    内核的 ``Runtime(llm=...)`` 只认一个 client 实例，所以"支持多后端"必须在这里面分流，
+    不能靠换 client。当前两条后端路径：
+
+    - ``_litellm_stream``：默认路径。OpenRouter / BYOK / 各 OpenAI 兼容网关全走它。
+    - ``_siwc_stream``：ChatGPT 订阅（Sign in with ChatGPT）。令牌只开放 OpenAI 的
+      Responses API，协议在进程内翻译（``agent.llm_system.siwc_stream``），不经 litellm、
+      也不再经本机转换代理（8791 已退役为离线调试工具）。
+
+    分流判据是 ``_build_completion_kw`` → ``get_litellm_model_and_kwargs`` 写进 kwargs 的
+    私有 sentinel ``flops_backend``，在这里 pop 掉、**绝不透传给 litellm**。不看 ``model``
+    前缀是因为 siwc 的 market id ``siwc/<slug>`` 早已被改写成 ``openai/<slug>``，与 zhipu /
+    suanli / compshare 等一众 OpenAI 兼容供应商同形，分不出来。
+
+    后端无关的两件事留在 ``acompletion`` 本体：wire sanitize（孤儿 tool 消息整形）与首字节
+    前的瞬时错误退避重试（3 次尝试、退避 0.8/2.0s、仅 ``_is_transient_llm_error`` 命中才
+    重试）。``CancelledError`` 原样上抛给 orchestration 收尾。
     """
 
     _MAX_ATTEMPTS = 3            # 初始 + 2 次重试
     _BACKOFFS = (0.8, 2.0)       # 秒；attempt i 用 min(i-1, len-1)
 
-    async def acompletion(self, **completion_kwargs: Any) -> Any:
+    @staticmethod
+    def _sanitize_wire(completion_kwargs: Dict[str, Any]) -> None:
         # wire sanitize：把位置上找不到 assistant.tool_calls 锚点的孤儿 tool 消息转 assistant 文本
         try:
             _wire = completion_kwargs.get("messages")
@@ -2609,22 +2630,55 @@ class _LiteLLMStreamClient:
         except Exception as _e:
             logging.getLogger("flops.wire.sanitize").warning("WIRE SANITIZE failed: %s", _e)
 
+    @staticmethod
+    async def _litellm_stream(**completion_kwargs: Any) -> Any:
+        """默认后端：litellm。sentinel 已被 ``acompletion`` 摘走，这里拿到的是干净 kwargs。"""
+        return await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
+
+    @staticmethod
+    async def _siwc_stream(**completion_kwargs: Any) -> AsyncIterator[StreamChunk]:
+        """SIWC 后端：进程内把 Chat kwargs 翻成 OpenAI Responses 请求，**直接回四型流**。
+
+        与 litellm 同约定——返回之前上游状态码已定（先拉首块），首字节前的失败照样落进
+        ``acompletion`` 的退避重试。转换细节见 ``agent.llm_system.siwc_stream``。
+        """
+        return await _siwc_open_stream(**completion_kwargs)
+
+    async def acompletion(self, **completion_kwargs: Any) -> AsyncIterator[StreamChunk]:
+        """本步 LLM 流：sanitize → 按后端取流 → 观测包装。
+
+        seam 对外只产框架声明的四型 ``StreamChunk``，两条后端各自负责转换到位：
+        litellm 回的是 OpenAI 鸭子 chunk，故套一层 ``adapt_litellm_stream``；SIWC
+        的协议转换层自己就产四型，不再经这一层。下游（观测、框架累积器、
+        ``FlopsRunner.on_chunk``）只见四型。
+        """
+        self._sanitize_wire(completion_kwargs)
+        _backend_siwc = _siwc_is_backend(completion_kwargs)
+        completion_kwargs.pop(_SIWC_BACKEND_KWARG, None)  # sentinel 绝不透传给任何后端
+        _model = str(completion_kwargs.get("model") or "")
+
         # 首字节前瞬时错误退避重试：拿到 stream 对象之前尚未发出任何 chunk，重试幂等且安全。
         # CancelledError 原样上抛（不重试、不吞）——取消收尾由 orchestration 负责。
         _attempt = 0
         while True:
             _attempt += 1
             try:
-                stream = await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
-                return observe_llm_stream(stream, model=str(completion_kwargs.get("model") or ""))
+                if _backend_siwc:
+                    stream = await self._siwc_stream(**completion_kwargs)
+                else:
+                    # 包装在 await 之后：首字节前的上游错误仍由上面那次 await 抛出，
+                    # 落进本循环的退避重试（adapt 是 async generator，调用不触发迭代）。
+                    stream = adapt_litellm_stream(await self._litellm_stream(**completion_kwargs))
+                return observe_llm_stream(stream, model=_model)
             except asyncio.CancelledError:
                 raise
             except Exception as _err:
                 if _is_transient_llm_error(_err) and _attempt < self._MAX_ATTEMPTS:
                     _bo = self._BACKOFFS[min(_attempt - 1, len(self._BACKOFFS) - 1)]
                     logging.getLogger("flops.llm.stream").warning(
-                        "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs type=%s status=%r cause=%r err=%r",
-                        _attempt, self._MAX_ATTEMPTS, _bo, type(_err).__name__,
+                        "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs backend=%s type=%s status=%r cause=%r err=%r",
+                        _attempt, self._MAX_ATTEMPTS, _bo, "siwc" if _backend_siwc else "litellm",
+                        type(_err).__name__,
                         getattr(_err, "status_code", None), _err.__cause__, str(_err)[:200],
                     )
                     await asyncio.sleep(_bo)
@@ -2633,7 +2687,7 @@ class _LiteLLMStreamClient:
 
 
 # LLM 流式补全 seam（chat_v2 每步经它调 LLM；无 redis 依赖，import 期即可实例化）。
-_llm_stream_client: LLMStreamClient = _LiteLLMStreamClient()
+_llm_stream_client: LLMStreamClient = _FlopsLLMStreamClient()
 _set_chat_dispatch_llm(_llm_stream_client)
 
 
@@ -2890,6 +2944,7 @@ from subsystems.user_prefs_system import api as _r_user_prefs
 from agent.conversation_system.data.hybrid_store import _flatten_conv_meta as _flatten_conv_meta_for_api  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 from agent.identity_system import api as _r_agentf
 from agent.llm_system import api as _r_models
+from agent.llm_system import siwc_api as _r_siwc
 from subsystems.auth_system import api as _auth_api
 from agent.usage_system import api as _usage_api
 from agent.tools.flowdoc import api as _r_flowdoc
@@ -2904,6 +2959,7 @@ from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
+app.include_router(_r_siwc.router)  # Sign in with ChatGPT：/api/user/siwc/*（用户自己的 ChatGPT 订阅）
 app.include_router(_auth_api.router)   # transport 公钥
 app.include_router(_usage_api.router)
 app.include_router(_r_flowdoc.router)  # incl. FlowBase proxy: /api/base/* + /api/base/ws/{table_id}

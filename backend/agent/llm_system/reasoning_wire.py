@@ -11,8 +11,11 @@ from typing import Any, Dict, List, Literal, cast
 
 from agent.llm_system.model_identity import market_id_of
 
-# 从消息 dict 中读取时尝试的键顺序（与流式 delta 上常用字段对齐）
-_INBOUND_REASONING_ALIASES = ("reasoning_content", "thinking", "reasoning")
+#: 读取「思考 / 推理」文本时尝试的键顺序 —— 历史消息 dict 与**流式 delta** 共用这一份
+#: （流式侧见 ``agent.llm_system.stream_chunks``）。litellm 对非一线供应商不做归一化：
+#: 供应商发 ``reasoning`` / ``thinking``，``Delta`` 就原样带这个属性、没有
+#: ``reasoning_content``，所以两侧必须认同一组别名。
+INBOUND_REASONING_ALIASES = ("reasoning_content", "thinking", "reasoning")
 ReasoningHistoryPolicy = Literal["required_with_tools", "preserve_with_tools", "omit"]
 
 
@@ -21,7 +24,7 @@ def extract_canonical_reasoning_text(m: Dict[str, Any]) -> str:
     # 类型标注是契约；跨多模块调用（含解密后的历史消息），防调用方传入非 dict
     if not isinstance(m, dict) or m.get("role") != "assistant":  # pyright: ignore[reportUnnecessaryIsInstance]
         return ""
-    for k in _INBOUND_REASONING_ALIASES:
+    for k in INBOUND_REASONING_ALIASES:
         v = m.get(k)
         if isinstance(v, str) and v.strip():
             return v
@@ -118,7 +121,7 @@ def wire_assistant_messages_for_model(
         if m.get("role") != "assistant":
             continue
         text = extract_canonical_reasoning_text(m)
-        for k in _INBOUND_REASONING_ALIASES:
+        for k in INBOUND_REASONING_ALIASES:
             m.pop(k, None)
         if replay_reasoning and text:
             m[wire_key] = text

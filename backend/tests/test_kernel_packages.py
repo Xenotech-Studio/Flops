@@ -13,17 +13,13 @@ from flops_agent import (  # noqa: E402
     Contributor, InMemoryDatabase, Query, Runtime, Session, ToolRegistry, register_package_navigation,
 )
 from flops_agent.entities import events as ev  # noqa: E402
+from conftest import text_chunk, tool_chunk  # noqa: E402
 
 
 def _tool(name):
     return {"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}}
 
 
-def _chunk(content=None, calls=None):
-    d = {"content": content, "reasoning_content": None, "tool_calls": None}
-    if calls:
-        d["tool_calls"] = [SN(index=i, id=f"c{i}", type="function", function=SN(name=n, arguments=json.dumps(a))) for i, (n, a) in enumerate(calls)]
-    return SN(choices=[SN(delta=SN(**d), finish_reason=None, index=0)], usage=None)
 
 
 class ScriptedLLM:
@@ -78,9 +74,9 @@ def test_navigation_tools_run_inside_the_kernel_loop():
     """模型先开包再调包里的工具：两步都走框架默认执行器与注册表，不需要产品代码。"""
     async def go():
         llm = ScriptedLLM(
-            [_chunk(calls=[("open_packages", {"package_paths": ["/tools/weather"]})])],
-            [_chunk(calls=[("get_weather", {"city": "北京"})])],
-            [_chunk(content="北京 26 度。")],
+            [tool_chunk("open_packages", {"package_paths": ["/tools/weather"]}, cid="c0")],
+            [tool_chunk("get_weather", {"city": "北京"}, cid="c0")],
+            [text_chunk("北京 26 度。")],
         )
         rt = Runtime(llm=llm, registry=_registry(), database=InMemoryDatabase())
         s = await rt.load_session("s1", owner_id="u1")
@@ -99,7 +95,7 @@ def test_navigation_tools_run_inside_the_kernel_loop():
 
 def test_tool_in_unopened_package_is_gated():
     async def go():
-        llm = ScriptedLLM([_chunk(calls=[("get_weather", {})])], [_chunk(content="好。")])
+        llm = ScriptedLLM([tool_chunk("get_weather", {}, cid="c0")], [text_chunk("好。")])
         rt = Runtime(llm=llm, registry=_registry(), database=InMemoryDatabase())
         s = await rt.load_session("s1", owner_id="u1")
         run = rt.start(s, Query(content="天气", by=Contributor.USER))
@@ -181,7 +177,7 @@ def test_runner_hooks_drive_visibility_into_the_request():
             async def acompletion(self, **req):
                 seen["tools"] = [t["function"]["name"] for t in req.get("tools") or []]
                 async def gen():
-                    yield _chunk(content="ok")
+                    yield text_chunk("ok")
                 return gen()
         for cls in (Offline, Online):
             rt = Runtime(llm=Capture(), registry=reg, database=InMemoryDatabase(), runner=cls)

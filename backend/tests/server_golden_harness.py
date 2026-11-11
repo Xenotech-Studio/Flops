@@ -40,6 +40,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))          # backend/
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))    # repo root (server.py)
 
+from agent.llm_system.stream_chunks import openai_chunk_to_stream_chunks  # noqa: E402
+
 GOLDEN_DIR = os.path.join(_HERE, "golden", "server")
 TEST_USER = "golden_harness_test"
 DEVICE_ID = "golden-harness-dev"
@@ -48,7 +50,7 @@ DEVICE_ID = "golden-harness-dev"
 # ── 脚本化 LLM ───────────────────────────────────────────────────────────────
 
 def _chunk(**delta):
-    """一个 litellm 流式 chunk 的最小形状（finish_reason/usage 均为 None 兜底）。"""
+    """一个 litellm 鸭子 chunk 的最小形状（finish_reason/usage 均为 None 兜底）。"""
     return SN(choices=[SN(delta=SN(**{
         "content": None, "reasoning_content": None, "tool_calls": None, **delta
     }), finish_reason=None, index=0)], usage=None, model="scripted")
@@ -101,7 +103,10 @@ class _ScriptedLLM:
                         if _run_obj is not None:
                             await _run_obj.stop()
                     continue
-                yield c
+                # 脚本写的是供应商鸭子 chunk；生产 seam（_FlopsLLMStreamClient）在这个
+                # 位置套 adapt_litellm_stream，假 LLM 照做，下游只见四型 StreamChunk。
+                for typed in openai_chunk_to_stream_chunks(c):
+                    yield typed
         return _gen()
 
 

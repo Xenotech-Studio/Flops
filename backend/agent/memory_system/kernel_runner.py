@@ -7,7 +7,7 @@ steward 原有一个手搓的双层循环（阶段 × 轮次、litellm 调用、
 - 阶段推进 = ``plan_step``（进阶段注入 phase user 消息，收阶段补合成 ack）；
 - nudge-一次-后停 = ``should_continue``；
 - 无工具轮不落 assistant（nudge 语义）= ``build_reply`` 返 None；
-- litellm.completion（同步非流式）→ 框架 llm seam：整响应折成单 chunk 流，
+- litellm.completion（同步非流式）→ 框架 llm seam：整响应拆成四型 chunk 流，
   调用经 to_thread 下放（proxy env / dashscope cache / 模型 kwargs 全在
   steward 侧闭包里，本模块零策略）。
 
@@ -18,21 +18,33 @@ from __future__ import annotations
 from typing_extensions import override
 import asyncio
 from dataclasses import dataclass
-from types import SimpleNamespace as SN
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from flops_agent import Run, StepPlan, Runner, Runtime, Session
+from flops_agent.entities.contracts import (
+    FinishStreamChunk,
+    StreamChunk,
+    TextStreamChunk,
+    ToolCallStreamChunk,
+)
 
 
 class CompletionAsKernelLLM:
-    """同步整响应 completion → 框架流式 llm seam 适配。"""
+    """同步整响应 completion → 框架流式 llm seam 适配。
+
+    整响应没有"增量"可言，所以这里把一条 assistant message 摊成框架契约的四型
+    ``StreamChunk``：正文一条 ``TextStreamChunk``、每个工具调用一条带全名全参数的
+    ``ToolCallStreamChunk``、最后一条 ``FinishStreamChunk``。框架累积器照单收下
+    （``ToolCallStarted`` 仍由"name 首次出现"触发，整响应下 name 和 arguments 同帧
+    到达是合法形态）。
+    """
 
     def __init__(self, call_fn: Callable[[List[Dict[str, Any]], Any], Any]):
         self._call_fn = call_fn
         self.last_response: Any = None
         self.no_choices: bool = False
 
-    async def acompletion(self, **request: Any) -> AsyncIterator[Any]:
+    async def acompletion(self, **request: Any) -> AsyncIterator[StreamChunk]:
         messages: List[Dict[str, Any]] = request.get("messages") or []
         tools = request.get("tools")
         resp = await asyncio.to_thread(self._call_fn, messages, tools)
@@ -40,35 +52,24 @@ class CompletionAsKernelLLM:
         choices = getattr(resp, "choices", None)
         self.no_choices = not choices
 
-        async def _gen() -> AsyncIterator[Any]:
+        async def _gen() -> AsyncIterator[StreamChunk]:
             if not choices:
                 return
             m = choices[0].message
-            tcs: List[Any] = getattr(m, "tool_calls", None) or []
-            delta_tcs = [
-                SN(
+            content = getattr(m, "content", None)
+            if isinstance(content, str) and content:
+                yield TextStreamChunk(content)
+            for i, tc in enumerate(getattr(m, "tool_calls", None) or []):
+                fn = getattr(tc, "function", None)
+                name = getattr(fn, "name", None)
+                args = getattr(fn, "arguments", None)
+                yield ToolCallStreamChunk(
                     index=i,
                     id=getattr(tc, "id", None),
-                    type="function",
-                    function=SN(
-                        name=getattr(getattr(tc, "function", None), "name", None),
-                        arguments=getattr(getattr(tc, "function", None), "arguments", None),
-                    ),
+                    name=name if isinstance(name, str) and name else None,
+                    arguments_delta=args if isinstance(args, str) and args else None,
                 )
-                for i, tc in enumerate(tcs)
-            ] or None
-            yield SN(
-                choices=[SN(
-                    delta=SN(
-                        content=getattr(m, "content", None),
-                        reasoning_content=None,
-                        tool_calls=delta_tcs,
-                    ),
-                    finish_reason="stop",
-                    index=0,
-                )],
-                usage=None,
-            )
+            yield FinishStreamChunk(reason="stop")
 
         return _gen()
 

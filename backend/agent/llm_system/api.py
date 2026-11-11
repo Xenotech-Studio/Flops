@@ -26,9 +26,10 @@ from agent.llm_system.auxiliary_model import test_provider_api_key
 
 router = APIRouter()
 
-# 可 BYOK 配置 key 的供应商（排除系统内部的 official / flops / other）
+# 可 BYOK 配置 key 的供应商（排除系统内部的 official / flops / other，以及走 OAuth 而非
+# API key 的 siwc —— 它的连接/断开在 /api/user/siwc/*）
 _BYOK_PROVIDERS = frozenset(
-    k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k not in ("official", "flops", "other")
+    k for k in KNOWN_ALLOWLIST_PROVIDER_KEYS if k not in ("official", "flops", "other", "siwc")
 )
 
 

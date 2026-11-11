@@ -14,11 +14,9 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 
 from flops_agent import Agent, InMemoryDatabase, Query, Runner, Runtime  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
+from conftest import text_chunk  # noqa: E402
 
 
-def _chunk(content=None):
-    return SN(choices=[SN(delta=SN(content=content, reasoning_content=None, tool_calls=None),
-                          finish_reason=None, index=0)], usage=None)
 
 
 class ScriptedLLM:
@@ -37,7 +35,7 @@ class ScriptedLLM:
 
 def test_default_projection_is_identity():
     async def go():
-        llm = ScriptedLLM([_chunk("hi")])
+        llm = ScriptedLLM([text_chunk("hi")])
         rt = Runtime(llm=llm, database=InMemoryDatabase())
         s = await rt.load_session("s1", owner_id="u1")
         run = rt.start(s, Query.text("在吗"))
@@ -68,7 +66,7 @@ def test_projection_is_recomputed_every_request_and_never_touches_history():
             return self.step == 0        # 跑满两步
 
     async def go():
-        llm = ScriptedLLM([_chunk("第一步")], [_chunk("第二步")])
+        llm = ScriptedLLM([text_chunk("第一步")], [text_chunk("第二步")])
         rt = Runtime(llm=llm, database=InMemoryDatabase(), runner=Projecting)
         s = await rt.load_session("s2", owner_id="u1")
         run = rt.start(s, Query.text("开始"))
@@ -99,7 +97,7 @@ def test_identity_and_persona_ride_on_top_of_the_projection():
             return "你是助手"
 
     async def go():
-        llm = ScriptedLLM([_chunk("ok")])
+        llm = ScriptedLLM([text_chunk("ok")])
         rt = Runtime(llm=llm, database=InMemoryDatabase(), runner=Trimming, agent=Persona())
         s = await rt.load_session("s3", owner_id="u1")
         s.append({"role": "user", "content": "第一句"})

@@ -271,6 +271,21 @@
       ]
     },
     {
+      "title": "模型与供应商",
+      "section": "build",
+      "pages": [
+        {
+          "slug": "llm-provider-integration",
+          "section": "build",
+          "title": "LLM 调用链路与供应商接入点",
+          "group": "模型与供应商",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/build/llm-provider-integration"
+        }
+      ]
+    },
+    {
       "title": "产品动态",
       "section": "changelog",
       "pages": [

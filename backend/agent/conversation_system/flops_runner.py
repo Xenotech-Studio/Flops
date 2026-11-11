@@ -40,6 +40,12 @@ from infra import redis_clients
 from flops_agent import Interaction, InteractionRequest, Runner, StepPlan
 from agent.crypto_system import keystash as _keystash
 from flops_agent.entities.query import Contributor, Query
+from flops_agent.entities.contracts import (
+    FinishStreamChunk,
+    ReasoningStreamChunk,
+    StreamChunk,
+    TextStreamChunk,
+)
 from flops_agent.tools.schema import parse_tool_arguments
 from flops_agent.entities import events as _ev
 from flops_agent.seams.database import sync_session as _kernel_sync_session
@@ -86,7 +92,7 @@ from agent.usage_system.metering import (
     ConversationUsageTracker,
     build_llm_call_meta,
     extract_context_cache_stats_from_usage,
-    parse_usage_from_chunk_or_response,
+    parse_usage_mapping,
     reset_conversation_usage_tracker,
     set_conversation_usage_tracker,
     stream_extra_kwargs_for_usage,
@@ -100,7 +106,7 @@ except Exception:
         def __init__(self, _model_id: str) -> None: ...
         def __enter__(self) -> "llm_proxy_env_for_model": return self
         def __exit__(self, *_a: Any) -> None: return None
-from agent.llm_system.auxiliary_model import get_litellm_api_key, get_litellm_model_and_kwargs
+from agent.llm_system.auxiliary_model import get_litellm_api_key, get_litellm_model_and_kwargs, missing_api_key_message
 from agent.llm_system.cocoder_layout import (
     apply_cocoder_layout_after_terminal_close,
     apply_cocoder_layout_after_terminal_open,
@@ -267,12 +273,6 @@ def _format_ask_answers_for_subagent(answers: Any) -> str:
 def _time_offset(start_time: float) -> str:
     """日志前缀用的相对时刻（与 server.get_time_offset 同格式；仅日志，不进帧）。"""
     return f"+{time.time() - start_time:.3f}s"
-
-
-def _as_dict_or_none(x: Any) -> Optional[Dict[str, Any]]:
-    """独立形参上做 isinstance 收窄，避免污染调用方变量自身的类型（Any 变量原地
-    isinstance 收窄会让其类型在该分支后永久带上 dict，级联出一串误报）。"""
-    return cast(Dict[str, Any], x) if isinstance(x, dict) else None
 
 
 def _has_broadcasting_phone(redis_client: Any, user_id: str) -> bool:
@@ -707,6 +707,8 @@ class FlopsRunner(Runner):
         self.timing_kw_built_marked = False
         self._ts_await_marked = False
         self._ts_first_chunk_marked = False
+        self._ts_text_chunk_marked = False
+        self._ts_thinking_chunk_marked = False
         self._ts_first_thinking_ms_marked = False
         self._ts_step_end_marked = False
         self._ts_substantive_marked = False
@@ -1104,6 +1106,8 @@ class FlopsRunner(Runner):
         # 每步计时复位（inline 14244-14252）
         self._ts_await_marked = False
         self._ts_first_chunk_marked = False
+        self._ts_text_chunk_marked = False
+        self._ts_thinking_chunk_marked = False
         self._ts_substantive_marked = False
         self._ts_step_end_marked = False
         for _k in ("first_stream_chunk", "first_thinking_chunk", "first_text_chunk",
@@ -2674,21 +2678,6 @@ class FlopsRunner(Runner):
         except asyncio.CancelledError:
             pass
 
-    @staticmethod
-    def _chunk_has_substantive_model_output(chunk: Any) -> bool:
-        """role-only/usage-only chunk 不算首 token；正文、思考或工具分片一到即结束 prefill。"""
-        choices = getattr(chunk, "choices", None)
-        delta = choices[0].delta if choices else None
-        if delta is None:
-            return False
-        return bool(
-            getattr(delta, "content", None)
-            or getattr(delta, "reasoning_content", None)
-            or getattr(delta, "thinking", None)
-            or getattr(delta, "reasoning", None)
-            or getattr(delta, "tool_calls", None)
-        )
-
     @override
     async def on_stream_end(self) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
@@ -2899,11 +2888,12 @@ class FlopsRunner(Runner):
         if not model_for_user or not str(model_for_user).strip():
             logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
             raise PreflightError("当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。")
-        # 检查当前模型对应供应商的 API Key 是否已设置（BYOK：用户自配；官方套餐：后台订阅 key）
-        _api_key = get_litellm_api_key(model_for_user)
+        # 检查当前模型对应供应商的凭据是否已就绪（BYOK：用户自配 key；官方套餐：后台订阅 key；
+        # SIWC：用户 OAuth 令牌，取用时可能触发同步刷新，故丢线程池别钉死事件循环）
+        _api_key = await asyncio.to_thread(get_litellm_api_key, model_for_user)
         if not _api_key or not str(_api_key).strip():
-            logger.error(f"[{request_id}] {_time_offset(request_start_time)} API Key 未设置（模型: {model_for_user}）")
-            raise PreflightError("当前模型所需 API Key 未配置。若是你自己的供应商，请到「设置 → 模型」填入该供应商的 API Key；若是股东订阅，请联系管理员。")
+            logger.error(f"[{request_id}] {_time_offset(request_start_time)} 凭据未就绪（模型: {model_for_user}）")
+            raise PreflightError(missing_api_key_message(model_for_user))
 
         # ── 入场帧：标题 / 上下文投影 ──
         if self.stream_initial_title is not None:
@@ -3059,104 +3049,121 @@ class FlopsRunner(Runner):
             self.tts_synth = None
 
     @override
-    async def on_chunk(self, chunk: Any) -> None:
-        """原始 chunk：计时打点 / usage 捕获 / TTS 喂流。正文/思考/tool_call 分片的
-        累积交给框架 ``self.stream_acc``（活体 ``StreamAccumulator``），这里不再另起
-        一份——历史上确实起过一份（供打断快照读"目前攒到哪了"），两份各自维护、
-        真出过一次漂移事故；现在打断快照直接读 ``self.stream_acc``。"""
-        if self._chunk_has_substantive_model_output(chunk):
-            # 停在原始 chunk 边界（早于 event accumulator / SSE 下游），保证首个正文、
-            # reasoning 或 tool-call 到达后不会再有迟到的 prefill 脉冲覆盖真实内容。
-            await self._stop_prefill_progress()
+    async def on_chunk(self, chunk: StreamChunk) -> None:
+        """四型 ``StreamChunk``：计时打点 / usage 捕获 / TTS 喂流。正文/思考/tool_call
+        分片的**累积**交给框架 ``self.stream_acc``（活体 ``StreamAccumulator``），这里不再
+        另起一份——历史上确实起过一份（供打断快照读"目前攒到哪了"），两份各自维护、
+        真出过一次漂移事故；现在打断快照直接读 ``self.stream_acc``。
 
+        一帧供应商 chunk 会被 ``agent.llm_system.stream_chunks`` 拆成 0..N 个四型 chunk
+        （同帧带正文 + 并行工具分片 + 终止信息是常态），所以本钩子一帧可能被调多次：
+        这里所有打点都**按通道各自幂等**，不能再靠"一帧调一次"的假设。
+        """
+        await super().on_chunk(chunk)   # 框架侧 usage / finish_reason 落位（它只认 FinishStreamChunk）
+        if isinstance(chunk, FinishStreamChunk):
+            self._absorb_finish_chunk(chunk)
+            return
+
+        # 正文 / 思考 / 工具分片三型都是实质输出：停在 chunk 边界（早于 event
+        # accumulator / SSE 下游），保证首个实质内容到达后不会再有迟到的 prefill 脉冲
+        # 覆盖真实内容。role-only 空开场帧与 usage-only 帧转不出这三型，天然被跳过
+        # （这就是原 ``_chunk_has_substantive_model_output`` 那条判据，四型下成了类型本身）。
+        await self._stop_prefill_progress()
+        if not self._ts_substantive_marked:                    # 真实 TTFT
+            self._ts_substantive_marked = True
+            if self.mark_timing:
+                self.mark_timing("first_substantive_chunk")
+
+        if isinstance(chunk, TextStreamChunk):
+            self._mark_stream_channel(text=True)
+            self._absorb_text_chunk(chunk.text)
+        elif isinstance(chunk, ReasoningStreamChunk):
+            self._mark_stream_channel(text=False)
+            self._absorb_reasoning_chunk(chunk.text)
+        # ToolCallStreamChunk 到这里就结束：装配在框架累积器里，产品层只需上面那两件事
+
+    def _mark_stream_channel(self, *, text: bool) -> None:
+        """首 chunk / 首正文 / 首思考三个打点 + ``timings_stream`` staging。
+
+        四型之前这三个打点共用"本帧是否既有正文又有思考"一个判断；拆四型后一个 chunk
+        只属于一条通道，故每通道各持一个幂等标记。唯一残留差异：同一供应商帧同时带
+        思考与正文时，``timings_stream`` 只带先到那条通道的键（纯诊断字段）。
+        """
         mark = self.mark_timing
-        timings: Dict[str, Any] = self.step_timings or {}
-        timing_on = bool(self.timing_enabled)
-
-        delta = chunk.choices[0].delta if (getattr(chunk, "choices", None)) else None
-        has_think = bool(delta is not None and (
-            getattr(delta, "reasoning_content", None) or getattr(delta, "thinking", None)
-            or getattr(delta, "reasoning", None)))
-        has_text = bool(delta is not None and getattr(delta, "content", None))
-        has_tool = bool(delta is not None and getattr(delta, "tool_calls", None))
-
-        # 首 token 打点 + timings_stream staging
-        if not self._ts_first_chunk_marked and (has_think or has_text):
-            self._ts_first_chunk_marked = True
+        first = not self._ts_first_chunk_marked
+        self._ts_first_chunk_marked = True
+        if first and mark:
+            mark("first_stream_chunk")
+        if text and not self._ts_text_chunk_marked:
+            self._ts_text_chunk_marked = True
             if mark:
-                mark("first_stream_chunk")
-                if has_think:
-                    mark("first_thinking_chunk")
-                if has_text:
-                    mark("first_text_chunk")
-            if timing_on:
-                self.timings_stream = {
+                mark("first_text_chunk")
+        if not text and not self._ts_thinking_chunk_marked:
+            self._ts_thinking_chunk_marked = True
+            if mark:
+                mark("first_thinking_chunk")
+        if first and self.timing_enabled:
+            timings: Dict[str, Any] = self.step_timings or {}
+            self.timings_stream = {
+                k: timings[k]
+                for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
+                          "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
+                if k in timings
+            }
+
+    def _absorb_finish_chunk(self, chunk: FinishStreamChunk) -> None:
+        """终止帧：usage / finish_reason —— 它们进不了事件流，故需本 seam。
+
+        ``usage`` 已由适配层统一成 mapping（三处来源：chunk 顶层、dict 形态 chunk、
+        少数路由挂在 ``choices[0]`` 上的那份），``prompt_tokens_details`` 等缓存统计
+        字段原样保留，故 ``_last_stream_usage_raw`` 的下游口径不变。
+        """
+        if chunk.usage is not None:
+            self._last_stream_usage_raw = chunk.usage
+            parsed_usage = parse_usage_mapping(chunk.usage)
+            if parsed_usage:
+                self._last_step_usage = parsed_usage
+        if chunk.reason:
+            self._stream_finish_reason = chunk.reason
+
+    def _absorb_text_chunk(self, txt: str) -> None:
+        """一段正文增量：流式日志 / 思考收尾时刻 / ``first_text_ms`` staging / TTS 喂流。"""
+        logger.info(
+            f"[{self.request_id}] [TEXT流式] "
+            f"{txt.replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
+        )
+        if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
+            self.reasoning_ended_ts = time.monotonic()
+        if not self._timing_final_staged:
+            self._timing_final_staged = True
+            mark = self.mark_timing
+            if mark:
+                mark("first_text_ms")
+            timings: Dict[str, Any] = self.step_timings or {}
+            if self.timing_enabled and "first_text_ms" in timings:
+                ft: Dict[str, Any] = {
                     k: timings[k]
                     for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
-                              "first_stream_chunk", "first_thinking_chunk", "first_text_chunk")
+                              "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms")
                     if k in timings
                 }
-        # 真实 TTFT：跳过 role-only 空开场帧
-        if delta is not None and not self._ts_substantive_marked and (has_think or has_text or has_tool):
-            self._ts_substantive_marked = True
-            if mark:
-                mark("first_substantive_chunk")
+                ft["first_text_ms"] = timings["first_text_ms"]
+                self.timings_final = ft
+        tts = self.tts_synth
+        if tts is not None:
+            try:
+                tts.feed(txt)
+            except Exception:
+                pass
 
-        # usage / finish_reason —— 只存在于原始 chunk，进不了事件流，故需本 seam
-        raw_usage = getattr(chunk, "usage", None)
-        if raw_usage is None:
-            _chunk_as_dict = _as_dict_or_none(chunk)
-            if _chunk_as_dict is not None:
-                raw_usage = _chunk_as_dict.get("usage")
-        if raw_usage is not None:
-            self._last_stream_usage_raw = raw_usage
-        parsed_usage = parse_usage_from_chunk_or_response(chunk)
-        if parsed_usage:
-            self._last_step_usage = parsed_usage
-        if getattr(chunk, "choices", None):
-            fr = getattr(chunk.choices[0], "finish_reason", None)
-            if fr:
-                self._stream_finish_reason = fr
-
-        if has_text and delta is not None:
-            txt = delta.content
-            logger.info(
-                f"[{self.request_id}] [TEXT流式] "
-                f"{(txt or '').replace(chr(13), chr(92) + 'r').replace(chr(10), chr(92) + 'n')}"
-            )
-            if self.reasoning_started_ts is not None and self.reasoning_ended_ts is None:
-                self.reasoning_ended_ts = time.monotonic()
-            if not self._timing_final_staged:
-                self._timing_final_staged = True
-                if mark:
-                    mark("first_text_ms")
-                if timing_on and "first_text_ms" in timings:
-                    ft: Dict[str, Any] = {
-                        k: timings[k]
-                        for k in ("completion_kw_built", "llm_call_start", "llm_call_await_start",
-                                  "first_stream_chunk", "first_substantive_chunk", "first_thinking_ms")
-                        if k in timings
-                    }
-                    ft["first_text_ms"] = timings["first_text_ms"]
-                    self.timings_final = ft
-            tts = self.tts_synth
-            if tts is not None:
-                try:
-                    tts.feed(txt)
-                except Exception:
-                    pass
-
-        if delta is not None:
-            for attr in ("reasoning_content", "thinking", "reasoning"):
-                rchunk = getattr(delta, attr, None)
-                if isinstance(rchunk, str) and rchunk:
-                    if self.reasoning_started_ts is None:
-                        self.reasoning_started_ts = time.monotonic()
-                    if not self._ts_first_thinking_ms_marked:
-                        self._ts_first_thinking_ms_marked = True
-                        if mark:
-                            mark("first_thinking_ms")
-                    break
+    def _absorb_reasoning_chunk(self, txt: str) -> None:
+        """一段思考增量：思考起始时刻 + ``first_thinking_ms`` 打点。"""
+        if self.reasoning_started_ts is None:
+            self.reasoning_started_ts = time.monotonic()
+        if not self._ts_first_thinking_ms_marked:
+            self._ts_first_thinking_ms_marked = True
+            if self.mark_timing:
+                self.mark_timing("first_thinking_ms")
 
     @override
     async def before_tool(self, call: Any) -> ToolGate:

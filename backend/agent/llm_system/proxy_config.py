@@ -153,6 +153,10 @@ LLM_DIRECT_PREFIXES = (
     "zhipu-coding/",  # 智谱 Coding Plan（open.bigmodel.cn/coding）：同为国内 API，必须直连
     "compshare-coding/",  # 优云智算 Coding Plan（cp.compshare.cn）：国内 API，必须直连
     "compshare/",  # 优云智算 ModelVerse（api.modelverse.cn）：同为国内 API，必须直连
+    "siwc/",  # Sign in with ChatGPT：这条请求不经 litellm（产品层 LLM seam 分流进 siwc_stream，
+    #            进程内转 Responses），出网由 siwc_stream 自己的 httpx 显式带 proxy= 完成且
+    #            trust_env=False。列在此处是为了不往 env 注入 HTTP(S)_PROXY —— 注了也不影响
+    #            siwc 自己，但会污染同一 with 块里的其它调用。
     "flops/",  # Flops 资源节点网关 flops.xenotech.studio（自家域名，经本机 nginx）：直连 200、走 Clash 即 SSL eof，必须直连
 )
 

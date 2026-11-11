@@ -15,15 +15,13 @@ sys.path.insert(0, os.path.join(_HERE, ".."))
 from flops_agent import Query, Runner, Runtime, Session  # noqa: E402
 from flops_agent.engine.execution import RunStatus  # noqa: E402
 from flops_agent.entities import events as ev  # noqa: E402
+from conftest import reasoning_chunk, text_chunk  # noqa: E402
 
 
 def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
-def chunk(**delta):
-    d = {"content": None, "reasoning_content": None, "tool_calls": None, **delta}
-    return SN(choices=[SN(delta=SN(**d), finish_reason=None)], usage=None)
 
 
 class SlowLLM:
@@ -33,7 +31,7 @@ class SlowLLM:
         async def gen():
             for i in range(50):
                 await asyncio.sleep(0.05)
-                yield chunk(content=f"片{i}")
+                yield text_chunk(f"片{i}")
         return gen()
 
 

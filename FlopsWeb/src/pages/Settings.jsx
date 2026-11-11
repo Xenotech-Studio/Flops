@@ -116,6 +116,9 @@ const API_MODELS_ALLOWLIST = '/api/models/allowlist';
 const API_MODELS_PROVIDER_ALLOWLIST = '/api/models/provider_allowlist';
 const API_MODELS_PROVIDER_KEY = '/api/models/provider_key';
 const API_MODELS_PROVIDER_KEY_TEST = '/api/models/provider_key/test';
+const API_SIWC_AUTHORIZE_URL = '/api/user/siwc/authorize-url';
+const API_SIWC_EXCHANGE = '/api/user/siwc/exchange';
+const API_SIWC_DISCONNECT = '/api/user/siwc/disconnect';
 const API_PUSH_PREFS = '/api/push/apns/prefs';
 
 /** 与 backend/common/push_apns.py 的 _PREFS_DEFAULTS 同步；服务端默认全开。 */
@@ -449,6 +452,15 @@ export default function Settings({ onClose }) {
   const [addProviderTesting, setAddProviderTesting] = useState(false);
   const [addProviderTestResult, setAddProviderTestResult] = useState(null); // {ok, message} | null
   const [addProviderSaving, setAddProviderSaving] = useState(false);
+  // ChatGPT 订阅（SIWC）：官方只允许本机回调，Web 版靠用户把地址栏 URL 粘回来换令牌
+  const [siwcCallbackUrl, setSiwcCallbackUrl] = useState('');
+  const [siwcBusy, setSiwcBusy] = useState(''); // '' | 'login' | 'exchange' | 'disconnect'
+  const [siwcError, setSiwcError] = useState('');
+  // 错误出自哪一步：换码失败要额外给一段"重新拿链接"的指引（授权码一次性）
+  const [siwcErrorStep, setSiwcErrorStep] = useState(''); // '' | 'login' | 'exchange' | 'disconnect'
+  const [siwcAuthOpened, setSiwcAuthOpened] = useState(false);
+  // 网页粘贴流程是否展开：未连接时点"仍要在网页上配置"、已连接时点"重新登录"才展开
+  const [siwcWebFlowOpen, setSiwcWebFlowOpen] = useState(false);
 
   const selectedAgentIdRef = useRef(null);
   const profileBaselineRef = useRef({ agentId: null, displayName: '', callName: '' });
@@ -1046,6 +1058,16 @@ export default function Settings({ onClose }) {
     setAddProviderType(pk);
     setAddProviderToken('');
     setAddProviderTestResult(null);
+    // ChatGPT 订阅没有 API key 可填，改走 OAuth 登录弹窗
+    if (pk === 'siwc') {
+      setSiwcCallbackUrl('');
+      setSiwcError('');
+      setSiwcErrorStep('');
+      setSiwcAuthOpened(false);
+      setSiwcWebFlowOpen(false);
+      setAddProviderStep('siwc');
+      return;
+    }
     setAddProviderStep('new');
   }, []);
 
@@ -1097,6 +1119,103 @@ export default function Settings({ onClose }) {
       setAddProviderSaving(false);
     }
   }, [addProviderType, addProviderToken, handleSaveProviderKey]);
+
+  // ── ChatGPT 订阅（Sign in with ChatGPT）────────────────────────────────────
+  // 连接/断开后整张可用模型表都变（siwc/ 模型只对已登录用户可见），统一重拉 /models/config
+  const reloadModelConfig = useCallback(async () => {
+    const r = await fetch(API_MODELS_CONFIG, { headers: getAuthHeaders() });
+    if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+    const res = await r.json();
+    setModelConfigForSettings(res);
+    if (Array.isArray(res?.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+    const prov = providerKeysFromConfigResponse(res);
+    if (prov) setAllowlistProviderKeys(prov);
+    notifyModelsConfigChanged();
+  }, [getAuthHeaders]);
+
+  // 第一步：拿授权 URL 并新窗口打开（回调地址是本机 127.0.0.1:1455，页面打不开是正常的）
+  const handleSiwcLogin = useCallback(async () => {
+    setSiwcBusy('login');
+    setSiwcError('');
+    setSiwcErrorStep('');
+    try {
+      const r = await fetch(API_SIWC_AUTHORIZE_URL, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res?.detail || `HTTP ${r.status}`);
+      if (!res?.url) throw new Error('服务器没有返回授权地址');
+      window.open(res.url, '_blank', 'noopener,noreferrer');
+      setSiwcAuthOpened(true);
+    } catch (e) {
+      setSiwcError(e?.message || String(e));
+      setSiwcErrorStep('login');
+    } finally {
+      setSiwcBusy('');
+    }
+  }, [getAuthHeaders]);
+
+  // 第二步：把用户粘回的回调 URL 交给服务端换令牌
+  const handleSiwcExchange = useCallback(async () => {
+    const callbackUrl = siwcCallbackUrl.trim();
+    if (!callbackUrl) return;
+    setSiwcBusy('exchange');
+    setSiwcError('');
+    setSiwcErrorStep('');
+    try {
+      const r = await fetch(API_SIWC_EXCHANGE, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_url: callbackUrl }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(res?.detail || `HTTP ${r.status}`);
+      setSiwcCallbackUrl('');
+      setSiwcAuthOpened(false);
+      // 换码成功 → 收起引导，弹窗回到"已连接"态（status 由 reloadModelConfig 驱动重渲染）
+      setSiwcWebFlowOpen(false);
+      await reloadModelConfig();
+      if (res?.warning) setSiwcError(`已连接，但模型清单没拉到：${res.warning}`);
+    } catch (e) {
+      // 服务端已把 OpenAI 原始的 error / error_description 带进 detail，原样显示别再加工
+      setSiwcError(e?.message || String(e));
+      setSiwcErrorStep('exchange');
+    } finally {
+      setSiwcBusy('');
+    }
+  }, [siwcCallbackUrl, getAuthHeaders, reloadModelConfig]);
+
+  const handleSiwcDisconnect = useCallback(async () => {
+    setSiwcBusy('disconnect');
+    setSiwcError('');
+    setSiwcErrorStep('');
+    try {
+      const r = await fetch(API_SIWC_DISCONNECT, { method: 'POST', headers: getAuthHeaders() });
+      if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
+      setSiwcCallbackUrl('');
+      setSiwcAuthOpened(false);
+      setSiwcWebFlowOpen(false);
+      await reloadModelConfig();
+      setAddProviderStep('');
+    } catch (e) {
+      setSiwcError(e?.message || String(e));
+      setSiwcErrorStep('disconnect');
+    } finally {
+      setSiwcBusy('');
+    }
+  }, [getAuthHeaders, reloadModelConfig]);
+
+  const openSiwcModal = useCallback(() => {
+    setAddProviderType('siwc');
+    setSiwcCallbackUrl('');
+    setSiwcError('');
+    setSiwcErrorStep('');
+    setSiwcAuthOpened(false);
+    setSiwcWebFlowOpen(false);
+    setAddProviderStep('siwc');
+  }, []);
 
   const loadSoul = useCallback(
     async (agentId) => {
@@ -2159,10 +2278,14 @@ export default function Settings({ onClose }) {
                         catalog.length > 0
                           ? catalog.map((e) => e && e.key).filter(Boolean)
                           : [...new Set(Object.keys(groups))].sort();
-                      // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他）
+                      // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他；
+                      // siwc 走 ChatGPT 登录而非填 key，单独处理）
                       const byokProviderKeys = orderKeys.filter(
-                        (k) => k !== 'official' && k !== 'flops' && k !== 'other',
+                        (k) => k !== 'official' && k !== 'flops' && k !== 'other' && k !== 'siwc',
                       );
+                      // ChatGPT 订阅（SIWC）状态：/models/config 的 siwc 块（无令牌）
+                      const siwcInfo = modelConfigForSettings.siwc || {};
+                      const siwcConnected = !!siwcInfo.connected;
                       const priceRefMap = modelConfigForSettings.model_price_reference || {};
                       const capsMap = modelConfigForSettings.model_capabilities || {};
                       const strengthsMap =
@@ -2214,10 +2337,19 @@ export default function Settings({ onClose }) {
                       const configuredProviders = Object.keys(providerKeyStatus);
                       const shownByok = byokProviderKeys.filter((p) => configuredProviders.includes(p));
                       // 默认只展示订阅 + 在线资源节点 + 用户已添加（已配 key）的 BYOK 供应商
+                      // + 已登录的 ChatGPT 订阅
                       const visibleKeys = orderKeys.filter(
-                        (pk) => pk === 'official' || pk === 'flops' || shownByok.includes(pk),
+                        (pk) =>
+                          pk === 'official' ||
+                          pk === 'flops' ||
+                          shownByok.includes(pk) ||
+                          (pk === 'siwc' && siwcConnected),
                       );
-                      const addableProviders = byokProviderKeys.filter((p) => !shownByok.includes(p));
+                      const addableProviders = [
+                        ...byokProviderKeys.filter((p) => !shownByok.includes(p)),
+                        // 没登录 ChatGPT（或登录了但模型清单空、分组渲染不出来）时，入口放在「添加订阅」里
+                        ...(siwcConnected && (groups.siwc || []).length > 0 ? [] : ['siwc']),
+                      ];
                       const renderProviderSection = (providerKey) => {
                         const entries = groups[providerKey];
                         if (!entries || entries.length === 0) return null;
@@ -2273,6 +2405,15 @@ export default function Settings({ onClose }) {
                                 >
                                   <SlidersHorizontal size={13} /> 配置
                                 </button>
+                              ) : providerKey === 'siwc' ? (
+                                <button
+                                  type="button"
+                                  className="allowlist-provider-config-btn"
+                                  onClick={() => openSiwcModal()}
+                                  title="管理 ChatGPT 账号连接"
+                                >
+                                  <SlidersHorizontal size={13} /> 账号
+                                </button>
                               ) : null}
                             </div>
                             {isExpanded ? (
@@ -2282,6 +2423,13 @@ export default function Settings({ onClose }) {
                                     {officialInfo.subscribed
                                       ? '由平台后台订阅提供，无需自配 Key。'
                                       : '联系管理员开通订阅后即可使用。'}
+                                  </p>
+                                ) : null}
+                                {providerKey === 'siwc' ? (
+                                  <p className="settings-card-desc allowlist-provider-byok-note">
+                                    {siwcInfo.needs_reauth
+                                      ? 'ChatGPT 授权已失效，点右上角"账号"重新登录。'
+                                      : `已连接 ChatGPT 账号 ${siwcInfo.email || ''}，用你自己的订阅额度。`}
                                   </p>
                                 ) : null}
                                 {entries.map(([lbl, mid]) => renderRow(lbl, mid))}
@@ -2313,10 +2461,18 @@ export default function Settings({ onClose }) {
                           const configured = Object.keys(
                             modelConfigForSettings.provider_key_status || {},
                           );
+                          const siwcConnectedInModal = !!(modelConfigForSettings.siwc || {}).connected;
                           const modalByok = (Array.isArray(cat)
                             ? cat.map((e) => e && e.key).filter(Boolean)
                             : []
-                          ).filter((k) => k !== 'official' && k !== 'flops' && k !== 'other');
+                          ).filter(
+                            (k) =>
+                              k !== 'official' &&
+                              k !== 'flops' &&
+                              k !== 'other' &&
+                              // ChatGPT 订阅走登录，已连接就不再出现在"可添加"里
+                              !(k === 'siwc' && siwcConnectedInModal),
+                          );
                           const q = addProviderSearch.trim().toLowerCase();
                           const addable = modalByok.filter(
                             (p) =>
@@ -2483,6 +2639,210 @@ export default function Settings({ onClose }) {
                                   >
                                     {addProviderSaving ? '保存中…' : isManage ? '保存' : '创建'}
                                   </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })()
+                      : null}
+                    {/* ChatGPT 订阅（Sign in with ChatGPT）：登录 / 粘回调 URL / 断开 */}
+                    {addProviderStep === 'siwc'
+                      ? (() => {
+                          const info = modelConfigForSettings.siwc || {};
+                          const connected = !!info.connected;
+                          const models = Array.isArray(info.models) ? info.models : [];
+                          const busy = siwcBusy;
+                          // 粘贴流程只在用户主动展开后出现：
+                          // 未连接 → 点"仍要在网页上配置"；已连接 → 点"重新登录"
+                          const webFlow = siwcWebFlowOpen;
+                          return (
+                            <div className="allowlist-modal-backdrop" onClick={closeAddProviderModal}>
+                              <div className="allowlist-modal" onClick={(e) => e.stopPropagation()}>
+                                <h3 className="allowlist-modal-title">ChatGPT 订阅</h3>
+                                {connected ? (
+                                  <div className="allowlist-modal-status is-ok allowlist-modal-configured">
+                                    <span className="allowlist-modal-status-icon">✓</span>
+                                    <span>
+                                      已连接 <code>{info.email || '(未提供邮箱)'}</code>
+                                      {models.length > 0 ? ` · ${models.length} 个模型可用` : ''}
+                                    </span>
+                                  </div>
+                                ) : null}
+                                {info.needs_reauth ? (
+                                  <div className="allowlist-modal-status is-err">
+                                    <span className="allowlist-modal-status-icon">✗</span>
+                                    <span>{info.message || 'ChatGPT 授权已失效，请重新登录'}</span>
+                                  </div>
+                                ) : null}
+                                <p className="settings-card-desc">
+                                  {connected
+                                    ? '用你自己的 ChatGPT 订阅额度跑 GPT 系列模型；重新登录可换账号。'
+                                    : '登录后可用你自己的 ChatGPT 订阅额度跑 GPT 系列模型，无需 API Key。'}
+                                </p>
+                                {/* 未连接且没展开网页流程：先推桌面端（自动授权），网页配置收在链接后面 */}
+                                {!connected && !webFlow ? (
+                                  <>
+                                    <p className="settings-card-desc">
+                                      推荐在 Flops 桌面端登录 —— 自动完成授权，无需复制粘贴。
+                                    </p>
+                                    <p className="settings-card-desc">
+                                      <button
+                                        type="button"
+                                        className="settings-link-btn"
+                                        onClick={() => setSiwcWebFlowOpen(true)}
+                                      >
+                                        仍要在网页上配置
+                                      </button>
+                                    </p>
+                                  </>
+                                ) : null}
+                                {/* 已连接且没展开：只给"重新登录"次级入口，不展示任何引导/粘贴框 */}
+                                {connected && !webFlow ? (
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    disabled={!!busy}
+                                    onClick={() => {
+                                      setSiwcCallbackUrl('');
+                                      setSiwcError('');
+                                      setSiwcErrorStep('');
+                                      setSiwcAuthOpened(false);
+                                      setSiwcWebFlowOpen(true);
+                                    }}
+                                  >
+                                    重新登录
+                                  </button>
+                                ) : null}
+                                {webFlow ? (
+                                  <>
+                                    <p className="settings-card-desc">
+                                      1. 点下面的按钮打开 ChatGPT 授权页并完成登录授权；
+                                      <br />
+                                      2. 授权后浏览器会跳到一个打不开的本机地址（127.0.0.1:1455），这是正常的；
+                                      <br />
+                                      3. 把那一页浏览器地址栏里的完整 URL 复制粘贴到下面，点"完成连接"。
+                                    </p>
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                      disabled={busy === 'login'}
+                                      onClick={() => void handleSiwcLogin()}
+                                    >
+                                      {busy === 'login'
+                                        ? '正在生成授权链接…'
+                                        : connected
+                                          ? '重新登录 ChatGPT'
+                                          : '登录 ChatGPT'}
+                                    </button>
+                                    {siwcAuthOpened ? (
+                                      <p className="settings-card-desc">
+                                        已在新窗口打开授权页。完成授权后回到这里粘贴地址栏 URL。
+                                      </p>
+                                    ) : null}
+                                    <label className="allowlist-modal-label">
+                                      授权完成后，请把浏览器地址栏的完整 URL 粘贴到这里
+                                    </label>
+                                    <input
+                                      type="text"
+                                      className="allowlist-modal-input"
+                                      placeholder="http://127.0.0.1:1455/auth/callback?code=…&state=…"
+                                      value={siwcCallbackUrl}
+                                      autoComplete="off"
+                                      spellCheck={false}
+                                      name="flops-siwc-callback"
+                                      data-lpignore="true"
+                                      data-1p-ignore=""
+                                      data-form-type="other"
+                                      onChange={(e) => {
+                                        setSiwcCallbackUrl(e.target.value);
+                                        setSiwcError('');
+                                        setSiwcErrorStep('');
+                                      }}
+                                    />
+                                  </>
+                                ) : null}
+                                {siwcError ? (
+                                  <div className="allowlist-modal-status is-err">
+                                    <span className="allowlist-modal-status-icon">✗</span>
+                                    <span>{siwcError}</span>
+                                  </div>
+                                ) : null}
+                                {siwcError && siwcErrorStep === 'exchange' && webFlow ? (
+                                  <p className="settings-card-desc">
+                                    授权码只能用一次、且 10 分钟内有效，同一条回调 URL 不能重复提交。请重新点上面的
+                                    "{connected ? '重新登录 ChatGPT' : '登录 ChatGPT'}"
+                                    拿一条新链接，重新授权后把新的地址栏 URL 粘到这里。
+                                  </p>
+                                ) : null}
+                                <div className="allowlist-modal-actions">
+                                  {connected ? (
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn allowlist-modal-danger"
+                                      disabled={!!busy}
+                                      onClick={() => {
+                                        if (window.confirm('断开 ChatGPT 连接（将不再能用其订阅模型）？')) {
+                                          void handleSiwcDisconnect();
+                                        }
+                                      }}
+                                    >
+                                      {busy === 'disconnect' ? '断开中…' : '断开连接'}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                      onClick={() => {
+                                        // 展开过网页流程 → 先退回推荐页，再退回供应商选择
+                                        if (webFlow) {
+                                          setSiwcWebFlowOpen(false);
+                                          setSiwcCallbackUrl('');
+                                          setSiwcError('');
+                                          setSiwcErrorStep('');
+                                          setSiwcAuthOpened(false);
+                                          return;
+                                        }
+                                        setAddProviderStep('pick');
+                                      }}
+                                    >
+                                      返回
+                                    </button>
+                                  )}
+                                  <span className="allowlist-modal-actions-spacer" />
+                                  {connected && webFlow ? (
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                      disabled={!!busy}
+                                      onClick={() => {
+                                        setSiwcWebFlowOpen(false);
+                                        setSiwcCallbackUrl('');
+                                        setSiwcError('');
+                                        setSiwcErrorStep('');
+                                        setSiwcAuthOpened(false);
+                                      }}
+                                    >
+                                      取消重连
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="settings-agent-editor-btn settings-agent-editor-btn-ghost"
+                                    onClick={closeAddProviderModal}
+                                  >
+                                    {connected ? '关闭' : '取消'}
+                                  </button>
+                                  {/* 完成连接只属于网页粘贴流程，收起时不出现 */}
+                                  {webFlow ? (
+                                    <button
+                                      type="button"
+                                      className="settings-agent-editor-btn settings-agent-editor-btn-primary"
+                                      disabled={!siwcCallbackUrl.trim() || !!busy}
+                                      onClick={() => void handleSiwcExchange()}
+                                    >
+                                      {busy === 'exchange' ? '连接中…' : '完成连接'}
+                                    </button>
+                                  ) : null}
                                 </div>
                               </div>
                             </div>

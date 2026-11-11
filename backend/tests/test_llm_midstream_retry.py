@@ -30,14 +30,11 @@ from flops_agent import (  # noqa: E402
 from flops_agent.engine.runtime import LLMStreamRetryPolicy  # noqa: E402
 from flops_agent.entities import events as ev  # noqa: E402
 
+from conftest import finish_chunk, reasoning_chunk, text_chunk, tool_chunk  # noqa: E402
+
 
 def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
-
-
-def chunk(**delta):
-    d = {"content": None, "reasoning_content": None, "tool_calls": None, **delta}
-    return SN(choices=[SN(delta=SN(**d), finish_reason=None)], usage=None)
 
 
 class _StreamBroken(Exception):
@@ -92,8 +89,8 @@ def _policy(**kw):
 def test_midstream_retry_completes():
     """503 类中途断开 → 整步重发 → DONE；半截内容被丢弃重产，不重复落库。"""
     llm = ScriptedLLM(
-        ([chunk(content="你")], _StreamBroken(503)),
-        ([chunk(content="你好"), chunk(content="世界")], None),
+        ([text_chunk("你")], _StreamBroken(503)),
+        ([text_chunk("你好"), text_chunk("世界")], None),
     )
     runtime = Runtime(llm=llm, llm_stream_retry=_policy(max_attempts=3))
     run, events, session = _drive(runtime)
@@ -117,7 +114,7 @@ def test_midstream_retry_completes():
 
 def test_non_retriable_fails_fast():
     """400 类中途断开 → 不可重试 → 立即 FAILED，LLM 只调一次。"""
-    llm = ScriptedLLM(([chunk(content="x")], _StreamBroken(400)))
+    llm = ScriptedLLM(([text_chunk("x")], _StreamBroken(400)))
     runtime = Runtime(llm=llm, llm_stream_retry=_policy(max_attempts=3))
     run, events, _ = _drive(runtime)
 
@@ -128,7 +125,7 @@ def test_non_retriable_fails_fast():
 
 def test_attempts_exhausted_fails():
     """连续中途断开 → 耗尽 max_attempts → FAILED，恰好调 max_attempts 次。"""
-    broken = ([chunk(content="x")], _StreamBroken(503))
+    broken = ([text_chunk("x")], _StreamBroken(503))
     llm = ScriptedLLM(broken, broken, broken)
     runtime = Runtime(llm=llm, llm_stream_retry=_policy(max_attempts=3))
     run, events, _ = _drive(runtime)
@@ -141,7 +138,7 @@ def test_attempts_exhausted_fails():
 
 def test_no_policy_keeps_old_behavior():
     """未配置策略（默认）→ 维持旧行为：中途失败即终止，不重试。"""
-    llm = ScriptedLLM(([chunk(content="你")], _StreamBroken(503)))
+    llm = ScriptedLLM(([text_chunk("你")], _StreamBroken(503)))
     runtime = Runtime(llm=llm)
     run, events, _ = _drive(runtime)
 
@@ -173,8 +170,6 @@ from flops_agent.engine.runner import Runner  # noqa: E402
 from flops_agent.wire import to_sse  # noqa: E402
 
 
-def tool_chunk(index=0, tid=None, name=None, args=None):
-    return chunk(tool_calls=[SN(index=index, id=tid, function=SN(name=name, arguments=args))])
 
 
 def _mk_flops_runner(llm, policy=None):
@@ -215,8 +210,8 @@ def test_flops_runner_uses_kernel_stream_llm():
 def test_flops_runner_retries_midstream_drop():
     """生产 runner 走框架重试：整步重发 + llm_retrying 帧 + 正文取重发后的完整版。"""
     llm = ScriptedLLM(
-        ([chunk(content="你")], _StreamBroken(503)),
-        ([chunk(content="你好"), chunk(content="世界")], None),
+        ([text_chunk("你")], _StreamBroken(503)),
+        ([text_chunk("你好"), text_chunk("世界")], None),
     )
     r, emitted = _mk_flops_runner(llm, _policy(max_attempts=3))
 
@@ -238,16 +233,16 @@ def test_flops_runner_retry_resets_dirty_state():
     llm = ScriptedLLM(
         (
             [
-                chunk(reasoning_content="先想"),
-                tool_chunk(tid="call_1", name="read_file", args='{"path":"/a'),
+                reasoning_chunk("先想"),
+                tool_chunk("read_file", cid="call_1", args='{"path":"/a'),
             ],
             _StreamBroken(503),
         ),
         (
             [
-                chunk(reasoning_content="先想一下"),
-                tool_chunk(tid="call_1", name="read_file", args='{"path":"/a.txt"}'),
-                chunk(content="好了"),
+                reasoning_chunk("先想一下"),
+                tool_chunk("read_file", cid="call_1", args='{"path":"/a.txt"}'),
+                text_chunk("好了"),
             ],
             None,
         ),
@@ -271,9 +266,9 @@ def test_flops_runner_retry_resets_dirty_state():
 
 
 @pytest.mark.parametrize("chunks", [
-    [],
-    [SN(choices=[], usage=SN(prompt_tokens=321, completion_tokens=0, total_tokens=321))],
-    [SN(choices=[SN(delta=SN(content=None), finish_reason="stop")], usage=None)],
+    [],                                                       # 空流
+    [finish_chunk(usage={"prompt_tokens": 321, "completion_tokens": 0, "total_tokens": 321})],
+    [finish_chunk("stop")],                                   # 只有终止帧、零实质输出
 ])
 def test_flops_runner_empty_response_is_an_error(chunks, caplog):
     from agent.llm_system.stream_diagnostics import EmptyLLMResponseError
@@ -288,6 +283,6 @@ def test_flops_runner_empty_response_is_an_error(chunks, caplog):
 
 
 def test_flops_runner_reasoning_only_still_reaches_rescue():
-    r, _ = _mk_flops_runner(ScriptedLLM(([chunk(reasoning_content="thinking")], None)))
+    r, _ = _mk_flops_runner(ScriptedLLM(([reasoning_chunk("thinking")], None)))
     assert _run(r.stream_llm()) is True
     assert r.reasoning_text == "thinking"

@@ -23,20 +23,15 @@ from flops_agent import (  # noqa: E402
     Session,
 )
 from flops_agent.entities import events as ev  # noqa: E402
+from conftest import text_chunk, tool_chunk  # noqa: E402
 
 
 def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
-def chunk(**delta):
-    d = {"content": None, "reasoning_content": None, "tool_calls": None, **delta}
-    return SN(choices=[SN(delta=SN(**d), finish_reason=None)], usage=None)
 
 
-def tool_chunk(index=0, cid="c1", name=None, args=None):
-    return chunk(tool_calls=[SN(index=index, id=cid, type="function",
-                                function=SN(name=name, arguments=args))])
 
 
 class FakeLLM:
@@ -67,7 +62,7 @@ def get_weather(city):
 
 def test_minimal_path_three_lines():
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="你好"), chunk(content="世界")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk("你好"), text_chunk("世界")]))
         got = [e async for e in runtime.ask("在吗")]
         texts = [e.text for e in got if isinstance(e, ev.TextDelta)]
         assert texts == ["你好", "世界"]
@@ -79,7 +74,7 @@ def test_minimal_path_three_lines():
 def test_ask_yields_events_not_deliveries():
     """一次性问答不涉及重连，游标是多余负担 —— 直接给事件。"""
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="hi")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk("hi")]))
         first = None
         async for e in runtime.ask("x"):
             first = e
@@ -93,7 +88,7 @@ def test_ask_yields_events_not_deliveries():
 
 def test_multi_turn_accumulates_history():
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="A")], [chunk(content="B")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk("A")], [text_chunk("B")]))
         session = Session("s1")
         for text in ("第一问", "第二问"):
             run = runtime.start(session, Query.text(text))
@@ -110,7 +105,7 @@ def test_multi_turn_accumulates_history():
 def test_empty_query_continues_from_state():
     """无 Query = 从现状接着跑。尾条是半截回复 → 就地续写而非新增。"""
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content=" 后半截")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk(" 后半截")]))
         session = Session("s1", messages=[
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": "前半截"},
@@ -126,7 +121,7 @@ def test_empty_query_continues_from_state():
 def test_regenerate_is_truncate_plus_run():
     """重新生成不是一种 Query —— 是「截断历史」+「无输入地跑」两步。"""
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="新答案")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk("新答案")]))
         session = Session("s1", messages=[
             {"external_id": "u1", "role": "user", "content": "q"},
             {"external_id": "a1", "role": "assistant", "content": "旧答案"},
@@ -146,7 +141,7 @@ def test_tool_call_round_trip():
         runtime = Runtime(
             llm=FakeLLM(
                 [tool_chunk(name="get_weather", args='{"city": "Paris"}')],
-                [chunk(content="巴黎 21 度")],
+                [text_chunk("巴黎 21 度")],
             ),
             tools=[get_weather],
         )
@@ -163,7 +158,7 @@ def test_tool_call_round_trip():
 
 def test_tool_schema_derived_from_callable():
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="ok")]), tools=[get_weather])
+        runtime = Runtime(llm=FakeLLM([text_chunk("ok")]), tools=[get_weather])
         run = runtime.start(Session("s1"), Query.text("x"))
         await run.wait()
         schemas = runtime.llm.last_request["tools"]
@@ -184,7 +179,7 @@ def test_subclass_overrides_a_step():
             return request
 
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="ok")]), runner=MyRunner)
+        runtime = Runtime(llm=FakeLLM([text_chunk("ok")]), runner=MyRunner)
         run = runtime.start(Session("s1"), Query.text("hi"))
         await run.wait()
         assert runtime.llm.last_request["messages"][0]["role"] == "system"
@@ -209,7 +204,7 @@ def test_subclass_state_lives_on_self():
 
     async def go():
         runtime = Runtime(
-            llm=FakeLLM([chunk(content="a"), chunk(content="b"), chunk(content="c")]),
+            llm=FakeLLM([text_chunk("a"), text_chunk("b"), text_chunk("c")]),
             runner=CountingRunner,
         )
         run = runtime.start(Session("s1"), Query.text("x"))
@@ -227,7 +222,7 @@ def test_before_tool_can_deny():
     async def go():
         runtime = Runtime(
             llm=FakeLLM([tool_chunk(name="get_weather", args='{"city":"X"}')],
-                        [chunk(content="好的")]),
+                        [text_chunk("好的")]),
             tools=[get_weather], runner=GatedRunner,
         )
         run = runtime.start(Session("s1"), Query.text("q"))
@@ -256,7 +251,7 @@ class BlockingLLM:
         async def gen():
             self.entered.set()
             await self.gate.wait()          # 真的挂在这
-            yield chunk(content="late")
+            yield text_chunk("late")
         return gen()
 
 
@@ -284,7 +279,7 @@ def test_stop_unknown_session_returns_false():
 def test_second_client_reconnects_by_cursor():
     """跑完之后另一个客户端仍能补历史 —— 执行与订阅分离的实证。"""
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="a"), chunk(content="b")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk("a"), text_chunk("b")]))
         run = runtime.start(Session("s1"), Query.text("q"))
         first = [d async for d in run]                  # 第一个客户端全收
         assert len(first) >= 2
@@ -296,7 +291,7 @@ def test_second_client_reconnects_by_cursor():
 
 def test_run_leaves_pool_when_finished():
     async def go():
-        runtime = Runtime(llm=FakeLLM([chunk(content="x")]))
+        runtime = Runtime(llm=FakeLLM([text_chunk("x")]))
         run = runtime.start(Session("s1"), Query.text("q"))
         await run.wait()
         await asyncio.sleep(0)
@@ -326,7 +321,7 @@ def test_tool_exception_becomes_error_result():
 
     async def go():
         runtime = Runtime(
-            llm=FakeLLM([tool_chunk(name="boom", args="{}")], [chunk(content="收到")]),
+            llm=FakeLLM([tool_chunk(name="boom", args="{}")], [text_chunk("收到")]),
             tools=[boom],
         )
         run = runtime.start(Session("s1"), Query.text("q"))
