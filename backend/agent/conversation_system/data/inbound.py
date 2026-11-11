@@ -1,9 +1,17 @@
-"""Durable user-input inbox and scheduling outbox; SQLite is authoritative.
+"""Durable user-input inbox; SQLite is authoritative.
 
-A lease is a recoverable claim, never a deletion. Delivery callbacks execute on
-this transaction's connection and must not commit or write Redis. Notification
-and cache refresh happen only after commit. Keys/plaintext are never retained
-for encrypted conversations.
+One job only: an input the client sent is never lost before it reaches history.
+``accept`` commits before the client gets a receipt; ``deliver`` moves it into
+history in the same transaction that marks it delivered. Nothing is reserved or
+leased: a conversation has at most one active run, which is the only consumer,
+and ``deliver`` re-checks the state inside its transaction. Once delivered, the
+input is history; answering it (including after a hot-reload resume) belongs to
+the run, not to this inbox.
+
+Delivery callbacks execute on this transaction's connection and must not commit
+or write Redis. Keys/plaintext are never retained for encrypted conversations.
+Columns ``version/lease_owner/lease_until`` and the ``conversation_delivery_lease``
+table belong to the retired lease protocol and are no longer read or written.
 """
 from __future__ import annotations
 
@@ -115,100 +123,77 @@ def get(user_id: str, conversation_id: str, client_msg_id: str) -> dict[str, Any
 def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
     init_schema()
     rows = get_conn().execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?
-        AND state IN ('pending','waiting_key','processing','delivered') ORDER BY ordinal""",(user_id,conversation_id)).fetchall()
+        AND state IN ('pending','waiting_key') ORDER BY ordinal""",(user_id,conversation_id)).fetchall()
     return [{**json.loads(r['payload']), **receipt(r), 'id':r['client_msg_id']} for r in rows]
 
 
 def ready_conversations() -> list[tuple[str,str]]:
-    recover_expired()
-    return [(r[0],r[1]) for r in get_conn().execute("""SELECT DISTINCT user_id,conversation_id FROM conversation_inbound
-        WHERE state IN ('pending','waiting_key','processing','delivered')""")]
+    """Conversations with input that can be delivered now (waiting_key needs a client wakeup)."""
+    init_schema()
+    return [(r[0],r[1]) for r in get_conn().execute("""SELECT DISTINCT user_id,conversation_id
+        FROM conversation_inbound WHERE state='pending'""")]
 
 
-def claim(user_id: str, conversation_id: str, *, owner: str | None = None,
-          seconds: float = 120, now: float | None = None,
-          client_msg_id: str | None = None,
-          exclude: tuple[str, ...] = ()) -> dict[str, Any] | None:
-    at = time.time() if now is None else now
-    token = owner or uuid.uuid4().hex
+def next_input(user_id: str, conversation_id: str, *, client_msg_id: str | None = None,
+               exclude: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """Oldest undelivered input (or the named one). Reading it reserves nothing:
+    the conversation's single active run is the only consumer, and :func:`deliver`
+    re-checks the state inside its transaction."""
+    init_schema()
+    row = get_conn().execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?
+        AND state IN ('pending','waiting_key') AND (? IS NULL OR client_msg_id=?)
+        AND client_msg_id NOT IN (SELECT value FROM json_each(?)) ORDER BY ordinal LIMIT 1""",
+        (user_id,conversation_id,client_msg_id,client_msg_id,json.dumps(exclude))).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), 'payload': json.loads(row['payload'])}
+
+
+def deliver(item: dict[str, Any], append: Callable[[sqlite3.Connection,str],None], *,
+            run_id: str | None = None) -> str | None:
+    """Append to history and mark delivered in ONE transaction.
+
+    Returns the history message id, or None when the input was already delivered
+    or cancelled by someone else (nothing is appended). Callback failure rolls
+    back both. After this commit the input is part of history; answering it is
+    the run's job (and hot-reload resume's), not the inbox's.
+    """
     with write() as conn:
-        lock = conn.execute('SELECT * FROM conversation_delivery_lease WHERE user_id=? AND conversation_id=?',
-                            (user_id,conversation_id)).fetchone()
-        reuse = lock is not None and lock['lease_until'] > at and lock['owner'] == token
-        if lock is not None and lock['lease_until'] > at and not reuse:
+        row=conn.execute('SELECT state FROM conversation_inbound WHERE ordinal=?',(item['ordinal'],)).fetchone()
+        if row is None or row['state'] not in ('pending','waiting_key'):
             return None
-        row = conn.execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?
-            AND state IN ('pending','waiting_key','processing','delivered') AND (? IS NULL OR client_msg_id=?)
-            AND client_msg_id NOT IN (SELECT value FROM json_each(?)) ORDER BY ordinal LIMIT 1""",
-            (user_id,conversation_id,client_msg_id,client_msg_id,json.dumps(exclude))).fetchone()
-        if row is None:
-            return None
-        version = int(lock['version']) if reuse and lock is not None else (int(lock['version']) if lock is not None else 0) + 1
-        conn.execute('''INSERT INTO conversation_delivery_lease VALUES (?,?,?,?,?)
-            ON CONFLICT(user_id,conversation_id) DO UPDATE SET owner=excluded.owner,
-            version=excluded.version,lease_until=excluded.lease_until''',
-            (user_id,conversation_id,token,version,at+seconds))
-        conn.execute('''UPDATE conversation_inbound SET lease_owner=?,version=?,lease_until=?,
-            state=CASE WHEN delivered_at IS NULL THEN 'processing' ELSE 'delivered' END
-            WHERE ordinal=?''',(token,version,at+seconds,row['ordinal']))
-        return {**dict(row), 'lease_owner':token,'version':version,'lease_until':at+seconds,
-                'payload':json.loads(row['payload'])}
-
-
-def assert_claim(conn: sqlite3.Connection, item: dict[str, Any], *, now: float | None = None) -> None:
-    at = time.time() if now is None else now
-    row = conn.execute('''SELECT 1 FROM conversation_delivery_lease WHERE user_id=? AND conversation_id=?
-        AND owner=? AND version=? AND lease_until>?''',
-        (item['user_id'],item['conversation_id'],item['lease_owner'],item['version'],at)).fetchone()
-    valid = conn.execute("""SELECT 1 FROM conversation_inbound WHERE ordinal=? AND lease_owner=? AND version=?
-        AND state IN ('processing','delivered')""",(item['ordinal'],item['lease_owner'],item['version'])).fetchone()
-    if row is None or valid is None:
-        raise Conflict('delivery lease expired or superseded')
-
-
-def renew(item: dict[str, Any], *, seconds: float = 120) -> None:
-    with write() as conn:
-        assert_claim(conn,item)
-        until=time.time()+seconds
-        conn.execute('UPDATE conversation_delivery_lease SET lease_until=? WHERE user_id=? AND conversation_id=?',
-                     (until,item['user_id'],item['conversation_id']))
-        conn.execute('UPDATE conversation_inbound SET lease_until=? WHERE user_id=? AND conversation_id=? AND lease_owner=? AND version=?',
-                     (until,item['user_id'],item['conversation_id'],item['lease_owner'],item['version']))
-
-
-def deliver(item: dict[str, Any], append: Callable[[sqlite3.Connection,str],None]) -> str:
-    """Append messages and mark delivery in ONE transaction; callback failure rolls back both."""
-    with write() as conn:
-        assert_claim(conn,item)
-        row=conn.execute('SELECT message_id FROM conversation_inbound WHERE ordinal=?',(item['ordinal'],)).fetchone()
-        if row['message_id']:
-            return str(row['message_id'])
         mid='in_'+uuid.uuid5(uuid.NAMESPACE_URL, item['user_id']+'\0'+item['conversation_id']+'\0'+item['client_msg_id']).hex
         append(conn,mid)
-        conn.execute("UPDATE conversation_inbound SET state='delivered',message_id=?,delivered_at=? WHERE ordinal=?",
-                     (mid,time.time(),item['ordinal']))
+        conn.execute("""UPDATE conversation_inbound SET state='delivered',message_id=?,delivered_at=?,
+            run_id=?,error=NULL WHERE ordinal=?""",(mid,time.time(),run_id,item['ordinal']))
         return mid
 
 
-def bind_run(item: dict[str, Any], run_id: str) -> None:
+def mark_waiting_key(item: dict[str, Any], error: str) -> None:
+    """The run's key cannot read this input; keep it (ciphertext intact) for a keyed wakeup."""
     with write() as conn:
-        assert_claim(conn,item)
-        conn.execute('UPDATE conversation_inbound SET run_id=? WHERE ordinal=?',(run_id,item['ordinal']))
+        conn.execute("""UPDATE conversation_inbound SET state='waiting_key',error=?
+            WHERE ordinal=? AND state IN ('pending','waiting_key')""",(error,item['ordinal']))
 
 
-def release(item: dict[str, Any], *, state: str = 'pending', error: str | None = None) -> None:
-    if state not in ('pending','waiting_key','completed','failed'):
-        raise ValueError('invalid release state')
+def waiting_for_key(user_id: str, conversation_id: str, reason: str) -> None:
     with write() as conn:
-        assert_claim(conn,item)
-        conn.execute('''UPDATE conversation_inbound SET state=CASE
-            WHEN delivered_at IS NOT NULL AND ? IN ('pending','waiting_key') THEN 'delivered' ELSE ? END,
-            lease_until=NULL,lease_owner=NULL,error=?,completed_at=? WHERE ordinal=?''',
-            (state,state,error,time.time() if state in ('completed','failed') else None,item['ordinal']))
-        # Preserve monotonic fencing version even after release.
-        conn.execute('''UPDATE conversation_delivery_lease SET lease_until=0 WHERE user_id=? AND conversation_id=?
-            AND NOT EXISTS (SELECT 1 FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND lease_owner=? AND version=? AND state IN ('processing','delivered'))''',
-                     (item['user_id'],item['conversation_id'],item['user_id'],item['conversation_id'],item['lease_owner'],item['version']))
+        conn.execute("UPDATE conversation_inbound SET state='waiting_key',error=? WHERE user_id=? AND conversation_id=? AND state IN ('pending','waiting_key')",
+                     (reason,user_id,conversation_id))
+
+
+def normalize_legacy_states() -> int:
+    """One-time upgrade from the lease protocol (idempotent; run at startup).
+
+    ``processing`` never reached history -> back to ``pending``. ``delivered`` is
+    already in history and final. Lease columns/table are left unused (additive
+    schema, rollback-safe)."""
+    with write() as conn:
+        result = conn.execute("""UPDATE conversation_inbound SET state='pending',lease_owner=NULL,
+            lease_until=NULL,version=0 WHERE state='processing' AND delivered_at IS NULL""")
+        conn.execute("""UPDATE conversation_inbound SET lease_owner=NULL,lease_until=NULL
+            WHERE lease_owner IS NOT NULL""")
+        return result.rowcount
 
 
 def cancel(user_id: str, conversation_id: str, client_msg_id: str) -> bool:
@@ -238,51 +223,3 @@ def injections(user_id: str, conversation_id: str) -> list[str]:
             if r.get('arrival') == 'injection' and r['state'] in ('pending','waiting_key')]
 
 
-def ready_to_claim(user_id: str, conversation_id: str) -> bool:
-    init_schema()
-    lock = get_conn().execute('SELECT lease_until FROM conversation_delivery_lease WHERE user_id=? AND conversation_id=?',
-                              (user_id,conversation_id)).fetchone()
-    return lock is None or lock['lease_until'] <= time.time()
-
-
-def waiting_for_key(user_id: str, conversation_id: str, reason: str) -> None:
-    with write() as conn:
-        conn.execute("UPDATE conversation_inbound SET state='waiting_key',error=? WHERE user_id=? AND conversation_id=? AND state IN ('pending','waiting_key')",
-                     (reason,user_id,conversation_id))
-
-
-def inputs_for_run(user_id: str, conversation_id: str, run_id: str) -> list[str]:
-    init_schema()
-    return [str(row[0]) for row in get_conn().execute("SELECT client_msg_id FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND run_id=? AND state IN ('pending','waiting_key','processing','delivered') ORDER BY ordinal",
-                                                    (user_id,conversation_id,run_id))]
-
-
-def recover_expired(*, now: float | None = None, user_id: str | None = None,
-                    conversation_id: str | None = None) -> int:
-    """Return abandoned claims to durable scheduling, preserving payload and delivery.
-
-    The same write lock fences the old owner before releasing its rows. A live
-    conversation lease is never disturbed, even if an individual row is old.
-    Optional scope supports a reviewed incident recovery without replaying input.
-    """
-    at = time.time() if now is None else now
-    with write() as conn:
-        rows = conn.execute("""SELECT DISTINCT i.user_id,i.conversation_id FROM conversation_inbound i
-            LEFT JOIN conversation_delivery_lease l
-              ON l.user_id=i.user_id AND l.conversation_id=i.conversation_id
-            WHERE i.state IN ('processing','delivered') AND i.lease_owner IS NOT NULL
-              AND (l.lease_until IS NULL OR l.lease_until<=?)
-              AND (i.lease_until IS NULL OR i.lease_until<=?)
-              AND (? IS NULL OR i.user_id=?) AND (? IS NULL OR i.conversation_id=?)""",
-            (at,at,user_id,user_id,conversation_id,conversation_id)).fetchall()
-        recovered = 0
-        for row in rows:
-            conn.execute("""UPDATE conversation_delivery_lease SET version=version+1,lease_until=0
-                WHERE user_id=? AND conversation_id=?""", tuple(row))
-            result = conn.execute("""UPDATE conversation_inbound
-                SET state=CASE WHEN delivered_at IS NULL THEN 'pending' ELSE 'delivered' END,
-                    lease_owner=NULL,lease_until=NULL,error='delivery lease expired; awaiting retry'
-                WHERE user_id=? AND conversation_id=? AND state IN ('processing','delivered')
-                  AND lease_owner IS NOT NULL""", tuple(row))
-            recovered += result.rowcount
-        return recovered

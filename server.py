@@ -5289,6 +5289,10 @@ async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnu
             meta.conversation_id, owner_id=meta.user_id, run_id=meta.run_id
         )
     await asyncio.to_thread(_durable_input.import_legacy_queues, redis_client_user)
+    # 退役租约协议的存量：卡在 processing（从未进历史）的退回 pending；已投递的本就在历史里，保持终态。
+    _n_norm = await asyncio.to_thread(_inbound.normalize_legacy_states)
+    if _n_norm:
+        logger.info("durable input: %d 条 processing 存量退回 pending", _n_norm)
     await runtime.recover(_chatv2_self_call_resume, on_gave_up=_on_gave_up)
     async def recover_pending_inputs() -> None:
         while True:
@@ -15665,8 +15669,6 @@ async def _spawn_send_queue_drain_run_unlocked(
     try:
         if send_queue_count(user_id, conversation_id) <= 0:
             _bg_trigger_log.info("SKIP(待发队列空) conv=%s", conversation_id)
-            return
-        if not _inbound.ready_to_claim(user_id, conversation_id):
             return
         if runtime.active_run(conversation_id, owner_id=user_id) is not None:
             _bg_trigger_log.info("SKIP(active run, 交给收束点消费) conv=%s", conversation_id)

@@ -296,8 +296,8 @@ def test_real_chat_and_edit_persist_grants_before_history_and_strip_wire(env, se
         assert hybrid_store.get_conv_messages(env.current) == []
         grant_meta = grants.authoritative_meta(env.r,env.uid,env.current)
         assert grants.grant_key(grant_meta,CURRENT_KEY,env.target) == TARGET_KEY
-        claim = inbound.claim(env.uid,env.current)
-        landed = durable_input.deliver(claim,session=session,key=CURRENT_KEY,redis=env.r)
+        item = inbound.next_input(env.uid,env.current)
+        landed = durable_input.deliver(item,session=session,key=CURRENT_KEY,redis=env.r)
         assert landed[0]["metadata"]["flops_refs"][0]["title"] == "加密对话"
         assert "target_k_conv_wire" not in json.dumps(inbound.pending(env.uid,env.current))
         return

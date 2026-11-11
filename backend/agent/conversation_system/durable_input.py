@@ -1,6 +1,5 @@
-"""Product input delivery. No destructive receive; SQLite owns receipts and leases."""
+"""Product input delivery: SQLite receipt on accept, one-transaction move into history on deliver."""
 from __future__ import annotations
-import asyncio
 import base64
 import hashlib
 import hmac
@@ -26,15 +25,14 @@ def receive(uid: str, cid: str, mid: str, message: dict[str,Any], key: bytes | N
     return inbound.accept(uid,cid,mid,stored,fingerprint(identity,key),encrypted=key is not None)
 
 
-def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any) -> list[dict[str,Any]]:
-    """Atomic SQLite append+receipt, followed by disposable cache repair before execution."""
+def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
+            run_id: str | None = None) -> list[dict[str,Any]]:
+    """Atomic SQLite append+receipt, followed by disposable cache repair before execution.
+
+    Returns the appended messages; ``[]`` means nothing was appended (the input now
+    waits for a key, or another path already delivered/cancelled it)."""
     if item['encrypted'] and key is None:
-        inbound.release(item,state='waiting_key',error='waiting for conversation key')
-        return []
-    if item.get('message_id'):
-        # Crash after delivery: repair disposable indexes before the legacy writer
-        # continues; never infer a new append position from a stale Redis list.
-        repair_input_cache(item, redis)
+        inbound.mark_waiting_key(item,'waiting for conversation key')
         return []
     if item['encrypted']:
         assert key is not None
@@ -42,12 +40,12 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any)
         try:
             json.loads(aes_gcm_decrypt(base64.b64decode(item['payload']['content_ciphertext']),key))
         except Exception:
-            inbound.release(item,state='waiting_key',error='conversation key could not decrypt input')
+            inbound.mark_waiting_key(item,'conversation key could not decrypt input')
             return []
     raw=decrypt_message_for_use(item['payload'],key) if key else dict(item['payload'])
     if raw.get('content') is None:
         # Fail closed: decrypt_message_for_use may preserve unreadable ciphertext.
-        inbound.release(item,state='waiting_key',error='conversation key could not decrypt input')
+        inbound.mark_waiting_key(item,'conversation key could not decrypt input')
         return []
     raw['metadata']={**raw.get('metadata',{}),'client_msg_id':item['client_msg_id']}
     raw['arrival']=item['payload'].get('arrival','trigger')
@@ -100,7 +98,8 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any)
                      (json.dumps(meta,ensure_ascii=False),item['conversation_id']))
         conn.execute('UPDATE conversations SET message_count=?,updated_at=? WHERE id=? AND user_id=?',
                      (len(history)+len(messages),time.time(),item['conversation_id'],item['user_id']))
-    inbound.deliver(item,append)
+    if inbound.deliver(item,append,run_id=run_id) is None:
+        return []
     session.meta.update(meta_patch)
     repair_input_cache(item, redis)
     return messages
@@ -130,19 +129,6 @@ def repair_input_cache(item: dict[str, Any], redis: Any) -> None:
         pipe.zadd('conv_msgs:'+item['conversation_id'],{r['msg_id']:r['msg_index'] for r in rows})
     pipe.set(root,json.dumps(meta,ensure_ascii=False))
     pipe.execute()
-
-
-async def heartbeat(item: dict[str,Any], consumer: asyncio.Task[Any] | None = None) -> None:
-    while True:
-        await asyncio.sleep(20)
-        try:
-            await asyncio.to_thread(inbound.renew,item)
-        except Exception:
-            # Stop this worker when ownership is lost. Transactional delivery still
-            # checks the fence independently; a stalled heartbeat cannot grant authority.
-            if consumer is not None:
-                consumer.cancel()
-            raise
 
 
 def import_legacy_queues(redis: Any) -> int:

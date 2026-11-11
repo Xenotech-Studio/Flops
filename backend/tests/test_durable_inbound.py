@@ -1,7 +1,6 @@
 """Durable input invariants against isolated SQLite, including real transaction crashes."""
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
-import time
 import uuid
 import pytest
 
@@ -49,57 +48,61 @@ def test_same_id_different_payload_conflicts(env):
         inbound.accept(*env,'client-one',{'content':'other'},'different',encrypted=False)
 
 
-def test_claim_does_not_remove_only_copy_and_expiry_reclaims(env):
+def test_reading_next_input_reserves_nothing_and_never_removes_it(env):
     accept(env)
-    first=inbound.claim(*env,now=100,seconds=10)
+    first=inbound.next_input(*env)
+    again=inbound.next_input(*env)
+    assert first['client_msg_id']==again['client_msg_id']=='client-one'
     assert len(inbound.pending(*env))==1
-    assert inbound.claim(*env,now=109) is None
-    second=inbound.claim(*env,now=111)
-    assert second['version']>first['version']
-    with pytest.raises(inbound.Conflict):
-        with inbound.write() as conn:inbound.assert_claim(conn,first,now=112)
-    with inbound.write() as conn:inbound.assert_claim(conn,second,now=112)
-
 
 def test_crash_between_append_and_receipt_rolls_back_both(env):
-    accept(env);item=inbound.claim(*env)
+    accept(env);item=inbound.next_input(*env)
     def crash(conn,mid):
         append_for(item)(conn,mid)
         raise RuntimeError('process interrupted before receipt commit')
     with pytest.raises(RuntimeError):inbound.deliver(item,crash)
     assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==0
-    assert inbound.get(*env,'client-one')['message_id'] is None
-    mid=inbound.deliver(item,append_for(item))
-    assert inbound.get(*env,'client-one')['message_id']==mid
+    assert inbound.get(*env,'client-one')['state']=='pending'
+    mid=inbound.deliver(item,append_for(item),run_id='run-a')
+    receipt=inbound.get(*env,'client-one')
+    assert (receipt['message_id'],receipt['state'],receipt['run_id'])==(mid,'delivered','run-a')
+    assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==1
+
+def test_delivered_input_is_final_and_never_appended_or_replayed_again(env):
+    accept(env);item=inbound.next_input(*env)
+    assert inbound.deliver(item,append_for(item))
+    # A stale copy of the same item (e.g. two concurrent attempts) appends nothing.
+    assert inbound.deliver(item,lambda *_:pytest.fail('duplicate append')) is None
+    # Delivered input is history: no longer listed, scheduled or offered to a run.
+    assert inbound.next_input(*env) is None
+    assert inbound.pending(*env)==[]
+    assert env not in inbound.ready_conversations()
+
+def test_concurrent_deliveries_of_one_input_append_exactly_once(env):
+    accept(env)
+    item=inbound.next_input(*env)
+    with ThreadPoolExecutor(4) as pool:
+        mids=list(pool.map(lambda _:inbound.deliver(dict(item),append_for(item)),range(4)))
+    assert len([m for m in mids if m])==1
     assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==1
 
 
-def test_delivered_retry_never_appends_twice(env):
-    accept(env);item=inbound.claim(*env)
-    first=inbound.deliver(item,append_for(item))
-    assert inbound.deliver(item,lambda *_:pytest.fail('duplicate append'))==first
-    inbound.release(item,state='pending')
-    recovered=inbound.claim(*env)
-    assert inbound.deliver(recovered,lambda *_:pytest.fail('duplicate after recovery'))==first
-
-
-def test_stale_consumer_cannot_deliver_or_complete(env):
-    accept(env);first=inbound.claim(*env,now=time.time()-20,seconds=1)
-    second=inbound.claim(*env)
-    with pytest.raises(inbound.Conflict):inbound.deliver(first,append_for(first))
-    with pytest.raises(inbound.Conflict):inbound.release(first,state='completed')
-    inbound.deliver(second,append_for(second))
-
+def test_cancelled_input_is_never_delivered(env):
+    accept(env)
+    item=inbound.next_input(*env)
+    assert inbound.cancel(*env,'client-one')
+    assert inbound.deliver(item,lambda *_:pytest.fail('cancelled input appended')) is None
 
 def test_ciphertext_survives_without_keys(env):
-    receipt=inbound.accept(*env,'encrypted',{'content_ciphertext':'opaque','role':'user'},'hash',encrypted=True)
-    item=inbound.claim(*env)
-    inbound.release(item,state='waiting_key')
+    inbound.accept(*env,'encrypted',{'content_ciphertext':'opaque','role':'user'},'hash',encrypted=True)
+    inbound.mark_waiting_key(inbound.next_input(*env),'no key')
     assert inbound.pending(*env)[0]['content_ciphertext']=='opaque'
     assert inbound.get(*env,'encrypted')['state']=='waiting_key'
+    # Waiting inputs stay deliverable for a keyed run but are not auto-scheduled.
+    assert inbound.next_input(*env)['client_msg_id']=='encrypted'
+    assert env not in inbound.ready_conversations()
     with pytest.raises(ValueError):
         inbound.accept(*env,'unsafe',{'content':'plaintext'},'hash',encrypted=True)
-
 
 def test_cancel_is_explicit_and_never_removes_receipt(env):
     accept(env)
@@ -127,7 +130,7 @@ def test_process_death_before_delivery_commit_is_recoverable(env):
     accept(env)
     def child():
         db._local = threading.local()
-        item = inbound.claim(*env, seconds=0.05)
+        item = inbound.next_input(*env)
         def crash(conn, mid):
             append_for(item)(conn, mid)
             os._exit(27)
@@ -136,65 +139,69 @@ def test_process_death_before_delivery_commit_is_recoverable(env):
     process.start()
     process.join(timeout=5)
     assert process.exitcode == 27
-    time.sleep(0.06)
     assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0] == 0
-    recovered = inbound.claim(*env)
+    # No lease to expire: the input is immediately deliverable again.
+    recovered = inbound.next_input(*env)
     assert recovered is not None
     inbound.deliver(recovered, append_for(recovered))
     assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0] == 1
-
 
 def test_injection_changes_preference_without_removing_input(env):
     accept(env)
     assert inbound.request_injection(*env, 'client-one')
     assert inbound.injections(*env) == ['client-one']
-    item = inbound.claim(*env,owner='active-run',client_msg_id='client-one')
+    item = inbound.next_input(*env,client_msg_id='client-one')
     assert item['payload']['arrival'] == 'injection'
     inbound.deliver(item,append_for(item))
     assert inbound.injections(*env) == []
     assert inbound.get(*env,'client-one')['state'] == 'delivered'
 
-
-def test_same_run_can_claim_injection_without_fencing_its_original_input(env):
+def test_named_input_is_delivered_out_of_order_without_blocking_the_rest(env):
     accept(env,'one');accept(env,'two')
-    first=inbound.claim(*env,owner='run')
-    second=inbound.claim(*env,owner='run',client_msg_id='two')
-    assert first['version'] == second['version']
-    inbound.release(first,state='completed')
-    with inbound.write() as conn: inbound.assert_claim(conn,second)
-    assert not inbound.ready_to_claim(*env)
-    inbound.release(second,state='completed')
-    assert inbound.ready_to_claim(*env)
+    two=inbound.next_input(*env,client_msg_id='two')
+    inbound.deliver(two,append_for(two))
+    assert inbound.next_input(*env)['client_msg_id']=='one'
 
 
-def test_cache_failure_after_commit_retries_without_duplicate_history(env, request):
+def test_legacy_lease_states_are_normalized_once(env):
+    accept(env,'stuck-processing');accept(env,'stuck-delivered')
+    conn=get_conn()
+    conn.execute("UPDATE conversation_inbound SET state='processing',lease_owner='dead',lease_until=1,version=7 WHERE client_msg_id='stuck-processing'")
+    conn.execute("UPDATE conversation_inbound SET state='delivered',message_id='m',delivered_at=1,lease_owner='dead',lease_until=1 WHERE client_msg_id='stuck-delivered'")
+    assert inbound.normalize_legacy_states()>=1
+    assert inbound.get(*env,'stuck-processing')['state']=='pending'
+    assert inbound.get(*env,'stuck-delivered')['state']=='delivered'
+    assert [p['id'] for p in inbound.pending(*env)]==['stuck-processing']
+    assert inbound.normalize_legacy_states()==0
+
+def test_cache_failure_after_commit_keeps_single_history_row(env, request):
     from types import SimpleNamespace
     from unittest.mock import Mock
     import redis
     from agent.conversation_system import durable_input
     accept(env)
-    first=inbound.claim(*env)
+    first=inbound.next_input(*env)
     broken=Mock()
     broken.get.return_value=None
     broken.pipeline.side_effect=OSError('Redis offline')
     with pytest.raises(OSError):
         durable_input.deliver(first,session=SimpleNamespace(messages=[],meta={}),key=None,redis=broken)
-    assert inbound.get(*env,'client-one')['message_id']
+    assert inbound.get(*env,'client-one')['state']=='delivered'
     assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==1
-    inbound.release(first)
-    recovered=inbound.claim(*env)
+    # The committed input is history; a retry appends nothing and the cache is rebuilt
+    # from SQLite on the next delivery or load.
     r=redis.Redis(unix_socket_path=request.config._flops_test_redis_socket,decode_responses=True)
-    assert durable_input.deliver(recovered,session=SimpleNamespace(messages=[{}],meta={}),key=None,redis=r)==[]
+    assert durable_input.deliver(first,session=SimpleNamespace(messages=[{}],meta={}),key=None,redis=r)==[]
+    durable_input.repair_input_cache(first,r)
     assert r.llen('conversation:'+env[0]+':'+env[1]+':message_order')==1
     assert get_conn().execute('SELECT count(*) FROM messages WHERE conversation_id=?',(env[1],)).fetchone()[0]==1
-
 
 def test_missing_redis_order_cannot_overwrite_a_delivered_user(env, request):
     import json
     import redis
     from agent.conversation_system.flops_database import FlopsDatabase
     accept(env)
-    item=inbound.claim(*env)
+    item=inbound.next_input(*env)
     mid=inbound.deliver(item,append_for(item))
     r=redis.Redis(unix_socket_path=request.config._flops_test_redis_socket,decode_responses=True)
     r.set('conversation:'+env[0]+':'+env[1],json.dumps({'id':env[1],'user_id':env[0],'message_count':0}))
@@ -229,8 +236,8 @@ def test_missing_key_delivery_keeps_ciphertext_and_waits(env):
     from agent.conversation_system.message_crypto import encrypt_message_for_storage
     payload=encrypt_message_for_storage({'role':'user','content':'private'},b'k'*32)
     inbound.accept(*env,'encrypted',payload,'same-fingerprint',encrypted=True)
-    claim=inbound.claim(*env)
-    assert durable_input.deliver(claim,session=None,key=None,redis=None)==[]
+    item=inbound.next_input(*env)
+    assert durable_input.deliver(item,session=None,key=None,redis=None)==[]
     receipt=inbound.get(*env,'encrypted')
     assert receipt['state']=='waiting_key'
     assert receipt['message_id'] is None

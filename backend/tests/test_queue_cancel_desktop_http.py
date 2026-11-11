@@ -33,11 +33,11 @@ def test_electron_queue_cancellation_receipts(request, monkeypatch, tmp_path):
     conversation.save_conversation({'id':cid,'user_id':uid,'title':'cancel probe'})
     for mid in ['pending','delivered','processing']:
         inbound.accept(uid,cid,mid,{'role':'user','content':'same text'},'hash',encrypted=False)
-    owner='probe-owner'
-    delivered=inbound.claim(uid,cid,owner=owner,client_msg_id='delivered')
+    delivered=inbound.next_input(uid,cid,client_msg_id='delivered')
     inbound.deliver(delivered,lambda conn,mid:message.save_message({'_msg_id':mid,
         'conversation_id':cid,'user_id':uid,'role':'user','content':'same text','_msg_index':0},connection=conn))
-    inbound.claim(uid,cid,owner=owner,client_msg_id='processing')
+    # A row left by the retired lease protocol: still non-cancellable for clients.
+    get_conn().execute("UPDATE conversation_inbound SET state='processing' WHERE user_id=? AND conversation_id=? AND client_msg_id='processing'",(uid,cid))
     # Exercise a copy of the isolated fixture database, never production storage.
     copy_path=tmp_path/'fixture-copy.sqlite'
     import sqlite3,os

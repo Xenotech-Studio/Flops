@@ -1891,7 +1891,7 @@ def remove_send_queue_item(r: Any, user_id: str, conversation_id: str, item_id: 
 
 
 def pop_send_queue_head(r: Any, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
-    """No destructive pop is permitted; use inbound.claim + transactional delivery."""
+    """No destructive pop is permitted; use inbound.next_input + transactional deliver."""
     raise RuntimeError("durable input requires a recoverable claim")
 
 

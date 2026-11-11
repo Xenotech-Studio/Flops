@@ -23,7 +23,7 @@ from infra import sqlite as sql
 
 
 @pytest.mark.parametrize('encrypted', [False, True])
-def test_sparse_history_post_and_expired_reclaim_http(request, monkeypatch, tmp_path, encrypted):
+def test_sparse_history_post_and_crash_safe_delivery_http(request, monkeypatch, tmp_path, encrypted):
     import server
     from agent.crypto_system import crypto_context
     key = b'k'*32 if encrypted else None
@@ -65,10 +65,8 @@ def test_sparse_history_post_and_expired_reclaim_http(request, monkeypatch, tmp_
         session=SimpleNamespace(messages=db.load_messages(cid,owner_id=uid,keys={'k_conv':key}),meta={})
         run=SimpleNamespace(user_id=uid,conversation_id=cid,chat_run_id='test-http-run',session=session,keys={'k_conv':key})
         try:
-            added=flops_runner.FlopsRunner._claim_durable_input(run)
+            added=flops_runner.FlopsRunner._deliver_durable_input(run)
             if added: deliveries.append({'id':added[0]['metadata']['client_msg_id'],'position':added[0]['_msg_index'],'content':added[0]['content']})
-            if hasattr(run,'_inbound_heartbeat'): run._inbound_heartbeat.cancel()
-            for item in getattr(run,'_inbound_claims',[]): inbound.release(item,state='completed')
         except inbound.Conflict as exc:
             errors.append(str(exc))
     monkeypatch.setattr(server,'_spawn_send_queue_drain_run',drain)
@@ -98,21 +96,19 @@ def test_sparse_history_post_and_expired_reclaim_http(request, monkeypatch, tmp_
             assert receipt['message_id'] is None
         else:
             assert not errors
-            assert receipt['state']=='completed'
+            assert receipt['state']=='delivered'
             assert deliveries==[{'id':'http-stable-id','position':positions[-1]+1,'content':body['message']}]
-        # A stopped process left a real, expired claim. The sweep is independent
-        # of encryption keys and cannot lose its payload or permit the old writer.
+        # A worker that died before its delivery commit left nothing reserved: the
+        # input is immediately schedulable again, and a stale copy cannot append twice.
         durable_input.receive(uid,cid,'crashed-worker',{'role':'user','content':'survived crash'},key)
-        old_claim=inbound.claim(uid,cid,client_msg_id='crashed-worker',seconds=.01)
-        time.sleep(.02)
+        stale=inbound.next_input(uid,cid,client_msg_id='crashed-worker')
         assert (uid,cid) in inbound.ready_conversations()
         assert inbound.get(uid,cid,'crashed-worker')['state']=='pending'
-        with pytest.raises(inbound.Conflict): inbound.deliver(old_claim,lambda *_:None)
-        reclaimed=inbound.claim(uid,cid,client_msg_id='crashed-worker')
-        assert reclaimed['version']>old_claim['version']
+        assert inbound.deliver(dict(stale),lambda *_:None) is not None
+        assert inbound.deliver(stale,lambda *_:pytest.fail('stale copy appended')) is None
         print('BOUNDARY_HTTP_EVIDENCE',json.dumps({'port':port,'encrypted':encrypted,'before':bool(before),
             'request':body,'http':200,'delivery_errors':errors,'deliveries':deliveries,'receipt':receipt,
-            'lease_versions':[old_claim['version'],reclaimed['version']],'stale_commit':'rejected',
+            'stale_commit':'rejected',
             'sqlite_copy':str(copy),'canonical_before':len(positions),'tail_position_before':positions[-1]},ensure_ascii=False))
     finally:
         probe.should_exit=True;thread.join(10);sock.close()

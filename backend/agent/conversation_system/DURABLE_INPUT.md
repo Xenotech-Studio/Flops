@@ -7,13 +7,21 @@ one logical input; equal text with different IDs remains distinct. A conflicting
 payload for an existing ID is rejected. Encrypted conversations reject plaintext
 inbound records even if a cache incorrectly claims they are unencrypted.
 
-Claims never remove payloads. The conversation lease has a monotonically increasing
-fencing version. Appending the user message and setting `message_id`/`delivered_at`
-share the same SQLite transaction. Expired claims cannot commit. A deterministic
-message ID and the delivered receipt prevent duplicate history insertion after a
-crash. Lease renewal failure cancels the owning worker. Receipt completion means
-that the run completed or handed its already-delivered context to an explicit
-suspended interaction; it does not promise exactly-once external tool effects.
+The inbox has one job: an input the client sent is never lost before it reaches
+history. States are `pending`, `waiting_key`, `delivered` (final: it is in history)
+and `cancelled`. Nothing is leased or reserved. A conversation has at most one
+active run, and only that run delivers; delivery appends the user message and sets
+`state='delivered'`/`message_id`/`delivered_at` in one SQLite transaction that first
+re-checks the state, so a repeated attempt appends nothing. A deterministic message
+ID backs this up.
+
+After delivery the inbox is done. Answering the input is the run's job: run end,
+user stop and hot-reload resume do no inbox bookkeeping, and a resumed run continues
+from the history that already contains the input. The inbox therefore never replays
+a delivered input, and never tracks whether the reply succeeded (that is visible in
+history). Rows `completed`/`failed` were written by the retired lease protocol
+(2026-10-28 .. 2026-11-11) and are kept as history; `processing` rows are returned to
+`pending` once at startup.
 
 Pending inputs survive process restarts. The server scans SQLite every ten seconds;
 missing conversation/agent keys leave `waiting_key` records. Opening an unlocked
@@ -58,7 +66,7 @@ routine application rollback mechanism.
 ## Delivery versus execution
 
 This protocol guarantees idempotent input admission and atomic context delivery.
-LLM/tool execution remains at-least-once on crash recovery; an external side effect
-completed just before a crash requires the tool's own idempotency mechanism. A
-failed or user-stopped run leaves the input and its terminal receipt available;
-it is not silently removed and does not automatically repeat external actions.
+Execution after delivery belongs to the run and its hot-reload resume; an external
+side effect completed just before a crash requires the tool's own idempotency
+mechanism. A failed or user-stopped run leaves the delivered input in history; the
+inbox does not re-run it and does not automatically repeat external actions.

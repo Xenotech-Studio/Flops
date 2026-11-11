@@ -130,11 +130,7 @@ def test_queue_consumption_persists_root_and_injects_text(db_env, injection, enc
         runner.user_id, runner.conversation_id, runner.chat_run_id = env.uid, env.cid, uuid.uuid4().hex
         runner.session = FlopsSession(env.cid, owner_id=env.uid, meta={"messages": []})
         runner.keys = {"k_conv": key}
-        async def consume():
-            result = runner._pop_send_queue_head_as_trigger()
-            runner._inbound_heartbeat.cancel()
-            return result
-        got = asyncio.run(consume())
+        got = runner._pop_send_queue_head_as_trigger()
     assert got[0]["metadata"]["flops_attachments"][0]["url"] == URL
     assert got[1]["isMeta"] and URL in got[1]["content"]
     from agent.conversation_system.data.conversation import get_conversation

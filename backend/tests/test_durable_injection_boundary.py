@@ -70,7 +70,6 @@ def test_durable_injection_boundary(request, monkeypatch, tmp_path, boundary, en
             assert len(resolved)==1
             assert resolved[0]['content']==[{'type':'text','text':'injected fixture'}]
             assert runner._step_arrivals==resolved
-        if hasattr(runner,'_inbound_heartbeat'):runner._inbound_heartbeat.cancel()
     asyncio.run(execute())
     if before and boundary=='turn':
         assert frames[0]['content'] is None

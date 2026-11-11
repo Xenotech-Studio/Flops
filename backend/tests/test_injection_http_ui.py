@@ -69,7 +69,6 @@ def test_injection_http_ui(request,monkeypatch,tmp_path,client):
             namespace=vars(flops_runner).copy();exec(compile(ast.Module(body=[node],type_ignores=[]),before,'exec'),namespace)
             runner._turn_end=namespace['_turn_end'].__get__(runner)
         await runner._turn_end()
-        if hasattr(runner,'_inbound_heartbeat'):runner._inbound_heartbeat.cancel()
         return {'frames':frames,'db':inbound.get(uid,cid,'probe-input')}
     sock=socket.socket();sock.bind(('127.0.0.1',0));sock.listen(128)
     probe=uvicorn.Server(uvicorn.Config(app,log_level='error',lifespan='off'))

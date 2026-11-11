@@ -793,25 +793,6 @@ class FlopsRunner(Runner):
         上下文撤销、TTS 收尾（放在框架 run.finish 之前，确保即便 finish 抛也已通知合成器）、
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
-        _claims = getattr(self, "_inbound_claims", [])
-        _heartbeat = getattr(self, "_inbound_heartbeat", None)
-        if _heartbeat is not None:
-            _heartbeat.cancel()
-        for _claim in _claims:
-            try:
-                # Shutdown cancellation is recoverable; an explicit user stop is terminal.
-                if status == RunStatus.STOPPED and not self.run.stop_requested:
-                    _terminal = "pending"
-                elif status in (RunStatus.DONE, RunStatus.SUSPENDED):
-                    # Suspended context already contains the input. The existing persisted
-                    # interaction marker owns resumption; never replay the user message.
-                    _terminal = "completed"
-                else:
-                    _terminal = "failed"
-                durable_inbound.release(_claim, state=_terminal,
-                    error=None if _terminal == "completed" else str(status))
-            except durable_inbound.Conflict:
-                pass  # An expired consumer cannot commit a receipt for the new owner.
         await self._stop_prefill_progress()
         self._reset_step_contexts()
         if getattr(self, "_session_log", None) is not None:
@@ -1041,43 +1022,32 @@ class FlopsRunner(Runner):
         if hr:
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
-    def _claim_durable_input(self, client_msg_id: str | None = None) -> List[Dict[str, Any]]:
+    def _deliver_durable_input(self, client_msg_id: str | None = None) -> List[Dict[str, Any]]:
+        """Move the oldest deliverable input (or the named one) into history.
+
+        Only this conversation's single active run delivers, and the delivery
+        transaction re-checks the input's state, so nothing is reserved here.
+        Once delivered the input is history: run end, stop or hot-reload resume
+        need no inbox bookkeeping. An input this run's key cannot read is left
+        waiting for a key and the next one is tried (FIFO relaxed only there).
+        A history conflict propagates; the input stays pending for the next run."""
         skipped: list[str] = []
         while True:
-            item = durable_inbound.claim(self.user_id, self.conversation_id,
-                owner=self.chat_run_id, client_msg_id=client_msg_id, exclude=tuple(skipped))
+            item = durable_inbound.next_input(self.user_id, self.conversation_id,
+                client_msg_id=client_msg_id, exclude=tuple(skipped))
             if item is None:
                 return []
-            try:
-                durable_inbound.bind_run(item, self.chat_run_id)
-                messages = durable_input.deliver(item, session=self.session,
-                    key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user)
-            except BaseException:
-                # Admission failed before lifecycle ownership was registered. Keep
-                # the input retryable immediately, including a post-commit cache failure.
-                try:
-                    durable_inbound.release(item, error="input delivery interrupted; awaiting retry")
-                except durable_inbound.Conflict:
-                    pass  # A newer lease owns recovery now.
-                raise
-            if messages or item.get("message_id"):
-                break
-            # An unreadable encrypted item released its lease as waiting_key.
-            # Try other inputs once each; never discard it or spin on the same head.
+            messages = durable_input.deliver(item, session=self.session,
+                key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user,
+                run_id=self.chat_run_id)
+            if messages:
+                return messages
             if client_msg_id is not None:
                 return []
             skipped.append(item['client_msg_id'])
-        claims = getattr(self, "_inbound_claims", [])
-        if not claims:
-            self._inbound_heartbeat = asyncio.create_task(durable_input.heartbeat(item, asyncio.current_task()))
-        claims.append(item)
-        self._inbound_claims = claims
-        if item.get("message_id"):
-            self._send_queue_trigger_consumed = True
-        return messages
 
     def _pop_send_queue_head_as_trigger(self) -> List[Dict[str, Any]]:
-        return self._claim_durable_input()
+        return self._deliver_durable_input()
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1094,7 +1064,7 @@ class FlopsRunner(Runner):
                 # Flush the preceding tool step before admitting input at its exact tail.
                 # The admission itself and its receipt share a single SQLite transaction.
                 _kernel_sync_session(self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] -- production runtime always has a database
-                delivered = self._claim_durable_input(str(durable_id))
+                delivered = self._deliver_durable_input(str(durable_id))
                 out.extend(super().append_arrivals(delivered))
             else:
                 out.extend(super().append_arrivals([message]))
@@ -2835,16 +2805,6 @@ class FlopsRunner(Runner):
         ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
-        previous_run = str((self.request_body or {}).get("internal_resume_run_id") or "")
-        if previous_run:
-            recovering_ids = durable_inbound.inputs_for_run(self.user_id, self.conversation_id, previous_run)
-            if recovering_ids:
-                while not durable_inbound.ready_to_claim(self.user_id, self.conversation_id):
-                    await asyncio.sleep(1)
-                for input_id in recovering_ids:
-                    recovered = self._claim_durable_input(input_id)
-                    for message in recovered:
-                        self.session.append(message)
         # prefill 脉冲起点：run 刚绑完请求事实、_assemble_run_context 那段准备
         # （压缩检查、上下文投影、wire 构造与 token 估算，长对话下实测能到 ~2 秒）
         # 还没开始，是本轮能拿到的最早时机——比 before_llm_call（进 LLM 调用前）
