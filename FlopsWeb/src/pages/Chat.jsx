@@ -147,7 +147,7 @@ import './coplanner.css';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
-import { modelSupportsVision } from '../utils/models.js';
+import { marketIdOf, modelSupportsVision } from '../utils/models.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import SubagentViewModal from '../components/SubagentViewModal.jsx';
 import MessageDetailsModal from '../components/MessageDetailsModal.jsx';
@@ -4948,7 +4948,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const sel = effectiveSelectedModel;
     if (!sel) return [];
     const m = modelConfigSnapshot.model_thinking_strengths || {};
-    const arr = m[sel];
+    const arr = m[marketIdOf(sel)];
     return Array.isArray(arr) ? arr : [];
   }, [effectiveSelectedModel, modelConfigSnapshot]);
 
