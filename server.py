@@ -3214,7 +3214,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                         + "\n\n"
                     ],
                 )
-                _chatv2_store.mark_finished(rid, status="resume_failed")
+                _chatv2_store.mark_finished(rid, status="failed")  # 框架终态词表只认 done/stopped/failed：写 resume_failed 会被 active_run 当活 run，挡死待发队列
                 runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
                 _inflight_run_keys.pop(rid, None)
@@ -3240,7 +3240,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
                         + "\n\n"
                     ],
                 )
-                _chatv2_store.mark_finished(rid, status="resume_failed")
+                _chatv2_store.mark_finished(rid, status="failed")  # 框架终态词表只认 done/stopped/failed：写 resume_failed 会被 active_run 当活 run，挡死待发队列
                 runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
                 _inflight_run_keys.pop(rid, None)

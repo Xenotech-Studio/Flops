@@ -294,7 +294,14 @@ class ChatV2RunStore:
         base = m.resume_count
         if prev_at and (now - prev_at) > _RESUME_COUNT_RESET_GAP_SECONDS:
             base = 0
-        new_count = base + 1
+        # 优雅热重载（SIGTERM 钩子已把状态标成 interrupted_by_reload）不是毒丸：run 是被外部
+        # 重启打断的，不是自己把 worker 搞崩。agent 边改 server 边跑时，大上下文 prefill 还没
+        # 出首个 step 就被下一次 reload 打断是常态，这类续跑一律不计数。只有异常死亡（状态仍停在
+        # running = shutdown 钩子没跑到，疑似一拉起就崩）才累加，撞顶止损。
+        if m.status == "interrupted_by_reload":
+            new_count = base
+        else:
+            new_count = base + 1
         if new_count > _MAX_RESUME_COUNT:
             # 超限：写一条带 done=true 的失败事件给前端 + 标 resume_failed + 不再续跑。
             failed_chunk = (
@@ -313,7 +320,9 @@ class ChatV2RunStore:
                 self.r.rpush(_buffer_key(run_id), failed_chunk)
             except Exception:
                 pass
-            self.mark_finished(run_id, status="resume_failed")
+            # 落框架终态词表里的 failed（前端靠 v2_resume_failed 事件区分）；写 resume_failed 会被
+            # runtime.active_run 当成永远活着的 run，挡死待发队列直到 meta TTL 过期。
+            self.mark_finished(run_id, status="failed")
             return 0
         self.r.hset(
             _meta_key(run_id),
@@ -322,7 +331,8 @@ class ChatV2RunStore:
         # 清掉上一轮 worker 在 SIGTERM/CancelledError 路径写入的 done=true 残留事件——
         # 否则 resume 后前端 subscribe_only replay 时遇到 done 即 streamCompleted=true 退出 reconnect loop。
         self._trim_trailing_done(run_id)
-        return new_count
+        # 返回 0 = 调用方跳过 spawn；优雅重载不计数时 new_count 可能为 0，仍须续跑。
+        return max(new_count, 1)
 
     def note_progress(self, run_id: str) -> None:
         """run 完成了一个 step（提交了新消息）= 真实推进 → 清零 resume_count。
