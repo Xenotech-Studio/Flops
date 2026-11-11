@@ -29,6 +29,37 @@ from subsystems.user_system import get_user_id_from_token
 router = APIRouter()
 
 
+# ---------------------------------------------------------------------------
+# 发起方设备标识的透传
+#
+# `X-Flops-Device-Id` 是全站既有约定（Desktop 的 getAuthHeaders / remoteMic /
+# flowtaskCoreInit 都在发，本服务多处端点已在读），语义是**发起方设备**。注意它与
+# 工具调用链里 query/body 的 `device_id`（= **目标执行端**）不是一回事，别混。
+#
+# 本网关只做**原样透传**：不自己造值、不改写、不校验归属——值是客户端自报的旁路
+# 可观测量，供 FlowDoc 侧日志回答「这次写入是哪台设备发来的」，**不可用于授权**。
+# 缺失（老客户端 / 无头调用）是正常情况，透传时直接不带该 header。
+# ---------------------------------------------------------------------------
+_ORIGIN_DEVICE_ID_HEADER = "X-Flops-Device-Id"
+_ORIGIN_DEVICE_ID_QUERY = "origin_device_id"
+_ORIGIN_DEVICE_ID_MAX_LEN = 128
+
+
+def _sanitize_origin_device_id(raw: Optional[str]) -> str:
+    """清洗自报值：去空白与不可打印字符（防日志注入），截长度。空值返回 ""。"""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    val = "".join(ch for ch in val if ch.isprintable() and ch != " ")
+    return val[:_ORIGIN_DEVICE_ID_MAX_LEN]
+
+
+def _origin_device_headers(request: Request) -> Dict[str, str]:
+    """入站带了发起方设备标识就原样透传，否则返回空 dict（不要塞空 header）。"""
+    val = _sanitize_origin_device_id(request.headers.get(_ORIGIN_DEVICE_ID_HEADER))
+    return {_ORIGIN_DEVICE_ID_HEADER: val} if val else {}
+
+
 @router.post("/api/flowdoc/doc/{doc_id}/snapshot")
 async def flowdoc_proxy_snapshot(
     doc_id: str,
@@ -52,6 +83,7 @@ async def flowdoc_proxy_snapshot(
     body = await request.body()
     url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
     headers = {"Content-Type": "application/octet-stream", "Authorization": auth_header}
+    headers.update(_origin_device_headers(request))
     try:
         async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
             r = await client.post(url, content=body, headers=headers)
@@ -90,6 +122,7 @@ async def flowdoc_proxy_get_snapshot(
     headers: Dict[str, str] = {}
     if auth_header:
         headers["Authorization"] = auth_header
+    headers.update(_origin_device_headers(request))
     try:
         async with httpx.AsyncClient(timeout=45.0, trust_env=False) as client:
             r = await client.get(url, headers=headers)
@@ -170,6 +203,7 @@ async def flowdoc_tree_api_proxy(
         raise HTTPException(status_code=401, detail="missing FlowDoc auth")
     upstream = f"{base_url.rstrip('/')}/api/tree/{sub}"
     headers: Dict[str, str] = {"Authorization": auth_header}
+    headers.update(_origin_device_headers(request))
     body: Optional[bytes] = None
     if request.method in ("POST", "PUT"):
         body = await request.body()
@@ -272,7 +306,12 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     if not base_url:
         await websocket.close(code=1011, reason="FLOWDOC_API_BASE_URL not configured")
         return
-    flowdoc_ws_url = _get_flowdoc_ws_url(base_url, doc_id)
+    # 发起方设备标识：WS 不能设自定义 header，故从入站 query 取、再以 query 透传给上游。
+    # 客户端暂未发送时为空（P0 只做服务端/网关接受与记录这一半），不影响连接。
+    origin_device_id = _sanitize_origin_device_id(
+        websocket.query_params.get(_ORIGIN_DEVICE_ID_QUERY)
+    )
+    flowdoc_ws_url = _get_flowdoc_ws_url(base_url, doc_id, origin_device_id)
     try:
         import websockets
     except ImportError:

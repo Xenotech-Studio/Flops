@@ -9,6 +9,7 @@ import os
 import re
 import uuid
 from typing import Awaitable, Callable, Optional, Dict, Any, List, Tuple, cast
+from urllib.parse import quote
 
 
 # FlowDoc 节点 id 实际是 12 位 hex；为不锁死格式也兼容了横杠 / 大写。
@@ -256,8 +257,14 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(  # pyright: ignore[repo
     return True, out
 
 
-def _get_flowdoc_ws_url(base_url: str, doc_id: str) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：routers/flowdoc.py 导入
-    """从 FlowDoc HTTP base URL 得到 WebSocket URL。"""
+def _get_flowdoc_ws_url(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用：routers/flowdoc.py 导入
+    base_url: str, doc_id: str, origin_device_id: str = ""
+) -> str:
+    """从 FlowDoc HTTP base URL 得到 WebSocket URL。
+
+    ``origin_device_id``：发起方设备标识。HTTP 侧走 ``X-Flops-Device-Id`` header，但
+    WebSocket 不能设自定义 header，故这里以 ``?origin_device_id=`` query 携带。刻意
+    不叫 ``device_id`` —— 那个名字在工具调用链里表示「目标执行端」。空则不附加。"""
     base = (base_url or "").strip().rstrip("/")
     if base.startswith("https://"):
         base = "wss://" + base[8:]
@@ -267,5 +274,9 @@ def _get_flowdoc_ws_url(base_url: str, doc_id: str) -> str:  # pyright: ignore[r
         base = "wss://" + base
     if "/api" not in base:
         base = base + "/api"
-    return f"{base}/ws/{doc_id}"
+    url = f"{base}/ws/{doc_id}"
+    dev = (origin_device_id or "").strip()
+    if dev:
+        url += f"?origin_device_id={quote(dev, safe='')}"
+    return url
 
