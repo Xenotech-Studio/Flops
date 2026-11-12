@@ -101,6 +101,23 @@ TITLE_AGENT_TOOLS = [
 
 
 LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
+    {'type': 'function',
+     'function': {'name': 'subagent_list_models',
+                  'description': '查询同一 agent_type/设备/工作目录下的 CLI 或 Flops 用户渠道模型目录。models[].id 原样用于 start/continue '
+                                 '的 model。目录不保证账号调用权限；已知拒绝项会排除。不会发送推理请求。',
+                  'parameters': {'type': 'object',
+                                 'properties': {'agent_type': {'type': 'string',
+                                                               'enum': ['claude', 'cursor', 'codex', 'flops']},
+                                                'device_id': {'type': 'string',
+                                                              'description': '沿用 start 的设备选择；CLI 必须在目标设备查询，flops '
+                                                                             '忽略。'},
+                                                'cwd': {'type': 'string',
+                                                        'description': '沿用 start 的目录解析；目录配置可影响 CLI '
+                                                                       '模型，建议绝对路径。flops 忽略。'},
+                                                'refresh': {'type': 'boolean',
+                                                            'default': False,
+                                                            'description': '重新调用提供方查询机制；提供方内部缓存无法强制失效时会明确标注。'}},
+                                 'required': ['agent_type']}}},
     {
         "type": "function",
         "function": {
@@ -1206,6 +1223,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     ],
     # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
     "/tools/subagent": [
+        "subagent_list_models",
         "subagent_start",
         "subagent_continue",
         "subagent_find_sessions",

@@ -283,6 +283,12 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
         lines.append(f"- 状态: {status}" + ("" if exit_code is None else f" (exit_code={exit_code})"))
     if observed_at:
         lines.append(f"- 完成时间: {observed_at}")
+    if event.get("terminal_error"):
+        lines.append("【原始终止错误】")
+        lines.append(json.dumps(event["terminal_error"], ensure_ascii=False))
+    if event.get("model_discovery"):
+        lines.append("【模型目录查询结果；id 可原样用作 model，不保证账号权限】")
+        lines.append(json.dumps(event["model_discovery"], ensure_ascii=False))
     if summary:
         lines.append("")
         lines.append("【它的结论（末条回复摘要 / 输出尾部）】")

@@ -306,7 +306,6 @@ from agent.conversation_system.store import (
     list_subagent_sessions,
     set_subagent_task_assoc,
     get_subagent_task_assoc,
-    del_subagent_task_assoc,
     track_subagent_session_task,
     reap_subagent_session_running_tasks,
     add_encrypted_child_of_parent,
@@ -1033,6 +1032,105 @@ INVOKE_SKILL_FOLLOWUP_HINT = (
 )
 
 
+async def _discover_subagent_models_on_device(
+    user_id: str, conversation_id: str, agent_type: str,
+    device_id: Optional[str] = None, cwd: Optional[str] = None, refresh: bool = False,
+    *, query_task_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    from agent.tools.subagent.api import discover_subagent_models, discovery_failure
+    if agent_type == "flops":
+        return await discover_subagent_models(agent_type=agent_type, user_id=user_id, refresh=refresh)
+    if not device_id:
+        return discovery_failure(agent_type, device_id, "executor_not_selected")
+    if redis_client_user is None:
+        return discovery_failure(agent_type, device_id, "executor_registry_unavailable")
+    try:
+        rec: Dict[str, Any] = json.loads(redis_client_user.get(f"local_executor:{user_id}:{device_id}") or "{}")
+    except Exception:
+        rec = {}
+    if not _executor_online_state(rec).get("online"):
+        return discovery_failure(agent_type, device_id, "executor_offline")
+
+    async def query(args: Dict[str, Any]) -> Dict[str, Any]:
+        return await _send_run_tool_and_wait_stream(
+            user_id=user_id, device_id=device_id, task_id=query_task_id or uuid.uuid4().hex,
+            tool_name="local_subagent_list_models", arguments=args, stream_sink=None,
+            timeout_seconds=11.0, conversation_id=conversation_id,
+        )
+    return await discover_subagent_models(
+        agent_type=agent_type, user_id=user_id, device_id=device_id, cwd=cwd,
+        refresh=refresh, query_executor=query, capabilities=rec.get("capabilities") or [],
+    )
+
+
+async def _enrich_subagent_model_failure(
+    result: Dict[str, Any], args: Dict[str, Any], user_id: str,
+    conversation_id: str, device_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    from agent.tools.subagent.api import enrich_model_failure
+    kind = str(args.get("agent_type") or "")
+    cwd = str(result.get("cwd") or args.get("cwd") or "")
+    return await enrich_model_failure(
+        result, requested_model=args.get("model") or result.get("model"),
+        rejection_scope=(user_id, kind, device_id or "", cwd),
+        discover=lambda: _discover_subagent_models_on_device(
+            user_id, conversation_id, kind, device_id, cwd or None, True),
+    )
+
+
+async def _subagent_cli_task_finished_with_models(
+    user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any],
+) -> None:
+    """Run outside the websocket receive loop so its model-list reply can arrive."""
+    from agent.tools.subagent.api import failure_fields
+    enriched = await _enrich_subagent_model_failure(
+        data, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
+        user_id, str(assoc.get("spawner_conversation_id") or ""), assoc.get("device_id"),
+    )
+    # Keep the per-task result until the existing association TTL expires. Session
+    # records alone are insufficient when a later continue overwrites that session.
+    current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+    failed = (enriched.get("agent_ok") is False or enriched.get("exit_code") not in (None, 0)
+              or enriched.get("status") not in (None, "exited", "success", "done"))
+    saved = {**current, **{k: v for k, v in assoc.items() if v is not None}, **failure_fields(enriched),
+             "completed": True, "completion_status": "failed" if failed else "done"}
+    _subagent_cli_task_finished_push(user_id, task_id, saved, enriched)
+    # The existing session reaper deletes task associations; retain the completed
+    # result afterwards so task_detail still works after a later continuation.
+    set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+    spawner = str(assoc.get("spawner_conversation_id") or "")
+    if assoc.get("track") == "notify" and spawner:
+        await _wake_spawner_for_subagent(
+            user_id, spawner, stash_handle=task_id,
+            k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"),
+        )
+    else:
+        _evict_spawner_keys_for_subagent(task_id)
+
+
+def _subagent_saved_failure(user_id: str, *, task_id: str = "", session_id: str = "") -> Dict[str, Any]:
+    from agent.tools.subagent.api import failure_fields
+    rec = (get_subagent_task_assoc(redis_client_user, user_id, task_id) if task_id
+           else get_subagent_session(redis_client_user, user_id, session_id) if session_id else None)
+    return failure_fields(rec or {})
+
+
+async def _subagent_task_result_with_models(user_id: str, task_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    from agent.tools.subagent.api import failure_fields
+    assoc = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+    saved = failure_fields(assoc)
+    if saved.get("model_discovery"):
+        return {**result, **saved}
+    if not assoc:
+        return result
+    result = await _enrich_subagent_model_failure(
+        result, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
+        user_id, str(assoc.get("spawner_conversation_id") or ""), assoc.get("device_id"),
+    )
+    set_subagent_task_assoc(redis_client_user, user_id, task_id, {**assoc, **failure_fields(result)})
+    return result
+
+
 async def _execute_flops_subagent(
     *,
     function_name: str,
@@ -1048,6 +1146,20 @@ async def _execute_flops_subagent(
     """
     log = logging.getLogger(__name__)
     a: Dict[str, Any] = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
+
+    if function_name == "subagent_list_models":
+        return await _discover_subagent_models_on_device(user_id, conversation_id, "flops", refresh=bool(a.get("refresh")))
+
+    if function_name in ("subagent_start", "subagent_continue") and a.get("model"):
+        from agent.tools.subagent.api import flops_model_enabled
+        enabled = await flops_model_enabled(user_id, a["model"])
+        if enabled is None:
+            return {"success": False, "error": "Cannot validate the requested Flops model", "discovery_error": "query_failed"}
+        if not enabled:
+            return await _enrich_subagent_model_failure(
+                {"success": False, "terminal_error": {"code": "invalid_model_id", "message": f"Model {a['model']!r} is not enabled for this user"}},
+                a, user_id, conversation_id,
+            )
 
     if function_name == "subagent_start":
         # agent_id：不填则**与本对话保持一致**（继承本对话 meta 的原样字段——本对话没有该字段时
@@ -1198,6 +1310,9 @@ async def _execute_flops_subagent(
             _child_wire = _wrap_kconv_wire(_ck)
         if _ka is not None:
             _child_agent_wire = _wrap_kconv_wire(bytes(_ka))  # 泛型 transport wrap，对 K_agent 同样适用
+        if a.get("model"):
+            from agent.llm_system.model_config import set_conversation_model
+            set_conversation_model(user_id, child_cid, a["model"])
         push_send_queue_item(redis_client_user, user_id, child_cid, _item)
         # 注册 subagent 子会话才刷登记表 + 寄存 spawner key（唤醒加密 spawner）；任意对话不适用。
         if rec is not None and rec.get("kind") == "flops":
@@ -1312,6 +1427,7 @@ async def _execute_flops_subagent(
             res["title"] = res.get("title") or rec.get("title")
             res["prompt_preview"] = rec.get("prompt_preview")
             res["result_summary"] = rec.get("result_summary")
+            res.update(_subagent_saved_failure(user_id, session_id=child_cid))
             res["is_running"] = rec.get("status") in ("spawned", "running", "awaiting_input")
         return res
 
@@ -1335,6 +1451,24 @@ async def _execute_flops_subagent(
 
 
 async def _execute_via_executor(
+    tool_call: Any, *, function_name: str, arguments: Any, tool_domains: List[str], user_id: str,
+    conversation_id: str, stream_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ctx: Optional[ToolContext] = None,
+) -> Dict[str, Any]:
+    result = await _execute_via_executor_inner(
+        tool_call, function_name=function_name, arguments=arguments, tool_domains=tool_domains,
+        user_id=user_id, conversation_id=conversation_id, stream_sink=stream_sink, ctx=ctx,
+    )
+    if function_name == "subagent_list_models" and "models" not in result:
+        from agent.tools.subagent.api import discovery_failure
+        args: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
+        kind = str(args.get("agent_type") or "")
+        failure = discovery_failure(kind, result.get("device_id") or args.get("device_id"),
+                                    str(result.get("error_code") or "executor_unavailable_or_routing_refused"))
+        # Keep existing routing/permission/selection refusal details for the caller.
+        return {**result, **failure}
+    return result
+async def _execute_via_executor_inner(
     tool_call: Any,
     *,
     function_name: str,
@@ -1697,6 +1831,11 @@ async def _execute_via_executor(
             slug=slug_tr, purity=purity, write_result=write_result
         )
     elif function_name in SUBAGENT_TOOL_NAMES:
+        if function_name == "subagent_list_models":
+            return await _discover_subagent_models_on_device(
+                user_id, conversation_id, _subagent_agent_type(args), active_device_id,
+                args.get("cwd"), bool(args.get("refresh")), query_task_id=task_id,
+            )
         # 统一 subagent → 翻译成执行端真实工具(run_*_agent / *_list_sessions)，复用全部
         # 流式/安全门/agent_blocks/结果处理机制。get/stop 或未知类型在 Phase 1a 未落地。
         exec_tool, exec_args = _subagent_translate_to_executor(function_name, args)
@@ -1738,6 +1877,10 @@ async def _execute_via_executor(
                         spawner_conversation_id=_busy_conv,
                     )
         result = await dispatch(exec_tool, exec_args)
+        if function_name in ("subagent_start", "subagent_continue"):
+            result = await _enrich_subagent_model_failure(result, args, user_id, conversation_id, active_device_id)
+        elif function_name == "subagent_get_session":
+            result.update(_subagent_saved_failure(user_id, session_id=str(args.get("session_id") or "")))
         if isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
             result.setdefault("agent_type", _subagent_agent_type(args))
         if not is_failed_result(result):
@@ -1765,6 +1908,7 @@ async def _execute_via_executor(
             # 无 task_id → 到这里已跑完（视作 done）。据此判定实际是否异步（不盲信 track）。
             _sa_tid = str(result.get("task_id") or "").strip()
             _sa_async = bool(_sa_tid) and _sa_track in ("notify", "none")
+            _sa_finished = (get_subagent_task_assoc(redis_client_user, user_id, _sa_tid) or {}) if _sa_async else {}
             if _sa_sid:
                 try:
                     upsert_subagent_session(
@@ -1777,7 +1921,9 @@ async def _execute_via_executor(
                             "spawner_conversation_id": conversation_id,
                             "device_id": active_device_id,
                             # 异步在飞=running；否则（同步/旧执行端同步返回）到这里已结束=done
-                            "status": "running" if _sa_async else "done",
+                            "terminal_error": {}, "model_discovery": {},
+                            **_subagent_saved_failure(user_id, task_id=_sa_tid),
+                            "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
                             "task_id": _sa_tid or None,
                         },
@@ -1786,7 +1932,7 @@ async def _execute_via_executor(
                     pass
             # S3B：异步 CLI subagent —— 记 task_id → 关联（供 task_finished 按 track 回收），
             # 并寄存 spawner K_conv（加密 spawner 唤醒；此刻仍在 spawner 活跃 run 上下文里）。
-            if _sa_async and _sa_sid:
+            if _sa_async and not _sa_finished.get("completed"):
                 try:
                     set_subagent_task_assoc(
                         redis_client_user, user_id, _sa_tid,
@@ -1796,6 +1942,9 @@ async def _execute_via_executor(
                             "track": _sa_track,
                             "spawner_conversation_id": conversation_id,
                             "device_id": active_device_id,
+                            "requested_model": args.get("model"),
+                            "cwd": result.get("cwd") or args.get("cwd"),
+                            **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "origin_device_id": current_origin_device_id(),
                             "run_id": ctx.run_id if ctx else None,
                         },
@@ -2010,6 +2159,8 @@ async def _execute_via_executor(
         result = await dispatch(
             function_name, args, k_conv_blob=_bg_kcb, k_agent_blob=_bg_kab
         )
+    if function_name in ("local_task_detail", "local_task_wait"):
+        result = await _subagent_task_result_with_models(user_id, str(args.get("task_id") or ""), result)
     if function_name == "install_skill_on_executor":
         ex_err = _skill_install_executor_raw_error(result)
         if ex_err:
@@ -4648,11 +4799,23 @@ async def _flops_subagent_finalize(
     }
     _flops_ok = str(reason or "").strip().lower() not in _FLOPS_FAIL_REASONS
     _flops_status = "done" if _flops_ok else "failed"
+    from agent.tools.subagent.api import failure_fields, run_failure_from_chunks
+    _model_failure: Dict[str, Any] = {}
+    if _chatv2_store is not None:
+        _count = _chatv2_store.buffer_len(run_id)
+        _terminal = run_failure_from_chunks(_chatv2_store.buffer_range(run_id, max(0, _count - 32)))
+        if _terminal:
+            _flops_ok = False
+            _flops_status = "failed"
+            _model_failure = failure_fields(await _enrich_subagent_model_failure(
+                {"agent_ok": False, "terminal_error": _terminal},
+                {"agent_type": "flops", "model": cmeta.get("model")}, user_id, spawner,
+            ))
 
     try:
         upsert_subagent_session(
             redis_client_user, user_id, child_conversation_id,
-            {"status": _flops_status, "result_summary": summary_short},
+            {"status": _flops_status, "result_summary": summary_short, "terminal_error": {}, "model_discovery": {}, **_model_failure},
         )
     except Exception:
         pass
@@ -4675,6 +4838,7 @@ async def _flops_subagent_finalize(
         "title": child_title,
         "summary": summary_short,
         "encrypted": _child_is_encrypted,
+        **_model_failure,
         # 失败终态：agent_ok(三端卡规范字段) + status(完成通知正文「状态:」行据此显示)。成功时 agent_ok=True
         # 但不发 status="done"（正文不显示状态行，保持原简洁）；失败时都带上。
         "agent_ok": _flops_ok,
@@ -4959,8 +5123,10 @@ def _subagent_cli_task_finished_push(
     spawner = str(assoc.get("spawner_conversation_id") or "").strip()
     status = str(data.get("status") or "exited")
     exit_code = data.get("exit_code")
+    from agent.tools.subagent.api import failure_fields
+    rich_failure = failure_fields(data)
     log_tail = str(data.get("log_tail") or "").strip()
-    ok = status in ("exited", "success", "done") and exit_code in (0, None)
+    ok = status in ("exited", "success", "done") and exit_code in (0, None) and data.get("agent_ok") is not False
     new_status = "done" if ok else "failed"
     summary = log_tail[:400] if log_tail else (
         f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
@@ -4973,7 +5139,7 @@ def _subagent_cli_task_finished_push(
                 title = str(rec.get("prompt_preview") or rec.get("title") or "")[:60]
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary},
+                {"status": new_status, "result_summary": summary, **rich_failure},
             )
             # 会话已到终态（done/failed）→ 一个 session 不该再有任何在跑的 task：把它名下**所有**历史
             # task_id 从运行集清掉（keep=None）。兜住「某 task 的 task_finished 丢失」这类残留（本条
@@ -4993,6 +5159,7 @@ def _subagent_cli_task_finished_push(
                                           assoc.get("origin_device_id", data.get("origin_device_id"))),
         "title": title,
         "summary": summary,
+        **rich_failure,
         "status": new_status,
         "exit_code": exit_code,
         # agent_ok：三端卡失败态的规范字段（false=没跑成）。此前只发 status/exit_code，
@@ -5719,6 +5886,7 @@ async def get_tools_catalog(user_id: str = Depends(get_current_user_id)):
 
 # 支持在「工具测试」页直接调用的工具（其余显示「暂不支持测试」）
 TOOLS_TESTABLE = frozenset({
+    "subagent_list_models",
     "search_engine", "fetch_url_rendered", "fetch_url",
     "get_current_time", "get_weather", "get_lunar_calendar", "get_moon_phase",
     "local_list_files", "local_read_file", "local_stat_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions", "local_claude_agent", "local_claude_agent_list_sessions",
@@ -5975,6 +6143,19 @@ async def test_tool(
     # 注：K_agent contextvar 在 FastAPI 每个请求独立 task 里活；task 结束自然消散，
     # 这里多分支早 return 没显式 clear。stream 端点有统一的 event_stream 入口走 try/finally。
     _tool_test_setup_kagent_from_header(http_request)
+
+    if tool_name == "subagent_list_models":
+        kind = str(arguments.get("agent_type") or "")
+        device = None
+        if kind != "flops":
+            resolved = _resolve_executor_id(user_id, str(arguments.get("device_id") or ""))
+            if not resolved.get("ok"):
+                raise HTTPException(status_code=400, detail="Select a registered executor device_id")
+            device = str(resolved.get("device_id") or "")
+        return await _discover_subagent_models_on_device(
+            user_id, FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID, kind, device,
+            arguments.get("cwd"), bool(arguments.get("refresh")),
+        )
 
     # local_* 与 install/invoke skill 走 WebSocket 下发 run_tool，与对话/流式测试一致
     if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
@@ -7491,6 +7672,10 @@ async def test_tool_stream(
     async def event_stream():
         nonlocal domain_path, tool_name, arguments, user_id, INDEX
         try:
+            if tool_name == "subagent_list_models":
+                catalog = await test_tool(body, http_request, user_id)
+                yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': catalog}, ensure_ascii=False)}\n\n"
+                return
             # local_* 与 install/invoke skill：与 test_tool 相同经 WS run_tool，可转发执行端流式 chunk
             if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
                 if not redis_client_user:
@@ -11319,9 +11504,15 @@ async def ws_executor(websocket: WebSocket):
                     _sa_assoc = get_subagent_task_assoc(redis_client_user, user_id, bg_tid)
                 except Exception:
                     _sa_assoc = None
+                if not _sa_assoc and data.get("kind") == "subagent" and data.get("subagent_track") in ("notify", "none"):
+                    # A fast terminal error may precede the launch reply/association.
+                    _sa_assoc = {"kind": data.get("subagent_kind"), "track": data["subagent_track"],
+                                 "session_id": data.get("session_id"), "spawner_conversation_id": conv_id_from_event,
+                                 "device_id": device_id, "cwd": data.get("agent_cwd"),
+                                 "requested_model": data.get("requested_model")}
                 if _sa_assoc:
                     try:
-                        _subagent_cli_task_finished_push(user_id, bg_tid, _sa_assoc, data)
+                        asyncio.create_task(_subagent_cli_task_finished_with_models(user_id, bg_tid, dict(_sa_assoc), dict(data)))
                     except Exception as _e:
                         logger.warning(f"subagent task_finished handle failed task={bg_tid}: {_e}")
                 else:
@@ -11414,22 +11605,8 @@ async def ws_executor(websocket: WebSocket):
                     if _sa_assoc:
                         # 异步 CLI subagent：track=notify → 唤醒 spawner（加密走 wire/keystash，stash_handle=task_id）；
                         # track=none → 不唤醒（fire-and-forget，用户主动 subagent_get_session 查）。关联消费掉。
-                        _sa_track = str(_sa_assoc.get("track") or "")
-                        _sa_spawner = str(_sa_assoc.get("spawner_conversation_id") or conv_id_from_event)
-                        if _sa_track == "notify" and _sa_spawner:
-                            asyncio.create_task(
-                                _wake_spawner_for_subagent(
-                                    user_id, _sa_spawner,
-                                    stash_handle=bg_tid, k_conv_wire=_kcw, k_agent_wire=_kaw,
-                                )
-                            )
-                        else:
-                            # none：不唤醒，但把加密寄存键清掉（不会再用）
-                            _evict_spawner_keys_for_subagent(bg_tid)
-                        try:
-                            del_subagent_task_assoc(redis_client_user, user_id, bg_tid)
-                        except Exception:
-                            pass
+                        # Query, persist, notify and wake run in order in the detached completion handler.
+                        pass
                     else:
                         asyncio.create_task(
                             _maybe_spawn_background_run_for_task(
@@ -15930,7 +16107,12 @@ def to_sse(event: Any) -> str:
     if isinstance(e, _ev.Cancelled):
         return f"data: {json.dumps({'type': 'cancelled', 'done': True})}\n\n"
     if isinstance(e, _ev.Error):
-        return f"data: {json.dumps({'content': '', 'error': e.message, 'done': True})}\n\n"
+        from agent.tools.subagent.api import model_error_from_exception
+        payload: Dict[str, Any] = {'content': '', 'error': e.message, 'done': True}
+        terminal = model_error_from_exception(e.exc)
+        if terminal:
+            payload['terminal_error'] = terminal
+        return f"data: {json.dumps(payload)}\n\n"
     if isinstance(e, _ev.LLMStreamRetrying):
         # Issue #6：流中途断开自动重发。旧前端不识别该 type 会忽略 —— 复位半截
         # 气泡的渲染由 FlopsDesktop 侧 companion 改动消费。

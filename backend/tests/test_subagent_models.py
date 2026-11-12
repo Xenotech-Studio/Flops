@@ -1,0 +1,390 @@
+"""Catalog contracts and real product/executor wiring; no inference or user data."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import importlib.util
+import json
+import logging
+import os
+import shlex
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+import uuid
+import typing
+from datetime import datetime
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(relative, name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def api(monkeypatch):
+    module = load("backend/agent/tools/subagent/api.py", "model_api")
+    monkeypatch.setitem(sys.modules, "agent.tools.subagent.api", module)
+    return module
+
+
+@pytest.fixture
+def cli():
+    return load("FlopsDesktop/python_core/executor/cli_models.py", "cli_models")
+
+
+@pytest.fixture
+def errors():
+    return load("FlopsDesktop/python_core/executor/agent_errors.py", "agent_errors")
+
+
+def functions(relative, names, extra=None):
+    tree = ast.parse((ROOT / relative).read_text())
+    nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
+    assert {node.name for node in nodes} == set(names)
+    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes], type_ignores=[])
+    ast.fix_missing_locations(module)
+    scope = {"asyncio": asyncio, "json": json, "logging": logging, "uuid": uuid, "datetime": datetime}
+    scope.update({name: getattr(typing, name) for name in ("Any", "Dict", "List", "Optional", "cast")})
+    scope.update(extra or {})
+    exec(compile(module, str(ROOT / relative), "exec"), scope)
+    return SimpleNamespace(**scope)
+
+
+def rejected(model="gpt-6.1-sol"):
+    return {"code": "model_not_found", "message": f"HTTP400 invalid_request_error: The '{model}' model is not supported when using Codex with a ChatGPT account."}
+
+
+@pytest.mark.parametrize("model", ["gpt-5.3-codex", "gpt-6.1-sol"])
+def test_mac_error_shapes_enriched_and_rejected_ids_excluded(api, model):
+    original = {"ok": False, "exit_code": 1, "terminal_error": rejected(model)}
+    catalog = {"models": [{"id": model}, {"id": "gpt-6-astra"}], "status": "ok"}
+    query = AsyncMock(return_value=catalog)
+    result = asyncio.run(api.enrich_model_failure(original, requested_model=model, discover=query))
+    assert result["terminal_error"] == original["terminal_error"]
+    assert result["model_discovery"]["models"] == [{"id": "gpt-6-astra"}]
+    assert result["model_discovery"]["rejected_models"] == [model]
+    assert original.get("model_discovery") is None
+    query.assert_awaited_once()
+
+
+@pytest.mark.parametrize("message", [
+    "Model metadata for gpt-6.1-sol not found", "WARNING: Resuming with a different model",
+    "Your account is on hold", "Account has been deactivated", "Not logged in", "Authentication failed",
+    "Your account is suspended; model not found", "Account is frozen; invalid model",
+    "Insufficient quota", "Rate limit reached", "Insufficient balance", "Network error", "Connection timed out",
+])
+def test_non_model_failures_do_not_discover(api, message):
+    query = AsyncMock()
+    original = {"exit_code": 1, "ok": False, "error": message}
+    assert asyncio.run(api.enrich_model_failure(original, discover=query)) is original
+    query.assert_not_awaited()
+
+
+def test_launch_ack_or_recovered_error_not_terminal(api):
+    for result in ({"ok": True, "task_id": "synthetic", "terminal_error": rejected()},
+                   {"ok": True, "exit_code": 0, "terminal_error": rejected()}):
+        assert api.terminal_model_error(result) is None
+
+
+def test_stdout_text_and_reasoning_not_classified(api):
+    result = {"exit_code": 1, "stdout": json.dumps({"type": "item.completed", "item": {
+        "type": "reasoning", "text": "unsupported model"}})}
+    assert api.terminal_model_error(result) is None
+    result["stdout"] = "The 'gpt-test' model is not supported"
+    assert api.terminal_model_error(result) is None
+
+
+@pytest.mark.parametrize("kind", ["claude", "cursor", "codex", "flops"])
+def test_four_types_and_ids_are_unmodified(api, monkeypatch, kind):
+    model = "user-owner/provider/model-id" if kind == "flops" else "model-exact[1m]"
+    raw = {"models": [{"id": model, "display_name": "Name", "api_key": "do-not-forward"}], "status": "ok"}
+    monkeypatch.setattr(api, "_flops_models", lambda user: raw if user == "synthetic-user" else None)
+    query = AsyncMock(return_value=raw)
+    result = asyncio.run(api.discover_subagent_models(
+        agent_type=kind, user_id="synthetic-user", device_id="synthetic-device", cwd="/project", query_executor=query,
+        capabilities=[api.DISCOVERY_CAPABILITY]))
+    assert result["models"] == [{"id": model, "display_name": "Name"}]
+    assert result["source"]["entitlement_verified"] is False
+    assert result["device_id"] == (None if kind == "flops" else "synthetic-device")
+    if kind == "flops":
+        query.assert_not_awaited()
+    else:
+        query.assert_awaited_once_with({"agent_type": kind, "cwd": "/project", "refresh": False})
+
+
+@pytest.mark.parametrize("case,expected", [("old", "executor_upgrade_required"), ("offline", "executor_offline"),
+                                         ("shape", "executor_query_unsupported_or_failed"), ("timeout", "timeout")])
+def test_discovery_degradation(api, monkeypatch, case, expected):
+    monkeypatch.setattr(api, "DISCOVERY_TIMEOUT", .01)
+    async def slow(_):
+        await asyncio.sleep(5)
+    query = slow if case == "timeout" else None if case == "offline" else AsyncMock(return_value={"error": "Unknown tool"})
+    result = asyncio.run(api.discover_subagent_models(agent_type="codex", user_id="test-user", device_id="test-device",
+                                                     capabilities=[] if case == "old" else None, query_executor=query))
+    assert result["models"] == []
+    assert result["discovery_error"] == expected
+
+
+def test_discovery_exception_preserves_original(api):
+    result = asyncio.run(api.enrich_model_failure({"ok": False, "error": rejected()},
+                        discover=AsyncMock(side_effect=RuntimeError("secret=must-not-echo"))))
+    assert result["error"] == rejected()
+    assert result["model_discovery"]["discovery_error"] == "query_failed"
+    assert "must-not-echo" not in json.dumps(result)
+
+
+def test_recent_rejection_is_scoped_and_expires(api, monkeypatch):
+    api.remember_rejections(("u", "codex", "device", "/project"), {"rejected"})
+    query = AsyncMock(return_value={"models": [{"id": "rejected"}, {"id": "good"}]})
+    def run(user="u"):
+        return asyncio.run(api.discover_subagent_models(agent_type="codex", user_id=user, device_id="device",
+                                                       cwd="/project", query_executor=query))
+    assert run()["models"] == [{"id": "good"}]
+    assert len(run("other-user")["models"]) == 2
+    monkeypatch.setattr(api.time, "monotonic", lambda: 10**12)
+    assert len(run()["models"]) == 2
+
+
+def test_cli_terminal_error_ignores_reasoning_and_preserves_long_message(errors):
+    error = rejected()
+    error["message"] += " diagnostic" * 300
+    raw = "\n".join(map(json.dumps, [{"type": "item.completed", "item": {"type": "reasoning", "text": "PRIVATE"}},
+                                 {"type": "turn.failed", "error": error}]))
+    assert errors.terminal_error(raw, "WARN Model metadata not found", 1) == error
+    assert errors.terminal_error(raw, "", 0) == error
+    assert errors.terminal_error(raw + '\n' + json.dumps({"type": "turn.completed"}), "", 0) is None
+    assert "PRIVATE" not in json.dumps(errors.terminal_error(raw, "", 1))
+    assert len(error["message"]) > 400
+
+
+def test_claude_account_on_hold_stays_error_without_model_query(errors, api):
+    obj = {"type": "result", "is_error": True, "result": "Your account is on hold. Please contact support."}
+    error = errors.error_from_event(obj)
+    query = AsyncMock()
+    result = asyncio.run(api.enrich_model_failure({"exit_code": 1, "terminal_error": error}, discover=query))
+    assert result["terminal_error"]["message"] == obj["result"]
+    query.assert_not_awaited()
+
+
+def test_redaction_and_error_whitelist(errors):
+    error = errors.clean_error({"message": "invalid model; api_key=example-secret Bearer example-token", "headers": {"authorization": "NEVER"}})
+    assert "example-secret" not in json.dumps(error)
+    assert "example-token" not in json.dumps(error)
+    assert "headers" not in error
+
+
+class FakeSession:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.requests = []
+    def send(self, request):
+        self.requests.append(request)
+    def response(self, _id, **kwargs):
+        return next(self.responses)
+
+
+def test_codex_official_model_field_pagination_and_no_inference(cli):
+    session = FakeSession([{}, {"data": [{"id": "ui-id", "model": "exact-cli-id", "displayName": "Readable"}], "nextCursor": "next"},
+                           {"data": [{"model": "another"}], "nextCursor": None}])
+    rows, truncated = cli.codex_models(session)
+    assert [row["id"] for row in rows] == ["exact-cli-id", "another"]
+    assert not truncated
+    assert [x["method"] for x in session.requests] == ["initialize", "initialized", "model/list", "model/list"]
+    assert session.requests[-1]["params"]["cursor"] == "next"
+
+
+def test_claude_control_query_only_and_cursor_empty(cli):
+    session = FakeSession([{"models": [{"value": "opus", "displayName": "Opus"}]}])
+    rows, truncated = cli.claude_models(session)
+    assert rows == [{"id": "opus", "display_name": "Opus"}]
+    assert len(session.requests) == 1 and session.requests[0]["request"]["subtype"] == "initialize"
+    assert cli.parse_cursor_models("\x1b[2KNo models available for this account.\n") == ([], False)
+    with pytest.raises(cli.DiscoveryError):
+        cli.parse_cursor_models("A new unsupported display format")
+
+
+def test_cli_timeout_and_output_limit_reap_only_owned_process(cli, tmp_path):
+    session = cli.Session([sys.executable, "-c", "import time;time.sleep(10)"], str(tmp_path), dict(os.environ), .05)
+    try:
+        with pytest.raises(cli.DiscoveryError, match="timeout"):
+            session.line()
+    finally:
+        session.close()
+    assert session.proc.poll() is not None
+    session = cli.Session([sys.executable, "-c", "print('x'*1100000)"], str(tmp_path), dict(os.environ), 2)
+    try:
+        with pytest.raises(cli.DiscoveryError, match="output_limit"):
+            session.line()
+    finally:
+        session.close()
+    assert session.proc.poll() is not None
+
+
+def test_legacy_error_and_unsupported_executor_preserve_terminal_error(api, errors):
+    item = {"type": "item.completed", "item": {"type": "error", **rejected()}}
+    result = {"exit_code": 1, "log_tail": json.dumps(item), "log_tail_truncated": True}
+    query = AsyncMock(return_value=api.discovery_failure("codex", "old-device", "executor_upgrade_required"))
+    enriched = asyncio.run(api.enrich_model_failure(result, discover=query))
+    assert enriched["terminal_error"]["message"] == rejected()["message"]
+    assert enriched["model_discovery"]["discovery_error"] == "executor_upgrade_required"
+    assert errors.error_from_event(item)["message"] == rejected()["message"]
+
+
+def test_flops_membership_not_limited_to_visible_page(api, monkeypatch):
+    monkeypatch.setattr(api, "_flops_models", lambda user: {"models": [{"id": f"owner/provider/{i}"} for i in range(150)]})
+    assert asyncio.run(api.flops_model_enabled("synthetic", "owner/provider/149")) is True
+    assert asyncio.run(api.flops_model_enabled("synthetic", "provider/149")) is False
+
+
+def test_subagent_schema_registration_and_start_continue_roundtrip():
+    tree = ast.parse((ROOT / "backend/agent/tools/tool_defs.py").read_text())
+    schema = next(ast.literal_eval(n) for n in ast.walk(tree) if isinstance(n, ast.Dict)
+                  and any(isinstance(x, ast.Constant) and x.value == "subagent_list_models" for x in ast.walk(n))
+                  and any(isinstance(k, ast.Constant) and k.value == "function" for k in n.keys))
+    props = schema["function"]["parameters"]["properties"]
+    assert props["agent_type"]["enum"] == ["claude", "cursor", "codex", "flops"]
+    assert set(props) == {"agent_type", "device_id", "cwd", "refresh"}
+    domain = next(n for n in tree.body if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "LOCAL_EXECUTOR_TOOLS_BY_DOMAIN" for t in n.targets))
+    assert "subagent_list_models" in ast.literal_eval(domain.value)["/tools/subagent"]
+    scope = functions("backend/agent/tools/tool_routing.py", ["_subagent_translate_to_executor", "_subagent_track", "_subagent_agent_type"],
+                      {"SUBAGENT_TYPES": {kind: {"executor_run_tool": "local_"+kind+"_agent"} for kind in ("claude", "cursor", "codex")}})
+    for kind in ("claude", "cursor", "codex"):
+        for tool in ("subagent_start", "subagent_continue"):
+            for track in ("sync", "notify", "none"):
+                _, args = scope._subagent_translate_to_executor(tool, {"agent_type": kind, "model": "model-exact", "track": track})
+                assert args["model"] == "model-exact"
+                assert bool(args.get("background")) == (track != "sync")
+    name, args = scope._subagent_translate_to_executor("subagent_list_models", {"agent_type": "codex", "cwd": "/p", "refresh": True})
+    assert name == "local_subagent_list_models" and args == {"agent_type": "codex", "cwd": "/p", "refresh": True}
+
+
+@pytest.mark.parametrize("kind", ["claude", "cursor", "codex"])
+@pytest.mark.parametrize("resume", [None, "same-session"])
+def test_exact_id_reaches_cli_model_argument(kind, resume):
+    name = f"_build_{kind}_agent_shell_command"
+    scope = functions("FlopsDesktop/python_core/shared/service/runtime_service.py", [name],
+                      {"os": os, "sys": SimpleNamespace(platform="linux"), "shlex": shlex})
+    args = {"exe": kind, "model": "provider/model-exact", "resume_session_id": resume, "prompt": "synthetic test"}
+    if kind != "claude":
+        args["sub"] = ["exec"] if kind == "codex" else []
+    if kind == "codex":
+        args["cwd"] = "/project"
+    argv = shlex.split(getattr(scope, name)(**args))
+    index = argv.index("-m" if kind == "codex" else "--model")
+    assert argv[index + 1] == "provider/model-exact"
+    if resume:
+        assert resume in argv
+
+
+def test_queryable_task_failure_uses_shared_entry_and_keeps_rpc_ok_distinct(api):
+    assoc = {"kind": "codex", "track": "none", "device_id": "target", "cwd": "/p",
+             "requested_model": "gpt-6.1-sol", "spawner_conversation_id": "parent"}
+    stored = {"task": assoc}
+    discovery = AsyncMock(return_value={"models": [{"id": "gpt-6.1-sol"}, {"id": "gpt-6-astra"}]})
+    scope = functions("server.py", ["_enrich_subagent_model_failure", "_subagent_task_result_with_models"], {
+        "redis_client_user": object(), "_discover_subagent_models_on_device": discovery,
+        "get_subagent_task_assoc": lambda r,u,t: stored.get(t),
+        "set_subagent_task_assoc": lambda r,u,t,value: stored.update({t:value}),
+    })
+    result = asyncio.run(scope._subagent_task_result_with_models("u", "task", {
+        "ok": True, "status": "finished", "exit_code": 1, "terminal_error": rejected()}))
+    assert result["ok"] is True and result["exit_code"] == 1
+    assert result["model_discovery"]["models"] == [{"id": "gpt-6-astra"}]
+    discovery.assert_awaited_once_with("u", "parent", "codex", "target", "/p", True)
+    again = asyncio.run(scope._subagent_task_result_with_models("u", "task", {"ok": True, "exit_code": 1}))
+    assert again["model_discovery"] == result["model_discovery"]
+    discovery.assert_awaited_once()
+
+
+@pytest.mark.parametrize("track", ["notify", "none"])
+def test_background_store_event_and_wake_order(api, track):
+    events, stored, order = [], {}, []
+    assoc = {"kind": "codex", "session_id": "session", "spawner_conversation_id": "conversation", "device_id": "device", "track": track}
+    rich = {"terminal_error": rejected(), "model_discovery": {"models": [{"id": "valid"}], "status": "ok"}}
+    async def enrich(data, *args):
+        order.append("discover")
+        return {**data, **rich}
+    async def wake(*args, **kwargs):
+        order.append("wake")
+    def push(*args):
+        order.append("push")
+        events.append(args[-1])
+    scope = functions("server.py", ["_subagent_cli_task_finished_with_models", "_subagent_cli_task_finished_push", "_subagent_saved_failure"], {
+        "_enrich_subagent_model_failure": enrich, "redis_client_user": object(),
+        "set_subagent_task_assoc": lambda r,u,t,a: stored.update({t:a}),
+        "get_subagent_task_assoc": lambda r,u,t: stored.get(t),
+        "get_subagent_session": lambda *args: {}, "upsert_subagent_session": Mock(),
+        "reap_subagent_session_running_tasks": Mock(), "push_pending_task_event": push,
+        "_wake_spawner_for_subagent": wake, "_evict_spawner_keys_for_subagent": Mock(),
+        "task_origin": lambda *args: {},
+    })
+    asyncio.run(scope._subagent_cli_task_finished_with_models("user", "task", assoc,
+                {"status": "exited", "exit_code": 1, "log_tail": "Warning " * 1000}))
+    assert scope._subagent_saved_failure("user", task_id="task") == rich
+    if track == "notify":
+        assert order == ["discover", "push", "wake"]
+        assert events[0]["terminal_error"] == rich["terminal_error"]
+        assert events[0]["model_discovery"] == rich["model_discovery"]
+        assert events[0]["agent_ok"] is False and len(events[0]["summary"]) == 400
+    else:
+        assert not events and order == ["discover"]
+
+
+def test_notification_does_not_clip_rich_error():
+    formatter = functions("backend/agent/conversation_system/task_events.py", ["_format_subagent_done_as_meta_user_content"])
+    message = rejected()["message"] + " detail" * 400
+    event = {"subagent_kind": "codex", "session_id": "s", "status": "failed", "exit_code": 1,
+             "summary": "x" * 400, "terminal_error": {"message": message}, "model_discovery": {"models": [{"id": "exact"}]}}
+    text = formatter._format_subagent_done_as_meta_user_content(event)
+    assert message in text and '"id": "exact"' in text
+
+
+def test_flops_reads_only_terminal_run_errors(api):
+    chunks = [json.dumps({"type": "thinking", "content": "PRIVATE"}),
+              'data: ' + json.dumps({"done": True, "error": rejected()["message"]}) + '\n\n']
+    assert api.run_failure_from_chunks(chunks)["message"] == rejected()["message"]
+    assert "PRIVATE" not in json.dumps(api.run_failure_from_chunks(chunks))
+
+
+def test_executor_wrapper_preserves_original_signature_and_offline_status(api):
+    inner = AsyncMock(return_value={"success": False, "error_code": "executor_offline", "error": "offline", "device_id": "target"})
+    scope = functions("server.py", ["_execute_via_executor"], {"_execute_via_executor_inner": inner})
+    result = asyncio.run(scope._execute_via_executor(None, function_name="subagent_list_models", arguments={"agent_type": "codex"},
+                                                    tool_domains=["/tools/subagent"], user_id="u", conversation_id="c"))
+    assert result["discovery_error"] == "executor_offline" and result["models"] == []
+    assert result["device_id"] == "target" and result["error"] == "offline"
+
+
+def test_server_query_reuses_recorded_tool_task_and_actual_device(api):
+    send = AsyncMock(return_value={"models": [{"id": "exact"}], "device_id": "untrusted-value", "status": "ok"})
+    redis = SimpleNamespace(get=lambda key: json.dumps({"capabilities": [api.DISCOVERY_CAPABILITY]}))
+    scope = functions("server.py", ["_discover_subagent_models_on_device"], {
+        "redis_client_user": redis, "_executor_online_state": lambda rec: {"online": True},
+        "_send_run_tool_and_wait_stream": send,
+    })
+    result = asyncio.run(scope._discover_subagent_models_on_device("u", "c", "codex", "selected-device", "/p",
+                                                                 query_task_id="registered-tool-task"))
+    assert result["device_id"] == "selected-device" and result["models"] == [{"id": "exact"}]
+    assert send.await_args.kwargs["task_id"] == "registered-tool-task"
+    assert send.await_args.kwargs["tool_name"] == "local_subagent_list_models"
+
+
+def test_executor_finished_fields_include_false_and_error():
+    tree = ast.parse((ROOT / "FlopsDesktop/python_core/executor/bg_task_registry.py").read_text())
+    node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_subagent_fields")
+    node.decorator_list = []
+    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), node], type_ignores=[])
+    ast.fix_missing_locations(module)
+    scope = {}
+    exec(compile(module, "bg_fields", "exec"), scope)
+    result = scope["_subagent_fields"]({"kind": "subagent", "agent_ok": False, "terminal_error": rejected()})
+    assert result["agent_ok"] is False and result["terminal_error"] == rejected()
