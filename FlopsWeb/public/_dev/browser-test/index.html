@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <link rel="icon" href="data:,">
+  <title>CoBrowser 浏览器测试 · Flops</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #203047; background: #f3f6fa; line-height: 1.6; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main { max-width: 960px; margin: auto; padding: 32px 20px 64px; }
+    h1 { margin: 0 0 8px; font-size: 1.8rem; }
+    h2 { margin: 0 0 12px; font-size: 1.2rem; }
+    h3 { margin: 0 0 8px; font-size: 1.05rem; }
+    p { margin: 8px 0 16px; }
+    .muted { color: #54647b; }
+    .notice { border-left: 4px solid #6a80a3; padding-left: 14px; }
+    .panel { margin-top: 20px; padding: 24px; background: white; border: 1px solid #d9e1ec; border-radius: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+    .case { padding: 16px; background: #f7f9fc; border-radius: 8px; }
+    button, input, textarea, select { font: inherit; }
+    button { cursor: pointer; border: 1px solid #b9c6d9; border-radius: 6px; padding: 8px 14px; background: white; color: #203047; }
+    button:hover { background: #eaf0fa; }
+    .primary { background: #245acc; color: white; border-color: #245acc; }
+    .primary:hover { background: #1947aa; }
+    :focus-visible { outline: 3px solid #e4a32b; outline-offset: 3px; }
+    label { display: block; margin: 12px 0 5px; }
+    input[type="text"], textarea, select { width: 100%; border: 1px solid #b9c6d9; border-radius: 6px; padding: 8px; background: white; color: #203047; }
+    textarea { min-height: 100px; resize: vertical; }
+    input[type="checkbox"] { width: 18px; height: 18px; vertical-align: middle; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 16px 0; }
+    a { color: #174db7; text-underline-offset: 3px; }
+    output, pre { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; margin: 12px 0 0; background: #edf2fa; border-radius: 6px; font-family: ui-monospace, monospace; }
+    #event-log { padding-left: 24px; max-height: 320px; overflow: auto; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .9rem; }
+    #event-log li { padding: 5px 0; }
+    .backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 20px; background: #15233ab3; }
+    .modal { width: min(100%, 480px); max-height: 90vh; overflow: auto; background: white; border-radius: 12px; padding: 28px; box-shadow: 0 16px 60px #0004; }
+    @media (max-width: 480px) { main { padding: 20px 12px 40px; } .panel { padding: 18px; } }
+  </style>
+</head>
+<body>
+  <main id="test-content">
+    <header>
+      <p class="muted">Flops · 手动测试页</p>
+      <h1>CoBrowser 浏览器测试</h1>
+      <p>仅点击按钮才会弹窗。所有示例只在当前页面运行，不提交业务数据，不读取凭据，不请求权限、摄像头或剪贴板。</p>
+      <p class="notice muted">隐藏路径不是鉴权机制。本页沿用站点现有静态页面访问策略，不另设账号或凭证。请只输入测试文本。</p>
+      <noscript><p>请启用 JavaScript 后测试按钮；页面本身没有外部依赖。</p></noscript>
+    </header>
+
+    <section class="panel" aria-labelledby="native-title">
+      <h2 id="native-title">1. 浏览器原生 JavaScript 弹窗</h2>
+      <p class="muted">这些按钮直接调用标准 window.alert / confirm / prompt。原生弹窗不属于网页 DOM；浏览器可能限制或抑制弹窗。</p>
+      <div class="grid">
+        <article class="case">
+          <h3>alert · 提示</h3>
+          <p>只有确认按钮，返回 undefined。</p>
+          <button id="alert-button" type="button" class="primary">触发 alert</button>
+          <output id="alert-result" aria-live="polite">尚未触发</output>
+        </article>
+        <article class="case">
+          <h3>confirm · 确认</h3>
+          <p>确认返回 true，取消返回 false。</p>
+          <button id="confirm-button" type="button" class="primary">触发 confirm</button>
+          <output id="confirm-result" aria-live="polite">尚未触发</output>
+        </article>
+        <article class="case">
+          <h3>prompt · 输入</h3>
+          <p>确认返回字符串；空输入是 ""，取消是 null。</p>
+          <button id="prompt-button" type="button" class="primary">触发 prompt</button>
+          <output id="prompt-result" aria-live="polite">尚未触发</output>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="modal-title">
+      <h2 id="modal-title">2. 网站自绘 HTML modal</h2>
+      <p class="muted">由网页 HTML/CSS 绘制，属于 DOM，不调用原生 JS dialog。可用按钮、遮罩或 Esc 关闭。</p>
+      <button id="modal-button" type="button">打开 HTML modal</button>
+      <output id="modal-result" aria-live="polite">尚未打开</output>
+    </section>
+
+    <section id="forms" class="panel" aria-labelledby="form-title">
+      <h2 id="form-title">3. 基本表单</h2>
+      <form id="test-form" autocomplete="off">
+        <label for="text-input">单行输入框</label>
+        <input id="text-input" type="text" placeholder="输入测试文本" autocomplete="off">
+        <label for="textarea-input">多行 textarea</label>
+        <textarea id="textarea-input" placeholder="可输入多行测试文本"></textarea>
+        <label for="select-input">下拉 select</label>
+        <select id="select-input">
+          <option value="">请选择</option>
+          <option value="alpha">选项甲（alpha）</option>
+          <option value="beta">选项乙（beta）</option>
+        </select>
+        <label for="checkbox-input"><input id="checkbox-input" type="checkbox"> 勾选测试 checkbox</label>
+        <div class="actions">
+          <button type="submit">读取表单值（仅本页）</button>
+          <button type="reset">重置表单</button>
+        </div>
+      </form>
+      <output id="form-result" aria-live="polite">尚未读取</output>
+    </section>
+
+    <section id="navigation" class="panel" aria-labelledby="navigation-title">
+      <h2 id="navigation-title">4. 跳转、新标签与刷新</h2>
+      <p>链接均停留在本测试页。普通跳转和新标签通过查询参数区分来路，可测试浏览器后退；刷新会清空本页结果并恢复表单默认值。</p>
+      <div class="actions">
+        <a href="?visit=normal#navigation">普通跳转到本页</a>
+        <a href="?visit=tab#navigation" target="_blank" rel="noopener noreferrer">在新标签打开本页</a>
+        <a href="#forms">页内跳转到表单</a>
+        <button id="reload-button" type="button">刷新并重新测试</button>
+      </div>
+      <p id="visit-status" role="status">当前：直接访问测试页</p>
+    </section>
+
+    <section class="panel" aria-labelledby="log-title">
+      <h2 id="log-title">5. 时间日志</h2>
+      <p class="muted">时间使用 ISO 8601（UTC），最新记录在上，最多保留 100 条；仅存在本页内存中。</p>
+      <button id="clear-log-button" type="button">清空本页日志</button>
+      <ol id="event-log" aria-label="操作日志" aria-live="polite"></ol>
+    </section>
+  </main>
+
+  <div id="html-modal" class="backdrop" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="html-modal-title" aria-describedby="html-modal-description">
+      <h2 id="html-modal-title">这是网站自绘 HTML modal</h2>
+      <p id="html-modal-description">此窗口是普通网页元素，用于与 alert、confirm、prompt 的原生弹窗区分。确认和取消仅更新页面文字。</p>
+      <div class="actions">
+        <button id="modal-cancel-button" type="button">取消 HTML modal</button>
+        <button id="modal-confirm-button" type="button" class="primary">确认 HTML modal</button>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    'use strict';
+    const byId = (id) => document.getElementById(id);
+    const logList = byId('event-log');
+
+    function log(action, detail) {
+      const time = new Date().toISOString();
+      const item = document.createElement('li');
+      item.textContent = `${time} · ${action}：${detail}`;
+      logList.prepend(item);
+      if (logList.children.length > 100) logList.lastElementChild.remove();
+      return time;
+    }
+
+    function result(id, action, detail) {
+      const time = log(action, detail);
+      byId(id).textContent = `${detail}\n时间：${time}`;
+    }
+
+    byId('alert-button').addEventListener('click', () => {
+      log('alert', '调用 window.alert');
+      const value = window.alert('这是原生 alert 测试。点击确定返回测试页。');
+      result('alert-result', 'alert 返回', `${String(value)}（调用已返回，无取消返回值）`);
+    });
+
+    byId('confirm-button').addEventListener('click', () => {
+      log('confirm', '调用 window.confirm');
+      const value = window.confirm('这是原生 confirm 测试。请选择确定或取消，不会执行业务操作。');
+      result('confirm-result', 'confirm 返回', `${value}（${value ? '确认' : '取消'}）`);
+    });
+
+    byId('prompt-button').addEventListener('click', () => {
+      log('prompt', '调用 window.prompt');
+      const value = window.prompt('这是原生 prompt 测试。可输入文本、清空后确认，或点击取消。', '测试文本');
+      const detail = value === null ? 'null（取消）'
+        : `${JSON.stringify(value)}（${value === '' ? '确认，空字符串' : '确认，字符串'}）`;
+      result('prompt-result', 'prompt 返回', detail);
+    });
+
+    const modal = byId('html-modal');
+    const main = byId('test-content');
+    const modalCancel = byId('modal-cancel-button');
+    const modalConfirm = byId('modal-confirm-button');
+
+    byId('modal-button').addEventListener('click', () => {
+      modal.hidden = false;
+      main.inert = true;
+      modalCancel.focus();
+      result('modal-result', 'HTML modal', '已打开（网页 DOM 元素）');
+    });
+
+    function closeModal(reason) {
+      modal.hidden = true;
+      main.inert = false;
+      byId('modal-button').focus();
+      result('modal-result', 'HTML modal', reason);
+    }
+
+    modalCancel.addEventListener('click', () => closeModal('取消（HTML 按钮）'));
+    modalConfirm.addEventListener('click', () => closeModal('确认（HTML 按钮）'));
+    modal.addEventListener('click', (event) => {
+      if (event.target === modal) closeModal('关闭（点击遮罩）');
+    });
+    modal.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeModal('关闭（Esc）');
+      } else if (event.key === 'Tab') {
+        if (event.shiftKey && document.activeElement === modalCancel) {
+          event.preventDefault();
+          modalConfirm.focus();
+        } else if (!event.shiftKey && document.activeElement === modalConfirm) {
+          event.preventDefault();
+          modalCancel.focus();
+        }
+      }
+    });
+
+    const form = byId('test-form');
+    // 覆盖浏览器在刷新时恢复的表单值，让每次加载都能从默认状态重测。
+    form.reset();
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const values = {
+        input: byId('text-input').value,
+        textarea: byId('textarea-input').value,
+        select: byId('select-input').value,
+        checkbox: byId('checkbox-input').checked,
+      };
+      result('form-result', '读取表单', JSON.stringify(values, null, 2));
+    });
+    form.addEventListener('reset', () => result('form-result', '表单', '已恢复默认值'));
+
+    byId('reload-button').addEventListener('click', () => window.location.reload());
+    byId('clear-log-button').addEventListener('click', () => logList.replaceChildren());
+    const visit = new URLSearchParams(window.location.search).get('visit');
+    if (visit === 'normal' || visit === 'tab') {
+      byId('visit-status').textContent = `当前：${visit === 'normal' ? '普通跳转' : '新标签链接'}到达测试页`;
+    }
+  </script>
+</body>
+</html>
