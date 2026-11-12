@@ -154,20 +154,18 @@ if [ "$CI" -eq 0 ]; then
   fi
 fi
 
-# ── 文档引用校验：docs/**/*.md 里 [`片段`](路径#L行号) 的行号是否漂移（单一事实源 scripts/check_doc_refs.py）。
-#    pre-commit 已跑同一脚本，但 git pull --rebase / timechecker fix 重放提交走 sequencer、不触发 pre-commit，
-#    server.py 等被改后 docs 行号会静默漂到 CI 才炸（09-17 起连续 5 个 bump 提交 doc-refs 全红）。
-#    口径：查的是工作树（与 pre-commit 同口径），不读 stdin 快照、不按 push 范围逐 commit 查。
-#    rebase / timechecker fix 之后工作树是干净的，工作树 == 待推 HEAD，正好覆盖目标场景；
-#    工作树有未提交改动时查的是 WIP 状态，可能早于 commit 一步报出漂移——修法相同，不算误拦。
-#    CI 模式不跑：CI 已有独立 doc-refs workflow。
 if [ "$CI" -eq 0 ] && [ -f "$TOP/scripts/check_doc_refs.py" ]; then
-  if ! python3 "$TOP/scripts/check_doc_refs.py" </dev/null >&2; then
-    echo "" >&2
-    echo "✗ 文档引用校验未通过 —— 多半是 git pull --rebase / timechecker fix 重放提交时绕过了 pre-commit，行号漂了。" >&2
-    echo "  修法: python3 scripts/check_doc_refs.py --fix && git add docs/ && git commit（或 --amend）后重新 push。" >&2
-    exit 1
-  fi
+  DOC_REFS_CHECKED=""
+  while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$ZERO" ] && continue
+    case " $DOC_REFS_CHECKED " in *" $local_sha "*) continue ;; esac
+    DOC_REFS_CHECKED="$DOC_REFS_CHECKED $local_sha"
+    if ! python3 "$TOP/scripts/check_doc_refs.py" --revision "$local_sha" </dev/null >&2; then
+      echo "✗ 待推提交 $local_sha 的文档引用校验未通过。" >&2
+      echo "  请修复并提交对应引用后重试；工作树与暂存区未被改写。" >&2
+      exit 1
+    fi
+  done <"$PUSH_STDIN"
 fi
 
 exit 0

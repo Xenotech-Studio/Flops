@@ -14,6 +14,7 @@
 - 指向 git 子模块内的路径一律跳过并汇总提示（父仓无法可靠校验）。
 
 扫描范围：docs/**/*.md、backend/flops_agent/docs/**/*.md。pre-commit 与 CI 共用本脚本。
+pre-push 使用 --revision <commit> 校验待推提交的只读导出，不检查或改写他人工作树/索引。
 退出码：0 通过；1 有失败（逐条打印 md:行号 → 原因）。
 """
 from __future__ import annotations
@@ -21,7 +22,9 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,10 +77,39 @@ def _in_submodule(path: Path, subs: list[Path]) -> bool:
     return False
 
 
+def check_revision(revision: str) -> int:
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"],
+            text=True,
+        ).strip()
+        with tempfile.TemporaryDirectory(prefix="flops-docrefs-") as directory:
+            snapshot = Path(directory) / "tree"
+            snapshot.mkdir()
+            archive = Path(directory) / "snapshot.tar"
+            with archive.open("wb") as output:
+                subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", commit], stdout=output, check=True)
+            subprocess.run(["tar", "-xf", str(archive), "-C", str(snapshot)], check=True)
+            checker = snapshot / "scripts" / "check_doc_refs.py"
+            if not checker.is_file():
+                print(f"✗ 待推提交 {commit} 缺少 scripts/check_doc_refs.py", file=sys.stderr)
+                return 1
+            print(f"→ 文档引用校验（待推提交 {commit}）", flush=True)
+            return subprocess.run([sys.executable, str(checker)], cwd=snapshot, check=False).returncode
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"✗ 无法校验待推提交 {revision}: {error}", file=sys.stderr)
+        return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fix", action="store_true", help="按片段重算 #L 行号并回写 md")
+    ap.add_argument("--revision", help="只读校验指定提交快照，忽略工作树和暂存区改动")
     args = ap.parse_args()
+    if args.revision:
+        if args.fix:
+            ap.error("--revision 不能与 --fix 同用")
+        return check_revision(args.revision)
     subs = _submodule_paths()
     build_sources = _build_zone_sources()
     failures: list[str] = []
