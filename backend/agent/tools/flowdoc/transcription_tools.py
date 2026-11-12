@@ -9,6 +9,7 @@ import logging
 from typing import Any, Callable, Dict, cast
 
 import httpx
+from infra.device_attribution import origin_headers
 
 from agent.tools.output_truncate import truncate_tool_output
 from agent.tools.flowdoc.client import create_tree_item
@@ -127,7 +128,7 @@ async def _transcription_agent_post(
     url = f"{base_url.rstrip('/')}/api/transcription/agent/{path_suffix}"
     headers = {"Authorization": auth_header.strip(), "Content-Type": "application/json"}
     # FlowDoc 内部兄弟调用：强制直连，不读进程 proxy env（否则重演 502）
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False, headers=origin_headers()) as client:
         r = await client.post(url, headers=headers, json=json_body)
     try:
         return r.json()

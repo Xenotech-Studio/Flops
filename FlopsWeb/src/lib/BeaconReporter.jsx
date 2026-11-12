@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
 import { useAuthContext } from '../userSystem/app/context.jsx';
 import { getAccessToken } from '../userSystem/app/utils.js';
 import { beaconPing, beaconLeave } from './beacon';
+import { getBeaconDeviceId } from './deviceIdentity.js';
 
 /**
  * Beacon presence 上报器（Web，无渲染，headless）。
@@ -18,36 +19,7 @@ import { beaconPing, beaconLeave } from './beacon';
 const PLATFORM = 'web';
 const HEARTBEAT_MS = 30000;
 
-const DEVICE_ID_KEY = 'beaconDeviceId';
 const DEVICE_NAME_KEY = 'deviceName';
-
-function randomUuid() {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID();
-    }
-  } catch (_e) {
-    /* fall through */
-  }
-  return `${Date.now().toString(16)}-${Math.floor(Math.random() * 1e12).toString(16)}`;
-}
-
-/** 读回已铸的 device_id，没有就生成 `web_<uuid>` 写回 localStorage。 */
-function mintDeviceId() {
-  try {
-    const existing = String(localStorage.getItem(DEVICE_ID_KEY) || '').trim();
-    if (existing) return existing;
-  } catch (_e) {
-    /* localStorage 不可用（隐私模式）：退回临时 id，本次会话内稳定即可 */
-  }
-  const id = `${PLATFORM}_${randomUuid()}`;
-  try {
-    localStorage.setItem(DEVICE_ID_KEY, id);
-  } catch (_e) {
-    /* ignore */
-  }
-  return id;
-}
 
 function readDeviceName() {
   try {
@@ -66,9 +38,6 @@ function currentVisibilityState() {
 export default function BeaconReporter() {
   const { authenticated } = useAuthContext();
 
-  // deviceId 铸一次即定；useState 惰性初始化只跑一遍，避免每次渲染重读/重写 localStorage。
-  const [deviceId] = useState(mintDeviceId);
-
   // authenticated 经 ref 读取：visibilitychange 回调据此决定要不要 ping，但不重挂监听。
   const authRef = useRef(authenticated);
   authRef.current = authenticated;
@@ -80,13 +49,13 @@ export default function BeaconReporter() {
       beaconPing({
         baseUrl: '', // Web 与 API 同源，相对路径即可
         token,
-        deviceId,
+        deviceId: getBeaconDeviceId(),
         platform: PLATFORM,
         deviceName: readDeviceName(),
         state: stateOverride || currentVisibilityState(),
       }).catch(() => {});
     },
-    [deviceId],
+    [],
   );
 
   // 心跳：随登录而起、登出而停。
@@ -115,11 +84,11 @@ export default function BeaconReporter() {
     const onPageHide = () => {
       const token = getAccessToken();
       if (!token) return; // 未登录：没上报过，也无从 leave
-      beaconLeave({ baseUrl: '', token, deviceId }).catch(() => {});
+      beaconLeave({ baseUrl: '', token, deviceId: getBeaconDeviceId() }).catch(() => {});
     };
     window.addEventListener('pagehide', onPageHide);
     return () => window.removeEventListener('pagehide', onPageHide);
-  }, [deviceId]);
+  }, []);
 
   return null;
 }

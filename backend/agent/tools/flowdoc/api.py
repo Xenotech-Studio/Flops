@@ -13,6 +13,7 @@ import os
 from typing import Optional, Dict
 
 import httpx
+from infra.device_attribution import origin_headers
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from urllib.parse import urlencode, quote
@@ -85,7 +86,7 @@ async def flowdoc_proxy_snapshot(
     headers = {"Content-Type": "application/octet-stream", "Authorization": auth_header}
     headers.update(_origin_device_headers(request))
     try:
-        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.post(url, content=body, headers=headers)
             if r.status_code != 200:
                 return JSONResponse(
@@ -124,7 +125,7 @@ async def flowdoc_proxy_get_snapshot(
         headers["Authorization"] = auth_header
     headers.update(_origin_device_headers(request))
     try:
-        async with httpx.AsyncClient(timeout=45.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=45.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.get(url, headers=headers)
             if r.status_code != 200:
                 return Response(
@@ -211,7 +212,7 @@ async def flowdoc_tree_api_proxy(
         if ct:
             headers["Content-Type"] = ct
     try:
-        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=60.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
@@ -256,7 +257,7 @@ async def flowdoc_paper_api_proxy(
     # translate-arxiv-html/stream 等是 SSE 长流，必须逐块转发，否则代理层缓冲整流会永久 pending
     if sub.startswith("translate-arxiv-html"):
         async def _sse_iter():
-            async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=None, trust_env=False, headers=origin_headers()) as client:
                 async with client.stream(
                     request.method, upstream, headers=headers, content=body
                 ) as r:
@@ -270,7 +271,7 @@ async def flowdoc_paper_api_proxy(
     # 抓取/重处理 arXiv HTML 可能较慢，长于文档树代理
     timeout = 300.0 if ("fetch-arxiv" in sub or "reprocess-arxiv" in sub) else 90.0
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
@@ -306,8 +307,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
     if not base_url:
         await websocket.close(code=1011, reason="FLOWDOC_API_BASE_URL not configured")
         return
-    # 发起方设备标识：WS 不能设自定义 header，故从入站 query 取、再以 query 透传给上游。
-    # 客户端暂未发送时为空（P0 只做服务端/网关接受与记录这一半），不影响连接。
+    # 浏览器 WebSocket API 通过 query 传来源；旧客户端缺失时保持未知。
     origin_device_id = _sanitize_origin_device_id(
         websocket.query_params.get(_ORIGIN_DEVICE_ID_QUERY)
     )
@@ -320,7 +320,7 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
 
     # 与 FlowDoc 用户系统互通：用 query 里的 Flops token 作为 Bearer 连 FlowDoc
     # websockets>=10 使用 extra_headers；误用 additional_headers 会落入 **kwargs 传到 asyncio.create_connection 并触发 TypeError，导致代理永远连不上 FlowDoc
-    extra_headers: Dict[str, str] = {}
+    extra_headers: Dict[str, str] = origin_headers()
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"
 
@@ -429,7 +429,7 @@ async def flowdoc_feishu_api_proxy(
     is_push = sub.endswith("/push") or sub.endswith("/push-all")
     timeout = 600.0 if is_push else 90.0
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
@@ -475,7 +475,7 @@ async def flowdoc_base_api_proxy(
         if ct:
             headers["Content-Type"] = ct
     try:
-        async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=90.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
@@ -547,7 +547,7 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
         return
 
     # Belt-and-suspenders: also send the Bearer header (harmless if the query wins).
-    extra_headers: Dict[str, str] = {}
+    extra_headers: Dict[str, str] = origin_headers()
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"
 

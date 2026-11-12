@@ -263,7 +263,7 @@ def _get_flowdoc_ws_url(  # pyright: ignore[reportUnusedFunction] —— 跨模�
     """从 FlowDoc HTTP base URL 得到 WebSocket URL。
 
     ``origin_device_id``：发起方设备标识。HTTP 侧走 ``X-Flops-Device-Id`` header，但
-    WebSocket 不能设自定义 header，故这里以 ``?origin_device_id=`` query 携带。刻意
+    浏览器 WebSocket API 不能设置自定义 header，故以 ``?origin_device_id=`` query 携带。刻意
     不叫 ``device_id`` —— 那个名字在工具调用链里表示「目标执行端」。空则不附加。"""
     base = (base_url or "").strip().rstrip("/")
     if base.startswith("https://"):
@@ -279,4 +279,3 @@ def _get_flowdoc_ws_url(  # pyright: ignore[reportUnusedFunction] —— 跨模�
     if dev:
         url += f"?origin_device_id={quote(dev, safe='')}"
     return url
-

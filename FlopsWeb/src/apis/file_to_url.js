@@ -1,6 +1,9 @@
 /**
  * 上传文件到 COS，返回 URL（与 FlowDoc 同源接口 POST /api/file_to_url）
  */
+import { getBeaconDeviceId } from '../lib/deviceIdentity.js'
+import { isFirstPartyApiUrl } from '../flowdoc-editor-core/deviceAttribution.js'
+
 export function uploadFileToURL(file, folder, callback, onProgress) {
   const url = '/api/file_to_url'
   const formData = new FormData()
@@ -48,6 +51,7 @@ export function uploadFileToURL(file, folder, callback, onProgress) {
   })
 
   xhr.open('POST', url)
+  xhr.setRequestHeader('X-Flops-Device-Id', getBeaconDeviceId())
   xhr.send(formData)
 }
 
@@ -71,7 +75,9 @@ export function uploadFileForChatApi(file, opts = {}, onProgress) {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', uploadUrl)
     const headers = { ...(opts?.headers || {}) }
+    const ownApi = isFirstPartyApiUrl(uploadUrl, ['https://flops.xenotech.studio'])
     for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'x-flops-device-id') continue
       if (v != null && String(v).length) {
         xhr.setRequestHeader(k, String(v))
       }
@@ -118,6 +124,7 @@ export function uploadFileForChatApi(file, opts = {}, onProgress) {
     xhr.addEventListener('abort', () => {
       reject(new Error('上传已取消'))
     })
+    if (ownApi) xhr.setRequestHeader('X-Flops-Device-Id', getBeaconDeviceId())
     xhr.send(fd)
   })
 }

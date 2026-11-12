@@ -17,6 +17,7 @@ import os
 from typing import Any, Dict, List, Optional, cast
 
 import httpx
+from infra.device_attribution import origin_headers
 
 def _load_flowdoc_api_base_url() -> str:
     try:
@@ -69,7 +70,7 @@ async def _call(
     """Issue one request to ``/api/base{path}`` and return the parsed JSON dict.
     Raises ``ApiError(status, detail)`` on any non-2xx response."""
     url = f"{_base(base_url)}{path}"
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         r = await client.request(
             method, url, headers=_headers(auth_header),
             params=params, json=json_body, timeout=timeout,

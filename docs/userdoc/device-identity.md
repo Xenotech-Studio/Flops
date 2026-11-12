@@ -6,7 +6,7 @@ section: build
 ---
 # 设备与身份
 
-Flops 用同一个 `device_id` 标识「哪台设备」。对话归属、工具调度、在线状态、协同编辑的溯源，都靠它回答「是哪里在操作」。这篇说明它从哪来、存在哪，以及几处副本之间的关系。
+Flops 复用各客户端已有的 `device_id` 记录操作来源。它标识安装或浏览器存储实例，不保证对应唯一物理机器。发起方与执行目标可以不同；归因不是授权，也不是不可伪造的审计凭证。
 
 ## 只有一个 ID
 
@@ -35,7 +35,7 @@ Flops 用同一个 `device_id` 标识「哪台设备」。对话归属、工具�
 ① 铸造      config.json                          dev_{uuid4().hex}
 ② 单向拷贝   会话对象 → session.json               登录时从 config.json 拷入，永不反向
 ③ 执行端表    local_executor:{user_id}:{device_id}  注册时读 config.json
-④ 在线状态    presence:{user_id}:{device_id}        心跳读会话对象里的副本
+④ 在线状态    presence:{user_id}:{device_id}        读取时以 config.json 校正会话副本
 ```
 
 `config.json` 是权威来源；`session.json` 是登录凭据包（`user_id` / `access_token` / `server_base_url` / `device_id` / 本机主密钥），不是长连接状态——WebSocket 连接只在运行时存在，不落盘。
@@ -47,12 +47,14 @@ Flops 用同一个 `device_id` 标识「哪台设备」。对话归属、工具�
 ② 在线状态    presence:{user_id}:{device_id}        心跳读 localStorage
 ```
 
-浏览器没有文件系统，也没有执行端身份，因此只有一处副本。清空站点数据、换浏览器或换设备都会得到新的 `device_id`；无痕模式下 localStorage 不可用，会退化为仅本次会话有效的临时 ID。
+Web 的 API 请求与心跳复用 `beaconDeviceId`。清空站点数据、换浏览器或换设备会得到新的 ID；存储不可用时退化为仅本次页面有效的临时 ID。这是浏览器实例身份，不能据此认定物理机器。
+
+独立 FlowDoc / FlowTask 优先复用本站 `beaconDeviceId`，否则复用已有的 `flowdoc_device_instance_id` / `flowtask_device_instance_id`；两者都没有才持久化一个 `web_...`。各站点的浏览器存储相互隔离，不承诺跨站同 ID。共享编辑器只接收宿主注入的 getter，不另造编辑器归因 ID；现有协作 peers 的实例键及合并方式不变。
 
 ### Mobile（iOS / Android）
 
 ```
-① 铸造      AsyncStorage["clientInstanceId"]      生成一次 uuid
+① 铸造      AsyncStorage["@FlopsMobile/flowtask_client_instance_id"] 生成一次 uuid
 ② 在线状态    presence:{user_id}:{device_id}        {platform}_{clientInstanceId}
 ```
 
@@ -77,9 +79,9 @@ Flops 用同一个 `device_id` 标识「哪台设备」。对话归属、工具�
 
 桌面端有两处服务端副本，它们的一致性由客户端保证：两条读路径最终都源自同一个本地文件。服务端之间没有交叉校验——在线状态只校验格式，不核对执行端表。
 
-因此存在两类漂移：
+需区分两种情况：
 
-**同一台设备在两表里分裂。** 内核的 `config.json` 被重建，而会话文件仍持有旧的 `device_id` 时，执行端表记下新 ID、在线状态报旧 ID。触发场景包括重装、更换运行用户、容器重建。会话对象里的 ID 只在为空时才会从 `config.json` 回填，非空但过期的值不会被纠正。
+**过期会话副本。** 桌面端两条会话读取路径都用 `config.json` 校正 `session.device_id`，包括非空但过期的值；不是只补空值。旧版客户端仍可能漂移，源码已修复不等于用户运行中的旧二进制已经更新。
 
 **同一台设备换了 ID。** Web 清缓存、Mobile 重装、桌面端删除配置，都会铸出新 ID。历史记录里的旧 ID 无法自动关联回来。
 
@@ -95,17 +97,25 @@ X-Flops-Device-Id: dev_1a2b3c4d…
 
 **值的语义是发起方**（谁在操作），不是目标执行端。两者在多数时候指向同一台机器，但委托场景会分裂：A 设备的会话让 B 设备执行命令时，发起方是 A、目标端是 B。
 
-**谁发**：桌面端、Web、Mobile 的 API 客户端在构造请求头时统一带上本机 `device_id`。桌面端目前覆盖会话布局、文档工作区、远程麦克风、FlowTask 接入与 CoWriter 直连。
+**谁发**：Flops Web、Mobile、独立 FlowDoc / FlowTask 的自家 API 客户端集中补头。共享编辑器在连接、重连、手动/自动快照发送时重新读取注入的权威 getter，不依赖过期 session 闭包。第三方 API 不加此头；携带归因头的 fetch 不自动跟随重定向，以免把身份转发到第三方。桌面端由宿主从当前 config 注入，具体运行版本需单独验收，不能由共享库发布状态推断。
 
-**谁收**：服务端在执行端注册、执行端心跳、会话布局、文档工作区、远程麦克风、FlowTask 等接口读取该头。
+**谁收**：Flops 网关按请求上下文转发到 FlowDoc / FlowTask；服务端集中记录 `/api/` 下的 POST、PUT、PATCH、DELETE，包括树节点、内嵌文档删改、回滚、快照、CoWriter 和 FlowTask 写入，而不只记录几个 snapshot 接口。
 
 **缺省容忍**：不带该头时请求照常处理，不做强制校验——旧客户端不因此失败。日志侧以 `-` 记缺失。
 
-**唯一强校验点**：执行端注册与心跳接口会比对请求头与请求体里的 `device_id`，不一致返回 400。这是为了防止冒用他人 `device_id` 注册执行端。
+**一致性检查**：执行端注册与心跳接口会比对请求头与请求体里的 `device_id`，不一致返回 400。二者都来自客户端，因此只能发现不一致，不能防止冒用身份；真正的权限检查仍依赖认证用户及文档/任务权限。
 
 **用途边界**：这个头来自客户端自报，只能用于归因与可观测性，**不能用于授权判断**。
 
-**WebSocket**：握手阶段不能设置自定义请求头，因此 WebSocket 连接改用查询参数 `origin_device_id` 携带发起方设备。查询参数里已存在同名语义冲突风险的部分（工具调用的 `device_id` 指目标端），所以这里刻意用 `origin_` 前缀区分。
+**WebSocket**：浏览器 WebSocket API 无法设置自定义握手头（不是协议本身禁止），因此客户端用查询参数 `origin_device_id`。服务端按连接绑定来源；重连重新取值。工具调用的 `device_id` 始终指目标端，不改成来源。
+
+## 工具与日志
+
+用户请求的来源写入本次 query 的元数据，经无请求状态的 Runtime / 工具执行器传递；同一进程的其它用户和会话不共享身份。排队输入保留各自来源，重启续跑从原始消息恢复；无可确认源的后台调用记未知，不使用服务器或目标执行器的 ID 冒充。A 发起、B 执行时，`run_tool.origin_device_id` 为 A，工具参数 `device_id` 仍为 B；执行器须继续传递原始来源。
+
+各服务默认写 `logs/device-attribution.jsonl`（可用 `FLOPS_DEVICE_AUDIT_PATH` 指定），单文件约 5 MB，保留 3 份轮转。HTTP 记录方法、路径、状态和来源；FlowDoc 的实际协作更新成功入库后计数，首条记录、之后至多每 30 秒一条汇总，断开时补记剩余计数。日志不包含正文、查询串或 token；来源去空白/控制字符并截到 128 字符。
+
+日志中的 `-` 明确表示未知。旧客户端、无来源的后台任务、尚未更新/验收的桌面与 Mobile 安装都不能宣称全链路带 ID。是否线上生效须同时核发布 bundle / 运行版本、真实入口请求和服务端日志，不能以源码已推送或 health 200 代替。
 
 ## 给开发者的约定
 

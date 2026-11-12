@@ -2716,7 +2716,10 @@ except ImportError:
 
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
+from infra.device_attribution import DeviceAttributionMiddleware, sanitize_device_id
+
 app = FastAPI()
+app.add_middleware(DeviceAttributionMiddleware)
 
 
 
@@ -12708,7 +12711,8 @@ async def _send_run_tool_and_wait_stream(
         ws = _executor_ws_connections.get(key)
     if not ws and not resume:
         return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
-    extra: Dict[str, Any] = {}
+    from infra.device_attribution import current_origin_device_id
+    extra: Dict[str, Any] = {"origin_device_id": current_origin_device_id()}
     if conversation_id:
         extra["conversation_id"] = str(conversation_id).strip()
     # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
@@ -15586,6 +15590,7 @@ async def enqueue_send_message(
     meta: Dict[str, Any] = {
         "timestamp": datetime.now().isoformat(),
         "device_id": (request.get("device_id") or x_flops_device_id or "").strip() or None,
+        "origin_device_id": sanitize_device_id(x_flops_device_id),
     }
     if request.get("_direct_input") is True:
         meta["supersede_suspension"] = True

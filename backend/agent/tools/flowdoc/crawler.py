@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import difflib
 import logging
+from urllib.parse import quote
+from infra.device_attribution import current_origin_device_id
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
 if TYPE_CHECKING:
@@ -191,6 +193,7 @@ async def crawl_import_to_doc(
     edit_new_string = materialized.get("edit_new_string")
 
     url = f"{base_url.rstrip('/')}/tools_for_backend/import_to_doc?doc_id={doc_id}"
+    url += f"&origin_device_id={quote(current_origin_device_id(), safe='')}"
     if access_token:
         url += f"&access_token={access_token}"
 

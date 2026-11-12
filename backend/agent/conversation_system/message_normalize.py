@@ -1096,6 +1096,8 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
     prev_meta: Dict[str, Any] = cast(Dict[str, Any], _prev_meta_raw) if isinstance(_prev_meta_raw, dict) else {}
     _umeta: Dict[str, Any] = {**prev_meta}
     _umeta["timestamp"] = datetime.now().isoformat()
+    from infra.device_attribution import current_origin_device_id
+    _umeta['origin_device_id'] = current_origin_device_id()
     if active_device_id:
         _umeta["device_id"] = active_device_id
     if flops_attachment_meta:

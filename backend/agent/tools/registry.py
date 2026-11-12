@@ -48,7 +48,9 @@ class ToolContext(_KernelToolContext):
         run_id: Optional[str] = None,
         tool_call_id: Optional[str] = None,
         resume_of: Optional[DispatchRecord] = None,
+        origin_device_id: str = "",
     ) -> None:
+        self.origin_device_id = origin_device_id
         super().__init__(
             user_id=user_id,
             session_id=conversation_id,

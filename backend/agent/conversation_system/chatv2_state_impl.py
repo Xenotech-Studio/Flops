@@ -151,6 +151,29 @@ class ChatV2RunStore:
         except (TypeError, ValueError):
             return None
 
+    def get_origin_attribution(self, run_id: str, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+        meta = self.get_meta(run_id)
+        if meta is None:
+            return None
+        if (meta.user_id, meta.conversation_id) != (user_id, conversation_id):
+            raise ValueError("run attribution ownership mismatch")
+        raw = self.r.hget(_meta_key(run_id), "origin_attribution")
+        try:
+            value: Any = json.loads(_decode(raw)) if raw else None
+            return cast(Dict[str, Any], value) if isinstance(value, dict) else None
+        except (ValueError, TypeError):
+            return None
+
+    def save_origin_attribution(self, run_id: str, user_id: str, conversation_id: str,
+                                device_id: str, input_id: str) -> None:
+        from infra.device_attribution import sanitize_device_id
+        meta = self.get_meta(run_id)
+        if meta is None or (meta.user_id, meta.conversation_id) != (user_id, conversation_id):
+            raise ValueError("run attribution ownership mismatch")
+        self.r.hset(_meta_key(run_id), "origin_attribution", _json_dumps({
+            "device_id": sanitize_device_id(device_id), "input_id": input_id,
+        }))
+
     def list_active_run_ids(self) -> List[str]:
         members: Set[Any] = self.r.smembers(_active_runs_key()) or set()
         return sorted(_decode(x) for x in members)

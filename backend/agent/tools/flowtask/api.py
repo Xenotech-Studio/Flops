@@ -23,6 +23,7 @@ WS     /api/flowtask/ws/project/{project_id}
 """
 import asyncio
 import httpx
+from infra.device_attribution import origin_headers
 import json
 import logging
 import uuid
@@ -1116,7 +1117,7 @@ async def flowtask_proxy_websocket(websocket: WebSocket, project_id: str) -> Non
         await websocket.close(code=1011, reason="websockets package required for FlowTask proxy")
         return
 
-    extra_headers: Dict[str, str] = {}
+    extra_headers: Dict[str, str] = origin_headers()
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"
 

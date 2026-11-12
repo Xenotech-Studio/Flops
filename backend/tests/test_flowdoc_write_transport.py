@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import pytest
+from urllib.parse import quote
+from infra.device_attribution import current_origin_device_id
 
 
 @pytest.fixture
@@ -18,6 +20,7 @@ def crawler():
     names = {'_edit_payload', '_first_error', 'crawl_import_to_doc', '_materialize_visuals'}
     selected = ast.Module(body=[n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names], type_ignores=[])
     scope = dict(Any=Any, Dict=Dict, List=List, Optional=Optional, Tuple=Tuple, difflib=difflib, json=json, cast=cast)
+    scope.update(quote=quote, current_origin_device_id=current_origin_device_id)
     exec(compile(selected, str(source), 'exec'), scope)
     return scope
 

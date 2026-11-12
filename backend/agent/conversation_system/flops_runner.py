@@ -2012,6 +2012,7 @@ class FlopsRunner(Runner):
                 tool_domains=self.tool_domains_current or ["/tools"],
                 client_ip=self.client_ip,
                 registry=self.runtime.registry, session=self.session, runtime=self.runtime,
+                origin_device_id=self._tool_origin_device_id(),
             ))
 
         # 策略强制确认（policy_force_confirm）：工具自己声明「这个动作必须让用户点头」，
@@ -3777,7 +3778,39 @@ class FlopsRunner(Runner):
             run_id=self.chat_run_id or None,
             tool_call_id=tcid,
             resume_of=self.resuming.get(tcid) if tcid else None,
+            origin_device_id=self._tool_origin_device_id(),
         )
+
+    def _tool_origin_device_id(self) -> str:
+        from infra.device_attribution import sanitize_device_id
+        input_id = ''
+        source = ''
+        for index, message in reversed(list(enumerate(self.session.messages))):
+            if message.get('role') == 'user' and not message.get('isMeta'):
+                metadata = cast(Dict[str, Any], message.get('metadata') or {})
+                input_id = str(message.get('_msg_id') or metadata.get('timestamp') or f'index:{index}')
+                source = sanitize_device_id(metadata.get('origin_device_id'))
+                break
+        previous_input = getattr(self, '_attribution_input', None)
+        if previous_input == input_id:
+            return str(getattr(self, '_attribution_origin', ''))
+        store = getattr(getattr(self, 'runtime', None), 'run_store', None)
+        request = self.context
+        if previous_input is None and request is not None:
+            if request.internal_resume or request.resume_user_interaction:
+                marker: Dict[str, Any] = self.session.meta.get(self.session.suspended_field) or {}
+                run_id = request.internal_resume_run_id or str(marker.get('run_id') or '')
+                reader = getattr(store, 'get_origin_attribution', None)
+                saved = reader(run_id, self.user_id, self.conversation_id) if reader else None
+                source = sanitize_device_id(saved.get('device_id')) if saved and saved.get('input_id') == input_id else ''
+            elif request.intent.value == 'continue' or request.background_trigger:
+                source = sanitize_device_id(request.origin_device_id)
+        self._attribution_input = input_id
+        self._attribution_origin = source
+        saver = getattr(store, 'save_origin_attribution', None)
+        if saver and self.chat_run_id:
+            saver(self.chat_run_id, self.user_id, self.conversation_id, source, input_id)
+        return source
 
     @override
     async def execute_tool(self, call: Any, *, stream_sink: Any = None) -> Any:

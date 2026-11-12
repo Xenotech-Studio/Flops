@@ -165,6 +165,7 @@ async def execute_tool(
     # 不再在此 preamble 硬编码分发；包门禁由注册表「未打开包」分支产出（文案一致）。
 
     # 协议级 ctx（executor 路由与注册表 dispatch 共用同一个）
+    from infra.device_attribution import current_origin_device_id
     ctx = ToolContext(
         user_id=user_id,
         conversation_id=conversation_id,
@@ -180,6 +181,7 @@ async def execute_tool(
         run_id=run_id,
         tool_call_id=tool_call_id or (str(getattr(tool_call, "id", "") or "") or None),
         resume_of=resume_of,
+        origin_device_id=current_origin_device_id(),
     )
 
     # 资源节点工具（Phase 1：微信）：经 INVOKE 下发到用户绑定的资源节点，走独立执行器（非 executor 路径）。
@@ -202,6 +204,11 @@ class _FlopsToolExecutor:
     """
 
     async def execute(self, call: Any, ctx: "ToolContext") -> Any:
+        from infra.device_attribution import origin_device_context
+        with origin_device_context(getattr(ctx, 'origin_device_id', '')):
+            return await self._execute(call, ctx)
+
+    async def _execute(self, call: Any, ctx: "ToolContext") -> Any:
         return await execute_tool(
             call,
             tool_domains=ctx.tool_domains,

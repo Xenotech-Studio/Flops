@@ -188,6 +188,7 @@ class ChatRequest:
     authorization: str = ""
     received_at: float = 0.0
     request_id: str = ""
+    origin_device_id: str = ""
     # 重答锚（协议解析在此收口；语义执行是框架会话操作）
     after_user_index: Optional[int] = None
     regenerate_after_task_id: str = ""
@@ -313,6 +314,8 @@ def parse_chat_request(
     send_queue_trigger = b.get("send_queue_trigger") is True
     request_device_id = (b.get("device_id") or "").strip()
     active_device_id = request_device_id or (device_header or "").strip()
+    from infra.device_attribution import sanitize_device_id
+    origin_device_id = sanitize_device_id(device_header)
     subscribe_only = bool(b.get("subscribe_only"))
     _raw_strength = b.get("thinking_strength")
     thinking_strength: Optional[str] = (
@@ -361,6 +364,7 @@ def parse_chat_request(
         send_queue_trigger=send_queue_trigger,
         request_device_id=request_device_id,
         active_device_id=active_device_id,
+        origin_device_id=origin_device_id,
         subscribe_only=subscribe_only,
         thinking_strength=thinking_strength,
         run_id_from_client=run_id_from_client,

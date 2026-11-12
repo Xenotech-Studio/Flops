@@ -12,6 +12,7 @@ import os
 from typing import Any, Dict, List, Optional, cast
 
 import httpx
+from infra.device_attribution import origin_headers
 
 try:
     from config import FLOWDOC_API_BASE_URL
@@ -56,7 +57,7 @@ async def _call(
     trust_env=False：显式绕开进程内代理，直连 flowdoc-server（与其它 flowdoc 工具一致）。
     """
     url = f"{_base(base_url)}{path}"
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         r = await client.request(
             method, url, headers=_headers(auth_header), json=json_body, timeout=timeout
         )

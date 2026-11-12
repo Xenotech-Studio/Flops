@@ -3,6 +3,13 @@ import './index.css'
 // 客户端最低支持版本网关：所有请求自动带 X-Client-Platform/Version；命中 426 弹强制升级遮罩
 import { installClientCompat } from './utils/clientCompat.js'
 installClientCompat()
+import { getBeaconDeviceId } from './lib/deviceIdentity.js'
+import { installOriginDeviceFetch, isFirstPartyApiUrl, setOriginDeviceIdProvider } from './flowdoc-editor-core/deviceAttribution.js'
+setOriginDeviceIdProvider(getBeaconDeviceId)
+installOriginDeviceFetch({
+  getDeviceId: getBeaconDeviceId,
+  isOwnApiUrl: (input) => isFirstPartyApiUrl(input, ['https://doc.xenotech.studio', 'https://task.xenotech.studio', 'https://flops.xenotech.studio']),
+})
 // 初始化用户系统（使用 FlopsWeb 配置）
 import { initSync } from './userSystem/index.js'
 initSync({

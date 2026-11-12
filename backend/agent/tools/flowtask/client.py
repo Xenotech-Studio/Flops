@@ -3,6 +3,7 @@ FlowTask HTTP 客户端
 用于调用 FlowTaskServer 的 API
 """
 import httpx
+from infra.device_attribution import origin_headers
 import logging
 import os
 from typing import Any, Dict, List, Optional, cast
@@ -62,7 +63,7 @@ async def get_tasks_from_flowtask(
     Returns:
         list: 任务列表
     """
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         params = {
             "user_id": user_id,
             "access_token": access_token,
@@ -98,7 +99,7 @@ async def get_task_by_id_from_flowtask(task_id: str) -> Optional[Dict[str, Any]]
     tid = str(task_id or "").strip()
     if not tid:
         raise ValueError("task_id 不能为空")
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/tasks",
@@ -139,7 +140,7 @@ async def add_task_in_flowtask(task: Dict[str, Any], *, origin: Optional[Dict[st
     """
     if not isinstance(task, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注为 Dict[str, Any]，但本函数供 agent 工具层动态传参，运行期可能违反标注
         raise ValueError("task 必须为 dict")
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/add_task",
@@ -180,7 +181,7 @@ async def update_task_in_flowtask(task_patch: Dict[str, Any], *, origin: Optiona
         raise ValueError("task_patch 必须为 dict")
     if not str(task_patch.get("id") or "").strip():
         raise ValueError("task_patch.id 必填")
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/update_tasks",
@@ -215,7 +216,7 @@ async def delete_task_in_flowtask(task_id: str, *, origin: Optional[Dict[str, An
     tid = str(task_id or "").strip()
     if not tid:
         raise ValueError("task_id 不能为空")
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/delete_task",
@@ -259,7 +260,7 @@ async def move_task_to_project_in_flowtask(
     body: Dict[str, Any] = {"task_id": tid, "target_project_id": tpid}
     if isinstance(global_position, dict):
         body["global_position"] = global_position
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/move_task_to_project",
@@ -296,7 +297,7 @@ async def allocate_task_ids_from_flowtask(count: int = 1) -> List[str]:
         n = 1
     if n > 50:
         n = 50
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/allocate_task_ids",
@@ -331,7 +332,7 @@ async def get_projects_from_flowtask(
     Returns:
         list: 项目列表
     """
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         params = {
             "user_id": user_id,
             "access_token": access_token,
@@ -363,7 +364,7 @@ async def get_project_from_flowtask(project_id: str) -> Dict[str, Any]:
     if not pid:
         raise ValueError("project_id 不能为空")
 
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/projects/{pid}",
@@ -440,7 +441,7 @@ async def create_project_in_flowtask(
     # FlowTask 收到 users 时会同步维护 user_projects:{uid} 集合
     body["users"] = [user_id]
 
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/project",
@@ -493,7 +494,7 @@ async def update_project_in_flowtask(project_body: Dict[str, Any]) -> Dict[str, 
     if not pid:
         raise ValueError("id 不能为空")
 
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/project",
@@ -531,7 +532,7 @@ async def delete_project_in_flowtask(project_id: str) -> Dict[str, Any]:
     pid = str(project_id or "").strip()
     if not pid:
         raise ValueError("project_id 不能为空")
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/delete_project",
@@ -571,7 +572,7 @@ async def get_task_events_from_flowtask(
     params: Dict[str, Any] = {"user_id": user_id, "access_token": access_token, "limit": limit}
     if cursor:
         params["cursor"] = cursor
-    async with httpx.AsyncClient(trust_env=False) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
         response = await client.get(
             f"{FLOWTASK_SERVER_URL}/api/{scope}/{quote(entity_id, safe='')}/events",
             params=params, timeout=15.0,

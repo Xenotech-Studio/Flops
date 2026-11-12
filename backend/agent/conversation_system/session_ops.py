@@ -333,6 +333,7 @@ def append_user_message(
     _umeta: Dict[str, Any] = {
         "timestamp": current_timestamp,
         "device_id": active_device_id if active_device_id else None,
+        "origin_device_id": getattr(req, 'origin_device_id', ''),
     }
     if flops_attachment_meta:
         _umeta["flops_attachments"] = flops_attachment_meta

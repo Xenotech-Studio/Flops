@@ -21,7 +21,7 @@ def receive(uid: str, cid: str, mid: str, message: dict[str,Any], key: bytes | N
     stored=encrypt_message_for_storage(message,key) if key else message
     # Timestamp/device metadata is not message identity; retries may traverse another device.
     identity={k:v for k,v in message.items() if k!='metadata'}
-    identity['metadata']={k:v for k,v in cast(dict[str, Any], message.get('metadata') or {}).items() if k not in ('timestamp','device_id','supersede_suspension')}
+    identity['metadata']={k:v for k,v in cast(dict[str, Any], message.get('metadata') or {}).items() if k not in ('timestamp','device_id','origin_device_id','supersede_suspension')}
     return inbound.accept(uid,cid,mid,stored,fingerprint(identity,key),encrypted=key is not None)
 
 

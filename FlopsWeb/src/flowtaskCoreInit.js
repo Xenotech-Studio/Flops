@@ -23,6 +23,7 @@ import { uploadFileToURL } from './apis/file_to_url.js';
 import TaskFileCard from './components/TaskFileCard.jsx';
 
 const FLOWTASK_BASE = '/api/flowtask';
+import { getBeaconDeviceId } from './lib/deviceIdentity.js';
 
 const buildAuthHeaders = () => {
     const { accessToken } = authStorage.get();
@@ -173,6 +174,7 @@ const openProjectSocket = (projectId, extraParams = {}) => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const params = new URLSearchParams();
     const merged = { ...getAuthParams(), ...extraParams };
+    merged.origin_device_id = getBeaconDeviceId();
     for (const [k, v] of Object.entries(merged)) {
         if (v !== undefined && v !== null && v !== '') {
             params.set(k, v);

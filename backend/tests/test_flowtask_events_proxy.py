@@ -14,6 +14,8 @@ SOURCE = Path(__file__).parents[1] / 'agent/tools/flowtask'
 
 
 def load_functions(filename, names, env):
+    from infra.device_attribution import origin_headers
+    env['origin_headers'] = origin_headers
     tree = ast.parse((SOURCE / filename).read_text())
     selected = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE / filename), 'exec'), env)

@@ -33,6 +33,7 @@ REF = {"key": "source", "kind": "flowdoc_full", "title": "私有标题", "mentio
 
 @pytest.fixture
 def queue_api():
+    from infra.device_attribution import sanitize_device_id
     from agent.conversation_system import conversation_refs
     # 不 import server（那会启动整组基础设施）；编译原文件的真实函数体，无测试副本。
     path = Path(__file__).resolve().parents[2] / "server.py"
@@ -57,7 +58,7 @@ def queue_api():
         stored = encrypt_message_for_storage(item,key) if key else item
         scope["push_send_queue_item"](scope["redis_client_user"],uid,cid,stored)
         return {"client_msg_id":mid,"state":"pending"}
-    scope.update(uuid=uuid, _inbound=inbound, _durable_input=SimpleNamespace(receive=receive))
+    scope.update(uuid=uuid, _inbound=inbound, _durable_input=SimpleNamespace(receive=receive), sanitize_device_id=sanitize_device_id)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
     return scope
 

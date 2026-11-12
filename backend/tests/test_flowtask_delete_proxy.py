@@ -9,11 +9,13 @@ import httpx
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from infra.device_attribution import origin_headers
 
 SOURCE = Path(__file__).parents[1] / 'agent/tools/flowtask'
 
 
 def load_functions(filename, names, env):
+    env['origin_headers'] = origin_headers
     module = ast.parse((SOURCE / filename).read_text())
     selected = [node for node in module.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE / filename), 'exec'), env)
