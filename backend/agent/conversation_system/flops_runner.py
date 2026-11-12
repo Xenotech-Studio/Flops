@@ -2897,6 +2897,7 @@ class FlopsRunner(Runner):
             await self.emit(_pc)
         # ── pre-loop 装配：标题/ZWSP 事实、bound_agent、压缩、入口 drain ──
         await self._assemble_run_context()
+        self._tool_origin_device_id()
         conversation = self.session.meta
 
         model_for_user = get_conversation_model(self.user_id, conversation)
@@ -3806,7 +3807,10 @@ class FlopsRunner(Runner):
                     source = sanitize_device_id(saved.get('device_id'))
                 elif not saved:
                     source = ''
-            elif request.intent.value == 'continue' or request.background_trigger:
+            elif request.background_trigger:
+                from .task_origin import background_origin
+                source = background_origin(self.session.messages, self.user_id, self.conversation_id)
+            elif request.intent.value == 'continue':
                 source = sanitize_device_id(request.origin_device_id)
         self._attribution_input = input_id
         self._attribution_origin = source

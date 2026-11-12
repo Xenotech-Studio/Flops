@@ -135,7 +135,7 @@ def test_query_and_resume_use_original_source_not_target():
 
     request = parse_chat_request({'message': 'scratch edit', 'device_id': 'dev_target_B'}, device_header='dev_source_A')
     assert request.origin_device_id == 'dev_source_A'
-    runner = SimpleNamespace(context=request, session=SimpleNamespace(messages=[
+    runner = SimpleNamespace(context=request, user_id='fixture-user', conversation_id='fixture-conversation', session=SimpleNamespace(messages=[
         {'role': 'user', 'metadata': {'device_id': 'dev_target_B', 'origin_device_id': 'dev_source_A'}},
     ]))
     assert FlopsRunner._tool_origin_device_id(runner) == 'dev_source_A'

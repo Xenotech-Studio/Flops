@@ -1127,7 +1127,8 @@ async def _execute_flops_subagent(
         _content = _build_subagent_user_content(prompt, a.get("image_urls"))
         _item: Dict[str, Any] = {
             "role": "user", "content": _content,
-            "metadata": {"timestamp": now, "subagent_delegation": True},
+            "metadata": {"timestamp": now, "subagent_delegation": True,
+                         "origin_device_id": current_origin_device_id()},
         }
         # ── 目标 K_conv（三级闸：父镜像 / 已记住凭证 / 一次性凭据，全缺则弹授权卡挂起）──
         _ck = None
@@ -1795,6 +1796,8 @@ async def _execute_via_executor(
                             "track": _sa_track,
                             "spawner_conversation_id": conversation_id,
                             "device_id": active_device_id,
+                            "origin_device_id": current_origin_device_id(),
+                            "run_id": ctx.run_id if ctx else None,
                         },
                     )
                 except Exception:
@@ -2716,7 +2719,8 @@ except ImportError:
 
 
 # 开发: uvicorn server:app --host 0.0.0.0 --port 8300 --reload
-from infra.device_attribution import DeviceAttributionMiddleware, sanitize_device_id
+from infra.device_attribution import DeviceAttributionMiddleware, current_origin_device_id, sanitize_device_id
+from agent.conversation_system.task_origin import task_origin
 
 app = FastAPI()
 app.add_middleware(DeviceAttributionMiddleware)
@@ -4500,7 +4504,8 @@ async def _spawn_flops_subagent(
     _content = _build_subagent_user_content(prompt, image_urls)
     _sq_item: Dict[str, Any] = {
         "role": "user", "content": _content,
-        "metadata": {"timestamp": now, "subagent_delegation": True},
+        "metadata": {"timestamp": now, "subagent_delegation": True,
+                     "origin_device_id": current_origin_device_id()},
     }
     if _child_encrypted:
         try:
@@ -4658,11 +4663,15 @@ async def _flops_subagent_finalize(
 
     # notify：把完成信号送回 spawner 对话并唤醒它。加密 child 不带明文标题/摘要。
     child_title = "" if _child_is_encrypted else str(cmeta.get("title") or "").strip()
+    saved_origin = (_chatv2_store.get_origin_attribution(run_id, user_id, child_conversation_id)
+                    if _chatv2_store else None)
     payload = {
         "kind": "subagent_done",
         "subagent_kind": "flops",
         "session_id": child_conversation_id,
         "child_conversation_id": child_conversation_id,
+        "origin_attribution": task_origin(user_id, spawner, child_conversation_id,
+                                          (saved_origin or {}).get("device_id")),
         "title": child_title,
         "summary": summary_short,
         "encrypted": _child_is_encrypted,
@@ -4980,6 +4989,8 @@ def _subagent_cli_task_finished_push(
         "subagent_kind": str(assoc.get("kind") or "claude"),
         "session_id": session_id,
         "task_id": task_id,
+        "origin_attribution": task_origin(user_id, spawner, task_id,
+                                          assoc.get("origin_device_id", data.get("origin_device_id"))),
         "title": title,
         "summary": summary,
         "status": new_status,
@@ -11321,6 +11332,8 @@ async def ws_executor(websocket: WebSocket):
                             conv_id_from_event,
                             {
                                 "task_id": bg_tid,
+                                "origin_attribution": task_origin(user_id, conv_id_from_event, bg_tid,
+                                                                  data.get("origin_device_id")),
                                 "status": data.get("status"),
                                 "exit_code": data.get("exit_code"),
                                 "runtime_seconds": data.get("runtime_seconds"),
