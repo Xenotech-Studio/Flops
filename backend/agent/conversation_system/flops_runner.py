@@ -3802,7 +3802,10 @@ class FlopsRunner(Runner):
                 run_id = request.internal_resume_run_id or str(marker.get('run_id') or '')
                 reader = getattr(store, 'get_origin_attribution', None)
                 saved = reader(run_id, self.user_id, self.conversation_id) if reader else None
-                source = sanitize_device_id(saved.get('device_id')) if saved and saved.get('input_id') == input_id else ''
+                if saved and saved.get('input_id') == input_id:
+                    source = sanitize_device_id(saved.get('device_id'))
+                elif not saved:
+                    source = ''
             elif request.intent.value == 'continue' or request.background_trigger:
                 source = sanitize_device_id(request.origin_device_id)
         self._attribution_input = input_id

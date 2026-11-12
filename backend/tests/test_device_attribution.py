@@ -176,6 +176,9 @@ def test_resume_attribution_is_owned_and_durable(request):
     runner.session.messages.append({'role': 'user', '_msg_id': 'queued-input', 'metadata': {'origin_device_id': 'ios_queued_C'}})
     assert FlopsRunner._tool_origin_device_id(runner) == 'ios_queued_C'
     assert store.get_origin_attribution('attribution-fixture-run', 'fixture-user', 'fixture-conversation')['device_id'] == 'ios_queued_C'
+    store.save_origin_attribution('attribution-fixture-run', 'fixture-user', 'fixture-conversation', 'web_continue_B', 'original-input')
+    runner._attribution_input = None
+    assert FlopsRunner._tool_origin_device_id(runner) == 'ios_queued_C'
     database.close()
 
 
