@@ -39,6 +39,8 @@ os.environ["FLOPS_MEMORY_STEWARD"] = "0"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))          # backend/
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))    # repo root (server.py)
+# stream_chunks imports the framework before server.py can select the pinned copy.
+sys.path.insert(0, os.path.join(_HERE, "..", "flops_agent", "src"))
 
 from agent.llm_system.stream_chunks import openai_chunk_to_stream_chunks  # noqa: E402
 

@@ -10,6 +10,24 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 依赖：框架、infra、agent.llm_system / memory / identity / usage / tools、subsystems.push_system / presence / resource_node。
 一次请求的完整路径见 `docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md`。
 
+## 上下文摘要与原文窗口
+
+摘要的 `covers_exclusive_end` 记录生成时覆盖的历史，不能随工具结果裁剪而改变。
+`repair_active` 只修复缺失摘要或越界的覆盖范围；尾部不足或超过压缩触发线都不会撤掉有效摘要。
+`prepare_context_projection` 调用框架的 `build_context_projection`，在每次请求中重算工具档位，
+并在预算允许时向前补选原文，尽量满足 token / 消息数下限。补选窗口可与摘要覆盖区重叠，
+调用与结果保持配对，已补回的工具结果不会再出现在恢复块中。
+工具分级裁剪参与摘要规划前的计量，也在后续请求中重算。原文回补发生在已有摘要的请求投影中，
+不触发摘要生成；只有超过压缩触发线且能推进覆盖范围时，才规划新摘要。
+
+计数、上下文环和实际 messages 复用同一选窗逻辑；预算包括固定 system、工具定义、摘要、
+恢复块和消息结构。加密历史按需在投影副本中解密，原始消息和摘要覆盖记录不变。
+重新生成摘要时，摘要输入也必须解密覆盖区原文，不能把有界解密留下的空正文当成源文本。
+
+每一步模型请求前检查安全预算，超过时先提交已完成的消息、等待压缩，再仅刷新摘要状态。
+后台摘要的指针和归档一起读取，保留内存中的新消息。最终请求仍过安全闸：先撤掉可选回补，
+必要时有界重新压缩、重建请求，仍超限才裁剪或拒绝；重建请求不重复执行已完成的工具。
+
 ## 对话引用协议
 
 `conversation_refs.py` 负责入站校验与只读解析，`conversation_grants.py` 负责持久化凭证。

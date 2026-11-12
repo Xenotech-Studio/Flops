@@ -26,7 +26,7 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import litellm
 
@@ -421,37 +421,57 @@ def model_max_input_tokens_for(model_id: Optional[str]) -> int:
     return resolved
 
 
-def _decision_overhead_tokens(
-    primary_system_l1_chars: int,
-    tools_schema_l1_chars: int,
+def _prepare_context_message(message: Dict[str, Any]) -> Dict[str, Any]:
+    """按需解密被回补的原文；只改投影副本，不把明文写回 canonical 历史。"""
+    from agent.crypto_system.crypto_context import get_active_kconv
+    from agent.conversation_system.message_crypto import ENCRYPTED_FIELDS, decrypt_message_for_use
+
+    encrypted_fields = [(plain, cipher) for plain, cipher in ENCRYPTED_FIELDS if message.get(cipher)]
+    if not encrypted_fields:
+        return message
+    key = get_active_kconv()
+    if key is None:
+        raise ValueError("K_conv missing while preparing context history")
+    source = {k: v for k, v in message.items() if not (k.endswith("_ciphertext") and v is None)}
+    # 沿用普通历史读取的逐字段失败标记：损坏字段显式标记不可读，不能按空文本计量。
+    return decrypt_message_for_use(source, key)
+
+
+def context_wire_safe_tokens(model_id: Optional[str]) -> int:
+    """窗口选择、逐步排空和最终请求闸使用同一安全预算。"""
+    return max(1, int(verbatim_hard_max_tokens(model_id) * 0.895))
+
+
+def prepare_context_projection(
+    conversation: Dict[str, Any],
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
     *,
     primary_system_l1_tokens: Optional[int] = None,
     tools_schema_l1_tokens: Optional[int] = None,
-) -> int:
-    """压缩判定用的固定开销（token 口径）。
-
-    Runner 在持有真实 system 文本与 tools JSON 时已经会算出 CJK-aware token
-    估值；优先复用它们。只有某一侧没有该估值时，才对那一侧单独做 chars→token
-    回退。不能把两侧先相加再回退，否则中文 system / tools schema 会被 latin
-    比率系统性低估。
-    """
-    if context_compress_ignore_system_overhead():
-        return 0
-    primary = (
-        max(0, int(primary_system_l1_tokens))
-        if primary_system_l1_tokens is not None
-        else _approx_tokens_from_chars(int(primary_system_l1_chars))
+    format_metadata: Optional[Callable[[Dict[str, Any]], str]] = None,
+    model_id: Optional[str] = None,
+    backfill: bool = True,
+) -> _compaction.ContextProjection:
+    """解密、选窗、构造和计量共用一个结果；摘要覆盖边界始终保持原值。"""
+    raw = conversation.get("messages")
+    messages = cast(List[Dict[str, Any]], raw) if isinstance(raw, list) else []
+    active = _get_active_summary(conversation)
+    model = model_id or str(conversation.get("model") or "") or None
+    primary = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(primary_system_l1_chars)
+    tools = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools_schema_l1_chars)
+    return _compaction.build_context_projection(
+        _projection_config(), messages, _record_from_dict(active) if active else None,
+        format_metadata=format_metadata or _default_format_metadata,
+        min_tail_tokens=verbatim_min_tail_tokens(model) if backfill else 0,
+        min_tail_messages=verbatim_min_tail_messages() if backfill else 0,
+        max_total_tokens=context_wire_safe_tokens(model),
+        fixed_overhead_tokens=max(0, primary) + max(0, tools),
+        prepare_message=_prepare_context_message,
+        reinject_tool_results_count=reinject_tool_results_count(),
+        reinject_budget_chars=reinject_budget_chars(),
+        hard_max_chars=verbatim_hard_max_chars(),
     )
-    tools = (
-        max(0, int(tools_schema_l1_tokens))
-        if tools_schema_l1_tokens is not None
-        else _approx_tokens_from_chars(int(tools_schema_l1_chars))
-    )
-    return primary + tools
-
-
-def _summary_injection_tokens(summary_text: str) -> int:
-    return estimate_tokens(SUMMARY_SYSTEM_TAG + (summary_text or ""))
 
 
 def combined_projection_decision_tokens(
@@ -462,66 +482,16 @@ def combined_projection_decision_tokens(
     primary_system_l1_tokens: Optional[int] = None,
     tools_schema_l1_tokens: Optional[int] = None,
     format_metadata: Optional[Callable[[Dict[str, Any]], str]] = None,
+    model_id: Optional[str] = None,
 ) -> int:
-    """
-    压缩判定口径的 token 合计：摘要注入 + verbatim 尾（默认不含固定系统开销，
-    见 context_compress_ignore_system_overhead）。
-    user 消息 regime A（历史）/ regime B（最新一条按剩余预算保全）、tool_call 参数软裁
-    均在此体现，确保判定与 builder 同口径（见 flops_agent.engine.compaction.ProjectionConfig）。
-    """
-    fmt = format_metadata or _default_format_metadata
-    overhead = _decision_overhead_tokens(
-        primary_system_l1_chars,
-        tools_schema_l1_chars,
+    """按实际选窗构造计量；包含回补原文、恢复工具结果及消息结构开销。"""
+    projection = prepare_context_projection(
+        conversation, primary_system_l1_chars, tools_schema_l1_chars,
         primary_system_l1_tokens=primary_system_l1_tokens,
         tools_schema_l1_tokens=tools_schema_l1_tokens,
+        format_metadata=format_metadata, model_id=model_id,
     )
-    msgs_raw = conversation.get("messages")
-    msgs: List[Dict[str, Any]] = (
-        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
-    )
-    if not msgs:
-        return overhead
-
-    cfg = _projection_config()
-    L = len(msgs)
-    tail_start = 0
-    inj = 0
-    summary_text = ""
-    active = _get_active_summary(conversation)
-    if active:
-        e = active.get("covers_exclusive_end")
-        summary_text = (active.get("summary_text") or "").strip()
-        if isinstance(e, int) and e >= 0 and e <= L and summary_text:
-            tail_start = _compaction.adjust_tail_start_for_tool_protocol(msgs, e)
-            inj = _summary_injection_tokens(summary_text)
-        else:
-            summary_text = ""
-
-    tool_tiers = cfg.compute_tool_tiers(msgs)
-    inj_chars = len(SUMMARY_SYSTEM_TAG + summary_text) if (inj and summary_text) else 0
-    overhead_chars = (
-        0
-        if context_compress_ignore_system_overhead()
-        else max(0, int(primary_system_l1_chars)) + max(0, int(tools_schema_l1_chars))
-    )
-    ov = cfg.latest_user_regime_b_override(
-        msgs, tail_start, L, fmt,
-        tool_tiers=tool_tiers, inj_chars=inj_chars, overhead_chars=overhead_chars,
-        hard_max_chars=verbatim_hard_max_chars(),
-    )
-    latest_idx, latest_max = ov if ov is not None else (None, None)
-
-    tail_c = 0
-    for i in range(tail_start, L):
-        m = msgs[i]
-        if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
-            continue
-        umc = latest_max if (latest_idx is not None and i == latest_idx) else None
-        tail_c += cfg.projection_char_weight(
-            m, fmt, tier=tool_tiers.get(i), unit="token", user_max_chars=umc
-        )
-    return overhead + inj + tail_c
+    return projection.total_tokens
 
 
 def refresh_compaction_state_from_redis(
@@ -533,11 +503,29 @@ def refresh_compaction_state_from_redis(
     仅从 Redis 刷新 context_summaries / active_context_summary_id 到内存 conversation；
     **不**覆盖 messages（避免未落库的新消息丢失）。
     """
-    fresh = load_merged_conversation(redis_client, redis_key)
+    parsed = parse_conversation_key(redis_key)
+    if not parsed:
+        return False
+    fresh = _hybrid.load_conversation_meta(redis_client, *parsed)
     if not fresh:
         return False
-    conversation["context_summaries"] = fresh.get("context_summaries") or []
-    conversation["active_context_summary_id"] = fresh.get("active_context_summary_id")
+    return apply_compaction_snapshot(conversation, fresh)
+
+
+def apply_compaction_snapshot(conversation: Dict[str, Any], fresh: Dict[str, Any]) -> bool:
+    """一起采用摘要指针与归档；读写交错造成的暂时不完整快照留到下次刷新。"""
+    summaries = fresh.get("context_summaries")
+    if not isinstance(summaries, list):
+        return False
+    summaries = cast(List[Any], summaries)
+    active_id = fresh.get("active_context_summary_id")
+    if active_id and not any(
+        isinstance(rec, dict) and cast(Dict[str, Any], rec).get("id") == active_id
+        for rec in summaries
+    ):
+        return False
+    conversation["context_summaries"] = summaries
+    conversation["active_context_summary_id"] = active_id
     return True
 
 
@@ -560,77 +548,25 @@ def build_context_projection_l1_for_api(
     total（四项求和）—— 此前 token 口径只算 summary+tail，漏了 system+tools，是环显著偏低的回归。
     传 None 表示该项未能估算，按 0 计且不写对应 char 字段（token 字段恒写 0）。
     """
-    msgs_raw = conversation.get("messages")
-    msgs: List[Dict[str, Any]] = (
-        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
-    )
     fmt = _default_format_metadata
-    cfg = _projection_config()
     bounds = context_compress_verbatim_bounds()
     enabled = context_compress_enabled()
 
-    tail_start = 0
-    summary_injection = 0
-    active = _get_active_summary(conversation)
-    if active:
-        e = active.get("covers_exclusive_end")
-        summary_text = (active.get("summary_text") or "").strip()
-        if isinstance(e, int) and e >= 0 and e <= len(msgs) and summary_text:
-            tail_start = _compaction.adjust_tail_start_for_tool_protocol(msgs, e)
-            summary_injection = len(SUMMARY_SYSTEM_TAG) + len(summary_text)
-
-    # 与 decision / builder 同口径：tail 计入 user regime A/B 软裁 + tool_call 软裁，
-    # 否则圆环会把"被 regime B 保全的最新大粘贴"按 regime A 缩小，重蹈误导覆辙。
-    _tool_tiers = cfg.compute_tool_tiers(msgs)
-    # 只读端点不含 system/tools 开销（与历史一致，由 server 在响应里另并入）→ overhead_chars=0
-    _ov = cfg.latest_user_regime_b_override(
-        msgs, tail_start, len(msgs), fmt,
-        tool_tiers=_tool_tiers, inj_chars=summary_injection, overhead_chars=0,
-        hard_max_chars=verbatim_hard_max_chars(),
-    )
-    _lidx, _lmax = _ov if _ov is not None else (None, None)
-
-    def _tail_weight(unit: str) -> int:
-        tot = 0
-        for i in range(tail_start, len(msgs)):
-            m = msgs[i]
-            if not isinstance(m, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 会话历史来自 Redis/JSON 持久化，可能含旧版/畸形记录
-                continue
-            umc = _lmax if (_lidx is not None and i == _lidx) else None
-            tot += cfg.projection_char_weight(
-                m, fmt, tier=_tool_tiers.get(i), unit=unit, user_max_chars=umc
-            )
-        return tot
-
-    tail_chars = _tail_weight("char")
-
-    # token 口径（与现在的压缩判定同口径；char 字段保留供旧展示）
-    tail_tokens = _tail_weight("token")
-    summary_injection_tok = _summary_injection_tokens(
-        (active.get("summary_text") or "").strip()
-    ) if (active and summary_injection) else 0
-
-    # server 侧固定开销（首条主 system + tools JSON）。char 与 token 两路口径都四项求和，
-    # 对齐——否则 token 口径少算 system+tools（实测 ~4.5K~19K tok）使环显著偏低（回归根因）。
     prim_chars = int(primary_system_l1_chars or 0)
     tools_chars = int(tools_schema_l1_chars or 0)
-    # 优先用 server 传入的 CJK-aware token 估值（estimate_tokens 跑真原文）；
-    # 未传时回退到 latin 粗折（对中文 system 会低估，见 _approx_tokens_from_chars）。
-    prim_tokens = (
-        int(primary_system_l1_tokens)
-        if primary_system_l1_tokens is not None
-        else _approx_tokens_from_chars(prim_chars)
+    prim_tokens = int(primary_system_l1_tokens) if primary_system_l1_tokens is not None else _approx_tokens_from_chars(prim_chars)
+    tools_tokens = int(tools_schema_l1_tokens) if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools_chars)
+    projection = prepare_context_projection(
+        conversation, prim_chars, tools_chars,
+        primary_system_l1_tokens=prim_tokens, tools_schema_l1_tokens=tools_tokens,
+        format_metadata=fmt, model_id=model_id,
     )
-    tools_tokens = (
-        int(tools_schema_l1_tokens)
-        if tools_schema_l1_tokens is not None
-        else _approx_tokens_from_chars(tools_chars)
-    )
-
-    total_projection = summary_injection + tail_chars + prim_chars + tools_chars
-    total_projection_tok = (
-        summary_injection_tok + tail_tokens + prim_tokens + tools_tokens
-    )
+    tail_chars = projection.tail_chars
+    tail_tokens = projection.tail_tokens
+    summary_injection = projection.summary_chars
+    summary_injection_tok = projection.summary_tokens
+    total_projection = prim_chars + tools_chars + tail_chars + summary_injection + projection.reinject_chars
+    total_projection_tok = projection.total_tokens
 
     out: Dict[str, Any] = {
         "compress_enabled": enabled,
@@ -1000,8 +936,11 @@ def _build_from_scratch_transcript(messages: List[Dict[str, Any]], new_until: in
     若超过 max_transcript_chars_for_summary()，从最早一端做硬截断（保留最近端 + 前置截断
     标记），换取 cs[N] 不再依赖 cs[N-1]（断代际衰减）。
     """
+    # 正常聊天只解密摘要之后的尾部；重新摘要必须读到覆盖区的真实原文，
+    # 不能把密文形态下的 content=None 当成空历史。
+    source = [_prepare_context_message(dict(m)) for m in messages[:new_until]]
     return _compaction.build_from_scratch_transcript(
-        _projection_config(), messages, new_until, _default_format_metadata,
+        _projection_config(), source, len(source), _default_format_metadata,
         max_transcript_chars=max_transcript_chars_for_summary(),
     )
 
@@ -1054,8 +993,8 @@ def repair_stale_context_summary(
     model_id: Optional[str] = None,
 ) -> bool:
     """
-    修正 active：长度越界时从归档重选；否则若当前 **合计** L1 不在 [MIN,触发线] 也重选。
-    重选成功后 prune 更激进的归档；若无候选则清空 active。返回是否改动了会话字段（需写回 Redis）。
+    只修正缺失摘要或越界的覆盖范围。尾部变短由投影回补，变长由压缩规划处理，
+    不因为 token 数量改变就清空一个仍然有效的摘要。
 
     「active 丢失（id 为空或指向已被 prune 的记录）」时若归档里没有合规摘要可以立即免 LLM
     重选，会清掉悬空的 active_context_summary_id 指针——否则一旦 active 丢了就只能干等下一次
@@ -1256,16 +1195,18 @@ async def await_context_compaction_if_past_hard_limit(
     tools_schema_l1_tokens: Optional[int] = None,
     request_id: str = "",
     max_drain_rounds: int = 12,
+    budget_tokens: Optional[int] = None,
+    before_drain: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> bool:
     """
-    L1 合计 > 硬上限时：先 await 已在跑的压缩任务；若无则同步跑一轮 worker；
+    L1 合计 > 安全预算时：先 await 已在跑的压缩任务；若无则同步跑一轮 worker；
     再从 Redis 刷新摘要字段到内存（不覆盖 messages），必要时 repair。
-    循环直到合计 ≤ 硬上限或无法继续规划压缩。返回 ``True`` 仅表示当前估算
-    已在硬上限内；``False`` 表示无法继续压缩，调用方不得照发原请求。
+    循环直到合计 ≤ 安全预算或无法继续规划压缩。返回 ``True`` 仅表示当前估算
+    已在预算内；``False`` 表示无法继续压缩，调用方仍须核验最终请求。
     """
     if not context_compress_enabled():
         return True
-    hard = verbatim_hard_max_tokens(main_model_id)
+    hard = budget_tokens if budget_tokens is not None else context_wire_safe_tokens(main_model_id)
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
     fmt = _default_format_metadata
@@ -1278,6 +1219,7 @@ async def await_context_compaction_if_past_hard_limit(
             primary_system_l1_tokens=primary_system_l1_tokens,
             tools_schema_l1_tokens=tools_schema_l1_tokens,
             format_metadata=fmt,
+            model_id=main_model_id,
         )
 
     # to_thread：逐条对尾部做 tier 分档 + 字符/token 加权，纯 CPU，量级跟真实投影构建
@@ -1286,6 +1228,11 @@ async def await_context_compaction_if_past_hard_limit(
     combined_v = await asyncio.to_thread(_combined)
     if combined_v <= hard:
         return True
+
+    if before_drain is not None:
+        # worker 从持久化历史重新读取；先提交本步已完成的工具和新入站消息，
+        # 摘要完成后只刷新摘要字段，不用数据库快照覆盖内存消息。
+        await before_drain()
 
     logger.info(
         "[%s] context_compress: combined_tok=%s > hard_max_tok=%s, draining before LLM",
@@ -1386,6 +1333,8 @@ async def schedule_async_compaction_if_idle(
     tools_schema_l1_chars: int = 0,
     request_id: str = "",
     conversation_hint: Optional[Dict[str, Any]] = None,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
 ) -> str:
     """
     若未启用、当前不需要压缩或已有进行中的任务，则不派发；否则在 event loop 中起后台 task。
@@ -1414,6 +1363,8 @@ async def schedule_async_compaction_if_idle(
             _plan_new_compaction,
             conversation_hint, primary_system_l1_chars, tools_schema_l1_chars,
             model_id=main_model_id,
+            primary_system_l1_tokens=primary_system_l1_tokens,
+            tools_schema_l1_tokens=tools_schema_l1_tokens,
         )
         if plan_hint is None:
             return "not_needed"
@@ -1432,6 +1383,8 @@ async def schedule_async_compaction_if_idle(
                 primary_system_l1_chars=primary_system_l1_chars,
                 tools_schema_l1_chars=tools_schema_l1_chars,
                 request_id=request_id,
+                primary_system_l1_tokens=primary_system_l1_tokens,
+                tools_schema_l1_tokens=tools_schema_l1_tokens,
             )
         )
         _inflight_tasks[inflight_key] = task
@@ -1470,6 +1423,8 @@ async def _async_compaction_runner(
     primary_system_l1_chars: int,
     tools_schema_l1_chars: int,
     request_id: str,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
 ) -> None:
     started = datetime.now(timezone.utc)
     try:
@@ -1481,6 +1436,8 @@ async def _async_compaction_runner(
             primary_system_l1_chars=primary_system_l1_chars,
             tools_schema_l1_chars=tools_schema_l1_chars,
             request_id=request_id,
+            primary_system_l1_tokens=primary_system_l1_tokens,
+            tools_schema_l1_tokens=tools_schema_l1_tokens,
         )
     except Exception as e:
         logger.warning(
@@ -1790,6 +1747,9 @@ def build_llm_messages_with_context_projection(
     primary_system_l1_chars: int = 0,
     tools_schema_l1_chars: int = 0,
     model_id: Optional[str] = None,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
+    backfill: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     根据 active 摘要构造发给 LLM 的 messages：1 条 system（摘要）+ 可选 1 条 system
@@ -1807,12 +1767,10 @@ def build_llm_messages_with_context_projection(
         tools_schema_l1_chars=tools_schema_l1_chars,
         model_id=model_id,
     )
-    active = _get_active_summary(conversation)
-    return _compaction.build_llm_messages_with_context_projection(
-        _projection_config(), messages,
-        _record_from_dict(active) if active else None,
-        format_metadata=format_metadata or _default_format_metadata,
-        reinject_tool_results_count=reinject_tool_results_count(),
-        reinject_budget_chars=reinject_budget_chars(),
-        hard_max_chars=verbatim_hard_max_chars(),
-    )
+    return prepare_context_projection(
+        {**conversation, "messages": messages},
+        primary_system_l1_chars, tools_schema_l1_chars,
+        primary_system_l1_tokens=primary_system_l1_tokens,
+        tools_schema_l1_tokens=tools_schema_l1_tokens,
+        format_metadata=format_metadata, model_id=model_id, backfill=backfill,
+    ).messages

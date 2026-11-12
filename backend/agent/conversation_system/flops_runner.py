@@ -141,13 +141,15 @@ from agent.identity_system.storage import (
 )
 from agent.conversation_system import run_finalize as _run_finalize
 from agent.conversation_system.compress import (
+    apply_compaction_snapshot,
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
-    build_llm_messages_with_context_projection,
     combined_projection_decision_tokens,
+    context_wire_safe_tokens,
     emergency_trim_wire_messages,
     estimate_tokens,
     repair_stale_context_summary,
+    prepare_context_projection,
     schedule_async_compaction_if_idle,
     verbatim_hard_max_tokens,
 )
@@ -664,6 +666,8 @@ class FlopsRunner(Runner):
         # hard-drain 无法把 canonical projection 压进窗口时置位；最终 wire 必须走
         # emergency trim + 再计量，不能沿用旧版“warning 后照发”的 fail-open 行为。
         self._context_hard_drain_failed = False
+        self._context_backfill = True
+        self._context_projection_tokens: Optional[int] = None
         self._step_system_token_layers: Dict[str, int] = {
             "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
         }
@@ -1519,7 +1523,7 @@ class FlopsRunner(Runner):
         )
 
     def _refresh_meta_from_database(self) -> None:
-        """只读刷新 ``self.session.meta``：把 database 上已有的非 messages/context_summaries
+        """只读刷新 ``self.session.meta``：把 database 上已有的非 messages
         字段合并进来，让本步后续逻辑读到并发写者刚写的值（如 `opened_tool_packages`）。
 
         细粒度协议下这是纯读——旧的 `ConversationStore.merge_meta` 之所以必须在每次
@@ -1531,8 +1535,10 @@ class FlopsRunner(Runner):
         _meta_now = self.runtime.database.load_meta(  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
             self.conversation_id, owner_id=self.user_id,
         ) or {}
+        apply_compaction_snapshot(self.session.meta, _meta_now)
         for _k, _v in _meta_now.items():
-            if _k not in ("messages", "context_summaries"):
+            # 摘要指针和归档必须一起刷新，否则后台新摘要会被当成悬空指针清掉。
+            if _k not in ("messages", "context_summaries", "active_context_summary_id"):
                 self.session.meta[_k] = _v
 
     async def _persist_suspend_truncation(self, suspend_tool_call_id: str) -> None:
@@ -1580,8 +1586,9 @@ class FlopsRunner(Runner):
             _meta_now: Dict[str, Any] = (
                 _db.load_meta(self.conversation_id, owner_id=self.user_id) if _db is not None else None
             ) or {}
+            apply_compaction_snapshot(self.session.meta, _meta_now)
             for _k, _v in _meta_now.items():
-                if _k not in ("messages", "context_summaries"):
+                if _k not in ("messages", "context_summaries", "active_context_summary_id"):
                     self.session.meta[_k] = _v
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 收尾 meta 对齐失败，使用内存中的 meta: {e}")
@@ -1882,8 +1889,10 @@ class FlopsRunner(Runner):
         )
         return drained
 
-    async def _await_compaction_pre_loop(self, conversation: Dict[str, Any], main_model_for_compress: str) -> None:
-        """进循环前：已过硬上限则阻塞等压缩。"""
+    async def _await_compaction_pre_loop(
+        self, conversation: Dict[str, Any], main_model_for_compress: str, *, extra_tokens: int = 0,
+    ) -> None:
+        """在安全预算处等待压缩；也用于工具步之后和最终 wire 重计后的恢复。"""
         if not conversation:
             return
         try:
@@ -1896,11 +1905,15 @@ class FlopsRunner(Runner):
                 main_model_id=main_model_for_compress,
                 primary_system_l1_chars=self.primary_cc,
                 tools_schema_l1_chars=self.tools_cc,
-                primary_system_l1_tokens=self.primary_tok,
+                primary_system_l1_tokens=(self.primary_tok or 0) + max(0, extra_tokens),
                 tools_schema_l1_tokens=self.tools_tok,
+                request_id=self.request_id,
+                max_drain_rounds=3,
+                budget_tokens=context_wire_safe_tokens(main_model_for_compress),
+                before_drain=self._sync_messages_and_touch,
             )
+            self._context_hard_drain_failed = not drained
             if not drained:
-                self._context_hard_drain_failed = True
                 logger.error(
                     "[%s] context_compress hard gate could not reach its budget; "
                     "final wire will require emergency trimming",
@@ -1931,6 +1944,8 @@ class FlopsRunner(Runner):
                 main_model_id=main_model_for_compress,
                 primary_system_l1_chars=self.primary_cc,
                 tools_schema_l1_chars=self.tools_cc,
+                primary_system_l1_tokens=self.primary_tok,
+                tools_schema_l1_tokens=self.tools_tok,
                 request_id=self.request_id,
                 conversation_hint=conversation,
             )
@@ -1938,6 +1953,29 @@ class FlopsRunner(Runner):
                 logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} context_compress 异步状态: {sched}")
         except Exception:
             pass
+
+    async def _prepare_context_for_request(self) -> None:
+        """每次模型请求前使用本步消息、system 和工具集合检查压缩预算。"""
+        if not self.main_model_for_compress:
+            return
+        self.main_model_for_compress = self.model_for_user or self.main_model_for_compress
+        self.session.meta["messages"] = self.chat_messages
+        request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self.available_tools or []
+        tools_json = json.dumps(request_tools, ensure_ascii=False, separators=(",", ":"))
+        self.tools_cc, self.tools_tok = len(tools_json), estimate_tokens(tools_json)
+        dirty = await asyncio.to_thread(
+            repair_stale_context_summary, self.session.meta,
+            model_id=self.main_model_for_compress,
+        )
+        if dirty:
+            await asyncio.to_thread(
+                update_root_meta_active_summary_id,
+                redis_clients.redis_client_user, self.conv_key,
+                self.session.meta.get("active_context_summary_id"),
+            )
+        self._context_hard_drain_failed = False
+        await self._await_compaction_pre_loop(self.session.meta, self.main_model_for_compress)
+        await self._schedule_compaction_pre_loop(self.session.meta, self.main_model_for_compress)
 
     async def _safety_prepare(self, call: Any, result: Any, idx: int) -> Tuple[bool, Any]:
         """敏感命令二次确认 staging（内联 16855-17045 等价）。
@@ -2333,19 +2371,22 @@ class FlopsRunner(Runner):
     async def project_messages(self) -> List[Dict[str, Any]]:
         """历史 → 本次 wire（框架 project_messages 覆写）：上下文摘要投影 + 读时分级裁剪。
 
-        每步现算，不再维护平行列表。重活（repair 第二遍 + tool 分级 + 全量 expand/裁剪）
+        每步现算，不再维护平行列表。重活（按需解密 + tool 分级 + expand/裁剪）
         丢线程池，别钉住事件循环。尾部 zwsp 占位是续写口径的 wire-only 补丁，不进历史。
         """
-        projected = await asyncio.to_thread(
-            build_llm_messages_with_context_projection,
-            self.chat_messages,
-            self.session.meta,
+        projection = await asyncio.to_thread(
+            prepare_context_projection,
+            {**self.session.meta, "messages": self.chat_messages},
             format_metadata=format_message_metadata,
             primary_system_l1_chars=self.primary_cc,
             tools_schema_l1_chars=self.tools_cc,
+            primary_system_l1_tokens=getattr(self, "primary_tok", None),
+            tools_schema_l1_tokens=getattr(self, "tools_tok", None),
             model_id=self.main_model_for_compress,
+            backfill=getattr(self, "_context_backfill", True),
         )
-        projected = with_user_attachment_context(projected, wire_only=True)
+        self._context_projection_tokens = projection.total_tokens
+        projected = with_user_attachment_context(projection.messages, wire_only=True)
         if self.inject_zwsp_user_for_llm:
             projected = list(projected) + [{"role": "user", "content": "\u200b"}]
         return projected
@@ -2369,11 +2410,17 @@ class FlopsRunner(Runner):
         return req
 
 
-    async def _build_completion_kw(self) -> Dict[str, Any]:
+    async def _build_completion_kw(
+        self, *, backfill: bool = True, compaction_retry: bool = True, context_prepared: bool = False,
+    ) -> Dict[str, Any]:
         """本步 LLM completion kwargs（原基类 build_request 体）：dashscope 显式
         cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 →
         请求落盘 → litellm model/kwargs + smart thinking → 组装。
         输入取 scratch；旁路输出（call_messages / request_params）写回 scratch。"""
+        if not context_prepared:
+            await self._prepare_context_for_request()
+        self._context_backfill = backfill
+        self._context_projection_tokens = None
         model_for_user = self.model_for_user
         available_tools: List[Any] = self.available_tools or []
         step = self.step
@@ -2424,18 +2471,22 @@ class FlopsRunner(Runner):
         # 这是发送前的最后一道防线：原历史、摘要计划都不被改写。
         self._last_context_token_estimate = None
         _emergency_trimmed_fields = 0
+        _budget_checked_overflow = False
         try:
             _tools_json = json.dumps(_tools_for_request, ensure_ascii=False, separators=(",", ":"))
             _tools_cc_final = len(_tools_json)
             _tools_tok_final = estimate_tokens(_tools_json)
-            _canonical_projection_estimate = combined_projection_decision_tokens(
-                self.session.meta,
-                self.primary_cc,
-                _tools_cc_final,
-                primary_system_l1_tokens=self.primary_tok,
-                tools_schema_l1_tokens=_tools_tok_final,
-                format_metadata=format_message_metadata,
-            )
+            _canonical_projection_estimate = self._context_projection_tokens
+            if _canonical_projection_estimate is None:
+                _canonical_projection_estimate = combined_projection_decision_tokens(
+                    self.session.meta,
+                    self.primary_cc,
+                    _tools_cc_final,
+                    primary_system_l1_tokens=self.primary_tok,
+                    tools_schema_l1_tokens=_tools_tok_final,
+                    format_metadata=format_message_metadata,
+                    model_id=self.main_model_for_compress or model_for_user,
+                )
             def _measure_final_wire() -> Dict[str, Any]:
                 return build_final_wire_token_estimate(
                     call_messages,
@@ -2448,7 +2499,24 @@ class FlopsRunner(Runner):
             _wire_hard = verbatim_hard_max_tokens(self.main_model_for_compress or model_for_user)
             # 线上实测本地估算存在约 11% 的低估尾部；把最终 wire 闸提前到 hard 的
             # 89.5%（1M 模型约 850K），为供应商 tokenizer / wire 协议留出确定余量。
-            _wire_safe = max(1, int(_wire_hard * 0.895))
+            _wire_safe = context_wire_safe_tokens(self.main_model_for_compress or model_for_user)
+            _wire_total = int(_final_estimate.get("estimate_total") or 0)
+            if _wire_total > _wire_safe:
+                _budget_checked_overflow = True
+                # 回补是可选的；先撤掉额外窗口，再考虑真正需要重新摘要的历史。
+                # 这里只重建请求，尚未调用模型，不会重跑已完成的工具。
+                if backfill:
+                    return await self._build_completion_kw(
+                        backfill=False, compaction_retry=compaction_retry, context_prepared=True,
+                    )
+                if compaction_retry and self.main_model_for_compress:
+                    extra = max(0, _wire_total - _canonical_projection_estimate)
+                    await self._await_compaction_pre_loop(
+                        self.session.meta, self.main_model_for_compress, extra_tokens=extra,
+                    )
+                    return await self._build_completion_kw(
+                        backfill=False, compaction_retry=False, context_prepared=True,
+                    )
             _requires_emergency_trim = (
                 getattr(self, "_context_hard_drain_failed", False)
                 or int(_final_estimate.get("estimate_total") or 0) > _wire_safe
@@ -2480,7 +2548,7 @@ class FlopsRunner(Runner):
             # 兜底，若连读取这个标记都因构造方式特殊（如测试用 __new__ 绕过 __init__）而
             # AttributeError，就会在兜底里再抛一次异常，反而击穿这道防线——默认值 False
             # 与 __init__ 里的初始值一致，正常 runner 行为不变。
-            if getattr(self, "_context_hard_drain_failed", False):
+            if getattr(self, "_context_hard_drain_failed", False) or _budget_checked_overflow:
                 raise PreflightError(
                     "上下文压缩未能完成且无法验证最终请求预算，已阻止发送以避免模型超窗。"
                 ) from _telemetry_exc

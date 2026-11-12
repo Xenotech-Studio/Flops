@@ -23,6 +23,7 @@ os.environ.setdefault("FLOPS_MEMORY_STEWARD", "1")
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 sys.path.insert(0, os.path.join(_HERE, "..", ".."))
+sys.path.insert(0, os.path.join(_HERE, "..", "flops_agent", "src"))
 
 GOLDEN_DIR = Path(_HERE) / "golden" / "steward"
 UID = "steward_golden_test"

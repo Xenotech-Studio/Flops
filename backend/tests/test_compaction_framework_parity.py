@@ -379,23 +379,24 @@ def test_build_llm_messages_with_context_projection_parity_with_active_summary(_
     )
     outcome = new.repair_active(policy, cfg, msgs, record, [record], _fmt, active_id="cs-1")
     active_after_repair = record if (not outcome.changed or outcome.new_active_id == record.id) else None
-    # 确认这条测试真的走了"repair 判定当前 active 失效、需要 rehome/clear"分支，不是空洞通过
-    assert outcome.changed is True and outcome.new_active_id is None
-    assert active_after_repair is None
-    assert conv.get("active_context_summary_id") is None
+    # 覆盖范围有效就保留摘要；尾部大小只影响规划和本次窗口。
+    assert outcome.changed is False
+    assert active_after_repair is record
+    assert conv.get("active_context_summary_id") == "cs-1"
 
-    new_out = new.build_llm_messages_with_context_projection(
+    new_out = new.build_context_projection(
         cfg, msgs, active_after_repair, format_metadata=_fmt,
+        min_tail_tokens=old.verbatim_min_tail_tokens(),
+        min_tail_messages=old.verbatim_min_tail_messages(),
+        max_total_tokens=old.context_wire_safe_tokens(None),
         reinject_tool_results_count=old.reinject_tool_results_count(),
         reinject_budget_chars=old.reinject_budget_chars(),
-    )
+    ).messages
     assert old_out == new_out
 
 
 def test_build_llm_messages_with_context_projection_parity_active_summary_survives_repair(_compress_enabled_config: None) -> None:
-    """与上一条对照：挑一个小到 repair 不会碰它的 active 摘要，走"摘要+尾部"这条真正的路径
-    （上一条因为尾部太大反而被 repair 清空，退化成了全量展开——两条合起来才覆盖 build 的两侧
-    输出形态）。"""
+    """覆盖直接沿用有效摘要的正常请求。"""
     msgs = _synthetic_conversation(250)
     active_record = {
         "id": "cs-1",
