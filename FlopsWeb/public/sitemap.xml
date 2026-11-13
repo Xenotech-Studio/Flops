@@ -72,6 +72,11 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build" />
   </url>
   <url>
+    <loc>https://flops.xenotech.studio/cn/docs/contribute</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute" />
+  </url>
+  <url>
     <loc>https://flops.xenotech.studio/cn/docs/whats-new</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/whats-new" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/whats-new" />
@@ -176,14 +181,14 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/dev-overview" />
   </url>
   <url>
-    <loc>https://flops.xenotech.studio/cn/docs/build/architecture</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/architecture" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/architecture" />
+    <loc>https://flops.xenotech.studio/cn/docs/contribute/architecture</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute/architecture" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute/architecture" />
   </url>
   <url>
-    <loc>https://flops.xenotech.studio/cn/docs/build/device-identity</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/device-identity" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/device-identity" />
+    <loc>https://flops.xenotech.studio/cn/docs/contribute/device-identity</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute/device-identity" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute/device-identity" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api</loc>
@@ -211,9 +216,9 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
   </url>
   <url>
-    <loc>https://flops.xenotech.studio/cn/docs/build/llm-provider-integration</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/llm-provider-integration" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/llm-provider-integration" />
+    <loc>https://flops.xenotech.studio/cn/docs/contribute/llm-provider-integration</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute/llm-provider-integration" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute/llm-provider-integration" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/cn/docs/whats-new/release-notes</loc>
@@ -230,6 +235,11 @@
     <loc>https://flops.xenotech.studio/docs/build</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/docs/contribute</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/whats-new</loc>
@@ -336,14 +346,14 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/dev-overview" />
   </url>
   <url>
-    <loc>https://flops.xenotech.studio/docs/build/architecture</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/architecture" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/architecture" />
+    <loc>https://flops.xenotech.studio/docs/contribute/architecture</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute/architecture" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute/architecture" />
   </url>
   <url>
-    <loc>https://flops.xenotech.studio/docs/build/device-identity</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/device-identity" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/device-identity" />
+    <loc>https://flops.xenotech.studio/docs/contribute/device-identity</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute/device-identity" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute/device-identity" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api</loc>
@@ -371,9 +381,9 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node/wechat-listen" />
   </url>
   <url>
-    <loc>https://flops.xenotech.studio/docs/build/llm-provider-integration</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/llm-provider-integration" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/llm-provider-integration" />
+    <loc>https://flops.xenotech.studio/docs/contribute/llm-provider-integration</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/contribute/llm-provider-integration" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/contribute/llm-provider-integration" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/whats-new/release-notes</loc>

@@ -116,6 +116,8 @@ html[data-theme="dark"] .form-group input:focus {
   text-decoration: underline;
 }
 
+.login-recovery { margin-left: 12px; }
+
 .reg-code-row {
   display: flex;
   gap: 8px;
@@ -162,3 +164,29 @@ html[data-theme="dark"] .form-group input:focus {
 .public-auth-page { height: 100%; overflow-y: auto; background: var(--color-bg-muted); }
 .public-auth-page .login-container { height: auto; min-height: calc(100% - var(--public-header-height, 64px)); max-height: none; overflow: visible; padding: 32px 16px; }
 .public-auth-page .login-box { box-sizing: border-box; }
+
+/* Public forms must not inherit the business screens' .form-group color tokens. */
+.public-auth-page .form-group input:not([type="checkbox"]):not([type="radio"]) {
+  border: 1px solid var(--color-border-strong);
+  border-radius: 10px;
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+.public-auth-page .form-group input:focus-visible {
+  outline: 2px solid var(--color-text-muted);
+  outline-offset: 2px;
+}
+
+@media (max-width: 900px) {
+  .public-auth-page .login-box { padding: 28px 20px; }
+  .public-auth-page .form-group input:not([type="checkbox"]):not([type="radio"]) {
+    min-height: 48px;
+    min-width: 0;
+    font-size: 16px;
+  }
+  .public-auth-page .login-button { min-height: 48px; font-size: 16px; }
+  .public-auth-page .login-alt-action a { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding-inline: 4px; }
+  .public-auth-page .login-alt-action { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 4px; line-height: 1.7; }
+  .public-auth-page .login-recovery { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; flex-basis: 100%; gap: 0 4px; margin-left: 0; }
+}

@@ -73,6 +73,23 @@ for (const page of routes) {
   await writeFile(output, html);
   bytes += Buffer.byteLength(html);
 }
+// Keep old links usable without the application bundle; the same aliases drive AppRoutes.
+let redirectCount = 0;
+for (const page of pages) {
+  for (const alias of page.redirects || []) {
+    const paths = [languagePath(alias, page.lang)];
+    if (page.lang === 'en') paths.push(`/en${languagePath(alias, 'en')}`);
+    for (const from of paths) {
+      if (!/^\/(?:cn\/|en\/)?docs(?:\/[\w-]+)*$/.test(from)) throw new Error(`Unsafe redirect: ${from}`);
+      const target = escape(page.href);
+      const html = `<!doctype html><html lang="${page.lang === 'en' ? 'en' : 'zh-CN'}"><head><meta charset="utf-8"><title>${escape(page.title)}</title><link rel="canonical" href="${origin}${target}"><script>location.replace(${JSON.stringify(page.href)} + location.search + location.hash)</script><meta http-equiv="refresh" content="0;url=${target}"></head><body><a href="${target}">${escape(page.title)}</a></body></html>`;
+      const output = join(root, 'dist', from, 'index.html');
+      await mkdir(dirname(output), { recursive: true });
+      await writeFile(output, html);
+      redirectCount++;
+    }
+  }
+}
 const markdownLink = (label, path) => `- [${label.replace(/[\[\]]/g, '')}](${origin}${path})`;
 const llms = [
   '# Flops', '', '> Flops is a personal AI steward that plans and executes work across your devices and cloud services.', '',
@@ -96,4 +113,4 @@ for (const dir of ['public', 'dist']) {
   await writeFile(join(root, dir, 'llms.txt'), llms);
   await writeFile(join(root, dir, 'sitemap.xml'), sitemap);
 }
-console.log(`Prerendered ${routes.length} documentation HTML files (${bytes} bytes); llms.txt ${Buffer.byteLength(llms)} bytes; sitemap.xml ${Buffer.byteLength(sitemap)} bytes (${sitemapPages.length} URLs).`);
+console.log(`Prerendered ${routes.length} documentation HTML files (${bytes} bytes) and ${redirectCount} redirects; llms.txt ${Buffer.byteLength(llms)} bytes; sitemap.xml ${Buffer.byteLength(sitemap)} bytes (${sitemapPages.length} URLs).`);

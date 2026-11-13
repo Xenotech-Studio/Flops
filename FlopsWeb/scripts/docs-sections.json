@@ -14,6 +14,13 @@
     "kind": "contract"
   },
   {
+    "id": "contribute",
+    "title": "开源贡献",
+    "href": "/docs/contribute",
+    "order": 30,
+    "kind": "contract"
+  },
+  {
     "id": "changelog",
     "title": "更新内容",
     "href": "/docs/whats-new",

@@ -5,6 +5,7 @@ import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
 import Intro from './pages/Intro';
 import Docs from './pages/Docs';
+import docsMetadata from './content/docs/_meta.json';
 import Register from './pages/Register';
 import ForgotPassword from './pages/ForgotPassword';
 import Chat from './pages/Chat';
@@ -143,6 +144,8 @@ function ChatPersistentLayout() {
 }
 
 const legacySlugs = { 'quick-start': 'what-is-flops', concepts: 'what-is-flops', install: 'install-and-onboard', 'data-security': 'privacy-security', cases: 'scenarios', browser: 'cobrowser', tutorial: 'what-is-flops' };
+const docsRedirects = docsMetadata.groups.flatMap((group) => group.pages.flatMap((page) =>
+  (page.redirects || []).map((from) => ({ from, to: page.href }))));
 
 function PublicRedirect({ to }) {
   const { search, hash } = useLocation();
@@ -165,6 +168,7 @@ function AppRoutes() {
         <Route path={`${prefix}/intro`} element={<Intro />} />
         <Route path={`${prefix}/docs`} element={<Docs key={prefix} />} />
         <Route path={`${prefix}/docs/build/*`} element={<Docs key={prefix} section="build" />} />
+        {docsRedirects.map(({ from, to }) => <Route key={from} path={`${prefix}${from}`} element={<PublicRedirect to={`${prefix}${to}`} />} />)}
         {Object.entries(legacySlugs).map(([old, current]) => <Route key={old} path={`${prefix}/docs/${old}`} element={<PublicRedirect to={`${prefix}/docs/${current}`} />} />)}
         <Route path={`${prefix}/docs/:slug`} element={<Docs key={prefix} />} />
         <Route path={`${prefix}/docs/:area/:slug`} element={<Docs key={prefix} />} />

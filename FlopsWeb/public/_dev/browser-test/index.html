@@ -8,7 +8,22 @@
   <link rel="icon" href="data:,">
   <title>CoBrowser 浏览器测试 · Flops</title>
   <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #203047; background: #f3f6fa; line-height: 1.6; }
+    :root {
+      color-scheme: light dark;
+      --page: #f3f6fa; --panel: #fff; --case: #f7f9fc; --control: #fff; --result: #edf2fa;
+      --text: #203047; --muted: #54647b; --border: #c7d3e3; --control-border: #76859a;
+      --hover: #eaf0fa; --primary: #245acc; --primary-hover: #1947aa; --on-primary: #fff;
+      --link: #174db7; --focus: #996000; --notice: #6a80a3; --backdrop: #15233ab3; --shadow: #0004;
+      font-family: system-ui, sans-serif; color: var(--text); background: var(--page); line-height: 1.6;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #101823; --panel: #192434; --case: #202e40; --control: #111c2b; --result: #101c2e;
+        --text: #e5edf8; --muted: #b5c3d7; --border: #50627c; --control-border: #8294ac;
+        --hover: #2c3d54; --primary: #a9c7ff; --primary-hover: #c1d6ff; --on-primary: #102546;
+        --link: #9fc2ff; --focus: #ffd276; --notice: #8fa9cf; --backdrop: #030914c9; --shadow: #0009;
+      }
+    }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     body { margin: 0; }
@@ -17,28 +32,29 @@
     h2 { margin: 0 0 12px; font-size: 1.2rem; }
     h3 { margin: 0 0 8px; font-size: 1.05rem; }
     p { margin: 8px 0 16px; }
-    .muted { color: #54647b; }
-    .notice { border-left: 4px solid #6a80a3; padding-left: 14px; }
-    .panel { margin-top: 20px; padding: 24px; background: white; border: 1px solid #d9e1ec; border-radius: 12px; }
+    .muted { color: var(--muted); }
+    .notice { border-left: 4px solid var(--notice); padding-left: 14px; }
+    .panel { margin-top: 20px; padding: 24px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
-    .case { padding: 16px; background: #f7f9fc; border-radius: 8px; }
+    .case { padding: 16px; background: var(--case); border-radius: 8px; }
     button, input, textarea, select { font: inherit; }
-    button { cursor: pointer; border: 1px solid #b9c6d9; border-radius: 6px; padding: 8px 14px; background: white; color: #203047; }
-    button:hover { background: #eaf0fa; }
-    .primary { background: #245acc; color: white; border-color: #245acc; }
-    .primary:hover { background: #1947aa; }
-    :focus-visible { outline: 3px solid #e4a32b; outline-offset: 3px; }
+    button { cursor: pointer; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px 14px; background: var(--control); color: var(--text); }
+    button:hover { background: var(--hover); }
+    .primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+    .primary:hover { background: var(--primary-hover); }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
     label { display: block; margin: 12px 0 5px; }
-    input[type="text"], textarea, select { width: 100%; border: 1px solid #b9c6d9; border-radius: 6px; padding: 8px; background: white; color: #203047; }
+    input[type="text"], textarea, select { width: 100%; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px; background: var(--control); color: var(--text); }
+    input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
     textarea { min-height: 100px; resize: vertical; }
-    input[type="checkbox"] { width: 18px; height: 18px; vertical-align: middle; }
+    input[type="checkbox"] { width: 18px; height: 18px; vertical-align: middle; accent-color: var(--primary); }
     .actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 16px 0; }
-    a { color: #174db7; text-underline-offset: 3px; }
-    output, pre { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; margin: 12px 0 0; background: #edf2fa; border-radius: 6px; font-family: ui-monospace, monospace; }
+    a { color: var(--link); text-underline-offset: 3px; }
+    output, pre { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; margin: 12px 0 0; background: var(--result); border-radius: 6px; font-family: ui-monospace, monospace; }
     #event-log { padding-left: 24px; max-height: 320px; overflow: auto; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .9rem; }
     #event-log li { padding: 5px 0; }
-    .backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 20px; background: #15233ab3; }
-    .modal { width: min(100%, 480px); max-height: 90vh; overflow: auto; background: white; border-radius: 12px; padding: 28px; box-shadow: 0 16px 60px #0004; }
+    .backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 20px; background: var(--backdrop); }
+    .modal { width: min(100%, 480px); max-height: 90vh; overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 28px; box-shadow: 0 16px 60px var(--shadow); }
     @media (max-width: 480px) { main { padding: 20px 12px 40px; } .panel { padding: 18px; } }
   </style>
 </head>

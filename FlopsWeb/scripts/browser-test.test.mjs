@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -71,6 +72,8 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
   assert.match(html, /connect-src 'none'; form-action 'none'/);
   assert.match(html, /id="html-modal"[^>]* hidden/);
   assert.match(html, /role="dialog" aria-modal="true"/);
+  assert.match(html, /color-scheme:\s*light dark\s*;/);
+  assert.match(html, /@media\s*\(prefers-color-scheme:\s*dark\)/);
   assert.doesNotMatch(html, /<(?:script|img|iframe)\b[^>]*\bsrc=|<link[^>]*stylesheet/i);
   assert.doesNotMatch(script, /\b(?:fetch|XMLHttpRequest|WebSocket|navigator|localStorage|sessionStorage)\b|document\.cookie|innerHTML/);
   assert.equal([...html.matchAll(/<script\b/g)].length, 1);
@@ -210,4 +213,114 @@ test('existing homepage, login and public API still serve their original content
   assert.equal(api.status, 200);
   assert.match(api.headers['content-type'], /^application\/json\b/);
   assert.equal(typeof JSON.parse(api.body), 'object');
+});
+
+// Opt-in real rendering with an already installed Playwright module. This uses
+// a fresh headless Chromium profile, never Electron or the user's browser.
+const playwrightModule = process.env.FLOPS_BROWSER_TEST_PLAYWRIGHT;
+test('browser themes update immediately with readable controls, logs and HTML modal', {
+  skip: !playwrightModule, timeout: 60000,
+}, async t => {
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ headless: true,
+    executablePath: process.env.FLOPS_BROWSER_TEST_CHROMIUM || chromium.executablePath() });
+  t.after(() => browser.close());
+  const screenshots = process.env.FLOPS_BROWSER_TEST_SCREENSHOTS;
+  if (screenshots) mkdirSync(screenshots, { recursive: true });
+  const nativeDialogs = [], errors = [];
+  const url = origin ? new URL(route, origin).href : new URL('public/_dev/browser-test/index.html', webRoot).href;
+
+  for (const initial of ['light', 'dark']) {
+    const context = await browser.newContext({ colorScheme: initial, viewport: { width: 1100, height: 900 } });
+    const page = await context.newPage();
+    page.on('dialog', async dialog => { nativeDialogs.push(dialog.type()); await dialog.dismiss(); });
+    page.on('pageerror', error => errors.push(error.message));
+    const response = await page.goto(url);
+    if (origin) { assert.equal(response.status(), 200); assert.equal(await response.text(), html); }
+    assert.equal(await page.locator('#html-modal').isVisible(), false);
+    await page.evaluate(() => { window.themeProbeDocument = {}; });
+    const marker = await page.evaluateHandle(() => window.themeProbeDocument);
+    await page.locator('#text-input').fill('主题测试文本');
+    await page.locator('#textarea-input').fill('第一行\n第二行');
+    await page.locator('#select-input').selectOption('beta');
+    await page.locator('#checkbox-input').check();
+    await page.locator('button[type="submit"]').click();
+    const result = await page.locator('#form-result').textContent();
+
+    async function audit(scheme, modal = false) {
+      const metrics = await page.evaluate(modal => {
+        const rgb = value => value.match(/[\d.]+/g).map(Number);
+        const blend = (front, back) => front.slice(0, 3).map((v, i) => v * (front[3] ?? 1) + back[i] * (1 - (front[3] ?? 1)));
+        const luminance = color => color.slice(0, 3).map(v => v / 255)
+          .map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
+          .reduce((sum, v, i) => sum + v * [.2126, .7152, .0722][i], 0);
+        const contrast = (a, b) => (Math.max(luminance(a), luminance(b)) + .05) / (Math.min(luminance(a), luminance(b)) + .05);
+        const background = element => {
+          const ancestors = [];
+          for (let e = element; e; e = e.parentElement) ancestors.unshift(e);
+          return ancestors.reduce((bg, e) => blend(rgb(getComputedStyle(e).backgroundColor), bg), [255, 255, 255]);
+        };
+        const selectors = modal ? ['.modal', '.modal p', '.modal button'] :
+          ['html', '.panel', '.case', '.muted', '.notice', 'a', 'output', '#event-log li', 'input[type="text"]', 'textarea', 'select', 'button'];
+        const rows = selectors.flatMap(selector => [...document.querySelectorAll(selector)]
+          .filter(e => e.getClientRects().length).map(e => {
+            const style = getComputedStyle(e), bg = background(e);
+            return { selector, ratio: contrast(rgb(style.color), bg) };
+          }));
+        const controls = [...document.querySelectorAll('input[type="text"], textarea, select')].map(e => ({
+          selector: e.tagName, ratio: contrast(rgb(getComputedStyle(e).borderTopColor), background(e)),
+          scheme: getComputedStyle(e).colorScheme,
+        }));
+        const placeholders = [...document.querySelectorAll('[placeholder]')].map(e => ({
+          selector: e.tagName, ratio: contrast(rgb(getComputedStyle(e, '::placeholder').color), background(e)),
+        }));
+        const target = document.querySelector(modal ? '.modal' : 'html');
+        return { rows, controls, placeholders, dark: matchMedia('(prefers-color-scheme: dark)').matches,
+          scheme: getComputedStyle(document.documentElement).colorScheme, background: getComputedStyle(target).backgroundColor,
+          darkSurface: luminance(background(target)) < .1, checkboxScheme: getComputedStyle(document.querySelector('#checkbox-input')).colorScheme };
+      }, modal);
+      assert.equal(metrics.dark, scheme === 'dark');
+      assert.equal(metrics.darkSurface, scheme === 'dark');
+      assert.equal(metrics.scheme, 'light dark');
+      assert.equal(metrics.checkboxScheme, 'light dark');
+      assert.ok(metrics.rows.length > 0);
+      for (const row of [...metrics.rows, ...metrics.placeholders]) assert.ok(row.ratio >= 4.5, `${scheme} ${row.selector}: text contrast ${row.ratio}`);
+      for (const row of metrics.controls) {
+        assert.ok(row.ratio >= 3, `${scheme} ${row.selector}: border contrast ${row.ratio}`);
+        assert.equal(row.scheme, 'light dark');
+      }
+      if (screenshots) await page.screenshot({ path: join(screenshots, `${scheme}-${modal ? 'modal' : 'page'}.png`), fullPage: !modal });
+      return metrics.background;
+    }
+
+    const first = await audit(initial);
+    for (const scheme of [initial === 'light' ? 'dark' : 'light', initial]) {
+      await page.emulateMedia({ colorScheme: scheme });
+      const current = await audit(scheme);
+      if (scheme === initial) assert.equal(current, first); else assert.notEqual(current, first);
+      for (const selector of ['#modal-button', '#alert-button']) {
+        await page.locator(selector).hover(); // Never click a native dialog button.
+        await audit(scheme);
+      }
+      await page.mouse.move(0, 0);
+      await page.locator('#modal-button').click();
+      assert.equal(await page.locator('#html-modal').isVisible(), true);
+      const before = await audit(scheme, true);
+      const changed = scheme === 'light' ? 'dark' : 'light';
+      await page.emulateMedia({ colorScheme: changed });
+      assert.notEqual(await audit(changed, true), before);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#html-modal').isVisible(), false);
+      assert.equal(await page.evaluate(saved => saved === window.themeProbeDocument, marker), true);
+      assert.equal(await page.locator('#text-input').inputValue(), '主题测试文本');
+      assert.equal(await page.locator('#textarea-input').inputValue(), '第一行\n第二行');
+      assert.equal(await page.locator('#select-input').inputValue(), 'beta');
+      assert.equal(await page.locator('#checkbox-input').isChecked(), true);
+      assert.equal(await page.locator('#form-result').textContent(), result);
+      for (const id of ['alert', 'confirm', 'prompt']) assert.equal(await page.locator(`#${id}-result`).textContent(), '尚未触发');
+    }
+    await context.close();
+  }
+  assert.deepEqual(nativeDialogs, [], 'Theme checks must never open native dialogs');
+  assert.deepEqual(errors, []);
 });
