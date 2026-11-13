@@ -281,7 +281,8 @@ def test_start_continue_return_axis(env, monkeypatch, name, status, expected):
     monkeypatch.setattr(server, "_spawn_flops_subagent", AsyncMock(return_value={"success": True, "session_id": TARGET}))
     monkeypatch.setattr(server, "push_send_queue_item", lambda *a: None)
     monkeypatch.setattr(server, "_spawn_send_queue_drain_run", AsyncMock())
-    out = run_tool(name, prompt="继续", track="none", session_id=TARGET)
+    out = run_tool(name, prompt="继续", track="none", session_id=TARGET,
+                   **({"title": "授权测试"} if name == "subagent_start" else {}))
     assert_axis(out, expected)
     assert out["agent_key_source"] == status
 

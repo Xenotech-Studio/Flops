@@ -101,7 +101,7 @@ def prepare_route(product, monkeypatch, *, modern=True, busy=False, kind='codex'
     from agent.tools.subagent.steering import CAPABILITY
     device, conv = 'test-device', 'test-parent'
     r.set(f'conversation:{user}:{conv}', json.dumps({}))
-    caps = [f'executor.{kind}.agent'] + ([CAPABILITY] if modern else [])
+    caps = [f'executor.{kind}.agent', 'executor.subagent.title.v1'] + ([CAPABILITY] if modern else [])
     executor = {'device_id': device, 'device_name': device, 'capabilities': caps}
     r.set(f'local_executor:{user}:{device}', json.dumps(executor))
     monkeypatch.setattr(server, '_list_online_local_executors', lambda _: [executor])
@@ -118,6 +118,8 @@ def prepare_route(product, monkeypatch, *, modern=True, busy=False, kind='codex'
         args = {'agent_type': kind, 'prompt': 'append', 'session_id': 'test-thread',
                 'device_id': device, 'track': 'notify', 'message_id': 'stable-id', **changes}
         function_name = args.pop('_function_name', 'subagent_continue')
+        if function_name == 'subagent_start':
+            args.setdefault('title', 'Timeout contract test')
         return await server._execute_via_executor(None, function_name=function_name, arguments=args,
             tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv)
     return invoke
@@ -174,6 +176,7 @@ def test_offline_executor_never_dispatches(product, monkeypatch):
 ])
 def test_optional_timeout_route_to_native_delivery(product, monkeypatch, tmp_path,
         function_name, busy, options, expected_total, expected_idle):
+    monkeypatch.setenv("FLOPS_SUBAGENT_TITLE_DIR", str(tmp_path / "titles"))
     import importlib.util
     sys.path.insert(0, str(ROOT/'FlopsDesktop'))
     spec = importlib.util.spec_from_file_location('timeout_executor_fakes',

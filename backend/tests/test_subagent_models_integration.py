@@ -84,7 +84,8 @@ def test_flops_invalid_id_rejected_before_any_start(product, monkeypatch, functi
     monkeypatch.setattr(server, "_spawn_flops_subagent", spawn)
     result = asyncio.run(server._execute_flops_subagent(
         function_name=function_name, arguments={"agent_type": "flops", "model": "invalid",
-            "track": track, "prompt": "test", "session_id": "test-session"},
+            "track": track, "prompt": "test", "session_id": "test-session",
+            **({"title": "Model validation test"} if function_name == "subagent_start" else {})},
         user_id=user, conversation_id="test-parent"))
     assert result["success"] is False
     assert result["model_discovery"]["models"] == [{"id": "owner:provider/valid"}]

@@ -70,6 +70,25 @@ def _subagent_track(arguments: Any) -> str:
     return ""
 
 
+def validate_subagent_title(function_name: str, arguments: Any) -> Optional[str]:
+    """Runtime boundary: JSON-schema defaults do not reject unknown fields."""
+    if function_name not in ("subagent_start", "subagent_continue"):
+        return None
+    a: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
+    if function_name == "subagent_continue" and "title" in a:
+        return "subagent_continue 禁止 title 字段；随消息改名请使用 update_title。"
+    if function_name == "subagent_start" and "update_title" in a:
+        return "subagent_start 使用必填 title，不接受 update_title。"
+    field = "title" if function_name == "subagent_start" else "update_title"
+    if field == "title" or field in a:
+        value = a.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return f"{field} 必须是非空白字符串。"
+    if not isinstance(a.get("prompt"), str) or not a["prompt"].strip():
+        return "prompt 必须是非空白字符串；标题管理必须随消息发送。"
+    return None
+
+
 def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]:
     """校验 subagent_start / subagent_continue 的 track（均必填、按 kind 约束取值）。
 
@@ -128,7 +147,7 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     """
     a = args if isinstance(args, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— args 来自 LLM 工具调用参数，运行时类型不受静态声明保证
     spec = SUBAGENT_TYPES.get(_subagent_agent_type(a)) or {}
-    passthrough = ("prompt", "cwd", "model", "timeout_seconds", "stream_idle_timeout_seconds", "device_id")
+    passthrough = ("prompt", "cwd", "model", "timeout_seconds", "stream_idle_timeout_seconds", "device_id", "title", "update_title")
     # track 是服务端概念，执行端只认 background：notify/none → 异步 spawn（bg_task_registry 托管，
     # 完成发 task_finished）；sync → 阻塞（原路径，不带 background）。旧执行端不识别 background 时会
     # 忽略并同步返回（服务端据「结果有无 task_id」判定实际是否异步，见 _execute_via_executor）。
@@ -137,12 +156,14 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
         return "local_subagent_list_models", {k: a[k] for k in ("agent_type", "cwd", "refresh", "device_id") if k in a}
     if function_name == "subagent_start":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
+        ea["_subagent_title_v1"] = True
         if _is_async:
             ea["background"] = True
             ea["_subagent_track"] = _subagent_track(a)
         return spec.get("executor_run_tool"), ea
     if function_name == "subagent_continue":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
+        ea["_subagent_title_v1"] = True
         sid = str(a.get("session_id") or "").strip()
         if sid:
             ea["resume_session_id"] = sid

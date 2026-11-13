@@ -77,7 +77,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     now = datetime.now(timezone.utc).isoformat()
     record: dict[str, Any] = {k: data[k] for k in (
         "turn_sequence", "message_id", "message_ids", "delivery", "terminal_error", "model_discovery",
-        "prompt_preview", "model", "requested_model", "origin_device_id",
+        "title", "title_source", "title_update", "prompt_preview", "model", "requested_model", "origin_device_id",
     ) if k in data}
     record.update(kind="codex", codex_control=True, session_id=sid, turn_id=tid, task_id=task,
         device_id=device_id, spawner_conversation_id=conversation_id,
@@ -88,7 +88,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
         record["result_summary"] = str(data.get("result_text") or data.get("stdout") or data.get("log_tail") or "")[-4000:]
     notification = {"kind": "subagent_done", "subagent_kind": "codex", "session_id": sid,
         "task_id": task, "turn_id": tid, "message_ids": data.get("message_ids") or [data.get("message_id")],
-        "summary": str(record.get("result_summary") or "")[-400:], "title": str(data.get("prompt_preview") or "")[:60],
+        "summary": str(record.get("result_summary") or "")[-400:], "title": str(data.get("title") or ""), "title_source": data.get("title_source"),
         "status": state, "agent_ok": ok, "exit_code": data.get("exit_code"), "observed_at": now,
         **{k: data[k] for k in ("terminal_error", "model_discovery", "origin_attribution") if k in data}}
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()

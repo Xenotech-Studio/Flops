@@ -293,10 +293,11 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_start",
-            "description": "新开一个 subagent 会话去完成任务/答疑。subagent 是一类「子 agent」：由 agent_type 指定用哪种——claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI（均在执行端本地运行，适合代码级/项目级任务）；flops=一个新的 Flops 云端对话（作为可编排的子 agent，适合让另一个 Flops agent 独立跑一段委托任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。\n\n**track 必填，每次显式选择**：sync=阻塞等它跑完、结果直接在本工具返回里（仅 claude/cursor/codex 支持）；notify=异步开启、立刻返回 session_id 不阻塞、它完成后会主动通知你（把完成事件送回本对话唤醒你）；none=异步开启、开了就不追踪、之后你要主动用 subagent_get_session 查它状态/结果才看得到。你自己判断：要马上拿结果继续用 sync；开了让它后台跑、完成时想被叫醒用 notify；纯派发出去不关心回执用 none。\n\n约束：flops 型只支持 track=notify/none（不支持 sync）。需先 open_tool_packages 打开 /tools/subagent；claude/cursor/codex 还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent、codex→executor.codex.agent）。cwd/device_id/model 等仅 claude/cursor/codex 适用。\n\n**给子 agent 发图片（image_urls，仅 flops 型）**：任务涉及看图/截图/图表/UI/照片等视觉内容时，把图片的 COS HTTPS 直链放进 image_urls，子 agent 才能真正“看到”这些图（就像用户发图给它一样）——视觉模型直接看，非视觉模型会得到提示并可用 read_image 工具旁路看。图片 URL 从哪来：用户发给你的图、或本地文件经 local_file_to_attachment_url 转出的 COS 直链。同时 prompt 里要用文字说明上下文（图文结合，别只丢图不说要它干嘛）。\n\nFlops 跨对话操作成功返回 authorization（not_required=本次操作无需授权；pre_existing=复用历史批准的凭证；just_granted=本次刚批准）和 authorized_at（批准记录中的时间；无需授权或历史时间未知时为 null）。",
+            "description": "新开一个 subagent 会话去完成任务/答疑。title 必填且非空白，独立于 prompt。subagent 是一类「子 agent」：由 agent_type 指定用哪种——claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI（均在执行端本地运行，适合代码级/项目级任务）；flops=一个新的 Flops 云端对话（作为可编排的子 agent，适合让另一个 Flops agent 独立跑一段委托任务）。返回中含 session_id，下一轮在同一会话继续要把它传给 subagent_continue。\n\n**track 必填，每次显式选择**：sync=阻塞等它跑完、结果直接在本工具返回里（仅 claude/cursor/codex 支持）；notify=异步开启、立刻返回 session_id 不阻塞、它完成后会主动通知你（把完成事件送回本对话唤醒你）；none=异步开启、开了就不追踪、之后你要主动用 subagent_get_session 查它状态/结果才看得到。你自己判断：要马上拿结果继续用 sync；开了让它后台跑、完成时想被叫醒用 notify；纯派发出去不关心回执用 none。\n\n约束：flops 型只支持 track=notify/none（不支持 sync）。需先 open_tool_packages 打开 /tools/subagent；claude/cursor/codex 还需对应执行端在线并具备能力（claude→executor.claude.agent、cursor→executor.cursor.agent、codex→executor.codex.agent）。cwd/device_id/model 等仅 claude/cursor/codex 适用。\n\n**给子 agent 发图片（image_urls，仅 flops 型）**：任务涉及看图/截图/图表/UI/照片等视觉内容时，把图片的 COS HTTPS 直链放进 image_urls，子 agent 才能真正“看到”这些图（就像用户发图给它一样）——视觉模型直接看，非视觉模型会得到提示并可用 read_image 工具旁路看。图片 URL 从哪来：用户发给你的图、或本地文件经 local_file_to_attachment_url 转出的 COS 直链。同时 prompt 里要用文字说明上下文（图文结合，别只丢图不说要它干嘛）。\n\nFlops 跨对话操作成功返回 authorization（not_required=本次操作无需授权；pre_existing=复用历史批准的凭证；just_granted=本次刚批准）和 authorized_at（批准记录中的时间；无需授权或历史时间未知时为 null）。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "title": {"type": "string", "pattern": "\\S", "description": "必填，非空白显式标题。建议中文≤15字/英文≤30字母，简洁且有区分度；仅建议，不硬限。"},
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "子 agent 类型：claude=Claude Code CLI，cursor=Cursor CLI，codex=OpenAI Codex CLI，flops=新开一个 Flops 云端对话作为子 agent。用户点名哪个就用哪个；代码/项目类默认 claude。"},
                     "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "必填，结果关注度/执行模式：sync=阻塞等结果（仅 claude/cursor/codex）；notify=异步、完成主动通知本对话；none=异步、不追踪、需主动查。无默认，每次必须显式给出。"},
                     "message_id": {"type": "string", "description": "可选，仅 Codex：重试时沿用同一 ID 与相同正文/选项，避免重复送达；省略时由工具调用生成。"},
@@ -309,7 +310,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。claude/cursor/codex：流式连续无新输出超过该秒数则结束，上限86400；不填默认3600。flops 型忽略。"},
                     "timeout_seconds": {"type": "integer", "description": "可选。claude/cursor/codex：总运行时长上限（秒），0=不按总时长截断，上限86400。flops 型忽略。"}
                 },
-                "required": ["agent_type", "track", "prompt"]
+                "required": ["agent_type", "track", "prompt", "title"],
+                "additionalProperties": False
             }
         }
     },
@@ -317,10 +319,11 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_continue",
-            "description": "在已有 subagent 会话里继续对话/追加任务。Codex 工作中会自动使用原生 steering，返回 delivery.status=accepted 表示原生已接收，execution_status 才是执行状态；unknown 表示送达未确认，不要换 ID 重发。支持的执行端空闲时仍在原 session 开下一轮，不另开会话。忙时不能切换 model/cwd。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。\n\n**track 必填（每次显式选择、不继承上次）：请按任务性质选——需要立即拿到结果继续当前对话用 sync；长任务放后台、完成时要被通知用 notify；放后台且不关心回执用 none。不传会直接报错。** （上一轮是 notify 起的、想接着后台跑，就再传一次 notify，不会自动沿用。）\n\n需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track 三档语义（同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor/codex）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。flops 型只支持 notify/none（不支持 sync）。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**缺钥时**（目标是无钥的加密对话，或目标绑了本对话没有密钥的加密 agent）→ 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。目标与本对话绑同一 agent 时会自动复用本对话已有的 agent 密钥，不打扰用户。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。\n\nauthorized_at 在无需授权或历史批准时间未知时为 null；待决/失败仍按 status/error 判断，不代表已获授权。",
+            "description": "在已有 subagent 会话里继续对话/追加任务。禁止 title 字段；可选 update_title 随消息改名，省略保持原名。prompt 仍必填，不支持只改名。Codex 工作中会自动使用原生 steering，返回 delivery.status=accepted 表示原生已接收，execution_status 才是执行状态；unknown 表示送达未确认，不要换 ID 重发。支持的执行端空闲时仍在原 session 开下一轮，不另开会话。忙时不能切换 model/cwd。把上一轮 subagent_start/subagent_continue 返回的 session_id 与同一 agent_type 传入即可。用户说「继续」「接着改」「在刚才那个会话里」时用本工具。\n\n**track 必填（每次显式选择、不继承上次）：请按任务性质选——需要立即拿到结果继续当前对话用 sync；长任务放后台、完成时要被通知用 notify；放后台且不关心回执用 none。不传会直接报错。** （上一轮是 notify 起的、想接着后台跑，就再传一次 notify，不会自动沿用。）\n\n需已打开 /tools/subagent;executor 类型同 subagent_start 的设备/能力要求。\n\n**track 三档语义（同 subagent_start）**：sync=阻塞等它跑完、结果直接在返回里（仅 claude/cursor/codex）；notify=异步续接、立刻返回不阻塞本轮、完成后通知你；none=异步续接、不追踪。flops 型只支持 notify/none（不支持 sync）。\n\n**续接时也能发图片（image_urls，仅 flops 型）**：本轮要给子 agent 补看新的图/截图时，把 COS HTTPS 直链放进 image_urls（同 subagent_start 的用法）。\n\n**flops 型（向任意 Flops 对话发消息）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 找到 id）。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接把消息投给它并唤醒它跑；**缺钥时**（目标是无钥的加密对话，或目标绑了本对话没有密钥的加密 agent）→ 本次调用会**挂起本轮**并请用户在客户端授权『向该对话发消息』，批准后自动续跑把消息真正发到目标对话、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。目标与本对话绑同一 agent 时会自动复用本对话已有的 agent 密钥，不打扰用户。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。\n\nauthorized_at 在无需授权或历史批准时间未知时为 null；待决/失败仍按 status/error 判断，不代表已获授权。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "update_title": {"type": "string", "pattern": "\\S", "description": "可选，随消息更新非空白标题，省略保持原名；建议中文≤15字/英文≤30字母，不硬限。禁止 title 字段，prompt 仍必填。"},
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "与被续接会话相同的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id；flops 型可为任意 Flops 对话 id）。"},
                     "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "必填（每次显式，不继承上次）：sync=阻塞等它跑完、结果直接在返回里、在父对话内联可见（仅 claude/cursor/codex）；notify=后台续接、立刻返回不阻塞本轮、完成后通知你；none=后台续接、不追踪、需主动 subagent_get_session 查。想接着后台跑就传 notify，想这轮就等到结果传 sync。flops 型只支持 notify/none。"},
@@ -335,7 +338,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "message_id": {"type": "string", "description": "可选，仅 Codex。一次消息的幂等 ID；重试同一输入必须复用，换正文/选项必须换 ID。省略时自动使用工具调用 ID。送达 unknown 时先查原会话，不得盲目重发。"},
                     "force": {"type": "boolean", "description": "可选，默认 false。Codex 始终走原生 steering，force 不会接管旧 exec 或启动第二 writer。claude/cursor 型：该会话上一轮后台 task 仍在跑时，本工具会拒绝（error_code=subagent_session_busy）而不是并发开第二个进程——同一会话并发会让 codex 报 active writer 冲突、让 claude 重复干活。**只有你已确认它确实停了/卡死**（如 subagent_get_session 返回 running=false）才传 true 顶替；「执行端离线」「还没收到完成通知」都不是重派的理由。"}
                 },
-                "required": ["agent_type", "session_id", "track", "prompt"]
+                "required": ["agent_type", "session_id", "track", "prompt"],
+                "additionalProperties": False
             }
         }
     },

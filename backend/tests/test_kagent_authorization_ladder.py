@@ -202,7 +202,7 @@ def _call_start(conv: str, **args: Any) -> Dict[str, Any]:
     with _Patched(_spawn_flops_subagent=_fake_spawn):
         out = asyncio.run(server._execute_flops_subagent(
             function_name="subagent_start",
-            arguments={"agent_type": "flops", "track": "notify", "prompt": "hi", **args},
+            arguments={"agent_type": "flops", "track": "notify", "prompt": "hi", "title": "授权契约测试", **args},
             user_id=UID, conversation_id=conv,
         ))
     return {"out": out, "spawn_kwargs": captured}

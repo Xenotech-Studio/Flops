@@ -165,7 +165,7 @@ def test_tool_to_native_steering_same_writer_and_following_turn(tmp_path, monkey
                 ids = [m['id'] for m in catalog['models']]
                 assert 'gpt-6-astra' in ids, catalog
                 model = 'gpt-6-astra'
-                initial = tool('subagent_start', track='notify', cwd=str(workspace), model=model,
+                initial = tool('subagent_start', title='Codex steering protocol test', track='notify', cwd=str(workspace), model=model,
                     prompt='This is an isolated protocol test. Call a shell tool to run exactly `sleep 15`. Do not write files or inspect anything. After it completes, include any later appended user instruction in your final answer. If none arrived, reply INITIAL_ONLY.')
                 assert initial['delivery']['status'] == 'accepted' and initial['execution_status'] == 'running'
                 assert command_running.wait(90), 'Codex did not start the requested sleep'

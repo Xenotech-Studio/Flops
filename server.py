@@ -1147,6 +1147,11 @@ async def _execute_flops_subagent(
     log = logging.getLogger(__name__)
     a: Dict[str, Any] = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
 
+    title_error = validate_subagent_title(function_name, a)
+    if title_error:
+        return {"success": False, "error_code": "invalid_arguments", "error": title_error,
+                "delivery": {"status": "not_delivered"}, "tool_name": function_name}
+
     if function_name == "subagent_list_models":
         return await _discover_subagent_models_on_device(user_id, conversation_id, "flops", refresh=bool(a.get("refresh")))
 
@@ -1200,6 +1205,7 @@ async def _execute_flops_subagent(
         _spawned = await _spawn_flops_subagent(
             user_id=user_id,
             prompt=str(a.get("prompt") or ""),
+            title=a["title"].strip(),
             track=_subagent_track(a),
             spawner_conversation_id=conversation_id,
             bound_agent_id=(_meta_aid or None),
@@ -1313,7 +1319,33 @@ async def _execute_flops_subagent(
         if a.get("model"):
             from agent.llm_system.model_config import set_conversation_model
             set_conversation_model(user_id, child_cid, a["model"])
-        push_send_queue_item(redis_client_user, user_id, child_cid, _item)
+        title_fields: Dict[str, Any] = {}
+        if "update_title" in a:
+            new_title = a["update_title"].strip()
+            patch: Dict[str, Any] = {"title_source": "flops.conversation.explicit", "title_user_set": True}
+            if _child_enc:
+                patch.update(title=encrypted_meta_sentinel("title"), title_ciphertext=_enc_field_ct(new_title, cast(bytes, _ck)))
+            else:
+                patch["title"] = new_title
+            try:
+                patch_conversation_root_meta(redis_client_user, tkey, patch=patch)
+                stored = json.loads(redis_client_user.get(tkey) or "{}")
+                if any(stored.get(k) != v for k, v in patch.items()):
+                    raise RuntimeError("title write was not confirmed")
+                if rec is not None:
+                    upsert_subagent_session(redis_client_user, user_id, child_cid,
+                        {"title": "" if _child_enc else new_title, "title_source": patch["title_source"]})
+                title_fields = {"title": new_title, "title_source": patch["title_source"], "title_update": {"status": "applied"}}
+            except Exception:
+                return {"success": False, "error_code": "title_update_failed", "error": "标题更新失败，消息未投递。",
+                        "delivery": {"status": "not_delivered"}, "title_update": {"status": "failed"}}
+        elif not _child_enc:
+            title_fields = {"title": _child_meta.get("title"), "title_source": _child_meta.get("title_source")}
+        try:
+            push_send_queue_item(redis_client_user, user_id, child_cid, _item)
+        except Exception:
+            return {"success": False, "error": "消息入队失败", "delivery": {"status": "unknown"}, **title_fields}
+
         # 注册 subagent 子会话才刷登记表 + 寄存 spawner key（唤醒加密 spawner）；任意对话不适用。
         if rec is not None and rec.get("kind") == "flops":
             try:
@@ -1334,6 +1366,7 @@ async def _execute_flops_subagent(
         _send_authz = _authz_strongest(_ck_authz, _kagent_authz(_ka_status))
         return {
             "success": True, "agent_type": "flops", "session_id": child_cid,
+            "delivery": {"status": "accepted"}, **title_fields,
             "track": (rec.get("track") if rec else None), "status": "spawned",
             "tool_name": function_name,
             "access": _ck_access, "agent_key_source": _ka_status,
@@ -1361,7 +1394,7 @@ async def _execute_flops_subagent(
         for r in recs:
             sessions.append({
                 "session_id": r.get("session_id"),
-                "title": r.get("title"),
+                "title": r.get("title"), "title_source": r.get("title_source"),
                 "prompt_preview": r.get("prompt_preview"),
                 "status": r.get("status"),
                 "track": r.get("track"),
@@ -1506,9 +1539,9 @@ async def _execute_via_executor_inner(
     # 就近校验。continue 不再隐式继承会话原 track（隐式继承有状态、易断链——实测"按后台跑却无后台
     # 标识/按钮"就是继承读到空 track 退回同步所致）：改为显式必填，缺省直接报错、由 agent 显式给出。
     if function_name in SUBAGENT_TOOL_NAMES:
-        _track_err = validate_subagent_track(function_name, arguments)
+        _track_err = validate_subagent_title(function_name, arguments) or validate_subagent_track(function_name, arguments)
         if _track_err is not None:
-            return {"success": False, "error": _track_err, "tool_name": function_name}
+            return {"success": False, "error_code": "invalid_arguments", "error": _track_err, "delivery": {"status": "not_delivered"}, "tool_name": function_name}
         if _subagent_agent_type(arguments) == "flops":
             return await _execute_flops_subagent(
                 function_name=function_name,
@@ -1860,6 +1893,10 @@ async def _execute_via_executor_inner(
                 agent_type=_subagent_agent_type(args),
                 supported_types=list(SUBAGENT_TYPES.keys()),
             )
+        if (function_name == "subagent_start" or (function_name == "subagent_continue" and "update_title" in args)) and "executor.subagent.title.v1" not in executor_caps:
+            return {"ok": False, "success": False, "error_code": "executor_upgrade_required",
+                    "required_capability": "executor.subagent.title.v1", "delivery": {"status": "not_delivered"},
+                    "title_update": {"status": "unsupported"}, "error": "执行端不支持显式标题持久化，请升级 Core。"}
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
         from agent.tools.subagent.steering import CAPABILITY as _CODEX_STEER_CAP, prepare_codex_dispatch, old_executor_busy
         _codex_dispatch = (_subagent_agent_type(args) == "codex" and
@@ -1973,6 +2010,7 @@ async def _execute_via_executor_inner(
                             **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
+                            **{k: result[k] for k in ("title", "title_source") if k in result},
                             "task_id": _sa_tid or None,
                         },
                     )
@@ -4560,6 +4598,7 @@ async def _spawn_flops_subagent(
     track: str,
     spawner_conversation_id: str,
     *,
+    title: str,
     bound_agent_id: Optional[str] = None,
     kagent_bytes: Optional[bytes] = None,
     model: Optional[str] = None,
@@ -4578,12 +4617,15 @@ async def _spawn_flops_subagent(
     log = logging.getLogger(__name__)
     if not redis_client_user or not user_id:
         return {"success": False, "error": "storage unavailable", "tool_name": "subagent_start"}
+    if not isinstance(title, str) or not title.strip():  # pyright: ignore[reportUnnecessaryIsInstance] — runtime API boundary
+        return {"success": False, "error": "title 必须是非空白字符串", "delivery": {"status": "not_delivered"}}
+    title = title.strip()
     prompt = (prompt or "").strip()
     if not prompt:
         return {"success": False, "error": "prompt 不能为空", "tool_name": "subagent_start"}
 
     # ── 幂等去重安全垫（60s 窗口）：同 spawner+prompt 命中未过期 → 复用已 spawn 的 child，不再新建。
-    _sig = hashlib.sha1(f"{spawner_conversation_id}\x00{prompt}".encode("utf-8")).hexdigest()[:16]
+    _sig = hashlib.sha1(f"{spawner_conversation_id}\x00{title}\x00{prompt}".encode("utf-8")).hexdigest()[:16]
     _dedup_key = f"flops_subagent_spawn_dedup:{user_id}:{_sig}"
     try:
         _existing = redis_client_user.get(_dedup_key)
@@ -4591,11 +4633,14 @@ async def _spawn_flops_subagent(
         _existing = None
     if _existing is not None:
         _dup_cid = _existing.decode("utf-8") if isinstance(_existing, (bytes, bytearray)) else str(_existing)
+        _dup_meta = json.loads(redis_client_user.get(f"conversation:{user_id}:{_dup_cid}") or "{}")
         log.info("[flops-subagent] dedup 命中，复用 child=%s spawner=%s", _dup_cid, spawner_conversation_id)
         return {
             "success": True,
             "agent_type": "flops",
             "session_id": _dup_cid,
+            "title": None if _dup_meta.get("encrypted") else _dup_meta.get("title"),
+            "title_source": _dup_meta.get("title_source"),
             "track": track,
             "status": "spawned",
             "deduped": True,
@@ -4604,7 +4649,7 @@ async def _spawn_flops_subagent(
 
     child_cid = uuid.uuid4().hex
     now = datetime.now().isoformat()
-    _title = f"子任务: {prompt[:24]}" + ("…" if len(prompt) > 24 else "")
+    _title = title
 
     # S9：spawner 加密 → child 也加密（降级：spawner 非加密时 child 非加密，见下）。
     # 此刻在 spawner 活跃 run 上下文里，get_active_kconv() = spawner K_conv（加密才有）。
@@ -4627,6 +4672,8 @@ async def _spawn_flops_subagent(
         "id": child_cid,
         "user_id": user_id,
         "title": _title,
+        "title_source": "flops.conversation.explicit",
+        "title_user_set": True,
         "created_at": now,
         "updated_at": now,
         "opened_tool_packages": [],
@@ -4728,6 +4775,7 @@ async def _spawn_flops_subagent(
                 # 要看内容走 subagent_get_session(父对话内解密)。
                 "prompt_preview": "" if _child_encrypted else prompt[:120],
                 "title": "" if _child_encrypted else _title,
+                "title_source": "flops.conversation.explicit",
             },
         )
     except Exception:
@@ -4774,6 +4822,8 @@ async def _spawn_flops_subagent(
         "agent_type": "flops",
         "session_id": child_cid,
         "child_conversation_id": child_cid,
+        "title": title, "title_source": "flops.conversation.explicit",
+        "title_update": {"status": "applied"},
         "track": track,
         "status": "spawned",
         "note": (
@@ -5208,15 +5258,18 @@ def _subagent_cli_task_finished_push(
     summary = log_tail[:400] if log_tail else (
         f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
     )
-    title = ""
+    title = str(data.get("title") or "")
+    title_source = str(data.get("title_source") or "")
     if session_id:
         try:
             rec = get_subagent_session(redis_client_user, user_id, session_id)
             if isinstance(rec, dict):
-                title = str(rec.get("prompt_preview") or rec.get("title") or "")[:60]
+                title = str(data.get("title") or rec.get("title") or "")
+                title_source = str(data.get("title_source") or rec.get("title_source") or "")
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary, **rich_failure},
+                {"status": new_status, "result_summary": summary, **rich_failure,
+                 **{k: data[k] for k in ("title", "title_source") if k in data}},
             )
             # 会话已到终态（done/failed）→ 一个 session 不该再有任何在跑的 task：把它名下**所有**历史
             # task_id 从运行集清掉（keep=None）。兜住「某 task 的 task_finished 丢失」这类残留（本条
@@ -5234,7 +5287,7 @@ def _subagent_cli_task_finished_push(
         "task_id": task_id,
         "origin_attribution": task_origin(user_id, spawner, task_id,
                                           assoc.get("origin_device_id", data.get("origin_device_id"))),
-        "title": title,
+        "title": title, "title_source": title_source,
         "summary": summary,
         **rich_failure,
         "status": new_status,
@@ -8308,6 +8361,7 @@ from agent.tools.tool_routing import (
     _subagent_track,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _subagent_translate_to_executor,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     validate_subagent_track,
+    validate_subagent_title,
 )
 
 import agent.tools as tools
@@ -17061,7 +17115,7 @@ async def get_executor_subagent_view(
     if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         raise HTTPException(status_code=502, detail="执行端返回异常")
     if metadata_only:
-        return {key: result.get(key) for key in ("ok", "session_id", "title", "title_status", "title_source")}
+        return {key: result.get(key) for key in ("ok", "session_id", "title", "title_status", "title_source", "title_native_source")}
     # 字段名归一：执行端 get_session(mode=full/range/grep) 把选中的块放在 "blocks"（原始 agent_blocks
     # 已被 pop），而客户端卡片读 "agent_blocks"——不归一会导致卡片"暂无输出"。补一份别名。
     if not isinstance(result.get("agent_blocks"), list):

@@ -28,7 +28,7 @@ GET /api/conversations/{id}                    读快照回上下文环，不重
 
 ## 第一站：进程启动时的装配
 
-[`runtime.agent = _FlopsAgent(memory=_FlopsMemory())`](../../server.py#L10651)
+[`runtime.agent = _FlopsAgent(memory=_FlopsMemory())`](../../server.py#L10705)
 
 ```python
 runtime.agent = FlopsAgent(memory=FlopsMemory())
@@ -39,7 +39,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
 
 ## 第二站：HTTP 入口
 
-[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L16328) → `chat_stream`。
+[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L16382) → `chat_stream`。
 它是**所有** run 的唯一入口：用户发消息走它；服务端内部起 run（重启后续跑、后台任务触发、
 挂起后续起）也直接调它并传 `http_request=None`，不伪造 HTTP。
 
@@ -51,7 +51,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory())
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
-3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../../server.py#L16626) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../../server.py#L16680) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
 ## 第三站：起 run 和订阅
@@ -73,7 +73,7 @@ run.task = asyncio.create_task(_drive())
 - `create_task`：**同进程、同事件循环里的一个后台协程**，不是线程也不是进程。`start` 不等它，立刻返回 `run` 把手。
 - `start()` 内部没有 await：Run 构造、落盘、池注册在同一同步段完成，后台任务到下一个 await 点才开跑。
 
-**订阅**。端点拿到 `run` 把手后返回 SSE，内容是 [`async def _chat_v2_subscribe_stream(`](../../server.py#L10566)：对 `run.subscribe(from_cursor)` 的薄包装，三条约定：
+**订阅**。端点拿到 `run` 把手后返回 SSE，内容是 [`async def _chat_v2_subscribe_stream(`](../../server.py#L10620)：对 `run.subscribe(from_cursor)` 的薄包装，三条约定：
 
 - 回放段（来自合并后的日志）原样吐，不注入游标；
 - 实时段注入 `_replay_from` 游标，断线重连从游标续；
@@ -179,18 +179,18 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L2396) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L2410) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if capture_request:`](../../backend/agent/conversation_system/flops_runner.py#L2561)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
+- 请求原文落盘（[`if capture_request:`](../../backend/agent/conversation_system/flops_runner.py#L2575)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
   （逐对话开关，默认关：此处 messages 对加密对话已是明文，站点级全量落盘等于明文上盘）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L2953)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L2967)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来
 
-`GET /api/conversations/{id}`（[`_proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))`](../../server.py#L14942)）：上下文环一律读快照，
+`GET /api/conversations/{id}`（[`_proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))`](../../server.py#L14996)）：上下文环一律读快照，
 刷新只依赖模型窗口的派生字段后返回，标 `source=snapshot`。明文、加密对话同一条路；GET 没有钥匙，本来也只能这样。
 run 进行中客户端不用等 GET：每步的 `context_projection_l1` 帧直接从 SSE 拿。
 

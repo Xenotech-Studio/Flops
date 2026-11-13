@@ -1653,6 +1653,15 @@ class FlopsRunner(Runner):
         # 起点的值盖掉 ——「布局跑完一轮就回退」的直接根因。收尾一律不写布局。
         for _lk in LAYOUT_META_FIELDS:
             _meta_fields.pop(_lk, None)
+        # A continue may rename this conversation while its current turn runs.
+        # Do not overwrite that authoritative explicit title with the run snapshot.
+        _title_redis = redis_clients.redis_client_user
+        _latest_meta = json.loads((_title_redis.get(self.conv_key) if _title_redis is not None else None) or "{}")
+        for _tk in ("title", "title_ciphertext", "title_user_set", "title_source"):
+            _meta_fields.pop(_tk, None)
+        if _latest_meta.get("title_user_set"):
+            final_conversation["title_user_set"] = True
+
         await asyncio.to_thread(
             functools.partial(
                 self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
@@ -1675,6 +1684,11 @@ class FlopsRunner(Runner):
                         self.request_id, self.request_start_time, self.model_for_user or self.model_for_user,
                     )
                     if _nu and _nt:
+                        # Explicit rename can arrive while automatic naming awaits its model.
+                        _title_r = redis_clients.redis_client_user
+                        _now_meta = json.loads((_title_r.get(self.conv_key) if _title_r is not None else None) or "{}")
+                        if _now_meta.get("title_user_set"):
+                            return
                         final_conversation["title"] = _nt
                         _tp: Dict[str, Any] = {"title": _nt}
                         if _tu:
