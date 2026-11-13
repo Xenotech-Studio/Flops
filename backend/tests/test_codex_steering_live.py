@@ -107,7 +107,17 @@ def test_tool_to_native_steering_same_writer_and_following_turn(tmp_path, monkey
         with TestClient(app) as client, ThreadPoolExecutor(max_workers=4) as pool:
             with client.websocket_connect('/executor') as ws:
                 def receive(timeout=5):
-                    message = ws._send_queue.get(timeout=timeout)
+                    if hasattr(ws, '_send_queue'):
+                        message = ws._send_queue.get(timeout=timeout)
+                    else:
+                        import anyio
+                        async def bounded_receive():
+                            with anyio.move_on_after(timeout) as scope:
+                                message = await ws._send_rx.receive()
+                            if scope.cancel_called:
+                                raise queue.Empty
+                            return message
+                        message = ws.portal.call(bounded_receive)
                     if isinstance(message, BaseException): raise message
                     ws._raise_on_close(message)
                     return json.loads(message['text'])
@@ -161,6 +171,7 @@ def test_tool_to_native_steering_same_writer_and_following_turn(tmp_path, monkey
                 assert command_running.wait(90), 'Codex did not start the requested sleep'
                 token = 'STEER_REAL_' + uuid.uuid4().hex[:16]
                 steer_args = dict(track='notify', session_id=initial['session_id'], message_id='live-steer-stable',
+                    timeout_seconds=None, stream_idle_timeout_seconds=None,
                     prompt='Additional instruction for the current running turn: include '+token+' in your final answer. Also report the number of copies of THIS additional instruction you saw. Do not run another command.')
                 steered = tool('subagent_continue', **steer_args)
                 duplicated = tool('subagent_continue', **steer_args)
@@ -179,7 +190,7 @@ def test_tool_to_native_steering_same_writer_and_following_turn(tmp_path, monkey
                 while r.llen(f'pending_task_events:{user}:{conv}') < 1 and time.monotonic() < deadline: stop.wait(.05)
                 assert r.llen(f'pending_task_events:{user}:{conv}') == 1
                 continued = tool('subagent_continue', track='sync', session_id=initial['session_id'],
-                    message_id='live-normal-continue', prompt='Without tools, repeat the unique STEER_REAL_ token from the previous turn, then say SAME_THREAD_CONTINUE.')
+                    message_id='live-normal-continue', timeout_seconds=0, stream_idle_timeout_seconds=180, prompt='Without tools, repeat the unique STEER_REAL_ token from the previous turn, then say SAME_THREAD_CONTINUE.')
                 assert continued['delivery']['method'] == 'turn/start'
                 assert continued['turn_id'] != initial['turn_id']
                 assert token in continued['stdout'] and 'SAME_THREAD_CONTINUE' in continued['stdout']

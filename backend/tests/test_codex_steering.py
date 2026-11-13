@@ -117,7 +117,8 @@ def prepare_route(product, monkeypatch, *, modern=True, busy=False, kind='codex'
     async def invoke(kind=kind, **changes):
         args = {'agent_type': kind, 'prompt': 'append', 'session_id': 'test-thread',
                 'device_id': device, 'track': 'notify', 'message_id': 'stable-id', **changes}
-        return await server._execute_via_executor(None, function_name='subagent_continue', arguments=args,
+        function_name = args.pop('_function_name', 'subagent_continue')
+        return await server._execute_via_executor(None, function_name=function_name, arguments=args,
             tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv)
     return invoke
 
@@ -156,3 +157,55 @@ def test_offline_executor_never_dispatches(product, monkeypatch):
     result = asyncio.run(invoke())
     assert result['error_code'] == 'executor_offline'
     dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize('function_name,busy', [
+    ('subagent_start', False), ('subagent_continue', False), ('subagent_continue', True),
+])
+@pytest.mark.parametrize('options,expected_total,expected_idle', [
+    ({}, 0, 3600),
+    ({'timeout_seconds': None, 'stream_idle_timeout_seconds': None}, 0, 3600),
+    ({'timeout_seconds': '', 'stream_idle_timeout_seconds': ''}, 0, 86400),
+    ({'timeout_seconds': 0, 'stream_idle_timeout_seconds': 180}, 0, 180),
+    ({'timeout_seconds': 120, 'stream_idle_timeout_seconds': 180}, 120, 180),
+    ({'timeout_seconds': -1}, None, None),
+    ({'timeout_seconds': float('nan')}, None, None),
+    ({'stream_idle_timeout_seconds': -1}, None, None),
+])
+def test_optional_timeout_route_to_native_delivery(product, monkeypatch, tmp_path,
+        function_name, busy, options, expected_total, expected_idle):
+    import importlib.util
+    sys.path.insert(0, str(ROOT/'FlopsDesktop'))
+    spec = importlib.util.spec_from_file_location('timeout_executor_fakes',
+        ROOT/'FlopsDesktop/python_core/tests/test_codex_steering.py')
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+    manager = fakes.CodexSessions('fake', fakes.Registry(), tmp_path/'controller',
+        factory=fakes.FakeRPC, probe=lambda _: {})
+    invoke = prepare_route(product, monkeypatch, busy=busy)
+    server, _, user = product
+    context = {'user_id': user, 'conversation_id': 'test-parent', 'device_id': 'test-device'}
+    if busy:
+        manager.run({'prompt': 'isolated seed', 'background': True, 'resume_session_id': 'test-thread'}, context,
+            task_id='seed', cwd=str(tmp_path))
+    async def dispatch(**kwargs):
+        result = manager.run(kwargs['arguments'], context, task_id='timeout-route-test', cwd=str(tmp_path))
+        return result
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch)
+    try:
+        result = asyncio.run(invoke(_function_name=function_name, **options))
+        if expected_total is None:
+            assert result['error_code'] == 'invalid_timeout'
+            assert result['delivery']['status'] == 'not_delivered'
+        else:
+            assert result['delivery']['status'] == 'accepted'
+            assert result['delivery']['native_item_id']
+            assert result['delivery']['method'] == ('turn/steer' if busy else 'turn/start')
+            sub = manager.owners[result['session_id']].subscribers['timeout-route-test']
+            assert sub['payload']['timeout_seconds'] == expected_total
+            assert sub['payload']['stream_idle_timeout_seconds'] == expected_idle
+    finally:
+        for owner in manager.owners.values():
+            if owner.rpc.active:
+                owner.rpc.finish()
+        manager.close_idle()
