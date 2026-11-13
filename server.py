@@ -17038,7 +17038,10 @@ async def get_executor_subagent_view(
     _rounds_mode = str(request.get("rounds_mode") or "").strip().lower()
     if _rounds_mode not in ("current", "all"):
         _rounds_mode = "current"
-    _get_args = {"agent_type": agent_type, "session_id": session_id, "mode": "full", "rounds_mode": _rounds_mode}
+    metadata_only = request.get("metadata_only") is True
+    if metadata_only and "executor.subagent.metadata.v1" not in (_caps or []):
+        return {"ok": False, "session_id": session_id, "title_status": "executor_upgrade_required"}
+    _get_args = {"agent_type": agent_type, "session_id": session_id, "mode": "metadata" if metadata_only else "full", "rounds_mode": _rounds_mode}
     _cwd = str(request.get("cwd") or "").strip()
     if _cwd:
         _get_args["cwd"] = _cwd
@@ -17057,6 +17060,8 @@ async def get_executor_subagent_view(
     )
     if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         raise HTTPException(status_code=502, detail="执行端返回异常")
+    if metadata_only:
+        return {key: result.get(key) for key in ("ok", "session_id", "title", "title_status", "title_source")}
     # 字段名归一：执行端 get_session(mode=full/range/grep) 把选中的块放在 "blocks"（原始 agent_blocks
     # 已被 pop），而客户端卡片读 "agent_blocks"——不归一会导致卡片"暂无输出"。补一份别名。
     if not isinstance(result.get("agent_blocks"), list):
@@ -17067,6 +17072,20 @@ async def get_executor_subagent_view(
     result.setdefault("session_id", session_id)
     result.setdefault("device_id", active_device_id)
     return result
+
+
+@app.post("/api/conversations/{conversation_id}/executor_subagent_metadata")
+async def get_executor_subagent_metadata(
+    conversation_id: str,
+    request: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+):
+    """Lightweight projection of the existing get_session tool, never a transcript fallback."""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    if not redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return await get_executor_subagent_view(conversation_id, {**request, "metadata_only": True}, user_id)
 
 
 @app.get("/api/conversations/{conversation_id}/access/titles_request_targets")

@@ -20,6 +20,11 @@ export function createConversationRefsApi({ getAuthHeaders, getKUserBytes, getTr
   const wrapKey = async key => wrapKConvForWire(key, await getTransportPubkey());
   return {
     open,
+    loadSubagentMetadata(query) {
+      if (!query.conversation_id) return Promise.resolve({ title_status: 'unavailable' });
+      // A distinct HTTP projection makes old servers fail closed (404), never read history.
+      return request(`/${encodeURIComponent(query.conversation_id)}/executor_subagent_metadata`, query);
+    },
     async load(id) {
       // Reference preparation must not download/decrypt the conversation's message history.
       const raw = await fetchMeta(id);
