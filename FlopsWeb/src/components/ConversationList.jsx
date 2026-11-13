@@ -1,3 +1,4 @@
+import { reduceBackgroundTasks } from '../flops-chat-ui/backgroundTasks.js';
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -271,6 +272,7 @@ export default function ConversationList({
   activeFlowtaskProjectId,
   activeConversationId,
   onConversationRun,
+  onBackgroundTasks,
 }) {
   const navigate = useNavigate();
   // 由 Chat 透传：进入 /settings/* 时也保持稳定，避免侧栏 active 高亮闪一下、
@@ -327,6 +329,7 @@ export default function ConversationList({
    * 把整条会话的转圈误灭。
    */
   const [bgTaskIdsByConv, setBgTaskIdsByConv] = useState({});
+  useEffect(() => { onBackgroundTasks?.(bgTaskIdsByConv); }, [bgTaskIdsByConv, onBackgroundTasks]);
   /**
    * 有 cache seed 时立刻渲染，不进 spinner；后台 fetch 仍走，回填同前。
    * 没 seed 时走老路径（loading=true 直到第一份 fetch 回来）。
@@ -627,23 +630,9 @@ export default function ConversationList({
                   Object.fromEntries(Object.entries(msg.unread).filter(([, v]) => v === true)),
                 );
               }
-              if (msg.type === 'inbox_snapshot') {
-                /* 后台任务运行集种子：msg.tasks = { cid: [taskId, ...] } → { cid: { taskId: true } }。
-                   快照即权威（服务端对该用户**全部**对话做全量扫描后给出），所以整表替换、
-                   缺省即清空 —— 断线期间跑完的任务靠重连这一帧收尾，不会残留转圈。 */
-                const seeded = {};
-                if (msg.tasks && typeof msg.tasks === 'object') {
-                  for (const [cid, tids] of Object.entries(msg.tasks)) {
-                    if (!Array.isArray(tids)) continue;
-                    const ids = {};
-                    tids.forEach((t) => {
-                      const s = String(t ?? '').trim();
-                      if (s) ids[s] = true;
-                    });
-                    if (Object.keys(ids).length > 0) seeded[String(cid)] = ids;
-                  }
-                }
-                setBgTaskIdsByConv(seeded);
+              if (['inbox_snapshot', 'cloud_background', 'task_status'].includes(msg.type)) {
+                setBgTaskIdsByConv(prev => reduceBackgroundTasks(prev, msg));
+                if (msg.type === 'task_status') window.dispatchEvent(new CustomEvent('flopsInboxTaskStatus', {detail: {deviceId: msg.device_id}}));
               }
               if (msg.type === 'conversation_run' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);
@@ -658,23 +647,6 @@ export default function ConversationList({
                   onConversationRunRef.current?.(id, !!msg.running);
                 } catch {
                   /* ignore */
-                }
-              } else if (msg.type === 'task_status' && msg.conversation_id != null) {
-                /* 后台任务级实时状态（与 conversation_run 互补：那个是「agent 在跑」，
-                   这个是「agent 未跑但后台任务还在跑」）。按 task_id 精确增删。 */
-                const id = String(msg.conversation_id).trim();
-                const taskId = String(msg.task_id ?? '').trim();
-                const status = String(msg.status ?? '').toLowerCase();
-                if (id && taskId) {
-                  setBgTaskIdsByConv((prev) => {
-                    const cur = { ...(prev[id] || {}) };
-                    if (status === 'running') cur[taskId] = true;
-                    else delete cur[taskId];
-                    const next = { ...prev };
-                    if (Object.keys(cur).length > 0) next[id] = cur;
-                    else delete next[id];
-                    return next;
-                  });
                 }
               } else if (msg.type === 'conversation_unread' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);

@@ -1,0 +1,111 @@
+"""Projection of pending Flops notifications, stored in the existing subagent session.
+
+A subscription is not work. Only an accepted delegation creates a wait; its revision
+is captured at run clearance so an older completion cannot consume a newer wait.
+No executor/device identity or separate task registry is introduced here.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from redis.exceptions import WatchError
+from .store import (
+    SUBAGENT_SESSION_TTL_SECONDS, subagent_session_key, subagent_sessions_index_key,
+    list_subagent_sessions, is_conversation_subscribed,
+)
+
+
+def _update(r: Any, user: str, child: str, change: Callable[[dict[str, Any]], bool]) -> bool:
+    key = subagent_session_key(user, child)
+    with r.pipeline() as pipe:
+        while True:
+            try:
+                pipe.watch(key)
+                rec = json.loads(pipe.get(key) or '{}')
+                if not change(rec):
+                    return False
+                rec.update(session_id=child, updated_at=datetime.now(timezone.utc).isoformat())
+                pipe.multi()
+                pipe.set(key, json.dumps(rec), ex=SUBAGENT_SESSION_TTL_SECONDS)
+                pipe.sadd(subagent_sessions_index_key(user), child)
+                pipe.execute()
+                return True
+            except WatchError:
+                continue
+
+
+def begin_wait(r: Any, user: str, child: str, parent: str, track: str) -> str:
+    revision = uuid.uuid4().hex
+    def change(rec: dict[str, Any]) -> bool:
+        waits = dict(rec.get('notification_waits') or {})
+        if track == 'notify':
+            waits[parent] = {'started_at': datetime.now(timezone.utc).isoformat()}
+        else:
+            waits.pop(parent, None)
+        rec.update(kind='flops', status='spawned', track=track,
+                   notification_revision=revision, notification_waits=waits)
+        return True
+    _update(r, user, child, change)
+    return revision
+
+
+def cancel_wait(r: Any, user: str, child: str, parent: str) -> None:
+    def change(rec: dict[str, Any]) -> bool:
+        waits = dict(rec.get('notification_waits') or {})
+        if parent not in waits:
+            return False
+        waits.pop(parent)
+        rec.update(notification_waits=waits)
+        return True
+    _update(r, user, child, change)
+
+
+def finish_wait(r: Any, user: str, child: str, revision: str, status: str) -> bool:
+    def change(rec: dict[str, Any]) -> bool:
+        if not revision or rec.get('notification_revision') != revision or rec.get('status') not in {'spawned', 'running', 'awaiting_input'}:
+            return False
+        rec.update(notification_waits={}, status=status)
+        return True
+    return _update(r, user, child, change)
+
+
+def update_result(r: Any, user: str, child: str, revision: str, patch: dict[str, Any]) -> bool:
+    def change(rec: dict[str, Any]) -> bool:
+        if rec.get('notification_revision') != revision:
+            return False
+        rec.update(patch)
+        return True
+    return _update(r, user, child, change)
+
+
+def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, Any]], bool] | None = None) -> dict[str, dict[str, Any]]:
+    """Only authorized accepted waits; encrypted titles never leave storage here."""
+    out: dict[str, dict[str, Any]] = {}
+    for rec in list_subagent_sessions(r, user, kind='flops', running=True, limit=100000):
+        child = str(rec['session_id'])
+        meta: dict[str, Any] = json.loads(r.get(f'conversation:{user}:{child}') or '{}')
+        if not meta or (is_busy is not None and not is_busy(child, meta)):
+            continue
+        waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}
+        # Read-only compatibility for an in-flight native delegation created before
+        # this field existed. Explicit empty waits (none/completed/cancelled) stay empty.
+        if 'notification_waits' not in rec and rec.get('track') == 'notify' and meta.get('subagent_track') == 'notify':
+            parent = str(meta.get('subagent_spawner_conversation_id') or '')
+            if parent:
+                waits = {parent: {'started_at': rec.get('updated_at')}}
+        for parent, wait in waits.items():
+            if parent == child or not r.exists(f'conversation:{user}:{parent}'):
+                continue
+            native = meta.get('subagent_spawner_conversation_id') == parent and meta.get('subagent_track') == 'notify'
+            if not native and not is_conversation_subscribed(r, user, parent, child):
+                continue
+            identity = f'flops:{child}'
+            out.setdefault(parent, {})[identity] = {
+                'kind': 'flops_conversation', 'conversationId': child,
+                'description': (str(meta.get('title') or '') if not meta.get('encrypted') else '') or 'Flops 对话（标题不可用）',
+                'status': 'waiting_notification', 'startedAt': wait.get('started_at'),
+            }
+    return out

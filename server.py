@@ -1131,6 +1131,26 @@ async def _subagent_task_result_with_models(user_id: str, task_id: str, result: 
     return result
 
 
+from agent.conversation_system import cloud_background
+
+
+def _cloud_background_projection(user_id: str) -> Dict[str, Dict[str, Any]]:
+    # Pending notifications alone cannot make a dead/idle conversation look running.
+    # The existing queue and runtime remain the authority for actual work.
+    return cloud_background.waiting_projection(
+        redis_client_user, user_id,
+        is_busy=lambda cid, meta: send_queue_count(user_id, cid) > 0 or _chat_v2_run_is_live(meta.get("active_chat_v2_run_id")),
+    )
+
+
+async def _publish_cloud_background(user_id: str) -> None:
+    # Full replacement of the cloud portion of the existing inbox task projection.
+    revision = str(time.time_ns())
+    tasks = _cloud_background_projection(user_id)
+    await _inbox_sse_broadcast_line(user_id, "data: " + json.dumps(
+        {"type": "cloud_background", "cloud_tasks": tasks, "cloud_revision": revision}, ensure_ascii=False) + "\n\n")
+
+
 async def _execute_flops_subagent(
     *,
     function_name: str,
@@ -1355,6 +1375,18 @@ async def _execute_flops_subagent(
             # per-handle=child_cid（flops）；conv 级=spawner 对话 id（回退，兜 handle 不匹配）
             _stash_spawner_keys_for_subagent(child_cid, spawner_conversation_id=conversation_id)
 
+        # Authorization has succeeded; apply this call's track before starting work.
+        track = _subagent_track(a)
+        if _child_meta.get("subagent_spawner_conversation_id") == conversation_id:
+            _set_native_subagent_track(user_id, child_cid, track)
+        if track == "notify":
+            add_conversation_subscription(redis_client_user, user_id, conversation_id, child_cid)
+            _stash_spawner_keys_for_subagent(conversation_id, conversation_id)
+        else:
+            remove_conversation_subscription(redis_client_user, user_id, conversation_id, child_cid)
+        cloud_background.begin_wait(redis_client_user, user_id, child_cid, conversation_id, track)
+        await _publish_cloud_background(user_id)
+
         async def _kickoff_continue():
             try:
                 await _spawn_send_queue_drain_run(user_id, child_cid, _child_wire, _child_agent_wire)
@@ -1367,7 +1399,7 @@ async def _execute_flops_subagent(
         return {
             "success": True, "agent_type": "flops", "session_id": child_cid,
             "delivery": {"status": "accepted"}, **title_fields,
-            "track": (rec.get("track") if rec else None), "status": "spawned",
+            "track": track, "status": "spawned",
             "tool_name": function_name,
             "access": _ck_access, "agent_key_source": _ka_status,
             **_authorization_fields(_send_authz),
@@ -1476,6 +1508,8 @@ async def _execute_flops_subagent(
             # （历史缺陷：停不掉）。这里把 track 落到 none，与退订同一开关、即时生效。
             _set_native_subagent_track(user_id, child_cid, "none")
             _evict_spawner_keys_for_subagent(child_cid)
+            cloud_background.cancel_wait(redis_client_user, user_id, child_cid, conversation_id)
+            await _publish_cloud_background(user_id)
         return {"success": True, "agent_type": "flops", "session_id": child_cid, "status": "archived",
                 **_authorization_fields(AUTHZ_NOT_REQUIRED),
                 "note": "已标记归档并停止其完成通知（活跃 run 若在跑会自然收束）。此前拿到的解密凭证仍保留，之后仍可用 subagent_get_session 读它。"}
@@ -4780,6 +4814,7 @@ async def _spawn_flops_subagent(
         )
     except Exception:
         pass
+    cloud_background.begin_wait(redis_client_user, user_id, child_cid, spawner_conversation_id, track)
     # 去重标记落定（child 建成后再写，避免建失败也占坑）
     try:
         redis_client_user.set(_dedup_key, child_cid, ex=60)
@@ -4812,6 +4847,7 @@ async def _spawn_flops_subagent(
         except Exception:
             log.exception("[flops-subagent] kickoff run 失败 child=%s", child_cid)
     asyncio.create_task(_kickoff())
+    await _publish_cloud_background(user_id)
 
     log.info(
         "[flops-subagent] spawned child=%s spawner=%s track=%s title=%r",
@@ -4887,6 +4923,8 @@ async def _flops_subagent_finalize(
             pass
         summary_short = summary[:400]
 
+    _wait_revision = (get_subagent_session(redis_client_user, user_id, child_conversation_id) or {}).get("notification_revision")
+
     # 失败终态判定（保守）：run 落幕 reason 明确属"没跑成"的一类才判失败，其余（含 stop/正常/未知）
     # 一律视为成功——只**新增**红色失败态、绝不把正常子 agent 误染红（无回归）。此前 flops 路径恒发
     # "done"、三端卡永远绿色，flops 子 agent 失败完全隐身；补 agent_ok/status 让卡按既有失败态渲染红、
@@ -4910,14 +4948,21 @@ async def _flops_subagent_finalize(
                 {"agent_type": "flops", "model": cmeta.get("model")}, user_id, spawner,
             ))
 
+    if _wait_revision != (get_subagent_session(redis_client_user, user_id, child_conversation_id) or {}).get("notification_revision"):
+        return
     try:
-        upsert_subagent_session(
-            redis_client_user, user_id, child_conversation_id,
-            {"status": _flops_status, "result_summary": summary_short, "terminal_error": {}, "model_discovery": {}, **_model_failure},
-        )
+        result_patch: Dict[str, Any] = {"status": _flops_status, "result_summary": summary_short, "terminal_error": {}, "model_discovery": {}, **_model_failure}
+        if _wait_revision:
+            if not cloud_background.update_result(redis_client_user, user_id, child_conversation_id, str(_wait_revision), result_patch):
+                return
+        else:
+            upsert_subagent_session(redis_client_user, user_id, child_conversation_id, result_patch)
     except Exception:
         pass
 
+    # A cancellation may arrive while model-failure enrichment awaits I/O.
+    latest_meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{child_conversation_id}") or "{}")
+    track = str(latest_meta.get("subagent_track") or "")
     if track != "notify":
         log.info("[flops-subagent] finalize child=%s track=%s ok=%s（不通知 spawner）", child_conversation_id, track, _flops_ok)
         return
@@ -5041,6 +5086,8 @@ async def _conversation_subscribers_fanout(
     sent = 0
     for sub in targets:
         try:
+            if not is_conversation_subscribed(redis_client_user, user_id, sub, conversation_id):
+                continue
             if not redis_client_user.exists(f"conversation:{user_id}:{sub}"):
                 # 订阅方已删 → 顺手把这条悬空订阅清掉，别每轮都重试
                 remove_conversation_subscription(redis_client_user, user_id, sub, conversation_id)
@@ -5063,13 +5110,29 @@ async def _conversation_subscribers_fanout(
 
 
 async def _conversation_run_finalize_notify(
-    user_id: str, conversation_id: str, run_id: str, reason: str
+    user_id: str, conversation_id: str, run_id: str, reason: str, *, wait_revision: Optional[str] = None
 ) -> None:
     """run 落幕后的对外通知总入口：① 原生 flops 子对话 → 单一 spawner；② 多对多订阅者 fan-out。
 
     两条并存：① 向后兼容（spawn 时定死、开关是子 meta 的 subagent_track）；② 新的任意订阅。
     ① 通知过的 spawner 会从 ② 里剔除，避免重复。
     """
+    rec = get_subagent_session(redis_client_user, user_id, conversation_id) or {}
+    if wait_revision is None:
+        wait_revision = str(rec.get("notification_revision") or "") if rec.get("status") in {"spawned", "running", "awaiting_input"} else ""
+    meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}") if redis_client_user else {}
+    if _conversation_still_busy(user_id, conversation_id, meta):
+        return
+    if wait_revision and wait_revision != rec.get("notification_revision"):
+        return
+    if wait_revision:
+        if not cloud_background.finish_wait(redis_client_user, user_id, conversation_id, wait_revision,
+                                            "done" if reason not in {"error", "failed", "cancelled", "canceled", "interrupted", "killed", "circuit_break", "circuit_breaker", "llm_error", "exhausted", "timeout"} else "failed"):
+            return
+        await _publish_cloud_background(user_id)
+        # Publishing can yield; a new accepted dispatch owns the next completion.
+        if wait_revision != (get_subagent_session(redis_client_user, user_id, conversation_id) or {}).get("notification_revision"):
+            return
     notified: Optional[str] = None
     try:
         notified = await _flops_subagent_finalize(user_id, conversation_id, run_id, reason)
@@ -5077,10 +5140,14 @@ async def _conversation_run_finalize_notify(
         logging.getLogger(__name__).exception(
             "[flops-subagent] finalize 失败 conv=%s", conversation_id
         )
+    if wait_revision and wait_revision != (get_subagent_session(redis_client_user, user_id, conversation_id) or {}).get("notification_revision"):
+        return
     try:
         await _conversation_subscribers_fanout(user_id, conversation_id, reason, skip=notified)
     except Exception:
         logging.getLogger(__name__).exception("[conv-sub] fan-out 失败 conv=%s", conversation_id)
+    if not wait_revision and rec.get("kind") == "flops":
+        await _publish_cloud_background(user_id)
 
 
 async def _wake_spawner_for_subagent(
@@ -9052,6 +9119,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
         return {"success": False, "error": f"目标对话不存在或不属于你: {target}"}
 
     if action == "unsubscribe":
+        cloud_background.cancel_wait(redis_client_user, user_id, target, me)
         removed = remove_conversation_subscription(redis_client_user, user_id, me, target)
         # 原生档：目标若是本对话 spawn 的 flops 子对话，它的通知开关在子 meta 的 subagent_track 上，
         # 与订阅表是两条路——一并关掉，否则"退订了还在响"。
@@ -9067,6 +9135,7 @@ async def _u_conversation_subscription(arguments: Dict[str, Any], ctx: ToolConte
                 native_off = _set_native_subagent_track(user_id, target, "none")
         except Exception:
             native_off = False
+        await _publish_cloud_background(user_id)
         return {
             "success": True, "action": "unsubscribe",
             **_authorization_fields(AUTHZ_NOT_REQUIRED),
@@ -11124,9 +11193,14 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
     # S5B：若本对话是一个 flops 子 agent（meta 带 subagent_spawner_conversation_id），它这一轮
     # 跑完 → 更新注册表状态；track=notify 时把完成信号 push 回 spawner 对话并唤醒它。
     # 并列跑多对多订阅 fan-out（任意对话订阅任意对话；原生已通知的 spawner 会被剔除去重）。best-effort。
-    if reason != "stale":
+    if redis_client_user is not None:
         try:
-            asyncio.create_task(_conversation_run_finalize_notify(uid, cid, run_id, reason))
+            rec = get_subagent_session(redis_client_user, uid, cid) or {}
+            meta = json.loads(redis_client_user.get(f"conversation:{uid}:{cid}") or "{}")
+            if not _conversation_still_busy(uid, cid, meta) and (reason != "stale" or rec.get("notification_waits")):
+                revision = str(rec.get("notification_revision") or "") if rec.get("status") in {"spawned", "running", "awaiting_input"} else ""
+                terminal_reason = "interrupted" if reason == "stale" else reason
+                asyncio.create_task(_conversation_run_finalize_notify(uid, cid, run_id, terminal_reason, wait_revision=revision))
         except RuntimeError:
             pass
 
@@ -14650,8 +14724,9 @@ async def _load_conversation_list(
             )
         except Exception:
             _run_task_map = {}
+        _cloud_task_map = _cloud_background_projection(user_id)
         for _c in conversations:
-            _c["has_running_tasks"] = _c["id"] in _run_task_map
+            _c["has_running_tasks"] = _c["id"] in _run_task_map or _c["id"] in _cloud_task_map
 
         if limit is None:
             payload: Any = conversations  # 旧契约：裸数组、全量
@@ -14704,10 +14779,12 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
             )
             return run_out, unread_out, tasks_out
 
-        snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
-        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks}, ensure_ascii=False)}\n\n"
         q = await _inbox_sse_register(user_id)
         try:
+            snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
+            cloud_revision = str(time.time_ns())
+            cloud_tasks = _cloud_background_projection(user_id)
+            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
             while True:
@@ -14981,7 +15058,7 @@ async def get_conversation(
     # has_running_tasks：本会话是否有运行中的后台任务（单次 SCARD）。与 chat_v2_running 正交——
     # 前者 agent 在跑，本字段是「agent 未跑但后台任务在跑」。Desktop 打开会话时据此种 tab ⏳。
     try:
-        out["has_running_tasks"] = has_running_bg_tasks(redis_client_user, user_id, conversation_id)
+        out["has_running_tasks"] = has_running_bg_tasks(redis_client_user, user_id, conversation_id) or conversation_id in _cloud_background_projection(user_id)
     except Exception:
         out["has_running_tasks"] = False
     # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，

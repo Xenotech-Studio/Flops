@@ -18,24 +18,20 @@ HIDDEN = "[加密标题·需授权解密]"
 
 
 class MemoryRedis:
+    # Use root-conftest's isolated Redis for WATCH/MULTI and subscription sets.
+    # The former dict fake could not exercise accepted Flops delegation state.
     def __init__(self):
-        self.values = {}
-        self.ids = set()
+        from redis import Redis
+        self.backend = Redis(db=7, decode_responses=True)
+        for key in self.backend.scan_iter(match=f"*:{UID}:*"):
+            self.backend.delete(key)
+        self.backend.delete(f"conversations:{UID}", f"subagent_sessions:{UID}")
 
-    def get(self, key):
-        return self.values.get(key)
-
-    def set(self, key, value, **kw):
-        self.values[key] = value
-
-    def exists(self, key):
-        return key in self.values
-
-    def smembers(self, key):
-        return self.ids if key == f"conversations:{UID}" else set()
+    def __getattr__(self, name):
+        return getattr(self.backend, name)
 
     def conv(self, cid, *, encrypted=False, title="普通标题", **meta):
-        self.ids.add(cid)
+        self.backend.sadd(f"conversations:{UID}", cid)
         self.set(f"conversation:{UID}:{cid}", json.dumps({
             "encrypted": encrypted, "title": HIDDEN if encrypted else title,
             **({"title_ciphertext": server._enc_field_ct(title, KEY)} if encrypted else {}),

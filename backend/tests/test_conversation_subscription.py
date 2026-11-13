@@ -38,7 +38,7 @@ r = Redis(db=7, decode_responses=True)
 redis_clients.redis_client_user = r
 server.redis_client_user = r
 
-UID = "steven"
+UID = "test-conversation-subscription"
 
 
 def _cid() -> str:

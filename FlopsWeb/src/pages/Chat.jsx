@@ -829,6 +829,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 由 handleNewChat({ encrypted: true }) 设置；POST /api/conversations 时一并提交 encrypted+k_conv_blob */
   const pendingNewChatEncryptedRef = useRef(false);
   const [conversation, setConversation] = useState(null);
+  const [backgroundTasksByConversation, setBackgroundTasksByConversation] = useState({});
   // 同步镜像，供 inbox SSE 回调等无依赖闭包里读最新值
   const conversationRef = useRef(null);
   conversationRef.current = conversation;
@@ -8451,6 +8452,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
           onConversationRun={handleInboxConversationRun}
+          onBackgroundTasks={setBackgroundTasksByConversation}
         />
         <AccountMenu
           user={user}
@@ -9452,9 +9454,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                           const ids = md
                             .map((r) => String(r?.device_id || '').trim())
                             .filter(Boolean);
-                          return ids.length > 0 ? (
-                            <ComposerExecutorPill deviceIds={ids} getAuthHeaders={getAuthHeaders} />
-                          ) : null;
+                          return <ComposerExecutorPill deviceIds={ids} getAuthHeaders={getAuthHeaders}
+                            conversationId={conversationId} runningTasks={backgroundTasksByConversation[conversationId]} />;
                         })()}
                         {conversationAttachmentsMap && conversationAttachmentsMap.size > 0 ? (
                           <button
