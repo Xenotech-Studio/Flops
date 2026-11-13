@@ -1467,6 +1467,21 @@ async def _execute_via_executor(
                                     str(result.get("error_code") or "executor_unavailable_or_routing_refused"))
         # Keep existing routing/permission/selection refusal details for the caller.
         return {**result, **failure}
+    if (
+        function_name in ("subagent_start", "subagent_continue")
+        and _subagent_track(arguments) == "notify"
+        and result.get("success", result.get("ok")) is True
+        and result.get("ok") is not False
+        and (
+            (result.get("status") == "spawned" and result.get("track") == "notify")
+            if _subagent_agent_type(arguments) == "flops"
+            else bool(str(result.get("task_id") or "").strip())
+        )
+    ):
+        note = str(result.get("note") or "")
+        result["note"] = (note + "\n" if note else "") + (
+            "无需等待；你可以继续完成后续工作，或结束本轮对话。任务完成后会主动通知。"
+        )
     return result
 async def _execute_via_executor_inner(
     tool_call: Any,
