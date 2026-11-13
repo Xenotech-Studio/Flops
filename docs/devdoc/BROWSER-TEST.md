@@ -21,6 +21,10 @@ CSS 和 JavaScript 内联，零外部依赖。Vite 的现有 `public` 复制机�
 单行输入、textarea、select、checkbox、普通同页跳转、新标签、页内锚点与刷新。
 链接只指向本测试页，刷新恢复初始状态，加载时不会弹窗。
 
+配色通过 CSS `prefers-color-scheme` 即时跟随浏览器亮暗模式，声明
+`color-scheme: light dark` 以适配表单及原生控件。没有手动主题开关，
+不读取 Flops 偏好或浏览器存储；切换主题不重载页面，不影响输入和结果日志。
+
 静默测试（在仓库根目录执行）：
 
 ```sh
@@ -32,3 +36,20 @@ FLOPS_BROWSER_TEST_ORIGIN=https://flops.xenotech.studio node --test FlopsWeb/scr
 第二条额外对现有正式服务做只读 GET，验证隐藏路径与导航目标返回 200 和正确
 HTML，并验证首页、登录页及公开兼容性 API；它不启动测试服务器。
 HTTP 检查要求当前 `dist` 和静态测试页源码对应同一次发布。
+
+可选的真实亮暗渲染回归使用已有 Playwright/Chromium，默认打开本地真源；设置
+`FLOPS_BROWSER_TEST_ORIGIN` 后检查线上真实页面。以下复用服务器已有 Python
+Playwright 随附的 Node 模块，不安装依赖，不创建 `.py` 文件或触发服务 reload：
+
+```sh
+FLOPS_BROWSER_TEST_PLAYWRIGHT="$(python -c 'from pathlib import Path; import playwright; print((Path(playwright.__file__).parent / "driver/package/index.mjs").as_uri())')" \
+FLOPS_BROWSER_TEST_ORIGIN=https://flops.xenotech.studio \
+FLOPS_BROWSER_TEST_SCREENSHOTS=/tmp/flops-browser-test-theme \
+node --test FlopsWeb/scripts/browser-test.test.mjs
+```
+
+该用例仅启动独立无头 Chromium，检查亮/暗首次加载、同一文档即时切换、表单值
+和结果保留、按钮悬停、日志和 HTML modal。实际计算文字对比度 ≥ 4.5、表单边框
+对比度 ≥ 3，并输出两种模式的页面/modal 截图。不会点击标准 JS dialog 按钮；
+任何原生弹窗或页面脚本错误都会使测试失败。未提供 Playwright 模块时明确跳过
+此用例。可用 `FLOPS_BROWSER_TEST_CHROMIUM` 指定已有 Chromium 可执行文件。
