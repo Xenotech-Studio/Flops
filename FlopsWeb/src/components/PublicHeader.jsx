@@ -1,16 +1,20 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import './PublicHeader.css';
 import useLang from '../hooks/useLang.js';
 import { languagePath } from '../utils/publicLanguage.js';
 import ThemeToggleButton from './ThemeToggleButton.jsx';
+import { Menu } from 'lucide-react';
+import PublicDrawer from './PublicDrawer.jsx';
 
 export default function PublicHeader({ languageSwitch }) {
   const { lang, en, path, setLang } = useLang();
   const { user } = useAuthContext();
   const { pathname, hash } = useLocation();
   const headerRef = useRef(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
 
   useEffect(() => {
     const bare = languagePath(pathname, 'en').replace(/\/$/, '') || '/';
@@ -41,6 +45,25 @@ export default function PublicHeader({ languageSwitch }) {
     let up = 0;
     const scrollTop = () => Math.max(0, Math.min(scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight));
     let previous = scrollTop();
+    const mobileScroll = window.matchMedia('(max-width: 900px)');
+    let headerHeight = 0;
+    let rollbackStart = previous;
+    let rollbackLow = previous;
+    const wheelIdleMs = 200;
+    let gesture = null;
+    let touchMoving = false;
+    let lastWheelAt = 0;
+    let wheelTimer;
+
+    const resetRollback = (current = scrollTop()) => {
+      rollbackStart = rollbackLow = current;
+    };
+    const endGesture = () => {
+      gesture = null;
+      touchMoving = false;
+      window.clearTimeout(wheelTimer);
+      resetRollback();
+    };
 
     const setCollapsed = (value) => {
       collapsed = value;
@@ -48,19 +71,41 @@ export default function PublicHeader({ languageSwitch }) {
       scroller.style.setProperty('--public-header-offset', value ? '0px' : 'var(--public-header-height)');
     };
     const measure = () => {
-      scroller.style.setProperty('--public-header-height', `${header.getBoundingClientRect().height}px`);
+      headerHeight = header.getBoundingClientRect().height;
+      scroller.style.setProperty('--public-header-height', `${headerHeight}px`);
     };
     const reveal = () => {
       setCollapsed(false);
       down = up = 0;
       previous = scrollTop();
+      rollbackStart = rollbackLow = previous;
     };
     const onScroll = () => {
       const current = scrollTop();
       const delta = current - previous;
       previous = current;
-      if (current < 40 || header.querySelector(':focus-visible')) {
+      // On mobile, only reaching the top bypasses the rollback threshold.
+      const atTop = mobileScroll.matches ? current <= 1 : current < 40;
+      if (atTop || header.querySelector(':focus-visible')) {
         reveal();
+        return;
+      }
+      if (collapsed && mobileScroll.matches) {
+        const activeTouch = gesture === 'touch' && touchMoving;
+        const activeWheel = gesture === 'wheel' && performance.now() - lastWheelAt < wheelIdleMs;
+        // Released touch inertia and separate adjustments must not accumulate a reveal.
+        if (!activeTouch && !activeWheel) {
+          resetRollback(current);
+          return;
+        }
+        // Within this gesture, a 4px downward reversal starts the net rollback over.
+        if (current - rollbackLow >= 4) {
+          rollbackStart = rollbackLow = current;
+        } else {
+          rollbackStart = Math.max(rollbackStart, current);
+          rollbackLow = Math.min(rollbackLow, current);
+        }
+        if (rollbackStart - current >= 72) reveal();
         return;
       }
       if (delta > 0) {
@@ -72,10 +117,42 @@ export default function PublicHeader({ languageSwitch }) {
       }
       if (collapsed && up > 8) {
         reveal();
-      } else if (!collapsed && current > 96 && down >= 24) {
+      } else if (!collapsed && down >= 24 && (mobileScroll.matches ? current >= headerHeight : current > 96)) {
+        // The mobile toolbar can pin as soon as the header's own height has scrolled past.
         setCollapsed(true);
         down = up = 0;
+        rollbackStart = rollbackLow = current;
       }
+    };
+    const onTouchStart = (event) => {
+      if (!mobileScroll.matches) return;
+      endGesture();
+      if (event.touches.length === 1) gesture = 'touch';
+    };
+    const onTouchMove = () => {
+      if (gesture === 'touch') touchMoving = true;
+    };
+    const onTouchEnd = () => {
+      if (gesture !== 'touch') return;
+      // Account for the last committed movement before discarding the gesture.
+      onScroll();
+      endGesture();
+    };
+    const onTouchCancel = () => {
+      if (gesture === 'touch') endGesture();
+    };
+    const onWheel = (event) => {
+      if (!mobileScroll.matches || event.ctrlKey || !event.deltaY) return;
+      const now = performance.now();
+      if (gesture !== 'wheel' || now - lastWheelAt >= wheelIdleMs) {
+        endGesture();
+        gesture = 'wheel';
+        // A passive wheel callback can arrive after scrolling, before the scroll event.
+        resetRollback(previous);
+      }
+      lastWheelAt = now;
+      window.clearTimeout(wheelTimer);
+      wheelTimer = window.setTimeout(endGesture, wheelIdleMs);
     };
     const onAnchorClick = (event) => {
       const link = event.target.closest?.('a[href]');
@@ -101,11 +178,24 @@ export default function PublicHeader({ languageSwitch }) {
     const observer = new ResizeObserver(measure);
     observer.observe(header);
     scroller.addEventListener('scroll', onScroll, { passive: true });
+    scroller.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
+    scroller.addEventListener('touchmove', onTouchMove, { passive: true, capture: true });
+    scroller.addEventListener('wheel', onWheel, { passive: true, capture: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true, capture: true });
+    window.addEventListener('touchcancel', onTouchCancel, { passive: true, capture: true });
+    window.addEventListener('blur', endGesture);
     scroller.addEventListener('click', onAnchorClick, true);
     header.addEventListener('focusin', reveal);
     return () => {
       observer.disconnect();
+      endGesture();
       scroller.removeEventListener('scroll', onScroll);
+      scroller.removeEventListener('touchstart', onTouchStart, true);
+      scroller.removeEventListener('touchmove', onTouchMove, true);
+      scroller.removeEventListener('wheel', onWheel, true);
+      window.removeEventListener('touchend', onTouchEnd, true);
+      window.removeEventListener('touchcancel', onTouchCancel, true);
+      window.removeEventListener('blur', endGesture);
       scroller.removeEventListener('click', onAnchorClick, true);
       header.removeEventListener('focusin', reveal);
       scroller.style.removeProperty('--public-header-height');
@@ -117,6 +207,12 @@ export default function PublicHeader({ languageSwitch }) {
     <header className="public-header" ref={headerRef}>
       <div className="public-header-inner">
         <Link className="public-header-brand" to={path('/intro')}>Flops</Link>
+        <div className="public-header-mobile-controls">
+          <ThemeToggleButton lang={lang} />
+          <button type="button" className="public-menu-toggle" aria-haspopup="dialog" aria-controls="public-mobile-menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
+            <Menu size={18} aria-hidden="true" />{en ? 'Menu' : '菜单'}
+          </button>
+        </div>
         <nav className="public-header-nav" aria-label={en ? 'Product navigation' : '产品导航'}>
           <Link className="public-header-link" to={path('/docs')} aria-current={pathname === path('/docs') || pathname.startsWith(path('/docs/')) ? 'page' : undefined}>{en ? 'Docs' : '文档'}</Link>
           <Link className="public-header-link" to={path('/download')}>{en ? 'Downloads' : '下载'}</Link>
@@ -130,6 +226,23 @@ export default function PublicHeader({ languageSwitch }) {
           </div>
         </nav>
       </div>
+      {menuOpen ? <PublicDrawer id="public-mobile-menu" className="public-mobile-menu" title={en ? 'Menu' : '菜单'} closeLabel={en ? 'Close menu' : '关闭菜单'} onClose={closeMenu} breakpoint={767}>
+        <nav className="public-mobile-links" aria-label={en ? 'Product navigation' : '产品导航'}>
+          <Link to={path('/docs')} onClick={closeMenu}>{en ? 'Docs' : '文档'}</Link>
+          <Link to={path('/download')} onClick={closeMenu}>{en ? 'Downloads' : '下载'}</Link>
+          <a href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer" onClick={closeMenu}>{en ? 'Framework' : '框架'}</a>
+          <Link className="public-header-entry" to={user ? '/' : path('/login')} onClick={closeMenu}>{user ? (en ? 'Open app' : '进入应用') : (en ? 'Log in / Enter' : '登录 / 进入')}</Link>
+        </nav>
+        <div className="public-mobile-preferences">
+          <p>Language / 语言</p>
+          <div className="public-language-switch" role="group" aria-label="Language / 语言">
+            {languageSwitch || [['zh', '中文'], ['en', 'English']].map(([value, label]) =>
+              <button key={value} type="button" lang={value === 'zh' ? 'zh-CN' : 'en'} aria-pressed={lang === value} onClick={() => { setLang(value); closeMenu(); }}>{label}</button>
+            )}
+          </div>
+          <div className="public-mobile-theme"><span>{en ? 'Theme' : '主题'}</span><ThemeToggleButton lang={lang} /></div>
+        </div>
+      </PublicDrawer> : null}
     </header>
   );
 }

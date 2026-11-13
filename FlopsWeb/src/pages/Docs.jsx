@@ -1,11 +1,12 @@
-import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Children, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSlug from 'rehype-slug';
 import PublicHeader from '../components/PublicHeader.jsx';
+import PublicDrawer from '../components/PublicDrawer.jsx';
 import { CopyMarkdown, DocsOutline, DocsSearch } from '../components/DocsTools.jsx';
-import { Search } from 'lucide-react';
+import { List, Menu, Search } from 'lucide-react';
 import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import { DOC_GROUPS as EN_GROUPS, DOC_PAGES as EN_PAGES } from '../content/docs-en/index.js';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
@@ -14,15 +15,9 @@ import './Docs.css';
 import useLang from '../hooks/useLang.js';
 import { languagePath } from '../utils/publicLanguage.js';
 
-function DocsSidebar({ activeSlug, groups, lang }) {
-  const [open, setOpen] = useState(false);
-
+function DocsNavigation({ activeSlug, groups, lang, onNavigate }) {
   return (
-    <aside className="docs-sidebar">
-      <button type="button" className="docs-menu-toggle" aria-expanded={open} aria-controls="docs-navigation" onClick={() => setOpen(!open)}>
-        {lang === 'en' ? 'Contents' : '文档目录'} <span aria-hidden="true">{open ? '−' : '+'}</span>
-      </button>
-      <nav id="docs-navigation" className={`docs-navigation${open ? ' is-open' : ''}`} aria-label={lang === 'en' ? 'Contents' : '文档目录'}>
+      <nav className="docs-navigation" aria-label={lang === 'en' ? 'Contents' : '文档目录'}>
         {groups.map((group) => (
           <div className="docs-nav-group" key={group.title}>
             <p className="docs-nav-group-title">{group.title}</p>
@@ -33,7 +28,7 @@ function DocsSidebar({ activeSlug, groups, lang }) {
                     to={page.href}
                     className={`docs-nav-link${page.slug === activeSlug ? ' is-active' : ''}`}
                     aria-current={page.slug === activeSlug ? 'page' : undefined}
-                    onClick={() => setOpen(false)}
+                    onClick={onNavigate}
                   >
                     {page.title}
                   </Link>
@@ -43,7 +38,6 @@ function DocsSidebar({ activeSlug, groups, lang }) {
           </div>
         ))}
       </nav>
-    </aside>
   );
 }
 
@@ -80,11 +74,19 @@ const systemIsDark = () => window.matchMedia('(prefers-color-scheme: dark)').mat
 const serverIsDark = () => false;
 
 function MarkdownImage({ src, alt, title }) {
+  const { en } = useLang();
   const { colorThemeMode, resolvedColorTheme } = useDisplaySettings();
   const prefersDark = useSyncExternalStore(subscribeSystemTheme, systemIsDark, serverIsDark);
   const currentTheme = colorThemeMode === 'system' ? (prefersDark ? 'dark' : 'light') : resolvedColorTheme;
   const themedSrc = themedDocsImage.test(src) && currentTheme === 'dark'
     ? src.replace('-light.svg', '-dark.svg') : src;
+  if (themedDocsImage.test(src)) {
+    const label = en ? 'Open full-size image' : '查看大图';
+    return <a className="docs-image-link" href={themedSrc} target="_blank" rel="noreferrer" aria-label={`${label}: ${alt}`}>
+      <img src={themedSrc} alt={alt} title={title} />
+      <span className="docs-image-action" aria-hidden="true">{label} ↗</span>
+    </a>;
+  }
   return <img src={themedSrc} alt={alt} title={title} />;
 }
 
@@ -138,6 +140,8 @@ export default function Docs({ section: routeSection = 'use' }) {
   const [docIndex, setDocIndex] = useState([]);
   const [indexFailed, setIndexFailed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [drawer, setDrawer] = useState(null);
+  const closeDrawer = useCallback(() => setDrawer(null), []);
   const sections = useMemo(() => [...new Map(docIndex.map((page) => [page.section, {
     id: page.section, title: page.section_title, href: page.section_url, order: page.section_order,
   }])).values()].sort((a, b) => a.order - b.order), [docIndex]);
@@ -268,17 +272,25 @@ export default function Docs({ section: routeSection = 'use' }) {
       <PublicHeader />
       <div className="docs-area-bar" ref={areaRef}>
         <div className="docs-area-inner">
-          <nav aria-label={t('文档区域', 'Documentation sections')}>
+          <nav className="docs-sections" aria-label={t('文档区域', 'Documentation sections')}>
             {sections.map((area) => <Link key={area.id} to={area.href} aria-current={area.id === section ? 'page' : undefined}>{area.title}</Link>)}
             {!sections.length ? <span className="docs-index-status" role="status">{indexFailed ? t('文档索引暂不可用', 'Documentation index unavailable') : t('加载文档索引…', 'Loading documentation…')}</span> : null}
           </nav>
+          <div className="docs-mobile-controls">
+            <button type="button" className="docs-contents-trigger" aria-label={`${t('文档目录', 'Contents')}: ${currentSection?.title || t('文档', 'Docs')}`} aria-haspopup="dialog" aria-controls="docs-mobile-navigation" aria-expanded={drawer === 'contents'} onClick={() => setDrawer('contents')}>
+              <Menu size={16} aria-hidden="true" /><span>{currentSection?.title || t('文档', 'Docs')}</span>
+            </button>
+            <button type="button" className="docs-outline-trigger" aria-haspopup="dialog" aria-controls="docs-mobile-outline" aria-expanded={drawer === 'outline'} onClick={() => setDrawer('outline')} disabled={!pageMetadata?.headings.length}>
+              <List size={16} aria-hidden="true" /><span>{t('本页目录', 'On this page')}</span>
+            </button>
+          </div>
           <button type="button" className="docs-search-trigger" aria-label={t('搜索文档', 'Search docs')} onClick={() => setSearchOpen(true)} disabled={!docIndex.length} aria-keyshortcuts="Meta+K Control+K">
             <Search size={14} aria-hidden="true" /><span>{t('搜索文档', 'Search docs')}</span><kbd>⌘K</kbd>
           </button>
         </div>
       </div>
       <div className="docs-layout">
-        <DocsSidebar key={pathname} activeSlug={slug} groups={groups} lang={lang} />
+        <aside className="docs-sidebar"><DocsNavigation activeSlug={slug} groups={groups} lang={lang} /></aside>
         <main className="docs-main">
           <nav className="docs-breadcrumb" aria-label={t('文档位置', 'Breadcrumb')}>
             <Link to={homeHref}>{ancestors.length ? currentSection?.title : homeLabel}</Link>
@@ -329,6 +341,14 @@ export default function Docs({ section: routeSection = 'use' }) {
         </main>
         {pageMetadata?.headings.length ? <DocsOutline key={doc.slug} headings={pageMetadata.headings} lang={lang} scrollRef={pageRef} /> : null}
       </div>
+      {drawer ? <PublicDrawer id={drawer === 'contents' ? 'docs-mobile-navigation' : 'docs-mobile-outline'} title={drawer === 'contents' ? t('文档目录', 'Contents') : t('本页目录', 'On this page')} closeLabel={t('关闭目录', 'Close contents')} onClose={closeDrawer}>
+        {drawer === 'contents' ? <>
+          <nav className="docs-drawer-sections" aria-label={t('文档区域', 'Documentation sections')}>
+            {sections.map((area) => <Link key={area.id} to={area.href} aria-current={area.id === section ? 'page' : undefined} onClick={closeDrawer}>{area.title}</Link>)}
+          </nav>
+          <DocsNavigation activeSlug={slug} groups={groups} lang={lang} onNavigate={closeDrawer} />
+        </> : pageMetadata?.headings.length ? <DocsOutline className="docs-mobile-outline" headings={pageMetadata.headings} lang={lang} scrollRef={pageRef} onNavigate={closeDrawer} /> : null}
+      </PublicDrawer> : null}
       {searchOpen ? <DocsSearch lang={lang} pages={docIndex} section={section} onClose={() => setSearchOpen(false)} /> : null}
     </div>
   );

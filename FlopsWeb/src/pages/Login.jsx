@@ -97,7 +97,7 @@ export default function Login() {
           </button>
         </form>
         <div className="login-alt-action">{t("还没有账号？")}<Link to={path('/register')}>{t("注册一个")}</Link>
-          <span style={{ marginLeft: 12 }}>{t("忘密码？")}<Link to="/forgot-password">{t("恢复")}</Link>
+          <span className="login-recovery">{t("忘密码？")}<Link to="/forgot-password">{t("恢复")}</Link>
           </span>
         </div>
       </div>
@@ -105,4 +105,3 @@ export default function Login() {
     </div>
   );
 }
-

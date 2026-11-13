@@ -28,7 +28,7 @@ export function CopyMarkdown({ url, lang = 'en' }) {
   );
 }
 
-export function DocsOutline({ headings, scrollRef, lang = 'en' }) {
+export function DocsOutline({ headings, scrollRef, lang = 'en', className = '', onNavigate }) {
   const [active, setActive] = useState(headings[0]?.id);
   useEffect(() => {
     const root = scrollRef.current;
@@ -71,10 +71,11 @@ export function DocsOutline({ headings, scrollRef, lang = 'en' }) {
     url.hash = id;
     window.history.replaceState(window.history.state, '', url);
     target.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    onNavigate?.();
   }
 
   return (
-    <aside className="docs-outline">
+    <aside className={`docs-outline ${className}`}>
       <nav aria-label={lang === 'en' ? 'On this page' : '本页目录'}>
         <p>{lang === 'en' ? 'On this page' : '本页目录'}</p>
         <ul>{headings.map((heading) => (
