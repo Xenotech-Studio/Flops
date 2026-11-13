@@ -2,7 +2,7 @@
 title: 设备与身份
 group: 设备与身份
 order: 1
-section: build
+section: contribute
 ---
 # 设备与身份
 

@@ -1,7 +1,9 @@
 ---
 title: 架构说明
-group: 部署
-order: 4
+group: 架构说明
+order: 1
+section: contribute
+overview: true
 ---
 # 架构说明
 

@@ -173,7 +173,7 @@ export default function Docs({ section: routeSection = 'use' }) {
       return data;
     };
     Promise.all([readIndex('/docs-index.json'), en ? readIndex('/docs-index-en.json') : Promise.resolve([])]).then(([chinese, english]) => {
-      const sectionLabels = { use: 'User Guide', build: 'Developers', changelog: "What's New" };
+      const sectionLabels = { use: 'User Guide', build: 'Developers', contribute: 'Contribute', changelog: "What's New" };
       setDocIndex(chinese.map((page) => {
         const translated = en && english.find((candidate) => candidate.slug === page.slug);
         return {

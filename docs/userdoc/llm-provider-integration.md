@@ -2,7 +2,7 @@
 title: LLM 调用链路与供应商接入点
 group: 模型与供应商
 order: 1
-section: build
+section: contribute
 ---
 
 # LLM 调用链路与供应商接入点
