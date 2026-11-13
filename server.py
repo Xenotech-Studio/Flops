@@ -1861,10 +1861,15 @@ async def _execute_via_executor_inner(
                 supported_types=list(SUBAGENT_TYPES.keys()),
             )
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
+        from agent.tools.subagent.steering import CAPABILITY as _CODEX_STEER_CAP, prepare_codex_dispatch, old_executor_busy
+        _codex_dispatch = (_subagent_agent_type(args) == "codex" and
+                           function_name in ("subagent_start", "subagent_continue") and
+                           _CODEX_STEER_CAP in executor_caps)
+        _codex_legacy_busy = False
         # 同一 CLI 会话的并发续接门禁：上一轮异步 task 仍在跑（注册表 running + task 仍在 spawner
         # 运行集）就拒绝，不再开第二个进程。只拦「新派发」——热重载续派在上方 resume 分支已 return，
         # 不会走到这里被自己上一轮的 running 挡住。force=true 由模型在确认会话已停后显式顶替。
-        if function_name == "subagent_continue" and not bool(args.get("force")):
+        if function_name == "subagent_continue" and (not bool(args.get("force")) or _subagent_agent_type(args) == "codex"):
             _busy_sid = str(args.get("session_id") or "").strip()
             _busy_rec = get_subagent_session(redis_client_user, user_id, _busy_sid) if _busy_sid else None
             if _busy_rec:
@@ -1882,15 +1887,24 @@ async def _execute_via_executor_inner(
                 )
                 if _live_tid:
                     logger.info(
-                        "[subagent] continue 拒绝：会话 %s 的 task %s 仍在运行（spawner=%s），不并发开第二个进程",
+                        "[subagent] continue 检查：会话 %s 的 task %s 仍在运行（spawner=%s）",
                         _busy_sid, _live_tid, _busy_conv,
                     )
-                    return subagent_session_busy_refusal(
-                        session_id=_busy_sid,
-                        agent_type=_subagent_agent_type(args),
-                        task_id=_live_tid,
-                        spawner_conversation_id=_busy_conv,
-                    )
+                    if _subagent_agent_type(args) == "codex":
+                        if not _codex_dispatch:
+                            return old_executor_busy(_busy_sid, _live_tid)
+                        _codex_legacy_busy = not bool(_busy_rec.get("codex_control"))
+                    else:
+                        return subagent_session_busy_refusal(
+                            session_id=_busy_sid,
+                            agent_type=_subagent_agent_type(args),
+                            task_id=_live_tid,
+                            spawner_conversation_id=_busy_conv,
+                        )
+        if _codex_dispatch:
+            exec_args = prepare_codex_dispatch(exec_args, args,
+                message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id),
+                legacy_busy=_codex_legacy_busy)
         result = await dispatch(exec_tool, exec_args)
         if function_name in ("subagent_start", "subagent_continue"):
             result = await _enrich_subagent_model_failure(result, args, user_id, conversation_id, active_device_id)
@@ -1909,6 +1923,25 @@ async def _execute_via_executor_inner(
             except Exception:
                 pass
         _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
+        if _codex_dispatch:
+            # Do not run the legacy one-task-per-process reaper/association path.
+            # Each accepted message keeps its own subscription to the native turn.
+            if result.get("codex_control") and result.get("delivery", {}).get("status") == "accepted":
+                from agent.tools.subagent.data import record_codex_receipt
+                try:
+                    record_codex_receipt(redis_client_user, user_id, active_device_id, conversation_id,
+                        {**result, "track": _subagent_track(args), "prompt_preview": str(args.get("prompt") or "")[:120]})
+                except Exception:
+                    # Preserve actual delivery evidence even if bookkeeping is
+                    # temporarily unavailable. Async task events retry via outbox.
+                    result["tracking_error"] = "Session receipt storage failed; delivery evidence is preserved"
+                if result.get("background"):
+                    _stash_spawner_keys_for_subagent(str(result.get("task_id") or task_id),
+                                                    spawner_conversation_id=conversation_id)
+            elif "delivery" not in result:
+                # A dispatch timeout/disconnect does not prove rejection by Codex.
+                result.update(message_id=exec_args["message_id"], delivery={"status": "unknown"})
+            return result
         # S2 旁写统一会话注册表（CLI 型）：start/continue 成功且拿到 session_id 时登记，
         # 供 subagent_find_sessions/get_session 与后续异步完成信号定向复用。旧 subagent_session_device
         # 仍由 _augment_local_result_with_executor 写，读侧优先新表回退旧表。
@@ -5123,6 +5156,35 @@ async def _wake_spawner_for_subagent(
                 clear_active_kagent(_kat)
         except Exception:
             pass
+
+
+async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str, data: Dict[str, Any]) -> None:
+    """Commit turn-scoped completion and inbox entry before ACK; replay retries wake."""
+    from agent.tools.subagent.data import record_codex_receipt
+    task_id = str(data.get("task_id") or "")
+    spawner = str(data.get("conversation_id") or "")
+    finished = data.get("type") == "task_finished"
+    try:
+        if finished and data.get("terminal_error"):
+            data = await _enrich_subagent_model_failure(data,
+                {"agent_type": "codex", "model": data.get("requested_model"), "cwd": data.get("agent_cwd")},
+                user_id, spawner, device_id)
+        data["origin_attribution"] = task_origin(user_id, spawner, task_id, data.get("origin_device_id"))
+        saved = record_codex_receipt(redis_client_user, user_id, device_id, spawner, data, finished=finished)
+        if finished and data.get("subagent_track") == "notify":
+            # Even a duplicate must retry the wake: the earlier delivery could
+            # have committed then crashed before this call/ACK. Inbox is deduped.
+            await _wake_spawner_for_subagent(user_id, spawner, stash_handle=task_id,
+                k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"))
+        await _inbox_sse_notify_task_status(user_id, conversation_id=spawner, task_id=task_id,
+            status=("exited" if saved["finished"] else "running"), device_id=device_id,
+            description=data.get("description") or "", exit_code=data.get("exit_code"))
+        await websocket.send_json({"type": "task_event_ack", "task_id": task_id,
+                                   "event": "finished" if finished else "started"})
+    except Exception:
+        # No ACK: the executor's durable outbox will replay. Never SETNX before
+        # enqueue or ACK before durable effects, which would lose notifications.
+        logging.getLogger(__name__).exception("Codex task event deferred task=%s", task_id)
 
 
 def _subagent_cli_task_finished_push(
@@ -11431,6 +11493,9 @@ async def ws_executor(websocket: WebSocket):
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
                             pass
+                continue
+            if data.get("codex_control") and data.get("type") in ("task_started", "task_finished"):
+                asyncio.create_task(_receive_codex_task_event(websocket, user_id, device_id, dict(data)))
                 continue
             if data.get("type") == "task_started":
                 # 执行端后台任务*启动*的异步推送：维护会话级「运行中后台任务」集合 + 实时广播 task_status。
