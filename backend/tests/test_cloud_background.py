@@ -6,24 +6,6 @@ import json
 from unittest.mock import AsyncMock
 import pytest
 from test_codex_steering import product
-# Standalone targeted runs need an ephemeral transport key before importing server.
-import config
-import tempfile
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-_test_key = tempfile.NamedTemporaryFile(suffix='.pem')
-_test_key.write(rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
-    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-_test_key.flush()
-config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = _test_key.name
-import os
-from pathlib import Path
-_test_keys = tempfile.TemporaryDirectory()
-_private = serialization.load_pem_private_key(Path(_test_key.name).read_bytes(), password=None)
-Path(_test_keys.name, 'dad2026_priv.pem').write_bytes(Path(_test_key.name).read_bytes())
-Path(_test_keys.name, 'dad2026_pub.pem').write_bytes(_private.public_key().public_bytes(
-    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
-os.environ['FLOPS_DAD2026_KEY_DIR'] = _test_keys.name
 from agent.conversation_system import cloud_background as cloud
 from agent.conversation_system.store import get_subagent_session, add_conversation_subscription
 

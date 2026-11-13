@@ -37,6 +37,7 @@ def search_api():
               _chat_v2_run_is_live=lambda value: False,
               _inbox_snapshot_conv_pairs=lambda *a, **kw: [],
               running_bg_task_ids_by_conversation=lambda *a: {},
+              _cloud_background_projection=lambda *a: {},
               redis_client_user=None, _json_dumps_bytes=lambda value: json.dumps(value).encode(),
               logger=logging.getLogger(__name__))
     tree = ast.parse((Path(__file__).resolve().parents[2] / "server.py").read_text())
