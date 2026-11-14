@@ -233,7 +233,7 @@ from agent.tools.github.tools import (
     github_ssh_key_handler,
 )
 from agent.llm_system.auxiliary_model import (
-    auxiliary_task_litellm_bundle,
+    auxiliary_task_model_id,
     get_auxiliary_model_id as _get_auxiliary_model_id,
     get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs,
 )
@@ -6538,7 +6538,7 @@ async def test_tool(
 
     try:
         if tool_name == "search_engine":
-            _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
+            _web_model = auxiliary_task_model_id(get_user_selected_model(user_id) or "", "web_read")
             args = dict(arguments)
             if "queries" not in args and "query" in args:
                 q = args.pop("query", None)
@@ -6547,14 +6547,14 @@ async def test_tool(
             result = await handler(
                 **{
                     **args,
-                    "api_key": _b.api_key or None,
-                    "model": _b.litellm_model or None,
-                    "litellm_api_base": _b.api_base,
-                    "summarizer_model_id": _b.logical_model_id,
+                    "api_key": None,
+                    "model": _web_model,
+                    "litellm_api_base": None,
+                    "summarizer_model_id": _web_model,
                 },
             )
         elif tool_name == "fetch_url_rendered":
-            _b = auxiliary_task_litellm_bundle(get_user_selected_model(user_id) or "", "web_read")
+            _web_model = auxiliary_task_model_id(get_user_selected_model(user_id) or "", "web_read")
             args = dict(arguments)
             if "items" not in args and "url" in args:
                 u = args.pop("url", None)
@@ -6583,10 +6583,10 @@ async def test_tool(
             result = await handler(
                 **{
                     **args,
-                    "api_key": _b.api_key or None,
-                    "model": _b.litellm_model or None,
-                    "litellm_api_base": _b.api_base,
-                    "summarizer_model_id": _b.logical_model_id,
+                    "api_key": None,
+                    "model": _web_model,
+                    "litellm_api_base": None,
+                    "summarizer_model_id": _web_model,
                 },
             )
         elif tool_name == "fetch_url":
@@ -9540,8 +9540,8 @@ for _dom, _name, _adapter in [
 # ── web_search tools ──
 async def _u_search_engine(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools/web_search", "search_engine")
-    # 搜索 top_n 筛选用「与主模型同供应商」的小快模型 + 对应 Key（勿用主模型 ID + OpenRouter Key）
-    _b = auxiliary_task_litellm_bundle(get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read")
+    # 只注入同渠道辅助模型身份；实际筛选时才解析凭据与 Chat/Responses 后端。
+    _web_model = auxiliary_task_model_id(get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read")
     if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         args = dict(arguments)
         if "queries" not in args and "query" in args:
@@ -9551,10 +9551,10 @@ async def _u_search_engine(arguments: Dict[str, Any], ctx: ToolContext):
         return await handler(  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
             **{
                 **args,
-                "api_key": _b.api_key or None,
-                "model": _b.litellm_model or None,
-                "litellm_api_base": _b.api_base,
-                "summarizer_model_id": _b.logical_model_id,
+                "api_key": None,
+                "model": _web_model,
+                "litellm_api_base": None,
+                "summarizer_model_id": _web_model,
             }
         )
     else:
@@ -9584,13 +9584,13 @@ async def _u_fetch_url_rendered(arguments: Dict[str, Any], ctx: ToolContext):
                 except (TypeError, ValueError):
                     args.pop(_k, None)
         # summarize=true 分支要跑概括模型，与 search_engine 同一条 web_read 辅助模型配置
-        _b = auxiliary_task_litellm_bundle(
+        _web_model = auxiliary_task_model_id(
             get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id) or "", "web_read"
         )
-        args["api_key"] = _b.api_key or None
-        args["model"] = _b.litellm_model or None
-        args["litellm_api_base"] = _b.api_base
-        args["summarizer_model_id"] = _b.logical_model_id
+        args["api_key"] = None
+        args["model"] = _web_model
+        args["litellm_api_base"] = None
+        args["summarizer_model_id"] = _web_model
         _fb, _auth = _get_flowdoc_config(
             ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
         )

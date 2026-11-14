@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from agent.llm_system.auxiliary_model import temperature_kwargs
+from agent.llm_system.auxiliary_model import auxiliary_completion, temperature_kwargs
 
 import asyncio
 import json
@@ -1066,9 +1066,12 @@ def pick_top_n_results_via_llm_mask(
     if L <= top_n:
         return list(results)
     n = min(top_n, L)
-    api_key = (api_key or os.getenv("LITELLM_OPENROUTER_API_KEY") or _SEARCH_EXTRACT_OPENROUTER_API_KEY or "").strip()
-    model = (model or SEARCH_EXTRACT_LLM_MODEL or "").strip()
-    if not api_key:
+    if logical_model_id is not None:
+        api_key, model = "", logical_model_id
+    else:
+        api_key = (api_key or os.getenv("LITELLM_OPENROUTER_API_KEY") or _SEARCH_EXTRACT_OPENROUTER_API_KEY or "").strip()
+        model = (model or SEARCH_EXTRACT_LLM_MODEL or "").strip()
+    if not api_key and logical_model_id is None:
         logger.warning("OpenRouter API Key 未设置，跳过 LLM 挑选，返回前 top_n 条")
         return results[:n]
 
@@ -1100,14 +1103,14 @@ def pick_top_n_results_via_llm_mask(
     _lid = (logical_model_id or model or "").strip()
     try:
         with llm_proxy_env_for_model(_lid):  # scoped 设/还原 proxy env，按模型决定走不走代理
-            import litellm
             _kw: dict[str, Any] = {"api_key": api_key}
             if api_base and str(api_base).strip():
                 _kw["api_base"] = str(api_base).strip()
             _kw.update(stream_extra_kwargs_for_usage(_lid))
             response = cast(
                 "ModelResponse",
-                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                auxiliary_completion(
+                    logical_model_id,
                     model=model,
                     messages=[
                         {"role": "system", "content": system_prompt},
@@ -1118,6 +1121,8 @@ def pick_top_n_results_via_llm_mask(
                 ),
             )
     except Exception as e:
+        if logical_model_id is not None:
+            raise ValueError(f"[搜索筛选模型: {logical_model_id or 'unconfigured'}] {e}") from e
         logger.warning("LLM 挑选 top_n（掩码）失败: %s，返回前 top_n 条", e)
         return results[:n]
 

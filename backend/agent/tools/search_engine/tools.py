@@ -1,7 +1,7 @@
 """
 搜索引擎、裸 HTTP 取回与渲染读页的 handler，均属 /tools/web_search 工具包（注册路径；实现代码仍在 tools/search_engine/）。
 三个工具的分工：search_engine 出链接；fetch_url_rendered 读信息（浏览器渲染，可选概括）；fetch_url 取原始字节/JSON/状态码/网上的图。
-API Key 与模型由 server 按 llm_system.auxiliary_model（web_read）注入，与主对话同供应商的小模型。
+server 注入 web_read 逻辑模型：同渠道明确轻量映射或主模型；仅实际筛选/概括时解析凭据。
 无显示器/显卡的 Linux 服务器上请传 headless=True（或依赖自动检测：无 DISPLAY 时默认 headless）。
 部署时需安装：pip install playwright && playwright install chromium；部分 Linux 需先执行 playwright install-deps。
 """
@@ -172,26 +172,32 @@ async def multi_web_search_handler(
             return {"success": False, "error": result.get("error") or "腾讯云搜索失败", "search_mode_used": SEARCH_MODE_TENCENT_API}
         results: list[dict[str, Any]] = result.get("results") or []
         top_n_val = max(0, int(top_n)) if top_n is not None else 0  # pyright: ignore[reportUnnecessaryComparison] —— 工具由 Agent 按 JSON 调用，实参可能显式传 null，绕开签名默认值
+        web_read_error = ""
         if top_n_val > 0 and len(results) > top_n_val:
             t_tn0 = time.perf_counter()
-            results = await asyncio.to_thread(
-                pick_top_n_results_via_llm_mask,
-                results,
-                q_list,
-                top_n_val,
-                search_goal=search_goal,
-                api_key=api_key,
-                model=model,
-                api_base=litellm_api_base,
-                logical_model_id=summarizer_model_id,
-            )
+            try:
+                results = await asyncio.to_thread(
+                    pick_top_n_results_via_llm_mask,
+                    results,
+                    q_list,
+                    top_n_val,
+                    search_goal=search_goal,
+                    api_key=api_key,
+                    model=model,
+                    api_base=litellm_api_base,
+                    logical_model_id=summarizer_model_id,
+                )
+            except ValueError as exc:
+                web_read_error = str(exc)
+                results = results[:top_n_val]
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
         out = {
             "success": True,
             "results": results,
             "search_mode_used": SEARCH_MODE_TENCENT_API,
-            **({"web_read_model": summarizer_model_id} if summarizer_model_id else {}),
+            **({"web_read_model": summarizer_model_id} if summarizer_model_id is not None else {}),
+            **({"web_read_error": web_read_error} if web_read_error else {}),
         }
         if "results_by_query" in result:
             out["results_by_query"] = result["results_by_query"]
@@ -216,26 +222,32 @@ async def multi_web_search_handler(
             return {"success": False, "error": result.get("error") or "SerpAPI 失败", "search_mode_used": mode}
         results: list[dict[str, Any]] = result.get("results") or []
         top_n_val = max(0, int(top_n)) if top_n is not None else 0  # pyright: ignore[reportUnnecessaryComparison] —— 工具由 Agent 按 JSON 调用，实参可能显式传 null，绕开签名默认值
+        web_read_error = ""
         if top_n_val > 0 and len(results) > top_n_val:
             t_tn0 = time.perf_counter()
-            results = await asyncio.to_thread(
-                pick_top_n_results_via_llm_mask,
-                results,
-                q_list,
-                top_n_val,
-                search_goal=search_goal,
-                api_key=api_key,
-                model=model,
-                api_base=litellm_api_base,
-                logical_model_id=summarizer_model_id,
-            )
+            try:
+                results = await asyncio.to_thread(
+                    pick_top_n_results_via_llm_mask,
+                    results,
+                    q_list,
+                    top_n_val,
+                    search_goal=search_goal,
+                    api_key=api_key,
+                    model=model,
+                    api_base=litellm_api_base,
+                    logical_model_id=summarizer_model_id,
+                )
+            except ValueError as exc:
+                web_read_error = str(exc)
+                results = results[:top_n_val]
             t_tn1 = time.perf_counter()
             print("[搜索耗时] 6.top_n筛选: %.2f s" % (t_tn1 - t_tn0), file=sys.stderr)
         out = {
             "success": True,
             "results": results,
             "search_mode_used": mode,
-            **({"web_read_model": summarizer_model_id} if summarizer_model_id else {}),
+            **({"web_read_model": summarizer_model_id} if summarizer_model_id is not None else {}),
+            **({"web_read_error": web_read_error} if web_read_error else {}),
         }
         if "results_by_query" in result:
             out["results_by_query"] = result["results_by_query"]

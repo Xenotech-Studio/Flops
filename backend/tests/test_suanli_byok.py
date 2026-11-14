@@ -105,7 +105,8 @@ def test_suanli_server_key_and_owner_isolation(monkeypatch):
     assert aux.temperature_kwargs("openai/moonshotai/kimi-k3", 0) == {}
     assert aux.temperature_kwargs("suanli/kimi/kimi-k3", 0) == {}
     assert aux.temperature_kwargs("openai/z-ai/glm-5.3-flash", 0) == {"temperature": 0.01}
-    for purpose in ("title", "web_read", "recall", "sensitive"):
+    assert aux.get_auxiliary_model_id(market, "web_read") == market
+    for purpose in ("title", "recall", "sensitive"):
         assert not aux.get_auxiliary_model_id(market, purpose).startswith("suanli/")
 
 

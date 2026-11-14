@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from agent.llm_system.auxiliary_model import temperature_kwargs
+from agent.llm_system.auxiliary_model import auxiliary_completion, temperature_kwargs
 
 import asyncio
 import base64
@@ -32,12 +32,9 @@ from agent.usage_system.metering import parse_usage_from_chunk_or_response, repo
 logger = logging.getLogger(__name__)
 
 
-def _litellm_completion(**kwargs: Any) -> Any:
-    """对 litellm.completion 的一层类型屏障：三方库签名里混有 Unknown 类型片段（stub 不完整），
-    经此收敛为 Any，避免其扩散到调用方对返回值/属性的类型推断中。行为等价于直接调用。"""
-    import litellm
-
-    return litellm.completion(**kwargs)  # pyright: ignore[reportUnknownMemberType]
+def _litellm_completion(*, summarizer_model_id: str | None = None, **kwargs: Any) -> Any:
+    """产品注入 ID 走公共后端；None 保留独立工具的显式调用参数。"""
+    return auxiliary_completion(summarizer_model_id, **kwargs)
 
 
 # 网络代理：按目标 URL 决定直连/代理（内网与常见国内站直连），可由调用方 use_proxy 强制覆盖
@@ -87,8 +84,20 @@ _USER_AGENT = (
 )
 
 
+def _reader_parameters(
+    api_key: str | None, model: str | None, summarizer_model_id: str | None,
+) -> tuple[str, str]:
+    if summarizer_model_id is not None:
+        # 包含空 ID：产品缺模型由公共调用入口报错，绝不能当作独立工具默认配置。
+        return "", summarizer_model_id
+    return (
+        (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip(),
+        (model or _READER_LLM_MODEL or "").strip(),
+    )
+
+
 def _summarizer_label(summarizer_model_id: str | None, model: str | None) -> str:
-    return ((summarizer_model_id or model or "unknown") or "unknown").strip()
+    return (summarizer_model_id if summarizer_model_id is not None else model or "unknown").strip() or "unconfigured"
 
 
 def _read_err_prefix(summarizer_model_id: str | None, model: str | None) -> str:
@@ -316,6 +325,7 @@ def _litellm_reading_stream_worker(
         _lid = (summarizer_model_id or model or "").strip()
         _kw.update(stream_extra_kwargs_for_usage(_lid))
         resp = _litellm_completion(
+            summarizer_model_id=summarizer_model_id,
             model=model,
             messages=[
                 {"role": "system", "content": _READING_SYSTEM_PROMPT},
@@ -360,6 +370,8 @@ def _build_reading_from_llm_text(
         "links": [],
         "error": "",
     }
+    if summarizer_model_id is not None:
+        out["summarizer_model"] = summarizer_model_id
     if not (raw_text or "").strip():
         out["error"] = _read_err_prefix(summarizer_model_id, model) + "LLM 未返回内容"
         out["summarizer_model"] = _summarizer_label(summarizer_model_id, model)
@@ -506,9 +518,8 @@ async def _async_read_and_links_merge(
         if len(main_text) > max_text_chars:
             main_text = main_text[:max_text_chars] + "\n...(已截断)"
 
-        ak = (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip()
-        md = (model or _READER_LLM_MODEL or "").strip()
-        if not ak:
+        ak, md = _reader_parameters(api_key, model, summarizer_model_id)
+        if not ak and summarizer_model_id is None:
             err_out: dict[str, Any] = {
                 "url": url,
                 "title": display_title,
@@ -1336,9 +1347,8 @@ def extract_links_from_html(
     if len(simple_html) > max_html_chars:
         simple_html = simple_html[:max_html_chars] + "\n...(已截断)"
 
-    api_key = (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip()
-    model = (model or _READER_LLM_MODEL or "").strip()
-    if not api_key:
+    api_key, model = _reader_parameters(api_key, model, summarizer_model_id)
+    if not api_key and summarizer_model_id is None:
         return []
 
     n_links = max(1, min(50, max_links))
@@ -1367,6 +1377,7 @@ def extract_links_from_html(
         _lid = (summarizer_model_id or model or "").strip()
         _kw.update(stream_extra_kwargs_for_usage(_lid))
         response = _litellm_completion(
+            summarizer_model_id=summarizer_model_id,
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -1476,6 +1487,8 @@ def _read_html_with_goal(
     title = slimmed.get("title") or ""
     main_text = slimmed.get("main_text") or ""
     out["title"] = title
+    if summarizer_model_id is not None:
+        out["summarizer_model"] = summarizer_model_id
 
     if not main_text:
         out["error"] = "页面未抽取出有效正文"
@@ -1484,9 +1497,8 @@ def _read_html_with_goal(
     if len(main_text) > max_text_chars:
         main_text = main_text[:max_text_chars] + "\n...(已截断)"
 
-    api_key = (api_key or os.environ.get("LITELLM_OPENROUTER_API_KEY") or _READER_API_KEY_DEFAULT or "").strip()
-    model = (model or _READER_LLM_MODEL or "").strip()
-    if not api_key:
+    api_key, model = _reader_parameters(api_key, model, summarizer_model_id)
+    if not api_key and summarizer_model_id is None:
         out["error"] = (
             _read_err_prefix(summarizer_model_id, model)
             + "未配置对应供应商 API Key，无法调用 LLM 做阅读概括"
@@ -1528,6 +1540,7 @@ URL：{url}
         _lid = (summarizer_model_id or model or "").strip()
         _kw.update(stream_extra_kwargs_for_usage(_lid))
         response = _litellm_completion(
+            summarizer_model_id=summarizer_model_id,
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},

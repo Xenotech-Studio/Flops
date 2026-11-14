@@ -11,3 +11,11 @@
 每步结束摘要；完全空的调用按异常结束，保留只思考回复的框架救回行为。
 
 依赖：框架、infra、agent.conversation_system（布局投影写会话 meta）。端点（`api.py`）：`/api/models/*`。
+
+网页工具使用公共 `auxiliary_task_model_id(..., "web_read")`：有明确同渠道轻量映射时使用映射，
+否则沿用当前会话主模型并保留 owner。旧 `LITELLM_WEB_READ_MODEL` 仅保留同路由首段且未指定
+其他 owner 的显式覆盖；跨渠道旧值忽略，无默认付费渠道回退。其他 purpose 策略不变。
+`auxiliary_completion` 在实际需要 LLM 的 worker 内解析完整凭据、端点、headers 与后端标记，
+复用 `responses_backend` 的流式/聚合能力；不另建 agent loop。缺模型或本渠道凭据时停止调用。
+工具的 `summarizer_model_id` / `logical_model_id` 为注入边界：None 保留独立直调参数兼容，
+空字符串表示产品路径缺模型，必须报错，不能回落全局 OpenRouter 凭据。纯抓取不解析 OAuth。

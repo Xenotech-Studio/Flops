@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 import re
+import asyncio
+from collections.abc import Iterator
 import os
 from typing import Any, Dict, Literal, NamedTuple, Tuple
 
@@ -109,12 +111,12 @@ COMPSHARE_AUXILIARY_MODEL = "compshare/glm-5.3-flash"
 # 因为并非所有供应商都有可靠的视觉档；可用 FLOPS_READ_IMAGE_VISION_MODEL 覆盖。
 QWEN_VISION_MODEL = (os.getenv("FLOPS_READ_IMAGE_VISION_MODEL") or "dashscope/qwen-vl-max").strip()
 
-# 兜底不再走 OpenRouter：主模型供应商无专属分支时（如 kimicode），OpenRouter 断供/欠费
+# title / sensitive 兜底不再走 OpenRouter：主模型供应商无专属分支时（如 kimicode），OpenRouter 断供/欠费
 # 会让安全审核/标题/读页整族静默失败（2026-07-23：402 Insufficient credits 全挂过）。
 # DashScope 直连 + 后台 key（与 vision 旁路同款恒定可用）。
 _SENSITIVE_REVIEW_MODEL = os.getenv("LITELLM_SAFETY_REVIEW_MODEL", "dashscope/qwen-turbo")
 _TITLE_AGENT_MODEL = os.getenv("LITELLM_TITLE_AGENT_MODEL", _SENSITIVE_REVIEW_MODEL)
-_WEB_READ_OPENROUTER_MODEL = os.getenv("LITELLM_WEB_READ_MODEL", "dashscope/qwen-plus")
+_WEB_READ_MODEL_OVERRIDE = os.getenv("LITELLM_WEB_READ_MODEL", "").strip()
 
 AuxiliaryPurpose = Literal["web_read", "title", "sensitive", "recall", "vision"]
 
@@ -441,6 +443,14 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return mid
     provider = get_provider_from_model(main_model_id)
     if purpose == "web_read":
+        if not mid:
+            return ""
+        # 兼容旧显式覆盖，但不同渠道的同名模型不等价，也不能切换凭据 owner。
+        override_owner, override_market = split_owner(_WEB_READ_MODEL_OVERRIDE)
+        main_owner, main_market = split_owner(mid)
+        if (override_market and _route_segment(override_market) == _route_segment(main_market)
+                and (override_owner is None or override_owner == main_owner)):
+            return override_market
         if provider == "minimax":
             return MINIMAX_AUXILIARY_MODEL
         if provider == "qwen":
@@ -459,7 +469,7 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return COMPSHARE_CODING_AUXILIARY_MODEL
         if provider == "compshare":
             return COMPSHARE_AUXILIARY_MODEL
-        return _WEB_READ_OPENROUTER_MODEL
+        return mid
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
         if provider == "minimax":
@@ -506,14 +516,79 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
 
 
+def auxiliary_task_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str:
+    """仅选模型并继承 owner；不取凭据、不刷新 OAuth，供不一定需要 LLM 的工具使用。"""
+    aux = get_auxiliary_model_id(main_model_id, purpose)
+    if purpose == "web_read" and not aux:
+        return ""
+    return with_same_owner(main_model_id, market_id_of(aux))
+
+
+def auxiliary_completion(logical_model_id: str | None, **kwargs: Any) -> Any:
+    """worker 线程中的一次辅助补全，共用主对话渠道解析与 Responses 后端。
+
+    产品注入逻辑 ID 后，凭据/端点/后端只由该 ID 决定；不接受调用参数的跨渠道兜底。
+    流式结果保留 LiteLLM chunk 形状，便于工具沿用正文/usage 处理。
+    """
+    import litellm
+    from agent.llm_system.proxy_config import llm_proxy_env_for_model
+
+    if logical_model_id is None:
+        return litellm.completion(**kwargs)  # pyright: ignore[reportUnknownMemberType]
+    if not logical_model_id.strip():
+        raise ValueError("未配置当前会话模型，无法执行辅助任务")
+    model, route = get_litellm_model_and_kwargs(logical_model_id)
+    # 此解析器已处理 OAuth token 与资源节点自己的鉴权约定，不检查用户是否有 BYOK key。
+    if not str(route.get("api_key") or "").strip():
+        raise ValueError(missing_api_key_message(logical_model_id))
+    request = dict(kwargs)
+    for field in ("model", "api_key", "api_base", "extra_headers", responses_backend.FLOPS_BACKEND_KWARG):
+        request.pop(field, None)
+    request.update(route)
+    request["model"] = model
+    backend = responses_backend.backend_for_completion_kwargs(request)
+    request.pop(responses_backend.FLOPS_BACKEND_KWARG, None)
+    if backend is None:
+        if request.get("stream"):
+            def chat_chunks() -> Iterator[Any]:
+                with llm_proxy_env_for_model(logical_model_id):
+                    yield from litellm.completion(**request)  # pyright: ignore[reportUnknownMemberType]
+            return chat_chunks()
+        with llm_proxy_env_for_model(logical_model_id):
+            return litellm.completion(**request)  # pyright: ignore[reportUnknownMemberType]
+    body, token = responses_backend.chat_body_from_completion_kwargs(request, backend)
+    if not request.get("stream"):
+        with llm_proxy_env_for_model(logical_model_id):
+            result = asyncio.run(responses_backend.collect_chat_completion(body, token, backend))
+        return litellm.ModelResponse(**result)
+
+    def chunks() -> Iterator[Any]:
+        # 工具已有同步 worker；逐块拉取异步后端，不另起 agent 或聚合整篇后才显示。
+        loop = asyncio.new_event_loop()
+        source = responses_backend.iter_chat_chunks(body, token, backend)
+        try:
+            with llm_proxy_env_for_model(logical_model_id):
+                while True:
+                    try:
+                        chunk = loop.run_until_complete(anext(source))
+                    except StopAsyncIteration:
+                        break
+                    yield litellm.ModelResponse(**chunk, stream=True)
+        finally:
+            loop.run_until_complete(source.aclose())
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
+    return chunks()
+
+
 def auxiliary_task_litellm_bundle(
     main_model_id: str, purpose: AuxiliaryPurpose
 ) -> AuxiliaryTaskLitellmBundle:
     """读页 / 标题 / 安全审核等：一次拿到 litellm 参数 + 逻辑模型名。
     辅助模型继承主模型的 owner（用同一把 key：BYOK 用户用自己的、官方套餐用后台的）。"""
-    aux = get_auxiliary_model_id(main_model_id or "", purpose)
-    # 不论 get_auxiliary_model_id 返回 bare 还是带 owner，统一重挂主模型 owner，避免 BYOK 主模型却用了后台 key 跑辅助任务
-    logical = with_same_owner(main_model_id or "", market_id_of(aux))
+    logical = auxiliary_task_model_id(main_model_id, purpose)
+    if purpose == "web_read" and not logical:
+        raise ValueError("未配置当前会话模型，无法执行辅助任务")
     lm_model, lm_kw = get_litellm_model_and_kwargs(logical)
     key = (lm_kw.get("api_key") or "").strip()
     base = lm_kw.get("api_base")
@@ -596,6 +671,8 @@ __all__ = [
     "ZHIPU_CODING_API_BASE",
     "ZHIPU_CODING_AUXILIARY_MODEL",
     "auxiliary_task_litellm_bundle",
+    "auxiliary_task_model_id",
+    "auxiliary_completion",
     "get_auxiliary_model_id",
     "get_litellm_api_key",
     "get_litellm_model_and_kwargs",
