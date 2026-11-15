@@ -136,9 +136,10 @@ class CaptureStore:
             """)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
-    def enable(self, user: str, conversation: str, *, seconds: int = 3600,
+    def enable(self, user: str, conversation: str, *, seconds: int = 86400,
                max_requests: int = 200, max_bytes: int = 128 * 1024 * 1024,
                key_envelope: str | None = None) -> dict[str, Any]:
+        """Explicitly start a window, defaulting to 24h; existing expiry is never extended on read."""
         if not user or not conversation or len(user) > 256 or len(conversation) > 256:
             raise ValueError("invalid capture owner")
         if not 1 <= seconds <= 86400 or not 1 <= max_requests <= 2000 or not 1024 <= max_bytes <= 512 * 1024 * 1024:

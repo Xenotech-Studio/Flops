@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api/conversations/{conversation_id}/request-capture"
 
 class CaptureLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    seconds: int = Field(default=3600, ge=1, le=86400, strict=True)
+    seconds: int = Field(default=86400, ge=1, le=86400, strict=True)
     max_requests: int = Field(default=200, ge=1, le=2000, strict=True)
     max_bytes: int = Field(default=128 * 1024 * 1024, ge=1024, le=512 * 1024 * 1024, strict=True)
 

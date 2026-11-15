@@ -280,6 +280,23 @@ def test_bounded_queue_and_byte_budget():
     assert not writer2.submit("start", {}, {}, "test-generation", 33*1024*1024)
 
 
+def test_default_window_lasts_24h_without_renewal_on_read(archive, monkeypatch):
+    now = 1_000_000.0
+    monkeypatch.setattr(storage.time, "time", lambda: now)
+    control = archive.enable(USER, CONV)
+    assert control["expires_at"] == now + 86400
+    assert control["max_requests"] == 200
+    assert control["max_bytes"] == 128 * 1024 * 1024
+    for elapsed in (3600, 86399, 86400, 86401):
+        now = control["created_at"] + elapsed
+        status = archive.status(USER, CONV)
+        assert status["enabled"] is (elapsed < 86400)
+        assert status["expires_at"] == control["expires_at"]
+    # An explicitly shorter window is still supported.
+    short = archive.enable(USER, "test-short-window", seconds=60)
+    assert short["expires_at"] == now + 60
+
+
 def test_owner_api_defaults_limits_ciphertext_export_and_no_product_writes(archive, monkeypatch):
     app=FastAPI();app.include_router(api.router)
     app.dependency_overrides[api.get_current_user_id]=lambda:USER
@@ -288,7 +305,10 @@ def test_owner_api_defaults_limits_ciphertext_export_and_no_product_writes(archi
     client=TestClient(app);url=f"/api/conversations/{CONV}/request-capture"
     assert client.get(url).json()["enabled"] is False and not archive.path.exists()
     assert client.post(url+"/start",json={"seconds":86401}).status_code==422
-    assert client.post(url+"/start",json={}).json()["enabled"] is True
+    started = client.post(url+"/start",json={}).json()
+    assert started["enabled"] is True
+    assert started["expires_at"] - started["created_at"] == 86400
+    assert started["max_requests"] == 200 and started["max_bytes"] == 128 * 1024 * 1024
     assert client.get("/api/conversations/test-foreign/request-capture").status_code==404
     assert client.post(url+"/stop").json()["enabled"] is False
     assert client.delete(url+"/records").status_code==200
