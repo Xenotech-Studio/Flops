@@ -77,7 +77,8 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
   assert.doesNotMatch(html, /<(?:script|img|iframe)\b[^>]*\bsrc=|<link[^>]*stylesheet/i);
   assert.doesNotMatch(script, /\b(?:fetch|XMLHttpRequest|WebSocket|navigator|localStorage|sessionStorage)\b|document\.cookie|innerHTML/);
   assert.equal([...html.matchAll(/<script\b/g)].length, 1);
-  for (const [, href] of html.matchAll(/<a\b[^>]*href="([^"]+)"/g)) {
+  for (const [tag, href] of html.matchAll(/<a\b[^>]*href="([^"]+)"/g)) {
+    if (/\bid="wechat-link"/.test(tag)) { assert.equal(href, 'weixin://'); continue; }
     for (const base of [`${route}`, `${route}/`, `${route}/index.html`]) {
       const target = new URL(href, `https://fixture.invalid${base}`);
       assert.equal(target.origin, 'https://fixture.invalid');
@@ -88,6 +89,26 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
   for (const file of ['src/App.jsx', 'public/sitemap.xml', 'public/llms.txt']) {
     assert.doesNotMatch(readFileSync(new URL(file, webRoot), 'utf8'), /_dev\/browser-test/);
   }
+});
+
+test('WeChat is a bare standard link; clicks only log a request and preserve default navigation', () => {
+  const links = [...html.matchAll(/<a\b[^>]*\bhref="weixin:\/\/"[^>]*>([^<]+)<\/a>/g)];
+  assert.equal(links.length, 1);
+  assert.match(links[0][0], /id="wechat-link"/);
+  assert.equal(links[0][1], '打开微信');
+  assert.doesNotMatch(links[0][0], /target=|onclick=|download=/);
+  assert.match(html, /本机已安装微信并注册其协议/);
+  assert.match(html, /确认框由浏览器显示/);
+  assert.match(html, /判定 App 是否真实打开/);
+  assert.doesNotMatch(script, /window\.flops|setTimeout|setInterval|window\.open|location\.(?:href|assign|replace)/);
+  const f = fixture();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.get('event-log').children.length, 0);
+  assert.equal(f.click('wechat-link').defaultPrevented, false);
+  assert.deepEqual(f.calls, [], 'No website JS confirm/alert/prompt replaces the browser confirmation');
+  assert.match(f.get('wechat-result').textContent, /^已点击打开微信（weixin:\/\/）；仅记录请求，无法判断确认结果或微信是否实际打开。\n时间：/);
+  assert.equal(f.get('event-log').children.length, 1);
+  assert.match(f.get('event-log').children[0].textContent, /Z · 外部协议请求：已点击/);
 });
 
 test('load and reload are silent and restore a reusable initial state', () => {
