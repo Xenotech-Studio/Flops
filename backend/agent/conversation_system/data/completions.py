@@ -1,0 +1,126 @@
+"""Durable terminal identities, containing only routing/version metadata.
+
+No answer, title, key or provider error is persisted here. Storage revisions are
+conservative: changing the stored body of a captured message invalidates its completion reference,
+even if a writer only re-encrypted it. Never substitute a newer version/run.
+"""
+from __future__ import annotations
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from infra.sqlite import get_conn
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS completion_message_versions (
+ conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ msg_id TEXT NOT NULL, version INTEGER NOT NULL,
+ PRIMARY KEY(conversation_id,msg_id)
+);
+CREATE TRIGGER IF NOT EXISTS completion_message_insert BEFORE INSERT ON messages BEGIN
+ INSERT INTO completion_message_versions VALUES(NEW.conversation_id,NEW.msg_id,0)
+ ON CONFLICT(conversation_id,msg_id) DO NOTHING;
+ UPDATE completion_message_versions SET version=version+1
+ WHERE conversation_id=NEW.conversation_id AND msg_id=NEW.msg_id AND NOT EXISTS (
+   SELECT 1 FROM messages WHERE conversation_id=NEW.conversation_id AND msg_id=NEW.msg_id
+    AND content IS NEW.content AND content_ciphertext IS NEW.content_ciphertext
+    AND tool_calls_json IS NEW.tool_calls_json AND tool_calls_ciphertext IS NEW.tool_calls_ciphertext
+    AND role IS NEW.role AND run_id IS NEW.run_id
+ );
+END;
+CREATE TRIGGER IF NOT EXISTS completion_message_update AFTER UPDATE OF content,content_ciphertext,tool_calls_json,tool_calls_ciphertext,role,run_id ON messages
+WHEN OLD.content IS NOT NEW.content OR OLD.content_ciphertext IS NOT NEW.content_ciphertext
+ OR OLD.tool_calls_json IS NOT NEW.tool_calls_json OR OLD.tool_calls_ciphertext IS NOT NEW.tool_calls_ciphertext
+ OR OLD.role IS NOT NEW.role OR OLD.run_id IS NOT NEW.run_id
+BEGIN
+ INSERT INTO completion_message_versions VALUES(NEW.conversation_id,NEW.msg_id,1)
+ ON CONFLICT(conversation_id,msg_id) DO UPDATE SET version=version+1;
+END;
+CREATE TABLE IF NOT EXISTS conversation_run_completions (
+ user_id TEXT NOT NULL,
+ conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ run_id TEXT NOT NULL,
+ payload TEXT NOT NULL,
+ recipients TEXT NOT NULL DEFAULT '[]',
+ routed INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(user_id,conversation_id,run_id)
+);
+"""
+
+
+def init_schema() -> None:
+    get_conn().executescript(SCHEMA)
+
+
+def versions(uid: str, cid: str, rid: str) -> list[list[Any]]:
+    return [[row['msg_id'], row['version']] for row in get_conn().execute('''
+      SELECT m.msg_id,COALESCE(v.version,0) AS version FROM messages m
+      LEFT JOIN completion_message_versions v ON m.conversation_id=v.conversation_id AND m.msg_id=v.msg_id
+      WHERE m.user_id=? AND m.conversation_id=? AND m.run_id=? AND m.role='assistant' AND m.is_canonical=1
+      ORDER BY m.msg_index''', (uid,cid,rid))]
+
+
+def capture(uid: str, cid: str, rid: str, reason: str, *, kind: str = 'flops',
+            recipients: list[str] | None = None) -> dict[str, Any]:
+    """Called synchronously at run clearance, before an async/new run can race it."""
+    from . import inbound
+    init_schema()
+    with inbound.write() as conn:
+        old = conn.execute('SELECT payload FROM conversation_run_completions WHERE user_id=? AND conversation_id=? AND run_id=?',
+                           (uid,cid,rid)).fetchone()
+        if old:
+            return json.loads(old['payload'])
+        owner = conn.execute('SELECT user_id FROM conversations WHERE id=?', (cid,)).fetchone()
+        if owner is None or owner['user_id'] != uid:
+            raise LookupError('completion source unavailable')
+        if reason in ('cancelled','canceled','killed','stopped'):
+            status = 'cancelled'
+        elif reason in ('interrupted','stale'):
+            status = 'interrupted'
+        elif reason in ('error','failed','circuit_break','circuit_breaker','llm_error','exhausted','timeout'):
+            status = 'failed'
+        elif reason in ('done','completed','stop','stop_sequence','end_turn'):
+            status = 'completed'
+        else:
+            status = 'unknown'
+        ref = {'conversation_id':cid,'run_id':rid,'messages':versions(uid,cid,rid),
+               'status':status,'finished_at':datetime.now(timezone.utc).isoformat(),'agent_type':kind if kind in ('flops','grok') else 'flops'}
+        conn.execute('INSERT INTO conversation_run_completions(user_id,conversation_id,run_id,payload,recipients) VALUES(?,?,?,?,?)',
+                     (uid,cid,rid,json.dumps(ref),json.dumps(sorted(set(recipients or [])))))
+        # Source terminal identity and every recipient's pending input commit
+        # together. Source deletion after this transaction cannot lose the bell.
+        for recipient in sorted(set(recipients or [])):
+            if recipient == cid:
+                continue
+            try:
+                inbound.accept_completion(uid, recipient, ref, connection=conn)
+            except LookupError:
+                continue
+        return ref
+
+
+def get(uid: str, cid: str, rid: str) -> dict[str, Any] | None:
+    row = get_conn().execute('SELECT payload FROM conversation_run_completions WHERE user_id=? AND conversation_id=? AND run_id=?',
+                            (uid,cid,rid)).fetchone()
+    return json.loads(row['payload']) if row else None
+
+
+def route_pending(uid: str | None = None, cid: str | None = None, rid: str | None = None) -> list[tuple[str, str]]:
+    """Retry fan-out after crash; each recipient's existing inbox owns deduplication."""
+    from . import inbound
+    init_schema()
+    rows = get_conn().execute("""SELECT * FROM conversation_run_completions WHERE routed=0
+        AND (? IS NULL OR user_id=?) AND (? IS NULL OR conversation_id=?) AND (? IS NULL OR run_id=?)""",
+        (uid,uid,cid,cid,rid,rid)).fetchall()
+    wakes: list[tuple[str, str]] = []
+    for row in rows:
+        for recipient in json.loads(row['recipients']):
+            try:
+                receipt = inbound.accept_completion(row['user_id'], recipient, json.loads(row['payload']))
+            except LookupError:
+                continue  # Deleted recipient; never recreate it.
+            if receipt['state'] in ('pending', 'waiting_key'):
+                wakes.append((row['user_id'], recipient))
+        get_conn().execute('UPDATE conversation_run_completions SET routed=1 WHERE user_id=? AND conversation_id=? AND run_id=?',
+                           (row['user_id'],row['conversation_id'],row['run_id']))
+    return wakes

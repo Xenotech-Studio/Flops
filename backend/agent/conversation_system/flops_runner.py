@@ -971,6 +971,9 @@ class FlopsRunner(Runner):
                 except Exception as _sq_e:
                     logger.warning(f"[{request_id}] send_queue_trigger 入场消费落库失败: {_sq_e}")
                 for _sq in _sq_msgs:
+                    if _sq.get("kind") == "task_event":
+                        await self.emit(task_event_injection_sse(_sq["task_event"], content=_sq.get("content"), arrival="trigger"))
+                        continue
                     if _sq.get("isMeta"):
                         continue
                     try:
@@ -1437,7 +1440,7 @@ class FlopsRunner(Runner):
         _arrivals = self._step_arrivals
         self._step_arrivals = []
         _drained_te = [
-            cast(Dict[str, Any], m["task_event"]) for m in _arrivals
+            m for m in _arrivals
             if m.get("kind") == "task_event" and isinstance(m.get("task_event"), dict)
         ]
         _drained_inj = [m for m in _arrivals if m.get("kind") != "task_event" and not m.get("isMeta")]
@@ -1477,7 +1480,7 @@ class FlopsRunner(Runner):
             except Exception:
                 pass
         for _te in _drained_te:
-            await self.emit(task_event_injection_sse(_te))
+            await self.emit(task_event_injection_sse(_te["task_event"], content=_te.get("content")))
         for _inj in _drained_inj:
             await self.emit(_ev.ProductEvent('user_injection', {
                 'type': 'user_injection', 'content': _inj.get('content'),
@@ -3695,6 +3698,9 @@ class FlopsRunner(Runner):
             # 帧形态与工具步间隔点投递一致（user_injection，内联进工作块），
             # 不是 send_queue_trigger —— 那是新一轮的起手帧。
             for _umsg in arrived:
+                if _umsg.get("kind") == "task_event":
+                    await self.emit(task_event_injection_sse(_umsg["task_event"], content=_umsg.get("content")))
+                    continue
                 if _umsg.get("isMeta"):
                     continue
                 try:

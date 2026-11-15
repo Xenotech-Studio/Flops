@@ -169,3 +169,20 @@ The retired lease protocol (per-input claims, heartbeats, expiry replay) is
 normalized once at startup by `inbound.normalize_legacy_states`: `processing`
 returns to `pending`; `delivered` stays final. Its columns and table remain unused,
 so a code rollback needs no schema change.
+
+
+### Cloud completion delivery
+
+Cloud run clearance records an exact run and canonical message storage revisions in
+`data/completions.py`, and admits metadata-only completion references to the existing
+`conversation_inbound` table in the same SQLite transaction. No answer or key is stored
+in this reference. Duplicate run/recipient identities reuse the same input receipt.
+`completion_delivery.py` resolves the recipient's current read grant under the history
+admission transaction, strictly decrypts the captured run, and uses the pure
+`completion_projection.py` to select and bound its terminal assistant answer. The answer
+is persisted only in the receiving message's `content` (encrypted for encrypted parents),
+never `task_event_json`. Missing access, changed/deleted work, and encrypted-source to
+plaintext-parent copies produce a reason-coded bell; missing recipient keys retain the
+input for a keyed run. SSE and LLM context use that same delivered content. Framework
+Inbox remains unaware of product keys and authorization. Storage-body rewrites, including
+re-encryption, conservatively invalidate an old reference; metadata-only resaves do not.

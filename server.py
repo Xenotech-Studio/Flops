@@ -4823,7 +4823,7 @@ async def _spawn_flops_subagent(
 
     # 加密 spawner 唤醒适配：此刻仍在 spawner 活跃 run 上下文里，抓 ambient K_conv 寄存 keystash，
     # 供 child 完成时唤醒加密 spawner（非加密 spawner 无 ambient key，返回 False，什么都不做）。
-    if _stash_spawner_keys_for_subagent(child_cid):
+    if _stash_spawner_keys_for_subagent(child_cid, spawner_conversation_id=spawner_conversation_id):
         log.info("[flops-subagent] spawner 加密，已寄存 K_conv 供完成唤醒 child=%s", child_cid)
 
     # 起 run：不阻塞（create_task）。加密 child → 服务端自持 child_K_conv 包成 wire 驱动。
@@ -4869,7 +4869,7 @@ async def _spawn_flops_subagent(
     }
 
 
-async def _flops_subagent_finalize(
+async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- legacy compatibility entry; live runs use durable completion routing
     user_id: str, child_conversation_id: str, run_id: str, reason: str
 ) -> Optional[str]:
     """S5B：flops 子 agent 对话一轮 run 落幕后的回收。
@@ -5041,7 +5041,7 @@ def _conversation_still_busy(user_id: str, conversation_id: str, cmeta: Dict[str
     return False
 
 
-async def _conversation_subscribers_fanout(
+async def _conversation_subscribers_fanout(  # pyright: ignore[reportUnusedFunction] -- legacy compatibility entry; live runs use durable completion routing
     user_id: str, conversation_id: str, reason: str, *, skip: Optional[str] = None
 ) -> int:
     """对话落幕 → 把"它动完了"播给**所有订阅者**（多对多，Phase 1）。
@@ -5109,45 +5109,61 @@ async def _conversation_subscribers_fanout(
     return sent
 
 
+def _capture_cloud_completion(user_id: str, conversation_id: str, run_id: str, reason: str) -> None:
+    """Freeze the exact run and recipients before yielding; never read a latest run."""
+    from agent.conversation_system.data import completions
+    meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}") if redis_client_user else {}
+    targets = set(get_conversation_subscribers(redis_client_user, user_id, conversation_id))
+    parent = str(meta.get("subagent_spawner_conversation_id") or "")
+    if parent and meta.get("subagent_track") == "notify":
+        targets.add(parent)
+    targets.discard(conversation_id)
+    completions.capture(user_id, conversation_id, run_id, reason,
+        kind=str(meta.get("subagent_kind") or "flops"), recipients=sorted(targets))
+
+
 async def _conversation_run_finalize_notify(
     user_id: str, conversation_id: str, run_id: str, reason: str, *, wait_revision: Optional[str] = None
 ) -> None:
-    """run 落幕后的对外通知总入口：① 原生 flops 子对话 → 单一 spawner；② 多对多订阅者 fan-out。
-
-    两条并存：① 向后兼容（spawn 时定死、开关是子 meta 的 subagent_track）；② 新的任意订阅。
-    ① 通知过的 spawner 会从 ② 里剔除，避免重复。
-    """
+    """Durable run-addressed notifications; neither queue nor registry contains answers."""
+    from agent.conversation_system.data import completions
+    if reason in {"suspended", "running", "awaiting_input"}:
+        return
+    completions.init_schema()
+    if completions.get(user_id, conversation_id, run_id) is None:
+        current = get_subagent_session(redis_client_user, user_id, conversation_id) or {}
+        if wait_revision and current.get("notification_revision") != wait_revision:
+            return  # No captured completion owns this obsolete callback.
+        _capture_cloud_completion(user_id, conversation_id, run_id, reason)
+    # Commit delivery references BEFORE clearing the wait. Recovery retries an
+    # interrupted fan-out and recipient admission is idempotent.
+    wakes = completions.route_pending(user_id, conversation_id, run_id)
+    ref = completions.get(user_id, conversation_id, run_id) or {}
     rec = get_subagent_session(redis_client_user, user_id, conversation_id) or {}
-    if wait_revision is None:
-        wait_revision = str(rec.get("notification_revision") or "") if rec.get("status") in {"spawned", "running", "awaiting_input"} else ""
-    meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}") if redis_client_user else {}
-    if _conversation_still_busy(user_id, conversation_id, meta):
-        return
-    if wait_revision and wait_revision != rec.get("notification_revision"):
-        return
-    if wait_revision:
-        if not cloud_background.finish_wait(redis_client_user, user_id, conversation_id, wait_revision,
-                                            "done" if reason not in {"error", "failed", "cancelled", "canceled", "interrupted", "killed", "circuit_break", "circuit_breaker", "llm_error", "exhausted", "timeout"} else "failed"):
-            return
-        await _publish_cloud_background(user_id)
-        # Publishing can yield; a new accepted dispatch owns the next completion.
-        if wait_revision != (get_subagent_session(redis_client_user, user_id, conversation_id) or {}).get("notification_revision"):
-            return
-    notified: Optional[str] = None
-    try:
-        notified = await _flops_subagent_finalize(user_id, conversation_id, run_id, reason)
-    except Exception:
-        logging.getLogger(__name__).exception(
-            "[flops-subagent] finalize 失败 conv=%s", conversation_id
-        )
-    if wait_revision and wait_revision != (get_subagent_session(redis_client_user, user_id, conversation_id) or {}).get("notification_revision"):
-        return
-    try:
-        await _conversation_subscribers_fanout(user_id, conversation_id, reason, skip=notified)
-    except Exception:
-        logging.getLogger(__name__).exception("[conv-sub] fan-out 失败 conv=%s", conversation_id)
-    if not wait_revision and rec.get("kind") == "flops":
-        await _publish_cloud_background(user_id)
+    revision = wait_revision if wait_revision is not None else str(rec.get("notification_revision") or "")
+    if revision:
+        if cloud_background.finish_wait(redis_client_user, user_id, conversation_id, revision,
+                                        "done" if ref.get("status") == "completed" else "failed"):
+            cloud_background.update_result(redis_client_user, user_id, conversation_id, revision,
+                {"result_summary": "", "terminal_error": {}, "model_discovery": {}})
+    elif rec.get("kind") == "flops" and not rec.get("notification_revision"):
+        upsert_subagent_session(redis_client_user, user_id, conversation_id,
+            {"status": "done" if ref.get("status") == "completed" else "failed", "result_summary": ""})
+    await _publish_cloud_background(user_id)
+    for uid, recipient in wakes:
+        await _wake_spawner_for_subagent(uid, recipient, stash_handle=conversation_id)
+
+
+async def _wake_completion_or_task(user_id: str, conversation_id: str,
+    k_conv_wire: Optional[str] = None, k_agent_wire: Optional[str] = None,
+    *, reuse_ambient_keys: bool = False,
+) -> None:
+    if any(p.get("_completion_ref") for p in _inbound.pending(user_id, conversation_id)):
+        await _spawn_send_queue_drain_run(user_id, conversation_id, k_conv_wire, k_agent_wire,
+                                          reuse_ambient_keys=reuse_ambient_keys)
+    else:
+        await _maybe_spawn_background_run_for_task(user_id, conversation_id, k_conv_wire, k_agent_wire,
+                                                   reuse_ambient_keys=reuse_ambient_keys)
 
 
 async def _wake_spawner_for_subagent(
@@ -5193,7 +5209,7 @@ async def _wake_spawner_for_subagent(
     # 既非加密 conv、也非加密绑定 agent → 无需任何钥，直接唤醒。
     if not spawner_encrypted and not agent_encrypted:
         try:
-            await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id)
+            await _wake_completion_or_task(user_id, spawner_conversation_id)
         except Exception:
             log.exception("[subagent] 唤醒 spawner 失败 spawner=%s", spawner_conversation_id)
         return
@@ -5201,7 +5217,7 @@ async def _wake_spawner_for_subagent(
     # 需要钥（加密 conv 需 K_conv / 加密 agent 需 K_agent）：优先事件自带 wire（执行端算的），否则取回寄存密钥。
     if (k_conv_wire and k_conv_wire.strip()) or (k_agent_wire and k_agent_wire.strip()):
         try:
-            await _maybe_spawn_background_run_for_task(
+            await _wake_completion_or_task(
                 user_id, spawner_conversation_id, k_conv_wire, k_agent_wire
             )
             log.info(
@@ -5253,7 +5269,7 @@ async def _wake_spawner_for_subagent(
         # contextvar，reuse_ambient_keys=True 让它复用。**即时写在其内部的 path A 做**（在"队列空"门禁
         # 之后、SPAWN 之前）——不能在这里提前 drain，否则 _maybe_spawn 的队列空门禁会误判空而 SKIP、
         # 不再 SPAWN run → 完成卡出现了但 agent 循环没被驱动（正是 XENO-PC 实测的第三层断点）。
-        await _maybe_spawn_background_run_for_task(user_id, spawner_conversation_id, reuse_ambient_keys=True)
+        await _wake_completion_or_task(user_id, spawner_conversation_id, reuse_ambient_keys=True)
         log.info(
             "[subagent] 用寄存密钥唤醒 spawner=%s (conv_enc=%s agent_enc=%s)",
             spawner_conversation_id, spawner_encrypted, agent_encrypted,
@@ -5675,8 +5691,15 @@ async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnu
     async def recover_pending_inputs() -> None:
         while True:
             try:
+                from agent.conversation_system.data import completions
+                await asyncio.to_thread(completions.route_pending)
                 for uid, cid in await asyncio.to_thread(_inbound.ready_conversations):
-                    await _spawn_send_queue_drain_run(uid, cid)
+                    pending = _inbound.pending(uid, cid)
+                    completion = next((p["_completion_ref"] for p in pending if p.get("_completion_ref")), None)
+                    if completion:
+                        await _wake_spawner_for_subagent(uid, cid, stash_handle=completion["conversation_id"])
+                    else:
+                        await _spawn_send_queue_drain_run(uid, cid)
             except Exception:
                 logger.exception("durable input scheduling scan failed")
             await asyncio.sleep(10)
@@ -11197,9 +11220,15 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
         try:
             rec = get_subagent_session(redis_client_user, uid, cid) or {}
             meta = json.loads(redis_client_user.get(f"conversation:{uid}:{cid}") or "{}")
-            if not _conversation_still_busy(uid, cid, meta) and (reason != "stale" or rec.get("notification_waits")):
+            state = _chatv2_store.get_meta(run_id) if _chatv2_store is not None else None
+            terminal_reason = "interrupted" if reason == "stale" else str(getattr(state, "status", "") or reason)
+            # Suspended work resumes under the same run identity. It is not a
+            # completion, even though its active marker has just been cleared.
+            if terminal_reason not in {"suspended", "running"} and not meta.get("pending_user_interaction"):
                 revision = str(rec.get("notification_revision") or "") if rec.get("status") in {"spawned", "running", "awaiting_input"} else ""
-                terminal_reason = "interrupted" if reason == "stale" else reason
+                if _conversation_still_busy(uid, cid, meta):
+                    revision = ""  # A newer queued delegation owns the wait, not this terminal run.
+                _capture_cloud_completion(uid, cid, run_id, terminal_reason)
                 asyncio.create_task(_conversation_run_finalize_notify(uid, cid, run_id, terminal_reason, wait_revision=revision))
         except RuntimeError:
             pass

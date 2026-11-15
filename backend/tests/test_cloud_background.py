@@ -7,12 +7,14 @@ from unittest.mock import AsyncMock
 import pytest
 from test_codex_steering import product
 from agent.conversation_system import cloud_background as cloud
+from agent.conversation_system.data import inbound, conversation
 from agent.conversation_system.store import get_subagent_session, add_conversation_subscription
 
 
 def setup(product, monkeypatch):
     server, r, user = product
     for cid in ('parent', 'child', 'other'):
+        conversation.save_conversation({'id':cid,'user_id':user,'title':cid})
         r.set(f'conversation:{user}:{cid}', json.dumps({'title': cid}))
     monkeypatch.setattr(server, '_resolve_kagent_for_target', lambda *a, **k: (None, 'not_needed'))
     monkeypatch.setattr(server, '_spawn_send_queue_drain_run', AsyncMock())
@@ -75,9 +77,9 @@ def test_real_continue_track_finish_and_reconnect_projection(product, monkeypatc
         revision = get_subagent_session(r,user,'child')['notification_revision']
         await server._conversation_run_finalize_notify(user,'child','run',reason,wait_revision=revision)
         assert cloud.waiting_projection(r,user) == {}
-        count = r.llen(f'pending_task_events:{user}:parent')
+        count = len(inbound.pending(user,'parent'))
         await server._conversation_run_finalize_notify(user,'child','run',reason,wait_revision=revision)
-        assert r.llen(f'pending_task_events:{user}:parent') == count == 1
+        assert len(inbound.pending(user,'parent')) == count == 1
     asyncio.run(run())
 
 
@@ -94,7 +96,7 @@ def test_real_start_fast_completion_and_new_work_during_wake(product, monkeypatc
         await asyncio.sleep(0)
         child=result['session_id']
         assert cloud.waiting_projection(r,user) == {}
-        assert r.llen(f'pending_task_events:{user}:parent') == 1
+        assert len(inbound.pending(user,'parent')) == 1
         # Dedupe start returns the same child, doesn't register another wait after completion.
         duplicate=await server._spawn_flops_subagent(user_id=user,prompt='body',title='Child title',
             track='notify',spawner_conversation_id='parent')

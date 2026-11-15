@@ -563,16 +563,16 @@ def _drain_pending_user_injections_into_messages(  # pyright: ignore[reportUnuse
     return appended
 
 
-def task_event_injection_sse(te: Dict[str, Any]) -> str:
+def task_event_injection_sse(te: Dict[str, Any], *, content: Any = None, arrival: str = "injection") -> str:
     """把（穿插 / 收尾 drain 的）后台任务事件实时推给订阅端，内联卡片显示。"""
     return (
         "data: "
         + json.dumps(
             {
                 "type": "task_event",
-                "content": _format_task_event_as_meta_user_content(te),
+                "content": content if content is not None else _format_task_event_as_meta_user_content(te),
                 "task_event": te,
-                "arrival": "injection",
+                "arrival": arrival,
             },
             ensure_ascii=False,
         )

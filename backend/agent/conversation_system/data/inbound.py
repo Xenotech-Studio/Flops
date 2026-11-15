@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Generator
 import sqlite3
 
@@ -90,15 +90,37 @@ def receipt(row: sqlite3.Row) -> dict[str, Any]:
 
 def accept(user_id: str, conversation_id: str, client_msg_id: str,
            payload: dict[str, Any], fingerprint: str, *, encrypted: bool) -> dict[str, Any]:
+    if '_completion_ref' in payload:
+        raise ValueError('completion references require the internal admission API')
+    return _accept(user_id, conversation_id, client_msg_id, payload, fingerprint, encrypted=encrypted)
+
+
+def accept_completion(user_id: str, conversation_id: str, ref: dict[str, Any], *,
+                      connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """Internal metadata-only input; ordinary encrypted admission stays strict."""
+    import hashlib
+    from . import completions
+    stored = completions.get(user_id, str(ref['conversation_id']), str(ref['run_id']))
+    if stored != ref:
+        raise ValueError('completion reference is not authoritative')
+    identity = json.dumps([user_id, conversation_id, ref['conversation_id'], ref['run_id']])
+    mid = 'completion_' + hashlib.sha256(identity.encode()).hexdigest()
+    payload = {'_completion_ref': ref, 'arrival': 'injection'}
+    return _accept(user_id, conversation_id, mid, payload, mid, encrypted=False, completion=True, connection=connection)
+
+
+def _accept(user_id: str, conversation_id: str, client_msg_id: str,
+            payload: dict[str, Any], fingerprint: str, *, encrypted: bool,
+            completion: bool = False, connection: sqlite3.Connection | None = None) -> dict[str, Any]:
     if not client_msg_id or len(client_msg_id) > 128:
         raise ValueError('client_msg_id must contain 1..128 characters')
     if encrypted and (payload.get('content') is not None or not payload.get('content_ciphertext')):
         raise ValueError('encrypted input requires ciphertext, never plaintext')
-    with write() as conn:
+    with (nullcontext(connection) if connection is not None else write()) as conn:
         owner = conn.execute('SELECT user_id,encrypted FROM conversations WHERE id=?', (conversation_id,)).fetchone()
         if owner is None or owner['user_id'] != user_id:
             raise LookupError('Conversation not found')
-        if bool(owner['encrypted']) and not encrypted:
+        if bool(owner['encrypted']) and not encrypted and not completion:
             raise ValueError('encrypted conversation requires encrypted input')
         old = conn.execute('SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
                            (user_id,conversation_id,client_msg_id)).fetchone()

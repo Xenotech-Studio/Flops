@@ -31,32 +31,53 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
 
     Returns the appended messages; ``[]`` means nothing was appended (the input now
     waits for a key, or another path already delivered/cancelled it)."""
-    if item['encrypted'] and key is None:
-        inbound.mark_waiting_key(item,'waiting for conversation key')
-        return []
-    if item['encrypted']:
-        assert key is not None
-        from flops_agent.crypto.aes import aes_gcm_decrypt
-        try:
-            json.loads(aes_gcm_decrypt(base64.b64decode(item['payload']['content_ciphertext']),key))
-        except Exception:
+    completion = item['payload'].get('_completion_ref')
+    if completion is not None:
+        from . import conversation_refs
+        parent = conversation_refs.owned_meta(redis, item['user_id'], item['conversation_id'])
+        if parent.get('encrypted'):
+            try:
+                conversation_refs._validate_key(parent, item['conversation_id'], key)  # pyright: ignore[reportPrivateUsage] -- strict product key validation
+            except conversation_refs.RefError:
+                inbound.mark_waiting_key(item, 'recipient_key_unavailable')
+                return []
+        raw: dict[str, Any] = {'metadata': {}}
+        messages: list[dict[str, Any]] = []
+    else:
+        if item['encrypted'] and key is None:
+            inbound.mark_waiting_key(item,'waiting for conversation key')
+            return []
+        if item['encrypted']:
+            assert key is not None
+            from flops_agent.crypto.aes import aes_gcm_decrypt
+            try:
+                json.loads(aes_gcm_decrypt(base64.b64decode(item['payload']['content_ciphertext']),key))
+            except Exception:
+                inbound.mark_waiting_key(item,'conversation key could not decrypt input')
+                return []
+        raw=decrypt_message_for_use(item['payload'],key) if key else dict(item['payload'])
+        if raw.get('content') is None:
+            # Fail closed: decrypt_message_for_use may preserve unreadable ciphertext.
             inbound.mark_waiting_key(item,'conversation key could not decrypt input')
             return []
-    raw=decrypt_message_for_use(item['payload'],key) if key else dict(item['payload'])
-    if raw.get('content') is None:
-        # Fail closed: decrypt_message_for_use may preserve unreadable ciphertext.
-        inbound.mark_waiting_key(item,'conversation key could not decrypt input')
-        return []
-    raw['metadata']={**raw.get('metadata',{}),'client_msg_id':item['client_msg_id']}
-    raw['arrival']=item['payload'].get('arrival','trigger')
-    messages=with_user_attachment_context([raw])
-    refs: list[dict[str, Any]] = raw['metadata'].get('flops_refs') or []
-    if refs:
-        from agent.conversation_system.message_normalize import _format_flops_refs_is_meta_content  # pyright: ignore[reportPrivateUsage] -- shared product helper
-        messages.append({'role':'user','isMeta':True,'content':_format_flops_refs_is_meta_content(refs)})
+        raw['metadata']={**raw.get('metadata',{}),'client_msg_id':item['client_msg_id']}
+        raw['arrival']=item['payload'].get('arrival','trigger')
+        messages=with_user_attachment_context([raw])
+        refs: list[dict[str, Any]] = raw['metadata'].get('flops_refs') or []
+        if refs:
+            from agent.conversation_system.message_normalize import _format_flops_refs_is_meta_content  # pyright: ignore[reportPrivateUsage] -- shared product helper
+            messages.append({'role':'user','isMeta':True,'content':_format_flops_refs_is_meta_content(refs)})
 
     meta_patch: dict[str, Any] = {}
     def append(conn: Any, mid: str) -> None:
+        if completion is not None:
+            from .completion_delivery import prepare_completion_message
+            # Resolve and encrypt under the same transaction as the receipt.
+            raw.update(prepare_completion_message(completion, uid=item['user_id'],
+                recipient=item['conversation_id'], key=key, redis=redis))
+            raw['metadata'] = {'client_msg_id': item['client_msg_id']}
+            raw['arrival'] = item['payload'].get('arrival', 'injection')
+            messages.append(raw)
         history=conn.execute('SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
                              (item['conversation_id'],item['user_id'])).fetchall()
         # Positions can have holes after historical edits. Compare identities,
