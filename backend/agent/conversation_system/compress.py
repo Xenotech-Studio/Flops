@@ -1085,6 +1085,8 @@ def _call_summary_llm(
             body, token = responses_backend.chat_body_from_completion_kwargs(completion_kwargs, backend)
             result = asyncio.run(responses_backend.collect_chat_completion(body, token, backend))
             return str(result["choices"][0]["message"].get("content") or "").strip()
+        from agent.llm_system.request_capture import note_unsupported
+        note_unsupported()
         resp = cast(
             "ModelResponse",
             litellm.completion(**completion_kwargs),  # pyright: ignore[reportUnknownMemberType]
@@ -1534,7 +1536,9 @@ def _run_compaction_worker_sync(
 
     try:
         user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
-        summary_text = _call_summary_llm(user_prompt, main_model_id)
+        from agent.llm_system.request_capture import summary_scope
+        with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id):
+            summary_text = _call_summary_llm(user_prompt, main_model_id)
     except Exception as e:
         logger.warning(
             "[%s] async context_compress LLM failed: %s",
@@ -1636,7 +1640,9 @@ def maybe_compress_and_update_conversation(
 
     try:
         user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
-        summary_text = _call_summary_llm(user_prompt, main_model_id)
+        from agent.llm_system.request_capture import summary_scope
+        with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id):
+            summary_text = _call_summary_llm(user_prompt, main_model_id)
     except Exception as e:
         logger.warning(
             "[%s] context_compress: LLM failed, skip compress: %s",

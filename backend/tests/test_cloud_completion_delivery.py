@@ -196,6 +196,7 @@ def test_actual_context_projection_wire_and_sse_identical(env, encrypted):
     runner.chat_messages=runner.session.messages
     runner.primary_cc=runner.tools_cc=0
     runner.main_model_for_compress='test-no-model'
+    runner.model_for_user='test-no-model'
     runner._context_backfill=False
     runner.inject_zwsp_user_for_llm=False
     projected=asyncio.run(runner.project_messages())

@@ -1,0 +1,514 @@
+"""Opt-in final HTTP body capture, encrypted under the existing K_conv boundary.
+
+No headers, transport credentials, plaintext requests, keys, or exception text are
+queued. One bounded writer thread accepts encrypted jobs without awaiting disk I/O.
+Failures only lose diagnostic samples; they never change the provider operation.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
+import contextvars
+from dataclasses import dataclass, field
+from functools import lru_cache, wraps
+import hashlib
+import hmac
+import itertools
+from importlib.metadata import PackageNotFoundError, version
+import json
+import marshal
+from pathlib import Path
+import queue
+import re
+import sys
+import threading
+import time
+from typing import Any, AsyncIterator, Awaitable, Callable, Generator, Iterator, cast
+import uuid
+
+import httpx
+from flops_agent.crypto import aes_gcm_encrypt, aes_gcm_decrypt
+from agent.crypto_system.crypto_context import get_active_kconv
+from .request_capture_store import CaptureStore, MAX_BODY_BYTES, SCHEMA_VERSION, user_wrapped_key_envelope
+
+CAPTURE_KWARG = "_flops_request_capture"
+PROJECTION_RECORD_VERSION = "final-http-body-v1"
+_scope: contextvars.ContextVar[CaptureContext | None] = contextvars.ContextVar("capture_scope", default=None)
+_attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar("capture_http_attempt", default=None)
+_SECRET_FIELDS = frozenset(("authorization", "proxy_authorization", "api_key", "apikey", "x_api_key", "access_token",
+                            "refresh_token", "cookie", "cookies", "client_secret", "password", "k_conv_wire", "k_agent_wire",
+                            "token", "id_token", "session_token", "secret_key", "private_key", "credentials"))
+
+
+@dataclass(frozen=True)
+class CaptureContext:
+    user_id: str
+    conversation_id: str
+    model: str
+    run_id: str | None = None
+    request_id: str | None = None
+    step: int | None = None
+    runner_attempt: int | None = None
+    retry: int | None = None
+    purpose: str = "main"
+    projection: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
+    key_envelope: str | None = field(default=None, repr=False)
+    operation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    attempts: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False, compare=False)
+
+
+def owner_control(context: CaptureContext) -> dict[str, Any] | None:
+    try:
+        control = CaptureStore().control(context.user_id, context.conversation_id)
+        return control if CaptureStore.active(control) else None
+    except Exception:
+        _writer.note(json.dumps([context.user_id, context.conversation_id]), "control_read_error")
+        return None
+
+
+@contextmanager
+def scope(context: CaptureContext | None) -> Generator[None, None, None]:
+    token = _scope.set(context)
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+
+
+def _runner_context(runner: Any, purpose: str = "main") -> CaptureContext:
+    meta = runner.session.meta
+    projection = {key: meta.get(key) for key in ("active_context_summary_id", "context_usage_snapshot") if key in meta}
+    return CaptureContext(user_id=runner.user_id, conversation_id=runner.conversation_id,
+                          model=runner.model_for_user or "", run_id=runner.chat_run_id or None,
+                          request_id=runner.request_id, step=runner.step + 1,
+                          runner_attempt=getattr(runner, "_attempt_serial", None),
+                          retry=getattr(runner, "_step_retry_count", None), purpose=purpose, projection=projection,
+                          key_envelope=meta.get("k_conv_blob") if isinstance(meta.get("k_conv_blob"), str) else None)
+
+
+def capture_build_request(function: Callable[..., Any]) -> Any:
+    @wraps(function)
+    async def wrapped(runner: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            context = _runner_context(runner) if CaptureStore().path.exists() else None
+        except Exception:
+            context = None
+        enabled = context is not None and owner_control(context) is not None
+        with scope(context if enabled else None):
+            result = await function(runner, *args, **kwargs)
+        if enabled:
+            # Read counters when the actual attempt starts; retries reuse kwargs.
+            result[CAPTURE_KWARG] = lambda: _runner_context(runner)
+        return result
+    return wrapped
+
+
+def capture_compaction_schedule(function: Callable[..., Any]) -> Any:
+    @wraps(function)
+    async def wrapped(runner: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            context = _runner_context(runner, "context_summary") if CaptureStore().path.exists() else None
+        except Exception:
+            context = None
+        with scope(context if context and owner_control(context) else None):
+            return await function(runner, *args, **kwargs)
+    return wrapped
+
+
+@contextmanager
+def summary_scope(*, redis_key: str, request_id: str, model: str) -> Generator[None, None, None]:
+    parts = redis_key.split(":", 2)
+    inherited = _scope.get()
+    if len(parts) != 3 or parts[0] != "conversation":
+        with scope(None):
+            yield
+        return
+    user, conversation = parts[1:]
+    same = inherited is not None and (inherited.user_id, inherited.conversation_id) == (user, conversation)
+    context = CaptureContext(user, conversation, model,
+                             inherited.run_id if same and inherited else None, request_id,
+                             inherited.step if same and inherited else None, purpose="context_summary",
+                             key_envelope=inherited.key_envelope if same and inherited else None)
+    with scope(context if owner_control(context) else None):
+        yield
+
+
+def capture_completion(function: Callable[..., Any]) -> Any:
+    @wraps(function)
+    async def wrapped(instance: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        factory = kwargs.pop(CAPTURE_KWARG, None)
+        try:
+            context = factory() if callable(factory) else None
+        except Exception:
+            context = None
+        if not isinstance(context, CaptureContext):
+            context = None
+        if context is None and _scope.get() is None:
+            return await function(instance, **kwargs)
+        with scope(context):
+            stream = await function(instance, **kwargs)
+
+        async def iterate() -> AsyncIterator[Any]:
+            iterator = stream.__aiter__()
+            try:
+                while True:
+                    with scope(context):
+                        try:
+                            chunk = await iterator.__anext__()
+                        except StopAsyncIteration:
+                            break
+                    yield chunk
+            finally:
+                with scope(context):
+                    close = getattr(stream, "aclose", None)
+                    if callable(close):
+                        await cast(Callable[[], Awaitable[Any]], close)()
+        return iterate()
+    return wrapped
+
+
+def note_unsupported() -> None:
+    try:
+        context = _scope.get()
+        control = owner_control(context) if context else None
+        if control:
+            _writer.note(str(control["capture_id"]), "unsupported_litellm_transport")
+    except Exception:
+        pass
+
+
+def _json(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _aad(record: dict[str, Any], part: str) -> bytes:
+    return _json(["flops-request-capture", SCHEMA_VERSION, record["user_id"], record["conversation_id"],
+                  record["capture_id"], record["attempt_id"], part])
+
+
+def decrypt_record(record: dict[str, Any], key: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Offline/authorized analysis only. Does not fetch or persist any key."""
+    body = aes_gcm_decrypt(record["payload_ciphertext"], key, aad=_aad(record, "body"))
+    context = json.loads(aes_gcm_decrypt(record["context_ciphertext"], key, aad=_aad(record, "context")))
+    return body, cast(dict[str, Any], context)
+
+
+@lru_cache(maxsize=1)
+def build_identity() -> dict[str, Any]:
+    # Hashes only: configuration credentials and source contents never enter DB.
+    root = Path(__file__).resolve().parents[3]
+    names = ("server.py", "backend/agent/llm_system/responses_backend.py", "backend/agent/llm_system/codex_stream.py",
+             "backend/agent/llm_system/siwc_stream.py", "backend/agent/llm_system/request_capture.py",
+             "backend/agent/llm_system/request_capture_store.py", "backend/agent/conversation_system/flops_runner.py",
+             "backend/agent/conversation_system/compress.py", "backend/flops_agent/src/flops_agent/engine/compaction.py",
+             "backend/agent/llm_system/prompts.py", "backend/agent/llm_system/wire_prep.py",
+             "backend/agent/llm_system/responses_metadata.py", "backend/agent/tools/chat_toolset.py",
+             "backend/flops_agent/src/flops_agent/tools/registry.py")
+    files = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names if (root / name).is_file()}
+    head = "unknown"
+    git = root / ".git"
+    if git.is_dir():
+        value = (git / "HEAD").read_text().strip()
+        if value.startswith("ref: "):
+            ref = git / value[5:]
+            if ref.is_file():
+                value = ref.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{40}", value):
+            head = value
+    code: dict[str, str] = {}
+    for module_name, function_name in (("agent.llm_system.responses_backend", "build_responses_payload"),
+                                       ("agent.conversation_system.compress", "_projection_config")):
+        function = getattr(sys.modules.get(module_name), function_name, None)
+        if callable(function) and hasattr(function, "__code__"):
+            code[module_name + "." + function_name] = hashlib.sha256(marshal.dumps(function.__code__)).hexdigest()
+    dependencies: dict[str, str] = {}
+    for package in ("httpx", "litellm", "openai", "cryptography", "flops-agent"):
+        try:
+            dependencies[package] = version(package)
+        except PackageNotFoundError:
+            dependencies[package] = "unknown"
+    identity = {"schema_version": SCHEMA_VERSION, "projection_record_version": PROJECTION_RECORD_VERSION,
+                "git_head": head, "source_sha256_at_first_capture": files, "loaded_code_sha256": code,
+                "python": sys.version.split()[0], "dependencies": dependencies}
+    return {**identity, "build_id": hashlib.sha256(_json(identity)).hexdigest()}
+
+
+def projection_config() -> dict[str, Any]:
+    import config
+    import os
+    result: dict[str, Any] = {}
+    allowed = {"FLOPS_CONTEXT_PROJ_RECENCY_GRADING", "FLOPS_CONTEXT_PROJ_RECENT_TOOL_FULL_COUNT",
+               "FLOPS_CONTEXT_PROJ_RECENT_TOOL_MAX_CHARS", "FLOPS_CONTEXT_PROJ_TOOL_STUB_AFTER_COUNT",
+               "FLOPS_CONTEXT_PROJ_TOOL_STUB_MIN_CHARS", "FLOPS_CONTEXT_PROJ_RECENT_IMAGE_KEEP",
+               "FLOPS_TOOL_SOFT_TRIM_ENABLED", "FLOPS_TOOL_SOFT_TRIM_MAX_CHARS", "FLOPS_TOOL_SOFT_TRIM_HEAD_CHARS",
+               "FLOPS_TOOL_SOFT_TRIM_TAIL_CHARS", "FLOPS_TOOL_SOFT_TRIM_EXEMPT_TOOLS", "FLOPS_TOK_CJK_CHARS_PER_TOKEN",
+               "FLOPS_TOK_LATIN_CHARS_PER_TOKEN", "FLOPS_TOK_IMAGE_TOKENS", "FLOPS_TOK_SAFETY_MARGIN", "FLOPS_TOK_GLOBAL_CALIBRATION"}
+    for name in sorted(allowed):
+        if name in dir(config) or name in os.environ:
+            value = getattr(config, name, None)
+            if isinstance(value, (str, bool, int, float)):
+                result[name] = value
+            if name in os.environ:
+                result[name + ":env"] = os.environ[name]
+    return result
+
+
+def _credential_payload(value: Any, secrets: tuple[str, ...], depth: int = 0, path: tuple[str, ...] = ()) -> bool:
+    if depth > 80:
+        return True
+    if isinstance(value, dict):
+        schema = bool(path and path[0] == "tools" and ("parameters" in path[:4] or "input_schema" in path[:4]))
+        return any((not schema and str(key).lower().replace("-", "_") in _SECRET_FIELDS)
+                   or _credential_payload(item, secrets, depth + 1, (*path, str(key)))
+                   for key, item in cast(dict[str, Any], value).items())
+    if isinstance(value, list):
+        return any(_credential_payload(item, secrets, depth + 1, (*path, str(index))) for index, item in enumerate(cast(list[Any], value)))
+    if isinstance(value, str):
+        if any(secret and secret in value for secret in secrets):
+            return True
+        if re.search(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}|\bsk-[A-Za-z0-9_-]{20,}|[?&](?:access_token|api_key|token|auth|signature|x-amz-signature|q-signature)=", value):
+            return True
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                return _credential_payload(json.loads(value), secrets, depth + 1)
+            except (ValueError, RecursionError):
+                pass
+    return False
+
+
+def _safe_usage(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    allowed = {"input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens", "cached_tokens",
+               "cache_read_input_tokens", "cache_creation_input_tokens", "cache_write_tokens", "reasoning_tokens",
+               "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "ttl_30m_tokens", "ttl_12h_tokens"}
+    nested = {"input_tokens_details", "output_tokens_details", "prompt_tokens_details", "completion_tokens_details", "cache_write_tokens_details"}
+    result: dict[str, Any] = {}
+    for key, item in cast(dict[str, Any], value).items():
+        if key in allowed and isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+            result[key] = item
+        elif key in nested and isinstance(item, dict):
+            result[key] = _safe_usage(item)
+    return result
+
+
+class _Writer:
+    def __init__(self) -> None:
+        self.jobs: queue.Queue[tuple[str, Any, Any, str]] = queue.Queue(maxsize=8)
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+        self.bytes = 0
+        self.counts: OrderedDict[str, Counter[str]] = OrderedDict()
+
+    def note(self, capture_id: str, reason: str) -> None:
+        with self.lock:
+            if capture_id not in self.counts:
+                self.counts[capture_id] = Counter()
+            self.counts[capture_id][reason] += 1
+            if len(self.counts) > 128:
+                self.counts.popitem(last=False)
+
+    def counters(self, capture_id: str) -> dict[str, int]:
+        with self.lock:
+            return dict(self.counts.get(capture_id, {}))
+
+    def submit(self, kind: str, value: Any, extra: Any, capture_id: str, size: int = 0) -> bool:
+        with self.lock:
+            if self.bytes + size > 32 * 1024 * 1024 or self.jobs.full():
+                accepted = False
+            else:
+                self.bytes += size
+                self.jobs.put_nowait((kind, value, (extra, size), capture_id))
+                if self.thread is None or not self.thread.is_alive():
+                    self.thread = threading.Thread(target=self._run, name="llm-capture-writer", daemon=True)
+                    self.thread.start()
+                accepted = True
+        if not accepted:
+            self.note(capture_id, "queue_full")
+        return accepted
+
+    def _run(self) -> None:
+        while True:
+            try:
+                kind, value, bundle, capture_id = self.jobs.get(timeout=1)
+            except queue.Empty:
+                with self.lock:
+                    if self.jobs.empty():
+                        self.thread = None
+                        return
+                continue
+            extra, size = bundle
+            try:
+                store = CaptureStore()
+                if kind == "start":
+                    self.note(capture_id, store.start(value, extra))
+                else:
+                    store.finish(value, extra)
+            except Exception:
+                self.note(capture_id, "storage_error")
+            finally:
+                with self.lock:
+                    self.bytes -= size
+                self.jobs.task_done()
+
+
+_writer = _Writer()
+
+
+def counters(capture_id: str, user: str = "", conversation: str = "") -> dict[str, int]:
+    result = _writer.counters(capture_id)
+    result.update(_writer.counters(json.dumps([user, conversation])))
+    return result
+
+
+class Attempt:
+    def __init__(self, context: CaptureContext, control: dict[str, Any], backend: str):
+        self.context, self.control, self.backend = context, control, backend
+        self.id = uuid.uuid4().hex
+        self.http_attempt = next(context.attempts)
+        self.started = time.monotonic()
+        self.observed_at = time.time()
+        self.sent = self.started
+        self.accepted = False
+        self.usage: dict[str, Any] = {}
+        self.result: dict[str, Any] = {"outcome": "stream_closed", "terminal": None, "first_event_ms": None, "http_status": None}
+
+    async def request(self, request: httpx.Request) -> None:
+        try:
+            self.started = time.monotonic()
+            self.observed_at = time.time()
+            control = self.control
+            # Writer rechecks disable/generation/limits atomically before insert.
+            if not CaptureStore.active(control):
+                return
+            key = get_active_kconv()
+            if key is None:
+                _writer.note(str(control["capture_id"]), "missing_conversation_key")
+                return
+            raw = request.content  # Final HTTPX serialization; never reserialize or mutate it.
+            if len(raw) > MAX_BODY_BYTES:
+                _writer.note(str(control["capture_id"]), "body_too_large")
+                return
+            secret_values: list[str] = []
+            for header, value in request.headers.items():
+                if header.lower().replace("-", "_") in _SECRET_FIELDS:
+                    secret_values.append(value)
+                    if value.lower().startswith("bearer "):
+                        secret_values.append(value[7:])
+            if _credential_payload(json.loads(raw), tuple(secret_values)):
+                _writer.note(str(control["capture_id"]), "credential_bearing_payload")
+                return
+            build = build_identity()
+            context = self.context
+            record: dict[str, Any] = {"attempt_id": self.id, "capture_id": control["capture_id"],
+                "user_id": context.user_id, "conversation_id": context.conversation_id,
+                "run_id": context.run_id, "request_id": context.request_id, "step": context.step,
+                "runner_attempt": context.runner_attempt, "retry": context.retry, "purpose": context.purpose,
+                "operation_id": context.operation_id, "http_attempt": self.http_attempt,
+                "model": context.model, "backend": self.backend, "build_id": build["build_id"],
+                "key_envelope": user_wrapped_key_envelope(context.key_envelope) or control.get("key_envelope"),
+                "observed_at": self.observed_at, "outcome": "pending", "body_bytes": len(raw),
+                "body_hmac": hmac.new(key, b"capture-body-v1\0" + raw, hashlib.sha256).hexdigest()}
+            affinity = {name: hmac.new(key, request.headers[name].encode(), hashlib.sha256).hexdigest()
+                        for name in ("session-id", "thread-id") if name in request.headers}
+            config = projection_config()
+            private_context = {"projection": context.projection, "config": config,
+                               "config_sha256": hashlib.sha256(_json(config)).hexdigest(),
+                               "affinity_hmac": affinity, "endpoint_host": request.url.host,
+                               "method": request.method, "wire_encoding": "httpx-request-content",
+                               "pre_encryption_ms": (time.monotonic() - self.started) * 1000}
+            if _credential_payload(private_context, tuple(secret_values)):
+                _writer.note(str(control["capture_id"]), "credential_bearing_context")
+                return
+            record["payload_ciphertext"] = aes_gcm_encrypt(raw, key, aad=_aad(record, "body"))
+            record["context_ciphertext"] = aes_gcm_encrypt(_json(private_context), key, aad=_aad(record, "context"))
+            record["encrypted_bytes"] = (len(record["payload_ciphertext"]) + len(record["context_ciphertext"])
+                                         + len(record["key_envelope"] or ""))
+            self.accepted = _writer.submit("start", record, build, str(control["capture_id"]), record["encrypted_bytes"])
+        except Exception:
+            _writer.note(str(self.control["capture_id"]), "capture_error")
+        finally:
+            self.sent = time.monotonic()
+            self.result["send_ready_at"] = time.time()
+            self.result["capture_overhead_ms"] = (self.sent - self.started) * 1000
+
+    async def response(self, response: httpx.Response) -> None:
+        self.result["http_status"] = response.status_code
+        self.result["headers_ms"] = (time.monotonic() - self.sent) * 1000
+
+    def event(self, event: dict[str, Any]) -> None:
+        if self.result["first_event_ms"] is None:
+            self.result["first_event_ms"] = (time.monotonic() - self.sent) * 1000
+        kind = event.get("type")
+        response = event.get("response")
+        if isinstance(response, dict):
+            usage = _safe_usage(cast(dict[str, Any], response).get("usage"))
+            if usage:
+                self.usage = usage
+        if kind in ("response.completed", "response.incomplete", "response.failed"):
+            self.result["terminal"] = kind
+            self.result["outcome"] = str(kind).split(".", 1)[1]
+
+    def finish(self) -> None:
+        if not self.accepted:
+            return
+        usage = self.usage
+        details = cast(dict[str, Any], usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {})
+        self.result.update(finished_at=time.time(), duration_ms=(time.monotonic() - self.started) * 1000,
+                           usage_json=json.dumps(usage) if usage else None,
+                           input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
+                           cached_tokens=details.get("cached_tokens", usage.get("cache_read_input_tokens", usage.get("prompt_cache_hit_tokens"))),
+                           output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
+        _writer.submit("finish", self.id, self.result, str(self.control["capture_id"]))
+
+
+def http_options() -> dict[str, Any]:
+    attempt = _attempt.get()
+    return {"event_hooks": {"request": [attempt.request], "response": [attempt.response]}} if attempt else {}
+
+
+def capture_responses_events(function: Callable[..., Any]) -> Any:
+    @wraps(function)
+    async def wrapped(payload: dict[str, Any], access_token: str, config: Any) -> AsyncIterator[dict[str, Any]]:
+        context = _scope.get()
+        control = owner_control(context) if context else None
+        attempt = Attempt(context, control, config.name) if context and control else None
+        stream = function(payload, access_token, config)
+        try:
+            while True:
+                token = _attempt.set(attempt)
+                try:
+                    event = await stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                finally:
+                    _attempt.reset(token)
+                if attempt:
+                    try:
+                        attempt.event(event)
+                    except Exception:
+                        _writer.note(str(attempt.control["capture_id"]), "event_capture_error")
+                yield event
+        except asyncio.CancelledError:
+            if attempt:
+                attempt.result["outcome"] = "cancelled"
+            raise
+        except GeneratorExit:
+            if attempt and attempt.result["terminal"] is None:
+                attempt.result["outcome"] = "closed_early"
+            raise
+        except Exception:
+            if attempt:
+                attempt.result["outcome"] = "error"
+            raise
+        finally:
+            try:
+                await stream.aclose()
+            finally:
+                if attempt:
+                    try:
+                        attempt.finish()
+                    except Exception:
+                        _writer.note(str(attempt.control["capture_id"]), "finish_capture_error")
+    return wrapped

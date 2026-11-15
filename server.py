@@ -2822,6 +2822,9 @@ _conversation_store: Optional[SessionStore] = None
 _kernel_database: Optional[FlopsDatabase] = None
 
 
+from agent.llm_system.request_capture import capture_completion, note_unsupported
+
+
 class _FlopsLLMStreamClient:
     """产品层对框架的**唯一** LLM seam —— 内部按后端分发，litellm 只是其中一条实现。
 
@@ -2904,6 +2907,7 @@ class _FlopsLLMStreamClient:
     @staticmethod
     async def _litellm_stream(**completion_kwargs: Any) -> Any:
         """默认后端：litellm。sentinel 已被 ``acompletion`` 摘走，这里拿到的是干净 kwargs。"""
+        note_unsupported()
         return await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
 
     @staticmethod
@@ -2915,6 +2919,7 @@ class _FlopsLLMStreamClient:
         """
         return await _siwc_open_stream(**completion_kwargs)
 
+    @capture_completion
     async def acompletion(self, **completion_kwargs: Any) -> AsyncIterator[StreamChunk]:
         """本步 LLM 流：sanitize → 按后端取流 → 观测包装。
 

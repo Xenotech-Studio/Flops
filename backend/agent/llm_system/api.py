@@ -24,7 +24,10 @@ from agent.llm_system.model_config import (
 from agent.llm_system import user_provider_keys
 from agent.llm_system.auxiliary_model import test_provider_api_key
 
+from .request_capture_api import router as request_capture_router
+
 router = APIRouter()
+router.include_router(request_capture_router)
 
 # 可 BYOK 配置 key 的供应商（排除系统内部的 official / flops / other，以及走 OAuth 而非
 # API key 的 siwc —— 它的连接/断开在 /api/user/siwc/*）

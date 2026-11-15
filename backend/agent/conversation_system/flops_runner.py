@@ -119,6 +119,7 @@ from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.llm_system.reasoning_wire import wire_assistant_messages_for_model
 from agent.llm_system import request_log
 from agent.llm_system.request_log import write_llm_request_log
+from agent.llm_system import request_capture
 from agent.llm_system.stream_diagnostics import EmptyLLMResponseError
 from agent.llm_system.thinking_config import (
     default_thinking_strength_for_model,
@@ -1906,6 +1907,7 @@ class FlopsRunner(Runner):
         )
         return drained
 
+    @request_capture.capture_compaction_schedule
     async def _await_compaction_pre_loop(
         self, conversation: Dict[str, Any], main_model_for_compress: str, *, extra_tokens: int = 0,
     ) -> None:
@@ -1948,6 +1950,7 @@ class FlopsRunner(Runner):
                 type(exc).__name__,
             )
 
+    @request_capture.capture_compaction_schedule
     async def _schedule_compaction_pre_loop(self, conversation: Dict[str, Any], main_model_for_compress: str) -> None:
         """进循环前：空闲时调度一次异步压缩。"""
         if not conversation:
@@ -2410,6 +2413,7 @@ class FlopsRunner(Runner):
         return projected
 
     @override
+    @request_capture.capture_build_request
     async def build_request(self) -> Dict[str, Any]:
         """LLM 请求：先发"思考中"帧（inline 14486），补 llm_call_start 打点。"""
         if not self.resume_dispatch_only_this_step:

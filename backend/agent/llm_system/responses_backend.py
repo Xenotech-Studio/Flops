@@ -56,6 +56,7 @@ from typing import (
 )
 
 import httpx
+from agent.llm_system import request_capture
 from flops_agent.entities.contracts import StreamChunk
 
 from agent.llm_system.proxy_config import get_proxy_url
@@ -420,6 +421,7 @@ def convert_usage(usage: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+@request_capture.capture_responses_events
 async def iter_responses_events(
     payload: Dict[str, Any], access_token: str, config: ResponsesBackendConfig
 ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -437,7 +439,8 @@ async def iter_responses_events(
         connect=_CONNECT_TIMEOUT, read=_READ_TIMEOUT, write=_WRITE_TIMEOUT, pool=_CONNECT_TIMEOUT
     )
     proxy = get_proxy_url() if config.use_proxy else None
-    async with httpx.AsyncClient(trust_env=False, proxy=proxy, timeout=timeout) as client:
+    async with httpx.AsyncClient(trust_env=False, proxy=proxy, timeout=timeout,
+                                 **request_capture.http_options()) as client:
         async with client.stream("POST", config.endpoint, json=payload, headers=headers) as resp:
             if resp.status_code >= 400:
                 raw = await resp.aread()

@@ -1,0 +1,239 @@
+"""Bounded, independent encrypted request archive. No product database writes.
+
+Only explicit enable creates the archive. Payloads arrive here already encrypted;
+this module never accepts a conversation key or plaintext provider request.
+"""
+from __future__ import annotations
+
+import json
+import base64
+from contextlib import contextmanager, closing
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import time
+from typing import Any, Generator
+from urllib.parse import quote
+import uuid
+
+from infra.paths import DATA_DIR
+
+SCHEMA_VERSION = 1
+MAX_BODY_BYTES = 8 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
+MAX_DISK_BYTES = 2 * MAX_ARCHIVE_BYTES
+
+
+def archive_path() -> Path:
+    return DATA_DIR / "llm-request-capture" / "requests.sqlite3"
+
+
+def user_wrapped_key_envelope(value: Any) -> str | None:
+    """Existing base64 AES-GCM(K_conv, K_user), never a transport wire/key."""
+    if not isinstance(value, str) or len(value) != 80:
+        return None
+    try:
+        return value if len(base64.b64decode(value, validate=True)) == 60 else None
+    except ValueError:
+        return None
+
+
+class CaptureStore:
+    def __init__(self, path: Path | None = None):
+        self.path = path if path is not None else archive_path()
+
+    def _private(self, *, create: bool = False) -> None:
+        if create:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = self.path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+            raise ValueError("capture directory must be owned by this user with mode 0700")
+        if create:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
+        info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("capture database must be an owned private regular file")
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(self.path) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                try:
+                    item = sidecar.lstat()
+                except FileNotFoundError:
+                    continue  # Last SQLite connection may remove WAL/SHM concurrently.
+                if not stat.S_ISREG(item.st_mode) or item.st_nlink != 1 or item.st_uid != os.getuid() or item.st_mode & 0o077:
+                    raise ValueError("unsafe capture SQLite sidecar")
+
+    @contextmanager
+    def connect(self, *, write: bool = False) -> Generator[sqlite3.Connection, None, None]:
+        self._private()
+        uri = "file:" + quote(str(self.path.resolve()), safe="/") + ("?mode=rw" if write else "?mode=ro")
+        conn = sqlite3.connect(uri, uri=True, timeout=0.025 if write else 0.005)
+        conn.row_factory = sqlite3.Row
+        if not write:
+            conn.execute("PRAGMA query_only=ON")
+        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            conn.close()
+            raise ValueError("unsupported capture schema version")
+        if write:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA wal_autocheckpoint=64")
+            conn.execute(f"PRAGMA max_page_count={MAX_ARCHIVE_BYTES // 4096}")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def initialize(self) -> None:
+        self._private(create=True)
+        uri = "file:" + quote(str(self.path.resolve()), safe="/") + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as conn, conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, SCHEMA_VERSION):
+                raise ValueError("unsupported capture schema version")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA wal_autocheckpoint=64")
+            conn.execute(f"PRAGMA max_page_count={MAX_ARCHIVE_BYTES // 4096}")
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS controls (
+                    user_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                    capture_id TEXT NOT NULL, enabled INTEGER NOT NULL,
+                    created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                    max_requests INTEGER NOT NULL, max_bytes INTEGER NOT NULL,
+                    recorded INTEGER NOT NULL DEFAULT 0, stored_bytes INTEGER NOT NULL DEFAULT 0,
+                    last_reason TEXT, key_envelope TEXT, PRIMARY KEY(user_id, conversation_id)
+                );
+                CREATE TABLE IF NOT EXISTS builds (
+                    build_id TEXT PRIMARY KEY, metadata_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS attempts (
+                    seq INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, capture_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                    run_id TEXT, request_id TEXT, step INTEGER, runner_attempt INTEGER, retry INTEGER,
+                    operation_id TEXT NOT NULL, http_attempt INTEGER NOT NULL,
+                    purpose TEXT NOT NULL, model TEXT NOT NULL, backend TEXT NOT NULL,
+                    build_id TEXT NOT NULL, observed_at REAL NOT NULL, finished_at REAL,
+                    duration_ms REAL, first_event_ms REAL, headers_ms REAL, http_status INTEGER,
+                    send_ready_at REAL, capture_overhead_ms REAL,
+                    outcome TEXT NOT NULL, terminal TEXT, usage_json TEXT,
+                    input_tokens INTEGER, cached_tokens INTEGER, output_tokens INTEGER,
+                    body_bytes INTEGER NOT NULL, body_hmac TEXT NOT NULL,
+                    payload_ciphertext BLOB NOT NULL, context_ciphertext BLOB NOT NULL,
+                    encrypted_bytes INTEGER NOT NULL, key_envelope TEXT
+                );
+                CREATE INDEX IF NOT EXISTS capture_conversation_time
+                    ON attempts(user_id, conversation_id, observed_at, attempt_id);
+                CREATE INDEX IF NOT EXISTS capture_run_step
+                    ON attempts(user_id, conversation_id, run_id, step, observed_at);
+                CREATE INDEX IF NOT EXISTS capture_generation ON attempts(capture_id);
+            """)
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def enable(self, user: str, conversation: str, *, seconds: int = 3600,
+               max_requests: int = 200, max_bytes: int = 128 * 1024 * 1024,
+               key_envelope: str | None = None) -> dict[str, Any]:
+        if not user or not conversation or len(user) > 256 or len(conversation) > 256:
+            raise ValueError("invalid capture owner")
+        if not 1 <= seconds <= 86400 or not 1 <= max_requests <= 2000 or not 1024 <= max_bytes <= 512 * 1024 * 1024:
+            raise ValueError("capture limits exceeded")
+        key_envelope = user_wrapped_key_envelope(key_envelope)
+        self.initialize()
+        with self.connect(write=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute("SELECT 1 FROM controls WHERE user_id=? AND conversation_id=?", (user, conversation)).fetchone()
+            if not exists and conn.execute("SELECT count(*) FROM controls").fetchone()[0] >= 128:
+                raise ValueError("capture scope limit reached; purge an old scope first")
+            now = time.time()
+            conn.execute("""INSERT INTO controls
+                (user_id,conversation_id,capture_id,enabled,created_at,expires_at,max_requests,max_bytes,key_envelope)
+                VALUES (?,?,?,1,?,?,?,?,?) ON CONFLICT(user_id,conversation_id) DO UPDATE SET
+                capture_id=excluded.capture_id,enabled=1,created_at=excluded.created_at,
+                expires_at=excluded.expires_at,max_requests=excluded.max_requests,max_bytes=excluded.max_bytes,
+                recorded=0,stored_bytes=0,last_reason=NULL,key_envelope=excluded.key_envelope""",
+                (user, conversation, uuid.uuid4().hex, now, now + seconds, max_requests, max_bytes, key_envelope))
+        return self.status(user, conversation)
+
+    def control(self, user: str, conversation: str) -> dict[str, Any] | None:
+        if not self.path.exists():
+            return None
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM controls WHERE user_id=? AND conversation_id=?", (user, conversation)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def active(row: dict[str, Any] | None) -> bool:
+        return bool(row and row["enabled"] and row["expires_at"] > time.time()
+                    and row["recorded"] < row["max_requests"] and row["stored_bytes"] < row["max_bytes"])
+
+    def status(self, user: str, conversation: str) -> dict[str, Any]:
+        row = self.control(user, conversation)
+        result: dict[str, Any] = {"enabled": self.active(row), "database_path": str(self.path),
+                                  "schema_version": SCHEMA_VERSION, "encryption": "AES-256-GCM/K_conv",
+                                  "max_body_bytes": MAX_BODY_BYTES}
+        if row:
+            result.update(row)
+            result["enabled"] = self.active(row)
+            result["has_user_wrapped_key_envelope"] = bool(result.pop("key_envelope", None))
+        return result
+
+    def disable(self, user: str, conversation: str, *, purge: bool = False) -> dict[str, Any]:
+        if not self.path.exists():
+            return self.status(user, conversation)
+        with self.connect(write=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE controls SET enabled=0,last_reason='disabled' WHERE user_id=? AND conversation_id=?", (user, conversation))
+            if purge:
+                conn.execute("DELETE FROM attempts WHERE user_id=? AND conversation_id=?", (user, conversation))
+                conn.execute("DELETE FROM controls WHERE user_id=? AND conversation_id=?", (user, conversation))
+        return self.status(user, conversation)
+
+    def disk_bytes(self) -> int:
+        total = 0
+        for path in (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:
+                pass
+        return total
+
+    def start(self, record: dict[str, Any], build: dict[str, Any]) -> str:
+        """Writer-thread admission; recheck limits/expiry/disable after queuing."""
+        with self.connect(write=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM controls WHERE user_id=? AND conversation_id=?",
+                               (record["user_id"], record["conversation_id"])).fetchone()
+            control = dict(row) if row else None
+            if not self.active(control) or control is None or control["capture_id"] != record["capture_id"]:
+                return "disabled_or_expired"
+            size = record["encrypted_bytes"]
+            total = conn.execute("SELECT coalesce(sum(encrypted_bytes),0),count(*) FROM attempts").fetchone()
+            if control["stored_bytes"] + size > control["max_bytes"] or total[0] + size > MAX_ARCHIVE_BYTES or total[1] >= 10000 or self.disk_bytes() >= MAX_DISK_BYTES:
+                conn.execute("UPDATE controls SET enabled=0,last_reason='capacity' WHERE user_id=? AND conversation_id=?",
+                             (record["user_id"], record["conversation_id"]))
+                return "capacity"
+            conn.execute("INSERT OR IGNORE INTO builds VALUES (?,?)", (record["build_id"], json.dumps(build, separators=(",", ":"))))
+            columns = tuple(record)
+            conn.execute("INSERT INTO attempts (" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")", tuple(record.values()))
+            conn.execute("UPDATE controls SET recorded=recorded+1,stored_bytes=stored_bytes+?,last_reason=NULL WHERE user_id=? AND conversation_id=?",
+                         (size, record["user_id"], record["conversation_id"]))
+        return "recorded"
+
+    def finish(self, attempt_id: str, result: dict[str, Any]) -> None:
+        with self.connect(write=True) as conn:
+            assignments = ",".join(name + "=?" for name in result)
+            conn.execute("UPDATE attempts SET " + assignments + " WHERE attempt_id=?", (*result.values(), attempt_id))
+
+    def rows(self, user: str, conversation: str, *, after: int = 0, limit: int = 5) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        with self.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM attempts WHERE user_id=? AND conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
+                (user, conversation, after, min(max(1, limit), 5)))]
