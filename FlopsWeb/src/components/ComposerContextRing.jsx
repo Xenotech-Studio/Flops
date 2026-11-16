@@ -7,7 +7,8 @@ import React from "react";
 const VB = 16;
 
 export default function ComposerContextRing({ percent }) {
-  const p = Math.min(100, Math.max(0, Number(percent) || 0));
+  const known = typeof percent === "number" && Number.isFinite(percent);
+  const p = known ? Math.min(100, Math.max(0, percent)) : 0;
   const stroke = 2;
   const r = (VB - stroke) / 2;
   const cx = VB / 2;
@@ -24,7 +25,7 @@ export default function ComposerContextRing({ percent }) {
       aria-hidden
     >
       <circle className="composer-context-ring-track" cx={cx} cy={cy} r={r} fill="none" strokeWidth={stroke} />
-      <circle
+      {known ? <circle
         className="composer-context-ring-progress"
         cx={cx}
         cy={cy}
@@ -34,7 +35,7 @@ export default function ComposerContextRing({ percent }) {
         strokeLinecap={p > 0.5 ? 'round' : 'butt'}
         strokeDasharray={`${dash} ${c}`}
         transform={`rotate(-90 ${cx} ${cy})`}
-      />
+      /> : null}
     </svg>
   );
 }

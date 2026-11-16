@@ -1,0 +1,6 @@
+.provider-activity { margin: 6px 0; color: var(--text-secondary, #777); font-size: 12px; overflow-wrap: anywhere; }
+.provider-activity summary { cursor: pointer; }
+.provider-activity p, .provider-activity ul { margin: 6px 0; }
+.provider-activity ul { padding-left: 18px; }
+.provider-activity a { color: inherit; text-decoration: underline; }
+.provider-activity pre { white-space: pre-wrap; max-height: 240px; overflow: auto; }

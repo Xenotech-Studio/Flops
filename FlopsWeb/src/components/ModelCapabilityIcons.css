@@ -38,7 +38,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  .cap-icon-tooltip {
+  html:not([data-theme="light"]) .cap-icon-tooltip {
     background: rgba(226, 232, 240, 0.95);
     color: #0f172a;
   }
@@ -47,6 +47,17 @@
 html[data-theme="dark"] .cap-icon-tooltip {
   background: rgba(226, 232, 240, 0.95);
   color: #0f172a;
+}
+
+/* Context windows share the icon tooltip surface; their measured position is clamped
+   to the viewport and long lines may wrap without overflowing its edges. */
+.context-window-tooltip {
+  transform: none;
+  box-sizing: border-box;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
 }
 
 /* 状态使用宿主主题色；显式主题不受操作系统配色偏好干扰。 */

@@ -6,6 +6,12 @@
 运行时参数与视觉能力表（`model_runtime_params.py` `vision_caps.py`）、思考档位（`thinking_config.py`）、DashScope 缓存、
 请求日志、代理配置（`proxy_config.py`）、CoWriter / Cocoder 布局投影。
 
+主对话通过 `flops_backend` 内部标记选择 `responses_backend.py` 的通用 Responses
+转换；`siwc_stream.py` 保留 SIWC 配置与兼容入口，`deepseek_responses.py` 提供
+DeepSeek 配置。DeepSeek 默认走 `/v1/responses`，设置 `FLOPS_DEEPSEEK_RESPONSES=0`
+恢复原 litellm 路径；Chat 专用 prefix 续写与自定义端点仍回退 Chat。直接调用 litellm
+的辅助任务与 BYOK 探活保持 Chat 路径，移除内部标记，不改变 key 的选择规则。
+
 `stream_diagnostics.py` 在 SDK 标准化前后记录有界的流结构摘要（字段名、长度、用量、
 结束原因和请求 ID），不记录正文、工具参数或凭证。主对话在会话日志中关联请求结构与
 每步结束摘要；完全空的调用按异常结束，保留只思考回复的框架救回行为。
@@ -19,3 +25,8 @@
 复用 `responses_backend` 的流式/聚合能力；不另建 agent loop。缺模型或本渠道凭据时停止调用。
 工具的 `summarizer_model_id` / `logical_model_id` 为注入边界：None 保留独立直调参数兼容，
 空字符串表示产品路径缺模型，必须报错，不能回落全局 OpenRouter 凭据。纯抓取不解析 OAuth。
+
+Grok X 研究通过 `x_research.py` 的用途绑定、`data.py` 的独立加密 BYOK 槽和
+`xai_responses.py` 的 Responses 注册适配接入。`xai_auth.py` 仅做 API key 鉴权检查。
+专项 Runner 位于产品层 conversation_system，主聊天/普通能力测试不可使用该绑定。
+接口、Mac 透传契约、安全边界和真实验收步骤见 [X-RESEARCH](../../../docs/devdoc/X-RESEARCH.md)。

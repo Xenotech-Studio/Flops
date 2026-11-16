@@ -63,7 +63,7 @@
     <header>
       <p class="muted">Flops · 手动测试页</p>
       <h1>CoBrowser 浏览器测试</h1>
-      <p>仅点击按钮才会弹窗。所有示例只在当前页面运行，不提交业务数据，不读取凭据，不请求权限、摄像头或剪贴板。</p>
+      <p>仅点击按钮或链接才会触发测试。本页不提交业务数据，不读取凭据，不请求权限、摄像头或剪贴板。</p>
       <p class="notice muted">隐藏路径不是鉴权机制。本页沿用站点现有静态页面访问策略，不另设账号或凭证。请只输入测试文本。</p>
       <noscript><p>请启用 JavaScript 后测试按钮；页面本身没有外部依赖。</p></noscript>
     </header>
@@ -124,7 +124,7 @@
 
     <section id="navigation" class="panel" aria-labelledby="navigation-title">
       <h2 id="navigation-title">4. 跳转、新标签与刷新</h2>
-      <p>链接均停留在本测试页。普通跳转和新标签通过查询参数区分来路，可测试浏览器后退；刷新会清空本页结果并恢复表单默认值。</p>
+      <p>本节链接均停留在本测试页。普通跳转和新标签通过查询参数区分来路，可测试浏览器后退；刷新会清空本页结果并恢复表单默认值。</p>
       <div class="actions">
         <a href="?visit=normal#navigation">普通跳转到本页</a>
         <a href="?visit=tab#navigation" target="_blank" rel="noopener noreferrer">在新标签打开本页</a>
@@ -134,8 +134,21 @@
       <p id="visit-status" role="status">当前：直接访问测试页</p>
     </section>
 
+    <section id="external-app" class="panel" aria-labelledby="external-app-title">
+      <h2 id="external-app-title">5. 打开本机 App · 微信</h2>
+      <p>需在运行当前浏览器的本机已安装微信并注册其协议。下面是标准外部协议链接，仅请求打开微信，不包含发消息、支付或登录参数。</p>
+      <p class="muted">确认框由浏览器显示，可选择取消，或确认后交给本机系统处理；它不是本页的 JS confirm 或 HTML modal。可先测试取消，手动刷新后再测试确认。浏览器策略或此前保存的选择可能影响提示，也可能限制连续请求。</p>
+      <!-- Bare WeChat scheme: https://www.html5plus.org/doc/zh_cn/runtime.html#plus.runtime.isApplicationExist -->
+      <div class="actions">
+        <a id="wechat-link" href="weixin://" aria-describedby="wechat-note">打开微信</a>
+        <span class="muted">协议：<code>weixin://</code></span>
+      </div>
+      <p id="wechat-note" class="notice muted">页面无法检测微信是否安装、读取浏览器确认结果或判定 App 是否真实打开。下方结果和日志只记录点击请求，不代表成功。</p>
+      <output id="wechat-result" aria-live="polite">尚未点击</output>
+    </section>
+
     <section class="panel" aria-labelledby="log-title">
-      <h2 id="log-title">5. 时间日志</h2>
+      <h2 id="log-title">6. 时间日志</h2>
       <p class="muted">时间使用 ISO 8601（UTC），最新记录在上，最多保留 100 条；仅存在本页内存中。</p>
       <button id="clear-log-button" type="button">清空本页日志</button>
       <ol id="event-log" aria-label="操作日志" aria-live="polite"></ol>
@@ -171,6 +184,11 @@
       const time = log(action, detail);
       byId(id).textContent = `${detail}\n时间：${time}`;
     }
+
+    byId('wechat-link').addEventListener('click', () => {
+      // Keep the anchor's default navigation; the browser owns confirmation.
+      result('wechat-result', '外部协议请求', '已点击打开微信（weixin://）；仅记录请求，无法判断确认结果或微信是否实际打开。');
+    });
 
     byId('alert-button').addEventListener('click', () => {
       log('alert', '调用 window.alert');

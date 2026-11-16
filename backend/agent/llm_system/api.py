@@ -22,6 +22,7 @@ from agent.llm_system.model_config import (
     set_user_provider_allowlist,
 )
 from agent.llm_system import user_provider_keys
+from agent.llm_system import x_research, xai_auth
 from agent.llm_system.auxiliary_model import test_provider_api_key
 
 from .request_capture_api import router as request_capture_router
@@ -102,7 +103,14 @@ async def set_provider_key(request: Dict[str, Any], user_id: str = Depends(get_c
     api_key = request.get("api_key")
     if not isinstance(api_key, str):
         raise HTTPException(status_code=400, detail="api_key must be a string")
-    user_provider_keys.set_user_provider_key(user_id, provider, api_key)
+    if provider == "xai" and request.get("purpose", "x_research") != "x_research":
+        raise HTTPException(400, "该配置仅用于 X 信息研究。")
+    if provider == "xai" and (len(api_key) > 4096 or any(c in api_key for c in "\r\n")):
+        raise HTTPException(400, "API Key 格式无效。")
+    try:
+        user_provider_keys.set_user_provider_key(user_id, provider, api_key)
+    except Exception:
+        raise HTTPException(503, "保存供应商密钥失败，请稍后重试。") from None
     payload = get_model_config_payload(user_id)
     payload["message"] = (
         f"Cleared API key for {provider}" if not api_key.strip() else f"Saved API key for {provider}"
@@ -124,5 +132,20 @@ async def test_provider_key(request: Dict[str, Any], user_id: str = Depends(get_
         key = user_provider_keys.get_user_provider_key(user_id, provider) or ""
     if not key:
         raise HTTPException(status_code=400, detail="没有可测试的 API Key（请先填入）")
+    if provider == "xai":
+        if request.get("mode", "auth_only") != "auth_only" or len(key) > 4096 or any(c in key for c in "\r\n"):
+            raise HTTPException(400, "xAI 仅支持 auth_only 密钥检查，请检查输入。")
+        return await xai_auth.check_api_key(key)
     ok, message = await asyncio.to_thread(test_provider_api_key, provider, key)
     return {"ok": ok, "message": message}
+
+
+@router.post("/api/models/specialist_config")
+async def set_specialist_config(request: Dict[str, Any], user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    try:
+        x_research.save_config(user_id, request)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "保存 X 研究配置失败，请稍后重试。") from None
+    return get_model_config_payload(user_id)

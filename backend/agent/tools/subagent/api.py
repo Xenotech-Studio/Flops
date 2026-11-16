@@ -79,6 +79,13 @@ async def discover_subagent_models(*, agent_type: str, user_id: str,
                                   refresh: bool = False, query_executor: QueryExecutor | None = None,
                                   capabilities: list[str] | None = None) -> dict[str, Any]:
     """Bounded discovery; IDs are passed through, with no aliases/prefix rewriting."""
+    if agent_type == "grok":
+        from agent.llm_system import x_research
+        config = x_research.get_config(user_id)
+        return {"agent_type": "grok", "device_id": None, "status": "ok",
+                "models": [{"id": config["model"], "display_name": "Grok 4.7 · X 研究", "is_default": True}] if config["enabled"] else [],
+                "source": {"kind": "user X research binding", "entitlement_verified": False},
+                "note": "仅限 X 研究，未验证实际推理。" if config["enabled"] else "请打开 " + x_research.SETTINGS_PATH}
     if agent_type not in ("claude", "cursor", "codex", "flops"):
         return discovery_failure(agent_type, device_id, "unsupported_agent_type")
     if agent_type != "flops" and not device_id:

@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional, cast
 
 from flops_agent.crypto.aes import aes_gcm_encrypt
 
@@ -58,7 +58,9 @@ def _wrap_sse_chunk_with_kconv(chunk: str, kconv: bytes) -> str:
         return chunk
     # 不解析 JSON 也行，但解析一下能确认这是 SSE 数据帧（不是奇怪东西）
     try:
-        json.loads(body)
+        parsed = json.loads(body)
+        if isinstance(parsed, dict) and cast(dict[str, Any], parsed).get("type") == "encrypted_chunk":
+            return chunk  # A product Runner may already protect its persisted run buffer.
     except Exception:
         return chunk
     blob = aes_gcm_encrypt(body.encode("utf-8"), kconv)
@@ -68,6 +70,11 @@ def _wrap_sse_chunk_with_kconv(chunk: str, kconv: bytes) -> str:
         ensure_ascii=False,
     )
     return f"{_DATA_PREFIX}{wrapper}{_DATA_SUFFIX}"
+
+
+def encrypt_sse_frame(chunk: str, kconv: bytes) -> str:
+    """Protect a product-generated JSON frame before it enters a persisted Run log."""
+    return _wrap_sse_chunk_with_kconv(chunk, kconv)
 
 
 async def maybe_encrypt_sse_stream(
@@ -91,6 +98,7 @@ async def maybe_encrypt_sse_stream(
 
 
 __all__ = [
+    "encrypt_sse_frame",
     "maybe_encrypt_sse_stream",
     "_wrap_sse_chunk_with_kconv",
 ]

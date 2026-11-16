@@ -1,3 +1,5 @@
+import { mergeProviderActivity, decryptProviderDisplay } from '../utils/providerActivity.js';
+import { resetSteeredAttempt } from '../utils/steerAttempt';
 import { injectionBlocks, reconcileInjections, upsertInjection } from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, cancellationOutcome, isPendingInput } from '../utils/queueCancellation.mjs';
@@ -16,6 +18,7 @@ import {
   formatConversationUsageHeaderLine,
   formatUsageHoverDetail,
   getComposerContextRingPercent,
+  chooseContextUsageSnapshot,
   getConversationContextCompressMessagePercent,
 } from '../utils/formatUsage.js';
 import { flushSync } from 'react-dom';
@@ -157,6 +160,7 @@ import EditableTitle from '../components/EditableTitle.jsx';
 import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
+import { useThinkingStrength } from '../hooks/useThinkingStrength.js';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
@@ -491,6 +495,8 @@ function modelConfigSnapshotFromApiData(data) {
     available_models: am,
     model_thinking_strengths: tsMap,
     model_capabilities: capsMap,
+    model_context_window_info: data.model_context_window_info || {},
+    model_context_window_default_info: data.model_context_window_default_info,
   };
 }
 /* server reload 实测：3s shutdown 优雅期 + ~1-3s startup hooks + recovery sweep dispatch ≈ 5-8s。
@@ -839,6 +845,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 缓存它，并在每轮结束 reload GET 拿到「不可用」投影时回填，避免环退回「按条数」兜底。切会话清空。
    */
   const lastGoodProjectionRef = useRef(null);
+  const contextUsageRef = useRef(null);
   const [messages, setMessages] = useState([]); // 本地格式：role, content, blocks?, metadata?
   /** 同步镜像，供无依赖闭包（如 ask 回答处理）读最新 messages，避免 stale closure */
   const messagesRef = useRef(messages);
@@ -995,10 +1002,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
-  /** 用户为本次发送显式选择的思考强度（adaptive / low / medium / high / disabled）。
-   *  null 表示让 server 走 auto（按模型 profile + 实测能力挑最贴近 auto 的档）。
-   *  切换模型时由下方 effect 重置为该模型的"closest-to-auto"默认值。 */
-  const [thinkingStrength, setThinkingStrength] = useState(null);
   const [agentIds, setAgentIds] = useState([]);
   /** 对话信息弹窗：null 关闭；有值时展示该摘要并联拉记忆 */
   const [conversationInfoSummary, setConversationInfoSummary] = useState(null);
@@ -4124,6 +4127,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       // 查不到 → lockedReason='need_parent' → 下面异步去捞。
       getParentConvData: getParentConvMeta,
     });
+    if (!lockedReason && Array.isArray(convData?.messages)) {
+      const key = getCachedKConv(convData.id);
+      convData.messages = convData.messages.map(msg => decryptProviderDisplay(msg, key));
+    }
     // 打开的是父对话：顺带解出来的子 key 让侧栏那些 [encrypted title] 的子会话当场解锁
     if (childKeysCached > 0) notifyKConvCacheUpdated(childKeysCached);
     if (lockedReason === 'need_parent') {
@@ -4355,6 +4362,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   useEffect(() => {
     answeredAskAnswersRef.current = new Map();
     lastGoodProjectionRef.current = null;
+    contextUsageRef.current = null;
   }, [conversationId]);
 
   /** 投影是否「可用」（chat_stream 在真明文上算的真值；非 E2E 占位符兜底）。
@@ -4376,6 +4384,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const withCachedProjection = useCallback(
     (conv) => {
       if (!conv || typeof conv !== 'object') return conv;
+      const contextUsage = chooseContextUsageSnapshot(conv.context_usage, contextUsageRef.current, conv.id);
+      contextUsageRef.current = contextUsage;
+      conv = { ...conv, context_usage: contextUsage };
       if (projectionIsUsable(conv.context_projection_l1)) {
         lastGoodProjectionRef.current = conv.context_projection_l1;
         return conv;
@@ -4947,27 +4958,32 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 当前生效模型在 thinking 维度可下发的强度档（由 server /models/config 返回）。 */
   const currentThinkingStrengths = useMemo(() => {
     const sel = effectiveSelectedModel;
-    if (!sel) return [];
+    if (!sel) return null;
     const m = modelConfigSnapshot.model_thinking_strengths || {};
     const arr = m[marketIdOf(sel)];
-    return Array.isArray(arr) ? arr : [];
+    // null 表示目录暂缺；[] 才是已明确没有可用档位。两者都不改写用户偏好。
+    return Array.isArray(arr) ? arr : null;
   }, [effectiveSelectedModel, modelConfigSnapshot]);
 
   /** 该模型的"最贴近 auto"默认强度：adaptive > medium > high > low > enabled。
    *  挑不出的（如纯 always-on / 不支持 thinking）返回 null。 */
   const defaultThinkingStrength = useMemo(() => {
-    const arr = currentThinkingStrengths;
+    const arr = currentThinkingStrengths || [];
     for (const s of ['adaptive', 'medium', 'high', 'low', 'enabled']) {
       if (arr.includes(s)) return s;
     }
     return null;
   }, [currentThinkingStrengths]);
 
-  /** 切模型时，把强度复位到该模型的默认档（除非用户没有显式覆盖过）。
-   *  这避免"在 Claude 上选了 high，切到 Gemini 后还显示 high 但其实是 effort=high"的歧义。 */
-  useEffect(() => {
-    setThinkingStrength(defaultThinkingStrength);
-  }, [effectiveSelectedModel, defaultThinkingStrength]);
+  const { thinkingStrength, setThinkingStrength, adoptDraftThinkingStrength } = useThinkingStrength({
+    apiBase: API_BASE,
+    userId: authenticated ? user?.id : null,
+    conversationId,
+    // 路由刚切换、会话还没返回时，不以旧会话的模型读写新会话偏好。
+    modelId: conversationId && conversation?.id !== conversationId ? '' : effectiveSelectedModel,
+    supportedStrengths: currentThinkingStrengths,
+    defaultStrength: defaultThinkingStrength,
+  });
 
   const handleSelectModel = useCallback(
     async (modelId) => {
@@ -5565,7 +5581,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               }
               if (data.error) throw new Error(data.error);
 
-              if (data.type === 'thinking') {
+              if (data.type === 'provider_activity') {
+                closeOpenThinking();
+                localAssistantBlocks = mergeProviderActivity(localAssistantBlocks, data, stepStartBlocksIdx);
+                syncBlocks();
+              } else if (data.type === 'llm_attempt_reset' && data.reason === 'steer' && data.scope === 'reasoning') {
+                localAssistantBlocks = resetSteeredAttempt(localAssistantBlocks, stepStartBlocksIdx);
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
+                syncBlocks();
+              } else if (data.type === 'thinking') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
               } else if (data.type === 'thinking_delta') {
                 if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
@@ -5820,6 +5844,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
+              } else if (data.type === 'context_usage') {
+                if (data.context_usage && conversationIdRef.current === effectConvId && data.conversation_id === effectConvId) {
+                  const next = chooseContextUsageSnapshot(data.context_usage, contextUsageRef.current, effectConvId);
+                  contextUsageRef.current = next;
+                  setConversation(prev => prev ? { ...prev, context_usage: next } : prev);
+                }
               } else if (data.type === 'context_projection_l1') {
                 // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
                 if (
@@ -6274,6 +6304,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           }
         } catch (e) { console.warn('[encrypted agent new-conv cache]', e); }
         currentConversationId = newConv.id;
+        // 在路由切换前归属本次草稿的显式选择；首条请求仍使用发送时冻结的档位。
+        adoptDraftThinkingStrength(currentConversationId);
         setDirectInputs(current => current.map(item => item.id === clientMessageId
           ? { ...item, conversation_id: newConv.id } : item));
         currentConversationObj = newConv;
@@ -6464,7 +6496,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               }
               if (data.error) throw new Error(data.error);
 
-              if (data.type === 'thinking') {
+              if (data.type === 'provider_activity') {
+                closeOpenThinking();
+                localAssistantBlocks = mergeProviderActivity(localAssistantBlocks, data, stepStartBlocksIdx);
+                syncBlocks();
+              } else if (data.type === 'llm_attempt_reset' && data.reason === 'steer' && data.scope === 'reasoning') {
+                localAssistantBlocks = resetSteeredAttempt(localAssistantBlocks, stepStartBlocksIdx);
+                if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                syncBlocks();
+              } else if (data.type === 'thinking') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
               } else if (data.type === 'thinking_delta') {
                 if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
@@ -6718,6 +6758,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 }
                 assistantMessageContent += data.content;
                 appendTextChunk(data.content);
+              } else if (data.type === 'context_usage') {
+                if (data.context_usage && streamAlive() && conversationIdRef.current === streamConvId && data.conversation_id === streamConvId) {
+                  const next = chooseContextUsageSnapshot(data.context_usage, contextUsageRef.current, streamConvId);
+                  contextUsageRef.current = next;
+                  setConversation(prev => prev ? { ...prev, context_usage: next } : prev);
+                }
               } else if (data.type === 'context_projection_l1') {
                 // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
                 if (
@@ -7429,7 +7475,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     continue;
                   }
                   if (data.error) throw new Error(data.error);
-                  if (data.type === 'thinking') {
+                  if (data.type === 'provider_activity') {
+                closeOpenThinking();
+                localAssistantBlocks = mergeProviderActivity(localAssistantBlocks, data, stepStartBlocksIdx);
+                syncBlocks();
+              } else if (data.type === 'llm_attempt_reset' && data.reason === 'steer' && data.scope === 'reasoning') {
+                    localAssistantBlocks = resetSteeredAttempt(localAssistantBlocks, stepStartBlocksIdx);
+                    if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                    syncBlocks();
+                  } else if (data.type === 'thinking') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
                   } else if (data.type === 'thinking_delta') {
                     if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
@@ -7675,6 +7729,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     }
                     assistantMessageContent += data.content;
                     appendTextChunk(data.content);
+                  } else if (data.type === 'context_usage') {
+                    if (data.context_usage && streamAlive() && conversationIdRef.current === streamConvId && data.conversation_id === streamConvId) {
+                      const next = chooseContextUsageSnapshot(data.context_usage, contextUsageRef.current, streamConvId);
+                      contextUsageRef.current = next;
+                      setConversation(prev => prev ? { ...prev, context_usage: next } : prev);
+                    }
                   } else if (data.type === 'context_projection_l1') {
                     // chat_stream 在真明文上算的上下文环真投影（E2E 会话唯一可信来源）。缓存并覆盖。
                     if (
@@ -8323,13 +8383,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (!showTokenUsageInChat || !conversationId || conversationFetchLoading || !conversation) {
       return null;
     }
-    const ringPct = getComposerContextRingPercent(conversation);
-    if (ringPct == null) return null;
+    if (!conversation.context_usage) return null;
+    const contextOptions = {
+      selectedModelId: effectiveSelectedModel,
+      streamActive: streaming || streamingFromResume,
+      modelContextWindowInfo: modelConfigSnapshot.model_context_window_info,
+      modelContextWindowDefaultInfo: modelConfigSnapshot.model_context_window_default_info,
+    };
+    const ringPct = getComposerContextRingPercent(conversation, contextOptions);
     const msgPct = getConversationContextCompressMessagePercent(conversation);
     const scrollable = msgPct != null;
-    let hoverDetail = formatContextComposerHoverDetail(conversation, { includeScrollHint: scrollable }).trim();
+    let hoverDetail = formatContextComposerHoverDetail(conversation, { ...contextOptions, includeScrollHint: scrollable }).trim();
     if (!hoverDetail) {
-      hoverDetail = `约 ${Math.round(ringPct)}%`;
+      hoverDetail = ringPct == null ? '当前占用未知' : `约 ${Math.round(ringPct)}%`;
     }
     const ariaLabel =
       hoverDetail.replace(/\n/g, ' ').trim() + (scrollable ? ' 点击跳转摘要分界。' : '');
@@ -8342,7 +8408,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     conversation?.active_context_summary_id,
     conversation?.context_summaries,
     conversation?.messages,
-    conversation?.context_projection_l1,
+    conversation?.context_usage,
+    streaming,
+    streamingFromResume,
+    effectiveSelectedModel,
+    modelConfigSnapshot.model_context_window_info,
+    modelConfigSnapshot.model_context_window_default_info,
   ]);
 
   const lastAssistantMessageIndex = useMemo(() => {
@@ -9472,6 +9543,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         {composerContextMeter ? (
                           <UsageHoverTooltip
                             content={composerContextMeter.hoverDetail}
+                            viewportAware
                             placement="above"
                             align="end"
                             onTriggerClick={

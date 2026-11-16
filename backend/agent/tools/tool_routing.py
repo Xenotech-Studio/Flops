@@ -19,6 +19,10 @@ from agent.tools.tool_defs import (
 
 
 SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
+    "grok": {
+        "label": "Grok · X 研究", "requires_executor": False, "server_side": True,
+        "capability": None, "tracks": ("notify", "none"),
+    },
     "claude": {
         "label": "Claude Code",
         "requires_executor": True,

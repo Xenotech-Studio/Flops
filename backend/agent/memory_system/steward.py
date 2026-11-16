@@ -43,6 +43,7 @@ from agent.identity_system.storage import (
     set_agentf_text,
 )
 # llm_system 尚未纳入类型门槛（返回裸 dict），下方调用点已 cast 到具体类型
+from agent.llm_system.responses_backend import FLOPS_BACKEND_KWARG
 from agent.llm_system.auxiliary_model import (
     temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
@@ -461,6 +462,7 @@ def resolve_memory_steward_requested_phases_sync(
 
     try:
         _lm_model, _lm_kw = get_litellm_model_and_kwargs(router_model)
+        _lm_kw.pop(FLOPS_BACKEND_KWARG, None)  # 本入口直接调用 Chat Completions
         sys_msg = (
             "你是 Flops 记忆落库深度路由：通读对话摘录的语义，识别是否有新信息值得落库、"
             "尤其用户是否**托付**某条事实供日后会话使用；只输出一个 JSON，键 deepest，无其它文字。"
@@ -1230,6 +1232,7 @@ def run_memory_steward_after_turn_sync(
         )
         ensure_agent_soul_file_exists(r, uid, aid)
         _lm_model, _lm_kw = get_litellm_model_and_kwargs(logical_model)
+        _lm_kw.pop(FLOPS_BACKEND_KWARG, None)  # 本入口直接调用 Chat Completions
         msg_list: List[Dict[str, Any]] = [
             {"role": "system", "content": _memory_steward_system_prompt()},
             {"role": "user", "content": _user_preview_memstew()},

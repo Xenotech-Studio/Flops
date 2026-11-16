@@ -1,0 +1,18 @@
+.allowlist-modal-backdrop.codex-connection-backdrop { z-index: 10040; }
+.codex-connection { max-height: calc(100dvh - 40px); overflow-y: auto; outline: none; }
+.codex-connection-note { color: var(--color-text-muted, #777); font-size: 12px; line-height: 1.6; }
+.codex-connection-state { margin: 16px 0; line-height: 1.6; }
+.codex-device-instructions, .codex-browser-instructions { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+.codex-device-instructions p, .codex-browser-instructions p { margin-bottom: 0; }
+.codex-device-instructions small, .codex-browser-instructions small { color: var(--color-text-muted, #777); }
+.codex-device-code { font-size: 26px; font-variant-numeric: tabular-nums; letter-spacing: .12em; user-select: all; }
+.codex-device-instructions a { text-decoration: none; }
+.codex-browser-instructions a { text-decoration: none; }
+.codex-callback-input { width: 100%; box-sizing: border-box; resize: vertical; min-height: 76px; overflow-wrap: anywhere; }
+.codex-alternative-login { margin: 12px 0; }
+.codex-alternative-login summary { cursor: pointer; }
+.codex-alternative-login p { margin: 8px 0; }
+.codex-connection-actions { flex-wrap: wrap; gap: 8px; }
+@media (max-width: 480px) { .codex-connection { width: calc(100vw - 32px); box-sizing: border-box; } }
+
+.codex-connection .settings-agent-editor-btn-primary { background: var(--color-text, #171717); color: var(--color-bg, #fff); border-color: var(--color-text, #171717); }

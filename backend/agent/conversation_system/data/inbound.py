@@ -16,13 +16,16 @@ table belong to the retired lease protocol and are no longer read or written.
 from __future__ import annotations
 
 import json
+import hashlib
+import logging
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, cast
 import sqlite3
 
 from infra.sqlite import get_conn
+from infra import redis_clients
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversation_inbound (
@@ -149,6 +152,21 @@ def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
     return [{**json.loads(r['payload']), **receipt(r), 'id':r['client_msg_id']} for r in rows]
 
 
+def delivered_for_run(user_id: str, conversation_id: str, run_id: str) -> dict[str, Any] | None:
+    """Last input actually admitted by this run, excluding rewound/orphan history.
+
+    Ordering follows delivery/history, not acceptance: an explicit injection may
+    overtake queued inputs. The payload remains the accepted, immutable snapshot.
+    """
+    init_schema()
+    row = get_conn().execute("""SELECT i.* FROM conversation_inbound i
+        JOIN messages m ON m.msg_id=i.message_id AND m.conversation_id=i.conversation_id
+            AND m.user_id=i.user_id AND m.is_canonical=1
+        WHERE i.user_id=? AND i.conversation_id=? AND i.run_id=? AND i.delivered_at IS NOT NULL
+        ORDER BY m.msg_index DESC LIMIT 1""", (user_id, conversation_id, run_id)).fetchone()
+    return {**dict(row), 'payload': json.loads(row['payload'])} if row is not None else None
+
+
 def ready_conversations() -> list[tuple[str,str]]:
     """Conversations with input that can be delivered now (waiting_key needs a client wakeup)."""
     init_schema()
@@ -237,11 +255,28 @@ def request_injection(user_id: str, conversation_id: str, client_msg_id: str) ->
         payload['arrival'] = 'injection'
         conn.execute('UPDATE conversation_inbound SET payload=? WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
                      (json.dumps(payload,ensure_ascii=False),user_id,conversation_id,client_msg_id))
-        return True
+    notify_injection(user_id, conversation_id)
+    return True
+
+
+def injection_channel(user_id: str, conversation_id: str) -> str:
+    """Identity-scoped wakeup address; no message or credential is published."""
+    identity = json.dumps([user_id, conversation_id], ensure_ascii=False).encode()
+    return "inbound:steer:" + hashlib.sha256(identity).hexdigest()
+
+
+def notify_injection(user_id: str, conversation_id: str) -> None:
+    # Only a hint, emitted AFTER the SQLite transaction commits. Durable rows
+    # remain authoritative across a lost notification, reload or disconnect.
+    r = cast(Any, redis_clients.redis_client_user)
+    if r is not None:
+        try:
+            r.publish(injection_channel(user_id, conversation_id), "1")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("steer wakeup unavailable: %s", type(exc).__name__)
 
 
 def injections(user_id: str, conversation_id: str) -> list[str]:
     return [r['id'] for r in pending(user_id,conversation_id)
             if r.get('arrival') == 'injection' and r['state'] in ('pending','waiting_key')]
-
 

@@ -25,6 +25,8 @@ from agent.llm_system.model_identity import (
     split_owner,
 )
 from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
+from agent.llm_system import x_research
+from agent.llm_system.vision_caps import normalize_vision_caps_stored
 from agent.llm_system.context_window import (
     ContextWindowInfo, default_context_window_info, model_context_window_info, window_info,
 )
@@ -651,6 +653,11 @@ def manual_context_window_info(model_id: str) -> Optional[ContextWindowInfo]:
         from agent.llm_system.model_runtime_params import get_model_num_ctx
         admin = get_model_num_ctx(model_id)
         return window_info(admin, "admin") if admin else codex_catalog.model_window_info(model_id)
+    if siwc_tokens.is_siwc_market_id(market_id_of(model_id)):
+        from agent.llm_system.model_runtime_params import get_model_num_ctx
+
+        admin = get_model_num_ctx(model_id)
+        return window_info(admin, "admin") if admin else siwc_tokens.model_input_window_info(model_id)
     reported = node_reported_context_window(model_id)
     if reported:
         return window_info(reported, "node")
@@ -913,6 +920,7 @@ def _get_user_allowlist_key(user_id: str) -> str:
 # 供应商 allowlist 单一配置：key 与 model_id 前缀（LiteLLM 路由首段）一致；label 供客户端展示（GET /api/models/config）
 _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("official", "订阅"),
+    ("xai", "Grok / xAI"),
     ("openrouter", "OpenRouter"),
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
@@ -932,7 +940,11 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("other", "其他"),
 )
 KNOWN_ALLOWLIST_PROVIDER_KEYS = tuple(p[0] for p in _ALLOWLIST_PROVIDER_CATALOG_RAW)
-PROVIDER_ALLOWLIST_CATALOG = [{"key": k, "label": lbl} for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW]
+PROVIDER_ALLOWLIST_CATALOG: List[Dict[str, Any]] = [
+    {"key": k, "label": lbl, **({"auth_type": "api_key", "purposes": ["x_research"],
+                                  "test_modes": ["auth_only"]} if k == "xai" else {})}
+    for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW
+]
 _PROVIDER_ALLOWLIST_KEY_SET = frozenset(KNOWN_ALLOWLIST_PROVIDER_KEYS)
 _LEGACY_PROVIDER_ALLOWLIST_LABEL_TO_KEY = {lbl: k for k, lbl in _ALLOWLIST_PROVIDER_CATALOG_RAW}
 
@@ -1287,7 +1299,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             continue
         try:
             thinking_strengths_map[_m] = _supported_thinking_strengths(
-                _mid if _m.startswith("codex/") else _m
+                _mid if _m.startswith(("siwc/", "codex/")) else _m
             )
         except Exception:
             thinking_strengths_map[_m] = []
@@ -1309,7 +1321,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
                 except Exception:
                     continue
                 if isinstance(parsed, dict):
-                    capabilities_map[mid] = parsed
+                    capabilities_map[mid] = (
+                        normalize_vision_caps_stored(cast(Dict[str, Any], parsed), mid)
+                        if siwc_tokens.is_siwc_market_id(mid) else parsed
+                    )
     except Exception:
         capabilities_map = {}
     # provider 目录：official 那条按用户档位显示档位名（创始人订阅 / 股东订阅），
@@ -1317,7 +1332,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
     # 模型名仍统一「订阅 · xxx」。未订阅回落「订阅」（其官方组本就为空、不渲染）。
     _official_group_label = official_subscription.tier_label(_tier) or "订阅"
     user_provider_catalog = [
-        {"key": e["key"], "label": (_official_group_label if e["key"] == "official" else e["label"])}
+        {**e, "label": (_official_group_label if e["key"] == "official" else e["label"])}
         for e in PROVIDER_ALLOWLIST_CATALOG
     ]
     context_windows = {mid: model_context_window_info(mid) for mid in set(catalog.values())}
@@ -1329,6 +1344,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "allowlist_provider_keys": provider_allowlist,
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
+        "specialist_configs": {"x_research": x_research.get_config(user_id)},
         "siwc": siwc_status,
         "codex": {"connected": codex_catalog.has_connection(user_id)},
         "official_subscription": official_block,
@@ -1337,6 +1353,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "model_thinking_strengths": thinking_strengths_map,
         "model_context_window_info": context_windows,
         "model_context_window_default_info": default_context_window_info(),
+        "model_context_windows": {
+            market_id_of(mid): context_windows[mid]["tokens"]
+            for mid in catalog.values() if siwc_tokens.is_siwc_market_id(market_id_of(mid))
+        },
         "model_capabilities": capabilities_map,
         "selected_model": selected,
         "selected_model_label": selected_label,
@@ -1345,6 +1365,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
 
 
 def set_user_selected_model(user_id: str, model_name: str) -> str:
+    x_research.reject_chat_use(model_name)
     _, enabled_list = _get_enabled_models_for_user(user_id)
     model = (model_name or "").strip()
     if not model:
@@ -1395,6 +1416,7 @@ def get_conversation_model(
         except Exception:
             model = ""
     if model:
+        x_research.reject_chat_use(model)
         catalog = build_user_catalog_map(user_id)
         if model in catalog.values() and _is_model_usable_for_user(
             model,
@@ -1411,6 +1433,7 @@ def set_conversation_model(user_id: str, conversation_id: str, model_name: str) 
     """把某个对话的所选模型写到它的根 meta key（轻量 patch，不重写 messages，不动加密字段）。
     model 须在该用户当前可切换列表内。"""
     model = (model_name or "").strip()
+    x_research.reject_chat_use(model)
     if not model:
         raise HTTPException(status_code=400, detail="model is required")
     cid = (conversation_id or "").strip()
@@ -1439,6 +1462,8 @@ def set_conversation_model(user_id: str, conversation_id: str, model_name: str) 
     if not isinstance(meta_raw, dict):
         raise HTTPException(status_code=500, detail="conversation meta corrupted")
     meta = cast(Dict[str, Any], meta_raw)
+    if meta.get("purpose") == "x_research":
+        raise HTTPException(403, "X 研究会话不能切换为普通聊天模型。")
     meta["model"] = model
     redis_clients.redis_client_user.set(key, json.dumps(meta, ensure_ascii=False))
     # SQLite dual-write：与 store.py 其他对话写操作同口径，把完整合并后的 meta

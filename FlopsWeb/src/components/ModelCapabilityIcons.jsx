@@ -157,6 +157,7 @@ function readCap(caps, adminRow, branchKey) {
     const sub = caps[branchKey];
     return {
       supports: !!sub.supports,
+      unsupported: !!sub.unsupported,
       last_run_id: sub.last_run_id ?? null,
       updated_at: sub.updated_at ?? null,
     };
@@ -164,6 +165,7 @@ function readCap(caps, adminRow, branchKey) {
   if (adminRow && typeof adminRow === 'object') {
     return {
       supports: !!adminRow[`supports_${branchKey}`],
+      unsupported: !!adminRow[`${branchKey}_unsupported`],
       last_run_id: adminRow[`${branchKey}_last_run_id`] ?? null,
       updated_at: adminRow[`${branchKey}_updated_at`] ?? null,
     };
@@ -201,7 +203,9 @@ export default function ModelCapabilityIcons({
   const adaptiveTested = !!adaptiveCap.last_run_id;
   const adaptiveSupported = !!adaptiveCap.supports;
   let adaptiveTip;
-  if (adaptiveNative === undefined) {
+  if (adaptiveCap.unsupported) {
+    adaptiveTip = '目录未声明 adaptive 档位，不支持（跳过）；普通思考单独验证';
+  } else if (adaptiveNative === undefined) {
     adaptiveTip = strengthsTooltip;
   } else if (adaptiveNative && adaptiveSupported) {
     adaptiveTip = '此模型可下发 adaptive 参数，实测也合格';

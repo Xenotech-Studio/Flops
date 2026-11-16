@@ -48,6 +48,7 @@ from agent.memory_system.steward import (
 )
 from agent.memory_system.tool_guard import encryption_block_reason
 # llm_system 尚未纳入类型门槛（返回裸 dict），下方调用点已 cast 到具体类型
+from agent.llm_system.responses_backend import FLOPS_BACKEND_KWARG
 from agent.llm_system.auxiliary_model import (
     temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
@@ -541,6 +542,7 @@ def run_dream_sync(
         _log_line(log_f, f"used:\n{used_summary}")
 
         _lm_model, _lm_kw = get_litellm_model_and_kwargs(logical_model)
+        _lm_kw.pop(FLOPS_BACKEND_KWARG, None)  # 本入口直接调用 Chat Completions
         msg_list: List[Dict[str, Any]] = [
             {"role": "system", "content": _dream_system_prompt(_dream_long_target_pct())},
             {"role": "user", "content": _dream_user_message(today_iso, used_summary)},

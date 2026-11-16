@@ -1,7 +1,7 @@
-"""Bounded, independent encrypted request archive. No product database writes.
+"""Bounded independent diagnostic archive; never writes the product database.
 
-Only explicit enable creates the archive. Payloads arrive here already encrypted;
-this module never accepts a conversation key or plaintext provider request.
+Existing ciphertext remains readable. Only owners with explicit plaintext consent
+use plaintext storage, and a live per-conversation capture control is still required.
 """
 from __future__ import annotations
 
@@ -19,7 +19,12 @@ import uuid
 
 from infra.paths import DATA_DIR
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+ENCRYPTED_ENCODING = "aes256gcm-kconv-v1"
+PLAINTEXT_ENCODING = "plaintext-http-v1"
+# Explicit consent for this diagnostic feature, not permission to enable scopes.
+# Keep other owners' existing encrypted persistence unchanged.
+PLAINTEXT_CAPTURE_OWNERS = frozenset({"steven"})
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_DISK_BYTES = 2 * MAX_ARCHIVE_BYTES
@@ -27,6 +32,10 @@ MAX_DISK_BYTES = 2 * MAX_ARCHIVE_BYTES
 
 def archive_path() -> Path:
     return DATA_DIR / "llm-request-capture" / "requests.sqlite3"
+
+
+def capture_encoding(user: str) -> str:
+    return PLAINTEXT_ENCODING if user in PLAINTEXT_CAPTURE_OWNERS else ENCRYPTED_ENCODING
 
 
 def user_wrapped_key_envelope(value: Any) -> str | None:
@@ -77,7 +86,7 @@ class CaptureStore:
         conn.row_factory = sqlite3.Row
         if not write:
             conn.execute("PRAGMA query_only=ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        if conn.execute("PRAGMA user_version").fetchone()[0] not in (1, SCHEMA_VERSION):
             conn.close()
             raise ValueError("unsupported capture schema version")
         if write:
@@ -85,17 +94,39 @@ class CaptureStore:
             conn.execute("PRAGMA wal_autocheckpoint=64")
             conn.execute(f"PRAGMA max_page_count={MAX_ARCHIVE_BYTES // 4096}")
         try:
+            if write:
+                self._migrate(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+            return
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
+            if version != 1:
+                raise ValueError("unsupported capture schema version")
+            # Additive and atomic: do not rewrite old ciphertext, controls or AAD.
+            conn.execute(f"ALTER TABLE attempts ADD COLUMN encoding TEXT NOT NULL DEFAULT '{ENCRYPTED_ENCODING}'")
+            conn.execute("ALTER TABLE attempts ADD COLUMN payload_plaintext BLOB")
+            conn.execute("ALTER TABLE attempts ADD COLUMN context_plaintext BLOB")
+            conn.execute("ALTER TABLE attempts ADD COLUMN body_sha256 TEXT")
+            conn.execute("ALTER TABLE attempts ADD COLUMN stored_bytes INTEGER")
+            conn.execute("ALTER TABLE controls ADD COLUMN skip_counts_json TEXT NOT NULL DEFAULT '{}'")
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def initialize(self) -> None:
         self._private(create=True)
         uri = "file:" + quote(str(self.path.resolve()), safe="/") + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as conn, conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise ValueError("unsupported capture schema version")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -134,11 +165,15 @@ class CaptureStore:
                     ON attempts(user_id, conversation_id, run_id, step, observed_at);
                 CREATE INDEX IF NOT EXISTS capture_generation ON attempts(capture_id);
             """)
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if version == 0:
+                conn.execute("PRAGMA user_version=1")
+                conn.commit()
+            self._migrate(conn)
 
-    def enable(self, user: str, conversation: str, *, seconds: int = 3600,
+    def enable(self, user: str, conversation: str, *, seconds: int = 86400,
                max_requests: int = 200, max_bytes: int = 128 * 1024 * 1024,
                key_envelope: str | None = None) -> dict[str, Any]:
+        """Explicitly start a window, defaulting to 24h; existing expiry is never extended on read."""
         if not user or not conversation or len(user) > 256 or len(conversation) > 256:
             raise ValueError("invalid capture owner")
         if not 1 <= seconds <= 86400 or not 1 <= max_requests <= 2000 or not 1024 <= max_bytes <= 512 * 1024 * 1024:
@@ -156,7 +191,7 @@ class CaptureStore:
                 VALUES (?,?,?,1,?,?,?,?,?) ON CONFLICT(user_id,conversation_id) DO UPDATE SET
                 capture_id=excluded.capture_id,enabled=1,created_at=excluded.created_at,
                 expires_at=excluded.expires_at,max_requests=excluded.max_requests,max_bytes=excluded.max_bytes,
-                recorded=0,stored_bytes=0,last_reason=NULL,key_envelope=excluded.key_envelope""",
+                recorded=0,stored_bytes=0,last_reason=NULL,skip_counts_json='{}',key_envelope=excluded.key_envelope""",
                 (user, conversation, uuid.uuid4().hex, now, now + seconds, max_requests, max_bytes, key_envelope))
         return self.status(user, conversation)
 
@@ -174,14 +209,35 @@ class CaptureStore:
 
     def status(self, user: str, conversation: str) -> dict[str, Any]:
         row = self.control(user, conversation)
+        encoding = capture_encoding(user)
+        version = SCHEMA_VERSION
+        if row:
+            with self.connect() as conn:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
         result: dict[str, Any] = {"enabled": self.active(row), "database_path": str(self.path),
-                                  "schema_version": SCHEMA_VERSION, "encryption": "AES-256-GCM/K_conv",
+                                  "schema_version": version, "storage_encoding": encoding,
+                                  "requires_conversation_key": encoding == ENCRYPTED_ENCODING,
+                                  "encryption": "none" if encoding == PLAINTEXT_ENCODING else "AES-256-GCM/K_conv",
                                   "max_body_bytes": MAX_BODY_BYTES}
         if row:
             result.update(row)
             result["enabled"] = self.active(row)
             result["has_user_wrapped_key_envelope"] = bool(result.pop("key_envelope", None))
+            result["persistent_skip_counts"] = json.loads(result.pop("skip_counts_json", "{}"))
         return result
+
+    def note_skip(self, capture_id: str, reason: str) -> None:
+        """Best effort counters for this generation; never store payload or errors."""
+        if reason not in {"missing_conversation_key", "body_too_large", "credential_bearing_payload",
+                          "credential_bearing_context", "capture_error"}:
+            return
+        with self.connect(write=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT skip_counts_json FROM controls WHERE capture_id=?", (capture_id,)).fetchone()
+            if row is not None:
+                counts = json.loads(row[0])
+                counts[reason] = int(counts.get(reason, 0)) + 1
+                conn.execute("UPDATE controls SET skip_counts_json=? WHERE capture_id=?", (json.dumps(counts), capture_id))
 
     def disable(self, user: str, conversation: str, *, purge: bool = False) -> dict[str, Any]:
         if not self.path.exists():
@@ -212,8 +268,10 @@ class CaptureStore:
             control = dict(row) if row else None
             if not self.active(control) or control is None or control["capture_id"] != record["capture_id"]:
                 return "disabled_or_expired"
-            size = record["encrypted_bytes"]
-            total = conn.execute("SELECT coalesce(sum(encrypted_bytes),0),count(*) FROM attempts").fetchone()
+            if record.get("encoding", ENCRYPTED_ENCODING) == PLAINTEXT_ENCODING and capture_encoding(record["user_id"]) != PLAINTEXT_ENCODING:
+                return "plaintext_not_authorized"
+            size = record.get("stored_bytes") or record["encrypted_bytes"]
+            total = conn.execute("SELECT coalesce(sum(coalesce(stored_bytes,encrypted_bytes)),0),count(*) FROM attempts").fetchone()
             if control["stored_bytes"] + size > control["max_bytes"] or total[0] + size > MAX_ARCHIVE_BYTES or total[1] >= 10000 or self.disk_bytes() >= MAX_DISK_BYTES:
                 conn.execute("UPDATE controls SET enabled=0,last_reason='capacity' WHERE user_id=? AND conversation_id=?",
                              (record["user_id"], record["conversation_id"]))

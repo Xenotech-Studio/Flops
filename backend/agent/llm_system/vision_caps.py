@@ -47,7 +47,16 @@ VISION_CAP_SUPPORTS_KEY = {
 }
 
 
-def normalize_vision_caps_stored(d: Dict[str, Any]) -> Dict[str, Any]:
+def _safe_reasoning_evidence(raw: Dict[str, Any]) -> Dict[str, Any]:
+    counts: Dict[str, Any] = {}
+    for key in ("reasoning_summary_chars", "encrypted_content_chars"):
+        value = raw.get(key)
+        counts[key] = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+    counts["sources"] = [source for source in ("reasoning_summary", "encrypted_content") if counts[source + "_chars"] > 0]
+    return counts
+
+
+def normalize_vision_caps_stored(d: Dict[str, Any], model_id: str = "") -> Dict[str, Any]:
     """统一为 { image_understanding: {...}, text_reading: {...}, thinking: {...} }（supports / updated_at / last_run_id）。"""
     # 类型标注是契约；本函数在 __all__ 中导出为公开 API，防调用方误传非 dict（如未校验的 Redis 解析结果）
     if not isinstance(d, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -75,6 +84,14 @@ def normalize_vision_caps_stored(d: Dict[str, Any]) -> Dict[str, Any]:
             "updated_at": sub.get("updated_at"),
             "last_run_id": sub.get("last_run_id"),
         }
+        if br == "thinking" and isinstance(sub.get("evidence"), dict):
+            out[br]["evidence"] = _safe_reasoning_evidence(sub["evidence"])
+    if market_id_of(model_id).startswith(("siwc/", "codex/")):
+        # SIWC and Codex declare fixed efforts only, no adaptive contract.
+        # Synthesize unsupported on read, without rewriting old test records.
+        out["thinking_adaptive"] = {
+            "supports": False, "updated_at": None, "last_run_id": None, "unsupported": True,
+        }
     return out
 
 
@@ -89,6 +106,7 @@ def get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
     # 须先剥 owner 再查，否则精确 hget miss → 误判非视觉 → 剥图。与管理端 catalog / 设置页显示同口径。
     mid = market_id_of((model_id or "").strip())
     redis_client_user = redis_clients.redis_client_user
+    empty = normalize_vision_caps_stored(empty, mid)
     if not redis_client_user or not mid:
         return empty
     raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, mid)
@@ -98,7 +116,7 @@ def get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
         d = json.loads(_redis_str(raw))
         if not isinstance(d, dict):
             return empty
-        return normalize_vision_caps_stored(cast(Dict[str, Any], d))
+        return normalize_vision_caps_stored(cast(Dict[str, Any], d), mid)
     except Exception:
         return empty
 
@@ -109,6 +127,7 @@ def persist_vision_capability(
     supports: bool,
     *,
     vision_test_run_id: Optional[str] = None,
+    evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """更新 Redis 中一分支；返回供 API 拼入 model_image_understanding / model_text_reading / model_thinking 的扁平字段。"""
     mid = market_id_of((model_id or "").strip())  # 与 _get_model_vision_capabilities 同口径，按 market_id 落库
@@ -121,6 +140,8 @@ def persist_vision_capability(
         "updated_at": now,
         "last_run_id": vision_test_run_id or None,
     }
+    if branch == "thinking" and evidence is not None:
+        base[branch]["evidence"] = _safe_reasoning_evidence(evidence)
     to_store = {br: base[br] for br in VISION_CAP_BRANCHES}
     redis_client_user = redis_clients.redis_client_user
     if redis_client_user and mid:
@@ -133,6 +154,7 @@ def persist_vision_capability(
         VISION_CAP_SUPPORTS_KEY[branch]: bool(supports),
         "updated_at": now,
         "last_vision_test_run_id": vision_test_run_id or "",
+        **({"evidence": base[branch]["evidence"]} if "evidence" in base[branch] else {}),
     }
 
 

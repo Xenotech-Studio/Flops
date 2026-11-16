@@ -1,0 +1,11 @@
+.x-research-card { padding: 14px; }
+.x-research-card-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.x-research-card-heading button { margin-left: auto; }
+.x-research-card p { margin: 10px 0 5px; }
+.x-research-card small, .x-research-help { opacity: .75; }
+.allowlist-modal.x-research-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; width: min(560px, calc(100vw - 32px)); max-width: 560px; box-sizing: border-box; }
+.x-research-dialog p { line-height: 1.6; overflow-wrap: anywhere; }
+.x-research-dialog input { box-sizing: border-box; max-width: 100%; }
+.x-research-actions { position: sticky; bottom: -20px; padding: 12px 0; background: var(--color-bg, #fff); display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.x-research-error { color: var(--danger-color, #cf5353); }
+.x-research-ok { color: var(--success-color, #248451); }

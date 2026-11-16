@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import './AdminLlmAnalytics.css';
+import AdminMobileDisclosure from './AdminMobileDisclosure.jsx';
 
 const API_BASE = '/api';
 const LAYER_LABELS = {
@@ -146,10 +147,10 @@ export default function AdminLlmAnalytics({ getAuthHeaders }) {
   const isRecalculating = loading && Boolean(data);
   return <section className="llm-analytics">
     <header className="llm-analytics-header">
-      <div><h2>LLM 请求分析</h2><p>仅聚合 Redis 消息元数据；不展示或传输消息原文。缓存 5 分钟，首次计算会扫描一次消息索引。</p></div>
+      <div className="llm-analytics-heading"><h2>LLM 请求分析</h2><AdminMobileDisclosure label="统计口径与计算说明" className="admin-analytics-help"><p>仅聚合 Redis 消息元数据；不展示或传输消息原文。缓存 5 分钟，首次计算会扫描一次消息索引。</p></AdminMobileDisclosure></div>
       <div className="llm-analytics-controls">
-        <select value={days} onChange={(e) => { invalidateVisibleResult(); setDays(Number(e.target.value)); }}><option value={1}>近 1 天</option><option value={7}>近 7 天</option><option value={14}>近 14 天</option><option value={30}>近 30 天</option></select>
-        <select value={model} onChange={(e) => { invalidateVisibleResult(); setModel(e.target.value); }}><option value="">全部模型</option>{availableModels.map((item) => <option key={item} value={item}>{item}</option>)}</select>
+        <select aria-label="统计时间范围" value={days} onChange={(e) => { invalidateVisibleResult(); setDays(Number(e.target.value)); }}><option value={1}>近 1 天</option><option value={7}>近 7 天</option><option value={14}>近 14 天</option><option value={30}>近 30 天</option></select>
+        <select aria-label="统计模型" value={model} onChange={(e) => { invalidateVisibleResult(); setModel(e.target.value); }}><option value="">全部模型</option>{availableModels.map((item) => <option key={item} value={item}>{item}</option>)}</select>
         <button type="button" className={`llm-analytics-recalculate${loading ? ' is-calculating' : ''}`} onClick={() => load(true)} disabled={loading} style={{ '--llm-analytics-progress': `${progressPercent}%` }}><span>{isRecalculating ? `重新计算… ${progressPercent}%` : loading ? `计算中… ${progressPercent}%` : '重新计算'}</span></button>
       </div>
     </header>

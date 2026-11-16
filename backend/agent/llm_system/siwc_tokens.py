@@ -45,6 +45,7 @@ import httpx
 from infra import redis_clients
 from infra.paths import logs_dir
 from agent.llm_system.proxy_config import get_proxy_url
+from agent.llm_system.context_window import ContextWindowInfo, WindowSource, window_info
 
 
 logger = logging.getLogger(__name__)
@@ -270,7 +271,7 @@ def _mark_needs_reauth(user_id: str, reason: str) -> None:
 def fetch_models(access_token: str) -> List[Dict[str, Any]]:
     """用 access_token 拉一次 ``GET /v1/models``，返回可列出（visibility=="list"）的模型。
 
-    只留下游要用的字段：slug / display_name / context_window / max_context_window。
+    只保留无凭证的模型能力字段；基础窗口与实验上限分别保存。
     """
     token = (access_token or "").strip()
     if not token:
@@ -302,7 +303,7 @@ def fetch_models(access_token: str) -> List[Dict[str, Any]]:
     raw_models = payload.get("models")
     out: List[Dict[str, Any]] = []
     if not isinstance(raw_models, list):
-        return out
+        raise SiwcError("供应商模型目录格式无效")
     for item in cast(List[Any], raw_models):
         if not isinstance(item, dict):
             continue
@@ -317,6 +318,11 @@ def fetch_models(access_token: str) -> List[Dict[str, Any]]:
             "display_name": str(entry.get("display_name") or slug).strip() or slug,
             "context_window": entry.get("context_window"),
             "max_context_window": entry.get("max_context_window"),
+            **{key: entry[key] for key in (
+                "max_input_tokens", "max_output_tokens", "supported_reasoning_levels",
+                "default_reasoning_level", "supports_reasoning_summaries",
+                "supports_reasoning_summary_parameter", "default_reasoning_summary",
+            ) if key in entry},
         })
     return out
 
@@ -329,21 +335,112 @@ def get_user_siwc_models(user_id: str) -> List[Dict[str, Any]]:
     raw = rec.get("models")
     if not isinstance(raw, list):
         return []
+    # Carry the directory timestamp from this same account-record snapshot. Never read it
+    # separately after resolving the model: a concurrent refresh could pair two generations.
+    queried_at = _positive_int(rec.get("models_at"))
     out: List[Dict[str, Any]] = []
     for item in cast(List[Any], raw):
         if isinstance(item, dict) and str(cast(Dict[str, Any], item).get("slug") or "").strip():
-            out.append(cast(Dict[str, Any], item))
+            entry = dict(cast(Dict[str, Any], item))
+            entry.pop("_catalog_queried_at", None)
+            if queried_at is not None:
+                entry["_catalog_queried_at"] = queried_at
+            out.append(entry)
+    return out
+
+
+# GET /v1/models 的基础 context_window 实测值（2026-11-12）。只对精确 slug 兜底，
+# 不使用 max_context_window，也不把实验窗口或同家族新模型当成已验证能力。
+_SIWC_CONTEXT_FALLBACK = {
+    "gpt-6.1-sol": 500_000, "gpt-6.1-terra": 500_000,
+    "gpt-6-astra": 272_000, "gpt-6-sol": 272_000, "gpt-6-luna": 272_000,
+    "gpt-5.6-sol": 272_000, "gpt-5.6-terra": 272_000, "gpt-5.6-luna": 272_000,
+}
+SIWC_UNKNOWN_CONTEXT_WINDOW = 32_768  # 本地保守预算策略，不宣称是上游窗口。
+
+
+def model_metadata(model_id: str) -> Dict[str, Any]:
+    """仅从显式 owner 的缓存取精确 slug；不读请求全局、不临时联网。"""
+    from agent.llm_system.model_identity import split_owner
+
+    owner, market = split_owner(model_id)
+    if not owner or not is_siwc_market_id(market):
+        return {}
+    slug = market[len(SIWC_MARKET_PREFIX):]
+    try:
+        return next((m for m in get_user_siwc_models(owner) if m.get("slug") == slug), dict[str, Any]())
+    except Exception:
+        return {}
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def model_input_window_info(model_id: str) -> "ContextWindowInfo":
+    """Keep the existing input budget, distinguishing provider metadata from local fallbacks."""
+    from agent.llm_system.model_identity import market_id_of
+
+    meta = model_metadata(model_id)
+    slug = market_id_of(model_id).removeprefix(SIWC_MARKET_PREFIX)
+    return input_window_info_from_catalog({**meta, "slug": slug})
+
+
+def input_window_info_from_catalog(meta: Dict[str, Any]) -> "ContextWindowInfo":
+    """One parser for owner budgets and admin directory queries; fallback provenance stays explicit."""
+    slug = str(meta.get("slug") or "")
+    reported = _positive_int(meta.get("context_window"))
+    window = reported or _SIWC_CONTEXT_FALLBACK.get(slug, SIWC_UNKNOWN_CONTEXT_WINDOW)
+    source: WindowSource = "provider" if reported else "manual" if slug in _SIWC_CONTEXT_FALLBACK else "default"
+    input_limit = _positive_int(meta.get("max_input_tokens"))
+    if input_limit and input_limit < window:
+        window, source = input_limit, "provider"
+    info = window_info(window, source)
+    queried_at = _positive_int(meta.get("_catalog_queried_at"))
+    if source == "provider" and queried_at is not None:
+        info["queried_at"] = queried_at
+    return info
+
+
+def model_input_window(model_id: str) -> int:
+    """基础上下文预算；独立输入限制存在时取更小值，输出限制绝不当输入窗口。"""
+    return model_input_window_info(model_id)["tokens"]
+
+
+def model_reasoning_efforts(model_id: str) -> List[str]:
+    """能力目录是证据；缺失时不退回通用 effort profile。"""
+    raw = model_metadata(model_id).get("supported_reasoning_levels")
+    if not isinstance(raw, list):
+        return []
+    # SIWC HTTP 400 支持列表（2026-11-12）不含目录的 ultra；它需要独立多代理协议。
+    allowed = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    out: List[str] = []
+    for item in cast(List[Any], raw):
+        if isinstance(item, dict):
+            effort = cast(Dict[str, Any], item).get("effort")
+            if isinstance(effort, str) and effort in allowed and effort not in out:
+                out.append(effort)
     return out
 
 
 def store_user_siwc_models(user_id: str, models: List[Dict[str, Any]]) -> None:
     """把模型清单并进记录（与令牌同一条，刷新时会原样保留）。"""
-    rec = _load_record(user_id)
-    if not rec:
-        return
-    rec["models"] = list(models or [])
-    rec["models_at"] = int(time.time())
-    _store_record(user_id, rec)
+    # 与令牌刷新共用串行区；模型网络请求在锁外，锁内重新读最新令牌再合并。
+    with _process_lock(user_id):
+        deadline = time.monotonic() + _REFRESH_WAIT_SECONDS
+        while not _acquire_cross_process_lock(user_id):
+            if time.monotonic() >= deadline:
+                raise SiwcError("模型缓存更新等待令牌刷新超时，请重试")
+            time.sleep(0.3)
+        try:
+            rec = _load_record(user_id)
+            if not rec:
+                return
+            rec["models"] = list(models or [])
+            rec["models_at"] = int(time.time())
+            _store_record(user_id, rec)
+        finally:
+            _release_cross_process_lock(user_id)
 
 
 def refresh_user_siwc_models(user_id: str) -> List[Dict[str, Any]]:
@@ -734,6 +831,23 @@ def start_authorization(user_id: str) -> Dict[str, Any]:
     return {"url": url, "state": state, "expires_in": _PENDING_TTL_SECONDS, "redirect_uri": REDIRECT_URI}
 
 
+def cancel_authorization(user_id: str, state: str) -> bool:
+    """Remove this dialog's pending PKCE only; never erase a connected account.
+
+    State-specific keys are immutable after creation. A code exchange already in
+    progress may finish; cancelling the UI must not undo a completed connection.
+    """
+    uid = (user_id or "").strip()
+    if not uid or not (16 <= len(state) <= 128) or any(
+        char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for char in state
+    ):
+        raise SiwcError("invalid_authorization_state")
+    r = _redis()
+    if r is None:
+        raise SiwcError("authorization_storage_unavailable")
+    return bool(r.delete(_pending_key(uid, state)))
+
+
 def _parse_callback(callback_url: str) -> Dict[str, str]:
     """从用户粘回的回调 URL 里取 code / state / client_id（也认只粘了 ``?code=...`` 查询串的情况）。
 
@@ -900,6 +1014,7 @@ __all__ = [
     "SIWC_PROVIDER_KEY",
     "SiwcAuthExpired",
     "SiwcError",
+    "cancel_authorization",
     "complete_authorization",
     "delete_user_siwc",
     "fetch_models",

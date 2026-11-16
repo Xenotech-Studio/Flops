@@ -24,6 +24,7 @@ from __future__ import annotations
 from .llm_call_identity import new_call_identity, scope_sse, tool_call_identity
 from agent.conversation_system.data import inbound as durable_inbound
 from agent.conversation_system import durable_input
+from agent.conversation_system import context_usage
 from agent.conversation_system.store import send_queue_count
 
 
@@ -47,6 +48,7 @@ from flops_agent.entities.contracts import (
     ReasoningStreamChunk,
     StreamChunk,
     TextStreamChunk,
+    ToolCallStreamChunk,
 )
 from flops_agent.tools.schema import parse_tool_arguments
 from flops_agent.entities import events as _ev
@@ -120,12 +122,15 @@ from agent.llm_system.cowriter_layout import (
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.llm_system.reasoning_wire import wire_assistant_messages_for_model
 from agent.llm_system import responses_metadata
-from agent.llm_system.stream_chunks import ResponsesStateFinishChunk
+from agent.llm_system.stream_chunks import ResponsesStateFinishChunk, ReasoningEvidenceFinishChunk
 from flops_agent.entities.contracts import ProviderStreamChunk
 from agent.llm_system import request_log
+from agent.conversation_system import run_thinking
 from agent.llm_system.request_log import write_llm_request_log
 from agent.llm_system import request_capture
-from agent.llm_system.stream_diagnostics import EmptyLLMResponseError
+from agent.llm_system.stream_diagnostics import EmptyLLMResponseError, UnusableLLMResponseError, MANAGED_RETRY_KWARG
+from agent.llm_system.responses_diagnostics import safe_usage
+from flops_agent.engine.stream import StreamAccumulator
 from agent.llm_system.thinking_config import (
     default_thinking_strength_for_model,
     silent_reply_rescue_plan_for_model,
@@ -344,6 +349,9 @@ async def stage_authorization_suspend(
     suspend_tcid = tool_calls_dict[tool_index]['id'] if tool_index < len(tool_calls_dict) else None
     if not suspend_tcid:
         return
+    selection = runner._bound_thinking_selection()  # pyright: ignore[reportPrivateUsage] -- same product module
+    if selection:
+        marker = {**marker, "run_id": selection["run_id"], run_thinking.FIELD: selection}
     runner.runtime.mark_session_suspended(runner.session, marker)
     # 手机提醒：safety 与 ask 早就有 need_confirm 推送，授权类（批量标题 / 档 B 对话访问）一直没有
     # —— 用户在手机上对"agent 等你授权"完全无感。这是对称性漏洞而非设计选择，这里补齐。
@@ -520,6 +528,7 @@ async def stage_safety_review(
                 "parsed_tool_args": parsed_tool_args,
                 "safety_review": safety_review,
                 "run_id": (runner.chat_run_id or ""),
+                run_thinking.FIELD: runner._bound_thinking_selection(),  # pyright: ignore[reportPrivateUsage] -- same product module
                 "created_at": now,
                 "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
             })
@@ -643,6 +652,7 @@ class FlopsRunner(Runner):
         self.compute_text_generation_ms: Any = None
         self.timeline: Any = None
         self.thinking_strength_request: Any = None
+        self._thinking_selection: Optional[run_thinking.ThinkingSelection] = None
         self.bound_agent = ""
         self.model_for_user = ""
         self._responses_items: List[Dict[str, Any]] = []
@@ -677,6 +687,10 @@ class FlopsRunner(Runner):
         self._context_hard_drain_failed = False
         self._context_backfill = True
         self._context_projection_tokens: Optional[int] = None
+        self._context_usage_anchor: Optional[Dict[str, Any]] = None
+        self._context_usage_request: Optional[Dict[str, Any]] = None
+        self._context_usage_initialized = False
+        self._context_usage_last_emit = 0.0
         self._step_system_token_layers: Dict[str, int] = {
             "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
         }
@@ -697,6 +711,15 @@ class FlopsRunner(Runner):
         self._stream_finish_reason: Any = None
         self._last_step_usage: Any = None
         self._last_stream_usage_raw: Any = None
+        self._step_retry_count = 0
+        self._empty_completion_count = 0
+        self._attempt_serial = 0
+        self._attempt_active = False
+        self._attempt_recorded = False
+        self._attempt_visible = False
+        self._attempt_hosted = False
+        self._attempt_evidence: Dict[str, Any] = {}
+        self._step_failed_attempts: List[Dict[str, Any]] = []
         # 每个 Runner（即每个 chat run）独占一个 prefill task；绝不放模块全局，避免
         # 多会话互相串信号。on_loop_start 建立（run 刚起、还没进 _assemble_run_context
         # 那段准备之前），首个实质模型增量/收尾/取消都会回收。
@@ -808,6 +831,9 @@ class FlopsRunner(Runner):
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
         await self._stop_prefill_progress()
+        if self._attempt_active:
+            self._record_llm_attempt("cancelled" if status is RunStatus.STOPPED else "abandoned")
+        await self._publish_context_usage(persist=True)
         self._reset_step_contexts()
         if getattr(self, "_session_log", None) is not None:
             try:
@@ -931,7 +957,7 @@ class FlopsRunner(Runner):
 
         # 对话内上下文压缩（可选）：与逐条 messages 共存，仅影响下方 LLM 投影。
         # 软上限：超过则异步派发压缩（已有任务则跳过）；硬上限：须排空压缩后再调主模型。
-        main_model_for_compress = get_conversation_model(self.user_id, conversation)
+        main_model_for_compress = self._run_model()
         self.main_model_for_compress = main_model_for_compress
         # system 只建一次：run 开始按本步事实预建，量出尺寸给下面的压缩规划用，首步
         # _prepare_step 直接复用（以前这里为量尺寸另拼一整套、含若干 Redis 读）。
@@ -1069,6 +1095,17 @@ class FlopsRunner(Runner):
             messages = durable_input.deliver(item, session=self.session,
                 key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user,
                 run_id=self.chat_run_id)
+            if messages and getattr(self, "_thinking_selection", None) is not None:
+                # This input was admitted transactionally for this run. A queued
+                # choice takes effect now, not when some later UI value changes.
+                fields: Dict[str, Any] = messages[0].get("metadata") or {}
+                selection = run_thinking.ThinkingSelection.load(fields.get(run_thinking.FIELD))
+                if selection is None or selection.input_id != item["client_msg_id"]:
+                    selection = run_thinking.capture(
+                        get_conversation_model(self.user_id, self.session.meta), fields,
+                        input_id=item["client_msg_id"],
+                    )
+                self._select_thinking(selection)
             if messages:
                 return messages
             if client_msg_id is not None:
@@ -1101,7 +1138,7 @@ class FlopsRunner(Runner):
 
     async def _prepare_step(self) -> None:
         """步顶产品态刷新（inline 14225-14293 + 14493-14556 等价）。"""
-        self.model_for_user = get_conversation_model(self.user_id, self.session.meta)
+        self.model_for_user = self._run_model()
         # 每步计时复位（inline 14244-14252）
         self._ts_await_marked = False
         self._ts_first_chunk_marked = False
@@ -1116,6 +1153,8 @@ class FlopsRunner(Runner):
         self._timing_stream_emitted = False
         # 每步文本/思考累积复位（inline 14644-14648）
         self._reset_stream_state()
+        self._step_retry_count = self._empty_completion_count = self._attempt_serial = 0
+        self._step_failed_attempts = []
         self._dispatch_slot = 0
         self._in_dispatch = False
         # 会话级字段刷新 + 可用工具（inline 14254-14293）
@@ -1505,6 +1544,8 @@ class FlopsRunner(Runner):
                 self.settle_dispatches()
             except Exception:
                 pass
+        if _save_ok:
+            await self._publish_context_usage(persist=True)
         for _te in _drained_te:
             await self.emit(task_event_injection_sse(_te["task_event"], content=_te.get("content")))
         for _inj in _drained_inj:
@@ -1550,6 +1591,8 @@ class FlopsRunner(Runner):
                 self.conversation_id, {"updated_at": datetime.now().isoformat()}, owner_id=self.user_id,
             )
         )
+
+        await self._publish_context_usage(persist=True)
 
     def _refresh_meta_from_database(self) -> None:
         """只读刷新 ``self.session.meta``：把 database 上已有的非 messages
@@ -2175,7 +2218,6 @@ class FlopsRunner(Runner):
         self.resume_user_interaction = req.resume_user_interaction
         self.background_trigger = req.background_trigger
         self.send_queue_trigger = req.send_queue_trigger
-        self.thinking_strength_request = req.thinking_strength
         self.usage_stats_at_request_start = self.session.meta.get("usage_stats")
         self.ask_poll = self._ask_poll
         self.ask_timeout_result = {
@@ -2196,6 +2238,56 @@ class FlopsRunner(Runner):
             _session_log_opener(self.user_id, self.conversation_id)
             if _session_log_opener is not None else None
         )
+        self._bind_thinking_selection()
+
+    def _run_model(self) -> str:
+        selection = getattr(self, "_thinking_selection", None)
+        return selection.model if selection is not None else get_conversation_model(self.user_id, self.session.meta)
+
+    def _select_thinking(self, selection: run_thinking.ThinkingSelection) -> None:
+        self._thinking_selection = selection
+        self.thinking_strength_request = selection.requested
+        self.model_for_user = selection.model
+        saver = getattr(self.runtime.run_store, "save_thinking_selection", None)
+        if saver is not None:
+            saver(self.chat_run_id, self.user_id, self.conversation_id, selection.dump())
+
+    def _bound_thinking_selection(self) -> Dict[str, Any]:
+        selection = getattr(self, "_thinking_selection", None)
+        return selection.bound(self.user_id, self.conversation_id, self.chat_run_id) if selection is not None else {}
+
+    def _bind_thinking_selection(self) -> None:
+        req = self.context
+        marker: Dict[str, Any] = self.session.meta.get(self.session.suspended_field) or {}
+        source_run = (req.internal_resume_run_id if req.internal_resume else
+                      str(marker.get("run_id") or "") if req.resume_user_interaction else "")
+        selection = None
+        source = "new_request"
+        if source_run:
+            selection, source = run_thinking.restore(
+                store=self.runtime.run_store, user_id=self.user_id, conversation_id=self.conversation_id,
+                run_id=source_run, messages=self.session.messages, marker=marker,
+            )
+        elif self.send_queue_trigger:
+            item = durable_inbound.next_input(self.user_id, self.conversation_id)
+            if item is not None:
+                fields: Dict[str, Any] = item["payload"].get("metadata") or {}
+                selection = run_thinking.ThinkingSelection.load(fields.get(run_thinking.FIELD))
+                if selection is not None and selection.input_id != item["client_msg_id"]:
+                    selection = None
+                source = "accepted_input"
+        if selection is None:
+            resuming = req.internal_resume or req.resume_user_interaction
+            if resuming:
+                source = "unverifiable_original_choice"
+                logger.warning("RUN_THINKING_FALLBACK run=%s source_run=%s reason=%s; using existing model default",
+                               self.chat_run_id, source_run, source)
+            selection = run_thinking.capture(
+                get_conversation_model(self.user_id, self.session.meta), {} if resuming else req.body,
+            )
+        self._select_thinking(selection)
+        logger.info("RUN_THINKING_BOUND run=%s source_run=%s source=%s model=%s requested=%s",
+                    self.chat_run_id, source_run, source, selection.model, selection.requested)
 
     def _prelude_frames(self) -> List[str]:
         """订阅流首帧（原 server 侧 helper 收编）。普通 run：v2_run（可重连的
@@ -2266,6 +2358,7 @@ class FlopsRunner(Runner):
         """挂起标记多记两样：``questions`` 顶层复制（客户端 GET 待答问题的回落读它）、
         ``msg_count_at_suspend``（挂起后有新消息即视同放弃的自愈基线）。"""
         marker = super().interaction_marker(call, index, req)
+        marker[run_thinking.FIELD] = self._bound_thinking_selection()
         if req.kind == "ask_user_question":
             marker["questions"] = list(req.payload.get("questions") or [])
         marker["msg_count_at_suspend"] = len([m for m in self.chat_messages if isinstance(m, dict)])  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
@@ -2465,6 +2558,80 @@ class FlopsRunner(Runner):
                 self._responses_history[key] = native
         return projected
 
+    async def _publish_context_usage(
+        self, *, wire: Optional[List[Dict[str, Any]]] = None,
+        tools: Optional[List[Any]] = None, partial: bool = False, persist: bool = False,
+    ) -> None:
+        """One numeric display snapshot; never a budget decision or a provider call."""
+        if not self.model_for_user or not getattr(self, "_step_system_content", None):
+            return
+        try:
+            if not self._context_usage_initialized:
+                self._context_usage_anchor = context_usage.saved_anchor(
+                    self.session.meta, self.user_id, self.conversation_id,
+                )
+                self._context_usage_initialized = True
+            history = list(self.chat_messages)
+            if partial and self.stream_acc is not None:
+                acc = self.stream_acc
+                if acc.text or acc.reasoning or acc.tool_calls():
+                    message: Dict[str, Any] = {"role": "assistant", "content": acc.text}
+                    if acc.reasoning:
+                        message["reasoning_content"] = acc.reasoning
+                    if acc.tool_calls():
+                        message["tool_calls"] = self._tool_calls_to_dict(acc.tool_calls())
+                    self._mark_reasoning_kind(message)
+                    history.append(message)
+            active_tools = tools if tools is not None else list(self.available_tools or [])
+            observation: Dict[str, Any] = self._context_usage_request or self.session.meta.get(context_usage.SNAPSHOT_KEY) or self._context_usage_anchor or {}
+            projection_unverified = wire is None and bool(observation.get("requires_final_wire"))
+            if wire is None:
+                wire = await asyncio.to_thread(
+                    context_usage.project_display_wire, self.session.meta, history,
+                    model_id=self.model_for_user, system=self._step_system_content,
+                    tools=active_tools, primary_tokens=int(self.primary_tok or 0),
+                    tools_tokens=int(self.tools_tok or 0),
+                    backfill=getattr(self, "_context_backfill", True),
+                    pending=partial or bool(self._in_dispatch),
+                    primary_chars=int(self.primary_cc or 0), tools_chars=int(self.tools_cc or 0),
+                    projection_model=self.main_model_for_compress,
+                    inject_zwsp=bool(self.inject_zwsp_user_for_llm),
+                )
+            snapshot = await asyncio.to_thread(
+                context_usage.build_snapshot, user_id=self.user_id, conversation_id=self.conversation_id,
+                model_id=self.model_for_user, run_id=self.chat_run_id or "", request_id=self.request_id,
+                step=int((self._context_usage_request or {}).get("step") or self.step + 1),
+                meta=self.session.meta, messages=self.chat_messages,
+                wire=wire, tools=active_tools, anchor=self._context_usage_anchor, streaming=partial or not persist,
+                projection_unverified=projection_unverified,
+            )
+            snapshot["requires_final_wire"] = bool(observation.get("requires_final_wire"))
+            if persist:
+                db = getattr(self.runtime, "database", None)
+                if db is not None:
+                    stored_count = await asyncio.to_thread(
+                        functools.partial(db.count_messages, self.conversation_id, owner_id=self.user_id),
+                    )
+                    if stored_count != len(self.chat_messages):
+                        # Error/finalize can run before pending messages were saved.
+                        # A numeric snapshot must not certify uncommitted history.
+                        snapshot.update(basis="unknown", current_tokens=None, estimated_added_tokens=None,
+                                        estimated=True, reason="history_changed", streaming=False)
+                    await asyncio.to_thread(functools.partial(
+                        db.patch_meta, self.conversation_id, {context_usage.SNAPSHOT_KEY: snapshot}, owner_id=self.user_id,
+                    ))
+                self.session.meta[context_usage.SNAPSHOT_KEY] = snapshot
+            public = context_usage.context_usage_for_api(
+                self.session.meta, user_id=self.user_id, conversation_id=self.conversation_id,
+                selected_model_id=self.model_for_user, snapshot=snapshot, live=True,
+            )
+            await self.emit(_ev.ProductEvent('context_usage', {
+                'type': 'context_usage', 'conversation_id': self.conversation_id,
+                'run_id': self.chat_run_id or '', 'context_usage': public,
+            }, ensure_ascii=False))
+        except Exception as exc:
+            logger.debug("[%s] context usage display skipped: %s", self.request_id, type(exc).__name__)
+
     @override
     @request_capture.capture_build_request
     async def build_request(self) -> Dict[str, Any]:
@@ -2657,13 +2824,15 @@ class FlopsRunner(Runner):
         _stream_kw = dict(_lm_kw)
         _stream_kw.update(stream_extra_kwargs_for_usage(model_for_user))
         _measured_caps = get_model_vision_capabilities(model_for_user)
-        _thinking_kw = thinking_kwargs_smart(
+        selection = getattr(self, "_thinking_selection", None)
+        _thinking_kw = selection.kwargs() if selection is not None else thinking_kwargs_smart(
             model_for_user,
             user_strength=self.thinking_strength_request,
             measured=_measured_caps,
         )
         _thk_label = (
-            self.thinking_strength_request
+            _thinking_kw.get("reasoning_effort")
+            or self.thinking_strength_request
             or (default_thinking_strength_for_model(model_for_user, measured=_measured_caps) or "off")
         )
         logger.info(
@@ -2723,6 +2892,18 @@ class FlopsRunner(Runner):
                 "has_tool_call_id": bool(m.get("tool_call_id")),
             } for m in call_messages[-4:]],
         }, ensure_ascii=False))
+        try:
+            self._context_usage_request = context_usage.observe_wire(
+                call_messages, _tools_for_request, model_id=model_for_user,
+                run_id=self.chat_run_id or "", request_id=request_id, step=step + 1, meta=self.session.meta,
+            )
+            self._context_usage_request["requires_final_wire"] = bool(
+                _emergency_trimmed_fields or self.reply_rescue
+                or context_usage.contains_embedded_image(call_messages)
+            )
+            await self._publish_context_usage(wire=call_messages, tools=_tools_for_request, persist=True)
+        except Exception as exc:
+            logger.debug("[%s] request usage observation skipped: %s", request_id, type(exc).__name__)
         if ":codex/" in (model_for_user or ""):
             from agent.llm_system.model_identity import owner_of
             if owner_of(model_for_user) != self.user_id:
@@ -2746,6 +2927,9 @@ class FlopsRunner(Runner):
                                 request_id=request_id, step=step + 1)
             if probe is not None:
                 _completion_kw[CACHE_DIAGNOSTIC_KWARG] = probe
+        # Runtime's retry loop includes stream opening and completion validation.
+        # Keep standalone callers' seam retry, but never multiply budgets here.
+        _completion_kw[MANAGED_RETRY_KWARG] = getattr(self.runtime, "llm_stream_retry", None) is not None
         return _completion_kw
 
     async def _start_prefill_progress(self) -> None:
@@ -2781,6 +2965,9 @@ class FlopsRunner(Runner):
         # Cancellation before usage arrives must not inherit the preceding call's usage.
         self.last_call_meta = dict(self.llm_call_identity)
         await self.emit(_ev.ProductEvent("llm_call_start", {"type": "llm_call_start"}))
+        self._attempt_serial += 1
+        self._attempt_active = True
+        self._attempt_recorded = False
         if self._prefill_started_at_run_start:
             self._prefill_started_at_run_start = False
             return
@@ -2820,6 +3007,69 @@ class FlopsRunner(Runner):
         except asyncio.CancelledError:
             pass
 
+    def _record_llm_attempt(self, outcome: str, exc: Optional[BaseException] = None) -> None:
+        if self._attempt_recorded:
+            return
+        self._attempt_recorded = True
+        self._attempt_active = False
+        evidence = getattr(exc, "response_diagnostics", None) if exc is not None else None
+        if not isinstance(evidence, dict):
+            evidence = self._attempt_evidence
+        evidence = cast(Dict[str, Any], evidence)
+        # Raw Responses counts distinguish absent usage from converter defaults.
+        raw = evidence["usage"] if "usage" in evidence else self._last_stream_usage_raw
+        usage = safe_usage(raw)
+        if self.usage_session is not None:
+            accounted = self._last_step_usage
+            if accounted is None:
+                accounted = parse_usage_mapping(usage) if usage else None
+            self.usage_session.add_step(self.model_for_user or "", accounted)
+        record: Dict[str, Any] = {
+            "run_id": self.chat_run_id, "step": self.step + 1,
+            "attempt": self._attempt_serial, "retries": self._step_retry_count,
+            "outcome": outcome, "model": self.model_for_user,
+            "finish_reason": self._stream_finish_reason, "usage": usage or None,
+            "response": evidence,
+        }
+        logger.info("[%s] LLM_ATTEMPT_END %s", self.request_id, json.dumps(record, ensure_ascii=False))
+        if outcome != "completed":
+            self._step_failed_attempts.append(record)
+            self._step_failed_attempts = self._step_failed_attempts[-8:]
+
+    @override
+    async def validate_stream_completion(self, acc: StreamAccumulator) -> None:
+        await self._stop_prefill_progress()
+        if self.run.stop_requested:
+            return
+        calls = acc.tool_calls()
+        if self._attempt_hosted and not acc.text.strip() and not any(c.function.name for c in calls):
+            self._record_llm_attempt("hosted_without_answer")
+            raise UnusableLLMResponseError(f"模型已开始服务端工具，但未返回可展示回答；为避免重复执行，本次未自动重试。诊断请求 ID：{self.request_id}")
+        if acc.text.strip() or acc.reasoning.strip() or any(c.function.name for c in calls):
+            return  # Visible reasoning-only replies still use the existing rescue.
+        logger.error("[%s] LLM_STEP_END %s", self.request_id, json.dumps({
+            "run_id": self.chat_run_id, "step": self.step + 1, "empty": True,
+            "content_chars": len(acc.text), "reasoning_chars": len(acc.reasoning),
+            "tool_calls": len(calls), "finish_reason": self._stream_finish_reason,
+            "usage": safe_usage(self._last_stream_usage_raw)}, ensure_ascii=False))
+        self._record_llm_attempt("unusable" if self._attempt_visible or calls else "empty")
+        request = f"诊断请求 ID：{self.request_id}"
+        if self._attempt_hosted:
+            raise UnusableLLMResponseError(f"模型已开始服务端工具，但未返回可展示回答；为避免重复执行，本次未自动重试。{request}")
+        if self._attempt_visible or calls:
+            raise UnusableLLMResponseError(f"模型返回了不完整或不可用的内容/工具调用；已输出的尝试不作空响应重放。{request}")
+        self._empty_completion_count += 1
+        prefix = "模型返回空响应，未收到可展示正文、思考摘要或工具调用"
+        if self._step_retry_count:
+            prefix = (f"模型连续返回空响应，已重试{self._step_retry_count}次"
+                if self._empty_completion_count == self._step_retry_count + 1
+                else f"模型本次返回空响应，本步已重试{self._step_retry_count}次")
+        items = cast(List[Any], self._attempt_evidence.get("output_items") or [])
+        opaque = any(isinstance(v, dict) and bool(cast(Dict[str, Any], v).get("encrypted_chars", 0)) for v in items)
+        note = "（上游返回了不可展示的推理状态，不等于没有生成 token）" if opaque else ""
+        raise EmptyLLMResponseError(f"{prefix}{note}。{request}",
+            retryable=self._empty_completion_count < 3 and self._step_retry_count < 2)
+
     @override
     async def on_stream_end(self) -> None:
         """流结束：本步 usage 记账 + assistant 消息的 metadata.llm。"""
@@ -2833,9 +3083,7 @@ class FlopsRunner(Runner):
             else None
         )
         model = self.model_for_user or ""
-        tracker = self.usage_session
-        if tracker is not None:
-            tracker.add_step(model, usage)
+        self._record_llm_attempt("completed")
         mark = self.mark_timing
         timings: Dict[str, Any] = self.step_timings or {}
         if not self._ts_step_end_marked and (
@@ -2872,6 +3120,12 @@ class FlopsRunner(Runner):
             await self.emit(_ev.ProductEvent("llm_call_end", {
                 "type": "llm_call_end", "metadata": {"llm": dict(self.last_call_meta)},
             }))
+        if self._context_usage_request is not None:
+            anchor = context_usage.anchor_with_usage(self._context_usage_request, self._last_stream_usage_raw)
+            if anchor is not None:
+                self._context_usage_anchor = anchor
+                self._context_usage_initialized = True
+            await self._publish_context_usage(partial=True)
         empty = not (self.assistant_text or "").strip() and not (self.reasoning_text or "").strip() and not self.tool_calls
         record = {
             "run_id": self.chat_run_id, "step": self.step + 1, "model": model,
@@ -2883,12 +3137,8 @@ class FlopsRunner(Runner):
         (logger.error if empty else logger.info)(
             "[%s] LLM_STEP_END %s", self.request_id, json.dumps(record, ensure_ascii=False),
         )
-        if empty:
-            # The framework's silent-reply rescue handles reasoning-only replies.
-            # A completely empty result must surface through FAILED/Error, not DONE.
-            raise EmptyLLMResponseError(
-                f"模型调用结束，但未收到正文、思考或工具调用。本轮已标记失败。诊断请求 ID：{self.request_id}"
-            )
+        if self._step_failed_attempts:
+            cast(Dict[str, Any], self.last_call_meta)["retry_attempts"] = list(self._step_failed_attempts)
 
     @override
     async def after_tool(self, call: Any, result: Any) -> Any:
@@ -3008,7 +3258,7 @@ class FlopsRunner(Runner):
         self._tool_origin_device_id()
         conversation = self.session.meta
 
-        model_for_user = get_conversation_model(self.user_id, conversation)
+        model_for_user = self._run_model()
         self.model_for_user = model_for_user
         usage_session = ConversationUsageTracker(MODEL_PRICE_REFERENCE)
         self.usage_session = usage_session
@@ -3054,11 +3304,18 @@ class FlopsRunner(Runner):
             )
             _proj_l1["plaintext_available"] = True
             # 纯数字投影落库：E2E 只读 GET 无 K_conv 时据此快照直接回数字环。
-            # 随本 run 末尾保存一并落 Redis 根 meta + SQLite。每次发消息都刷新一次。
+            # 立即窄写 Redis 根 meta + SQLite，避免末尾 load_meta 将旧快照盖回内存。
             try:
                 _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
                 _proj_snap["as_of"] = datetime.now().isoformat()
                 conversation["context_projection_snapshot"] = _proj_snap
+                _proj_l1["as_of"] = _proj_snap["as_of"]
+                _db = getattr(self.runtime, "database", None)
+                if _db is not None:
+                    await asyncio.to_thread(
+                        functools.partial(_db.patch_meta,
+                            self.conversation_id, {"context_projection_snapshot": _proj_snap}, owner_id=self.user_id),
+                    )
             except Exception:
                 pass
             await self.emit(_ev.ProductEvent('context_projection_l1', {'type': 'context_projection_l1', 'conversation_id': self.conversation_id, 'context_projection_l1': _proj_l1}, ensure_ascii=False))
@@ -3083,6 +3340,11 @@ class FlopsRunner(Runner):
         _pfx = f"[{self.request_id}] {_time_offset(self.request_start_time)} "
         if isinstance(exc, PreflightError):
             self._error_message = str(exc)
+            return self._error_message
+        self._record_llm_attempt("failed", exc)
+        if isinstance(exc, UnusableLLMResponseError):
+            self._error_message = str(exc)
+            logger.error("[%s] 错误归类: empty_or_unusable_completion — %s", self.request_id, self._error_message)
             return self._error_message
         import traceback
         # 诊断字段抽取与文案归类都是纯函数，见 llm_system.error_reporting
@@ -3132,6 +3394,11 @@ class FlopsRunner(Runner):
                 'type': 'step_timings_final', 'conversation_id': self.conversation_id,
                 'run_id': (self.chat_run_id or ""), 'timings': self.timings_final,
             }))
+        if tname in ("TextDelta", "ReasoningDelta", "ToolCallArgsDelta"):
+            now = time.monotonic()
+            if now - self._context_usage_last_emit >= 1.0:
+                self._context_usage_last_emit = now
+                await self._publish_context_usage(partial=True)
         return event
 
     @override
@@ -3166,6 +3433,38 @@ class FlopsRunner(Runner):
         self._last_stream_usage_raw = None
         self._responses_items = []
         self._responses_display = []
+        self._attempt_evidence = {}
+        self._attempt_visible = self._attempt_hosted = self._attempt_recorded = False
+
+    @override
+    async def on_llm_steer(self) -> None:
+        """Discard only the replaced attempt, after its HTTP stream has closed.
+
+        Durable admission and frozen thinking selection use append_arrivals's
+        existing path. No fake assistant, retry budget or provider usage is added.
+        """
+        await self._stop_prefill_progress()
+        if self._attempt_active:
+            self._record_llm_attempt("steer_cancelled")
+        self._reset_stream_state()
+        self.last_call_meta = None
+        self._context_usage_request = None
+        await self.emit(_ev.ProductEvent('llm_attempt_reset', {
+            'type': 'llm_attempt_reset', 'reason': 'steer', 'scope': 'reasoning',
+        }))
+        arrivals = self._step_arrivals
+        self._step_arrivals = []
+        await self.persist()
+        for message in arrivals:
+            fields = cast(Dict[str, Any], message.get('metadata') or {})
+            await self.emit(_ev.ProductEvent('user_injection', {
+                'type': 'user_injection', 'content': message.get('content'),
+                'arrival': 'injection', 'metadata': fields,
+                '_msg_id': message.get('_msg_id'),
+                'client_msg_id': fields.get('client_msg_id'),
+            }, ensure_ascii=False))
+        # build_request now recalculates the next-wire projection and observation
+        # using the admitted history, bound model and original per-input effort.
 
     @override
     async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:
@@ -3179,6 +3478,11 @@ class FlopsRunner(Runner):
         计时打点不复位：step_timings 记的是本步整体，重试耗时不污染首次 TTFT。
         """
         await self._stop_prefill_progress()
+        self._record_llm_attempt("retry", exc)
+        self._step_retry_count = attempt
+        # Web and Desktop already understand this idempotent step rollback;
+        # keep llm_retrying for retry status and older clients as well.
+        await self.emit(_ev.ProductEvent("v2_step_rollback", {"type": "v2_step_rollback"}))
         self._reset_stream_state()
         # A cancellation during retry backoff must not persist the discarded attempt.
         self.stream_acc = None
@@ -3189,6 +3493,8 @@ class FlopsRunner(Runner):
             except Exception:
                 logger.exception(f"[{self.request_id}] llm stream retry: tts abort failed")
             self.tts_synth = None
+        if self.call_messages:
+            await self._publish_context_usage(wire=self.call_messages)
 
     @override
     async def on_chunk(self, chunk: StreamChunk) -> None:
@@ -3201,7 +3507,16 @@ class FlopsRunner(Runner):
         （同帧带正文 + 并行工具分片 + 终止信息是常态），所以本钩子一帧可能被调多次：
         这里所有打点都**按通道各自幂等**，不能再靠"一帧调一次"的假设。
         """
+        if isinstance(chunk, (TextStreamChunk, ReasoningStreamChunk)) and chunk.text:
+            self._attempt_visible = True
+        if isinstance(chunk, ToolCallStreamChunk) and (chunk.id or chunk.name or chunk.arguments_delta):
+            self._attempt_visible = True
+        if isinstance(chunk, ReasoningEvidenceFinishChunk):
+            self._attempt_evidence = dict(chunk.response_diagnostics)
+            if not self._attempt_evidence and chunk.encrypted_content_chars:
+                self._attempt_evidence = {"output_items": [{"type": "reasoning", "encrypted_chars": chunk.encrypted_content_chars}]}
         if isinstance(chunk, ProviderStreamChunk):
+            self._attempt_hosted = self._attempt_hosted or chunk.commits_output
             display = {"event": chunk.event, **dict(chunk.data)}
             if chunk.event in ("hosted_tool", "citations"):
                 self._responses_display.append(display)
@@ -3689,6 +4004,7 @@ class FlopsRunner(Runner):
                     f"skill isMeta user 注入失败: {_skill_inj_err}"
                 )
         self._dispatch_slot = int((self._dispatch_slot or 0)) + 1
+        await self._publish_context_usage()
 
     @override
     async def on_cancelled(self) -> None:
@@ -3843,6 +4159,7 @@ class FlopsRunner(Runner):
     async def on_loop_end(self) -> None:
         """run 收尾：最终落库/usage_runs/标题 agent（_finish_run）→ usage 帧（终帧之前）。"""
         await self._finish_run()
+        await self._publish_context_usage(persist=True)
         final_conversation = (self.final_conversation
                               or self.session.meta or {})
         try:

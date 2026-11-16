@@ -1,0 +1,53 @@
+.oauth-dialog-backdrop { position: fixed; inset: 0; z-index: 10040; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgb(0 0 0 / 42%); }
+.oauth-dialog { position: relative; width: 100%; max-width: 448px; max-height: calc(100dvh - 48px); overflow-y: auto; box-sizing: border-box; background: var(--color-bg, #fff); color: var(--color-text, #111); padding: 32px; border: 1px solid var(--color-border, #e5e5e5); border-radius: 16px; box-shadow: 0 24px 80px rgb(0 0 0 / 22%); outline: none; }
+.oauth-dialog-close { position: absolute; top: 12px; left: 12px; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--color-text-muted, #525252); cursor: pointer; }
+.oauth-dialog-close:hover { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text, #111); }
+.oauth-dialog-header { padding-top: 28px; }
+.oauth-dialog-eyebrow { margin: 0 0 9px; color: var(--color-text-muted, #525252); font-size: 12px; line-height: 1.5; }
+.oauth-dialog-header h2 { margin: 0 0 10px; font-size: 25px; line-height: 1.25; font-weight: 600; letter-spacing: -.025em; }
+.oauth-dialog-title { display: flex; align-items: center; gap: 9px; }
+.oauth-dialog-title svg { flex: 0 0 auto; }
+.oauth-dialog-header #oauth-dialog-description { margin: 0; color: var(--color-text-muted, #525252); font-size: 14px; line-height: 1.7; }
+.oauth-dialog-steps { display: flex; gap: 28px; margin: 26px 0; padding: 0 0 18px; border-bottom: 1px solid var(--color-border, #e5e5e5); list-style: none; }
+.oauth-dialog-steps li { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--color-text-muted, #525252); }
+.oauth-dialog-steps li[aria-current] { color: var(--color-text, #111); font-weight: 600; }
+.oauth-dialog-steps span { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; font-variant-numeric: tabular-nums; }
+.oauth-dialog-initial { margin: 0 0 22px; color: var(--color-text-body, #262626); font-size: 14px; line-height: 1.7; }
+.oauth-dialog-callback label { display: block; margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+.oauth-dialog-callback textarea { display: block; width: 100%; box-sizing: border-box; min-height: 108px; padding: 12px; border: 1px solid var(--color-border-strong, #d4d4d4); border-radius: 8px; background: var(--color-bg, #fff); color: var(--color-text, #111); font: inherit; font-size: 13px; line-height: 1.6; resize: vertical; overflow-wrap: anywhere; }
+.oauth-dialog-callback textarea::placeholder { color: var(--color-text-muted, #525252); }
+.oauth-dialog-hint { margin: 10px 0 0; font-size: 12px; line-height: 1.7; color: var(--color-text-muted, #525252); }
+.oauth-dialog-secondary { display: flex; flex-wrap: wrap; gap: 18px; margin: 15px 0 20px; }
+.oauth-dialog-secondary a, .oauth-dialog-secondary button, .oauth-dialog-text-button { padding: 2px 0; border: 0; background: none; color: var(--color-text-muted, #525252); font: inherit; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.oauth-dialog-primary { display: block; width: 100%; min-height: 44px; padding: 11px 18px; border: 1px solid var(--color-text, #111); border-radius: 8px; background: var(--color-text, #111); color: var(--color-bg, #fff); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.oauth-dialog-primary:disabled { opacity: .45; cursor: default; }
+.oauth-dialog :is(button,a,textarea):focus-visible { outline: 2px solid var(--color-text, #111); outline-offset: 3px; }
+.oauth-dialog-feedback p { margin: 0 0 14px; font-size: 12px; line-height: 1.6; color: var(--color-text-muted, #525252); overflow-wrap: anywhere; }
+.oauth-dialog-feedback [role=alert] { color: var(--color-danger, #b91c1c); }
+.oauth-dialog-note { margin: 22px 0 0; padding-top: 16px; border-top: 1px solid var(--color-border, #e5e5e5); color: var(--color-text-muted, #525252); font-size: 11px; line-height: 1.7; }
+.oauth-dialog-success { margin: 18px 0; }
+.oauth-dialog-success p { margin: 12px 0 0; font-size: 14px; line-height: 1.7; }
+.oauth-dialog-account { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.oauth-dialog:not(:has(.oauth-dialog-steps)) .oauth-dialog-feedback { margin-top: 22px; }
+.oauth-dialog-success .oauth-dialog-text-button { margin-top: 10px; }
+.oauth-provider-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin: 0 0 22px; }
+.oauth-provider-secondary { display: flex; flex-wrap: wrap; gap: 20px; }
+.oauth-provider-actions button { border: 0; padding: 3px 0; background: none; color: var(--color-text, #111); font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.oauth-provider-actions button:disabled { opacity: .5; cursor: default; }
+.oauth-provider-actions [role=alert] { color: var(--color-danger, #b91c1c); font-size: 12px; line-height: 1.6; }
+@media (max-width: 480px) {
+  .oauth-dialog-backdrop { padding: 16px; }
+  .oauth-dialog { padding: 26px 22px; max-height: calc(100dvh - 32px); border-radius: 12px; }
+  .oauth-dialog-header h2 { font-size: 23px; }
+  .oauth-dialog-steps { gap: 24px; margin: 22px 0; }
+}
+
+/* A nested confirmation uses the shared modal without inheriting its legacy light theme. */
+.oauth-disconnect-confirm.confirm-dialog-overlay { z-index: 10050; }
+.oauth-disconnect-confirm .confirm-dialog-modal { background: var(--color-bg, #fff); color: var(--color-text, #111); border: 1px solid var(--color-border, #e5e5e5); border-radius: 12px; }
+.oauth-disconnect-confirm :is(.confirm-dialog-title,.confirm-dialog-message) { color: inherit; }
+.oauth-disconnect-confirm :is(.confirm-dialog-header,.confirm-dialog-footer) { border-color: var(--color-border, #e5e5e5); }
+.oauth-disconnect-confirm .confirm-dialog-button { border-radius: 6px; min-height: 40px; }
+.oauth-disconnect-confirm .confirm-dialog-button-cancel { background: var(--color-bg-muted, #f3f4f6); color: var(--color-text, #111); }
+.oauth-disconnect-confirm .confirm-dialog-button-confirm { background: var(--color-text, #111); color: var(--color-bg, #fff); }
+.oauth-disconnect-confirm button:focus-visible { outline: 2px solid var(--color-text, #111); outline-offset: 3px; }

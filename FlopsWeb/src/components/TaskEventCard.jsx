@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import { ChevronDown, ExternalLink, Maximize2 } from 'lucide-react';
+import { ChevronDown, Cloud, ExternalLink, Maximize2 } from 'lucide-react';
 import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -62,6 +62,7 @@ export function formatTaskBytes(n) {
 /** subagent_kind → 人读标签。与服务端 subagent_start 的 agent_type 取值一一对应。 */
 const SUBAGENT_KIND_LABEL = {
   flops: 'Flops 对话',
+  grok: 'Grok X 研究',
   claude: 'Claude Code',
   cursor: 'Cursor',
   codex: 'Codex CLI',
@@ -163,6 +164,7 @@ export default function TaskEventCard({
   // 子 agent 完成事件字段（三种执行体同构：flops=云端对话，claude/cursor=执行端 CLI）
   const saKind = String(ev.subagent_kind || '').trim().toLowerCase();
   const saLabel = SUBAGENT_KIND_LABEL[saKind] || '子 agent';
+  const saCloud = saKind === 'flops' || saKind === 'grok';
   const saSession = String(ev.session_id || ev.child_conversation_id || '').trim();
   // 结论摘要：flops 走 summary（末条 assistant），CLI 走 result_text（stream-json 文本块拼接）
   const saConclusion = String(ev.summary || ev.result_text || '').trim();
@@ -270,8 +272,7 @@ export default function TaskEventCard({
           agentType: saKind,
           sessionId: saSession,
           title: saLabel,
-          deviceId: ev.device_id,
-          cwd: ev.agent_cwd || ev.cwd,
+          ...(saCloud ? {} : { deviceId: ev.device_id, cwd: ev.agent_cwd || ev.cwd }),
         });
       }}
     >
@@ -340,6 +341,7 @@ export default function TaskEventCard({
       )}
       <span className="task-event-title">{title}</span>
       <span className="task-event-desc">{desc}</span>
+      {isSubagentDone && saCloud ? <span className="tool-card-executor-icon tool-card-cloud-agent"><Cloud size={12} aria-hidden="true" /><span>云端 Agent</span></span> : null}
       <span className="task-event-status">{summary}</span>
       {hasHeadButtons ? null : headCaret}
     </button>
@@ -348,7 +350,7 @@ export default function TaskEventCard({
   // 有入口按钮时：head(标题…摘要, flex:1) + 紧凑按钮组（打开原对话 / 查看对话 / 箭头，箭头最右）；
   // 否则头部原样。按钮组用 .task-event-actions 收拢（小间距），与 head 之间由 headrow 的 gap 拉开。
   const headBlock = hasHeadButtons ? (
-    <div className="task-event-headrow">
+    <div className="task-event-headrow" data-cloud-agent={isSubagentDone && saCloud || undefined}>
       {head}
       <span className="task-event-actions">
         {openBtn}
@@ -412,9 +414,9 @@ export default function TaskEventCard({
       <TaskEventField label="session_id" value={saSession} mono />
       <TaskEventField label="task_id" value={ev.task_id} mono />
       <TaskEventField label="模型" value={ev.model} mono />
-      <TaskEventField label="cwd" value={ev.agent_cwd || ev.cwd} mono />
+      {!saCloud ? <TaskEventField label="cwd" value={ev.agent_cwd || ev.cwd} mono /> : null}
       <TaskEventField label="log" value={logVal} mono />
-      <TaskEventField label="device_id" value={ev.device_id} mono />
+      {!saCloud ? <TaskEventField label="device_id" value={ev.device_id} mono /> : null}
       <TaskEventField label="完成时间" value={ev.observed_at || ev.ended_at} />
     </>
   ) : (

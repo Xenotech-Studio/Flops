@@ -567,6 +567,9 @@ from agent.llm_system.responses_backend import (
     backend_for_completion_kwargs as _responses_backend_for_kwargs,
     open_responses_stream as _responses_open_stream,
 )
+from agent.llm_system import xai_responses as _xai_responses
+from agent.llm_system import x_research as _x_research
+from agent.conversation_system import x_research_service as _x_research_service
 from agent.llm_system.vision_caps import (
     VISION_CAP_RESPONSE_KEY as _VISION_CAP_RESPONSE_KEY,
     get_model_vision_capabilities as _get_model_vision_capabilities,
@@ -791,6 +794,7 @@ _ADMIN_VISION_TEST_KIND_TO_ROW_BRANCH: Dict[str, str] = {
     "basic_text": "basic",
     "image_understanding": "image",
     "text_reading": "text",
+    "thinking": "thinking",
     "thinking_adaptive": "thinkingBoth",
     "thinking_disabled": "thinkingDisabled",
 }
@@ -1038,7 +1042,7 @@ async def _discover_subagent_models_on_device(
     *, query_task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     from agent.tools.subagent.api import discover_subagent_models, discovery_failure
-    if agent_type == "flops":
+    if agent_type in ("flops", "grok"):
         return await discover_subagent_models(agent_type=agent_type, user_id=user_id, refresh=refresh)
     if not device_id:
         return discovery_failure(agent_type, device_id, "executor_not_selected")
@@ -1550,6 +1554,28 @@ async def _execute_via_executor(
             "无需等待；你可以继续完成后续工作，或结束本轮对话。任务完成后会主动通知。"
         )
     return result
+def _grok_research_services() -> _x_research_service.ResearchServices:
+    def resolve_key(user: str, parent: str, child: str, meta: Dict[str, Any], scope: str) -> Optional[bytes]:
+        if parent == child:
+            from agent.crypto_system.crypto_context import get_active_kconv
+            return get_active_kconv()
+        return (_get_encrypted_child_kconv(user, child, meta)
+                or _read_authorized_conversation_kconv(user, parent, child, scope))
+
+    async def child_spawned(user: str, parent: str, child: str) -> None:
+        await _inbox_sse_broadcast_line(user, "data: " + json.dumps({
+            "type": "subagent_child_spawned", "child_conversation_id": child,
+            "parent_conversation_id": parent}, ensure_ascii=False) + "\n\n")
+
+    return _x_research_service.ResearchServices(
+        runtime=runtime, redis=redis_client_user, serialize=to_sse, resolve_key=resolve_key,
+        store_child_key=_store_child_kconv_in_spawner,
+        stash_parent=lambda child, parent: _stash_spawner_keys_for_subagent(child, spawner_conversation_id=parent),
+        publish=_publish_cloud_background, child_spawned=child_spawned,
+        read_conversation=_flops_read_conversation_or_authorize,
+    )
+
+
 async def _execute_via_executor_inner(
     tool_call: Any,
     *,
@@ -1573,9 +1599,20 @@ async def _execute_via_executor_inner(
     # 就近校验。continue 不再隐式继承会话原 track（隐式继承有状态、易断链——实测"按后台跑却无后台
     # 标识/按钮"就是继承读到空 track 退回同步所致）：改为显式必填，缺省直接报错、由 agent 显式给出。
     if function_name in SUBAGENT_TOOL_NAMES:
+        if _subagent_agent_type(arguments) in ("flops", "grok") and isinstance(arguments, dict):
+            # Cloud tools never select an executor, even when stale clients/model
+            # arguments contain malformed or offline device/cwd values.
+            arguments = {k: v for k, v in cast(Dict[str, Any], arguments).items()
+                         if k not in ("executor", "device_id", "cwd")}
         _track_err = validate_subagent_title(function_name, arguments) or validate_subagent_track(function_name, arguments)
         if _track_err is not None:
             return {"success": False, "error_code": "invalid_arguments", "error": _track_err, "delivery": {"status": "not_delivered"}, "tool_name": function_name}
+        if _subagent_agent_type(arguments) == "grok":
+            return await _x_research_service.execute(
+                function_name, cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {},
+                user_id=user_id, parent_id=conversation_id, services=_grok_research_services(),
+                message_id=str(ctx.tool_call_id if ctx is not None else (cast(Dict[str, Any], tool_call).get("id") if isinstance(tool_call, dict) else getattr(tool_call, "id", "")) or ""),
+            )
         if _subagent_agent_type(arguments) == "flops":
             return await _execute_flops_subagent(
                 function_name=function_name,
@@ -2928,6 +2965,13 @@ class _FlopsLLMStreamClient:
         DeepSeek、智谱 Coding Plan）按 sentinel 分流，协议转换层自己就产四型。下游（观测、框架累积器、
         ``FlopsRunner.on_chunk``）只见四型。
         """
+        _xai_request = completion_kwargs.get(_RESPONSES_BACKEND_KWARG) == "xai"
+        if _xai_request:
+            _xai_responses.authorize_completion(completion_kwargs)
+        else:
+            _x_research.reject_chat_use(str(completion_kwargs.get("model") or ""))
+        managed_retry = completion_kwargs.pop("_flops_retry_managed", False) is True
+        max_attempts = 1 if managed_retry else self._MAX_ATTEMPTS
         self._sanitize_wire(completion_kwargs)
         _backend = _responses_backend_for_kwargs(completion_kwargs)
         completion_kwargs.pop(_RESPONSES_BACKEND_KWARG, None)  # sentinel 绝不透传给任何后端
@@ -2952,7 +2996,7 @@ class _FlopsLLMStreamClient:
             except asyncio.CancelledError:
                 raise
             except Exception as _err:
-                if _is_transient_llm_error(_err) and _attempt < self._MAX_ATTEMPTS:
+                if not _xai_request and _is_transient_llm_error(_err) and _attempt < max_attempts:
                     _bo = self._BACKOFFS[min(_attempt - 1, len(self._BACKOFFS) - 1)]
                     logging.getLogger("flops.llm.stream").warning(
                         "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs backend=%s type=%s status=%r cause=%r err=%r",
@@ -3488,6 +3532,19 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     """
     rid = meta.run_id
     log = logging.getLogger(__name__)
+    if redis_client_user is not None:
+        _research_meta = json.loads(redis_client_user.get(f"conversation:{meta.user_id}:{meta.conversation_id}") or "{}")
+        if _research_meta.get("subagent_kind") == "grok":
+            # A dispatched server-tool request may already be billed; process recovery never replays it.
+            if _chatv2_store is not None:
+                _chatv2_store.mark_finished(rid, status="failed")
+            if _research_meta.get("active_chat_v2_run_id") == rid:
+                patch_conversation_root_meta(redis_client_user, f"conversation:{meta.user_id}:{meta.conversation_id}",
+                    {"x_research_execution_status": "interrupted", "x_research_last_usage": _xai_responses.usage_details({})},
+                    remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"])
+            _x_research_service.release_claim(redis_client_user, meta.user_id, meta.conversation_id, rid)
+            await _conversation_run_finalize_notify(meta.user_id, meta.conversation_id, rid, "interrupted")
+            return
 
     # 从 keystash **peek** 回 K_conv / K_agent（仅加密对话有；非加密 peek 返回 None）。
     # 关键：用 peek（读不删）而非 take（读即 unlink）。reload 风暴下，本恢复进程可能在重做
@@ -4905,7 +4962,7 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
     spawner = str(cmeta.get("subagent_spawner_conversation_id") or "").strip()
     kind = str(cmeta.get("subagent_kind") or "").strip()
     track = str(cmeta.get("subagent_track") or "").strip()
-    if kind != "flops" or not spawner:
+    if kind not in ("flops", "grok") or not spawner:
         return  # 不是 flops 子 agent，无回收动作
 
     # 还有更多轮要跑（待发队列非空 / 仍有活跃 run）→ 本轮不算完成，等下轮落幕再回收
@@ -4946,6 +5003,8 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
         "circuit_break", "circuit_breaker", "llm_error", "exhausted", "timeout",
     }
     _flops_ok = str(reason or "").strip().lower() not in _FLOPS_FAIL_REASONS
+    if kind == "grok" and (reason == "stopped" or cmeta.get("x_research_execution_status") not in ("done", "incomplete")):
+        _flops_ok = False
     _flops_status = "done" if _flops_ok else "failed"
     from agent.tools.subagent.api import failure_fields, run_failure_from_chunks
     _model_failure: Dict[str, Any] = {}
@@ -4957,7 +5016,7 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
             _flops_status = "failed"
             _model_failure = failure_fields(await _enrich_subagent_model_failure(
                 {"agent_ok": False, "terminal_error": _terminal},
-                {"agent_type": "flops", "model": cmeta.get("model")}, user_id, spawner,
+                {"agent_type": kind, "model": cmeta.get("model")}, user_id, spawner,
             ))
 
     if _wait_revision != (get_subagent_session(redis_client_user, user_id, child_conversation_id) or {}).get("notification_revision"):
@@ -4985,7 +5044,7 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
                     if _chatv2_store else None)
     payload = {
         "kind": "subagent_done",
-        "subagent_kind": "flops",
+        "subagent_kind": kind,
         "session_id": child_conversation_id,
         "child_conversation_id": child_conversation_id,
         "origin_attribution": task_origin(user_id, spawner, child_conversation_id,
@@ -4998,6 +5057,8 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
         # 但不发 status="done"（正文不显示状态行，保持原简洁）；失败时都带上。
         "agent_ok": _flops_ok,
         **({} if _flops_ok else {"status": "failed", "reason": str(reason or "").strip()}),
+        **({"purpose": "x_research", "execution_status": cmeta.get("x_research_execution_status"),
+            "research_usage": cmeta.get("x_research_last_usage"), "search_performed": cmeta.get("x_research_search_performed", False)} if kind == "grok" else {}),
         "observed_at": datetime.now().isoformat(),
     }
     try:
@@ -6379,7 +6440,7 @@ async def test_tool(
     if tool_name == "subagent_list_models":
         kind = str(arguments.get("agent_type") or "")
         device = None
-        if kind != "flops":
+        if kind not in ("flops", "grok"):
             resolved = _resolve_executor_id(user_id, str(arguments.get("device_id") or ""))
             if not resolved.get("ok"):
                 raise HTTPException(status_code=400, detail="Select a registered executor device_id")
@@ -8645,6 +8706,12 @@ def _read_conversation_with_kconv(
         conv = None
     if not conv or (user_id and conv.get("user_id") != user_id):
         return None
+    # hybrid_store keeps product metadata nested; active run markers live in the
+    # current user's root metadata, not the SQLite conversation row.
+    _view_meta: Dict[str, Any] = {**(conv.get("meta") or {}), **conv}
+    _is_research_view = _view_meta.get("subagent_kind") == "grok" and _view_meta.get("purpose") == "x_research"
+    if _is_research_view and redis_client_user is not None:
+        _view_meta.update(json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}"))
     try:
         raw_messages = hybrid_store.get_conv_messages(conversation_id)
     except Exception:
@@ -8710,7 +8777,7 @@ def _read_conversation_with_kconv(
         #  - run_id → 按 run 分组气泡；kind/arrival → task_event / 用户穿插的内联块
         if include_full_messages:
             def _cap20k(v: Any) -> Any:
-                return v[:20000] if isinstance(v, str) and len(v) > 20000 else v
+                return v[:20000] if not _is_research_view and isinstance(v, str) and len(v) > 20000 else v
             _fm: Dict[str, Any] = {"role": mm.get("role"), "content": _cap20k(mm.get("content"))}
             for _pk in ("tool_calls", "tool_call_id", "run_id", "reasoning_seconds", "kind", "arrival"):
                 if mm.get(_pk) is not None:
@@ -8720,6 +8787,11 @@ def _read_conversation_with_kconv(
                     _fm[_rk] = _cap20k(mm.get(_rk))
             if isinstance(mm.get("metadata"), dict):
                 _fm["metadata"] = mm.get("metadata")
+                if _is_research_view or cast(Dict[str, Any], mm["metadata"]).get("x_research_usage") is not None:
+                    from agent.llm_system.responses_metadata import project_research_display
+                    _fm["metadata"] = project_research_display(cast(Dict[str, Any], mm["metadata"]), k_conv=kconv,
+                        message=mm if _is_research_view else None, user_id=user_id,
+                        model=str(_view_meta.get("model") or ""))
             full_msgs.append(_fm)
     title = conv.get("title")
     if kconv is not None and conv.get("title_ciphertext"):
@@ -8735,6 +8807,17 @@ def _read_conversation_with_kconv(
         "messages": out_msgs,
     }
     if include_full_messages:
+        _live_run_id = str(_view_meta.get("active_chat_v2_run_id") or "")
+        if (_chatv2_store is not None and _is_research_view and before_round_index is None and _live_run_id
+                and not any(m.get("role") == "assistant" and m.get("run_id") == _live_run_id for m in full_msgs)):
+            _live_meta = _chatv2_store.get_meta(_live_run_id)
+            if (_live_meta is not None and _live_meta.user_id == user_id
+                    and _live_meta.conversation_id == conversation_id):
+                from agent.conversation_system.x_research_view import live_message
+                _live_message = live_message(_chatv2_store.buffer_range(_live_run_id), run_id=_live_run_id,
+                                             encrypted=bool(conv.get("encrypted")), k_conv=kconv)
+                if _live_message is not None:
+                    full_msgs.append(_live_message)
         result["messages_full"] = full_msgs
     if round_meta is not None:
         result.update(round_meta)
@@ -15137,6 +15220,12 @@ async def get_conversation(
         out["context_projection_l1"] = _proj_out
     else:
         out["context_projection_l1"] = {"plaintext_available": False}
+    from agent.conversation_system.context_usage import context_usage_for_api
+    out["context_usage"] = await asyncio.to_thread(
+        context_usage_for_api, conversation, user_id=user_id, conversation_id=conversation_id,
+        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+    )
+    out.pop("context_usage_snapshot", None)  # private hashes/anchor stay in the numeric store
     _g_proj_done = time.monotonic()
     _flops_messages_window_meta(out, messages_limit, conversation_id)
     # 挂起/恢复：附带当前"待确认"交互（敏感审核 / ask / 批量标题授权 / 档B访问授权），供客户端刷新后
@@ -16010,6 +16099,15 @@ async def enqueue_send_message(
     自动作为触发按序发（一条处理完再发下一条）。content 用 K_conv 加密后落盘（明文不存）。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
+    try:
+        _research_raw: Any = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
+        if not isinstance(_research_raw, dict):
+            raise ValueError("invalid conversation state")
+        _research_target = cast(Dict[str, Any], _research_raw)
+    except (ValueError, TypeError):
+        raise HTTPException(503, "Conversation encryption state unavailable") from None
+    if _research_target.get("purpose") == "x_research":
+        raise HTTPException(403, "X 研究会话仅可通过 subagent_continue 续接，不接受普通聊天消息。")
     if request.get("drain_only") is True:
         _resolve_kconv_for_queue(request, user_id, conversation_id)
         await _spawn_send_queue_drain_run(user_id, conversation_id,
@@ -16036,12 +16134,20 @@ async def enqueue_send_message(
     }
     if request.get("_direct_input") is True:
         meta["supersede_suspension"] = True
-    if request.get("thinking_strength"):
+    if "thinking_strength" in request:
         meta["thinking_strength"] = request["thinking_strength"]
     if flops_refs:
         meta["flops_refs"] = flops_refs
     if attachments:
         meta["flops_attachments"] = attachments
+    item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
+    # Freeze the model and translated effort at acceptance, before queue delay
+    # or a later UI/model change. Only non-secret thinking fields are retained.
+    from agent.conversation_system import run_thinking as _run_thinking
+    from agent.llm_system.model_config import get_conversation_model as _thinking_model
+    meta[_run_thinking.FIELD] = _run_thinking.capture(
+        _thinking_model(user_id, conversation_id=conversation_id), request, input_id=item_id,
+    ).dump()
     item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     try:
         from agent.conversation_system.message_crypto import encrypt_message_for_storage
@@ -16050,7 +16156,6 @@ async def enqueue_send_message(
         stored = encrypt_message_for_storage(item_msg, kconv) if kconv is not None else item_msg
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
-    item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
     try:
         accepted = await asyncio.to_thread(
             _durable_input.receive, user_id, conversation_id, item_id, item_msg, kconv,
@@ -16202,7 +16307,7 @@ async def _spawn_send_queue_drain_run_unlocked(
     head_meta: Dict[str, Any] = head.get("metadata") or {}
     if head_meta.get("device_id"):
         body["device_id"] = head_meta["device_id"]
-    if head_meta.get("thinking_strength"):
+    if "thinking_strength" in head_meta:
         body["thinking_strength"] = head_meta["thinking_strength"]
 
     if _can_reuse:
@@ -16582,6 +16687,10 @@ async def chat_stream(
                 force_kconv=_kconv_bytes,
             )
 
+        _specialist_meta: Dict[str, Any] = json.loads(redis_client_user.get(key) or "{}") if redis_client_user else {}
+        if _specialist_meta.get("purpose") == "x_research":
+            raise HTTPException(403, "X 研究会话仅可通过 subagent_continue 续接，不接受普通聊天请求。")
+
         _req.validate()
         if _req.intent is Intent.NEW_MESSAGE:
             _accept_meta = json.loads(redis_client_user.get(key) or "{}")  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
@@ -16661,6 +16770,12 @@ async def chat_stream(
         # 触发时通常无 active run 才没暴露）。这俩本就要新起 run（spawner 已基于 active_chat_v2_run_id precheck、
         # 挂起轮的 run 也已 return→finish），故只对「普通外部请求」做 active-run 检查，internal self-call 不进
         # 此分支、自动跳过 latest-run 409。
+        if _req.internal_resume and _chatv2_store is not None:
+            _resume_meta = _chatv2_store.get_meta(_req.internal_resume_run_id)
+            if _resume_meta is not None and (
+                _resume_meta.user_id != user_id or _resume_meta.conversation_id != conversation_id
+            ):
+                raise HTTPException(status_code=404, detail="chat_v2 run not found")
         if (not _req.background_trigger and not _req.resume_user_interaction
                 and not _req.send_queue_trigger):
             existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
@@ -17096,6 +17211,13 @@ async def get_subagent_conversation_view(
         raise HTTPException(status_code=503, detail="storage unavailable")
     if not redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"):
         raise HTTPException(status_code=404, detail="发起方对话不存在或不属于你")
+    _target_meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{target}") or "{}")
+    _cloud_kind = "grok" if _target_meta.get("subagent_kind") == "grok" else "flops"
+    _requested_kind = request.get("agent_type")
+    if _requested_kind is not None and _requested_kind not in ("flops", "grok"):
+        raise HTTPException(status_code=400, detail="云端查看仅支持 grok/flops。")
+    if _requested_kind is not None and _target_meta and _requested_kind != _cloud_kind:
+        raise HTTPException(status_code=400, detail="agent_type 与目标云端会话类型不匹配。")
     limit = max(1, min(int(request.get("limit") or 20), 100))
     kconv_wire = str(request.get("k_conv_wire") or "").strip() or None
     # 轮次分页（对齐 claude：默认只看最近一轮 + 「加载更早」向前翻）。limit_rounds=N 取最近 N 轮；
@@ -17146,13 +17268,21 @@ async def get_subagent_conversation_view(
             "note": "该加密子对话当前无可用密钥；需在对话中向其发起访问、由你授权后才能查看。",
         }
     # 叠加登记表富元数据（运行态 / track / 标题兜底），供弹窗即使锁定也能显示状态。
-    if rec is not None and rec.get("kind") == "flops":
+    if rec is not None and rec.get("kind") in ("flops", "grok"):
         res.setdefault("subagent_status", rec.get("status"))
+        res.setdefault("agent_type", rec.get("kind"))
         res.setdefault("track", rec.get("track"))
         if not res.get("title"):
             res["title"] = rec.get("title") or ""
         res.setdefault("prompt_preview", rec.get("prompt_preview"))
         res.setdefault("is_running", rec.get("status") in ("spawned", "running", "awaiting_input"))
+    if _target_meta:
+        res["agent_type"] = _cloud_kind
+    if _cloud_kind == "grok":
+        res.update(purpose="x_research", research_usage=_target_meta.get("x_research_last_usage"),
+                   search_performed=_target_meta.get("x_research_search_performed", False),
+                   execution_status=_target_meta.get("x_research_execution_status", "unknown"),
+                   is_running=bool(_target_meta.get("active_chat_v2_run_id")))
     return res
 
 
@@ -17675,6 +17805,7 @@ from subsystems.admin_system.api import register_admin_routes
 register_admin_routes(
     app,
     _current_user_id_impl=get_current_user_id,
+    _llm_stream_client=_llm_stream_client,
     ADMIN_USER_IDS=ADMIN_USER_IDS,
     SERVER_EXECUTOR_DEVICE_ID=_CONFIG_SERVER_EXECUTOR_DEVICE_ID,
     FLOPS_ADMIN_VISION_TEST_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_IMAGE_URL,

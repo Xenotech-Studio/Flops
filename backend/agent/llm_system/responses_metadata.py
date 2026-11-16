@@ -62,6 +62,8 @@ def hosted_display(item: dict[str, Any], index: int) -> dict[str, Any]:
                               "status": str(item.get("status") or "in_progress")}
     if isinstance(item.get("call_id"), str):
         result["call_id"] = item["call_id"]
+    if item.get("type") == "custom_tool_call" and isinstance(item.get("name"), str):
+        result["name"] = item["name"]
     if isinstance(action.get("query"), str):
         result["query"] = action["query"]
     sources: list[dict[str, Any]] = []
@@ -83,6 +85,9 @@ def hosted_display(item: dict[str, Any], index: int) -> dict[str, Any]:
         for name in ("name", "arguments", "output"):
             if isinstance(item.get(name), str):
                 result[name] = item[name]
+    if item.get("type") in ("x_search_call", "custom_tool_call"):
+        from .x_research_display import tool_details
+        result.update(tool_details(item))
     return result
 
 
@@ -155,6 +160,36 @@ def store_display(metadata: dict[str, Any], display: list[dict[str, Any]], *,
         metadata["responses_display"] = display
 
 
+def project_research_display(metadata: dict[str, Any], *, k_conv: bytes | None,
+                             message: dict[str, Any] | None = None, user_id: str = "", model: str = "") -> dict[str, Any]:
+    """Authorized read: rebuild allowlisted tool fields, never return native items."""
+    from .x_research_display import HOSTED_NAMES, merge_display
+    result = dict(metadata)
+    result.pop("responses_history", None)
+    ciphertext = result.pop("responses_display_ciphertext", None)
+    if ciphertext:
+        if k_conv is None:
+            raise ValueError("conversation key required for research display")
+        try:
+            value: Any = json.loads(aes_gcm_decrypt(base64.b64decode(ciphertext), k_conv))
+            if not isinstance(value, list):
+                raise ValueError()
+            result["responses_display"] = cast(list[Any], value)
+        except Exception:
+            raise ValueError("research display cannot be decrypted") from None
+    display = [cast(dict[str, Any], v) for v in cast(list[Any], result.get("responses_display") or []) if isinstance(v, dict)]
+    native_display: list[dict[str, Any]] = []
+    if message is not None and user_id and model and message.get("role") == "assistant":
+        native = unpack_history(message, user_id=user_id, model=model, k_conv=k_conv)
+        if native is not None:
+            for index, item in enumerate(native.items):
+                if item.get("type") == "x_search_call" or (item.get("type") == "custom_tool_call" and item.get("name") in HOSTED_NAMES):
+                    native_display.append({"event": "hosted_tool", "provider": "xai", **hosted_display(item, index)})
+    if display or native_display:
+        # Establish native ID/index aliases before legacy status events, then restore
+        # authoritative completed items. No writes or native reasoning enter the view.
+        result["responses_display"] = merge_display(native_display + display + native_display)
+    return result
 
 
 def rekey_history(message: dict[str, Any], *, user_id: str, old_key: bytes, new_key: bytes) -> None:

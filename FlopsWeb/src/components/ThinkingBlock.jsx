@@ -56,7 +56,7 @@ export default function ThinkingBlock({ block, onContextMenu }) {
   // 老数据没有 reasoning_seconds、也没有 startedAt/endedAt（早期持久化没存时长）：
   // 这时只剩"思考过程文本"而无任何时长信息，若文本也很短就整块不渲染（避免孤零零的"Thought"行）；
   // 文本够长的仍展示（哪怕只带一个"Thought"标签），避免把有价值的思考连同时长一起吞掉。
-  if (closed && seconds == null && !hasSubstantialContent) {
+  if (!block?.preserveVisibility && closed && seconds == null && !hasSubstantialContent) {
     return null;
   }
   // 隐藏短思考：用户偏好开启时，闭合且耗时 < 阈值 *且文本也短* 的整块不显示。流式（!closed）始终保留，
@@ -64,6 +64,7 @@ export default function ThinkingBlock({ block, onContextMenu }) {
   // 思考即便耗时 < 3s（快模型）也保留——这正是 Kimi 等模型思考不显示的根因。
   if (
     closed &&
+    !block?.preserveVisibility &&
     hideShortThinking &&
     typeof seconds === 'number' &&
     seconds < SHORT_THINKING_HIDE_SEC &&
@@ -77,13 +78,13 @@ export default function ThinkingBlock({ block, onContextMenu }) {
     return s < 10 ? s.toFixed(1) : Math.round(s).toString();
   };
   const sText = formatSeconds(seconds);
-  const label = closed
+  const label = block?.label || (closed
     ? sText != null
       ? `Thought for ${sText} s`
       : 'Thought'
     : sText != null && seconds > 0
       ? `Thinking for ${sText} s`
-      : 'Thinking';
+      : 'Thinking');
 
   return (
     <div

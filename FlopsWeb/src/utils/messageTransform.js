@@ -1,3 +1,4 @@
+import { mergeProviderActivity } from './providerActivity.js';
 import { injectionBlock, upsertInjection } from "./injectionIdentity.mjs";
 import { mergeDocumentBlocks } from '../flops-chat-ui/utils/mergeDocumentBlocks.js';
 
@@ -91,7 +92,7 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
     const text = typeof rawContent === 'string' ? rawContent : '';
     const llm = msg.metadata && typeof msg.metadata.llm === 'object' ? msg.metadata.llm : null;
     return {
-      role: 'assistant', content: text, blocks: [{ type: 'text', content: text }],
+      role: 'assistant', content: text, blocks: (msg.metadata?.responses_display || []).reduce((out, event) => mergeProviderActivity(out, event, msg._msg_id), [{ type: 'text', content: text }]),
       _msg_id: msg._msg_id ?? null,
       run_id: msg.run_id ?? null,
       ...(llm ? { llmCalls: [llm] } : null),
@@ -150,6 +151,9 @@ export function coalesceAssistantTurn(messages) {
         const block = { type: 'thinking', content: reasoningRaw, closed: true, llm_index: llmCalls.length - 1 };
         if (seconds != null) block.seconds = seconds;
         blocks.push(block);
+      }
+      for (const activity of msg.metadata?.responses_display || []) {
+        blocks.splice(0, blocks.length, ...mergeProviderActivity(blocks, activity, msg._msg_id || llmCalls.length));
       }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
@@ -538,6 +542,11 @@ function buildPreMergeBlocksWithRawStarts(group) {
     const msg = messages[i];
     const rawIdx = group[i].rawIndex;
     if (msg.role === 'assistant') {
+      for (const activity of msg.metadata?.responses_display || []) {
+        const before = blocks.length;
+        blocks.splice(0, blocks.length, ...mergeProviderActivity(blocks, activity, msg._msg_id || rawIdx));
+        for (let b = before; b < blocks.length; b++) starts.push(rawIdx);
+      }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
       if (text) {

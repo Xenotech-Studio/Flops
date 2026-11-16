@@ -1913,6 +1913,8 @@ def push_user_injection(r: Any, user_id: str, conversation_id: str, payload: Dic
             json.dumps(payload, ensure_ascii=False),
         )
         r.expire(pending_user_injection_key(user_id, conversation_id), 86400)
+        from agent.conversation_system.data.inbound import notify_injection
+        notify_injection(user_id, conversation_id)
     except Exception:
         pass
 
