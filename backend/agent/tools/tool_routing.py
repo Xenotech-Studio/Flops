@@ -51,6 +51,12 @@ SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
         "executor_get_tool": "local_codex_agent_get_session",
         "tracks": ("sync", "notify", "none"),
     },
+    "agy": {
+        "label": "Antigravity CLI", "requires_executor": True,
+        "capability": "executor.agy.agent", "executor_run_tool": "local_agy_agent",
+        "executor_list_tool": "local_agy_agent_list_sessions", "executor_get_tool": "local_agy_agent_get_session",
+        "tracks": ("sync", "notify", "none"),
+    },
     "flops": {
         # 云端对话型 sub agent：一个新的 Flops conversation 作为可编排子 agent。
         # 不经执行端（server_side），在服务器进程内 self-call chat_stream 驱动。
@@ -161,6 +167,12 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     if function_name == "subagent_start":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
         ea["_subagent_title_v1"] = True
+        if _subagent_agent_type(a) == "agy":
+            # Deliberately resolve at the server boundary: never inherit executor
+            # HTTP(S)_PROXY.  The private RPC field is encrypted by the existing
+            # executor channel and must not be reflected in results/logs.
+            from agent.llm_system.proxy_config import get_proxy_url
+            ea["_flops_agy_proxy_url"] = get_proxy_url()
         if _is_async:
             ea["background"] = True
             ea["_subagent_track"] = _subagent_track(a)
@@ -168,6 +180,9 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
     if function_name == "subagent_continue":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
         ea["_subagent_title_v1"] = True
+        if _subagent_agent_type(a) == "agy":
+            from agent.llm_system.proxy_config import get_proxy_url
+            ea["_flops_agy_proxy_url"] = get_proxy_url()
         sid = str(a.get("session_id") or "").strip()
         if sid:
             ea["resume_session_id"] = sid

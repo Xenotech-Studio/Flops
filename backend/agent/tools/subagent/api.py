@@ -86,7 +86,7 @@ async def discover_subagent_models(*, agent_type: str, user_id: str,
                 "models": [{"id": config["model"], "display_name": "Grok 4.7 · X 研究", "is_default": True}] if config["enabled"] else [],
                 "source": {"kind": "user X research binding", "entitlement_verified": False},
                 "note": "仅限 X 研究，未验证实际推理。" if config["enabled"] else "请打开 " + x_research.SETTINGS_PATH}
-    if agent_type not in ("claude", "cursor", "codex", "flops"):
+    if agent_type not in ("claude", "cursor", "codex", "agy", "flops"):
         return discovery_failure(agent_type, device_id, "unsupported_agent_type")
     if agent_type != "flops" and not device_id:
         return discovery_failure(agent_type, device_id, "executor_not_selected")

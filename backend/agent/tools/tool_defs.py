@@ -107,7 +107,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                                  '的 model。目录不保证账号调用权限；已知拒绝项会排除。不会发送推理请求。',
                   'parameters': {'type': 'object',
                                  'properties': {'agent_type': {'type': 'string',
-                                                               'enum': ['claude', 'cursor', 'codex', 'flops']},
+                                                               'enum': ['claude', 'cursor', 'codex', 'agy', 'flops']},
                                                 'device_id': {'type': 'string',
                                                               'description': '沿用 start 的设备选择；CLI 必须在目标设备查询，flops '
                                                                              '忽略。'},
@@ -298,7 +298,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "pattern": "\\S", "description": "必填，非空白显式标题。建议中文≤15字/英文≤30字母，简洁且有区分度；仅建议，不硬限。"},
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "子 agent 类型：claude=Claude Code CLI，cursor=Cursor CLI，codex=OpenAI Codex CLI，flops=新开一个 Flops 云端对话作为子 agent。用户点名哪个就用哪个；代码/项目类默认 claude。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "子 agent 类型：claude、cursor、codex、agy=Antigravity CLI，flops=新开 Flops 对话。agy 的代理仅每次从服务器 config.py 注入，不写本机配置。"},
                     "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "必填，结果关注度/执行模式：sync=阻塞等结果（仅 claude/cursor/codex）；notify=异步、完成主动通知本对话；none=异步、不追踪、需主动查。无默认，每次必须显式给出。"},
                     "message_id": {"type": "string", "description": "可选，仅 Codex：重试时沿用同一 ID 与相同正文/选项，避免重复送达；省略时由工具调用生成。"},
                     "prompt": {"type": "string", "description": "发给子 agent 的任务描述（图文结合时也在这里写清楚要它对图做什么）。"},
@@ -324,7 +324,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "update_title": {"type": "string", "pattern": "\\S", "description": "可选，随消息更新非空白标题，省略保持原名；建议中文≤15字/英文≤30字母，不硬限。禁止 title 字段，prompt 仍必填。"},
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "与被续接会话相同的子 agent 类型。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "与被续接会话相同的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要续接的会话 ID（上一轮返回的 session_id；flops 型可为任意 Flops 对话 id）。"},
                     "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "必填（每次显式，不继承上次）：sync=阻塞等它跑完、结果直接在返回里、在父对话内联可见（仅 claude/cursor/codex）；notify=后台续接、立刻返回不阻塞本轮、完成后通知你；none=后台续接、不追踪、需主动 subagent_get_session 查。想接着后台跑就传 notify，想这轮就等到结果传 sync。flops 型只支持 notify/none。"},
                     "prompt": {"type": "string", "description": "本轮追问/追加任务内容。"},
@@ -351,7 +351,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "要查的子 agent 类型。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "要查的子 agent 类型。"},
                     "scope": {"type": "string", "enum": ["spawned", "all"], "description": "可选，仅 flops 型。spawned（默认）=只列注册的 subagent 子会话；all=列全部 Flops 对话（含加密标题授权流）。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID;不填则用当前会话默认执行端。"},
                     "cwd": {"type": "string", "description": "可选。限定在该项目下查，建议绝对路径；不填则跨所有项目。"},
@@ -375,7 +375,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "flops"], "description": "会话所属的子 agent 类型。"},
+                    "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
                     "msg_id": {"type": "string", "description": "仅 flops：精确读取已提交的用户消息当前内容；与 run_id 互斥。来自 conversation_message 引用，不按消息位置猜。"},
                     "run_id": {"type": "string", "description": "仅 flops：读取已完成的一轮工作及全部工具调用/结果；与 msg_id 互斥。旧 run 被替换则返回失效，不能自动改读新 run。引用授权仅允许读取。"},
