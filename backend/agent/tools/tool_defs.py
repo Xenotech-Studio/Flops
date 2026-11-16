@@ -844,7 +844,9 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "（侧栏对话条目、文件行、看板卡都是这种），它们在 read 的清单里根本不出现。"
                 "此时**不要放弃、也不要猜坐标**：用本工具按 selector（如 `.conversation-item`）或"
                 "按可见文本拿到 ref，之后 hover / click / type 照常使用。"
-                "\n\nselector 与 text 二选一。text 匹配**包含**该文本的最内层元素（不会把外层容器一并返回）。"
+                "\n\nselector 与 text 至少传一个；同时传时先按 selector 取候选，再按 text 过滤（AND）。"
+                "text 匹配**包含**该文本的最内层元素（不会把外层容器一并返回）。"
+                "visible_only=true 时只返回可见元素；within 可指定最近一次采样的 ref，仅查询其后代。两者可组合。"
                 "返回每个元素的 ref / tag / class / label / rect / visible。"
                 "\n\n**visible=false 是有用信息**，不是错误：说明元素存在但当前不可见（常见于 opacity:0 的"
                 "悬停按钮），通常意味着要先 local_browser_hover 它的父行。"
@@ -853,8 +855,10 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "selector": {"type": "string", "description": "CSS 选择器，如 .conversation-item 或 [data-testid=row]。与 text 二选一。"},
-                    "text": {"type": "string", "description": "可见文本（子串匹配，取最内层命中元素）。与 selector 二选一。"},
+                    "selector": {"type": "string", "description": "CSS 选择器，如 .conversation-item 或 [data-testid=row]。可与 text 组合过滤。"},
+                    "text": {"type": "string", "description": "文本（忽略大小写的子串匹配，取最内层命中元素）。可与 selector 组合过滤。"},
+                    "visible_only": {"type": "boolean", "default": False, "description": "默认 false；为 true 时只返回 visible=true 的元素，过滤在 limit 截断前执行。"},
+                    "within": {"type": ["string", "integer"], "description": "可选。最近一次 read/query/hover 返回的 ref（如 g3:17，兼容整数），只查询该元素的后代，不包含自身。本次 query 仍会重排 ref。"},
                     "limit": {"type": "integer", "description": "最多返回几个（默认 50，上限 200）。"},
                     "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则读**当前活动标签页**（常态）。要读某个特定窗口时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）。只读操作不会切走用户正在看的标签页。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
@@ -893,14 +897,15 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "local_browser_type",
-            "description": "向输入框/文本域/可编辑区输入文本。ref 指定目标元素（来自 local_browser_read）；不传 ref 则输入到当前焦点元素。默认 clear=true 先清空再输入。submit=true 时输入后回车提交（适合搜索框、登录框）。走进程内 CDP insertText，能正确触发 React 受控组件。**登录场景**：分别 type 用户名、密码，再点登录按钮（更稳）或对密码框 submit=true。**若返回 `active_window_changed:true`**（submit 后常见）：这一步打开/切到了新标签页（target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
+            "description": "向输入框/文本域/可编辑区输入文本。ref 来自最近 read/query；不传则用当前焦点。默认 action=type、clear=true 替换原值，clear=false 保留原有追加/插入行为。type 必须传非空 text，空文本或缺失文本拒绝且不清空。只有明确要求清空时才用 action=clear，省略 text 或传空字符串，不能 submit。placeholder 只是提示，不是已填值，不要为了去掉提示而清空。可编辑下拉的输入仅过滤候选，不代表完成选择。使用 CDP insertText 替换，不先删除；输入失败/超时可能结果未知，先回读，不要盲重试。submit=true 输入成功后回车提交。若返回 active_window_changed:true，用不带 window_id 的 local_browser_read 或返回的 active_window_id 读取新活动页。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["type", "clear"], "description": "默认 type 输入非空文本；clear 仅用于明确要求清空，不能 submit。"},
                     "ref": {"type": "integer", "description": "目标输入元素 ref（来自 local_browser_read）；不传则用当前焦点。"},
-                    "text": {"type": "string", "description": "要输入的文本。"},
+                    "text": {"type": "string", "description": "type 操作必填的非空文本；clear 操作省略或为空字符串。"},
                     "submit": {"type": "boolean", "description": "可选。true 时输入后按回车提交。"},
-                    "clear": {"type": "boolean", "description": "可选，默认 true。先清空原有内容再输入。"},
+                    "clear": {"type": "boolean", "description": "默认 true 替换原值，false 保留原有追加/插入行为。此参数不授权空文本清空；明确清空用 action=clear。"},
                     "on_dialog": {
                         "type": "string",
                         "enum": ["ask", "accept", "dismiss"],
@@ -914,7 +919,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
-                "required": ["text"]
+                "required": []
             }
         }
     },
