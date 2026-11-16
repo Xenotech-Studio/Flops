@@ -16333,7 +16333,7 @@ def to_sse(event: Any) -> str:
     if isinstance(e, _ev.ToolResult):
         return f"data: {json.dumps({'type': 'tool_result', 'tool_name': e.name, 'result': e.result, 'index': e.index})}\n\n"
     if isinstance(e, _ev.StepCompleted):
-        return f"data: {json.dumps({'type': 'step_complete'})}\n\n"
+        return f"data: {json.dumps({'type': 'step_complete', 'step': e.step + 1})}\n\n"
     if isinstance(e, _ev.LoopFinished):
         return f"data: {json.dumps({'content': '', 'done': True, 'send_queue_pending': e.pending_input_count})}\n\n"
     if isinstance(e, _ev.InteractionRequested):

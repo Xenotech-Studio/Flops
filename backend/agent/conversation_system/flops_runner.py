@@ -20,6 +20,8 @@ step++ / suspend / should_continue / LoopFinished）归框架，驱动本类 ``r
 ``backend/tests/server_golden_harness.py --check`` 锁字节级 SSE 契约。
 """
 from __future__ import annotations
+
+from .llm_call_identity import new_call_identity, scope_sse, tool_call_identity
 from agent.conversation_system.data import inbound as durable_inbound
 from agent.conversation_system import durable_input
 from agent.conversation_system.store import send_queue_count
@@ -697,6 +699,7 @@ class FlopsRunner(Runner):
         # 调用是不是紧跟在 on_loop_start 后面（那样已经覆盖，不用再起一次），见 before_llm_call。
         self._prefill_started_at_run_start = False
         self.last_call_meta: Any = None
+        self.llm_call_identity: Optional[Dict[str, Any]] = None
         self._last_context_token_estimate: Optional[Dict[str, Any]] = None
         self.call_messages: Any = None
         self.request_params: Any = None
@@ -870,6 +873,10 @@ class FlopsRunner(Runner):
         if isinstance(event, _ev.ToolResultDelta) and self.acc_partial is not None:
             _merge_tool_result_chunk_delta(self.acc_partial, event.delta)   # 打断时落库回看 + 完成时折叠的原始来源
         s = event if isinstance(event, str) else _event_to_wire(event)
+        identity = getattr(self, "llm_call_identity", None)
+        if isinstance(event, _ev.InteractionResolved):
+            identity = tool_call_identity(self.chat_messages, [event.tool_call_id])
+        s = scope_sse(s, identity)
         tap = _FRAME_TAP
         if tap is not None:
             tap(s)
@@ -1355,6 +1362,10 @@ class FlopsRunner(Runner):
         `_sync_messages_and_touch` 即可）。续派步 / 桥接步
         （resume_dispatch_only_this_step）不落：尾条要么是从存储里读出来的，要么是
         本步凭空注入、不该预存的合成轮。派发登记本身归框架（record_dispatches）。"""
+        if self.resume_dispatch_only_this_step:
+            self.llm_call_identity = tool_call_identity(
+                self.chat_messages, [call.id for call in self.tool_calls],
+            )
         if self.resume_dispatch_only_this_step or not self.tool_calls_dict:
             return
         if not (self.chat_run_id and redis_clients.redis_client_user):
@@ -1847,6 +1858,9 @@ class FlopsRunner(Runner):
                 if (reasoning_started_ts is not None and reasoning_ended_ts is not None
                         and reasoning_ended_ts >= reasoning_started_ts):
                     _am["reasoning_seconds"] = round(reasoning_ended_ts - reasoning_started_ts, 2)
+            _am["run_id"] = self.chat_run_id
+            if _last_call_meta:
+                _am.setdefault("metadata", {})["llm"] = dict(_last_call_meta)
             self.chat_messages.append(_am)
             for _tc2 in _tcd_snap:
                 _tm2 = {"role": "tool", "tool_call_id": str(_tc2.get("id") or "").strip(),
@@ -2699,6 +2713,12 @@ class FlopsRunner(Runner):
           并把标记清掉——本轮往后不管是这一步的重试、还是下一步的新调用，都要正常起。
         - 除此之外的任何情况（第 2+ 步、第 1 步的重试、on_loop_start 因故没起到——
           比如未来内部调用路径绕过它）：正常幂等起停，与之前行为一致。"""
+        self.llm_call_identity = new_call_identity(
+            self.chat_run_id, self.step + 1, getattr(self, "llm_call_identity", None),
+        )
+        # Cancellation before usage arrives must not inherit the preceding call's usage.
+        self.last_call_meta = dict(self.llm_call_identity)
+        await self.emit(_ev.ProductEvent("llm_call_start", {"type": "llm_call_start"}))
         if self._prefill_started_at_run_start:
             self._prefill_started_at_run_start = False
             return
@@ -2785,6 +2805,11 @@ class FlopsRunner(Runner):
             text_generation_ms=(self.compute_text_generation_ms or (lambda: 0))(),
             context_token_estimate=_context_estimate,
         )
+        if self.llm_call_identity:
+            self.last_call_meta.update(self.llm_call_identity)
+            await self.emit(_ev.ProductEvent("llm_call_end", {
+                "type": "llm_call_end", "metadata": {"llm": dict(self.last_call_meta)},
+            }))
         empty = not (self.assistant_text or "").strip() and not (self.reasoning_text or "").strip() and not self.tool_calls
         record = {
             "run_id": self.chat_run_id, "step": self.step + 1, "model": model,
@@ -3091,6 +3116,8 @@ class FlopsRunner(Runner):
         """
         await self._stop_prefill_progress()
         self._reset_stream_state()
+        # A cancellation during retry backoff must not persist the discarded attempt.
+        self.stream_acc = None
         tts = self.tts_synth
         if tts is not None:
             try:
@@ -3781,6 +3808,7 @@ class FlopsRunner(Runner):
                 self.assistant_text = notice
                 self.reasoning_text = ""
                 self.last_call_meta = None
+                self.llm_call_identity = None
                 await self.emit(_ev.TextDelta(notice))
                 return False
             # Tool steps do not consume turn-end task events or pending user input.

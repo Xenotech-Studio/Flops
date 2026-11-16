@@ -43,6 +43,9 @@ def drop_kernel_appended_tail(messages: List[Dict[str, Any]], run_id: str) -> bo
     if not messages:
         return False
     tail = messages[-1]
+    # New per-call records are updated in place by identity below, retaining _msg_id.
+    if tail.get("metadata", {}).get("llm", {}).get("request_id"):
+        return False
     if (
         tail.get("role") == "assistant"
         and not tail.get("tool_calls")
@@ -91,6 +94,22 @@ def land_final_assistant_message(
     if not tail_is_plain_assistant:
         messages.append(incoming)
         return LANDED_APPEND
+
+    incoming_id = (call_meta or {}).get("request_id")
+    tail_id = tail.get("metadata", {}).get("llm", {}).get("request_id")
+    if incoming_id or tail_id:
+        if not incoming_id or incoming_id != tail_id:
+            messages.append(incoming)
+            return LANDED_APPEND
+        # Same attempt's final snapshot replaces its own partial, never concatenates.
+        tail["content"] = incoming.get("content", "")
+        for key in ("reasoning_content", "reasoning_seconds"):
+            if key in incoming:
+                tail[key] = incoming[key]
+            else:
+                tail.pop(key, None)
+        tail.setdefault("metadata", {})["llm"] = call_meta
+        return LANDED_REPLACE
 
     if continue_agent:
         tail["content"] = (tail.get("content") or "") + (text or "")

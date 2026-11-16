@@ -92,6 +92,7 @@ def _mk_runner():
     r = FlopsRunner.__new__(FlopsRunner)
     r.scratch = {}
     r.request_id = "r1"
+    r.step = 0
     r.reply_rescue = None            # 框架 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
     r.reply_rescue_attempts = 0
     r.resuming = {}                  # 框架续派态（同上）
@@ -637,7 +638,7 @@ def test_prefill_progress_cycles_and_stops_at_first_model_output():
 
     async def wait_for_count(n):
         for _ in range(100):
-            if len(_EMITTED) >= n:
+            if sum(p.kind == "prefill_progress" for p in _EMITTED) >= n:
                 return
             await asyncio.sleep(0.001)
         raise AssertionError(f"prefill pulse did not reach {n} frames: {_EMITTED!r}")
@@ -645,7 +646,8 @@ def test_prefill_progress_cycles_and_stops_at_first_model_output():
     async def scenario():
         await runner.before_llm_call()
         await wait_for_count(5)
-        pulses = list(_EMITTED)
+        assert _EMITTED[0].kind == "llm_call_start"
+        pulses = [p for p in _EMITTED if p.kind == "prefill_progress"]
         assert [(p.payload["phase"], p.payload["text"]) for p in pulses[:5]] == [
             (0, "Thinking"), (1, "Thinking ."), (2, "Thinking .."),
             (3, "Thinking ..."), (0, "Thinking"),

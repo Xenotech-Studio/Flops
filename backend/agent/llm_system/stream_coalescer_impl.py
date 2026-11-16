@@ -199,7 +199,7 @@ def _is_pure_content_stream(d: Dict[str, Any]) -> bool:
     if "content" not in d or not isinstance(d.get("content"), str):
         return False
     keys = set(d.keys())
-    if not keys <= {"content", "done"}:
+    if not keys <= {"content", "done", "llm_call"}:
         return False
     return True
 
@@ -249,6 +249,7 @@ class ChatV2StreamCoalescer:
 
     def __init__(self) -> None:
         self._pending: Optional[Dict[str, Any]] = None
+        self._call_identity: Optional[Dict[str, Any]] = None
         self._kind: Optional[str] = None  # "content" | "trc" | "tcd"
         # trc: _pending is merged result dict + index; we store in _trc_index, _trc_merged
         self._trc_index: int = 0
@@ -265,6 +266,7 @@ class ChatV2StreamCoalescer:
     def _trc_snapshot_sse(self) -> str:
         return _format_sse(
             {
+                **({"llm_call": self._call_identity} if self._call_identity else {}),
                 "type": "tool_result_chunk",
                 "index": int(self._trc_index),
                 "set": self._trc_merged,
@@ -289,6 +291,7 @@ class ChatV2StreamCoalescer:
             out.append(
                 _format_sse(
                     {
+                        **({"llm_call": self._call_identity} if self._call_identity else {}),
                         "type": "tool_call_delta",
                         "index": int(self._tcd_index),
                         "arguments_delta": self._tcd_args,
@@ -300,6 +303,7 @@ class ChatV2StreamCoalescer:
 
     def _clear_pending(self) -> None:
         self._kind = None
+        self._call_identity = None
         self._pending = None
         self._trc_merged = {}
         self._trc_index = 0
@@ -344,6 +348,8 @@ class ChatV2StreamCoalescer:
                 return "tcd"
             return None
 
+        if self._kind and d.get("llm_call") != self._call_identity:
+            out.extend(self._flush_pending())
         k = classify_mergeable()
 
         if k == "content" and self._kind == "content" and self._pending and _is_pure_content_stream(d):
@@ -374,6 +380,7 @@ class ChatV2StreamCoalescer:
 
         out.extend(self._flush_pending())
 
+        self._call_identity = d.get("llm_call")
         k2 = classify_mergeable()
         if k2 == "content":
             self._kind = "content"
