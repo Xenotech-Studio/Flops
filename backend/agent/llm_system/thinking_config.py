@@ -81,6 +81,8 @@ def _detect_thinking_profile(model_id: str) -> str:
     mid = market_id_of(str(model_id or "").strip()).lower()
     if not mid:
         return "effort_default"
+    if mid.startswith("codex/"):
+        return "codex_catalog"
     # 用 "." 统一 "-" "_" 以便简单匹配 4.6 / 4.7 等版本号
     norm = mid.replace("_", ".").replace("-", ".")
 
@@ -323,6 +325,19 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     profile = _detect_thinking_profile(model_id)
     mid = str(model_id or "").strip().lower()
 
+    if profile == "codex_catalog":
+        from agent.llm_system import codex_catalog as catalog
+
+        efforts = catalog.model_reasoning_efforts(model_id)
+        effort = "none" if intent == "off" else intent.removeprefix("effort:")
+        if effort not in efforts:
+            return {}
+        result: Dict[str, Any] = {"reasoning_effort": effort}
+        meta = catalog.model_metadata(model_id)
+        if meta.get("supports_reasoning_summaries") is True:
+            result["reasoning_summary"] = "auto"
+        return result
+
     # ---- OpenRouter：按上游模型分别用最贴合的 reasoning 字段 ----
     # OR 文档上 reasoning 抽象层有 effort/max_tokens/enabled 三种表达，但实际"哪种被上游 honor"
     # 因家而异：
@@ -499,6 +514,14 @@ def default_thinking_strength_for_model(
     profile = _detect_thinking_profile(model_id)
     if profile in ("no_thinking_support", "always_on_no_knob", "unverified_no_knob"):
         return None
+    if profile == "codex_catalog":
+        from agent.llm_system import codex_catalog as catalog
+
+        default = catalog.model_metadata(model_id).get("default_reasoning_level")
+        efforts = catalog.model_reasoning_efforts(model_id)
+        if isinstance(default, str) and default in efforts:
+            return "disabled" if default == "none" else default
+        return None
     if isinstance(measured, dict):
         _th = measured.get("thinking")
         if isinstance(_th, dict):
@@ -529,7 +552,7 @@ def _strength_to_intent(strength: Optional[str]) -> Optional[str]:
         return "adaptive"
     if s == "disabled":
         return "off"
-    if s in ("low", "medium", "high"):
+    if s in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
         return f"effort:{s}"
     return None
 
@@ -589,6 +612,10 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
     """
     mid = str(model_id or "").strip().lower()
     profile = _detect_thinking_profile(model_id)
+    if profile == "codex_catalog":
+        from agent.llm_system import codex_catalog as catalog
+
+        return ["disabled" if e == "none" else e for e in catalog.model_reasoning_efforts(model_id)]
     if mid.startswith("openrouter/"):
         inner = mid[len("openrouter/"):]
         if profile in ("no_thinking_support", "unverified_no_knob"):

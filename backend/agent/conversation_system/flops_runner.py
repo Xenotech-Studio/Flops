@@ -119,6 +119,9 @@ from agent.llm_system.cowriter_layout import (
 )
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.llm_system.reasoning_wire import wire_assistant_messages_for_model
+from agent.llm_system import responses_metadata
+from agent.llm_system.stream_chunks import ResponsesStateFinishChunk
+from flops_agent.entities.contracts import ProviderStreamChunk
 from agent.llm_system import request_log
 from agent.llm_system.request_log import write_llm_request_log
 from agent.llm_system import request_capture
@@ -642,6 +645,9 @@ class FlopsRunner(Runner):
         self.thinking_strength_request: Any = None
         self.bound_agent = ""
         self.model_for_user = ""
+        self._responses_items: List[Dict[str, Any]] = []
+        self._responses_display: List[Dict[str, Any]] = []
+        self._responses_history: Dict[str, responses_metadata.NativeHistory] = {}
         self._usage_ctx_token: Any = None        # on_loop_start 装、_reset_step_contexts 撤
         self._error_message = ""                  # describe_error 记下的用户文案，finalize 失败推送用
         self._llm_proxy_ctx: Any = None
@@ -1003,6 +1009,13 @@ class FlopsRunner(Runner):
         )
 
 
+    def _mark_reasoning_kind(self, message: Dict[str, Any]) -> None:
+        """SIWC 的 reasoning 通道仅为可展示摘要，覆盖正常收尾与打断快照。"""
+        from agent.llm_system.model_identity import market_id_of
+
+        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/")):
+            message.setdefault("metadata", {})["reasoning_kind"] = "summary"
+
     def _assistant_with_reasoning(self, content: str, reasoning: str = "") -> Dict[str, Any]:
         # run_id 边界：标记这条 assistant 属于哪个 run（= chat_run_id = 前端 active_chat_v2_run_id）。
         # 前端据此在恢复时只 truncate「当前 active run 的未完成输出」、保留其它 run 的已落库内容
@@ -1019,6 +1032,7 @@ class FlopsRunner(Runner):
             _rs, _re = self.reasoning_started_ts, self.reasoning_ended_ts
             if _rs is not None and _re is not None and _re >= _rs:
                 d["reasoning_seconds"] = round(_re - _rs, 2)
+        self._mark_reasoning_kind(d)
         _meta = self.last_call_meta
         if _meta:
             d.setdefault("metadata", {})["llm"] = _meta
@@ -1861,6 +1875,7 @@ class FlopsRunner(Runner):
             _am["run_id"] = self.chat_run_id
             if _last_call_meta:
                 _am.setdefault("metadata", {})["llm"] = dict(_last_call_meta)
+            self._mark_reasoning_kind(_am)
             self.chat_messages.append(_am)
             for _tc2 in _tcd_snap:
                 _tm2 = {"role": "tool", "tool_call_id": str(_tc2.get("id") or "").strip(),
@@ -2409,9 +2424,10 @@ class FlopsRunner(Runner):
         每步现算，不再维护平行列表。重活（按需解密 + tool 分级 + expand/裁剪）
         丢线程池，别钉住事件循环。尾部 zwsp 占位是续写口径的 wire-only 补丁，不进历史。
         """
+        history = list(self.chat_messages)
         projection = await asyncio.to_thread(
             prepare_context_projection,
-            {**self.session.meta, "messages": self.chat_messages},
+            {**self.session.meta, "messages": history},
             format_metadata=format_message_metadata,
             primary_system_l1_chars=self.primary_cc,
             tools_schema_l1_chars=self.tools_cc,
@@ -2424,6 +2440,29 @@ class FlopsRunner(Runner):
         projected = with_user_attachment_context(projection.messages, wire_only=True)
         if self.inject_zwsp_user_for_llm:
             projected = list(projected) + [{"role": "user", "content": "\u200b"}]
+        projected = responses_metadata.add_projection_markers(projected, history[projection.tail_start:], self.model_for_user)
+        if ":codex/" in (self.model_for_user or ""):
+            from agent.llm_system.model_identity import owner_of
+            if owner_of(self.model_for_user) != self.user_id:
+                raise ValueError("Codex model owner mismatch")
+            self._responses_history = {}
+            # Projection deliberately strips product metadata. Its returned tail_start
+            # and assistant order identify the selected canonical tail without scanning
+            # omitted history or matching duplicate text across different attempts.
+            originals = [m for m in history[projection.tail_start:] if m.get("role") == "assistant"]
+            assistants = [m for m in projected if m.get("role") == "assistant"]
+            if len(originals) != len(assistants):
+                raise ValueError("native response projection identity mismatch")
+            for m, original in zip(assistants, originals):
+                metadata = cast(Dict[str, Any], original.get("metadata") or {})
+                native = responses_metadata.unpack_history({**m, "metadata": metadata}, user_id=self.user_id,
+                    model=self.model_for_user, k_conv=(self.keys or {}).get("k_conv"))
+                if native is None:
+                    continue
+                key = str(m.get("_responses_history_key") or "")
+                if not key:
+                    continue
+                self._responses_history[key] = native
         return projected
 
     @override
@@ -2684,6 +2723,29 @@ class FlopsRunner(Runner):
                 "has_tool_call_id": bool(m.get("tool_call_id")),
             } for m in call_messages[-4:]],
         }, ensure_ascii=False))
+        if ":codex/" in (model_for_user or ""):
+            from agent.llm_system.model_identity import owner_of
+            if owner_of(model_for_user) != self.user_id:
+                raise ValueError("Codex model owner mismatch")
+            # Add native items only after logging/numeric observation. No opaque blob
+            # enters logs, metadata.llm, run facts, or a different provider's wire.
+            native_messages = [dict(m) for m in call_messages]
+            for m in native_messages:
+                native = self._responses_history.get(str(m.get("_responses_history_key") or ""))
+                if native is not None and native.message_fingerprint == responses_metadata.fingerprint(m):
+                    m["_responses_history"] = native
+                m.pop("_responses_history_key", None)
+                m.pop("_responses_history_extra_tokens", None)
+            _completion_kw["messages"] = native_messages
+            from agent.llm_system.codex_stream import session_cache_key
+            _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
+        if any(channel in (model_for_user or "") for channel in (":siwc/", ":codex/")):
+            from agent.llm_system.cache_diagnostics import for_request, CACHE_DIAGNOSTIC_KWARG
+            probe = for_request(user_id=self.user_id, conversation_id=self.conversation_id,
+                                model_id=model_for_user, run_id=self.chat_run_id or "",
+                                request_id=request_id, step=step + 1)
+            if probe is not None:
+                _completion_kw[CACHE_DIAGNOSTIC_KWARG] = probe
         return _completion_kw
 
     async def _start_prefill_progress(self) -> None:
@@ -3102,6 +3164,8 @@ class FlopsRunner(Runner):
         self._stream_finish_reason = None
         self._last_step_usage = None
         self._last_stream_usage_raw = None
+        self._responses_items = []
+        self._responses_display = []
 
     @override
     async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:
@@ -3137,6 +3201,14 @@ class FlopsRunner(Runner):
         （同帧带正文 + 并行工具分片 + 终止信息是常态），所以本钩子一帧可能被调多次：
         这里所有打点都**按通道各自幂等**，不能再靠"一帧调一次"的假设。
         """
+        if isinstance(chunk, ProviderStreamChunk):
+            display = {"event": chunk.event, **dict(chunk.data)}
+            if chunk.event in ("hosted_tool", "citations"):
+                self._responses_display.append(display)
+                await self.emit(_ev.ProductEvent("provider_activity", {**display, "provider_type": display.get("type"), "type": "provider_activity"}))
+            return
+        if isinstance(chunk, ResponsesStateFinishChunk):
+            self._responses_items = list(chunk.output_items)
         await super().on_chunk(chunk)   # 框架侧 usage / finish_reason 落位（它只认 FinishStreamChunk）
         if isinstance(chunk, FinishStreamChunk):
             self._absorb_finish_chunk(chunk)
@@ -3682,8 +3754,18 @@ class FlopsRunner(Runner):
         else:
             d = {"role": "assistant", "content": text or "", "run_id": chat_run_id}
             _add_reasoning(d)
+        self._mark_reasoning_kind(d)
         if last_meta:
             d.setdefault("metadata", {})["llm"] = last_meta
+        if self._responses_items:
+            meta = d.setdefault("metadata", {})
+            encrypted = bool(self.session.meta.get("encrypted"))
+            k_conv = (self.keys or {}).get("k_conv")
+            meta["responses_history"] = responses_metadata.pack_history(d, self._responses_items,
+                user_id=self.user_id, model=self.model_for_user, encrypted=encrypted, k_conv=k_conv,
+                extra_tokens=max(0, estimate_tokens(json.dumps(self._responses_items, ensure_ascii=False))
+                    - estimate_tokens(json.dumps({k: d.get(k) for k in ("content", "tool_calls")}, ensure_ascii=False))))
+            responses_metadata.store_display(meta, self._responses_display, encrypted=encrypted, k_conv=k_conv)
         # 救回步提升出来的正文在线端没收到过 token：落轮前补一帧完整 content delta
         # （prefill 拼回开头的场景不补 —— 缺的字在最前面，尾部补帧会错序，交给收尾 revision 对齐）
         if self._emit_promoted_text:

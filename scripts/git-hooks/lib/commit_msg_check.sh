@@ -17,9 +17,26 @@ fi
 
 pattern='claude|cursor|codex|copilot|chatgpt|gemini|codeium|windsurf|aider|devin|tabnine|cody'
 
-if grep -qiE "$pattern" "$msg_file"; then
-    echo "✗ commit 消息未通过校验，请修改措辞后重试。" >&2
-    echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。" >&2
+# 产品名可出现在标题和正文；只限制提交身份及署名/归属。
+# --cached 使用 Git 实际将采用的身份（包含环境变量覆盖）；CI 检查提交对象，
+# 不使用 runner 身份，也不通过 mailmap 改写原始 author/committer。
+if [ "$mode" = "--commit" ]; then
+    identities="$(git show -s --format='%an <%ae>%n%cn <%ce>' "$sha")"
+else
+    identities="$(git var GIT_AUTHOR_IDENT)"$'\n'"$(git var GIT_COMMITTER_IDENT)"
+fi
+identity_pattern="$pattern|noreply@anthropic\.com|cursoragent@cursor\.com|copilot@github\.com"
+if printf '%s\n' "$identities" | grep -qiE "$identity_pattern"; then
+    echo "✗ commit author/committer 包含 AI 身份，请使用真人身份。" >&2
+    exit 1
+fi
+
+# Git 解析尾部 trailer（包含续行）；普通正文中讨论这些工具不属于署名。
+attributions="$(git interpret-trailers --parse < "$msg_file" |
+    awk 'tolower($0) ~ /^(co-authored-by|signed-off-by|authored-by|committed-by|generated-by|assisted-by|reviewed-by|suggested-by):/ { print }')"
+if printf '%s\n' "$attributions" | grep -qiE "$identity_pattern" ||
+   grep -qiE '^[[:space:]]*(🤖[[:space:]]*)?generated with \[?claude code' "$msg_file"; then
+    echo "✗ commit 署名/归属包含 AI 身份，请移除 AI 署名。" >&2
     exit 1
 fi
 

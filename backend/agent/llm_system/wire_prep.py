@@ -411,7 +411,7 @@ def strip_read_pages_display_only_for_llm(input_obj: Any) -> Any:
 def _strip_to_llm_wire_message(m: Dict[str, Any]) -> Dict[str, Any]:
     """仅保留 OpenAI/LiteLLM 线路可识别的字段；去掉 isMeta 等仅 UI / 存储用键。"""
     out: Dict[str, Any] = {}
-    for _k in ("role", "content", "tool_calls", "tool_call_id", "name"):
+    for _k in ("role", "content", "tool_calls", "tool_call_id", "name", "_responses_history_key", "_responses_history_extra_tokens"):
         if _k in m:
             out[_k] = m[_k]
     if m.get("role") == "assistant":
