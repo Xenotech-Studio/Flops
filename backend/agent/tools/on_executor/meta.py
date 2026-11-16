@@ -144,6 +144,7 @@ PACKAGES = [
 2. `local_browser_read()` 读快照：拿到 url/title、正文文本、以及**带 ref 编号的可交互元素清单**。
 3. 按 ref 用 `local_browser_click(ref=...)` / `local_browser_type(ref=..., text=...)` 操作；
    目标按钮只在悬停时出现（行内操作图标、下拉菜单）就先 `local_browser_hover(ref=...)`，它会回带刷新后的清单。
+   type 默认替换原值，text 必须非空；明确清空用 `local_browser_type(ref=..., action="clear")`。placeholder 不是已填值。可编辑下拉输入仅过滤候选，不代表已选择；输入失败/超时先回读，不能盲重试。
 4. 操作后**再次 read** 确认结果——**ref 每次 read 都会重排，不要复用上一轮的旧 ref**。
 5. 需要确认页面真实长相/看图形验证码/核对结果时用 `local_browser_screenshot()`（下一轮你能直接看到截图）。
 
