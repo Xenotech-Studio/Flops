@@ -12,6 +12,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test shared commit policy
+        run: python3 scripts/test_commit_msg_check.py
+
       - name: 校验本次 push/PR 里的提交消息（与本地 commit-msg 钩子同一套规则）
         env:
           EVENT_NAME: ${{ github.event_name }}

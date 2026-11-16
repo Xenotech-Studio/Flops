@@ -1,0 +1,32 @@
+Codex OAuth protocol references
+
+Device authorization was implemented independently against the public protocol in:
+- openai/codex 69231e119bfca0b14453515e97d99688ce1c47c9
+  codex-rs/login/src/device_code_auth.rs, server.rs, oauth_client.rs
+- yetone/magpie ac0b5c287f8f0a193de46b4f35297e1cb39f117e
+  internal/provider/codex_device_signin.go, signin.go
+  Additional review: 6e03b746beb3f2ed8924fe26a74b3fc380a0f98c.
+
+Magpie reference license (retained for protocol-flow adaptation):
+
+MIT License
+
+Copyright (c) 2026 yetone
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

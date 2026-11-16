@@ -121,6 +121,19 @@ def parse_usage_from_chunk_or_response(obj: Any) -> Optional[Dict[str, int]]:
     return None
 
 
+def _reported_token_count(value: Any) -> Optional[int]:
+    """Only a reported nonnegative integer is a count; missing/invalid is unknown."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value >= 0 and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        return int(value.strip())
+    return None
+
+
 def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
     """
     从供应商返回的 usage 中提取与 Prompt/上下文缓存相关的字段。
@@ -128,8 +141,8 @@ def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
     cache_creation_input_tokens。其它供应商若返回同类结构也会被记录。
     """
     result: Dict[str, Any] = {
-        "cached_tokens": 0,
-        "cache_creation_input_tokens": 0,
+        "cached_tokens": None,
+        "cache_creation_input_tokens": None,
         "prompt_tokens_details": None,
         "usage_present": usage is not None,
     }
@@ -141,15 +154,22 @@ def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
     if isinstance(usage, dict):
         udict = cast(Dict[str, Any], usage)
         ptd = udict.get("prompt_tokens_details")
+        if ptd is None:
+            ptd = udict.get("input_tokens_details")
     elif hasattr(usage, "model_dump"):
         try:
             dumped: Any = usage.model_dump()
             udict = dumped
             ptd = dumped.get("prompt_tokens_details") if dumped else None
+            if ptd is None and dumped:
+                ptd = dumped.get("input_tokens_details")
         except Exception:
             ptd = getattr(usage, "prompt_tokens_details", None)
     else:
         ptd = getattr(usage, "prompt_tokens_details", None)
+
+    if ptd is None:
+        ptd = getattr(cast(Any, usage), "input_tokens_details", None)
 
     details_dict: Optional[Dict[str, Any]] = None
     if isinstance(ptd, dict):
@@ -162,22 +182,27 @@ def extract_context_cache_stats_from_usage(usage: Any) -> Dict[str, Any]:
     if details_dict is None and ptd is not None:
         ptd_obj = cast(Any, ptd)
         details_dict = {}
-        for key in ("cached_tokens", "cache_creation_input_tokens"):
+        for key in ("cached_tokens", "cache_creation_input_tokens", "cache_write_tokens"):
             if hasattr(ptd_obj, key):
                 details_dict[key] = getattr(ptd_obj, key, None)
 
     if details_dict:
         result["prompt_tokens_details"] = details_dict
-        result["cached_tokens"] = _coerce_int(details_dict.get("cached_tokens"))
-        result["cache_creation_input_tokens"] = _coerce_int(
+        result["cached_tokens"] = _reported_token_count(details_dict.get("cached_tokens"))
+        result["cache_creation_input_tokens"] = _reported_token_count(
             details_dict.get("cache_creation_input_tokens")
         )
+        if result["cache_creation_input_tokens"] is None:
+            result["cache_creation_input_tokens"] = _reported_token_count(details_dict.get("cache_write_tokens"))
 
-    # 少数代理在 usage 顶层提供缓存读计数
-    if result["cached_tokens"] == 0 and udict:
-        alt = udict.get("cache_read_input_tokens")
-        if alt is not None:
-            result["cached_tokens"] = _coerce_int(alt)
+    # Explicit zero has priority too; an absent metric may use a provider alias.
+    for key in ("cache_read_input_tokens", "prompt_cache_hit_tokens"):
+        if result["cached_tokens"] is None:
+            value = udict.get(key) if udict is not None else getattr(cast(Any, usage), key, None)
+            result["cached_tokens"] = _reported_token_count(value)
+    if result["cache_creation_input_tokens"] is None:
+        value = udict.get("cache_creation_input_tokens") if udict is not None else getattr(cast(Any, usage), "cache_creation_input_tokens", None)
+        result["cache_creation_input_tokens"] = _reported_token_count(value)
 
     return result
 
@@ -219,7 +244,8 @@ def build_llm_call_meta(
     这次调用消耗多少 token、cache 命中率等。没有 usage 也返回（至少带 model /
     step / finish_reason），保证前端渲染口径统一。
 
-    ``cache_hit_rate`` = cached_tokens / prompt_tokens（prompt=0 时省略，避免除零/误导）。
+    ``cached_tokens`` 缺失时为 None；仅已报告的缓存数可计算 ``cache_hit_rate``。
+    分母为本次 prompt_tokens（prompt=0 时省略），旧消息不回写。
     ``step`` 传人类可读的 1-based 序号。``duration_s`` 为本步墙钟秒，落库成 duration_ms。
     """
     u = dict(usage or {})
@@ -227,8 +253,8 @@ def build_llm_call_meta(
     pt = _coerce_int(u.get("prompt_tokens"))
     ct = _coerce_int(u.get("completion_tokens"))
     tt = _coerce_int(u.get("total_tokens")) or (pt + ct)
-    cached = _coerce_int(cs.get("cached_tokens"))
-    cache_created = _coerce_int(cs.get("cache_creation_input_tokens"))
+    cached = _reported_token_count(cs.get("cached_tokens"))
+    cache_created = _reported_token_count(cs.get("cache_creation_input_tokens"))
     meta: Dict[str, Any] = {
         "model": ((model or "").strip() or None),
         "prompt_tokens": pt,
@@ -242,7 +268,7 @@ def build_llm_call_meta(
             meta["step"] = int(step)
         except (TypeError, ValueError):
             pass
-    if pt > 0:
+    if pt > 0 and cached is not None:
         meta["cache_hit_rate"] = round(cached / pt, 4)
     if finish_reason:
         meta["finish_reason"] = str(finish_reason)

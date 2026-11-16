@@ -3228,6 +3228,8 @@ from agent.conversation_system.data.hybrid_store import _flatten_conv_meta as _f
 from agent.identity_system import api as _r_agentf
 from agent.llm_system import api as _r_models
 from agent.llm_system import siwc_api as _r_siwc
+from agent.llm_system import codex_api as _r_codex
+from agent.llm_system import subscription_usage as _r_subscription_usage
 from subsystems.auth_system import api as _auth_api
 from agent.usage_system import api as _usage_api
 from agent.tools.flowdoc import api as _r_flowdoc
@@ -3242,6 +3244,8 @@ from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
+app.include_router(_r_codex.router)
+app.include_router(_r_subscription_usage.router)
 app.include_router(_r_siwc.router)  # Sign in with ChatGPT：/api/user/siwc/*（用户自己的 ChatGPT 订阅）
 app.include_router(_auth_api.router)   # transport 公钥
 app.include_router(_usage_api.router)
@@ -3304,6 +3308,9 @@ _TRANSIENT_LLM_MSG_HINTS = (
 
 def _is_transient_llm_error(e: BaseException) -> bool:
     """该 LLM 异常是否属于首字节前可退避重试的瞬时故障。保守：拿不准判 False（立即上抛）。"""
+    explicit = getattr(e, "retryable", None)
+    if isinstance(explicit, bool):
+        return explicit
     status = getattr(e, "status_code", None)
     if isinstance(status, int) and status in _TRANSIENT_LLM_STATUS:
         return True

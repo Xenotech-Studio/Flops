@@ -19,7 +19,7 @@ import os
 from typing import Any, Dict, Literal, NamedTuple, Tuple
 
 from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
-from agent.llm_system import deepseek_responses, responses_backend, siwc_stream, siwc_tokens, user_provider_keys, zhipu_responses
+from agent.llm_system import deepseek_responses, responses_backend, siwc_stream, siwc_tokens, codex_catalog, codex_stream, user_provider_keys, zhipu_responses
 
 _logger = logging.getLogger(__name__)
 
@@ -238,6 +238,16 @@ def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> st
     # flops 资源节点始终走服务器资源 key（不属于 BYOK 范畴）
     if _is_flops_resource_model(market):
         return _flops_resource_llm_api_key()
+    if codex_catalog.is_codex_market_id(market):
+        if not owner or owner == OFFICIAL_OWNER or not codex_catalog.model_metadata(model_id):
+            return ""
+        from agent.llm_system.codex_tokens import CodexError
+        try:
+            return str(codex_catalog.credential(owner)["access_token"])
+        except CodexError as exc:
+            if exc.code == "operation_in_progress":
+                raise RuntimeError("Codex 授权正在刷新，请稍后重试。") from None
+            return ""
     if siwc_tokens.is_siwc_market_id(market):
         # SIWC：凭据不是 API key 而是 OAuth access_token（owner 即令牌主人）。
         # 它作为 Bearer 透传给本机 siwc 代理，再由代理原样转给 OpenAI。
@@ -284,6 +294,8 @@ def siwc_access_token_for_owner(owner: str | None) -> str:
 
 def missing_api_key_message(model_id: str) -> str:
     """门槛文案：当前模型拿不到凭据时该跟用户说什么（BYOK / 官方订阅 vs SIWC 授权失效）。"""
+    if codex_catalog.is_codex_market_id(market_id_of(str(model_id or "").strip())):
+        return "Codex 订阅授权不可用，请到设置重新连接 Codex。"
     if siwc_tokens.is_siwc_market_id(market_id_of(str(model_id or "").strip())):
         return SIWC_AUTH_EXPIRED_MESSAGE
     return (
@@ -323,6 +335,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "suanli"
     if mid.startswith("compshare/"):
         return "compshare"
+    if codex_catalog.is_codex_market_id(mid):
+        return "codex"
     if siwc_tokens.is_siwc_market_id(mid):
         return "siwc"
     if _is_flops_resource_model(mid):
@@ -385,6 +399,10 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
     if mid.startswith("compshare/"):
         litellm_model = "openai/" + mid[len("compshare/") :]
         return (litellm_model, {"api_key": api_key, "api_base": COMPSHARE_API_BASE})
+    if codex_catalog.is_codex_market_id(mid):
+        return ("openai/" + mid[len(codex_catalog.MARKET_PREFIX):], {
+            "api_key": api_key, responses_backend.FLOPS_BACKEND_KWARG: codex_stream.CODEX_BACKEND_CONFIG.name,
+        })
     if siwc_tokens.is_siwc_market_id(mid):
         # ChatGPT 订阅（SIWC）：令牌只开放 OpenAI 的 Responses API，这条请求根本不走 litellm——
         # 产品层 LLM seam（server._FlopsLLMStreamClient）按 flops_backend sentinel 分流到
