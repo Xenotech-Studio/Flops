@@ -10,13 +10,14 @@ import json
 import time
 from typing import Any, Mapping, Optional, cast
 
-from agent.conversation_system.compress import prepare_context_projection
+from agent.conversation_system.compress import prepare_context_projection, token_estimation_parameters
+from agent.conversation_system.context_usage_stream import StreamEstimate
 from agent.conversation_system.context_token_telemetry import build_final_wire_token_estimate
 from agent.conversation_system.message_normalize import format_message_metadata, with_user_attachment_context
 from agent.llm_system.context_window import default_context_window_info, model_context_window_info
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.llm_system.model_identity import market_id_of, split_owner
-from agent.llm_system.reasoning_wire import wire_assistant_messages_for_model
+from agent.llm_system.reasoning_wire import reasoning_history_policy_for_model, wire_assistant_messages_for_model
 from agent.llm_system.wire_prep import (
     balance_tool_calls_for_wire, build_llm_messages_with_read_pages_display_stripped,
     convert_nonfirst_system_to_user_for_local_models, strip_image_url_parts_for_nonvision_model,
@@ -76,8 +77,10 @@ def contains_embedded_image(messages: list[dict[str, Any]]) -> bool:
 
 
 def observe_wire(messages: list[dict[str, Any]], tools: list[Any], *, model_id: str,
-                 run_id: str, request_id: str, step: int, meta: Mapping[str, Any]) -> dict[str, Any]:
-    estimate = build_final_wire_token_estimate(messages, tools, system_layers={}, canonical_projection_estimate=0)
+                 run_id: str, request_id: str, step: int, meta: Mapping[str, Any],
+                 estimate: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    if estimate is None:
+        estimate = build_final_wire_token_estimate(messages, tools, system_layers={}, canonical_projection_estimate=0)
     return {
         "model_id": model_id, "run_id": run_id, "request_id": request_id, "step": step,
         "wire_fingerprint": _digest(messages), "wire_message_count": len(messages),
@@ -127,8 +130,10 @@ def project_display_wire(meta: dict[str, Any], messages: list[dict[str, Any]], *
 def build_snapshot(*, user_id: str, conversation_id: str, model_id: str, run_id: str,
                    request_id: str, step: int, meta: dict[str, Any], messages: list[dict[str, Any]],
                    wire: list[dict[str, Any]], tools: list[Any], anchor: Optional[dict[str, Any]],
-                   streaming: bool = False, projection_unverified: bool = False) -> dict[str, Any]:
-    observation = observe_wire(wire, tools, model_id=model_id, run_id=run_id, request_id=request_id, step=step, meta=meta)
+                   streaming: bool = False, projection_unverified: bool = False,
+                   observation: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    if observation is None:
+        observation = observe_wire(wire, tools, model_id=model_id, run_id=run_id, request_id=request_id, step=step, meta=meta)
     estimated = int(observation["wire_tokens"])
     added: Optional[int] = None
     basis = "wire_estimate"
@@ -140,7 +145,7 @@ def build_snapshot(*, user_id: str, conversation_id: str, model_id: str, run_id:
             and anchor.get("tools_fingerprint") == observation["tools_fingerprint"]
             and anchor.get("summary_id") == observation["summary_id"]
             and anchor.get("history_revision") == observation["history_revision"]
-            and anchor.get("wire_fingerprint") == _digest(wire[:count])
+            and anchor.get("wire_fingerprint") == (observation["wire_fingerprint"] if count == len(wire) else _digest(wire[:count]))
             and _number(anchor.get("input_tokens")) is not None
         )
         if valid:
@@ -166,6 +171,26 @@ def build_snapshot(*, user_id: str, conversation_id: str, model_id: str, run_id:
         "history_boundary": history_boundary(meta, messages),
         "wire_fingerprint": None if projection_unverified else observation["wire_fingerprint"], "anchor": anchor,
     }
+
+
+def stream_estimator(model_id: str, *, has_tools: bool) -> StreamEstimate:
+    return StreamEstimate(token_estimation_parameters(), replay_reasoning=(
+        has_tools and reasoning_history_policy_for_model(model_id) != "omit"))
+
+
+def stream_snapshot(snapshot: Mapping[str, Any], observation: Mapping[str, Any],
+                    output: Optional[StreamEstimate], raw_usage: Any) -> dict[str, Any]:
+    """Only request-local numbers; never reconstruct wire from growing history."""
+    measured = input_usage_tokens(raw_usage)
+    base = measured if measured is not None else _number(snapshot.get("current_tokens"))
+    added = output.tokens if output is not None else None
+    known = base is not None and added is not None
+    anchor = anchor_with_usage(observation, raw_usage) or snapshot.get("anchor")
+    return {**snapshot, "as_of": time.time(), "streaming": True, "anchor": anchor,
+            "basis": ("input_usage_plus_estimate" if measured is not None else snapshot.get("basis")) if known else "unknown",
+            "reason": "" if known else "stream_estimate_unavailable", "estimated": True,
+            "current_tokens": base + added if base is not None and added is not None else None,
+            "estimated_added_tokens": added if known else None}
 
 
 def saved_anchor(meta: Mapping[str, Any], user_id: str, conversation_id: str) -> Optional[dict[str, Any]]:

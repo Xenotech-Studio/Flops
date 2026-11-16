@@ -197,13 +197,24 @@ def save_conversation(conv: dict[str, Any]) -> None:
         if previous is not None:
             previous_meta: dict[str, Any] = json.loads(previous["meta_json"] or "{}")
             merged_meta = dict(cast(dict[str, Any], meta or {}))
-            for field in CONVERSATION_GRANT_FIELDS:
+            for field in (*CONVERSATION_GRANT_FIELDS, "context_projection_state_v1"):
                 if field in previous_meta:
                     merged_meta[field] = previous_meta[field]
                 else:
                     merged_meta.pop(field, None)
             meta_json = json.dumps(merged_meta, ensure_ascii=False)
             conv["meta"] = merged_meta
+            state = merged_meta.get("context_projection_state_v1")
+            if isinstance(state, dict):
+                # Only the atomic generation transaction may advance this mirror.
+                conv["active_context_summary_id"] = cast(dict[str, Any], state).get("active_summary_id")
+        elif meta:
+            # New/forked conversations adopt their own boundary through CAS. Do
+            # not accept another conversation's frozen identity map as authority.
+            initial_meta = dict(cast(dict[str, Any], meta))
+            initial_meta.pop("context_projection_state_v1", None)
+            meta_json = json.dumps(initial_meta, ensure_ascii=False)
+            conv["meta"] = initial_meta
         # UPSERT (not INSERT OR REPLACE). SQLite REPLACE deletes the existing
         # row before inserting, which fires ON DELETE CASCADE on the messages
         # and compactions FKs — wiping out all child rows. The UPSERT form

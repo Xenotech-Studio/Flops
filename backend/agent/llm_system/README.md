@@ -30,3 +30,12 @@ Grok X 研究通过 `x_research.py` 的用途绑定、`data.py` 的独立加密 
 `xai_responses.py` 的 Responses 注册适配接入。`xai_auth.py` 仅做 API key 鉴权检查。
 专项 Runner 位于产品层 conversation_system，主聊天/普通能力测试不可使用该绑定。
 接口、Mac 透传契约、安全边界和真实验收步骤见 [X-RESEARCH](../../../docs/devdoc/X-RESEARCH.md)。
+# 请求诊断中的上下文策略版本
+
+独立请求采集的 `context_plaintext`（旧加密归档为解密后的 context）沿用现有
+`projection` 字段，新增 `context_policy_v1`：实际请求策略版本、参数指纹、压缩代际、
+projection_id、触发原因和摘要/尾部边界。它不进入 wire body，也不改变缓存 key。
+重试沿用该 body 的投影快照，attempt/retry 仍在实际发送时关联；摘要调用标记来源代际
+和候选代际。旧记录保持原样，缺失版本表示 unknown/legacy，不能当作新策略。
+build 指纹同时覆盖稳定投影实现及加载的框架代码。现有采集开关、期限、容量、
+明文/密文权限和未覆盖渠道均不因这次上下文策略改造而变化。

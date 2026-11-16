@@ -186,3 +186,34 @@ plaintext-parent copies produce a reason-coded bell; missing recipient keys reta
 input for a keyed run. SSE and LLM context use that same delivered content. Framework
 Inbox remains unaware of product keys and authorization. Storage-body rewrites, including
 re-encryption, conservatively invalidate an old reference; metadata-only resaves do not.
+# 稳定工具投影与压缩代际
+
+`context_policy.py` 是产品层适配，框架机制在
+`flops_agent.engine.stable_compaction`。策略版本为 `stable-tool-generations-v1`。
+原始消息和工具正文不改写；工具首次表示使用当前 16,000 字符预算与原有豁免，
+普通续轮、重试和恢复不会再因年龄降档。图片的省略决策也固定到代际边界；
+新图片按首次消息预算呈现。用户文本和工具调用参数的既有投影规则保持不变。
+
+首次接入既有历史记录 `legacy_adoption`（generation 0），明确承认这是一处策略边界。
+后续仅在原有 66% 触发线启动压缩：上一代摘要与新增覆盖段共同进入摘要输入，
+该输入使用降档前工具表示，不再静默丢弃最早内容。现有输入字符上限（默认 80,000）
+超限时受控失败；摘要输出上限不调低。摘要、保尾和去重回注合计必须满足原有压后目标
+（通常窗口 33%，仍受原有保尾下限保护），否则保留上一代；可选回注按完整项让出预算。
+最终 wire 超窗时新策略拒绝发送，不再用紧急裁字破坏指令或结构。
+
+`data/context_policy.py` 将新摘要、`context_projection_state_v1` 和兼容字段
+`active_context_summary_id` 在一个 SQLite CAS 事务中提交。状态仅含策略参数、
+稳定身份/档位、边界、代际及哈希，不存工具正文副本；正文仍按原权限和加密路径追索。
+每次真实请求从 SQLite 恢复完整代际；普通会话保存不能覆盖此状态，Redis 不是其权威来源。
+摘要期间的新到达消息在提交前重读并参与预算；摘要覆盖段若变化则拒绝提交。
+
+请求采集沿用原有开关与独立库，在 `projection.context_policy_v1` 中保存实际请求的
+版本、参数指纹、generation、projection_id、触发原因及边界。旧归档不回填；
+缺失字段按 `unknown/legacy` 分组。框架和产品层必须使用配套提交；API 旧字段保留。
+
+流式占用统计的性能边界：`context_usage_stream.StreamEstimate` 只累计新分片字符权重，
+不保留第二份输出、不读取历史或工具 schema、不创建后台任务。流中占用推送仍暂停；
+`_publish_context_usage(partial=True)` 对旧事件调用者也直接返回。流结束时只用请求快照、
+增量数字和供应商 input usage 校正；隐藏 reasoning output usage 不当作保留历史叠加。
+完整 display projection 仅在请求或已保存步骤边界生成，同一边界复用；工具批次中途不重算。
+请求边界复用已有 final-wire estimate，统计故障保持旁路，未知值为 null 而非零。

@@ -46,6 +46,8 @@ def test_incomplete_summary_refresh_keeps_previous_valid_pair(capture):
 def test_context_check_runs_again_after_a_tool_result(capture, monkeypatch):
     make_runner, build, _writes = capture
     runner = make_runner('context_each_step_test', {})
+    from agent.conversation_system.data.conversation import save_conversation
+    save_conversation({'id': runner.conversation_id, 'user_id': runner.user_id})
     runner.main_model_for_compress = runner.model_for_user
     runner.chat_messages = [{'role': 'user', 'content': 'start'}]
     checked = []

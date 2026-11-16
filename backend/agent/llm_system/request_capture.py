@@ -12,7 +12,7 @@ import base64
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
 import contextvars
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, wraps
 import hashlib
 import hmac
@@ -82,6 +82,14 @@ def scope(context: CaptureContext | None) -> Generator[None, None, None]:
 def _runner_context(runner: Any, purpose: str = "main") -> CaptureContext:
     meta = runner.session.meta
     projection = {key: meta.get(key) for key in ("active_context_summary_id", "context_usage_snapshot") if key in meta}
+    policy_trace = getattr(runner, "_context_policy_trace", None)
+    if policy_trace:
+        projection["context_policy_v1"] = dict(policy_trace)
+    elif meta.get("context_projection_state_v1"):
+        from flops_agent.engine.stable_compaction import trace
+        projection["context_policy_v1"] = trace(meta["context_projection_state_v1"])
+    else:
+        projection["context_policy_v1"] = {"strategy_version": "unknown/legacy"}
     return CaptureContext(user_id=runner.user_id, conversation_id=runner.conversation_id,
                           model=runner.model_for_user or "", run_id=runner.chat_run_id or None,
                           request_id=runner.request_id, step=runner.step + 1,
@@ -102,7 +110,9 @@ def capture_build_request(function: Callable[..., Any]) -> Any:
             result = await function(runner, *args, **kwargs)
         if enabled:
             # Read counters when the actual attempt starts; retries reuse kwargs.
-            result[CAPTURE_KWARG] = lambda: _runner_context(runner)
+            # The projection belongs to this body even if a later step advances the runner.
+            projection = dict(_runner_context(runner).projection)
+            result[CAPTURE_KWARG] = lambda: replace(_runner_context(runner), projection=projection)
         return result
     return wrapped
 
@@ -120,7 +130,7 @@ def capture_compaction_schedule(function: Callable[..., Any]) -> Any:
 
 
 @contextmanager
-def summary_scope(*, redis_key: str, request_id: str, model: str) -> Generator[None, None, None]:
+def summary_scope(*, redis_key: str, request_id: str, model: str, projection: dict[str, Any] | None = None) -> Generator[None, None, None]:
     parts = redis_key.split(":", 2)
     inherited = _scope.get()
     if len(parts) != 3 or parts[0] != "conversation":
@@ -132,6 +142,7 @@ def summary_scope(*, redis_key: str, request_id: str, model: str) -> Generator[N
     context = CaptureContext(user, conversation, model,
                              inherited.run_id if same and inherited else None, request_id,
                              inherited.step if same and inherited else None, purpose="context_summary",
+                             projection=projection or (inherited.projection if same and inherited else {}),
                              key_envelope=inherited.key_envelope if same and inherited else None)
     with scope(context if owner_control(context) else None):
         yield
@@ -223,7 +234,10 @@ def build_identity() -> dict[str, Any]:
              "backend/agent/conversation_system/compress.py", "backend/flops_agent/src/flops_agent/engine/compaction.py",
              "backend/agent/llm_system/prompts.py", "backend/agent/llm_system/wire_prep.py",
              "backend/agent/llm_system/responses_metadata.py", "backend/agent/tools/chat_toolset.py",
-             "backend/flops_agent/src/flops_agent/tools/registry.py")
+             "backend/flops_agent/src/flops_agent/tools/registry.py",
+             "backend/flops_agent/src/flops_agent/engine/stable_compaction.py",
+             "backend/agent/conversation_system/context_policy.py",
+             "backend/agent/conversation_system/data/context_policy.py")
     files = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names if (root / name).is_file()}
     head = "unknown"
     git = root / ".git"
@@ -237,7 +251,10 @@ def build_identity() -> dict[str, Any]:
             head = value
     code: dict[str, str] = {}
     for module_name, function_name in (("agent.llm_system.responses_backend", "build_responses_payload"),
-                                       ("agent.conversation_system.compress", "_projection_config")):
+                                       ("agent.conversation_system.compress", "_projection_config"),
+                                       ("agent.conversation_system.context_policy", "compact"),
+                                       ("flops_agent.engine.stable_compaction", "project"),
+                                       ("flops_agent.engine.stable_compaction", "next_generation")):
         function = getattr(sys.modules.get(module_name), function_name, None)
         if callable(function) and hasattr(function, "__code__"):
             code[module_name + "." + function_name] = hashlib.sha256(marshal.dumps(function.__code__)).hexdigest()
@@ -250,6 +267,10 @@ def build_identity() -> dict[str, Any]:
     identity = {"schema_version": SCHEMA_VERSION, "projection_record_version": PROJECTION_RECORD_VERSION,
                 "git_head": head, "source_sha256_at_first_capture": files, "loaded_code_sha256": code,
                 "python": sys.version.split()[0], "dependencies": dependencies}
+    framework_module = sys.modules.get("flops_agent.engine.stable_compaction")
+    if framework_module is not None:
+        identity["context_framework_source"] = str(getattr(framework_module, "__file__", "unknown"))
+        identity["context_strategy_implementation"] = getattr(framework_module, "STRATEGY_VERSION", "unknown")
     return {**identity, "build_id": hashlib.sha256(_json(identity)).hexdigest()}
 
 

@@ -157,12 +157,13 @@ def test_disconnect_stream_delta_not_persisted_or_mistaken_for_usage(path):
         with pytest.raises(Exception, match='(?i)(disconnect|terminat|stream|流)'):
             await r.stream_llm()
         streamed = [e.payload['context_usage'] for e in path.frames if getattr(e, 'kind', '') == 'context_usage' and e.payload['context_usage']['streaming']]
-        assert streamed
+        assert streamed == []  # The per-chunk publisher remains disabled.
+        assert any(type(e).__name__ == 'TextDelta' for e in path.frames)
         await r._publish_context_usage(persist=True)
         value = (await path.get())['context_usage']
         assert value['last_input'] is None
         assert value['streaming'] is False
-        assert value['current_tokens'] <= streamed[-1]['current_tokens']
+        assert isinstance(value['current_tokens'], int) and value['current_tokens'] >= 0
         assert len(path.db.load_messages(path.cid, owner_id=path.uid)) == 1
     asyncio.run(go())
 
@@ -338,7 +339,8 @@ def test_framework_tool_step_uses_product_persistence_and_next_model_request(pat
         assert value['estimated_added_tokens'] > 0
         assert r.execute_tool.await_count == 1
         observations=[e.payload['context_usage'] for e in p.frames if getattr(e,'kind','')=='context_usage']
-        assert observations[-2]['streaming'] is True
+        # End-of-stream correction is numeric; per-tool rebuilds are disabled.
+        assert sum(item['streaming'] for item in observations) == 1
         assert observations[-1]['streaming'] is False
         p.behavior.update(tools=False, input=135000)
         r.step += 1
