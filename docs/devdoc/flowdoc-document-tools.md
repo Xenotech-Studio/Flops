@@ -62,6 +62,31 @@ LLM 可用的文档工具，用于在 FlowDoc 中规划放置位置、以「录�
 - **FlowDoc 服务端**：`/api/ws/{doc_id}` 要求握手里带 `Authorization: Bearer <token>`（与 HTTP API 一致），否则 4401 关闭。
 - **依赖**：WebSocket 代理需 Python 包 `websockets`（`pip install websockets`）。
 
+## 文档树批量删除代理
+
+服务端依赖：独立 `flowdoc-server` 仓提交 `bef53c18c860de5ce712191be47b888b18efa5f1`
+或包含它的后继提交，含后代权限预检。它不是 Flops 的 git submodule，须独立归档和同步。
+
+`POST /api/flowdoc/tx/items/batch-delete?conversation_id=<optional>` 接收
+`{"item_ids":["node-id"]}`。Flops 只向 FlowDoc 的 `POST /api/tree/items/batch-delete`
+转发一次请求；参数校验、权限、父子去重、递归删除和资源清理由 FlowDoc 权威实现负责。
+当前请求的登录身份决定用户范围；`conversation_id` 保留为可选兼容参数，不授予额外权限，
+也不转发给 FlowDoc。不能用同一 conversation_id 访问其他用户的文档树。
+
+成功 JSON 为 `{"success":true,"deleted_ids":[...],"deleted_root_ids":[...]}`。
+`deleted_ids` 包括全部实际删除的后代；`deleted_root_ids` 去重并归并父子选择。
+FlowDoc 在写入前验证所有待删根及后代，非法/空选择、不存在、系统根或无权限使整批失败。
+代理原样保留上游非 2xx 状态及 `error`/`detail`，不循环单删，也不自动重试。
+
+预检失败保证零删除；**基础设施故障不等于已回滚**。Redis EXEC 应答丢失/执行错误，
+或 Redis 与 FlowBase SQLite 部分完成，会返回 503 和不确定/待恢复错误及 `operation_id`。
+两库不是跨存储原子事务，客户端须刷新核对后再操作。传输失败在 Flops 返回 502，
+同样不能据此推断上游没有执行。Yjs 正文与快照仍按既有单删语义保留。
+
+Flops 代理回归：`backend/tests/test_flowdoc_batch_delete_proxy.py`；FlowDoc 独立仓的
+`test_tree_batch_delete.py`、`test_tree_flowbase_delete.py`、`test_tree_write.py`
+覆盖隔离数据下的权限、全量结果、去重、单删兼容、并发和恢复边界。
+
 ## 打开工具包
 
 在对话中让 LLM 打开 `/tools/flowdoc` 即可使用上述工具。

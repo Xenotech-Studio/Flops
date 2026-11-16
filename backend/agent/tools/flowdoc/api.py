@@ -179,6 +179,23 @@ async def flowdoc_get_tree_item_meta(
         return {"success": False, "error": str(e), "id": did}
 
 
+@router.post("/api/flowdoc/tx/items/batch-delete")
+async def flowdoc_batch_delete_proxy(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+    conversation_id: Optional[str] = Query(None),
+):
+    """Forward {item_ids: [...]} to FlowDoc's authoritative batch deletion.
+
+    FlowDoc validates every target before mutation and returns success,
+    deleted_ids (including descendants), and deleted_root_ids. Preserve its
+    non-2xx errors, including uncertain commit outcomes; never retry deletion.
+    """
+    return await flowdoc_tree_api_proxy(
+        "items/batch-delete", request, user_id, conversation_id,
+    )
+
+
 @router.api_route("/api/flowdoc/tx/{tree_subpath:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def flowdoc_tree_api_proxy(
     tree_subpath: str,
