@@ -150,7 +150,10 @@ def test_exact_serializer_encryption_usage_and_unchanged_wire(archive, monkeypat
 
 
 @pytest.mark.skipif(not HAS_CODEX or NativeHistory is None, reason="native Codex adapter is not installed")
-def test_native_history_is_captured_after_adapter(archive, monkeypatch):
+@pytest.mark.parametrize("plaintext", [False, True])
+def test_native_history_is_captured_after_adapter(archive, monkeypatch, plaintext):
+    if plaintext:
+        monkeypatch.setattr(storage, "PLAINTEXT_CAPTURE_OWNERS", frozenset({USER}))
     seen = transport(monkeypatch)
     archive.enable(USER, CONV)
     request = body()
@@ -161,7 +164,7 @@ def test_native_history_is_captured_after_adapter(archive, monkeypatch):
     request["messages"].extend([message, {"role": "user", "content": "next synthetic turn"}])
     run(request)
     record, = rows(archive)
-    raw, _ = capture.decrypt_record(record, KEY)
+    raw, _ = capture.read_record(record, None if plaintext else KEY)
     assert raw == seen[0][0]
     assert b"synthetic-provider-native-state" in raw
     assert b"_responses_history" not in raw
@@ -427,3 +430,181 @@ def test_read_only_analysis_returns_differences_without_content():
     result=module.compare(a,b)
     assert result["same_sections"]["instructions"] and not result["same_sections"]["input"]
     assert PRIVATE not in json.dumps(result) and "synthetic one" not in json.dumps(result)
+
+
+@pytest.fixture
+def plaintext_owner(monkeypatch):
+    # Never use a real owner identity in tests.
+    monkeypatch.setattr(storage, "PLAINTEXT_CAPTURE_OWNERS", frozenset({USER}))
+
+
+@pytest.mark.parametrize("config", [CODEX_BACKEND_CONFIG, SIWC_BACKEND_CONFIG, DEEPSEEK_BACKEND_CONFIG])
+def test_plaintext_exact_wire_without_key_and_no_headers(archive, monkeypatch, plaintext_owner, config):
+    seen = transport(monkeypatch)
+    run(body(), config, key=None)
+    assert not archive.path.exists()
+    control = archive.enable(USER, CONV)
+    def forbidden():
+        raise AssertionError("plaintext capture must not request a conversation key")
+    monkeypatch.setattr(capture, "get_active_kconv", forbidden)
+    assert run(body(), config, key=None)
+    record, = rows(archive)
+    raw, private = capture.read_record(record)
+    assert raw == seen[0][0] == seen[1][0]
+    assert seen[0][1] == seen[1][1]
+    assert record["encoding"] == storage.PLAINTEXT_ENCODING
+    assert record["payload_plaintext"] == raw and record["payload_ciphertext"] == b""
+    assert record["context_ciphertext"] == b"" and record["key_envelope"] is None
+    assert record["encrypted_bytes"] == 0 and record["stored_bytes"] == len(raw) + len(record["context_plaintext"])
+    assert PRIVATE.encode() in raw and SECRET.encode() not in raw
+    assert private["wire_encoding"] == "httpx-request-content"
+    assert record["input_tokens"] == 4096 and record["cached_tokens"] == 2048
+    status = archive.status(USER, CONV)
+    assert status["storage_encoding"] == storage.PLAINTEXT_ENCODING and status["requires_conversation_key"] is False
+    assert status["expires_at"] == control["expires_at"] and status["max_requests"] == 200
+    assert status["max_bytes"] == 128 * 1024 * 1024 and status["recorded"] == 1
+    for file in archive.path.parent.iterdir():
+        assert file.stat().st_mode & 0o077 == 0
+        assert SECRET.encode() not in file.read_bytes() and KEY not in file.read_bytes()
+    assert archive.path.parent.stat().st_mode & 0o777 == 0o700
+    with archive.connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+    with pytest.raises(ValueError):
+        capture.read_record({**record, "payload_plaintext": raw + b" "})
+
+
+def test_plaintext_consent_does_not_change_other_owner_or_enable_scope(archive, monkeypatch, plaintext_owner):
+    seen = transport(monkeypatch)
+    archive.enable("test-other-owner", CONV)
+    run(body(), key=None)  # Our conversation was never enabled.
+    run(body(), ctx=context(user_id="test-other-owner"), key=None)
+    assert rows(archive) == [] and archive.rows("test-other-owner", CONV) == []
+    run(body(), ctx=context(user_id="test-other-owner"))
+    capture._writer.jobs.join()
+    other, = archive.rows("test-other-owner", CONV)
+    assert other["encoding"] == storage.ENCRYPTED_ENCODING
+    assert other["payload_plaintext"] is None and capture.read_record(other, KEY)[0] == seen[2][0]
+    with pytest.raises(ValueError):
+        capture.read_record(other)
+
+
+@pytest.mark.parametrize("reason", ["expired", "stopped", "capacity", "oversize", "storage"])
+def test_plaintext_limits_and_failures_preserve_provider(archive, monkeypatch, plaintext_owner, reason):
+    seen = transport(monkeypatch)
+    control = archive.enable(USER, CONV, max_bytes=1024 if reason == "capacity" else 128*1024*1024)
+    request = body()
+    if reason == "expired":
+        with archive.connect(write=True) as conn: conn.execute("UPDATE controls SET expires_at=0")
+    if reason == "stopped": archive.disable(USER, CONV)
+    if reason == "capacity": request["messages"][0]["content"] = PRIVATE * 200
+    if reason == "oversize": monkeypatch.setattr(capture, "MAX_BODY_BYTES", 10)
+    if reason == "storage":
+        def fail(*args): raise sqlite3.OperationalError("synthetic failure")
+        monkeypatch.setattr(storage.CaptureStore, "start", fail)
+    assert run(request, key=None)
+    assert len(seen) == 1 and rows(archive) == []
+    if reason == "capacity": assert archive.status(USER, CONV)["last_reason"] == "capacity"
+    if reason == "oversize": assert archive.status(USER, CONV)["persistent_skip_counts"] == {"body_too_large": 1}
+    if reason == "storage": assert capture.counters(control["capture_id"])["storage_error"] == 1
+
+
+@pytest.mark.parametrize("secret", [SECRET, "flops-diag:v1:synthetic-not-a-real-key", '{"k_conv_b64":"synthetic-not-a-real-key"}'])
+def test_plaintext_credential_rejection_is_whole_and_persistent(archive, monkeypatch, plaintext_owner, secret):
+    seen = transport(monkeypatch)
+    archive.enable(USER, CONV)
+    request = body()
+    request["messages"][1]["content"] = secret
+    assert run(request, key=None)
+    assert secret in json.loads(seen[0][0])["input"][0]["content"][0]["text"] and rows(archive) == []
+    assert archive.status(USER, CONV)["persistent_skip_counts"] == {"credential_bearing_payload": 1}
+    capture._writer = capture._Writer()  # Reload loses memory counters, not persisted metadata.
+    assert archive.status(USER, CONV)["persistent_skip_counts"]["credential_bearing_payload"] == 1
+    for file in archive.path.parent.iterdir(): assert secret.encode() not in file.read_bytes()
+
+
+def test_plaintext_owner_api_accepts_unencrypted_conversation_and_exact_export(archive, monkeypatch, plaintext_owner):
+    import base64
+    app = FastAPI(); app.include_router(api.router)
+    app.dependency_overrides[api.get_current_user_id] = lambda: USER
+    monkeypatch.setattr(api, "get_conversation", lambda cid: {"user_id": USER if cid == CONV else "test-foreign", "encrypted": False})
+    monkeypatch.setattr(api.request_log, "FLOPS_DEBUG_LLM_LOGS", False)
+    client = TestClient(app); url = f"/api/conversations/{CONV}/request-capture"
+    assert client.get(url).json()["enabled"] is False and not archive.path.exists()
+    started = client.post(url + "/start", json={}).json()
+    assert started["enabled"] and started["encryption"] == "none"
+    assert started["expires_at"] - started["created_at"] == 86400
+    assert client.get("/api/conversations/test-foreign/request-capture/records").status_code == 404
+    seen = transport(monkeypatch); run(body(), key=None); rows(archive)
+    record, = client.get(url + "/records").json()["records"]
+    assert record["encoding"] == storage.PLAINTEXT_ENCODING
+    assert base64.b64decode(record["payload_plaintext"]) == seen[0][0]
+    assert client.post(url + "/stop").json()["enabled"] is False
+    assert client.delete(url + "/records").status_code == 200
+
+
+def test_schema1_read_and_lazy_migration_preserve_ciphertext_and_control(archive, monkeypatch):
+    from flops_agent.crypto import aes_gcm_encrypt
+    transport(monkeypatch); archive.enable(USER, CONV); run(body())
+    record, = rows(archive)
+    # Freeze actual v1 AAD independently of the implementation/schema constant.
+    raw = b'{"instructions":"synthetic legacy","input":[]}'
+    aad = lambda part: json.dumps(["flops-request-capture", 1, USER, CONV, record["capture_id"], record["attempt_id"], part],
+                                  ensure_ascii=False, separators=(",", ":")).encode()
+    cipher = aes_gcm_encrypt(raw, KEY, aad=aad("body"))
+    ctx = aes_gcm_encrypt(b'{}', KEY, aad=aad("context"))
+    # Synthetic v1 fixture: remove only v2 columns, never touch production DB.
+    with archive.connect(write=True) as conn:
+        conn.execute("UPDATE attempts SET payload_ciphertext=?,context_ciphertext=?", (cipher, ctx))
+        for name in ("encoding", "payload_plaintext", "context_plaintext", "body_sha256", "stored_bytes"):
+            conn.execute("ALTER TABLE attempts DROP COLUMN " + name)
+        conn.execute("ALTER TABLE controls DROP COLUMN skip_counts_json")
+        conn.execute("PRAGMA user_version=1")
+    before = archive.control(USER, CONV)
+    legacy, = archive.rows(USER, CONV)
+    assert capture.read_record(legacy, KEY) == (raw, {})
+    with archive.connect() as conn: assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    monkeypatch.setattr(storage, "PLAINTEXT_CAPTURE_OWNERS", frozenset({USER}))
+    assert run(body(), key=None)  # Already enabled window, no new start or key.
+    old, new = rows(archive)
+    assert old["payload_ciphertext"] == cipher and old["context_ciphertext"] == ctx
+    assert old["encoding"] == storage.ENCRYPTED_ENCODING and capture.read_record(old, KEY) == (raw, {})
+    assert new["encoding"] == storage.PLAINTEXT_ENCODING and capture.read_record(new)[0]
+    after = archive.control(USER, CONV)
+    for name in ("capture_id", "created_at", "expires_at", "enabled", "max_requests", "max_bytes"):
+        assert after[name] == before[name]
+    assert after["recorded"] == before["recorded"] + 1
+    with archive.connect() as conn: assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_analysis_auto_plaintext_skips_legacy_and_never_prints_values(archive, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+    transport(monkeypatch); archive.enable(USER, CONV); run(body()); rows(archive)
+    monkeypatch.setattr(storage, "PLAINTEXT_CAPTURE_OWNERS", frozenset({USER}))
+    run(body(), key=None)
+    changed = body(); changed["messages"][1]["content"] = "synthetic altered private content"
+    run(changed, key=None); rows(archive)
+    path = Path(__file__).resolve().parents[1]/"scripts"/"analyze_request_capture.py"
+    spec = importlib.util.spec_from_file_location("capture_plain_analysis_test", path)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    monkeypatch.setattr(module.sys, "argv", [str(path), "--db", str(archive.path), "--user", USER, "--conversation", CONV])
+    module.main(); output = capsys.readouterr().out
+    assert PRIVATE not in output and "synthetic altered" not in output and SECRET not in output
+    data = [json.loads(line) for line in output.splitlines()]
+    assert data[0]["body_analysis"] == "legacy_encrypted_no_key"
+    assert "diff" not in data[1] and data[2]["compared_with_seq"] == data[1]["seq"]
+    assert data[2]["diff"]["first_input_difference"]["index"] == 0
+    assert data[2]["diff"]["first_structural_difference"]["path"].endswith("text")
+    unsafe = module.compare(b'{"tools":[{"parameters":{"secret arbitrary name":"one"}}]}',
+                            b'{"tools":[{"parameters":{"secret arbitrary name":"two"}}]}')
+    assert "secret arbitrary name" not in json.dumps(unsafe)
+    initial = {"input": [{"type": "function_call_output", "output": "synthetic old result"}]}
+    appended = {"input": [*initial["input"], {"type": "message", "role": "user", "content": "synthetic next turn"}]}
+    diff = module.compare(json.dumps(initial).encode(), json.dumps(appended).encode())
+    assert diff["old_input_is_exact_prefix"] and diff["first_input_difference"]["index"] == 1
+    rewritten = {"input": [{"type": "function_call_output", "output": "synthetic trimmed"}, appended["input"][1]]}
+    diff = module.compare(json.dumps(initial).encode(), json.dumps(rewritten).encode())
+    assert not diff["old_input_is_exact_prefix"]
+    assert diff["first_input_difference"]["difference"]["path"] == "$.input[0].output"
+    assert "synthetic old result" not in json.dumps(diff)

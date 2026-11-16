@@ -1,4 +1,4 @@
-"""Owner-authenticated session controls. Ciphertext-only export; no decryption API."""
+"""Owner-authenticated controls and explicitly encoded diagnostic record export."""
 from __future__ import annotations
 
 import base64
@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from agent.conversation_system.data.conversation import get_conversation
 from subsystems.auth_system.current_user import get_current_user_id
-from .request_capture_store import CaptureStore
+from .request_capture_store import CaptureStore, capture_encoding, ENCRYPTED_ENCODING
 from .request_capture import counters
 from . import request_log
 
@@ -48,7 +48,7 @@ def status(conversation_id: str, user_id: str = Depends(get_current_user_id)) ->
 @router.post("/start")
 def start(conversation_id: str, limits: CaptureLimits, user_id: str = Depends(get_current_user_id)) -> dict[str, Any]:
     row = _owner(user_id, conversation_id)
-    if not row.get("encrypted"):
+    if capture_encoding(user_id) == ENCRYPTED_ENCODING and not row.get("encrypted"):
         raise HTTPException(409, "Capture requires an encrypted conversation and its request-local K_conv; no service-key/plaintext fallback")
     if request_log.FLOPS_DEBUG_LLM_LOGS or cast(dict[str, Any], row.get("meta") or {}).get("llm_request_log") is True:
         raise HTTPException(409, "Legacy plaintext request logging is enabled; disable it separately before starting encrypted capture")
@@ -91,8 +91,10 @@ def records(conversation_id: str, after: int = Query(0, ge=0), limit: int = Quer
     try:
         rows = CaptureStore().rows(user_id, conversation_id, after=after, limit=limit)
         for row in rows:
-            for name in ("payload_ciphertext", "context_ciphertext"):
-                row[name] = base64.b64encode(row[name]).decode("ascii")
+            for name in ("payload_ciphertext", "context_ciphertext", "payload_plaintext", "context_plaintext"):
+                if row.get(name) is not None:
+                    row[name] = base64.b64encode(row[name]).decode("ascii")
+            row.setdefault("encoding", ENCRYPTED_ENCODING)
         return {"records": rows, "next_after": rows[-1]["seq"] if rows else after}
     except Exception:
         raise HTTPException(503, "Capture archive unavailable") from None

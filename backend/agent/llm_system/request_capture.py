@@ -1,7 +1,8 @@
-"""Opt-in final HTTP body capture, encrypted under the existing K_conv boundary.
+"""Opt-in final HTTP body capture in an independent, bounded diagnostic archive.
 
-No headers, transport credentials, plaintext requests, keys, or exception text are
-queued. One bounded writer thread accepts encrypted jobs without awaiting disk I/O.
+Explicitly consenting owners may record plaintext without a conversation key;
+other owners retain K_conv encryption. No credentials, keys or exception text are
+queued. One bounded writer thread accepts jobs without awaiting disk I/O.
 Failures only lose diagnostic samples; they never change the provider operation.
 """
 from __future__ import annotations
@@ -30,14 +31,15 @@ import uuid
 import httpx
 from flops_agent.crypto import aes_gcm_encrypt, aes_gcm_decrypt
 from agent.crypto_system.crypto_context import get_active_kconv
-from .request_capture_store import CaptureStore, MAX_BODY_BYTES, SCHEMA_VERSION, user_wrapped_key_envelope
+from .request_capture_store import (CaptureStore, MAX_BODY_BYTES, SCHEMA_VERSION, user_wrapped_key_envelope,
+                                   capture_encoding, ENCRYPTED_ENCODING, PLAINTEXT_ENCODING)
 
 CAPTURE_KWARG = "_flops_request_capture"
 PROJECTION_RECORD_VERSION = "final-http-body-v1"
 _scope: contextvars.ContextVar[CaptureContext | None] = contextvars.ContextVar("capture_scope", default=None)
 _attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar("capture_http_attempt", default=None)
 _SECRET_FIELDS = frozenset(("authorization", "proxy_authorization", "api_key", "apikey", "x_api_key", "access_token",
-                            "refresh_token", "cookie", "cookies", "client_secret", "password", "k_conv_wire", "k_agent_wire",
+                            "refresh_token", "cookie", "cookies", "client_secret", "password", "k_conv_wire", "k_agent_wire", "k_conv_b64",
                             "token", "id_token", "session_token", "secret_key", "private_key", "credentials"))
 
 
@@ -183,7 +185,8 @@ def _json(value: Any) -> bytes:
 
 
 def _aad(record: dict[str, Any], part: str) -> bytes:
-    return _json(["flops-request-capture", SCHEMA_VERSION, record["user_id"], record["conversation_id"],
+    # Encryption format v1 is independent of the evolving SQLite schema version.
+    return _json(["flops-request-capture", 1, record["user_id"], record["conversation_id"],
                   record["capture_id"], record["attempt_id"], part])
 
 
@@ -192,6 +195,21 @@ def decrypt_record(record: dict[str, Any], key: bytes) -> tuple[bytes, dict[str,
     body = aes_gcm_decrypt(record["payload_ciphertext"], key, aad=_aad(record, "body"))
     context = json.loads(aes_gcm_decrypt(record["context_ciphertext"], key, aad=_aad(record, "context")))
     return body, cast(dict[str, Any], context)
+
+
+def read_record(record: dict[str, Any], key: bytes | None = None) -> tuple[bytes, dict[str, Any]]:
+    """Read an explicitly encoded body without fetching any key or printing text."""
+    encoding = record.get("encoding", ENCRYPTED_ENCODING)
+    if encoding == PLAINTEXT_ENCODING:
+        body = bytes(record["payload_plaintext"])
+        if hashlib.sha256(body).hexdigest() != record["body_sha256"] or len(body) != record["body_bytes"]:
+            raise ValueError("capture plaintext integrity mismatch")
+        return body, cast(dict[str, Any], json.loads(record["context_plaintext"]))
+    if encoding != ENCRYPTED_ENCODING:
+        raise ValueError("unsupported capture encoding")
+    if key is None:
+        raise ValueError("legacy ciphertext requires an already authorized conversation key")
+    return decrypt_record(record, key)
 
 
 @lru_cache(maxsize=1)
@@ -265,6 +283,8 @@ def _credential_payload(value: Any, secrets: tuple[str, ...], depth: int = 0, pa
     if isinstance(value, list):
         return any(_credential_payload(item, secrets, depth + 1, (*path, str(index))) for index, item in enumerate(cast(list[Any], value)))
     if isinstance(value, str):
+        if "flops-diag:v1:" in value:
+            return True  # User-supplied diagnostic key envelopes must never enter the archive.
         if any(secret and secret in value for secret in secrets):
             return True
         if re.search(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}|\bsk-[A-Za-z0-9_-]{20,}|[?&](?:access_token|api_key|token|auth|signature|x-amz-signature|q-signature)=", value):
@@ -313,6 +333,15 @@ class _Writer:
         with self.lock:
             return dict(self.counts.get(capture_id, {}))
 
+    def skip(self, capture_id: str, reason: str) -> None:
+        self.note(capture_id, reason)
+        # Bounded, best effort metadata only. A full queue still has the in-memory
+        # counter; do not recursively enqueue failure notifications.
+        try:
+            self.submit("skip", reason, None, capture_id)
+        except Exception:
+            self.note(capture_id, "skip_counter_error")
+
     def submit(self, kind: str, value: Any, extra: Any, capture_id: str, size: int = 0) -> bool:
         with self.lock:
             if self.bytes + size > 32 * 1024 * 1024 or self.jobs.full():
@@ -343,6 +372,8 @@ class _Writer:
                 store = CaptureStore()
                 if kind == "start":
                     self.note(capture_id, store.start(value, extra))
+                elif kind == "skip":
+                    store.note_skip(capture_id, value)
                 else:
                     store.finish(value, extra)
             except Exception:
@@ -382,13 +413,14 @@ class Attempt:
             # Writer rechecks disable/generation/limits atomically before insert.
             if not CaptureStore.active(control):
                 return
-            key = get_active_kconv()
-            if key is None:
-                _writer.note(str(control["capture_id"]), "missing_conversation_key")
+            encoding = capture_encoding(self.context.user_id)
+            key = None if encoding == PLAINTEXT_ENCODING else get_active_kconv()
+            if encoding == ENCRYPTED_ENCODING and key is None:
+                _writer.skip(str(control["capture_id"]), "missing_conversation_key")
                 return
             raw = request.content  # Final HTTPX serialization; never reserialize or mutate it.
             if len(raw) > MAX_BODY_BYTES:
-                _writer.note(str(control["capture_id"]), "body_too_large")
+                _writer.skip(str(control["capture_id"]), "body_too_large")
                 return
             secret_values: list[str] = []
             for header, value in request.headers.items():
@@ -397,7 +429,7 @@ class Attempt:
                     if value.lower().startswith("bearer "):
                         secret_values.append(value[7:])
             if _credential_payload(json.loads(raw), tuple(secret_values)):
-                _writer.note(str(control["capture_id"]), "credential_bearing_payload")
+                _writer.skip(str(control["capture_id"]), "credential_bearing_payload")
                 return
             build = build_identity()
             context = self.context
@@ -407,27 +439,34 @@ class Attempt:
                 "runner_attempt": context.runner_attempt, "retry": context.retry, "purpose": context.purpose,
                 "operation_id": context.operation_id, "http_attempt": self.http_attempt,
                 "model": context.model, "backend": self.backend, "build_id": build["build_id"],
-                "key_envelope": user_wrapped_key_envelope(context.key_envelope) or control.get("key_envelope"),
+                "key_envelope": (user_wrapped_key_envelope(context.key_envelope) or control.get("key_envelope")) if key is not None else None,
                 "observed_at": self.observed_at, "outcome": "pending", "body_bytes": len(raw),
-                "body_hmac": hmac.new(key, b"capture-body-v1\0" + raw, hashlib.sha256).hexdigest()}
-            affinity = {name: hmac.new(key, request.headers[name].encode(), hashlib.sha256).hexdigest()
+                "encoding": encoding,
+                "body_hmac": hmac.new(key, b"capture-body-v1\0" + raw, hashlib.sha256).hexdigest() if key is not None else "",
+                "body_sha256": hashlib.sha256(raw).hexdigest() if key is None else None}
+            affinity = {name: (hmac.new(key, request.headers[name].encode(), hashlib.sha256).hexdigest() if key is not None
+                              else hashlib.sha256(request.headers[name].encode()).hexdigest())
                         for name in ("session-id", "thread-id") if name in request.headers}
             config = projection_config()
             private_context = {"projection": context.projection, "config": config,
                                "config_sha256": hashlib.sha256(_json(config)).hexdigest(),
                                "affinity_hmac": affinity, "endpoint_host": request.url.host,
+                               "affinity_digest_algorithm": "hmac-sha256" if key is not None else "sha256",
                                "method": request.method, "wire_encoding": "httpx-request-content",
                                "pre_encryption_ms": (time.monotonic() - self.started) * 1000}
             if _credential_payload(private_context, tuple(secret_values)):
-                _writer.note(str(control["capture_id"]), "credential_bearing_context")
+                _writer.skip(str(control["capture_id"]), "credential_bearing_context")
                 return
-            record["payload_ciphertext"] = aes_gcm_encrypt(raw, key, aad=_aad(record, "body"))
-            record["context_ciphertext"] = aes_gcm_encrypt(_json(private_context), key, aad=_aad(record, "context"))
+            record["payload_ciphertext"] = aes_gcm_encrypt(raw, key, aad=_aad(record, "body")) if key is not None else b""
+            record["context_ciphertext"] = aes_gcm_encrypt(_json(private_context), key, aad=_aad(record, "context")) if key is not None else b""
+            record["payload_plaintext"] = raw if key is None else None
+            record["context_plaintext"] = _json(private_context) if key is None else None
             record["encrypted_bytes"] = (len(record["payload_ciphertext"]) + len(record["context_ciphertext"])
                                          + len(record["key_envelope"] or ""))
-            self.accepted = _writer.submit("start", record, build, str(control["capture_id"]), record["encrypted_bytes"])
+            record["stored_bytes"] = record["encrypted_bytes"] + len(record["payload_plaintext"] or b"") + len(record["context_plaintext"] or b"")
+            self.accepted = _writer.submit("start", record, build, str(control["capture_id"]), record["stored_bytes"])
         except Exception:
-            _writer.note(str(self.control["capture_id"]), "capture_error")
+            _writer.skip(str(self.control["capture_id"]), "capture_error")
         finally:
             self.sent = time.monotonic()
             self.result["send_ready_at"] = time.time()
