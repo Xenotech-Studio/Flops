@@ -690,6 +690,10 @@ class FlopsRunner(Runner):
         self._context_usage_anchor: Optional[Dict[str, Any]] = None
         self._context_usage_request: Optional[Dict[str, Any]] = None
         self._context_usage_initialized = False
+        self._context_usage_stream: Optional[context_usage.StreamEstimate] = None
+        self._context_usage_wire_snapshot: Optional[Dict[str, Any]] = None
+        self._context_usage_cache_key: Any = None
+        self._context_usage_cache: Optional[Dict[str, Any]] = None
         self._context_usage_last_emit = 0.0
         self._step_system_token_layers: Dict[str, int] = {
             "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
@@ -2561,8 +2565,18 @@ class FlopsRunner(Runner):
     async def _publish_context_usage(
         self, *, wire: Optional[List[Dict[str, Any]]] = None,
         tools: Optional[List[Any]] = None, partial: bool = False, persist: bool = False,
+        stream_complete: bool = False,
     ) -> None:
-        """One numeric display snapshot; never a budget decision or a provider call."""
+        """Numeric display at request/saved-step boundaries; never per output block.
+
+        Streaming publication remains disabled, including callers from older event
+        hooks. End-of-stream correction uses counters only. Saved-step reconstruction
+        is cached by its boundary and never runs once per result in a tool batch.
+        """
+        if partial and not stream_complete:
+            return
+        if wire is None and not partial and not persist:
+            return
         if not self.model_for_user or not getattr(self, "_step_system_content", None):
             return
         try:
@@ -2571,40 +2585,50 @@ class FlopsRunner(Runner):
                     self.session.meta, self.user_id, self.conversation_id,
                 )
                 self._context_usage_initialized = True
-            history = list(self.chat_messages)
-            if partial and self.stream_acc is not None:
-                acc = self.stream_acc
-                if acc.text or acc.reasoning or acc.tool_calls():
-                    message: Dict[str, Any] = {"role": "assistant", "content": acc.text}
-                    if acc.reasoning:
-                        message["reasoning_content"] = acc.reasoning
-                    if acc.tool_calls():
-                        message["tool_calls"] = self._tool_calls_to_dict(acc.tool_calls())
-                    self._mark_reasoning_kind(message)
-                    history.append(message)
-            active_tools = tools if tools is not None else list(self.available_tools or [])
             observation: Dict[str, Any] = self._context_usage_request or self.session.meta.get(context_usage.SNAPSHOT_KEY) or self._context_usage_anchor or {}
-            projection_unverified = wire is None and bool(observation.get("requires_final_wire"))
-            if wire is None:
-                wire = await asyncio.to_thread(
-                    context_usage.project_display_wire, self.session.meta, history,
-                    model_id=self.model_for_user, system=self._step_system_content,
-                    tools=active_tools, primary_tokens=int(self.primary_tok or 0),
-                    tools_tokens=int(self.tools_tok or 0),
-                    backfill=getattr(self, "_context_backfill", True),
-                    pending=partial or bool(self._in_dispatch),
-                    primary_chars=int(self.primary_cc or 0), tools_chars=int(self.tools_cc or 0),
-                    projection_model=self.main_model_for_compress,
-                    inject_zwsp=bool(self.inject_zwsp_user_for_llm),
-                )
-            snapshot = await asyncio.to_thread(
-                context_usage.build_snapshot, user_id=self.user_id, conversation_id=self.conversation_id,
-                model_id=self.model_for_user, run_id=self.chat_run_id or "", request_id=self.request_id,
-                step=int((self._context_usage_request or {}).get("step") or self.step + 1),
-                meta=self.session.meta, messages=self.chat_messages,
-                wire=wire, tools=active_tools, anchor=self._context_usage_anchor, streaming=partial or not persist,
-                projection_unverified=projection_unverified,
-            )
+            if partial:
+                if self._context_usage_wire_snapshot is None or self._context_usage_request is None:
+                    return
+                snapshot = context_usage.stream_snapshot(self._context_usage_wire_snapshot,
+                    self._context_usage_request, self._context_usage_stream, self._last_stream_usage_raw)
+            else:
+                active_tools = tools if tools is not None else self.available_tools or []
+                boundary = context_usage.history_boundary(self.session.meta, self.chat_messages)
+                tail = self.chat_messages[-1] if self.chat_messages else {}
+                cache_key = (boundary, self.model_for_user, self.request_id,
+                    id(self._step_system_content), id(self.available_tools), len(active_tools),
+                    id(tail), id(tail.get("content")), id(tail.get("tool_calls")),
+                    getattr(self, "_context_backfill", True), self.inject_zwsp_user_for_llm,
+                    self.session.meta.get("context_projection_state_v1", {}).get("projection_id"))
+                if wire is None and cache_key == self._context_usage_cache_key and self._context_usage_cache is not None:
+                    snapshot = dict(self._context_usage_cache)
+                else:
+                    supplied_wire = wire is not None
+                    projection_unverified = not supplied_wire and bool(observation.get("requires_final_wire"))
+                    if wire is None:
+                        wire = await asyncio.to_thread(
+                            context_usage.project_display_wire, self.session.meta, self.chat_messages,
+                            model_id=self.model_for_user, system=self._step_system_content,
+                            tools=active_tools, primary_tokens=int(self.primary_tok or 0),
+                            tools_tokens=int(self.tools_tok or 0),
+                            backfill=getattr(self, "_context_backfill", True), pending=bool(self._in_dispatch),
+                            primary_chars=int(self.primary_cc or 0), tools_chars=int(self.tools_cc or 0),
+                            projection_model=self.main_model_for_compress,
+                            inject_zwsp=bool(self.inject_zwsp_user_for_llm),
+                        )
+                    snapshot = await asyncio.to_thread(
+                        context_usage.build_snapshot, user_id=self.user_id, conversation_id=self.conversation_id,
+                        model_id=self.model_for_user, run_id=self.chat_run_id or "", request_id=self.request_id,
+                        step=int((self._context_usage_request or {}).get("step") or self.step + 1),
+                        meta=self.session.meta, messages=self.chat_messages,
+                        wire=wire, tools=active_tools, anchor=self._context_usage_anchor, streaming=False,
+                        projection_unverified=projection_unverified,
+                        observation=self._context_usage_request if supplied_wire else None,
+                    )
+                    self._context_usage_cache_key = cache_key
+                    self._context_usage_cache = dict(snapshot)
+                    if supplied_wire:
+                        self._context_usage_wire_snapshot = dict(snapshot)
             snapshot["requires_final_wire"] = bool(observation.get("requires_final_wire"))
             if persist:
                 db = getattr(self.runtime, "database", None)
@@ -2893,14 +2917,19 @@ class FlopsRunner(Runner):
             } for m in call_messages[-4:]],
         }, ensure_ascii=False))
         try:
+            self._context_usage_request = None
+            self._context_usage_wire_snapshot = None
             self._context_usage_request = context_usage.observe_wire(
                 call_messages, _tools_for_request, model_id=model_for_user,
                 run_id=self.chat_run_id or "", request_id=request_id, step=step + 1, meta=self.session.meta,
+                estimate=self._last_context_token_estimate,
             )
             self._context_usage_request["requires_final_wire"] = bool(
                 _emergency_trimmed_fields or self.reply_rescue
                 or context_usage.contains_embedded_image(call_messages)
             )
+            self._context_usage_stream = context_usage.stream_estimator(model_for_user, has_tools=bool(_tools_for_request))
+            self._context_usage_wire_snapshot = None
             await self._publish_context_usage(wire=call_messages, tools=_tools_for_request, persist=True)
         except Exception as exc:
             logger.debug("[%s] request usage observation skipped: %s", request_id, type(exc).__name__)
@@ -3125,7 +3154,7 @@ class FlopsRunner(Runner):
             if anchor is not None:
                 self._context_usage_anchor = anchor
                 self._context_usage_initialized = True
-            await self._publish_context_usage(partial=True)
+            await self._publish_context_usage(partial=True, stream_complete=True)
         empty = not (self.assistant_text or "").strip() and not (self.reasoning_text or "").strip() and not self.tool_calls
         record = {
             "run_id": self.chat_run_id, "step": self.step + 1, "model": model,
@@ -3433,6 +3462,8 @@ class FlopsRunner(Runner):
         self._last_stream_usage_raw = None
         self._responses_items = []
         self._responses_display = []
+        self._context_usage_stream = context_usage.stream_estimator(
+            self.model_for_user or "", has_tools=bool(self.available_tools))
         self._attempt_evidence = {}
         self._attempt_visible = self._attempt_hosted = self._attempt_recorded = False
 
@@ -3507,6 +3538,18 @@ class FlopsRunner(Runner):
         （同帧带正文 + 并行工具分片 + 终止信息是常态），所以本钩子一帧可能被调多次：
         这里所有打点都**按通道各自幂等**，不能再靠"一帧调一次"的假设。
         """
+        # Only new fragments enter numeric counters. No accumulated string, history,
+        # schema, serialization, hashing, database work or task scheduling here.
+        counter = self._context_usage_stream
+        if counter is not None:
+            try:
+                if isinstance(chunk, (TextStreamChunk, ReasoningStreamChunk)):
+                    counter.feed(chunk.text, reasoning=isinstance(chunk, ReasoningStreamChunk))
+                elif isinstance(chunk, ToolCallStreamChunk):
+                    counter.feed(chunk.name or "")
+                    counter.feed(chunk.arguments_delta or "")
+            except Exception:
+                self._context_usage_stream = None
         if isinstance(chunk, (TextStreamChunk, ReasoningStreamChunk)) and chunk.text:
             self._attempt_visible = True
         if isinstance(chunk, ToolCallStreamChunk) and (chunk.id or chunk.name or chunk.arguments_delta):

@@ -186,3 +186,10 @@ plaintext-parent copies produce a reason-coded bell; missing recipient keys reta
 input for a keyed run. SSE and LLM context use that same delivered content. Framework
 Inbox remains unaware of product keys and authorization. Storage-body rewrites, including
 re-encryption, conservatively invalidate an old reference; metadata-only resaves do not.
+
+流式占用统计的性能边界：`context_usage_stream.StreamEstimate` 只累计新分片字符权重，
+不保留第二份输出、不读取历史或工具 schema、不创建后台任务。流中占用推送仍暂停；
+`_publish_context_usage(partial=True)` 对旧事件调用者也直接返回。流结束时只用请求快照、
+增量数字和供应商 input usage 校正；隐藏 reasoning output usage 不当作保留历史叠加。
+完整 display projection 仅在请求或已保存步骤边界生成，同一边界复用；工具批次中途不重算。
+请求边界复用已有 final-wire estimate，统计故障保持旁路，未知值为 null 而非零。

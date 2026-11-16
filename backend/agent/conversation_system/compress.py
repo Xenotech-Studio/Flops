@@ -650,6 +650,14 @@ def estimate_tokens(text: str) -> int:
     return _projection_config().estimate_tokens(text)
 
 
+def token_estimation_parameters() -> Dict[str, float]:
+    """Freeze numeric estimator weights once per request, without projecting history."""
+    return {"cjk_chars_per_token": _tok_cjk_chars_per_token(),
+            "latin_chars_per_token": _tok_latin_chars_per_token(),
+            "safety_margin": _tok_safety_margin(),
+            "global_calibration": _tok_global_calibration()}
+
+
 def emergency_trim_wire_messages(
     messages: List[Dict[str, Any]], *, max_chars_per_field: int = 8_000,
 ) -> Tuple[List[Dict[str, Any]], int]:
