@@ -187,7 +187,7 @@ def test_unedited_regenerate_and_runner_history_projection():
     assert apply_regenerate_edit(req, session=session, meta=session.meta,
                                  log=logging.getLogger(__name__), log_prefix=lambda: "") is None
     runner = NS(chat_messages=session.messages, session=session, primary_cc=0, tools_cc=0,
-                main_model_for_compress=None, inject_zwsp_user_for_llm=False)
+                main_model_for_compress=None, model_for_user="", inject_zwsp_user_for_llm=False)
     projected = asyncio.run(flops_runner.FlopsRunner.project_messages(runner))
     assert any(isinstance(m.get("content"), str) and "URL: " + URL in m["content"] for m in projected)
     assert session.messages == before

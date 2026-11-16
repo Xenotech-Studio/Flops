@@ -515,6 +515,11 @@ def fork_conversation(
         k_parent or b"", k_child or b"",
     ) if src_encrypted else {}
 
+    if src_encrypted:
+        from agent.llm_system.responses_metadata import rekey_history
+        for message in trimmed_plain:
+            rekey_history(message, user_id=user_id, old_key=k_parent or b"", new_key=k_child or b"")
+
     # Step 3: 用 K_child 重新加密（如果 encrypted），并分配新 _msg_id 链
     transcrypted_messages = _encrypt_plaintext_messages(
         trimmed_plain, k_child or b"", src_encrypted,

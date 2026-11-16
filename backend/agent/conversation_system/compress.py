@@ -42,8 +42,12 @@ from agent.llm_system.auxiliary_model import (
     get_litellm_model_and_kwargs,
 )
 from agent.llm_system import responses_backend
+from agent.llm_system.context_window import (
+    MODEL_CONTEXT_CACHE,
+    default_context_window_info,
+    model_context_window_info,
+)
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
-from agent.llm_system.model_identity import market_id_of as _market_id_of
 from agent.llm_system.visual_widget_wire import (
     strip_show_visual_widget_code,
     strip_show_visual_widget_code_in_text,
@@ -341,84 +345,18 @@ def _approx_tokens_from_chars(chars: int) -> int:
     return _projection_config().approx_tokens_from_chars(chars)
 
 
-_MODEL_MAX_INPUT_CACHE: Dict[str, int] = {}
+# Preserve the existing cache handle for diagnostics/tests; provenance is cached with tokens.
+_MODEL_MAX_INPUT_CACHE = MODEL_CONTEXT_CACHE
 
 
 def ring_model_max_input_tokens_default() -> int:
-    """环分母兜底：litellm 查不到模型窗口时用。多数现代模型 ≥200K。"""
-    return max(1, _cfg_int("FLOPS_RING_MODEL_MAX_INPUT_TOKENS_DEFAULT", 200_000))
-
-
-def _admin_num_ctx_for(model_id: str) -> Optional[int]:
-    """Admin 运行时参数表里为该模型配的 num_ctx（token）；没配 / Redis 不可用则 None。
-    惰性 import 避免启动期环依赖；与 vision_caps 同样每次实时读 Redis（改完立刻生效）。"""
-    try:
-        from agent.llm_system.model_runtime_params import get_model_num_ctx
-
-        return get_model_num_ctx(model_id)
-    except Exception:
-        return None
+    """Configured fallback shared by budgeting and the model settings payload."""
+    return default_context_window_info()["tokens"]
 
 
 def model_max_input_tokens_for(model_id: Optional[str]) -> int:
-    """当前对话所用模型的输入窗口（token）。
-
-    优先级：**Admin 参数表 num_ctx → 资源节点上报 → 人工权威表 MODEL_CONTEXT_WINDOW →
-    litellm model_info → 默认 200K**（后三级见 helpers.model_config.manual_context_window）。
-    Admin 最优先是因为它是运维当场为某个模型拍的板；节点上报次之，本地模型的真实窗口只有那台
-    机器知道；人工表再次之，因为 litellm 的社区静态表对本站 market id 常缺失/错值（如
-    minimax-m2.1 被错标 1M、真实仅 204,800 → 直连超限）。
-    环形进度的分母也用它：环语义是『离 LLM 承载力还有多远』，对齐模型上下文窗口而非压缩硬上限。
-    market id 先按原样查 litellm，再用 get_litellm_model_and_kwargs 解析出真实 id 兜一次。"""
-    default = ring_model_max_input_tokens_default()
-    mid = (model_id or "").strip()
-    if not mid:
-        return default
-    # Admin 参数表**每次实时读、不进缓存**：运维改完要立刻反映到压缩阈值，缓存住等于要重启进程。
-    # 也因此它必须在缓存查询之前——否则先前缓存的静态值会盖掉后来配的 Admin 值。
-    admin = _admin_num_ctx_for(mid)
-    if admin:
-        return admin
-    # 资源节点上报同样是动态的（节点换了 OLLAMA_CONTEXT_LENGTH 重连即变），flops/ 一律不缓存。
-    # 注意剥 owner：运行时传进来的多是 flops_official:flops/<tag> 这种 owner 限定全 id。
-    cacheable = not _market_id_of(mid).startswith("flops/")
-    if cacheable:
-        cached = _MODEL_MAX_INPUT_CACHE.get(mid)
-        if cached is not None:
-            return cached
-    # 2) 节点上报 → 人工权威表——覆盖 litellm 的缺失/错值。惰性 import 避免潜在环。
-    try:
-        from agent.llm_system.model_config import manual_context_window
-        manual = manual_context_window(mid)
-    except Exception:
-        manual = None
-    if isinstance(manual, int) and manual > 0:
-        if cacheable:
-            _MODEL_MAX_INPUT_CACHE[mid] = manual
-        return manual
-    # 3) litellm model_info（原样 id + 解析出的 litellm 真实 id 各兜一次）→ 4) 默认
-    candidates = [mid]
-    try:
-        lm, _kw = get_litellm_model_and_kwargs(mid)
-        if lm and lm not in candidates:
-            candidates.append(lm)
-    except Exception:
-        pass
-    resolved = default
-    for cand in candidates:
-        try:
-            info = litellm.get_model_info(cand)
-        except Exception:
-            continue
-        if not isinstance(info, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— litellm 外部库返回值，静态 ModelInfo 类型非运行时保证
-            continue
-        v = info.get("max_input_tokens") or info.get("max_tokens")
-        if isinstance(v, (int, float)) and v > 0:
-            resolved = int(v)
-            break
-    if cacheable:
-        _MODEL_MAX_INPUT_CACHE[mid] = resolved
-    return resolved
+    """Actual input budget; the settings page exposes this same resolver's provenance."""
+    return model_context_window_info(model_id)["tokens"]
 
 
 def _prepare_context_message(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -1084,7 +1022,10 @@ def _call_summary_llm(
         if backend is not None:
             body, token = responses_backend.chat_body_from_completion_kwargs(completion_kwargs, backend)
             result = asyncio.run(responses_backend.collect_chat_completion(body, token, backend))
-            return str(result["choices"][0]["message"].get("content") or "").strip()
+            choice_result = result["choices"][0]
+            if choice_result.get("finish_reason") != "stop":
+                raise RuntimeError(f"Context summary incomplete: {choice_result.get('finish_reason')}")
+            return str(choice_result["message"].get("content") or "").strip()
         from agent.llm_system.request_capture import note_unsupported
         note_unsupported()
         resp = cast(

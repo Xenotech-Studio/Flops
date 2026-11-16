@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
+from agent.llm_system.stream_lifetime import ClosingStream
 
 from flops_agent.entities.contracts import (
     ReasoningStreamChunk,
@@ -18,7 +19,7 @@ class EmptyLLMResponseError(RuntimeError):
     """A completed model call produced no text, reasoning, or tool calls."""
 
 
-async def observe_llm_stream(
+async def _observe_llm_stream(
     stream: AsyncIterator[StreamChunk], *, model: str
 ) -> AsyncIterator[StreamChunk]:
     """Yield original chunks and record only aggregate lengths and counts.
@@ -48,3 +49,7 @@ async def observe_llm_stream(
             "tool_call_deltas=%d completed=%s",
             model, chunks, content_chars, reasoning_chars, tool_calls, completed,
         )
+
+
+def observe_llm_stream(stream: AsyncIterator[StreamChunk], *, model: str) -> AsyncIterator[StreamChunk]:
+    return ClosingStream(_observe_llm_stream(stream, model=model), stream)

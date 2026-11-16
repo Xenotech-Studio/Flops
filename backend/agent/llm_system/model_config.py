@@ -24,7 +24,10 @@ from agent.llm_system.model_identity import (
     market_id_of,
     split_owner,
 )
-from agent.llm_system import official_subscription, siwc_tokens, user_provider_keys
+from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
+from agent.llm_system.context_window import (
+    ContextWindowInfo, default_context_window_info, model_context_window_info, window_info,
+)
 
 try:
     from agent.llm_system.thinking_config import (
@@ -634,8 +637,8 @@ def node_reported_context_window(model_id: Any) -> Optional[int]:
     return v if isinstance(v, int) and v > 0 else None
 
 
-def manual_context_window(model_id: str) -> Optional[int]:
-    """该模型的输入窗口（tokens）；查不到返回 None（调用方再回退 litellm→默认）。
+def manual_context_window_info(model_id: str) -> Optional[ContextWindowInfo]:
+    """该模型的输入窗口与来源；查不到返回 None（调用方再回退 litellm→默认）。
 
     优先级：**节点上报 > 人工表精确 > 人工表家族前缀**。
     节点上报最优先，因为本地模型的真实窗口只有节点自己知道（见 node_reported_context_window），
@@ -644,15 +647,19 @@ def manual_context_window(model_id: str) -> Optional[int]:
     人工表内部：先剥 owner 取 market_id，精确匹配 MODEL_CONTEXT_WINDOW，再取最长「家族前缀」
     匹配（如 ``deepseek/deepseek-v4`` 命中 ``deepseek/deepseek-v4-pro/-flash`` 的新变体）。
     前缀匹配只会低估不会高估，故不会引入超限风险。"""
+    if codex_catalog.is_codex_market_id(market_id_of(model_id)):
+        from agent.llm_system.model_runtime_params import get_model_num_ctx
+        admin = get_model_num_ctx(model_id)
+        return window_info(admin, "admin") if admin else codex_catalog.model_window_info(model_id)
     reported = node_reported_context_window(model_id)
     if reported:
-        return reported
+        return window_info(reported, "node")
     market = market_id_of(str(model_id or "").strip())
     if not market:
         return None
     v = MODEL_CONTEXT_WINDOW.get(market)
     if isinstance(v, int) and v > 0:
-        return v
+        return window_info(v, "manual")
     # 共绩按网关精确 ID 确认窗口；未确认的日期版本不得继承基础版窗口。
     if market.startswith(("suanli/", "suanli-guochan/")):
         return None
@@ -663,8 +670,14 @@ def manual_context_window(model_id: str) -> Optional[int]:
     if best_key:
         val = MODEL_CONTEXT_WINDOW[best_key]
         if val > 0:
-            return val
+            return window_info(val, "manual")
     return None
+
+
+def manual_context_window(model_id: str) -> Optional[int]:
+    """Legacy numeric API; keep node/SIWC/manual precedence and return shape."""
+    info = manual_context_window_info(model_id)
+    return info["tokens"] if info else None
 
 
 DEFAULT_MODEL_ALLOWLIST_IDS: List[str] = [
@@ -821,6 +834,13 @@ def build_user_catalog_map(user_id: str) -> Dict[str, str]:
             label = f"{base_label} ({n})"
             n += 1
         out[label] = make_model_id(user_id, siwc_tokens.SIWC_MARKET_PREFIX + slug)
+    for entry in codex_catalog.cached_models(user_id):
+        slug = str(entry.get("slug") or "").strip()
+        if slug:
+            label = f"Codex · {entry.get('display_name') or slug}"
+            while label in out:
+                label += " · Codex"
+            out[label] = make_model_id(user_id, codex_catalog.MARKET_PREFIX + slug)
     return out
 
 
@@ -906,6 +926,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("suanli", "共绩算力 API（按量）"),
     ("suanli-guochan", "共绩算力 · 免费区"),
     ("siwc", "ChatGPT 订阅（Sign in with ChatGPT）"),
+    ("codex", "Codex 订阅"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
     ("flops", "Flops Resource Node"),
     ("other", "其他"),
@@ -968,6 +989,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "suanli"
     if mid.startswith("compshare/"):
         return "compshare"
+    if codex_catalog.is_codex_market_id(mid):
+        return "codex"
     if siwc_tokens.is_siwc_market_id(mid):
         return "siwc"
     return "other"
@@ -1084,7 +1107,7 @@ def _allowlist_id_valid(full_id: str) -> bool:
     if m.startswith("flops/") and len(m) > len("flops/"):
         return True
     # SIWC 模型清单是 per-user 动态的（登录后从 /v1/models 拉），静态表里查不到
-    return siwc_tokens.is_siwc_market_id(m) and len(m) > len(siwc_tokens.SIWC_MARKET_PREFIX)
+    return (siwc_tokens.is_siwc_market_id(m) and len(m) > len(siwc_tokens.SIWC_MARKET_PREFIX)) or (codex_catalog.is_codex_market_id(m) and len(m) > len(codex_catalog.MARKET_PREFIX))
 
 
 def _get_saved_user_allowlist_ids(user_id: str) -> Optional[List[str]]:
@@ -1156,6 +1179,8 @@ def _configured_providers_for_user(user_id: str) -> Set[str]:
     configured = set(user_provider_keys.get_configured_providers(user_id))
     if siwc_tokens.has_user_siwc(user_id):
         configured.add(siwc_tokens.SIWC_PROVIDER_KEY)
+    if codex_catalog.has_connection(user_id):
+        configured.add("codex")
     return configured
 
 
@@ -1261,7 +1286,9 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         if _m in thinking_strengths_map:
             continue
         try:
-            thinking_strengths_map[_m] = _supported_thinking_strengths(_m)
+            thinking_strengths_map[_m] = _supported_thinking_strengths(
+                _mid if _m.startswith("codex/") else _m
+            )
         except Exception:
             thinking_strengths_map[_m] = []
     # 模型能力画像：把 admin 能力测试持久化的 flops:model_image_understanding 整张 hash
@@ -1293,6 +1320,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         {"key": e["key"], "label": (_official_group_label if e["key"] == "official" else e["label"])}
         for e in PROVIDER_ALLOWLIST_CATALOG
     ]
+    context_windows = {mid: model_context_window_info(mid) for mid in set(catalog.values())}
     return {
         "available_models": enabled_map,
         "all_models": catalog,
@@ -1302,10 +1330,13 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
         "siwc": siwc_status,
+        "codex": {"connected": codex_catalog.has_connection(user_id)},
         "official_subscription": official_block,
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "model_thinking_strengths": thinking_strengths_map,
+        "model_context_window_info": context_windows,
+        "model_context_window_default_info": default_context_window_info(),
         "model_capabilities": capabilities_map,
         "selected_model": selected,
         "selected_model_label": selected_label,

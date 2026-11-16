@@ -30,17 +30,41 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional, cast
 
 from agent.llm_system.reasoning_wire import INBOUND_REASONING_ALIASES
+from agent.llm_system.stream_lifetime import ClosingStream
 from flops_agent.entities.contracts import (
     FinishStreamChunk,
+    ProviderStreamChunk,
     JSONMapping,
     ReasoningStreamChunk,
     StreamChunk,
     TextStreamChunk,
     ToolCallStreamChunk,
 )
+
+@dataclass(frozen=True)
+class ReasoningEvidenceFinishChunk(FinishStreamChunk):
+    """Terminal evidence only; a normal FinishStreamChunk to framework consumers.
+
+    Counts describe upstream summary / encrypted reasoning, never the hidden text
+    or a locally encrypted transcript. No encrypted blob crosses this seam.
+    """
+    reasoning_summary_chars: int = 0
+    encrypted_content_chars: int = 0
+    response_diagnostics: Dict[str, Any] = field(default_factory=lambda: dict[str, Any](), repr=False)
+
+
+@dataclass(frozen=True)
+class ResponsesStateFinishChunk(ReasoningEvidenceFinishChunk):
+    """Optional native items, retained by the product only in encrypted history.
+
+    repr=False prevents accidental opaque-state logging; never pass these to UI.
+    """
+    output_items: Any = field(default_factory=tuple, repr=False)
+
 
 #: ``usage`` 既不是 dict 也没有 ``model_dump()`` 时，按名抓取的字段（供应商口径并集：
 #: OpenAI/litellm 的 ``*_tokens``、Anthropic 口径的 ``input/output_tokens``、
@@ -52,6 +76,8 @@ _USAGE_SCRAPE_KEYS = (
     "input_tokens",
     "output_tokens",
     "prompt_tokens_details",
+    "input_tokens_details",
+    "prompt_cache_hit_tokens",
     "completion_tokens_details",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
@@ -164,6 +190,12 @@ def openai_chunk_to_stream_chunks(chunk: Any) -> List[StreamChunk]:
         choice0 = list(cast(Any, choices))[0]
 
     out: List[StreamChunk] = []
+    provider = _field(chunk, "_flops_provider_event")
+    if isinstance(provider, dict):
+        event = cast(Dict[str, Any], provider)
+        out.append(ProviderStreamChunk(event=str(event.get("event") or ""),
+            data=cast(JSONMapping, event.get("data") or {}),
+            commits_output=event.get("commits_output") is True))
     delta = _field(choice0, "delta")
     if delta is not None:
         text = _nonempty_str(_field(delta, "content"))
@@ -177,11 +209,27 @@ def openai_chunk_to_stream_chunks(chunk: Any) -> List[StreamChunk]:
     reason = _nonempty_str(_field(choice0, "finish_reason"))
     usage = _chunk_usage(chunk, choice0)
     if reason is not None or usage is not None:
-        out.append(FinishStreamChunk(reason=reason, usage=usage))
+        evidence = _field(chunk, "_flops_reasoning_evidence")
+        if reason is not None and isinstance(evidence, dict):
+            counts = cast(Dict[str, Any], evidence)
+            def count(key: str) -> int:
+                value = counts.get(key)
+                return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+            items = _field(chunk, "_flops_response_items")
+            finish_type = ResponsesStateFinishChunk if isinstance(items, list) else ReasoningEvidenceFinishChunk
+            extra: Dict[str, Any] = {"output_items": tuple(cast(List[Any], items))} if isinstance(items, list) else {}
+            out.append(finish_type(
+                reason=reason, usage=usage,
+                reasoning_summary_chars=count("reasoning_summary_chars"),
+                encrypted_content_chars=count("encrypted_content_chars"),
+                response_diagnostics=dict(_field(chunk, "_flops_response_diagnostics") or {}), **extra,
+            ))
+        else:
+            out.append(FinishStreamChunk(reason=reason, usage=usage))
     return out
 
 
-async def adapt_litellm_stream(stream: Any) -> AsyncIterator[StreamChunk]:
+async def _adapt_litellm_stream(stream: Any) -> AsyncIterator[StreamChunk]:
     """整条 litellm 鸭子流 → 四型流。
 
     异常（含 ``CancelledError``）原样上抛：重试与取消收尾都在上游，这里只做形状转换。
@@ -191,7 +239,12 @@ async def adapt_litellm_stream(stream: Any) -> AsyncIterator[StreamChunk]:
             yield typed
 
 
+def adapt_litellm_stream(stream: Any) -> AsyncIterator[StreamChunk]:
+    return ClosingStream(_adapt_litellm_stream(stream), stream)
+
+
 __all__ = [
+    "ReasoningEvidenceFinishChunk",
     "adapt_litellm_stream",
     "openai_chunk_to_stream_chunks",
 ]

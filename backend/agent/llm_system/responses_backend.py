@@ -19,11 +19,12 @@ Chat Completions 口径，而越来越多的上游只在 Responses 口上开新�
   并记 debug 日志；``consumed_params`` 声明由 ``payload_adapter`` 自行消费的键（不计入
   "被剥掉"日志）；
 - **思考增量**：``emit_reasoning`` —— 上游发 ``response.reasoning_text.delta`` 时是否当
-  思考正文转出（OpenAI 不发此事件，故 siwc 关闭以保持历史行为字节不变）；
+  思考正文转出；SIWC 使用独立的 ``emit_reasoning_summary`` 转出可展示摘要；
 - **出网**：``use_proxy``（api.openai.com 需代理；国内上游必须直连）。httpx 一律
   ``trust_env=False``，不吃进程 env 里的 HTTP(S)_PROXY。
 
-转换范围：``system``/``developer`` → ``instructions``；其余消息 → ``input`` 条目；
+转换范围：开头 ``system``/``developer`` → ``instructions``；SIWC 历史中间的指令
+保留原位置并使用 ``developer`` 角色（其余后端保留原兼容行为）；其余消息 → ``input`` 条目；
 ``tools`` 扁平化；assistant ``tool_calls`` → ``function_call``；``role:"tool"`` →
 ``function_call_output``；SSE 事件 → ``chat.completion.chunk`` → 框架四型 StreamChunk；
 usage ``input/output_tokens`` → ``prompt/completion_tokens``。
@@ -36,6 +37,11 @@ usage ``input/output_tokens`` → ``prompt/completion_tokens``。
   :func:`iter_chat_chunks`（dict 形态）做 SSE 转发。生产不依赖它。
 """
 from __future__ import annotations
+
+from contextlib import aclosing
+
+from agent.llm_system.stream_lifetime import ClosingStream
+from agent.llm_system.cache_diagnostics import CacheProbe, CACHE_DIAGNOSTIC_KWARG
 
 import json
 import logging
@@ -77,6 +83,8 @@ _ERROR_BODY_LIMIT = 800
 #: 为什么要 sentinel 而不是看 ``model`` 前缀：siwc 的 market id ``siwc/<slug>`` 在
 #: ``get_litellm_model_and_kwargs`` 里已被改写成 ``openai/<slug>``，与 zhipu / suanli /
 #: compshare 等一众 OpenAI 兼容供应商同形，靠 model 字符串分不出来。
+from agent.llm_system.responses_diagnostics import ResponsesDiagnostics
+
 FLOPS_BACKEND_KWARG = "flops_backend"
 
 
@@ -119,11 +127,29 @@ class ResponsesBackendConfig:
     emit_reasoning: bool = False
     """上游的 ``response.reasoning_text.delta`` 是否当思考增量转出。"""
 
+    emit_reasoning_summary: bool = False
+    """可展示 reasoning summary 转入 reasoning 通道；不代表隐藏推理正文。"""
+
+    preserve_message_order: bool = False
+    """保留历史指令位置；SIWC 仅接受 developer 输入，不接受 system 输入。"""
+
     legacy_stream_errors: bool = False
     """保留既有后端的流中错误日志与 stop 行为（仅 SIWC 兼容）。"""
 
     use_proxy: bool = False
     """出网是否带 :func:`agent.llm_system.proxy_config.get_proxy_url`。"""
+
+    preserve_response_items: bool = False
+    """Opt-in native history: retain completed items without turning hosted tools into local calls."""
+
+    request_headers: Optional[Callable[[str], Mapping[str, str]]] = None
+    """Token-derived protocol headers; request-scoped and never part of the JSON body."""
+
+    payload_headers: Optional[Callable[[Mapping[str, Any]], Mapping[str, str]]] = None
+    """Optional channel protocol headers derived from its final payload; no global state."""
+
+    safe_error: Optional[Callable[[str], str]] = None
+    """Optional safe error projection for credential-bearing subscription channels."""
 
     auth_header: str = "Authorization"
     auth_scheme: str = "Bearer"
@@ -168,9 +194,12 @@ class ResponsesUpstreamError(RuntimeError):
     （429 / 5xx 退避重试、401 立即上抛）。
     """
 
-    def __init__(self, status_code: int, body: str) -> None:
+    def __init__(self, status_code: int, body: str, *, retryable: Optional[bool] = None) -> None:
         super().__init__(f"HTTP {status_code}: {body[:_ERROR_BODY_LIMIT]}")
         self.status_code = status_code
+        # HTTP auth/validation failures cannot turn transient through text hints.
+        self.retryable = False if status_code in (400, 401, 403, 404, 422) else retryable
+        self.response_diagnostics: Dict[str, Any] = {}
         self.body = body[:_ERROR_BODY_LIMIT]
 
 
@@ -248,10 +277,14 @@ def _input_parts(content: Any, *, assistant: bool) -> List[Dict[str, Any]]:
 
 
 # ── 请求转换：Chat Completions → Responses ────────────────────────────────────
-def split_instructions_and_input(messages: List[Any]) -> Tuple[str, List[Dict[str, Any]]]:
+def split_instructions_and_input(
+    messages: List[Any], *, preserve_message_order: bool = False
+) -> Tuple[str, List[Dict[str, Any]]]:
     """``messages`` → ``(instructions, input)``。
 
-    - ``system`` / ``developer``：全部按出现顺序并进 instructions（Responses 没有 system 角色）；
+    - 默认将 ``system`` / ``developer`` 合并进 instructions，兼容现有非 OpenAI 后端；
+    - ``preserve_message_order`` 保留历史中间的 instruction 消息位置（system 映射到 developer），只将开头连续块
+      放进 instructions，避免把新轮次元信息搬到所有历史之前。
     - ``assistant``：正文转 ``output_text`` 条目，``tool_calls`` 另起 ``function_call`` 条目；
     - ``tool``：``function_call_output``（``call_id`` 取 ``tool_call_id``）；
     - 其余（含 ``user``）：``input_text`` / ``input_image`` 条目。
@@ -264,6 +297,7 @@ def split_instructions_and_input(messages: List[Any]) -> Tuple[str, List[Dict[st
     """
     instructions: List[str] = []
     items: List[Dict[str, Any]] = []
+    history_started = False
     for raw in messages:
         msg = _as_dict(raw)
         role = str(msg.get("role") or "").strip()
@@ -271,8 +305,13 @@ def split_instructions_and_input(messages: List[Any]) -> Tuple[str, List[Dict[st
         if role in ("system", "developer"):
             text = _content_text(content)
             if text:
-                instructions.append(text)
+                if preserve_message_order and history_started:
+                    items.append({"type": "message", "role": "developer",
+                                  "content": [{"type": "input_text", "text": text}]})
+                else:
+                    instructions.append(text)
             continue
+        history_started = True
         if role == "tool":
             items.append({
                 "type": "function_call_output",
@@ -371,7 +410,9 @@ def build_responses_payload(
     if config.store is not None:
         payload["store"] = config.store
     payload.update(dict(config.extra_payload))
-    instructions, items = split_instructions_and_input(_as_list(body.get("messages")))
+    instructions, items = split_instructions_and_input(
+        _as_list(body.get("messages")), preserve_message_order=config.preserve_message_order
+    )
     if instructions:
         payload["instructions"] = instructions
     payload["input"] = items
@@ -412,9 +453,20 @@ def convert_usage(usage: Dict[str, Any]) -> Dict[str, Any]:
         "completion_tokens": completion,
         "total_tokens": total,
     }
+    if not isinstance(usage.get("input_tokens"), int) or isinstance(usage.get("input_tokens"), bool) or usage["input_tokens"] < 0:
+        out["_input_tokens_missing"] = True
     cached = _as_dict(usage.get("input_tokens_details")).get("cached_tokens")
-    if isinstance(cached, int):
+    if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
         out["prompt_tokens_details"] = {"cached_tokens": cached}
+    written = _as_dict(usage.get("input_tokens_details")).get("cache_write_tokens")
+    if isinstance(written, int) and not isinstance(written, bool) and written >= 0:
+        out["cache_creation_input_tokens"] = written
+    write_details = _as_dict(_as_dict(usage.get("input_tokens_details")).get("cache_write_tokens_details"))
+    safe_writes = {key: value for key, value in write_details.items()
+                   if key in ("ttl_30m_tokens", "ttl_12h_tokens")
+                   and isinstance(value, int) and not isinstance(value, bool) and value >= 0}
+    if safe_writes:
+        out.setdefault("prompt_tokens_details", {})["cache_write_tokens_details"] = safe_writes
     reasoning = _as_dict(usage.get("output_tokens_details")).get("reasoning_tokens")
     if isinstance(reasoning, int):
         out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
@@ -435,6 +487,12 @@ async def iter_responses_events(
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
     }
+    if config.request_headers is not None:
+        headers.update(config.request_headers(access_token))
+    if config.payload_headers is not None:
+        headers.update(config.payload_headers(payload))
+    def safe_error(raw: str) -> str:
+        return config.safe_error(raw) if config.safe_error is not None else raw
     timeout = httpx.Timeout(
         connect=_CONNECT_TIMEOUT, read=_READ_TIMEOUT, write=_WRITE_TIMEOUT, pool=_CONNECT_TIMEOUT
     )
@@ -443,8 +501,17 @@ async def iter_responses_events(
                                  **request_capture.http_options()) as client:
         async with client.stream("POST", config.endpoint, json=payload, headers=headers) as resp:
             if resp.status_code >= 400:
-                raw = await resp.aread()
-                raise ResponsesUpstreamError(resp.status_code, raw.decode("utf-8", "replace"))
+                raw = (await resp.aread()).decode("utf-8", "replace")
+                retryable: Optional[bool] = None
+                if resp.status_code == 429:
+                    try:
+                        data = _as_dict(json.loads(raw))
+                        detail = _as_dict(data.get("error")) or data
+                        if (detail.get("code") or detail.get("type")) in ("insufficient_quota", "usage_limit_reached"):
+                            retryable = False
+                    except ValueError:
+                        pass
+                raise ResponsesUpstreamError(resp.status_code, safe_error(raw), retryable=retryable)
             if "application/json" in resp.headers.get("content-type", "").lower():
                 raw = (await resp.aread()).decode("utf-8", "replace")
                 try:
@@ -453,8 +520,8 @@ async def iter_responses_events(
                     obj = {}
                 # 业务码不是 HTTP 状态；保留供应商 code/msg/message。
                 if obj.get("success") is False or obj.get("error"):
-                    raise ResponsesUpstreamError(400, raw)
-                raise ResponsesUpstreamError(502, f"预期 SSE，收到 JSON: {raw}")
+                    raise ResponsesUpstreamError(400, safe_error(raw))
+                raise ResponsesUpstreamError(502, f"预期 SSE，收到 JSON: {safe_error(raw)}")
             async for line in resp.aiter_lines():
                 if line.lstrip().startswith("{"):
                     try:
@@ -464,7 +531,7 @@ async def iter_responses_events(
                     if isinstance(envelope, dict):
                         obj = cast(Dict[str, Any], envelope)
                         if obj.get("success") is False or obj.get("error"):
-                            raise ResponsesUpstreamError(400, line)
+                            raise ResponsesUpstreamError(400, safe_error(line))
                 if not line.startswith("data:"):
                     continue  # event: / id: / 心跳空行
                 data = line[len("data:") :].strip()
@@ -478,7 +545,7 @@ async def iter_responses_events(
                 if isinstance(parsed, dict):
                     event = cast(Dict[str, Any], parsed)
                     if not event.get("type") and (event.get("success") is False or event.get("error")):
-                        raise ResponsesUpstreamError(400, data)
+                        raise ResponsesUpstreamError(400, safe_error(data))
                     yield event
 
 
@@ -486,7 +553,12 @@ async def iter_chat_chunks(
     body: Dict[str, Any], access_token: str, config: ResponsesBackendConfig
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Chat 请求体 → ``chat.completion.chunk`` 序列（最后一块带 usage，无 ``[DONE]``）。"""
+    probe = body.pop(CACHE_DIAGNOSTIC_KWARG, None)
+    probe = probe if (config.name in ("siwc", "codex") and isinstance(probe, CacheProbe)
+                      and probe.model.startswith(config.name + "/")) else None
     payload, dropped = build_responses_payload(body, config)
+    if probe is not None:
+        probe.request(payload)
     if dropped:
         logger.debug(
             "[%s] Responses 不支持、已剥掉的参数: %s", config.log_label, ", ".join(dropped)
@@ -494,6 +566,7 @@ async def iter_chat_chunks(
     model = str(payload.get("model") or "")
     completion_id = f"chatcmpl-{config.name}-" + uuid.uuid4().hex[:24]
     created = int(time.time())
+    diagnostics = ResponsesDiagnostics(completion_id, config.name)
 
     def chunk(delta: Dict[str, Any], *, finish_reason: Optional[str] = None) -> Dict[str, Any]:
         return {
@@ -514,87 +587,319 @@ async def iter_chat_chunks(
         return delta
 
     tool_index_by_item: Dict[str, int] = {}
+    tool_arguments: Dict[str, str] = {}
+    native_items: Dict[int, Dict[str, Any]] = {}
+    native_text: Dict[str, str] = {}
+    item_indexes: Dict[str, int] = {}
+    reasoning_text: Dict[Tuple[str, int], str] = {}
+    hosted_observed = False
+
+    def event_item_key(event: Dict[str, Any]) -> str:
+        index = item_indexes.get(str(event.get("item_id") or ""), int(event.get("output_index") or 0))
+        return str(index)
+
+    hosted_types = {"web_search_call", "file_search_call", "code_interpreter_call", "image_generation_call", "mcp_call", "mcp_list_tools"}
+
+    def provider_event(kind: str, data: Dict[str, Any], commits: bool = False) -> Dict[str, Any]:
+        nonlocal hosted_observed
+        hosted_observed = hosted_observed or commits
+        return {"_flops_provider_event": {"event": kind, "data": data, "commits_output": commits}}
+
+    def complete_text(text: str, key: str) -> List[Dict[str, Any]]:
+        nonlocal saw_text
+        prior = native_text.get(key, "")
+        if not text:
+            return []
+        if not text.startswith(prior):
+            raise ResponsesUpstreamError(422, "inconsistent completed output text", retryable=False)
+        suffix = text[len(prior):]
+        native_text[key] = text
+        if not suffix:
+            return []
+        saw_text = True
+        return [chunk(with_role({"content": suffix}))]
+
+    def observe_native_item(item: Dict[str, Any], index: int) -> List[Dict[str, Any]]:
+        # Parsing is common to all Responses channels; preserving native history
+        # and exposing hosted activities remain separate opt-in capabilities.
+        kind = str(item.get("type") or "")
+        if kind not in hosted_types | {"message", "reasoning", "function_call"}:
+            raise ResponsesUpstreamError(422, "unsupported native Responses output item", retryable=False)
+        if item.get("id"):
+            item_indexes[str(item["id"])] = index
+        if config.preserve_response_items:
+            native_items[index] = item
+        emitted: List[Dict[str, Any]] = []
+        if kind in hosted_types:
+            if not config.preserve_response_items:
+                raise ResponsesUpstreamError(422, "unsupported hosted tool output; automatic replay disabled", retryable=False)
+            from agent.llm_system.responses_metadata import hosted_display
+            emitted.append(provider_event("hosted_tool", hosted_display(item, index), True))
+        elif kind == "message":
+            for part_index, raw in enumerate(_as_list(item.get("content"))):
+                part = _as_dict(raw)
+                if part.get("type") not in ("output_text", "refusal"):
+                    raise ResponsesUpstreamError(422, "unsupported Responses message content", retryable=False)
+                text = str(part.get("text") or part.get("refusal") or "")
+                emitted.extend(complete_text(text, f"{index}:{part_index}"))
+            if config.preserve_response_items:
+                from agent.llm_system.responses_metadata import citation_display
+                citations = citation_display(item)
+                if citations:
+                    emitted.append(provider_event("citations", {"item_id": str(item.get("id") or index), "citations": citations}))
+        elif kind == "function_call":
+            key = str(index)
+            if key not in tool_index_by_item:
+                tool_index_by_item[key] = len(tool_index_by_item)
+                emitted.append(chunk(with_role({"tool_calls": [{"index": tool_index_by_item[key],
+                    "id": str(item.get("call_id") or item.get("id") or ""), "type": "function",
+                    "function": {"name": str(item.get("name") or ""), "arguments": ""}}]})))
+            previous = tool_arguments.get(key, "")
+            full = str(item.get("arguments") or "")
+            if full and not full.startswith(previous):
+                raise ResponsesUpstreamError(422, "inconsistent function arguments", retryable=False)
+            suffix = full[len(previous):]
+            if suffix:
+                tool_arguments[key] = full
+                emitted.append(chunk(with_role({"tool_calls": [{"index": tool_index_by_item[key], "function": {"arguments": suffix}}]})))
+        return emitted
     usage: Optional[Dict[str, Any]] = None
     saw_text = False
+    summary_text: Dict[Tuple[str, int], str] = {}
+    # Only completed reasoning items are evidence: output_item.added can carry
+    # partial encrypted content. Store counts, never retain/forward the blob.
+    encrypted_lengths: Dict[str, int] = {}
+
+    def observe_reasoning_item(item: Dict[str, Any], index: Any) -> List[Dict[str, Any]]:
+        if item.get("type") != "reasoning":
+            return []
+        item_key = str(index)
+        encrypted = item.get("encrypted_content")
+        if isinstance(encrypted, str) and encrypted.strip():
+            encrypted_lengths[item_key] = max(encrypted_lengths.get(item_key, 0), len(encrypted.strip()))
+        missing: List[Dict[str, Any]] = []
+        if config.emit_reasoning_summary:
+            for summary_index, raw in enumerate(_as_list(item.get("summary"))):
+                part = _as_dict(raw)
+                text = part.get("text")
+                if part.get("type") != "summary_text" or not isinstance(text, str):
+                    continue
+                key = (item_key, summary_index)
+                previous = summary_text.get(key, "")
+                suffix = text[len(previous):] if text.startswith(previous) else ""
+                if suffix:
+                    summary_text[key] = text
+                    missing.append(chunk(with_role({"reasoning_content": suffix})))
+        if config.emit_reasoning:
+            for content_index, raw in enumerate(_as_list(item.get("content"))):
+                part = _as_dict(raw)
+                if part.get("type") != "reasoning_text" or not isinstance(part.get("text"), str):
+                    continue
+                text = str(part["text"])
+                key = (item_key, content_index)
+                previous = reasoning_text.get(key, "")
+                suffix = text[len(previous):] if text.startswith(previous) else ""
+                if suffix:
+                    reasoning_text[key] = text
+                    missing.append(chunk(with_role({"reasoning_content": suffix})))
+        return missing
+
     terminal_seen = False
     error_seen = False
     finish_reason: Optional[str] = None
 
-    async for event in iter_responses_events(payload, access_token, config):
-        etype = str(event.get("type") or "")
-        if etype == "response.output_text.delta":
-            text = str(event.get("delta") or "")
-            if not text:
-                continue
-            saw_text = True
-            yield chunk(with_role({"content": text}))
-        elif etype == "response.reasoning_text.delta" and config.emit_reasoning:
-            # 思考增量：转 Chat 口径的 reasoning_content，由 stream_chunks 统一映成
-            # ReasoningStreamChunk（OpenAI 不发此事件，故 siwc 配置关着这条分支）。
-            text = str(event.get("delta") or "")
-            if not text:
-                continue
-            yield chunk(with_role({"reasoning_content": text}))
-        elif etype == "response.output_item.added":
-            item = _as_dict(event.get("item"))
-            if str(item.get("type") or "") != "function_call":
-                continue
-            index = len(tool_index_by_item)
-            # 键用条目自身的 id：后续 arguments 分片的 ``item_id`` 指向它（≠ call_id）。
-            tool_index_by_item[str(item.get("id") or "")] = index
-            yield chunk(with_role({"tool_calls": [{
-                "index": index,
-                "id": str(item.get("call_id") or item.get("id") or ""),
-                "type": "function",
-                "function": {"name": str(item.get("name") or ""), "arguments": ""},
-            }]}))
-        elif etype == "response.function_call_arguments.delta":
-            index = tool_index_by_item.get(str(event.get("item_id") or ""), 0)
-            fragment = str(event.get("delta") or "")
-            if not fragment:
-                continue
-            yield chunk(with_role({"tool_calls": [{
-                "index": index,
-                "function": {"arguments": fragment},
-            }]}))
-        elif etype == "response.completed":
-            terminal_seen = True
-            usage = convert_usage(_as_dict(_as_dict(event.get("response")).get("usage")))
-        elif etype in ("error", "response.failed", "response.incomplete"):
-            if error_seen:
-                continue
-            error_seen = True
-            if not config.legacy_stream_errors:
-                terminal_seen = True
-                response = _as_dict(event.get("response"))
-                usage = convert_usage(_as_dict(response.get("usage"))) if response.get("usage") else None
-                reason = str(_as_dict(response.get("incomplete_details")).get("reason") or "")
-                if etype == "response.incomplete" and reason in ("max_output_tokens", "content_filter"):
-                    finish_reason = "length" if reason == "max_output_tokens" else "content_filter"
-                    continue
-                detail = _as_dict(event.get("error")) or _as_dict(response.get("error"))
-                raise ResponsesUpstreamError(502, f"{etype}: {detail or reason or 'upstream stream failed'}")
-            # 已经开始流式输出之后才失败：HTTP 状态改不了了，至少把原因留进日志。
-            detail = _as_dict(event.get("error")) or _as_dict(_as_dict(event.get("response")).get("error"))
-            logger.error(
-                "[%s] 上游流中失败 type=%s code=%s message=%s（已发正文=%s）",
-                config.log_label, etype, detail.get("code"),
-                str(detail.get("message") or "")[:_ERROR_BODY_LIMIT], saw_text,
-            )
+    try:
+        async with aclosing(iter_responses_events(payload, access_token, config)) as events:
+            async for event in events:
+                diagnostics.observe(event)
+                if probe is not None:
+                    probe.terminal(event)
+                etype = str(event.get("type") or "")
+                if etype == "response.completed":
+                    response_status = _as_dict(event.get("response")).get("status")
+                    if response_status in ("failed", "cancelled", "incomplete"):
+                        etype = "response.incomplete" if response_status == "incomplete" else "response.failed"
+                if config.preserve_response_items:
+                    # Hosted inputs remain provider data; never route their argument
+                    # deltas through the local function-call execution channel.
+                    event_index = event.get("output_index")
+                    hosted_index = item_indexes.get(str(event.get("item_id") or ""),
+                        event_index if isinstance(event_index, int) and not isinstance(event_index, bool) else None)
+                    hosted_item = native_items.get(hosted_index, {}) if hosted_index is not None else {}
+                    hosted_input_field = ("input" if etype in ("response.custom_tool_call_input.delta", "response.custom_tool_call_input.done")
+                        else "arguments" if etype in ("response.function_call_arguments.delta", "response.function_call_arguments.done") else None)
+                    if hosted_input_field is not None and hosted_index is not None and hosted_item.get("type") in hosted_types:
+                        value = event.get("delta" if etype.endswith(".delta") else hosted_input_field)
+                        if isinstance(value, str):
+                            updated_item = {**hosted_item, hosted_input_field:
+                                str(hosted_item.get(hosted_input_field) or "") + value if etype.endswith(".delta") else value}
+                            for native in observe_native_item(updated_item, hosted_index):
+                                yield native
+                        continue
+                    if any(etype.startswith("response." + kind + ".") for kind in hosted_types):
+                        identity = event.get("item_id") or hosted_item.get("id") or hosted_item.get("call_id")
+                        yield provider_event("hosted_tool", {**({"id": str(identity)} if identity else {}),
+                            **({"output_index": hosted_index} if hosted_index is not None else {}),
+                            "type": etype.split(".")[1], "status": etype.rsplit(".", 1)[-1]}, True)
+                        continue
+                if etype in ("response.output_text.delta", "response.refusal.delta"):
+                    text = str(event.get("delta") or "")
+                    if not text:
+                        continue
+                    saw_text = True
+                    key = event_item_key(event) + ":" + str(int(event.get("content_index") or 0))
+                    native_text[key] = native_text.get(key, "") + text
+                    yield chunk(with_role({"content": text}))
+                elif etype in ("response.output_text.done", "response.refusal.done"):
+                    key = event_item_key(event) + ":" + str(int(event.get("content_index") or 0))
+                    for missing in complete_text(str(event.get("text") or event.get("refusal") or ""), key):
+                        yield missing
+                elif etype in ("response.reasoning_text.delta", "response.reasoning_text.done") and config.emit_reasoning:
+                    # 思考增量：转 Chat 口径的 reasoning_content，由 stream_chunks 统一映成
+                    # ReasoningStreamChunk（OpenAI 不发此事件，故 siwc 配置关着这条分支）。
+                    key = (event_item_key(event), int(event.get("content_index") or 0))
+                    previous = reasoning_text.get(key, "")
+                    text = str(event.get("delta" if etype.endswith(".delta") else "text") or "")
+                    if etype.endswith(".done"):
+                        text = text[len(previous):] if text.startswith(previous) else ""
+                    if not text:
+                        continue
+                    reasoning_text[key] = previous + text
+                    yield chunk(with_role({"reasoning_content": text}))
+                elif config.emit_reasoning_summary and etype in (
+                    "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+                ):
+                    key = (event_item_key(event),
+                           int(event.get("summary_index") or 0))
+                    previous = summary_text.get(key, "")
+                    text = str(event.get("delta" if etype.endswith(".delta") else "text") or "")
+                    if etype.endswith(".done"):
+                        # done 包含完整文本；仅补尚未流出的后缀，不重复 delta。
+                        text = text[len(previous):] if text.startswith(previous) else ""
+                    if text:
+                        summary_text[key] = previous + text
+                        yield chunk(with_role({"reasoning_content": text}))
+                elif etype == "response.output_item.added":
+                    item = _as_dict(event.get("item"))
+                    index = int(event.get("output_index") or 0)
+                    if item.get("id"):
+                        item_indexes[str(item["id"])] = index
+                    if item.get("type") == "function_call" or item.get("type") in hosted_types:
+                        for native in observe_native_item(item, index):
+                            yield native
+                    elif item.get("type") not in {"message", "reasoning"}:
+                        raise ResponsesUpstreamError(422, "unsupported native Responses output item", retryable=False)
+                elif etype == "response.output_item.done":
+                    for native in observe_native_item(_as_dict(event.get("item")), int(event.get("output_index") or 0)):
+                        if _as_dict(_as_dict(_as_list(native.get("choices"))[0] if native.get("choices") else {}).get("delta")).get("content"):
+                            saw_text = True
+                        yield native
+                    for missing in observe_reasoning_item(_as_dict(event.get("item")), event.get("output_index", "")):
+                        yield missing
+                elif etype == "response.function_call_arguments.delta":
+                    key = event_item_key(event)
+                    if key not in tool_index_by_item:
+                        raise ResponsesUpstreamError(422, "function arguments before call identity", retryable=False)
+                    index = tool_index_by_item[key]
+                    fragment = str(event.get("delta") or "")
+                    tool_arguments[key] = tool_arguments.get(key, "") + fragment
+                    if not fragment:
+                        continue
+                    yield chunk(with_role({"tool_calls": [{
+                        "index": index,
+                        "function": {"arguments": fragment},
+                    }]}))
+                elif etype == "response.function_call_arguments.done":
+                    key = event_item_key(event)
+                    if key not in tool_index_by_item:
+                        raise ResponsesUpstreamError(502, "function arguments before call identity")
+                    previous = tool_arguments.get(key, "")
+                    full = str(event.get("arguments") or "")
+                    if not full.startswith(previous):
+                        raise ResponsesUpstreamError(422, "inconsistent function arguments", retryable=False)
+                    tool_arguments[key] = full
+                    if full[len(previous):]:
+                        yield chunk(with_role({"tool_calls": [{"index": tool_index_by_item[key],
+                            "function": {"arguments": full[len(previous):]}}]}))
+                elif etype == "response.completed":
+                    terminal_seen = True
+                    response = _as_dict(event.get("response"))
+                    usage = convert_usage(_as_dict(response.get("usage")))
+                    for index, raw in enumerate(_as_list(response.get("output"))):
+                        for native in observe_native_item(_as_dict(raw), index):
+                            yield native
+                        for missing in observe_reasoning_item(_as_dict(raw), index):
+                            yield missing
+                    if config.preserve_response_items:
+                        break  # Codex terminal is sufficient; do not wait for socket EOF.
+                elif etype in ("error", "response.failed", "response.incomplete"):
+                    if error_seen:
+                        continue
+                    error_seen = True
+                    if not config.legacy_stream_errors:
+                        terminal_seen = True
+                        response = _as_dict(event.get("response"))
+                        usage = convert_usage(_as_dict(response.get("usage"))) if response.get("usage") else None
+                        reason = str(_as_dict(response.get("incomplete_details")).get("reason") or "")
+                        if etype == "response.incomplete" and (reason in ("max_output_tokens", "content_filter")):
+                            finish_reason = "length" if reason == "max_output_tokens" else "content_filter"
+                            continue
+                        detail = _as_dict(event.get("error")) or _as_dict(response.get("error"))
+                        detail_text = json.dumps(detail) if config.safe_error is not None else str(detail or reason or 'upstream stream failed')
+                        if config.safe_error is not None:
+                            detail_text = config.safe_error(detail_text)
+                        code = str(detail.get("code") or detail.get("type") or "")
+                        permanent = code in {"insufficient_quota", "usage_limit_reached", "context_length_exceeded",
+                            "invalid_api_key", "invalid_request_error", "authentication_error", "permission_denied",
+                            "token_expired", "account_deactivated", "access_denied", "model_not_found", "invalid_encrypted_content"} or response.get("status") == "cancelled"
+                        raise ResponsesUpstreamError(502, f"{etype}: {detail_text}", retryable=False if permanent else None)
+                    # 已经开始流式输出之后才失败：HTTP 状态改不了了，至少把原因留进日志。
+                    detail = _as_dict(event.get("error")) or _as_dict(_as_dict(event.get("response")).get("error"))
+                    logger.error(
+                        "[%s] 上游流中失败 type=%s code=%s message=%s（已发正文=%s）",
+                        config.log_label, etype, detail.get("code"),
+                        str(detail.get("message") or "")[:_ERROR_BODY_LIMIT], saw_text,
+                    )
+        if not terminal_seen and not config.legacy_stream_errors:
+            raise ResponsesUpstreamError(502, "Responses 流在终止事件之前断开")
+        terminal = chunk({}, finish_reason=finish_reason or ("tool_calls" if tool_index_by_item else "stop"))
+        if terminal_seen and not error_seen and (config.emit_reasoning_summary or encrypted_lengths):
+            terminal["_flops_reasoning_evidence"] = {
+                "reasoning_summary_chars": sum(len(text.strip()) for text in summary_text.values()),
+                "encrypted_content_chars": sum(encrypted_lengths.values()),
+            }
+        if config.preserve_response_items and terminal_seen and (not error_seen):
+            terminal["_flops_response_items"] = [native_items[i] for i in sorted(native_items)]
+            terminal.setdefault("_flops_reasoning_evidence", {})
+        diagnostics.terminal["finish_reason"] = finish_reason or ("tool_calls" if tool_index_by_item else "stop")
+        terminal["_flops_response_diagnostics"] = diagnostics.snapshot()
+        terminal.setdefault("_flops_reasoning_evidence", {})
+        yield terminal
+        if usage is not None:
+            # 与 OpenAI 的 stream_options.include_usage 一致：末尾单发一块 choices 为空、只带 usage。
+            yield {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": usage,
+            }
 
-    if not terminal_seen and not config.legacy_stream_errors:
-        raise ResponsesUpstreamError(502, "Responses 流在终止事件之前断开")
-    yield chunk({}, finish_reason=finish_reason or ("tool_calls" if tool_index_by_item else "stop"))
-    if usage is not None:
-        # 与 OpenAI 的 stream_options.include_usage 一致：末尾单发一块 choices 为空、只带 usage。
-        yield {
-            "id": completion_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [],
-            "usage": usage,
-        }
+        if finish_reason is not None and tool_index_by_item:
+            raise ResponsesUpstreamError(502, f"Incomplete tool response: {finish_reason}")
+        if finish_reason is not None and config.emit_reasoning_summary and not saw_text:
+            # 只有半截摘要时不能让产品层的 reasoning-only rescue 把它提升成成功正文。
+            raise ResponsesUpstreamError(502, f"Incomplete summary-only response: {finish_reason}")
+    except BaseException as exc:
+        diagnostics.terminal["local_end"] = type(exc).__name__
+        if isinstance(exc, (ResponsesUpstreamError, httpx.HTTPError)):
+            setattr(exc, "response_diagnostics", diagnostics.snapshot())
+            if hosted_observed or any(v.get("type") in hosted_types for v in diagnostics.items.values()):
+                setattr(exc, "retryable", False)  # An upstream tool may already have run.
+        raise
+    finally:
+        logger.info("RESPONSES_ATTEMPT_END %s", json.dumps(diagnostics.snapshot(), ensure_ascii=False))
 
 
 def _merge_tool_call_delta(acc: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:
@@ -733,7 +1038,10 @@ def _connect_failure(exc: httpx.HTTPError, config: ResponsesBackendConfig) -> Re
     """
     detail = str(exc) or "(无错误详情)"
     target = config.upstream_label or config.log_label
-    return ResponsesUpstreamError(502, f"连接 {target} 失败：{type(exc).__name__}: {detail}")
+    wrapped = ResponsesUpstreamError(502, f"连接 {target} 失败：{type(exc).__name__}: {detail}",
+        retryable=getattr(exc, "retryable", None))
+    wrapped.response_diagnostics = getattr(exc, "response_diagnostics", {})
+    return wrapped
 
 
 def chat_body_from_completion_kwargs(
@@ -784,7 +1092,9 @@ async def open_responses_stream(
         first = None
     except ResponsesUpstreamError as exc:
         await chunks.aclose()
-        raise ResponsesUpstreamError(exc.status_code, upstream_error_message(exc, config)) from exc
+        wrapped = ResponsesUpstreamError(exc.status_code, upstream_error_message(exc, config), retryable=exc.retryable)
+        wrapped.response_diagnostics = exc.response_diagnostics
+        raise wrapped from exc
     except httpx.HTTPError as exc:
         await chunks.aclose()
         raise _connect_failure(exc, config) from exc
@@ -807,7 +1117,7 @@ async def open_responses_stream(
         finally:
             await chunks.aclose()
 
-    return _iter()
+    return ClosingStream(_iter(), chunks)
 
 
 __all__ = [
