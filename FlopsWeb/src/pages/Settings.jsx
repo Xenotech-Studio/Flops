@@ -34,6 +34,7 @@ import AccountMenu from '../components/AccountMenu';
 import AboutVersionPanel from '../components/AboutVersionPanel.jsx';
 import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
 import ContextWindow from '../components/ContextWindow.jsx';
+import XResearchProvider, { XResearchProviderCard } from '../components/XResearchProvider.jsx';
 import CodexConnection from '../components/CodexConnection.jsx';
 import OAuthConnectionDialog from '../components/OAuthConnectionDialog.jsx';
 import { DevicesSettingsPanel } from './Devices.jsx';
@@ -2276,6 +2277,7 @@ export default function Settings({ onClose }) {
                         ...(siwcConnected && (groups.siwc || []).length > 0 ? [] : ['siwc']),
                       ];
                       const renderProviderSection = (providerKey) => {
+                        if (providerKey === 'xai') return <XResearchProviderCard key={providerKey} config={modelConfigForSettings.specialist_configs?.x_research} onManage={() => openManageProvider('xai')} />;
                         const entries = groups[providerKey] || [];
                         const connectedSubscription = (providerKey === 'siwc' && siwcConnected) ||
                           (providerKey === 'codex' && modelConfigForSettings.codex?.connected);
@@ -2462,7 +2464,12 @@ export default function Settings({ onClose }) {
                         })()
                       : null}
                     {/* 第二步 / 管理：填 token + 测试 + 创建/保存（manage 额外有删除 + 已配置状态） */}
-                    {addProviderStep === 'new' || addProviderStep === 'manage'
+                    {addProviderType === 'xai' && (addProviderStep === 'new' || addProviderStep === 'manage') ? (
+                      <XResearchProvider key={`x-research:${settingsUserId}`} config={modelConfigForSettings.specialist_configs?.x_research}
+                        keyStatus={modelConfigForSettings.provider_key_status?.xai} getAuthHeaders={getAuthHeaders} onClose={closeAddProviderModal}
+                        onConfig={(res) => { if (modelConfigUserRef.current !== settingsUserId) return; setModelConfigForSettings(res); notifyModelsConfigChanged(); }} />
+                    ) : null}
+                    {addProviderType !== 'xai' && (addProviderStep === 'new' || addProviderStep === 'manage')
                       ? (() => {
                           const cat = modelConfigForSettings.allowlist_provider_catalog || [];
                           const isManage = addProviderStep === 'manage';

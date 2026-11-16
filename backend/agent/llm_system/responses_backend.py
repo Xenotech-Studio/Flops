@@ -139,8 +139,17 @@ class ResponsesBackendConfig:
     use_proxy: bool = False
     """出网是否带 :func:`agent.llm_system.proxy_config.get_proxy_url`。"""
 
+    read_timeout: Optional[float] = _READ_TIMEOUT
+    """HTTP read inactivity timeout; None waits for upstream termination or explicit stop."""
+
     preserve_response_items: bool = False
     """Opt-in native history: retain completed items without turning hosted tools into local calls."""
+
+    hosted_item_types: frozenset[str] = frozenset()
+    validate_output_item: Optional[Callable[[Dict[str, Any]], None]] = None
+    usage_adapter: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
+    retain_incomplete_items: bool = False
+    """Channel opt-ins for hosted items and terminal partial state; legacy behavior stays unchanged."""
 
     request_headers: Optional[Callable[[str], Mapping[str, str]]] = None
     """Token-derived protocol headers; request-scoped and never part of the JSON body."""
@@ -494,7 +503,7 @@ async def iter_responses_events(
     def safe_error(raw: str) -> str:
         return config.safe_error(raw) if config.safe_error is not None else raw
     timeout = httpx.Timeout(
-        connect=_CONNECT_TIMEOUT, read=_READ_TIMEOUT, write=_WRITE_TIMEOUT, pool=_CONNECT_TIMEOUT
+        connect=_CONNECT_TIMEOUT, read=config.read_timeout, write=_WRITE_TIMEOUT, pool=_CONNECT_TIMEOUT
     )
     proxy = get_proxy_url() if config.use_proxy else None
     async with httpx.AsyncClient(trust_env=False, proxy=proxy, timeout=timeout,
@@ -598,7 +607,7 @@ async def iter_chat_chunks(
         index = item_indexes.get(str(event.get("item_id") or ""), int(event.get("output_index") or 0))
         return str(index)
 
-    hosted_types = {"web_search_call", "file_search_call", "code_interpreter_call", "image_generation_call", "mcp_call", "mcp_list_tools"}
+    hosted_types = {"web_search_call", "file_search_call", "code_interpreter_call", "image_generation_call", "mcp_call", "mcp_list_tools"} | config.hosted_item_types
 
     def provider_event(kind: str, data: Dict[str, Any], commits: bool = False) -> Dict[str, Any]:
         nonlocal hosted_observed
@@ -622,6 +631,8 @@ async def iter_chat_chunks(
     def observe_native_item(item: Dict[str, Any], index: int) -> List[Dict[str, Any]]:
         # Parsing is common to all Responses channels; preserving native history
         # and exposing hosted activities remain separate opt-in capabilities.
+        if config.validate_output_item is not None:
+            config.validate_output_item(item)
         kind = str(item.get("type") or "")
         if kind not in hosted_types | {"message", "reasoning", "function_call"}:
             raise ResponsesUpstreamError(422, "unsupported native Responses output item", retryable=False)
@@ -781,6 +792,8 @@ async def iter_chat_chunks(
                         yield chunk(with_role({"reasoning_content": text}))
                 elif etype == "response.output_item.added":
                     item = _as_dict(event.get("item"))
+                    if config.validate_output_item is not None:
+                        config.validate_output_item(item)
                     index = int(event.get("output_index") or 0)
                     if item.get("id"):
                         item_indexes[str(item["id"])] = index
@@ -825,6 +838,9 @@ async def iter_chat_chunks(
                     terminal_seen = True
                     response = _as_dict(event.get("response"))
                     usage = convert_usage(_as_dict(response.get("usage")))
+                    if config.usage_adapter is not None:
+                        usage.update(config.usage_adapter(_as_dict(response.get("usage"))))
+                        yield provider_event("research_usage", {**usage, "upstream_status": "completed"})
                     for index, raw in enumerate(_as_list(response.get("output"))):
                         for native in observe_native_item(_as_dict(raw), index):
                             yield native
@@ -840,9 +856,22 @@ async def iter_chat_chunks(
                         terminal_seen = True
                         response = _as_dict(event.get("response"))
                         usage = convert_usage(_as_dict(response.get("usage"))) if response.get("usage") else None
+                        if config.usage_adapter is not None:
+                            usage = usage or {}
+                            usage.update(config.usage_adapter(_as_dict(response.get("usage"))))
+                            yield provider_event("research_usage", {**usage, "upstream_status": response.get("status") or etype.split(".")[-1]})
+                        if config.retain_incomplete_items:
+                            for index, raw in enumerate(_as_list(response.get("output"))):
+                                for native in observe_native_item(_as_dict(raw), index):
+                                    yield native
+                                for missing in observe_reasoning_item(_as_dict(raw), index):
+                                    yield missing
                         reason = str(_as_dict(response.get("incomplete_details")).get("reason") or "")
-                        if etype == "response.incomplete" and (reason in ("max_output_tokens", "content_filter")):
+                        if etype == "response.incomplete" and (reason in ("max_output_tokens", "content_filter") or config.retain_incomplete_items):
                             finish_reason = "length" if reason == "max_output_tokens" else "content_filter"
+                            if config.retain_incomplete_items:
+                                finish_reason = "length" if reason != "content_filter" else "content_filter"
+                                break
                             continue
                         detail = _as_dict(event.get("error")) or _as_dict(response.get("error"))
                         detail_text = json.dumps(detail) if config.safe_error is not None else str(detail or reason or 'upstream stream failed')
@@ -868,7 +897,7 @@ async def iter_chat_chunks(
                 "reasoning_summary_chars": sum(len(text.strip()) for text in summary_text.values()),
                 "encrypted_content_chars": sum(encrypted_lengths.values()),
             }
-        if config.preserve_response_items and terminal_seen and (not error_seen):
+        if config.preserve_response_items and terminal_seen and (not error_seen or config.retain_incomplete_items):
             terminal["_flops_response_items"] = [native_items[i] for i in sorted(native_items)]
             terminal.setdefault("_flops_reasoning_evidence", {})
         diagnostics.terminal["finish_reason"] = finish_reason or ("tool_calls" if tool_index_by_item else "stop")

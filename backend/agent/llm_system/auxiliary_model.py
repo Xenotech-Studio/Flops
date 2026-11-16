@@ -232,6 +232,8 @@ def get_litellm_api_key(model_id: str, *, byok_fallback_user_id: str = "") -> st
     混进官方订阅列表，也不必在后台 config 兜底一把 key，就能被 admin 用自己的 key 在能力测试页测。
     注意仅对 bare id 生效——显式 ``flops_official:`` 前缀照旧走后台 key（拿不到即拿不到，不 BYOK 兜底），
     保持官方套餐测试路径不变。"""
+    from agent.llm_system.x_research import reject_chat_use
+    reject_chat_use(model_id)
     if not model_id or not str(model_id).strip():
         return _LITELLM_OPENROUTER_API_KEY or ""
     owner, market = split_owner(str(model_id).strip())

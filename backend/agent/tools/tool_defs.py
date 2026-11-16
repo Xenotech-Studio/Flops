@@ -1184,6 +1184,11 @@ BROWSER_TOOL_NAMES = frozenset(
 )
 
 
+# The existing subagent schemas gain a purpose-bound cloud research type.
+from agent.tools.subagent.x_research_schema import extend_schemas as _extend_x_research_schemas
+_extend_x_research_schemas(LOCAL_EXECUTOR_TOOLS)
+
+
 LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     # basic 的九个基础工具（跑命令 / 列目录 / 检索 / 读写改文件 / 后台任务列停等）定义在框架
     # flops_agent.tools.on_executor，由 init_tool_registry 先登记；这里只剩产品追加的。

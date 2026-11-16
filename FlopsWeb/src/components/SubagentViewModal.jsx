@@ -2,45 +2,20 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom';
 import { ExternalLink } from 'lucide-react';
 import {
-  ToolBlockRenderer,
   ChatMessageList,
   ConversationIdContext,
   ToolCardDiagContext,
 } from '../flops-chat-ui';
-import { rawMessagesToLocal } from '../utils/messageTransform.js';
+import { adaptSubagentView } from '../utils/subagentViewAdapter.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
 import ThinkingBlock from './ThinkingBlock.jsx';
+import ProviderActivity from './ProviderActivity.jsx';
 import './SubagentViewModal.css';
 
 const API_BASE = '/api';
 
 /**
- * claude / cursor 执行端子对话：executor get_session 结果已经带 agent_blocks，
- * 直接塞进 result 交给工具卡，无需 message→block 转换。
- * arguments.agent_type 必须是真实类型（claude/cursor），卡片才会显示 Claude Code / Cursor 标签。
- */
-function buildExecutorSubagentBlock(data, sessionId, agentType) {
-  const result = {
-    session_id: sessionId,
-    agent_blocks: Array.isArray(data?.agent_blocks) ? data.agent_blocks : [],
-  };
-  if (data && typeof data.model === 'string' && data.model) result.model = data.model;
-  return {
-    type: 'tool',
-    tool_name: 'subagent_start',
-    index: 0,
-    status: data && data.running ? 'running' : 'completed',
-    arguments: JSON.stringify({
-      agent_type: agentType,
-      prompt: String((data && data.prompt_preview) || ''),
-      session_id: sessionId,
-    }),
-    result,
-  };
-}
-
-/**
- * 查看子 agent 子对话弹窗。弹窗本身退化为纯容器（遮罩 + 关闭按钮），内容本体是复用的工具卡。
+ * 同一弹窗和消息渲染器；云端与执行端只在请求与数据 adapter 上分流。
  * @param {object} props
  * @param {boolean} props.open
  * @param {() => void} props.onClose
@@ -69,6 +44,9 @@ export default function SubagentViewModal({
   const [oldestRound, setOldestRound] = useState(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshSerial, setRefreshSerial] = useState(0);
+  const [toolCardViewMode, setToolCardViewMode] = useState({});
+  const setToolCardMode = useCallback((key, mode) => setToolCardViewMode(previous => ({ ...previous, [key]: mode })), []);
   // 滚动锚定：加载更早时先记录「距底距离」，prepend 后按新高度还原 scrollTop，视口不跳。
   const bodyRef = useRef(null);
   const pendingAnchorRef = useRef(null);
@@ -82,7 +60,7 @@ export default function SubagentViewModal({
         ...(typeof getAuthHeaders === 'function' ? getAuthHeaders() : {}),
         'Content-Type': 'application/json',
       });
-      const body = { target: targetSessionId, limit_rounds: 1 };
+      const body = { target: targetSessionId, agent_type: agentType, limit_rounds: 1 };
       if (beforeRoundIndex != null) body.before_round_index = beforeRoundIndex;
       if (typeof makeKConvWire === 'function') {
         try {
@@ -90,7 +68,6 @@ export default function SubagentViewModal({
           if (wire) body.k_conv_wire = wire;
         } catch (e) {
           // 明文子对话不带 wire 也能读；加密的会回 needs_authorization。
-          // eslint-disable-next-line no-console
           console.warn('[subagent_view] make k_conv_wire failed:', e?.message || e);
         }
       }
@@ -106,14 +83,16 @@ export default function SubagentViewModal({
       }
       if (!res.ok) {
         const detail = (json && (json.error || json.detail)) || '';
-        throw new Error(detail || `加载子对话失败 (${res.status})`);
+        const failure = new Error(detail || `加载子对话失败 (${res.status})`);
+        failure.status = res.status;
+        throw failure;
       }
       if (!json || json.success === false) {
         throw new Error((json && json.error) || '加载子对话失败');
       }
       return json;
     },
-    [parentConversationId, targetSessionId, getAuthHeaders, makeKConvWire],
+    [parentConversationId, targetSessionId, agentType, getAuthHeaders, makeKConvWire],
   );
 
   const fetchView = useCallback(async () => {
@@ -162,6 +141,7 @@ export default function SubagentViewModal({
       // flops：轮次分页——初始/刷新拉最近一轮，重置累积。
       const json = await fetchFlopsRound(null);
       setData(json);
+      setRefreshSerial(value => value + 1);
       setRawAccum(
         Array.isArray(json.messages_full)
           ? json.messages_full
@@ -187,6 +167,10 @@ export default function SubagentViewModal({
     setLoadingMore(true);
     try {
       const json = await fetchFlopsRound(oldestRound);
+      if (json.status === 'needs_authorization') {
+        setData(json); setRawAccum([]); setHasMore(false);
+        return;
+      }
       const older = Array.isArray(json.messages_full)
         ? json.messages_full
         : Array.isArray(json.messages)
@@ -203,8 +187,10 @@ export default function SubagentViewModal({
     } catch (e) {
       // 加载更早失败不清空已显示内容，仅提示。
       setError(e?.message || String(e));
+      if ([401, 403, 404].includes(e?.status)) { setData(null); setRawAccum([]); }
     } finally {
       setLoadingMore(false);
+      setToolCardViewMode({});
     }
   }, [loadingMore, oldestRound, fetchFlopsRound]);
 
@@ -231,6 +217,35 @@ export default function SubagentViewModal({
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  useEffect(() => {
+    if (!open || agentType !== 'grok' || !data?.is_running || data?.status === 'needs_authorization') return undefined;
+    let cancelled = false;
+    let timer;
+    const refresh = async () => {
+      try {
+        const next = await fetchFlopsRound(null);
+        if (cancelled) return;
+        setData(next);
+        if (next.status === 'needs_authorization') { setRawAccum([]); return; }
+        const fresh = next.messages_full || next.messages || [];
+        setRawAccum(previous => {
+          const firstRun = fresh.find(message => message.role === 'user')?.run_id;
+          const start = firstRun ? previous.findIndex(message => message.role === 'user' && message.run_id === firstRun) : -1;
+          return start >= 0 ? [...previous.slice(0, start), ...fresh] : fresh;
+        });
+        setError('');
+        if (next.is_running) timer = setTimeout(refresh, 2000);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e?.message || '刷新研究失败，请手动重试。');
+          if ([401, 403, 404].includes(e?.status)) { setData(null); setRawAccum([]); }
+        }
+      }
+    };
+    timer = setTimeout(refresh, 2000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [open, agentType, data?.is_running, data?.status, fetchFlopsRound, refreshSerial]);
+
   // 加载更早内容布局完成后还原滚动位置：新 scrollTop = 新 scrollHeight − 记录的距底距离，视口不跳。
   useLayoutEffect(() => {
     const el = bodyRef.current;
@@ -241,27 +256,18 @@ export default function SubagentViewModal({
   }, [rawAccum]);
 
   const locked = data && data.status === 'needs_authorization';
-  // claude / cursor：仍走真正的工具卡（executor get_session → agent_blocks）。
-  const fakeBlock = useMemo(() => {
-    if (!data || locked || !isExecutor) return null;
-    return buildExecutorSubagentBlock(data, targetSessionId, agentType);
-  }, [data, locked, isExecutor, agentType, targetSessionId]);
-
-  // flops：用普通对话消息渲染器渲染子对话（累积的 raw OpenAI messages → 本地气泡；最旧在前）。
-  const flopsMessages = useMemo(() => {
-    if (!data || locked || isExecutor) return null;
-    return rawMessagesToLocal(rawAccum);
-  }, [data, locked, isExecutor, rawAccum]);
+  const messages = useMemo(() => adaptSubagentView({ agentType, data, rawMessages: rawAccum }), [agentType, data, rawAccum]);
 
   if (!open) return null;
 
   const agentLabel =
-    agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : agentType === 'codex' ? 'Codex' : 'Flops';
+    agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : agentType === 'codex' ? 'Codex' : agentType === 'grok' ? 'Grok X 研究' : 'Flops';
   const running = isExecutor ? Boolean(data && data.running) : Boolean(data && data.is_running);
   const sidShort = String(targetSessionId || '').slice(0, 8);
   const subtitleParts = [];
   if (sidShort) subtitleParts.push(`会话 ${sidShort}`);
-  if (data && !locked) subtitleParts.push(running ? '运行中' : '已完成');
+  const executionLabels = { done: '已完成', incomplete: '阶段性结果', failed: '失败', stopped: '已停止本地执行', interrupted: '中断' };
+  if (data && !locked) subtitleParts.push(running ? '运行中' : agentType === 'grok' ? (executionLabels[data.execution_status] || '执行状态未确认') : '已完成');
 
   const body = (
     <div className="subagent-view-modal-backdrop" role="presentation" onClick={onClose}>
@@ -280,7 +286,7 @@ export default function SubagentViewModal({
             ) : null}
           </div>
           <div className="subagent-view-modal-actions">
-            {!isExecutor && targetSessionId && typeof onOpenConversation === 'function' ? (
+            {agentType === 'flops' && targetSessionId && typeof onOpenConversation === 'function' ? (
               // 「打开原对话」（仅 flops）：新标签页打开该子对话。
               <button
                 type="button"
@@ -313,6 +319,7 @@ export default function SubagentViewModal({
         </header>
 
         <div className="subagent-view-modal-body" ref={bodyRef}>
+          {error ? <div className="subagent-view-state subagent-view-state--error" role="alert">{error}</div> : null}
           {loading && !data ? (
             // 初始加载：骨架屏占位（保持正常高度、不塌陷），数据到了再替换成真实内容。
             <div className="subagent-view-skeleton" aria-hidden="true">
@@ -329,34 +336,14 @@ export default function SubagentViewModal({
                 </div>
               ))}
             </div>
-          ) : error ? (
-            <div className="subagent-view-state subagent-view-state--error">{error}</div>
           ) : locked ? (
             <div className="subagent-view-locked">
               该加密子对话需在对话中授权后才能查看。
             </div>
-          ) : fakeBlock ? (
-            // claude / cursor：复用真正的工具卡组件，以完全展开态渲染，视觉与主对话里展开的子 agent 卡一致。
-            <div className="tool-cards-wrap">
-              <ToolBlockRenderer
-                block={fakeBlock}
-                cardKey={`subagent-view-${targetSessionId}`}
-                conversationId={targetSessionId}
-                toolCardViewMode={{}}
-                setToolCardMode={() => {}}
-                stickyExpandVisibleByKey={{}}
-                fileCardScrollRefs={{}}
-                onSafetyDecision={() => {}}
-                submittingSafetyReviewId={null}
-                onAuthorizationDecision={() => {}}
-                submittingAuthorizationId={null}
-                defaultExpanded
-              />
-            </div>
-          ) : flopsMessages && flopsMessages.length ? (
-            // flops：普通对话消息渲染器渲染子对话（与主对话消息流一致）；弹窗 body 已有实底背景，直接渲染。
+          ) : messages.length ? (
             <ConversationIdContext.Provider value={targetSessionId || ''}>
               <ToolCardDiagContext.Provider value={() => undefined}>
+                <div className="cursor-agent-card cursor-agent-card-body">
                 {hasMore ? (
                   // 更早的轮次在上方：顶部「加载更早」按钮向前翻一轮。
                   <div className="subagent-view-loadmore">
@@ -371,12 +358,13 @@ export default function SubagentViewModal({
                   </div>
                 ) : null}
                 <ChatMessageList
-                  messages={flopsMessages}
-                  assistantLabel="Flops"
+                  messages={messages}
+                  assistantLabel={agentLabel}
+                  renderProviderActivity={(block) => <ProviderActivity activity={block.activity} />}
                   renderThinkingBlock={(block) => <ThinkingBlock block={block} />}
                   conversationId={targetSessionId}
-                  toolCardViewMode={{}}
-                  setToolCardMode={() => {}}
+                  toolCardViewMode={toolCardViewMode}
+                  setToolCardMode={setToolCardMode}
                   stickyExpandVisibleByKey={{}}
                   fileCardScrollRefs={{}}
                   onSafetyDecision={() => {}}
@@ -385,11 +373,12 @@ export default function SubagentViewModal({
                   submittingAuthorizationId={null}
                   hideEmptyPlaceholder
                 />
+                </div>
               </ToolCardDiagContext.Provider>
             </ConversationIdContext.Provider>
-          ) : (
+          ) : !error ? (
             <div className="subagent-view-state">暂无消息。</div>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

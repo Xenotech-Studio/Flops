@@ -29,3 +29,10 @@ PACKAGES = [
 - 执行完成后界面已展示子 agent 输出，本 agent 简短收尾即可，不要复述长篇。""",
     },
 ]
+
+
+# Product capability briefing, injected only when /tools/subagent is opened.
+from .x_research_schema import BRIEFING as _X_RESEARCH_BRIEFING
+for _package in PACKAGES:
+    _package["description"] += " 支持 Grok X 信息检索专项研究。"
+    _package["system_prompt"] += "\n\n" + _X_RESEARCH_BRIEFING

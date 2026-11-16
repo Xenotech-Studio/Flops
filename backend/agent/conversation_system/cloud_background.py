@@ -37,7 +37,9 @@ def _update(r: Any, user: str, child: str, change: Callable[[dict[str, Any]], bo
                 continue
 
 
-def begin_wait(r: Any, user: str, child: str, parent: str, track: str) -> str:
+def begin_wait(r: Any, user: str, child: str, parent: str, track: str, *, kind: str = 'flops') -> str:
+    if kind not in ('flops', 'grok'):
+        raise ValueError('unknown cloud subagent kind')
     revision = uuid.uuid4().hex
     def change(rec: dict[str, Any]) -> bool:
         waits = dict(rec.get('notification_waits') or {})
@@ -45,7 +47,7 @@ def begin_wait(r: Any, user: str, child: str, parent: str, track: str) -> str:
             waits[parent] = {'started_at': datetime.now(timezone.utc).isoformat()}
         else:
             waits.pop(parent, None)
-        rec.update(kind='flops', status='spawned', track=track,
+        rec.update(kind=kind, status='spawned', track=track,
                    notification_revision=revision, notification_waits=waits)
         return True
     _update(r, user, child, change)
@@ -84,7 +86,9 @@ def update_result(r: Any, user: str, child: str, revision: str, patch: dict[str,
 def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, Any]], bool] | None = None) -> dict[str, dict[str, Any]]:
     """Only authorized accepted waits; encrypted titles never leave storage here."""
     out: dict[str, dict[str, Any]] = {}
-    for rec in list_subagent_sessions(r, user, kind='flops', running=True, limit=100000):
+    for rec in list_subagent_sessions(r, user, running=True, limit=100000):
+        if rec.get('kind') not in ('flops', 'grok'):
+            continue
         child = str(rec['session_id'])
         meta: dict[str, Any] = json.loads(r.get(f'conversation:{user}:{child}') or '{}')
         if not meta or (is_busy is not None and not is_busy(child, meta)):
@@ -102,10 +106,11 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
             native = meta.get('subagent_spawner_conversation_id') == parent and meta.get('subagent_track') == 'notify'
             if not native and not is_conversation_subscribed(r, user, parent, child):
                 continue
-            identity = f'flops:{child}'
+            identity = f"{rec['kind']}:{child}"
             out.setdefault(parent, {})[identity] = {
                 'kind': 'flops_conversation', 'conversationId': child,
-                'description': (str(meta.get('title') or '') if not meta.get('encrypted') else '') or 'Flops 对话（标题不可用）',
+                'agent_type': rec['kind'],
+                'description': (str(meta.get('title') or '') if not meta.get('encrypted') else '') or ('Grok · X 研究' if rec['kind'] == 'grok' else 'Flops 对话（标题不可用）'),
                 'status': 'waiting_notification', 'startedAt': wait.get('started_at'),
             }
     return out
