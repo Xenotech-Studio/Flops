@@ -158,6 +158,7 @@ def test_disconnect_stream_delta_not_persisted_or_mistaken_for_usage(path):
             await r.stream_llm()
         streamed = [e.payload['context_usage'] for e in path.frames if getattr(e, 'kind', '') == 'context_usage' and e.payload['context_usage']['streaming']]
         assert streamed == []  # The per-chunk publisher remains disabled.
+        assert any(type(e).__name__ == 'TextDelta' for e in path.frames)
         await r._publish_context_usage(persist=True)
         value = (await path.get())['context_usage']
         assert value['last_input'] is None

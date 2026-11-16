@@ -694,7 +694,6 @@ class FlopsRunner(Runner):
         self._context_usage_wire_snapshot: Optional[Dict[str, Any]] = None
         self._context_usage_cache_key: Any = None
         self._context_usage_cache: Optional[Dict[str, Any]] = None
-        self._context_usage_last_emit = 0.0
         self._step_system_token_layers: Dict[str, int] = {
             "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
         }
@@ -975,6 +974,9 @@ class FlopsRunner(Runner):
         self.tools_cc = _tools_sizes[0] if _tools_sizes else 0
         self.tools_tok = _tools_sizes[1] if _tools_sizes else None
         self.mark_timing("estimates_done")
+        from . import context_policy
+        await asyncio.to_thread(context_policy.ensure, self.user_id, self.conversation_id,
+            conversation, main_model_for_compress, (self.primary_tok or 0) + (self.tools_tok or 0))
         _cc_dirty = await asyncio.to_thread(
             repair_stale_context_summary,
             conversation,
@@ -1614,7 +1616,7 @@ class FlopsRunner(Runner):
         apply_compaction_snapshot(self.session.meta, _meta_now)
         for _k, _v in _meta_now.items():
             # 摘要指针和归档必须一起刷新，否则后台新摘要会被当成悬空指针清掉。
-            if _k not in ("messages", "context_summaries", "active_context_summary_id"):
+            if _k not in ("messages", "context_summaries", "active_context_summary_id", "context_projection_state_v1"):
                 self.session.meta[_k] = _v
 
     async def _persist_suspend_truncation(self, suspend_tool_call_id: str) -> None:
@@ -1664,7 +1666,7 @@ class FlopsRunner(Runner):
             ) or {}
             apply_compaction_snapshot(self.session.meta, _meta_now)
             for _k, _v in _meta_now.items():
-                if _k not in ("messages", "context_summaries", "active_context_summary_id"):
+                if _k not in ("messages", "context_summaries", "active_context_summary_id", "context_projection_state_v1"):
                     self.session.meta[_k] = _v
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 收尾 meta 对齐失败，使用内存中的 meta: {e}")
@@ -2056,6 +2058,9 @@ class FlopsRunner(Runner):
             return
         self.main_model_for_compress = self.model_for_user or self.main_model_for_compress
         self.session.meta["messages"] = self.chat_messages
+        from . import context_policy
+        await asyncio.to_thread(context_policy.ensure, self.user_id, self.conversation_id,
+            self.session.meta, self.main_model_for_compress)
         request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self.available_tools or []
         tools_json = json.dumps(request_tools, ensure_ascii=False, separators=(",", ":"))
         self.tools_cc, self.tools_tok = len(tools_json), estimate_tokens(tools_json)
@@ -2534,6 +2539,7 @@ class FlopsRunner(Runner):
             backfill=getattr(self, "_context_backfill", True),
         )
         self._context_projection_tokens = projection.total_tokens
+        self._context_policy_trace = getattr(projection, "policy_trace", None)
         projected = with_user_attachment_context(projection.messages, wire_only=True)
         if self.inject_zwsp_user_for_llm:
             projected = list(projected) + [{"role": "user", "content": "\u200b"}]
@@ -2788,6 +2794,10 @@ class FlopsRunner(Runner):
                 or int(_final_estimate.get("estimate_total") or 0) > _wire_safe
             )
             if _requires_emergency_trim:
+                if getattr(self, "_context_policy_trace", None):
+                    raise PreflightError(
+                        "上下文压缩未能满足安全预算，已阻止发送；保留上一代投影和完整历史，未紧急截断指令。"
+                    )
                 call_messages, _emergency_trimmed_fields = emergency_trim_wire_messages(call_messages)
                 _final_estimate = _measure_final_wire()
                 _after = int(_final_estimate.get("estimate_total") or 0)
@@ -3423,11 +3433,8 @@ class FlopsRunner(Runner):
                 'type': 'step_timings_final', 'conversation_id': self.conversation_id,
                 'run_id': (self.chat_run_id or ""), 'timings': self.timings_final,
             }))
-        if tname in ("TextDelta", "ReasoningDelta", "ToolCallArgsDelta"):
-            now = time.monotonic()
-            if now - self._context_usage_last_emit >= 1.0:
-                self._context_usage_last_emit = now
-                await self._publish_context_usage(partial=True)
+        # Per-chunk context publishing stays disabled. on_chunk only counts new
+        # delta characters; numeric usage correction runs once at stream completion.
         return event
 
     @override

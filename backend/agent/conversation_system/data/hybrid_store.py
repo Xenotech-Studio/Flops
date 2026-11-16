@@ -120,6 +120,13 @@ def _loads(raw: Any) -> Any:
 # Conversation
 # ===========================================================================
 
+def invalidate_conversation_meta_cache(conv_id: str) -> None:
+    """Invalidate after an independent SQLite metadata transaction has committed."""
+    r = _redis()
+    if r is not None:
+        r.delete(_conv_cache_key(conv_id))
+
+
 def get_conversation(conv_id: str) -> dict[str, Any] | None:
     """Cache-aside read of a single conversation row. Returns the canonical
     dict shape produced by ``conversation_data._row_to_dict`` (includes

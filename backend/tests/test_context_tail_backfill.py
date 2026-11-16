@@ -206,6 +206,9 @@ def test_encrypted_history_without_key_is_not_measured_as_empty(product_config):
 
 def test_drain_persists_new_messages_then_refreshes_only_summary(product_config, monkeypatch):
     compress = product_config
+    # Compatibility path with an injected legacy Redis store. Atomic generations
+    # and real owned SQLite sessions are covered in test_context_policy_generations.
+    monkeypatch.setattr(compress.context_policy, 'ENABLED', False)
     monkeypatch.setattr(compress, 'model_max_input_tokens_for', lambda _: 80000)
     messages = [{'role': 'assistant', 'content': 'history ' * 600} for _ in range(80)]
     messages += tool_turn(99, 'latest tool already completed')
@@ -238,6 +241,7 @@ def test_drain_persists_new_messages_then_refreshes_only_summary(product_config,
 
 def test_failed_recompression_retains_valid_active_summary(product_config, monkeypatch):
     compress = product_config
+    monkeypatch.setattr(compress.context_policy, 'ENABLED', False)
     messages = [{'role': 'assistant', 'content': 'history ' * 600} for _ in range(80)]
     record = {'id': 'old', 'summary_text': 'Earlier history. ' * 30, 'covers_exclusive_end': 10}
     conv = {'messages': messages, 'model': 'test-context-model',

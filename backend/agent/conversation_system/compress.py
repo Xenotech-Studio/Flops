@@ -9,8 +9,8 @@
 2. **产品数据/路由**：模型上下文窗口的多级解析（Admin 参数表 → 资源节点上报 → 人工权威表 →
    litellm → 默认，见 :func:`model_max_input_tokens_for`）、总结调用的实际 LLM 路由
    （多 provider / BYOK / 代理 env，见 :func:`_call_summary_llm`）。
-3. **Redis 持久化编排**：加密 K_conv 传递、并发去重、异步调度、硬上限排空（本文件下半部分，
-   未改动，逻辑仍是"重新 load → repair → plan → 摘要 → 落库"）。
+3. **持久化编排**：加密 K_conv 传递、并发去重、异步调度、硬上限排空。
+   代际状态由 SQLite 原子提交，旧 Redis 接口保留兼容。
 
 对外公开函数的签名与语义保持不变（``flops_runner.py`` / ``agent/tools/__init__.py`` /
 ``admin_system/api.py`` 三处调用方不必跟着改）。
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from litellm import Choices, ModelResponse
 
 from flops_agent.engine import compaction as _compaction
+from flops_agent.engine.stable_compaction import STATE_KEY
+from . import context_policy
 from flops_agent.seams.compaction_store import CompactionRecord as _CompactionRecord
 
 from agent.llm_system.auxiliary_model import (
@@ -380,6 +382,26 @@ def context_wire_safe_tokens(model_id: Optional[str]) -> int:
     return max(1, int(verbatim_hard_max_tokens(model_id) * 0.895))
 
 
+def context_policy_config() -> Tuple[_compaction.ProjectionConfig, _compaction.CompactionPolicy]:
+    """Product parameters shared with the atomic generation adapter."""
+    return _projection_config(), _compaction_policy()
+
+
+def prepare_context_history_message(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Prepare a copy through the existing authorized message decryption boundary."""
+    return _prepare_context_message(message)
+
+
+def call_context_summary(prompt: str, model_id: str) -> str:
+    """Use the existing summary routing, output limit and completion checks."""
+    return _call_summary_llm(prompt, model_id)
+
+
+def check_context_summary(summary: str, transcript: str, previous: str) -> Optional[str]:
+    """Share the existing quality gate with the generation transaction."""
+    return _quality_gate_check(summary, transcript, prev_text=previous)
+
+
 def prepare_context_projection(
     conversation: Dict[str, Any],
     primary_system_l1_chars: int = 0,
@@ -398,6 +420,10 @@ def prepare_context_projection(
     model = model_id or str(conversation.get("model") or "") or None
     primary = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(primary_system_l1_chars)
     tools = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools_schema_l1_chars)
+    if context_policy.ENABLED and conversation.get(STATE_KEY):
+        return context_policy.project(conversation,
+            fixed_overhead_tokens=max(0, primary) + max(0, tools),
+            format_metadata=format_metadata or _default_format_metadata)
     return _compaction.build_context_projection(
         _projection_config(), messages, _record_from_dict(active) if active else None,
         format_metadata=format_metadata or _default_format_metadata,
@@ -444,6 +470,8 @@ def refresh_compaction_state_from_redis(
     parsed = parse_conversation_key(redis_key)
     if not parsed:
         return False
+    if context_policy.ENABLED and context_policy.refresh(*parsed, conversation):
+        return True
     fresh = _hybrid.load_conversation_meta(redis_client, *parsed)
     if not fresh:
         return False
@@ -452,11 +480,19 @@ def refresh_compaction_state_from_redis(
 
 def apply_compaction_snapshot(conversation: Dict[str, Any], fresh: Dict[str, Any]) -> bool:
     """一起采用摘要指针与归档；读写交错造成的暂时不完整快照留到下次刷新。"""
+    current_state = conversation.get(STATE_KEY)
+    incoming_state = fresh.get(STATE_KEY)
+    if context_policy.ENABLED and current_state:
+        # A stale Redis/root snapshot must not tear or rewind an atomic generation.
+        if not incoming_state or incoming_state.get("projection_id") != current_state.get("projection_id"):
+            return False
     summaries = fresh.get("context_summaries")
     if not isinstance(summaries, list):
         return False
     summaries = cast(List[Any], summaries)
     active_id = fresh.get("active_context_summary_id")
+    if incoming_state and incoming_state.get("active_summary_id") != active_id:
+        return False
     if active_id and not any(
         isinstance(rec, dict) and cast(Dict[str, Any], rec).get("id") == active_id
         for rec in summaries
@@ -464,6 +500,8 @@ def apply_compaction_snapshot(conversation: Dict[str, Any], fresh: Dict[str, Any
         return False
     conversation["context_summaries"] = summaries
     conversation["active_context_summary_id"] = active_id
+    if incoming_state:
+        conversation[STATE_KEY] = incoming_state
     return True
 
 
@@ -946,6 +984,8 @@ def repair_stale_context_summary(
     重选，会清掉悬空的 active_context_summary_id 指针——否则一旦 active 丢了就只能干等下一次
     worker 重新摘要，期间整段退化为全量 verbatim（历史上是一次真实卡死事故的直接原因）。
     """
+    if context_policy.ENABLED and conversation.get(STATE_KEY):
+        return False
     summaries = conversation.get("context_summaries")
     if not isinstance(summaries, list):
         conversation["context_summaries"] = []
@@ -1077,12 +1117,16 @@ def _plan_new_compaction(
     天然形成 min_frac→max_frac 滞后区间：压到 ~target_hi 后要重新涨到 trigger 才会再压。
     拿不到窗口时退回绝对兜底（见 _compaction_plan_thresholds），行为与上线前一致。
 
-    `prev_text` 仅用于质量门做长度地板比较；新策略不再喂上一代摘要做 merge，而是每次都从
-    messages[0..new_until) 的完整 transcript 重头生成摘要（详见 _run_compaction_worker_sync），
-    从而避免代际衰减（cs[N-1] 的跳针/退化被原样污染进 cs[N]）。
+    代际策略把 `prev_text` 与新增覆盖历史一起摘要，输入超限明确失败；下面保留的旧路径
+    仅用于未采用代际状态的兼容调用，其摘要仍从历史起点重新构造。
 
     `prev_end` 仍然导出，供同步入口校验"新 new_until 必须严格大于上一代覆盖范围"。
     """
+    if context_policy.ENABLED and conversation.get(STATE_KEY):
+        primary = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(primary_system_l1_chars)
+        tools = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools_schema_l1_chars)
+        return context_policy.plan(conversation, model_id=model_id,
+            fixed_overhead_tokens=max(0, primary) + max(0, tools))
     msgs_raw = conversation.get("messages")
     msgs: List[Dict[str, Any]] = cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
     active = _get_active_summary(conversation)
@@ -1222,6 +1266,7 @@ async def await_context_compaction_if_past_hard_limit(
                 "[%s] context_compress hard-drain sync worker: %s", request_id, result
             )
 
+        previous_projection_id = cast(Dict[str, Any], meta.get(STATE_KEY) or {}).get("projection_id")
         refresh_compaction_state_from_redis(redis_client, redis_key, meta)
         dirty = repair_stale_context_summary(
             meta, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
@@ -1242,6 +1287,8 @@ async def await_context_compaction_if_past_hard_limit(
         combined_v = await asyncio.to_thread(_combined)
         if combined_v <= hard:
             return True
+        if previous_projection_id and cast(Dict[str, Any], meta.get(STATE_KEY) or {}).get("projection_id") == previous_projection_id:
+            return False
 
         plan = await asyncio.to_thread(
             _plan_new_compaction,
@@ -1447,6 +1494,16 @@ def _run_compaction_worker_sync(
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
 
+    if context_policy.ENABLED:
+        parsed = parse_conversation_key(redis_key)
+        if not parsed:
+            return "skip:invalid_conversation_key"
+        primary_tokens = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(prim)
+        tool_tokens = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools)
+        return context_policy.compact(conv, user_id=parsed[0], conversation_id=parsed[1],
+            redis_key=redis_key, main_model_id=main_model_id, request_id=request_id,
+            fixed_overhead_tokens=max(0, primary_tokens) + max(0, tool_tokens))
+
     repair_dirty = repair_stale_context_summary(
         conv, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
         model_id=main_model_id,
@@ -1567,6 +1624,15 @@ def maybe_compress_and_update_conversation(
     """
     if not context_compress_enabled():
         return conversation, False
+
+    if context_policy.ENABLED:
+        parsed = parse_conversation_key(redis_key)
+        if not parsed:
+            return conversation, False
+        result = context_policy.compact(conversation, user_id=parsed[0], conversation_id=parsed[1],
+            redis_key=redis_key, main_model_id=main_model_id, request_id=request_id,
+            fixed_overhead_tokens=_approx_tokens_from_chars(primary_system_l1_chars) + _approx_tokens_from_chars(tools_schema_l1_chars))
+        return conversation, result.startswith("ok:")
 
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
