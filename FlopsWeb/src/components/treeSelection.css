@@ -1,0 +1,62 @@
+/* Match Cocoder's whole-row highlight: 4px corners and 6px trailing inset. */
+.cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row[data-fdt-id] {
+  user-select: none;
+  border-radius: 4px;
+  padding-right: 6px;
+}
+.cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row:is([data-selected="true"], .cowriter-flowdoc-tree-row--active),
+.cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row:is([data-selected="true"], .cowriter-flowdoc-tree-row--active):hover {
+  background: rgba(0, 0, 0, 0.07);
+  box-shadow: none;
+}
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row:is([data-selected="true"], .cowriter-flowdoc-tree-row--active),
+html[data-theme="dark"] .cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row:is([data-selected="true"], .cowriter-flowdoc-tree-row--active):hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+.cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row:is(.cowriter-flowdoc-tree-row--active, .cowriter-flowdoc-tree-row--open-tab) .cowriter-flowdoc-tree-label-btn { font-weight: 600; }
+.cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row[data-selected="true"]:not(.cowriter-flowdoc-tree-row--active):not(.cowriter-flowdoc-tree-row--open-tab) :is(.cowriter-flowdoc-tree-label-btn, .cowriter-flowdoc-tree-label) { font-weight: 400; }
+.cowriter-flowdoc-tree-panel .cowriter-flowdoc-tree-row:not(.cowriter-flowdoc-tree-row--active):not(.cowriter-flowdoc-tree-row--open-tab) .cowriter-flowdoc-tree-label-btn { font-weight: 400; }
+.fdt-selection-menu {
+  position: fixed; z-index: 12000; width: 260px; padding: 6px;
+  background: var(--color-surface, white); color: var(--color-text, #222);
+  border: 1px solid var(--color-border, #ccc); border-radius: 6px;
+  box-shadow: 0 6px 20px #0002; font: 12px sans-serif;
+}
+.fdt-selection-actions { min-width: 220px; }
+.fdt-selection-actions button { display: block; width: 100%; text-align: left; padding: 7px 10px;
+  background: transparent; color: inherit; border: 0; border-radius: 4px; cursor: pointer; }
+.fdt-selection-actions button:hover:not(:disabled) { background: #8882; }
+.fdt-selection-actions button:disabled { opacity: .45; cursor: default; }
+.fdt-selection-actions p, .fdt-selection-summary { margin: 5px 10px; line-height: 1.5; }
+.fdt-selection-actions p { color: var(--color-text-muted, #666); }
+.fdt-selection-actions [role="alert"] { color: var(--color-danger, #b91c1c); }
+
+/* Reuse ConfirmDialog layout; neutral colors are scoped to tree deletion only. */
+.confirm-dialog-overlay.fdt-delete-dialog { z-index: 13000; }
+.fdt-delete-dialog .confirm-dialog-modal { background: #fff; color: #222; max-height: calc(100vh - 40px); border-radius: 12px; overflow: hidden; }
+.fdt-delete-dialog .confirm-dialog-title { color: inherit; }
+.fdt-delete-dialog .confirm-dialog-content { overflow-y: auto; min-height: 0; }
+.fdt-delete-names { list-style: none; padding: 0; margin: 0; max-height: 180px; overflow-y: auto; }
+.fdt-delete-names li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 0; font-size: 13px; }
+.fdt-delete-scope, .fdt-delete-error { margin: 14px 0 0; font-size: 13px; line-height: 1.6; }
+.fdt-delete-error { color: #b42318; }
+.fdt-delete-dialog .confirm-dialog-button-cancel { background: #eee; color: #222; }
+.fdt-delete-dialog .confirm-dialog-button-confirm { background: #292929; color: #fff; }
+.fdt-delete-dialog .confirm-dialog-button-cancel:hover { background: #e2e2e2; }
+.fdt-delete-dialog .confirm-dialog-button-confirm:hover { background: #444; }
+.fdt-delete-dialog .confirm-dialog-button:disabled { opacity: .5; cursor: default; }
+html[data-theme="dark"] .fdt-delete-dialog .confirm-dialog-modal { background: #242424; color: #eee; }
+html[data-theme="dark"] .fdt-delete-dialog :is(.confirm-dialog-header, .confirm-dialog-footer) { border-color: #444; }
+html[data-theme="dark"] .fdt-delete-dialog .confirm-dialog-button-cancel { background: #393939; color: #eee; }
+html[data-theme="dark"] .fdt-delete-dialog .confirm-dialog-button-confirm { background: #e5e5e5; color: #222; }
+html[data-theme="dark"] .fdt-delete-dialog .confirm-dialog-button-cancel:hover { background: #484848; }
+html[data-theme="dark"] .fdt-delete-dialog .confirm-dialog-button-confirm:hover { background: #fff; }
+html[data-theme="dark"] .fdt-delete-error { color: #fca5a5; }
+
+.fdt-delete-dialog { color-scheme: light; }
+html[data-theme="dark"] .fdt-delete-dialog { color-scheme: dark; }
+
+/* Hide native tracks even on hover/scroll, without disabling scrolling. */
+.fdt-delete-dialog :is(.fdt-delete-names, .confirm-dialog-content) { scrollbar-width: none; }
+.fdt-delete-dialog :is(.fdt-delete-names, .confirm-dialog-content)::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.fdt-delete-dialog .fdt-delete-names:focus-visible { outline: 1px solid #888; outline-offset: 2px; }

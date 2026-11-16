@@ -75,6 +75,16 @@ export class DocTreeManager {
     return this._client.updateDocTitle(docId, title)
   }
 
+  async deleteItems(itemIds) {
+    if (this._batchDeletePending) throw new Error("正在删除，请稍候");
+    this._batchDeletePending = true;
+    try {
+      return await this._client.deleteItems(itemIds);
+    } finally {
+      this._batchDeletePending = false;
+    }
+  }
+
   async deleteItem(itemId) {
     return this._client.deleteItem(itemId)
   }

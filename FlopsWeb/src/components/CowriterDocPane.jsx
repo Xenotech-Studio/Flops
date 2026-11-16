@@ -1,3 +1,4 @@
+import { useDeletedTreeTabs } from "./useDeletedTreeTabs.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link2, ListTree, Quote, X } from 'lucide-react';
@@ -1396,6 +1397,7 @@ export default function CowriterDocPane({
   onPickDocAsChatRef = null,
 }) {
   const ids = useMemo(() => (Array.isArray(openDocIds) ? openDocIds : []), [openDocIds]);
+  useDeletedTreeTabs(ids, onCloseDoc);
   // 文档面板懒挂载：只挂载「当前活动 + 曾经被切到过」的文档 session，避免一次性
   // 把所有打开文档都挂起来（每个都拉 snapshot + 开 Yjs websocket）。切到某 tab 才挂载，
   // 之后保持挂载（再切回即时，不重拉）。
