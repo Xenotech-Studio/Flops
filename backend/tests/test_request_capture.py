@@ -3,6 +3,7 @@
 No live model, real user, credential, production DB or production payload is used.
 """
 import asyncio
+import base64
 import copy
 import json
 import sqlite3
@@ -509,7 +510,10 @@ def test_plaintext_limits_and_failures_preserve_provider(archive, monkeypatch, p
     if reason == "storage": assert capture.counters(control["capture_id"])["storage_error"] == 1
 
 
-@pytest.mark.parametrize("secret", [SECRET, "flops-diag:v1:synthetic-not-a-real-key", '{"k_conv_b64":"synthetic-not-a-real-key"}'])
+@pytest.mark.parametrize("secret", [SECRET,
+    "flops-diag:v1:" + base64.b64encode(json.dumps({"user_id": USER, "k_conv_b64": base64.b64encode(KEY).decode()}).encode()).decode(),
+    "flops-diag:v1:" + base64.b64encode(b'{"k_conv_b64":"' + b'a' * 80).decode(),
+    '{"k_conv_b64":"synthetic-not-a-real-key"}'])
 def test_plaintext_credential_rejection_is_whole_and_persistent(archive, monkeypatch, plaintext_owner, secret):
     seen = transport(monkeypatch)
     archive.enable(USER, CONV)
@@ -521,6 +525,16 @@ def test_plaintext_credential_rejection_is_whole_and_persistent(archive, monkeyp
     capture._writer = capture._Writer()  # Reload loses memory counters, not persisted metadata.
     assert archive.status(USER, CONV)["persistent_skip_counts"]["credential_bearing_payload"] == 1
     for file in archive.path.parent.iterdir(): assert secret.encode() not in file.read_bytes()
+
+
+def test_diagnostic_marker_and_keyless_descriptor_are_not_credentials(archive, monkeypatch, plaintext_owner):
+    transport(monkeypatch); archive.enable(USER, CONV)
+    marker = "Document the flops-diag:v1: prefix without any key"
+    keyless = "flops-diag:v1:" + base64.b64encode(json.dumps({"schema_version": 1, "user_id": USER, "conv_id": CONV}).encode()).decode()
+    for content in (marker, keyless):
+        request = body(); request["messages"][1]["content"] = content
+        assert run(request, key=None)
+    assert len(rows(archive)) == 2
 
 
 def test_plaintext_owner_api_accepts_unencrypted_conversation_and_exact_export(archive, monkeypatch, plaintext_owner):

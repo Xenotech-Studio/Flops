@@ -8,6 +8,7 @@ Failures only lose diagnostic samples; they never change the provider operation.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
 import contextvars
@@ -283,8 +284,15 @@ def _credential_payload(value: Any, secrets: tuple[str, ...], depth: int = 0, pa
     if isinstance(value, list):
         return any(_credential_payload(item, secrets, depth + 1, (*path, str(index))) for index, item in enumerate(cast(list[Any], value)))
     if isinstance(value, str):
-        if "flops-diag:v1:" in value:
-            return True  # User-supplied diagnostic key envelopes must never enter the archive.
+        for match in re.finditer(r"flops-diag:v1:([A-Za-z0-9+/=]{80,})", value):
+            # Marker-only documentation is harmless. A real key envelope, or a
+            # long truncated one which cannot safely be classified, is rejected.
+            try:
+                descriptor = json.loads(base64.b64decode(match.group(1), validate=True))
+                if isinstance(descriptor, dict) and "k_conv_b64" in descriptor:
+                    return True
+            except (ValueError, UnicodeError, RecursionError):
+                return True
         if any(secret and secret in value for secret in secrets):
             return True
         if re.search(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}|\bsk-[A-Za-z0-9_-]{20,}|[?&](?:access_token|api_key|token|auth|signature|x-amz-signature|q-signature)=", value):
