@@ -791,6 +791,7 @@ _ADMIN_VISION_TEST_KIND_TO_ROW_BRANCH: Dict[str, str] = {
     "basic_text": "basic",
     "image_understanding": "image",
     "text_reading": "text",
+    "thinking": "thinking",
     "thinking_adaptive": "thinkingBoth",
     "thinking_disabled": "thinkingDisabled",
 }
@@ -2928,6 +2929,8 @@ class _FlopsLLMStreamClient:
         DeepSeek、智谱 Coding Plan）按 sentinel 分流，协议转换层自己就产四型。下游（观测、框架累积器、
         ``FlopsRunner.on_chunk``）只见四型。
         """
+        managed_retry = completion_kwargs.pop("_flops_retry_managed", False) is True
+        max_attempts = 1 if managed_retry else self._MAX_ATTEMPTS
         self._sanitize_wire(completion_kwargs)
         _backend = _responses_backend_for_kwargs(completion_kwargs)
         completion_kwargs.pop(_RESPONSES_BACKEND_KWARG, None)  # sentinel 绝不透传给任何后端
@@ -2952,7 +2955,7 @@ class _FlopsLLMStreamClient:
             except asyncio.CancelledError:
                 raise
             except Exception as _err:
-                if _is_transient_llm_error(_err) and _attempt < self._MAX_ATTEMPTS:
+                if _is_transient_llm_error(_err) and _attempt < max_attempts:
                     _bo = self._BACKOFFS[min(_attempt - 1, len(self._BACKOFFS) - 1)]
                     logging.getLogger("flops.llm.stream").warning(
                         "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs backend=%s type=%s status=%r cause=%r err=%r",
@@ -15137,6 +15140,12 @@ async def get_conversation(
         out["context_projection_l1"] = _proj_out
     else:
         out["context_projection_l1"] = {"plaintext_available": False}
+    from agent.conversation_system.context_usage import context_usage_for_api
+    out["context_usage"] = await asyncio.to_thread(
+        context_usage_for_api, conversation, user_id=user_id, conversation_id=conversation_id,
+        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+    )
+    out.pop("context_usage_snapshot", None)  # private hashes/anchor stay in the numeric store
     _g_proj_done = time.monotonic()
     _flops_messages_window_meta(out, messages_limit, conversation_id)
     # 挂起/恢复：附带当前"待确认"交互（敏感审核 / ask / 批量标题授权 / 档B访问授权），供客户端刷新后
@@ -16036,12 +16045,20 @@ async def enqueue_send_message(
     }
     if request.get("_direct_input") is True:
         meta["supersede_suspension"] = True
-    if request.get("thinking_strength"):
+    if "thinking_strength" in request:
         meta["thinking_strength"] = request["thinking_strength"]
     if flops_refs:
         meta["flops_refs"] = flops_refs
     if attachments:
         meta["flops_attachments"] = attachments
+    item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
+    # Freeze the model and translated effort at acceptance, before queue delay
+    # or a later UI/model change. Only non-secret thinking fields are retained.
+    from agent.conversation_system import run_thinking as _run_thinking
+    from agent.llm_system.model_config import get_conversation_model as _thinking_model
+    meta[_run_thinking.FIELD] = _run_thinking.capture(
+        _thinking_model(user_id, conversation_id=conversation_id), request, input_id=item_id,
+    ).dump()
     item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     try:
         from agent.conversation_system.message_crypto import encrypt_message_for_storage
@@ -16050,7 +16067,6 @@ async def enqueue_send_message(
         stored = encrypt_message_for_storage(item_msg, kconv) if kconv is not None else item_msg
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"encrypt failed: {e}")
-    item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
     try:
         accepted = await asyncio.to_thread(
             _durable_input.receive, user_id, conversation_id, item_id, item_msg, kconv,
@@ -16202,7 +16218,7 @@ async def _spawn_send_queue_drain_run_unlocked(
     head_meta: Dict[str, Any] = head.get("metadata") or {}
     if head_meta.get("device_id"):
         body["device_id"] = head_meta["device_id"]
-    if head_meta.get("thinking_strength"):
+    if "thinking_strength" in head_meta:
         body["thinking_strength"] = head_meta["thinking_strength"]
 
     if _can_reuse:
@@ -16661,6 +16677,12 @@ async def chat_stream(
         # 触发时通常无 active run 才没暴露）。这俩本就要新起 run（spawner 已基于 active_chat_v2_run_id precheck、
         # 挂起轮的 run 也已 return→finish），故只对「普通外部请求」做 active-run 检查，internal self-call 不进
         # 此分支、自动跳过 latest-run 409。
+        if _req.internal_resume and _chatv2_store is not None:
+            _resume_meta = _chatv2_store.get_meta(_req.internal_resume_run_id)
+            if _resume_meta is not None and (
+                _resume_meta.user_id != user_id or _resume_meta.conversation_id != conversation_id
+            ):
+                raise HTTPException(status_code=404, detail="chat_v2 run not found")
         if (not _req.background_trigger and not _req.resume_user_interaction
                 and not _req.send_queue_trigger):
             existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
@@ -17675,6 +17697,7 @@ from subsystems.admin_system.api import register_admin_routes
 register_admin_routes(
     app,
     _current_user_id_impl=get_current_user_id,
+    _llm_stream_client=_llm_stream_client,
     ADMIN_USER_IDS=ADMIN_USER_IDS,
     SERVER_EXECUTOR_DEVICE_ID=_CONFIG_SERVER_EXECUTOR_DEVICE_ID,
     FLOPS_ADMIN_VISION_TEST_IMAGE_URL=FLOPS_ADMIN_VISION_TEST_IMAGE_URL,

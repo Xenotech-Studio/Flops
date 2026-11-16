@@ -1557,6 +1557,18 @@ body:has(.settings-page) {
 }
 
 /* —— 模型 allowlist（与 FlopsDesktop 对齐） —— */
+.settings-models-toolbar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-models-toolbar button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .settings-models-allowlist-note {
   margin-top: 0.25rem;
   color: var(--color-text-muted, #6b7280);
@@ -2031,6 +2043,18 @@ body:has(.settings-page) {
   font-weight: 500;
   color: var(--color-text-body, #404040);
   line-height: 1;
+}
+
+.allowlist-context-window {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--color-text-body, #404040);
+}
+
+.allowlist-context-window.is-fallback {
+  color: var(--color-text-muted, #525252);
 }
 
 .allowlist-row-caps {

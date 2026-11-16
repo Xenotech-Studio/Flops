@@ -263,6 +263,16 @@ def build_llm_call_meta(
         "cached_tokens": cached,
         "cache_creation_input_tokens": cache_created,
     }
+    # Preserve only published numeric write-lifetime fields, never arbitrary usage metadata.
+    details = cs.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        write_details = cast(Dict[str, Any], details).get("cache_write_tokens_details")
+        if isinstance(write_details, dict):
+            safe_writes = {key: count for key, value in cast(Dict[str, Any], write_details).items()
+                           if key in ("ttl_30m_tokens", "ttl_12h_tokens")
+                           and (count := _reported_token_count(value)) is not None}
+            if safe_writes:
+                meta["cache_write_tokens_details"] = safe_writes
     if step is not None:
         try:
             meta["step"] = int(step)

@@ -155,6 +155,11 @@ def build_final_wire_token_estimate(
             "tools": _wire_shape(tools or []),
         }
     )
+    # Optional native Responses history is an estimated wire extension, never
+    # provider usage. Ordinary channels keep byte-for-byte existing estimates.
+    native_extra = sum(max(0, int(cast(dict[str, Any], m).get("_responses_history_extra_tokens") or 0))
+                       for m in call_messages if isinstance(m, dict))
+    wire_shape_tokens += native_extra
     overhead = wire_shape_tokens - known
     return {
         "calculator_version": "projection-v1",

@@ -15,8 +15,20 @@ from flops_agent.entities.contracts import (
 logger = logging.getLogger(__name__)
 
 
-class EmptyLLMResponseError(RuntimeError):
-    """A completed model call produced no text, reasoning, or tool calls."""
+# Product-only sentinel: the framework owns this call's sole retry budget.
+MANAGED_RETRY_KWARG = "_flops_retry_managed"
+
+
+class UnusableLLMResponseError(RuntimeError):
+    """A terminal without a usable answer, unsafe to automatically replay."""
+    retryable: bool = False
+
+
+class EmptyLLMResponseError(UnusableLLMResponseError):
+    """A completed, side-effect-free call with no displayable output."""
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 async def _observe_llm_stream(

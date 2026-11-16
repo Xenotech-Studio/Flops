@@ -9,7 +9,7 @@ from agent.llm_system.stream_chunks import openai_chunk_to_stream_chunks
 from agent.usage_system.metering import (
     build_llm_call_meta, extract_context_cache_stats_from_usage, parse_usage_mapping,
 )
-from _codex_runner_fixture import path  # noqa: F401 -- isolated client/runner/DB fixture
+from test_context_usage import path  # noqa: F401 -- isolated client/runner/DB fixture
 
 
 @pytest.mark.parametrize('cached', [0, 84608, None, 'missing', -1, True])

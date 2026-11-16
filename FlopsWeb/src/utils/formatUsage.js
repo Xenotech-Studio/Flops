@@ -202,34 +202,6 @@ function contextProjectionCombinedTotals(projection) {
   return { total, denom: cap, pct, unit: 'char' };
 }
 
-/**
- * 上下文构成拆解：「系统部分」（系统 prompt + 工具定义 schema）与「对话部分」
- * （压缩摘要注入 + verbatim 逐字尾）。与 contextProjectionCombinedTotals 同口径：
- * 优先 token，老服务端回退字符。返回 { system, conversation, unit } 或 null。
- */
-function contextProjectionBreakdown(projection) {
-  if (!projection || typeof projection !== 'object') return null;
-  const nz = (v) => {
-    const x = Number(v);
-    return Number.isFinite(x) && x > 0 ? x : 0;
-  };
-
-  // —— 优先 token 口径 ——
-  const sysTok = nz(projection.primary_system_tokens) + nz(projection.tools_schema_tokens);
-  const convTok = nz(projection.summary_injection_tok) + nz(projection.verbatim_tail_tokens);
-  if (sysTok > 0 || convTok > 0) {
-    return { system: sysTok, conversation: convTok, unit: 'tok' };
-  }
-
-  // —— 回退：字符口径（旧服务端）——
-  const sysChar = nz(projection.primary_system_l1_chars) + nz(projection.tools_schema_l1_chars);
-  const convChar = nz(projection.summary_injection_l1_chars) + nz(projection.verbatim_tail_l1_chars);
-  if (sysChar > 0 || convChar > 0) {
-    return { system: sysChar, conversation: convChar, unit: 'char' };
-  }
-  return null;
-}
-
 /** 占比详情的单位后缀：token 口径标 "tok"，字符口径标 "字"。 */
 function _projUnitSuffix(c) {
   return c && c.unit === 'tok' ? ' tok' : '字';
@@ -245,18 +217,58 @@ export function formatContextProjectionL1Compact(projection) {
 }
 
 /**
- * 环形进度：(主 system + 摘要注入 + 逐字尾) / (主 + 摘要注入 + 逐字上限)；无投影时退化为「条数已压缩」比例。
+ * 按会话与观测时间保留新的占用统计；未知值也是有效的失效通知。
  */
-export function getComposerContextRingPercent(conversation) {
-  if (!conversation || typeof conversation !== 'object') return null;
-  const p = conversation.context_projection_l1;
-  if (p && typeof p === 'object') {
-    const c = contextProjectionCombinedTotals(p);
-    if (c) {
-      return Math.min(100, Math.max(0, (c.total / c.denom) * 100));
-    }
+export function chooseContextUsageSnapshot(fresh, cached, conversationId) {
+  const own = value => value?.version === 1 && value.conversation_id === conversationId;
+  if (!own(fresh)) return own(cached) ? cached : null;
+  if (!own(cached) || !(Number(cached.as_of) > Number(fresh.as_of))) return fresh;
+  // Keep newer streamed observations across a slower GET response. Window metadata
+  // can change independently, so retain the GET's window for the same call model.
+  return { ...cached, selected_model_id: fresh.selected_model_id,
+    window: fresh.model_id === cached.model_id ? fresh.window : cached.window };
+}
+
+/** Display-only view; never replace the server snapshot or its model/provenance.
+ * A different full owner/model ID may reuse only a still-valid history count as
+ * an approximation. Its window comes from that exact target's current catalog.
+ */
+export function deriveContextUsageView(conversation, options = {}) {
+  const usage = conversation?.context_usage;
+  if (!usage || usage.version !== 1 || usage.conversation_id !== conversation.id) return null;
+  const selected = options.selectedModelId || conversation.model || usage.selected_model_id || usage.model_id;
+  const modelChanged = Boolean(selected && usage.model_id && selected !== usage.model_id);
+  let { current_tokens: total, basis, reason } = usage;
+  // Do not let a model switch revive an invalid/unfinished history snapshot.
+  if (usage.streaming && options.streamActive === false) {
+    basis = 'unknown'; reason = 'awaiting_saved_snapshot';
+  } else if (Number.isInteger(conversation.history_revision_seq)
+    && Number.isInteger(usage.history_boundary?.history_revision)
+    && conversation.history_revision_seq > usage.history_boundary.history_revision) {
+    basis = 'unknown'; reason = 'history_changed';
   }
-  return getConversationContextCompressMessagePercent(conversation);
+  if (!['input_usage_plus_estimate', 'wire_estimate'].includes(basis)
+    || reason === 'history_changed' || !Number.isInteger(total) || total < 0) total = null;
+
+  const validWindow = value => Number.isInteger(value?.tokens) && value.tokens > 0;
+  const catalog = options.modelContextWindowInfo;
+  const target = catalog && Object.hasOwn(catalog, selected) ? catalog[selected] : null;
+  let window = validWindow(target) ? target : !modelChanged && validWindow(usage.window) ? usage.window : null;
+  if (!window && validWindow(options.modelContextWindowDefaultInfo)) {
+    // A server default is useful while a target entry is absent, but is never a
+    // provider observation. Never borrow another owner's entry via market ID.
+    window = { ...options.modelContextWindowDefaultInfo, source: 'default', is_fallback: true };
+  }
+  const crossModelEstimate = modelChanged && total != null;
+  return { usage, selected, modelChanged, window, total, reason,
+    basis: crossModelEstimate ? 'model_switch_estimate' : total == null ? 'unknown' : basis,
+    estimated: crossModelEstimate || Boolean(usage.estimated),
+    percent: total != null && window ? total / window.tokens * 100 : null };
+}
+
+export function getComposerContextRingPercent(conversation, options = {}) {
+  // Only the SVG arc is bounded to a circle; the reported percentage is not capped.
+  return deriveContextUsageView(conversation, options)?.percent ?? null;
 }
 
 /** 无障碍等场景用的短句（与悬停详情同一信息密度）。 */
@@ -270,32 +282,51 @@ export function formatContextProjectionL1Aria(projection) {
  * 输入框旁环形进度：悬停详情（短行、少废话）。
  */
 export function formatContextComposerHoverDetail(conversation, options = {}) {
-  const includeScrollHint = Boolean(options.includeScrollHint);
+  const value = deriveContextUsageView(conversation, options);
   const lines = [];
-  const p = conversation?.context_projection_l1;
-  if (p && typeof p === 'object') {
-    const c = contextProjectionCombinedTotals(p);
-    if (c && c.denom > 0) {
-      lines.push(`压缩预算约 ${approxChineseChars(c.total)}/${approxChineseChars(c.denom)}${_projUnitSuffix(c)} · ${c.pct}%`);
-      const b = contextProjectionBreakdown(p);
-      if (b) {
-        const suffix = _projUnitSuffix(b);
-        lines.push(`系统 ${approxChineseChars(b.system)}${suffix}（含工具定义）`);
-        lines.push(`对话 ${approxChineseChars(b.conversation)}${suffix}（摘要+逐字尾）`);
-      }
-      lines.push('（压缩预算，非模型上下文窗口）');
+  if (!value) return '当前占用未知（等待上下文统计）';
+  const { usage: u, selected, modelChanged, window, total, percent, basis, reason, estimated } = value;
+  const fmt = value => approxChineseChars(value);
+  const market = value => String(value || '').split(':').at(-1);
+  // Same market with a changed owner must remain distinguishable in the tooltip.
+  const label = id => id !== selected && market(id) === market(selected) ? String(id) : market(id);
+  if (percent != null) {
+    lines.push(`当前${estimated ? '约 ' : ' '}${fmt(total)}/${fmt(window.tokens)} tok · ${Number(percent.toFixed(1))}%`);
+    if (percent > 100) lines.push('超过模型窗口');
+  } else {
+    lines.push('当前占用未知');
+  }
+  if (modelChanged) {
+    lines.push(`当前选择 ${market(u.model_id) === market(selected) ? selected : market(selected)}`);
+    if (basis === 'model_switch_estimate') {
+      lines.push('切换模型后的预估，尚无该模型实测');
+      lines.push(`沿用 ${label(u.model_id)} 的历史数量；分词与投影可能不同`);
     }
   }
-  const msgPct = getConversationContextCompressMessagePercent(conversation);
-  if (msgPct != null) {
-    lines.push(`约 ${msgPct}% 消息在摘要里`);
+  const last = u.last_input;
+  if (Number.isInteger(last?.tokens) && last.tokens >= 0) {
+    lines.push(`上次输入 ${fmt(last.tokens)} tok（实测${basis === 'input_usage_plus_estimate' ? '' : '，仅供对照'}）`);
+    if (last.model_id && (modelChanged || last.model_id !== u.model_id)) lines.push(`输入来自 ${label(last.model_id)}`);
   }
-  if (lines.length === 0) {
-    const ringPct = getComposerContextRingPercent(conversation);
-    if (ringPct != null) lines.push(`约 ${Math.round(ringPct)}%`);
+  if (basis !== 'unknown' && u.basis === 'input_usage_plus_estimate' && Number.isInteger(u.estimated_added_tokens)) {
+    lines.push(`后续新增 ${fmt(u.estimated_added_tokens)} tok（估算）`);
+  } else if (basis !== 'unknown' && u.basis === 'wire_estimate') {
+    lines.push('按当前发送投影估算，未沿用旧输入基准');
+  } else if (basis === 'unknown') {
+    lines.push(reason === 'history_changed' ? '历史已变更，等待重新估算'
+      : reason === 'awaiting_saved_snapshot' ? '生成已结束，等待已保存统计'
+        : reason === 'final_wire_unavailable' ? '等待下一请求的最终投影（裁剪、救回或图片转换）'
+        : '历史记录缺少可验证的发送边界');
   }
-  if (includeScrollHint) {
-    lines.push('点击跳转摘要分界');
+  if (window) {
+    const source = window.source;
+    const origin = source === 'provider' ? '官方查询' : source === 'admin' ? '管理员设置'
+      : source === 'node' ? '节点上报' : source === 'platform_query' ? '平台查询，回退值' : '配置估算';
+    lines.push(`模型窗口 ${fmt(window.tokens)} tok（${origin}）`);
+  } else {
+    lines.push('目标模型窗口待加载');
   }
+  if (u.streaming && reason !== 'awaiting_saved_snapshot') lines.push('生成中；仅计将回传且尚未落库的内容');
+  if (options.includeScrollHint) lines.push('点击跳转摘要分界');
   return lines.join('\n');
 }

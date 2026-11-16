@@ -3,6 +3,7 @@ Sign in with ChatGPT（SIWC）路由 —— 用户把自己的 ChatGPT 订阅接
 
 端点（全部按已鉴权 user_id 严格 per-user）：
 - POST /api/user/siwc/authorize-url  生成授权 URL（PKCE 暂存服务端，TTL 15min）
+- POST /api/user/siwc/cancel         仅清理本次 state 的待授权状态，不断开已有连接
 - POST /api/user/siwc/exchange       body {callback_url}：用回调里的 code 换令牌并落库
 - GET  /api/user/siwc/status         连接状态（邮箱 / 过期时间 / 模型清单，无令牌）
 - POST /api/user/siwc/refresh-models 重拉一次模型清单（顺带验证令牌仍可续）
@@ -32,7 +33,7 @@ router = APIRouter()
 
 
 def _adopt_models_into_allowlists(user_id: str) -> None:
-    """刚连上 / 刚刷新清单：把 siwc 供应商与其模型补进用户**已保存**的 allowlist。
+    """刚连上：把 siwc 供应商与其模型补进用户**已保存**的 allowlist。
 
     用户没保存过 allowlist（默认全勾全允许）时这两步都是空操作；保存过的老用户不补的话，
     登录完 ChatGPT 仍看不到模型——得自己去设置里勾供应商，体验上像是没生效。
@@ -53,6 +54,21 @@ async def siwc_authorize_url(user_id: str = Depends(get_current_user_id)) -> Dic
         return await asyncio.to_thread(siwc_tokens.start_authorization, user_id)
     except SiwcError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/api/user/siwc/cancel")
+async def siwc_cancel(
+    request: Dict[str, Any], user_id: str = Depends(get_current_user_id)
+) -> Dict[str, Any]:
+    """Closing a dialog cancels only its own pending authorization, not credentials."""
+    state = request.get("state")
+    if not isinstance(state, str):
+        raise HTTPException(status_code=400, detail="invalid_authorization_state")
+    try:
+        cancelled = await asyncio.to_thread(siwc_tokens.cancel_authorization, user_id, state)
+    except SiwcError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"cancelled": cancelled}
 
 
 @router.post("/api/user/siwc/exchange")
@@ -89,7 +105,8 @@ async def siwc_refresh_models(user_id: str = Depends(get_current_user_id)) -> Di
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except SiwcError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    _adopt_models_into_allowlists(user_id)
+    # Refresh metadata only: preserve explicit provider/model selections, including unchecked models.
+    # SIWC windows are resolved directly from the owner catalog, without a static budget cache.
     return siwc_tokens.get_public_status(user_id)
 
 

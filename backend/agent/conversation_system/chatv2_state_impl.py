@@ -178,6 +178,31 @@ class ChatV2RunStore:
         members: Set[Any] = self.r.smembers(_active_runs_key()) or set()
         return sorted(_decode(x) for x in members)
 
+    def get_thinking_selection(self, run_id: str, user_id: str, conversation_id: str) -> Any:
+        """Product request facts, guarded by the same ownership as run replay."""
+        meta = self.get_meta(run_id)
+        if meta is None:
+            return None
+        if (meta.user_id, meta.conversation_id) != (user_id, conversation_id):
+            raise ValueError("run thinking selection ownership mismatch")
+        raw = self.r.hget(_meta_key(run_id), "thinking_selection")
+        try:
+            return json.loads(_decode(raw)) if raw else None
+        except (ValueError, TypeError):
+            return None
+
+    def save_thinking_selection(self, run_id: str, user_id: str, conversation_id: str,
+                                selection: Dict[str, Any]) -> None:
+        from .run_thinking import ThinkingSelection
+
+        meta = self.get_meta(run_id)
+        if meta is None or (meta.user_id, meta.conversation_id) != (user_id, conversation_id):
+            raise ValueError("run thinking selection ownership mismatch")
+        checked = ThinkingSelection.load(selection)
+        if checked is None:
+            raise ValueError("invalid run thinking selection")
+        self.r.hset(_meta_key(run_id), "thinking_selection", _json_dumps(checked.dump()))
+
     # -------------------- 打断意愿（RunStore 协议 stop 语义）--------------------
     #
     # 部署事实：按会话存而非按 run —— 与既有 /cancel 的 conversation 级取消键同一块

@@ -37,6 +37,35 @@ SIWC_BACKEND = "siwc"
 #: 令牌失效时的门槛文案（与 ``auxiliary_model.SIWC_AUTH_EXPIRED_MESSAGE`` 同口径）。
 _AUTH_EXPIRED_PREFIX = "ChatGPT 订阅授权已失效，请到「设置 → 模型」重新登录 ChatGPT。上游响应："
 
+# SIWC preview 文档仍列 max_output_tokens 为 unsupported；仅对实际验证会按限额
+# 返回 incomplete/max_output_tokens 的精确模型开放（2026-11-12），未知模型继续剥除。
+_OUTPUT_LIMIT_MODELS = frozenset({
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol",
+    "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+})
+
+
+def _adapt_payload(body: Dict[str, Any], payload: Dict[str, Any]) -> None:
+    """可展示摘要与隐藏 reasoning 分开；历史摘要绝不转换成 reasoning input item。"""
+    if payload.get("model") in _OUTPUT_LIMIT_MODELS:
+        requested = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
+        ceiling = body.get("siwc_output_limit")
+        if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0:
+            if isinstance(ceiling, int) and not isinstance(ceiling, bool) and ceiling > 0:
+                requested = min(requested, ceiling)
+            payload["max_output_tokens"] = requested
+    # Responses supports this include for store:false (also accepted by current
+    # stateless endpoints which return encrypted_content by default). The shared
+    # converter retains only completed-item lengths, not replayable ciphertext.
+    include = list(payload.get("include") or [])
+    if "reasoning.encrypted_content" not in include:
+        include.append("reasoning.encrypted_content")
+    payload["include"] = include
+    summary = body.get("reasoning_summary")
+    if summary in ("auto", "concise", "detailed"):
+        payload.setdefault("reasoning", {})["summary"] = summary
+
+
 SIWC_BACKEND_CONFIG: ResponsesBackendConfig = _core.register(ResponsesBackendConfig(
     name=SIWC_BACKEND,
     base_url=siwc_tokens.API_BASE,
@@ -46,11 +75,14 @@ SIWC_BACKEND_CONFIG: ResponsesBackendConfig = _core.register(ResponsesBackendCon
     # market id ``siwc/<slug>`` 在 get_litellm_model_and_kwargs 里已改写成 ``openai/<slug>``。
     model_prefix_strip=("openai/",),
     store=False,
-    # OpenAI 的 Responses 对未知参数直接 400：一个都不透传（温度 / max_tokens 等全剥）。
-    forward_params={},
+    # 只透传经适配器核实的参数；温度等 SIWC 不支持的参数仍剥除。
+    forward_params={"include": "include"},
     # OpenAI 不发 response.reasoning_text.delta（思考只给 summary / encrypted），不开这条分支。
     emit_reasoning=False,
-    legacy_stream_errors=True,  # 泛化前的流中失败行为保持不变
+    emit_reasoning_summary=True,
+    preserve_message_order=True,
+    consumed_params=frozenset({"reasoning_summary", "max_tokens", "max_completion_tokens", "max_output_tokens", "siwc_output_limit"}),
+    payload_adapter=_adapt_payload,
     use_proxy=True,  # api.openai.com 需代理
     missing_token_message="缺少 ChatGPT access_token（请到「设置 → 模型」重新登录 ChatGPT）",
     auth_expired_prefix=_AUTH_EXPIRED_PREFIX,

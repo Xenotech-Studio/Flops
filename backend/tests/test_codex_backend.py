@@ -161,7 +161,7 @@ def test_native_history_owner_edit_encryption_fork(upstream):
     trimmed=copy.deepcopy(m);trimmed['content']='shortened';rm.rekey_history(trimmed,user_id=p.uid,old_key=b'B'*32,new_key=b'C'*32)
     assert 'responses_history' not in trimmed['metadata']
 
-from _codex_runner_fixture import path  # extracted Runtime/FlopsRunner/SQLite/GET fixture
+from test_context_usage import path  # real product Runtime/FlopsRunner/SQLite/GET fixture
 _HTTP_EVENTS = rb.iter_responses_events
 
 
@@ -195,6 +195,7 @@ def test_real_runner_store_restore_two_rounds_and_hosted_display(path, upstream,
         assert any(v['event']=='hosted_tool' for v in display)
         assert any(v['event']=='citations' for v in display)
         out=await p.get()
+        assert out['context_usage']['basis']=='input_usage_plus_estimate'
         assert 'opaque-fixture-only' not in json.dumps(out)
         assert any(getattr(e,'kind',None)=='provider_activity' and e.payload['type']=='provider_activity' for e in p.frames)
     asyncio.run(go())

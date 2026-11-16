@@ -41,7 +41,7 @@ MODEL_CONTEXT_CACHE: Dict[str, ContextWindowInfo] = {}
 
 
 def model_context_window_info(model_id: Optional[str]) -> ContextWindowInfo:
-    """Admin → owner catalog / node → manual → LiteLLM → default.
+    """Admin → owner catalog / node → shared platform query → manual → LiteLLM → default.
 
     This is also the budget resolver. No credentials or request identity are stored here.
     """
@@ -64,6 +64,12 @@ def model_context_window_info(model_id: Optional[str]) -> ContextWindowInfo:
         resolved = None
     if resolved is not None and resolved["source"] in ("admin", "provider", "node"):
         return resolved
+    # Shared directory records are checked before the static cache, on every read.
+    # They never substitute another owner's live catalog or grant model access.
+    from agent.llm_system.platform_context_windows import get_platform_context_window
+    shared = get_platform_context_window(mid)
+    if shared is not None:
+        return shared
     if cacheable and mid in MODEL_CONTEXT_CACHE:
         return MODEL_CONTEXT_CACHE[mid].copy()
     if resolved is None:

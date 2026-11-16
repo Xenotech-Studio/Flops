@@ -1,4 +1,6 @@
 {"done": false, "run_id": "<ID>", "server_version": "<V>", "type": "v2_run"}
+{"phase": 0, "text": "Thinking", "type": "prefill_progress"}
+{"arrival": "trigger", "content": "golden: provoke provider error", "metadata": {"client_msg_id": "3eb4cf2fcff347c2a6a8b4a4828af3c8", "device_id": "golden-harness-dev", "supersede_suspension": true, "timestamp": "<TS>"}, "type": "send_queue_trigger"}
 {"conversation_id": "<ID>", "title": "golden: provoke provider error", "type": "conversation_title"}
 {"context_projection_l1": {"compress_enabled": true, "decision_unit": "token", "model_max_input_tokens": "<N>", "plaintext_available": true, "primary_system_l1_chars": "<N>", "primary_system_tokens": "<N>", "summary_injection_l1_chars": "<N>", "summary_injection_tokens": "<N>", "tools_schema_l1_chars": "<N>", "tools_schema_tokens": "<N>", "total_projection_l1_chars": "<N>", "total_projection_tokens": "<N>", "verbatim_hard_max_chars": "<N>", "verbatim_hard_max_tokens": "<N>", "verbatim_max_chars": "<N>", "verbatim_max_tokens": "<N>", "verbatim_min_chars": "<N>", "verbatim_min_tail_chars": "<N>", "verbatim_min_tail_messages": 20, "verbatim_min_tail_tokens": "<N>", "verbatim_tail_l1_chars": "<N>", "verbatim_tail_tokens": "<N>"}, "conversation_id": "<ID>", "type": "context_projection_l1"}
 {"type": "thinking"}

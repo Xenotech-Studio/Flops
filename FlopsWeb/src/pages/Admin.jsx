@@ -17,11 +17,16 @@ import { useAuthContext, EditProfileModal } from '../userSystem/app/index.js';
 import AccountMenu from '../components/AccountMenu';
 import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
 import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
+import { marketIdOf } from '../utils/models.js';
 import AdminLlmAnalytics from '../components/AdminLlmAnalytics.jsx';
+import AdminMobileDisclosure from '../components/AdminMobileDisclosure.jsx';
+import AdminContextWindowQuery from '../components/AdminContextWindowQuery.jsx';
+import ContextWindow from '../components/ContextWindow.jsx';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
 const API_BASE = '/api';
+const VISION_TEST_HELP = '通过统一 Flops LLM 客户端测试。能力按市场 ID 共享，ChatGPT OAuth 使用当前管理员已连接的订阅账号。每行「测试」并行运行各分项，右键能力图标可单独测试；图标深色=后端记录具备，浅色=未具备或未测。下方工具条可勾选「模拟主对话」「保存 llm_logs」；测试图链接与裁判、任务全文在「展开」里查看。';
 const DEFAULT_COLUMN_WIDTH = 150;
 // 这几个 tab 走"骨架行 + 慢加载提示"路径，不再被全局 loading 整页替换成"加载中..."（白屏）
 const ADMIN_SKELETON_TABS = ['users', 'conversations', 'messages', 'contextCompress'];
@@ -220,8 +225,8 @@ function VisionTestOutcomeSummaryColored({ st }) {
 }
 
 /** "思考：X · 自适应：Y" 两段；每段独立配色，但两段同属于一个 tab。 */
-function VisionThinkingBothSummary({ st }) {
-  const { thk, thkA } = visionTestThinkingBothSummaryLines(st);
+function VisionThinkingBothSummary({ st, ordinary, separateThinking = false }) {
+  const { thk, thkA } = visionTestThinkingBothSummaryLines(st, ordinary, separateThinking);
   const toneOf = (text) => {
     if (text === '合格') return 'admin-vision-test-sum-pass';
     if (text === '未通过' || text === '评委异常') return 'admin-vision-test-sum-fail';
@@ -244,6 +249,7 @@ function visionTestOutcomeSummaryLine(st) {
   if (st.status === 'loading') return '运行中…';
   // HTTP 报错 / 上游空回包：调用本身没跑通，不是能力问题
   if (st.status === 'error') return '调用失败';
+  if (st.data?.unsupported) return '不支持（跳过）';
   if (visionTestOutcomeIsSkipped(st)) return '调用失败';
   if (st.data?.ok === false) return '调用失败';
   const d = st.data || {};
@@ -260,6 +266,7 @@ function visionTestOutcomeDetail(st) {
   if (st.status === 'error') return String(st.message || '请求失败');
   if (st.data?.ok === false) return String(st.data?.error || '未知错误');
   const d = st.data || {};
+  if (d.unsupported) return String(d.reason || '模型未声明支持此模式，已跳过测试');
   if (d.judge?.reason) return String(d.judge.reason);
   if (d.judge_error) return String(d.judge_error);
   return '';
@@ -301,11 +308,18 @@ function VisionTestOutcomeExpanded({ st }) {
   const thinkingKwargsText = formatThinkingKwargsPreview(d.thinking_kwargs);
   // 测试项名和「合格 / 不合格」由 tab 按钮的文本 + 颜色已经表达，这里不再重复。
   // 评委 reason（未通过时为什么没过）依然有用，单独一行。
-  const judgeReason = d.judge?.reason && d.pass !== true ? String(d.judge.reason) : '';
+  const judgeReason = d.unsupported
+    ? String(d.reason || '模型未声明支持此模式，已跳过测试')
+    : d.judge?.reason && d.pass !== true ? String(d.judge.reason) : '';
   return (
     <div className="admin-vision-test-result-block">
       {judgeReason ? (
         <div className="admin-vision-test-reason admin-vision-test-reason-row">{judgeReason}</div>
+      ) : null}
+      {d.reasoning_evidence?.sources?.length > 0 ? (
+        <div className="admin-vision-test-reason admin-vision-test-reason-row">
+          思考证据：摘要 {d.reasoning_evidence.reasoning_summary_chars || 0} 字符 · 上游加密推理 {d.reasoning_evidence.encrypted_content_chars || 0} 字符（仅记录长度；摘要不是隐藏推理全文）
+        </div>
       ) : null}
       {d.judge_error ? (
         <div className="admin-vision-test-fail admin-vision-test-fail--emph" title={d.judge_error}>
@@ -355,7 +369,7 @@ function VisionTestOutcomeExpanded({ st }) {
           {thinkingText ? (
             <details className="admin-vision-test-details admin-vision-test-thinking-details">
               <summary>
-                思考过程 / reasoning（{thinkingText.length} 字{formatThinkingSecondsSuffix(d.thinking_seconds)}）
+                {d.reasoning_kind === 'summary' ? '可见思考摘要（非隐藏推理全文）' : '思考过程 / reasoning'}（{thinkingText.length} 字{formatThinkingSecondsSuffix(d.thinking_seconds)}）
               </summary>
               <pre className="admin-vision-test-reply-pre admin-vision-test-reply-pre--thinking">{thinkingText}</pre>
             </details>
@@ -450,21 +464,27 @@ function visionTestModelLastTestedTitle(row) {
     : '该模型尚未跑过任何能力测试，点击触发';
 }
 
-function visionTestModelCombinedTitle(st) {
+function visionTestModelCombinedTitle(st, separateThinking = false) {
   if (!st || st.status !== 'done') return '';
   const basic = visionTestOutcomeSummaryLine(st.basic ?? null);
   const img = visionTestOutcomeSummaryLine(st.image ?? null);
   const txt = visionTestOutcomeSummaryLine(st.text ?? null);
-  const { thk, thkA } = visionTestThinkingBothSummaryLines(st.thinkingBoth ?? null);
+  const { thk, thkA } = visionTestThinkingBothSummaryLines(st.thinkingBoth ?? null, st.thinking, separateThinking);
   const thkD = visionTestOutcomeSummaryLine(st.thinkingDisabled ?? null);
   return `基本：${basic}\n读图：${img}\n字读：${txt}\n思考：${thk}\n自适应：${thkA}\n不思考：${thkD}\n\n展开查看各分项完整回复、评委说明与 run_id 等`;
 }
 
 /** 从合并状态里抽出两条独立的摘要文本（思考 / 自适应），与单分项 summary 风格一致。 */
-function visionTestThinkingBothSummaryLines(st) {
+function visionTestThinkingBothSummaryLines(st, ordinary, separateThinking = false) {
+  if (separateThinking) return {
+    thk: ordinary ? visionTestOutcomeSummaryLine(ordinary) : '未测',
+    thkA: st?.status === 'error' || st?.status === 'loading'
+      ? visionTestOutcomeSummaryLine(st) : '不支持（跳过）',
+  };
   if (!st) return { thk: '—', thkA: '—' };
   if (st.status === 'loading') return { thk: '运行中…', thkA: '运行中…' };
   if (st.status === 'error') return { thk: '调用失败', thkA: '调用失败' };
+  if (st.data?.unsupported) return { thk: '未测', thkA: '不支持（跳过）' };
   if (visionTestOutcomeIsSkipped(st)) return { thk: '调用失败', thkA: '调用失败' };
   if (st.data?.ok === false) return { thk: '调用失败', thkA: '调用失败' };
   const d = st.data || {};
@@ -484,7 +504,7 @@ const VISION_TEST_BRANCH_DEFS = [
   { key: 'basic', label: '基本' },
   { key: 'image', label: '读图' },
   { key: 'text', label: '字读' },
-  // 思考 + 自适应思考共用一次 thinking_adaptive 调用，前端合并到同一个 tab（dual pane）展示两条判定。
+  // 普通渠道保留双题合并；SIWC 使用独立普通思考和不支持的自适应分项。
   { key: 'thinkingBoth', label: '思考 / 自适应' },
   { key: 'thinkingDisabled', label: '不思考' },
 ];
@@ -493,6 +513,7 @@ const LABEL_BY_KIND = {
   basic_text: '基本',
   image_understanding: '读图',
   text_reading: '字读',
+  thinking: '思考',
   thinking_adaptive: '思考 / 自适应',
   thinking_disabled: '不思考',
 };
@@ -502,6 +523,7 @@ const BRANCH_BY_KIND = {
   basic_text: 'basic',
   image_understanding: 'image',
   text_reading: 'text',
+  thinking: 'thinking',
   thinking_adaptive: 'thinkingBoth',
   thinking_disabled: 'thinkingDisabled',
 };
@@ -509,7 +531,7 @@ const BRANCH_BY_KIND = {
 /** visionRowState 持久化：写到 localStorage，刷新页面后还能看到上次的测试详情。
  *  key 带 v1 版本号；字段不兼容时直接 bump 版本号丢弃旧数据即可。 */
 const VISION_ROW_STATE_LS_KEY = 'flops_admin_vision_row_state_v1';
-const VISION_ROW_BRANCH_KEYS = ['basic', 'image', 'text', 'thinkingBoth', 'thinkingDisabled'];
+const VISION_ROW_BRANCH_KEYS = ['basic', 'image', 'text', 'thinking', 'thinkingBoth', 'thinkingDisabled'];
 
 function loadVisionRowStateFromStorage() {
   if (typeof window === 'undefined' || !window.localStorage) return {};
@@ -570,11 +592,18 @@ function visionTestThinkingBothTone(st) {
 }
 
 /** 展开后的分项详情：Tab 切换查看每个测试 */
-function VisionTestModelBranchTabs({ st }) {
-  const branches = VISION_TEST_BRANCH_DEFS.map((def) => {
-    const sub = st?.[def.key] ?? null;
+function VisionTestModelBranchTabs({ st, separateThinking = false }) {
+  const defs = VISION_TEST_BRANCH_DEFS.flatMap((def) =>
+    separateThinking && def.key === 'thinkingBoth'
+      ? [{ key: 'thinking', label: '思考' }, { key: 'thinkingBoth', label: '自适应' }] : [def]);
+  const branches = defs.map((def) => {
+    let sub = st?.[def.key] ?? null;
+    if (separateThinking && def.key === 'thinkingBoth' && sub?.status !== 'error' && sub?.status !== 'loading') {
+      sub = { status: 'done', data: { unsupported: true, pass: null,
+        reason: '目录未声明 adaptive 档位，不支持（跳过）；普通思考单独验证。' } };
+    }
     const tone =
-      def.key === 'thinkingBoth'
+      def.key === 'thinkingBoth' && !separateThinking
         ? visionTestThinkingBothTone(sub)
         : visionTestOutcomeSummaryTone(sub);
     return { ...def, sub, tone };
@@ -612,7 +641,7 @@ function VisionTestModelBranchTabs({ st }) {
         })}
       </div>
       <div className="admin-vision-test-branch-tabpane" role="tabpanel">
-        {active.key === 'thinkingBoth' ? (
+        {active.key === 'thinkingBoth' && !separateThinking ? (
           <VisionTestThinkingBothExpanded st={active.sub} />
         ) : (
           <VisionTestOutcomeExpanded st={active.sub} />
@@ -644,6 +673,9 @@ function VisionTestThinkingBothExpanded({ st }) {
     );
   }
   const d = st.data || {};
+  if (d.unsupported) {
+    return <div className="admin-vision-test-muted admin-vision-test-result-block">已跳过：{d.reason || '模型未声明支持此模式'}</div>;
+  }
   const subcalls = Array.isArray(d.adaptive_subcalls) ? d.adaptive_subcalls : null;
   const thinkingKwargsText = formatThinkingKwargsPreview(d.thinking_kwargs);
   return (
@@ -719,7 +751,7 @@ function VisionThinkingDualVerdict({ label, pass, reason, judgeError }) {
 }
 
 /** 每个模型一行：折叠为合并摘要；展开内分块展示详情 */
-function AdminVisionTestModelOutcome({ st }) {
+function AdminVisionTestModelOutcome({ st, separateThinking = false }) {
   const summaryTextRef = useHorizontalWheelScroll();
   if (!st) {
     return <span className="admin-vision-test-muted admin-vision-test-result-one-line">—</span>;
@@ -750,7 +782,7 @@ function AdminVisionTestModelOutcome({ st }) {
       <details className="admin-vision-test-result-details">
         <summary
           className="admin-vision-test-result-summary"
-          title={visionTestModelCombinedTitle(st)}
+          title={visionTestModelCombinedTitle(st, separateThinking)}
         >
           <span className="admin-vision-test-result-summary-text" ref={summaryTextRef}>
             <span className="admin-vision-test-sum-label">基本：</span>
@@ -762,7 +794,7 @@ function AdminVisionTestModelOutcome({ st }) {
             <span className="admin-vision-test-sum-label">字读：</span>
             <VisionTestOutcomeSummaryColored st={st.text} />
             <span className="admin-vision-test-sum-sep"> · </span>
-            <VisionThinkingBothSummary st={st.thinkingBoth} />
+            <VisionThinkingBothSummary st={st.thinkingBoth} ordinary={st.thinking} separateThinking={separateThinking} />
             <span className="admin-vision-test-sum-sep"> · </span>
             <span className="admin-vision-test-sum-label">不思考：</span>
             <VisionTestOutcomeSummaryColored st={st.thinkingDisabled} />
@@ -770,7 +802,7 @@ function AdminVisionTestModelOutcome({ st }) {
           <span className="admin-vision-test-result-summary-hint">展开</span>
         </summary>
         <div className="admin-vision-test-result-expanded">
-          <VisionTestModelBranchTabs st={st} />
+          <VisionTestModelBranchTabs st={st} separateThinking={separateThinking} />
         </div>
       </details>
     );
@@ -783,6 +815,7 @@ function mergeVisionCatalogCapabilityRow(row, data) {
   const mi = data.model_image_understanding;
   const mt = data.model_text_reading;
   // 同一次 thinking_adaptive 测试会同时持久化 thinking 与 thinking_adaptive 两个能力
+  const mth = data.model_thinking;
   const mta = data.model_thinking_adaptive;
   const mtd = data.model_thinking_disabled;
   const mb = data.model_basic_text;
@@ -790,6 +823,7 @@ function mergeVisionCatalogCapabilityRow(row, data) {
     !(
       mi?.persisted ||
       mt?.persisted ||
+      mth?.persisted ||
       mta?.persisted ||
       mtd?.persisted ||
       mb?.persisted
@@ -806,6 +840,12 @@ function mergeVisionCatalogCapabilityRow(row, data) {
     next.supports_text_reading = !!mt.supports_text_reading;
     next.text_reading_updated_at = mt.updated_at ?? null;
     next.text_reading_last_run_id = mt.last_vision_test_run_id ?? null;
+  }
+  if (mth?.persisted) {
+    next.supports_thinking = !!mth.supports_thinking;
+    next.thinking_updated_at = mth.updated_at ?? null;
+    next.thinking_last_run_id = mth.last_vision_test_run_id ?? null;
+    next.thinking_evidence = mth.evidence ?? null;
   }
   if (mta?.persisted) {
     next.supports_thinking_adaptive = !!mta.supports_thinking_adaptive;
@@ -1275,6 +1315,7 @@ function Admin() {
   const [contextCompressItems, setContextCompressItems] = useState([]);
   const [contextCompressTotal, setContextCompressTotal] = useState(0);
   const [contextCompressPageMeta, setContextCompressPageMeta] = useState({ page: 1, totalPages: 0 });
+  const ccDetailRequestRef = useRef(0);
   const [ccDetail, setCcDetail] = useState({
     open: false,
     loading: false,
@@ -2172,6 +2213,7 @@ function Admin() {
   const openContextCompressDetail = useCallback(
     async (row) => {
       if (!row?.id || !row?.user_id) return;
+      const requestId = ++ccDetailRequestRef.current;
       setCcDetail({ open: true, loading: true, error: '', data: null });
       try {
         const p = new URLSearchParams({
@@ -2183,6 +2225,7 @@ function Admin() {
         });
         if (!res.ok) {
           const t = await res.text();
+          if (requestId !== ccDetailRequestRef.current) return;
           setCcDetail({
             open: true,
             loading: false,
@@ -2192,8 +2235,10 @@ function Admin() {
           return;
         }
         const data = await res.json();
+        if (requestId !== ccDetailRequestRef.current) return;
         setCcDetail({ open: true, loading: false, error: '', data });
       } catch (e) {
+        if (requestId !== ccDetailRequestRef.current) return;
         setCcDetail({
           open: true,
           loading: false,
@@ -2206,6 +2251,8 @@ function Admin() {
   );
 
   const closeContextCompressDetail = useCallback(() => {
+    // 关闭后使在途请求失效，迟到响应不能重新打开弹层。
+    ccDetailRequestRef.current += 1;
     setCcDetail({ open: false, loading: false, error: '', data: null });
   }, []);
 
@@ -2979,14 +3026,15 @@ function Admin() {
         return { testKind, resOk: res.ok, data };
       };
       try {
-        // 思考 / 自适应思考 共用同一次 thinking_adaptive 调用：response 里既有 pass（adaptive）
-        // 也有 pass_thinking + judge_thinking 用于推断 thinking 是否支持。
-        const [basic, img, txt, thkA, thkD] = await Promise.all([
+        // SIWC/Codex 单独验证普通思考；其它渠道继续用原有双题同时推断两项能力。
+        const separateThinking = ['siwc/', 'codex/'].some(prefix => marketIdOf(id).startsWith(prefix));
+        const [basic, img, txt, thkA, thkD, thk] = await Promise.all([
           runOne('basic_text'),
           runOne('image_understanding'),
           runOne('text_reading'),
           runOne('thinking_adaptive'),
           runOne('thinking_disabled'),
+          ...(separateThinking ? [runOne('thinking')] : []),
         ]);
         const toBranch = (r) => {
           if (!r.resOk) {
@@ -3005,7 +3053,7 @@ function Admin() {
             basic: toBranch(basic),
             image: toBranch(img),
             text: toBranch(txt),
-            // 思考 + 自适应同一次调用：data 同时含 pass / pass_thinking / judge / judge_thinking
+            ...(thk ? { thinking: toBranch(thk) } : {}),
             thinkingBoth: toBranch(thkA),
             thinkingDisabled: toBranch(thkD),
           },
@@ -3020,6 +3068,7 @@ function Admin() {
               if (basic.resOk) next = mergeVisionCatalogCapabilityRow(next, basic.data);
               if (img.resOk) next = mergeVisionCatalogCapabilityRow(next, img.data);
               if (txt.resOk) next = mergeVisionCatalogCapabilityRow(next, txt.data);
+              if (thk?.resOk) next = mergeVisionCatalogCapabilityRow(next, thk.data);
               if (thkA.resOk) next = mergeVisionCatalogCapabilityRow(next, thkA.data);
               if (thkD.resOk) next = mergeVisionCatalogCapabilityRow(next, thkD.data);
               return next;
@@ -3729,6 +3778,12 @@ function Admin() {
     return [];
   };
 
+  const resourceNodesHint = resourceNodesSubTab === 'list'
+    ? '下方为在线节点与模型列表；连通性诊断请切换到「管线诊断」。'
+    : resourceNodesSubTab === 'params'
+      ? 'num_ctx 只调服务端压缩/硬闸阈值；本地模型真开窗靠节点侧 OLLAMA_CONTEXT_LENGTH（frn config set ollama_context_length，改后需重启 ollama serve）。'
+      : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。';
+
   const navLabels = {
     users: `用户列表 (${users.length})`,
     conversations: `对话列表 (${conversationsTotal})`,
@@ -3751,9 +3806,23 @@ function Admin() {
     <div className="admin-container">
       <div className="admin-header">
         <h1>管理员面板</h1>
+        <div className="admin-mobile-nav">
+          <label htmlFor="admin-mobile-tab">管理模块</label>
+          <select id="admin-mobile-tab" value={activeTab} onChange={(e) => handleTabChange(e.target.value)}>
+            {ADMIN_NAV_GROUPS.filter((group) => group.tabs.length > 0).map((group) => (
+              <optgroup key={group.id} label={group.label}>
+                {group.tabs.map((tab) => (
+                  <option key={tab} value={tab}>{navLabels[tab]}</option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </div>
         <div className="admin-header-actions">
-          <button onClick={handleBackToHome} className="back-button">返回首页</button>
-          <Link to="/tools-test" className="back-button">工具测试</Link>
+          <AdminMobileDisclosure key={activeTab} label="更多" className="admin-mobile-actions" popover>
+            <button onClick={handleBackToHome} className="back-button">返回首页</button>
+            <Link to="/tools-test" className="back-button">工具测试</Link>
+          </AdminMobileDisclosure>
           <AccountMenu user={user} onLogout={logout} className="admin-account-menu" />
         </div>
       </div>
@@ -3800,24 +3869,20 @@ function Admin() {
       {/* 筛选UI（flopsHub / server 为纯自定义面板，无数据表，不渲染筛选工具栏；
           否则会读未在 DEFAULT_ADMIN_FILTERS 注册的 filters[activeTab] 而崩溃） */}
       {activeTab !== 'llmAnalytics' && activeTab !== 'flopsHub' && activeTab !== 'server' && (
-      <div className="admin-filters">
+      <div className={`admin-filters admin-filters--${activeTab}`}>
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
             {activeTab === 'resourceNodes' ? (
-              <p className="admin-rn-filter-hint">
-                {resourceNodesSubTab === 'list'
-                  ? '下方为在线节点与模型列表；连通性诊断请切换到「管线诊断」。'
-                  : resourceNodesSubTab === 'params'
-                    ? 'num_ctx 只调服务端压缩/硬闸阈值；本地模型真开窗靠节点侧 OLLAMA_CONTEXT_LENGTH（frn config set ollama_context_length，改后需重启 ollama serve）。'
-                    : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。'}
-              </p>
+              <p className="admin-rn-filter-hint">{resourceNodesHint}</p>
             ) : activeTab === 'clawhubHot' ? (
-              <p className="admin-chc-filter-hint">
+              <AdminMobileDisclosure label="缓存机制说明" className="admin-intro-disclosure">
+                <p className="admin-chc-filter-hint">
                 Playwright 热榜写入 Redis；用户侧 list_hot 优先读热榜缓存。技能详情 GET 另有 Redis 缓存（miss 回源 ClawHub；每日北京时间 01:00 与热榜同 tick 后台刷新超过 7 天或访问量居前 20% 的条目）。每日 01:00 若热榜缓存日期非当日则自动后台重爬热榜。
               </p>
+              </AdminMobileDisclosure>
             ) : activeTab === 'visionTest' ? (
               <p className="admin-vision-test-filter-hint">
-                catalog 与设置页一致。读图测场景理解，字读测账单截图逐条数字；每行点一次「测试」并行跑两项。能力列同一格内左为读图、右为图中文字认读；图标深色=后端记录具备，浅色=未具备或未测。下方工具条可勾选「模拟主对话」「保存 llm_logs」；测试图链接与裁判、任务全文在「展开」里查看。
+                {VISION_TEST_HELP}
               </p>
             ) : (!filterExpanded && !filters[activeTab].column && !filters[activeTab].value) ? (
               <button
@@ -3827,6 +3892,11 @@ function Admin() {
                 筛选
               </button>
             ) : (
+              <AdminMobileDisclosure className="admin-table-filter"
+                initiallyExpanded={!filters[activeTab].column || !filters[activeTab].value}
+                label={filters[activeTab].column && filters[activeTab].value
+                  ? `筛选：${getFilterableColumns(activeTab).find((column) => column.value === filters[activeTab].column)?.label || filters[activeTab].column} = ${filters[activeTab].value}`
+                  : '筛选条件'}>
               <div className="filter-controls">
                 <label>按列筛选：</label>
                 <select
@@ -3870,6 +3940,7 @@ function Admin() {
                   </button>
                 )}
               </div>
+              </AdminMobileDisclosure>
             )}
             {(activeTab === 'desktop' ||
               activeTab === 'android' ||
@@ -4026,9 +4097,9 @@ function Admin() {
                   <>
                     <header className="admin-rn-hero admin-rn-hero--compact">
                       <h2 className="admin-rn-title">在线 Resource Node</h2>
-                      <p className="admin-rn-lead">
+                      <AdminMobileDisclosure label="节点与模型说明" className="admin-rn-help"><p className="admin-rn-lead">
                         已连接节点及其上报的 Ollama 模型。点击模型将切换到「管线诊断」并带上对应 node_id（多节点持有同一 tag 时便于指定测哪一台）。
-                      </p>
+                      </p><p className="admin-mobile-only admin-rn-filter-hint">{resourceNodesHint}</p></AdminMobileDisclosure>
                     </header>
                     <div className="admin-rn-toolbar admin-rn-toolbar--list-only">
                       <button
@@ -4090,10 +4161,10 @@ function Admin() {
                   <>
                     <header className="admin-rn-hero admin-rn-hero--compact">
                       <h2 className="admin-rn-title">模型运行时参数</h2>
-                      <p className="admin-rn-lead">
+                      <AdminMobileDisclosure label="参数说明" className="admin-rn-help"><p className="admin-rn-lead">
                         每个在线 flops 模型一行。留空 = 不配（走默认优先级链）。
                         {modelParamsNote ? <> {modelParamsNote}</> : null}
-                      </p>
+                      </p><p className="admin-mobile-only admin-rn-filter-hint">{resourceNodesHint}</p></AdminMobileDisclosure>
                     </header>
                     <div className="admin-rn-toolbar admin-rn-toolbar--list-only">
                       <button
@@ -4208,13 +4279,13 @@ function Admin() {
                   <>
                     <header className="admin-rn-hero">
                       <h2 className="admin-rn-title">Resource Node 管线诊断</h2>
-                      <p className="admin-rn-lead">
+                      <AdminMobileDisclosure label="诊断说明" className="admin-rn-help"><p className="admin-rn-lead">
                         选定<strong>一个 Ollama 模型 tag</strong>（与节点 REGISTER 上报一致），按同一名字跑通三级：
                         <span className="admin-rn-lead-mono"> WebSocket 隧道直连</span> →
                         <span className="admin-rn-lead-mono"> /api/llm/v1</span> 网关 →
                         <span className="admin-rn-lead-mono"> litellm.acompletion</span>
                         （主对话入口，流式、无 tools）。便于定位卡在哪一层。
-                      </p>
+                      </p><p className="admin-mobile-only admin-rn-filter-hint">{resourceNodesHint}</p></AdminMobileDisclosure>
                     </header>
 
                     <div className="admin-rn-toolbar">
@@ -4522,6 +4593,8 @@ function Admin() {
                   <p className="admin-chc-loading">加载中…</p>
                 ) : clawhubHotCache.data ? (
                   <>
+                    <AdminMobileDisclosure className="admin-cache-status"
+                      label={`抓取${clawhubHotCache.data.crawl_in_progress ? '进行中' : '空闲'} · ${clawhubHotCache.data.meta?.beijing_date || '尚无缓存'}`}>
                     <div className="admin-chc-meta">
                       <div>
                         <strong>站点</strong>：{clawhubHotCache.data.site || '—'}
@@ -4541,6 +4614,7 @@ function Admin() {
                         <strong>爬取进行中</strong>：{clawhubHotCache.data.crawl_in_progress ? '是（Redis 锁）' : '否'}
                       </div>
                     </div>
+                    </AdminMobileDisclosure>
                     <div className="admin-table-panel admin-table-panel--compact admin-chc-table-wrap">
                       <div className="admin-table-panel-scroll">
                         <table className="admin-chc-table">
@@ -4567,7 +4641,9 @@ function Admin() {
                                 <td className="admin-chc-mono admin-chc-iso">{row.scraped_at_iso || '—'}</td>
                                 <td className="admin-chc-err">{row.error || '—'}</td>
                                 <td className="admin-chc-preview">
-                                  {(row.preview_slugs || []).length ? row.preview_slugs.join(' · ') : '—'}
+                                  <AdminMobileDisclosure label={`查看 ${(row.preview_slugs || []).length} 项`} className="admin-cache-preview">
+                                    {(row.preview_slugs || []).length ? row.preview_slugs.join(' · ') : '—'}
+                                  </AdminMobileDisclosure>
                                 </td>
                               </tr>
                             ))}
@@ -4695,6 +4771,8 @@ function Admin() {
                   >
                     {visionCatalogLoading ? '刷新中…' : '刷新模型列表'}
                   </button>
+                  <AdminContextWindowQuery channels={visionCatalog?.context_window_query_channels}
+                    getAuthHeaders={getAuthHeaders} onCatalog={setVisionCatalog} />
                   {/* 只在 Flops 内建浏览器里出现：在 Cocoder 里打开服务器仓库的模型配置文件（AVAILABLE_LITELLM_MODEL_MAP）。 */}
                   {flopsShowDocumentAvailable && visionSource?.file ? (
                     <>
@@ -4716,6 +4794,8 @@ function Admin() {
                       ) : null}
                     </>
                   ) : null}
+                  <AdminMobileDisclosure className="admin-vision-options"
+                    label={`设置：对话${visionSimulateFullAgent ? '开' : '关'} / 日志${visionSaveLlmLogs ? '开' : '关'}`}>
                   <label className="admin-vision-test-toggle">
                     <input
                       type="checkbox"
@@ -4732,15 +4812,18 @@ function Admin() {
                     />
                     <span>保存 llm_logs 请求/用量文件（关闭后仍返回 run_id，但不写盘）</span>
                   </label>
+                  </AdminMobileDisclosure>
                 </div>
                 {visionCatalogError ? (
                   <p className="admin-vision-test-error">{visionCatalogError}</p>
                 ) : null}
                 <details className="admin-vision-test-extra">
                   <summary className="admin-vision-test-extra-summary">
-                    展开：测试图链接、裁判模型与任务说明
+                    <span className="admin-desktop-only">展开：测试图链接、裁判模型与任务说明</span>
+                    <span className="admin-mobile-only">使用说明、测试图与任务</span>
                   </summary>
                   <div className="admin-vision-test-extra-body">
+                    <p className="admin-mobile-only admin-vision-test-filter-hint">{VISION_TEST_HELP}</p>
                     <div className="admin-vision-test-toolbar admin-vision-test-toolbar--extra-links">
                       {visionCatalog?.image_url ? (
                         <a
@@ -4832,7 +4915,8 @@ function Admin() {
                       <thead>
                         <tr>
                           <th className="admin-vision-test-data-table-fit">显示名</th>
-                          <th className="admin-vision-test-data-table-fit">model_id</th>
+                          <th className="admin-vision-test-data-table-fit" title="显示市场 ID，能力按此 ID 共享；调用仍保留完整凭据身份。">model_id</th>
+                          <th className="admin-vision-test-data-table-fit">窗口</th>
                           <th
                             className="admin-vision-test-data-table-fit admin-vision-test-cap-col"
                             title="左起：基本文字输出（证明测过）、读图（场景理解）、图中文字认读、思考（难题确实想了 ≥500 字）、自适应思考（同上 且 易题 < 300 字，模型懂得节制）、不思考（thinking.disabled / enable_thinking=false 等可以真关掉）"
@@ -4846,13 +4930,17 @@ function Admin() {
                       <tbody>
                         {!visionCatalog?.models?.length ? (
                           <tr>
-                            <td colSpan={5} className="admin-vision-test-empty">
+                            <td colSpan={6} className="admin-vision-test-empty">
                               {visionCatalogLoading ? '加载中…' : '暂无模型数据，请点击刷新'}
                             </td>
                           </tr>
                         ) : (
                           visionCatalog.models.map((row) => {
                             const mid = row.model_id;
+                            // 市场 ID 只用于展示；请求、结果和批次继续绑定完整 ID。
+                            const marketId = marketIdOf(mid);
+                            const isChatGPT = marketId.startsWith('siwc/');
+                            const separateThinking = isChatGPT || marketId.startsWith('codex/');
                             const st = visionRowState[mid];
                             const openMenu = (e, testKind, label) => {
                               e.preventDefault();
@@ -4868,11 +4956,14 @@ function Admin() {
                             };
                             return (
                               <tr key={mid}>
-                                <td className="admin-vision-test-data-table-fit admin-vision-test-label">
-                                  {row.label}
+                                <td
+                                  className="admin-vision-test-data-table-fit admin-vision-test-label"
+                                  title={isChatGPT ? 'ChatGPT OAuth 订阅渠道；能力按市场 ID 共享，调用仅使用当前管理员已连接的账号。' : undefined}
+                                >
+                                  {isChatGPT ? row.label.replace(/^ChatGPT · /, 'ChatGPT OAuth · ') : row.label}
                                 </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-mono">
-                                  {mid}
+                                  {marketId}
                                   {flopsShowDocumentAvailable && visionSource?.model_lines?.[mid] ? (
                                     <button
                                       type="button"
@@ -4889,19 +4980,26 @@ function Admin() {
                                     </button>
                                   ) : null}
                                 </td>
+                                <td className="admin-vision-test-data-table-fit admin-vision-test-window-cell">
+                                  <ContextWindow
+                                    info={row.context_window_info}
+                                    defaultInfo={visionCatalog.context_window_default_info}
+                                  />
+                                </td>
                                 <td className="admin-vision-test-data-table-fit admin-vision-test-cap-icons-cell">
                                   <ModelCapabilityIcons
                                     adminRow={row}
                                     supportedThinkingStrengths={row.supported_thinking_strengths}
                                     onContextMenuForKey={(branchKey) => {
-                                      // 思考与自适应两个图标都触发同一个 thinking_adaptive 测试
+                                      // SIWC/Codex 普通思考独立测试；其它渠道仍共用双题判据。
                                       const menuKind =
-                                        branchKey === 'thinking' ? 'thinking_adaptive' : branchKey;
+                                        branchKey === 'thinking' && !separateThinking ? 'thinking_adaptive' : branchKey;
                                       const labelMap = {
                                         basic_text: '基本文字输出',
                                         image_understanding: '读图',
                                         text_reading: '图中文字认读',
-                                        thinking_adaptive: '思考 / 自适应',
+                                        thinking: '思考',
+                                        thinking_adaptive: separateThinking ? '自适应（不支持，将跳过）' : '思考 / 自适应',
                                         thinking_disabled: '不思考',
                                       };
                                       return (e) => openMenu(e, menuKind, labelMap[menuKind] || branchKey);
@@ -4920,7 +5018,7 @@ function Admin() {
                                   </button>
                                 </td>
                                 <td className="admin-vision-test-result-cell">
-                                  <AdminVisionTestModelOutcome st={st} />
+                                  <AdminVisionTestModelOutcome st={st} separateThinking={separateThinking} />
                                 </td>
                               </tr>
                             );
@@ -5184,9 +5282,11 @@ function Admin() {
 
             {activeTab === 'desktop' && (
               <div className="admin-desktop-releases">
+                <AdminMobileDisclosure label="说明与使用方法" className="admin-table-help">
                 <p className="admin-release-android-hint">
                   与 <code>yarn build:upload</code>（Apple 芯片）/ <code>yarn build:upload:mac-x64</code>（Intel）一致：每次上传会提交整份 <code>src/changelog.json</code> 与整份 Core changelog；Mac 分 <code>darwin-arm64</code> 与 <code>darwin-x64</code> 两条记录。点击行末**文档图标**可弹窗查看**该版本**对应的说明摘要。
                 </p>
+                </AdminMobileDisclosure>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table">
                     <div className="flex-table-header">
@@ -5289,10 +5389,12 @@ function Admin() {
 
             {activeTab === 'rnDesktop' && (
               <div className="admin-desktop-releases">
+                <AdminMobileDisclosure label="说明与使用方法" className="admin-table-help">
                 <p className="admin-release-android-hint">
                   与 FlopsResourceNode 仓库 <code>yarn build:upload</code> 一致：每次上传会提交整份 <code>src/changelog.json</code>{' '}
                   与整份 Core changelog，覆盖服务端记录；electron-updater 从 <code>/api/resource-node-update</code> 拉取更新。点击行末**文档图标**可查看该版本说明摘要。
                 </p>
+                </AdminMobileDisclosure>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table">
                     <div className="flex-table-header">
@@ -5377,6 +5479,7 @@ function Admin() {
 
             {activeTab === 'cli' && (
               <div className="admin-android-releases">
+                <AdminMobileDisclosure label="说明与使用方法" className="admin-table-help">
                 <p className="settings-card-desc" style={{ marginBottom: '0.75rem' }}>
                   使用 FlopsDesktop 仓库执行 <code>yarn cli:build-upload</code>（Linux/macOS 会先生成 headless
                   tar.gz 再上传）。发布后用户可在设置页复制{' '}
@@ -5384,6 +5487,7 @@ function Admin() {
                   请用户手动解压。每次上传提交整份 <code>python_cli/changelog.json</code> 与整份 Core changelog；点击**文档图标**弹窗查看**该 CLI 版本**的说明摘要。
                   已发布行在<strong>安装命令</strong>列点复制可将完整命令写入剪贴板（悬停按钮可看全文；<code>tar.gz</code> 为安装脚本；<code>zip</code> 为下载命令）。
                 </p>
+                </AdminMobileDisclosure>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
                     <div className="flex-table-header">
@@ -5502,6 +5606,7 @@ function Admin() {
 
             {activeTab === 'rnCli' && (
               <div className="admin-android-releases">
+                <AdminMobileDisclosure label="说明与使用方法" className="admin-table-help">
                 <p className="settings-card-desc" style={{ marginBottom: '0.75rem' }}>
                   使用 FlopsResourceNode 仓库执行 <code>yarn cli:build-upload</code>：上传至{' '}
                   <code>/api/admin/resource-node-cli-releases/upload</code>。包名需为{' '}
@@ -5510,6 +5615,7 @@ function Admin() {
                   </code>
                   （或由脚本传入路径）。仅 <code>.tar.gz</code> 支持在线安装脚本；<code>.zip</code> 请手动下载。每次上传提交整份 <code>python_cli/changelog.json</code> 与 Core changelog。
                 </p>
+                </AdminMobileDisclosure>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
                     <div className="flex-table-header">
@@ -5625,9 +5731,11 @@ function Admin() {
 
             {activeTab === 'android' && (
               <div className="admin-android-releases">
+                <AdminMobileDisclosure label="说明与使用方法" className="admin-table-help">
                 <p className="admin-release-android-hint">
                   Android 上传接口当前不接收 artifact / Core changelog；与桌面、CLI 的「构建时提交的说明」不同，此列表仅含包元数据。
                 </p>
+                </AdminMobileDisclosure>
                 <div className="flex-table-container">
                   <div className="flex-table admin-desktop-releases-table admin-android-releases-table">
                     <div className="flex-table-header">
@@ -5800,10 +5908,12 @@ function Admin() {
 
             {activeTab === 'contextCompress' && (
               <div className="admin-table-panel admin-table-panel--compact">
+                <AdminMobileDisclosure label="说明与使用方法" className="admin-table-help">
                 <p className="settings-card-desc" style={{ margin: '0 0 0.75rem' }}>
                   仅列出存在 <code>context_summaries</code> 归档或 <code>active_context_summary_id</code> 的对话。
                   点击「归档详情」可查看各版摘要正文与当前 active。
                 </p>
+                </AdminMobileDisclosure>
                 <div className="admin-table-panel-scroll flex-table-container--compact">
                   <div className="flex-table">
                     <div className="flex-table-header">
@@ -6410,11 +6520,14 @@ function FlopsHubAdminPanel({ getAuthHeaders }) {
   return (
     <div className="admin-fh-panel">
       <h2 className="admin-fh-title">FlopsHub 技能管理</h2>
-      <p className="admin-fh-lead">
+      <AdminMobileDisclosure label="技能管理说明" className="admin-intro-disclosure">
+                <p className="admin-fh-lead">
         管理第一方技能 Registry。上传 .zip（内含 SKILL.md）后 AI 自动评估纯提示词；用户可直接从 FlopsHub 安装到本地或全局。
       </p>
+              </AdminMobileDisclosure>
 
       {/* ── Upload & publish ── */}
+      <AdminMobileDisclosure label={publishLoading ? '上传并发布技能 · 处理中' : publishMsg ? `上传并发布技能 · ${publishMsg.ok ? '已完成' : '失败'}` : '上传并发布技能'} className="admin-fh-publish-disclosure">
       <section className="admin-fh-section">
         <h3 className="admin-fh-section-title">上传并发布技能</h3>
         <form className="admin-fh-form" onSubmit={handleUploadAndPublish}>
@@ -6521,6 +6634,8 @@ function FlopsHubAdminPanel({ getAuthHeaders }) {
         </form>
       </section>
 
+      </AdminMobileDisclosure>
+
       {/* ── Skills list ── */}
       <section className="admin-fh-section">
         <div className="admin-fh-section-head">
@@ -6588,10 +6703,10 @@ function FlopsHubAdminPanel({ getAuthHeaders }) {
       {/* ── Detail drawer ── */}
       {detailSlug && (
         <div className="admin-fh-detail-overlay" onClick={(e) => { if (e.target === e.currentTarget) setDetailSlug(null); }}>
-          <div className="admin-fh-detail-panel">
+          <div className="admin-fh-detail-panel" role="dialog" aria-modal="true" aria-labelledby="admin-fh-detail-title">
             <div className="admin-fh-detail-head">
-              <h3 className="admin-fh-detail-title">{detailSlug}</h3>
-              <button type="button" className="admin-fh-detail-close" onClick={() => setDetailSlug(null)}>×</button>
+              <h3 className="admin-fh-detail-title" id="admin-fh-detail-title">{detailSlug}</h3>
+              <button type="button" className="admin-fh-detail-close" aria-label="关闭详情" onClick={() => setDetailSlug(null)}>×</button>
             </div>
             <div className="admin-fh-detail-body">
               {detailLoading && <p>加载中…</p>}
@@ -6707,10 +6822,12 @@ function ServerManagementPanel({ getAuthHeaders }) {
   return (
     <div className="admin-sm-panel">
       <h2 className="admin-sm-title">服务器管理</h2>
-      <p className="admin-sm-lead">
+      <AdminMobileDisclosure label="运维说明" className="admin-intro-disclosure">
+                <p className="admin-sm-lead">
         整体的运维入口（不是按数据表分类的那种）。这里展示当前 worker 状态、内置技能清单，并可手动触发热加载——
         让 server 重新读 <code>version.txt</code> 与 <code>backend/changelog.json</code> 并重启 worker。
       </p>
+              </AdminMobileDisclosure>
 
       {infoErr && (
         <div className="admin-sm-error">读取服务器信息失败：{infoErr}</div>

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 /**
  * 思考强度选择器：复用 ModelPicker 的视觉模式（trigger + popup menu），
- * 只在该模型实际支持 ≥1 个有粒度的强度档（adaptive / low / medium / high）时显示。
+ * 只在该模型实际支持 ≥1 个有粒度的强度档（adaptive / low / medium / high / xhigh / max / ultra）时显示。
  *
  * Props:
  *  - options: string[]  当前模型的 supported_thinking_strengths（来自后端 /models/config）
@@ -15,6 +15,9 @@ const STRENGTH_LABELS = {
   low: '低',
   medium: '中',
   high: '高',
+  xhigh: '极高',
+  max: '最高',
+  ultra: 'Ultra',
   disabled: '关',
   enabled: '开',
 };
@@ -24,19 +27,22 @@ const STRENGTH_DESCRIPTIONS = {
   low: '少量思考',
   medium: '中等思考',
   high: '深度思考',
+  xhigh: '更深入思考',
+  max: '最高强度思考',
+  ultra: '模型目录声明的 Ultra 思考档位',
   disabled: '不思考',
   enabled: '开启思考',
 };
 
 /** 仅保留有意义、可选择的强度档；过滤掉 "always-on (不可关)" 这种纯展示标签。 */
-const KNOWN_STRENGTHS = ['adaptive', 'low', 'medium', 'high', 'disabled'];
-/** 显示阈值：至少要有一个"有粒度的"强度档（adaptive 或 low/med/high）。
+const KNOWN_STRENGTHS = ['adaptive', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'disabled'];
+/** 显示阈值：至少要有一个"有粒度的"强度档（adaptive 或 low/medium/high/xhigh/max/ultra）。
  *  Qwen3 / DeepSeek 这种只有 enabled/disabled 的开关型不显示——server 自动决策已经足够。 */
-const GRANULAR_STRENGTHS = ['adaptive', 'low', 'medium', 'high'];
+const GRANULAR_STRENGTHS = ['adaptive', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 function filterStrengthOptions(options) {
   if (!Array.isArray(options)) return [];
-  return options.filter((s) => KNOWN_STRENGTHS.includes(s));
+  return KNOWN_STRENGTHS.filter((s) => options.includes(s));
 }
 
 export default function ThinkingStrengthPicker({ options, value, onChange, extraClassName = '' }) {

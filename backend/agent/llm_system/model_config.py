@@ -25,6 +25,7 @@ from agent.llm_system.model_identity import (
     split_owner,
 )
 from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
+from agent.llm_system.vision_caps import normalize_vision_caps_stored
 from agent.llm_system.context_window import (
     ContextWindowInfo, default_context_window_info, model_context_window_info, window_info,
 )
@@ -651,6 +652,11 @@ def manual_context_window_info(model_id: str) -> Optional[ContextWindowInfo]:
         from agent.llm_system.model_runtime_params import get_model_num_ctx
         admin = get_model_num_ctx(model_id)
         return window_info(admin, "admin") if admin else codex_catalog.model_window_info(model_id)
+    if siwc_tokens.is_siwc_market_id(market_id_of(model_id)):
+        from agent.llm_system.model_runtime_params import get_model_num_ctx
+
+        admin = get_model_num_ctx(model_id)
+        return window_info(admin, "admin") if admin else siwc_tokens.model_input_window_info(model_id)
     reported = node_reported_context_window(model_id)
     if reported:
         return window_info(reported, "node")
@@ -1287,7 +1293,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             continue
         try:
             thinking_strengths_map[_m] = _supported_thinking_strengths(
-                _mid if _m.startswith("codex/") else _m
+                _mid if _m.startswith(("siwc/", "codex/")) else _m
             )
         except Exception:
             thinking_strengths_map[_m] = []
@@ -1309,7 +1315,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
                 except Exception:
                     continue
                 if isinstance(parsed, dict):
-                    capabilities_map[mid] = parsed
+                    capabilities_map[mid] = (
+                        normalize_vision_caps_stored(cast(Dict[str, Any], parsed), mid)
+                        if siwc_tokens.is_siwc_market_id(mid) else parsed
+                    )
     except Exception:
         capabilities_map = {}
     # provider 目录：official 那条按用户档位显示档位名（创始人订阅 / 股东订阅），
@@ -1337,6 +1346,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "model_thinking_strengths": thinking_strengths_map,
         "model_context_window_info": context_windows,
         "model_context_window_default_info": default_context_window_info(),
+        "model_context_windows": {
+            market_id_of(mid): context_windows[mid]["tokens"]
+            for mid in catalog.values() if siwc_tokens.is_siwc_market_id(market_id_of(mid))
+        },
         "model_capabilities": capabilities_map,
         "selected_model": selected,
         "selected_model_label": selected_label,

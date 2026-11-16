@@ -1,3 +1,4 @@
+import ProviderActivity from './ProviderActivity.jsx';
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { memo, useMemo } from 'react';
 import { ConversationDefaultExecutorContext, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
@@ -161,6 +162,9 @@ function ChatMessagesThreadInner({
           />
         </div>
       );
+    }
+    if (block.type === 'provider_activity') {
+      return <ProviderActivity key={`${keyPrefix}-provider-${blockIdx}`} activity={block.activity} />;
     }
     if (block.type === 'thinking') {
       return (

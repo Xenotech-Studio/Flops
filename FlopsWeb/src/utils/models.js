@@ -53,6 +53,7 @@ export function getAllowlistProviderKeyFromModelId(modelId) {
   if (market.startsWith('compshare/')) return 'compshare';
   if (market.startsWith('suanli/')) return 'suanli';
   if (market.startsWith('suanli-guochan/')) return 'suanli-guochan';
+  if (market.startsWith('codex/')) return 'codex';
   if (market.startsWith('siwc/')) return 'siwc'; // 用户自己登录的 ChatGPT 订阅
   return 'other';
 }

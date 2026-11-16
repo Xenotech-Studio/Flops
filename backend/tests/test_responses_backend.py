@@ -93,8 +93,8 @@ def test_truncated_response_retains_usage_and_length(monkeypatch):
     assert chunks[-2]["choices"][0]["finish_reason"] == "length"
     assert chunks[-1]["usage"]["total_tokens"] == 28
     legacy = asyncio.run(run(siwc_stream.SIWC_BACKEND_CONFIG))
-    assert legacy[-1]["choices"][0]["finish_reason"] == "stop"
-    assert not any("usage" in c for c in legacy)
+    assert legacy[-2]["choices"][0]["finish_reason"] == "length"
+    assert legacy[-1]["usage"]["total_tokens"] == 28
 
 
 @pytest.mark.parametrize("terminal", [None, {"type": "response.failed", "response": {"error": {"message": "failed"}}}])

@@ -14,13 +14,57 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, cast
+
+from redis.asyncio import Redis
+from redis.connection import SSLConnection
+from infra import redis_clients
+from agent.conversation_system.data import inbound
+from agent.conversation_system.store import pending_user_injection_key
 
 from agent.conversation_system.task_events import poll_task_events, poll_user_injections
 
 
 class FlopsInbox:
-    """框架 ``Inbox`` 的产品实现。无状态：队列在 Redis，每次 poll 现取。"""
+    """框架 Inbox：SQLite 入站权威记录，Redis 仅用于兼容队列和唤醒。"""
+
+    async def wait_for_steer(self, session: Any) -> None:
+        """Subscribe first, then check pending rows: no lost enqueue/subscribe race.
+
+        Only user injections wake an open model request. Task completions and
+        normal queued turns retain their existing boundaries. Waiting-key rows
+        stay durable but cannot repeatedly cancel a request that cannot read them.
+        """
+        user_id = str(getattr(session, "owner_id", "") or "")
+        conversation_id = str(getattr(session, "session_id", "") or "")
+        r = cast(Any, redis_clients.redis_client_user)
+        if not user_id or not conversation_id or r is None:
+            raise RuntimeError("steer notification storage unavailable")
+        pool = r.connection_pool
+        opts = pool.connection_kwargs
+        # Reuse this process's configured Redis connection (including isolated
+        # test sockets). Never log connection kwargs or copy auth to framework.
+        kwargs: Dict[str, Any] = {k: opts[k] for k in (
+            "host", "port", "db", "username", "password", "socket_connect_timeout",
+            "ssl_keyfile", "ssl_certfile", "ssl_cert_reqs", "ssl_ca_certs",
+            "ssl_ca_data", "ssl_check_hostname",
+        ) if k in opts}
+        if opts.get("path"):
+            kwargs["unix_socket_path"] = opts["path"]
+        if issubclass(pool.connection_class, SSLConnection):
+            kwargs["ssl"] = True
+        async with Redis(**kwargs) as connection:
+            client = cast(Any, connection)  # redis-py pubsub stubs leave callbacks/notice values unknown
+            async with client.pubsub() as subscriber:
+                await subscriber.subscribe(inbound.injection_channel(user_id, conversation_id))
+                # The subscribe acknowledgement also triggers the initial check.
+                async for notice in subscriber.listen():
+                    if notice.get("type") not in ("subscribe", "message"):
+                        continue
+                    ready = any(row.get("arrival") == "injection" and row["state"] == "pending"
+                                for row in inbound.pending(user_id, conversation_id))
+                    if ready or r.llen(pending_user_injection_key(user_id, conversation_id)):
+                        return
 
     async def poll(self, session: Any, boundary: str) -> List[Dict[str, Any]]:
         user_id = str(getattr(session, "owner_id", "") or "")
@@ -41,7 +85,6 @@ class FlopsInbox:
             out.extend(poll_user_injections(user_id, conversation_id))
         except Exception:
             pass
-        from agent.conversation_system.data import inbound
         out.extend({'_durable_input_id': mid} for mid in inbound.injections(user_id, conversation_id))
         return out
 

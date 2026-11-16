@@ -31,6 +31,14 @@ if TYPE_CHECKING:
 # 真实模块（抽取时这些 import 指向的路径是臆造的，从未存在；下面是查实后的真实位置）
 from agent.llm_system import official_subscription as _official_subscription
 from agent.conversation_system.compress import context_compress_enabled
+from flops_agent.seams.llm_client import LLMStreamClient
+from agent.llm_system.model_config import build_user_catalog_map
+from agent.llm_system.context_window import default_context_window_info, model_context_window_info
+from agent.llm_system import siwc_tokens
+from agent.llm_system.platform_context_windows import get_platform_context_record, refresh_platform_context_windows
+from agent.llm_system.thinking_config import thinking_kwargs_smart
+from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner
+from subsystems.admin_system.llm_probe import ProbeCompletion, collect_completion, safe_error, safe_parameters
 from agent.llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
 from agent.llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
 from agent.llm_system.wire_prep import materialize_image_urls_as_base64_for_model
@@ -55,7 +63,6 @@ def get_current_user_id(
 from agent.conversation_system.data import hybrid_store
 from agent.conversation_system.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
 from subsystems.admin_system.llm_analytics import get_llm_analytics, get_llm_analytics_progress
-import litellm
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -77,6 +84,7 @@ if TYPE_CHECKING:
     # 投影估算、视觉能力探测……）。这里只是给 pyright 声明类型，从不在运行时执行
     # （TYPE_CHECKING 恒 False），既不产生绑定也不改变“注入前引用即 NameError”的
     # 既有语义；check_admin_deps.py 已同步识别并跳过本分支，注入完整性检查不受影响。
+    _llm_stream_client: LLMStreamClient
     ADMIN_USER_IDS: Any
     SERVER_EXECUTOR_DEVICE_ID: Any
     FLOPS_ADMIN_VISION_TEST_IMAGE_URL: Any
@@ -623,47 +631,17 @@ async def _admin_litellm_stream_collect_reply_and_thinking(
     lm_kw: Dict[str, Any],
     tools: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, str]:
-    """异步消费 litellm.acompletion(stream=True)，拼出 (正文, thinking/reasoning)。可选 tools 与主对话一致。"""
-    _kw = dict(lm_kw)
+    """Legacy helper name; collect the shared Flops client, including Responses backends."""
+    kw = {"model": model, "messages": messages, "stream": True,
+          **_temperature_kwargs(model, 0), **lm_kw}
     if tools:
-        _kw["tools"] = tools
-    # 温度经统一出口下发：gpt-5*/k3 锁 1（不传），GLM 系（智谱区间开，0 不可取）抬到 0.01
-    stream = cast(
-        "litellm.CustomStreamWrapper",
-        await litellm.acompletion(  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 标成 Union 返回，stream=True 时运行时恒为 CustomStreamWrapper
-            model=model, messages=messages, stream=True, **_temperature_kwargs(model, 0), **_kw
-        ),
-    )
-    parts: List[str] = []
-    thinking_parts: List[str] = []
-    async for chunk in stream:
-        try:
-            if hasattr(chunk, "choices") and chunk.choices:
-                choice = chunk.choices[0]
-                delta = getattr(choice, "delta", None)
-                if delta is not None:
-                    c = getattr(delta, "content", None)
-                    if isinstance(c, str) and c:
-                        parts.append(c)
-                    for attr in ("reasoning_content", "thinking", "reasoning"):
-                        tv = getattr(delta, attr, None)
-                        if isinstance(tv, str) and tv:
-                            thinking_parts.append(tv)
-            elif isinstance(chunk, dict):
-                chunk = cast(Dict[str, Any], chunk)
-                choices2: List[Any] = chunk.get("choices") or []
-                for ch in choices2:
-                    if not isinstance(ch, dict):
-                        continue
-                    ch = cast(Dict[str, Any], ch)
-                    d = cast(Dict[str, Any], ch.get("delta") if isinstance(ch.get("delta"), dict) else {})
-                    c = d.get("content")
-                    if isinstance(c, str) and c:
-                        parts.append(c)
-                    _openai_sse_delta_append_thinking(d, thinking_parts)
-        except Exception:
-            continue
-    return "".join(parts).strip(), "".join(thinking_parts).strip()
+        kw["tools"] = tools
+    result = ProbeCompletion()
+    try:
+        await collect_completion(_llm_stream_client, result, **kw)
+    except Exception as exc:
+        raise RuntimeError(safe_error(exc, kw)) from None
+    return result.accumulator.text.strip(), result.accumulator.reasoning.strip()
 
 
 def _admin_vision_test_multimodal_messages(image_url: str, user_prompt_text: str) -> List[Dict[str, Any]]:
@@ -691,7 +669,7 @@ def _admin_vision_test_multimodal_messages(image_url: str, user_prompt_text: str
     ]
 
 
-def _litellm_nonstream_message_content(resp: Any) -> str:
+def _litellm_nonstream_message_content(resp: Any) -> str:  # pyright: ignore[reportUnusedFunction] — server.read_image still imports this compatibility helper.
     if resp is None:
         return ""
     choices = getattr(resp, "choices", None)
@@ -840,6 +818,7 @@ async def _admin_run_vision_test_judge(
     click_batch_id: Optional[str] = None,
     judge_run_id: Optional[str] = None,
     test_kind: Optional[str] = None,
+    admin_user_id: str = "",
 ) -> Dict[str, Any]:
     judge_user = (
         f"【用户任务】\n{user_prompt}\n\n"
@@ -848,6 +827,7 @@ async def _admin_run_vision_test_judge(
         f"{judge_goal}\n"
         '只输出一行 JSON：{"pass": true 或 false, "reason": "不超过80字的中文一句结论"}'
     )
+    _admin_check_model_owner(FLOPS_VISION_TEST_JUDGE_MODEL, admin_user_id)
     j_model, j_kw = _get_litellm_model_and_kwargs(FLOPS_VISION_TEST_JUDGE_MODEL)
     # 之所以把"先思考后输出 + reason 仅写结论 + pass/reason 必须一致"写在 system prompt 里：
     # 实测 qwen-plus 评委会把思考过程也塞到 reason 字段，并给出与 reason 内容相反的 pass，
@@ -880,13 +860,26 @@ async def _admin_run_vision_test_judge(
                 "judge_run_id": judge_run_id,
                 "judge_litellm_model": j_model,
                 "messages": messages,
-                "judge_litellm_kwargs": j_kw,
+                "judge_litellm_kwargs": safe_parameters(j_kw),
             },
         )
-    resp = await litellm.acompletion(  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 参数/返回标成部分 Unknown，下游 _litellm_nonstream_message_content 本就按 Any 处理
-        model=j_model, messages=messages, stream=False, temperature=0, **j_kw
-    )
-    text = _litellm_nonstream_message_content(resp)
+    result = ProbeCompletion()
+    call_kw = {"model": j_model, "messages": messages, "stream": True,
+               **_temperature_kwargs(j_model, 0), **stream_extra_kwargs_for_usage(FLOPS_VISION_TEST_JUDGE_MODEL), **j_kw}
+    try:
+        await collect_completion(_llm_stream_client, result, **call_kw)
+    except Exception as exc:
+        if click_batch_id:
+            _write_llm_request_log(
+                tag=f"admin_vision_test_judge_{test_kind or 'unknown'}_{judge_run_id or 'judge'}_error",
+                force=True, subdir=click_batch_id,
+                payload={"kind": "admin_vision_test_judge_error", "error": safe_error(exc, call_kw),
+                         "finish_reason": result.finish_reason, "usage_tokens": result.usage,
+                         "subject_reply": result.accumulator.text, "thinking": result.accumulator.reasoning,
+                         "tool_calls": result.tool_calls},
+            )
+        raise RuntimeError(safe_error(exc, call_kw)) from None
+    text = result.accumulator.text.strip()
     parsed = _parse_vision_judge_json(text)
     parsed["judge_litellm_model"] = j_model
     parsed["judge_raw"] = text[:2000]
@@ -901,6 +894,11 @@ async def _admin_run_vision_test_judge(
                 "judge_run_id": judge_run_id,
                 "judge_litellm_model": j_model,
                 "raw": text,
+                "thinking": result.accumulator.reasoning,
+                "reasoning_kind": "summary" if market_id_of(FLOPS_VISION_TEST_JUDGE_MODEL).startswith(("siwc/", "codex/")) else "reasoning",
+                "usage_tokens": result.usage,
+                "finish_reason": result.finish_reason,
+                "tool_calls": result.tool_calls,
                 "parsed_pass": parsed.get("pass"),
                 "parsed_reason": parsed.get("reason"),
             },
@@ -1469,7 +1467,7 @@ async def admin_llm_gateway_test_litellm(
     user_id: str = Depends(get_current_user_id),
 ):
     """
-    管理员：与主对话相同入口调用 ``litellm.acompletion``（流式 stream=True、无 tools），验证路由/Key/api_base 等。
+    管理员：与主对话相同入口调用共享 ``LLMStreamClient.acompletion``（流式 stream=True、无 tools），验证路由/Key/api_base 等。
     消息为一条 system（简单身份）+ 一条 user；user 正文可由可选 message 指定，默认「你好」。
     可选 JSON：logical_model_id 或 model_id（如 ``flops/qwen2:0.5b``）；不传则用第一个在线节点上报模型拼成 ``flops/<tag>``。
     """
@@ -1507,15 +1505,16 @@ async def admin_llm_gateway_test_litellm(
         if t:
             user_text = t
 
+    _admin_check_model_owner(logical, user_id)
     try:
         # bare id（无 owner）且后台无此供应商 key 时，用发起测试的 admin 自配 BYOK key 兜底
         # （纯 BYOK 供应商如 zhipu-coding：不进官方订阅、后台不配 key，仍可被 admin 用自己的 key 测）
         _admin_uid = str(user.get("id") or user_id or "").strip()
         _lm_model, _lm_kw = _get_litellm_model_and_kwargs(logical, byok_fallback_user_id=_admin_uid)
     except Exception as exc:
-        return {"ok": False, "error": f"解析模型参数失败: {exc}", "logical_model_id": logical}
+        return {"ok": False, "error": f"解析模型参数失败: {safe_error(exc)}", "logical_model_id": logical}
 
-    safe_kw = {k: v for k, v in (_lm_kw or {}).items() if k != "api_key"}
+    safe_kw = safe_parameters(_lm_kw)
 
     try:
         reply, thinking_trace = await _admin_litellm_stream_collect_reply_and_thinking(
@@ -1529,8 +1528,8 @@ async def admin_llm_gateway_test_litellm(
             "logical_model_id": logical,
             "litellm_model": _lm_model,
             "litellm_kwargs_preview": safe_kw,
-            "error": str(exc),
-            "via": "litellm.acompletion(stream=True)",
+            "error": safe_error(exc),
+            "via": "Flops LLMStreamClient.acompletion(stream=True)",
             "stream": True,
         }
 
@@ -1541,7 +1540,7 @@ async def admin_llm_gateway_test_litellm(
         "litellm_kwargs_preview": safe_kw,
         "reply": reply if reply else "(空内容)",
         "thinking": thinking_trace or None,
-        "via": "litellm.acompletion(stream=True)",
+        "via": "Flops LLMStreamClient.acompletion(stream=True)",
         "stream": True,
     }
 
@@ -1559,6 +1558,8 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     simulate_full_agent_context: bool,
     save_llm_logs: bool = True,
     force_thinking_mode: Optional[str] = None,
+    thinking_strength: Optional[str] = None,
+    completion_evidence: Optional[Dict[str, Any]] = None,
     click_batch_id: Optional[str] = None,
 ) -> Tuple[str, str, float]:
     """
@@ -1600,7 +1601,9 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
 
     _stream_kw = dict(lm_kw)
     _stream_kw.update(stream_extra_kwargs_for_usage(model_logical))
-    if force_thinking_mode:
+    if thinking_strength is not None:
+        _thinking_kw = thinking_kwargs_smart(model_logical, user_strength=thinking_strength)
+    elif force_thinking_mode:
         _thinking_kw = thinking_kwargs_force(model_logical, force_thinking_mode)
     else:
         _thinking_kw = thinking_kwargs_for_model(model_logical)
@@ -1619,69 +1622,21 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
         _completion_kw["tools"] = _tools_req
 
     call_start_ts = time.monotonic()
-    stream = cast(
-        "litellm.CustomStreamWrapper",
-        await litellm.acompletion(**_completion_kw),  # pyright: ignore[reportUnknownMemberType] —— litellm 桩把 acompletion 标成 Union 返回，stream=True 时运行时恒为 CustomStreamWrapper
-    )
-
-    parts: List[str] = []
-    thinking_parts: List[str] = []
-    last_step_usage: Optional[Dict[str, Any]] = None
-    last_stream_usage_raw: Any = None
-    stream_finish_reason: Optional[str] = None
-    # 思考耗时：从调用开始到最后一片 thinking chunk 落地的 wall-clock 秒数。
-    # 对不思考的模型这里始终是 0；对思考模型大致等于"思考阶段耗时"。
-    last_thinking_ts: Optional[float] = None
-
-    async for chunk in stream:
-        try:
-            _u_raw = getattr(chunk, "usage", None)
-            if _u_raw is None and isinstance(chunk, dict):
-                _u_raw = chunk.get("usage")  # pyright: ignore[reportUnknownMemberType] —— litellm ModelResponseStream 自带的 .get() 桩未标注参数类型，第三方库限制
-            if _u_raw is not None:
-                last_stream_usage_raw = _u_raw
-            _pu = parse_usage_from_chunk_or_response(chunk)
-            if _pu:
-                last_step_usage = _pu
-
-            _pre_think_len = len(thinking_parts)
-            if hasattr(chunk, "choices") and chunk.choices:
-                choice = chunk.choices[0]
-                if getattr(choice, "finish_reason", None):
-                    stream_finish_reason = choice.finish_reason
-                delta = getattr(choice, "delta", None)
-                if delta is not None:
-                    c = getattr(delta, "content", None)
-                    if isinstance(c, str) and c:
-                        parts.append(c)
-                    for attr in ("reasoning_content", "thinking", "reasoning"):
-                        tv = getattr(delta, attr, None)
-                        if isinstance(tv, str) and tv:
-                            thinking_parts.append(tv)
-            elif isinstance(chunk, dict):
-                chunk = cast(Dict[str, Any], chunk)
-                choices3: List[Any] = chunk.get("choices") or []
-                for ch in choices3:
-                    if not isinstance(ch, dict):
-                        continue
-                    ch = cast(Dict[str, Any], ch)
-                    if ch.get("finish_reason"):
-                        stream_finish_reason = str(ch.get("finish_reason"))
-                    d = cast(Dict[str, Any], ch.get("delta") if isinstance(ch.get("delta"), dict) else {})
-                    c = d.get("content")
-                    if isinstance(c, str) and c:
-                        parts.append(c)
-                    _openai_sse_delta_append_thinking(d, thinking_parts)
-            if len(thinking_parts) > _pre_think_len:
-                last_thinking_ts = time.monotonic()
-        except Exception:
-            continue
-
-    subject_reply = "".join(parts).strip()
-    thinking_trace = "".join(thinking_parts).strip()
-    thinking_seconds = (
-        (last_thinking_ts - call_start_ts) if last_thinking_ts is not None else 0.0
-    )
+    result = ProbeCompletion()
+    stream_error: Optional[str] = None
+    try:
+        await collect_completion(_llm_stream_client, result, **_completion_kw)
+    except Exception as exc:
+        stream_error = safe_error(exc, _completion_kw)
+    subject_reply = result.accumulator.text.strip()
+    thinking_trace = result.accumulator.reasoning.strip()
+    thinking_seconds = result.thinking_seconds
+    last_stream_usage_raw = result.usage
+    last_step_usage = parse_usage_from_chunk_or_response({"usage": result.usage})
+    stream_finish_reason = result.finish_reason
+    if completion_evidence is not None:
+        completion_evidence.update(result.reasoning_evidence)
+        completion_evidence["finish_reason"] = stream_finish_reason
 
     # 兜底：部分代理的 Claude 转发会把 Anthropic 原生 thinking 块拍平成
     # 内联 <thinking>...</thinking> 文本塞回 content 流，reasoning 通道收不到东西，思考内容
@@ -1691,7 +1646,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
     _think_pair_re = re.compile(
         r"<(?:antml[: ])?thinking>(.*?)</(?:antml[: ])?thinking>", flags=re.DOTALL
     )
-    if subject_reply and _think_open_re.search(subject_reply):
+    if not market_id_of(model_logical).startswith(("siwc/", "codex/")) and subject_reply and _think_open_re.search(subject_reply):
         inline_thinks = _think_pair_re.findall(subject_reply)
         # 无闭合标签时（流被截断 / 模型还没收尾），把 <(antml:)?thinking> 之后全视作未结束思考
         if not inline_thinks:
@@ -1730,6 +1685,10 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
                     "subject_reply": subject_reply if subject_reply else "(空内容)",
                     "thinking": thinking_trace or None,
                     "finish_reason": stream_finish_reason,
+                    "tool_calls": result.tool_calls,
+                    "reasoning_kind": "summary" if market_id_of(model_logical).startswith(("siwc/", "codex/")) else "reasoning",
+                    "stream_error": stream_error,
+                    "reasoning_evidence": result.reasoning_evidence,
                 },
                 "context_cache": {
                     "dashscope_explicit_attempted": dashscope_explicit_attempted,
@@ -1742,6 +1701,8 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
             },
         )
 
+    if stream_error is not None:
+        raise RuntimeError(stream_error)
     return subject_reply, thinking_trace, thinking_seconds
 
 
@@ -1793,21 +1754,65 @@ def _vision_test_source_block(user_id: str) -> Dict[str, Any]:
     }
 
 
+def _admin_subscription_catalog(user_id: str) -> Dict[str, str]:
+    return {label: mid for label, mid in build_user_catalog_map(user_id).items()
+            if split_owner(mid)[0] == user_id and market_id_of(mid).startswith(("siwc/", "codex/"))}
+
+
+def _admin_check_model_owner(model_id: str, user_id: str) -> None:
+    owner, market = split_owner(model_id)
+    if owner is not None and owner not in (user_id, OFFICIAL_OWNER):
+        raise HTTPException(status_code=403, detail="Cannot use another user's model credentials")
+    if market.startswith(("siwc/", "codex/")) and (owner != user_id or model_id not in _admin_subscription_catalog(user_id).values()):
+        raise HTTPException(status_code=403, detail="Subscription model is not connected for this administrator")
+
+
+@router.post("/api/admin/vision-test/context-windows/refresh")
+async def admin_refresh_context_windows(
+    request: Dict[str, Any] = Body(...), user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """Query an existing provider directory, never call a completion or use another owner."""
+    raw_user = redis_client_user.get(f"user:{user_id}")
+    if not raw_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if json.loads(raw_user).get("id") not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    # Account selection is always the authenticated administrator. No delegated owner input.
+    if set(request) != {"provider"} or request.get("provider") != "siwc":
+        raise HTTPException(status_code=400, detail="请选择已接入的供应商目录渠道；不接受指定其他账号")
+    try:
+        return await asyncio.to_thread(refresh_platform_context_windows, user_id)
+    except siwc_tokens.SiwcAuthExpired as exc:
+        raise HTTPException(status_code=401, detail="ChatGPT 授权不可用，请在设置中重新连接；旧平台记录已保留") from exc
+    except Exception as exc:
+        # Upstream exception bodies can echo OAuth data. Never send them to the page/log.
+        logger.warning("Platform context directory query failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="供应商目录查询失败；旧平台记录已保留，请稍后重试") from exc
+
+
 @router.get("/api/admin/vision-test/catalog")
 async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id)):
-    """管理员：视觉测试用模型清单（与设置页全量 catalog 一致：静态 + 在线 flops）及当前测试图、裁判模型。"""
+    """管理员：能力测试模型清单（静态 + 在线 flops + 当前管理员的 SIWC/Codex）及当前测试图、裁判模型。"""
     key = f"user:{user_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="User not found")
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    catalog = filter_ui_hidden_models(build_all_models_catalog_map())
+    catalog = dict(build_all_models_catalog_map())
+    for label, mid in _admin_subscription_catalog(user_id).items():
+        base_label = label
+        n = 2
+        while label in catalog:
+            label = f"{base_label} ({n})"
+            n += 1
+        catalog[label] = mid
+    catalog = filter_ui_hidden_models(catalog)
     models: List[Dict[str, Any]] = []
     # 按 model_id 排序，使同一供应商（id 前缀）在列表中相邻；次键 label 仅作稳定排序
     for lab, mid in sorted(
         catalog.items(),
-        key=lambda x: (str(x[1]).lower(), str(x[0]).lower()),
+        key=lambda x: (market_id_of(str(x[1])).lower(), str(x[0]).lower()),
     ):
         caps = _get_model_vision_capabilities(mid)
         iu = caps["image_understanding"]
@@ -1820,6 +1825,8 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
             {
                 "label": lab,
                 "model_id": mid,
+                "platform_context_window": get_platform_context_record(mid),
+                "context_window_info": model_context_window_info(mid),
                 "supports_image_understanding": bool(iu.get("supports")),
                 "image_understanding_updated_at": iu.get("updated_at"),
                 "image_understanding_last_run_id": iu.get("last_run_id"),
@@ -1829,9 +1836,11 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
                 "supports_thinking": bool(th.get("supports")),
                 "thinking_updated_at": th.get("updated_at"),
                 "thinking_last_run_id": th.get("last_run_id"),
+                "thinking_evidence": th.get("evidence"),
                 "supports_thinking_adaptive": bool(ta.get("supports")),
                 "thinking_adaptive_updated_at": ta.get("updated_at"),
                 "thinking_adaptive_last_run_id": ta.get("last_run_id"),
+                "thinking_adaptive_unsupported": bool(ta.get("unsupported")),
                 "supports_thinking_disabled": bool(td.get("supports")),
                 "thinking_disabled_updated_at": td.get("updated_at"),
                 "thinking_disabled_last_run_id": td.get("last_run_id"),
@@ -1844,6 +1853,11 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         )
     return {
         "models": models,
+        "context_window_default_info": default_context_window_info(),
+        "context_window_query_channels": [{
+            "provider": "siwc", "label": "ChatGPT OAuth",
+            "connected": bool(siwc_tokens.get_public_status(user_id).get("connected")),
+        }],
         # 「查看源码」：静态模型表在本机仓库里的位置 + 本机执行端。前端在 Flops 内建浏览器里据此调
         # window.flops.showDocument 把文件在 Cocoder 打开（见 FlopsDesktop/docs/cobrowser-web-api.md）。
         "source": _vision_test_source_block(user_id),
@@ -1858,7 +1872,7 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
         "basic_text_user_prompt": FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT,
         "image_understanding_note": "未在 Redis 中记录过的分项视为不支持。完成对应测试（且未 skip_judge）后写入 flops:model_image_understanding（JSON：image_understanding / text_reading / thinking / thinking_adaptive / thinking_disabled / basic_text）。",
         "run_body_options": {
-            "test_kind": "image_understanding | text_reading | thinking_adaptive | thinking_disabled | basic_text（thinking_adaptive 跑易题+难题双调用，难题 reasoning ≥ 300 字且正文非空 = 支持 thinking；在此前提下 易题 < 300 字 OR 难题 ≥ 易题 × 5 = 支持 adaptive；两项一起持久化）",
+            "test_kind": "image_understanding | text_reading | thinking | thinking_adaptive | thinking_disabled | basic_text（SIWC/Codex thinking 单跑既有难题，以非空官方摘要或上游 encrypted_content 为证据；不支持 adaptive 则跳过。其它渠道 thinking_adaptive 跑易题+难题双调用，难题 reasoning ≥ 300 字且正文非空 = 支持 thinking；在此前提下 易题 < 300 字 OR 难题 ≥ 易题 × 5 = 支持 adaptive；两项一起持久化）",
             "simulate_full_agent_context": "bool，true 时注入与主对话相同的长 system + 当前管理员记忆/SOUL，并附带全量「已打开」工具包对应的 tools（用于复现 vision+tools 问题）",
             "save_llm_logs": "bool，默认 true；false 时不写入 logs/llm_logs_raw/admin_vision_test_*（仍返回 vision_test_run_id）",
         },
@@ -1880,7 +1894,22 @@ async def admin_vision_test_row_state(user_id: str = Depends(get_current_user_id
     user = json.loads(redis_client_user.get(key))
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    return {"models": _load_all_admin_vision_row_states()}
+    own_subscriptions = set(_admin_subscription_catalog(user_id).values())
+    models: Dict[str, Any] = {}
+    for mid, state in _load_all_admin_vision_row_states().items():
+        if split_owner(mid)[0] not in (None, user_id, OFFICIAL_OWNER):
+            continue
+        if market_id_of(mid).startswith(("siwc/", "codex/")):
+            if mid not in own_subscriptions:
+                continue
+            if "adaptive" not in supported_strengths_for_model(mid):
+                state = {**state, "thinkingBoth": {"status": "done", "data": {
+                    "ok": True, "model_id": mid, "vision_test_kind": "thinking_adaptive",
+                    "pass": None, "unsupported": True,
+                    "reason": "目录未声明 adaptive 档位，不支持（跳过）；普通思考单独验证。",
+                }}}
+        models[mid] = state
+    return {"models": models}
 
 
 @router.post("/api/admin/vision-test/run")
@@ -1922,12 +1951,18 @@ async def _admin_vision_test_run_impl(
     model_logical = str(b.get("model_id") or "").strip()
     if not model_logical:
         raise HTTPException(status_code=400, detail="model_id is required")
+    _admin_check_model_owner(model_logical, user_id)
     test_kind = str(b.get("test_kind") or "image_understanding").strip()
     if test_kind not in _VISION_TEST_KINDS:
         raise HTTPException(
             status_code=400,
-            detail="test_kind must be image_understanding / text_reading / thinking_adaptive / thinking_disabled / basic_text",
+            detail="test_kind must be image_understanding / text_reading / thinking / thinking_adaptive / thinking_disabled / basic_text",
         )
+    is_summary_subscription = market_id_of(model_logical).startswith(("siwc/", "codex/"))
+    if test_kind == "thinking" and not is_summary_subscription:
+        # Ordinary channels retain their existing two-prompt thinking/adaptive test.
+        test_kind = "thinking_adaptive"
+    thinking_strength: Optional[str] = None
     skip_judge = bool(b.get("skip_judge"))
     simulate_full = bool(b.get("simulate_full_agent_context") or b.get("simulate_agent_context"))
     _save_raw = b.get("save_llm_logs")
@@ -1942,14 +1977,42 @@ async def _admin_vision_test_run_impl(
         _safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_logical).strip("_") or "model"
         click_batch_id = f"{_safe_model}_{datetime.now().strftime('%Y%m%d%H%M')}"
 
-    if test_kind == "text_reading":
+    if is_summary_subscription and test_kind in ("thinking_adaptive", "thinking_disabled"):
+        mode = "adaptive" if test_kind == "thinking_adaptive" else "disabled"
+        if mode not in supported_strengths_for_model(model_logical):
+            return {
+                "ok": True, "model_id": model_logical, "vision_test_kind": test_kind,
+                "vision_test_run_id": vt_run_id, "pass": None, "judge": None,
+                "unsupported": True,
+                "reason": f"目录未声明 {mode} 档位，不支持（跳过）；普通思考单独验证。",
+                **_vision_capability_skip_response(test_kind, f"unsupported_thinking_mode: {mode}"),
+            }
+
+    if is_summary_subscription and test_kind == "thinking":
+        declared = supported_strengths_for_model(model_logical)
+        thinking_strength = next((e for e in ("high", "medium", "low", "minimal", "xhigh", "max") if e in declared), None)
+        if thinking_strength is None:
+            return {
+                "ok": True, "model_id": model_logical, "vision_test_kind": test_kind,
+                "vision_test_run_id": vt_run_id, "pass": None, "judge": None,
+                "unsupported": True, "reason": "目录未声明可用的正 reasoning effort，跳过本次验证。",
+                **_vision_capability_skip_response(test_kind, "unsupported_thinking_mode: positive effort"),
+            }
+
+    if test_kind == "thinking":
+        image_url = ""
+        user_prompt = FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT
+        rubric = ""
+        cap_branch = "thinking"
+        judge_goal = ""
+    elif test_kind == "text_reading":
         image_url = FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL
         user_prompt = FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT
         rubric = FLOPS_VISION_TEST_TEXT_READING_RUBRIC
         cap_branch = "text_reading"
         judge_goal = "请判断被测模型是否合格（被测回复是否覆盖基准中的全部 7 条记录且金额等数字正确）。"
     elif test_kind == "thinking_adaptive":
-        # 易题 + 难题双调用：难题 reasoning ≥ 500 字 → 支持 thinking；同时易题 < 300 字 → 支持 adaptive。
+        # 其它渠道保留既有易题 + 难题双调用与 300 字 / 5 倍判据。
         # 两个能力同一个测试推断，分别持久化到 supports_thinking / supports_thinking_adaptive。
         image_url = ""
         user_prompt = FLOPS_VISION_TEST_THINKING_USER_PROMPT
@@ -1987,13 +2050,13 @@ async def _admin_vision_test_run_impl(
     except Exception as exc:
         return {
             "ok": False,
-            "error": f"解析模型参数失败: {exc}",
+            "error": f"解析模型参数失败: {safe_error(exc)}",
             "model_id": model_logical,
             "vision_test_kind": test_kind,
             **_vision_capability_skip_response(test_kind, "model_resolve_failed"),
         }
 
-    safe_kw = {k: v for k, v in (lm_kw or {}).items() if k != "api_key"}
+    safe_kw = safe_parameters(lm_kw)
     tools_for_llm: Optional[List[Dict[str, Any]]] = None
     agent_meta: Optional[Dict[str, Any]] = None
     admin_uid = str(user.get("id") or user_id or "").strip()
@@ -2031,7 +2094,9 @@ async def _admin_vision_test_run_impl(
         force_thinking_mode = "disabled"
 
     # 给前端展示用的 thinking 参数预览（与实际下发到 litellm 的一致）。
-    if force_thinking_mode:
+    if thinking_strength is not None:
+        thinking_kw_preview = thinking_kwargs_smart(model_logical, user_strength=thinking_strength)
+    elif force_thinking_mode:
         thinking_kw_preview = thinking_kwargs_force(model_logical, force_thinking_mode)
     else:
         thinking_kw_preview = thinking_kwargs_for_model(model_logical)
@@ -2054,6 +2119,7 @@ async def _admin_vision_test_run_impl(
     thinking_seconds = 0.0
     adaptive_easy_run_id = ""
     adaptive_hard_run_id = ""
+    completion_evidence: Dict[str, Any] = {}
     try:
         with llm_proxy_env_for_model(model_logical):
             if test_kind == "thinking_adaptive":
@@ -2154,6 +2220,8 @@ async def _admin_vision_test_run_impl(
                     simulate_full_agent_context=simulate_full,
                     save_llm_logs=save_llm_logs,
                     force_thinking_mode=force_thinking_mode,
+                    thinking_strength=thinking_strength,
+                    completion_evidence=completion_evidence,
                     click_batch_id=click_batch_id,
                 )
     except Exception as exc:
@@ -2161,7 +2229,7 @@ async def _admin_vision_test_run_impl(
         # "Reasoning is mandatory for this endpoint and cannot be disabled."、DeepSeek/部分
         # o-series 类似措辞）—— 这本身就是"关不掉思考"的有效结论，应持久化为
         # supports_thinking_disabled = False，而不是当基础设施失败放掉。
-        _exc_lower = str(exc).lower()
+        _exc_lower = safe_error(exc).lower()
         _mandatory_thinking = any(p in _exc_lower for p in (
             "reasoning is mandatory",
             "reasoning cannot be disabled",
@@ -2192,7 +2260,7 @@ async def _admin_vision_test_run_impl(
                 "litellm_model": lm_model,
                 "litellm_kwargs_preview": safe_kw,
                 "thinking_kwargs": thinking_kw_preview,
-                "via": "litellm.acompletion vision (stream=True)",
+                "via": "Flops LLMStreamClient.acompletion vision (stream=True)",
                 "simulate_full_agent_context": simulate_full,
                 "agent_context_meta": agent_meta,
                 "tools_in_request": len(tools_for_llm) if tools_for_llm else 0,
@@ -2206,11 +2274,11 @@ async def _admin_vision_test_run_impl(
                 "pass": False,
                 "judge": {
                     "pass": False,
-                    "reason": f"[{test_kind}] 上游声明不支持图像输入：{str(exc)[:240]}",
+                    "reason": f"[{test_kind}] 上游声明不支持图像输入：{safe_error(exc)[:240]}",
                     "judge_litellm_model": "built-in (upstream-rejected image input)",
                 },
                 "upstream_no_image_support": True,
-                "error": str(exc),
+                "error": safe_error(exc),
                 **_vision_capability_ok_response(test_kind, _flat),
             }
         if test_kind == "thinking_disabled" and _mandatory_thinking:
@@ -2223,7 +2291,7 @@ async def _admin_vision_test_run_impl(
                 "litellm_model": lm_model,
                 "litellm_kwargs_preview": safe_kw,
                 "thinking_kwargs": thinking_kw_preview,
-                "via": "litellm.acompletion vision (stream=True)",
+                "via": "Flops LLMStreamClient.acompletion vision (stream=True)",
                 "simulate_full_agent_context": simulate_full,
                 "agent_context_meta": agent_meta,
                 "tools_in_request": len(tools_for_llm) if tools_for_llm else 0,
@@ -2237,11 +2305,11 @@ async def _admin_vision_test_run_impl(
                 "pass": False,
                 "judge": {
                     "pass": False,
-                    "reason": f"[disabled] 上游显式拒绝关闭思考：{str(exc)[:240]}",
+                    "reason": f"[disabled] 上游显式拒绝关闭思考：{safe_error(exc)[:240]}",
                     "judge_litellm_model": "built-in (upstream-mandated reasoning)",
                 },
                 "upstream_thinking_mandatory": True,
-                "error": str(exc),
+                "error": safe_error(exc),
                 **_vision_capability_ok_response(test_kind, _flat),
             }
         # 基础设施级失败（403 region-locked / 5xx / 网络错误 / litellm.UnsupportedParamsError 等）：
@@ -2251,8 +2319,8 @@ async def _admin_vision_test_run_impl(
             "model_id": model_logical,
             "litellm_model": lm_model,
             "litellm_kwargs_preview": safe_kw,
-            "error": str(exc),
-            "via": "litellm.acompletion vision (stream=True)",
+            "error": safe_error(exc),
+            "via": "Flops LLMStreamClient.acompletion vision (stream=True)",
             "simulate_full_agent_context": simulate_full,
             "agent_context_meta": agent_meta,
             "tools_in_request": len(tools_for_llm) if tools_for_llm else 0,
@@ -2260,7 +2328,7 @@ async def _admin_vision_test_run_impl(
             "vision_test_kind": test_kind,
             "image_url": image_url,
             "llm_logs_saved": save_llm_logs,
-            **_vision_capability_skip_response(test_kind, f"call_failed: {str(exc)[:160]}"),
+            **_vision_capability_skip_response(test_kind, f"call_failed: {safe_error(exc)[:160]}"),
         }
 
     _n_tools = len(tools_for_llm) if tools_for_llm else 0
@@ -2278,14 +2346,17 @@ async def _admin_vision_test_run_impl(
         "image_url": image_url,
         "subject_reply": subject_reply if subject_reply else "(空内容)",
         "thinking": thinking_trace or None,
+        "reasoning_kind": "summary" if market_id_of(model_logical).startswith(("siwc/", "codex/")) else "reasoning",
         "thinking_seconds": round(thinking_seconds, 2),
+        "reasoning_evidence": {k: v for k, v in completion_evidence.items() if k != "finish_reason"},
+        "finish_reason": completion_evidence.get("finish_reason"),
         "simulate_full_agent_context": simulate_full,
         "agent_context_meta": agent_meta,
         "tools_in_request": _n_tools,
         "via": (
-            f"litellm.acompletion vision (stream=True, full_agent_context, tools={_n_tools})"
+            f"Flops LLMStreamClient.acompletion vision (stream=True, full_agent_context, tools={_n_tools})"
             if simulate_full
-            else "litellm.acompletion vision (stream=True, no tools)"
+            else "Flops LLMStreamClient.acompletion vision (stream=True, no tools)"
         ),
     }
     if test_kind == "thinking_adaptive":
@@ -2326,6 +2397,28 @@ async def _admin_vision_test_run_impl(
         out["pass"] = None
         out["judge"] = None
         out.update(_vision_capability_skip_response(test_kind, "skip_judge"))
+        return out
+
+    if test_kind == "thinking":
+        evidence = out["reasoning_evidence"]
+        summary_chars = int(evidence.get("reasoning_summary_chars", 0))
+        encrypted_chars = int(evidence.get("encrypted_content_chars", 0))
+        ok = bool(thinking_strength and (summary_chars > 0 or encrypted_chars > 0))
+        out["pass"] = ok
+        out["judge"] = {
+            "pass": ok,
+            "reason": (
+                f"目录支持 {thinking_strength}；正常完成，返回思考摘要 {summary_chars} 字符 / 上游加密推理 {encrypted_chars} 字符。"
+                "非空摘要或加密内容满足普通思考验证；摘要不等于隐藏推理全文。"
+                if ok else
+                "本次正常完成，但未观测到非空思考摘要或上游 encrypted_content，证据不足，未通过本次验证；不代表模型没有思考。"
+            ),
+            "judge_litellm_model": "built-in (subscription reasoning evidence)",
+        }
+        flat = _persist_vision_capability(
+            model_logical, "thinking", ok, vision_test_run_id=vt_run_id, evidence=evidence,
+        )
+        out.update(_vision_capability_ok_response(test_kind, flat))
         return out
 
     # 上游可达但产出彻底为空（既无正文也无思考）：当作基础设施问题，不更新能力画像。
@@ -2449,15 +2542,19 @@ async def _admin_vision_test_run_impl(
 
     # thinking_disabled：判定反转—reasoning_content 为空 AND subject_reply 非空 = pass
     if test_kind == "thinking_disabled":
-        has_thinking = bool((thinking_trace or "").strip())
+        encrypted_chars = int(completion_evidence.get("encrypted_content_chars", 0)) if is_summary_subscription else 0
+        has_thinking = bool((thinking_trace or "").strip()) or encrypted_chars > 0
         has_reply = bool((subject_reply or "").strip())
         ok = (not has_thinking) and has_reply
         if not has_reply:
             reason = "[disabled] subject_reply 为空，关思考请求可能被供应商拒绝"
         elif has_thinking:
-            reason = f"[disabled] 仍输出了 {len(thinking_trace or '')} 字符的 reasoning_content，未真正关闭"
+            reason = f"[disabled] 仍输出了 {len(thinking_trace or '')} 字符思考内容 / {encrypted_chars} 字符上游加密推理，未通过关闭验证"
         else:
-            reason = f"[disabled] 已成功关闭思考，仅输出 {len(subject_reply or '')} 字符正文"
+            reason = (
+                f"[disabled] 目录支持 none，正常完成且未观测到摘要或上游加密推理；输出 {len(subject_reply or '')} 字符正文"
+                if is_summary_subscription else f"[disabled] 已成功关闭思考，仅输出 {len(subject_reply or '')} 字符正文"
+            )
         out["pass"] = ok
         out["judge"] = {
             "pass": ok,
@@ -2508,18 +2605,17 @@ async def _admin_vision_test_run_impl(
             user_prompt,
             rubric,
             judge_goal=judge_goal,
-            click_batch_id=click_batch_id,
+            click_batch_id=click_batch_id if save_llm_logs else None,
             judge_run_id=vt_run_id,
             test_kind=test_kind,
+            admin_user_id=admin_uid,
         )
     except Exception as exc:
-        out["pass"] = False
-        out["judge_error"] = str(exc)
+        out["judge_error"] = safe_error(exc)
         out["judge"] = None
-        _flat = _persist_vision_capability(
-            model_logical, cap_branch, False, vision_test_run_id=vt_run_id
-        )
-        out.update(_vision_capability_ok_response(test_kind, _flat))
+        out["ok"] = False
+        out["pass"] = None
+        out.update(_vision_capability_skip_response(test_kind, "judge_failed"))
         return out
 
     out["judge"] = judge

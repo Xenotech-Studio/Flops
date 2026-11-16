@@ -414,6 +414,7 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
         return (litellm_model, {
             "api_key": api_key,
             siwc_stream.FLOPS_BACKEND_KWARG: siwc_stream.SIWC_BACKEND,
+            "siwc_output_limit": siwc_tokens.model_metadata(model_id).get("max_output_tokens"),
         })
     if _is_flops_resource_model(mid):
         rest = _flops_resource_ollama_name(mid)
