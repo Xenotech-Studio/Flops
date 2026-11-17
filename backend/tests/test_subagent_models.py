@@ -250,7 +250,7 @@ def test_subagent_schema_registration_and_start_continue_roundtrip():
                   and any(isinstance(x, ast.Constant) and x.value == "subagent_list_models" for x in ast.walk(n))
                   and any(isinstance(k, ast.Constant) and k.value == "function" for k in n.keys))
     props = schema["function"]["parameters"]["properties"]
-    assert props["agent_type"]["enum"] == ["claude", "cursor", "codex", "flops"]
+    assert props["agent_type"]["enum"] == ["claude", "cursor", "codex", "agy", "flops"]
     assert set(props) == {"agent_type", "device_id", "cwd", "refresh"}
     domain = next(n for n in tree.body if isinstance(n, ast.Assign)
                   and any(isinstance(t, ast.Name) and t.id == "LOCAL_EXECUTOR_TOOLS_BY_DOMAIN" for t in n.targets))
