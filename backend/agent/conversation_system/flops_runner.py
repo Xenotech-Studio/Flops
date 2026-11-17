@@ -36,7 +36,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple, Set, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple, Set, cast
 
 from agent.conversation_system.tool_repeat_guard import repeated_tail_tool, TOOL_REPEAT_LIMIT
 from infra import redis_clients
@@ -156,12 +156,15 @@ from agent.conversation_system.compress import (
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
     combined_projection_decision_tokens,
+    context_compress_enabled,
     context_wire_safe_tokens,
     emergency_trim_wire_messages,
     estimate_tokens,
     repair_stale_context_summary,
     prepare_context_projection,
+    run_manual_compaction_exclusive,
     schedule_async_compaction_if_idle,
+    translate_compaction_outcome,
     verbatim_hard_max_tokens,
 )
 from agent.conversation_system.context_token_telemetry import (
@@ -1269,6 +1272,20 @@ class FlopsRunner(Runner):
         self.primary_cc = len(_sys_content)
         self.primary_tok = estimate_tokens(_sys_content)
         return _sys_content
+
+    async def prepare_compaction_overhead(self, main_model: str) -> Tuple[str, List[Any]]:
+        """供手动压缩编排复用 Runner 的唯一 system 与可见工具计量入口。"""
+        self.model_for_user = main_model
+        self.main_model_for_compress = main_model
+        op, sk, eff, online, _ = self._step_tool_facts()
+        sys_content = await self._build_system_prompt_content(op, sk, eff, online)
+        self._step_system_content = sys_content
+        self.available_tools = self.visible_tools()
+        tools_list: List[Any] = self.available_tools or []
+        tools_json = json.dumps(tools_list, ensure_ascii=False, separators=(",", ":"))
+        self.tools_cc = len(tools_json)
+        self.tools_tok = estimate_tokens(tools_json)
+        return sys_content, tools_list
 
     @override
     def available_capabilities(self) -> Set[str]:
@@ -4476,3 +4493,235 @@ def _estimate_chat_tools_schema_l1_sizes(
     except Exception as exc:
         logger.debug("context_projection_l1 tools schema size estimate failed: %s", exc)
         return None
+
+
+async def execute_manual_compaction(
+    *,
+    runtime: Any,
+    user_id: str,
+    conversation_id: str,
+    request_id: str,
+    keys: Optional[Mapping[str, Any]] = None,
+    is_run_active_fn: Optional[Callable[[], Awaitable[bool]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """手动立即压缩编排：复用 Runner 的真实 system/tools 固定开销、互斥槽位与代际 CAS 持久化。
+
+    不创建 Run、不追加消息、不自动开启请求录制；失败或无可压缩内容时原代际与原始消息均不变。
+    """
+    from . import context_policy
+    from .data import hybrid_store
+    from flops_agent.engine.stable_compaction import STATE_KEY
+
+    session = await runtime.load_session(
+        conversation_id,
+        owner_id=user_id,
+        keys=keys,
+        create_if_missing=False,
+    )
+    if session is None or not session.meta:
+        return None
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    session.meta["messages"] = session.messages
+    msg_count = len(session.messages)
+
+    def _state_snapshot() -> Tuple[Optional[int], Optional[str], Optional[str], Optional[int]]:
+        st_raw = session.meta.get(STATE_KEY)
+        st = cast(Dict[str, Any], st_raw) if isinstance(st_raw, dict) else {}
+        gen_raw = st.get("generation")
+        gen = int(gen_raw) if isinstance(gen_raw, int) and not isinstance(gen_raw, bool) else None
+        reason_raw = st.get("reason")
+        reason = str(reason_raw) if isinstance(reason_raw, str) and reason_raw else None
+        aid_raw = session.meta.get("active_context_summary_id")
+        aid = str(aid_raw).strip() if isinstance(aid_raw, str) and aid_raw.strip() else None
+        covers: Optional[int] = None
+        sums_raw = session.meta.get("context_summaries")
+        if aid and isinstance(sums_raw, list):
+            for rec in cast(List[Any], sums_raw):
+                if isinstance(rec, dict) and cast(Dict[str, Any], rec).get("id") == aid:
+                    cee = cast(Dict[str, Any], rec).get("covers_exclusive_end")
+                    if isinstance(cee, int) and not isinstance(cee, bool):
+                        covers = cee
+                    break
+        return gen, reason, aid, covers
+
+    if not context_compress_enabled():
+        if context_policy.ENABLED:
+            try:
+                await asyncio.to_thread(context_policy.refresh, user_id, conversation_id, session.meta)
+            except Exception:
+                pass
+        gen, reason, aid, covers = _state_snapshot()
+        res = translate_compaction_outcome("disabled", message_count=msg_count)
+        res.update(
+            detail=res["message"],
+            conversation_id=conversation_id,
+            generation=gen,
+            trigger_reason=reason,
+            active_context_summary_id=aid,
+            covers_exclusive_end=covers,
+        )
+        return res
+
+    if msg_count < 2:
+        if context_policy.ENABLED:
+            try:
+                await asyncio.to_thread(context_policy.refresh, user_id, conversation_id, session.meta)
+            except Exception:
+                pass
+        gen, reason, aid, covers = _state_snapshot()
+        res = translate_compaction_outcome("skip:not_needed", message_count=msg_count)
+        res.update(
+            detail=res["message"],
+            conversation_id=conversation_id,
+            generation=gen,
+            trigger_reason=reason,
+            active_context_summary_id=aid,
+            covers_exclusive_end=covers,
+        )
+        return res
+
+    runner = FlopsRunner(runtime=runtime, session=session, query=None, run=cast(Any, None))
+    runner.user_id = user_id
+    runner.conversation_id = conversation_id
+    runner.conv_key = conv_key
+    runner.request_id = request_id
+    runner.chat_messages = session.messages
+    runner.keys = keys
+
+    _r = redis_clients.redis_client_user
+    bound_agent, _ = resolve_conversation_bound_agent_id(
+        _r, user_id, conversation_id, session.meta, redis_key=conv_key,
+    )
+    runner.bound_agent = bound_agent
+    main_model = get_conversation_model(user_id, session.meta) or str(session.meta.get("model") or "")
+    _sys_text, _tools_list = await runner.prepare_compaction_overhead(main_model)
+
+    outcome = await run_manual_compaction_exclusive(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        redis_client=_r,
+        redis_key=conv_key,
+        main_model_id=main_model,
+        primary_system_l1_chars=runner.primary_cc,
+        tools_schema_l1_chars=runner.tools_cc,
+        primary_system_l1_tokens=runner.primary_tok,
+        tools_schema_l1_tokens=runner.tools_tok,
+        request_id=request_id,
+    )
+
+    if context_policy.ENABLED:
+        try:
+            await asyncio.to_thread(context_policy.refresh, user_id, conversation_id, session.meta)
+        except Exception:
+            pass
+    else:
+        from .compress import refresh_compaction_state_from_redis
+        refresh_compaction_state_from_redis(_r, conv_key, session.meta)
+
+    summaries = await asyncio.to_thread(hybrid_store.list_conv_compactions, conversation_id)
+    if summaries:
+        session.meta["context_summaries"] = summaries
+
+    res = translate_compaction_outcome(outcome, message_count=msg_count)
+    gen, reason, aid, covers = _state_snapshot()
+    res.update(
+        conversation_id=conversation_id,
+        generation=gen,
+        trigger_reason=reason,
+        active_context_summary_id=aid,
+        covers_exclusive_end=covers,
+    )
+    if not res["ok"]:
+        res["detail"] = res["message"]
+        return res
+
+    # 成功提交新代际后：仅当本对话未在期间新起 run 且历史条数一致时，刷新展示快照（投影 + 上下文环）。
+    proj_l1: Dict[str, Any] = await asyncio.to_thread(
+        build_context_projection_l1_for_api,
+        {**session.meta, "messages": session.messages},
+        primary_system_l1_chars=runner.primary_cc,
+        tools_schema_l1_chars=runner.tools_cc,
+        primary_system_l1_tokens=runner.primary_tok,
+        tools_schema_l1_tokens=runner.tools_tok,
+        model_id=main_model,
+    )
+    proj_snap = {k: v for k, v in proj_l1.items() if k != "plaintext_available"}
+    proj_snap["as_of"] = datetime.now().isoformat()
+    proj_l1["plaintext_available"] = True
+    proj_l1["as_of"] = proj_snap["as_of"]
+
+    anchor = context_usage.saved_anchor(session.meta, user_id, conversation_id)
+    prev_obs_raw = session.meta.get(context_usage.SNAPSHOT_KEY)
+    prev_obs = cast(Dict[str, Any], prev_obs_raw) if isinstance(prev_obs_raw, dict) else {}
+    projection_unverified = bool(prev_obs.get("requires_final_wire"))
+    wire = await asyncio.to_thread(
+        context_usage.project_display_wire,
+        session.meta,
+        session.messages,
+        model_id=main_model,
+        system=_sys_text,
+        tools=_tools_list,
+        primary_tokens=int(runner.primary_tok or 0),
+        tools_tokens=int(runner.tools_tok or 0),
+        backfill=True,
+        pending=False,
+        primary_chars=int(runner.primary_cc or 0),
+        tools_chars=int(runner.tools_cc or 0),
+        projection_model=main_model,
+        inject_zwsp=False,
+    )
+    usage_snap = await asyncio.to_thread(
+        context_usage.build_snapshot,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        model_id=main_model,
+        run_id="",
+        request_id=request_id,
+        step=0,
+        meta=session.meta,
+        messages=session.messages,
+        wire=wire,
+        tools=_tools_list,
+        anchor=anchor,
+        streaming=False,
+        projection_unverified=projection_unverified,
+    )
+    usage_snap["requires_final_wire"] = projection_unverified
+
+    concurrent_run = await is_run_active_fn() if is_run_active_fn is not None else False
+    db = getattr(runtime, "database", None)
+    if not concurrent_run and db is not None:
+        stored_count = await asyncio.to_thread(
+            functools.partial(db.count_messages, conversation_id, owner_id=user_id),
+        )
+        if stored_count == len(session.messages):
+            session.meta["context_projection_snapshot"] = proj_snap
+            session.meta[context_usage.SNAPSHOT_KEY] = usage_snap
+            await asyncio.to_thread(
+                functools.partial(
+                    db.patch_meta,
+                    conversation_id,
+                    {
+                        "active_context_summary_id": aid,
+                        "context_projection_snapshot": proj_snap,
+                        context_usage.SNAPSHOT_KEY: usage_snap,
+                    },
+                    owner_id=user_id,
+                ),
+            )
+
+    public_usage = context_usage.context_usage_for_api(
+        {**session.meta, "messages": session.messages, "message_count": len(session.messages)},
+        user_id=user_id,
+        conversation_id=conversation_id,
+        selected_model_id=main_model,
+        snapshot=usage_snap,
+        live=True,
+    )
+    res.update(
+        context_summaries=session.meta.get("context_summaries") or [],
+        context_projection_l1=proj_l1,
+        context_usage=public_usage,
+    )
+    return res

@@ -103,29 +103,71 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
                           fixed_overhead_tokens=fixed_overhead_tokens)
 
 
-def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_tokens: int) -> dict[str, Any] | None:
+def _classify_summary_exception(exc: BaseException, model_id: str = "") -> str:
+    """Map summary LLM failures to fixed, content-free reason identifiers."""
+    text = str(exc or "")
+    low = text.lower()
+    if isinstance(exc, RuntimeError) and "no api key" in low:
+        return "missing_api_key"
+    if isinstance(exc, RuntimeError) and "context summary incomplete" in low:
+        return "summary_incomplete"
+    if any(
+        token in low
+        for token in (
+            "context_length_exceeded",
+            "maximum context length",
+            "prompt is too long",
+            "input is too long",
+            "too many tokens",
+            "exceeds the context window",
+            "context window",
+            "token limit",
+        )
+    ):
+        return "summary_context_overflow"
+    from agent.llm_system import error_reporting
+    _msg, category = error_reporting.classify_user_facing_error(text, model_id)
+    if category == error_reporting.CATEGORY_AUTH:
+        return "provider_auth_error"
+    if category == error_reporting.CATEGORY_RATE_LIMIT:
+        return "provider_rate_limit"
+    if category == error_reporting.CATEGORY_TIMEOUT:
+        return "provider_timeout"
+    if category == error_reporting.CATEGORY_PROVIDER_5XX:
+        return "provider_unavailable"
+    if category in (error_reporting.CATEGORY_REGION, error_reporting.CATEGORY_NOT_ALLOWED):
+        return "provider_request_rejected"
+    return "context_generation_error"
+
+
+def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_tokens: int,
+         force: bool = False) -> dict[str, Any] | None:
     from . import compress
     try:
         return stable.plan(*compress.context_policy_config(), _prepared(conversation),
             _active(conversation), conversation[stable.STATE_KEY], format_metadata=format_message_metadata,
-            window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0, fixed_overhead_tokens=fixed_overhead_tokens)
+            window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
+            fixed_overhead_tokens=fixed_overhead_tokens, force=force)
     except stable.ProjectionFailure as exc:
         logger.warning("context generation planning refused: %s", exc)
         return None
 
 
 def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str, redis_key: str,
-            main_model_id: str, request_id: str, fixed_overhead_tokens: int) -> str:
+            main_model_id: str, request_id: str, fixed_overhead_tokens: int,
+            force: bool = False, trigger_reason: str = "context_threshold") -> str:
     from . import compress
     from agent.llm_system.request_capture import summary_scope
+    config, policy = compress.context_policy_config()
+    if not policy.enabled:
+        return "disabled"
     ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
     state: dict[str, Any] = conversation[stable.STATE_KEY]
-    config, policy = compress.context_policy_config()
     messages = _prepared(conversation)
     try:
         planned = stable.plan(config, policy, messages, _active(conversation), state,
             format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
-            fixed_overhead_tokens=fixed_overhead_tokens)
+            fixed_overhead_tokens=fixed_overhead_tokens, force=force)
         if planned is None:
             return "skip:not_needed"
         transcript = stable.summary_transcript(config, messages, state, planned,
@@ -141,9 +183,11 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             raise stable.ProjectionFailure("summary_input_budget_exceeded")
         summary_trace = {**stable.trace(state), "purpose": "context_summary",
                          "candidate_generation": int(state["generation"]) + 1,
-                         "trigger_reason": "context_threshold", "source_message_count": len(messages)}
+                         "trigger_reason": trigger_reason, "source_message_count": len(messages)}
+        raw_envelope = conversation.get("k_conv_blob")
+        key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
         with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id,
-                           projection={"context_policy_v1": summary_trace}):
+                           projection={"context_policy_v1": summary_trace}, key_envelope=key_envelope):
             summary = compress.call_context_summary(user_prompt, main_model_id)
         if not summary or len(summary) < 80:
             return "skip:empty_summary"
@@ -166,7 +210,8 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         stable.validate_history(state, latest_messages)
         candidate = stable.next_generation(config, policy, latest_messages, state, record,
             format_metadata=format_message_metadata, target_tokens=int(planned["target_tokens"]),
-            fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]))
+            fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]),
+            reason=trigger_reason)
         # CAS rejects concurrent compaction; the re-read above includes arrivals
         # during summarization. Later arrivals still pass the final request guard.
         if not persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate, record):
@@ -177,5 +222,6 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         # Reasons are fixed identifiers, never transcripts or provider exception text.
         return f"skip:{exc}"
     except Exception as exc:
-        logger.warning("context generation failed (%s); previous generation retained", type(exc).__name__)
-        return "skip:context_generation_error"
+        reason_code = _classify_summary_exception(exc, main_model_id)
+        logger.warning("context generation failed (%s:%s); previous generation retained", type(exc).__name__, reason_code)
+        return f"skip:{reason_code}"

@@ -217,3 +217,24 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 增量数字和供应商 input usage 校正；隐藏 reasoning output usage 不当作保留历史叠加。
 完整 display projection 仅在请求或已保存步骤边界生成，同一边界复用；工具批次中途不重算。
 请求边界复用已有 final-wire estimate，统计故障保持旁路，未知值为 null 而非零。
+
+### 手动立即压缩端点
+
+`POST /api/conversations/{conversation_id}/compact`（`Authorization: Bearer <access_token>`，
+`Depends(get_current_user_id)`；返回 `Cache-Control: no-store`）：
+
+- 请求体（JSON，可选为空对象）：`{"k_conv_wire"?: "...", "k_agent_wire"?: "..."}`。加密对话与绑定加密
+  Agent 沿用 `unwrap_request_keys` 解包到本请求 `contextvar`，`finally` 立即清除；不落盘密钥、不写正文日志、
+  不自动开启请求录制、不创建对话 run 或追加消息。
+- 语义：跳过自动百分比触发阈值（`force=True`），其余保尾下限、工具配对、工具/图片代际降档、摘要输入字符上限、
+  质量门、压后目标预算与 SQLite CAS 原子提交与自动压缩完全一致；代际状态与采集标签记 `reason` / `trigger_reason`
+  为 `manual_compaction`。
+- 响应与状态码：
+  - `200`（`status="compacted"`, `ok=true`, `compacted=true`）：返回新 `generation`、`active_context_summary_id`、
+    `covers_exclusive_end`、`context_summaries`、`context_projection_l1` 与 `context_usage`。
+  - `200`（`status="noop"`, `ok=false`, `compacted=false`）：消息不足或全部位于保尾范围内（`not_needed` /
+    `irreducible_tail_floor` / `disabled`），旧代际保持不变。
+  - `409`（`status="conflict"`）：当前会话存在活跃 `chat_v2` run（`run_active`）或进行中的压缩任务
+    （`compaction_in_progress` / `concurrent_generation`）。
+  - `422` / `502`（`status="failed"`）：摘要输入超限（`summary_input_budget_exceeded` / `summary_context_overflow`）、
+    质量门拒绝、预算不可达或模型调用错误，旧代际与原始消息均不变。跨用户或不存在返回 `404`。

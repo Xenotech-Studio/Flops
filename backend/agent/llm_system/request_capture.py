@@ -130,7 +130,14 @@ def capture_compaction_schedule(function: Callable[..., Any]) -> Any:
 
 
 @contextmanager
-def summary_scope(*, redis_key: str, request_id: str, model: str, projection: dict[str, Any] | None = None) -> Generator[None, None, None]:
+def summary_scope(
+    *,
+    redis_key: str,
+    request_id: str,
+    model: str,
+    projection: dict[str, Any] | None = None,
+    key_envelope: str | None = None,
+) -> Generator[None, None, None]:
     parts = redis_key.split(":", 2)
     inherited = _scope.get()
     if len(parts) != 3 or parts[0] != "conversation":
@@ -139,11 +146,12 @@ def summary_scope(*, redis_key: str, request_id: str, model: str, projection: di
         return
     user, conversation = parts[1:]
     same = inherited is not None and (inherited.user_id, inherited.conversation_id) == (user, conversation)
+    resolved_envelope = key_envelope if key_envelope is not None else (inherited.key_envelope if same and inherited else None)
     context = CaptureContext(user, conversation, model,
                              inherited.run_id if same and inherited else None, request_id,
                              inherited.step if same and inherited else None, purpose="context_summary",
                              projection=projection or (inherited.projection if same and inherited else {}),
-                             key_envelope=inherited.key_envelope if same and inherited else None)
+                             key_envelope=resolved_envelope)
     with scope(context if owner_control(context) else None):
         yield
 

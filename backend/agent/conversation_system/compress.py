@@ -1105,6 +1105,7 @@ def _plan_new_compaction(
     model_id: Optional[str] = None,
     primary_system_l1_tokens: Optional[int] = None,
     tools_schema_l1_tokens: Optional[int] = None,
+    force: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     只读：判断是否需要触发新的压缩 + 计算切分点。返回 None 表示不需要；否则返回:
@@ -1126,7 +1127,7 @@ def _plan_new_compaction(
         primary = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(primary_system_l1_chars)
         tools = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools_schema_l1_chars)
         return context_policy.plan(conversation, model_id=model_id,
-            fixed_overhead_tokens=max(0, primary) + max(0, tools))
+            fixed_overhead_tokens=max(0, primary) + max(0, tools), force=force)
     msgs_raw = conversation.get("messages")
     msgs: List[Dict[str, Any]] = cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
     active = _get_active_summary(conversation)
@@ -1138,6 +1139,7 @@ def _plan_new_compaction(
         primary_system_l1_tokens=primary_system_l1_tokens,
         tools_schema_l1_tokens=tools_schema_l1_tokens,
         window_usable=_window_usable(model_id),
+        force=force,
     )
     if plan is None:
         return None
@@ -1456,6 +1458,228 @@ async def _async_compaction_runner(
     )
 
 
+async def run_manual_compaction_exclusive(
+    *,
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any,
+    redis_key: str,
+    main_model_id: str,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
+    request_id: str = "",
+) -> str:
+    """手动立即压缩：与自动压缩共享单会话互斥槽位，跳过百分比触发阈值但保留全部保尾/预算/代际约束。"""
+    if not context_compress_enabled():
+        return "disabled"
+    loop = asyncio.get_running_loop()
+    inflight_key = _inflight_key(user_id, conversation_id)
+
+    async def _manual_runner() -> str:
+        return await asyncio.to_thread(
+            _run_compaction_worker_sync,
+            redis_client=redis_client,
+            redis_key=redis_key,
+            main_model_id=main_model_id,
+            primary_system_l1_chars=primary_system_l1_chars,
+            tools_schema_l1_chars=tools_schema_l1_chars,
+            request_id=request_id,
+            primary_system_l1_tokens=primary_system_l1_tokens,
+            tools_schema_l1_tokens=tools_schema_l1_tokens,
+            force=True,
+            trigger_reason="manual_compaction",
+        )
+
+    with _inflight_lock:
+        existing = _inflight_tasks.get(inflight_key)
+        if existing is not None and not existing.done():
+            return "conflict:compaction_in_progress"
+        task: "asyncio.Task[str]" = loop.create_task(_manual_runner())
+        _inflight_tasks[inflight_key] = task
+
+    try:
+        return await task
+    finally:
+        with _inflight_lock:
+            cur = _inflight_tasks.get(inflight_key)
+            if cur is task:
+                _inflight_tasks.pop(inflight_key, None)
+
+
+def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dict[str, Any]:
+    """把压缩工作线程的固定结果码翻译为结构化状态与用户可读文案（不含任何对话正文或凭据）。"""
+    if outcome.startswith("ok:"):
+        return {
+            "ok": True,
+            "compacted": True,
+            "status": "compacted",
+            "http_status": 200,
+            "code": "ok",
+            "message": "已完成上下文压缩。",
+        }
+    if outcome == "conflict:compaction_in_progress":
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "conflict",
+            "http_status": 409,
+            "code": "compaction_in_progress",
+            "message": "当前对话正在压缩中，请稍候。",
+        }
+    if outcome == "disabled":
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "noop",
+            "http_status": 200,
+            "code": "disabled",
+            "message": "当前服务端未启用上下文压缩。",
+        }
+
+    code = outcome[len("skip:"):] if outcome.startswith("skip:") else outcome
+    if code.startswith("quality_gate"):
+        code = "quality_gate"
+
+    if code == "not_needed":
+        msg = "对话消息过少，暂无可压缩的历史内容。" if message_count < 2 else "当前对话暂无可压缩的早期内容。"
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "noop",
+            "http_status": 200,
+            "code": "not_needed",
+            "message": msg,
+        }
+    if code == "irreducible_tail_floor":
+        msg = (
+            "对话消息过少，暂无可压缩的历史内容。"
+            if message_count < 2
+            else "当前对话历史均在保尾范围内，暂无更多可压缩的早期内容。"
+        )
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "noop",
+            "http_status": 200,
+            "code": "irreducible_tail_floor",
+            "message": msg,
+        }
+    if code == "short_transcript":
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "noop",
+            "http_status": 200,
+            "code": "short_transcript",
+            "message": "可压缩的历史内容过短，无需生成摘要。",
+        }
+    if code == "concurrent_generation":
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "conflict",
+            "http_status": 409,
+            "code": "concurrent_generation",
+            "message": "检测到并发上下文更新，已保留原状态，请刷新后重试。",
+        }
+    if code in ("summary_source_changed", "history_changed_since_context_boundary"):
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "conflict",
+            "http_status": 409,
+            "code": code,
+            "message": "压缩期间对话历史已发生变化，已保留原状态，请重试。",
+        }
+
+    refusal_messages: Dict[str, Tuple[int, str]] = {
+        "summary_input_budget_exceeded": (
+            422,
+            "待压缩历史超出摘要输入上限，无法在不丢失早期约束的前提下生成摘要；已保留原状态。",
+        ),
+        "summary_context_overflow": (
+            422,
+            "待压缩内容超出当前模型的上下文窗口上限，无法完成摘要；已保留原状态。",
+        ),
+        "irreducible_fixed_and_tail_budget": (
+            422,
+            "系统提示词、工具定义与保尾内容已超过压缩目标上限，无法安全生成新摘要；已保留原状态。",
+        ),
+        "post_compaction_target_unattainable": (
+            422,
+            "压缩后仍超出目标预算上限，未采用新摘要；已保留原状态。",
+        ),
+        "post_compaction_tail_floor_unattainable": (
+            422,
+            "压缩后无法满足最低保尾要求，未采用新摘要；已保留原状态。",
+        ),
+        "summary_splits_tool_pair": (
+            422,
+            "压缩切分点与工具调用配对冲突，已保留原状态。",
+        ),
+        "invalid_context_tail_boundary": (
+            422,
+            "上下文尾部边界与工具调用配对冲突，已保留原状态。",
+        ),
+        "summary_incomplete": (
+            422,
+            "摘要生成因输出上限未完整结束，未采用残缺摘要；已保留原状态。",
+        ),
+        "empty_summary": (
+            422,
+            "模型返回的摘要内容过短，未采用；已保留原状态。",
+        ),
+        "quality_gate": (
+            422,
+            "生成的摘要未通过质量门校验（长度、语种或重复检测），已保留原状态。",
+        ),
+        "missing_api_key": (
+            422,
+            "当前模型的 API 凭据未就绪，无法执行压缩；已保留原状态。",
+        ),
+        "provider_auth_error": (
+            502,
+            "模型供应商 API 认证失败，无法执行压缩；已保留原状态。",
+        ),
+        "provider_rate_limit": (
+            502,
+            "模型供应商限流或并发达上限，请稍后重试；已保留原状态。",
+        ),
+        "provider_timeout": (
+            502,
+            "摘要请求超时，请稍后重试；已保留原状态。",
+        ),
+        "provider_unavailable": (
+            502,
+            "模型供应商服务暂不可用，请稍后重试；已保留原状态。",
+        ),
+        "provider_request_rejected": (
+            502,
+            "当前模型拒绝了摘要请求（区域或账号权限限制），可切换模型后重试；已保留原状态。",
+        ),
+    }
+    if code in refusal_messages:
+        http_status, msg = refusal_messages[code]
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "failed",
+            "http_status": http_status,
+            "code": code,
+            "message": msg,
+        }
+    return {
+        "ok": False,
+        "compacted": False,
+        "status": "failed",
+        "http_status": 502,
+        "code": code or "context_generation_error",
+        "message": "上下文压缩失败，已保留原状态，请稍后重试。",
+    }
+
+
 def _run_compaction_worker_sync(
     *,
     redis_client: Any,
@@ -1466,6 +1690,8 @@ def _run_compaction_worker_sync(
     request_id: str,
     primary_system_l1_tokens: Optional[int] = None,
     tools_schema_l1_tokens: Optional[int] = None,
+    force: bool = False,
+    trigger_reason: str = "context_threshold",
 ) -> str:
     """
     工作线程：
@@ -1502,7 +1728,8 @@ def _run_compaction_worker_sync(
         tool_tokens = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools)
         return context_policy.compact(conv, user_id=parsed[0], conversation_id=parsed[1],
             redis_key=redis_key, main_model_id=main_model_id, request_id=request_id,
-            fixed_overhead_tokens=max(0, primary_tokens) + max(0, tool_tokens))
+            fixed_overhead_tokens=max(0, primary_tokens) + max(0, tool_tokens),
+            force=force, trigger_reason=trigger_reason)
 
     repair_dirty = repair_stale_context_summary(
         conv, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
@@ -1528,6 +1755,7 @@ def _run_compaction_worker_sync(
         model_id=main_model_id,
         primary_system_l1_tokens=primary_system_l1_tokens,
         tools_schema_l1_tokens=tools_schema_l1_tokens,
+        force=force,
     )
     if plan is None:
         return "skip:not_needed"
@@ -1543,16 +1771,20 @@ def _run_compaction_worker_sync(
     try:
         user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
         from agent.llm_system.request_capture import summary_scope
-        with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id):
+        raw_envelope = conv.get("k_conv_blob")
+        key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
+        with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id, key_envelope=key_envelope):
             summary_text = _call_summary_llm(user_prompt, main_model_id)
     except Exception as e:
+        reason_code = context_policy._classify_summary_exception(e, main_model_id)  # pyright: ignore[reportPrivateUsage]
         logger.warning(
-            "[%s] async context_compress LLM failed: %s",
+            "[%s] async context_compress LLM failed (%s:%s)",
             request_id,
-            e,
+            type(e).__name__,
+            reason_code,
             exc_info=False,
         )
-        return "skip:llm_error"
+        return f"skip:{reason_code}"
 
     if not summary_text or len(summary_text) < 80:
         return "skip:empty_summary"

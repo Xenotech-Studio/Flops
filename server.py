@@ -261,6 +261,7 @@ from agent.usage_system.metering import (
 from agent.conversation_system.compress import (
     build_llm_messages_with_context_projection,
     expand_canonical_to_llm_messages,
+    is_compaction_running,
     model_max_input_tokens_for,
     verbatim_hard_max_tokens,
     verbatim_max_tokens_limit,
@@ -3081,6 +3082,7 @@ from agent.llm_system.prompts import (
     _LLM_RUNTIME_GLOSSARY,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 from agent.conversation_system.flops_runner import (
+    execute_manual_compaction as _execute_manual_compaction,
     inflight_run_keys as _inflight_run_keys,
     set_executor_inflight_cancel as _set_flops_runner_executor_cancel,
     set_event_serializer as _set_flops_runner_event_serializer,
@@ -15898,6 +15900,119 @@ async def post_conversation_title(
     except Exception:
         pass
     return {"ok": True, "title": new_title, "title_user_set": True}
+
+
+@app.post("/api/conversations/{conversation_id}/compact")
+async def compact_conversation(
+    conversation_id: str,
+    body: Optional[Dict[str, Any]] = Body(default=None),
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    """手动立即触发当前对话的上下文压缩（跳过自动百分比触发线，保留保尾/配对/预算/代际原子提交）。
+
+    鉴权与隔离：Bearer 登录态（get_current_user_id），仅可操作本人会话；跨用户或不存在一律 404。
+    加密边界：加密会话/绑定加密 Agent 须随请求体提供 k_conv_wire / k_agent_wire（与 chat_v2 同源解包），
+    密钥仅存活于本请求 contextvar，finally 立即撤销，不写日志、不落盘、不自动开启请求录制。
+    """
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        await asyncio.to_thread(_durable_input.restore_conversation_cache, redis_client_user, user_id, conversation_id)
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    req_body: Dict[str, Any] = dict(body) if isinstance(body, dict) else {}
+    request_id = f"manual-compact-{uuid.uuid4().hex[:8]}"
+
+    async def _is_conv_run_active() -> bool:
+        existing_run = await _chat_v2_get_run(user_id, conversation_id, "")
+        return bool(existing_run is not None and await existing_run.is_active())
+
+    if await _is_conv_run_active():
+        msg = "对话正在运行中，请等待本轮回复结束后再压缩。"
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "compacted": False,
+                "status": "conflict",
+                "code": "run_active",
+                "message": msg,
+                "detail": msg,
+                "conversation_id": conversation_id,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    if is_compaction_running(user_id, conversation_id):
+        msg = "当前对话正在压缩中，请稍候。"
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "compacted": False,
+                "status": "conflict",
+                "code": "compaction_in_progress",
+                "message": msg,
+                "detail": msg,
+                "conversation_id": conversation_id,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    raw_meta = redis_client_user.get(key)
+    try:
+        meta_preview: Any = json.loads(raw_meta or "{}") if raw_meta else {}
+    except Exception:
+        meta_preview = {}
+    if isinstance(meta_preview, dict) and cast(Dict[str, Any], meta_preview).get("purpose") == "x_research":
+        raise HTTPException(status_code=403, detail="X 研究会话不支持手动上下文压缩。")
+
+    from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage]
+    _kconv_token = None
+    _kagent_token = None
+    try:
+        _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
+            transport_key=TRANSPORT_KEY,
+            conv_raw_meta=raw_meta,
+            body=req_body,
+            internal_resume=False,
+            load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),  # pyright: ignore[reportOptionalMemberAccess]
+            log=logger,
+            log_prefix=f"[{request_id}] ",
+        )
+        result = await _execute_manual_compaction(
+            runtime=runtime,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
+            is_run_active_fn=_is_conv_run_active,
+        )
+    finally:
+        if _kconv_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_kconv_token)
+            except Exception:
+                pass
+        if _kagent_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kagent
+                clear_active_kagent(_kagent_token)
+            except Exception:
+                pass
+
+    if result is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    http_status = int(result.pop("http_status", 200))
+    return JSONResponse(
+        status_code=http_status,
+        content=result,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/conversations/{conversation_id}/cancel")
