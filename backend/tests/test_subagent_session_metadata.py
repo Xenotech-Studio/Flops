@@ -58,3 +58,42 @@ def test_existing_view_still_returns_blocks():
     result = asyncio.run(module.get_executor_subagent_view('test-parent', {'session_id':'session', 'agent_type':'codex', 'device_id':'test-device'}, 'test-user'))
     assert result['agent_blocks'] == ['DO NOT TRANSFER']
     assert dispatch.call_args.kwargs['arguments']['mode'] == 'full'
+
+
+def test_agy_metadata_projects_model_and_falls_back_to_session_record_without_blocks():
+    redis = Mock()
+    redis.exists.return_value = True
+    redis.get.return_value = json.dumps({'capabilities': ['executor.agy.agent', 'executor.subagent.metadata.v1']})
+    dispatch = AsyncMock(return_value={
+        'ok': True, 'session_id': '50faaee9-257e-4648-af42-7bb29e0f328c',
+        'title': 'AGY标题', 'title_status': 'available', 'title_source': 'flops.explicit_title',
+        'model': 'gemini-4-carbon-medium', 'model_source': 'agy.transcript.model',
+        'blocks': ['DO NOT TRANSFER'],
+    })
+    module = functions('server.py', ['get_executor_subagent_view', 'get_executor_subagent_metadata'], {
+        'app': SimpleNamespace(post=lambda *a, **kw: lambda f: f),
+        'Depends': lambda f: None, 'get_current_user_id': lambda: 'test-user',
+        'HTTPException': HTTPException, 'redis_client_user': redis,
+        '_resolve_executor_id': lambda *a: {'ok': True, 'device_id': 'test-device'},
+        '_executor_online_state': lambda data: {'online': True},
+        'SUBAGENT_TYPES': {'agy': {'capability': 'executor.agy.agent'}},
+        '_subagent_translate_to_executor': lambda tool, args: ('local_agy_agent_get_session', args),
+        '_send_run_tool_and_wait_stream': dispatch,
+        'get_subagent_session': lambda *a: {'model': 'fallback-model'},
+    })
+    result = asyncio.run(module.get_executor_subagent_metadata(
+        'test-parent',
+        {'session_id': '50faaee9-257e-4648-af42-7bb29e0f328c', 'agent_type': 'agy', 'device_id': 'test-device'},
+        'test-user',
+    ))
+    assert result['model'] == 'gemini-4-carbon-medium'
+    assert result['model_source'] == 'agy.transcript.model'
+    assert 'blocks' not in result and 'agent_blocks' not in result
+    dispatch.return_value = {'ok': True, 'session_id': '50faaee9-257e-4648-af42-7bb29e0f328c', 'title_status': 'not_found'}
+    fallback = asyncio.run(module.get_executor_subagent_metadata(
+        'test-parent',
+        {'session_id': '50faaee9-257e-4648-af42-7bb29e0f328c', 'agent_type': 'agy', 'device_id': 'test-device'},
+        'test-user',
+    ))
+    assert fallback['model'] == 'fallback-model'
+    assert fallback['model_source'] == 'flops.subagent_session.model'

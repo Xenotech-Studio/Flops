@@ -66,6 +66,7 @@ const SUBAGENT_KIND_LABEL = {
   claude: 'Claude Code',
   cursor: 'Cursor',
   codex: 'Codex CLI',
+  agy: 'Antigravity CLI',
 };
 
 function TaskEventField({ label, value, mono }) {
@@ -259,7 +260,7 @@ export default function TaskEventCard({
   // 「查看对话」：完成事件带 session_id + agent_type，够打开同一个弹窗
   // （flops 加密 child 的结论不随事件明文带出，点开弹窗由父对话解密补足查看体验）。
   const canOpenView =
-    isSubagentDone && saSession && SUBAGENT_KIND_LABEL[saKind] && typeof onOpenSubagentView === 'function';
+    isSubagentDone && saSession && SUBAGENT_KIND_LABEL[saKind] && saKind !== 'agy' && typeof onOpenSubagentView === 'function';
   const viewBtn = canOpenView ? (
     <button
       type="button"

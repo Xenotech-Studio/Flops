@@ -272,13 +272,17 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     observed_at = (event.get("observed_at") or "").strip()
     status = str(event.get("status") or "").strip()
     exit_code = event.get("exit_code")
-    _kind_label = {"flops": "Flops 对话", "claude": "Claude Code", "cursor": "Cursor", "codex": "Codex CLI"}.get(kind, kind)
+    raw_model = event.get("model")
+    model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else ""
+    _kind_label = {"flops": "Flops 对话", "claude": "Claude Code", "cursor": "Cursor", "codex": "Codex CLI", "agy": "Antigravity CLI"}.get(kind, kind)
 
     lines: List[str] = [f"【子 agent 完成 · {_kind_label}】"]
     if title:
         lines.append(f"- 标题: {title}")
     if sid:
         lines.append(f"- session_id: {sid}  (agent_type={kind})")
+    if model:
+        lines.append(f"- 模型: {model}")
     if status and status != "done":
         lines.append(f"- 状态: {status}" + ("" if exit_code is None else f" (exit_code={exit_code})"))
     if observed_at:

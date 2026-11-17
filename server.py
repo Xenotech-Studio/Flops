@@ -1094,10 +1094,18 @@ async def _subagent_cli_task_finished_with_models(
     # Keep the per-task result until the existing association TTL expires. Session
     # records alone are insufficient when a later continue overwrites that session.
     current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
-    failed = (enriched.get("agent_ok") is False or enriched.get("exit_code") not in (None, 0)
-              or enriched.get("status") not in (None, "exited", "success", "done"))
+    partial = enriched.get("partial") is True
+    failed = not partial and (enriched.get("agent_ok") is False or enriched.get("exit_code") not in (None, 0)
+                              or enriched.get("status") not in (None, "exited", "success", "done"))
+    done_model = enriched.get("model")
+    model_field: Dict[str, Any] = (
+        {"model": done_model.strip()}
+        if isinstance(done_model, str) and done_model.strip() and done_model.strip().lower() not in ("auto", "default")
+        else {}
+    )
     saved = {**current, **{k: v for k, v in assoc.items() if v is not None}, **failure_fields(enriched),
-             "completed": True, "completion_status": "failed" if failed else "done"}
+             **model_field, "completed": True,
+             "completion_status": "partial" if partial else "failed" if failed else "done"}
     _subagent_cli_task_finished_push(user_id, task_id, saved, enriched)
     # The existing session reaper deletes task associations; retain the completed
     # result afterwards so task_detail still works after a later continuation.
@@ -2081,7 +2089,7 @@ async def _execute_via_executor_inner(
                             **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
-                            **{k: result[k] for k in ("title", "title_source") if k in result},
+                            **{k: result[k] for k in ("title", "title_source", "model") if k in result},
                             "task_id": _sa_tid or None,
                         },
                     )
@@ -5409,22 +5417,36 @@ def _subagent_cli_task_finished_push(
     from agent.tools.subagent.api import failure_fields
     rich_failure = failure_fields(data)
     log_tail = str(data.get("log_tail") or "").strip()
-    ok = status in ("exited", "success", "done") and exit_code in (0, None) and data.get("agent_ok") is not False
-    new_status = "done" if ok else "failed"
-    summary = log_tail[:400] if log_tail else (
+    partial = data.get("partial") is True
+    ok = (not partial and status in ("exited", "success", "done") and exit_code in (0, None)
+          and data.get("agent_ok") is not False)
+    new_status = "partial" if partial else "done" if ok else "failed"
+    result_text = str(data.get("result_text") or "").strip()
+    summary = result_text[-4000:] if result_text else log_tail[:400] if log_tail else (
         f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
     )
     title = str(data.get("title") or "")
     title_source = str(data.get("title_source") or "")
+    raw_model = data.get("model")
+    model = (
+        raw_model.strip()
+        if isinstance(raw_model, str) and raw_model.strip() and raw_model.strip().lower() not in ("auto", "default")
+        else ""
+    )
     if session_id:
         try:
             rec = get_subagent_session(redis_client_user, user_id, session_id)
             if isinstance(rec, dict):
                 title = str(data.get("title") or rec.get("title") or "")
                 title_source = str(data.get("title_source") or rec.get("title_source") or "")
+                if not model and isinstance(rec.get("model"), str):
+                    rec_model = str(rec.get("model") or "").strip()
+                    if rec_model and rec_model.lower() not in ("auto", "default"):
+                        model = rec_model
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
                 {"status": new_status, "result_summary": summary, **rich_failure,
+                 **({"model": model} if model else {}),
                  **{k: data[k] for k in ("title", "title_source") if k in data}},
             )
             # 会话已到终态（done/failed）→ 一个 session 不该再有任何在跑的 task：把它名下**所有**历史
@@ -5436,7 +5458,7 @@ def _subagent_cli_task_finished_push(
     if track != "notify" or not spawner:
         log.info("[subagent-cli] task=%s track=%s（不通知 spawner）", task_id, track)
         return
-    payload = {
+    payload: Dict[str, Any] = {
         "kind": "subagent_done",
         "subagent_kind": str(assoc.get("kind") or "claude"),
         "session_id": session_id,
@@ -5444,9 +5466,11 @@ def _subagent_cli_task_finished_push(
         "origin_attribution": task_origin(user_id, spawner, task_id,
                                           assoc.get("origin_device_id", data.get("origin_device_id"))),
         "title": title, "title_source": title_source,
+        **({"model": model} if model else {}),
         "summary": summary,
         **rich_failure,
         "status": new_status,
+        **({"partial": True} if partial else {}),
         "exit_code": exit_code,
         # agent_ok：三端卡失败态的规范字段（false=没跑成）。此前只发 status/exit_code，
         # 卡虽也据此判红，但 agent_ok 是注释里写明的 CLI 失败字段，补齐三信号一致。
@@ -17303,8 +17327,8 @@ async def get_executor_subagent_view(
     agent_type = str(request.get("agent_type") or "").strip().lower()
     if not session_id:
         raise HTTPException(status_code=400, detail="session_id 必填")
-    if agent_type not in ("claude", "cursor", "codex"):
-        raise HTTPException(status_code=400, detail="agent_type 须为 claude/cursor/codex")
+    if agent_type not in ("claude", "cursor", "codex", "agy"):
+        raise HTTPException(status_code=400, detail="agent_type 须为 claude/cursor/codex/agy")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
     # device_id：优先 body；否则从 subagent 会话注册表取该会话所在执行端。
@@ -17363,7 +17387,29 @@ async def get_executor_subagent_view(
     if not isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         raise HTTPException(status_code=502, detail="执行端返回异常")
     if metadata_only:
-        return {key: result.get(key) for key in ("ok", "session_id", "title", "title_status", "title_source", "title_native_source")}
+        out_meta: Dict[str, Any] = {
+            key: result.get(key)
+            for key in ("ok", "session_id", "title", "title_status", "title_source", "title_native_source")
+        }
+        raw_meta_model = result.get("model")
+        raw_meta_model_src = result.get("model_source")
+        meta_model = raw_meta_model.strip() if isinstance(raw_meta_model, str) else ""
+        meta_model_src = raw_meta_model_src.strip() if isinstance(raw_meta_model_src, str) else ""
+        if not meta_model or meta_model.lower() in ("auto", "default"):
+            meta_model = ""
+            try:
+                _saved_rec = get_subagent_session(redis_client_user, user_id, session_id) or {}
+                _saved_m = _saved_rec.get("model")
+                if isinstance(_saved_m, str) and _saved_m.strip() and _saved_m.strip().lower() not in ("auto", "default"):
+                    meta_model = _saved_m.strip()
+                    meta_model_src = "flops.subagent_session.model"
+            except Exception:
+                pass
+        if meta_model:
+            out_meta["model"] = meta_model
+            if meta_model_src:
+                out_meta["model_source"] = meta_model_src
+        return out_meta
     # 字段名归一：执行端 get_session(mode=full/range/grep) 把选中的块放在 "blocks"（原始 agent_blocks
     # 已被 pop），而客户端卡片读 "agent_blocks"——不归一会导致卡片"暂无输出"。补一份别名。
     if not isinstance(result.get("agent_blocks"), list):

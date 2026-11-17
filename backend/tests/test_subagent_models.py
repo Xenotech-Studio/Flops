@@ -348,6 +348,67 @@ def test_notification_does_not_clip_rich_error():
     assert message in text and '"id": "exact"' in text
 
 
+def test_agy_done_notification_and_finished_push_forward_true_model(api):
+    formatter = functions("backend/agent/conversation_system/task_events.py", ["_format_subagent_done_as_meta_user_content"])
+    text = formatter._format_subagent_done_as_meta_user_content({
+        "subagent_kind": "agy",
+        "session_id": "50faaee9-257e-4648-af42-7bb29e0f328c",
+        "model": "gemini-4-carbon-medium",
+        "status": "done",
+        "summary": "完成",
+    })
+    assert "Antigravity CLI" in text
+    assert "- 模型: gemini-4-carbon-medium" in text
+    events = []
+    stored = {}
+    upserted = []
+    scope = functions("server.py", ["_subagent_cli_task_finished_with_models", "_subagent_cli_task_finished_push", "_subagent_saved_failure"], {
+        "_enrich_subagent_model_failure": AsyncMock(side_effect=lambda data, *a: data),
+        "redis_client_user": object(),
+        "set_subagent_task_assoc": lambda r, u, t, a: stored.update({t: a}),
+        "get_subagent_task_assoc": lambda r, u, t: stored.get(t),
+        "get_subagent_session": lambda *args: {},
+        "upsert_subagent_session": lambda r, u, s, d: upserted.append((s, d)),
+        "reap_subagent_session_running_tasks": Mock(),
+        "push_pending_task_event": lambda r, u, c, ev: events.append(ev),
+        "_wake_spawner_for_subagent": AsyncMock(),
+        "_evict_spawner_keys_for_subagent": Mock(),
+        "task_origin": lambda *args: {},
+    })
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "user", "2a030e900d054674bd4dc53fc01f95ff",
+        {"kind": "agy", "track": "notify", "session_id": "50faaee9-257e-4648-af42-7bb29e0f328c", "spawner_conversation_id": "parent"},
+        {"status": "exited", "exit_code": 0, "agent_ok": True, "model": "gemini-4-carbon-medium", "log_tail": "done"},
+    ))
+    assert stored["2a030e900d054674bd4dc53fc01f95ff"]["model"] == "gemini-4-carbon-medium"
+    assert upserted[0][1]["model"] == "gemini-4-carbon-medium"
+    assert events[0]["model"] == "gemini-4-carbon-medium"
+    assert events[0]["subagent_kind"] == "agy"
+
+
+def test_agy_partial_notification_prefers_final_response_over_ndjson_log(api):
+    events = []
+    scope = functions("server.py", ["_subagent_cli_task_finished_with_models", "_subagent_cli_task_finished_push"], {
+        "_enrich_subagent_model_failure": AsyncMock(side_effect=lambda data, *a: data),
+        "redis_client_user": object(), "get_subagent_task_assoc": lambda *a: {},
+        "set_subagent_task_assoc": lambda *a: None, "get_subagent_session": lambda *a: {},
+        "upsert_subagent_session": lambda *a: None, "reap_subagent_session_running_tasks": Mock(),
+        "push_pending_task_event": lambda _r, _u, _c, ev: events.append(ev),
+        "_wake_spawner_for_subagent": AsyncMock(), "_evict_spawner_keys_for_subagent": Mock(),
+        "task_origin": lambda *a: {},
+    })
+    denied = [{"action": "read_file", "reason": "approval required"}]
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t", {"kind": "agy", "track": "notify", "session_id": "s", "spawner_conversation_id": "p"},
+        {"status": "exited", "exit_code": 0, "agent_ok": False, "partial": True,
+         "result_text": "the final answer", "log_tail": '{"event":"init","secret":"no"}',
+         "terminal_error": {"code": "permission_denied_partial", "denied_actions": denied}},
+    ))
+    assert events[0]["status"] == "partial" and events[0]["agent_ok"] is False
+    assert events[0]["summary"] == "the final answer"
+    assert events[0]["terminal_error"]["denied_actions"] == denied
+
+
 def test_flops_reads_only_terminal_run_errors(api):
     chunks = [json.dumps({"type": "thinking", "content": "PRIVATE"}),
               'data: ' + json.dumps({"done": True, "error": rejected()["message"]}) + '\n\n']
