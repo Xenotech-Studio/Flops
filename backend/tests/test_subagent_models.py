@@ -447,5 +447,116 @@ def test_executor_finished_fields_include_false_and_error():
     ast.fix_missing_locations(module)
     scope = {}
     exec(compile(module, "bg_fields", "exec"), scope)
-    result = scope["_subagent_fields"]({"kind": "subagent", "agent_ok": False, "terminal_error": rejected()})
+    result = scope["_subagent_fields"]({
+        "kind": "subagent", "agent_ok": False, "partial": True,
+        "denied_actions": [{"action": "read_file", "reason": "denied"}],
+        "result_text_truncated": True, "result_text_total_chars": 9000, "result_state": "truncated",
+        "terminal_error": rejected(),
+    })
     assert result["agent_ok"] is False and result["terminal_error"] == rejected()
+    assert result["partial"] is True
+    assert result["denied_actions"] == [{"action": "read_file", "reason": "denied"}]
+    assert result["result_text_truncated"] is True and result["result_text_total_chars"] == 9000
+    assert result["result_state"] == "truncated"
+
+
+def test_agy_server_notification_handles_long_empty_denied_failed_and_legacy_core(api):
+    events = []
+    upserted = []
+    stored = {}
+    scope = functions("server.py", ["_subagent_cli_task_finished_with_models", "_subagent_cli_task_finished_push", "_subagent_saved_failure"], {
+        "_enrich_subagent_model_failure": AsyncMock(side_effect=lambda data, *a: data),
+        "redis_client_user": object(),
+        "get_subagent_task_assoc": lambda _r, _u, t: stored.get(t, {}),
+        "set_subagent_task_assoc": lambda _r, _u, t, a: stored.update({t: a}),
+        "get_subagent_session": lambda *a: {},
+        "upsert_subagent_session": lambda _r, _u, s, d: upserted.append((s, d)),
+        "reap_subagent_session_running_tasks": Mock(),
+        "push_pending_task_event": lambda _r, _u, _c, ev: events.append(ev),
+        "_wake_spawner_for_subagent": AsyncMock(),
+        "_evict_spawner_keys_for_subagent": Mock(),
+        "task_origin": lambda *a: {},
+    })
+    formatter = functions("backend/agent/conversation_system/task_events.py", ["_format_subagent_done_as_meta_user_content"])
+    sid = "86114624-945e-48aa-b23d-214e00f6cf49"
+    assoc = {"kind": "agy", "track": "notify", "session_id": sid, "spawner_conversation_id": "parent"}
+
+    # 1. Legacy Core without result_text: structured result.response in log_tail is extracted; init/thinking/tool ignored.
+    legacy_ndjson = "\n".join([
+        json.dumps({"event": "init", "conversation_id": sid, "init": {"prompt": "SECRET_USER_PROMPT"}}),
+        json.dumps({"event": "step_update", "step_update": {"step_type": "thinking", "text_delta": "SECRET_THOUGHT"}}),
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}}),
+        json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": "旧Core恢复的结构化最终答复"}}),
+    ])
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-legacy-ok", assoc, {"status": "exited", "exit_code": 0, "log_tail": legacy_ndjson},
+    ))
+    ev1 = events[-1]
+    assert ev1["status"] == "done" and ev1["agent_ok"] is True
+    assert ev1["summary"] == "旧Core恢复的结构化最终答复"
+    meta1 = formatter._format_subagent_done_as_meta_user_content(ev1)
+    assert "旧Core恢复的结构化最终答复" in meta1
+    for leak in ("SECRET_USER_PROMPT", "SECRET_THOUGHT", "run_command", '{"event"'):
+        assert leak not in meta1
+
+    # 2. Legacy Core with truncated raw NDJSON log_tail (no complete result event): MUST NOT leak raw NDJSON line.
+    truncated_raw_tail = 'f95ff","step_update":{"step_type":"thinking","text_delta":"RAW_NDJSON_FRAGMENT_' + ("x" * 500)
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-legacy-trunc", assoc, {"status": "exited", "exit_code": 0, "log_tail": truncated_raw_tail},
+    ))
+    ev2 = events[-1]
+    assert ev2["summary"] == "" and ev2["result_state"] == "unparsed_log_tail"
+    meta2 = formatter._format_subagent_done_as_meta_user_content(ev2)
+    assert "RAW_NDJSON_FRAGMENT_" not in meta2 and "已拦截原始 NDJSON 行" in meta2
+
+    # 3. Empty response SUCCESS + denied_actions (headless request-review rejected -> empty SUCCESS).
+    denied = [{"action": "read_file", "target": "/tmp/x", "reason": "headless request-review rejected"}]
+    empty_denied_tail = "\n".join([
+        json.dumps({"event": "init", "conversation_id": sid, "init": {}}),
+        json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": "", "denied_actions": denied}}),
+    ])
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-empty-denied", assoc, {"status": "exited", "exit_code": 0, "log_tail": empty_denied_tail},
+    ))
+    ev3 = events[-1]
+    assert ev3["status"] == "partial" and ev3["partial"] is True and ev3["agent_ok"] is False
+    assert ev3["summary"] == "" and ev3["result_state"] == "empty_response"
+    assert ev3["denied_actions"] == denied
+    assert scope._subagent_saved_failure("u", task_id="t-empty-denied")["denied_actions"] == denied
+    meta3 = formatter._format_subagent_done_as_meta_user_content(ev3)
+    assert "- 状态: partial" in meta3 and "headless request-review rejected" in meta3
+    assert "AGY 最终 result.response 为空" in meta3
+    assert '{"event":"init"' not in meta3
+
+    # 4. Oversized result.response (>4000 chars) gets bounded truncation marker and metadata.
+    long_resp = "START_MARK-" + ("答复内容" * 1300) + "-END_MARK"
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-long", assoc, {"status": "exited", "exit_code": 0, "agent_ok": True, "result_text": long_resp},
+    ))
+    ev4 = events[-1]
+    assert len(ev4["summary"]) <= 4000
+    assert ev4["result_text_truncated"] is True and ev4["result_text_total_chars"] == len(long_resp)
+    assert ev4["summary"].startswith("START_MARK-") and ev4["summary"].endswith("-END_MARK")
+    meta4 = formatter._format_subagent_done_as_meta_user_content(ev4)
+    assert f"已按有界长度截断（原始 {len(long_resp)} 字符）" in meta4
+
+    # 5. Failed PERMISSION_DENIED with denied_actions preserves failure status, error, and denied_actions without raw tail.
+    fail_tail = json.dumps({"event": "result", "result": {
+        "conversation_id": sid, "status": "PERMISSION_DENIED", "error": "permission denied", "denied_actions": denied,
+    }})
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-fail", assoc, {"status": "exited", "exit_code": 0, "log_tail": fail_tail},
+    ))
+    ev5 = events[-1]
+    assert ev5["status"] == "failed" and ev5["agent_ok"] is False and "partial" not in ev5
+    assert ev5["summary"] == "" and ev5["denied_actions"] == denied
+    assert ev5["terminal_error"]["code"] == "permission_denied"
+
+    # 6. Regression: Claude/Codex CLI fallback to log_tail[:400] is untouched.
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-claude", {"kind": "claude", "track": "notify", "session_id": "c-sid", "spawner_conversation_id": "parent"},
+        {"status": "exited", "exit_code": 1, "agent_ok": False, "log_tail": "Claude plain diagnostic " * 30},
+    ))
+    ev_claude = events[-1]
+    assert ev_claude["subagent_kind"] == "claude" and len(ev_claude["summary"]) == 400
+    assert ev_claude["summary"].startswith("Claude plain diagnostic ")

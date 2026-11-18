@@ -246,9 +246,152 @@ async def enrich_model_failure(result: dict[str, Any], *, requested_model: str |
     return result
 
 
+AGY_MAX_RESULT_CHARS = 4000
+_AGY_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+_AGY_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _parse_agy_ndjson_line(line: str) -> dict[str, Any] | None:
+    if "{" not in line:
+        return None
+    cleaned = _AGY_CTRL_RE.sub("", _AGY_ANSI_RE.sub("", line)).strip()
+    if not (cleaned.startswith("{") and cleaned.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except (ValueError, TypeError):
+        return None
+    return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else None
+
+
+def format_agy_bounded_response(response: Any, max_chars: int = AGY_MAX_RESULT_CHARS) -> dict[str, Any]:
+    """Bound AGY's final result.response with an explicit truncation marker when oversized."""
+    cleaned = response.strip() if isinstance(response, str) else ""
+    total = len(cleaned)
+    if not cleaned:
+        return {"text": "", "truncated": False, "total_chars": 0, "omitted_chars": 0}
+    if total <= max_chars:
+        return {"text": cleaned, "truncated": False, "total_chars": total, "omitted_chars": 0}
+    omitted = total - max_chars
+    head_len = 0
+    tail_len = 0
+    budget = 0
+    marker = ""
+    for _ in range(2):
+        marker = f"\n\n[…已截断：原始最终答复共 {total} 字符，省略中间 {omitted} 字符…]\n\n"
+        budget = max(0, max_chars - len(marker))
+        head_len = budget // 2
+        tail_len = budget - head_len
+        omitted = total - (head_len + tail_len)
+    marker = f"\n\n[…已截断：原始最终答复共 {total} 字符，省略中间 {omitted} 字符…]\n\n"
+    bounded = (cleaned[:head_len] + marker + cleaned[total - tail_len:]) if budget > 0 else marker[:max_chars]
+    return {"text": bounded, "truncated": True, "total_chars": total, "omitted_chars": omitted}
+
+
+def normalize_agy_task_finished(data: dict[str, Any], *, kind: str = "") -> dict[str, Any]:
+    """Ensure AGY completion notifications use only structured result.response and preserve partial/failed truth."""
+    subagent_kind = (kind or str(data.get("subagent_kind") or "")).strip().lower()
+    if subagent_kind != "agy":
+        return data
+    out: dict[str, Any] = dict(data)
+    te = out.get("terminal_error")
+    if isinstance(te, dict):
+        te_dict = cast(dict[str, Any], te)
+        te_denied = te_dict.get("denied_actions")
+        if isinstance(te_denied, list) and not out.get("denied_actions"):
+            out["denied_actions"] = [
+                dict(cast(dict[str, Any], item))
+                for item in cast(list[Any], te_denied)
+                if isinstance(item, dict)
+            ]
+        if te_dict.get("code") == "permission_denied_partial":
+            out["partial"] = True
+            out["agent_ok"] = False
+    raw_tail = str(out.get("log_tail") or "")
+    parsed_result: dict[str, Any] | None = None
+    if raw_tail:
+        for line in raw_tail.splitlines():
+            obj = _parse_agy_ndjson_line(line)
+            if obj is not None and obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                parsed_result = cast(dict[str, Any], obj["result"])
+    if parsed_result is not None:
+        status_str = str(parsed_result.get("status") or "").upper()
+        denied_raw = parsed_result.get("denied_actions")
+        denied: list[dict[str, Any]] = (
+            [dict(cast(dict[str, Any], item)) for item in cast(list[Any], denied_raw) if isinstance(item, dict)]
+            if isinstance(denied_raw, list)
+            else []
+        )
+        raw_resp = parsed_result.get("response")
+        resp = raw_resp.strip() if isinstance(raw_resp, str) else ""
+        if not str(out.get("result_text") or "").strip() and resp:
+            bounded = format_agy_bounded_response(resp)
+            out["result_text"] = bounded["text"]
+            if bounded["truncated"]:
+                out["result_text_truncated"] = True
+                out["result_text_total_chars"] = bounded["total_chars"]
+            out["result_state"] = "truncated" if bounded["truncated"] else "ok"
+        if status_str != "SUCCESS":
+            out["agent_ok"] = False
+            if denied and not out.get("denied_actions"):
+                out["denied_actions"] = denied
+            if not out.get("terminal_error"):
+                err_obj: dict[str, Any] = {
+                    "code": status_str.lower() or "agy_result_missing",
+                    "message": str(parsed_result.get("error") or "Antigravity headless run did not report SUCCESS"),
+                    "source": "agy.result",
+                }
+                if denied:
+                    err_obj["denied_actions"] = denied
+                out["terminal_error"] = err_obj
+        else:
+            if denied:
+                out["partial"] = True
+                out["agent_ok"] = False
+                if not out.get("denied_actions"):
+                    out["denied_actions"] = denied
+                if not out.get("terminal_error"):
+                    out["terminal_error"] = {
+                        "code": "permission_denied_partial",
+                        "message": str(parsed_result.get("error") or "Antigravity completed with denied action(s)"),
+                        "source": "agy.result",
+                        "denied_actions": denied,
+                    }
+        if not out.get("result_state"):
+            out["result_state"] = (
+                "truncated"
+                if out.get("result_text_truncated")
+                else ("ok" if str(out.get("result_text") or "").strip() else "empty_response")
+            )
+    existing_rt = out.get("result_text")
+    if isinstance(existing_rt, str) and existing_rt.strip():
+        if not out.get("result_text_truncated") and len(existing_rt.strip()) > AGY_MAX_RESULT_CHARS:
+            bounded_rt = format_agy_bounded_response(existing_rt)
+            out["result_text"] = bounded_rt["text"]
+            out["result_text_truncated"] = True
+            out["result_text_total_chars"] = bounded_rt["total_chars"]
+        else:
+            out["result_text"] = existing_rt.strip()
+        out.setdefault("result_state", "truncated" if out.get("result_text_truncated") else "ok")
+    else:
+        out["result_text"] = ""
+        if not out.get("result_state"):
+            looks_ndjson = bool(raw_tail.strip()) and (
+                raw_tail.lstrip().startswith("{") or '"event"' in raw_tail or '"step_update"' in raw_tail
+            )
+            out["result_state"] = "unparsed_log_tail" if looks_ndjson else "empty_response"
+    # Never allow raw AGY NDJSON stream lines to become completion summaries.
+    out["log_tail"] = ""
+    out["log_tail_truncated"] = False
+    return out
+
+
 def failure_fields(result: dict[str, Any]) -> dict[str, Any]:
     """Separate from short UI summaries; shared by events and queryable results."""
-    return {key: result[key] for key in ("terminal_error", "model_discovery") if key in result}
+    out = {key: result[key] for key in ("terminal_error", "model_discovery") if key in result}
+    if isinstance(result.get("denied_actions"), list) and result["denied_actions"]:
+        out["denied_actions"] = result["denied_actions"]
+    return out
 
 
 def model_error_from_exception(exc: BaseException | None) -> dict[str, Any] | None:

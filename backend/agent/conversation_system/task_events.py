@@ -285,21 +285,40 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
         lines.append(f"- 模型: {model}")
     if status and status != "done":
         lines.append(f"- 状态: {status}" + ("" if exit_code is None else f" (exit_code={exit_code})"))
+    if event.get("result_text_truncated") is True:
+        total_chars = event.get("result_text_total_chars")
+        lines.append(
+            f"- 最终答复截断: 已按有界长度截断（原始 {total_chars} 字符）"
+            if isinstance(total_chars, int) and total_chars > 0
+            else "- 最终答复截断: 已按有界长度截断"
+        )
     if observed_at:
         lines.append(f"- 完成时间: {observed_at}")
     if event.get("terminal_error"):
         lines.append("【原始终止错误】")
         lines.append(json.dumps(event["terminal_error"], ensure_ascii=False))
+    elif isinstance(event.get("denied_actions"), list) and event["denied_actions"]:
+        lines.append("【被拒绝动作（denied_actions）】")
+        lines.append(json.dumps(event["denied_actions"], ensure_ascii=False))
     if event.get("model_discovery"):
         lines.append("【模型目录查询结果；id 可原样用作 model，不保证账号权限】")
         lines.append(json.dumps(event["model_discovery"], ensure_ascii=False))
     if summary:
         lines.append("")
-        lines.append("【它的结论（末条回复摘要 / 输出尾部）】")
+        lines.append("【它的结论（最终答复）】" if kind == "agy" else "【它的结论（末条回复摘要 / 输出尾部）】")
         lines.append(summary)
     elif event.get("encrypted"):
         lines.append("")
         lines.append("（该子对话为加密对话，结论未随事件明文带出；用 subagent_get_session 在本对话内解密查看。）")
+    elif kind == "agy":
+        lines.append("")
+        rstate = str(event.get("result_state") or "")
+        if rstate == "unparsed_log_tail":
+            lines.append("（旧执行端未上报结构化 result_text，且 log_tail 不含完整 result 事件；已拦截原始 NDJSON 行，未将中间事件误作最终答复。）")
+        elif rstate == "empty_response":
+            lines.append("（AGY 最终 result.response 为空，本次未返回文本答复。）")
+        else:
+            lines.append("（AGY 本次未产出最终 result.response 答复。）")
     lines.append("")
     lines.append(
         f"要看完整过程/结果：subagent_get_session(agent_type=\"{kind}\", session_id=\""

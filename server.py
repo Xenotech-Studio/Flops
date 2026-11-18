@@ -1087,9 +1087,10 @@ async def _subagent_cli_task_finished_with_models(
     user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any],
 ) -> None:
     """Run outside the websocket receive loop so its model-list reply can arrive."""
-    from agent.tools.subagent.api import failure_fields
+    from agent.tools.subagent.api import failure_fields, normalize_agy_task_finished
+    normalized = normalize_agy_task_finished(data, kind=str(assoc.get("kind") or ""))
     enriched = await _enrich_subagent_model_failure(
-        data, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
+        normalized, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
         user_id, str(assoc.get("spawner_conversation_id") or ""), assoc.get("device_id"),
     )
     # Keep the per-task result until the existing association TTL expires. Session
@@ -5416,7 +5417,9 @@ def _subagent_cli_task_finished_push(
     spawner = str(assoc.get("spawner_conversation_id") or "").strip()
     status = str(data.get("status") or "exited")
     exit_code = data.get("exit_code")
-    from agent.tools.subagent.api import failure_fields
+    from agent.tools.subagent.api import failure_fields, normalize_agy_task_finished
+    subagent_kind = str(assoc.get("kind") or data.get("subagent_kind") or "claude")
+    data = normalize_agy_task_finished(data, kind=subagent_kind)
     rich_failure = failure_fields(data)
     log_tail = str(data.get("log_tail") or "").strip()
     partial = data.get("partial") is True
@@ -5424,12 +5427,23 @@ def _subagent_cli_task_finished_push(
           and data.get("agent_ok") is not False)
     new_status = "partial" if partial else "done" if ok else "failed"
     result_text = str(data.get("result_text") or "").strip()
-    summary = result_text[-4000:] if result_text else log_tail[:400] if log_tail else (
-        f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
+    if subagent_kind == "agy":
+        summary = result_text
+    else:
+        summary = result_text[-4000:] if result_text else log_tail[:400] if log_tail else (
+            f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
+        )
+    agy_meta: Dict[str, Any] = (
+        {k: data[k] for k in (
+            "result_state", "result_text_truncated", "result_text_total_chars",
+            "actual_model", "actual_model_source", "actual_model_status",
+        ) if data.get(k) not in (None, "", False)}
+        if subagent_kind == "agy"
+        else {}
     )
     title = str(data.get("title") or "")
     title_source = str(data.get("title_source") or "")
-    raw_model = data.get("model")
+    raw_model = data.get("actual_model") or data.get("model")
     model = (
         raw_model.strip()
         if isinstance(raw_model, str) and raw_model.strip() and raw_model.strip().lower() not in ("auto", "default")
@@ -5447,7 +5461,7 @@ def _subagent_cli_task_finished_push(
                         model = rec_model
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary, **rich_failure,
+                {"status": new_status, "result_summary": summary, **rich_failure, **agy_meta,
                  **({"model": model} if model else {}),
                  **{k: data[k] for k in ("title", "title_source") if k in data}},
             )
@@ -5462,7 +5476,7 @@ def _subagent_cli_task_finished_push(
         return
     payload: Dict[str, Any] = {
         "kind": "subagent_done",
-        "subagent_kind": str(assoc.get("kind") or "claude"),
+        "subagent_kind": subagent_kind,
         "session_id": session_id,
         "task_id": task_id,
         "origin_attribution": task_origin(user_id, spawner, task_id,
@@ -5471,6 +5485,7 @@ def _subagent_cli_task_finished_push(
         **({"model": model} if model else {}),
         "summary": summary,
         **rich_failure,
+        **agy_meta,
         "status": new_status,
         **({"partial": True} if partial else {}),
         "exit_code": exit_code,
