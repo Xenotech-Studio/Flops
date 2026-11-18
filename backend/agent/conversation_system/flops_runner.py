@@ -4755,21 +4755,36 @@ async def execute_manual_compaction(
         request_id=request_id,
     )
 
-    if context_policy.ENABLED:
-        try:
-            await asyncio.to_thread(context_policy.refresh, user_id, conversation_id, session.meta)
-        except Exception:
-            pass
-    else:
-        from .compress import refresh_compaction_state_from_redis
-        refresh_compaction_state_from_redis(_r, conv_key, session.meta)
-
-    summaries = await asyncio.to_thread(hybrid_store.list_conv_compactions, conversation_id)
-    if summaries:
-        session.meta["context_summaries"] = summaries
-
     res = translate_compaction_outcome(outcome, message_count=msg_count)
+    committed_generation: Optional[int] = None
+    if res.get("compacted") is True and outcome.startswith("ok:generation="):
+        try:
+            committed_generation = int(outcome.split("=", 1)[1])
+        except (TypeError, ValueError):
+            committed_generation = None
+
+    state_refreshed = True
+    try:
+        if context_policy.ENABLED:
+            await asyncio.to_thread(context_policy.refresh, user_id, conversation_id, session.meta)
+        else:
+            from .compress import refresh_compaction_state_from_redis
+            refresh_compaction_state_from_redis(_r, conv_key, session.meta)
+    except Exception as exc:
+        state_refreshed = False
+        logger.warning(
+            "[%s] manual compaction state refresh failed after outcome=%s (%s)",
+            request_id,
+            "committed" if res.get("compacted") is True else "not_committed",
+            type(exc).__name__,
+        )
+
     gen, reason, aid, covers = _state_snapshot()
+    if res.get("compacted") is True:
+        if gen is None:
+            gen = committed_generation
+        if reason is None:
+            reason = "manual_compaction"
     res.update(
         conversation_id=conversation_id,
         generation=gen,
@@ -4780,93 +4795,128 @@ async def execute_manual_compaction(
     if not res["ok"]:
         res["detail"] = res["message"]
         return res
+    if res.get("compacted") is not True:
+        return res
+
+    # The generation is already atomically committed. Everything below is display-only
+    # enrichment and must never turn that durable success into an HTTP failure.
+    res["display_data_complete"] = False
+    if not state_refreshed:
+        return res
+    summaries_refreshed = True
+    try:
+        summaries = await asyncio.to_thread(hybrid_store.list_conv_compactions, conversation_id)
+        if summaries:
+            session.meta["context_summaries"] = summaries
+            gen, reason, aid, covers = _state_snapshot()
+            res.update(
+                generation=gen if gen is not None else committed_generation,
+                trigger_reason=reason or "manual_compaction",
+                active_context_summary_id=aid,
+                covers_exclusive_end=covers,
+            )
+    except Exception as exc:
+        summaries_refreshed = False
+        logger.warning(
+            "[%s] manual compaction committed but summary display refresh failed (%s)",
+            request_id,
+            type(exc).__name__,
+        )
 
     # 成功提交新代际后：仅当本对话未在期间新起 run 且历史条数一致时，刷新展示快照（投影 + 上下文环）。
-    proj_l1: Dict[str, Any] = await asyncio.to_thread(
-        build_context_projection_l1_for_api,
-        {**session.meta, "messages": session.messages},
-        primary_system_l1_chars=runner.primary_cc,
-        tools_schema_l1_chars=runner.tools_cc,
-        primary_system_l1_tokens=runner.primary_tok,
-        tools_schema_l1_tokens=runner.tools_tok,
-        model_id=main_model,
-    )
-    proj_snap = {k: v for k, v in proj_l1.items() if k != "plaintext_available"}
-    proj_snap["as_of"] = datetime.now().isoformat()
-    proj_l1["plaintext_available"] = True
-    proj_l1["as_of"] = proj_snap["as_of"]
-
-    anchor = context_usage.saved_anchor(session.meta, user_id, conversation_id)
-    prev_obs_raw = session.meta.get(context_usage.SNAPSHOT_KEY)
-    prev_obs = cast(Dict[str, Any], prev_obs_raw) if isinstance(prev_obs_raw, dict) else {}
-    projection_unverified = bool(prev_obs.get("requires_final_wire"))
-    wire = await asyncio.to_thread(
-        context_usage.project_display_wire,
-        session.meta,
-        session.messages,
-        model_id=main_model,
-        system=_sys_text,
-        tools=_tools_list,
-        primary_tokens=int(runner.primary_tok or 0),
-        tools_tokens=int(runner.tools_tok or 0),
-        backfill=True,
-        pending=False,
-        primary_chars=int(runner.primary_cc or 0),
-        tools_chars=int(runner.tools_cc or 0),
-        projection_model=main_model,
-        inject_zwsp=False,
-    )
-    usage_snap = await asyncio.to_thread(
-        context_usage.build_snapshot,
-        user_id=user_id,
-        conversation_id=conversation_id,
-        model_id=main_model,
-        run_id="",
-        request_id=request_id,
-        step=0,
-        meta=session.meta,
-        messages=session.messages,
-        wire=wire,
-        tools=_tools_list,
-        anchor=anchor,
-        streaming=False,
-        projection_unverified=projection_unverified,
-    )
-    usage_snap["requires_final_wire"] = projection_unverified
-
-    concurrent_run = await is_run_active_fn() if is_run_active_fn is not None else False
-    db = getattr(runtime, "database", None)
-    if not concurrent_run and db is not None:
-        stored_count = await asyncio.to_thread(
-            functools.partial(db.count_messages, conversation_id, owner_id=user_id),
+    try:
+        proj_l1: Dict[str, Any] = await asyncio.to_thread(
+            build_context_projection_l1_for_api,
+            {**session.meta, "messages": session.messages},
+            primary_system_l1_chars=runner.primary_cc,
+            tools_schema_l1_chars=runner.tools_cc,
+            primary_system_l1_tokens=runner.primary_tok,
+            tools_schema_l1_tokens=runner.tools_tok,
+            model_id=main_model,
         )
-        if stored_count == len(session.messages):
-            session.meta["context_projection_snapshot"] = proj_snap
-            session.meta[context_usage.SNAPSHOT_KEY] = usage_snap
-            await asyncio.to_thread(
-                functools.partial(
-                    db.patch_meta,
-                    conversation_id,
-                    {
-                        "active_context_summary_id": aid,
-                        "context_projection_snapshot": proj_snap,
-                        context_usage.SNAPSHOT_KEY: usage_snap,
-                    },
-                    owner_id=user_id,
-                ),
-            )
+        proj_snap = {k: v for k, v in proj_l1.items() if k != "plaintext_available"}
+        proj_snap["as_of"] = datetime.now().isoformat()
+        proj_l1["plaintext_available"] = True
+        proj_l1["as_of"] = proj_snap["as_of"]
 
-    public_usage = context_usage.context_usage_for_api(
-        {**session.meta, "messages": session.messages, "message_count": len(session.messages)},
-        user_id=user_id,
-        conversation_id=conversation_id,
-        selected_model_id=main_model,
-        snapshot=usage_snap,
-        live=True,
-    )
-    res.update(
-        context_summaries=session.meta.get("context_summaries") or [],
-        context_projection_l1=proj_l1,
-        context_usage=public_usage,
-    )
+        anchor = context_usage.saved_anchor(session.meta, user_id, conversation_id)
+        prev_obs_raw = session.meta.get(context_usage.SNAPSHOT_KEY)
+        prev_obs = cast(Dict[str, Any], prev_obs_raw) if isinstance(prev_obs_raw, dict) else {}
+        projection_unverified = bool(prev_obs.get("requires_final_wire"))
+        wire = await asyncio.to_thread(
+            context_usage.project_display_wire,
+            session.meta,
+            session.messages,
+            model_id=main_model,
+            system=_sys_text,
+            tools=_tools_list,
+            primary_tokens=int(runner.primary_tok or 0),
+            tools_tokens=int(runner.tools_tok or 0),
+            backfill=True,
+            pending=False,
+            primary_chars=int(runner.primary_cc or 0),
+            tools_chars=int(runner.tools_cc or 0),
+            projection_model=main_model,
+            inject_zwsp=False,
+        )
+        usage_snap = await asyncio.to_thread(
+            context_usage.build_snapshot,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            model_id=main_model,
+            run_id="",
+            request_id=request_id,
+            step=0,
+            meta=session.meta,
+            messages=session.messages,
+            wire=wire,
+            tools=_tools_list,
+            anchor=anchor,
+            streaming=False,
+            projection_unverified=projection_unverified,
+        )
+        usage_snap["requires_final_wire"] = projection_unverified
+
+        concurrent_run = await is_run_active_fn() if is_run_active_fn is not None else False
+        db = getattr(runtime, "database", None)
+        if not concurrent_run and db is not None:
+            stored_count = await asyncio.to_thread(
+                functools.partial(db.count_messages, conversation_id, owner_id=user_id),
+            )
+            if stored_count == len(session.messages):
+                session.meta["context_projection_snapshot"] = proj_snap
+                session.meta[context_usage.SNAPSHOT_KEY] = usage_snap
+                await asyncio.to_thread(
+                    functools.partial(
+                        db.patch_meta,
+                        conversation_id,
+                        {
+                            "active_context_summary_id": aid,
+                            "context_projection_snapshot": proj_snap,
+                            context_usage.SNAPSHOT_KEY: usage_snap,
+                        },
+                        owner_id=user_id,
+                    ),
+                )
+
+        public_usage = context_usage.context_usage_for_api(
+            {**session.meta, "messages": session.messages, "message_count": len(session.messages)},
+            user_id=user_id,
+            conversation_id=conversation_id,
+            selected_model_id=main_model,
+            snapshot=usage_snap,
+            live=True,
+        )
+        res.update(
+            context_summaries=session.meta.get("context_summaries") or [],
+            context_projection_l1=proj_l1,
+            context_usage=public_usage,
+            display_data_complete=state_refreshed and summaries_refreshed,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[%s] manual compaction committed but display snapshot assembly failed (%s)",
+            request_id,
+            type(exc).__name__,
+        )
     return res
