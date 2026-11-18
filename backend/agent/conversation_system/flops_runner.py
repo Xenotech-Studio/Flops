@@ -162,6 +162,7 @@ from agent.conversation_system.compress import (
     estimate_tokens,
     repair_stale_context_summary,
     prepare_context_projection,
+    run_forced_compaction_exclusive,
     run_manual_compaction_exclusive,
     schedule_async_compaction_if_idle,
     translate_compaction_outcome,
@@ -688,6 +689,11 @@ class FlopsRunner(Runner):
         # hard-drain 无法把 canonical projection 压进窗口时置位；最终 wire 必须走
         # emergency trim + 再计量，不能沿用旧版“warning 后照发”的 fail-open 行为。
         self._context_hard_drain_failed = False
+        # Provider-confirmed overflow recovery is per LLM step and one-shot.
+        # The framework separately enforces one accepted recovery request.
+        self._context_overflow_recovery_attempted = False
+        self._context_overflow_recovery_status = ""
+        self._context_overflow_compaction_outcome = ""
         self._context_backfill = True
         self._context_projection_tokens: Optional[int] = None
         self._context_usage_anchor: Optional[Dict[str, Any]] = None
@@ -1163,6 +1169,9 @@ class FlopsRunner(Runner):
         # 每步文本/思考累积复位（inline 14644-14648）
         self._reset_stream_state()
         self._step_retry_count = self._empty_completion_count = self._attempt_serial = 0
+        self._context_overflow_recovery_attempted = False
+        self._context_overflow_recovery_status = ""
+        self._context_overflow_compaction_outcome = ""
         self._step_failed_attempts = []
         self._dispatch_slot = 0
         self._in_dispatch = False
@@ -3397,6 +3406,21 @@ class FlopsRunner(Runner):
         if isinstance(exc, PreflightError):
             self._error_message = str(exc)
             return self._error_message
+        from . import context_policy
+        if context_policy.is_explicit_context_overflow(exc):
+            self._record_llm_attempt("failed", exc)
+            recovery = self._context_overflow_recovery_status or "not_retried"
+            error_msg, category = _err_report.context_overflow_user_message(recovery)
+            logger.warning(
+                "%s错误归类: %s recovery=%s compaction=%s — %s",
+                _pfx,
+                category,
+                recovery,
+                self._context_overflow_compaction_outcome or "none",
+                error_msg.splitlines()[0],
+            )
+            self._error_message = error_msg
+            return error_msg
         self._record_llm_attempt("failed", exc)
         if isinstance(exc, UnusableLLMResponseError):
             self._error_message = str(exc)
@@ -3520,6 +3544,127 @@ class FlopsRunner(Runner):
             }, ensure_ascii=False))
         # build_request now recalculates the next-wire projection and observation
         # using the admitted history, bound model and original per-input effort.
+
+    def _provider_overflow_replay_is_safe(self, acc: StreamAccumulator) -> bool:
+        """Whether this failed attempt has no visible output or tool side effect."""
+        if (
+            self._attempt_visible
+            or self._attempt_hosted
+            or self._in_dispatch
+            or self._steer_output_started
+            or bool(self._responses_display)
+            or bool(getattr(self, "tool_calls", []))
+        ):
+            return False
+        try:
+            return not acc.text and not acc.reasoning and not acc.tool_calls()
+        except Exception:
+            # Malformed partial tool state is evidence, not permission to replay.
+            return False
+
+    async def _force_compaction_after_provider_overflow(self) -> str:
+        """Persist current facts, force one atomic generation, then refresh it."""
+        model = self.main_model_for_compress or self.model_for_user
+        if not model:
+            return "skip:missing_model"
+        self.session.meta["messages"] = self.chat_messages
+        await self._sync_messages_and_touch()
+        outcome = await run_forced_compaction_exclusive(
+            user_id=self.user_id,
+            conversation_id=self.conversation_id,
+            redis_client=redis_clients.redis_client_user,
+            redis_key=self.conv_key,
+            main_model_id=model,
+            primary_system_l1_chars=self.primary_cc,
+            tools_schema_l1_chars=self.tools_cc,
+            primary_system_l1_tokens=self.primary_tok,
+            tools_schema_l1_tokens=self.tools_tok,
+            request_id=f"{self.request_id}:provider-overflow-step-{self.step + 1}",
+            trigger_reason="provider_context_overflow",
+        )
+        if outcome.startswith("ok:"):
+            from . import context_policy
+            refreshed = await asyncio.to_thread(
+                context_policy.refresh,
+                self.user_id,
+                self.conversation_id,
+                self.session.meta,
+            )
+            if not refreshed:
+                return "skip:compaction_state_unavailable"
+        return outcome
+
+    @override
+    async def recover_llm_failure(
+        self, exc: BaseException, acc: StreamAccumulator, attempt: int,
+    ) -> Optional[Dict[str, Any]]:
+        """One-shot recovery for a provider-confirmed underestimated context."""
+        from . import context_policy
+
+        if not context_policy.is_explicit_context_overflow(exc):
+            return None
+        if self._context_overflow_recovery_attempted:
+            self._context_overflow_recovery_status = "retried"
+            return None
+        if not self._provider_overflow_replay_is_safe(acc):
+            self._context_overflow_recovery_status = "unsafe_after_output"
+            return None
+
+        # Mark before any await: cancellation or an exception cannot reopen the
+        # recovery budget and trigger another paid summary call.
+        self._context_overflow_recovery_attempted = True
+        await self._stop_prefill_progress()
+        self._record_llm_attempt("context_overflow", exc)
+        try:
+            outcome = await self._force_compaction_after_provider_overflow()
+        except asyncio.CancelledError:
+            raise
+        except Exception as recovery_exc:
+            self._context_overflow_recovery_status = "compaction_failed"
+            self._context_overflow_compaction_outcome = type(recovery_exc).__name__
+            logger.warning(
+                "[%s] provider context overflow compaction raised: %s",
+                self.request_id,
+                type(recovery_exc).__name__,
+            )
+            return None
+
+        self._context_overflow_compaction_outcome = outcome
+        if not outcome.startswith("ok:"):
+            self._context_overflow_recovery_status = "compaction_failed"
+            logger.warning(
+                "[%s] provider context overflow compaction refused: %s",
+                self.request_id,
+                outcome,
+            )
+            return None
+
+        # Nothing from the rejected attempt was visible, so no client rollback
+        # frame is needed.  Reset only attempt-local accounting and rebuild the
+        # wire from the newly committed generation.  Do not run another compaction
+        # from this rebuild: the provider-overflow recovery budget is exactly one.
+        self._reset_stream_state()
+        self.last_call_meta = None
+        self._context_usage_request = None
+        self._context_hard_drain_failed = False
+        try:
+            rebuilt = await self._build_completion_kw(
+                backfill=True,
+                compaction_retry=False,
+                context_prepared=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as rebuild_exc:
+            self._context_overflow_recovery_status = "rebuild_failed"
+            logger.warning(
+                "[%s] provider context overflow request rebuild failed: %s",
+                self.request_id,
+                type(rebuild_exc).__name__,
+            )
+            return None
+        self._context_overflow_recovery_status = "retried"
+        return rebuilt
 
     @override
     async def on_llm_stream_retry(self, attempt: int, exc: BaseException, partial_text: str) -> None:

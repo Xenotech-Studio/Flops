@@ -3373,6 +3373,15 @@ _TRANSIENT_LLM_MSG_HINTS = (
 
 def _is_transient_llm_error(e: BaseException) -> bool:
     """该 LLM 异常是否属于首字节前可退避重试的瞬时故障。保守：拿不准判 False（立即上抛）。"""
+    # Responses may wrap a deterministic provider context rejection in HTTP 502.
+    # It has its own one-shot compaction recovery and must never fall through to
+    # the generic whole-step retry budget (especially after visible/hosted output).
+    try:
+        from agent.conversation_system.context_policy import is_explicit_context_overflow
+        if is_explicit_context_overflow(e):
+            return False
+    except Exception:
+        pass
     explicit = getattr(e, "retryable", None)
     if isinstance(explicit, bool):
         return explicit

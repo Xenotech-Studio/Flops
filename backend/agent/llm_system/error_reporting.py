@@ -17,12 +17,48 @@ CATEGORY_AUTH = "auth"
 CATEGORY_PROVIDER_5XX = "provider_5xx"
 CATEGORY_RATE_LIMIT = "rate_limit"
 CATEGORY_TIMEOUT = "timeout"
+CATEGORY_CONTEXT_OVERFLOW = "context_overflow"
 CATEGORY_REGION = "region_blocked"
 CATEGORY_NOT_ALLOWED = "request_not_allowed"
 CATEGORY_UNKNOWN = "unknown"
 
 # 只有这些是"外部世界的正常拒绝"，不值得当 error 报警
-_WARN_CATEGORIES = {CATEGORY_RATE_LIMIT, CATEGORY_REGION, CATEGORY_NOT_ALLOWED}
+_WARN_CATEGORIES = {
+    CATEGORY_RATE_LIMIT,
+    CATEGORY_CONTEXT_OVERFLOW,
+    CATEGORY_REGION,
+    CATEGORY_NOT_ALLOWED,
+}
+
+
+def context_overflow_user_message(recovery: str) -> Tuple[str, str]:
+    """Short user-facing outcome for an explicitly confirmed context overflow."""
+    next_step = "请点右下角「立刻压缩」后重试；仍不行时缩短最近工具输出或新开对话。"
+    if recovery == "retried":
+        return (
+            "供应商仍判定上下文过长；已自动压缩并重试一次，不会继续重复调用。" + next_step,
+            CATEGORY_CONTEXT_OVERFLOW,
+        )
+    if recovery == "unsafe_after_output":
+        return (
+            "供应商判定上下文过长，但模型已经开始输出或处理工具；为避免重复执行，本次未自动重试。"
+            + next_step,
+            CATEGORY_CONTEXT_OVERFLOW,
+        )
+    if recovery == "compaction_failed":
+        return (
+            "本地估算未超，但供应商判定上下文过长；自动压缩未能完成，本次未重试。" + next_step,
+            CATEGORY_CONTEXT_OVERFLOW,
+        )
+    if recovery == "rebuild_failed":
+        return (
+            "供应商判定上下文过长；已自动压缩，但仍无法安全重建请求，本次未重试。" + next_step,
+            CATEGORY_CONTEXT_OVERFLOW,
+        )
+    return (
+        "本地估算未超，但供应商判定上下文过长，本次未能安全自动重试。" + next_step,
+        CATEGORY_CONTEXT_OVERFLOW,
+    )
 
 
 def is_expected_category(category: str) -> bool:

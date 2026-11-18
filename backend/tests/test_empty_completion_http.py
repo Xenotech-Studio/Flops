@@ -315,6 +315,20 @@ def test_http_auth_length_and_quota_never_enter_empty_retry(harness,status,code)
     assert not [e for e in events if isinstance(e,ev.LLMStreamRetrying)]
 
 
+def test_explicit_context_overflow_is_excluded_from_generic_transient_retry():
+    import server
+
+    class WrappedOverflow(RuntimeError):
+        status_code = 502
+        body = {"error": {"code": "context_length_exceeded"}}
+
+    class TransientFailure(RuntimeError):
+        status_code = 503
+
+    assert server._is_transient_llm_error(WrappedOverflow("responses wrapper")) is False
+    assert server._is_transient_llm_error(TransientFailure("server unavailable")) is True
+
+
 def test_retry_emits_existing_wire_rollback_and_final_error(harness):
     import server
     h=harness;queue(h,*[[done()]]*3)

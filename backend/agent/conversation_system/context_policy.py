@@ -216,6 +216,11 @@ def _is_explicit_context_overflow(exc: BaseException) -> bool:
     return False
 
 
+def is_explicit_context_overflow(exc: BaseException) -> bool:
+    """Public product-layer classifier shared by summary and main-call recovery."""
+    return _is_explicit_context_overflow(exc)
+
+
 def _classify_summary_exception(exc: BaseException, model_id: str = "") -> str:
     """Map summary LLM failures to fixed, content-free reason identifiers."""
     text = str(exc or "")
@@ -265,15 +270,15 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
     ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
     state: dict[str, Any] = conversation[stable.STATE_KEY]
     messages = _prepared(conversation)
-    task_id = ""
-    task_started_at = 0.0
+    task_id = "ct-" + uuid.uuid4().hex
+    task_started_at = time.time()
     task_finished = False
     task_trigger_kind = "manual" if trigger_reason == "manual_compaction" else "automatic"
     fold_telemetry = stable.SummaryFoldTelemetry()
 
     def finish_task(result: str, failure_reason: str | None = None) -> str:
         nonlocal task_finished
-        if not task_id or task_finished:
+        if task_finished:
             return result
         task_finished = True
         try:
@@ -301,33 +306,31 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         return result
 
     try:
+        compaction_diagnostics.start_task(
+            task_id=task_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            trigger_kind=task_trigger_kind,
+            trigger_reason=trigger_reason,
+            model=main_model_id,
+            started_at=task_started_at,
+        )
+    except Exception as diagnostic_exc:
+        logger.warning(
+            "context compaction diagnostic start failed (%s); continuing compaction",
+            type(diagnostic_exc).__name__,
+        )
+
+    try:
         planned = stable.plan(config, policy, messages, _active(conversation), state,
             format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
             fixed_overhead_tokens=fixed_overhead_tokens, force=force)
         if planned is None:
-            return "skip:not_needed"
+            return finish_task("skip:not_needed")
         summary_history = stable.summary_history(
             config, messages, state, planned, format_metadata=format_message_metadata
         )
         transcript = stable.summary_transcript_from_history(planned["prev_text"], summary_history)
-        task_id = "ct-" + uuid.uuid4().hex
-        task_started_at = time.time()
-        try:
-            compaction_diagnostics.start_task(
-                task_id=task_id,
-                conversation_id=conversation_id,
-                request_id=request_id,
-                trigger_kind=task_trigger_kind,
-                trigger_reason=trigger_reason,
-                model=main_model_id,
-                started_at=task_started_at,
-            )
-        except Exception as diagnostic_exc:
-            logger.warning(
-                "context compaction diagnostic start failed (%s); continuing compaction",
-                type(diagnostic_exc).__name__,
-            )
-
         def summarize_segment(previous_summary: str, segment: list[dict[str, Any]]) -> str:
             segment_transcript = stable.summary_transcript_from_history(previous_summary, segment)
             user_prompt = (
