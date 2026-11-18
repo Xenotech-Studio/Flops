@@ -151,6 +151,7 @@ import './coplanner.css';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
+import { manualCompactionStatusForUi } from '../utils/manualCompactionStatus.js';
 import { marketIdOf, modelSupportsVision } from '../utils/models.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import SubagentViewModal from '../components/SubagentViewModal.jsx';
@@ -8460,9 +8461,89 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [contextCompressPlacement]);
 
   const [manualCompactByConv, setManualCompactByConv] = useState({});
+  const [manualCompactMonitorNonce, setManualCompactMonitorNonce] = useState(0);
   const manualCompactInflightRef = useRef(new Set());
   const activeConvIdForCompactRef = useRef(conversationId);
   activeConvIdForCompactRef.current = conversationId;
+  const manualCompactLoadedConversationId = conversation?.id;
+  const manualCompactActiveSummaryIdRef = useRef(conversation?.active_context_summary_id);
+  manualCompactActiveSummaryIdRef.current = conversation?.active_context_summary_id;
+
+  useEffect(() => {
+    const cid = String(conversationId || '').trim();
+    if (
+      !cid ||
+      !authenticated ||
+      conversationFetchLoading ||
+      !manualCompactLoadedConversationId ||
+      String(manualCompactLoadedConversationId) !== cid
+    ) {
+      return undefined;
+    }
+    let disposed = false;
+    let timer = null;
+    let controller = null;
+
+    const applyStatus = (payload) => {
+      const next = manualCompactionStatusForUi(payload);
+      setManualCompactByConv((prev) => {
+        if (disposed) return prev;
+        if (next) return { ...prev, [cid]: next };
+        if (!Object.prototype.hasOwnProperty.call(prev, cid)) return prev;
+        const copy = { ...prev };
+        delete copy[cid];
+        return copy;
+      });
+      return next;
+    };
+
+    const readStatus = async () => {
+      controller = new AbortController();
+      try {
+        const response = await fetch(
+          `${API_BASE}/conversations/${encodeURIComponent(cid)}/compact`,
+          { headers: getAuthHeadersRef.current(), signal: controller.signal },
+        );
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(String(payload?.detail || payload?.message || `请求失败（HTTP ${response.status}）`));
+        }
+        if (disposed) return;
+        const next = applyStatus(payload);
+        if (next?.state === 'running') {
+          timer = window.setTimeout(readStatus, 1500);
+        } else if (
+          next?.state === 'compacted' &&
+          typeof payload?.current_active_context_summary_id === 'string' &&
+          payload.current_active_context_summary_id !== manualCompactActiveSummaryIdRef.current
+        ) {
+          // A refresh can load the conversation just before the compaction CAS.
+          // Re-read once at the terminal edge so the summary/ring matches it.
+          void refetchConversationCanonical(cid);
+        }
+      } catch (err) {
+        if (disposed || err?.name === 'AbortError') return;
+        applyStatus({
+          status: 'unknown',
+          message: String(err?.message || '暂时无法确认压缩状态，请稍后刷新。'),
+        });
+      }
+    };
+
+    void readStatus();
+    return () => {
+      disposed = true;
+      if (timer != null) window.clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [
+    conversationId,
+    authenticated,
+    conversationFetchLoading,
+    manualCompactLoadedConversationId,
+    manualCompactMonitorNonce,
+    refetchConversationCanonical,
+  ]);
 
   const manualCompactControl = useMemo(() => {
     const cid = String(conversationId || '').trim();
@@ -8568,6 +8649,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             message: String(res.message || res.detail || '当前对话暂无可压缩的历史内容'),
           },
         }));
+      } else if (res && res.code === 'compaction_in_progress') {
+        setManualCompactByConv((prev) => ({
+          ...prev,
+          [cid]: manualCompactionStatusForUi(res),
+        }));
+        setManualCompactMonitorNonce((value) => value + 1);
       } else {
         setManualCompactByConv((prev) => ({
           ...prev,

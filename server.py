@@ -262,6 +262,7 @@ from agent.conversation_system.compress import (
     build_llm_messages_with_context_projection,
     expand_canonical_to_llm_messages,
     is_compaction_running,
+    manual_compaction_status,
     model_max_input_tokens_for,
     verbatim_hard_max_tokens,
     verbatim_max_tokens_limit,
@@ -15934,6 +15935,32 @@ async def post_conversation_title(
     except Exception:
         pass
     return {"ok": True, "title": new_title, "title_user_set": True}
+
+
+@app.get("/api/conversations/{conversation_id}/compact")
+async def get_compaction_status(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    """Read the current or latest manual-compaction state without message data."""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        await asyncio.to_thread(
+            _durable_input.restore_conversation_cache,
+            redis_client_user,
+            user_id,
+            conversation_id,
+        )
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    result = await asyncio.to_thread(manual_compaction_status, user_id, conversation_id)
+    return JSONResponse(
+        status_code=200,
+        content=result,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/conversations/{conversation_id}/compact")

@@ -217,6 +217,13 @@ def manual_env(monkeypatch):
                 json=body if body is not None else {},
             )
 
+    async def get_compact_status(cid: str, *, auth_token: str = token) -> httpx.Response:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            return await client.get(
+                f"/api/conversations/{cid}/compact",
+                headers={"Authorization": f"Bearer {auth_token}"},
+            )
+
     async def get_conv(cid: str, *, auth_token: str = token) -> httpx.Response:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
             return await client.get(
@@ -238,6 +245,7 @@ def manual_env(monkeypatch):
         calls=calls,
         make_conv=make_conv,
         post_compact=post_compact,
+        get_compact_status=get_compact_status,
         get_conv=get_conv,
     )
 
@@ -275,6 +283,14 @@ def test_manual_below_threshold_compacts_preserves_messages_pairing_and_old_clie
         assert data["trigger_reason"] == "manual_compaction"
         assert isinstance(data["active_context_summary_id"], str) and data["active_context_summary_id"].startswith("cs-")
         assert len(manual_env.calls) == 1
+
+        status_resp = await manual_env.get_compact_status(cid)
+        assert status_resp.status_code == 200
+        assert status_resp.headers.get("cache-control") == "no-store"
+        status_data = status_resp.json()
+        assert status_data["status"] == "compacted"
+        assert status_data["current_generation"] == 1
+        assert status_data["current_active_context_summary_id"] == data["active_context_summary_id"]
 
         # Request capture was NOT auto-enabled.
         assert not IsolatedCaptureStore.path.exists()
@@ -372,6 +388,8 @@ def test_user_isolation_and_short_conversation_noop(manual_env):
         # Another user cannot inspect or compact owner's conversation.
         foreign = await manual_env.post_compact(cid, auth_token=manual_env.other_token)
         assert foreign.status_code == 404
+        foreign_status = await manual_env.get_compact_status(cid, auth_token=manual_env.other_token)
+        assert foreign_status.status_code == 404
         assert len(manual_env.calls) == 0
 
         # 1-message conversation -> noop without calling summary model.
@@ -384,6 +402,44 @@ def test_user_isolation_and_short_conversation_noop(manual_env):
         assert short_data["status"] == "noop"
         assert short_data["code"] == "not_needed"
         assert len(manual_env.calls) == 0
+
+        # A durable running row without a live worker (for example after a
+        # process interruption) is explicit unknown, never fake completion.
+        stale_cid, _ = manual_env.make_conv(messages=_synthetic_history(4))
+        compaction_diagnostics.start_task(
+            task_id="ct-stale-manual",
+            conversation_id=stale_cid,
+            request_id="stale-request",
+            trigger_kind="manual",
+            trigger_reason="manual_compaction",
+            model=manual_env.model,
+            started_at=1.0,
+        )
+        stale_status = (await manual_env.get_compact_status(stale_cid)).json()
+        assert stale_status["status"] == "unknown"
+        assert stale_status["code"] == "compaction_status_unknown"
+
+        conflict_cid, _ = manual_env.make_conv(messages=_synthetic_history(4))
+        compaction_diagnostics.finish_task(
+            task_id="ct-finished-conflict",
+            conversation_id=conflict_cid,
+            request_id="conflict-request",
+            trigger_kind="manual",
+            trigger_reason="manual_compaction",
+            model=manual_env.model,
+            started_at=1.0,
+            finished_at=2.0,
+            outcome="failure",
+            failure_reason="compaction_in_progress",
+            initial_overflow=False,
+            model_calls=0,
+            segmented_calls=0,
+            split_events=0,
+            max_depth=0,
+        )
+        conflict_status = (await manual_env.get_compact_status(conflict_cid)).json()
+        assert conflict_status["status"] == "failed"
+        assert conflict_status["code"] == "compaction_conflict_finished"
 
     asyncio.run(go())
 
@@ -430,6 +486,19 @@ def test_active_run_conflict_and_concurrent_duplicate_requests(manual_env, monke
         first_task = asyncio.create_task(manual_env.post_compact(cid))
         await asyncio.wait_for(entered.wait(), timeout=3)
 
+        # A freshly mounted client recovers the server-side running state.
+        running_resp = await manual_env.get_compact_status(cid)
+        assert running_resp.status_code == 200
+        running_json = running_resp.json()
+        assert running_json == {
+            "ok": True,
+            "compacted": False,
+            "status": "running",
+            "code": "compaction_in_progress",
+            "message": "正在压缩当前对话上下文…",
+            "conversation_id": cid,
+        }
+
         # Duplicate request while first is inflight must immediately return 409 compaction_in_progress.
         dup_resp = await manual_env.post_compact(cid)
         assert dup_resp.status_code == 409
@@ -437,11 +506,19 @@ def test_active_run_conflict_and_concurrent_duplicate_requests(manual_env, monke
         assert dup_json["compacted"] is False
         assert dup_json["code"] == "compaction_in_progress"
 
+        still_running = await manual_env.get_compact_status(cid)
+        assert still_running.json()["status"] == "running"
+
         release.set()
         first_resp = await first_task
         assert first_resp.status_code == 200
         assert first_resp.json()["compacted"] is True
         assert first_resp.json()["generation"] == 1
+        terminal = await manual_env.get_compact_status(cid)
+        terminal_json = terminal.json()
+        assert terminal_json["status"] == "compacted"
+        assert terminal_json["current_generation"] == 1
+        assert terminal_json["finished_at"] >= terminal_json["started_at"]
         assert len(manual_env.calls) == 1
         tasks = compaction_diagnostics.list_tasks(cid)
         assert len(tasks) == 1  # duplicate HTTP request never became a second logical summary task
@@ -536,6 +613,11 @@ def test_failures_and_overflow_never_advance_generation_or_fake_success(manual_e
         assert failed_task[0]["outcome"] == "failure"
         assert failed_task[0]["initial_overflow"] == 1
         assert failed_task[0]["model_calls"] == 3
+        failed_status = (await manual_env.get_compact_status(failed_split_cid)).json()
+        assert failed_status["status"] == "failed"
+        assert failed_status["code"] == "provider_timeout"
+        assert "超时" in failed_status["message"]
+        assert failed_status["finished_at"] >= failed_status["started_at"]
 
         # 4) A 429 is not an overflow and must not fan out into segmented calls.
         rate_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))

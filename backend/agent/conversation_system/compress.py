@@ -61,6 +61,7 @@ from agent.conversation_system.store import (
 )
 from agent.conversation_system.data import hybrid_store as _hybrid
 from agent.conversation_system.data import compaction_diagnostics
+from agent.conversation_system.data import context_policy as _context_policy_store
 from agent.conversation_system.message_metadata import format_message_metadata
 
 logger = logging.getLogger(__name__)
@@ -1169,6 +1170,88 @@ def is_compaction_running(user_id: str, conversation_id: str) -> bool:
     with _inflight_lock:
         t = _inflight_tasks.get(_inflight_key(user_id, conversation_id))
         return bool(t and not t.done())
+
+
+def manual_compaction_status(user_id: str, conversation_id: str) -> Dict[str, Any]:
+    """Return content-free server-authoritative state for manual compaction UI.
+
+    The in-process task is authoritative for the live state.  Durable
+    diagnostics supply the terminal result after a browser remount.  A durable
+    ``running`` row without a live task is reported as unknown rather than
+    pretending that an interrupted worker completed.
+    """
+    if is_compaction_running(user_id, conversation_id):
+        return {
+            "ok": True,
+            "compacted": False,
+            "status": "running",
+            "code": "compaction_in_progress",
+            "message": "正在压缩当前对话上下文…",
+            "conversation_id": conversation_id,
+        }
+
+    latest = compaction_diagnostics.latest_manual_task(conversation_id)
+    if latest is None:
+        return {
+            "ok": True,
+            "compacted": False,
+            "status": "idle",
+            "code": "no_manual_compaction",
+            "message": "",
+            "conversation_id": conversation_id,
+        }
+
+    started_at = latest.get("started_at")
+    finished_at = latest.get("finished_at")
+    if latest.get("outcome") == "running":
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "unknown",
+            "code": "compaction_status_unknown",
+            "message": "暂时无法确认压缩是否仍在进行，请稍后刷新。",
+            "conversation_id": conversation_id,
+            "started_at": started_at,
+            "finished_at": finished_at,
+        }
+
+    translated: Dict[str, Any]
+    if latest.get("outcome") == "success":
+        translated = translate_compaction_outcome("ok:diagnostic")
+    else:
+        failure_reason = str(latest.get("failure_reason") or "context_generation_error")
+        if failure_reason == "disabled":
+            translated = translate_compaction_outcome("disabled")
+        elif failure_reason == "compaction_in_progress":
+            # This row is terminal: the live-task check above has already
+            # proved the competing task is no longer running.  Do not return
+            # the live 409 code or clients would poll forever.
+            translated = {
+                "ok": False,
+                "compacted": False,
+                "status": "failed",
+                "code": "compaction_conflict_finished",
+                "message": "本次请求未启动；另一项压缩已结束，请刷新对话查看结果。",
+            }
+        else:
+            translated = translate_compaction_outcome(f"skip:{failure_reason}")
+    translated.pop("http_status", None)
+    translated.update(
+        conversation_id=conversation_id,
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+    if translated.get("compacted") is True:
+        try:
+            state, active = _context_policy_store.load(user_id, conversation_id)
+            translated["current_generation"] = state.get("generation") if isinstance(state, dict) else None
+            translated["current_active_context_summary_id"] = active.id if active else None
+        except Exception:
+            # The diagnostic terminal result remains authoritative; a display
+            # snapshot read failure must not turn it back into a running task.
+            translated["current_generation"] = None
+            translated["current_active_context_summary_id"] = None
+    return translated
 
 
 def borrow_inflight_compaction_task(
