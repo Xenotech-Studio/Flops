@@ -637,6 +637,51 @@ def test_automatic_and_cancelled_compactions_share_mechanism_and_task_denominato
     assert cancel_tasks[0]["model_calls"] == 1
 
 
+def test_provider_overflow_forced_compaction_has_one_content_free_task_row(manual_env, monkeypatch):
+    async def go():
+        cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        raw_before = deepcopy(manual_env.db.load_messages(cid, owner_id=manual_env.uid))
+        outcome = await compress.run_forced_compaction_exclusive(
+            user_id=manual_env.uid,
+            conversation_id=cid,
+            redis_client=manual_env.r,
+            redis_key=f"conversation:{manual_env.uid}:{cid}",
+            main_model_id=manual_env.model,
+            request_id="synthetic-provider-overflow",
+            trigger_reason="provider_context_overflow",
+        )
+        assert outcome.startswith("ok:")
+        assert manual_env.db.load_messages(cid, owner_id=manual_env.uid) == raw_before
+        tasks = compaction_diagnostics.list_tasks(cid)
+        assert len(tasks) == 1
+        task = tasks[0]
+        assert task["trigger_kind"] == "automatic"
+        assert task["trigger_reason"] == "provider_context_overflow"
+        assert task["outcome"] == "success" and task["model_calls"] == 1
+        assert not set(task) & {
+            "prompt", "body", "messages", "summary", "summary_text", "api_key", "token",
+        }
+
+        rejected_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        monkeypatch.setattr(compress, "call_context_summary", lambda _p, _m: "too short")
+        rejected = await compress.run_forced_compaction_exclusive(
+            user_id=manual_env.uid,
+            conversation_id=rejected_cid,
+            redis_client=manual_env.r,
+            redis_key=f"conversation:{manual_env.uid}:{rejected_cid}",
+            main_model_id=manual_env.model,
+            request_id="synthetic-provider-overflow-rejected",
+            trigger_reason="provider_context_overflow",
+        )
+        assert rejected == "skip:empty_summary"
+        rejected_tasks = compaction_diagnostics.list_tasks(rejected_cid)
+        assert len(rejected_tasks) == 1
+        assert rejected_tasks[0]["outcome"] == "failure"
+        assert rejected_tasks[0]["failure_reason"] == "empty_summary"
+
+    asyncio.run(go())
+
+
 def test_context_overflow_classifier_requires_explicit_provider_evidence():
     from agent.llm_system.responses_backend import ResponsesUpstreamError
 

@@ -76,10 +76,23 @@ def test_classify_priority_auth_before_5xx():
 
 def test_expected_category_drives_log_level():
     assert E.is_expected_category(E.CATEGORY_RATE_LIMIT)
+    assert E.is_expected_category(E.CATEGORY_CONTEXT_OVERFLOW)
     assert E.is_expected_category(E.CATEGORY_REGION)
     assert not E.is_expected_category(E.CATEGORY_UNKNOWN)
     assert not E.is_expected_category(E.CATEGORY_AUTH)
     print("test_expected_category_drives_log_level OK")
+
+
+def test_context_overflow_messages_report_recovery_outcome_and_next_step():
+    retried, category = E.context_overflow_user_message("retried")
+    assert category == E.CATEGORY_CONTEXT_OVERFLOW
+    assert "已自动压缩并重试一次" in retried and "立刻压缩" in retried
+
+    unsafe, _ = E.context_overflow_user_message("unsafe_after_output")
+    assert "避免重复执行" in unsafe and "缩短最近工具输出" in unsafe
+
+    failed, _ = E.context_overflow_user_message("compaction_failed")
+    assert "自动压缩未能完成" in failed and "新开对话" in failed
 
 
 def test_read_response_text_variants():

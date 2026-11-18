@@ -16,6 +16,7 @@ import asyncio
 import pytest
 import os
 import sys
+import types
 from types import SimpleNamespace as SN
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +30,7 @@ from flops_agent import (  # noqa: E402
 )
 from flops_agent.engine.runtime import LLMStreamRetryPolicy  # noqa: E402
 from flops_agent.entities import events as ev  # noqa: E402
+from flops_agent.entities.contracts import ProviderStreamChunk  # noqa: E402
 
 from conftest import finish_chunk, reasoning_chunk, text_chunk, tool_chunk  # noqa: E402
 
@@ -43,6 +45,14 @@ class _StreamBroken(Exception):
     def __init__(self, status_code: int = 503):
         super().__init__(f"stream broken ({status_code})")
         self.status_code = status_code
+
+
+class _ContextOverflow(RuntimeError):
+    status_code = 400
+    body = {"error": {"type": "invalid_request_error", "code": "context_length_exceeded"}}
+
+    def __init__(self):
+        super().__init__("provider rejected request")
 
 
 class ScriptedLLM:
@@ -226,6 +236,102 @@ def test_flops_runner_retries_midstream_drop():
     # 框架 stream_llm 每次重试都换新 StreamAccumulator，不需要产品层另外复位）。
     assert r.assistant_text == "你好世界"
     assert r.stream_acc is not None and r.stream_acc.text == "你好世界"
+
+
+def _stub_provider_overflow_recovery(r, outcome="ok:generation=2"):
+    calls = []
+
+    async def force(self):
+        calls.append("force")
+        return outcome
+
+    async def rebuild(self, **kwargs):
+        calls.append(("rebuild", kwargs))
+        return {"messages": [{"role": "user", "content": "compacted-wire"}], "stream": True}
+
+    r._force_compaction_after_provider_overflow = types.MethodType(force, r)
+    r._build_completion_kw = types.MethodType(rebuild, r)
+    return calls
+
+
+def test_provider_overflow_before_output_forces_once_rebuilds_and_resends():
+    llm = ScriptedLLM(([], _ContextOverflow()), ([text_chunk("完成")], None))
+    r, _events = _mk_flops_runner(llm, _policy(max_attempts=3))
+    calls = _stub_provider_overflow_recovery(r)
+
+    assert _run(r.stream_llm()) is True
+    assert llm.calls == 2
+    assert calls == [
+        "force",
+        ("rebuild", {"backfill": True, "compaction_retry": False, "context_prepared": True}),
+    ]
+    assert r._context_overflow_recovery_attempted is True
+    assert r._context_overflow_recovery_status == "retried"
+    assert r.assistant_text == "完成"
+
+
+@pytest.mark.parametrize("chunks", [
+    [text_chunk("已输出")],
+    [tool_chunk("read_file", cid="call-overflow", args='{"path":"/tmp/a"}')],
+    [ProviderStreamChunk("hosted_tool", {"id": "remote-search"}, True)],
+])
+def test_provider_overflow_after_output_or_tool_evidence_never_replays(chunks):
+    llm = ScriptedLLM((chunks, _ContextOverflow()))
+    r, _events = _mk_flops_runner(llm, _policy(max_attempts=3))
+    calls = _stub_provider_overflow_recovery(r)
+
+    with pytest.raises(_ContextOverflow) as raised:
+        _run(r.stream_llm())
+
+    assert llm.calls == 1
+    assert calls == []
+    assert r._context_overflow_recovery_status == "unsafe_after_output"
+    message = r.describe_error(raised.value)
+    assert "避免重复执行" in message and "立刻压缩" in message
+
+
+def test_provider_overflow_compaction_refusal_does_not_resend_or_loop():
+    llm = ScriptedLLM(([], _ContextOverflow()))
+    r, _events = _mk_flops_runner(llm, _policy(max_attempts=3))
+    calls = _stub_provider_overflow_recovery(r, "skip:summary_segment_indivisible")
+
+    with pytest.raises(_ContextOverflow) as raised:
+        _run(r.stream_llm())
+
+    assert llm.calls == 1 and calls == ["force"]
+    assert r._context_overflow_recovery_status == "compaction_failed"
+    message = r.describe_error(raised.value)
+    assert "自动压缩未能完成" in message and "立刻压缩" in message
+
+
+def test_provider_overflow_after_successful_recovery_stops_after_one_resend():
+    llm = ScriptedLLM(([], _ContextOverflow()), ([], _ContextOverflow()))
+    r, _events = _mk_flops_runner(llm, _policy(max_attempts=3))
+    calls = _stub_provider_overflow_recovery(r)
+
+    with pytest.raises(_ContextOverflow) as raised:
+        _run(r.stream_llm())
+
+    assert llm.calls == 2
+    assert calls[0] == "force" and sum(item == "force" for item in calls) == 1
+    message = r.describe_error(raised.value)
+    assert "已自动压缩并重试一次" in message and "不会继续重复调用" in message
+
+
+@pytest.mark.parametrize("exc", [
+    _StreamBroken(429),
+    _StreamBroken(500),
+    TimeoutError("read timeout"),
+])
+def test_non_context_provider_failures_never_trigger_compaction(exc):
+    llm = ScriptedLLM(([], exc))
+    r, _events = _mk_flops_runner(llm, None)
+    calls = _stub_provider_overflow_recovery(r)
+
+    with pytest.raises(type(exc)):
+        _run(r.stream_llm())
+
+    assert llm.calls == 1 and calls == []
 
 
 def test_flops_runner_retry_resets_dirty_state():

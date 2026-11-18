@@ -213,15 +213,17 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 `context_compaction_tasks` 在产品 SQLite 中按“一个逻辑压缩任务一行”记录无正文诊断：
 `trigger_kind/reason`、`model`、开始/结束时间、成功/失败、首次上下文超限、模型调用数、
 分段调用数、split 次数和最大深度。递归子请求不会增加任务分母，写统计失败也不会改变压缩结果。
+主请求被供应商明确判定超窗后的单次自动强制压缩记为
+`trigger_kind='automatic' AND trigger_reason='provider_context_overflow'`。
 只读查看频率示例：
 
 ```sql
-SELECT trigger_kind, COUNT(*) AS tasks,
-       SUM(initial_overflow) AS initially_overflowed,
-       SUM(segmented_calls) AS segmented_model_calls,
-       SUM(outcome='success') AS succeeded
+SELECT COUNT(*) AS total_compactions,
+       SUM(trigger_reason='provider_context_overflow') AS provider_overflow_fallbacks,
+       SUM(trigger_reason='provider_context_overflow' AND outcome='success') AS fallback_succeeded,
+       SUM(trigger_reason='provider_context_overflow' AND outcome='failure') AS fallback_failed
 FROM context_compaction_tasks
-GROUP BY trigger_kind;
+WHERE outcome <> 'running';
 ```
 
 请求采集沿用原有开关与独立库，在 `projection.context_policy_v1` 中保存实际请求的

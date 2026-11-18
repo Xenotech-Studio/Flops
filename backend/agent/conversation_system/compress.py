@@ -60,6 +60,7 @@ from agent.conversation_system.store import (
     update_root_meta_active_summary_id,
 )
 from agent.conversation_system.data import hybrid_store as _hybrid
+from agent.conversation_system.data import compaction_diagnostics
 from agent.conversation_system.message_metadata import format_message_metadata
 
 logger = logging.getLogger(__name__)
@@ -1458,6 +1459,123 @@ async def _async_compaction_runner(
     )
 
 
+def _record_forced_compaction_without_worker(
+    *, user_id: str, conversation_id: str, request_id: str, main_model_id: str,
+    trigger_reason: str, outcome: str, failure_reason: str,
+) -> None:
+    """Best-effort denominator row when a forced task cannot enter the worker."""
+    task_id = "ct-" + uuid.uuid4().hex
+    started_at = datetime.now(timezone.utc).timestamp()
+    trigger_kind = "manual" if trigger_reason == "manual_compaction" else "automatic"
+    try:
+        compaction_diagnostics.start_task(
+            task_id=task_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            trigger_kind=trigger_kind,
+            trigger_reason=trigger_reason,
+            model=main_model_id,
+            started_at=started_at,
+        )
+        compaction_diagnostics.finish_task(
+            task_id=task_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            trigger_kind=trigger_kind,
+            trigger_reason=trigger_reason,
+            model=main_model_id,
+            started_at=started_at,
+            outcome=outcome,
+            failure_reason=failure_reason,
+            initial_overflow=False,
+            model_calls=0,
+            segmented_calls=0,
+            split_events=0,
+            max_depth=0,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[%s] forced context compaction diagnostic failed (%s); result unchanged",
+            request_id,
+            type(exc).__name__,
+        )
+
+
+async def run_forced_compaction_exclusive(
+    *,
+    user_id: str,
+    conversation_id: str,
+    redis_client: Any,
+    redis_key: str,
+    main_model_id: str,
+    primary_system_l1_chars: int = 0,
+    tools_schema_l1_chars: int = 0,
+    primary_system_l1_tokens: Optional[int] = None,
+    tools_schema_l1_tokens: Optional[int] = None,
+    request_id: str = "",
+    trigger_reason: str,
+) -> str:
+    """强制压缩：共享单会话互斥槽位，跳过阈值但保留预算/质量/CAS。"""
+    if not context_compress_enabled():
+        _record_forced_compaction_without_worker(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            main_model_id=main_model_id,
+            trigger_reason=trigger_reason,
+            outcome="failure",
+            failure_reason="disabled",
+        )
+        return "disabled"
+    loop = asyncio.get_running_loop()
+    inflight_key = _inflight_key(user_id, conversation_id)
+
+    async def _forced_runner() -> str:
+        return await asyncio.to_thread(
+            _run_compaction_worker_sync,
+            redis_client=redis_client,
+            redis_key=redis_key,
+            main_model_id=main_model_id,
+            primary_system_l1_chars=primary_system_l1_chars,
+            tools_schema_l1_chars=tools_schema_l1_chars,
+            request_id=request_id,
+            primary_system_l1_tokens=primary_system_l1_tokens,
+            tools_schema_l1_tokens=tools_schema_l1_tokens,
+            force=True,
+            trigger_reason=trigger_reason,
+        )
+
+    conflict = False
+    with _inflight_lock:
+        existing = _inflight_tasks.get(inflight_key)
+        if existing is not None and not existing.done():
+            conflict = True
+            task = None
+        else:
+            task = loop.create_task(_forced_runner())
+            _inflight_tasks[inflight_key] = task
+
+    if conflict or task is None:
+        _record_forced_compaction_without_worker(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            main_model_id=main_model_id,
+            trigger_reason=trigger_reason,
+            outcome="failure",
+            failure_reason="compaction_in_progress",
+        )
+        return "conflict:compaction_in_progress"
+
+    try:
+        return await task
+    finally:
+        with _inflight_lock:
+            cur = _inflight_tasks.get(inflight_key)
+            if cur is task:
+                _inflight_tasks.pop(inflight_key, None)
+
+
 async def run_manual_compaction_exclusive(
     *,
     user_id: str,
@@ -1471,41 +1589,20 @@ async def run_manual_compaction_exclusive(
     tools_schema_l1_tokens: Optional[int] = None,
     request_id: str = "",
 ) -> str:
-    """手动立即压缩：与自动压缩共享单会话互斥槽位，跳过百分比触发阈值但保留全部保尾/预算/代际约束。"""
-    if not context_compress_enabled():
-        return "disabled"
-    loop = asyncio.get_running_loop()
-    inflight_key = _inflight_key(user_id, conversation_id)
-
-    async def _manual_runner() -> str:
-        return await asyncio.to_thread(
-            _run_compaction_worker_sync,
-            redis_client=redis_client,
-            redis_key=redis_key,
-            main_model_id=main_model_id,
-            primary_system_l1_chars=primary_system_l1_chars,
-            tools_schema_l1_chars=tools_schema_l1_chars,
-            request_id=request_id,
-            primary_system_l1_tokens=primary_system_l1_tokens,
-            tools_schema_l1_tokens=tools_schema_l1_tokens,
-            force=True,
-            trigger_reason="manual_compaction",
-        )
-
-    with _inflight_lock:
-        existing = _inflight_tasks.get(inflight_key)
-        if existing is not None and not existing.done():
-            return "conflict:compaction_in_progress"
-        task: "asyncio.Task[str]" = loop.create_task(_manual_runner())
-        _inflight_tasks[inflight_key] = task
-
-    try:
-        return await task
-    finally:
-        with _inflight_lock:
-            cur = _inflight_tasks.get(inflight_key)
-            if cur is task:
-                _inflight_tasks.pop(inflight_key, None)
+    """手动立即压缩兼容入口；行为由通用强制压缩互斥机制提供。"""
+    return await run_forced_compaction_exclusive(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        redis_client=redis_client,
+        redis_key=redis_key,
+        main_model_id=main_model_id,
+        primary_system_l1_chars=primary_system_l1_chars,
+        tools_schema_l1_chars=tools_schema_l1_chars,
+        primary_system_l1_tokens=primary_system_l1_tokens,
+        tools_schema_l1_tokens=tools_schema_l1_tokens,
+        request_id=request_id,
+        trigger_reason="manual_compaction",
+    )
 
 
 def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dict[str, Any]:
