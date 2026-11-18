@@ -1979,11 +1979,14 @@ async def _execute_via_executor_inner(
                     "required_capability": "executor.subagent.title.v1", "delivery": {"status": "not_delivered"},
                     "title_update": {"status": "unsupported"}, "error": "执行端不支持显式标题持久化，请升级 Core。"}
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
-        from agent.tools.subagent.steering import CAPABILITY as _CODEX_STEER_CAP, prepare_codex_dispatch, old_executor_busy
+        from agent.tools.subagent.steering import (CAPABILITY as _CODEX_STEER_CAP, AGY_CAPABILITY as _AGY_STEER_CAP,
+                                                    prepare_codex_dispatch, prepare_agy_dispatch, old_executor_busy, old_agy_busy)
         _codex_dispatch = (_subagent_agent_type(args) == "codex" and
                            function_name in ("subagent_start", "subagent_continue") and
                            _CODEX_STEER_CAP in executor_caps)
         _codex_legacy_busy = False
+        _agy_dispatch = (_subagent_agent_type(args) == "agy" and function_name in ("subagent_start", "subagent_continue") and _AGY_STEER_CAP in executor_caps)
+        _agy_legacy_busy = False
         # 同一 CLI 会话的并发续接门禁：上一轮异步 task 仍在跑（注册表 running + task 仍在 spawner
         # 运行集）就拒绝，不再开第二个进程。只拦「新派发」——热重载续派在上方 resume 分支已 return，
         # 不会走到这里被自己上一轮的 running 挡住。force=true 由模型在确认会话已停后显式顶替。
@@ -2012,6 +2015,10 @@ async def _execute_via_executor_inner(
                         if not _codex_dispatch:
                             return old_executor_busy(_busy_sid, _live_tid)
                         _codex_legacy_busy = not bool(_busy_rec.get("codex_control"))
+                    elif _subagent_agent_type(args) == "agy":
+                        if not _agy_dispatch:
+                            return old_agy_busy(_busy_sid, _live_tid)
+                        _agy_legacy_busy = not bool(_busy_rec.get("agy_control"))
                     else:
                         return subagent_session_busy_refusal(
                             session_id=_busy_sid,
@@ -2023,6 +2030,9 @@ async def _execute_via_executor_inner(
             exec_args = prepare_codex_dispatch(exec_args, args,
                 message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id),
                 legacy_busy=_codex_legacy_busy)
+        if _agy_dispatch:
+            exec_args = prepare_agy_dispatch(exec_args, args,
+                message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id), legacy_busy=_agy_legacy_busy)
         result = await dispatch(exec_tool, exec_args)
         if function_name in ("subagent_start", "subagent_continue"):
             result = await _enrich_subagent_model_failure(result, args, user_id, conversation_id, active_device_id)
@@ -2091,7 +2101,7 @@ async def _execute_via_executor_inner(
                             **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
-                            **{k: result[k] for k in ("title", "title_source", "model") if k in result},
+                            **{k: result[k] for k in ("title", "title_source", "model", "agy_control") if k in result},
                             "task_id": _sa_tid or None,
                         },
                     )
