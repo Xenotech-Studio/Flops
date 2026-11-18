@@ -196,8 +196,10 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 
 首次接入既有历史记录 `legacy_adoption`（generation 0），明确承认这是一处策略边界。
 后续仅在原有 66% 触发线启动压缩：上一代摘要与新增覆盖段共同进入摘要输入，
-该输入使用降档前工具表示，不再静默丢弃最早内容。现有输入字符上限（默认 80,000）
-超限时受控失败；摘要输出上限不调低。摘要、保尾和去重回注合计必须满足原有压后目标
+该输入使用降档前工具表示，不再静默丢弃最早内容。稳定压缩不再按本地固定 80,000 字符
+拒绝：先向实际摘要模型发送完整输入；仅当供应商明确报告 context-window 超限时，才沿保持
+工具调用/结果配对的时间边界递归折叠“前半 + 旧摘要”，再折叠“后半 + 中间摘要”。429、
+网络、认证、取消和普通服务端错误不进入分段。摘要输出上限不调低。摘要、保尾和去重回注合计必须满足原有压后目标
 （通常窗口 33%，仍受原有保尾下限保护），否则保留上一代；可选回注按完整项让出预算。
 最终 wire 超窗时新策略拒绝发送，不再用紧急裁字破坏指令或结构。
 
@@ -206,6 +208,21 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 稳定身份/档位、边界、代际及哈希，不存工具正文副本；正文仍按原权限和加密路径追索。
 每次真实请求从 SQLite 恢复完整代际；普通会话保存不能覆盖此状态，Redis 不是其权威来源。
 摘要期间的新到达消息在提交前重读并参与预算；摘要覆盖段若变化则拒绝提交。
+所有中间摘要只存在于压缩 worker 内存；最终摘要通过质量门、压后预算和 CAS 后才推进代际。
+
+`context_compaction_tasks` 在产品 SQLite 中按“一个逻辑压缩任务一行”记录无正文诊断：
+`trigger_kind/reason`、`model`、开始/结束时间、成功/失败、首次上下文超限、模型调用数、
+分段调用数、split 次数和最大深度。递归子请求不会增加任务分母，写统计失败也不会改变压缩结果。
+只读查看频率示例：
+
+```sql
+SELECT trigger_kind, COUNT(*) AS tasks,
+       SUM(initial_overflow) AS initially_overflowed,
+       SUM(segmented_calls) AS segmented_model_calls,
+       SUM(outcome='success') AS succeeded
+FROM context_compaction_tasks
+GROUP BY trigger_kind;
+```
 
 请求采集沿用原有开关与独立库，在 `projection.context_policy_v1` 中保存实际请求的
 版本、参数指纹、generation、projection_id、触发原因及边界。旧归档不回填；
@@ -226,7 +243,7 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 - 请求体（JSON，可选为空对象）：`{"k_conv_wire"?: "...", "k_agent_wire"?: "..."}`。加密对话与绑定加密
   Agent 沿用 `unwrap_request_keys` 解包到本请求 `contextvar`，`finally` 立即清除；不落盘密钥、不写正文日志、
   不自动开启请求录制、不创建对话 run 或追加消息。
-- 语义：跳过自动百分比触发阈值（`force=True`），其余保尾下限、工具配对、工具/图片代际降档、摘要输入字符上限、
+- 语义：跳过自动百分比触发阈值（`force=True`），其余保尾下限、工具配对、工具/图片代际降档、供应商超限递归分段、
   质量门、压后目标预算与 SQLite CAS 原子提交与自动压缩完全一致；代际状态与采集标签记 `reason` / `trigger_reason`
   为 `manual_compaction`。
 - 响应与状态码：
@@ -236,5 +253,5 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
     `irreducible_tail_floor` / `disabled`），旧代际保持不变。
   - `409`（`status="conflict"`）：当前会话存在活跃 `chat_v2` run（`run_active`）或进行中的压缩任务
     （`compaction_in_progress` / `concurrent_generation`）。
-  - `422` / `502`（`status="failed"`）：摘要输入超限（`summary_input_budget_exceeded` / `summary_context_overflow`）、
-    质量门拒绝、预算不可达或模型调用错误，旧代际与原始消息均不变。跨用户或不存在返回 `404`。
+  - `422` / `502`（`status="failed"`）：单条不可分、递归安全上限、质量门拒绝、预算不可达或模型调用错误，
+    旧代际与原始消息均不变。跨用户或不存在返回 `404`。

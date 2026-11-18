@@ -291,8 +291,8 @@ def max_output_tokens() -> int:
 
 def max_transcript_chars_for_summary() -> int:
     """
-    feed 给压缩 LLM 的 transcript L1 字符上限。新策略「每次从 msg[0] 重头生成」时，长会话
-    transcript 可能极大，超过此值则从最早一端做硬截断（前置截断标记）。
+    兼容旧配置读取。稳定压缩不再把这个固定字符数当作本地拒绝阈值；它会先发送完整摘要
+    输入，只有供应商明确报告上下文超限时才按完整消息/工具配对边界递归分段。
     """
     return max(20_000, _cfg_int("FLOPS_CONTEXT_COMPRESS_MAX_TRANSCRIPT_CHARS", 80_000))
 
@@ -1602,6 +1602,22 @@ def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dic
         "summary_context_overflow": (
             422,
             "待压缩内容超出当前模型的上下文窗口上限，无法完成摘要；已保留原状态。",
+        ),
+        "summary_segment_indivisible": (
+            422,
+            "单条待压缩消息已超过摘要模型上下文，无法在不切断消息或工具配对的前提下继续；已保留原状态。",
+        ),
+        "summary_split_depth_exceeded": (
+            422,
+            "摘要分段递归已达到安全深度上限，未丢弃任何历史；已保留原状态。",
+        ),
+        "summary_split_call_budget_exceeded": (
+            422,
+            "摘要分段调用已达到安全次数上限，未丢弃任何历史；已保留原状态。",
+        ),
+        "empty_summary_segment": (
+            422,
+            "摘要模型对某个分段返回空内容，无法安全合并完整历史；已保留原状态。",
         ),
         "irreducible_fixed_and_tail_budget": (
             422,

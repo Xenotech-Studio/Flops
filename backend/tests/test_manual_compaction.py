@@ -59,6 +59,7 @@ if not os.environ.get("FLOPS_DAD2026_KEY_DIR"):
 
 from agent.conversation_system import compress, context_policy, context_usage as cu
 from agent.conversation_system.data import context_policy as persistence
+from agent.conversation_system.data import compaction_diagnostics
 from agent.conversation_system.flops_database import FlopsDatabase
 from agent.conversation_system.flops_session import FlopsSession
 from agent.llm_system import request_capture, request_log
@@ -442,15 +443,24 @@ def test_active_run_conflict_and_concurrent_duplicate_requests(manual_env, monke
         assert first_resp.json()["compacted"] is True
         assert first_resp.json()["generation"] == 1
         assert len(manual_env.calls) == 1
+        tasks = compaction_diagnostics.list_tasks(cid)
+        assert len(tasks) == 1  # duplicate HTTP request never became a second logical summary task
+        assert tasks[0]["outcome"] == "success"
 
     asyncio.run(go())
 
 
 def test_failures_and_overflow_never_advance_generation_or_fake_success(manual_env, monkeypatch):
     async def go():
-        cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        original_summary = compress.call_context_summary
 
-        # 1) Summary input budget exceeded (extreme historical transcript overflow) -> 422, no model call.
+        # 1) The legacy 80K/ configured character cap is no longer a local refusal.
+        large_messages = _synthetic_history(18, tool_chars=20_000)
+        large_messages[0]["content"] = json.dumps(
+            {"中文": "必须完整保留" * 18_000, "english": "keep-this-json-field-" * 6_000},
+            ensure_ascii=False,
+        )
+        large_cid, _ = manual_env.make_conv(messages=large_messages)
         tight_policy = CompactionPolicy(
             enabled=True,
             verbatim_min_tail_tokens_abs=4_000,
@@ -459,40 +469,217 @@ def test_failures_and_overflow_never_advance_generation_or_fake_success(manual_e
             quality_gate_enabled=True,
         )
         monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), tight_policy))
-        r1 = await manual_env.post_compact(cid)
-        assert r1.status_code == 422
+        r1 = await manual_env.post_compact(large_cid)
+        assert r1.status_code == 200, r1.text
         b1 = r1.json()
-        assert b1["ok"] is False and b1["compacted"] is False
-        assert b1["code"] == "summary_input_budget_exceeded"
-        assert b1["generation"] == 0
-        assert len(manual_env.calls) == 0
+        assert b1["ok"] is True and b1["compacted"] is True
+        assert b1["generation"] == 1
+        assert len(manual_env.calls) == 1
+        assert len(manual_env.calls[-1][0]) > 80_000
+        direct_task = compaction_diagnostics.list_tasks(large_cid)
+        assert len(direct_task) == 1
+        assert direct_task[0]["outcome"] == "success"
+        assert direct_task[0]["initial_overflow"] == 0
+        assert direct_task[0]["model_calls"] == 1
 
         # Restore normal transcript budget.
         monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), manual_env.policy))
 
-        # 2) Provider context_length_exceeded during summary call -> 422 summary_context_overflow, generation stays 0.
-        def raise_overflow(_prompt: str, _mid: str) -> str:
-            raise RuntimeError("InvalidRequestError: context_length_exceeded — maximum context length is 32768 tokens")
+        # 2) An explicit provider overflow retries as earlier-half then later-half under one task row.
+        split_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        attempts: list[str] = []
 
-        monkeypatch.setattr(compress, "call_context_summary", raise_overflow)
-        r2 = await manual_env.post_compact(cid)
-        assert r2.status_code == 422
+        def overflow_then_summarize(prompt: str, mid: str) -> str:
+            attempts.append(prompt)
+            if len(attempts) == 1:
+                raise RuntimeError("InvalidRequestError: context_length_exceeded — maximum context length is 32768 tokens")
+            return original_summary(prompt, mid)
+
+        monkeypatch.setattr(compress, "call_context_summary", overflow_then_summarize)
+        r2 = await manual_env.post_compact(split_cid)
+        assert r2.status_code == 200, r2.text
         b2 = r2.json()
-        assert b2["ok"] is False and b2["compacted"] is False
-        assert b2["code"] == "summary_context_overflow"
-        assert b2["generation"] == 0
-        state, active = persistence.load(manual_env.uid, cid)
+        assert b2["ok"] is True and b2["compacted"] is True
+        assert b2["generation"] == 1
+        assert len(attempts) == 3
+        split_task = compaction_diagnostics.list_tasks(split_cid)
+        assert len(split_task) == 1
+        assert split_task[0]["outcome"] == "success"
+        assert split_task[0]["initial_overflow"] == 1
+        assert split_task[0]["model_calls"] == 3
+        assert split_task[0]["segmented_calls"] == 2
+        assert split_task[0]["split_events"] == 1
+
+        # 3) A later segment failure discards the in-memory intermediate summary and never commits.
+        failed_split_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        raw_before = deepcopy(manual_env.db.load_messages(failed_split_cid, owner_id=manual_env.uid))
+        failed_attempts = 0
+
+        def fail_later_segment(prompt: str, mid: str) -> str:
+            nonlocal failed_attempts
+            failed_attempts += 1
+            if failed_attempts == 1:
+                raise RuntimeError("context_length_exceeded")
+            if failed_attempts == 3:
+                raise RuntimeError("summary request timeout")
+            return original_summary(prompt, mid)
+
+        monkeypatch.setattr(compress, "call_context_summary", fail_later_segment)
+        failed_split = await manual_env.post_compact(failed_split_cid)
+        assert failed_split.status_code == 502, (failed_attempts, failed_split.text)
+        assert failed_split.json()["code"] == "provider_timeout"
+        state, active = persistence.load(manual_env.uid, failed_split_cid)
+        assert state is not None and state["generation"] == 0 and active is None
+        assert manual_env.db.load_messages(failed_split_cid, owner_id=manual_env.uid) == raw_before
+        failed_task = compaction_diagnostics.list_tasks(failed_split_cid)
+        assert len(failed_task) == 1
+        assert failed_task[0]["outcome"] == "failure"
+        assert failed_task[0]["initial_overflow"] == 1
+        assert failed_task[0]["model_calls"] == 3
+
+        # 4) A 429 is not an overflow and must not fan out into segmented calls.
+        rate_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+
+        def raise_rate_limit(_prompt: str, _mid: str) -> str:
+            raise RuntimeError("HTTP 429: rate limit exceeded")
+
+        monkeypatch.setattr(compress, "call_context_summary", raise_rate_limit)
+        r3 = await manual_env.post_compact(rate_cid)
+        assert r3.status_code == 502
+        b3 = r3.json()
+        assert b3["code"] == "provider_rate_limit"
+        state, active = persistence.load(manual_env.uid, rate_cid)
+        assert state is not None and state["generation"] == 0 and active is None
+        rate_task = compaction_diagnostics.list_tasks(rate_cid)
+        assert len(rate_task) == 1
+        assert rate_task[0]["outcome"] == "failure"
+        assert rate_task[0]["failure_reason"] == "provider_rate_limit"
+        assert rate_task[0]["model_calls"] == 1
+        assert rate_task[0]["segmented_calls"] == 0
+
+        # 5) Quality gate rejection leaves the generation and canonical history unchanged.
+        quality_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        monkeypatch.setattr(compress, "call_context_summary", lambda _p, _m: "English summary only. " * 60)
+        r4 = await manual_env.post_compact(quality_cid)
+        assert r4.status_code == 422
+        b4 = r4.json()
+        assert b4["ok"] is False and b4["compacted"] is False
+        assert b4["code"] == "quality_gate"
+        assert b4["generation"] == 0
+        state, active = persistence.load(manual_env.uid, quality_cid)
         assert state is not None and state["generation"] == 0 and active is None
 
-        # 3) Quality gate rejection (English summary for predominantly Chinese transcript) -> 422 quality_gate, generation stays 0.
-        monkeypatch.setattr(compress, "call_context_summary", lambda _p, _m: "English summary only. " * 60)
-        r3 = await manual_env.post_compact(cid)
-        assert r3.status_code == 422
-        b3 = r3.json()
-        assert b3["ok"] is False and b3["compacted"] is False
-        assert b3["code"] == "quality_gate"
-        assert b3["generation"] == 0
+        # Diagnostic schema is deliberately content-free.
+        quality_tasks = compaction_diagnostics.list_tasks(quality_cid)
+        assert len(quality_tasks) == 1
+        columns = set(quality_tasks[0])
+        assert not columns & {"prompt", "body", "messages", "summary", "summary_text", "api_key", "token"}
+
+    asyncio.run(go())
+
+
+def test_automatic_and_cancelled_compactions_share_mechanism_and_task_denominator(manual_env, monkeypatch):
+    # Automatic path: lower only the synthetic test trigger so it enters the same worker.
+    auto_policy = CompactionPolicy(
+        enabled=True,
+        max_window_fraction=0.04,
+        min_window_fraction=0.02,
+        verbatim_min_tail_tokens_abs=2_000,
+        reserved_tail_messages=10,
+        quality_gate_enabled=True,
+    )
+    monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), auto_policy))
+    auto_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    auto_result = compress._run_compaction_worker_sync(
+        redis_client=manual_env.r,
+        redis_key=f"conversation:{manual_env.uid}:{auto_cid}",
+        main_model_id=manual_env.model,
+        primary_system_l1_chars=0,
+        tools_schema_l1_chars=0,
+        request_id="synthetic-auto",
+    )
+    assert auto_result.startswith("ok:")
+    auto_tasks = compaction_diagnostics.list_tasks(auto_cid)
+    assert len(auto_tasks) == 1
+    assert auto_tasks[0]["trigger_kind"] == "automatic"
+    assert auto_tasks[0]["trigger_reason"] == "context_threshold"
+
+    # Cancellation propagates and records one failed logical task without a CAS commit.
+    monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), manual_env.policy))
+    cancel_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    conv = compress.load_merged_conversation(
+        manual_env.r, f"conversation:{manual_env.uid}:{cancel_cid}"
+    )
+    assert conv is not None
+
+    def cancel_summary(_prompt: str, _model: str) -> str:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(compress, "call_context_summary", cancel_summary)
+    with pytest.raises(asyncio.CancelledError):
+        context_policy.compact(
+            conv,
+            user_id=manual_env.uid,
+            conversation_id=cancel_cid,
+            redis_key=f"conversation:{manual_env.uid}:{cancel_cid}",
+            main_model_id=manual_env.model,
+            request_id="synthetic-cancel",
+            fixed_overhead_tokens=0,
+            force=True,
+            trigger_reason="manual_compaction",
+        )
+    state, active = persistence.load(manual_env.uid, cancel_cid)
+    assert state is not None and state["generation"] == 0 and active is None
+    cancel_tasks = compaction_diagnostics.list_tasks(cancel_cid)
+    assert len(cancel_tasks) == 1
+    assert cancel_tasks[0]["outcome"] == "failure"
+    assert cancel_tasks[0]["failure_reason"] == "cancelled"
+    assert cancel_tasks[0]["model_calls"] == 1
+
+
+def test_context_overflow_classifier_requires_explicit_provider_evidence():
+    from agent.llm_system.responses_backend import ResponsesUpstreamError
+
+    assert context_policy._is_explicit_context_overflow(
+        ResponsesUpstreamError(502, "Codex: context_length_exceeded")
+    )
+
+    class StructuredProviderError(RuntimeError):
+        status_code = 400
+        body = {"error": {"type": "invalid_request_error", "code": "context_window_exceeded"}}
+
+    assert context_policy._is_explicit_context_overflow(StructuredProviderError("request rejected"))
+    assert not context_policy._is_explicit_context_overflow(
+        ResponsesUpstreamError(400, "invalid_request_error")
+    )
+    assert not context_policy._is_explicit_context_overflow(
+        ResponsesUpstreamError(429, "context_length_exceeded")
+    )
+    assert not context_policy._is_explicit_context_overflow(
+        ResponsesUpstreamError(500, "context_length_exceeded")
+    )
+    assert not context_policy._is_explicit_context_overflow(
+        ResponsesUpstreamError(413, "request entity too large")
+    )
+    assert not context_policy._is_explicit_context_overflow(
+        RuntimeError("network connection closed while reading context window documentation")
+    )
+
+
+def test_diagnostic_write_failure_never_blocks_compaction(manual_env, monkeypatch):
+    cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+
+    def fail_diagnostic(**_kwargs):
+        raise OSError("synthetic diagnostics unavailable")
+
+    monkeypatch.setattr(compaction_diagnostics, "start_task", fail_diagnostic)
+    monkeypatch.setattr(compaction_diagnostics, "finish_task", fail_diagnostic)
+
+    async def go():
+        response = await manual_env.post_compact(cid)
+        assert response.status_code == 200, response.text
+        assert response.json()["compacted"] is True
         state, active = persistence.load(manual_env.uid, cid)
-        assert state is not None and state["generation"] == 0 and active is None
+        assert state is not None and state["generation"] == 1 and active is not None
 
     asyncio.run(go())

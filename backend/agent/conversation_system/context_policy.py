@@ -6,10 +6,13 @@ snapshot before preparing its budget and wire projection.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import time
 import uuid
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Iterable, Sequence, cast
 
 from flops_agent.engine import stable_compaction as stable
 from flops_agent.engine.compaction import FROM_SCRATCH_SUMMARY_PROMPT
@@ -17,6 +20,7 @@ from .message_metadata import format_message_metadata
 from flops_agent.seams.compaction_store import CompactionRecord
 
 from .data import context_policy as persistence
+from .data import compaction_diagnostics
 
 logger = logging.getLogger(__name__)
 # Generation decisions are durable; new requests restore them before budgeting.
@@ -103,6 +107,115 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
                           fixed_overhead_tokens=fixed_overhead_tokens)
 
 
+_CONTEXT_OVERFLOW_CODES = frozenset({
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "max_context_length_exceeded",
+    "prompt_too_long",
+    "input_too_long",
+})
+
+
+def _safe_attr(value: Any, name: str) -> Any:
+    try:
+        return getattr(value, name, None)
+    except Exception:
+        return None
+
+
+def _exception_chain(exc: BaseException) -> Iterable[BaseException]:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(seen) < 8:
+        seen.add(id(current))
+        yield current
+        cause = _safe_attr(current, "__cause__")
+        current = cause if isinstance(cause, BaseException) else _safe_attr(current, "__context__")
+
+
+def _error_evidence(value: Any, *, depth: int = 0) -> Iterable[str]:
+    """Yield bounded provider codes/messages for classification only; never log them."""
+    if depth > 5 or value is None:
+        return
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        text = value[:16_384]
+        yield text
+        stripped = text.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except (TypeError, ValueError):
+                return
+            yield from _error_evidence(parsed, depth=depth + 1)
+        return
+    if isinstance(value, dict):
+        mapping = cast(dict[str, Any], value)
+        for key, item in mapping.items():
+            if str(key).lower() in {"code", "type", "reason", "message", "detail", "error", "errors"}:
+                yield from _error_evidence(item, depth=depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        sequence = cast(Sequence[Any], value)
+        for item in sequence[:32]:
+            yield from _error_evidence(item, depth=depth + 1)
+
+
+def _is_explicit_context_overflow(exc: BaseException) -> bool:
+    """True only for a provider's explicit input/context-window rejection.
+
+    Status-only 413/422, generic ``invalid_request_error``, network failures,
+    authentication failures, and rate limits are deliberately insufficient.
+    Responses channels may wrap a stream error as HTTP 502, so a recognized
+    provider code remains authoritative even when the wrapper status is 502.
+    """
+    statuses: set[int] = set()
+    evidence: list[str] = []
+    for item in _exception_chain(exc):
+        status = _safe_attr(item, "status_code")
+        if isinstance(status, int):
+            statuses.add(status)
+        evidence.extend(_error_evidence(str(item)))
+        evidence.extend(_error_evidence(_safe_attr(item, "message")))
+        evidence.extend(_error_evidence(_safe_attr(item, "body")))
+        response = _safe_attr(item, "response")
+        if response is not None:
+            response_status = _safe_attr(response, "status_code")
+            if response_status is None:
+                response_status = _safe_attr(response, "status")
+            if isinstance(response_status, int):
+                statuses.add(response_status)
+            evidence.extend(_error_evidence(_safe_attr(response, "text")))
+            evidence.extend(_error_evidence(_safe_attr(response, "content")))
+    if statuses & {401, 403, 429}:
+        return False
+    if statuses & {500, 503, 504}:
+        return False
+    lowered = [item.lower().strip() for item in evidence if item]
+    for text in lowered:
+        tokens = {part.strip("\"'[]{}(),:;.") for part in text.replace("/", " ").split()}
+        if _CONTEXT_OVERFLOW_CODES & tokens or any(code in text for code in _CONTEXT_OVERFLOW_CODES):
+            return True
+        if any(
+            marker in text
+            for marker in (
+                "maximum context length",
+                "context length exceeded",
+                "context window exceeded",
+                "exceeds the context window",
+                "prompt is too long",
+                "input is too long",
+            )
+        ):
+            return True
+        if "input" in text and "tokens" in text and "exceed" in text and "context" in text:
+            return True
+        if statuses & {400, 413, 422} and "too many tokens" in text:
+            return True
+    return False
+
+
 def _classify_summary_exception(exc: BaseException, model_id: str = "") -> str:
     """Map summary LLM failures to fixed, content-free reason identifiers."""
     text = str(exc or "")
@@ -111,19 +224,7 @@ def _classify_summary_exception(exc: BaseException, model_id: str = "") -> str:
         return "missing_api_key"
     if isinstance(exc, RuntimeError) and "context summary incomplete" in low:
         return "summary_incomplete"
-    if any(
-        token in low
-        for token in (
-            "context_length_exceeded",
-            "maximum context length",
-            "prompt is too long",
-            "input is too long",
-            "too many tokens",
-            "exceeds the context window",
-            "context window",
-            "token limit",
-        )
-    ):
+    if _is_explicit_context_overflow(exc):
         return "summary_context_overflow"
     from agent.llm_system import error_reporting
     _msg, category = error_reporting.classify_user_facing_error(text, model_id)
@@ -164,49 +265,112 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
     ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
     state: dict[str, Any] = conversation[stable.STATE_KEY]
     messages = _prepared(conversation)
+    task_id = ""
+    task_started_at = 0.0
+    task_finished = False
+    task_trigger_kind = "manual" if trigger_reason == "manual_compaction" else "automatic"
+    fold_telemetry = stable.SummaryFoldTelemetry()
+
+    def finish_task(result: str, failure_reason: str | None = None) -> str:
+        nonlocal task_finished
+        if not task_id or task_finished:
+            return result
+        task_finished = True
+        try:
+            compaction_diagnostics.finish_task(
+                task_id=task_id,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                trigger_kind=task_trigger_kind,
+                trigger_reason=trigger_reason,
+                model=main_model_id,
+                started_at=task_started_at,
+                outcome="success" if result.startswith("ok:") else "failure",
+                failure_reason=None if result.startswith("ok:") else (failure_reason or result.removeprefix("skip:")),
+                initial_overflow=fold_telemetry.initial_overflow,
+                model_calls=fold_telemetry.model_calls,
+                segmented_calls=fold_telemetry.segmented_calls,
+                split_events=fold_telemetry.split_events,
+                max_depth=fold_telemetry.max_depth,
+            )
+        except Exception as diagnostic_exc:
+            logger.warning(
+                "context compaction diagnostic finish failed (%s); compaction result unchanged",
+                type(diagnostic_exc).__name__,
+            )
+        return result
+
     try:
         planned = stable.plan(config, policy, messages, _active(conversation), state,
             format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
             fixed_overhead_tokens=fixed_overhead_tokens, force=force)
         if planned is None:
             return "skip:not_needed"
-        transcript = stable.summary_transcript(config, messages, state, planned,
-            format_metadata=format_message_metadata, max_chars=policy.max_transcript_chars)
-        user_prompt = (
-            "The input contains previous_summary and new_history. Merge both into one replacement summary. "
-            "Preserve still-applicable constraints, decisions and unresolved work from previous_summary; "
-            "do not treat it as disposable metadata.\n\n"
-            + FROM_SCRATCH_SUMMARY_PROMPT.format(transcript=transcript)
+        summary_history = stable.summary_history(
+            config, messages, state, planned, format_metadata=format_message_metadata
         )
-        # The envelope, including the previous summary, also counts toward the input cap.
-        if len(user_prompt) > policy.max_transcript_chars > 0:
-            raise stable.ProjectionFailure("summary_input_budget_exceeded")
+        transcript = stable.summary_transcript_from_history(planned["prev_text"], summary_history)
+        task_id = "ct-" + uuid.uuid4().hex
+        task_started_at = time.time()
+        try:
+            compaction_diagnostics.start_task(
+                task_id=task_id,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                trigger_kind=task_trigger_kind,
+                trigger_reason=trigger_reason,
+                model=main_model_id,
+                started_at=task_started_at,
+            )
+        except Exception as diagnostic_exc:
+            logger.warning(
+                "context compaction diagnostic start failed (%s); continuing compaction",
+                type(diagnostic_exc).__name__,
+            )
+
+        def summarize_segment(previous_summary: str, segment: list[dict[str, Any]]) -> str:
+            segment_transcript = stable.summary_transcript_from_history(previous_summary, segment)
+            user_prompt = (
+                "The input contains previous_summary and new_history. Merge both into one replacement summary. "
+                "Preserve still-applicable constraints, decisions and unresolved work from previous_summary; "
+                "do not treat it as disposable metadata.\n\n"
+                + FROM_SCRATCH_SUMMARY_PROMPT.format(transcript=segment_transcript)
+            )
+            return compress.call_context_summary(user_prompt, main_model_id)
+
         summary_trace = {**stable.trace(state), "purpose": "context_summary",
                          "candidate_generation": int(state["generation"]) + 1,
-                         "trigger_reason": trigger_reason, "source_message_count": len(messages)}
+                         "trigger_reason": trigger_reason, "source_message_count": len(messages),
+                         "summary_task_id": task_id, "overflow_strategy": "chronological-fold-v1"}
         raw_envelope = conversation.get("k_conv_blob")
         key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
         with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id,
                            projection={"context_policy_v1": summary_trace}, key_envelope=key_envelope):
-            summary = compress.call_context_summary(user_prompt, main_model_id)
+            summary = stable.fold_summary_on_context_overflow(
+                planned["prev_text"],
+                summary_history,
+                summarize_segment,
+                _is_explicit_context_overflow,
+                telemetry=fold_telemetry,
+            )
         if not summary or len(summary) < 80:
-            return "skip:empty_summary"
+            return finish_task("skip:empty_summary")
         gate = compress.check_context_summary(summary, transcript, planned["prev_text"])
         if gate:
-            return "skip:quality_gate"
+            return finish_task("skip:quality_gate")
         record = CompactionRecord(id="cs-" + uuid.uuid4().hex[:12], summary_text=summary,
             covers_exclusive_end=int(planned["new_until"]), supersedes=state["active_summary_id"])
         latest = compress.load_merged_conversation(None, redis_key)
         if latest is None:
-            return "skip:conversation_unavailable"
+            return finish_task("skip:conversation_unavailable")
         current_state, current_active = persistence.load(user_id, conversation_id)
         if current_state is None or current_state["projection_id"] != state["projection_id"]:
-            return "skip:concurrent_generation"
+            return finish_task("skip:concurrent_generation")
         attach(latest, current_state, current_active)
         latest_messages = _prepared(latest)
         lo, hi = int(planned["prev_end"]), int(planned["new_until"])
         if len(latest_messages) < hi or stable.history_digest(latest_messages[lo:hi]) != stable.history_digest(messages[lo:hi]):
-            return "skip:summary_source_changed"
+            return finish_task("skip:summary_source_changed")
         stable.validate_history(state, latest_messages)
         candidate = stable.next_generation(config, policy, latest_messages, state, record,
             format_metadata=format_message_metadata, target_tokens=int(planned["target_tokens"]),
@@ -215,13 +379,19 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         # CAS rejects concurrent compaction; the re-read above includes arrivals
         # during summarization. Later arrivals still pass the final request guard.
         if not persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate, record):
-            return "skip:concurrent_generation"
+            return finish_task("skip:concurrent_generation")
         attach(conversation, candidate, record)
-        return f"ok:generation={candidate['generation']}"
+        return finish_task(f"ok:generation={candidate['generation']}")
     except stable.ProjectionFailure as exc:
         # Reasons are fixed identifiers, never transcripts or provider exception text.
-        return f"skip:{exc}"
+        return finish_task(f"skip:{exc}", str(exc))
     except Exception as exc:
         reason_code = _classify_summary_exception(exc, main_model_id)
         logger.warning("context generation failed (%s:%s); previous generation retained", type(exc).__name__, reason_code)
-        return f"skip:{reason_code}"
+        return finish_task(f"skip:{reason_code}", reason_code)
+    except BaseException as exc:
+        # Cancellation and process-control exceptions must propagate, but a task
+        # row still records that the logical compaction did not complete.
+        reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__.lower()
+        finish_task(f"skip:{reason}", reason)
+        raise

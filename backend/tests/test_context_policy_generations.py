@@ -100,22 +100,29 @@ def test_concurrent_stale_generation_cannot_activate_or_insert_summary(owned):
     assert not get_conn().execute("SELECT 1 FROM compactions WHERE conversation_id=? AND id=?", (cid, record.id)).fetchone()
 
 
-def test_oversize_summary_input_never_calls_model_or_changes_generation(owned, monkeypatch):
+def test_legacy_summary_char_cap_no_longer_refuses_before_model_call(owned, monkeypatch):
     cid, conv = owned
     conv["messages"] = messages(40, 2000)
     policy = CompactionPolicy(enabled=True, verbatim_max_tokens_abs=3000, verbatim_min_tail_tokens_abs=0,
                               reserved_tail_messages=4, max_transcript_chars=200, quality_gate_enabled=False)
     monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), policy))
     monkeypatch.setattr(compress, "model_max_input_tokens_for", lambda _: 0)
-    def forbidden(*_args):
-        raise AssertionError("No model call permitted")
-    monkeypatch.setattr(compress, "call_context_summary", forbidden)
-    original = deepcopy(conv[stable.STATE_KEY])
+    seen: list[str] = []
+
+    def fake_summary(prompt: str, _model: str) -> str:
+        seen.append(prompt)
+        return "Faithful complete summary with retained constraints. " * 12
+
+    monkeypatch.setattr(compress, "call_context_summary", fake_summary)
+    monkeypatch.setattr(compress, "check_context_summary", lambda *_: None)
+    monkeypatch.setattr(compress, "load_merged_conversation", lambda *_: deepcopy(conv))
     result = context_policy.compact(conv, user_id=USER, conversation_id=cid,
         redis_key=f"conversation:{USER}:{cid}", main_model_id="synthetic-model", request_id="synthetic",
         fixed_overhead_tokens=0)
-    assert result == "skip:summary_input_budget_exceeded"
-    assert persistence.load(USER, cid)[0] == original
+    assert result == "ok:generation=1"
+    assert len(seen) == 1 and len(seen[0]) > policy.max_transcript_chars
+    state, active = persistence.load(USER, cid)
+    assert state is not None and state["generation"] == 1 and active is not None
 
 
 def test_synthetic_compaction_commits_budgeted_summary_tail_and_projection_together(owned, monkeypatch):
