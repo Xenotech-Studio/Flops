@@ -334,6 +334,23 @@ def test_non_context_provider_failures_never_trigger_compaction(exc):
     assert llm.calls == 1 and calls == []
 
 
+def test_cancelled_provider_call_never_triggers_context_compaction():
+    llm = ScriptedLLM(([], asyncio.CancelledError()))
+    r, _events = _mk_flops_runner(llm, _policy(max_attempts=3))
+    calls = _stub_provider_overflow_recovery(r)
+
+    async def go():
+        try:
+            await r.stream_llm()
+        finally:
+            await r._stop_prefill_progress()
+
+    with pytest.raises(asyncio.CancelledError):
+        _run(go())
+
+    assert llm.calls == 1 and calls == []
+
+
 def test_flops_runner_retry_resets_dirty_state():
     """重发前复位思考文本与半截 tool_call 分片：否则思考重复拼接、参数拼成非法 JSON。"""
     llm = ScriptedLLM(
