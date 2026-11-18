@@ -138,6 +138,55 @@ def test_tool_route_busy_codex_dispatches_native_and_keeps_notify_note(product, 
     assert '任务完成后会主动通知' in result['note']
 
 
+def test_tool_route_busy_agy_dispatches_single_owner_append(product, monkeypatch):
+    from agent.tools.subagent.steering import AGY_CAPABILITY
+    server, r, user = product
+    device, conv = 'test-device', 'test-parent'
+    r.set(f'conversation:{user}:{conv}', json.dumps({}))
+    executor = {'device_id': device, 'device_name': device,
+                'capabilities': ['executor.agy.agent', 'executor.subagent.title.v1', AGY_CAPABILITY]}
+    r.set(f'local_executor:{user}:{device}', json.dumps(executor))
+    r.set(f'subagent_session:{user}:agy-thread', json.dumps({
+        'task_id': 'old-task', 'status': 'running', 'spawner_conversation_id': conv,
+        'kind': 'agy', 'agy_control': True,
+    }))
+    r.sadd(f'running_bg_tasks:{user}:{conv}', 'old-task')
+    monkeypatch.setattr(server, '_list_online_local_executors', lambda _: [executor])
+    monkeypatch.setattr(server, '_executor_online_state', lambda _: {'online': True})
+    monkeypatch.setattr(server, '_resolve_executor_id', lambda *_: {'ok': True, 'device_id': device})
+    monkeypatch.setattr(server, '_augment_local_result_with_executor', lambda *a: None)
+    monkeypatch.setattr(server, '_record_executor_memory_success', lambda **k: None)
+    monkeypatch.setattr(server, '_stash_spawner_keys_for_subagent', lambda *a, **k: None)
+    dispatch = AsyncMock(return_value={
+        'ok': True, 'success': True, 'agent_type': 'agy', 'task_id': 'append-task',
+        'session_id': 'agy-thread', 'background': True,
+        'delivery': {'status': 'accepted', 'method': 'session/prompt',
+                     'transport': 'written', 'upstream_confirmation': 'unknown'},
+        'execution_status': 'running',
+    })
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch)
+    result = asyncio.run(server._execute_via_executor(None, function_name='subagent_continue', arguments={
+        'agent_type': 'agy', 'prompt': 'append', 'session_id': 'agy-thread', 'device_id': device,
+        'track': 'notify', 'message_id': 'stable-agy-id',
+    }, tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv))
+    assert result['delivery']['status'] == 'accepted'
+    args = dispatch.call_args.kwargs['arguments']
+    assert args['_agy_acp_control_v1'] is True
+    assert args['_legacy_exec_busy'] is False
+    assert args['message_id'] == 'stable-agy-id'
+
+
+def test_busy_agy_on_old_executor_is_not_delivered(product, monkeypatch):
+    invoke = prepare_route(product, monkeypatch, modern=False, busy=True, kind='agy')
+    server, _, _ = product
+    dispatch = AsyncMock()
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch)
+    result = asyncio.run(invoke())
+    assert result['error_code'] == 'executor_upgrade_required'
+    assert result['delivery']['status'] == 'not_delivered'
+    dispatch.assert_not_awaited()
+
+
 @pytest.mark.parametrize('kind,force,expected', [('codex', False, 'executor_upgrade_required'),
     ('codex', True, 'executor_upgrade_required'), ('claude', False, 'subagent_session_busy')])
 def test_old_core_and_other_agents_keep_busy_semantics(product, monkeypatch, kind, force, expected):
