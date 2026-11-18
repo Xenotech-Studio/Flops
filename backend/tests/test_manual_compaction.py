@@ -57,7 +57,7 @@ if not os.environ.get("FLOPS_DAD2026_KEY_DIR"):
             )
     os.environ["FLOPS_DAD2026_KEY_DIR"] = _dad_dir
 
-from agent.conversation_system import compress, context_policy, context_usage as cu
+from agent.conversation_system import compress, context_policy, context_usage as cu, flops_runner
 from agent.conversation_system.data import context_policy as persistence
 from agent.conversation_system.data import compaction_diagnostics
 from agent.conversation_system.flops_database import FlopsDatabase
@@ -331,6 +331,63 @@ def test_manual_below_threshold_compacts_preserves_messages_pairing_and_old_clie
         assert s_data["code"] == "irreducible_tail_floor"
         assert s_data["generation"] == 1
         assert len(manual_env.calls) == 1
+
+    asyncio.run(go())
+
+
+def test_committed_compaction_survives_display_assembly_failure(manual_env, monkeypatch):
+    async def go():
+        cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        raw_before = deepcopy(manual_env.db.load_messages(cid, owner_id=manual_env.uid))
+
+        def fail_display_projection(*_args, **_kwargs):
+            raise RuntimeError("synthetic display-only projection failure")
+
+        monkeypatch.setattr(
+            flops_runner,
+            "build_context_projection_l1_for_api",
+            fail_display_projection,
+        )
+        response = await manual_env.post_compact(cid)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["ok"] is True
+        assert data["compacted"] is True
+        assert data["status"] == "compacted"
+        assert data["generation"] == 1
+        assert data["display_data_complete"] is False
+        assert "context_projection_l1" not in data
+        assert "context_usage" not in data
+
+        state, active = persistence.load(manual_env.uid, cid)
+        assert state is not None and state["generation"] == 1
+        assert active is not None and active.id == data["active_context_summary_id"]
+        assert manual_env.db.load_messages(cid, owner_id=manual_env.uid) == raw_before
+
+        status_response = await manual_env.get_compact_status(cid)
+        assert status_response.status_code == 200
+        status_data = status_response.json()
+        assert status_data["status"] == "compacted"
+        assert status_data["current_generation"] == 1
+        assert status_data["current_active_context_summary_id"] == active.id
+
+        # A genuine compaction rejection still bypasses display enrichment and remains a failure.
+        rejected_cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        monkeypatch.setattr(
+            compress,
+            "call_context_summary",
+            lambda _prompt, _model: "English-only summary. " * 60,
+        )
+        rejected = await manual_env.post_compact(rejected_cid)
+        assert rejected.status_code == 422
+        rejected_data = rejected.json()
+        assert rejected_data["ok"] is False
+        assert rejected_data["compacted"] is False
+        assert rejected_data["code"] == "quality_gate"
+        assert "display_data_complete" not in rejected_data
+        rejected_state, rejected_active = persistence.load(manual_env.uid, rejected_cid)
+        assert rejected_state is not None and rejected_state["generation"] == 0
+        assert rejected_active is None
 
     asyncio.run(go())
 

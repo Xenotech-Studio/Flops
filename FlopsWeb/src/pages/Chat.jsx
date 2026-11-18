@@ -151,7 +151,11 @@ import './coplanner.css';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
 import { withClientInstanceHeader } from '../utils/clientInstance.js';
-import { manualCompactionStatusForUi } from '../utils/manualCompactionStatus.js';
+import {
+  MANUAL_COMPACTION_UNKNOWN_MESSAGE,
+  manualCompactionStatusForUi,
+  resolveManualCompactionPost,
+} from '../utils/manualCompactionStatus.js';
 import { marketIdOf, modelSupportsVision } from '../utils/models.js';
 import ConversationInfoModal from '../components/ConversationInfoModal';
 import SubagentViewModal from '../components/SubagentViewModal.jsx';
@@ -8593,30 +8597,45 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       [cid]: { state: 'running', message: '正在压缩当前对话上下文…' },
     }));
     try {
-      const body = {};
-      const kc = getCachedKConv(cid);
-      const boundAid = String(conversation?.bound_agent_id || '').trim();
-      const ka = boundAid ? _resolveKAgentForSend(conversation, boundAid) : null;
-      if (kc || ka) {
-        const pub = await getTransportPubkey();
-        if (kc) body.k_conv_wire = wrapKConvForWire(kc, pub);
-        if (ka) body.k_agent_wire = wrapKAgentForWire(ka, pub);
-      }
-      const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/compact`, {
-        method: 'POST',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+      const resolved = await resolveManualCompactionPost({
+        submit: async () => {
+          const body = {};
+          const kc = getCachedKConv(cid);
+          const boundAid = String(conversation?.bound_agent_id || '').trim();
+          const ka = boundAid ? _resolveKAgentForSend(conversation, boundAid) : null;
+          if (kc || ka) {
+            const pub = await getTransportPubkey();
+            if (kc) body.k_conv_wire = wrapKConvForWire(kc, pub);
+            if (ka) body.k_agent_wire = wrapKAgentForWire(ka, pub);
+          }
+          const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/compact`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          return {
+            httpStatus: response.status,
+            payload: await response.json().catch(() => null),
+          };
+        },
+        readStatus: async () => {
+          const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/compact`, {
+            headers: getAuthHeaders(),
+          });
+          const payload = await response.json().catch(() => null);
+          if (!response.ok) {
+            throw new Error(`压缩状态查询失败（HTTP ${response.status}）`);
+          }
+          return payload;
+        },
       });
-      const res = await response.json().catch(() => null);
-      if (!response.ok && (!res || typeof res !== 'object')) {
-        throw new Error(`请求失败（HTTP ${response.status}）`);
-      }
+      const res = resolved.payload;
 
       if (res && res.compacted === true) {
-        const nextAid =
-          typeof res.active_context_summary_id === 'string' && res.active_context_summary_id.trim()
-            ? res.active_context_summary_id.trim()
-            : null;
+        const activeSummaryRaw = res.active_context_summary_id ?? res.current_active_context_summary_id;
+        const nextAid = typeof activeSummaryRaw === 'string' && activeSummaryRaw.trim()
+          ? activeSummaryRaw.trim()
+          : null;
         if (activeConvIdForCompactRef.current === cid) {
           if (res.context_usage) {
             const nextUsage = chooseContextUsageSnapshot(res.context_usage, contextUsageRef.current, cid);
@@ -8629,47 +8648,41 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             if (!prev || prev.id !== cid) return prev;
             return {
               ...prev,
-              active_context_summary_id: nextAid,
+              ...(nextAid ? { active_context_summary_id: nextAid } : {}),
               ...(Array.isArray(res.context_summaries) ? { context_summaries: res.context_summaries } : {}),
               ...(res.context_usage ? { context_usage: contextUsageRef.current } : {}),
               ...(res.context_projection_l1 ? { context_projection_l1: res.context_projection_l1 } : {}),
             };
           });
         }
-        const genNote = Number.isInteger(res.generation) ? `（第 ${res.generation} 代）` : '';
+        const generation = Number.isInteger(res.generation) ? res.generation : res.current_generation;
+        const genNote = Number.isInteger(generation) ? `（第 ${generation} 代）` : '';
         setManualCompactByConv((prev) => ({
           ...prev,
           [cid]: { state: 'compacted', message: `已完成上下文压缩${genNote}` },
         }));
-      } else if (res && res.status === 'noop') {
-        setManualCompactByConv((prev) => ({
-          ...prev,
-          [cid]: {
-            state: 'noop',
-            message: String(res.message || res.detail || '当前对话暂无可压缩的历史内容'),
-          },
-        }));
-      } else if (res && res.code === 'compaction_in_progress') {
-        setManualCompactByConv((prev) => ({
-          ...prev,
-          [cid]: manualCompactionStatusForUi(res),
-        }));
-        setManualCompactMonitorNonce((value) => value + 1);
+        if (resolved.source !== 'post' || res.display_data_complete === false) {
+          void refetchConversationCanonical(cid);
+        }
       } else {
+        const next = manualCompactionStatusForUi(res) || {
+          state: 'error',
+          message: MANUAL_COMPACTION_UNKNOWN_MESSAGE,
+        };
         setManualCompactByConv((prev) => ({
           ...prev,
-          [cid]: {
-            state: 'error',
-            message: String(res?.message || res?.detail || '上下文压缩失败，已保留原状态'),
-          },
+          [cid]: next,
         }));
+        if (next.state === 'running') {
+          setManualCompactMonitorNonce((value) => value + 1);
+        }
       }
-    } catch (err) {
+    } catch {
       setManualCompactByConv((prev) => ({
         ...prev,
         [cid]: {
           state: 'error',
-          message: String(err?.message || err || '上下文压缩失败'),
+          message: MANUAL_COMPACTION_UNKNOWN_MESSAGE,
         },
       }));
     } finally {
@@ -8681,6 +8694,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     conversation,
     getAuthHeaders,
     projectionIsUsable,
+    refetchConversationCanonical,
   ]);
 
   // ── Cocoder 代码引用 pill（Web W1）──────────────────────────────────────────
