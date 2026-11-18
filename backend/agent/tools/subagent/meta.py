@@ -7,7 +7,7 @@ PACKAGES = [
     {
         "path": '/tools/subagent',
         "name": "Subagent 工具包",
-        "description": "子 agent（claude / cursor / codex / agy / flops 云端对话）能力包。agent_type：claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI、agy=Antigravity CLI（均在执行端本地跑，需对应 executor capability）、flops=另开一个 Flops 云端对话。agy 使用服务端 config.py 的 PROXY_URL 只注入本次子进程；它没有持久代理配置。track：sync/notify/none。",
+        "description": "子 agent（claude / cursor / codex / agy / flops 云端对话）能力包。agent_type：claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI、agy=Antigravity CLI（均在执行端本地跑，需对应 executor capability）、flops=另开一个 Flops 云端对话。agy 只读取目标设备 ~/.gemini/antigravity-cli/flops-agy-use-settings.json 的本地代理配置，按次注入子进程，不读取或修改 AGY settings.json。track：sync/notify/none。",
         "system_prompt": """## Subagent 工具包（已打开）— 统一子 agent 语义
 - **模型目录**：用 `subagent_list_models(agent_type, device_id?, cwd?, refresh?)` 查询目标执行端/当前用户渠道的目录，把 `models[].id` 原样放进 start/continue 的 model。目录不是账号调用权限保证；模型终止错误会附 `terminal_error` 和 `model_discovery`，不得自动换模型、重试任务或新开会话。查询失败看 discovery_error，不猜模型别名。
 - **一套工具、多种 agent_type**：用 subagent_start 新开、subagent_continue 续接、subagent_find_sessions 查找。每次都用 agent_type 选类型——`claude`（Claude Code CLI）/ `cursor`（Cursor CLI）/ `codex`（OpenAI Codex CLI）在执行端本地跑、适合代码级/项目级任务；`flops`=另开一个 Flops 云端对话作为子 agent（服务端跑、无需执行端、适合把一段独立委托丢给另一个 Flops agent 去完成）。用户点名（「用 Claude Code / claude」「用 Cursor」「用 Codex」「另开个 Flops 对话去做」）就用对应类型；代码/项目类没点名默认 claude，仅当执行端只上报 executor.cursor.agent / executor.codex.agent 而无 executor.claude.agent 时用对应那个已上报的类型。
