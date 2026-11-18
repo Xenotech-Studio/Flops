@@ -242,6 +242,11 @@ WHERE outcome <> 'running';
 `POST /api/conversations/{conversation_id}/compact`（`Authorization: Bearer <access_token>`，
 `Depends(get_current_user_id)`；返回 `Cache-Control: no-store`）：
 
+同路径的 `GET` 返回当前或最近一次手动压缩状态。运行态来自单会话互斥任务，终态复用
+`context_compaction_tasks`；前端只在 `status="running"` 时短周期查询，收到终态立即停止。
+诊断行若仍为 running、进程内却没有对应任务，则返回 `status="unknown"`，不会伪装完成。
+该响应不包含消息、摘要正文、密钥或供应商异常原文，鉴权与 POST 相同。
+
 - 请求体（JSON，可选为空对象）：`{"k_conv_wire"?: "...", "k_agent_wire"?: "..."}`。加密对话与绑定加密
   Agent 沿用 `unwrap_request_keys` 解包到本请求 `contextvar`，`finally` 立即清除；不落盘密钥、不写正文日志、
   不自动开启请求录制、不创建对话 run 或追加消息。

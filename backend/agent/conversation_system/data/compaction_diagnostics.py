@@ -176,4 +176,28 @@ def list_tasks(conversation_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def latest_manual_task(conversation_id: str) -> dict[str, Any] | None:
+    """Return the latest completed-or-running manual task for status recovery.
+
+    ``finished_at`` wins over ``started_at`` so a duplicate conflict that
+    finishes while the original task is still running cannot permanently hide
+    the original task's later terminal result.
+    """
+    init_schema()
+    row = get_conn().execute(
+        """
+        SELECT * FROM context_compaction_tasks
+         WHERE conversation_id=?
+           AND trigger_kind='manual'
+           AND trigger_reason='manual_compaction'
+         ORDER BY COALESCE(finished_at, started_at) DESC,
+                  started_at DESC,
+                  task_id DESC
+         LIMIT 1
+        """,
+        (conversation_id,),
+    ).fetchone()
+    return dict(row) if isinstance(row, sqlite3.Row) else None
+
+
 init_schema()
