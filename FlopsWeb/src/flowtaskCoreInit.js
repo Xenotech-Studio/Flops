@@ -22,6 +22,8 @@ import {
 import { uploadFileToURL } from './apis/file_to_url.js';
 import TaskFileCard from './components/TaskFileCard.jsx';
 import { configureFlowdocTimeZoneGetter } from './flowdoc-editor-core/timePolicy.js';
+import { configureChatTime } from './flops-chat-ui/utils/formatMessageTime.js';
+import { parseInstant as parseChatInstant } from './flowtask-core/utils/timezone.js';
 import {
     getCurrentUserTimeZone,
     setCurrentUserTimeZone,
@@ -31,6 +33,7 @@ const FLOWTASK_BASE = '/api/flowtask';
 import { getBeaconDeviceId } from './lib/deviceIdentity.js';
 
 configureFlowdocTimeZoneGetter(getCurrentUserTimeZone);
+configureChatTime({ getUserTimeZone: getCurrentUserTimeZone, parseUserInstant: parseChatInstant });
 
 /** Called by the authenticated shell before FlowTask UI renders. */
 export function setFlowtaskTimeZone(value) {
