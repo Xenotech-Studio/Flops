@@ -1,0 +1,316 @@
+"""Safe, repeatable canonicalization for historic FlowTask timestamps.
+
+This script is intentionally *not* started by the web service.  Run a dry
+scan first, take the normal Redis/host backup required by operations, then use
+``--apply --confirm LEGACY_NAIVE_ASIA_SHANGHAI``.  Every changed Redis value is
+also copied under a run-scoped backup key before its live value is replaced.
+
+The conversion rule is deliberately narrow and deterministic: an ISO value
+without an offset was written by old clients and means Asia/Shanghai.  Values
+that already carry an offset or ``Z`` retain their exact instant.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from typing import Any, Iterable
+
+from redis import Redis
+from redis.exceptions import ResponseError, WatchError
+
+from time_policy import (
+    PROJECT_INSTANT_FIELDS,
+    TASK_INSTANT_FIELDS,
+    ensure_schedule_time_zone,
+    normalize_instant_fields,
+    parse_instant,
+)
+
+
+CONFIRM_TOKEN = "LEGACY_NAIVE_ASIA_SHANGHAI"
+BACKUP_PREFIX = "timezone_migration_backup:"
+MANIFEST_PREFIX = "timezone_migration_manifest:"
+KEY_PATTERNS = ("task:*", "task_deleted:*", "project:*", "snapshot:*", "task_event:*")
+
+
+def _text(raw: Any) -> str:
+    return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _backup_key(run_id: str, key: str) -> str:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return f"{BACKUP_PREFIX}{run_id}:{digest}"
+
+
+def _normalize_task(record: dict[str, Any]) -> bool:
+    changed = normalize_instant_fields(record, TASK_INSTANT_FIELDS)
+    changed = ensure_schedule_time_zone(record) or changed
+    for key in ("periodicSchedule", "periodic_schedule"):
+        schedule = record.get(key)
+        if not isinstance(schedule, dict):
+            continue
+        for field in ("recurrenceEndAt", "recurrence_end_at"):
+            raw = schedule.get(field)
+            if isinstance(raw, str):
+                try:
+                    date.fromisoformat(raw.strip())
+                except ValueError:
+                    pass
+                else:
+                    continue
+            changed = normalize_instant_fields(schedule, (field,)) or changed
+    return changed
+
+
+def _normalize_record_for_key(key: str, value: Any) -> bool:
+    """Normalize a parsed JSON value in place and say whether it changed."""
+    if not isinstance(value, dict):
+        return False
+    if key.startswith(("task:", "task_deleted:")):
+        return _normalize_task(value)
+    if key.startswith("project:"):
+        return normalize_instant_fields(value, PROJECT_INSTANT_FIELDS)
+    if key.startswith("snapshot:"):
+        changed = normalize_instant_fields(value, ("created_at",))
+        tasks = value.get("tasks")
+        if isinstance(tasks, list):
+            for task in tasks:
+                if isinstance(task, dict):
+                    changed = _normalize_task(task) or changed
+        return changed
+    if key.startswith("task_event:"):
+        changed = normalize_instant_fields(value, ("recorded_at",))
+        for field in ("before", "after"):
+            nested = value.get(field)
+            if isinstance(nested, dict):
+                changed = _normalize_task(nested) or changed
+        return changed
+    return False
+
+
+@dataclass
+class MigrationSummary:
+    scanned: int = 0
+    candidates: int = 0
+    changed: int = 0
+    invalid_json: int = 0
+    conflicts: int = 0
+    skipped_existing_backup: int = 0
+    key_hashes: list[str] = field(default_factory=list)
+    issues: list[dict[str, str]] = field(default_factory=list)
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "scanned": self.scanned,
+            "candidates": self.candidates,
+            "changed": self.changed,
+            "invalid_json": self.invalid_json,
+            "conflicts": self.conflicts,
+            "skipped_existing_backup": self.skipped_existing_backup,
+            "key_hashes": self.key_hashes,
+            "issues": self.issues,
+        }
+
+
+def _invalid_paths(key: str, record: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+
+    def check(obj: dict[str, Any], fields: Iterable[str], prefix: str) -> None:
+        for name in fields:
+            raw = obj.get(name)
+            if raw is None or raw == "":
+                continue
+            try:
+                parse_instant(raw)
+            except (TypeError, ValueError, OverflowError, OSError):
+                paths.append(prefix + name)
+
+    def task(obj: dict[str, Any], prefix: str) -> None:
+        check(obj, TASK_INSTANT_FIELDS, prefix)
+        for name in ("periodicSchedule", "periodic_schedule"):
+            schedule = obj.get(name)
+            if isinstance(schedule, dict):
+                check(schedule, ("recurrenceEndAt", "recurrence_end_at"), prefix + name + ".")
+            elif schedule is not None:
+                paths.append(prefix + name)
+
+    if key.startswith(("task:", "task_deleted:")):
+        task(record, "")
+    elif key.startswith("project:"):
+        check(record, PROJECT_INSTANT_FIELDS, "")
+    elif key.startswith("snapshot:"):
+        check(record, ("created_at",), "")
+        tasks = record.get("tasks")
+        if not isinstance(tasks, list):
+            paths.append("tasks")
+        else:
+            for i, item in enumerate(tasks):
+                if isinstance(item, dict):
+                    task(item, f"tasks[{i}].")
+                else:
+                    paths.append(f"tasks[{i}]")
+    elif key.startswith("task_event:"):
+        check(record, ("recorded_at",), "")
+        for name in ("before", "after"):
+            item = record.get(name)
+            if isinstance(item, dict):
+                task(item, name + ".")
+            elif item is not None:
+                paths.append(name)
+    return paths
+
+
+def iter_candidate_keys(redis_client: Any) -> Iterable[str]:
+    """Yield each relevant key once, without scanning unrelated user data."""
+    seen: set[str] = set()
+    for pattern in KEY_PATTERNS:
+        for raw_key in redis_client.scan_iter(match=pattern):
+            key = _text(raw_key)
+            if key not in seen:
+                seen.add(key)
+                yield key
+
+
+def _write_with_backup(
+    redis_client: Redis,
+    *,
+    key: str,
+    original: bytes | str,
+    replacement: str,
+    run_id: str,
+) -> str:
+    """Atomically backup then replace, refusing a concurrent overwrite.
+
+    Returns ``changed``, ``already_done`` (a prior retry made this exact
+    change), or ``conflict``.  A run's backup is immutable, so rerunning with
+    the same id cannot silently overwrite a newer live value.
+    """
+    backup_key = _backup_key(run_id, key)
+    original_text = _text(original)
+    while True:
+        pipe = redis_client.pipeline()
+        try:
+            pipe.watch(key, backup_key)
+            current = pipe.get(key)
+            if current != original:
+                return "conflict"
+            prior_backup = pipe.get(backup_key)
+            if prior_backup is not None:
+                # A retry after a successful replacement sees a new live value
+                # before reaching this branch; this protects manually reused
+                # run IDs from replacing an unrelated value.
+                if _text(prior_backup) != original_text:
+                    return "conflict"
+                return "already_done"
+            pipe.multi()
+            pipe.set(backup_key, original)
+            pipe.set(key, replacement, keepttl=True)
+            pipe.execute()
+            return "changed"
+        except WatchError:
+            continue
+        finally:
+            pipe.reset()
+
+
+def migrate(redis_client: Any, *, apply: bool, run_id: str | None = None) -> tuple[str, MigrationSummary]:
+    """Scan or apply the migration.  No writes occur when ``apply`` is false."""
+    actual_run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
+    summary = MigrationSummary()
+    planned: list[tuple[str, bytes | str, str]] = []
+    for key in iter_candidate_keys(redis_client):
+        summary.scanned += 1
+        if key == "task_event:seq":
+            continue
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        try:
+            raw = redis_client.get(key)
+        except ResponseError:
+            summary.issues.append({"key_sha256": digest, "path": "$", "reason": "redis_get_error"})
+            continue
+        if raw is None:
+            continue
+        try:
+            value = json.loads(_text(raw))
+        except (TypeError, ValueError, UnicodeDecodeError):
+            # task_event:seq and any third-party payload are deliberately not
+            # guessed at.  The key is counted but remains untouched.
+            summary.invalid_json += 1
+            summary.issues.append({"key_sha256": digest, "path": "$", "reason": "invalid_json"})
+            continue
+        if not isinstance(value, dict):
+            summary.issues.append({"key_sha256": digest, "path": "$", "reason": "not_an_object"})
+            continue
+        invalid = _invalid_paths(key, value)
+        if invalid:
+            summary.issues.extend(
+                {"key_sha256": digest, "path": path, "reason": "invalid_timestamp_or_shape"}
+                for path in invalid
+            )
+            continue
+        if not _normalize_record_for_key(key, value):
+            continue
+        summary.candidates += 1
+        summary.key_hashes.append(hashlib.sha256(key.encode("utf-8")).hexdigest())
+        if apply:
+            planned.append((key, raw, _canonical_json(value)))
+    if summary.issues:
+        return actual_run_id, summary
+    for key, raw, replacement in planned:
+        result = _write_with_backup(
+            redis_client,
+            key=key,
+            original=raw,
+            replacement=replacement,
+            run_id=actual_run_id,
+        )
+        if result == "changed":
+            summary.changed += 1
+        elif result == "already_done":
+            summary.skipped_existing_backup += 1
+        else:
+            summary.conflicts += 1
+
+    if apply:
+        # The manifest contains only hashes, not task content or user data.
+        redis_client.set(
+            f"{MANIFEST_PREFIX}{actual_run_id}",
+            _canonical_json({
+                "version": 1,
+                "legacy_naive_time_zone": "Asia/Shanghai",
+                "run_id": actual_run_id,
+                "summary": summary.public_dict(),
+            }),
+        )
+    return actual_run_id, summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Canonicalize FlowTask legacy timestamps safely")
+    parser.add_argument("--redis-url", required=True, help="Redis URL (not printed)")
+    parser.add_argument("--apply", action="store_true", help="write changes after safe backups")
+    parser.add_argument("--confirm", help=f"required with --apply: {CONFIRM_TOKEN}")
+    parser.add_argument("--run-id", help="optional stable identifier for an interrupted run")
+    args = parser.parse_args(argv)
+    if args.apply and args.confirm != CONFIRM_TOKEN:
+        parser.error(f"--apply requires --confirm {CONFIRM_TOKEN}")
+    if args.apply and not args.redis_url.startswith("unix://"):
+        parser.error("rehearsal apply requires a private isolated Redis Unix socket")
+    client = Redis.from_url(args.redis_url)
+    run_id, summary = migrate(client, apply=args.apply, run_id=args.run_id)
+    mode = "applied" if args.apply else "dry_run"
+    print(json.dumps({"mode": mode, "run_id": run_id, **summary.public_dict()}, ensure_ascii=False))
+    return 0 if summary.conflicts == 0 and not summary.issues else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

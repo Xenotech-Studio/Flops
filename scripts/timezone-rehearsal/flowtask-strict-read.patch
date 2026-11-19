@@ -1,0 +1,30 @@
+diff --git a/time_policy.py b/time_policy.py
+--- a/time_policy.py
++++ b/time_policy.py
+@@ -80,2 +80,2 @@
+-def parse_instant(value: Any, *, naive_time_zone: str = LEGACY_NAIVE_TIME_ZONE) -> datetime:
++def parse_instant(value: Any, *, naive_time_zone: str | None = LEGACY_NAIVE_TIME_ZONE) -> datetime:
+     """Parse an ISO instant into UTC.
+@@ -105,4 +105,6 @@
+         raise ValueError("datetime must be an ISO-8601 string or Unix epoch")
+     if parsed.tzinfo is None or parsed.utcoffset() is None:
++        if naive_time_zone is None:
++            raise ValueError("persisted instant is missing an offset")
+         parsed = parsed.replace(tzinfo=zone_for(naive_time_zone, LEGACY_NAIVE_TIME_ZONE))
+     return parsed.astimezone(UTC)
+@@ -154,13 +156,10 @@
+
+
+ def display_instant(value: Any, time_zone: str) -> Any:
+-    """Convert one persisted instant for an API viewer; invalid legacy text stays visible."""
++    """Render a migrated instant for an API viewer."""
+     if value is None or value == "":
+         return value
+-    try:
+-        return parse_instant(value).astimezone(zone_for(time_zone)).isoformat()
+-    except (TypeError, ValueError):
+-        return value
++    return parse_instant(value, naive_time_zone=None).astimezone(zone_for(time_zone)).isoformat()
+
+
+ def display_record(record: dict[str, Any], time_zone: str, fields: Iterable[str] = TASK_INSTANT_FIELDS) -> dict[str, Any]:

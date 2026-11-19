@@ -1,0 +1,83 @@
+diff --git a/flowbase_system/db.py b/flowbase_system/db.py
+--- a/flowbase_system/db.py
++++ b/flowbase_system/db.py
+@@ -91,7 +91,10 @@
+
+
+ def _connect() -> sqlite3.Connection:
++    from flowbase_system.report_dates import report_day
++
+     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
++    conn.create_function("flowbase_report_day", 2, report_day, deterministic=True)
+     conn.row_factory = sqlite3.Row
+     with _pragma_lock:
+         conn.execute("PRAGMA journal_mode = WAL")
+diff --git a/flowbase_system/store.py b/flowbase_system/store.py
+--- a/flowbase_system/store.py
++++ b/flowbase_system/store.py
+@@ -1977,6 +1977,19 @@
+         # bucket in SQL, so week/month aggregates roll up correctly and the
+         # returned group key is already the bucket key.
+         if granularity is not None:
++            field = _schema.field_by_id(sch, ref)
++            zone = "UTC" if ref in ("created_at", "updated_at") else None
++            if field and field.get("type") == "datetime":
++                zone = (field.get("options") or {}).get("report_time_zone")
++            if zone is not None:
++                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
++
++                try:
++                    zone = ZoneInfo(zone).key
++                except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
++                    raise ValueError("invalid report_time_zone") from exc
++                sql_zone = zone.replace("'", "''")
++                col = f"flowbase_report_day({col}, '{sql_zone}')"
+             col = _bucket_expr(col, granularity)
+         group_cols.append(col)
+         select_parts.append(col)
+diff --git a/flowbase_system/report_dates.py b/flowbase_system/report_dates.py
+new file mode 100644
+--- /dev/null
++++ b/flowbase_system/report_dates.py
+@@ -0,0 +1,22 @@
++"""Calendar day projection for timestamp aggregation."""
++from datetime import datetime, timezone
++from zoneinfo import ZoneInfo
++
++
++def report_day(value, zone):
++    if value is None:
++        return None
++    try:
++        if type(value) in (int, float):
++            seconds = value / 1000 if abs(value) >= 100_000_000_000 else value
++            instant = datetime.fromtimestamp(seconds, timezone.utc)
++        elif isinstance(value, str):
++            instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
++            if instant.utcoffset() is None:
++                # Historical wall dates already express the business calendar.
++                return instant.date().isoformat()
++        else:
++            return None
++        return instant.astimezone(ZoneInfo(zone)).date().isoformat()
++    except (ValueError, OverflowError, OSError):
++        return None
+diff --git a/test_report_dates.py b/test_report_dates.py
+new file mode 100644
+--- /dev/null
++++ b/test_report_dates.py
+@@ -0,0 +1,14 @@
++from flowbase_system.report_dates import report_day
++
++
++def test_shanghai_calendar_survives_utc_conversion():
++    assert report_day("2026-01-01T00:30:00", "Asia/Shanghai") == "2026-01-01"
++    assert report_day("2025-12-31T16:30:00Z", "Asia/Shanghai") == "2026-01-01"
++    assert report_day("2025-12-31T16:30:00Z", "UTC") == "2025-12-31"
++
++
++def test_report_zone_uses_dst_and_preserves_null():
++    assert report_day("2026-07-01T07:30:00Z", "America/Los_Angeles") == "2026-07-01"
++    assert report_day("2026-01-01T07:30:00Z", "America/Los_Angeles") == "2025-12-31"
++    assert report_day(None, "Asia/Shanghai") is None
++    assert report_day("invalid", "Asia/Shanghai") is None

@@ -3,8 +3,6 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
-import sqlite3
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -12,7 +10,7 @@ from redis import Redis
 from redis.exceptions import ResponseError
 
 
-def inspect(value, source, epochs=None, sources=None):
+def inspect(value, source):
     issues = []
     changed = 0
     if not isinstance(value, dict):
@@ -22,34 +20,6 @@ def inspect(value, source, epochs=None, sources=None):
             raw = value.get(key)
             if type(raw) not in (int, float) or not math.isfinite(raw):
                 issues.append((key, "non_epoch_tree_clock"))
-        return changed, issues
-    if source == "roots":
-        for field in ("created_at", "updated_at", "active_chat_v2_run_started_at"):
-            raw = value.get(field)
-            if raw is None or (type(raw) in (int, float) and math.isfinite(raw)):
-                continue
-            try:
-                if not isinstance(raw, str) or len(raw) <= 10:
-                    raise ValueError
-                stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                if stamp.utcoffset() is not None:
-                    continue
-                instant = stamp.replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(timezone.utc)
-                reason = ("historical_local_shanghai"
-                          if field == "active_chat_v2_run_started_at" else "default_shanghai")
-                witness = (epochs or {}).get(field)
-                if type(witness) in (int, float) and math.isfinite(witness):
-                    utc = stamp.replace(tzinfo=timezone.utc)
-                    if abs(utc.timestamp() - witness) <= 2:
-                        reason, instant = "epoch_matches_utc", utc
-                    elif abs(instant.timestamp() - witness) <= 2:
-                        reason = "epoch_matches_shanghai"
-                value[field] = instant.isoformat().replace("+00:00", "Z")
-                if sources is not None:
-                    sources[reason] = sources.get(reason, 0) + 1
-                changed += 1
-            except (ValueError, OverflowError, OSError):
-                issues.append((field, "invalid_root_clock"))
         return changed, issues
     segments = value.get("memory_impressions")
     if segments is None:
@@ -79,14 +49,12 @@ def inspect(value, source, epochs=None, sources=None):
     return changed, issues
 
 
-def audit(client, source, evidence=None):
+def audit(client, source):
     report = {"scanned": 0, "fields_to_convert": 0, "issues": []}
-    if source == "roots":
-        report["sources"] = {}
     pattern = "item:*" if source == "tree" else "conversation:*"
     seen = set()
     for key in client.scan_iter(match=pattern, count=200):
-        if key in seen or (source != "tree" and key.count(b":") != 2):
+        if key in seen or (source == "impressions" and key.count(b":") != 2):
             continue
         seen.add(key)
         report["scanned"] += 1
@@ -94,11 +62,7 @@ def audit(client, source, evidence=None):
             raw = client.get(key)
             if raw is None:
                 continue
-            epochs = None
-            if source == "roots" and evidence is not None:
-                _, user, conversation = key.decode("utf-8").split(":", 2)
-                epochs = evidence.get((user, conversation))
-            changed, issues = inspect(json.loads(raw), source, epochs, report.get("sources"))
+            changed, issues = inspect(json.loads(raw), source)
         except (ResponseError, ValueError, UnicodeError):
             changed, issues = 0, [("$", "unreadable_record")]
         report["fields_to_convert"] += changed
@@ -108,20 +72,11 @@ def audit(client, source, evidence=None):
     return report
 
 
-def load_evidence(path):
-    with sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True) as db:
-        return {(user, cid): {"created_at": created, "updated_at": updated}
-                for user, cid, created, updated in db.execute(
-                    "SELECT user_id, id, created_at, updated_at FROM conversations")}
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", choices=("tree", "impressions", "roots"))
+    parser.add_argument("source", choices=("tree", "impressions"))
     parser.add_argument("--redis-url", required=True)
-    parser.add_argument("--sqlite-evidence", type=Path)
     args = parser.parse_args()
-    evidence = load_evidence(args.sqlite_evidence) if args.sqlite_evidence else None
-    report = audit(Redis.from_url(args.redis_url, socket_timeout=3), args.source, evidence)
+    report = audit(Redis.from_url(args.redis_url, socket_timeout=3), args.source)
     print(json.dumps(report))
     raise SystemExit(2 if report["issues"] else 0)

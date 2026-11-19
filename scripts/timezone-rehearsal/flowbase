@@ -1,0 +1,94 @@
+"""Rehearse report-preserving conversions on a new backup file."""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    started = time.monotonic()
+    args.output.touch(mode=0o600, exist_ok=False)
+    from contextlib import closing
+
+    with closing(sqlite3.connect(args.source.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        with closing(sqlite3.connect(args.output)) as target:
+            source.backup(target)
+    backup = time.monotonic()
+    os.environ["FLOWBASE_DB_PATH"] = str(args.output.resolve())
+    from flowbase_system import db, store
+
+    conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        targets = []
+        updates = []
+        count = 0
+        zone = ZoneInfo("Asia/Shanghai")
+        for tid, base, raw, deleted in conn.execute("SELECT id, base_id, schema_json, deleted_at FROM flowbase_tables"):
+            table = db.records_table(tid)
+            fields = json.loads(raw)
+            types = {f["id"]: f for f in fields if f.get("type") == "datetime"}
+            changed_fields = set()
+            for rowid, blob in conn.execute(f"SELECT row_id, data FROM {table}"):
+                values = json.loads(blob)
+                changed = False
+                for field in types:
+                    value = values.get(field)
+                    if value in (None, "") or type(value) in (int, float):
+                        continue
+                    if not isinstance(value, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", value):
+                        raise ValueError("unexpected datetime field shape")
+                    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    if instant.utcoffset() is None:
+                        values[field] = instant.replace(tzinfo=zone).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                        changed_fields.add(field)
+                        changed = True
+                        count += 1
+                if changed:
+                    updates.append((table, rowid, json.dumps(values, ensure_ascii=False)))
+            if changed_fields:
+                if deleted is None:
+                    targets.extend((base, tid, field) for field in sorted(changed_fields))
+                for field in changed_fields:
+                    options = types[field].setdefault("options", {})
+                    if options.get("report_time_zone", zone.key) != zone.key:
+                        raise ValueError("conflicting field report timezone")
+                    options["report_time_zone"] = zone.key
+                updates.append(("flowbase_tables", tid, json.dumps(fields, ensure_ascii=False)))
+
+        def reports():
+            return [
+                store.aggregate_rows(base, tid, group_by={"fields": [field], "granularity": gran},
+                                     aggregate=[{"field": "row_id", "function": "count"}], sort=field)
+                for base, tid, field in targets for gran in ("day", "week", "month")
+            ]
+
+        before = reports()
+        for table, rowid, value in updates:
+            if table == "flowbase_tables":
+                conn.execute("UPDATE flowbase_tables SET schema_json=? WHERE id=?", (value, rowid))
+            else:
+                conn.execute(f"UPDATE {table} SET data=? WHERE row_id=?", (value, rowid))
+        after = reports()
+        if before != after:
+            raise RuntimeError("report parity failed")
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.rollback()
+        raise
+    print(json.dumps({"converted": count, "identical_reports": len(before),
+                      "backup_seconds": round(backup - started, 3),
+                      "apply_and_verify_seconds": round(time.monotonic() - backup, 3)}))
+
+
+if __name__ == "__main__":
+    main()

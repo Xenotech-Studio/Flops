@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run a reviewed set of executable maintenance hooks, sequentially.
+set -euo pipefail
+
+if [[ $# != 3 || ( "$1" != run && "$1" != recover ) ]]; then
+  echo "usage: bash scripts/timezone-cutover {run|recover} HOOK_DIRECTORY PRIVATE_STATE_DIRECTORY" >&2
+  exit 64
+fi
+mode=$1
+hooks=$(realpath -e -- "$2")
+state=$(realpath -e -- "$3")
+if [[ ! -O "$state" || $(stat -c %a -- "$state") != 700 ]]; then
+  echo "state directory must be owned by the operator and mode 700" >&2
+  exit 64
+fi
+umask 077
+exec 9>"$state/lock"
+flock -n 9 || exit 75
+marker="$state/phase"
+steps=(preflight close-admission drain stop-writers backup restore-check migrate verify start-strict smoke open-admission)
+for name in "${steps[@]}" rollback; do
+  if [[ ! -x "$hooks/$name" || ! -f "$hooks/$name" ]]; then
+    echo "missing executable hook: $name" >&2
+    exit 64
+  fi
+done
+
+record() {
+  printf '%s\n' "$1" > "$state/phase.next"
+  mv -f -- "$state/phase.next" "$marker"
+  sync -f "$state"
+}
+
+step() {
+  local name=$1
+  printf '%s %s\n' "$(date -u +%FT%TZ)" "$name"
+  "$hooks/$name" "$state" 9>&-
+}
+
+recover() {
+  local phase
+  phase=$(<"$marker")
+  case "$phase" in
+    complete|rolled-back) return 0 ;;
+    preflight) record rolled-back; return ;;
+  esac
+  # The rollback hook must reconfirm exclusive access before restoring bytes.
+  # When admission may already have reopened, it must never blindly restore.
+  if step rollback; then
+    if step open-admission; then record rolled-back; return; fi
+  fi
+  echo "recovery incomplete; inspect maintenance state before retrying" >&2
+  return 1
+}
+
+if [[ "$mode" == recover ]]; then
+  [[ -f "$marker" ]] || exit 64
+  recover
+  exit
+fi
+if [[ -e "$marker" ]]; then
+  echo "existing run state; recover it or use a new state directory" >&2
+  exit 64
+fi
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'status=$?; trap - EXIT; if ((status != 0)); then recover || exit 74; fi; exit "$status"' EXIT
+for name in "${steps[@]}"; do
+  record "$name"
+  step "$name"
+done
+record complete

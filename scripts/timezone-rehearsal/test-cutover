@@ -1,0 +1,85 @@
+"""Exercise the cutover runner with real subprocesses and an isolated journal."""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+
+RUNNER = Path(__file__).resolve().parents[1] / "timezone-cutover"
+STEPS = (
+    "preflight", "close-admission", "drain", "stop-writers", "backup",
+    "restore-check", "migrate", "verify", "start-strict", "smoke", "open-admission", "rollback",
+)
+HOOK = r"""#!/usr/bin/env bash
+set -eu
+step=${0##*/}
+s=$1
+printf '%s\n' "$step" >> "$s/trace"
+case "$step" in
+  close-admission) touch "$s/closed" ;;
+  drain) flock -x "$s/writers" true ;;
+  stop-writers) test -e "$s/closed" ;;
+  backup) cp "$s/live" "$s/backup" ;;
+  restore-check) cmp "$s/live" "$s/backup" ;;
+  migrate)
+    test -e "$s/closed"
+    printf 'new' > "$s/live"
+    if [[ -e "$s/crash" ]]; then kill -KILL "$PPID"; fi ;;
+  verify) test "$(cat "$s/live")" = new; test ! -e "$s/fail" ;;
+  open-admission) test -e "$s/closed"; mv "$s/closed" "$s/reopened" ;;
+  rollback) test -e "$s/closed"; cp "$s/backup" "$s/live" ;;
+esac
+"""
+
+
+def scenario(root, hooks, mode):
+    state = root / mode
+    state.mkdir(mode=0o700)
+    (state / "live").write_text("old")
+    if mode in ("fail", "crash"):
+        (state / mode).touch()
+    writer = subprocess.Popen(
+        ["bash", "-c", 'exec 8>"$1"; flock -s 8; echo ready; sleep 0.3',
+         "fixture-writer", str(state / "writers")],
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert writer.stdout.readline().strip() == "ready"
+        start = time.monotonic()
+        args = ["bash", str(RUNNER), "run", str(hooks), str(state)]
+        result = subprocess.run(args, capture_output=True, timeout=15)
+        assert time.monotonic() - start >= 0.2, "maintenance bypassed in-flight writer"
+        if mode == "success":
+            assert result.returncode == 0, result.stderr
+            assert (state / "phase").read_text().strip() == "complete"
+            assert (state / "live").read_text() == "new"
+        else:
+            assert result.returncode != 0
+            if mode == "crash":
+                assert (state / "phase").read_text().strip() == "migrate"
+                assert (state / "closed").exists()
+                args[2] = "recover"
+                subprocess.run(args, capture_output=True, timeout=15, check=True)
+            assert (state / "phase").read_text().strip() == "rolled-back"
+            assert (state / "live").read_text() == "old"
+        assert not (state / "closed").exists()
+    finally:
+        if writer.poll() is None:
+            writer.terminate()
+        writer.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="timezone-cutover-test-") as directory:
+        root = Path(directory)
+        hooks = root / "hooks"
+        hooks.mkdir()
+        for name in STEPS:
+            path = hooks / name
+            path.write_text(HOOK)
+            path.chmod(0o700)
+        for mode in ("success", "fail", "crash"):
+            scenario(root, hooks, mode)
+            print(f"{mode}: passed")
