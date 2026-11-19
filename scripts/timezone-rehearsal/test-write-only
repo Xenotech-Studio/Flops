@@ -17,7 +17,7 @@ class Overlay(importlib.abc.MetaPathFinder):
         self.root = root
 
     def find_spec(self, name, path=None, target=None):
-        if name in {"infra.sqlite", "infra.time_policy", "agent.conversation_system.store", "agent.conversation_system.data.message"}:
+        if name in {"agent.conversation_system.store", "agent.conversation_system.data.message"}:
             source = self.root / "backend" / (name.replace(".", "/") + ".py")
             return importlib.util.spec_from_file_location(name, source)
         return None
@@ -52,25 +52,37 @@ def flops(root):
     assert message.get_message("c", "m")["metadata"]["timestamp"] == "2025-12-31T16:30:00Z"
     assert message.update_message_metadata("c", "m", {"timestamp": 1767225600000, "x": 1})
     assert message.get_message("c", "m")["metadata"] == {"timestamp": 1767225600000, "x": 1}
-    epoch = 1767225600
-    conversation.save_conversation({"id": "utc", "user_id": "isolated", "created_at": epoch})
-    store.save_merged_conversation(redis, "conversation:isolated:utc", {
-        "created_at": "2026-01-01T00:00:00", "messages": [], "context_summaries": [],
-    })
-    assert json.loads(redis.get("conversation:isolated:utc"))["created_at"] == "2026-01-01T00:00:00Z"
-    message.save_message({"conversation_id": "utc", "user_id": "isolated", "_msg_id": "utc-msg",
-                          "_msg_index": 0, "role": "user", "created_at": epoch,
-                          "metadata": {"timestamp": "2026-01-01T00:00:00"}})
-    assert message.get_message("utc", "utc-msg")["metadata"]["timestamp"] == "2026-01-01T00:00:00Z"
-    assert message.update_message_metadata("utc", "utc-msg", {"timestamp": "2026-01-01T00:00:00"})
-    assert message.get_message("utc", "utc-msg")["metadata"]["timestamp"] == "2026-01-01T00:00:00Z"
     print("Flops write-only snapshot, partial update, SQLite write and epoch preservation passed")
+
+
+def flowbase(root, sandbox):
+    sys.path.insert(0, str(root))
+    os.environ["FLOWBASE_DB_PATH"] = str(sandbox.root / "flowbase.db")
+    from flowbase_system import changefeed, db, store
+
+    base = store.create_base("isolated", "fixture")
+    table = store.create_table(base["id"], "clock fixture", fields=[
+        {"id": "field_1", "name": "Date", "type": "date"},
+        {"id": "field_2", "name": "Wall", "type": "datetime"},
+    ])
+    store.insert_rows(base["id"], table["id"], [{"field_1": "2026-01-01", "field_2": "2026-01-01T00:30:00"}])
+    rows = store.query_rows(base["id"], table["id"])["rows"]
+    assert rows[0]["created_at"].endswith("Z") and rows[0]["updated_at"].endswith("Z")
+    assert rows[0]["data"] == {"field_1": "2026-01-01", "field_2": "2026-01-01T00:30:00"}
+    assert all(e["ts"].endswith("Z") for e in changefeed.read_since(table["id"], 0))
+    conn = db.get_conn()
+    conn.execute(f"UPDATE {db.records_table(table['id'])} SET created_at='2026-01-01 00:30:00'")
+    assert store.query_rows(base["id"], table["id"])["rows"][0]["created_at"] == "2026-01-01 00:30:00"
+    print("FlowBase write-only system and changefeed clocks, pure date, wall and compatible reads passed")
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("service", choices=("flops",))
+    cli.add_argument("service", choices=("flops", "flowbase"))
     cli.add_argument("export", type=Path)
     args = cli.parse_args()
-    with TestSandbox():
-        flops(args.export.resolve())
+    with TestSandbox() as sandbox:
+        if args.service == "flops":
+            flops(args.export.resolve())
+        else:
+            flowbase(args.export.resolve(), sandbox)

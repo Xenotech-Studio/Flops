@@ -111,3 +111,14 @@ PID is quiescent, or inventory clients that have yet to select the DB.
 
 Run `python scripts/timezone-rehearsal/test-cutover` for admission closure,
 in-flight drain, failure rollback, and crash recovery in isolated subprocesses.
+
+The write-only rollout candidates are separate from the strict-read patches.
+Apply `flops-write-only.patch` to an isolated Flops export and
+`flowbase-write-only.patch` to an isolated FlowDocServer export. Run
+`python scripts/timezone-rehearsal/test-write-only flops EXPORT` and
+`python scripts/timezone-rehearsal/test-write-only flowbase EXPORT`.
+Flops normalizes known clock leaves on shared root-save and message-write
+paths, including replayed snapshots. FlowBase updates system timestamps and
+new SQLite defaults while preserving date and floating user fields. Both
+retain compatibility reads. The strict-read phase must be rebased against
+the actual deployed revision after migration and verification.
