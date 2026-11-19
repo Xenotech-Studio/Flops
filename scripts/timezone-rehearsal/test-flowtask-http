@@ -23,10 +23,11 @@ def load_artifact(name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("strict_export", type=Path)
+    parser.add_argument("source_export", type=Path)
     parser.add_argument("dependency_checkout", type=Path)
+    parser.add_argument("--compatible", action="store_true")
     args = parser.parse_args()
-    sys.path[:0] = [str(args.strict_export.resolve()), str(args.dependency_checkout.resolve())]
+    sys.path[:0] = [str(args.source_export.resolve()), str(args.dependency_checkout.resolve())]
     with TestSandbox():
         import server
 
@@ -55,7 +56,7 @@ def main():
             assert http.put("/api/user/timezone", headers=alice, json={"time_zone": "America/Los_Angeles"}).status_code == 200
             assert http.get("/api/user/timezone", headers=bob).json()["time_zone"] == "Asia/Shanghai"
             query = {"task_id": task_id, "user_id": "tz-probe-alice", "access_token": "token-tz-probe-alice"}
-            assert http.get("/api/tasks", params=query, headers=alice).status_code == 500
+            assert http.get("/api/tasks", params=query, headers=alice).status_code == (200 if args.compatible else 500)
             (state / "closed").touch()
             assert http.get("/api/tasks", params=query, headers=alice).status_code == 503
         with admission.drain(state):
@@ -107,6 +108,30 @@ def main():
             schedule_id = legacy_schedule.json()["task"]["id"]
             schedule = json.loads(db.get("task:" + schedule_id))["periodicSchedule"]
             assert schedule["recurrenceEndAt"] == "2026-01-31T16:30:00Z"
+            updated = http.post("/api/update_tasks", headers=alice, json={
+                "id": schedule_id,
+                "periodicSchedule": {
+                    "mode": "daily", "timeStart": "09:00", "recurrenceEndAt": "2026-02-02T00:30:00",
+                },
+            })
+            assert updated.status_code == 200
+            schedule = json.loads(db.get("task:" + schedule_id))["periodicSchedule"]
+            assert schedule["recurrenceEndAt"] == "2026-02-01T16:30:00Z"
+            assert schedule["timeZone"] == "America/Los_Angeles"
+            from periodic_spawn import _recurrence_end_local_date
+
+            for epoch in (1767225600, 1767225600000):
+                payload = {
+                    "title": "isolated epoch", "project_id": "tz-probe",
+                    "periodic_schedule": {
+                        "mode": "daily", "timeStart": "09:00", "recurrence_end_at": epoch,
+                    },
+                }
+                response = http.post("/api/add_task", headers=alice, json=payload)
+                assert response.status_code == 200
+                persisted = json.loads(db.get("task:" + response.json()["task"]["id"]))
+                assert persisted["periodic_schedule"]["recurrence_end_at"] == epoch
+                assert _recurrence_end_local_date(epoch, "America/Los_Angeles").isoformat() == "2025-12-31"
             assert migration.migrate(db, apply=False)[1].candidates == 0
             (state / "closed").touch()
         original = db.get(migration._backup_key(run_id, key))
@@ -115,7 +140,7 @@ def main():
             db.set(key, original, keepttl=True)
         (state / "closed").unlink()
         with admission.loopback(gated) as http:
-            assert http.get("/api/tasks", params=query, headers=alice).status_code == 500
+            assert http.get("/api/tasks", params=query, headers=alice).status_code == (200 if args.compatible else 500)
         print("FlowTask real HTTP: admission, stop/restart, auth, migration, epoch, date/wall, TTL and rollback passed")
 
 

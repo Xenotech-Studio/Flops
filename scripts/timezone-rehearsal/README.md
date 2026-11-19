@@ -119,6 +119,10 @@ Apply `flops-write-only.patch` to an isolated Flops export and
 `python scripts/timezone-rehearsal/test-write-only flowbase EXPORT`.
 Flops normalizes known clock leaves on shared root-save and message-write
 paths, including replayed snapshots. FlowBase updates system timestamps and
-new SQLite defaults while preserving date and floating user fields. Both
-retain compatibility reads. The strict-read phase must be rebased against
+new SQLite defaults while preserving date and floating user fields.
+Apply `flowtask-write-only.patch` to an isolated FlowTaskServer export and run
+`python scripts/timezone-rehearsal/test-flowtask-http EXPORT FLOWTASK_CHECKOUT --compatible`.
+FlowTask normalizes recurrence cutoff instants on create and update, keeps
+date-only limits and numeric epochs, and resolves limits in the schedule zone.
+All three retain compatibility reads. The strict-read phase must be rebased against
 the actual deployed revision after migration and verification.
