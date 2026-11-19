@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import './MessageDetailsModal.css';
 import { cacheHitPct, knownTokenCount } from '../utils/messageCache.js';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { formatUserDateTime } from '../utils/userTime.js';
 
 /** 消息文本：assistant 用 content 字符串；user content 可能是多模态数组（取 text 部分 + 标注图片数）。 */
 function extractDisplayText(content) {
@@ -136,6 +138,7 @@ function CallCard({ call, index, total }) {
  */
 export default function MessageDetailsModal({ open, onClose, message }) {
   const [viewMode, setViewMode] = useState('single'); // 'single' | 'all'
+  const { timeZone } = useDisplaySettings();
 
   useEffect(() => {
     if (!open) return undefined;
@@ -239,7 +242,7 @@ export default function MessageDetailsModal({ open, onClose, message }) {
                 {meta.timestamp ? (
                   <>
                     <dt>发送时间</dt>
-                    <dd>{new Date(meta.timestamp).toLocaleString('zh-CN')}</dd>
+                    <dd>{formatUserDateTime(meta.timestamp, timeZone)}</dd>
                   </>
                 ) : null}
                 {meta.device_id ? (

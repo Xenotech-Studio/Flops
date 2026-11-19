@@ -1975,7 +1975,7 @@ async def _admin_vision_test_run_impl(
         click_batch_id = _raw_batch
     else:
         _safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_logical).strip("_") or "model"
-        click_batch_id = f"{_safe_model}_{datetime.now().strftime('%Y%m%d%H%M')}"
+        click_batch_id = f"{_safe_model}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}"
 
     if is_summary_subscription and test_kind in ("thinking_adaptive", "thinking_disabled"):
         mode = "adaptive" if test_kind == "thinking_adaptive" else "disabled"

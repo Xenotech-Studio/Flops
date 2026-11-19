@@ -573,8 +573,8 @@ def _float_to_iso(v: Any) -> Any:
     Pass through non-floats so this is safe to apply blindly."""
     if not isinstance(v, (int, float)) or isinstance(v, bool):
         return v
-    from datetime import datetime
-    return datetime.fromtimestamp(float(v)).isoformat()
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(float(v), timezone.utc).isoformat()
 
 
 def _flatten_conv_meta(conv: dict[str, Any]) -> dict[str, Any]:

@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from agent.conversation_system.message_crypto import (
@@ -280,7 +280,7 @@ def _trim_messages_for_fork(messages: List[Dict[str, Any]]) -> List[Dict[str, An
 
 
 def _now_iso() -> str:
-    return datetime.now().isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _new_cid() -> str:

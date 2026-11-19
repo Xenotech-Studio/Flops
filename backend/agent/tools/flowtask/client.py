@@ -32,7 +32,9 @@ def _origin_headers_from(origin: Optional[Dict[str, Any]]) -> Dict[str, str]:
     for k, v in origin.items():
         if not isinstance(k, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 标注为 Dict[str, Any]，但 origin 来自调用方动态转译的请求头，防御性保留
             continue
-        if not (k.lower().startswith("x-origin-") or k.lower() in {"x-client-instance-id", "authorization"}):
+        if not (k.lower().startswith("x-origin-") or k.lower() in {
+            "x-client-instance-id", "authorization", "x-flops-time-zone",
+        }):
             continue
         if v is None:
             continue
@@ -40,6 +42,15 @@ def _origin_headers_from(origin: Optional[Dict[str, Any]]) -> Dict[str, str]:
         if sv:
             out[k] = sv
     return out
+
+
+def _headers_with_bearer(access_token: Optional[str] = None) -> Dict[str, str]:
+    """Use an authenticated identity for viewer-local upstream responses."""
+    headers = dict(origin_headers())
+    token = str(access_token or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 async def get_tasks_from_flowtask(
@@ -90,16 +101,20 @@ async def get_tasks_from_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def get_task_by_id_from_flowtask(task_id: str) -> Optional[Dict[str, Any]]:
+async def get_task_by_id_from_flowtask(
+    task_id: str, *, access_token: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """
     仅按 task_id 查单任务（GET /api/tasks?task_id=...）。
-    不传 user_id/access_token：上游 user_id 过滤会把 task.users 不含调用者的协作任务误杀，
-    故在 Flops 端归属校验完成（owner of task.project_id）后再调；与 get_project_from_flowtask 同思路。
+    Deliberately omits the ``user_id`` query filter because it can hide a
+    collaborator task whose ``users`` list does not include the project owner.
+    A Bearer header is still forwarded when available so the upstream renders
+    timestamps in that identity's persisted IANA timezone.
     """
     tid = str(task_id or "").strip()
     if not tid:
         raise ValueError("task_id 不能为空")
-    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=_headers_with_bearer(access_token)) as client:
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/tasks",
@@ -355,16 +370,19 @@ async def get_projects_from_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def get_project_from_flowtask(project_id: str) -> Dict[str, Any]:
+async def get_project_from_flowtask(
+    project_id: str, *, access_token: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     从 FlowTaskServer 获取单个项目（GET /api/projects/{project_id}）。
-    由 Flops 在验证用户归属后再调用；FlowTask 侧该接口本身不校验 access_token。
+    Flops verifies project access before calling.  The optional Bearer header
+    is for identity-scoped timezone rendering, not for a process-global view.
     """
     pid = str(project_id or "").strip()
     if not pid:
         raise ValueError("project_id 不能为空")
 
-    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=_headers_with_bearer(access_token)) as client:
         try:
             response = await client.get(
                 f"{FLOWTASK_SERVER_URL}/api/projects/{pid}",
@@ -441,7 +459,7 @@ async def create_project_in_flowtask(
     # FlowTask 收到 users 时会同步维护 user_projects:{uid} 集合
     body["users"] = [user_id]
 
-    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=_headers_with_bearer(access_token)) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/project",
@@ -478,7 +496,9 @@ async def create_project_in_flowtask(
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def update_project_in_flowtask(project_body: Dict[str, Any]) -> Dict[str, Any]:
+async def update_project_in_flowtask(
+    project_body: Dict[str, Any], *, access_token: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     更新项目（POST /api/project upsert，整对象透传）。
 
@@ -494,7 +514,7 @@ async def update_project_in_flowtask(project_body: Dict[str, Any]) -> Dict[str, 
     if not pid:
         raise ValueError("id 不能为空")
 
-    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=_headers_with_bearer(access_token)) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/project",
@@ -527,12 +547,14 @@ async def update_project_in_flowtask(project_body: Dict[str, Any]) -> Dict[str, 
             raise Exception(f"无法连接到 FlowTaskServer: {str(e)}")
 
 
-async def delete_project_in_flowtask(project_id: str) -> Dict[str, Any]:
+async def delete_project_in_flowtask(
+    project_id: str, *, access_token: Optional[str] = None,
+) -> Dict[str, Any]:
     """删除项目及其关联任务（POST /api/delete_project）。"""
     pid = str(project_id or "").strip()
     if not pid:
         raise ValueError("project_id 不能为空")
-    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
+    async with httpx.AsyncClient(trust_env=False, headers=_headers_with_bearer(access_token)) as client:
         try:
             response = await client.post(
                 f"{FLOWTASK_SERVER_URL}/api/delete_project",

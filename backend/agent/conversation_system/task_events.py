@@ -638,7 +638,7 @@ def drain_task_events_at_chat_entry(
     消息（step-0 重入据此定位），task 事件留到工具循环边界再 drain。自主 run
     （background_trigger）：这些 task_event 自己起了 run → arrival=trigger；普通请求里
     它们被卷进用户/续跑的 run → injection（默认）。"""
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     try:
         drained = [] if resume_user_interaction else _drain_pending_task_events_into_messages(
@@ -652,7 +652,7 @@ def drain_task_events_at_chat_entry(
             # 看不到 run 在跑、点继续 409；2026-07-23 事故根因）。
             store.merge_meta(meta, user_id, conversation_id)
             meta["messages"] = messages
-            meta["updated_at"] = datetime.now().isoformat()
+            meta["updated_at"] = datetime.now(timezone.utc).isoformat()
             store.save(user_id, conversation_id, meta)
             logger.info(f"{log_prefix()}drained {len(drained)} task_event(s) at chat entry")
     except Exception as e:

@@ -20,7 +20,7 @@ from subsystems.auth_system.current_user import get_current_user_id
 from flops_agent.crypto import decrypt_with_transport_priv
 import os
 import uuid
-from datetime import datetime
+from infra.time_policy import user_local_date, utc_now
 from typing import Any, Dict, Generator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -94,8 +94,10 @@ async def trigger_dream(
         raise HTTPException(status_code=400, detail="agent_id required")
 
     dream_run_id = f"dream-{uuid.uuid4().hex[:10]}"
-    ts = datetime.now().strftime("%Y%m%dT%H%M%S") + f"-{uuid.uuid4().hex[:4]}"
-    today_iso = datetime.now().date().isoformat()
+    # Run IDs use UTC to remain globally sortable; daily-memory partitioning is
+    # intentionally the authenticated user's calendar day.
+    ts = utc_now().strftime("%Y%m%dT%H%M%S") + f"-{uuid.uuid4().hex[:4]}"
+    today_iso = user_local_date(r, user_id).isoformat()
     model = _resolve_user_model(user_id)
     if not model:
         raise HTTPException(status_code=503, detail="no model resolved for user")

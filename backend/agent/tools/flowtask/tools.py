@@ -5,7 +5,7 @@ import re
 import unicodedata
 import uuid
 from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Any, Optional, List, Dict, Set, Tuple, cast
 from urllib.parse import urlparse, unquote
 import logging
@@ -23,7 +23,16 @@ from agent.tools.flowtask.client import (
 )
 from agent.tools.flowtask.helpers import _fetch_user_flowtask_project_id_set  # pyright: ignore[reportPrivateUsage] —— 跨模块共用的内部 helper，签名维护在 helpers/flowtask_helpers.py（本次改动范围外）
 from agent.tools.output_truncate import truncate_tool_output
+from infra import redis_clients
 from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
+from infra.time_policy import (
+    DEFAULT_USER_TIME_ZONE,
+    get_user_time_zone,
+    parse_instant,
+    utc_iso,
+    user_local_date,
+    zone_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,31 +115,28 @@ def normalize_include_task_fields(raw: object) -> List[str]:
 
 
 def _compact_datetime_display(raw: object) -> str:
-    """ISO 时间缩成一行可读形式；空则 —。
+    """Render the server-provided viewer-local ISO value without retiming it.
 
-    全系统统一按北京时间(UTC+8)展示：带时区标记（Z / ±hh:mm）的值先换算到北京再去标记，
-    naive 值原样展示（本就视为北京时间）。这样存量的 UTC 值（如历史 completed_time 带 Z）
-    也能正确落到北京墙钟，无需数据迁移。
+    FlowTask's read API already resolves a task for the requesting identity.
+    Re-applying a fixed Beijing offset here used to make a Los Angeles user's
+    tool output disagree with their calendar.  Keep any explicit offset so the
+    displayed wall time remains auditable; legacy offset-less strings are only
+    a compatibility fallback and are not interpreted through host TZ.
     """
     if raw is None:
         return "—"
     s = str(raw).strip()
     if not s:
         return "—"
-    # 带时区的先换算到北京(+08:00)再去掉标记；naive / 无法解析的原样处理。
     try:
         norm = s[:-1] + "+00:00" if s and s[-1] in ("Z", "z") else s
         parsed = datetime.fromisoformat(norm)
-        if parsed.tzinfo is not None:
-            s = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None).isoformat()
-        else:
-            s = s.replace("Z", "").replace("z", "")
+        s = parsed.isoformat(timespec="seconds")
     except (ValueError, IndexError):
-        s = s.replace("Z", "").replace("z", "")
+        # Keep unparseable historic text visible rather than inventing a zone.
+        pass
     s = s.replace("T", " ", 1)
-    if "." in s:
-        s = s.split(".", 1)[0]
-    return s[:19] if len(s) > 19 else s
+    return s
 
 
 def _format_one_task_tree_field(task: Dict[str, Any], field: str) -> str:
@@ -749,13 +755,34 @@ class _FlowTaskWriteError(Exception):
     """工具层可直接回显给 AI 的业务错误（owner 校验失败、任务不存在、参数非法等）。"""
 
 
-def _now_iso_local() -> str:
-    """北京时间（UTC+8）ISO 8601（毫秒，naive、无时区后缀）。
+def _now_iso_utc() -> str:
+    """A canonical absolute instant for agent-created metadata."""
+    return utc_iso(timespec="milliseconds")
 
-    全系统统一按北京时间：服务器本地时区即 Asia/Shanghai，故 datetime.now()
-    的 naive 值本就是北京墙钟。不带 Z / 不带 +08:00，让 agent 无需关心时区。
+
+def _user_time_zone(user_id: str) -> str:
+    """Read the identity setting without using the product process timezone."""
+    return get_user_time_zone(redis_clients.redis_client_user, user_id)
+
+
+def _normalize_user_datetime_input(value: Any, user_id: str) -> Any:
+    """Turn new agent wall-clock input into an explicit absolute instant.
+
+    Existing persisted offset-less data is handled by FlowTaskServer as
+    Shanghai history.  This function is only for a newly supplied agent-tool
+    value: an offset-less wall clock belongs to the authenticated user's IANA
+    preference.  Numeric epochs already identify an instant and retain their
+    numeric representation.
     """
-    return datetime.now().isoformat(timespec="milliseconds")
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        parse_instant(value)  # validate without converting epoch units/form
+        return value
+    return utc_iso(
+        parse_instant(value, naive_time_zone=_user_time_zone(user_id)),
+        timespec="milliseconds",
+    )
 
 
 async def _assert_user_owns_project(user_id: str, project_id: str) -> str:
@@ -796,11 +823,11 @@ async def _resolve_project_name(user_id: str, access_token: str, project_id: str
     return pid
 
 
-async def _safe_get_task_by_id(task_id: str) -> Optional[Dict[str, Any]]:
+async def _safe_get_task_by_id(task_id: str, access_token: str) -> Optional[Dict[str, Any]]:
     """按 id（或十六进制前缀）反查任务；任务不存在（含上游 404）时返回 None，
     其余（连接失败等）照常抛出，避免把真正的故障误报成「任务不存在」。"""
     try:
-        return await get_task_by_id_from_flowtask(task_id)
+        return await get_task_by_id_from_flowtask(task_id, access_token=access_token)
     except Exception as e:
         msg = str(e)
         if "404" in msg or "Not Found" in msg:
@@ -821,7 +848,7 @@ async def _resolve_task(user_id: str, access_token: str, task_id: str) -> Option
     norm = _norm_task_id(task_id)
     if not norm:
         return None
-    direct = await _safe_get_task_by_id(str(task_id).strip())
+    direct = await _safe_get_task_by_id(str(task_id).strip(), access_token)
     if isinstance(direct, dict):
         return direct
     try:
@@ -1035,7 +1062,7 @@ async def create_task_handler(
             return {"success": False, "error": "分配任务 ID 失败"}
         new_id = ids[0]
 
-        now_iso = _now_iso_local()
+        now_iso = _now_iso_utc()
         note_text = str(note or "")
         parent_full_id = str(parent.get("id")) if parent else None
         child_full_id = str(insert_child.get("id")) if insert_child else None
@@ -1053,8 +1080,8 @@ async def create_task_handler(
             "doing": False,
             "primaryParentId": parent_full_id,
             "relPos": {"x": 0.0, "y": 0.0},
-            "startdatetime": start_datetime,
-            "enddatetime": end_datetime,
+            "startdatetime": _normalize_user_datetime_input(start_datetime, user_id),
+            "enddatetime": _normalize_user_datetime_input(end_datetime, user_id),
             "completed_time": None,
             "createddatetime": now_iso,
             "lastediteddatetime": now_iso,
@@ -1079,8 +1106,8 @@ async def create_task_handler(
                                                  tasks=placement_tasks, task=body)
         body["relPos"] = placement["relPos"]
         add_resp = await add_task_in_flowtask(body)
-        # create 响应的 created_datetime 取后端落库真值（北京 naive），与 update 同源，
-        # 避免回显网关本地时钟导致口径/毫秒漂移。后端若未回传则回落到 now_iso。
+        # Create response uses the persisted backend instant rather than a
+        # local process clock.  The backend may render it for a reader later.
         stored_created: Any = None
         if isinstance(add_resp, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注保证返回 Dict[str, Any]，但数据来自上游 FlowTaskServer HTTP JSON，防御性保留
             stored_task = add_resp.get("task")
@@ -1223,10 +1250,10 @@ async def update_task_handler(
             patch["priority"] = priority
             updated_fields.append("priority")
         if start_datetime is not _UNSET:
-            patch["startdatetime"] = start_datetime
+            patch["startdatetime"] = _normalize_user_datetime_input(start_datetime, user_id)
             updated_fields.append("start_datetime")
         if end_datetime is not _UNSET:
-            patch["enddatetime"] = end_datetime
+            patch["enddatetime"] = _normalize_user_datetime_input(end_datetime, user_id)
             updated_fields.append("end_datetime")
         if acceptance_status is not _UNSET:
             patch["done_quality"] = acceptance_status
@@ -1244,13 +1271,13 @@ async def update_task_handler(
             # done=true 且未显式指定 completed_time → 用当前时间；done=false → 清空。
             # done=true + completed_time 时，交由下方 completed_time 分支覆盖。
             if d and completed_time is _UNSET:
-                patch["completed_time"] = _now_iso_local()
+                patch["completed_time"] = _now_iso_utc()
             elif not d:
                 patch["completed_time"] = None
             updated_fields.append("done")
         if completed_time is not _UNSET:
             # 单独或与 done=true 一起指定具体完成时间（可补记/修正）。
-            patch["completed_time"] = str(completed_time) if completed_time else None
+            patch["completed_time"] = _normalize_user_datetime_input(completed_time, user_id)
             updated_fields.append("completed_time")
         if users is not _UNSET:
             # 负责人列表整体替换（user id 数组；上游按整覆盖）。None/空 → 清空负责人。
@@ -1549,51 +1576,32 @@ async def delete_task_handler(
         logger.error(f"删除任务失败: {e}")
         return {"success": False, "error": f"删除任务失败: {str(e)}"}
 
-def parse_datetime(dt_str: object) -> Optional[datetime]:
-    """解析日期时间字符串"""
-    if not dt_str:
-        return None
+def parse_datetime(dt_str: object, time_zone: Optional[str] = None) -> Optional[datetime]:
+    """Parse a task instant without inheriting the host process timezone.
 
-    # 处理 None 或非字符串类型
-    if not isinstance(dt_str, str):
-        dt_str = str(dt_str)
-    
-    # 去除首尾空格
-    dt_str = dt_str.strip()
+    ``time_zone`` is only used for caller-facing calendar comparisons.  A
+    historic offset-less value retains the documented Shanghai interpretation
+    through ``parse_instant``; API reads normally arrive with an explicit
+    offset already rendered for the authenticated user.
+    """
     if not dt_str:
         return None
-    
     try:
-        # 处理 Z 后缀（UTC 时区标识）
-        # 先移除 Z 后缀，因为 strptime 不支持 Z
-        if dt_str.endswith('Z'):
-            dt_str = dt_str[:-1]
-        
-        # 尝试多种格式（按常见程度排序）
-        formats = [
-            "%Y-%m-%dT%H:%M:%S.%f",      # ISO 格式带微秒: 2025-12-01T10:30:45.123456
-            "%Y-%m-%dT%H:%M:%S",         # ISO 格式: 2025-12-01T10:30:45
-            "%Y-%m-%d %H:%M:%S",         # 空格分隔: 2025-12-01 10:30:45
-            "%Y-%m-%d",                  # 仅日期: 2025-12-01
-            "%Y-%m-%dT%H:%M:%S.%f+00:00", # ISO 格式带时区: 2025-12-01T10:30:45.123456+00:00
-            "%Y-%m-%dT%H:%M:%S+00:00",    # ISO 格式带时区: 2025-12-01T10:30:45+00:00
-        ]
-        
-        for fmt in formats:
-            try:
-                parsed = datetime.strptime(dt_str, fmt)
-                logger.debug(f"成功解析日期: {dt_str} -> {parsed} (格式: {fmt})")
-                return parsed
-            except ValueError:
-                continue
-        
-        logger.warning(f"无法解析日期格式: {dt_str}")
-        return None
-    except Exception as e:
-        logger.warning(f"解析日期时间失败: {dt_str}, 错误: {e}")
+        parsed = parse_instant(dt_str)
+        return parsed.astimezone(zone_for(time_zone or DEFAULT_USER_TIME_ZONE))
+    except (TypeError, ValueError, OverflowError) as e:
+        logger.warning(f"解析日期时间失败: {dt_str!r}, 错误: {e}")
         return None
 
-def filter_tasks_by_date(tasks: List[Dict[str, Any]], year: Optional[int] = None, month: Optional[int] = None, day: Optional[int] = None, date_field: str = "createddatetime") -> List[Dict[str, Any]]:
+def filter_tasks_by_date(
+    tasks: List[Dict[str, Any]],
+    year: Optional[int] = None,
+    month: Optional[int] = None,
+    day: Optional[int] = None,
+    date_field: str = "createddatetime",
+    *,
+    time_zone: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
     按日期过滤任务
     
@@ -1630,7 +1638,7 @@ def filter_tasks_by_date(tasks: List[Dict[str, Any]], year: Optional[int] = None
             continue
         
         stats["has_field"] += 1
-        dt = parse_datetime(dt_str)
+        dt = parse_datetime(dt_str, time_zone)
         if not dt:
             stats["skipped_parse_failed"] += 1
             logger.debug(f"任务 {task.get('id', 'N/A')} 的 {date_field} 字段解析失败: {dt_str}")
@@ -1728,11 +1736,11 @@ async def get_tasks_handler(
         # 从 FlowTaskServer 获取所有任务（按用户过滤）
         tasks = await get_tasks_from_flowtask(user_id, access_token)
         
+        user_time_zone = _user_time_zone(user_id)
         # 智能选择 date_field：如果查询今天或未来日期且使用默认值，自动使用 enddatetime
         original_date_field = date_field
         if year is not None and date_field == "createddatetime":
-            from datetime import datetime as dt
-            today = dt.now()
+            today = user_local_date(redis_clients.redis_client_user, user_id)
             # 判断是否查询今天或未来日期
             is_today_or_future = (
                 year > today.year or
@@ -1746,7 +1754,7 @@ async def get_tasks_handler(
         
         # 应用日期过滤
         if year is not None:
-            tasks = filter_tasks_by_date(tasks, year, month, day, date_field)
+            tasks = filter_tasks_by_date(tasks, year, month, day, date_field, time_zone=user_time_zone)
         
         # 应用完成状态过滤
         if done is not None:
@@ -1761,7 +1769,9 @@ async def get_tasks_handler(
                     continue
                 # 重新获取所有任务（因为可能已经被过滤过了）
                 all_tasks = await get_tasks_from_flowtask(user_id, access_token)
-                alt_tasks = filter_tasks_by_date(all_tasks, year, month, day, alt_field)
+                alt_tasks = filter_tasks_by_date(
+                    all_tasks, year, month, day, alt_field, time_zone=user_time_zone,
+                )
                 if done is not None:
                     alt_tasks = filter_tasks_by_done_status(alt_tasks, done)
                 if alt_tasks:
@@ -1979,7 +1989,7 @@ TOOL_CREATE_TASK = {
                 },
                 "end_datetime": {
                     "type": "string",
-                    "description": "截止/DDL（可选）。一律按北京时间(UTC+8)，ISO 格式且不要带 Z 或时区后缀，如 2026-07-01T18:00:00。对应 FlowTask 的 enddatetime（勿与 startdatetime 混淆）。",
+                    "description": "截止/DDL（可选）。优先传带 Z 或 ±hh:mm 的 ISO 绝对时刻，如 2026-07-01T10:00:00Z；若用户明确给出无 offset 的墙钟，工具按该用户已保存的 IANA 时区转换。对应 FlowTask 的 enddatetime（勿与 startdatetime 混淆）。",
                 },
                 "files": {
                     "type": "array",
@@ -2029,7 +2039,7 @@ TOOL_UPDATE_TASK = {
                 },
                 "completed_time": {
                     "type": "string",
-                    "description": "完成时间（可选）。一律按北京时间(UTC+8)，ISO 格式且不要带 Z 或时区后缀，如 2026-08-12T23:30:00。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
+                    "description": "完成时间（可选）。优先传带 Z 或 ±hh:mm 的 ISO 绝对时刻；若用户明确给出无 offset 的墙钟，工具按该用户已保存的 IANA 时区转换。用于补记/修正实际完成日期；可单独传（不必同时传 done），与 done=true 同传时以此为准（覆盖当前时间）。",
                 },
                 "acceptance_status": {
                     "type": "string",
@@ -2043,7 +2053,7 @@ TOOL_UPDATE_TASK = {
                 },
                 "end_datetime": {
                     "type": "string",
-                    "description": "截止/DDL（可选）。一律按北京时间(UTC+8)，ISO 格式且不要带 Z 或时区后缀，如 2026-07-01T18:00:00。",
+                    "description": "截止/DDL（可选）。优先传带 Z 或 ±hh:mm 的 ISO 绝对时刻；若用户明确给出无 offset 的墙钟，工具按该用户已保存的 IANA 时区转换。",
                 },
                 "files": {
                     "type": "array",

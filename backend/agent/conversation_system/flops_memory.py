@@ -21,10 +21,10 @@ from typing_extensions import override
 import os
 import time
 import uuid
-from datetime import datetime
 from typing import Optional
 
 from infra import redis_clients
+from infra.time_policy import user_local_date
 from flops_agent import Agent, Query, Session
 from agent.llm_system.model_config import get_conversation_model
 from agent.memory_system.steward_tasks import (
@@ -93,7 +93,7 @@ class FlopsMemory:
             get_conversation_model(uid, meta) or "",
             uuid.uuid4().hex[:8],
             time.time(),
-            datetime.now().date().isoformat(),
+            user_local_date(r, uid).isoformat(),
             _time_offset,
             cid,
         )

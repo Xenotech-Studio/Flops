@@ -2,6 +2,11 @@
 
 布局偏好与「我的小应用」列表，跨设备同步，Redis 键 `user_layout_preferences:{user}` / `user_my_applets:{user}`。
 
+用户时区由 `GET/PUT /api/user/timezone` 管理，持久化到
+`user_timezone:{user}`。它必须是 IANA 名称；缺省和旧用户一律为
+`Asia/Shanghai`，因此不会因服务器或客户端进程的本地时区而改变历史数据含义。
+该键与 FlowTaskServer 共用，日程、桌面、网页和按日记忆读取的是同一项身份设置。
+
 依赖：infra、subsystems.auth_system。端点：`/api/user/layout-preferences`、`/api/user/me/my-applets`。
 
 

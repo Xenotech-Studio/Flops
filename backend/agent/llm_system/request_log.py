@@ -11,7 +11,7 @@ from infra.paths import LOGS_DIR
 import json
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 
@@ -78,7 +78,7 @@ def write_llm_request_log(
         log_dir.mkdir(parents=True, exist_ok=True)
 
         safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") or "llm"
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         suffix = uuid.uuid4().hex[:8]
         path = log_dir / f"{ts}_{safe_tag}_{suffix}.json"
 

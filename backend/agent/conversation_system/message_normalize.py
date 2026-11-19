@@ -16,7 +16,7 @@ import mimetypes
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import unquote, urlsplit
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -319,7 +319,7 @@ def _touch_conversation_mentioned_device(  # pyright: ignore[reportUnusedFunctio
     did = (device_id or "").strip()
     if not did:
         return False
-    now = at or datetime.now().isoformat()
+    now = at or datetime.now(timezone.utc).isoformat()
     items_raw = conversation.get("mentioned_devices")
     items: List[Dict[str, Any]] = cast(List[Dict[str, Any]], items_raw) if isinstance(items_raw, list) else []
     for it in items:
@@ -354,7 +354,7 @@ def _append_conversation_attachment(  # pyright: ignore[reportUnusedFunction] â€
         "url": u,
         "filename": (filename or "attachment").strip() or "attachment",
         "source": source if source in ("user", "agent") else "user",
-        "created_at": created_at or datetime.now().isoformat(),
+        "created_at": created_at or datetime.now(timezone.utc).isoformat(),
     }
     if isinstance(mime_type, str) and mime_type.strip():
         row["mime_type"] = mime_type.strip()
@@ -1095,7 +1095,7 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
     _prev_meta_raw = replacement.get("metadata")
     prev_meta: Dict[str, Any] = cast(Dict[str, Any], _prev_meta_raw) if isinstance(_prev_meta_raw, dict) else {}
     _umeta: Dict[str, Any] = {**prev_meta}
-    _umeta["timestamp"] = datetime.now().isoformat()
+    _umeta["timestamp"] = datetime.now(timezone.utc).isoformat()
     from infra.device_attribution import current_origin_device_id
     _umeta['origin_device_id'] = current_origin_device_id()
     if active_device_id:

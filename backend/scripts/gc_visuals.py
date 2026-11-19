@@ -53,7 +53,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -62,7 +62,7 @@ from agent.tools.general import data as visual_data  # noqa: E402
 
 def _fmt_ts(ts: float) -> str:
     try:
-        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
     except (ValueError, OSError, OverflowError):
         return "?"
 

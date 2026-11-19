@@ -35,7 +35,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple, Set, cast
 
 from agent.conversation_system.tool_repeat_guard import repeated_tail_tool, TOOL_REPEAT_LIMIT
@@ -392,7 +392,7 @@ def record_ask_user_question(
             "status": "pending",
             "questions": questions,
             "tool_index": tool_index,
-            "created_at": datetime.now().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }),
         ex=ttl_seconds,
     )
@@ -469,7 +469,7 @@ async def stage_safety_review(
     if review_decision == "need_confirm_after_warning":
         review_id = uuid.uuid4().hex
         review_key = _get_sensitive_review_key(runner.user_id, runner.conversation_id, review_id)
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         review_payload = {
             "review_id": review_id,
             "status": "pending",
@@ -1550,7 +1550,7 @@ class FlopsRunner(Runner):
             await asyncio.to_thread(
                 functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
             )
-            _meta_fields: Dict[str, Any] = {"updated_at": datetime.now().isoformat()}
+            _meta_fields: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
             if "history_revision_seq" in self.session.meta:
                 _meta_fields["history_revision_seq"] = self.session.meta["history_revision_seq"]
             await asyncio.to_thread(
@@ -1620,7 +1620,7 @@ class FlopsRunner(Runner):
         await asyncio.to_thread(
             functools.partial(
                 self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-                self.conversation_id, {"updated_at": datetime.now().isoformat()}, owner_id=self.user_id,
+                self.conversation_id, {"updated_at": datetime.now(timezone.utc).isoformat()}, owner_id=self.user_id,
             )
         )
 
@@ -1843,7 +1843,7 @@ class FlopsRunner(Runner):
             _snap = self.usage_session.to_dict()
             _run_entry: Dict[str, Any] = {
                 "run_id": self.chat_run_id,
-                "completed_at": datetime.now().isoformat(),
+                "completed_at": datetime.now(timezone.utc).isoformat(),
                 "regenerate": bool(self.regenerate),
                 "continue_agent": bool(self.continue_agent),
                 "after_user_index": self.request_body.get("after_user_index") if self.regenerate else None,
@@ -2001,7 +2001,7 @@ class FlopsRunner(Runner):
             meta = self.session.meta
             await asyncio.to_thread(_conversation_store.merge_meta, meta, self.user_id, self.conversation_id)
             meta["messages"] = self.chat_messages
-            meta["updated_at"] = datetime.now().isoformat()
+            meta["updated_at"] = datetime.now(timezone.utc).isoformat()
             await asyncio.to_thread(_conversation_store.save, self.user_id, self.conversation_id, meta)
         except Exception as e:
             logger.warning(f"[{self.request_id}] drain task_events at turn-end save failed: {e}")
@@ -3372,7 +3372,7 @@ class FlopsRunner(Runner):
             # 立即窄写 Redis 根 meta + SQLite，避免末尾 load_meta 将旧快照盖回内存。
             try:
                 _proj_snap = {k: v for k, v in _proj_l1.items() if k != "plaintext_available"}
-                _proj_snap["as_of"] = datetime.now().isoformat()
+                _proj_snap["as_of"] = datetime.now(timezone.utc).isoformat()
                 conversation["context_projection_snapshot"] = _proj_snap
                 _proj_l1["as_of"] = _proj_snap["as_of"]
                 _db = getattr(self.runtime, "database", None)
@@ -4020,7 +4020,7 @@ class FlopsRunner(Runner):
                     "tool_name": tool_name,
                     "titles_request_id": _req_id,
                     "run_id": (self.chat_run_id or ""),
-                    "created_at": datetime.now().isoformat(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
                     "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
                 }
                 # 授权按钮内嵌进发起工具的卡（list_conversations 或 subagent_find_sessions(scope=all)）：发
@@ -4069,7 +4069,7 @@ class FlopsRunner(Runner):
                     "target_conversation_id": _target,
                     "parsed_tool_args": (cast(Dict[str, Any], _pta) if isinstance(_pta, dict) else {}),
                     "run_id": (self.chat_run_id or ""),
-                    "created_at": datetime.now().isoformat(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
                     "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
                 }
                 # 授权按钮内嵌进发起工具的卡（与 titles / safety 同款 run-SSE 标记）。
@@ -4835,7 +4835,7 @@ async def execute_manual_compaction(
             model_id=main_model,
         )
         proj_snap = {k: v for k, v in proj_l1.items() if k != "plaintext_available"}
-        proj_snap["as_of"] = datetime.now().isoformat()
+        proj_snap["as_of"] = datetime.now(timezone.utc).isoformat()
         proj_l1["plaintext_available"] = True
         proj_l1["as_of"] = proj_snap["as_of"]
 

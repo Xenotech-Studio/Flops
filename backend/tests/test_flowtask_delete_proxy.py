@@ -70,7 +70,10 @@ def run_delete(monkeypatch, upstream):
     env = dict(httpx=httpx, Dict=Dict, Any=Any, Optional=Optional, cast=cast,
                logger=logging.getLogger('test_delete_proxy'), FLOWTASK_SERVER_URL='https://upstream',
                router=APIRouter(), HTTPException=HTTPException, Request=Request, Depends=Depends,
-               get_current_user_id=user)
+               get_current_user_id=user,
+               # Cookie-authenticated production requests use this server-side
+               # fallback; this test still proves a caller's Bearer header wins.
+               get_user_access_token=lambda _user_id: 'server-side-token')
     load_functions('client.py', {'_origin_headers_from', 'delete_task_in_flowtask'}, env)
     load_functions('api.py', {'_collect_origin_headers', 'delete_flowtask_task'}, env)
     app = FastAPI()

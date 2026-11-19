@@ -25,7 +25,7 @@ import json
 import logging
 import os
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, cast
 
@@ -247,7 +247,7 @@ def restore_dream_snapshot(r: Any, uid: str, aid: str, ts: str) -> Dict[str, Any
             restored.append(f)
     if not restored:
         return {"ok": False, "note": "快照里没有可回滚的记忆密文字段"}
-    rec["updated_at"] = datetime.now().isoformat()
+    rec["updated_at"] = datetime.now(timezone.utc).isoformat()
     try:
         r.set(_agent_record_key(uid, aid), json.dumps(rec, ensure_ascii=False))
     except Exception as e:
@@ -535,7 +535,7 @@ def run_dream_sync(
     try:
         _log_line(
             log_f,
-            f"{datetime.now().isoformat()} === dream start run_id={dream_run_id} "
+            f"{datetime.now(timezone.utc).isoformat()} === dream start run_id={dream_run_id} "
             f"model={logical_model} agent={aid} today={today_iso} max_turns={max_turns}",
         )
         used_summary = _dream_used_line(r, uid, aid, today_iso)

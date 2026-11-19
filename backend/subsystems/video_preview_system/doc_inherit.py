@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, cast
 
 from .store_patch import (
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
-    return datetime.now().isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _cos_key_from_url(url: str) -> Optional[str]:

@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 
 from agent.crypto_system.crypto_context import get_active_kconv
-from infra.time_policy import naive_clock_matches_utc, normalize_instant, parse_instant
+from infra.time_policy import parse_instant
 from agent.conversation_system.message_crypto import (
     decrypt_message_for_use,
     encrypt_message_for_storage,

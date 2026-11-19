@@ -28,7 +28,7 @@ import threading
 import urllib.request
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Set, Tuple
 
 from .codec import needs_browser_transcode, needs_transcode, probe_video_codec
@@ -174,7 +174,7 @@ def _upload_mirror_to_cos(local_path: str, folder_name: str, mirror_basename: st
 
 
 def _now_iso() -> str:
-    return datetime.now().isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _patch(conv_key: str, url: str, patch: Dict[str, Any]) -> None:

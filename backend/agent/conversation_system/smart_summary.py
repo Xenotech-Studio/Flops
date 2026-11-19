@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
 
@@ -349,7 +349,7 @@ async def refresh_conversation_summary_after_turn(
         latest = (result or {}).get("summary_latest", "")
         append_smart_summary_log(
             user_id, conversation_id,
-            f"{datetime.now().isoformat()} === smart_summary status={status} "
+            f"{datetime.now(timezone.utc).isoformat()} === smart_summary status={status} "
             f"reason={reason!r} request_id={request_id} conversation_id={conversation_id} "
             f"run_id={run_id} model={summary_model} "
             f"input_has_impression={input_metrics['has_impression']} "

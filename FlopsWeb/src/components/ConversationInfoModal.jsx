@@ -10,6 +10,8 @@ import {
   setCachedKAgent,
 } from '../flops-chat-ui';
 import ConversationSubscriptions from './ConversationSubscriptions.jsx';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { formatUserDateTime } from '../utils/userTime.js';
 import './ConversationInfoModal.css';
 
 function formatAgentDisplayLabel(agentId) {
@@ -69,6 +71,7 @@ function _decryptImpressionSegments(segs, kAgent) {
  */
 export default function ConversationInfoModal({ open, onClose, summary, agentIds, getAuthHeaders }) {
   const navigate = useNavigate();
+  const { timeZone } = useDisplaySettings();
 
   const resolvedAgentId = useMemo(() => {
     const bound = String(summary?.bound_agent_id || '').trim();
@@ -139,11 +142,11 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
             {summary.created_at ? (
               <>
                 <dt>创建时间</dt>
-                <dd>{new Date(summary.created_at).toLocaleString('zh-CN')}</dd>
+                <dd>{formatUserDateTime(summary.created_at, timeZone)}</dd>
               </>
             ) : null}
             <dt>更新时间</dt>
-            <dd>{summary.updated_at ? new Date(summary.updated_at).toLocaleString('zh-CN') : '—'}</dd>
+            <dd>{summary.updated_at ? formatUserDateTime(summary.updated_at, timeZone) : '—'}</dd>
             {typeof summary.message_count === 'number' ? (
               <>
                 <dt>消息条数</dt>
@@ -161,7 +164,7 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
                       <div className="conversation-info-impression-meta">
                         {seg.calendar_day ? <span>{seg.calendar_day}</span> : null}
                         {seg.started_at ? (
-                          <span className="conversation-info-impression-time">{seg.started_at}</span>
+                          <span className="conversation-info-impression-time">{formatUserDateTime(seg.started_at, timeZone) || seg.started_at}</span>
                         ) : null}
                       </div>
                       <pre className="conversation-info-impression-pre">

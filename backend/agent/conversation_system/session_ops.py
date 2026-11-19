@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, cast
 
 from fastapi import HTTPException
@@ -93,7 +93,7 @@ def maybe_convert_continue_to_regenerate(
     # 就地覆写：messages 与 session.messages / meta["messages"] 是同一列表，
     # 保持身份让后续 session 实体操作（truncate_after 等）作用在同一份历史上。
     messages[:] = nmsgs
-    meta["updated_at"] = datetime.now().isoformat()
+    meta["updated_at"] = datetime.now(timezone.utc).isoformat()
     # 剥离只动尾段（删打断标记/就地剥末条后缀）：声明不变前缀免大会话全量重写；
     # 声明不实（id 校验不过）自动回退全量，安全降级。
     store.save(
@@ -160,7 +160,7 @@ def persist_rewound_history(
     messages = session.messages
     meta["messages"] = messages
     meta["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
-    meta["updated_at"] = datetime.now().isoformat()
+    meta["updated_at"] = datetime.now(timezone.utc).isoformat()
     log.info(
         f"{log_prefix()}重答截断后 {len(messages)} 条；"
         f"重放 opened_tool_packages: {meta['opened_tool_packages']}"
@@ -202,7 +202,7 @@ def prepare_continue(
         raise HTTPException(
             status_code=400, detail="continue_agent only applies when the last turn is assistant or tool"
         )
-    current_timestamp = datetime.now().isoformat()
+    current_timestamp = datetime.now(timezone.utc).isoformat()
     meta["updated_at"] = current_timestamp
     # continue_agent 不新增消息（messages 仅是 list() 拷贝、内容与库内一致）——只需更新
     # updated_at + 设备绑定等 meta；原 save_merged_conversation 会全量重写所有消息
@@ -327,7 +327,7 @@ def append_user_message(
     flops_refs_meta = req.refs
     active_device_id = req.active_device_id
     # 获取当前时间戳
-    current_timestamp = datetime.now().isoformat()
+    current_timestamp = datetime.now(timezone.utc).isoformat()
 
     # 添加用户消息（包含时间戳 metadata；非图片附件摘要写入 metadata 供桌面端渲染，正文仍为 OpenAI 可识别的 text/image_url）
     _umeta: Dict[str, Any] = {

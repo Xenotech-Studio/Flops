@@ -54,12 +54,12 @@ def utc_now() -> datetime:
 
 def utc_iso(value: datetime | None = None, *, timespec: str = "microseconds") -> str:
     """Encode an absolute instant with an explicit UTC offset (``Z``)."""
-    current = parse_instant(value) if value is not None else utc_now()
+    current = (value or utc_now()).astimezone(timezone.utc)
     text = current.isoformat() if timespec == "auto" else current.isoformat(timespec=timespec)
     return text.replace("+00:00", "Z")
 
 
-def parse_instant(value: Any, *, naive_time_zone: str | None = LEGACY_NAIVE_TIME_ZONE) -> datetime:
+def parse_instant(value: Any, *, naive_time_zone: str = LEGACY_NAIVE_TIME_ZONE) -> datetime:
     """Parse an absolute instant to UTC without consulting the process timezone.
 
     Numeric values are Unix epochs.  Values with an absolute magnitude of at
@@ -86,8 +86,6 @@ def parse_instant(value: Any, *, naive_time_zone: str | None = LEGACY_NAIVE_TIME
     else:
         raise ValueError("datetime must be ISO-8601 or a Unix epoch")
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        if naive_time_zone is None:
-            raise ValueError("persisted instant is missing an offset")
         parsed = parsed.replace(tzinfo=zone_for(naive_time_zone, LEGACY_NAIVE_TIME_ZONE))
     return parsed.astimezone(timezone.utc)
 
@@ -103,20 +101,6 @@ def normalize_instant(value: Any, *, naive_time_zone: str = LEGACY_NAIVE_TIME_ZO
         parse_instant(value, naive_time_zone=naive_time_zone)  # validate range
         return value
     return utc_iso(parse_instant(value, naive_time_zone=naive_time_zone), timespec="auto")
-
-
-def naive_clock_matches_utc(value: Any, epoch: Any) -> bool:
-    """Recognize a legacy UTC clock using a corresponding numeric epoch."""
-    if not isinstance(value, str) or not isinstance(epoch, (int, float)) or isinstance(epoch, bool):
-        return False
-    try:
-        clock = datetime.fromisoformat(value.strip())
-        return clock.utcoffset() is None and abs(
-            clock.replace(tzinfo=timezone.utc).timestamp() - epoch
-        ) <= 2
-    except (ValueError, OSError, OverflowError):
-        return False
-
 
 
 def _decode_redis_text(raw: Any) -> str:
@@ -147,7 +131,7 @@ def set_user_time_zone(redis_client: Any, user_id: str, time_zone: Any) -> str:
 
 def user_local_date(redis_client: Any, user_id: str, now: datetime | None = None) -> date:
     """Calendar-day boundary for user-scoped features such as daily memory."""
-    instant = parse_instant(now) if now is not None else utc_now()
+    instant = (now or utc_now()).astimezone(timezone.utc)
     return instant.astimezone(zone_for(get_user_time_zone(redis_client, user_id))).date()
 
 

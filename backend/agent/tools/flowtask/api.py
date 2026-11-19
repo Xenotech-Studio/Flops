@@ -27,7 +27,6 @@ from infra.device_attribution import origin_headers
 import json
 import logging
 import uuid
-from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import unquote, urlencode
 
@@ -43,6 +42,7 @@ from fastapi import (
 )
 
 from infra import redis_clients
+from infra.time_policy import utc_iso
 from subsystems.auth_system.current_user import get_current_user_id, ws_access_token
 from subsystems.inbox_system import emitters
 from subsystems.auth_system.access_token import get_user_access_token
@@ -171,7 +171,7 @@ async def get_flowtask_project_detail(
         raise HTTPException(status_code=400, detail="project_id 不能为空")
 
     try:
-        raw = await get_project_from_flowtask(pid)
+        raw = await get_project_from_flowtask(pid, access_token=token)
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -214,7 +214,7 @@ async def update_flowtask_project_from_flops(
     out = dict(body)
     out["id"] = pid
     try:
-        updated = await update_project_in_flowtask(out)
+        updated = await update_project_in_flowtask(out, access_token=token)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 更新项目失败: {e}")
 
@@ -238,7 +238,7 @@ async def delete_flowtask_project_from_flops(
         raise HTTPException(status_code=401, detail="无法获取用户的访问令牌")
 
     try:
-        result = await delete_project_in_flowtask(pid)
+        result = await delete_project_in_flowtask(pid, access_token=token)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 删除项目失败: {e}")
 
@@ -461,7 +461,7 @@ async def create_flowtask_folder_in_project(
         raise HTTPException(status_code=400, detail="暂不支持嵌套文件夹")
 
     fid = "f_" + uuid.uuid4().hex
-    now = datetime.now().isoformat()
+    now = utc_iso()
     folder: Dict[str, Any] = {
         "id": fid,
         "user_id": user_id,
@@ -523,7 +523,7 @@ async def reorder_flowtask_folders(
             detail="folder_ids 必须与该项目下现存文件夹完全一致",
         )
 
-    now = datetime.now().isoformat()
+    now = utc_iso()
     for i, fid in enumerate(folder_ids):
         f = load_flowtask_folder(redis_clients.redis_client_user, user_id, fid)
         if not isinstance(f, dict):
@@ -585,7 +585,7 @@ async def patch_flowtask_folder(
         raise HTTPException(status_code=400, detail="暂不支持嵌套文件夹")
 
     if changed:
-        folder["updated_at"] = datetime.now().isoformat()
+        folder["updated_at"] = utc_iso()
         save_flowtask_folder(redis_clients.redis_client_user, user_id, folder)
         await _notify_sidebar_refresh(user_id, "folder_patch", x_client_instance_id)
 
@@ -655,7 +655,7 @@ async def delete_flowtask_folder_endpoint(
                 meta_obj = cast(Dict[str, Any], meta_obj)
                 if isinstance(meta_obj.get("flowtask_folder_id"), str):
                     meta_obj.pop("flowtask_folder_id", None)
-                    meta_obj["updated_at"] = datetime.now().isoformat()
+                    meta_obj["updated_at"] = utc_iso()
                     r.set(key, json.dumps(meta_obj, ensure_ascii=False))
                     cleared += 1
             except Exception:
@@ -823,13 +823,21 @@ async def place_conversation_in_project_and_folder(
 #      并写进 WS 广播 payload，前端按 origin_client_instance_id 自跳过自回显
 
 
-def _collect_origin_headers(request: Request) -> Dict[str, str]:
-    """抓取要透传给 FlowTaskServer 写接口的请求头：Authorization + X-Client-Instance-Id。
-    上游 _extract_origin_from_request 仅看这两个；其余 X-Origin-* 头按需也透传。"""
+def _collect_origin_headers(request: Request, fallback_access_token: Optional[str] = None) -> Dict[str, str]:
+    """Build safe upstream identity/attribution headers for a FlowTask write.
+
+    Cookie-authenticated Flops requests do not expose an Authorization header
+    to the browser.  The gateway has already authenticated ``user_id`` and
+    may therefore add that user's server-side access token for the loopback
+    FlowTask request.  This is needed so new periodic schedules inherit that
+    identity's persisted timezone rather than a process/default timezone.
+    """
     out: Dict[str, str] = {}
     auth = (request.headers.get("Authorization") or "").strip()
     if auth:
         out["Authorization"] = auth
+    elif fallback_access_token:
+        out["Authorization"] = f"Bearer {fallback_access_token}"
     cid = (request.headers.get("X-Client-Instance-Id") or "").strip()
     if cid:
         out["X-Client-Instance-Id"] = cid
@@ -838,6 +846,11 @@ def _collect_origin_headers(request: Request) -> Dict[str, str]:
             sv = (v or "").strip()
             if sv:
                 out[k] = sv
+    time_zone = (request.headers.get("X-Flops-Time-Zone") or "").strip()
+    if time_zone:
+        # Informational only: FlowTaskServer resolves the setting from the
+        # authenticated identity in Redis, never from this client header.
+        out["X-Flops-Time-Zone"] = time_zone
     return out
 
 
@@ -958,7 +971,9 @@ async def add_flowtask_task(
         raise HTTPException(status_code=400, detail="body 必须为 JSON 对象")
 
     try:
-        result = await add_task_in_flowtask(body, origin=_collect_origin_headers(request))
+        result = await add_task_in_flowtask(
+            body, origin=_collect_origin_headers(request, get_user_access_token(user_id))
+        )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask add_task 失败: {e}")
     return result
@@ -983,7 +998,9 @@ async def update_flowtask_task(
         raise HTTPException(status_code=400, detail="id 不能为空")
 
     try:
-        result = await update_task_in_flowtask(body, origin=_collect_origin_headers(request))
+        result = await update_task_in_flowtask(
+            body, origin=_collect_origin_headers(request, get_user_access_token(user_id))
+        )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask update_tasks 失败: {e}")
     return result
@@ -1007,7 +1024,9 @@ async def delete_flowtask_task(
         raise HTTPException(status_code=400, detail="task_id 不能为空")
 
     try:
-        result = await delete_task_in_flowtask(tid, origin=_collect_origin_headers(request))
+        result = await delete_task_in_flowtask(
+            tid, origin=_collect_origin_headers(request, get_user_access_token(user_id))
+        )
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         detail: Any = "FlowTask delete_task 失败"
@@ -1053,7 +1072,10 @@ async def move_flowtask_task(
 
     try:
         result = await move_task_to_project_in_flowtask(
-            tid, tpid, global_position=gp, origin=_collect_origin_headers(request)
+            tid,
+            tpid,
+            global_position=gp,
+            origin=_collect_origin_headers(request, get_user_access_token(user_id)),
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask move_task_to_project 失败: {e}")

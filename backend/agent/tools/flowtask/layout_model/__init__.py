@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import cmp_to_key
 import hashlib
 import json
@@ -23,12 +23,18 @@ from typing import Any, cast
 import unicodedata
 from zoneinfo import ZoneInfo
 
+from infra.time_policy import LEGACY_NAIVE_TIME_ZONE, parse_instant
+
 Json = dict[str, Any]
 SOURCE = 'layout-model-v1'
 WIDTH = 150.0  # edgeStateUtils.js:6; EditableNode.css:95
 GAP = 10.0  # nearbyPlacement.js:5; edgeStateUtils.js:78
 REGIONS = {'chore_area', 'periodic_group', 'periodic_area'}
-TZ = ZoneInfo('Asia/Shanghai')
+# An offset-free historical value has the documented Shanghai interpretation.
+# Values returned by FlowTaskServer for a viewer carry that viewer's offset;
+# keep that offset when deriving a calendar-day sort key rather than recasting
+# it to a process/global zone.
+LEGACY_NAIVE_TZ = ZoneInfo(LEGACY_NAIVE_TIME_ZONE)
 MANIFEST: Json = json.loads(Path(__file__).with_name('sources.json').read_text())
 
 
@@ -130,12 +136,20 @@ def card_height(t: Json) -> float:
 
 def timestamp(value: Any, *, day: bool = False) -> float | None:
     try:
-        date = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
-        date = date.replace(tzinfo=TZ) if date.tzinfo is None else date.astimezone(TZ)
+        if isinstance(value, datetime):
+            date = value
+        elif isinstance(value, str):
+            date = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+        else:
+            # Epochs already identify an instant.  UTC is the only honest
+            # fallback calendar view when they carry no viewer offset.
+            date = parse_instant(value)
+        if date.tzinfo is None or date.utcoffset() is None:
+            date = date.replace(tzinfo=LEGACY_NAIVE_TZ)
         if day:
             date = date.replace(hour=0, minute=0, second=0, microsecond=0)
         return date.timestamp()
-    except (ValueError, TypeError, OverflowError):
+    except (ValueError, TypeError, OSError, OverflowError):
         return None
 
 
@@ -302,7 +316,7 @@ def get_layout(tasks: list[Json], window_width: float = 1440, now: float | None 
         t = by_id[pid]
         if not region(t):
             continue
-        shown, hidden = ordered_members(t, by_id, now if now is not None else datetime.now(TZ).timestamp())
+        shown, hidden = ordered_members(t, by_id, now if now is not None else datetime.now(timezone.utc).timestamp())
         alt = 0 if periodic(t) else 14
         left, right, cursor = -75 - alt, 75 + alt, 0.0
         placed: list[tuple[str, float, float]] = []
@@ -459,7 +473,7 @@ def insertion_facts(tasks: list[Json], draft: list[Json], before: Json, after: J
     old_nodes = {n['id']: n for n in before['nodes']}
     new_nodes = {n['id']: n for n in after['nodes']}
     facts: list[Json] = []
-    now = datetime.now(TZ).timestamp()
+    now = datetime.now(timezone.utc).timestamp()
     for pid, parent in old.items():
         if not region(parent) or pid not in new:
             continue

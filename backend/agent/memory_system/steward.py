@@ -22,7 +22,7 @@ import logging
 import os
 import re
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, cast
 
@@ -1226,7 +1226,7 @@ def run_memory_steward_after_turn_sync(
     try:
         _memstew_log_line(
             log_f,
-            f"{datetime.now().isoformat()} === memory_steward start (phased) "
+            f"{datetime.now(timezone.utc).isoformat()} === memory_steward start (phased) "
             f"request_id={request_id} model={logical_model} agent_id={aid} "
             f"conversation_id={conv_id or '(empty)'} today={today_iso} max_turns_per_phase={max_turns}",
         )

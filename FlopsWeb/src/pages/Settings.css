@@ -1067,6 +1067,57 @@ body:has(.settings-page) {
   color: var(--color-text-muted, #6b7280);
 }
 
+.settings-timezone-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-timezone-label {
+  font-size: var(--text-sm, 13px);
+  font-weight: 600;
+  color: var(--color-text-body, #1a1a1a);
+}
+
+.settings-timezone-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 440px;
+}
+
+.settings-timezone-input {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f9fafb);
+  color: var(--color-text-body, #1a1a1a);
+  font: 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.settings-timezone-save {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  background: var(--color-bg-muted, #f3f4f6);
+  color: var(--color-text-body, #1a1a1a);
+  cursor: pointer;
+}
+
+.settings-timezone-save:hover:not(:disabled) {
+  background: var(--color-border, #e5e7eb);
+}
+
+.settings-timezone-input:disabled,
+.settings-timezone-save:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .settings-rate-line {
   margin: 0;
   font-size: var(--text-sm, 13px);

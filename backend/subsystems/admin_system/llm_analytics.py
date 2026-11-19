@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, DefaultDict, Dict, Iterable, List, Mapping, Optional, Tuple, cast
 
 from infra.sqlite import get_conn
+from infra.time_policy import parse_instant
 
 
 # Freshness is deliberately short, but the snapshot itself lives longer in
@@ -191,11 +192,17 @@ def _message_timestamp(message: Dict[str, Any]) -> Optional[float]:
         value = message.get(key)
         numeric = _number(value)
         if numeric is not None and numeric > 1_000_000_000:
-            return numeric
+            try:
+                return parse_instant(numeric).timestamp()
+            except (ValueError, OSError, OverflowError):
+                pass
         if isinstance(value, str):
             try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-            except ValueError:
+                # Old offset-free product records follow the Shanghai legacy
+                # contract instead of being interpreted in the admin process's
+                # timezone.  Explicit offsets and epochs remain absolute.
+                return parse_instant(value).timestamp()
+            except (ValueError, OSError, OverflowError):
                 pass
     return None
 

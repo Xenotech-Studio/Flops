@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { Folder, FolderPlus, MessageSquare, Plus, Search } from 'lucide-react';
 import { getArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
+import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import './FlowtaskProjectDetailPage.css';
@@ -16,7 +18,7 @@ function openConversationInNewTab(conversationId) {
 }
 
 /** 渲染单个对话条目（在分组列表与未分组列表之间复用） */
-function renderConversationListItem(c, handleConvClick) {
+function renderConversationListItem(c, handleConvClick, timeZone) {
   const id = String(c.id);
   const arch = getArchivedConversationIds().has(id);
   return (
@@ -31,7 +33,7 @@ function renderConversationListItem(c, handleConvClick) {
         {arch ? <span className="flowtask-project-detail-conv-arch">已归档</span> : null}
         <span className="flowtask-project-detail-conv-time">
           {c.updated_at
-            ? new Date(c.updated_at).toLocaleString('zh-CN', {
+            ? formatUserDateTime(c.updated_at, timeZone, {
                 month: 'short',
                 day: 'numeric',
                 hour: '2-digit',
@@ -51,6 +53,7 @@ function renderConversationListItem(c, handleConvClick) {
  */
 export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, onNewChat }) {
   const navigate = useNavigate();
+  const { timeZone } = useDisplaySettings();
   const rootRef = useRef(null);
   const headerRef = useRef(null);
   const [project, setProject] = useState(null);
@@ -174,8 +177,8 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
   const sortedConversations = useMemo(() => {
     const list = [...conversations];
     list.sort((a, b) => {
-      const ta = new Date(a.updated_at || 0).getTime();
-      const tb = new Date(b.updated_at || 0).getTime();
+      const ta = userInstantEpoch(a.updated_at || 0);
+      const tb = userInstantEpoch(b.updated_at || 0);
       return tb - ta;
     });
     return list;
@@ -530,7 +533,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                           ) : (
                             <ul className="flowtask-project-detail-conv-list">
                               {activeFolderConversations.map((c) =>
-                                renderConversationListItem(c, handleConvClick),
+                                renderConversationListItem(c, handleConvClick, timeZone),
                               )}
                             </ul>
                           )}
@@ -546,7 +549,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                           ) : (
                             <ul className="flowtask-project-detail-conv-list">
                               {activeFolderConversations.map((c) =>
-                                renderConversationListItem(c, handleConvClick),
+                                renderConversationListItem(c, handleConvClick, timeZone),
                               )}
                             </ul>
                           )}
@@ -557,7 +560,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                     </div>
                   ) : (
                     <ul className="flowtask-project-detail-conv-list">
-                      {filteredConversations.map((c) => renderConversationListItem(c, handleConvClick))}
+                      {filteredConversations.map((c) => renderConversationListItem(c, handleConvClick, timeZone))}
                     </ul>
                   )}
                 </section>

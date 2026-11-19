@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 logger = logging.getLogger(__name__)
 
 # ── late-bound server dep（由 server.py 启动时注入）──
-from datetime import datetime  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
@@ -74,7 +74,7 @@ def _save_executor_memory(user_id: str, memory: Dict[str, Any]) -> None:
         return
     try:
         memory["version"] = 1
-        memory["updated_at"] = datetime.now().isoformat()
+        memory["updated_at"] = datetime.now(timezone.utc).isoformat()
         redis_client_user.set(_executor_memory_key(user_id), json.dumps(memory))
     except Exception:
         # 记忆写入失败不影响主流程
@@ -110,7 +110,7 @@ def _record_executor_memory_success(
         by_tool = {}
         mem["by_tool"] = by_tool
 
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     # 按工具统计
     tool_map_raw = by_tool.get(tool_name)
     if isinstance(tool_map_raw, dict):

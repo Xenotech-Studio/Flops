@@ -16,6 +16,18 @@ import {
 const DisplaySettingsContext = createContext(null);
 
 const API_PREFS = '/api/user/layout-preferences';
+const API_TIME_ZONE = '/api/user/timezone';
+const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
+
+function validateTimeZone(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone || raw;
+  } catch {
+    return null;
+  }
+}
 
 // TTS 语音自动播放开关：后端用户偏好为准，localStorage 仅作离线/首帧缓存。默认关闭。
 const TTS_AUTOPLAY_CACHE_KEY = 'flops_tts_autoplay';
@@ -41,6 +53,7 @@ export function DisplaySettingsProvider({ children }) {
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [ttsAutoplay, setTtsAutoplayState] = useState(() => readCachedTtsAutoplay());
+  const [timeZone, setTimeZoneState] = useState(DEFAULT_TIME_ZONE);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
 
   const fetchPrefs = useCallback(async () => {
@@ -50,15 +63,20 @@ export function DisplaySettingsProvider({ children }) {
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
       setTtsAutoplayState(readCachedTtsAutoplay());
+      setTimeZoneState(DEFAULT_TIME_ZONE);
       setPrefsLoaded(true);
       return;
     }
     setPrefsLoaded(false);
     try {
-      const r = await fetch(API_PREFS, { headers: getAuthHeaders() });
-      if (!r.ok) return;
-      const prefs = await r.json();
-      if (typeof prefs === 'object' && prefs !== null) {
+      const headers = getAuthHeaders();
+      const [prefsResponse, timeZoneResponse] = await Promise.all([
+        fetch(API_PREFS, { headers }),
+        fetch(API_TIME_ZONE, { headers }),
+      ]);
+      if (prefsResponse.ok) {
+        const prefs = await prefsResponse.json();
+        if (typeof prefs === 'object' && prefs !== null) {
         if (typeof prefs.show_token_usage_in_chat === 'boolean') {
           setShowTokenUsageInChatState(prefs.show_token_usage_in_chat);
         }
@@ -77,6 +95,12 @@ export function DisplaySettingsProvider({ children }) {
           setTtsAutoplayState(prefs.tts_autoplay);
           writeCachedTtsAutoplay(prefs.tts_autoplay);
         }
+        }
+      }
+      if (timeZoneResponse.ok) {
+        const data = await timeZoneResponse.json();
+        const next = validateTimeZone(data?.time_zone ?? data?.timeZone);
+        if (next) setTimeZoneState(next);
       }
     } catch {
       /* keep default */
@@ -204,6 +228,35 @@ export function DisplaySettingsProvider({ children }) {
     [token, getAuthHeaders],
   );
 
+  const setTimeZone = useCallback(
+    async (value) => {
+      const next = validateTimeZone(value);
+      if (!next) throw new Error('请输入有效的 IANA 时区，例如 Asia/Shanghai。');
+      const previous = timeZone;
+      setTimeZoneState(next);
+      if (!token) return next;
+      try {
+        const response = await fetch(API_TIME_ZONE, {
+          method: 'PUT',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ time_zone: next }),
+        });
+        if (!response.ok) {
+          const detail = await response.text();
+          throw new Error(detail || `HTTP ${response.status}`);
+        }
+        const saved = await response.json();
+        const canonical = validateTimeZone(saved?.time_zone ?? saved?.timeZone);
+        if (canonical) setTimeZoneState(canonical);
+        return canonical || next;
+      } catch (error) {
+        setTimeZoneState(previous);
+        throw error;
+      }
+    },
+    [timeZone, token, getAuthHeaders],
+  );
+
   const resolvedColorTheme = useMemo(
     () => resolveEffectiveTheme(colorThemeMode),
     [colorThemeMode],
@@ -222,6 +275,8 @@ export function DisplaySettingsProvider({ children }) {
       resolvedColorTheme,
       ttsAutoplay,
       setTtsAutoplay,
+      timeZone,
+      setTimeZone,
       prefsLoaded,
       refreshPrefs: fetchPrefs,
     }),
@@ -237,6 +292,8 @@ export function DisplaySettingsProvider({ children }) {
       resolvedColorTheme,
       ttsAutoplay,
       setTtsAutoplay,
+      timeZone,
+      setTimeZone,
       prefsLoaded,
     ],
   );

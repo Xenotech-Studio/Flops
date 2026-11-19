@@ -24,12 +24,13 @@ import {
     useTaskViewMode,
     getCoreDeps,
 } from '../flowtask-core';
-import { taskApi } from '../flowtaskCoreInit.js';
+import { setFlowtaskTimeZone, taskApi } from '../flowtaskCoreInit.js';
 import {
     getClientInstanceId,
     getDeviceInstanceId,
 } from '../flowtask-core';
 import { authStorage, requestUserInfo } from '../userSystem';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import CoplannerTaskDetailCard from './CoplannerTaskDetailCard.jsx';
 import { DETAIL_CARD_GAP, readDetailCardHeight } from '../utils/coplannerDetailCardHeight.js';
 
@@ -57,6 +58,10 @@ export default function FlowtaskProjectGraphPanel({
     onFocusResult = null,
     nodeContextMenuExtras = [],
 }) {
+    const { timeZone } = useDisplaySettings();
+    // Core date helpers read this injected identity-scoped setting; it never
+    // falls back to the browser/desktop process timezone.
+    setFlowtaskTimeZone(timeZone);
     const { userId: authUserId } = authStorage.get();
     const userId = userIdProp || authUserId;
 

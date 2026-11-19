@@ -205,7 +205,10 @@ def impression_segment_gap_hours() -> float:
 
 def _parse_iso_datetime_for_impression(raw: Any) -> Optional[datetime]:
     try:
-        return parse_instant(raw, naive_time_zone=None)
+        # Legacy impression timestamps were written without an offset.  They
+        # follow the repository-wide legacy rule (Asia/Shanghai), never the
+        # timezone of whichever process happens to read them.
+        return parse_instant(raw)
     except (ValueError, OSError, OverflowError):
         return None
 

@@ -23,11 +23,32 @@ import { uploadFileToURL } from './apis/file_to_url.js';
 import TaskFileCard from './components/TaskFileCard.jsx';
 
 const FLOWTASK_BASE = '/api/flowtask';
+const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
 import { getBeaconDeviceId } from './lib/deviceIdentity.js';
+
+let flowtaskTimeZone = DEFAULT_TIME_ZONE;
+
+function normalizeTimeZone(value) {
+    const raw = String(value || '').trim();
+    if (!raw) return DEFAULT_TIME_ZONE;
+    try {
+        return new Intl.DateTimeFormat('en-US', { timeZone: raw }).resolvedOptions().timeZone || raw;
+    } catch {
+        return DEFAULT_TIME_ZONE;
+    }
+}
+
+/** Called by the authenticated shell before FlowTask UI renders. */
+export function setFlowtaskTimeZone(value) {
+    flowtaskTimeZone = normalizeTimeZone(value);
+}
 
 const buildAuthHeaders = () => {
     const { accessToken } = authStorage.get();
-    const headers = { 'X-Client-Instance-Id': getClientInstanceId() };
+    const headers = {
+        'X-Client-Instance-Id': getClientInstanceId(),
+        'X-Flops-Time-Zone': flowtaskTimeZone,
+    };
     if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
     return headers;
 };
@@ -304,6 +325,7 @@ configureFlowTaskCore({
     getAuthHeaders: buildAuthHeaders,
     getAuthParams: () => getAuthParams(),
     getUserId: () => authStorage.get().userId || null,
+    getTimeZone: () => flowtaskTimeZone,
     getMutationHeaders,
     uploadFileToURL,
     peekUserInfo,

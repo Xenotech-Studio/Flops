@@ -165,12 +165,15 @@ function agentfFileUrl(relativePath, forWrite = false) {
   return `/api/agentf?${q.toString()}`;
 }
 
-function localCalendarToday() {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+function localCalendarToday(timeZone, now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timeZone || 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const byType = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${byType.year}-${byType.month}-${byType.day}`;
 }
 
 function normalizeComparableText(v) {
@@ -227,16 +230,14 @@ function notifyModelsConfigChanged() {
   }
 }
 
-function lastNDatesLocal(n) {
+function lastNDatesLocal(n, timeZone) {
+  const [year, month, day] = localCalendarToday(timeZone).split('-').map(Number);
+  const base = new Date(Date.UTC(year, month - 1, day));
   const out = [];
   for (let i = 0; i < n; i++) {
-    const d = new Date();
-    d.setHours(0, 0, 0, 0);
-    d.setDate(d.getDate() - i);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    out.push(`${y}-${m}-${day}`);
+    const d = new Date(base.getTime());
+    d.setUTCDate(d.getUTCDate() - i);
+    out.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`);
   }
   return out;
 }
@@ -321,8 +322,8 @@ function readStoredPaneWidth(key, spec) {
   }
 }
 
-function formatMemoryDayTabLabel(iso) {
-  const t = localCalendarToday();
+function formatMemoryDayTabLabel(iso, timeZone) {
+  const t = localCalendarToday(timeZone);
   if (iso === t) return '今天';
   return iso.slice(5);
 }
@@ -343,8 +344,14 @@ export default function Settings({ onClose }) {
     setUsageCurrencyDisplay,
     colorThemeMode,
     setColorThemeMode,
+    timeZone,
+    setTimeZone,
     prefsLoaded,
   } = useDisplaySettings();
+  const [timeZoneDraft, setTimeZoneDraft] = useState(timeZone);
+  const [timeZoneSaving, setTimeZoneSaving] = useState(false);
+  const [timeZoneErr, setTimeZoneErr] = useState('');
+  useEffect(() => { setTimeZoneDraft(timeZone); }, [timeZone]);
   const [usageSummary, setUsageSummary] = useState(null);
   const [usageErr, setUsageErr] = useState(null);
   const [usageLoading, setUsageLoading] = useState(true);
@@ -1154,7 +1161,7 @@ export default function Settings({ onClose }) {
       setMemoryLongErr(null);
       setMemoryRecentErr(null);
       setMemoryDayErr(null);
-      const today = localCalendarToday();
+      const today = localCalendarToday(timeZone);
       const baseHeaders = getAuthHeaders();
       // encrypted agent 必须带 X-Flops-K-Agent-Wire 才能解 soul/memory 等密文字段；
       // _headersWithKAgent 内部按需 fetch agent_profile 拿 k_agent_blob 并派生 K_agent。
@@ -1227,7 +1234,7 @@ export default function Settings({ onClose }) {
         setSoulLoading(false);
       }
     },
-    [getAuthHeaders],
+    [getAuthHeaders, timeZone],
   );
 
   useEffect(() => {
@@ -1743,7 +1750,7 @@ export default function Settings({ onClose }) {
         const nextMemory = typeof payload.memory === 'string' ? payload.memory : '';
         const nextMemoryRecent = typeof payload.memory_recent === 'string' ? payload.memory_recent : '';
         const dayMap = payload.memory_days && typeof payload.memory_days === 'object' ? payload.memory_days : {};
-        const today = localCalendarToday();
+        const today = localCalendarToday(timeZone);
         const nextDay = typeof dayMap[today] === 'string' ? dayMap[today] : '';
 
         setDisplayName(nextDisplayName);
@@ -1766,7 +1773,7 @@ export default function Settings({ onClose }) {
         setAgentImportLoading(false);
       }
     },
-    [selectedAgentId, clearOtherOpsNoticeSoon],
+    [selectedAgentId, clearOtherOpsNoticeSoon, timeZone],
   );
 
   const handleDeleteCurrentAgent = useCallback(async () => {
@@ -1906,6 +1913,20 @@ export default function Settings({ onClose }) {
 
   const anyAgentSaveErr = soulErr || memoryLongErr || memoryRecentErr || memoryDayErr;
 
+  const saveTimeZone = useCallback(async (event) => {
+    event?.preventDefault?.();
+    setTimeZoneErr('');
+    setTimeZoneSaving(true);
+    try {
+      const saved = await setTimeZone(timeZoneDraft);
+      setTimeZoneDraft(saved);
+    } catch (error) {
+      setTimeZoneErr(error?.message || String(error));
+    } finally {
+      setTimeZoneSaving(false);
+    }
+  }, [setTimeZone, timeZoneDraft]);
+
   const isModal = typeof onClose === 'function';
   /** 弹窗下 Agents / 技能分区结构复杂，不显示顶部分区大标题 */
   const showModalSectionHeading =
@@ -1985,6 +2006,44 @@ export default function Settings({ onClose }) {
           ) : null}
           {activeSection === 'prefs' ? (
             <div className="settings-sections">
+              <section className="settings-card">
+                <h2 className="settings-card-title">时区</h2>
+                <p className="settings-card-desc">
+                  用 IANA 时区决定任务的日期分界、日程的当地时间和按日记忆；绝对时刻仍按 UTC 保存。
+                  旧数据及未设置账户默认按 Asia/Shanghai 解释。
+                </p>
+                <form className="settings-timezone-form" onSubmit={saveTimeZone}>
+                  <label className="settings-timezone-label" htmlFor="settings-time-zone">
+                    IANA 时区
+                  </label>
+                  <div className="settings-timezone-controls">
+                    <input
+                      id="settings-time-zone"
+                      className="settings-timezone-input"
+                      list="settings-time-zone-options"
+                      value={timeZoneDraft}
+                      onChange={(e) => setTimeZoneDraft(e.target.value)}
+                      placeholder="Asia/Shanghai"
+                      spellCheck="false"
+                      autoComplete="off"
+                      disabled={!prefsLoaded || timeZoneSaving}
+                    />
+                    <button type="submit" className="settings-timezone-save" disabled={!prefsLoaded || timeZoneSaving}>
+                      {timeZoneSaving ? '保存中…' : '保存'}
+                    </button>
+                  </div>
+                  <datalist id="settings-time-zone-options">
+                    <option value="Asia/Shanghai" />
+                    <option value="Asia/Tokyo" />
+                    <option value="UTC" />
+                    <option value="Europe/London" />
+                    <option value="America/New_York" />
+                    <option value="America/Los_Angeles" />
+                  </datalist>
+                </form>
+                {timeZoneErr ? <p className="settings-error-text" role="alert">{timeZoneErr}</p> : null}
+              </section>
+
               <section className="settings-card">
                 <h2 className="settings-card-title">外观</h2>
                 <p className="settings-card-desc">选择浅色、深色，或跟随系统/浏览器的配色偏好。</p>
@@ -3030,7 +3089,7 @@ export default function Settings({ onClose }) {
                                   role="tablist"
                                   aria-label="按日历日选择"
                                 >
-                                  {lastNDatesLocal(7).map((dt) => (
+                                  {lastNDatesLocal(7, timeZone).map((dt) => (
                                     <button
                                       key={dt}
                                       type="button"
@@ -3042,7 +3101,7 @@ export default function Settings({ onClose }) {
                                       }`}
                                       onClick={() => void switchMemoryDayTab(dt)}
                                     >
-                                      {formatMemoryDayTabLabel(dt)}
+                                      {formatMemoryDayTabLabel(dt, timeZone)}
                                     </button>
                                   ))}
                                 </div>

@@ -24,8 +24,8 @@ optional manual diagnosis only; they do not participate in runtime validation.
 | Avatar40, milestone icon, collapse button are absolute decorations, not body rows; no date/badge row in this component | EditableNode.jsx:273–330; CSS:251–272 | Excluded from card bounds; not a collision guarantee for decorations |
 | Conservative region slot height: CJK segment capacity vs Latin0.58em, baseline52, extra collapse34/icon6 | `graph/edgeStateUtils.js:547–587` | `slot_height`, deliberately distinct from CSS card height |
 | Primary parent explicit if linked, otherwise Unicode-min parent; recursively add relPos | `graph/taskUtils.jsx:383–471`; `edgeStateUtils.js:696–715` | `get_layout`; persisted offsets authoritative, no global reflow |
-| Chore sort order/created/DDL, natural-ID ties; done/week/month filters | `edgeStateUtils.js:132–243` | `ordered_members`, Beijing time; recent completed tasks remain visible in week/month filters |
-| Periodic occurrenceDate (camel/snake aliases) → start → created, local day descending, recentLimit default20 clamped1–500 | `edgeStateUtils.js:156–165,248–309` | `ordered_members`, strict local date parse |
+| Chore sort order/created/DDL, natural-ID ties; done/week/month filters | `edgeStateUtils.js:132–243` | `ordered_members`, absolute UTC comparisons; recent completed tasks remain visible in week/month filters |
+| Periodic occurrenceDate (camel/snake aliases) → start → created, local day descending, recentLimit default20 clamped1–500 | `edgeStateUtils.js:156–165,248–309` | `ordered_members`, preserves the task's explicit viewer offset; legacy offset-free values mean Asia/Shanghai |
 | Region offset: unified zero or explicit zone, legacy edge mode, fallback75/108 | `edgeStateUtils.js:483–539` | `mode_offset` |
 | Region subtree bounding box; alternating±14 only for chore, gap10, pad8, handles22, header44, footer22, hidden hint18 | `edgeStateUtils.js:726–836` | `get_layout` region projection using JS slot heights (not CSS height approximation) |
 | Rigid descendant translation; filtered nodes park at parent.x+10000,parent.y+j*8 | `taskUtils.jsx:47–135` | `get_layout`; hidden nodes excluded from collision checks |
