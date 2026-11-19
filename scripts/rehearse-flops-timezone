@@ -10,8 +10,24 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def message_clock(parsed, epoch):
+    """Use matching same-row epoch evidence; otherwise disclose Shanghai default."""
+    candidates = [(name, parsed.replace(tzinfo=zone).astimezone(timezone.utc))
+                  for name, zone in (("epoch_matches_utc", timezone.utc), ("epoch_matches_shanghai", SHANGHAI))]
+    if type(epoch) in (int, float) and math.isfinite(epoch):
+        for reason, instant in candidates:
+            if abs(instant.timestamp() - epoch) <= 2:
+                return reason, instant
+    return "default_shanghai", candidates[1][1]
+
+
 def audit(conn, *, apply=False):
-    report = {"rows": 0, "planned_fields": 0, "issues": []}
+    if apply and not conn.in_transaction:
+        raise ValueError("apply requires an existing write transaction")
+    report = {"rows": 0, "planned_fields": 0, "issues": [], "sources": {}}
     pending = []
     definitions = (
         ("conversations", "id", "meta_json", ("created_at", "updated_at")),
@@ -47,9 +63,15 @@ def audit(conn, *, apply=False):
                 try:
                     if not isinstance(stamp, str) or len(stamp) <= 10:
                         raise ValueError
-                    if datetime.fromisoformat(stamp.replace("Z", "+00:00")).utcoffset() is None:
-                        issue(column + ".timestamp", "unproven_message_source")
-                except (ValueError, OverflowError):
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if parsed.utcoffset() is None:
+                        reason, instant = message_clock(parsed, values[0])
+                        report["sources"][reason] = report["sources"].get(reason, 0) + 1
+                        report["planned_fields"] += 1
+                        if apply:
+                            obj["timestamp"] = instant.isoformat().replace("+00:00", "Z")
+                            pending.append((table, column, rowid, owner, raw, json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
+                except (ValueError, OverflowError, OSError):
                     issue(column + ".timestamp", "invalid_timestamp")
                 continue
             segments = obj.get("memory_impressions")
@@ -73,19 +95,42 @@ def audit(conn, *, apply=False):
                             raise ValueError
                         parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
                         if parsed.utcoffset() is None:
-                            parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+                            parsed = parsed.replace(tzinfo=SHANGHAI)
                             segment[field] = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
                             changed += 1
                     except (ValueError, OverflowError):
                         issue(f"{prefix}.{field}", "invalid_timestamp")
             if changed:
                 report["planned_fields"] += changed
-                pending.append((rowid, owner, json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
+                if apply:
+                    pending.append((table, column, rowid, owner, raw, json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
     if apply and not report["issues"]:
-        conn.executemany("UPDATE conversations SET meta_json=? WHERE rowid=? AND user_id=?", (
-            (value, rowid, owner) for rowid, owner, value in pending
-        ))
+        conn.execute("""CREATE TABLE IF NOT EXISTS timezone_rehearsal_undo (
+            table_name TEXT NOT NULL, column_name TEXT NOT NULL, source_rowid INTEGER NOT NULL,
+            owner TEXT NOT NULL, original TEXT NOT NULL, replacement TEXT NOT NULL
+        )""")
+        for table, column, rowid, owner, raw, value in pending:
+            conn.execute("INSERT INTO timezone_rehearsal_undo VALUES (?,?,?,?,?,?)", (table, column, rowid, owner, raw, value))
+            conn.execute(f"UPDATE {table} SET {column}=? WHERE rowid=? AND user_id=?", (value, rowid, owner))
     return report
+
+
+def rollback(conn):
+    allowed = {"conversations": "meta_json", "messages": "metadata_json"}
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        changes = conn.execute("SELECT * FROM timezone_rehearsal_undo ORDER BY rowid DESC").fetchall()
+        for table, column, rowid, owner, raw, replacement in changes:
+            if allowed.get(table) != column:
+                raise ValueError("invalid undo location")
+            cursor = conn.execute(
+                f"UPDATE {table} SET {column}=? WHERE rowid=? AND user_id=? AND {column}=?",
+                (raw, rowid, owner, replacement),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("rollback conflict")
+        conn.execute("DELETE FROM timezone_rehearsal_undo")
+    return len(changes)
 
 
 def main():
