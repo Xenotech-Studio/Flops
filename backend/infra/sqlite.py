@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator, Optional
 
@@ -79,9 +79,9 @@ def get_conn() -> sqlite3.Connection:
 
 
 @contextmanager
-def transaction() -> Generator[sqlite3.Connection, None, None]:
+def transaction(*, immediate: bool = False) -> Generator[sqlite3.Connection, None, None]:
     conn = get_conn()
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield conn
         conn.execute("COMMIT")
@@ -91,4 +91,4 @@ def transaction() -> Generator[sqlite3.Connection, None, None]:
 
 
 def _now_ts() -> float:  # pyright: ignore[reportUnusedFunction] —— 供各 *_data.py 姊妹模块跨文件 import
-    return datetime.now().timestamp()
+    return datetime.now(timezone.utc).timestamp()

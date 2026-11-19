@@ -28,6 +28,7 @@ import threading
 from typing import Any, Dict, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
+from infra.time_policy import naive_clock_matches_utc, normalize_instant, parse_instant
 
 TABLE_NAME = "messages"
 
@@ -191,6 +192,27 @@ def _row_get(row: sqlite3.Row, col: str) -> Any:
         return None
 
 
+def _metadata_for_write(metadata: dict[str, Any], epoch: Any) -> dict[str, Any]:
+    stamp = metadata.get("timestamp")
+    if stamp is None or stamp == "":
+        return metadata
+    try:
+        normalized = (
+            normalize_instant(stamp, naive_time_zone="UTC")
+            if naive_clock_matches_utc(stamp, epoch) else normalize_instant(stamp)
+        )
+        return {**metadata, "timestamp": normalized}
+    except (TypeError, ValueError, OverflowError, OSError):
+        return metadata  # Preserve malformed historical values for audit.
+
+
+def _check_metadata_clock(metadata: Any) -> None:
+    if isinstance(metadata, dict):
+        stamp = cast(dict[str, Any], metadata).get("timestamp")
+        if stamp not in (None, ""):
+            parse_instant(stamp, naive_time_zone=None)
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     """sqlite3.Row → message dict matching the Redis-era in-memory shape.
 
@@ -206,6 +228,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     """
     tool_calls = _loads_or_none(row["tool_calls_json"])
     metadata = _loads_or_none(row["metadata_json"])
+    _check_metadata_clock(metadata)
     out: dict[str, Any] = {
         "_msg_id": row["msg_id"],
         "_msg_index": int(row["msg_index"]),
@@ -360,7 +383,14 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
     # is_canonical：默认 1（当前有效消息）；仅显式传 0 才算 orphan（回填旧版本时用）。
     is_canonical_int = 0 if msg.get("is_canonical") == 0 else 1
 
-    with (nullcontext(connection) if connection is not None else transaction()) as conn:
+    with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        if metadata is not None:
+            typed_metadata = cast(dict[str, Any], metadata)
+            previous = conn.execute(
+                "SELECT created_at FROM messages WHERE conversation_id=? AND msg_id=? AND user_id=?",
+                (cid, mid, uid),
+            ).fetchone() if isinstance(typed_metadata.get("timestamp"), str) else None
+            metadata = _metadata_for_write(typed_metadata, previous[0] if previous is not None else created_at_raw)
         # canonical 写：先把同位（conv, msg_index）的另一条 canonical 旧行降级为 orphan，
         # 而不是让 INSERT OR REPLACE 撞部分唯一索引把它删掉——这是「保留旧版本」的关键。
         # msg_id 相同的本行不降级（下面 OR REPLACE 原地更新它，is_canonical 保持 1）。
@@ -491,6 +521,7 @@ def get_assistant_msg_by_run(conv_id: str, run_id: str) -> tuple[str, dict[str, 
     if row is None:
         return None
     meta = _loads_or_none(row["metadata_json"])
+    _check_metadata_clock(meta)
     return row["msg_id"], cast(Dict[str, Any], meta) if isinstance(meta, dict) else {}
 
 
@@ -501,10 +532,15 @@ def update_message_metadata(conv_id: str, msg_id: str, metadata: dict[str, Any])
     _require_nonempty_str(msg_id, "msg_id")
     if not isinstance(metadata, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"metadata must be dict, got {type(metadata).__name__}")
-    with transaction() as conn:
+    with transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT created_at FROM messages WHERE conversation_id=? AND msg_id=?", (conv_id, msg_id),
+        ).fetchone()
+        if row is None:
+            return False
         cur = conn.execute(
             "UPDATE messages SET metadata_json = ? WHERE conversation_id = ? AND msg_id = ?",
-            (json.dumps(metadata, ensure_ascii=False), conv_id, msg_id),
+            (json.dumps(_metadata_for_write(metadata, row[0]), ensure_ascii=False), conv_id, msg_id),
         )
         return cur.rowcount > 0
 

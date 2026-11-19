@@ -1,0 +1,76 @@
+"""Validate compatible write boundaries without touching a running checkout."""
+import argparse
+import importlib.abc
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts.test_sandbox import TestSandbox
+
+
+class Overlay(importlib.abc.MetaPathFinder):
+    def __init__(self, root):
+        self.root = root
+
+    def find_spec(self, name, path=None, target=None):
+        if name in {"infra.sqlite", "infra.time_policy", "agent.conversation_system.store", "agent.conversation_system.data.message"}:
+            source = self.root / "backend" / (name.replace(".", "/") + ".py")
+            return importlib.util.spec_from_file_location(name, source)
+        return None
+
+
+def flops(root):
+    sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend/flops_agent/src")]
+    sys.meta_path.insert(0, Overlay(root))
+    from redis import Redis
+    from agent.conversation_system import store
+    from agent.conversation_system.data import message, conversation
+
+    redis = Redis(db=7)
+    key = "conversation:isolated:legacy"
+    snapshot = {
+        "created_at": 1767225600, "updated_at": "2026-01-01T00:30:00",
+        "memory_impressions": [{"calendar_day": "2026-01-01", "started_at": "2026-01-01T00:30:00"}],
+        "messages": [], "context_summaries": [],
+    }
+    store.save_merged_conversation(redis, key, snapshot)
+    stored = json.loads(redis.get(key))
+    assert stored["updated_at"] == "2025-12-31T16:30:00Z"
+    assert stored["created_at"] == 1767225600
+    assert stored["memory_impressions"][0] == {
+        "calendar_day": "2026-01-01", "started_at": "2025-12-31T16:30:00Z",
+    }
+    assert store.patch_conversation_root_meta(redis, key, {"updated_at": "2026-01-01T01:00:00"})
+    assert json.loads(redis.get(key))["updated_at"] == "2025-12-31T17:00:00Z"
+    conversation.save_conversation({"id": "c", "user_id": "isolated"})
+    message.save_message({"conversation_id": "c", "user_id": "isolated", "_msg_id": "m",
+                            "_msg_index": 0, "role": "user", "metadata": {"timestamp": "2026-01-01T00:30:00"}})
+    assert message.get_message("c", "m")["metadata"]["timestamp"] == "2025-12-31T16:30:00Z"
+    assert message.update_message_metadata("c", "m", {"timestamp": 1767225600000, "x": 1})
+    assert message.get_message("c", "m")["metadata"] == {"timestamp": 1767225600000, "x": 1}
+    epoch = 1767225600
+    conversation.save_conversation({"id": "utc", "user_id": "isolated", "created_at": epoch})
+    store.save_merged_conversation(redis, "conversation:isolated:utc", {
+        "created_at": "2026-01-01T00:00:00", "messages": [], "context_summaries": [],
+    })
+    assert json.loads(redis.get("conversation:isolated:utc"))["created_at"] == "2026-01-01T00:00:00Z"
+    message.save_message({"conversation_id": "utc", "user_id": "isolated", "_msg_id": "utc-msg",
+                          "_msg_index": 0, "role": "user", "created_at": epoch,
+                          "metadata": {"timestamp": "2026-01-01T00:00:00"}})
+    assert message.get_message("utc", "utc-msg")["metadata"]["timestamp"] == "2026-01-01T00:00:00Z"
+    assert message.update_message_metadata("utc", "utc-msg", {"timestamp": "2026-01-01T00:00:00"})
+    assert message.get_message("utc", "utc-msg")["metadata"]["timestamp"] == "2026-01-01T00:00:00Z"
+    print("Flops write-only snapshot, partial update, SQLite write and epoch preservation passed")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("service", choices=("flops",))
+    cli.add_argument("export", type=Path)
+    args = cli.parse_args()
+    with TestSandbox():
+        flops(args.export.resolve())

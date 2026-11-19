@@ -9,9 +9,38 @@ from typing import Any, Dict, List, cast
 from fastapi import APIRouter, Depends, HTTPException
 
 from infra import redis_clients
+from infra.time_policy import get_user_time_zone, set_user_time_zone
 from subsystems.auth_system.current_user import get_current_user_id
 
 router = APIRouter()
+
+
+@router.get("/api/user/timezone")
+async def get_current_user_time_zone(user_id: str = Depends(get_current_user_id)) -> Dict[str, str]:
+    """Return the caller's persisted IANA timezone (Shanghai for legacy users)."""
+    r = redis_clients.redis_client_user
+    if not r:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    time_zone = get_user_time_zone(r, user_id)
+    # Keep both spellings for existing JS clients and the FlowTask standalone API.
+    return {"time_zone": time_zone, "timeZone": time_zone}
+
+
+@router.put("/api/user/timezone")
+@router.post("/api/user/timezone")
+async def save_current_user_time_zone(
+    body: Dict[str, Any], user_id: str = Depends(get_current_user_id)
+) -> Dict[str, str]:
+    """Set only the authenticated user's IANA timezone preference."""
+    r = redis_clients.redis_client_user
+    if not r:
+        raise HTTPException(status_code=503, detail="Redis not ready")
+    supplied = body.get("time_zone", body.get("timeZone", body.get("timezone")))
+    try:
+        time_zone = set_user_time_zone(r, user_id, supplied)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"time_zone": time_zone, "timeZone": time_zone}
 
 
 @router.get("/api/user/layout-preferences")

@@ -19,8 +19,10 @@ import os
 import re
 from flops_agent.crypto import aes_gcm_encrypt
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
+
+from infra.time_policy import parse_instant, utc_iso, utc_now
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
@@ -202,16 +204,9 @@ def impression_segment_gap_hours() -> float:
 
 
 def _parse_iso_datetime_for_impression(raw: Any) -> Optional[datetime]:
-    if not isinstance(raw, str):
-        return None
-    t = raw.strip()
-    if not t:
-        return None
-    if t.endswith("Z"):
-        t = t[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(t)
-    except ValueError:
+        return parse_instant(raw, naive_time_zone=None)
+    except (ValueError, OSError, OverflowError):
         return None
 
 
@@ -270,7 +265,7 @@ def _trim_impression_segments_by_count(segs: List[Dict[str, Any]], max_n: int) -
         return segs
     scored: List[Tuple[datetime, int, Dict[str, Any]]] = []
     for i, s in enumerate(segs):
-        dt = _parse_iso_datetime_for_impression(s.get("started_at")) or datetime.min
+        dt = _parse_iso_datetime_for_impression(s.get("started_at")) or datetime.min.replace(tzinfo=timezone.utc)
         scored.append((dt, i, s))
     scored.sort(key=lambda x: (x[0], x[1]))
     kept = scored[-max_n:]
@@ -347,8 +342,10 @@ def apply_conversation_impression_segment(
         return False
     conv = cast(Dict[str, Any], conv)
     segs = _normalize_impression_segments(conv.get("memory_impressions"))
-    now_dt = now or datetime.now()
-    now_iso = now_dt.isoformat()
+    # `now` is injectable for tests/callers.  Normalize it as an instant so a
+    # legacy naive caller has the same meaning on every host too.
+    now_dt = parse_instant(now) if now is not None else utc_now()
+    now_iso = utc_iso(now_dt)
     gap = timedelta(hours=impression_segment_gap_hours())
     if not segs:
         segs.append(
@@ -558,7 +555,7 @@ def _save_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str, rec: Dic
     rec = dict(rec)
     rec.setdefault("version", AGENT_RECORD_VERSION)
     rec["agent_id"] = aid
-    now = datetime.now().isoformat()
+    now = utc_iso()
     rec.setdefault("created_at", now)
     rec["updated_at"] = now
     # 加密 agent record（encrypted=True）：用 contextvar 里的 K_agent 把
@@ -602,7 +599,7 @@ def _write_agent_soul(r: "SyncRedisLike", user_id: str, agent_id: str, soul: str
         existing["soul"] = soul
         _save_agent_record(r, uid, aid, existing)
     else:
-        now = datetime.now().isoformat()
+        now = utc_iso()
         _save_agent_record(
             r,
             uid,

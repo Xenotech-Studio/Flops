@@ -22,10 +22,11 @@ import logging
 import os
 from flops_agent.crypto import aes_gcm_encrypt
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 
 from agent.crypto_system.crypto_context import get_active_kconv
+from infra.time_policy import naive_clock_matches_utc, normalize_instant, parse_instant
 from agent.conversation_system.message_crypto import (
     decrypt_message_for_use,
     encrypt_message_for_storage,
@@ -65,8 +66,7 @@ def _parse_iso_or_pass(v: Any) -> Optional[float]:
         return float(v)
     if isinstance(v, str):
         try:
-            s = v.replace("Z", "+00:00") if v.endswith("Z") else v
-            return datetime.fromisoformat(s).timestamp()
+            return parse_instant(v).timestamp()
         except (ValueError, TypeError):
             return None
     return None
@@ -764,6 +764,50 @@ def _assemble_from_child_keys(
     return out
 
 
+def _preserve_or_normalize_clock(value: Any, epoch: Any = None) -> Any:
+    if value is None or value == "":
+        return value
+    try:
+        if naive_clock_matches_utc(value, epoch):
+            return normalize_instant(value, naive_time_zone="UTC")
+        return normalize_instant(value)
+    except (TypeError, ValueError, OverflowError, OSError):
+        # Preserve malformed historical data for the migration audit.
+        return value
+
+
+def _serialize_root_meta(meta: Dict[str, Any], conv_key: str) -> str:
+    """Canonicalize known timestamp leaves on every root-save path."""
+    evidence: Dict[str, Any] = {}
+    key = parse_conversation_key(conv_key)
+    if key is not None and any(isinstance(meta.get(name), str) and
+                               not str(meta[name]).endswith(("Z", "z")) and
+                               not any(sign in str(meta[name])[10:] for sign in ("+", "-"))
+                               for name in ("created_at", "updated_at")):
+        from .data.conversation import get_conversation
+
+        row = get_conversation(key[1])
+        if row is not None and row.get("user_id") == key[0]:
+            evidence = row
+    for field in ("created_at", "updated_at", "active_chat_v2_run_started_at"):
+        if field in meta:
+            meta[field] = _preserve_or_normalize_clock(meta[field], evidence.get(field))
+    segments = meta.get("memory_impressions")
+    if isinstance(segments, list):
+        normalized: List[Any] = []
+        for segment in cast(List[Any], segments):
+            if not isinstance(segment, dict):
+                normalized.append(segment)
+                continue
+            item = dict(cast(Dict[str, Any], segment))
+            for field in ("started_at", "ended_at"):
+                if field in item:
+                    item[field] = _preserve_or_normalize_clock(item[field])
+            normalized.append(item)
+        meta["memory_impressions"] = normalized
+    return json.dumps(meta, ensure_ascii=False)
+
+
 def _meta_for_persistence(meta: Dict[str, Any]) -> Dict[str, Any]:
     """写回根 key 前的元数据：去掉不应存放在根 key 的字段。"""
     m = dict(meta)
@@ -835,6 +879,11 @@ def _persist_one_message(
     msg["_msg_index"] = idx
     msg["_parent_msg_id"] = parent_id
     stored = dict(msg)
+    metadata = stored.get("metadata")
+    if isinstance(metadata, dict) and "timestamp" in metadata:
+        plain_metadata = dict(cast(Dict[str, Any], metadata))
+        plain_metadata["timestamp"] = _preserve_or_normalize_clock(plain_metadata["timestamp"], stored.get("created_at"))
+        stored["metadata"] = plain_metadata
     content_is_replacement = stored.pop("_content_is_replacement", False) is True
     if content_is_replacement and encrypted and kconv is None:
         raise ValueError("K_conv is required to persist an explicit content replacement")
@@ -1140,6 +1189,8 @@ def _write_compactions(
         cid = rec.get("id")
         if not isinstance(cid, str) or not cid:
             continue
+        if "created_at" in rec:
+            rec = {**rec, "created_at": _preserve_or_normalize_clock(rec["created_at"])}
         exe.set(
             compaction_data_key(user_id, conversation_id, cid),
             json.dumps(rec, ensure_ascii=False),
@@ -1305,7 +1356,7 @@ def upsert_subagent_session(
     ):
         return None
     key = subagent_session_key(user_id, session_id)
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     try:
         existing_raw = r.get(key)
     except Exception:
@@ -1988,7 +2039,7 @@ def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
     meta = cast(Dict[str, Any], meta)
     inj = meta.pop("active_skill_user_injection", None)
     meta["active_skill_prompt"] = ""
-    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    r.set(conv_key, _serialize_root_meta(meta, conv_key))
     # SQLite dual-write of updated meta (the popped field + cleared prompt
     # both live in meta_json on the SQLite side).
     parsed_uc = parse_conversation_key(conv_key)
@@ -2074,7 +2125,7 @@ def save_merged_conversation(
         _last_raw = messages[-1] if messages else None
         _last = cast(Dict[str, Any], _last_raw) if isinstance(_last_raw, dict) else None
         meta["leaf_msg_id"] = _last.get("_msg_id") if _last else None
-    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     pipe.execute()
     # SQLite dual-write of conv meta. Messages/compactions were already
     # SQLite-written inside _write_messages / _write_compactions per-iteration.
@@ -2151,7 +2202,7 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
         _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
         meta["leaf_msg_id"] = msgs[-1].get("_msg_id")
-    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     pipe.execute()
     _hs_double_write_conv(user_id, conversation_id, meta)
 
@@ -2196,7 +2247,7 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
         _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
         meta["leaf_msg_id"] = stored_ids[n_keep - 1] if n_keep else None
-    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     pipe.execute()
     _hs_trim_orphan_msgs(conversation_id, stored_ids[:n_keep])
     _hs_double_write_conv(user_id, conversation_id, meta)
@@ -2250,7 +2301,7 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
     ))
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "preview")
-    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     pipe.execute()
     _hs_double_write_conv(user_id, conversation_id, meta)
 
@@ -2301,7 +2352,7 @@ def create_empty_conversation(
     comp_k = compaction_order_key(user_id, conversation_id)
     pipe.delete(order_k)
     pipe.delete(comp_k)
-    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     pipe.execute()
     # SQLite dual-write of the new conv meta.
     _hs_double_write_conv(user_id, conversation_id, meta)
@@ -2372,7 +2423,7 @@ def update_root_meta_active_summary_id(
     if cur == new_active_id:
         return False
     meta["active_context_summary_id"] = new_active_id
-    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    r.set(conv_key, _serialize_root_meta(meta, conv_key))
     # SQLite dual-write: active_context_summary_id is a promoted column.
     _hs_double_write_conv(parsed[0], parsed[1], meta)
     return True
@@ -2435,7 +2486,7 @@ def patch_conversation_root_meta(
             if patch and f in patch:
                 meta.pop(f"{f}_ciphertext", None)  # 丢旧密文，强制对新明文重新加密
             _encrypt_conv_meta_string_field(meta, f)
-    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    r.set(conv_key, _serialize_root_meta(meta, conv_key))
     # SQLite dual-write of conv meta（与 save_merged_conversation 收尾同款；messages/compactions 不动）。
     _hs_double_write_conv(user_id, conversation_id, meta)
     return True
@@ -2496,7 +2547,7 @@ def append_conversation_attachment_to_root_meta(
         meta, url=url, filename=filename, mime_type=mime_type,
         size_bytes=size_bytes, source=source, created_at=created_at,
     )
-    r.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    r.set(conv_key, _serialize_root_meta(meta, conv_key))
     _hs_double_write_conv(user_id, conversation_id, meta)
     return True
 
@@ -2579,7 +2630,7 @@ def append_compaction_record_and_set_active(
         pipe.lrem(order_k, 0, old_cid)
         pipe.delete(compaction_data_key(user_id, conversation_id, old_cid))
     meta["active_context_summary_id"] = new_active_id
-    pipe.set(conv_key, json.dumps(meta, ensure_ascii=False))
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     pipe.execute()
     # SQLite dual-write: new compaction + updated conv meta. Prunes are
     # NOT mirrored to SQLite this round — old comps stay as harmless

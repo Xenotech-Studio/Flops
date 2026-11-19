@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Inventory Flops SQLite clocks and rehearse impression conversion on a backup."""
+import argparse
+import hashlib
+import json
+import math
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def message_clock(parsed, epoch):
+    """Use matching same-row epoch evidence; otherwise disclose Shanghai default."""
+    candidates = [(name, parsed.replace(tzinfo=zone).astimezone(timezone.utc))
+                  for name, zone in (("epoch_matches_utc", timezone.utc), ("epoch_matches_shanghai", SHANGHAI))]
+    if type(epoch) in (int, float) and math.isfinite(epoch):
+        for reason, instant in candidates:
+            if abs(instant.timestamp() - epoch) <= 2:
+                return reason, instant
+    return "default_shanghai", candidates[1][1]
+
+
+def audit(conn, *, apply=False):
+    if apply and not conn.in_transaction:
+        raise ValueError("apply requires an existing write transaction")
+    report = {"rows": 0, "planned_fields": 0, "issues": [], "sources": {}}
+    pending = []
+    definitions = (
+        ("conversations", "id", "meta_json", ("created_at", "updated_at")),
+        ("messages", "msg_id", "metadata_json", ("created_at",)),
+    )
+    for table, identity, column, epochs in definitions:
+        # rowid is only used within the SQLite snapshot and write transaction.
+        for rowid, owner, logical_id, raw, *values in conn.execute(
+            f"SELECT rowid, user_id, {identity}, {column}, {', '.join(epochs)} FROM {table}"
+        ):
+            report["rows"] += 1
+            fingerprint = hashlib.sha256(f"{table}:{owner}:{logical_id}:{rowid}".encode()).hexdigest()
+
+            def issue(path, reason):
+                report["issues"].append({"row_sha256": fingerprint, "table": table, "path": path, "reason": reason})
+
+            for name, value in zip(epochs, values):
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    issue(name, "expected_epoch")
+            if raw is None:
+                continue
+            try:
+                obj = json.loads(raw)
+                if not isinstance(obj, dict):
+                    raise ValueError
+            except (TypeError, ValueError):
+                issue(column, "invalid_json_object")
+                continue
+            if table == "messages":
+                stamp = obj.get("timestamp")
+                if stamp is None or (type(stamp) in (int, float) and math.isfinite(stamp)):
+                    continue
+                try:
+                    if not isinstance(stamp, str) or len(stamp) <= 10:
+                        raise ValueError
+                    parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if parsed.utcoffset() is None:
+                        reason, instant = message_clock(parsed, values[0])
+                        report["sources"][reason] = report["sources"].get(reason, 0) + 1
+                        report["planned_fields"] += 1
+                        if apply:
+                            obj["timestamp"] = instant.isoformat().replace("+00:00", "Z")
+                            pending.append((table, column, rowid, owner, raw, json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
+                except (ValueError, OverflowError, OSError):
+                    issue(column + ".timestamp", "invalid_timestamp")
+                continue
+            changed = 0
+            active = obj.get("active_chat_v2_run_started_at")
+            if active is not None and not (type(active) in (int, float) and math.isfinite(active)):
+                try:
+                    if not isinstance(active, str) or len(active) <= 10:
+                        raise ValueError
+                    parsed = datetime.fromisoformat(active.replace("Z", "+00:00"))
+                    if parsed.utcoffset() is None:
+                        obj["active_chat_v2_run_started_at"] = parsed.replace(tzinfo=SHANGHAI).astimezone(
+                            timezone.utc).isoformat().replace("+00:00", "Z")
+                        # The retired Flops writer (697c5bb9) used datetime.now().
+                        key = "active_run_historical_local_shanghai"
+                        report["sources"][key] = report["sources"].get(key, 0) + 1
+                        changed += 1
+                except (ValueError, OverflowError):
+                    issue(column + ".active_chat_v2_run_started_at", "invalid_timestamp")
+            segments = obj.get("memory_impressions")
+            if segments is None:
+                segments = []
+            if not isinstance(segments, list):
+                issue(column + ".memory_impressions", "invalid_array")
+                continue
+            for index, segment in enumerate(segments):
+                prefix = f"{column}.memory_impressions[{index}]"
+                if not isinstance(segment, dict):
+                    issue(prefix, "invalid_segment")
+                    continue
+                for field in ("started_at", "ended_at"):
+                    stamp = segment.get(field)
+                    if stamp is None or (type(stamp) in (int, float) and math.isfinite(stamp)):
+                        continue
+                    try:
+                        if not isinstance(stamp, str) or len(stamp) <= 10:
+                            raise ValueError
+                        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        if parsed.utcoffset() is None:
+                            parsed = parsed.replace(tzinfo=SHANGHAI)
+                            segment[field] = parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                            changed += 1
+                    except (ValueError, OverflowError):
+                        issue(f"{prefix}.{field}", "invalid_timestamp")
+            if changed:
+                report["planned_fields"] += changed
+                if apply:
+                    pending.append((table, column, rowid, owner, raw, json.dumps(obj, ensure_ascii=False, separators=(",", ":"))))
+    if apply and not report["issues"]:
+        conn.execute("""CREATE TABLE IF NOT EXISTS timezone_rehearsal_undo (
+            table_name TEXT NOT NULL, column_name TEXT NOT NULL, source_rowid INTEGER NOT NULL,
+            owner TEXT NOT NULL, original TEXT NOT NULL, replacement TEXT NOT NULL
+        )""")
+        for table, column, rowid, owner, raw, value in pending:
+            conn.execute("INSERT INTO timezone_rehearsal_undo VALUES (?,?,?,?,?,?)", (table, column, rowid, owner, raw, value))
+            conn.execute(f"UPDATE {table} SET {column}=? WHERE rowid=? AND user_id=?", (value, rowid, owner))
+    return report
+
+
+def rollback(conn):
+    allowed = {"conversations": "meta_json", "messages": "metadata_json"}
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        changes = conn.execute("SELECT * FROM timezone_rehearsal_undo ORDER BY rowid DESC").fetchall()
+        for table, column, rowid, owner, raw, replacement in changes:
+            if allowed.get(table) != column:
+                raise ValueError("invalid undo location")
+            cursor = conn.execute(
+                f"UPDATE {table} SET {column}=? WHERE rowid=? AND user_id=? AND {column}=?",
+                (raw, rowid, owner, replacement),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("rollback conflict")
+        conn.execute("DELETE FROM timezone_rehearsal_undo")
+    return len(changes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--rehearsal-output", type=Path)
+    args = parser.parse_args()
+    with sqlite3.connect(args.source.resolve().as_uri() + "?mode=ro", uri=True) as source:
+        if args.rehearsal_output is None:
+            source.execute("BEGIN")
+            report = audit(source)
+        else:
+            args.rehearsal_output.touch(mode=0o600, exist_ok=False)
+            with sqlite3.connect(args.rehearsal_output) as target:
+                source.backup(target)
+                target.execute("BEGIN IMMEDIATE")
+                report = audit(target, apply=True)
+                if report["issues"]:
+                    target.rollback()
+                if target.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise RuntimeError("SQLite integrity check failed")
+    print(json.dumps(report))
+    return 2 if report["issues"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

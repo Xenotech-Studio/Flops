@@ -1,0 +1,130 @@
+"""Exercise strict Flops SQLite reads in the test sandbox."""
+import argparse
+import importlib.abc
+import importlib.util
+import json
+import logging
+import os
+from pathlib import Path
+import runpy
+import shutil
+import sqlite3
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "backend"), str(ROOT / "backend/flops_agent/src")]
+from scripts.test_sandbox import TestSandbox
+
+
+class Overlay(importlib.abc.MetaPathFinder):
+    """Load only reviewed candidate modules from the isolated export."""
+    names = {
+        "infra.time_policy",
+        "infra.sqlite",
+        "agent.conversation_system.store",
+        "agent.identity_system.storage",
+        "agent.conversation_system.data.message",
+    }
+
+    def __init__(self, root):
+        self.root = root
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in self.names:
+            filename = self.root / "backend" / (fullname.replace(".", "/") + ".py")
+            if fullname in {"agent.conversation_system.store", "infra.sqlite"} and not filename.is_file():
+                return None
+            if not filename.is_file():
+                raise ImportError("candidate export is incomplete")
+            return importlib.util.spec_from_file_location(fullname, filename)
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("overlay", type=Path)
+    parser.add_argument("backup", nargs="?", type=Path)
+    parser.add_argument("--compatible", action="store_true")
+    args = parser.parse_args()
+    os.environ["FLOPS_MEMORY_STEWARD"] = "0"
+    logging.disable(logging.CRITICAL)
+    with TestSandbox() as sandbox:
+        target = sandbox.root / "flops.sqlite"
+        if args.backup is not None:
+            shutil.copyfile(args.backup, target)
+        sys.meta_path.insert(0, Overlay(args.overlay.resolve()))
+        import redis
+        import server
+        from fastapi.testclient import TestClient
+        from agent.conversation_system.data import conversation, message
+
+        if args.backup is None:
+            conversation.save_conversation({"id": "tz-fixture", "user_id": "tz-owner", "message_count": 1})
+            message.save_message({
+                "conversation_id": "tz-fixture", "user_id": "tz-owner", "_msg_id": "tz-msg",
+                "_msg_index": 0, "role": "user", "metadata": {"timestamp": "2026-01-01T00:30:00Z"},
+            })
+        db = sqlite3.connect(target)
+        if args.backup is None:
+            with db:
+                db.execute("""UPDATE messages SET is_canonical=1,
+                    metadata_json=json_set(metadata_json,'$.timestamp','2026-01-01T00:30:00')
+                    WHERE conversation_id='tz-fixture'""")
+                db.execute("UPDATE conversations SET message_count=1 WHERE id='tz-fixture'")
+        cid, uid, mid, index = db.execute(
+            """SELECT m.conversation_id, m.user_id, m.msg_id, m.msg_index
+            FROM messages m JOIN conversations c ON m.conversation_id=c.id AND m.user_id=c.user_id
+            WHERE m.is_canonical=1 AND m.msg_index < c.message_count
+              AND json_valid(m.metadata_json)
+              AND json_extract(m.metadata_json,'$.timestamp') LIKE '____-__-__T__:__:__%'
+              AND substr(json_extract(m.metadata_json,'$.timestamp'),-1) NOT IN ('Z','z')
+              AND substr(json_extract(m.metadata_json,'$.timestamp'),-6,1) NOT IN ('+','-')
+            LIMIT 1"""
+        ).fetchone()
+        path = f"/api/conversations/{cid}/messages/before"
+        query = {"before_index": index + 1, "limit": 1}
+        db_api = runpy.run_path(str(ROOT / "scripts/rehearse-flops-timezone"))
+        with TestClient(server.app, raise_server_exceptions=False) as http:
+            users = redis.Redis(db=7)
+            users.set(f"access_token:{uid}:isolated-owner-token", "rehearsal")
+            users.set("access_token:tz-other:isolated-other-token", "rehearsal")
+            owner = {"Authorization": "Bearer isolated-owner-token"}
+            assert http.get(path, params=query).status_code == 401
+            assert http.put("/api/user/timezone", headers=owner, json={"timeZone": "America/Los_Angeles"}).status_code == 200
+            assert http.get("/api/user/timezone", headers=owner).json()["time_zone"] == "America/Los_Angeles"
+            assert http.get(path, params=query, headers={"Authorization": "Bearer isolated-other-token"}).status_code == 404
+            assert http.get(path, params=query, headers=owner).status_code == (200 if args.compatible else 500)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                report = db_api["audit"](db, apply=True)
+                assert report["planned_fields"] and not report["issues"]
+            good = http.get(path, params=query, headers=owner)
+            assert good.status_code == 200, good.status_code
+            stamp = good.json()["messages"][0]["metadata"]["timestamp"]
+            from infra.time_policy import parse_instant, zone_for
+            assert stamp.endswith("Z")
+            assert parse_instant(stamp, naive_time_zone=None).astimezone(
+                zone_for("America/Los_Angeles")
+            ).utcoffset().total_seconds() in (-28800, -25200)
+            original = json.loads(db.execute(
+                "SELECT metadata_json FROM messages WHERE conversation_id=? AND msg_id=?", (cid, mid)
+            ).fetchone()[0])
+            assert message.update_message_metadata(cid, mid, {**original, "timestamp": "2026-01-01T00:30:00"})
+            saved = json.loads(db.execute(
+                "SELECT metadata_json FROM messages WHERE conversation_id=? AND msg_id=?", (cid, mid)
+            ).fetchone()[0])
+            assert saved["timestamp"] == "2025-12-31T16:30:00Z"
+            # Restore the exact replacement bytes before the guarded rollback.
+            with db:
+                db.execute("""UPDATE messages SET metadata_json=(
+                    SELECT replacement FROM timezone_rehearsal_undo
+                    WHERE table_name='messages' AND source_rowid=messages.rowid)
+                    WHERE conversation_id=? AND msg_id=?""", (cid, mid))
+            assert db_api["rollback"](db) > 0
+            assert http.get(path, params=query, headers=owner).status_code == (200 if args.compatible else 500)
+        db.close()
+        print(f"Flops real ASGI: {'compatible reads' if args.compatible else 'strict rejection'}, migration, authenticated read, write and rollback passed")
+
+
+if __name__ == "__main__":
+    main()

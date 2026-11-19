@@ -50,6 +50,7 @@ import contextvars
 import logging
 import re
 from infra import redis_clients
+from infra.time_policy import parse_instant
 from subsystems.inbox_system import emitters
 from flops_agent.entities import events as _ev
 from subsystems.auth_system.session_store import RedisSessionStore
@@ -1275,7 +1276,7 @@ async def _execute_flops_subagent(
         except Exception:
             _child_meta = {}
         rec = get_subagent_session(redis_client_user, user_id, child_cid)  # 非注册对话时为 None
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         _child_enc = bool(_child_meta.get("encrypted"))
         _content = _build_subagent_user_content(prompt, a.get("image_urls"))
         _item: Dict[str, Any] = {
@@ -3782,10 +3783,9 @@ def _persist_pending_task_events_now(user_id: str, conversation_id: str) -> int:
         user_id, conversation_id, messages, arrival="trigger",
     )
     if drained:
-        from datetime import datetime as _dt
         store.merge_meta(conv, user_id, conversation_id)
         conv["messages"] = messages
-        conv["updated_at"] = _dt.now().isoformat()
+        conv["updated_at"] = datetime.now(timezone.utc).isoformat()
         store.save(user_id, conversation_id, conv)
     return len(drained)
 
@@ -4649,7 +4649,7 @@ def _emit_conv_access_request(
         "need_conv_key": bool(need_conv_key),
         "need_agent_key": bool(need_agent_key),
         "target_agent_id": _norm_agent_id(target_agent_id) if need_agent_key else "",
-        "created_at": datetime.now().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "status": "pending",
     }
     try:
@@ -4782,7 +4782,7 @@ async def _spawn_flops_subagent(
         }
 
     child_cid = uuid.uuid4().hex
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     _title = title
 
     # S9：spawner 加密 → child 也加密（降级：spawner 非加密时 child 非加密，见下）。
@@ -5090,7 +5090,7 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
         **({} if _flops_ok else {"status": "failed", "reason": str(reason or "").strip()}),
         **({"purpose": "x_research", "execution_status": cmeta.get("x_research_execution_status"),
             "research_usage": cmeta.get("x_research_last_usage"), "search_performed": cmeta.get("x_research_search_performed", False)} if kind == "grok" else {}),
-        "observed_at": datetime.now().isoformat(),
+        "observed_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
         push_pending_task_event(redis_client_user, user_id, spawner, payload)
@@ -5185,7 +5185,7 @@ async def _conversation_subscribers_fanout(  # pyright: ignore[reportUnusedFunct
         "title": _title,
         "encrypted": bool(cmeta.get("encrypted")),
         "reason": str(reason or "").strip(),
-        "observed_at": datetime.now().isoformat(),
+        "observed_at": datetime.now(timezone.utc).isoformat(),
     }
     sent = 0
     for sub in targets:
@@ -5431,6 +5431,10 @@ def _subagent_cli_task_finished_push(
 
     与 flops 型同一回收语义、复用 S7 的 subagent_done 渲染。track=none 只更新状态、不推。
     """
+    # Keep this dependency local: focused AST tests execute this production
+    # function body without the module import prelude.
+    from datetime import timezone
+
     log = logging.getLogger(__name__)
     session_id = str(assoc.get("session_id") or "").strip()
     track = str(assoc.get("track") or "").strip()
@@ -5512,7 +5516,7 @@ def _subagent_cli_task_finished_push(
         # agent_ok：三端卡失败态的规范字段（false=没跑成）。此前只发 status/exit_code，
         # 卡虽也据此判红，但 agent_ok 是注释里写明的 CLI 失败字段，补齐三信号一致。
         "agent_ok": bool(ok),
-        "observed_at": datetime.now().isoformat(),
+        "observed_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
         push_pending_task_event(redis_client_user, user_id, spawner, payload)
@@ -9029,7 +9033,7 @@ async def _flops_list_conversations_or_authorize_titles(
             # 重建列表结果，无需重跑工具、也不依赖已结束那轮 run 的内存态。
             "base_conversations": base_rows,
             "base_authorization": authorization,
-            "created_at": datetime.now().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
             "status": "pending",
         }
         try:
@@ -9186,7 +9190,7 @@ async def _flops_read_conversation_or_authorize(
         "target_conversation_id": target,
         "reason": reason,
         "limit": limit,
-        "created_at": datetime.now().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "status": "pending",
     }
     try:
@@ -10570,7 +10574,7 @@ def _executor_redis_merge_workspace_skill(
                 entry["skill_source"] = ss_prev
     merged.append(entry)
     payload["workspace_skills"] = merged
-    payload["updated_at"] = datetime.now().isoformat()
+    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
     try:
         redis_client_user.set(key, json.dumps(payload))
     except Exception:
@@ -10597,7 +10601,7 @@ def _executor_redis_remove_workspace_skill(user_id: str, device_id: str, skill_s
     if len(merged) == len(skills):
         return
     payload["workspace_skills"] = merged
-    payload["updated_at"] = datetime.now().isoformat()
+    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
     try:
         redis_client_user.set(key, json.dumps(payload))
     except Exception:
@@ -10799,7 +10803,7 @@ def _keystash_probe(event: str) -> None:
     用来在真实热重载里确认 flush 钩子有没有跑、take 拿到没拿到。定位稳定后可删。"""
     try:
         import os as _os
-        line = f"{datetime.now().isoformat()} pid={_os.getpid()} {event}\n"
+        line = f"{datetime.now(timezone.utc).isoformat()} pid={_os.getpid()} {event}\n"
         with open(logs_dir() / "keystash_probe.log", "a", encoding="utf-8") as _f:
             _f.write(line)
     except Exception:
@@ -11713,7 +11717,7 @@ async def ws_executor(websocket: WebSocket):
                     pass
                 del _executor_ws_connections[key]
             _executor_ws_connections[key] = websocket
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         executor_key = f"local_executor:{user_id}:{device_id}"
         prev_registered_at = None
         prev_workspace_skills: Optional[List[Any]] = None
@@ -11787,7 +11791,7 @@ async def ws_executor(websocket: WebSocket):
                         try:
                             payload: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
                             payload["capabilities"] = [str(c) for c in cast(List[Any], caps) if c]
-                            payload["updated_at"] = datetime.now().isoformat()
+                            payload["updated_at"] = datetime.now(timezone.utc).isoformat()
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
                             pass
@@ -11802,7 +11806,7 @@ async def ws_executor(websocket: WebSocket):
                             payload["workspace_skills"] = _normalize_workspace_skills_list(
                                 skills if isinstance(skills, list) else []
                             )
-                            payload["updated_at"] = datetime.now().isoformat()
+                            payload["updated_at"] = datetime.now(timezone.utc).isoformat()
                             redis_client_user.set(executor_key, json.dumps(payload))
                         except Exception:
                             pass
@@ -11933,7 +11937,7 @@ async def ws_executor(websocket: WebSocket):
                                 # observed_at：服务端收到本完成事件的时刻（ISO，与 subagent_done /
                                 # 微信事件同口径）。drain 按序插位（drain_task_events_at_chat_entry）据此
                                 # 把"早于新用户消息"的完成事件插到该消息之前，修正挂起/穿插场景的次序颠倒。
-                                "observed_at": datetime.now().isoformat(),
+                                "observed_at": datetime.now(timezone.utc).isoformat(),
                                 # kind：事件种类。缺省（旧执行端 / 后台命令）= 子进程任务完成，
                                 # 渲染成【后台任务完成】那套。目前另有 "browser_download"
                                 # （内建浏览器下载，分 started/done 两阶段），下面几个 download_*
@@ -12067,7 +12071,7 @@ async def ws_executor(websocket: WebSocket):
                     payload = json.loads(redis_client_user.get(executor_key))
                     payload["status"] = "offline"
                     payload["ws_connected"] = False
-                    payload["updated_at"] = datetime.now().isoformat()
+                    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
                     redis_client_user.set(executor_key, json.dumps(payload))
                 except Exception:
                     pass
@@ -13365,7 +13369,7 @@ async def rename_local_executor(
 
     saved_name = str(ack.get("device_name") or new_name)
     payload_obj["device_name"] = saved_name
-    payload_obj["updated_at"] = datetime.now().isoformat()
+    payload_obj["updated_at"] = datetime.now(timezone.utc).isoformat()
     await asyncio.to_thread(save_device, redis_client_user, user_id, device_id, payload_obj)
 
     return {"ok": True, "device_id": device_id, "device_name": saved_name}
@@ -13396,7 +13400,7 @@ async def list_local_executor_bg_tasks(
         "device_name": device_name,
         "online": online,
         "last_heartbeat_at": state.get("last_heartbeat_at") or payload_obj.get("last_heartbeat_at"),
-        "fetched_at": datetime.now().isoformat(),
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "tasks": [],
         "count": 0,
     }
@@ -13493,7 +13497,7 @@ async def get_local_executor_bg_task_detail(
         "device_id": device_id,
         "device_name": device_name,
         "online": online,
-        "fetched_at": datetime.now().isoformat(),
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "log_tail_supported": supports_detail,
         "task": None,
     }
@@ -14298,7 +14302,7 @@ async def create_conversation(
         body = {}
 
     conversation_id = uuid.uuid4().hex
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     
     meta: Dict[str, Any] = {
         "id": conversation_id,
@@ -15085,6 +15089,10 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
         return
     if not isinstance(meta, dict):
         return
+    for field in ("created_at", "updated_at", "active_chat_v2_run_started_at"):
+        stamp = cast(Dict[str, Any], meta).get(field)
+        if stamp not in (None, ""):
+            parse_instant(stamp, naive_time_zone=None)
     # 授权的唯一写者是 SQLite 事务；根 key 可能被旧 run 快照覆盖，不能用它扩大 scope。
     _parts = key.split(":", 2)
     if len(_parts) == 3:
@@ -15482,7 +15490,7 @@ async def trigger_video_preview(
         if _st == "skipped" and existing.get("reason") == "codec_already_universally_compatible":
             return {"preview": existing}
 
-    pending_state: Dict[str, Any] = {"state": "pending", "updated_at": datetime.now().isoformat()}
+    pending_state: Dict[str, Any] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
     filename = str(body.get("filename") or "").strip()
     mime_type = str(body.get("mime_type") or "video/mp4").strip().lower()
 
@@ -15606,7 +15614,7 @@ async def post_conversation_cowriter_layout(
             # 目标桶已有内容才切过去；否则保持原样（不误删、不误建空桶）。
             bucket["active_mode"] = layout_mode
         conv["cowriter_layout"] = bucket
-        conv["updated_at"] = datetime.now().isoformat()
+        conv["updated_at"] = datetime.now(timezone.utc).isoformat()
         patch_conversation_root_meta(
             redis_client_user, key,
             {
@@ -15703,7 +15711,7 @@ async def post_conversation_cowriter_layout(
             bucket[layout_mode] = slot
             bucket["active_mode"] = layout_mode
     conv["cowriter_layout"] = bucket
-    conv["updated_at"] = datetime.now().isoformat()
+    conv["updated_at"] = datetime.now(timezone.utc).isoformat()
     # 布局同步只动 cowriter_layout(+seq+updated_at) 这几个 meta 字段；原 save_merged_conversation
     # 会把全部消息全量重写（加密大会话约 3s+）。改 meta-only patch（带 change-guard）。
     patch_conversation_root_meta(
@@ -15779,13 +15787,13 @@ async def post_conversation_flowtask_project(
     if new_ftpid:
         patch_conversation_root_meta(
             redis_client_user, key,
-            {"flowtask_project_id": new_ftpid, "updated_at": datetime.now().isoformat()},
+            {"flowtask_project_id": new_ftpid, "updated_at": datetime.now(timezone.utc).isoformat()},
             remove_fields=remove_fields,
         )
     else:
         patch_conversation_root_meta(
             redis_client_user, key,
-            {"updated_at": datetime.now().isoformat()},
+            {"updated_at": datetime.now(timezone.utc).isoformat()},
             remove_fields=["flowtask_project_id"] + (remove_fields or []),
         )
 
@@ -16101,7 +16109,7 @@ async def cancel_conversation(
     # 只往根 meta 写 cancelled_at（+ device）；原先 load 全量 + save_merged_conversation 全量重写
     # 所有消息（加密 ~3000 条 ≈ 3.6s），只为写个时间戳——是打断 3.5s 的真凶。改 meta-only patch。
     # active_chat_v2_run_id / unread 已由上面 _chat_v2_abort_active_run 处理，这里不重复动。
-    _cancel_patch = {"cancelled_at": datetime.now().isoformat()}
+    _cancel_patch = {"cancelled_at": datetime.now(timezone.utc).isoformat()}
     if device_id:
         _cancel_patch["cancelled_by_device_id"] = device_id
     patch_conversation_root_meta(redis_client_user, key, _cancel_patch)
@@ -16153,7 +16161,7 @@ async def submit_sensitive_review_decision(
             "message": "Review already resolved",
         }
 
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     review_payload["status"] = "approved" if decision == "approve" else "rejected"
     review_payload["resolved_at"] = now
     review_payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
@@ -16208,7 +16216,7 @@ async def submit_ask_user_question_answer(
 
     payload["status"] = "answered"
     payload["answers"] = answers
-    payload["resolved_at"] = datetime.now().isoformat()
+    payload["resolved_at"] = datetime.now(timezone.utc).isoformat()
     payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
     _aq_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else ASK_USER_QUESTION_TTL_SECONDS
     redis_client_user.set(aq_key, json.dumps(payload), ex=_aq_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
@@ -16297,6 +16305,9 @@ async def enqueue_send_message(
 ):
     """P2 待发队列入队：agent 在跑时用户发的消息先排这里（服务端存，多端可见），本段 run 收尾时
     自动作为触发按序发（一条处理完再发下一条）。content 用 K_conv 加密后落盘（明文不存）。"""
+    # This endpoint is also compiled alone in protocol tests.
+    from datetime import timezone
+
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
     try:
@@ -16328,7 +16339,7 @@ async def enqueue_send_message(
         lambda raw: decrypt_with_transport_priv(TRANSPORT_KEY, raw),
     )
     meta: Dict[str, Any] = {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "device_id": (request.get("device_id") or x_flops_device_id or "").strip() or None,
         "origin_device_id": sanitize_device_id(x_flops_device_id),
     }
@@ -17286,7 +17297,7 @@ async def submit_conversation_access_decision(
         raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
 
     areq["status"] = "approved" if decision == "approve" else "rejected"
-    areq["resolved_at"] = datetime.now().isoformat()
+    areq["resolved_at"] = datetime.now(timezone.utc).isoformat()
     redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=7 * 24 * 3600)
     logging.getLogger(__name__).info(
         "[conv-access] 决策 req=%s decision=%s requester=%s target=%s",
@@ -17708,7 +17719,7 @@ async def submit_conversation_titles_decision(
         _cached_n = len(_titles_plain_map)
     # 决策写进请求记录（status=approved/rejected）——续起重入的权威来源，随记录 7d TTL 落盘、重启不丢。
     areq["status"] = "approved" if decision == "approve" else "rejected"
-    areq["resolved_at"] = datetime.now().isoformat()
+    areq["resolved_at"] = datetime.now(timezone.utc).isoformat()
     redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=_TITLES_REQ_TTL)
 
     logging.getLogger(__name__).info(
