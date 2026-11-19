@@ -285,7 +285,7 @@ def test_catalog_schema_selector_is_not_application_identity(upstream):
     p = upstream
     p.directory()
     _, path, _, headers = p.calls[0]
-    assert parse_qs(urlsplit(path).query) == {'client_version': ['0.162.1']}
+    assert parse_qs(urlsplit(path).query) == {'client_version': ['0.170.0']}
     assert catalog.CATALOG_SCHEMA_VERSION != catalog.FLOPS_VERSION
     assert headers['User-Agent'] == 'Flops/0.1.5 (Codex integration)'
     assert headers['originator'] == 'flops'
@@ -385,3 +385,50 @@ def test_declared_codex_ultra_is_preserved_and_forwarded_only_when_available(ups
     asyncio.run(p.call(**kwargs))
     assert p.calls[-1][2]['reasoning']['effort'] == 'ultra'
     assert 'ultra' not in thinking.supported_strengths_for_model('test-other:codex/fixture-codex')
+
+
+def test_catalog_170_refresh_adds_62_without_changing_selections(upstream, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from urllib.parse import parse_qs, urlsplit
+    from agent.llm_system import codex_api
+
+    p = upstream
+    monkeypatch.setattr(mc.redis_clients, 'redis_client_user', p.r)
+    p.directory()
+    mc.set_user_allowlist(p.uid, [p.model])
+    mc.set_user_provider_allowlist(p.uid, ['codex'])
+    mc.set_user_selected_model(p.uid, p.model)
+    keys = [mc._get_user_allowlist_key(p.uid), mc._get_user_provider_allowlist_key(p.uid),
+            mc._get_model_pref_key(p.uid)]
+    choices_before = {key: p.r.get(key) for key in keys}
+    rows = copy.deepcopy(MODELS['models'])
+    for slug, window in [('gpt-6.2-sol', 500000), ('gpt-6.2-astra', 272000)]:
+        rows.append({**MODELS['models'][0], 'slug': slug, 'display_name': slug,
+                     'minimal_client_version': '0.166.0', 'context_window': window,
+                     'future_catalog_field': {'ignored': True}})
+    rows.extend([{'slug': 'hidden-fixture', 'visibility': 'hide'}, {'slug': '  '}, {}])
+    p.queue.append((200, {'models': rows}))
+    app = FastAPI()
+    app.include_router(codex_api.router)
+    app.dependency_overrides[codex_api.get_current_user_id] = lambda: p.uid
+    with TestClient(app) as client:
+        response = client.post('/api/user/codex/refresh-models', headers={
+            'X-Flops-Codex-Action': '1', 'Origin': 'https://flops.xenotech.studio'})
+    assert response.status_code == 200
+    assert response.json()['model_count'] == 3
+    assert [m['slug'] for m in catalog.cached_models(p.uid)] == [
+        'fixture-codex', 'gpt-6.2-sol', 'gpt-6.2-astra']
+    config = mc.get_model_config_payload(p.uid)
+    for slug in ('gpt-6.2-sol', 'gpt-6.2-astra'):
+        mid = f'{p.uid}:codex/{slug}'
+        assert mid in config['all_models'].values()
+        assert mid not in config['available_models'].values()
+    assert config['selected_model'] == p.model
+    assert {key: p.r.get(key) for key in keys} == choices_before
+    assert not catalog.cached_models('test-codex-other-owner')
+    assert len(p.calls) == 2
+    for method, path, body, headers in p.calls:
+        assert method == 'GET' and body is None
+        assert parse_qs(urlsplit(path).query) == {'client_version': ['0.170.0']}
+        assert headers['User-Agent'] == 'Flops/0.1.5 (Codex integration)'

@@ -18,10 +18,10 @@ MARKET_PREFIX = "codex/"
 # Keep our application identity distinct from the catalog wire-schema selector.
 FLOPS_VERSION = "0.1.5"
 # OpenAI's gateway contract uses this query to select ModelsResponse/ModelInfo.
-# Our parser follows the public rust-v0.162.1 schema, not an installed CLI:
+# Our parser follows the public rust-v0.170.0 schema, not an installed CLI:
 # https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway.md
 # No Codex UA, originator, installation discovery or version header is sent.
-CATALOG_SCHEMA_VERSION = "0.162.1"
+CATALOG_SCHEMA_VERSION = "0.170.0"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
