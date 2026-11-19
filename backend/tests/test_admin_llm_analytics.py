@@ -1,4 +1,5 @@
 import json
+import asyncio
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -6,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from subsystems.admin_system import llm_analytics
+from subsystems.admin_system import api as admin_api
 from subsystems.admin_system.llm_analytics import _aggregate
 
 
@@ -138,19 +140,82 @@ def test_aggregate_excludes_orphan_rows(analytics_db):
     assert sum(row["tokens"] for row in result["budget"]) == 0  # 无 telemetry 明细但不含 orphan 的 999
 
 
+def test_aggregate_day_labels_follow_the_viewers_iana_timezone(analytics_db):
+    instant = datetime(2026, 1, 1, 7, 30, tzinfo=timezone.utc)
+    _seed(analytics_db, [{
+        "created_at": instant.timestamp(),
+        "metadata": {"llm": {"model": "m", "prompt_tokens": 10}},
+    }])
+
+    shanghai = _aggregate(
+        None, 1, "", time_zone="Asia/Shanghai",
+        now=datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc),
+    )
+    los_angeles = _aggregate(
+        None, 1, "", time_zone="America/Los_Angeles",
+        now=datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc),
+    )
+
+    assert shanghai["range"]["time_zone"] == "Asia/Shanghai"
+    assert next(row for row in shanghai["trends"] if row["requests"])["date"] == "2026-01-01"
+    assert los_angeles["range"]["time_zone"] == "America/Los_Angeles"
+    assert next(row for row in los_angeles["trends"] if row["requests"])["date"] == "2025-12-31"
+
+
+def test_aggregate_handles_spring_forward_instants_without_process_timezone(analytics_db):
+    _seed(analytics_db, [
+        {
+            "created_at": datetime(2026, 3, 8, hour, 30, tzinfo=timezone.utc).timestamp(),
+            "metadata": {"llm": {"model": "m", "prompt_tokens": 10}},
+        }
+        for hour in (9, 10)
+    ])
+    result = _aggregate(
+        None, 1, "", time_zone="America/Los_Angeles",
+        now=datetime(2026, 3, 8, 12, 0, tzinfo=timezone.utc),
+    )
+    march_eighth = next(row for row in result["trends"] if row["date"] == "2026-03-08")
+    assert march_eighth["requests"] == 2
+
+
+def test_analytics_cache_keys_are_isolated_by_viewer_timezone():
+    shanghai = llm_analytics._persistent_cache_key(7, "model/a", "Asia/Shanghai")
+    los_angeles = llm_analytics._persistent_cache_key(7, "model/a", "America/Los_Angeles")
+    assert shanghai != los_angeles
+
+
+def test_admin_api_passes_the_authenticated_users_timezone(monkeypatch):
+    redis = _CachingFakeRedis({})
+    redis.set("user_timezone:alice", "America/Los_Angeles")
+    calls = []
+
+    def fake_analytics(database, days, model, refresh, time_zone):
+        calls.append((database, days, model, refresh, time_zone))
+        return {"range": {"time_zone": time_zone}}
+
+    monkeypatch.setattr(admin_api, "ADMIN_USER_IDS", ("alice",), raising=False)
+    monkeypatch.setattr(admin_api, "redis_client_user", redis)
+    monkeypatch.setattr(admin_api, "get_llm_analytics", fake_analytics)
+    result = asyncio.run(admin_api.admin_llm_analytics(
+        days=7, model="", refresh=False, user_id="alice"
+    ))
+    assert result["range"]["time_zone"] == "America/Los_Angeles"
+    assert calls == [(redis, 7, "", False, "America/Los_Angeles")]
+
+
 def test_shared_redis_snapshot_survives_a_process_local_cache_reset(monkeypatch):
     redis = _CachingFakeRedis({})
     calls = []
 
-    def fake_aggregate(_redis, days, model, progress_callback=None):
-        calls.append((days, model))
+    def fake_aggregate(_redis, days, model, progress_callback=None, *, time_zone="Asia/Shanghai"):
+        calls.append((days, model, time_zone))
         return {"overview": {"requests": 1}, "scan": {"all_llm_records_seen": 1}}
 
     monkeypatch.setattr(llm_analytics, "_aggregate", fake_aggregate)
     llm_analytics._cache.clear()
     first = llm_analytics.get_llm_analytics(redis, days=7)
     assert first["cache"]["tier"] == "cold"
-    assert calls == [(7, "")]
+    assert calls == [(7, "", "Asia/Shanghai")]
 
     # Models a uvicorn --reload worker replacement: its Python dict is empty,
     # but Redis still owns the numeric snapshot.
@@ -158,7 +223,7 @@ def test_shared_redis_snapshot_survives_a_process_local_cache_reset(monkeypatch)
     second = llm_analytics.get_llm_analytics(redis, days=7)
     assert second["cache"]["tier"] == "redis"
     assert second["cache"]["hit"] is True
-    assert calls == [(7, "")]
+    assert calls == [(7, "", "Asia/Shanghai")]
 
 
 def test_stale_shared_snapshot_returns_immediately_and_starts_one_refresh(monkeypatch):

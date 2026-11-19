@@ -4,10 +4,11 @@
 import json
 import urllib.parse
 import urllib.request
-from datetime import datetime as dt, date
+from datetime import date, datetime as dt
 from typing import Any, Dict, Optional, Tuple
 
 from agent.tools.output_truncate import truncate_tool_output
+from infra.time_policy import DEFAULT_USER_TIME_ZONE, utc_now, zone_for
 
 # ip-api / open-meteo 等地理天气 API 直连可达：显式空 ProxyHandler 强制不走代理，免被进程 proxy env 污染
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -227,6 +228,8 @@ def calculate_moon_phase(
     year: Optional[int] = None,
     month: Optional[int] = None,
     day: Optional[int] = None,
+    *,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
 ) -> Dict[str, Any]:
     """
     计算指定日期的月相
@@ -242,7 +245,7 @@ def calculate_moon_phase(
     """
     # 如果没有提供完整的日期参数，使用当前日期
     if year is None or month is None or day is None:
-        now = dt.now()
+        now = utc_now().astimezone(zone_for(time_zone))
         year = year if year is not None else now.year
         month = month if month is not None else now.month
         day = day if day is not None else now.day
@@ -255,7 +258,7 @@ def calculate_moon_phase(
             raise ValueError(f"日期必须在1-31之间，当前值: {day}")
         target_date = date(year, month, day)
     except (ValueError, TypeError):
-        now = dt.now()
+        now = utc_now().astimezone(zone_for(time_zone))
         target_date = now.date()
         year = now.year
         month = now.month
@@ -302,9 +305,9 @@ def calculate_moon_phase(
         "lunar_cycle_day": round((days_diff % lunar_cycle), 2)
     }
 
-async def get_current_time_handler():
-    """获取当前时间"""
-    current_time = dt.now().isoformat()
+async def get_current_time_handler(*, time_zone: str = DEFAULT_USER_TIME_ZONE):
+    """获取当前用户 IANA 时区中的当前时间（带明确 offset）。"""
+    current_time = utc_now().astimezone(zone_for(time_zone)).isoformat()
     result = {
         "success": True,
         "result": current_time,
@@ -312,9 +315,17 @@ async def get_current_time_handler():
     }
     return truncate_tool_output(result)
 
-async def get_moon_phase_handler(year: int, month: int, day: int):
+async def get_moon_phase_handler(
+    year: int,
+    month: int,
+    day: int,
+    *,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
+):
     """获取月相信息"""
-    moon_phase_info = calculate_moon_phase(year=year, month=month, day=day)
+    moon_phase_info = calculate_moon_phase(
+        year=year, month=month, day=day, time_zone=time_zone
+    )
     result = {
         "success": True,
         "result": moon_phase_info,
@@ -496,6 +507,7 @@ async def get_weather_handler(
     hourly: Optional[bool] = None,
     daily_variables: Optional[str] = None,
     hourly_variables: Optional[str] = None,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
 ):
     """
     查询天气（Open-Meteo 全能力）：当前状况、指定日期区间的历史或预报。
@@ -514,7 +526,7 @@ async def get_weather_handler(
             "error": "未提供城市或经纬度，且当前无法根据网络位置定位。请指定 city 或 latitude/longitude。",
         })
 
-    today = dt.now().date().isoformat()
+    today = utc_now().astimezone(zone_for(time_zone)).date().isoformat()
     has_range = start_date and end_date and start_date.strip() and end_date.strip()
 
     if not has_range:

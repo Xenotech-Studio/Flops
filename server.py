@@ -50,7 +50,7 @@ import contextvars
 import logging
 import re
 from infra import redis_clients
-from infra.time_policy import parse_instant
+from infra.time_policy import get_user_time_zone
 from subsystems.inbox_system import emitters
 from flops_agent.entities import events as _ev
 from subsystems.auth_system.session_store import RedisSessionStore
@@ -9826,7 +9826,13 @@ async def _u_doc_get_tree(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     root_id = (arguments.get("root_id") if isinstance(arguments, dict) else None) or None  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     depth = arguments.get("depth") if isinstance(arguments, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    return await doc_get_tree_handler(root_id=root_id, depth=depth, base_url=base_url, auth_header=auth_header)
+    return await doc_get_tree_handler(
+        root_id=root_id,
+        depth=depth,
+        base_url=base_url,
+        auth_header=auth_header,
+        time_zone=get_user_time_zone(redis_clients.redis_client_user, ctx.user_id),
+    )
 
 
 async def _u_doc_search(arguments: Dict[str, Any], ctx: ToolContext):
@@ -9841,6 +9847,7 @@ async def _u_doc_search(arguments: Dict[str, Any], ctx: ToolContext):
         max_results=cast(int, args.get("max_results")) if args.get("max_results") is not None else 20,
         base_url=base_url,
         auth_header=auth_header,
+        time_zone=get_user_time_zone(redis_clients.redis_client_user, ctx.user_id),
     )
 
 

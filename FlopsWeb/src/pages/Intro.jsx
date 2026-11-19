@@ -69,7 +69,7 @@ export default function Intro() {
         </main>
 
         <footer className="intro-footer">
-          <span>© {new Date().getFullYear()} Flops</span>
+          <span>© {new Date().getUTCFullYear()} Flops</span>
           <nav className="intro-footer-links" aria-label={t("更多资源")}>
             <a href="https://flops-agent.xenotech.studio" target="_blank" rel="noreferrer">{t("框架官网")}</a>
             <a href="https://github.com/Xenotech-Studio/flops-agent" target="_blank" rel="noreferrer">GitHub</a>

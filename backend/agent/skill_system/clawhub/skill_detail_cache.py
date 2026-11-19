@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, cast
 
 import agent.skill_system.clawhub.client
 import agent.skill_system.clawhub.hot_cache
+from infra.time_policy import parse_instant
 
 logger = logging.getLogger(__name__)
 
@@ -192,13 +193,8 @@ def read_hit_count(redis_client: Any, *, site_key: str, slug: str) -> int:
 
 def _cache_entry_age_days(refreshed_at_iso: str) -> float:
     try:
-        raw = str(refreshed_at_iso or "").strip()
-        if raw.endswith("Z"):
-            raw = raw[:-1] + "+00:00"
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        delta = datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
+        dt = parse_instant(refreshed_at_iso)
+        delta = datetime.now(timezone.utc) - dt
         return max(0.0, delta.total_seconds() / 86400.0)
     except Exception:
         return 9999.0

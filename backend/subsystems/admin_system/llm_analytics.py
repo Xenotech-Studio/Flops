@@ -14,11 +14,11 @@ import math
 import threading
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable, DefaultDict, Dict, Iterable, List, Mapping, Optional, Tuple, cast
 
 from infra.sqlite import get_conn
-from infra.time_policy import parse_instant
+from infra.time_policy import DEFAULT_USER_TIME_ZONE, normalize_time_zone, parse_instant, zone_for
 
 
 # Freshness is deliberately short, but the snapshot itself lives longer in
@@ -32,7 +32,6 @@ _DONE_PROGRESS_TTL_SECONDS = 30
 _PROGRESS_UPDATE_MIN_INTERVAL_SECONDS = 0.25
 _SCAN_COUNT = 2_000
 _MGET_BATCH = 500
-_LOCAL_TZ = timezone(timedelta(hours=8))
 _LAYER_PATHS: Tuple[Tuple[str, str], ...] = (
     ("system", "soul"), ("system", "memory"), ("system", "platform"),
     ("system", "runtime"), ("system", "skills"),
@@ -43,15 +42,21 @@ _LAYER_PATHS: Tuple[Tuple[str, str], ...] = (
     ("root", "wire_overhead_estimate"),
 )
 _cache_lock = threading.Lock()
-_cache: Dict[Tuple[int, str], Tuple[float, Dict[str, Any]]] = {}
+_cache: Dict[Tuple[int, str, str], Tuple[float, Dict[str, Any]]] = {}
 
 
-def _persistent_cache_key(days: int, model_filter: str) -> str:
+def _persistent_cache_key(
+    days: int,
+    model_filter: str,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
+) -> str:
     """A shared key without putting a potentially arbitrary query value in Redis."""
     model_digest = hashlib.sha256(model_filter.encode("utf-8")).hexdigest()[:16]
-    # v2 adds available_models; old v1 snapshots deliberately cannot make the
-    # selector stable after a filtered response.
-    return f"admin:llm_analytics:v2:{days}:{model_digest}"
+    normalized_zone = normalize_time_zone(time_zone)
+    zone_digest = hashlib.sha256(normalized_zone.encode("utf-8")).hexdigest()[:12]
+    # v3 isolates calendar-day rollups by viewer timezone. Old v1/v2 snapshots
+    # cannot be reused because their day labels were fixed to UTC+08:00.
+    return f"admin:llm_analytics:v3:{days}:{model_digest}:{zone_digest}"
 
 
 def _persistent_lock_key(cache_key: str) -> str:
@@ -105,7 +110,7 @@ def _write_persistent_snapshot(redis_client: Any, cache_key: str, payload: Dict[
         return
 
 
-def _remember_local(key: Tuple[int, str], payload: Dict[str, Any]) -> None:
+def _remember_local(key: Tuple[int, str, str], payload: Dict[str, Any]) -> None:
     with _cache_lock:
         _cache[key] = (time.monotonic(), payload)
 
@@ -151,12 +156,18 @@ def _write_progress(redis_client: Any, progress_key: str, payload: Dict[str, Any
         return
 
 
-def get_llm_analytics_progress(redis_client: Any, days: int = 7, model_filter: str = "") -> Dict[str, Any]:
+def get_llm_analytics_progress(
+    redis_client: Any,
+    days: int = 7,
+    model_filter: str = "",
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
+) -> Dict[str, Any]:
     """Read the current per-query progress record, without inspecting messages."""
     days = max(1, min(int(days), 31))
     model_filter = str(model_filter or "").strip()
+    time_zone = normalize_time_zone(time_zone)
     try:
-        raw = redis_client.get(_progress_key(_persistent_cache_key(days, model_filter)))
+        raw = redis_client.get(_progress_key(_persistent_cache_key(days, model_filter, time_zone)))
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
         payload = json.loads(raw) if isinstance(raw, str) else None
@@ -243,9 +254,14 @@ def _aggregate(
     days: int,
     model_filter: str,
     progress_callback: Optional[Callable[[int, Optional[int], int, int, bool], None]] = None,
+    *,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    now = datetime.now(_LOCAL_TZ)
-    start = now - timedelta(days=days)
+    time_zone = normalize_time_zone(time_zone)
+    local_zone = zone_for(time_zone)
+    current = parse_instant(now).astimezone(local_zone) if now is not None else datetime.now(local_zone)
+    start = current - timedelta(days=days)
     start_ts = start.timestamp()
     all_llm = 0
     in_range_llm = 0
@@ -317,7 +333,7 @@ def _aggregate(
                 if model_filter and model != model_filter:
                     continue
                 in_range_llm += 1
-                day = datetime.fromtimestamp(timestamp, _LOCAL_TZ).strftime("%Y-%m-%d")
+                day = datetime.fromtimestamp(timestamp, local_zone).strftime("%Y-%m-%d")
                 row = model_rows[model]
                 row["requests"] += 1
                 daily[day]["requests"] += 1
@@ -402,7 +418,13 @@ def _aggregate(
     # Sort by prompt volume (the most useful cost proxy), not by an identifier.
     models.sort(key=lambda item: (-item["avg_prompt_tokens"] * item["requests"], item["model"]))
     return {
-        "range": {"days": days, "start": start.isoformat(), "end": now.isoformat(), "model": model_filter or None},
+        "range": {
+            "days": days,
+            "start": start.isoformat(),
+            "end": current.isoformat(),
+            "model": model_filter or None,
+            "time_zone": time_zone,
+        },
         "overview": {
             "requests": in_range_llm, "telemetry_requests": telemetry_count,
             "telemetry_coverage": _round(telemetry_count / in_range_llm if in_range_llm else 0.0, 5),
@@ -430,7 +452,8 @@ def _refresh_snapshot(
     redis_client: Any,
     days: int,
     model_filter: str,
-    local_key: Tuple[int, str],
+    time_zone: str,
+    local_key: Tuple[int, str, str],
     persistent_key: str,
     lock_key: str,
 ) -> Dict[str, Any]:
@@ -466,7 +489,13 @@ def _refresh_snapshot(
         }, done=done)
 
     try:
-        answer = _aggregate(redis_client, days, model_filter, progress_callback=report_progress)
+        answer = _aggregate(
+            redis_client,
+            days,
+            model_filter,
+            progress_callback=report_progress,
+            time_zone=time_zone,
+        )
         _remember_local(local_key, answer)
         _write_persistent_snapshot(redis_client, persistent_key, answer)
         return answer
@@ -483,7 +512,8 @@ def _start_background_refresh(
     redis_client: Any,
     days: int,
     model_filter: str,
-    local_key: Tuple[int, str],
+    time_zone: str,
+    local_key: Tuple[int, str, str],
     persistent_key: str,
     lock_key: str,
 ) -> None:
@@ -491,14 +521,20 @@ def _start_background_refresh(
     # page.  The Redis NX lock makes this single-flight across reload workers.
     worker = threading.Thread(
         target=_refresh_snapshot,
-        args=(redis_client, days, model_filter, local_key, persistent_key, lock_key),
+        args=(redis_client, days, model_filter, time_zone, local_key, persistent_key, lock_key),
         name="llm-analytics-refresh",
         daemon=True,
     )
     worker.start()
 
 
-def get_llm_analytics(redis_client: Any, days: int = 7, model_filter: str = "", force: bool = False) -> Dict[str, Any]:
+def get_llm_analytics(
+    redis_client: Any,
+    days: int = 7,
+    model_filter: str = "",
+    force: bool = False,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
+) -> Dict[str, Any]:
     """Return an aggregate-only snapshot without repeatedly SCANing Redis.
 
     Call this from a thread, not an ASGI loop.  Fresh snapshots use the local
@@ -508,8 +544,9 @@ def get_llm_analytics(redis_client: Any, days: int = 7, model_filter: str = "", 
     """
     days = max(1, min(int(days), 31))
     model_filter = str(model_filter or "").strip()
-    local_key = (days, model_filter)
-    persistent_key = _persistent_cache_key(days, model_filter)
+    time_zone = normalize_time_zone(time_zone)
+    local_key = (days, model_filter, time_zone)
+    persistent_key = _persistent_cache_key(days, model_filter, time_zone)
     lock_key = _persistent_lock_key(persistent_key)
     now_monotonic = time.monotonic()
 
@@ -532,7 +569,7 @@ def get_llm_analytics(redis_client: Any, days: int = 7, model_filter: str = "", 
             refreshing = _try_acquire_refresh_lock(redis_client, lock_key)
             if refreshing:
                 _start_background_refresh(
-                    redis_client, days, model_filter, local_key, persistent_key, lock_key
+                    redis_client, days, model_filter, time_zone, local_key, persistent_key, lock_key
                 )
             return _with_cache_info(
                 payload, tier="redis", age_seconds=age, stale=True, refreshing=refreshing
@@ -561,7 +598,7 @@ def get_llm_analytics(redis_client: Any, days: int = 7, model_filter: str = "", 
     # If Redis locking itself is unavailable, retain the previous behaviour:
     # a successful request still returns a result instead of failing closed.
     answer = _refresh_snapshot(
-        redis_client, days, model_filter, local_key, persistent_key,
+        redis_client, days, model_filter, time_zone, local_key, persistent_key,
         lock_key if lock_acquired else "",
     )
     return _with_cache_info(answer, tier="cold", age_seconds=0)

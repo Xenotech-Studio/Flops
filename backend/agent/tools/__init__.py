@@ -19,6 +19,7 @@ import json  # pyright: ignore[reportUnusedImport]
 import logging
 import os
 from infra.paths import logs_dir
+from infra.time_policy import get_user_time_zone
 import re  # pyright: ignore[reportUnusedImport]
 from typing import Any, Dict, cast
 
@@ -395,6 +396,31 @@ get_lunar_calendar_handler = None
 memory_recall_handler = None
 
 
+def _tool_time_zone(ctx: ToolContext) -> str:
+    """Resolve the caller's persisted preference without process-global state."""
+    return get_user_time_zone(redis_client_user, ctx.user_id)
+
+
+async def _u_get_current_time(_arguments: Dict[str, Any], ctx: ToolContext) -> Any:
+    return await get_current_time_handler(time_zone=_tool_time_zone(ctx))
+
+
+async def _u_get_moon_phase(arguments: Dict[str, Any], ctx: ToolContext) -> Any:
+    safe_arguments = dict(arguments)
+    safe_arguments.pop("time_zone", None)
+    return await get_moon_phase_handler(
+        **safe_arguments, time_zone=_tool_time_zone(ctx)
+    )
+
+
+async def _u_get_weather(arguments: Dict[str, Any], ctx: ToolContext) -> Any:
+    safe_arguments = dict(arguments)
+    safe_arguments.pop("time_zone", None)
+    return await get_weather_handler(
+        **safe_arguments, time_zone=_tool_time_zone(ctx)
+    )
+
+
 # ── 工具 schema 常量：随各自 handler 模块，这里仅 import + register ──
 from agent.tools.navigation import (
     TOOL_OPEN_TOOL_PACKAGES,
@@ -634,7 +660,9 @@ def init_tool_registry():
 
     # 注册通用工具（/tools/general 路径）
     register_tool("/tools/general", "get_current_time", TOOL_GET_CURRENT_TIME, get_current_time_handler)  # pyright: ignore[reportUnknownArgumentType]
+    register_unified_handler("/tools/general", "get_current_time", _u_get_current_time)
     register_tool("/tools/astro", "get_moon_phase", TOOL_GET_MOON_PHASE, get_moon_phase_handler)
+    register_unified_handler("/tools/astro", "get_moon_phase", _u_get_moon_phase)
     
     # 新系统：不再注册 exit_tool_package / enter_tool_package
     
@@ -659,6 +687,7 @@ def init_tool_registry():
 
     # 天气查询：覆盖 Open-Meteo 能力（当前、历史、预报；按日/按小时；可指定变量）
     register_tool("/tools/general", "get_weather", TOOL_GET_WEATHER, get_weather_handler)  # pyright: ignore[reportUnknownArgumentType]
+    register_unified_handler("/tools/general", "get_weather", _u_get_weather)
 
     # 农历（阴历）日历：公历与农历互转、某年春节/端午/中秋等公历日期（需 pip install zhdate）
     register_tool("/tools/general", "get_lunar_calendar", TOOL_GET_LUNAR_CALENDAR, get_lunar_calendar_handler)  # pyright: ignore[reportUnknownArgumentType]

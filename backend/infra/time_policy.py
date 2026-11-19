@@ -54,7 +54,7 @@ def utc_now() -> datetime:
 
 def utc_iso(value: datetime | None = None, *, timespec: str = "microseconds") -> str:
     """Encode an absolute instant with an explicit UTC offset (``Z``)."""
-    current = (value or utc_now()).astimezone(timezone.utc)
+    current = parse_instant(value) if value is not None else utc_now()
     text = current.isoformat() if timespec == "auto" else current.isoformat(timespec=timespec)
     return text.replace("+00:00", "Z")
 
@@ -131,7 +131,7 @@ def set_user_time_zone(redis_client: Any, user_id: str, time_zone: Any) -> str:
 
 def user_local_date(redis_client: Any, user_id: str, now: datetime | None = None) -> date:
     """Calendar-day boundary for user-scoped features such as daily memory."""
-    instant = (now or utc_now()).astimezone(timezone.utc)
+    instant = parse_instant(now) if now is not None else utc_now()
     return instant.astimezone(zone_for(get_user_time_zone(redis_client, user_id))).date()
 
 

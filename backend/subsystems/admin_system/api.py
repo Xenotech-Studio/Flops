@@ -62,6 +62,7 @@ def get_current_user_id(
     )
 from agent.conversation_system.data import hybrid_store
 from agent.conversation_system.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
+from infra.time_policy import get_user_time_zone
 from subsystems.admin_system.llm_analytics import get_llm_analytics, get_llm_analytics_progress
 
 router = APIRouter()
@@ -286,7 +287,10 @@ async def admin_llm_analytics(
     """
     if user_id not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    return await asyncio.to_thread(get_llm_analytics, redis_client_user, days, model, refresh)
+    time_zone = get_user_time_zone(redis_client_user, user_id)
+    return await asyncio.to_thread(
+        get_llm_analytics, redis_client_user, days, model, refresh, time_zone
+    )
 
 
 @router.get("/api/admin/llm-analytics/progress")
@@ -298,7 +302,10 @@ async def admin_llm_analytics_progress(
     """Short-lived progress for the matching numeric analytics aggregation."""
     if user_id not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
-    return await asyncio.to_thread(get_llm_analytics_progress, redis_client_user, days, model)
+    time_zone = get_user_time_zone(redis_client_user, user_id)
+    return await asyncio.to_thread(
+        get_llm_analytics_progress, redis_client_user, days, model, time_zone
+    )
 
 
 @router.get("/api/admin/users")

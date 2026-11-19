@@ -3,18 +3,13 @@ import { createPortal } from 'react-dom';
 import { ChevronRight, Clock, Folder, ListTodo, Plus, X } from 'lucide-react';
 import { fetchUserProjects, taskApi } from '../flowtaskCoreInit.js';
 import { ContextMenu } from '../flowtask-core';
+import { parseUserInstantEpoch } from '../utils/userTime.js';
 
 /** lastediteddatetime（ISO 字符串或时间戳）→ 中文相对时间（如"3 天前"）。无法解析返回空串。 */
 function formatRelativeTime(raw) {
   if (raw == null || raw === '') return '';
-  let ms;
-  if (typeof raw === 'number') {
-    ms = raw < 1e12 ? raw * 1000 : raw; // 秒 vs 毫秒启发式
-  } else {
-    const parsed = Date.parse(String(raw));
-    if (Number.isNaN(parsed)) return '';
-    ms = parsed;
-  }
+  const ms = parseUserInstantEpoch(raw);
+  if (Number.isNaN(ms)) return '';
   let diff = Date.now() - ms;
   if (diff < 0) diff = 0;
   const min = Math.floor(diff / 60000);

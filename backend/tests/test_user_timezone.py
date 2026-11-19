@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import asyncio
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -19,8 +20,12 @@ from infra.time_policy import (
     set_user_time_zone,
     user_local_date,
 )
-from agent.tools.flowtask.tools import filter_tasks_by_date
+from agent.tools.flowtask.tools import _compact_datetime_display, filter_tasks_by_date
 from agent.tools.flowtask.layout_model import timestamp as layout_timestamp
+from agent import tools as tool_package
+from agent.tools.general import tools as general_tools
+from agent.tools.flowdoc.tools import _compact_updated_at_ms
+from agent.tools.registry import ToolContext
 from agent.identity_system.storage import apply_conversation_impression_segment
 from subsystems.user_prefs_system import api as prefs_api
 
@@ -83,6 +88,9 @@ def test_daily_memory_boundary_uses_the_users_iana_setting_not_host_timezone() -
     moment = datetime(2026, 1, 1, 7, 30, tzinfo=timezone.utc)
     assert user_local_date(database, "shanghai", moment).isoformat() == "2026-01-01"
     assert user_local_date(database, "los-angeles", moment).isoformat() == "2025-12-31"
+    # Optional clocks supplied without an offset follow the same legacy
+    # Shanghai contract as persisted historic values.
+    assert user_local_date(database, "los-angeles", datetime(2026, 1, 1, 0, 30)).isoformat() == "2025-12-31"
 
 
 def test_agent_flowtask_date_filter_uses_the_requested_users_calendar_day() -> None:
@@ -101,6 +109,7 @@ def test_layout_preserves_a_viewers_explicit_offset_but_legacy_values_use_shangh
     assert layout_timestamp("2026-01-01T00:00:00", day=True) == datetime(
         2026, 1, 1, tzinfo=timezone.utc,
     ).timestamp() - 8 * 3600
+    assert _compact_datetime_display("2026-01-01T00:30:00") == "2026-01-01 00:30:00+08:00"
 
 
 def test_conversation_impressions_write_utc_and_read_legacy_naive_as_shanghai() -> None:
@@ -116,3 +125,74 @@ def test_conversation_impressions_write_utc_and_read_legacy_naive_as_shanghai() 
     )
     stored = database.values["conversation:alice:conversation"]
     assert '"ended_at": "2025-12-31T16:30:00.000000Z"' in stored
+
+
+def _tool_context(user_id: str, function_name: str, domain: str) -> ToolContext:
+    return ToolContext(
+        user_id=user_id,
+        conversation_id="timezone-test",
+        function_name=function_name,
+        tool_domains=[domain],
+    )
+
+
+def test_current_time_tool_uses_the_authenticated_users_zone(monkeypatch) -> None:
+    database = MemoryRedis()
+    set_user_time_zone(database, "shanghai", "Asia/Shanghai")
+    set_user_time_zone(database, "los-angeles", "America/Los_Angeles")
+    monkeypatch.setattr(tool_package, "redis_client_user", database)
+    moment = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(general_tools, "utc_now", lambda: moment)
+
+    shanghai = asyncio.run(tool_package._u_get_current_time(
+        {}, _tool_context("shanghai", "get_current_time", "/tools/general")
+    ))
+    los_angeles = asyncio.run(tool_package._u_get_current_time(
+        {}, _tool_context("los-angeles", "get_current_time", "/tools/general")
+    ))
+    assert shanghai["result"] == "2026-07-01T20:00:00+08:00"
+    assert los_angeles["result"] == "2026-07-01T05:00:00-07:00"
+
+
+def test_weather_day_boundary_uses_the_authenticated_users_zone(monkeypatch) -> None:
+    database = MemoryRedis()
+    set_user_time_zone(database, "shanghai", "Asia/Shanghai")
+    set_user_time_zone(database, "los-angeles", "America/Los_Angeles")
+    monkeypatch.setattr(tool_package, "redis_client_user", database)
+    monkeypatch.setattr(
+        general_tools,
+        "utc_now",
+        lambda: datetime(2026, 1, 1, 7, 30, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(general_tools, "_resolve_location", lambda **_kwargs: (1.0, 2.0, "test"))
+    calls: list[str] = []
+
+    def archive(*_args, **_kwargs):
+        calls.append("archive")
+        return {"daily": {"time": []}}
+
+    def forecast(*_args, **_kwargs):
+        calls.append("forecast")
+        return {"daily": {"time": []}}
+
+    monkeypatch.setattr(general_tools, "_fetch_archive", archive)
+    monkeypatch.setattr(general_tools, "_fetch_forecast_range", forecast)
+    arguments = {
+        "latitude": 1.0,
+        "longitude": 2.0,
+        "start_date": "2025-12-31",
+        "end_date": "2025-12-31",
+    }
+    asyncio.run(tool_package._u_get_weather(
+        arguments, _tool_context("los-angeles", "get_weather", "/tools/general")
+    ))
+    asyncio.run(tool_package._u_get_weather(
+        arguments, _tool_context("shanghai", "get_weather", "/tools/general")
+    ))
+    assert calls == ["forecast", "archive"]
+
+
+def test_flowdoc_tree_timestamp_is_rendered_in_the_viewers_zone() -> None:
+    epoch_ms = int(datetime(2026, 1, 1, 7, 30, tzinfo=timezone.utc).timestamp() * 1000)
+    assert _compact_updated_at_ms(epoch_ms, "Asia/Shanghai") == "2026-01-01T15:30+08:00"
+    assert _compact_updated_at_ms(epoch_ms, "America/Los_Angeles") == "2025-12-31T23:30-08:00"

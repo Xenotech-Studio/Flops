@@ -1,4 +1,4 @@
-"""用量端点：当前用户按 UTC 日历日聚合的用量与预估费用（本地价目表）。"""
+"""Usage endpoint grouped by the current user's persisted IANA timezone."""
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -16,7 +16,7 @@ async def get_user_usage_summary(
     user_id: str = Depends(get_current_user_id),
     days: int = Query(90, ge=1, le=366),
 ) -> Dict[str, Any]:
-    """当前用户按 UTC 日历日聚合的用量与预估费用（本地价目表），用于 Web 端统计。"""
+    """当前用户按其 IANA 时区日历日聚合的用量与预估费用（本地价目表）。"""
     if not redis_clients.redis_client_user:
         raise HTTPException(status_code=503, detail="Redis not ready")
     return fetch_user_usage_summary(redis_clients.redis_client_user, user_id, days)

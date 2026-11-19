@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pencil } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { formatUserDateTime } from '../utils/userTime.js';
 import './Devices.css';
 
 const API_BASE = '/api';
@@ -39,18 +41,15 @@ function formatCoreVersion(raw) {
   return null;
 }
 
-function formatTime(raw) {
-  if (!raw) return '—';
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return String(raw);
-  return date.toLocaleString('zh-CN', {
+function formatTime(raw, timeZone) {
+  return formatUserDateTime(raw, timeZone, {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-  });
+  }) || (raw ? String(raw) : '—');
 }
 
 /** @param {unknown} raw */
@@ -76,6 +75,7 @@ function normalizeWorkspaceSkills(raw) {
  */
 export function DevicesSettingsPanel() {
   const { getAuthHeaders } = useAuthContext();
+  const { timeZone } = useDisplaySettings();
   const [devices, setDevices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -223,7 +223,7 @@ export function DevicesSettingsPanel() {
             在线：<strong>{onlineDevices.length}</strong> / 总计：<strong>{devices.length}</strong>
           </div>
           <div className="devices-toolbar-right">
-            <span>更新时间：{lastUpdatedAt ? formatTime(lastUpdatedAt) : '—'}</span>
+            <span>更新时间：{lastUpdatedAt ? formatTime(lastUpdatedAt, timeZone) : '—'}</span>
             <button type="button" onClick={() => loadDevices()} className="devices-btn">
               刷新
             </button>
@@ -328,7 +328,7 @@ export function DevicesSettingsPanel() {
                             </div>
                             <div className="device-card-meta-row">
                               <dt>heartbeat</dt>
-                              <dd>{formatTime(device.last_heartbeat_at)}</dd>
+                              <dd>{formatTime(device.last_heartbeat_at, timeZone)}</dd>
                             </div>
                             <div className="device-card-meta-row device-card-meta-row--stretch">
                               <dt>workspace</dt>

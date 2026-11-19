@@ -22,6 +22,8 @@ import AdminLlmAnalytics from '../components/AdminLlmAnalytics.jsx';
 import AdminMobileDisclosure from '../components/AdminMobileDisclosure.jsx';
 import AdminContextWindowQuery from '../components/AdminContextWindowQuery.jsx';
 import ContextWindow from '../components/ContextWindow.jsx';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { formatUserDateTime, parseUserInstantEpoch } from '../utils/userTime.js';
 import { ADMIN_USER_IDS } from '../constants.js';
 import './Admin.css';
 
@@ -436,7 +438,7 @@ function VisionTestAdaptiveSubcall({ subcall }) {
 }
 
 /** 测试按钮 hover：列出各分项的最后测试时间，未测过的标注「未测」 */
-function visionTestModelLastTestedTitle(row) {
+function visionTestModelLastTestedTitle(row, timeZone) {
   if (!row) return '';
   const branches = [
     ['基本', row.basic_text_updated_at],
@@ -448,14 +450,10 @@ function visionTestModelLastTestedTitle(row) {
   ];
   const fmt = (iso) => {
     if (!iso) return '未测';
-    try {
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return iso;
-      const pad = (n) => String(n).padStart(2, '0');
-      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    } catch {
-      return iso;
-    }
+    return formatUserDateTime(iso, timeZone, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }) || iso;
   };
   const lines = branches.map(([label, iso]) => `${label}：${fmt(iso)}`);
   const anyTested = branches.some(([, iso]) => !!iso);
@@ -1300,6 +1298,7 @@ function Admin() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, token, getAuthHeaders, logout, checkAuth } = useAuthContext();
+  const { timeZone } = useDisplaySettings();
   const initialFromUrlRef = useRef();
   if (initialFromUrlRef.current === undefined) {
     initialFromUrlRef.current = getInitialAdminStateFromUrl();
@@ -3000,9 +2999,7 @@ function Admin() {
         'Content-Type': 'application/json',
       };
       // 同一次点击 = 同一个 click_batch_id；后端用它当 llm_logs 子目录名，把这一次的 6 个分项归档到一起。
-      const now = new Date();
-      const pad2 = (n) => String(n).padStart(2, '0');
-      const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+      const stamp = new Date().toISOString().slice(0, 16).replace(/\D/g, '');
       const safeModelId = id.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '');
       const clickBatchId = `${safeModelId}_${stamp}`;
       const baseBody = {
@@ -3095,9 +3092,7 @@ function Admin() {
         ...getAuthHeaders(),
         'Content-Type': 'application/json',
       };
-      const now = new Date();
-      const pad2 = (n) => String(n).padStart(2, '0');
-      const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+      const stamp = new Date().toISOString().slice(0, 16).replace(/\D/g, '');
       const safeModelId = id.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '');
       const clickBatchId = `${safeModelId}_${stamp}_${testKind}`;
       // 只把该分支变 loading，其它分支保留旧值；整行 status 也维持 done（如果之前是 done）。
@@ -3264,7 +3259,7 @@ function Admin() {
   };
 
   const formatDate = (dateString) => {
-    return new Date(dateString).toLocaleString('zh-CN', {
+    return formatUserDateTime(dateString, timeZone, {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
@@ -5012,7 +5007,7 @@ function Admin() {
                                     className="admin-vision-test-run-btn"
                                     onClick={() => runVisionTestsParallelForModel(mid)}
                                     disabled={st?.status === 'loading'}
-                                    title={visionTestModelLastTestedTitle(row)}
+                                    title={visionTestModelLastTestedTitle(row, timeZone)}
                                   >
                                     {st?.status === 'loading' ? '测试中…' : '测试'}
                                   </button>
@@ -6014,7 +6009,7 @@ function Admin() {
                  放在 .admin-content-body 内部——通用规则 `.admin-content-body > * { flex:1 }`
                  给它列方向高度，内容从上往下排；放在 body 外面会被 body 的 flex:1 挤到底。 */}
             {activeTab === 'server' && (
-              <ServerManagementPanel getAuthHeaders={getAuthHeaders} />
+              <ServerManagementPanel getAuthHeaders={getAuthHeaders} timeZone={timeZone} />
             )}
           </div>
         )}
@@ -6760,7 +6755,7 @@ function FlopsHubAdminPanel({ getAuthHeaders }) {
 
 function humanizeUptimeFromIso(iso) {
   if (!iso) return '—';
-  const t = Date.parse(iso);
+  const t = parseUserInstantEpoch(iso);
   if (Number.isNaN(t)) return '—';
   const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
   if (sec < 60) return `${sec} 秒前上线`;
@@ -6774,16 +6769,14 @@ function humanizeUptimeFromIso(iso) {
   return `${day} 天 ${remHr} 小时前上线`;
 }
 
-function formatIsoLocal(iso) {
-  if (!iso) return '—';
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return iso;
-  const d = new Date(t);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+function formatIsoLocal(iso, timeZone) {
+  return formatUserDateTime(iso, timeZone, {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }) || (iso || '—');
 }
 
-function ServerManagementPanel({ getAuthHeaders }) {
+function ServerManagementPanel({ getAuthHeaders, timeZone }) {
   const [info, setInfo] = useState(null);
   const [infoErr, setInfoErr] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -6852,7 +6845,7 @@ function ServerManagementPanel({ getAuthHeaders }) {
           </div>
           <div className="admin-sm-status-cell">
             <div className="admin-sm-status-label">本 worker 启动于</div>
-            <div className="admin-sm-status-value">{formatIsoLocal(info?.started_at)}</div>
+            <div className="admin-sm-status-value">{formatIsoLocal(info?.started_at, timeZone)}</div>
             <div className="admin-sm-status-sub">{uptimeStr}</div>
           </div>
           <div className="admin-sm-status-cell">
@@ -6866,7 +6859,7 @@ function ServerManagementPanel({ getAuthHeaders }) {
             <div className="admin-sm-status-label">最近一次手动热加载</div>
             {lastTrig ? (
               <>
-                <div className="admin-sm-status-value">{formatIsoLocal(lastTrig.triggered_at)}</div>
+                <div className="admin-sm-status-value">{formatIsoLocal(lastTrig.triggered_at, timeZone)}</div>
                 <div className="admin-sm-status-sub">by {lastTrig.triggered_by}</div>
               </>
             ) : (

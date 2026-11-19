@@ -1,27 +1,80 @@
-"""
-用户级 token 用量按日/按月聚合（Redis），供「每日用量、按月预估费用」统计。
-与单次对话 run 无关：每次聊天请求结束时把 **本次请求** 的 usage 快照累加到 UTC 日历日/月。
+"""User token usage grouped by the viewer's persisted IANA timezone.
+
+New writes are timestamped numeric events, so changing a preference can
+repartition them without retiming the underlying instant and DST-length days
+remain correct.  Historic v1 UTC-day aggregates are read and clearly marked;
+their lost per-request timestamps cannot be reconstructed safely.
 """
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+import uuid
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from agent.usage_system.metering import merge_usage_stats
+from infra.time_policy import get_user_time_zone, parse_instant, utc_now, zone_for
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
 
 USAGE_KEY_PREFIX = "flops_usage_v1"
+USAGE_EVENT_KEY_PREFIX = "flops_usage_v2:events"
+USAGE_EVENT_RETENTION_DAYS = 400
 
 
 def _day_key(user_id: str, date_str: str) -> str:
     return f"{USAGE_KEY_PREFIX}:day:{user_id}:{date_str}"
 
 
-def _month_key(user_id: str, month_str: str) -> str:
-    return f"{USAGE_KEY_PREFIX}:month:{user_id}:{month_str}"
+def _event_key(user_id: str) -> str:
+    return f"{USAGE_EVENT_KEY_PREFIX}:{user_id}"
+
+
+def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return cast(Dict[str, Any], value) if isinstance(value, dict) else None
+
+
+def _merge_stored_usage(existing: Optional[Dict[str, Any]], delta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge already-priced records without requiring today's mutable price table."""
+    out: Dict[str, Any] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "by_model": {},
+    }
+    for part in (existing, delta):
+        if not isinstance(part, dict):
+            continue
+        out["prompt_tokens"] += int(part.get("prompt_tokens") or 0)
+        out["completion_tokens"] += int(part.get("completion_tokens") or 0)
+        out["total_tokens"] += int(part.get("total_tokens") or 0)
+        out["estimated_cost_usd"] += float(part.get("estimated_cost_usd") or 0)
+        by_model = part.get("by_model")
+        if not isinstance(by_model, dict):
+            continue
+        for model_id, raw_model in cast(Dict[str, Any], by_model).items():
+            if not isinstance(raw_model, dict):
+                continue
+            model_usage = cast(Dict[str, Any], raw_model)
+            model = out["by_model"].setdefault(
+                str(model_id),
+                {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0},
+            )
+            model["prompt_tokens"] += int(model_usage.get("prompt_tokens") or 0)
+            model["completion_tokens"] += int(model_usage.get("completion_tokens") or 0)
+            model["estimated_cost_usd"] += float(model_usage.get("estimated_cost_usd") or 0)
+    out["estimated_cost_usd"] = round(float(out["estimated_cost_usd"]), 8)
+    for model in out["by_model"].values():
+        model["estimated_cost_usd"] = round(float(model["estimated_cost_usd"]), 8)
+    return out
 
 
 def accumulate_user_usage_for_request(
@@ -29,10 +82,12 @@ def accumulate_user_usage_for_request(
     user_id: str,
     model_price_reference: Dict[str, Any],
     request_delta: Optional[Dict[str, Any]],
+    *,
+    now: Optional[datetime] = None,
 ) -> None:
     """
-    将单次 HTTP 聊天请求产生的用量（与 usage_runs[].usage 一致）累加到用户按日、按月键。
-    使用 UTC 日期边界。
+    Persist one timestamped numeric usage event. Calendar grouping happens on
+    read through the user's current IANA timezone.
     """
     if not redis_client or not user_id or not request_delta:
         return
@@ -41,46 +96,48 @@ def accumulate_user_usage_for_request(
     if pt == 0 and ct == 0:
         return
 
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    month_str = date_str[:7]
-
-    for key_suffix, existing_raw in (
-        (_day_key(user_id, date_str), redis_client.get(_day_key(user_id, date_str))),
-        (_month_key(user_id, month_str), redis_client.get(_month_key(user_id, month_str))),
-    ):
-        existing = None
-        if existing_raw:
-            try:
-                if isinstance(existing_raw, bytes):
-                    existing_raw = existing_raw.decode("utf-8", errors="replace")
-                existing = json.loads(existing_raw)
-            except Exception:
-                existing = None
-        merged = merge_usage_stats(existing, request_delta, model_price_reference)
-        redis_client.set(key_suffix, json.dumps(merged))
+    instant = parse_instant(now) if now is not None else utc_now()
+    priced_delta = merge_usage_stats(None, request_delta, model_price_reference)
+    event = {
+        "id": uuid.uuid4().hex,
+        "at": instant.isoformat().replace("+00:00", "Z"),
+        "usage": priced_delta,
+    }
+    member = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    redis_client.zadd(_event_key(user_id), {member: instant.timestamp()})
+    redis_client.zremrangebyscore(
+        _event_key(user_id),
+        "-inf",
+        (instant - timedelta(days=USAGE_EVENT_RETENTION_DAYS)).timestamp(),
+    )
 
 
 def fetch_user_usage_summary(
-    redis_client: "Optional[SyncRedisLike]", user_id: str, days: int
+    redis_client: "Optional[SyncRedisLike]", user_id: str, days: int, *, now: Optional[datetime] = None
 ) -> Dict[str, Any]:
     """
-    返回最近 days 个 UTC 日历日（含今天）的每日用量；并按月汇总（仅该时间窗内）。
+    Return the latest ``days`` user-local calendar days and their month totals.
     """
     days = max(1, min(int(days), 366))
     if not redis_client or not user_id:
         return {
-            "timezone_note": "Dates use UTC calendar boundaries.",
+            "time_zone": "Asia/Shanghai",
+            "timezone_note": "Dates use the user's IANA timezone.",
+            "includes_legacy_utc_aggregates": False,
             "pricing_note": "estimated_cost_usd uses local MODEL_PRICE_REFERENCE; not actual billing.",
             "daily": [],
             "monthly_totals": [],
         }
 
-    end = datetime.now(timezone.utc).date()
+    instant = parse_instant(now) if now is not None else utc_now()
+    time_zone = get_user_time_zone(redis_client, user_id)
+    zone = zone_for(time_zone)
+    end = instant.astimezone(zone).date()
     daily: List[Dict[str, Any]] = []
+    rows_by_date: Dict[str, Dict[str, Any]] = {}
     for i in range(days):
         d = end - timedelta(days=i)
         ds = d.isoformat()
-        k = _day_key(user_id, ds)
         row: Dict[str, Any] = {
             "date": ds,
             "prompt_tokens": 0,
@@ -90,23 +147,49 @@ def fetch_user_usage_summary(
             "by_model": {},
             "has_data": False,
         }
-        if redis_client.exists(k):
-            try:
-                raw = redis_client.get(k)
-                if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8", errors="replace")
-                data = json.loads(raw)
-                if isinstance(data, dict):
-                    data = cast(Dict[str, Any], data)
-                    row["prompt_tokens"] = int(data.get("prompt_tokens") or 0)
-                    row["completion_tokens"] = int(data.get("completion_tokens") or 0)
-                    row["total_tokens"] = int(data.get("total_tokens") or 0)
-                    row["estimated_cost_usd"] = round(float(data.get("estimated_cost_usd") or 0), 8)
-                    row["by_model"] = data.get("by_model") if isinstance(data.get("by_model"), dict) else {}
-                    row["has_data"] = True
-            except Exception:
-                pass
+        rows_by_date[ds] = row
         daily.append(row)
+
+    # Query slightly wider than the requested local-date range, then assign
+    # each absolute event through the user's current IANA zone. This handles
+    # non-hour offsets and 23/25-hour DST days without trusting process TZ.
+    lower = (instant - timedelta(days=days + 2)).timestamp()
+    upper = (instant + timedelta(days=2)).timestamp()
+    raw_events: List[Any]
+    try:
+        raw_events = cast(List[Any], redis_client.zrangebyscore(_event_key(user_id), lower, upper))
+    except Exception:
+        raw_events = []
+    for raw_event in raw_events:
+        event = _decode_json(raw_event)
+        if not event or not isinstance(event.get("usage"), dict):
+            continue
+        try:
+            ds = parse_instant(event.get("at")).astimezone(zone).date().isoformat()
+        except (TypeError, ValueError, OSError, OverflowError):
+            continue
+        event_row = rows_by_date.get(ds)
+        if event_row is None:
+            continue
+        merged = _merge_stored_usage(
+            event_row if event_row["has_data"] else None,
+            cast(Dict[str, Any], event["usage"]),
+        )
+        event_row.update(merged)
+        event_row["has_data"] = True
+
+    # v1 had only UTC-day totals, so its precise local-day allocation is
+    # irrecoverable. Preserve every total on its historic label and expose the
+    # limitation instead of rewriting or guessing across adjacent days.
+    includes_legacy = False
+    for ds, row in rows_by_date.items():
+        legacy = _decode_json(redis_client.get(_day_key(user_id, ds)))
+        if legacy is None:
+            continue
+        includes_legacy = True
+        merged = _merge_stored_usage(row if row["has_data"] else None, legacy)
+        row.update(merged)
+        row["has_data"] = True
     daily.reverse()
 
     monthly_map: Dict[str, Dict[str, Any]] = {}
@@ -130,7 +213,12 @@ def fetch_user_usage_summary(
         row["estimated_cost_usd"] = round(float(row.get("estimated_cost_usd") or 0), 8)
 
     return {
-        "timezone_note": "Dates use UTC calendar boundaries.",
+        "time_zone": time_zone,
+        "timezone_note": (
+            "Dates use the user's IANA timezone. Historic v1 totals retain their original UTC-day labels."
+            if includes_legacy else "Dates use the user's IANA timezone."
+        ),
+        "includes_legacy_utc_aggregates": includes_legacy,
         "pricing_note": "estimated_cost_usd uses local MODEL_PRICE_REFERENCE; not actual billing.",
         "daily": daily,
         "monthly_totals": monthly_totals,

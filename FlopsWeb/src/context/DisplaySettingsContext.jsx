@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { normalizeUsageCurrencyMode } from '../constants/pricingDisplay.js';
 import {
@@ -12,6 +12,7 @@ import {
   resolveEffectiveTheme,
   writeStoredColorThemeMode,
 } from '../utils/colorTheme.js';
+import { setCurrentUserTimeZone } from '../utils/timeZoneState.js';
 
 const DisplaySettingsContext = createContext(null);
 
@@ -53,27 +54,43 @@ export function DisplaySettingsProvider({ children }) {
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [ttsAutoplay, setTtsAutoplayState] = useState(() => readCachedTtsAutoplay());
-  const [timeZone, setTimeZoneState] = useState(DEFAULT_TIME_ZONE);
+  const identity = String(token || '');
+  const [timeZoneRecord, setTimeZoneRecord] = useState({ identity: '', value: DEFAULT_TIME_ZONE });
   const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const prefsRequestRef = useRef(0);
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
+  const timeZone = timeZoneRecord.identity === identity ? timeZoneRecord.value : DEFAULT_TIME_ZONE;
+  // Shared cores read through a getter. Setting this before rendering children
+  // prevents one signed-in identity from seeing the prior identity's zone.
+  setCurrentUserTimeZone(timeZone);
 
   const fetchPrefs = useCallback(async () => {
+    const requestId = ++prefsRequestRef.current;
+    const requestIdentity = String(token || '');
     if (!token) {
       setShowTokenUsageInChatState(true);
       setHideShortThinkingState(true);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
       setTtsAutoplayState(readCachedTtsAutoplay());
-      setTimeZoneState(DEFAULT_TIME_ZONE);
+      setTimeZoneRecord({ identity: '', value: DEFAULT_TIME_ZONE });
       setPrefsLoaded(true);
       return;
     }
     setPrefsLoaded(false);
+    setTimeZoneRecord((previous) => (
+      previous.identity === requestIdentity
+        ? previous
+        : { identity: requestIdentity, value: DEFAULT_TIME_ZONE }
+    ));
     try {
       const headers = getAuthHeaders();
       const [prefsResponse, timeZoneResponse] = await Promise.all([
         fetch(API_PREFS, { headers }),
         fetch(API_TIME_ZONE, { headers }),
       ]);
+      if (requestId !== prefsRequestRef.current || identityRef.current !== requestIdentity) return;
       if (prefsResponse.ok) {
         const prefs = await prefsResponse.json();
         if (typeof prefs === 'object' && prefs !== null) {
@@ -100,12 +117,16 @@ export function DisplaySettingsProvider({ children }) {
       if (timeZoneResponse.ok) {
         const data = await timeZoneResponse.json();
         const next = validateTimeZone(data?.time_zone ?? data?.timeZone);
-        if (next) setTimeZoneState(next);
+        if (next && requestId === prefsRequestRef.current && identityRef.current === requestIdentity) {
+          setTimeZoneRecord({ identity: requestIdentity, value: next });
+        }
       }
     } catch {
       /* keep default */
     } finally {
-      setPrefsLoaded(true);
+      if (requestId === prefsRequestRef.current && identityRef.current === requestIdentity) {
+        setPrefsLoaded(true);
+      }
     }
   }, [token, getAuthHeaders]);
 
@@ -233,7 +254,8 @@ export function DisplaySettingsProvider({ children }) {
       const next = validateTimeZone(value);
       if (!next) throw new Error('请输入有效的 IANA 时区，例如 Asia/Shanghai。');
       const previous = timeZone;
-      setTimeZoneState(next);
+      const requestIdentity = identity;
+      setTimeZoneRecord({ identity: requestIdentity, value: next });
       if (!token) return next;
       try {
         const response = await fetch(API_TIME_ZONE, {
@@ -247,14 +269,18 @@ export function DisplaySettingsProvider({ children }) {
         }
         const saved = await response.json();
         const canonical = validateTimeZone(saved?.time_zone ?? saved?.timeZone);
-        if (canonical) setTimeZoneState(canonical);
+        if (canonical && identityRef.current === requestIdentity) {
+          setTimeZoneRecord({ identity: requestIdentity, value: canonical });
+        }
         return canonical || next;
       } catch (error) {
-        setTimeZoneState(previous);
+        if (identityRef.current === requestIdentity) {
+          setTimeZoneRecord({ identity: requestIdentity, value: previous });
+        }
         throw error;
       }
     },
-    [timeZone, token, getAuthHeaders],
+    [identity, timeZone, token, getAuthHeaders],
   );
 
   const resolvedColorTheme = useMemo(

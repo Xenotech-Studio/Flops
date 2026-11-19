@@ -3,6 +3,8 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { ToolBlockRenderer, ReadPagesNiceResult, FlowDocItemMetaProvider, deriveKAgentFromBlob, wrapKAgentForWire, base64ToBytes } from '../flops-chat-ui';
 import { getTransportPubkey, getStorage } from '../userSystem/index.js';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { civilDateParts, todayCivilDate } from '../flowtask-core';
 import '../flops-chat-ui/chat-ui.css';
 import './ToolTest.css';
 import { mergeToolResultChunk } from '../flops-chat-ui/utils/toolResultPatch.js';
@@ -2755,6 +2757,8 @@ function DevToolsTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebar
 
 function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSidebarWidth, onParamsResize }) {
   const stored = getStoredParams(toolName);
+  const { timeZone } = useDisplaySettings();
+  const today = civilDateParts(todayCivilDate(timeZone));
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
@@ -2763,15 +2767,15 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
   const streamedRequestJson = useStreamRequestJson(lastRequest, loading);
   const streamAcRef = useRef(null);
 
-  const [year, setYear] = useState(stored.year ?? new Date().getFullYear());
-  const [month, setMonth] = useState(stored.month ?? new Date().getMonth() + 1);
-  const [day, setDay] = useState(stored.day ?? new Date().getDate());
+  const [year, setYear] = useState(stored.year ?? today.year);
+  const [month, setMonth] = useState(stored.month ?? today.month);
+  const [day, setDay] = useState(stored.day ?? today.day);
   const [city, setCity] = useState(stored.city ?? '');
   const [startDate, setStartDate] = useState(stored.startDate ?? '');
   const [endDate, setEndDate] = useState(stored.endDate ?? '');
   const [solarDate, setSolarDate] = useState(stored.solarDate ?? '');
   const [festival, setFestival] = useState(stored.festival ?? '');
-  const [festivalYear, setFestivalYear] = useState(stored.festivalYear ?? new Date().getFullYear());
+  const [festivalYear, setFestivalYear] = useState(stored.festivalYear ?? today.year);
 
   useEffect(() => {
     setStoredParams(toolName, { year, month, day, city, startDate, endDate, solarDate, festival, festivalYear });
@@ -2823,7 +2827,7 @@ function GeneralAstroTestPanel({ domainPath, toolName, getAuthHeaders, paramsSid
       if (solarDate.trim()) args.solar_date = solarDate.trim();
       if (festival.trim()) {
         args.festival = festival.trim();
-        args.festival_year = Number(festivalYear) || new Date().getFullYear();
+        args.festival_year = Number(festivalYear) || today.year;
       }
       runTest(args);
     }

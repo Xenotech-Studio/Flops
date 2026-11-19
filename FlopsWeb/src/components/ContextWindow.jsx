@@ -1,5 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { formatUserDateTime } from '../utils/userTime.js';
 import './ModelCapabilityIcons.css';
 
 const SOURCE_LABELS = {
@@ -16,18 +18,16 @@ function formatContextWindow(tokens) {
   return String(tokens);
 }
 
-function formatContextQueryTime(queriedAt, now = new Date()) {
+function formatContextQueryTime(queriedAt, timeZone) {
   if (typeof queriedAt !== 'number' || !Number.isFinite(queriedAt) || queriedAt <= 0) return '时间未记录';
-  const date = new Date(queriedAt * 1000);
-  if (!Number.isFinite(date.getTime())) return '时间未记录';
-  const pad = value => String(value).padStart(2, '0');
-  const year = date.getFullYear() === now.getFullYear() ? '' : `${pad(date.getFullYear() % 100)}-`;
-  return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatUserDateTime(queriedAt, timeZone, {
+    year: '2-digit', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }) || '时间未记录';
 }
 
-function contextWindowSourceText(info) {
-  if (info.source === 'platform_query') return `平台查询 · ${formatContextQueryTime(info.queried_at)}\n供应商目录 · 共享回退值`;
-  if (info.source === 'provider') return `官方查询 · ${formatContextQueryTime(info.queried_at)}`;
+function contextWindowSourceText(info, timeZone) {
+  if (info.source === 'platform_query') return `平台查询 · ${formatContextQueryTime(info.queried_at, timeZone)}\n供应商目录 · 共享回退值`;
+  if (info.source === 'provider') return `官方查询 · ${formatContextQueryTime(info.queried_at, timeZone)}`;
   if (info.source === 'admin' || info.source === 'node') return SOURCE_LABELS[info.source];
   return `估算 · ${SOURCE_LABELS[info.source] || '来源未记录'}`;
 }
@@ -73,10 +73,12 @@ function ContextWindowTooltip({ anchorRef, id, text }) {
 }
 
 export function ContextWindowQueryTime({ queriedAt }) {
-  return <span>{formatContextQueryTime(queriedAt)}</span>;
+  const { timeZone } = useDisplaySettings();
+  return <span>{formatContextQueryTime(queriedAt, timeZone)}</span>;
 }
 
 export default function ContextWindow({ info, defaultInfo }) {
+  const { timeZone } = useDisplaySettings();
   const anchorRef = useRef(null);
   const tooltipId = useId();
   const [hovered, setHovered] = useState(false);
@@ -86,7 +88,7 @@ export default function ContextWindow({ info, defaultInfo }) {
   if (!Number.isInteger(windowInfo?.tokens) || windowInfo.tokens <= 0) return null;
   const { tokens, is_fallback: isFallback } = windowInfo;
   const label = `上下文窗口 ${tokens.toLocaleString('zh-CN')} tokens`;
-  const text = `${label}\n${contextWindowSourceText(windowInfo)}`;
+  const text = `${label}\n${contextWindowSourceText(windowInfo, timeZone)}`;
   const open = hovered || focused;
   return (
     <>

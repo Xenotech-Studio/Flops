@@ -31,6 +31,7 @@ from agent.flowdoc_protocol import PROTOCOL
 from agent.tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from agent.tools.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
 from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
+from infra.time_policy import DEFAULT_USER_TIME_ZONE, normalize_time_zone, zone_for
 from infra.upload_metadata import get_upload_metadata
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,7 @@ def _format_item_id(raw_id: object) -> str:
     return str(raw_id).strip()
 
 
-def _compact_updated_at_ms(raw: object) -> str:
+def _compact_updated_at_ms(raw: object, time_zone: str = DEFAULT_USER_TIME_ZONE) -> str:
     if raw is None:
         return "—"
     try:
@@ -110,13 +111,16 @@ def _compact_updated_at_ms(raw: object) -> str:
         return "—"
     try:
         sec = ms / 1000.0
-        dt = datetime.fromtimestamp(sec, tz=timezone.utc).replace(tzinfo=None)
-        return dt.strftime("%Y-%m-%d %H:%M")
+        zone = normalize_time_zone(time_zone)
+        dt = datetime.fromtimestamp(sec, tz=timezone.utc).astimezone(zone_for(zone))
+        return dt.isoformat(timespec="minutes")
     except (OSError, OverflowError, ValueError):
         return "—"
 
 
-def _doc_node_label(node: Dict[str, Any]) -> str:
+def _doc_node_label(
+    node: Dict[str, Any], time_zone: str = DEFAULT_USER_TIME_ZONE
+) -> str:
     nid_disp = _format_item_id(node.get("id"))
     t = str(node.get("type") or "node").strip()
     t_cn = _DOC_TYPE_CN.get(t, t)
@@ -124,7 +128,7 @@ def _doc_node_label(node: Dict[str, Any]) -> str:
     extras: List[str] = []
     if t == "document" and node.get("isEmpty") is True:
         extras.append("空")
-    um = _compact_updated_at_ms(node.get("updatedAt"))
+    um = _compact_updated_at_ms(node.get("updatedAt"), time_zone)
     if um != "—":
         extras.append(f"更新 {um}")
     extra_s = (" | " + " | ".join(extras)) if extras else ""
@@ -136,6 +140,7 @@ def build_doc_tree_lines(
     *,
     max_depth: Optional[int] = None,
     char_budget: Optional[int] = None,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
 ) -> Tuple[List[str], Dict[str, object]]:
     """
     按 parentId + 父节点 children 顺序生成类似 Unix tree 的文本（与 Planning 包 show_task_tree_in_project 风格一致）。
@@ -236,7 +241,7 @@ def build_doc_tree_lines(
                 next_prefix = prefix + ("    " if is_last else "│   ")
                 if nid in placed:
                     lines.append(
-                        f"{prefix}{branch}↪ 已在树中: {_doc_node_label(node)}",
+                        f"{prefix}{branch}↪ 已在树中: {_doc_node_label(node, time_zone)}",
                     )
                     continue
                 placed.add(nid)
@@ -245,11 +250,11 @@ def build_doc_tree_lines(
                     n_desc = subtree_size.get(nid) or len(subs)
                     folded += n_desc
                     lines.append(
-                        f"{prefix}{branch}{_doc_node_label(node)}"
+                        f"{prefix}{branch}{_doc_node_label(node, time_zone)}"
                         f' (+{n_desc} 子节点已折叠, 传 root_id="{nid}" 展开)'
                     )
                     continue
-                lines.append(f"{prefix}{branch}{_doc_node_label(node)}")
+                lines.append(f"{prefix}{branch}{_doc_node_label(node, time_zone)}")
                 if subs:
                     walk_children(subs, next_prefix, d + 1)
 
@@ -720,6 +725,7 @@ async def doc_get_tree_handler(
     *,
     base_url: str,
     auth_header: str,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
 ) -> Dict[str, Any]:
     """获取文档树，返回树状文本（供模型阅读）。root_id 只返回子树；depth 限制展开层级。
     树过大时自动收层级折叠而不是整树丢弃（历史事故：271 节点超预算 7% → 模型一个节点都看不到）。"""
@@ -747,6 +753,7 @@ async def doc_get_tree_handler(
         flat,
         max_depth=depth_int,
         char_budget=None if depth_int is not None else _DOC_TREE_TEXT_BUDGET,
+        time_zone=time_zone,
     )
     tree_text = "\n".join(tree_lines)
     message = (
@@ -782,6 +789,7 @@ async def doc_search_handler(
     *,
     base_url: str,
     auth_header: str,
+    time_zone: str = DEFAULT_USER_TIME_ZONE,
 ) -> Dict[str, Any]:
     """文档搜索：优先代理 FlowDoc 服务端 /api/search（标题+正文全文，服务端解码 Yjs
     快照匹配正文并带命中片段）；服务端不可用（旧版/网络故障）时回落本地标题搜索。
@@ -820,7 +828,8 @@ async def doc_search_handler(
                 "type": e.get("type"),
                 "label": _doc_node_label(
                     {"id": e.get("id"), "type": e.get("type"), "name": e.get("name"),
-                     "updatedAt": e.get("updatedAt")}
+                     "updatedAt": e.get("updatedAt")},
+                    time_zone,
                 ),
                 "path": e.get("path"),
                 "matched": matched,
@@ -907,7 +916,7 @@ async def doc_search_handler(
         {
             "id": str(n.get("id")),
             "type": str(n.get("type") or "node"),
-            "label": _doc_node_label(n),
+            "label": _doc_node_label(n, time_zone),
             "path": _path_of(str(n.get("id"))),
         }
         for n in ranked

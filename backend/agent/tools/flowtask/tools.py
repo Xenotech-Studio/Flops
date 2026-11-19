@@ -27,6 +27,7 @@ from infra import redis_clients
 from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 from infra.time_policy import (
     DEFAULT_USER_TIME_ZONE,
+    LEGACY_NAIVE_TIME_ZONE,
     get_user_time_zone,
     parse_instant,
     utc_iso,
@@ -131,6 +132,8 @@ def _compact_datetime_display(raw: object) -> str:
     try:
         norm = s[:-1] + "+00:00" if s and s[-1] in ("Z", "z") else s
         parsed = datetime.fromisoformat(norm)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            parsed = parsed.replace(tzinfo=zone_for(LEGACY_NAIVE_TIME_ZONE))
         s = parsed.isoformat(timespec="seconds")
     except (ValueError, IndexError):
         # Keep unparseable historic text visible rather than inventing a zone.

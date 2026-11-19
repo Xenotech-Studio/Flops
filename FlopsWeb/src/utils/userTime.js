@@ -11,6 +11,10 @@ export function userInstantEpoch(value) {
   return parseInstant(value)?.getTime() ?? 0;
 }
 
+export function parseUserInstantEpoch(value) {
+  return parseInstant(value)?.getTime() ?? NaN;
+}
+
 /** Format an instant in the authenticated user's persisted IANA preference. */
 export function formatUserDateTime(value, timeZone, options = {}) {
   const instant = parseInstant(value);

@@ -42,6 +42,8 @@ import {
 import UsageHoverTooltip from '../flops-chat-ui/UsageHoverTooltip.jsx';
 import FlowtaskCreateProjectModal from './FlowtaskCreateProjectModal.jsx';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
+import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import './ConversationList.css';
 
 const API_BASE = '/api';
@@ -282,6 +284,7 @@ export default function ConversationList({
   const onConversationRunRef = useRef(onConversationRun);
   onConversationRunRef.current = onConversationRun;
   const { authenticated, getAuthHeaders, user } = useAuthContext();
+  const { timeZone } = useDisplaySettings();
   const userIdForCache = user?.id ? String(user.id) : null;
   /**
    * SWR seed：上次拉到的 conversations / projects / foldersByProject 在 localStorage 里有一份镜像，
@@ -1822,7 +1825,7 @@ export default function ConversationList({
         ) : null}
       </div>
       <div className="conversation-meta">
-        {new Date(conv.updated_at).toLocaleString('zh-CN', {
+        {formatUserDateTime(conv.updated_at, timeZone, {
           month: 'short',
           day: 'numeric',
           hour: '2-digit',
@@ -1923,8 +1926,8 @@ export default function ConversationList({
   const archivedConversationsSorted = useMemo(() => {
     const list = conversations.filter((c) => archivedIds.has(String(c.id)));
     list.sort((a, b) => {
-      const ta = new Date(a.updated_at || 0).getTime();
-      const tb = new Date(b.updated_at || 0).getTime();
+      const ta = userInstantEpoch(a.updated_at);
+      const tb = userInstantEpoch(b.updated_at);
       return tb - ta;
     });
     return list;
