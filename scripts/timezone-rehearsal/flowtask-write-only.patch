@@ -1,8 +1,6 @@
 --- a/time_policy.py
 +++ b/time_policy.py
-@@ -242,5 +242,15 @@
-         if schedule.get("timeZone") != tz:
-             schedule["timeZone"] = tz
+@@ -244,2 +244,12 @@
              changed = True
 +        for field in ("recurrenceEndAt", "recurrence_end_at"):
 +            value = schedule.get(field)
@@ -15,21 +13,112 @@
 +                    continue
 +            changed = normalize_instant_fields(schedule, (field,)) or changed
          record[key] = schedule
-     return changed
+@@ -247,2 +257,10 @@
+
++
++def canonical_task_for_storage(task: dict[str, Any]) -> dict[str, Any]:
++    """Normalize known clocks without modifying the caller's task."""
++    result = dict(task)
++    normalize_instant_fields(result)
++    ensure_schedule_time_zone(result)
++    return result
++
+
 --- a/periodic_spawn.py
 +++ b/periodic_spawn.py
-@@ -73,12 +73,12 @@
-     # A date-only recurrence limit is a civil date, not an instant. Historical
-     # datetime strings, however, follow the same Asia/Shanghai legacy contract
+@@ -31,2 +31,3 @@
+     UTC,
++    canonical_task_for_storage,
+     local_wall_time_to_utc,
+@@ -75,3 +76,3 @@
      # as every other offset-free persisted timestamp.
 -    if len(s) == 10:
 +    if isinstance(raw, str) and len(s) == 10:
          try:
-             return date.fromisoformat(s)
-         except ValueError:
-             return None
+@@ -81,3 +82,3 @@
      try:
 -        return parse_instant(s).astimezone(zone_for(time_zone)).date()
 +        return parse_instant(raw).astimezone(zone_for(time_zone)).date()
      except (TypeError, ValueError, OSError, OverflowError):
-         return None
+@@ -451,3 +452,3 @@
+     deleted_key = f"task_deleted:{task_id}"
+-    redis_client.set(deleted_key, json.dumps(to_delete), ex=7 * 24 * 60 * 60)
++    redis_client.set(deleted_key, json.dumps(canonical_task_for_storage(to_delete)), ex=7 * 24 * 60 * 60)
+     redis_client.delete(task_key)
+@@ -486,3 +487,3 @@
+             updated.pop("periodic_cycle_tasks", None)
+-        redis_client.set(f"task:{tid}", json.dumps(updated))
++        redis_client.set(f"task:{tid}", json.dumps(canonical_task_for_storage(updated)))
+         tasks[j] = updated
+@@ -621,3 +622,3 @@
+                 }
+-                redis_client.set(f"task:{pid}", json.dumps(parent_flush))
++                redis_client.set(f"task:{pid}", json.dumps(canonical_task_for_storage(parent_flush)))
+                 by_id[pid] = parent_flush
+@@ -646,3 +647,3 @@
+                 }
+-                redis_client.set(f"task:{pid}", json.dumps(parent_flush))
++                redis_client.set(f"task:{pid}", json.dumps(canonical_task_for_storage(parent_flush)))
+                 by_id[pid] = parent_flush
+@@ -769,4 +770,4 @@
+
+-                redis_client.set(f"task:{new_id}", json.dumps(child))
+-                redis_client.set(f"task:{pid}", json.dumps(parent_updated))
++                redis_client.set(f"task:{new_id}", json.dumps(canonical_task_for_storage(child)))
++                redis_client.set(f"task:{pid}", json.dumps(canonical_task_for_storage(parent_updated)))
+                 _add_task_to_project_set(redis_client, new_id, project_id)
+--- a/task_events.py
++++ b/task_events.py
+@@ -8,3 +8,3 @@
+ import uuid
+-from time_policy import utc_iso
++from time_policy import canonical_task_for_storage, utc_iso
+
+@@ -117,2 +117,6 @@
+     def save(self, before, after):
++        if before is not None:
++            before = canonical_task_for_storage(before)
++        if after is not None:
++            after = canonical_task_for_storage(after)
+         event = record_event(before, after, self.actor, self.operation_id)
+--- a/server.py
++++ b/server.py
+@@ -17,2 +17,3 @@
+ from time_policy import (
++    canonical_task_for_storage,
+     DEFAULT_USER_TIME_ZONE,
+@@ -583,3 +584,3 @@
+         task_key = f"task:{task['id']}"
+-        redis_client.set(task_key, json.dumps(task))
++        redis_client.set(task_key, json.dumps(canonical_task_for_storage(task)))
+
+@@ -1895,3 +1896,3 @@
+     snapshot_data = {
+-        "tasks": tasks,
++        "tasks": [canonical_task_for_storage(task) for task in tasks],
+         "created_at": now  # canonical UTC instant for display or restore
+@@ -2027,3 +2028,3 @@
+     backup_snapshot_data = {
+-        "tasks": current_tasks,
++        "tasks": [canonical_task_for_storage(task) for task in current_tasks],
+         "created_at": now,
+--- a/timezone_migration.py
++++ b/timezone_migration.py
+@@ -79,2 +79,17 @@
+                 changed = _normalize_task(nested) or changed
++        changes = value.get("changes")
++        if isinstance(changes, list):
++            for entry in changes:
++                if not isinstance(entry, dict):
++                    continue
++                field = entry.get("field")
++                if field not in (*TASK_INSTANT_FIELDS, "periodicSchedule", "periodic_schedule"):
++                    continue
++                for side in ("before", "after"):
++                    if side not in entry:
++                        continue
++                    wrapper = {field: entry[side]}
++                    if _normalize_task(wrapper):
++                        entry[side] = wrapper[field]
++                        changed = True
+         return changed

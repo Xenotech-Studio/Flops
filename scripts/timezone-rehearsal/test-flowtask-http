@@ -133,6 +133,14 @@ def main():
                 assert persisted["periodic_schedule"]["recurrence_end_at"] == epoch
                 assert _recurrence_end_local_date(epoch, "America/Los_Angeles").isoformat() == "2025-12-31"
             assert migration.migrate(db, apply=False)[1].candidates == 0
+            if args.compatible:
+                db.set(key, legacy, keepttl=True)
+                snapshot = http.post("/api/create_project_snapshot", headers=alice, json={"project_id": "tz-probe"})
+                assert snapshot.status_code == 200
+                snapshot_key = "snapshot:tz-probe:" + snapshot.json()["snapshot_id"]
+                snapshot_task = next(item for item in json.loads(db.get(snapshot_key))["tasks"] if item["id"] == task_id)
+                assert snapshot_task["startdatetime"] == "2025-12-31T16:30:00Z"
+                assert db.get(key) == legacy
             (state / "closed").touch()
         original = db.get(migration._backup_key(run_id, key))
         assert original == legacy
@@ -141,6 +149,28 @@ def main():
         (state / "closed").unlink()
         with admission.loopback(gated) as http:
             assert http.get("/api/tasks", params=query, headers=alice).status_code == (200 if args.compatible else 500)
+        if args.compatible:
+            import timezone_migration as official
+
+            event_key = "task_event:isolated-legacy"
+            event = {
+                "changes": [
+                    {"field": "startdatetime", "before": "2026-01-01T00:30:00", "after": 1767225600000},
+                    {"field": "periodicSchedule", "after": {"recurrenceEndAt": "2026-01-01T00:30:00"}},
+                    {"field": "title", "after": "2026-01-01T00:30:00"},
+                ],
+            }
+            original_event = json.dumps(event).encode()
+            db.set(event_key, original_event)
+            event_run, result = official.migrate(db, apply=True, run_id="isolated-history")
+            assert result.changed == 2 and not result.conflicts
+            assert db.get(official._backup_key(event_run, event_key)) == original_event
+            changes = json.loads(db.get(event_key))["changes"]
+            assert changes[0]["before"] == "2025-12-31T16:30:00Z"
+            assert changes[0]["after"] == 1767225600000
+            assert changes[1]["after"]["recurrenceEndAt"] == "2025-12-31T16:30:00Z"
+            assert changes[2] == event["changes"][2]
+            assert official.migrate(db, apply=False)[1].candidates == 0
         print("FlowTask real HTTP: admission, stop/restart, auth, migration, epoch, date/wall, TTL and rollback passed")
 
 
