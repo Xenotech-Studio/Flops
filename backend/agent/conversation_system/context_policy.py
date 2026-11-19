@@ -261,7 +261,8 @@ def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_t
 
 def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str, redis_key: str,
             main_model_id: str, request_id: str, fixed_overhead_tokens: int,
-            force: bool = False, trigger_reason: str = "context_threshold") -> str:
+            force: bool = False, trigger_reason: str = "context_threshold",
+            mode: str = "standard") -> str:
     from . import compress
     from agent.llm_system.request_capture import summary_scope
     config, policy = compress.context_policy_config()
@@ -273,7 +274,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
     task_id = "ct-" + uuid.uuid4().hex
     task_started_at = time.time()
     task_finished = False
-    task_trigger_kind = "manual" if trigger_reason == "manual_compaction" else "automatic"
+    task_trigger_kind = "manual" if trigger_reason.startswith("manual_") else "automatic"
     fold_telemetry = stable.SummaryFoldTelemetry()
 
     def finish_task(result: str, failure_reason: str | None = None) -> str:
@@ -322,9 +323,25 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         )
 
     try:
-        planned = stable.plan(config, policy, messages, _active(conversation), state,
-            format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
-            fixed_overhead_tokens=fixed_overhead_tokens, force=force)
+        boundary: dict[str, Any] | None = None
+        if mode == "extreme_latest_run":
+            from .data import run_boundary
+            try:
+                boundary = run_boundary.resolve_latest(
+                    user_id=user_id, conversation_id=conversation_id, messages=messages)
+            except ValueError as exc:
+                return finish_task(f"skip:{exc}", str(exc))
+            planned = stable.plan_exact_boundary(
+                config, policy, messages, _active(conversation), state,
+                format_metadata=format_message_metadata,
+                window_usable=compress.model_max_input_tokens_for(main_model_id),
+                fixed_overhead_tokens=fixed_overhead_tokens,
+                exact_tail_start=int(boundary["start_exclusive_end"]),
+            )
+        else:
+            planned = stable.plan(config, policy, messages, _active(conversation), state,
+                format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
+                fixed_overhead_tokens=fixed_overhead_tokens, force=force)
         if planned is None:
             return finish_task("skip:not_needed")
         summary_history = stable.summary_history(
@@ -371,6 +388,16 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             return finish_task("skip:concurrent_generation")
         attach(latest, current_state, current_active)
         latest_messages = _prepared(latest)
+        if boundary is not None:
+            from .data import run_boundary
+            try:
+                latest_boundary = run_boundary.resolve_latest(
+                    user_id=user_id, conversation_id=conversation_id, messages=latest_messages)
+            except ValueError as exc:
+                return finish_task(f"skip:{exc}", str(exc))
+            if (latest_boundary["run_id"] != boundary["run_id"]
+                    or int(latest_boundary["start_exclusive_end"]) != int(boundary["start_exclusive_end"])):
+                return finish_task("skip:extreme_run_boundary_changed")
         lo, hi = int(planned["prev_end"]), int(planned["new_until"])
         if len(latest_messages) < hi or stable.history_digest(latest_messages[lo:hi]) != stable.history_digest(messages[lo:hi]):
             return finish_task("skip:summary_source_changed")
@@ -381,7 +408,10 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             reason=trigger_reason)
         # CAS rejects concurrent compaction; the re-read above includes arrivals
         # during summarization. Later arrivals still pass the final request guard.
-        if not persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate, record):
+        if not persistence.compare_and_swap(
+            user_id, conversation_id, state["projection_id"], candidate, record,
+            expected_latest_run_id=str(boundary["run_id"]) if boundary is not None else None,
+        ):
             return finish_task("skip:concurrent_generation")
         attach(conversation, candidate, record)
         return finish_task(f"ok:generation={candidate['generation']}")

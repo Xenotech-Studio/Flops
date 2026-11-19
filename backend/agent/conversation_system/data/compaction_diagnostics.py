@@ -166,6 +166,18 @@ def get_task(task_id: str) -> dict[str, Any] | None:
     return dict(row) if isinstance(row, sqlite3.Row) else None
 
 
+def get_request_task(conversation_id: str, request_id: str) -> dict[str, Any] | None:
+    """Resolve one manual logical request without exposing any conversation data."""
+    init_schema()
+    row = get_conn().execute(
+        """SELECT * FROM context_compaction_tasks
+             WHERE conversation_id=? AND request_id=? AND trigger_kind='manual'
+             ORDER BY started_at DESC, task_id DESC LIMIT 1""",
+        (conversation_id, request_id),
+    ).fetchone()
+    return dict(row) if isinstance(row, sqlite3.Row) else None
+
+
 def list_tasks(conversation_id: str) -> list[dict[str, Any]]:
     """Chronological task rows for one conversation, with no message content."""
     init_schema()

@@ -4648,6 +4648,7 @@ async def execute_manual_compaction(
     request_id: str,
     keys: Optional[Mapping[str, Any]] = None,
     is_run_active_fn: Optional[Callable[[], Awaitable[bool]]] = None,
+    mode: str = "standard",
 ) -> Optional[Dict[str, Any]]:
     """手动立即压缩编排：复用 Runner 的真实 system/tools 固定开销、互斥槽位与代际 CAS 持久化。
 
@@ -4753,6 +4754,7 @@ async def execute_manual_compaction(
         primary_system_l1_tokens=runner.primary_tok,
         tools_schema_l1_tokens=runner.tools_tok,
         request_id=request_id,
+        mode=mode,
     )
 
     res = translate_compaction_outcome(outcome, message_count=msg_count)
@@ -4784,7 +4786,7 @@ async def execute_manual_compaction(
         if gen is None:
             gen = committed_generation
         if reason is None:
-            reason = "manual_compaction"
+            reason = "manual_extreme_compaction" if mode == "extreme_latest_run" else "manual_compaction"
     res.update(
         conversation_id=conversation_id,
         generation=gen,

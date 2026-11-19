@@ -39,7 +39,8 @@ def load(user_id: str, conversation_id: str) -> tuple[dict[str, Any] | None, Com
 
 
 def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id: str | None,
-                     state: dict[str, Any], record: CompactionRecord | None = None) -> bool:
+                     state: dict[str, Any], record: CompactionRecord | None = None,
+                     expected_latest_run_id: str | None = None) -> bool:
     with transaction() as conn:
         # Acquire SQLite's writer lock before reading the version (BEGIN is deferred).
         conn.execute("UPDATE conversations SET id=id WHERE id=? AND user_id=?", (conversation_id, user_id))
@@ -51,6 +52,15 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
         previous: dict[str, Any] = meta.get(STATE_KEY) or {}
         if previous.get("projection_id") != expected_projection_id:
             return False
+        if expected_latest_run_id is not None:
+            latest_run = conn.execute(
+                """SELECT run_id FROM conversation_run_boundaries
+                     WHERE user_id=? AND conversation_id=?
+                     ORDER BY created_at DESC, run_id DESC LIMIT 1""",
+                (user_id, conversation_id),
+            ).fetchone()
+            if latest_run is None or latest_run["run_id"] != expected_latest_run_id:
+                return False
         if record is not None:
             if record.id != state["active_summary_id"] or record.covers_exclusive_end != state["tail_start"]:
                 raise ValueError("context_policy_record_mismatch")

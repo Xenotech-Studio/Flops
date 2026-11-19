@@ -15955,6 +15955,7 @@ async def post_conversation_title(
 @app.get("/api/conversations/{conversation_id}/compact")
 async def get_compaction_status(
     conversation_id: str,
+    request_id: str = "",
     user_id: str = Depends(get_current_user_id),
 ) -> JSONResponse:
     """Read the current or latest manual-compaction state without message data."""
@@ -15970,11 +15971,15 @@ async def get_compaction_status(
         )
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    result = await asyncio.to_thread(manual_compaction_status, user_id, conversation_id)
+    result = await asyncio.to_thread(manual_compaction_status, user_id, conversation_id, request_id)
     return JSONResponse(
         status_code=200,
         content=result,
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Flops-Compaction-Modes": "standard,extreme_latest_run",
+            "X-Flops-Compaction-Request-Status": "1",
+        },
     )
 
 
@@ -15999,7 +16004,27 @@ async def compact_conversation(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     req_body: Dict[str, Any] = dict(body) if isinstance(body, dict) else {}
-    request_id = f"manual-compact-{uuid.uuid4().hex[:8]}"
+    mode_raw = req_body.get("mode", "standard")
+    mode = str(mode_raw).strip() if isinstance(mode_raw, str) else ""
+    if mode not in {"standard", "extreme_latest_run"}:
+        return JSONResponse(status_code=422, content={
+            "ok": False, "compacted": False, "status": "rejected",
+            "code": "unsupported_compaction_mode",
+            "message": "当前服务不支持所请求的压缩模式。",
+            "conversation_id": conversation_id,
+        }, headers={"Cache-Control": "no-store"})
+    client_request_id = req_body.get("client_request_id")
+    if client_request_id is not None:
+        try:
+            client_request_id = str(uuid.UUID(str(client_request_id)))
+        except (ValueError, TypeError, AttributeError):
+            return JSONResponse(status_code=422, content={
+                "ok": False, "compacted": False, "status": "rejected",
+                "code": "invalid_client_request_id",
+                "message": "压缩请求标识无效。",
+                "conversation_id": conversation_id,
+            }, headers={"Cache-Control": "no-store"})
+    request_id = f"manual-compact-{client_request_id or uuid.uuid4()}"
 
     async def _is_conv_run_active() -> bool:
         existing_run = await _chat_v2_get_run(user_id, conversation_id, "")
@@ -16065,6 +16090,7 @@ async def compact_conversation(
             request_id=request_id,
             keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
             is_run_active_fn=_is_conv_run_active,
+            mode=mode,
         )
     finally:
         if _kconv_token is not None:
@@ -16084,6 +16110,8 @@ async def compact_conversation(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     http_status = int(result.pop("http_status", 200))
+    result.setdefault("request_id", request_id)
+    result.setdefault("mode", mode)
     return JSONResponse(
         status_code=http_status,
         content=result,
@@ -17013,6 +17041,12 @@ async def chat_stream(
             f"[{request_id}] {get_time_offset(request_start_time)} "
             f"当前对话已有 {len(session.meta.get('messages', []))} 条消息"
         )
+        # Allocate the persistent run identity before any branch-specific history
+        # contribution. The boundary is the exact canonical prefix that existed
+        # before this run; regenerate resets it below to its preserved anchor.
+        chat_run_id = _req.internal_resume_run_id if _req.internal_resume else uuid.uuid4().hex
+        _run_start_exclusive_end = len(session.messages)
+        _run_boundary_trigger = "resume" if _req.internal_resume else "new_run"
         # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
         _cenv: Dict[str, Any] = dict(
             session=session,
@@ -17070,6 +17104,11 @@ async def chat_stream(
                 unchanged_prefix_len=_prefix_len,
                 log=logger, log_prefix=_cenv["log_prefix"],
             )
+            # Re-answer keeps its selected user/task anchor as the first item of
+            # the new run.  This derives from the completed entity rewind, never
+            # from a timestamp or a search for the last user message.
+            _run_start_exclusive_end = max(0, len(session.messages) - 1)
+            _run_boundary_trigger = "regenerate"
         elif _req.continue_agent:
             prepare_continue(_req, **_cenv)             # 尾部形态校验（400）+ meta patch
         elif _req.internal_resume:
@@ -17110,8 +17149,6 @@ async def chat_stream(
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
         # internal_resume：复用上一进程被中断时的旧 run_id，让前端 subscribe_only 能续上原 buffer。
-        chat_run_id = _req.internal_resume_run_id if _req.internal_resume else uuid.uuid4().hex
-
         # 加密对话：把本 run 的 K_conv/K_agent 登记进进程内存表（不进 keystash）。登记点在前奏
         # （load+解密+投影）之前，确保「还在驱动中」的 run 也能被 SIGTERM flush 拿到。续起路径
         # 已在 _chatv2_self_call_resume.take 后登记过，这里对其是同值重申（幂等）；新 run 则首次登记。
@@ -17135,6 +17172,26 @@ async def chat_stream(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
+
+        # runtime.start has synchronously registered the run before yielding to
+        # its worker.  Persist the content-free boundary now.  Failure is safe:
+        # extreme compaction later refuses a missing boundary rather than guessing.
+        if not _req.internal_resume:
+            try:
+                from agent.conversation_system.data import run_boundary as _run_boundary
+                _run_boundary.record(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    run_id=chat_run_id,
+                    messages=session.messages,
+                    start_exclusive_end=_run_start_exclusive_end,
+                    trigger_kind=_run_boundary_trigger,
+                )
+            except Exception as _boundary_exc:
+                logger.warning(
+                    "[%s] durable run boundary unavailable (%s); extreme compaction will refuse",
+                    request_id, type(_boundary_exc).__name__,
+                )
 
         # active_chat_v2_run_id 由框架在 runtime.start() 内单一 owner 写入
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。

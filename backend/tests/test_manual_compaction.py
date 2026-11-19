@@ -60,6 +60,7 @@ if not os.environ.get("FLOPS_DAD2026_KEY_DIR"):
 from agent.conversation_system import compress, context_policy, context_usage as cu, flops_runner
 from agent.conversation_system.data import context_policy as persistence
 from agent.conversation_system.data import compaction_diagnostics
+from agent.conversation_system.data import run_boundary
 from agent.conversation_system.flops_database import FlopsDatabase
 from agent.conversation_system.flops_session import FlopsSession
 from agent.llm_system import request_capture, request_log
@@ -68,6 +69,55 @@ from flops_agent.crypto import encrypt_with_transport_pub
 from flops_agent.engine import stable_compaction as stable
 from flops_agent.engine.compaction import CompactionPolicy, ProjectionConfig
 from flops_agent.seams.database import sync_session
+
+
+def test_extreme_mode_uses_authoritative_boundary_and_request_status(manual_env):
+    async def go():
+        cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        session = manual_env.rt.load_session_sync(cid, owner_id=manual_env.uid)
+        assert session is not None
+        raw_before = deepcopy(manual_env.db.load_messages(cid, owner_id=manual_env.uid))
+        boundary = next(i for i in range(len(session.messages) - 10, len(session.messages))
+                        if session.messages[i].get("role") == "user")
+        run_boundary.record(
+            user_id=manual_env.uid, conversation_id=cid, run_id="synthetic-latest-run",
+            messages=session.messages, start_exclusive_end=boundary,
+            trigger_kind="background_trigger",
+        )
+        client_id = str(uuid4())
+        response = await manual_env.post_compact(cid, body={
+            "mode": "extreme_latest_run", "client_request_id": client_id,
+        })
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["compacted"] is True
+        assert data["mode"] == "extreme_latest_run"
+        assert data["request_id"] == f"manual-compact-{client_id}"
+        state, active = persistence.load(manual_env.uid, cid)
+        assert state is not None and active is not None
+        assert state["tail_start"] == active.covers_exclusive_end == boundary
+        assert state["reason"] == "manual_extreme_compaction"
+        assert manual_env.db.load_messages(cid, owner_id=manual_env.uid) == raw_before
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=manual_env.server.app), base_url="http://test"
+        ) as client:
+            status = await client.get(
+                f"/api/conversations/{cid}/compact",
+                params={"request_id": data["request_id"]},
+                headers={"Authorization": f"Bearer {manual_env.token}"},
+            )
+            unsupported = await client.post(
+                f"/api/conversations/{cid}/compact",
+                json={"mode": "unknown"},
+                headers={"Authorization": f"Bearer {manual_env.token}"},
+            )
+        assert status.json()["status"] == "compacted"
+        assert status.headers["x-flops-compaction-modes"] == "standard,extreme_latest_run"
+        assert unsupported.status_code == 422
+        assert unsupported.json()["code"] == "unsupported_compaction_mode"
+
+    asyncio.run(go())
 
 
 def _synthetic_history(rounds: int = 18, tool_chars: int = 2400) -> list[dict]:

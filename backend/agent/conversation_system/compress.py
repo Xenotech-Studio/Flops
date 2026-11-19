@@ -1172,7 +1172,8 @@ def is_compaction_running(user_id: str, conversation_id: str) -> bool:
         return bool(t and not t.done())
 
 
-def manual_compaction_status(user_id: str, conversation_id: str) -> Dict[str, Any]:
+def manual_compaction_status(user_id: str, conversation_id: str,
+                             request_id: str = "") -> Dict[str, Any]:
     """Return content-free server-authoritative state for manual compaction UI.
 
     The in-process task is authoritative for the live state.  Durable
@@ -1180,7 +1181,8 @@ def manual_compaction_status(user_id: str, conversation_id: str) -> Dict[str, An
     ``running`` row without a live task is reported as unknown rather than
     pretending that an interrupted worker completed.
     """
-    if is_compaction_running(user_id, conversation_id):
+    requested = compaction_diagnostics.get_request_task(conversation_id, request_id) if request_id else None
+    if is_compaction_running(user_id, conversation_id) and (not request_id or requested is not None):
         return {
             "ok": True,
             "compacted": False,
@@ -1190,7 +1192,7 @@ def manual_compaction_status(user_id: str, conversation_id: str) -> Dict[str, An
             "conversation_id": conversation_id,
         }
 
-    latest = compaction_diagnostics.latest_manual_task(conversation_id)
+    latest = requested if request_id else compaction_diagnostics.latest_manual_task(conversation_id)
     if latest is None:
         return {
             "ok": True,
@@ -1549,7 +1551,7 @@ def _record_forced_compaction_without_worker(
     """Best-effort denominator row when a forced task cannot enter the worker."""
     task_id = "ct-" + uuid.uuid4().hex
     started_at = datetime.now(timezone.utc).timestamp()
-    trigger_kind = "manual" if trigger_reason == "manual_compaction" else "automatic"
+    trigger_kind = "manual" if trigger_reason.startswith("manual_") else "automatic"
     try:
         compaction_diagnostics.start_task(
             task_id=task_id,
@@ -1597,6 +1599,7 @@ async def run_forced_compaction_exclusive(
     tools_schema_l1_tokens: Optional[int] = None,
     request_id: str = "",
     trigger_reason: str,
+    mode: str = "standard",
 ) -> str:
     """强制压缩：共享单会话互斥槽位，跳过阈值但保留预算/质量/CAS。"""
     if not context_compress_enabled():
@@ -1626,6 +1629,7 @@ async def run_forced_compaction_exclusive(
             tools_schema_l1_tokens=tools_schema_l1_tokens,
             force=True,
             trigger_reason=trigger_reason,
+            mode=mode,
         )
 
     conflict = False
@@ -1671,6 +1675,7 @@ async def run_manual_compaction_exclusive(
     primary_system_l1_tokens: Optional[int] = None,
     tools_schema_l1_tokens: Optional[int] = None,
     request_id: str = "",
+    mode: str = "standard",
 ) -> str:
     """手动立即压缩兼容入口；行为由通用强制压缩互斥机制提供。"""
     return await run_forced_compaction_exclusive(
@@ -1684,7 +1689,8 @@ async def run_manual_compaction_exclusive(
         primary_system_l1_tokens=primary_system_l1_tokens,
         tools_schema_l1_tokens=tools_schema_l1_tokens,
         request_id=request_id,
-        trigger_reason="manual_compaction",
+        trigger_reason="manual_extreme_compaction" if mode == "extreme_latest_run" else "manual_compaction",
+        mode=mode,
     )
 
 
@@ -1722,14 +1728,14 @@ def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dic
     if code.startswith("quality_gate"):
         code = "quality_gate"
 
-    if code == "not_needed":
+    if code in ("not_needed", "extreme_already_at_boundary"):
         msg = "对话消息过少，暂无可压缩的历史内容。" if message_count < 2 else "当前对话暂无可压缩的早期内容。"
         return {
             "ok": False,
             "compacted": False,
             "status": "noop",
             "http_status": 200,
-            "code": "not_needed",
+            "code": code,
             "message": msg,
         }
     if code == "irreducible_tail_floor":
@@ -1773,8 +1779,28 @@ def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dic
             "code": code,
             "message": "压缩期间对话历史已发生变化，已保留原状态，请重试。",
         }
+    if code == "extreme_run_boundary_changed":
+        return {
+            "ok": False, "compacted": False, "status": "conflict", "http_status": 409,
+            "code": code, "message": "压缩期间最近一次运行已变化，已保留原状态，请刷新后重试。",
+        }
 
     refusal_messages: Dict[str, Tuple[int, str]] = {
+        "extreme_run_boundary_unavailable": (
+            422, "这个对话没有可靠的最近运行边界，无法安全执行极致压缩。",
+        ),
+        "extreme_run_boundary_stale": (
+            422, "最近运行边界与当前历史不一致，无法安全执行极致压缩。",
+        ),
+        "extreme_boundary_before_active_summary": (
+            422, "现有摘要已覆盖最近运行的一部分；首版不会重建旧历史，已保留原状态。",
+        ),
+        "extreme_boundary_splits_tool_pair": (
+            422, "最近运行边界会拆开工具调用与结果，无法安全执行极致压缩。",
+        ),
+        "extreme_fixed_and_run_budget_unattainable": (
+            422, "系统内容与完整最近运行已超过压缩目标，无法在保留整个最近运行的前提下压缩。",
+        ),
         "summary_input_budget_exceeded": (
             422,
             "待压缩历史超出摘要输入上限，无法在不丢失早期约束的前提下生成摘要；已保留原状态。",
@@ -1888,6 +1914,7 @@ def _run_compaction_worker_sync(
     tools_schema_l1_tokens: Optional[int] = None,
     force: bool = False,
     trigger_reason: str = "context_threshold",
+    mode: str = "standard",
 ) -> str:
     """
     工作线程：
@@ -1925,7 +1952,7 @@ def _run_compaction_worker_sync(
         return context_policy.compact(conv, user_id=parsed[0], conversation_id=parsed[1],
             redis_key=redis_key, main_model_id=main_model_id, request_id=request_id,
             fixed_overhead_tokens=max(0, primary_tokens) + max(0, tool_tokens),
-            force=force, trigger_reason=trigger_reason)
+            force=force, trigger_reason=trigger_reason, mode=mode)
 
     repair_dirty = repair_stale_context_summary(
         conv, primary_system_l1_chars=prim, tools_schema_l1_chars=tools,
