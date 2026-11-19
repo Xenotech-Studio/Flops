@@ -1,0 +1,130 @@
+"""Exercise nftables and Redis ACL scope in a disposable network namespace."""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+
+def nft(rules):
+    subprocess.run(["nft", "-f", "-"], input=rules, text=True, check=True)
+
+
+def clients(ports):
+    return [socket.create_connection(("127.0.0.1", port), timeout=1) for port in ports]
+
+
+def ping(conn):
+    conn.sendall(b"x")
+    assert conn.recv(1) == b"x"
+
+
+def echo(listener):
+    import socketserver
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            with self.request:
+                while content := self.request.recv(1):
+                    self.request.sendall(content)
+
+    host, port = listener
+    server = socketserver.ThreadingTCPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
+
+
+def firewall_test():
+    ports = (9993, 9994, 9999)
+    unrelated = (2222, 8888)
+    servers = [echo(("127.0.0.1", port)) for port in (*ports, *unrelated)]
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+    for worker in threads:
+        worker.start()
+    nft("""
+add table inet flops_rehearsal
+add chain inet flops_rehearsal input { type filter hook input priority -10; policy accept; }
+add rule inet flops_rehearsal input ct state established accept
+""")
+    old = clients(ports)
+    installed = True
+    try:
+        nft("""
+add rule inet flops_rehearsal input tcp dport { 9993, 9994, 9999 } ct state new reject with tcp reset
+""")
+        for port in ports:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            except ConnectionRefusedError:
+                pass
+            else:
+                raise AssertionError("late connection was admitted")
+        # During a graceful drain, accepted work survives. It also proves
+        # that a firewall alone cannot stop a second write on a keepalive.
+        for connection in old:
+            ping(connection)
+        for connection in clients(unrelated):
+            with connection:
+                ping(connection)
+        nft("delete table inet flops_rehearsal\n")
+        installed = False
+        for connection in clients(ports):
+            with connection:
+                ping(connection)
+    finally:
+        if installed:
+            nft("delete table inet flops_rehearsal\n")
+        for connection in old:
+            connection.close()
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    print("nft: only selected new connects refused, existing work survived, rollback restored admission")
+
+
+def acl_test():
+    with tempfile.TemporaryDirectory(prefix="flops-redis-acl-") as directory:
+        sock = str(Path(directory) / "redis.sock")
+        proc = subprocess.Popen([
+            "redis-server", "--port", "0", "--databases", "32", "--unixsocket", sock,
+            "--unixsocketperm", "700", "--save", "", "--appendonly", "no",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def cli(*args):
+                return subprocess.run(["redis-cli", "-s", sock, "--raw", *args],
+                                      capture_output=True, text=True, check=True).stdout.strip()
+
+            for _ in range(100):
+                if Path(sock).exists() and cli("PING") == "PONG":
+                    break
+                if proc.poll() is not None:
+                    raise RuntimeError("isolated Redis exited")
+                time.sleep(.03)
+            else:
+                raise RuntimeError("isolated Redis did not start")
+            assert cli("ACL", "SETUSER", "scoped", "on", "nopass",
+                       "+get", "+set", "+select", "~fixture:task:*") == "OK"
+            auth = ("--user", "scoped", "-a", "isolated-fixture")
+            assert cli(*auth, "-n", "7", "SET", "fixture:task:1", "target") == "OK"
+            assert cli(*auth, "-n", "22", "SET", "fixture:task:1", "target") == "OK"
+            assert cli(*auth, "-n", "9", "SET", "fixture:task:1", "unrelated") == "OK"
+            assert "NOPERM" in cli(*auth, "-n", "7", "SET", "fixture:other:1", "denied")
+            assert cli("ACL", "DELUSER", "scoped") == "1"
+            assert cli("-n", "9", "GET", "fixture:task:1") == "unrelated"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+    print("Redis ACL: allowed key pattern spans DB 7, 22 and unrelated DB 9")
+
+
+if __name__ == "__main__":
+    if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
+        raise SystemExit("run only inside a new network namespace")
+    # Require a fresh namespace. Never append to an existing firewall.
+    current = subprocess.check_output(["nft", "list", "ruleset"], text=True)
+    if current.strip():
+        raise SystemExit("namespace is not empty")
+    firewall_test()
+    acl_test()

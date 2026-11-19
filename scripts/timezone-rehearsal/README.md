@@ -90,6 +90,20 @@ distinguish an old date from a datetime after a field type change. Run
 `test-flowbase-history MIGRATED_DB` with the patched FlowDoc export on
 `PYTHONPATH` to verify strict change-feed replay and legacy rejection.
 
+The host controls can be rehearsed without changing the host network:
+
+```sh
+sudo -n unshare --net --fork sh -c 'ip link set lo up && exec python3 -u "$1"' \
+  rehearsal "$PWD/scripts/timezone-rehearsal/test-host-cutover-isolation"
+```
+
+This test blocks new connections to only the three service ports inside an
+empty disposable namespace. Existing sockets can still send work, so the
+rule is usable for first-stage ingress closure only. A second test on a
+disposable Redis verifies that Redis 6 ACL key patterns apply across selected
+logical databases, including an unrelated DB. The shared host's unrestricted
+default Redis identity cannot be fenced per logical DB using this rule.
+
 `check-tcp-writers --port PORT --db DB [--allow-pid PID ...]` returns nonzero
 if a selected Redis connection cannot be attributed to a listed local PID.
 It samples current TCP connections. It cannot fence later reconnects, prove a
