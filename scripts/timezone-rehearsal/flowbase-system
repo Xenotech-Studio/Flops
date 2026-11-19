@@ -1,0 +1,133 @@
+"""Audit proven FlowBase UTC columns and migrate a new SQLite backup only."""
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+SYSTEM = {
+    "flowbases": ("created_at", "updated_at", "deleted_at"),
+    "flowbase_tables": ("created_at", "updated_at", "deleted_at"),
+    "flowbase_views": ("created_at", "updated_at"),
+    "flowbase_dashboards": ("created_at", "updated_at", "deleted_at"),
+    "flowbase_apps": ("created_at", "updated_at", "deleted_at"),
+    "flowbase_changesets": ("created_at",),
+    "flowdoc_batch_delete_ops": ("created_at", "updated_at"),
+}
+
+
+def audit(conn, *, apply=False):
+    report = {"scanned": 0, "candidates": 0, "issues": []}
+    planned = []
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    system = {name: ("id", columns) for name, columns in SYSTEM.items()}
+    registered = {}
+    if "flowbase_tables" in tables:
+        for table_id, raw in conn.execute("SELECT id, schema_json FROM flowbase_tables"):
+            if re.fullmatch(r"[a-zA-Z0-9_]+", table_id or ""):
+                registered["records_" + table_id] = raw
+    for table in sorted(name for name in tables if name.startswith("records_")):
+        table_hash = hashlib.sha256(table.encode()).hexdigest()
+        if table not in registered:
+            report["issues"].append({"table_sha256": table_hash, "reason": "unregistered_records_table"})
+            continue
+        system[table] = ("row_id", ("created_at", "updated_at", "deleted_at"))
+        try:
+            fields = json.loads(registered[table])
+            if not isinstance(fields, list) or any(not isinstance(f, dict) or not isinstance(f.get("id"), str) for f in fields):
+                raise ValueError
+        except (TypeError, ValueError):
+            report["issues"].append({"table_sha256": table_hash, "reason": "invalid_field_schema"})
+            continue
+        date_fields = [f["id"] for f in fields if f.get("type") == "datetime"]
+        for row_id, raw in conn.execute(f'SELECT row_id, data FROM "{table}"'):
+            row_hash = hashlib.sha256(str(row_id).encode()).hexdigest()
+            try:
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError
+            except (TypeError, ValueError):
+                report["issues"].append({"table_sha256": table_hash, "id_sha256": row_hash, "reason": "invalid_row_json"})
+                continue
+            for field in date_fields:
+                value = data.get(field)
+                if value is None or value == "" or type(value) in (int, float):
+                    continue
+                try:
+                    if not isinstance(value, str):
+                        raise ValueError
+                    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    if instant.utcoffset() is not None:
+                        continue
+                    reason = "unproven_datetime_source"
+                except (ValueError, OverflowError):
+                    reason = "invalid_custom_datetime"
+                report["issues"].append({
+                    "table_sha256": table_hash, "id_sha256": row_hash,
+                    "field_sha256": hashlib.sha256(field.encode()).hexdigest(), "reason": reason,
+                })
+    for table, (identity, columns) in system.items():
+        if table not in tables:
+            continue
+        names = ", ".join(columns)
+        for row_id, *values in conn.execute(f'SELECT {identity}, {names} FROM "{table}"'):
+            for column, value in zip(columns, values):
+                if value is None:
+                    continue
+                report["scanned"] += 1
+                if type(value) in (int, float):
+                    continue
+                try:
+                    if not isinstance(value, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", value):
+                        raise ValueError
+                    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    if instant.utcoffset() is not None:
+                        continue
+                except (ValueError, OverflowError):
+                    report["issues"].append({
+                        "table_sha256": hashlib.sha256(table.encode()).hexdigest(), "column": column,
+                        "id_sha256": hashlib.sha256(str(row_id).encode()).hexdigest(),
+                        "reason": "unrecognized_system_timestamp",
+                    })
+                    continue
+                planned.append((table, identity, column, row_id, instant.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")))
+    report["candidates"] = len(planned)
+    if apply and not report["issues"]:
+        for table, identity, column, row_id, value in planned:
+            conn.execute(f'UPDATE "{table}" SET {column}=? WHERE {identity}=?', (value, row_id))
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--rehearsal-output", type=Path)
+    args = parser.parse_args()
+    source = sqlite3.connect(args.source.resolve().as_uri() + "?mode=ro", uri=True)
+    if args.rehearsal_output is None:
+        report = audit(source)
+    else:
+        args.rehearsal_output.touch(mode=0o600, exist_ok=False)
+        target = sqlite3.connect(args.rehearsal_output)
+        source.backup(target)
+        target.execute("BEGIN IMMEDIATE")
+        try:
+            report = audit(target, apply=True)
+            if report["issues"] or target.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                target.rollback()
+                if not report["issues"]:
+                    raise RuntimeError("rehearsal backup failed integrity check")
+            else:
+                target.commit()
+        finally:
+            target.close()
+    print(json.dumps(report))
+    source.close()
+    return 2 if report["issues"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
