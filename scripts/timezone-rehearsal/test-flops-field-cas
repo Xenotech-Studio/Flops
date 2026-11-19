@@ -1,0 +1,44 @@
+"""Regression checks for bounded timestamp migration with another writer."""
+from pathlib import Path
+import runpy
+import sqlite3
+import tempfile
+
+tool = runpy.run_path(str(Path(__file__).with_name("flops-field-cas")))
+with tempfile.TemporaryDirectory(prefix="flops-time-field-test-") as temp:
+    path = Path(temp) / "fixture.sqlite"
+    worker = sqlite3.connect(path)
+    business = sqlite3.connect(path)
+    worker.executescript("""CREATE TABLE messages(user_id,msg_id,conversation_id,metadata_json,created_at);
+        CREATE TABLE conversations(id,user_id,meta_json,created_at,updated_at);
+        INSERT INTO messages VALUES ('u','m','p','{"timestamp":"2026-01-01T00:30:00","note":"original"}',1767198600);""")
+    old = tool["read_row"](worker, "messages", 1)
+    with business:
+        business.execute("""UPDATE messages SET metadata_json=json_set(metadata_json,
+            '$.timestamp','2026-01-01T01:00:00','$.note','concurrent')""")
+    assert tool["apply_batch"](worker, [("messages", 1, old)], "first") == {
+        "changed": 1, "reconsidered": 1, "skipped": 0,
+    }
+    assert worker.execute("""SELECT json_extract(metadata_json,'$.timestamp'),
+       json_extract(metadata_json,'$.note'),created_at FROM messages""").fetchone() == (
+        "2025-12-31T17:00:00Z", "concurrent", 1767198600,
+    )
+    assert tool["apply_batch"](worker, [("messages", 1, old)], "first")["changed"] == 0
+    with business:
+        business.execute("UPDATE messages SET metadata_json=json_set(metadata_json,'$.note','later')")
+    assert tool["rollback"](worker, "first", 100) == 1
+    assert worker.execute("""SELECT json_extract(metadata_json,'$.timestamp'),
+        json_extract(metadata_json,'$.note') FROM messages""").fetchone() == ("2026-01-01T01:00:00", "later")
+    tool["apply_batch"](worker, [("messages", 1, old)], "second")
+    with business:
+        business.execute("UPDATE messages SET metadata_json=json_set(metadata_json,'$.timestamp','2026-02-01T00:00:00Z')")
+    try:
+        tool["rollback"](worker, "second", 100)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("rollback overwrote a later business clock")
+    assert worker.execute("SELECT count(*) FROM timezone_field_undo WHERE run_id='second'").fetchone() == (1,)
+    business.close()
+    worker.close()
+print("field CAS: re-read, adjacent write preservation, repeat, rollback and rollback conflict passed")

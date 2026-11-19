@@ -1,0 +1,157 @@
+"""Apply bounded Flops timestamp batches to an isolated SQLite copy."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import sqlite3
+from datetime import datetime, timezone
+
+HERE = Path(__file__).resolve().parent
+CLOCKS = runpy.run_path(str(HERE.parent / "rehearse-flops-timezone"))
+
+FIELDS = {
+    "messages": ("metadata_json", "timestamp"),
+    "conversations": ("meta_json", "active_chat_v2_run_started_at"),
+}
+
+
+def replacement(value, epoch, table):
+    if not isinstance(value, str):
+        return None
+    if len(value) <= 10:
+        raise ValueError("timestamp is not an absolute clock")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.utcoffset() is not None:
+        return None
+    if table == "messages":
+        reason, instant = CLOCKS["message_clock"](parsed, epoch)
+    else:
+        reason = "historical_local_shanghai"
+        instant = parsed.replace(tzinfo=CLOCKS["SHANGHAI"]).astimezone(timezone.utc)
+    return instant.isoformat().replace("+00:00", "Z"), reason
+
+
+def install(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS timezone_field_undo (
+      run_id TEXT NOT NULL, table_name TEXT NOT NULL, row_id INTEGER NOT NULL,
+      owner TEXT NOT NULL, object_id TEXT NOT NULL, parent_id TEXT NOT NULL,
+      old_value TEXT NOT NULL, new_value TEXT NOT NULL, source TEXT NOT NULL,
+      PRIMARY KEY(run_id, table_name, row_id)
+    )""")
+
+
+def read_row(db, table, rowid):
+    column, field = FIELDS[table]
+    identity = "msg_id, conversation_id" if table == "messages" else "id, id"
+    return db.execute(
+        f"SELECT user_id,{identity},json_extract({column},?),created_at "
+        f"FROM {table} WHERE rowid=? AND json_valid({column})",
+        ("$." + field, rowid),
+    ).fetchone()
+
+
+def compare_set(db, table, rowid, owner, object_id, parent, old, new):
+    column, field = FIELDS[table]
+    identity = "msg_id" if table == "messages" else "id"
+    parent_column = "conversation_id" if table == "messages" else "id"
+    path = "$." + field
+    return db.execute(
+        f"UPDATE {table} SET {column}=json_set({column},?,?) "
+        f"WHERE rowid=? AND user_id=? AND {identity}=? AND {parent_column}=? "
+        f"AND json_valid({column}) AND json_extract({column},?)=?",
+        (path, new, rowid, owner, object_id, parent, path, old),
+    ).rowcount == 1
+
+
+def apply_batch(db, plans, run_id):
+    """Re-read conflicts under the write lock, preserving neighboring fields."""
+    result = {"changed": 0, "reconsidered": 0, "skipped": 0}
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        install(db)
+        for table, rowid, expected in plans:
+            current = read_row(db, table, rowid)
+            if current is None or current[:3] != expected[:3]:
+                result["skipped"] += 1
+                continue
+            if current != expected:
+                result["reconsidered"] += 1
+            owner, object_id, parent, old, epoch = current
+            update = replacement(old, epoch, table)
+            if update is None:
+                result["skipped"] += 1
+                continue
+            new, reason = update
+            if not compare_set(db, table, rowid, owner, object_id, parent, old, new):
+                raise RuntimeError("clock changed while holding the SQLite write lock")
+            db.execute("INSERT INTO timezone_field_undo VALUES (?,?,?,?,?,?,?,?,?)",
+                       (run_id, table, rowid, owner, object_id, parent, old, new, reason))
+            result["changed"] += 1
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return result
+
+
+def rollback(db, run_id, limit):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        rows = db.execute(
+            "SELECT table_name,row_id,owner,object_id,parent_id,old_value,new_value "
+            "FROM timezone_field_undo WHERE run_id=? ORDER BY row_id DESC LIMIT ?", (run_id, limit)
+        ).fetchall()
+        for table, rowid, owner, object_id, parent, old, new in rows:
+            if not compare_set(db, table, rowid, owner, object_id, parent, new, old):
+                raise RuntimeError("rollback conflicts with a later clock change")
+            db.execute("DELETE FROM timezone_field_undo WHERE run_id=? AND table_name=? AND row_id=?",
+                       (run_id, table, rowid))
+        db.commit()
+        return len(rows)
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("database", type=Path)
+    parser.add_argument("--isolated-root", required=True, type=Path)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--batch-size", type=int, default=100)
+    parser.add_argument("--rollback", action="store_true")
+    args = parser.parse_args()
+    root, path = args.isolated_root.resolve(), args.database.resolve()
+    if not root.is_relative_to(Path("/tmp")) or not path.is_relative_to(root) or path.stat().st_nlink != 1:
+        parser.error("requires a private non-hardlinked database copy under /tmp")
+    if root.stat().st_mode & 0o077 or not 1 <= args.batch_size <= 500:
+        parser.error("requires a private directory and a batch size from 1 to 500")
+    with sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2) as db:
+        if args.rollback:
+            print(json.dumps({"restored": rollback(db, args.run_id, args.batch_size)}))
+            return
+        totals = {"changed": 0, "reconsidered": 0, "skipped": 0}
+        for table, (column, field) in FIELDS.items():
+            last = 0
+            while True:
+                rows = db.execute(
+                    f"SELECT rowid FROM {table} WHERE rowid>? AND json_valid({column}) "
+                    f"AND json_type({column},?)='text' ORDER BY rowid LIMIT ?",
+                    (last, "$." + field, args.batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                last = rows[-1][0]
+                plans = []
+                for (rowid,) in rows:
+                    current = read_row(db, table, rowid)
+                    if current is not None and replacement(current[3], current[4], table):
+                        plans.append((table, rowid, current))
+                if plans:
+                    for key, count in apply_batch(db, plans, args.run_id).items():
+                        totals[key] += count
+        print(json.dumps(totals))
+
+
+if __name__ == "__main__":
+    main()
