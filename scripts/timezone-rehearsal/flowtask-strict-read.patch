@@ -28,3 +28,42 @@ diff --git a/time_policy.py b/time_policy.py
 
 
  def display_record(record: dict[str, Any], time_zone: str, fields: Iterable[str] = TASK_INSTANT_FIELDS) -> dict[str, Any]:
+@@ -240,7 +239,17 @@
+         schedule = dict(raw)
+         tz = schedule_time_zone(schedule, fallback)
+         if schedule.get("timeZone") != tz:
+             schedule["timeZone"] = tz
+             changed = True
++        for field in ("recurrenceEndAt", "recurrence_end_at"):
++            value = schedule.get(field)
++            if isinstance(value, str):
++                try:
++                    date.fromisoformat(value.strip())
++                except ValueError:
++                    pass
++                else:
++                    continue
++            changed = normalize_instant_fields(schedule, (field,)) or changed
+         record[key] = schedule
+     return changed
+diff --git a/periodic_spawn.py b/periodic_spawn.py
+--- a/periodic_spawn.py
++++ b/periodic_spawn.py
+@@ -71,14 +71,12 @@
+     if not s:
+         return None
+-    # A date-only recurrence limit is a civil date, not an instant. Historical
+-    # datetime strings, however, follow the same Asia/Shanghai legacy contract
+-    # as every other offset-free persisted timestamp.
+-    if len(s) == 10:
++    # A date-only recurrence limit is a civil date.
++    if isinstance(raw, str) and len(s) == 10:
+         try:
+             return date.fromisoformat(s)
+         except ValueError:
+             return None
+     try:
+-        return parse_instant(s).astimezone(zone_for(time_zone)).date()
++        return parse_instant(raw, naive_time_zone=None).astimezone(zone_for(time_zone)).date()
+     except (TypeError, ValueError, OSError, OverflowError):
+         return None

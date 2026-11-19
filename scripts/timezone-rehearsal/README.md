@@ -41,5 +41,18 @@ timestamps and leaves the legacy-client input normalization intact. It does
 not remove other persisted-time fallbacks and must not be applied ahead of
 migration and coverage verification.
 
+`test-flowtask-http EXPORT DEPENDENCIES` starts the full FlowTask app on an
+ephemeral loopback port. Apply the strict patch to the export first. It checks
+real authentication, the strict read before/after migration and rollback, old
+client input, numeric epochs, schedule dates and walls, and TTL.
+`test-flowdoc-http EXPORT DEPENDENCIES MIGRATED_BACKUP` starts the full FlowDoc
+app on another ephemeral loopback port and checks the migrated copy through
+its authenticated rows endpoint, including an unrelated user's denial.
+
+`check-tcp-writers --port PORT --db DB [--allow-pid PID ...]` returns nonzero
+if a selected Redis connection cannot be attributed to a listed local PID.
+It samples current TCP connections. It cannot fence later reconnects, prove a
+PID is quiescent, or inventory clients that have yet to select the DB.
+
 Run `python scripts/timezone-rehearsal/test-cutover` for admission closure,
 in-flight drain, failure rollback, and crash recovery in isolated subprocesses.

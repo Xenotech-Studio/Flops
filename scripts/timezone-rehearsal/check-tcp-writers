@@ -1,0 +1,54 @@
+"""Fail-closed local TCP peer check for Redis maintenance rehearsals."""
+import argparse
+import collections
+import ipaddress
+import json
+import re
+import subprocess
+
+
+def unmatched_clients(clients, sockets, allowed, databases):
+    def endpoint(raw):
+        try:
+            host, port = raw.rsplit(":", 1)
+            address = ipaddress.ip_address(host.strip("[]"))
+            mapped = getattr(address, "ipv4_mapped", None)
+            return str(mapped or address), int(port)
+        except (AttributeError, ValueError):
+            return None
+
+    peers = collections.defaultdict(set)
+    for line in sockets.splitlines():
+        cols = line.split()
+        if len(cols) >= 5:
+            address = endpoint(cols[3])
+            if address:
+                peers[address].update(map(int, re.findall(r"pid=(\d+)", line)))
+    counts = collections.Counter()
+    for client in clients:
+        database = int(client.get("db", -1))
+        if database not in databases:
+            continue
+        pids = peers.get(endpoint(client.get("addr")), set())
+        if not pids or not pids <= allowed:
+            counts[database] += 1
+    return dict(counts)
+
+
+if __name__ == "__main__":
+    from redis import Redis
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--db", type=int, action="append", required=True)
+    parser.add_argument("--allow-pid", type=int, action="append", default=[])
+    args = parser.parse_args()
+    # Run client_id and CLIENT LIST on a dedicated connection so the audit's
+    # own socket can be excluded accurately.
+    with Redis(host="127.0.0.1", port=args.port, socket_timeout=3).client() as r:
+        self_id = r.client_id()
+        clients = [row for row in r.client_list() if int(row["id"]) != self_id]
+    sockets = subprocess.check_output(["ss", "-Htnp", "dst", f":{args.port}"], text=True)
+    result = unmatched_clients(clients, sockets, set(args.allow_pid), set(args.db))
+    print(json.dumps({"unapproved_connections_by_db": result}))
+    raise SystemExit(2 if result else 0)

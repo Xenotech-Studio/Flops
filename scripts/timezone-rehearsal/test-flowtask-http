@@ -1,0 +1,117 @@
+"""Exercise the full FlowTask app on an isolated loopback listener."""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+
+import httpx
+import uvicorn
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from scripts.test_sandbox import TestSandbox
+
+
+def load_migration():
+    loader = importlib.machinery.SourceFileLoader("timezone_rehearsal_flowtask", str(HERE / "flowtask"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("strict_export", type=Path)
+    parser.add_argument("dependency_checkout", type=Path)
+    args = parser.parse_args()
+    sys.path[:0] = [str(args.strict_export.resolve()), str(args.dependency_checkout.resolve())]
+    with TestSandbox():
+        import server
+
+        migration = load_migration()
+        db = server.redis_client
+        for user in ("tz-probe-alice", "tz-probe-bob"):
+            db.set(f"access_token:{user}:token-{user}", "isolated")
+        alice = {"Authorization": "Bearer token-tz-probe-alice"}
+        bob = {"Authorization": "Bearer token-tz-probe-bob"}
+        db.set("project:tz-probe", json.dumps({"id": "tz-probe", "users": ["tz-probe-alice"]}))
+        task_id = "9401ab19-6a98-4561-8ab3-d42905dcaffb"
+        key = f"task:{task_id}"
+        legacy = json.dumps({
+            "id": task_id, "project_id": "tz-probe", "users": ["tz-probe-alice"],
+            "startdatetime": "2026-01-01T00:30:00", "enddatetime": 1767225600,
+            "createddatetime": 1767225600000,
+        }).encode()
+        db.set(key, legacy, ex=600)
+        db.sadd("project_tasks:tz-probe", task_id)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            app = uvicorn.Server(uvicorn.Config(server.app, log_level="critical", access_log=False))
+            thread = threading.Thread(target=app.run, kwargs={"sockets": [listener]})
+            thread.start()
+            try:
+                for _ in range(200):
+                    if app.started:
+                        break
+                    if not thread.is_alive():
+                        raise RuntimeError("isolated service exited during startup")
+                    time.sleep(0.02)
+                else:
+                    raise RuntimeError("isolated service timed out")
+                with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as http:
+                    assert http.get("/api/user/timezone").status_code == 401
+                    assert http.put("/api/user/timezone", headers=alice, json={"time_zone": "America/Los_Angeles"}).status_code == 200
+                    assert http.get("/api/user/timezone", headers=bob).json()["time_zone"] == "Asia/Shanghai"
+                    query = {"task_id": task_id, "user_id": "tz-probe-alice", "access_token": "token-tz-probe-alice"}
+                    assert http.get("/api/tasks", params=query, headers=alice).status_code == 500
+                    ttl = db.pttl(key)
+                    run_id, report = migration.migrate(db, apply=True, run_id="isolated-http")
+                    assert report.changed == 1 and not report.issues
+                    task = http.get("/api/tasks", params=query, headers=alice).json()[0]
+                    assert task["startdatetime"] == "2025-12-31T08:30:00-08:00"
+                    assert task["enddatetime"] == task["createddatetime"] == "2025-12-31T16:00:00-08:00"
+                    assert 0 < db.pttl(key) <= ttl
+                    assert migration.migrate(db, apply=False)[1].candidates == 0
+                    created = http.post("/api/add_task", headers=alice, json={
+                        "title": "isolated", "project_id": "tz-probe",
+                        "startdatetime": "2026-01-01T01:00:00",
+                        "periodicSchedule": {"mode": "daily", "timeStart": "09:00", "recurrenceEndAt": "2026-02-01"},
+                    })
+                    assert created.status_code == 200, created.status_code
+                    stored = json.loads(db.get("task:" + created.json()["task"]["id"]))
+                    assert stored["startdatetime"] == "2025-12-31T17:00:00Z"
+                    assert stored["periodicSchedule"]["timeStart"] == "09:00"
+                    assert stored["periodicSchedule"]["recurrenceEndAt"] == "2026-02-01"
+                    legacy_schedule = http.post("/api/add_task", headers=alice, json={
+                        "title": "isolated recurrence", "project_id": "tz-probe",
+                        "periodicSchedule": {
+                            "mode": "daily", "timeStart": "09:00", "recurrenceEndAt": "2026-02-01T00:30:00",
+                        },
+                    })
+                    assert legacy_schedule.status_code == 200
+                    schedule_id = legacy_schedule.json()["task"]["id"]
+                    schedule = json.loads(db.get("task:" + schedule_id))["periodicSchedule"]
+                    assert schedule["recurrenceEndAt"] == "2026-01-31T16:30:00Z"
+                    assert migration.migrate(db, apply=False)[1].candidates == 0
+                    original = db.get(migration._backup_key(run_id, key))
+                    assert original == legacy
+                    db.set(key, original, keepttl=True)
+                    assert http.get("/api/tasks", params=query, headers=alice).status_code == 500
+                    print("FlowTask real HTTP: auth, strict rejection, migration, epoch, date/wall, TTL and rollback passed")
+            finally:
+                app.should_exit = True
+                thread.join(timeout=10)
+                if thread.is_alive():
+                    raise RuntimeError("isolated service did not stop")
+
+
+if __name__ == "__main__":
+    main()

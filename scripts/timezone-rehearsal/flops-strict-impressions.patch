@@ -1,0 +1,29 @@
+diff --git a/backend/infra/time_policy.py b/backend/infra/time_policy.py
+--- a/backend/infra/time_policy.py
++++ b/backend/infra/time_policy.py
+@@ -62,3 +62,3 @@
+-def parse_instant(value: Any, *, naive_time_zone: str = LEGACY_NAIVE_TIME_ZONE) -> datetime:
++def parse_instant(value: Any, *, naive_time_zone: str | None = LEGACY_NAIVE_TIME_ZONE) -> datetime:
+     """Parse an absolute instant to UTC without consulting the process timezone.
+
+@@ -86,5 +86,7 @@
+     else:
+         raise ValueError("datetime must be ISO-8601 or a Unix epoch")
+     if parsed.tzinfo is None or parsed.utcoffset() is None:
++        if naive_time_zone is None:
++            raise ValueError("persisted instant is missing an offset")
+         parsed = parsed.replace(tzinfo=zone_for(naive_time_zone, LEGACY_NAIVE_TIME_ZONE))
+     return parsed.astimezone(timezone.utc)
+diff --git a/backend/agent/identity_system/storage.py b/backend/agent/identity_system/storage.py
+--- a/backend/agent/identity_system/storage.py
++++ b/backend/agent/identity_system/storage.py
+@@ -206,8 +206,5 @@
+ def _parse_iso_datetime_for_impression(raw: Any) -> Optional[datetime]:
+     try:
+-        # Legacy impression timestamps were written without an offset.  They
+-        # follow the repository-wide legacy rule (Asia/Shanghai), never the
+-        # timezone of whichever process happens to read them.
+-        return parse_instant(raw)
++        return parse_instant(raw, naive_time_zone=None)
+     except (ValueError, OSError, OverflowError):
+         return None
