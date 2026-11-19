@@ -1,7 +1,14 @@
 diff --git a/flowbase_system/db.py b/flowbase_system/db.py
 --- a/flowbase_system/db.py
 +++ b/flowbase_system/db.py
-@@ -91,7 +91,10 @@
+@@ -86,12 +86,15 @@
+
+
+ def now_iso() -> str:
+-    """UTC ISO-8601 second-precision timestamp (matches SQLite ``datetime('now')``)."""
+-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
++    """Explicit UTC instant, with the same precision as historical clocks."""
++    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
  def _connect() -> sqlite3.Connection:
@@ -12,10 +19,56 @@ diff --git a/flowbase_system/db.py b/flowbase_system/db.py
      conn.row_factory = sqlite3.Row
      with _pragma_lock:
          conn.execute("PRAGMA journal_mode = WAL")
+diff --git a/flowbase_system/schema.py b/flowbase_system/schema.py
+--- a/flowbase_system/schema.py
++++ b/flowbase_system/schema.py
+@@ -161,6 +161,10 @@
+     if value is None:
+         return None
+     ftype = field.get("type", "text")
++    if ftype == "datetime" and (zone := (field.get("options") or {}).get("report_time_zone")):
++        from flowbase_system.report_dates import normalize_datetime_input
++
++        return normalize_datetime_input(value, zone)
+     if ftype in ("text", "long_text", "url", "email", "select", "date", "datetime"):
+         return str(value)
+     if ftype == "number":
 diff --git a/flowbase_system/store.py b/flowbase_system/store.py
 --- a/flowbase_system/store.py
 +++ b/flowbase_system/store.py
-@@ -1977,6 +1977,19 @@
+@@ -490,8 +490,8 @@
+                 data        TEXT NOT NULL DEFAULT '{{}}',
+                 row_order   INTEGER NOT NULL DEFAULT 0,
+                 version     INTEGER NOT NULL DEFAULT 0,
+-                created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+-                updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
++                created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
++                updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                 deleted_at  TEXT
+             )
+             """
+@@ -1734,11 +1734,20 @@
+         f"WHERE deleted_at IS NULL{where} ORDER BY {sort_expr} {order_sql}, row_order ASC LIMIT ? OFFSET ?"
+     )
+     rows_out: list[dict] = []
++    from flowbase_system.report_dates import persisted_instant
++
++    strict_fields = [f["id"] for f in sch if f.get("type") == "datetime"
++                     and (f.get("options") or {}).get("report_time_zone")]
+     for r in conn.execute(sql, tuple(where_params) + (limit, offset)).fetchall():
+         try:
+             data = json.loads(r["data"] or "{}")
+         except json.JSONDecodeError:
+             data = {}
++        persisted_instant(r["created_at"])
++        persisted_instant(r["updated_at"])
++        for field in strict_fields:
++            if data.get(field) not in (None, ""):
++                persisted_instant(data[field])
+         if fields:
+             data = {k: v for k, v in data.items() if k in fields}
+         rows_out.append(
+@@ -1977,6 +1986,19 @@
          # bucket in SQL, so week/month aggregates roll up correctly and the
          # returned group key is already the bucket key.
          if granularity is not None:
@@ -39,39 +92,56 @@ diff --git a/flowbase_system/report_dates.py b/flowbase_system/report_dates.py
 new file mode 100644
 --- /dev/null
 +++ b/flowbase_system/report_dates.py
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,35 @@
 +"""Calendar day projection for timestamp aggregation."""
 +from datetime import datetime, timezone
 +from zoneinfo import ZoneInfo
 +
 +
++def persisted_instant(value):
++    if type(value) in (int, float):
++        seconds = value / 1000 if abs(value) >= 100_000_000_000 else value
++        return datetime.fromtimestamp(seconds, timezone.utc)
++    if not isinstance(value, str):
++        raise ValueError("expected an absolute timestamp")
++    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
++    if instant.utcoffset() is None:
++        raise ValueError("persisted timestamp is missing an offset")
++    return instant
++
++
++def normalize_datetime_input(value, zone):
++    if value in (None, ""):
++        return None
++    if type(value) in (int, float):
++        persisted_instant(value)
++        return value
++    if not isinstance(value, str) or len(value.strip()) <= 10:
++        raise ValueError("expected a datetime, not a calendar date")
++    instant = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
++    if instant.utcoffset() is None:
++        instant = instant.replace(tzinfo=ZoneInfo(zone))
++    return instant.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
++
++
 +def report_day(value, zone):
 +    if value is None:
 +        return None
-+    try:
-+        if type(value) in (int, float):
-+            seconds = value / 1000 if abs(value) >= 100_000_000_000 else value
-+            instant = datetime.fromtimestamp(seconds, timezone.utc)
-+        elif isinstance(value, str):
-+            instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
-+            if instant.utcoffset() is None:
-+                # Historical wall dates already express the business calendar.
-+                return instant.date().isoformat()
-+        else:
-+            return None
-+        return instant.astimezone(ZoneInfo(zone)).date().isoformat()
-+    except (ValueError, OverflowError, OSError):
-+        return None
++    return persisted_instant(value).astimezone(ZoneInfo(zone)).date().isoformat()
 diff --git a/test_report_dates.py b/test_report_dates.py
 new file mode 100644
 --- /dev/null
 +++ b/test_report_dates.py
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,28 @@
++import pytest
++
 +from flowbase_system.report_dates import report_day
++from flowbase_system.schema import coerce_value
 +
 +
 +def test_shanghai_calendar_survives_utc_conversion():
-+    assert report_day("2026-01-01T00:30:00", "Asia/Shanghai") == "2026-01-01"
++    with pytest.raises(ValueError, match="missing an offset"):
++        report_day("2026-01-01T00:30:00", "Asia/Shanghai")
 +    assert report_day("2025-12-31T16:30:00Z", "Asia/Shanghai") == "2026-01-01"
 +    assert report_day("2025-12-31T16:30:00Z", "UTC") == "2025-12-31"
 +
@@ -80,4 +150,14 @@ new file mode 100644
 +    assert report_day("2026-07-01T07:30:00Z", "America/Los_Angeles") == "2026-07-01"
 +    assert report_day("2026-01-01T07:30:00Z", "America/Los_Angeles") == "2025-12-31"
 +    assert report_day(None, "Asia/Shanghai") is None
-+    assert report_day("invalid", "Asia/Shanghai") is None
++    with pytest.raises(ValueError):
++        report_day("invalid", "Asia/Shanghai")
++
++
++def test_write_boundary_separates_instant_date_and_floating_wall_clock():
++    field = {"type": "datetime", "options": {"report_time_zone": "Asia/Shanghai"}}
++    assert coerce_value(field, "2026-01-01T00:30:00") == "2025-12-31T16:30:00Z"
++    assert coerce_value(field, 1767225600) == 1767225600
++    assert coerce_value(field, 1767225600000) == 1767225600000
++    assert coerce_value({"type": "date"}, "2026-01-01") == "2026-01-01"
++    assert coerce_value({"type": "datetime"}, "2026-01-01T00:30:00") == "2026-01-01T00:30:00"

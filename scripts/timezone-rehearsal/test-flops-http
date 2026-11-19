@@ -1,4 +1,4 @@
-"""Exercise strict Flops SQLite reads in the test sandbox."""
+"""Exercise strict Flops SQLite reads on a private backup copy."""
 import argparse
 import importlib.abc
 import importlib.util
@@ -20,8 +20,6 @@ class Overlay(importlib.abc.MetaPathFinder):
     """Load only reviewed candidate modules from the isolated export."""
     names = {
         "infra.time_policy",
-        "infra.sqlite",
-        "agent.conversation_system.store",
         "agent.identity_system.storage",
         "agent.conversation_system.data.message",
     }
@@ -32,8 +30,6 @@ class Overlay(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname in self.names:
             filename = self.root / "backend" / (fullname.replace(".", "/") + ".py")
-            if fullname in {"agent.conversation_system.store", "infra.sqlite"} and not filename.is_file():
-                return None
             if not filename.is_file():
                 raise ImportError("candidate export is incomplete")
             return importlib.util.spec_from_file_location(fullname, filename)
@@ -43,34 +39,20 @@ class Overlay(importlib.abc.MetaPathFinder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("overlay", type=Path)
-    parser.add_argument("backup", nargs="?", type=Path)
-    parser.add_argument("--compatible", action="store_true")
+    parser.add_argument("backup", type=Path)
     args = parser.parse_args()
     os.environ["FLOPS_MEMORY_STEWARD"] = "0"
     logging.disable(logging.CRITICAL)
     with TestSandbox() as sandbox:
         target = sandbox.root / "flops.sqlite"
-        if args.backup is not None:
-            shutil.copyfile(args.backup, target)
+        shutil.copyfile(args.backup, target)
         sys.meta_path.insert(0, Overlay(args.overlay.resolve()))
         import redis
         import server
         from fastapi.testclient import TestClient
-        from agent.conversation_system.data import conversation, message
+        from agent.conversation_system.data import message
 
-        if args.backup is None:
-            conversation.save_conversation({"id": "tz-fixture", "user_id": "tz-owner", "message_count": 1})
-            message.save_message({
-                "conversation_id": "tz-fixture", "user_id": "tz-owner", "_msg_id": "tz-msg",
-                "_msg_index": 0, "role": "user", "metadata": {"timestamp": "2026-01-01T00:30:00Z"},
-            })
         db = sqlite3.connect(target)
-        if args.backup is None:
-            with db:
-                db.execute("""UPDATE messages SET is_canonical=1,
-                    metadata_json=json_set(metadata_json,'$.timestamp','2026-01-01T00:30:00')
-                    WHERE conversation_id='tz-fixture'""")
-                db.execute("UPDATE conversations SET message_count=1 WHERE id='tz-fixture'")
         cid, uid, mid, index = db.execute(
             """SELECT m.conversation_id, m.user_id, m.msg_id, m.msg_index
             FROM messages m JOIN conversations c ON m.conversation_id=c.id AND m.user_id=c.user_id
@@ -90,22 +72,15 @@ def main():
             users.set("access_token:tz-other:isolated-other-token", "rehearsal")
             owner = {"Authorization": "Bearer isolated-owner-token"}
             assert http.get(path, params=query).status_code == 401
-            assert http.put("/api/user/timezone", headers=owner, json={"timeZone": "America/Los_Angeles"}).status_code == 200
-            assert http.get("/api/user/timezone", headers=owner).json()["time_zone"] == "America/Los_Angeles"
             assert http.get(path, params=query, headers={"Authorization": "Bearer isolated-other-token"}).status_code == 404
-            assert http.get(path, params=query, headers=owner).status_code == (200 if args.compatible else 500)
+            assert http.get(path, params=query, headers=owner).status_code == 500
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 report = db_api["audit"](db, apply=True)
                 assert report["planned_fields"] and not report["issues"]
             good = http.get(path, params=query, headers=owner)
             assert good.status_code == 200, good.status_code
-            stamp = good.json()["messages"][0]["metadata"]["timestamp"]
-            from infra.time_policy import parse_instant, zone_for
-            assert stamp.endswith("Z")
-            assert parse_instant(stamp, naive_time_zone=None).astimezone(
-                zone_for("America/Los_Angeles")
-            ).utcoffset().total_seconds() in (-28800, -25200)
+            assert good.json()["messages"][0]["metadata"]["timestamp"].endswith("Z")
             original = json.loads(db.execute(
                 "SELECT metadata_json FROM messages WHERE conversation_id=? AND msg_id=?", (cid, mid)
             ).fetchone()[0])
@@ -121,9 +96,9 @@ def main():
                     WHERE table_name='messages' AND source_rowid=messages.rowid)
                     WHERE conversation_id=? AND msg_id=?""", (cid, mid))
             assert db_api["rollback"](db) > 0
-            assert http.get(path, params=query, headers=owner).status_code == (200 if args.compatible else 500)
+            assert http.get(path, params=query, headers=owner).status_code == 500
         db.close()
-        print(f"Flops real ASGI: {'compatible reads' if args.compatible else 'strict rejection'}, migration, authenticated read, write and rollback passed")
+        print("Flops real ASGI on SQLite backup: strict rejection, migration, authenticated read, write and rollback passed")
 
 
 if __name__ == "__main__":

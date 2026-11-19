@@ -48,6 +48,25 @@ client input, numeric epochs, schedule dates and walls, and TTL.
 `test-flowdoc-http EXPORT DEPENDENCIES MIGRATED_BACKUP` starts the full FlowDoc
 app on another ephemeral loopback port and checks the migrated copy through
 its authenticated rows endpoint, including an unrelated user's denial.
+Pass `--expect-legacy` with the original backup to check that its row endpoint
+rejects unconverted system timestamps. The migrated path also tests old client
+datetime input. Unzoned user fields retain their floating wall-time behavior;
+fields opted into a report timezone are absolute clocks.
+
+`test-flops-http OVERLAY SQLITE_BACKUP` uses the complete Flops ASGI app and
+real token validation with a private copy of a SQLite backup. Export
+`backend/infra/time_policy.py`, `backend/agent/identity_system/storage.py`, and
+`backend/agent/conversation_system/data/message.py` to the same relative
+paths in the overlay. Apply `flops-strict-impressions.patch` and
+`flops-strict-message.patch` there. The test checks the real messages route
+before and after SQLite migration and rollback and tests the metadata DAO
+write boundary. It needs space for a full copy plus SQLite journal and undo.
+
+`maintenance-admission` closes HTTP and WebSocket admission and holds a shared
+lock from admission through the end of each admitted request. `test-admission`
+tests this with a live in-flight request. The real FlowTask and FlowDoc probes
+also close admission and stop/restart their owned loopback worker. These
+helpers neither stop production workers nor fence out-of-process writers.
 
 `check-tcp-writers --port PORT --db DB [--allow-pid PID ...]` returns nonzero
 if a selected Redis connection cannot be attributed to a listed local PID.
