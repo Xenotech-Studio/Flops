@@ -98,10 +98,10 @@ def test_storage_failure_never_acks(product, monkeypatch):
 
 def prepare_route(product, monkeypatch, *, modern=True, busy=False, kind='codex'):
     server, r, user = product
-    from agent.tools.subagent.steering import CAPABILITY
+    from agent.tools.subagent.steering import CAPABILITY, CLAUDE_CAPABILITY
     device, conv = 'test-device', 'test-parent'
     r.set(f'conversation:{user}:{conv}', json.dumps({}))
-    caps = [f'executor.{kind}.agent', 'executor.subagent.title.v1'] + ([CAPABILITY] if modern else [])
+    caps = [f'executor.{kind}.agent', 'executor.subagent.title.v1'] + ([CLAUDE_CAPABILITY if kind == 'claude' else CAPABILITY] if modern else [])
     executor = {'device_id': device, 'device_name': device, 'capabilities': caps}
     r.set(f'local_executor:{user}:{device}', json.dumps(executor))
     monkeypatch.setattr(server, '_list_online_local_executors', lambda _: [executor])
@@ -112,7 +112,7 @@ def prepare_route(product, monkeypatch, *, modern=True, busy=False, kind='codex'
     monkeypatch.setattr(server, '_stash_spawner_keys_for_subagent', lambda *a, **k: None)
     if busy:
         r.set(f'subagent_session:{user}:test-thread', json.dumps({'task_id': 'old-task', 'status': 'running',
-              'spawner_conversation_id': conv, 'kind': kind, 'codex_control': modern}))
+              'spawner_conversation_id': conv, 'kind': kind, f'{kind}_control': modern}))
         r.sadd(f'running_bg_tasks:{user}:{conv}', 'old-task')
     async def invoke(kind=kind, **changes):
         args = {'agent_type': kind, 'prompt': 'append', 'session_id': 'test-thread',
@@ -261,3 +261,220 @@ def test_optional_timeout_route_to_native_delivery(product, monkeypatch, tmp_pat
             if owner.rpc.active:
                 owner.rpc.finish()
         manager.close_idle()
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_claude_busy_route_respects_capability_even_with_force(product, monkeypatch, modern):
+    invoke = prepare_route(product, monkeypatch, busy=True, kind="claude", modern=modern)
+    server, _, _ = product
+    dispatch = AsyncMock(return_value={
+        **receipt("append-task", "claude-queued-uuid"), "codex_control": False,
+        "claude_control": True, "delivery": {"status": "queued"}, "background": True,
+    })
+    monkeypatch.setattr(server, "_send_run_tool_and_wait_stream", dispatch)
+    result = asyncio.run(invoke(force=True))
+    if modern:
+        args = dispatch.call_args.kwargs["arguments"]
+        assert args["_claude_control_v1"] and args["message_id"] == "stable-id"
+        assert args["_legacy_exec_busy"] is False
+        assert result["delivery"]["status"] == "queued"
+    else:
+        dispatch.assert_not_awaited()
+        assert result["error_code"] == "subagent_session_busy"
+
+
+def test_claude_late_queued_and_unknown_receipts_preserve_confirmed_turn(product):
+    from agent.tools.subagent.data import record_codex_receipt
+    _, r, user = product
+
+    def save(task, turn, delivery, *, terminal=False):
+        data = receipt(task, turn, terminal=terminal)
+        data.pop("codex_control")
+        data.update(claude_control=True, delivery={"status": delivery}, background=True)
+        if delivery == "unknown":
+            data.update(execution_status="failed", agent_ok=False)
+        return record_codex_receipt(r, user, "test-device", "test-parent", data)
+
+    save("confirmed", "native-turn", "accepted")
+    save("confirmed", "queued-confirmed", "queued")
+    save("uncertain", "queued-uncertain", "queued")
+    save("uncertain", "queued-uncertain", "unknown", terminal=True)
+    save("uncertain", "queued-uncertain", "queued")
+    latest = json.loads(r.get(f"subagent_session:{user}:test-thread"))
+    assert latest["turn_id"] == "native-turn" and latest["delivery"]["status"] == "accepted"
+    assert r.smembers(f"running_bg_tasks:{user}:test-parent") == {"confirmed"}
+
+
+def test_claude_dispatch_disconnect_keeps_message_identity(product, monkeypatch):
+    invoke = prepare_route(product, monkeypatch, kind="claude")
+    server, _, _ = product
+    dispatch = AsyncMock(return_value={"ok": False, "error": "executor disconnected"})
+    monkeypatch.setattr(server, "_send_run_tool_and_wait_stream", dispatch)
+    result = asyncio.run(invoke())
+    assert result["message_id"] == "stable-id"
+    assert result["delivery"]["status"] == "unknown"
+
+
+def test_claude_native_turn_replaces_same_sequence_provisional_failure(product):
+    from agent.tools.subagent.data import record_codex_receipt
+    _, r, user = product
+
+    def save(task, turn, delivery, *, outcome="running"):
+        data = receipt(task, turn, terminal=outcome != "running")
+        data.pop("codex_control")
+        data.update(claude_control=True, delivery={"status": delivery}, background=True)
+        if outcome == "failed":
+            data.update(execution_status="failed", agent_ok=False,
+                        terminal_error={"code": "previous_error"}, result_text="previous output",
+                        model_discovery={"available": []}, pending_question={"question": "previous"})
+        elif outcome == "completed":
+            data.update(result_text="new output")
+        return record_codex_receipt(r, user, "test-device", "test-parent", data)
+
+    def session():
+        return json.loads(r.get(f"subagent_session:{user}:test-thread"))
+
+    save("first", "claude-queued-first", "queued")
+    save("first", "claude-queued-first", "unknown", outcome="failed")
+    assert session()["terminal_error"] == {"code": "previous_error"}
+    assert session()["result_summary"] == "previous output"
+
+    save("next", "claude-turn-next", "accepted")
+    save("first", "claude-queued-first", "unknown", outcome="failed")
+    latest = session()
+    assert latest["turn_id"] == "claude-turn-next"
+    assert latest["status"] == "running"
+    stale_fields = {"terminal_error", "result_summary", "model_discovery", "pending_question", "completion_status"}
+    assert not stale_fields & latest.keys()
+    assert r.smembers(f"running_bg_tasks:{user}:test-parent") == {"next"}
+
+    # Simulate a running row written by an older worker before this fix.
+    latest.update(terminal_error={"code": "previous_error"}, model_discovery={"available": []})
+    r.set(f"subagent_session:{user}:test-thread", json.dumps(latest), keepttl=True)
+    save("next", "claude-turn-next", "accepted", outcome="completed")
+    save("next", "claude-turn-next", "accepted")
+    latest = session()
+    assert latest["status"] == "done"
+    assert latest["result_summary"] == "new output"
+    assert not {"terminal_error", "model_discovery"} & latest.keys()
+    thin = receipt("first", "claude-queued-first", terminal=True)
+    thin.pop("codex_control")
+    thin.pop("result_text")
+    thin.update(claude_control=True, delivery={"status": "unknown"}, execution_status="failed", agent_ok=False)
+    record_codex_receipt(r, user, "test-device", "test-parent", thin)
+    first = json.loads(r.get(f"subagent_task:{user}:first"))
+    assert first["result_summary"] == "previous output"
+    assert first["terminal_error"] == {"code": "previous_error"}
+
+
+def test_claude_accepted_ack_echoes_event_identity(product):
+    server, _, user = product
+    websocket = SimpleNamespace(send_json=AsyncMock())
+    data = receipt("accepted-task", "claude-turn-one")
+    data.update(claude_control=True, delivery={"status": "accepted"}, event_id="accepted")
+    asyncio.run(server._receive_codex_task_event(websocket, user, "test-device", data))
+    websocket.send_json.assert_awaited_once_with(
+        {"type": "task_event_ack", "task_id": "accepted-task", "event": "started", "event_id": "accepted"},
+    )
+
+
+def test_claude_terminal_retry_preserves_failure_and_fills_missing_details(product):
+    from agent.tools.subagent.data import record_codex_receipt
+    _, r, user = product
+    row = receipt("terminal-task", "claude-turn-one", terminal=True)
+    row.pop("codex_control")
+    row.update(claude_control=True, execution_status="failed", agent_ok=False,
+               terminal_error={"code": "failed"}, result_text="original output")
+
+    def save(data):
+        return record_codex_receipt(r, user, "test-device", "test-parent", data)
+
+    key = f"subagent_task:{user}:terminal-task"
+    save(row)
+    first = json.loads(r.get(key))
+    save(row)
+    assert json.loads(r.get(key)) == first
+    thin = {k: v for k, v in row.items() if k not in ("terminal_error", "result_text")}
+    save(thin)
+    assert json.loads(r.get(key)) == first
+    save({**thin, "model_discovery": {"available": ["model"]}})
+    completed = json.loads(r.get(key))
+    assert completed["terminal_error"] == {"code": "failed"}
+    assert completed["result_summary"] == "original output"
+    assert completed["model_discovery"] == {"available": ["model"]}
+    save({**thin, "execution_status": "completed", "agent_ok": True, "result_text": "conflicting"})
+    assert json.loads(r.get(key)) == completed
+    latest = json.loads(r.get(f"subagent_session:{user}:test-thread"))
+    assert latest["status"] == "failed"
+    assert latest["result_summary"] == "original output"
+
+
+def test_claude_terminal_retry_backfills_empty_summary_and_allows_native_confirmation(product):
+    from agent.tools.subagent.data import record_codex_receipt
+    _, r, user = product
+    row = receipt("confirmed-late", "claude-queued-original", terminal=True)
+    row.pop("codex_control")
+    row.pop("result_text")
+    row.update(claude_control=True, execution_status="failed", agent_ok=False,
+               delivery={"status": "unknown"})
+
+    def save(data):
+        return record_codex_receipt(r, user, "test-device", "test-parent", data)
+
+    key = f"subagent_task:{user}:confirmed-late"
+    save(row)
+    save({**row, "result_text": "late diagnostic", "terminal_error": {"code": "unknown"}})
+    assert json.loads(r.get(key))["result_summary"] == "late diagnostic"
+
+    save({**row, "turn_id": "claude-turn-confirmed", "execution_status": "completed",
+          "agent_ok": True, "delivery": {"status": "accepted"}, "result_text": "native output"})
+    save(row)
+    completed = json.loads(r.get(key))
+    assert completed["status"] == "done"
+    assert completed["turn_id"] == "claude-turn-confirmed"
+    assert completed["result_summary"] == "native output"
+    assert "terminal_error" not in completed
+
+
+@pytest.mark.parametrize("evidence", ["unknown", "transcript"])
+@pytest.mark.parametrize("provisional_first", [True, False])
+def test_claude_completion_notifies_only_for_native_outcomes(product, evidence, provisional_first):
+    server, r, user = product
+    websocket = SimpleNamespace(send_json=AsyncMock())
+    native = receipt("append", "claude-turn-native", terminal=True)
+    native.pop("codex_control")
+    native.update(claude_control=True, delivery={"status": "accepted"})
+    uncertain_delivery = ({"status": "unknown"} if evidence == "unknown" else
+                          {"status": "accepted", "confirmed_by": "transcript"})
+    provisional = {**native, "turn_id": "claude-queued-append", "execution_status": "failed",
+                   "agent_ok": False, "delivery": uncertain_delivery}
+
+    def receive(data):
+        asyncio.run(server._receive_codex_task_event(websocket, user, "test-device", dict(data)))
+
+    key = f"pending_task_events:{user}:test-parent"
+    if provisional_first:
+        receive(provisional)
+        receive(provisional)
+        assert r.llen(key) == 0
+        server._wake_spawner_for_subagent.assert_not_awaited()
+        assert json.loads(r.get(f"subagent_task:{user}:append"))["delivery"] == uncertain_delivery
+
+    receive(native)
+    receive(provisional)
+    receive(native)
+    receive({**native, "task_id": "another-subscription"})
+    completed = json.loads(r.get(f"subagent_task:{user}:append"))
+    assert completed["status"] == "done"
+    assert completed["turn_id"] == "claude-turn-native"
+    assert server._wake_spawner_for_subagent.await_count == 3
+
+    real_failure = {**native, "task_id": "next", "turn_id": "claude-turn-next", "turn_sequence": 2,
+                    "execution_status": "failed", "agent_ok": False}
+    receive(real_failure)
+    receive(real_failure)
+    assert [(item["turn_id"], item["status"]) for item in map(json.loads, r.lrange(key, 0, -1))] == [
+        ("claude-turn-native", "done"), ("claude-turn-next", "failed"),
+    ]
+    assert all(call.args[0]["event"] == "finished" for call in websocket.send_json.await_args_list)
+    assert websocket.send_json.await_count == (8 if provisional_first else 6)

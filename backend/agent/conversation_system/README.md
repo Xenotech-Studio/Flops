@@ -250,9 +250,9 @@ WHERE outcome <> 'running';
 - 请求体（JSON，可选为空对象）：`{"k_conv_wire"?: "...", "k_agent_wire"?: "..."}`。加密对话与绑定加密
   Agent 沿用 `unwrap_request_keys` 解包到本请求 `contextvar`，`finally` 立即清除；不落盘密钥、不写正文日志、
   不自动开启请求录制、不创建对话 run 或追加消息。
-- 语义：跳过自动百分比触发阈值（`force=True`），其余保尾下限、工具配对、工具/图片代际降档、供应商超限递归分段、
-  质量门、压后目标预算与 SQLite CAS 原子提交与自动压缩完全一致；代际状态与采集标签记 `reason` / `trigger_reason`
-  为 `manual_compaction`。
+- 语义：跳过自动百分比触发阈值（`force=True`）。低于自动触发线时收拢最近 10 条之前可压缩的历史，工具调用及结果按协议一起保留；
+  达到触发线后使用自动压缩的 33% 选点规则。候选摘要须缩小请求并符合发送安全线，同时通过质量门与 SQLite CAS 原子提交。
+  代际状态与采集标签记 `reason` / `trigger_reason` 为 `manual_compaction`。
 - 响应与状态码：
   - `200`（`status="compacted"`, `ok=true`, `compacted=true`）：返回新 `generation`、`active_context_summary_id`、
     `covers_exclusive_end`、`context_summaries`、`context_projection_l1` 与 `context_usage`。

@@ -137,7 +137,7 @@ Flops 跟 OpenClaw 在系统架构目标上不同，OpenClaw 希望把所有东�
 | 维度 | 要点 |
 |------|------|
 | 存储 | agentfs（Redis 逻辑文件）+ FlowDoc 笔记空间 |
-| 主 agent 可见 | SOUL / MEMORY / MEMORY_RECENT 全量进 system（有硬上限） |
+| 主 agent 可见 | SOUL / MEMORY / MEMORY_RECENT 各按模型窗口等比注入，100 万 token 时每项最多 32,000 字符，超限时保留首尾。近期记忆存储上限为 32,000 字符 |
 | 主 agent 不可直接写 | 记忆条线与印象结构 |
 | 写入执行者 | 统一「记忆管理员」迷你 agent + hook |
 | 关键 hook | 每轮回复后；冥想结束；每日睡眠 |

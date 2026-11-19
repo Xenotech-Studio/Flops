@@ -46,7 +46,7 @@ def _steward_enabled() -> bool:
 class FlopsMemory:
     async def recall(
         self, session: Optional[Session], *, query: Optional[Query] = None,
-        agent_id: str = "", reference_text: str = "",
+        agent_id: str = "", reference_text: str = "", window_tokens: int = 0,
     ) -> str:
         """读 agent 记忆，返回注入 system 的记忆段。
 
@@ -56,6 +56,8 @@ class FlopsMemory:
         （每步变；框架 Memory 签名没有这个槽，所以 FlopsRunner 直调本 seam 传入）。
         加密 agent 缺 K_agent 的降级 + 拒读防误写在 get_agent_memory_system_section_text
         内部已处理（决策②：框架照产品）。
+        ``window_tokens``（产品扩展 kwarg）= 当前模型窗口，>0 时长期/近期按窗口等比上限
+        裁注入版本（存储不动），见 storage.get_agent_memory_system_section_text。
         """
         from agent.identity_system.storage import get_agent_memory_system_section_text
         r = redis_clients.redis_client_user
@@ -66,6 +68,7 @@ class FlopsMemory:
             return ""
         return get_agent_memory_system_section_text(
             r, session.owner_id, baid, extra_reference_text=reference_text,
+            window_tokens=window_tokens,
         )
 
     async def remember(self, session: Session) -> None:
@@ -110,12 +113,17 @@ class FlopsAgent(Agent):
     @override
     async def persona(
         self, session: Optional[Session], *, query: Optional[Query] = None,
-        agent_id: str = "",
+        agent_id: str = "", window_tokens: int = 0,
     ) -> str:
         """人设段 = 【用户 SOUL】+ 身份衔接。字节与迁移前
         `build_chat_system_prompt_content` 的前两段逐字相同（golden system 锁）。
-        ``agent_id`` 产品扩展 kwarg，语义同 :meth:`FlopsMemory.recall`。"""
-        from agent.identity_system.storage import ensure_agent_soul_file_exists, get_soul_text_for_agent
+        ``agent_id`` / ``window_tokens`` 产品扩展 kwarg，语义同 :meth:`FlopsMemory.recall`；
+        window_tokens>0 时 SOUL 按窗口等比上限做头尾保留裁剪（存储不动）。"""
+        from agent.identity_system.storage import (
+            ensure_agent_soul_file_exists,
+            get_soul_text_for_agent,
+            soul_text_for_injection,
+        )
         from agent.llm_system.prompts import (
             _SOUL_DEFER_IDENTITY_LEAD,  # pyright: ignore[reportPrivateUsage]
             format_user_soul_system_section,
@@ -125,7 +133,7 @@ class FlopsAgent(Agent):
         r = redis_clients.redis_client_user
         baid = (agent_id or "").strip() or str((session.meta or {}).get("bound_agent_id") or "").strip()
         ensure_agent_soul_file_exists(r, session.owner_id, baid)
-        soul = get_soul_text_for_agent(r, session.owner_id, baid)
+        soul = soul_text_for_injection(get_soul_text_for_agent(r, session.owner_id, baid), window_tokens)
         return format_user_soul_system_section(soul) + _SOUL_DEFER_IDENTITY_LEAD
 
 

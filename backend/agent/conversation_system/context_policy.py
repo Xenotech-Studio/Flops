@@ -253,7 +253,8 @@ def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_t
         return stable.plan(*compress.context_policy_config(), _prepared(conversation),
             _active(conversation), conversation[stable.STATE_KEY], format_metadata=format_message_metadata,
             window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
-            fixed_overhead_tokens=fixed_overhead_tokens, force=force)
+            fixed_overhead_tokens=fixed_overhead_tokens, force=force,
+            send_safety_tokens=compress.context_wire_safe_tokens(model_id))
     except stable.ProjectionFailure as exc:
         logger.warning("context generation planning refused: %s", exc)
         return None
@@ -337,11 +338,13 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 window_usable=compress.model_max_input_tokens_for(main_model_id),
                 fixed_overhead_tokens=fixed_overhead_tokens,
                 exact_tail_start=int(boundary["start_exclusive_end"]),
+                send_safety_tokens=compress.context_wire_safe_tokens(main_model_id),
             )
         else:
             planned = stable.plan(config, policy, messages, _active(conversation), state,
                 format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
-                fixed_overhead_tokens=fixed_overhead_tokens, force=force)
+                fixed_overhead_tokens=fixed_overhead_tokens, force=force,
+                send_safety_tokens=compress.context_wire_safe_tokens(main_model_id))
         if planned is None:
             return finish_task("skip:not_needed")
         summary_history = stable.summary_history(
@@ -402,10 +405,17 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         if len(latest_messages) < hi or stable.history_digest(latest_messages[lo:hi]) != stable.history_digest(messages[lo:hi]):
             return finish_task("skip:summary_source_changed")
         stable.validate_history(state, latest_messages)
+        # The 33% target is the selection goal, not a commit gate: once optional tool
+        # restorations are gone, a summary that still misses it is accepted only if the
+        # request fits the same send safety line as the final request guard and is
+        # strictly smaller than the current generation's projection of the same history.
+        baseline_tokens = stable.project(config, latest_messages, current_active, current_state,
+            format_metadata=format_message_metadata, fixed_overhead_tokens=fixed_overhead_tokens).total_tokens
         candidate = stable.next_generation(config, policy, latest_messages, state, record,
             format_metadata=format_message_metadata, target_tokens=int(planned["target_tokens"]),
             fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]),
-            reason=trigger_reason)
+            reason=trigger_reason, send_safety_tokens=compress.context_wire_safe_tokens(main_model_id),
+            baseline_tokens=baseline_tokens)
         # CAS rejects concurrent compaction; the re-read above includes arrivals
         # during summarization. Later arrivals still pass the final request guard.
         if not persistence.compare_and_swap(

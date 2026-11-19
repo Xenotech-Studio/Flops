@@ -399,7 +399,7 @@ export default function Settings({ onClose }) {
   const [memoryLongOk, setMemoryLongOk] = useState(false);
 
   const [memoryRecentText, setMemoryRecentText] = useState('');
-  const [memoryRecentMax, setMemoryRecentMax] = useState(12000);
+  const [memoryRecentMax, setMemoryRecentMax] = useState(32000);
   const [memoryRecentErr, setMemoryRecentErr] = useState(null);
   const [memoryRecentOk, setMemoryRecentOk] = useState(false);
 
@@ -1207,7 +1207,7 @@ export default function Settings({ onClose }) {
         memoryLongBaselineRef.current = { agentId, text: longContent };
 
         let recentContent = '';
-        let recentMax = 12000;
+        let recentMax = 32000;
         if (mr.ok) {
           const j = await mr.json();
           recentContent = typeof j.content === 'string' ? j.content : '';

@@ -7,7 +7,9 @@ Flops 系统提示词：普通文本（人设与规则）+ 运行时上下文（
 """
 
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple, cast
+import unicodedata
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 # 记忆去重：过短片段不做「重复」判定，避免误删列表项、单字等
 _MEMORY_DEDUPE_MIN_UNIT_CHARS = 28
@@ -446,6 +448,158 @@ def format_user_soul_system_section(soul_text: str) -> str:
     return "" + s + "\n\n"
 
 
+# ── 主请求人设 / 记忆注入上限：按当前模型窗口等比 ─────────────────────────────
+# 100 万 token 窗口及以上满额；更小窗口按 窗口 / 100 万 等比（50 万减半、25 万再减半）。
+# 只裁注入副本，存储原文不动；超长时头尾各留一半，中段换成一行说明（说明计入上限）。
+IDENTITY_INJECTION_FULL_WINDOW_TOKENS = 1_000_000
+SOUL_INJECTION_MAX_CHARS_AT_FULL_WINDOW = 32_000
+MEMORY_LONG_INJECTION_MAX_CHARS_AT_FULL_WINDOW = 32_000
+MEMORY_RECENT_INJECTION_MAX_CHARS_AT_FULL_WINDOW = 32_000
+# 头尾任一侧少于这个字数就不再保留残片，整段只留说明。
+_INJECTION_CLIP_MIN_SIDE_CHARS = 8
+
+
+@dataclass(frozen=True)
+class IdentityInjectionLimits:
+    """一次主请求里 SOUL / 长期 MEMORY / 近期 MEMORY_RECENT 各自最多注入的字符数（含省略说明）。"""
+
+    window_tokens: int
+    soul: int
+    memory_long: int
+    memory_recent: int
+
+
+def identity_injection_limits(window_tokens: int) -> IdentityInjectionLimits:
+    """按模型窗口（token）等比算三段注入上限；整数运算，不受浮点误差影响。"""
+    w = max(1, int(window_tokens))
+    scale = min(w, IDENTITY_INJECTION_FULL_WINDOW_TOKENS)
+
+    def cap(full: int) -> int:
+        return max(1, full * scale // IDENTITY_INJECTION_FULL_WINDOW_TOKENS)
+
+    return IdentityInjectionLimits(
+        window_tokens=w,
+        soul=cap(SOUL_INJECTION_MAX_CHARS_AT_FULL_WINDOW),
+        memory_long=cap(MEMORY_LONG_INJECTION_MAX_CHARS_AT_FULL_WINDOW),
+        memory_recent=cap(MEMORY_RECENT_INJECTION_MAX_CHARS_AT_FULL_WINDOW),
+    )
+
+
+_GRAPHEME_JOINERS = frozenset({"\u200d"})  # ZWJ：emoji 序列连接符
+
+
+def _is_grapheme_extender(ch: str) -> bool:
+    """会粘在前一个字符上的码点：组合附加符、变体选择符、肤色修饰、ZWJ、标签字符。"""
+    cp = ord(ch)
+    return (
+        unicodedata.combining(ch) != 0
+        or unicodedata.category(ch) in ("Mn", "Me", "Mc")
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or 0x1F3FB <= cp <= 0x1F3FF
+        or 0xE0020 <= cp <= 0xE007F
+        or ch in _GRAPHEME_JOINERS
+    )
+
+
+def _is_regional_indicator(ch: str) -> bool:
+    return 0x1F1E6 <= ord(ch) <= 0x1F1FF
+
+
+def safe_cut_index(text: str, index: int, *, toward_start: bool) -> int:
+    """把切点挪到字素簇边界上（不劈开组合字符、emoji ZWJ 序列、国旗、\\r\\n）。
+
+    toward_start=True 往前挪（用于头部的结束位置，只会少留），否则往后挪（用于尾部的
+    起始位置，同样只会少留）。Python str 按码点索引，不存在劈开代理对的问题。
+    """
+    n = len(text)
+    i = max(0, min(n, index))
+
+    def splits(at: int) -> bool:
+        if at <= 0 or at >= n:
+            return False
+        cur, prev = text[at], text[at - 1]
+        if _is_grapheme_extender(cur) or prev in _GRAPHEME_JOINERS:
+            return True
+        if prev == "\r" and cur == "\n":
+            return True
+        if _is_regional_indicator(cur) and _is_regional_indicator(prev):
+            run = 0
+            j = at - 1
+            while j >= 0 and _is_regional_indicator(text[j]):
+                run += 1
+                j -= 1
+            return run % 2 == 1
+        return False
+
+    while splits(i):
+        i = i - 1 if toward_start else i + 1
+    return i
+
+
+def clip_injection_middle(
+    text: str,
+    max_chars: int,
+    *,
+    original_chars: int,
+    retrieval_hint: str,
+    deduplicated: bool = False,
+) -> str:
+    """超过 max_chars 时头尾各留约一半、中段换成说明；说明计入 max_chars。
+
+    说明写明：存储原文字数（original_chars）、本次实际注入的头尾字数、未注入的字数，以及
+    retrieval_hint（完整内容的真实获取方式）。deduplicated=True 表示 text 已先去掉与上文
+    重复的段落（未注入字数按去重后的正文计）。上限小到放不下说明加两侧各
+    _INJECTION_CLIP_MIN_SIDE_CHARS 字时，整段只留说明；极小预算下使用更短的说明。
+    """
+    body = text or ""
+    limit = max(0, int(max_chars))
+    if len(body) <= limit:
+        return body
+    dedupe_note = "（已先去掉与上文重复的段落）" if deduplicated else ""
+
+    def marker(kept: int) -> str:
+        omitted = len(body) - kept
+        if kept <= 0:
+            return (
+                f"【此段未注入：存储原文 {original_chars} 字符{dedupe_note}，超出当前模型窗口下的注入上限 "
+                f"{limit} 字符。{retrieval_hint}】"
+            )
+        return (
+            f"\n\n……【中段未注入：存储原文 {original_chars} 字符{dedupe_note}，本次只注入开头和结尾共 "
+            f"{kept} 字符，省略中间 {omitted} 字符。{retrieval_hint}】……\n\n"
+        )
+
+    kept = limit - len(marker(limit))
+    while kept > 0 and kept + len(marker(kept)) > limit:
+        kept -= 1
+    if kept < 2 * _INJECTION_CLIP_MIN_SIDE_CHARS:
+        note = marker(0)
+        if len(note) <= limit:
+            return note
+        compact = f"【原文未注入。{retrieval_hint}】"
+        if len(compact) <= limit:
+            return compact
+        return "【原文未注入】"[:limit]
+    head_end = safe_cut_index(body, kept // 2, toward_start=True)
+    tail_start = safe_cut_index(body, len(body) - (kept - kept // 2), toward_start=False)
+    head, tail = body[:head_end], body[tail_start:]
+    return head + marker(len(head) + len(tail)) + tail
+
+
+def soul_injection_retrieval_hint() -> str:
+    """SOUL 没有对话内读取工具（memory_recall 不覆盖 SOUL.md），只能如实告知。"""
+    return "对话中没有读取完整人设的工具；完整人设由用户在该 agent 的人设设置中维护，需要被省略的部分时请询问用户。"
+
+
+def memory_injection_retrieval_hint(agent_id: str, file_name: str) -> str:
+    """长期 / 近期记忆的完整正文可经根级工具 memory_recall 的 url 模式按段读取。"""
+    return (
+        f'完整内容可调用 memory_recall 并只传 url="flops-memory://{agent_id}/{file_name}" 读取；'
+        "过长时分段返回，按结果中的 next_offset 作为 offset 续读。"
+    )
+
+
 def _normalize_for_memory_dedupe(s: str) -> str:
     t = (s or "").strip().lower()
     return re.sub(r"\s+", " ", t).strip()
@@ -501,12 +655,19 @@ def dedupe_memory_layers_for_system_prompt(
     memory_recent: str,
     daily_combined: str,
     extra_reference_text: str = "",
+    *,
+    clip_layer: Optional[Callable[[str, str], str]] = None,
 ) -> Tuple[str, str, str]:
     """
     在拼入 system 前压缩记忆：
     - 相对【用户 SOUL】与 extra_reference_text（一般为称呼段 + 记忆之后的整段平台 system）去掉重复段落或长句重复；
     - 近期相对长期、按日相对长期+近期再去重，避免三层抄同一句话。
     返回 (long, recent, daily) 均为 strip 后的正文。
+
+    clip_layer(layer, text)（layer ∈ "long" / "recent"）在每层去重**之后**裁成注入版本；
+    后一层去重的参照是前一层**实际注入**的文本——被裁掉的中段不再算"上文已有"，
+    否则近期里与长期中段相同的段落会被去重删掉、而长期那份又没注入，两边都看不到。
+    soul_text 也应传实际注入的人设文本，道理相同。
     """
     soul = soul_text or ""
     extra = extra_reference_text or ""
@@ -517,6 +678,9 @@ def dedupe_memory_layers_for_system_prompt(
     u_long = _memory_paragraph_units(memory_long)
     k_long = _filter_redundant_memory_units(u_long, blob0, norms0)
     long_out = "\n\n".join(k_long).strip()
+    if clip_layer is not None and long_out:
+        long_out = clip_layer("long", long_out).strip()
+        k_long = _memory_paragraph_units(long_out)
 
     norms1 = set(norms0)
     for u in k_long:
@@ -528,6 +692,9 @@ def dedupe_memory_layers_for_system_prompt(
     u_recent = _memory_paragraph_units(memory_recent)
     k_recent = _filter_redundant_memory_units(u_recent, blob1, norms1)
     recent_out = "\n\n".join(k_recent).strip()
+    if clip_layer is not None and recent_out:
+        recent_out = clip_layer("recent", recent_out).strip()
+        k_recent = _memory_paragraph_units(recent_out)
 
     norms2 = set(norms1)
     for u in k_recent:
@@ -550,9 +717,11 @@ def format_agent_memory_system_section(
     *,
     soul_text: str = "",
     extra_reference_text: str = "",
+    clip_layer: Optional[Callable[[str, str], str]] = None,
 ) -> str:
     """
     将用户可编辑的长期 / 近期记忆拼入 system（紧接在【用户 SOUL】语义段之后）。
+    clip_layer 见 dedupe_memory_layers_for_system_prompt（按窗口裁注入版本，不改存储）。
     daily_combined 保留参数以便测试或特例；**主路径传空串**，近七日按日不注入主对话。
     空块不注入，避免浪费 token。
     默认按 soul_text、extra_reference_text（一般为称呼段 + 记忆之后的整段平台 system）及 long→recent→daily 级联去重。
@@ -563,6 +732,7 @@ def format_agent_memory_system_section(
         memory_recent or "",
         daily_combined or "",
         extra_reference_text=extra_reference_text or "",
+        clip_layer=clip_layer,
     )
     blocks: List[str] = []
     if ml:

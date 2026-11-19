@@ -20,7 +20,7 @@ import re
 from flops_agent.crypto import aes_gcm_encrypt
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
 from infra.time_policy import parse_instant, utc_iso, utc_now
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 # 各逻辑文件字符上限（与 docs/devdoc/MEMORY_SYSTEM_TECH.md 一致）
 AGENTF_SOUL_MAX_CHARS = 32000
 AGENTF_MEMORY_MAX_CHARS = 32000
-AGENTF_MEMORY_RECENT_MAX_CHARS = 12000
+AGENTF_MEMORY_RECENT_MAX_CHARS = 32000
 AGENTF_MEMORY_DAY_MAX_CHARS = 8000
 # 对话气泡显示名、系统提示中的称呼/自称（UTF-8 字符数上限）
 AGENT_DISPLAY_NAME_MAX_CHARS = 64
@@ -1128,19 +1128,47 @@ def resolve_conversation_bound_agent_id(
     return chosen, changed
 
 
+def soul_text_for_injection(soul_text: str, window_tokens: int) -> str:
+    """主请求实际注入的 SOUL 正文：window_tokens>0 时按窗口等比上限做头尾保留裁剪；
+    0 表示不限（run 外的预览/诊断路径）。人设段与记忆段的去重参照都用这一份，保证一致。"""
+    from agent.llm_system.prompts import (
+        clip_injection_middle,
+        identity_injection_limits,
+        soul_injection_retrieval_hint,
+    )
+
+    s = (soul_text or "").strip()
+    if window_tokens <= 0 or not s:
+        return s
+    return clip_injection_middle(
+        s,
+        identity_injection_limits(window_tokens).soul,
+        original_chars=len(s),
+        retrieval_hint=soul_injection_retrieval_hint(),
+    )
+
+
 def get_agent_memory_system_section_text(
     r: "Optional[SyncRedisLike]",
     user_id: str,
     agent_id: str,
     *,
     extra_reference_text: str = "",
+    window_tokens: int = 0,
 ) -> str:
     """
     读取 agent 记忆并格式化为可拼入单条 system 的文本（无内容则空串）。
     主对话注入：MEMORY（长期）、MEMORY_RECENT（近期）；不注入近七日按日块（按日仅由记忆 steward 维护并对照）。
     与同 agent 的 SOUL 及 extra_reference_text（一般为称呼 + 记忆之后的整段平台 system）去重后再注入。
+    window_tokens>0（主请求，当前模型窗口）时：SOUL 参照取实际注入的裁剪版本，长期/近期在去重后
+    按窗口等比上限裁注入版本；存储原文不动。0 表示不限（run 外预览/诊断路径的旧行为）。
     """
-    from agent.llm_system.prompts import format_agent_memory_system_section
+    from agent.llm_system.prompts import (
+        clip_injection_middle,
+        format_agent_memory_system_section,
+        identity_injection_limits,
+        memory_injection_retrieval_hint,
+    )
 
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
@@ -1157,10 +1185,32 @@ def get_agent_memory_system_section_text(
     long_s = m1.strip() if isinstance(m1, str) else ""
     m2 = rec.get("memory_recent")
     recent_s = m2.strip() if isinstance(m2, str) else ""
+    clip_layer: Callable[[str, str], str] | None = None
+    if window_tokens > 0:
+        limits = identity_injection_limits(window_tokens)
+        soul_s = soul_text_for_injection(soul_s, window_tokens)
+        layers = {
+            "long": (limits.memory_long, len(long_s), "MEMORY.md"),
+            "recent": (limits.memory_recent, len(recent_s), "MEMORY_RECENT.md"),
+        }
+
+        def clip_memory_layer(layer: str, text: str) -> str:
+            cap, original, file_name = layers[layer]
+            return clip_injection_middle(
+                text,
+                cap,
+                original_chars=original,
+                retrieval_hint=memory_injection_retrieval_hint(aid, file_name),
+                deduplicated=len(text) != original,
+            )
+
+        clip_layer = clip_memory_layer
+
     return format_agent_memory_system_section(
         long_s,
         recent_s,
         "",
         soul_text=soul_s,
         extra_reference_text=extra_reference_text or "",
+        clip_layer=clip_layer,
     )

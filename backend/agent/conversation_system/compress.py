@@ -264,11 +264,12 @@ def verbatim_min_tail_messages() -> int:
 
 def reserved_tail_messages() -> int:
     """
-    强制保留为 raw 不被压缩的最近 N 条消息（硬地板）：选 covers_exclusive_end 时 clamp 到
-    `len(messages) - N`。与 verbatim_min_tail_messages（按 L1 字符约束尾部）正交：这一条按
-    *条数* 兜底，避免大消息把尾部硬塞满后压缩边界仍越界。
+    压缩选点的起点：保留最近 N 条原文消息的边界（默认 10），工具调用与结果按协议对齐时
+    只会多留不会少留。选点只从这里往更早方向找（见 flops_agent stable_compaction
+    ``choose_recent_boundary``）：起点合计已达窗口 × min_window_fraction 目标就选起点；
+    否则逐条多留原文、在再多留一条就超目标时停。旧摘要覆盖范围之内不回退。
     """
-    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_RESERVED_TAIL_MSGS", 20))
+    return max(0, _cfg_int_nonneg("FLOPS_CONTEXT_COMPRESS_RESERVED_TAIL_MSGS", 10))
 
 
 def reinject_tool_results_count() -> int:
@@ -1799,7 +1800,7 @@ def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dic
             422, "最近运行边界会拆开工具调用与结果，无法安全执行极致压缩。",
         ),
         "extreme_fixed_and_run_budget_unattainable": (
-            422, "系统内容与完整最近运行已超过压缩目标，无法在保留整个最近运行的前提下压缩。",
+            422, "系统内容与完整最近运行已超过发送安全线，无法在保留整个最近运行的前提下压缩。",
         ),
         "summary_input_budget_exceeded": (
             422,
@@ -1832,6 +1833,22 @@ def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dic
         "post_compaction_target_unattainable": (
             422,
             "压缩后仍超出目标预算上限，未采用新摘要；已保留原状态。",
+        ),
+        "post_compaction_send_safety_exceeded": (
+            422,
+            "压缩后的请求仍超过发送安全线，未采用新摘要；已保留原状态。",
+        ),
+        "post_compaction_no_reduction": (
+            422,
+            "新摘要没有让请求变小，未采用；已保留原状态。",
+        ),
+        "recent_tail_contains_orphan_tool_result": (
+            422,
+            "最近消息中有孤立的工具结果，无法同时保留最近消息并满足工具协议。已保留原状态。",
+        ),
+        "recent_tail_exceeds_send_safety": (
+            422,
+            "最近保留的消息本身已超过发送安全线，摘要无法解决；已保留原状态。",
         ),
         "post_compaction_tail_floor_unattainable": (
             422,

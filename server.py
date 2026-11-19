@@ -1982,6 +1982,7 @@ async def _execute_via_executor_inner(
                     "title_update": {"status": "unsupported"}, "error": "执行端不支持显式标题持久化，请升级 Core。"}
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
         from agent.tools.subagent.steering import (CAPABILITY as _CODEX_STEER_CAP, AGY_CAPABILITY as _AGY_STEER_CAP,
+                                                    CLAUDE_CAPABILITY as _CLAUDE_STEER_CAP, prepare_claude_dispatch,
                                                     prepare_codex_dispatch, prepare_agy_dispatch, old_executor_busy, old_agy_busy)
         _codex_dispatch = (_subagent_agent_type(args) == "codex" and
                            function_name in ("subagent_start", "subagent_continue") and
@@ -1989,10 +1990,17 @@ async def _execute_via_executor_inner(
         _codex_legacy_busy = False
         _agy_dispatch = (_subagent_agent_type(args) == "agy" and function_name in ("subagent_start", "subagent_continue") and _AGY_STEER_CAP in executor_caps)
         _agy_legacy_busy = False
+        # Claude：执行端有常驻 stream-json 写入者时，忙也照常派发——消息写进它的 stdin，
+        # 由 Claude 在下一个工具边界读取；送达以 Claude 回显为准（执行端回 queued→accepted）。
+        _claude_dispatch = (_subagent_agent_type(args) == "claude" and
+                            function_name in ("subagent_start", "subagent_continue") and
+                            _CLAUDE_STEER_CAP in executor_caps)
+        _claude_legacy_busy = False
         # 同一 CLI 会话的并发续接门禁：上一轮异步 task 仍在跑（注册表 running + task 仍在 spawner
         # 运行集）就拒绝，不再开第二个进程。只拦「新派发」——热重载续派在上方 resume 分支已 return，
         # 不会走到这里被自己上一轮的 running 挡住。force=true 由模型在确认会话已停后显式顶替。
-        if function_name == "subagent_continue" and (not bool(args.get("force")) or _subagent_agent_type(args) == "codex"):
+        if function_name == "subagent_continue" and (not bool(args.get("force")) or _subagent_agent_type(args) == "codex"
+                                                     or _subagent_agent_type(args) == "claude"):
             _busy_sid = str(args.get("session_id") or "").strip()
             _busy_rec = get_subagent_session(redis_client_user, user_id, _busy_sid) if _busy_sid else None
             if _busy_rec:
@@ -2021,6 +2029,9 @@ async def _execute_via_executor_inner(
                         if not _agy_dispatch:
                             return old_agy_busy(_busy_sid, _live_tid)
                         _agy_legacy_busy = not bool(_busy_rec.get("agy_control"))
+                    elif _claude_dispatch:
+                        # 旧式一次性进程仍在写 → 执行端会拒收（不起第二个写入者）。
+                        _claude_legacy_busy = not bool(_busy_rec.get("claude_control"))
                     else:
                         return subagent_session_busy_refusal(
                             session_id=_busy_sid,
@@ -2035,6 +2046,9 @@ async def _execute_via_executor_inner(
         if _agy_dispatch:
             exec_args = prepare_agy_dispatch(exec_args, args,
                 message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id), legacy_busy=_agy_legacy_busy)
+        if _claude_dispatch:
+            exec_args = prepare_claude_dispatch(exec_args, args,
+                message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id), legacy_busy=_claude_legacy_busy)
         result = await dispatch(exec_tool, exec_args)
         if function_name in ("subagent_start", "subagent_continue"):
             result = await _enrich_subagent_model_failure(result, args, user_id, conversation_id, active_device_id)
@@ -2053,10 +2067,14 @@ async def _execute_via_executor_inner(
             except Exception:
                 pass
         _augment_local_result_with_executor(result, function_name, user_id, active_device_id)
-        if _codex_dispatch:
+        if _codex_dispatch or _claude_dispatch:
             # Do not run the legacy one-task-per-process reaper/association path.
             # Each accepted message keeps its own subscription to the native turn.
-            if result.get("codex_control") and result.get("delivery", {}).get("status") == "accepted":
+            # Claude reports "queued" (on the writer's stdin, not yet echoed) —
+            # tracked as running; the echo/outcome arrives as task events.
+            _receipt_status = result.get("delivery", {}).get("status")
+            if ((result.get("codex_control") and _receipt_status == "accepted") or
+                    (result.get("claude_control") and _receipt_status in ("queued", "accepted"))):
                 from agent.tools.subagent.data import record_codex_receipt
                 try:
                     record_codex_receipt(redis_client_user, user_id, active_device_id, conversation_id,
@@ -2069,7 +2087,7 @@ async def _execute_via_executor_inner(
                     _stash_spawner_keys_for_subagent(str(result.get("task_id") or task_id),
                                                     spawner_conversation_id=conversation_id)
             elif "delivery" not in result:
-                # A dispatch timeout/disconnect does not prove rejection by Codex.
+                # A dispatch timeout or disconnect leaves native delivery unconfirmed.
                 result.update(message_id=exec_args["message_id"], delivery={"status": "unknown"})
             return result
         # S2 旁写统一会话注册表（CLI 型）：start/continue 成功且拿到 session_id 时登记，
@@ -5404,11 +5422,12 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
     try:
         if finished and data.get("terminal_error"):
             data = await _enrich_subagent_model_failure(data,
-                {"agent_type": "codex", "model": data.get("requested_model"), "cwd": data.get("agent_cwd")},
+                {"agent_type": "claude" if data.get("claude_control") else "codex",
+                 "model": data.get("requested_model"), "cwd": data.get("agent_cwd")},
                 user_id, spawner, device_id)
         data["origin_attribution"] = task_origin(user_id, spawner, task_id, data.get("origin_device_id"))
         saved = record_codex_receipt(redis_client_user, user_id, device_id, spawner, data, finished=finished)
-        if finished and data.get("subagent_track") == "notify":
+        if finished and saved["should_notify"]:
             # Even a duplicate must retry the wake: the earlier delivery could
             # have committed then crashed before this call/ACK. Inbox is deduped.
             await _wake_spawner_for_subagent(user_id, spawner, stash_handle=task_id,
@@ -5417,7 +5436,9 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
             status=("exited" if saved["finished"] else "running"), device_id=device_id,
             description=data.get("description") or "", exit_code=data.get("exit_code"))
         await websocket.send_json({"type": "task_event_ack", "task_id": task_id,
-                                   "event": "finished" if finished else "started"})
+                                   "event": "finished" if finished else "started",
+                                   **({"event_id": "accepted"} if not finished and data.get("event_id") == "accepted"
+                                      else {})})
     except Exception:
         # No ACK: the executor's durable outbox will replay. Never SETNX before
         # enqueue or ACK before durable effects, which would lose notifications.
@@ -8688,10 +8709,15 @@ async def _u_get_lunar_calendar(arguments: Dict[str, Any], ctx: ToolContext):
 async def _u_memory_recall(arguments: Dict[str, Any], ctx: ToolContext):
     q = ""
     u = ""
+    _offset = 0
     _explicit_aid = ""
     if isinstance(arguments, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
         q = str(arguments.get("query") or "").strip()
         u = str(arguments.get("url") or "").strip()
+        try:
+            _offset = int(arguments.get("offset") or 0)
+        except (TypeError, ValueError, OverflowError):
+            _offset = 0
         # 工具测试页透传的 bound_agent_id（test endpoint 写进来）；pop 掉避免泄漏到 handler 实参
         _explicit_aid = str(arguments.pop("_test_bound_agent_id", "") or "").strip()
     main_model_id = get_conversation_model(ctx.user_id, conversation_id=ctx.conversation_id)
@@ -8718,6 +8744,7 @@ async def _u_memory_recall(arguments: Dict[str, Any], ctx: ToolContext):
         main_model_id=main_model_id,
         redis_client=redis_client_user,
         bound_agent_id_override=_bound_override,
+        offset=_offset,
     )
 
 
@@ -11818,7 +11845,7 @@ async def ws_executor(websocket: WebSocket):
                         except Exception:
                             pass
                 continue
-            if data.get("codex_control") and data.get("type") in ("task_started", "task_finished"):
+            if (data.get("codex_control") or data.get("claude_control")) and data.get("type") in ("task_started", "task_finished"):
                 asyncio.create_task(_receive_codex_task_event(websocket, user_id, device_id, dict(data)))
                 continue
             if data.get("type") == "task_started":

@@ -300,6 +300,14 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     elif isinstance(event.get("denied_actions"), list) and event["denied_actions"]:
         lines.append("【被拒绝动作（denied_actions）】")
         lines.append(json.dumps(event["denied_actions"], ensure_ascii=False))
+    delivery = event.get("delivery")
+    if isinstance(delivery, dict) and cast(Dict[str, Any], delivery).get("status") == "unknown":
+        lines.append("【追加消息送达情况未知】请先查看子会话记录，避免重复发送同一条消息。")
+    question = event.get("pending_question")
+    questions = cast(Dict[str, Any], question).get("questions") if isinstance(question, dict) else None
+    if questions:
+        lines.append("【子 agent 等待用户选择】请用 ask_user_question 将以下选项原样呈现给用户。")
+        lines.append(json.dumps(questions, ensure_ascii=False))
     if event.get("model_discovery"):
         lines.append("【模型目录查询结果；id 可原样用作 model，不保证账号权限】")
         lines.append(json.dumps(event["model_discovery"], ensure_ascii=False))

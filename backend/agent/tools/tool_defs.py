@@ -300,7 +300,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "title": {"type": "string", "pattern": "\\S", "description": "必填，非空白显式标题。建议中文≤15字/英文≤30字母，简洁且有区分度；仅建议，不硬限。"},
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "子 agent 类型：claude、cursor、codex、agy=Antigravity CLI，flops=新开 Flops 对话。agy 的代理仅每次从服务器 config.py 注入，不写本机配置。"},
                     "track": {"type": "string", "enum": ["sync", "notify", "none"], "description": "必填，结果关注度/执行模式：sync=阻塞等结果（仅 claude/cursor/codex）；notify=异步、完成主动通知本对话；none=异步、不追踪、需主动查。无默认，每次必须显式给出。"},
-                    "message_id": {"type": "string", "description": "可选，仅 Codex：重试时沿用同一 ID 与相同正文/选项，避免重复送达；省略时由工具调用生成。"},
+                    "message_id": {"type": "string", "description": "可选，Codex / Claude：重试时沿用同一 ID 与相同正文/选项，避免重复送达；省略时由工具调用生成。"},
                     "prompt": {"type": "string", "description": "发给子 agent 的任务描述（图文结合时也在这里写清楚要它对图做什么）。"},
                     "image_urls": {"type": "array", "items": {"type": "string"}, "description": "可选，仅 flops 型有效。要发给子 agent 看的图片 COS HTTPS 直链数组（最多 4 张）。放这里的图会作为子 agent 首条消息的视觉内容被它看到；必须是可公网访问的 https 直链（用户发的图 / local_file_to_attachment_url 的结果）。子 agent 的模型需具备视觉能力，或它可用 read_image 工具旁路看。claude/cursor/codex 型忽略本参数。"},
                     "agent_id": {"type": "string", "description": "可选，仅 flops 型有效。让子对话绑定哪个 agent（人设/记忆来源）。**不填＝与本对话保持一致**（绝大多数情况都不用填）。只有要让子对话用**另一个** agent 的身份时才指定；若那个 agent 是加密 agent 且本对话没有它的密钥，本次调用会挂起并请用户授权，批准后自动续跑建起子对话。"},
@@ -335,7 +335,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "model": {"type": "string", "description": "可选。模型，同 subagent_start。"},
                     "stream_idle_timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"},
                     "timeout_seconds": {"type": "integer", "description": "可选。同 subagent_start。"},
-                    "message_id": {"type": "string", "description": "可选，仅 Codex。一次消息的幂等 ID；重试同一输入必须复用，换正文/选项必须换 ID。省略时自动使用工具调用 ID。送达 unknown 时先查原会话，不得盲目重发。"},
+                    "message_id": {"type": "string", "description": "可选，Codex / Claude。一次消息的幂等 ID；重试同一输入必须复用，换正文/选项必须换 ID。省略时自动使用工具调用 ID。送达 unknown 时先查原会话，不得盲目重发。"},
                     "force": {"type": "boolean", "description": "可选，默认 false。Codex 始终走原生 steering，force 不会接管旧 exec 或启动第二 writer。claude/cursor 型：该会话上一轮后台 task 仍在跑时，本工具会拒绝（error_code=subagent_session_busy）而不是并发开第二个进程——同一会话并发会让 codex 报 active writer 冲突、让 claude 重复干活。**只有你已确认它确实停了/卡死**（如 subagent_get_session 返回 running=false）才传 true 顶替；「执行端离线」「还没收到完成通知」都不是重派的理由。"}
                 },
                 "required": ["agent_type", "session_id", "track", "prompt"],

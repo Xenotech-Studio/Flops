@@ -12,7 +12,7 @@ import os
 from flops_agent.crypto import aes_gcm_decrypt
 import re
 from datetime import date
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
 import litellm
 
@@ -696,6 +696,41 @@ async def _extract_keywords_llm(query: str, main_model_id: str) -> List[str]:
     return _parse_keyword_list_from_llm_text(content)
 
 
+def _page_direct_body(
+    body: str, offset: int, build: Callable[[str, int, Optional[int]], Dict[str, Any]],
+) -> Dict[str, Any]:
+    """url 模式分段：从 offset 起取尽量长、整体仍不触发通用工具输出截断的一段。
+
+    通用截断（MAX_TOOL_OUTPUT_LENGTH）只留 JSON 开头预览且无法续读——长期记忆满 32000 字符时
+    url 模式就拿不到全文。这里改为按字符分段：结果里给 total_chars / offset / next_offset，
+    next_offset 为 None 表示已读到末尾。整段放得下时与旧行为一致（一次返回全文）。
+    切点落在字素簇边界（不劈开 emoji / 组合字符）。build(chunk, offset, next_offset) 生成完整结果。
+    """
+    from agent.llm_system.prompts import safe_cut_index
+    from agent.tools.output_truncate import MAX_TOOL_OUTPUT_LENGTH
+
+    total = len(body)
+    start = max(0, min(total, int(offset)))
+
+    def fits(end: int) -> bool:
+        res = build(body[start:end], start, end if end < total else None)
+        return len(json.dumps(res, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_LENGTH
+
+    if fits(total):
+        return build(body[start:], start, None)
+    lo, hi = start, total  # fits(lo) 恒真（空段）；找最大可放下的 end
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    end = safe_cut_index(body, lo, toward_start=True)
+    if end <= start:  # 极端：单个字素簇都放不下，至少前进一个码点，保证能读完
+        end = min(total, start + max(1, lo - start))
+    return build(body[start:end], start, end)
+
+
 def _recall_direct_url_sync(
     *,
     u: str,
@@ -703,6 +738,7 @@ def _recall_direct_url_sync(
     conversation_id: str,
     redis_client: Any,
     override_aid: str,
+    offset: int = 0,
 ) -> Dict[str, Any]:
     """url 模式的同步主体（Redis/SQLite 读），由 handler 经 asyncio.to_thread 调用。"""
     if not redis_client:
@@ -724,7 +760,11 @@ def _recall_direct_url_sync(
     )
     if err:
         return truncate_tool_output({"success": False, "error": err})
-    mem_direct: Dict[str, Any] = {"source": src or norm, "text": body}
+    if offset < 0 or offset > len(body):
+        return truncate_tool_output(
+            {"success": False, "error": f"offset 超出范围：正文共 {len(body)} 字符，offset 须在 0..{len(body)}"}
+        )
+    extra_stats: Dict[str, Any] = {}
     cm = _CONV_IMP_SOURCE_RE.match(norm)
     if cm:
         oc = (cm.group(1) or "").strip()
@@ -733,10 +773,20 @@ def _recall_direct_url_sync(
             mg = load_merged_conversation(redis_client, ck_stats)
             if isinstance(mg, dict):
                 mc, tch = _conversation_message_and_text_chars(mg)
-                mem_direct["message_count"] = mc
-                mem_direct["conversation_text_chars"] = tch
-    return truncate_tool_output(
-        {
+                extra_stats["message_count"] = mc
+                extra_stats["conversation_text_chars"] = tch
+
+    def build(chunk: str, start: int, next_offset: Optional[int]) -> Dict[str, Any]:
+        mem_direct: Dict[str, Any] = {"source": src or norm, "text": chunk, **extra_stats,
+                                      "total_chars": len(body), "offset": start,
+                                      "returned_chars": len(chunk), "next_offset": next_offset}
+        partial = next_offset is not None or start > 0
+        message = f"直接打开记忆：{src or norm}（agent={agent_id}）"
+        if partial:
+            end = start + len(chunk)
+            message += f"；本次返回第 {start}–{end} 字符（共 {len(body)}）"
+            message += f"，续读请传 offset={next_offset}" if next_offset is not None else "，已到末尾"
+        return {
             "success": True,
             "result": {
                 "mode": "direct_url",
@@ -748,13 +798,14 @@ def _recall_direct_url_sync(
                 "keyword_source": "direct_url",
                 "per_keyword": [],
                 "hits": [],
-                "truncated": False,
+                "truncated": next_offset is not None,
                 "date_hits": [],
                 "conversation_scan_truncated": False,
             },
-            "message": f"直接打开记忆：{src or norm}（agent={agent_id}）",
+            "message": message,
         }
-    )
+
+    return truncate_tool_output(_page_direct_body(body, offset, build))
 
 
 def _recall_search_sync(
@@ -868,8 +919,11 @@ async def memory_recall_handler(
     main_model_id: str,
     redis_client: Any,
     bound_agent_id_override: str = "",
+    offset: int = 0,
 ) -> Dict[str, Any]:
-    """bound_agent_id_override：测试页用的虚拟 conv（如 "tool-test"）走这条路绕开
+    """offset：仅 url 模式，从该字符偏移续读（正文过长时分段返回，见 _page_direct_body）。
+
+    bound_agent_id_override：测试页用的虚拟 conv（如 "tool-test"）走这条路绕开
     resolve_conversation_bound_agent_id 的"找不到 bound 就把 chosen 写回 conv"
     副作用——否则会在 Redis 留一个 conversation:{uid}:tool-test 假根。
     生产 chat 路径 caller 不传此参数，保持原行为。"""
@@ -892,6 +946,7 @@ async def memory_recall_handler(
             conversation_id=conversation_id,
             redis_client=redis_client,
             override_aid=override_aid,
+            offset=offset,
         )
 
     if _env_recall_disabled():
@@ -942,7 +997,7 @@ TOOL_MEMORY_RECALL: Dict[str, Any] = {
     "function": {
         "name": "memory_recall",
         "description": "从当前逻辑 agent 的可检索记忆中查找与问句相关的内容（简易版：用小模型从问句抽取若干「检索词」与可选「按日」指令，再在各记忆块中做子串匹配/grep）。检索词覆盖长期 MEMORY、近期 MEMORY_RECENT、近若干日按日概括、以及本会话的对话级印象摘要。若拆解结果中含严格格式 @DATE:YYYY-MM-DD（公历 ISO），则额外直接返回该日的按日概括，并汇总该用户各会话中该日的对话级印象段落。也可用 url 与 query 二选一：传入 url 时不传 query，用于按「逻辑路径」直接打开某一记忆全文（与检索结果中的 source 字段一致，可带 flops-memory:// 前缀）。"
-        "【重要】仅使用 query 时，返回内容多为节选（grep 片段、按日概括、对话印象摘要等），非完整记忆正文。若要通读某一记忆文件全文，须另行调用本工具且仅传 url，值为前次检索结果中的 source（可带 flops-memory:// 前缀）；仅传 url 时返回该路径下完整正文。未来可升级为向量检索；若结果为空可换关键词或稍后再试。属根级工具，无需先打开其它工具包。",
+        "【重要】仅使用 query 时，返回内容多为节选（grep 片段、按日概括、对话印象摘要等），非完整记忆正文。若要通读某一记忆文件全文，须另行调用本工具且仅传 url，值为前次检索结果中的 source（可带 flops-memory:// 前缀）；仅传 url 时返回该路径下完整正文；正文过长时分段返回（结果含 total_chars 与 next_offset），把 next_offset 作为 offset 再调用即可续读，直到 next_offset 为 null。未来可升级为向量检索；若结果为空可换关键词或稍后再试。属根级工具，无需先打开其它工具包。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -952,7 +1007,11 @@ TOOL_MEMORY_RECALL: Dict[str, Any] = {
                 },
                 "url": {
                     "type": "string",
-                    "description": "与 query 二选一。要通读的某一记忆文件的逻辑路径（与 memory_recall 命中里的 source 一致），例如 flops-memory://{agent_id}/MEMORY.md、…/MEMORY_RECENT.md、…/memory/2026-04-20.md，或 conversation:{conversation_id}/memory_impressions。传本参数时返回该路径完整正文；与仅 query 时的节选不同。",
+                    "description": "与 query 二选一。要通读的某一记忆文件的逻辑路径（与 memory_recall 命中里的 source 一致），例如 flops-memory://{agent_id}/MEMORY.md、…/MEMORY_RECENT.md、…/memory/2026-04-20.md，或 conversation:{conversation_id}/memory_impressions。传本参数时返回该路径完整正文（过长时分段，见 offset）；与仅 query 时的节选不同。",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "仅与 url 搭配。从正文第几个字符开始读，默认 0；正文过长时单次只返回一段，用上次结果 memory_direct.next_offset 续读。",
                 },
             },
             "required": [],

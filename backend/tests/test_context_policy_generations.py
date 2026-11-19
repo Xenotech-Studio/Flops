@@ -153,6 +153,81 @@ def test_synthetic_compaction_commits_budgeted_summary_tail_and_projection_toget
     assert conv["messages"] == original_messages
 
 
+def dialogue(count, chars):
+    """Plain user/assistant turns (assistant bodies are not soft-trimmed by the projection)."""
+    result = []
+    for i in range(count):
+        result += [{"role": "user", "content": f"question {i}"},
+                   {"role": "assistant", "content": f"answer {i} " + "y" * chars}]
+    return result
+
+
+def _windowed_compaction(owned, monkeypatch, *, chars, summary, safe_tokens):
+    """100K window, 10 recent messages; target = 33K, trigger = 66K."""
+    cid, conv = owned
+    conv["messages"] = messages(0) + dialogue(30, chars)
+    original_messages = deepcopy(conv["messages"])
+    policy = CompactionPolicy(enabled=True, reserved_tail_messages=10, max_output_tokens=2_000,
+                              quality_gate_enabled=False)
+    monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), policy))
+    monkeypatch.setattr(compress, "model_max_input_tokens_for", lambda _: 100_000)
+    monkeypatch.setattr(compress, "context_wire_safe_tokens", lambda _: safe_tokens)
+    calls: list[str] = []
+
+    def fake_summary(prompt: str, _model: str) -> str:
+        calls.append(prompt)
+        return summary
+
+    monkeypatch.setattr(compress, "call_context_summary", fake_summary)
+    monkeypatch.setattr(compress, "check_context_summary", lambda *_: None)
+    monkeypatch.setattr(compress, "load_merged_conversation", lambda *_: deepcopy(conv))
+    monkeypatch.setattr(request_capture, "owner_control", lambda *_: None)
+    before = persistence.load(USER, cid)
+    result = context_policy.compact(conv, user_id=USER, conversation_id=cid,
+        redis_key=f"conversation:{USER}:{cid}", main_model_id="synthetic-model", request_id="synthetic",
+        fixed_overhead_tokens=1_000)
+    assert conv["messages"] == original_messages
+    return result, before, persistence.load(USER, cid), calls
+
+
+def test_recent_tail_over_target_still_compacts_and_commits_within_send_safety(owned, monkeypatch):
+    # The 10 recent messages alone exceed the 33% target: the recent boundary is chosen
+    # and the generation is committed above target because it is under the safety line.
+    result, _before, (state, active), calls = _windowed_compaction(
+        owned, monkeypatch, chars=40_000, summary="Faithful synthetic summary. " * 40, safe_tokens=85_000)
+    assert result == "ok:generation=1" and len(calls) == 1
+    assert state is not None and active is not None
+    assert state["tail_start"] == active.covers_exclusive_end == 61 - 10
+    assert state["target_tokens"] == 33_000 < state["committed_tokens"] <= 85_000
+    assert state["target_missed"] is True
+
+
+def test_recent_tail_over_send_safety_is_refused_before_model_call(owned, monkeypatch):
+    result, before, after, calls = _windowed_compaction(
+        owned, monkeypatch, chars=40_000, summary="Faithful synthetic summary. " * 40, safe_tokens=40_000)
+    assert result == "skip:recent_tail_exceeds_send_safety" and not calls
+    assert after[0] == before[0] and after[1] == before[1]
+
+
+def test_summary_pushing_request_over_send_safety_is_not_committed(owned, monkeypatch):
+    # Tail fits the safety line on its own, but tail + the real summary does not.
+    result, before, after, calls = _windowed_compaction(
+        owned, monkeypatch, chars=40_000, summary="Long faithful summary sentence. " * 2_000, safe_tokens=70_000)
+    assert len(calls) == 1
+    assert result == "skip:post_compaction_send_safety_exceeded"
+    assert after[0] == before[0] and after[1] == before[1]
+
+
+def test_below_target_keeps_as_much_raw_history_as_fits(owned, monkeypatch):
+    result, _before, (state, _active), _calls = _windowed_compaction(
+        owned, monkeypatch, chars=8_000, summary="Faithful synthetic summary. " * 40, safe_tokens=85_000)
+    assert result == "ok:generation=1"
+    assert state is not None
+    assert state["tail_start"] < 61 - 10                   # kept more than 10 raw messages
+    assert state["committed_tokens"] <= state["target_tokens"] == 33_000
+    assert "target_missed" not in state
+
+
 def test_actual_projection_trace_stays_with_body_across_retry(monkeypatch, tmp_path):
     class Store:
         path = tmp_path

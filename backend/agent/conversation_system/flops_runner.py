@@ -160,6 +160,7 @@ from agent.conversation_system.compress import (
     context_wire_safe_tokens,
     emergency_trim_wire_messages,
     estimate_tokens,
+    model_max_input_tokens_for,
     repair_stale_context_summary,
     prepare_context_projection,
     run_forced_compaction_exclusive,
@@ -707,7 +708,7 @@ class FlopsRunner(Runner):
             "soul": 0, "memory": 0, "platform": 0, "runtime": 0, "skills": 0,
         }
         #: run 开始时预建的 system（(已开包, 技能 overlay, 文本)）：量完尺寸给压缩规划，首步复用；事实变了就重建。
-        self._prebuilt_system_prompt: Optional[Tuple[Tuple[str, ...], Tuple[str, ...], str]] = None
+        self._prebuilt_system_prompt: Optional[Tuple[Tuple[str, ...], Tuple[str, ...], str, int]] = None
         self.tools_cc = 0
         self.main_model_for_compress = ""
         self.usage_stats_at_request_start: Any = None
@@ -975,7 +976,7 @@ class FlopsRunner(Runner):
         # _prepare_step 直接复用（以前这里为量尺寸另拼一整套、含若干 Redis 读）。
         _op, _sk, _eff, _online, _ = self._step_tool_facts()
         _sys_text = await self._build_system_prompt_content(_op, _sk, _eff, _online)
-        self._prebuilt_system_prompt = (tuple(_op), tuple(_sk), _sys_text)
+        self._prebuilt_system_prompt = (tuple(_op), tuple(_sk), _sys_text, self._identity_window_tokens())
         # to_thread：tools schema 估长含若干 Redis 读；repair 纯 CPU。均不卡事件循环。
         _tools_sizes = await asyncio.to_thread(
             _estimate_chat_tools_schema_l1_sizes, _r, self.user_id, conversation
@@ -1190,7 +1191,8 @@ class FlopsRunner(Runner):
         # 事实（已开包 / 技能 overlay）变了或已用过则重建。
         _pre = self._prebuilt_system_prompt
         self._prebuilt_system_prompt = None
-        if _pre is not None and _pre[0] == tuple(_op) and _pre[1] == tuple(_sk):
+        if (_pre is not None and _pre[0] == tuple(_op) and _pre[1] == tuple(_sk)
+                and _pre[3] == self._identity_window_tokens()):
             _sys_content = _pre[2]
         else:
             _sys_content = await self._build_system_prompt_content(_op, _sk, _eff, _online)
@@ -1267,20 +1269,31 @@ class FlopsRunner(Runner):
         _agent = self.agent
         if not isinstance(_agent, FlopsAgent):             # 兜底（生产装配恒挂 FlopsAgent）
             _agent = FlopsAgent(memory=FlopsMemory())
-        _agent_soul = await _agent.persona(self.session, query=self.query, agent_id=_baid)
+        # 人设 / 记忆注入上限按**本步实际要用的模型**的窗口等比（与压缩预算同一解析器，窗口
+        # 未知时同取其兜底值）；system 每步重建，切换模型后下一步即按新窗口注入。
+        _window = self._identity_window_tokens()
+        _agent_soul = await _agent.persona(self.session, query=self.query, agent_id=_baid, window_tokens=_window)
         _mem = _agent.memory
         if isinstance(_mem, FlopsMemory):
             _mem_sec = await _mem.recall(
                 self.session, query=self.query, agent_id=_baid, reference_text=_mem_ref,
+                window_tokens=_window,
             )
         else:
             _mem_sec = get_agent_memory_system_section_text(
                 redis_clients.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
+                window_tokens=_window,
             )
         _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
         self.primary_cc = len(_sys_content)
         self.primary_tok = estimate_tokens(_sys_content)
         return _sys_content
+
+    def _identity_window_tokens(self) -> int:
+        """人设 / 记忆注入按哪个窗口等比：本步模型（_run_model：思考档位选定的模型优先，否则会话模型）
+        经 compress.model_max_input_tokens_for —— 与压缩阈值同一个预算解析器；窗口查不到时它返回
+        FLOPS_RING_MODEL_MAX_INPUT_TOKENS_DEFAULT（默认 200K）兜底，两边口径一致。"""
+        return max(1, int(model_max_input_tokens_for(self._run_model() or None)))
 
     async def prepare_compaction_overhead(self, main_model: str) -> Tuple[str, List[Any]]:
         """供手动压缩编排复用 Runner 的唯一 system 与可见工具计量入口。"""

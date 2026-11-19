@@ -107,3 +107,27 @@ def test_resume_is_idempotent_but_conflicting_boundary_is_rejected(request: pyte
     with pytest.raises(ValueError, match="identity_conflict"):
         run_boundary.record(user_id=user, conversation_id=cid, run_id="same-run",
             messages=messages, start_exclusive_end=1, trigger_kind="resume")
+
+
+def test_exact_target_is_not_the_send_safety_limit():
+    messages = _messages()
+    policy = CompactionPolicy(enabled=True)
+    args = dict(format_metadata=lambda _m: "", window_usable=100_000,
+                fixed_overhead_tokens=40_000, exact_tail_start=2)
+    result = stable.plan_exact_boundary(ProjectionConfig(), policy, messages, None, _state(messages),
+                                        send_safety_tokens=85_000, **args)
+    assert result["new_until"] == 2
+    assert result["target_tokens"] == 33_000
+    with pytest.raises(stable.ProjectionFailure, match="extreme_fixed_and_run_budget_unattainable"):
+        stable.plan_exact_boundary(ProjectionConfig(), policy, messages, None, _state(messages),
+                                   send_safety_tokens=40_000, **args)
+
+
+def test_orphan_at_recent_floor_refuses_instead_of_retaining_only_nine():
+    messages = [{"role": "user", "content": str(i)} for i in range(20)]
+    messages[10] = {"role": "tool", "tool_call_id": "missing", "content": "orphan"}
+    with pytest.raises(stable.ProjectionFailure, match="recent_tail_contains_orphan_tool_result"):
+        stable.choose_recent_boundary(
+            ProjectionConfig(), CompactionPolicy(enabled=True, reserved_tail_messages=10),
+            messages, 0, target_tokens=33_000, fixed_overhead_tokens=0, format_metadata=lambda _m: "",
+        )
