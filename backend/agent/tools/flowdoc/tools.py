@@ -2352,7 +2352,9 @@ async def _copy_url_to_doc_attachments(
         if uploaded.get("mime_type", "").startswith("image/"):
             fn_input = uploaded.get("filename", "")
     base_name = _safe_attachment_basename(fn_input or src_key.rsplit("/", 1)[-1])
-    ts = datetime.now(timezone.utc).astimezone().strftime("%y%m%d%H%M")
+    # This is an opaque collision-avoidance suffix, so UTC is both stable and
+    # independent of the web worker's host timezone.
+    ts = datetime.now(timezone.utc).strftime("%y%m%d%H%M")
     prefix = uuid.uuid4().hex[:8]
     object_name = f"{prefix}_{ts}_{base_name}"
     folder_name = f"DOC_ATTACHMENTS/{did}"
