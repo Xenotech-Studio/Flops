@@ -1,4 +1,5 @@
-"""读端先部署：默认旧写入，已有 Ref 密文覆盖与 fork 不能降级。"""
+"""Ref 加密写入开关：2026-10-07 起默认开启；关闭态（回滚路径）保持旧明文写入，
+已有 Ref 密文覆盖与 fork 不能降级。"""
 from copy import deepcopy
 from types import SimpleNamespace
 import uuid
@@ -11,8 +12,12 @@ KEY = b'w' * 32
 REFS = [{"key": "private", "title": "私有", "mention_text": "@私有"}]
 
 
-def test_default_gate_is_closed_and_preserves_legacy_refs():
-    assert crypto.FLOPS_REFS_ENCRYPTION_WRITES_ENABLED is False
+def test_default_gate_is_open():
+    assert crypto.FLOPS_REFS_ENCRYPTION_WRITES_ENABLED is True
+
+
+def test_closed_gate_preserves_legacy_refs(monkeypatch):
+    monkeypatch.setattr(crypto, "FLOPS_REFS_ENCRYPTION_WRITES_ENABLED", False)
     msg = {"content": "hello", "metadata": {"flops_refs": deepcopy(REFS)}}
     stored = crypto.encrypt_message_for_storage(msg, KEY)
     assert stored["metadata"] == msg["metadata"]
@@ -33,6 +38,7 @@ def test_existing_ciphertext_keeps_strict_encryption_when_gate_is_closed(refs):
 
 
 def test_actual_storage_does_not_upgrade_new_refs_or_downgrade_existing_refs(monkeypatch):
+    monkeypatch.setattr(crypto, "FLOPS_REFS_ENCRYPTION_WRITES_ENABLED", False)
     from infra import redis_clients
     from agent.conversation_system.data import conversation as conversations, message as messages
     from agent.conversation_system.store import _persist_one_message

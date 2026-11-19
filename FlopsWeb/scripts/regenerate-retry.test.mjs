@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -303,11 +303,12 @@ test('confirmation preserves the edited multimodal content and reference snapsho
 // Preserve message identities through the real converter, including Desktop's
 // CommonJS package boundary (the renderer source itself is an ES module).
 const transformPath = resolve(root, 'src/utils/messageTransform.js');
-const transformSource = readFileSync(transformPath, 'utf8').replace(
-  /(['"])\.\.\/flops-chat-ui\/utils\/mergeDocumentBlocks\.js\1/,
-  JSON.stringify(new URL('../src/flops-chat-ui/utils/mergeDocumentBlocks.js', import.meta.url).href),
+// A data: module cannot resolve relative specifiers, so link every relative
+// import against the real file instead of listing them one by one.
+const linkedTransformSource = readFileSync(transformPath, 'utf8').replace(
+  /(\bfrom\s*)(['"])(\.{1,2}\/[^'"]+)\2/g,
+  (_m, from, _q, spec) => from + JSON.stringify(new URL(spec, pathToFileURL(transformPath)).href),
 );
-const linkedTransformSource = transformSource.replace(/(['"])\.\/injectionIdentity\.mjs\1/, JSON.stringify(new URL('../src/utils/injectionIdentity.mjs', import.meta.url).href));
 const { rawMessagesToLocal } = await import(`data:text/javascript,${encodeURIComponent(linkedTransformSource)}`);
 const listSource = readFileSync(resolve(root, 'src/components/VirtualMessageList.jsx'), 'utf8');
 let replyClick;

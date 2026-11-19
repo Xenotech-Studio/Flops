@@ -8,10 +8,11 @@
 3. 加密回环 —— K_conv 经 keys 透传落密文；title 哨兵回环不销毁密文
    （encryption-field-read-audit 那类事故的回归钉）。
 
-存储桩：FakeRedis 承担 legacy keyspace；SQLite dual-write 走 FLOPS_SQLITE_PATH
-指向的临时库（redis_clients.redis_client_user 保持 None → hybrid 读走纯 SQLite，
-与 standalone 脚本同形态）。
+存储桩：FakeRedis 承担 legacy keyspace（根 meta + message_order）；消息体只写
+SQLite（FLOPS_SQLITE_PATH 指向的临时库，Redis message:* 已停写），"写了哪些消息体"
+用 ``_body_writes`` 探针在 SQLite 写入口观测。
 """
+import contextlib
 import json
 import os
 import sys
@@ -27,10 +28,32 @@ from agent.conversation_system.flops_database import FlopsDatabase  # noqa: E402
 from agent.conversation_system.data import hybrid_store  # noqa: E402
 from agent.conversation_system.store import (  # noqa: E402
     conversation_meta_key,
-    message_data_key,
     save_merged_conversation,
 )
+from agent.conversation_system.data import message as message_data  # noqa: E402
 from flops_agent.seams.database import Database, InMemoryDatabase, sync_session  # noqa: E402
+
+
+@contextlib.contextmanager
+def _body_writes():
+    """Record msg_ids written to the SQLite message table (the only body store)."""
+    written = []
+    original = hybrid_store.save_message
+
+    def spy(m, *args, **kwargs):
+        written.append(m.get("_msg_id") or m.get("msg_id"))
+        return original(m, *args, **kwargs)
+
+    hybrid_store.save_message = spy
+    try:
+        yield written
+    finally:
+        hybrid_store.save_message = original
+
+
+def _order_ids(r, cid):
+    order_key = conversation_meta_key(UID, cid) + ":message_order"
+    return [x.decode() for x in r.lrange(order_key, 0, -1)]
 from flops_agent.entities.session import Session  # noqa: E402
 
 
@@ -161,11 +184,9 @@ def test_append_does_not_rewrite_existing_bodies():
     cid = "c_incr"
     db.create_session(cid, owner_id=UID)
     db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1")], owner_id=UID)
-    before = list(r.set_calls)
-    db.append_messages(cid, [msg("user", "q2")], owner_id=UID)
-    new_sets = r.set_calls[len(before):]
-    msg_sets = [k for k in new_sets if k.startswith("message:")]
-    assert len(msg_sets) == 1, f"追加 1 条只该写 1 个消息体，实际 SET 了 {msg_sets}"
+    with _body_writes() as written:
+        db.append_messages(cid, [msg("user", "q2")], owner_id=UID)
+    assert len(written) == 1, f"追加 1 条只该写 1 个消息体，实际写了 {written}"
     print("test_append_does_not_rewrite_existing_bodies OK")
 
 
@@ -176,17 +197,14 @@ def test_truncate_touches_no_message_bodies_and_keeps_orphans():
     db.create_session(cid, owner_id=UID)
     db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1"),
                              msg("user", "q2"), msg("assistant", "a2")], owner_id=UID)
-    order_key = conversation_meta_key(UID, cid) + ":message_order"
-    dropped_ids = [x.decode() for x in r.lrange(order_key, 0, -1)][2:]
-    before = list(r.set_calls)
-    db.truncate_messages(cid, keep=2, owner_id=UID)
-    new_sets = r.set_calls[len(before):]
-    assert not any(k.startswith("message:") for k in new_sets), \
-        f"截断不该重写任何消息体，实际 SET 了 {new_sets}"
+    dropped_ids = _order_ids(r, cid)[2:]
+    with _body_writes() as written:
+        db.truncate_messages(cid, keep=2, owner_id=UID)
+    assert not written, f"截断不该重写任何消息体，实际写了 {written}"
     assert db.count_messages(cid, owner_id=UID) == 2
     # 被截掉的消息体保留为 orphan（"硬找回"兜底，与全量重写路径同款不变量）
     for mid in dropped_ids:
-        assert r.get(message_data_key(UID, cid, mid)) is not None, f"orphan {mid} 不该被删"
+        assert message_data.get_message(cid, mid) is not None, f"orphan {mid} 不该被删"
     print("test_truncate_touches_no_message_bodies_and_keeps_orphans OK")
 
 
@@ -196,13 +214,11 @@ def test_replace_rewrites_exactly_one_body_and_keeps_identity():
     cid = "c_repl"
     db.create_session(cid, owner_id=UID)
     db.append_messages(cid, [msg("user", "q1"), msg("assistant", "a1")], owner_id=UID)
-    order_key = conversation_meta_key(UID, cid) + ":message_order"
-    ids_before = [x.decode() for x in r.lrange(order_key, 0, -1)]
-    before = list(r.set_calls)
-    db.replace_message(cid, 1, msg("assistant", "a1-rewritten"), owner_id=UID)
-    new_sets = [k for k in r.set_calls[len(before):] if k.startswith("message:")]
-    assert new_sets == [message_data_key(UID, cid, ids_before[1])], new_sets
-    ids_after = [x.decode() for x in r.lrange(order_key, 0, -1)]
+    ids_before = _order_ids(r, cid)
+    with _body_writes() as written:
+        db.replace_message(cid, 1, msg("assistant", "a1-rewritten"), owner_id=UID)
+    assert written == [ids_before[1]], written
+    ids_after = _order_ids(r, cid)
     assert ids_after == ids_before, "替换不该改 message_order / 消息身份"
     got = [visible(m) for m in db.load_messages(cid, owner_id=UID)]
     assert got == [{"role": "user", "content": "q1"},
@@ -388,10 +404,9 @@ def test_encrypted_roundtrip_via_keys():
     db.append_messages(cid, [msg("user", "plain-q"), msg("assistant", "plain-a")],
                        owner_id=UID, keys=keys)
     # 落盘必须是密文形态：无明文 content
-    order_key = conversation_meta_key(UID, cid) + ":message_order"
-    for x in r.lrange(order_key, 0, -1):
-        stored = json.loads(r.get(message_data_key(UID, cid, x.decode())))
-        assert "content_ciphertext" in stored, stored.keys()
+    for mid in _order_ids(r, cid):
+        stored = message_data.get_message(cid, mid)
+        assert stored is not None and "content_ciphertext" in stored, stored
         assert stored.get("content") in (None, "",) or "plain" not in str(stored.get("content")), \
             f"明文泄漏进存储: {stored.get('content')!r}"
     meta = json.loads(r.get(conversation_meta_key(UID, cid)))
@@ -446,11 +461,10 @@ def test_kernel_sync_session_appends_only_tail():
     session = Session(cid, owner_id=UID, messages=db.load_messages(cid, owner_id=UID))
     session.append(msg("user", "q2"))
     session.append(msg("assistant", "a2"))
-    before = list(r.set_calls)
-    appended = sync_session(db, session)
+    with _body_writes() as written:
+        appended = sync_session(db, session)
     assert appended == 2
-    msg_sets = [k for k in r.set_calls[len(before):] if k.startswith("message:")]
-    assert len(msg_sets) == 2, f"sync 只该写新增 2 条，实际 {msg_sets}"
+    assert len(written) == 2, f"sync 只该写新增 2 条，实际 {written}"
     assert db.count_messages(cid, owner_id=UID) == 4
     # 截断形态（重新生成）
     session.messages = session.messages[:1]

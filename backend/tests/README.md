@@ -1,4 +1,4 @@
-# 工具测试脚本
+# 工具测试脚本（手动运行，不进 pytest：需要真实 FlowTask 服务与登录态）
 
 ## 使用方法
 
@@ -6,13 +6,13 @@
 
 ```bash
 # 测试所有工具（使用默认用户 steven）
-python tests/test_tools.py
+python tests/manual_flowtask_tools.py
 
 # 指定用户ID
-python tests/test_tools.py your_user_id
+python tests/manual_flowtask_tools.py your_user_id
 
 # 指定用户ID和access_token
-python tests/test_tools.py your_user_id your_access_token
+python tests/manual_flowtask_tools.py your_user_id your_access_token
 ```
 
 ## 测试内容
@@ -71,7 +71,7 @@ python tests/test_tools.py your_user_id your_access_token
 
 3. **手动指定 access_token**
    ```bash
-   python tests/test_tools.py your_user_id your_access_token
+   python tests/manual_flowtask_tools.py your_user_id your_access_token
    ```
 
 ## 依赖

@@ -21,7 +21,7 @@ metadata 的其它字段及 role / tool_call_id / name / _msg_id / _msg_index / 
 清空以 [] 加密，Ref 不使用顶层字段的「短密文可能是空值误写」ratchet。
 Ref 解密失败保留原密文，移除不可信明文，以独立错误字段标记；保存只保留密文。
 
-分阶段发布：FLOPS_REFS_ENCRYPTION_WRITES_ENABLED 默认 False，新 Ref 仍走旧明文写入。
+分阶段发布：FLOPS_REFS_ENCRYPTION_WRITES_ENABLED 已于 2026-10-07 默认开启；置 False 可回滚为旧明文写入。
 上述严格缺钥语义在开启 Ref 加密、覆盖已有 Ref 密文或显式 encrypt_refs=True 时生效。
 已有密文始终按回环规则保留；store 提供 existing 判定覆盖保护，fork 对已有密文换钥保护。
 """

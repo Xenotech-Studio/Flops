@@ -255,6 +255,6 @@ def test_failed_recompression_retains_valid_active_summary(product_config, monke
         main_model_id='test-context-model', primary_system_l1_chars=0,
         tools_schema_l1_chars=0, request_id='context_recompress_request',
     )
-    assert result == 'skip:llm_error'
+    assert result == 'skip:context_generation_error'
     assert conv['active_context_summary_id'] == 'old'
     assert conv['context_summaries'] == [record]

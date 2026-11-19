@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {injectionText, injectionBlocks, reconcileInjections, upsertInjection, withoutPersistedInjections} from '../src/utils/injectionIdentity.mjs';
-const source = (await import('node:fs')).readFileSync(new URL('../src/utils/messageTransform.js', import.meta.url), 'utf8')
-  .replace(/(['"])\.\/injectionIdentity\.mjs\1/, JSON.stringify(new URL('../src/utils/injectionIdentity.mjs', import.meta.url).href))
-  .replace(/(['"])\.\.\/flops-chat-ui\/utils\/mergeDocumentBlocks\.js\1/, JSON.stringify(new URL('../src/flops-chat-ui/utils/mergeDocumentBlocks.js', import.meta.url).href));
+const transformUrl = new URL('../src/utils/messageTransform.js', import.meta.url);
+// A data: module cannot resolve relative specifiers; link them against the real file.
+const source = (await import('node:fs')).readFileSync(transformUrl, 'utf8')
+  .replace(/(\bfrom\s*)(['"])(\.{1,2}\/[^'"]+)\2/g, (_m, from, _q, spec) => from + JSON.stringify(new URL(spec, transformUrl).href));
 const {rawMessagesToLocal} = await import(`data:text/javascript,${encodeURIComponent(source)}`);
 const event={type:'user_injection',_msg_id:'persisted-a',metadata:{client_msg_id:'input-a'},content:'canonical text'};
 test('identity reconciles text changes without merging distinct equal-text inputs',()=>{

@@ -252,10 +252,14 @@ def test_resume_first_step_wire_contains_answered_not_filler():
         f.step_timings = None
         f._timing_step_emitted = False
         f.chat_run_id = "run1"
+        f.continue_agent = False
+        f.background_trigger = False
+        f.runtime = SN(llm_stream_retry=None)
+        f.run = SN(id="run1", stop_requested=False, interrupted=False)
         f.project_messages = types.MethodType(_project_messages, f)
         f.emit = types.MethodType(_emit, f)
 
-        wire = asyncio.run(FlopsRunner._build_completion_kw(f))["messages"]
+        wire = asyncio.run(FlopsRunner._build_completion_kw(f, context_prepared=True))["messages"]
     finally:
         for k, v in originals.items():
             setattr(frmod, k, v)

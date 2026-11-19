@@ -355,4 +355,6 @@ def test_cancel_finalization_accounts_known_usage_once_without_reply(path):
     asyncio.run(go())
     assert len(seen)==1 and seen[0]['prompt_tokens']==77
     assert r._step_failed_attempts[0]['outcome']=='cancelled'
-    assert r.last_call_meta is None and r._step_retry_count==0
+    # The attempt keeps only its call identity; no usage may leak onto a later reply.
+    assert set(r.last_call_meta or {}) <= {'request_id','run_id','step','attempt'}
+    assert r._step_retry_count==0

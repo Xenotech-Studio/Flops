@@ -9,7 +9,7 @@ doc_edit_as_md 的 old_string 匹配：反斜杠过度转义兜底回归测试�
 import sys
 from pathlib import Path
 
-# backend/ 进 sys.path（与 test_tools.py 同款约定）
+# backend/ 进 sys.path（与 manual_flowtask_tools.py 同款约定）
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from agent.tools.flowdoc.tools import (  # noqa: E402

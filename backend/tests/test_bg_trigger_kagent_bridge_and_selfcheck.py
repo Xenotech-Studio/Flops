@@ -13,11 +13,14 @@ A（自检去竞态）：self-call 只 spawn 驱动任务即返回、entry-drain
 用真实 Redis(db=7) 一次性键 + 真实 keystash + contextvar，monkeypatch chat_stream / 落库 / 会话加载 捕获决策。
 """
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import sys
 import uuid
+
+import pytest
 
 _BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ROOT = os.path.dirname(_BACKEND)
@@ -34,10 +37,8 @@ from agent.identity_system.storage import _agent_record_key
 from agent.conversation_system.store import pending_task_events_key
 
 r = Redis(db=7, decode_responses=True)
-redis_clients.redis_client_user = r
-server.redis_client_user = r
 
-UID = "steven"
+UID = "u_test_bg_trigger"
 KAGENT = b"A" * 32
 
 
@@ -48,7 +49,36 @@ def _load_from_legacy(redis, uid, cid):
     return json.loads(raw) if raw else None
 
 
-server.hybrid_store.load_conversation_meta = _load_from_legacy
+@contextlib.contextmanager
+def _isolated_globals():
+    """Swap the server collaborators for this module only, then restore them.
+
+    These used to be assigned at import time and never restored, which made
+    every later test in the session read conversation meta through the
+    legacy-only loader (e.g. manual compaction then 404'd).
+    """
+    saved = (
+        redis_clients.redis_client_user,
+        server.redis_client_user,
+        server.hybrid_store.load_conversation_meta,
+    )
+    redis_clients.redis_client_user = r
+    server.redis_client_user = r
+    server.hybrid_store.load_conversation_meta = _load_from_legacy
+    try:
+        yield
+    finally:
+        (
+            redis_clients.redis_client_user,
+            server.redis_client_user,
+            server.hybrid_store.load_conversation_meta,
+        ) = saved
+
+
+@pytest.fixture(autouse=True)
+def _module_globals():
+    with _isolated_globals():
+        yield
 
 
 class _LogCap(logging.Handler):
@@ -275,6 +305,7 @@ if __name__ == "__main__":
         test_selfcheck_silent_when_run_lands,
         test_selfcheck_warns_when_selfcall_raises,
     ]:
-        fn()
+        with _isolated_globals():
+            fn()
         print("PASS", fn.__name__)
     print("ALL PASS")

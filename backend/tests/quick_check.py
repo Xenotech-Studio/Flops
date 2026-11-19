@@ -146,7 +146,7 @@ async def main():
     
     if server_ok and token:
         print("\n✅ 所有检查通过，可以运行完整测试:")
-        print(f"   python tests/test_tools.py {user_id}")
+        print(f"   python tests/manual_flowtask_tools.py {user_id}")
     else:
         print("\n⚠️  存在问题，请先修复后再测试")
 
