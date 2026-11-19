@@ -74,13 +74,28 @@ def audit(conn, *, apply=False):
                 except (ValueError, OverflowError, OSError):
                     issue(column + ".timestamp", "invalid_timestamp")
                 continue
+            changed = 0
+            active = obj.get("active_chat_v2_run_started_at")
+            if active is not None and not (type(active) in (int, float) and math.isfinite(active)):
+                try:
+                    if not isinstance(active, str) or len(active) <= 10:
+                        raise ValueError
+                    parsed = datetime.fromisoformat(active.replace("Z", "+00:00"))
+                    if parsed.utcoffset() is None:
+                        obj["active_chat_v2_run_started_at"] = parsed.replace(tzinfo=SHANGHAI).astimezone(
+                            timezone.utc).isoformat().replace("+00:00", "Z")
+                        # The retired Flops writer (697c5bb9) used datetime.now().
+                        key = "active_run_historical_local_shanghai"
+                        report["sources"][key] = report["sources"].get(key, 0) + 1
+                        changed += 1
+                except (ValueError, OverflowError):
+                    issue(column + ".active_chat_v2_run_started_at", "invalid_timestamp")
             segments = obj.get("memory_impressions")
             if segments is None:
-                continue
+                segments = []
             if not isinstance(segments, list):
                 issue(column + ".memory_impressions", "invalid_array")
                 continue
-            changed = 0
             for index, segment in enumerate(segments):
                 prefix = f"{column}.memory_impressions[{index}]"
                 if not isinstance(segment, dict):

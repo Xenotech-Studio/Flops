@@ -1,0 +1,30 @@
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -51,5 +51,5 @@
+ import re
+ from infra import redis_clients
+-from infra.time_policy import get_user_time_zone
++from infra.time_policy import get_user_time_zone, parse_instant
+ from subsystems.inbox_system import emitters
+ from flops_agent.entities import events as _ev
+@@ -3784,8 +3784,7 @@
+     )
+     if drained:
+-        from datetime import datetime as _dt
+         store.merge_meta(conv, user_id, conversation_id)
+         conv["messages"] = messages
+-        conv["updated_at"] = _dt.now().isoformat()
++        conv["updated_at"] = datetime.now(timezone.utc).isoformat()
+         store.save(user_id, conversation_id, conv)
+     return len(drained)
+@@ -15097,5 +15096,9 @@
+     if not isinstance(meta, dict):
+         return
++    for field in ("created_at", "updated_at", "active_chat_v2_run_started_at"):
++        stamp = meta.get(field)
++        if stamp is not None:
++            parse_instant(stamp, naive_time_zone=None)
+     # 授权的唯一写者是 SQLite 事务；根 key 可能被旧 run 快照覆盖，不能用它扩大 scope。
+     _parts = key.split(":", 2)
+     if len(_parts) == 3:

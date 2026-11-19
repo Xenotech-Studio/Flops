@@ -1,0 +1,84 @@
+"""Restore an existing RDB privately, migrate root clocks and verify rollback."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import time
+
+from redis import ConnectionError, Redis
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("rdb", type=Path)
+    cli.add_argument("sqlite_evidence", type=Path)
+    args = cli.parse_args()
+    source = args.rdb.resolve()
+    functions = runpy.run_path(str(Path(__file__).with_name("redis-audit")))
+    evidence = functions["load_evidence"](args.sqlite_evidence)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="tz-redis-roots-") as directory:
+        sock = str(Path(directory) / "redis.sock")
+        redis = subprocess.Popen([
+            "redis-server", "--port", "0", "--databases", "256", "--unixsocket", sock,
+            "--unixsocketperm", "700", "--dir", str(source.parent), "--dbfilename", source.name,
+            "--save", "", "--appendonly", "no",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            db = Redis(unix_socket_path=sock, db=7)
+            for _ in range(250):
+                if redis.poll() is not None:
+                    raise RuntimeError("RDB restore failed")
+                try:
+                    if db.ping():
+                        break
+                except ConnectionError:
+                    pass
+                time.sleep(.1)
+            else:
+                raise RuntimeError("RDB restore timed out")
+            with db.client() as owner:
+                own_id = owner.client_id()
+                assert all(int(c["id"]) == own_id for c in owner.client_list())
+                before = functions["audit"](owner, "roots", evidence)
+                assert before["fields_to_convert"] and not before["issues"]
+                undo = []
+                for key in set(owner.scan_iter(match="conversation:*")):
+                    if key.count(b":") != 2:
+                        continue
+                    raw = owner.get(key)
+                    if raw is None:
+                        continue
+                    _, user, cid = key.decode().split(":", 2)
+                    record = json.loads(raw)
+                    n, issues = functions["inspect"](record, "roots", evidence.get((user, cid)))
+                    assert not issues
+                    if not n:
+                        continue
+                    current = json.dumps(record, ensure_ascii=False).encode()
+                    ttl = owner.pttl(key)
+                    assert owner.set(key, current, keepttl=True)
+                    after_ttl = owner.pttl(key)
+                    assert (ttl == after_ttl == -1) or 0 < after_ttl <= ttl
+                    undo.append((key, raw, current))
+                after = functions["audit"](owner, "roots", evidence)
+                assert after["fields_to_convert"] == 0 and not after["issues"]
+                assert all(owner.get(key) == current for key, _, current in undo)
+                for key, raw, _ in undo:
+                    assert owner.set(key, raw, keepttl=True)
+                assert functions["audit"](owner, "roots", evidence) == before
+                print(json.dumps({
+                    "converted_fields": before["fields_to_convert"], "sources": before["sources"],
+                    "affected_records": len(undo), "remaining": after["fields_to_convert"],
+                    "rollback": "verified", "elapsed_seconds": round(time.monotonic() - started, 2),
+                }))
+        finally:
+            if redis.poll() is None:
+                redis.terminate()
+            redis.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

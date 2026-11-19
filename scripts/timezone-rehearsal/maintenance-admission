@@ -12,9 +12,10 @@ from pathlib import Path
 
 
 class MaintenanceAdmission:
-    def __init__(self, app, state):
+    def __init__(self, app, state, generation=None):
         self.app = app
         self.state = Path(state).resolve()
+        self.generation = generation
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in {"http", "websocket"}:
@@ -26,7 +27,8 @@ class MaintenanceAdmission:
             except BlockingIOError:
                 await self.reject(scope, send)
                 return
-            if (self.state / "closed").exists():
+            stale = self.generation is not None and (self.state / "generation").read_text().strip() != self.generation
+            if stale or (self.state / "closed").exists():
                 await self.reject(scope, send)
                 return
             await self.app(scope, receive, send)

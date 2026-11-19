@@ -6,6 +6,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 SYSTEM = {
@@ -24,7 +25,10 @@ def audit(conn, *, apply=False):
     planned = []
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     system = {name: ("id", columns) for name, columns in SYSTEM.items()}
+    system["flowbase_change_log"] = ("seq", ("ts",))
+    system["flowbase_catalog"] = ("rowid", ("last_accessed_at",))
     registered = {}
+    zones = {}
     if "flowbase_tables" in tables:
         for table_id, raw in conn.execute("SELECT id, schema_json FROM flowbase_tables"):
             if re.fullmatch(r"[a-zA-Z0-9_]+", table_id or ""):
@@ -43,6 +47,10 @@ def audit(conn, *, apply=False):
             report["issues"].append({"table_sha256": table_hash, "reason": "invalid_field_schema"})
             continue
         date_fields = [f["id"] for f in fields if f.get("type") == "datetime"]
+        zones[table.removeprefix("records_")] = {
+            f["id"]: f["options"]["report_time_zone"] for f in fields
+            if f.get("type") == "datetime" and (f.get("options") or {}).get("report_time_zone")
+        }
         for row_id, raw in conn.execute(f'SELECT row_id, data FROM "{table}"'):
             row_hash = hashlib.sha256(str(row_id).encode()).hexdigest()
             try:
@@ -94,6 +102,86 @@ def audit(conn, *, apply=False):
                     })
                     continue
                 planned.append((table, identity, column, row_id, instant.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")))
+
+    historical_types = {}
+    if "flowbase_changesets" in tables:
+        for tid, written_at, raw in conn.execute(
+            "SELECT table_id, created_at, changeset_json FROM flowbase_changesets "
+            "WHERE operation IN ('create_table','alter_schema')"
+        ):
+            if not zones.get(tid):
+                continue
+            try:
+                at = datetime.fromisoformat(written_at.replace("Z", "+00:00"))
+                if at.utcoffset() is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                for field in json.loads(raw)["schema"]:
+                    historical_types.setdefault((tid, field["id"]), []).append((at, field["type"]))
+            except (KeyError, TypeError, ValueError):
+                report["issues"].append({"table_sha256": hashlib.sha256(tid.encode()).hexdigest(),
+                                         "reason": "invalid_historical_schema"})
+
+    for table, identity, column, operation, clock in (
+        ("flowbase_change_log", "seq", "delta_json", "op", "ts"),
+        ("flowbase_changesets", "id", "changeset_json", "operation", "created_at"),
+    ):
+        if table not in tables:
+            continue
+        for row_id, tid, op, raw, written_at in conn.execute(
+            f"SELECT {identity}, table_id, {operation}, {column}, {clock} FROM {table}"
+        ):
+            path = None
+            try:
+                value = json.loads(raw)
+                if not isinstance(value, dict):
+                    raise ValueError
+                if table == "flowbase_change_log" and op in ("insert", "update"):
+                    path = "data"
+                elif table == "flowbase_changesets" and op == "update_row":
+                    path = "values"
+                elif table == "flowbase_changesets" and op in ("soft_delete_base", "soft_delete_table"):
+                    stamp = datetime.fromisoformat(value["deleted_at"].replace("Z", "+00:00"))
+                    if stamp.utcoffset() is None:
+                        value["deleted_at"] = stamp.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+                        planned.append((table, identity, column, row_id, json.dumps(value, ensure_ascii=False)))
+                if path is None:
+                    continue
+                cells = value[path]
+                if not isinstance(cells, dict):
+                    raise ValueError
+                changed = False
+                for name, zone in zones.get(tid, {}).items():
+                    raw_stamp = cells.get(name)
+                    if raw_stamp in (None, "") or type(raw_stamp) in (int, float):
+                        continue
+                    if not isinstance(raw_stamp, str):
+                        raise ValueError
+                    history = historical_types.get((tid, name), [])
+                    at = datetime.fromisoformat(written_at.replace("Z", "+00:00"))
+                    if at.utcoffset() is None:
+                        at = at.replace(tzinfo=timezone.utc)
+                    before = [(t, kind) for t, kind in history if t < at]
+                    latest = max((t for t, _ in before), default=None)
+                    possible = {kind for t, kind in history if t == at or t == latest}
+                    if possible == {"date"} and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_stamp):
+                        continue
+                    if len(raw_stamp.strip()) <= 10:
+                        raise ValueError("unproven calendar date")
+                    stamp = datetime.fromisoformat(raw_stamp.replace("Z", "+00:00"))
+                    if stamp.utcoffset() is not None:
+                        continue
+                    if possible != {"datetime"}:
+                        raise ValueError("missing or conflicting historical field type")
+                    cells[name] = stamp.replace(tzinfo=ZoneInfo(zone)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                    changed = True
+                if changed:
+                    planned.append((table, identity, column, row_id, json.dumps(value, ensure_ascii=False)))
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                report["issues"].append({
+                    "table": table, "column": column, "path": path,
+                    "id_sha256": hashlib.sha256(str(row_id).encode()).hexdigest(),
+                    "reason": "invalid_or_unproven_history_clock",
+                })
     report["candidates"] = len(planned)
     if apply and not report["issues"]:
         for table, identity, column, row_id, value in planned:

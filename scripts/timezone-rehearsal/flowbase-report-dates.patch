@@ -161,3 +161,50 @@ new file mode 100644
 +    assert coerce_value(field, 1767225600000) == 1767225600000
 +    assert coerce_value({"type": "date"}, "2026-01-01") == "2026-01-01"
 +    assert coerce_value({"type": "datetime"}, "2026-01-01T00:30:00") == "2026-01-01T00:30:00"
+diff --git a/flowbase_system/changefeed.py b/flowbase_system/changefeed.py
+--- a/flowbase_system/changefeed.py
++++ b/flowbase_system/changefeed.py
+@@ -63,10 +63,12 @@
+
+
+ def _row_to_change(r: Any) -> dict:
+-    try:
+-        delta = json.loads(r["delta_json"] or "{}")
+-    except json.JSONDecodeError:
+-        delta = {}
++    from flowbase_system.report_dates import persisted_instant
++
++    persisted_instant(r["ts"])
++    delta = json.loads(r["delta_json"] or "{}")
++    if not isinstance(delta, dict):
++        raise ValueError("invalid persisted change-feed payload")
+     return {
+         "seq": int(r["seq"]),
+         "table_id": r["table_id"],
+@@ -91,7 +93,25 @@
+         "ORDER BY seq ASC LIMIT ?",
+         (table_id, int(seq), int(limit)),
+     ).fetchall()
+-    return [_row_to_change(r) for r in rows]
++    changes = [_row_to_change(r) for r in rows]
++    schema = conn.execute("SELECT schema_json FROM flowbase_tables WHERE id=?", (table_id,)).fetchone()
++    if schema is not None:
++        from datetime import date
++        from flowbase_system.report_dates import persisted_instant
++
++        strict = {f["id"] for f in json.loads(schema[0]) if f.get("type") == "datetime"
++                  and (f.get("options") or {}).get("report_time_zone")}
++        for event in changes:
++            cells = event["delta"].get("data", {})
++            for field in strict:
++                value = cells.get(field)
++                if value in (None, ""):
++                    continue
++                if isinstance(value, str) and len(value) == 10:
++                    date.fromisoformat(value)  # historical date cells remain date values
++                else:
++                    persisted_instant(value)
++    return changes
+
+
+ def latest_seq(table_id: str) -> int:

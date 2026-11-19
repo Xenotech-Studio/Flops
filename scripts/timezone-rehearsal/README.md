@@ -68,6 +68,28 @@ tests this with a live in-flight request. The real FlowTask and FlowDoc probes
 also close admission and stop/restart their owned loopback worker. These
 helpers neither stop production workers nor fence out-of-process writers.
 
+`test-screen-services FLOWTASK_EXPORT FLOWDOC_EXPORT` launches all three full
+ASGI apps in new Screen sessions on independent loopback ports. It requires
+the database sandbox, closes admission and changes generation to reject late
+requests to a still-listening old app, stops only its recorded worker PID
+identities, rejects additional Redis peers, migrates an isolated FlowTask
+fixture, restarts and performs authenticated reads, then stops and rolls back.
+The production Screen sessions also use Uvicorn but have reload supervisors.
+The fixture deliberately does not run a reload supervisor or signal production.
+
+`test-flops-redis-roots RDB SQLITE_EVIDENCE` restores an existing RDB into a
+private socket-only process and rehearses root clock conversion and rollback.
+Root created/updated clocks use matching owner-and-conversation SQLite epochs
+as evidence where available. Shanghai defaults are counted separately.
+`flops-strict-root.patch` is a post-migration candidate for the root mirror and
+fixes one server-local timestamp writer.
+
+`flowbase-system` also migrates change-feed server clocks, catalog clocks and
+known timestamp leaves in historical JSON. It uses recorded schema versions to
+distinguish an old date from a datetime after a field type change. Run
+`test-flowbase-history MIGRATED_DB` with the patched FlowDoc export on
+`PYTHONPATH` to verify strict change-feed replay and legacy rejection.
+
 `check-tcp-writers --port PORT --db DB [--allow-pid PID ...]` returns nonzero
 if a selected Redis connection cannot be attributed to a listed local PID.
 It samples current TCP connections. It cannot fence later reconnects, prove a
