@@ -237,9 +237,11 @@ SCENARIOS = {
 
 _MASK_KEY_RULES = [
     # (key 正则, 替换值)。命中的 JSON 字段整值替换。
-    (re.compile(r"^(run_id|request_id|conversation_id|message_id|id)$"), "<ID>"),
+    (re.compile(r"^(run_id|request_id|conversation_id|message_id|id|input_id|\w+_msg_id|\w+_message_id)$"), "<ID>"),
     (re.compile(r"^(created_at|updated_at|timestamp|started_at)$"), "<TS>"),
-    (re.compile(r"^\w*(_ms|_seconds|_at)$"), "<T>"),
+    (re.compile(r"^(\w*(_ms|_seconds|_at)|as_of)$"), "<T>"),
+    # 投影内容指纹：随消息 id 与当日日期变化
+    (re.compile(r"^\w*_fingerprint$"), "<FP>"),
     (re.compile(r"^(step_timings|timings)$"), "<TIMINGS>"),
     (re.compile(r"^(usage|usage_stats)$"), "<USAGE>"),
     # 系统提示含当日日期 → 各类尺寸估算跨天必漂；结构在、数值掩掉
