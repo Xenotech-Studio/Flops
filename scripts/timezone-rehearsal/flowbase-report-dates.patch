@@ -1,95 +1,69 @@
-diff --git a/flowbase_system/db.py b/flowbase_system/db.py
---- a/flowbase_system/db.py
-+++ b/flowbase_system/db.py
-@@ -86,12 +86,15 @@
+diff --git a/flowbase_system/changefeed.py b/flowbase_system/changefeed.py
+index f866beb..53d5a4b 100644
+--- a/flowbase_system/changefeed.py
++++ b/flowbase_system/changefeed.py
+@@ -63,10 +63,12 @@ def append(
 
 
- def now_iso() -> str:
--    """UTC ISO-8601 second-precision timestamp (matches SQLite ``datetime('now')``)."""
--    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-+    """Explicit UTC instant, with the same precision as historical clocks."""
-+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
- def _connect() -> sqlite3.Connection:
-+    from flowbase_system.report_dates import report_day
-+
-     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
-+    conn.create_function("flowbase_report_day", 2, report_day, deterministic=True)
-     conn.row_factory = sqlite3.Row
-     with _pragma_lock:
-         conn.execute("PRAGMA journal_mode = WAL")
-diff --git a/flowbase_system/schema.py b/flowbase_system/schema.py
---- a/flowbase_system/schema.py
-+++ b/flowbase_system/schema.py
-@@ -161,6 +161,10 @@
-     if value is None:
-         return None
-     ftype = field.get("type", "text")
-+    if ftype == "datetime" and (zone := (field.get("options") or {}).get("report_time_zone")):
-+        from flowbase_system.report_dates import normalize_datetime_input
-+
-+        return normalize_datetime_input(value, zone)
-     if ftype in ("text", "long_text", "url", "email", "select", "date", "datetime"):
-         return str(value)
-     if ftype == "number":
-diff --git a/flowbase_system/store.py b/flowbase_system/store.py
---- a/flowbase_system/store.py
-+++ b/flowbase_system/store.py
-@@ -490,8 +490,8 @@
-                 data        TEXT NOT NULL DEFAULT '{{}}',
-                 row_order   INTEGER NOT NULL DEFAULT 0,
-                 version     INTEGER NOT NULL DEFAULT 0,
--                created_at  TEXT NOT NULL DEFAULT (datetime('now')),
--                updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
-+                created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-+                updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-                 deleted_at  TEXT
-             )
-             """
-@@ -1734,11 +1734,20 @@
-         f"WHERE deleted_at IS NULL{where} ORDER BY {sort_expr} {order_sql}, row_order ASC LIMIT ? OFFSET ?"
-     )
-     rows_out: list[dict] = []
+ def _row_to_change(r: Any) -> dict:
+-    try:
+-        delta = json.loads(r["delta_json"] or "{}")
+-    except json.JSONDecodeError:
+-        delta = {}
 +    from flowbase_system.report_dates import persisted_instant
 +
-+    strict_fields = [f["id"] for f in sch if f.get("type") == "datetime"
-+                     and (f.get("options") or {}).get("report_time_zone")]
-     for r in conn.execute(sql, tuple(where_params) + (limit, offset)).fetchall():
-         try:
-             data = json.loads(r["data"] or "{}")
-         except json.JSONDecodeError:
-             data = {}
-+        persisted_instant(r["created_at"])
-+        persisted_instant(r["updated_at"])
-+        for field in strict_fields:
-+            if data.get(field) not in (None, ""):
-+                persisted_instant(data[field])
-         if fields:
-             data = {k: v for k, v in data.items() if k in fields}
-         rows_out.append(
-@@ -1977,6 +1986,19 @@
-         # bucket in SQL, so week/month aggregates roll up correctly and the
-         # returned group key is already the bucket key.
-         if granularity is not None:
-+            field = _schema.field_by_id(sch, ref)
-+            zone = "UTC" if ref in ("created_at", "updated_at") else None
-+            if field and field.get("type") == "datetime":
-+                zone = (field.get("options") or {}).get("report_time_zone")
-+            if zone is not None:
-+                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
++    persisted_instant(r["ts"])
++    delta = json.loads(r["delta_json"] or "{}")
++    if not isinstance(delta, dict):
++        raise ValueError("invalid persisted change-feed payload")
+     return {
+         "seq": int(r["seq"]),
+         "table_id": r["table_id"],
+@@ -91,7 +93,25 @@ def read_since(table_id: str, seq: int, limit: int = 500) -> list[dict]:
+         "ORDER BY seq ASC LIMIT ?",
+         (table_id, int(seq), int(limit)),
+     ).fetchall()
+-    return [_row_to_change(r) for r in rows]
++    changes = [_row_to_change(r) for r in rows]
++    schema = conn.execute("SELECT schema_json FROM flowbase_tables WHERE id=?", (table_id,)).fetchone()
++    if schema is not None:
++        from datetime import date
++        from flowbase_system.report_dates import persisted_instant
 +
-+                try:
-+                    zone = ZoneInfo(zone).key
-+                except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
-+                    raise ValueError("invalid report_time_zone") from exc
-+                sql_zone = zone.replace("'", "''")
-+                col = f"flowbase_report_day({col}, '{sql_zone}')"
-             col = _bucket_expr(col, granularity)
-         group_cols.append(col)
-         select_parts.append(col)
++        strict = {f["id"] for f in json.loads(schema[0]) if f.get("type") == "datetime"
++                  and (f.get("options") or {}).get("report_time_zone")}
++        for event in changes:
++            cells = event["delta"].get("data", {})
++            for field in strict:
++                value = cells.get(field)
++                if value in (None, ""):
++                    continue
++                if isinstance(value, str) and len(value) == 10:
++                    date.fromisoformat(value)  # historical date cells remain date values
++                else:
++                    persisted_instant(value)
++    return changes
+
+
+ def latest_seq(table_id: str) -> int:
+diff --git a/flowbase_system/db.py b/flowbase_system/db.py
+index 593bf73..04a5e60 100644
+--- a/flowbase_system/db.py
++++ b/flowbase_system/db.py
+@@ -92,7 +92,10 @@ def now_iso() -> str:
+
+ def _connect() -> sqlite3.Connection:
+     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
++    from flowbase_system.report_dates import report_day
++
+     conn.row_factory = sqlite3.Row
++    conn.create_function("flowbase_report_day", 2, report_day, deterministic=True)
+     with _pragma_lock:
+         conn.execute("PRAGMA journal_mode = WAL")
+         conn.execute("PRAGMA synchronous = NORMAL")
 diff --git a/flowbase_system/report_dates.py b/flowbase_system/report_dates.py
 new file mode 100644
+index 0000000..d1e175e
 --- /dev/null
 +++ b/flowbase_system/report_dates.py
 @@ -0,0 +1,35 @@
@@ -128,8 +102,69 @@ new file mode 100644
 +    if value is None:
 +        return None
 +    return persisted_instant(value).astimezone(ZoneInfo(zone)).date().isoformat()
+diff --git a/flowbase_system/schema.py b/flowbase_system/schema.py
+index bc0f3c1..2f9e76f 100644
+--- a/flowbase_system/schema.py
++++ b/flowbase_system/schema.py
+@@ -161,6 +161,10 @@ def coerce_value(field: dict[str, Any], value: Any) -> Any:
+     if value is None:
+         return None
+     ftype = field.get("type", "text")
++    if ftype == "datetime" and (zone := (field.get("options") or {}).get("report_time_zone")):
++        from flowbase_system.report_dates import normalize_datetime_input
++
++        return normalize_datetime_input(value, zone)
+     if ftype in ("text", "long_text", "url", "email", "select", "date", "datetime"):
+         return str(value)
+     if ftype == "number":
+diff --git a/flowbase_system/store.py b/flowbase_system/store.py
+index d4445dc..f64df6b 100644
+--- a/flowbase_system/store.py
++++ b/flowbase_system/store.py
+@@ -1734,11 +1734,20 @@ def query_rows(
+         f"WHERE deleted_at IS NULL{where} ORDER BY {sort_expr} {order_sql}, row_order ASC LIMIT ? OFFSET ?"
+     )
+     rows_out: list[dict] = []
++    from flowbase_system.report_dates import persisted_instant
++
++    strict_fields = [f["id"] for f in sch if f.get("type") == "datetime"
++                     and (f.get("options") or {}).get("report_time_zone")]
+     for r in conn.execute(sql, tuple(where_params) + (limit, offset)).fetchall():
+         try:
+             data = json.loads(r["data"] or "{}")
+         except json.JSONDecodeError:
+             data = {}
++        persisted_instant(r["created_at"])
++        persisted_instant(r["updated_at"])
++        for field in strict_fields:
++            if data.get(field) not in (None, ""):
++                persisted_instant(data[field])
+         if fields:
+             data = {k: v for k, v in data.items() if k in fields}
+         rows_out.append(
+@@ -1977,6 +1986,19 @@ def aggregate_rows(
+         # bucket in SQL, so week/month aggregates roll up correctly and the
+         # returned group key is already the bucket key.
+         if granularity is not None:
++            field = _schema.field_by_id(sch, ref)
++            zone = "UTC" if ref in ("created_at", "updated_at") else None
++            if field and field.get("type") == "datetime":
++                zone = (field.get("options") or {}).get("report_time_zone")
++            if zone is not None:
++                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
++
++                try:
++                    zone = ZoneInfo(zone).key
++                except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
++                    raise ValueError("invalid report_time_zone") from exc
++                sql_zone = zone.replace("'", "''")
++                col = f"flowbase_report_day({col}, '{sql_zone}')"
+             col = _bucket_expr(col, granularity)
+         group_cols.append(col)
+         select_parts.append(col)
 diff --git a/test_report_dates.py b/test_report_dates.py
 new file mode 100644
+index 0000000..50ebfb8
 --- /dev/null
 +++ b/test_report_dates.py
 @@ -0,0 +1,28 @@
@@ -161,50 +196,3 @@ new file mode 100644
 +    assert coerce_value(field, 1767225600000) == 1767225600000
 +    assert coerce_value({"type": "date"}, "2026-01-01") == "2026-01-01"
 +    assert coerce_value({"type": "datetime"}, "2026-01-01T00:30:00") == "2026-01-01T00:30:00"
-diff --git a/flowbase_system/changefeed.py b/flowbase_system/changefeed.py
---- a/flowbase_system/changefeed.py
-+++ b/flowbase_system/changefeed.py
-@@ -63,10 +63,12 @@
-
-
- def _row_to_change(r: Any) -> dict:
--    try:
--        delta = json.loads(r["delta_json"] or "{}")
--    except json.JSONDecodeError:
--        delta = {}
-+    from flowbase_system.report_dates import persisted_instant
-+
-+    persisted_instant(r["ts"])
-+    delta = json.loads(r["delta_json"] or "{}")
-+    if not isinstance(delta, dict):
-+        raise ValueError("invalid persisted change-feed payload")
-     return {
-         "seq": int(r["seq"]),
-         "table_id": r["table_id"],
-@@ -91,7 +93,25 @@
-         "ORDER BY seq ASC LIMIT ?",
-         (table_id, int(seq), int(limit)),
-     ).fetchall()
--    return [_row_to_change(r) for r in rows]
-+    changes = [_row_to_change(r) for r in rows]
-+    schema = conn.execute("SELECT schema_json FROM flowbase_tables WHERE id=?", (table_id,)).fetchone()
-+    if schema is not None:
-+        from datetime import date
-+        from flowbase_system.report_dates import persisted_instant
-+
-+        strict = {f["id"] for f in json.loads(schema[0]) if f.get("type") == "datetime"
-+                  and (f.get("options") or {}).get("report_time_zone")}
-+        for event in changes:
-+            cells = event["delta"].get("data", {})
-+            for field in strict:
-+                value = cells.get(field)
-+                if value in (None, ""):
-+                    continue
-+                if isinstance(value, str) and len(value) == 10:
-+                    date.fromisoformat(value)  # historical date cells remain date values
-+                else:
-+                    persisted_instant(value)
-+    return changes
-
-
- def latest_seq(table_id: str) -> int:

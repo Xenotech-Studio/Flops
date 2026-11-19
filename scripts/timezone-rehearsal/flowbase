@@ -1,5 +1,6 @@
 """Rehearse report-preserving conversions on a new backup file."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -13,7 +14,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--absolute-fields", required=True, type=Path,
+                        help="JSON object mapping reviewed table IDs to absolute datetime field IDs")
     args = parser.parse_args()
+    inventory = args.absolute_fields.read_bytes()
+    reviewed = json.loads(inventory)
+    if not isinstance(reviewed, dict) or any(
+        not isinstance(fields, list) or not fields or
+        any(not isinstance(field, str) for field in fields)
+        for fields in reviewed.values()
+    ):
+        parser.error("absolute field inventory must map table IDs to lists of field IDs")
     started = time.monotonic()
     args.output.touch(mode=0o600, exist_ok=False)
     from contextlib import closing
@@ -32,15 +43,19 @@ def main():
         updates = []
         count = 0
         zone = ZoneInfo("Asia/Shanghai")
+        seen_tables = set()
         for tid, base, raw, deleted in conn.execute("SELECT id, base_id, schema_json, deleted_at FROM flowbase_tables"):
             table = db.records_table(tid)
             fields = json.loads(raw)
             types = {f["id"]: f for f in fields if f.get("type") == "datetime"}
-            changed_fields = set()
+            selected = set(reviewed.get(tid, ()))
+            if not selected <= types.keys():
+                raise ValueError("reviewed absolute field is missing or no longer a datetime")
+            seen_tables.add(tid)
             for rowid, blob in conn.execute(f"SELECT row_id, data FROM {table}"):
                 values = json.loads(blob)
                 changed = False
-                for field in types:
+                for field in selected:
                     value = values.get(field)
                     if value in (None, "") or type(value) in (int, float):
                         continue
@@ -49,20 +64,22 @@ def main():
                     instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
                     if instant.utcoffset() is None:
                         values[field] = instant.replace(tzinfo=zone).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-                        changed_fields.add(field)
                         changed = True
                         count += 1
                 if changed:
                     updates.append((table, rowid, json.dumps(values, ensure_ascii=False)))
-            if changed_fields:
+            if selected:
                 if deleted is None:
-                    targets.extend((base, tid, field) for field in sorted(changed_fields))
-                for field in changed_fields:
+                    targets.extend((base, tid, field) for field in sorted(selected))
+                for field in selected:
                     options = types[field].setdefault("options", {})
                     if options.get("report_time_zone", zone.key) != zone.key:
                         raise ValueError("conflicting field report timezone")
                     options["report_time_zone"] = zone.key
                 updates.append(("flowbase_tables", tid, json.dumps(fields, ensure_ascii=False)))
+
+        if reviewed.keys() - seen_tables:
+            raise ValueError("reviewed absolute field inventory refers to missing tables")
 
         def reports():
             return [
@@ -85,7 +102,8 @@ def main():
     except BaseException:
         conn.rollback()
         raise
-    print(json.dumps({"converted": count, "identical_reports": len(before),
+    print(json.dumps({"converted": count, "source": "reviewed_shanghai_default",
+                      "inventory_sha256": hashlib.sha256(inventory).hexdigest(), "identical_reports": len(before),
                       "backup_seconds": round(backup - started, 3),
                       "apply_and_verify_seconds": round(time.monotonic() - backup, 3)}))
 

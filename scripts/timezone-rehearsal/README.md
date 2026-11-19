@@ -1,10 +1,14 @@
 # Timezone rehearsal artifacts
 
 These artifacts are stored outside the modules imported by production. Apply
-`flowbase-report-dates.patch` only to an isolated FlowDocServer source export
-first. Run `python flowbase SOURCE_DB NEW_PRIVATE_DB` with that export on
-`PYTHONPATH`. The command checks actual day/week/month aggregations and aborts
-the transaction on any difference.
+`flowbase-write-only.patch` and then `flowbase-report-dates.patch` to an isolated
+FlowDocServer source export. Run
+`python flowbase SOURCE_DB NEW_PRIVATE_DB --absolute-fields PRIVATE_INVENTORY.json`
+with that export on `PYTHONPATH`. The inventory maps table IDs to lists of field
+IDs that have been reviewed as absolute datetimes with a Shanghai legacy default.
+Keep it with the protected original backup and rehearsal report for audit and
+rollback. An empty mapping preserves all unzoned datetime fields. The command
+checks actual day/week/month aggregations and aborts the transaction on any difference.
 Run `python flowbase-system CUSTOM_MIGRATED_DB --rehearsal-output NEW_PRIVATE_DB`
 to migrate the verified UTC system timestamps. Run it again without the
 output option to check that the new file has zero candidates and issues.
@@ -36,13 +40,14 @@ only when rollback succeeds. The local lock does not fence external writers.
 No production hook bundle is supplied or implicitly selected.
 
 `flowtask-strict-read.patch` is a candidate for the task, project, snapshot
-and event display paths that use `display_instant`. It rejects persisted naive
-timestamps and leaves the legacy-client input normalization intact. It does
-not remove other persisted-time fallbacks and must not be applied ahead of
-migration and coverage verification.
+and event display paths that use `display_instant`. The recurrence cutoff,
+recycle-bin restore and calendar export also use strict stored instants.
+Snapshot listing uses the stored creation clock. Verify that snapshots have
+that field before deploying the patch. Legacy-client input normalization
+continues at the write boundary.
 
 `test-flowtask-http EXPORT DEPENDENCIES` starts the full FlowTask app on an
-ephemeral loopback port. Apply the strict patch to the export first. It checks
+ephemeral loopback port. Apply the write-only patch followed by the strict patch to the export first. It checks
 real authentication, the strict read before/after migration and rollback, old
 client input, numeric epochs, schedule dates and walls, and TTL.
 `test-flowdoc-http EXPORT DEPENDENCIES MIGRATED_BACKUP` starts the full FlowDoc
@@ -53,12 +58,11 @@ rejects unconverted system timestamps. The migrated path also tests old client
 datetime input. Unzoned user fields retain their floating wall-time behavior;
 fields opted into a report timezone are absolute clocks.
 
-`test-flops-http OVERLAY SQLITE_BACKUP` uses the complete Flops ASGI app and
-real token validation with a private copy of a SQLite backup. Export
+`test-flops-http OVERLAY [SANITIZED_SQLITE_BACKUP]` uses the complete Flops ASGI app and
+real token validation with a synthetic fixture by default. Export
 `backend/infra/time_policy.py`, `backend/agent/identity_system/storage.py`, and
 `backend/agent/conversation_system/data/message.py` to the same relative
-paths in the overlay. Apply `flops-strict-impressions.patch` and
-`flops-strict-message.patch` there. The test checks the real messages route
+paths in an isolated export of the deployed sources. The test checks the real messages route
 before and after SQLite migration and rollback and tests the metadata DAO
 write boundary. It needs space for a full copy plus SQLite journal and undo.
 
@@ -81,8 +85,6 @@ The fixture deliberately does not run a reload supervisor or signal production.
 private socket-only process and rehearses root clock conversion and rollback.
 Root created/updated clocks use matching owner-and-conversation SQLite epochs
 as evidence where available. Shanghai defaults are counted separately.
-`flops-strict-root.patch` is a post-migration candidate for the root mirror and
-fixes one server-local timestamp writer.
 
 `flowbase-system` also migrates change-feed server clocks, catalog clocks and
 known timestamp leaves in historical JSON. It uses recorded schema versions to
@@ -112,20 +114,16 @@ PID is quiescent, or inventory clients that have yet to select the DB.
 Run `python scripts/timezone-rehearsal/test-cutover` for admission closure,
 in-flight drain, failure rollback, and crash recovery in isolated subprocesses.
 
-The write-only rollout candidates are separate from the strict-read patches.
-Apply `flops-write-only.patch` to an isolated Flops export and
-`flowbase-write-only.patch` to an isolated FlowDocServer export. Run
-`python scripts/timezone-rehearsal/test-write-only flops EXPORT` and
-`python scripts/timezone-rehearsal/test-write-only flowbase EXPORT`.
-Flops normalizes known clock leaves on shared root-save and message-write
-paths, including replayed snapshots. FlowBase updates system timestamps and
-new SQLite defaults while preserving date and floating user fields.
-Apply `flowtask-write-only.patch` to an isolated FlowTaskServer export and run
-`python scripts/timezone-rehearsal/test-flowtask-http EXPORT FLOWTASK_CHECKOUT --compatible`.
-FlowTask normalizes recurrence cutoff instants on create and update, keeps
-date-only limits and numeric epochs, and resolves limits in the schedule zone.
-All three retain compatibility reads. Run the worker handoff without migrating
-its legacy fixture using
-`python scripts/timezone-rehearsal/test-screen-services FLOWTASK_EXPORT FLOWDOC_EXPORT --write-only-flops FLOPS_EXPORT`.
-The strict-read phase must be rebased against the actual deployed revision
-after migration and verification.
+The FlowTask and FlowBase release candidates are tested in their isolated
+source exports with `test-flowtask-http` and `test-write-only flowbase`.
+The Flops online SQLite tool preserves original values in
+`flops_timezone_online_undo` and checks original row identity and clock
+payload before updating. Use the read-only scan to verify remaining fields.
+
+`flops-redis-field-cas` plans root and impression clock changes together.
+Pass `--sqlite-evidence` to classify historical root clocks. The dry run
+prints a plan digest. In a private restored Redis instance, `--apply DIGEST
+--run-id ID` compares the current record with the plan and saves the original
+in the same transaction as the update. TTL is retained. `--rollback --run-id ID`
+uses the recorded replacement as its comparison value and retains the undo
+records for audit.

@@ -50,7 +50,7 @@ import contextvars
 import logging
 import re
 from infra import redis_clients
-from infra.time_policy import get_user_time_zone
+from infra.time_policy import get_user_time_zone, parse_instant
 from subsystems.inbox_system import emitters
 from flops_agent.entities import events as _ev
 from subsystems.auth_system.session_store import RedisSessionStore

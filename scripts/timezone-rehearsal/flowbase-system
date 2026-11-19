@@ -46,7 +46,6 @@ def audit(conn, *, apply=False):
         except (TypeError, ValueError):
             report["issues"].append({"table_sha256": table_hash, "reason": "invalid_field_schema"})
             continue
-        date_fields = [f["id"] for f in fields if f.get("type") == "datetime"]
         zones[table.removeprefix("records_")] = {
             f["id"]: f["options"]["report_time_zone"] for f in fields
             if f.get("type") == "datetime" and (f.get("options") or {}).get("report_time_zone")
@@ -60,7 +59,7 @@ def audit(conn, *, apply=False):
             except (TypeError, ValueError):
                 report["issues"].append({"table_sha256": table_hash, "id_sha256": row_hash, "reason": "invalid_row_json"})
                 continue
-            for field in date_fields:
+            for field in zones[table.removeprefix("records_")]:
                 value = data.get(field)
                 if value is None or value == "" or type(value) in (int, float):
                     continue

@@ -161,10 +161,13 @@ def main():
                 ],
             }
             original_event = json.dumps(event).encode()
-            db.set(event_key, original_event)
+            db.set(event_key, original_event, ex=300)
+            event_ttl = db.pttl(event_key)
             event_run, result = official.migrate(db, apply=True, run_id="isolated-history")
             assert result.changed == 2 and not result.conflicts
             assert db.get(official._backup_key(event_run, event_key)) == original_event
+            assert 0 < db.pttl(event_key) <= event_ttl
+            assert 0 < db.pttl(key) <= ttl
             changes = json.loads(db.get(event_key))["changes"]
             assert changes[0]["before"] == "2025-12-31T16:30:00Z"
             assert changes[0]["after"] == 1767225600000
