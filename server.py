@@ -15384,6 +15384,25 @@ async def get_conversation_meta(
     out = dict(conversation)
     # 与全量 GET 对称：执行端友好名（Desktop resume 走本端点拿 meta，徽章兜底同样要名字）
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
+    # Meta-only callers still need the same public context-usage contract as the
+    # detail GET. Read only the canonical count/tail identity from indexed
+    # columns; never trust the snapshot's own boundary and never load message
+    # payloads merely to validate it.
+    from agent.conversation_system.context_usage import context_usage_for_api
+    from agent.conversation_system.data import context_usage_boundary
+    _usage_boundary = await asyncio.to_thread(
+        context_usage_boundary.load, user_id, conversation_id,
+    )
+    _usage_view = dict(conversation)
+    if _usage_boundary is not None:
+        _usage_view["message_count"] = _usage_boundary["message_count"]
+        _last_id = _usage_boundary["last_message_id"]
+        _usage_view["messages"] = [{"_msg_id": _last_id}] if _last_id else []
+    out["context_usage"] = await asyncio.to_thread(
+        context_usage_for_api, _usage_view, user_id=user_id, conversation_id=conversation_id,
+        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+    )
+    out.pop("context_usage_snapshot", None)
     # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点内嵌卡片（四类统一）。
     _project_pending_interaction(out, user_id, conversation_id)
     return out

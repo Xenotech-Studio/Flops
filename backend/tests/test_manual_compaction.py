@@ -61,6 +61,7 @@ from agent.conversation_system import compress, context_policy, context_usage as
 from agent.conversation_system.data import context_policy as persistence
 from agent.conversation_system.data import compaction_diagnostics
 from agent.conversation_system.data import run_boundary
+from agent.conversation_system.data import hybrid_store
 from agent.conversation_system.flops_database import FlopsDatabase
 from agent.conversation_system.flops_session import FlopsSession
 from agent.llm_system import request_capture, request_log
@@ -69,6 +70,46 @@ from flops_agent.crypto import encrypt_with_transport_pub
 from flops_agent.engine import stable_compaction as stable
 from flops_agent.engine.compaction import CompactionPolicy, ProjectionConfig
 from flops_agent.seams.database import sync_session
+from infra.sqlite import get_conn
+
+
+def test_meta_get_exposes_public_usage_without_loading_messages_or_writing(manual_env, monkeypatch):
+    async def go():
+        cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+        compact = await manual_env.post_compact(cid)
+        assert compact.status_code == 200 and compact.json()["compacted"] is True
+        detail = await manual_env.get_conv(cid)
+        assert detail.status_code == 200
+        expected = detail.json()["context_usage"]
+        before = get_conn().execute(
+            "SELECT meta_json FROM conversations WHERE id=? AND user_id=?",
+            (cid, manual_env.uid),
+        ).fetchone()[0]
+
+        def reject_message_load(*_args, **_kwargs):
+            raise AssertionError("meta endpoint must not load message payloads")
+
+        monkeypatch.setattr(hybrid_store, "get_conv_messages", reject_message_load)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=manual_env.server.app), base_url="http://test",
+        ) as client:
+            response = await client.get(
+                f"/api/conversations/{cid}/meta",
+                headers={"Authorization": f"Bearer {manual_env.token}"},
+            )
+        assert response.status_code == 200
+        payload = response.json()
+        assert "messages" not in payload and "messages_window" not in payload
+        assert "context_usage_snapshot" not in payload
+        for field in ("basis", "reason", "current_tokens", "history_boundary", "last_input", "window"):
+            assert payload["context_usage"][field] == expected[field]
+        after = get_conn().execute(
+            "SELECT meta_json FROM conversations WHERE id=? AND user_id=?",
+            (cid, manual_env.uid),
+        ).fetchone()[0]
+        assert after == before
+
+    asyncio.run(go())
 
 
 def test_extreme_mode_uses_authoritative_boundary_and_request_status(manual_env):
