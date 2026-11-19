@@ -74,6 +74,9 @@ def main():
     sys.path[:0] = [str(args.source.resolve()), str(args.dependencies.resolve())]
     if args.service == "flops":
         sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend" / "flops_agent" / "src")]
+        if args.source.resolve() != ROOT:
+            writer_overlay = runpy.run_path(str(HERE / "test-write-only"))["Overlay"]
+            sys.meta_path.insert(0, writer_overlay(args.source.resolve()))
     import logging
 
     logging.disable(logging.CRITICAL)

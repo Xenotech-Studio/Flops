@@ -124,5 +124,8 @@ Apply `flowtask-write-only.patch` to an isolated FlowTaskServer export and run
 `python scripts/timezone-rehearsal/test-flowtask-http EXPORT FLOWTASK_CHECKOUT --compatible`.
 FlowTask normalizes recurrence cutoff instants on create and update, keeps
 date-only limits and numeric epochs, and resolves limits in the schedule zone.
-All three retain compatibility reads. The strict-read phase must be rebased against
-the actual deployed revision after migration and verification.
+All three retain compatibility reads. Run the worker handoff without migrating
+its legacy fixture using
+`python scripts/timezone-rehearsal/test-screen-services FLOWTASK_EXPORT FLOWDOC_EXPORT --write-only-flops FLOPS_EXPORT`.
+The strict-read phase must be rebased against the actual deployed revision
+after migration and verification.

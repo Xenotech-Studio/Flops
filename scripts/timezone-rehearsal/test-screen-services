@@ -28,6 +28,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("flowtask_export", type=Path)
     cli.add_argument("flowdoc_export", type=Path)
+    cli.add_argument("--write-only-flops", type=Path)
     args = cli.parse_args()
     definitions = {
         "flops": (ROOT, ROOT),
@@ -48,6 +49,11 @@ def main():
 
         def launch(service, rev):
             source, dependencies = definitions[service]
+            if args.write_only_flops:
+                if rev == "initial":
+                    source = dependencies
+                elif service == "flops":
+                    source = args.write_only_flops.resolve()
             port = free_port()
             subprocess.run([
                 "screen", "-dmS", name + "-" + service + "-" + rev, sys.executable,
@@ -105,6 +111,26 @@ def main():
                     pass
                 else:
                     raise AssertionError("old worker still listening")
+            if args.write_only_flops:
+                replacement = {service: launch(service, "replacement") for service in definitions}
+                assert all(http.get(url).status_code == 503 for url in replacement.values())
+                (state / "closed").unlink()
+                assert all(http.get(url).status_code == 200 for url in replacement.values())
+                task_api = replacement["flowtask"].removesuffix("/openapi.json") + "/api"
+                auth = {"Authorization": "Bearer isolated-token"}
+                query = {"task_id": task, "user_id": user, "access_token": "isolated-token"}
+                result = http.get(task_api + "/tasks", params=query, headers=auth)
+                assert result.json()[0]["startdatetime"] == "2026-01-01T00:30:00+08:00"
+                assert data.get(key) == legacy
+                response = http.post(task_api + "/add_task", headers=auth, json={
+                    "title": "weather station", "project_id": "tz-probe",
+                    "periodicSchedule": {"mode": "daily", "recurrenceEndAt": "2026-02-01T00:30:00"},
+                })
+                assert response.status_code == 200
+                written = json.loads(data.get("task:" + response.json()["task"]["id"]))
+                assert written["periodicSchedule"]["recurrenceEndAt"] == "2026-01-31T16:30:00Z"
+                print(f"Screen/Uvicorn: write-only three-worker handoff in {time.monotonic()-started:.2f}s")
+                return
             control = runpy.run_path(str(HERE / "maintenance-admission"))
             sys.path.insert(0, str(args.flowtask_export.resolve()))
             migration = runpy.run_path(str(HERE / "flowtask"))
