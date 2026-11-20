@@ -1771,7 +1771,16 @@ def translate_compaction_outcome(outcome: str, *, message_count: int = 0) -> Dic
             "code": "concurrent_generation",
             "message": "检测到并发上下文更新，已保留原状态，请刷新后重试。",
         }
-    if code in ("summary_source_changed", "history_changed_since_context_boundary"):
+    if code == "context_boundary_unverifiable":
+        return {
+            "ok": False,
+            "compacted": False,
+            "status": "conflict",
+            "http_status": 409,
+            "code": code,
+            "message": "旧版压缩记录无法确认摘要来源，请重试以从原始历史恢复。",
+        }
+    if code in ("summary_source_changed", "history_changed_since_context_boundary", "context_recovery_contended"):
         return {
             "ok": False,
             "compacted": False,

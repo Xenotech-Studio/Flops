@@ -210,6 +210,24 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 摘要期间的新到达消息在提交前重读并参与预算；摘要覆盖段若变化则拒绝提交。
 所有中间摘要只存在于压缩 worker 内存；最终摘要通过质量门、压后预算和 CAS 后才推进代际。
 
+历史校验（`history_digest_version: 2`）：消息摘要值只看模型可见字段，缺键与显式 `None`
+视为同一事实，所以运行中内存里的消息与存储重载后的同一条消息一致；加密对话的所有视图
+套用同一个空回复占位规则。代际记录尾部摘要值、摘要前缀 `[0, tail_start)` 的链式摘要值、
+最后一条已摘要消息的摘要值，以及最多 16 个历史摘要检查点。每次请求和压缩先经
+`context_policy.ensure` 对账：
+- 未变：沿用。v2 每次校验完整摘要前缀，尾部相同也能检测前缀原地改写。
+- 只改了摘要之后的尾部（取消标记被 continue 剥掉、重答、编辑）：同一摘要重锚，
+  `reason=history_rewritten`。
+- 改到了已摘要的历史：退回仍与前缀完全一致的最近检查点摘要；没有就不用摘要、保留全部原始
+  消息，`reason=summarized_history_rewritten`。被替换的摘要只归档不删除。
+- v1 代际只记录尾部摘要值。无活跃摘要且旧值匹配时原地补齐 v2 字段。有活跃摘要时从
+  完整原始历史恢复，归档旧摘要，后续压缩重新生成。无代际记录的旧摘要也按同样方式处理。
+  可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
+
+所有对账写入都是对所核对代际的 CAS；输掉竞争的一方重新核对胜者。压缩提交前若尾部在摘要
+期间被改写，只要前缀经核验未变、本次摘要区间本身未变，仍可提交。`history_digest`（v1）
+保持字节不变，`run_boundary` 的已存摘要值依赖它。
+
 `context_compaction_tasks` 在产品 SQLite 中按“一个逻辑压缩任务一行”记录无正文诊断：
 `trigger_kind/reason`、`model`、开始/结束时间、成功/失败、首次上下文超限、模型调用数、
 分段调用数、split 次数和最大深度。递归子请求不会增加任务分母，写统计失败也不会改变压缩结果。

@@ -27,17 +27,79 @@ logger = logging.getLogger(__name__)
 ENABLED = True
 
 
-def _prepared(conversation: dict[str, Any]) -> list[dict[str, Any]]:
+def _prepare_one(message: dict[str, Any], encrypted: bool) -> dict[str, Any]:
     from .compress import prepare_context_history_message
-    state = conversation.get(stable.STATE_KEY)
-    messages: list[dict[str, Any]] = list(conversation.get("messages") or [])
-    start = int(state["tail_start"]) if state else 0
-    selected = set(range(start, len(messages)))
-    if state:
-        selected.update(state["reinject_indices"])
-    for index in selected:
-        messages[index] = prepare_context_history_message(dict(messages[index]))
-    return messages
+    prepared = prepare_context_history_message(dict(message))
+    if encrypted:
+        # Same placeholder an encrypted reload injects, so the run's own copy of an
+        # empty reply and its reloaded form are one message to every digest.
+        from .data.hybrid_store import fill_empty_assistant_placeholder
+        prepared = fill_empty_assistant_placeholder(dict(prepared))
+    return prepared
+
+
+def _prepared(conversation: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every message prepared (decrypted): the stable form for prefix digests.
+
+    Bounded reloads leave messages before the active summary as ciphertext, and
+    which messages those are depends on the summary in force; digests of
+    summarized history must not depend on that.
+    """
+    encrypted = bool(conversation.get("encrypted"))
+    messages = cast(list[dict[str, Any]], conversation.get("messages") or [])
+    return [_prepare_one(m, encrypted) for m in messages]
+
+
+def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
+               state: dict[str, Any], active: CompactionRecord | None,
+               ) -> tuple[dict[str, Any], CompactionRecord | None]:
+    """Verify the history and reconcile changes with a generation CAS."""
+    from .compress import context_policy_config
+    config = context_policy_config()[0]
+    messages = _prepared(conversation)
+    for _attempt in range(4):
+        verdict = stable.check_history(state, messages)
+        candidate: dict[str, Any]
+        if verdict.legacy and active is not None:
+            # A v1 tail hash never authenticated the summary source. Rebuild from
+            # canonical history and leave the previous summary in the archive.
+            candidate = stable.rebase_state(config, state, messages, None,
+                                           reason="legacy_summary_source_unverified")
+        elif verdict.status == "match":
+            if not verdict.legacy:
+                return state, active
+            candidate = stable.upgrade_legacy_state(
+                state, messages, active)
+        elif verdict.status == "tail_rewritten":
+            candidate = stable.reanchor_state(state, messages)
+        else:
+            fallback = None
+            if verdict.fallback is not None:
+                fallback = persistence.load_record(user_id, conversation_id, str(verdict.fallback["summary_id"]))
+                if fallback is None or int(fallback.covers_exclusive_end) != int(verdict.fallback["covers_exclusive_end"]):
+                    fallback = None
+            try:
+                candidate = stable.rebase_state(config, state, messages, fallback)
+            except stable.ProjectionFailure:
+                if fallback is None:
+                    raise
+                candidate = stable.rebase_state(config, state, messages, None)
+        if persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate):
+            if candidate["projection_id"] != state["projection_id"]:
+                logger.warning("context generation recovered: %s -> %s (%s)",
+                               state["projection_id"], candidate["projection_id"], candidate["reason"])
+            loaded_state, loaded_active = persistence.load(user_id, conversation_id)
+            if loaded_state is None:
+                raise stable.ProjectionFailure("context_adoption_not_persisted")
+            if loaded_state.get("projection_id") == candidate["projection_id"]:
+                return loaded_state, loaded_active
+            state, active = loaded_state, loaded_active
+            continue
+        reloaded, reloaded_active = persistence.load(user_id, conversation_id)
+        if reloaded is None:
+            raise stable.ProjectionFailure("context_adoption_not_persisted")
+        state, active = reloaded, reloaded_active
+    raise stable.ProjectionFailure("context_recovery_contended")
 
 
 def attach(conversation: dict[str, Any], state: dict[str, Any], active: CompactionRecord | None) -> None:
@@ -67,26 +129,18 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
     from . import compress
     state, active = persistence.load(user_id, conversation_id)
     if state is None:
-        # Legacy summary coverage is preserved, and adoption is visibly marked.
+        # An archive predating projection generations has no source digest either.
         messages = _prepared(conversation)
-        legacy = {**conversation, "messages": messages}
-        legacy.pop(stable.STATE_KEY, None)
-        legacy["active_context_summary_id"] = active.id if active else None
-        if active:
-            legacy["context_summaries"] = [
-                rec for rec in legacy.get("context_summaries", []) if rec.get("id") != active.id
-            ] + [asdict(active)]
-        # The existing repair chooses an available valid legacy archive in memory.
-        # Its result becomes visible only with the adoption transaction below.
-        compress.repair_stale_context_summary(legacy, model_id=model_id)
-        active = _active(legacy)
-        state = stable.initial_state(*compress.context_policy_config(), messages, active,
+        state = stable.initial_state(*compress.context_policy_config(), messages, None,
             format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
             fixed_overhead_tokens=fixed_overhead_tokens)
         persistence.compare_and_swap(user_id, conversation_id, None, state)
         state, active = persistence.load(user_id, conversation_id)
         if state is None:
             raise stable.ProjectionFailure("context_adoption_not_persisted")
+    # Every request and compaction passes through here before planning or projecting,
+    # so a legitimately rewritten tail is re-anchored instead of refusing every send.
+    state, active = _reconcile(user_id, conversation_id, conversation, state, active)
     attach(conversation, state, active)
 
 
@@ -102,8 +156,12 @@ def _active(conversation: dict[str, Any]) -> CompactionRecord | None:
 
 def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_metadata: Any) -> stable.StableProjection:
     from .compress import context_policy_config
-    return stable.project(context_policy_config()[0], _prepared(conversation), _active(conversation),
-                          conversation[stable.STATE_KEY], format_metadata=format_metadata,
+    state = conversation[stable.STATE_KEY]
+    active = _active(conversation)
+    if active is not None and state.get("history_digest_version") != stable.HISTORY_DIGEST_VERSION:
+        raise stable.ProjectionFailure("context_boundary_unverifiable")
+    return stable.project(context_policy_config()[0], _prepared(conversation), active,
+                          state, format_metadata=format_metadata,
                           fixed_overhead_tokens=fixed_overhead_tokens)
 
 
@@ -269,7 +327,11 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
     config, policy = compress.context_policy_config()
     if not policy.enabled:
         return "disabled"
-    ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
+    try:
+        ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
+    except stable.ProjectionFailure as exc:
+        # Content-free reason; the previous generation stays in force.
+        return f"skip:{exc}"
     state: dict[str, Any] = conversation[stable.STATE_KEY]
     messages = _prepared(conversation)
     task_id = "ct-" + uuid.uuid4().hex
@@ -383,6 +445,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             return finish_task("skip:quality_gate")
         record = CompactionRecord(id="cs-" + uuid.uuid4().hex[:12], summary_text=summary,
             covers_exclusive_end=int(planned["new_until"]), supersedes=state["active_summary_id"])
+        history_rows = persistence.canonical_rows(conversation_id)
         latest = compress.load_merged_conversation(None, redis_key)
         if latest is None:
             return finish_task("skip:conversation_unavailable")
@@ -402,15 +465,22 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                     or int(latest_boundary["start_exclusive_end"]) != int(boundary["start_exclusive_end"])):
                 return finish_task("skip:extreme_run_boundary_changed")
         lo, hi = int(planned["prev_end"]), int(planned["new_until"])
-        if len(latest_messages) < hi or stable.history_digest(latest_messages[lo:hi]) != stable.history_digest(messages[lo:hi]):
+        if len(latest_messages) < hi or stable.chain_digest(latest_messages, lo, hi) != stable.chain_digest(messages, lo, hi):
             return finish_task("skip:summary_source_changed")
-        stable.validate_history(state, latest_messages)
+        # Arrivals and tail rewrites during summarization (cancel marks, continue,
+        # regenerate after the boundary) are fine once the prefix the summary chain
+        # depends on is proven intact; the new range itself was compared above.
+        verdict = stable.check_history(state, latest_messages)
+        if verdict.status not in ("match", "tail_rewritten"):
+            reason = "context_boundary_unverifiable" if verdict.status == "unverifiable" else "summary_source_changed"
+            return finish_task(f"skip:{reason}", reason)
         # The 33% target is the selection goal, not a commit gate: once optional tool
         # restorations are gone, a summary that still misses it is accepted only if the
         # request fits the same send safety line as the final request guard and is
         # strictly smaller than the current generation's projection of the same history.
         baseline_tokens = stable.project(config, latest_messages, current_active, current_state,
-            format_metadata=format_message_metadata, fixed_overhead_tokens=fixed_overhead_tokens).total_tokens
+            format_metadata=format_message_metadata, fixed_overhead_tokens=fixed_overhead_tokens,
+            check_history=False).total_tokens
         candidate = stable.next_generation(config, policy, latest_messages, state, record,
             format_metadata=format_message_metadata, target_tokens=int(planned["target_tokens"]),
             fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]),
@@ -421,6 +491,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         if not persistence.compare_and_swap(
             user_id, conversation_id, state["projection_id"], candidate, record,
             expected_latest_run_id=str(boundary["run_id"]) if boundary is not None else None,
+            expected_history_rows=history_rows,
         ):
             return finish_task("skip:concurrent_generation")
         attach(conversation, candidate, record)

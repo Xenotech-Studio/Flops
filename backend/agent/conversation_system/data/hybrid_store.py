@@ -603,6 +603,38 @@ def _flatten_conv_meta(conv: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v is not None}
 
 
+def fill_empty_assistant_placeholder(message: dict[str, Any]) -> dict[str, Any]:
+    """解密视图里既无 content 又无 tool_calls 的 assistant 注入中性 sentinel（就地改并返回）。
+
+    已知成因：2026-06-22 SQLite schema 缺 ciphertext 列 bug 的历史残留；曾有 send-queue
+    工具步末补空 assistant 的活 bug（2026-07-23 已修）；以及只有思考没有正文的回复。
+    文案中性不预设成因。直喂 LLM 会触发 "Invalid assistant message: content or
+    tool_calls must be set" 400。与 conversation_system/store.py 保持同款修复。
+    上下文代际（context_policy）对加密对话的所有视图也套用同一规则，保证运行中内存里
+    的同一条消息与重载后的它摘要一致。
+    """
+    if message.get("role") != "assistant":
+        return message
+    _c = message.get("content")
+    _tc = message.get("tool_calls")
+    _has_content = isinstance(_c, str) and _c.strip() != ""
+    _has_tc = isinstance(_tc, list) and len(cast(List[Any], _tc)) > 0
+    if not _has_content and not _has_tc:
+        # 有思考没正文 ≠ 数据损坏（同 conversation_system/store.py 的分流）
+        _r = message.get("reasoning_content")
+        if isinstance(_r, str) and _r.strip():
+            message["content"] = (
+                "[此条助手消息只有内部思考、没有输出正文"
+                "（用户未看到任何回复）。请基于前后文继续。]"
+            )
+        else:
+            message["content"] = (
+                "[此条助手消息内容缺失（历史数据损坏或运行中断），"
+                "原内容不可恢复。该消息留作上下文锚点。]"
+            )
+    return message
+
+
 def _apply_encryption_view(
     msg: dict[str, Any], *, encrypted: bool, kconv: Optional[bytes]
 ) -> dict[str, Any]:
@@ -623,31 +655,8 @@ def _apply_encryption_view(
         except Exception as e:  # noqa: BLE001 — fail-safe: return ciphertext form
             logger.warning("decrypt_message_for_use failed: %s", e)
             return msg
-        # ── zombie assistant 修复 ─────────────────────────────────────────
-        # 解密后如果 assistant msg 既无 content 又无 tool_calls，注入一段
-        # sentinel content。已知成因：2026-06-22 SQLite schema 缺 ciphertext
-        # 列 bug 的历史残留；曾有 send-queue 工具步末补空 assistant 的活 bug
-        # （2026-07-23 已修）。文案中性不预设成因。直喂 LLM 会触发
-        # "Invalid assistant message: content or tool_calls must be set" 400。
-        # 与 conversation_system/store.py 保持同款修复。
-        if isinstance(decrypted, dict) and decrypted.get("role") == "assistant":  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
-            _c = decrypted.get("content")
-            _tc = decrypted.get("tool_calls")
-            _has_content = isinstance(_c, str) and _c.strip() != ""
-            _has_tc = isinstance(_tc, list) and len(cast(List[Any], _tc)) > 0
-            if not _has_content and not _has_tc:
-                # 有思考没正文 ≠ 数据损坏（同 conversation_system/store.py 的分流）
-                _r = decrypted.get("reasoning_content")
-                if isinstance(_r, str) and _r.strip():
-                    decrypted["content"] = (
-                        "[此条助手消息只有内部思考、没有输出正文"
-                        "（用户未看到任何回复）。请基于前后文继续。]"
-                    )
-                else:
-                    decrypted["content"] = (
-                        "[此条助手消息内容缺失（历史数据损坏或运行中断），"
-                        "原内容不可恢复。该消息留作上下文锚点。]"
-                    )
+        # zombie assistant 修复：见 fill_empty_assistant_placeholder。
+        fill_empty_assistant_placeholder(decrypted)
         return decrypted
     # No kconv: legacy clients expect a plaintext sentinel for ciphertext-only messages.
     if "content_ciphertext" in msg and "content" not in msg:
