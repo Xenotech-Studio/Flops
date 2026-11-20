@@ -50,7 +50,7 @@ from agent.llm_system.auxiliary_model import (
 )
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
-from agent.usage_system.metering import parse_usage_from_chunk_or_response
+from agent.usage_system.metering import parse_usage_from_chunk_or_response, stream_extra_kwargs_for_usage
 
 from agent.memory_system.kernel_runner import StewardPolicy, run_steward_on_kernel
 from agent.memory_system.tool_guard import (
@@ -436,12 +436,37 @@ def select_memory_steward_phases_legacy_regex(messages: List[Dict[str, Any]]) ->
     return ["conversation", "day"]
 
 
+def _complete_steward(
+    logical_model: str,
+    messages: List[Mapping[str, Any]] | List[Dict[str, Any]],
+    *,
+    completion: Optional[Callable[..., Any]],
+    **kwargs: Any,
+) -> "ModelResponse":
+    model, route = get_litellm_model_and_kwargs(logical_model)
+    with llm_proxy_env_for_model(logical_model):
+        if completion is not None:
+            return cast("ModelResponse", completion(
+                model=model, messages=messages,
+                **temperature_kwargs(model, 0), **route, **kwargs,
+                **stream_extra_kwargs_for_usage(logical_model),
+            ))
+        # Standalone synchronous callers supply their own LiteLLM transport.
+        route.pop(FLOPS_BACKEND_KWARG, None)
+        return cast("ModelResponse", litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+            model=model, messages=messages,
+            **temperature_kwargs(model, 0), **route, **kwargs,
+        ))
+
+
 def resolve_memory_steward_requested_phases_sync(
     messages: List[Dict[str, Any]],
     main_model_id: str,
     request_id: str,
     request_start_time: float,
     get_time_offset: Callable[[float], str],
+    *,
+    completion: Optional[Callable[..., Any]] = None,
 ) -> Tuple[List[str], Optional[Dict[str, Any]], str, str]:
     """
     在 run_memory_steward_after_turn_sync 之前决定执行哪些阶段。
@@ -461,27 +486,18 @@ def resolve_memory_steward_requested_phases_sync(
         return ["conversation", "day"], None, "", "no_model_fallback_day"
 
     try:
-        _lm_model, _lm_kw = get_litellm_model_and_kwargs(router_model)
-        _lm_kw.pop(FLOPS_BACKEND_KWARG, None)  # 本入口直接调用 Chat Completions
         sys_msg = (
             "你是 Flops 记忆落库深度路由：通读对话摘录的语义，识别是否有新信息值得落库、"
             "尤其用户是否**托付**某条事实供日后会话使用；只输出一个 JSON，键 deepest，无其它文字。"
         )
-        user_msg = _memory_steward_phase_router_user_message(dialog_text)
-        # steward 在主对话 proxy context 之外的后台跑：按模型 scoped 设/还原 proxy env
-        with llm_proxy_env_for_model(router_model):
-            response = cast(
-                "ModelResponse",
-                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                    model=_lm_model,
-                    messages=[
-                        {"role": "system", "content": sys_msg},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    **temperature_kwargs(_lm_model, 0),
-                    **_lm_kw,
-                ),
-            )
+        response = _complete_steward(
+            router_model,
+            [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": _memory_steward_phase_router_user_message(dialog_text)},
+            ],
+            completion=completion,
+        )
         usage = parse_usage_from_chunk_or_response(response)
         raw_content = ""
         if hasattr(response, "choices") and response.choices:
@@ -1160,6 +1176,8 @@ def run_memory_steward_after_turn_sync(
     today_iso: str,
     conversation_id: str = "",
     requested_phases: Optional[List[str]] = None,
+    *,
+    completion: Optional[Callable[..., Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """
     同步调用记忆管理员。返回 (usage_dict|None, applied_labels)。
@@ -1231,8 +1249,6 @@ def run_memory_steward_after_turn_sync(
             f"conversation_id={conv_id or '(empty)'} today={today_iso} max_turns_per_phase={max_turns}",
         )
         ensure_agent_soul_file_exists(r, uid, aid)
-        _lm_model, _lm_kw = get_litellm_model_and_kwargs(logical_model)
-        _lm_kw.pop(FLOPS_BACKEND_KWARG, None)  # 本入口直接调用 Chat Completions
         msg_list: List[Dict[str, Any]] = [
             {"role": "system", "content": _memory_steward_system_prompt()},
             {"role": "user", "content": _user_preview_memstew()},
@@ -1265,23 +1281,12 @@ def run_memory_steward_after_turn_sync(
             return phase_user
 
         def _call_llm(messages: List[Dict[str, Any]], tools: Any) -> "ModelResponse":
-            # 全部策略（模型/代理/缓存/温度）收在这个闭包；litellm 经模块全局晚绑定
-            # （测试 harness 打桩 steward.litellm 仍然生效）。
-            _msgs_for_api = maybe_apply_dashscope_context_cache(
-                cast(List[Mapping[str, Any]], messages), logical_model
+            wire_messages = maybe_apply_dashscope_context_cache(
+                cast(List[Mapping[str, Any]], messages), logical_model,
             )
-            with llm_proxy_env_for_model(logical_model):
-                return cast(
-                    "ModelResponse",
-                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                        model=_lm_model,
-                        messages=_msgs_for_api,
-                        tools=tools,
-                        tool_choice="auto",
-                        **temperature_kwargs(_lm_model, 0),
-                        **_lm_kw,
-                    ),
-                )
+            return _complete_steward(
+                logical_model, wire_messages, completion=completion, tools=tools, tool_choice="auto",
+            )
 
         def _on_usage(resp: Any) -> None:
             nonlocal usage_acc

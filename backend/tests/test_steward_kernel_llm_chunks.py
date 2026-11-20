@@ -83,7 +83,59 @@ def test_empty_and_no_choices_responses():
     print("test_empty_and_no_choices_responses OK")
 
 
-_TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+def test_steward_uses_registered_chat_client_for_routing_and_updates(monkeypatch):
+    import redis
+    import server
+    from agent.conversation_system import flops_memory
+    from agent.memory_system import steward
+    from agent.tools import chat_dispatch
+
+    requests = []
+
+    class RegisteredClient:
+        async def acompletion(self, **request):
+            requests.append(request)
+
+            async def chunks():
+                if request.get("tools"):
+                    yield ToolCallStreamChunk(index=0, id="done", name="memory_steward_done")
+                    yield ToolCallStreamChunk(index=0, arguments_delta="{}")
+                else:
+                    yield TextStreamChunk('{"deepest":"conversation"}')
+                yield FinishStreamChunk(reason="stop", usage={"prompt_tokens": 3, "completion_tokens": 2})
+
+            return chunks()
+
+    logical_model = "steward-client-test:codex/gpt-6.1-terra"
+    monkeypatch.setattr(flops_memory.redis_clients, "redis_client_user", redis.Redis(decode_responses=True))
+    monkeypatch.setattr(chat_dispatch, "_llm_stream_client", RegisteredClient())
+    monkeypatch.setattr(flops_memory, "get_conversation_model", lambda *_: logical_model)
+    monkeypatch.setattr(
+        steward, "get_litellm_model_and_kwargs",
+        lambda _: ("openai/gpt-6.1-terra", {"flops_backend": "codex"}),
+    )
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD", "1")
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD_LOG", "0")
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD_PHASE_ROUTER", "llm")
+    monkeypatch.delenv("FLOPS_MEMORY_STEWARD_ROUTER_MODEL", raising=False)
+    session = SN(
+        owner_id="steward-client-test", session_id="steward-client-session",
+        meta={"bound_agent_id": "default"},
+        messages=[{"role": "user", "content": "请记住我的偏好"}],
+    )
+    asyncio.run(server.runtime.agent.memory.remember(session))
+
+    router, update = requests
+    assert not router.get("tools")
+    assert "memory_steward_done" in {tool["function"]["name"] for tool in update["tools"]}
+    for request in requests:
+        assert request["flops_backend"] == "codex"
+        assert request["model"] == "openai/gpt-6.1-terra"
+        assert request["stream"] is True
+        assert request["stream_options"]["include_usage"] is True
+
+
+_TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and v.__code__.co_argcount == 0]
 if __name__ == "__main__":
     for t in _TESTS:
         t()

@@ -10990,7 +10990,7 @@ runtime = _KernelRuntime(
 )
 # 进程级 Agent 身份：人设经 FlopsAgent.persona（SOUL 动态读）、记忆经 FlopsMemory，
 # 由 FlopsRunner.build_system_prompt 组织进 system（框架 Runner 从 Agent 读的形状）。
-runtime.agent = _FlopsAgent(memory=_FlopsMemory())
+runtime.agent = _FlopsAgent(memory=_FlopsMemory(runtime.llm))
 
 
 def _chat_v2_run_is_live(run_id: Any) -> bool:

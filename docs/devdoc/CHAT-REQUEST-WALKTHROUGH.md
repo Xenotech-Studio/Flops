@@ -28,14 +28,14 @@ GET /api/conversations/{id}                    读快照回上下文环，不重
 
 ## 第一站：进程启动时的装配
 
-[`runtime.agent = _FlopsAgent(memory=_FlopsMemory())`](../../server.py#L10993)
+[`runtime.agent = _FlopsAgent(memory=_FlopsMemory(runtime.llm))`](../../server.py#L10993)
 
 ```python
-runtime.agent = FlopsAgent(memory=FlopsMemory())
+runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
 ```
 
 整条链唯一的"身份"对象，进程级一个。它不持有任何内容：人设和记忆每步按会话绑定的 agent 动态读。
-[`class FlopsAgent(Agent):`](../../backend/agent/conversation_system/flops_memory.py#L105) 与 [`class FlopsMemory:`](../../backend/agent/conversation_system/flops_memory.py#L46)。
+[`class FlopsAgent(Agent):`](../../backend/agent/conversation_system/flops_memory.py#L110) 与 [`class FlopsMemory:`](../../backend/agent/conversation_system/flops_memory.py#L46)。
 
 ## 第二站：HTTP 入口
 

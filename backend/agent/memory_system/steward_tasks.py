@@ -4,8 +4,7 @@ After-turn memory maintenance run off the request path: a per (user, agent)
 serialized background job that hands recent messages to the steward model.
 Split out of tool_defs.py.
 
-No server-local late-bound deps: the one runtime helper it needs
-(``get_time_offset``) is passed in explicitly as ``get_time_offset_fn``.
+The product LLM client and time-offset formatter are injected by the caller.
 """
 
 from __future__ import annotations
@@ -13,7 +12,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextvars import copy_context
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, cast
+
+from flops_agent import FinishStreamChunk, LLMStreamClient, StreamAccumulator
 
 from agent.llm_system.model_config import MODEL_PRICE_REFERENCE
 from agent.usage_system.metering import ConversationUsageTracker, merge_usage_stats
@@ -40,6 +43,25 @@ def _conversation_id_from_conv_redis_key(conv_redis_key: str, user_id: str) -> s
     return ""
 
 
+async def _collect_steward_completion(llm: LLMStreamClient, **request: Any) -> SimpleNamespace:
+    """Collect the product client's stream for the synchronous steward policy."""
+    accumulator = StreamAccumulator()
+    usage = None
+    stream = await llm.acompletion(stream=True, **request)
+    try:
+        async for chunk in stream:
+            for _ in accumulator.feed(chunk):
+                pass
+            if isinstance(chunk, FinishStreamChunk) and chunk.usage is not None:
+                usage = chunk.usage
+    finally:
+        close = getattr(stream, "aclose", None)
+        if close is not None:
+            await close()
+    message = SimpleNamespace(content=accumulator.text, tool_calls=accumulator.tool_calls())
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
+
+
 async def _run_memory_steward_background(
     r: "SyncRedisLike",
     user_id: str,
@@ -53,13 +75,27 @@ async def _run_memory_steward_background(
     today_iso: str,
     get_time_offset_fn: Callable[[float], str],
     conversation_id: str = "",
+    *,
+    llm: LLMStreamClient,
 ) -> None:
     """
     记忆 steward：在 SSE 已结束后后台执行；完成后把用量合并进对话 usage_stats、
     匹配到的本轮 usage_runs 条目，并累加用户级聚合。
     """
-    try:
+    loop = asyncio.get_running_loop()
+    stopping = False
 
+    async def collect(**request: Any) -> SimpleNamespace:
+        if stopping:
+            raise RuntimeError("Memory steward is stopping")
+        return await _collect_steward_completion(llm, **request)
+
+    def completion(**request: Any) -> SimpleNamespace:
+        return asyncio.run_coroutine_threadsafe(
+            collect(**request), loop,
+        ).result()
+
+    try:
         def _sync_memory_steward_with_phase_router():
             phases, router_usage, router_model_id, router_note = (
                 resolve_memory_steward_requested_phases_sync(
@@ -68,6 +104,7 @@ async def _run_memory_steward_background(
                     request_id,
                     request_start_time,
                     get_time_offset_fn,
+                    completion=completion,
                 )
             )
             if not phases:
@@ -85,12 +122,18 @@ async def _run_memory_steward_background(
                 (conversation_id or "").strip()
                 or _conversation_id_from_conv_redis_key(conv_redis_key, user_id),
                 phases,
+                completion=completion,
             )
             return router_usage, router_model_id, mem_usage, router_note
 
-        router_usage, router_model_id, mem_usage, router_note = await asyncio.to_thread(
-            _sync_memory_steward_with_phase_router
-        )
+        worker = loop.run_in_executor(None, copy_context().run, _sync_memory_steward_with_phase_router)
+        try:
+            router_usage, router_model_id, mem_usage, router_note = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stopping = True
+            # Wait for in-flight synchronous work before releasing the per-agent lock.
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
         if router_note:
             try:
                 append_memstew_log(
@@ -187,6 +230,8 @@ async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUn
     today_iso: str,
     get_time_offset_fn: Callable[[float], str],
     conversation_id: str = "",
+    *,
+    llm: LLMStreamClient,
 ) -> None:
     """
     同一 user_id + agent_id 的记忆 steward 串行执行，避免并发写入互相覆盖。
@@ -206,4 +251,5 @@ async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUn
             today_iso,
             get_time_offset_fn,
             conversation_id,
+            llm=llm,
         )

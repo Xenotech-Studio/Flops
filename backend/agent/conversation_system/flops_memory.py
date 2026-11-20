@@ -25,7 +25,7 @@ from typing import Optional
 
 from infra import redis_clients
 from infra.time_policy import user_local_date
-from flops_agent import Agent, Query, Session
+from flops_agent import Agent, LLMStreamClient, Query, Session
 from agent.llm_system.model_config import get_conversation_model
 from agent.memory_system.steward_tasks import (
     _run_memory_steward_background_serialized,  # pyright: ignore[reportPrivateUsage]
@@ -44,6 +44,9 @@ def _steward_enabled() -> bool:
 
 
 class FlopsMemory:
+    def __init__(self, llm: LLMStreamClient | None = None) -> None:
+        self._llm = llm
+
     async def recall(
         self, session: Optional[Session], *, query: Optional[Query] = None,
         agent_id: str = "", reference_text: str = "", window_tokens: int = 0,
@@ -72,7 +75,8 @@ class FlopsMemory:
         )
 
     async def remember(self, session: Session) -> None:
-        if not _steward_enabled():
+        llm = self._llm
+        if llm is None or not _steward_enabled():
             return
         r = redis_clients.redis_client_user
         meta = session.meta or {}
@@ -99,6 +103,7 @@ class FlopsMemory:
             user_local_date(r, uid).isoformat(),
             _time_offset,
             cid,
+            llm=llm,
         )
 
 
