@@ -38,6 +38,26 @@ def _prepare_one(message: dict[str, Any], encrypted: bool) -> dict[str, Any]:
     return prepared
 
 
+#: v3 generations project and plan from stored rows, preparing (decrypting) only the
+#: retained tail and the older rows a rule reads (reinjected tool results, their
+#: calls, tool names a tail cannot resolve). Results are identical to preparing all.
+LAZY_PREPARE = True
+
+
+def _projection_input(conversation: dict[str, Any], state: dict[str, Any],
+                      ) -> tuple[list[dict[str, Any]], stable.PrepareMessage | None]:
+    """``(messages, prepare_message)`` for framework projection/plan calls."""
+    if not LAZY_PREPARE or stable.identity_field_of(state) is None:
+        # v1/v2 content digests need every prepared body; keep the eager form.
+        return _prepared(conversation), None
+    encrypted = bool(conversation.get("encrypted"))
+    messages = cast(list[dict[str, Any]], conversation.get("messages") or [])
+
+    def prepare(message: dict[str, Any]) -> dict[str, Any]:
+        return _prepare_one(message, encrypted)
+    return messages, prepare
+
+
 def _prepared(conversation: dict[str, Any]) -> list[dict[str, Any]]:
     """Every message prepared (decrypted): the stable form for prefix digests.
 
@@ -201,9 +221,10 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
     active = _active(conversation)
     if active is not None and state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS:
         raise stable.ProjectionFailure("context_boundary_unverifiable")
-    return stable.project(context_policy_config()[0], _prepared(conversation), active,
+    messages, prepare = _projection_input(conversation, state)
+    return stable.project(context_policy_config()[0], messages, active,
                           state, format_metadata=format_metadata,
-                          fixed_overhead_tokens=fixed_overhead_tokens)
+                          fixed_overhead_tokens=fixed_overhead_tokens, prepare_message=prepare)
 
 
 _CONTEXT_OVERFLOW_CODES = frozenset({
@@ -349,11 +370,13 @@ def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_t
          force: bool = False) -> dict[str, Any] | None:
     from . import compress
     try:
-        return stable.plan(*compress.context_policy_config(), _prepared(conversation),
-            _active(conversation), conversation[stable.STATE_KEY], format_metadata=format_message_metadata,
+        state = conversation[stable.STATE_KEY]
+        messages, prepare = _projection_input(conversation, state)
+        return stable.plan(*compress.context_policy_config(), messages,
+            _active(conversation), state, format_metadata=format_message_metadata,
             window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
             fixed_overhead_tokens=fixed_overhead_tokens, force=force,
-            send_safety_tokens=compress.context_wire_safe_tokens(model_id))
+            send_safety_tokens=compress.context_wire_safe_tokens(model_id), prepare_message=prepare)
     except stable.ProjectionFailure as exc:
         logger.warning("context generation planning refused: %s", exc)
         return None
