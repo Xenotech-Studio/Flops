@@ -20,6 +20,14 @@ export function createConversationRefsApi({ getAuthHeaders, getKUserBytes, getTr
   const wrapKey = async key => wrapKConvForWire(key, await getTransportPubkey());
   return {
     open,
+    async loadClaudeTaskReceipt(deviceId, taskId) {
+      const res = await fetch(
+        `/api/local_executor/${encodeURIComponent(deviceId)}/bg_tasks/${encodeURIComponent(taskId)}?tail_bytes=-1`,
+        { headers: getAuthHeaders(), cache: 'no-store' },
+      );
+      if (!res.ok) throw new Error('无法读取 Claude 回执');
+      return (await res.json()).receipt;
+    },
     loadSubagentMetadata(query) {
       if (!query.conversation_id) return Promise.resolve({ title_status: 'unavailable' });
       // A distinct HTTP projection makes old servers fail closed (404), never read history.

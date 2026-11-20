@@ -2089,6 +2089,8 @@ async def _execute_via_executor_inner(
             elif "delivery" not in result:
                 # A dispatch timeout or disconnect leaves native delivery unconfirmed.
                 result.update(message_id=exec_args["message_id"], delivery={"status": "unknown"})
+                if _claude_dispatch:
+                    result.setdefault("task_id", task_id)
             return result
         # S2 旁写统一会话注册表（CLI 型）：start/continue 成功且拿到 session_id 时登记，
         # 供 subagent_find_sessions/get_session 与后续异步完成信号定向复用。旧 subagent_session_device
@@ -13515,6 +13517,22 @@ async def get_local_executor_bg_task_detail(
     旧 core 回落 local_task_list 找快照，无日志尾部，log_tail_supported=False 让前端提示升级。
     任务不存在/已被 GC 时返回 ok=False 软错误，不抛 500。
     """
+    if tail_bytes == -1:
+        # Receipt-only mode also works through the existing Desktop Core proxy.
+        # Query the authenticated user's task, without contacting the executor.
+        assoc = await asyncio.to_thread(get_subagent_task_assoc, redis_client_user, user_id, task_id)
+        receipt: Optional[Dict[str, Any]] = None
+        if assoc and assoc.get("claude_control") and assoc.get("device_id") == device_id:
+            delivery = assoc.get("delivery")
+            delivery_fields = cast(Dict[str, Any], delivery) if isinstance(delivery, dict) else {}
+            receipt = {
+                "task_id": task_id,
+                "conversation_id": assoc.get("spawner_conversation_id"),
+                "delivery": {key: delivery_fields[key] for key in ("status", "mode") if key in delivery_fields},
+                "execution_status": assoc.get("execution_status"),
+                "status": assoc.get("status"),
+            }
+        return {"ok": True, "receipt": receipt}
     payload_obj = await asyncio.to_thread(
         load_owned_device, redis_client_user, user_id, device_id
     )

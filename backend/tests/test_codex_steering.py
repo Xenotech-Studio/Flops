@@ -478,3 +478,57 @@ def test_claude_completion_notifies_only_for_native_outcomes(product, evidence, 
     ]
     assert all(call.args[0]["event"] == "finished" for call in websocket.send_json.await_args_list)
     assert websocket.send_json.await_count == (8 if provisional_first else 6)
+
+
+def test_claude_card_receipts_use_durable_task_not_shared_turn(product, monkeypatch):
+    server, r, user = product
+    from agent.tools.subagent.data import record_codex_receipt
+
+    rpc = AsyncMock(side_effect=AssertionError('receipt query must not contact executor'))
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', rpc)
+    websocket = SimpleNamespace(send_json=AsyncMock())
+    device, conversation = 'test-device', 'test-parent'
+
+    def event(task, delivery='accepted', execution='running', turn='real-turn'):
+        return {
+            **receipt(task, turn, track='none', terminal=execution != 'running'),
+            'codex_control': False, 'claude_control': True,
+            'delivery': {'status': delivery, **({'mode': 'injected' if task == 'steer' else 'turn_start'}
+                                               if delivery == 'accepted' else {})},
+            'execution_status': execution,
+        }
+
+    def read(task, owner=user, executor=device):
+        return asyncio.run(server.get_local_executor_bg_task_detail(
+            executor, task, tail_bytes=-1, user_id=owner,
+        ))['receipt']
+
+    def receive(data):
+        asyncio.run(server._receive_codex_task_event(websocket, user, device, data))
+        assert server._inbox_sse_notify_task_status.call_args.kwargs['task_id'] == data['task_id']
+
+    for task in ('first', 'steer'):
+        record_codex_receipt(r, user, device, conversation,
+            event(task, 'queued', turn=f'claude-queued-{task}'))
+        assert read(task)['delivery']['status'] == 'queued'
+    receive(event('steer', 'unknown', 'failed', 'claude-queued-steer'))
+    assert read('steer')['delivery']['status'] == 'unknown'
+    receive(event('steer'))
+    assert read('steer')['delivery']['status'] == 'accepted'
+    assert read('first')['delivery']['status'] == 'queued'
+    receive(event('first', execution='completed'))
+    assert read('first')['execution_status'] == 'completed'
+    receive(event('first'))  # started delivered after finished
+    receive(event('steer', 'unknown', 'failed', 'claude-queued-steer'))
+    assert read('first')['execution_status'] == 'completed'
+    assert read('steer')['execution_status'] == 'running'
+    receive(event('steer', execution='completed'))
+    assert read('steer') == {
+        'task_id': 'steer', 'conversation_id': conversation,
+        'delivery': {'status': 'accepted', 'mode': 'injected'},
+        'execution_status': 'completed', 'status': 'done',
+    }
+    assert read('steer', owner=user+'-other') is None
+    assert read('steer', executor='another-device') is None
+    assert read('missing') is None
+    rpc.assert_not_awaited()

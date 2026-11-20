@@ -635,7 +635,10 @@ export default function ConversationList({
               }
               if (['inbox_snapshot', 'cloud_background', 'task_status'].includes(msg.type)) {
                 setBgTaskIdsByConv(prev => reduceBackgroundTasks(prev, msg));
-                if (msg.type === 'task_status') window.dispatchEvent(new CustomEvent('flopsInboxTaskStatus', {detail: {deviceId: msg.device_id}}));
+                if (msg.type === 'inbox_snapshot') window.dispatchEvent(new Event('flopsInboxReconnected'));
+                if (msg.type === 'task_status') window.dispatchEvent(new CustomEvent('flopsInboxTaskStatus', {
+                  detail: {deviceId: msg.device_id, conversationId: msg.conversation_id, taskId: msg.task_id},
+                }));
               }
               if (msg.type === 'conversation_run' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);
