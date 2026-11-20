@@ -195,7 +195,11 @@ def test_collection_order_and_inherited_database_setting_are_isolated(outside_da
                 import infra.sqlite as storage
                 assert str(storage.DB_PATH).startswith(os.environ['FLOPS_TEST_ROOT']+'/')
                 storage.get_conn()
-        raise SystemExit(pytest.main(['backend/tests/test_admin_llm_analytics.py','-q'],plugins=[EarlyImport()]))
+        raise SystemExit(pytest.main([
+            'backend/tests/test_admin_llm_analytics.py',
+            '-k', 'not test_admin_api_passes_the_authenticated_users_timezone',
+            '-q',
+        ], plugins=[EarlyImport()]))
     """
     result = subprocess.run([sys.executable, '-c', textwrap.dedent(code)], cwd=REPO,
                             env=env, capture_output=True, text=True, timeout=30)

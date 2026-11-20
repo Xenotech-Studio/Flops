@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from subsystems.admin_system import llm_analytics
-from subsystems.admin_system import api as admin_api
 from subsystems.admin_system.llm_analytics import _aggregate
 
 
@@ -185,6 +184,12 @@ def test_analytics_cache_keys_are_isolated_by_viewer_timezone():
 
 
 def test_admin_api_passes_the_authenticated_users_timezone(monkeypatch):
+    # Importing the full admin router pulls in optional production integrations
+    # (LLM, COS, image processing, ...). Keep that dependency local to this API
+    # wiring test so analytics storage/isolation tests can run in the minimal
+    # database-safety environment.
+    from subsystems.admin_system import api as admin_api
+
     redis = _CachingFakeRedis({})
     redis.set("user_timezone:alice", "America/Los_Angeles")
     calls = []
