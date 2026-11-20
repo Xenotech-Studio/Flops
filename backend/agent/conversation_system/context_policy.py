@@ -50,28 +50,55 @@ def _prepared(conversation: dict[str, Any]) -> list[dict[str, Any]]:
     return [_prepare_one(m, encrypted) for m in messages]
 
 
+#: Persistence identity of a stored message. Storage issues a new ``_msg_id`` whenever
+#: a message's model-visible content changes (``message_semantics``), so the ordered
+#: id sequence authenticates the summarized prefix without reading message bodies.
+IDENTITY_FIELD = "_msg_id"
+
+
 def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
                state: dict[str, Any], active: CompactionRecord | None,
                ) -> tuple[dict[str, Any], CompactionRecord | None]:
-    """Verify the history and reconcile changes with a generation CAS."""
+    """Verify the history and reconcile changes with a generation CAS.
+
+    v3 (identity) generations are checked from the stored ids alone. v2 (content)
+    generations are checked against prepared bodies and, on an exact match, re-keyed
+    to v3; until every covered message has an id they stay v2. v1 keeps its rules.
+    """
     from .compress import context_policy_config
     config = context_policy_config()[0]
-    messages = _prepared(conversation)
+    raw = cast(list[dict[str, Any]], conversation.get("messages") or [])
+    prepared_cache: list[list[dict[str, Any]]] = []
+
+    def prepared() -> list[dict[str, Any]]:
+        if not prepared_cache:
+            prepared_cache.append(_prepared(conversation))
+        return prepared_cache[0]
+
     for _attempt in range(4):
-        verdict = stable.check_history(state, messages)
+        identity = stable.identity_field_of(state)
+        verdict = stable.check_history(state, raw if identity else prepared())
         candidate: dict[str, Any]
         if verdict.legacy and active is not None:
             # A v1 tail hash never authenticated the summary source. Rebuild from
             # canonical history and leave the previous summary in the archive.
-            candidate = stable.rebase_state(config, state, messages, None,
+            candidate = stable.rebase_state(config, state, prepared(), None,
                                            reason="legacy_summary_source_unverified")
         elif verdict.status == "match":
-            if not verdict.legacy:
+            if identity:
                 return state, active
-            candidate = stable.upgrade_legacy_state(
-                state, messages, active)
+            if verdict.legacy:
+                candidate = stable.upgrade_legacy_state(state, prepared(), active)
+            else:
+                try:
+                    # Same decisions and trust label; only the digest basis changes.
+                    candidate = stable.adopt_identity(state, prepared(), IDENTITY_FIELD)
+                except stable.ProjectionFailure as exc:
+                    if str(exc) != "history_identity_incomplete":
+                        raise
+                    return state, active
         elif verdict.status == "tail_rewritten":
-            candidate = stable.reanchor_state(state, messages)
+            candidate = stable.reanchor_state(state, prepared())
         else:
             fallback = None
             if verdict.fallback is not None:
@@ -79,11 +106,11 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
                 if fallback is None or int(fallback.covers_exclusive_end) != int(verdict.fallback["covers_exclusive_end"]):
                     fallback = None
             try:
-                candidate = stable.rebase_state(config, state, messages, fallback)
+                candidate = stable.rebase_state(config, state, prepared(), fallback)
             except stable.ProjectionFailure:
                 if fallback is None:
                     raise
-                candidate = stable.rebase_state(config, state, messages, None)
+                candidate = stable.rebase_state(config, state, prepared(), None)
         if persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate):
             if candidate["projection_id"] != state["projection_id"]:
                 logger.warning("context generation recovered: %s -> %s (%s)",
@@ -91,8 +118,12 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
             loaded_state, loaded_active = persistence.load(user_id, conversation_id)
             if loaded_state is None:
                 raise stable.ProjectionFailure("context_adoption_not_persisted")
-            if loaded_state.get("projection_id") == candidate["projection_id"]:
-                return loaded_state, loaded_active
+            if loaded_state.get("projection_id") == candidate["projection_id"] and (
+                    loaded_state.get("history_digest_version") == candidate.get("history_digest_version")):
+                state, active = loaded_state, loaded_active
+                if stable.identity_field_of(state) is None and state.get("history_digest_version") == stable.HISTORY_DIGEST_VERSION:
+                    continue  # v1 -> v2 just landed; re-key to identities next.
+                return state, active
             state, active = loaded_state, loaded_active
             continue
         reloaded, reloaded_active = persistence.load(user_id, conversation_id)
@@ -131,9 +162,19 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
     if state is None:
         # An archive predating projection generations has no source digest either.
         messages = _prepared(conversation)
-        state = stable.initial_state(*compress.context_policy_config(), messages, None,
-            format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
+        adoption_args: dict[str, Any] = dict(
+            format_metadata=format_message_metadata,
+            window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
             fixed_overhead_tokens=fixed_overhead_tokens)
+        try:
+            state = stable.initial_state(*compress.context_policy_config(), messages, None,
+                                         identity_field=IDENTITY_FIELD, **adoption_args)
+        except stable.ProjectionFailure as exc:
+            if str(exc) != "history_identity_incomplete":
+                raise
+            # Uncommitted turns in the adopted prefix: content digests now, re-keyed
+            # to identities by a later reconcile once every covered turn is stored.
+            state = stable.initial_state(*compress.context_policy_config(), messages, None, **adoption_args)
         persistence.compare_and_swap(user_id, conversation_id, None, state)
         state, active = persistence.load(user_id, conversation_id)
         if state is None:
@@ -158,7 +199,7 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
     from .compress import context_policy_config
     state = conversation[stable.STATE_KEY]
     active = _active(conversation)
-    if active is not None and state.get("history_digest_version") != stable.HISTORY_DIGEST_VERSION:
+    if active is not None and state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS:
         raise stable.ProjectionFailure("context_boundary_unverifiable")
     return stable.project(context_policy_config()[0], _prepared(conversation), active,
                           state, format_metadata=format_metadata,
@@ -445,7 +486,12 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             return finish_task("skip:quality_gate")
         record = CompactionRecord(id="cs-" + uuid.uuid4().hex[:12], summary_text=summary,
             covers_exclusive_end=int(planned["new_until"]), supersedes=state["active_summary_id"])
-        history_rows = persistence.canonical_rows(conversation_id)
+        lo, hi = int(planned["prev_end"]), int(planned["new_until"])
+        # The summary covers messages[0:hi). Their ids, captured with the bodies that
+        # were summarized, are re-checked against storage inside the commit below.
+        source_ids = [m.get(IDENTITY_FIELD) for m in messages[:hi]]
+        if len(source_ids) < hi or not all(isinstance(i, str) and i for i in source_ids):
+            return finish_task("skip:summary_source_uncommitted")
         latest = compress.load_merged_conversation(None, redis_key)
         if latest is None:
             return finish_task("skip:conversation_unavailable")
@@ -464,8 +510,11 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             if (latest_boundary["run_id"] != boundary["run_id"]
                     or int(latest_boundary["start_exclusive_end"]) != int(boundary["start_exclusive_end"])):
                 return finish_task("skip:extreme_run_boundary_changed")
-        lo, hi = int(planned["prev_end"]), int(planned["new_until"])
-        if len(latest_messages) < hi or stable.chain_digest(latest_messages, lo, hi) != stable.chain_digest(messages, lo, hi):
+        if len(latest_messages) < hi or [m.get(IDENTITY_FIELD) for m in latest_messages[:hi]] != source_ids:
+            return finish_task("skip:summary_source_changed")
+        # In-memory guard only (nothing persisted): the summarized bodies equal the
+        # reloaded ones, so an unsaved in-place edit of the source cannot slip through.
+        if stable.chain_digest(latest_messages, lo, hi) != stable.chain_digest(messages, lo, hi):
             return finish_task("skip:summary_source_changed")
         # Arrivals and tail rewrites during summarization (cancel marks, continue,
         # regenerate after the boundary) are fine once the prefix the summary chain
@@ -491,7 +540,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         if not persistence.compare_and_swap(
             user_id, conversation_id, state["projection_id"], candidate, record,
             expected_latest_run_id=str(boundary["run_id"]) if boundary is not None else None,
-            expected_history_rows=history_rows,
+            expected_prefix_ids=cast(list[str], source_ids),
         ):
             return finish_task("skip:concurrent_generation")
         attach(conversation, candidate, record)

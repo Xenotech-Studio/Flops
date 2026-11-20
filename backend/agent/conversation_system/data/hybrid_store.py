@@ -302,6 +302,15 @@ def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
     return msg
 
 
+def forget_message_index(conv_id: str, msg_id: str) -> None:
+    """Drop a superseded id from the per-conversation id index. Its ``msg:`` cache
+    entry may stay until TTL: an id's model-visible content never changes."""
+    r = _redis()
+    if r is None:
+        return
+    r.zrem(_conv_msgs_key(conv_id), msg_id)
+
+
 def attach_message_audio(conv_id: str, run_id: str, audio_meta: dict[str, Any]) -> bool:
     """把服务端 TTS 生成的音频信息写进本 run 对应 assistant 消息的 ``metadata['audio']``。
 
@@ -326,13 +335,13 @@ def attach_message_audio(conv_id: str, run_id: str, audio_meta: dict[str, Any]) 
     return ok
 
 
-def save_message(msg: dict[str, Any]) -> None:
+def save_message(msg: dict[str, Any], *, reencode_key: bytes | None = None) -> None:
     """Write-through save: SQLite first; Redis cache + ZSET indexes after.
 
     Caller is responsible for keeping ``conversation.message_count`` in sync
     by calling ``save_conversation`` after a batch of message writes (same
     contract as the legacy Redis store)."""
-    message_data.save_message(msg)
+    message_data.save_message(msg, reencode_key=reencode_key)
 
     r = _redis()
     if r is None:

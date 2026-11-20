@@ -36,7 +36,8 @@ _BACKEND = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _REPO = os.path.dirname(_BACKEND)
 UID = "boundary-owner-" + uuid4().hex[:6]
 MODEL = f"{UID}:synthetic/model"
-V2_FIELDS = ("history_digest_version", "prefix_history_sha256", "prefix_last_message_sha256", "summary_checkpoints")
+V2_FIELDS = ("history_digest_version", "prefix_history_sha256", "prefix_last_message_sha256", "summary_checkpoints",
+             "history_identity_field", "identity_adopted_from")
 
 
 class _Store:  # same calls as server._RedisConversationStore.save
@@ -198,7 +199,7 @@ def test_reload_append_and_tool_pairs_after_compaction(env, encrypted):
     c = Conv(env, rounds(8, toolcall_text="t"), encrypted=encrypted)
     assert c.compact().startswith("ok:")
     state, _ = c.state()
-    assert state["history_digest_version"] == 2 and state["generation"] == 1
+    assert state["history_digest_version"] == stable.IDENTITY_DIGEST_VERSION and state["generation"] == 1
     assert c.reloaded()[state["tail_start"]]["role"] != "tool"
     assert c.project(c.reloaded())[0] == "ok"
     run = c.load_session()
@@ -480,7 +481,8 @@ def test_v1_generation_rebuilds_without_using_unproven_summary(env, encrypted, t
     assert c.project(c.session.messages)[0] == "ok"   # in-run, run-created shapes
     upgraded, _ = c.state()
     assert upgraded["projection_id"] != old["projection_id"]
-    assert upgraded["history_digest_version"] == 2
+    # v1 -> v2 (content-verified) -> v3 (re-keyed onto the stored ids it just proved)
+    assert upgraded["history_digest_version"] == stable.IDENTITY_DIGEST_VERSION
     assert upgraded["tail_start"] == 0 and not upgraded["summary_checkpoints"]
     assert c.project(c.reloaded())[0] == "ok"
     run = c.load_session()
@@ -585,12 +587,15 @@ def test_read_only_audit_reports_legacy_rebuild(env):
 
 
 def _edit_first_persisted_message(c):
-    from agent.conversation_system.data import message as message_data
+    """Edit the first stored message through the real write boundary (identity reissue)."""
+    from agent.conversation_system.store import replace_conversation_message
 
-    first = message_data.get_message(c.cid, c.reloaded()[0]["_msg_id"])
-    message_data.save_message({
-        **first, "conversation_id": c.cid, "user_id": UID, "content": "edited canonical source",
-    })
+    first = dict(c.reloaded()[0])
+    first.pop("content_ciphertext", None)
+    first["content"] = "edited canonical source"
+    first["_content_is_replacement"] = True
+    with c.scope():
+        replace_conversation_message(c.env.r, c.key, 0, first)
 
 
 def test_early_source_edit_with_unchanged_tail_drops_active_summary(env):
@@ -601,7 +606,10 @@ def test_early_source_edit_with_unchanged_tail_drops_active_summary(env):
     assert state["tail_start"] > 1
     _edit_first_persisted_message(c)
     current = c.reloaded()
-    assert current[1:] == before[1:]
+    # Only the successor's parent link follows the reissued id; bodies are untouched.
+    strip = lambda ms: [{k: v for k, v in m.items() if k != "_parent_msg_id"} for m in ms]
+    assert strip(current[1:]) == strip(before[1:])
+    assert current[0]["_msg_id"] != before[0]["_msg_id"] and current[1]["_parent_msg_id"] == current[0]["_msg_id"]
     status, projection = c.project(current)
     assert status == "ok" and _wire_summary(projection) is None
     assert projection.messages[0]["content"] == "edited canonical source"
@@ -615,7 +623,7 @@ def test_source_edit_after_final_read_defeats_compaction_cas(env, monkeypatch):
     compare_and_swap = persistence.compare_and_swap
 
     def edit_before_cas(*args, **kwargs):
-        if kwargs.get("expected_history_rows") is not None:
+        if kwargs.get("expected_prefix_ids") is not None:
             _edit_first_persisted_message(c)
         return compare_and_swap(*args, **kwargs)
 
@@ -661,6 +669,7 @@ def test_trusted_legacy_summary_migration(env, monkeypatch):
     _, archive = conv.state()
     assert archive
     summary_id = archive.id
+    assert migration.migrate(UID, conv.cid, summary_id, MODEL)["status"] == "ineligible_generation"
     conv.legacyize(conv.reloaded())
     assert conv.project(conv.reloaded())[0] == "ok"
     retired, active = conv.state()
@@ -699,6 +708,11 @@ def test_trusted_legacy_summary_migration(env, monkeypatch):
     assert stable.check_history(migrated, edited).status == "prefix_changed"
     status, projected = conv.project(conv.reloaded())
     assert status == "ok" and projected.tail_start == archive.covers_exclusive_end
+    adopted, current = conv.state()
+    assert current == archive
+    assert adopted["history_digest_version"] == stable.IDENTITY_DIGEST_VERSION
+    assert adopted["reason"] == migration.REASON
+    assert adopted["legacy_summary_trust"] == migrated["legacy_summary_trust"]
     assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "already_migrated"
     assert persistence.canonical_rows(conv.cid) == rows
     assert len(env.calls) == 1

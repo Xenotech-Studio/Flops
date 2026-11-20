@@ -38,7 +38,7 @@ def test_explicit_short_edit_beats_old_ciphertext_without_losing_other_fields(
     written = []
     monkeypatch.setattr(store._message_data, "get_message", lambda *args: old)
     monkeypatch.setattr(
-        store, "_hs_double_write_msg", lambda uid, cid, msg, idx: written.append(msg)
+        store, "_hs_double_write_msg", lambda uid, cid, msg, idx, **_kw: written.append(msg)
     )
     store._persist_one_message(
         Mock(), Mock(), "order", "test-edit", "test-c", messages[0], 0, None, True, key

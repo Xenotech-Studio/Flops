@@ -67,7 +67,7 @@ def migrate(owner: str, conversation_id: str, summary_id: str, model: str,
     if _busy(conn, conversation_id, row):
         return {"status": "active_work"}
     restored = state and state.get("reason") == "legacy_summary_source_unverified" and not row["active"]
-    legacy = (not state or state.get("history_digest_version") != stable.HISTORY_DIGEST_VERSION)
+    legacy = not state or state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS
     if not restored and not (legacy and row["active"] == summary_id and (
         not state or state.get("active_summary_id") == summary_id
     )):

@@ -79,7 +79,11 @@ def test_real_stale_history_is_rejected_atomically(env, change):
 def test_append_replace_truncate_preserve_physical_positions(env):
     rows = history(env, [(0, {}), (2, {'role': 'assistant'}), (3, {'role': 'assistant'})])
     db = FlopsDatabase(env[2])
-    db.replace_message(env[1], 1, {**rows[1], 'content': 'edited'}, owner_id=env[0])
+    edited = {**rows[1], 'content': 'edited'}
+    db.replace_message(env[1], 1, edited, owner_id=env[0])
+    # The edit keeps its physical position; its model-visible change reissues the id.
+    assert edited['_msg_id'] != rows[1]['_msg_id']
+    rows[1] = {**rows[1], '_msg_id': edited['_msg_id']}
     assert message.canonical_message_positions(env[1], owner_id=env[0]) == [(r['_msg_id'], r['_msg_index']) for r in rows]
     db.append_messages(env[1], [{'role': 'assistant', 'content': 'next'}], owner_id=env[0])
     positions = message.canonical_message_positions(env[1], owner_id=env[0])

@@ -190,6 +190,11 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
     async def canonical():
         return db.load_messages(cid, owner_id=uid, keys={"k_conv": key})
 
+    @app.get("/fixture/current/{msg_id}")
+    async def current_version(msg_id: str):
+        from agent.conversation_system.data import message as message_data
+        return {"id": message_data.current_successor(cid, msg_id, owner_id=uid) or msg_id}
+
     @app.middleware("http")
     async def capture(req, call_next):
         if req.method == "POST":
@@ -241,8 +246,12 @@ def test_reply_regenerate_http(request, monkeypatch, tmp_path, encrypted, mode, 
             "PROJECTED",
             projected,
         )
-        assert started[-1][-1]["_msg_id"] == expected
-        assert stored[-1]["_msg_id"] == expected
+        from agent.conversation_system.data import message as message_data
+        # Editing the anchor changes its model-visible content: storage reissues its id.
+        current = message_data.current_successor(cid, expected, owner_id=uid) if mode == "edit-user" else expected
+        assert current is not None and (mode != "edit-user" or current != expected)
+        assert started[-1][-1]["_msg_id"] == current
+        assert stored[-1]["_msg_id"] == current
         assert ("fixture edited" if mode == "edit-user" else "fixture " + expected) in projected[-1][-1]["content"]
         assert len(bodies) == (2 if mode in {"older", "edit-user"} else 1)
         if mode in {"empty", "empty-copy", "error-user", "edit-user"}:

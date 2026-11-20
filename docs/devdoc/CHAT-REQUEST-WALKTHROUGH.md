@@ -39,7 +39,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
 
 ## 第二站：HTTP 入口
 
-[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L16915) → `chat_stream`。
+[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L16875) → `chat_stream`。
 它是**所有** run 的唯一入口：用户发消息走它；服务端内部起 run（重启后续跑、后台任务触发、
 挂起后续起）也直接调它并传 `http_request=None`，不伪造 HTTP。
 
@@ -51,7 +51,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
-3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../../server.py#L17232) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`run = cast(_ChatV2Run, runtime.start(`](../../server.py#L17192) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
 ## 第三站：起 run 和订阅

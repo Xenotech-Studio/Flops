@@ -14,6 +14,7 @@ from flops_agent.engine.stable_compaction import STATE_KEY
 from flops_agent.seams.compaction_store import CompactionRecord
 from infra.sqlite import get_conn, transaction
 from .hybrid_store import invalidate_conversation_meta_cache
+from .message import canonical_identity_prefix
 
 
 def load(user_id: str, conversation_id: str) -> tuple[dict[str, Any] | None, CompactionRecord | None]:
@@ -65,7 +66,13 @@ def canonical_rows(conversation_id: str) -> tuple[int, ...]:
 def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id: str | None,
                      state: dict[str, Any], record: CompactionRecord | None = None,
                      expected_latest_run_id: str | None = None,
-                     expected_history_rows: tuple[int, ...] | None = None) -> bool:
+                     expected_history_rows: tuple[int, ...] | None = None,
+                     expected_prefix_ids: list[str] | None = None) -> bool:
+    """Commit ``state`` (and ``record``) iff the generation is still ``expected_projection_id``.
+
+    ``expected_prefix_ids``: the ordered canonical ids a new summary was generated
+    from. Ids change whenever model-visible content changes, so equality inside this
+    transaction proves the covered prefix is unchanged; the tail may differ."""
     with transaction() as conn:
         # Acquire SQLite's writer lock before reading the version (BEGIN is deferred).
         conn.execute("UPDATE conversations SET id=id WHERE id=? AND user_id=?", (conversation_id, user_id))
@@ -87,6 +94,10 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
             if latest_run is None or latest_run["run_id"] != expected_latest_run_id:
                 return False
         if expected_history_rows is not None and canonical_rows(conversation_id) != expected_history_rows:
+            return False
+        if expected_prefix_ids is not None and canonical_identity_prefix(
+                conversation_id, owner_id=user_id, count=len(expected_prefix_ids),
+                connection=conn) != list(expected_prefix_ids):
             return False
         if record is not None:
             if record.id != state["active_summary_id"] or record.covers_exclusive_end != state["tail_start"]:

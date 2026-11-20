@@ -104,7 +104,12 @@ def test_wakeup_is_owner_scoped_and_waiting_key_cannot_spin(monkeypatch):
         with pytest.raises(asyncio.TimeoutError): await asyncio.wait_for(asyncio.shield(wake), .05)
         wake.cancel();await asyncio.gather(wake, return_exceptions=True)
         assert inbound.get(uid, cid, 'pending')['state'] == 'waiting_key'
-        assert r.pubsub_numsub(inbound.injection_channel(uid, cid))[0][1] == 0
+        # Redis notices the socket close asynchronously after the subscriber exits.
+        async def wait_for_disconnect():
+            channel = inbound.injection_channel(uid, cid)
+            while r.pubsub_numsub(channel)[0][1]:
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(wait_for_disconnect(), 1)
     asyncio.run(case())
 
 

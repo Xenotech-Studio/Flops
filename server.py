@@ -15585,56 +15585,16 @@ async def upgrade_conversation_to_encrypted(
     body: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Phase 5：把已有明文 conversation 升级为加密。
-
-    body:
-      k_conv_blob (base64, required): client 现场生成的 K_conv 用本机 K_user 包好的 blob
-      messages (list, required): 加密后的消息列表 —— 每条已带 content_ciphertext /
-        tool_calls_ciphertext / reasoning_*_ciphertext（client 用 K_conv 加密好）
-
-    server 行为：
-      - 校验当前 conv 是该用户的 + 当前 encrypted=falsy（已经加密的不重复升级）
-      - 把 meta.encrypted=true + meta.k_conv_blob 写回
-      - 把 messages list 整体替换（用 client 提供的加密版本，server 不解不重算）
-      - **server 不接触 K_conv 明文** —— 全过程透传 ciphertext
-
-    K_conv 是 client 现场新生成的，跟用户其他 conv 的 K_conv 不互通；server 端 store.py
-    write 路径会因为 encrypted=true + 没 contextvar K_conv 而走 "已 ct 字段保持，
-    无 plain → skip" 分支（不需要 K_conv）。
-    """
+    """拒绝无法验证正文等价的客户端整表加密升级。"""
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="Redis 未就绪")
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="对话不存在")
-    k_conv_blob = (body.get("k_conv_blob") or "").strip()
-    if not k_conv_blob:
-        raise HTTPException(status_code=400, detail="k_conv_blob 必填")
-    encrypted_messages = cast(List[Any], body.get("messages"))
-    if not isinstance(encrypted_messages, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：请求体字段未必是 list
-        raise HTTPException(status_code=400, detail="messages 必填且为 list")
-    # 读现有 meta
-    raw = redis_client_user.get(key)
-    try:
-        meta: Dict[str, Any] = json.loads(raw) if raw else {}
-    except Exception:
-        meta = {}
-    if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-        raise HTTPException(status_code=500, detail="对话元数据损坏")
-    if meta.get("encrypted"):
-        raise HTTPException(status_code=409, detail="对话已是加密状态，不需要重复升级")
-    # 升级 meta
-    meta["encrypted"] = True
-    meta["k_conv_blob"] = k_conv_blob
-    # 重新落地（用 save_merged_conversation；client 已 encrypt 字段；store.py write 路径会
-    # 自动 skip plain → ct 转换，保留 content_ciphertext 不变）
-    meta["messages"] = encrypted_messages
-    meta["context_summaries"] = []
-    # to_thread：这是整表替换，append 探测必不命中，会走 save_merged_conversation 全量
-    # 重写分支（秒级税）——裸同步跑会钉住事件循环，虽然这个端点低频，但一旦撞上大会话
-    # 升级还是会拖累同进程内所有其它请求。
-    await asyncio.to_thread(save_merged_conversation, redis_client_user, key, meta)
-    return {"ok": True, "id": conversation_id, "encrypted": True, "message_count": len(encrypted_messages)}
+    raise HTTPException(
+        status_code=409,
+        detail="现有对话暂不支持原地升级为加密。请新建加密对话。",
+    )
 
 
 @app.post("/api/conversations/{conversation_id}/cowriter_layout")

@@ -38,6 +38,7 @@ from agent.conversation_system.message_crypto import (
 # Redis 路径是主，SQLite 落地是副。后续 contract 阶段才会反过来。
 from agent.conversation_system.data import hybrid_store as _hs
 from agent.conversation_system.data import message as _message_data
+from agent.conversation_system.message_semantics import VISIBLE_ENCRYPTED_FIELDS, compare_stored
 
 _hs_logger = logging.getLogger("flops.store.dualwrite")
 logger = logging.getLogger(__name__)
@@ -116,7 +117,8 @@ def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any])
                            user_id, conv_id, e)
 
 
-def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int) -> None:
+def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int,
+                         *, reencode_key: bytes | None = None) -> None:
     """_write_messages 循环里每条 exe.set/rpush 之后调用。
     传 `stored`（已加密形态，与 Redis SET 内容一致）而非原始 msg。"""
     try:
@@ -150,7 +152,9 @@ def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg
                 m.pop("created_at", None)
         elif isinstance(ca, bool):
             m.pop("created_at", None)
-        _hs.save_message(m)
+        _hs.save_message(m, reencode_key=reencode_key)
+    except _message_data.MessageIdentityViolation:
+        raise  # never swallow an identity-invariant breach like an ordinary dual-write miss
     except Exception as e:
         _hs_logger.warning("dual-write msg failed uid=%s cid=%s mid=%s: %s",
                            user_id, conv_id, stored.get("_msg_id"), e)
@@ -862,23 +866,31 @@ def _persist_one_message(
     push_order: bool = True,
 ) -> str:
     """落一条 canonical 消息：发 _msg_id（缺则生成、回写）、定 parent、加密、ratchet 防覆盖、
-    SET message:* + RPUSH order + SQLite dual-write。返回 msg_id。
+    SET message:* + RPUSH order + SQLite dual-write。返回最终 msg_id。
 
     **全量重写与增量追加共用此函数**，保证两条路径对单条消息的写字节完全一致（见等价测试）。
     ``push_order=False``：只重写消息体，不动 message_order（就地替换既有位置用）。
+
+    **身份不变量**（消息写入的唯一入口）：同一对话里一个 msg_id 永远只对应一份模型可见内容。
+    覆盖写已存在的 id 时按 ``message_semantics.compare_stored`` 比较：模型可见内容变了就
+    发新 id（旧行由同位降级留作 orphan、子行 parent 改指新 id），没变就保留 id 并沿用旧密文
+    字节（纯重编码不换 id、不改字节）。
     """
     msg_id = msg.get("_msg_id")
+    had_id = isinstance(msg_id, str) and bool(msg_id)
     if not isinstance(msg_id, str) or not msg_id:
         msg_id = _generate_msg_id()
-    # parent：已显式提供则尊重；否则按 active branch 上一条算（首条 idx==0 → None=根）
+    # parent：canonical 历史是线性的，已知前驱时以前驱为准（前驱可能刚换过 id）；
+    # 首条/未知前驱时尊重显式值。
     parent_id = msg.get("_parent_msg_id")
-    if parent_id is None and idx > 0:
+    if prev_id is not None:
         parent_id = prev_id
-    # 身份字段回写 in-memory dict（同一 messages list 后续 save 认得出，不重发 id）
-    msg["_msg_id"] = msg_id
-    msg["_msg_index"] = idx
-    msg["_parent_msg_id"] = parent_id
+    elif parent_id is None and idx > 0:
+        parent_id = prev_id
     stored = dict(msg)
+    stored["_msg_id"] = msg_id
+    stored["_msg_index"] = idx
+    stored["_parent_msg_id"] = parent_id
     metadata = stored.get("metadata")
     if isinstance(metadata, dict) and "timestamp" in metadata:
         plain_metadata = dict(cast(Dict[str, Any], metadata))
@@ -887,19 +899,23 @@ def _persist_one_message(
     content_is_replacement = stored.pop("_content_is_replacement", False) is True
     if content_is_replacement and encrypted and kconv is None:
         raise ValueError("K_conv is required to persist an explicit content replacement")
-    if encrypted:
-        # Ratchet 防御：覆盖写前看一眼 **SQLite（SoT）** 旧值，密文字段被清空时拷回，防丢。
-        # 原先读 Redis message:* body；body 已退役（读全切 SQLite），改从 SQLite 读既存消息——
-        # SoT 恒有密文，且与本函数下面的 SQLite 双写同口径。get_message 返回的 row dict
-        # 带 content_ciphertext/tool_calls_ciphertext/... 与 ENCRYPTED_FIELDS 对齐。
+    existing_row: Optional[Dict[str, Any]] = None
+    existing_unreadable = False
+    if had_id or encrypted:
+        # 覆盖写前看一眼 **SQLite（SoT）** 旧值：加密 ratchet 防丢 + 身份不变量比较。
+        # （加密路径对新 id 也读：读失败时含 Ref 的消息必须拒写，见 flops_refs 写闸。）
         try:
-            old_existing = _message_data.get_message(conversation_id, msg_id)
+            existing_row = _message_data.get_message(conversation_id, msg_id)
         except Exception:
             # 无法确认旧 Ref 是否已加密时，不能在写入开关关闭期间明文覆盖它。
             meta = stored.get("metadata")
-            if isinstance(meta, dict) and "flops_refs" in meta:
+            if encrypted and isinstance(meta, dict) and "flops_refs" in meta:
                 raise
-            old_existing = None
+            existing_unreadable = True
+    if encrypted:
+        # Ratchet 防御：密文字段被清空时从 SQLite 旧值拷回，防丢。get_message 返回的 row dict
+        # 带 content_ciphertext/tool_calls_ciphertext/... 与 ENCRYPTED_FIELDS 对齐。
+        old_existing = existing_row
         stored = encrypt_message_for_storage(stored, kconv, existing=old_existing)
         if isinstance(old_existing, dict):
             if content_is_replacement:
@@ -907,12 +923,61 @@ def _persist_one_message(
                 # ciphertext by the length heuristic. Keep every other ratchet.
                 old_existing = {k: v for k, v in old_existing.items() if k != "content_ciphertext"}
             stored = merge_preexisting_ciphertext(stored, old_existing)
+    key_verified_reencode = False
+    if existing_unreadable:
+        msg_id = _reissue_message_id(conversation_id, msg_id, stored)
+    elif existing_row is not None:
+        comparison = compare_stored(stored, existing_row, kconv if encrypted else None)
+        if comparison.same:
+            # Pure re-encoding: keep the stored bytes, never plaintext over ciphertext.
+            for plain_key, ct_key in VISIBLE_ENCRYPTED_FIELDS:
+                if ct_key in comparison.reencoded:
+                    stored[ct_key] = existing_row[ct_key]
+                    stored.pop(plain_key, None)
+                elif ct_key in comparison.empty_encrypted:
+                    stored.pop(ct_key, None)
+                    stored[plain_key] = existing_row.get(plain_key)
+            key_verified_reencode = bool(comparison.newly_encrypted)
+        else:
+            msg_id = _reissue_message_id(conversation_id, msg_id, stored)
+    # 身份字段回写 in-memory dict（同一 messages list 后续 save 认得出，不重发 id）
+    msg["_msg_id"] = msg_id
+    msg["_msg_index"] = idx
+    msg["_parent_msg_id"] = parent_id
     # message:* body 已退役：不再写 Redis 消息体（读全切 SQLite/hybrid_store）。
     # 仍维护 message_order（写路径 truncate/prefix 的承重件）+ SQLite 双写（SoT）。
+    reissued_from = stored.pop("_reissued_from", None)
     if push_order:
         exe.rpush(order_k, msg_id)
-    _hs_double_write_msg(user_id, conversation_id, stored, idx)
+    _hs_double_write_msg(user_id, conversation_id, stored, idx,
+                         reencode_key=kconv if key_verified_reencode else None)
+    if isinstance(reissued_from, str):
+        _relink_reissued_children(conversation_id, reissued_from, msg_id)
     return msg_id
+
+
+def _reissue_message_id(conversation_id: str, old_id: str, stored: Dict[str, Any]) -> str:
+    """Model-visible content changed (or could not be compared): issue a fresh id.
+
+    The old row keeps its content under its old id; writing the new id at the same
+    position demotes it to an orphan (``message_data.save_message``)."""
+    new_id = _generate_msg_id()
+    stored["_msg_id"] = new_id
+    stored["_reissued_from"] = old_id
+    _hs_logger.info("message identity reissued cid=%s old=%s new=%s", conversation_id, old_id, new_id)
+    return new_id
+
+
+def _relink_reissued_children(conversation_id: str, old_id: str, new_id: str) -> None:
+    """Canonical successors of a reissued message now point at its new id."""
+    try:
+        _message_data.relink_parent(conversation_id, old_id, new_id)
+    except Exception as e:
+        _hs_logger.warning("relink after identity reissue failed cid=%s old=%s: %s", conversation_id, old_id, e)
+    try:
+        _hs.forget_message_index(conversation_id, old_id)
+    except Exception as e:
+        _hs_logger.warning("cache index cleanup after identity reissue failed cid=%s: %s", conversation_id, e)
 
 
 def _append_messages_incremental(
@@ -1088,7 +1153,7 @@ def _write_messages(
         msg = cast(Dict[str, Any], msg)
         # 单条写逻辑与增量追加快路径共用 _persist_one_message，保证两路字节一致。
         msg_id = _persist_one_message(
-            r, exe, order_k, user_id, conversation_id, msg, idx, prev_id, encrypted, kconv
+            r, exe, order_k, user_id, conversation_id, msg, idx, prev_id, encrypted, kconv,
         )
         _canonical_ids.append(msg_id)
         prev_id = msg_id
@@ -2292,10 +2357,19 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
     kconv = get_active_kconv() if encrypted else None
     prev_id: Optional[str] = stored_ids[index - 1] if index > 0 else None
     pipe = r.pipeline(transaction=True)
-    _persist_one_message(
+    final_id = _persist_one_message(
         r, pipe, order_k, user_id, conversation_id,
         message, positions[index][1], prev_id, encrypted, kconv, push_order=False,
     )
+    if final_id != stored_id:
+        # Model-visible content changed: the slot now holds a new identity. The order
+        # list is a disposable index; rebuild it from the canonical sequence.
+        stored_ids = list(stored_ids)
+        stored_ids[index] = final_id
+        pipe.delete(order_k)
+        pipe.rpush(order_k, *stored_ids)
+        if meta.get("leaf_msg_id") == stored_id:
+            meta["leaf_msg_id"] = final_id
     _set_conversation_preview(meta, _stored_preview_messages(
         r, user_id, conversation_id, stored_ids, encrypted, (index, message),
     ))

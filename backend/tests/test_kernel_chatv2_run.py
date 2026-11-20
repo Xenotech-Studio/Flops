@@ -235,13 +235,16 @@ def test_runtime_shutdown_sweeps_shared_pool():
     from flops_agent.engine.runner import Runner
     from flops_agent.entities.session import Session
 
-    class _Idle(Runner):
-        async def loop(self):
-            while not self.run.interrupted:
-                await asyncio.sleep(0.005)
-            return RunStatus.STOPPED
-
     async def _t():
+        driver_started = asyncio.Event()
+        release_driver = asyncio.Event()
+
+        class _Idle(Runner):
+            async def loop(self):
+                driver_started.set()
+                await release_driver.wait()
+                return RunStatus.STOPPED
+
         store = FakeStore()
         base = Runtime(run_class=KernelChatV2Run, run_store=store)
         derived = base.with_overrides(runner=_Idle)
@@ -253,13 +256,18 @@ def test_runtime_shutdown_sweeps_shared_pool():
             async for d in run.subscribe(from_cursor=0):
                 got.append(d)
 
+        async def wait_for_subscriber():
+            while not run.subscriber_count:
+                await asyncio.sleep(0)
         sub = asyncio.create_task(_sub())
-        await asyncio.sleep(0.02)
+        await asyncio.wait_for(driver_started.wait(), timeout=1.0)
+        await asyncio.wait_for(wait_for_subscriber(), timeout=1.0)
         swept = await base.shutdown()
         assert swept == 1
         assert run.interrupted and not run.done, "shutdown 只打断不终结"
         assert ("interrupted", "r_sd") in store.marks
         await asyncio.wait_for(sub, timeout=1.0)   # 订阅者被哨兵唤醒关流
+        release_driver.set()
         await asyncio.wait_for(run.wait(), timeout=1.0)  # 驱动任务随后自行收尾
     asyncio.run(_t())
     print("test_runtime_shutdown_sweeps_shared_pool OK")

@@ -208,7 +208,7 @@ def test_truncate_touches_no_message_bodies_and_keeps_orphans():
     print("test_truncate_touches_no_message_bodies_and_keeps_orphans OK")
 
 
-def test_replace_rewrites_exactly_one_body_and_keeps_identity():
+def test_replace_rewrites_exactly_one_body_and_reissues_its_identity():
     r = FakeRedis()
     db = FlopsDatabase(r)
     cid = "c_repl"
@@ -217,9 +217,15 @@ def test_replace_rewrites_exactly_one_body_and_keeps_identity():
     ids_before = _order_ids(r, cid)
     with _body_writes() as written:
         db.replace_message(cid, 1, msg("assistant", "a1-rewritten"), owner_id=UID)
-    assert written == [ids_before[1]], written
     ids_after = _order_ids(r, cid)
-    assert ids_after == ids_before, "替换不该改 message_order / 消息身份"
+    # 身份不变量：模型可见内容变了 → 这一槽换新 id（只写这一条正文），其余身份不动；
+    # 旧 id 留作 orphan，内容仍是旧的。
+    assert written == [ids_after[1]], written
+    assert ids_after[0] == ids_before[0] and ids_after[1] != ids_before[1]
+    assert message_data.get_message(cid, ids_before[1])["content"] == "a1"
+    with _body_writes() as written:
+        db.replace_message(cid, 1, msg("assistant", "a1-rewritten"), owner_id=UID)
+    assert _order_ids(r, cid) == ids_after, "内容未变的替换保留身份"
     got = [visible(m) for m in db.load_messages(cid, owner_id=UID)]
     assert got == [{"role": "user", "content": "q1"},
                    {"role": "assistant", "content": "a1-rewritten"}]

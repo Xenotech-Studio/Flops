@@ -79,13 +79,18 @@ def test_pointer_has_no_preview_or_secret_title_under_either_write_gate(env, mon
     assert "subagent_get_session" in _format_flops_refs_is_meta_content(normalized)
 
 
-def test_message_follows_current_content_same_id_and_never_reads_meta(env):
+def test_message_follows_current_content_across_identity_reissue_and_never_reads_meta(env):
     env.save(env.target, "user-1", 0, key=TARGET_KEY, content="旧内容")
     normalized, _ = env.prepare([pointer(env.target, msg="user-1")])
-    env.save(env.target, "user-1", 0, key=TARGET_KEY, content="编辑后的当前内容")
+    # An edit is stored under a new id (identity invariant); the old id records its successor.
+    env.save(env.target, "user-1-edited", 0, key=TARGET_KEY, content="编辑后的当前内容")
+    messages.relink_parent(env.target, "user-1", "user-1-edited")
     result = refs.resolve_ref(env.r, env.uid, env.current, CURRENT_KEY, normalized[0])
     assert result["messages"][0]["content"] == "编辑后的当前内容"
-    assert result["messages"][0]["_msg_id"] == "user-1"
+    assert result["messages"][0]["_msg_id"] == "user-1-edited"
+    env.save(env.target, "user-2", 0, key=TARGET_KEY, content="重答丢弃后的另一条")   # discard, no successor
+    replaced = refs.resolve_ref(env.r, env.uid, env.current, CURRENT_KEY, normalized[0])
+    assert replaced["success"] is False and replaced["status"] == "message_replaced"
     env.save(env.target, "meta", 1, key=TARGET_KEY, isMeta=True)
     with pytest.raises(refs.RefError) as exc:
         env.prepare([pointer(env.target, msg="meta")])

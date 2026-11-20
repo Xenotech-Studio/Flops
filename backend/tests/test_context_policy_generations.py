@@ -19,6 +19,18 @@ from infra.sqlite import get_conn
 USER = "context-policy-test-owner"
 
 
+def stored(cid, msgs):
+    """Commit synthetic history to the isolated SQLite store, as production does before
+    compaction: every message gets its storage identity (``_msg_id``) and a row."""
+    from agent.conversation_system.data import message as message_rows
+    out = []
+    for index, message in enumerate(msgs):
+        item = {**deepcopy(message), "_msg_id": message.get("_msg_id") or f"{cid}-m{index}", "_msg_index": index}
+        message_rows.save_message({**item, "conversation_id": cid, "user_id": USER, "created_at": 1.0 + index})
+        out.append(item)
+    return out
+
+
 def messages(count=30, chars=1000):
     result = [{"role": "user", "content": "Synthetic instruction: retain this condition."}]
     for i in range(count):
@@ -35,7 +47,7 @@ def owned(request, monkeypatch):
     monkeypatch.setattr(context_policy, "ENABLED", True)
     cid = "test-policy-" + request.node.name
     conversations.save_conversation({"id": cid, "user_id": USER})
-    conv = {"messages": messages(0), "context_summaries": [], "active_context_summary_id": None}
+    conv = {"messages": stored(cid, messages(0)), "context_summaries": [], "active_context_summary_id": None}
     context_policy.ensure(USER, cid, conv, None)
     return cid, conv
 
@@ -47,7 +59,7 @@ def test_store_implements_framework_atomic_seam():
 def test_owned_adoption_and_restore_survive_stale_conversation_save(owned):
     cid, conv = owned
     old_state = deepcopy(conv[stable.STATE_KEY])
-    conv["messages"] = messages()
+    conv["messages"] = stored(cid, messages())
     record = CompactionRecord("summary-generation", 11, "synthetic summary")
     state = stable.next_generation(ProjectionConfig(), CompactionPolicy(), conv["messages"], old_state, record,
         format_metadata=lambda _: "", target_tokens=100_000, fixed_overhead_tokens=0)
@@ -85,7 +97,7 @@ def test_failed_transaction_cannot_leave_half_generation_or_rewrite_messages(own
     assert persistence.load(USER, cid) == (original, None)
     assert not db.execute("SELECT 1 FROM compactions WHERE conversation_id=? AND id=?", (cid, record.id)).fetchone()
     assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == count_before
-    assert conv["messages"] == messages(0)
+    assert [{k: v for k, v in m.items() if not k.startswith("_")} for m in conv["messages"]] == messages(0)
 
 
 def test_concurrent_stale_generation_cannot_activate_or_insert_summary(owned):
@@ -102,7 +114,7 @@ def test_concurrent_stale_generation_cannot_activate_or_insert_summary(owned):
 
 def test_legacy_summary_char_cap_no_longer_refuses_before_model_call(owned, monkeypatch):
     cid, conv = owned
-    conv["messages"] = messages(40, 2000)
+    conv["messages"] = stored(cid, messages(40, 2000))
     policy = CompactionPolicy(enabled=True, verbatim_max_tokens_abs=3000, verbatim_min_tail_tokens_abs=0,
                               reserved_tail_messages=4, max_transcript_chars=200, quality_gate_enabled=False)
     monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), policy))
@@ -127,7 +139,7 @@ def test_legacy_summary_char_cap_no_longer_refuses_before_model_call(owned, monk
 
 def test_synthetic_compaction_commits_budgeted_summary_tail_and_projection_together(owned, monkeypatch):
     cid, conv = owned
-    conv["messages"] = messages(80, 800)
+    conv["messages"] = stored(cid, messages(80, 800))
     original_messages = deepcopy(conv["messages"])
     policy = CompactionPolicy(enabled=True, verbatim_max_tokens_abs=5000, verbatim_min_tail_tokens_abs=2000,
                               reserved_tail_messages=8, max_transcript_chars=500_000, quality_gate_enabled=False)
@@ -165,7 +177,7 @@ def dialogue(count, chars):
 def _windowed_compaction(owned, monkeypatch, *, chars, summary, safe_tokens):
     """100K window, 10 recent messages; target = 33K, trigger = 66K."""
     cid, conv = owned
-    conv["messages"] = messages(0) + dialogue(30, chars)
+    conv["messages"] = stored(cid, messages(0) + dialogue(30, chars))
     original_messages = deepcopy(conv["messages"])
     policy = CompactionPolicy(enabled=True, reserved_tail_messages=10, max_output_tokens=2_000,
                               quality_gate_enabled=False)

@@ -2,7 +2,9 @@
 
 Set FLOPS_SQLITE_PATH to the isolated database copy. Use ``audit`` for all
 generations or ``inspect --user U --conversation C`` for one.
-Encrypted history requires the conversation key to verify its content.
+Identity (v3) generations are verified from stored message ids alone, so
+encrypted conversations need no key; v2 content generations of encrypted
+history still require the conversation key to verify their content.
 """
 from __future__ import annotations
 
@@ -48,14 +50,23 @@ def inspect_generation(user_id: str, conversation_id: str) -> Dict[str, Any]:
     state, active = persistence.load(user_id, conversation_id)
     if state is None:
         return {"status": "no_generation"}
-    messages = _plaintext_messages(user_id, conversation_id)
+    if stable.identity_field_of(state) is not None:
+        field = str(stable.identity_field_of(state))
+        rows = get_conn().execute(
+            "SELECT msg_id FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index",
+            (conversation_id, user_id)).fetchall()
+        messages: Optional[List[Dict[str, Any]]] = [{field: str(r[0])} for r in rows]
+    else:
+        messages = _plaintext_messages(user_id, conversation_id)
     if messages is None:
-        return {"status": "encrypted_needs_client_key", "projection_id": state.get("projection_id")}
+        return {"status": "encrypted_needs_client_key", "projection_id": state.get("projection_id"),
+                "digest_version": state.get("history_digest_version")}
     verdict = stable.check_history(state, messages)
     out: Dict[str, Any] = {"status": verdict.status, "legacy": verdict.legacy,
                            "projection_id": state["projection_id"], "generation": state.get("generation"),
                            "tail_start": state["tail_start"], "boundary_count": state["boundary_count"],
-                           "messages": len(messages), "summary": active.id if active else None}
+                           "messages": len(messages), "summary": active.id if active else None,
+                           "digest_version": state.get("history_digest_version")}
     if verdict.legacy and active is not None:
         out["recovery"] = "rebuild_from_canonical_history_on_next_request"
     return out

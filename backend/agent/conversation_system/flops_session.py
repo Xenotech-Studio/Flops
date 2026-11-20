@@ -44,6 +44,22 @@ class FlopsSession(Session):
         self.last_run_id: str = ""
 
     @override
+    def index_of(self, message_id: str) -> int:
+        """Client anchors may name an id that storage reissued after a model-visible
+        rewrite of the same message (edit, interrupt mark, continue). Follow the
+        recorded successor chain; a discarded (regenerated/truncated) id still fails."""
+        try:
+            return super().index_of(message_id)
+        except MessageNotFound:
+            if not message_id or not self.owner_id:
+                raise
+            from .data.message import current_successor
+            successor = current_successor(self.session_id, message_id, owner_id=self.owner_id)
+            if successor is None:
+                raise
+            return super().index_of(successor)
+
+    @override
     def truncate_tool_calls_after(self, tool_call_id: str) -> Optional[int]:
         """挂起截尾（框架）之外，清掉那条 assistant 上残留的旧 tool_calls 密文：否则落库时
         encrypt_message_for_storage 判「密文 canonical、丢弃明文」，把刚截断的明文 tool_calls 丢掉、

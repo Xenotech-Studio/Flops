@@ -93,7 +93,9 @@ def test_exact_old_identity(env,change):
     parent,child=env.create(),env.create()
     env.save(child,'original')
     ref=completions.capture(env.uid,child,'run-one','done')
-    if change=='edit':env.save(child,'edited')
+    if change=='edit':
+        # The identity invariant stores an edit under a new id and links the old one to it.
+        env.save(child,'edited',mid='answer-edited'); message.relink_parent(child,'answer','answer-edited')
     elif change=='replace':env.save(child,'replacement',mid='replacement')
     elif change=='delete':get_conn().execute('DELETE FROM messages WHERE conversation_id=?',(child,))
     else:env.save(child,'new answer',mid='new',rid='run-two',_msg_index=1)

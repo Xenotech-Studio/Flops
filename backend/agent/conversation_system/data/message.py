@@ -109,6 +109,9 @@ def init_schema() -> None:
             # is_canonical：1=当前有效对话的消息；0=orphan（regenerate/截断丢弃的旧版本，
             # 保留供分支历史/审计/硬找回）。默认 1，存量行迁移后全部视为 canonical。
             "is_canonical":                 "INTEGER NOT NULL DEFAULT 1",
+            # 身份重发（模型可见内容变了换新 msg_id）时，旧行记下接替它的新 id。
+            # 只供客户端锚点/重答定位"同一条消息的新版本"；引用协议不跟随（返回 replaced）。
+            "superseded_by":                "TEXT",
         })
         # Phase 0 树迁移索引：parent_msg_id 回溯（读时从 leaf 沿 parent 重建活跃路径）+
         # seq 尾读。须在 seq 列 ADD 之后建，故放 _ensure_columns 之后而非 _SCHEMA 里。
@@ -287,7 +290,26 @@ def _clamp_page(page: int, page_size: int) -> tuple[int, int]:
 # Public API
 # ---------------------------------------------------------------------------
 
-def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None = None) -> None:
+class MessageIdentityViolation(ValueError):
+    """An overwrite would change what the model sees under an existing ``msg_id``."""
+
+
+def _as_read(msg: dict[str, Any]) -> dict[str, Any]:
+    """The incoming record in the shape ``_row_to_dict`` reads it back."""
+    out = dict(msg)
+    meta = out.get("metadata")
+    if isinstance(meta, dict) and cast(dict[str, Any], meta).get("_inbound_content_json") and isinstance(out.get("content"), str):
+        try:
+            out["content"] = json.loads(out["content"])
+        except (ValueError, TypeError):
+            pass
+    if out.get("isMeta") is None and out.get("is_meta"):
+        out["isMeta"] = True
+    return out
+
+
+def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None = None,
+                 reencode_key: bytes | None = None) -> None:
     """Full-row upsert. ``msg`` must include:
 
       - ``_msg_id`` (non-empty str)
@@ -306,6 +328,12 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
       - ``created_at`` (numeric) — defaults to now if absent/non-numeric
 
     Raises TypeError / ValueError on bad input — never silently swallows.
+
+    Identity invariant (last line of defence below ``store._persist_one_message``):
+    overwriting an existing ``msg_id`` must not change its model-visible content.
+    Compare ciphertext bytes first. A supplied key allows verifying a newly
+    encrypted field against the previous plaintext under the SQLite write lock.
+    Violations raise :class:`MessageIdentityViolation`.
     """
     if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise TypeError(f"msg must be dict, got {type(msg).__name__}")
@@ -384,6 +412,16 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
     is_canonical_int = 0 if msg.get("is_canonical") == 0 else 1
 
     with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        existing_row = conn.execute(
+            "SELECT * FROM messages WHERE conversation_id=? AND msg_id=?", (cid, mid),
+        ).fetchone()
+        if existing_row is not None:
+            from ..message_semantics import compare_stored
+            comparison = compare_stored(_as_read(msg), _row_to_dict(existing_row), reencode_key)
+            if not comparison.same or comparison.reencoded or comparison.empty_encrypted:
+                field = comparison.differs or "ciphertext encoding"
+                raise MessageIdentityViolation(
+                    f"model-visible {field} changed under an existing msg_id; issue a new id")
         if metadata is not None:
             typed_metadata = cast(dict[str, Any], metadata)
             previous = conn.execute(
@@ -458,7 +496,11 @@ def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
 def get_reference_anchor(
     conv_id: str, user_id: str, *, msg_id: str = "", run_id: str = "",
 ) -> tuple[list[dict[str, Any]], bool]:
-    """精确身份查询：只返回 canonical；第二项表示原身份有被替换的产物。"""
+    """精确身份查询：只返回 canonical；第二项表示原身份有被替换（丢弃）的产物。
+
+    身份重发（同一条消息的模型可见内容被改写，换了新 msg_id）不算替换：msg_id 锚
+    跟随 ``superseded_by`` 链读当前版本，run 锚不把被重发的旧版本算作替换产物。
+    regenerate/截断丢弃的版本没有接替者，仍算替换。"""
     if bool(msg_id) == bool(run_id):
         raise ValueError("Exactly one reference anchor is required")
     clause = "msg_id = ?" if msg_id else "run_id = ? AND role = 'assistant'"
@@ -466,8 +508,14 @@ def get_reference_anchor(
         f"SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? AND {clause} ORDER BY msg_index",
         (conv_id, user_id, msg_id or run_id),
     ).fetchall()
-    return ([_row_to_dict(row) for row in rows if row["is_canonical"]],
-            any(not row["is_canonical"] for row in rows))
+    canonical = [_row_to_dict(row) for row in rows if row["is_canonical"]]
+    discarded = [row for row in rows if not row["is_canonical"]
+                 and current_successor(conv_id, str(row["msg_id"]), owner_id=user_id) is None]
+    if msg_id and not canonical and rows and not discarded:
+        successor = current_successor(conv_id, msg_id, owner_id=user_id)
+        if successor is not None:
+            return get_reference_anchor(conv_id, user_id, msg_id=successor)
+    return canonical, bool(discarded)
 
 
 def get_reference_tool_results(
@@ -534,10 +582,17 @@ def update_message_metadata(conv_id: str, msg_id: str, metadata: dict[str, Any])
         raise TypeError(f"metadata must be dict, got {type(metadata).__name__}")
     with transaction(immediate=True) as conn:
         row = conn.execute(
-            "SELECT created_at FROM messages WHERE conversation_id=? AND msg_id=?", (conv_id, msg_id),
+            "SELECT created_at, role, metadata_json FROM messages WHERE conversation_id=? AND msg_id=?", (conv_id, msg_id),
         ).fetchone()
         if row is None:
             return False
+        # Identity invariant: in-place metadata writes may not change what the model
+        # sees under this id (user metadata line / attachments, assistant replay data).
+        from ..message_semantics import metadata_view
+        before = _loads_or_none(row[2])
+        before_meta = cast(dict[str, Any], before) if isinstance(before, dict) else {}
+        if metadata_view({"role": row[1], "metadata": before_meta}) != metadata_view({"role": row[1], "metadata": metadata}):
+            raise ValueError("model-visible metadata change requires a new message identity")
         cur = conn.execute(
             "UPDATE messages SET metadata_json = ? WHERE conversation_id = ? AND msg_id = ?",
             (json.dumps(_metadata_for_write(metadata, row[0]), ensure_ascii=False), conv_id, msg_id),
@@ -661,4 +716,52 @@ def canonical_message_positions(conversation_id: str, *, owner_id: str) -> list[
     return [(str(row[0]), int(row[1])) for row in get_conn().execute(
         'SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
         (conversation_id, owner_id),
+    )]
+
+
+def relink_parent(conversation_id: str, old_id: str, new_id: str) -> int:
+    """Identity reissue: canonical successors point at the new id; the old row
+    records its successor. Parent/successor links are not model-visible."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    _require_nonempty_str(old_id, "old_id")
+    _require_nonempty_str(new_id, "new_id")
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE messages SET superseded_by=? WHERE conversation_id=? AND msg_id=? AND is_canonical=0",
+            (new_id, conversation_id, old_id),
+        )
+        cur = conn.execute(
+            "UPDATE messages SET parent_msg_id=? WHERE conversation_id=? AND parent_msg_id=? AND is_canonical=1",
+            (new_id, conversation_id, old_id),
+        )
+        return cur.rowcount
+
+
+def current_successor(conversation_id: str, msg_id: str, *, owner_id: str, max_hops: int = 64) -> str | None:
+    """The canonical id that replaced ``msg_id`` through identity reissues, or
+    ``None`` if it was discarded (regenerate/truncation) rather than reissued."""
+    current = msg_id
+    for _ in range(max_hops):
+        row = get_conn().execute(
+            "SELECT is_canonical, superseded_by FROM messages WHERE conversation_id=? AND user_id=? AND msg_id=?",
+            (conversation_id, owner_id, current),
+        ).fetchone()
+        if row is None:
+            return None
+        if row[0]:
+            return current if current != msg_id else None
+        if not row[1]:
+            return None
+        current = str(row[1])
+    return None
+
+
+def canonical_identity_prefix(conversation_id: str, *, owner_id: str, count: int,
+                              connection: sqlite3.Connection | None = None) -> list[str]:
+    """Ordered canonical ids of the first ``count`` messages (index scan, no bodies)."""
+    conn = connection or get_conn()
+    return [str(row[0]) for row in conn.execute(
+        'SELECT msg_id FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 '
+        'ORDER BY msg_index LIMIT ?',
+        (conversation_id, owner_id, max(0, int(count))),
     )]

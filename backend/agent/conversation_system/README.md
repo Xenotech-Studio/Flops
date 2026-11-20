@@ -210,29 +210,71 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 摘要期间的新到达消息在提交前重读并参与预算；摘要覆盖段若变化则拒绝提交。
 所有中间摘要只存在于压缩 worker 内存；最终摘要通过质量门、压后预算和 CAS 后才推进代际。
 
-历史校验（`history_digest_version: 2`）：消息摘要值只看模型可见字段，缺键与显式 `None`
-视为同一事实，所以运行中内存里的消息与存储重载后的同一条消息一致；加密对话的所有视图
-套用同一个空回复占位规则。代际记录尾部摘要值、摘要前缀 `[0, tail_start)` 的链式摘要值、
-最后一条已摘要消息的摘要值，以及最多 16 个历史摘要检查点。每次请求和压缩先经
-`context_policy.ensure` 对账：
-- 未变：沿用。v2 每次校验完整摘要前缀，尾部相同也能检测前缀原地改写。
+历史校验按"消息身份"做（`history_digest_version: 3`，`history_identity_field: "_msg_id"`）。
+
+**身份不变量**：同一对话里，一个 `msg_id` 永远只对应一份模型可见内容。模型可见内容 =
+role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user 的
+`format_message_metadata` 渲染行与 `flops_attachments`，assistant 的
+`responses_history` / `reasoning_kind`（定义与理由见 `message_semantics.py`）。
+唯一正文写入口 `store._persist_one_message` 在覆盖已有 id 前与 SQLite 旧行比较：
+- 变了就发新 id，旧行由同位降级留作 orphan，记 `superseded_by`；下一条 canonical 的
+  `parent_msg_id` 改指新 id，Redis 顺序表重建。编辑 user、挂起截断 tool_calls、打断尾注、
+  continue 剥尾注、续写拼接都走这条路。
+- 没变（等长换尾、GET 回环、解密后回存、无钥回存原密文）保留 id，并沿用旧密文字节；
+  空值不补"null 的密文"。无法比较（无钥且密文不同、旧行读不到）一律发新 id。
+- 底层 `message_data.save_message` 再兜一层：同 id 覆盖若改变模型可见内容（密文按字节）
+  直接抛 `MessageIdentityViolation`；`update_message_metadata` 不许改模型可见 metadata。
+- 已持有会话密钥的逐字段编码，在 SQLite 写锁内再次解密比较。原地整表加密升级
+  （`upgrade_to_encrypted`）暂停。该接口仅收到密文和封装密钥，无法证明语义等价，
+  也无法将缓存、旧孤儿行和存储副本作为一个事务迁移。服务端在任何写入前返回 409，
+  保留会话和摘要原状。用户仍可新建加密会话。
+
+因此有序 canonical id 序列即等价于模型可见历史。代际记录的摘要值都只对 id 计算
+（尾部链、前缀链 `[0, tail_start)`、最后一条已摘要消息、最多 16 个检查点），**不存任何
+正文派生的哈希**，校验无需密钥也无需解密。每次请求和压缩先经 `context_policy.ensure` 对账：
+- 未变：沿用。只读 id，不解密。
 - 只改了摘要之后的尾部（取消标记被 continue 剥掉、重答、编辑）：同一摘要重锚，
-  `reason=history_rewritten`。
-- 改到了已摘要的历史：退回仍与前缀完全一致的最近检查点摘要；没有就不用摘要、保留全部原始
-  消息，`reason=summarized_history_rewritten`。被替换的摘要只归档不删除。
-- v1 代际只记录尾部摘要值。无活跃摘要且旧值匹配时原地补齐 v2 字段。有活跃摘要时从
-  完整原始历史恢复，归档旧摘要，后续压缩重新生成。无代际记录的旧摘要也按同样方式处理。
-  可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
+  `reason=history_rewritten`。尾部还未落库（没有 id）的消息不算改动。
+- 改到了已摘要的历史（id 变了、删了、插入或重排）：退回仍与前缀完全一致的最近检查点摘要；
+  没有就不用摘要、保留全部原始消息，`reason=summarized_history_rewritten`。被替换的摘要只归档不删除。
+- 摘要前缀里出现未落库消息：`history_identity_incomplete`，拒绝而不是猜。
+
+压缩提交：摘要覆盖 `messages[0:new_until)`，生成时记下这段的有序 id，提交事务里
+（与代际 CAS 同一 SQLite 写锁）重查 canonical 前 `new_until` 条 id 必须完全一致；
+另在内存比对一次摘要所用正文与重读正文（不落盘）。尾部到达/改写不影响提交。
+
+迁移与旧状态：
+- v2（内容链）代际：先按原规则用解密后的正文核对，**完全一致**才以 `adopt_identity`
+  改为 id 链（决策、generation、`reason` 标签不变，`identity_adopted_from: 2`）；检查点
+  只保留自身内容前缀仍匹配的。核对不一致就按原规则重锚/回退/撤摘要后再改 id 链。
+  前缀里仍有无 id 消息时保持 v2，留待下次。
+- v1 代际与无代际记录的旧摘要：规则不变（有活跃摘要即从完整原始历史恢复，从不采信）。
+  `legacy_adoption` 仍是显式策略边界，改 id 链后标签保留，不冒称已验证。
+- 上线前旧代码允许同 id 原位改写，所以老摘要只能在"内容刚核对一致"的那一刻绑定 id，
+  之后的改写才由身份不变量保证。
+- 可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
 - 运维可在获得授权后用 `backend/scripts/trust_legacy_context_summary.py` 指定明文会话及旧摘要，
   先在隔离副本预演，再用 `--apply-user-trust` 提交。它核对归属、覆盖边界、历史行版本、
   活跃任务和历史预算快照。状态保留旧指针和旧代际，并记录 `source_verified: false`。
-  新哈希从接受时开始检测改写。最终发送仍以实际请求的预算检查为准。
+  新哈希从接受时开始检测改写（工具写 v2 内容链，下一次请求核对一致后按上面规则改 id 链，
+  `reason=operator_trusted_legacy_summary` 与 `legacy_summary_trust` 原样保留，不变成"已验证"）。
+  已绑定到 v2/v3 校验代际的活跃摘要不受理。因来源无法验证而归档的最新旧摘要仍可按上述流程显式接受。
+  最终发送仍以实际请求的预算检查为准。
   提交时可用 `--redis-url` 指定会话缓存地址，只失效该会话的元数据缓存。
   加密历史需要在具备会话密钥授权的路径处理，工具会跳过。
 
-所有对账写入都是对所核对代际的 CAS；输掉竞争的一方重新核对胜者。压缩提交前若尾部在摘要
-期间被改写，只要前缀经核验未变、本次摘要区间本身未变，仍可提交。`history_digest`（v1）
-保持字节不变，`run_boundary` 的已存摘要值依赖它。
+客户端锚点与引用：重答锚点（`regenerate_*_message_id`）给到被重发的旧 id 时，
+`FlopsSession.index_of` 沿 `superseded_by` 找到当前版本；被 regenerate/截断丢弃的 id
+没有接替者，仍提示刷新。`conversation_message` 引用同样跟随到当前版本（保持"引用显示
+编辑后内容"的既有语义），run 引用不把重发的旧版本算作替换；真被丢弃才 `*_replaced`。
+completion 引用按 msg_id 版本，重发即失效（保守口径不变）。tool_call_id 永不改变。
+
+所有对账写入都是对所核对代际的 CAS；输掉竞争的一方重新核对胜者。`history_digest`（v1）
+保持字节不变，`run_boundary` 的已存摘要值依赖它（它只哈希 id/位置/role/run_id，不含正文）。
+
+**未解决（不要当作已修复）**：加密对话的 `compactions.summary_text` 仍以明文存 SQLite；
+尚未改 id 链的 v2 代际仍带正文派生的 sha256（改链时整份状态被替换，SQLite 空闲页/WAL
+里的旧字节不会被主动擦除）。
 
 `context_compaction_tasks` 在产品 SQLite 中按“一个逻辑压缩任务一行”记录无正文诊断：
 `trigger_kind/reason`、`model`、开始/结束时间、成功/失败、首次上下文超限、模型调用数、

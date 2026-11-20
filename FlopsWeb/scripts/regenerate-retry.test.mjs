@@ -439,7 +439,13 @@ test('actual last-reply button -> handler -> isolated HTTP -> canonical history'
   else assert.equal(traces[0].body.regenerate_reply_message_id, clicked._msg_id);
   assert.equal(traces[0].body.after_user_index, undefined);
   const stored = await (await fetch(`${base}/fixture/canonical`)).json();
-  assert.equal(stored.at(-1)._msg_id, fixture.expected);
+  // An edit changes the anchor's model-visible content, so storage reissues its id;
+  // the regenerated tail is the anchor's current version.
+  const current = fixture.mode === 'edit-user'
+    ? (await (await fetch(`${base}/fixture/current/${fixture.expected}`)).json()).id
+    : fixture.expected;
+  if (fixture.mode === 'edit-user') assert.notEqual(current, fixture.expected);
+  assert.equal(stored.at(-1)._msg_id, current);
   console.log('REPLY_HTTP_TRACE', JSON.stringify({ client: web ? 'Web' : 'Desktop',
     mode: fixture.mode, clicked: clicked._msg_id, traces, storedTail: stored.at(-1) }));
 });
