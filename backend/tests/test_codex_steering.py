@@ -508,9 +508,10 @@ def test_claude_card_receipts_use_durable_task_not_shared_turn(product, monkeypa
         assert server._inbox_sse_notify_task_status.call_args.kwargs['task_id'] == data['task_id']
 
     for task in ('first', 'steer'):
-        record_codex_receipt(r, user, device, conversation,
-            event(task, 'queued', turn=f'claude-queued-{task}'))
-        assert read(task)['delivery']['status'] == 'queued'
+        pending = event(task, 'queued', turn=f'claude-queued-{task}')
+        pending['delivery']['submission_mode'] = 'idle' if task == 'first' else 'busy'
+        record_codex_receipt(r, user, device, conversation, pending)
+        assert read(task)['delivery'] == pending['delivery']
     receive(event('steer', 'unknown', 'failed', 'claude-queued-steer'))
     assert read('steer')['delivery']['status'] == 'unknown'
     receive(event('steer'))

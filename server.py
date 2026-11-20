@@ -13528,7 +13528,7 @@ async def get_local_executor_bg_task_detail(
             receipt = {
                 "task_id": task_id,
                 "conversation_id": assoc.get("spawner_conversation_id"),
-                "delivery": {key: delivery_fields[key] for key in ("status", "mode") if key in delivery_fields},
+                "delivery": {key: delivery_fields[key] for key in ("status", "mode", "submission_mode") if key in delivery_fields},
                 "execution_status": assoc.get("execution_status"),
                 "status": assoc.get("status"),
             }
