@@ -650,3 +650,65 @@ def test_pre_generation_archive_is_preserved_but_never_adopted_as_verified(env):
     state, new_active = c.state()
     assert state["tail_start"] == 0 and new_active is None
     assert persistence.load_record(UID, c.cid, old["active_summary_id"]) == active
+
+
+def test_trusted_legacy_summary_migration(env, monkeypatch):
+    from scripts import trust_legacy_context_summary as migration
+    from infra.sqlite import get_conn
+
+    conv = Conv(env, rounds(24))
+    assert conv.compact().startswith("ok:")
+    _, archive = conv.state()
+    assert archive
+    summary_id = archive.id
+    conv.legacyize(conv.reloaded())
+    assert conv.project(conv.reloaded())[0] == "ok"
+    retired, active = conv.state()
+    assert active is None
+    conn = get_conn()
+    conn.execute(
+        """UPDATE conversations SET meta_json=json_set(meta_json,'$.context_projection_snapshot',
+               json('{"model_max_input_tokens":200000,"verbatim_hard_max_tokens":190000,"primary_system_tokens":100}'))
+           WHERE id=?""", (conv.cid,),
+    )
+    rows = persistence.canonical_rows(conv.cid)
+    assert migration.migrate(UID, conv.cid, summary_id, MODEL)["status"] == "ready"
+    assert conv.state() == (retired, None)
+    with monkeypatch.context() as patch:
+        def raced(_cid):
+            return rows if not conn.in_transaction else (*rows, -1)
+        patch.setattr(persistence, "canonical_rows", raced)
+        assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "concurrent_change"
+    assert conv.state() == (retired, None)
+    budget_path = "$.context_projection_snapshot.verbatim_hard_max_tokens"
+    conn.execute("UPDATE conversations SET meta_json=json_set(meta_json,?,2) WHERE id=?", (budget_path, conv.cid))
+    assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "post_compaction_send_safety_exceeded"
+    conn.execute("UPDATE conversations SET meta_json=json_set(meta_json,?,190000) WHERE id=?", (budget_path, conv.cid))
+    assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "migrated"
+    migrated, current = conv.state()
+    assert current == archive
+    trust = dict(migrated["legacy_summary_trust"])
+    assert trust.pop("accepted_at")
+    assert trust == {
+        "summary_id": summary_id, "source_verified": False,
+        "previous_state": retired, "previous_active_summary_id": None,
+    }
+    assert stable.check_history(migrated, conv.reloaded()).status == "match"
+    edited = conv.reloaded()
+    edited[0]["content"] = "synthetic prefix rewrite"
+    assert stable.check_history(migrated, edited).status == "prefix_changed"
+    status, projected = conv.project(conv.reloaded())
+    assert status == "ok" and projected.tail_start == archive.covers_exclusive_end
+    assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "already_migrated"
+    assert persistence.canonical_rows(conv.cid) == rows
+    assert len(env.calls) == 1
+
+
+def test_trusted_legacy_summary_migration_refuses_encrypted_before_loading_history(env, monkeypatch):
+    from scripts import trust_legacy_context_summary as migration
+
+    conv = Conv(env, rounds(2), encrypted=True)
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("encrypted history was loaded")
+    monkeypatch.setattr(hybrid_store, "get_conv_messages", unexpected)
+    assert migration.migrate(UID, conv.cid, "unused", MODEL, apply=True)["status"] == "encrypted_requires_authorized_client"

@@ -223,6 +223,12 @@ re-encryption, conservatively invalidate an old reference; metadata-only resaves
 - v1 代际只记录尾部摘要值。无活跃摘要且旧值匹配时原地补齐 v2 字段。有活跃摘要时从
   完整原始历史恢复，归档旧摘要，后续压缩重新生成。无代际记录的旧摘要也按同样方式处理。
   可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
+- 运维可在获得授权后用 `backend/scripts/trust_legacy_context_summary.py` 指定明文会话及旧摘要，
+  先在隔离副本预演，再用 `--apply-user-trust` 提交。它核对归属、覆盖边界、历史行版本、
+  活跃任务和历史预算快照。状态保留旧指针和旧代际，并记录 `source_verified: false`。
+  新哈希从接受时开始检测改写。最终发送仍以实际请求的预算检查为准。
+  提交时可用 `--redis-url` 指定会话缓存地址，只失效该会话的元数据缓存。
+  加密历史需要在具备会话密钥授权的路径处理，工具会跳过。
 
 所有对账写入都是对所核对代际的 CAS；输掉竞争的一方重新核对胜者。压缩提交前若尾部在摘要
 期间被改写，只要前缀经核验未变、本次摘要区间本身未变，仍可提交。`history_digest`（v1）
