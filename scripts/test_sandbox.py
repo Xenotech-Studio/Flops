@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import ModuleType
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
@@ -151,6 +152,7 @@ class TestSandbox:
         self.log = None
         self.environ = None
         self.config_transport_key = None
+        self.config_module_added = False
         self.old_tempdir = tempfile.tempdir
         self.shared = False
 
@@ -212,7 +214,12 @@ class TestSandbox:
                 )
             )
             transport_key_path.chmod(0o600)
-            import config
+            try:
+                import config
+            except ModuleNotFoundError:
+                config = ModuleType('config')
+                sys.modules['config'] = config
+                self.config_module_added = True
             self.config_transport_key = getattr(config, 'FLOPS_TRANSPORT_PRIVATE_KEY_PATH', None)
             config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(transport_key_path)
             install_guards(self.root, self.socket)
@@ -238,6 +245,9 @@ class TestSandbox:
             else:
                 config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = self.config_transport_key
             self.config_transport_key = None
+            if self.config_module_added:
+                sys.modules.pop('config', None)
+                self.config_module_added = False
             for key, value in self.environ.items():
                 if value is None:
                     os.environ.pop(key, None)
