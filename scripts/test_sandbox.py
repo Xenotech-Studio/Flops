@@ -19,6 +19,9 @@ import time
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
 _guard_root = None
 _guard_socket = None
 _audit_installed = False
@@ -147,6 +150,7 @@ class TestSandbox:
         self.process = None
         self.log = None
         self.environ = None
+        self.config_transport_key = None
         self.old_tempdir = tempfile.tempdir
         self.shared = False
 
@@ -196,6 +200,21 @@ class TestSandbox:
             self.environ = {key: os.environ.get(key) for key in values}
             os.environ.update(values)
             tempfile.tempdir = str(self.root)
+            # Product modules load the transport key at import time. Tests must
+            # never depend on, or accidentally use, the deployment's private
+            # key, so provide an isolated key in the sandbox before collection.
+            transport_key_path = self.root / 'transport-private.pem'
+            transport_key_path.write_bytes(
+                rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            )
+            transport_key_path.chmod(0o600)
+            import config
+            self.config_transport_key = getattr(config, 'FLOPS_TRANSPORT_PRIVATE_KEY_PATH', None)
+            config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(transport_key_path)
             install_guards(self.root, self.socket)
             atexit.register(self.close)
             return self
@@ -213,6 +232,12 @@ class TestSandbox:
         _guard_root = None
         _guard_socket = None
         if self.environ is not None:
+            import config
+            if self.config_transport_key is None:
+                config.__dict__.pop('FLOPS_TRANSPORT_PRIVATE_KEY_PATH', None)
+            else:
+                config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = self.config_transport_key
+            self.config_transport_key = None
             for key, value in self.environ.items():
                 if value is None:
                     os.environ.pop(key, None)
