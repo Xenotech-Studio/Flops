@@ -4,6 +4,5 @@
   "description": "Node 侧工具依赖（目前只有 pyright，供 flops_agent 类型门槛用）。不是一个可运行的 JS 项目。",
   "devDependencies": {
     "pyright": "1.1.411"
-  },
-  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
+  }
 }
