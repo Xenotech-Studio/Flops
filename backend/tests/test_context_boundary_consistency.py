@@ -701,6 +701,7 @@ def test_trusted_legacy_summary_migration(env, monkeypatch):
     assert trust == {
         "summary_id": summary_id, "source_verified": False,
         "previous_state": retired, "previous_active_summary_id": None,
+        "budget_basis": {"source": "run_snapshot"},
     }
     assert stable.check_history(migrated, conv.reloaded()).status == "match"
     edited = conv.reloaded()
@@ -714,6 +715,52 @@ def test_trusted_legacy_summary_migration(env, monkeypatch):
     assert adopted["reason"] == migration.REASON
     assert adopted["legacy_summary_trust"] == migrated["legacy_summary_trust"]
     assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "already_migrated"
+    assert persistence.canonical_rows(conv.cid) == rows
+    assert len(env.calls) == 1
+
+
+def test_trusted_legacy_summary_migration_with_operator_budget_estimate(env, monkeypatch):
+    from scripts import trust_legacy_context_summary as migration
+    from infra.sqlite import get_conn
+
+    conv = Conv(env, rounds(24))
+    assert conv.compact().startswith("ok:")
+    _, archive = conv.state()
+    assert archive
+    conv.legacyize(conv.reloaded())
+    assert conv.project(conv.reloaded())[0] == "ok"
+    retired, active = conv.state()
+    assert active is None
+    conn = get_conn()
+    # Old conversations never recorded a run snapshot and may have no stored model.
+    conn.execute("UPDATE conversations SET model=NULL WHERE id=?", (conv.cid,))
+    rows = persistence.canonical_rows(conv.cid)
+    assert migration.migrate(UID, conv.cid, archive.id, MODEL)["status"] == "missing_matching_budget_snapshot"
+    monkeypatch.setattr(migration.compress, "model_max_input_tokens_for", lambda _m: 200000)
+    monkeypatch.setattr(migration.compress, "verbatim_hard_max_tokens", lambda _m: 190000)
+    monkeypatch.setattr(migration.compress, "context_wire_safe_tokens", lambda _m: 170050)
+    estimate = {"budget_model": "estimate-model", "fixed_overhead_tokens": 100}
+    assert migration.migrate(UID, conv.cid, archive.id, MODEL, fixed_overhead_tokens=100,
+                             )["status"] == "missing_matching_budget_snapshot"
+    conn.execute(
+        """UPDATE conversations SET meta_json=json_set(meta_json,'$.context_projection_snapshot',
+               json('{"model_max_input_tokens":200000}')) WHERE id=?""", (conv.cid,))
+    # A partial snapshot is never replaced by an estimate.
+    assert migration.migrate(UID, conv.cid, archive.id, MODEL, **estimate)["status"] == "missing_matching_budget_snapshot"
+    conn.execute("UPDATE conversations SET meta_json=json_remove(meta_json,'$.context_projection_snapshot') WHERE id=?",
+                 (conv.cid,))
+    ready = migration.migrate(UID, conv.cid, archive.id, MODEL, **estimate)
+    assert ready["status"] == "ready" and ready["budget_basis"] == "operator_estimate"
+    assert ready["safety_tokens"] == 170050
+    assert conv.state() == (retired, None)
+    assert migration.migrate(UID, conv.cid, archive.id, MODEL, apply=True, **estimate)["status"] == "migrated"
+    migrated, current = conv.state()
+    assert current == archive
+    trust = migrated["legacy_summary_trust"]
+    assert trust["source_verified"] is False
+    assert trust["budget_basis"] == {"source": "operator_estimate", "model": "estimate-model",
+                                     "window_tokens": 200000, "fixed_overhead_tokens": 100}
+    assert migration.migrate(UID, conv.cid, archive.id, MODEL, apply=True, **estimate)["status"] == "already_migrated"
     assert persistence.canonical_rows(conv.cid) == rows
     assert len(env.calls) == 1
 

@@ -1,6 +1,9 @@
 """Opt in to a particular archived summary for a plaintext conversation.
 
 Only the regular storage/projection code handles message content in memory.
+Conversations that never recorded a run budget snapshot can be budgeted against an
+explicit operator estimate (``--budget-model`` and ``--fixed-overhead-tokens``); the
+trust record names which basis was used.
 No model calls are made. Standard output contains operational metadata only.
 """
 from __future__ import annotations
@@ -48,7 +51,8 @@ def _busy(conn: Any, conversation_id: str, row: Any) -> bool:
 
 
 def migrate(owner: str, conversation_id: str, summary_id: str, model: str,
-            *, apply: bool = False) -> dict[str, Any]:
+            *, apply: bool = False, budget_model: str | None = None,
+            fixed_overhead_tokens: int = 0) -> dict[str, Any]:
     conn = get_conn()
     key = (STATE_PATH, conversation_id, owner)
     row = conn.execute(READ_META, key).fetchone()
@@ -82,8 +86,20 @@ def migrate(owner: str, conversation_id: str, summary_id: str, model: str,
     safety = int(hard_limit * 0.895)
     fixed_tokens = sum(int(snapshot.get(field) or 0)
                        for field in ("primary_system_tokens", "tools_schema_tokens"))
+    budget_basis: dict[str, Any] = {"source": "run_snapshot"}
     if fixed_tokens <= 0 or not 0 < hard_limit <= window or not row["model"]:
-        return {"status": "missing_matching_budget_snapshot"}
+        # A partial or mismatched snapshot is not replaced by an estimate. Only a
+        # conversation that never recorded one may use the operator's stated budget.
+        if snapshot or not budget_model or fixed_overhead_tokens <= 0:
+            return {"status": "missing_matching_budget_snapshot"}
+        window = compress.model_max_input_tokens_for(budget_model)
+        hard_limit = compress.verbatim_hard_max_tokens(budget_model)
+        safety = compress.context_wire_safe_tokens(budget_model)
+        fixed_tokens = fixed_overhead_tokens
+        if not 0 < hard_limit <= window:
+            return {"status": "missing_matching_budget_snapshot"}
+        budget_basis = {"source": "operator_estimate", "model": budget_model,
+                        "window_tokens": window, "fixed_overhead_tokens": fixed_tokens}
 
     record = persistence.load_record(owner, conversation_id, summary_id)
     if record is None:
@@ -125,9 +141,11 @@ def migrate(owner: str, conversation_id: str, summary_id: str, model: str,
         "summary_id": summary_id, "source_verified": False,
         "accepted_at": datetime.now(timezone.utc).isoformat(),
         "previous_state": state, "previous_active_summary_id": row["active"],
+        "budget_basis": budget_basis,
     }
     report = {"status": "ready", "summary_id": summary_id, "covered": record.covers_exclusive_end,
-              "estimated_tokens": candidate["committed_tokens"], "safety_tokens": safety}
+              "estimated_tokens": candidate["committed_tokens"], "safety_tokens": safety,
+              "budget_basis": budget_basis["source"]}
     if not apply:
         return report
 
@@ -165,10 +183,15 @@ def main() -> int:
     parser.add_argument("--summary", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--apply-user-trust", action="store_true")
+    parser.add_argument("--budget-model", help="budget model when the conversation has no run snapshot")
+    parser.add_argument("--fixed-overhead-tokens", type=int, default=0,
+                        help="system + tool schema tokens assumed with --budget-model")
     parser.add_argument("--redis-url", help="optional conversation cache endpoint for invalidation after commit")
     args = parser.parse_args()
     if args.redis_url and not args.apply_user_trust:
         parser.error("--redis-url requires --apply-user-trust")
+    if bool(args.budget_model) != (args.fixed_overhead_tokens > 0):
+        parser.error("--budget-model and a positive --fixed-overhead-tokens go together")
     try:
         if args.redis_url:
             from redis import Redis
@@ -176,7 +199,8 @@ def main() -> int:
             redis_clients.redis_client_user = Redis.from_url(  # pyright: ignore[reportUnknownMemberType] — redis-py kwargs
                 args.redis_url, socket_connect_timeout=2, socket_timeout=2)
         result = migrate(args.user, args.conversation, args.summary, args.model,
-                         apply=args.apply_user_trust)
+                         apply=args.apply_user_trust, budget_model=args.budget_model,
+                         fixed_overhead_tokens=args.fixed_overhead_tokens)
     except Exception as exc:
         # Storage/parse exceptions may contain data.
         print(json.dumps({"status": "error", "type": type(exc).__name__}))

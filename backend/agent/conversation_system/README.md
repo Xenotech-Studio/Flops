@@ -270,6 +270,9 @@ role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user �
   已绑定到 v2/v3 校验代际的活跃摘要不受理。因来源无法验证而归档的最新旧摘要仍可按上述流程显式接受。
   最终发送仍以实际请求的预算检查为准。
   提交时可用 `--redis-url` 指定会话缓存地址，只失效该会话的元数据缓存。
+  从未跑过 run 的古早会话没有预算快照，可显式给 `--budget-model` 与 `--fixed-overhead-tokens`
+  按运营估算核对发送预算；部分或不匹配的快照不会被估算替代。信任记录的 `budget_basis`
+  标明采用的是 run 快照还是运营估算。
   加密历史需要在具备会话密钥授权的路径处理，工具会跳过。
 
 客户端锚点与引用：重答锚点（`regenerate_*_message_id`）给到被重发的旧 id 时，
