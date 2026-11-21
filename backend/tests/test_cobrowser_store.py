@@ -568,6 +568,7 @@ def _endpoint(name, redis):
         "HTTPException": HTTPError, "redis_client_user": redis, "cobrowser_store": S,
         "_cobrowser_push_tab_new": lambda *args: calls.append(args),
         "_inbox_sse_notify_cobrowser_shared_selection": _inbox_shared_selection(calls),
+        "_inbox_sse_notify_cobrowser_shared_tabs_changed": _inbox_shared_tabs_changed(calls),
         "_require_shared_tab_v2_executor": lambda _user, device: device,
         "_send_run_tool_and_wait_stream": no_relay,
         "uuid": __import__("uuid"),
@@ -579,6 +580,12 @@ def _endpoint(name, redis):
 def _inbox_shared_selection(calls):
     async def notify(*args):
         calls.append(("cobrowser_shared_selection", args))
+    return notify
+
+
+def _inbox_shared_tabs_changed(calls):
+    async def notify(*args):
+        calls.append(("cobrowser_shared_tabs_changed", args))
     return notify
 
 

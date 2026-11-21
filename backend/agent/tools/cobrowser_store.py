@@ -836,7 +836,10 @@ def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, devic
         "title": "",
         "created_at": now,
         "updated_at": now,
-        "instances": [{
+        # The bookmark/newtab document is shared presentation, not a browser
+        # entity on the creating device. Real website navigation materializes
+        # an instance later on the device that leaves this page.
+        "instances": [] if is_newtab_url(clean_url) else [{
             "instance_id": instance_id, "device_id": did, "state": "requested",
             "last_known_url": clean_url, "last_known_title": "", "last_seen_at": now,
         }],

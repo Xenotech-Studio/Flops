@@ -7390,6 +7390,7 @@ async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depend
             break
     if selection is not None:
         await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, selection)
+    await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, cid)
     asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
     return {"ok": True, "shared_tab": tab, "selection": selection}
 
@@ -7402,13 +7403,14 @@ async def cobrowser_shared_instance_open(body: Dict[str, Any], user_id: str = De
     tab = await asyncio.to_thread(cobrowser_store.open_shared_instance, redis_client_user, user_id, tab_id, generation, did)
     if not tab:
         raise HTTPException(status_code=409, detail="shared tab deleted or generation is stale")
+    await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(tab.get("conversation_id") or ""))
     asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
     return {"ok": True, "shared_tab": tab}
 
 
 @app.post("/api/cobrowser/shared_tabs/navigate")
 async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
-    _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
+    did = _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
     result = await asyncio.to_thread(
         cobrowser_store.navigate_shared_tab, redis_client_user, user_id,
         str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0),
@@ -7416,6 +7418,16 @@ async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Dep
     )
     if not result.get("ok"):
         raise HTTPException(status_code=409, detail=result.get("error") or "shared navigation rejected")
+    shared = result.get("shared_tab")
+    if isinstance(shared, dict):
+        shared_tab = cast("Dict[str, Any]", shared)
+        # Leaving the device-neutral newtab is the first moment a real local
+        # website entity exists. Materialize only the navigating device.
+        tab = await asyncio.to_thread(cobrowser_store.open_shared_instance, redis_client_user, user_id,
+                                      str(shared_tab.get("shared_tab_id") or ""), int(shared_tab.get("generation") or 0), did)
+        if isinstance(tab, dict):
+            asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+        await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(shared_tab.get("conversation_id") or ""))
     return result
 
 
@@ -7432,6 +7444,8 @@ async def cobrowser_shared_tab_migrate_legacy(body: Dict[str, Any], user_id: str
         raise HTTPException(status_code=409, detail=result.get("error") or "legacy migration rejected")
     tab = result.get("shared_tab")
     if isinstance(tab, dict):
+        shared_tab = cast("Dict[str, Any]", tab)
+        await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(shared_tab.get("conversation_id") or ""))
         asyncio.create_task(_cobrowser_adopt_legacy_shared_instance(
             user_id, did, str(body.get("window_id") or ""), cast(Dict[str, Any], tab),
         ))
@@ -7447,6 +7461,10 @@ async def cobrowser_shared_instance_close(body: Dict[str, Any], user_id: str = D
     )
     if not result.get("ok"):
         raise HTTPException(status_code=409, detail=result.get("error") or "shared instance close rejected")
+    shared = result.get("shared_tab")
+    if isinstance(shared, dict):
+        shared_tab = cast("Dict[str, Any]", shared)
+        await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(shared_tab.get("conversation_id") or ""))
     return result
 
 
@@ -7465,6 +7483,7 @@ async def cobrowser_shared_tab_delete(body: Dict[str, Any], user_id: str = Depen
     selection = result.get("shared_selection")
     if isinstance(selection, dict):
         await _inbox_sse_notify_cobrowser_shared_selection(user_id, str(result.get("conversation_id") or ""), cast("Dict[str, Any]", selection))
+    await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(result.get("conversation_id") or ""))
     # Best-effort destruction is deliberately separate from metadata deletion.
     raw_instances = result.get("instances")
     instances: List[Dict[str, Any]] = [cast("Dict[str, Any]", item) for item in cast("List[Any]", raw_instances)
@@ -7498,6 +7517,7 @@ async def cobrowser_shared_tab_delete_batch(body: Dict[str, Any], user_id: str =
     selection = result.get("shared_selection")
     if isinstance(selection, dict):
         await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, cast("Dict[str, Any]", selection))
+    await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, cid)
     by_device: Dict[str, List[Dict[str, Any]]] = {}
     raw_instances = result.get("instances")
     instance_rows = cast("List[Dict[str, Any]]", raw_instances) if isinstance(raw_instances, list) else []
@@ -11615,6 +11635,12 @@ async def _inbox_sse_notify_cobrowser_shared_selection(
         "selection": selection,
     }
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+async def _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id: str, conversation_id: str) -> None:
+    """Invalidate one workspace's shared-tab metadata through the realtime inbox."""
+    line = f"data: {json.dumps({'type': 'cobrowser_shared_tabs_changed', 'conversation_id': conversation_id}, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)
 
 
