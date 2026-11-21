@@ -7355,6 +7355,9 @@ async def cobrowser_shared_tab_select(body: Dict[str, Any], user_id: str = Depen
     )
     if not result.get("ok"):
         raise HTTPException(status_code=409, detail=result.get("error") or "shared selection rejected")
+    selection = result.get("selection")
+    if isinstance(selection, dict):
+        await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, cast("Dict[str, Any]", selection))
     return result
 
 
@@ -11531,6 +11534,25 @@ async def _inbox_sse_notify_cowriter_layout(
         "conversation_id": conversation_id,
         "seq": int(seq),
         "layout": layout if isinstance(layout, dict) else None,
+    }
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+async def _inbox_sse_notify_cobrowser_shared_selection(
+    user_id: str,
+    conversation_id: str,
+    selection: Dict[str, Any],
+) -> None:
+    """Deliver shared-tab selection over the existing idle-client inbox SSE.
+
+    Its CAS/tombstone authority remains separate from cowriter_layout; inbox is
+    only the established real-time delivery channel for workspace selection.
+    """
+    payload: Dict[str, Any] = {
+        "type": "cobrowser_shared_selection",
+        "conversation_id": conversation_id,
+        "selection": selection,
     }
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)

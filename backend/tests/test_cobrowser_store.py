@@ -171,10 +171,11 @@ def test_shared_selection_endpoints_expose_one_workspace_identity_without_execut
 
     r = FakeRedis()
     tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
-    select, _, error = _endpoint("cobrowser_shared_tab_select", r)
+    select, pushed, error = _endpoint("cobrowser_shared_tab_select", r)
     listing, _, _ = _endpoint("cobrowser_shared_tabs_list", r)
     result = asyncio.run(select({"conversation_id": "conv", "shared_tab_id": tab["shared_tab_id"], "base_revision": 0}, U))
     assert result["selection"]["shared_tab_id"] == tab["shared_tab_id"]
+    assert pushed == [("cobrowser_shared_selection", (U, "conv", result["selection"]))]
     assert asyncio.run(listing("conv", U))["shared_selection"] == result["selection"]
     with pytest.raises(error) as ex:
         asyncio.run(select({"conversation_id": "conv", "shared_tab_id": tab["shared_tab_id"], "base_revision": 0}, U))
@@ -496,9 +497,16 @@ def _endpoint(name, redis):
         "cast": typing.cast, "Depends": lambda _: None, "get_current_user_id": None,
         "HTTPException": HTTPError, "redis_client_user": redis, "cobrowser_store": S,
         "_cobrowser_push_tab_new": lambda *args: calls.append(args),
+        "_inbox_sse_notify_cobrowser_shared_selection": _inbox_shared_selection(calls),
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), "server.py", "exec"), namespace)
     return namespace[name], calls, HTTPError
+
+
+def _inbox_shared_selection(calls):
+    async def notify(*args):
+        calls.append(("cobrowser_shared_selection", args))
+    return notify
 
 
 def test_open_endpoint_accepts_neutral_without_device_and_does_not_push():
