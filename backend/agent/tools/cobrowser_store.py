@@ -1097,14 +1097,26 @@ def delete_shared_tab(redis_client: Any, user_id: str, shared_tab_id: str, gener
     tombstone = {"shared_tab_id": tab_id, "generation": int(generation), "deleted_at": int(time.time() * 1000)}
     try:
         pipe = redis_client.pipeline()
+        active_key = _shared_active_key(user_id, _s(tab.get("conversation_id")))
+        pipe.watch(active_key)
+        active = get_shared_selection(pipe, user_id, _s(tab.get("conversation_id")))
+        selection: Optional[Dict[str, Any]] = None
+        if _s(active.get("shared_tab_id")) == tab_id:
+            # A deletion is a workspace-wide selection change. Advance the
+            # revision so a delayed pre-delete inbox event cannot re-select the
+            # tombstoned identity on another device.
+            selection = {"shared_tab_id": "", "revision": int(active.get("revision") or 0) + 1}
         pipe.multi()
         pipe.set(_shared_tombstone_key(user_id, tab_id), json.dumps(tombstone, ensure_ascii=False))
         pipe.delete(_shared_tab_key(user_id, tab_id))
         pipe.srem(_shared_conv_key(user_id, _s(tab.get("conversation_id"))), tab_id)
+        if selection is not None:
+            pipe.set(active_key, json.dumps(selection, ensure_ascii=False))
         for row in _shared_instances(tab):
             pipe.srem(_shared_device_key(user_id, _s(row.get("device_id"))), tab_id)
         pipe.execute()
-        return {"ok": True, "deleted": True, "instances": _shared_instances(tab)}
+        return {"ok": True, "deleted": True, "instances": _shared_instances(tab), "shared_selection": selection,
+                "conversation_id": _s(tab.get("conversation_id"))}
     except Exception:  # noqa: BLE001
         logger.exception("delete shared tab failed")
         return {"ok": False, "error": "storage_failed"}

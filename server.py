@@ -7433,13 +7433,19 @@ async def cobrowser_shared_instance_close(body: Dict[str, Any], user_id: str = D
 
 @app.post("/api/cobrowser/shared_tabs/delete")
 async def cobrowser_shared_tab_delete(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
-    _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
+    # Deleting a shared identity is authenticated user metadata/tombstone work.
+    # It fans reap commands out to the identity's recorded devices, so it must
+    # not depend on the *requesting* renderer still advertising a live v2
+    # executor (that otherwise turns a visible × into a silent no-op).
     result = await asyncio.to_thread(
         cobrowser_store.delete_shared_tab, redis_client_user, user_id,
         str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0),
     )
     if not result.get("ok"):
         raise HTTPException(status_code=409, detail=result.get("error") or "shared tab delete rejected")
+    selection = result.get("shared_selection")
+    if isinstance(selection, dict):
+        await _inbox_sse_notify_cobrowser_shared_selection(user_id, str(result.get("conversation_id") or ""), cast("Dict[str, Any]", selection))
     # Best-effort destruction is deliberately separate from metadata deletion.
     raw_instances = result.get("instances")
     instances: List[Dict[str, Any]] = [cast("Dict[str, Any]", item) for item in cast("List[Any]", raw_instances)

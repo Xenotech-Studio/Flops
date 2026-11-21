@@ -164,6 +164,17 @@ def test_shared_selection_is_conversation_wide_cas_and_never_creates_instance():
     assert cleared["selection"] == {"shared_tab_id": "", "revision": 2}
 
 
+def test_deleting_selected_shared_tab_advances_and_clears_workspace_selection():
+    r = FakeRedis()
+    tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
+    assert tab
+    assert S.select_shared_tab(r, U, "conv", tab["shared_tab_id"], 0)["ok"]
+    deleted = S.delete_shared_tab(r, U, tab["shared_tab_id"], tab["generation"])
+    assert deleted["ok"] and deleted["conversation_id"] == "conv"
+    assert deleted["shared_selection"] == {"shared_tab_id": "", "revision": 2}
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 2}
+
+
 def test_shared_selection_endpoints_expose_one_workspace_identity_without_executor_gate():
     """Selection is workspace presentation, not a browser command or instance open."""
     import asyncio
@@ -181,6 +192,22 @@ def test_shared_selection_endpoints_expose_one_workspace_identity_without_execut
         asyncio.run(select({"conversation_id": "conv", "shared_tab_id": tab["shared_tab_id"], "base_revision": 0}, U))
     assert ex.value.status_code == 409
     assert len(S.list_shared_tabs(r, U, "conv")[0]["instances"]) == 1
+
+
+def test_shared_delete_endpoint_is_user_authenticated_not_requester_capability_gated():
+    import asyncio
+
+    r = FakeRedis()
+    tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
+    assert tab and S.select_shared_tab(r, U, "conv", tab["shared_tab_id"], 0)["ok"]
+    delete, pushed, _ = _endpoint("cobrowser_shared_tab_delete", r)
+    # No device_id: an offline/legacy renderer can still tombstone a visible
+    # shared identity; the server targets recorded instance devices itself.
+    result = asyncio.run(delete({"shared_tab_id": tab["shared_tab_id"], "generation": tab["generation"]}, U))
+    assert result["deleted"]
+    assert S.list_shared_tabs(r, U, "conv") == []
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 2}
+    assert ("cobrowser_shared_selection", (U, "conv", {"shared_tab_id": "", "revision": 2})) in pushed
 
 
 def test_adjacent_creation_order_and_idempotent_sync():
@@ -492,12 +519,18 @@ def _endpoint(name, redis):
             self.status_code = status_code
             super().__init__(detail)
 
+    async def no_relay(*_args, **_kwargs):
+        return None
+
     namespace = {
         "asyncio": asyncio, "Dict": typing.Dict, "Any": typing.Any, "List": typing.List,
         "cast": typing.cast, "Depends": lambda _: None, "get_current_user_id": None,
         "HTTPException": HTTPError, "redis_client_user": redis, "cobrowser_store": S,
         "_cobrowser_push_tab_new": lambda *args: calls.append(args),
         "_inbox_sse_notify_cobrowser_shared_selection": _inbox_shared_selection(calls),
+        "_require_shared_tab_v2_executor": lambda _user, device: device,
+        "_send_run_tool_and_wait_stream": no_relay,
+        "uuid": __import__("uuid"),
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), "server.py", "exec"), namespace)
     return namespace[name], calls, HTTPError
