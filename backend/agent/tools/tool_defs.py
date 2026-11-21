@@ -1001,6 +1001,24 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "local_browser_shared_tabs",
+            "description": "管理共享标签 v2。op=new 只在明确指定的 device_id 上创建网页实体，同时建立跨设备可见的共享标签；op=list 列出本对话共享标签及哪些设备有实体；op=open_local 只在该 device_id 建立实体；op=close_local 只关闭该设备实体、不删除共享标签；op=delete 删除共享标签并请求回收各设备实体。不会把 agent 自动改路由到远端，device_id 始终是本次明确目标。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["list", "new", "open_local", "close_local", "delete"]},
+                    "url": {"type": "string", "description": "op=new 时的网址；缺省打开新标签页。"},
+                    "shared_tab_id": {"type": "string", "description": "op=open_local/close_local/delete 的共享标签 id。"},
+                    "generation": {"type": "integer", "description": "变更操作需传 list 返回的 generation。"},
+                    "device_id": {"type": "string", "description": "必填：本次操作所在的物理执行端。"}
+                },
+                "required": ["op", "device_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_browser_wait_change",
             "description": "等内建浏览器里的页面**发生变化**，而不是自己反复调 read 轮询。\n\n典型场景：页面弹出扫码框/验证码/需要用户在别处点确认——你无法推进，只能等真人做完那件事。做法是**先把画面给用户看**（local_browser_screenshot），说明要他做什么，然后调本工具等。\n\n**两种模式，用 background 控制**：\n· 默认 `background=false`（阻塞）：等到条件满足或超时才返回。适合「预期几秒到几十秒内一定会变」的等待，例如点了提交等跳转。**上限 180 秒**，且期间整轮对话被占住、用户插不进话，所以别拿它等人。\n· `background=true`（后台）：立即返回 `wait_id`，你可以继续做别的事；页面一变（或超时）你会收到一条通知消息。**等真人操作（扫码、手机确认、去别的设备处理）一律用这个**，超时可以给到几百秒。\n\n**超时不等于失败**：返回 `timed_out:true` 只是说这段时间内没动静。阻塞式超时了应当改用 `background=true` 再等，或者问用户一句，而不是原地重试。\n变化判定默认看「URL 变了」+「页面可见文字变了」（文字变化要连续两次采样一致才认，避免被页面上的时钟/轮播骗到）。知道具体元素时用 `selector_appears` / `selector_gone` 更准，例如等二维码节点消失。",
             "parameters": {
@@ -1153,6 +1171,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_screenshot": ["executor.browser"],
     "local_browser_press_key": ["executor.browser"],
     "local_browser_tabs": ["executor.browser"],
+    "local_browser_shared_tabs": ["executor.browser", "executor.browser.shared_tabs.v2"],
     "local_browser_windows": ["executor.browser"],
     "local_browser_window_conversations": ["executor.browser"],
     "local_browser_share_window": ["executor.browser"],
@@ -1230,6 +1249,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_screenshot",
         "local_browser_press_key",
         "local_browser_tabs",
+        "local_browser_shared_tabs",
         "local_browser_windows",
         "local_browser_window_conversations",
         "local_browser_share_window",

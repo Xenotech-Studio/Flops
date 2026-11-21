@@ -77,6 +77,7 @@ SHARED_TAB_PREFIX = "cobrowser:sharedtab"
 SHARED_CONV_PREFIX = "cobrowser:sharedconv"
 SHARED_DEVICE_PREFIX = "cobrowser:shareddev"
 SHARED_TOMBSTONE_PREFIX = "cobrowser:sharedtomb"
+SHARED_LEGACY_ALIAS_PREFIX = "cobrowser:sharedlegacy"
 
 
 def is_newtab_url(url: str) -> bool:
@@ -101,6 +102,11 @@ def _shared_device_key(user_id: str, device_id: str) -> str:
 
 def _shared_tombstone_key(user_id: str, tab_id: str) -> str:
     return f"{SHARED_TOMBSTONE_PREFIX}:{user_id}:{tab_id}"
+
+
+def _shared_legacy_alias_key(user_id: str, window_id: str) -> str:
+    """Permanent v1->v2 fence, not a cache."""
+    return f"{SHARED_LEGACY_ALIAS_PREFIX}:{user_id}:{window_id}"
 
 
 def is_newtab_id(window_id: str) -> bool:
@@ -328,10 +334,14 @@ def upsert_windows(
         pipe = redis_client.pipeline()
         try:
             alias = _migration_key(user_id, wid)
-            pipe.watch(_win_key(user_id, wid), alias)
-            if pipe.get(alias):
+            shared_alias = _shared_legacy_alias_key(user_id, wid)
+            pipe.watch(_win_key(user_id, wid), alias, shared_alias)
+            if pipe.get(alias) or pipe.get(shared_alias):
                 pipe.reset()
-                redis_client.expire(alias, TTL_SECONDS)
+                # The v2 alias intentionally never expires: an offline old
+                # client may keep reporting the old in-memory window forever.
+                if redis_client.get(alias):
+                    redis_client.expire(alias, TTL_SECONDS)
                 continue
             old = _load_record(pipe, user_id, wid, strict=True)
             old_convs: set[str] = set(_conv_ids_of(old)) if old else set()
@@ -838,6 +848,66 @@ def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, devic
     return _shared_public(tab)
 
 
+def migrate_legacy_window_to_shared(
+    redis_client: Any, user_id: str, conversation_id: str, window_id: str, device_id: str,
+) -> Dict[str, Any]:
+    """CAS one eligible v1 entity into one v2 tab without URL deduplication.
+
+    Equal URLs cannot prove equal browser sessions. Therefore this deliberately
+    never merges records; multi-conversation v1 records remain untouched.
+    """
+    cid, wid, did = _s(conversation_id), _s(window_id), _s(device_id)
+    if not redis_client or not _s(user_id) or not cid or not wid or not did:
+        return {"ok": False, "error": "invalid_request"}
+    key, alias = _win_key(user_id, wid), _shared_legacy_alias_key(user_id, wid)
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.watch(key, alias)
+        existing_id = _s(pipe.get(alias))
+        if existing_id:
+            loaded_tab = _load_shared_tab(pipe, user_id, existing_id, strict=True)
+            if loaded_tab is None:
+                return {"ok": False, "error": "retired"}
+            return {"ok": True, "already_migrated": True, "shared_tab": _shared_public(loaded_tab)}
+        rec = _load_record(pipe, user_id, wid, strict=True)
+        if not rec:
+            return {"ok": False, "error": "missing"}
+        if rec.get("special") == "newtab" or is_newtab_url(_s(rec.get("url"))):
+            return {"ok": False, "error": "default_page_not_migratable"}
+        if _s(rec.get("owner_conversation_id")) != cid or _s(rec.get("executor_id")) != did:
+            return {"ok": False, "error": "not_source_instance"}
+        if [_s(x) for x in cast("List[Any]", rec.get("shared_with") or []) if _s(x)]:
+            return {"ok": False, "error": "multi_conversation_requires_explicit_migration"}
+        now = int(time.time() * 1000)
+        tab_id = f"stab-legacy-{hashlib.sha256(wid.encode()).hexdigest()[:24]}"
+        tab: Dict[str, Any] = {
+            "shared_tab_id": tab_id, "conversation_id": cid, "canonical_url": _s(rec.get("url")),
+            "canonical_revision": 1, "generation": 1, "title": _s(rec.get("title")),
+            "created_at": int(rec.get("created_at") or now), "updated_at": now,
+            "instances": [{"instance_id": f"{tab_id}:inst-{secrets.token_hex(8)}", "device_id": did,
+                           "state": "requested", "last_known_url": _s(rec.get("url")),
+                           "last_known_title": _s(rec.get("title")), "last_seen_at": now}],
+        }
+        pipe.multi()
+        pipe.set(alias, tab_id)  # permanent anti-resurrection fence
+        _store_shared_tab(pipe, user_id, tab)
+        pipe.delete(key)
+        pipe.srem(_conv_key(user_id, cid), wid)
+        pipe.srem(_exec_key(user_id, did), wid)
+        pipe.execute()
+        return {"ok": True, "shared_tab": _shared_public(tab)}
+    except Exception:  # noqa: BLE001
+        logger.exception("migrate legacy cobrowser window failed")
+        return {"ok": False, "error": "storage_failed"}
+    finally:
+        try:
+            if pipe is not None:
+                pipe.reset()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def list_shared_tabs(redis_client: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
     cid = _s(conversation_id)
     if not redis_client or not _s(user_id) or not cid:
@@ -1044,6 +1114,7 @@ __all__ = [
     "normalize_record",
     "upsert_windows",
     "open_window",
+    "migrate_legacy_window_to_shared",
     "close_window",
     "remove_windows",
     "list_conversation_windows",

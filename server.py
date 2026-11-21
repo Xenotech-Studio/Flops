@@ -7308,6 +7308,34 @@ async def _cobrowser_push_shared_instance(user_id: str, device_id: str, tab: Dic
         logger.debug("shared cobrowser instance materialization skipped", exc_info=True)
 
 
+async def _cobrowser_adopt_legacy_shared_instance(user_id: str, device_id: str, window_id: str, tab: Dict[str, Any]) -> None:
+    """Tag the already-live v1 WebContentsView instead of opening a duplicate."""
+    raw_instances = tab.get("instances")
+    instances: List[Dict[str, Any]] = [cast(Dict[str, Any], item) for item in cast(List[Any], raw_instances)
+                                       if isinstance(item, dict)] if isinstance(raw_instances, list) else []
+    row: Optional[Dict[str, Any]] = next((item for item in instances if str(item.get("device_id") or "") == device_id), None)
+    if not isinstance(row, dict):
+        return
+    try:
+        await _send_run_tool_and_wait_stream(
+            user_id=user_id, device_id=device_id, task_id=uuid.uuid4().hex,
+            tool_name="local_browser_relay", arguments={"command": "sharedtab.adopt", "args": {
+                "legacyWindowId": window_id, "sharedTabId": tab.get("shared_tab_id"),
+                "generation": tab.get("generation"), "instanceId": row.get("instance_id"),
+                "ownerConversationId": tab.get("conversation_id"),
+            }}, stream_sink=None, timeout_seconds=10.0,
+            conversation_id=str(tab.get("conversation_id") or "") or None,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("shared legacy instance adoption skipped", exc_info=True)
+
+
+def _require_shared_tab_v2_executor(user_id: str, device_id: str) -> str:
+    """Resolve an online executor which actually advertises the v2 protocol."""
+    active = _cocoder_require_online_executor(user_id, device_id, "local_browser_shared_tabs")
+    return active
+
+
 @app.get("/api/cobrowser/shared_tabs")
 async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = Depends(get_current_user_id)):
     cid = str(conversation_id or "").strip()
@@ -7320,7 +7348,7 @@ async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = D
 @app.post("/api/cobrowser/shared_tabs/open")
 async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
     cid = str(body.get("conversation_id") or "").strip()
-    did = str(body.get("device_id") or "").strip()
+    did = _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
     url = str(body.get("url") or "").strip()
     if not cid or not did or not url:
         raise HTTPException(status_code=400, detail="conversation_id, device_id and url are required")
@@ -7334,7 +7362,7 @@ async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depend
 @app.post("/api/cobrowser/shared_tabs/instances/open")
 async def cobrowser_shared_instance_open(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
     tab_id = str(body.get("shared_tab_id") or "").strip()
-    did = str(body.get("device_id") or "").strip()
+    did = _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
     generation = int(body.get("generation") or 0)
     tab = await asyncio.to_thread(cobrowser_store.open_shared_instance, redis_client_user, user_id, tab_id, generation, did)
     if not tab:
@@ -7345,6 +7373,7 @@ async def cobrowser_shared_instance_open(body: Dict[str, Any], user_id: str = De
 
 @app.post("/api/cobrowser/shared_tabs/navigate")
 async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
     result = await asyncio.to_thread(
         cobrowser_store.navigate_shared_tab, redis_client_user, user_id,
         str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0),
@@ -7355,8 +7384,28 @@ async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Dep
     return result
 
 
+@app.post("/api/cobrowser/shared_tabs/migrate_legacy")
+async def cobrowser_shared_tab_migrate_legacy(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    """Migrate only the requesting v2 device's v1 entity; never URL-merge."""
+    cid = str(body.get("conversation_id") or "").strip()
+    did = _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
+    result = await asyncio.to_thread(
+        cobrowser_store.migrate_legacy_window_to_shared, redis_client_user, user_id, cid,
+        str(body.get("window_id") or "").strip(), did,
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "legacy migration rejected")
+    tab = result.get("shared_tab")
+    if isinstance(tab, dict):
+        asyncio.create_task(_cobrowser_adopt_legacy_shared_instance(
+            user_id, did, str(body.get("window_id") or ""), cast(Dict[str, Any], tab),
+        ))
+    return result
+
+
 @app.post("/api/cobrowser/shared_tabs/instances/close")
 async def cobrowser_shared_instance_close(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
     result = await asyncio.to_thread(
         cobrowser_store.close_shared_instance, redis_client_user, user_id,
         str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0), str(body.get("device_id") or ""),
@@ -7368,6 +7417,7 @@ async def cobrowser_shared_instance_close(body: Dict[str, Any], user_id: str = D
 
 @app.post("/api/cobrowser/shared_tabs/delete")
 async def cobrowser_shared_tab_delete(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
     result = await asyncio.to_thread(
         cobrowser_store.delete_shared_tab, redis_client_user, user_id,
         str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0),

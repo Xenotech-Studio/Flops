@@ -50,7 +50,7 @@ to materialize it. Return the shared tab and instance.
 
 ### `POST /api/cobrowser/shared_tabs/navigate`
 
-Body `{shared_tab_id, generation, base_revision, url, source:"explicit"}`.
+Body `{shared_tab_id, generation, base_revision, url, source:"explicit", device_id}`.
 CAS increments `canonical_revision`; `source` must be explicit. Automatic
 navigation reports only instance state and cannot change canonical URL.
 
@@ -61,14 +61,19 @@ instance. It never creates an instance and never deletes the shared tab.
 
 ### `POST /api/cobrowser/shared_tabs/delete`
 
-Body `{shared_tab_id, generation}`. Writes a durable tombstone and atomically
+Body `{shared_tab_id, generation, device_id}`. Writes a durable tombstone and atomically
 removes all instances/indexes. Every future stale instance write is rejected.
 
 ### legacy gate
 
-v1 `/windows/sync` records mapped to a deleted/migrated v2 tab are ignored.
-New v2 Desktop clients must use instance upserts carrying shared-tab generation;
-the server rejects a missing or stale generation for mapped v2 records.
+The real executor-presence capability `executor.browser.shared_tabs.v2` gates
+every v2 materialization and migration request; this is not an inferred app
+version. A migration is a CAS, one legacy window → one shared tab, and installs
+a non-expiring legacy alias. Subsequent v1 `/windows/sync` reports for that
+retired identity are ignored, including after v2 deletion. URL equality is
+never used to merge historical v1 windows (it cannot establish session
+equality). Multi-conversation v1 records remain unmigrated until a deliberate
+product migration exists.
 
 ## Implementation status (local source only)
 
@@ -80,7 +85,14 @@ the server rejects a missing or stale generation for mapped v2 records.
 - Implemented: shared-tab selection UI, in-memory blurred one-frame preview,
   explicit local open / remote control choices, canvas contain drawing and the
   matching pointer-coordinate transform.
-- Compatibility limitation to resolve before broad release: v1 clients do not
-  yet advertise an explicit migration capability, so server-side v1 writes can
-  only be denied after an installation-version gate is supplied by executor
-  presence. Do not remove the v1 routes until that rollout gate exists.
+- Implemented: real capability gate, idempotent device-scoped legacy migration
+  and permanent v1 anti-resurrection aliases. New UI creation is v2-only; an
+  unavailable local v2 executor is an explicit error, never a remote fallback.
+- Implemented: Agent `local_browser_shared_tabs` with explicit `device_id` and
+  create/list/open-local/close-local/delete semantics. It never changes Agent
+  routing to another device.
+- Navigation rule: address bar and Agent direct navigation are explicit; a
+  physical link click receives one publish budget. Redirects receive no second
+  budget, so OAuth/login redirect chains remain local. Electron does not expose
+  a universal authentication-redirect classification, hence the deliberate
+  conservative one-shot gesture rule.

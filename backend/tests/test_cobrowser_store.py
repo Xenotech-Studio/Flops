@@ -509,6 +509,36 @@ def test_reconciliation_does_not_treat_redis_failure_as_empty_meta():
     assert r.smembers(S._newtab_key(U)) == {b"newtab-0123456789abcdef"}
 
 
+def test_legacy_to_shared_migration_is_idempotent_and_fences_old_sync():
+    r = FakeRedis()
+    old = W("win-v1", "c-v2", url="https://example.com/private")
+    assert S.upsert_windows(r, U, EID, [old]) == 1
+    first = S.migrate_legacy_window_to_shared(r, U, "c-v2", EID + ":win-v1", EID)
+    assert first["ok"] and not first.get("already_migrated")
+    tab = first["shared_tab"]
+    assert tab["canonical_url"] == old["url"]
+    assert [x["device_id"] for x in tab["instances"]] == [EID]
+    again = S.migrate_legacy_window_to_shared(r, U, "c-v2", EID + ":win-v1", EID)
+    assert again["ok"] and again["already_migrated"]
+    # A stale offline v1 process cannot write the retired identity back.
+    assert S.upsert_windows(r, U, EID, [old]) == 0
+    assert S.get_window(r, U, EID + ":win-v1") is None
+    assert S.list_shared_tabs(r, U, "c-v2")[0]["shared_tab_id"] == tab["shared_tab_id"]
+
+
+def test_legacy_migration_never_merges_same_url_or_shared_v1_record():
+    r = FakeRedis()
+    a, b = W("a", "c-v2", url="https://same.example"), W("b", "c-v2", url="https://same.example")
+    assert S.upsert_windows(r, U, EID, [a, b]) == 2
+    assert S.migrate_legacy_window_to_shared(r, U, "c-v2", EID + ":a", EID)["ok"]
+    assert S.migrate_legacy_window_to_shared(r, U, "c-v2", EID + ":b", EID)["ok"]
+    assert len(S.list_shared_tabs(r, U, "c-v2")) == 2
+    shared = dict(W("shared", "c-v2"), shared_with=["other"])
+    S.upsert_windows(r, U, EID, [shared])
+    result = S.migrate_legacy_window_to_shared(r, U, "c-v2", EID + ":shared", EID)
+    assert result == {"ok": False, "error": "multi_conversation_requires_explicit_migration"}
+
+
 def test_real_redis_migration_cas_against_inflight_sync_and_navigation():
     """Exercise WATCH/MULTI on isolated Redis, including both directions of the race."""
     import shutil
@@ -572,6 +602,16 @@ def test_real_redis_migration_cas_against_inflight_sync_and_navigation():
         rec = S.list_conversation_windows(hooked, U, "navigate")[0]
         assert rec["url"] == navigated["url"] and rec["executor_id"] == EID
         assert not rec.get("special"), "a concurrently navigated real page must keep its device"
+
+        # v2 uses WATCH/MULTI as well: an out-of-order revision loses, and a
+        # stale offline instance cannot recreate a tombstoned tab.
+        tab = S.open_shared_tab(r, U, "v2-race", EID, "https://start.example")
+        assert tab
+        assert S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 1, "https://first.example", "explicit")["ok"]
+        stale = S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 1, "https://late.example", "explicit")
+        assert stale["error"] == "revision_conflict"
+        assert S.delete_shared_tab(r, U, tab["shared_tab_id"], 1)["ok"]
+        assert S.open_shared_instance(r, U, tab["shared_tab_id"], 1, "offline") is None
     finally:
         r.close()
         process.terminate()
