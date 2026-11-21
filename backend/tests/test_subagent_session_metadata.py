@@ -97,3 +97,41 @@ def test_agy_metadata_projects_model_and_falls_back_to_session_record_without_bl
     ))
     assert fallback['model'] == 'fallback-model'
     assert fallback['model_source'] == 'flops.subagent_session.model'
+
+
+def test_agy_executor_subagent_view_returns_normalized_agent_blocks_and_metadata():
+    redis = Mock()
+    redis.exists.return_value = True
+    redis.get.return_value = json.dumps({'capabilities': ['executor.agy.agent', 'executor.subagent.metadata.v1']})
+    dispatch = AsyncMock(return_value={
+        'ok': True, 'running': True, 'session_id': '50faaee9-257e-4648-af42-7bb29e0f328c',
+        'model': 'gemini-4-neon-high', 'prompt_preview': 'AGY prompt',
+        'content_source': 'agy.acp.live',
+        'blocks': [
+            {'type': 'thinking', 'content': 'Checking files'},
+            {'type': 'tool', 'tool_name': 'read_file', 'status': 'completed', 'arguments': '{"Path":"/a"}', 'result': {'stdout': 'ok', 'success': True}},
+            {'type': 'text', 'content': 'All done'},
+        ],
+    })
+    module = functions('server.py', ['get_executor_subagent_view', 'get_executor_subagent_metadata'], {
+        'app': SimpleNamespace(post=lambda *a, **kw: lambda f: f),
+        'Depends': lambda f: None, 'get_current_user_id': lambda: 'test-user',
+        'HTTPException': HTTPException, 'redis_client_user': redis,
+        '_resolve_executor_id': lambda *a: {'ok': True, 'device_id': 'test-device'},
+        '_executor_online_state': lambda data: {'online': True},
+        'SUBAGENT_TYPES': {'agy': {'capability': 'executor.agy.agent'}},
+        '_subagent_translate_to_executor': lambda tool, args: ('local_agy_agent_get_session', args),
+        '_send_run_tool_and_wait_stream': dispatch,
+    })
+    result = asyncio.run(module.get_executor_subagent_view(
+        'test-parent',
+        {'session_id': '50faaee9-257e-4648-af42-7bb29e0f328c', 'agent_type': 'agy', 'device_id': 'test-device'},
+        'test-user',
+    ))
+    assert result['ok'] is True
+    assert result['agent_type'] == 'agy'
+    assert result['running'] is True
+    assert result['content_source'] == 'agy.acp.live'
+    assert len(result['agent_blocks']) == 3
+    assert dispatch.call_args.kwargs['tool_name'] == 'local_agy_agent_get_session'
+    assert dispatch.call_args.kwargs['arguments']['mode'] == 'full'

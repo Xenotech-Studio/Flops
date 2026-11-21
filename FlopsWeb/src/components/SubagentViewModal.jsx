@@ -51,7 +51,7 @@ export default function SubagentViewModal({
   const bodyRef = useRef(null);
   const pendingAnchorRef = useRef(null);
 
-  const isExecutor = agentType === 'claude' || agentType === 'cursor' || agentType === 'codex';
+  const isExecutor = agentType === 'claude' || agentType === 'cursor' || agentType === 'codex' || agentType === 'agy';
 
   // flops 轮次拉取：beforeRoundIndex=null → 最近一轮（初始/刷新）；否则取该下标之前一轮（加载更早）。
   const fetchFlopsRound = useCallback(
@@ -261,8 +261,14 @@ export default function SubagentViewModal({
   if (!open) return null;
 
   const agentLabel =
-    agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : agentType === 'codex' ? 'Codex' : agentType === 'grok' ? 'Grok X 研究' : 'Flops';
+    agentType === 'claude' ? 'Claude' : agentType === 'cursor' ? 'Cursor' : agentType === 'codex' ? 'Codex' : agentType === 'agy' ? 'Antigravity CLI' : agentType === 'grok' ? 'Grok X 研究' : 'Flops';
   const running = isExecutor ? Boolean(data && data.running) : Boolean(data && data.is_running);
+  const emptyWorkMessage = {
+    acp_disconnected_empty: 'ACP 连接已断开，未收到可展示的工作内容。',
+    running_no_events_yet: `${agentLabel} 正在运行，尚未收到可展示的工作事件。`,
+    provider_no_work_events: '本次会话未记录可展示的思考、工具调用或正文（上游未提供）。',
+    empty_history: '本次会话暂无可展示的历史工作内容。',
+  }[String(data?.empty_reason || '').trim()] || (running ? `${agentLabel} 正在运行，尚未收到可展示的工作内容。` : '暂无消息。');
   const sidShort = String(targetSessionId || '').slice(0, 8);
   const subtitleParts = [];
   if (sidShort) subtitleParts.push(`会话 ${sidShort}`);
@@ -373,11 +379,14 @@ export default function SubagentViewModal({
                   submittingAuthorizationId={null}
                   hideEmptyPlaceholder
                 />
+                {isExecutor && data && (!Array.isArray(data.agent_blocks) || data.agent_blocks.length === 0) && (data.empty_reason || running) ? (
+                  <div className="subagent-view-state">{emptyWorkMessage}</div>
+                ) : null}
                 </div>
               </ToolCardDiagContext.Provider>
             </ConversationIdContext.Provider>
           ) : !error ? (
-            <div className="subagent-view-state">暂无消息。</div>
+            <div className="subagent-view-state">{emptyWorkMessage}</div>
           ) : null}
         </div>
       </div>

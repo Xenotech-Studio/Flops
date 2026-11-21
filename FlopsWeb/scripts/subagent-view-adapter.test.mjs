@@ -8,12 +8,14 @@ const {JSDOM}=require('jsdom'),{build}=require('esbuild');
 const bundle=(await build({stdin:{contents:`
 import React,{act} from 'react';import{createRoot}from'react-dom/client';
 import Modal from './src/components/SubagentViewModal.jsx';
+import TaskEventCard from './src/components/TaskEventCard.jsx';
 import{AuthProvider}from'./src/userSystem/app/index.js';import{DisplaySettingsProvider}from'./src/context/DisplaySettingsContext.jsx';
 import * as adapter from './src/utils/subagentViewAdapter.js';
 import ToolBlockRenderer from './src/flops-chat-ui/ToolBlock/ToolBlockRenderer.jsx';
 window.adapter=adapter;window.IS_REACT_ACT_ENVIRONMENT=true;const r=createRoot(document.getElementById('root'));
 const auth=()=>({});const wire=async()=> 'fixture-parent-wire';const noop=()=>{};
 window.render=async props=>{await act(()=>r.render(<AuthProvider><DisplaySettingsProvider><Modal open parentConversationId="fixture-parent" targetSessionId="fixture-child" getAuthHeaders={auth} makeKConvWire={wire} onClose={noop} onOpenConversation={noop} {...props}/></DisplaySettingsProvider></AuthProvider>));await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});};
+window.renderTaskEvent=async props=>{await act(()=>r.render(<AuthProvider><DisplaySettingsProvider><TaskEventCard {...props}/></DisplaySettingsProvider></AuthProvider>));};
 window.card=block=>act(()=>r.render(<ToolBlockRenderer block={block} cardKey="fixture" toolCardViewMode={{}} setToolCardMode={noop}/>));
 window.flush=act;window.unmount=()=>act(()=>r.unmount());
 `,resolveDir:root,loader:'jsx'},bundle:true,write:false,format:'iife',jsx:'automatic',alias:{'@':root+'src','@flops/overlay-events':root+'src/flowtask-core/ui/overlay/overlayEvents.js'},loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"test"'},plugins:[{name:'unused-attachment-preview',setup(b){b.onResolve({filter:/AttachmentPreviewModal\.jsx$/},()=>({path:'preview',namespace:'unused'}));b.onLoad({filter:/.*/,namespace:'unused'},()=>({contents:'export default () => null'}));}}]})).outputFiles[0].text;
@@ -68,18 +70,37 @@ test('actual inclusive ticks are shown once; aggregate fallback belongs only to 
  for(const u of [{cost_status:'unknown',cost_in_usd_ticks:0},{cost_status:'final',cost_in_usd_ticks:null}])assert(!x.w.adapter.researchUsageDisplay(u,false).usageHint.includes('$0'));
  assert.match(x.w.adapter.researchUsageDisplay(null,false).usageHoverTitle,/不保证上游停费/);});
 test('native adapter keeps actual blocks without manufacturing enclosing subagent tool',t=>{const x=setup(t);const block={type:'tool',tool_name:'Read',status:'completed',arguments:'{"file_path":"/fixture"}',result:'Actual result'};
- for(const agentType of ['codex','claude','cursor']){const rows=x.w.adapter.adaptSubagentView({agentType,data:{agent_blocks:[{type:'thinking',content:'Summary'},block,{type:'text',content:'Answer'}],prompt_preview:'Only a preview'}});assert.equal(rows.length,2);assert.equal(rows[1].blocks[1].tool_name,'Read');assert.equal(rows[1].blocks[1].result,'Actual result');assert(!JSON.stringify(rows).includes('subagent_start'));assert.equal(rows[0].content,'任务预览：\nOnly a preview');}});
+ for(const agentType of ['codex','claude','cursor','agy']){const rows=x.w.adapter.adaptSubagentView({agentType,data:{agent_blocks:[{type:'thinking',content:'Summary'},block,{type:'text',content:'Answer'}],prompt_preview:'Only a preview'}});assert.equal(rows.length,2);assert.equal(rows[1].blocks[1].tool_name,'Read');assert.equal(rows[1].blocks[1].result,'Actual result');assert(!JSON.stringify(rows).includes('subagent_start'));assert.equal(rows[0].content,'任务预览：\nOnly a preview');}});
 test('locked projection always empty even when stale plaintext is present',t=>{const x=setup(t);assert.equal(adapt(x,[assistant()],{status:'needs_authorization'}).length,0);});
 test('hosted names cannot invoke local custom cards or local completion side effects',async t=>{const x=setup(t);let changed=0;x.w.addEventListener('flowdocDocTreeChanged',()=>changed++);
  const b={type:'tool',execution:'server',tool_name:'doc_delete',status:'running',provider_activity:{}};await x.w.card(b);await x.w.card({...b,status:'completed'});assert.equal(changed,0);assert.match(x.text(),/供应商托管/);assert(!/args:|执行端/.test(x.text()));
  await x.w.flush(()=>x.w.document.querySelector('.tool-card').dispatchEvent(new x.w.MouseEvent('contextmenu',{bubbles:true})));const menu=[...x.w.document.querySelectorAll('[role=menuitem]')];assert(menu.find(n=>n.textContent==='复制调用参数 JSON').disabled);assert(menu.find(n=>n.textContent==='复制返回结果 JSON').disabled);});
-for(const agentType of ['grok','flops','codex','claude'])test(`${agentType} actual modal uses common messages, thinking and tool renderer`,async t=>{const x=setup(t);
- if(['codex','claude'].includes(agentType))x.reply={ok:true,running:false,agent_blocks:[{type:'thinking',content:'Native summary'},{type:'tool',tool_name:'Read',status:'completed',arguments:'{"file_path":"/fixture"}',result:'Actual file'},{type:'text',content:'**Fixture result**'}]};
+for(const agentType of ['grok','flops','codex','claude','agy'])test(`${agentType} actual modal uses common messages, thinking and tool renderer`,async t=>{const x=setup(t);
+ if(['codex','claude','agy'].includes(agentType))x.reply={ok:true,running:false,agent_blocks:[{type:'thinking',content:'Native summary'},{type:'tool',tool_name:'Read',status:'completed',arguments:'{"file_path":"/fixture"}',result:'Actual file'},{type:'text',content:'**Fixture result**'}]};
  else if(agentType==='flops')x.reply.messages_full[1]={role:'assistant',content:'**Fixture result**',tool_calls:[{id:'read-fixture',function:{name:'Read',arguments:'{}'}}]};
  await x.w.render({agentType,deviceId:'fixture-device',cwd:'/fixture'});assert(x.w.document.querySelector('.assistant-bubble'));assert(x.w.document.querySelector('.tool-card'));assert(x.w.document.querySelector('strong'));assert(!x.w.document.querySelector('.x-research-usage'));assert.equal(x.w.document.querySelectorAll('.subagent-view-modal-body > .cursor-agent-card.cursor-agent-card-body').length,1);assert.equal(x.w.document.querySelectorAll('.cursor-agent-card').length,1);
  if(agentType==='grok'){assert(x.w.document.querySelector('.thinking-block'));await x.click('研究过程摘要');assert.match(x.text(),/Fixture summary/);assert(x.w.document.querySelector('.markdown-usage-inline'));assert.equal(x.w.document.querySelectorAll('a[href="'+source+'"]').length,1);const request=x.calls.find(c=>c.path.endsWith('/subagent_view'));assert.equal(request.body.agent_type,'grok');assert.equal(request.body.k_conv_wire,'fixture-parent-wire');assert(!request.body.device_id&&!request.body.cwd);assert(!x.calls.some(c=>c.path.includes('executor_subagent_view')));assert(!x.w.document.querySelector('[aria-label="打开原对话"]'));}
  if(agentType==='flops')assert(x.w.document.querySelector('[aria-label="打开原对话"]'));
- if(['codex','claude'].includes(agentType)){const request=x.calls.find(c=>c.path.endsWith('/executor_subagent_view'));assert.equal(request.body.device_id,'fixture-device');assert.equal(request.body.cwd,'/fixture');}
+ if(['codex','claude','agy'].includes(agentType)){const request=x.calls.find(c=>c.path.endsWith('/executor_subagent_view'));assert.equal(request.body.agent_type,agentType);assert.equal(request.body.device_id,'fixture-device');assert.equal(request.body.cwd,'/fixture');assert(!x.w.document.querySelector('[aria-label="打开原对话"]'));}
+ if(agentType==='agy'){assert.match(x.text(),/Antigravity CLI 子对话/);assert(x.w.document.querySelector('.thinking-block'));}
+});
+test('AGY modal shows honest empty states for live no-events and disconnected history, and TaskEventCard exposes 查看对话',async t=>{const x=setup(t);
+ x.reply={ok:true,running:false,prompt_preview:'核查目标',agent_blocks:[],empty_reason:'acp_disconnected_empty'};
+ await x.w.render({agentType:'agy',deviceId:'fixture-device',cwd:'/fixture'});
+ assert.match(x.text(),/Antigravity CLI 子对话/);
+ assert.match(x.text(),/核查目标/);
+ assert.match(x.text(),/ACP 连接已断开，未收到可展示的工作内容/);
+ const opened=[];
+ await x.w.renderTaskEvent({
+  taskEvent:{kind:'subagent_done',subagent_kind:'agy',session_id:'agy-sid-1',device_id:'fixture-device',cwd:'/fixture',status:'exited',exit_code:0,agent_ok:true,result_text:'AGY 结论'},
+  onOpenSubagentView:payload=>opened.push(payload),
+ });
+ const btn=x.w.document.querySelector('[aria-label="查看对话"]');
+ assert(btn,'AGY TaskEventCard must render 查看对话 button');
+ await x.w.flush(()=>btn.click());
+ assert.equal(opened.length,1);
+ assert.equal(opened[0].agentType,'agy');
+ assert.equal(opened[0].sessionId,'agy-sid-1');
 });
 test('polling errors preserve visible content but authorization failure clears it',async t=>{const x=setup(t);x.reply={...x.reply,is_running:true,execution_status:'running'};await x.w.render({agentType:'grok'});x.code=503;x.reply={detail:'Transient fixture'};await x.poll();assert.match(x.text(),/Transient fixture/);assert.match(x.text(),/Fixture result/);
  x.code=200;x.reply={success:true,is_running:true,execution_status:'running',messages_full:[assistant({content:'Updated fixture'})]};await x.click('刷新');assert.match(x.text(),/Updated fixture/);

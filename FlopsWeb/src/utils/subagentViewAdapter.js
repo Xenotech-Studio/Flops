@@ -1,7 +1,7 @@
 import { rawMessagesToLocal } from './messageTransform.js';
 import { safeHostedArguments, safeHostedResult } from '../flops-chat-ui/ToolBlock/hostedToolDisplay.js';
 
-const NATIVE_TYPES = new Set(['codex', 'claude', 'cursor']);
+const NATIVE_TYPES = new Set(['codex', 'claude', 'cursor', 'agy']);
 const TOOL_STATUS = { completed: 'completed', done: 'completed', in_progress: 'running', searching: 'running', interpreting: 'running', failed: 'failed', incomplete: 'incomplete', cancelled: 'cancelled' };
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
 
