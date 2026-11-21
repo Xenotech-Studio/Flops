@@ -7371,8 +7371,27 @@ async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depend
     tab = await asyncio.to_thread(cobrowser_store.open_shared_tab, redis_client_user, user_id, cid, did, url)
     if not tab:
         raise HTTPException(status_code=409, detail="could not create shared tab")
+    # A user-created tab is the conversation's new active identity.  The tab
+    # and its first instance were already committed above; select with CAS so
+    # a concurrent real click wins rather than being overwritten by this
+    # asynchronous creation response.
+    selection: Optional[Dict[str, Any]] = None
+    for _attempt in range(2):
+        current = await asyncio.to_thread(cobrowser_store.get_shared_selection, redis_client_user, user_id, cid)
+        selected = await asyncio.to_thread(
+            cobrowser_store.select_shared_tab, redis_client_user, user_id, cid,
+            str(tab.get("shared_tab_id") or ""), int(current.get("revision") or 0),
+        )
+        if selected.get("ok"):
+            candidate = selected.get("selection")
+            selection = cast("Dict[str, Any]", candidate) if isinstance(candidate, dict) else None
+            break
+        if selected.get("error") != "selection_conflict":
+            break
+    if selection is not None:
+        await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, selection)
     asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
-    return {"ok": True, "shared_tab": tab}
+    return {"ok": True, "shared_tab": tab, "selection": selection}
 
 
 @app.post("/api/cobrowser/shared_tabs/instances/open")
