@@ -78,6 +78,7 @@ SHARED_CONV_PREFIX = "cobrowser:sharedconv"
 SHARED_DEVICE_PREFIX = "cobrowser:shareddev"
 SHARED_TOMBSTONE_PREFIX = "cobrowser:sharedtomb"
 SHARED_LEGACY_ALIAS_PREFIX = "cobrowser:sharedlegacy"
+SHARED_ACTIVE_PREFIX = "cobrowser:sharedactive"
 
 
 def is_newtab_url(url: str) -> bool:
@@ -107,6 +108,10 @@ def _shared_tombstone_key(user_id: str, tab_id: str) -> str:
 def _shared_legacy_alias_key(user_id: str, window_id: str) -> str:
     """Permanent v1->v2 fence, not a cache."""
     return f"{SHARED_LEGACY_ALIAS_PREFIX}:{user_id}:{window_id}"
+
+
+def _shared_active_key(user_id: str, conversation_id: str) -> str:
+    return f"{SHARED_ACTIVE_PREFIX}:{user_id}:{conversation_id}"
 
 
 def is_newtab_id(window_id: str) -> bool:
@@ -932,6 +937,59 @@ def list_shared_tabs(redis_client: Any, user_id: str, conversation_id: str) -> L
     return sorted(rows, key=lambda row: (int(row.get("created_at") or 0), str(row.get("shared_tab_id") or "")))
 
 
+def get_shared_selection(redis_client: Any, user_id: str, conversation_id: str) -> Dict[str, Any]:
+    """Conversation-level selected shared identity, never a device instance."""
+    cid = _s(conversation_id)
+    if not redis_client or not _s(user_id) or not cid:
+        return {"shared_tab_id": "", "revision": 0}
+    value: Dict[str, Any] = {}
+    try:
+        raw = redis_client.get(_shared_active_key(user_id, cid))
+        parsed: Any = json.loads(raw) if raw else {}
+        if isinstance(parsed, dict):
+            value = cast("Dict[str, Any]", parsed)
+    except Exception:  # noqa: BLE001
+        pass
+    tab_id = _s(value.get("shared_tab_id"))
+    if tab_id and not _load_shared_tab(redis_client, user_id, tab_id):
+        return {"shared_tab_id": "", "revision": int(value.get("revision") or 0)}
+    return {"shared_tab_id": tab_id, "revision": int(value.get("revision") or 0)}
+
+
+def select_shared_tab(redis_client: Any, user_id: str, conversation_id: str, shared_tab_id: str, base_revision: int) -> Dict[str, Any]:
+    """CAS selection so delayed polls/events cannot overwrite a newer click."""
+    cid, tab_id = _s(conversation_id), _s(shared_tab_id)
+    if not redis_client or not _s(user_id) or not cid:
+        return {"ok": False, "error": "invalid_request"}
+    key = _shared_active_key(user_id, cid)
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.watch(key)
+        current = get_shared_selection(pipe, user_id, cid)
+        current_revision = int(current.get("revision") or 0)
+        if int(base_revision) != current_revision:
+            return {"ok": False, "error": "selection_conflict", "selection": current}
+        if tab_id:
+            tab = _load_shared_tab(pipe, user_id, tab_id, strict=True)
+            if not tab or _s(tab.get("conversation_id")) != cid:
+                return {"ok": False, "error": "missing"}
+        selection = {"shared_tab_id": tab_id, "revision": current_revision + 1}
+        pipe.multi()
+        pipe.set(key, json.dumps(selection, ensure_ascii=False))
+        pipe.execute()
+        return {"ok": True, "selection": selection}
+    except Exception:  # noqa: BLE001
+        logger.exception("select shared tab failed")
+        return {"ok": False, "error": "storage_failed"}
+    finally:
+        try:
+            if pipe is not None:
+                pipe.reset()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def open_shared_instance(redis_client: Any, user_id: str, shared_tab_id: str, generation: int, device_id: str) -> Optional[Dict[str, Any]]:
     """Add an instance only after an explicit local-open action."""
     tab_id, did = _s(shared_tab_id), _s(device_id)
@@ -1115,6 +1173,8 @@ __all__ = [
     "upsert_windows",
     "open_window",
     "migrate_legacy_window_to_shared",
+    "get_shared_selection",
+    "select_shared_tab",
     "close_window",
     "remove_windows",
     "list_conversation_windows",

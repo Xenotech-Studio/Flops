@@ -149,6 +149,39 @@ def test_shared_tab_revision_and_tombstone_reject_stale_offline_reopen():
     assert S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 2, "https://resurrect.example", "explicit")["error"] == "deleted"
 
 
+def test_shared_selection_is_conversation_wide_cas_and_never_creates_instance():
+    r = FakeRedis()
+    first = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
+    second = S.open_shared_tab(r, U, "conv", "win", "https://example.test/b")
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 0}
+    selected = S.select_shared_tab(r, U, "conv", first["shared_tab_id"], 0)
+    assert selected["ok"] and selected["selection"] == {"shared_tab_id": first["shared_tab_id"], "revision": 1}
+    # A delayed click/poll cannot replace the newer selection.
+    late = S.select_shared_tab(r, U, "conv", second["shared_tab_id"], 0)
+    assert late["error"] == "selection_conflict"
+    assert len(S.list_shared_tabs(r, U, "conv")[0]["instances"]) == 1
+    cleared = S.select_shared_tab(r, U, "conv", "", 1)
+    assert cleared["selection"] == {"shared_tab_id": "", "revision": 2}
+
+
+def test_shared_selection_endpoints_expose_one_workspace_identity_without_executor_gate():
+    """Selection is workspace presentation, not a browser command or instance open."""
+    import asyncio
+    import pytest
+
+    r = FakeRedis()
+    tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
+    select, _, error = _endpoint("cobrowser_shared_tab_select", r)
+    listing, _, _ = _endpoint("cobrowser_shared_tabs_list", r)
+    result = asyncio.run(select({"conversation_id": "conv", "shared_tab_id": tab["shared_tab_id"], "base_revision": 0}, U))
+    assert result["selection"]["shared_tab_id"] == tab["shared_tab_id"]
+    assert asyncio.run(listing("conv", U))["shared_selection"] == result["selection"]
+    with pytest.raises(error) as ex:
+        asyncio.run(select({"conversation_id": "conv", "shared_tab_id": tab["shared_tab_id"], "base_revision": 0}, U))
+    assert ex.value.status_code == 409
+    assert len(S.list_shared_tabs(r, U, "conv")[0]["instances"]) == 1
+
+
 def test_adjacent_creation_order_and_idempotent_sync():
     r = FakeRedis()
     original = [S.open_window(r, U, EID, 'probe', 'https://example.com') for _ in range(5)]

@@ -7342,7 +7342,20 @@ async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = D
     if not cid:
         raise HTTPException(status_code=400, detail="conversation_id is required")
     rows = await asyncio.to_thread(cobrowser_store.list_shared_tabs, redis_client_user, user_id, cid)
-    return {"ok": True, "shared_tabs": rows}
+    selection = await asyncio.to_thread(cobrowser_store.get_shared_selection, redis_client_user, user_id, cid)
+    return {"ok": True, "shared_tabs": rows, "shared_selection": selection}
+
+
+@app.post("/api/cobrowser/shared_tabs/select")
+async def cobrowser_shared_tab_select(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    cid = str(body.get("conversation_id") or "").strip()
+    result = await asyncio.to_thread(
+        cobrowser_store.select_shared_tab, redis_client_user, user_id, cid,
+        str(body.get("shared_tab_id") or ""), int(body.get("base_revision") or 0),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "shared selection rejected")
+    return result
 
 
 @app.post("/api/cobrowser/shared_tabs/open")
