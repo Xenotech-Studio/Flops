@@ -7462,6 +7462,41 @@ async def cobrowser_shared_tab_delete(body: Dict[str, Any], user_id: str = Depen
     return result
 
 
+@app.post("/api/cobrowser/shared_tabs/delete_batch")
+async def cobrowser_shared_tab_delete_batch(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    """Delete a frozen, bounded same-conversation snapshot without relay floods."""
+    cid = str(body.get("conversation_id") or "").strip()
+    targets = body.get("targets")
+    if not cid or not isinstance(targets, list):
+        raise HTTPException(status_code=400, detail="conversation_id and targets are required")
+    raw_targets = cast("List[object]", targets)
+    if any(not isinstance(row, dict) for row in raw_targets):
+        raise HTTPException(status_code=400, detail="targets must contain objects")
+    batch_targets = cast("List[Dict[str, Any]]", targets)
+    result = await asyncio.to_thread(cobrowser_store.delete_shared_tabs_batch, redis_client_user, user_id, cid, batch_targets)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "shared tab batch delete rejected")
+    selection = result.get("shared_selection")
+    if isinstance(selection, dict):
+        await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, cast("Dict[str, Any]", selection))
+    by_device: Dict[str, List[Dict[str, Any]]] = {}
+    raw_instances = result.get("instances")
+    instance_rows = cast("List[Dict[str, Any]]", raw_instances) if isinstance(raw_instances, list) else []
+    for row in instance_rows:
+        did = str(row.get("device_id") or "")
+        tab_id = str(row.get("shared_tab_id") or "")
+        generation = int(row.get("generation") or 0)
+        if did and tab_id and generation:
+            by_device.setdefault(did, []).append({"sharedTabId": tab_id, "generation": generation})
+    for did, entries in by_device.items():
+        asyncio.create_task(_send_run_tool_and_wait_stream(
+            user_id=user_id, device_id=did, task_id=uuid.uuid4().hex,
+            tool_name="local_browser_relay", arguments={"command": "sharedtab.reap_many", "args": {"tabs": entries}},
+            stream_sink=None, timeout_seconds=10.0, conversation_id=None,
+        ))
+    return result
+
+
 @app.post("/api/cobrowser/windows/close")
 async def cobrowser_windows_close(
     body: Dict[str, Any],

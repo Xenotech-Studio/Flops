@@ -175,6 +175,26 @@ def test_deleting_selected_shared_tab_advances_and_clears_workspace_selection():
     assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 2}
 
 
+def test_shared_batch_delete_is_bounded_deduplicated_and_conversation_scoped():
+    r = FakeRedis()
+    first = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
+    second = S.open_shared_tab(r, U, "conv", "win", "https://example.test/b")
+    foreign = S.open_shared_tab(r, U, "other", "mac", "https://example.test/c")
+    assert first and second and foreign
+    targets = [
+        {"shared_tab_id": first["shared_tab_id"], "generation": first["generation"]},
+        {"shared_tab_id": first["shared_tab_id"], "generation": first["generation"]},
+        {"shared_tab_id": second["shared_tab_id"], "generation": second["generation"]},
+    ]
+    deleted = S.delete_shared_tabs_batch(r, U, "conv", targets)
+    assert deleted["ok"] and deleted["deleted_count"] == 2
+    assert len(deleted["instances"]) == 2
+    assert S.list_shared_tabs(r, U, "conv") == []
+    assert len(S.list_shared_tabs(r, U, "other")) == 1
+    rejected = S.delete_shared_tabs_batch(r, U, "conv", [{"shared_tab_id": foreign["shared_tab_id"], "generation": 1}])
+    assert rejected["error"] == "wrong_conversation"
+
+
 def test_shared_selection_endpoints_expose_one_workspace_identity_without_executor_gate():
     """Selection is workspace presentation, not a browser command or instance open."""
     import asyncio
@@ -208,6 +228,25 @@ def test_shared_delete_endpoint_is_user_authenticated_not_requester_capability_g
     assert S.list_shared_tabs(r, U, "conv") == []
     assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 2}
     assert ("cobrowser_shared_selection", (U, "conv", {"shared_tab_id": "", "revision": 2})) in pushed
+
+
+def test_shared_batch_delete_endpoint_coalesces_reaps_by_device():
+    import asyncio
+
+    r = FakeRedis()
+    first = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/a")
+    second = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/b")
+    assert first and second
+    endpoint, pushed, _ = _endpoint("cobrowser_shared_tab_delete_batch", r)
+    result = asyncio.run(endpoint({"conversation_id": "conv", "targets": [
+        {"shared_tab_id": first["shared_tab_id"], "generation": 1},
+        {"shared_tab_id": second["shared_tab_id"], "generation": 1},
+    ]}, U))
+    assert result["deleted_count"] == 2
+    assert S.list_shared_tabs(r, U, "conv") == []
+    relay = next(call for call in pushed if call[0] == "relay")
+    assert relay[2]["device_id"] == "mac"
+    assert len(relay[2]["arguments"]["args"]["tabs"]) == 2
 
 
 def test_adjacent_creation_order_and_idempotent_sync():
@@ -519,7 +558,8 @@ def _endpoint(name, redis):
             self.status_code = status_code
             super().__init__(detail)
 
-    async def no_relay(*_args, **_kwargs):
+    async def no_relay(*args, **kwargs):
+        calls.append(("relay", args, kwargs))
         return None
 
     namespace = {

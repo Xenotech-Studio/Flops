@@ -59,7 +59,7 @@ import logging
 import re
 import secrets
 import time
-from typing import Any, Dict, Iterable, List, Optional, cast
+from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
 
 logger = logging.getLogger(__name__)
 
@@ -1122,6 +1122,57 @@ def delete_shared_tab(redis_client: Any, user_id: str, shared_tab_id: str, gener
         return {"ok": False, "error": "storage_failed"}
 
 
+def delete_shared_tabs_batch(
+    redis_client: Any, user_id: str, conversation_id: str, targets: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Bounded, snapshot-based delete for one workspace's shared identities.
+
+    Validate the whole request before changing anything so a stale or foreign
+    identity cannot turn a contextual batch action into a cross-conversation
+    partial delete.  Individual tombstones remain the authoritative fence.
+    """
+    cid = _s(conversation_id)
+    if not redis_client or not _s(user_id) or not cid:
+        return {"ok": False, "error": "invalid_request"}
+    unique: List[Tuple[str, int]] = []
+    seen: set[str] = set()
+    for row in targets:
+        tab_id = _s(row.get("shared_tab_id"))
+        if not tab_id or tab_id in seen:
+            continue
+        seen.add(tab_id)
+        unique.append((tab_id, int(row.get("generation") or 0)))
+    if not unique or len(unique) > 100:
+        return {"ok": False, "error": "invalid_batch_size"}
+    for tab_id, generation in unique:
+        tab = _load_shared_tab(redis_client, user_id, tab_id)
+        if tab is None:
+            if not redis_client.get(_shared_tombstone_key(user_id, tab_id)):
+                return {"ok": False, "error": "missing"}
+            continue
+        if _s(tab.get("conversation_id")) != cid:
+            return {"ok": False, "error": "wrong_conversation"}
+        if int(tab.get("generation") or 0) != generation:
+            return {"ok": False, "error": "stale_generation"}
+    instances: List[Dict[str, Any]] = []
+    selection: Optional[Dict[str, Any]] = None
+    deleted = 0
+    for tab_id, generation in unique:
+        result = delete_shared_tab(redis_client, user_id, tab_id, generation)
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("error") or "delete_rejected"}
+        if result.get("deleted"):
+            deleted += 1
+        rows = result.get("instances")
+        if isinstance(rows, list):
+            instance_rows = cast("List[Dict[str, Any]]", rows)
+            instances.extend({**row, "shared_tab_id": tab_id, "generation": generation} for row in instance_rows)
+        if isinstance(result.get("shared_selection"), dict):
+            selection = cast("Dict[str, Any]", result["shared_selection"])
+    return {"ok": True, "deleted_count": deleted, "instances": instances, "shared_selection": selection,
+            "conversation_id": cid}
+
+
 def clear_conversation(redis_client: Any, user_id: str, conversation_id: str) -> int:
     """对话永久删除：把**只属于该对话**的窗口记录删掉；被其它对话共享的只摘引用。"""
     if not redis_client or not _s(user_id) or not _s(conversation_id):
@@ -1185,6 +1236,7 @@ __all__ = [
     "upsert_windows",
     "open_window",
     "migrate_legacy_window_to_shared",
+    "delete_shared_tabs_batch",
     "get_shared_selection",
     "select_shared_tab",
     "close_window",
