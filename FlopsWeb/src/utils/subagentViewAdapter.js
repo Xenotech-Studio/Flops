@@ -1,5 +1,6 @@
 import { rawMessagesToLocal } from './messageTransform.js';
 import { safeHostedArguments, safeHostedResult } from '../flops-chat-ui/ToolBlock/hostedToolDisplay.js';
+import { resolveSubagentThinkingClosed } from '../flops-chat-ui/utils/thinkingBlockState.js';
 
 const NATIVE_TYPES = new Set(['codex', 'claude', 'cursor', 'agy']);
 const TOOL_STATUS = { completed: 'completed', done: 'completed', in_progress: 'running', searching: 'running', interpreting: 'running', failed: 'failed', incomplete: 'incomplete', cancelled: 'cancelled' };
@@ -101,14 +102,21 @@ function researchMessages(raw, data) {
 export function adaptSubagentView({ agentType, data, rawMessages }) {
   if (!data || data.status === 'needs_authorization') return [];
   if (NATIVE_TYPES.has(agentType)) {
-    const blocks = (Array.isArray(data.agent_blocks) ? data.agent_blocks : []).flatMap(block => {
+    const filtered = (Array.isArray(data.agent_blocks) ? data.agent_blocks : []).flatMap(block => {
       if (!block || typeof block !== 'object') return [];
       if (block.type === 'tool' || block.tool_name) return [{ ...block }];
       if (typeof block.content !== 'string' || !block.content.trim()) return [];
-      return [{ ...block, type: block.type === 'thinking' ? 'thinking' : 'text',
-        ...(block.type === 'thinking' ? { closed: block.closed ?? !data.running, preserveVisibility: true } : {}),
-      }];
+      return [{ ...block, type: block.type === 'thinking' ? 'thinking' : 'text' }];
     });
+    const blocks = filtered.map((block, index) => (
+      block.type === 'thinking'
+        ? {
+            ...block,
+            closed: resolveSubagentThinkingClosed(filtered, index, Boolean(data.running)),
+            preserveVisibility: block.preserveVisibility ?? true,
+          }
+        : block
+    ));
     const preview = typeof data.prompt_preview === 'string' && data.prompt_preview.trim()
       ? [{ role: 'user', content: `任务预览：\n${data.prompt_preview}` }] : [];
     return [...preview, ...(blocks.length ? [{ role: 'assistant', blocks, content: '' }] : [])];

@@ -82,7 +82,36 @@ for(const agentType of ['grok','flops','codex','claude','agy'])test(`${agentType
  if(agentType==='grok'){assert(x.w.document.querySelector('.thinking-block'));await x.click('研究过程摘要');assert.match(x.text(),/Fixture summary/);assert(x.w.document.querySelector('.markdown-usage-inline'));assert.equal(x.w.document.querySelectorAll('a[href="'+source+'"]').length,1);const request=x.calls.find(c=>c.path.endsWith('/subagent_view'));assert.equal(request.body.agent_type,'grok');assert.equal(request.body.k_conv_wire,'fixture-parent-wire');assert(!request.body.device_id&&!request.body.cwd);assert(!x.calls.some(c=>c.path.includes('executor_subagent_view')));assert(!x.w.document.querySelector('[aria-label="打开原对话"]'));}
  if(agentType==='flops')assert(x.w.document.querySelector('[aria-label="打开原对话"]'));
  if(['codex','claude','agy'].includes(agentType)){const request=x.calls.find(c=>c.path.endsWith('/executor_subagent_view'));assert.equal(request.body.agent_type,agentType);assert.equal(request.body.device_id,'fixture-device');assert.equal(request.body.cwd,'/fixture');assert(!x.w.document.querySelector('[aria-label="打开原对话"]'));}
- if(agentType==='agy'){assert.match(x.text(),/Antigravity CLI 子对话/);assert(x.w.document.querySelector('.thinking-block'));}
+ if(agentType==='agy'){assert.match(x.text(),/Antigravity CLI 子对话/);const tb=x.w.document.querySelector('.thinking-block');assert(tb);assert(tb.classList.contains('closed'));assert.equal(tb.querySelector('.thinking-block-body'),null);await x.w.flush(()=>tb.querySelector('.thinking-block-toggle').click());assert.match(tb.querySelector('.thinking-block-body').textContent,/Native summary/);}
+});
+test('AGY Web modal distinguishes live trailing thinking from closed earlier/historical thinking and never fabricates missing thinking',async t=>{const x=setup(t);
+ x.reply={ok:true,running:true,prompt_preview:'核查实时思考',content_source:'agy.acp.live',agent_blocks:[
+  {type:'thinking',content:'前置已完成思考'},
+  {type:'tool',tool_name:'read_file',status:'completed',arguments:'{"Path":"/fixture"}',result:{stdout:'ok',success:true}},
+  {type:'thinking',content:'当前流式思考'},
+ ]};
+ await x.w.render({agentType:'agy',deviceId:'fixture-device',cwd:'/fixture'});
+ const live=[...x.w.document.querySelectorAll('.thinking-block')];
+ assert.equal(live.length,2);
+ assert(live[0].classList.contains('closed')&&live[0].classList.contains('done'));
+ assert.equal(live[0].querySelector('.thinking-block-body'),null);
+ assert(live[1].classList.contains('open')&&live[1].classList.contains('live'));
+ assert.equal(live[1].querySelector('.thinking-block-body.streaming').textContent,'当前流式思考');
+ x.reply={ok:true,running:false,prompt_preview:'核查实时思考',content_source:'agy.transcript',agent_blocks:[
+  {type:'thinking',content:'前置已完成思考'},
+  {type:'tool',tool_name:'read_file',status:'completed',arguments:'{"Path":"/fixture"}',result:{stdout:'ok',success:true}},
+  {type:'thinking',content:'当前流式思考'},
+  {type:'text',content:'最终正文'},
+ ]};
+ await x.click('刷新');
+ const done=[...x.w.document.querySelectorAll('.thinking-block')];
+ assert.equal(done.length,2);
+ assert(done.every(node=>node.classList.contains('closed')&&node.classList.contains('done')&&node.querySelector('.thinking-block-body')===null));
+ assert.match(x.text(),/最终正文/);
+ x.reply={ok:true,running:false,prompt_preview:'无思考',content_source:'agy.transcript',agent_blocks:[{type:'text',content:'只有正文'}]};
+ await x.click('刷新');
+ assert.equal(x.w.document.querySelectorAll('.thinking-block').length,0);
+ assert.match(x.text(),/只有正文/);
 });
 test('AGY modal shows honest empty states for live no-events and disconnected history, and TaskEventCard exposes 查看对话',async t=>{const x=setup(t);
  x.reply={ok:true,running:false,prompt_preview:'核查目标',agent_blocks:[],empty_reason:'acp_disconnected_empty'};
