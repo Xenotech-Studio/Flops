@@ -7279,6 +7279,117 @@ async def cobrowser_windows_open(
     return {"ok": True, "window_id": rec.get("window_id"), "window": rec}
 
 
+# Shared-tab v2.  These routes intentionally sit beside v1 instead of changing
+# its payloads in place: an offline old Desktop must never reinterpret a new
+# tab identity as its own device-bound WebContentsView.
+async def _cobrowser_push_shared_instance(user_id: str, device_id: str, tab: Dict[str, Any]) -> None:
+    if not user_id or not device_id or not tab:
+        return
+    raw_instances = tab.get("instances")
+    instances: List[Dict[str, Any]] = [cast("Dict[str, Any]", item) for item in cast("List[Any]", raw_instances)
+                                       if isinstance(item, dict)] if isinstance(raw_instances, list) else []
+    row: Optional[Dict[str, Any]] = next((item for item in instances if str(item.get("device_id") or "") == device_id), None)
+    if not isinstance(row, dict):
+        return
+    try:
+        await _send_run_tool_and_wait_stream(
+            user_id=user_id, device_id=device_id, task_id=uuid.uuid4().hex,
+            tool_name="local_browser_relay",
+            arguments={"command": "sharedtab.open", "args": {
+                "sharedTabId": tab.get("shared_tab_id"), "generation": tab.get("generation"),
+                "instanceId": row.get("instance_id"), "url": tab.get("canonical_url"),
+                "ownerConversationId": tab.get("conversation_id"),
+            }}, stream_sink=None, timeout_seconds=10.0,
+            conversation_id=str(tab.get("conversation_id") or "") or None,
+        )
+    except Exception:  # noqa: BLE001
+        # Metadata is authoritative; an offline instance remains absent until a
+        # user explicitly opens it on that device.
+        logger.debug("shared cobrowser instance materialization skipped", exc_info=True)
+
+
+@app.get("/api/cobrowser/shared_tabs")
+async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = Depends(get_current_user_id)):
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    rows = await asyncio.to_thread(cobrowser_store.list_shared_tabs, redis_client_user, user_id, cid)
+    return {"ok": True, "shared_tabs": rows}
+
+
+@app.post("/api/cobrowser/shared_tabs/open")
+async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    cid = str(body.get("conversation_id") or "").strip()
+    did = str(body.get("device_id") or "").strip()
+    url = str(body.get("url") or "").strip()
+    if not cid or not did or not url:
+        raise HTTPException(status_code=400, detail="conversation_id, device_id and url are required")
+    tab = await asyncio.to_thread(cobrowser_store.open_shared_tab, redis_client_user, user_id, cid, did, url)
+    if not tab:
+        raise HTTPException(status_code=409, detail="could not create shared tab")
+    asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+    return {"ok": True, "shared_tab": tab}
+
+
+@app.post("/api/cobrowser/shared_tabs/instances/open")
+async def cobrowser_shared_instance_open(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    tab_id = str(body.get("shared_tab_id") or "").strip()
+    did = str(body.get("device_id") or "").strip()
+    generation = int(body.get("generation") or 0)
+    tab = await asyncio.to_thread(cobrowser_store.open_shared_instance, redis_client_user, user_id, tab_id, generation, did)
+    if not tab:
+        raise HTTPException(status_code=409, detail="shared tab deleted or generation is stale")
+    asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+    return {"ok": True, "shared_tab": tab}
+
+
+@app.post("/api/cobrowser/shared_tabs/navigate")
+async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    result = await asyncio.to_thread(
+        cobrowser_store.navigate_shared_tab, redis_client_user, user_id,
+        str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0),
+        int(body.get("base_revision") or 0), str(body.get("url") or ""), str(body.get("source") or ""),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "shared navigation rejected")
+    return result
+
+
+@app.post("/api/cobrowser/shared_tabs/instances/close")
+async def cobrowser_shared_instance_close(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    result = await asyncio.to_thread(
+        cobrowser_store.close_shared_instance, redis_client_user, user_id,
+        str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0), str(body.get("device_id") or ""),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "shared instance close rejected")
+    return result
+
+
+@app.post("/api/cobrowser/shared_tabs/delete")
+async def cobrowser_shared_tab_delete(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    result = await asyncio.to_thread(
+        cobrowser_store.delete_shared_tab, redis_client_user, user_id,
+        str(body.get("shared_tab_id") or ""), int(body.get("generation") or 0),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "shared tab delete rejected")
+    # Best-effort destruction is deliberately separate from metadata deletion.
+    raw_instances = result.get("instances")
+    instances: List[Dict[str, Any]] = [cast("Dict[str, Any]", item) for item in cast("List[Any]", raw_instances)
+                                       if isinstance(item, dict)] if isinstance(raw_instances, list) else []
+    for row in instances:
+        did = str(row.get("device_id") or "")
+        if did:
+            asyncio.create_task(_send_run_tool_and_wait_stream(
+                user_id=user_id, device_id=did, task_id=uuid.uuid4().hex,
+                tool_name="local_browser_relay", arguments={"command": "sharedtab.reap", "args": {
+                    "sharedTabId": str(body.get("shared_tab_id") or ""), "generation": int(body.get("generation") or 0),
+                }}, stream_sink=None, timeout_seconds=10.0, conversation_id=None,
+            ))
+    return result
+
+
 @app.post("/api/cobrowser/windows/close")
 async def cobrowser_windows_close(
     body: Dict[str, Any],

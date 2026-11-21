@@ -70,6 +70,14 @@ TTL_SECONDS = 30 * 24 * 3600
 MAX_WINDOWS_PER_CONV = 200
 NEW_TAB_URL = "flops://newtab"
 
+# v2 deliberately separates the durable, cross-device tab identity from an
+# Electron/WebContentsView replica.  Keep this namespace alongside the v1
+# window store during the client migration; old clients still read/write v1.
+SHARED_TAB_PREFIX = "cobrowser:sharedtab"
+SHARED_CONV_PREFIX = "cobrowser:sharedconv"
+SHARED_DEVICE_PREFIX = "cobrowser:shareddev"
+SHARED_TOMBSTONE_PREFIX = "cobrowser:sharedtomb"
+
 
 def is_newtab_url(url: str) -> bool:
     return _s(url).rstrip("/") == NEW_TAB_URL
@@ -77,6 +85,22 @@ def is_newtab_url(url: str) -> bool:
 
 def _newtab_key(user_id: str) -> str:
     return f"cobrowser:newtabs:{user_id}"
+
+
+def _shared_tab_key(user_id: str, tab_id: str) -> str:
+    return f"{SHARED_TAB_PREFIX}:{user_id}:{tab_id}"
+
+
+def _shared_conv_key(user_id: str, conversation_id: str) -> str:
+    return f"{SHARED_CONV_PREFIX}:{user_id}:{conversation_id}"
+
+
+def _shared_device_key(user_id: str, device_id: str) -> str:
+    return f"{SHARED_DEVICE_PREFIX}:{user_id}:{device_id}"
+
+
+def _shared_tombstone_key(user_id: str, tab_id: str) -> str:
+    return f"{SHARED_TOMBSTONE_PREFIX}:{user_id}:{tab_id}"
 
 
 def is_newtab_id(window_id: str) -> bool:
@@ -718,6 +742,244 @@ def get_window(redis_client: Any, user_id: str, window_id: str) -> Optional[Dict
     if not redis_client or not _s(user_id) or not _s(window_id):
         return None
     return _load_record(redis_client, user_id, _s(window_id))
+
+
+# ---------------------------------------------------------------------------
+# Shared-tab v2
+# ---------------------------------------------------------------------------
+
+def _load_shared_tab(redis_client: Any, user_id: str, tab_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
+    try:
+        raw = redis_client.get(_shared_tab_key(user_id, tab_id))
+    except Exception:  # noqa: BLE001
+        if strict:
+            raise
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    return cast("Dict[str, Any]", parsed) if isinstance(parsed, dict) else None
+
+
+def _shared_instances(tab: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows = tab.get("instances")
+    if not isinstance(rows, list):
+        return []
+    return [cast("Dict[str, Any]", r) for r in cast("List[Any]", rows) if isinstance(r, dict)]
+
+
+def _shared_public(tab: Dict[str, Any]) -> Dict[str, Any]:
+    """Return only server metadata; browser/session state never belongs here."""
+    return {
+        "shared_tab_id": _s(tab.get("shared_tab_id")),
+        "conversation_id": _s(tab.get("conversation_id")),
+        "canonical_url": _s(tab.get("canonical_url")),
+        "canonical_revision": int(tab.get("canonical_revision") or 0),
+        "title": _s(tab.get("title")),
+        "generation": int(tab.get("generation") or 1),
+        "created_at": int(tab.get("created_at") or 0),
+        "updated_at": int(tab.get("updated_at") or 0),
+        "instances": [dict(row) for row in _shared_instances(tab)],
+    }
+
+
+def _store_shared_tab(pipe: Any, user_id: str, tab: Dict[str, Any]) -> None:
+    """Write record and rebuild its small per-device indexes in the same txn."""
+    tab_id = _s(tab["shared_tab_id"])
+    cid = _s(tab["conversation_id"])
+    pipe.set(_shared_tab_key(user_id, tab_id), json.dumps(tab, ensure_ascii=False))
+    pipe.sadd(_shared_conv_key(user_id, cid), tab_id)
+    # Each instance is indexed by the host which may need to reap it on delete.
+    for row in _shared_instances(tab):
+        did = _s(row.get("device_id"))
+        if did:
+            pipe.sadd(_shared_device_key(user_id, did), tab_id)
+
+
+def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, device_id: str, url: str) -> Optional[Dict[str, Any]]:
+    """Create one shared tab and exactly one local device instance.
+
+    No other device is added here. This is the critical distinction from v1's
+    device-bound window record: seeing a shared tab never implies creating a
+    WebContentsView on the viewing device.
+    """
+    cid, did, clean_url = _s(conversation_id), _s(device_id), _s(url)[:2048]
+    if not redis_client or not _s(user_id) or not cid or not did or not clean_url:
+        return None
+    now = int(time.time() * 1000)
+    tab_id = f"stab-{secrets.token_hex(12)}"
+    instance_id = f"{tab_id}:inst-{secrets.token_hex(8)}"
+    tab: Dict[str, Any] = {
+        "shared_tab_id": tab_id,
+        "conversation_id": cid,
+        "canonical_url": clean_url,
+        "canonical_revision": 1,
+        "generation": 1,
+        "title": "",
+        "created_at": now,
+        "updated_at": now,
+        "instances": [{
+            "instance_id": instance_id, "device_id": did, "state": "requested",
+            "last_known_url": clean_url, "last_known_title": "", "last_seen_at": now,
+        }],
+    }
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.multi()
+        _store_shared_tab(pipe, user_id, tab)
+        pipe.execute()
+    except Exception:  # noqa: BLE001
+        logger.exception("create shared tab failed")
+        return None
+    return _shared_public(tab)
+
+
+def list_shared_tabs(redis_client: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+    cid = _s(conversation_id)
+    if not redis_client or not _s(user_id) or not cid:
+        return []
+    try:
+        ids = [_s(v) for v in cast("set[Any]", redis_client.smembers(_shared_conv_key(user_id, cid)) or set())]
+    except Exception:  # noqa: BLE001
+        return []
+    rows: List[Dict[str, Any]] = []
+    stale: List[str] = []
+    for tab_id in ids:
+        tab = _load_shared_tab(redis_client, user_id, tab_id)
+        if tab:
+            rows.append(_shared_public(tab))
+        else:
+            stale.append(tab_id)
+    if stale:
+        try:
+            redis_client.srem(_shared_conv_key(user_id, cid), *stale)
+        except Exception:  # noqa: BLE001
+            pass
+    return sorted(rows, key=lambda row: (int(row.get("created_at") or 0), str(row.get("shared_tab_id") or "")))
+
+
+def open_shared_instance(redis_client: Any, user_id: str, shared_tab_id: str, generation: int, device_id: str) -> Optional[Dict[str, Any]]:
+    """Add an instance only after an explicit local-open action."""
+    tab_id, did = _s(shared_tab_id), _s(device_id)
+    if not tab_id or not did or not redis_client:
+        return None
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.watch(_shared_tab_key(user_id, tab_id), _shared_tombstone_key(user_id, tab_id))
+        if pipe.get(_shared_tombstone_key(user_id, tab_id)):
+            return None
+        tab = _load_shared_tab(pipe, user_id, tab_id, strict=True)
+        if not tab or int(tab.get("generation") or 0) != int(generation):
+            return None
+        for row in _shared_instances(tab):
+            if _s(row.get("device_id")) == did:
+                return _shared_public(tab)
+        now = int(time.time() * 1000)
+        tab["instances"] = _shared_instances(tab) + [{
+            "instance_id": f"{tab_id}:inst-{secrets.token_hex(8)}", "device_id": did,
+            "state": "requested", "last_known_url": _s(tab.get("canonical_url")),
+            "last_known_title": "", "last_seen_at": now,
+        }]
+        tab["updated_at"] = now
+        pipe.multi()
+        _store_shared_tab(pipe, user_id, tab)
+        pipe.execute()
+        return _shared_public(tab)
+    except Exception:  # noqa: BLE001
+        logger.exception("open shared tab instance failed")
+        return None
+    finally:
+        try:
+            if pipe is not None:
+                pipe.reset()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def navigate_shared_tab(redis_client: Any, user_id: str, shared_tab_id: str, generation: int, base_revision: int, url: str, source: str) -> Dict[str, Any]:
+    """CAS publish for explicit navigation only; redirects cannot pollute canonical URL."""
+    tab_id, clean_url = _s(shared_tab_id), _s(url)[:2048]
+    if source != "explicit":
+        return {"ok": False, "error": "automatic_navigation_is_instance_local"}
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.watch(_shared_tab_key(user_id, tab_id), _shared_tombstone_key(user_id, tab_id))
+        if pipe.get(_shared_tombstone_key(user_id, tab_id)):
+            return {"ok": False, "error": "deleted"}
+        tab = _load_shared_tab(pipe, user_id, tab_id, strict=True)
+        if not tab or int(tab.get("generation") or 0) != int(generation):
+            return {"ok": False, "error": "stale_generation"}
+        if int(tab.get("canonical_revision") or 0) != int(base_revision):
+            return {"ok": False, "error": "revision_conflict", "shared_tab": _shared_public(tab)}
+        tab["canonical_url"] = clean_url
+        tab["canonical_revision"] = int(base_revision) + 1
+        tab["updated_at"] = int(time.time() * 1000)
+        pipe.multi()
+        _store_shared_tab(pipe, user_id, tab)
+        pipe.execute()
+        return {"ok": True, "shared_tab": _shared_public(tab)}
+    except Exception:  # noqa: BLE001
+        logger.exception("navigate shared tab failed")
+        return {"ok": False, "error": "storage_failed"}
+    finally:
+        try:
+            if pipe is not None:
+                pipe.reset()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def close_shared_instance(redis_client: Any, user_id: str, shared_tab_id: str, generation: int, device_id: str) -> Dict[str, Any]:
+    """Remove one replica without causing an automatic re-open."""
+    tab_id, did = _s(shared_tab_id), _s(device_id)
+    tab = _load_shared_tab(redis_client, user_id, tab_id)
+    if not tab:
+        return {"ok": False, "error": "missing"}
+    if int(tab.get("generation") or 0) != int(generation):
+        return {"ok": False, "error": "stale_generation"}
+    old = _shared_instances(tab)
+    tab["instances"] = [row for row in old if _s(row.get("device_id")) != did]
+    tab["updated_at"] = int(time.time() * 1000)
+    try:
+        pipe = redis_client.pipeline()
+        pipe.multi()
+        _store_shared_tab(pipe, user_id, tab)
+        pipe.srem(_shared_device_key(user_id, did), tab_id)
+        pipe.execute()
+        return {"ok": True, "shared_tab": _shared_public(tab), "removed": len(old) != len(tab["instances"])}
+    except Exception:  # noqa: BLE001
+        logger.exception("close shared instance failed")
+        return {"ok": False, "error": "storage_failed"}
+
+
+def delete_shared_tab(redis_client: Any, user_id: str, shared_tab_id: str, generation: int) -> Dict[str, Any]:
+    """Delete all replicas and leave a non-expiring tombstone for offline clients."""
+    tab_id = _s(shared_tab_id)
+    tab = _load_shared_tab(redis_client, user_id, tab_id)
+    if not tab:
+        return {"ok": bool(redis_client.get(_shared_tombstone_key(user_id, tab_id))), "deleted": True}
+    if int(tab.get("generation") or 0) != int(generation):
+        return {"ok": False, "error": "stale_generation"}
+    tombstone = {"shared_tab_id": tab_id, "generation": int(generation), "deleted_at": int(time.time() * 1000)}
+    try:
+        pipe = redis_client.pipeline()
+        pipe.multi()
+        pipe.set(_shared_tombstone_key(user_id, tab_id), json.dumps(tombstone, ensure_ascii=False))
+        pipe.delete(_shared_tab_key(user_id, tab_id))
+        pipe.srem(_shared_conv_key(user_id, _s(tab.get("conversation_id"))), tab_id)
+        for row in _shared_instances(tab):
+            pipe.srem(_shared_device_key(user_id, _s(row.get("device_id"))), tab_id)
+        pipe.execute()
+        return {"ok": True, "deleted": True, "instances": _shared_instances(tab)}
+    except Exception:  # noqa: BLE001
+        logger.exception("delete shared tab failed")
+        return {"ok": False, "error": "storage_failed"}
 
 
 def clear_conversation(redis_client: Any, user_id: str, conversation_id: str) -> int:

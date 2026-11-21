@@ -122,6 +122,33 @@ U = "user-1"
 EID = "dev_mac"
 
 
+def test_shared_tab_has_one_initial_instance_and_explicit_local_open_only():
+    r = FakeRedis()
+    tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/start")
+    assert tab and [x["device_id"] for x in tab["instances"]] == ["mac"]
+    assert S.list_shared_tabs(r, U, "conv")[0]["shared_tab_id"] == tab["shared_tab_id"]
+    # Merely listing on Windows is not materialization; this only happens after
+    # the explicit open action.
+    opened = S.open_shared_instance(r, U, tab["shared_tab_id"], tab["generation"], "windows")
+    assert opened and {x["device_id"] for x in opened["instances"]} == {"mac", "windows"}
+    closed = S.close_shared_instance(r, U, tab["shared_tab_id"], tab["generation"], "mac")
+    assert closed["ok"] and [x["device_id"] for x in closed["shared_tab"]["instances"]] == ["windows"]
+
+
+def test_shared_tab_revision_and_tombstone_reject_stale_offline_reopen():
+    r = FakeRedis()
+    tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/start")
+    assert tab
+    # Login/OAuth redirects are instance-local and cannot mutate canonical URL.
+    assert S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 1, "https://login.example/callback", "automatic")["error"] == "automatic_navigation_is_instance_local"
+    published = S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 1, "https://example.test/next", "explicit")
+    assert published["ok"] and published["shared_tab"]["canonical_revision"] == 2
+    assert S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 1, "https://stale.example", "explicit")["error"] == "revision_conflict"
+    assert S.delete_shared_tab(r, U, tab["shared_tab_id"], 1)["ok"]
+    assert S.open_shared_instance(r, U, tab["shared_tab_id"], 1, "windows") is None
+    assert S.navigate_shared_tab(r, U, tab["shared_tab_id"], 1, 2, "https://resurrect.example", "explicit")["error"] == "deleted"
+
+
 def test_adjacent_creation_order_and_idempotent_sync():
     r = FakeRedis()
     original = [S.open_window(r, U, EID, 'probe', 'https://example.com') for _ in range(5)]
