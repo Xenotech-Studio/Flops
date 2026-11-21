@@ -82,6 +82,8 @@ if (not assoc.completed or assoc.turn_id == new.turn_id) and provisional_can_upd
       current.terminal_error = nil
       current.model_discovery = nil
     end
+  elseif current.turn_id ~= source.turn_id and source.subscription_quota == nil then
+    current.subscription_quota = nil
   end
   for k,v in pairs(source) do current[k] = v end
   current.session_id = new.session_id
@@ -125,6 +127,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     Also records Claude stream-writer receipts (``claude_control``): same turn
     semantics, one completion notification per native turn.
     """
+    from .quota import sanitize_codex_subscription_quota
     kind = "claude" if data.get("claude_control") else "codex"
     sid, tid, task = (str(data.get(k) or "") for k in ("session_id", "turn_id", "task_id"))
     if not all((user_id, device_id, conversation_id, sid, tid, task)):
@@ -134,11 +137,14 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     ok = status == "completed" and data.get("agent_ok") is not False and data.get("ok") is not False
     state = ("done" if ok else "failed") if finished else "running"
     now = datetime.now(timezone.utc).isoformat()
+    quota = sanitize_codex_subscription_quota(data.get("subscription_quota")) if kind == "codex" else None
     record: dict[str, Any] = {k: data[k] for k in (
         "turn_sequence", "message_id", "message_ids", "delivery", "terminal_error", "model_discovery",
         "title", "title_source", "title_update", "prompt_preview", "model", "requested_model", "origin_device_id",
         "pending_question",
     ) if k in data}
+    if quota is not None:
+        record["subscription_quota"] = quota
     record.update({"kind": kind, f"{kind}_control": True}, session_id=sid, turn_id=tid, task_id=task,
         device_id=device_id, spawner_conversation_id=conversation_id,
         track=data.get("subagent_track") or data.get("track") or "sync",
@@ -150,6 +156,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
         "task_id": task, "turn_id": tid, "message_ids": data.get("message_ids") or [data.get("message_id")],
         "summary": str(record.get("result_summary") or "")[-400:], "title": str(data.get("title") or ""), "title_source": data.get("title_source"),
         "status": state, "agent_ok": ok, "exit_code": data.get("exit_code"), "observed_at": now,
+        **({"subscription_quota": quota} if quota is not None else {}),
         **{k: data[k] for k in ("terminal_error", "model_discovery", "origin_attribution", "pending_question", "delivery")
            if k in data}}
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()

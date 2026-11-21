@@ -2056,6 +2056,40 @@ async def _execute_via_executor_inner(
             result.update(_subagent_saved_failure(user_id, session_id=str(args.get("session_id") or "")))
         if isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
             result.setdefault("agent_type", _subagent_agent_type(args))
+            if _subagent_agent_type(args) == "codex" and function_name in ("subagent_start", "subagent_continue"):
+                from agent.tools.subagent.quota import (
+                    QUOTA_CAPABILITY as _CODEX_QUOTA_CAP,
+                    sanitize_codex_subscription_quota,
+                    unsupported_codex_subscription_quota,
+                )
+                if "subscription_quota" in result:
+                    _sanitized_quota = sanitize_codex_subscription_quota(result.get("subscription_quota"))
+                    if _sanitized_quota is not None:
+                        result["subscription_quota"] = _sanitized_quota
+                    else:
+                        result.pop("subscription_quota", None)
+                else:
+                    _exec_status = str(result.get("execution_status") or "").strip().lower()
+                    _delivery_raw = result.get("delivery")
+                    _delivery_status = (
+                        str(cast(Dict[str, Any], _delivery_raw).get("status") or "").strip().lower()
+                        if isinstance(_delivery_raw, dict)
+                        else ""
+                    )
+                    _is_terminal_codex = _exec_status in ("completed", "failed", "interrupted") or (
+                        not result.get("background")
+                        and _delivery_status != "not_delivered"
+                        and (result.get("exit_code") is not None or bool(result.get("session_id")) or result.get("ok") is True)
+                    )
+                    if _is_terminal_codex and (_CODEX_QUOTA_CAP not in executor_caps or not _codex_dispatch):
+                        _old_exec = _CODEX_QUOTA_CAP not in executor_caps
+                        result["subscription_quota"] = unsupported_codex_subscription_quota(
+                            "old_executor" if _old_exec else "legacy_exec",
+                            "executor_upgrade_required" if _old_exec else "legacy_exec_unsupported",
+                            "Executor does not support Codex subscription quota reporting; upgrade Core"
+                            if _old_exec
+                            else "Legacy codex exec mode does not support app-server account/rateLimits/read",
+                        )
         if not is_failed_result(result):
             try:
                 _record_executor_memory_success(
@@ -2124,6 +2158,9 @@ async def _execute_via_executor_inner(
                             "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
                             **{k: result[k] for k in ("title", "title_source", "model", "agy_control") if k in result},
+                            **({"subscription_quota": result["subscription_quota"]}
+                               if _subagent_agent_type(args) == "codex" and isinstance(result.get("subscription_quota"), dict)
+                               else {}),
                             "task_id": _sa_tid or None,
                         },
                     )
@@ -5427,6 +5464,22 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
                 {"agent_type": "claude" if data.get("claude_control") else "codex",
                  "model": data.get("requested_model"), "cwd": data.get("agent_cwd")},
                 user_id, spawner, device_id)
+        if finished and not data.get("claude_control"):
+            from agent.tools.subagent.quota import (
+                sanitize_codex_subscription_quota,
+                unsupported_codex_subscription_quota,
+            )
+            _sanitized_quota = sanitize_codex_subscription_quota(data.get("subscription_quota"))
+            if _sanitized_quota is not None:
+                data["subscription_quota"] = _sanitized_quota
+            elif "subscription_quota" not in data or data.get("subscription_quota") is None:
+                data["subscription_quota"] = unsupported_codex_subscription_quota(
+                    "old_executor",
+                    "executor_upgrade_required",
+                    "Executor does not support Codex subscription quota reporting; upgrade Core",
+                )
+            else:
+                data.pop("subscription_quota", None)
         data["origin_attribution"] = task_origin(user_id, spawner, task_id, data.get("origin_device_id"))
         saved = record_codex_receipt(redis_client_user, user_id, device_id, spawner, data, finished=finished)
         if finished and saved["should_notify"]:
@@ -5488,6 +5541,20 @@ def _subagent_cli_task_finished_push(
         if subagent_kind == "agy"
         else {}
     )
+    codex_quota_meta: Dict[str, Any] = {}
+    if subagent_kind == "codex":
+        from agent.tools.subagent.quota import (
+            sanitize_codex_subscription_quota,
+            unsupported_codex_subscription_quota,
+        )
+        _sanitized_quota = sanitize_codex_subscription_quota(data.get("subscription_quota"))
+        if _sanitized_quota is None:
+            _sanitized_quota = unsupported_codex_subscription_quota(
+                "old_executor",
+                "executor_upgrade_required",
+                "Legacy Codex exec or old executor does not support subscription quota reporting",
+            )
+        codex_quota_meta["subscription_quota"] = _sanitized_quota
     title = str(data.get("title") or "")
     title_source = str(data.get("title_source") or "")
     raw_model = data.get("actual_model") or data.get("model")
@@ -5508,7 +5575,7 @@ def _subagent_cli_task_finished_push(
                         model = rec_model
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary, **rich_failure, **agy_meta,
+                {"status": new_status, "result_summary": summary, **rich_failure, **agy_meta, **codex_quota_meta,
                  **({"model": model} if model else {}),
                  **{k: data[k] for k in ("title", "title_source") if k in data}},
             )
@@ -5533,6 +5600,7 @@ def _subagent_cli_task_finished_push(
         "summary": summary,
         **rich_failure,
         **agy_meta,
+        **codex_quota_meta,
         "status": new_status,
         **({"partial": True} if partial else {}),
         "exit_code": exit_code,

@@ -294,6 +294,11 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
         )
     if observed_at:
         lines.append(f"- 完成时间: {observed_at}")
+    if kind == "codex" and event.get("subscription_quota") is not None:
+        from agent.tools.subagent.quota import format_codex_subscription_quota_line
+        quota_line = format_codex_subscription_quota_line(event.get("subscription_quota"))
+        if quota_line:
+            lines.append(quota_line)
     if event.get("terminal_error"):
         lines.append("【原始终止错误】")
         lines.append(json.dumps(event["terminal_error"], ensure_ascii=False))

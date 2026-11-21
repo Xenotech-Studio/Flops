@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 CAPABILITY = "executor.codex.steer.v1"
+QUOTA_CAPABILITY = "executor.codex.quota.v1"
 AGY_CAPABILITY = "executor.agy.steer_at_safe_boundary.v1"
 CLAUDE_CAPABILITY = "executor.claude.steer.v1"
 
