@@ -288,6 +288,12 @@ def format_agy_bounded_response(response: Any, max_chars: int = AGY_MAX_RESULT_C
     return {"text": bounded, "truncated": True, "total_chars": total, "omitted_chars": omitted}
 
 
+def _positive_turn_sequence(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 def is_agy_superseded_task_finish(
     task_id: str,
     session_rec: dict[str, Any] | None,
@@ -313,14 +319,20 @@ def is_agy_superseded_task_finish(
     tid = str(task_id or "").strip()
     if not rec_tid or not tid or rec_tid == tid:
         return False
-    rec_seq = session_rec.get("turn_sequence")
-    data_seq = data.get("turn_sequence")
-    if isinstance(rec_seq, int) and isinstance(data_seq, int):
+    rec_seq = _positive_turn_sequence(session_rec.get("turn_sequence"))
+    data_seq = _positive_turn_sequence(data.get("turn_sequence"))
+    if rec_seq is not None and data_seq is not None:
         if data_seq < rec_seq:
             return True
         if data_seq > rec_seq:
             return False
     rec_status = str(session_rec.get("status") or "").strip().lower()
+    # A sequenced ACP turn arriving on a pre-sequence (legacy/pre-upgrade) completed
+    # session is a newer turn whose fast terminal event beat the launch reply.
+    if rec_seq is None and data_seq is not None and (
+        rec_status in ("done", "partial", "failed") or not session_rec.get("agy_control")
+    ):
+        return False
     if rec_status == "running":
         return True
     te = data.get("terminal_error")
@@ -328,6 +340,42 @@ def is_agy_superseded_task_finish(
     if rec_status in ("done", "partial") and (
         exec_status == "unknown" or data.get("agent_ok") is False or te_code == "agy_delivery_unknown"
     ):
+        return True
+    return False
+
+
+def is_agy_stale_launch_result(
+    task_id: str,
+    session_rec: dict[str, Any] | None,
+    result: dict[str, Any],
+    saved_task: dict[str, Any] | None = None,
+    *,
+    kind: str = "",
+) -> bool:
+    """Return True when a returning AGY start/continue tool result is already superseded.
+
+    Prevents a delayed outbox replay or a superseded sync turn from overwriting a
+    newer AGY task's session state or reaping the newer running task.
+    """
+    subagent_kind = (kind or str(result.get("agent_type") or "")).strip().lower()
+    if subagent_kind != "agy":
+        return False
+    exec_status = str(result.get("execution_status") or "").strip().lower()
+    if result.get("superseded") is True or exec_status == "superseded":
+        return True
+    if isinstance(saved_task, dict):
+        saved_status = str(saved_task.get("completion_status") or "").strip().lower()
+        if saved_task.get("superseded") is True or saved_status == "superseded":
+            return True
+    if not isinstance(session_rec, dict):
+        return False
+    rec_tid = str(session_rec.get("task_id") or "").strip()
+    tid = str(task_id or "").strip()
+    if not rec_tid or not tid or rec_tid == tid:
+        return False
+    rec_seq = _positive_turn_sequence(session_rec.get("turn_sequence"))
+    res_seq = _positive_turn_sequence(result.get("turn_sequence"))
+    if rec_seq is not None and res_seq is not None and res_seq < rec_seq:
         return True
     return False
 

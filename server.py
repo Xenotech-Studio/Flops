@@ -1117,6 +1117,25 @@ async def _subagent_cli_task_finished_with_models(
         normalized, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
         user_id, str(assoc.get("spawner_conversation_id") or ""), assoc.get("device_id"),
     )
+    # Re-check after awaiting model enrichment in case a newer AGY continue arrived in-flight.
+    if session_id:
+        try:
+            session_rec = get_subagent_session(redis_client_user, user_id, session_id)
+        except Exception:
+            session_rec = None
+        if is_agy_superseded_task_finish(task_id, session_rec, enriched, kind=kind):
+            current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+            saved = {
+                **current,
+                **{k: v for k, v in assoc.items() if v is not None},
+                "completed": True,
+                "superseded": True,
+                "execution_status": "superseded",
+                "completion_status": "superseded",
+            }
+            set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+            _evict_spawner_keys_for_subagent(task_id)
+            return
     # Keep the per-task result until the existing association TTL expires. Session
     # records alone are insufficient when a later continue overwrites that session.
     current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
@@ -2175,18 +2194,47 @@ async def _execute_via_executor_inner(
             and not is_failed_result(result)
         ):
             _sa_sid = str(result.get("session_id") or "").strip()
+            _sa_kind = _subagent_agent_type(args)
             _sa_track = _subagent_track(args)
             # 执行端异步 spawn 会回一个 task_id（bg_task_registry 托管中）；同步档 / 旧执行端不异步 →
             # 无 task_id → 到这里已跑完（视作 done）。据此判定实际是否异步（不盲信 track）。
             _sa_tid = str(result.get("task_id") or "").strip()
             _sa_async = bool(_sa_tid) and _sa_track in ("notify", "none")
             _sa_finished = (get_subagent_task_assoc(redis_client_user, user_id, _sa_tid) or {}) if _sa_async else {}
+            _sa_stale_launch = False
+            if _sa_kind == "agy":
+                from agent.tools.subagent.api import is_agy_stale_launch_result
+                _sa_existing_sess = get_subagent_session(redis_client_user, user_id, _sa_sid) if _sa_sid else None
+                _sa_stale_launch = is_agy_stale_launch_result(
+                    _sa_tid, _sa_existing_sess, result, _sa_finished, kind=_sa_kind,
+                )
+            if _sa_stale_launch:
+                if _sa_tid and not _sa_finished.get("completed"):
+                    try:
+                        set_subagent_task_assoc(
+                            redis_client_user, user_id, _sa_tid,
+                            {
+                                **_sa_finished,
+                                "session_id": _sa_sid,
+                                "kind": _sa_kind,
+                                "track": _sa_track,
+                                "spawner_conversation_id": conversation_id,
+                                "device_id": active_device_id,
+                                "completed": True,
+                                "superseded": True,
+                                "execution_status": "superseded",
+                                "completion_status": "superseded",
+                            },
+                        )
+                    except Exception:
+                        pass
+                return result
             if _sa_sid:
                 try:
                     upsert_subagent_session(
                         redis_client_user, user_id, _sa_sid,
                         {
-                            "kind": _subagent_agent_type(args),
+                            "kind": _sa_kind,
                             # 空 track 不回写（None 被 upsert 过滤）：避免同步续接把 start 存的 notify 清成 ""，
                             # 否则后续续接的 track 继承会读到空、退回同步——历史躺尸对话正是这样被连锁清空的。
                             "track": (_sa_track or None),
@@ -2197,9 +2245,12 @@ async def _execute_via_executor_inner(
                             **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
+                            **({"background_tools_pending": bool(result.get("background_tools_pending"))}
+                               if _sa_kind == "agy" and not _sa_finished.get("completed")
+                               else {}),
                             **{k: result[k] for k in ("title", "title_source", "model", "agy_control", "turn_sequence") if k in result},
                             **({"subscription_quota": result["subscription_quota"]}
-                               if _subagent_agent_type(args) == "codex" and isinstance(result.get("subscription_quota"), dict)
+                               if _sa_kind == "codex" and isinstance(result.get("subscription_quota"), dict)
                                else {}),
                             "task_id": _sa_tid or None,
                         },
@@ -5650,9 +5701,12 @@ def _subagent_cli_task_finished_push(
                 redis_client_user, user_id, session_id,
                 {"status": new_status, "result_summary": summary,
                  **({"terminal_error": {}, "model_discovery": {}} if ok else {}),
+                 **({"background_tools_pending": bool(data.get("background_tools_pending")),
+                     "result_text_truncated": bool(data.get("result_text_truncated"))}
+                    if subagent_kind == "agy" else {}),
                  **rich_failure, **agy_meta, **codex_quota_meta,
                  **({"task_id": task_id} if task_id else {}),
-                 **({"turn_sequence": data["turn_sequence"]} if isinstance(data.get("turn_sequence"), int) else {}),
+                 **({"turn_sequence": data["turn_sequence"]} if isinstance(data.get("turn_sequence"), int) and not isinstance(data.get("turn_sequence"), bool) and data["turn_sequence"] > 0 else {}),
                  **({"model": model} if model else {}),
                  **{k: data[k] for k in ("title", "title_source") if k in data}},
             )

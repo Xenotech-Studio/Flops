@@ -651,3 +651,173 @@ def test_agy_consecutive_append_old_finish_preserves_running_new_task(product, m
     assert sess_after['result_summary'] == '最终真实答复'
     assert r.llen(f'pending_task_events:{user}:{conv}') == 1
     assert server._wake_spawner_for_subagent.await_count == 1
+
+
+def test_agy_stale_launch_result_cannot_clobber_or_reap_newer_task(product, monkeypatch):
+    from agent.tools.subagent.steering import AGY_CAPABILITY
+    server, r, user = product
+    device, conv, sid = 'test-device', 'test-parent', 'agy-stale-launch-sid'
+    r.set(f'conversation:{user}:{conv}', json.dumps({}))
+    executor = {'device_id': device, 'device_name': device,
+                'capabilities': ['executor.agy.agent', 'executor.subagent.title.v1', AGY_CAPABILITY]}
+    r.set(f'local_executor:{user}:{device}', json.dumps(executor))
+    monkeypatch.setattr(server, '_list_online_local_executors', lambda _: [executor])
+    monkeypatch.setattr(server, '_executor_online_state', lambda _: {'online': True})
+    monkeypatch.setattr(server, '_resolve_executor_id', lambda *_: {'ok': True, 'device_id': device})
+    monkeypatch.setattr(server, '_augment_local_result_with_executor', lambda *a: None)
+    monkeypatch.setattr(server, '_record_executor_memory_success', lambda **k: None)
+    monkeypatch.setattr(server, '_stash_spawner_keys_for_subagent', lambda *a, **k: None)
+
+    # Newer task t2 (turn_sequence=2) is already running on the session.
+    dispatch2 = AsyncMock(return_value={
+        'ok': True, 'success': True, 'agent_type': 'agy', 'agy_control': True,
+        'task_id': 'agy-t2', 'session_id': sid, 'turn_sequence': 2, 'background': True,
+        'delivery': {'status': 'accepted', 'method': 'session/prompt', 'submission_mode': 'busy',
+                     'transport': 'written', 'upstream_confirmation': 'unknown'},
+        'execution_status': 'running',
+    })
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch2)
+    r.sadd(f'running_bg_tasks:{user}:{conv}', 'agy-t2')
+    r.sadd(f'running_bg_tasks_by_device:{user}:{device}', f'{conv}|agy-t2')
+    asyncio.run(server._execute_via_executor(None, function_name='subagent_continue', arguments={
+        'agent_type': 'agy', 'prompt': 'second', 'session_id': sid, 'device_id': device, 'track': 'notify',
+    }, tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv))
+
+    # 1) Delayed async run_tool result for older t1 (turn_sequence=1) arrives late (e.g. outbox replay).
+    dispatch1_delayed = AsyncMock(return_value={
+        'ok': True, 'success': True, 'agent_type': 'agy', 'agy_control': True,
+        'task_id': 'agy-t1', 'session_id': sid, 'turn_sequence': 1, 'background': True,
+        'delivery': {'status': 'accepted', 'method': 'session/prompt', 'submission_mode': 'idle',
+                     'transport': 'written', 'upstream_confirmation': 'unknown'},
+        'execution_status': 'running',
+    })
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch1_delayed)
+    asyncio.run(server._execute_via_executor(None, function_name='subagent_continue', arguments={
+        'agent_type': 'agy', 'prompt': 'stale first', 'session_id': sid, 'device_id': device, 'track': 'notify',
+    }, tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv))
+
+    # 2) Superseded sync run_tool result for older t0 arrives while t2 is still running.
+    dispatch0_sync = AsyncMock(return_value={
+        'ok': True, 'success': True, 'agent_type': 'agy', 'agy_control': True,
+        'task_id': 'agy-t0', 'session_id': sid, 'turn_sequence': 1, 'background': False,
+        'superseded': True, 'execution_status': 'superseded',
+        'delivery': {'status': 'accepted', 'method': 'session/prompt', 'submission_mode': 'idle',
+                     'transport': 'written', 'upstream_confirmation': 'unknown'},
+    })
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch0_sync)
+    asyncio.run(server._execute_via_executor(None, function_name='subagent_start', arguments={
+        'agent_type': 'agy', 'title': 'sync superseded', 'prompt': 'old sync', 'device_id': device, 'track': 'sync',
+    }, tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv))
+
+    # Neither stale launch return may overwrite running t2 or reap t2 from running_bg_tasks.
+    sess = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess['status'] == 'running'
+    assert sess['task_id'] == 'agy-t2'
+    assert sess['turn_sequence'] == 2
+    assert r.smembers(f'running_bg_tasks:{user}:{conv}') == {'agy-t2'}
+    assert r.smembers(f'running_bg_tasks_by_device:{user}:{device}') == {f'{conv}|agy-t2'}
+    assert r.get(f'subagent_task:{user}:agy-t2') is not None
+
+
+def test_agy_restart_recovery_out_of_order_and_post_restart_round(product, monkeypatch):
+    from agent.conversation_system.store import upsert_subagent_session
+    server, r, user = product
+    device, conv, sid = 'test-device', 'test-parent', 'agy-restart-sid'
+    r.set(f'conversation:{user}:{conv}', json.dumps({}))
+    upsert_subagent_session(r, user, sid, {
+        'kind': 'agy', 'track': 'notify', 'spawner_conversation_id': conv, 'device_id': device,
+        'status': 'running', 'task_id': 'agy-t2', 'turn_sequence': 2, 'agy_control': True,
+        'background_tools_pending': True,
+    })
+
+    # Core restarted while t1 (seq=1) and t2 (seq=2) were both pending; t2 arrives first, then t1.
+    assoc2 = {'kind': 'agy', 'track': 'notify', 'session_id': sid,
+              'spawner_conversation_id': conv, 'device_id': device, 'agy_control': True, 'turn_sequence': 2}
+    assoc1 = {'kind': 'agy', 'track': 'notify', 'session_id': sid,
+              'spawner_conversation_id': conv, 'device_id': device, 'agy_control': True, 'turn_sequence': 1}
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'agy-t2', assoc2, {
+        'status': 'exited', 'exit_code': 1, 'agent_ok': False, 'agy_control': True,
+        'execution_status': 'unknown', 'result_state': 'receipt_unknown', 'turn_sequence': 2,
+        'terminal_error': {'code': 'agy_controller_restarted', 'source': 'agy_acp_recovery', 'message': 'restarted'},
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid, 'result_text': '',
+    }))
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'agy-t1', assoc1, {
+        'status': 'exited', 'exit_code': 1, 'agent_ok': False, 'agy_control': True,
+        'execution_status': 'unknown', 'result_state': 'receipt_unknown', 'turn_sequence': 1,
+        'terminal_error': {'code': 'agy_controller_restarted', 'source': 'agy_acp_recovery', 'message': 'restarted'},
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid, 'result_text': '',
+    }))
+    sess_failed = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess_failed['status'] == 'failed'
+    assert sess_failed['task_id'] == 'agy-t2'
+    assert sess_failed['turn_sequence'] == 2
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 1
+    assert server._wake_spawner_for_subagent.await_count == 1
+
+    # Round 3 after restart (monotonic turn_sequence=3) completes cleanly without background tools:
+    # must NOT be dropped and must clear stale background_tools_pending and terminal_error.
+    assoc3 = {'kind': 'agy', 'track': 'notify', 'session_id': sid,
+              'spawner_conversation_id': conv, 'device_id': device, 'agy_control': True, 'turn_sequence': 3}
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'agy-t3', assoc3, {
+        'status': 'exited', 'exit_code': 0, 'agent_ok': True, 'agy_control': True,
+        'execution_status': 'completed', 'turn_sequence': 3,
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid, 'result_text': '重启后第3轮完成',
+    }))
+    sess_done = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess_done['status'] == 'done'
+    assert sess_done['task_id'] == 'agy-t3'
+    assert sess_done['turn_sequence'] == 3
+    assert sess_done['result_summary'] == '重启后第3轮完成'
+    assert sess_done['background_tools_pending'] is False
+    assert not sess_done.get('terminal_error')
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 2
+    assert server._wake_spawner_for_subagent.await_count == 2
+
+
+def test_agy_fast_new_turn_failure_on_pre_sequence_session_and_inflight_supersede(product, monkeypatch):
+    from agent.conversation_system.store import upsert_subagent_session
+    server, r, user = product
+    device, conv, sid = 'test-device', 'test-parent', 'agy-preseq-sid'
+    r.set(f'conversation:{user}:{conv}', json.dumps({}))
+
+    # 1) Pre-sequence completed session (no turn_sequence); new sequenced ACP turn fails fast before launch reply.
+    upsert_subagent_session(r, user, sid, {
+        'kind': 'agy', 'track': 'notify', 'spawner_conversation_id': conv, 'device_id': device,
+        'status': 'done', 'task_id': 'legacy-t1', 'result_summary': 'old done',
+    })
+    assoc_new = {'kind': 'agy', 'track': 'notify', 'session_id': sid,
+                 'spawner_conversation_id': conv, 'device_id': device, 'agy_control': True, 'turn_sequence': 1}
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'acp-t2', assoc_new, {
+        'status': 'exited', 'exit_code': 1, 'agent_ok': False, 'agy_control': True,
+        'execution_status': 'unknown', 'turn_sequence': 1,
+        'terminal_error': {'code': 'agy_delivery_unknown', 'source': 'agy_acp', 'message': 'disconnect'},
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid, 'result_text': '',
+    }))
+    sess1 = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess1['status'] == 'failed'
+    assert sess1['task_id'] == 'acp-t2'
+    assert sess1['turn_sequence'] == 1
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 1
+    assert server._wake_spawner_for_subagent.await_count == 1
+
+    # 2) If a newer AGY continue updates session_rec DURING await _enrich_subagent_model_failure,
+    #    the older finish must neither overwrite session_rec nor wake spawner.
+    async def slow_enrich(result, *a, **k):
+        upsert_subagent_session(r, user, sid, {
+            'status': 'running', 'task_id': 'acp-t3', 'turn_sequence': 2, 'agy_control': True,
+        })
+        return result
+
+    monkeypatch.setattr(server, '_enrich_subagent_model_failure', slow_enrich)
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'acp-t2', assoc_new, {
+        'status': 'exited', 'exit_code': 1, 'agent_ok': False, 'agy_control': True,
+        'execution_status': 'unknown', 'turn_sequence': 1,
+        'terminal_error': {'code': 'agy_delivery_unknown', 'source': 'agy_acp', 'message': 'late'},
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid, 'result_text': '',
+    }))
+    sess2 = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess2['status'] == 'running'
+    assert sess2['task_id'] == 'acp-t3'
+    assert sess2['turn_sequence'] == 2
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 1
+    assert server._wake_spawner_for_subagent.await_count == 1
