@@ -135,6 +135,17 @@ def test_shared_tab_has_one_initial_instance_and_explicit_local_open_only():
     assert closed["ok"] and [x["device_id"] for x in closed["shared_tab"]["instances"]] == ["windows"]
 
 
+def test_shared_tab_create_mutation_replay_reuses_identity_but_new_mutation_does_not():
+    r = FakeRedis()
+    first = S.open_shared_tab(r, U, "conv", "mac", "flops://newtab", "create-a")
+    replay = S.open_shared_tab(r, U, "conv", "mac", "flops://newtab", "create-a")
+    distinct = S.open_shared_tab(r, U, "conv", "mac", "flops://newtab", "create-b")
+    assert first and replay and distinct
+    assert replay["shared_tab_id"] == first["shared_tab_id"]
+    assert distinct["shared_tab_id"] != first["shared_tab_id"]
+    assert first["instances"] == [] and len(S.list_shared_tabs(r, U, "conv")) == 2
+
+
 def test_shared_tab_revision_and_tombstone_reject_stale_offline_reopen():
     r = FakeRedis()
     tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/start")

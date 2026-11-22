@@ -79,6 +79,7 @@ SHARED_DEVICE_PREFIX = "cobrowser:shareddev"
 SHARED_TOMBSTONE_PREFIX = "cobrowser:sharedtomb"
 SHARED_LEGACY_ALIAS_PREFIX = "cobrowser:sharedlegacy"
 SHARED_ACTIVE_PREFIX = "cobrowser:sharedactive"
+SHARED_CREATE_PREFIX = "cobrowser:sharedcreate"
 
 
 def is_newtab_url(url: str) -> bool:
@@ -112,6 +113,10 @@ def _shared_legacy_alias_key(user_id: str, window_id: str) -> str:
 
 def _shared_active_key(user_id: str, conversation_id: str) -> str:
     return f"{SHARED_ACTIVE_PREFIX}:{user_id}:{conversation_id}"
+
+
+def _shared_create_key(user_id: str, conversation_id: str, mutation_id: str) -> str:
+    return f"{SHARED_CREATE_PREFIX}:{user_id}:{conversation_id}:{mutation_id}"
 
 
 def is_newtab_id(window_id: str) -> bool:
@@ -814,7 +819,7 @@ def _store_shared_tab(pipe: Any, user_id: str, tab: Dict[str, Any]) -> None:
             pipe.sadd(_shared_device_key(user_id, did), tab_id)
 
 
-def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, device_id: str, url: str) -> Optional[Dict[str, Any]]:
+def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, device_id: str, url: str, mutation_id: str = "") -> Optional[Dict[str, Any]]:
     """Create one shared tab and exactly one local device instance.
 
     No other device is added here. This is the critical distinction from v1's
@@ -824,6 +829,10 @@ def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, devic
     cid, did, clean_url = _s(conversation_id), _s(device_id), _s(url)[:2048]
     if not redis_client or not _s(user_id) or not cid or not did or not clean_url:
         return None
+    mutation_id = _s(mutation_id) or secrets.token_hex(16)
+    if len(mutation_id) > 128:
+        return None
+    request_key = _shared_create_key(user_id, cid, mutation_id)
     now = int(time.time() * 1000)
     tab_id = f"stab-{secrets.token_hex(12)}"
     instance_id = f"{tab_id}:inst-{secrets.token_hex(8)}"
@@ -847,8 +856,15 @@ def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, devic
     pipe: Any = None
     try:
         pipe = redis_client.pipeline()
+        pipe.watch(request_key)
+        previous = _s(pipe.get(request_key))
+        if previous:
+            existing = _load_shared_tab(redis_client, user_id, previous)
+            if existing and _s(existing.get("conversation_id")) == cid:
+                return _shared_public(existing)
         pipe.multi()
         _store_shared_tab(pipe, user_id, tab)
+        pipe.set(request_key, tab_id)
         pipe.execute()
     except Exception:  # noqa: BLE001
         logger.exception("create shared tab failed")

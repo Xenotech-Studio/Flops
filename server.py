@@ -7368,7 +7368,10 @@ async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depend
     url = str(body.get("url") or "").strip()
     if not cid or not did or not url:
         raise HTTPException(status_code=400, detail="conversation_id, device_id and url are required")
-    tab = await asyncio.to_thread(cobrowser_store.open_shared_tab, redis_client_user, user_id, cid, did, url)
+    mutation_id = str(body.get("mutation_id") or "").strip()
+    if not mutation_id:
+        raise HTTPException(status_code=400, detail="mutation_id is required")
+    tab = await asyncio.to_thread(cobrowser_store.open_shared_tab, redis_client_user, user_id, cid, did, url, mutation_id)
     if not tab:
         raise HTTPException(status_code=409, detail="could not create shared tab")
     # A user-created tab is the conversation's new active identity.  The tab
