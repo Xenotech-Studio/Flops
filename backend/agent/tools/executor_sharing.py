@@ -19,13 +19,12 @@
 --------------------------
 执行端 WebSocket 认证的是**主账号**，它回传的 ``task_started`` / ``task_finished`` 里的
 conversation_id 却可能属于被授权方。路由必须由**服务端自己记的账**决定，不能信执行端：
-派发时登记 ``executor_task_actor:{owner}:{did}:{task_id}`` → 发起账号；收到事件按它路由。
-执行端自己起 id 的事件（子 agent 续轮等）退回按「这台设备上被授权方用过的对话」
-（``executor_shared_convs``）匹配；撤权后只认任务账，不再按对话兜底。
+派发时登记 ``executor_task_actor:{owner}:{did}:{task_id}`` → 发起账号；收到事件按它路由，
+事件的对话必须与账上一致。查不到账的事件留在主人自己的命名空间（不按对话猜归属）。
 
 对话密钥（用户确认的设计）
 --------------------------
-被授权方的加密对话在共享设备上跑后台命令时，服务端把**这一个对话**的 K_conv 随 run_tool 下发，
+被授权方的加密对话在共享设备上跑后台命令或需要唤醒的子 agent 时，服务端把**这一个对话**的 K_conv 随 run_tool 下发，
 执行端在本地内存里临时保存，任务完成时用服务端传输公钥包成 ``k_conv_wire`` 回传，服务端据此
 唤醒对话。**不下发被授权方的 K_user**（账号总密钥），也不下发 K_agent。
 
@@ -49,6 +48,7 @@ SHARED_MARK = "@shared:"
 
 #: 执行端声明支持「对话密钥本地暂存」的能力位（新 Core 才有）。
 CONV_KEY_ESCROW_CAPABILITY = "executor.keys.conv_escrow.v1"
+SUBAGENT_KEY_ESCROW_CAPABILITY = "executor.keys.subagent_escrow.v1"
 
 #: 共享设备上不开放的能力前缀（首版浏览器不共享）。
 SHARED_BLOCKED_CAPABILITY_PREFIXES: Tuple[str, ...] = ("executor.browser",)
@@ -60,7 +60,7 @@ SHARED_CONV_TTL_SECONDS = 30 * 24 * 3600
 
 KEY_CUSTODY_NOTICE = (
     "共享执行端上运行的命令、文件和输出对机器主人可见；加密对话在这台机器上跑后台任务时，"
-    "该对话的解密密钥会临时保存在这台机器上（仅该对话，不含账号主密钥），机器主人有能力获取它。"
+    "该对话的解密密钥会临时保存在这台机器上（仅该对话，不含账号主密钥），机器主人有能力获取它，也能修改自己设备上已派发任务的输出和完成状态。"
 )
 
 
@@ -158,7 +158,7 @@ def grant(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str) -> D
                 return cast(Dict[str, Any], rec)
         except Exception:
             pass
-    rec = {"granted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    rec = {"granted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "issued_at": time.time()}
     r.hset(key, grantee_user_id, json.dumps(rec))
     r.sadd(shared_with_key(grantee_user_id), _shared_with_member(owner_user_id, device_id))
     return rec
@@ -166,11 +166,7 @@ def grant(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str) -> D
 
 def revoke(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str) -> bool:
     """撤权；返回之前是否存在授权。"""
-    removed = 0
-    try:
-        removed = int(r.hdel(share_key(owner_user_id, device_id), grantee_user_id) or 0)
-    except Exception:
-        removed = 0
+    removed = int(r.hdel(share_key(owner_user_id, device_id), grantee_user_id) or 0)
     try:
         r.srem(shared_with_key(grantee_user_id), _shared_with_member(owner_user_id, device_id))
     except Exception:
@@ -223,6 +219,31 @@ def list_shared_refs(r: Any, grantee_user_id: str) -> List[Tuple[str, str]]:
                 pass
     out.sort()
     return out
+
+
+#: 每个主账号每分钟最多授权次数。
+SHARE_WRITE_LIMIT = (20, 60)
+#: 每个主账号 10 分钟内「查无此账号」次数上限：授权接口顺带能探测账号是否存在，限住枚举。
+SHARE_LOOKUP_MISS_LIMIT = (10, 600)
+
+
+def _rl_key(bucket: str, owner_user_id: str, window: int) -> str:
+    return f"executor_share_rl:{bucket}:{owner_user_id}:{int(time.time() // window)}"
+
+
+def rate_limit_exceeded(r: Any, bucket: str, owner_user_id: str, limit: int, window: int, *, consume: bool = True) -> bool:
+    """固定窗口计数。``consume=False`` 只查不计。Redis 不可用时放行（不因限频把功能打挂）。"""
+    if r is None or not owner_user_id:
+        return False
+    key = _rl_key(bucket, owner_user_id, window)
+    try:
+        if not consume:
+            return int(r.get(key) or 0) >= limit
+        with r.pipeline() as pipe:
+            n, _ = pipe.incr(key).expire(key, window + 5).execute()
+        return int(n) > limit
+    except Exception:
+        return False
 
 
 def user_exists(r: Any, user_id: str) -> bool:
@@ -384,14 +405,14 @@ def record_shared_dispatch(
     *,
     kconv_check: Optional[Dict[str, str]] = None,
     task_level: bool = True,
-) -> None:
-    """共享设备派发时登记任务账。失败不抛（派发本身不该因记账失败而失败），但事件会退回按对话兜底。
+) -> bool:
+    """共享设备派发时登记任务账。异步派发必须先成功记账。
 
     ``task_level=False``（不会产生异步事件的同步工具调用）只续期「对话 → 发起方」账，
     不为每次读文件之类的调用各写一条 7 天的任务账。
     """
     if r is None or not ref.shared or not task_id:
-        return
+        return False
     if not task_level:
         if conversation_id:
             try:
@@ -401,8 +422,8 @@ def record_shared_dispatch(
                 r.sadd(shared_actors_key(ref.owner, ref.device_id), ref.actor)
                 r.expire(shared_actors_key(ref.owner, ref.device_id), SHARED_CONV_TTL_SECONDS)
             except Exception:
-                pass
-        return
+                return False
+        return True
     rec: Dict[str, Any] = {
         "actor": ref.actor,
         "conversation_id": conversation_id or "",
@@ -412,18 +433,19 @@ def record_shared_dispatch(
     if kconv_check:
         rec.update(kconv_check)
     try:
-        r.set(task_actor_key(ref.owner, ref.device_id, task_id), json.dumps(rec), ex=TASK_ACTOR_TTL_SECONDS)
-        r.sadd(shared_actors_key(ref.owner, ref.device_id), ref.actor)
-        r.expire(shared_actors_key(ref.owner, ref.device_id), SHARED_CONV_TTL_SECONDS)
-        tk = actor_tasks_key(ref.owner, ref.device_id, ref.actor)
-        r.sadd(tk, task_id)
-        r.expire(tk, TASK_ACTOR_TTL_SECONDS)
-        if conversation_id:
-            ck = shared_convs_key(ref.owner, ref.device_id)
-            r.hset(ck, conversation_id, ref.actor)
-            r.expire(ck, SHARED_CONV_TTL_SECONDS)
+        with r.pipeline() as pipe:
+            pipe.set(task_actor_key(ref.owner, ref.device_id, task_id), json.dumps(rec), ex=TASK_ACTOR_TTL_SECONDS)
+            actors = shared_actors_key(ref.owner, ref.device_id)
+            pipe.sadd(actors, ref.actor).expire(actors, SHARED_CONV_TTL_SECONDS)
+            tk = actor_tasks_key(ref.owner, ref.device_id, ref.actor)
+            pipe.sadd(tk, task_id).expire(tk, TASK_ACTOR_TTL_SECONDS)
+            if conversation_id:
+                ck = shared_convs_key(ref.owner, ref.device_id)
+                pipe.hset(ck, conversation_id, ref.actor).expire(ck, SHARED_CONV_TTL_SECONDS)
+            pipe.execute()
     except Exception:
-        pass
+        return False
+    return True
 
 
 def dispatch_may_emit_events(tool_name: str, arguments: Any) -> bool:
@@ -468,32 +490,39 @@ class EventRoute:
     task_record: Optional[Dict[str, Any]]
 
 
+def task_grant_active(r: Any, owner: str, device_id: str, record: Dict[str, Any]) -> bool:
+    """A new grant never re-enables wake-ups for tasks from a revoked grant."""
+    try:
+        grant = json.loads(_s(r.hget(share_key(owner, device_id), record["actor"])))
+        return float(record.get("created_at") or 0) >= float(grant.get("issued_at") or 0)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    except Exception:
+        return False
+
+
 def route_event(
     r: Any, owner_user_id: str, device_id: str, task_id: str, conversation_id: str
 ) -> EventRoute:
-    """决定一条执行端事件的归属。默认归主账号（与改动前行为一致）。"""
+    """决定一条执行端事件的归属。默认归主账号（与改动前行为一致）。
+
+    只认服务端派发时记的任务账，且事件里的对话必须与账上那条**完全一致**：机器主人的执行端
+    能编造任意 task_id / conversation_id，若按「这台机器上被授权方用过的对话」兜底，就能往
+    被授权方的对话里塞凭空捏造的完成事件。共享回执必须对应服务端下发的 run_tool。
+    查不到账的事件留在主人自己的命名空间：最多弄脏主人自己的数据。
+    """
     rec = load_task_actor(r, owner_user_id, device_id, task_id) if task_id else None
     if rec is not None:
         actor = _s(rec.get("actor"))
         rec_conv = _s(rec.get("conversation_id"))
-        # 任务账里的对话与事件对不上 → 不信事件里的 conversation_id 指向别人的对话
-        if actor and actor != owner_user_id and (not conversation_id or not rec_conv or rec_conv == conversation_id):
+        if actor and actor != owner_user_id and rec_conv and rec_conv == _s(conversation_id):
             return EventRoute(
                 actor,
                 _s(rec.get("public_device_id")) or compose_shared_id(owner_user_id, device_id),
                 True,
-                is_granted(r, owner_user_id, device_id, actor),
+                task_grant_active(r, owner_user_id, device_id, rec),
                 rec,
             )
-    if conversation_id and r is not None:
-        try:
-            actor_raw = r.hget(shared_convs_key(owner_user_id, device_id), conversation_id)
-        except Exception:
-            actor_raw = None
-        actor = _s(actor_raw)
-        # 按对话兜底只在授权仍有效时成立：撤权后机器主人不能再往被授权方的对话里塞事件。
-        if actor and actor != owner_user_id and is_granted(r, owner_user_id, device_id, actor):
-            return EventRoute(actor, compose_shared_id(owner_user_id, device_id), True, True, None)
     return EventRoute(owner_user_id, device_id, False, True, None)
 
 
@@ -537,6 +566,8 @@ def forget_actor_conversations(r: Any, owner_user_id: str, device_id: str, actor
 __all__ = [
     "SHARED_MARK",
     "CONV_KEY_ESCROW_CAPABILITY",
+    "SUBAGENT_KEY_ESCROW_CAPABILITY",
+    "task_grant_active",
     "SHARED_BLOCKED_CAPABILITY_PREFIXES",
     "KEY_CUSTODY_NOTICE",
     "ExecRef",
@@ -552,6 +583,9 @@ __all__ = [
     "list_grantees",
     "list_shared_refs",
     "user_exists",
+    "rate_limit_exceeded",
+    "SHARE_WRITE_LIMIT",
+    "SHARE_LOOKUP_MISS_LIMIT",
     "resolve_ref",
     "record_key",
     "filter_shared_capabilities",

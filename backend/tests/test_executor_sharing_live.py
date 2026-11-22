@@ -36,6 +36,8 @@ if DESKTOP.is_dir():
 pytestmark = pytest.mark.skipif(not (DESKTOP / "python_core" / "executor" / "remote.py").exists(),
                                 reason="FlopsDesktop submodule not checked out")
 
+CLI_PROXY_ENV = {k: os.environ[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy") if k in os.environ}
+
 OLD_CORE_COMMIT = "4053696c"  # 共享功能之前的 FlopsDesktop master
 
 
@@ -371,7 +373,7 @@ def test_live_sharing_end_to_end(harness: Harness, monkeypatch, capfd):
         assert out.get("ok") is True and out.get("background") is True, out
         tid = out["task_id"]
         rt = next(t for t in ex.run_tools if t["task_id"] == tid)
-        assert "_k_conv_escrow" in rt["arguments"]  # 执行端确实收到了（只该对话的）密钥
+        assert "_k_conv_escrow" not in rt["arguments"]  # 密钥直接进入内存任务登记，不经工具参数
         assert "_k_conv_blob" not in rt["arguments"]  # 发起方 K_user 包裹 blob 不下发
         assert K.hex() not in json.dumps(out) and base64.b64encode(K).decode() not in json.dumps(out)
         spawn = _wait(lambda: [s for s in h.spawned if s[1] == enc_cid], 20, "wake for encrypted conv")[0]
@@ -624,3 +626,59 @@ def test_old_core_executor_compat(harness: Harness, tmp_path):
         proc.kill()
         out_txt = proc.communicate(timeout=10)[0].decode("utf-8", "replace")
         print("OLD-CORE-OUTPUT:\n" + out_txt[-3000:])
+
+@pytest.mark.parametrize("kind", ["codex", "claude"])
+def test_real_shared_cli_subagent(harness: Harness, monkeypatch, kind: str):
+    """Opt-in: exercise authenticated native CLI against isolated Flops state."""
+    if os.environ.get("FLOPS_TEST_REAL_SUBAGENT") != "1":
+        pytest.skip("requires authenticated Codex and Claude installations")
+    h = harness
+    from agent.tools import executor_sharing as xs
+    from agent.tools.subagent.steering import CAPABILITY, CLAUDE_CAPABILITY
+
+    for name, value in CLI_PROXY_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    source_home = Path(os.environ["FLOPS_TEST_CLI_AUTH_HOME"])
+    home = Path.home()
+    auth = source_home / (".codex/auth.json" if kind == "codex" else ".claude/.credentials.json")
+    auth_copy = home / auth.relative_to(source_home)
+    auth_copy.parent.mkdir(mode=0o700, exist_ok=True)
+    shutil.copyfile(auth, auth_copy)
+    auth_copy.chmod(0o600)
+    monkeypatch.setenv("CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR", str(auth_copy.parent))
+    if kind == "claude":
+        monkeypatch.delenv("CLAUDECODE", raising=False)
+    caps = [
+        f"executor.{kind}.agent",
+        CAPABILITY if kind == "codex" else CLAUDE_CAPABILITY,
+        "executor.subagent.background", "executor.subagent.title.v1",
+        xs.CONV_KEY_ESCROW_CAPABILITY, xs.SUBAGENT_KEY_ESCROW_CAPABILITY,
+    ]
+    did = "dev_" + uuid.uuid4().hex[:10]
+    ex = Executor(h, monkeypatch, did, caps)
+    pub = xs.compose_shared_id(h.owner, did)
+    key = os.urandom(32)
+    cid = _new_conv(h, h.guest, True)
+    try:
+        assert h.http("POST", f"/api/local_executor/devices/{did}/shares", h.owner, {"user_id": h.guest}).status_code == 200
+        started = _invoke_tool(h, h.guest, cid, "subagent_start", {
+            "agent_type": kind, "prompt": "Reply with SHARED_SUBAGENT_OK. Do not use tools.",
+            "title": "Isolated shared executor test", "track": "notify",
+            "device_id": pub, "cwd": str(ex.workspace),
+        }, key)
+        assert started.get("ok", started.get("success")), started
+        task_id = started["task_id"]
+        event = _wait(lambda: next((e for e in _pending(h, h.guest, cid)
+                                    if e.get("task_id") == task_id), None), 90, f"{kind} completion")
+        _, _, wake = _wait(lambda: next((x for x in h.woken if x[:2] == (h.guest, cid)), None),
+                           10, f"{kind} wake")
+        assert _decrypt_wire(h, wake["k_conv_wire"]) == key
+        assert wake["k_agent_wire"] is None
+        assert not _pending(h, h.owner, cid)
+        assert event.get("agent_ok") is True and "SHARED_SUBAGENT_OK" in event.get("summary", ""), (
+            event.get("terminal_error"), event.get("summary"), event.get("status"),
+        )
+    finally:
+        ex.close()
+        auth_copy.unlink(missing_ok=True)

@@ -205,6 +205,27 @@ def test_share_endpoints_owner_only_and_no_reshare():
     assert [g["user_id"] for g in listed["grantees"]] == [guest]
 
 
+def test_grant_limits_are_per_owner_and_do_not_block_revocation(monkeypatch):
+    owner, guest, did = _ids()
+    _register(owner, did, online=False)
+    _user(guest)
+    monkeypatch.setattr(xs, "SHARE_WRITE_LIMIT", (2, 60))
+    monkeypatch.setattr(xs, "SHARE_LOOKUP_MISS_LIMIT", (1, 600))
+    monkeypatch.setattr(xs, "_rl_key", lambda bucket, uid, window: f"test_share_limit:{bucket}:{uid}")
+    assert _run(server.grant_local_executor_share(did, {"user_id": guest}, user_id=owner))["ok"]
+    with pytest.raises(HTTPException) as missing:
+        _run(server.grant_local_executor_share(did, {"user_id": "missing_" + did}, user_id=owner))
+    assert missing.value.status_code == 404
+    with pytest.raises(HTTPException) as write_limit:
+        _run(server.grant_local_executor_share(did, {"user_id": guest}, user_id=owner))
+    assert write_limit.value.status_code == 429
+    monkeypatch.setattr(xs, "SHARE_WRITE_LIMIT", (20, 60))
+    with pytest.raises(HTTPException) as miss_limit:
+        _run(server.grant_local_executor_share(did, {"user_id": guest}, user_id=owner))
+    assert miss_limit.value.status_code == 429
+    assert _run(server.revoke_local_executor_share(did, guest, user_id=owner))["revoked"]
+
+
 # ── 下发：翻译、浏览器拒绝、密钥暂存与任务账 ───────────────────────────────
 
 
@@ -325,7 +346,7 @@ def test_shared_escrow_only_for_new_core_and_active_key():
 # ── 事件路由 ────────────────────────────────────────────────────────────────
 
 
-def test_route_event_by_task_then_conversation_and_revoke():
+def test_route_event_requires_task_and_conversation_and_survives_revoke():
     owner, guest, did = _ids()
     xs.grant(r, owner, did, guest)
     ref = xs.resolve_ref(r, guest, xs.compose_shared_id(owner, did))
@@ -334,7 +355,9 @@ def test_route_event_by_task_then_conversation_and_revoke():
     assert (rt.user_id, rt.shared, rt.granted) == (guest, True, True) and rt.task_record
     # 执行端自起 id 的事件按「这台设备上被授权方用过的对话」兜底
     rt2 = xs.route_event(r, owner, did, "unknown_task", "conv_g")
-    assert rt2.user_id == guest and rt2.task_record is None
+    assert rt2.user_id == owner and rt2.task_record is None
+    assert xs.route_event(r, owner, did, "task_a", "").user_id == owner
+    assert xs.actor_conversation_ids(r, owner, did, guest) == ["conv_g"]
     # 主人自己的对话照旧归主人
     assert xs.route_event(r, owner, did, "own_task", "conv_owner").user_id == owner
     # 任务账里的对话与事件对不上 → 不信事件，归主人
@@ -343,6 +366,8 @@ def test_route_event_by_task_then_conversation_and_revoke():
     xs.forget_actor_conversations(r, owner, did, guest)
     rt3 = xs.route_event(r, owner, did, "task_a", "conv_g")
     assert rt3.user_id == guest and rt3.granted is False  # 已启动任务的完成仍回发起方
+    xs.grant(r, owner, did, guest)
+    assert xs.route_event(r, owner, did, "task_a", "conv_g").granted is False
     assert xs.route_event(r, owner, did, "unknown_task", "conv_g").user_id == owner  # 撤权后不再按对话兜底
 
 
@@ -477,6 +502,31 @@ def test_wrong_or_forged_key_is_dropped_but_event_delivered():
     _, spawned, _ = _drive_executor(owner, did, [forged], tk)
     assert spawned == [(guest, cid, None, None)]  # 照常起（非加密对话可唤醒），但不带未核对的钥匙
     assert _pending(guest, cid)
+
+
+@pytest.mark.parametrize("control", ["codex_control", "claude_control"])
+def test_shared_native_completion_after_revoke_is_queued_without_wake(monkeypatch, control):
+    owner, guest, did = _ids()
+    _register(owner, did)
+    xs.grant(r, owner, did, guest)
+    tid, cid = _shared_task(owner, guest, did, KCONV)
+    xs.revoke(r, owner, did, guest)
+    tk = _test_transport_key()
+
+    async def unexpected_wake(*args, **kwargs):
+        pytest.fail("revoked shared task attempted to wake its spawner")
+
+    monkeypatch.setattr(server, "_wake_spawner_for_subagent", unexpected_wake)
+    event = {
+        "type": "task_finished", control: True, "task_id": tid, "conversation_id": cid,
+        "session_id": "session_" + tid, "turn_id": "turn_" + tid, "turn_sequence": 1,
+        "execution_status": "completed", "subagent_track": "notify",
+        "k_conv_wire": _wire(tk, KCONV),
+    }
+    ws, _, _ = _drive_executor(owner, did, [event], tk)
+    assert any(item.get("type") == "task_event_ack" for item in ws.sent)
+    assert [item["task_id"] for item in _pending(guest, cid)] == [tid]
+    assert _pending(owner, cid) == []
 
 
 def test_after_revoke_completion_delivered_without_wake():

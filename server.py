@@ -1087,6 +1087,7 @@ async def _enrich_subagent_model_failure(
 
 async def _subagent_cli_task_finished_with_models(
     user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any],
+    *, can_wake: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Run outside the websocket receive loop so its model-list reply can arrive."""
     from agent.tools.subagent.api import failure_fields, is_agy_superseded_task_finish, normalize_agy_task_finished
@@ -1136,7 +1137,8 @@ async def _subagent_cli_task_finished_with_models(
     # result afterwards so task_detail still works after a later continuation.
     set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
     spawner = str(assoc.get("spawner_conversation_id") or "")
-    if assoc.get("track") == "notify" and spawner:
+    if (assoc.get("track") == "notify" and spawner
+            and (can_wake is None or can_wake())):
         await _wake_spawner_for_subagent(
             user_id, spawner, stash_handle=task_id,
             k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"),
@@ -2078,7 +2080,16 @@ async def _execute_via_executor_inner(
         if _claude_dispatch:
             exec_args = prepare_claude_dispatch(exec_args, args,
                 message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id), legacy_busy=_claude_legacy_busy)
-        result = await dispatch(exec_tool, exec_args)
+        shared_subagent = _xshare.is_shared_id(active_device_id)
+        subagent_escrow = (
+            _shared_conv_key_escrow(conversation_id, executor_caps)
+            if shared_subagent and function_name in ("subagent_start", "subagent_continue")
+            and _subagent_track(args) == "notify"
+            and _xshare.SUBAGENT_KEY_ESCROW_CAPABILITY in executor_caps else None
+        )
+        result = await dispatch(exec_tool, exec_args, **(
+            {"k_conv_escrow": subagent_escrow} if subagent_escrow else {}
+        ))
         if function_name in ("subagent_start", "subagent_continue"):
             result = await _enrich_subagent_model_failure(result, args, user_id, conversation_id, active_device_id)
         elif function_name == "subagent_get_session":
@@ -2146,7 +2157,7 @@ async def _execute_via_executor_inner(
                     # Preserve actual delivery evidence even if bookkeeping is
                     # temporarily unavailable. Async task events retry via outbox.
                     result["tracking_error"] = "Session receipt storage failed; delivery evidence is preserved"
-                if result.get("background"):
+                if result.get("background") and not shared_subagent:
                     _stash_spawner_keys_for_subagent(str(result.get("task_id") or task_id),
                                                     spawner_conversation_id=conversation_id)
             elif "delivery" not in result:
@@ -2238,7 +2249,7 @@ async def _execute_via_executor_inner(
                         pass
                 # per-handle=task_id（CLI 无 child 对话）；conv 级=spawner 对话 id（回退——根治 finish
                 # 上报 task_id 与注册 handle 不匹配导致 per-handle peek MISS、完成卡搁浅）
-                if _stash_spawner_keys_for_subagent(_sa_tid, spawner_conversation_id=conversation_id):
+                if not shared_subagent and _stash_spawner_keys_for_subagent(_sa_tid, spawner_conversation_id=conversation_id):
                     logger.info("[subagent-cli] spawner 加密，已寄存 K_conv/K_agent（conv级，免 handle 不匹配/免键配额累积）供完成唤醒 conv=%s", conversation_id)
         return result
     else:
@@ -4277,7 +4288,7 @@ def _subagent_spawner_keystash_names_conv(spawner_conversation_id: str) -> Tuple
 
 
 def _stash_spawner_keys_for_subagent(
-    handle: str, spawner_conversation_id: Optional[str] = None
+    handle: str, spawner_conversation_id: Optional[str] = None, *, conversation_key: bool = True
 ) -> bool:
     """把当前 contextvar 里的 spawner K_conv/K_agent 寄存到 keystash。同时写 **per-handle**（精确）与
     **conv 级**（回退，需传 spawner_conversation_id）两套键——后者兜住 handle 不匹配。返回是否寄存了任一钥。
@@ -4291,7 +4302,7 @@ def _stash_spawner_keys_for_subagent(
         return False
     kc = ka = None
     try:
-        kc = get_active_kconv()
+        kc = get_active_kconv() if conversation_key else None
     except Exception:
         kc = None
     try:
@@ -5535,7 +5546,7 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
                 data.pop("subscription_quota", None)
         data["origin_attribution"] = task_origin(user_id, spawner, task_id, data.get("origin_device_id"))
         saved = record_codex_receipt(redis_client_user, user_id, device_id, spawner, data, finished=finished)
-        if finished and saved["should_notify"]:
+        if finished and saved["should_notify"] and _executor_event_can_wake(user_id, device_id, task_id):
             # Even a duplicate must retry the wake: the earlier delivery could
             # have committed then crashed before this call/ACK. Inbox is deduped.
             await _wake_spawner_for_subagent(user_id, spawner, stash_handle=task_id,
@@ -11993,6 +12004,17 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+def _executor_event_can_wake(user_id: str, device_id: str, task_id: str) -> bool:
+    """Recheck the original grant before scheduling a wake."""
+    ids = _xshare.parse_shared_id(device_id)
+    if ids is None:
+        return True
+    owner, raw = ids
+    record = _xshare.load_task_actor(redis_client_user, owner, raw, task_id)
+    return bool(record and record.get("actor") == user_id
+                and _xshare.task_grant_active(redis_client_user, owner, raw, record))
+
+
 def _shared_executor_event_keys(data: Dict[str, Any], route: "_xshare.EventRoute") -> Dict[str, Any]:
     """被授权方任务的回传事件：只放行**核对过**的 k_conv_wire。
 
@@ -12500,8 +12522,15 @@ async def ws_executor(websocket: WebSocket):
                                  "device_id": ev_did, "cwd": data.get("agent_cwd"),
                                  "requested_model": data.get("requested_model")}
                 if _sa_assoc:
+                    _can_wake: Optional[Callable[[], bool]] = None
+                    if ev_route is not None and ev_route.shared:
+                        from functools import partial
+                        _sa_assoc = {**_sa_assoc, "device_id": ev_did, "spawner_conversation_id": conv_id_from_event}
+                        _can_wake = partial(_executor_event_can_wake, ev_uid, ev_did, bg_tid)
                     try:
-                        asyncio.create_task(_subagent_cli_task_finished_with_models(ev_uid, bg_tid, dict(_sa_assoc), dict(data)))
+                        asyncio.create_task(_subagent_cli_task_finished_with_models(
+                            ev_uid, bg_tid, dict(_sa_assoc), dict(data), can_wake=_can_wake,
+                        ))
                     except Exception as _e:
                         logger.warning(f"subagent task_finished handle failed task={bg_tid}: {_e}")
                 else:
@@ -12596,7 +12625,7 @@ async def ws_executor(websocket: WebSocket):
                         # track=none → 不唤醒（fire-and-forget，用户主动 subagent_get_session 查）。关联消费掉。
                         # Query, persist, notify and wake run in order in the detached completion handler.
                         pass
-                    elif ev_route is not None and ev_route.shared and not ev_route.granted:
+                    elif ev_route is not None and ev_route.shared and not _executor_event_can_wake(ev_uid, ev_did, bg_tid):
                         # 撤权后才完成的被授权方任务：完成事件已入发起方队列、⏳ 已熄灯，
                         # 但不再由主人机器触发自主 run（等发起方下一次带钥 run 时写入/处理）。
                         _bg_trigger_log.info(
@@ -13972,12 +14001,15 @@ async def _send_run_tool_and_wait_stream(
             extra["k_conv_escrow"] = base64.b64encode(bytes(k_conv_escrow)).decode("ascii")
             _kcheck = _xshare.new_kconv_check(bytes(k_conv_escrow))
         if not resume and str(conversation_id or "").strip():
-            await asyncio.to_thread(
+            task_level = bool(_kcheck) or _xshare.dispatch_may_emit_events(tool_name, arguments)
+            recorded = await asyncio.to_thread(
                 _xshare.record_shared_dispatch,
                 redis_client_user, ref, task_id, str(conversation_id or "").strip(),
                 kconv_check=_kcheck,
-                task_level=bool(_kcheck) or _xshare.dispatch_may_emit_events(tool_name, arguments),
+                task_level=task_level,
             )
+            if task_level and not recorded:
+                return {"success": False, "error": "Shared executor task registration failed"}
     else:
         # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
         # executor 据此在 task_finished 时算出 k_conv_wire 供服务端自主起 run（服务端零持有 K_conv）。
@@ -13988,6 +14020,14 @@ async def _send_run_tool_and_wait_stream(
     payload_run = _executor_protocol.run_tool(task_id, tool_name, arguments, **extra)
     await _executor_register_inflight(user_id, conversation_id or "", task_id, device_id)
     try:
+        if ref.shared and not resume:
+            if not _xref(user_id, device_id).shared:
+                return {"success": False, "error": "Executor access revoked", "error_code": "executor_not_registered"}
+            if conversation_id and (k_conv_escrow or (
+                bool(arguments.get("background")) and _xshare.dispatch_may_emit_events(tool_name, arguments)
+            )):
+                # K_agent remains in the server keystash for encrypted bindings.
+                _stash_spawner_keys_for_subagent(task_id, conversation_id, conversation_key=False)
         return await _executor_link.dispatch(
             task_id=task_id,
             message=payload_run,
@@ -14026,8 +14066,15 @@ def _list_accessible_devices_sync(user_id: str) -> List[Dict[str, Any]]:
     return owned + sort_devices(shared)
 
 
+def _share_write_rate_limit(user_id: str) -> None:
+    """授权限频（每主账号）。超限 429。"""
+    limit, window = _xshare.SHARE_WRITE_LIMIT
+    if _xshare.rate_limit_exceeded(redis_client_user, "write", user_id, limit, window):
+        raise HTTPException(status_code=429, detail="too many share changes, try again later")
+
+
 def _require_owned_device_for_sharing(user_id: str, device_id: str) -> Dict[str, Any]:
-    """授权管理只认**自己的**设备：组合 id（共享来的）永远不是自己的 → 404，转授权由此杜绝。"""
+    """授权管理只认**自己的**设备：组合 id（共享来的）永远不是自己的 → 403，转授权由此杜绝。"""
     if _xshare.is_shared_id(device_id):
         raise HTTPException(status_code=403, detail="shared devices cannot be re-shared")
     payload_obj = load_owned_device(redis_client_user, user_id, device_id)
@@ -14058,8 +14105,16 @@ async def grant_local_executor_share(
     if grantee == user_id:
         raise HTTPException(status_code=400, detail="cannot share a device with yourself")
     await asyncio.to_thread(_require_owned_device_for_sharing, user_id, device_id)
+    await asyncio.to_thread(_share_write_rate_limit, user_id)
+    miss_limit, miss_window = _xshare.SHARE_LOOKUP_MISS_LIMIT
+    if await asyncio.to_thread(
+        _xshare.rate_limit_exceeded, redis_client_user, "miss", user_id, miss_limit, miss_window, consume=False
+    ):
+        raise HTTPException(status_code=429, detail="too many unknown accounts, try again later")
     if not await asyncio.to_thread(_xshare.user_exists, redis_client_user, grantee):
-        # 统一文案：不区分「账号不存在」与其它失败细节以外的信息。
+        await asyncio.to_thread(
+            _xshare.rate_limit_exceeded, redis_client_user, "miss", user_id, miss_limit, miss_window
+        )
         raise HTTPException(status_code=404, detail="user not found")
     rec = await asyncio.to_thread(_xshare.grant, redis_client_user, user_id, device_id, grantee)
     logger.info("executor share granted owner=%s device=%s grantee=%s", user_id, device_id, grantee)
