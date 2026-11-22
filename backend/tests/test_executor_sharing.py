@@ -557,7 +557,12 @@ def test_terminal_forward_and_revoke_closes_guest_channels():
     _with_ws(owner, did, owner_ws)
     tid, _ = _shared_task(owner, guest, did, KCONV)
     try:
-        out = _run(server.revoke_local_executor_share(did, guest, user_id=owner))
+        async def _revoke_then_settle():
+            res = await server.revoke_local_executor_share(did, guest, user_id=owner)
+            await asyncio.sleep(0.05)  # 终端客户端在后台关闭（撤权请求本身不等握手）
+            return res
+
+        out = _run(_revoke_then_settle())
     finally:
         server._executor_ws_connections.pop((owner, did), None)
     assert out["revoked"] is True and out["closed_terminals"] == 1

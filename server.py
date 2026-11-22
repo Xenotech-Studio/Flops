@@ -14056,12 +14056,32 @@ async def revoke_local_executor_share(
     return {"ok": True, "device_id": device_id, "revoked": existed, **summary}
 
 
+_revoke_close_tasks: Set["asyncio.Task[None]"] = set()
+
+
 async def _executor_share_revoke_cleanup(owner_user_id: str, device_id: str, grantee: str) -> Dict[str, Any]:
-    """撤权后关闭被授权方在 (owner, device) 上仍开着的可控通道。授权已先删，新请求此时已被拒。"""
+    """撤权后关闭被授权方在 (owner, device) 上仍开着的可控通道。授权已先删，新请求此时已被拒。
+
+    顺序有讲究：先让执行端丢弃为对方暂存的对话密钥、中断文件流（都是一次非阻塞发送），
+    最后才关终端客户端 —— 关 WebSocket 要等对端握手，对端不配合时会卡到超时，绝不能让它
+    拖住密钥清理；每个客户端的关闭也各自限时、并发进行。
+    """
     pub = _xshare.compose_shared_id(owner_user_id, device_id)
     await asyncio.to_thread(_xshare.forget_actor_conversations, redis_client_user, owner_user_id, device_id, grantee)
-    # 1) 交互终端：断开对方客户端，执行端侧 detach（shell 不杀，按执行端 TTL 回收）。
-    closed_terms = 0
+    async with _executor_ws_lock:
+        owner_ws = _executor_ws_connections.get((owner_user_id, device_id))
+    # 1) 对话密钥：通知执行端丢弃为对方任务暂存的 K_conv（新 Core 认；老 Core 本就没收到过）。
+    task_ids = await asyncio.to_thread(_xshare.actor_task_ids, redis_client_user, owner_user_id, device_id, grantee)
+    forgot_sent = False
+    if owner_ws is not None and task_ids:
+        try:
+            await asyncio.wait_for(owner_ws.send_json({"type": "conv_keys_forget", "task_ids": task_ids}), 5)
+            forgot_sent = True
+        except Exception:
+            forgot_sent = False
+    # 2) 文件流：对方经这台执行端的进行中传输立即失败。
+    aborted_files = _file_bridge.abort_user(owner_ws, grantee) if owner_ws is not None else 0
+    # 3) 交互终端：摘路由（之后执行端输出不再送达对方），执行端侧 detach（shell 不杀），再限时关客户端。
     detach_ids: List[str] = []
     victims: List[Any] = []
     async with _terminal_routes_lock:
@@ -14072,42 +14092,36 @@ async def _executor_share_revoke_cleanup(owner_user_id: str, device_id: str, gra
                 and group.get("raw_device_id") == device_id
             ):
                 _clients = cast(List[Dict[str, Any]], group.get("clients") or [])
-                victims.extend(c.get("ws") for c in _clients)
+                victims.extend(c.get("ws") for c in _clients if c.get("ws") is not None)
                 del _terminal_routes[term_id]
                 detach_ids.append(term_id)
-    for ws in victims:
-        if ws is None:
-            continue
-        try:
-            await ws.send_json({"type": "term_error", "error": "executor access revoked", "code": "access_revoked"})
-        except Exception:
-            pass
-        try:
-            await ws.close()
-        except Exception:
-            pass
-        closed_terms += 1
-    async with _executor_ws_lock:
-        owner_ws = _executor_ws_connections.get((owner_user_id, device_id))
     for term_id in detach_ids:
         if owner_ws is not None:
             try:
-                await owner_ws.send_json({"type": "term_detach", "term_id": term_id})
+                await asyncio.wait_for(owner_ws.send_json({"type": "term_detach", "term_id": term_id}), 5)
             except Exception:
                 pass
-    # 2) 文件流：对方经这台执行端的进行中传输立即失败。
-    aborted_files = _file_bridge.abort_user(owner_ws, grantee) if owner_ws is not None else 0
-    # 3) 对话密钥：通知执行端丢弃为对方任务暂存的 K_conv（新 Core 认；老 Core 本就没收到过）。
-    task_ids = await asyncio.to_thread(_xshare.actor_task_ids, redis_client_user, owner_user_id, device_id, grantee)
-    forgot_sent = False
-    if owner_ws is not None and task_ids:
+
+    async def _close_client(ws: Any) -> None:
         try:
-            await owner_ws.send_json({"type": "conv_keys_forget", "task_ids": task_ids})
-            forgot_sent = True
+            await asyncio.wait_for(
+                ws.send_json({"type": "term_error", "error": "executor access revoked", "code": "access_revoked"}), 2
+            )
         except Exception:
-            forgot_sent = False
+            pass
+        try:
+            await asyncio.wait_for(ws.close(), 2)
+        except Exception:
+            pass
+
+    for ws in victims:
+        # 后台关闭：路由已摘、执行端已 detach，对方即使不配合握手也收不到任何终端输出，
+        # 撤权请求本身不等它。
+        _t = asyncio.create_task(_close_client(ws))
+        _revoke_close_tasks.add(_t)
+        _t.add_done_callback(_revoke_close_tasks.discard)
     return {
-        "closed_terminals": closed_terms,
+        "closed_terminals": len(victims),
         "aborted_file_transfers": aborted_files,
         "key_forget_task_count": len(task_ids),
         "key_forget_delivered": forgot_sent,
