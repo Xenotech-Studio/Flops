@@ -845,3 +845,66 @@ def test_concurrent_shared_create_returns_one_atomic_creation_marker(pytestconfi
         second, _ = results[1]
         assert first == second and len(first["instances"]) == 1
         assert S.list_shared_tabs(redis, U, "create-race") == [first]
+
+
+def test_real_navigate_handler_turns_a_neutral_newtab_into_one_local_instance_and_notifies_followers():
+    """Exercise the production HTTP handler, not merely the store mutation.
+
+    A device-neutral flops://newtab has no browser entity.  The first explicit
+    navigation must preserve its shared identity, materialize only the source
+    device, and invalidate the other renderer through the realtime inbox.
+    """
+    import ast
+    import asyncio
+    import typing
+    from pathlib import Path
+
+    redis = FakeRedis()
+    neutral = S.open_shared_tab(redis, U, "neutral-conv", "synthetic-mac", S.NEW_TAB_URL, "newtab-click")
+    assert neutral and neutral["instances"] == []
+    changes, pushes = [], []
+
+    async def changed(*args):
+        changes.append(args)
+
+    async def push(*args):
+        pushes.append(args)
+
+    tree = ast.parse((Path(__file__).parents[2] / "server.py").read_text())
+    handler = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+                   and node.name == "cobrowser_shared_tab_navigate")
+    handler.decorator_list = []
+
+    class HTTPError(Exception):
+        def __init__(self, status_code, detail):
+            self.status_code = status_code
+            super().__init__(detail)
+
+    namespace = {
+        "asyncio": asyncio, "Dict": typing.Dict, "Any": typing.Any, "List": typing.List,
+        "cast": typing.cast, "Depends": lambda _: None, "HTTPException": HTTPError,
+        "get_current_user_id": None, "redis_client_user": redis, "cobrowser_store": S,
+        "_require_shared_tab_v2_executor": lambda _user, device: device,
+        "_cobrowser_push_shared_instance": push,
+        "_inbox_sse_notify_cobrowser_shared_tabs_changed": changed,
+    }
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), "server.py", "exec"), namespace)
+
+    async def navigate():
+        reply = await namespace["cobrowser_shared_tab_navigate"]({
+            "shared_tab_id": neutral["shared_tab_id"], "generation": neutral["generation"],
+            "base_revision": neutral["canonical_revision"], "url": "https://synthetic.example/landing",
+            "source": "explicit", "device_id": "synthetic-mac",
+        }, U)
+        # Let create_task fanout run exactly once in this isolated event loop.
+        await asyncio.sleep(0)
+        return reply
+
+    reply = asyncio.run(navigate())
+    assert reply["ok"]
+    tab = S.list_shared_tabs(redis, U, "neutral-conv")[0]
+    assert tab["shared_tab_id"] == neutral["shared_tab_id"]
+    assert tab["canonical_revision"] == neutral["canonical_revision"] + 1
+    assert [row["device_id"] for row in tab["instances"]] == ["synthetic-mac"]
+    assert changes == [(U, "neutral-conv")]
+    assert len(pushes) == 1 and pushes[0][1] == "synthetic-mac"
