@@ -7443,6 +7443,23 @@ async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Dep
     return result
 
 
+@app.post("/api/cobrowser/shared_tabs/reload")
+async def cobrowser_shared_tab_reload(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    _require_shared_tab_v2_executor(user_id, str(body.get("device_id") or "").strip())
+    cid, tab_id, generation, revision = str(body.get("conversation_id") or "").strip(), str(body.get("shared_tab_id") or "").strip(), int(body.get("generation") or 0), int(body.get("canonical_revision") or 0)
+    tab = await asyncio.to_thread(cobrowser_store.get_shared_tab_for_reload, redis_client_user, user_id, cid, tab_id, generation, revision)
+    if not tab:
+        raise HTTPException(status_code=409, detail="stale shared reload")
+    if not tab_id or not generation:
+        raise HTTPException(status_code=400, detail="shared identity required")
+    rows = cast("List[Dict[str, Any]]", tab.get("instances") or [])
+    for row in rows:
+        target = str(row.get("device_id") or "")
+        if target:
+            asyncio.create_task(_send_run_tool_and_wait_stream(user_id=user_id, device_id=target, task_id=uuid.uuid4().hex, tool_name="local_browser_relay", arguments={"command": "sharedtab.reload", "args": {"sharedTabId": tab_id, "generation": generation, "canonicalRevision": revision, "hard": bool(body.get("hard"))}}, stream_sink=None, timeout_seconds=10.0, conversation_id=cid))
+    return {"ok": True}
+
+
 @app.post("/api/cobrowser/shared_tabs/migrate_legacy")
 async def cobrowser_shared_tab_migrate_legacy(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
     """Migrate only the requesting v2 device's v1 entity; never URL-merge."""

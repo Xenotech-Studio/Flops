@@ -825,6 +825,15 @@ def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, devic
     return tab
 
 
+def get_shared_tab_for_reload(redis_client: Any, user_id: str, conversation_id: str, tab_id: str, generation: int, canonical_revision: int) -> Optional[Dict[str, Any]]:
+    """Authenticated, conversation-scoped reload fence; returns no URL-bearing payload."""
+    tab = _load_shared_tab(redis_client, user_id, _s(tab_id))
+    if not tab or _s(tab.get("conversation_id")) != _s(conversation_id): return None
+    if int(tab.get("generation") or 0) != int(generation): return None
+    if int(tab.get("canonical_revision") or 0) != int(canonical_revision): return None
+    return _shared_public(tab)
+
+
 def create_shared_tab(
     redis_client: Any, user_id: str, conversation_id: str, device_id: str, url: str, mutation_id: str,
 ) -> Tuple[Optional[Dict[str, Any]], bool]:
