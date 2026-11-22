@@ -288,6 +288,50 @@ def format_agy_bounded_response(response: Any, max_chars: int = AGY_MAX_RESULT_C
     return {"text": bounded, "truncated": True, "total_chars": total, "omitted_chars": omitted}
 
 
+def is_agy_superseded_task_finish(
+    task_id: str,
+    session_rec: dict[str, Any] | None,
+    data: dict[str, Any],
+    *,
+    kind: str = "",
+) -> bool:
+    """Return True when an AGY task_finished belongs to an older/superseded submission.
+
+    An older AGY prompt superseded by a consecutive append must never overwrite
+    the session's newer active/completed state, reap the newer running task, or
+    wake the spawner with a false ``agy_delivery_unknown`` failure.
+    """
+    subagent_kind = (kind or str(data.get("subagent_kind") or "")).strip().lower()
+    if subagent_kind != "agy":
+        return False
+    exec_status = str(data.get("execution_status") or "").strip().lower()
+    if data.get("superseded") is True or exec_status == "superseded":
+        return True
+    if not isinstance(session_rec, dict):
+        return False
+    rec_tid = str(session_rec.get("task_id") or "").strip()
+    tid = str(task_id or "").strip()
+    if not rec_tid or not tid or rec_tid == tid:
+        return False
+    rec_seq = session_rec.get("turn_sequence")
+    data_seq = data.get("turn_sequence")
+    if isinstance(rec_seq, int) and isinstance(data_seq, int):
+        if data_seq < rec_seq:
+            return True
+        if data_seq > rec_seq:
+            return False
+    rec_status = str(session_rec.get("status") or "").strip().lower()
+    if rec_status == "running":
+        return True
+    te = data.get("terminal_error")
+    te_code = str(cast(dict[str, Any], te).get("code") or "") if isinstance(te, dict) else ""
+    if rec_status in ("done", "partial") and (
+        exec_status == "unknown" or data.get("agent_ok") is False or te_code == "agy_delivery_unknown"
+    ):
+        return True
+    return False
+
+
 def normalize_agy_task_finished(data: dict[str, Any], *, kind: str = "") -> dict[str, Any]:
     """Ensure AGY completion notifications use only structured result.response and preserve partial/failed truth."""
     subagent_kind = (kind or str(data.get("subagent_kind") or "")).strip().lower()
@@ -376,10 +420,15 @@ def normalize_agy_task_finished(data: dict[str, Any], *, kind: str = "") -> dict
     else:
         out["result_text"] = ""
         if not out.get("result_state"):
+            exec_status = str(out.get("execution_status") or "").strip().lower()
             looks_ndjson = bool(raw_tail.strip()) and (
                 raw_tail.lstrip().startswith("{") or '"event"' in raw_tail or '"step_update"' in raw_tail
             )
-            out["result_state"] = "unparsed_log_tail" if looks_ndjson else "empty_response"
+            out["result_state"] = (
+                "unparsed_log_tail"
+                if looks_ndjson
+                else ("receipt_unknown" if exec_status == "unknown" else "empty_response")
+            )
     # Never allow raw AGY NDJSON stream lines to become completion summaries.
     out["log_tail"] = ""
     out["log_tail_truncated"] = False

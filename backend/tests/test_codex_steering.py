@@ -533,3 +533,121 @@ def test_claude_card_receipts_use_durable_task_not_shared_turn(product, monkeypa
     assert read('steer', executor='another-device') is None
     assert read('missing') is None
     rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize('old_finish_payload', [
+    # New executor: explicit superseded completion
+    {
+        'status': 'exited', 'exit_code': 0, 'agent_ok': True, 'agy_control': True,
+        'execution_status': 'superseded', 'superseded': True, 'turn_sequence': 1,
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': 'agy-append-sid',
+        'result_text': '',
+    },
+    # Old executor: false agy_delivery_unknown failure without superseded/turn_sequence fields
+    {
+        'status': 'exited', 'exit_code': 1, 'agent_ok': False,
+        'execution_status': 'unknown',
+        'terminal_error': {'code': 'agy_delivery_unknown', 'source': 'agy_acp', 'message': 'unknown'},
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': 'agy-append-sid',
+        'result_text': '',
+    },
+])
+def test_agy_consecutive_append_old_finish_preserves_running_new_task(product, monkeypatch, old_finish_payload):
+    from agent.tools.subagent.steering import AGY_CAPABILITY
+    server, r, user = product
+    device, conv, sid = 'test-device', 'test-parent', 'agy-append-sid'
+    r.set(f'conversation:{user}:{conv}', json.dumps({}))
+    executor = {'device_id': device, 'device_name': device,
+                'capabilities': ['executor.agy.agent', 'executor.subagent.title.v1', AGY_CAPABILITY]}
+    r.set(f'local_executor:{user}:{device}', json.dumps(executor))
+    monkeypatch.setattr(server, '_list_online_local_executors', lambda _: [executor])
+    monkeypatch.setattr(server, '_executor_online_state', lambda _: {'online': True})
+    monkeypatch.setattr(server, '_resolve_executor_id', lambda *_: {'ok': True, 'device_id': device})
+    monkeypatch.setattr(server, '_augment_local_result_with_executor', lambda *a: None)
+    monkeypatch.setattr(server, '_record_executor_memory_success', lambda **k: None)
+    monkeypatch.setattr(server, '_stash_spawner_keys_for_subagent', lambda *a, **k: None)
+
+    # 1) Start task-1 on AGY session.
+    dispatch1 = AsyncMock(return_value={
+        'ok': True, 'success': True, 'agent_type': 'agy', 'agy_control': True,
+        'task_id': 'agy-t1', 'session_id': sid, 'turn_sequence': 1, 'background': True,
+        'delivery': {'status': 'accepted', 'method': 'session/prompt', 'submission_mode': 'idle',
+                     'transport': 'written', 'upstream_confirmation': 'unknown'},
+        'execution_status': 'running',
+    })
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch1)
+    r.sadd(f'running_bg_tasks:{user}:{conv}', 'agy-t1')
+    r.sadd(f'running_bg_tasks_by_device:{user}:{device}', f'{conv}|agy-t1')
+    asyncio.run(server._execute_via_executor(None, function_name='subagent_start', arguments={
+        'agent_type': 'agy', 'title': 'AGY append test', 'prompt': 'first', 'device_id': device, 'track': 'notify',
+    }, tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv))
+
+    # 2) Consecutive append task-2 while task-1 is still running.
+    dispatch2 = AsyncMock(return_value={
+        'ok': True, 'success': True, 'agent_type': 'agy', 'agy_control': True,
+        'task_id': 'agy-t2', 'session_id': sid, 'turn_sequence': 2, 'background': True,
+        'delivery': {'status': 'accepted', 'method': 'session/prompt', 'submission_mode': 'busy',
+                     'transport': 'written', 'upstream_confirmation': 'unknown'},
+        'execution_status': 'running',
+    })
+    monkeypatch.setattr(server, '_send_run_tool_and_wait_stream', dispatch2)
+    r.sadd(f'running_bg_tasks:{user}:{conv}', 'agy-t2')
+    r.sadd(f'running_bg_tasks_by_device:{user}:{device}', f'{conv}|agy-t2')
+    asyncio.run(server._execute_via_executor(None, function_name='subagent_continue', arguments={
+        'agent_type': 'agy', 'prompt': 'append', 'session_id': sid, 'device_id': device, 'track': 'notify',
+    }, tool_domains=['/tools/subagent'], user_id=user, conversation_id=conv))
+
+    assert r.smembers(f'running_bg_tasks:{user}:{conv}') == {'agy-t2'}
+    assert r.smembers(f'running_bg_tasks_by_device:{user}:{device}') == {f'{conv}|agy-t2'}
+    assert r.get(f'subagent_task:{user}:agy-t2') is not None
+
+    # 3) Old task-1 finishes (either superseded or legacy agy_delivery_unknown):
+    #    MUST NOT mark session failed, MUST NOT reap running task-2, MUST NOT wake spawner.
+    assoc1 = {'kind': 'agy', 'track': 'notify', 'session_id': sid,
+              'spawner_conversation_id': conv, 'device_id': device}
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'agy-t1', assoc1, dict(old_finish_payload)))
+    sess_mid = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess_mid['status'] == 'running'
+    assert sess_mid['task_id'] == 'agy-t2'
+    assert not sess_mid.get('terminal_error')
+    assert r.smembers(f'running_bg_tasks:{user}:{conv}') == {'agy-t2'}
+    assert r.smembers(f'running_bg_tasks_by_device:{user}:{device}') == {f'{conv}|agy-t2'}
+    assert r.get(f'subagent_task:{user}:agy-t2') is not None
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 0
+    server._wake_spawner_for_subagent.assert_not_awaited()
+
+    # 4) New task-2 completes with real reply (even with background_tools_pending=True):
+    #    updates session to done, reaps running set, pushes one completion event, wakes spawner once.
+    assoc2 = json.loads(r.get(f'subagent_task:{user}:agy-t2'))
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'agy-t2', assoc2, {
+        'status': 'exited', 'exit_code': 0, 'agent_ok': True, 'agy_control': True,
+        'execution_status': 'completed', 'turn_sequence': 2, 'background_tools_pending': True,
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid,
+        'result_text': '最终真实答复',
+    }))
+    sess_done = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess_done['status'] == 'done'
+    assert sess_done['task_id'] == 'agy-t2'
+    assert sess_done['result_summary'] == '最终真实答复'
+    assert sess_done['background_tools_pending'] is True
+    assert not sess_done.get('terminal_error')
+    assert r.smembers(f'running_bg_tasks:{user}:{conv}') == set()
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 1
+    ev = json.loads(r.lindex(f'pending_task_events:{user}:{conv}', 0))
+    assert ev['status'] == 'done'
+    assert ev['agent_ok'] is True
+    assert ev['summary'] == '最终真实答复'
+    assert ev['background_tools_pending'] is True
+    assert server._wake_spawner_for_subagent.await_count == 1
+
+    # 5) Even a late out-of-order unknown finish for task-1 after task-2 completed must not clobber task-2.
+    asyncio.run(server._subagent_cli_task_finished_with_models(user, 'agy-t1', assoc1, {
+        'status': 'exited', 'exit_code': 1, 'agent_ok': False, 'execution_status': 'unknown',
+        'terminal_error': {'code': 'agy_delivery_unknown', 'source': 'agy_acp', 'message': 'late'},
+        'subagent_kind': 'agy', 'subagent_track': 'notify', 'session_id': sid, 'result_text': '',
+    }))
+    sess_after = json.loads(r.get(f'subagent_session:{user}:{sid}'))
+    assert sess_after['status'] == 'done'
+    assert sess_after['result_summary'] == '最终真实答复'
+    assert r.llen(f'pending_task_events:{user}:{conv}') == 1
+    assert server._wake_spawner_for_subagent.await_count == 1

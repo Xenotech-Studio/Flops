@@ -453,12 +453,19 @@ def test_executor_finished_fields_include_false_and_error():
         "denied_actions": [{"action": "read_file", "reason": "denied"}],
         "result_text_truncated": True, "result_text_total_chars": 9000, "result_state": "truncated",
         "terminal_error": rejected(),
+        "agy_control": True, "superseded": True, "superseded_by_task_id": "t2",
+        "superseded_by_sequence": 2, "background_tools_pending": True,
     })
     assert result["agent_ok"] is False and result["terminal_error"] == rejected()
     assert result["partial"] is True
     assert result["denied_actions"] == [{"action": "read_file", "reason": "denied"}]
     assert result["result_text_truncated"] is True and result["result_text_total_chars"] == 9000
     assert result["result_state"] == "truncated"
+    assert result["agy_control"] is True
+    assert result["superseded"] is True
+    assert result["superseded_by_task_id"] == "t2"
+    assert result["superseded_by_sequence"] == 2
+    assert result["background_tools_pending"] is True
 
 
 def test_agy_server_notification_handles_long_empty_denied_failed_and_legacy_core(api):
@@ -561,3 +568,26 @@ def test_agy_server_notification_handles_long_empty_denied_failed_and_legacy_cor
     ev_claude = events[-1]
     assert ev_claude["subagent_kind"] == "claude" and len(ev_claude["summary"]) == 400
     assert ev_claude["summary"].startswith("Claude plain diagnostic ")
+
+    # 7. AGY background_tools_pending and genuine receipt_unknown render honest meta messages.
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-bg-ok", assoc,
+        {"status": "exited", "exit_code": 0, "agent_ok": True, "execution_status": "completed",
+         "background_tools_pending": True, "result_text": "已开始后台构建，稍后回报"},
+    ))
+    ev_bg = events[-1]
+    assert ev_bg["status"] == "done" and ev_bg["background_tools_pending"] is True
+    meta_bg = formatter._format_subagent_done_as_meta_user_content(ev_bg)
+    assert "回合结束时仍有后台工具在执行" in meta_bg and "已开始后台构建，稍后回报" in meta_bg
+
+    asyncio.run(scope._subagent_cli_task_finished_with_models(
+        "u", "t-unknown", assoc,
+        {"status": "exited", "exit_code": 1, "agent_ok": False, "execution_status": "unknown",
+         "terminal_error": {"code": "agy_delivery_unknown", "source": "agy_acp", "message": "disconnect"},
+         "result_text": ""},
+    ))
+    ev_unk = events[-1]
+    assert ev_unk["result_state"] == "receipt_unknown" and ev_unk["execution_status"] == "unknown"
+    meta_unk = formatter._format_subagent_done_as_meta_user_content(ev_unk)
+    assert "ACP 连接中断或未收到明确执行回执" in meta_unk
+    assert "AGY 最终 result.response 为空" not in meta_unk

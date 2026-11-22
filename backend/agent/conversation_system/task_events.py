@@ -292,6 +292,8 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
             if isinstance(total_chars, int) and total_chars > 0
             else "- 最终答复截断: 已按有界长度截断"
         )
+    if kind == "agy" and event.get("background_tools_pending") is True:
+        lines.append("- 后台工具: 回合结束时仍有后台工具在执行，后续动态可通过 subagent_get_session 查看")
     if observed_at:
         lines.append(f"- 完成时间: {observed_at}")
     if kind == "codex" and event.get("subscription_quota") is not None:
@@ -328,6 +330,8 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
         rstate = str(event.get("result_state") or "")
         if rstate == "unparsed_log_tail":
             lines.append("（旧执行端未上报结构化 result_text，且 log_tail 不含完整 result 事件；已拦截原始 NDJSON 行，未将中间事件误作最终答复。）")
+        elif rstate == "receipt_unknown":
+            lines.append("（ACP 连接中断或未收到明确执行回执，本次未自动重发；请先用 subagent_get_session 查看当前会话状态。）")
         elif rstate == "empty_response":
             lines.append("（AGY 最终 result.response 为空，本次未返回文本答复。）")
         else:

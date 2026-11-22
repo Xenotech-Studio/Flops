@@ -1089,8 +1089,29 @@ async def _subagent_cli_task_finished_with_models(
     user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any],
 ) -> None:
     """Run outside the websocket receive loop so its model-list reply can arrive."""
-    from agent.tools.subagent.api import failure_fields, normalize_agy_task_finished
-    normalized = normalize_agy_task_finished(data, kind=str(assoc.get("kind") or ""))
+    from agent.tools.subagent.api import failure_fields, is_agy_superseded_task_finish, normalize_agy_task_finished
+    kind = str(assoc.get("kind") or data.get("subagent_kind") or "")
+    session_id = str(assoc.get("session_id") or data.get("session_id") or "").strip()
+    session_rec: Optional[Dict[str, Any]] = None
+    if session_id:
+        try:
+            session_rec = get_subagent_session(redis_client_user, user_id, session_id)
+        except Exception:
+            session_rec = None
+    if is_agy_superseded_task_finish(task_id, session_rec, data, kind=kind):
+        current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+        saved = {
+            **current,
+            **{k: v for k, v in assoc.items() if v is not None},
+            "completed": True,
+            "superseded": True,
+            "execution_status": "superseded",
+            "completion_status": "superseded",
+        }
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+        _evict_spawner_keys_for_subagent(task_id)
+        return
+    normalized = normalize_agy_task_finished(data, kind=kind)
     enriched = await _enrich_subagent_model_failure(
         normalized, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
         user_id, str(assoc.get("spawner_conversation_id") or ""), assoc.get("device_id"),
@@ -2165,7 +2186,7 @@ async def _execute_via_executor_inner(
                             **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
                             "prompt_preview": str(args.get("prompt") or "")[:120],
-                            **{k: result[k] for k in ("title", "title_source", "model", "agy_control") if k in result},
+                            **{k: result[k] for k in ("title", "title_source", "model", "agy_control", "turn_sequence") if k in result},
                             **({"subscription_quota": result["subscription_quota"]}
                                if _subagent_agent_type(args) == "codex" and isinstance(result.get("subscription_quota"), dict)
                                else {}),
@@ -2188,6 +2209,7 @@ async def _execute_via_executor_inner(
                             "device_id": active_device_id,
                             "requested_model": args.get("model"),
                             "cwd": result.get("cwd") or args.get("cwd"),
+                            **{k: result[k] for k in ("agy_control", "turn_sequence") if k in result},
                             **_subagent_saved_failure(user_id, task_id=_sa_tid),
                             "origin_device_id": current_origin_device_id(),
                             "run_id": ctx.run_id if ctx else None,
@@ -5548,8 +5570,17 @@ def _subagent_cli_task_finished_push(
     spawner = str(assoc.get("spawner_conversation_id") or "").strip()
     status = str(data.get("status") or "exited")
     exit_code = data.get("exit_code")
-    from agent.tools.subagent.api import failure_fields, normalize_agy_task_finished
+    from agent.tools.subagent.api import failure_fields, is_agy_superseded_task_finish, normalize_agy_task_finished
     subagent_kind = str(assoc.get("kind") or data.get("subagent_kind") or "claude")
+    rec: Optional[Dict[str, Any]] = None
+    if session_id:
+        try:
+            rec = get_subagent_session(redis_client_user, user_id, session_id)
+        except Exception:
+            rec = None
+    if is_agy_superseded_task_finish(task_id, rec, data, kind=subagent_kind):
+        log.info("[subagent-cli] task=%s session=%s 已被后续 AGY 任务接管，跳过状态覆盖、清理与通知", task_id, session_id)
+        return
     data = normalize_agy_task_finished(data, kind=subagent_kind)
     rich_failure = failure_fields(data)
     log_tail = str(data.get("log_tail") or "").strip()
@@ -5568,6 +5599,7 @@ def _subagent_cli_task_finished_push(
         {k: data[k] for k in (
             "result_state", "result_text_truncated", "result_text_total_chars",
             "actual_model", "actual_model_source", "actual_model_status",
+            "execution_status", "background_tools_pending", "delivery",
         ) if data.get(k) not in (None, "", False)}
         if subagent_kind == "agy"
         else {}
@@ -5596,7 +5628,6 @@ def _subagent_cli_task_finished_push(
     )
     if session_id:
         try:
-            rec = get_subagent_session(redis_client_user, user_id, session_id)
             if isinstance(rec, dict):
                 title = str(data.get("title") or rec.get("title") or "")
                 title_source = str(data.get("title_source") or rec.get("title_source") or "")
@@ -5606,7 +5637,11 @@ def _subagent_cli_task_finished_push(
                         model = rec_model
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary, **rich_failure, **agy_meta, **codex_quota_meta,
+                {"status": new_status, "result_summary": summary,
+                 **({"terminal_error": {}, "model_discovery": {}} if ok else {}),
+                 **rich_failure, **agy_meta, **codex_quota_meta,
+                 **({"task_id": task_id} if task_id else {}),
+                 **({"turn_sequence": data["turn_sequence"]} if isinstance(data.get("turn_sequence"), int) else {}),
                  **({"model": model} if model else {}),
                  **{k: data[k] for k in ("title", "title_source") if k in data}},
             )
