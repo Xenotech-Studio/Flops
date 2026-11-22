@@ -820,18 +820,23 @@ def _store_shared_tab(pipe: Any, user_id: str, tab: Dict[str, Any]) -> None:
 
 
 def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, device_id: str, url: str, mutation_id: str = "") -> Optional[Dict[str, Any]]:
-    """Create one shared tab and exactly one local device instance.
+    """Return the shared tab for callers that only need the record."""
+    tab, _ = create_shared_tab(redis_client, user_id, conversation_id, device_id, url, mutation_id)
+    return tab
 
-    No other device is added here. This is the critical distinction from v1's
-    device-bound window record: seeing a shared tab never implies creating a
-    WebContentsView on the viewing device.
-    """
+
+def create_shared_tab(
+    redis_client: Any, user_id: str, conversation_id: str, device_id: str, url: str, mutation_id: str,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Return the shared tab and whether this request committed its creation."""
+    from redis.exceptions import WatchError
+
     cid, did, clean_url = _s(conversation_id), _s(device_id), _s(url)[:2048]
     if not redis_client or not _s(user_id) or not cid or not did or not clean_url:
-        return None
+        return None, False
     mutation_id = _s(mutation_id) or secrets.token_hex(16)
     if len(mutation_id) > 128:
-        return None
+        return None, False
     request_key = _shared_create_key(user_id, cid, mutation_id)
     now = int(time.time() * 1000)
     tab_id = f"stab-{secrets.token_hex(12)}"
@@ -853,23 +858,32 @@ def open_shared_tab(redis_client: Any, user_id: str, conversation_id: str, devic
             "last_known_url": clean_url, "last_known_title": "", "last_seen_at": now,
         }],
     }
-    pipe: Any = None
-    try:
-        pipe = redis_client.pipeline()
-        pipe.watch(request_key)
-        previous = _s(pipe.get(request_key))
-        if previous:
-            existing = _load_shared_tab(redis_client, user_id, previous)
-            if existing and _s(existing.get("conversation_id")) == cid:
-                return _shared_public(existing)
-        pipe.multi()
-        _store_shared_tab(pipe, user_id, tab)
-        pipe.set(request_key, tab_id)
-        pipe.execute()
-    except Exception:  # noqa: BLE001
-        logger.exception("create shared tab failed")
-        return None
-    return _shared_public(tab)
+    for _ in range(5):
+        pipe: Any = None
+        try:
+            pipe = redis_client.pipeline()
+            pipe.watch(request_key)
+            previous = _s(pipe.get(request_key))
+            if previous:
+                existing = _load_shared_tab(pipe, user_id, previous, strict=True)
+                if existing and _s(existing.get("conversation_id")) == cid:
+                    return _shared_public(existing), False
+                # Keep a spent mutation ID reserved after deletion.
+                return None, False
+            pipe.multi()
+            _store_shared_tab(pipe, user_id, tab)
+            pipe.set(request_key, tab_id)
+            pipe.execute()
+            return _shared_public(tab), True
+        except WatchError:
+            continue
+        except Exception:  # noqa: BLE001
+            logger.exception("create shared tab failed")
+            return None, False
+        finally:
+            if pipe is not None:
+                pipe.reset()
+    return None, False
 
 
 def migrate_legacy_window_to_shared(
