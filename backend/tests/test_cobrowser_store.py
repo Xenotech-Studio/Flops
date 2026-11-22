@@ -749,3 +749,99 @@ def test_real_redis_migration_cas_against_inflight_sync_and_navigation():
         process.terminate()
         process.wait(timeout=5)
         shutil.rmtree(socket_dir)
+
+
+def test_shared_create_http_keeps_legacy_creation_and_replay_has_no_side_effects():
+    import ast
+    import asyncio
+    import typing
+    from pathlib import Path
+
+    from fastapi import Depends, FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+
+    redis = FakeRedis()
+    app = FastAPI()
+    selections = []
+    metadata = []
+    pushes = []
+
+    async def selection(*args):
+        selections.append(args)
+
+    async def changed(*args):
+        metadata.append(args)
+
+    async def finish_push():
+        pass
+
+    def push(*args):
+        pushes.append(args)
+        return finish_push()
+
+    tree = ast.parse((Path(__file__).parents[2] / "server.py").read_text())
+    handler = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+                   and node.name == "cobrowser_shared_tabs_open")
+    namespace = {
+        "app": app, "asyncio": asyncio, "Dict": typing.Dict, "Any": typing.Any,
+        "Optional": typing.Optional, "cast": typing.cast, "Depends": Depends,
+        "HTTPException": HTTPException, "get_current_user_id": lambda: U,
+        "redis_client_user": redis, "cobrowser_store": S,
+        "_require_shared_tab_v2_executor": lambda _user, device: device,
+        "_inbox_sse_notify_cobrowser_shared_selection": selection,
+        "_inbox_sse_notify_cobrowser_shared_tabs_changed": changed,
+        "_cobrowser_push_shared_instance": push,
+    }
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), "server.py", "exec"), namespace)
+    path = "/api/cobrowser/shared_tabs/open"
+    body = {"conversation_id": "conv", "device_id": EID, "url": "https://example.test/"}
+    with TestClient(app) as client:
+        first_legacy = client.post(path, json=body)
+        second_legacy = client.post(path, json=body)
+        assert first_legacy.status_code == second_legacy.status_code == 200
+        assert first_legacy.json()["shared_tab"]["shared_tab_id"] != second_legacy.json()["shared_tab"]["shared_tab_id"]
+        keyed_body = dict(body, mutation_id="same-create")
+        first = client.post(path, json=keyed_body)
+        assert first.status_code == 200
+        tab = first.json()["shared_tab"]
+        selection_before = S.get_shared_selection(redis, U, "conv")
+        selection_after_click = S.select_shared_tab(
+            redis, U, "conv", first_legacy.json()["shared_tab"]["shared_tab_id"], selection_before["revision"],
+        )["selection"]
+        assert len(selections) == len(metadata) == len(pushes) == 3
+        replay = client.post(path, json=keyed_body)
+        assert replay.status_code == 200
+        assert replay.json() == {"ok": True, "shared_tab": tab, "selection": None}
+        assert S.get_shared_selection(redis, U, "conv") == selection_after_click
+        assert len(selections) == len(metadata) == len(pushes) == 3
+        assert len(S.list_shared_tabs(redis, U, "conv")) == 3
+        assert S.delete_shared_tab(redis, U, tab["shared_tab_id"], tab["generation"])["ok"]
+        assert client.post(path, json=keyed_body).status_code == 409
+        assert len(S.list_shared_tabs(redis, U, "conv")) == 2
+
+
+def test_concurrent_shared_create_returns_one_atomic_creation_marker(pytestconfig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from redis import Redis
+
+    barrier = Barrier(2)
+    store = S._store_shared_tab
+
+    def concurrent_store(*args):
+        store(*args)
+        barrier.wait(timeout=5)
+
+    monkeypatch.setattr(S, "_store_shared_tab", concurrent_store)
+    with Redis(unix_socket_path=pytestconfig._flops_test_redis_socket) as redis:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                lambda dev: S.create_shared_tab(redis, U, "create-race", dev, "https://example.test/", "same"),
+                ("synthetic-mac", "synthetic-pc"),
+            ))
+        assert sorted(created for _, created in results) == [False, True]
+        first, _ = results[0]
+        second, _ = results[1]
+        assert first == second and len(first["instances"]) == 1
+        assert S.list_shared_tabs(redis, U, "create-race") == [first]
