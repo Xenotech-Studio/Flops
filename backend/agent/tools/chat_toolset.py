@@ -276,6 +276,10 @@ def flops_capabilities(
             try:
                 if (redis_clients.redis_client_user.scard(f"local_executors:{uid}") or 0) > 0:
                     caps.add("executor:known")
+                else:
+                    from agent.tools.executor_sharing import list_shared_refs
+                    if list_shared_refs(redis_clients.redis_client_user, uid):
+                        caps.add("executor:known")
             except Exception:
                 pass
     if online_resource_nodes:

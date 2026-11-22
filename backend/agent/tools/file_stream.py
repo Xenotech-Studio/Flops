@@ -83,6 +83,19 @@ class FileBridge:
                 except asyncio.QueueFull:
                     pass
 
+    def abort_user(self, peer: Any, user: str) -> int:
+        """Fail every in-flight transfer ``user`` runs through ``peer`` (shared-executor revoke)."""
+        n = 0
+        for transfer in list(self.active.values()):
+            if transfer.peer is peer and transfer.user == user:
+                transfer.failed = True
+                n += 1
+                try:
+                    transfer.queue.put_nowait({"type": "file_error", "status": 403, "error": "Executor access revoked"})
+                except asyncio.QueueFull:
+                    pass
+        return n
+
     async def close(self, transfer: Transfer) -> None:
         self.active.pop(transfer.rid, None)
         with CancelScope(shield=True):

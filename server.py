@@ -1052,7 +1052,7 @@ async def _discover_subagent_models_on_device(
     if redis_client_user is None:
         return discovery_failure(agent_type, device_id, "executor_registry_unavailable")
     try:
-        rec: Dict[str, Any] = json.loads(redis_client_user.get(f"local_executor:{user_id}:{device_id}") or "{}")
+        rec: Dict[str, Any] = json.loads(redis_client_user.get(_executor_record_key(user_id, device_id)) or "{}")
     except Exception:
         rec = {}
     if not _executor_online_state(rec).get("online"):
@@ -1753,7 +1753,7 @@ async def _execute_via_executor_inner(
         bound_id=bound_id, online_ids=online_ids
     ):
         _bound_rec = await asyncio.to_thread(
-            load_owned_device, redis_client_user, user_id, bound_id
+            _load_accessible_device, redis_client_user, user_id, bound_id
         )
         logger.info(
             "[executor] 会话绑定的 %s 不在线，拒绝本次调用（tool=%s）", bound_id, function_name
@@ -1770,8 +1770,16 @@ async def _execute_via_executor_inner(
     )
     if not active_device_id:
         return no_target_refusal()
+    _shared_br = _shared_browser_refusal(user_id, active_device_id, function_name)
+    if _shared_br:
+        return {
+            "success": False,
+            "error": _shared_br,
+            "error_code": "shared_executor_browser_disabled",
+            "device_id": active_device_id,
+        }
 
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         return {
             "success": False,
@@ -2390,11 +2398,34 @@ async def _execute_via_executor_inner(
             # 按对话缓存起来，供随后到达的下载事件算 wire（见 report_browser_download_event）。
             or function_name.startswith("local_browser_")
         )
-        if _needs_key_blobs:
+        _bg_escrow: Optional[bytes] = None
+        if _needs_key_blobs and _xshare.is_shared_id(active_device_id):
+            # 共享执行端：主人机器解不开发起方的 K_user 包裹 blob，也不该拿到。改为（新 Core）
+            # 把这一个对话的 K_conv 交执行端本地暂存，完成时回传 wire 唤醒（见 executor_sharing）。
+            if function_name == "local_exec_command":
+                _bg_escrow = _shared_conv_key_escrow(conversation_id, executor_caps)
+        elif _needs_key_blobs:
             _bg_kcb, _bg_kab = _bg_task_key_blobs(user_id, conversation_id)
         result = await dispatch(
-            function_name, args, k_conv_blob=_bg_kcb, k_agent_blob=_bg_kab
+            function_name, args, k_conv_blob=_bg_kcb, k_agent_blob=_bg_kab,
+            **({"k_conv_escrow": _bg_escrow} if _bg_escrow else {}),
         )
+    if function_name == "local_task_list" and isinstance(result, dict) and _xshare.is_shared_id(active_device_id):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
+        # 共享执行端的任务表是整机的：只把发起方自己对话的任务给它的 agent 看。
+        _tl_ref = _xref(user_id, active_device_id)
+        _mine = set(await asyncio.to_thread(
+            _xshare.actor_conversation_ids, redis_client_user, _tl_ref.owner, _tl_ref.device_id, user_id,
+        ))
+        _raw_tl = result.get("tasks")
+        if isinstance(_raw_tl, list):
+            _kept: List[Any] = [
+                t for t in cast(List[Any], _raw_tl)
+                if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("conversation_id") or "") in _mine
+            ]
+            _filtered: Dict[str, Any] = dict(result)
+            _filtered["tasks"] = _kept
+            _filtered["count"] = len(_kept)
+            result = _filtered
     if function_name in ("local_task_detail", "local_task_wait"):
         result = await _subagent_task_result_with_models(user_id, str(args.get("task_id") or ""), result)
     if function_name == "install_skill_on_executor":
@@ -5979,6 +6010,7 @@ async def _startup_executor_death_sweeper() -> None:  # pyright: ignore[reportUn
                         await _reap_dead_bg_tasks_for_device(
                             uid, dev, pairs, reason="disconnect_grace_expired"
                         )
+                    await _reap_shared_actor_tasks(uid, dev, None, reason="disconnect_grace_expired")
                     # 对账完成（无论有没有僵尸任务）：清掉待对账标记，避免下一轮重复处理。
                     await asyncio.to_thread(
                         clear_executor_pending_death, redis_client_user, uid, dev
@@ -6627,7 +6659,7 @@ async def test_tool(
                 ),
             )
         active_device_id = str(resolved.get("device_id") or "").strip()
-        executor_key = f"local_executor:{user_id}:{active_device_id}"
+        executor_key = _executor_record_key(user_id, active_device_id)
         if not redis_client_user or not redis_client_user.exists(executor_key):
             raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
         try:
@@ -6876,7 +6908,10 @@ def _cocoder_require_online_executor(user_id: str, requested_executor_id: str, t
             ),
         )
     active_device_id = str(resolved.get("device_id") or "").strip()
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    _shared_br = _shared_browser_refusal(user_id, active_device_id, tool_name)
+    if _shared_br:
+        raise HTTPException(status_code=403, detail=_shared_br)
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user or not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
     try:
@@ -7267,6 +7302,9 @@ async def cobrowser_windows_open(
         raise HTTPException(status_code=400, detail="conversation_id is required")
     if not device_id and not cobrowser_store.is_newtab_url(url):
         raise HTTPException(status_code=400, detail="device_id is required")
+    _cb_refusal = _shared_browser_refusal(user_id, device_id, "local_browser_relay") if device_id else None
+    if _cb_refusal:
+        raise HTTPException(status_code=403, detail=_cb_refusal)
     rec = await asyncio.to_thread(
         cobrowser_store.open_window, redis_client_user, user_id, device_id, cid, url,
         str((body or {}).get("window_id") or "").strip(), str((body or {}).get("insert_after") or "").strip(),
@@ -7735,11 +7773,12 @@ async def _cocoder_file_peer(user_id: str, device_id: str, write: bool) -> Any:
     active_id = _cocoder_require_online_executor(user_id, device_id, "local_write_file" if write else "local_read_file")
     if redis_client_user is None:
         raise HTTPException(503, "Executor registry unavailable")
-    record = json.loads(redis_client_user.get(f"local_executor:{user_id}:{active_id}") or "{}")
+    record = json.loads(redis_client_user.get(_executor_record_key(user_id, active_id)) or "{}")
     if "executor.files.read_stream.v1" not in record.get("capabilities", []):
         raise HTTPException(501, "Executor has no complete file channel")
+    _conn_key = _executor_conn_key(user_id, active_id)
     async with _executor_ws_lock:
-        peer = _executor_ws_connections.get((user_id, active_id))
+        peer = _executor_ws_connections.get(_conn_key)
     if peer is None:
         raise HTTPException(409, "Executor disconnected")
     return peer
@@ -8313,7 +8352,7 @@ async def cocoder_terminals(
         # 软在线判定：离线机器直接跳过，不像 _cocoder_require_online_executor 那样 400 掉整个请求
         #（多台执行端时，一台离线不该让另一台的终端也查不出来）。
         try:
-            raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}") if redis_client_user else None
+            raw = redis_client_user.get(_executor_record_key(user_id, device_id)) if redis_client_user else None
             if not raw or not _executor_online_state(json.loads(raw)).get("online"):
                 return device_id, None
         except Exception:  # noqa: BLE001
@@ -8449,7 +8488,7 @@ async def test_tool_stream(
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     return
                 active_device_id = str(resolved.get("device_id") or "").strip()
-                executor_key = f"local_executor:{user_id}:{active_device_id}"
+                executor_key = _executor_record_key(user_id, active_device_id)
                 if not redis_client_user.exists(executor_key):
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': f'Executor {_executor_offline_display(user_id, active_device_id)} is offline'}}, ensure_ascii=False)}\n\n"
                     return
@@ -8911,12 +8950,12 @@ from agent.tools.executor_target import (
 )
 from agent.tools.executor_directory import (
     device_display_name,
-    device_key,
     list_owned_devices,
     load_owned_device,
     save_device,
     validate_device_name,
 )
+from agent.tools import executor_sharing as _xshare
 from agent.tools.executor_reconcile import (
     dead_tasks_from_snapshot,
     parse_snapshot_task_ids,
@@ -10765,12 +10804,50 @@ from agent.conversation_system.chatv2_state_impl import (
 #   store.stop_requested；检查点读 run.stop_requested 内存标志。）
 
 
+# -------------------- 执行端共享：调用方 device_id → 真实命名空间 --------------------
+# 共享设备对被授权方以组合 id（<did>@shared:<owner>）出现；凡是要查注册信息 / 找 WebSocket 的地方
+# 一律经下面三个 helper 翻译回 (owner, did)。组合 id 未授权时留在调用方自己的命名空间 → 查不到，
+# 表现为「未注册 / 离线」。授权检查是一次 HEXISTS，与现有同步 Redis 读同量级。
+def _xref(user_id: str, device_id: Any) -> "_xshare.ExecRef":
+    return _xshare.resolve_ref(redis_client_user, user_id, str(device_id or "").strip())
+
+
+def _executor_record_key(user_id: str, device_id: Any) -> str:
+    """调用方有权使用的执行端注册信息 key（自己的 / 共享来的）。"""
+    return _xshare.record_key(redis_client_user, user_id, str(device_id or "").strip())
+
+
+def _executor_conn_key(user_id: str, device_id: Any) -> Tuple[str, str]:
+    """_executor_ws_connections 的 key：(主账号, 原始 device_id)。"""
+    ref = _xref(user_id, device_id)
+    return (ref.owner, ref.device_id)
+
+
+def _load_accessible_device(r: Any, user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
+    """调用方有权使用的执行端注册信息（自己的原样；共享来的转成被授权方视角）。无权 / 不存在 → None。"""
+    ref = _xref(user_id, device_id)
+    payload = load_owned_device(r, ref.owner, ref.device_id)
+    if payload is None:
+        return None
+    return _xshare.decorate_shared(payload, ref.owner, ref.device_id) if ref.shared else payload
+
+
+def _shared_browser_refusal(user_id: str, device_id: Any, tool_name: str) -> Optional[str]:
+    """共享设备首版不开放浏览器能力：是浏览器工具且目标是共享设备 → 返回拒绝文案。"""
+    name = str(tool_name or "")
+    if not (name.startswith("local_browser") or name in BROWSER_TOOL_NAMES):
+        return None
+    if not _xshare.is_shared_id(device_id):
+        return None
+    return "共享执行端暂不开放浏览器能力（Cobrowser / local_browser_*），请改用自己的设备。"
+
+
 def _executor_display_name(user_id: str, device_id: str) -> str:
     """读 Redis 拿 device_name；用于把执行端友好名注入 local_* 工具返回，给前端卡片图标 tooltip 用。"""
     if not redis_client_user or not device_id:
         return ""
     try:
-        raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}")
+        raw = redis_client_user.get(_executor_record_key(user_id, device_id))
         if not raw:
             return ""
         payload: Dict[str, Any] = json.loads(raw)
@@ -10799,7 +10876,7 @@ def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, st
     if not redis_client_user or not user_id or not ids:
         return {}
     try:
-        raws: List[Any] = redis_client_user.mget([device_key(user_id, d) for d in ids])
+        raws: List[Any] = redis_client_user.mget([_executor_record_key(user_id, d) for d in ids])
     except Exception:
         return {}
     out: Dict[str, str] = {}
@@ -10876,6 +10953,12 @@ def _augment_local_result_with_executor(
     if not active_device_id:
         return
     result.setdefault("device_id", active_device_id)
+    _shared_parsed = _xshare.parse_shared_id(active_device_id)
+    if _shared_parsed is not None:
+        # 共享执行端：对调用方统一用组合 id（执行端回包里可能带它自己的原始 device_id），并标 shared。
+        result["device_id"] = active_device_id
+        result["executor_shared"] = True
+        result["executor_owner_user_id"] = _shared_parsed[0]
     if "device_name" not in result:
         nm = _executor_display_name(user_id, active_device_id)
         if nm:
@@ -10935,7 +11018,7 @@ def _executor_redis_merge_workspace_skill(
     """install_skill_on_executor 成功后写入 Redis，避免仅依赖桌面下一轮心跳。skill_source 为缓存，与磁盘 flops-skill-source.json 对齐。"""
     if not redis_client_user or not user_id or not device_id or not skill_slug:
         return
-    key = f"local_executor:{user_id}:{device_id}"
+    key = _executor_record_key(user_id, device_id)
     if not redis_client_user.exists(key):
         return
     try:
@@ -10975,7 +11058,7 @@ def _executor_redis_remove_workspace_skill(user_id: str, device_id: str, skill_s
     """卸载成功后从 Redis 执行端条目中移除该 skill_slug（执行端随后仍会心跳同步，此处减少列表滞后）。"""
     if not redis_client_user or not user_id or not device_id or not skill_slug:
         return
-    key = f"local_executor:{user_id}:{device_id}"
+    key = _executor_record_key(user_id, device_id)
     if not redis_client_user.exists(key):
         return
     try:
@@ -11079,7 +11162,7 @@ def _list_workspace_skills_payload(
             "error": "No target executor: pass device_id, set session default with select_default_executor_for_current_session, or register exactly one device.",
         }
 
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):
         return {
             "success": False,
@@ -11875,6 +11958,32 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+def _shared_executor_event_keys(data: Dict[str, Any], route: "_xshare.EventRoute") -> Dict[str, Any]:
+    """被授权方任务的回传事件：只放行**核对过**的 k_conv_wire。
+
+    钥匙来自主人的机器，必须证明它就是派发时下发给执行端暂存的那把（任务账里的
+    sha256(nonce‖K_conv) 摘要）；对不上 / 没有摘要 / 已撤权 → 当作没带钥匙。K_agent 从不交给
+    主人机器，事件里带的 k_agent_wire 一律丢弃（加密 agent 唤醒走 conv 级 keystash 桥）。
+    解出来的钥匙只用于比对，不落地、不进日志。
+    """
+    out = dict(data)
+    out.pop("k_agent_wire", None)
+    wire = out.pop("k_conv_wire", None)
+    if not (route.granted and route.task_record and isinstance(wire, str) and wire.strip()):
+        return out
+    try:
+        from flops_agent.crypto import decrypt_with_transport_priv
+        kc = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire.strip()))
+    except Exception:
+        logger.warning("shared executor event: k_conv_wire unwrap failed task=%s", out.get("task_id"))
+        return out
+    if len(kc) == 32 and _xshare.verify_kconv(route.task_record, kc):
+        out["k_conv_wire"] = wire.strip()
+    else:
+        logger.warning("shared executor event: k_conv_wire does not match escrowed key task=%s", out.get("task_id"))
+    return out
+
+
 def _reap_dead_bg_tasks_for_device_sync(
     user_id: str, device_id: str, task_pairs: List[Tuple[str, str]]
 ) -> None:
@@ -11893,6 +12002,27 @@ def _reap_dead_bg_tasks_for_device_sync(
             )
         except Exception as _e:
             logger.warning(f"reap remove device index failed task={task_id}: {_e}")
+
+
+async def _reap_shared_actor_tasks(
+    owner_user_id: str, device_id: str, live_ids: Optional[Set[str]], *, reason: str
+) -> None:
+    """对账被授权方在 (owner, device) 上的后台任务：live_ids=None 表示整机已判死（掉线宽限到期）。"""
+    if redis_client_user is None:
+        return
+    try:
+        actors = await asyncio.to_thread(_xshare.shared_actors, redis_client_user, owner_user_id, device_id)
+    except Exception:
+        return
+    pub = _xshare.compose_shared_id(owner_user_id, device_id)
+    for actor in actors:
+        try:
+            indexed = await asyncio.to_thread(get_running_bg_tasks_for_device, redis_client_user, actor, pub)
+            dead = list(indexed) if live_ids is None else dead_tasks_from_snapshot(indexed, live_ids)
+            if dead:
+                await _reap_dead_bg_tasks_for_device(actor, pub, dead, reason=reason)
+        except Exception as _e:
+            logger.warning(f"shared actor reap failed actor={actor} device={device_id}: {_e}")
 
 
 async def _reap_dead_bg_tasks_for_device(
@@ -12226,8 +12356,20 @@ async def ws_executor(websocket: WebSocket):
                         except Exception:
                             pass
                 continue
+            # 共享执行端：这条连接认证的是主账号，但任务可能是被授权方派发的。事件归属由服务端
+            # 自己记的任务账决定（executor_sharing.route_event），不信执行端报的 user_id。
+            ev_uid, ev_did = user_id, device_id
+            ev_route: Optional[_xshare.EventRoute] = None
+            if data.get("type") in ("task_started", "task_finished") and redis_client_user is not None:
+                ev_route = await asyncio.to_thread(
+                    _xshare.route_event, redis_client_user, user_id, device_id,
+                    str(data.get("task_id") or "").strip(), str(data.get("conversation_id") or "").strip(),
+                )
+                if ev_route.shared:
+                    ev_uid, ev_did = ev_route.user_id, ev_route.device_id
+                    data = _shared_executor_event_keys(data, ev_route)
             if (data.get("codex_control") or data.get("claude_control")) and data.get("type") in ("task_started", "task_finished"):
-                asyncio.create_task(_receive_codex_task_event(websocket, user_id, device_id, dict(data)))
+                asyncio.create_task(_receive_codex_task_event(websocket, ev_uid, ev_did, dict(data)))
                 continue
             if data.get("type") == "task_started":
                 # 执行端后台任务*启动*的异步推送：维护会话级「运行中后台任务」集合 + 实时广播 task_status。
@@ -12238,24 +12380,24 @@ async def ws_executor(websocket: WebSocket):
                 if not bg_tid or not conv_id_from_event or not redis_client_user:
                     continue
                 try:
-                    add_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                    add_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
                 except Exception as _e:
                     logger.warning(f"add_running_bg_task failed task={bg_tid}: {_e}")
                 # 设备反向索引双写：掉线对账 / 快照差集据此反查该设备名下运行任务。
                 try:
                     add_running_bg_task_device_index(
-                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                        redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
                     )
                 except Exception as _e:
                     logger.warning(f"add device index failed task={bg_tid}: {_e}")
                 try:
                     asyncio.create_task(
                         _inbox_sse_notify_task_status(
-                            user_id,
+                            ev_uid,
                             conversation_id=conv_id_from_event,
                             task_id=bg_tid,
                             status="running",
-                            device_id=device_id,
+                            device_id=ev_did,
                             description=data.get("description") or "",
                             exit_code=None,
                         )
@@ -12285,9 +12427,9 @@ async def ws_executor(websocket: WebSocket):
                 # continue 永远清不掉 running 集 → 任务卡成僵尸（99e3bffc 根因）。ack 同理每次都回，让
                 # 执行端 outbox 删掉 {task_id}|finished、停止重放；否则可靠投递会无限重发。
                 try:
-                    remove_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                    remove_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
                     remove_running_bg_task_device_index(
-                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                        redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
                     )
                 except Exception as _e:
                     logger.warning(f"remove_running_bg_task(idempotent) failed task={bg_tid}: {_e}")
@@ -12313,29 +12455,29 @@ async def ws_executor(websocket: WebSocket):
                 # notify 推 subagent_done 到 spawner），不走通用【后台任务完成】注入；none 只更状态不推。
                 _sa_assoc = None
                 try:
-                    _sa_assoc = get_subagent_task_assoc(redis_client_user, user_id, bg_tid)
+                    _sa_assoc = get_subagent_task_assoc(redis_client_user, ev_uid, bg_tid)
                 except Exception:
                     _sa_assoc = None
                 if not _sa_assoc and data.get("kind") == "subagent" and data.get("subagent_track") in ("notify", "none"):
                     # A fast terminal error may precede the launch reply/association.
                     _sa_assoc = {"kind": data.get("subagent_kind"), "track": data["subagent_track"],
                                  "session_id": data.get("session_id"), "spawner_conversation_id": conv_id_from_event,
-                                 "device_id": device_id, "cwd": data.get("agent_cwd"),
+                                 "device_id": ev_did, "cwd": data.get("agent_cwd"),
                                  "requested_model": data.get("requested_model")}
                 if _sa_assoc:
                     try:
-                        asyncio.create_task(_subagent_cli_task_finished_with_models(user_id, bg_tid, dict(_sa_assoc), dict(data)))
+                        asyncio.create_task(_subagent_cli_task_finished_with_models(ev_uid, bg_tid, dict(_sa_assoc), dict(data)))
                     except Exception as _e:
                         logger.warning(f"subagent task_finished handle failed task={bg_tid}: {_e}")
                 else:
                     try:
                         push_pending_task_event(
                             redis_client_user,
-                            user_id,
+                            ev_uid,
                             conv_id_from_event,
                             {
                                 "task_id": bg_tid,
-                                "origin_attribution": task_origin(user_id, conv_id_from_event, bg_tid,
+                                "origin_attribution": task_origin(ev_uid, conv_id_from_event, bg_tid,
                                                                   data.get("origin_device_id")),
                                 "status": data.get("status"),
                                 "exit_code": data.get("exit_code"),
@@ -12347,7 +12489,7 @@ async def ws_executor(websocket: WebSocket):
                                 "command": data.get("command"),
                                 "description": data.get("description") or "",
                                 "cwd": data.get("cwd"),
-                                "device_id": device_id,
+                                "device_id": ev_did,
                                 "ended_at": data.get("ended_at"),
                                 # observed_at：服务端收到本完成事件的时刻（ISO，与 subagent_done /
                                 # 微信事件同口径）。drain 按序插位（drain_task_events_at_chat_entry）据此
@@ -12379,24 +12521,24 @@ async def ws_executor(websocket: WebSocket):
                 # 任务结束：从会话运行集移除 + 广播 task_status（final）——让 tab ⏳ / pill 实时熄灯。
                 # 幂等：SETNX dedup 保证重连重发不会重复走到这里，SREM 本身也幂等。
                 try:
-                    remove_running_bg_task(redis_client_user, user_id, conv_id_from_event, bg_tid)
+                    remove_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
                 except Exception as _e:
                     logger.warning(f"remove_running_bg_task failed task={bg_tid}: {_e}")
                 # 设备反向索引双删（与会话 SET 同步）。
                 try:
                     remove_running_bg_task_device_index(
-                        redis_client_user, user_id, device_id, conv_id_from_event, bg_tid
+                        redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
                     )
                 except Exception as _e:
                     logger.warning(f"remove device index failed task={bg_tid}: {_e}")
                 try:
                     asyncio.create_task(
                         _inbox_sse_notify_task_status(
-                            user_id,
+                            ev_uid,
                             conversation_id=conv_id_from_event,
                             task_id=bg_tid,
                             status=(data.get("status") or "exited"),
-                            device_id=device_id,
+                            device_id=ev_did,
                             description=data.get("description") or "",
                             exit_code=data.get("exit_code"),
                         )
@@ -12419,10 +12561,16 @@ async def ws_executor(websocket: WebSocket):
                         # track=none → 不唤醒（fire-and-forget，用户主动 subagent_get_session 查）。关联消费掉。
                         # Query, persist, notify and wake run in order in the detached completion handler.
                         pass
+                    elif ev_route is not None and ev_route.shared and not ev_route.granted:
+                        # 撤权后才完成的被授权方任务：完成事件已入发起方队列、⏳ 已熄灯，
+                        # 但不再由主人机器触发自主 run（等发起方下一次带钥 run 时写入/处理）。
+                        _bg_trigger_log.info(
+                            "SKIP(共享执行端已撤权，不自主唤醒) conv=%s task=%s", conv_id_from_event, bg_tid
+                        )
                     else:
                         asyncio.create_task(
                             _maybe_spawn_background_run_for_task(
-                                user_id, conv_id_from_event, _kcw, _kaw
+                                ev_uid, conv_id_from_event, _kcw, _kaw
                             )
                         )
                 except Exception as _e:
@@ -12452,6 +12600,10 @@ async def ws_executor(websocket: WebSocket):
                                 user_id, device_id, dead, reason="reconnect_snapshot_diff"
                             )
                         )
+                    # 被授权方在这台机器上的后台任务记在各自账号下（组合 device_id），同一份快照对账。
+                    asyncio.create_task(
+                        _reap_shared_actor_tasks(user_id, device_id, live_ids, reason="reconnect_snapshot_diff")
+                    )
                 except Exception as _e:
                     logger.warning(f"task_snapshot diff failed device={device_id}: {_e}")
                 continue
@@ -12510,8 +12662,9 @@ async def ws_executor(websocket: WebSocket):
 
 
 async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
+    _conn_key = _executor_conn_key(user_id, device_id)
     async with _executor_ws_lock:
-        ws = _executor_ws_connections.get((user_id, device_id))
+        ws = _executor_ws_connections.get(_conn_key)
     if ws is None:
         return False
     try:
@@ -12541,7 +12694,13 @@ async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[s
     line = json.dumps(data, ensure_ascii=False)
     async with _terminal_routes_lock:
         group: Optional[Dict[str, Any]] = _terminal_routes.get(term_id)
-        if not group or group["user_id"] != user_id or group["device_id"] != device_id:
+        # 本函数的 (user_id, device_id) 是执行端连接身份 = (主账号, 原始 device_id)；
+        # 被授权方打开的终端在组里另记 owner / raw_device_id（共享执行端）。
+        if (
+            not group
+            or group.get("owner", group["user_id"]) != user_id
+            or group.get("raw_device_id", group["device_id"]) != device_id
+        ):
             return  # 无客户端在看 / 归属不符：term_output 静默丢弃，执行端 scrollback 兜底
         mtype = data.get("type")
         # session_gone 是 attach_only 的 term_open 的**回包**，与 term_ready 同属"谁问谁收"：
@@ -12618,6 +12777,10 @@ async def ws_terminal(websocket: WebSocket):
     if not user_id:
         await _fail("Invalid token")
         return
+    term_ref = _xref(user_id, device_id)
+    if _xshare.is_shared_id(device_id) and not term_ref.shared:
+        await _fail(f"Executor {device_id} is not available")
+        return
     try:
         cols = int(qp.get("cols") or 80)
         rows = int(qp.get("rows") or 24)
@@ -12628,7 +12791,7 @@ async def ws_terminal(websocket: WebSocket):
 
     # 旧版执行端（无 executor.terminal 能力）收到 term_open 会静默忽略，客户端会白等——先拒掉。
     try:
-        executor_raw = redis_client_user.get(f"local_executor:{user_id}:{device_id}") if redis_client_user else None
+        executor_raw = redis_client_user.get(_executor_record_key(user_id, device_id)) if redis_client_user else None
         executor_caps: List[Any] = (cast(Dict[str, Any], json.loads(executor_raw) or {}).get("capabilities") or []) if executor_raw else []
     except Exception:
         executor_caps = []
@@ -12649,6 +12812,9 @@ async def ws_terminal(websocket: WebSocket):
                 group = {
                     "user_id": user_id,
                     "device_id": device_id,
+                    # 执行端侧身份（共享执行端时 ≠ 上面两个）：执行端回包按它对账，撤权按它找组。
+                    "owner": term_ref.owner,
+                    "raw_device_id": term_ref.device_id,
                     "clients": [],
                     "pending": deque(),
                     "await_output": None,
@@ -13607,8 +13773,9 @@ def _raise_executor_skill_uninstall_http(err: str) -> None:
 async def _executor_ws_send_cancel_tool(user_id: str, device_id: str, task_id: str) -> bool:
     if not task_id or not device_id:
         return False
+    _conn_key = _executor_conn_key(user_id, device_id)
     async with _executor_ws_lock:
-        ws = _executor_ws_connections.get((user_id, device_id))
+        ws = _executor_ws_connections.get(_conn_key)
     if not ws:
         return False
     try:
@@ -13624,8 +13791,9 @@ async def _executor_ws_send_set_device_name_and_wait_ack(
     """下发 set_device_name 并等待 executor ack；离线/超时/executor 失败均返回 ok=False + error。"""
     if not device_id:
         return {"ok": False, "error": "missing device_id"}
+    _conn_key = _executor_conn_key(user_id, device_id)
     async with _executor_ws_lock:
-        ws = _executor_ws_connections.get((user_id, device_id))
+        ws = _executor_ws_connections.get(_conn_key)
     if not ws:
         return {"ok": False, "error": "executor offline"}
     req_id = uuid.uuid4().hex
@@ -13657,6 +13825,35 @@ async def _executor_cancel_inflight_for_conversation(user_id: str, conversation_
         if await _executor_ws_send_cancel_tool(user_id, device_id, task_id):
             n += 1
     return n
+
+
+def _shared_conv_key_escrow(conversation_id: str, executor_caps: List[Any]) -> Optional[bytes]:
+    """共享执行端上的后台命令：取本次 run 的 K_conv 交执行端本地暂存（仅该对话、仅新 Core）。
+
+    - 执行端未声明 ``executor.keys.conv_escrow.v1``（老 Core）→ 不下发，完成后不自动唤醒
+      加密对话（事件照常入队，下一次带钥 run 写入）。
+    - 非加密对话 / 本 run 没有 K_conv → 不下发（非加密对话本就无需钥匙即可唤醒）。
+    - K_agent **不**交给主人机器（它跨对话）：加密 agent 的唤醒改走既有的 conv 级 keystash 桥
+      （``kagent:sa:conv:{cid}``，与子 agent 完成回收同一把），这里顺手寄存。
+    """
+    caps = {str(c) for c in executor_caps if c}
+    if _xshare.CONV_KEY_ESCROW_CAPABILITY not in caps or not conversation_id:
+        return None
+    try:
+        from agent.crypto_system.crypto_context import get_active_kagent, get_active_kconv
+        kc = get_active_kconv()
+        ka = get_active_kagent()
+    except Exception:
+        return None
+    if ka:
+        try:
+            _, _cka = _subagent_spawner_keystash_names_conv(conversation_id)
+            _keystash.put(_cka, ka, ttl_seconds=_SUBAGENT_SPAWNER_KEYSTASH_TTL)
+        except Exception:
+            pass
+    if kc and len(kc) == 32:
+        return bytes(kc)
+    return None
 
 
 def _bg_task_key_blobs(user_id: str, conversation_id: str) -> Tuple[Optional[str], Optional[str]]:
@@ -13701,14 +13898,28 @@ async def _send_run_tool_and_wait_stream(
     k_conv_blob: Optional[str] = None,
     k_agent_blob: Optional[str] = None,
     resume: bool = False,
+    k_conv_escrow: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """经 WebSocket 派发 run_tool 并等 stream_chunk + result（框架 ExecutorLink.dispatch 的 WS 接线）。
 
     ``resume=True`` = 重启续派（框架经 ctx.resume_of 判定、上方 _execute_via_executor 传入）：
     先取暂存的终态，没有就登记等待、等执行端重连后 outbox 回放 —— **不发 run_tool**，
     避免执行端重复执行；此时 WS 可以还没连上。
+
+    共享执行端（device_id 是组合 id、授权有效）：翻译到主账号的连接；浏览器工具拒绝；
+    登记任务账让回传事件回到发起账号；不下发发起方的 K_user 包裹 blob（主人机器解不开、也不该拿），
+    ``k_conv_escrow`` 给出时把**这一个对话**的 K_conv 下发给执行端本地暂存（用户确认的设计），
+    任务账里只记它的校验摘要。
     """
-    key = (user_id, device_id)
+    ref = _xref(user_id, device_id)
+    if ref.shared:
+        _br = _shared_browser_refusal(user_id, device_id, tool_name)
+        if _br:
+            return {"success": False, "error": _br, "error_code": "shared_executor_browser_disabled"}
+    elif _xshare.is_shared_id(device_id):
+        # 组合 id 却没有授权（已撤权 / 伪造）：与「未注册」同一种失败，不说明原因。
+        return {"success": False, "error": f"Executor {device_id} is not available", "error_code": "executor_not_registered"}
+    key = (ref.owner, ref.device_id)
     async with _executor_ws_lock:
         ws = _executor_ws_connections.get(key)
     if not ws and not resume:
@@ -13717,12 +13928,28 @@ async def _send_run_tool_and_wait_stream(
     extra: Dict[str, Any] = {"origin_device_id": current_origin_device_id()}
     if conversation_id:
         extra["conversation_id"] = str(conversation_id).strip()
-    # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
-    # executor 据此在 task_finished 时算出 k_conv_wire 供服务端自主起 run（服务端零持有 K_conv）。
-    if k_conv_blob:
-        extra["k_conv_blob"] = str(k_conv_blob).strip()
-    if k_agent_blob:
-        extra["k_agent_blob"] = str(k_agent_blob).strip()
+    if ref.shared:
+        # 执行端只认得自己的原始 device_id；组合 id 不外泄给执行端。
+        if isinstance(arguments, dict) and str(arguments.get("device_id") or "").strip() == ref.public_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 调用方传入的参数是外部数据，运行时防御
+            arguments = {**arguments, "device_id": ref.device_id}
+        _kcheck: Optional[Dict[str, str]] = None
+        if k_conv_escrow and len(k_conv_escrow) == 32:
+            extra["k_conv_escrow"] = base64.b64encode(bytes(k_conv_escrow)).decode("ascii")
+            _kcheck = _xshare.new_kconv_check(bytes(k_conv_escrow))
+        if not resume and str(conversation_id or "").strip():
+            await asyncio.to_thread(
+                _xshare.record_shared_dispatch,
+                redis_client_user, ref, task_id, str(conversation_id or "").strip(),
+                kconv_check=_kcheck,
+                task_level=bool(_kcheck) or _xshare.dispatch_may_emit_events(tool_name, arguments),
+            )
+    else:
+        # 加密对话的后台任务：随 run_tool 下发 K_user-包裹的 k_conv_blob / k_agent_blob，
+        # executor 据此在 task_finished 时算出 k_conv_wire 供服务端自主起 run（服务端零持有 K_conv）。
+        if k_conv_blob:
+            extra["k_conv_blob"] = str(k_conv_blob).strip()
+        if k_agent_blob:
+            extra["k_agent_blob"] = str(k_agent_blob).strip()
     payload_run = _executor_protocol.run_tool(task_id, tool_name, arguments, **extra)
     await _executor_register_inflight(user_id, conversation_id or "", task_id, device_id)
     try:
@@ -13745,10 +13972,148 @@ async def list_local_executors(user_id: str = Depends(get_current_user_id)):
 
     Redis 读走线程池：同步 redis-py 在 async 端点里逐台循环会钉死事件循环。
     """
-    devices = await asyncio.to_thread(
-        list_owned_devices, redis_client_user, user_id, _executor_online_state
-    )
+    devices = await asyncio.to_thread(_list_accessible_devices_sync, user_id)
     return {"devices": devices}
+
+
+def _list_accessible_devices_sync(user_id: str) -> List[Dict[str, Any]]:
+    """自己的执行端（shared=False，附带已授权给谁）+ 别人共享给我的（shared=True，组合 device_id）。"""
+    owned = list_owned_devices(redis_client_user, user_id, _executor_online_state)
+    for d in owned:
+        d["shared"] = False
+        did = str(d.get("device_id") or "")
+        try:
+            d["shared_with"] = _xshare.list_grantees(redis_client_user, user_id, did) if did else []
+        except Exception:
+            d["shared_with"] = []
+    shared = _xshare.list_shared_devices(redis_client_user, user_id, _executor_online_state)
+    from agent.tools.executor_directory import sort_devices
+    return owned + sort_devices(shared)
+
+
+def _require_owned_device_for_sharing(user_id: str, device_id: str) -> Dict[str, Any]:
+    """授权管理只认**自己的**设备：组合 id（共享来的）永远不是自己的 → 404，转授权由此杜绝。"""
+    if _xshare.is_shared_id(device_id):
+        raise HTTPException(status_code=403, detail="shared devices cannot be re-shared")
+    payload_obj = load_owned_device(redis_client_user, user_id, device_id)
+    if payload_obj is None:
+        raise HTTPException(status_code=404, detail="device not found")
+    return payload_obj
+
+
+@app.get("/api/local_executor/devices/{device_id}/shares")
+async def list_local_executor_shares(device_id: str, user_id: str = Depends(get_current_user_id)):
+    """主账号查看某台执行端授权给了谁。"""
+    await asyncio.to_thread(_require_owned_device_for_sharing, user_id, device_id)
+    grantees = await asyncio.to_thread(_xshare.list_grantees, redis_client_user, user_id, device_id)
+    return {"ok": True, "device_id": device_id, "grantees": grantees, "notice": _xshare.KEY_CUSTODY_NOTICE}
+
+
+@app.post("/api/local_executor/devices/{device_id}/shares")
+async def grant_local_executor_share(
+    device_id: str,
+    payload: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """把自己名下（在线或有记录的离线）执行端授权给另一个账号：对方获得与主账号同等的操作权限
+    （首版浏览器能力除外），不能再转授。body: {"user_id": "<对方账号 ID>"}。"""
+    grantee = str((payload or {}).get("user_id") or "").strip()
+    if not grantee:
+        raise HTTPException(status_code=400, detail="user_id is required")
+    if grantee == user_id:
+        raise HTTPException(status_code=400, detail="cannot share a device with yourself")
+    await asyncio.to_thread(_require_owned_device_for_sharing, user_id, device_id)
+    if not await asyncio.to_thread(_xshare.user_exists, redis_client_user, grantee):
+        # 统一文案：不区分「账号不存在」与其它失败细节以外的信息。
+        raise HTTPException(status_code=404, detail="user not found")
+    rec = await asyncio.to_thread(_xshare.grant, redis_client_user, user_id, device_id, grantee)
+    logger.info("executor share granted owner=%s device=%s grantee=%s", user_id, device_id, grantee)
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "grantee": {"user_id": grantee, "granted_at": rec.get("granted_at") or ""},
+        "notice": _xshare.KEY_CUSTODY_NOTICE,
+    }
+
+
+@app.delete("/api/local_executor/devices/{device_id}/shares/{grantee_user_id:path}")
+async def revoke_local_executor_share(
+    device_id: str,
+    grantee_user_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """撤回授权：之后对方的新请求立即拒绝；关闭对方在这台机器上的交互终端与文件流连接，
+    并通知执行端丢弃为对方暂存的对话密钥。**不强停**对方已启动的后台任务 / 子 agent
+    （它们跑完后完成事件仍回到对方账号，但不再自动唤醒）。"""
+    grantee = str(grantee_user_id or "").strip()
+    await asyncio.to_thread(_require_owned_device_for_sharing, user_id, device_id)
+    existed = await asyncio.to_thread(_xshare.revoke, redis_client_user, user_id, device_id, grantee)
+    summary = await _executor_share_revoke_cleanup(user_id, device_id, grantee)
+    logger.info(
+        "executor share revoked owner=%s device=%s grantee=%s existed=%s summary=%s",
+        user_id, device_id, grantee, existed, summary,
+    )
+    return {"ok": True, "device_id": device_id, "revoked": existed, **summary}
+
+
+async def _executor_share_revoke_cleanup(owner_user_id: str, device_id: str, grantee: str) -> Dict[str, Any]:
+    """撤权后关闭被授权方在 (owner, device) 上仍开着的可控通道。授权已先删，新请求此时已被拒。"""
+    pub = _xshare.compose_shared_id(owner_user_id, device_id)
+    await asyncio.to_thread(_xshare.forget_actor_conversations, redis_client_user, owner_user_id, device_id, grantee)
+    # 1) 交互终端：断开对方客户端，执行端侧 detach（shell 不杀，按执行端 TTL 回收）。
+    closed_terms = 0
+    detach_ids: List[str] = []
+    victims: List[Any] = []
+    async with _terminal_routes_lock:
+        for term_id, group in list(_terminal_routes.items()):
+            if (
+                group.get("user_id") == grantee
+                and group.get("owner") == owner_user_id
+                and group.get("raw_device_id") == device_id
+            ):
+                _clients = cast(List[Dict[str, Any]], group.get("clients") or [])
+                victims.extend(c.get("ws") for c in _clients)
+                del _terminal_routes[term_id]
+                detach_ids.append(term_id)
+    for ws in victims:
+        if ws is None:
+            continue
+        try:
+            await ws.send_json({"type": "term_error", "error": "executor access revoked", "code": "access_revoked"})
+        except Exception:
+            pass
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        closed_terms += 1
+    async with _executor_ws_lock:
+        owner_ws = _executor_ws_connections.get((owner_user_id, device_id))
+    for term_id in detach_ids:
+        if owner_ws is not None:
+            try:
+                await owner_ws.send_json({"type": "term_detach", "term_id": term_id})
+            except Exception:
+                pass
+    # 2) 文件流：对方经这台执行端的进行中传输立即失败。
+    aborted_files = _file_bridge.abort_user(owner_ws, grantee) if owner_ws is not None else 0
+    # 3) 对话密钥：通知执行端丢弃为对方任务暂存的 K_conv（新 Core 认；老 Core 本就没收到过）。
+    task_ids = await asyncio.to_thread(_xshare.actor_task_ids, redis_client_user, owner_user_id, device_id, grantee)
+    forgot_sent = False
+    if owner_ws is not None and task_ids:
+        try:
+            await owner_ws.send_json({"type": "conv_keys_forget", "task_ids": task_ids})
+            forgot_sent = True
+        except Exception:
+            forgot_sent = False
+    return {
+        "closed_terminals": closed_terms,
+        "aborted_file_transfers": aborted_files,
+        "key_forget_task_count": len(task_ids),
+        "key_forget_delivered": forgot_sent,
+        "public_device_id": pub,
+        "background_tasks": "not_stopped",
+    }
 
 
 @app.patch("/api/local_executor/devices/{device_id}")
@@ -13802,7 +14167,7 @@ async def list_local_executor_bg_tasks(
     设备必须归属当前用户；离线则返回 online=false 且 tasks=[]，不抛 500。
     """
     payload_obj = await asyncio.to_thread(
-        load_owned_device, redis_client_user, user_id, device_id
+        _load_accessible_device, redis_client_user, user_id, device_id
     )
     if payload_obj is None:
         raise HTTPException(status_code=404, detail="device not found")
@@ -13844,8 +14209,21 @@ async def list_local_executor_bg_tasks(
         else:
             raw_tasks = result.get("tasks")
             tasks: List[Any] = cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else []
-            out["tasks"] = tasks
-            out["count"] = int(result.get("count") or len(tasks))
+            _list_ref = _xref(user_id, device_id)
+            if _list_ref.shared:
+                # 执行端的任务表是整机的：被授权方只看自己对话发起的任务（主人的任务不外露给他）。
+                _mine = set(await asyncio.to_thread(
+                    _xshare.actor_conversation_ids, redis_client_user, _list_ref.owner, _list_ref.device_id, user_id,
+                ))
+                tasks = [
+                    t for t in tasks
+                    if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("conversation_id") or "") in _mine
+                ]
+                out["tasks"] = tasks
+                out["count"] = len(tasks)
+            else:
+                out["tasks"] = tasks
+                out["count"] = int(result.get("count") or len(tasks))
             # 顺手对账（消 task_finished 迟到窗口内的 tab/pill 分歧）：这次 RPC 拿回的是该执行端「当前
             # running 全量」（list_tasks include_running_only=True 与重连 task_snapshot 同性质、是全量）。
             # 服务端运行集/设备索引里有、而执行端 live 集里没有的 task = 已完成但 task_finished 迟到
@@ -13913,7 +14291,7 @@ async def get_local_executor_bg_task_detail(
             }
         return {"ok": True, "receipt": receipt}
     payload_obj = await asyncio.to_thread(
-        load_owned_device, redis_client_user, user_id, device_id
+        _load_accessible_device, redis_client_user, user_id, device_id
     )
     if payload_obj is None:
         raise HTTPException(status_code=404, detail="device not found")
@@ -13983,6 +14361,13 @@ async def get_local_executor_bg_task_detail(
             (cast(Dict[str, Any], t) for t in tasks if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("task_id") or "") == task_id),
             None,
         )
+    _detail_ref = _xref(user_id, device_id)
+    if out["task"] is not None and _detail_ref.shared:
+        _mine = set(await asyncio.to_thread(
+            _xshare.actor_conversation_ids, redis_client_user, _detail_ref.owner, _detail_ref.device_id, user_id,
+        ))
+        if str(cast(Dict[str, Any], out["task"]).get("conversation_id") or "") not in _mine:
+            out["task"] = None
     if out["task"] is None:
         out["ok"] = False
         out["error"] = "task not found"
@@ -14107,7 +14492,7 @@ async def api_skill_registry_install_to_executor(
             ),
         )
     active_device_id = str(resolved.get("device_id") or "").strip()
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
     try:
@@ -14237,7 +14622,7 @@ async def api_skill_registry_uninstall_from_executor(
             ),
         )
     active_device_id = str(resolved.get("device_id") or "").strip()
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
     try:
@@ -14384,7 +14769,7 @@ async def api_skill_registry_transfer_to_global(
     if not active_device_id:
         raise HTTPException(status_code=400, detail="No online executor available")
 
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")
 
@@ -17999,7 +18384,7 @@ async def get_executor_subagent_view(
     if not resolved.get("ok"):
         raise HTTPException(status_code=400, detail=f"执行端 '{device_id}' 未注册或选择器不明确")
     active_device_id = str(resolved.get("device_id") or "").strip()
-    executor_key = f"local_executor:{user_id}:{active_device_id}"
+    executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"执行端 {active_device_id} 离线")
     try:

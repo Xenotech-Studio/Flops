@@ -234,6 +234,7 @@ def test_real_executor_envelope_separates_source_and_target():
     from pathlib import Path
     from typing import Any, Callable, Dict, Optional
     from flops_agent.executor import protocol
+    from agent.tools import executor_sharing
     tree = ast.parse((Path(__file__).parents[2] / 'server.py').read_text())
     function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == '_send_run_tool_and_wait_stream')
     messages = []
@@ -245,7 +246,8 @@ def test_real_executor_envelope_separates_source_and_target():
     scope = dict(Any=Any, Callable=Callable, Dict=Dict, Optional=Optional,
                  _executor_ws_lock=asyncio.Lock(), _executor_ws_connections={('owner', 'dev_B'): SimpleNamespace(send_json=noop)},
                  _executor_protocol=protocol, _executor_register_inflight=noop, _executor_unregister_inflight=noop,
-                 _executor_link=SimpleNamespace(dispatch=dispatch))
+                 _executor_link=SimpleNamespace(dispatch=dispatch),
+                 _xref=lambda u, d: executor_sharing.ExecRef(u, u, d, d, False), _xshare=executor_sharing)
     exec(compile(ast.Module(body=[function], type_ignores=[]), 'server.py', 'exec'), scope)
     async def scenario():
         for source in ['dev_A', '']:

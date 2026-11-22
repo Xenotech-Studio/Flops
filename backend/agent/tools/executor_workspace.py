@@ -66,7 +66,8 @@ def _get_workspace_root_for_local_tool_session(
         active = ""
     if not active:
         return ""
-    ekey = f"local_executor:{user_id}:{active}"
+    from agent.tools.executor_sharing import record_key
+    ekey = record_key(redis_client_user, user_id, active)
     if not redis_client_user.exists(ekey):
         return ""
     try:

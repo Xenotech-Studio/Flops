@@ -581,6 +581,7 @@ def _endpoint(name, redis):
         "_inbox_sse_notify_cobrowser_shared_selection": _inbox_shared_selection(calls),
         "_inbox_sse_notify_cobrowser_shared_tabs_changed": _inbox_shared_tabs_changed(calls),
         "_require_shared_tab_v2_executor": lambda _user, device: device,
+        "_shared_browser_refusal": lambda *_args: None,
         "_send_run_tool_and_wait_stream": no_relay,
         "uuid": __import__("uuid"),
     }

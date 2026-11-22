@@ -430,6 +430,7 @@ def test_server_query_reuses_recorded_tool_task_and_actual_device(api):
     redis = SimpleNamespace(get=lambda key: json.dumps({"capabilities": [api.DISCOVERY_CAPABILITY]}))
     scope = functions("server.py", ["_discover_subagent_models_on_device"], {
         "redis_client_user": redis, "_executor_online_state": lambda rec: {"online": True},
+        "_executor_record_key": lambda user, device: f"local_executor:{user}:{device}",
         "_send_run_tool_and_wait_stream": send,
     })
     result = asyncio.run(scope._discover_subagent_models_on_device("u", "c", "codex", "selected-device", "/p",

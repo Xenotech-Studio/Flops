@@ -70,6 +70,123 @@ function normalizeWorkspaceSkills(raw) {
   return out;
 }
 
+/** 共享设备上的密钥托管与可见性提示（服务端也随 API 返回同一段文字）。 */
+const SHARE_NOTICE_FALLBACK =
+  '共享执行端上运行的命令、文件和输出对机器主人可见；加密对话在这台机器上跑后台任务时，该对话的解密密钥会临时保存在这台机器上（仅该对话，不含账号主密钥），机器主人有能力获取它。';
+
+/**
+ * 主账号对自己某台执行端的授权管理：列出已授权账号、按账号 ID 授权、逐个撤回。
+ * 共享来的设备不渲染本组件（服务端也会拒绝转授）。
+ */
+function DeviceSharePanel({ device, getAuthHeaders, onChanged }) {
+  const grantees = Array.isArray(device?.shared_with) ? device.shared_with : [];
+  const [target, setTarget] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const deviceId = String(device?.device_id || '');
+
+  const call = useCallback(async (method, path, body) => {
+    const response = await fetch(`${API_BASE}/local_executor/devices/${encodeURIComponent(deviceId)}/shares${path}`, {
+      method,
+      headers: { ...getAuthHeaders(), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const detail = payload && typeof payload.detail === 'string' ? payload.detail : `HTTP ${response.status}`;
+      throw new Error(detail);
+    }
+    return payload;
+  }, [deviceId, getAuthHeaders]);
+
+  const grant = useCallback(async () => {
+    const uid = target.trim();
+    if (!uid || busy) return;
+    setBusy(true);
+    setMessage('');
+    try {
+      await call('POST', '', { user_id: uid });
+      setTarget('');
+      setMessage(`已授权给 ${uid}`);
+      onChanged?.();
+    } catch (e) {
+      setMessage(e.message === 'user not found' ? '找不到该账号' : `授权失败：${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [target, busy, call, onChanged]);
+
+  const revoke = useCallback(async (uid) => {
+    if (busy) return;
+    setBusy(true);
+    setMessage('');
+    try {
+      await call('DELETE', `/${encodeURIComponent(uid)}`);
+      setMessage(`已撤回 ${uid} 的授权（对方已启动的后台任务不会被强停）`);
+      onChanged?.();
+    } catch (e) {
+      setMessage(`撤回失败：${e.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, call, onChanged]);
+
+  return (
+    <details className="device-fold">
+      <summary className="device-fold-summary">
+        <span className="device-fold-summary-label">共享给其他账号</span>
+        <span className="device-fold-summary-count">{grantees.length}</span>
+      </summary>
+      <div className="device-fold-body device-share-body">
+        <p className="device-share-notice">
+          被授权的账号可以像操作自己的设备一样操作这台机器（浏览器能力暂不共享），不能再转授；你可以随时撤回。
+          {' '}{SHARE_NOTICE_FALLBACK}
+        </p>
+        {grantees.length > 0 ? (
+          <ul className="device-share-list">
+            {grantees.map((g) => (
+              <li key={g.user_id} className="device-share-row">
+                <code>{g.user_id}</code>
+                <button type="button" className="devices-btn" disabled={busy} onClick={() => revoke(g.user_id)}>
+                  撤回
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <span className="device-card-empty-hint">尚未共享给任何账号</span>
+        )}
+        <div className="device-share-form">
+          <input
+            type="text"
+            className="device-share-input"
+            placeholder="对方账号 ID"
+            value={target}
+            disabled={busy}
+            onChange={(e) => setTarget(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                grant();
+              }
+            }}
+            aria-label="被授权账号 ID"
+          />
+          <button type="button" className="devices-btn" disabled={busy || !target.trim()} onClick={grant}>
+            授权
+          </button>
+        </div>
+        {message ? <div className="device-share-message" role="status">{message}</div> : null}
+      </div>
+    </details>
+  );
+}
+
 /**
  * 设置弹窗 ·「可用设备」分区：与主界面 Chat 同屏，不重载路由整页。
  */
@@ -142,7 +259,7 @@ export function DevicesSettingsPanel() {
   }, [devices, editingId]);
 
   const startEditDevice = useCallback((device) => {
-    if (!device?.online) return;
+    if (!device?.online || device?.shared) return;
     setEditingId(device.device_id || '');
     setDraftName(String(device.device_name || ''));
     setEditError('');
@@ -211,7 +328,7 @@ export function DevicesSettingsPanel() {
       <div className="devices-content devices-content--embedded">
         <div className="devices-note" role="note">
           <p className="devices-note-primary">
-            各客户端用你的<strong>当前账号</strong>登录并连接后即登记在下表，仅属于你本人。
+            各客户端用你的<strong>当前账号</strong>登录并连接后即登记在下表；别人共享给你的设备带 <strong>shared</strong> 标记。
           </p>
           <p className="devices-note-secondary">
             仅服务端标记 <code>online = true</code> 的设备写入 LLM 上下文，并可供本地工具调用。
@@ -242,6 +359,8 @@ export function DevicesSettingsPanel() {
                 const workspaceSkills = normalizeWorkspaceSkills(device.workspace_skills);
                 const caps = Array.isArray(device.capabilities) ? device.capabilities : [];
                 const coreVer = formatCoreVersion(device.core_version);
+                const isShared = device.shared === true;
+                const canEditName = device.online && !isShared;
 
                 return (
                   <div
@@ -282,14 +401,22 @@ export function DevicesSettingsPanel() {
                                 />
                               ) : (
                                 <span
-                                  className={`device-card-name${device.online ? ' is-editable' : ''}`}
-                                  title={device.online ? '双击编辑设备名' : (device.device_name || '')}
+                                  className={`device-card-name${canEditName ? ' is-editable' : ''}`}
+                                  title={canEditName ? '双击编辑设备名' : (device.device_name || '')}
                                   onDoubleClick={() => startEditDevice(device)}
                                 >
                                   {device.device_name || device.device_id || 'Unknown Device'}
                                 </span>
                               )}
-                              {device.online && editingId !== device.device_id ? (
+                              {isShared ? (
+                                <span
+                                  className="device-shared-badge"
+                                  title={`由 ${device.owner_user_id || '其他账号'} 共享给你`}
+                                >
+                                  shared
+                                </span>
+                              ) : null}
+                              {canEditName && editingId !== device.device_id ? (
                                 <button
                                   type="button"
                                   className="device-card-name-edit-btn"
@@ -320,6 +447,14 @@ export function DevicesSettingsPanel() {
                             </div>
                           </div>
                           <dl className="device-card-meta-grid">
+                            {isShared ? (
+                              <div className="device-card-meta-row">
+                                <dt>owner</dt>
+                                <dd title={device.owner_user_id || ''}>
+                                  <code>{device.owner_user_id || '—'}</code>
+                                </dd>
+                              </div>
+                            ) : null}
                             <div className="device-card-meta-row">
                               <dt>device_id</dt>
                               <dd title={device.device_id || ''}>
@@ -340,7 +475,19 @@ export function DevicesSettingsPanel() {
                         </div>
                       </header>
 
+                      {isShared ? (
+                        <div className="device-shared-notice" role="note">
+                          {device.key_custody_notice || SHARE_NOTICE_FALLBACK}
+                        </div>
+                      ) : null}
                       <div className="device-card-folds">
+                        {!isShared ? (
+                          <DeviceSharePanel
+                            device={device}
+                            getAuthHeaders={getAuthHeaders}
+                            onChanged={() => loadDevices({ silent: true })}
+                          />
+                        ) : null}
                         <details className="device-fold">
                           <summary className="device-fold-summary">
                             <span className="device-fold-summary-label">能力</span>

@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 logger = logging.getLogger(__name__)
 
 from agent.tools.tool_defs import LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS
+from agent.tools.executor_sharing import list_shared_devices
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
@@ -93,7 +94,22 @@ def _list_registered_local_executors(user_id: str) -> List[Dict[str, Any]]:
         except Exception:
             continue
     executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
+    # 别人共享给我的执行端（组合 device_id、shared=True）排在自己的之后：自己的机器优先。
+    executors.extend(_shared_executors(user_id, online_only=False))
     return executors
+
+
+def _shared_executors(user_id: str, *, online_only: bool) -> List[Dict[str, Any]]:
+    if not redis_client_user or not user_id:
+        return []
+    try:
+        shared = list_shared_devices(redis_client_user, user_id, _executor_online_state)
+    except Exception:
+        return []
+    if online_only:
+        shared = [d for d in shared if d.get("online")]
+    shared.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
+    return shared
 
 
 def _online_executor_device_ids(online_executors: List[Dict[str, Any]]) -> List[str]:
@@ -262,6 +278,7 @@ def _list_online_local_executors(user_id: str) -> List[Dict[str, Any]]:
             continue
 
     executors.sort(key=lambda x: x.get("last_heartbeat_at", "") or x.get("updated_at", "") or "", reverse=True)
+    executors.extend(_shared_executors(user_id, online_only=True))
     return executors
 
 

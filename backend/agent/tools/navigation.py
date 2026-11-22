@@ -72,6 +72,9 @@ async def select_default_executor_for_current_session_handler(
         return str(x).strip()
 
     reg_ids = {_norm(x) for x in registered if _norm(x)}
+    # 别人共享给我的执行端以组合 id 出现（executor_sharing），同样可设为对话默认。
+    from agent.tools.executor_sharing import compose_shared_id, list_shared_refs
+    reg_ids |= {compose_shared_id(o, d) for o, d in list_shared_refs(redis_client_user, user_id)}
     if reg_ids and ex_id not in reg_ids:
         return {
             "success": False,
