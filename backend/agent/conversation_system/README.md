@@ -262,18 +262,8 @@ role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user �
 - 上线前旧代码允许同 id 原位改写，所以老摘要只能在"内容刚核对一致"的那一刻绑定 id，
   之后的改写才由身份不变量保证。
 - 可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
-- 运维可在获得授权后用 `backend/scripts/trust_legacy_context_summary.py` 指定明文会话及旧摘要，
-  先在隔离副本预演，再用 `--apply-user-trust` 提交。它核对归属、覆盖边界、历史行版本、
-  活跃任务和历史预算快照。状态保留旧指针和旧代际，并记录 `source_verified: false`。
-  新哈希从接受时开始检测改写（工具写 v2 内容链，下一次请求核对一致后按上面规则改 id 链，
-  `reason=operator_trusted_legacy_summary` 与 `legacy_summary_trust` 原样保留，不变成"已验证"）。
-  已绑定到 v2/v3 校验代际的活跃摘要不受理。因来源无法验证而归档的最新旧摘要仍可按上述流程显式接受。
-  最终发送仍以实际请求的预算检查为准。
-  提交时可用 `--redis-url` 指定会话缓存地址，只失效该会话的元数据缓存。
-  从未跑过 run 的古早会话没有预算快照，可显式给 `--budget-model` 与 `--fixed-overhead-tokens`
-  按运营估算核对发送预算；部分或不匹配的快照不会被估算替代。信任记录的 `budget_basis`
-  标明采用的是 run 快照还是运营估算。
-  加密历史需要在具备会话密钥授权的路径处理，工具会跳过。
+- 已完成显式信任迁移的旧摘要在状态中保留 `legacy_summary_trust`（含 `source_verified: false`）
+  与原有 `reason`，下一次请求按上述规则改 id 链或正常续聊时原样保留，不变成"已验证"。
 
 客户端锚点与引用：重答锚点（`regenerate_*_message_id`）给到被重发的旧 id 时，
 `FlopsSession.index_of` 沿 `superseded_by` 找到当前版本；被 regenerate/截断丢弃的 id

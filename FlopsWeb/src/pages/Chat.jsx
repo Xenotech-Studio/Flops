@@ -136,7 +136,6 @@ import {
 } from '../cocoder-ui-core/lib/cocoderTerminal.js';
 import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import ContextRingHoverCard from '../components/ContextRingHoverCard.jsx';
-import LegacySummaryTrust from '../components/LegacySummaryTrust.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
 import { Paperclip, ListTree } from 'lucide-react';
@@ -9780,17 +9779,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             <span>{conversationAttachmentsMap.size}</span>
                           </button>
                         ) : null}
-                        {authenticated && user?.id && (
-                          <LegacySummaryTrust
-                            key={user.id}
-                            userId={user.id}
-                            apiBase={API_BASE}
-                            getAuthHeaders={getAuthHeaders}
-                            getKUserBytes={getKUserBytesLocal}
-                            buildConversationMetaUrl={buildConversationMetaUrl}
-                            getTransportPubkey={getTransportPubkey}
-                          />
-                        )}
                         {composerContextMeter || (showTokenUsageInChat && !conversationId && !conversationFetchLoading) ? (
                           <ContextRingHoverCard
                             ringPercent={composerContextMeter ? composerContextMeter.ringPercent : null}

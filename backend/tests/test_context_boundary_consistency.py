@@ -660,285 +660,51 @@ def test_pre_generation_archive_is_preserved_but_never_adopted_as_verified(env):
     assert persistence.load_record(UID, c.cid, old["active_summary_id"]) == active
 
 
-def test_trusted_legacy_summary_migration(env, monkeypatch):
-    from scripts import trust_legacy_context_summary as migration
-    from infra.sqlite import get_conn
-
+def test_already_migrated_trusted_legacy_summary_survives_adoption_and_continuation(env):
+    """Conversations already migrated with legacy_summary_trust keep their summary and trust metadata."""
     conv = Conv(env, rounds(24))
     assert conv.compact().startswith("ok:")
-    _, archive = conv.state()
-    assert archive
-    summary_id = archive.id
-    assert migration.migrate(UID, conv.cid, summary_id, MODEL)["status"] == "ineligible_generation"
-    conv.legacyize(conv.reloaded())
-    assert conv.project(conv.reloaded())[0] == "ok"
-    retired, active = conv.state()
-    assert active is None
-    conn = get_conn()
-    conn.execute(
-        """UPDATE conversations SET meta_json=json_set(meta_json,'$.context_projection_snapshot',
-               json('{"model_max_input_tokens":200000,"verbatim_hard_max_tokens":190000,"primary_system_tokens":100}'))
-           WHERE id=?""", (conv.cid,),
+    state_before, archive = conv.state()
+    assert state_before and archive
+
+    # Simulate an already-migrated v2 state carrying explicit legacy_summary_trust metadata.
+    prepared = context_policy._prepared({"messages": conv.reloaded(), "encrypted": False})
+    migrated = stable.initial_state(
+        *compress.context_policy_config(),
+        prepared,
+        archive,
+        format_metadata=context_policy.format_message_metadata,
+        window_usable=200_000,
+        fixed_overhead_tokens=100,
     )
-    rows = persistence.canonical_rows(conv.cid)
-    assert migration.migrate(UID, conv.cid, summary_id, MODEL)["status"] == "ready"
-    assert conv.state() == (retired, None)
-    with monkeypatch.context() as patch:
-        def raced(_cid):
-            return rows if not conn.in_transaction else (*rows, -1)
-        patch.setattr(persistence, "canonical_rows", raced)
-        assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "concurrent_change"
-    assert conv.state() == (retired, None)
-    budget_path = "$.context_projection_snapshot.verbatim_hard_max_tokens"
-    conn.execute("UPDATE conversations SET meta_json=json_set(meta_json,?,2) WHERE id=?", (budget_path, conv.cid))
-    assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "post_compaction_send_safety_exceeded"
-    conn.execute("UPDATE conversations SET meta_json=json_set(meta_json,?,190000) WHERE id=?", (budget_path, conv.cid))
-    assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "migrated"
-    migrated, current = conv.state()
-    assert current == archive
-    trust = dict(migrated["legacy_summary_trust"])
-    assert trust.pop("accepted_at")
-    assert trust == {
-        "summary_id": summary_id, "source_verified": False,
-        "previous_state": retired, "previous_active_summary_id": None,
-        "budget_basis": {"source": "run_snapshot"},
+    migrated["generation"] = int(state_before["generation"]) + 1
+    migrated["reason"] = "user_trusted_legacy_summary"
+    trust_marker = {
+        "summary_id": archive.id,
+        "source_verified": False,
+        "trusted_by": "user",
+        "accepted_at": "2026-11-22T00:00:00Z",
+        "previous_active_summary_id": None,
     }
-    assert stable.check_history(migrated, conv.reloaded()).status == "match"
-    edited = conv.reloaded()
-    edited[0]["content"] = "synthetic prefix rewrite"
-    assert stable.check_history(migrated, edited).status == "prefix_changed"
+    migrated["legacy_summary_trust"] = dict(trust_marker)
+    assert persistence.compare_and_swap(UID, conv.cid, state_before["projection_id"], migrated)
+
+    # First reconcile upgrades v2 -> v3 identity chain while preserving active summary, reason, and trust marker.
     status, projected = conv.project(conv.reloaded())
     assert status == "ok" and projected.tail_start == archive.covers_exclusive_end
     adopted, current = conv.state()
     assert current == archive
     assert adopted["history_digest_version"] == stable.IDENTITY_DIGEST_VERSION
-    assert adopted["reason"] == migration.REASON
-    assert adopted["legacy_summary_trust"] == migrated["legacy_summary_trust"]
-    assert migration.migrate(UID, conv.cid, summary_id, MODEL, apply=True)["status"] == "already_migrated"
-    assert persistence.canonical_rows(conv.cid) == rows
+    assert adopted["reason"] == "user_trusted_legacy_summary"
+    assert adopted["legacy_summary_trust"] == trust_marker
+
+    # Normal continuation after adoption keeps the migrated summary and trust marker intact.
+    session = conv.load_session()
+    session.append({"role": "user", "content": "follow-up after trusted migration"})
+    conv.sync(session)
+    status2, projected2 = conv.project(conv.reloaded())
+    assert status2 == "ok" and projected2.tail_start == archive.covers_exclusive_end
+    continued, current2 = conv.state()
+    assert current2 == archive
+    assert continued["legacy_summary_trust"] == trust_marker
     assert len(env.calls) == 1
-
-
-def test_trusted_legacy_summary_migration_with_operator_budget_estimate(env, monkeypatch):
-    from scripts import trust_legacy_context_summary as migration
-    from infra.sqlite import get_conn
-
-    conv = Conv(env, rounds(24))
-    assert conv.compact().startswith("ok:")
-    _, archive = conv.state()
-    assert archive
-    conv.legacyize(conv.reloaded())
-    assert conv.project(conv.reloaded())[0] == "ok"
-    retired, active = conv.state()
-    assert active is None
-    conn = get_conn()
-    # Old conversations never recorded a run snapshot and may have no stored model.
-    conn.execute("UPDATE conversations SET model=NULL WHERE id=?", (conv.cid,))
-    rows = persistence.canonical_rows(conv.cid)
-    assert migration.migrate(UID, conv.cid, archive.id, MODEL)["status"] == "missing_matching_budget_snapshot"
-    monkeypatch.setattr(migration.compress, "model_max_input_tokens_for", lambda _m: 200000)
-    monkeypatch.setattr(migration.compress, "verbatim_hard_max_tokens", lambda _m: 190000)
-    monkeypatch.setattr(migration.compress, "context_wire_safe_tokens", lambda _m: 170050)
-    estimate = {"budget_model": "estimate-model", "fixed_overhead_tokens": 100}
-    assert migration.migrate(UID, conv.cid, archive.id, MODEL, fixed_overhead_tokens=100,
-                             )["status"] == "missing_matching_budget_snapshot"
-    conn.execute(
-        """UPDATE conversations SET meta_json=json_set(meta_json,'$.context_projection_snapshot',
-               json('{"model_max_input_tokens":200000}')) WHERE id=?""", (conv.cid,))
-    # A partial snapshot is never replaced by an estimate.
-    assert migration.migrate(UID, conv.cid, archive.id, MODEL, **estimate)["status"] == "missing_matching_budget_snapshot"
-    conn.execute("UPDATE conversations SET meta_json=json_remove(meta_json,'$.context_projection_snapshot') WHERE id=?",
-                 (conv.cid,))
-    ready = migration.migrate(UID, conv.cid, archive.id, MODEL, **estimate)
-    assert ready["status"] == "ready" and ready["budget_basis"] == "operator_estimate"
-    assert ready["safety_tokens"] == 170050
-    assert conv.state() == (retired, None)
-    assert migration.migrate(UID, conv.cid, archive.id, MODEL, apply=True, **estimate)["status"] == "migrated"
-    migrated, current = conv.state()
-    assert current == archive
-    trust = migrated["legacy_summary_trust"]
-    assert trust["source_verified"] is False
-    assert trust["budget_basis"] == {"source": "operator_estimate", "model": "estimate-model",
-                                     "window_tokens": 200000, "fixed_overhead_tokens": 100}
-    assert migration.migrate(UID, conv.cid, archive.id, MODEL, apply=True, **estimate)["status"] == "already_migrated"
-    assert persistence.canonical_rows(conv.cid) == rows
-    assert len(env.calls) == 1
-
-
-def test_trusted_legacy_summary_migration_refuses_encrypted_before_loading_history(env, monkeypatch):
-    from scripts import trust_legacy_context_summary as migration
-
-    conv = Conv(env, rounds(2), encrypted=True)
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("encrypted history was loaded")
-    monkeypatch.setattr(hybrid_store, "get_conv_messages", unexpected)
-    assert migration.migrate(UID, conv.cid, "unused", MODEL, apply=True)["status"] == "encrypted_requires_authorized_client"
-
-
-def test_account_archive_trust_encrypted_budget_and_rollback(env):
-    from agent.conversation_system import legacy_summary_trust as migration
-    from infra.sqlite import get_conn
-
-    conv = Conv(env, rounds(24), encrypted=True)
-    assert conv.compact().startswith("ok:")
-    _, archive = conv.state()
-    assert archive
-    conv.legacyize(conv.reloaded())
-    assert conv.project(conv.reloaded())[0] == "ok"
-    retired, active = conv.state()
-    assert active is None
-    db = get_conn()
-    db.execute(
-        """UPDATE conversations SET meta_json=json_set(meta_json,'$.context_projection_snapshot',
-               json('{"model_max_input_tokens":200000,"verbatim_hard_max_tokens":1000,"primary_system_tokens":1000}'))
-           WHERE id=?""", (conv.cid,),
-    )
-    rows = persistence.canonical_rows(conv.cid)
-    assert migration.accept("different-owner", conv.cid, key=conv.k, apply=True)["status"] == "missing_or_not_owned"
-    assert migration.accept(UID, conv.cid, apply=True)["status"] == "client_unlock_required"
-    assert migration.accept(UID, conv.cid, key=os.urandom(32), apply=True)["status"] == "history_decryption_failed"
-    report = migration.accept(UID, conv.cid, key=conv.k)
-    assert report["status"] == "ready"
-    assert report["budget_status"] == "over_budget"
-    assert conv.state() == (retired, None)
-    migrated = migration.accept(UID, conv.cid, key=conv.k, apply=True)
-    assert migrated["status"] == "migrated"
-    assert migrated["budget_status"] == "over_budget"
-    state, current = conv.state()
-    assert current == archive
-    assert state["legacy_summary_trust"]["source_verified"] is False
-    assert stable.check_history(state, conv.reloaded()).status == "match"
-    assert migration.accept(UID, conv.cid, key=conv.k, apply=True)["status"] == "already_migrated"
-    assert migration.rollback(UID, conv.cid)["status"] == "rolled_back"
-    assert conv.state() == (retired, None)
-    assert persistence.canonical_rows(conv.cid) == rows
-    assert persistence.load_record(UID, conv.cid, archive.id) == archive
-    assert len(env.calls) == 1
-
-
-def test_account_archive_trust_activity_invalid_boundary_and_cas(env, monkeypatch):
-    from agent.conversation_system import legacy_summary_trust as migration
-    from infra.sqlite import get_conn
-
-    conv = Conv(env, rounds(24))
-    assert conv.compact().startswith("ok:")
-    _, archive = conv.state()
-    assert archive
-    conv.legacyize(conv.reloaded())
-    db = get_conn()
-    db.execute(
-        "UPDATE conversations SET meta_json=json_set(meta_json,'$.active_chat_v2_run_id','test-run') WHERE id=?",
-        (conv.cid,),
-    )
-    assert migration.accept(UID, conv.cid, apply=True)["status"] == "active_work"
-    db.execute(
-        "UPDATE conversations SET meta_json=json_remove(meta_json,'$.active_chat_v2_run_id') WHERE id=?",
-        (conv.cid,),
-    )
-    db.execute("UPDATE compactions SET covers_exclusive_end=10000 WHERE conversation_id=?", (conv.cid,))
-    assert migration.accept(UID, conv.cid, apply=True)["status"] == "invalid_coverage"
-    db.execute("UPDATE compactions SET covers_exclusive_end=? WHERE conversation_id=?",
-               (archive.covers_exclusive_end, conv.cid))
-    rows = persistence.canonical_rows(conv.cid)
-    with monkeypatch.context() as patch:
-        row_versions = iter((rows, (*rows, -1)))
-        patch.setattr(persistence, "canonical_rows", lambda _: next(row_versions))
-        assert migration.accept(UID, conv.cid, apply=True)["status"] == "concurrent_change"
-    assert migration.accept(UID, conv.cid, apply=True)["status"] == "migrated"
-    with monkeypatch.context() as patch:
-        patch.setattr(persistence, "canonical_rows", lambda _: (*rows, -1))
-        assert migration.rollback(UID, conv.cid)["status"] == "rollback_history_changed"
-    assert len(env.calls) == 1
-
-
-def test_account_archive_trust_http_auth_key_and_concurrent_submit(env, monkeypatch):
-    import base64
-    import threading
-
-    import httpx
-    import server
-    from agent.conversation_system import legacy_summary_trust as migration
-    from flops_agent.crypto import encrypt_with_transport_pub
-
-    conv = Conv(env, rounds(24), encrypted=True)
-    assert conv.compact().startswith("ok:")
-    conv.legacyize(conv.reloaded())
-    assert conv.project(conv.reloaded())[0] == "ok"
-    retired = conv.state()
-    prefix = "/api/legacy-summary-trust"
-    url = f"{prefix}/{conv.cid}"
-    db = env.r
-    monkeypatch.setattr(server.app.state, "redis_user", db, raising=False)
-
-    def headers(owner):
-        token = uuid4().hex
-        db.set(f"access_token_lookup:{token}", owner)
-        db.set(f"access_token:{owner}:{token}", "fixture")
-        return {"Authorization": f"Bearer {token}"}
-
-    def wire(key):
-        return base64.b64encode(encrypt_with_transport_pub(server.TRANSPORT_KEY, key)).decode("ascii")
-
-    owner = headers(UID)
-    other = headers("other-synthetic-" + uuid4().hex)
-    body = {"accept_unverified_archive": True, "user_id": UID}
-
-    async def go():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as c:
-            assert (await c.get(prefix)).status_code == 401
-            assert (await c.post(url, json=body)).status_code == 401
-            cookie = {"Cookie": "estore_access_token=" + owner["Authorization"].split()[1]}
-            assert (await c.get(prefix, headers={**cookie, "Sec-Fetch-Site": "cross-site"})).status_code == 403
-            same_site = {**cookie, "Sec-Fetch-Site": "same-origin"}
-            assert (await c.post(url, headers=same_site, json=body)).status_code == 409
-            cookie_session = {**same_site, "X-Flops-Expected-User-Id": UID}
-            cookie_list = await c.get(prefix, headers=cookie_session)
-            assert cookie_list.status_code == 200 and cookie_list.headers["Cache-Control"] == "no-store"
-            assert (await c.get(prefix, headers=other, params={"user_id": UID})).json() == {"sessions": []}
-            sessions = (await c.get(prefix, headers=owner)).json()["sessions"]
-            assert {"conversation_id": conv.cid, "encrypted": 1} in sessions
-            for apply, rollback in [(False, False), (True, False), (False, True)]:
-                denied = await c.post(url, headers=other, json={**body, "apply": apply, "rollback": rollback})
-                assert denied.status_code == 404
-            assert (await c.post(url, headers=owner, json={"apply": True})).status_code == 400
-            assert (await c.post(url, headers=owner, json={**body, "apply": True})).status_code == 400
-
-            async def submit(**payload):
-                response = await c.post(url, headers=owner, json={**body, **payload})
-                assert response.status_code == 200, response.text
-                return response.json()
-
-            assert (await submit())["status"] == "client_unlock_required"
-            assert (await submit(rollback=True))["status"] == "client_unlock_required"
-            assert (await submit(k_conv_wire="bad"))["status"] == "invalid_client_envelope"
-            assert (await submit(k_conv_wire=wire(os.urandom(32))))["status"] == "history_decryption_failed"
-            key_wire = wire(conv.k)
-            preview = await submit(k_conv_wire=key_wire)
-            assert preview["status"] == "ready" and preview["source_verified"] is False
-            assert conv.state() == retired
-            assert (await submit(apply=True, k_conv_wire=key_wire, expected_summary_id="stale"))["status"] == "summary_changed"
-
-            entered, release = threading.Event(), threading.Event()
-            accept = migration.accept
-
-            def delayed_accept(*args, **kwargs):
-                entered.set()
-                assert release.wait(5)
-                return accept(*args, **kwargs)
-
-            with monkeypatch.context() as patch:
-                patch.setattr(migration, "accept", delayed_accept)
-                commit = dict(apply=True, k_conv_wire=key_wire, expected_summary_id=preview["summary_id"])
-                first = asyncio.create_task(submit(**commit))
-                try:
-                    assert await asyncio.to_thread(entered.wait, 5)
-                    assert (await submit(**commit))["status"] == "active_work"
-                finally:
-                    release.set()
-                assert (await first)["status"] == "migrated"
-            assert (await submit(**commit))["status"] == "already_migrated"
-            state, _ = conv.state()
-            assert state["legacy_summary_trust"]["trusted_by"] == "user"
-            assert state["legacy_summary_trust"]["source_verified"] is False
-
-    asyncio.run(go())

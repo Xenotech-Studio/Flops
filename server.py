@@ -65,7 +65,7 @@ from agent.conversation_system.flops_runner import (
 )
 from agent.tools.executor_link import link as _executor_link
 from flops_agent.executor import protocol as _executor_protocol
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from agent.llm_system.terminal_normalize import (
     finalize_exec_terminal_result,
@@ -16386,94 +16386,6 @@ async def get_compaction_status(
     )
 
 
-_legacy_summary_migrations: Set[Tuple[str, str]] = set()
-
-
-def _legacy_summary_user_id(
-    request: Request,
-    user_id: str = Depends(get_current_user_id),
-) -> str:
-    # Cookie sessions are ambient across tabs. Require same-origin requests and
-    # match the account the UI displayed before accepting that session.
-    if not request.headers.get("authorization"):
-        if request.headers.get("sec-fetch-site") != "same-origin":
-            raise HTTPException(status_code=403)
-        if unquote(request.headers.get("x-flops-expected-user-id", "")) != user_id:
-            raise HTTPException(status_code=409, detail="legacy_summary_account_changed")
-    return user_id
-
-
-@app.get("/api/legacy-summary-trust")
-async def list_legacy_summary_candidates(
-    response: Response, user_id: str = Depends(_legacy_summary_user_id),
-) -> Dict[str, Any]:
-    from agent.conversation_system import legacy_summary_trust
-
-    response.headers["Cache-Control"] = "no-store"
-    return {"sessions": await asyncio.to_thread(legacy_summary_trust.candidates, user_id)}
-
-
-@app.post("/api/legacy-summary-trust/{conversation_id}")
-async def accept_legacy_summary(
-    conversation_id: str,
-    response: Response,
-    body: Dict[str, Any] = Body(...),
-    user_id: str = Depends(_legacy_summary_user_id),
-) -> Dict[str, Any]:
-    from agent.conversation_system import legacy_summary_trust
-    from agent.conversation_system.request_keys import KeyUnwrapError, unwrap_key
-
-    response.headers["Cache-Control"] = "no-store"
-    slot = (user_id, conversation_id)
-    if not await asyncio.to_thread(legacy_summary_trust.is_owned, *slot):
-        raise HTTPException(status_code=404)
-    if body.get("accept_unverified_archive") is not True:
-        raise HTTPException(status_code=400, detail="legacy_summary_confirmation_required")
-    apply = body.get("apply") is True
-    rollback = body.get("rollback") is True
-    expected_summary_id = body.get("expected_summary_id")
-    if apply and not rollback and (
-        not isinstance(expected_summary_id, str) or not expected_summary_id or len(expected_summary_id) > 256
-    ):
-        raise HTTPException(status_code=400, detail="legacy_summary_preflight_required")
-    if slot in _legacy_summary_migrations or is_compaction_running(*slot):
-        return {"status": "active_work"}
-    _legacy_summary_migrations.add(slot)
-    try:
-        run = await _chat_v2_get_run(user_id, conversation_id, "")
-        if run is not None and await run.is_active():
-            return {"status": "active_work"}
-        wire = body.get("k_conv_wire")
-        key = None
-        if wire is not None:
-            if not isinstance(wire, str) or len(wire) > 4096:
-                return {"status": "invalid_client_envelope"}
-            try:
-                key = unwrap_key(wire, label="K_conv",
-                                 decrypt=lambda data: decrypt_with_transport_priv(TRANSPORT_KEY, data))
-            except KeyUnwrapError:
-                return {"status": "invalid_client_envelope"}
-        # A disconnected browser must not release the slot before the SQLite write ends.
-        if rollback:
-            task = asyncio.create_task(asyncio.to_thread(
-                legacy_summary_trust.rollback, *slot, key=key, require_client_key=True,
-            ))
-        else:
-            task = asyncio.create_task(asyncio.to_thread(
-                legacy_summary_trust.accept, *slot, key=key, apply=apply,
-                expected_summary_id=expected_summary_id if apply else None,
-            ))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-        except Exception:
-            return {"status": "migration_failed"}
-    finally:
-        _legacy_summary_migrations.discard(slot)
-
-
 @app.post("/api/conversations/{conversation_id}/compact")
 async def compact_conversation(
     conversation_id: str,
@@ -16537,7 +16449,7 @@ async def compact_conversation(
             headers={"Cache-Control": "no-store"},
         )
 
-    if (user_id, conversation_id) in _legacy_summary_migrations or is_compaction_running(user_id, conversation_id):
+    if is_compaction_running(user_id, conversation_id):
         msg = "当前对话正在压缩中，请稍候。"
         return JSONResponse(
             status_code=409,
@@ -17532,8 +17444,6 @@ async def chat_stream(
             f"[{request_id}] {get_time_offset(request_start_time)} "
             f"当前对话已有 {len(session.meta.get('messages', []))} 条消息"
         )
-        if (user_id, conversation_id) in _legacy_summary_migrations:
-            raise HTTPException(status_code=409, detail="Legacy summary migration in progress; retry shortly")
         # Allocate the persistent run identity before any branch-specific history
         # contribution. The boundary is the exact canonical prefix that existed
         # before this run; regenerate resets it below to its preserved anchor.
