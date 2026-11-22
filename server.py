@@ -7424,12 +7424,17 @@ async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Dep
     shared = result.get("shared_tab")
     if isinstance(shared, dict):
         shared_tab = cast("Dict[str, Any]", shared)
-        # Leaving the device-neutral newtab is the first moment a real local
-        # website entity exists. Materialize only the navigating device.
+        # Leaving the device-neutral newtab creates a real entity on the
+        # initiating device.  Every existing replica is then sent the same
+        # canonical revision; clients without a replica materialize it from
+        # the shared-selection inbox, not from a legacy window record.
         tab = await asyncio.to_thread(cobrowser_store.open_shared_instance, redis_client_user, user_id,
                                       str(shared_tab.get("shared_tab_id") or ""), int(shared_tab.get("generation") or 0), did)
         if isinstance(tab, dict):
-            asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+            for row in cast("List[Dict[str, Any]]", tab.get("instances") or []):
+                replica_device = str(row.get("device_id") or "")
+                if replica_device:
+                    asyncio.create_task(_cobrowser_push_shared_instance(user_id, replica_device, tab))
         await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(shared_tab.get("conversation_id") or ""))
     return result
 
