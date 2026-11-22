@@ -773,3 +773,172 @@ def test_trusted_legacy_summary_migration_refuses_encrypted_before_loading_histo
         pytest.fail("encrypted history was loaded")
     monkeypatch.setattr(hybrid_store, "get_conv_messages", unexpected)
     assert migration.migrate(UID, conv.cid, "unused", MODEL, apply=True)["status"] == "encrypted_requires_authorized_client"
+
+
+def test_account_archive_trust_encrypted_budget_and_rollback(env):
+    from agent.conversation_system import legacy_summary_trust as migration
+    from infra.sqlite import get_conn
+
+    conv = Conv(env, rounds(24), encrypted=True)
+    assert conv.compact().startswith("ok:")
+    _, archive = conv.state()
+    assert archive
+    conv.legacyize(conv.reloaded())
+    assert conv.project(conv.reloaded())[0] == "ok"
+    retired, active = conv.state()
+    assert active is None
+    db = get_conn()
+    db.execute(
+        """UPDATE conversations SET meta_json=json_set(meta_json,'$.context_projection_snapshot',
+               json('{"model_max_input_tokens":200000,"verbatim_hard_max_tokens":1000,"primary_system_tokens":1000}'))
+           WHERE id=?""", (conv.cid,),
+    )
+    rows = persistence.canonical_rows(conv.cid)
+    assert migration.accept("different-owner", conv.cid, key=conv.k, apply=True)["status"] == "missing_or_not_owned"
+    assert migration.accept(UID, conv.cid, apply=True)["status"] == "client_unlock_required"
+    assert migration.accept(UID, conv.cid, key=os.urandom(32), apply=True)["status"] == "history_decryption_failed"
+    report = migration.accept(UID, conv.cid, key=conv.k)
+    assert report["status"] == "ready"
+    assert report["budget_status"] == "over_budget"
+    assert conv.state() == (retired, None)
+    migrated = migration.accept(UID, conv.cid, key=conv.k, apply=True)
+    assert migrated["status"] == "migrated"
+    assert migrated["budget_status"] == "over_budget"
+    state, current = conv.state()
+    assert current == archive
+    assert state["legacy_summary_trust"]["source_verified"] is False
+    assert stable.check_history(state, conv.reloaded()).status == "match"
+    assert migration.accept(UID, conv.cid, key=conv.k, apply=True)["status"] == "already_migrated"
+    assert migration.rollback(UID, conv.cid)["status"] == "rolled_back"
+    assert conv.state() == (retired, None)
+    assert persistence.canonical_rows(conv.cid) == rows
+    assert persistence.load_record(UID, conv.cid, archive.id) == archive
+    assert len(env.calls) == 1
+
+
+def test_account_archive_trust_activity_invalid_boundary_and_cas(env, monkeypatch):
+    from agent.conversation_system import legacy_summary_trust as migration
+    from infra.sqlite import get_conn
+
+    conv = Conv(env, rounds(24))
+    assert conv.compact().startswith("ok:")
+    _, archive = conv.state()
+    assert archive
+    conv.legacyize(conv.reloaded())
+    db = get_conn()
+    db.execute(
+        "UPDATE conversations SET meta_json=json_set(meta_json,'$.active_chat_v2_run_id','test-run') WHERE id=?",
+        (conv.cid,),
+    )
+    assert migration.accept(UID, conv.cid, apply=True)["status"] == "active_work"
+    db.execute(
+        "UPDATE conversations SET meta_json=json_remove(meta_json,'$.active_chat_v2_run_id') WHERE id=?",
+        (conv.cid,),
+    )
+    db.execute("UPDATE compactions SET covers_exclusive_end=10000 WHERE conversation_id=?", (conv.cid,))
+    assert migration.accept(UID, conv.cid, apply=True)["status"] == "invalid_coverage"
+    db.execute("UPDATE compactions SET covers_exclusive_end=? WHERE conversation_id=?",
+               (archive.covers_exclusive_end, conv.cid))
+    rows = persistence.canonical_rows(conv.cid)
+    with monkeypatch.context() as patch:
+        row_versions = iter((rows, (*rows, -1)))
+        patch.setattr(persistence, "canonical_rows", lambda _: next(row_versions))
+        assert migration.accept(UID, conv.cid, apply=True)["status"] == "concurrent_change"
+    assert migration.accept(UID, conv.cid, apply=True)["status"] == "migrated"
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "canonical_rows", lambda _: (*rows, -1))
+        assert migration.rollback(UID, conv.cid)["status"] == "rollback_history_changed"
+    assert len(env.calls) == 1
+
+
+def test_account_archive_trust_http_auth_key_and_concurrent_submit(env, monkeypatch):
+    import base64
+    import threading
+
+    import httpx
+    import server
+    from agent.conversation_system import legacy_summary_trust as migration
+    from flops_agent.crypto import encrypt_with_transport_pub
+
+    conv = Conv(env, rounds(24), encrypted=True)
+    assert conv.compact().startswith("ok:")
+    conv.legacyize(conv.reloaded())
+    assert conv.project(conv.reloaded())[0] == "ok"
+    retired = conv.state()
+    prefix = "/api/legacy-summary-trust"
+    url = f"{prefix}/{conv.cid}"
+    db = env.r
+    monkeypatch.setattr(server.app.state, "redis_user", db, raising=False)
+
+    def headers(owner):
+        token = uuid4().hex
+        db.set(f"access_token_lookup:{token}", owner)
+        db.set(f"access_token:{owner}:{token}", "fixture")
+        return {"Authorization": f"Bearer {token}"}
+
+    def wire(key):
+        return base64.b64encode(encrypt_with_transport_pub(server.TRANSPORT_KEY, key)).decode("ascii")
+
+    owner = headers(UID)
+    other = headers("other-synthetic-" + uuid4().hex)
+    body = {"accept_unverified_archive": True, "user_id": UID}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as c:
+            assert (await c.get(prefix)).status_code == 401
+            assert (await c.post(url, json=body)).status_code == 401
+            cookie = {"Cookie": "estore_access_token=" + owner["Authorization"].split()[1]}
+            assert (await c.get(prefix, headers={**cookie, "Sec-Fetch-Site": "cross-site"})).status_code == 403
+            same_site = {**cookie, "Sec-Fetch-Site": "same-origin"}
+            assert (await c.post(url, headers=same_site, json=body)).status_code == 409
+            cookie_session = {**same_site, "X-Flops-Expected-User-Id": UID}
+            cookie_list = await c.get(prefix, headers=cookie_session)
+            assert cookie_list.status_code == 200 and cookie_list.headers["Cache-Control"] == "no-store"
+            assert (await c.get(prefix, headers=other, params={"user_id": UID})).json() == {"sessions": []}
+            sessions = (await c.get(prefix, headers=owner)).json()["sessions"]
+            assert {"conversation_id": conv.cid, "encrypted": 1} in sessions
+            for apply, rollback in [(False, False), (True, False), (False, True)]:
+                denied = await c.post(url, headers=other, json={**body, "apply": apply, "rollback": rollback})
+                assert denied.status_code == 404
+            assert (await c.post(url, headers=owner, json={"apply": True})).status_code == 400
+            assert (await c.post(url, headers=owner, json={**body, "apply": True})).status_code == 400
+
+            async def submit(**payload):
+                response = await c.post(url, headers=owner, json={**body, **payload})
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            assert (await submit())["status"] == "client_unlock_required"
+            assert (await submit(rollback=True))["status"] == "client_unlock_required"
+            assert (await submit(k_conv_wire="bad"))["status"] == "invalid_client_envelope"
+            assert (await submit(k_conv_wire=wire(os.urandom(32))))["status"] == "history_decryption_failed"
+            key_wire = wire(conv.k)
+            preview = await submit(k_conv_wire=key_wire)
+            assert preview["status"] == "ready" and preview["source_verified"] is False
+            assert conv.state() == retired
+            assert (await submit(apply=True, k_conv_wire=key_wire, expected_summary_id="stale"))["status"] == "summary_changed"
+
+            entered, release = threading.Event(), threading.Event()
+            accept = migration.accept
+
+            def delayed_accept(*args, **kwargs):
+                entered.set()
+                assert release.wait(5)
+                return accept(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(migration, "accept", delayed_accept)
+                commit = dict(apply=True, k_conv_wire=key_wire, expected_summary_id=preview["summary_id"])
+                first = asyncio.create_task(submit(**commit))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    assert (await submit(**commit))["status"] == "active_work"
+                finally:
+                    release.set()
+                assert (await first)["status"] == "migrated"
+            assert (await submit(**commit))["status"] == "already_migrated"
+            state, _ = conv.state()
+            assert state["legacy_summary_trust"]["trusted_by"] == "user"
+            assert state["legacy_summary_trust"]["source_verified"] is False
+
+    asyncio.run(go())
