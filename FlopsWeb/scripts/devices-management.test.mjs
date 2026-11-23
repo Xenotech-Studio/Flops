@@ -50,20 +50,23 @@ const bundle = (await build({
   plugins: [
     {
       name: 'stub-contexts',
-      setup(build) {
-        build.onResolve({ filter: /userSystem\/app\/index\.js$/ }, () => ({
+      setup(b) {
+        b.onResolve({ filter: /userSystem\/app\/index\.js$/ }, () => ({
           path: 'stub:auth',
           namespace: 'stub',
         }));
-        build.onResolve({ filter: /DisplaySettingsContext\.jsx$/ }, () => ({
+        b.onResolve({ filter: /DisplaySettingsContext\.jsx$/ }, () => ({
           path: 'stub:display',
           namespace: 'stub',
         }));
-        build.onLoad({ filter: /^stub:auth$/, namespace: 'stub' }, () => ({
+        b.onResolve({ filter: /^\.\.\/flops-chat-ui$/ }, () => ({
+          path: path.join(root, 'src/flops-chat-ui/DeviceManagementView.jsx'),
+        }));
+        b.onLoad({ filter: /^stub:auth$/, namespace: 'stub' }, () => ({
           contents: authStub,
           loader: 'js',
         }));
-        build.onLoad({ filter: /^stub:display$/, namespace: 'stub' }, () => ({
+        b.onLoad({ filter: /^stub:display$/, namespace: 'stub' }, () => ({
           contents: displayStub,
           loader: 'js',
         }));
@@ -134,24 +137,11 @@ function setup(t, initialDevices = makeInitialDevices()) {
 
   let devices = structuredClone(initialDevices);
   const calls = [];
-  const nextErrors = new Map();
 
   w.fetch = async (url, init = {}) => {
     const method = (init.method || 'GET').toUpperCase();
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method, url, body, headers: init.headers });
-
-    const errKey = `${method} ${url}`;
-    if (nextErrors.has(errKey)) {
-      const e = nextErrors.get(errKey);
-      nextErrors.delete(errKey);
-      return {
-        ok: false,
-        status: e.status || 400,
-        json: async () => ({ detail: e.detail }),
-        text: async () => e.detail,
-      };
-    }
 
     if (method === 'GET' && url === '/api/local_executor/devices') {
       return { ok: true, status: 200, json: async () => ({ devices: structuredClone(devices) }) };
@@ -212,12 +202,11 @@ function setup(t, initialDevices = makeInitialDevices()) {
   };
 
   const findCard = (name) =>
-    [...w.document.querySelectorAll('button.device-card')].find((btn) => btn.textContent.includes(name));
+    [...w.document.querySelectorAll('.device-card')].find((el) => el.textContent.includes(name));
 
   return {
     w,
     calls,
-    nextErrors,
     setDevices(next) {
       devices = structuredClone(next);
     },
@@ -231,7 +220,7 @@ function setup(t, initialDevices = makeInitialDevices()) {
     findCard,
     setInput,
     dialog: () => w.document.querySelector('[role="dialog"]'),
-    backdrop: () => w.document.querySelector('.device-config-modal-backdrop'),
+    backdrop: () => w.document.querySelector('.device-share-modal-backdrop'),
   };
 }
 
@@ -244,7 +233,7 @@ test('Web Settings and AccountMenu rename entry to 设备管理', () => {
   assert.doesNotMatch(menuSrc, />可用设备</);
 });
 
-test('Web device cards have no inline controls; click opens modal; close via Esc/backdrop/buttons & keyboard trap', async (t) => {
+test('Web device card preserves original layout, inline rename & details; ONLY clicking share row opens share modal', async (t) => {
   const x = setup(t);
   let outerSettingsClosed = 0;
   const outerEscListener = (e) => {
@@ -255,25 +244,67 @@ test('Web device cards have no inline controls; click opens modal; close via Esc
 
   await x.mount();
 
-  const cards = x.w.document.querySelectorAll('button.device-card');
+  const cards = x.w.document.querySelectorAll('.device-card');
   assert.equal(cards.length, 3);
-  assert.equal(x.w.document.querySelectorAll('.devices-list details, .devices-list input').length, 0);
 
   const macCard = x.findCard('Studio Mac');
-  assert.ok(macCard);
-  assert.equal(macCard.getAttribute('aria-haspopup'), 'dialog');
+  assert.equal(macCard.tagName, 'DIV');
+  assert.equal(macCard.querySelectorAll('details.device-fold').length, 2);
 
-  // Open modal by clicking card
+  // Clicking card body or metadata does NOT open any modal
   await x.w.flush(async () => {
     macCard.click();
+    macCard.querySelector('.device-card-meta-grid').click();
+    await tick();
+  });
+  assert.equal(x.dialog(), null);
+
+  // Inline rename on card: empty rejected, valid rename PATCHes and updates card without modal
+  const editBtn = macCard.querySelector('.device-card-name-edit-btn');
+  assert.ok(editBtn);
+  await x.w.flush(async () => {
+    editBtn.click();
+    await tick();
+  });
+  const inlineInput = macCard.querySelector('input.device-card-name-input');
+  assert.ok(inlineInput);
+  await x.setInput(inlineInput, '   ');
+  await x.w.flush(async () => {
+    inlineInput.dispatchEvent(new x.w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.match(macCard.querySelector('[role="alert"]').textContent, /设备名不能为空/);
+  assert.equal(x.calls.filter((c) => c.method === 'PATCH').length, 0);
+
+  await x.setInput(inlineInput, 'Studio Mac Pro');
+  await x.w.flush(async () => {
+    inlineInput.dispatchEvent(new x.w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.equal(x.calls.filter((c) => c.method === 'PATCH').length, 1);
+  assert.equal(x.calls.find((c) => c.method === 'PATCH').body.device_name, 'Studio Mac Pro');
+  assert.equal(macCard.querySelector('.device-card-name').textContent, 'Studio Mac Pro');
+  assert.equal(x.dialog(), null);
+
+  // Clicking the 「共享给其他账号」 row opens dedicated share modal
+  const shareTrigger = macCard.querySelector('button.device-fold-trigger');
+  assert.ok(shareTrigger);
+  assert.equal(shareTrigger.getAttribute('aria-haspopup'), 'dialog');
+  assert.equal(shareTrigger.querySelector('.device-fold-summary-count').textContent, '1');
+
+  await x.w.flush(async () => {
+    shareTrigger.click();
     await tick();
   });
   const dlg = x.dialog();
   assert.ok(dlg);
   assert.equal(dlg.getAttribute('aria-modal'), 'true');
   assert.equal(x.w.document.activeElement, dlg);
+  // Dedicated to sharing only (no rename input inside modal)
+  assert.equal(dlg.querySelector('input[aria-label="设备名"]'), null);
+  assert.ok(dlg.querySelector('input[aria-label="被授权账号 ID"]'));
 
-  // Tab focus trap wraps from last focusable -> first and Shift+Tab from first -> last
+  // Tab focus trap wraps inside modal
   const focusables = [...dlg.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
   assert.ok(focusables.length >= 3);
   focusables.at(-1).focus();
@@ -291,60 +322,49 @@ test('Web device cards have no inline controls; click opens modal; close via Esc
   });
   assert.equal(x.w.document.activeElement, focusables.at(-1));
 
-  // Escape closes device modal WITHOUT closing outer SettingsModalOverlay, and restores focus to card
+  // Escape closes ONLY share modal without closing outer SettingsModalOverlay, and restores focus to trigger
   await x.w.flush(async () => {
     x.w.document.dispatchEvent(new x.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     await tick();
   });
   assert.equal(x.dialog(), null);
   assert.equal(outerSettingsClosed, 0);
-  assert.equal(x.w.document.activeElement, macCard);
+  assert.equal(x.w.document.activeElement, shareTrigger);
 
-  // Re-open and test drag-safe backdrop dismiss
+  // Drag-safe backdrop dismiss + × button + 关闭 button
   await x.w.flush(async () => {
-    macCard.click();
+    shareTrigger.click();
     await tick();
   });
-  const dlg2 = x.dialog();
-  const backdrop = x.backdrop();
-  assert.ok(dlg2 && backdrop);
-
-  // Dragging from inside dialog to backdrop must NOT close modal
   await x.w.flush(async () => {
-    dlg2.dispatchEvent(new x.w.MouseEvent('mousedown', { bubbles: true }));
-    backdrop.dispatchEvent(new x.w.MouseEvent('click', { bubbles: true }));
+    x.dialog().dispatchEvent(new x.w.MouseEvent('mousedown', { bubbles: true }));
+    x.backdrop().dispatchEvent(new x.w.MouseEvent('click', { bubbles: true }));
     await tick();
   });
   assert.ok(x.dialog(), 'drag from inside modal onto backdrop must not dismiss');
 
-  // Direct backdrop mousedown + click closes modal
   await x.w.flush(async () => {
-    backdrop.dispatchEvent(new x.w.MouseEvent('mousedown', { bubbles: true }));
-    backdrop.dispatchEvent(new x.w.MouseEvent('click', { bubbles: true }));
+    x.backdrop().dispatchEvent(new x.w.MouseEvent('mousedown', { bubbles: true }));
+    x.backdrop().dispatchEvent(new x.w.MouseEvent('click', { bubbles: true }));
     await tick();
   });
   assert.equal(x.dialog(), null);
 
-  // Close via header × button
   await x.w.flush(async () => {
-    macCard.click();
+    shareTrigger.click();
     await tick();
   });
-  const closeIconBtn = x.dialog().querySelector('button[aria-label="关闭弹窗"]');
-  assert.ok(closeIconBtn);
   await x.w.flush(async () => {
-    closeIconBtn.click();
+    x.dialog().querySelector('button[aria-label="关闭弹窗"]').click();
     await tick();
   });
   assert.equal(x.dialog(), null);
 
-  // Close via footer 关闭 button
   await x.w.flush(async () => {
-    macCard.click();
+    shareTrigger.click();
     await tick();
   });
   const closeFooterBtn = [...x.dialog().querySelectorAll('button')].find((b) => b.textContent.trim() === '关闭');
-  assert.ok(closeFooterBtn);
   await x.w.flush(async () => {
     closeFooterBtn.click();
     await tick();
@@ -352,44 +372,21 @@ test('Web device cards have no inline controls; click opens modal; close via Esc
   assert.equal(x.dialog(), null);
 });
 
-test('Web modal supports rename, sharing grant/revoke updates card & modal immediately, and reports errors', async (t) => {
+test('Web share modal grant/revoke updates modal list & card share count immediately and handles errors', async (t) => {
   const x = setup(t);
   await x.mount();
 
   const macCard = x.findCard('Studio Mac');
-  assert.match(macCard.textContent, /已共享 1/);
+  const shareTrigger = macCard.querySelector('button.device-fold-trigger');
+  assert.equal(shareTrigger.querySelector('.device-fold-summary-count').textContent, '1');
 
   await x.w.flush(async () => {
-    macCard.click();
+    shareTrigger.click();
     await tick();
   });
 
-  // Rename validation: whitespace-only rejected locally
-  const nameInput = x.dialog().querySelector('input[aria-label="设备名"]');
-  assert.ok(nameInput);
-  await x.setInput(nameInput, '   ');
-  const renameForm = nameInput.closest('form');
-  await x.w.flush(async () => {
-    renameForm.dispatchEvent(new x.w.Event('submit', { bubbles: true, cancelable: true }));
-    await tick();
-  });
-  assert.match(x.dialog().querySelector('[role="alert"]').textContent, /设备名不能为空/);
-  assert.equal(x.calls.filter((c) => c.method === 'PATCH').length, 0);
-
-  // Rename succeeds and updates both modal title and card name
-  await x.setInput(nameInput, 'Studio Mac Pro');
-  await x.w.flush(async () => {
-    renameForm.dispatchEvent(new x.w.Event('submit', { bubbles: true, cancelable: true }));
-    await tick();
-  });
-  assert.equal(x.calls.filter((c) => c.method === 'PATCH').length, 1);
-  assert.equal(x.calls.find((c) => c.method === 'PATCH').body.device_name, 'Studio Mac Pro');
-  assert.match(x.dialog().textContent, /设备名已更新/);
-  assert.ok(x.findCard('Studio Mac Pro'));
-
-  // Grant share via Enter key
+  // Grant share via Enter
   const shareInput = x.dialog().querySelector('input[aria-label="被授权账号 ID"]');
-  assert.ok(shareInput);
   await x.setInput(shareInput, 'bob');
   await x.w.flush(async () => {
     shareInput.dispatchEvent(new x.w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
@@ -397,9 +394,9 @@ test('Web modal supports rename, sharing grant/revoke updates card & modal immed
   });
   assert.match(x.dialog().textContent, /已授权给 bob/);
   assert.match(x.dialog().querySelector('.device-share-list').textContent, /bob/);
-  assert.match(x.findCard('Studio Mac Pro').textContent, /已共享 2/);
+  assert.equal(shareTrigger.querySelector('.device-fold-summary-count').textContent, '2');
 
-  // Grant unknown user -> error alert
+  // Unknown account error
   await x.setInput(shareInput, 'ghost');
   const grantBtn = [...x.dialog().querySelectorAll('button')].find((b) => b.textContent.trim() === '授权');
   await x.w.flush(async () => {
@@ -408,7 +405,7 @@ test('Web modal supports rename, sharing grant/revoke updates card & modal immed
   });
   assert.match(x.dialog().querySelector('[role="alert"]').textContent, /找不到该账号/);
 
-  // Revoke alice -> removed from modal and card count drops to 1
+  // Revoke alice -> updates modal list and card count back to 1
   const aliceRow = [...x.dialog().querySelectorAll('.device-share-row')].find((row) =>
     row.textContent.includes('alice'),
   );
@@ -419,57 +416,47 @@ test('Web modal supports rename, sharing grant/revoke updates card & modal immed
   });
   assert.match(x.dialog().textContent, /已撤回 alice 的授权/);
   assert.doesNotMatch(x.dialog().querySelector('.device-share-list').textContent, /alice/);
-  assert.match(x.findCard('Studio Mac Pro').textContent, /已共享 1/);
+  assert.equal(shareTrigger.querySelector('.device-fold-summary-count').textContent, '1');
 });
 
-test('Web modal handles offline state, online-to-offline live transition, and shared non-resharable devices', async (t) => {
+test('Web preserves offline sharing, online-to-offline inline rename cancel, and shared non-resharable card', async (t) => {
   const x = setup(t);
   await x.mount();
 
-  // Offline owned device: cannot rename, can still manage shares
+  // Offline owned device: no inline rename button, but clicking share row opens share modal
   const offlineCard = x.findCard('Office PC');
   assert.ok(offlineCard.classList.contains('is-offline'));
+  assert.equal(offlineCard.querySelector('.device-card-name-edit-btn'), null);
+  const offlineShareTrigger = offlineCard.querySelector('button.device-fold-trigger');
+  assert.ok(offlineShareTrigger);
   await x.w.flush(async () => {
-    offlineCard.click();
+    offlineShareTrigger.click();
     await tick();
   });
-  assert.equal(x.dialog().querySelector('input[aria-label="设备名"]'), null);
-  assert.match(x.dialog().textContent, /设备当前离线，暂不支持改名/);
+  assert.ok(x.dialog());
+  assert.match(x.dialog().textContent, /offline/);
   assert.ok(x.dialog().querySelector('input[aria-label="被授权账号 ID"]'));
   await x.w.flush(async () => {
     x.dialog().querySelector('button[aria-label="关闭弹窗"]').click();
     await tick();
   });
 
-  // Shared device: read-only rename, shows owner & key custody notice, NO re-share controls
+  // Shared device: notice & owner on card, NO rename button, NO share row (cannot re-share)
   const sharedCard = x.findCard('Lab GPU Server');
   assert.match(sharedCard.textContent, /shared/);
-  assert.match(sharedCard.textContent, /只读共享/);
-  await x.w.flush(async () => {
-    sharedCard.click();
-    await tick();
-  });
-  assert.equal(x.dialog().querySelector('input[aria-label="设备名"]'), null);
-  assert.equal(x.dialog().querySelector('input[aria-label="被授权账号 ID"]'), null);
-  assert.equal(
-    [...x.dialog().querySelectorAll('button')].some((b) => ['授权', '撤回', '保存'].includes(b.textContent.trim())),
-    false,
-  );
-  assert.match(x.dialog().textContent, /不可再转授给其他账号/);
-  assert.match(x.dialog().querySelector('[role="note"]').textContent, /自定义托管提示/);
-  await x.w.flush(async () => {
-    x.dialog().querySelector('button[aria-label="关闭弹窗"]').click();
-    await tick();
-  });
+  assert.match(sharedCard.querySelector('[role="note"]').textContent, /自定义托管提示/);
+  assert.equal(sharedCard.querySelector('.device-card-name-edit-btn'), null);
+  assert.equal(sharedCard.querySelector('button.device-fold-trigger'), null);
+  assert.equal(sharedCard.querySelectorAll('details.device-fold').length, 2);
 
-  // Online owned device transitions to offline on refresh while modal is open -> rename disabled cleanly
+  // Online owned device transitions to offline during inline rename -> cancels edit cleanly
+  const macCard = x.findCard('Studio Mac');
   await x.w.flush(async () => {
-    x.findCard('Studio Mac').click();
+    macCard.querySelector('.device-card-name-edit-btn').click();
     await tick();
   });
-  assert.ok(x.dialog().querySelector('input[aria-label="设备名"]'));
-  const updated = x.getDevices().map((d) => (d.device_id === 'dev-own-1' ? { ...d, online: false } : d));
-  x.setDevices(updated);
+  assert.ok(macCard.querySelector('input.device-card-name-input'));
+  x.setDevices(x.getDevices().map((d) => (d.device_id === 'dev-own-1' ? { ...d, online: false } : d)));
   const refreshBtn = [...x.w.document.querySelectorAll('.devices-toolbar button')].find(
     (b) => b.textContent.trim() === '刷新',
   );
@@ -477,6 +464,8 @@ test('Web modal handles offline state, online-to-offline live transition, and sh
     refreshBtn.click();
     await tick();
   });
-  assert.equal(x.dialog().querySelector('input[aria-label="设备名"]'), null);
-  assert.match(x.dialog().textContent, /offline/);
+  const refreshedMacCard = x.findCard('Studio Mac');
+  assert.ok(refreshedMacCard);
+  assert.equal(refreshedMacCard.querySelector('input.device-card-name-input'), null);
+  assert.ok(refreshedMacCard.classList.contains('is-offline'));
 });
