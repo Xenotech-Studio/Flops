@@ -359,9 +359,10 @@ def _scheme_addresses(pref: Dict[str, Any]) -> List[str]:
 def resolve_user_active(user_id: str) -> Dict[str, Any]:
     """Resolve the user's single active online scheme binding with strict live auth & consent checks."""
     act = data.get_activation(user_id)
-    if act is None:
+    if act is None or not str(act.get("preference_id") or ""):
         return {
             "status": "none",
+            "has_selection": act is not None,
             "preference_id": None,
             "is_owner": False,
             "readonly": False,
@@ -370,8 +371,8 @@ def resolve_user_active(user_id: str) -> Dict[str, Any]:
             "unapproved_addresses": [],
             "reason": None,
             "activated_at": None,
-            "updated_at": None,
-            "updated_by_device": "",
+            "updated_at": act["updated_at"] if act is not None else None,
+            "updated_by_device": act["updated_by_device"] if act is not None else "",
             "preference": None,
         }
 
@@ -379,6 +380,7 @@ def resolve_user_active(user_id: str) -> Dict[str, Any]:
     if pref is None:
         return {
             "status": "deleted",
+            "has_selection": True,
             "preference_id": act["preference_id"],
             "is_owner": False,
             "readonly": True,
@@ -395,6 +397,7 @@ def resolve_user_active(user_id: str) -> Dict[str, Any]:
     if pref["owner_user_id"] == user_id:
         return {
             "status": "active",
+            "has_selection": True,
             "preference_id": pref["id"],
             "is_owner": True,
             "readonly": False,
@@ -413,6 +416,7 @@ def resolve_user_active(user_id: str) -> Dict[str, Any]:
     if token is None or token["preference_id"] != pref["id"] or not token["active"]:
         return {
             "status": "revoked",
+            "has_selection": True,
             "preference_id": pref["id"],
             "is_owner": False,
             "readonly": True,
@@ -433,6 +437,7 @@ def resolve_user_active(user_id: str) -> Dict[str, Any]:
     if unapproved:
         return {
             "status": "approval_required",
+            "has_selection": True,
             "preference_id": pref["id"],
             "is_owner": False,
             "readonly": True,
@@ -448,6 +453,7 @@ def resolve_user_active(user_id: str) -> Dict[str, Any]:
 
     return {
         "status": "active",
+        "has_selection": True,
         "preference_id": pref["id"],
         "is_owner": False,
         "readonly": True,
@@ -666,7 +672,7 @@ def approve_active_addresses(
 ) -> Dict[str, Any]:
     """Explicitly approve updated proxy addresses for the user's currently active shared scheme."""
     act = data.get_activation(user_id)
-    if act is None:
+    if act is None or not str(act.get("preference_id") or ""):
         raise ProxyPreferenceError(404, "No active proxy preference scheme")
     pref = data.get_preference(act["preference_id"])
     if pref is None:
@@ -693,6 +699,27 @@ def approve_active_addresses(
     return resolve_user_active(user_id)
 
 
-def deactivate_preference(user_id: str) -> Dict[str, Any]:
-    data.clear_activation(user_id)
+def deactivate_preference(user_id: str, *, device_id: str = "") -> Dict[str, Any]:
+    data.clear_activation(user_id, device_id=device_id)
     return resolve_user_active(user_id)
+
+
+def auto_initialize_preference(
+    user_id: str,
+    *,
+    device_id: str = "",
+) -> Tuple[Dict[str, Any], Optional[str], bool]:
+    """Idempotently initialize an account's first-ever Auto scheme selection.
+
+    - If the account already has any selection history (active, explicitly deactivated,
+      revoked, deleted, or approval_required), performs no write.
+    - Otherwise picks the first owned scheme, or creates & activates an empty scheme
+      (no sources, no rules, default_route='direct').
+    """
+    activated_id, created_new = data.ensure_first_auto_activation(
+        user_id=user_id,
+        new_preference_id=f"pxp_{uuid.uuid4().hex}",
+        default_name="默认方案",
+        device_id=device_id,
+    )
+    return get_user_state(user_id), activated_id, created_new

@@ -166,7 +166,7 @@ async def deactivate_proxy_preference(
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
     device_id = current_origin_device_id()
-    active = await asyncio.to_thread(service.deactivate_preference, user_id)
+    active = await asyncio.to_thread(service.deactivate_preference, user_id, device_id=device_id)
     await _emit_change(
         [user_id],
         reason="activation_cleared",
@@ -174,6 +174,25 @@ async def deactivate_proxy_preference(
         origin_device_id=device_id,
     )
     return {"ok": True, "active": active}
+
+
+@router.post("/api/cobrowser/proxy-preferences/auto-initialize")
+async def auto_initialize_proxy_preference(
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """Account-level idempotent first-time Auto selection (pick first owned or create empty direct scheme)."""
+    device_id = current_origin_device_id()
+    state, activated_id, created_new = await asyncio.to_thread(
+        service.auto_initialize_preference, user_id, device_id=device_id
+    )
+    if activated_id is not None:
+        await _emit_change(
+            [user_id],
+            reason="auto_initialized",
+            preference_id=activated_id,
+            origin_device_id=device_id,
+        )
+    return {**state, "initialized_now": activated_id is not None, "created": created_new}
 
 
 @router.get("/api/cobrowser/proxy-preferences/{preference_id}")

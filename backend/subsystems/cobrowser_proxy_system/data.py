@@ -280,12 +280,17 @@ def delete_preference(*, preference_id: str, owner_user_id: str) -> Tuple[bool, 
             (preference_id, owner_user_id),
         ).fetchall()
         affected_users = [str(r["user_id"]) for r in affected_rows]
+        now = time.time()
         conn.execute(
             """
-            DELETE FROM cobrowser_proxy_preference_activation
+            UPDATE cobrowser_proxy_preference_activation
+               SET preference_id = '',
+                   share_token_id = NULL,
+                   approved_addresses_json = NULL,
+                   updated_at = ?
              WHERE user_id = ? AND preference_id = ?
             """,
-            (owner_user_id, preference_id),
+            (now, owner_user_id, preference_id),
         )
         conn.execute(
             "DELETE FROM cobrowser_proxy_preference WHERE id = ? AND owner_user_id = ?",
@@ -538,14 +543,95 @@ def update_activation_approved_addresses(
     return get_activation(user_id)
 
 
-def clear_activation(user_id: str) -> bool:
+def clear_activation(user_id: str, *, device_id: str = "") -> bool:
+    """Record an explicit user-level deactivation tombstone (preference_id='') so Auto never treats it as first-time."""
+    now = time.time()
     init_schema()
     with transaction(immediate=True) as conn:
-        cur = conn.execute(
-            "DELETE FROM cobrowser_proxy_preference_activation WHERE user_id = ?",
+        prev = conn.execute(
+            "SELECT preference_id FROM cobrowser_proxy_preference_activation WHERE user_id = ?",
             (user_id,),
+        ).fetchone()
+        had_active = prev is not None and bool(str(prev["preference_id"] or ""))
+        conn.execute(
+            """
+            INSERT INTO cobrowser_proxy_preference_activation (
+                user_id, preference_id, share_token_id, approved_addresses_json,
+                activated_at, updated_at, updated_by_device
+            ) VALUES (?, '', NULL, NULL, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                preference_id = '',
+                share_token_id = NULL,
+                approved_addresses_json = NULL,
+                updated_at = excluded.updated_at,
+                updated_by_device = excluded.updated_by_device
+            """,
+            (user_id, now, now, device_id),
         )
-        return cur.rowcount > 0
+        return had_active
+
+
+def ensure_first_auto_activation(
+    *,
+    user_id: str,
+    new_preference_id: str,
+    default_name: str = "默认方案",
+    device_id: str = "",
+) -> Tuple[Optional[str], bool]:
+    """Atomically initialize an account's first-ever active scheme when entering Auto mode.
+
+    Runs inside a single ``BEGIN IMMEDIATE`` write transaction so concurrent clients for
+    the same account can never create duplicate empty schemes or overwrite an existing
+    selection/deactivation/revocation/deletion/approval-required state.
+
+    Returns ``(activated_preference_id_or_None, created_new_empty_scheme)``.
+    """
+    now = time.time()
+    init_schema()
+    with transaction(immediate=True) as conn:
+        existing_act = conn.execute(
+            "SELECT preference_id FROM cobrowser_proxy_preference_activation WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if existing_act is not None:
+            return None, False
+
+        first_owned = conn.execute(
+            """
+            SELECT id
+              FROM cobrowser_proxy_preference
+             WHERE owner_user_id = ?
+             ORDER BY updated_at DESC, id ASC
+             LIMIT 1
+            """,
+            (user_id,),
+        ).fetchone()
+        if first_owned is not None:
+            pref_id = str(first_owned["id"])
+            created_new = False
+        else:
+            pref_id = new_preference_id
+            conn.execute(
+                """
+                INSERT INTO cobrowser_proxy_preference (
+                    id, owner_user_id, name, default_route, sources_json, rules_json,
+                    revision, created_at, updated_at, updated_by_device
+                ) VALUES (?, ?, ?, 'direct', '[]', '[]', 1, ?, ?, ?)
+                """,
+                (pref_id, user_id, default_name, now, now, device_id),
+            )
+            created_new = True
+
+        conn.execute(
+            """
+            INSERT INTO cobrowser_proxy_preference_activation (
+                user_id, preference_id, share_token_id, approved_addresses_json,
+                activated_at, updated_at, updated_by_device
+            ) VALUES (?, ?, NULL, NULL, ?, ?, ?)
+            """,
+            (user_id, pref_id, now, now, device_id),
+        )
+        return pref_id, created_new
 
 
 def list_authorized_active_user_ids(preference_id: str) -> List[str]:

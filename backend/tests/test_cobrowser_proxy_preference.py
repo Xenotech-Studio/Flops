@@ -416,3 +416,118 @@ def test_shared_proxy_address_change_requires_recipient_consent(tmp_path: Any) -
     assert approved_resp.json()["active"]["status"] == "active"
     assert approved_resp.json()["active"]["approved_addresses"] == ["http://127.0.0.1:9999"]
 
+
+def test_auto_initialize_first_owned_or_empty_and_non_first_guards(tmp_path: Any) -> None:
+    import time as _time
+
+    client, events, current = _make_client(tmp_path)
+
+    # 1. Virgin account with 0 schemes -> auto-initialize creates & activates 1 empty direct scheme
+    current["user_id"] = "virgin_empty"
+    st0 = client.get("/api/cobrowser/proxy-preferences").json()
+    assert st0["active"]["status"] == "none"
+    assert st0["active"]["has_selection"] is False
+
+    events.clear()
+    init1 = client.post("/api/cobrowser/proxy-preferences/auto-initialize", headers={"X-Flops-Device-Id": "dev-1"}).json()
+    assert init1["initialized_now"] is True
+    assert init1["created"] is True
+    assert len(init1["owned"]) == 1
+    empty_pref = init1["active"]["preference"]
+    assert init1["active"]["status"] == "active"
+    assert init1["active"]["has_selection"] is True
+    assert empty_pref["sources"] == []
+    assert empty_pref["rules"] == []
+    assert empty_pref["default_route"] == "direct"
+    assert any(uid == "virgin_empty" and ev.get("reason") == "auto_initialized" for uid, ev in events)
+
+    # Calling auto-initialize again is a no-op
+    init2 = client.post("/api/cobrowser/proxy-preferences/auto-initialize").json()
+    assert init2["initialized_now"] is False
+    assert init2["created"] is False
+    assert len(init2["owned"]) == 1
+    assert init2["active"]["preference_id"] == empty_pref["id"]
+
+    # Manual create STILL uses template (proxy -> http://127.0.0.1:7890)
+    manual_tpl = client.post("/api/cobrowser/proxy-preferences", json={"name": "手动模板"}).json()["preference"]
+    assert len(manual_tpl["sources"]) == 1
+    assert manual_tpl["sources"][0]["name"] == "proxy"
+    assert manual_tpl["sources"][0]["address"] == "http://127.0.0.1:7890"
+    assert manual_tpl["default_route"] == manual_tpl["sources"][0]["id"]
+
+    # 2. Explicit deactivation is NOT treated as first time
+    deact = client.delete("/api/cobrowser/proxy-preferences/active").json()
+    assert deact["active"]["status"] == "none"
+    assert deact["active"]["has_selection"] is True
+    after_deact = client.post("/api/cobrowser/proxy-preferences/auto-initialize").json()
+    assert after_deact["initialized_now"] is False
+    assert after_deact["active"]["status"] == "none"
+    assert after_deact["active"]["has_selection"] is True
+
+    # 3. Virgin account with 2 existing owned schemes -> auto-initialize picks first in owned list (no empty created)
+    current["user_id"] = "virgin_with_owned"
+    p_old = client.post("/api/cobrowser/proxy-preferences", json={"name": "旧方案"}).json()["preference"]
+    _time.sleep(0.01)
+    p_first = client.post("/api/cobrowser/proxy-preferences", json={"name": "最新第一套"}).json()["preference"]
+    before_list = client.get("/api/cobrowser/proxy-preferences").json()
+    assert before_list["owned"][0]["id"] == p_first["id"]
+    assert before_list["active"]["has_selection"] is False
+
+    init_owned = client.post("/api/cobrowser/proxy-preferences/auto-initialize").json()
+    assert init_owned["initialized_now"] is True
+    assert init_owned["created"] is False
+    assert len(init_owned["owned"]) == 2
+    assert init_owned["active"]["preference_id"] == p_first["id"]
+
+    # 4. Owner deleting own active scheme is NOT treated as first time
+    assert client.delete(f"/api/cobrowser/proxy-preferences/{p_first['id']}").status_code == 200
+    after_del_state = client.get("/api/cobrowser/proxy-preferences").json()
+    assert after_del_state["active"]["status"] == "none"
+    assert after_del_state["active"]["has_selection"] is True
+    after_del_init = client.post("/api/cobrowser/proxy-preferences/auto-initialize").json()
+    assert after_del_init["initialized_now"] is False
+    assert after_del_init["active"]["status"] == "none"
+    assert len(after_del_init["owned"]) == 1
+    assert after_del_init["owned"][0]["id"] == p_old["id"]
+
+    # 5. Revoked / approval_required / deleted shared activations are NOT treated as first time
+    tok = client.post(f"/api/cobrowser/proxy-preferences/{p_old['id']}/tokens", json={"label": "share"}).json()
+    current["user_id"] = "shared_u"
+    client.put("/api/cobrowser/proxy-preferences/active", json={"preference_id": p_old["id"], "share_token": tok["share_token"]})
+    current["user_id"] = "virgin_with_owned"
+    client.post(f"/api/cobrowser/proxy-preferences/{p_old['id']}/tokens/{tok['token']['id']}/revoke")
+    current["user_id"] = "shared_u"
+    rev_init = client.post("/api/cobrowser/proxy-preferences/auto-initialize").json()
+    assert rev_init["initialized_now"] is False
+    assert rev_init["active"]["status"] == "revoked"
+    assert rev_init["owned"] == []
+
+
+def test_auto_initialize_concurrent_threads_no_duplicates(tmp_path: Any) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from subsystems.cobrowser_proxy_system import service as proxy_service
+
+    _make_client(tmp_path)
+
+    def _worker(idx: int) -> Tuple[str | None, bool, str | None, int]:
+        st, act_id, created = proxy_service.auto_initialize_preference(
+            "acct_concurrent_race", device_id=f"dev-{idx}"
+        )
+        return act_id, created, st["active"]["preference_id"], len(st["owned"])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(8)))
+
+    initialized_hits = [r for r in results if r[0] is not None]
+    created_hits = [r for r in results if r[1] is True]
+    assert len(initialized_hits) == 1, f"Expected exactly 1 initializer, got {results}"
+    assert len(created_hits) == 1, f"Expected exactly 1 created empty scheme, got {results}"
+    active_ids = {r[2] for r in results}
+    assert len(active_ids) == 1 and None not in active_ids
+    final_state = proxy_service.get_user_state("acct_concurrent_race")
+    assert len(final_state["owned"]) == 1
+    assert final_state["owned"][0]["sources"] == []
+    assert final_state["owned"][0]["rules"] == []
+    assert final_state["owned"][0]["default_route"] == "direct"
+    assert final_state["active"]["preference_id"] == final_state["owned"][0]["id"]
