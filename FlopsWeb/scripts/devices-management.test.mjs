@@ -300,13 +300,54 @@ test('Web device card preserves original layout, inline rename & details; ONLY c
   assert.ok(dlg);
   assert.equal(dlg.getAttribute('aria-modal'), 'true');
   assert.equal(x.w.document.activeElement, dlg);
-  // Dedicated to sharing only (no rename input inside modal)
+  // Dedicated to sharing only: title "<name>’s Sharing", no yellow notice block, non-clickable circle-i tooltip
+  assert.equal(dlg.querySelector('.device-share-modal-title').textContent, 'Studio Mac Pro’s Sharing');
+  assert.equal(dlg.querySelector('.device-share-notice'), null);
   assert.equal(dlg.querySelector('input[aria-label="设备名"]'), null);
   assert.ok(dlg.querySelector('input[aria-label="被授权账号 ID"]'));
 
-  // Tab focus trap wraps inside modal
-  const focusables = [...dlg.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
-  assert.ok(focusables.length >= 3);
+  const infoTrigger = dlg.querySelector('.device-share-info-trigger');
+  assert.ok(infoTrigger);
+  assert.equal(infoTrigger.tagName, 'SPAN');
+  assert.equal(infoTrigger.getAttribute('role'), null);
+  assert.equal(infoTrigger.tabIndex, 0);
+
+  // Hover opens tooltip with exact full explanation; clicking info icon does nothing
+  await x.w.flush(async () => {
+    infoTrigger.dispatchEvent(new x.w.MouseEvent('mouseover', { bubbles: true }));
+    infoTrigger.dispatchEvent(new x.w.MouseEvent('mouseenter', { bubbles: false }));
+    infoTrigger.click();
+    await tick();
+  });
+  const hoverTooltip = x.w.document.querySelector('[role="tooltip"].device-share-info-tooltip-panel');
+  assert.ok(hoverTooltip);
+  assert.equal(
+    hoverTooltip.textContent,
+    '被授权的账号可以像操作自己的设备一样操作这台机器（浏览器能力暂不共享），不能再转授；你可以随时撤回。 共享执行端上运行的命令、文件和输出对机器主人可见；加密对话在这台机器上跑后台任务时，该对话的解密密钥会临时保存在这台机器上（仅该对话，不含账号主密钥），机器主人有能力获取它，也能修改自己设备上已派发任务的输出和完成状态。',
+  );
+  assert.ok(x.dialog(), 'clicking non-button info icon must not close modal');
+
+  // Keyboard focus opens tooltip via aria-describedby; first Escape closes tooltip without closing modal or outer Settings
+  await x.w.flush(async () => {
+    infoTrigger.dispatchEvent(new x.w.MouseEvent('mouseout', { bubbles: true }));
+    infoTrigger.dispatchEvent(new x.w.MouseEvent('mouseleave', { bubbles: false }));
+    infoTrigger.focus();
+    await tick();
+  });
+  const tipId = infoTrigger.getAttribute('aria-describedby');
+  assert.ok(tipId);
+  assert.ok(x.w.document.getElementById(tipId));
+  await x.w.flush(async () => {
+    x.w.document.dispatchEvent(new x.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick();
+  });
+  assert.ok(x.dialog(), 'first Escape on focused info icon dismisses tooltip, keeping modal open');
+  assert.equal(x.w.document.querySelector('[role="tooltip"].device-share-info-tooltip-panel'), null);
+  assert.equal(outerSettingsClosed, 0);
+
+  // Tab focus trap wraps inside modal (including tabIndex=0 info trigger)
+  const focusables = [...dlg.querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+  assert.ok(focusables.length >= 4);
   focusables.at(-1).focus();
   await x.w.flush(async () => {
     x.w.document.dispatchEvent(new x.w.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
