@@ -46,6 +46,8 @@ sys.path.insert(0, str(DESKTOP / "python_cli"))
 import redis  # noqa: E402
 import uvicorn  # noqa: E402
 import websocket  # noqa: E402  (websocket-client)
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
 import ports_cli  # noqa: E402
 from scripts.test_sandbox import TestSandbox  # noqa: E402
@@ -452,6 +454,30 @@ def raw_session(url: str, token: str, device_id: str, origin: Optional[str] = No
     return ws, reply
 
 
+def paired_raw_session(url: str, token: str, device_id: str) -> Tuple[Optional[websocket.WebSocket], Dict[str, Any]]:
+    """Explicitly pair a fresh synthetic key, then authenticate with possession proof."""
+    private = Ed25519PrivateKey.generate()
+    public = base64.b64encode(private.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode("ascii")
+    pair = websocket.create_connection(url, timeout=10, suppress_origin=True, socket=_direct(url))
+    pair.send(json.dumps({"type": "pair", "v": 1, "access_token": token,
+                          "device_id": device_id, "public_key": public}))
+    challenge = json.loads(pair.recv())
+    pair.send(json.dumps({"type": "pair_proof", "signature": base64.b64encode(
+        private.sign(base64.b64decode(challenge["challenge"]))).decode("ascii")}))
+    paired = json.loads(pair.recv())
+    pair.close()
+    if paired.get("type") != "pair_ok":
+        return None, paired
+    ws = websocket.create_connection(url, timeout=10, suppress_origin=True, socket=_direct(url))
+    ws.send(json.dumps({"type": "hello", "v": 1, "access_token": token,
+                        "device_id": device_id, "public_key": public}))
+    auth = json.loads(ws.recv())
+    ws.send(json.dumps({"type": "auth_proof", "signature": base64.b64encode(
+        private.sign(base64.b64decode(auth["challenge"]))).decode("ascii")}))
+    return ws, json.loads(ws.recv())
+
+
 def raw_request(ws: websocket.WebSocket, msg: Dict[str, Any]) -> Dict[str, Any]:
     ws.send(json.dumps(msg))
     while True:
@@ -590,7 +616,14 @@ def s_stream_semantics(a: Core, b: Core, dev: DevServer, ids: Dict[str, Any]) ->
     sock.settimeout(30)
     buf = bytearray()
     while True:
-        chunk = sock.recv(1 << 20)
+        try:
+            chunk = sock.recv(1 << 20)
+        except ConnectionResetError:
+            # Some kernels report a reset after the peer has already delivered
+            # the complete Content-Length body.  The semantic requirement is
+            # lossless drain; validate bytes below instead of treating the
+            # post-body close flavour as data loss.
+            break
         if not chunk:
             break
         buf += chunk
@@ -839,9 +872,9 @@ def s_grant_isolation(relay: Relay, acc: Accounts, ids: Dict[str, Any]) -> None:
     tc = acc.login("pf_e2e_alice", "dev_C")
     td = acc.login("pf_e2e_alice", "dev_D")
     tm = acc.login("pf_e2e_mallory", "dev_M")
-    wc, r = raw_session(url, tc, "dev_C")
-    wd, r2 = raw_session(url, td, "dev_D")
-    wm, r3 = raw_session(url, tm, "dev_M")
+    wc, r = paired_raw_session(url, tc, "dev_C")
+    wd, r2 = paired_raw_session(url, td, "dev_D")
+    wm, r3 = paired_raw_session(url, tm, "dev_M")
     if not check("raw sessions for grant isolation", wc and wd and wm and r.get("type") == r2.get("type") == r3.get("type") == "hello_ok",
                  f"{r} {r2} {r3}"):
         return
