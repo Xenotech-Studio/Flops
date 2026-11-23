@@ -15,29 +15,6 @@
   background: transparent;
 }
 
-/* 与主聊页 .chat-header 统一：高度、内边距、边框 */
-.devices-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-header-y) var(--space-header-x);
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg);
-}
-
-.devices-header h2 {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-text-strong);
-}
-
-.devices-header-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-gap-md);
-}
-
 .devices-content {
   padding: var(--space-content);
 }
@@ -109,11 +86,29 @@
   padding: 6px 12px;
   cursor: pointer;
   font-size: var(--text-sm);
+  line-height: 1.3;
 }
 
-.devices-btn:hover {
+.devices-btn:hover:not(:disabled) {
   background: var(--color-bg-muted);
   border-color: var(--color-border);
+}
+
+.devices-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.devices-btn--primary {
+  background: var(--color-text-strong, #171717);
+  border-color: var(--color-text-strong, #171717);
+  color: var(--color-bg, #ffffff);
+}
+
+.devices-btn--primary:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--color-text-strong, #171717);
+  border-color: var(--color-text-strong, #171717);
 }
 
 .devices-loading,
@@ -132,14 +127,14 @@
   color: var(--color-danger);
 }
 
-/* —— 卡片列表：响应式网格，窄卡多列；偏竖长「高卡片」 —— */
+/* —— 卡片列表：响应式网格，点击整张卡片打开配置弹窗 —— */
 .devices-list {
   --device-card-col-min: 252px;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(var(--device-card-col-min), 1fr));
   gap: 12px;
   width: 100%;
-  align-items: start;
+  align-items: stretch;
 }
 
 .devices-list > .devices-empty {
@@ -150,20 +145,33 @@
   position: relative;
   box-sizing: border-box;
   width: 100%;
+  padding: 0;
+  margin: 0;
   display: flex;
   flex-direction: column;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
   overflow: hidden;
   border: 1px solid var(--color-border);
   border-radius: 10px;
   background: var(--color-bg-elevated, #fff);
   transition:
-    border-color 0.12s ease,
-    box-shadow 0.12s ease,
-    background 0.12s ease;
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    background 0.14s ease,
+    transform 0.14s ease;
 }
 
 .device-card:hover {
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.07);
+  transform: translateY(-1px);
+}
+
+.device-card:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 .device-card.is-online {
@@ -183,14 +191,19 @@
 
 .device-card.is-offline:hover {
   border-color: var(--color-border-strong);
+  opacity: 1;
 }
 
 .device-card-inner {
   min-width: 0;
+  width: 100%;
+  flex: 1;
   display: flex;
   flex-direction: column;
-  padding: 8px 10px 8px;
-  gap: 5px;
+  justify-content: space-between;
+  padding: 10px 12px;
+  gap: 8px;
+  box-sizing: border-box;
 }
 
 /* —— 头部 —— */
@@ -205,12 +218,11 @@
   min-width: 0;
 }
 
-/* 第一行单行省略设备名；Core 独占第二行 → 不会因长主机名打乱整卡高度对齐 */
 .device-card-head-block {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  margin-bottom: 4px;
+  margin-bottom: 6px;
   min-width: 0;
 }
 
@@ -251,54 +263,11 @@
   white-space: nowrap;
 }
 
-.device-card-name.is-editable {
-  cursor: text;
-}
-
-.device-card-name-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-text-strong);
-  line-height: 1.35;
-  background: var(--color-bg-elevated, #fff);
-  border: 1px solid var(--color-border-strong, #c0c0c8);
-  border-radius: 4px;
-  padding: 1px 6px;
-  outline: none;
-}
-.device-card-name-input:focus {
-  border-color: #4f8cff;
-  box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.18);
-}
-.device-card-name-input:disabled {
-  opacity: 0.65;
-}
-
-.device-card-name-edit-btn {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
-  padding: 2px;
-  border-radius: 4px;
-  color: var(--color-text-subtle, #8a8a94);
-  cursor: pointer;
-  line-height: 0;
-}
-.device-card-name-edit-btn:hover {
-  background: var(--color-bg-subtle, rgba(0, 0, 0, 0.05));
-  color: var(--color-text-strong, #3a3a42);
-}
-
 .device-card-name-edit-error {
-  margin-top: 4px;
-  font-size: 11px;
+  margin-top: 6px;
+  font-size: 12px;
   color: #b42318;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
 .device-card-core-line {
@@ -312,7 +281,6 @@
   min-height: 1em;
 }
 
-/* Core：执行端版本，服务端 Redis 写入；无则保留占位以保证卡片第一块高度对齐 */
 .device-core-pill {
   flex-shrink: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -400,109 +368,71 @@
   word-break: break-all;
 }
 
-/* —— 折叠：能力与技能默认只显示数量 —— */
-.device-card-folds {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  border-top: 1px dashed var(--color-border);
-  padding-top: 6px;
-}
-
-.device-fold {
-  margin: 0;
-  padding: 0;
-  border: 1px solid rgba(15, 23, 42, 0.06);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.38);
-}
-
-/* 在线卡浅绿底：折叠条用半透明白，避免「灰块贴绿底」割裂感 */
-.device-card.is-online .device-fold {
-  border-color: rgba(21, 128, 61, 0.13);
-  background: rgba(255, 255, 255, 0.34);
-}
-
-.device-card.is-offline .device-fold {
-  border-color: rgba(15, 23, 42, 0.07);
-  background: rgba(255, 255, 255, 0.42);
-}
-
-.device-fold-summary {
-  list-style: none;
+/* —— 卡片底栏摘要（纯展示，点击整卡进弹窗配置） —— */
+.device-card-summary-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 5px 8px;
-  min-height: unset;
-  cursor: pointer;
-  user-select: none;
-  font-size: 12px;
-  color: var(--color-text-body);
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-border);
 }
 
-.device-fold-summary::-webkit-details-marker {
-  display: none;
+.device-card-summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
-.device-fold-summary::marker {
-  display: none;
-}
-
-.device-fold-summary-label {
-  font-weight: 500;
-  color: var(--color-text-strong);
-}
-
-.device-fold-summary-count {
+.device-card-summary-chip {
   font-size: 11px;
-  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.55);
   color: var(--color-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.device-fold-body {
-  max-height: 144px;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 0 8px 6px;
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
-  background: rgba(255, 255, 255, 0.45);
+.device-card-open-hint {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  transition: color 0.14s ease, transform 0.14s ease;
 }
 
-.device-card.is-online .device-fold-body {
-  border-top-color: rgba(21, 128, 61, 0.12);
-  background: rgba(255, 255, 255, 0.42);
-}
-
-.device-card.is-offline .device-fold-body {
-  border-top-color: rgba(15, 23, 42, 0.06);
-  background: rgba(255, 255, 255, 0.47);
+.device-card:hover .device-card-open-hint {
+  color: var(--color-text-strong);
+  transform: translateX(1px);
 }
 
 .device-card-empty-hint {
   display: block;
-  padding: 4px 0 2px;
+  padding: 2px 0;
   color: var(--color-text-subtle, #a3a3a3);
   font-size: 12px;
 }
 
-/* —— 能力 chip（与 Cursor 等同级样式，不单独强调） —— */
+/* —— 能力 chip —— */
 .device-capabilities-compact {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   align-content: flex-start;
-  padding: 4px 0 3px;
 }
 
 .device-capability-chip {
-  font-size: 11px;
+  font-size: 11.5px;
   padding: 2px 8px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 5px;
+  background: var(--color-bg-muted, #f3f4f6);
+  border: 1px solid var(--color-border, #e5e5e5);
   color: var(--color-text-body);
   line-height: 1.5;
   max-width: 100%;
@@ -515,7 +445,7 @@
 .device-skills-compact-list {
   list-style: none;
   margin: 0;
-  padding: 4px 0 2px;
+  padding: 0;
   display: flex;
   flex-direction: column;
 }
@@ -525,9 +455,9 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 8px;
-  padding: 3px 0;
+  padding: 5px 0;
   font-size: 12px;
-  line-height: 1.35;
+  line-height: 1.4;
   border-bottom: 1px solid var(--color-border);
   min-width: 0;
 }
@@ -566,6 +496,268 @@
   word-break: break-all;
 }
 
+/* ── 设备共享 ── */
+.device-shared-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  border: 1px solid rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+}
+
+.device-shared-notice,
+.device-share-notice {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #92400e;
+}
+
+.device-shared-notice {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.device-share-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.device-share-notice {
+  margin: 0;
+}
+
+.device-share-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.device-share-row,
+.device-share-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-share-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
+}
+
+.device-share-row code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+}
+
+.device-share-input,
+.device-config-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-strong, #c8c8d0);
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #111);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.device-share-input:focus,
+.device-config-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+}
+
+.device-share-message {
+  font-size: 12px;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+}
+
+.device-share-message.is-error {
+  color: #b42318;
+}
+
+/* —— 配置弹窗 —— */
+.device-config-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10045;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.device-config-modal {
+  position: relative;
+  width: min(560px, 100%);
+  max-height: min(86dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #111);
+  border: 1px solid var(--color-border, #e5e5e5);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+  overflow: hidden;
+  outline: none;
+}
+
+.device-config-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 14px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg-muted);
+}
+
+.device-config-modal-title-wrap {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.device-config-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.device-config-modal-title {
+  margin: 0;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-config-modal-subtitle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.device-config-modal-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.device-config-modal-close:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--color-text-strong);
+}
+
+.device-config-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.device-config-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.device-config-section:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.device-config-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.device-config-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-strong);
+}
+
+.device-config-section-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.device-config-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-config-readonly-hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+}
+
+.device-config-meta-grid {
+  gap: 6px;
+}
+
+.device-config-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg-muted);
+}
+
 /* ---------- 暗色主题 ---------- */
 html[data-theme='dark'] .device-card.is-online {
   border-color: rgba(34, 197, 94, 0.45);
@@ -600,111 +792,14 @@ html[data-theme='dark'] .device-core-pill {
   color: #e9d5ff;
 }
 
-html[data-theme='dark'] .device-fold {
-  background: rgba(0, 0, 0, 0.2);
-  border-color: rgba(255, 255, 255, 0.08);
-}
-
-html[data-theme='dark'] .device-card.is-online .device-fold {
-  background: rgba(0, 0, 0, 0.18);
-  border-color: rgba(74, 222, 128, 0.22);
-}
-
-html[data-theme='dark'] .device-card.is-offline .device-fold {
-  background: rgba(0, 0, 0, 0.16);
-  border-color: rgba(255, 255, 255, 0.06);
-}
-
-html[data-theme='dark'] .device-fold-body {
-  background: rgba(0, 0, 0, 0.28);
-  border-top-color: rgba(255, 255, 255, 0.08);
-}
-
-html[data-theme='dark'] .device-card.is-online .device-fold-body {
-  background: rgba(0, 0, 0, 0.24);
-  border-top-color: rgba(74, 222, 128, 0.16);
-}
-
-html[data-theme='dark'] .device-capability-chip {
-  background: rgba(0, 0, 0, 0.32);
+html[data-theme='dark'] .device-card-summary-chip {
+  background: rgba(0, 0, 0, 0.25);
   border-color: rgba(255, 255, 255, 0.1);
 }
 
-/* ── 执行端共享 ── */
-.device-shared-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  border-radius: 4px;
-  font-size: 11px;
-  line-height: 16px;
-  border: 1px solid rgba(37, 99, 235, 0.45);
-  background: rgba(37, 99, 235, 0.08);
-  color: #1d4ed8;
-}
-
-.device-shared-notice,
-.device-share-notice {
-  font-size: 12px;
-  line-height: 1.5;
-  color: #92400e;
-}
-
-.device-shared-notice {
-  margin: 8px 0 0;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: rgba(245, 158, 11, 0.08);
-  border: 1px solid rgba(245, 158, 11, 0.3);
-}
-
-.device-share-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.device-share-notice {
-  margin: 0;
-}
-
-.device-share-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.device-share-row,
-.device-share-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.device-share-row code {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.device-share-input {
-  flex: 1;
-  min-width: 0;
-  padding: 4px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(0, 0, 0, 0.15);
-  background: transparent;
-  color: inherit;
-  font-size: 12px;
-}
-
-.device-share-message {
-  font-size: 12px;
-  opacity: 0.85;
+html[data-theme='dark'] .device-capability-chip {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
 }
 
 html[data-theme='dark'] .device-shared-badge {
@@ -723,6 +818,17 @@ html[data-theme='dark'] .device-shared-notice {
   border-color: rgba(245, 158, 11, 0.3);
 }
 
-html[data-theme='dark'] .device-share-input {
-  border-color: rgba(255, 255, 255, 0.15);
+html[data-theme='dark'] .device-share-input,
+html[data-theme='dark'] .device-config-input {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.22);
+}
+
+html[data-theme='dark'] .device-config-modal-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme='dark'] .device-card-name-edit-error,
+html[data-theme='dark'] .device-share-message.is-error {
+  color: #fca5a5;
 }

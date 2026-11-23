@@ -52,7 +52,7 @@
   height: min(var(--settings-modal-max-h-tall), calc(100dvh - var(--settings-modal-inline-safe)));
 }
 
-/* 可用设备 · 技能管理：同宽幅与高度上限 */
+/* 设备管理 · 技能管理：同宽幅与高度上限 */
 .settings-modal-root--section-skills .settings-modal-panel,
 .settings-modal-root--section-devices .settings-modal-panel {
   width: min(var(--settings-modal-max-w-special-mid), calc(100vw - var(--settings-modal-inline-safe)));

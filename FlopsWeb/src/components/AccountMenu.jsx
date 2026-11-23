@@ -40,7 +40,7 @@ function avatarInitial(u) {
 }
 
 /**
- * 账户下拉菜单：设置 / 用量统计 / 可用设备 / 关于 Flops / 下载；这几项走设置弹窗对应分区或下载页；退出登录带确认。
+ * 账户下拉菜单：设置 / 用量统计 / 设备管理 / 关于 Flops / 下载；这几项走设置弹窗对应分区或下载页；退出登录带确认。
  * @param {'header'|'sidebar'} [props.variant] — sidebar：左下角头像行 + 菜单向上展开（对齐 FlowDoc 侧栏底栏）
  * @param {() => void} [props.onOpenArchivedConversations] — 仅聊天侧栏：切换到「仅已归档对话」筛选列表
  */
@@ -187,7 +187,7 @@ export default function AccountMenu({
               <span className="account-menu-dropdown-icon" aria-hidden>
                 <Monitor size={18} strokeWidth={2} />
               </span>
-              <span className="account-menu-dropdown-label">可用设备</span>
+              <span className="account-menu-dropdown-label">设备管理</span>
             </Link>
 
             <Link

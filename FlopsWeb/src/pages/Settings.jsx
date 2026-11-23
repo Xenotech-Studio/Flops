@@ -260,7 +260,7 @@ const SETTINGS_SECTIONS = [
   { id: 'models', label: '模型', Icon: Cpu },
   { id: 'usage', label: '用量统计', Icon: ChartColumn },
   { id: 'agents', label: '身份与记忆', Icon: BrainCog },
-  { id: 'devices', label: '可用设备', Icon: Monitor },
+  { id: 'devices', label: '设备管理', Icon: Monitor },
   { id: 'skills', label: '技能管理', Icon: Zap },
   { id: 'integrations', label: '集成', Icon: Github },
   { id: 'about', label: '关于 Flops', Icon: Info },
