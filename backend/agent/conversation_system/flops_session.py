@@ -153,5 +153,14 @@ class FlopsSession(Session):
             raise MessageNotFound("提醒后的消息缺少消息 ID，无法安全回退，请刷新后重试。")
         return self.truncate_before(next_id, consent=consent)
 
+    def rewind_to_latest_turn(self, *, consent: bool = False) -> int:
+        """Anchorless regenerate targets the latest independent user or non-injected task event."""
+        for msg in reversed(self.messages):
+            if self.is_user_turn(msg):
+                return self.rewind_to_user_turn(-1, consent=consent)
+            if self._is_task_event(msg) and msg.get("arrival") != "injection":
+                return self.rewind_to_task_event(message_id=self.message_id(msg) or "", consent=consent)
+        raise MessageNotFound("No user message to regenerate from")
+
 
 __all__ = ["FlopsSession", "AmbiguousTaskEvent"]

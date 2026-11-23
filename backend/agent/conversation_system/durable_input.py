@@ -30,7 +30,7 @@ def receive(uid: str, cid: str, mid: str, message: dict[str,Any], key: bytes | N
 
 
 def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
-            run_id: str | None = None) -> list[dict[str,Any]]:
+            run_id: str | None = None, arrival: str | None = None) -> list[dict[str,Any]]:
     """Atomic SQLite append+receipt, followed by disposable cache repair before execution.
 
     Returns the appended messages; ``[]`` means nothing was appended (the input now
@@ -65,7 +65,7 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
             inbound.mark_waiting_key(item,'conversation key could not decrypt input')
             return []
         raw['metadata']={**raw.get('metadata',{}),'client_msg_id':item['client_msg_id']}
-        raw['arrival']=item['payload'].get('arrival','trigger')
+        raw['arrival']=arrival or item['payload'].get('arrival','trigger')
         messages=with_user_attachment_context([raw])
         refs: list[dict[str, Any]] = raw['metadata'].get('flops_refs') or []
         if refs:
@@ -80,7 +80,7 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
             raw.update(prepare_completion_message(completion, uid=item['user_id'],
                 recipient=item['conversation_id'], key=key, redis=redis))
             raw['metadata'] = {'client_msg_id': item['client_msg_id']}
-            raw['arrival'] = item['payload'].get('arrival', 'injection')
+            raw['arrival'] = arrival or item['payload'].get('arrival', 'injection')
             messages.append(raw)
         history=conn.execute('SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
                              (item['conversation_id'],item['user_id'])).fetchall()

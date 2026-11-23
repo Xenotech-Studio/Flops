@@ -18030,6 +18030,11 @@ async def chat_stream(
                         message_id=_req.regenerate_after_message_id,
                         task_id=_req.regenerate_after_task_id, consent=_req.confirm_truncate,
                     )
+                elif _req.after_user_index is None and _req.raw_client_message is None:
+                    try:
+                        session.rewind_to_latest_turn(consent=_req.confirm_truncate)
+                    except MessageNotFound as _no_turn:
+                        raise HTTPException(status_code=400, detail=str(_no_turn))
                 else:
                     if not session.user_turns():
                         raise HTTPException(status_code=400, detail="No user message to regenerate from")

@@ -96,7 +96,13 @@ export function findRegenerateTarget(messages, request, userCountBefore = 0) {
 export function resolveRegenerateAnchor(messages, index) {
   for (let i = Math.min(index, messages.length - 1); i >= 0; i -= 1) {
     const m = messages[i];
-    if (m.role === 'assistant' && m._msg_id) return { replyMessageId: m._msg_id };
+    if (m.role === 'assistant') {
+      if (m._msg_id) return { replyMessageId: m._msg_id };
+      if (Array.isArray(m.blocks) && m.blocks.some(b => b?.type === 'task_event' && b.arrival !== 'injection')) {
+        return null;
+      }
+      continue;
+    }
     if (m.arrival === 'injection') continue;
     if (m.role === 'user' && !m.isMeta) return m._msg_id ? { userMessageId: m._msg_id } : null;
     if (m.role === 'task_event') return m._msg_id ? { reprocessMessageId: m._msg_id } : null;

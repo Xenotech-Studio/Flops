@@ -148,3 +148,71 @@ def test_user_id_parses_edit_and_consent():
     assert req.regenerate_user_message_id == "u"
     assert req.message == "edited"
     assert req.confirm_truncate
+
+
+def test_anchorless_latest_turn_keeps_background_trigger_event():
+    event = msg(
+        "event", "user", isMeta=True, kind="task_event", arrival="trigger",
+        task_event={"task_id": "t1"},
+    )
+    session = FlopsSession("test-latest", messages=[msg("u0", "user"), msg("a0"), event, msg("a1")])
+    session.rewind_to_latest_turn()
+    assert [m["_msg_id"] for m in session.messages] == ["u0", "a0", "event"]
+
+    injected = msg(
+        "event-inj", "user", isMeta=True, kind="task_event", arrival="injection",
+        task_event={"task_id": "t2"},
+    )
+    s_inj = FlopsSession("test-latest-inj", messages=[msg("u0", "user"), msg("a0"), injected, msg("a1")])
+    s_inj.rewind_to_latest_turn()
+    assert [m["_msg_id"] for m in s_inj.messages] == ["u0"]
+
+    with pytest.raises(MessageNotFound):
+        FlopsSession("test-latest-empty", messages=[msg("a0")]).rewind_to_latest_turn()
+
+
+def test_cloud_completion_waking_idle_parent_persists_trigger_and_rewinds_locally(request):
+    import json
+    import uuid
+    from types import SimpleNamespace
+    import redis
+    from agent.conversation_system import flops_runner
+    from agent.conversation_system.data import completions, conversation, message
+    from agent.conversation_system.flops_database import FlopsDatabase
+
+    r = redis.Redis(unix_socket_path=request.config._flops_test_redis_socket, decode_responses=True)
+    uid = "test-cloud-trigger-" + uuid.uuid4().hex
+    parent, child = "parent-" + uuid.uuid4().hex, "child-" + uuid.uuid4().hex
+    conversation.save_conversation({"id": parent, "user_id": uid, "title": "p", "encrypted": False})
+    conversation.save_conversation({"id": child, "user_id": uid, "title": "c", "encrypted": False})
+    r.set(f"conversation:{uid}:{parent}", json.dumps({"id": parent, "user_id": uid, "encrypted": False}))
+    r.set(f"conversation:{uid}:{child}", json.dumps({"id": child, "user_id": uid, "encrypted": False}))
+    message.save_message({"_msg_id": "u0", "_msg_index": 0, "conversation_id": parent, "user_id": uid,
+                          "role": "user", "content": "delegate", "arrival": "trigger"})
+    message.save_message({"_msg_id": "a0", "_msg_index": 1, "conversation_id": parent, "user_id": uid,
+                          "role": "assistant", "content": "delegated", "run_id": "r0"})
+    message.save_message({"_msg_id": "ca0", "_msg_index": 0, "conversation_id": child, "user_id": uid,
+                          "role": "assistant", "content": "child result", "run_id": "cr0"})
+    completions.capture(uid, child, "cr0", "done", recipients=[parent])
+
+    db = FlopsDatabase(r)
+    session = FlopsSession(parent, owner_id=uid, messages=db.load_messages(parent, owner_id=uid),
+                           meta=db.load_meta(parent, owner_id=uid))
+    runner = SimpleNamespace(user_id=uid, conversation_id=parent, chat_run_id="r1", session=session, keys={})
+    runner._deliver_durable_input = flops_runner.FlopsRunner._deliver_durable_input.__get__(runner)
+    prev_redis = flops_runner.redis_clients.redis_client_user
+    flops_runner.redis_clients.redis_client_user = r
+    try:
+        delivered = flops_runner.FlopsRunner._pop_send_queue_head_as_trigger(runner)
+    finally:
+        flops_runner.redis_clients.redis_client_user = prev_redis
+
+    assert len(delivered) == 1
+    assert delivered[0]["arrival"] == "trigger"
+    reloaded = db.load_messages(parent, owner_id=uid)
+    assert reloaded[-1]["arrival"] == "trigger"
+    reloaded.append({"_msg_id": "a1", "role": "assistant", "content": "summary", "run_id": "r1"})
+    after_session = FlopsSession(parent, owner_id=uid, messages=reloaded)
+    after_session.rewind_to_reply("a1")
+    assert [m["_msg_id"] for m in after_session.messages] == ["u0", "a0", delivered[0]["_msg_id"]]
+

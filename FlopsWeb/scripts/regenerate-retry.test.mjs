@@ -527,6 +527,10 @@ test('single resolver handles persisted replies, injections, events and unacknow
   assert.deepEqual(resolveRegenerateAnchor([{ role: 'task_event', _msg_id: 'event' }, { role: 'error' }], 1), { reprocessMessageId: 'event' });
   assert.equal(resolveRegenerateAnchor([user, { role: 'user' }, { role: 'error' }], 2), null);
   assert.equal(resolveRegenerateAnchor([{ role: 'error' }], 0), null);
+  // Unpersisted assistant replies carrying an unhydrated trigger task_event must not cross into an earlier turn.
+  assert.equal(resolveRegenerateAnchor([user, { role: 'assistant', _msg_id: 'a0' }, { role: 'assistant', blocks: [{ type: 'task_event', arrival: 'trigger' }] }], 2), null);
+  assert.equal(resolveRegenerateAnchor([user, { role: 'assistant', _msg_id: 'a0' }, { role: 'assistant', blocks: [{ type: 'task_event', arrival: 'trigger' }] }, { role: 'error' }], 3), null);
+  assert.deepEqual(resolveRegenerateAnchor([user, { role: 'assistant', _msg_id: 'a0' }, { role: 'task_event', _msg_id: 'event' }, { role: 'assistant', content: 'live' }], 3), { reprocessMessageId: 'event' });
 });
 test('user edit adapter discards shared component ordinal and binds input identity', async () => {
   const { scope, sent, getRetry } = environment(false);

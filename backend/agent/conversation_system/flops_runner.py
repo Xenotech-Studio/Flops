@@ -1093,7 +1093,9 @@ class FlopsRunner(Runner):
         if hr:
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
-    def _deliver_durable_input(self, client_msg_id: str | None = None) -> List[Dict[str, Any]]:
+    def _deliver_durable_input(
+        self, client_msg_id: str | None = None, *, arrival: str | None = None
+    ) -> List[Dict[str, Any]]:
         """Move the oldest deliverable input (or the named one) into history.
 
         Only this conversation's single active run delivers, and the delivery
@@ -1110,7 +1112,7 @@ class FlopsRunner(Runner):
                 return []
             messages = durable_input.deliver(item, session=self.session,
                 key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user,
-                run_id=self.chat_run_id)
+                run_id=self.chat_run_id, arrival=arrival)
             if messages and getattr(self, "_thinking_selection", None) is not None:
                 # This input was admitted transactionally for this run. A queued
                 # choice takes effect now, not when some later UI value changes.
@@ -1129,7 +1131,7 @@ class FlopsRunner(Runner):
             skipped.append(item['client_msg_id'])
 
     def _pop_send_queue_head_as_trigger(self) -> List[Dict[str, Any]]:
-        return self._deliver_durable_input()
+        return self._deliver_durable_input(arrival="trigger")
 
     @override
     def append_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
