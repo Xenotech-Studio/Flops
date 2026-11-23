@@ -510,3 +510,103 @@ test('Web preserves offline sharing, online-to-offline inline rename cancel, and
   assert.equal(refreshedMacCard.querySelector('input.device-card-name-input'), null);
   assert.ok(refreshedMacCard.classList.contains('is-offline'));
 });
+
+test('Web guards IME composing Enter, keyCode 229, and post-compositionend timing on both share & rename inputs', async (t) => {
+  const x = setup(t);
+  await x.mount();
+
+  const fireKey = async (el, opts = {}) => {
+    await x.w.flush(async () => {
+      const ev = new x.w.KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        isComposing: Boolean(opts.isComposing),
+      });
+      if (opts.keyCode != null) {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode });
+      }
+      el.dispatchEvent(ev);
+      await tick();
+    });
+  };
+
+  // 1) Inline rename input
+  const macCard = x.findCard('Studio Mac');
+  await x.w.flush(async () => {
+    macCard.querySelector('.device-card-name-edit-btn').click();
+    await tick();
+  });
+  const renameInput = macCard.querySelector('input.device-card-name-input');
+  await x.setInput(renameInput, '中文主机名');
+
+  await fireKey(renameInput, { isComposing: true });
+  await fireKey(renameInput, { keyCode: 229 });
+  await x.w.flush(async () => {
+    renameInput.dispatchEvent(new x.w.CompositionEvent('compositionstart', { bubbles: true }));
+    await tick();
+  });
+  await fireKey(renameInput, { isComposing: false });
+  await x.w.flush(async () => {
+    renameInput.dispatchEvent(new x.w.CompositionEvent('compositionend', { bubbles: true, data: '中文主机名' }));
+    await tick();
+  });
+  // Immediate Enter after compositionend (Safari/WebKit timing) -> swallowed
+  await fireKey(renameInput, { isComposing: false });
+  assert.equal(x.calls.filter((c) => c.method === 'PATCH').length, 0);
+  assert.ok(macCard.querySelector('input.device-card-name-input'));
+
+  // Following normal Enter submits rename
+  await fireKey(renameInput, { isComposing: false });
+  assert.equal(x.calls.filter((c) => c.method === 'PATCH').length, 1);
+  assert.equal(x.calls.find((c) => c.method === 'PATCH').body.device_name, '中文主机名');
+
+  // 2) Share modal account ID input
+  await x.w.flush(async () => {
+    macCard.querySelector('button.device-fold-trigger').click();
+    await tick();
+  });
+  const shareInput = x.dialog().querySelector('input[aria-label="被授权账号 ID"]');
+  const postCalls = () => x.calls.filter((c) => c.method === 'POST');
+
+  await x.setInput(shareInput, 'zhangsan');
+  await fireKey(shareInput, { isComposing: true });
+  await fireKey(shareInput, { keyCode: 229 });
+  await x.w.flush(async () => {
+    shareInput.dispatchEvent(new x.w.CompositionEvent('compositionstart', { bubbles: true }));
+    await tick();
+  });
+  await fireKey(shareInput, { isComposing: false });
+  await x.w.flush(async () => {
+    shareInput.dispatchEvent(new x.w.CompositionEvent('compositionend', { bubbles: true, data: 'zhangsan' }));
+    await tick();
+  });
+  await fireKey(shareInput, { isComposing: false });
+  assert.equal(postCalls().length, 0);
+
+  // Subsequent normal Enter submits grant
+  await fireKey(shareInput, { isComposing: false });
+  assert.equal(postCalls().length, 1);
+  assert.equal(postCalls()[0].body.user_id, 'zhangsan');
+
+  // Non-Enter composition end (>50ms elapsed) does NOT block subsequent Enter
+  await x.setInput(shareInput, 'lisi');
+  await x.w.flush(async () => {
+    shareInput.dispatchEvent(new x.w.CompositionEvent('compositionstart', { bubbles: true }));
+    shareInput.dispatchEvent(new x.w.CompositionEvent('compositionend', { bubbles: true, data: 'lisi' }));
+    await new Promise((r) => setTimeout(r, 65));
+  });
+  await fireKey(shareInput, { isComposing: false });
+  assert.equal(postCalls().length, 2);
+  assert.equal(postCalls()[1].body.user_id, 'lisi');
+
+  // Click button still grants normally
+  await x.setInput(shareInput, 'wangwu');
+  const grantBtn = [...x.dialog().querySelectorAll('button')].find((b) => b.textContent.trim() === '授权');
+  await x.w.flush(async () => {
+    grantBtn.click();
+    await tick();
+  });
+  assert.equal(postCalls().length, 3);
+  assert.equal(postCalls()[2].body.user_id, 'wangwu');
+});
