@@ -3479,8 +3479,10 @@ from subsystems.asr_system import dev_recorder as _r_dev_recorder
 from agent.memory_system import api as _r_dream
 from subsystems.asr_system import remote_mic as _r_remote_mic
 from subsystems.presence_system import api as _r_beacon
+from subsystems.cobrowser_proxy_system import router as _r_cobrowser_proxy_router
 from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
+app.include_router(_r_cobrowser_proxy_router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
 app.include_router(_r_codex.router)
@@ -12246,6 +12248,15 @@ async def _inbox_sse_notify_remote_mic_invite(user_id: str, payload: Dict[str, A
 
 # 给 routers/remote_mic.py（前台邀请 tee）的注入口，同上一条 slot 模式
 emitters.remote_mic_invite_emitter = _inbox_sse_notify_remote_mic_invite
+
+
+async def _inbox_sse_notify_cobrowser_proxy_preference(user_id: str, payload: Dict[str, Any]) -> None:
+    """内建浏览器在线代理方案/激活变更实时通知（inbox SSE）。"""
+    line = f"data: {json.dumps({'type': 'cobrowser_proxy_preference_changed', **payload}, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+emitters.cobrowser_proxy_preference_emitter = _inbox_sse_notify_cobrowser_proxy_preference
 
 
 #: inbox（侧栏 running/unread）真正会从根 blob 里读的顶层字段。两个调用方都只读这两个，

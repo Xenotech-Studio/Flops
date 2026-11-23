@@ -17,3 +17,7 @@ remote_dictation_emitter: Optional[Callable[..., Any]] = None
 #: 手机前台时（APNs 被压掉）把远程麦克风邀请 tee 到 inbox SSE，FlopsMobile 弹应用内确认卡。
 #: ``(user_id, payload)``
 remote_mic_invite_emitter: Optional[Callable[..., Any]] = None
+
+#: 内建浏览器在线代理方案/激活变更广播（方案更新、激活切换、分享 token 撤销）。
+#: ``(user_id, payload)``
+cobrowser_proxy_preference_emitter: Optional[Callable[..., Any]] = None
