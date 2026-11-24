@@ -24,7 +24,7 @@ ENCRYPTED_ENCODING = "aes256gcm-kconv-v1"
 PLAINTEXT_ENCODING = "plaintext-http-v1"
 # Explicit consent for this diagnostic feature, not permission to enable scopes.
 # Keep other owners' existing encrypted persistence unchanged.
-PLAINTEXT_CAPTURE_OWNERS = frozenset({"steven"})
+PLAINTEXT_CAPTURE_OWNERS = frozenset({"steven", "zyt"})
 MAX_BODY_BYTES = 8 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_DISK_BYTES = 2 * MAX_ARCHIVE_BYTES
