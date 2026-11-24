@@ -21,6 +21,7 @@ from infra import redis_clients
 from agent.conversation_system import compress, context_policy
 from agent.conversation_system.data import context_policy as persistence
 from agent.conversation_system.data import hybrid_store
+from agent.conversation_system.fork import fork_conversation
 from agent.conversation_system.flops_database import FlopsDatabase
 from agent.conversation_system.flops_runner import CHAT_INTERRUPT_MARK
 from agent.conversation_system.flops_session import FlopsSession
@@ -708,3 +709,41 @@ def test_already_migrated_trusted_legacy_summary_survives_adoption_and_continuat
     assert current2 == archive
     assert continued["legacy_summary_trust"] == trust_marker
     assert len(env.calls) == 1
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_fork_adopts_sqlite_summary_with_a_new_message_identity_chain(env, encrypted):
+    """A real durable fork uses SQLite's summary, never stale Redis state."""
+    source = Conv(env, rounds(24), encrypted=encrypted)
+    assert source.compact().startswith("ok:")
+    source_state, source_summary = source.state()
+    assert source_state and source_summary
+
+    child_key = os.urandom(32) if encrypted else None
+    forked = fork_conversation(
+        env.r, UID, source.cid,
+        k_parent=source.k, k_child=child_key,
+        k_child_blob_b64="child-blob" if encrypted else None,
+        new_title_ciphertext="child-title" if encrypted else None,
+        new_title_plain=None if encrypted else "fork fixture",
+        wrapped_parent_kconv_b64="parent-wrap" if encrypted else None,
+    )
+    child_id = forked["id"]
+    child = hybrid_store.load_merged_conversation(env.r, UID, child_id)
+    assert child is not None
+    assert child["active_context_summary_id"] == source_summary.id
+    assert [record["id"] for record in child["context_summaries"]] == [source_summary.id]
+
+    # The copied archive is adopted into a child-owned state: it keeps the
+    # useful summary but authenticates it with freshly allocated child ids.
+    token = set_active_kconv(child_key) if child_key else None
+    try:
+        context_policy.ensure(UID, child_id, child, MODEL)
+    finally:
+        if token is not None:
+            clear_active_kconv(token)
+    child_state, child_summary = persistence.load(UID, child_id)
+    assert child_summary and child_summary.id == source_summary.id
+    assert child_state["active_summary_id"] == source_summary.id
+    assert child_state["history_identity_field"] == "_msg_id"
+    assert child_state["prefix_history_sha256"] != source_state["prefix_history_sha256"]

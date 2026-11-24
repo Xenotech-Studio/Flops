@@ -59,6 +59,7 @@ from .store import (
     message_order_key,
 )
 from agent.conversation_system.data import message as _message_data
+from agent.conversation_system.data import hybrid_store as _hybrid_store
 from .conversation_grants import authoritative_meta, fork_reference_grants
 
 
@@ -101,6 +102,9 @@ FORKED_META_DROP_FIELDS = frozenset(
         "forked_from",
         "lineage_root",
         "wrapped_parent_kconv",
+        # Projection state authenticates the parent's message-id namespace.
+        # The child adopts retained summaries into its own fresh generation.
+        "context_projection_state_v1",
         # 父对话 message_count（child 重算）
         "message_count",
         # per-conv K 加密字段：跟 title 同款问题——child 是全新 K_child，父密文原样带过来
@@ -290,6 +294,19 @@ def _new_cid() -> str:
 def _read_source_messages_and_compactions(
     r: Any, user_id: str, src_cid: str
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    # SQLite is the canonical history and compaction store.  In particular,
+    # context generations are committed there atomically and are deliberately
+    # not mirrored back to the legacy Redis compaction keys.  Reading Redis
+    # first made every modern fork look as though it had no summaries.
+    row = _hybrid_store.get_conversation(src_cid)
+    if row is not None and row.get("user_id") == user_id:
+        return (
+            [dict(message) for message in _hybrid_store.get_conv_messages(src_cid)],
+            [dict(record) for record in _hybrid_store.list_conv_compactions(src_cid)],
+        )
+
+    # Redis remains a read-only compatibility fallback for pre-migration
+    # conversations.  Never mix its stale records with a SQLite source.
     order_k = message_order_key(user_id, src_cid)
     msg_ids: List[Any] = r.lrange(order_k, 0, -1) or []
     messages: List[Dict[str, Any]] = []
@@ -320,6 +337,74 @@ def _read_source_messages_and_compactions(
         if isinstance(rec, dict):
             compactions.append(cast(Dict[str, Any], rec))
     return messages, compactions
+
+
+def _authoritative_source_meta(
+    user_id: str, src_cid: str, fallback: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return the source's authoritative metadata when it has migrated.
+
+    The Redis root key is still needed for old conversations, but it cannot
+    supply a durable projection state or active-summary pointer after the
+    SQLite migration.  Ownership is checked before flattening the row.
+    """
+    row = _hybrid_store.get_conversation(src_cid)
+    if row is None or row.get("user_id") != user_id:
+        return fallback
+    meta = dict(cast(Dict[str, Any], row.get("meta") or {}))
+    for key, value in row.items():
+        if key != "meta":
+            meta[key] = value
+    return meta
+
+
+def _preserved_compactions(
+    source_messages: List[Dict[str, Any]],
+    forked_messages: List[Dict[str, Any]],
+    source_compactions: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Keep only summaries whose complete covered prefix survived verbatim.
+
+    A fork may trim an interrupted tool exchange in front of, inside, or
+    behind a summary boundary.  Copying that summary across such a boundary
+    would let the child project information that no longer belongs to its
+    history.  The consecutive unchanged prefix is the only safe coverage.
+    """
+    unchanged_prefix = 0
+    for source, child in zip(source_messages, forked_messages):
+        if source != child:
+            break
+        unchanged_prefix += 1
+    kept: List[Dict[str, Any]] = []
+    for record in source_compactions:
+        end = record.get("covers_exclusive_end")
+        if isinstance(end, int) and not isinstance(end, bool) and 0 <= end <= unchanged_prefix:
+            kept.append(dict(record))
+    return kept
+
+
+def _verified_active_compaction(
+    source_meta: Dict[str, Any], source_messages: List[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Retain only the source's currently verified active archive.
+
+    A historical archive without a current generation is deliberately not
+    adopted by context policy.  Checking the source generation here also
+    turns a concurrent rewrite into a safe no-summary fork rather than a
+    child that trusts a summary from a different source revision.
+    """
+    state = source_meta.get("context_projection_state_v1")
+    active_id = source_meta.get("active_context_summary_id")
+    if not isinstance(state, dict) or not isinstance(active_id, str) or not active_id:
+        return []
+    try:
+        from flops_agent.engine import stable_compaction as stable
+        if stable.check_history(cast(Dict[str, Any], state), source_messages).status != "match":
+            return []
+    except Exception:
+        return []
+    return [record for record in candidates if record.get("id") == active_id]
 
 
 def _encrypt_plaintext_messages(
@@ -365,6 +450,45 @@ def _allocate_new_msg_ids(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
         out.append(new_m)
         prev_new_id = nid
     return out
+
+
+def _adopt_child_summary_generation(
+    user_id: str,
+    child_cid: str,
+    child_messages: List[Dict[str, Any]],
+    child_meta: Dict[str, Any],
+    compactions: List[Dict[str, Any]],
+) -> None:
+    """Create a child-owned verified generation for a retained summary.
+
+    ``ensure`` intentionally refuses to adopt pre-generation archives, so a
+    copied summary needs its own CAS generation here.  Its identity chain is
+    calculated from freshly allocated child message ids; no parent state or
+    user-trust marker crosses the conversation boundary.
+    """
+    active_id = child_meta.get("active_context_summary_id")
+    active_data = next((record for record in compactions if record.get("id") == active_id), None)
+    if active_data is None:
+        return
+    from flops_agent.engine import stable_compaction as stable
+    from flops_agent.seams.compaction_store import CompactionRecord
+    from . import compress, context_policy
+    from .data import context_policy as persistence
+
+    active = CompactionRecord(
+        id=str(active_data["id"]), summary_text=str(active_data["summary_text"]),
+        covers_exclusive_end=int(active_data["covers_exclusive_end"]),
+        supersedes=active_data.get("supersedes"), created_at=active_data.get("created_at"),
+    )
+    model_id = child_meta.get("model") if isinstance(child_meta.get("model"), str) else None
+    state = stable.initial_state(
+        *compress.context_policy_config(), child_messages, active,
+        format_metadata=context_policy.format_message_metadata,
+        window_usable=compress.model_max_input_tokens_for(model_id),
+        identity_field="_msg_id",
+    )
+    if not persistence.compare_and_swap(user_id, child_cid, None, state):
+        raise RuntimeError("fork child context generation was concurrently initialized")
 
 
 def _write_new_conv_pipeline(
@@ -472,6 +596,7 @@ def fork_conversation(
     if not isinstance(src_meta, dict):
         raise ValueError("source meta not a dict")
     src_meta = cast(Dict[str, Any], src_meta)
+    src_meta = _authoritative_source_meta(user_id, src_cid, src_meta)
 
     src_encrypted = bool(src_meta.get("encrypted"))
 
@@ -521,15 +646,23 @@ def fork_conversation(
             rekey_history(message, user_id=user_id, old_key=k_parent or b"", new_key=k_child or b"")
 
     # Step 3: 用 K_child 重新加密（如果 encrypted），并分配新 _msg_id 链
+    child_plain_messages = _allocate_new_msg_ids(trimmed_plain)
     transcrypted_messages = _encrypt_plaintext_messages(
-        trimmed_plain, k_child or b"", src_encrypted,
+        child_plain_messages, k_child or b"", src_encrypted,
         encrypt_refs=True if any(has_encrypted_flops_refs(m) for m in src_messages) else None,
     )
-    final_messages = _allocate_new_msg_ids(transcrypted_messages)
+    final_messages = transcrypted_messages
 
-    # compaction 记录：暂无加密字段，原样 copy
+    # A summary remains valid only if its whole covered prefix was copied
+    # without a trim/rewrite.  This handles forks immediately before, inside,
+    # and after a compaction boundary without borrowing information beyond the
+    # child's own history.
+    preserved_compactions = _preserved_compactions(
+        plaintext_messages, trimmed_plain, src_compactions
+    )
     transcrypted_compactions = _transcrypt_compactions(
-        src_compactions, k_parent or b"", k_child or b"", src_encrypted
+        _verified_active_compaction(src_meta, plaintext_messages, preserved_compactions),
+        k_parent or b"", k_child or b"", src_encrypted,
     )
 
     # 构造 child meta
@@ -547,6 +680,15 @@ def fork_conversation(
     child_meta["updated_at"] = now
     child_meta["message_count"] = len(final_messages)
     child_meta.update(ref_grants)
+
+    # Do not leave a pointer to a discarded summary in the child.  A retained
+    # pointer is immediately adopted into a fresh child generation below: it
+    # receives the child's new message ids and owns its own validation chain
+    # rather than trusting the parent's state.
+    copied_summary_ids = {record.get("id") for record in transcrypted_compactions}
+    active_summary_id = child_meta.get("active_context_summary_id")
+    if active_summary_id not in copied_summary_ids:
+        child_meta.pop("active_context_summary_id", None)
 
     # title
     if src_encrypted:
@@ -603,6 +745,9 @@ def fork_conversation(
     # 写入
     _write_new_conv_pipeline(
         r, user_id, child_cid, child_meta, final_messages, transcrypted_compactions, src_cid
+    )
+    _adopt_child_summary_generation(
+        user_id, child_cid, child_plain_messages, child_meta, transcrypted_compactions
     )
 
     # FlowTask 反向索引同步（继承自源 conv）

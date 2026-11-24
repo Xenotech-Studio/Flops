@@ -44,7 +44,7 @@ if not getattr(_config, "FLOPS_TRANSPORT_PRIVATE_KEY_PATH", None):
         ))
     setattr(_config, "FLOPS_TRANSPORT_PRIVATE_KEY_PATH", _key_path)  # noqa: B010 -- 动态补属性，见上注释
 
-from agent.conversation_system.fork import fork_conversation  # noqa: E402
+from agent.conversation_system.fork import _preserved_compactions, fork_conversation  # noqa: E402
 from agent.conversation_system.store import conversation_meta_key  # noqa: E402
 
 
@@ -208,6 +208,29 @@ def test_fork_plaintext_source_unaffected():
     # ——但 drop 名单现在无差别丢弃 preview，明文场景下也一并不继承，属预期内的
     # 行为收紧（child 就是没预览的新对话，等第一条消息自己补）。
     assert "preview" not in child_meta
+
+
+def test_fork_summary_boundaries_never_extend_past_trimmed_history():
+    """A copied summary must cover only an unchanged child prefix."""
+    source = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "two"},
+        {"role": "user", "content": "three"},
+    ]
+    summaries = [
+        {"id": "cs-before", "covers_exclusive_end": 1, "summary_text": "s1"},
+        {"id": "cs-inside", "covers_exclusive_end": 2, "summary_text": "s2"},
+        {"id": "cs-after", "covers_exclusive_end": 3, "summary_text": "s3"},
+    ]
+
+    # Trim before the first summary: none can be inherited.
+    assert _preserved_compactions(source, source[1:], summaries) == []
+    # Trim inside the second summary: only the fully intact first boundary stays.
+    assert [r["id"] for r in _preserved_compactions(source, [source[0], source[2]], summaries)] == ["cs-before"]
+    # A trim after all covered history does not throw away valid work.
+    assert [r["id"] for r in _preserved_compactions(source, list(source), summaries)] == [
+        "cs-before", "cs-inside", "cs-after",
+    ]
 
 
 if __name__ == "__main__":
