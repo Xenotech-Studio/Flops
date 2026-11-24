@@ -5387,7 +5387,8 @@ async def _conversation_subscribers_fanout(  # pyright: ignore[reportUnusedFunct
     return sent
 
 
-def _capture_cloud_completion(user_id: str, conversation_id: str, run_id: str, reason: str) -> None:
+def _capture_cloud_completion(user_id: str, conversation_id: str, run_id: str, reason: str,
+                              *, wait_revision: Optional[str] = None) -> None:
     """Freeze the exact run and recipients before yielding; never read a latest run."""
     from agent.conversation_system.data import completions
     meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}") if redis_client_user else {}
@@ -5396,8 +5397,13 @@ def _capture_cloud_completion(user_id: str, conversation_id: str, run_id: str, r
     if parent and meta.get("subagent_track") == "notify":
         targets.add(parent)
     targets.discard(conversation_id)
+    if wait_revision is None:
+        rec = get_subagent_session(redis_client_user, user_id, conversation_id) or {}
+        wait_revision = str(rec.get("notification_revision") or "")
+        if _conversation_still_busy(user_id, conversation_id, meta):
+            wait_revision = ""
     completions.capture(user_id, conversation_id, run_id, reason,
-        kind=str(meta.get("subagent_kind") or "flops"), recipients=sorted(targets))
+        kind=str(meta.get("subagent_kind") or "flops"), recipients=sorted(targets), wait_revision=wait_revision)
 
 
 async def _conversation_run_finalize_notify(
@@ -5412,13 +5418,15 @@ async def _conversation_run_finalize_notify(
         current = get_subagent_session(redis_client_user, user_id, conversation_id) or {}
         if wait_revision and current.get("notification_revision") != wait_revision:
             return  # No captured completion owns this obsolete callback.
-        _capture_cloud_completion(user_id, conversation_id, run_id, reason)
+        _capture_cloud_completion(user_id, conversation_id, run_id, reason, wait_revision=wait_revision)
     # Commit delivery references BEFORE clearing the wait. Recovery retries an
     # interrupted fan-out and recipient admission is idempotent.
     wakes = completions.route_pending(user_id, conversation_id, run_id)
     ref = completions.get(user_id, conversation_id, run_id) or {}
     rec = get_subagent_session(redis_client_user, user_id, conversation_id) or {}
-    revision = wait_revision if wait_revision is not None else str(rec.get("notification_revision") or "")
+    # The durable terminal record owns this version, including after restart.
+    # Never let a duplicate/late callback borrow a newer delegation's wait.
+    revision = str(ref.get("wait_revision") or "")
     if revision:
         if cloud_background.finish_wait(redis_client_user, user_id, conversation_id, revision,
                                         "done" if ref.get("status") == "completed" else "failed"):
@@ -11988,7 +11996,7 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
                 revision = str(rec.get("notification_revision") or "") if rec.get("status") in {"spawned", "running", "awaiting_input"} else ""
                 if _conversation_still_busy(uid, cid, meta):
                     revision = ""  # A newer queued delegation owns the wait, not this terminal run.
-                _capture_cloud_completion(uid, cid, run_id, terminal_reason)
+                _capture_cloud_completion(uid, cid, run_id, terminal_reason, wait_revision=revision)
                 asyncio.create_task(_conversation_run_finalize_notify(uid, cid, run_id, terminal_reason, wait_revision=revision))
         except RuntimeError:
             pass
@@ -15924,6 +15932,9 @@ async def _load_conversation_list(
     )
 
 
+_INBOX_CLOUD_RECONCILE_SECONDS = 25.0
+
+
 @app.get("/api/conversations/inbox/stream")
 async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)):
     """侧栏对话列表用 SSE：推送 chat_v2 会话级 running 状态，连接先发 inbox_snapshot。需 Authorization: Bearer。
@@ -15961,9 +15972,18 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
             yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
+            reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
             while True:
+                # A live SSE socket does not prove every completion broadcast
+                # arrived. Reconcile read-only from queue/run facts, even while
+                # unrelated events keep the connection busy. Never reap tasks.
+                if time.monotonic() >= reconcile_at:
+                    revision = str(time.time_ns())
+                    cloud_tasks = await asyncio.to_thread(_cloud_background_projection, user_id)
+                    yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
+                    reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
                 try:
-                    line = await asyncio.wait_for(q.get(), timeout=25.0)
+                    line = await asyncio.wait_for(q.get(), timeout=max(0.001, reconcile_at - time.monotonic()))
                     yield line
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"

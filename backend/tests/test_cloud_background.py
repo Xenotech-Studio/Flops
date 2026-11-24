@@ -187,3 +187,102 @@ def test_existing_active_native_delegation_projection_without_backfill(product, 
     monkeypatch.setattr(server,'send_queue_count',lambda *a:1)
     upsert_subagent_session(r,user,'child',{'notification_waits':{}})
     assert server._cloud_background_projection(user)=={}
+
+
+def test_captured_completion_cannot_consume_new_wait_on_replay(product, monkeypatch):
+    server, r, user = setup(product, monkeypatch)
+    from agent.conversation_system.data import completions
+    add_conversation_subscription(r, user, 'parent', 'child')
+    old = cloud.begin_wait(r, user, 'child', 'parent', 'notify')
+    server._capture_cloud_completion(user, 'child', 'old-run', 'done')
+    assert completions.get(user, 'child', 'old-run')['wait_revision'] == old
+    new = cloud.begin_wait(r, user, 'child', 'parent', 'notify')
+    # A delayed callback/restart must use the captured version without a caller hint.
+    asyncio.run(server._conversation_run_finalize_notify(user, 'child', 'old-run', 'done'))
+    assert get_subagent_session(r, user, 'child')['notification_revision'] == new
+    assert 'parent' in cloud.waiting_projection(r, user)
+    asyncio.run(server._conversation_run_finalize_notify(user, 'child', 'new-run', 'done'))
+    assert cloud.waiting_projection(r, user) == {}
+    assert len(inbound.pending(user, 'parent')) == 2
+    asyncio.run(server._conversation_run_finalize_notify(user, 'child', 'old-run', 'done'))
+    assert len(inbound.pending(user, 'parent')) == 2
+
+
+def test_legacy_completion_without_revision_cannot_consume_new_wait(product, monkeypatch):
+    server, r, user = setup(product, monkeypatch)
+    from agent.conversation_system.data import completions
+    add_conversation_subscription(r, user, 'parent', 'child')
+    # A completion persisted before revision binding is safe to replay: it may
+    # deliver its durable bell, but it cannot claim a newer delegation's wait.
+    completions.capture(user, 'child', 'legacy-run', 'done', recipients=['parent'])
+    current = cloud.begin_wait(r, user, 'child', 'parent', 'notify')
+    asyncio.run(server._conversation_run_finalize_notify(user, 'child', 'legacy-run', 'done'))
+    assert get_subagent_session(r, user, 'child')['notification_revision'] == current
+    assert 'parent' in cloud.waiting_projection(r, user)
+
+
+def test_notification_route_failure_keeps_recoverable_identity(product, monkeypatch):
+    server, r, user = setup(product, monkeypatch)
+    from agent.conversation_system.data import completions
+    add_conversation_subscription(r, user, 'parent', 'child')
+    old = cloud.begin_wait(r, user, 'child', 'parent', 'notify')
+    route = completions.route_pending
+    monkeypatch.setattr(completions, 'route_pending', lambda *a: (_ for _ in ()).throw(RuntimeError('offline')))
+    with pytest.raises(RuntimeError, match='offline'):
+        asyncio.run(server._conversation_run_finalize_notify(user, 'child', 'run', 'done'))
+    assert completions.get(user, 'child', 'run')['wait_revision'] == old
+    assert len(inbound.pending(user, 'parent')) == 1
+    # An unnotified but idle target is not running. Keep its durable record intact.
+    assert server._cloud_background_projection(user) == {}
+    assert get_subagent_session(r, user, 'child')['notification_waits']
+    monkeypatch.setattr(completions, 'route_pending', route)
+    asyncio.run(server._conversation_run_finalize_notify(user, 'child', 'run', 'done'))
+    assert cloud.waiting_projection(r, user) == {}
+    assert len(inbound.pending(user, 'parent')) == 1
+
+
+@pytest.mark.parametrize('initially_waiting', [False, True])
+@pytest.mark.parametrize('busy_stream', [False, True])
+def test_live_inbox_reconciles_lost_broadcast_without_reaping(product, monkeypatch, initially_waiting, busy_stream):
+    server, r, user = setup(product, monkeypatch)
+    add_conversation_subscription(r, user, 'parent', 'child')
+    if initially_waiting:
+        cloud.begin_wait(r, user, 'child', 'parent', 'notify')
+    monkeypatch.setattr(server, '_INBOX_CLOUD_RECONCILE_SECONDS', .01)
+    monkeypatch.setattr(server, '_inbox_snapshot_conv_pairs', lambda *a, **k: [('parent', {}), ('child', {})])
+    monkeypatch.setattr(server, 'send_queue_count', lambda uid, cid: 1 if cid == 'child' else 0)
+    async def run():
+        response = await server.conversations_inbox_stream(user_id=user)
+        stream = response.body_iterator
+        first = json.loads((await anext(stream))[6:])
+        assert bool(first['cloud_tasks']) == initially_waiting
+        await anext(stream)  # pins
+        cloud.begin_wait(r, user, 'child', 'parent', 'notify')
+        # Client sees a start after an empty snapshot, then misses the terminal broadcast.
+        # The periodic snapshot must still send an empty replacement.
+        monkeypatch.setattr(server, 'send_queue_count', lambda uid, cid: 0)
+        cloud.begin_wait(r, user, 'other', 'parent', 'notify')
+        add_conversation_subscription(r, user, 'parent', 'other')
+        monkeypatch.setattr(server, '_chat_v2_run_is_live', lambda rid: rid == 'live')
+        r.set(f'conversation:{user}:other', json.dumps({'active_chat_v2_run_id': 'live'}))
+        if busy_stream:
+            q = next(iter(server._inbox_sse_subscribers[user]))
+            for _ in range(100):
+                q.put_nowait('data: {"type":"unrelated"}\n\n')
+        for _ in range(150):
+            frame = await asyncio.wait_for(anext(stream), 1)
+            if frame.startswith('data: '):
+                event = json.loads(frame[6:])
+                if event['type'] == 'cloud_background':
+                    assert set(event['cloud_tasks']['parent']) == {'flops:other'}
+                    assert event['cloud_revision'] > first['cloud_revision']
+                    break
+            await asyncio.sleep(.001)
+        else:
+            pytest.fail('live stream never reconciled its cloud projection')
+        await stream.aclose()
+        # Projection repair is read-only, not a fabricated completion or registry purge.
+        assert get_subagent_session(r, user, 'child')['status'] == 'spawned'
+        assert get_subagent_session(r, user, 'child')['notification_waits']
+        assert get_subagent_session(r, user, 'other')['status'] == 'spawned'
+    asyncio.run(run())

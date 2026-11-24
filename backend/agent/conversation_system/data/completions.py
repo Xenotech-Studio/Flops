@@ -61,7 +61,7 @@ def versions(uid: str, cid: str, rid: str) -> list[list[Any]]:
 
 
 def capture(uid: str, cid: str, rid: str, reason: str, *, kind: str = 'flops',
-            recipients: list[str] | None = None) -> dict[str, Any]:
+            recipients: list[str] | None = None, wait_revision: str = '') -> dict[str, Any]:
     """Called synchronously at run clearance, before an async/new run can race it."""
     from . import inbound
     init_schema()
@@ -84,6 +84,7 @@ def capture(uid: str, cid: str, rid: str, reason: str, *, kind: str = 'flops',
         else:
             status = 'unknown'
         ref = {'conversation_id':cid,'run_id':rid,'messages':versions(uid,cid,rid),
+               'wait_revision':wait_revision,
                'status':status,'finished_at':datetime.now(timezone.utc).isoformat(),'agent_type':kind if kind in ('flops','grok') else 'flops'}
         conn.execute('INSERT INTO conversation_run_completions(user_id,conversation_id,run_id,payload,recipients) VALUES(?,?,?,?,?)',
                      (uid,cid,rid,json.dumps(ref),json.dumps(sorted(set(recipients or [])))))

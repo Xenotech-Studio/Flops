@@ -195,6 +195,16 @@ plaintext-parent copies produce a reason-coded bell; missing recipient keys reta
 input for a keyed run. SSE and LLM context use that same delivered content. Framework
 Inbox remains unaware of product keys and authorization. Storage-body rewrites, including
 re-encryption, conservatively invalidate an old reference; metadata-only resaves do not.
+
+The terminal reference also freezes the notification wait revision at run clearance.
+Replays must never infer that revision from the current subagent session: a later
+delegation may already own it. Legacy references without a revision cannot retire a
+versioned wait. Notification delivery and actual execution are separate: the inbox
+cloud-task projection requires queued or live work and rechecks those facts every
+25 seconds, including on otherwise busy SSE connections. This reconciliation only
+replaces the cloud UI collection; it does not mutate task records, replay messages,
+or affect executor tasks. Reconnect snapshots use the same projection.
+
 # 稳定工具投影与压缩代际
 
 `context_policy.py` 是产品层适配，框架机制在
