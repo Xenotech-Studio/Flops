@@ -88,7 +88,6 @@ from .store import (
 )
 from .task_events import (
     _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage]
-    drain_task_events_at_chat_entry,
     send_queue_trigger_sse,
     task_event_injection_sse,
 )
@@ -1039,16 +1038,16 @@ class FlopsRunner(Runner):
                 logger.info(f"[{request_id}] {_time_offset(request_start_time)} send_queue_trigger 入场消费 1 条待发消息")
 
         # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）。
-        # to_thread：内部 store.save 非追加时会走 save_merged_conversation 全量重写分支
-        # （秒级税），裸同步跑会钉住事件循环——同函数体里其它步骤已是这个套路，跟上。
-        await asyncio.to_thread(
-            drain_task_events_at_chat_entry,
-            user_id=self.user_id, conversation_id=self.conversation_id,
-            messages=self.chat_messages, meta=conversation, store=_conversation_store,
-            resume_user_interaction=self.resume_user_interaction,
-            background_trigger=self.background_trigger,
-            log_prefix=lambda: f"[{request_id}] {_time_offset(request_start_time)} ",
-        )
+        # Queue/SQLite reads and decryption stay off the event loop.
+        if not self.resume_user_interaction:
+            drained = await asyncio.to_thread(
+                _drain_pending_task_events_into_messages,
+                self.user_id, self.conversation_id, self.chat_messages,
+                arrival="trigger" if self.background_trigger else "injection",
+            )
+            if drained:
+                await self._sync_messages_and_touch()
+
 
 
     def _mark_reasoning_kind(self, message: Dict[str, Any]) -> None:
@@ -1593,8 +1592,9 @@ class FlopsRunner(Runner):
                 pass
         if _save_ok:
             await self._publish_context_usage(persist=True)
-        for _te in _drained_te:
-            await self.emit(task_event_injection_sse(_te["task_event"], content=_te.get("content")))
+        if _save_ok:
+            for _te in _drained_te:
+                await self.emit(task_event_injection_sse(_te["task_event"], content=_te.get("content")))
         for _inj in _drained_inj:
             await self.emit(_ev.ProductEvent('user_injection', {
                 'type': 'user_injection', 'content': _inj.get('content'),
@@ -2012,14 +2012,8 @@ class FlopsRunner(Runner):
         )
         if not drained:
             return None
-        try:
-            meta = self.session.meta
-            await asyncio.to_thread(_conversation_store.merge_meta, meta, self.user_id, self.conversation_id)
-            meta["messages"] = self.chat_messages
-            meta["updated_at"] = datetime.now(timezone.utc).isoformat()
-            await asyncio.to_thread(_conversation_store.save, self.user_id, self.conversation_id, meta)
-        except Exception as e:
-            logger.warning(f"[{self.request_id}] drain task_events at turn-end save failed: {e}")
+        # No successful persistence means no delivery/continuation acknowledgement.
+        await self._sync_messages_and_touch()
         logger.info(
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
             f"回合收尾 drain {len(drained)} 条 task_event → 续跑同 run（复用 K_conv）"

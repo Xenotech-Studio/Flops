@@ -108,7 +108,8 @@ def test_cloud_modal_http_live_final_encryption_acl_and_old_clients(env, monkeyp
                     response=await client.post(path,json=body)
                     assert response.status_code==200,response.text
                     view=response.json()
-                    if 'Fixture evidence.' in json.dumps(view):break
+                    # Evidence and summary arrive in separate streamed frames.
+                    if all(part in json.dumps(view) for part in ('Fixture evidence.', 'Fixture summary', POST)):break
                     await asyncio.sleep(.01)
                 assert view['success'] and view['is_running'] and view['agent_type']=='grok'
                 projected=json.dumps(view)

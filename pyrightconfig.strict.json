@@ -5,6 +5,7 @@
     "config_sample.py"
   ],
   "exclude": [
+    "**/node_modules",
     "backend/flops_agent/docs",
     "backend/flops_agent/tests",
     "backend/tests",

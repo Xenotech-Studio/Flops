@@ -1,15 +1,4 @@
-"""三件套修复 A/去重 的单测：入队即写 + drain 幂等（不二次渲染）+ 通用 kind。
-
-核心不变量（去重靠原子出队）：
-  push_pending_task_event 只入队；_drain_pending_task_events_into_messages 内部走
-  drain_pending_task_events（pipeline LRANGE+DELETE，原子 drain 整条队列）。所以「入队即写」
-  把事件落成 isMeta user 消息的同时，队列已被清空 —— 随后 SPAWN 出去的 run 的
-  drain_task_events_at_chat_entry 再 drain 只会拿到空队列、append 不出新消息，物理上不可能
-  二次渲染。本测直接验证这条不变量（第二次 drain 必然为空），即 _persist_pending_task_events_now
-  的去重正确性（该 helper 只是 load→drain-into-messages→save 的薄封装）。
-
-依赖真实 Redis db=7（本机 Flops 用户池）；用一次性 uuid 会话键，跑完即清，不碰真实会话。
-"""
+"""Recoverable immediate publication and run acknowledgement in isolated databases."""
 import json
 import os
 import sys
@@ -34,7 +23,7 @@ def _mk_redis():
 def test_immediate_write_then_drain_is_idempotent():
     r = _mk_redis()
     redis_clients.redis_client_user = r
-    uid = "steven"
+    uid = "test-immediate-owner"
     cid = "test_" + uuid.uuid4().hex
     key = pending_task_events_key(uid, cid)
     try:
@@ -74,14 +63,20 @@ def test_immediate_write_then_drain_is_idempotent():
             assert msg["arrival"] == "trigger"
             assert isinstance(msg["content"], str) and msg["content"], "content 应有渲染文案"
 
-        # 队列已被原子清空
-        assert r.llen(key) == 0, "drain 后队列必须为空（原子出队 = 去重根基）"
-
-        # ── 去重幂等：第二次 drain（模拟随后 SPAWN 的 run entry-drain）→ 空 → 不二次渲染 ──
-        messages2 = []
-        drained2 = _drain_pending_task_events_into_messages(uid, cid, messages2)
-        assert len(drained2) == 0, "第二次 drain 必须为空（已被入队即写 drain 掉）"
-        assert len(messages2) == 0, "不得二次渲染出任何消息"
+        # Publication persists cards but retains the wake until a run consumes it.
+        from agent.conversation_system.flops_database import FlopsDatabase
+        from agent.conversation_system.flops_session import FlopsSession
+        db = FlopsDatabase(r)
+        db.create_session(cid, owner_id=uid)
+        db.append_messages(cid, messages1, owner_id=uid)
+        assert r.llen(key) == 2
+        messages2 = db.load_messages(cid, owner_id=uid)
+        session = FlopsSession(cid, owner_id=uid, messages=messages2)
+        _drain_pending_task_events_into_messages(uid, cid, messages2)
+        assert len(messages2) == 2
+        db.synchronize_session(session)
+        assert r.llen(key) == 0
+        assert len(db.load_messages(cid, owner_id=uid)) == 2
     finally:
         r.delete(key)
 
@@ -90,7 +85,7 @@ def test_empty_queue_drain_is_noop():
     """空队列 drain 不产生消息（SPAWN 的 run 在 A 已写后 entry-drain 的常态）。"""
     r = _mk_redis()
     redis_clients.redis_client_user = r
-    uid = "steven"
+    uid = "test-immediate-owner"
     cid = "test_" + uuid.uuid4().hex
     try:
         messages = []

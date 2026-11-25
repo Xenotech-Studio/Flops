@@ -17,7 +17,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Generator, Optional
+from typing import Callable, Generator, Optional
 
 # Prod default is the on-server path; FLOPS_SQLITE_PATH lets off-server (local
 # dev) runs redirect to a writable location. Unset ⇒ identical to before.
@@ -78,16 +78,49 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def after_commit(callback: Callable[[], None]) -> None:
+    """Publish disposable indexes only after the enclosing SQLite batch commits."""
+    if get_conn().in_transaction:
+        callbacks = getattr(_local, "after_commit", None)
+        if callbacks is None:
+            raise RuntimeError("after_commit requires a managed transaction")
+        callbacks.append(callback)
+    else:
+        callback()
+
+
 @contextmanager
 def transaction(*, immediate: bool = False) -> Generator[sqlite3.Connection, None, None]:
     conn = get_conn()
+    if conn.in_transaction:
+        name = "nested_" + str(getattr(_local, "savepoint_seq", 0))
+        _local.savepoint_seq = getattr(_local, "savepoint_seq", 0) + 1
+        callbacks: list[Callable[[], None]] = getattr(_local, "after_commit", [])
+        start = len(callbacks)
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield conn
+            conn.execute(f"RELEASE {name}")
+        except BaseException:
+            del callbacks[start:]
+            conn.execute(f"ROLLBACK TO {name}")
+            conn.execute(f"RELEASE {name}")
+            raise
+        return
     conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    _local.after_commit = []
     try:
         yield conn
         conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
+    except BaseException:
+        _local.after_commit = []
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
+    callbacks = getattr(_local, "after_commit")
+    _local.after_commit = []
+    for callback in callbacks:
+        callback()
 
 
 def _now_ts() -> float:  # pyright: ignore[reportUnusedFunction] —— 供各 *_data.py 姊妹模块跨文件 import

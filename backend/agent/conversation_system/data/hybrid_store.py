@@ -163,20 +163,26 @@ def save_conversation(conv: dict[str, Any]) -> None:
     Redis cache + ZSETs are updated best-effort after."""
     conversation_data.save_conversation(conv)
 
-    r = _redis()
-    if r is None:
-        return
-    cid = conv["id"]
-    uid = conv["user_id"]
-    updated_at = float(conv.get("updated_at") or 0.0)
-    try:
-        pipe = r.pipeline(transaction=False)
-        pipe.setex(_conv_cache_key(cid), CACHE_TTL_SECONDS, _dumps(conv))
-        pipe.zadd(ALL_CONVS_KEY, {cid: updated_at})
-        pipe.zadd(_user_convs_key(uid), {cid: updated_at})
-        pipe.execute()
-    except Exception as e:
-        logger.warning("save_conversation cache write-back failed for %s: %s", cid, e)
+    from infra.sqlite import after_commit
+
+    def publish() -> None:
+        r = _redis()
+        if r is None:
+            return
+        cid = conv["id"]
+        uid = conv["user_id"]
+        updated_at = float(conv.get("updated_at") or 0.0)
+        try:
+            pipe = r.pipeline(transaction=False)
+            pipe.setex(_conv_cache_key(cid), CACHE_TTL_SECONDS, _dumps(conv))
+            pipe.zadd(ALL_CONVS_KEY, {cid: updated_at})
+            pipe.zadd(_user_convs_key(uid), {cid: updated_at})
+            pipe.execute()
+        except Exception as e:
+            logger.warning("save_conversation cache write-back failed for %s: %s", cid, e)
+
+    after_commit(publish)
+
 
 
 def delete_conversation(conv_id: str) -> bool:
@@ -343,21 +349,26 @@ def save_message(msg: dict[str, Any], *, reencode_key: bytes | None = None) -> N
     contract as the legacy Redis store)."""
     message_data.save_message(msg, reencode_key=reencode_key)
 
-    r = _redis()
-    if r is None:
-        return
-    cid = msg["conversation_id"]
-    mid = msg["_msg_id"]
-    msg_index = int(msg["_msg_index"])
-    created_at = float(msg.get("created_at") or 0.0)
-    try:
-        pipe = r.pipeline(transaction=False)
-        pipe.setex(_msg_cache_key(cid, mid), CACHE_TTL_SECONDS, _dumps(msg))
-        pipe.zadd(_conv_msgs_key(cid), {mid: msg_index})
-        pipe.zadd(ALL_MSGS_KEY, {_all_msgs_member(cid, mid): created_at})
-        pipe.execute()
-    except Exception as e:
-        logger.warning("save_message cache write-back failed for %s/%s: %s", cid, mid, e)
+    from infra.sqlite import after_commit
+
+    def publish() -> None:
+        r = _redis()
+        if r is None:
+            return
+        cid = msg["conversation_id"]
+        mid = msg["_msg_id"]
+        msg_index = int(msg["_msg_index"])
+        created_at = float(msg.get("created_at") or 0.0)
+        try:
+            pipe = r.pipeline(transaction=False)
+            pipe.setex(_msg_cache_key(cid, mid), CACHE_TTL_SECONDS, _dumps(msg))
+            pipe.zadd(_conv_msgs_key(cid), {mid: msg_index})
+            pipe.zadd(ALL_MSGS_KEY, {_all_msgs_member(cid, mid): created_at})
+            pipe.execute()
+        except Exception as e:
+            logger.warning("save_message cache write-back failed for %s/%s: %s", cid, mid, e)
+
+    after_commit(publish)
 
 
 # ── Phase 1 树迁移：影子读校验 ──────────────────────────────────────────────

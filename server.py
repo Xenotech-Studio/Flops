@@ -935,9 +935,6 @@ from agent.tools.chat_dispatch import (
     set_llm_stream_client as _set_chat_dispatch_llm,
     set_resource_node_executor as _set_chat_dispatch_resource_node_executor,
 )
-from agent.conversation_system.task_events import (
-    _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
-)
 from agent.conversation_system.message_normalize import (
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
@@ -3934,39 +3931,20 @@ async def _bg_reap_zombie_active_run(
     return True
 
 def _persist_pending_task_events_now(user_id: str, conversation_id: str) -> int:
-    """入队即写（治本）：把 pending 队列里的后台任务事件**立刻**落成 isMeta user 消息并存库，
-    完全不依赖任何 run 是否落地。
+    """Publish cards atomically; retain receipts until a run consumes the wake.
 
-    去重靠原子出队：``_drain_pending_task_events_into_messages`` 内部是
-    ``LRANGE + DELETE``（drain_pending_task_events 原子 drain 整条队列），所以写入的同时
-    事件已从队列消失 —— 随后 SPAWN 出去的 run 的 ``drain_task_events_at_chat_entry`` 会看到
-    空队列、append 不出新消息，物理上不可能二次渲染。无需额外「已写」标记。
-
-    落库用 store.save —— 加密对话现场用 **contextvar 里的 K_conv** 加密 isMeta 内容。统一在
-    ``_maybe_spawn_background_run_for_task`` 的 **path A**（在"pending 队列空"门禁**之后**、SPAWN **之前**）
-    调用：非加密恒写；加密对话仅当 contextvar 有 K_conv（keystash 唤醒 peek 回并 set、reuse_ambient）才写，
-    否则跳过留给随后 run 的 drain。**关键次序**：即时写必须在门禁之后——若提前（如曾放在 _wake 里）会先清空
-    队列、门禁误判空而 SKIP、run 不起 → 完成卡出现但 agent 循环没被驱动（XENO-PC 第三层断点）。写完 path A
-    不 return，紧接着照旧 SPAWN 让 agent 去 act。挂起分支另有一处同款即时写（只写不 SPAWN）。
-    契约：调用方保证加密对话时 contextvar 已有 K_conv；无 K_conv 的加密写会失败（store.save 抛错），
-    由调用方 try 兜住、降级为仍在队列。返回落库的事件数。同步函数，调用方用 ``asyncio.to_thread``
-    包一层避免阻塞事件循环（``to_thread`` 会拷贝当前 context → contextvar K_conv 随之带入工作线程）。"""
-    store = _conversation_store
-    if store is None:
+    A crash after publication or a busy/missing-key wake remains recoverable by
+    replay or reconnect. Stable ids make immediate publication idempotent.
+    """
+    from agent.conversation_system.task_events import poll_task_events
+    from agent.conversation_system.store import append_conversation_messages
+    messages = poll_task_events(user_id, conversation_id, arrival="trigger")
+    if not messages:
         return 0
-    conv = store.load(user_id, conversation_id)
-    if not conv:
-        return 0
-    messages = conv.get("messages", [])
-    drained = _drain_pending_task_events_into_messages(
-        user_id, conversation_id, messages, arrival="trigger",
+    append_conversation_messages(
+        redis_client_user, f"conversation:{user_id}:{conversation_id}", messages,
     )
-    if drained:
-        store.merge_meta(conv, user_id, conversation_id)
-        conv["messages"] = messages
-        conv["updated_at"] = datetime.now(timezone.utc).isoformat()
-        store.save(user_id, conversation_id, conv)
-    return len(drained)
+    return len(messages)
 
 
 async def _maybe_spawn_background_run_for_task(
@@ -4037,8 +4015,8 @@ async def _maybe_spawn_background_run_for_task(
         if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
             # 挂起中不自主起 run（避免与续起 run 抢 messages 落库），但**仍即时把完成事件写成消息**：
             # 否则事件攒到队列、等用户确认/发新消息时才随那个 run 的 drain 补写 —— 会落在新消息之后、
-            # 次序反（完成明明早于新消息）。即时写后事件已出队，续起/新消息 run 的 entry-drain 找不到、
-            # 不二次渲染。写入位置无碍续起：续起按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
+            # 次序反（完成明明早于新消息）。即时写保留待消费回执，续起/新消息 run 按稳定 ID 去重、
+            # 持久化消费后才确认队列。写入位置无碍续起：续起按 tool_call_id 全量扫描定位挂起工具、不依赖尾部位置
             # （框架 Runner.apply_answer）。
             # 非加密恒可写；加密对话仅当 contextvar 有 K_conv（keystash 唤醒已 set）才能现场加密落库，
             # 否则延后到持钥的续起 run。挂起态只写卡、不 SPAWN（续起由用户确认驱动，不自主起 run）。
@@ -4153,8 +4131,8 @@ async def _maybe_spawn_background_run_for_task(
 
     # ── A · 入队即写（治本）───────────────────────────────────────────────
     # idle 唤醒点（已过 active-run / 挂起 / 队列空 三道 SKIP，此刻队列**非空**）：先把 pending 事件
-    # **立刻**落成消息 + 存库，无论随后的 SPAWN 是否落地成 run。drain 原子出队 → SPAWN 的 run
-    # entry-drain 找不到、不会二次渲染（去重靠出队，见 _persist_pending_task_events_now）。
+    # **立刻**落成消息 + 存库，无论随后的 SPAWN 是否落地成 run。队列回执仍保留：
+    # SPAWN 的 run 按稳定 ID 去重并确认；失败／busy／断线不会抹掉下一次唤醒依据。
     # 用户刷新即可见完成卡，不再「发消息才蹦出来」；**SPAWN 仍照旧发（在队列空门禁之后），负责让
     # agent 去 act** —— 即时写不能提前到门禁之前，否则门禁误判队列空而 SKIP、run 不起、agent 不被驱动。
     # 加密对话：仅当此刻 contextvar 里有 K_conv（keystash 唤醒已 set、reuse_ambient）才能现场加密落库；

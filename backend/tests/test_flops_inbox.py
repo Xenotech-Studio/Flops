@@ -51,8 +51,10 @@ def test_step_boundary_gives_events_then_injections():
         assert got[0]["isMeta"] is True and got[0]["role"] == "user" and got[0]["arrival"] == "injection"
         assert got[0]["task_event"]["task_id"] == "t1" and "跑测试" in got[0]["content"]
         assert got[1] == {"role": "user", "content": "顺手看下这个", "arrival": "injection"}
-        # 原子出队：再 poll 一次必空，绝不二次渲染
-        assert asyncio.run(FlopsInbox().poll(_session(cid), "step")) == []
+        # Poll is a recoverable peek: until persistence acknowledges it, replay
+        # returns the same identity (ordinary user injection retains its contract).
+        replay = asyncio.run(FlopsInbox().poll(_session(cid), "step"))
+        assert len(replay) == 1 and replay[0]["_msg_id"] == got[0]["_msg_id"]
     finally:
         _cleanup(r, cid)
     print("test_step_boundary_gives_events_then_injections OK")

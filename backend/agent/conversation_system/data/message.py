@@ -704,6 +704,14 @@ def count_canonical_messages(conversation_id: str, *, owner_id: str = "") -> int
     return int(row[0])
 
 
+def message_canonical_state(conversation_id: str, msg_id: str, *, owner_id: str) -> bool | None:
+    row = get_conn().execute(
+        'SELECT is_canonical FROM messages WHERE conversation_id=? AND user_id=? AND msg_id=?',
+        (conversation_id, owner_id, msg_id),
+    ).fetchone()
+    return bool(row[0]) if row is not None else None
+
+
 def canonical_message_ids(conversation_id: str, *, owner_id: str) -> list[str]:
     return [str(row[0]) for row in get_conn().execute(
         'SELECT msg_id FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',

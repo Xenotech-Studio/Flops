@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import threading
+import pytest
 from typing import Any, Dict, List, Tuple
 
 from fastapi import FastAPI
@@ -13,6 +15,20 @@ from infra.device_attribution import DeviceAttributionMiddleware
 from subsystems.auth_system.current_user import get_current_user_id
 from subsystems.cobrowser_proxy_system import data, router
 from subsystems.inbox_system import emitters
+
+
+@pytest.fixture(autouse=True)
+def isolated_connection_state(monkeypatch):
+    # These tests switch SQLite files. Do not close or replace the suite's
+    # original thread-local connection: later DAO schema guards refer to it.
+    monkeypatch.setattr(infra_sqlite, "DB_PATH", infra_sqlite.DB_PATH)
+    monkeypatch.setattr(infra_sqlite, "_local", threading.local())
+    monkeypatch.setattr(emitters, "cobrowser_proxy_preference_emitter",
+                        emitters.cobrowser_proxy_preference_emitter)
+    yield
+    connection = getattr(infra_sqlite._local, "conn", None)
+    if connection is not None:
+        connection.close()
 
 
 def _make_client(tmp_path: Any) -> Tuple[TestClient, List[Tuple[str, Dict[str, Any]]], Dict[str, str]]:

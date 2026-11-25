@@ -2,6 +2,7 @@
 原 server.py task-event 簇，随 driver 收尾战役迁入。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 
@@ -456,19 +457,61 @@ def render_task_events_as_messages(
     """
     return [
         {
+            "_msg_id": "task-event-" + str(ev.get("notification_id") or hashlib.sha256(
+                str(ev.get("_queue_receipt") or json.dumps(ev, sort_keys=True)).encode()).hexdigest()),
             "role": "user",
             "content": _format_task_event_as_meta_user_content(ev),
             "isMeta": True,
             "kind": "task_event",
-            "task_event": ev,       # 完整 payload，UI 可以拿来做轻量样式
+            "task_event": ({k: v for k, v in ev.items() if k != "_queue_receipt"}
+                           if "_queue_receipt" in ev else ev),
             "arrival": arrival,
         }
         for ev in events
     ]
 
 
+def acknowledge_persisted_task_events(
+    r: Any, user_id: str, conversation_id: str, consumed_ids: set[str],
+) -> None:
+    """Remove only receipts whose stable message identity committed to SQLite."""
+    from .data.message import get_message
+    from .store import pending_task_events_key
+    events = drain_pending_task_events(r, user_id, conversation_id, consume=False)
+    for event, message in zip(events, render_task_events_as_messages(events)):
+        if message["_msg_id"] in consumed_ids and get_message(conversation_id, message["_msg_id"]) is not None:
+            r.lrem(pending_task_events_key(user_id, conversation_id), 0, event["_queue_receipt"])
+
+
+def _delivery_messages(user_id: str, conversation_id: str, events: List[Dict[str, Any]],
+                       arrival: str) -> List[Dict[str, Any]]:
+    from .data.message import get_message, message_canonical_state
+    from .message_crypto import decrypt_message_for_use
+    from agent.crypto_system.crypto_context import get_active_kconv
+    from .store import pending_task_events_key
+
+    output: List[Dict[str, Any]] = []
+    for event, message in zip(events, render_task_events_as_messages(events, arrival)):
+        mid = message["_msg_id"]
+        canonical = message_canonical_state(conversation_id, mid, owner_id=user_id)
+        if canonical is False:
+            # Explicit regeneration already discarded this committed card. Replay
+            # acknowledges the receipt but must never resurrect that old branch.
+            redis_clients.redis_client_user.lrem(  # pyright: ignore[reportOptionalMemberAccess]
+                pending_task_events_key(user_id, conversation_id), 0, event["_queue_receipt"])
+            continue
+        if canonical:
+            stored = get_message(conversation_id, mid)
+            if stored is None:
+                raise ValueError("completion disappeared during delivery")
+            key = get_active_kconv()
+            message = decrypt_message_for_use(stored, key) if key else stored
+        output.append(message)
+    return output
+
+
 def poll_task_events(user_id: str, conversation_id: str, arrival: str = "injection") -> List[Dict[str, Any]]:
-    """原子 drain 队列 → 渲染好的 isMeta user 消息列表（不碰任何 messages 列表）。
+    """Peek recoverable receipts and render messages; persistence acknowledges them.
 
     给框架 Inbox 用（``FlopsInbox.poll``）：投递时机、落历史全归框架，这里只管
     「队列里有什么、渲染成什么」。入口 drain 另走 :func:`_drain_pending_task_events_into_messages`
@@ -476,8 +519,8 @@ def poll_task_events(user_id: str, conversation_id: str, arrival: str = "injecti
     """
     if not redis_clients.redis_client_user:
         return []
-    events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id) or []
-    return render_task_events_as_messages(events, arrival) if events else []
+    events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id, consume=False) or []
+    return _delivery_messages(user_id, conversation_id, events, arrival) if events else []
 
 
 def _drain_pending_task_events_into_messages(
@@ -500,12 +543,13 @@ def _drain_pending_task_events_into_messages(
     工具（框架 Runner.apply_answer），不依赖尾部位置。"""
     if not redis_clients.redis_client_user:
         return []
-    events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id) or []
+    events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id, consume=False) or []
     if not events:
         return []
-    meta_msgs = render_task_events_as_messages(events, arrival)
+    meta_msgs = _delivery_messages(user_id, conversation_id, events, arrival)
     insert_idx = _task_event_insert_index(messages, events)
-    messages[insert_idx:insert_idx] = meta_msgs
+    existing = {m.get("_msg_id") for m in messages}
+    messages[insert_idx:insert_idx] = [m for m in meta_msgs if m["_msg_id"] not in existing]
     return events
 
 
@@ -655,22 +699,14 @@ def drain_task_events_at_chat_entry(
     消息（step-0 重入据此定位），task 事件留到工具循环边界再 drain。自主 run
     （background_trigger）：这些 task_event 自己起了 run → arrival=trigger；普通请求里
     它们被卷进用户/续跑的 run → injection（默认）。"""
-    from datetime import datetime, timezone
+    from .flops_database import FlopsDatabase
+    from .flops_session import FlopsSession
 
-    try:
-        drained = [] if resume_user_interaction else _drain_pending_task_events_into_messages(
-            user_id, conversation_id, messages,
-            arrival="trigger" if background_trigger else "injection",
-        )
-        if drained:
-            # 本 drain 在 run worker 内、active_chat_v2_run_id 已写上根 key 之后执行；
-            # meta 快照却载于标记写入之前。save_merged 会用快照全量 SET 根
-            # meta —— 不先 merge_meta 就会把刚写的标记擦掉（自主 run 必踩：前端从此
-            # 看不到 run 在跑、点继续 409；2026-07-23 事故根因）。
-            store.merge_meta(meta, user_id, conversation_id)
-            meta["messages"] = messages
-            meta["updated_at"] = datetime.now(timezone.utc).isoformat()
-            store.save(user_id, conversation_id, meta)
-            logger.info(f"{log_prefix()}drained {len(drained)} task_event(s) at chat entry")
-    except Exception as e:
-        logger.warning(f"{log_prefix()}drain task_events at chat entry failed: {e}")
+    session = FlopsSession(conversation_id, owner_id=user_id, messages=messages, meta=meta)
+    drained = [] if resume_user_interaction else _drain_pending_task_events_into_messages(
+        user_id, conversation_id, messages,
+        arrival="trigger" if background_trigger else "injection",
+    )
+    if drained:
+        FlopsDatabase(redis_clients.redis_client_user).synchronize_session(session)
+        logger.info(f"{log_prefix()}persisted {len(drained)} task_event(s) at chat entry")

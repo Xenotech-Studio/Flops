@@ -22,6 +22,10 @@ import logging
 import os
 from flops_agent.crypto import aes_gcm_encrypt
 import secrets
+from functools import wraps
+from typing import Callable, ParamSpec, TypeVar
+from infra.sqlite import after_commit, transaction
+
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 
@@ -33,15 +37,28 @@ from agent.conversation_system.message_crypto import (
     merge_preexisting_ciphertext,
 )
 
-# ── SQLite dual-write (Expand 阶段) ───────────────────────────────────────────
-# 所有 Redis 写完之后追加一次 SQLite 写。失败只打 warning，绝不抛——
-# Redis 路径是主，SQLite 落地是副。后续 contract 阶段才会反过来。
+# ── SQLite canonical persistence ────────────────────────────────────────────
+# Message/history failures propagate. Redis caches and order indexes publish
+# after the SQLite batch commits; they never determine canonical positions.
 from agent.conversation_system.data import hybrid_store as _hs
 from agent.conversation_system.data import message as _message_data
 from agent.conversation_system.message_semantics import VISIBLE_ENCRYPTED_FIELDS, compare_stored
 
 _hs_logger = logging.getLogger("flops.store.dualwrite")
 logger = logging.getLogger(__name__)
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _atomic_messages(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+    @wraps(fn)
+    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        # Allocate positions and mutate canonical history under the same DB lock.
+        with transaction(immediate=True):
+            return fn(*args, **kwargs)
+    return wrapped
+
 
 # 跟 hybrid_store / migration script 同口径的 conv promoted columns
 _CONV_PROMOTED = frozenset({
@@ -115,6 +132,7 @@ def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any])
     except Exception as e:
         _hs_logger.warning("dual-write conv failed uid=%s cid=%s: %s",
                            user_id, conv_id, e)
+        raise
 
 
 def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int,
@@ -158,6 +176,7 @@ def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg
     except Exception as e:
         _hs_logger.warning("dual-write msg failed uid=%s cid=%s mid=%s: %s",
                            user_id, conv_id, stored.get("_msg_id"), e)
+        raise
 
 
 def _hs_double_write_comp(conv_id: str, summary: Dict[str, Any]) -> None:
@@ -238,6 +257,7 @@ def _hs_trim_orphan_msgs(conv_id: str, canonical_msg_ids: List[str]) -> None:
             )
     except Exception as e:
         _hs_logger.warning("dual-write demote orphan msgs failed cid=%s: %s", conv_id, e)
+        raise
 # ── end dual-write helpers ───────────────────────────────────────────────────
 
 # _msg_id：每条消息的唯一 redis key 标识，写一次定终生（一旦 _write_messages 给它分配，
@@ -900,19 +920,18 @@ def _persist_one_message(
     if content_is_replacement and encrypted and kconv is None:
         raise ValueError("K_conv is required to persist an explicit content replacement")
     existing_row: Optional[Dict[str, Any]] = None
-    existing_unreadable = False
     if had_id or encrypted:
         # 覆盖写前看一眼 **SQLite（SoT）** 旧值：加密 ratchet 防丢 + 身份不变量比较。
         # （加密路径对新 id 也读：读失败时含 Ref 的消息必须拒写，见 flops_refs 写闸。）
         try:
             existing_row = _message_data.get_message(conversation_id, msg_id)
         except Exception:
-            # 无法确认旧 Ref 是否已加密时，不能在写入开关关闭期间明文覆盖它。
-            meta = stored.get("metadata")
-            if encrypted and isinstance(meta, dict) and "flops_refs" in meta:
-                raise
-            existing_unreadable = True
+            # SQLite is authoritative: a failed identity read must defer the write.
+            raise
     if encrypted:
+        if kconv is None and any(stored.get(plain) is not None and not stored.get(cipher)
+                                 for plain, cipher in VISIBLE_ENCRYPTED_FIELDS):
+            raise ValueError("K_conv is required to persist plaintext in an encrypted conversation")
         # Ratchet 防御：密文字段被清空时从 SQLite 旧值拷回，防丢。get_message 返回的 row dict
         # 带 content_ciphertext/tool_calls_ciphertext/... 与 ENCRYPTED_FIELDS 对齐。
         old_existing = existing_row
@@ -924,9 +943,7 @@ def _persist_one_message(
                 old_existing = {k: v for k, v in old_existing.items() if k != "content_ciphertext"}
             stored = merge_preexisting_ciphertext(stored, old_existing)
     key_verified_reencode = False
-    if existing_unreadable:
-        msg_id = _reissue_message_id(conversation_id, msg_id, stored)
-    elif existing_row is not None:
+    if existing_row is not None:
         comparison = compare_stored(stored, existing_row, kconv if encrypted else None)
         if comparison.same:
             # Pure re-encoding: keep the stored bytes, never plaintext over ciphertext.
@@ -939,6 +956,8 @@ def _persist_one_message(
                     stored[plain_key] = existing_row.get(plain_key)
             key_verified_reencode = bool(comparison.newly_encrypted)
         else:
+            if msg_id.startswith("task-event-"):
+                raise _message_data.MessageIdentityViolation("completion identity changed")
             msg_id = _reissue_message_id(conversation_id, msg_id, stored)
     # 身份字段回写 in-memory dict（同一 messages list 后续 save 认得出，不重发 id）
     msg["_msg_id"] = msg_id
@@ -1279,31 +1298,28 @@ def push_pending_task_event(r: Any, user_id: str, conversation_id: str, payload:
         or not isinstance(payload, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
     ):
         return
-    try:
-        r.rpush(
-            pending_task_events_key(user_id, conversation_id),
-            json.dumps(payload, ensure_ascii=False),
-        )
-        # 防止僵尸会话堆积太久（24h），实际命中 drain 时会清掉
-        r.expire(pending_task_events_key(user_id, conversation_id), 86400)
-    except Exception:
-        pass
+    r.rpush(
+        pending_task_events_key(user_id, conversation_id),
+        json.dumps(payload, ensure_ascii=False),
+    )
+    # A missing key/offline consumer must not expire an unacknowledged receipt.
+    r.persist(pending_task_events_key(user_id, conversation_id))
 
 
-def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
-    """一次性取出并清空队列。drain 后不留尾巴。"""
+def drain_pending_task_events(r: Any, user_id: str, conversation_id: str,
+                              *, consume: bool = True) -> List[Dict[str, Any]]:
+    """Legacy drain, or a recoverable peek for message-delivery consumers."""
     if r is None or not user_id or not conversation_id:
         return []
     key = pending_task_events_key(user_id, conversation_id)
-    try:
-        # LRANGE + DELETE 不是原子；用 pipeline 让两步紧贴
+    raw_list: List[Any]
+    if consume:
         pipe = r.pipeline(transaction=True)
         pipe.lrange(key, 0, -1)
         pipe.delete(key)
-        results = pipe.execute()
-        raw_list: List[Any] = results[0] if results else []
-    except Exception:
-        return []
+        raw_list = pipe.execute()[0] or []
+    else:
+        raw_list = r.lrange(key, 0, -1) or []
     out: List[Dict[str, Any]] = []
     for raw in raw_list or []:
         s = _decode_redis(raw)
@@ -1314,7 +1330,10 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str) -> Lis
         except json.JSONDecodeError:
             continue
         if isinstance(d, dict):
-            out.append(cast(Dict[str, Any], d))
+            event = cast(Dict[str, Any], d)
+            if not consume:
+                event["_queue_receipt"] = s
+            out.append(event)
     return out
 
 
@@ -2116,6 +2135,7 @@ def pop_root_meta_skill_user_injection(r: Any, conv_key: str) -> Optional[str]:
     return s if s else None
 
 
+@_atomic_messages
 def save_merged_conversation(
     r: Any, conv_key: str, merged: Dict[str, Any], *, unchanged_prefix_len: Optional[int] = None,
 ) -> None:
@@ -2145,6 +2165,8 @@ def save_merged_conversation(
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "title")
         _encrypt_conv_meta_string_field(meta, "preview")
+    # Establish the FK parent before the first message; failures must propagate.
+    _hs_double_write_conv(user_id, conversation_id, meta)
     pipe = r.pipeline(transaction=True)
     # 排查留痕（2026-07-24）：大会话每一次整存都点名调用方 —— 等长全量重写与
     # "谁在中途把尾巴先存了"的问题靠它闭环；小会话零噪音。
@@ -2191,7 +2213,7 @@ def save_merged_conversation(
         _last = cast(Dict[str, Any], _last_raw) if isinstance(_last_raw, dict) else None
         meta["leaf_msg_id"] = _last.get("_msg_id") if _last else None
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
-    pipe.execute()
+    after_commit(pipe.execute)
     # SQLite dual-write of conv meta. Messages/compactions were already
     # SQLite-written inside _write_messages / _write_compactions per-iteration.
     _hs_double_write_conv(user_id, conversation_id, meta)
@@ -2222,6 +2244,7 @@ def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, Dict[str, A
     return parsed[0], parsed[1], cast(Dict[str, Any], meta)
 
 
+@_atomic_messages
 def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[str, Any]]) -> None:
     """只追加：把 new_messages 落到既有历史之后，不读不写既有前缀。O(新增条数)。
 
@@ -2239,6 +2262,18 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     from .data.message import canonical_message_positions
     positions = canonical_message_positions(conversation_id, owner_id=user_id)
     stored_ids = [mid for mid, _ in positions]
+    unique: List[Dict[str, Any]] = []
+    event_ids: Set[str] = set()
+    for message in msgs:
+        mid = str(message.get("_msg_id") or "")
+        if mid.startswith("task-event-"):
+            if mid in event_ids or _message_data.get_message(conversation_id, mid) is not None:
+                continue
+            event_ids.add(mid)
+        unique.append(message)
+    msgs = unique
+    if not msgs:
+        return
     next_position = positions[-1][1] + 1 if positions else 0
     # Redis is a disposable index. Never derive SQLite write positions from it.
     cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
@@ -2268,10 +2303,11 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     if _incremental_msg_write_enabled(r):
         meta["leaf_msg_id"] = msgs[-1].get("_msg_id")
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
-    pipe.execute()
+    after_commit(pipe.execute)
     _hs_double_write_conv(user_id, conversation_id, meta)
 
 
+@_atomic_messages
 def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
     """只保留前 keep 条（重新生成的截断形态）。不重写任何消息体，O(1) Redis 写。
 
@@ -2313,11 +2349,12 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
     if _incremental_msg_write_enabled(r):
         meta["leaf_msg_id"] = stored_ids[n_keep - 1] if n_keep else None
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
-    pipe.execute()
+    after_commit(pipe.execute)
     _hs_trim_orphan_msgs(conversation_id, stored_ids[:n_keep])
     _hs_double_write_conv(user_id, conversation_id, meta)
 
 
+@_atomic_messages
 def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dict[str, Any]) -> None:
     """就地改写第 index 条（续写落位 / 编辑用）。只重写这一条的消息体，不动 message_order。
 
@@ -2376,7 +2413,7 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "preview")
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
-    pipe.execute()
+    after_commit(pipe.execute)
     _hs_double_write_conv(user_id, conversation_id, meta)
 
 

@@ -112,7 +112,7 @@ local queued = 0
 if notify then
   if redis.call('SET', KEYS[7], '1', 'NX', 'EX', 604800) then
     redis.call('RPUSH', KEYS[8], ARGV[4])
-    redis.call('EXPIRE', KEYS[8], 604800)
+    redis.call('PERSIST', KEYS[8])
     queued = 1
   end
 end
@@ -160,6 +160,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
         **{k: data[k] for k in ("terminal_error", "model_discovery", "origin_attribution", "pending_question", "delivery")
            if k in data}}
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()
+    notification["notification_id"] = notice_id
     terminal, queued, notify = r.eval(_RECORD, 8,
         f"subagent_session:{user_id}:{sid}", f"subagent_task:{user_id}:{task}", f"subagent_sessions:{user_id}",
         f"running_bg_tasks:{user_id}:{conversation_id}", f"running_bg_tasks_by_device:{user_id}:{device_id}",

@@ -42,6 +42,7 @@ class FlopsSession(Session):
         super().__init__(*args, **kwargs)
         #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
         self.last_run_id: str = ""
+        self.persisted_message_ids = [self.message_id(m) for m in self.messages]
 
     @override
     def index_of(self, message_id: str) -> int:

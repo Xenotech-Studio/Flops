@@ -123,6 +123,88 @@ class FlopsDatabase:
                 self._redis, self._key(session_id, owner_id), messages
             )
 
+    def synchronize_session(
+        self, session: Any, *, keys: Optional[Mapping[str, Any]] = None,
+    ) -> int:
+        """Reconcile identities under the write lock, never infer intent from count.
+
+        Only unseen task events may be merged automatically. An ordinary concurrent
+        writer requires a reload; a snapshot that deliberately removes known rows
+        retains the existing regeneration semantics.
+        """
+        from infra.sqlite import transaction
+        from .store import save_merged_conversation
+        from .task_events import acknowledge_persisted_task_events
+
+        cid, uid = session.session_id, session.owner_id
+        with _key_scope(keys), transaction(immediate=True):
+            from .data.message import canonical_message_ids
+            stored_ids = canonical_message_ids(cid, owner_id=uid)
+            incoming = list(session.messages)
+            original_tail = incoming[-1] if incoming else None
+            ids = [m.get("_msg_id") for m in incoming]
+            incoming_ids = set(ids)
+            stored_id_set = set(stored_ids)
+            baseline = getattr(session, "persisted_message_ids", None)
+            if baseline is None:
+                baseline = [mid for mid in stored_ids if mid in incoming_ids]
+            else:
+                from .data.message import current_successor
+                # A direct persist_message may have reissued this session's own
+                # tail since its last sync. That is an identity edit, not a rewind.
+                baseline = [
+                    (current_successor(cid, mid, owner_id=uid) or mid)
+                    if mid and mid not in incoming_ids else mid for mid in baseline
+                ]
+            unseen_ids = stored_id_set - set(baseline) - incoming_ids
+            unseen = ([m for m in self.load_messages(cid, owner_id=uid, keys=keys)
+                       if m.get("_msg_id") in unseen_ids] if unseen_ids else [])
+            if unseen and any(mid not in incoming_ids for mid in baseline if mid):
+                raise ValueError("history changed during truncation; reload required")
+            for message in unseen:
+                if message.get("kind") != "task_event" or not message.get("isMeta"):
+                    raise ValueError("concurrent history writer; reload required")
+                # Preserve database order, inserting before the run's unpersisted tail.
+                pos = stored_ids.index(str(message["_msg_id"]))
+                preceding = set(stored_ids[:pos])
+                at = max((i + 1 for i, m in enumerate(incoming)
+                          if m.get("_msg_id") in preceding), default=0)
+                incoming.insert(at, message)
+            # Replayed receipts may already be present in the session.
+            seen: set[str] = set()
+            unique: List[Dict[str, Any]] = []
+            for m in incoming:
+                mid = str(m.get("_msg_id") or "")
+                if mid.startswith("task-event-") and mid in seen:
+                    continue
+                seen.add(mid)
+                unique.append(m)
+            incoming = unique
+            ids = [m.get("_msg_id") for m in incoming]
+            old_count = len(stored_ids)
+            if ids[:old_count] == stored_ids and len(incoming) > old_count:
+                self.append_messages(cid, incoming[old_count:], owner_id=uid, keys=keys)
+            elif ids == stored_ids:
+                if original_tail is not None:
+                    tail_index = ids.index(original_tail.get("_msg_id"))
+                    self.replace_message(cid, tail_index, original_tail, owner_id=uid, keys=keys)
+            else:
+                # A known identity disappearing from storage is a competing rewind,
+                # not permission for this stale run to resurrect its old branch.
+                if any(mid and mid not in stored_id_set for mid in baseline if mid in incoming_ids):
+                    raise ValueError("session branch changed; reload required")
+                meta = self.load_meta(cid, owner_id=uid, keys=keys) or {}
+                meta["messages"] = incoming
+                save_merged_conversation(self._redis, self._key(cid, uid), meta)
+            result = len(incoming) - old_count
+        session.messages[:] = incoming
+        session.persisted_message_ids = [m.get("_msg_id") for m in incoming]
+        # SQLite committed before Redis receipt removal. Failure leaves a replayable
+        # queue entry; stable message ids make a retry harmless.
+        acknowledge_persisted_task_events(self._redis, uid, cid,
+                                          {str(m.get("_msg_id")) for m in incoming})
+        return result
+
     def truncate_messages(
         self, session_id: str, *, keep: int, owner_id: str = ""
     ) -> None:

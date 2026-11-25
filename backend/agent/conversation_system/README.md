@@ -10,6 +10,27 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 依赖：框架、infra、agent.llm_system / memory / identity / usage / tools、subsystems.push_system / presence / resource_node。
 一次请求的完整路径见 `docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md`。
 
+## 并发消息与后台完成通知
+
+`FlopsDatabase.synchronize_session` 在 SQLite 写事务内比较消息身份与 session 已读快照。
+并发插入且本 run 尚未读到的 task_event 合并到数据库顺序中；新 assistant 追加到真实尾部，
+流式更新按原消息 ID 定位，不能用条数相等推断“同一条尾消息”。未知普通消息写者或已失效
+分支要求重新装载，不能静默截断。用户明确删除已读历史仍沿用原截断／重新回复语义。
+
+store 的 append / replace / truncate / full-save 在同一 `BEGIN IMMEDIATE` 中分配位置并写入，
+SQLite 失败向上传播，整批回滚；嵌套 DAO 用 savepoint。缓存和顺序索引在提交后发布，
+Redis 更新失败可重试，SQLite canonical 历史为权威。加密会话写入新的正文、思考或工具字段
+必须有 K_conv；已加密字段可以无钥回环，不得把缺钥视为明文写入许可。
+
+Codex native turn 回执携带稳定 notification_id（按接收会话及 native turn 去重），卡片 ID
+由它派生。队列消费是 peek → 持久化 → 确认，不能在加密或 SQLite 写入之前删除事件。
+即时通知只追加卡片并保留队列中的唤醒请求；真正 run 消费成功后才确认自己见过的 ID。
+断线／busy／无钥留下可恢复事件，未确认队列不设 TTL；重复发布不移动既有消息，也不复活
+被用户明确截断的卡片。已有通知 payload 的元数据字段加密协议不在这里改变。
+
+回归入口：`backend/tests/test_task_event_concurrent_persistence.py`，由根 conftest 创建临时
+SQLite／Redis，包含旧算法覆盖证据、并发写入、ACK 重放、提交／缓存故障和缺钥检查。
+
 ## 上下文摘要与原文窗口
 
 摘要的 `covers_exclusive_end` 记录生成时覆盖的历史，不能随工具结果裁剪而改变。
