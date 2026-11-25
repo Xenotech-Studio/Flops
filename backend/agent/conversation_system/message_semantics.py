@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from flops_agent.crypto.aes import aes_gcm_decrypt
 
 from .message_metadata import format_message_metadata
+from infra.time_policy import naive_clock_matches_utc, parse_instant, utc_iso
 
 #: (plaintext key, ciphertext key) of model-visible encrypted fields.
 VISIBLE_ENCRYPTED_FIELDS: Tuple[Tuple[str, str], ...] = (
@@ -89,6 +90,13 @@ def metadata_view(message: Dict[str, Any]) -> Tuple[Any, ...]:
     role = message.get("role")
     if role == "user":
         rendered = {k: v for k, v in meta.items() if k not in _STORAGE_METADATA_MARKERS}
+        if "timestamp" in rendered:
+            value = rendered["timestamp"]
+            try:
+                zone = "UTC" if naive_clock_matches_utc(value, message.get("created_at")) else "Asia/Shanghai"
+                rendered["timestamp"] = utc_iso(parse_instant(value, naive_time_zone=zone))
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass  # Invalid values remain distinguishable; never guess equality.
         return ("user", format_message_metadata(rendered).strip(), _canonical(meta.get("flops_attachments")))
     if role == "assistant":
         return ("assistant", _canonical(meta.get("responses_history")), _canonical(meta.get("reasoning_kind")))

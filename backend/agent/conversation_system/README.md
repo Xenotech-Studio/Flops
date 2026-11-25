@@ -251,7 +251,11 @@ role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user �
 因此有序 canonical id 序列即等价于模型可见历史。代际记录的摘要值都只对 id 计算
 （尾部链、前缀链 `[0, tail_start)`、最后一条已摘要消息、最多 16 个检查点），**不存任何
 正文派生的哈希**，校验无需密钥也无需解密。每次请求和压缩先经 `context_policy.ensure` 对账：
-- 未变：沿用。只读 id，不解密。
+- 未变：沿用。只读 SQLite canonical id，不解密。运行态/分页视图不能撤销持久摘要；
+  运行态仅尾部不同可建立本次投影边界，前缀不同则拒绝投影。恢复代际的 CAS 同时核对
+  所读取的 canonical 行版本，竞争失败后重读，不能用旧运行态覆盖新历史。
+- 用户 metadata 的时间戳按绝对时刻比较身份（包括旧 UTC 格式 `+00:00` 与 `Z`），
+  时间精度和其他模型可见字段仍参与比较；真实编辑照常产生新消息 id。
 - 只改了摘要之后的尾部（取消标记被 continue 剥掉、重答、编辑）：同一摘要重锚，
   `reason=history_rewritten`。尾部还未落库（没有 id）的消息不算改动。
 - 改到了已摘要的历史（id 变了、删了、插入或重排）：退回仍与前缀完全一致的最近检查点摘要；
@@ -274,6 +278,9 @@ role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user �
 - 可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
 - 已完成显式信任迁移的旧摘要在状态中保留 `legacy_summary_trust`（含 `source_verified: false`）
   与原有 `reason`，下一次请求按上述规则改 id 链或正常续聊时原样保留，不变成"已验证"。
+- fork 继承摘要要求源 v2/v3 前缀校验通过、活跃指针及覆盖边界一致，且裁剪后覆盖前缀
+  完整保留。只有尾部变化不影响继承；前缀被裁剪则拒绝继承。子会话使用新消息 id
+  建立自己的代际，并保留 `legacy_summary_trust` 的原始来源及用户信任标签。
 
 客户端锚点与引用：重答锚点（`regenerate_*_message_id`）给到被重发的旧 id 时，
 `FlopsSession.index_of` 沿 `superseded_by` 找到当前版本；被 regenerate/截断丢弃的 id

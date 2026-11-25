@@ -398,13 +398,18 @@ def _verified_active_compaction(
     active_id = source_meta.get("active_context_summary_id")
     if not isinstance(state, dict) or not isinstance(active_id, str) or not active_id:
         return []
+    state = cast(Dict[str, Any], state)
     try:
         from flops_agent.engine import stable_compaction as stable
-        if stable.check_history(cast(Dict[str, Any], state), source_messages).status != "match":
+        if (state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS
+                or state.get("active_summary_id") != active_id):
+            return []
+        if stable.check_history(state, source_messages).status not in ("match", "tail_rewritten"):
             return []
     except Exception:
         return []
-    return [record for record in candidates if record.get("id") == active_id]
+    return [record for record in candidates if record.get("id") == active_id
+            and record.get("covers_exclusive_end") == state.get("tail_start")]
 
 
 def _encrypt_plaintext_messages(
@@ -458,13 +463,14 @@ def _adopt_child_summary_generation(
     child_messages: List[Dict[str, Any]],
     child_meta: Dict[str, Any],
     compactions: List[Dict[str, Any]],
+    source_meta: Dict[str, Any],
 ) -> None:
     """Create a child-owned verified generation for a retained summary.
 
     ``ensure`` intentionally refuses to adopt pre-generation archives, so a
     copied summary needs its own CAS generation here.  Its identity chain is
-    calculated from freshly allocated child message ids; no parent state or
-    user-trust marker crosses the conversation boundary.
+    calculated from freshly allocated child message ids. Explicit user trust
+    remains labelled with its original provenance; it is not source verification.
     """
     active_id = child_meta.get("active_context_summary_id")
     active_data = next((record for record in compactions if record.get("id") == active_id), None)
@@ -487,6 +493,13 @@ def _adopt_child_summary_generation(
         window_usable=compress.model_max_input_tokens_for(model_id),
         identity_field="_msg_id",
     )
+    source_state = source_meta.get(stable.STATE_KEY)
+    if isinstance(source_state, dict):
+        trust = cast(Dict[str, Any], source_state).get("legacy_summary_trust")
+        if trust is not None:
+            from copy import deepcopy
+            state["legacy_summary_trust"] = deepcopy(trust)
+            state["reason"] = "user_trusted_legacy_summary"
     if not persistence.compare_and_swap(user_id, child_cid, None, state):
         raise RuntimeError("fork child context generation was concurrently initialized")
 
@@ -747,7 +760,7 @@ def fork_conversation(
         r, user_id, child_cid, child_meta, final_messages, transcrypted_compactions, src_cid
     )
     _adopt_child_summary_generation(
-        user_id, child_cid, child_plain_messages, child_meta, transcrypted_compactions
+        user_id, child_cid, child_plain_messages, child_meta, transcrypted_compactions, src_meta
     )
 
     # FlowTask 反向索引同步（继承自源 conv）

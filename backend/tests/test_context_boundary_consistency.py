@@ -216,11 +216,15 @@ def test_reload_append_and_tool_pairs_after_compaction(env, encrypted):
 
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_restart_in_new_process(env, encrypted):
+    import config
+
     c = Conv(env, rounds(8), encrypted=encrypted)
     assert c.compact().startswith("ok:")
     code = textwrap.dedent(f"""
         import sys
         sys.path[:0] = [{_REPO!r}, {_BACKEND!r}, {os.path.join(_BACKEND, "flops_agent", "src")!r}]
+        import config
+        config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = {str(config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH)!r}
         import redis
         from infra import redis_clients
         redis_clients.redis_client_user = redis.Redis(decode_responses=True)

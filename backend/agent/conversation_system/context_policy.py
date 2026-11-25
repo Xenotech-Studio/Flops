@@ -87,17 +87,30 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
     """
     from .compress import context_policy_config
     config = context_policy_config()[0]
-    raw = cast(list[dict[str, Any]], conversation.get("messages") or [])
-    prepared_cache: list[list[dict[str, Any]]] = []
-
-    def prepared() -> list[dict[str, Any]]:
-        if not prepared_cache:
-            prepared_cache.append(_prepared(conversation))
-        return prepared_cache[0]
+    from .data import hybrid_store
 
     for _attempt in range(4):
+        history_rows = persistence.canonical_rows(conversation_id)
+        prepared_cache: list[list[dict[str, Any]]] = []
+
+        def prepared() -> list[dict[str, Any]]:
+            if not prepared_cache:
+                canonical = hybrid_store.load_merged_conversation(None, user_id, conversation_id)
+                if canonical is None:
+                    raise stable.ProjectionFailure("context_history_missing")
+                prepared_cache.append(_prepared(canonical))
+            return prepared_cache[0]
+
+        # A run can carry a shortened/stale view. Only canonical history may
+        # invalidate durable state; the common v3 path reads ids, not bodies.
         identity = stable.identity_field_of(state)
-        verdict = stable.check_history(state, raw if identity else prepared())
+        if identity:
+            from .data.message import canonical_identity_prefix
+            raw = [{identity: mid} for mid in canonical_identity_prefix(
+                conversation_id, owner_id=user_id, count=len(history_rows))]
+        else:
+            raw = prepared()
+        verdict = stable.check_history(state, raw)
         candidate: dict[str, Any]
         if verdict.legacy and active is not None:
             # A v1 tail hash never authenticated the summary source. Rebuild from
@@ -131,7 +144,8 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
                 if fallback is None:
                     raise
                 candidate = stable.rebase_state(config, state, prepared(), None)
-        if persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate):
+        if persistence.compare_and_swap(user_id, conversation_id, state["projection_id"], candidate,
+                                        expected_history_rows=history_rows):
             if candidate["projection_id"] != state["projection_id"]:
                 logger.warning("context generation recovered: %s -> %s (%s)",
                                state["projection_id"], candidate["projection_id"], candidate["reason"])
@@ -181,7 +195,12 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
     state, active = persistence.load(user_id, conversation_id)
     if state is None:
         # An archive predating projection generations has no source digest either.
-        messages = _prepared(conversation)
+        from .data import hybrid_store
+        history_rows = persistence.canonical_rows(conversation_id)
+        canonical = hybrid_store.load_merged_conversation(None, user_id, conversation_id)
+        if canonical is None:
+            raise stable.ProjectionFailure("context_history_missing")
+        messages = _prepared(canonical)
         adoption_args: dict[str, Any] = dict(
             format_metadata=format_message_metadata,
             window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
@@ -195,13 +214,24 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
             # Uncommitted turns in the adopted prefix: content digests now, re-keyed
             # to identities by a later reconcile once every covered turn is stored.
             state = stable.initial_state(*compress.context_policy_config(), messages, None, **adoption_args)
-        persistence.compare_and_swap(user_id, conversation_id, None, state)
+        persistence.compare_and_swap(user_id, conversation_id, None, state,
+                                     expected_history_rows=history_rows)
         state, active = persistence.load(user_id, conversation_id)
         if state is None:
             raise stable.ProjectionFailure("context_adoption_not_persisted")
     # Every request and compaction passes through here before planning or projecting,
     # so a legitimately rewritten tail is re-anchored instead of refusing every send.
     state, active = _reconcile(user_id, conversation_id, conversation, state, active)
+    # Runtime-only tail edits can use an ephemeral boundary. A different prefix
+    # must fail closed, without deleting the summary owned by canonical history.
+    local = cast(list[dict[str, Any]], conversation.get("messages") or [])
+    if stable.identity_field_of(state) is None:
+        local = _prepared(conversation)
+    verdict = stable.check_history(state, local)
+    if verdict.status == "tail_rewritten":
+        state = stable.reanchor_state(state, _prepared(conversation))
+    elif verdict.status != "match":
+        raise stable.ProjectionFailure("runtime_context_history_changed")
     attach(conversation, state, active)
 
 
