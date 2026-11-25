@@ -1,38 +1,36 @@
-# port_relay_system —— Core 私有端口转发中继（独立进程）
+# port_relay_system —— Core 私有端口转发中继（内置于 Flops server）
 
-首次使用必须由用户在目标 Core 的本机私有控制通道显式执行 `flops ports pair`。配对生成
-Ed25519 设备密钥，服务端只保存公钥；Windows 私钥由当前用户 DPAPI 保护，Unix 文件为 0600。
-配对和每次连接都签署服务端新鲜挑战，挑战单次消费且有短时限，`device_id`、设备名和执行端目录
-都不单独构成设备身份证明。`flops ports unpair` 用当前已证明的设备凭据自撤销；中继立即清理该
-会话，其他同凭据会话在周期复核时拒绝。此凭据只用于端口转发，不改变其它执行端鉴权。
-
-同一账号的已注册设备之间转发**单个回环开发服务端口**的字节流：源 Core 经本机私有控制通道
+同一账号的已注册执行端之间转发**单个回环开发服务端口**的字节流：源 Core 经本机私有控制通道
 `flops ports export` 导出，另一台设备的 Core `flops ports import` 后在它自己的 `127.0.0.1` 上监听。
 中继只搬字节，不拨号、不解析、不知道目标地址——导出方本机维护「export_id → 回环端口」，
 中继下发给它的只有 export_id 与流号。
 
 - `protocol.py`：线协议常量、上限、二进制数据帧（`0x01 | stream_id u32 | payload`）。Core 侧
   `FlopsDesktop/python_core/portfwd/wire.py` 是逐字节同一份，改一边必须改另一边。
-- `data.py`：从登录 token 确定账号，从可信凭据独立确认设备，然后复核设备仍在执行端目录。
-  双向绑定在 Redis 事务中写入，周期复核也在同一事务快照中检查 token、目录和两个绑定方向。
+- `data.py`：从登录 token 确定账号，并复核客户端自报的 device_id 仍在该账号执行端目录。
 - `relay.py`：`RelayHub`，全部转发状态（导出、短时授权、流）只在进程内存；逐流逐方向按
   `STREAM_WINDOW` 记账，超窗关流；授权不续期即过期；导出方掉线、撤销、复核失败时清理所有长连接。
 - `api.py`：唯一端点 `WS /portfwd/v1/session`（拒绝带 Origin 的握手、认证失败按来源限速）。
-- `service.py` / `__main__.py`：独立应用装配与启动；**不** include 进主 server.py。
+- `service.py`：由主 `server:app` 装配路由和 startup/shutdown；测试可创建隔离 app。
+  reload/shutdown 会关闭全部会话并清空导出、授权和流；Core 只重连认证，绝不自动恢复
+  导出或导入，因此不会在没有新授权时暗建转发。没有独立中继服务启动入口。
 
-### 接入可信设备身份前的行为
+### 部署限制
 
-默认装配以 `device_credential_unavailable` 拒绝会话。现有登录 token 确认账号身份；执行端目录登记、
-presence 和本机生成的 device_id 都没有设备持有证明。
+中继拓扑是单 worker 内存状态，主服务必须只运行一个 ASGI worker；nginx 等反向代理可以在
+前面，但不能用多个 `server:app` worker 分担 WebSocket。常见的 `WEB_CONCURRENCY` /
+`UVICORN_WORKERS` 大于 1 会在 startup 拒绝启动；直接用 `uvicorn --workers` 又未设置这些变量的
+部署无法由应用可靠自检，仍须由部署配置保证单 worker。未来若要多 worker，须先把会话路由与
+流状态外置，不能仅依赖粘性会话（两个设备仍可能落到不同 worker）。
 
-最小接入方案是让 Core 安全保存每次安装专用的私钥，在有明确授权的登记流程中将公钥绑定到账号和设备。
-绑定已有 device_id 或更换公钥须经已有可信凭据或独立审批。连接中继时，Core 签署服务端一次性短时挑战，
-服务端核验签名及账号、设备、中继用途和会话上下文，并检查凭据仍有效。登出、撤销和轮换须有明确的失效规则。
-如果登录层在多台设备上复用账号 token，中继还需签发绑定设备证明的独立会话凭据，供双向绑定使用。
-测试夹具使用预先登记的合成凭据验证正常流程。
+### 共享的执行端信任边界
 
-依赖：infra（redis_types）、subsystems.user_system。存储键（db=7）：
-`portfwd:devbind:{user}:{device}` → sha256(token)、`portfwd:tokbind:{sha256(token)}` → device，TTL 30 天。
+端口转发与 Cocoder 终端 / local_* 执行共用现有边界：账号 token 确认账号，device_id 由客户端
+自报并以账号内执行端目录和在线连接路由。它不证明唯一物理设备；持有账号 token 的客户端可以
+注册或冒用 device_id。此限制属于整个执行端系统，未来统一治理。本子系统不新增、更改或暗示
+更强的设备身份保证，也不允许跨账号列出或导入 export。
+
+依赖：infra（redis_types）、subsystems.user_system。中继不写专属身份键。
 
 测试：`backend/tests/test_port_relay.py`（隔离 Redis）。在 Linux 或 WSL 可运行
 `python backend/tests/portfwd_e2e_harness.py --normal-only`，以临时 Unix socket Redis、本地中继、

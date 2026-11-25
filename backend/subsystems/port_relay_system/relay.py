@@ -176,6 +176,25 @@ class RelayHub:
         self._auth_failures: Dict[str, Deque[float]] = {}
         self._maintenance: Optional["asyncio.Task[None]"] = None
 
+    async def shutdown(self, reason: str = "server_shutdown") -> None:
+        """Close every relay session and stop process-local maintenance.
+
+        The hub deliberately has no restart recovery: exports, grants and
+        streams are capabilities owned by the websocket sessions that created
+        them.  A reload therefore closes them and Core must reconnect without
+        silently recreating any export or import.
+        """
+        for sess in list(self.sessions.values()):
+            await self.close_session(sess, reason, code=1012)
+        task = self._maintenance
+        self._maintenance = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     # ------------------------------------------------------------------ 会话
 
     def auth_rate_limited(self, peer: str) -> bool:
@@ -256,7 +275,7 @@ class RelayHub:
             "list": self._on_list, "import": self._on_import, "renew": self._on_renew,
             "unimport": self._on_unimport, "open": self._on_open, "open_ok": self._on_open_ok,
             "open_fail": self._on_open_fail, "credit": self._on_credit, "fin": self._on_fin,
-            "close": self._on_close, "revoke_device": self._on_revoke_device,
+            "close": self._on_close,
         }.get(kind if isinstance(kind, str) else "")
         if handler is None:
             await self._reply_error(sess, m, "unknown_type")
@@ -454,20 +473,6 @@ class RelayHub:
         # 正常收尾（双方都已 fin）原样转 done，对端据此把队列写完再关；其余一律 peer_closed（立即中止）。
         reason = "done" if m.get("reason") == "done" else "peer_closed"
         await self._send(peer, {"type": "close", "stream": peer_sid, "reason": reason})
-
-    async def _on_revoke_device(self, sess: Session, m: Dict[str, Any]) -> None:
-        """Self-revocation only; the already proven device key is the authority."""
-        revoke = getattr(self.authority, "revoke", None)
-        if revoke is None:
-            await self._reply_error(sess, m, "revocation_unavailable")
-            return
-        if await asyncio.to_thread(revoke, sess.ident) is not True:
-            await self._reply_error(sess, m, "device_credential_revoked")
-            return
-        await self._reply(sess, m, {"type": "revoke_device_ok", "device_id": sess.ident.device_id})
-        # Let the acknowledgement leave under the send lock, then tear down all
-        # grants/streams belonging to this credential immediately.
-        await self.close_session(sess, "device_revoked", code=4003)
 
     def _exporter_stream(self, sess: Session, m: Dict[str, Any]) -> Optional[Stream]:
         stream = sess.streams.get(_int(m.get("stream"), 1, MAX_STREAM_ID) or 0)

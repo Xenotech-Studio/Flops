@@ -57,7 +57,10 @@ async def _receive_control(ws: WebSocket) -> Dict[str, Any]:
 
 @router.websocket(SESSION_PATH)
 async def portfwd_session(ws: WebSocket) -> None:
-    hub: RelayHub = ws.app.state.port_relay_hub
+    hub: Optional[RelayHub] = getattr(ws.app.state, "port_relay_hub", None)
+    if hub is None:
+        await ws.close(code=1013, reason="relay_unavailable")
+        return
     peer = ws.client.host if ws.client else "?"
     # Core 不发 Origin；带 Origin 的只能是浏览器页面，一律拒绝（防网页借用户环境连中继）。
     if ws.headers.get("origin") or hub.auth_rate_limited(peer):
@@ -71,41 +74,7 @@ async def portfwd_session(ws: WebSocket) -> None:
         return
     sess: Optional[Session] = None
     try:
-        authority: Any = hub.authority
-        if hello.get("type") == "pair":
-            if hello.get("v") != 1 or not hasattr(authority, "begin_pairing"):
-                raise AuthError("pairing_unavailable")
-            pending = await asyncio.to_thread(
-                authority.begin_pairing, hello.get("access_token"), hello.get("device_id"),
-                hello.get("public_key"),
-            )
-            await ws.send_text(json.dumps({"type": "pair_challenge", "challenge": pending.challenge},
-                                          separators=(",", ":")))
-            proof = await _receive_control(ws)
-            if proof.get("type") != "pair_proof":
-                raise AuthError("invalid_proof")
-            key_id = await asyncio.to_thread(authority.complete_pairing, pending, proof.get("signature"))
-            await ws.send_text(json.dumps({"type": "pair_ok", "device_id": pending.device_id,
-                                           "key_id": key_id}, separators=(",", ":")))
-            await ws.close(code=1000, reason="paired")
-            return
-        if hasattr(authority, "begin_auth"):
-            if hello.get("type") != "hello" or hello.get("v") != 1:
-                raise AuthError("bad_hello")
-            pending = await asyncio.to_thread(
-                authority.begin_auth, hello.get("access_token"), hello.get("device_id"),
-                hello.get("public_key"),
-            )
-            await ws.send_text(json.dumps({"type": "auth_challenge", "challenge": pending.challenge},
-                                          separators=(",", ":")))
-            proof = await _receive_control(ws)
-            if proof.get("type") != "auth_proof":
-                raise AuthError("invalid_proof")
-            ident = await asyncio.to_thread(authority.complete_auth, pending, proof.get("signature"))
-        else:
-            # Test-only compatibility for injected authorities.  Production is
-            # always assembled with RedisPairingAuthority.
-            ident = await hub.authenticate(hello)
+        ident = await hub.authenticate(hello)
         sess = await hub.register(_WsTransport(ws), ident)
     except AuthError as exc:
         hub.note_auth_failure(peer)

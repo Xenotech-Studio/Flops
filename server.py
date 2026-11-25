@@ -3594,6 +3594,11 @@ redis_client_user: "Optional[SyncRedisLike]" = None
 
 init_user_redis(app)
 
+# Core 私有端口转发与主服务同进程、同生命周期。其导出/授权/流状态只在本
+# worker 内存中；shutdown/reload 会先关闭会话并全部清空，不会在重连后暗自恢复。
+from subsystems.port_relay_system import install as _install_port_relay
+_install_port_relay(app)
+
 # 在 startup 事件中设置 redis_client_user 和导航工具的 Redis 客户端
 @app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
 def startup_event() -> None:

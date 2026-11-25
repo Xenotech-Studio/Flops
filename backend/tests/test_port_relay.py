@@ -10,22 +10,16 @@ import json
 import os
 import sys
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 import redis
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, ".."))
 
-from subsystems.port_relay_system import AuthError, DeviceIdentity, Limits, RedisDeviceAuthority, RelayHub  # noqa: E402
-from subsystems.port_relay_system.data import token_hash  # noqa: E402
+from subsystems.port_relay_system import AuthError, DeviceIdentity, Limits, RedisDeviceAuthority, RelayHub, install  # noqa: E402
 from subsystems.port_relay_system.protocol import STREAM_WINDOW, decode_data, encode_data  # noqa: E402
-from subsystems.port_relay_system.pairing import RedisPairingAuthority  # noqa: E402
 from subsystems.user_system import issue_or_reuse_access_token  # noqa: E402
 
 
@@ -41,20 +35,12 @@ def _user() -> str:
 
 
 @pytest.fixture
-def credentials() -> Dict[Tuple[str, str], str]:
-    return {}
+def auth(r: Any) -> RedisDeviceAuthority:
+    return RedisDeviceAuthority(r)
 
 
-@pytest.fixture
-def auth(r: Any, credentials: Dict[Tuple[str, str], str]) -> RedisDeviceAuthority:
-    # 测试预先登记凭据归属。生产装配没有这个校验器。
-    return RedisDeviceAuthority(r, device_credential_lookup=lambda user, token: credentials.get((user, token)))
-
-
-def _login(r: Any, credentials: Dict[Tuple[str, str], str], user: str, device: str,
-           device_name: Optional[str] = None) -> str:
+def _login(r: Any, user: str, device: str, device_name: Optional[str] = None) -> str:
     token = issue_or_reuse_access_token(r, user, device_name or f"name-{device}")
-    credentials[user, token] = device
     r.sadd(f"local_executors:{user}", device)
     return token
 
@@ -63,19 +49,11 @@ def _logout(r: Any, user: str, token: str) -> None:
     r.delete(f"access_token:{user}:{token}", f"access_token_lookup:{token}")
 
 
-def test_valid_login_and_verified_registered_device_authenticates(r: Any, credentials: Any, auth: RedisDeviceAuthority):
+def test_valid_login_and_registered_device_authenticates(r: Any, auth: RedisDeviceAuthority):
     user = _user()
-    tok = _login(r, credentials, user, "dev_a")
+    tok = _login(r, user, "dev_a")
     ident = auth.authenticate(tok, "dev_a")
     assert (ident.user_id, ident.device_id) == (user, "dev_a")
-
-
-def test_production_default_requires_device_credential(r: Any, credentials: Any):
-    user = _user()
-    tok = _login(r, credentials, user, "dev_a")
-    with pytest.raises(AuthError, match="device_credential_unavailable"):
-        RedisDeviceAuthority(r).authenticate(tok, "dev_a")
-    assert r.mget(f"portfwd:devbind:{user}:dev_a", f"portfwd:tokbind:{token_hash(tok)}") == [None, None]
 
 
 @pytest.mark.parametrize("token", ["", "nope", None, 12, "x" * 300])
@@ -86,78 +64,34 @@ def test_invalid_token_rejected(auth: RedisDeviceAuthority, token: Any):
 
 
 @pytest.mark.parametrize("device", ["", None, "a b", "a:b", "x" * 200, 7])
-def test_malformed_device_rejected(r: Any, credentials: Any, auth: RedisDeviceAuthority, device: Any):
-    tok = _login(r, credentials, _user(), "dev_a")
+def test_malformed_device_rejected(r: Any, auth: RedisDeviceAuthority, device: Any):
+    tok = _login(r, _user(), "dev_a")
     with pytest.raises(AuthError) as exc:
         auth.authenticate(tok, device)
     assert exc.value.code == "invalid_device"
 
 
-def test_unregistered_device_rejected(r: Any, credentials: Any, auth: RedisDeviceAuthority):
+def test_unregistered_device_rejected(r: Any, auth: RedisDeviceAuthority):
     user = _user()
-    tok = _login(r, credentials, user, "dev_a")
+    tok = _login(r, user, "dev_a")
     r.srem(f"local_executors:{user}", "dev_a")
     with pytest.raises(AuthError) as exc:
         auth.authenticate(tok, "dev_a")
     assert exc.value.code == "device_not_registered"
 
 
-def test_device_registered_under_other_account_rejected(r: Any, credentials: Any, auth: RedisDeviceAuthority):
+def test_device_registered_under_other_account_rejected(r: Any, auth: RedisDeviceAuthority):
     first, second = _user(), _user()
-    _login(r, credentials, first, "dev_v")
-    tok = _login(r, credentials, second, "dev_m")
+    _login(r, first, "dev_v")
+    tok = _login(r, second, "dev_m")
     with pytest.raises(AuthError) as exc:
         auth.authenticate(tok, "dev_v")
-    assert exc.value.code == "device_credential_mismatch"
+    assert exc.value.code == "device_not_registered"
 
 
-def test_first_binding_requires_verified_device_match(r: Any, credentials: Any, auth: RedisDeviceAuthority):
+def test_still_valid_tracks_token_and_directory_revocation(r: Any, auth: RedisDeviceAuthority):
     user = _user()
-    _login(r, credentials, user, "dev_a")
-    tok_b = _login(r, credentials, user, "dev_b")
-    with pytest.raises(AuthError, match="device_credential_mismatch"):
-        auth.authenticate(tok_b, "dev_a")
-    assert r.mget(f"portfwd:devbind:{user}:dev_a", f"portfwd:tokbind:{token_hash(tok_b)}") == [None, None]
-
-
-def test_competing_valid_credentials_bind_only_one_pair(r: Any, credentials: Any, auth: RedisDeviceAuthority):
-    user = _user()
-    tokens = [_login(r, credentials, user, "dev_a", name) for name in ("original", "replacement")]
-    start = Barrier(2, timeout=5)
-
-    def bind(token: str) -> Optional[DeviceIdentity]:
-        start.wait()
-        try:
-            return auth.authenticate(token, "dev_a")
-        except AuthError as exc:
-            assert exc.code == "device_bound_to_other_credential"
-            return None
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(bind, tokens))
-    accepted = [ident for ident in results if ident is not None]
-    assert len(accepted) == 1
-    winner = accepted[0]
-    assert auth.still_valid(winner)
-    assert r.get(f"portfwd:devbind:{user}:dev_a") == winner.token_hash.encode()
-    loser_token = next(token for token in tokens if token != winner.token)
-    assert r.get(f"portfwd:tokbind:{token_hash(loser_token)}") is None
-
-
-def test_binding_released_when_old_token_revoked(r: Any, credentials: Any, auth: RedisDeviceAuthority):
-    user = _user()
-    old = _login(r, credentials, user, "dev_a")
-    auth.authenticate(old, "dev_a")
-    _logout(r, user, old)
-    new = _login(r, credentials, user, "dev_a", device_name="renamed")
-    ident = auth.authenticate(new, "dev_a")
-    assert auth.still_valid(ident)
-    assert r.get(f"portfwd:tokbind:{token_hash(old)}") is None
-
-
-def test_still_valid_tracks_revocation(r: Any, credentials: Any, auth: RedisDeviceAuthority):
-    user = _user()
-    tok = _login(r, credentials, user, "dev_a")
+    tok = _login(r, user, "dev_a")
     ident = auth.authenticate(tok, "dev_a")
     assert auth.still_valid(ident)
     r.srem(f"local_executors:{user}", "dev_a")
@@ -166,115 +100,6 @@ def test_still_valid_tracks_revocation(r: Any, credentials: Any, auth: RedisDevi
     assert auth.still_valid(ident)
     _logout(r, user, tok)
     assert not auth.still_valid(ident)
-
-
-@pytest.mark.parametrize("changed_side", ["device", "token"])
-def test_still_valid_requires_both_binding_directions(r: Any, credentials: Any, auth: RedisDeviceAuthority,
-                                                      changed_side: str):
-    user = _user()
-    tok = _login(r, credentials, user, "dev_a")
-    ident = auth.authenticate(tok, "dev_a")
-    key = f"portfwd:devbind:{user}:dev_a" if changed_side == "device" else f"portfwd:tokbind:{ident.token_hash}"
-    r.delete(key)
-    assert not auth.still_valid(ident)
-
-
-# ====================================================================== 显式设备配对 / 持有证明
-
-def _key() -> Tuple[Ed25519PrivateKey, str]:
-    private = Ed25519PrivateKey.generate()
-    public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    import base64
-    return private, base64.b64encode(public).decode("ascii")
-
-
-def _sign(private: Ed25519PrivateKey, challenge: str) -> str:
-    import base64
-    return base64.b64encode(private.sign(base64.b64decode(challenge))).decode("ascii")
-
-
-def _pair(authority: RedisPairingAuthority, token: str, device: str,
-          private: Ed25519PrivateKey, public: str) -> str:
-    pending = authority.begin_pairing(token, device, public)
-    return authority.complete_pairing(pending, _sign(private, pending.challenge))
-
-
-def _prove(authority: RedisPairingAuthority, token: str, device: str,
-           private: Ed25519PrivateKey, public: str) -> DeviceIdentity:
-    pending = authority.begin_auth(token, device, public)
-    return authority.complete_auth(pending, _sign(private, pending.challenge))
-
-
-def test_explicit_pairing_then_fresh_possession_proof_authenticates(r: Any, credentials: Any):
-    user, device = _user(), "dev_pair"
-    token = _login(r, credentials, user, device)
-    private, public = _key()
-    authority = RedisPairingAuthority(r)
-    key_id = _pair(authority, token, device, private, public)
-    ident = _prove(authority, token, device, private, public)
-    assert ident.credential_id == key_id
-    assert authority.still_valid(ident)
-
-
-def test_unpaired_device_is_default_denied(r: Any, credentials: Any):
-    token = _login(r, credentials, _user(), "dev_unpaired")
-    _private, public = _key()
-    with pytest.raises(AuthError, match="device_not_paired"):
-        RedisPairingAuthority(r).begin_auth(token, "dev_unpaired", public)
-
-
-def test_pairing_does_not_trust_claimed_device_id(r: Any, credentials: Any):
-    user = _user()
-    token_a = _login(r, credentials, user, "dev_a")
-    token_b = _login(r, credentials, user, "dev_b")
-    private, public = _key()
-    authority = RedisPairingAuthority(r)
-    _pair(authority, token_a, "dev_a", private, public)
-    with pytest.raises(AuthError, match="device_not_paired"):
-        authority.begin_auth(token_b, "dev_b", public)
-
-
-def test_proof_is_one_shot_and_wrong_signature_consumes_challenge(r: Any, credentials: Any):
-    token = _login(r, credentials, _user(), "dev_once")
-    private, public = _key()
-    wrong, _ = _key()
-    authority = RedisPairingAuthority(r)
-    pending = authority.begin_pairing(token, "dev_once", public)
-    with pytest.raises(AuthError, match="invalid_proof"):
-        authority.complete_pairing(pending, _sign(wrong, pending.challenge))
-    with pytest.raises(AuthError, match="proof_expired"):
-        authority.complete_pairing(pending, _sign(private, pending.challenge))
-    assert not r.exists(next(r.scan_iter(match="portfwd:device-key:*:dev_once"), b"missing"))
-
-
-def test_captured_auth_proof_cannot_be_replayed(r: Any, credentials: Any):
-    token = _login(r, credentials, _user(), "dev_replay")
-    private, public = _key()
-    authority = RedisPairingAuthority(r)
-    _pair(authority, token, "dev_replay", private, public)
-    first = authority.begin_auth(token, "dev_replay", public)
-    signature = _sign(private, first.challenge)
-    authority.complete_auth(first, signature)
-    with pytest.raises(AuthError, match="proof_expired"):
-        authority.complete_auth(first, signature)
-    second = authority.begin_auth(token, "dev_replay", public)
-    with pytest.raises(AuthError, match="invalid_proof"):
-        authority.complete_auth(second, signature)
-
-
-def test_revocation_invalidates_live_identity_and_allows_explicit_repair(r: Any, credentials: Any):
-    token = _login(r, credentials, _user(), "dev_revoke")
-    first_private, first_public = _key()
-    authority = RedisPairingAuthority(r)
-    _pair(authority, token, "dev_revoke", first_private, first_public)
-    ident = _prove(authority, token, "dev_revoke", first_private, first_public)
-    assert authority.revoke(ident)
-    assert not authority.still_valid(ident)
-    with pytest.raises(AuthError, match="device_not_paired"):
-        authority.begin_auth(token, "dev_revoke", first_public)
-    second_private, second_public = _key()
-    _pair(authority, token, "dev_revoke", second_private, second_public)
-    assert authority.still_valid(_prove(authority, token, "dev_revoke", second_private, second_public))
 
 
 # ====================================================================== 中继状态机（假传输）
@@ -306,7 +131,7 @@ class StubAuthority:
 
     def authenticate(self, token: Any, claimed_device_id: Any) -> DeviceIdentity:
         user, _, dev = str(token).partition("/")
-        return DeviceIdentity(user_id=user, device_id=dev, token_hash="h", token=str(token))
+        return DeviceIdentity(user_id=user, device_id=dev, token=str(token))
 
     def still_valid(self, ident: DeviceIdentity) -> bool:
         return self.valid
@@ -337,6 +162,60 @@ async def _setup(limits: Optional[Limits] = None):
     exp = await _req(hub, a, ta, {"type": "export", "req": 1, "port": 5173})
     imp = await _req(hub, b, tb, {"type": "import", "req": 2, "export": exp["export"]})
     return hub, (a, ta), (b, tb), exp["export"], imp["grant"]
+
+
+def test_shutdown_closes_sessions_and_forgets_all_forwarding_state():
+    async def run() -> None:
+        hub, (exporter, exporter_transport), (importer, importer_transport), _, _ = await _setup()
+        assert hub.sessions and hub.exports and hub.grants
+
+        await hub.shutdown("server_reload_or_shutdown")
+
+        assert hub.sessions == {}
+        assert hub.exports == {}
+        assert hub.grants == {}
+        assert exporter.closed and importer.closed
+        assert exporter_transport.closed == (1012, "server_reload_or_shutdown")
+        assert importer_transport.closed == (1012, "server_reload_or_shutdown")
+        assert hub._maintenance is None
+
+    asyncio.run(run())
+
+
+def test_product_app_install_owns_relay_lifecycle(r: Any, monkeypatch: Any):
+    from fastapi import FastAPI
+
+    monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+    monkeypatch.delenv("UVICORN_WORKERS", raising=False)
+    app = FastAPI()
+    app.state.redis_user = r
+    install(app)
+    assert [route.path for route in app.routes].count("/portfwd/v1/session") == 1
+
+    for hook in app.router.on_startup:
+        result = hook()
+        assert not asyncio.iscoroutine(result)
+    assert isinstance(app.state.port_relay_hub, RelayHub)
+
+    async def shutdown() -> None:
+        for hook in app.router.on_shutdown:
+            result = hook()
+            if asyncio.iscoroutine(result):
+                await result
+
+    asyncio.run(shutdown())
+    assert app.state.port_relay_hub is None
+
+
+def test_product_app_install_rejects_declared_multi_worker(r: Any, monkeypatch: Any):
+    from fastapi import FastAPI
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    app = FastAPI()
+    app.state.redis_user = r
+    install(app)
+    with pytest.raises(RuntimeError, match="single ASGI worker"):
+        app.router.on_startup[-1]()
 
 
 async def _open(hub: RelayHub, b: Any, tb: FakeTransport, a: Any, ta: FakeTransport, grant: str, sid: int = 1) -> int:

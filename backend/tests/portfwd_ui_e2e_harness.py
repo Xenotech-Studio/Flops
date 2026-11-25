@@ -4,7 +4,7 @@ from __future__ import annotations
 import os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 import redis
-from portfwd_e2e_harness import Accounts, Core, Limits, RedisPairingAuthority, Relay, TestSandbox
+from portfwd_e2e_harness import Accounts, Core, Limits, Relay, TestSandbox
 
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "FlopsDesktop"
@@ -12,7 +12,7 @@ DESKTOP = ROOT / "FlopsDesktop"
 def main() -> int:
     with TestSandbox() as sandbox, redis.Redis(unix_socket_path=sandbox.socket, db=7) as r:
         base = Path(tempfile.mkdtemp(prefix="flops-portfwd-ui-", dir=sandbox.root.parent))
-        relay = Relay(RedisPairingAuthority(r), Limits(grant_ttl_s=20.0, revalidate_interval_s=1.0))
+        relay = Relay(r, Limits(grant_ttl_s=20.0, revalidate_interval_s=1.0))
         accounts = Accounts(r); user="pf_ui_alice"; dev_a="dev_ui_A"; dev_b="dev_ui_B"
         a=Core(base,"exporter",user,dev_a,accounts.login(user,dev_a),relay.url)
         b=Core(base,"importer",user,dev_b,accounts.login(user,dev_b),relay.url)
@@ -29,8 +29,6 @@ def main() -> int:
                     port=int(line.rsplit(":",1)[1].split("/",1)[0]);break
             if not port: raise RuntimeError("Vite did not start")
             a.start();b.start()
-            for core in (a,b):
-                rc,out,err=core.cli("pair");assert rc==0,(out,err)
             rc,out,err=a.cli("export",str(port),"--name","real-vite");assert rc==0,(out,err)
             profile=f"/tmp/flops-probe-port-ui-{os.getpid()}"
             env=os.environ.copy();env["HOME"]=str(b.home);env["FLOPS_VITE_SOURCE"]=str(source)

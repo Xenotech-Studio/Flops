@@ -46,13 +46,10 @@ sys.path.insert(0, str(DESKTOP / "python_cli"))
 import redis  # noqa: E402
 import uvicorn  # noqa: E402
 import websocket  # noqa: E402  (websocket-client)
-from cryptography.hazmat.primitives import serialization  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
-
+from fastapi import FastAPI  # noqa: E402
 import ports_cli  # noqa: E402
 from scripts.test_sandbox import TestSandbox  # noqa: E402
-from subsystems.port_relay_system import Limits, create_app  # noqa: E402
-from subsystems.port_relay_system.pairing import RedisPairingAuthority  # noqa: E402
+from subsystems.port_relay_system import Limits, install  # noqa: E402
 from subsystems.port_relay_system.protocol import SESSION_PATH  # noqa: E402
 
 RESULTS: List[Tuple[str, bool, str]] = []
@@ -84,14 +81,9 @@ def wait_until(pred: Callable[[], bool], timeout: float, step: float = 0.05) -> 
 class Accounts:
     def __init__(self, r: "redis.Redis[bytes]") -> None:
         self.r = r
-        self.credentials: Dict[Tuple[str, str], str] = {}
-
-    def verified_device(self, user_id: str, token: str) -> Optional[str]:
-        return self.credentials.get((user_id, token))
 
     def login(self, user_id: str, device_id: str) -> str:
         token = uuid.uuid4().hex
-        self.credentials[user_id, token] = device_id
         self.r.set(f"access_token:{user_id}:{token}", b"pf-e2e-device")
         self.r.set(f"access_token_lookup:{token}", user_id)
         self.r.sadd(f"local_executors:{user_id}", device_id)
@@ -236,18 +228,23 @@ class DevServer:
 # ====================================================================== 中继
 
 class Relay:
-    def __init__(self, authority: RedisPairingAuthority, limits: Limits) -> None:
+    def __init__(self, redis_user: "redis.Redis[bytes]", limits: Limits) -> None:
         self.port = free_port()
-        self.app = create_app(authority=authority, limits=limits)
-        self.hub = self.app.state.port_relay_hub
+        self.app = FastAPI()
+        self.app.state.redis_user = redis_user
+        install(self.app, limits)
+        self._start()
+        self.url = f"ws://127.0.0.1:{self.port}{SESSION_PATH}"
+
+    def _start(self) -> None:
         cfg = uvicorn.Config(self.app, host="127.0.0.1", port=self.port, ws="websockets", log_level="warning",
-                             ws_max_size=64 * 1024, ws_ping_interval=20.0, ws_ping_timeout=20.0, lifespan="off")
+                             ws_max_size=64 * 1024, ws_ping_interval=20.0, ws_ping_timeout=20.0, lifespan="on")
         self.server = uvicorn.Server(cfg)
         self.thread = threading.Thread(target=self.server.run, daemon=True, name="relay")
         self.thread.start()
         if not wait_until(lambda: self.server.started, 10):
             raise RuntimeError("relay did not start")
-        self.url = f"ws://127.0.0.1:{self.port}{SESSION_PATH}"
+        self.hub = self.app.state.port_relay_hub
 
     def max_inflight(self) -> int:
         out = 0
@@ -259,6 +256,10 @@ class Relay:
     def stop(self) -> None:
         self.server.should_exit = True
         self.thread.join(5)
+
+    def reload(self) -> None:
+        self.stop()
+        self._start()
 
 
 # ====================================================================== headless Core
@@ -452,30 +453,6 @@ def raw_session(url: str, token: str, device_id: str, origin: Optional[str] = No
     except Exception as exc:
         return None, {"type": "closed", "error": type(exc).__name__}
     return ws, reply
-
-
-def paired_raw_session(url: str, token: str, device_id: str) -> Tuple[Optional[websocket.WebSocket], Dict[str, Any]]:
-    """Explicitly pair a fresh synthetic key, then authenticate with possession proof."""
-    private = Ed25519PrivateKey.generate()
-    public = base64.b64encode(private.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode("ascii")
-    pair = websocket.create_connection(url, timeout=10, suppress_origin=True, socket=_direct(url))
-    pair.send(json.dumps({"type": "pair", "v": 1, "access_token": token,
-                          "device_id": device_id, "public_key": public}))
-    challenge = json.loads(pair.recv())
-    pair.send(json.dumps({"type": "pair_proof", "signature": base64.b64encode(
-        private.sign(base64.b64decode(challenge["challenge"]))).decode("ascii")}))
-    paired = json.loads(pair.recv())
-    pair.close()
-    if paired.get("type") != "pair_ok":
-        return None, paired
-    ws = websocket.create_connection(url, timeout=10, suppress_origin=True, socket=_direct(url))
-    ws.send(json.dumps({"type": "hello", "v": 1, "access_token": token,
-                        "device_id": device_id, "public_key": public}))
-    auth = json.loads(ws.recv())
-    ws.send(json.dumps({"type": "auth_proof", "signature": base64.b64encode(
-        private.sign(base64.b64decode(auth["challenge"]))).decode("ascii")}))
-    return ws, json.loads(ws.recv())
 
 
 def raw_request(ws: websocket.WebSocket, msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -872,9 +849,9 @@ def s_grant_isolation(relay: Relay, acc: Accounts, ids: Dict[str, Any]) -> None:
     tc = acc.login("pf_e2e_alice", "dev_C")
     td = acc.login("pf_e2e_alice", "dev_D")
     tm = acc.login("pf_e2e_mallory", "dev_M")
-    wc, r = paired_raw_session(url, tc, "dev_C")
-    wd, r2 = paired_raw_session(url, td, "dev_D")
-    wm, r3 = paired_raw_session(url, tm, "dev_M")
+    wc, r = raw_session(url, tc, "dev_C")
+    wd, r2 = raw_session(url, td, "dev_D")
+    wm, r3 = raw_session(url, tm, "dev_M")
     if not check("raw sessions for grant isolation", wc and wd and wm and r.get("type") == r2.get("type") == r3.get("type") == "hello_ok",
                  f"{r} {r2} {r3}"):
         return
@@ -908,6 +885,29 @@ def s_grant_isolation(relay: Relay, acc: Accounts, ids: Dict[str, Any]) -> None:
           f"{got} after {time.monotonic() - t0:.1f}s")
     for w in (wc, wd, wm):
         w.close()
+
+
+@scenario
+def s_server_reload(a: Core, b: Core, relay: Relay, dev: DevServer) -> None:
+    rc, out, _ = a.cli("export", str(dev.port), "--name", "reload-check")
+    if not check("reload setup: export created", rc == 0, str(out)):
+        return
+    export_id = out["export"]
+    local_port = free_port()
+    rc, out, _ = b.cli("import", export_id, "--local-port", str(local_port))
+    if not check("reload setup: import created", rc == 0, str(out)):
+        return
+    ws = ws_connect(local_port)
+    ws.recv()
+    relay.reload()
+    dt = ws_closed_within(ws, 5)
+    check("server reload: live stream closed by app shutdown", dt is not None and dt < 3.0,
+          f"closed after {dt}")
+    check("server reload: Core reconnects without restoring import",
+          wait_until(lambda: not b.control("status")["imports"], 10), str(b.control("status")))
+    rc, items, _ = b.cli("ls", "--remote")
+    check("server reload: volatile exports are not restored",
+          rc == 0 and all(item.get("export") != export_id for item in items), str(items))
 
 
 @scenario
@@ -961,8 +961,7 @@ def run_harness(args: argparse.Namespace, temp_parent: Path, r: "redis.Redis[byt
     relay_log.setLevel(logging.INFO)
     relay_log.addHandler(logging.FileHandler(root / "relay.log", encoding="utf-8"))
     acc = Accounts(r)
-    authority = RedisPairingAuthority(r)
-    relay = Relay(authority, Limits(grant_ttl_s=4.0, revalidate_interval_s=1.0))
+    relay = Relay(r, Limits(grant_ttl_s=4.0, revalidate_interval_s=1.0))
     dev = DevServer()
     ids: Dict[str, Any] = {"devA": "dev_pfe2e_A", "devB": "dev_pfe2e_B"}
     ids["tokA"] = acc.login("pf_e2e_alice", ids["devA"])
@@ -975,10 +974,6 @@ def run_harness(args: argparse.Namespace, temp_parent: Path, r: "redis.Redis[byt
         b.start()
         print(f"[harness] relay={relay.url} dev=127.0.0.1:{dev.port} coreA=:{a.port} pid={a.proc and a.proc.pid} "
               f"coreB=:{b.port} pid={b.proc and b.proc.pid}")
-        for core in cores:
-            rc, out, err = core.cli("pair")
-            check(f"pair: {core.name} explicit one-shot enrollment",
-                  rc == 0 and len(str(out.get("key_id", ""))) == 64, f"{out} {err.strip()}")
         if not args.normal_only:
             s_http_api_untouched(a)
             s_export_policy(a, dev)
@@ -995,12 +990,7 @@ def run_harness(args: argparse.Namespace, temp_parent: Path, r: "redis.Redis[byt
             s_local_logout(b, ids)
             s_grant_isolation(relay, acc, ids)
             s_exporter_offline_and_restart(a, b, dev, ids)
-        rc, out, err = b.cli("unpair")
-        check("unpair: proven device credential revoked", rc == 0 and out.get("revoked") is True,
-              f"{out} {err.strip()}")
-        rc, out, _ = b.cli("ls", "--remote")
-        check("unpair: later relay authentication is default-denied",
-              rc == 1 and out.get("error") == "device_not_paired", str(out))
+            s_server_reload(a, b, relay, dev)
     finally:
         for c in cores:
             try:

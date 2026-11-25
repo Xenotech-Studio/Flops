@@ -32,7 +32,7 @@ backend/
     video_preview_system/ 视频附件 H.264 旁路镜像
     auth_system/          验证码通道（邮箱 / 手机）、鉴权依赖 current_user、transport 公钥、用户与 token 表、access token 读取
     presence_system/      设备在线目录（信标）
-    port_relay_system/    Core 私有端口转发中继（独立进程，同账号已验证设备之间转发回环开发端口）
+    port_relay_system/    Core 私有端口转发中继（内置 server:app，同账号已登记执行端之间转发回环开发端口）
     push_system/          APNs 直连推送
     resource_node_system/ 资源节点（微信 / Ollama 等）接入 hub、LLM 代理、事件
     inbox_system/         侧栏 inbox SSE 的广播槽位（广播本体仍在 server.py）
