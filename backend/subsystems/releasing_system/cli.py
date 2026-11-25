@@ -238,6 +238,12 @@ def _install_bash_script(api_base: str) -> str:
     return tpl.replace("%%API_BASE%%", api_base)
 
 
+def _install_bash_archive_common() -> str:
+    path = Path(__file__).resolve().parent / "templates" / "cli_install.sh"
+    template = path.read_text(encoding="utf-8")
+    return template.split("# BEGIN ARCHIVE INSTALL\n", 1)[1].split("# END ARCHIVE INSTALL", 1)[0]
+
+
 def _shell_single_quote(s: str) -> str:
     """Wrap for use inside bash single-quoted string."""
     return str(s or "").replace("'", "'\\''")
@@ -288,11 +294,7 @@ trap 'rm -f "$TMP"' EXIT
 curl -fSL "$DOWNLOAD_URL" -o "$TMP"
 DEST_PARENT="$HOME/.local/share/flops-cli/versions"
 mkdir -p "$DEST_PARENT"
-rm -rf "$DEST_PARENT/$VERSION"
-mkdir -p "$DEST_PARENT/$VERSION"
-tar -xzf "$TMP" -C "$DEST_PARENT/$VERSION"
-TOP=$(tar -tzf "$TMP" | head -1 | sed 's|/.*||')
-INST_ROOT="$DEST_PARENT/$VERSION/$TOP"
+{_install_bash_archive_common()}
 mkdir -p "$HOME/.local/bin"
 ln -sf "$INST_ROOT/bin/flops" "$HOME/.local/bin/flops"
 echo "Installed Flops CLI to $INST_ROOT"

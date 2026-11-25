@@ -59,11 +59,72 @@ trap 'rm -f "$TMP"' EXIT
 curl -fSL "$PKG_URL" -o "$TMP"
 DEST_PARENT="$HOME/.local/share/flops-cli/versions"
 mkdir -p "$DEST_PARENT"
-rm -rf "$DEST_PARENT/$VERSION"
-mkdir -p "$DEST_PARENT/$VERSION"
-tar -xzf "$TMP" -C "$DEST_PARENT/$VERSION"
-TOP=$(tar -tzf "$TMP" | head -1 | sed 's|/.*||')
-INST_ROOT="$DEST_PARENT/$VERSION/$TOP"
+# BEGIN ARCHIVE INSTALL
+# Use a fresh directory even for a reinstall; never delete an existing version.
+case "$VERSION" in
+  ""|*[!a-zA-Z0-9._-]*|.|..) echo "Invalid release version" >&2; exit 1 ;;
+esac
+INSTALL_DIR=$(mktemp -d "$DEST_PARENT/${VERSION}.XXXXXXXX")
+TOP=$(python3 - "$TMP" "$INSTALL_DIR" "$VARIANT" <<'PY_ARCHIVE'
+import os, pathlib, posixpath, sys, tarfile
+archive, destination, variant = sys.argv[1:]
+root = pathlib.Path(destination).resolve()
+expected = "flops-headless-" + variant
+with tarfile.open(archive, "r:gz") as tar:
+    entries = []
+    names = set()
+    links = set()
+    for member in tar.getmembers():
+        parts = pathlib.PurePosixPath(member.name).parts
+        if member.name.startswith("/") or ".." in parts:
+            raise SystemExit("Unsafe archive path: " + member.name)
+        if any(p == "__MACOSX" or p.startswith("._") for p in parts):
+            continue
+        name = posixpath.normpath(member.name)
+        if name == "." and member.isdir():
+            continue
+        if name.split("/")[0] != expected or name in names:
+            raise SystemExit("Unexpected or duplicate archive entry: " + name)
+        if not (member.isdir() or member.isfile() or member.issym()):
+            raise SystemExit("Unsupported archive entry: " + name)
+        if member.issym():
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(name), member.linkname))
+            if member.linkname.startswith("/") or target.split("/")[0] != expected:
+                raise SystemExit("Non-portable archive symlink: " + name)
+            links.add(name)
+        names.add(name)
+        entries.append((member, name))
+    # Files must not be written through symlink parents (regardless of order).
+    for member, name in entries:
+        if any(str(p) in links for p in pathlib.PurePosixPath(name).parents):
+            raise SystemExit("Archive entry has symlink parent: " + name)
+    # Explicit extraction avoids platform/version-dependent tar extraction filters.
+    for member, name in entries:
+        out = root / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if member.isdir():
+            out.mkdir(exist_ok=True)
+        elif member.isfile():
+            import shutil
+            with tar.extractfile(member) as source, out.open("xb") as target:
+                shutil.copyfileobj(source, target)
+            out.chmod(member.mode & 0o777)
+    for member, name in entries:
+        if member.issym():
+            (root / name).symlink_to(member.linkname)
+    for name in links:
+        try:
+            (root / name).resolve(strict=True).relative_to(root / expected)
+        except (OSError, ValueError, RuntimeError):
+            raise SystemExit("Broken or escaping archive symlink: " + name)
+    entry = root / expected / "bin/flops"
+    if not entry.is_file() or not os.access(entry, os.X_OK):
+        raise SystemExit("Archive is missing executable bin/flops")
+print(expected)
+PY_ARCHIVE
+)
+INST_ROOT="$INSTALL_DIR/$TOP"
+# END ARCHIVE INSTALL
 mkdir -p "$HOME/.local/bin"
 ln -sf "$INST_ROOT/bin/flops" "$HOME/.local/bin/flops"
 echo "Installed Flops CLI ${VERSION} (${CHANNEL}) to $INST_ROOT"
