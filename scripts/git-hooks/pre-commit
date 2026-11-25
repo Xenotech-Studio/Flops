@@ -21,17 +21,7 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# ---------- Windows（Git for Windows / MSYS2）兼容 ----------
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) on_windows=1 ;;
-    *) on_windows=0 ;;
-esac
-if [ "$on_windows" = 1 ]; then
-    # MSYS 默认把 ln -s 退化成整目录复制，复制子模块（含 node_modules）会失败；要求原生软链（需开启开发者模式）。
-    export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"
-    # Windows 上 Python 默认按本地代码页读写文件，检查脚本碰到中文会解码失败。
-    export PYTHONUTF8=1
-fi
+source "$repo_root/scripts/git-hooks/lib/windows_compat.sh"
 
 # ---------- 导出暂存区 ----------
 stage_dir="$(mktemp -d -t flops-precommit.XXXXXX)"
@@ -90,7 +80,7 @@ cd "$stage_dir"
 
 # 先验证数据库隔离；外层也启动独立数据库，防止被检查版本的入口回退时触碰业务库。
 # 沙箱经 unix socket 起临时 redis-server，Windows 上跑不了：本地跳过，由 CI（test-database-isolation.yml）把关。
-if [ "$on_windows" = 1 ]; then
+if [ "$FLOPS_ON_WINDOWS" = 1 ]; then
     echo "! Windows 上跳过测试数据库隔离检查（需要 POSIX + redis-server）；CI 仍会强制检查。"
 elif ! FLOPS_CHECK_ROOT="$stage_dir" python3 "$repo_root/scripts/check_test_database_isolation.py"; then
     echo "✗ 测试数据库隔离检查未通过，提交被拦截。"

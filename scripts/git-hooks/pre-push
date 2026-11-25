@@ -9,6 +9,7 @@ set -u
 ZERO=0000000000000000000000000000000000000000
 CI=0; [ "${1:-}" = "--ci" ] && CI=1
 TOP="$(git rev-parse --show-toplevel)"
+source "$TOP/scripts/git-hooks/lib/windows_compat.sh"
 PUSH_STDIN=''
 cleanup_push_stdin() { [ -z "$PUSH_STDIN" ] || rm -f "$PUSH_STDIN"; }
 if [ "$CI" -eq 0 ]; then
