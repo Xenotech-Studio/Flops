@@ -26,6 +26,8 @@ Python 子进程通过测试专用的 `sitecustomize` 继承连接防护，加�
 
 本地提交钩子和 CI 的 `test database isolation` 检查都运行
 `python scripts/check_test_database_isolation.py`；检查入口本身也启动隔离环境。
+临时 Redis 走 unix socket，Windows（Git for Windows）上的提交钩子会跳过这道检查，
+由 CI 把关；需要在 Windows 上验证时到 WSL 或 POSIX 机器上运行。
 CI 在每次 push 和 pull request 中运行，用临时
 哨兵数据库验证原有内容不变，包括收集顺序、继承错误路径、直接连接、别名路径、
 连接池、子进程及缺少 Redis 时的拒绝行为。新 checkout 会从 Git 获得全部防护。
