@@ -11322,6 +11322,7 @@ _executor_ws_connections: Dict[Tuple[str, str], WebSocket] = {}
 # ws_executor 把每条回传交 link.receive，_send_run_tool_and_wait_stream 经 link.dispatch 派发。
 # request_id -> asyncio.Future（等待 set_device_name_ack）
 _executor_set_name_pending: Dict[str, "asyncio.Future[Any]"] = {}
+_portfwd_control_pending: Dict[str, Tuple[str, str, "asyncio.Future[Any]"]] = {}
 _executor_ws_lock = asyncio.Lock()
 
 # -------------------- Interactive Terminal: 浏览器 xterm.js ↔ 云端中继 ↔ 执行端 PTY --------------------
@@ -12453,6 +12454,12 @@ async def ws_executor(websocket: WebSocket):
         while True:
             raw = await websocket.receive_text()
             data: Dict[str, Any] = json.loads(raw) if isinstance(raw, str) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+            if data.get("type") == "portfwd_control_result":
+                req_id = str(data.get("request_id") or "").strip()
+                pending = _portfwd_control_pending.get(req_id)
+                if pending and pending[0] == user_id and pending[1] == device_id and not pending[2].done():
+                    pending[2].set_result(dict(data))
+                continue
             if data.get("type") == "set_device_name_ack":
                 req_id = (data.get("request_id") or "").strip()
                 if req_id:
@@ -12816,6 +12823,82 @@ async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict
         return False
 
 
+@app.websocket("/api/ws/port-control")
+async def ws_port_control(websocket: WebSocket):
+    """同账号设备的窄端口控制面：status/export/revoke，经已认证 executor 转发。"""
+    if websocket.headers.get("origin"):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    req_id = ""
+    try:
+        raw = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        msg: Dict[str, Any] = json.loads(raw)
+        token = str(msg.get("access_token") or "").strip()
+        target = str(msg.get("device_id") or "").strip()
+        op = str(msg.get("op") or "").strip()
+        user_id = get_user_id_from_token(token, websocket.app.state.redis_user) if token else None
+        if not user_id:
+            await websocket.send_json({"ok": False, "error": "invalid_token"})
+            return
+        if not target or len(target) > 128 or _xshare.is_shared_id(target):
+            await websocket.send_json({"ok": False, "error": "bad_device"})
+            return
+        if op not in {"status", "export", "revoke"}:
+            await websocket.send_json({"ok": False, "error": "unknown_op"})
+            return
+        record_raw = redis_client_user.get(f"local_executor:{user_id}:{target}") if redis_client_user else None
+        try:
+            record: Dict[str, Any] = json.loads(record_raw) if record_raw else {}
+        except (TypeError, ValueError):
+            record = {}
+        if record.get("user_id") != user_id or record.get("device_id") != target:
+            await websocket.send_json({"ok": False, "error": "device_not_found"})
+            return
+        if "executor.portfwd.control.v1" not in (record.get("capabilities") or []):
+            await websocket.send_json({"ok": False, "error": "unsupported"})
+            return
+        if op == "export":
+            port = msg.get("port")
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                await websocket.send_json({"ok": False, "error": "bad_port"})
+                return
+        elif op == "revoke" and not str(msg.get("id") or "").strip():
+            await websocket.send_json({"ok": False, "error": "bad_id"})
+            return
+        req_id = secrets.token_urlsafe(18)
+        fut: "asyncio.Future[Any]" = asyncio.get_running_loop().create_future()
+        _portfwd_control_pending[req_id] = (user_id, target, fut)
+        async with _executor_ws_lock:
+            executor = _executor_ws_connections.get((user_id, target))
+        if executor is None:
+            await websocket.send_json({"ok": False, "error": "device_offline"})
+            return
+        payload: Dict[str, Any] = {"type": "portfwd_control", "request_id": req_id, "op": op}
+        if op == "export":
+            payload.update({"port": msg["port"], "name": str(msg.get("name") or "")[:64]})
+        elif op == "revoke":
+            payload["id"] = str(msg.get("id") or "")[:64]
+        await executor.send_json(payload)
+        try:
+            reply = await asyncio.wait_for(fut, timeout=12)
+        except asyncio.TimeoutError:
+            await websocket.send_json({"ok": False, "error": "executor_timeout"})
+            return
+        await websocket.send_json({k: v for k, v in dict(reply).items()
+                                   if k not in {"type", "request_id"}})
+    except Exception:
+        try:
+            await websocket.send_json({"ok": False, "error": "control_failed"})
+        except Exception:
+            pass
+    finally:
+        if req_id:
+            _portfwd_control_pending.pop(req_id, None)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 def _terminal_enqueue(client: Dict[str, Any], line: str) -> None:
     """把已序列化的一帧塞进某客户端的外送队列；满了就丢它自己这一帧（不阻塞、不影响其它客户端）。"""
     try:

@@ -1,8 +1,7 @@
 """中继的唯一端点：``WS /portfwd/v1/session``。
 
 薄层：读 hello、交给 hub 认证与注册、把收到的帧转给 hub。hub 实例挂在
-``app.state.port_relay_hub``（service.create_app 在启动时放进去）——这个 router 只在
-独立中继进程里装配，**不** include 进主 server.py。
+``app.state.port_relay_hub``（service.install 在主服务启动时放进去）。
 """
 from __future__ import annotations
 

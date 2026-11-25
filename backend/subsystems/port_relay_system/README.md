@@ -30,6 +30,10 @@
 注册或冒用 device_id。此限制属于整个执行端系统，未来统一治理。本子系统不新增、更改或暗示
 更强的设备身份保证，也不允许跨账号列出或导入 export。
 
+Desktop 的设备级管理只经主服务 `/api/ws/port-control` 下发到已认证 executor。服务端逐次核对
+账号、原始 `device_id`、在线连接与能力位，只允许显式的 `status`、单端口 `export` 和指定导出
+`revoke`；查看状态不会创建导出，也不接受地址、网段或代理规则。
+
 依赖：infra（redis_types）、subsystems.user_system。中继不写专属身份键。
 
 测试：`backend/tests/test_port_relay.py`（隔离 Redis）。在 Linux 或 WSL 可运行
