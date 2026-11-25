@@ -1,3 +1,4 @@
+import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeProviderActivity, decryptProviderDisplay } from '../utils/providerActivity.js';
 import { resetSteeredAttempt } from '../utils/steerAttempt';
 import { injectionBlocks, reconcileInjections, upsertInjection } from "../utils/injectionIdentity.mjs";
@@ -2125,7 +2126,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     const seq = Math.floor(Number(payload?.seq));
     if (!hydrate && (!Number.isFinite(seq) || seq <= cowriterLayoutSeqRef.current)) return hydrateDone();
-    const layout = payload?.layout;
+    const layout = normalizeCocoderLayout(payload?.layout);
     if (!layout || typeof layout !== 'object') return hydrateDone();
     // 服务端 cowriter_layout 已改 per-mode 分桶（无 layout_mode 字段，各 mode 一个子对象）：
     //   - 单槽 delta（带 layout_mode，如工具驱动 SSE）：只更新该 mode，不动其它 mode 的本地态。

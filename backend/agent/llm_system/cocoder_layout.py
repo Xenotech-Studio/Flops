@@ -22,6 +22,8 @@
 """
 from __future__ import annotations
 
+from agent.tools.cocoder_identity import encode_identity, normalize_slot
+
 import logging
 import re
 from typing import Any, Dict, List, Optional, cast
@@ -110,12 +112,12 @@ def apply_cocoder_layout_after_terminal_open(
     cocoder = bucket.get("cocoder")
     if not isinstance(cocoder, dict) or not cocoder:
         return None
-    cocoder = cast(Dict[str, Any], cocoder)
+    cocoder = normalize_slot(cast(Dict[str, Any], cocoder))
     if not _strs(cocoder.get("project_ids")):
         # 没有工作区根 → 客户端会把 open_files 整个丢掉（见模块头），推了也白推。
         return None
 
-    key = f"{_TERM_PREFIX}{device_id}:{term_id}"
+    key = _TERM_PREFIX + encode_identity(device_id, term_id)
     open_files = _strs(cocoder.get("open_files"))
     if any(_bare_term_key(x) == key for x in open_files):
         return None  # 已经在里面了（重放/重试），不重复加也不白发一帧
@@ -182,8 +184,8 @@ def apply_cocoder_layout_after_terminal_close(
     cocoder = bucket.get("cocoder")
     if not isinstance(cocoder, dict) or not cocoder:
         return None
-    cocoder = cast(Dict[str, Any], cocoder)
-    key = f"{_TERM_PREFIX}{device_id}:{term_id}"
+    cocoder = normalize_slot(cast(Dict[str, Any], cocoder))
+    key = _TERM_PREFIX + encode_identity(device_id, term_id)
     open_files = _strs(cocoder.get("open_files"))
     kept = [x for x in open_files if _bare_term_key(x) != key]
     if len(kept) == len(open_files):

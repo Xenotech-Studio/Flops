@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 logger = logging.getLogger(__name__)
 
 from agent.tools.tool_defs import LOCAL_EXECUTOR_ONLINE_WINDOW_SECONDS
-from agent.tools.executor_sharing import list_shared_devices
+from agent.tools.executor_sharing import is_shared_id, list_shared_devices
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
@@ -186,6 +186,12 @@ def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
         did = str(ex.get("device_id") or "").strip()
         if did == raw:
             return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_exact"}
+
+    # A public shared ID is an identity, never a fuzzy selector. After revoke,
+    # matching a remaining owner's prefix could silently route to another device.
+    if is_shared_id(raw):
+        return {"ok": False, "reason": "not_registered", "requested": raw,
+                "available_device_ids": all_ids, "available_device_names": all_names}
 
     norm_raw = _normalize_executor_token(raw)
 

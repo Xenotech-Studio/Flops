@@ -13,11 +13,10 @@
      "expanded_keys": [...], "safe_mode": bool}
 
 其中 ``open_files`` 是一条**复合字符串通道**（服务端不认新字段，客户端只好把三类 tab 混在一起
-落库），三种前缀各有编码（前端事实源：``FlopsDesktop/src/lib/cocoderFs.js`` 的 ``rootIdFor`` /
-``cocoderGitTab.js`` / ``cocoderTerminal.js``）：
+落库），三种前缀各有编码（前端事实源：``FlopsDesktop/src/cocoder-ui-core/lib/cocoderIdentity.js``，
+根、Git、磁盘透镜与终端共用）：
 
-* 文件 tab：``{deviceId}:{absPath}``——与 ``project_ids`` 里的 root id 同构；deviceId 不含冒号，
-  故按**首个**冒号切分即可（Windows 盘符 ``C:\\`` 落在 path 侧，不会切错）。
+* 文件 tab：``{deviceId}:{absPath}``——与 ``project_ids`` 里的 root id 同构；设备部分使用版本化转义，兼容旧自有设备及共享布局。
 * Git tab：``git:{deviceId}:{absPath}``——文件 key 多一层 ``git:`` 前缀；与文件 tab 同住一条 tab 栏，
   因此它也可能是 ``active_file``。
 * 终端：``term:{deviceId}:{termId}||{name}``——住底部终端面板（与 tab 栏分开），``active_term``
@@ -25,6 +24,7 @@
 """
 from __future__ import annotations
 
+from agent.tools.cocoder_identity import decode_identity, encode_identity, normalize_slot
 from infra import redis_clients
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
@@ -48,19 +48,15 @@ def _split_device_and_path(s: str) -> Optional[Tuple[str, str]]:
 
     严格版，用于 git / term 前缀（对齐前端 parseGitTabKey / parseTerminalKey 的 ``i <= 0 → null``）。
     """
-    i = s.find(":")
-    if i <= 0:
-        return None
-    device_id, path = s[:i], s[i + 1:]
-    if not path:
+    device_id, path = decode_identity(s)
+    if not device_id or not path:
         return None
     return device_id, path
 
 
 def _parse_root(raw: str) -> Optional[Dict[str, str]]:
     """root id / 文件 key → ``{device_id, path}``（对齐前端 parseRootId：无冒号则 deviceId 为空）。"""
-    i = raw.find(":")
-    device_id, path = ("", raw) if i < 0 else (raw[:i], raw[i + 1:])
+    device_id, path = decode_identity(raw)
     if not path:
         return None
     return {"device_id": device_id, "path": path}
@@ -88,7 +84,7 @@ def _parse_terminal(raw: str) -> Optional[Dict[str, str]]:
         "device_id": device_id,
         "term_id": term_id,
         "name": name,
-        "_bare": f"{_TERM_PREFIX}{device_id}:{term_id}",
+        "_bare": _TERM_PREFIX + encode_identity(device_id, term_id),
     }
 
 
@@ -104,11 +100,12 @@ def cocoder_workspace_state_from_bucket(bucket: Dict[str, Any]) -> Dict[str, Any
             "roots": [],
             "open_files": [],
             "git_tabs": [],
+            "lens_tabs": [],
             "terminals": [],
             "safe_mode": False,
             "message": "本对话当前没有打开的 Cocoder 工作区（用户未在客户端右侧打开代码工作区，或已全部关闭）。",
         }
-    cocoder = cast(Dict[str, Any], cocoder_raw)
+    cocoder = normalize_slot(cast(Dict[str, Any], cocoder_raw))
 
     def _strs(key: str) -> List[str]:
         raw = cocoder.get(key)
@@ -131,8 +128,17 @@ def cocoder_workspace_state_from_bucket(bucket: Dict[str, Any]) -> Dict[str, Any
 
     open_files: List[Dict[str, Any]] = []
     git_tabs: List[Dict[str, Any]] = []
+    lens_tabs: List[Dict[str, Any]] = []
     terminals: List[Dict[str, Any]] = []
     for raw in _strs("open_files"):
+        if raw.startswith("pref:"):
+            continue
+        if raw.startswith(("lens:", "lensp:")):
+            pending = raw.startswith("lensp:")
+            parsed = _split_device_and_path(raw[6 if pending else 5:])
+            if parsed:
+                lens_tabs.append({"device_id": parsed[0], "path": parsed[1], "pending": pending, "active": raw == active_file})
+            continue
         if raw.startswith(_TERM_PREFIX):
             t = _parse_terminal(raw)
             if t is None:
@@ -172,6 +178,7 @@ def cocoder_workspace_state_from_bucket(bucket: Dict[str, Any]) -> Dict[str, Any
         "roots": roots,
         "open_files": open_files,
         "git_tabs": git_tabs,
+        "lens_tabs": lens_tabs,
         "terminals": terminals,
         # 保护模式：开启后前端**停自动保存** → 用户编辑器里的内容可能与磁盘上的文件不一致。
         "safe_mode": bool(cocoder.get("safe_mode")),
