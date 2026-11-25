@@ -383,33 +383,69 @@ def _preserved_compactions(
     return kept
 
 
-def _verified_active_compaction(
+def _verified_fork_compaction(
     source_meta: Dict[str, Any], source_messages: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Retain only the source's currently verified active archive.
+    """Select the newest authenticated checkpoint whose prefix survived trimming.
 
-    A historical archive without a current generation is deliberately not
-    adopted by context policy.  Checking the source generation here also
-    turns a concurrent rewrite into a safe no-summary fork rather than a
-    child that trusts a summary from a different source revision.
+    Validate each boundary independently: a later source edit or missing archive
+    must not hide an earlier exact checkpoint. Archives alone are not evidence.
+    The captured source generation limits selection even if a concurrent writer
+    publishes newer archives after the message snapshot was read.
     """
-    state = source_meta.get("context_projection_state_v1")
-    active_id = source_meta.get("active_context_summary_id")
-    if not isinstance(state, dict) or not isinstance(active_id, str) or not active_id:
+    from flops_agent.engine import stable_compaction as stable
+
+    state = source_meta.get(stable.STATE_KEY)
+    if not isinstance(state, dict):
         return []
     state = cast(Dict[str, Any], state)
-    try:
-        from flops_agent.engine import stable_compaction as stable
-        if (state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS
-                or state.get("active_summary_id") != active_id):
-            return []
-        if stable.check_history(state, source_messages).status not in ("match", "tail_rewritten"):
-            return []
-    except Exception:
+    if state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS:
         return []
-    return [record for record in candidates if record.get("id") == active_id
-            and record.get("covers_exclusive_end") == state.get("tail_start")]
+    active_id = state.get("active_summary_id")
+    limit = state.get("tail_start")
+    if (not isinstance(active_id, str) or not active_id
+            or source_meta.get("active_context_summary_id") != active_id
+            or not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+        return []
+    try:
+        field = stable.identity_field_of(state)
+    except stable.ProjectionFailure:
+        return []
+    if field is not None and field != "_msg_id":
+        return []
+
+    raw_checkpoints = state.get("summary_checkpoints")
+    checkpoints: List[Dict[str, Any]] = [
+        dict(cast(Dict[str, Any], cp)) for cp in cast(List[Any], raw_checkpoints)
+        if isinstance(cp, dict)
+    ] if isinstance(raw_checkpoints, list) else []
+    checkpoints.append({"summary_id": active_id, "covers_exclusive_end": limit,
+                        "prefix_sha256": state.get("prefix_history_sha256")})
+    checkpoints = [cp for cp in checkpoints
+                   if isinstance(cp.get("covers_exclusive_end"), int)
+                   and not isinstance(cp["covers_exclusive_end"], bool)
+                   and 0 < cp["covers_exclusive_end"] <= min(limit, len(source_messages))]
+    # A missing identity cannot authenticate any prefix containing that message.
+    identified_end = next((i for i, message in enumerate(source_messages)
+                           if field and stable.message_identity(message, field) is None),
+                          len(source_messages))
+    checkpoints = [cp for cp in checkpoints if cp["covers_exclusive_end"] <= identified_end]
+    digests = stable.chain_digests_at(
+        source_messages, [cp["covers_exclusive_end"] for cp in checkpoints], identity_field=field,
+    )
+    for cp in sorted(checkpoints, key=lambda cp: cp["covers_exclusive_end"], reverse=True):
+        end = cp["covers_exclusive_end"]
+        if digests.get(end) != cp.get("prefix_sha256"):
+            continue
+        for record in candidates:
+            if (record.get("id") == cp.get("summary_id")
+                    and isinstance(record.get("id"), str) and record["id"]
+                    and record.get("covers_exclusive_end") == end
+                    and isinstance(record.get("summary_text"), str)
+                    and record["summary_text"].strip()):
+                return [dict(record)]
+    return []
 
 
 def _encrypt_plaintext_messages(
@@ -653,7 +689,18 @@ def fork_conversation(
         k_parent or b"", k_child or b"",
     ) if src_encrypted else {}
 
+    # Validate before transport metadata is rekeyed; compare the actual trimmed
+    # source view, never a view mutated along with the source through aliases.
+    preserved_compactions = _preserved_compactions(
+        plaintext_messages, trimmed_plain, src_compactions
+    )
+    selected_compactions = _verified_fork_compaction(
+        src_meta, plaintext_messages, preserved_compactions
+    )
+
     if src_encrypted:
+        from copy import deepcopy
+        trimmed_plain = deepcopy(trimmed_plain)
         from agent.llm_system.responses_metadata import rekey_history
         for message in trimmed_plain:
             rekey_history(message, user_id=user_id, old_key=k_parent or b"", new_key=k_child or b"")
@@ -666,16 +713,8 @@ def fork_conversation(
     )
     final_messages = transcrypted_messages
 
-    # A summary remains valid only if its whole covered prefix was copied
-    # without a trim/rewrite.  This handles forks immediately before, inside,
-    # and after a compaction boundary without borrowing information beyond the
-    # child's own history.
-    preserved_compactions = _preserved_compactions(
-        plaintext_messages, trimmed_plain, src_compactions
-    )
     transcrypted_compactions = _transcrypt_compactions(
-        _verified_active_compaction(src_meta, plaintext_messages, preserved_compactions),
-        k_parent or b"", k_child or b"", src_encrypted,
+        selected_compactions, k_parent or b"", k_child or b"", src_encrypted,
     )
 
     # 构造 child meta
@@ -698,9 +737,9 @@ def fork_conversation(
     # pointer is immediately adopted into a fresh child generation below: it
     # receives the child's new message ids and owns its own validation chain
     # rather than trusting the parent's state.
-    copied_summary_ids = {record.get("id") for record in transcrypted_compactions}
-    active_summary_id = child_meta.get("active_context_summary_id")
-    if active_summary_id not in copied_summary_ids:
+    if transcrypted_compactions:
+        child_meta["active_context_summary_id"] = transcrypted_compactions[0]["id"]
+    else:
         child_meta.pop("active_context_summary_id", None)
 
     # title

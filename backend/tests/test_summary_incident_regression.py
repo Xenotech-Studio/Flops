@@ -262,7 +262,7 @@ def test_formal_continue_api_summary_reload_project_and_edit(env, monkeypatch, e
 
 @pytest.mark.parametrize('invalid', ['legacy-version', 'active-pointer', 'coverage'])
 def test_fork_rejects_unverified_or_inconsistent_summary(env, invalid):
-    from agent.conversation_system.fork import _verified_active_compaction
+    from agent.conversation_system.fork import _verified_fork_compaction
     from dataclasses import asdict
     c = Conv(env, rounds(8))
     assert c.compact().startswith('ok:')
@@ -275,7 +275,7 @@ def test_fork_rejects_unverified_or_inconsistent_summary(env, invalid):
         meta[stable.STATE_KEY]['active_summary_id'] = 'different-summary'
     else:
         records[0]['covers_exclusive_end'] += 1
-    assert _verified_active_compaction(meta, c.reloaded(), records) == []
+    assert _verified_fork_compaction(meta, c.reloaded(), records) == []
 
 
 @pytest.mark.parametrize('zone', ['UTC', 'Asia/Shanghai', 'America/Los_Angeles'])
