@@ -1815,9 +1815,9 @@ export default function ConversationList({
             strokeLinecap="round"
             strokeLinejoin="round"
             role="img"
-            aria-label="后台任务运行中"
+            aria-label="有未完成后台任务"
           >
-            <title>后台任务运行中</title>
+            <title>有未完成后台任务</title>
             <circle cx="12" cy="12" r="9" />
             <polyline points="12 7 12 12 15 14" />
           </svg>

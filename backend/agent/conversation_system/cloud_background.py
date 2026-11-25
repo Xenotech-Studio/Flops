@@ -83,7 +83,22 @@ def update_result(r: Any, user: str, child: str, revision: str, patch: dict[str,
     return _update(r, user, child, change)
 
 
-def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, Any]], bool] | None = None) -> dict[str, dict[str, Any]]:
+def input_work_state(counts: dict[str, int], live: bool) -> dict[str, Any]:
+    """Real execution takes precedence over other inputs blocked on client keys."""
+    waiting = counts.get('waiting_key', 0)
+    if live:
+        status = 'running'
+    elif counts.get('pending', 0):
+        status = 'queued'
+    elif waiting:
+        status = 'waiting_key'
+    else:
+        return {}
+    return {'status': status, 'waiting_key_count': waiting}
+
+
+def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, Any]], bool] | None = None,
+                       work_state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """Only authorized accepted waits; encrypted titles never leave storage here."""
     out: dict[str, dict[str, Any]] = {}
     for rec in list_subagent_sessions(r, user, running=True, limit=100000):
@@ -92,6 +107,9 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
         child = str(rec['session_id'])
         meta: dict[str, Any] = json.loads(r.get(f'conversation:{user}:{child}') or '{}')
         if not meta or (is_busy is not None and not is_busy(child, meta)):
+            continue
+        state = work_state(child, meta) if work_state else {'status': 'waiting_notification'}
+        if not state:
             continue
         waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}
         # Read-only compatibility for an in-flight native delegation created before
@@ -111,6 +129,6 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
                 'kind': 'flops_conversation', 'conversationId': child,
                 'agent_type': rec['kind'],
                 'description': (str(meta.get('title') or '') if not meta.get('encrypted') else '') or ('Grok · X 研究' if rec['kind'] == 'grok' else 'Flops 对话（标题不可用）'),
-                'status': 'waiting_notification', 'startedAt': wait.get('started_at'),
+                **state, 'startedAt': wait.get('started_at'),
             }
     return out

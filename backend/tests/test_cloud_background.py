@@ -20,6 +20,7 @@ def setup(product, monkeypatch):
     monkeypatch.setattr(server, '_spawn_send_queue_drain_run', AsyncMock())
     monkeypatch.setattr(server, 'push_send_queue_item', lambda *a: None)
     monkeypatch.setattr(server, 'send_queue_count', lambda *a: 0)
+    monkeypatch.setattr(inbound, 'pending_counts', lambda uid, cid: {'pending': server.send_queue_count(uid, cid)})
     monkeypatch.setattr(server, '_stash_spawner_keys_for_subagent', lambda *a, **k: False)
     monkeypatch.setattr(server, '_inbox_sse_broadcast_line', AsyncMock())
     return server, r, user

@@ -200,10 +200,21 @@ The terminal reference also freezes the notification wait revision at run cleara
 Replays must never infer that revision from the current subagent session: a later
 delegation may already own it. Legacy references without a revision cannot retire a
 versioned wait. Notification delivery and actual execution are separate: the inbox
-cloud-task projection requires queued or live work and rechecks those facts every
+cloud-task projection requires accepted pending input or live work and rechecks those facts every
 25 seconds, including on otherwise busy SSE connections. This reconciliation only
 replaces the cloud UI collection; it does not mutate task records, replay messages,
 or affect executor tasks. Reconnect snapshots use the same projection.
+
+The projection reads only input state counts. A live run takes precedence (`running`),
+then deliverable input (`queued`), then inputs blocked on client keys (`waiting_key`).
+`waiting_key_count` is the number of blocked inputs, not another task count. The existing
+badge counts one outstanding task per target and parent, including recoverable blocked
+work; multiple inputs do not create extra tasks. Clients show 等待解锁, the blocked count,
+and instructions to open the target conversation and unlock it and its bound Agent.
+Client key authorization and delivery retain their existing gates. Polling never supplies
+keys, drains inputs, fabricates completion, or relaxes completion revision checks, including
+for legacy references. When keys become available, the next live-run/queue snapshot updates
+the same task identity. Executor tasks and other agent kinds retain their own lifecycle.
 
 # 稳定工具投影与压缩代际
 

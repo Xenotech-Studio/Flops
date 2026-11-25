@@ -152,6 +152,15 @@ def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
     return [{**json.loads(r['payload']), **receipt(r), 'id':r['client_msg_id']} for r in rows]
 
 
+def pending_counts(user_id: str, conversation_id: str) -> dict[str, int]:
+    """Read only state counts, without loading ciphertext, bodies or key errors."""
+    init_schema()
+    return {row['state']: row['count'] for row in get_conn().execute(
+        """SELECT state, COUNT(*) AS count FROM conversation_inbound
+        WHERE user_id=? AND conversation_id=? AND state IN ('pending','waiting_key')
+        GROUP BY state""", (user_id, conversation_id))}
+
+
 def delivered_for_run(user_id: str, conversation_id: str, run_id: str) -> dict[str, Any] | None:
     """Last input actually admitted by this run, excluding rewound/orphan history.
 

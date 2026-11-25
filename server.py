@@ -1193,11 +1193,11 @@ from agent.conversation_system import cloud_background
 
 
 def _cloud_background_projection(user_id: str) -> Dict[str, Dict[str, Any]]:
-    # Pending notifications alone cannot make a dead/idle conversation look running.
-    # The existing queue and runtime remain the authority for actual work.
+    # Projection only: preserve blocked input and prefer real execution.
     return cloud_background.waiting_projection(
         redis_client_user, user_id,
-        is_busy=lambda cid, meta: send_queue_count(user_id, cid) > 0 or _chat_v2_run_is_live(meta.get("active_chat_v2_run_id")),
+        work_state=lambda cid, meta: cloud_background.input_work_state(
+            _inbound.pending_counts(user_id, cid), _chat_v2_run_is_live(meta.get("active_chat_v2_run_id"))),
     )
 
 
