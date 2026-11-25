@@ -23,7 +23,10 @@ _private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     serialization.NoEncryption()))
 (_key_dir / "dad2026_pub.pem").write_bytes(_private.public_key().public_bytes(
     serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
-config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(_key_dir / "transport.priv")
+# 只在本机没配真实路径时补一把一次性 key（同 test_fork）。无条件覆写会在 server
+# 已被先前测试导入后把 config 与进程内 TRANSPORT_KEY 撕裂，test_transport_key 随之挂。
+if not getattr(config, "FLOPS_TRANSPORT_PRIVATE_KEY_PATH", None):
+    config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(_key_dir / "transport.priv")
 os.environ["FLOPS_DAD2026_KEY_DIR"] = str(_key_dir)
 
 import server  # noqa: E402
