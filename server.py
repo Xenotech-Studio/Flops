@@ -15607,9 +15607,14 @@ async def continue_conversation(
     # Enrichment failure must not undo a durable fork or expose decrypted history.
     try:
         from agent.conversation_system.fork_usage import initialize_fork_usage
+        from agent.conversation_system.request_keys import unwrap_key
+        _fork_agent_key = unwrap_key(
+            body.get("k_agent_wire"), label="K_agent",
+            decrypt=lambda ciphertext: decrypt_with_transport_priv(TRANSPORT_KEY, ciphertext),
+        ) if body.get("k_agent_wire") else None
         await initialize_fork_usage(
             runtime=runtime, redis=redis_client_user, user_id=user_id,
-            conversation_id=new_cid, child_key=k_child_bytes,
+            conversation_id=new_cid, child_key=k_child_bytes, agent_key=_fork_agent_key,
             model_id=get_conversation_model(user_id, result["meta"]) or str(result["meta"].get("model") or ""),
         )
     except Exception as exc:
@@ -15640,6 +15645,49 @@ async def continue_conversation(
         json.dumps, conversation, ensure_ascii=False, separators=(",", ":")
     )
     return Response(content=_content, media_type="application/json")
+
+
+@app.post("/api/conversations/{conversation_id}/context-usage")
+async def preview_fork_context_usage(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Read-only, key-bearing estimate for an existing fork; never starts a run."""
+    from agent.conversation_system.fork_usage import initialize_fork_usage
+    from agent.conversation_system.context_usage import context_usage_for_api
+    from agent.conversation_system.request_keys import unwrap_key
+    from agent.conversation_system.data import context_usage_boundary
+
+    meta = await asyncio.to_thread(hybrid_store.load_conversation_meta, redis_client_user,
+                                   user_id, conversation_id, include_summaries=False)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if not meta.get("forked_from"):
+        raise HTTPException(status_code=400, detail="Context preview requires a fork")
+    model = get_conversation_model(user_id, meta) or str(meta.get("model") or "")
+    usage = None
+    try:
+        def optional_key(field: str, label: str) -> Optional[bytes]:
+            return unwrap_key(body[field], label=label, decrypt=lambda ciphertext:
+                              decrypt_with_transport_priv(TRANSPORT_KEY, ciphertext)) if body.get(field) else None
+        usage = await initialize_fork_usage(
+            runtime=runtime, redis=redis_client_user, user_id=user_id,
+            conversation_id=conversation_id, model_id=model,
+            child_key=optional_key("k_conv_wire", "K_conv"),
+            agent_key=optional_key("k_agent_wire", "K_agent"), persist=False,
+        )
+    except Exception as exc:
+        logger.warning("fork context preview unavailable (%s)", type(exc).__name__)
+    if usage is None:
+        boundary = await asyncio.to_thread(context_usage_boundary.load, user_id, conversation_id)
+        if boundary is not None:
+            meta["message_count"] = boundary["message_count"]
+            meta["messages"] = [{"_msg_id": boundary["last_message_id"]}] if boundary["last_message_id"] else []
+        usage = context_usage_for_api(meta, user_id=user_id, conversation_id=conversation_id,
+                                      selected_model_id=model, snapshot={})
+        usage["reason"] = "fork_preview_unavailable"
+    return {"context_usage": usage}
 
 
 def _slim_client_context_for_conversation_list(cc: Any) -> Optional[Dict[str, Any]]:
