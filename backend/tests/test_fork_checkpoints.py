@@ -44,7 +44,7 @@ def _fork_fixture(env, source):
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
-def test_fork_falls_back_before_orphan_trim(env, encrypted):
+def test_fork_preserves_covered_orphan_and_latest_summary(env, encrypted):
     source = Conv(env, rounds(12), encrypted=encrypted)
     assert source.compact().startswith("ok:")
     first_state, first = source.state()
@@ -59,10 +59,10 @@ def test_fork_falls_back_before_orphan_trim(env, encrypted):
     assert len(state["summary_checkpoints"]) == 2
     result, key = _fork_fixture(env, source)
     child_state, archive = persistence.load(UID, result["id"])
-    assert archive is not None and archive.id == first.id
-    assert child_state["tail_start"] == first.covers_exclusive_end
+    assert archive is not None and archive.id == active.id
+    assert child_state["tail_start"] == active.covers_exclusive_end
     assert child_state["prefix_history_sha256"] != first_state["prefix_history_sha256"]
-    assert result["meta"]["active_context_summary_id"] == first.id
+    assert result["meta"]["active_context_summary_id"] == active.id
     assert len(hybrid_store.list_conv_compactions(result["id"])) == 1
 
 
@@ -203,7 +203,7 @@ def test_fork_concurrent_prefix_edit_rejects_stale_generation(env, monkeypatch):
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
-def test_formal_continue_api_falls_back_and_continues(env, encrypted, monkeypatch, tmp_path):
+def test_formal_continue_api_preserves_covered_history_and_continues(env, encrypted, monkeypatch, tmp_path):
     # The unrelated demo route requires import-time RSA keys; use disposable keys.
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -220,7 +220,6 @@ def test_formal_continue_api_falls_back_and_continues(env, encrypted, monkeypatc
 
     source = Conv(env, rounds(12), encrypted=encrypted)
     assert source.compact().startswith("ok:")
-    first = source.state()[1]
     session = source.load_session()
     session.append({"role": "tool", "tool_call_id": "orphan", "content": "discard"})
     for message in rounds(12, start=12):
@@ -250,8 +249,8 @@ def test_formal_continue_api_falls_back_and_continues(env, encrypted, monkeypatc
             return response.json()
 
     child = asyncio.run(request())
-    assert child["active_context_summary_id"] == first.id
-    assert len(child["messages"]) == 96
+    assert child["active_context_summary_id"] == source_state[1].id
+    assert len(child["messages"]) == 97
     token = set_active_kconv(child_key) if child_key else None
     try:
         child = hybrid_store.load_merged_conversation(env.r, UID, child["id"])
@@ -260,9 +259,9 @@ def test_formal_continue_api_falls_back_and_continues(env, encrypted, monkeypatc
         child = hybrid_store.load_merged_conversation(env.r, UID, child["id"])
         context_policy.ensure(UID, child["id"], child, MODEL)
         projection = context_policy.project(child, fixed_overhead_tokens=0, format_metadata=lambda _: "")
-        assert projection.tail_start == first.covers_exclusive_end
-        assert any("Synthetic summary number 1" in str(m.get("content")) for m in projection.messages)
-        assert not any("Synthetic summary number 2" in str(m.get("content")) for m in projection.messages)
+        assert projection.tail_start == source_state[1].covers_exclusive_end
+        assert not any("Synthetic summary number 1" in str(m.get("content")) for m in projection.messages)
+        assert any("Synthetic summary number 2" in str(m.get("content")) for m in projection.messages)
         assert projection.messages[-1]["content"] == "new child followup"
     finally:
         if token is not None:
@@ -353,3 +352,96 @@ def test_encrypted_native_history_rekey_follows_source_validation(env, version):
     finally:
         clear_active_kconv(token)
     assert source.reloaded()[3] == before
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("orphan", ["assistant", "tool", "partial"])
+def test_early_orphan_before_every_checkpoint_is_preserved(env, encrypted, running, orphan):
+    from agent.conversation_system.message_crypto import decrypt_message_for_use
+    from agent.conversation_system.store import save_merged_conversation
+
+    messages = rounds(80)
+    call = {"id": "early-unanswered", "type": "function",
+            "function": {"name": "synthetic_tool", "arguments": "{}"}}
+    if orphan == "tool":
+        messages[246] = {"role": "tool", "tool_call_id": "missing-call", "content": "covered orphan"}
+    else:
+        messages[245]["tool_calls"].append(call)
+        if orphan == "assistant":
+            messages[245]["tool_calls"] = [call]
+    source = Conv(env, messages, encrypted=encrypted)
+    assert source.compact().startswith("ok:")
+    before_state = source.state()
+    assert before_state[0]["tail_start"] > 246
+    session = source.load_session()
+    session.append({"role": "tool", "tool_call_id": "call-0", "content": "tail result without visible call"})
+    session.append({"role": "assistant", "content": "unfinished tail", "tool_calls": [call]})
+    source.sync(session)
+    if running:
+        with source.scope():
+            loaded = hybrid_store.load_merged_conversation(env.r, UID, source.cid)
+            loaded["active_chat_v2_run_id"] = "synthetic-running"
+            save_merged_conversation(env.r, source.key, loaded)
+    before = source.reloaded()
+    result, key = _fork_fixture(env, source)
+    child_state, archive = persistence.load(UID, result["id"])
+    assert archive.id == before_state[1].id
+    assert child_state["tail_start"] == before_state[0]["tail_start"]
+    assert not result["meta"].get("active_chat_v2_run_id")
+    child = hybrid_store.get_conv_messages(result["id"])
+    parent_plain = [decrypt_message_for_use(m, source.k) if source.k else m for m in before]
+    child_plain = [decrypt_message_for_use(m, key) if key else m for m in child]
+    end = archive.covers_exclusive_end
+    for parent, copied in zip(parent_plain[:end], child_plain[:end]):
+        for field in ("role", "content", "tool_calls", "tool_call_id"):
+            assert copied.get(field) == parent.get(field)
+        assert copied["_msg_id"] != parent["_msg_id"]
+    assert len(child_plain) == len(parent_plain) - 1
+    assert not child_plain[-1].get("tool_calls")
+    assert not any(m.get("content") == "tail result without visible call" for m in child_plain)
+    token = set_active_kconv(key) if key else None
+    try:
+        loaded = hybrid_store.load_merged_conversation(env.r, UID, result["id"])
+        context_policy.ensure(UID, result["id"], loaded, MODEL)
+        projected = context_policy.project(loaded, fixed_overhead_tokens=0, format_metadata=lambda _: "")
+        assert projected.tail_start == end
+        assert "early-unanswered" not in json.dumps(projected.messages)
+        assert "covered orphan" not in json.dumps(projected.messages)
+    finally:
+        if token is not None:
+            clear_active_kconv(token)
+    assert source.reloaded() == before
+    assert source.state() == before_state
+
+
+@pytest.mark.parametrize("fork_end,expected", [(4, None), (5, "old"), (7, "old"), (8, "new")])
+def test_checkpoint_cannot_cross_captured_fork_point(fork_end, expected):
+    messages = [{"_msg_id": str(i), "role": "user", "content": "synthetic"} for i in range(10)]
+    checkpoints = [{"summary_id": name, "covers_exclusive_end": end,
+                    "prefix_sha256": stable.chain_digest(messages, end=end, identity_field="_msg_id")}
+                   for name, end in [("old", 5), ("new", 8)]]
+    archives = [{"id": cp["summary_id"], "covers_exclusive_end": cp["covers_exclusive_end"],
+                 "summary_text": "synthetic " + cp["summary_id"]} for cp in checkpoints]
+    state = {"history_digest_version": 3, "history_identity_field": "_msg_id", "active_summary_id": "new",
+             "tail_start": 8, "prefix_history_sha256": checkpoints[-1]["prefix_sha256"],
+             "summary_checkpoints": checkpoints}
+    selected = fork._verified_fork_compaction(
+        {stable.STATE_KEY: state, "active_context_summary_id": "new"}, messages[:fork_end], archives)
+    assert [r["id"] for r in selected] == ([] if expected is None else [expected])
+
+
+@pytest.mark.parametrize("fault", ["no_generation", "legacy_v1", "pointer_mismatch"])
+def test_archives_do_not_authenticate_themselves(fault):
+    messages = [{"_msg_id": str(i), "role": "user", "content": "synthetic"} for i in range(8)]
+    archive = {"id": "archive", "covers_exclusive_end": 5, "summary_text": "synthetic"}
+    state = {"history_digest_version": 3, "history_identity_field": "_msg_id", "active_summary_id": "archive",
+             "tail_start": 5, "prefix_history_sha256": stable.chain_digest(messages, end=5, identity_field="_msg_id")}
+    if fault == "legacy_v1":
+        state["history_digest_version"] = 1
+    meta = {stable.STATE_KEY: state, "active_context_summary_id": "archive"}
+    if fault == "no_generation":
+        meta.pop(stable.STATE_KEY)
+    elif fault == "pointer_mismatch":
+        meta["active_context_summary_id"] = "different"
+    assert fork._verified_fork_compaction(meta, messages, [archive]) == []

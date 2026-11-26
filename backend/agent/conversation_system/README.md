@@ -310,8 +310,10 @@ role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user �
 - 可用 `backend/scripts/context_boundary_recovery.py` 在隔离副本上检查代际。
 - 已完成显式信任迁移的旧摘要在状态中保留 `legacy_summary_trust`（含 `source_verified: false`）
   与原有 `reason`，下一次请求按上述规则改 id 链或正常续聊时原样保留，不变成"已验证"。
-- fork 继承摘要要求源 v2/v3 前缀校验通过、活跃指针及覆盖边界一致，且裁剪后覆盖前缀
-  完整保留。只有尾部变化不影响继承；前缀被裁剪则拒绝继承。子会话使用新消息 id
+- fork 继承摘要要求源 v2/v3 前缀校验通过、活跃指针及覆盖边界一致，并限制在捕获的源代际与消息快照内。
+  先选择最新可验证 checkpoint，完整保留其覆盖前缀，只对摘要外尾部清理工具配对与空消息。
+  已覆盖的旧孤儿不因 fork 被改写；尾部结果不能与摘要内隐藏的调用配对。没有可验证摘要
+  时仍按原规则清理全量历史，不采信孤立归档或分叉快照之后的摘要。子会话使用新消息 id
   建立自己的代际，并保留 `legacy_summary_trust` 的原始来源及用户信任标签。
 
 客户端锚点与引用：重答锚点（`regenerate_*_message_id`）给到被重发的旧 id 时，

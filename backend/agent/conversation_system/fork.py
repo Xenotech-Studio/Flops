@@ -13,7 +13,7 @@
   所以该字段冗余；但保留它做"父对话被删后 child 仍自包含访问父原文（如未来 lineage
   awareness 功能 / 历史回看）"的兜底。
 
-trim 黑名单（fork 时静默丢弃，主对话保持纯净给 LLM 续聊用）：
+trim 黑名单（仅处理已验证摘要之外的尾部；摘要覆盖前缀完整保留）：
   1. 未配对的 assistant tool_call（没收到对应 tool_result）
   2. 孤儿 tool_result（没有上游 tool_call）
   3. content 和 tool_calls 都空的 assistant 消息（流式中断残留）
@@ -387,7 +387,7 @@ def _verified_fork_compaction(
     source_meta: Dict[str, Any], source_messages: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Select the newest authenticated checkpoint whose prefix survived trimming.
+    """Select the newest authenticated checkpoint within the source snapshot.
 
     Validate each boundary independently: a later source edit or missing archive
     must not hide an earlier exact checkpoint. Archives alone are not evidence.
@@ -682,21 +682,25 @@ def fork_conversation(
     for message in plaintext_messages:
         require_decrypted_flops_refs(message)
 
-    # Step 2: trim 黑名单过滤（在明文上做 —— 才能看清 content/tool_calls 配对）
-    trimmed_plain = _trim_messages_for_fork(plaintext_messages)
+    # Authenticate against the captured canonical source BEFORE protocol cleanup.
+    # Covered history is represented by the summary, not raw tool messages on
+    # the model wire. Rewriting it to pair old interrupted calls needlessly
+    # destroys valid checkpoints. Only the uncovered tail needs fork cleanup.
+    # A tail result cannot pair with a call hidden inside the summary.
+    selected_compactions = _verified_fork_compaction(
+        src_meta, plaintext_messages, src_compactions
+    )
+    covered_end = int(selected_compactions[0]["covers_exclusive_end"]) if selected_compactions else 0
+    trimmed_plain = (plaintext_messages[:covered_end]
+                     + _trim_messages_for_fork(plaintext_messages[covered_end:]))
+    # Keep the inheritance invariant explicit even if cleanup changes later.
+    selected_compactions = _preserved_compactions(
+        plaintext_messages, trimmed_plain, selected_compactions
+    )
     ref_grants = fork_reference_grants(
         authoritative_meta(r, user_id, src_cid), trimmed_plain, src_cid,
         k_parent or b"", k_child or b"",
     ) if src_encrypted else {}
-
-    # Validate before transport metadata is rekeyed; compare the actual trimmed
-    # source view, never a view mutated along with the source through aliases.
-    preserved_compactions = _preserved_compactions(
-        plaintext_messages, trimmed_plain, src_compactions
-    )
-    selected_compactions = _verified_fork_compaction(
-        src_meta, plaintext_messages, preserved_compactions
-    )
 
     if src_encrypted:
         from copy import deepcopy

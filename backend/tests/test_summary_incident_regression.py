@@ -178,9 +178,9 @@ def test_reconciliation_retries_when_canonical_history_changes_before_cas(env, m
 
 @pytest.mark.parametrize('position', ['prefix', 'boundary', 'tail'])
 @pytest.mark.parametrize('encrypted', [False, True])
-def test_fork_trim_rejects_summary_if_any_covered_message_removed(env, position, encrypted):
+def test_fork_retains_covered_empty_message_and_summary(env, position, encrypted):
     # Choose the boundary using the same policy, then put an empty message at
-    # a known slot before compression. Fork trims it; source history is untouched.
+    # a known slot before compression. Fork only trims it outside coverage.
     c = Conv(env, rounds(8), encrypted=encrypted)
     assert c.compact().startswith('ok:')
     state, _ = c.state()
@@ -191,7 +191,7 @@ def test_fork_trim_rejects_summary_if_any_covered_message_removed(env, position,
     message.pop('content_ciphertext', None)
     with c.scope():
         replace_conversation_message(env.r, c.key, index, message)
-    # Certify this synthetic history, so rejection tests trim rather than edit.
+    # Certify this synthetic history before testing prefix retention.
     c.ensure(c.reloaded())
     if position != 'tail':
         assert c.compact().startswith('ok:')
@@ -201,7 +201,7 @@ def test_fork_trim_rejects_summary_if_any_covered_message_removed(env, position,
                              k_child_blob_b64='synthetic', new_title_ciphertext='synthetic',
                              wrapped_parent_kconv_b64='synthetic')
     _, active = persistence.load(UID, child['id'])
-    assert (active is not None) is (index >= before[0]['tail_start'])
+    assert active is not None and active.id == before[1].id
     assert c.state() == before
 
 
