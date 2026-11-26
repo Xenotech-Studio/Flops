@@ -112,6 +112,7 @@ PYTHON_PACKAGES=(
   "cos-python-sdk-v5"
   "python-multipart"
   "pytest-asyncio"
+  "websocket-client"
 )
 
 if command -v uv >/dev/null 2>&1; then

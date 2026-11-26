@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, cast
 
 from redis.asyncio import Redis
@@ -34,6 +35,10 @@ class FlopsInbox:
         Only user injections wake an open model request. Task completions and
         normal queued turns retain their existing boundaries. Waiting-key rows
         stay durable but cannot repeatedly cancel a request that cannot read them.
+
+        Redis 5's zero-timeout pool probe can consume cancellation on Python
+        3.10. Subscribe in a separate task so cancellation of this waiter
+        cannot be lost before entering the unbounded PubSub listen.
         """
         user_id = str(getattr(session, "owner_id", "") or "")
         conversation_id = str(getattr(session, "session_id", "") or "")
@@ -56,7 +61,15 @@ class FlopsInbox:
         async with Redis(**kwargs) as connection:
             client = cast(Any, connection)  # redis-py pubsub stubs leave callbacks/notice values unknown
             async with client.pubsub() as subscriber:
-                await subscriber.subscribe(inbound.injection_channel(user_id, conversation_id))
+                subscription = asyncio.create_task(
+                    subscriber.subscribe(inbound.injection_channel(user_id, conversation_id))
+                )
+                try:
+                    await asyncio.shield(subscription)
+                except asyncio.CancelledError:
+                    subscription.cancel()
+                    await asyncio.gather(subscription, return_exceptions=True)
+                    raise
                 # The subscribe acknowledgement also triggers the initial check.
                 async for notice in subscriber.listen():
                     if notice.get("type") not in ("subscribe", "message"):

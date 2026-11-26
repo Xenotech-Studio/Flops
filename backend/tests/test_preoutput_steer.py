@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 import httpx
 import redis
+from redis.asyncio.connection import AbstractConnection
 from agent.conversation_system import durable_input, run_thinking
 from agent.conversation_system.data import inbound, conversation
 from agent.conversation_system.inbox import FlopsInbox
@@ -78,6 +79,41 @@ def test_actual_client_runner_durable_admission_and_restore(path, monkeypatch):
         assert not inbound.injections(p.uid, p.cid)
         body = await p.get()
         assert body['context_usage']['last_input']['tokens'] == 134020
+    asyncio.run(case())
+
+
+def test_wakeup_cancel_during_redis_pool_probe(monkeypatch):
+    async def case():
+        client = redis.Redis(decode_responses=True)
+        monkeypatch.setattr(redis_clients, 'redis_client_user', client)
+        session = Session('test-steer-cancel-probe', owner_id='test-steer-owner')
+        channel = inbound.injection_channel(session.owner_id, session.session_id)
+        original_probe = AbstractConnection.can_read_destructive
+        probe_entered = asyncio.Event()
+
+        async def probe(connection):
+            probe_entered.set()
+            asyncio.get_running_loop().call_soon(wake.cancel)
+            return await original_probe(connection)
+
+        monkeypatch.setattr(AbstractConnection, 'can_read_destructive', probe)
+        wake = asyncio.create_task(FlopsInbox().wait_for_steer(session))
+        try:
+            done, _ = await asyncio.wait({wake}, timeout=1)
+            assert probe_entered.is_set()
+            assert wake in done and wake.cancelled()
+        finally:
+            if not wake.done():
+                wake.cancel()
+            await asyncio.gather(wake, return_exceptions=True)
+
+        async def wait_for_disconnect():
+            while client.pubsub_numsub(channel)[0][1]:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(wait_for_disconnect(), 1)
+        client.close()
+
     asyncio.run(case())
 
 
