@@ -939,6 +939,7 @@ from agent.conversation_system.message_normalize import (
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
 )
 from agent.conversation_system import conversation_refs as _conversation_refs
+from agent.conversation_system.subagent_view import ViewArgumentError, parse_anchor, parse_view
 from agent.conversation_system import conversation_grants as _conversation_grants
 
 
@@ -1492,7 +1493,38 @@ async def _execute_flops_subagent(
                 **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
 
     if function_name == "subagent_get_session":
-        child_cid = str(a.get("session_id") or "").strip()
+        raw_session_id = a.get("session_id")
+        child_cid = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
+        result_fields = {"agent_type": "flops", "tool_name": function_name, "session_id": child_cid}
+        try:
+            anchor = parse_anchor(a)
+            if not child_cid:
+                raise ViewArgumentError(["session_id"], "请提供真实的 Flops 对话 session_id。", ref=anchor is not None)
+            # Exact reads retain their original scope, even if a caller also supplies a mode.
+            view = parse_view(a) if anchor is None else None
+        except ViewArgumentError as exc:
+            return {**result_fields, "success": False, "status": exc.status, "fields": exc.fields,
+                    "error": str(exc), "hint": exc.hint}
+        from agent.crypto_system.crypto_context import get_active_kconv
+
+        if anchor is not None:
+            field, value = anchor
+            source = {"conversation_id": child_cid, "message_role": "user" if field == "msg_id" else "assistant",
+                      field: value}
+            result = await asyncio.to_thread(
+                _conversation_refs.resolve_ref, redis_client_user, user_id, conversation_id,
+                get_active_kconv(), {"kind": "conversation_message", "source": source},
+            )
+            if not result.get("success"):
+                hint = {
+                    "work_in_progress": "等待原工作完成，再用同一个 run_id 读取。",
+                    "credential_required": "请用户重新提供同一引用的读取凭据。",
+                    "credential_invalid": "请用户重新提供同一引用的读取凭据。",
+                    "encrypted_ref_requires_encrypted_conversation": "请在加密对话中重新取得同一引用。",
+                }.get(str(result.get("status")), "请核对原引用或完成通知；原锚失效时停止精确读取。")
+                result.update(fields=[field], hint=hint + " 保持原读取范围，勿改读整段对话。")
+            return {**result, **result_fields}
+
         # 显式 read scope 来自用户引用；整对话读取也走失效态解析，不弹授权、不降级。
         _read_only_ref = False
         try:
@@ -1500,37 +1532,31 @@ async def _execute_flops_subagent(
             _scopes: Dict[str, Any] = _grant_meta.get("authorized_conversation_scopes") or {}
             _read_only_ref = _scopes.get(child_cid) == ["read"]
         except Exception:
-            pass
-        if _read_only_ref and "msg_id" not in a and "run_id" not in a:
-            from agent.crypto_system.crypto_context import get_active_kconv
+            if view is not None:
+                return {**result_fields, "success": False, "status": "conversation_unavailable",
+                        "error": "暂时无法核对读取权限，请稍后重试。"}
+        if _read_only_ref:
             result = await asyncio.to_thread(
                 _conversation_refs.resolve_ref, redis_client_user, user_id, conversation_id,
                 get_active_kconv(), {"kind": "conversation_full", "source": {"conversation_id": child_cid}},
+                conversation_projection=view.render if view is not None else None,
             )
-            return {**result, "agent_type": "flops", "tool_name": function_name, "session_id": child_cid}
-        if "msg_id" in a or "run_id" in a:
-            from agent.crypto_system.crypto_context import get_active_kconv
-            source: Dict[str, Any] = {"conversation_id": child_cid,
-                                     "message_role": "user" if "msg_id" in a else "assistant"}
-            for anchor in ("msg_id", "run_id"):
-                if anchor in a:
-                    source[anchor] = a[anchor]
-            result = await asyncio.to_thread(
-                _conversation_refs.resolve_ref, redis_client_user, user_id, conversation_id,
-                get_active_kconv(), {"kind": "conversation_message", "source": source},
-            )
-            return {**result, "agent_type": "flops", "tool_name": function_name, "session_id": child_cid}
-        if not child_cid:
-            return {"success": False, "error": "subagent_get_session 需要 session_id", "tool_name": function_name}
+            return {**result, **result_fields}
         # [S-align 期一] 读取走统一「读任意对话或授权」helper：不再要求 session_id 必须是注册 subagent
         # 会话——明文自有对话 / 本对话自 spawn 的加密子对话（父有钥）直接读；无钥加密对话内部走挂起
         # 授权（复用档B机制，flops_runner.after_execute 据 needs_authorization 真挂起）。
         rec = get_subagent_session(redis_client_user, user_id, child_cid)
+        try:
+            legacy_limit = int(a.get("limit") or 20) if view is None else 20
+        except (TypeError, ValueError, OverflowError):
+            return {**result_fields, "success": False, "status": "invalid_arguments", "fields": ["limit"],
+                    "error": "limit 须为整数。", "hint": "传整数 limit，或省略以读取尾部 20 条消息。"}
         res = await _flops_read_conversation_or_authorize(
             user_id=user_id, requester_conversation_id=conversation_id,
-            target=child_cid, limit=int(a.get("limit") or 20),
+            target=child_cid, limit=legacy_limit,
             reason=str(a.get("reason") or "作为子 agent 上下文读取该对话内容"),
             resume_no_new_request=bool(a.get("__resume_no_new_request")),
+            conversation_projection=view.render if view is not None else None,
         )
         if not isinstance(res, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
             return {"success": False, "tool_name": function_name, "agent_type": "flops", "error": "读取失败"}
@@ -9599,6 +9625,7 @@ async def _flops_read_conversation_or_authorize(
     include_full_messages: bool = False,
     rounds_mode: bool = False, limit_rounds: int = 1,
     before_round_index: Optional[int] = None,
+    conversation_projection: _conversation_refs.ConversationProjection | None = None,
 ) -> Dict[str, Any]:
     """读一个 Flops 对话内容，缺钥时走挂起授权桥。request_conversation_access 与
     subagent_get_session(flops) 共用这条读取/授权路径（S-align 期一收敛）：
@@ -9640,30 +9667,54 @@ async def _flops_read_conversation_or_authorize(
     except Exception:
         tmeta = {}
     encrypted = bool(tmeta.get("encrypted"))
+    if conversation_projection is not None:
+        # Canonical ownership and encryption are authoritative for searchable views.
+        row = await asyncio.to_thread(hybrid_store.get_conversation, target)
+        if not row or row.get("user_id") != user_id:
+            return {"success": False, "status": "conversation_unavailable", "error": "目标对话不存在或不可访问"}
+        encrypted = bool(row.get("encrypted")) or encrypted
+
+    async def read_content(key: bytes | None) -> Dict[str, Any] | None:
+        if conversation_projection is None:
+            return _read_conversation_with_kconv(user_id, target, key, limit=limit,
+                include_full_messages=include_full_messages, rounds_mode=rounds_mode,
+                limit_rounds=limit_rounds, before_round_index=before_round_index)
+        ref = {"kind": "conversation_full", "source": {"conversation_id": target}}
+        try:
+            return await asyncio.to_thread(
+                _conversation_refs.read_ref, redis_client_user, user_id, ref, key,
+                conversation_projection=conversation_projection,
+            )
+        except _conversation_refs.RefError as exc:
+            return {"success": False, "status": exc.code, "error": exc.message}
+
     # 档 A-1：明文自有对话 → 服务器直接可读，免授权
     if not encrypted:
-        content = _read_conversation_with_kconv(user_id, target, None, limit=limit, include_full_messages=include_full_messages,
-            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
+        content = await read_content(None)
         if content is None:
             return {"success": False, "error": "读取目标对话失败"}
+        if content.get("success") is False:
+            return content
         return {"success": True, "grade": "A", "access": "plaintext_own", **content,
                 **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
     _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:
-        content = _read_conversation_with_kconv(user_id, target, _ck, limit=limit, include_full_messages=include_full_messages,
-            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
+        content = await read_content(_ck)
         if content is None:
             return {"success": False, "error": "读取目标子对话失败"}
+        if content.get("success") is False:
+            return content
         return {"success": True, "grade": "A", "access": "own_subagent_child", **content,
                 **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-3：本对话之前已授权过该目标、凭证被「记住」（authorized_conversations map，本对话 K_conv 加密）
     # → 像自己 spawn 的 child 一样免授权直通。凭证读不动目标（已删/失效）→ 回落档 B 重新授权。
     _ak = _read_authorized_conversation_kconv(user_id, requester_conversation_id, target)
     if _ak:
-        content = _read_conversation_with_kconv(user_id, target, _ak, limit=limit, include_full_messages=include_full_messages,
-            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
+        content = await read_content(_ak)
         if content is not None:
+            if content.get("success") is False:
+                return content
             # 这条分支**同时**是"历史已授权"与"用户刚批准"的落点（决策端点 approve 时就把凭证持久化了，
             # 而本闸在档 B 之前）。两者只有 authorization 能分开，grade/access 字面完全一样。
             _authz = AUTHZ_JUST_GRANTED if _just_granted else AUTHZ_PRE_EXISTING
@@ -9679,10 +9730,11 @@ async def _flops_read_conversation_or_authorize(
     except Exception:
         _granted = None
     if _granted:
-        content = _read_conversation_with_kconv(user_id, target, _granted, limit=limit, include_full_messages=include_full_messages,
-            rounds_mode=rounds_mode, limit_rounds=limit_rounds, before_round_index=before_round_index)
+        content = await read_content(_granted)
         if content is None:
             return {"success": False, "error": "读取目标对话失败（授权已到但读取失败）"}
+        if content.get("success") is False:
+            return content
         # 一次性凭据只由 /access/decision 批准时写入（TTL 600s、take 即删）→ 命中必然意味着
         # "用户刚刚批准过"，与是不是续起重跑无关。
         return {"success": True, "grade": "B", "access": "authorized_once", **content,

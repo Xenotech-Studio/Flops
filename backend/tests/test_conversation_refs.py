@@ -429,3 +429,210 @@ def test_fork_reference_to_original_message_keeps_original_conversation_and_msg_
     assert child_message["metadata"]["flops_refs"][0]["source"] == {
         "conversation_id": env.current, "message_role": "user", "msg_id": "origin", "encrypted": True}
     assert grants.grant_key(child_meta, child_key, env.current) == CURRENT_KEY
+
+
+def subagent_read(server, env, session_id=None, **arguments):
+    return asyncio.run(server._execute_flops_subagent(
+        function_name="subagent_get_session",
+        arguments={"agent_type": "flops", "session_id": session_id or env.target, **arguments},
+        user_id=env.uid, conversation_id=env.current,
+    ))
+
+
+@pytest.mark.parametrize(("arguments", "fields"), [
+    ({"msg_id": "/", "run_id": "", "mode": "outline", "offset": 0, "limit": 16,
+      "tail": 0, "keyword": "", "context": 0}, ["msg_id"]),
+    ({"msg_id": "/"}, ["msg_id"]),
+    ({"run_id": "/"}, ["run_id"]),
+    ({"msg_id": "", "run_id": " \t "}, ["msg_id", "run_id"]),
+    ({"msg_id": " "}, ["msg_id"]),
+    ({"msg_id": "u", "run_id": "old-run"}, ["msg_id", "run_id"]),
+    ({"msg_id": "u", "run_id": None}, ["run_id"]),
+    ({"msg_id": 42}, ["msg_id"]),
+    ({"run_id": []}, ["run_id"]),
+    ({"run_id": "old-run "}, ["run_id"]),
+])
+def test_subagent_ref_input_errors_before_any_read_or_authorization(env, server_env, monkeypatch, arguments, fields):
+    from flops_agent.tools.schema import parse_tool_arguments
+
+    read = AsyncMock(side_effect=AssertionError("invalid anchors must never expand scope"))
+    resolve = AsyncMock(side_effect=AssertionError("invalid anchors must never resolve"))
+    monkeypatch.setattr(server_env, "_flops_read_conversation_or_authorize", read)
+    monkeypatch.setattr(refs, "resolve_ref", resolve)
+    parsed = parse_tool_arguments(json.dumps(arguments))
+    assert parsed.ok
+    result = subagent_read(server_env, env, **parsed.arguments)
+    assert result["status"] == "invalid_ref" and result["success"] is False
+    assert result["fields"] == fields and result["hint"]
+    assert read.call_count == 0 and resolve.call_count == 0
+
+
+def test_subagent_exact_reads_keep_scope_with_blank_alternative_and_mode(env, server_env, monkeypatch):
+    env.save(env.target, "known-user", 0, key=TARGET_KEY, content="known text")
+    env.save(env.target, "first", 1, key=TARGET_KEY, role="assistant", run_id="legacy-work")
+    env.save(env.target, "second", 2, key=TARGET_KEY, role="assistant", run_id="legacy-work")
+    env.save(env.target, "neighbor", 3, key=TARGET_KEY, role="assistant", run_id="other-work")
+    monkeypatch.setattr(server_env, "_flops_read_conversation_or_authorize",
+                        AsyncMock(side_effect=AssertionError("exact reads never request broad authorization")))
+    token = set_active_kconv(CURRENT_KEY)
+    try:
+        denied = subagent_read(server_env, env, msg_id="known-user", mode="full")
+        assert denied["status"] == "credential_required" and "messages" not in denied
+        env.prepare([pointer(env.target, msg="known-user")])
+        message = subagent_read(server_env, env, msg_id="known-user", run_id=" \t", mode="grep", keyword="other")
+        assert [row["_msg_id"] for row in message["messages"]] == ["known-user"]
+        work = subagent_read(server_env, env, msg_id="", run_id="legacy-work", mode="range", tail=1)
+        assert [row["_msg_id"] for row in work["messages"]] == ["first", "second"]
+        missing = subagent_read(server_env, env, run_id="unknown-work", mode="full")
+        assert missing["status"] == "anchor_unavailable" and missing["fields"] == ["run_id"]
+        assert "messages" not in missing and message["title"] == "加密对话"
+    finally:
+        clear_active_kconv(token)
+
+
+def test_subagent_outline_range_and_grep_use_user_rounds(env, server_env):
+    target = env.create()
+    env.save(target, "intro", 0, role="assistant", content="leading text")
+    env.save(target, "u1", 1, content="First question")
+    env.save(target, "a1", 2, role="assistant", run_id="run-one",
+             tool_calls=[{"id": "tool-1", "function": {"name": "search", "arguments": '{"q":"FindMe"}'}}])
+    env.save(target, "t1", 3, role="tool", run_id="run-one", tool_call_id="tool-1", content="example tool result")
+    env.save(target, "a2", 4, role="assistant", run_id="run-one", content="a reply")
+    env.save(target, "a3", 5, role="assistant", run_id="another-run", content="same user turn")
+    env.save(target, "meta", 6, isMeta=True, content="META-NO-SEARCH")
+    env.save(target, "u2", 7, content="second question")
+    env.save(target, "u3", 8, content="third FindMe question")
+
+    outline = subagent_read(server_env, env, target, mode="outline", offset=1, limit=2)
+    assert outline["total_blocks"] == 4 and outline["message_count"] == 8
+    assert outline["next_offset"] == 3 and outline["has_older"] and outline["has_more"]
+    assert outline["outline"][0] == {"index": 1, "message_count": 5, "preview": "First question",
+                                      "first_role": "user", "run_ids": ["run-one", "another-run"],
+                                      "assistant_messages": 3, "tool_results": 1}
+    assert "example tool result" not in json.dumps(outline)
+    page = subagent_read(server_env, env, target, mode="range", offset=1, limit=1)
+    assert [row["_msg_id"] for row in page["blocks"][0]["messages"]] == ["u1", "a1", "t1", "a2", "a3"]
+    assert page["blocks"][0]["messages"][1]["tool_calls"][0]["name"] == "search"
+    tail = subagent_read(server_env, env, target, mode="range", tail=1)
+    assert tail["offset"] == 3 and tail["end_offset"] == 4 and tail["next_offset"] is None
+    assert tail["blocks"][0]["index"] == 3 and tail["has_older"]
+    outside = subagent_read(server_env, env, target, mode="range", offset=99)
+    assert outside["offset"] == 4 and outside["blocks"] == [] and outside["next_offset"] is None
+
+    first = subagent_read(server_env, env, target, mode="grep", keyword="FINDME", context=1, limit=2)
+    assert first["matched"] == 2 and first["total_selected"] == 4 and first["next_offset"] == 2
+    assert [block["matched"] for block in first["blocks"]] == [False, True]
+    assert "FindMe" in first["blocks"][1]["match_preview"]
+    second = subagent_read(server_env, env, target, mode="grep", keyword="FindMe", context=1, offset=2)
+    assert [block["index"] for block in second["blocks"]] == [2, 3]
+    assert second["next_offset"] is None
+    for keyword, matched in (("example tool result", 1), ("META-NO-SEARCH", 0), ("missing", 0)):
+        assert subagent_read(server_env, env, target, mode="grep", keyword=keyword)["matched"] == matched
+
+
+@pytest.mark.parametrize(("arguments", "fields"), [
+    ({"mode": "range", "tail": 4, "offset": 0}, ["tail", "offset"]),
+    ({"mode": "range", "tail": 4, "limit": 2}, ["tail", "limit"]),
+    ({"mode": "range", "limit": True}, ["limit"]),
+    ({"mode": "range", "offset": -1}, ["offset"]),
+    ({"mode": "outline", "keyword": "secret"}, ["keyword"]),
+    ({"mode": "grep", "context": 1}, ["keyword"]),
+    ({"mode": "grep", "keyword": "value", "context": 11}, ["context"]),
+    ({"mode": "full", "limit": 5}, ["limit"]),
+    ({"mode": None}, ["mode"]),
+])
+def test_subagent_view_argument_errors_do_not_enter_authorization(env, server_env, monkeypatch, arguments, fields):
+    monkeypatch.setattr(server_env, "_flops_read_conversation_or_authorize",
+                        AsyncMock(side_effect=AssertionError("invalid view attempted a read")))
+    result = subagent_read(server_env, env, **arguments)
+    assert result["status"] == "invalid_arguments" and result["fields"] == fields and result["hint"]
+
+
+def test_subagent_empty_legacy_tail_and_output_caps(env, server_env):
+    target = env.create()
+    empty = subagent_read(server_env, env, target, mode="outline")
+    assert empty["outline"] == [] and empty["total_blocks"] == 0 and empty["truncated"] is False
+    for index in range(32):
+        env.save(target, f"user-{index}", index, content=f"message {index}")
+    legacy = subagent_read(server_env, env, target)
+    assert legacy["messages"] == [{"role": "user", "content": f"message {i}"} for i in range(12, 32)]
+    assert subagent_read(server_env, env, target, limit=1)["messages"] == legacy["messages"][-1:]
+    full = subagent_read(server_env, env, target, mode="full")
+    assert full["returned"] == 30 and full["truncated"] and full["next_offset"] == 30
+
+    env.save(target, "long", 32, content="x" * 5000 + "late match")
+    grep = subagent_read(server_env, env, target, mode="grep", keyword="late match")
+    [block] = grep["blocks"]
+    assert block["message_count"] == 1 and block["truncated"]
+    assert "late match" in block["match_preview"] and len(block["messages"][0]["content"]) == 4000
+
+
+def test_subagent_view_auth_gates_preserve_ownership_and_encrypted_title(env, server_env, monkeypatch):
+    server = server_env
+    env.save(env.target, "private", 0, key=TARGET_KEY, content="private needle")
+    env.save(env.target, "wrong-owner-row", 1, key=TARGET_KEY, user_id="test-other-subagent-view",
+             content="foreign needle")
+    broadcasts = AsyncMock()
+    monkeypatch.setattr(server, "_inbox_sse_broadcast_line", broadcasts)
+    monkeypatch.setattr(server, "_get_encrypted_child_kconv", lambda *args: None)
+    monkeypatch.setattr(server, "_keystash", SimpleNamespace(take=lambda *args: None))
+
+    args = {"mode": "grep", "keyword": "needle"}
+    root_key = f"conversation:{env.uid}:{env.target}"
+    env.r.set(root_key, json.dumps({**json.loads(env.r.get(root_key)), "encrypted": False}))
+    denied = subagent_read(server, env, **args)
+    assert denied["status"] == "needs_authorization" and "matched" not in denied and "title" not in denied
+    expired = subagent_read(server, env, __resume_no_new_request=True, **args)
+    assert expired["status"] == "authorization_expired" and "blocks" not in expired
+    other = env.create(owner="test-other-subagent-view", key=TARGET_KEY)
+    # A forged/stale Redis root must still fail the SQLite owner check.
+    env.r.set(f"conversation:{env.uid}:{other}", "{}")
+    foreign = subagent_read(server, env, other, **args)
+    assert foreign["status"] == "conversation_unavailable" and "matched" not in foreign
+    assert broadcasts.await_count == 1
+
+    token = set_active_kconv(CURRENT_KEY)
+    try:
+        env.prepare([pointer(env.target)])
+        authorized = subagent_read(server, env, **args)
+        assert authorized["matched"] == 1 and authorized["total_blocks"] == 1
+        assert authorized["title"] == "加密对话" and "foreign needle" not in json.dumps(authorized)
+        assert authorized["blocks"][0]["messages"][0]["content"] == "private needle"
+        invalid = set_active_kconv(b"x" * 32)
+        try:
+            lost = subagent_read(server, env, **args)
+            assert lost["status"] == "credential_invalid" and "matched" not in lost
+        finally:
+            clear_active_kconv(invalid)
+        assert broadcasts.await_count == 1
+    finally:
+        clear_active_kconv(token)
+
+
+def test_subagent_one_time_grant_projects_only_requested_page(env, server_env, monkeypatch):
+    server = server_env
+    env.save(env.target, "u1", 0, key=TARGET_KEY, content="excluded")
+    env.save(env.target, "u2", 1, key=TARGET_KEY, content="selected")
+    monkeypatch.setattr(server, "_get_encrypted_child_kconv", lambda *args: None)
+    temporary_grants = {f"kconv:access:{env.current}:{env.target}": TARGET_KEY}
+    monkeypatch.setattr(server, "_keystash", SimpleNamespace(take=lambda key: temporary_grants.pop(key, None)))
+    result = subagent_read(server, env, mode="range", tail=1, __resume_no_new_request=True)
+    assert result["authorization"] == "just_granted" and result["access"] == "authorized_once"
+    assert result["title"] == "加密对话" and result["total_blocks"] == 2
+    assert result["blocks"][0]["messages"][0]["content"] == "selected"
+    assert "excluded" not in json.dumps(result) and temporary_grants == {}
+
+
+def test_subagent_registered_schema_keeps_anchors_and_mode_optional(server_env):
+    from agent.llm_system.responses_backend import convert_tools
+    from agent.tools.chat_toolset import build_available_tools_for_chat
+
+    tools = build_available_tools_for_chat(["/tools/subagent"], [])
+    tool = next(tool for tool in tools if tool["function"]["name"] == "subagent_get_session")
+    converted, = convert_tools([tool])
+    assert converted["parameters"] == tool["function"]["parameters"]
+    schema = converted["parameters"]
+    assert schema["required"] == ["agent_type", "session_id"]
+    for name in ("msg_id", "run_id", "mode", "offset", "limit", "tail", "keyword", "context"):
+        assert "default" not in schema["properties"][name]
+    assert "尾部 20 条消息" in converted["description"] and "next_offset" in converted["description"]

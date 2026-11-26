@@ -18,6 +18,9 @@ from .request_keys import unwrap_key
 
 KINDS = frozenset(("conversation_full", "conversation_message"))
 CREDENTIALS_FIELD = "flops_ref_credentials"
+ConversationProjection = Callable[
+    [list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]]], dict[str, Any]
+]
 
 
 class RefError(HTTPException):
@@ -136,12 +139,19 @@ def target_key(r: Any, uid: str, current: str, target: str, key: bytes | None) -
 
 def read_ref(
     r: Any, uid: str, ref: dict[str, Any], key: bytes | None, *, include_messages: bool = True,
+    conversation_projection: ConversationProjection | None = None,
 ) -> dict[str, Any]:
     source = dict(cast(dict[str, Any], ref["source"]))
     cid = str(source["conversation_id"])
     meta = owned_meta(r, uid, cid)
     source["encrypted"] = bool(meta.get("encrypted"))
     _validate_key(meta, cid, key)
+    if ref["kind"] == "conversation_full" and include_messages and conversation_projection is not None:
+        owned_messages = [message for message in get_conv_messages(cid) if message.get("user_id") == uid]
+        projected = conversation_projection(owned_messages, lambda message: _decrypt_message(message, key))
+        return {**projected, "success": True, "status": "available", "conversation_id": cid,
+                "title": "加密对话" if meta.get("encrypted") else str(meta.get("title") or "对话"),
+                "encrypted": bool(meta.get("encrypted")), "source": source}
     messages: list[dict[str, Any]] = []
     if ref["kind"] == "conversation_message":
         run_id, msg_id = str(source.get("run_id") or ""), str(source.get("msg_id") or "")
@@ -251,7 +261,10 @@ def prepare_refs(
     return normalized, patch
 
 
-def resolve_ref(r: Any, uid: str, current: str, key: bytes | None, raw_ref: dict[str, Any]) -> dict[str, Any]:
+def resolve_ref(
+    r: Any, uid: str, current: str, key: bytes | None, raw_ref: dict[str, Any], *,
+    conversation_projection: ConversationProjection | None = None,
+) -> dict[str, Any]:
     """读取失效态不弹授权、不起 run，也不追随新 run。"""
     try:
         ref = normalize_ref(raw_ref)
@@ -264,6 +277,6 @@ def resolve_ref(r: Any, uid: str, current: str, key: bytes | None, raw_ref: dict
             target_k = target_key(r, uid, current, target, key) if meta.get("encrypted") else None
         except Exception as exc:
             raise RefError("credential_invalid", "引用凭证已失效，请重新引用", 403) from exc
-        return read_ref(r, uid, ref, target_k)
+        return read_ref(r, uid, ref, target_k, conversation_projection=conversation_projection)
     except RefError as exc:
         return {"success": False, "status": exc.code, "error": exc.message}

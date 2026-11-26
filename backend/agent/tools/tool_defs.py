@@ -371,22 +371,35 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_get_session",
-            "description": "查看某个 subagent 会话的内容（对话/工具调用记录）。会话可能很长，**按需取**而非全量：mode=outline 先看每步一行的大纲(默认)，再用 mode=range(offset/limit 或 tail) 取某区间、或 mode=grep(keyword) 在会话内检索命中段(可带 context 上下文)。claude/codex→读执行端原生 transcript。先用 subagent_find_sessions 定位 session_id 再调本工具。需已打开 /tools/subagent。\n\n**flops 型（读任意 Flops 对话）**：session_id 可以是**任意** Flops 对话 id（不必是本对话 spawn 的子对话，可用 subagent_find_sessions(scope=all) 或 list_conversations 找到 id）。返回其尾部消息内容。分档：明文自有对话 / 本对话自 spawn 的加密子对话（有钥）→ 直接返回内容；**无钥的加密对话** → 本次调用会**挂起本轮**并请求用户在客户端授权，批准后自动续跑并把内容作为返回值给你、拒绝则返回拒绝——你无需重试，等待即可（可选 reason 会展示在授权弹窗里说明用途）。这条路径取代了旧的 request_conversation_access。\n\n**怎么判断这次有没有刚弹过授权**：看返回里的 `authorization` 字段——`just_granted`=用户刚刚为本次调用点了允许（授权流程完整走完了，别重复发起/重复操作，`authorized_at` 是批准时刻）；`pre_existing`=用的是以前批准过、被记住的凭证（这次没打扰用户）；`not_required`=从来不需要授权。**别拿 `grade`/`access` 当这个判据**：用户刚批准那次凭证会立刻被记住，返回的 grade=A / access=authorized_persisted 与“本来就有权”字面一模一样。\n\nauthorized_at 在无需授权或历史批准时间未知时为 null；待决/失败仍按 status/error 判断，不代表已获授权。",
+            "description": (
+                "查看已知 session_id 的会话。需打开 /tools/subagent。"
+                "claude/cursor/codex/agy 读执行端原生 transcript，省略 mode 默认 outline；"
+                "grok 读取 X 研究结果，仅用 limit 控制尾部消息数。"
+                "\n\nFlops：普通读取必须属于当前用户。推荐显式 mode=outline，按用户消息及其后所有回复和工具消息分轮，"
+                "total_blocks 是轮数，按 next_offset 翻页。range 用 offset/limit 或只用 tail；grep 用 keyword，"
+                "可带 context，offset/limit 对展开并去重后的匹配轮次分页。full 首次最多 30 轮，余下改用 range。"
+                "轮内正文及工具详情有上限，见 truncated。省略 mode 保留旧式尾部 20 条消息读取，可用 limit 调整。"
+                "\n\nFlops 精确引用：只传 session_id 和一个真实 msg_id（用户消息）或 run_id（完成工作），另一个省略。"
+                "勿填 /、空占位或猜 ID；mode 等参数对精确引用无效。失败看 fields/hint，保持原读取范围。"
+                "\n\nFlops 普通读取缺少密钥时按原授权流程挂起，等待自动续跑；精确引用失效时重新取得原引用。"
+                "授权结果用 authorization（just_granted/pre_existing/not_required）及 authorized_at 判断，"
+                "待决或失败用 status/error 判断。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
-                    "msg_id": {"type": "string", "description": "仅 flops：精确读取已提交的用户消息当前内容；与 run_id 互斥。来自 conversation_message 引用，不按消息位置猜。"},
-                    "run_id": {"type": "string", "description": "仅 flops：读取已完成的一轮工作及全部工具调用/结果；与 msg_id 互斥。旧 run 被替换则返回失效，不能自动改读新 run。引用授权仅允许读取。"},
+                    "msg_id": {"type": "string", "description": "可省略，仅 Flops。精确读取用户消息，从引用原样复制 msg_id；省略 run_id 和分页字段。勿传 /、null 或占位值。"},
+                    "run_id": {"type": "string", "description": "可省略，仅 Flops。精确读取已完成工作及其工具调用/结果，从引用或通知复制 run_id；省略 msg_id 和分页字段。旧 run 失效时保持原范围。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
                     "cwd": {"type": "string", "description": "可选。该会话所在工作目录，建议绝对路径；给定可加速定位。"},
-                    "mode": {"type": "string", "enum": ["outline", "range", "grep", "full"], "description": "取数方式：outline=每步一行大纲+总数(默认，最省)；range=按区间取完整步(配 offset/limit 或 tail)；grep=按 keyword 在会话内检索(配 context)；full=全量(有上限)。"},
-                    "offset": {"type": "integer", "description": "range 模式起始步序号(从 0 起)。"},
-                    "limit": {"type": "integer", "description": "range 模式返回步数(默认 30)。"},
-                    "tail": {"type": "integer", "description": "range 模式取最后 N 步(与 offset/limit 二选一)。"},
-                    "keyword": {"type": "string", "description": "grep 模式的检索词(不分大小写，匹配文本/工具入参/输出)。"},
-                    "context": {"type": "integer", "description": "grep 模式每个命中前后附带的相邻步数(默认 0，上限 10)。"}
+                    "mode": {"type": "string", "enum": ["outline", "range", "grep", "full"], "description": "Flops 普通读取建议 outline，省略时保留旧式尾部读取；CLI 默认 outline。range 取区间，grep 按词搜索，full 有上限。精确引用和 grok 省略。"},
+                    "offset": {"type": "integer", "description": "从 0 起。Flops outline/range 对轮次分页，grep 对命中及上下文轮次分页；CLI 仅 range 使用。"},
+                    "limit": {"type": "integer", "description": "Flops 普通无 mode 为尾部消息数（默认 20），显式 outline/range/grep 为轮数（默认 30；outline 上限 100，range/grep 上限 30）；CLI range 为步数；grok 为尾部消息数。"},
+                    "tail": {"type": "integer", "description": "仅 range。取最后 N 步（Flops 为 1–30 轮）；使用 tail 时省略 offset 和 limit。"},
+                    "keyword": {"type": "string", "description": "仅 grep。大小写无关的字面子串，匹配消息文本、工具名、工具参数和工具结果文本。"},
+                    "context": {"type": "integer", "description": "仅 grep。每个命中前后附带的相邻步数（Flops 为轮数），默认 0，上限 10。"}
                 },
                 "required": ["agent_type", "session_id"]
             }
