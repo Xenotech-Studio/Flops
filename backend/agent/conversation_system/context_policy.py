@@ -431,6 +431,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
     task_id = "ct-" + uuid.uuid4().hex
     task_started_at = time.time()
     task_finished = False
+    automatic_active = False
     task_trigger_kind = "manual" if trigger_reason.startswith("manual_") else "automatic"
     fold_telemetry = stable.SummaryFoldTelemetry()
 
@@ -503,6 +504,9 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 send_safety_tokens=compress.context_wire_safe_tokens(main_model_id))
         if planned is None:
             return finish_task("skip:not_needed")
+        if task_trigger_kind == "automatic":
+            compress.set_automatic_compaction_activity(redis_key, True)
+            automatic_active = True
         summary_history = stable.summary_history(
             config, messages, state, planned, format_metadata=format_message_metadata
         )
@@ -611,3 +615,6 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__.lower()
         finish_task(f"skip:{reason}", reason)
         raise
+    finally:
+        if automatic_active:
+            compress.set_automatic_compaction_activity(redis_key, False)

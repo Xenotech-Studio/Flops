@@ -1160,6 +1160,26 @@ def _plan_new_compaction(
 
 _inflight_lock = threading.Lock()
 _inflight_tasks: Dict[str, "asyncio.Task[Any]"] = {}
+_manual_inflight_tasks: Set["asyncio.Task[Any]"] = set()
+
+
+# Track only automatic workers that passed planning. Threads can outlive their
+# awaiting run on cancellation, so each worker releases its own activity.
+_automatic_activity: Dict[str, int] = {}
+
+
+def set_automatic_compaction_activity(redis_key: str, running: bool) -> None:
+    with _inflight_lock:
+        count = _automatic_activity.get(redis_key, 0) + (1 if running else -1)
+        if count > 0:
+            _automatic_activity[redis_key] = count
+        else:
+            _automatic_activity.pop(redis_key, None)
+
+
+def automatic_compaction_running(redis_key: str) -> bool:
+    with _inflight_lock:
+        return redis_key in _automatic_activity
 
 
 def _inflight_key(user_id: str, conversation_id: str) -> str:
@@ -1183,7 +1203,10 @@ def manual_compaction_status(user_id: str, conversation_id: str,
     pretending that an interrupted worker completed.
     """
     requested = compaction_diagnostics.get_request_task(conversation_id, request_id) if request_id else None
-    if is_compaction_running(user_id, conversation_id) and (not request_id or requested is not None):
+    with _inflight_lock:
+        task = _inflight_tasks.get(_inflight_key(user_id, conversation_id))
+        live_kind = ("manual" if task in _manual_inflight_tasks else "automatic") if task and not task.done() else None
+    if live_kind and (not request_id or requested is not None):
         return {
             "ok": True,
             "compacted": False,
@@ -1191,6 +1214,7 @@ def manual_compaction_status(user_id: str, conversation_id: str,
             "code": "compaction_in_progress",
             "message": "正在压缩当前对话上下文…",
             "conversation_id": conversation_id,
+            **({"trigger_kind": "automatic"} if live_kind == "automatic" else {}),
         }
 
     latest = requested if request_id else compaction_diagnostics.latest_manual_task(conversation_id)
@@ -1642,6 +1666,8 @@ async def run_forced_compaction_exclusive(
         else:
             task = loop.create_task(_forced_runner())
             _inflight_tasks[inflight_key] = task
+            if trigger_reason.startswith("manual_"):
+                _manual_inflight_tasks.add(task)
 
     if conflict or task is None:
         _record_forced_compaction_without_worker(
@@ -1659,6 +1685,7 @@ async def run_forced_compaction_exclusive(
         return await task
     finally:
         with _inflight_lock:
+            _manual_inflight_tasks.discard(task)
             cur = _inflight_tasks.get(inflight_key)
             if cur is task:
                 _inflight_tasks.pop(inflight_key, None)
@@ -2017,73 +2044,80 @@ def _run_compaction_worker_sync(
     if len(transcript.strip()) < 200:
         return "skip:short_transcript"
 
+    automatic = not trigger_reason.startswith("manual_")
+    if automatic:
+        set_automatic_compaction_activity(redis_key, True)
     try:
-        user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
-        from agent.llm_system.request_capture import summary_scope
-        raw_envelope = conv.get("k_conv_blob")
-        key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
-        with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id, key_envelope=key_envelope):
-            summary_text = _call_summary_llm(user_prompt, main_model_id)
-    except Exception as e:
-        reason_code = context_policy._classify_summary_exception(e, main_model_id)  # pyright: ignore[reportPrivateUsage]
-        logger.warning(
-            "[%s] async context_compress LLM failed (%s:%s)",
-            request_id,
-            type(e).__name__,
-            reason_code,
-            exc_info=False,
+        try:
+            user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
+            from agent.llm_system.request_capture import summary_scope
+            raw_envelope = conv.get("k_conv_blob")
+            key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
+            with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id, key_envelope=key_envelope):
+                summary_text = _call_summary_llm(user_prompt, main_model_id)
+        except Exception as e:
+            reason_code = context_policy._classify_summary_exception(e, main_model_id)  # pyright: ignore[reportPrivateUsage]
+            logger.warning(
+                "[%s] async context_compress LLM failed (%s:%s)",
+                request_id,
+                type(e).__name__,
+                reason_code,
+                exc_info=False,
+            )
+            return f"skip:{reason_code}"
+
+        if not summary_text or len(summary_text) < 80:
+            return "skip:empty_summary"
+
+        gate_fail = _quality_gate_check(
+            summary_text, transcript, prev_text=plan["prev_text"]
         )
-        return f"skip:{reason_code}"
+        if gate_fail:
+            logger.warning(
+                "[%s] context_compress quality gate REJECTED new summary: %s "
+                "(transcript_len=%s summary_len=%s prev_len=%s) — keeping current active",
+                request_id,
+                gate_fail,
+                len(transcript),
+                len(summary_text),
+                len(plan["prev_text"]),
+            )
+            return f"skip:quality_gate:{gate_fail}"
 
-    if not summary_text or len(summary_text) < 80:
-        return "skip:empty_summary"
+        new_id = f"cs-{uuid.uuid4().hex[:12]}"
+        old_active_id = conv.get("active_context_summary_id")
+        record = {
+            "id": new_id,
+            "created_at": _utc_iso(),
+            "summary_text": summary_text,
+            "covers_exclusive_end": plan["new_until"],
+            "supersedes": old_active_id if isinstance(old_active_id, str) else None,
+        }
 
-    gate_fail = _quality_gate_check(
-        summary_text, transcript, prev_text=plan["prev_text"]
-    )
-    if gate_fail:
-        logger.warning(
-            "[%s] context_compress quality gate REJECTED new summary: %s "
-            "(transcript_len=%s summary_len=%s prev_len=%s) — keeping current active",
-            request_id,
-            gate_fail,
-            len(transcript),
-            len(summary_text),
-            len(plan["prev_text"]),
-        )
-        return f"skip:quality_gate:{gate_fail}"
+        try:
+            ok = append_compaction_record_and_set_active(
+                redis_client,
+                redis_key,
+                record=record,
+                prune_above_exclusive_end=plan["new_until"],
+                new_active_id=new_id,
+            )
+        except Exception as e:
+            logger.warning(
+                "[%s] async context_compress save failed: %s",
+                request_id,
+                e,
+                exc_info=False,
+            )
+            return "skip:save_error"
 
-    new_id = f"cs-{uuid.uuid4().hex[:12]}"
-    old_active_id = conv.get("active_context_summary_id")
-    record = {
-        "id": new_id,
-        "created_at": _utc_iso(),
-        "summary_text": summary_text,
-        "covers_exclusive_end": plan["new_until"],
-        "supersedes": old_active_id if isinstance(old_active_id, str) else None,
-    }
+        if not ok:
+            return "skip:save_skipped"
 
-    try:
-        ok = append_compaction_record_and_set_active(
-            redis_client,
-            redis_key,
-            record=record,
-            prune_above_exclusive_end=plan["new_until"],
-            new_active_id=new_id,
-        )
-    except Exception as e:
-        logger.warning(
-            "[%s] async context_compress save failed: %s",
-            request_id,
-            e,
-            exc_info=False,
-        )
-        return "skip:save_error"
-
-    if not ok:
-        return "skip:save_skipped"
-
-    return f"ok:new_id={new_id} covers_exclusive_end={plan['new_until']}"
+        return f"ok:new_id={new_id} covers_exclusive_end={plan['new_until']}"
+    finally:
+        if automatic:
+            set_automatic_compaction_activity(redis_key, False)
 
 
 def maybe_compress_and_update_conversation(

@@ -153,6 +153,7 @@ from agent.identity_system.storage import (
 from agent.conversation_system import run_finalize as _run_finalize
 from agent.conversation_system.compress import (
     apply_compaction_snapshot,
+    automatic_compaction_running,
     await_context_compaction_if_past_hard_limit,
     build_context_projection_l1_for_api,
     combined_projection_decision_tokens,
@@ -742,6 +743,8 @@ class FlopsRunner(Runner):
         # 每个 Runner（即每个 chat run）独占一个 prefill task；绝不放模块全局，避免
         # 多会话互相串信号。on_loop_start 建立（run 刚起、还没进 _assemble_run_context
         # 那段准备之前），首个实质模型增量/收尾/取消都会回收。
+        self._compaction_activity_task: Optional[asyncio.Task[None]] = None
+        self._compaction_activity_visible = False
         self._prefill_progress_task: Optional[asyncio.Task[None]] = None
         # on_loop_start 已经起过本轮第一个 prefill task；before_llm_call 据此判断第一次
         # 调用是不是紧跟在 on_loop_start 后面（那样已经覆盖，不用再起一次），见 before_llm_call。
@@ -850,6 +853,7 @@ class FlopsRunner(Runner):
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
         await self._stop_prefill_progress()
+        await self._stop_compaction_activity()
         if self._attempt_active:
             self._record_llm_attempt("cancelled" if status is RunStatus.STOPPED else "abandoned")
         await self._publish_context_usage(persist=True)
@@ -3137,6 +3141,36 @@ class FlopsRunner(Runner):
         留空子给未来误读"这个钩子不存在于产品层"。"""
         return None
 
+    async def _emit_compaction_activity(self, running: bool) -> None:
+        self._compaction_activity_visible = running
+        kind = "context_compaction_activity"
+        await self.emit(_ev.ProductEvent(kind, {"type": kind, "running": running}))
+
+    async def _watch_compaction_activity(self) -> None:
+        heartbeat_at = 0.0
+        loop = asyncio.get_running_loop()
+        while True:
+            running = automatic_compaction_running(self.conv_key)
+            now = loop.time()
+            if running != self._compaction_activity_visible or (running and now >= heartbeat_at):
+                await self._emit_compaction_activity(running)
+                heartbeat_at = now + 0.5
+            await asyncio.sleep(0.1)
+
+    async def _stop_compaction_activity(self) -> None:
+        task = getattr(self, "_compaction_activity_task", None)
+        if task is not None:
+            self._compaction_activity_task = None
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Context compaction activity observer failed")
+        if getattr(self, "_compaction_activity_visible", False):
+            await self._emit_compaction_activity(False)
+
     async def _emit_prefill_progress(self) -> None:
         """按服务器定义的四态文本发轻量事件，直到本 attempt 收到首个实质输出。"""
         phase = 0
@@ -3390,6 +3424,8 @@ class FlopsRunner(Runner):
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
         self._memory_snapshot_preflight()
+        if context_compress_enabled():
+            self._compaction_activity_task = asyncio.create_task(self._watch_compaction_activity())
         # prefill 脉冲起点：run 刚绑完请求事实、_assemble_run_context 那段准备
         # （压缩检查、上下文投影、wire 构造与 token 估算，长对话下实测能到 ~2 秒）
         # 还没开始，是本轮能拿到的最早时机——比 before_llm_call（进 LLM 调用前）

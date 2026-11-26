@@ -958,3 +958,60 @@ def test_diagnostic_write_failure_never_blocks_compaction(manual_env, monkeypatc
         assert state is not None and state["generation"] == 1 and active is not None
 
     asyncio.run(go())
+
+
+def test_provider_overflow_activity_tracks_actual_worker_and_clears_on_failure(manual_env, monkeypatch):
+    from agent.conversation_system.flops_runner import FlopsRunner
+
+    async def go():
+        cid, _ = manual_env.make_conv(messages=_synthetic_history(16))
+        redis_key = f"conversation:{manual_env.uid}:{cid}"
+        started = asyncio.Event()
+        release = asyncio.Event()
+        active_frame = asyncio.Event()
+        idle_frame = asyncio.Event()
+        frames = []
+        loop = asyncio.get_running_loop()
+
+        def fail_summary(_prompt, _model):
+            loop.call_soon_threadsafe(started.set)
+            asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=5)
+            raise RuntimeError("fixture summary failure")
+
+        async def capture(event):
+            frame = json.loads(manual_env.server.to_sse(event).removeprefix("data: "))
+            frames.append(frame)
+            (active_frame if frame["running"] else idle_frame).set()
+
+        monkeypatch.setattr(compress, "call_context_summary", fail_summary)
+        runner = object.__new__(FlopsRunner)
+        runner.conv_key = redis_key
+        runner.emit = capture
+        runner._compaction_activity_visible = False
+        runner._compaction_activity_task = asyncio.create_task(runner._watch_compaction_activity())
+        task = asyncio.create_task(compress.run_forced_compaction_exclusive(
+            user_id=manual_env.uid,
+            conversation_id=cid,
+            redis_client=manual_env.r,
+            redis_key=redis_key,
+            main_model_id=manual_env.model,
+            request_id="fixture-overflow",
+            trigger_reason="provider_context_overflow",
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            await asyncio.wait_for(active_frame.wait(), timeout=3)
+            assert frames[0] == {"type": "context_compaction_activity", "running": True}
+            status = (await manual_env.get_compact_status(cid)).json()
+            assert status["status"] == "running"
+            assert status["trigger_kind"] == "automatic"
+        finally:
+            release.set()
+            try:
+                assert (await task).startswith("skip:")
+                await asyncio.wait_for(idle_frame.wait(), timeout=3)
+            finally:
+                await runner._stop_compaction_activity()
+        assert frames[-1] == {"type": "context_compaction_activity", "running": False}
+
+    asyncio.run(go())
