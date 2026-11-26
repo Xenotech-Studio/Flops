@@ -447,6 +447,32 @@ def _load_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str) -> Optio
     return _parse_agent_record(raw)
 
 
+def agent_record_access_facts(
+    r: "Optional[SyncRedisLike]", user_id: str, agent_id: str
+) -> Optional[Tuple[bool, str]]:
+    """记忆注入的访问前提（不解密、不返回正文）：无 Redis / 无效 id / 无记录 → None；
+    否则 (是否加密, record 的 created_at)。created_at 标识 record 身份 —— agent 被删后
+    重建是新 record。供 run 内记忆定格判断授权前提是否仍与定格时一致。"""
+    uid = (user_id or "").strip()
+    aid = (agent_id or "").strip()
+    if not r or not uid or not _is_valid_agent_id_token(aid):
+        return None
+    raw = r.get(_agent_record_key(uid, aid))
+    if raw is None:
+        return None
+    s = _decode_redis_str(raw)
+    if not s.strip():
+        return None
+    try:
+        d = json.loads(s)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    rec = cast(Dict[str, Any], d)
+    return bool(rec.get("encrypted")), str(rec.get("created_at") or "")
+
+
 def get_agent_memory_recall_corpus_blocks(
     r: "Optional[SyncRedisLike]", user_id: str, agent_id: str
 ) -> List[Dict[str, str]]:

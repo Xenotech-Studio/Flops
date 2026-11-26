@@ -81,6 +81,7 @@ from agent.tools.tool_defs import (
 )
 from subsystems.push_system.apns import push_event as apns_push_event, spawn_push
 from .chatv2_state_impl import ChatV2RunStore
+from . import run_memory_snapshot
 from .store import (
     LAYOUT_META_FIELDS,
     pending_task_events_key,
@@ -666,6 +667,10 @@ class FlopsRunner(Runner):
         self._error_message = ""                  # describe_error 记下的用户文案，finalize 失败推送用
         self._llm_proxy_ctx: Any = None
         self._step_system_content: str = ""
+        # 本 run 自动注入的记忆段定格（worker 内存，见 run_memory_snapshot）；续起找不到
+        # 原定格时 _memory_snapshot_missing 记原因，首个模型请求前明确失败。
+        self._memory_snapshot: Optional[run_memory_snapshot.FrozenMemory] = None
+        self._memory_snapshot_missing = ""
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
         self._pkg_catalog: List[Dict[str, str]] = []
         self._opened_prompts: str = ""
@@ -1275,16 +1280,30 @@ class FlopsRunner(Runner):
         _window = self._identity_window_tokens()
         _agent_soul = await _agent.persona(self.session, query=self.query, agent_id=_baid, window_tokens=_window)
         _mem = _agent.memory
-        if isinstance(_mem, FlopsMemory):
-            _mem_sec = await _mem.recall(
-                self.session, query=self.query, agent_id=_baid, reference_text=_mem_ref,
-                window_tokens=_window,
-            )
+        # 记忆段 run 内定格：首次建造读一次（去重 + 裁剪后的最终文本，空串也算），之后逐字复用，
+        # 后台更新 / 去重参照 / 模型窗口变化都不改它；授权前提（绑定 agent / record / K_agent）
+        # 每次重核，变了才按现读重定格 —— 缓存不绕过撤权。
+        _access = run_memory_snapshot.current_access(redis_clients.redis_client_user, self.user_id, _baid)
+        _frozen: Optional[run_memory_snapshot.FrozenMemory] = getattr(self, "_memory_snapshot", None)
+        if _frozen is not None and _frozen.access == _access:
+            _mem_sec = _frozen.text
+        elif _frozen is None and getattr(self, "_memory_snapshot_missing", ""):
+            _mem_sec = ""   # 续起缺原定格：不读新版；本 run 在首个模型请求前失败（_build_completion_kw）
         else:
-            _mem_sec = get_agent_memory_system_section_text(
-                redis_clients.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
-                window_tokens=_window,
-            )
+            if isinstance(_mem, FlopsMemory):
+                _mem_sec = await _mem.recall(
+                    self.session, query=self.query, agent_id=_baid, reference_text=_mem_ref,
+                    window_tokens=_window,
+                )
+            else:
+                _mem_sec = get_agent_memory_system_section_text(
+                    redis_clients.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
+                    window_tokens=_window,
+                )
+            if _frozen is not None:
+                logger.info("[%s] RUN_MEMORY_SNAPSHOT_RESET run=%s reason=access_changed",
+                            self.request_id, self.chat_run_id)
+            self._memory_snapshot = run_memory_snapshot.FrozenMemory(_access, _mem_sec)
         _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
         self.primary_cc = len(_sys_content)
         self.primary_tok = estimate_tokens(_sys_content)
@@ -2283,6 +2302,34 @@ class FlopsRunner(Runner):
             if _session_log_opener is not None else None
         )
         self._bind_thinking_selection()
+        self._bind_memory_snapshot()
+
+    def _bind_memory_snapshot(self) -> None:
+        """续起（reload 续跑 / 挂起回应）沿用源 run 的记忆定格；新 run 一律从空开始、首建现读。
+
+        源 run 身份：reload 续跑 = internal_resume_run_id（端点已核 owner/conversation）；挂起回应 =
+        本会话自己挂起标记里的 run_id。暂存表按 (owner, conversation, run) 取，任一不符即取不到。
+        取不到（换进程 / 重启 / 旧 run / 超时）时源 run 必已或可能已发过模型请求（挂起只能
+        由模型的工具调用触发；reload 续跑没有可靠的"未发请求"证据），记原因、首请求前明确失败。"""
+        req = self.context
+        self._memory_snapshot = None
+        self._memory_snapshot_missing = ""
+        marker: Dict[str, Any] = self.session.meta.get(self.session.suspended_field) or {}
+        marker_run = str(marker.get("run_id") or "")
+        if req.internal_resume:
+            kind, source_run = "reload_resume", str(req.internal_resume_run_id or "")
+        elif req.resume_user_interaction:
+            kind, source_run = "interaction_resume", marker_run
+        else:
+            run_memory_snapshot.drop_stale(self.user_id, self.conversation_id, marker_run)
+            return
+        frozen = run_memory_snapshot.take(self.user_id, self.conversation_id, source_run) if source_run else None
+        if frozen is None:
+            self._memory_snapshot_missing = kind
+            logger.warning("[%s] RUN_MEMORY_SNAPSHOT_MISSING run=%s source_run=%s kind=%s",
+                           self.request_id, self.chat_run_id, source_run, kind)
+        else:
+            self._memory_snapshot = frozen
 
     def _run_model(self) -> str:
         selection = getattr(self, "_thinking_selection", None)
@@ -2410,7 +2457,9 @@ class FlopsRunner(Runner):
 
     @override
     async def on_interaction_requested(self, req: InteractionRequest, call: Any, index: int) -> None:
-        """挂起前的产品旁路：选择题登记 aq Redis 记录（长 TTL，允许事后很久才回应）+ APNs 提醒。"""
+        """挂起前的产品旁路：选择题登记 aq Redis 记录（长 TTL，允许事后很久才回应）+ APNs 提醒；
+        本 run 的记忆定格暂存进程内，供同进程续起沿用。"""
+        run_memory_snapshot.park(self.user_id, self.conversation_id, self.chat_run_id, self._memory_snapshot)
         if req.kind == "ask_user_question":
             record_ask_user_question(
                 self, list(req.payload.get("questions") or []), index, SUSPENDED_USER_INPUT_TTL_SECONDS,
@@ -2724,6 +2773,8 @@ class FlopsRunner(Runner):
         cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 →
         请求落盘 → litellm model/kwargs + smart thinking → 组装。
         输入取 scratch；旁路输出（call_messages / request_params）写回 scratch。"""
+        if getattr(self, "_memory_snapshot_missing", ""):
+            raise PreflightError(run_memory_snapshot.MISSING_SNAPSHOT_MESSAGE)
         if not context_prepared:
             await self._prepare_context_for_request()
         self._context_backfill = backfill
