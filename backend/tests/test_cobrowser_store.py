@@ -146,6 +146,36 @@ def test_shared_tab_create_mutation_replay_reuses_identity_but_new_mutation_does
     assert first["instances"] == [] and len(S.list_shared_tabs(r, U, "conv")) == 2
 
 
+def test_four_neutral_tabs_converge_on_two_devices_without_replay_growth_or_peer_materialization():
+    r = FakeRedis()
+    created = [
+        S.open_shared_tab(r, U, "four-tabs", "mac", S.NEW_TAB_URL, f"explicit-{index}")
+        for index in range(4)
+    ]
+    assert all(created)
+    expected = S.list_shared_tabs(r, U, "four-tabs")
+    assert len(expected) == 4
+    assert all(tab["instances"] == [] for tab in expected)
+
+    # Both devices consume the same authoritative identities. Reconnect/list
+    # replay is read-only, and replaying a committed explicit mutation cannot
+    # append another identity.
+    assert S.list_shared_tabs(r, U, "four-tabs") == expected
+    assert S.list_shared_tabs(r, U, "four-tabs") == expected
+    replay = S.open_shared_tab(r, U, "four-tabs", "windows", S.NEW_TAB_URL, "explicit-3")
+    assert replay["shared_tab_id"] == created[3]["shared_tab_id"]
+    assert len(S.list_shared_tabs(r, U, "four-tabs")) == 4
+
+    # Leaving one neutral page materializes only the initiating device. The
+    # peer keeps URL/preview metadata and must not acquire a browser entity.
+    navigated = S.navigate_shared_tab(
+        r, U, created[0]["shared_tab_id"], 1, 1, "https://example.test/page", "explicit",
+    )
+    assert navigated["ok"]
+    materialized = S.open_shared_instance(r, U, created[0]["shared_tab_id"], 1, "mac")
+    assert [row["device_id"] for row in materialized["instances"]] == ["mac"]
+
+
 def test_shared_tab_revision_and_tombstone_reject_stale_offline_reopen():
     r = FakeRedis()
     tab = S.open_shared_tab(r, U, "conv", "mac", "https://example.test/start")
