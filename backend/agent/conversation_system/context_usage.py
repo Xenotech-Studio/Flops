@@ -134,6 +134,44 @@ def project_display_wire(meta: dict[str, Any], messages: list[dict[str, Any]], *
     return convert_nonfirst_system_to_user_for_local_models(wire, model_id)
 
 
+def partial_display_estimate(wire: list[dict[str, Any]], tools: list[Any]) -> dict[str, Any] | None:
+    """Display-only text/tools projection, never a total or sending budget.
+
+    Omit whole nontext blocks (including URLs/base64) before using the existing
+    estimator. Only fixed category counts leave this function.
+    """
+    projected: list[dict[str, Any]] = []
+    omitted: dict[str, int] = {}
+    useful = bool(tools)
+    categories = {"image": "image", "image_url": "image", "input_image": "image",
+                  "audio": "audio", "input_audio": "audio", "video": "video",
+                  "input_video": "video", "file": "file", "input_file": "file"}
+    for message in wire:
+        item = dict(message)
+        content = item.get("content")
+        useful = useful or bool(item.get("tool_calls"))
+        if isinstance(content, str):
+            useful = useful or bool(content.strip())
+        elif isinstance(content, list):
+            parts: list[dict[str, Any]] = []
+            for raw in cast(list[Any], content):
+                part = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+                kind = str(part.get("type") or "")
+                if kind in ("text", "input_text") and isinstance(part.get("text"), str):
+                    parts.append({"type": kind, "text": part["text"]})
+                    useful = useful or bool(part["text"].strip())
+                else:
+                    category = categories.get(kind, "other")
+                    omitted[category] = omitted.get(category, 0) + 1
+            item["content"] = parts
+        projected.append(item)
+    if not omitted or not useful:
+        return None
+    estimate = build_final_wire_token_estimate(projected, tools, system_layers={}, canonical_projection_estimate=0)
+    return {"version": 1, "kind": "partial", "tokens": estimate["estimate_total"],
+            "source": "text_tools_projection", "omitted": omitted}
+
+
 def build_snapshot(*, user_id: str, conversation_id: str, model_id: str, run_id: str,
                    request_id: str, step: int, meta: dict[str, Any], messages: list[dict[str, Any]],
                    wire: list[dict[str, Any]], tools: list[Any], anchor: Optional[dict[str, Any]],
@@ -274,6 +312,8 @@ def context_usage_for_api(conversation: dict[str, Any], *, user_id: str, convers
         "reason": "history_changed" if own else "legacy_boundary_unavailable", "streaming": False,
         "history_boundary": boundary, "wire_fingerprint": None,
     }
+    if valid and state.get("display_estimate") is not None:
+        result["display_estimate"] = state["display_estimate"]
     result.update({"version": 1, "conversation_id": conversation_id, "model_id": model,
                    "selected_model_id": selected_model_id, "window": window, "last_input": last})
     return result

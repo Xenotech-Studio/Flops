@@ -47,3 +47,24 @@ Desktop 的完整 GET 与 metadata GET 在闲置分叉缺少可信数字时，�
 ClientRemote、传输加密和 ASGI continue/GET/preview 路径验证明文/加密会话 + 加密人设。
 覆盖旧分叉补算、metadata 刷新、错误密钥、零会话/人设写入和无消息发送。
 Desktop `test_fork_context_usage.py` 验证身份/模型/完整边界竞争和运行中跳过。
+
+## 非文本输入的部分展示估算
+
+非文本保护仍保持 `basis=unknown`、`current_tokens=null`、
+`reason=final_wire_unavailable`。另一个可选字段 `display_estimate` 只供 UI：
+`version=1, kind=partial, source=text_tools_projection, tokens, omitted`。
+它从已验证的子投影复制出文本、system、摘要与工具结构，整块剔除非文本后调用
+现有估算器；不下载图片，不读取其 URL/base64 作为文本，不更换 tokenizer。
+遗漏只输出 image/audio/video/file/other 的数量，不输出内容或地址。
+没有可用文本/工具时仍无值。此字段不参与发送预算、压缩规划或安全闸。
+
+API 仅在原有身份、历史、模型及配置校验通过时公开它；旧客户端仍读到未知。
+新 Desktop 区分实测、整体估算、部分估算和未知，进度环和点击区域保持原样，不附加小字。估算性质仅在展开详情中用正常字号标「约」。
+部分值显示「仅已计入部分」、遗漏类别/数量及「实际总占用可能更高，不能据此判断剩余容量」。
+模型切换、窗口配置变动或历史失效时不能继续显示旧部分值。正常请求快照取代分叉预览。
+既有分叉通过原先的只读补算路由取得新字段，不需要修改其持久化快照。
+
+对应反馈的类型核查仅聚合了活跃历史块类型：1 个 image_url 图片块；未取图片地址、正文或密钥。
+测试使用独立的文本＋1 个图片块及加密人设，验证 continue、Core GET、metadata GET、
+只读恢复和真实 HTTP 数字响应到前端 formatter/DOM 的传递。另覆盖音频、未知块、
+长 base64 不计入文本、无可用部分值、模型/历史失效和安全字段仍为未知。

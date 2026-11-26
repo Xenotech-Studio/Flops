@@ -19,7 +19,8 @@ from infra import sqlite
 
 
 @pytest.mark.parametrize('encrypted', [False, True])
-def test_actual_desktop_fork_and_existing_fork_readonly_recovery(env, encrypted, monkeypatch, tmp_path):
+@pytest.mark.parametrize('media', [False, True])
+def test_actual_desktop_fork_and_existing_fork_readonly_recovery(env, encrypted, media, monkeypatch, tmp_path):
     desktop = Path(__file__).resolve().parents[2] / 'FlopsDesktop'
     if not (desktop / 'python_core').is_dir():
         pytest.skip('Desktop checkout required for cross-project contract')
@@ -57,6 +58,21 @@ def test_actual_desktop_fork_and_existing_fork_readonly_recovery(env, encrypted,
         meta['k_conv_blob'] = base64.b64encode(aes_gcm_encrypt(source.k, kuser)).decode()
     env.db.patch_meta(source.cid, meta, owner_id=UID)
     assert source.compact().startswith('ok:')
+    if media:
+        from agent.conversation_system import context_usage
+        monkeypatch.setattr(context_usage, 'strip_image_url_parts_for_nonvision_model', lambda wire, model: wire)
+        session = source.load_session()
+        session.append({'role': 'user', 'content': [
+            {'type': 'text', 'text': 'Synthetic screenshot-equivalent image input'},
+            {'type': 'image_url', 'image_url': {'url': 'https://invalid.example/fixture.png'}}]})
+        source.sync(session)
+    def assert_display(usage):
+        if media:
+            assert usage['basis'] == 'unknown' and usage['current_tokens'] is None
+            assert usage['display_estimate']['tokens'] > 0
+            assert usage['display_estimate']['omitted'] == {'image': 1}
+        else:
+            assert usage['current_tokens'] > 0 and usage['basis'] == 'wire_estimate'
     token = 'isolated-desktop-fork-token'
     env.r.set(f'user:{UID}', json.dumps({'id': UID}))
     env.r.set(f'access_token:{UID}:{token}', 'fixture-device')
@@ -86,8 +102,7 @@ def test_actual_desktop_fork_and_existing_fork_readonly_recovery(env, encrypted,
     fork_body = next(body for method, path, body in requests if path.endswith('/continue'))
     assert fork_body['k_agent_wire'] and fork_body['k_agent_wire'] != base64.b64encode(kagent).decode()
     assert bool(fork_body.get('k_child_wire')) == encrypted
-    assert child['context_usage']['current_tokens'] > 0
-    assert child['context_usage']['basis'] == 'wire_estimate'
+    assert_display(child['context_usage'])
     assert child['context_usage']['last_input'] is None
     assert child['context_usage']['model_id'] == MODEL
     assert 'context_usage_snapshot' not in child
@@ -107,9 +122,11 @@ def test_actual_desktop_fork_and_existing_fork_readonly_recovery(env, encrypted,
                        query={'mark_read': 'false', 'messages_limit': '2'})
     assert old['context_usage']['current_tokens'] is None
     reopened = svc.get_conversation(cid, messages_limit=2, mark_read=False)['conversation']
-    assert reopened['context_usage']['current_tokens'] > 0
+    assert_display(reopened['context_usage'])
+    if media and not encrypted and os.getenv('FLOPS_PARTIAL_USAGE_ARTIFACT'):
+        Path(os.environ['FLOPS_PARTIAL_USAGE_ARTIFACT']).write_text(json.dumps(reopened['context_usage']))
     assert reopened['context_usage']['history_boundary'] == old['context_usage']['history_boundary']
-    assert svc.get_conversation_meta(cid)['conversation']['context_usage']['current_tokens'] > 0
+    assert_display(svc.get_conversation_meta(cid)['conversation']['context_usage'])
     assert stored() == before
     assert env.r.get(agent_record_key) == agent_before
     assert hybrid_store.load_conversation_meta(env.r, UID, cid).get('context_usage_snapshot') is None

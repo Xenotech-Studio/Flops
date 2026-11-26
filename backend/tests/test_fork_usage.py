@@ -160,3 +160,41 @@ def test_readonly_empty_identity_does_not_seed_or_write(env):
             model_id=MODEL, child_key=key, persist=False))
         assert result is None
         assert env.r.get(f'agent:{UID}:empty-preview') == before
+
+
+def test_partial_display_omits_all_nontext_payloads_without_changing_budget():
+    import copy
+    wire = [{'role': 'system', 'content': 'synthetic system'}, {'role': 'user', 'content': [
+        {'type': 'text', 'text': 'synthetic retained text'},
+        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'A' * 90000}},
+        {'type': 'input_audio', 'data': 'B' * 80000},
+        {'type': 'unrecognized', 'payload': 'C' * 70000}]}]
+    before = copy.deepcopy(wire)
+    partial = cu.partial_display_estimate(wire, [])
+    assert partial['kind'] == 'partial' and partial['source'] == 'text_tools_projection'
+    assert partial['omitted'] == {'image': 1, 'audio': 1, 'other': 1}
+    assert 0 < partial['tokens'] < 1000
+    assert wire == before
+    assert 'synthetic' not in json.dumps(partial) and 'base64' not in json.dumps(partial)
+    wire[-1]['content'][1]['image_url']['url'] = 'https://invalid.example/image.png'
+    assert cu.partial_display_estimate(wire, []) == partial
+    assert cu.partial_display_estimate([{'role': 'user', 'content': [{'type': 'image_url'}]}], []) is None
+    assert cu.partial_display_estimate([{'role': 'user', 'content': 'text'}], []) is None
+
+
+def test_partial_estimate_has_same_scope_history_and_model_validation(env, monkeypatch):
+    source = Conv(env, [{'role': 'user', 'content': [
+        {'type': 'text', 'text': 'text'}, {'type': 'image_url', 'image_url': {'url': 'https://invalid.example/image'}}]}])
+    env.db.patch_meta(source.cid, {'bound_agent_id': 'default'}, owner_id=UID)
+    monkeypatch.setattr(cu, 'strip_image_url_parts_for_nonvision_model', lambda wire, model: wire)
+    child, key = _fork_fixture(env, source)
+    conv, usage = initialize(env, child, key)
+    assert usage['basis'] == 'unknown' and usage['current_tokens'] is None
+    assert usage['display_estimate']['tokens'] > 0
+    assert usage['display_estimate']['omitted'] == {'image': 1}
+    assert usage['last_input'] is None and conv[cu.SNAPSHOT_KEY]['anchor'] is None
+    for uid, cid, model in [(UID, child['id'], 'other'), ('foreign', child['id'], MODEL), (UID, 'other', MODEL)]:
+        invalid = cu.context_usage_for_api(conv, user_id=uid, conversation_id=cid, selected_model_id=model)
+        assert invalid.get('display_estimate') is None
+    conv['history_revision_seq'] = 42
+    assert cu.context_usage_for_api(conv, user_id=UID, conversation_id=child['id'], selected_model_id=MODEL).get('display_estimate') is None

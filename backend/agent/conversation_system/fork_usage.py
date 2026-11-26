@@ -97,6 +97,8 @@ async def initialize_fork_usage(*, runtime: Any, redis: Any, user_id: str,
             projection_unverified=media)
         if configuration != context_usage.fork_configuration(model_id):
             return None
+        if media:
+            snapshot["display_estimate"] = context_usage.partial_display_estimate(wire, tools)
         snapshot["fork_configuration"] = configuration
         snapshot["requires_final_wire"] = media
         # Revalidate after projection, without loading another copy of history.
