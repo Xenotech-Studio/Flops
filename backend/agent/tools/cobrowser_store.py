@@ -1032,6 +1032,28 @@ def select_shared_tab(redis_client: Any, user_id: str, conversation_id: str, sha
             pass
 
 
+def select_unselected_shared_tab(redis_client: Any, user_id: str, conversation_id: str, shared_tab_id: str) -> Dict[str, Any]:
+    """Give an unselected workspace the identity a device is already presenting.
+
+    Never replaces a selection: an explicit click (or any other writer) that
+    lands first moves the revision and this CAS loses without retrying.
+    """
+    current = get_shared_selection(redis_client, user_id, conversation_id)
+    if _s(current.get("shared_tab_id")):
+        return {"ok": False, "error": "already_selected", "selection": current}
+    return select_shared_tab(redis_client, user_id, conversation_id, shared_tab_id, int(current.get("revision") or 0))
+
+
+def _shared_close_fallback(redis_client: Any, user_id: str, conversation_id: str, tab_id: str, closing: set[str]) -> str:
+    """Left neighbour first, then right, in the order clients render the rail."""
+    ids = [_s(row.get("shared_tab_id")) for row in list_shared_tabs(redis_client, user_id, conversation_id)]
+    if tab_id not in ids:
+        return ""
+    index = ids.index(tab_id)
+    usable = [x for x in reversed(ids[:index]) if x not in closing] + [x for x in ids[index + 1:] if x not in closing]
+    return usable[0] if usable else ""
+
+
 def open_shared_instance(redis_client: Any, user_id: str, shared_tab_id: str, generation: int, device_id: str) -> Optional[Dict[str, Any]]:
     """Add an instance only after an explicit local-open action."""
     tab_id, did = _s(shared_tab_id), _s(device_id)
@@ -1128,40 +1150,61 @@ def close_shared_instance(redis_client: Any, user_id: str, shared_tab_id: str, g
         return {"ok": False, "error": "storage_failed"}
 
 
-def delete_shared_tab(redis_client: Any, user_id: str, shared_tab_id: str, generation: int) -> Dict[str, Any]:
-    """Delete all replicas and leave a non-expiring tombstone for offline clients."""
+def delete_shared_tab(
+    redis_client: Any, user_id: str, shared_tab_id: str, generation: int, closing: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """Delete all replicas and leave a non-expiring tombstone for offline clients.
+
+    ``closing`` lists the rest of a batch so the fallback never lands on a tab
+    that is about to disappear too.
+    """
+    from redis.exceptions import WatchError
+
     tab_id = _s(shared_tab_id)
     tab = _load_shared_tab(redis_client, user_id, tab_id)
     if not tab:
         return {"ok": bool(redis_client.get(_shared_tombstone_key(user_id, tab_id))), "deleted": True}
     if int(tab.get("generation") or 0) != int(generation):
         return {"ok": False, "error": "stale_generation"}
+    cid = _s(tab.get("conversation_id"))
     tombstone = {"shared_tab_id": tab_id, "generation": int(generation), "deleted_at": int(time.time() * 1000)}
-    try:
-        pipe = redis_client.pipeline()
-        active_key = _shared_active_key(user_id, _s(tab.get("conversation_id")))
-        pipe.watch(active_key)
-        active = get_shared_selection(pipe, user_id, _s(tab.get("conversation_id")))
-        selection: Optional[Dict[str, Any]] = None
-        if _s(active.get("shared_tab_id")) == tab_id:
-            # A deletion is a workspace-wide selection change. Advance the
-            # revision so a delayed pre-delete inbox event cannot re-select the
-            # tombstoned identity on another device.
-            selection = {"shared_tab_id": "", "revision": int(active.get("revision") or 0) + 1}
-        pipe.multi()
-        pipe.set(_shared_tombstone_key(user_id, tab_id), json.dumps(tombstone, ensure_ascii=False))
-        pipe.delete(_shared_tab_key(user_id, tab_id))
-        pipe.srem(_shared_conv_key(user_id, _s(tab.get("conversation_id"))), tab_id)
-        if selection is not None:
-            pipe.set(active_key, json.dumps(selection, ensure_ascii=False))
-        for row in _shared_instances(tab):
-            pipe.srem(_shared_device_key(user_id, _s(row.get("device_id"))), tab_id)
-        pipe.execute()
-        return {"ok": True, "deleted": True, "instances": _shared_instances(tab), "shared_selection": selection,
-                "conversation_id": _s(tab.get("conversation_id"))}
-    except Exception:  # noqa: BLE001
-        logger.exception("delete shared tab failed")
-        return {"ok": False, "error": "storage_failed"}
+    for _ in range(5):
+        pipe: Any = None
+        try:
+            pipe = redis_client.pipeline()
+            active_key = _shared_active_key(user_id, cid)
+            # The rail is watched too: the fallback must still exist at commit.
+            pipe.watch(active_key, _shared_conv_key(user_id, cid))
+            active = get_shared_selection(pipe, user_id, cid)
+            selection: Optional[Dict[str, Any]] = None
+            if _s(active.get("shared_tab_id")) == tab_id:
+                # A deletion is a workspace-wide selection change. Advance the
+                # revision so a delayed pre-delete inbox event cannot re-select
+                # the tombstoned identity on another device.  Whoever deletes
+                # (user ×, Agent, another device) moves the selection to the
+                # same neighbour every client's close fallback would pick.
+                fallback = _shared_close_fallback(redis_client, user_id, cid, tab_id, closing or set())
+                selection = {"shared_tab_id": fallback, "revision": int(active.get("revision") or 0) + 1}
+            pipe.multi()
+            pipe.set(_shared_tombstone_key(user_id, tab_id), json.dumps(tombstone, ensure_ascii=False))
+            pipe.delete(_shared_tab_key(user_id, tab_id))
+            pipe.srem(_shared_conv_key(user_id, cid), tab_id)
+            if selection is not None:
+                pipe.set(active_key, json.dumps(selection, ensure_ascii=False))
+            for row in _shared_instances(tab):
+                pipe.srem(_shared_device_key(user_id, _s(row.get("device_id"))), tab_id)
+            pipe.execute()
+            return {"ok": True, "deleted": True, "instances": _shared_instances(tab), "shared_selection": selection,
+                    "conversation_id": cid}
+        except WatchError:
+            continue
+        except Exception:  # noqa: BLE001
+            logger.exception("delete shared tab failed")
+            return {"ok": False, "error": "storage_failed"}
+        finally:
+            if pipe is not None:
+                pipe.reset()
+    return {"ok": False, "error": "storage_failed"}
 
 
 def delete_shared_tabs_batch(
@@ -1199,8 +1242,9 @@ def delete_shared_tabs_batch(
     instances: List[Dict[str, Any]] = []
     selection: Optional[Dict[str, Any]] = None
     deleted = 0
+    closing = {tab_id for tab_id, _ in unique}
     for tab_id, generation in unique:
-        result = delete_shared_tab(redis_client, user_id, tab_id, generation)
+        result = delete_shared_tab(redis_client, user_id, tab_id, generation, closing)
         if not result.get("ok"):
             return {"ok": False, "error": result.get("error") or "delete_rejected"}
         if result.get("deleted"):
@@ -1281,6 +1325,7 @@ __all__ = [
     "delete_shared_tabs_batch",
     "get_shared_selection",
     "select_shared_tab",
+    "select_unselected_shared_tab",
     "close_window",
     "remove_windows",
     "list_conversation_windows",

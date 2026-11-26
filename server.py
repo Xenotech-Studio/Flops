@@ -7473,18 +7473,32 @@ async def _cobrowser_adopt_legacy_shared_instance(user_id: str, device_id: str, 
     row: Optional[Dict[str, Any]] = next((item for item in instances if str(item.get("device_id") or "") == device_id), None)
     if not isinstance(row, dict):
         return
+    cid = str(tab.get("conversation_id") or "")
     try:
-        await _send_run_tool_and_wait_stream(
+        result = await _send_run_tool_and_wait_stream(
             user_id=user_id, device_id=device_id, task_id=uuid.uuid4().hex,
             tool_name="local_browser_relay", arguments={"command": "sharedtab.adopt", "args": {
                 "legacyWindowId": window_id, "sharedTabId": tab.get("shared_tab_id"),
                 "generation": tab.get("generation"), "instanceId": row.get("instance_id"),
                 "ownerConversationId": tab.get("conversation_id"),
             }}, stream_sink=None, timeout_seconds=10.0,
-            conversation_id=str(tab.get("conversation_id") or "") or None,
+            conversation_id=cid or None,
         )
     except Exception:  # noqa: BLE001
         logger.debug("shared legacy instance adoption skipped", exc_info=True)
+        return
+    # A v1 tab was highlighted by the device-local active window; as a shared
+    # chip it is highlighted only by the workspace selection.  Carry that over
+    # when the device was presenting it and nothing is selected yet.  Older
+    # executors do not report `presented`, so they never move the selection.
+    if not isinstance(result, dict) or result.get("ok") is False or result.get("presented") is not True:  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界
+        return
+    selected = await asyncio.to_thread(
+        cobrowser_store.select_unselected_shared_tab, redis_client_user, user_id, cid, str(tab.get("shared_tab_id") or ""),
+    )
+    selection = selected.get("selection")
+    if selected.get("ok") and isinstance(selection, dict):
+        await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, cast("Dict[str, Any]", selection))
 
 
 def _require_shared_tab_v2_executor(user_id: str, device_id: str) -> str:

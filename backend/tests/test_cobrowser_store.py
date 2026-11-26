@@ -236,6 +236,113 @@ def test_shared_batch_delete_is_bounded_deduplicated_and_conversation_scoped():
     assert rejected["error"] == "wrong_conversation"
 
 
+def _rail(r, conv="conv", count=4):
+    for i in range(count):
+        assert S.open_shared_tab(r, U, conv, "mac", f"https://example.test/{i}")
+    return [row["shared_tab_id"] for row in S.list_shared_tabs(r, U, conv)]
+
+
+def _select(r, tab_id, conv="conv"):
+    current = S.get_shared_selection(r, U, conv)
+    assert S.select_shared_tab(r, U, conv, tab_id, current["revision"])["ok"]
+
+
+def _delete(r, tab_id):
+    return S.delete_shared_tab(r, U, tab_id, 1)
+
+
+def test_deleting_selected_shared_tab_moves_selection_left_first_for_any_deleter():
+    """An Agent/server-side delete must leave the same selection a UI × would."""
+    r = FakeRedis()
+    a, b, c, d = _rail(r)
+    _select(r, c)
+    assert _delete(r, c)["shared_selection"] == {"shared_tab_id": b, "revision": 2}
+    _select(r, a)  # first chip: no left neighbour, so the right one
+    assert _delete(r, a)["shared_selection"] == {"shared_tab_id": b, "revision": 4}
+    assert _delete(r, b)["shared_selection"] == {"shared_tab_id": d, "revision": 5}
+    assert _delete(r, d)["shared_selection"] == {"shared_tab_id": "", "revision": 6}
+
+
+def test_deleting_unselected_shared_tab_leaves_selection_alone():
+    r = FakeRedis()
+    a, b, c, _d = _rail(r)
+    _select(r, b)
+    assert _delete(r, a)["shared_selection"] is None
+    assert _delete(r, c)["shared_selection"] is None
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": b, "revision": 1}
+
+
+def test_batch_delete_fallback_skips_every_tab_in_the_batch():
+    r = FakeRedis()
+    a, b, c, d = _rail(r, count=5)[:4]
+    _select(r, c)
+    batch = [{"shared_tab_id": x, "generation": 1} for x in (c, b, a)]
+    result = S.delete_shared_tabs_batch(r, U, "conv", batch)
+    # Never a neighbour that disappears in the same request.
+    assert result["shared_selection"]["shared_tab_id"] == d
+    assert S.get_shared_selection(r, U, "conv")["shared_tab_id"] == d
+
+
+def test_select_unselected_never_overrides_a_selection():
+    r = FakeRedis()
+    a, b, _c, _d = _rail(r)
+    first = S.select_unselected_shared_tab(r, U, "conv", a)
+    assert first["ok"] and first["selection"] == {"shared_tab_id": a, "revision": 1}
+    again = S.select_unselected_shared_tab(r, U, "conv", b)
+    assert again["error"] == "already_selected"
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": a, "revision": 1}
+    # A selection that points at a deleted identity counts as unselected.
+    r.delete(S._shared_tab_key(U, a))
+    assert S.select_unselected_shared_tab(r, U, "conv", b)["selection"] == {"shared_tab_id": b, "revision": 2}
+
+
+def test_delete_fallback_and_carry_over_cas_against_real_redis(monkeypatch):
+    """Real WATCH semantics (isolated test Redis): a concurrent rail change or
+    click during the transaction is retried or wins, never overwritten."""
+    import redis
+
+    r = redis.Redis()
+    user = f"probe-{S.secrets.token_hex(4)}"
+    for i in range(3):
+        tab, _ = S.create_shared_tab(r, user, "conv", "mac", f"https://example.test/{i}", f"m{i}")
+        assert tab
+    a, b, c = [row["shared_tab_id"] for row in S.list_shared_tabs(r, user, "conv")]
+    assert S.select_shared_tab(r, user, "conv", c, 0)["ok"]
+    original = S._shared_close_fallback
+    picks = []
+
+    def racing_fallback(*args):
+        pick = original(*args)
+        picks.append(pick)
+        if len(picks) == 1:
+            # Another device deletes the chosen fallback before this commits.
+            assert S.delete_shared_tab(redis.Redis(), user, pick, 1)["ok"]
+        return pick
+
+    monkeypatch.setattr(S, "_shared_close_fallback", racing_fallback)
+    result = S.delete_shared_tab(r, user, c, 1)
+    assert picks == [b, a], "WATCH on the rail forces a retry with a live neighbour"
+    assert result["ok"] and result["shared_selection"]["shared_tab_id"] == a
+    assert S.get_shared_selection(r, user, "conv")["shared_tab_id"] == a
+    monkeypatch.setattr(S, "_shared_close_fallback", original)
+
+    # Carry-over loses to an explicit click that lands first.
+    assert S.select_shared_tab(r, user, "conv", "", S.get_shared_selection(r, user, "conv")["revision"])["ok"]
+    stale = S.get_shared_selection(r, user, "conv")
+    original_select = S.select_shared_tab
+
+    def click_first(client, uid, cid, tab_id, base):
+        original_select(redis.Redis(), uid, cid, a, stale["revision"])
+        return original_select(client, uid, cid, tab_id, base)
+
+    monkeypatch.setattr(S, "select_shared_tab", click_first)
+    d, _ = S.create_shared_tab(r, user, "conv", "mac", "https://example.test/d", "md")
+    assert d
+    lost = S.select_unselected_shared_tab(r, user, "conv", d["shared_tab_id"])
+    assert lost["error"] == "selection_conflict"
+    assert S.get_shared_selection(r, user, "conv")["shared_tab_id"] == a
+
+
 def test_shared_selection_endpoints_expose_one_workspace_identity_without_executor_gate():
     """Selection is workspace presentation, not a browser command or instance open."""
     import asyncio
@@ -288,6 +395,57 @@ def test_shared_batch_delete_endpoint_coalesces_reaps_by_device():
     relay = next(call for call in pushed if call[0] == "relay")
     assert relay[2]["device_id"] == "mac"
     assert len(relay[2]["arguments"]["args"]["tabs"]) == 2
+
+
+def test_agent_delete_endpoint_publishes_the_neighbour_selection():
+    """local_browser_shared_tabs op=delete reaches /shared_tabs/delete with no
+    UI fallback behind it; the endpoint itself must leave a selection."""
+    import asyncio
+
+    r = FakeRedis()
+    a, b, _c, _d = _rail(r)
+    _select(r, b)
+    delete, pushed, _ = _endpoint("cobrowser_shared_tab_delete", r)
+    result = asyncio.run(delete({"shared_tab_id": b, "generation": 1}, U))
+    selection = {"shared_tab_id": a, "revision": 2}
+    assert result["shared_selection"] == selection
+    assert ("cobrowser_shared_selection", (U, "conv", selection)) in pushed
+
+
+def test_legacy_adoption_carries_the_presented_highlight_into_an_unselected_workspace():
+    import asyncio
+
+    r = FakeRedis()
+    S.upsert_windows(r, U, EID, [W("win-shown", "conv"), W("win-bg", "conv", url="https://e.com/bg"),
+                                 W("win-old", "conv", url="https://e.com/old")])
+    migrated = {wid: S.migrate_legacy_window_to_shared(r, U, "conv", f"{EID}:{wid}", EID)["shared_tab"]
+                for wid in ("win-shown", "win-bg", "win-old")}
+    # Migration alone never selects (the bug: chip shown, nothing highlighted).
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 0}
+    adopt, pushed, _ = _endpoint("_cobrowser_adopt_legacy_shared_instance", r)
+    replies = {"win-bg": {"ok": True, "presented": False}, "win-old": {"ok": True},
+               "win-shown": {"ok": True, "presented": True}}
+
+    async def relay(**kwargs):
+        args = kwargs["arguments"]["args"]
+        assert kwargs["arguments"]["command"] == "sharedtab.adopt"
+        return replies[args["legacyWindowId"]]
+
+    adopt.__globals__["_send_run_tool_and_wait_stream"] = relay
+    # Background tabs and executors that do not report `presented` never select.
+    asyncio.run(adopt(U, EID, "win-bg", migrated["win-bg"]))
+    asyncio.run(adopt(U, EID, "win-old", migrated["win-old"]))
+    assert S.get_shared_selection(r, U, "conv") == {"shared_tab_id": "", "revision": 0}
+    asyncio.run(adopt(U, EID, "win-shown", migrated["win-shown"]))
+    selection = {"shared_tab_id": migrated["win-shown"]["shared_tab_id"], "revision": 1}
+    assert S.get_shared_selection(r, U, "conv") == selection
+    assert ("cobrowser_shared_selection", (U, "conv", selection)) in pushed
+    # A later presented adoption (e.g. another device's tab) cannot steal it.
+    replies["win-bg"] = {"ok": True, "presented": True}
+    pushed.clear()
+    asyncio.run(adopt(U, EID, "win-bg", migrated["win-bg"]))
+    assert S.get_shared_selection(r, U, "conv") == selection
+    assert not [call for call in pushed if call[0] == "cobrowser_shared_selection"]
 
 
 def test_adjacent_creation_order_and_idempotent_sync():
