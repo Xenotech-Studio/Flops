@@ -26,6 +26,13 @@ from agent.llm_system.wire_prep import (
 SNAPSHOT_KEY = "context_usage_snapshot"
 
 
+def fork_configuration(model_id: str) -> str:
+    """Invalidate a pre-run estimate when window/estimator configuration changes."""
+    from .compress import context_policy_config
+    return _digest([model_id, model_context_window_info(model_id),
+                    repr(context_policy_config()), repr(token_estimation_parameters())])
+
+
 def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -245,13 +252,19 @@ def context_usage_for_api(conversation: dict[str, Any], *, user_id: str, convers
     total = _number(conversation.get("message_count"))
     boundary = history_boundary(conversation, messages, total=total)
     valid = own and (live or state.get("history_boundary") == boundary)
-    last = _last_input(state.get("anchor")) if own else _legacy_input(messages)
+    # A fork's historical provider usage belongs to its parent, including its
+    # model/window. It is not an observation of the child before its first run.
+    last = _last_input(state.get("anchor")) if own else (None if conversation.get("forked_from") else _legacy_input(messages))
     model = str(state.get("model_id") or selected_model_id) if own else str((last or {}).get("model_id") or selected_model_id)
     # Imported histories must not read another account's live SIWC catalog.
     foreign_owner_catalog = market_id_of(model).startswith(("siwc/", "codex/")) and split_owner(model)[0] not in (None, user_id)
     window = default_context_window_info() if foreign_owner_catalog else model_context_window_info(model)
     if foreign_owner_catalog:
         valid = False
+    if "fork_configuration" in state:
+        valid = valid and model == selected_model_id and not foreign_owner_catalog
+        if valid:
+            valid = state["fork_configuration"] == fork_configuration(selected_model_id)
     allowed = ("run_id", "request_id", "step", "basis", "estimated", "current_tokens",
                "estimated_added_tokens", "as_of", "reason", "streaming", "history_boundary", "wire_fingerprint")
     result = {k: state.get(k) for k in allowed} if valid else {

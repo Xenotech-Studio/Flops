@@ -93,6 +93,12 @@ FORKED_META_DROP_FIELDS = frozenset(
         "updated_at",
         "active_chat_v2_run_id",
         "usage_stats",
+        # Request budgets authenticate the parent's wire, model and history.
+        # The endpoint computes a fresh child estimate while its key is available.
+        "context_usage_snapshot",
+        "context_projection_snapshot",
+        "context_usage",
+        "context_projection_l1",
         "title_user_set",
         # 与 conv 身份强绑定的 wire/key 字段：child 版本由 caller 通过新参数提供
         "k_conv_blob",

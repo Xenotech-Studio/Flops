@@ -219,6 +219,7 @@ def test_formal_continue_api_preserves_covered_history_and_continues(env, encryp
     from agent.conversation_system.store import save_merged_conversation
 
     source = Conv(env, rounds(12), encrypted=encrypted)
+    env.db.patch_meta(source.cid, {"bound_agent_id": "default"}, owner_id=UID)
     assert source.compact().startswith("ok:")
     session = source.load_session()
     session.append({"role": "tool", "tool_call_id": "orphan", "content": "discard"})
@@ -246,7 +247,16 @@ def test_formal_continue_api_preserves_covered_history_and_continues(env, encryp
             response = await client.post(f"/api/conversations/{source.cid}/continue", json=body,
                                          headers={"Authorization": f"Bearer {token_string}"})
             assert response.status_code == 200, response.text[:500]
-            return response.json()
+            child = response.json()
+            assert "context_usage_snapshot" not in child
+            assert child["context_usage"]["basis"] == "wire_estimate"
+            assert child["context_usage"]["current_tokens"] > 0
+            reloaded = await client.get(f"/api/conversations/{child['id']}?mark_read=false&messages_limit=20",
+                                       headers={"Authorization": f"Bearer {token_string}"})
+            assert reloaded.status_code == 200
+            assert reloaded.json()["context_usage"]["current_tokens"] == child["context_usage"]["current_tokens"]
+            assert "context_usage_snapshot" not in reloaded.json()
+            return child
 
     child = asyncio.run(request())
     assert child["active_context_summary_id"] == source_state[1].id
