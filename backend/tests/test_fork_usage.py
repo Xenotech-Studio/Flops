@@ -115,3 +115,48 @@ def test_summary_fallback_estimate_excludes_parent_future(env, encrypted, monkey
     assert usage['basis'] == 'wire_estimate'
     assert usage['history_boundary']['summary_id'] == archives[1].id
     assert len(conv['messages']) == archives[1].covers_exclusive_end
+
+
+@pytest.mark.parametrize('change', ['history', 'model', 'agent', 'active', 'configuration', 'identity'])
+def test_readonly_preview_rejects_concurrent_change(env, monkeypatch, change):
+    source = Conv(env, rounds(2))
+    env.db.patch_meta(source.cid, {'bound_agent_id': 'default'}, owner_id=UID)
+    env.r.set(f'agent:{UID}:default', json.dumps({'soul': 'Synthetic nonempty persona'}))
+    child, key = _fork_fixture(env, source)
+    original = cu.build_snapshot
+    def change_after_projection(**kwargs):
+        snapshot = original(**kwargs)
+        if change == 'history':
+            session = env.rt.load_session_sync(child['id'], owner_id=UID)
+            session.append({'role': 'user', 'content': 'isolated racing append'})
+            from flops_agent.seams.database import sync_session
+            sync_session(env.db, session)
+        elif change == 'identity':
+            env.r.set(f'agent:{UID}:default', json.dumps({'soul': 'Concurrent persona change'}))
+        elif change == 'configuration':
+            monkeypatch.setattr(cu, 'fork_configuration', lambda _: 'changed')
+        else:
+            field = {'model': 'model', 'agent': 'bound_agent_id', 'active': 'active_chat_v2_run_id'}[change]
+            env.db.patch_meta(child['id'], {field: 'changed'}, owner_id=UID)
+        return snapshot
+    monkeypatch.setattr(cu, 'build_snapshot', change_after_projection)
+    result = asyncio.run(fork_usage.initialize_fork_usage(
+        runtime=env.rt, redis=env.r, user_id=UID, conversation_id=child['id'],
+        model_id=MODEL, child_key=key, persist=False))
+    assert result is None
+    assert not hybrid_store.load_conversation_meta(env.r, UID, child['id']).get(cu.SNAPSHOT_KEY)
+
+
+def test_readonly_empty_identity_does_not_seed_or_write(env):
+    source = Conv(env, rounds(2))
+    env.db.patch_meta(source.cid, {'bound_agent_id': 'empty-preview'}, owner_id=UID)
+    child, key = _fork_fixture(env, source)
+    for record in (None, {'soul': ''}):
+        if record is not None:
+            env.r.set(f'agent:{UID}:empty-preview', json.dumps(record))
+        before = env.r.get(f'agent:{UID}:empty-preview')
+        result = asyncio.run(fork_usage.initialize_fork_usage(
+            runtime=env.rt, redis=env.r, user_id=UID, conversation_id=child['id'],
+            model_id=MODEL, child_key=key, persist=False))
+        assert result is None
+        assert env.r.get(f'agent:{UID}:empty-preview') == before
