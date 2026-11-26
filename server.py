@@ -15603,12 +15603,30 @@ async def continue_conversation(
 
     # 装配返回：跟 POST /api/conversations 的返回形态对齐
     new_cid = result["id"]
+    # Compute using only the child's verified projection and current configuration.
+    # Enrichment failure must not undo a durable fork or expose decrypted history.
+    try:
+        from agent.conversation_system.fork_usage import initialize_fork_usage
+        await initialize_fork_usage(
+            runtime=runtime, redis=redis_client_user, user_id=user_id,
+            conversation_id=new_cid, child_key=k_child_bytes,
+            model_id=get_conversation_model(user_id, result["meta"]) or str(result["meta"].get("model") or ""),
+        )
+    except Exception as exc:
+        logger.warning("fork context usage unavailable (%s)", type(exc).__name__)
     conversation = hybrid_store.load_merged_conversation(
         redis_client_user, user_id, new_cid
     )
     if conversation is None:
         # 理论不可能；fork_conversation 成功 = 刚写入
         raise HTTPException(status_code=500, detail="fork succeeded but conversation reload failed")
+
+    from agent.conversation_system.context_usage import context_usage_for_api
+    conversation["context_usage"] = await asyncio.to_thread(
+        context_usage_for_api, conversation, user_id=user_id, conversation_id=new_cid,
+        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+    )
+    conversation.pop("context_usage_snapshot", None)
 
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
