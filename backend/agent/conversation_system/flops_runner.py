@@ -667,10 +667,12 @@ class FlopsRunner(Runner):
         self._error_message = ""                  # describe_error 记下的用户文案，finalize 失败推送用
         self._llm_proxy_ctx: Any = None
         self._step_system_content: str = ""
-        # 本 run 自动注入的记忆段定格（worker 内存，见 run_memory_snapshot）；续起找不到
-        # 原定格时 _memory_snapshot_missing 记原因，首个模型请求前明确失败。
+        # 本 run 自动注入的记忆段定格（worker 内存，见 run_memory_snapshot）。续起找不到原定格
+        # （_memory_snapshot_missing）或定格后授权前提 / 绑定变了（_memory_snapshot_blocked）都记
+        # 原因，由 _memory_snapshot_gate 在任何工具派发、回应消费与模型请求之前明确停止本 run。
         self._memory_snapshot: Optional[run_memory_snapshot.FrozenMemory] = None
         self._memory_snapshot_missing = ""
+        self._memory_snapshot_blocked = ""
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
         self._pkg_catalog: List[Dict[str, str]] = []
         self._opened_prompts: str = ""
@@ -1281,14 +1283,18 @@ class FlopsRunner(Runner):
         _agent_soul = await _agent.persona(self.session, query=self.query, agent_id=_baid, window_tokens=_window)
         _mem = _agent.memory
         # 记忆段 run 内定格：首次建造读一次（去重 + 裁剪后的最终文本，空串也算），之后逐字复用，
-        # 后台更新 / 去重参照 / 模型窗口变化都不改它；授权前提（绑定 agent / record / K_agent）
-        # 每次重核，变了才按现读重定格 —— 缓存不绕过撤权。
+        # 后台更新 / 去重参照 / 模型窗口变化都不改它。授权前提（绑定 agent / record / K_agent）
+        # 每次重核：变了既不用旧文本、也不重读新版，记 blocked 由 _memory_snapshot_gate 停止本 run。
         _access = run_memory_snapshot.current_access(redis_clients.redis_client_user, self.user_id, _baid)
         _frozen: Optional[run_memory_snapshot.FrozenMemory] = getattr(self, "_memory_snapshot", None)
-        if _frozen is not None and _frozen.access == _access:
-            _mem_sec = _frozen.text
-        elif _frozen is None and getattr(self, "_memory_snapshot_missing", ""):
-            _mem_sec = ""   # 续起缺原定格：不读新版；本 run 在首个模型请求前失败（_build_completion_kw）
+        if _frozen is not None:
+            if _frozen.access == _access and not getattr(self, "_memory_snapshot_blocked", ""):
+                _mem_sec = _frozen.text
+            else:
+                _mem_sec = ""   # 只供尺寸估算；gate 保证它到不了模型
+                self._block_memory_snapshot("access_changed")
+        elif getattr(self, "_memory_snapshot_missing", ""):
+            _mem_sec = ""   # 续起缺原定格：不读新版；gate 在派发 / 请求前停止本 run
         else:
             if isinstance(_mem, FlopsMemory):
                 _mem_sec = await _mem.recall(
@@ -1300,9 +1306,6 @@ class FlopsRunner(Runner):
                     redis_clients.redis_client_user, self.user_id, _baid, extra_reference_text=_mem_ref,
                     window_tokens=_window,
                 )
-            if _frozen is not None:
-                logger.info("[%s] RUN_MEMORY_SNAPSHOT_RESET run=%s reason=access_changed",
-                            self.request_id, self.chat_run_id)
             self._memory_snapshot = run_memory_snapshot.FrozenMemory(_access, _mem_sec)
         _sys_content = self.build_system_prompt(_agent_soul, _mem_sec)
         self.primary_cc = len(_sys_content)
@@ -2310,7 +2313,8 @@ class FlopsRunner(Runner):
         源 run 身份：reload 续跑 = internal_resume_run_id（端点已核 owner/conversation）；挂起回应 =
         本会话自己挂起标记里的 run_id。暂存表按 (owner, conversation, run) 取，任一不符即取不到。
         取不到（换进程 / 重启 / 旧 run / 超时）时源 run 必已或可能已发过模型请求（挂起只能
-        由模型的工具调用触发；reload 续跑没有可靠的"未发请求"证据），记原因、首请求前明确失败。"""
+        由模型的工具调用触发；reload 续跑没有可靠的"未发请求"证据），记原因，on_loop_start 开场
+        预检即停止 —— 早于回应消费与续派工具。"""
         req = self.context
         self._memory_snapshot = None
         self._memory_snapshot_missing = ""
@@ -2330,6 +2334,33 @@ class FlopsRunner(Runner):
                            self.request_id, self.chat_run_id, source_run, kind)
         else:
             self._memory_snapshot = frozen
+
+    def _block_memory_snapshot(self, reason: str) -> None:
+        if not getattr(self, "_memory_snapshot_blocked", ""):
+            logger.warning("[%s] RUN_MEMORY_SNAPSHOT_BLOCKED run=%s reason=%s",
+                           self.request_id, self.chat_run_id, reason)
+        self._memory_snapshot_blocked = reason
+
+    def _memory_snapshot_preflight(self) -> None:
+        """续起开场预检（on_loop_start，早于压缩 / 入口 drain / 回应消费 / 续派工具）：
+        缺原定格，或定格时的绑定 agent 与授权前提已对不上，即明确停止。"""
+        frozen = getattr(self, "_memory_snapshot", None)
+        if frozen is not None:
+            bound = str((self.session.meta or {}).get("bound_agent_id") or "").strip()
+            if bound and bound != frozen.access.agent_id:
+                self._block_memory_snapshot("binding_changed")
+            elif run_memory_snapshot.current_access(
+                    redis_clients.redis_client_user, self.user_id, frozen.access.agent_id) != frozen.access:
+                self._block_memory_snapshot("access_changed")
+        self._memory_snapshot_gate()
+
+    def _memory_snapshot_gate(self) -> None:
+        """记忆定格不成立时停止本 run：PreflightError → 框架 drive 记 FAILED、原文发 Error 帧，
+        走正常终态与清理。调用点都在副作用之前（开场、每步步顶建完 system 后、建请求前）。"""
+        if getattr(self, "_memory_snapshot_missing", ""):
+            raise PreflightError(run_memory_snapshot.MISSING_SNAPSHOT_MESSAGE)
+        if getattr(self, "_memory_snapshot_blocked", ""):
+            raise PreflightError(run_memory_snapshot.ACCESS_CHANGED_MESSAGE)
 
     def _run_model(self) -> str:
         selection = getattr(self, "_thinking_selection", None)
@@ -2427,6 +2458,8 @@ class FlopsRunner(Runner):
     async def plan_step(self) -> StepPlan:
         """step top：产品步态刷新 → 挂起重入 → 桥接/Phase-5.C resume。"""
         await self._prepare_step()
+        # 记忆定格预检：步顶 system 刚建完、续起回应消费 / 重启续派 / 本步请求都还没发生。
+        self._memory_snapshot_gate()
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
         # 挂起轮尾部那条 assistant.tool_calls + 残留 pending_tool_calls 会被
         # Phase-5.C 误判成"派发未收齐"，从而重发 ask_user_question 再问一遍。
@@ -2773,8 +2806,7 @@ class FlopsRunner(Runner):
         cache → wire 整形 → 非视觉剥图 → tool_calls 补齐归位 →
         请求落盘 → litellm model/kwargs + smart thinking → 组装。
         输入取 scratch；旁路输出（call_messages / request_params）写回 scratch。"""
-        if getattr(self, "_memory_snapshot_missing", ""):
-            raise PreflightError(run_memory_snapshot.MISSING_SNAPSHOT_MESSAGE)
+        self._memory_snapshot_gate()
         if not context_prepared:
             await self._prepare_context_for_request()
         self._context_backfill = backfill
@@ -3357,6 +3389,7 @@ class FlopsRunner(Runner):
         ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
+        self._memory_snapshot_preflight()
         # prefill 脉冲起点：run 刚绑完请求事实、_assemble_run_context 那段准备
         # （压缩检查、上下文投影、wire 构造与 token 估算，长对话下实测能到 ~2 秒）
         # 还没开始，是本轮能拿到的最早时机——比 before_llm_call（进 LLM 调用前）

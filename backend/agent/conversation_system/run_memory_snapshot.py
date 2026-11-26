@@ -5,8 +5,8 @@ run 的首次 system 建造（首个模型请求之前）读一次最终记忆�
 continue）重新读最新版。显式 memory_recall、记忆写入与压缩不经这里。
 
 授权不定格：每次复用前重算 :class:`MemoryAccess`（绑定 agent、record 是否还在 / 是否
-被删后重建、是否加密、当前 K_agent 指纹），与定格时不一致即视为授权变化 —— 按现读结果重新
-定格（撤权后现读本就只给空串 / 降级文案，缓存不能绕过）。
+被删后重建、是否加密、当前 K_agent 指纹），与定格时不一致即视为授权变化 —— 既不用旧文本，
+也不重读新版，本 run 明确停止（runner 的 _memory_snapshot_gate）。
 
 挂起续起会换 runner：挂起时把定格按 (owner, conversation, run) 暂存在本进程表里，
 续起用会话自己挂起标记里的 run_id 取走（一次性）。表有 TTL 与条数上限，不会无界
@@ -103,4 +103,9 @@ def drop_stale(user_id: str, conversation_id: str, keep_run_id: str) -> None:
 MISSING_SNAPSHOT_MESSAGE = (
     "本次续跑找不到中断前定格的记忆内容（服务已重启、切换了进程，或挂起太久），"
     "为保证同一轮回复里的记忆一致，没有改用最新记忆继续。请重新发送或点继续，开始新的一轮回复。"
+)
+
+ACCESS_CHANGED_MESSAGE = (
+    "本轮回复开始后，记忆的访问授权或绑定的 agent 发生了变化，"
+    "为保证同一轮回复里的记忆一致，没有继续。请重新发送或点继续，开始新的一轮回复。"
 )
