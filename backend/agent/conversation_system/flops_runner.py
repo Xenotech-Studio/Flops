@@ -2019,7 +2019,7 @@ class FlopsRunner(Runner):
             logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 中断后保存对话失败: {e}")
 
     async def _drain_task_events_at_turn_end(self) -> Optional[List[Any]]:
-        """收束点：pending_task_events 非空则 drain 进历史并落库，返回事件列表让调用点发帧续跑；空返回 None。
+        """收束点：pending_task_events 非空则 drain 进历史并落库，返回事件列表供发帧与续跑判定；空返回 None。
         只在真正的收束点被调（should_continue 的 had_tools 门禁）：收尾正文轮已落进历史，直接 append 任务事件
         即合法，**不补造 assistant 轮**。
 
@@ -2042,7 +2042,7 @@ class FlopsRunner(Runner):
         await self._sync_messages_and_touch()
         logger.info(
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
-            f"回合收尾 drain {len(drained)} 条 task_event → 续跑同 run（复用 K_conv）"
+            f"回合收尾 drain {len(drained)} 条 task_event（复用 K_conv）"
         )
         return drained
 
@@ -4493,7 +4493,8 @@ class FlopsRunner(Runner):
                     await self.emit(task_event_injection_sse(_te))
                 except Exception:
                     pass
-            return TurnDecision.keep_going()
+            if any(event.get("wake") is not False for event in drained):
+                return TurnDecision.keep_going()
 
         return TurnDecision.auto()
 

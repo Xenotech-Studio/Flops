@@ -35,6 +35,7 @@ backend/
     port_relay_system/    Core 私有端口转发中继（内置 server:app，同账号已登记执行端之间转发回环开发端口）
     push_system/          APNs 直连推送
     resource_node_system/ 资源节点（微信 / Ollama 等）接入 hub、LLM 代理、事件
+    external_wait_system/ CoBrowser 网页任务租约、回执 outbox、用户桥与单任务凭据端点
     inbox_system/         侧栏 inbox SSE 的广播槽位（广播本体仍在 server.py）
     user_prefs_system/    用户级 UI 偏好（布局、我的小应用）
     wechat_terminal_system/ 微信助手终端脚本
@@ -52,6 +53,8 @@ backend/
   server.py               装配 + 尚未拆出的端点
   scripts/  tests/  secrets/  logs/
 ```
+
+网页任务等待的状态机和路由见 [external_wait_system](../../backend/subsystems/external_wait_system/README.md)。
 
 ## 每个包同一副骨架
 

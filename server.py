@@ -283,6 +283,9 @@ from agent.conversation_system.store import (
     parse_conversation_key,
     push_pending_task_event,
     pending_task_events_key,
+    has_wakeable_pending_task_events,
+    pending_task_event_queued,
+    push_pending_task_event_once,
     add_running_bg_task,
     remove_running_bg_task,
     has_running_bg_tasks,
@@ -3503,9 +3506,11 @@ from agent.memory_system import api as _r_dream
 from subsystems.asr_system import remote_mic as _r_remote_mic
 from subsystems.presence_system import api as _r_beacon
 from subsystems.cobrowser_proxy_system import router as _r_cobrowser_proxy_router
+from subsystems import external_wait_system as _external_wait
 from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_cobrowser_proxy_router)
+app.include_router(_external_wait.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
 app.include_router(_r_codex.router)
@@ -4070,9 +4075,10 @@ async def _maybe_spawn_background_run_for_task(
             _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
             return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
+        # 只剩 wake=False 的事件（外部等待登记回执 / 租约过期等）同样不起 run：它们只登记不唤醒。
         try:
-            if int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) <= 0:
-                _bg_trigger_log.info("SKIP(pending 队列空) conv=%s", conversation_id)
+            if not has_wakeable_pending_task_events(redis_client_user, user_id, conversation_id):
+                _bg_trigger_log.info("SKIP(pending 队列无可唤醒事件) conv=%s", conversation_id)
                 return
         except Exception:
             pass
@@ -4313,6 +4319,243 @@ async def _maybe_spawn_background_run_for_task(
 # ── watch 子对话的 keystash 兜底键 ──────────────────────────────────────────────
 # pre-mint 加密子对话没有 K_user-包裹的 k_conv_blob（其 K_conv 镜像在父 map、K_user 包不了），
 # 节点算不出 wire。挂 watch 时（子对话自身 run 内）把 ambient child_K_conv 寄存于此，事件唤醒兜底。
+# ── 外部网站等待（CoBrowser waitForTask）→ 对话投递 ───────────────────────────
+# 真源是 subsystems/external_wait_system 的 SQLite outbox（状态转移与 outbox 行同事务提交）；
+# Redis pending_task_events 只是投递缓存。这里把已提交的事件按稳定 notification_id 推进队列：
+#   · wake=True（站点报告成功/失败/业务取消）→ 走 _maybe_spawn_background_run_for_task 的全部原门禁
+#     （忙则交给 Inbox 穿插、挂起只写卡、加密缺钥 SKIP 待带钥 run）；
+#   · wake=False（登记回执、租约过期、超时、用户撤销）→ 绝不起 run：空闲的非加密对话立即落卡，
+#     忙则由活跃 run 的 Inbox 消费，加密对话留队列待下一次带钥 run。
+# 回执进入历史（稳定 _msg_id 已在 SQLite）后 outbox 标 delivered 并清掉站点文本。
+_external_wait_inflight: set[str] = set()
+
+
+def _external_wait_conversation_probe(user_id: str, conversation_id: str) -> Optional[bool]:
+    """None = 不是该用户的对话；否则返回对话内容或绑定 agent 是否加密（决定是否保留站点明文）。"""
+    if not redis_client_user or not user_id or not conversation_id:
+        return None
+    key = f"conversation:{user_id}:{conversation_id}"
+    try:
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        if conv:
+            _merge_conv_meta_from_redis_meta_key(conv, redis_client_user, key)
+    except Exception:
+        logging.getLogger(__name__).exception("external wait probe failed conv=%s", conversation_id)
+        return None
+    if not conv:
+        return None
+    kcb, kab = _bg_task_key_blobs(user_id, conversation_id)
+    return bool(conv.get("encrypted")) or bool(kcb) or bool(kab)
+
+
+def _external_wait_conversation_encrypted(user_id: str, conversation_id: str) -> bool:
+    try:
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)  # pyright: ignore[reportArgumentType] —— 调用方已确认 redis_client_user 已注入
+    except Exception:
+        return True
+    return bool((conv or {}).get("encrypted"))
+
+
+async def _external_wait_conversation_busy(user_id: str, conversation_id: str) -> bool:
+    key = f"conversation:{user_id}:{conversation_id}"
+    conv = await asyncio.to_thread(hybrid_store.load_conversation_meta, redis_client_user, user_id, conversation_id)  # pyright: ignore[reportArgumentType] —— 调用方已确认 redis_client_user 已注入
+    if conv:
+        await asyncio.to_thread(_merge_conv_meta_from_redis_meta_key, conv, redis_client_user, key)  # pyright: ignore[reportArgumentType] —— 同上
+    rid = str((conv or {}).get("active_chat_v2_run_id") or "").strip()
+    if not rid:
+        return False
+    run = await _chat_v2_get_run(user_id, conversation_id, rid)
+    return run is not None and await run.is_active()
+
+
+def _external_wait_receipt_in_history(conversation_id: str, notification_id: str) -> bool:
+    from agent.conversation_system.data.message import get_message
+    try:
+        return get_message(conversation_id, "task-event-" + notification_id) is not None
+    except Exception:
+        return False
+
+
+def _external_wait_publish_quiet(user_id: str, conversation_id: str, notification_id: str) -> bool:
+    """只把这一条 wake=False 回执落进历史（不起 run）。队列回执保留，由下一次 run 确认。"""
+    from agent.conversation_system.task_events import poll_task_events
+    from agent.conversation_system.store import append_conversation_messages
+    msg_id = "task-event-" + notification_id
+    messages = [m for m in poll_task_events(user_id, conversation_id, arrival="injection")
+                if m.get("_msg_id") == msg_id]
+    if not messages:
+        return False
+    append_conversation_messages(redis_client_user, f"conversation:{user_id}:{conversation_id}", messages)
+    return True
+
+
+async def _external_wait_deliver(event_id: str) -> None:
+    if event_id in _external_wait_inflight or not redis_client_user:
+        return
+    _external_wait_inflight.add(event_id)
+    try:
+        await _external_wait_deliver_locked(event_id)
+    except Exception:
+        logging.getLogger(__name__).exception("external wait delivery failed event=%s", event_id)
+    finally:
+        _external_wait_inflight.discard(event_id)
+
+
+_EXTERNAL_WAIT_REWAKE_SECONDS = 30.0
+
+
+async def _external_wait_deliver_locked(event_id: str) -> None:
+    """One delivery step; safe to repeat (dispatch, sweep, restart, other workers).
+
+    Invariants:
+      * the queue never holds two copies of an event (atomic push by notification id);
+      * a wake event is "delivered" only once a run consumed it (receipt in history AND
+        gone from the queue) — writing the card alone (path A / suspended) is not enough;
+      * wake attempts are single-flight via an outbox CAS, retried only while the event is
+        unconsumed and the conversation idle (a busy run that ended without another tool
+        step leaves it queued), and only once per (re)queue for keyless encrypted targets;
+      * wake=False events never call the background trigger.
+    """
+    xdata = _external_wait.data
+    ev = await asyncio.to_thread(xdata.outbox_get, event_id)
+    if not ev or ev["state"] in ("delivered", "dropped"):
+        return
+    uid, cid = str(ev["user_id"]), str(ev["conversation_id"])
+    payload: Dict[str, Any] = ev["payload"]
+    wait_id = str(payload.get("wait_id") or "")
+    phase = str(payload.get("phase") or "")
+    wake = bool(ev["wake"])
+    now = time.time()
+    protected = await asyncio.to_thread(_external_wait_conversation_probe, uid, cid)
+    if protected is None:
+        remove_running_bg_task(redis_client_user, uid, cid, wait_id)
+        await asyncio.to_thread(xdata.outbox_mark_final, event_id, "dropped", now)
+        return
+
+    async def settled() -> bool:
+        in_hist = await asyncio.to_thread(_external_wait_receipt_in_history, cid, event_id)
+        if not in_hist:
+            return False
+        if wake and await asyncio.to_thread(pending_task_event_queued, redis_client_user, uid, cid, event_id):
+            return False  # card is visible but no run has consumed it yet
+        await asyncio.to_thread(xdata.outbox_mark_final, event_id, "delivered", time.time())
+        return True
+
+    if await settled():
+        return
+    in_hist = await asyncio.to_thread(_external_wait_receipt_in_history, cid, event_id)
+    pushed = False
+    if not in_hist:
+        pushed = await asyncio.to_thread(push_pending_task_event_once, redis_client_user, uid, cid, dict(payload))
+    first = ev["state"] == "pending"
+    if first or pushed:
+        await asyncio.to_thread(xdata.outbox_mark_queued, event_id, now)
+    _bg_trigger_log.info("EXTERNAL-WAIT conv=%s event=%s wake=%s first=%s pushed=%s",
+                         cid, event_id, wake, first, pushed)
+    if first:
+        # ⏳：云端确认（登记）才亮；任何终态熄灭。心跳只续 SET 的 TTL，不写消息。
+        label = str(payload.get("origin") or "")
+        if phase == "registered":
+            add_running_bg_task(redis_client_user, uid, cid, wait_id)
+            status, desc = "running", label
+        else:
+            remove_running_bg_task(redis_client_user, uid, cid, wait_id)
+            status, desc = str(payload.get("state") or "exited"), label
+            if wake and protected:
+                desc = (desc + " · " if desc else "") + "已结束，解锁对话后处理"
+        try:
+            await _inbox_sse_notify_task_status(uid, conversation_id=cid, task_id=wait_id, status=status,
+                                                device_id="", description=desc, exit_code=None)
+        except Exception:
+            logging.getLogger(__name__).warning("external wait task_status notify failed event=%s", event_id)
+    busy = await _external_wait_conversation_busy(uid, cid)
+    if wake:
+        if busy:
+            return  # the live run's Inbox takes it at its next step; else we retry once it clears
+        if in_hist and SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(uid, cid):
+            return  # card already written while suspended; the resume run consumes it
+        if protected and ev.get("last_wake_at") is not None and not pushed:
+            return  # keyless encrypted target: one attempt per (re)queue, then wait for a keyed run
+        gap = 0.0 if pushed else _EXTERNAL_WAIT_REWAKE_SECONDS
+        if await asyncio.to_thread(xdata.outbox_claim_wake, event_id, time.time(),
+                                   previous_wake_at=ev.get("last_wake_at"), min_gap_seconds=gap):
+            await _maybe_spawn_background_run_for_task(uid, cid)
+    elif not busy and not await asyncio.to_thread(_external_wait_conversation_encrypted, uid, cid):
+        await asyncio.to_thread(_external_wait_publish_quiet, uid, cid, event_id)
+    await settled()
+
+
+async def _external_wait_dispatch(event_ids: List[str]) -> None:
+    for eid in event_ids:
+        await _external_wait_deliver(eid)
+
+
+def _external_wait_refresh_running(now: float) -> None:
+    """心跳不写消息，但要让 ⏳ 的会话 SET 不过 24h TTL：按活跃等待续一次。"""
+    if not redis_client_user:
+        return
+    from infra.sqlite import get_conn
+    _external_wait.data.init_schema()
+    for row in get_conn().execute("SELECT id,user_id,conversation_id FROM external_wait WHERE state='active'"):
+        add_running_bg_task(redis_client_user, str(row["user_id"]), str(row["conversation_id"]), str(row["id"]))
+
+
+async def _external_wait_reconcile_once(now: Optional[float] = None) -> None:
+    """截止期结算 + outbox 补投（重启/丢 Redis/丢派发后的唯一恢复路径）。"""
+    xdata = _external_wait.data
+    t = time.time() if now is None else now
+    await _external_wait_dispatch(await asyncio.to_thread(xdata.sweep, t))
+    for state in ("pending", "queued"):
+        for ev in await asyncio.to_thread(xdata.outbox_by_state, state):
+            await _external_wait_deliver(str(ev["event_id"]))
+
+
+_external_wait.set_hooks(conversation_probe=_external_wait_conversation_probe, dispatch=_external_wait_dispatch)
+
+
+async def _external_wait_recover_on_startup() -> Dict[str, Any]:
+    """Runs before the app serves requests, so no request-path settlement can expire a
+    wait before the downtime credit is applied (see data.recover_after_restart)."""
+    info = await asyncio.to_thread(_external_wait.data.recover_after_restart, time.time())
+    await asyncio.to_thread(_external_wait_refresh_running, time.time())
+    return info
+
+
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_external_wait_reconciler() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+    log = logging.getLogger(__name__)
+    try:
+        info = await _external_wait_recover_on_startup()
+        if info.get("credited"):
+            log.info("external wait lease recovery: %s", info)
+    except Exception:
+        log.exception("external wait lease recovery failed")
+
+    async def _loop() -> None:
+        tick = 0
+        while True:
+            await asyncio.sleep(_external_wait.limits().sweep_interval_seconds)
+            try:
+                # Liveness first: the next restart credits only time after this tick.
+                await asyncio.to_thread(_external_wait.data.touch_clock, time.time())
+                await _external_wait_reconcile_once()
+                tick += 1
+                if tick % 240 == 0:
+                    await asyncio.to_thread(_external_wait_refresh_running, time.time())
+            except Exception:
+                log.exception("external wait reconcile failed")
+
+    asyncio.create_task(_loop())
+
+
+@app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _shutdown_external_wait_clock() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+    try:
+        await asyncio.to_thread(_external_wait.data.touch_clock, time.time())
+    except Exception:
+        logging.getLogger(__name__).exception("external wait clock touch on shutdown failed")
+
+
 def _watch_conv_keystash_name(conversation_id: str) -> str:
     return f"kconv:watch:{conversation_id}"
 
@@ -5977,7 +6220,7 @@ async def _spawn_user_interaction_resume_run(
         # 又没走到工具循环边界 → 事件没人接续、对话停在 task_event 无回应。这里补起一个 background_trigger
         # run 处理（此时续起 run 已结束、active_run 已清，不会被 SKIP(active) 挡）。
         try:
-            if redis_client_user and int(redis_client_user.llen(pending_task_events_key(user_id, conversation_id)) or 0) > 0:
+            if redis_client_user and has_wakeable_pending_task_events(redis_client_user, user_id, conversation_id):
                 _bg_trigger_log.info(
                     "resume-run 结束后 pending task_event 非空，兜底补起 background_trigger conv=%s", conversation_id
                 )

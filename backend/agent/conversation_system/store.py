@@ -1337,6 +1337,45 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str,
     return out
 
 
+def has_wakeable_pending_task_events(r: Any, user_id: str, conversation_id: str) -> bool:
+    """队列里是否有**可以单独唤醒** agent 的事件。
+
+    事件带 ``wake: False`` 表示只登记、不唤醒（如外部网站等待的登记回执、租约过期）：它们照样被
+    活跃 run 的 Inbox / 下一次 run 的入口 drain 消费，但不能成为自主起 run 的理由。缺省（所有既有事件）
+    视为可唤醒，行为不变。"""
+    return any(ev.get("wake") is not False
+               for ev in drain_pending_task_events(r, user_id, conversation_id, consume=False))
+
+
+_PUSH_ONCE_LUA = """
+local items = redis.call('LRANGE', KEYS[1], 0, -1)
+for _, raw in ipairs(items) do
+  local ok, ev = pcall(cjson.decode, raw)
+  if ok and type(ev) == 'table' and ev['notification_id'] == ARGV[2] then return 0 end
+end
+redis.call('RPUSH', KEYS[1], ARGV[1])
+redis.call('PERSIST', KEYS[1])
+return 1
+"""
+
+
+def push_pending_task_event_once(r: Any, user_id: str, conversation_id: str, payload: Dict[str, Any]) -> bool:
+    """按 ``notification_id`` 原子去重入队（Redis 端 Lua，检查与 RPUSH 不可被其它 worker 插入）。
+
+    返回是否真的推入。用于 outbox 补投：并发派发 / 重启重放 / 多进程同时补投都只会留一份。"""
+    nid = str(payload.get("notification_id") or "")
+    if r is None or not user_id or not conversation_id or not nid:
+        return False
+    return bool(r.eval(_PUSH_ONCE_LUA, 1, pending_task_events_key(user_id, conversation_id),
+                       json.dumps(payload, ensure_ascii=False), nid))
+
+
+def pending_task_event_queued(r: Any, user_id: str, conversation_id: str, notification_id: str) -> bool:
+    """按稳定 notification_id 判断某事件是否已在队列里（outbox 重放去重用）。"""
+    return any(str(ev.get("notification_id") or "") == notification_id
+               for ev in drain_pending_task_events(r, user_id, conversation_id, consume=False))
+
+
 # ── 后台任务「运行中」集合（会话级）──────────────────────────────────────────
 # task_finished 队列（上面）只在任务*结束*时排一条；而 tab ⏳ / pill 脉冲需要「agent 未跑
 # 但后台任务还在跑」这个*进行中*状态。执行端 task_started/task_finished 两个 WS 事件维护本集合：

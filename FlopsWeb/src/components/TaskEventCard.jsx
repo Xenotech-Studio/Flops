@@ -113,6 +113,13 @@ export default function TaskEventCard({
   const isSubagentDone = kind === 'subagent_done';
   /** 资源节点微信监听：来了新消息触发唤醒。不是"任务完成"，直接把消息内容显示出来。 */
   const isWechat = kind === 'wechat_message';
+  // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。站点文本不进卡片标题。
+  const isExternalWait = kind === 'external_wait';
+  const xwState = String(ev.state || '').trim();
+  const xwTitle = String(ev.phase || '') === 'registered'
+    ? '网站任务等待已登记'
+    : `网站任务${{ succeeded: '成功', failed: '失败', cancelled: '已被站点取消', revoked: '等待已撤销',
+      expired: '等待中断', timed_out: '等待超时' }[xwState] || '等待结束'}`;
   const phase = String(ev.phase || '').trim();
 
   // 微信消息字段（events.py te 载荷）：会话名 / 发信人 / 正文 / 摘要 / 正文状态 / 时间。
@@ -204,7 +211,9 @@ export default function TaskEventCard({
           ? isAgyReceiptUnknown
             ? `子 agent 回执未知 · ${saLabel}`
             : `子 agent ${failed ? '未完成' : '完成'} · ${saLabel}`
-          : '后台任务完成';
+          : isExternalWait
+            ? xwTitle
+            : '后台任务完成';
 
   // 中间那行「desc」槽位：后台命令用它显示 description，下载事件显示文件名，等待事件显示
   // 页面标题（拿不到就退回 URL）——那是这类事件里最该一眼看到的东西。
@@ -216,6 +225,8 @@ export default function TaskEventCard({
         ? wxBody.replace(/\s+/g, ' ')
         : isSubagentDone
           ? saSubject
+          : isExternalWait
+            ? String(ev.origin || '') + (ev.title ? ' · ' + String(ev.title) : '')
           : typeof ev.description === 'string'
             ? ev.description.trim()
             : '';

@@ -1,0 +1,600 @@
+"""SQLite truth for external waits and their delivery outbox.
+
+Every state transition that the conversation must hear about inserts its
+outbox row in the SAME ``BEGIN IMMEDIATE`` transaction (``synchronous=FULL``),
+so an HTTP 2xx is only ever returned after both are durable. The Redis
+``pending_task_events`` queue is a delivery cache fed from this outbox; losing
+it (restart, flush) is recovered by replaying ``queued`` rows whose stable
+message id is not yet in history.
+
+Credentials are stored only as SHA-256 digests. Untrusted site text lives in
+the outbox payload until the receipt reaches history, then it is scrubbed.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
+from infra.sqlite import get_conn
+
+TERMINAL_STATES: Tuple[str, ...] = ("succeeded", "failed", "cancelled", "revoked", "expired", "timed_out")
+SITE_OUTCOMES: Tuple[str, ...] = ("succeeded", "failed", "cancelled")
+# Only results the site reports about its own business task may wake the agent.
+WAKE_STATES = frozenset(SITE_OUTCOMES)
+
+_SCHEMA: Tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS external_wait (
+        id                     TEXT PRIMARY KEY,
+        user_id                TEXT NOT NULL,
+        conversation_id        TEXT NOT NULL,
+        mode                   TEXT NOT NULL CHECK(mode IN ('backend','frontend')),
+        origin                 TEXT NOT NULL,
+        request_id             TEXT NOT NULL,
+        request_fingerprint    TEXT NOT NULL,
+        title                  TEXT NOT NULL,
+        description            TEXT NOT NULL DEFAULT '',
+        encrypted              INTEGER NOT NULL,
+        state                  TEXT NOT NULL CHECK(state IN
+            ('authorized','active','succeeded','failed','cancelled','revoked','expired','timed_out','void')),
+        claim_hash             TEXT UNIQUE,
+        claim_expires_at       REAL,
+        token_hash             TEXT UNIQUE,
+        registration_proof_hash TEXT,
+        lease_seconds          INTEGER NOT NULL,
+        max_duration_seconds   INTEGER NOT NULL,
+        lease_expires_at       REAL,
+        max_deadline           REAL,
+        last_heartbeat_at      REAL,
+        progress_json          TEXT,
+        completion_id          TEXT,
+        completion_fingerprint TEXT,
+        result_body            TEXT,
+        created_at             REAL NOT NULL,
+        registered_at          REAL,
+        ended_at               REAL,
+        UNIQUE(user_id, origin, request_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_external_wait_due ON external_wait(state, lease_expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_external_wait_conv ON external_wait(user_id, conversation_id, state)",
+    """
+    CREATE TABLE IF NOT EXISTS external_wait_outbox (
+        event_id        TEXT PRIMARY KEY,
+        wait_id         TEXT NOT NULL REFERENCES external_wait(id) ON DELETE CASCADE,
+        user_id         TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        wake            INTEGER NOT NULL,
+        payload         TEXT NOT NULL,
+        state           TEXT NOT NULL DEFAULT 'pending'
+            CHECK(state IN ('pending','queued','delivered','dropped')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        last_wake_at    REAL,
+        created_at      REAL NOT NULL,
+        queued_at       REAL,
+        delivered_at    REAL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_external_wait_outbox_state ON external_wait_outbox(state, created_at)",
+    # Server liveness clock: lease recovery credits only real downtime, once.
+    """
+    CREATE TABLE IF NOT EXISTS external_wait_clock (
+        name  TEXT PRIMARY KEY,
+        value REAL NOT NULL
+    )
+    """,
+)
+_ADDED_COLUMNS: Dict[str, Dict[str, str]] = {
+    "external_wait": {"registration_proof_hash": "TEXT"},
+    "external_wait_outbox": {"last_wake_at": "REAL"},
+}
+
+_schema_ready: set[str] = set()
+_schema_lock = threading.Lock()
+
+
+class WaitError(Exception):
+    """A request the state machine refuses; ``status`` maps to HTTP."""
+
+    def __init__(self, status: int, code: str, **extra: Any) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.extra: Dict[str, Any] = dict(extra)
+
+
+def init_schema(conn: Optional[sqlite3.Connection] = None) -> None:
+    target = conn or get_conn()
+    for stmt in _SCHEMA:
+        target.execute(stmt)
+    for table, columns in _ADDED_COLUMNS.items():  # additive, rollback-safe
+        existing = {str(r["name"]) for r in target.execute(f"PRAGMA table_info({table})")}
+        for col, decl in columns.items():
+            if col not in existing:
+                target.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
+def _ensure_schema() -> None:
+    from infra.sqlite import DB_PATH
+    key = str(DB_PATH)
+    if key in _schema_ready:
+        return
+    with _schema_lock:
+        init_schema()
+        _schema_ready.add(key)
+
+
+@contextmanager
+def _write() -> Generator[sqlite3.Connection, None, None]:
+    """Durable write: the caller's 2xx happens only after this commits."""
+    _ensure_schema()
+    conn = get_conn()
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _iso(ts: Optional[float]) -> str:
+    if not ts:
+        return ""
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat()
+
+
+def _row(conn: sqlite3.Connection, wait_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM external_wait WHERE id=?", (wait_id,)).fetchone()
+
+
+def public_view(row: sqlite3.Row) -> Dict[str, Any]:
+    """What an external site may see about its own wait (no conversation, no user)."""
+    return {
+        "wait_id": row["id"],
+        "state": row["state"],
+        "lease_seconds": int(row["lease_seconds"]),
+        "lease_expires_at": _iso(row["lease_expires_at"]) if row["state"] == "active" else "",
+        "max_deadline": _iso(row["max_deadline"]),
+    }
+
+
+def owner_view(row: sqlite3.Row) -> Dict[str, Any]:
+    """What the authenticated Flops user sees (list / revoke)."""
+    return {
+        **public_view(row),
+        "conversation_id": row["conversation_id"],
+        "mode": row["mode"],
+        "origin": row["origin"],
+        "title": row["title"],
+        "created_at": _iso(row["created_at"]),
+        "registered_at": _iso(row["registered_at"]),
+        "ended_at": _iso(row["ended_at"]),
+        "claim_expires_at": _iso(row["claim_expires_at"]) if row["state"] == "authorized" else "",
+    }
+
+
+# ── events ──────────────────────────────────────────────────────────────────
+
+def event_id_for(wait_id: str, phase: str) -> str:
+    return f"xwait:{wait_id}:{phase}"
+
+
+def _base_event(row: sqlite3.Row, phase: str, now: float) -> Dict[str, Any]:
+    eid = event_id_for(row["id"], phase)
+    return {
+        "kind": "external_wait",
+        "phase": phase,
+        "notification_id": eid,
+        "task_id": row["id"],
+        "wait_id": row["id"],
+        "mode": row["mode"],
+        "origin": row["origin"],
+        "encrypted": bool(row["encrypted"]),
+        "observed_at": _iso(now),
+    }
+
+
+def _insert_event(conn: sqlite3.Connection, row: sqlite3.Row, payload: Dict[str, Any], *, wake: bool,
+                  now: float) -> str:
+    eid = str(payload["notification_id"])
+    payload["wake"] = bool(wake)
+    conn.execute(
+        """INSERT INTO external_wait_outbox(event_id,wait_id,user_id,conversation_id,wake,payload,created_at)
+           VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING""",
+        (eid, row["id"], row["user_id"], row["conversation_id"], int(wake),
+         json.dumps(payload, ensure_ascii=False), now),
+    )
+    return eid
+
+
+def _terminate(conn: sqlite3.Connection, row: sqlite3.Row, state: str, now: float,
+               extra: Optional[Dict[str, Any]] = None) -> str:
+    """active → terminal + terminal outbox row, inside the caller's transaction."""
+    changed = conn.execute(
+        """UPDATE external_wait SET state=?, ended_at=?,
+             title=CASE WHEN encrypted=1 THEN '' ELSE title END,
+             progress_json=CASE WHEN encrypted=1 THEN NULL ELSE progress_json END
+           WHERE id=? AND state='active'""",
+        (state, now, row["id"]),
+    ).rowcount
+    if changed != 1:
+        raise WaitError(409, "state_changed")
+    payload = _base_event(row, "terminal", now)
+    payload.update({"state": state, "status": state})
+    payload.update(extra or {})
+    return _insert_event(conn, row, payload, wake=state in WAKE_STATES, now=now)
+
+
+def _settle_due(conn: sqlite3.Connection, row: sqlite3.Row, now: float) -> Tuple[sqlite3.Row, List[str]]:
+    """Lazily apply an overdue deadline before serving a request on this wait."""
+    events: List[str] = []
+    if row["state"] == "active":
+        if row["max_deadline"] is not None and now >= float(row["max_deadline"]):
+            events.append(_terminate(conn, row, "timed_out", now))
+        elif row["lease_expires_at"] is not None and now >= float(row["lease_expires_at"]):
+            events.append(_terminate(conn, row, "expired", now))
+    elif row["state"] == "authorized" and row["claim_expires_at"] is not None and now >= float(row["claim_expires_at"]):
+        conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL WHERE id=? AND state='authorized'",
+                     (now, row["id"]))
+    if events or row["state"] in ("active", "authorized"):
+        fresh = _row(conn, row["id"])
+        assert fresh is not None
+        row = fresh
+    return row, events
+
+
+def settle(wait_id: str, now: float) -> List[str]:
+    """Commit any overdue deadline of one wait on its own, so that a refusal
+    raised later (which rolls back its transaction) cannot undo it."""
+    with _write() as conn:
+        row = _row(conn, wait_id)
+        if row is None:
+            return []
+        _, events = _settle_due(conn, row, now)
+        return events
+
+
+def wait_id_for_claim(claim_hash: str) -> Optional[str]:
+    _ensure_schema()
+    row = get_conn().execute("SELECT id FROM external_wait WHERE claim_hash=?", (claim_hash,)).fetchone()
+    return str(row["id"]) if row is not None else None
+
+
+def wait_id_for_request(user_id: str, origin: str, request_id: str) -> Optional[str]:
+    _ensure_schema()
+    row = get_conn().execute("SELECT id FROM external_wait WHERE user_id=? AND origin=? AND request_id=?",
+                             (user_id, origin, request_id)).fetchone()
+    return str(row["id"]) if row is not None else None
+
+
+# ── authorization (Flops-authenticated, called by the trusted CoBrowser bridge) ──
+
+def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, request_id: str,
+              encrypted: bool, lease_seconds: int, max_duration_seconds: int,
+              claim_hash: Optional[str], claim_expires_at: Optional[float], max_active_per_conversation: int,
+              max_active_per_user: int, now: float) -> Tuple[Dict[str, Any], bool, List[str]]:
+    """Activate frontend waits atomically; issue an unclaimed code for backend waits."""
+    fingerprint = digest(json.dumps([conversation_id, mode, lease_seconds,
+                                     max_duration_seconds], ensure_ascii=False))
+    with _write() as conn:
+        old = conn.execute("SELECT * FROM external_wait WHERE user_id=? AND origin=? AND request_id=?",
+                           (user_id, origin, request_id)).fetchone()
+        if old is not None:
+            old, _ = _settle_due(conn, old, now)
+            if old["request_fingerprint"] != fingerprint:
+                raise WaitError(409, "request_conflict")
+            if mode == "frontend" and old["state"] == "active":
+                return owner_view(old), True, []
+            if old["state"] != "authorized":
+                raise WaitError(409, "request_already_used", state=old["state"])
+            conn.execute("UPDATE external_wait SET claim_hash=?, claim_expires_at=? WHERE id=? AND state='authorized'",
+                         (claim_hash, claim_expires_at, old["id"]))
+            fresh = _row(conn, old["id"])
+            assert fresh is not None
+            return owner_view(fresh), True, []
+        busy = conn.execute(
+            """SELECT
+                 SUM(CASE WHEN conversation_id=? THEN 1 ELSE 0 END) AS conv,
+                 COUNT(*) AS total
+               FROM external_wait WHERE user_id=? AND state IN ('authorized','active')
+                 AND NOT (state='authorized' AND claim_expires_at<=?)""",
+            (conversation_id, user_id, now),
+        ).fetchone()
+        if int(busy["conv"] or 0) >= max_active_per_conversation or int(busy["total"] or 0) >= max_active_per_user:
+            raise WaitError(429, "quota")
+        wait_id = "xw_" + uuid.uuid4().hex
+        conn.execute(
+            """INSERT INTO external_wait(id,user_id,conversation_id,mode,origin,request_id,request_fingerprint,
+                 title,description,encrypted,state,claim_hash,claim_expires_at,lease_seconds,max_duration_seconds,
+                 created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?)""",
+            (wait_id, user_id, conversation_id, mode, origin, request_id, fingerprint, "", "", int(encrypted), claim_hash, claim_expires_at,
+             lease_seconds, max_duration_seconds, now),
+        )
+        row = _row(conn, wait_id)
+        assert row is not None
+        if mode == "frontend":
+            row, event = _activate(conn, row, now)
+            return owner_view(row), False, [event]
+        return owner_view(row), False, []
+
+
+# ── external, single-wait credential ─────────────────────────────────────────
+
+def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
+              token_hash: Optional[str] = None, proof_hash: Optional[str] = None) -> Tuple[sqlite3.Row, str]:
+    lease = int(row["lease_seconds"])
+    deadline = now + int(row["max_duration_seconds"])
+    conn.execute(
+        """UPDATE external_wait SET state='active', token_hash=?, registration_proof_hash=?, registered_at=?,
+             last_heartbeat_at=?, lease_expires_at=?, max_deadline=? WHERE id=?""",
+        (token_hash, proof_hash, now, now, min(now + lease, deadline), deadline, row["id"]),
+    )
+    fresh = _row(conn, row["id"])
+    assert fresh is not None
+    payload = _base_event(fresh, "registered", now)
+    payload.update({
+        "state": "active", "status": "running",
+        "lease_seconds": lease, "max_deadline": _iso(deadline),
+    })
+    return fresh, _insert_event(conn, fresh, payload, wake=False, now=now)
+
+
+def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float
+             ) -> Tuple[Dict[str, Any], List[str], bool]:
+    """Exchange a claim code + the backend's registration secret for the wait token.
+
+    The first exchange binds the wait to ``proof_hash`` (digest of a secret the
+    website backend generated and keeps), activates it and writes the one
+    registered receipt. A lost-response retry must present the same claim code
+    AND the same secret before the claim expires: it changes nothing and the
+    caller re-derives the very same token (``idempotent=True``). The claim code
+    alone can never reopen the claim or retrieve/rotate the token.
+    """
+    with _write() as conn:
+        row = conn.execute("SELECT * FROM external_wait WHERE claim_hash=?", (claim_hash,)).fetchone()
+        if row is None or row["mode"] != "backend":
+            raise WaitError(404, "not_found")
+        row, events = _settle_due(conn, row, now)
+        state = row["state"]
+        if state == "authorized":
+            fresh, event = _activate(conn, row, now, token_hash=token_hash, proof_hash=proof_hash)
+            return public_view(fresh), [*events, event], False
+        if state == "void":
+            raise WaitError(410, "claim_expired")
+        same_registration = bool(row["registration_proof_hash"]) and hmac.compare_digest(
+            str(row["registration_proof_hash"]), proof_hash)
+        if state == "active" and same_registration and row["claim_expires_at"] is not None \
+                and now < float(row["claim_expires_at"]):
+            return public_view(row), events, True
+        # Already claimed by a registration this caller cannot prove, claim expired, or terminal.
+        raise WaitError(410, "claim_used", state=state if state in TERMINAL_STATES else "active")
+
+
+def _authorized_row(conn: sqlite3.Connection, wait_id: str, token_hash: Optional[str],
+                    user_id: Optional[str]) -> sqlite3.Row:
+    row = _row(conn, wait_id)
+    if row is not None:
+        if user_id is not None and row["mode"] == "frontend" and row["user_id"] == user_id:
+            return row
+        if user_id is None and row["mode"] == "backend" and token_hash and row["token_hash"] \
+                and hmac.compare_digest(str(row["token_hash"]), token_hash):
+            return row
+    raise WaitError(404, "not_found")
+
+
+def heartbeat(*, wait_id: str, token_hash: Optional[str], min_interval_seconds: int,
+              now: float, user_id: Optional[str] = None) -> Tuple[Dict[str, Any], List[str]]:
+    """Extend the lease. Never produces a conversation message."""
+    with _write() as conn:
+        row, events = _settle_due(conn, _authorized_row(conn, wait_id, token_hash, user_id), now)
+        if row["state"] != "active":
+            # A deadline settled in this transaction is rolled back with the refusal;
+            # callers run ``settle`` first, and the periodic sweep is the backstop.
+            raise WaitError(410, "not_active", state=row["state"])
+        last = float(row["last_heartbeat_at"] or 0)
+        if now - last < min_interval_seconds:
+            raise WaitError(429, "too_frequent", retry_after=max(1, int(min_interval_seconds - (now - last) + 0.999)))
+        lease_until = min(now + int(row["lease_seconds"]), float(row["max_deadline"]))
+        conn.execute(
+            "UPDATE external_wait SET lease_expires_at=?, last_heartbeat_at=? WHERE id=? AND state='active'",
+            (lease_until, now, wait_id),
+        )
+        fresh = _row(conn, wait_id)
+        assert fresh is not None
+        return public_view(fresh), events
+
+
+def complete(*, wait_id: str, token_hash: Optional[str], completion_id: str, outcome: str,
+             result_ref: str, result_body: str, now: float, user_id: Optional[str] = None) -> Tuple[Dict[str, Any], List[str], bool]:
+    """Deduplicate by completion id and retained business fields."""
+    fingerprint = digest(json.dumps([outcome, result_ref]))
+    with _write() as conn:
+        row, events = _settle_due(conn, _authorized_row(conn, wait_id, token_hash, user_id), now)
+        if row["state"] in TERMINAL_STATES:
+            if row["completion_id"] == completion_id and row["completion_fingerprint"] == fingerprint:
+                return {**public_view(row), "result_body": row["result_body"] or "none"}, events, True
+            raise WaitError(409, "already_terminal", state=row["state"])
+        if row["state"] != "active":
+            raise WaitError(409, "not_active", state=row["state"])
+        conn.execute("UPDATE external_wait SET completion_id=?, completion_fingerprint=?, result_body=? WHERE id=?",
+                     (completion_id, fingerprint, result_body, wait_id))
+        events.append(_terminate(conn, row, outcome, now, {"outcome": outcome, "result_ref": result_ref, "result_body": result_body}))
+        fresh = _row(conn, wait_id)
+        assert fresh is not None
+        return {**public_view(fresh), "result_body": result_body}, events, False
+
+
+def status(*, wait_id: str, token_hash: Optional[str], now: float, user_id: Optional[str] = None) -> Tuple[Dict[str, Any], List[str]]:
+    with _write() as conn:
+        row, events = _settle_due(conn, _authorized_row(conn, wait_id, token_hash, user_id), now)
+        return public_view(row), events
+
+
+# ── owner operations ─────────────────────────────────────────────────────────
+
+def revoke(*, user_id: str, wait_id: str, now: float) -> Tuple[Dict[str, Any], List[str]]:
+    with _write() as conn:
+        row = _row(conn, wait_id)
+        if row is None or row["user_id"] != user_id:
+            raise WaitError(404, "not_found")
+        row, events = _settle_due(conn, row, now)
+        if row["state"] == "authorized":
+            conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL WHERE id=? AND state='authorized'",
+                         (now, wait_id))
+        elif row["state"] == "active":
+            events.append(_terminate(conn, row, "revoked", now))
+        fresh = _row(conn, wait_id)
+        assert fresh is not None
+        return owner_view(fresh), events
+
+
+def list_for_conversation(user_id: str, conversation_id: str, *, include_ended: bool = False) -> List[Dict[str, Any]]:
+    _ensure_schema()
+    states = "" if include_ended else "AND state IN ('authorized','active')"
+    rows = get_conn().execute(
+        f"SELECT * FROM external_wait WHERE user_id=? AND conversation_id=? {states} ORDER BY created_at DESC LIMIT 200",
+        (user_id, conversation_id),
+    ).fetchall()
+    return [owner_view(r) for r in rows]
+
+
+def active_wait_ids(user_id: str, conversation_id: str) -> List[str]:
+    _ensure_schema()
+    return [r["id"] for r in get_conn().execute(
+        "SELECT id FROM external_wait WHERE user_id=? AND conversation_id=? AND state='active'",
+        (user_id, conversation_id))]
+
+
+# ── deadline sweep & restart grace ───────────────────────────────────────────
+
+def sweep(now: float, *, limit: int = 200) -> List[str]:
+    """Settle every overdue wait; returns new outbox event ids."""
+    _ensure_schema()
+    ids = [r["id"] for r in get_conn().execute(
+        """SELECT id FROM external_wait WHERE
+             (state='active' AND (lease_expires_at<=? OR max_deadline<=?))
+             OR (state='authorized' AND claim_expires_at<=?)
+           LIMIT ?""", (now, now, now, limit))]
+    events: List[str] = []
+    for wid in ids:
+        with _write() as conn:
+            row = _row(conn, wid)
+            if row is not None:
+                _, ev = _settle_due(conn, row, now)
+                events.extend(ev)
+    return events
+
+
+_CLOCK = "last_alive"
+
+
+def touch_clock(now: float) -> None:
+    """Record that the server is alive and sweeping (called every reconcile tick)."""
+    with _write() as conn:
+        conn.execute("""INSERT INTO external_wait_clock(name,value) VALUES(?,?)
+                        ON CONFLICT(name) DO UPDATE SET value=MAX(value, excluded.value)""", (_CLOCK, now))
+
+
+def recover_after_restart(now: float) -> Dict[str, Any]:
+    """Credit server downtime to leases — once, and never past ``max_deadline``.
+
+    Downtime = ``now - last_alive`` where ``last_alive`` is the last tick the
+    previous process recorded. Only waits whose lease was still valid at that
+    moment get the credit (a lease that had already run out while the server
+    was up is not revived). The clock advances to ``now`` in the same
+    transaction, so repeated restarts each credit only their own gap and a
+    restart storm cannot keep a dead backend's wait alive. A clock that moved
+    backwards (or a first boot without a recorded clock) credits nothing.
+    """
+    with _write() as conn:
+        row = conn.execute("SELECT value FROM external_wait_clock WHERE name=?", (_CLOCK,)).fetchone()
+        last = float(row["value"]) if row is not None else None
+        gap = max(0.0, now - last) if last is not None else 0.0
+        credited = 0
+        if last is not None and gap > 0:
+            credited = conn.execute(
+                """UPDATE external_wait SET lease_expires_at=MIN(lease_expires_at + ?, max_deadline)
+                   WHERE state='active' AND lease_expires_at > ? AND max_deadline > ?""",
+                (gap, last, now)).rowcount
+        conn.execute("""INSERT INTO external_wait_clock(name,value) VALUES(?,?)
+                        ON CONFLICT(name) DO UPDATE SET value=MAX(value, excluded.value)""", (_CLOCK, now))
+        return {"last_alive": last, "downtime_seconds": gap, "credited": credited}
+
+
+# ── outbox ───────────────────────────────────────────────────────────────────
+
+def outbox_get(event_id: str) -> Optional[Dict[str, Any]]:
+    _ensure_schema()
+    row = get_conn().execute("SELECT * FROM external_wait_outbox WHERE event_id=?", (event_id,)).fetchone()
+    return _outbox_dict(row) if row is not None else None
+
+
+def _outbox_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "event_id": row["event_id"], "wait_id": row["wait_id"], "user_id": row["user_id"],
+        "conversation_id": row["conversation_id"], "wake": bool(row["wake"]),
+        "payload": json.loads(row["payload"]), "state": row["state"], "attempts": int(row["attempts"]),
+        "last_wake_at": row["last_wake_at"],
+    }
+
+
+def outbox_by_state(state: str, *, limit: int = 200) -> List[Dict[str, Any]]:
+    _ensure_schema()
+    rows = get_conn().execute(
+        "SELECT * FROM external_wait_outbox WHERE state=? ORDER BY created_at LIMIT ?", (state, limit)).fetchall()
+    return [_outbox_dict(r) for r in rows]
+
+
+def outbox_mark_queued(event_id: str, now: float) -> None:
+    with _write() as conn:
+        conn.execute(
+            """UPDATE external_wait_outbox SET state='queued', queued_at=COALESCE(queued_at, ?), attempts=attempts+1
+               WHERE event_id=? AND state IN ('pending','queued')""", (now, event_id))
+
+
+def outbox_claim_wake(event_id: str, now: float, *, previous_wake_at: Optional[float],
+                      min_gap_seconds: float) -> bool:
+    """Claim the observed revision, including when a cache replay waives the retry delay."""
+    with _write() as conn:
+        return conn.execute(
+            """UPDATE external_wait_outbox SET last_wake_at=? WHERE event_id=? AND wake=1
+                 AND state IN ('pending','queued') AND last_wake_at IS ?
+                 AND (last_wake_at IS NULL OR last_wake_at <= ?)""",
+            (now, event_id, previous_wake_at, now - min_gap_seconds)).rowcount == 1
+
+
+def outbox_mark_final(event_id: str, state: str, now: float) -> None:
+    """``delivered`` (receipt is in history) or ``dropped`` (conversation gone).
+
+    The untrusted site text is scrubbed: history now owns the only copy.
+    """
+    assert state in ("delivered", "dropped")
+    with _write() as conn:
+        row = conn.execute("SELECT payload FROM external_wait_outbox WHERE event_id=?", (event_id,)).fetchone()
+        if row is None:
+            return
+        payload = json.loads(row["payload"])
+        kept = {k: payload[k] for k in ("kind", "phase", "notification_id", "task_id", "wait_id", "state",
+                                        "status", "wake", "observed_at") if k in payload}
+        conn.execute(
+            "UPDATE external_wait_outbox SET state=?, delivered_at=?, payload=? WHERE event_id=? AND state IN ('pending','queued')",
+            (state, now, json.dumps(kept, ensure_ascii=False), event_id))
+
+
+def now_ts() -> float:
+    return time.time()

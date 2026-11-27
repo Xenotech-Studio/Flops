@@ -79,6 +79,7 @@ cd FlopsWeb && npm install && npm run dev
 ## How the system works
 
 > **想知道一次对话请求在服务端到底经过了什么**：读 [docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md](docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md)。
+> **网站任务等待接入**见 [CoBrowser waitForTask](FlopsDesktop/docs/cobrowser-web-api/wait-for-task.md)。
 > 它按十站把一条 `chat_v2` 请求从 HTTP 入口跟到把结果读回来，每一步都链到对应代码行；引用受 CI 校验，代码改了行号会跟着走，
 > 不会读到过期的说明。下面这一节只是概览。
 

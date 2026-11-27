@@ -249,6 +249,15 @@
           "order": 3,
           "overview": false,
           "href": "/docs/build/cobrowser-web-api/insert-reference"
+        },
+        {
+          "slug": "cobrowser-web-api/wait-for-task",
+          "section": "build",
+          "title": "API：等待网站任务",
+          "group": "Cobrowser Web API",
+          "order": 4,
+          "overview": false,
+          "href": "/docs/build/cobrowser-web-api/wait-for-task"
         }
       ]
     },

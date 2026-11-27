@@ -24,6 +24,14 @@
     "order": 30
   },
   {
+    "source": "FlopsDesktop/docs/cobrowser-web-api/wait-for-task.md",
+    "slug": "cobrowser-web-api/wait-for-task",
+    "section": "build",
+    "title": "API：等待网站任务",
+    "group": "Cobrowser Web API",
+    "order": 40
+  },
+  {
     "source": "FlopsResourceNode/docs/resource-node.md",
     "slug": "resource-node",
     "section": "build",

@@ -288,16 +288,22 @@ def test_on_turn_end_drain_continues_and_emits():
     # 契约变更（kernel flip）：SSE builder 经 scratch 注入（task_event_sse），
     # 不再引用模块级闭包名（那是 generate_response 内的闭包，模块级并不存在）。
     hooks = _mk_runner()
-    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=["e1", "e2"])
+    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=[{"id": "e1"}, {"id": "e2", "wake": False}])
     _orig_te = _frmod.task_event_injection_sse
-    _frmod.task_event_injection_sse = lambda te: f"data: te:{te}\n\n"
+    _frmod.task_event_injection_sse = lambda te: f"data: te:{te['id']}\n\n"
     try:
         ctx = _ctx(conversation={})
         dec = _run(hooks._turn_end())
     finally:
         _frmod.task_event_injection_sse = _orig_te
     assert dec.action is TurnAction.CONTINUE
-    assert emitted() == ["data: te:e1\n\n", "data: te:e2\n\n"]
+    hooks._drain_task_events_at_turn_end = AsyncMock(return_value=[{"id": "quiet", "wake": False}])
+    _frmod.task_event_injection_sse = lambda te: f"data: te:{te['id']}\n\n"
+    try:
+        assert _run(hooks._turn_end()).action is TurnAction.AUTO
+    finally:
+        _frmod.task_event_injection_sse = _orig_te
+    assert emitted() == ["data: te:e1\n\n", "data: te:e2\n\n", "data: te:quiet\n\n"]
     print("test_on_turn_end_drain_continues_and_emits OK")
 
 
