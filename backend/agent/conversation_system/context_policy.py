@@ -17,6 +17,7 @@ from typing import Any, Iterable, Sequence, cast
 from flops_agent.engine import stable_compaction as stable
 from flops_agent.engine.compaction import FROM_SCRATCH_SUMMARY_PROMPT
 from .message_metadata import format_message_metadata
+from .rejected_summary import encrypt_rejected_summary
 from flops_agent.seams.compaction_store import CompactionRecord
 
 from .data import context_policy as persistence
@@ -435,6 +436,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
     budget.update(overhead_components or {})
     diagnostics: dict[str, Any] = {"mode": mode, "budget": budget, **compaction_origin(redis_key)}
     stage = "prepare"
+    rejected_candidate = ""
 
     def finish_task(result: str, failure_reason: str | None = None) -> str:
         nonlocal task_finished
@@ -446,11 +448,41 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         diagnostics["stage"] = stage
         if reason is not None:
             diagnostics.setdefault("code", "empty_summary" if reason == "empty_summary_segment" else reason)
+            ciphertext = None
+            capture_status = "missing_conversation_key" if reason == "missing_conversation_key" else "no_candidate"
+            if rejected_candidate:
+                from agent.crypto_system.crypto_context import get_active_kconv
+
+                key = get_active_kconv()
+                if not conversation.get("encrypted"):
+                    capture_status = "conversation_has_no_key"
+                elif key is None:
+                    capture_status = "missing_conversation_key"
+                elif not user_id or not conversation_id or redis_key != f"conversation:{user_id}:{conversation_id}":
+                    capture_status = "invalid_conversation_scope"
+                else:
+                    try:
+                        ciphertext = encrypt_rejected_summary(
+                            rejected_candidate, key, user_id=user_id, conv_id=conversation_id,
+                            task_id=task_id, request_id=request_id, code=str(diagnostics["code"]),
+                        )
+                        capture_status = "encrypted"
+                    except Exception:
+                        capture_status = "encryption_failed"
+            diagnostics["summary_capture_status"] = capture_status
             report = {
                 **diagnostics, "task_id": task_id, "request_id": request_id,
                 "trigger_kind": task_trigger_kind, "trigger_reason": trigger_reason,
                 "reason": reason, "model": main_model_id, "fold_counters": asdict(fold_telemetry),
             }
+            if ciphertext is not None:
+                try:
+                    compaction_diagnostics.append_failed_summary_log({
+                        **report, "event": "context_compaction_result", "recorded_at": time.time(),
+                        "failed_summary_ciphertext": ciphertext,
+                    })
+                except Exception:
+                    diagnostics["summary_capture_status"] = report["summary_capture_status"] = "log_write_failed"
             log = logger.info if reason in ("disabled", "not_needed") else logger.warning
             log("context_compaction_result %s", json.dumps(report, separators=(",", ":")))
         try:
@@ -565,6 +597,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 _is_explicit_context_overflow,
                 telemetry=fold_telemetry, diagnostics=fold_details,
             )
+        rejected_candidate = summary
         stage = "quality"
         diagnostics["summary_chars"] = len(summary)
         diagnostics["transcript_chars"] = len(transcript)
@@ -640,8 +673,12 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             expected_prefix_ids=cast(list[str], source_ids),
         ):
             return finish_task("skip:concurrent_generation")
+        rejected_candidate = ""
         attach(conversation, candidate, record)
         return finish_task(f"ok:generation={candidate['generation']}")
+    except compress.IncompleteContextSummary as exc:
+        rejected_candidate = exc.candidate
+        return finish_task("skip:summary_incomplete")
     except stable.ProjectionFailure as exc:
         # Reasons are fixed identifiers, never transcripts or provider exception text.
         return finish_task(f"skip:{exc}", str(exc))

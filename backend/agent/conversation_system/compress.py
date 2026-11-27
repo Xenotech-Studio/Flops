@@ -1024,6 +1024,15 @@ def repair_stale_context_summary(
     return True
 
 
+class IncompleteContextSummary(RuntimeError):
+    """The provider returned a rejected partial summary."""
+
+    def __init__(self, candidate: str, finish_reason: object = None) -> None:
+        safe_reason = finish_reason if finish_reason in ("length", "content_filter", "tool_calls") else "unknown"
+        super().__init__(f"Context summary incomplete: {safe_reason}")
+        self.candidate = candidate
+
+
 def _call_summary_llm(
     user_prompt: str,
     main_model_id: str,
@@ -1076,9 +1085,11 @@ def _call_summary_llm(
             body, token = responses_backend.chat_body_from_completion_kwargs(completion_kwargs, backend)
             result = asyncio.run(responses_backend.collect_chat_completion(body, token, backend))
             choice_result = result["choices"][0]
-            if choice_result.get("finish_reason") != "stop":
-                raise RuntimeError(f"Context summary incomplete: {choice_result.get('finish_reason')}")
-            return str(choice_result["message"].get("content") or "").strip()
+            candidate = str(choice_result["message"].get("content") or "").strip()
+            finish_reason = choice_result.get("finish_reason")
+            if finish_reason != "stop":
+                raise IncompleteContextSummary(candidate, finish_reason)
+            return candidate
         from agent.llm_system.request_capture import note_unsupported
         note_unsupported()
         resp = cast(
@@ -1500,7 +1511,8 @@ async def schedule_async_compaction_if_idle(
             preflight.update(_fixed_overhead_components(
                 primary_system_l1_chars, tools_schema_l1_chars, primary_system_l1_tokens, tools_schema_l1_tokens
             ))
-            _log_compaction_refusal(redis_key, request_id, main_model_id, "schedule_preflight", code, budget=preflight)
+            _log_compaction_refusal(redis_key, request_id, main_model_id, "schedule_preflight", code,
+                                    budget=preflight, summary_capture_status="no_candidate")
         if plan_hint is None:
             return "not_needed"
 
@@ -1603,8 +1615,9 @@ def _record_compaction_entry_refusal(
     started_at = datetime.now(timezone.utc).timestamp()
     trigger_kind = "manual" if trigger_reason.startswith("manual_") else "automatic"
     redis_key = f"conversation:{user_id}:{conversation_id}"
+    capture_status = "missing_conversation_key" if failure_reason == "missing_conversation_key" else "no_candidate"
     _log_compaction_refusal(redis_key, request_id, main_model_id, "worker_entry", failure_reason,
-                           task_id=task_id, mode=mode, trigger_kind=trigger_kind)
+                           task_id=task_id, mode=mode, trigger_kind=trigger_kind, summary_capture_status=capture_status)
     try:
         compaction_diagnostics.start_task(
             task_id=task_id,
@@ -1626,6 +1639,7 @@ def _record_compaction_entry_refusal(
             outcome="failure",
             failure_reason=failure_reason,
             diagnostics={"stage": "worker_entry", "code": failure_reason, "mode": mode,
+                         "summary_capture_status": capture_status,
                          **compaction_origin(redis_key)},
             initial_overflow=False,
             model_calls=0,

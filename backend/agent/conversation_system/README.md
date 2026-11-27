@@ -355,9 +355,11 @@ WHERE outcome <> 'running';
 版本、参数指纹、generation、projection_id、触发原因及边界。旧归档不回填；
 缺失字段按 `unknown/legacy` 分组。框架和产品层必须使用配套提交；API 旧字段保留。
 
-请求采集保存授权范围内的请求体和响应元数据。失败摘要属于新增的响应正文数据，
-不进入诊断行或日志。若需要原文，需先授权扩大采集范围，再用会话级显式开启、
-K_conv 加密、短保留期和现有访问控制，在独立采集库按 `summary_task_id` 关联。
+失败摘要单独使用当前请求范围内的会话密钥 K_conv 加密，密文追加到
+`logs/failed-compaction-summaries.jsonl`，文件限服务账号读写。主日志通过任务和请求 ID 关联。AES-256-GCM 认证绑定版本、账号、对话、
+任务、请求和失败码。SQLite 只保存 `summary_capture_status` 和原有无正文诊断。
+无候选、明文会话、加密会话缺钥、加密或日志写入异常时，只记原因。成功和正常的分段中间结果
+不采集。现有请求采集开关与授权保持原样。离线解密操作见 [排障指南](../../../docs/devdoc/admin-debugging.md)。
 
 流式占用统计的性能边界：`context_usage_stream.StreamEstimate` 只累计新分片字符权重，
 不保留第二份输出、不读取历史或工具 schema、不创建后台任务。流中占用推送仍暂停；

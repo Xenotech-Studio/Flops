@@ -61,20 +61,20 @@ redis-cli -n 7 SMEMBERS "user_agents:{uid}"
 
 ## 做不到的诊断（需要用户授权诊断 blob）
 
-要看任何**原文**——消息内容、agent 记忆、对话印象总结——server 端永远没钥匙。**正路只有一条**：
+排查加密会话或 Agent 的原文需要用户授权。服务端在授权请求范围内可临时使用对应密钥，离线排查使用用户导出的诊断包。
 
 ### 流程
 
 1. **让用户在 Web 端打开问题对话** → 点 header 标题打开「对话信息」modal → 滚到底部「诊断资料」区
 2. 用户决定要不要**勾选「也包含 agent 记忆」**（K_agent 授权范围 = 该 agent 在所有对话里的记忆，比单对话大）
 3. 用户点「复制诊断资料」→ 剪贴板里得到 `flops-diag:v1:<base64-json>` 字符串
-4. 用户用任意方式发给开发者（IM / 邮件 / issue 评论都行；本身是 base64，不会顺便贴成可读文本）
+4. 用户通过仅授权排障人员可访问的渠道发送诊断包。Base64 只是编码，收到包的人可提取密钥。
 5. 开发者拿到 blob 后在**自己机器**上跑：
 
    ```bash
-   echo 'flops-diag:v1:...' | python scripts/dev_decrypt_diag.py
-   # 或：
-   python scripts/dev_decrypt_diag.py --blob 'flops-diag:v1:...' --with-agent
+   python scripts/dev_decrypt_diag.py < ./conversation.diag
+   # 包含了 Agent 密钥时可选：
+   python scripts/dev_decrypt_diag.py --with-agent < ./conversation.diag
    ```
 
    - 默认 Redis 是 `redis://localhost:6379/7`（开发机本地的 Flops db）；线上可 `--redis-url=redis://...` 覆盖
@@ -100,6 +100,21 @@ redis-cli -n 7 SMEMBERS "user_agents:{uid}"
 **明文对话也能复制** —— blob 里只有定位信息（conv_id + user_id + bound_agent_id），方便开发者
 直接 `redis-cli GET conversation:{uid}:{cid}` 拉到内容；没有钥匙，因为明文对话本来就不需要解密。
 脚本看到没 `k_conv_b64` 会自动跳过 messages / title 的解密，直接返回 server 端存的明文。
+
+### 离线解密失败摘要
+
+从服务端 `logs/failed-compaction-summaries.jsonl` 按 `request_id` 或 `task_id` 取一条
+带 `failed_summary_ciphertext` 的记录，存成单行文件。用户从同一个加密对话导出诊断包，经授权
+传给排障人员。将包保存在本地权限为 0600 的临时文件，通过 stdin 送给解密工具：
+
+```bash
+python scripts/dev_decrypt_diag.py --failed-summary-log ./failure.log < ./conversation.diag
+```
+
+此模式不连接 Redis 或 SQLite，标准输出是解出的候选摘要。加 `--json` 可同时输出任务 ID。
+仅需 K_conv，导出时无需选择包含 Agent 记忆。日志里只有密文和关联元数据，诊断包本身包含密钥，
+不能当作普通日志或附件转发。无密钥或无候选的任务只能查看结构化诊断，事后提供诊断包无法补采。
+旧失败记录也不回填。
 
 ### 安全约束（强约束，不要省事）
 

@@ -9,11 +9,14 @@ change the compaction result.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sqlite3
 import threading
 import time
 from typing import Any
 
+from infra.paths import logs_dir
 from infra.sqlite import get_conn, transaction
 
 
@@ -165,6 +168,21 @@ def finish_task(
             values,
         )
 
+
+
+def append_failed_summary_log(report: dict[str, Any]) -> None:
+    """Append an already encrypted diagnostic to the durable operator log."""
+    payload = (json.dumps(report, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+    path = logs_dir() / "failed-compaction-summaries.jsonl"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise PermissionError("unsafe failed-compaction-summary log permissions")
+        if os.write(fd, payload) != len(payload):
+            raise OSError("short failed-compaction-summary log write")
+    finally:
+        os.close(fd)
 
 def get_task(task_id: str) -> dict[str, Any] | None:
     """Read one content-free row; primarily used by isolated regression tests."""

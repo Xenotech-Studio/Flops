@@ -1108,3 +1108,157 @@ def test_automatic_refusal_records_origin_with_capture_disabled(manual_env, monk
     assert budget["fixed_overhead_tokens"] == 73 + 91
     assert budget["recent_total_without_summary_tokens"] > budget["send_safety_tokens"] == 1
     assert compaction_diagnostics.list_tasks(cid) == []
+
+
+@pytest.mark.parametrize(("case", "encrypted", "capture_status", "code"), [
+    ("short", True, "encrypted", "too_short"),
+    ("extreme", True, "encrypted", "too_short"),
+    ("language", True, "encrypted", "language_shift"),
+    ("repetition", True, "encrypted", "repetition_detected"),
+    ("cas", True, "encrypted", "concurrent_generation"),
+    ("budget", True, "encrypted", "post_compaction_send_safety_exceeded"),
+    ("late_missing_key", True, "missing_conversation_key", "too_short"),
+    ("incomplete", True, "encrypted", "summary_incomplete"),
+    ("empty", True, "no_candidate", "empty_summary"),
+    ("provider_error", True, "no_candidate", "provider_rate_limit"),
+    ("missing_key", True, "missing_conversation_key", "missing_conversation_key"),
+    ("encrypt_error", True, "encryption_failed", "too_short"),
+    ("log_error", True, "log_write_failed", "too_short"),
+    ("short", False, "conversation_has_no_key", "too_short"),
+    ("success", True, None, None),
+])
+def test_failed_summary_ciphertext(manual_env, monkeypatch, caplog, tmp_path, case, encrypted, capture_status, code):
+    import subprocess
+    import sys
+
+    from agent.conversation_system.rejected_summary import decrypt_rejected_summary
+    from agent.crypto_system.crypto_context import clear_active_kconv, set_active_kconv
+    from flops_agent.crypto.aes import AesGcmError
+
+    monkeypatch.setattr(compaction_diagnostics, "logs_dir", lambda: tmp_path)
+    sink = tmp_path / "failed-compaction-summaries.jsonl"
+    if case == "log_error":
+        sink.write_text("")
+        sink.chmod(0o644)
+    cid, key = manual_env.make_conv(messages=_synthetic_history(18), encrypted=encrypted)
+    marker = "合成失败摘要\n保持换行"
+    candidate = marker
+    if case in ("cas", "budget"):
+        candidate += "\n" + "这是一段用于并发提交回归的合成摘要。" * 55
+        if case == "cas":
+            compare_and_swap = persistence.compare_and_swap
+            monkeypatch.setattr(persistence, "compare_and_swap",
+                                lambda *args, **kwargs: False if len(args) == 5 else compare_and_swap(*args, **kwargs))
+        else:
+            def refuse_budget(*_args, **_kwargs):
+                raise context_policy.stable.ProjectionFailure("post_compaction_send_safety_exceeded")
+            monkeypatch.setattr(context_policy.stable, "next_generation", refuse_budget)
+    elif case == "language":
+        candidate = ("Synthetic failure with a different language. " * 50).strip()
+    elif case == "repetition":
+        candidate = (("合成摘要的重复行" * 55 + "\n") * 3).strip()
+    if case == "encrypt_error":
+        def fail_encrypt(*_args, **_kwargs):
+            raise RuntimeError(marker)
+        monkeypatch.setattr(context_policy, "encrypt_rejected_summary", fail_encrypt)
+    if case != "success":
+        def summarize(_prompt, _model):
+            if case == "provider_error":
+                raise RuntimeError("HTTP 429 " + marker)
+            if case == "incomplete":
+                raise compress.IncompleteContextSummary(candidate)
+            if case == "late_missing_key":
+                clear_active_kconv()
+            return "" if case == "empty" else candidate
+        monkeypatch.setattr(compress, "call_context_summary", summarize)
+
+    if case == "missing_key":
+        result = compress._run_compaction_worker_sync(
+            redis_client=manual_env.r, redis_key=f"conversation:{manual_env.uid}:{cid}",
+            main_model_id=manual_env.model, primary_system_l1_chars=0, tools_schema_l1_chars=0,
+            request_id="synthetic-key-unavailable", force=True, trigger_reason="manual_compaction",
+        )
+        assert result == "skip:missing_conversation_key"
+    elif case == "language":
+        # Exercise the automatic worker with a request-scoped key.
+        policy = CompactionPolicy(enabled=True, max_window_fraction=0.04, min_window_fraction=0.02,
+                                  reserved_tail_messages=10)
+        monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), policy))
+        assert key is not None
+        key_token = set_active_kconv(key)
+        try:
+            result = compress._run_compaction_worker_sync(
+                redis_client=manual_env.r, redis_key=f"conversation:{manual_env.uid}:{cid}",
+                main_model_id=manual_env.model, primary_system_l1_chars=0, tools_schema_l1_chars=0,
+                request_id="synthetic-auto-capture",
+            )
+        finally:
+            clear_active_kconv(key_token)
+        assert result == "skip:quality_gate"
+    else:
+        body = {"k_conv_wire": base64.b64encode(
+            encrypt_with_transport_pub(manual_env.server.TRANSPORT_KEY, key)).decode()} if key else {}
+        if case == "extreme":
+            assert key is not None
+            session = manual_env.rt.load_session_sync(cid, owner_id=manual_env.uid, keys={"k_conv": key})
+            assert session is not None
+            boundary = next(i for i in range(len(session.messages) - 10, len(session.messages))
+                            if session.messages[i].get("role") == "user")
+            run_boundary.record(user_id=manual_env.uid, conversation_id=cid, run_id="synthetic-encrypted-boundary",
+                                messages=session.messages, start_exclusive_end=boundary, trigger_kind="background_trigger")
+            body["mode"] = "extreme_latest_run"
+        response = asyncio.run(manual_env.post_compact(cid, body=body))
+        assert response.json()["compacted"] is (case == "success")
+
+    task, = compaction_diagnostics.list_tasks(cid)
+    details = json.loads(task["diagnostics_json"])
+    reports = [r.message for r in caplog.records if r.message.startswith("context_compaction_result ")]
+    assert details.get("summary_capture_status") == capture_status
+    if case != "success":
+        assert candidate not in task["diagnostics_json"] + caplog.text
+    assert "failed_summary_ciphertext" not in details
+    if key:
+        assert base64.b64encode(key).decode() not in caplog.text
+    if case == "success":
+        assert not reports and not sink.exists()
+        return
+    line, = reports
+    report = json.loads(line.split(" ", 1)[1])
+    assert report["code"] == code
+    assert "failed_summary_ciphertext" not in report
+    if capture_status != "encrypted":
+        assert not sink.exists() or not sink.read_text()
+        return
+
+    assert sink.stat().st_mode & 0o777 == 0o600
+    assert candidate not in sink.read_text()
+    report = json.loads(sink.read_text())
+    assert report["code"] == code and report["task_id"] == task["task_id"]
+    assert key is not None
+    assert base64.b64encode(key).decode() not in sink.read_text()
+    bundle = {"schema_version": 1, "conv_id": cid, "user_id": manual_env.uid,
+              "bound_agent_id": None, "exported_at": "2026-01-01T00:00:00Z",
+              "k_conv_b64": base64.b64encode(key).decode()}
+    assert decrypt_rejected_summary(report, bundle) == candidate
+    if case != "short":
+        return
+    with pytest.raises(ValueError, match="another conversation"):
+        decrypt_rejected_summary(report, {**bundle, "conv_id": "other-synthetic-conversation"})
+    with pytest.raises(AesGcmError):
+        decrypt_rejected_summary(report, {**bundle, "k_conv_b64": base64.b64encode(os.urandom(32)).decode()})
+    with pytest.raises(AesGcmError):
+        decrypt_rejected_summary({**report, "task_id": "ct-other-synthetic"}, bundle)
+    with pytest.raises(ValueError, match="no K_conv"):
+        decrypt_rejected_summary(report, {**bundle, "k_conv_b64": None})
+
+    # Exercise the real v1 envelope and CLI with Redis deliberately unavailable.
+    log_file = tmp_path / "failure.log"
+    log_file.write_text(sink.read_text())
+    blob = "flops-diag:v1:" + base64.b64encode(json.dumps(bundle).encode()).decode()
+    result = subprocess.run(
+        [sys.executable, "scripts/dev_decrypt_diag.py", "--failed-summary-log", str(log_file),
+         "--redis-url", "redis://127.0.0.1:1/7"],
+        input=blob, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert result.stdout == candidate
+    assert result.stderr == ""

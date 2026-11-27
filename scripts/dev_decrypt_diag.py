@@ -6,10 +6,9 @@ JSON 字段：
   schema_version, conv_id, user_id, bound_agent_id?, k_conv_b64, k_agent_b64?, exported_at
 
 用法：
-  echo 'flops-diag:v1:...' | python scripts/dev_decrypt_diag.py
-  python scripts/dev_decrypt_diag.py --blob 'flops-diag:v1:...'
-  python scripts/dev_decrypt_diag.py --blob '...' --json     # 完整 JSON 输出
-  python scripts/dev_decrypt_diag.py --blob '...' --with-agent  # 顺带 dump agent record（需 K_agent）
+  python scripts/dev_decrypt_diag.py < conversation.diag
+  python scripts/dev_decrypt_diag.py --with-agent < conversation.diag
+  python scripts/dev_decrypt_diag.py --failed-summary-log failure.log < conversation.diag
 
 依赖 Redis 在 localhost:6379 db=7（与生产 Flops 一致）；--redis-url 可覆盖。
 
@@ -23,7 +22,7 @@ import base64
 import json
 import os
 import sys
-from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # repo 根 → 让我们可以 import backend.*
@@ -32,25 +31,8 @@ _BACKEND_DIR = os.path.join(_REPO_ROOT, "backend")
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
-try:
-    import redis
-except ImportError:
-    sys.stderr.write("missing dep: redis-py\nrun: pip install redis\n")
-    sys.exit(2)
-
-try:
-    from agent.conversation_system.message_crypto import decrypt_message_for_use
-    from agent.conversation_system.store import load_merged_conversation
-    from agent.crypto_system.crypto_context import set_active_kconv
-    from agent.identity_system.crypto import decrypt_agent_record_for_use
-    from flops_agent.crypto.aes import aes_gcm_decrypt
-except ImportError as e:
-    sys.stderr.write(
-        f"import backend module failed: {e}\n"
-        "make sure backend/ deps are installed (pip install -r backend/requirements.txt)\n"
-    )
-    sys.exit(2)
-
+_FRAMEWORK_SRC = os.path.join(_BACKEND_DIR, "flops_agent", "src")
+sys.path.insert(0, _FRAMEWORK_SRC)
 
 _BLOB_PREFIX = "flops-diag:v1:"
 
@@ -61,7 +43,7 @@ def _parse_blob(raw: str) -> Dict[str, Any]:
         raise ValueError(f"blob 缺少前缀 {_BLOB_PREFIX!r}")
     body = s[len(_BLOB_PREFIX):]
     try:
-        decoded = base64.b64decode(body)
+        decoded = base64.b64decode(body, validate=True)
     except Exception as e:
         raise ValueError(f"base64 解码失败：{e}")
     try:
@@ -80,12 +62,16 @@ def _parse_blob(raw: str) -> Dict[str, Any]:
 
 def _decrypt_simple_field(blob_b64: str, key: bytes) -> Any:
     """title_ciphertext / memory_impressions[].summary_ciphertext 这种 json.dumps + AES-GCM 字段。"""
+    from flops_agent.crypto.aes import aes_gcm_decrypt
+
     raw = base64.b64decode(blob_b64)
     pt = aes_gcm_decrypt(raw, key)
     return json.loads(pt.decode("utf-8"))
 
 
 def _decrypt_conv(conv: Dict[str, Any], k_conv: Optional[bytes], k_agent: Optional[bytes]) -> Dict[str, Any]:
+    from agent.conversation_system.message_crypto import decrypt_message_for_use
+
     out = dict(conv)
     # title
     ct = out.get("title_ciphertext")
@@ -215,10 +201,39 @@ def main() -> int:
     ap.add_argument("--redis-url", default=os.environ.get("FLOPS_DEV_REDIS_URL", "redis://localhost:6379/7"))
     ap.add_argument("--json", action="store_true", help="按 JSON 输出完整结构而不是人读格式")
     ap.add_argument("--with-agent", action="store_true", help="顺带 dump 整个 agent record（需 blob 含 k_agent_b64）")
+    ap.add_argument("--failed-summary-log", type=Path, help="读取一行 context_compaction_result 日志并离线解密")
     args = ap.parse_args()
+    if args.failed_summary_log is not None and (args.blob or args.with_agent):
+        ap.error("--failed-summary-log 从 stdin 读取诊断包，无需 --blob 或 --with-agent")
 
     raw = args.blob if args.blob else sys.stdin.read()
     payload = _parse_blob(raw)
+    if args.failed_summary_log is not None:
+        from agent.conversation_system.rejected_summary import RejectedSummaryFormatError, decrypt_rejected_summary
+        from flops_agent.crypto.aes import AesGcmError
+
+        line = args.failed_summary_log.read_text(encoding="utf-8").strip()
+        report = json.loads(line.split("context_compaction_result ", 1)[-1] if not line.startswith("{") else line)
+        if not isinstance(report, dict):
+            raise ValueError("Invalid compaction diagnostic record")
+        try:
+            summary = decrypt_rejected_summary(report, payload)
+        except RejectedSummaryFormatError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        except AesGcmError:
+            sys.stderr.write("Failed-summary authentication failed. Check the log and the conversation key.\n")
+            return 1
+        if args.json:
+            print(json.dumps({"task_id": report["task_id"], "summary": summary}, ensure_ascii=False))
+        else:
+            sys.stdout.write(summary)
+        return 0
+
+    import redis
+    from agent.conversation_system.store import load_merged_conversation
+    from agent.crypto_system.crypto_context import set_active_kconv
+    from agent.identity_system.crypto import decrypt_agent_record_for_use
 
     conv_id = str(payload["conv_id"])
     user_id = str(payload["user_id"])
@@ -282,5 +297,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception as e:
-        sys.stderr.write(f"error: {type(e).__name__}: {e}\n")
+        sys.stderr.write(f"error: {type(e).__name__}\n")
         sys.exit(1)

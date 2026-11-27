@@ -119,8 +119,10 @@ def test_incomplete_summary_is_rejected(monkeypatch):
         yield {'type': 'response.output_text.delta', 'delta': 'partial summary'}
         yield {'type': 'response.incomplete', 'response': {'incomplete_details': {'reason': 'max_output_tokens'}}}
     monkeypatch.setattr(core, 'iter_responses_events', events)
-    with pytest.raises(RuntimeError, match='incomplete: length'):
+    with pytest.raises(compress.IncompleteContextSummary, match='incomplete: length') as rejected:
         compress._call_summary_llm('history', 'test-owner:siwc/gpt-6.1-sol')
+    assert rejected.value.candidate == 'partial summary'
+    assert 'partial summary' not in str(rejected.value)
 
 
 def test_incomplete_tool_cannot_execute(monkeypatch):
