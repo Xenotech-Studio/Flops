@@ -8,6 +8,7 @@ change the compaction result.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -17,7 +18,7 @@ from infra.sqlite import get_conn, transaction
 
 
 TABLE_NAME = "context_compaction_tasks"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA: tuple[str, ...] = (
     """
@@ -37,7 +38,8 @@ _SCHEMA: tuple[str, ...] = (
         model_calls         INTEGER NOT NULL DEFAULT 0,
         segmented_calls     INTEGER NOT NULL DEFAULT 0,
         split_events        INTEGER NOT NULL DEFAULT 0,
-        max_depth           INTEGER NOT NULL DEFAULT 0
+        max_depth           INTEGER NOT NULL DEFAULT 0,
+        diagnostics_json    TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_context_compaction_tasks_started ON context_compaction_tasks(started_at)",
@@ -55,9 +57,12 @@ def init_schema() -> None:
     with _schema_lock:
         if _schema_ready:
             return
-        conn = get_conn()
-        for statement in _SCHEMA:
-            conn.execute(statement)
+        with transaction(immediate=True) as conn:
+            for statement in _SCHEMA:
+                conn.execute(statement)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(context_compaction_tasks)")}
+            if "diagnostics_json" not in columns:
+                conn.execute("ALTER TABLE context_compaction_tasks ADD COLUMN diagnostics_json TEXT")
         _schema_ready = True
 
 
@@ -112,6 +117,7 @@ def finish_task(
     split_events: int,
     max_depth: int,
     finished_at: float | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> None:
     """Finish one row, inserting it if the best-effort start write was lost."""
     init_schema()
@@ -133,6 +139,7 @@ def finish_task(
         max(0, int(segmented_calls)),
         max(0, int(split_events)),
         max(0, int(max_depth)),
+        json.dumps(diagnostics, separators=(",", ":")) if diagnostics is not None else None,
     )
     with transaction() as conn:
         conn.execute(
@@ -141,9 +148,10 @@ def finish_task(
                 task_id, schema_version, conversation_id, request_id,
                 trigger_kind, trigger_reason, model, started_at, finished_at,
                 outcome, failure_reason, initial_overflow, model_calls,
-                segmented_calls, split_events, max_depth
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                segmented_calls, split_events, max_depth, diagnostics_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(task_id) DO UPDATE SET
+                schema_version=excluded.schema_version,
                 finished_at=excluded.finished_at,
                 outcome=excluded.outcome,
                 failure_reason=excluded.failure_reason,
@@ -151,7 +159,8 @@ def finish_task(
                 model_calls=excluded.model_calls,
                 segmented_calls=excluded.segmented_calls,
                 split_events=excluded.split_events,
-                max_depth=excluded.max_depth
+                max_depth=excluded.max_depth,
+                diagnostics_json=excluded.diagnostics_json
             """,
             values,
         )

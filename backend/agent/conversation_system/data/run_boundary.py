@@ -93,15 +93,19 @@ def latest(*, user_id: str, conversation_id: str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+class BoundaryUnavailable(ValueError):
+    """A fixed reason why the latest run's boundary cannot be used."""
+
+
 def resolve_latest(*, user_id: str, conversation_id: str,
                    messages: Sequence[dict[str, Any]]) -> dict[str, Any]:
     row = latest(user_id=user_id, conversation_id=conversation_id)
     if row is None:
-        raise ValueError("extreme_run_boundary_unavailable")
+        raise BoundaryUnavailable("extreme_run_boundary_unavailable")
     end = int(row["start_exclusive_end"])
     if end < 0 or end > len(messages):
-        raise ValueError("extreme_run_boundary_stale")
+        raise BoundaryUnavailable("extreme_run_boundary_stale")
     last_id = str(messages[end - 1].get("_msg_id") or "") if end else None
     if last_id != row["prefix_last_msg_id"] or history_digest(_identity_prefix(messages, end)) != row["prefix_history_sha256"]:
-        raise ValueError("extreme_run_boundary_stale")
+        raise BoundaryUnavailable("extreme_run_boundary_stale")
     return row

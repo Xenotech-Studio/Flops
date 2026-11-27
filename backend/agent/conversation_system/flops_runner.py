@@ -3691,6 +3691,7 @@ class FlopsRunner(Runner):
             # Malformed partial tool state is evidence, not permission to replay.
             return False
 
+    @request_capture.capture_compaction_schedule
     async def _force_compaction_after_provider_overflow(self) -> str:
         """Persist current facts, force one atomic generation, then refresh it."""
         model = self.main_model_for_compress or self.model_for_user

@@ -397,49 +397,62 @@ def _classify_summary_exception(exc: BaseException, model_id: str = "") -> str:
 
 
 def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_tokens: int,
-         force: bool = False) -> dict[str, Any] | None:
+         force: bool = False, preflight: dict[str, Any] | None = None) -> dict[str, Any] | None:
     from . import compress
     try:
         state = conversation[stable.STATE_KEY]
         messages, prepare = _projection_input(conversation, state)
+        window = compress.model_max_input_tokens_for(model_id) if model_id else 0
+        safety = compress.context_wire_safe_tokens(model_id)
+        if preflight is not None:
+            preflight.update(window_usable_tokens=window, send_safety_tokens=safety,
+                             fixed_overhead_tokens=fixed_overhead_tokens)
         return stable.plan(*compress.context_policy_config(), messages,
             _active(conversation), state, format_metadata=format_message_metadata,
-            window_usable=compress.model_max_input_tokens_for(model_id) if model_id else 0,
-            fixed_overhead_tokens=fixed_overhead_tokens, force=force,
-            send_safety_tokens=compress.context_wire_safe_tokens(model_id), prepare_message=prepare)
+            window_usable=window, fixed_overhead_tokens=fixed_overhead_tokens, force=force,
+            send_safety_tokens=safety, prepare_message=prepare, budget=preflight)
     except stable.ProjectionFailure as exc:
-        logger.warning("context generation planning refused: %s", exc)
+        if preflight is not None:
+            preflight["code"] = str(exc)
+        else:
+            logger.warning("context generation planning refused: %s", exc)
         return None
 
 
 def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str, redis_key: str,
             main_model_id: str, request_id: str, fixed_overhead_tokens: int,
             force: bool = False, trigger_reason: str = "context_threshold",
-            mode: str = "standard") -> str:
+            mode: str = "standard", overhead_components: dict[str, Any] | None = None) -> str:
     from . import compress
-    from agent.llm_system.request_capture import summary_scope
-    config, policy = compress.context_policy_config()
-    if not policy.enabled:
-        return "disabled"
-    try:
-        ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
-    except stable.ProjectionFailure as exc:
-        # Content-free reason; the previous generation stays in force.
-        return f"skip:{exc}"
-    state: dict[str, Any] = conversation[stable.STATE_KEY]
-    messages = _prepared(conversation)
+    from agent.llm_system.request_capture import compaction_origin, summary_scope
     task_id = "ct-" + uuid.uuid4().hex
     task_started_at = time.time()
     task_finished = False
     automatic_active = False
     task_trigger_kind = "manual" if trigger_reason.startswith("manual_") else "automatic"
     fold_telemetry = stable.SummaryFoldTelemetry()
+    budget: dict[str, Any] = {"fixed_overhead_tokens": max(0, fixed_overhead_tokens)}
+    budget.update(overhead_components or {})
+    diagnostics: dict[str, Any] = {"mode": mode, "budget": budget, **compaction_origin(redis_key)}
+    stage = "prepare"
 
     def finish_task(result: str, failure_reason: str | None = None) -> str:
         nonlocal task_finished
         if task_finished:
             return result
         task_finished = True
+        success = result.startswith("ok:")
+        reason = None if success else failure_reason or result.removeprefix("skip:")
+        diagnostics["stage"] = stage
+        if reason is not None:
+            diagnostics.setdefault("code", "empty_summary" if reason == "empty_summary_segment" else reason)
+            report = {
+                **diagnostics, "task_id": task_id, "request_id": request_id,
+                "trigger_kind": task_trigger_kind, "trigger_reason": trigger_reason,
+                "reason": reason, "model": main_model_id, "fold_counters": asdict(fold_telemetry),
+            }
+            log = logger.info if reason in ("disabled", "not_needed") else logger.warning
+            log("context_compaction_result %s", json.dumps(report, separators=(",", ":")))
         try:
             compaction_diagnostics.finish_task(
                 task_id=task_id,
@@ -449,8 +462,9 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 trigger_reason=trigger_reason,
                 model=main_model_id,
                 started_at=task_started_at,
-                outcome="success" if result.startswith("ok:") else "failure",
-                failure_reason=None if result.startswith("ok:") else (failure_reason or result.removeprefix("skip:")),
+                outcome="success" if success else "failure",
+                failure_reason=reason,
+                diagnostics=diagnostics,
                 initial_overflow=fold_telemetry.initial_overflow,
                 model_calls=fold_telemetry.model_calls,
                 segmented_calls=fold_telemetry.segmented_calls,
@@ -481,32 +495,45 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         )
 
     try:
+        config, policy = compress.context_policy_config()
+        if not policy.enabled:
+            return finish_task("disabled")
+        ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
+        state: dict[str, Any] = conversation[stable.STATE_KEY]
+        messages = _prepared(conversation)
+        window_usable = compress.model_max_input_tokens_for(main_model_id)
+        send_safety = compress.context_wire_safe_tokens(main_model_id)
+        budget.update(window_usable_tokens=window_usable, send_safety_tokens=send_safety,
+                      summary_max_output_tokens=policy.max_output_tokens)
+        stage = "plan"
         boundary: dict[str, Any] | None = None
         if mode == "extreme_latest_run":
             from .data import run_boundary
             try:
                 boundary = run_boundary.resolve_latest(
                     user_id=user_id, conversation_id=conversation_id, messages=messages)
-            except ValueError as exc:
+            except run_boundary.BoundaryUnavailable as exc:
                 return finish_task(f"skip:{exc}", str(exc))
+            diagnostics["boundary_run_id"] = boundary["run_id"]
             planned = stable.plan_exact_boundary(
                 config, policy, messages, _active(conversation), state,
                 format_metadata=format_message_metadata,
-                window_usable=compress.model_max_input_tokens_for(main_model_id),
+                window_usable=window_usable,
                 fixed_overhead_tokens=fixed_overhead_tokens,
                 exact_tail_start=int(boundary["start_exclusive_end"]),
-                send_safety_tokens=compress.context_wire_safe_tokens(main_model_id),
+                send_safety_tokens=send_safety, budget=budget,
             )
         else:
             planned = stable.plan(config, policy, messages, _active(conversation), state,
-                format_metadata=format_message_metadata, window_usable=compress.model_max_input_tokens_for(main_model_id),
+                format_metadata=format_message_metadata, window_usable=window_usable,
                 fixed_overhead_tokens=fixed_overhead_tokens, force=force,
-                send_safety_tokens=compress.context_wire_safe_tokens(main_model_id))
+                send_safety_tokens=send_safety, budget=budget)
         if planned is None:
             return finish_task("skip:not_needed")
         if task_trigger_kind == "automatic":
             compress.set_automatic_compaction_activity(redis_key, True)
             automatic_active = True
+        stage = "summary"
         summary_history = stable.summary_history(
             config, messages, state, planned, format_metadata=format_message_metadata
         )
@@ -527,6 +554,8 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                          "summary_task_id": task_id, "overflow_strategy": "chronological-fold-v1"}
         raw_envelope = conversation.get("k_conv_blob")
         key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
+        fold_details: dict[str, Any] = {}
+        diagnostics["fold"] = fold_details
         with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id,
                            projection={"context_policy_v1": summary_trace}, key_envelope=key_envelope):
             summary = stable.fold_summary_on_context_overflow(
@@ -534,13 +563,21 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 summary_history,
                 summarize_segment,
                 _is_explicit_context_overflow,
-                telemetry=fold_telemetry,
+                telemetry=fold_telemetry, diagnostics=fold_details,
             )
+        stage = "quality"
+        diagnostics["summary_chars"] = len(summary)
+        diagnostics["transcript_chars"] = len(transcript)
         if not summary or len(summary) < 80:
+            diagnostics["code"] = "too_short" if summary else "empty_summary"
+            diagnostics["quality"] = {"summary_chars": len(summary), "minimum_chars": 80}
             return finish_task("skip:empty_summary")
         gate = compress.check_context_summary(summary, transcript, planned["prev_text"])
         if gate:
+            diagnostics["code"] = gate["code"]
+            diagnostics["quality"] = gate
             return finish_task("skip:quality_gate")
+        stage = "source_validation"
         record = CompactionRecord(id="cs-" + uuid.uuid4().hex[:12], summary_text=summary,
             covers_exclusive_end=int(planned["new_until"]), supersedes=state["active_summary_id"])
         lo, hi = int(planned["prev_end"]), int(planned["new_until"])
@@ -562,7 +599,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             try:
                 latest_boundary = run_boundary.resolve_latest(
                     user_id=user_id, conversation_id=conversation_id, messages=latest_messages)
-            except ValueError as exc:
+            except run_boundary.BoundaryUnavailable as exc:
                 return finish_task(f"skip:{exc}", str(exc))
             if (latest_boundary["run_id"] != boundary["run_id"]
                     or int(latest_boundary["start_exclusive_end"]) != int(boundary["start_exclusive_end"])):
@@ -584,16 +621,19 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         # restorations are gone, a summary that still misses it is accepted only if the
         # request fits the same send safety line as the final request guard and is
         # strictly smaller than the current generation's projection of the same history.
-        baseline_tokens = stable.project(config, latest_messages, current_active, current_state,
+        stage = "candidate_budget"
+        baseline = stable.project(config, latest_messages, current_active, current_state,
             format_metadata=format_message_metadata, fixed_overhead_tokens=fixed_overhead_tokens,
-            check_history=False).total_tokens
+            check_history=False)
+        budget["baseline"] = stable.projection_budget(baseline)
         candidate = stable.next_generation(config, policy, latest_messages, state, record,
             format_metadata=format_message_metadata, target_tokens=int(planned["target_tokens"]),
             fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]),
-            reason=trigger_reason, send_safety_tokens=compress.context_wire_safe_tokens(main_model_id),
-            baseline_tokens=baseline_tokens)
+            reason=trigger_reason, send_safety_tokens=send_safety,
+            baseline_tokens=baseline.total_tokens, budget=budget)
         # CAS rejects concurrent compaction; the re-read above includes arrivals
         # during summarization. Later arrivals still pass the final request guard.
+        stage = "commit"
         if not persistence.compare_and_swap(
             user_id, conversation_id, state["projection_id"], candidate, record,
             expected_latest_run_id=str(boundary["run_id"]) if boundary is not None else None,
@@ -606,13 +646,14 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         # Reasons are fixed identifiers, never transcripts or provider exception text.
         return finish_task(f"skip:{exc}", str(exc))
     except Exception as exc:
-        reason_code = _classify_summary_exception(exc, main_model_id)
-        logger.warning("context generation failed (%s:%s); previous generation retained", type(exc).__name__, reason_code)
+        reason_code = (_classify_summary_exception(exc, main_model_id)
+                       if stage == "summary" else f"compaction_{stage}_error")
+        diagnostics["exception_type"] = type(exc).__name__
         return finish_task(f"skip:{reason_code}", reason_code)
     except BaseException as exc:
         # Cancellation and process-control exceptions must propagate, but a task
         # row still records that the logical compaction did not complete.
-        reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__.lower()
+        reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else "compaction_interrupted"
         finish_task(f"skip:{reason}", reason)
         raise
     finally:

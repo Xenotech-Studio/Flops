@@ -117,6 +117,20 @@ def capture_build_request(function: Callable[..., Any]) -> Any:
     return wrapped
 
 
+_compaction_origin: contextvars.ContextVar[tuple[str, str | None, int] | None] = (
+    contextvars.ContextVar("compaction_origin", default=None)
+)
+
+
+def compaction_origin(redis_key: str) -> dict[str, str | int]:
+    """Return runner correlation independently of body capture authorization."""
+    origin = _compaction_origin.get()
+    if origin is None or origin[0] != redis_key:
+        return {}
+    _, run_id, step = origin
+    return {"step": step, **({"run_id": run_id} if run_id else {})}
+
+
 def capture_compaction_schedule(function: Callable[..., Any]) -> Any:
     @wraps(function)
     async def wrapped(runner: Any, *args: Any, **kwargs: Any) -> Any:
@@ -124,8 +138,14 @@ def capture_compaction_schedule(function: Callable[..., Any]) -> Any:
             context = _runner_context(runner, "context_summary") if CaptureStore().path.exists() else None
         except Exception:
             context = None
-        with scope(context if context and owner_control(context) else None):
-            return await function(runner, *args, **kwargs)
+        token = _compaction_origin.set((
+            f"conversation:{runner.user_id}:{runner.conversation_id}", runner.chat_run_id or None, runner.step + 1
+        ))
+        try:
+            with scope(context if context and owner_control(context) else None):
+                return await function(runner, *args, **kwargs)
+        finally:
+            _compaction_origin.reset(token)
     return wrapped
 
 

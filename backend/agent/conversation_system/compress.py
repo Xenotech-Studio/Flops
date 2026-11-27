@@ -26,7 +26,7 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union, cast
 
 import litellm
 
@@ -400,9 +400,11 @@ def call_context_summary(prompt: str, model_id: str) -> str:
     return _call_summary_llm(prompt, model_id)
 
 
-def check_context_summary(summary: str, transcript: str, previous: str) -> Optional[str]:
+def check_context_summary(summary: str, transcript: str, previous: str) -> Optional[Dict[str, Union[str, int, float]]]:
     """Share the existing quality gate with the generation transaction."""
-    return _quality_gate_check(summary, transcript, prev_text=previous)
+    return _compaction.quality_gate_diagnostics(
+        summary, transcript, prev_text=previous, enabled=quality_gate_enabled()
+    )
 
 
 def prepare_context_projection(
@@ -1100,6 +1102,27 @@ def _call_summary_llm(
     return (text or "").strip()
 
 
+def _fixed_overhead_components(
+    primary_chars: int, tools_chars: int, primary_tokens: Optional[int], tools_tokens: Optional[int],
+) -> Dict[str, Union[str, int]]:
+    return {
+        "system_tokens": max(0, primary_tokens if primary_tokens is not None else _approx_tokens_from_chars(primary_chars)),
+        "tools_schema_tokens": max(0, tools_tokens if tools_tokens is not None else _approx_tokens_from_chars(tools_chars)),
+        "system_token_source": "provided" if primary_tokens is not None else "char_estimate",
+        "tools_token_source": "provided" if tools_tokens is not None else "char_estimate",
+    }
+
+
+def _log_compaction_refusal(
+    redis_key: str, request_id: str, model: str, stage: str, code: str, **details: Any,
+) -> None:
+    from agent.llm_system.request_capture import compaction_origin
+    logger.warning("context_compaction_result %s", json.dumps({
+        "request_id": request_id, "model": model, "stage": stage, "code": code,
+        **compaction_origin(redis_key), **details,
+    }, separators=(",", ":")))
+
+
 def _plan_new_compaction(
     conversation: Dict[str, Any],
     primary_system_l1_chars: int,
@@ -1109,6 +1132,7 @@ def _plan_new_compaction(
     primary_system_l1_tokens: Optional[int] = None,
     tools_schema_l1_tokens: Optional[int] = None,
     force: bool = False,
+    preflight: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     只读：判断是否需要触发新的压缩 + 计算切分点。返回 None 表示不需要；否则返回:
@@ -1130,7 +1154,7 @@ def _plan_new_compaction(
         primary = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(primary_system_l1_chars)
         tools = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools_schema_l1_chars)
         return context_policy.plan(conversation, model_id=model_id,
-            fixed_overhead_tokens=max(0, primary) + max(0, tools), force=force)
+            fixed_overhead_tokens=max(0, primary) + max(0, tools), force=force, preflight=preflight)
     msgs_raw = conversation.get("messages")
     msgs: List[Dict[str, Any]] = cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
     active = _get_active_summary(conversation)
@@ -1394,13 +1418,15 @@ async def await_context_compaction_if_past_hard_limit(
                 logger.warning(
                     "[%s] context_compress hard-drain repair save failed: %s",
                     request_id,
-                    e,
+                    type(e).__name__,
                 )
 
         combined_v = await asyncio.to_thread(_combined)
         if combined_v <= hard:
             return True
         if previous_projection_id and cast(Dict[str, Any], meta.get(STATE_KEY) or {}).get("projection_id") == previous_projection_id:
+            _log_compaction_refusal(redis_key, request_id, main_model_id, "hard_drain", "no_generation_progress",
+                                   current_tokens=combined_v, send_safety_tokens=hard, drain_round=i + 1)
             return False
 
         plan = await asyncio.to_thread(
@@ -1414,22 +1440,13 @@ async def await_context_compaction_if_past_hard_limit(
         )
         if plan is None:
             combined_v = await asyncio.to_thread(_combined)
-            logger.warning(
-                "[%s] context_compress: combined=%s still > hard=%s; no further compaction plan",
-                request_id,
-                combined_v,
-                hard,
-            )
+            _log_compaction_refusal(redis_key, request_id, main_model_id, "hard_drain", "no_further_plan",
+                                   current_tokens=combined_v, send_safety_tokens=hard, drain_round=i + 1)
             return False
 
     combined_v = await asyncio.to_thread(_combined)
-    logger.warning(
-        "[%s] context_compress: combined=%s still > hard=%s after %s drain rounds",
-        request_id,
-        combined_v,
-        hard,
-        rounds,
-    )
+    _log_compaction_refusal(redis_key, request_id, main_model_id, "hard_drain", "drain_round_limit",
+                           current_tokens=combined_v, send_safety_tokens=hard, max_drain_rounds=rounds)
     return False
 
 
@@ -1470,13 +1487,20 @@ async def schedule_async_compaction_if_idle(
         return "no_event_loop"
 
     if isinstance(conversation_hint, dict):
+        preflight: Dict[str, Any] = {}
         plan_hint = await asyncio.to_thread(
             _plan_new_compaction,
             conversation_hint, primary_system_l1_chars, tools_schema_l1_chars,
             model_id=main_model_id,
             primary_system_l1_tokens=primary_system_l1_tokens,
             tools_schema_l1_tokens=tools_schema_l1_tokens,
+            preflight=preflight,
         )
+        if code := preflight.pop("code", None):
+            preflight.update(_fixed_overhead_components(
+                primary_system_l1_chars, tools_schema_l1_chars, primary_system_l1_tokens, tools_schema_l1_tokens
+            ))
+            _log_compaction_refusal(redis_key, request_id, main_model_id, "schedule_preflight", code, budget=preflight)
         if plan_hint is None:
             return "not_needed"
 
@@ -1517,7 +1541,7 @@ async def schedule_async_compaction_if_idle(
             logger.warning(
                 "[%s] async context_compress task raised: %s",
                 request_id,
-                exc,
+                type(exc).__name__,
                 exc_info=False,
             )
 
@@ -1569,14 +1593,18 @@ async def _async_compaction_runner(
     )
 
 
-def _record_forced_compaction_without_worker(
+def _record_compaction_entry_refusal(
     *, user_id: str, conversation_id: str, request_id: str, main_model_id: str,
-    trigger_reason: str, outcome: str, failure_reason: str,
+    trigger_reason: str, failure_reason: str, mode: str,
 ) -> None:
-    """Best-effort denominator row when a forced task cannot enter the worker."""
+    """Best-effort terminal diagnostic before a compaction can be planned."""
+    from agent.llm_system.request_capture import compaction_origin
     task_id = "ct-" + uuid.uuid4().hex
     started_at = datetime.now(timezone.utc).timestamp()
     trigger_kind = "manual" if trigger_reason.startswith("manual_") else "automatic"
+    redis_key = f"conversation:{user_id}:{conversation_id}"
+    _log_compaction_refusal(redis_key, request_id, main_model_id, "worker_entry", failure_reason,
+                           task_id=task_id, mode=mode, trigger_kind=trigger_kind)
     try:
         compaction_diagnostics.start_task(
             task_id=task_id,
@@ -1595,8 +1623,10 @@ def _record_forced_compaction_without_worker(
             trigger_reason=trigger_reason,
             model=main_model_id,
             started_at=started_at,
-            outcome=outcome,
+            outcome="failure",
             failure_reason=failure_reason,
+            diagnostics={"stage": "worker_entry", "code": failure_reason, "mode": mode,
+                         **compaction_origin(redis_key)},
             initial_overflow=False,
             model_calls=0,
             segmented_calls=0,
@@ -1628,14 +1658,13 @@ async def run_forced_compaction_exclusive(
 ) -> str:
     """强制压缩：共享单会话互斥槽位，跳过阈值但保留预算/质量/CAS。"""
     if not context_compress_enabled():
-        _record_forced_compaction_without_worker(
+        _record_compaction_entry_refusal(
             user_id=user_id,
             conversation_id=conversation_id,
             request_id=request_id,
             main_model_id=main_model_id,
             trigger_reason=trigger_reason,
-            outcome="failure",
-            failure_reason="disabled",
+            failure_reason="disabled", mode=mode,
         )
         return "disabled"
     loop = asyncio.get_running_loop()
@@ -1670,14 +1699,13 @@ async def run_forced_compaction_exclusive(
                 _manual_inflight_tasks.add(task)
 
     if conflict or task is None:
-        _record_forced_compaction_without_worker(
+        _record_compaction_entry_refusal(
             user_id=user_id,
             conversation_id=conversation_id,
             request_id=request_id,
             main_model_id=main_model_id,
             trigger_reason=trigger_reason,
-            outcome="failure",
-            failure_reason="compaction_in_progress",
+            failure_reason="compaction_in_progress", mode=mode,
         )
         return "conflict:compaction_in_progress"
 
@@ -1975,23 +2003,35 @@ def _run_compaction_worker_sync(
       2. repair（仅可能改 active_context_summary_id；用单字段写）
       3. plan + LLM 出摘要 + 增量写新归档（不动 messages）
     """
+    def refuse_entry(code: str) -> str:
+        parsed = parse_conversation_key(redis_key)
+        if parsed:
+            _record_compaction_entry_refusal(
+                user_id=parsed[0], conversation_id=parsed[1], request_id=request_id, main_model_id=main_model_id,
+                trigger_reason=trigger_reason, failure_reason=code, mode=mode,
+            )
+        else:
+            _log_compaction_refusal(redis_key, request_id, main_model_id, "worker_entry", code, mode=mode)
+        return "disabled" if code == "disabled" else f"skip:{code}"
+
     if not context_compress_enabled():
-        return "disabled"
-    conv = load_merged_conversation(redis_client, redis_key)
+        return refuse_entry("disabled")
+    try:
+        conv = load_merged_conversation(redis_client, redis_key)
+    except Exception:
+        return refuse_entry("conversation_load_error")
     if not conv:
-        return "skip:no_conversation"
+        return refuse_entry("no_conversation")
 
     # contextvar fence: 加密 conv 在 worker 线程里必须能拿到 K_conv，否则 load_merged
     # 已经把 messages 留成 ciphertext sentinel 形态，喂给 LLM 出来的会是"对没法识别的
     # 文本做总结"——错误摘要静默落库。
     # asyncio.to_thread 用 contextvars.copy_context() 透传上下文是当前 Python（3.9+）
-    # 的契约，但没文档保证未来不变；这里硬 assert 让破坏者立即 crash 而不是静默劣化。
+    # 的契约，但没文档保证未来不变；这里显式拒绝压缩，避免静默劣化。
     if conv.get("encrypted"):
         from agent.crypto_system.crypto_context import get_active_kconv
-        assert get_active_kconv() is not None, (
-            "K_conv missing in compaction worker — contextvars broken "
-            "(asyncio.to_thread should copy_context); refusing to summarize ciphertext"
-        )
+        if get_active_kconv() is None:
+            return refuse_entry("missing_conversation_key")
 
     prim = max(0, int(primary_system_l1_chars))
     tools = max(0, int(tools_schema_l1_chars))
@@ -1999,12 +2039,14 @@ def _run_compaction_worker_sync(
     if context_policy.ENABLED:
         parsed = parse_conversation_key(redis_key)
         if not parsed:
-            return "skip:invalid_conversation_key"
+            return refuse_entry("invalid_conversation_key")
         primary_tokens = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(prim)
         tool_tokens = tools_schema_l1_tokens if tools_schema_l1_tokens is not None else _approx_tokens_from_chars(tools)
         return context_policy.compact(conv, user_id=parsed[0], conversation_id=parsed[1],
             redis_key=redis_key, main_model_id=main_model_id, request_id=request_id,
             fixed_overhead_tokens=max(0, primary_tokens) + max(0, tool_tokens),
+            overhead_components=_fixed_overhead_components(
+                prim, tools, primary_system_l1_tokens, tools_schema_l1_tokens),
             force=force, trigger_reason=trigger_reason, mode=mode)
 
     repair_dirty = repair_stale_context_summary(
@@ -2020,7 +2062,7 @@ def _run_compaction_worker_sync(
             logger.warning(
                 "[%s] async context_compress repair save failed: %s",
                 request_id,
-                e,
+                type(e).__name__,
                 exc_info=False,
             )
 
@@ -2106,7 +2148,7 @@ def _run_compaction_worker_sync(
             logger.warning(
                 "[%s] async context_compress save failed: %s",
                 request_id,
-                e,
+                type(e).__name__,
                 exc_info=False,
             )
             return "skip:save_error"
@@ -2177,7 +2219,7 @@ def maybe_compress_and_update_conversation(
         logger.warning(
             "[%s] context_compress: LLM failed, skip compress: %s",
             request_id,
-            e,
+            type(e).__name__,
             exc_info=False,
         )
         return conversation, False
@@ -2242,7 +2284,7 @@ def maybe_compress_and_update_conversation(
             len(summaries),
         )
     except Exception as e:
-        logger.error("[%s] context_compress: redis save failed: %s", request_id, e)
+        logger.error("[%s] context_compress: redis save failed: %s", request_id, type(e).__name__)
         return conversation, False
 
     return conversation, True

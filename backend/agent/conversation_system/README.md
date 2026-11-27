@@ -332,6 +332,12 @@ completion 引用按 msg_id 版本，重发即失效（保守口径不变）。t
 `context_compaction_tasks` 在产品 SQLite 中按“一个逻辑压缩任务一行”记录无正文诊断：
 `trigger_kind/reason`、`model`、开始/结束时间、成功/失败、首次上下文超限、模型调用数、
 分段调用数、split 次数和最大深度。递归子请求不会增加任务分母，写统计失败也不会改变压缩结果。
+新任务的 `diagnostics_json` 包含阶段、固定失败子码、实际值和阈值、预算分项，以及可用的
+run/step 和极限压缩的目标 run。用行里的 `request_id` 或 `task_id` 关联
+`context_compaction_result` 日志。自动调度预检的拒绝只记日志，保留任务分母的含义。
+未执行的估算不写入。投影总量按 wire 估算，尾部、摘要和工具恢复内容分项按正文估算，
+两种口径的数字不能直接相加。旧记录的 `diagnostics_json` 保持空值。
+
 主请求被供应商明确判定超窗后的单次自动强制压缩记为
 `trigger_kind='automatic' AND trigger_reason='provider_context_overflow'`。
 只读查看频率示例：
@@ -348,6 +354,10 @@ WHERE outcome <> 'running';
 请求采集沿用原有开关与独立库，在 `projection.context_policy_v1` 中保存实际请求的
 版本、参数指纹、generation、projection_id、触发原因及边界。旧归档不回填；
 缺失字段按 `unknown/legacy` 分组。框架和产品层必须使用配套提交；API 旧字段保留。
+
+请求采集保存授权范围内的请求体和响应元数据。失败摘要属于新增的响应正文数据，
+不进入诊断行或日志。若需要原文，需先授权扩大采集范围，再用会话级显式开启、
+K_conv 加密、短保留期和现有访问控制，在独立采集库按 `summary_task_id` 关联。
 
 流式占用统计的性能边界：`context_usage_stream.StreamEstimate` 只累计新分片字符权重，
 不保留第二份输出、不读取历史或工具 schema、不创建后台任务。流中占用推送仍暂停；

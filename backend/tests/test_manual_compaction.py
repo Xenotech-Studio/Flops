@@ -138,6 +138,12 @@ def test_extreme_mode_uses_authoritative_boundary_and_request_status(manual_env)
         assert state is not None and active is not None
         assert state["tail_start"] == active.covers_exclusive_end == boundary
         assert state["reason"] == "manual_extreme_compaction"
+        task = compaction_diagnostics.list_tasks(cid)[0]
+        details = json.loads(task["diagnostics_json"])
+        assert details["boundary_run_id"] == "synthetic-latest-run"
+        assert details["budget"]["exact_tail_start"] == boundary
+        assert details["budget"]["candidate"]["total_tokens"] == state["committed_tokens"]
+        assert "code" not in details
         assert manual_env.db.load_messages(cid, owner_id=manual_env.uid) == raw_before
 
         async with httpx.AsyncClient(
@@ -159,6 +165,32 @@ def test_extreme_mode_uses_authoritative_boundary_and_request_status(manual_env)
         assert unsupported.json()["code"] == "unsupported_compaction_mode"
 
     asyncio.run(go())
+
+
+
+def test_extreme_diagnostics_record_boundary_budget_before_summary(manual_env, monkeypatch):
+    cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    session = manual_env.rt.load_session_sync(cid, owner_id=manual_env.uid)
+    assert session is not None
+    boundary = next(i for i in range(len(session.messages) - 10, len(session.messages))
+                    if session.messages[i].get("role") == "user")
+    run_boundary.record(
+        user_id=manual_env.uid, conversation_id=cid, run_id="synthetic-budget-boundary",
+        messages=session.messages, start_exclusive_end=boundary, trigger_kind="background_trigger",
+    )
+    monkeypatch.setattr(compress, "context_wire_safe_tokens", lambda _: 1)
+    response = asyncio.run(manual_env.post_compact(cid, body={"mode": "extreme_latest_run"}))
+    assert response.json()["code"] == "extreme_fixed_and_run_budget_unattainable"
+    task, = compaction_diagnostics.list_tasks(cid)
+    assert task["model_calls"] == 0
+    details = json.loads(task["diagnostics_json"])
+    assert details["stage"] == "plan"
+    assert details["boundary_run_id"] == "synthetic-budget-boundary"
+    budget = details["budget"]
+    assert budget["selected_total_without_summary_tokens"] == (
+        budget["fixed_overhead_tokens"] + budget["selected_tail_wire_tokens"])
+    assert budget["selected_total_without_summary_tokens"] > budget["send_safety_tokens"] == 1
+    assert "candidate" not in budget
 
 
 def _synthetic_history(rounds: int = 18, tool_chars: int = 2400) -> list[dict]:
@@ -1015,3 +1047,64 @@ def test_provider_overflow_activity_tracks_actual_worker_and_clears_on_failure(m
         assert frames[-1] == {"type": "context_compaction_activity", "running": False}
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(("summary", "code", "reason", "field", "expected"), [
+    ("", "empty_summary", "empty_summary_segment", "summary_chars", 0),
+    ("诊" * 79, "too_short", "empty_summary", "minimum_chars", 80),
+    ("诊" * 799, "too_short", "quality_gate", "minimum_chars", 800),
+    ("negative-control English only " * 80, "language_shift", "quality_gate", "cjk_drop_threshold", 0.25),
+    (("重复诊断文本" * 50 + "\n") * 4, "repetition_detected", "quality_gate", "line_occurrences", 4),
+])
+def test_manual_quality_diagnostics(manual_env, monkeypatch, caplog, summary, code, reason, field, expected):
+    cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    monkeypatch.setattr(compress, "call_context_summary", lambda _p, _m: summary)
+    asyncio.run(manual_env.post_compact(cid))
+    task, = compaction_diagnostics.list_tasks(cid)
+    assert task["failure_reason"] == reason
+    raw = task["diagnostics_json"]
+    details = json.loads(raw)
+    assert details["code"] == code
+    assert details["fold" if not summary else "quality"][field] == expected
+    assert "candidate" not in details["budget"]
+    assert details["budget"]["current"]["total_tokens"] > details["budget"]["selected_tail_wire_tokens"]
+    assert "negative-control" not in raw + caplog.text
+    assert "重复诊断文本" not in raw + caplog.text
+    assert "context_compaction_result" in caplog.text
+    state, active = persistence.load(manual_env.uid, cid)
+    assert state is not None and state["generation"] == 0 and active is None
+
+
+def test_automatic_refusal_records_origin_with_capture_disabled(manual_env, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from agent.llm_system import request_capture
+
+    cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    redis_key = f"conversation:{manual_env.uid}:{cid}"
+    runner = SimpleNamespace(user_id=manual_env.uid, conversation_id=cid, chat_run_id="synthetic-run", step=4)
+    monkeypatch.setattr(request_capture, "owner_control", lambda _: None)
+    monkeypatch.setattr(compress, "context_wire_safe_tokens", lambda _: 1)
+    conv = compress.load_merged_conversation(manual_env.r, redis_key)
+    assert conv is not None
+    context_policy.ensure(manual_env.uid, cid, conv, manual_env.model, 0)
+
+    @request_capture.capture_compaction_schedule
+    async def preflight(_runner):
+        return await compress.schedule_async_compaction_if_idle(
+            user_id=manual_env.uid, conversation_id=cid, redis_client=manual_env.r,
+            redis_key=redis_key, main_model_id=manual_env.model, request_id="synthetic-preflight",
+            conversation_hint=conv, primary_system_l1_tokens=73, tools_schema_l1_tokens=91,
+        )
+
+    policy = CompactionPolicy(enabled=True, max_window_fraction=0.04,
+                             min_window_fraction=0.02, reserved_tail_messages=10)
+    monkeypatch.setattr(compress, "context_policy_config", lambda: (ProjectionConfig(), policy))
+    assert asyncio.run(preflight(runner)) == "not_needed"
+    report = next(json.loads(r.message.split("context_compaction_result ", 1)[1])
+                  for r in caplog.records if r.message.startswith("context_compaction_result "))
+    assert (report["run_id"], report["step"], report["request_id"]) == ("synthetic-run", 5, "synthetic-preflight")
+    assert report["code"] == "recent_tail_exceeds_send_safety"
+    budget = report["budget"]
+    assert budget["fixed_overhead_tokens"] == 73 + 91
+    assert budget["recent_total_without_summary_tokens"] > budget["send_safety_tokens"] == 1
+    assert compaction_diagnostics.list_tasks(cid) == []
