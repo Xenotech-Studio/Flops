@@ -14,7 +14,13 @@ from typing import Any, Callable, Literal
 from infra.sqlite import transaction
 from . import user
 
+ContactChannel = Literal["email", "phone"]
+
 WriteMode = Literal["create", "update", "delete"]
+
+
+class ContactConflict(Exception):
+    """The normalized address is already reserved by another account."""
 
 
 class UserWriteConflict(Exception):
@@ -30,7 +36,7 @@ class UserRevision:
 
 
 def init_schema() -> None:
-    """Install revision schema version 1 under the shared SQLite write lock."""
+    """Install or upgrade the revision schema under the shared SQLite write lock."""
     with transaction(immediate=True) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS user_mutation_schema (
@@ -40,7 +46,9 @@ def init_schema() -> None:
         """)
         row = conn.execute("SELECT version FROM user_mutation_schema").fetchone()
         if row is not None:
-            if row["version"] != 1:
+            if row["version"] == 1:
+                _upgrade_contacts(conn)
+            elif row["version"] != 2:
                 raise RuntimeError("Unsupported user mutation schema version")
             return
         conn.execute("""
@@ -54,6 +62,52 @@ def init_schema() -> None:
         """)
         conn.execute("CREATE INDEX user_revisions_pending ON user_revisions(user_id) WHERE pending = 1")
         conn.execute("INSERT INTO user_mutation_schema VALUES (1, 1)")
+        _upgrade_contacts(conn)
+
+
+def _upgrade_contacts(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE user_contact_owners (
+            channel TEXT NOT NULL CHECK (channel IN ('email', 'phone')),
+            address TEXT NOT NULL,
+            user_id TEXT,
+            pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
+            PRIMARY KEY(channel, address)
+        )
+    """)
+    conn.execute("UPDATE user_mutation_schema SET version = 2")
+
+
+def contact_owner(channel: ContactChannel, address: str) -> str | None:
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM user_contact_owners WHERE channel = ? AND address = ?",
+            (channel, address),
+        ).fetchone()
+        return row["user_id"] if row else None
+
+
+def _claim_contact(
+    conn: sqlite3.Connection,
+    user_id: str,
+    channel: ContactChannel,
+    address: str,
+    previous_address: str | None,
+    *,
+    creating: bool,
+) -> None:
+    owner = contact_owner(channel, address)
+    if owner is not None and (owner != user_id or creating):
+        raise ContactConflict(channel)
+    if previous_address and previous_address != address:
+        conn.execute("""
+            UPDATE user_contact_owners SET user_id = NULL, pending = 1
+            WHERE channel = ? AND address = ? AND user_id = ?
+        """, (channel, previous_address, user_id))
+    conn.execute("""
+        INSERT INTO user_contact_owners VALUES (?, ?, ?, 1)
+        ON CONFLICT(channel, address) DO UPDATE SET user_id = excluded.user_id, pending = 1
+    """, (channel, address, user_id))
 
 
 def _read_revision(row: sqlite3.Row) -> UserRevision:
@@ -82,6 +136,8 @@ def mutate_user(
     transform: Callable[[dict[str, Any] | None], dict[str, Any] | None],
     *,
     expected_revision: int | None = None,
+    required_contact: tuple[ContactChannel, str] | None = None,
+    verified_contact: tuple[ContactChannel, str, str | None] | None = None,
 ) -> UserRevision:
     """Apply a pure transformation under the write lock.
 
@@ -92,6 +148,8 @@ def mutate_user(
         raise ValueError("Invalid user mutation")
     with transaction(immediate=True) as conn:
         previous = read_user_revision(user_id)
+        if required_contact is not None and contact_owner(*required_contact) != user_id:
+            raise ContactConflict(required_contact[0])
         if expected_revision is not None and previous.revision != expected_revision:
             raise UserWriteConflict("Account revision changed")
         if (mode == "create") != (previous.profile is None):
@@ -109,6 +167,11 @@ def mutate_user(
         else:
             if profile is None or profile.get("id") != user_id:
                 raise ValueError("Profile ID must match the account ID")
+            if verified_contact is not None:
+                channel, address, previous_address = verified_contact
+                if not address or profile.get(channel) != address:
+                    raise ValueError("Verified contact must match profile")
+                _claim_contact(conn, user_id, channel, address, previous_address, creating=mode == "create")
             user.save_user(profile)
         revision = previous.revision + 1
         payload = json.dumps(profile, allow_nan=False, ensure_ascii=False) if profile is not None else None

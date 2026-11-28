@@ -53,7 +53,9 @@ from infra import redis_clients
 from infra.time_policy import get_user_time_zone, parse_instant
 from subsystems.inbox_system import emitters
 from flops_agent.entities import events as _ev
-from subsystems.auth_system.session_store import RedisSessionStore
+from subsystems.auth_system.data.user_mutation import init_schema as init_user_mutation_schema
+from subsystems.auth_system.session_store import RedisSessionStore, SQLiteSessionStore
+from subsystems.auth_system.user_mirror import run_user_mirror_worker
 from infra.paths import logs_dir
 from agent.crypto_system import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
@@ -119,6 +121,7 @@ from subsystems.user_system import (
     create_get_current_user_id_dependency,
     check_access_token,
     get_user_id_from_token,
+    issue_or_reuse_access_token,
     srp_helper,
     envelope,
 )
@@ -15633,10 +15636,14 @@ async def validate_login_get(user_id: str = "", access_token: str = "") -> Dict[
         authed, device_name = False, ""
     if not authed:
         raise HTTPException(status_code=403, detail="Token validation failed")
-    raw = redis_client_user.get(f"user:{uid}")
-    if not raw:
+    user: Dict[str, Any] | None
+    if _profile_store is not None:
+        user = _profile_store.get_user(uid)
+    else:
+        raw = redis_client_user.get(f"user:{uid}")
+        user = json.loads(raw) if raw else None
+    if user is None:
         raise HTTPException(status_code=404, detail="User not found")
-    user: Dict[str, Any] = json.loads(raw)
     _sensitive = {
         "password",
         "srp_salt",
@@ -19509,7 +19516,40 @@ async def dad2026_verify_password(request: Request):
 # 注册用户系统 API（Redis 初始化已由上文 init_user_redis 完成）。
 # 必须在本文件所有 @app 路由之后注册，否则 /api/user/{user_id} 会吞掉 /api/user/usage-summary 等路径。
 # 注入 file_to_url（来自 flow_upload）让头像上传不再走 user_system 内置 cos_upload 兼容回退。
-register_user_apis(app, register_redis_init=False, file_to_url=_file_to_url_fn, session_store_cls=RedisSessionStore)
+_sqlite_accounts = os.getenv("FLOPS_SQLITE_ACCOUNTS") == "1"
+app.state.sqlite_accounts = _sqlite_accounts
+if _sqlite_accounts:
+    init_user_mutation_schema()
+    _profile_store = SQLiteSessionStore(
+        redis_provider=lambda: app.state.redis_user,
+        issue_token=issue_or_reuse_access_token,
+        resolve_token=get_user_id_from_token,
+    )
+else:
+    _profile_store = None
+register_user_apis(
+    app, register_redis_init=False, file_to_url=_file_to_url_fn,
+    profile_store=_profile_store,
+    session_store_cls=SQLiteSessionStore if _sqlite_accounts else RedisSessionStore,
+)
+
+if _sqlite_accounts:
+    @app.on_event("startup")  # pyright: ignore[reportDeprecated] —— 保持现有 Redis 启动顺序
+    async def _start_user_mirror_worker() -> None:  # pyright: ignore[reportUnusedFunction]
+        app.state.user_mirror_task = asyncio.create_task(
+            run_user_mirror_worker(lambda: app.state.redis_user),
+        )
+
+    @app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— 与启动事件配对
+    async def _stop_user_mirror_worker() -> None:  # pyright: ignore[reportUnusedFunction]
+        task = getattr(app.state, "user_mirror_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
 
 # ── Admin API router 接线 ────────────────────────────────────────────────────
 # routers/admin.py 是 8ecbab2 从本文件抽取的，但那次抽取只搬了函数体、没搬依赖，
@@ -19615,6 +19655,7 @@ register_auth_verify_routes(
     app,
     notifier=build_default_notifier(),
     get_current_user_id=get_current_user_id,
+    sqlite_accounts=_sqlite_accounts,
     captcha_verifier=_build_captcha_verifier(),
     captcha_app_id=_CAPTCHA_APP_ID,
     # FLOPS_SMS_* 未配置 → DummySmsNotifier（验证码打日志不真发）；SDK 缺失 → None（端点不注册）

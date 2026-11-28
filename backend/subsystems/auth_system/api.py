@@ -13,6 +13,8 @@ from fastapi.responses import HTMLResponse
 from flops_agent.crypto import TransportError, public_key_pem
 
 from . import code_store
+from .data import user_mutation
+from .user_mirror import publish_pending_contacts, publish_user_revision
 from .captcha import CaptchaVerifier
 from .captcha_page import render_captcha_page
 from .notifier import CodeNotifier, SmsNotifier, SmsSendError, sms_error_hint, sms_error_status
@@ -45,6 +47,7 @@ def register_auth_verify_routes(
     captcha_verifier: Optional[CaptchaVerifier] = None,
     captcha_app_id: Optional[Any] = None,
     sms_notifier: Optional[SmsNotifier] = None,
+    sqlite_accounts: bool = False,
 ) -> None:
     """
     注册自助注册相关 API 路由。
@@ -65,6 +68,47 @@ def register_auth_verify_routes(
         if r is None:
             raise HTTPException(status_code=500, detail="redis_user 未初始化")
         return r
+
+    def _owner(channel: user_mutation.ContactChannel, address: str) -> str | None:
+        if sqlite_accounts:
+            return user_mutation.contact_owner(channel, address)
+        return code_store.get_owner(_redis(), address, ch=channel)
+
+    def _read_account(user_id: str) -> tuple[Any, int | None]:
+        if sqlite_accounts:
+            revision = user_mutation.read_user_revision(user_id)
+            return revision.profile, revision.revision
+        raw = _redis().get(f"user:{user_id}")
+        return (json.loads(raw) if raw else None), None
+
+    def _exists(user_id: str) -> bool:
+        if sqlite_accounts:
+            return _read_account(user_id)[0] is not None
+        return bool(_redis().exists(f"user:{user_id}"))
+
+    def _publish(revision: user_mutation.UserRevision) -> None:
+        try:
+            if publish_user_revision(_redis(), revision):
+                publish_pending_contacts(_redis())
+        except Exception:
+            log.warning("Committed account update awaits Redis publication")
+
+    def _write_verified_contact(
+        profile: dict[str, Any], channel: user_mutation.ContactChannel, address: str,
+        previous_address: str | None, *, creating: bool = False, expected_revision: int | None = None,
+    ) -> None:
+        try:
+            revision = user_mutation.mutate_user(
+                profile["id"], "create" if creating else "update", lambda _: profile,
+                expected_revision=expected_revision, verified_contact=(channel, address, previous_address),
+            )
+        except user_mutation.ContactConflict as exc:
+            detail = "该邮箱已被注册" if channel == "email" else "该手机号已被其他账号绑定"
+            raise HTTPException(status_code=400, detail=detail) from exc
+        except user_mutation.UserWriteConflict as exc:
+            detail = "该用户ID 已被占用" if creating else "用户资料已更新，请重试"
+            raise HTTPException(status_code=400 if creating else 409, detail=detail) from exc
+        _publish(revision)
 
     @app.get("/api/auth/config")
     async def auth_config():  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
@@ -110,7 +154,7 @@ def register_auth_verify_routes(
         # captcha 校验放在最后，且仅在所有 Redis 检查通过后执行；daily 计数也在 captcha 通过后才加，
         # 这样匿名脚本无法仅靠重复打 API 就把某个邮箱的日上限刷爆来锁人。
         r = _redis()
-        if code_store.email_taken(r, email):
+        if _owner("email", email) is not None:
             raise HTTPException(status_code=400, detail="该邮箱已被注册")
         if code_store.cooldown_active(r, email):
             raise HTTPException(status_code=429, detail="发送过于频繁，请稍后再试")
@@ -201,12 +245,12 @@ def register_auth_verify_routes(
             raise HTTPException(status_code=400, detail="缺少邮箱验证 token")
 
         r = _redis()
-        if r.exists(f"user:{user_id}"):
+        if _exists(user_id):
             raise HTTPException(status_code=400, detail="该用户ID 已被占用")
-        if code_store.email_taken(r, email_in):
+        if _owner("email", email_in) is not None:
             raise HTTPException(status_code=400, detail="该邮箱已被注册")
 
-        bound_email = code_store.consume_token(r, token)
+        bound_email = code_store.consume_token(r, token, atomic=sqlite_accounts)
         if not bound_email or bound_email != email_in:
             raise HTTPException(status_code=400, detail="邮箱未通过验证或验证已过期")
 
@@ -230,23 +274,26 @@ def register_auth_verify_routes(
             user_data["password"] = password
 
         # 再次防 race：登记前最后再核一次 key 与邮箱索引
-        if r.exists(f"user:{user_id}"):
+        if _exists(user_id):
             raise HTTPException(status_code=400, detail="该用户ID 已被占用")
-        if code_store.email_taken(r, email_in):
+        if _owner("email", email_in) is not None:
             raise HTTPException(status_code=400, detail="该邮箱已被注册")
 
-        r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
-        r.sadd("users:index", user_id)
-        code_store.set_email_index(r, email_in, user_id)
-        # SQLite dual-write of new user (best-effort)
-        try:
-            from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
-            _hs_dual_save_user(user_data)
-        except Exception as _e:  # noqa: BLE001
-            import logging as _logging
-            _logging.getLogger("flops.user.dualwrite").warning(
-                "auth_verify register dual-write failed uid=%s: %s", user_id, _e,
-            )
+        if sqlite_accounts:
+            _write_verified_contact(user_data, "email", email_in, None, creating=True)
+        else:
+            r.set(f"user:{user_id}", json.dumps(user_data).encode("utf-8"))
+            r.sadd("users:index", user_id)
+            code_store.set_email_index(r, email_in, user_id)
+            # SQLite dual-write of new user (best-effort)
+            try:
+                from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+                _hs_dual_save_user(user_data)
+            except Exception as _e:  # noqa: BLE001
+                import logging as _logging
+                _logging.getLogger("flops.user.dualwrite").warning(
+                    "auth_verify register dual-write failed uid=%s: %s", user_id, _e,
+                )
 
         # 出参隐藏所有敏感字段（password / verifier / envelope / K_user 包/envelope/recovery）
         sensitive = {
@@ -278,19 +325,18 @@ def register_auth_verify_routes(
 
         r = _redis()
         key = f"user:{user_id}"
-        raw = r.get(key)
-        if not raw:
+        user, revision = _read_account(user_id)
+        if user is None:
             raise HTTPException(status_code=404, detail="用户不存在")
-        user = json.loads(raw)
         old_email = (user.get("email") or "").strip().lower()
 
         # 消费 token —— 一次性
-        bound_email = code_store.consume_token(r, token)
+        bound_email = code_store.consume_token(r, token, atomic=sqlite_accounts)
         if not bound_email or bound_email != email_in:
             raise HTTPException(status_code=400, detail="邮箱未通过验证或验证已过期")
 
         # 抢 race：再核一次新邮箱是否被别人拿走（自己持有则继续）
-        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email_in)
+        owner_raw = _owner("email", email_in)
         if owner_raw is not None:
             owner = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
             if owner != user_id:
@@ -298,19 +344,22 @@ def register_auth_verify_routes(
 
         # 落库 + 切索引
         user["email"] = email_in
-        r.set(key, json.dumps(user).encode("utf-8"))
-        if old_email and old_email != email_in:
-            r.delete(code_store.EMAIL_INDEX_PREFIX + old_email)
-        code_store.set_email_index(r, email_in, user_id)
-        # SQLite dual-write
-        try:
-            from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
-            _hs_dual_save_user(user)
-        except Exception as _e:  # noqa: BLE001
-            import logging as _logging
-            _logging.getLogger("flops.user.dualwrite").warning(
-                "auth_verify bind_email dual-write failed uid=%s: %s", user_id, _e,
-            )
+        if sqlite_accounts:
+            _write_verified_contact(user, "email", email_in, old_email, expected_revision=revision)
+        else:
+            r.set(key, json.dumps(user).encode("utf-8"))
+            if old_email and old_email != email_in:
+                r.delete(code_store.EMAIL_INDEX_PREFIX + old_email)
+            code_store.set_email_index(r, email_in, user_id)
+            # SQLite dual-write
+            try:
+                from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+                _hs_dual_save_user(user)
+            except Exception as _e:  # noqa: BLE001
+                import logging as _logging
+                _logging.getLogger("flops.user.dualwrite").warning(
+                    "auth_verify bind_email dual-write failed uid=%s: %s", user_id, _e,
+                )
 
         return {
             "ok": True,
@@ -369,7 +418,7 @@ def register_auth_verify_routes(
             # 仅剩两道闸：号码归属（廉价 Redis 读，别让用户解了 captcha 才发现号被占）
             # 与 captcha。频率一概不查 —— 交给下游通道的硬限流。
             r = _redis()
-            owner = code_store.get_phone_owner(r, phone)
+            owner = _owner("phone", phone)
             if owner is not None and owner != user_id:
                 raise HTTPException(status_code=400, detail="该手机号已被其他账号绑定")
 
@@ -450,37 +499,39 @@ def register_auth_verify_routes(
 
             r = _redis()
             key = f"user:{user_id}"
-            raw = r.get(key)
-            if not raw:
+            user, revision = _read_account(user_id)
+            if user is None:
                 raise HTTPException(status_code=404, detail="用户不存在")
-            user = json.loads(raw)
             old_phone = code_store.normalize_phone(user.get("phone") or "") or ""
 
             # 消费 token —— 一次性
-            bound_phone = code_store.consume_token(r, token, ch=code_store.CHANNEL_PHONE)
+            bound_phone = code_store.consume_token(r, token, ch=code_store.CHANNEL_PHONE, atomic=sqlite_accounts)
             if not bound_phone or bound_phone != phone_in:
                 raise HTTPException(status_code=400, detail="手机号未通过验证或验证已过期")
 
             # 抢 race：再核一次新号码是否被别人拿走（自己持有则继续）
-            owner = code_store.get_phone_owner(r, phone_in)
+            owner = _owner("phone", phone_in)
             if owner is not None and owner != user_id:
                 raise HTTPException(status_code=400, detail="该手机号已被其他账号绑定")
 
             # 落库 + 切索引
             user["phone"] = phone_in
-            r.set(key, json.dumps(user).encode("utf-8"))
-            if old_phone and old_phone != phone_in:
-                r.delete(code_store.PHONE_INDEX_PREFIX + old_phone)
-            code_store.set_phone_index(r, phone_in, user_id)
-            # SQLite dual-write（phone 非 promoted 列，跟 email 一样落 meta_json）
-            try:
-                from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
-                _hs_dual_save_user(user)
-            except Exception as _e:  # noqa: BLE001
-                import logging as _logging
-                _logging.getLogger("flops.user.dualwrite").warning(
-                    "auth_verify bind_phone dual-write failed uid=%s: %s", user_id, _e,
-                )
+            if sqlite_accounts:
+                _write_verified_contact(user, "phone", phone_in, old_phone, expected_revision=revision)
+            else:
+                r.set(key, json.dumps(user).encode("utf-8"))
+                if old_phone and old_phone != phone_in:
+                    r.delete(code_store.PHONE_INDEX_PREFIX + old_phone)
+                code_store.set_phone_index(r, phone_in, user_id)
+                # SQLite dual-write（phone 非 promoted 列，跟 email 一样落 meta_json）
+                try:
+                    from subsystems.user_system.user_apis import _hs_dual_save_user  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+                    _hs_dual_save_user(user)
+                except Exception as _e:  # noqa: BLE001
+                    import logging as _logging
+                    _logging.getLogger("flops.user.dualwrite").warning(
+                        "auth_verify bind_phone dual-write failed uid=%s: %s", user_id, _e,
+                    )
 
             return {
                 "ok": True,
@@ -514,11 +565,9 @@ def register_auth_verify_routes(
         secret_b64 = (payload.get("recovery_secret") or "").strip()
         if not secret_b64 or len(secret_b64) > 200:
             raise HTTPException(status_code=400, detail="recovery_secret 缺失或非法")
-        r = _redis()
-        raw = r.get(f"user:{user_id}")
-        if not raw:
+        user, _ = _read_account(user_id)
+        if user is None:
             raise HTTPException(status_code=404, detail="用户不存在")
-        user = json.loads(raw)
         email = (user.get("email") or "").strip().lower()
         if not _is_valid_email(email):
             raise HTTPException(status_code=400, detail="账户未绑定有效邮箱")
@@ -540,7 +589,7 @@ def register_auth_verify_routes(
         if not _is_valid_email(email):
             raise HTTPException(status_code=400, detail="邮箱格式不正确")
         r = _redis()
-        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email)
+        owner_raw = _owner("email", email)
         if owner_raw is None:
             # 安全 / UX 抉择：故意不告知"邮箱不存在"以防枚举；用同样的成功响应假装发了。
             # 不耗 cooldown / daily 也行（反正没真发邮件）。
@@ -586,14 +635,13 @@ def register_auth_verify_routes(
         if str(data.get("code")) != code:
             code_store.bump_attempts(r, email)
             raise HTTPException(status_code=400, detail="验证码不正确")
-        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email)
+        owner_raw = _owner("email", email)
         if owner_raw is None:
             raise HTTPException(status_code=400, detail="邮箱无对应账号")
         user_id = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
-        raw = r.get(f"user:{user_id}")
-        if not raw:
+        user, _ = _read_account(user_id)
+        if user is None:
             raise HTTPException(status_code=400, detail="账户已不可用")
-        user = json.loads(raw)
         srp_salt = user.get("srp_salt")
         k_user_recovery_blob = user.get("k_user_recovery_blob")
         if not srp_salt or not k_user_recovery_blob:
@@ -629,10 +677,10 @@ def register_auth_verify_routes(
         if not email or not token or not new_salt or not new_verifier or not new_envelope or not new_k_user_blob:
             raise HTTPException(status_code=400, detail="recovery_complete: 缺少必要字段")
         r = _redis()
-        bound = code_store.consume_token(r, token)
+        bound = code_store.consume_token(r, token, atomic=sqlite_accounts)
         if not bound or bound != email:
             raise HTTPException(status_code=400, detail="recovery_token 已过期或不匹配")
-        owner_raw = r.get(code_store.EMAIL_INDEX_PREFIX + email)
+        owner_raw = _owner("email", email)
         if owner_raw is None:
             raise HTTPException(status_code=400, detail="邮箱无对应账号")
         user_id = owner_raw.decode("utf-8") if isinstance(owner_raw, bytes) else owner_raw
@@ -641,13 +689,37 @@ def register_auth_verify_routes(
         # 可选：客户端 happy path 也允许重发 recovery_blob（如果用户在恢复时换了新 recovery_secret）
         opt_k_user_envelope = (payload.get("k_user_envelope") or "").strip() or None
         opt_k_user_recovery_blob = (payload.get("k_user_recovery_blob") or "").strip() or None
-        set_srp_credentials(
-            r, user_id,
-            new_salt, new_verifier, new_envelope,
-            k_user_blob=new_k_user_blob,
-            k_user_envelope=opt_k_user_envelope,
-            k_user_recovery_blob=opt_k_user_recovery_blob,
-        )
+        if sqlite_accounts:
+            from subsystems.user_system.srp_apis import _apply_srp_credentials  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
+
+            def recover(profile: dict[str, Any] | None) -> dict[str, Any] | None:
+                if profile is None:
+                    raise HTTPException(status_code=404, detail="User not found")
+                _apply_srp_credentials(
+                    profile, new_salt, new_verifier, new_envelope,
+                    k_user_blob=new_k_user_blob,
+                    k_user_envelope=opt_k_user_envelope,
+                    k_user_recovery_blob=opt_k_user_recovery_blob,
+                )
+                return profile
+
+            try:
+                revision = user_mutation.mutate_user(
+                    user_id, "update", recover, required_contact=("email", email),
+                )
+            except user_mutation.ContactConflict as exc:
+                raise HTTPException(status_code=400, detail="邮箱无对应账号") from exc
+            except user_mutation.UserWriteConflict as exc:
+                raise HTTPException(status_code=404, detail="User not found") from exc
+            _publish(revision)
+        else:
+            set_srp_credentials(
+                r, user_id,
+                new_salt, new_verifier, new_envelope,
+                k_user_blob=new_k_user_blob,
+                k_user_envelope=opt_k_user_envelope,
+                k_user_recovery_blob=opt_k_user_recovery_blob,
+            )
         # 强制其他设备登出，所有 access_token 作废（连带清理 lookup 反向索引）
         try:
             from subsystems.user_system.user_apis import _hs_dual_delete_token  # pyright: ignore[reportPrivateUsage]

@@ -1,14 +1,20 @@
 """Publish a committed user revision to the legacy Redis profile mirror."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+from typing import Callable
 
 from redis import WatchError
 
 from infra.redis_types import SyncRedisLike
-from infra.sqlite import get_conn
+from infra.sqlite import get_conn, transaction
 
-from .data.user_mutation import UserRevision, acknowledge_publication
+from .code_store import EMAIL_INDEX_PREFIX, PHONE_INDEX_PREFIX
+from .data.user_mutation import UserRevision, acknowledge_publication, pending_users
+
+log = logging.getLogger(__name__)
 
 
 def publish_user_revision(redis: SyncRedisLike, user: UserRevision) -> bool:
@@ -47,3 +53,48 @@ def publish_user_revision(redis: SyncRedisLike, user: UserRevision) -> bool:
         return False
     acknowledge_publication(user.user_id, user.revision)
     return True
+
+
+def publish_pending_contacts(redis: SyncRedisLike, *, limit: int = 100) -> int:
+    """Replay contact changes in SQL lock order, including released reservations."""
+    if limit < 1:
+        raise ValueError("Publication limit must be positive")
+
+    with transaction(immediate=True) as conn:
+        rows = conn.execute("""
+            SELECT channel, address, user_id FROM user_contact_owners
+            WHERE pending = 1 ORDER BY channel, address LIMIT ?
+        """, (limit,)).fetchall()
+        if not rows:
+            return 0
+        with redis.pipeline() as pipe:
+            for row in rows:
+                prefix = EMAIL_INDEX_PREFIX if row["channel"] == "email" else PHONE_INDEX_PREFIX
+                key = prefix + row["address"]
+                if row["user_id"] is None:
+                    pipe.delete(key)
+                else:
+                    pipe.set(key, row["user_id"])
+            pipe.execute()
+        conn.executemany(
+            "UPDATE user_contact_owners SET pending = 0 WHERE channel = ? AND address = ?",
+            [(row["channel"], row["address"]) for row in rows],
+        )
+        return len(rows)
+
+
+def replay_user_mirror(redis: SyncRedisLike) -> None:
+    for revision in pending_users():
+        publish_user_revision(redis, revision)
+    if not pending_users(limit=1):
+        publish_pending_contacts(redis)
+
+
+async def run_user_mirror_worker(redis_provider: Callable[[], SyncRedisLike]) -> None:
+    """Retry durable publications while the authoritative account mode runs."""
+    while True:
+        try:
+            await asyncio.to_thread(replay_user_mirror, redis_provider())
+        except Exception:
+            log.warning("User mirror replay will retry")
+        await asyncio.sleep(2)

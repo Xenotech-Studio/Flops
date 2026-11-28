@@ -198,16 +198,25 @@ def store_token(r: "SyncRedisLike", target: str, ch: str = CHANNEL_EMAIL) -> str
     return token
 
 
-def consume_token(r: "SyncRedisLike", token: str, ch: str = CHANNEL_EMAIL) -> Optional[str]:
+def consume_token(
+    r: "SyncRedisLike", token: str, ch: str = CHANNEL_EMAIL, *, atomic: bool = False,
+) -> Optional[str]:
     """读取并删除；返回该 token 绑定的目标（email 或 E.164 手机号），无效返回 None。
 
     只在 `ch` 对应的命名空间里查——跨通道的 token 在这里天然查不到。
     """
     key = _token_prefix(ch) + (token or "")
-    val = r.get(key)
+    if atomic:
+        with r.pipeline() as pipe:
+            pipe.get(key)
+            pipe.delete(key)
+            val, _ = pipe.execute()
+    else:
+        val = r.get(key)
+        if val is not None:
+            r.delete(key)
     if val is None:
         return None
-    r.delete(key)
     if isinstance(val, bytes):
         val = val.decode("utf-8")
     return val

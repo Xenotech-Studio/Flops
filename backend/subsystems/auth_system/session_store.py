@@ -21,7 +21,16 @@ from __future__ import annotations
 
 import json
 import logging
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional
+from typing_extensions import override
+
+from fastapi import HTTPException
+
+from infra.sqlite import transaction
+from .data import user as projections
+from .data import user_mutation
+from .user_mirror import publish_user_revision
 
 logger = logging.getLogger("flops.session.redis_store")
 
@@ -114,3 +123,133 @@ class RedisSessionStore:
 
 
 __all__ = ["RedisSessionStore"]
+
+
+class _VersionedProfile(dict[str, Any]):
+    def __init__(self, profile: dict[str, Any], revision: int) -> None:
+        super().__init__(profile)
+        self.revision = revision
+
+
+class SQLiteSessionStore(RedisSessionStore):
+    """SRP account reads and updates over SQLite, with Redis sessions and challenges."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._proof_revision: ContextVar[tuple[str, int] | None] = ContextVar(
+            "srp_proof_revision", default=None,
+        )
+
+    @override
+    def get_user(self, user_id: str) -> dict[str, Any] | None:
+        current = user_mutation.read_user_revision(user_id)
+        self._check_proof_revision(user_id, current.revision)
+        if current.profile is None:
+            return None
+        return _VersionedProfile(current.profile, current.revision)
+
+    @override
+    def save_user(self, user: dict[str, Any]) -> None:
+        if not isinstance(user, _VersionedProfile):
+            raise RuntimeError("SRP update requires a versioned profile")
+        try:
+            revision = user_mutation.mutate_user(
+                user["id"], "update", lambda _: user, expected_revision=user.revision,
+            )
+        except user_mutation.UserWriteConflict as exc:
+            raise HTTPException(status_code=409, detail="User changed during SRP update") from exc
+        self._publish_revision(revision)
+
+    @override
+    def put_challenge(self, session_id: str, data: dict[str, Any], ttl_sec: int) -> None:
+        revision = user_mutation.read_user_revision(data["user_id"])
+        current = revision.profile
+        if current is None or (current.get("srp_salt"), current.get("srp_verifier")) != (
+            data["salt"], data["verifier"],
+        ):
+            raise HTTPException(status_code=409, detail="User changed during SRP challenge")
+        super().put_challenge(session_id, {**data, "revision": revision.revision}, ttl_sec)
+
+    @override
+    def take_challenge(self, session_id: str) -> dict[str, Any] | None:
+        self._proof_revision.set(None)
+        key = self._challenge_key(session_id)
+        with self._redis_provider().pipeline() as pipe:
+            pipe.get(key)
+            pipe.delete(key)
+            raw, _ = pipe.execute()
+        if raw is None:
+            return None
+        challenge = json.loads(raw)
+        if "revision" not in challenge:
+            return None
+        self._proof_revision.set((challenge["user_id"], challenge["revision"]))
+        return challenge
+
+    @override
+    def issue_access_token(self, user_id: str, device_name: str) -> str:
+        with transaction(immediate=True):
+            current = user_mutation.read_user_revision(user_id)
+            self._check_proof_revision(user_id, current.revision)
+            return super().issue_access_token(user_id, device_name)
+
+    def _check_proof_revision(self, user_id: str, revision: int) -> None:
+        proof = self._proof_revision.get()
+        if proof is not None and proof != (user_id, revision):
+            raise HTTPException(status_code=403, detail="SRP challenge is no longer current")
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with transaction():
+            profiles: list[dict[str, Any]] = []
+            page = 1
+            while batch := projections.list_users(page=page, page_size=500):
+                for projection in batch:
+                    profile = user_mutation.read_user_revision(projection["id"]).profile
+                    if profile is not None:
+                        profiles.append(profile)
+                page += 1
+            return profiles
+
+    def upsert_user(
+        self, fields: dict[str, Any], *, clear_password: bool,
+    ) -> tuple[dict[str, Any], bool]:
+        with transaction(immediate=True):
+            uid = fields["id"]
+            created = user_mutation.read_user_revision(uid).profile is None
+
+            def merge(profile: dict[str, Any] | None) -> dict[str, Any]:
+                updated = {**(profile or {}), **fields}
+                if clear_password:
+                    updated.pop("password", None)
+                return updated
+
+            revision = user_mutation.mutate_user(uid, "create" if created else "update", merge)
+        self._publish_revision(revision)
+        assert revision.profile is not None
+        return revision.profile, created
+
+    def delete_user(
+        self, user_id: str, before_delete: Callable[[dict[str, Any]], None],
+    ) -> None:
+        with transaction(immediate=True):
+            previous = user_mutation.read_user_revision(user_id)
+            if previous.profile is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            before_delete(previous.profile)
+            revision = user_mutation.mutate_user(user_id, "delete", lambda _: None)
+        self._publish_revision(revision)
+
+    def issue_profile_token(self, profile: dict[str, Any], device_name: str) -> str:
+        if not isinstance(profile, _VersionedProfile):
+            raise RuntimeError("Login requires a versioned profile")
+        with transaction(immediate=True):
+            current = user_mutation.read_user_revision(profile["id"])
+            if current.revision != profile.revision:
+                raise HTTPException(status_code=409, detail="User changed during login")
+            return super().issue_access_token(profile["id"], device_name)
+
+    def _publish_revision(self, revision: user_mutation.UserRevision) -> None:
+        try:
+            publish_user_revision(self._redis_provider(), revision)
+        except Exception:
+            logger.warning("Committed profile awaits Redis publication")

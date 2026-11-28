@@ -44,6 +44,8 @@ from subsystems.admin_system.llm_probe import ProbeCompletion, collect_completio
 from agent.llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
 from agent.llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
 from agent.llm_system.wire_prep import materialize_image_urls_as_base64_for_model
+from subsystems.auth_system.data import user_mutation
+from subsystems.auth_system.user_mirror import publish_user_revision
 from subsystems.user_system import self_userinfo_keys_mask
 
 # 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
@@ -485,13 +487,20 @@ async def validate_login_get(user_id: str = "", access_token: str = ""):
 @router.post("/api/admin/users")
 async def admin_create_user(
     body: Dict[str, Any],
+    request: Request,
     operator_id: str = Depends(get_current_user_id),
 ):
     """管理员接口：创建新用户（仅限管理员）。用户 ID 不可包含冒号（与 token 键格式冲突）。"""
     key_op = f"user:{operator_id}"
-    if not redis_client_user.exists(key_op):
-        raise HTTPException(status_code=404, detail="User not found")
-    op = json.loads(redis_client_user.get(key_op))
+    sqlite_accounts = getattr(request.app.state, "sqlite_accounts", False)
+    if sqlite_accounts:
+        op = user_mutation.read_user_revision(operator_id).profile
+        if op is None:
+            raise HTTPException(status_code=404, detail="User not found")
+    else:
+        if not redis_client_user.exists(key_op):
+            raise HTTPException(status_code=404, detail="User not found")
+        op = json.loads(redis_client_user.get(key_op))
     if op.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
 
@@ -510,7 +519,7 @@ async def admin_create_user(
         raise HTTPException(status_code=400, detail="Password is required")
 
     ukey = f"user:{new_id}"
-    if redis_client_user.exists(ukey):
+    if not sqlite_accounts and redis_client_user.exists(ukey):
         raise HTTPException(status_code=409, detail="User already exists")
 
     # 服务端从明文派生 SRP 凭据（salt + verifier + envelope），不落明文 password。
@@ -532,8 +541,18 @@ async def admin_create_user(
         "srp_verifier": srp_verifier,
         "password_envelope": pwd_envelope,
     }
-    redis_client_user.set(ukey, json.dumps(user_data).encode("utf-8"))
-    redis_client_user.sadd("users:index", new_id)
+    if sqlite_accounts:
+        try:
+            revision = user_mutation.mutate_user(new_id, "create", lambda _: user_data)
+        except user_mutation.UserWriteConflict as exc:
+            raise HTTPException(status_code=409, detail="User already exists") from exc
+        try:
+            publish_user_revision(redis_client_user, revision)
+        except Exception:
+            logger.warning("Committed admin-created profile awaits Redis publication")
+    else:
+        redis_client_user.set(ukey, json.dumps(user_data).encode("utf-8"))
+        redis_client_user.sadd("users:index", new_id)
     safe = {k: v for k, v in user_data.items() if k not in self_userinfo_keys_mask}
     return {"message": "User created successfully", "user": safe}
 
