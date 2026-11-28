@@ -19622,6 +19622,10 @@ register_auth_verify_routes(
 )
 
 
+from agent.member_proxy_system import router as _member_proxy_router
+app.include_router(_member_proxy_router)
+
+
 def _apply_uvicorn_default_graceful_shutdown() -> None:
     """Uvicorn 在 Config() 里已把 timeout_graceful_shutdown 设为 None 之后才 import 本模块，patch __init__ 无效。
     在首次加载本模块时，调用栈上仍有 Config.load，直接改当前 Config 实例（含 --reload 子进程）。

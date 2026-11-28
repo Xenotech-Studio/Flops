@@ -1,0 +1,15 @@
+# Flops 受管个人会员代理 v1
+
+- Windows Core 固定监听 `127.0.0.1:17890`，接受 HTTP/1.1 CONNECT，仅允许目标端口 443。端口占用则报告失败，不换端口、不绑定外网接口。每个本机 CONNECT 创建一条到 Flops 的 `wss://<Flops 公网域名>/api/ws/member-proxy/v1`，本地代理可由同一 OS 用户下的 AGY 或其他进程使用，TCP 回环本身也不提供 OS 用户身份校验。客户端不启用 PAC / DIRECT 回退，AGY 授权由用户自行负责，并遵守供应商政策。
+- 无独立 HTTP API。禁止含 Origin 的浏览器握手。TLS 由现有可信网关终止，ASGI 必须从可信网关获得 wss scheme。认证取首条 JSON `{"type":"hello","version":1,"access_token":"…","host":"example.com","port":443}`，10 秒内提交，UTF-8 最多 4096 字节。token 走现有账号校验，不通过 URL、HTTP CONNECT 头或端口转发授权传送。当前有效股东、创始人及官方逻辑认可的历史订阅均可用。无需额外自报设备身份。
+- 收到 `{"type":"ready","window":262144}` 后才能向本地 CONNECT 返回 HTTP 200。每条 WS 仅一条流。双向二进制沿用 relay 的 `0x01 | uint32_be(1) | 1..32768 bytes`，每方向初始信用 262144 字节。收到数据并写入对应 TCP、完成背压等待后才能回 `{"type":"credit","bytes":N}`，累计信用不得超过初始窗口。任何结束均关闭双向流，不支持半关闭。WS 心跳由传输处理。
+- JSON `{"type":"error","code":"…"}` 后关闭。策略及协议错误用 1008，临时基础设施或出口失败用 1013，正常 EOF 用 1000。握手被拒时可能只收到 HTTP 403。错误：`bad_hello`、`hello_timeout`、`invalid_token`、`membership_required`、`target_denied`、`busy`、`quota_exceeded`、`upstream_unavailable`、`service_unavailable`、`protocol_error`、`revoked`、`session_expired`。客户端可将授权/策略失败映射 403，格式失败映射 400，繁忙/超额映射 429，其他连接故障映射 502。HTTP 200 后遇错直接关闭 TCP。
+- 服务端每账号最多 8 条并发连接，全进程最多 128 条，单条最多一小时，每账号 UTC 日双向合计 1 GiB，使用 Redis 原子计费。约每 10 秒复核原 token 及官方订阅，撤权或无法复核时断开；暂时无法计量时拒绝转发。各限制均由服务端执行，部署单 ASGI worker。
+- 只允许公网 IPv4 出口 443。域名一次解析，任何 IPv4 非公网地址或特殊目的地址导致拒绝。成员代理向一个明确配置、专用、受信任的私有 HTTP CONNECT 上游提交经过校验的数字 IPv4，避免上游再次解析用户域名。拒绝私网、本机、链路本地、共享地址、组播、平台 metadata 地址和运维配置的附加禁止网段。上游必须按数字地址直连最终目的地，禁止透明映射、私网回路或自动重新解析，并用出口 ACL 屏蔽服务器自身和组织内部公网段。客户端仍用原目标名称校验站点 TLS。服务停用、DNS/上游失败时关闭，不回退直连。
+- 部署参数 `FLOPS_MEMBER_PROXY_UPSTREAM_URL=http://<专用回环IPv4>:<port>`，沿用现有 HTTP 代理 URL 格式但独立启用，禁止 7890，不读取现有模型代理地址作为默认值。可用 `FLOPS_MEMBER_PROXY_DENY_CIDRS` 追加禁止的 IPv4 CIDR（逗号分隔）。公网只开放 TLS WS 网关，禁止直接访问 ASGI 和专用出口；限制握手速率和 WS 消息大小，沿用现有 WS Upgrade 配置。关闭参数后重载时撤下服务。应用只保存账号日用量及临时会话状态，日志不记录 token、目的地或流量。
+
+## 上线检查
+
+1. 在隔离环境提供专用回环 CONNECT 上游，仅允许数字 IPv4 的 TCP 443，用出口防火墙拒绝宿主机和 Flops 公网地址、组织内部网段及平台基础设施地址。验证上游对数字地址按原值连接、拒绝私有地址并禁用透明重写。现有 7890 和普通端口转发无配置变更。
+2. 在公网 TLS vhost 为 `/api/ws/member-proxy/v1` 添加与现有 `/api/ws/` 一致的 Upgrade 代理。入口覆盖 `X-Forwarded-Proto` 为 TLS 网关实际协议，Uvicorn 只信任该网关的地址，后端监听不可从外网访问。在 Upgrade 前限制来源握手速率，ASGI 限制 WebSocket 接收队列及消息大小。成员代理仅接受 32,773 字节的二进制消息和 4,096 字节的控制消息。如果 ASGI 消息上限与其他路由共用，需先验证兼容性。关闭代理与网关的目标、令牌和请求体日志。
+3. 用合成账号和专用测试上游验证 WSS、CONNECT、撤权和超额提示，再与 Windows Core 的固定回环端口联调。每账号限额保存在现有用户 Redis，仅保留 UTC 当日累计字节数。计量在转发前扣除，传输中断可能包含已计量但未送达的字节。回滚时先停用专用环境变量并在计划窗口重载服务，公网网关仍可拒绝握手。

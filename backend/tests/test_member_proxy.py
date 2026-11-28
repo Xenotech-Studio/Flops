@@ -1,0 +1,196 @@
+"""Synthetic accounts and a loopback-only CONNECT fixture."""
+import asyncio
+import socket
+import socketserver
+import threading
+import uuid
+
+import pytest
+import redis
+from fastapi import FastAPI, WebSocketDisconnect
+from starlette.testclient import TestClient
+
+from agent.llm_system.official_subscription import set_subscription_tier
+from agent.member_proxy_system import api
+from agent.member_proxy_system.data import ProxyError, charge
+from agent.member_proxy_system.egress import Egress
+from infra import redis_clients
+from subsystems.port_relay_system.protocol import STREAM_WINDOW, decode_data, encode_data
+
+PATH = "/api/ws/member-proxy/v1"
+
+
+@pytest.fixture
+def account_fixture(request, monkeypatch):
+    r = redis.Redis(unix_socket_path=request.config._flops_test_redis_socket, db=7)
+    monkeypatch.setattr(redis_clients, "redis_client_user", r)
+    user = f"fixture-member-proxy-{uuid.uuid4().hex}"
+    token = uuid.uuid4().hex
+    r.setex(f"access_token_lookup:{token}", 60, user)
+    r.setex(f"access_token:{user}:{token}", 60, "fixture")
+    app = FastAPI()
+    app.include_router(api.router)
+    app.state.redis_user = r
+    with TestClient(app, base_url="https://testserver") as client:
+        yield r, user, token, client
+    r.delete(f"access_token_lookup:{token}", f"access_token:{user}:{token}",
+             f"official_subscription:{user}", f"member_proxy_usage:{user}")
+    r.close()
+
+
+@pytest.fixture
+def upstream(monkeypatch):
+    class EchoConnect(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(3)
+            header = self.rfile.readline(), self.rfile.readline(), self.rfile.readline()
+            self.server.headers.append(header)
+            self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            while data := self.rfile.read1(32768):
+                self.wfile.write(data)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), EchoConnect) as server:
+        server.headers = []
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", f"http://127.0.0.1:{server.server_address[1]}")
+        try:
+            yield server.headers
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def hello(ws, token, host="93.184.216.34", port=443):
+    ws.send_json({"type": "hello", "version": 1, "access_token": token, "host": host, "port": port})
+
+
+def assert_error(ws, code, close=1008):
+    assert ws.receive_json() == {"type": "error", "code": code}
+    with pytest.raises(WebSocketDisconnect) as exc:
+        ws.receive_text()
+    assert exc.value.code == close
+
+
+def test_policy_and_gate(account_fixture, upstream):
+    _, user, token, client = account_fixture
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(PATH, headers={"Origin": "https://fixture.invalid"}):
+            pytest.fail("accepted browser origin")
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"ws://testserver{PATH}"):
+            pytest.fail("accepted plaintext transport")
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, "synthetic-invalid")
+        assert_error(ws, "invalid_token")
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert_error(ws, "membership_required")
+    set_subscription_tier(user, "shareholder")
+    for host, port in [("127.0.0.1", 443), ("169.254.169.254", 443), ("168.63.129.16", 443),
+                       ("224.0.0.1", 443), ("::ffff:127.0.0.1", 443), ("93.184.216.34", 7890)]:
+        with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+            hello(ws, token, host, port)
+            assert_error(ws, "target_denied")
+    assert upstream == []
+
+
+@pytest.mark.parametrize("revoke", ["subscription", "token"])
+def test_echo_metering_and_revocation(account_fixture, upstream, monkeypatch, revoke):
+    r, user, token, client = account_fixture
+    monkeypatch.setattr(api, "REVALIDATE_INTERVAL_S", 0.1)
+    if revoke == "subscription":
+        set_subscription_tier(user, "founder")
+    else:
+        # Legacy records must use the official compatibility semantics.
+        r.set(f"official_subscription:{user}", '{"active":true}')
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert ws.receive_json() == {"type": "ready", "window": STREAM_WINDOW}
+        ws.send_bytes(encode_data(1, b"hello"))
+        messages = [ws.receive(), ws.receive()]
+        assert [decode_data(m["bytes"]) for m in messages if "bytes" in m] == [(1, b"hello")]
+        assert [m["text"] for m in messages if "text" in m] == ['{"type":"credit","bytes":5}']
+        ws.send_json({"type": "credit", "bytes": 5})
+        assert r.hget(f"member_proxy_usage:{user}", "bytes") == b"10"
+        if revoke == "subscription":
+            set_subscription_tier(user, "none")
+        else:
+            r.delete(f"access_token:{user}:{token}")
+        assert_error(ws, "revoked")
+    assert upstream == [(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n",
+                         b"Host: 93.184.216.34:443\r\n", b"\r\n")]
+
+
+def test_quota_and_protocol(account_fixture, upstream, monkeypatch):
+    r, user, token, client = account_fixture
+    monkeypatch.setattr("agent.member_proxy_system.data.DAILY_BYTES", 16)
+    set_subscription_tier(user, "shareholder")
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_bytes(encode_data(2, b"x"))
+        assert_error(ws, "protocol_error")
+    charge(r, user, 15)
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_bytes(encode_data(1, b"no"))
+        assert_error(ws, "quota_exceeded")
+    assert r.hget(f"member_proxy_usage:{user}", "bytes") == b"15"
+
+
+def test_dns_rejects_mixed_records_and_returns_only_numeric_target(monkeypatch):
+    async def check():
+        loop = asyncio.get_running_loop()
+        addresses = ["93.184.216.34", "10.0.0.1"]
+
+        async def resolve(name, port, *, family, type):
+            assert (name, port, family, type) == ("fixture.example.", 443, socket.AF_INET, socket.SOCK_STREAM)
+            return [(family, type, 6, "", (address, port)) for address in addresses]
+
+        monkeypatch.setattr(loop, "getaddrinfo", resolve)
+        egress = Egress("127.0.0.1", 1, ())
+        with pytest.raises(ProxyError, match="target_denied"):
+            await egress.resolve("fixture.example")
+        addresses.pop()
+        assert await egress.resolve("fixture.example") == "93.184.216.34"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("value", ["", "http://127.0.0.1:7890", "http://fixture.example:8888",
+                                    "http://name:password@127.0.0.1:8888", "http://192.0.2.1:8888"])
+def test_upstream_requires_explicit_private_configuration(monkeypatch, value):
+    monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", value)
+    with pytest.raises(ProxyError, match="service_unavailable"):
+        Egress.from_environment()
+
+
+def test_upstream_failure_does_not_fall_back(account_fixture, monkeypatch):
+    _, user, token, client = account_fixture
+    set_subscription_tier(user, "shareholder")
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", f"http://127.0.0.1:{reserved.getsockname()[1]}")
+        with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+            hello(ws, token)
+            assert_error(ws, "upstream_unavailable", 1013)
+
+
+def test_account_limit_and_slot_release(account_fixture, upstream, monkeypatch):
+    _, user, token, client = account_fixture
+    monkeypatch.setattr(api, "_MAX_PER_ACCOUNT", 1)
+    set_subscription_tier(user, "shareholder")
+    with client.websocket_connect(f"wss://testserver{PATH}") as first:
+        hello(first, token)
+        assert first.receive_json()["type"] == "ready"
+        with client.websocket_connect(f"wss://testserver{PATH}") as second:
+            hello(second, token)
+            assert_error(second, "busy", 1013)
+    with client.websocket_connect(f"wss://testserver{PATH}") as third:
+        hello(third, token)
+        assert third.receive_json()["type"] == "ready"
+        third.send_json({"type": "credit", "bytes": 1})
+        assert_error(third, "protocol_error")
+    assert len(upstream) == 2
