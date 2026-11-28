@@ -54,3 +54,13 @@ FlowDoc 和 FlowDrive 的通用路由未注册用户变更钩子。FlowTask 建�
 Redis ACL 能拒绝旧路由的共享资料写入，但 GitDoc 的旧删除路由会先执行 DB 17 的仓库清理，再尝试删除账号键。因此 GitDoc 必须先在应用路由层停用旧写路径，随后再下发 Redis 权限。GitDoc 的仓库键与账号键同以 `user:` 开头，Redis ACL 的键规则跨逻辑库。须改仓库键命名空间或使用独立 Redis 实例，才能对允许冒号的历史通用账号 ID 提供可靠约束。
 
 开放写入后的回滚用当前 SQLite 修订重放 Redis 镜像，再调用 `verify_rollback_image` 验证整个已对账目录。它检查资料、存档、列表和联系人归属，发现未裁决的目录成员、修订待发布或镜像偏差即阻止切换。隔离验收包含切换后新建和删除、镜像回放、会话 TTL 保留及已撤销会话继续缺失。真实回滚之前由部署协调方排空写入和镜像任务，验收通过后再让旧路径取得写权限。
+
+## 写路由接线与部署配置
+
+四个兄弟服务的 `account_transport` 固定同一桥接模块版本，各自原有 `user_system` 固定版本保持独立。配置 `FLOPS_ACCOUNT_PEER_URL` 后，原公开路由仍完成请求校验、密码处理及响应序列化。桥接仅把资料读取和资料变更传给中心，旧 Redis 会话仍走原命名空间。SRP 挑战绑定资料版本并单次消费，切换时未完成的旧挑战须重新发起。资料写入使用 SQLite 版本比较，服务间竞争时旧版本得到 409。
+
+Flops 使用 `FLOPS_SQLITE_ACCOUNTS=1` 和 `FLOPS_ACCOUNT_PEERS` JSON 对象启用内部端点。键为 `flowdoc`、`flowdrive`、`flowtask`、`gitdoc`，各项提供 `secret`，GitDoc 项另提供 `cleanup_url` 和 `cleanup_secret`。URL 指向仅本机可访问的 GitDoc `/internal/account-resource-cleanup`，两个凭据独立。兄弟服务配置 `FLOPS_ACCOUNT_PEER_SECRET`、`FLOPS_ACCOUNT_READER_REDIS_URL`、`FLOPS_ACCOUNT_SESSION_REDIS_URL` 和各自的业务 Redis URL。账号读身份只读资料，令牌身份可更新令牌和挑战键，业务身份仅写其原有业务键。FlowDrive 会话连接还承担原有根目录映射和上传进度键，按实际使用模式授予权限。生产默认保持原路径。
+
+GitDoc 桥接模式的公开删除要求有效的本人 Bearer 会话。Flops 在提交墓碑及待清理记录后才调用 GitDoc。未清理完成时拒绝重建同 ID，后台可重试。GitDoc 在一个 Redis 事务内删除仓库键并记清理版本，回调迟到或确认丢失时同版本不再执行。GitDoc 新写入入口在账号删除后拒绝新的业务授权，已进入的仓库任务需在部署验收时排空。GitDoc 业务数据保留原 DB 17 键形，通过独立 Redis 实例隔开，启动校验比较 Redis 实例身份。生产须先准备独立实例和经裁决的业务快照，再配置 `GITDOC_BUSINESS_REDIS_URL`。
+
+`scripts/account_peer_harness.py` 对四个隔离克隆分别跑真实 HTTP 与 Redis ACL 验收。脚本使用独立 SQLite、账号 Redis，并为 GitDoc 启动第二个临时 Redis。它验证资料创建与修改、真实 SRP 登录和改密、删除、直接 Redis 写入被拒绝、仓库清理失败重试及回滚镜像。开放写入回切前，须通过目录与待清理队列检查，并保留当前 Redis 会话状态。

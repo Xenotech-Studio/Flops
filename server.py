@@ -56,6 +56,8 @@ from flops_agent.entities import events as _ev
 from subsystems.auth_system.data.user_mutation import init_schema as init_user_mutation_schema
 from subsystems.auth_system.session_store import RedisSessionStore, SQLiteSessionStore
 from subsystems.auth_system.user_mirror import run_user_mirror_worker
+from subsystems.auth_system.peer_accounts import account_peer_router, run_peer_cleanup_worker
+from subsystems.auth_system.peer_config import configured_account_peers
 from infra.paths import logs_dir
 from agent.crypto_system import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
@@ -19527,6 +19529,15 @@ if _sqlite_accounts:
     )
 else:
     _profile_store = None
+_peer_configuration = os.getenv("FLOPS_ACCOUNT_PEERS")
+if _peer_configuration:
+    if _profile_store is None:
+        raise RuntimeError("Account peers require SQLite authority")
+    _account_peers = configured_account_peers(_peer_configuration)
+    app.include_router(account_peer_router(_profile_store, _account_peers))
+else:
+    _account_peers = {}
+
 register_user_apis(
     app, register_redis_init=False, file_to_url=_file_to_url_fn,
     profile_store=_profile_store,
@@ -19539,16 +19550,19 @@ if _sqlite_accounts:
         app.state.user_mirror_task = asyncio.create_task(
             run_user_mirror_worker(lambda: app.state.redis_user),
         )
+        if _account_peers:
+            app.state.user_peer_cleanup_task = asyncio.create_task(run_peer_cleanup_worker(_account_peers))
 
     @app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— 与启动事件配对
     async def _stop_user_mirror_worker() -> None:  # pyright: ignore[reportUnusedFunction]
-        task = getattr(app.state, "user_mirror_task", None)
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        for name in ("user_mirror_task", "user_peer_cleanup_task"):
+            task = getattr(app.state, name, None)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 # ── Admin API router 接线 ────────────────────────────────────────────────────

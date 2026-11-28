@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 _guard_root = None
 _guard_socket = None
+_extra_redis_sockets: set[str] = set()
 _audit_installed = False
 _patches = []
 
@@ -114,15 +115,16 @@ def install_guards(root, socket_path):
             bound = signature.bind(self, *args, **kwargs)
             pool = bound.arguments.get('connection_pool')
             if pool is not None:
-                if pool.connection_kwargs.get('path') != socket_path:
+                if pool.connection_kwargs.get('path') not in {socket_path, *_extra_redis_sockets}:
                     raise RuntimeError('tests cannot use an external Redis connection pool')
             else:
-                bound.arguments['unix_socket_path'] = socket_path
+                requested = bound.arguments.get('unix_socket_path')
+                bound.arguments['unix_socket_path'] = requested if requested in _extra_redis_sockets else socket_path
             original(*bound.args, **bound.kwargs)
         return init
 
     def check_transport(connection):
-        if getattr(connection, 'path', None) != socket_path:
+        if getattr(connection, 'path', None) not in {socket_path, *_extra_redis_sockets}:
             raise RuntimeError('tests cannot connect to external Redis transports')
 
     def guard_transport(original):
@@ -155,6 +157,7 @@ class TestSandbox:
         self.config_module_added = False
         self.old_tempdir = tempfile.tempdir
         self.shared = False
+        self.extra_redis: list[subprocess.Popen] = []
 
     def __enter__(self):
         if _guard_root is not None:
@@ -229,10 +232,41 @@ class TestSandbox:
             self.close()
             raise
 
+    def start_extra_redis(self) -> str:
+        """Start another owned instance for cross-database isolation checks."""
+        if self.shared or self.work is None or self.root != _guard_root:
+            raise RuntimeError("An owned database sandbox is required")
+        binary = shutil.which("redis-server")
+        if not binary:
+            raise RuntimeError("redis-server is required")
+        socket_path = str(self.root / f"redis-extra-{len(self.extra_redis)}.sock")
+        process = subprocess.Popen(
+            [binary, "--port", "0", "--unixsocket", socket_path, "--unixsocketperm", "700",
+             "--dir", str(self.root), "--databases", "32", "--save", "", "--appendonly", "no"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.extra_redis.append(process)
+        _extra_redis_sockets.add(socket_path)
+        import redis
+        with redis.Redis(unix_socket_path=socket_path, socket_connect_timeout=1) as probe:
+            deadline = time.monotonic() + 5
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    if probe.ping():
+                        return socket_path
+                except redis.ConnectionError:
+                    time.sleep(.02)
+        raise RuntimeError("Secondary isolated Redis failed to start")
+
     def close(self):
         global _guard_root, _guard_socket
         if self.shared:
             return
+        for process in self.extra_redis:
+            process.terminate()
+            process.wait(timeout=5)
+        self.extra_redis.clear()
+        _extra_redis_sockets.clear()
         for p in reversed(_patches):
             p.stop()
         _patches.clear()

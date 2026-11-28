@@ -95,3 +95,86 @@ def test_rollback_after_writes_uses_live_mirror_without_restoring_sessions(pytes
     r.set("user:unreconciled", "{}")
     with pytest.raises(RollbackImageMismatch):
         verify_rollback_image(r)
+
+
+def test_guarded_deletion_denial_and_durable_cleanup(pytestconfig):
+    r = redis.Redis(unix_socket_path=pytestconfig._flops_test_redis_socket, db=12)
+    uid = "guarded-" + uuid4().hex
+    session = f"access_token:{uid}:test"
+    r.set(session, "device", ex=60)
+    accounts.init_schema()
+    secret = uuid4().hex
+    failures = 1
+    calls = []
+
+    def cleanup(user_id, revision):
+        nonlocal failures
+        assert user_id == uid
+        current = accounts.read_user_revision(uid)
+        assert current.profile is None and current.revision == revision
+        if failures:
+            failures -= 1
+            raise RuntimeError("synthetic unavailable cleanup")
+        calls.append(revision)
+
+    store = SQLiteSessionStore(redis_provider=lambda: r, issue_token=lambda *_: "",
+                               resolve_token=lambda token, _: uid if token == "test" and r.exists(session) else None)
+    store.upsert_user({"id": uid}, clear_password=False)
+    app = FastAPI()
+    app.include_router(account_peer_router(store, {
+        "gitdoc": AccountPeer(secret, committed_cleanup=cleanup),
+    }))
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            path = "/internal/account-writes/gitdoc"
+            headers = {"Authorization": "Bearer " + secret}
+            body = {"user_id": uid, "expected_revision": 1, "actor_token": "test"}
+            assert (await client.post(path + "/guarded-delete", json=body)).status_code == 403
+            assert (await client.post(path + "/delete", json=body, headers=headers)).status_code == 403
+            assert (await client.post(path + "/guarded-delete", json={**body, "actor_token": "invalid"},
+                                      headers=headers)).status_code == 403
+            assert (await client.post(path + "/guarded-delete", json={**body, "expected_revision": 0},
+                                      headers=headers)).status_code == 409
+            assert accounts.read_user_revision(uid).profile is not None
+            assert failures == 1
+            assert (await client.post(path + "/guarded-delete", json=body, headers=headers)).status_code == 503
+            assert accounts.read_user_revision(uid).profile is None
+            with pytest.raises(accounts.UserWriteConflict):
+                store.upsert_user({"id": uid}, clear_password=False)
+            assert (await client.post(path + "/guarded-delete", json=body, headers=headers)).status_code == 200
+            store.upsert_user({"id": uid}, clear_password=False)
+            assert (await client.post(path + "/guarded-delete", json=body, headers=headers)).status_code == 200
+            assert accounts.read_user_revision(uid).profile is not None
+            assert len(calls) == 1
+            assert 0 < r.ttl(session) <= 60
+
+    asyncio.run(exercise())
+
+
+def test_two_authenticated_peers_cannot_overwrite_the_same_revision(pytestconfig):
+    r = redis.Redis(unix_socket_path=pytestconfig._flops_test_redis_socket, db=12)
+    uid = "race-" + uuid4().hex
+    accounts.init_schema()
+    store = SQLiteSessionStore(redis_provider=lambda: r, issue_token=lambda *_: "",
+                               resolve_token=lambda *_: None)
+    secrets = {name: uuid4().hex for name in ("flowdoc", "flowtask")}
+    app = FastAPI()
+    app.include_router(account_peer_router(store, {
+        name: AccountPeer(secret) for name, secret in secrets.items()
+    }))
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            responses = await asyncio.gather(*(
+                client.post(f"/internal/account-writes/{name}/upsert",
+                            headers={"Authorization": "Bearer " + secret},
+                            json={"user_id": uid, "fields": {"id": uid, "nickname": name},
+                                  "expected_revision": 0})
+                for name, secret in secrets.items()
+            ))
+            assert sorted(response.status_code for response in responses) == [200, 409]
+    asyncio.run(exercise())
+    assert accounts.read_user_revision(uid).revision == 1

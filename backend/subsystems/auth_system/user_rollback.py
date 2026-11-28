@@ -24,6 +24,8 @@ def verify_rollback_image(redis: SyncRedisLike) -> int:
     archived: set[str] = set()
     contacts: set[str] = set()
     with transaction() as conn:
+        if conn.execute("SELECT 1 FROM user_peer_cleanup WHERE finished = 0 LIMIT 1").fetchone():
+            raise RollbackImageMismatch("Account resource cleanup has not converged")
         for row in conn.execute("SELECT * FROM user_revisions"):
             uid = row["user_id"]
             version = redis.get(f"user_mirror_revision:{uid}")

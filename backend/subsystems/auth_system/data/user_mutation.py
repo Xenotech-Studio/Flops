@@ -48,7 +48,10 @@ def init_schema() -> None:
         if row is not None:
             if row["version"] == 1:
                 _upgrade_contacts(conn)
-            elif row["version"] != 2:
+                _upgrade_cleanup(conn)
+            elif row["version"] == 2:
+                _upgrade_cleanup(conn)
+            elif row["version"] != 3:
                 raise RuntimeError("Unsupported user mutation schema version")
             return
         conn.execute("""
@@ -63,6 +66,19 @@ def init_schema() -> None:
         conn.execute("CREATE INDEX user_revisions_pending ON user_revisions(user_id) WHERE pending = 1")
         conn.execute("INSERT INTO user_mutation_schema VALUES (1, 1)")
         _upgrade_contacts(conn)
+        _upgrade_cleanup(conn)
+
+
+def _upgrade_cleanup(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE user_peer_cleanup (
+            user_id TEXT PRIMARY KEY,
+            service TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0, 1))
+        )
+    """)
+    conn.execute("UPDATE user_mutation_schema SET version = 3")
 
 
 def _upgrade_contacts(conn: sqlite3.Connection) -> None:
@@ -148,6 +164,10 @@ def mutate_user(
         raise ValueError("Invalid user mutation")
     with transaction(immediate=True) as conn:
         previous = read_user_revision(user_id)
+        if mode == "create" and conn.execute(
+            "SELECT 1 FROM user_peer_cleanup WHERE user_id = ? AND finished = 0", (user_id,),
+        ).fetchone():
+            raise UserWriteConflict("Account cleanup is pending")
         if required_contact is not None and contact_owner(*required_contact) != user_id:
             raise ContactConflict(required_contact[0])
         if expected_revision is not None and previous.revision != expected_revision:

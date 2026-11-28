@@ -211,7 +211,7 @@ class SQLiteSessionStore(RedisSessionStore):
             return profiles
 
     def upsert_user(
-        self, fields: dict[str, Any], *, clear_password: bool,
+        self, fields: dict[str, Any], *, clear_password: bool, expected_revision: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         with transaction(immediate=True):
             uid = fields["id"]
@@ -223,18 +223,23 @@ class SQLiteSessionStore(RedisSessionStore):
                     updated.pop("password", None)
                 return updated
 
-            revision = user_mutation.mutate_user(uid, "create" if created else "update", merge)
+            revision = user_mutation.mutate_user(
+                uid, "create" if created else "update", merge, expected_revision=expected_revision,
+            )
         self._publish_revision(revision)
         assert revision.profile is not None
         return revision.profile, created
 
     def delete_user(
         self, user_id: str, before_delete: Callable[[dict[str, Any]], None],
+        *, expected_revision: int | None = None,
     ) -> None:
         with transaction(immediate=True):
             previous = user_mutation.read_user_revision(user_id)
             if previous.profile is None:
                 raise HTTPException(status_code=404, detail="User not found")
+            if expected_revision is not None and previous.revision != expected_revision:
+                raise user_mutation.UserWriteConflict("Account revision changed")
             before_delete(previous.profile)
             revision = user_mutation.mutate_user(user_id, "delete", lambda _: None)
         self._publish_revision(revision)
@@ -253,6 +258,9 @@ class SQLiteSessionStore(RedisSessionStore):
             user_id, "update", lambda _: profile, expected_revision=expected_revision,
         )
         self._publish_revision(revision)
+
+    def publish_current_account(self, user_id: str) -> None:
+        self._publish_revision(user_mutation.read_user_revision(user_id))
 
     def _publish_revision(self, revision: user_mutation.UserRevision) -> None:
         try:
