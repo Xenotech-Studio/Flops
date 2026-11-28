@@ -10,6 +10,13 @@ const webRoot = new URL('../', import.meta.url);
 const html = readFileSync(new URL('public/_dev/browser-test/index.html', webRoot), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const route = '/_dev/browser-test';
+const targetRoute = `${route}/target.html`;
+const targetHtml = readFileSync(new URL(`public${targetRoute}`, webRoot), 'utf8');
+const navigationTargets = [
+  ['same-tab-link', 'normal'],
+  ['foreground-tab-link', 'foreground'],
+  ['background-tab-link', 'background'],
+];
 
 // Minimal DOM and dialog stubs: no browser, permissions, network or real popup.
 function fixture({ confirm = true, prompt = '测试文本', search = '' } = {}) {
@@ -82,10 +89,17 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
     for (const base of [`${route}`, `${route}/`, `${route}/index.html`]) {
       const target = new URL(href, `https://fixture.invalid${base}`);
       assert.equal(target.origin, 'https://fixture.invalid');
-      assert.equal(target.pathname, base);
+      assert.ok([base, targetRoute].includes(target.pathname), href);
     }
   }
-  assert.match(html, /target="_blank" rel="noopener noreferrer"/);
+  assert.match(targetHtml, /<h1>跳转目标页<\/h1>/);
+  assert.notEqual(targetHtml, html);
+  for (const [id, visit] of navigationTargets) {
+    const link = html.match(new RegExp(`<a id="${id}"[^>]*>`))?.[0];
+    assert.ok(link?.includes(`href="${targetRoute}?visit=${visit}"`));
+    if (visit === 'foreground') assert.match(link, /target="_blank" rel="noopener noreferrer"/);
+    else assert.doesNotMatch(link, /target=/);
+  }
   for (const file of ['src/App.jsx', 'public/sitemap.xml', 'public/llms.txt']) {
     assert.doesNotMatch(readFileSync(new URL(file, webRoot), 'utf8'), /_dev\/browser-test/);
   }
@@ -213,12 +227,14 @@ async function getPage(path) {
   });
 }
 
-test('deployed hidden route and both navigation targets return the exact HTML with 200', { skip: !origin }, async () => {
-  for (const path of [route, `${route}/`, `${route}/index.html`, `${route}?visit=normal`, `${route}?visit=tab`]) {
+test('deployed test and destination routes return their exact standalone HTML', { skip: !origin }, async () => {
+  const paths = [route, `${route}/`, `${route}/index.html`, targetRoute,
+    ...navigationTargets.map(([, visit]) => `${targetRoute}?visit=${visit}`)];
+  for (const path of paths) {
     const response = await getPage(path);
     assert.equal(response.status, 200, path);
     assert.match(response.headers['content-type'], /^text\/html\b/);
-    assert.equal(response.body, html, path);
+    assert.equal(response.body, path.startsWith(targetRoute) ? targetHtml : html, path);
   }
 });
 

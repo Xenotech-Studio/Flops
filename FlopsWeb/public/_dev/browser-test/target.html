@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+  <title>跳转目标页</title>
+  <style>
+    html { color-scheme: light dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #dff7ee;
+      color: #103c30;
+      font: 1.125rem/1.6 system-ui, sans-serif;
+    }
+    main { padding: 2rem; text-align: center; }
+    h1 { margin: 0; font-size: clamp(2.5rem, 9vw, 5rem); }
+    a { color: #095c43; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #103c30; color: #dff7ee; }
+      a { color: #9af0d1; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>跳转目标页</h1>
+    <p>看到此标题，说明测试链接已成功到达独立页面。</p>
+    <a href="/_dev/browser-test#navigation">返回浏览器测试页</a>
+  </main>
+</body>
+</html>

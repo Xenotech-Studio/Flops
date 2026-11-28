@@ -124,13 +124,15 @@
 
     <section id="navigation" class="panel" aria-labelledby="navigation-title">
       <h2 id="navigation-title">4. 跳转、新标签与刷新</h2>
-      <p>本节链接均停留在本测试页。普通跳转和新标签通过查询参数区分来路，可测试浏览器后退；刷新会清空本页结果并恢复表单默认值。</p>
+      <p>普通跳转、前台新标签和后台新标签均通往同站的「跳转目标页」。刷新会清空本页结果并恢复表单默认值。</p>
       <div class="actions">
-        <a href="?visit=normal#navigation">普通跳转到本页</a>
-        <a href="?visit=tab#navigation" target="_blank" rel="noopener noreferrer">在新标签打开本页</a>
+        <a id="same-tab-link" href="/_dev/browser-test/target.html?visit=normal">当前标签打开目标页</a>
+        <a id="foreground-tab-link" href="/_dev/browser-test/target.html?visit=foreground" target="_blank" rel="noopener noreferrer">前台新标签打开目标页</a>
+        <a id="background-tab-link" href="/_dev/browser-test/target.html?visit=background" aria-describedby="tab-gestures">后台新标签打开目标页</a>
         <a href="#forms">页内跳转到表单</a>
         <button id="reload-button" type="button">刷新并重新测试</button>
       </div>
+      <p id="tab-gestures">前台入口可直接点击，也可按 Ctrl+Shift（macOS 为 ⌘+Shift）点击。后台入口请用鼠标中键，或按 Ctrl（macOS 为 ⌘）点击。后台打开时本页保持显示，可切换到新标签核对标题。</p>
       <p id="visit-status" role="status">当前：直接访问测试页</p>
     </section>
 

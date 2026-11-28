@@ -3,11 +3,11 @@
 正式地址：`https://flops.xenotech.studio/_dev/browser-test`（末尾带 `/` 或
 `/index.html` 也可）。没有菜单、首页或站点地图入口。
 
-源码是 `FlopsWeb/public/_dev/browser-test/index.html`，单个中文 HTML 文件，
-CSS 和 JavaScript 内联，零外部依赖。Vite 的现有 `public` 复制机制会在正常
-`npm run build` 时把它放入 `FlopsWeb/dist/_dev/browser-test/index.html`；
+源码位于 `FlopsWeb/public/_dev/browser-test/`，`index.html` 是测试页，
+`target.html` 是独立跳转目标。两页均采用内联样式，零外部依赖。Vite 的现有
+`public` 复制机制会在正常 `npm run build` 时将两页复制到 `FlopsWeb/dist/_dev/browser-test/`；
 正式 nginx 的现有静态文件规则直接提供它，不经过 Python API，也不新增服务。
-在有其他 Web 改动的共享工作区，可只复制这个文件到相同的 `dist` 子路径，
+在有其他 Web 改动的共享工作区，可只复制这两个文件到相同的 `dist` 子路径，
 无需构建整个工作区、修改 nginx 或重启任何服务。HTML、`.mjs` 测试和本文档
 不匹配当前 uvicorn 默认的 `*.py` reload 监控规则。
 
@@ -19,7 +19,8 @@ CSS 和 JavaScript 内联，零外部依赖。Vite 的现有 `public` 复制机�
 结果区和 UTC 时间日志区分 `undefined`、`true/false`、`null`、空字符串与普通
 字符串。独立的自绘 HTML modal 用来区分网页 DOM 和原生 JS dialog；另有
 单行输入、textarea、select、checkbox、普通同页跳转、新标签、页内锚点与刷新。
-链接只指向本测试页，刷新恢复初始状态，加载时不会弹窗。
+当前标签及前台、后台新标签入口均通往同站的「跳转目标页」。前台可直接点击，
+后台可用中键或 Ctrl（macOS 为 ⌘）点击。刷新恢复初始状态，加载时不会弹窗。
 
 配色通过 CSS `prefers-color-scheme` 即时跟随浏览器亮暗模式，声明
 `color-scheme: light dark` 以适配表单及原生控件。没有手动主题开关，
