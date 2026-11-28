@@ -248,6 +248,12 @@ class SQLiteSessionStore(RedisSessionStore):
                 raise HTTPException(status_code=409, detail="User changed during login")
             return super().issue_access_token(profile["id"], device_name)
 
+    def replace_profile(self, user_id: str, profile: dict[str, Any], expected_revision: int) -> None:
+        revision = user_mutation.mutate_user(
+            user_id, "update", lambda _: profile, expected_revision=expected_revision,
+        )
+        self._publish_revision(revision)
+
     def _publish_revision(self, revision: user_mutation.UserRevision) -> None:
         try:
             publish_user_revision(self._redis_provider(), revision)
