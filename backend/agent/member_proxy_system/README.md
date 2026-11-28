@@ -6,10 +6,24 @@
 - JSON `{"type":"error","code":"…"}` 后关闭。策略及协议错误用 1008，临时基础设施或出口失败用 1013，正常 EOF 用 1000。握手被拒时可能只收到 HTTP 403。错误：`bad_hello`、`hello_timeout`、`invalid_token`、`membership_required`、`target_denied`、`busy`、`quota_exceeded`、`upstream_unavailable`、`service_unavailable`、`protocol_error`、`revoked`、`session_expired`。客户端可将授权/策略失败映射 403，格式失败映射 400，繁忙/超额映射 429，其他连接故障映射 502。HTTP 200 后遇错直接关闭 TCP。
 - 服务端每账号最多 8 条并发连接，全进程最多 128 条，单条最多一小时，每账号 UTC 日双向合计 1 GiB，使用 Redis 原子计费。约每 10 秒复核原 token 及官方订阅，撤权或无法复核时断开；暂时无法计量时拒绝转发。各限制均由服务端执行，部署单 ASGI worker。
 - 只允许公网 IPv4 出口 443。域名一次解析，任何 IPv4 非公网地址或特殊目的地址导致拒绝。成员代理向一个明确配置、专用、受信任的私有 HTTP CONNECT 上游提交经过校验的数字 IPv4，避免上游再次解析用户域名。拒绝私网、本机、链路本地、共享地址、组播、平台 metadata 地址和运维配置的附加禁止网段。上游必须按数字地址直连最终目的地，禁止透明映射、私网回路或自动重新解析，并用出口 ACL 屏蔽服务器自身和组织内部公网段。客户端仍用原目标名称校验站点 TLS。服务停用、DNS/上游失败时关闭，不回退直连。
-- 部署参数 `FLOPS_MEMBER_PROXY_UPSTREAM_URL=http://<专用回环IPv4>:<port>`，沿用现有 HTTP 代理 URL 格式但独立启用，禁止 7890，不读取现有模型代理地址作为默认值。可用 `FLOPS_MEMBER_PROXY_DENY_CIDRS` 追加禁止的 IPv4 CIDR（逗号分隔）。公网只开放 TLS WS 网关，禁止直接访问 ASGI 和专用出口；限制握手速率和 WS 消息大小，沿用现有 WS Upgrade 配置。关闭参数后重载时撤下服务。应用只保存账号日用量及临时会话状态，日志不记录 token、目的地或流量。
+- 部署参数 `FLOPS_MEMBER_PROXY_UPSTREAM_URL` 支持专用 Unix socket（见下文）和 `http://<专用回环IPv4>:<port>`。回环 HTTP URL 禁止端口 7890，且没有默认出口。可用 `FLOPS_MEMBER_PROXY_DENY_CIDRS` 追加禁止的 IPv4 CIDR（逗号分隔）。公网只开放 TLS WS 网关，禁止直接访问 ASGI 和专用出口；限制握手速率和 WS 消息大小，沿用现有 WS Upgrade 配置。关闭参数后重载时撤下服务。应用只保存账号日用量及临时会话状态，日志不记录 token、目的地或流量。
 
 ## 上线检查
 
 1. 在隔离环境提供专用回环 CONNECT 上游，仅允许数字 IPv4 的 TCP 443，用出口防火墙拒绝宿主机和 Flops 公网地址、组织内部网段及平台基础设施地址。验证上游对数字地址按原值连接、拒绝私有地址并禁用透明重写。现有 7890 和普通端口转发无配置变更。
 2. 在公网 TLS vhost 为 `/api/ws/member-proxy/v1` 添加与现有 `/api/ws/` 一致的 Upgrade 代理。入口覆盖 `X-Forwarded-Proto` 为 TLS 网关实际协议，Uvicorn 只信任该网关的地址，后端监听不可从外网访问。在 Upgrade 前限制来源握手速率，ASGI 限制 WebSocket 接收队列及消息大小。成员代理仅接受 32,773 字节的二进制消息和 4,096 字节的控制消息。如果 ASGI 消息上限与其他路由共用，需先验证兼容性。关闭代理与网关的目标、令牌和请求体日志。
 3. 用合成账号和专用测试上游验证 WSS、CONNECT、撤权和超额提示，再与 Windows Core 的固定回环端口联调。每账号限额保存在现有用户 Redis，仅保留 UTC 当日累计字节数。计量在转发前扣除，传输中断可能包含已计量但未送达的字节。回滚时先停用专用环境变量并在计划窗口重载服务，公网网关仍可拒绝握手。
+
+## 客户端资格查询
+
+`GET /api/member-proxy/v1/status` 使用同一 Flops HTTPS 源和 `Authorization: Bearer` 账号 token。200 返回布尔字段 `eligible`、`configured`，无账号 ID 或档位。每次请求读取官方订阅，响应含 `Cache-Control: no-store`。无效或过期 token 返回 401，资格存储故障返回 503。 `configured` 仅表示出口配置通过静态校验。客户端可在启动监听及切换账号时预检，每条 CONNECT 仍以 WSS 的 `ready` 为准，已有流仍由服务端周期复核。不可用时停止接受新流，禁止直接连接目标作为回退。网关同时为此 HTTPS GET 路径覆盖可信 `X-Forwarded-Proto`，对请求限速并排除认证头日志。
+
+## 独立本地 CONNECT 出口
+
+部署模板在 `deploy/`。桥只接收 Unix socket 上的标准 HTTP CONNECT，没有网络监听端口。将 socket 组仅授予 API 服务进程，例如通过该服务的 `SupplementaryGroups=flops-member-proxy`，桥使用单独的非特权账号。API 设置 `FLOPS_MEMBER_PROXY_UPSTREAM_URL=unix:///run/flops-member-proxy/connect.sock` 后，通过 socket 发送校验后的数值地址。桥复核规范 IPv4、443 和匹配的 Host，以 `AI_NUMERICHOST` 建立 TCP 并检查 socket 对端。它没有 DNS 查询、上游转发或自动回退路径。
+
+模板预设独立、无外网路由的网络命名空间。上线时提供受管 egress namespace，在宿主侧出口及转发路径验证最终目的地址的 ACL，并使用 systemd cgroup 地址过滤作为第二层保护。最终 ACL 应允许公网 IPv4 TCP 443，拦截特殊、内部、部署自己的公网地址和组织前缀，禁用目的地址重写。用 `FLOPS_MEMBER_PROXY_DENY_CIDRS` 把额外前缀同时注入 API 和桥。验收必须在隔离环境验证允许目标的完整 TLS 流和拒绝目标不会产生出口流量，再开启生产入口；内核无法启用过滤或无法检查最终出口时保持停用。现有回环 TCP 上游配置只适用于同样有可验证最终 ACL 的专用出口。
+
+现役 7890 的单次数字 CONNECT 成功只证明协议兼容性，无法证明所有流遵循相同路由、没有重新映射，或远端代理对最终目的地执行了等价 ACL。仅在 7890 的真实最终出口可验证、且针对会员流有强制隔离时才可另行评估复用。独立本地桥默认没有连接 7890 的代码路径。
+
+隔离测试可运行 `python -m pytest backend/tests/test_member_proxy.py` 和 `python backend/tests/member_proxy_namespace_harness.py`。后者要求 Linux 允许非特权 user/network namespace，在仅有回环接口的临时命名空间里测试真实 TCP 套接字，公网上的同名地址不会收到请求。它不替代部署环境的 namespace、cgroup 与最终出口 ACL 验收。

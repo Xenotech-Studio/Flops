@@ -29,10 +29,15 @@ return 1
 """
 
 
-def account(redis_user: Any, token: str) -> str:
+def identity(redis_user: Any, token: str) -> str:
     user = get_user_id_from_token(token, redis_user)
     if not user:
         raise ProxyError("invalid_token")
+    return user
+
+
+def account(redis_user: Any, token: str) -> str:
+    user = identity(redis_user, token)
     if not is_subscribed(user):
         raise ProxyError("membership_required")
     return user

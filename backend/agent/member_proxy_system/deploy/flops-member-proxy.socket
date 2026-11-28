@@ -1,0 +1,13 @@
+[Unit]
+Description=Flops private member proxy socket
+
+[Socket]
+ListenStream=/run/flops-member-proxy/connect.sock
+DirectoryMode=0755
+SocketUser=root
+SocketGroup=flops-member-proxy
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

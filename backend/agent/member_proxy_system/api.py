@@ -8,14 +8,17 @@ from collections import Counter
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, cast
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+
+from agent.llm_system.official_subscription import is_subscribed
 
 from subsystems.port_relay_system.protocol import (
     HELLO_TIMEOUT_S, MAX_CONTROL_BYTES, MAX_DATA_PAYLOAD, OPEN_TIMEOUT_S,
     REVALIDATE_INTERVAL_S, SEND_TIMEOUT_S, STREAM_WINDOW, decode_data, encode_data,
 )
 
-from .data import ProxyError, account, charge
+from .data import ProxyError, account, charge, identity
 from .egress import Egress
 
 router = APIRouter()
@@ -47,6 +50,37 @@ async def _backend(operation: Callable[..., Any], *args: Any) -> Any:
         raise
     except Exception:
         raise ProxyError("service_unavailable") from None
+
+
+def _egress() -> Egress:
+    if any(os.getenv(name, "1") != "1" for name in ("WEB_CONCURRENCY", "UVICORN_WORKERS")):
+        raise ProxyError("service_unavailable")
+    return Egress.from_environment()
+
+
+@router.get("/api/member-proxy/v1/status")
+async def proxy_status(request: Request) -> JSONResponse:
+    headers = {"Cache-Control": "no-store", "Vary": "Authorization"}
+    authorization = request.headers.get("authorization", "").split()
+    if (request.url.scheme != "https" or len(authorization) != 2
+            or authorization[0].lower() != "bearer" or len(authorization[1]) > 256):
+        return JSONResponse({"error": "invalid_token"}, status_code=401, headers=headers)
+    redis = getattr(request.app.state, "redis_user", None)
+    if redis is None:
+        return JSONResponse({"error": "service_unavailable"}, status_code=503, headers=headers)
+    try:
+        user: str = await _backend(identity, redis, authorization[1])
+        eligible: bool = await _backend(is_subscribed, user)
+    except ProxyError as exc:
+        status = 401 if str(exc) == "invalid_token" else 503
+        return JSONResponse({"error": str(exc)}, status_code=status, headers=headers)
+    try:
+        _egress()
+    except ProxyError:
+        configured = False
+    else:
+        configured = True
+    return JSONResponse({"eligible": eligible, "configured": configured}, headers=headers)
 
 
 class _Tunnel:
@@ -156,10 +190,7 @@ async def member_proxy(ws: WebSocket) -> None:
     writer: asyncio.StreamWriter | None = None
     try:
         await ws.accept()
-        egress = Egress.from_environment()
-        for name in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
-            if os.getenv(name, "1") != "1":
-                raise ProxyError("service_unavailable")
+        egress = _egress()
         try:
             message = await asyncio.wait_for(ws.receive(), HELLO_TIMEOUT_S)
         except asyncio.TimeoutError:

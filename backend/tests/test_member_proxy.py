@@ -194,3 +194,98 @@ def test_account_limit_and_slot_release(account_fixture, upstream, monkeypatch):
         third.send_json({"type": "credit", "bytes": 1})
         assert_error(third, "protocol_error")
     assert len(upstream) == 2
+
+
+def test_status_is_authenticated_uncached_and_refreshes(account_fixture, upstream):
+    r, user, token, client = account_fixture
+    path = "/api/member-proxy/v1/status"
+    assert client.get(path).status_code == 401
+    assert client.get(f"http://testserver{path}", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"eligible": False, "configured": True}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["vary"] == "Authorization"
+    set_subscription_tier(user, "founder")
+    assert client.get(path, headers=headers).json() == {"eligible": True, "configured": True}
+    set_subscription_tier(user, "none")
+    assert client.get(path, headers=headers).json() == {"eligible": False, "configured": True}
+    r.delete(f"access_token:{user}:{token}")
+    assert client.get(path, headers=headers).status_code == 401
+    assert upstream == []
+
+
+def test_unix_bridge_integration(account_fixture, tmp_path, monkeypatch):
+    from agent.member_proxy_system.bridge import Bridge
+
+    _, user, token, test_client = account_fixture
+    set_subscription_tier(user, "shareholder")
+
+    def websocket_roundtrip():
+        with test_client.websocket_connect(f"wss://testserver{PATH}") as ws:
+            hello(ws, token)
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_bytes(encode_data(1, b"through all layers"))
+            messages = [ws.receive(), ws.receive()]
+            assert [decode_data(m["bytes"]) for m in messages if "bytes" in m] == [(1, b"through all layers")]
+
+    async def check():
+        async def echo(reader, writer):
+            while payload := await reader.read(32768):
+                writer.write(payload)
+                await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(echo, "127.0.0.1", 0) as target:
+            address = target.sockets[0].getsockname()
+            real_connect = asyncio.open_connection
+            dialed = []
+
+            class FakePeerWriter:
+                def __init__(self, writer, host):
+                    self.writer = writer
+                    self.host = host
+
+                def __getattr__(self, name):
+                    return getattr(self.writer, name)
+
+                def get_extra_info(self, name):
+                    assert name == "peername"
+                    peer = "93.184.216.35" if self.host == "93.184.216.36" else self.host
+                    return peer, 443
+
+            async def dial(host, port, *, family, flags):
+                assert host in {"93.184.216.34", "93.184.216.36"}
+                assert (port, family, flags) == (443, socket.AF_INET, socket.AI_NUMERICHOST)
+                dialed.append(host)
+                reader, writer = await real_connect(*address)
+                return reader, FakePeerWriter(writer, host)
+
+            monkeypatch.setattr(asyncio, "open_connection", dial)
+            sock = tmp_path / "proxy.sock"
+            monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", f"unix://{sock}")
+            async with await asyncio.start_unix_server(Bridge(()).handle, path=sock, limit=1024):
+                egress = Egress.from_environment()
+                reader, writer = await egress.connect("93.184.216.34")
+                writer.write(b"synthetic traffic")
+                await writer.drain()
+                assert await reader.readexactly(17) == b"synthetic traffic"
+                writer.close()
+                await writer.wait_closed()
+
+                for authority in (
+                    "localhost:443", "127.0.0.1:443", "10.1.2.3:443", "168.63.129.16:443",
+                    "93.184.216.34:80", "93.184.216.34:443\r\nProxy-Authorization: synthetic",
+                ):
+                    denied, client = await asyncio.open_unix_connection(sock)
+                    client.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+                    assert (await denied.readline()).startswith(b"HTTP/1.1 403 ")
+                    client.close()
+                    await client.wait_closed()
+                with pytest.raises(ProxyError, match="upstream_unavailable"):
+                    await egress.connect("93.184.216.36")
+                await asyncio.to_thread(websocket_roundtrip)
+                assert dialed == ["93.184.216.34", "93.184.216.36", "93.184.216.34"]
+
+    asyncio.run(asyncio.wait_for(check(), 10))
