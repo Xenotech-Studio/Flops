@@ -59,8 +59,13 @@ Redis ACL 能拒绝旧路由的共享资料写入，但 GitDoc 的旧删除路�
 
 四个兄弟服务的 `account_transport` 固定同一桥接模块版本，各自原有 `user_system` 固定版本保持独立。配置 `FLOPS_ACCOUNT_PEER_URL` 后，原公开路由仍完成请求校验、密码处理及响应序列化。桥接仅把资料读取和资料变更传给中心，旧 Redis 会话仍走原命名空间。SRP 挑战绑定资料版本并单次消费，切换时未完成的旧挑战须重新发起。资料写入使用 SQLite 版本比较，服务间竞争时旧版本得到 409。
 
-Flops 使用 `FLOPS_SQLITE_ACCOUNTS=1` 和 `FLOPS_ACCOUNT_PEERS` JSON 对象启用内部端点。键为 `flowdoc`、`flowdrive`、`flowtask`、`gitdoc`，各项提供 `secret`，GitDoc 项另提供 `cleanup_url` 和 `cleanup_secret`。URL 指向仅本机可访问的 GitDoc `/internal/account-resource-cleanup`，两个凭据独立。兄弟服务配置 `FLOPS_ACCOUNT_PEER_SECRET`、`FLOPS_ACCOUNT_READER_REDIS_URL`、`FLOPS_ACCOUNT_SESSION_REDIS_URL` 和各自的业务 Redis URL。账号读身份只读资料，令牌身份可更新令牌和挑战键，业务身份仅写其原有业务键。FlowDrive 会话连接还承担原有根目录映射和上传进度键，按实际使用模式授予权限。生产默认保持原路径。
+Flops 使用 `FLOPS_SQLITE_ACCOUNTS=1`、具名 `FLOPS_USER_REDIS_URL` 和 `FLOPS_ACCOUNT_PEERS` JSON 对象启用内部端点。具名连接用于账号镜像与已有 Redis 运行态。键为 `flowdoc`、`flowdrive`、`flowtask`、`gitdoc`，各项提供 `secret`，GitDoc 项另提供 `cleanup_url` 和 `cleanup_secret`。URL 指向仅本机可访问的 GitDoc `/internal/account-resource-cleanup`，两个凭据独立。兄弟服务配置 `FLOPS_ACCOUNT_PEER_SECRET`、`FLOPS_ACCOUNT_READER_REDIS_URL`、`FLOPS_ACCOUNT_SESSION_REDIS_URL` 和各自的业务 Redis URL。账号读身份只读资料，令牌身份可更新令牌和挑战键，业务身份仅写其原有业务键。FlowDrive 会话连接还承担原有根目录映射和上传进度键，按实际使用模式授予权限。生产默认保持原路径。
 
-GitDoc 桥接模式的公开删除要求有效的本人 Bearer 会话。Flops 在提交墓碑及待清理记录后才调用 GitDoc。未清理完成时拒绝重建同 ID，后台可重试。GitDoc 在一个 Redis 事务内删除仓库键并记清理版本，回调迟到或确认丢失时同版本不再执行。GitDoc 的仓库写入保留获准时的账号版本。Redis 清理版本拒绝删除前已经获准但迟到的写入，活动计数让清理与扫描期间的新写入冲突时重试。业务身份需访问 `account_cleanup_revision:*` 和 `account_resource_activity:*`，并允许事务内的 `INCRBY`。GitDoc 业务数据保留原 DB 17 键形，通过独立 Redis 实例隔开，启动校验比较 Redis 实例身份。生产须先准备独立实例和经裁决的业务快照，再配置 `GITDOC_BUSINESS_REDIS_URL`。
+GitDoc 桥接模式的公开删除要求有效的本人 Bearer 会话。Flops 在提交墓碑及待清理记录后才调用 GitDoc。未清理完成时拒绝重建同 ID，后台可重试。GitDoc 在一个 Redis 事务内删除仓库键并记清理版本，回调迟到或确认丢失时同版本不再执行。GitDoc 的仓库写入保留获准时的账号版本。Redis 清理版本拒绝删除前已经获准但迟到的写入，活动计数让清理与扫描期间的新写入冲突时重试。业务身份需访问 `account_cleanup_revision:*` 和 `account_resource_activity:*`，并允许事务内的 `INCRBY`。GitDoc 业务数据保留原 DB 17 键形，通过独立 Redis 实例隔开，启动校验比较 Redis 实例身份。生产须先准备独立实例和经裁决的业务快照，再配置 `GITDOC_BUSINESS_REDIS_URL`。回切保留该业务连接，关闭 `FLOPS_ACCOUNT_PEER_URL` 并设置指向原 DB 7 的具名 `FLOPS_LEGACY_ACCOUNT_REDIS_URL`。GitDoc 在桥接和具名回切启动时都校验业务实例与账号实例的 Redis 实例标识。
 
 `scripts/account_peer_harness.py` 对四个隔离克隆分别跑真实 HTTP 与 Redis ACL 验收。脚本使用独立 SQLite、账号 Redis，并为 GitDoc 启动第二个临时 Redis。它验证资料创建与修改、真实 SRP 登录和改密、删除、直接 Redis 写入被拒绝、仓库清理失败重试及回滚镜像。开放写入回切前，须通过目录与待清理队列检查，并保留当前 Redis 会话状态。
+
+
+Flops 和 GitDoc 上述具名 Redis URL 支持对应的 `_FILE` 环境变量。部署可通过受保护的运行时凭据文件传递 URL。每个设置只选环境值或文件路径之一，凭据不放入命令行、仓库或验收日志。回切时由部署方继续封住 GitDoc 的旧公开删除口，直到删除路径的授权和仓库清理策略获准。
+
+`scripts/named_account_authority_harness.py` 验证真实 Flops 入口在默认身份无写权限时通过具名身份生成镜像。`scripts/account_peer_harness.py` 的 GitDoc 场景通过实际启动配置回切，保留 ACL、独立业务 Redis 与旧会话。

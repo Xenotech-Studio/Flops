@@ -3625,7 +3625,14 @@ redis_client_user: "Optional[SyncRedisLike]" = None
 # /api/user/layout-preferences 等注册，会错误匹配 user_id="usage-summary" 并返回 404。
 # init_user_redis 须在本段 startup_event 之前注册，否则 startup_event 读不到 app.state.redis_user。
 
-init_user_redis(app)
+from subsystems.user_system.redis_config import redis_url_from_env
+_user_redis_url = redis_url_from_env("FLOPS_USER_REDIS_URL")
+if os.getenv("FLOPS_ACCOUNT_PEERS") and not _user_redis_url:
+    raise RuntimeError("Account peers require FLOPS_USER_REDIS_URL with a named identity")
+if _user_redis_url:
+    init_user_redis(app, redis_url=_user_redis_url)
+else:
+    init_user_redis(app)
 
 # Core 私有端口转发与主服务同进程、同生命周期。其导出/授权/流状态只在本
 # worker 内存中；shutdown/reload 会先关闭会话并全部清空，不会在重连后暗自恢复。
