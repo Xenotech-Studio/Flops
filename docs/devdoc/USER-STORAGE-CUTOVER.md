@@ -69,3 +69,8 @@ GitDoc 桥接模式的公开删除要求有效的本人 Bearer 会话。Flops �
 Flops 和 GitDoc 上述具名 Redis URL 支持对应的 `_FILE` 环境变量。部署可通过受保护的运行时凭据文件传递 URL。每个设置只选环境值或文件路径之一，凭据不放入命令行、仓库或验收日志。回切时由部署方继续封住 GitDoc 的旧公开删除口，直到删除路径的授权和仓库清理策略获准。
 
 `scripts/named_account_authority_harness.py` 验证真实 Flops 入口在默认身份无写权限时通过具名身份生成镜像。`scripts/account_peer_harness.py` 的 GitDoc 场景通过实际启动配置回切，保留 ACL、独立业务 Redis 与旧会话。
+
+
+FlowDoc、FlowDrive 与 FlowTask 的具名回切同样关闭 `FLOPS_ACCOUNT_PEER_URL`，保留各业务 Redis URL，通过 `FLOPS_LEGACY_ACCOUNT_REDIS_URL_FILE` 选择原 DB 7 账号与会话。FlowDrive 的旧根目录映射也使用该具名连接，需给原 `user_root:*` 和实际上传进度键授权。FlowTask 的业务写和账号查询继续走各自连接。回切不得通过恢复默认身份的写权限实现。
+
+隔离验收由 `scripts/full_authority_acl_harness.py` 执行完整 Flops lifespan，并使用真实具名 Redis ACL；它阻断 TCP 外联，验证本地账号、会话、对话、ChatV2 运行登记和启动工作器。URL 选择 DB 7 的具名身份需要 `SELECT`。该测试角色用于隔离验收，不能作为生产键白名单。双服务公开并发探针为 `scripts/cross_service_account_harness.py`。四服务探针还验证原会话在回切后真实重新认证，以及 GitDoc 独立业务 Redis 的持久化恢复。GitDoc 演练以 AOF 测试崩溃后的数据、ACL 与清理回执，生产原共享 Redis 的 RDB 仍受快照恢复点约束。

@@ -232,28 +232,56 @@ class TestSandbox:
             self.close()
             raise
 
-    def start_extra_redis(self) -> str:
+    def start_extra_redis(self, *, persistent: bool = False) -> str:
         """Start another owned instance for cross-database isolation checks."""
         if self.shared or self.work is None or self.root != _guard_root:
             raise RuntimeError("An owned database sandbox is required")
         binary = shutil.which("redis-server")
         if not binary:
             raise RuntimeError("redis-server is required")
-        socket_path = str(self.root / f"redis-extra-{len(self.extra_redis)}.sock")
-        process = subprocess.Popen(
-            [binary, "--port", "0", "--unixsocket", socket_path, "--unixsocketperm", "700",
-             "--dir", str(self.root), "--databases", "32", "--save", "", "--appendonly", "no"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        name = f"redis-extra-{len(self.extra_redis)}"
+        socket_path = str(self.root / f"{name}.sock")
+        data = self.root / name
+        data.mkdir(mode=0o700)
+        args = [binary, "--port", "0", "--unixsocket", socket_path, "--unixsocketperm", "700",
+                "--dir", str(data), "--databases", "32", "--save", "",
+                "--appendonly", "yes" if persistent else "no"]
+        if persistent:
+            acl_file = data / "users.acl"
+            acl_file.touch(mode=0o600)
+            args.extend(["--appendfsync", "always", "--aclfile", str(acl_file)])
+        process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.extra_redis.append(process)
         _extra_redis_sockets.add(socket_path)
+        self._wait_extra_redis(socket_path, process)
+        return socket_path
+
+    def crash_and_restart_extra_redis(self, socket_path: str) -> None:
+        """Crash only the Redis child associated with this sandbox's socket."""
+        if self.shared or socket_path not in _extra_redis_sockets:
+            raise RuntimeError("An owned secondary Redis is required")
+        for index, process in enumerate(self.extra_redis):
+            args = process.args
+            if args[args.index("--unixsocket") + 1] == socket_path:
+                if process.poll() is not None:
+                    raise RuntimeError("Secondary Redis is no longer running")
+                process.kill()
+                process.wait(timeout=5)
+                restarted = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.extra_redis[index] = restarted
+                self._wait_extra_redis(socket_path, restarted)
+                return
+        raise RuntimeError("Redis process is not owned by this sandbox")
+
+    @staticmethod
+    def _wait_extra_redis(socket_path: str, process: subprocess.Popen) -> None:
         import redis
         with redis.Redis(unix_socket_path=socket_path, socket_connect_timeout=1) as probe:
             deadline = time.monotonic() + 5
             while process.poll() is None and time.monotonic() < deadline:
                 try:
                     if probe.ping():
-                        return socket_path
+                        return
                 except redis.ConnectionError:
                     time.sleep(.02)
         raise RuntimeError("Secondary isolated Redis failed to start")

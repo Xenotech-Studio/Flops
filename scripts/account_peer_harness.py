@@ -18,12 +18,12 @@ from scripts.test_sandbox import TestSandbox
 
 
 @contextmanager
-def isolated_http(app):
+def isolated_http(app, *, lifespan="off"):
     import uvicorn
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", access_log=False, log_level="critical"))
+        server = uvicorn.Server(uvicorn.Config(app, lifespan=lifespan, access_log=False, log_level="critical"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         deadline = time.monotonic() + 5
@@ -101,7 +101,7 @@ def run(svc, root, sandbox):
                           ["get", "exists", "keys", "set", "del", "expire", "setex", "ttl",
                            "multi", "exec", "watch", "unwatch", "info"])
     biz_db = {"flowdoc":22, "flowdrive":19, "flowtask":7, "gitdoc":17}[service]
-    biz_socket = sandbox.start_extra_redis() if service == "gitdoc" else sandbox.socket
+    biz_socket = sandbox.start_extra_redis(persistent=True) if service == "gitdoc" else sandbox.socket
     business = Redis(unix_socket_path=biz_socket, db=biz_db, decode_responses=service == "gitdoc")
     biz_name = 'business-writer'
     biz_secret = role(business, biz_name,
@@ -109,6 +109,8 @@ def run(svc, root, sandbox):
                        "gitdoc":["user:*", "project:*", "user_projects:*", "account_cleanup_revision:*", "account_resource_activity:*"]}[service],
                       ["get", "exists", "set", "sadd", "sismember", "del", "scan", "keys", "info", "watch", "unwatch", "multi", "exec", "incrby"])
 
+    if service == "gitdoc":
+        business.acl_save()
     app = FastAPI()
     app.include_router(account_peer_router(store, {
         service: AccountPeer(secret, committed_cleanup=cleanup if service == "gitdoc" else None),
@@ -243,56 +245,72 @@ def run(svc, root, sandbox):
     # Reopen the original Redis-writing app only after central authority is stopped.
     os.environ.pop("FLOPS_ACCOUNT_PEER_URL")
     if service == "gitdoc":
-        legacy_secret = role(share, "legacy-account-writer",
-                             ["user:*", "user_deleted:*", "access_token:*", "access_token_lookup:*"],
-                             ["get", "exists", "set", "del", "keys", "ttl", "info"])
-        rollback_credential = sandbox.root / "gitdoc-legacy-account.uri"
-        rollback_credential.write_text(url(sandbox.socket, 7, "legacy-account-writer", legacy_secret))
-        rollback_credential.chmod(0o600)
-        os.environ["FLOPS_LEGACY_ACCOUNT_REDIS_URL_FILE"] = str(rollback_credential)
-        share.execute_command("ACL", "SETUSER", "default", "on", "nopass",
-                              "-@all", "+select", "+get", "+exists", "+ttl", "+info")
-        try:
-            share.set(f"user:{uid}", "default must be denied")
-        except NoPermissionError:
-            pass
-        else:
-            raise AssertionError("Default retained account write privileges")
+        previous_instance = business.info("server")["run_id"]
+        business.close()
+        sandbox.crash_and_restart_extra_redis(biz_socket)
+        business = Redis(unix_socket_path=biz_socket, db=biz_db, decode_responses=True)
+        assert business.info("server")["run_id"] != previous_instance
+        assert business.exists(repo_list, repo_data) == 2
+        assert business.get(f"account_cleanup_revision:{uid}") == str(revision)
+    legacy_keys = ["user:*", "user_deleted:*", "users:index", "access_token:*",
+                   "access_token_lookup:*", "access_token_meta:*", "srp_challenge:*"]
+    if service == "flowdrive":
+        legacy_keys.append("user_root:*")
+    legacy_secret = role(share, "legacy-account-writer", legacy_keys,
+                         ["get", "exists", "set", "del", "keys", "ttl", "info", "sadd", "srem"])
+    rollback_credential = sandbox.root / "legacy-account.uri"
+    rollback_credential.write_text(url(sandbox.socket, 7, "legacy-account-writer", legacy_secret))
+    rollback_credential.chmod(0o600)
+    os.environ["FLOPS_LEGACY_ACCOUNT_REDIS_URL_FILE"] = str(rollback_credential)
+    share.execute_command("ACL", "SETUSER", "default", "on", "nopass",
+                          "-@all", "+select", "+get", "+exists", "+ttl", "+info")
+    try:
+        share.set(f"user:{uid}", "default must be denied")
+    except NoPermissionError:
+        pass
+    else:
+        raise AssertionError("Default retained account write privileges")
     rollback_spec = importlib.util.spec_from_file_location("rollback_peer_service", root / "server.py")
     legacy_app = importlib.util.module_from_spec(rollback_spec)
     sys.modules[rollback_spec.name] = legacy_app
     rollback_spec.loader.exec_module(legacy_app)
-    if service == "flowdoc":
-        asyncio.run(legacy_app._startup())
-    if service == "gitdoc":
-        asyncio.run(legacy_app.app.router.startup())
-        assert legacy_app.redis_client.info("server")["run_id"] == business.info("server")["run_id"]
-        actual_business = legacy_app.redis_client
-        with Redis(unix_socket_path=sandbox.socket, db=17) as stale_business:
-            legacy_app.redis_client = stale_business
-            try:
-                legacy_app.validate_account_redis_separation()
-            except RuntimeError as exc:
-                assert "separate instance" in str(exc)
-            else:
-                raise AssertionError("GitDoc rollback accepted the old shared Redis")
-            finally:
-                legacy_app.redis_client = actual_business
-    else:
-        legacy_app.app.state.redis_user = share
-    sqlite_before = accounts.read_user_revision(uid)
-    with isolated_http(legacy_app.app) as legacy_ingress:
+    with isolated_http(legacy_app.app, lifespan="on") as legacy_ingress:
+        assert legacy_app.app.state.redis_user.connection_pool.connection_kwargs["username"] == "legacy-account-writer"
+        if service == "gitdoc":
+            assert legacy_app.redis_client.info("server")["run_id"] == business.info("server")["run_id"]
+            actual_business = legacy_app.redis_client
+            with Redis(unix_socket_path=sandbox.socket, db=17) as stale_business:
+                legacy_app.redis_client = stale_business
+                try:
+                    legacy_app.validate_account_redis_separation()
+                except RuntimeError as exc:
+                    assert "separate instance" in str(exc)
+                else:
+                    raise AssertionError("GitDoc rollback accepted the old shared Redis")
+                finally:
+                    legacy_app.redis_client = actual_business
+        if service == "flowdrive":
+            assert legacy_app.redis_client_user is legacy_app.app.state.redis_user
+            assert legacy_app.redis_client_user.set(f"user_root:{uid}", "synthetic-folder")
+            assert legacy_app._get_user_root_folder_id(uid) == "synthetic-folder"
+        sqlite_before = accounts.read_user_revision(uid)
         with httpx.Client(base_url=legacy_ingress, trust_env=False) as client:
             rolled_back = client.post("/api/user", json={"id":uid, "nickname":"Legacy authority"})
             assert rolled_back.status_code == 200, rolled_back.status_code
             assert json.loads(share.get(f"user:{uid}"))["nickname"] == "Legacy authority"
             assert accounts.read_user_revision(uid) == sqlite_before
+            restored_session = client.get(f"/api/user/{uid}", params={"access_token": token})
+            assert restored_session.status_code == 200, restored_session.status_code
+            assert restored_session.json()["nickname"] == "Legacy authority"
+            assert client.get(f"/api/user/{uid}", params={"access_token": "invalid-fixture"}).status_code == 403
             assert share.ttl(token_key) > 0
             if service == "gitdoc":
                 assert business.exists(repo_list, repo_data) == 2
                 with Redis(unix_socket_path=sandbox.socket, db=17) as stale_business:
                     assert not stale_business.exists(repo_list, repo_data)
-    print(svc, "public HTTP account bridge and live-write rollback passed")
+    print(svc, "public HTTP account bridge and named live-write rollback passed")
+    if service == "gitdoc":
+        print("GitDoc business AOF crash recovery, ACL and cleanup receipt persisted")
 
 
 if __name__ == "__main__":
