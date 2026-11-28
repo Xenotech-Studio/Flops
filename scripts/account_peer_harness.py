@@ -41,7 +41,7 @@ def isolated_http(app):
 def run(svc, root, sandbox):
     import httpx
     from redis import Redis
-    from fastapi import FastAPI
+    from fastapi import FastAPI, HTTPException
     from srptools import SRPClientSession
     from urllib.parse import urlencode
 
@@ -96,8 +96,8 @@ def run(svc, root, sandbox):
     biz_name = 'business-writer'
     biz_secret = role(business, biz_name,
                       {"flowdoc":["doc:*"], "flowdrive":["file:*"], "flowtask":["project:*", "user_projects:*"],
-                       "gitdoc":["user:*", "project:*", "user_projects:*", "account_cleanup_revision:*"]}[service],
-                      ["get", "exists", "set", "sadd", "sismember", "del", "scan", "info", "watch", "unwatch", "multi", "exec"])
+                       "gitdoc":["user:*", "project:*", "user_projects:*", "account_cleanup_revision:*", "account_resource_activity:*"]}[service],
+                      ["get", "exists", "set", "sadd", "sismember", "del", "scan", "info", "watch", "unwatch", "multi", "exec", "incrby"])
 
     app = FastAPI()
     app.include_router(account_peer_router(store, {
@@ -122,6 +122,17 @@ def run(svc, root, sandbox):
             asyncio.run(module._startup())
         if service == "gitdoc":
             module.validate_account_redis_separation()
+            separate_business = module.redis_client
+            try:
+                module.redis_client = share
+                try:
+                    module.validate_account_redis_separation()
+                except RuntimeError as exc:
+                    assert "separate instance" in str(exc)
+                else:
+                    raise AssertionError("GitDoc accepted a shared Redis instance")
+            finally:
+                module.redis_client = separate_business
 
         uid = "synthetic-public-" + uuid4().hex
         salt = srp_helper.generate_salt_hex()
@@ -170,7 +181,7 @@ def run(svc, root, sandbox):
                         assert type(exc).__name__ == "NoPermissionError"
                     else:
                         raise AssertionError("Account Redis role allowed a direct write")
-                if service == "flowtask":
+                if service in {"flowtask", "gitdoc"}:
                     project_id = module.get_personal_project_id(uid)
                     assert business.sismember(f"user_projects:{uid}", project_id)
                 if service == "gitdoc":
@@ -179,6 +190,8 @@ def run(svc, root, sandbox):
                     repo_data = f"user:{uid}:repo:{repo_id}:meta"
                     business.set(repo_list, json.dumps([{"uuid":repo_id}]))
                     business.set(repo_data, "{}")
+                    module.ensure_authed(uid, token)
+                    admitted = module._repo_authority.get()
                     assert client.post("/api/delete_user", json={"id":uid}).status_code == 401
                     assert client.post("/api/delete_user", json={"id":uid}, headers={"Authorization":"Bearer invalid"}).status_code == 403
                     assert business.exists(repo_list, repo_data) == 2
@@ -207,6 +220,14 @@ def run(svc, root, sandbox):
                                         headers={"Authorization":"Bearer " + cleanup_secret})
                     assert reply.status_code == 200, reply.status_code
                     assert business.exists(repo_list, repo_data) == 2
+                    module._repo_authority.set(admitted)
+                    try:
+                        module.store_repo_meta(uid, repo_id, {"should_not_write": True})
+                    except HTTPException as exc:
+                        assert exc.status_code == 409
+                    else:
+                        raise AssertionError("Previously admitted repository writer crossed the delete fence")
+                    assert business.get(repo_data) == "{}"
                 assert verify_rollback_image(share) == 1
                 assert share.ttl(token_key) > 0
     # Reopen the original Redis-writing app only after central authority is stopped.
