@@ -1054,7 +1054,6 @@ def test_provider_overflow_activity_tracks_actual_worker_and_clears_on_failure(m
     ("诊" * 79, "too_short", "empty_summary", "minimum_chars", 80),
     ("诊" * 799, "too_short", "quality_gate", "minimum_chars", 800),
     ("negative-control English only " * 80, "language_shift", "quality_gate", "cjk_drop_threshold", 0.25),
-    (("重复诊断文本" * 50 + "\n") * 4, "repetition_detected", "quality_gate", "line_occurrences", 4),
 ])
 def test_manual_quality_diagnostics(manual_env, monkeypatch, caplog, summary, code, reason, field, expected):
     cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
@@ -1069,10 +1068,72 @@ def test_manual_quality_diagnostics(manual_env, monkeypatch, caplog, summary, co
     assert "candidate" not in details["budget"]
     assert details["budget"]["current"]["total_tokens"] > details["budget"]["selected_tail_wire_tokens"]
     assert "negative-control" not in raw + caplog.text
-    assert "重复诊断文本" not in raw + caplog.text
     assert "context_compaction_result" in caplog.text
     state, active = persistence.load(manual_env.uid, cid)
     assert state is not None and state["generation"] == 0 and active is None
+
+
+@pytest.mark.parametrize("quality_enabled", [True, False])
+def test_repeated_summary_commits_with_replacement_budget(manual_env, monkeypatch, caplog, quality_enabled):
+    cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    before = deepcopy(manual_env.db.load_messages(cid, owner_id=manual_env.uid))
+    line = "合成摘要保留原始历史并核对压缩代际预算。" * 30
+    raw = "\n".join([line] * 4)
+    placeholder = "（repeat：“合成摘要保留原始历史并核对压缩...”）"
+    expected = "\n".join([line, line, placeholder, placeholder])
+    monkeypatch.setattr(compress, "call_context_summary", lambda _p, _m: raw)
+    monkeypatch.setattr(compress, "quality_gate_enabled", lambda: quality_enabled)
+
+    response = asyncio.run(manual_env.post_compact(cid))
+    assert response.status_code == 200, response.text
+    state, active = persistence.load(manual_env.uid, cid)
+    assert state is not None and state["generation"] == 1 and active is not None
+    assert active.summary_text == expected
+    task, = compaction_diagnostics.list_tasks(cid)
+    budget = json.loads(task["diagnostics_json"])["budget"]["candidate"]
+    config, _ = compress.context_policy_config()
+    assert budget["summary_content_tokens"] == config.estimate_tokens(stable.SUMMARY_SYSTEM_TAG + expected)
+    assert budget["summary_content_tokens"] < config.estimate_tokens(stable.SUMMARY_SYSTEM_TAG + raw)
+    assert budget["total_tokens"] == state["committed_tokens"]
+    assert manual_env.db.load_messages(cid, owner_id=manual_env.uid) == before
+    assert placeholder not in task["diagnostics_json"] + caplog.text
+    assert line not in task["diagnostics_json"] + caplog.text
+
+
+@pytest.mark.parametrize("worker", [True, False])
+def test_legacy_compaction_commits_replaced_summary(manual_env, monkeypatch, worker):
+    cid, _ = manual_env.make_conv(messages=_synthetic_history(18))
+    redis_key = f"conversation:{manual_env.uid}:{cid}"
+    conv = compress.load_merged_conversation(manual_env.r, redis_key)
+    assert conv is not None
+    before = deepcopy(conv["messages"])
+    line = "合成摘要保留原始历史并核对压缩代际预算。" * 30
+    raw = "\n".join([line] * 3)
+    expected = "\n".join([line, line, "（repeat：“合成摘要保留原始历史并核对压缩...”）"])
+    monkeypatch.setattr(context_policy, "ENABLED", False)
+    monkeypatch.setattr(compress, "_plan_new_compaction", lambda *_a, **_k: {"new_until": 20, "prev_text": ""})
+    monkeypatch.setattr(compress, "_call_summary_llm", lambda _p, _m: raw)
+    records = []
+    monkeypatch.setattr(
+        compress, "append_compaction_record_and_set_active",
+        lambda *_a, record, **_k: records.append(record) or True,
+    )
+
+    if worker:
+        result = compress._run_compaction_worker_sync(
+            redis_client=manual_env.r, redis_key=redis_key, main_model_id=manual_env.model,
+            primary_system_l1_chars=0, tools_schema_l1_chars=0, request_id="synthetic-legacy",
+            trigger_reason="manual_test",
+        )
+        assert result.startswith("ok:")
+    else:
+        _, success = compress.maybe_compress_and_update_conversation(
+            conv, redis_client=manual_env.r, redis_key=redis_key, main_model_id=manual_env.model,
+        )
+        assert success
+    record, = records
+    assert record["summary_text"] == expected
+    assert conv["messages"] == before
 
 
 def test_automatic_refusal_records_origin_with_capture_disabled(manual_env, monkeypatch, caplog):
@@ -1114,7 +1175,6 @@ def test_automatic_refusal_records_origin_with_capture_disabled(manual_env, monk
     ("short", True, "encrypted", "too_short"),
     ("extreme", True, "encrypted", "too_short"),
     ("language", True, "encrypted", "language_shift"),
-    ("repetition", True, "encrypted", "repetition_detected"),
     ("cas", True, "encrypted", "concurrent_generation"),
     ("budget", True, "encrypted", "post_compaction_send_safety_exceeded"),
     ("late_missing_key", True, "missing_conversation_key", "too_short"),
@@ -1144,7 +1204,8 @@ def test_failed_summary_ciphertext(manual_env, monkeypatch, caplog, tmp_path, ca
     marker = "合成失败摘要\n保持换行"
     candidate = marker
     if case in ("cas", "budget"):
-        candidate += "\n" + "这是一段用于并发提交回归的合成摘要。" * 55
+        repeated = "这是一段用于并发提交回归的合成摘要。" * 55
+        candidate = "\n".join([marker, repeated, repeated, repeated])
         if case == "cas":
             compare_and_swap = persistence.compare_and_swap
             monkeypatch.setattr(persistence, "compare_and_swap",
@@ -1155,8 +1216,6 @@ def test_failed_summary_ciphertext(manual_env, monkeypatch, caplog, tmp_path, ca
             monkeypatch.setattr(context_policy.stable, "next_generation", refuse_budget)
     elif case == "language":
         candidate = ("Synthetic failure with a different language. " * 50).strip()
-    elif case == "repetition":
-        candidate = (("合成摘要的重复行" * 55 + "\n") * 3).strip()
     if case == "encrypt_error":
         def fail_encrypt(*_args, **_kwargs):
             raise RuntimeError(marker)

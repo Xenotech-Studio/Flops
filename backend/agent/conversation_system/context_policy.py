@@ -15,7 +15,7 @@ from dataclasses import asdict
 from typing import Any, Iterable, Sequence, cast
 
 from flops_agent.engine import stable_compaction as stable
-from flops_agent.engine.compaction import FROM_SCRATCH_SUMMARY_PROMPT
+from flops_agent.engine.compaction import FROM_SCRATCH_SUMMARY_PROMPT, abbreviate_repeated_summary_lines
 from .message_metadata import format_message_metadata
 from .rejected_summary import encrypt_rejected_summary
 from flops_agent.seams.compaction_store import CompactionRecord
@@ -611,7 +611,8 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             diagnostics["quality"] = gate
             return finish_task("skip:quality_gate")
         stage = "source_validation"
-        record = CompactionRecord(id="cs-" + uuid.uuid4().hex[:12], summary_text=summary,
+        record = CompactionRecord(id="cs-" + uuid.uuid4().hex[:12],
+            summary_text=abbreviate_repeated_summary_lines(summary),
             covers_exclusive_end=int(planned["new_until"]), supersedes=state["active_summary_id"])
         lo, hi = int(planned["prev_end"]), int(planned["new_until"])
         # The summary covers messages[0:hi). Their ids, captured with the bodies that

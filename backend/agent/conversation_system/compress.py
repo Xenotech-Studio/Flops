@@ -309,7 +309,7 @@ def _quality_gate_check(
     prev_text: str = "",
 ) -> Optional[str]:
     """返回 None 表示通过；否则返回失败原因字符串（写日志用）。检测规则见
-    ``flops_agent.engine.compaction.quality_gate_check``：长度地板 / 语言突变 / 复读机。"""
+    ``flops_agent.engine.compaction.quality_gate_check``：长度地板 / 语言突变。"""
     return _compaction.quality_gate_check(
         summary_text, transcript, prev_text=prev_text, enabled=quality_gate_enabled()
     )
@@ -2145,7 +2145,7 @@ def _run_compaction_worker_sync(
         record = {
             "id": new_id,
             "created_at": _utc_iso(),
-            "summary_text": summary_text,
+            "summary_text": _compaction.abbreviate_repeated_summary_lines(summary_text),
             "covers_exclusive_end": plan["new_until"],
             "supersedes": old_active_id if isinstance(old_active_id, str) else None,
         }
@@ -2268,7 +2268,7 @@ def maybe_compress_and_update_conversation(
     record = {
         "id": new_id,
         "created_at": _utc_iso(),
-        "summary_text": summary_text,
+        "summary_text": _compaction.abbreviate_repeated_summary_lines(summary_text),
         "covers_exclusive_end": plan["new_until"],
         "supersedes": old_active_id if isinstance(old_active_id, str) else None,
     }
