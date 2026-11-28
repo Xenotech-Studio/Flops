@@ -1,0 +1,39 @@
+# Load only in a dedicated namespace of the final TCP dialer.
+# Provision only equal current/original IPv4 pairs. An empty set denies all egress.
+table inet flops_member_egress {
+    set approved_pairs {
+        type ipv4_addr . ipv4_addr
+    }
+
+    set denied_ipv4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+            168.63.129.16/32, 169.254.0.0/16, 172.16.0.0/12,
+            192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16,
+            198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
+        }
+    }
+
+    counter denied_rewrite {}
+    counter denied_network {}
+    counter approved_connect {}
+    counter denied_other {}
+
+    chain output {
+        # Run after destination NAT. Reject even rewrites between two approved IPs.
+        type filter hook output priority 10; policy drop;
+        ct status dnat counter name denied_rewrite drop
+        ip daddr @denied_ipv4 counter name denied_network drop
+        ip daddr . ct original ip daddr @approved_pairs tcp dport 443 ct original proto-dst 443 ct direction original counter name approved_connect accept
+        counter name denied_other drop
+    }
+
+    chain input {
+        type filter hook input priority 10; policy drop;
+        ct status dnat drop
+        ip saddr . ct original ip daddr @approved_pairs tcp sport 443 ct original proto-dst 443 ct direction reply ct state established accept
+    }
+}
