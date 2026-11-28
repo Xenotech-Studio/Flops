@@ -2,6 +2,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } fr
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Check,
+  Search,
   X,
   Trash2,
   Download,
@@ -1294,12 +1295,13 @@ function AdminReleaseStatusCell({
   );
 }
 
-function AdminSubscriptionEntitlements({ getAuthHeaders }) {
+function AdminSubscriptionEntitlements({ getAuthHeaders, draft, setDraft }) {
   const [mapping, setMapping] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const endpoint = `${API_BASE}/admin/subscription-entitlements`;
+  const dirty = Object.keys(draft).length > 0;
 
   const load = useCallback(async (signal) => {
     setLoading(true);
@@ -1321,62 +1323,164 @@ function AdminSubscriptionEntitlements({ getAuthHeaders }) {
     return () => controller.abort();
   }, [load]);
 
-  const update = async (tier, entitlement, enabled) => {
-    const entitlements = enabled
-      ? [...tier.entitlements, entitlement]
-      : tier.entitlements.filter((id) => id !== entitlement);
+  const edit = (tier, id, checked) => {
+    setError('');
+    setDraft((previous) => {
+      const next = { ...previous };
+      const changes = { ...next[tier.id] };
+      if (checked === tier.entitlements.includes(id)) delete changes[id];
+      else changes[id] = checked;
+      if (Object.keys(changes).length) next[tier.id] = changes;
+      else delete next[tier.id];
+      return next;
+    });
+  };
+
+  const save = async () => {
     setSaving(true);
     setError('');
+    let current = mapping;
     try {
-      const res = await fetch(`${endpoint}/${encodeURIComponent(tier.id)}`, {
-        method: 'PUT',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entitlements }),
-      });
-      if (!res.ok) throw new Error(`保存订阅权益失败（${res.status}）`);
-      setMapping(await res.json());
+      for (const [tierId, changes] of Object.entries(draft)) {
+        const tier = current.tiers.find(({ id }) => id === tierId);
+        if (!tier) throw new Error('订阅档位已变更，请刷新后重试');
+        const entitlements = Object.keys(current.entitlements).filter(
+          (id) => changes[id] ?? tier.entitlements.includes(id),
+        );
+        const res = await fetch(`${endpoint}/${encodeURIComponent(tierId)}`, {
+          method: 'PUT',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entitlements }),
+        });
+        if (!res.ok) throw new Error(`${tier.label}保存失败（${res.status}）`);
+        current = await res.json();
+        setMapping(current);
+        setDraft((previous) => {
+          if (previous[tierId] !== changes) return previous;
+          const next = { ...previous };
+          delete next[tierId];
+          return next;
+        });
+      }
     } catch (err) {
-      setError(err.message);
+      setError(`${err.message}。未保存的编辑已保留。`);
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <section className="admin-table-panel admin-table-panel--compact" aria-label="订阅权益">
-      <div className="admin-filters">
-        <button type="button" className="filter-toggle-button" disabled={loading || saving}
-          onClick={() => void load()}>
-          刷新
-        </button>
-        <span role="status">{loading ? '加载中…' : saving ? '保存中…' : '勾选后立即保存'}</span>
-      </div>
+    <section className="admin-table-panel admin-table-panel--compact" aria-labelledby="admin-entitlements-title">
+      <header className="admin-entitlements-toolbar">
+        <h2 id="admin-entitlements-title">订阅权益</h2>
+        <div className="admin-entitlements-actions">
+          <button type="button" className="filter-toggle-button" disabled={loading || saving}
+            onClick={() => void load()}>
+            刷新
+          </button>
+          {dirty ? (
+            <>
+              <button type="button" className="filter-toggle-button" disabled={loading || saving}
+                onClick={() => { setDraft({}); setError(''); }}>
+                撤销编辑
+              </button>
+              <button type="button" className="filter-toggle-button" disabled={loading || saving || !mapping}
+                onClick={() => void save()}>
+                保存编辑
+              </button>
+            </>
+          ) : (
+            <button type="button" className="filter-toggle-button" disabled>未编辑</button>
+          )}
+        </div>
+      </header>
+      {(loading || saving) && (
+        <div className="admin-entitlements-status" role="status">{loading ? '刷新中…' : '保存中…'}</div>
+      )}
       {error && <div role="alert" className="admin-rn-banner admin-rn-banner--error">{error}</div>}
       {mapping && (
-        <div className="admin-table-panel-scroll flex-table-container--compact">
-          <div className="flex-table" role="table" aria-label="订阅档位与权益">
-            <div className="flex-table-header" role="row">
-              <div className="flex-table-cell flex-table-header-cell" role="columnheader">订阅档位</div>
-              {Object.entries(mapping.entitlements).map(([id, label]) => (
-                <div key={id} className="flex-table-cell flex-table-header-cell" role="columnheader">{label}</div>
-              ))}
-            </div>
-            {mapping.tiers.map((tier) => (
-              <div className="flex-table-row" role="row" key={tier.id}>
-                <div className="flex-table-cell" role="rowheader">{tier.label}</div>
+        <div className="admin-table-panel-scroll">
+          <table className="admin-entitlements-table" aria-labelledby="admin-entitlements-title">
+            <thead>
+              <tr>
+                <th scope="col">订阅档位</th>
                 {Object.entries(mapping.entitlements).map(([id, label]) => (
-                  <div className="flex-table-cell" role="cell" key={id}>
-                    <input type="checkbox" aria-label={`${tier.label} ${label}`}
-                      checked={tier.entitlements.includes(id)} disabled={loading || saving}
-                      onChange={(event) => void update(tier, id, event.target.checked)} />
-                  </div>
+                  <th key={id} scope="col">{label}</th>
                 ))}
-              </div>
-            ))}
-          </div>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">普通用户</th>
+                {Object.keys(mapping.entitlements).map((id) => <td key={id}>无权益</td>)}
+              </tr>
+              {mapping.tiers.map((tier) => (
+                <tr key={tier.id}>
+                  <th scope="row">{tier.label}</th>
+                  {Object.entries(mapping.entitlements).map(([id, label]) => (
+                    <td key={id}>
+                      <input type="checkbox" aria-label={`${tier.label} ${label}`}
+                        checked={draft[tier.id]?.[id] ?? tier.entitlements.includes(id)}
+                        disabled={loading || saving}
+                        onChange={(event) => edit(tier, id, event.target.checked)} />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
     </section>
+  );
+}
+
+function AdminUserIdSearch({ applied, onSearch }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState('');
+  const inputRef = useRef(null);
+  const buttonRef = useRef(null);
+
+  useLayoutEffect(() => {
+    if (editing) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [editing]);
+
+  const close = () => {
+    setEditing(false);
+    requestAnimationFrame(() => buttonRef.current?.focus());
+  };
+
+  return editing ? (
+    <form className="admin-user-id-search" role="search" aria-label="按 ID 筛选用户"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSearch(value.trim());
+        close();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          close();
+        }
+      }}>
+      <input ref={inputRef} type="text" aria-label="用户 ID" placeholder="用户 ID"
+        value={value} onChange={(event) => setValue(event.target.value)} />
+      <button type="submit" aria-label="应用 ID 搜索" title="搜索">
+        <Search aria-hidden="true" />
+      </button>
+    </form>
+  ) : (
+    <>
+      <span>ID</span>
+      <button ref={buttonRef} className="admin-user-id-search-toggle" type="button"
+        aria-label="搜索用户 ID" title={applied ? `当前 ID 筛选：${applied}` : '搜索用户 ID'}
+        onClick={() => { setValue(applied); setEditing(true); }}>
+        <Search aria-hidden="true" />
+      </button>
+    </>
   );
 }
 
@@ -1391,6 +1495,17 @@ function Admin() {
   }
   const urlInit = initialFromUrlRef.current;
   const [users, setUsers] = useState([]);
+  const [entitlementDraft, setEntitlementDraft] = useState({});
+  const hasEntitlementDraft = Object.keys(entitlementDraft).length > 0;
+  useEffect(() => {
+    if (!hasEntitlementDraft) return undefined;
+    const warn = (event) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasEntitlementDraft]);
   const [conversations, setConversations] = useState([]);
   const [messages, setMessages] = useState([]);
   const [conversationsTotal, setConversationsTotal] = useState(0);
@@ -1536,6 +1651,7 @@ function Admin() {
 
   // 各 admin tab 上次成功 fetch 的签名（过滤条件 + 翻页）。loadData 通过此签名做"切回已加载过
   // 的 tab 不重发请求"的懒加载缓存。columnWidths 用 boolean，一旦加载就视为长期有效。
+  const usersRequestRef = useRef(0);
   const loadedSignaturesRef = useRef({
     users: null,
     conversations: null,
@@ -2824,6 +2940,7 @@ function Admin() {
   // 调用方需要强制刷新（如批量删除后）时传 { force: true }。
   const loadData = useCallback(
     async (tab, filterColumn, filterValue, { force = false } = {}) => {
+      let usersRequest = null;
       try {
         const filterParams = new URLSearchParams();
         if (filterColumn) filterParams.set('filter_column', filterColumn);
@@ -2864,6 +2981,8 @@ function Admin() {
         const tasks = [];
 
         if (needsTabFetch && tab === 'users') {
+          usersRequest = ++usersRequestRef.current;
+          loadedSignaturesRef.current.users = null;
           const usersSuffix = filterQs ? `?${filterQs}` : '';
           fetchPromises.push(
             fetch(`${API_BASE}/admin/users${usersSuffix}`, { headers: getAuthHeaders() }),
@@ -2907,6 +3026,7 @@ function Admin() {
 
           if (task === 'users') {
             const usersData = await resp.json();
+            if (usersRequest !== usersRequestRef.current) continue;
             setUsers(usersData);
             loadedSignaturesRef.current.users = signature;
           } else if (task === 'conversations') {
@@ -2966,9 +3086,11 @@ function Admin() {
       } catch (error) {
         console.error('加载数据失败:', error);
       } finally {
-        setLoading(false);
-        if (ADMIN_SKELETON_TABS.includes(tab)) {
-          endTabLoading(tab);
+        if (usersRequest === null || usersRequest === usersRequestRef.current) {
+          setLoading(false);
+          if (ADMIN_SKELETON_TABS.includes(tab)) {
+            endTabLoading(tab);
+          }
         }
       }
     },
@@ -3486,7 +3608,7 @@ function Admin() {
   };
 
   // 处理筛选变化
-  const handleFilterChange = (tab, column, value) => {
+  const handleFilterChange = (tab, column, value, { expand = true } = {}) => {
     setFilters((prev) => ({
       ...prev,
       [tab]: { column, value },
@@ -3499,7 +3621,7 @@ function Admin() {
       return params;
     });
     // 如果有筛选条件，自动展开
-    if (column || value) {
+    if (expand && (column || value)) {
       setFilterExpanded(true);
     }
   };
@@ -4135,7 +4257,8 @@ function Admin() {
         ) : (
           <div className="admin-content-body">
             {activeTab === 'subscriptionEntitlements' && (
-              <AdminSubscriptionEntitlements getAuthHeaders={getAuthHeaders} />
+              <AdminSubscriptionEntitlements getAuthHeaders={getAuthHeaders}
+                draft={entitlementDraft} setDraft={setEntitlementDraft} />
             )}
             {activeTab === 'llmAnalytics' && (
               <AdminLlmAnalytics getAuthHeaders={getAuthHeaders} />
@@ -5142,6 +5265,11 @@ function Admin() {
                             checked={users.length > 0 && users.every(u => selectedItems.users.has(u.id))}
                             onChange={(e) => handleSelectAll('users', users, e.target.checked)}
                             title="全选/取消全选"
+                          />
+                        ) : col.key === 'id' ? (
+                          <AdminUserIdSearch
+                            applied={filters.users.column === 'id' ? filters.users.value : ''}
+                            onSearch={(value) => handleFilterChange('users', value ? 'id' : '', value, { expand: false })}
                           />
                         ) : (
                           <span>{col.label}</span>
