@@ -27,3 +27,18 @@
 现役 7890 的单次数字 CONNECT 成功只证明协议兼容性，无法证明所有流遵循相同路由、没有重新映射，或远端代理对最终目的地执行了等价 ACL。仅在 7890 的真实最终出口可验证、且针对会员流有强制隔离时才可另行评估复用。独立本地桥默认没有连接 7890 的代码路径。
 
 隔离测试可运行 `python -m pytest backend/tests/test_member_proxy.py` 和 `python backend/tests/member_proxy_namespace_harness.py`。后者要求 Linux 允许非特权 user/network namespace，在仅有回环接口的临时命名空间里测试真实 TCP 套接字，公网上的同名地址不会收到请求。它不替代部署环境的 namespace、cgroup 与最终出口 ACL 验收。
+
+## 7890 协议联调沙箱
+
+在隔离 checkout、Linux 用户与网络命名空间可用的环境中，用测试 venv 启动：
+
+```sh
+state="$(mktemp -d /tmp/flops-member-wss.XXXXXX)/lab"
+python backend/tests/member_proxy_wss_lab.py serve "$state"
+```
+
+从另一 shell 使用程序输出的状态目录执行 `python backend/tests/member_proxy_wss_lab.py check /tmp/.../lab`。它验证 HTTPS 资格、WSS 策略拒绝、经过 Unix socket 桥与 fake 7890 的目标 TLS 握手及 HTTP 响应。fake 7890 使用独立网络命名空间中的回环监听，仅允许测试目标 `93.184.216.34:443`。该地址只配置在临时命名空间的回环接口上，目标使用测试 CA 签发的证书，命名空间没有任何外网接口或路由。入口 socket 预先绑定宿主 `127.0.0.1` 的动态端口，然后由沙箱继承。
+
+Windows 可用 SSH 本地转发把 Windows `127.0.0.1:38025` 转到服务端打印的回环端口。WSS 路径沿用 `/api/ws/member-proxy/v1`。从状态目录通过已授权的 SSH 通道复制公开的 `ca.pem` 和所需的合成账号凭证 `shareholder.token` 或 `none.token`，仅给测试进程信任此 CA。凭证自动生成，来自单次沙箱 Redis，24 小时后失效。由本机代理发出 `https://93.184.216.34/probe` 请求并验证响应体 `flops-member-proxy-lab`。保持目标证书校验，禁止客户端代理绕过规则和直连回退。
+
+沙箱中的转发桥可连接同一命名空间中的 fake 7890。这个接线专用于测试，生产桥的默认拨号实现仍只连接经过校验的数字地址。只隔离桥进程无法约束另一个命名空间中的共享 Clash 或其远端代理。生产复用需由最终拨号进程执行公网 IPv4 TCP 443 ACL，验证实际对端与签核的数字地址一致，并在最终出口验证未发生 DNAT、透明转发或内部路由回流。若上游使用远端节点，这些约束也必须在远端最终拨号处强制执行。无法对共享 7890 形成这套证据时，生产接入保持停用。独立受管代理实例可作为新出口项目评估，与复用现有 7890 的要求分别验收。

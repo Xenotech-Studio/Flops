@@ -44,15 +44,7 @@ class Bridge:
                 return
 
             try:
-                destination, outbound = await asyncio.wait_for(
-                    asyncio.open_connection(
-                        str(target), 443, family=socket.AF_INET, flags=socket.AI_NUMERICHOST,
-                    ),
-                    _TIMEOUT,
-                )
-                peer = outbound.get_extra_info("peername")
-                if peer != (str(target), 443):
-                    raise OSError
+                destination, outbound = await asyncio.wait_for(self._dial(target), _TIMEOUT)
             except (OSError, asyncio.TimeoutError):
                 await self._reply(reply, b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 return
@@ -75,6 +67,17 @@ class Bridge:
                 outbound.close()
             reply.close()
             self.active -= 1
+
+    async def _dial(
+        self, target: ipaddress.IPv4Address,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader, writer = await asyncio.open_connection(
+            str(target), 443, family=socket.AF_INET, flags=socket.AI_NUMERICHOST,
+        )
+        if writer.get_extra_info("peername") != (str(target), 443):
+            writer.close()
+            raise OSError("unexpected CONNECT peer")
+        return reader, writer
 
     @staticmethod
     async def _reply(writer: asyncio.StreamWriter, data: bytes) -> None:
