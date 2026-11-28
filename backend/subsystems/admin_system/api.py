@@ -21,8 +21,9 @@ from datetime import timezone
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tuple, cast
 
 import httpx
+from fastapi.responses import JSONResponse
 from fastapi import (
-    APIRouter, BackgroundTasks, Body, Cookie, Depends, FastAPI, Header, HTTPException, Query,
+    APIRouter, BackgroundTasks, Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request,
 )
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
 # 真实模块（抽取时这些 import 指向的路径是臆造的，从未存在；下面是查实后的真实位置）
 from agent.llm_system import official_subscription as _official_subscription
+from agent.llm_system import user_entitlements
 from agent.conversation_system.compress import context_compress_enabled
 from flops_agent.seams.llm_client import LLMStreamClient
 from agent.llm_system.model_config import build_user_catalog_map
@@ -357,6 +359,66 @@ async def get_all_users(
 
     # 同步 SQLite 读跑线程池，与其他 admin 端点口径一致
     return await asyncio.to_thread(_sync_load_users)
+
+
+def _check_entitlement_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    same_origin = f"{request.url.scheme}://{request.url.netloc}"
+    if origin is not None and origin != same_origin:
+        raise HTTPException(status_code=403, detail="Cross-origin entitlement requests are denied")
+
+
+@router.get("/api/me/entitlements", dependencies=[Depends(_check_entitlement_origin)])
+def get_my_entitlements(user_id: str = Depends(get_current_user_id)) -> JSONResponse:
+    try:
+        entitlements = user_entitlements.get_user_entitlements(user_id)
+    except user_entitlements.EntitlementConfigurationError as exc:
+        raise HTTPException(status_code=503, detail="Entitlements unavailable") from exc
+    return JSONResponse({"entitlements": entitlements}, headers={"Cache-Control": "no-store"})
+
+
+def _entitlement_mapping_response(mapping: dict[str, list[str]]) -> JSONResponse:
+    return JSONResponse({
+        "tiers": [
+            {"id": tier, "label": label, "entitlements": mapping[tier]}
+            for tier, label in _official_subscription.TIER_LABELS.items()
+        ],
+        "entitlements": user_entitlements.ENTITLEMENT_LABELS,
+    }, headers={"Cache-Control": "no-store"})
+
+
+def _require_entitlement_admin(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+) -> None:
+    _check_entitlement_origin(request)
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    if request.method == "PUT" and not request.headers.get("authorization") and "origin" not in request.headers:
+        raise HTTPException(status_code=403, detail="Same-origin request required for cookie authentication")
+
+
+@router.get("/api/admin/subscription-entitlements", dependencies=[Depends(_require_entitlement_admin)])
+def admin_get_subscription_entitlements() -> JSONResponse:
+    try:
+        mapping = user_entitlements.get_subscription_mapping()
+    except user_entitlements.EntitlementConfigurationError as exc:
+        raise HTTPException(status_code=503, detail="Entitlement configuration unavailable") from exc
+    return _entitlement_mapping_response(mapping)
+
+
+@router.put("/api/admin/subscription-entitlements/{tier}", dependencies=[Depends(_require_entitlement_admin)])
+def admin_set_subscription_entitlements(
+    tier: str,
+    entitlements: list[str] = Body(embed=True),
+) -> JSONResponse:
+    try:
+        mapping = user_entitlements.set_subscription_entitlements(tier, entitlements)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except user_entitlements.EntitlementConfigurationError as exc:
+        raise HTTPException(status_code=503, detail="Entitlement configuration unavailable") from exc
+    return _entitlement_mapping_response(mapping)
 
 
 @router.post("/api/admin/official-subscription")

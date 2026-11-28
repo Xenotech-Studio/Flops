@@ -11,7 +11,7 @@ from typing import Any, cast
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
-from agent.llm_system.official_subscription import is_subscribed
+from agent.llm_system.user_entitlements import MEMBER_PROXY, has_entitlement
 
 from subsystems.port_relay_system.protocol import (
     HELLO_TIMEOUT_S, MAX_CONTROL_BYTES, MAX_DATA_PAYLOAD, OPEN_TIMEOUT_S,
@@ -70,7 +70,7 @@ async def proxy_status(request: Request) -> JSONResponse:
         return JSONResponse({"error": "service_unavailable"}, status_code=503, headers=headers)
     try:
         user: str = await _backend(identity, redis, authorization[1])
-        eligible: bool = await _backend(is_subscribed, user)
+        eligible: bool = await _backend(has_entitlement, user, MEMBER_PROXY)
     except ProxyError as exc:
         status = 401 if str(exc) == "invalid_token" else 503
         return JSONResponse({"error": str(exc)}, status_code=status, headers=headers)

@@ -1,10 +1,10 @@
 # Flops 受管个人会员代理 v1
 
 - Windows Core 固定监听 `127.0.0.1:17890`，接受 HTTP/1.1 CONNECT，仅允许目标端口 443。端口占用则报告失败，不换端口、不绑定外网接口。每个本机 CONNECT 创建一条到 Flops 的 `wss://<Flops 公网域名>/api/ws/member-proxy/v1`，本地代理可由同一 OS 用户下的 AGY 或其他进程使用，TCP 回环本身也不提供 OS 用户身份校验。客户端不启用 PAC / DIRECT 回退，AGY 授权由用户自行负责，并遵守供应商政策。
-- 无独立 HTTP API。禁止含 Origin 的浏览器握手。TLS 由现有可信网关终止，ASGI 必须从可信网关获得 wss scheme。认证取首条 JSON `{"type":"hello","version":1,"access_token":"…","host":"example.com","port":443}`，10 秒内提交，UTF-8 最多 4096 字节。token 走现有账号校验，不通过 URL、HTTP CONNECT 头或端口转发授权传送。当前有效股东、创始人及官方逻辑认可的历史订阅均可用。无需额外自报设备身份。
+- 无独立 HTTP API。禁止含 Origin 的浏览器握手。TLS 由现有可信网关终止，ASGI 必须从可信网关获得 wss scheme。认证取首条 JSON `{"type":"hello","version":1,"access_token":"…","host":"example.com","port":443}`，10 秒内提交，UTF-8 最多 4096 字节。token 走现有账号校验，不通过 URL、HTTP CONNECT 头或端口转发授权传送。账号必须具备 `member_proxy` 权益。无需额外自报设备身份。
 - 收到 `{"type":"ready","window":262144}` 后才能向本地 CONNECT 返回 HTTP 200。每条 WS 仅一条流。双向二进制沿用 relay 的 `0x01 | uint32_be(1) | 1..32768 bytes`，每方向初始信用 262144 字节。收到数据并写入对应 TCP、完成背压等待后才能回 `{"type":"credit","bytes":N}`，累计信用不得超过初始窗口。任何结束均关闭双向流，不支持半关闭。WS 心跳由传输处理。
 - JSON `{"type":"error","code":"…"}` 后关闭。策略及协议错误用 1008，临时基础设施或出口失败用 1013，正常 EOF 用 1000。握手被拒时可能只收到 HTTP 403。错误：`bad_hello`、`hello_timeout`、`invalid_token`、`membership_required`、`target_denied`、`busy`、`quota_exceeded`、`upstream_unavailable`、`service_unavailable`、`protocol_error`、`revoked`、`session_expired`。客户端可将授权/策略失败映射 403，格式失败映射 400，繁忙/超额映射 429，其他连接故障映射 502。HTTP 200 后遇错直接关闭 TCP。
-- 服务端每账号最多 8 条并发连接，全进程最多 128 条，单条最多一小时，每账号 UTC 日双向合计 1 GiB，使用 Redis 原子计费。约每 10 秒复核原 token 及官方订阅，撤权或无法复核时断开；暂时无法计量时拒绝转发。各限制均由服务端执行，部署单 ASGI worker。
+- 服务端每账号最多 8 条并发连接，全进程最多 128 条，单条最多一小时，每账号 UTC 日双向合计 1 GiB，使用 Redis 原子计费。约每 10 秒复核原 token 及会员代理权益，撤权或无法复核时断开；暂时无法计量时拒绝转发。各限制均由服务端执行，部署单 ASGI worker。
 - 只允许公网 IPv4 出口 443。域名一次解析，任何 IPv4 非公网地址或特殊目的地址导致拒绝。成员代理向一个明确配置、专用、受信任的私有 HTTP CONNECT 上游提交经过校验的数字 IPv4，避免上游再次解析用户域名。拒绝私网、本机、链路本地、共享地址、组播、平台 metadata 地址和运维配置的附加禁止网段。上游必须按数字地址直连最终目的地，禁止透明映射、私网回路或自动重新解析，并用出口 ACL 屏蔽服务器自身和组织内部公网段。客户端仍用原目标名称校验站点 TLS。服务停用、DNS/上游失败时关闭，不回退直连。
 - 部署参数 `FLOPS_MEMBER_PROXY_UPSTREAM_URL` 支持专用 Unix socket（见下文）和 `http://<专用回环IPv4>:<port>`。回环 HTTP URL 禁止端口 7890，且没有默认出口。可用 `FLOPS_MEMBER_PROXY_DENY_CIDRS` 追加禁止的 IPv4 CIDR（逗号分隔）。公网只开放 TLS WS 网关，禁止直接访问 ASGI 和专用出口；限制握手速率和 WS 消息大小，沿用现有 WS Upgrade 配置。关闭参数后重载时撤下服务。应用只保存账号日用量及临时会话状态，日志不记录 token、目的地或流量。
 
@@ -16,7 +16,19 @@
 
 ## 客户端资格查询
 
-`GET /api/member-proxy/v1/status` 使用同一 Flops HTTPS 源和 `Authorization: Bearer` 账号 token。200 返回布尔字段 `eligible`、`configured`，无账号 ID 或档位。每次请求读取官方订阅，响应含 `Cache-Control: no-store`。无效或过期 token 返回 401，资格存储故障返回 503。 `configured` 仅表示出口配置通过静态校验。客户端可在启动监听及切换账号时预检，每条 CONNECT 仍以 WSS 的 `ready` 为准，已有流仍由服务端周期复核。不可用时停止接受新流，禁止直接连接目标作为回退。网关同时为此 HTTPS GET 路径覆盖可信 `X-Forwarded-Proto`，对请求限速并排除认证头日志。
+`GET /api/member-proxy/v1/status` 使用同一 Flops HTTPS 源和 `Authorization: Bearer` 账号 token。200 返回布尔字段 `eligible`、`configured`，无账号 ID 或档位。每次请求读取订阅权益映射和该账号的官方订阅，响应含 `Cache-Control: no-store`。无效或过期 token 返回 401，资格存储故障返回 503。 `configured` 仅表示出口配置通过静态校验。客户端可在启动监听及切换账号时预检，每条 CONNECT 仍以 WSS 的 `ready` 为准，已有流仍由服务端周期复核。不可用时停止接受新流，禁止直接连接目标作为回退。网关同时为此 HTTPS GET 路径覆盖可信 `X-Forwarded-Proto`，对请求限速并排除认证头日志。
+
+### 订阅权益迁移与管理
+
+1. 在部署新版后端前，通过现有安全连接参数连接服务配置的 **用户 Redis 数据库**。确认它启用了符合部署要求的持久化与备份，并执行一次下面的命令。返回 `OK` 表示创建成功，空值表示已有配置。重复执行保留管理员修改。
+   ```redis
+   SET user_entitlements:subscription_mapping:v1 '{"shareholder":["member_proxy"],"founder":["member_proxy"]}' NX
+   ```
+2. 发布新版后端与 Web Admin。同源 Admin 网关须保留公开的 Host 并提供可信的 HTTPS scheme，供 Cookie 写入校验。通过「数据表 → 订阅权益」确认两档的初始配置，用已知的测试账号调用 `GET /api/me/entitlements` 和原有 status 接口核对结果。所有服务进程都切到新版后再调整映射。运行旧版的进程仍按官方订阅放行。
+3. 管理端接口为 `GET /api/admin/subscription-entitlements` 和 `PUT /api/admin/subscription-entitlements/{tier}`，写入请求体为 `{"entitlements":["member_proxy"]}` 或 `{"entitlements":[]}`。配置变更立即用于后续查询与握手，运行中隧道在下一次复查时关闭（正常每 10 秒，另加存储调用时间）。
+
+现有官方订阅每账号只有一个有效档位；既有无到期时间、管理员可撤销和历史活跃记录归入股东的语义继续沿用。无订阅账号的权益列表为空。配置缺失、损坏或 Redis 读取失败时拒绝代理授权。误删配置时从备份恢复最近的映射，以保留已经作出的撤权决定。
+
 
 ## 独立本地 CONNECT 出口
 

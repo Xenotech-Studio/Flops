@@ -81,6 +81,7 @@ async def run_lab(state: Path, listener: socket.socket, redis_socket: str) -> No
     import uvicorn
 
     from agent.llm_system.official_subscription import set_subscription_tier
+    from agent.llm_system.user_entitlements import MAPPING_KEY
     from agent.member_proxy_system import router
     from agent.member_proxy_system.bridge import Bridge
     from agent.member_proxy_system.data import ProxyError
@@ -89,6 +90,7 @@ async def run_lab(state: Path, listener: socket.socket, redis_socket: str) -> No
 
     client = redis.Redis(unix_socket_path=redis_socket, db=7)
     redis_clients.redis_client_user = client
+    client.set(MAPPING_KEY, '{"shareholder":["member_proxy"],"founder":["member_proxy"]}', nx=True)
     app = FastAPI()
     app.state.redis_user = client
     app.include_router(router)

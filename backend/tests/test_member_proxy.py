@@ -11,6 +11,9 @@ from fastapi import FastAPI, WebSocketDisconnect
 from starlette.testclient import TestClient
 
 from agent.llm_system.official_subscription import set_subscription_tier
+from agent.llm_system.user_entitlements import MAPPING_KEY, get_subscription_mapping
+from subsystems.admin_system import api as admin_api
+from subsystems.user_system.user_apis import create_get_current_user_id_dependency
 from agent.member_proxy_system import api
 from agent.member_proxy_system.data import ProxyError, charge
 from agent.member_proxy_system.egress import Egress
@@ -28,13 +31,17 @@ def account_fixture(request, monkeypatch):
     token = uuid.uuid4().hex
     r.setex(f"access_token_lookup:{token}", 60, user)
     r.setex(f"access_token:{user}:{token}", 60, "fixture")
+    r.set(MAPPING_KEY, '{"shareholder":["member_proxy"],"founder":["member_proxy"]}', nx=True)
     app = FastAPI()
     app.include_router(api.router)
+    app.include_router(admin_api.router)
     app.state.redis_user = r
+    monkeypatch.setattr(admin_api, "_current_user_id_impl", create_get_current_user_id_dependency(app))
+    monkeypatch.setattr(admin_api, "ADMIN_USER_IDS", set(), raising=False)
     with TestClient(app, base_url="https://testserver") as client:
         yield r, user, token, client
     r.delete(f"access_token_lookup:{token}", f"access_token:{user}:{token}",
-             f"official_subscription:{user}", f"member_proxy_usage:{user}")
+             f"official_subscription:{user}", f"member_proxy_usage:{user}", MAPPING_KEY)
     r.close()
 
 
@@ -122,6 +129,85 @@ def test_echo_metering_and_revocation(account_fixture, upstream, monkeypatch, re
                          b"Host: 93.184.216.34:443\r\n", b"\r\n")]
 
 
+def test_entitlement_admin_self_query_and_live_mapping(account_fixture, upstream, monkeypatch):
+    r, user, token, client = account_fixture
+    monkeypatch.setattr(api, "REVALIDATE_INTERVAL_S", 0.1)
+    admin = f"fixture-entitlement-admin-{uuid.uuid4().hex}"
+    admin_token = uuid.uuid4().hex
+    r.setex(f"access_token_lookup:{admin_token}", 60, admin)
+    r.setex(f"access_token:{admin}:{admin_token}", 60, "fixture")
+    monkeypatch.setattr(admin_api, "ADMIN_USER_IDS", {admin})
+    headers = {"Authorization": f"Bearer {token}"}
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    mapping = "/api/admin/subscription-entitlements"
+    me = "/api/me/entitlements"
+    status = "/api/member-proxy/v1/status"
+
+    assert client.get(me).status_code == 401
+    assert client.get(me, headers={"Authorization": "Bearer invalid"}).status_code == 403
+    assert client.get(mapping, headers=headers).status_code == 403
+    assert client.put(f"{mapping}/shareholder", headers=headers, json={"entitlements": []}).status_code == 403
+    admin_cookie = {"Cookie": f"estore_access_token={admin_token}"}
+    assert client.get(mapping, headers=admin_cookie).status_code == 200
+    assert client.get(me, headers={**headers, "Origin": "https://other.invalid"}).status_code == 403
+    for extra_headers in ({}, {"Origin": "https://other.invalid"}, {"Authorization": ""}):
+        assert client.put(f"{mapping}/shareholder", headers={**admin_cookie, **extra_headers},
+                          json={"entitlements": []}).status_code == 403
+    assert client.put(f"{mapping}/none", headers=admin_headers,
+                      json={"entitlements": ["member_proxy"]}).status_code == 422
+    assert client.put(f"{mapping}/founder", headers=admin_headers,
+                      json={"entitlements": ["unknown"]}).status_code == 422
+    assert client.get(me, headers=headers).json() == {"entitlements": []}
+    assert client.get(status, headers=headers).json()["eligible"] is False
+
+    assert client.get(mapping, headers=admin_headers).json()["tiers"] == [
+        {"id": "shareholder", "label": "股东订阅", "entitlements": ["member_proxy"]},
+        {"id": "founder", "label": "创始人订阅", "entitlements": ["member_proxy"]},
+    ]
+    set_subscription_tier(user, "shareholder")
+    assert client.get(me, headers=headers).json() == {"entitlements": ["member_proxy"]}
+    assert client.get(me, params={"user_id": user}, headers=admin_headers).json() == {"entitlements": []}
+    assert client.get(status, headers=headers).json()["eligible"] is True
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert ws.receive_json()["type"] == "ready"
+        assert client.put(f"{mapping}/shareholder", headers={**admin_cookie, "Origin": "https://testserver"},
+                          json={"entitlements": []}).status_code == 200
+        assert_error(ws, "revoked")
+
+    # Read the saved edit from a new Redis client, with no process-local policy state.
+    with redis.Redis(unix_socket_path=r.connection_pool.connection_kwargs["path"], db=7) as reader:
+        with monkeypatch.context() as patch:
+            patch.setattr(redis_clients, "redis_client_user", reader)
+            assert get_subscription_mapping() == {"shareholder": [], "founder": ["member_proxy"]}
+    assert r.ttl(MAPPING_KEY) == -1
+    assert client.get(me, headers=headers).json() == {"entitlements": []}
+    assert client.get(status, headers=headers).json()["eligible"] is False
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert_error(ws, "membership_required")
+
+    set_subscription_tier(user, "founder")
+    assert client.get(status, headers=headers).json()["eligible"] is True
+    # The historical active flag is evaluated as shareholder, including its revocation.
+    r.set(f"official_subscription:{user}", '{"active":true}')
+    assert client.get(status, headers=headers).json()["eligible"] is False
+    assert client.put(f"{mapping}/shareholder", headers=admin_headers,
+                      json={"entitlements": ["member_proxy"]}).status_code == 200
+    assert client.get(status, headers=headers).json()["eligible"] is True
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert ws.receive_json()["type"] == "ready"
+        r.delete(MAPPING_KEY)
+        assert_error(ws, "revoked")
+
+    assert client.get(me, headers=headers).status_code == 503
+    assert client.get(status, headers=headers).status_code == 503
+    with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+        hello(ws, token)
+        assert_error(ws, "service_unavailable", close=1013)
+
+
 def test_quota_and_protocol(account_fixture, upstream, monkeypatch):
     r, user, token, client = account_fixture
     monkeypatch.setattr("agent.member_proxy_system.data.DAILY_BYTES", 16)
@@ -188,6 +274,8 @@ def test_account_limit_and_slot_release(account_fixture, upstream, monkeypatch):
         with client.websocket_connect(f"wss://testserver{PATH}") as second:
             hello(second, token)
             assert_error(second, "busy", 1013)
+        first.send_json({"type": "credit", "bytes": 1})
+        assert_error(first, "protocol_error")
     with client.websocket_connect(f"wss://testserver{PATH}") as third:
         hello(third, token)
         assert third.receive_json()["type"] == "ready"
@@ -229,6 +317,8 @@ def test_unix_bridge_integration(account_fixture, tmp_path, monkeypatch):
             ws.send_bytes(encode_data(1, b"through all layers"))
             messages = [ws.receive(), ws.receive()]
             assert [decode_data(m["bytes"]) for m in messages if "bytes" in m] == [(1, b"through all layers")]
+            ws.send_json({"type": "credit", "bytes": STREAM_WINDOW + 1})
+            assert_error(ws, "protocol_error")
 
     async def check():
         async def echo(reader, writer):

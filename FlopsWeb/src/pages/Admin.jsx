@@ -1069,7 +1069,7 @@ const DEFAULT_ADMIN_FILTERS = {
 const ADMIN_NAV_GROUPS = [
   {
     id: 'tables', label: '数据表',
-    tabs: ['users', 'conversations', 'messages', 'contextCompress'],
+    tabs: ['users', 'subscriptionEntitlements', 'conversations', 'messages', 'contextCompress'],
   },
   { id: 'caches', label: '缓存表', tabs: [], empty: '暂无独立缓存表' },
   {
@@ -1291,6 +1291,92 @@ function AdminReleaseStatusCell({
         </button>
       </span>
     </div>
+  );
+}
+
+function AdminSubscriptionEntitlements({ getAuthHeaders }) {
+  const [mapping, setMapping] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const endpoint = `${API_BASE}/admin/subscription-entitlements`;
+
+  const load = useCallback(async (signal) => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetch(endpoint, { headers: getAuthHeaders(), signal });
+      if (!res.ok) throw new Error(`读取订阅权益失败（${res.status}）`);
+      setMapping(await res.json());
+    } catch (err) {
+      if (!signal?.aborted) setError(err.message);
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [endpoint, getAuthHeaders]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  const update = async (tier, entitlement, enabled) => {
+    const entitlements = enabled
+      ? [...tier.entitlements, entitlement]
+      : tier.entitlements.filter((id) => id !== entitlement);
+    setSaving(true);
+    setError('');
+    try {
+      const res = await fetch(`${endpoint}/${encodeURIComponent(tier.id)}`, {
+        method: 'PUT',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entitlements }),
+      });
+      if (!res.ok) throw new Error(`保存订阅权益失败（${res.status}）`);
+      setMapping(await res.json());
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="admin-table-panel admin-table-panel--compact" aria-label="订阅权益">
+      <div className="admin-filters">
+        <button type="button" className="filter-toggle-button" disabled={loading || saving}
+          onClick={() => void load()}>
+          刷新
+        </button>
+        <span role="status">{loading ? '加载中…' : saving ? '保存中…' : '勾选后立即保存'}</span>
+      </div>
+      {error && <div role="alert" className="admin-rn-banner admin-rn-banner--error">{error}</div>}
+      {mapping && (
+        <div className="admin-table-panel-scroll flex-table-container--compact">
+          <div className="flex-table" role="table" aria-label="订阅档位与权益">
+            <div className="flex-table-header" role="row">
+              <div className="flex-table-cell flex-table-header-cell" role="columnheader">订阅档位</div>
+              {Object.entries(mapping.entitlements).map(([id, label]) => (
+                <div key={id} className="flex-table-cell flex-table-header-cell" role="columnheader">{label}</div>
+              ))}
+            </div>
+            {mapping.tiers.map((tier) => (
+              <div className="flex-table-row" role="row" key={tier.id}>
+                <div className="flex-table-cell" role="rowheader">{tier.label}</div>
+                {Object.entries(mapping.entitlements).map(([id, label]) => (
+                  <div className="flex-table-cell" role="cell" key={id}>
+                    <input type="checkbox" aria-label={`${tier.label} ${label}`}
+                      checked={tier.entitlements.includes(id)} disabled={loading || saving}
+                      onChange={(event) => void update(tier, id, event.target.checked)} />
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -3228,7 +3314,7 @@ function Admin() {
       loadContextCompress(filterColumn, filterValue);
     } else if (activeTab === 'visionTest') {
       loadVisionCatalog();
-    } else if (activeTab === 'llmAnalytics' || activeTab === 'flopsHub' || activeTab === 'server') {
+    } else if (activeTab === 'llmAnalytics' || activeTab === 'flopsHub' || activeTab === 'server' || activeTab === 'subscriptionEntitlements') {
       // 自管面板（FlopsHubAdminPanel / 服务器管理）各自在面板内拉数据，不走 loadData，
       // 也就保持上面默认的 setLoading(false)，避免触发 4 个无关的 users/conversations 查询。
     } else {
@@ -3780,6 +3866,7 @@ function Admin() {
       : '模型与节点（多节点时）选择在下方；全部节点列表请切换到「全部资源节点」。';
 
   const navLabels = {
+    subscriptionEntitlements: '订阅权益',
     users: `用户列表 (${users.length})`,
     conversations: `对话列表 (${conversationsTotal})`,
     messages: `消息列表 (${messagesTotal})`,
@@ -3863,7 +3950,7 @@ function Admin() {
         <div className="admin-main">
       {/* 筛选UI（flopsHub / server 为纯自定义面板，无数据表，不渲染筛选工具栏；
           否则会读未在 DEFAULT_ADMIN_FILTERS 注册的 filters[activeTab] 而崩溃） */}
-      {activeTab !== 'llmAnalytics' && activeTab !== 'flopsHub' && activeTab !== 'server' && (
+      {activeTab !== 'llmAnalytics' && activeTab !== 'flopsHub' && activeTab !== 'server' && activeTab !== 'subscriptionEntitlements' && (
       <div className={`admin-filters admin-filters--${activeTab}`}>
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
@@ -4047,6 +4134,9 @@ function Admin() {
           <div className="loading">加载中...</div>
         ) : (
           <div className="admin-content-body">
+            {activeTab === 'subscriptionEntitlements' && (
+              <AdminSubscriptionEntitlements getAuthHeaders={getAuthHeaders} />
+            )}
             {activeTab === 'llmAnalytics' && (
               <AdminLlmAnalytics getAuthHeaders={getAuthHeaders} />
             )}

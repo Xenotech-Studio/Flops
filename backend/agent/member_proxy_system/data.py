@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent.llm_system.official_subscription import is_subscribed
+from agent.llm_system.user_entitlements import MEMBER_PROXY, has_entitlement
 from subsystems.user_system import get_user_id_from_token
 
 
@@ -38,7 +38,7 @@ def identity(redis_user: Any, token: str) -> str:
 
 def account(redis_user: Any, token: str) -> str:
     user = identity(redis_user, token)
-    if not is_subscribed(user):
+    if not has_entitlement(user, MEMBER_PROXY):
         raise ProxyError("membership_required")
     return user
 

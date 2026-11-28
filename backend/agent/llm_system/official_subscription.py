@@ -49,7 +49,7 @@ def _redis():
     return redis_clients.redis_client_user
 
 
-def _key(user_id: str) -> str:
+def subscription_key(user_id: str) -> str:
     return f"official_subscription:{user_id}"
 
 
@@ -73,7 +73,11 @@ def get_user_tier(user_id: str) -> str:
     r = _redis()
     if r is None:
         return TIER_NONE
-    raw = r.get(_key(uid))
+    return parse_subscription_tier(r.get(subscription_key(uid)))
+
+
+def parse_subscription_tier(raw: Any) -> str:
+    """Interpret a stored official subscription record, including historical records."""
     if not raw:
         return TIER_NONE
     try:
@@ -110,11 +114,11 @@ def set_subscription_tier(user_id: str, tier: str, source: str = "admin") -> Dic
     r = _redis()
     if t == TIER_NONE:
         if r is not None:
-            r.delete(_key(uid))
+            r.delete(subscription_key(uid))
         return {"tier": TIER_NONE, "active": False}
     rec = {"active": True, "tier": t, "updated_at": int(time.time()), "source": source}
     if r is not None:
-        r.set(_key(uid), json.dumps(rec, ensure_ascii=False).encode("utf-8"))
+        r.set(subscription_key(uid), json.dumps(rec, ensure_ascii=False).encode("utf-8"))
     return rec
 
 
@@ -136,7 +140,9 @@ __all__ = [
     "get_user_tier",
     "is_subscribed",
     "package_market_ids_for_tier",
+    "parse_subscription_tier",
     "set_subscribed",
     "set_subscription_tier",
+    "subscription_key",
     "tier_label",
 ]
