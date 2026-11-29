@@ -7713,6 +7713,7 @@ async def _cobrowser_push_shared_instance(
             tool_name="local_browser_relay",
             arguments={"command": "sharedtab.open", "args": {
                 "sharedTabId": tab.get("shared_tab_id"), "generation": tab.get("generation"),
+                "canonicalRevision": tab.get("canonical_revision"),
                 "instanceId": row.get("instance_id"), "url": tab.get("canonical_url"),
                 "ownerConversationId": tab.get("conversation_id"),
                 "activate": activate, "claimMutationId": claim_mutation_id or None,
