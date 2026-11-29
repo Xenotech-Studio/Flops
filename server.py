@@ -7775,7 +7775,44 @@ async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = D
         raise HTTPException(status_code=400, detail="conversation_id is required")
     rows = await asyncio.to_thread(cobrowser_store.list_shared_tabs, redis_client_user, user_id, cid)
     selection = await asyncio.to_thread(cobrowser_store.get_shared_selection, redis_client_user, user_id, cid)
-    return {"ok": True, "shared_tabs": rows, "shared_selection": selection}
+    order = await asyncio.to_thread(cobrowser_store.get_shared_order, redis_client_user, user_id, cid)
+    return {"ok": True, "shared_tabs": rows, "shared_selection": selection,
+            "shared_order_revision": int(order.get("revision") or 0)}
+
+
+@app.post("/api/cobrowser/shared_tabs/reorder")
+async def cobrowser_shared_tabs_reorder(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    cid = str(body.get("conversation_id") or "").strip()
+    raw_order = body.get("order")
+    if not cid or not isinstance(raw_order, list):
+        raise HTTPException(status_code=400, detail="conversation_id and order are required")
+    order = cast("List[Any]", raw_order)
+    result = await asyncio.to_thread(
+        cobrowser_store.reorder_shared_tabs, redis_client_user, user_id, cid,
+        [str(item or "").strip() for item in order], int(body.get("base_revision") or 0),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result)
+    await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, cid)
+    return result
+
+
+@app.post("/api/cobrowser/shared_tabs/title")
+async def cobrowser_shared_tab_title(body: Dict[str, Any], user_id: str = Depends(get_current_user_id)):
+    result = await asyncio.to_thread(
+        cobrowser_store.update_shared_title, redis_client_user, user_id,
+        str(body.get("shared_tab_id") or "").strip(), int(body.get("generation") or 0),
+        int(body.get("canonical_revision") or 0), str(body.get("url") or ""), str(body.get("title") or ""),
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("error") or "shared title rejected")
+    shared = result.get("shared_tab")
+    if result.get("changed") and isinstance(shared, dict):
+        shared_tab = cast("Dict[str, Any]", shared)
+        await _inbox_sse_notify_cobrowser_shared_tabs_changed(
+            user_id, str(shared_tab.get("conversation_id") or "")
+        )
+    return result
 
 
 @app.post("/api/cobrowser/shared_tabs/select")

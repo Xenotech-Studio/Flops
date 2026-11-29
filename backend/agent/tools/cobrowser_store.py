@@ -80,6 +80,7 @@ SHARED_TOMBSTONE_PREFIX = "cobrowser:sharedtomb"
 SHARED_LEGACY_ALIAS_PREFIX = "cobrowser:sharedlegacy"
 SHARED_ACTIVE_PREFIX = "cobrowser:sharedactive"
 SHARED_CREATE_PREFIX = "cobrowser:sharedcreate"
+SHARED_ORDER_PREFIX = "cobrowser:sharedorder"
 
 
 def is_newtab_url(url: str) -> bool:
@@ -117,6 +118,10 @@ def _shared_active_key(user_id: str, conversation_id: str) -> str:
 
 def _shared_create_key(user_id: str, conversation_id: str, mutation_id: str) -> str:
     return f"{SHARED_CREATE_PREFIX}:{user_id}:{conversation_id}:{mutation_id}"
+
+
+def _shared_order_key(user_id: str, conversation_id: str) -> str:
+    return f"{SHARED_ORDER_PREFIX}:{user_id}:{conversation_id}"
 
 
 def is_newtab_id(window_id: str) -> bool:
@@ -976,7 +981,102 @@ def list_shared_tabs(redis_client: Any, user_id: str, conversation_id: str) -> L
             redis_client.srem(_shared_conv_key(user_id, cid), *stale)
         except Exception:  # noqa: BLE001
             pass
-    return sorted(rows, key=lambda row: (int(row.get("created_at") or 0), str(row.get("shared_tab_id") or "")))
+    raw_order = get_shared_order(redis_client, user_id, cid).get("order")
+    order = cast("List[Any]", raw_order) if isinstance(raw_order, list) else []
+    positions = {str(tab_id): index for index, tab_id in enumerate(order)}
+    return sorted(rows, key=lambda row: (
+        0 if str(row.get("shared_tab_id") or "") in positions else 1,
+        positions.get(str(row.get("shared_tab_id") or ""), int(row.get("created_at") or 0)),
+        int(row.get("created_at") or 0), str(row.get("shared_tab_id") or ""),
+    ))
+
+
+def get_shared_order(redis_client: Any, user_id: str, conversation_id: str) -> Dict[str, Any]:
+    cid = _s(conversation_id)
+    if not redis_client or not _s(user_id) or not cid:
+        return {"order": [], "revision": 0}
+    try:
+        raw = redis_client.get(_shared_order_key(user_id, cid))
+        parsed_raw: Any = json.loads(raw) if raw else {}
+        parsed = cast("Dict[str, Any]", parsed_raw) if isinstance(parsed_raw, dict) else None
+        if parsed is None:
+            return {"order": [], "revision": 0}
+        order_raw = parsed.get("order")
+        order = cast("List[Any]", order_raw) if isinstance(order_raw, list) else []
+        return {"order": [_s(item) for item in order if _s(item)],
+                "revision": int(parsed.get("revision") or 0)}
+    except Exception:  # noqa: BLE001
+        return {"order": [], "revision": 0}
+
+
+def reorder_shared_tabs(redis_client: Any, user_id: str, conversation_id: str,
+                        order: List[str], base_revision: int) -> Dict[str, Any]:
+    """CAS the complete shared-identity order for one conversation."""
+    cid = _s(conversation_id)
+    requested = [_s(item) for item in order if _s(item)]
+    if not redis_client or not _s(user_id) or not cid or len(requested) != len(set(requested)):
+        return {"ok": False, "error": "invalid_request"}
+    key = _shared_order_key(user_id, cid)
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.watch(key, _shared_conv_key(user_id, cid))
+        current = get_shared_order(pipe, user_id, cid)
+        if int(current.get("revision") or 0) != int(base_revision):
+            return {"ok": False, "error": "order_conflict", "shared_order": current}
+        existing = {_s(item) for item in cast("set[Any]", redis_client.smembers(_shared_conv_key(user_id, cid)) or set())}
+        if set(requested) != existing:
+            return {"ok": False, "error": "membership_conflict", "shared_order": current}
+        updated = {"order": requested, "revision": int(base_revision) + 1}
+        pipe.multi()
+        pipe.set(key, json.dumps(updated, ensure_ascii=False))
+        pipe.execute()
+        return {"ok": True, "shared_order": updated}
+    except Exception:  # noqa: BLE001
+        logger.exception("reorder shared tabs failed")
+        return {"ok": False, "error": "storage_failed"}
+    finally:
+        try:
+            if pipe is not None:
+                pipe.reset()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def update_shared_title(redis_client: Any, user_id: str, shared_tab_id: str, generation: int,
+                        canonical_revision: int, url: str, title: str) -> Dict[str, Any]:
+    """Publish a title only for the current canonical document revision."""
+    tab_id, clean_url, clean_title = _s(shared_tab_id), _s(url)[:2048], _s(title).strip()[:512]
+    if not clean_title:
+        return {"ok": False, "error": "empty_title"}
+    pipe: Any = None
+    try:
+        pipe = redis_client.pipeline()
+        pipe.watch(_shared_tab_key(user_id, tab_id), _shared_tombstone_key(user_id, tab_id))
+        if pipe.get(_shared_tombstone_key(user_id, tab_id)):
+            return {"ok": False, "error": "deleted"}
+        tab = _load_shared_tab(pipe, user_id, tab_id, strict=True)
+        if not tab or int(tab.get("generation") or 0) != int(generation):
+            return {"ok": False, "error": "stale_generation"}
+        if int(tab.get("canonical_revision") or 0) != int(canonical_revision) or _s(tab.get("canonical_url")) != clean_url:
+            return {"ok": False, "error": "stale_document", "shared_tab": _shared_public(tab)}
+        if _s(tab.get("title")) == clean_title:
+            return {"ok": True, "shared_tab": _shared_public(tab), "changed": False}
+        tab["title"] = clean_title
+        tab["updated_at"] = int(time.time() * 1000)
+        pipe.multi()
+        _store_shared_tab(pipe, user_id, tab)
+        pipe.execute()
+        return {"ok": True, "shared_tab": _shared_public(tab), "changed": True}
+    except Exception:  # noqa: BLE001
+        logger.exception("update shared tab title failed")
+        return {"ok": False, "error": "storage_failed"}
+    finally:
+        try:
+            if pipe is not None:
+                pipe.reset()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def get_shared_selection(redis_client: Any, user_id: str, conversation_id: str) -> Dict[str, Any]:
@@ -1111,6 +1211,9 @@ def navigate_shared_tab(redis_client: Any, user_id: str, shared_tab_id: str, gen
             return {"ok": False, "error": "revision_conflict", "shared_tab": _shared_public(tab)}
         tab["canonical_url"] = clean_url
         tab["canonical_revision"] = int(base_revision) + 1
+        # A title describes one canonical document revision, not the durable
+        # tab identity. Never carry the previous page's name onto a new URL.
+        tab["title"] = ""
         tab["updated_at"] = int(time.time() * 1000)
         pipe.multi()
         _store_shared_tab(pipe, user_id, tab)

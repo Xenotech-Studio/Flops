@@ -940,6 +940,34 @@ def test_real_redis_migration_cas_against_inflight_sync_and_navigation():
         shutil.rmtree(socket_dir)
 
 
+def test_shared_order_is_authoritative_cas_and_title_is_document_revision_fenced():
+    redis = FakeRedis()
+    tabs = [S.open_shared_tab(redis, U, "ordered", EID, f"https://example.test/{i}", f"m-{i}") for i in range(3)]
+    initial = S.list_shared_tabs(redis, U, "ordered")
+    ids = [str(row["shared_tab_id"]) for row in initial]
+    moved = [ids[2], ids[0], ids[1]]
+    result = S.reorder_shared_tabs(redis, U, "ordered", moved, 0)
+    assert result == {"ok": True, "shared_order": {"order": moved, "revision": 1}}
+    assert [row["shared_tab_id"] for row in S.list_shared_tabs(redis, U, "ordered")] == moved
+    conflict = S.reorder_shared_tabs(redis, U, "ordered", ids, 0)
+    assert not conflict["ok"] and conflict["error"] == "order_conflict"
+    assert [row["shared_tab_id"] for row in S.list_shared_tabs(redis, U, "ordered")] == moved
+    assert not S.reorder_shared_tabs(redis, U, "ordered", moved[:-1], 1)["ok"]
+
+    current = S.list_shared_tabs(redis, U, "ordered")[0]
+    updated = S.update_shared_title(redis, U, current["shared_tab_id"], current["generation"],
+                                    current["canonical_revision"], current["canonical_url"], "Shared title")
+    assert updated["ok"] and updated["changed"] and updated["shared_tab"]["title"] == "Shared title"
+    navigated = S.navigate_shared_tab(redis, U, current["shared_tab_id"], current["generation"],
+                                      current["canonical_revision"], "https://example.test/new", "explicit")
+    assert navigated["ok"] and navigated["shared_tab"]["title"] == ""
+    stale = S.update_shared_title(redis, U, current["shared_tab_id"], current["generation"],
+                                  current["canonical_revision"], current["canonical_url"], "Old title")
+    assert not stale["ok"] and stale["error"] == "stale_document"
+    assert next(row for row in S.list_shared_tabs(redis, U, "ordered")
+                if row["shared_tab_id"] == current["shared_tab_id"])["title"] == ""
+
+
 def test_shared_create_http_keeps_legacy_creation_and_replay_has_no_side_effects():
     import ast
     import asyncio
