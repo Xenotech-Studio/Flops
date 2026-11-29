@@ -1,0 +1,45 @@
+{
+  "redis_maintenance_uri_file": "/private/window/maintenance-redis.uri",
+  "verified_snapshot_path_file": "/private/window/verified-snapshot.path",
+  "timeouts": {
+    "freeze_and_drain": 120,
+    "snapshot": 180,
+    "publish_authority": 90,
+    "restore_projection": 90,
+    "verify": 75,
+    "reopen": 30,
+    "recover_unclaimed": 90
+  },
+  "commands": {
+    "freeze_and_drain": ["/private/window/approved-phase", "freeze-and-drain"],
+    "snapshot": ["/private/window/approved-phase", "capture-and-verify"],
+    "publish_authority": ["/private/window/approved-phase", "publish-authority"],
+    "restore_projection": ["/private/window/approved-phase", "restore-projection"],
+    "verify": ["/private/window/approved-phase", "verify"],
+    "reopen": ["/private/window/approved-phase", "reopen"],
+    "recover_unclaimed": ["/private/window/approved-phase", "recover-unclaimed"]
+  },
+  "listeners": {
+    "Flops": ["0.0.0.0", 9994],
+    "FlowDoc": ["0.0.0.0", 9993],
+    "FlowDrive": ["0.0.0.0", 9995],
+    "FlowTask": ["0.0.0.0", 9999],
+    "GitDoc": ["0.0.0.0", 9996]
+  },
+  "launches": {
+    "authority": {
+      "Flops": ["/private/window/approved-launch", "Flops", "authority"],
+      "FlowDoc": ["/private/window/approved-launch", "FlowDoc", "authority"],
+      "FlowDrive": ["/private/window/approved-launch", "FlowDrive", "authority"],
+      "FlowTask": ["/private/window/approved-launch", "FlowTask", "authority"],
+      "GitDoc": ["/private/window/approved-launch", "GitDoc", "authority"]
+    },
+    "legacy": {
+      "Flops": ["/private/window/approved-launch", "Flops", "legacy"],
+      "FlowDoc": ["/private/window/approved-launch", "FlowDoc", "legacy"],
+      "FlowDrive": ["/private/window/approved-launch", "FlowDrive", "legacy"],
+      "FlowTask": ["/private/window/approved-launch", "FlowTask", "legacy"],
+      "GitDoc": ["/private/window/approved-launch", "GitDoc", "legacy"]
+    }
+  }
+}

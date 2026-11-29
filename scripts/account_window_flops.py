@@ -98,6 +98,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--listener-fd", type=int)
     args = parser.parse_args()
     runtime = args.runtime.resolve(strict=True)
     verify_runtime(args.source, runtime, args.revision)
@@ -107,6 +108,13 @@ def main() -> None:
         return
     env["PYTHONPATH"] = str(runtime / "backend")
     os.chdir(args.working_directory or runtime)
+    if args.listener_fd is not None:
+        worker = Path(__file__).with_name("account_window_socket_worker.py").resolve()
+        os.set_inheritable(args.listener_fd, True)
+        os.execve(sys.executable, [
+            sys.executable, str(worker), "server:app", "--app-dir", str(runtime),
+            "--listener-fd", str(args.listener_fd),
+        ], env)
     os.execve(sys.executable, [
         sys.executable, "-m", "uvicorn", "server:app", "--app-dir", str(runtime),
         "--host", args.host, "--port", str(args.port),

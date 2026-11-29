@@ -118,3 +118,25 @@ Flops 回滚须切回已验证的 Redis 投影和回滚身份。启动器会移�
 先在 0700 隔离目录复制运行脚本，用相邻的 SHA-256 清单核对三个原件，再用
 `patch --dry-run --fuzz=0 -p0` 验证适配。实际部署前还须重新生成生产预检基线，
 固定批准的上游提交和暂存目录，审核同一写锁下的新流程。门禁适配须先加载到现役进程。
+
+### 端口保留和快照前 Redis 围栏
+
+外层协调器按原方式校验批准提交、暂存 WIP 和服务归属，并独占原来的
+`account-writer.lock`。已验证的 phase plan 由其通过 `python -m scripts.account_window_fenced`
+执行，传入同一把锁和继承的锁描述符。该计划存放在 0700 目录中的 0600 文件内。
+`redis_maintenance_uri_file` 引用现有具名维护身份的受限配置，凭据无需进入进程参数。
+计划格式见 [阶段计划示例](../../scripts/deploy/account-window-fenced.example.json)。
+
+- `freeze_and_drain` 复核任务，开启应用和网络门禁，等待批准的旧进程退出。入口保持关闭，直到明确验收。
+- 执行器拒绝仍有任何客户端占用共享 DB7/DB17 的停写点。它先封住默认身份重入两个库，再保留五个服务的监听端口，也拒绝从其他逻辑库通过 MOVE、脚本或事务绕过数据库选择权限。
+- `snapshot` 用具名维护连接取 Redis 快照及 SQLite WAL 一致快照，恢复验证通过后才写入
+  `verified_snapshot_path_file`。阶段须按地址和进程归属识别旧 writer，执行器自己保留的监听器没有正在服务的 worker。
+- `publish_authority` 和 `restore_projection` 接收已验证的快照目录。四个兄弟服务的启动项应使用
+  `scripts/account_window_socket_worker.py` 接收执行器传下的监听符。Flops 启动器直接接收
+  `--listener-fd`。正向与旧模式从同一批端口启动，并沿用书面批准的具名配置、WIP 叠加和 GitDoc 独立实例。
+- `verify` 用受限本机入口核验五项健康、账号、权限和会话，完成后 `reopen` 才恢复入口。恢复失败时保留网络门禁和 Redis 围栏。
+  快照前抢占端口走 `recover_unclaimed`，该钩子核验现存合法服务并仅补启已确认退出的服务。
+  它不得停止抢占进程或启动第二个 writer。
+
+分阶段执行时，端口保留之前若未知进程抢先绑定，当前方案会退出并走旧模式恢复。
+套接字防抢和 Redis 围栏需要一起使用，因为 Uvicorn 的启动回调可能在绑定端口之前执行。
