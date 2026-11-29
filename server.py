@@ -6,6 +6,10 @@ _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 
 # flops_agent 框架副本是 git subtree 引入的独立仓库（src/ layout）；真实包在 src/ 下，
 # 单独补一条 sys.path 条目，其余包（agent.* / subsystems.* / infra.*）仍走 backend/ 那条。
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "backend", "flops_agent", "src"))
+from infra.account_startup import load_local_account_runtime
+
+_ordinary_account_redis = load_local_account_runtime("flops")
+
 from infra.transport_key import TRANSPORT_KEY
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
@@ -3636,7 +3640,7 @@ redis_client_user: "Optional[SyncRedisLike]" = None
 
 from subsystems.user_system.redis_config import redis_url_from_env
 _user_redis_url = redis_url_from_env("FLOPS_USER_REDIS_URL")
-if os.getenv("FLOPS_ACCOUNT_PEERS") and not _user_redis_url:
+if os.getenv("FLOPS_ACCOUNT_PEERS") and not _user_redis_url and not _ordinary_account_redis:
     raise RuntimeError("Account peers require FLOPS_USER_REDIS_URL with a named identity")
 if _user_redis_url:
     init_user_redis(app, redis_url=_user_redis_url)
